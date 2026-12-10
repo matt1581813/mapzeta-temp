@@ -1,0 +1,7 @@
+{
+  "controls": [
+    {"label": "baseline", "directory": "artifacts/migration/lowAtmosphereTerminator/outputPerformance/baseline/ordinaryTrace"},
+    {"label": "candidate", "directory": "artifacts/migration/lowAtmosphereTerminator/outputPerformance/candidate/ordinaryTrace"}
+  ],
+  "summaryPath": "artifacts/migration/lowAtmosphereTerminator/outputPerformance/summary.json"
+}

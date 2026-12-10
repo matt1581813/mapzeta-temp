@@ -1,0 +1,13 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>加载窗口比例验收</title><link rel="icon" href="data:,"><style>body{margin:0}#stage{width:320px;height:240px}</style><div id="stage"></div>
+<script type="module">
+const NativeWorker=window.Worker;
+window.workerCount=0;window.retired=[];window.errors=[];
+/** Preserve real Worker ownership;the optional source probe only reports final native resource counts. */
+window.Worker=class ObservedWorker extends NativeWorker{
+  /** Count real Worker creation and isolate diagnostic envelopes from the production protocol. */
+  constructor(url,options){super(url,options);workerCount++;this.addEventListener('message',event=>{if(event.data.__loadTimeFinal===true){retired.push(event.data.state);event.stopImmediatePropagation();}});}
+};
+window.mapzeta=await import('/dist/mapzeta.js');
+/** Configure a real ordinary Globe with a non-default loading window before its first native frame. */
+window.initialize=async function(probe){const m=mapzeta;window.viewer=await m.Viewer.create('stage',{width:320,height:240,pixelRatio:1,rendering:{targetFrameRate:60,loadTimeRatio:.25},globe:{maximumScreenSpaceError:100000},camera:{view:{destination:m.Cartesian3.fromDegrees(60,20,12000000),orientation:{heading:0,pitch:-Math.PI/2,roll:0}}},...(probe?{workerBaseUrl:'/testAssets/loadTimeRatio/'}:{})});viewer.addEventListener('error',event=>errors.push(event.message));return viewer.inspect();};
+</script></html>

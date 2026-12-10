@@ -1,0 +1,24 @@
+{
+  "productBaseline": "artifacts/migration/currentPerformanceSettlement/manifest.json",
+  "productFileCount": 566,
+  "plan": "artifacts/migration/currentPerformanceSettlement/plan.md",
+  "progress": "artifacts/migration/currentPerformanceSettlement/progress.json",
+  "frozenInputs": "artifacts/migration/currentPerformanceSettlement/frozenInputs.json",
+  "runner": "tools/runRandomMotionPerformance.mjs",
+  "entryGpuLimit": 60,
+  "maximumRuns": 2,
+  "runs": [
+    {
+      "id": "twenty",
+      "configuration": "tools/currentPerformanceSettlementTwentyConfig.json",
+      "logPrefix": "artifacts/migration/currentPerformanceSettlement/twentyHost",
+      "maximumRunnerMs": 1110000
+    },
+    {
+      "id": "hundred",
+      "configuration": "tools/currentPerformanceSettlementHundredConfig.json",
+      "logPrefix": "artifacts/migration/currentPerformanceSettlement/hundredHost",
+      "maximumRunnerMs": 1110000
+    }
+  ]
+}

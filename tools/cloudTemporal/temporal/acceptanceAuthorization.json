@@ -1,0 +1,5 @@
+{
+  "state": "exhausted",
+  "maximumLaunches": 1,
+  "decision": "User-approved one launch consumed by run-2026-11-15T00-31-36-289Z; regression failed, no temporal Worker started. Reservation retained; no automatic retry. Original 2/2 remains closed."
+}

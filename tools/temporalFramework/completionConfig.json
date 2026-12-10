@@ -1,0 +1,30 @@
+{
+  "taskDirectory": ".ai/subagents_tasks/2026-11-15/temporal-framework-foundation/completion",
+  "referenceDirectory": ".ai/subagents_tasks/2026-11-15/temporal-framework-foundation/completion/referenceSource",
+  "candidateDirectory": ".ai/subagents_tasks/2026-11-15/temporal-framework-foundation/completion/candidateSource",
+  "buildDirectory": ".tmp/.build/temporalFrameworkCompletion",
+  "outputDirectory": ".ai/subagents_tasks/2026-11-15/temporal-framework-foundation/completion/runs/20261116-completion",
+  "browserExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "timeoutMs": 300000,
+  "maximumEvidenceBytes": 2147483648,
+  "reserveBytes": 402653184,
+  "evidenceRoots": [
+    ".ai/subagents_tasks/2026-11-15/temporal-framework-foundation",
+    ".tmp/.build/temporalFramework",
+    ".tmp/.build/temporalFrameworkCompletion",
+    "tools/temporalFramework",
+    "tests/browser/temporalFramework"
+  ],
+  "metrics": {
+    "displayGate": "same-mode reference/candidate RGBA byte-exact",
+    "binaryGate": "same-mode color/motion/surface/depth byte-exact; all finite",
+    "staticSteps": [16, 17, 18, 19, 20, 21, 22, 23],
+    "stopSteps": [64, 65, 66, 67, 68, 69, 70, 71, 72, 79, 95],
+    "roiSize": 128,
+    "coverageGate": "TAA ROI must contain covered surface and background at every timeline capture",
+    "flicker": "per-channel temporal standard deviation and peak-to-peak in the tracked static edge ROI",
+    "ghost": "RGB error to final Off image in region revealed between Off frame56 and frame95; red mesh mask is R>G+8 and R>B+8, defined independently from TAA output",
+    "convergence": "RGB error to same-mode captured stopped frame95 in fixed final edge ROI; this is a residual observation, not independent ground truth or a complete convergence time",
+    "metricGate": "candidate metrics equal reference metrics; absolute values are observations, not a new quality threshold"
+  }
+}

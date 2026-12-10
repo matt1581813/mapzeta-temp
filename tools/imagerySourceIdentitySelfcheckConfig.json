@@ -1,0 +1,10 @@
+{
+  "productBaseline": "artifacts/migration/distributionAcceptance/checkpoint/sourceSnapshot/manifest.json",
+  "outputDirectory": "artifacts/migration/imagerySourceIdentity/selfcheck/runs",
+  "budgetPath": "artifacts/migration/imagerySourceIdentity/selfcheck/budget.json",
+  "entryGpuLimit": 60,
+  "timeoutMs": 20000,
+  "maximumStartupAttempts": 2,
+  "width": 256,
+  "height": 192
+}

@@ -1,0 +1,25 @@
+<!doctype html><meta charset="utf-8"><title>MapZeta 机位 GPU 工作量诊断</title><link rel="icon" href="data:,">
+<style>html,body{margin:0;overflow:hidden;background:black}#stage{width:100vw;height:100vh}#label{position:fixed;top:10px;left:10px;color:white;background:#000c;padding:12px;font:14px monospace;white-space:pre;pointer-events:none}</style>
+<div id="stage"></div><div id="label">100层机位GPU诊断 · 准备中</div>
+<script type="module">
+const NativeWorker=Worker;window.retired=undefined;window.errors=[];
+/** Observe the diagnostic final envelope before the ordinary protocol decoder,while preserving actual native Worker ownership. */
+window.Worker=class extends NativeWorker{constructor(url,options){super(url,options);if(options?.name==='MapZeta Scene')this.addEventListener('message',event=>{if(event.data.__performanceFinal===true){window.retired=event.data.state;event.stopImmediatePropagation();}});}};
+import * as m from '/dist/mapzeta.js';
+/** Initialize the ordinary public SDK against the source-built diagnostic Scene entry. */
+window.initialize=async config=>{
+  window.viewer=await m.Viewer.create('stage',{width:config.width,height:config.height,pixelRatio:1,workerBaseUrl:'/testAssets/imageryGpuWorkload/',
+    globe:{enableLighting:false,maximumScreenSpaceError:2},rendering:{targetFrameRate:240},
+    clock:{currentTime:m.JulianDate.fromIso8601('2026-10-21T00:00:00Z'),shouldAnimate:false},
+    camera:{view:{destination:m.Cartesian3.fromDegrees(config.longitude,config.latitude,config.altitude),orientation:{heading:0,pitch:-Math.PI/2,roll:0}}},
+    environment:{atmosphere:{enabled:false},sky:false,sunBloom:false},hdrConfiguration:{enabled:false},antiAliasingConfiguration:{mode:'off'}});
+  for(const name of ['error','hdrerror','environmenterror','antiAliasingerror'])viewer.addEventListener(name,event=>window.errors.push(name+': '+event.message));
+  window.layers=[];
+  window.layerCount=config.layerCount??100;for(let index=0;index<window.layerCount;index++){const layer=await viewer.scene.imageryLayers.add({alpha:index===window.layerCount-1&&config.topLayerAlpha!==undefined?config.topLayerAlpha:index===0?config.firstLayerAlpha:config.layerAlpha,source:{type:'url-template',url:config.imagerySources[index===window.layerCount-1&&config.topLayerAlpha!==undefined?config.topLayerSourceIndex:index%config.imagerySources.length],tilingScheme:'web-mercator',maximumLevel:8,hasAlphaChannel:true,tileWidth:256,tileHeight:256}});const layerIndex=index;layer.addEventListener('error',event=>window.errors.push('layer '+layerIndex+' id '+layer.id+': '+event.message));window.layers.push(layer);}
+  await Promise.all(window.layers.map(layer=>layer.readyPromise));
+};
+/** Move the camera through the public API;the command finishes before any measured window. */
+window.setView=async view=>{document.getElementById('label').textContent=window.layerCount+'层机位GPU诊断 · '+view.name+'\n高度 '+(view.height/1000)+' km · 俯仰 '+view.pitchDegrees+'° · 2560×1440 · HDR/AA/大气 Off · 不作为产品优化';await viewer.camera.setView({destination:m.Cartesian3.fromDegrees(view.longitude,view.latitude,view.height),orientation:{heading:0,pitch:view.pitchDegrees*Math.PI/180,roll:0}});};
+/** Apply only existing public layer visibility;configuration commands finish before any measured window. */
+window.showLayers=async count=>{document.getElementById('label').textContent='GPU工作量诊断 · '+count+'个可见影像层\n100→20→1→100 · HDR/AA/大气 Off · 不作为产品优化';for(let index=0;index<window.layers.length;index++)await window.layers[index].configure({show:index<count});};
+</script>

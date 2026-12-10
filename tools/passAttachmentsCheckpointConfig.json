@@ -1,0 +1,65 @@
+{
+  "directory": "artifacts/migration/backendContractAudit/passAttachments",
+  "baseline": "artifacts/migration/renderBundleCache/checkpoint/sourceSnapshot/manifest.json",
+  "regressionProgress": "artifacts/migration/backendContractAudit/passAttachments/regressionProgress.json",
+  "freshGates": 1,
+  "reusedGates": 0,
+  "productChanges": [],
+  "unitLog": "artifacts/migration/backendContractAudit/passAttachments/allCpuFirst.log",
+  "strictLog": "artifacts/migration/backendContractAudit/passAttachments/typecheckAccepted.log",
+  "nodeTests": 1729,
+  "sceneProtocol": 23,
+  "globalRegression": false,
+  "status": "Pass attachment/viewport isolation function accepted;test-only;whole14module/performance migration remains active",
+  "supplemental": [],
+  "inventoryUpdates": [
+    {
+      "number": 5,
+      "status": "1729CPU/Backend34/strict4;actual cached pass/viewport isolation accepted;original93now3equivalent/37APIadaptations/24outsideV1/29pending;wholemodule/14/performance open",
+      "component": {
+        "name": "Actual cached pass attachment/order/viewport isolation",
+        "test": "Native22original+new MRT gates/942080validbytes0differences;actual partial360pixels/default1984additionalpixels;Backend34/allCPU1729/strict4",
+        "implementation": "Test-only;production cache/registry/current pipeline and one originalScene encoder/submit per sequence",
+        "source": "tests/browser/mrtInspection/passAttachmentIsolation.ts",
+        "qualification": "Original13/22 bodies unexecuted;explicit native consumer API adaptation;discarded bytes excluded;no performance claim"
+      }
+    },
+    {
+      "number": 7,
+      "status": "partial:actual fiveMRT/depth-motion and pass/viewport isolation accepted;final14scope/performance audit open",
+      "component": {
+        "name": "Mixed MRT load-clear-store-discard and next native pass isolation",
+        "test": "FiveMRT readonly depth→single no depth→reordered colors;22attachment readbacks exact and finalGPU/request0;all original20gates/three ordinary display branches preserved",
+        "implementation": "Prepared actual native descriptors and production RenderBundle cache;no new productpass/GPUowner",
+        "source": "tests/browser/mrtInspection/passAttachmentIsolation.ts",
+        "qualification": "No normal-Z/stencil/MSAA/user viewport API or full deferred rendering claim"
+      }
+    }
+  ],
+  "retainedSources": [
+    "artifacts/migration/backendContractAudit/passAttachments/plan.md",
+    "artifacts/migration/backendContractAudit/passAttachments/beforePatch/manifest.json",
+    "artifacts/migration/backendContractAudit/passAttachments/reference/sourceIdentity.json",
+    "artifacts/migration/backendContractAudit/passAttachments/reference/WebGPURenderBackendSpec.js",
+    "artifacts/migration/backendContractAudit/passAttachments/firstFailure/sourceManifest.json",
+    "artifacts/migration/backendContractAudit/passAttachments/firstFailure/afterLocationBeforeReleaseFix.ts",
+    "artifacts/migration/backendContractAudit/passAttachments/productIdentity.json",
+    "artifacts/migration/backendContractAudit/passAttachments/assertionMapping.json",
+    "artifacts/migration/backendContractAudit/assertionMapping.json",
+    "docs/acceptance/gpuPassAttachments.md"
+  ],
+  "unfavorableEvidence": [
+    "artifacts/migration/backendContractAudit/passAttachments/mrtFirst.log",
+    "artifacts/migration/backendContractAudit/passAttachments/typecheckReleaseFailure.log",
+    "artifacts/migration/backendContractAudit/passAttachments/firstFailure/sourceManifest.json",
+    "artifacts/migration/mrtInspection/browser/2026-11-01T06-48-26-621Z/results.json"
+  ],
+  "notRun": [
+    "Original93Jasmine bodies notrun;29remainingBackend/whole14scope audit open",
+    "No new product/FPS/GC/native-unregister/ACK/100layer/long performance acceptance",
+    "Arbitrary legacy beginPass/dynamicState/snapshot replay APIs not restored;discard content not declared deterministic",
+    "No129layer/Low128adoption/mobile60FPS/MSAA/stencilproduct acceptance"
+  ],
+  "rollback": "Product has no changes.Restore the three changed test/runner files from beforePatch;new passAttachmentIsolation.ts can remain unimported.Preserve failures and sources;any removal uses same-disk safe recovery.",
+  "baselineQualification": "ParentRenderBundle checkpoint contains1714declaredfiles and491product/coreinputs;this slice changes no product/core/ordinarybuild bytes,only tests/tools/docs/evidence."
+}

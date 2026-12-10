@@ -1,0 +1,83 @@
+{
+  "directory": "artifacts/migration/renderBundleCache",
+  "baseline": "artifacts/migration/uniformUploadRanges/checkpoint/sourceSnapshot/manifest.json",
+  "regressionProgress": "artifacts/migration/renderBundleCache/regressionProgress.json",
+  "freshGates": 7,
+  "reusedGates": 0,
+  "productChanges": [
+    "src/render/globe/imagery/ImagerySurfaceDraw.ts",
+    "src/render/gpu/IndexedDraw.ts",
+    "src/render/gpu/IndexedRenderBundleCache.ts",
+    "src/render/gpu/WebGPUBackend.ts"
+  ],
+  "unitLog": "artifacts/migration/renderBundleCache/allCpuAccepted.log",
+  "strictLog": "artifacts/migration/renderBundleCache/typecheckOffReference.log",
+  "nodeTests": 1728,
+  "sceneProtocol": 23,
+  "globalRegression": false,
+  "status": "RenderBundle encoding/cache function accepted;whole14module/performance migration remains active",
+  "supplemental": [],
+  "inventoryUpdates": [
+    {
+      "number": 5,
+      "status": "1728CPU/Backend33/strict4;native indexed draw/range cache accepted with7freshrelatedgroups;original93now3equivalent/35APIadaptation/24outsideV1/31pending;wholemodule/14audit/performance open",
+      "component": {
+        "name": "Current-working-set native RenderBundle cache",
+        "test": "Original16/18/19/20/23/24/25APIadaptations;33Backend tests,1728allCPU/strict4;model1record+32newsubmits0newbundles;real5MRTreadonly/two-draw bytes;bothHDR Off/TAA sameframe5529600bytes0diff;bothoriginalqualitygates",
+        "implementation": "OneSceneWorker cache and current-native resource index;original pass/encoder/submit retained;ordered imagery batch range;only actual state changes rerecord",
+        "source": "src/render/gpu/IndexedRenderBundleCache.ts",
+        "qualification": "OriginalJasmine bodies notexecuted;sample4/stencil changes CPU-only;independent PNG differences preserved;noFPS/GC/long-tail claim"
+      }
+    },
+    {
+      "number": 14,
+      "status": "partial:official/native and optimized20budgets terminal;bounded stop-observer/uniform-range/RenderBundle functional evidence accepted;cross-run display equivalence/final14scope and optimized100performance pending",
+      "component": {
+        "name": "Same-frame cached versus exact frozen direct encoding oracle",
+        "test": "ActualCesium+UE Off/TAA color/motion/surface/depth within4realframes,5529600bytes exact;actualnonzerooutputs;source-bound failed probes retained",
+        "implementation": "Generated original pre-cache body/test-only attachments;oneoriginalsubmit,zero new product probe imports",
+        "source": "tests/browser/renderBundleCache/compareSurfaceEncoding.ts",
+        "qualification": "Probe cold-loan/rg32float stride failures retained;cross-run CesiumOff max1byte and unaligned temporal PNG differences remain unqualified"
+      }
+    }
+  ],
+  "retainedSources": [
+    "artifacts/migration/renderBundleCache/plan.md",
+    "artifacts/migration/renderBundleCache/beforePatch/manifest.json",
+    "artifacts/migration/renderBundleCache/beforeNativeAdaptation/manifest.json",
+    "artifacts/migration/renderBundleCache/beforeReferenceProbe/manifest.json",
+    "artifacts/migration/renderBundleCache/reference/manifest.json",
+    "artifacts/migration/renderBundleCache/reference/directEncoding.json",
+    "artifacts/migration/renderBundleCache/reference/assertionMappingBefore.json",
+    "artifacts/migration/renderBundleCache/assertionMapping.json",
+    "artifacts/migration/backendContractAudit/assertionMapping.json",
+    "artifacts/migration/renderBundleCache/candidateProduct/manifest.json",
+    "artifacts/migration/renderBundleCache/redReproduction/sourceManifest.json",
+    "artifacts/migration/renderBundleCache/sameFrameReferenceProgress.json",
+    "artifacts/migration/renderBundleCache/pixelAndEncodingComparison.json",
+    "artifacts/migration/renderBundleCache/pixelAndEncodingComparisonUnqualified.json",
+    "artifacts/migration/renderBundleCache/crossRunPngDifference.json",
+    "docs/acceptance/renderBundleCache.md",
+    "tools/recordMigrationCheckpoint.mjs"
+  ],
+  "unfavorableEvidence": [
+    "artifacts/migration/renderBundleCache/cpuRed.log",
+    "artifacts/migration/renderBundleCache/cpuRedReproduced.log",
+    "artifacts/migration/renderBundleCache/typecheckFirst.log",
+    "artifacts/migration/renderBundleCache/sceneFrameGraphFirst.log",
+    "artifacts/migration/renderBundleCache/typecheckReferenceFirst.log",
+    "artifacts/migration/renderBundleCache/temporalEnvironmentReference.log",
+    "artifacts/migration/renderBundleCache/temporalEnvironmentReferenceFrameLease.log",
+    "artifacts/migration/renderBundleCache/crossRunPngDifference.json",
+    "artifacts/migration/renderBundleCache/sameFrameReferenceProgress.json"
+  ],
+  "notRun": [
+    "Not full native regression;seven related groups only",
+    "Original93Jasmine body notrun;31Backend cases andwhole14module audit remain",
+    "No new FPS/GC/native-unregister/ACK or ten-minute/100layer performance run",
+    "Independent-run full PNG byte identity notestablished;retain staticmax1byte and temporal/clock differences",
+    "No mobile60FPS/sample4-stencil product/129layer/Low128adoption acceptance"
+  ],
+  "rollback": "Restore Backend/IndexedDraw/ImagerySurfaceDraw from beforePatch/manifest.json and rebuild3ordinaryentries;unimported newcache may stay for evidence or use safe same-disk recovery if removed.Tests restore beforePatch/beforeNativeAdaptation;keep all failed probes and archivedsources.",
+  "baselineQualification": "Prior uniformUploadRanges snapshot covers declared source/test/tool/doc/skill/dist closure;exact product differences are4assertedpaths including1new file.All newnonproductpaths in this slice are separately classified as diagnostic/reference/documentation,not product implementation."
+}

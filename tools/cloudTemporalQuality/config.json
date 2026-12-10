@@ -1,0 +1,21 @@
+{
+  "taskDirectory": ".ai/subagents_tasks/2026-11-16/cloud-temporal-quality",
+  "stage": ".tmp/.build/cloudTemporalQuality",
+  "nativeBudgetFile": "nativeCorrectionBudget.json",
+  "nativeApprovalFile": "nativeCorrectionApproval.json",
+  "nativeProfile": "correctedProfile",
+  "deadlineMs": 300000,
+  "maximumRetainedBytes": 2147483648,
+  "launchReserveBytes": 134217728,
+  "gpuBlockPercent": 60,
+  "browserExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "strictProjects": ["tsconfig.main.json", "tsconfig.render.json", "tsconfig.resource.json", "tsconfig.tests.json"],
+  "cpuEntries": [
+    "tests/render/volume/cloudTemporal/temporal/CloudTemporal.test.mjs",
+    "tests/render/volume/cloudTemporal/CloudViewPass.test.mjs",
+    "tests/render/volume/cloudTemporal/FixtureSurface.test.mjs",
+    "tests/render/volume/cloudScene/CloudFrameCoordinates.test.mjs",
+    "tests/render/volume/cloudPass/CloudEnvironment.test.mjs"
+  ],
+  "thresholds": {"pixelAbsolute": 0.00001, "pixelRelative": 0.0001, "pngByte": 1}
+}

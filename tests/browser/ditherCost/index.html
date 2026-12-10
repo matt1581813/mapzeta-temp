@@ -1,0 +1,15 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>MapZeta 蓝噪声开销</title><link rel="icon" href="data:,"><style>body{margin:0;background:#000}canvas{width:100vw;height:100vh}pre{position:fixed;top:8px;left:8px;background:#000c;color:white;font:14px monospace;white-space:pre-wrap}</style><canvas></canvas><pre id="log">MapZeta · 完整 UE 输出着色器开销 · 准备中</pre>
+<script type="module">
+/** Transfer the real full-size canvas; the sole Worker runs actual product and frozen baseline shaders. */
+window.startCost=async function(width,height){
+ const canvas=document.querySelector('canvas');canvas.width=width;canvas.height=height;
+ const offscreen=canvas.transferControlToOffscreen(),worker=new Worker('/testAssets/ditherCost/worker.js',{type:'module'});
+ window.result=await new Promise((resolve,reject)=>{
+  /** Publish bounded progress without touching product frames or GPU resources. */
+  worker.onmessage=event=>{if(event.data.type==='progress'){document.getElementById('log').textContent='MapZeta · 完整 UE 输出着色器开销 · '+width+'×'+height+'\n批次 '+event.data.round+'/12';return;}worker.terminate();event.data.type==='failure'?reject(new Error(event.data.message)):resolve(event.data.result);};
+  /** Preserve native Worker failures instead of replacing them with successful timing. */
+  worker.onerror=event=>{worker.terminate();reject(new Error(event.message));};worker.postMessage({canvas:offscreen,width,height},[offscreen]);
+ });
+ return window.result;
+};
+</script></html>

@@ -1,0 +1,26 @@
+{
+  "taskId": "2026-11-15/buffer-pool-native",
+  "taskDirectory": ".ai/subagents_tasks/2026-11-15/buffer-pool-native",
+  "artifactDirectory": "artifacts/migration/gpuBufferPoolNative",
+  "buildDirectory": ".tmp/.build/browserTests/gpuBufferPoolNative",
+  "profileDirectory": ".tmp/.build/gpuBufferPoolNative/profiles",
+  "browserExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "headless": true,
+  "authorizationFile": ".ai/subagents_tasks/2026-11-15/buffer-pool-native/executionAuthorization.json",
+  "budgetStateFile": ".ai/subagents_tasks/2026-11-15/buffer-pool-native/budgetState.json",
+  "exclusiveFile": ".ai/subagents_tasks/2026-11-15/buffer-pool-native/executionClaim.json",
+  "deadlineMs": 300000,
+  "budget": {
+    "browserLaunches": 1,
+    "devices": 2,
+    "scenarios": 10,
+    "submitsPerScenario": 8,
+    "totalSubmits": 80,
+    "livePoolBanks": 2,
+    "cumulativePoolBanks": 8,
+    "bankBytes": 65536,
+    "extraBufferBytes": 65536,
+    "singleExtraBufferBytes": 16384,
+    "evidenceBytes": 16777216
+  }
+}

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WindowsPerformanceRecorder Version="1.0" Author="MapZeta">
+  <Profiles>
+    <SystemCollector Id="MapZetaModelGapSystem" Name="MapZeta model gap bounded CPU">
+      <BufferSize Value="128" /><Buffers Value="1024" />
+    </SystemCollector>
+    <SystemProvider Id="MapZetaModelGapKernel">
+      <Keywords><Keyword Value="ProcessThread" /><Keyword Value="Loader" /><Keyword Value="SampledProfile" /><Keyword Value="CSwitch" /><Keyword Value="ReadyThread" /></Keywords>
+      <Stacks><Stack Value="SampledProfile" /></Stacks>
+    </SystemProvider>
+    <Profile Id="MapZetaModelGap.Verbose.Memory" Name="MapZetaModelGap" Description="One bounded model gap; memory ring and CPU sampling stacks" LoggingMode="Memory" DetailLevel="Verbose">
+      <Collectors><SystemCollectorId Value="MapZetaModelGapSystem"><SystemProviderId Value="MapZetaModelGapKernel" /></SystemCollectorId></Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>

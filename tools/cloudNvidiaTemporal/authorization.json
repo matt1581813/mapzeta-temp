@@ -1,0 +1,10 @@
+{
+  "state": "consumed",
+  "task": "2026-11-15/cloud-nvidia-temporal-acceptance",
+  "revision": 2,
+  "maximumLaunches": 1,
+  "deadlineMs": 300000,
+  "decision": "2026-11-15: user requested continuation of cloud temporal validation and answered increase evidence disk to 2G. Main review permits one NVIDIA component launch, at most 300 seconds, under the renewed closure and unchanged Node memory limit.",
+  "executionClosureSHA": "5fc0e9a82cc5f5f9f4b6cb161c6c9f66e0d436b4bdd3f1cc6a6223eb854008a5",
+  "note": "Consumed by run-2026-11-15T11-58-32-119Z: regression passed, temporal failed with an evidence-attachment error masking the primary diagnostic. Browser and both Workers closed. No further native launch authorized. Cumulative disk remains 2147483648 bytes; original failed evidence and reservations must remain intact."
+}

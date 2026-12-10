@@ -1,0 +1,15 @@
+{
+  "taskDirectory": ".ai/subagents_tasks/2026-11-15/nanite-shared-working-set",
+  "outputDirectory": "C:/gitcode/web/mapzeta/artifacts/migration/naniteSharedWorkingSet",
+  "encodedDirectory": "D:/aitmp/mapzeta-nanite/artifacts/migration/naniteUe/2026-11-12-streaming-format-chunks/encoded",
+  "sidecarDirectory": "C:/gitcode/web/mapzeta/artifacts/migration/naniteSharedWorkingSetData/sidecars",
+  "sourceOracle": "C:/gitcode/web/mapzeta/artifacts/migration/naniteUe/2026-11-10-03/assets/spatial32-parts/part03.glb",
+  "resources": ["mesh89", "mesh90"],
+  "browserExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "requiredVendor": "nvidia",
+  "timeoutMs": 240000,
+  "maximumPreparations": 1,
+  "maximumBrowserRuns": 1,
+  "maximumGeometryBytes": 4194304,
+  "maximumEvidenceBytes": 134217728
+}

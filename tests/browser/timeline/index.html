@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MapZeta · Cesium 时间刻度条移植验收</title><link rel="icon" href="data:,">
+<style>body{margin:0;background:#141a24;color:#eee;font:12px sans-serif}#stage{position:relative}#label{position:absolute;left:16px;top:12px;pointer-events:none}#reference{position:absolute;left:-20000px;height:27px;font:12px sans-serif}</style>
+<div id="stage"></div><div id="label">MapZeta · Timeline 功能验收 · 本地 glTF · 无外网</div><div id="reference"></div>
+<script type="module">
+window.m=await import('/dist/mapzeta.js');window.ref=await import('/testAssets/timeline/reference.js');
+window.errors=[];window.commands=[];window.workers=[];window.retired=[];window.held=[];const NativeWorker=window.Worker;
+/** Observe actual channels and termination without replacing either Worker implementation. */
+window.Worker=class extends NativeWorker{
+  constructor(url,options){super(url,options);this.scene=options?.name==='MapZeta Scene';workers.push({url:String(url),terminated:false});this.record=workers.at(-1);this.addEventListener('message',event=>{if(event.data.__clockFinal){retired.push(event.data.state);event.stopImmediatePropagation();}else if(window.holdClockReplies&&event.data.requestId===window.heldClockId){held.push({worker:this,data:event.data});event.stopImmediatePropagation();}});}
+  postMessage(message,transfer){if(this.scene){commands.push({type:message.type,configuration:message.configuration,enabled:message.enabled});if(window.holdClockReplies&&message.type==='configureClock')window.heldClockId=message.requestId;}super.postMessage(message,transfer??[]);}
+  terminate(){this.record.terminated=true;super.terminate();}
+};
+/** Create the actual Viewer with optional Timeline and a fixed,lossless TAI interval. */
+window.initialize=async function(width,height,probe=false){
+  window.start=m.JulianDate.fromIso8601('2026-10-21T00:00:00Z');window.stop=m.JulianDate.addDays(start,1,new m.JulianDate());
+  const anchor=m.Cartesian3.fromDegrees(116.3913,39.9075,50),matrix=m.Transforms.headingPitchRollToFixedFrame(anchor,new m.HeadingPitchRoll(0,0,0));
+  const destination=m.Matrix4.multiplyByPoint(matrix,new m.Cartesian3(30,-45,35),new m.Cartesian3());
+  window.viewer=await m.Viewer.create('stage',{width,height,pixelRatio:1,timeline:true,globe:false,rendering:{targetFrameRate:240},clock:{startTime:start,stopTime:stop,currentTime:start,shouldAnimate:false},camera:{view:{destination,orientation:{heading:Math.atan2(-30,45),pitch:-Math.atan2(35,Math.hypot(30,45)),roll:0}}},...(probe?{workerBaseUrl:'/testAssets/timeline/'}:{})});
+  viewer.addEventListener('error',event=>errors.push(event.message));
+  await viewer.scene.models.load({url:new URL('/tests/browser/temporalQuality/fixtures/diagonal.gltf',location.href).href,modelMatrix:matrix,scale:10});
+  window.nativeClock=new ref.Clock({startTime:start,stopTime:stop,currentTime:start,shouldAnimate:false});
+  document.getElementById('reference').style.width=width+'px';
+  window.original=new ref.Timeline(document.getElementById('reference'),nativeClock);
+  return viewer.inspect();
+};
+/** Capture actual widget output;normalizing its CSS namespace is the sole comparison adaptation. */
+window.compareTics=function(){return {original:original._timeBarEle.innerHTML.replaceAll('cesium-timeline-','mapzeta-timeline-'),candidate:viewer.timeline.container.querySelector('.mapzeta-timeline-bar').innerHTML};};
+/** Exercise the unchanged original one-pixel constructor/resize/destroy assertion with a real ClockHandle. */
+window.originalSanity=function(){const container=document.createElement('span');Object.assign(container.style,{display:'block',width:'1px',height:'1px'});document.body.append(container);const widget=new m.Timeline(container,viewer.clock);widget.resize();const before=widget.isDestroyed();widget.destroy();const after=widget.isDestroyed();container.remove();return {before,after};};
+</script></html>

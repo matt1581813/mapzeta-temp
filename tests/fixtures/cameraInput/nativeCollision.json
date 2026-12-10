@@ -1,0 +1,970 @@
+{
+  "basis": "Unmodified original adjustHeightForTerrain plus original Camera; only external height result timing is controlled, no MapZeta algorithm",
+  "reference": {
+    "path": "artifacts/migration/cameraInput/reference/nativeZoomReference.mjs",
+    "sha256": "f2688a0443c4e7a24dc2f67aa2912013fe41cc4c7bc3ffc74a7c76269547930d",
+    "bytes": 3554792
+  },
+  "samples": [
+    {
+      "name": "ground-converges-without-input",
+      "steps": [
+        {
+          "time": 1000,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 100
+        },
+        {
+          "time": 1017,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 190
+        },
+        {
+          "time": 1034,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 271
+        },
+        {
+          "time": 1051,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 343.9
+        },
+        {
+          "time": 1068,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 409.51
+        },
+        {
+          "time": 1085,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 468.55899999999997
+        },
+        {
+          "time": 1102,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 521.7031
+        },
+        {
+          "time": 1119,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 569.53279
+        },
+        {
+          "time": 1136,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 612.579511
+        },
+        {
+          "time": 1153,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 651.3215599
+        },
+        {
+          "time": 1170,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 686.18940391
+        },
+        {
+          "time": 1187,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 717.570463519
+        },
+        {
+          "time": 1204,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 745.8134171670999
+        },
+        {
+          "time": 1221,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 771.23207545039
+        },
+        {
+          "time": 1238,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 794.108867905351
+        },
+        {
+          "time": 1255,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 814.6979811148159
+        },
+        {
+          "time": 1272,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 833.2281830033343
+        },
+        {
+          "time": 1289,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 849.9053647030008
+        },
+        {
+          "time": 1306,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 864.9148282327008
+        },
+        {
+          "time": 1323,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 878.4233454094307
+        },
+        {
+          "time": 1340,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 890.5810108684876
+        },
+        {
+          "time": 1357,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 901.5229097816389
+        },
+        {
+          "time": 1374,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 911.3706188034749
+        },
+        {
+          "time": 1391,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        },
+        {
+          "time": 1408,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        },
+        {
+          "time": 1425,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        },
+        {
+          "time": 1442,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        },
+        {
+          "time": 1459,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        },
+        {
+          "time": 1476,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        },
+        {
+          "time": 1493,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        },
+        {
+          "time": 1510,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        },
+        {
+          "time": 1527,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        },
+        {
+          "time": 1544,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        },
+        {
+          "time": 1561,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        },
+        {
+          "time": 1578,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        }
+      ]
+    },
+    {
+      "name": "ground-arrives-changes-and-retires",
+      "steps": [
+        {
+          "time": 1000,
+          "groundHeight": null,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 0
+        },
+        {
+          "time": 1017,
+          "groundHeight": null,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 0
+        },
+        {
+          "time": 1034,
+          "groundHeight": null,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 0
+        },
+        {
+          "time": 1051,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 100
+        },
+        {
+          "time": 1068,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 190
+        },
+        {
+          "time": 1085,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 271
+        },
+        {
+          "time": 1102,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 343.9
+        },
+        {
+          "time": 1119,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 409.51
+        },
+        {
+          "time": 1136,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 468.55899999999997
+        },
+        {
+          "time": 1153,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 521.7031
+        },
+        {
+          "time": 1170,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 569.53279
+        },
+        {
+          "time": 1187,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 612.579511
+        },
+        {
+          "time": 1204,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 651.3215599
+        },
+        {
+          "time": 1221,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 686.18940391
+        },
+        {
+          "time": 1238,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 717.570463519
+        },
+        {
+          "time": 1255,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 745.8134171670999
+        },
+        {
+          "time": 1272,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 771.23207545039
+        },
+        {
+          "time": 1289,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 794.108867905351
+        },
+        {
+          "time": 1306,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 814.6979811148159
+        },
+        {
+          "time": 1323,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 833.2281830033343
+        },
+        {
+          "time": 1340,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 849.9053647030008
+        },
+        {
+          "time": 1357,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 864.9148282327008
+        },
+        {
+          "time": 1374,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 878.4233454094307
+        },
+        {
+          "time": 1391,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 890.5810108684876
+        },
+        {
+          "time": 1408,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 901.5229097816389
+        },
+        {
+          "time": 1425,
+          "groundHeight": 1000,
+          "position": [
+            6378147,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 911.3706188034749
+        },
+        {
+          "time": 1442,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        },
+        {
+          "time": 1459,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        },
+        {
+          "time": 1476,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        },
+        {
+          "time": 1493,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        },
+        {
+          "time": 1510,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        },
+        {
+          "time": 1527,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        },
+        {
+          "time": 1544,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        },
+        {
+          "time": 1561,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        },
+        {
+          "time": 1578,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        },
+        {
+          "time": 1595,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        },
+        {
+          "time": 1612,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        },
+        {
+          "time": 1629,
+          "groundHeight": 1000,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1000
+        },
+        {
+          "time": 1646,
+          "groundHeight": 1200,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1020
+        },
+        {
+          "time": 1663,
+          "groundHeight": 1200,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1038
+        },
+        {
+          "time": 1680,
+          "groundHeight": 1200,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1054.2
+        },
+        {
+          "time": 1697,
+          "groundHeight": 1200,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1068.78
+        },
+        {
+          "time": 1714,
+          "groundHeight": 1200,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1081.902
+        },
+        {
+          "time": 1731,
+          "groundHeight": 1200,
+          "position": [
+            6379138,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1093.7118
+        },
+        {
+          "time": 1748,
+          "groundHeight": 1200,
+          "position": [
+            6379338,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1200
+        },
+        {
+          "time": 1765,
+          "groundHeight": 1200,
+          "position": [
+            6379338,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1200
+        },
+        {
+          "time": 1782,
+          "groundHeight": 1200,
+          "position": [
+            6379338,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1200
+        },
+        {
+          "time": 1799,
+          "groundHeight": 1200,
+          "position": [
+            6379338,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1200
+        },
+        {
+          "time": 1816,
+          "groundHeight": 1200,
+          "position": [
+            6379338,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1200
+        },
+        {
+          "time": 1833,
+          "groundHeight": 1200,
+          "position": [
+            6379338,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1200
+        },
+        {
+          "time": 1850,
+          "groundHeight": 1200,
+          "position": [
+            6379338,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1200
+        },
+        {
+          "time": 1867,
+          "groundHeight": 1200,
+          "position": [
+            6379338,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1200
+        },
+        {
+          "time": 1884,
+          "groundHeight": 1200,
+          "position": [
+            6379338,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1200
+        },
+        {
+          "time": 1901,
+          "groundHeight": 1200,
+          "position": [
+            6379338,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1200
+        },
+        {
+          "time": 1918,
+          "groundHeight": 1200,
+          "position": [
+            6379338,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1200
+        },
+        {
+          "time": 1935,
+          "groundHeight": 1200,
+          "position": [
+            6379338,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1200
+        },
+        {
+          "time": 1952,
+          "groundHeight": 1200,
+          "position": [
+            6379338,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1200
+        },
+        {
+          "time": 1969,
+          "groundHeight": 1200,
+          "position": [
+            6379338,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1200
+        },
+        {
+          "time": 1986,
+          "groundHeight": 200,
+          "position": [
+            6379338,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1100
+        },
+        {
+          "time": 2003,
+          "groundHeight": null,
+          "position": [
+            6379338,
+            0,
+            0
+          ],
+          "lastGlobeHeight": 1100
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,81 @@
+{
+  "directory": "artifacts/migration/imageryBatchReplay",
+  "baseline": "artifacts/migration/imagerySourceIdentity/checkpoint/sourceSnapshot/manifest.json",
+  "regressionProgress": "artifacts/migration/imageryBatchReplay/regression/progress.json",
+  "freshGates": 4,
+  "reusedGates": 0,
+  "productChanges": [
+    "src/render/features/environment/NaturalEnvironment.ts",
+    "src/render/runtime/SceneWorkerRuntime.ts",
+    "src/render/globe/imagery/ImagerySurfaceDraw.ts"
+  ],
+  "unitLog": "artifacts/migration/imageryBatchReplay/allCpuRetained.log",
+  "strictLog": "artifacts/migration/imageryBatchReplay/typecheckRetained.log",
+  "nodeTests": 1761,
+  "sceneProtocol": 23,
+  "globalRegression": false,
+  "status": "Raw imagery floating accumulation and bounded pipeline lifetime accepted:1761CPU/strict4/threeentries/fourfreshnative;original100workflow and purecomposition overhead/currentdistribution/performance remain open",
+  "supplemental": [],
+  "inventoryUpdates": [
+    {
+      "number": 10,
+      "status": "partial:real texels reproduce11level batch error;FP16candidate1level and rawpipeline lifetime/fouraffectednative accepted;original100workflow still pending",
+      "component": {
+        "name": "Raw imagery FP16 accumulation and producer-owned floating pipeline lifetime",
+        "test": "Actual101/15batch fixed30sources/300associations red11,candidate1/exactrestore/resize0;new real production handle red-to-green;1761CPU/fouraffectednative current3file cohort",
+        "implementation": "Scene attachment requests existing rawFP16/fusedcompatibilityoutput;no HDR activation/extraGPUowner/frame driver/waits;one lazy pipeline reference retires with program",
+        "source": "src/render/features/environment/NaturalEnvironment.ts",
+        "qualification": "Bigrealinput candidate belongs to prior2filecohort;current thirdfile onlycache reference covered by currentCPU/fournative.Original live event source bytes and current original100workflow not fully closed;M10.4/M10.5 stayopen."
+      }
+    },
+    {
+      "number": 14,
+      "status": "partial:precision repair current1761CPU/strict4/fourfunctionalnative;performance and postpatch packageddelivery remain open",
+      "component": {
+        "name": "Source-bound native precision repair and current ownership/rollback evidence",
+        "test": "Actual productViewer/Scene+Resource/Offscreen/nativeRAF/2passes1encoder1submit;HDRdisabled,removeGlobe returnsdirect/resource0/twoactualclosures;fourcurrentnative regressions",
+        "implementation": "Current492product/core inputs,three product edits,core unchanged;primary2560x1440 and fixed28.125MiB color target",
+        "source": "tools/runImageryCompositionCandidate.mjs",
+        "qualification": "No newFPS/GC/longtail/mobile60claim;closed budgets stayterminal. Old privateSDK archives retain prepatch acceptance only;current pack verification remains required."
+      }
+    }
+  ],
+  "retainedSources": [
+    "artifacts/migration/imageryBatchReplay/plan.md",
+    "artifacts/migration/imageryBatchReplay/candidatePlan.md",
+    "artifacts/migration/imageryBatchReplay/beforePatch/src/render/features/environment/NaturalEnvironment.ts",
+    "artifacts/migration/imageryBatchReplay/beforePatch/src/render/runtime/SceneWorkerRuntime.ts",
+    "artifacts/migration/imageryBatchReplay/beforePatch/src/render/globe/imagery/ImagerySurfaceDraw.ts",
+    "artifacts/migration/imageryBatchReplay/beforePatch/tools/runOrdinaryCesiumHdrAcceptance.mjs",
+    "artifacts/migration/imageryBatchReplay/beforePatch/tools/runOrdinaryUnrealHdrAcceptance.mjs",
+    "artifacts/migration/imageryBatchReplay/rawPipelineUnitConfig.json",
+    "artifacts/migration/imageryBatchReplay/rawPipelineRed.log",
+    "artifacts/migration/imageryBatchReplay/rawPipelineGreen.log",
+    "artifacts/migration/imageryBatchReplay/budget.json",
+    "artifacts/migration/imageryBatchReplay/candidate/budget.json",
+    "artifacts/migration/imageryBatchReplay/runs/2026-11-01T17-02-03-380Z/results.json",
+    "artifacts/migration/imageryBatchReplay/runs/2026-11-01T17-02-03-380Z/testBuildMetadata.json",
+    "artifacts/migration/imageryBatchReplay/runs/2026-11-01T17-02-03-380Z/inputs/fixture.json",
+    "artifacts/migration/imageryBatchReplay/candidate/runs/2026-11-01T17-21-12-908Z/results.json",
+    "artifacts/migration/imageryBatchReplay/candidate/runs/2026-11-01T17-21-12-908Z/testBuildMetadata.json",
+    "docs/acceptance/imageryCompositionPrecision.md"
+  ],
+  "unfavorableEvidence": [
+    "artifacts/migration/imageryBatchReplay/runs/2026-11-01T17-02-03-380Z/results.json",
+    "artifacts/migration/imageryBatchReplay/typecheck.log",
+    "artifacts/migration/ordinaryCesiumHdr/browser/2026-11-01T17-24-52-388Z/results.json",
+    "artifacts/migration/ordinaryCesiumHdr/browser/2026-11-01T17-27-58-339Z/results.json",
+    "artifacts/migration/imageryBatchReplay/rawPipelineRed.log",
+    "artifacts/migration/imageryGpuWorkload/runs/2026-11-01T14-20-14-058Z/results.json"
+  ],
+  "notRun": [
+    "Fourfresh current functional groups,not fresh113global native regression",
+    "The101/15bigtexture candidate validated the twofileprecision cohort;the subsequent rawpipeline reference has current1761CPU/fouraffectednative coverage,not another terminated candidate replay",
+    "No postpatch original100-20-1-100 wholeScene recovery;M10.4/M10.5 remainopen",
+    "Pureimagery effect currently still calls celestial/light update;check real dependency/overhead before final performance acceptance",
+    "No new20/native/uniform96/100long,GC/FPS/tail/mobile60 or nativeUnregister/Present causal acceptance;no129",
+    "PrivateSDK/core archives were accepted before these3source edits;current independent package verification remainsrequired"
+  ],
+  "rollback": "First verify later user edits,then restore only3productfiles from beforePatch;keep archived inputs/failures. No rollback/deletion/commit/push performed;new tools are not ordinary imports.Removal only same-disk safe recovery.",
+  "baselineQualification": "1992file diagnostic snapshot/492product-core inputs;oldsourcefingerprint identical cachedrestore was not oldroot proof. New baseline validred11 and twofilecandidate1 retained in own frozen cohorts;current3fileCPU/4native checkpoint is separate."
+}

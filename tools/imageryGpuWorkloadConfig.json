@@ -1,0 +1,17 @@
+{
+  "productBaseline": "artifacts/migration/distributionAcceptance/checkpoint/sourceSnapshot/manifest.json",
+  "outputDirectory": "artifacts/migration/imageryGpuWorkload/runs",
+  "budgetPath": "artifacts/migration/imageryGpuWorkload/budget.json",
+  "sceneConfig": "tools/optimizedCesiumHundredMapzetaFunctionalConfig.json",
+  "visibleLayerOrder": [100, 20, 1, 100],
+  "frames": 64,
+  "warmupFrames": 32,
+  "maximumPassesPerFrame": 8,
+  "initializationTimeoutMs": 180000,
+  "phaseTimeoutMs": 180000,
+  "captureTimeoutMs": 15000,
+  "watchdogMs": 780000,
+  "entryGpuLimit": 60,
+  "testName": "100层影像GPU工作量诊断 · 单轮256测量帧 · 非性能验收",
+  "functionalOnly": true
+}

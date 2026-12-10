@@ -1,0 +1,86 @@
+{
+  "directory": "artifacts/migration/distributionAcceptance",
+  "baseline": "artifacts/migration/modelMatrixPackageInterop/checkpoint/sourceSnapshot/manifest.json",
+  "regressionProgress": "artifacts/migration/distributionAcceptance/progress.json",
+  "freshGates": 1,
+  "reusedGates": 0,
+  "productChanges": [],
+  "unitLog": "artifacts/migration/modelMatrixPackageInterop/allCpu.log",
+  "strictLog": "artifacts/migration/distributionAcceptance/typecheck.log",
+  "nodeTests": 1760,
+  "sceneProtocol": 23,
+  "globalRegression": false,
+  "supplemental": [],
+  "status": "Independent private SDK/core distribution accepted;actual pack/install/strict consumer/default Worker-XYS/model/lifecycle/fresh strict4;492product-core unchanged;M14.3 and M14.5 performance open",
+  "inventoryUpdates": [
+    {
+      "number": 8,
+      "status": "static opaque model/foreign coreMatrix4/public package create-configure/highlow/bothHDR-TAA functionality accepted;overall performance remains",
+      "component": {
+        "name": "Actual independently installed SDK/core model matrix input",
+        "test": "Pack/install/strict consumer/actual default dualWorker/native model create-update-restore-resize-destroy",
+        "implementation": "No src/core edits;the previously accepted16double matrix boundary remains;492source identities verified",
+        "qualification": "192x192 distribution functionality,not model PBR/transparent/animation or primary-resolution performance"
+      }
+    },
+    {
+      "number": 14,
+      "status": "113prepatchglobal+5affectednative/earlier1760CPU;newprivateSDK-corepack-install/strict4/native distribution accepted;M14.3 and M14.5 performance notaccepted",
+      "component": {
+        "name": "Source-bound paired private archives and actual independent consumer",
+        "test": "Actual missing119red then candidate and finalnative passes;newstrict4;all121SDK/259corefiles installed SHA checked;real defaultWorkers/XYS/foreignMatrix4/pixels/closure",
+        "implementation": "Root package dist whitelist;fresh staged three graphs/chunks/declarations/assets/notices;no product rendering or scheduling changes",
+        "qualification": "M14.4accepted;no newfullCPU/global113/performance samples;original100performance remainsunaccepted;SceneWorker soleGPU-render owner"
+      }
+    }
+  ],
+  "retainedSources": [
+    "package.json",
+    "package-lock.json",
+    ".gitignore",
+    "AGENTS.md",
+    "artifacts/migration/distributionAcceptance/releaseManifest.json",
+    "artifacts/migration/distributionAcceptance/moonDelivery.json",
+    "artifacts/migration/distributionAcceptance/distributionFinal.log",
+    "artifacts/migration/distributionAcceptance/typecheck.log",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-43-28-565Z/results.json",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-43-28-565Z/packCoverage.json",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-43-28-565Z/inputSnapshot/manifest.json",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-43-28-565Z/inputSnapshot/package.json",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-44-33-927Z/results.json",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-49-36-596Z/results.json",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-49-36-596Z/browser.json",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-49-36-596Z/buildMetadata.json",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-49-36-596Z/inputSnapshot/manifest.json",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-49-36-596Z/expectedSdkFiles.json",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-49-36-596Z/packCoverage.json",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-49-36-596Z/consumerPackageLock.json",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-49-36-596Z/consumerNode.stdout.log",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-49-36-596Z/independentMath.js",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-49-36-596Z/independentMathBuild.json",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-49-36-596Z/sdkPack-archive.json",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-49-36-596Z/corePack-archive.json",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-49-36-596Z/visible.png",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-49-36-596Z/shifted.png",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-49-36-596Z/restored.png",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-49-36-596Z/resized.png",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-49-36-596Z/installed-viewer.png",
+    "artifacts/migration/finalReleaseAudit/requirementReview.json",
+    "artifacts/migration/finalReleaseAudit/distributionPlan.json",
+    "artifacts/migration/finalReleaseAudit/continuation.json",
+    "docs/acceptance/distribution.md"
+  ],
+  "unfavorableEvidence": [
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-43-28-565Z/results.json",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-43-28-565Z/packCoverage.json",
+    "artifacts/migration/optimizedCesiumHundredComparison/performance/2026-11-01T11-17-08-460Z/optimized/results.json"
+  ],
+  "notRun": [
+    "1760CPU pass is the earlier actually executed Matrix4 checkpoint,not a freshCPU run here;strict4 and finaldistribution are fresh.",
+    "No fresh113global or dualHDR/TAA rerun for this package-only change;492product/corebytes unchanged.",
+    "No new20/native/uniform96/100/129performance samples;100166.10FPS-GPU98.70%-92.4ms remainsnotaccepted.",
+    "No whole-native-GPU-object0/DoUnregister/Present-ACKcause/mobile60FPS or publicpublication claim."
+  ],
+  "rollback": "Check subsequent edits,then remove only rootpackage files:[dist] and test:distribution script to restore pre-delivery metadata;this restores reproduced missing119 defect. Original rootpackage archived in firstred inputSnapshot. No src/core/oldformalWorker changes. New files/evidence only via same-disk safe recovery;no deletion or rollback performed.",
+  "baselineQualification": "113global and5Matrix4-affectednative remain earlier source-bound evidence;this slice changes root package file selection plus tools/docs only. Exactly492product/core inputsha unchanged;newstrict4,real finalnpm command/publictypes/install/nativeViewer/assets/lifecycle verified."
+}

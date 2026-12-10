@@ -1,0 +1,22 @@
+{
+  "testName": "MapZeta 浮点修复后100→20→1→100 · 功能验收",
+  "productBaseline": "artifacts/migration/imageryBatchReplay/checkpoint/sourceSnapshot/manifest.json",
+  "allowedProductChanges": ["src/render/features/environment/NaturalEnvironment.ts"],
+  "sceneConfig": "tools/optimizedCesiumHundredMapzetaFunctionalConfig.json",
+  "outputDirectory": "artifacts/migration/imageryCompositionRestore/runs",
+  "budgetPath": "artifacts/migration/imageryCompositionRestore/budget.json",
+  "plan": "artifacts/migration/imageryCompositionRestore/plan.md",
+  "visibleOrder": [100, 20, 1, 100],
+  "entryGpuLimit": 60,
+  "initializationTimeoutMs": 180000,
+  "phaseTimeoutMs": 180000,
+  "captureTimeoutMs": 30000,
+  "watchdogMs": 900000,
+  "readinessSamples": 3,
+  "maximumChunksPerStage": 128,
+  "maximumStageBytes": 67108864,
+  "maximumStages": 3,
+  "maximumColorDifference": 2,
+  "maximumBrowserLaunches": 1,
+  "conditionalRecreation": "Only if original restored phase changes neither native source identities nor whole-scene batch sizes;at most once,public hide/destroy/readd99layers after preserving the base layer."
+}

@@ -1,0 +1,406 @@
+{
+  "cases": [
+    {
+      "name": "original XYZ/reverse numbering",
+      "options": {
+        "url": "made/up/tms/server/{z}/{reverseZ}/{reverseY}/{y}/{reverseX}/{x}.PNG",
+        "scheme": "geographic",
+        "maximumLevel": 6
+      },
+      "address": [
+        3,
+        1,
+        2
+      ],
+      "expectedUrl": "made/up/tms/server/2/3/2/1/4/3.PNG",
+      "callbackCalls": 0
+    },
+    {
+      "name": "original XYZ zero padding",
+      "options": {
+        "url": "made/up/tms/server/{z}/{reverseZ}/{reverseY}/{y}/{reverseX}/{x}.PNG",
+        "scheme": "geographic",
+        "maximumLevel": 6,
+        "urlSchemeZeroPadding": {
+          "{x}": "0000",
+          "{y}": "0000",
+          "{z}": "0000"
+        }
+      },
+      "address": [
+        3,
+        1,
+        2
+      ],
+      "expectedUrl": "made/up/tms/server/0002/3/2/0001/4/0003.PNG",
+      "callbackCalls": 0
+    },
+    {
+      "name": "original reverse zero padding",
+      "options": {
+        "url": "made/up/tms/server/{z}/{reverseZ}/{reverseY}/{y}/{reverseX}/{x}.PNG",
+        "scheme": "geographic",
+        "maximumLevel": 6,
+        "urlSchemeZeroPadding": {
+          "{reverseX}": "0000",
+          "{reverseY}": "0000",
+          "{reverseZ}": "0000"
+        }
+      },
+      "address": [
+        3,
+        1,
+        2
+      ],
+      "expectedUrl": "made/up/tms/server/2/0003/0002/1/0004/3.PNG",
+      "callbackCalls": 0
+    },
+    {
+      "name": "original large XY zero padding",
+      "options": {
+        "url": "made/up/tms/server/{z}/{reverseZ}/{reverseY}/{y}/{reverseX}/{x}.PNG",
+        "scheme": "geographic",
+        "maximumLevel": 6,
+        "urlSchemeZeroPadding": {
+          "{x}": "0000",
+          "{y}": "0000",
+          "{z}": "0000"
+        }
+      },
+      "address": [
+        12,
+        10,
+        5
+      ],
+      "expectedUrl": "made/up/tms/server/0005/0/21/0010/51/0012.PNG",
+      "callbackCalls": 0
+    },
+    {
+      "name": "original northDegrees",
+      "options": {
+        "url": "{northDegrees}"
+      },
+      "address": [
+        1,
+        1,
+        2
+      ],
+      "expectedUrl": "66.51326044311185",
+      "callbackCalls": 0
+    },
+    {
+      "name": "original southDegrees",
+      "options": {
+        "url": "{southDegrees}"
+      },
+      "address": [
+        1,
+        1,
+        2
+      ],
+      "expectedUrl": "0",
+      "callbackCalls": 0
+    },
+    {
+      "name": "original eastDegrees",
+      "options": {
+        "url": "{eastDegrees}"
+      },
+      "address": [
+        1,
+        1,
+        2
+      ],
+      "expectedUrl": "0",
+      "callbackCalls": 0
+    },
+    {
+      "name": "original westDegrees",
+      "options": {
+        "url": "{westDegrees}"
+      },
+      "address": [
+        1,
+        1,
+        2
+      ],
+      "expectedUrl": "-90",
+      "callbackCalls": 0
+    },
+    {
+      "name": "original northProjected",
+      "options": {
+        "url": "{northProjected}"
+      },
+      "address": [
+        1,
+        1,
+        2
+      ],
+      "expectedUrl": "10018754.171394622",
+      "callbackCalls": 0
+    },
+    {
+      "name": "original southProjected",
+      "options": {
+        "url": "{southProjected}"
+      },
+      "address": [
+        1,
+        1,
+        2
+      ],
+      "expectedUrl": "0",
+      "callbackCalls": 0
+    },
+    {
+      "name": "original eastProjected",
+      "options": {
+        "url": "{eastProjected}"
+      },
+      "address": [
+        1,
+        1,
+        2
+      ],
+      "expectedUrl": "0",
+      "callbackCalls": 0
+    },
+    {
+      "name": "original westProjected",
+      "options": {
+        "url": "{westProjected}"
+      },
+      "address": [
+        1,
+        1,
+        2
+      ],
+      "expectedUrl": "-10018754.171394622",
+      "callbackCalls": 0
+    },
+    {
+      "name": "original width",
+      "options": {
+        "url": "{width}"
+      },
+      "address": [
+        1,
+        1,
+        2
+      ],
+      "expectedUrl": "256",
+      "callbackCalls": 0
+    },
+    {
+      "name": "original height",
+      "options": {
+        "url": "{height}"
+      },
+      "address": [
+        1,
+        1,
+        2
+      ],
+      "expectedUrl": "256",
+      "callbackCalls": 0
+    },
+    {
+      "name": "original multiple projected/degree patterns",
+      "options": {
+        "url": "{westDegrees} {westProjected} {southProjected} {southDegrees} {eastProjected} {eastDegrees} {northDegrees} {northProjected}"
+      },
+      "address": [
+        1,
+        1,
+        2
+      ],
+      "expectedUrl": "-90 -10018754.171394622 0 0 0 0 66.51326044311185 10018754.171394622",
+      "callbackCalls": 0
+    },
+    {
+      "name": "original subdomains default",
+      "options": {
+        "url": "https://{s}.example.test/{x}/{y}/{z}"
+      },
+      "address": [
+        3,
+        1,
+        2
+      ],
+      "expectedUrl": "https://a.example.test/3/1/2",
+      "callbackCalls": 0
+    },
+    {
+      "name": "original subdomains \"123\"",
+      "options": {
+        "url": "https://{s}.example.test/{x}/{y}/{z}",
+        "subdomains": "123"
+      },
+      "address": [
+        3,
+        1,
+        2
+      ],
+      "expectedUrl": "https://1.example.test/3/1/2",
+      "callbackCalls": 0
+    },
+    {
+      "name": "original subdomains [\"foo\",\"bar\"]",
+      "options": {
+        "url": "https://{s}.example.test/{x}/{y}/{z}",
+        "subdomains": [
+          "foo",
+          "bar"
+        ]
+      },
+      "address": [
+        3,
+        1,
+        2
+      ],
+      "expectedUrl": "https://foo.example.test/3/1/2",
+      "callbackCalls": 0
+    },
+    {
+      "name": "original custom tags",
+      "options": {
+        "url": "made/up/tms/server/{custom1}/{custom2}/{z}/{y}/{x}.PNG",
+        "scheme": "geographic",
+        "maximumLevel": 6,
+        "customKind": "constants"
+      },
+      "address": [
+        3,
+        1,
+        2
+      ],
+      "expectedUrl": "made/up/tms/server/foo/bar/2/1/3.PNG",
+      "callbackCalls": 2
+    },
+    {
+      "name": "repeated callback uses the final occurrence value for every replacement",
+      "options": {
+        "url": "https://example.test/{counter}/{counter}/{x}",
+        "customKind": "counter"
+      },
+      "address": [
+        1,
+        1,
+        2
+      ],
+      "expectedUrl": "https://example.test/2/2/1",
+      "callbackCalls": 2
+    },
+    {
+      "name": "built-in tags take precedence over a custom built-in name",
+      "options": {
+        "url": "https://example.test/{x}/{custom1}",
+        "customKind": "builtin"
+      },
+      "address": [
+        1,
+        1,
+        2
+      ],
+      "expectedUrl": "https://example.test/1/foo",
+      "callbackCalls": 1
+    },
+    {
+      "name": "unknown tags remain literal and custom values are escaped",
+      "options": {
+        "url": "https://example.test/{unknown}/{custom1}?token={custom2}",
+        "customKind": "escaped"
+      },
+      "address": [
+        1,
+        1,
+        2
+      ],
+      "expectedUrl": "https://example.test/{unknown}/a%20b%2Fc?token=a%2Bb%26c%3D%2F%3F",
+      "callbackCalls": 2
+    },
+    {
+      "name": "provider coverage does not change geographic tile numbering",
+      "options": {
+        "url": "https://example.test/{x}/{y}/{z}",
+        "scheme": "geographic",
+        "rectangle": [
+          -0.1,
+          -0.1,
+          0.1,
+          0.1
+        ]
+      },
+      "address": [
+        3,
+        1,
+        2
+      ],
+      "expectedUrl": "https://example.test/3/1/2",
+      "callbackCalls": 0
+    },
+    {
+      "name": "reverseZ without maximum preserves level",
+      "options": {
+        "url": "https://example.test/{reverseZ}/{z}"
+      },
+      "address": [
+        0,
+        0,
+        4
+      ],
+      "expectedUrl": "https://example.test/4/4",
+      "callbackCalls": 0
+    },
+    {
+      "name": "reverseZ at maximum preserves level",
+      "options": {
+        "url": "https://example.test/{reverseZ}/{z}",
+        "maximumLevel": 4
+      },
+      "address": [
+        0,
+        0,
+        4
+      ],
+      "expectedUrl": "https://example.test/4/4",
+      "callbackCalls": 0
+    },
+    {
+      "name": "non-square tile dimensions",
+      "options": {
+        "url": "https://example.test/{width}/{height}/{z}",
+        "tileWidth": 512,
+        "tileHeight": 128
+      },
+      "address": [
+        0,
+        0,
+        0
+      ],
+      "expectedUrl": "https://example.test/512/128/0",
+      "callbackCalls": 0
+    },
+    {
+      "name": "resource query and static template values",
+      "options": {
+        "url": "https://{s}.example.test/{style}/{z}/{x}/{y}.png?token=initial",
+        "templateValues": {
+          "style": "a b/plus+"
+        },
+        "queryParameters": {
+          "token": "a+b&c=?",
+          "count": 2
+        }
+      },
+      "address": [
+        1,
+        1,
+        2
+      ],
+      "expectedUrl": "https://b.example.test/a%20b%2Fplus%2B/2/1/1.png?token=initial&token=a%2Bb%26c%3D%3F&count=2",
+      "callbackCalls": 0
+    }
+  ]
+}

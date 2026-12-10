@@ -1,0 +1,11 @@
+{
+  "taskDirectory": ".ai/.doc/2026-11-15-cloud-storage-integration",
+  "artifactDirectory": "artifacts/migration/cloudStorage",
+  "buildDirectory": ".tmp/.build/browserTests/cloudStorage",
+  "browserExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "executionRevision": 2,
+  "deadlineMs": 300000,
+  "browserLaunches": 1,
+  "maximumEvidenceBytes": 16777216,
+  "note": "One explicit corrected-oracle run. Revision 1 remains failed/terminal. The frozen old kernel body shares the unchanged ShaderSource module with the real Backend; no product admission bypass."
+}

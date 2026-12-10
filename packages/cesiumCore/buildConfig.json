@@ -1,0 +1,5 @@
+{
+  "declarationSource":"upstream/declarations.d.ts",
+  "declarationOutput":"upstream/index.d.ts",
+  "compilerProject":"tsconfig.json"
+}

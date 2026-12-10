@@ -1,0 +1,16 @@
+{
+  "testName":"10月26日已固化旧Worker · 100层 · 历史短拖拽/持续移动分别记录",
+  "legacyManifest":"C:/gitcode/web/cesium_webgpu/cesium-1.142/.ai/.doc/2026-10-26-uniform-snapshot-deployment/candidate-ALLhHG/manifest.json",
+  "sceneConfig":"tools/optimizedCesiumHundredMapzetaFunctionalConfig.json",
+  "plan":"artifacts/migration/legacyHundredMovementCheck/plan.md",
+  "outputDirectory":"artifacts/migration/legacyHundredMovementCheck/runs",
+  "budgetPath":"artifacts/migration/legacyHundredMovementCheck/budget.json",
+  "stationaryMs":5000,
+  "historicalPostReadyMs":5000,
+  "continuousMs":10000,
+  "readyTimeoutMs":180000,
+  "watchdogMs":600000,
+  "entryGpuLimit":60,
+  "maximumBrowserLaunches":1,
+  "maximumScenes":1
+}

@@ -1,0 +1,95 @@
+{
+  "baselineReport": ".ai/subagents_tasks/2026-11-16/cloud-noise-decorrelation/runs/2026-11-16T15-54-43-788Z-build/results.json",
+  "output": ".tmp/.build/cloudMotionRevision6ClipSequence",
+  "evidence": ".ai/subagents_tasks/2026-11-17/cloud-motion-reconstruction/runs/aboveRevision6PinnedClipSequence",
+  "sourceFiles": {
+    "src/render/features/postProcess/hdr/HdrScenePasses.ts": ".ai/subagents_tasks/2026-11-17/cloud-history-convergence/ordinaryHistoryGrid/src__render__features__postProcess__hdr__HdrScenePasses.ts.candidate",
+    "src/render/features/temporalReconstruction/clouds/CloudTemporalResolve.ts": ".ai/subagents_tasks/2026-11-17/cloud-history-convergence/ordinaryHistoryGrid/src__render__features__temporalReconstruction__clouds__CloudTemporalResolve.ts.candidate",
+    "src/render/features/temporalReconstruction/clouds/CloudTemporalHistory.ts": ".ai/subagents_tasks/2026-11-17/cloud-history-convergence/ordinaryHistoryGrid/src__render__features__temporalReconstruction__clouds__CloudTemporalHistory.ts.candidate",
+    "src/render/features/temporalReconstruction/clouds/shaders/cloudTemporalResolve.wgsl": ".ai/subagents_tasks/2026-11-17/cloud-motion-reconstruction/factors/statisticalTapGeometry/cloudTemporalResolve.wgsl",
+    "src/render/features/temporalReconstruction/clouds/CloudTemporalParameters.ts": ".ai/subagents_tasks/2026-11-17/cloud-history-convergence/ordinaryHistoryGrid/src__render__features__temporalReconstruction__clouds__CloudTemporalParameters.ts.candidate",
+    "src/render/features/volume/clouds/shaders/cloudSampling.wgsl": ".ai/subagents_tasks/2026-11-17/cloud-history-convergence/ordinaryHistoryGrid/src__render__features__volume__clouds__shaders__cloudSampling.wgsl.candidate",
+    "tests/browser/cloudTemporal/denoising/DenoisingControls.mjs": ".ai/subagents_tasks/2026-11-17/cloud-motion-reconstruction/factors/statisticalTapGeometry/DenoisingControls.mjs",
+    "tests/browser/cloudTemporal/denoising/MotionReconstructionControls.mjs": ".ai/subagents_tasks/2026-11-17/cloud-motion-reconstruction/runs/revision3Sources/tests/browser/cloudTemporal/denoising/MotionReconstructionControls.mjs",
+    "tests/browser/cloudTemporal/denoising/confidenceProbe.mjs": ".ai/subagents_tasks/2026-11-17/cloud-motion-reconstruction/factors/statisticalTapGeometry/controlsEntryFix/confidenceProbe.mjs",
+    "tests/browser/cloudTemporal/denoising/CloudSequenceCapture.mjs": ".ai/subagents_tasks/2026-11-17/cloud-motion-reconstruction/factors/clipDiagnosticPinnedPoseR4/CloudSequenceCapture.mjs",
+    "tests/browser/cloudTemporal/denoising/PartialReconstructionControls.mjs": ".ai/subagents_tasks/2026-11-17/cloud-motion-reconstruction/runs/revision3Sources/tests/browser/cloudTemporal/denoising/PartialReconstructionControls.mjs",
+    "tests/browser/cloudTemporal/denoising/MomentInitializationControls.mjs": ".ai/subagents_tasks/2026-11-17/cloud-motion-reconstruction/runs/revision3Sources/tests/browser/cloudTemporal/denoising/MomentInitializationControls.mjs",
+    "tests/browser/cloudTemporal/denoising/ZeroCountGeometryControls.mjs": ".ai/subagents_tasks/2026-11-17/cloud-motion-reconstruction/factors/statisticalTapGeometry/controlsEntryFix/ZeroCountGeometryControls.mjs",
+    "tests/browser/cloudTemporal/denoising/fixtures/zeroCountGeometryBaseline.wgsl": ".ai/subagents_tasks/2026-11-17/cloud-motion-reconstruction/factors/pairedMomentInit/cloudTemporalResolve.wgsl"
+  },
+  "assetPointer": ".ai/subagents_tasks/2026-11-16/cloud-noise-decorrelation/latestPreparation.json",
+  "overrides": [
+    "src/render/features/volume/clouds/shaders/cloudSampling.wgsl",
+    "src/render/features/temporalReconstruction/clouds/CloudTemporalResolve.ts",
+    "src/render/features/temporalReconstruction/clouds/shaders/cloudTemporalResolve.wgsl",
+    "src/render/features/temporalReconstruction/clouds/CloudTemporalHistory.ts",
+    "src/render/features/temporalReconstruction/clouds/CloudTemporalParameters.ts",
+    "src/render/features/postProcess/hdr/HdrScenePasses.ts"
+  ],
+  "action": "sequence",
+  "port": 8899,
+  "sequenceOptions": {
+    "frames": 96,
+    "motion": {
+      "startFrame": 24,
+      "stopFrame": 56,
+      "translationMetersPerFrame": [
+        0,
+        0,
+        2
+      ],
+      "yawRadiansPerFrame": 0.003
+    },
+    "roi": {
+      "x": 1580,
+      "y": 783,
+      "width": 64,
+      "height": 32
+    },
+    "initialView": {
+      "orientation": {
+        "direction": {
+          "y": 0.9553364891,
+          "x": -0.2955202067,
+          "z": 0
+        },
+        "up": {
+          "y": 0,
+          "x": 1,
+          "z": 0
+        }
+      },
+      "destination": {
+        "y": 0,
+        "x": 6381937,
+        "z": 0
+      }
+    }
+  },
+  "extent": {
+    "width": 2560,
+    "height": 1440
+  },
+  "camera": {
+    "view": {
+      "orientation": {
+        "direction": {
+          "y": 0.9553364891,
+          "x": -0.2955202067,
+          "z": 0
+        },
+        "up": {
+          "y": 0,
+          "x": 1,
+          "z": 0
+        }
+      },
+      "destination": {
+        "y": 0,
+        "x": 6381937,
+        "z": 0
+      }
+    }
+  }
+}

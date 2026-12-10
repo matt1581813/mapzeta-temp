@@ -1,0 +1,17 @@
+{
+  "testName": "MapZeta 实际GPU输入指纹 · 100层显隐恢复 · 非性能测试",
+  "productBaseline": "artifacts/migration/distributionAcceptance/checkpoint/sourceSnapshot/manifest.json",
+  "sceneConfig": "tools/optimizedCesiumHundredMapzetaFunctionalConfig.json",
+  "outputDirectory": "artifacts/migration/imagerySourceIdentity/live/runs",
+  "budgetPath": "artifacts/migration/imagerySourceIdentity/live/budget.json",
+  "entryGpuLimit": 60,
+  "initializationTimeoutMs": 180000,
+  "recoveryTimeoutMs": 180000,
+  "captureTimeoutMs": 30000,
+  "watchdogMs": 600000,
+  "maximumChunksPerStage": 128,
+  "maximumStageBytes": 67108864,
+  "readinessSamples": 3,
+  "functionalOnly": true,
+  "maximumBrowserLaunches": 1
+}

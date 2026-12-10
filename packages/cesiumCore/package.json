@@ -1,0 +1,48 @@
+{
+  "name": "@cesium/core",
+  "version": "0.1.0-mapzeta.3",
+  "private": true,
+  "description": "Locally maintained Cesium core 0.1.0 with Cesium-compatible astronomy calculations",
+  "type": "module",
+  "main": "lib/index.js",
+  "module": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "import": "./lib/index.js"
+    },
+    "./assets/*": "./Assets/*"
+  },
+  "files": [
+    "lib",
+    "src",
+    "tools",
+    "upstream",
+    "Assets",
+    "tsconfig.json",
+    "buildConfig.json",
+    "README.md",
+    "LICENSE.md",
+    "provenance.json"
+  ],
+  "sideEffects": [
+    "./upstream/Specs/**/*"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "node tools/build.mjs buildConfig.json",
+    "typecheck": "tsc --project tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "earcut": "3.0.2",
+    "mersenne-twister": "1.1.0",
+    "urijs": "1.19.7"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2"
+  },
+  "license": "Apache-2.0"
+}

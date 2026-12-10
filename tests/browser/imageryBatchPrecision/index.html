@@ -1,0 +1,10 @@
+<!doctype html><meta charset="utf-8"><title>跨批次固定像素功能复现</title><link rel="icon" href="data:,">
+<style>body{margin:0;background:#102030;color:white;font:14px sans-serif}#label{padding:12px}canvas{width:256px;height:256px;display:block}</style>
+<div id="label">影像跨批次精度 · 100条固定灰色输入 · 纯功能验证</div><canvas width="256" height="256"></canvas>
+<script type="module">
+window.worker=new Worker('/testAssets/imageryBatchPrecision/worker.js',{type:'module'});
+window.worker.onmessage=event=>{if(event.data.type==='phase')window.phase=event.data;else window.result=event.data.report;};
+window.worker.onerror=event=>{window.result={status:'failed',failure:event.message};};
+const mode=new URLSearchParams(location.search).get('case')??'gray';document.getElementById('label').textContent='影像跨批次精度 · '+mode+' · 100条固定像素输入 · 纯功能验证';
+const canvas=document.querySelector('canvas').transferControlToOffscreen();window.worker.postMessage({canvas,mode},[canvas]);
+</script>

@@ -1,0 +1,51 @@
+import assert from 'node:assert/strict';
+import {mkdir,readFile,writeFile} from 'node:fs/promises';
+import {resolve} from 'node:path';
+import {createServer} from 'node:http';
+import {deflateSync} from 'node:zlib';
+import {build} from 'esbuild';
+import {chromium} from 'playwright-core';
+import {projectRoot,readProjectConfig,startServer,closeServer} from './projectTools.mjs';
+import {readPrimaryDisplayMode} from './performance/readPrimaryDisplayMode.mjs';
+
+/** Encode a real numeric PNG DEM for a known, continuous landscape; this is an HTTP input fixture.
+ * @param {number} z XYZ source level. @param {number} x Source column. @param {number} y Source row.
+ * @returns {Buffer} Lossless 256px RGB PNG with analytic height samples.
+ * @private
+ */
+function _png(z,x,y){const size=256,raw=Buffer.alloc(size*(size*3+1)),chunks=[];for(let row=0;row<size;row++)for(let col=0;col<size;col++){const lon=((x+(col+.5)/size)/2**z*360-180),lat=Math.atan(Math.sinh(Math.PI*(1-2*(y+(row+.5)/size)/2**z)))*180/Math.PI,h=800+2200*Math.exp(-((lon-11.4)**2/.012+(lat-47.3)**2/.006)),v=Math.round((h+10000)*10),at=row*(size*3+1)+1+col*3;raw[at]=v>>>16;raw[at+1]=(v>>>8)&255;raw[at+2]=v&255;}
+  /** Write independently CRC-checked PNG fixture chunks. */
+  const chunk=(name,data)=>{const body=Buffer.concat([Buffer.from(name),data]);let crc=0xffffffff;for(const b of body){crc^=b;for(let bit=0;bit<8;bit++)crc=(crc>>>1)^((crc&1)?0xedb88320:0);}const head=Buffer.alloc(4),tail=Buffer.alloc(4);head.writeUInt32BE(data.length);tail.writeUInt32BE((crc^0xffffffff)>>>0);chunks.push(head,body,tail);};const header=Buffer.alloc(13);header.writeUInt32BE(size);header.writeUInt32BE(size,4);header[8]=8;header[9]=2;chunk('IHDR',header);chunk('IDAT',deflateSync(raw));chunk('IEND',Buffer.alloc(0));return Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]),...chunks]);}
+
+/** Wait for actual current geometry, imagery, HDR and AA adoption, under one finite functional deadline.
+ * @param {import('playwright-core').Page} page Real Viewer page. @returns {Promise<object>} Actual settled public snapshot.
+ * @throws {Error} Real error or convergence timeout with the last snapshot.
+ * @private
+ */
+async function _ready(page){return page.evaluate(async()=>{const deadline=performance.now()+60000;let state;while(performance.now()<deadline){if(window.errors.length)throw new Error(window.errors.join('\n'));state=await window.viewer.inspect();if(state.globe.tilesLoaded&&state.globe.activeLighting&&(state.imagery===undefined||state.imagery.tilesLoaded)&&(state.hdr.status==='ready')&&(state.antiAliasing===undefined||state.antiAliasing.status==='ready'||state.antiAliasing.status==='disabled')){await window.waitFrames(4);return state;}await new Promise(resolve=>setTimeout(resolve,50));}throw new Error('Terrain convergence timeout '+JSON.stringify(state));});}
+
+/** Run one bounded native functional acceptance, retaining failures and all source identities.
+ * @param {string} configPath Staged build/browser/CPU configuration; ordinary dist is untouched.
+ * @returns {Promise<void>} Actual relief/normals/lighting/HDR/TAA/lifecycle results.
+ * @throws {Error} Native correctness or lifetime failure.
+ */
+export async function main(configPath){
+  const config=await readProjectConfig(configPath),output=resolve(projectRoot,'artifacts/migration/terrainRgb/browser',new Date().toISOString().replaceAll(':','-')),display=await readPrimaryDisplayMode();await mkdir(output,{recursive:true});
+  const report={status:'running',scope:'Single-layer Terrain-RGB functional acceptance; not a performance result',display,errors:[],requests:[],workers:0,closedWorkers:0,formalWorkerReplaced:false};let host,dem,browser,watchdog,page;let hold=false;
+  try{
+    await writeFile(resolve(output,'buildMetadata.json'),await readFile(resolve(projectRoot,config.build.metadataPath)));
+    await build({absWorkingDir:projectRoot,entryPoints:{sceneWorker:'tests/browser/terrainRgb/sceneWorker.ts',resourceWorker:'tests/browser/terrainRgb/resourceWorker.ts'},outdir:'.tmp/.build/browserTests/terrainRgb',bundle:true,format:'esm',platform:'browser',target:'es2022',loader:{'.wgsl':'text'},metafile:true}).then(result=>writeFile(resolve(output,'probeBuild.json'),JSON.stringify(result.metafile,null,2)));
+    dem=createServer((request,response)=>{const match=/^\/(\d+)\/(\d+)\/(\d+)\.png$/.exec(request.url);if(match===null){response.writeHead(404).end();return;}if(report.requests.length>=1000){response.writeHead(429).end();return;}report.requests.push(request.url);const body=_png(...match.slice(1).map(Number));const send=()=>response.writeHead(200,{'Access-Control-Allow-Origin':'*','Content-Type':'image/png'}).end(body);if(hold)setTimeout(send,700);else send();});await new Promise(resolve=>dem.listen(0,'127.0.0.1',resolve));host=await startServer('127.0.0.1',0,config.build.outputDirectory);
+    browser=await chromium.launch({executablePath:config.tests.browserExecutable,headless:true,args:['--js-flags=--max-old-space-size=2048']});watchdog=setTimeout(()=>{report.watchdogExpired=true;void browser.close();},180000);page=await browser.newPage({viewport:{width:display.physicalWidth,height:display.physicalHeight},deviceScaleFactor:1});page.on('pageerror',error=>report.errors.push(error.message));page.on('console',message=>{if(message.type()==='error')report.errors.push(message.text());});page.on('worker',worker=>{report.workers++;worker.on('close',()=>report.closedWorkers++);});await page.goto(host.url+'/tests/browser/terrainRgb/index.html');await page.waitForFunction(()=>window.initialize!==undefined);
+    const live=config.tests.terrainRgbLive===true,init={live,width:display.physicalWidth,height:display.physicalHeight,origin:'http://127.0.0.1:'+dem.address().port};await page.evaluate(init=>window.initialize(init),init);report.initial=await _ready(page);report.native=await page.evaluate(()=>window.observe('state'));assert.ok(report.native.height>(live?100:2000)&&report.native.height<(live?5000:3100),JSON.stringify(report.native));assert.ok(report.native.tiles.length>0&&report.native.tiles.every(t=>t.normalBuffer&&t.drawNormal&&t.normalCount>0&&t.sharedIndices));await page.locator('canvas').screenshot({path:resolve(output,'terrain-cesium-off.png')});
+    if(!live)await page.evaluate(async origin=>{const layer=await window.viewer.scene.imageryLayers.add({source:{type:'url-template',url:origin+'/{z}/{x}/{y}.png',tilingScheme:new window.mapzeta.WebMercatorTilingScheme(),maximumLevel:0,hasAlphaChannel:false}});await layer.readyPromise;},init.origin);report.imagery=await _ready(page);
+    await page.evaluate(()=>window.viewer.scene.updateAntiAliasingConfiguration({mode:'taa'}));report.taa=await _ready(page);await page.evaluate(live=>{document.getElementById('label').textContent=(live?'MapLibre Alps':'Analytic DEM')+' · Cesium HDR · TAA · '+(live?'0':'1')+' imagery';},live);await page.locator('canvas').screenshot({path:resolve(output,'terrain-cesium-taa.png')});
+    await page.evaluate(()=>window.viewer.scene.updateHdrConfiguration({enabled:true,pipeline:'unreal',unreal:{exposure:{physicalCamera:false,compensation:-15}}}));report.unreal=await _ready(page);await page.evaluate(live=>{document.getElementById('label').textContent=(live?'MapLibre Alps':'Analytic DEM')+' · UE HDR · TAA · '+(live?'0':'1')+' imagery';},live);await page.locator('canvas').screenshot({path:resolve(output,'terrain-unreal-taa.png')});
+    const before=await page.evaluate(()=>window.viewer.inspect());await page.evaluate(()=>window.waitFrames(24));const after=await page.evaluate(()=>window.viewer.inspect());assert.ok(after.frameSerial>before.frameSerial);for(const field of ['buffers','textures','bindGroupCreates'])assert.equal(after.gpu[field],before.gpu[field]);report.stable={before,after};
+    if(!live){hold=true;await page.evaluate(()=>window.viewer.camera.setView(window.pose(12.7,47.7)));await page.evaluate(()=>window.viewer.scene.globe.configure({show:false}));hold=false;await page.evaluate(async()=>{await window.viewer.camera.setView(window.pose());await window.viewer.scene.globe.configure({show:true});});report.restored=await _ready(page);}
+    await page.evaluate(async()=>{await window.viewer.resize(innerWidth,innerHeight,1);await window.viewer.scene.updateAntiAliasingConfiguration({mode:'off'});await window.viewer.scene.globe.configure({enableLighting:false});await window.viewer.scene.updateHdrConfiguration({enabled:false});await window.viewer.scene.configureEnvironment({});await window.viewer.scene.globe.remove();await window.waitFrames(12);});report.retired=await page.evaluate(()=>window.observe('retired'));assert.equal(report.retired.gpu.buffers,0);assert.equal(report.retired.requests.ownedRequests,0);await page.evaluate(()=>window.viewer.destroy());await new Promise(resolve=>setTimeout(resolve,100));assert.equal(report.closedWorkers,2);
+    if(!live){await page.evaluate(init=>window.initialize({...init,probe:false}),init);report.ordinary=await _ready(page);await page.evaluate(()=>window.viewer.destroy());await new Promise(resolve=>setTimeout(resolve,100));assert.equal(report.closedWorkers,4);}report.errors.push(...await page.evaluate(()=>window.errors));assert.deepEqual(report.errors,[]);report.status='passed';
+  }catch(error){report.status='failed';report.failure=error.stack??String(error);if(page){try{report.failureOwners=await Promise.race([page.evaluate(async()=>({scene:await window.observe('failure'),resource:await window.observeResource()})),new Promise((_,reject)=>setTimeout(()=>reject(new Error('Failure probe timeout')),5000))]);await page.locator('canvas').screenshot({path:resolve(output,'failure.png')});}catch(probeError){report.failureProbeError=String(probeError);}}throw error;}
+  finally{if(watchdog)clearTimeout(watchdog);if(browser)await browser.close();if(host)await closeServer(host.server);if(dem){dem.closeAllConnections();await closeServer(dem);}await writeFile(resolve(output,'results.json'),JSON.stringify(report,null,2)+'\n');process.stdout.write('Terrain-RGB acceptance: '+resolve(output,'results.json')+'\n');}
+}
+try{await main(process.argv[2]??'tools/terrainRgbConfig.json');}catch(error){console.error(error);process.exitCode=1;}

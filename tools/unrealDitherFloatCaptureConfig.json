@@ -1,0 +1,8 @@
+{
+  "outputDirectory": "artifacts/migration/unrealNativeDitherFloat",
+  "testName": "浮点渐变补采 · 20层 · 关闭最终抖动",
+  "factors": ["none"],
+  "captureFloatAt": "none",
+  "measureMs": 0,
+  "sampleCount": 0
+}

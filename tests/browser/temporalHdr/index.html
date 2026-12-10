@@ -1,0 +1,7 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>真实HDR时间融合</title><link rel="icon" href="data:,"><body><script type="module">
+let worker,finishResolve,finishReject;
+/** Transfer one fresh real canvas and keep the last presented frame for an independent PNG. */
+window.run=options=>new Promise((resolve,reject)=>{const canvas=document.createElement('canvas');canvas.id='current';canvas.width=64;canvas.height=32;document.querySelector('canvas')?.remove();document.body.append(canvas);worker=new Worker('/testAssets/temporalHdr/worker.js',{type:'module'});worker.onmessage=event=>{if(event.data.type==='ready')resolve(event.data.result);else if(event.data.type==='final'){worker.terminate();finishResolve(event.data.final);}else{worker.terminate();(finishReject??reject)(new Error(event.data.message));}};worker.onerror=event=>reject(new Error(event.message));const offscreen=canvas.transferControlToOffscreen();worker.postMessage({...options,canvas:offscreen},[offscreen]);});
+/** Retire all native readers/parents after the screenshot and return the actual zero-owner ledger. */
+window.finish=()=>new Promise((resolve,reject)=>{finishResolve=resolve;finishReject=reject;worker.postMessage({type:'finish'});});
+</script></body></html>

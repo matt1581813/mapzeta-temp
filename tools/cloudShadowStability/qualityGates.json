@@ -1,0 +1,24 @@
+{
+  "warmupMs": 1500,
+  "measureMs": 3000,
+  "requiredScreenshots": 2,
+  "paired": [
+    "baseline/cesium/static",
+    "baseline/cesium/move",
+    "candidate/cesium/static",
+    "candidate/cesium/move"
+  ],
+  "smoke": "candidate/unreal, existing default512; no broad all-GPU-extreme claim",
+  "strict": [
+    "Visible focused primary physical extent/DPR1 and actual Scene NVIDIA Lovelace",
+    "Matched compiler inputs differ in only the approved three product files",
+    "Baseline stationary TAA performs repeated shadow passes; candidate performs none after warmup",
+    "All measured windows retain stable texture/buffer/view/group counts and completion waits0",
+    "Every moving sample follows the same300m/s time function; actual camera path is retained",
+    "Eight candidate raster projection controls match the actual cloud uniforms exactly",
+    "Candidate real resize, light and density transitions update shadows",
+    "Rejected dirty submit retains shadow retry; accepted recovery and accepted observer settle once",
+    "Both variants final Backend/native resources0, no unexpected errors, real Workers closed"
+  ],
+  "observations": "Retain original screenshots and all telemetry, including warmup. Report interior measurement samples separately. GPU<60%, presented/completed240FPS, final cloud quality and temporal denoising remain observations or unaccepted targets; this is a single-factor shadow-input change."
+}

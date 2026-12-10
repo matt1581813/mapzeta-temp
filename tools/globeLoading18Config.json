@@ -1,0 +1,21 @@
+{
+  "outputDirectory": "artifacts/migration/imageryLoading18",
+  "targetFrameRate": 240,
+  "pipeline": "cesium",
+  "antiAliasing": "off",
+  "longitude": 105,
+  "latitude": 25,
+  "altitude": 50,
+  "imageryUrl": "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  "maximumLevel": 18,
+  "maximumMs": 180000,
+  "readyTimeoutMs": 90000,
+  "settleMs": 250,
+  "states": [
+    {
+      "name": "baseline",
+      "expectedLighting": true
+    }
+  ],
+  "observeLoading": true
+}

@@ -1,0 +1,6 @@
+{
+  "baselineManifest": "artifacts/migration/renderBundleCache/beforePatch/manifest.json",
+  "sourcePath": "src/render/gpu/WebGPUBackend.ts",
+  "outputPath": "tests/browser/renderBundleCache/encodeDirectReference.ts",
+  "evidencePath": "artifacts/migration/renderBundleCache/reference/directEncoding.json"
+}

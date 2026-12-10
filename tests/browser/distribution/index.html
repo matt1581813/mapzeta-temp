@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>MapZeta 独立安装包验收</title>
+<link rel="icon" href="data:,">
+<style>body{margin:0;background:#17202b;color:white;font:14px sans-serif}#label{padding:12px}#stage{margin:12px;width:192px;height:192px}</style>
+<div id="label">SDK 独立交付 · 普通 Scene/Resource Worker · 0 影像 · HDR/AA Off · 功能验收</div>
+<div id="stage"></div>
+<script type="module">
+import * as sdk from '/sdk/dist/mapzeta.js';
+import * as math from '/independentMath.js';
+window.sdk=sdk;window.math=math;window.renderErrors=[];
+/** Create the installed SDK's ordinary Viewer using the separately installed core's ECEF matrix. */
+window.startDistribution=async(width,height)=>{
+  const placement=math.FixedFrameTransforms.eastNorthUpToFixedFrame(math.Cartesian3.fromDegrees(114,30,15));
+  const eye=math.Matrix4.multiplyByPoint(placement,new math.Cartesian3(0,-30,0),new math.Cartesian3());
+  const target=math.Matrix4.getTranslation(placement,new math.Cartesian3());
+  const up=math.Matrix4.multiplyByPointAsVector(placement,new math.Cartesian3(0,0,1),new math.Cartesian3());
+  const direction=math.Cartesian3.normalize(math.Cartesian3.subtract(target,eye,new math.Cartesian3()),new math.Cartesian3());
+  const date=math.JulianDate.fromIso8601('2026-10-21T00:00:00Z');
+  window.placement=placement;
+  window.viewer=await sdk.Viewer.create('stage',{
+    width,height,pixelRatio:1,globe:false,clearColor:[0,0,0,1],
+    clock:{currentTime:{dayNumber:date.dayNumber,secondsOfDay:date.secondsOfDay},shouldAnimate:false},
+    earthOrientation:{mode:'icrf',addNewLeapSeconds:false},
+    camera:{view:{destination:eye,orientation:{direction,up}},projection:{kind:'perspective',fov:Math.PI/3,near:0.1,far:1000}}
+  });
+  window.viewer.addEventListener('error',event=>window.renderErrors.push(event.message));
+  window.viewer.addEventListener('earthOrientationerror',event=>window.renderErrors.push(event.message));
+  window.viewer.scene.frameTasks.mainIntervalFrames=1;
+  window.model=await window.viewer.scene.models.load({url:'/red.gltf',modelMatrix:placement,scale:10});
+  return {sameConstructor:math.Matrix4===sdk.Matrix4,isSdkMatrix:placement instanceof sdk.Matrix4,expected:math.Matrix4.toArray(placement),state:window.model.getSnapshot()};
+};
+/** Observe actual submitted-frame notifications; this callback never drives rendering. */
+window.waitFrames=count=>new Promise(resolve=>{
+  let remaining=count;
+  const tasks=window.viewer.scene.frameTasks;
+  const id=tasks.addMainTask(()=>{if(--remaining===0){tasks.removeMainTask(id);resolve();}});
+});
+</script>

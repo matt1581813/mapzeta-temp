@@ -1,0 +1,13 @@
+<!doctype html><meta charset="utf-8"><title>正式Scene浮点影像合成验收</title><link rel="icon" href="data:,">
+<style>html,body{margin:0;overflow:hidden;background:black}#stage{width:100vw;height:100vh}#label{position:fixed;top:10px;left:10px;padding:12px;background:#000c;color:white;font:14px monospace;white-space:pre;pointer-events:none}</style>
+<div id="stage"></div><div id="label">浮点影像合成 · 正式Viewer/Scene/Resource Worker · 功能验证</div>
+<script type="module">
+import * as m from '/dist/mapzeta.js';
+const NativeWorker=Worker;window.errors=[];window.retired=undefined;
+/** Observe final actual Backend cleanup before the ordinary protocol decoder;keep the two real Worker owners. */
+window.Worker=class extends NativeWorker{constructor(url,options){super(url,options);if(options?.name==='MapZeta Scene')this.addEventListener('message',event=>{if(event.data.__performanceFinal===true){window.retired=event.data.state;event.stopImmediatePropagation();}});}};
+/** Initialize the normal SDK with no HDR/AA/atmosphere and a hidden real Globe;the fixture supplies only its compositor geometry. */
+window.initialize=async function(configuration){window.viewer=await m.Viewer.create('stage',{width:configuration.width,height:configuration.height,pixelRatio:1,workerBaseUrl:'/testAssets/imageryBatchReplayRuntime/',clearColor:[0,0,0,1],globe:{show:false,enableLighting:false},rendering:{targetFrameRate:240},clock:{currentTime:m.JulianDate.fromIso8601('2026-10-21T00:00:00Z'),shouldAnimate:false},environment:{atmosphere:{enabled:false},sky:false,sunBloom:false},hdrConfiguration:{enabled:false},antiAliasingConfiguration:{mode:'off'}});for(const name of ['error','environmenterror','hdrerror','antiAliasingerror'])viewer.addEventListener(name,event=>errors.push(name+': '+event.message));};
+/** Host phase text only;this callback has no Scene state or render authority. */
+window.setTestPhase=function(name){document.getElementById('label').textContent='正式Scene浮点影像合成 · '+name+'\nHDR/AA/大气 Off · 101/15/2批固定真实GPU输入 · 非FPS测试';};
+</script>

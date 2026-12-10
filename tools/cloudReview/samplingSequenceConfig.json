@@ -1,0 +1,15 @@
+{
+  "baselineReport": ".ai/subagents_tasks/2026-11-16/cloud-noise-decorrelation/runs/2026-11-16T15-54-43-788Z-build/results.json",
+  "assetPointer": ".ai/subagents_tasks/2026-11-16/cloud-noise-decorrelation/latestPreparation.json",
+  "output": ".tmp/.build/cloudSamplingSequence",
+  "evidence": ".ai/subagents_tasks/2026-11-17/cloud-history-convergence/sequenceSamplingOnly",
+  "overrides": [
+    "src/render/features/volume/clouds/shaders/cloudSampling.wgsl",
+    "src/render/features/volume/clouds/CloudBayerSampling.ts",
+    "src/render/features/volume/clouds/CloudViewPass.ts",
+    "src/render/features/temporalReconstruction/clouds/CloudTemporalHistory.ts",
+    "src/render/features/temporalReconstruction/clouds/CloudTemporalParameters.ts"
+  ],
+  "action": "sequence",
+  "port": 8897
+}

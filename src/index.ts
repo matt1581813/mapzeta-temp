@@ -1,0 +1,188 @@
+export type { TerrainRgbOptions, TerrainRgbConfiguration } from './shared/terrain/TerrainRgb.js';
+export { TerrainRgbProvider } from './main/terrain/TerrainRgbProvider.js';
+export type { TerrainRgbProviderOptions } from './main/terrain/TerrainRgbProvider.js';
+export { GeographicTilingScheme } from './shared/tiling/GeographicTilingScheme.js';
+export { WebMercatorTilingScheme } from './shared/tiling/WebMercatorTilingScheme.js';
+export type { TilingScheme } from './shared/tiling/TilingScheme.js';
+export { Viewer } from './main/Viewer.js';
+export { CameraControllerHandle } from './main/CameraControllerHandle.js';
+export type {
+  CameraControllerConfiguration,
+  CameraControllerPatch,
+} from './shared/protocol/CameraInputProtocol.js';
+export type { ViewerOptions } from './main/parseViewerOptions.js';
+export type {
+  SceneSnapshot,
+  RenderLoopConfiguration,
+  NaniteDrawSample,
+} from './shared/protocol/SceneProtocol.js';
+export type { ScenePickResult } from './shared/data/ScenePick.js';
+export type { SceneHandle } from './main/SceneHandle.js';
+export type {
+  HomogeneousVolumeOptions,
+  HomogeneousVolumeConfiguration,
+} from './shared/volume/HomogeneousVolume.js';
+export type {
+  CloudOptions,
+  CloudLayerOptions,
+  CloudAssetUrls,
+  CloudConfiguration,
+  CloudGlobalMapChannel,
+  CloudCrownProfile,
+  CloudGlobalMapOptions,
+  CloudGlobalMapConfiguration,
+  CloudCycloneHemisphere,
+  CloudCycloneOptions,
+  CloudCycloneConfiguration,
+  CloudMotionOptions,
+  CloudMotionConfiguration,
+} from './shared/volume/Clouds.js';
+export type {
+  EnvironmentOptions,
+  EnvironmentLightOptions,
+  EnvironmentSnapshot,
+  EnvironmentConfigurationSnapshot,
+} from './shared/environment/EnvironmentConfiguration.js';
+export type {
+  CelestialHaloOptions,
+  CelestialHaloConfiguration,
+  SunOptions,
+  MoonOptions,
+  SunConfiguration,
+  MoonConfiguration,
+} from './shared/environment/CelestialConfiguration.js';
+export type {
+  AtmosphereOptions,
+  AtmosphereParameters,
+  AtmosphereColor,
+  AtmosphereQualityId,
+} from './shared/environment/AtmosphereTypes.js';
+export type { NaturalLightingOptions } from './shared/environment/NaturalLightingConfiguration.js';
+export type {
+  WorkerTaskModule,
+  WorkerTaskReference,
+  WorkerTaskModuleRegistration,
+  WorkerTaskScene,
+} from './shared/protocol/FrameTaskProtocol.js';
+export type { MainFrameTask } from './main/tasks/FrameTaskBinding.js';
+export type { ClockHandle } from './main/ClockHandle.js';
+export { Timeline } from '../widgets/Source/Timeline/Timeline.js';
+export { TimelineTrack } from '../widgets/Source/Timeline/TimelineTrack.js';
+export { TimelineHighlightRange } from '../widgets/Source/Timeline/TimelineHighlightRange.js';
+export type { TimelineTimeEvent, TimelineZoomEvent } from '../widgets/Source/Timeline/Timeline.js';
+export type { ClockEvent, ClockListener } from './main/clock/ClockEventDispatcher.js';
+export type { ClockDate, ClockConfiguration, ClockState } from './shared/protocol/ClockProtocol.js';
+export type { CameraHandle } from './main/CameraHandle.js';
+export type { SceneAssetLoader, NaniteAssetOptions } from './main/SceneAssetLoader.js';
+export type { GltfAssetOptions } from './shared/assets/GltfAsset.js';
+export type { TilesetAssetOptions } from './shared/assets/TilesetAsset.js';
+export type { AssetLoaderOptions } from './shared/assets/AssetLoaderOptions.js';
+export type { ModelHandle } from './main/ModelHandle.js';
+export type { ModelCollectionHandle } from './main/ModelCollectionHandle.js';
+export type { ModelOptions, ModelSnapshot, ModelTransformPatch } from './shared/protocol/ModelProtocol.js';
+export type { GlobeOptions, GlobePatch, GlobeSnapshot } from './shared/protocol/GlobeProtocol.js';
+export type { GlobeHandle } from './main/GlobeHandle.js';
+export type { ImageryLayerHandle, ImageryTileErrorDetail } from './main/ImageryLayerHandle.js';
+export type { ImageryLayerCollectionHandle } from './main/ImageryLayerCollectionHandle.js';
+export type {
+  ImagerySourceConfiguration,
+  ImagerySourceOptions,
+  ImageryLayerOptions,
+  ImageryLayerPatch,
+  ImageryLayerSnapshot,
+  ImagerySnapshot,
+} from './shared/protocol/ImageryProtocol.js';
+export type {
+  CameraConfiguration,
+  CameraView,
+  CameraOrientation,
+  CameraProjection,
+  CameraSnapshot,
+  CameraMotion,
+  WindowPosition,
+  WorkerCamera,
+} from './shared/protocol/CameraProtocol.js';
+
+// Re-export original mathematical values; no parallel Matrix/Cartesian wrapper hierarchy.
+export {
+  Cartesian2,
+  Cartesian3,
+  Cartographic,
+  Rectangle,
+  ClockRange,
+  ClockStep,
+  Ellipsoid,
+  FixedFrameTransforms,
+  FixedFrameTransforms as Transforms,
+  GeographicProjection,
+  HeadingPitchRoll,
+  JulianDate,
+  Matrix3,
+  Matrix4,
+  Quaternion,
+  TimeStandard,
+  WebMercatorProjection,
+} from '@cesium/core';
+export { ProjectionJitter } from '@cesium/core';
+// Astronomy calculations share the exact core date/vector/matrix constructors in main and Workers.
+export {
+  Simon1994PlanetaryPositions,
+  Iau2000Orientation,
+  IauOrientationAxes,
+  computeTemeToPseudoFixedMatrix,
+  EarthOrientationParameters,
+  EarthOrientationParametersSample,
+  Iau2006XysData,
+  Iau2006XysSample,
+  IcrfFixedTransforms,
+} from '@cesium/core';
+export type {
+  AstronomyJsonLoader,
+  IauOrientationParameters,
+  EarthOrientationParametersOptions,
+  EarthOrientationProvider,
+  Iau2006XysDataOptions,
+} from '@cesium/core';
+export { FetchAstronomyJsonLoader } from './main/astronomy/FetchAstronomyJsonLoader.js';
+export type {
+  EarthOrientationOptions,
+  EarthOrientationConfiguration,
+  EarthOrientationSnapshot,
+} from './shared/astronomy/EarthOrientationConfiguration.js';
+export type { EarthOrientationCoverage } from '@cesium/core';
+
+export type { ResourceCacheHandle, CachePolicyOptions } from './main/ResourceCacheHandle.js';
+export { ResourceCachePolicy } from './main/ResourceCacheHandle.js';
+export type { ResourceCacheConfiguration } from './shared/protocol/SceneCacheProtocol.js';
+export type {
+  CachePolicy,
+  CacheSourcePolicy,
+  CacheCategory,
+  CacheCategoryLimit,
+  CacheKeyRules,
+  CachePolicyReference,
+  CacheStatistics,
+  BlobCacheControl,
+  BlobCacheSource,
+  BlobCacheInvalidation,
+  BlobCacheInvalidationResult,
+  CacheRevisionComparison,
+  CacheRevisionResult,
+} from './shared/data/CacheData.js';
+export type { TileDiscardPolicy, TileDiscardPolicyModule } from './shared/imagery/TileDiscardPolicy.js';
+export type {
+  HdrOptions,
+  HdrConfigurationSnapshot,
+  CesiumHdrConfiguration,
+  UnrealHdrConfiguration,
+} from './shared/postProcess/HdrTypes.js';
+export type { HdrState } from './shared/postProcess/HdrState.js';
+
+export type {
+  AntiAliasingOptions,
+  AntiAliasingSnapshot,
+} from './shared/postProcess/AntiAliasingConfiguration.js';
+export type { AntiAliasingState } from './shared/postProcess/AntiAliasingState.js';
+
+export { WeatherHandle } from './main/WeatherHandle.js';
+export type * from './shared/weather/WeatherTypes.js';

@@ -1,0 +1,31 @@
+<!doctype html><meta charset="utf-8"><title>MapZeta ordinary Viewer cloud + scene TAA</title>
+<style>html,body{margin:0;background:#101821;overflow:hidden}#viewer{width:100vw;height:100vh}#label{position:fixed;z-index:10;left:0;top:0;padding:8px 12px;background:#101820e8;color:white;font:14px monospace;pointer-events:none}</style>
+<div id="viewer"></div><div id="label">Ordinary Viewer · initializing · private acceptance bundle</div>
+<script type="module">
+import * as mapzeta from '/dist/mapzeta.js';
+window.mapzeta=mapzeta;
+const assets={weather:'/dist/assets/local_weather.png',turbulence:'/dist/assets/turbulence.png',shape:'/dist/assets/shape.bin',detail:'/dist/assets/shape_detail.bin',stbn:'/dist/assets/stbn.bin'};
+window.env={atmosphere:{enabled:true,quality:'low'},naturalLighting:{exposureEV100:15,moonEnabled:false},light:{kind:'directional',direction:[-1,-.3,-.5],illuminanceLux:100000},sky:true,sunBloom:false,clouds:{enabled:false,coverage:.6,assets}};
+window.environmentErrors=[];
+window.finalResourcesPromise=new Promise(resolve=>window.receiveFinalResources=resolve);
+window.create=async()=>{
+ const time=mapzeta.JulianDate.fromIso8601('2025-01-01T07:00:00Z');
+ window.viewer=await mapzeta.Viewer.create('viewer',{width:160,height:90,pixelRatio:1,globe:{enableLighting:true,baseColor:[.4,.48,.32,1],maximumScreenSpaceError:100000},camera:{projection:{kind:'perspective',fov:Math.PI/3,near:1,far:400000},view:{destination:{x:6378137+1600,y:0,z:0},orientation:{direction:{x:-.12,y:.99,z:.05},up:{x:1,y:0,z:0}}}},clock:{currentTime:{dayNumber:time.dayNumber,secondsOfDay:time.secondsOfDay},shouldAnimate:false},environment:env,hdrConfiguration:{enabled:true,pipeline:'cesium',cesium:{gamma:2.2,exposure:1,tonemapper:'REINHARD'},unreal:{exposure:{mode:'manual',fStop:16,shutterSpeed:128,iso:100,lensAttenuation:.65,compensation:0}}},antiAliasingConfiguration:{mode:'taa'}});
+ viewer.addEventListener('environmenterror',event=>environmentErrors.push(event.message));
+ const channel=new MessageChannel(),pending=new Map();let id=0;
+ channel.port1.onmessage=event=>{if(event.data.id==='final'){window.receiveFinalResources(event.data.result);return;}const item=pending.get(event.data.id);pending.delete(event.data.id);event.data.error?item.reject(new Error(event.data.error)):item.resolve(event.data.result);};
+ channel.port1.start();
+ viewer._bridge._worker.postMessage({type:'connectCloudViewerTemporal',port:channel.port2},[channel.port2]);
+ window.probe=(action,options={})=>new Promise((resolve,reject)=>{const request=++id;pending.set(request,{resolve,reject});channel.port1.postMessage({id:request,action,...options});});
+ await viewer.configureRenderLoop({enabled:true,targetFrameRate:240,loadTimeRatio:.5});
+ return probe('state');
+};
+window.readyField=(field,eventName)=>new Promise((resolve,reject)=>{const changed=event=>check(event.detail),check=state=>{if(state?.status==='failed'){viewer.removeEventListener(eventName,changed);reject(new Error(state.error));}else if(state?.status==='ready'||(field==='antiAliasing'&&state?.status==='disabled')){viewer.removeEventListener(eventName,changed);resolve(state);}};viewer.addEventListener(eventName,changed);check(viewer.scene.getSnapshot()[field]);});
+window.ready=()=>readyField('environment','environmentState');
+window.readyHdr=()=>readyField('hdr','hdrState');
+window.configure=async patch=>{if(patch.clouds)patch={...patch,clouds:{...env.clouds,...patch.clouds}};env={...env,...patch};return viewer.scene.configureEnvironment(env);};
+window.frames=count=>probe('frames',{count});
+window.pose=async name=>{const poses={local:{destination:{x:6378137+1600,y:0,z:0},orientation:{direction:{x:-.12,y:.99,z:.05},up:{x:1,y:0,z:0}}},below:{destination:{x:6378137+400,y:0,z:0},orientation:{direction:{x:.2,y:.97,z:.12},up:{x:1,y:0,z:0}}},surface:{destination:{x:6378137+10000,y:0,z:0},orientation:{direction:{x:-1,y:0,z:0},up:{x:0,y:0,z:1}}}};await viewer.camera.setView(poses[name]);await viewer.scene.resetAntiAliasingHistory();await frames(2);};
+window.label=text=>{document.getElementById('label').textContent=text;};
+window.binaryProbe=async()=>{const result=await probe('reference');const base64=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result.split(',')[1]);reader.onerror=()=>reject(reader.error);reader.readAsDataURL(new Blob([result.data]));});return {metadata:result.metadata,base64};};
+</script>

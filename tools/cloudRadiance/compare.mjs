@@ -1,0 +1,54 @@
+import {batches,rays,phaseCases} from '../../tests/fixtures/cloudRadiance/scenarios.mjs';
+import {svsInputs} from '../../tests/fixtures/cloudRadiance/inputs.mjs';
+/** Independent original TSL comparison plus analytical/state invariants. All
+ * failures are collected so one scalar cannot hide later evidence. */
+export function compare(reference,candidate,limits,baselineWorld){
+ const failures=[],failureCounts={},stats={},checks={};let failureCount=0;
+ const require=(ok,description,data)=>{if(!ok){failureCount++;failureCounts[description]=(failureCounts[description]??0)+1;if(failures.length<100)failures.push({description,data});}};
+ const classify=x=>typeof x==='number'?(Number.isNaN(x)?'NaN':!Number.isFinite(x)?String(x):'finite'):String(x);
+ function delta(name,a,e,bound,where){const group=stats[name]??={finite:0,nonfinite:0,maxAbsolute:0,worst:null};if(!Number.isFinite(a)||!Number.isFinite(e)){group.nonfinite++;require(classify(a)===classify(e),name+' classification',{a,e,where});return;}group.finite++;const error=Math.abs(a-e);if(group.worst===null||error>group.maxAbsolute){group.maxAbsolute=error;group.worst={a,e,signed:a-e,bound,where};}require(error<=bound,name+' bound',{a,e,error,bound,where});}
+ if(reference.float32Filterable!==true)throw new Error('Original RGBA32 linear atlas comparison blocked: float32-filterable was not enabled.');
+ require(reference.errors.length===0,'reference GPU errors',reference.errors);require(candidate.errors.length===0,'candidate GPU errors',candidate.errors);require(reference.results.length===batches.length&&candidate.results.length===batches.length,'batch count');
+ for(const item of candidate.physicalMatch)require(item.maxError===0,'fresh actual physical LUT != accepted B pixels',item);
+ let nonzero=0,partial=0,tail=0,largeDistance=0;
+ for(let batchIndex=0;batchIndex<batches.length;batchIndex++){
+  const batch=batches[batchIndex],r=reference.results[batchIndex],c=candidate.results[batchIndex],absolute=limits.radianceAbsolutePerIncidentLux*(batch.sun.lux+batch.moon.lux);
+  require(r.name===batch.name&&c.name===batch.name,'batch identity');
+  for(let i=0;i<rays.length;i++){
+   const offset=i*8,refL=[0,1,2].map(k=>r.lights[0].values[offset+k]+r.lights[1].values[offset+k]);
+   for(let k=0;k<3;k++)delta('planetRadiance',c.planet[offset+k],refL[k],absolute+limits.radianceRelative*Math.abs(refL[k]),{batch:batch.name,ray:rays[i].name,lane:k});
+   delta('planetOpacity',c.planet[offset+3],r.lights[0].values[offset+3],limits.opacityAbsolute,{batch:batch.name,ray:rays[i].name});
+   const oldFront=r.lights[0].values[offset+4],newFront=c.planet[offset+4];
+   if(batch.diagnostic&&oldFront<0&&c.planet[offset+3]===1){require(Number.isFinite(newFront)&&newFront>=0,'opaque diagnostic front remains invalid',{batch:batch.name,ray:rays[i].name,oldFront,newFront});}
+   else delta('planetFront',newFront,oldFront,limits.frontDistanceAbsoluteMeters,{batch:batch.name,ray:rays[i].name});
+   for(const field of ['planet','world']){
+    const values=c[field],opacity=values[offset+3];for(let k=0;k<8;k++)require(Number.isFinite(values[offset+k]),field+' visible result nonfinite',{batch:batch.name,ray:rays[i].name,lane:k,value:values[offset+k]});
+    require(opacity>=0&&opacity<=1,field+' opacity range',{batch:batch.name,i,opacity});
+    if(opacity>0)require(values[offset+4]>=0,field+' nonempty cloud has invalid front',{batch:batch.name,i,front:values[offset+4]});
+   }
+   if(c.world[offset]>0)nonzero++;if(c.world[offset+3]>.01&&c.world[offset+3]<.99)partial++;
+  }
+  for(let i=0;i<phaseCases.length;i++)delta('phase',c.phase[i*8],r.phase[i*8],limits.phaseAbsolute+limits.phaseRelative*Math.abs(r.phase[i*8]),{batch:batch.name,phase:phaseCases[i]});
+  for(const map of r.maps){const actual=c.maps[0].find(x=>x.lightIndex===map.lightIndex);require(actual!==undefined,'missing actual planet BSM map');if(!actual)continue;for(let i=0;i<map.values.length;i++){
+   const lane=i%4,e=map.values[i],a=actual.values[i],bound=lane===0?limits.bsmDistanceAbsoluteMeters:lane===1?limits.bsmMeanExtinctionAbsolute+limits.bsmMeanExtinctionRelative*Math.abs(e):limits.bsmOpticalDepthAbsolute+limits.bsmOpticalDepthRelative*Math.abs(e);
+   delta('bsm'+lane,a,e,bound,{batch:batch.name,light:map.lightIndex,texel:Math.floor(i/4)});
+  }}
+  for(const fieldMaps of c.maps)for(const map of fieldMaps)for(let i=0;i<map.values.length;i++){const value=map.values[i];require(Number.isFinite(value),'normal BSM map nonfinite',{batch:batch.name,light:map.lightIndex,index:i,value});if(i%4===3&&value>0)tail++;if(i%4===0&&value>65504)largeDistance++;}
+  if(r.pcf){require(c.pcf?.lightIndex===r.pcf.lightIndex,'PCF light identity');for(let i=0;i<r.pcf.values.length;i++){const lane=i%8;if(lane<4)delta('pcf',c.pcf.values[i],r.pcf.values[i],limits.pcfOpticalDepthAbsolute+limits.pcfOpticalDepthRelative*Math.abs(r.pcf.values[i]),{batch:batch.name,index:i});else if(lane===4)require(c.pcf.values[i]===r.pcf.values[i],'cascade boundary selection',{batch:batch.name,index:i,a:c.pcf.values[i],e:r.pcf.values[i]});}}
+  if(batch.name==='dark')require(c.mapDispatches===0,'zero-lux generated BSM');
+ }
+ require(nonzero>0&&partial>0,'all zero/opaque primary fixture',{nonzero,partial});require(tail>0&&largeDistance>0,'BSM lacks tail or >half-range evidence',{tail,largeDistance});
+ const by=Object.fromEntries(candidate.results.map(x=>[x.name,x]));
+ for(const [on,off] of [['thin','thin-no-ground'],['thin','thin-no-powder'],['thin','thin-one-octave'],['sun-only','no-bsm'],['moon-only','moon-other-direction']]){let maximum=0;for(let i=0;i<rays.length;i++)for(let k=0;k<3;k++)maximum=Math.max(maximum,Math.abs(by[on].world[i*8+k]-by[off].world[i*8+k]));checks[on+' / '+off]=maximum;require(maximum>1e-6,'paired mechanism has no nonzero effect',{on,off,maximum});}
+ let moonMaximum=0;for(let i=0;i<rays.length;i++){for(let k=0;k<3;k++){const index=i*8+k,a=by.both.world[index],sum=by['sun-only'].world[index]+by['moon-only'].world[index];delta('sourceLinearity',a,sum,1e-5+2e-5*Math.abs(sum),{i,k});require(by.dark.world[index]===0,'zero-lux radiance not zero');moonMaximum=Math.max(moonMaximum,by['moon-only'].world[index]);}require(by.dark.world[i*8+3]===by['sun-only'].world[i*8+3],'lux changed opacity');}require(moonMaximum>1e-5,'standalone moon was zero/tiny');checks.moonMaximum=moonMaximum;
+ const invariant=by.thin.cameraInvariant;require(JSON.stringify(invariant.near)===JSON.stringify(invariant.orbital)&&JSON.stringify(invariant.near)===JSON.stringify(invariant.rotated),'world integral changed with Camera');
+ for(let i=0;i<candidate.worldRegression.length;i++){const current=candidate.worldRegression[i],previous=baselineWorld[i];for(let p=0;p<48;p++){const lane=p%24,a=current.results[0][p],e=previous.results[0][p];let bound=lane===0?(previous.input.height<10000?limits.worldHeightAbsoluteMappedMeters:previous.input.height*2**-23):lane>=12&&lane<20?limits.worldPhaseAbsolute:lane>=4&&lane<8?limits.worldWeatherAbsolute:lane===3||lane===23?limits.worldExtinctionAbsolute:limits.worldWeatherAbsolute;delta('BfieldRegression',a,e,bound,{case:i,lane});}require(JSON.stringify(current.results[0])===JSON.stringify(current.results[1]),'B world field camera invariance');}
+ for(let i=0;i<3;i++){const expected=[.1,1,0][i],actual=candidate.rootControls[i*8],height=candidate.rootControls[i*8+1];delta('stableShadowTopRoot',actual,expected,.001,{i,height});if(expected>0)require(actual>0,'near-top outgoing root cancelled');}
+ const svs=svsInputs();for(let i=0;i<svs.length;i++){const q=svs[i],o=i*8,normal=candidate.svsControls.slice(o+4,o+7),period=Math.fround(q.period),point=q.point,projection=point.reduce((sum,v,k)=>sum+v*normal[k],0),expected=projection-period*Math.floor(projection/period),actual=candidate.svsControls[o],circular=(a,b,p)=>{const d=Math.abs(a-b);return Math.min(d,Math.abs(p-d));},NoD=q.direction.map(Math.fround).reduce((sum,v,k)=>sum+v*normal[k],0),step=period/Math.abs(NoD);let offset=-expected/NoD;if(offset<0)offset+=step;
+  require(circular(actual,expected,period)<=limits.svsPeriodAbsoluteMeters,'world SVS floored remainder',{i,q,actual,expected,error:circular(actual,expected,period)});require(circular(candidate.svsControls[o+1],offset,step)<=limits.svsPeriodAbsoluteMeters,'world SVS step offset',{i,actual:candidate.svsControls[o+1],expected:offset});delta('svsStep',candidate.svsControls[o+2],step,.001,{i});}
+ const oldDiagnostic=reference.results[0].bsmDiagnostic,newDiagnostic=candidate.results[0].bsmDiagnostic;checks.bsmUnderflow={original:oldDiagnostic,candidate:newDiagnostic};require(Number.isFinite(newDiagnostic[0])&&Math.abs(newDiagnostic[0])<.001,'first-cell BSM normalized front incorrect',newDiagnostic);for(let k=1;k<4;k++)delta('bsmUnderflowOtherChannels',newDiagnostic[k],oldDiagnostic[k],limits.bsmOpticalDepthAbsolute+limits.bsmOpticalDepthRelative*Math.abs(oldDiagnostic[k]),{k});
+ const underflow=by['long-step-interior-diagnostic'],index=rays.findIndex(x=>x.name==='zero-jitter-cloud-interior')*8;checks.primaryUnderflow={original:reference.results.at(-1).lights[0].values.slice(index,index+8),candidate:underflow.planet.slice(index,index+8)};require(underflow.planet[index+3]===1&&underflow.planet[index+4]===0&&underflow.planet[index+5]===0,'first-cell primary normalization control incorrect',checks.primaryUnderflow);
+ const stable=candidate.stable;for(const field of ['textures','views','groups','writes'])require(stable.after[field]===stable.before[field],'stable '+field,stable);require(stable.serialAfter-stable.serialBefore===32&&stable.after.submits-stable.before.submits===32&&stable.after.borrows-stable.before.borrows===32&&stable.after.compute-stable.before.compute===32,'stable actual draw/submits/query-only compute',stable);require(stable.stableCapture.calls===33&&stable.stableCapture.coordinates===0&&stable.stableCapture.light===0,'stable capture chain',stable.stableCapture);
+ require(candidate.failed&&candidate.failureHit?.entryPoint==='cloudC1QueryMain','exact native pipeline failure not hit',candidate.failureHit);require(JSON.stringify(candidate.beforeFailure)===JSON.stringify(candidate.afterFailure),'failure resource leak');require(candidate.cancelled&&JSON.stringify(candidate.cancelHit?.bindings)==='[0,1,2,3]','exact late frame cancellation not hit',candidate.cancelHit);require(JSON.stringify(candidate.beforeCancel)===JSON.stringify(candidate.afterCancel),'cancellation resource leak');require(JSON.stringify(candidate.retainedBefore)===JSON.stringify(candidate.retainedAfter),'accepted lease lost after producer.destroy');require(JSON.stringify(candidate.final)==='{"textures":0,"buffers":0,"registry":0}','final owned resources',candidate.final);
+ return {passed:failureCount===0,failureCount,failureCounts,failures,stats,checks,nonzero,partial,tail,largeDistance,scope:candidate.scope};
+}

@@ -1,0 +1,12 @@
+{
+  "outputDirectory": "artifacts/migration/modelGlobe/browser",
+  "maximumDurationMs": 120000,
+  "width": 760,
+  "height": 600,
+  "placement": {
+    "longitudeDegrees": 116.3913,
+    "latitudeDegrees": 39.9075,
+    "heightMeters": 50,
+    "scale": 10
+  }
+}

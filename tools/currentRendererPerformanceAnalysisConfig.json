@@ -1,0 +1,10 @@
+{
+  "progress":"artifacts/migration/currentRendererPerformance/progress.json",
+  "summary":"artifacts/migration/currentRendererPerformance/summary.json",
+  "report":"artifacts/migration/currentRendererPerformance/report.md",
+  "minimumDesktopFps":235,
+  "gpuReferenceLimit":60,
+  "initializationReferenceMs":25000,
+  "stationaryLongTailMs":50,
+  "movingMaximumExclusiveMs":60
+}

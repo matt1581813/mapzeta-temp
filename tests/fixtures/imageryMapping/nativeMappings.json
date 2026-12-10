@@ -1,0 +1,1753 @@
+{
+  "cases": [
+    {
+      "name": "geographic native tile 0/0/0",
+      "scheme": "geographic",
+      "address": [
+        0,
+        0,
+        0
+      ],
+      "base": true,
+      "geometricError": 78271.51696402048,
+      "terrainRectangle": [
+        -3.141592653589793,
+        -1.5707963267948966,
+        0,
+        1.5707963267948966
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 0,
+          "y": 0,
+          "level": 0,
+          "rectangle": [
+            -3.141592653589793,
+            -1.5707963267948966,
+            0,
+            1.5707963267948966
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "geographic native tile 1/0/0",
+      "scheme": "geographic",
+      "address": [
+        1,
+        0,
+        0
+      ],
+      "base": true,
+      "geometricError": 78271.51696402048,
+      "terrainRectangle": [
+        0,
+        -1.5707963267948966,
+        3.141592653589793,
+        1.5707963267948966
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 1,
+          "y": 0,
+          "level": 0,
+          "rectangle": [
+            0,
+            -1.5707963267948966,
+            3.141592653589793,
+            1.5707963267948966
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "geographic native tile 0/0/1",
+      "scheme": "geographic",
+      "address": [
+        0,
+        0,
+        1
+      ],
+      "base": true,
+      "geometricError": 39135.75848201024,
+      "terrainRectangle": [
+        -3.141592653589793,
+        0,
+        -1.5707963267948966,
+        1.5707963267948966
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 0,
+          "y": 0,
+          "level": 1,
+          "rectangle": [
+            -3.141592653589793,
+            0,
+            -1.5707963267948966,
+            1.5707963267948966
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "geographic native tile 3/1/2",
+      "scheme": "geographic",
+      "address": [
+        3,
+        1,
+        2
+      ],
+      "base": true,
+      "geometricError": 19567.87924100512,
+      "terrainRectangle": [
+        -0.7853981633974483,
+        0,
+        0,
+        0.7853981633974483
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 3,
+          "y": 1,
+          "level": 2,
+          "rectangle": [
+            -0.7853981633974483,
+            0,
+            0,
+            0.7853981633974483
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "geographic native tile 2/0/3",
+      "scheme": "geographic",
+      "address": [
+        2,
+        0,
+        3
+      ],
+      "base": true,
+      "geometricError": 9783.93962050256,
+      "terrainRectangle": [
+        -2.356194490192345,
+        1.1780972450961724,
+        -1.9634954084936207,
+        1.5707963267948966
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 2,
+          "y": 0,
+          "level": 3,
+          "rectangle": [
+            -2.356194490192345,
+            1.1780972450961724,
+            -1.9634954084936207,
+            1.5707963267948966
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "geographic native tile 8/5/4",
+      "scheme": "geographic",
+      "address": [
+        8,
+        5,
+        4
+      ],
+      "base": true,
+      "geometricError": 4891.96981025128,
+      "terrainRectangle": [
+        -1.5707963267948966,
+        0.39269908169872414,
+        -1.3744467859455345,
+        0.5890486225480862
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 8,
+          "y": 5,
+          "level": 4,
+          "rectangle": [
+            -1.5707963267948966,
+            0.39269908169872414,
+            -1.3744467859455345,
+            0.5890486225480862
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "geographic native tile 96/41/7",
+      "scheme": "geographic",
+      "address": [
+        96,
+        41,
+        7
+      ],
+      "base": true,
+      "geometricError": 611.49622628141,
+      "terrainRectangle": [
+        -0.7853981633974483,
+        0.5399612373357456,
+        -0.7608544707912781,
+        0.564504929941916
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 96,
+          "y": 41,
+          "level": 7,
+          "rectangle": [
+            -0.7853981633974483,
+            0.5399612373357456,
+            -0.7608544707912781,
+            0.564504929941916
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "mercator native tile 0/0/0",
+      "scheme": "mercator",
+      "address": [
+        0,
+        0,
+        0
+      ],
+      "base": true,
+      "geometricError": 78271.51696402048,
+      "terrainRectangle": [
+        -3.141592653589793,
+        -1.5707963267948966,
+        0,
+        1.5707963267948966
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 0,
+          "y": 0,
+          "level": 1,
+          "rectangle": [
+            -3.141592653589793,
+            0,
+            0,
+            1.4844222297453322
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0.5,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0,
+            -1.0581870139902059,
+            1,
+            2.1163740279804117
+          ],
+          "useWebMercatorT": false
+        },
+        {
+          "x": 0,
+          "y": 1,
+          "level": 1,
+          "rectangle": [
+            -3.141592653589793,
+            -1.4844222297453324,
+            0,
+            0
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            0.5
+          ],
+          "translationAndScale": [
+            0,
+            -0.05818701399020578,
+            1,
+            2.1163740279804117
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "mercator native tile 1/0/0",
+      "scheme": "mercator",
+      "address": [
+        1,
+        0,
+        0
+      ],
+      "base": true,
+      "geometricError": 78271.51696402048,
+      "terrainRectangle": [
+        0,
+        -1.5707963267948966,
+        3.141592653589793,
+        1.5707963267948966
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 1,
+          "y": 0,
+          "level": 1,
+          "rectangle": [
+            0,
+            0,
+            3.141592653589793,
+            1.4844222297453322
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0.5,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0,
+            -1.0581870139902059,
+            1,
+            2.1163740279804117
+          ],
+          "useWebMercatorT": false
+        },
+        {
+          "x": 1,
+          "y": 1,
+          "level": 1,
+          "rectangle": [
+            0,
+            -1.4844222297453324,
+            3.141592653589793,
+            0
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            0.5
+          ],
+          "translationAndScale": [
+            0,
+            -0.05818701399020578,
+            1,
+            2.1163740279804117
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "mercator native tile 0/0/1",
+      "scheme": "mercator",
+      "address": [
+        0,
+        0,
+        1
+      ],
+      "base": true,
+      "geometricError": 39135.75848201024,
+      "terrainRectangle": [
+        -3.141592653589793,
+        0,
+        -1.5707963267948966,
+        1.5707963267948966
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 0,
+          "y": 0,
+          "level": 2,
+          "rectangle": [
+            -3.141592653589793,
+            1.1608753909688043,
+            -1.5707963267948966,
+            1.4844222297453322
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0.7390362271456873,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0,
+            -3.5879670324042783,
+            1,
+            4.85492713430539
+          ],
+          "useWebMercatorT": false
+        },
+        {
+          "x": 0,
+          "y": 1,
+          "level": 2,
+          "rectangle": [
+            -3.141592653589793,
+            0,
+            -1.5707963267948966,
+            1.1608753909688043
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            0.7390362271456873
+          ],
+          "translationAndScale": [
+            0,
+            0,
+            1,
+            1.3531136408051463
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "mercator native tile 3/1/2",
+      "scheme": "mercator",
+      "address": [
+        3,
+        1,
+        2
+      ],
+      "base": true,
+      "geometricError": 19567.87924100512,
+      "terrainRectangle": [
+        -0.7853981633974483,
+        0,
+        0,
+        0.7853981633974483
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 3,
+          "y": 2,
+          "level": 3,
+          "rectangle": [
+            -0.7853981633974484,
+            0.7152341484465398,
+            0,
+            1.1608753909688043
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0.8911069890956849,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0,
+            -1.0000000000000009,
+            1,
+            1.122199704678361
+          ],
+          "useWebMercatorT": true
+        },
+        {
+          "x": 3,
+          "y": 3,
+          "level": 3,
+          "rectangle": [
+            -0.7853981633974484,
+            0,
+            0,
+            0.7152341484465398
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            0.8911069890956849
+          ],
+          "translationAndScale": [
+            0,
+            0,
+            1,
+            1.12219970467836
+          ],
+          "useWebMercatorT": true
+        }
+      ]
+    },
+    {
+      "name": "mercator native tile 2/0/3",
+      "scheme": "mercator",
+      "address": [
+        2,
+        0,
+        3
+      ],
+      "base": true,
+      "geometricError": 9783.93962050256,
+      "terrainRectangle": [
+        -2.356194490192345,
+        1.1780972450961724,
+        -1.9634954084936207,
+        1.5707963267948966
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 1,
+          "y": 0,
+          "level": 3,
+          "rectangle": [
+            -2.356194490192345,
+            1.3818004626805414,
+            -1.5707963267948966,
+            1.4844222297453322
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0.5187259840364193,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0,
+            -1.9849903525414805,
+            0.5,
+            3.8266645852121335
+          ],
+          "useWebMercatorT": false
+        },
+        {
+          "x": 1,
+          "y": 1,
+          "level": 3,
+          "rectangle": [
+            -2.356194490192345,
+            1.1608753909688043,
+            -1.5707963267948966,
+            1.3818004626805414
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            0.5187259840364193
+          ],
+          "translationAndScale": [
+            0,
+            0.07795337122189178,
+            0.5,
+            1.777521576234307
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "mercator native tile 8/5/4",
+      "scheme": "mercator",
+      "address": [
+        8,
+        5,
+        4
+      ],
+      "base": true,
+      "geometricError": 4891.96981025128,
+      "terrainRectangle": [
+        -1.5707963267948966,
+        0.39269908169872414,
+        -1.3744467859455345,
+        0.5890486225480862
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 8,
+          "y": 12,
+          "level": 5,
+          "rectangle": [
+            -1.5707963267948966,
+            0.5576704341849357,
+            -1.3744467859455347,
+            0.7152341484465398
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0.832645203469612,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0,
+            -0.9465206925498035,
+            1.0000000000000016,
+            1.136763520171228
+          ],
+          "useWebMercatorT": true
+        },
+        {
+          "x": 8,
+          "y": 13,
+          "level": 5,
+          "rectangle": [
+            -1.5707963267948966,
+            0.3829783924735315,
+            -1.3744467859455347,
+            0.5576704341849357
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            0.832645203469612
+          ],
+          "translationAndScale": [
+            0,
+            0.0534793074501951,
+            1.0000000000000016,
+            1.1367635201712298
+          ],
+          "useWebMercatorT": true
+        }
+      ]
+    },
+    {
+      "name": "mercator native tile 96/41/7",
+      "scheme": "mercator",
+      "address": [
+        96,
+        41,
+        7
+      ],
+      "base": true,
+      "geometricError": 611.49622628141,
+      "terrainRectangle": [
+        -0.7853981633974483,
+        0.5399612373357456,
+        -0.7608544707912781,
+        0.564504929941916
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 96,
+          "y": 103,
+          "level": 8,
+          "rectangle": [
+            -0.7853981633974484,
+            0.5576704341849357,
+            -0.760854470791278,
+            0.5783593743546129
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0.7200103266939886,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0,
+            -0.845759948799077,
+            0.999999999999994,
+            1.1746497479869373
+          ],
+          "useWebMercatorT": true
+        },
+        {
+          "x": 96,
+          "y": 104,
+          "level": 8,
+          "rectangle": [
+            -0.7853981633974484,
+            0.5367110463910589,
+            -0.760854470791278,
+            0.5576704341849357
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            0.7200103266939886
+          ],
+          "translationAndScale": [
+            0,
+            0.15424005120091275,
+            0.999999999999994,
+            1.1746497479869513
+          ],
+          "useWebMercatorT": true
+        }
+      ]
+    },
+    {
+      "name": "overlay clipped source 0/0/0",
+      "scheme": "mercator",
+      "address": [
+        0,
+        0,
+        0
+      ],
+      "base": false,
+      "sourceRectangle": [
+        -1.6,
+        0.4,
+        -1.4,
+        0.6
+      ],
+      "geometricError": 78271.51696402048,
+      "terrainRectangle": [
+        -3.141592653589793,
+        -1.5707963267948966,
+        0,
+        1.5707963267948966
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 0,
+          "y": 0,
+          "level": 1,
+          "rectangle": [
+            -3.141592653589793,
+            0,
+            0,
+            1.4844222297453322
+          ],
+          "textureCoordinateRectangle": [
+            0.49070418210593486,
+            0.6273239544735163,
+            0.5543661593426931,
+            0.6909859317102744
+          ],
+          "translationAndScale": [
+            0,
+            -1.0581870139902059,
+            1,
+            2.1163740279804117
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "overlay clipped source 1/0/0",
+      "scheme": "mercator",
+      "address": [
+        1,
+        0,
+        0
+      ],
+      "base": false,
+      "sourceRectangle": [
+        -1.6,
+        0.4,
+        -1.4,
+        0.6
+      ],
+      "geometricError": 78271.51696402048,
+      "terrainRectangle": [
+        0,
+        -1.5707963267948966,
+        3.141592653589793,
+        1.5707963267948966
+      ],
+      "created": false,
+      "mappings": []
+    },
+    {
+      "name": "overlay clipped source 1/0/1",
+      "scheme": "mercator",
+      "address": [
+        1,
+        0,
+        1
+      ],
+      "base": false,
+      "sourceRectangle": [
+        -1.6,
+        0.4,
+        -1.4,
+        0.6
+      ],
+      "geometricError": 39135.75848201024,
+      "terrainRectangle": [
+        -1.5707963267948966,
+        0,
+        0,
+        1.5707963267948966
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 1,
+          "y": 1,
+          "level": 2,
+          "rectangle": [
+            -1.5707963267948966,
+            0,
+            0,
+            1.1608753909688043
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0.25464790894703254,
+            0.10873231868538615,
+            0.3819718634205488
+          ],
+          "translationAndScale": [
+            0,
+            0,
+            1,
+            1.3531136408051463
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "overlay clipped source 0/1/1",
+      "scheme": "mercator",
+      "address": [
+        0,
+        1,
+        1
+      ],
+      "base": false,
+      "sourceRectangle": [
+        -1.6,
+        0.4,
+        -1.4,
+        0.6
+      ],
+      "geometricError": 39135.75848201024,
+      "terrainRectangle": [
+        -3.141592653589793,
+        -1.5707963267948966,
+        -1.5707963267948966,
+        0
+      ],
+      "created": false,
+      "mappings": []
+    },
+    {
+      "name": "base clipped source 0/0/0",
+      "scheme": "mercator",
+      "address": [
+        0,
+        0,
+        0
+      ],
+      "base": true,
+      "sourceRectangle": [
+        -1.6,
+        0.4,
+        -1.4,
+        0.6
+      ],
+      "geometricError": 78271.51696402048,
+      "terrainRectangle": [
+        -3.141592653589793,
+        -1.5707963267948966,
+        0,
+        1.5707963267948966
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 0,
+          "y": 0,
+          "level": 1,
+          "rectangle": [
+            -3.141592653589793,
+            0,
+            0,
+            1.4844222297453322
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0,
+            -1.0581870139902059,
+            1,
+            2.1163740279804117
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "base clipped source 1/0/0",
+      "scheme": "mercator",
+      "address": [
+        1,
+        0,
+        0
+      ],
+      "base": true,
+      "sourceRectangle": [
+        -1.6,
+        0.4,
+        -1.4,
+        0.6
+      ],
+      "geometricError": 78271.51696402048,
+      "terrainRectangle": [
+        0,
+        -1.5707963267948966,
+        3.141592653589793,
+        1.5707963267948966
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 0,
+          "y": 0,
+          "level": 1,
+          "rectangle": [
+            -3.141592653589793,
+            0,
+            0,
+            1.4844222297453322
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            1,
+            -1.0581870139902059,
+            1,
+            2.1163740279804117
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "base clipped source 1/0/1",
+      "scheme": "mercator",
+      "address": [
+        1,
+        0,
+        1
+      ],
+      "base": true,
+      "sourceRectangle": [
+        -1.6,
+        0.4,
+        -1.4,
+        0.6
+      ],
+      "geometricError": 39135.75848201024,
+      "terrainRectangle": [
+        -1.5707963267948966,
+        0,
+        0,
+        1.5707963267948966
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 1,
+          "y": 1,
+          "level": 2,
+          "rectangle": [
+            -1.5707963267948966,
+            0,
+            0,
+            1.1608753909688043
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0,
+            0,
+            1,
+            1.3531136408051463
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "base clipped source 0/1/1",
+      "scheme": "mercator",
+      "address": [
+        0,
+        1,
+        1
+      ],
+      "base": true,
+      "sourceRectangle": [
+        -1.6,
+        0.4,
+        -1.4,
+        0.6
+      ],
+      "geometricError": 39135.75848201024,
+      "terrainRectangle": [
+        -3.141592653589793,
+        -1.5707963267948966,
+        -1.5707963267948966,
+        0
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 0,
+          "y": 1,
+          "level": 2,
+          "rectangle": [
+            -3.141592653589793,
+            0,
+            -1.5707963267948966,
+            1.1608753909688043
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0,
+            -1.3531136408051463,
+            1,
+            1.3531136408051463
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "overlay layer rectangle",
+      "scheme": "geographic",
+      "address": [
+        1,
+        0,
+        0
+      ],
+      "base": false,
+      "layerRectangle": [
+        0.12,
+        1.06,
+        0.16,
+        1.08
+      ],
+      "geometricError": 78271.51696402048,
+      "terrainRectangle": [
+        0,
+        -1.5707963267948966,
+        3.141592653589793,
+        1.5707963267948966
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 1,
+          "y": 0,
+          "level": 0,
+          "rectangle": [
+            0,
+            -1.5707963267948966,
+            3.141592653589793,
+            1.5707963267948966
+          ],
+          "textureCoordinateRectangle": [
+            0.03819718634205488,
+            0.8374084793548181,
+            0.050929581789406514,
+            0.843774677078494
+          ],
+          "translationAndScale": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "source min/max imagery clamp",
+      "scheme": "mercator",
+      "address": [
+        3,
+        1,
+        2
+      ],
+      "base": true,
+      "minimumLevel": 1,
+      "maximumLevel": 1,
+      "geometricError": 19567.87924100512,
+      "terrainRectangle": [
+        -0.7853981633974483,
+        0,
+        0,
+        0.7853981633974483
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 0,
+          "y": 0,
+          "level": 1,
+          "rectangle": [
+            -3.141592653589793,
+            0,
+            0,
+            1.4844222297453322
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0.75,
+            0,
+            0.25,
+            0.28054992616958957
+          ],
+          "useWebMercatorT": true
+        }
+      ]
+    },
+    {
+      "name": "non-square imagery source",
+      "scheme": "mercator",
+      "address": [
+        3,
+        1,
+        2
+      ],
+      "base": true,
+      "tileWidth": 512,
+      "tileHeight": 128,
+      "geometricError": 19567.87924100512,
+      "terrainRectangle": [
+        -0.7853981633974483,
+        0,
+        0,
+        0.7853981633974483
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 1,
+          "y": 1,
+          "level": 2,
+          "rectangle": [
+            -1.5707963267948966,
+            0,
+            0,
+            1.1608753909688043
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0.5,
+            0,
+            0.5,
+            0.5610998523391802
+          ],
+          "useWebMercatorT": true
+        }
+      ]
+    },
+    {
+      "name": "original terrain range level 0",
+      "scheme": "geographic",
+      "address": [
+        0,
+        0,
+        0
+      ],
+      "base": true,
+      "minimumTerrainLevel": 2,
+      "maximumTerrainLevel": 4,
+      "geometricError": 78271.51696402048,
+      "terrainRectangle": [
+        -3.141592653589793,
+        -1.5707963267948966,
+        0,
+        1.5707963267948966
+      ],
+      "created": false,
+      "mappings": []
+    },
+    {
+      "name": "original terrain range level 1",
+      "scheme": "geographic",
+      "address": [
+        0,
+        0,
+        1
+      ],
+      "base": true,
+      "minimumTerrainLevel": 2,
+      "maximumTerrainLevel": 4,
+      "geometricError": 39135.75848201024,
+      "terrainRectangle": [
+        -3.141592653589793,
+        0,
+        -1.5707963267948966,
+        1.5707963267948966
+      ],
+      "created": false,
+      "mappings": []
+    },
+    {
+      "name": "original terrain range level 2",
+      "scheme": "geographic",
+      "address": [
+        0,
+        0,
+        2
+      ],
+      "base": true,
+      "minimumTerrainLevel": 2,
+      "maximumTerrainLevel": 4,
+      "geometricError": 19567.87924100512,
+      "terrainRectangle": [
+        -3.141592653589793,
+        0.7853981633974483,
+        -2.356194490192345,
+        1.5707963267948966
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 0,
+          "y": 0,
+          "level": 2,
+          "rectangle": [
+            -3.141592653589793,
+            0.7853981633974483,
+            -2.356194490192345,
+            1.5707963267948966
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "original terrain range level 3",
+      "scheme": "geographic",
+      "address": [
+        0,
+        0,
+        3
+      ],
+      "base": true,
+      "minimumTerrainLevel": 2,
+      "maximumTerrainLevel": 4,
+      "geometricError": 9783.93962050256,
+      "terrainRectangle": [
+        -3.141592653589793,
+        1.1780972450961724,
+        -2.748893571891069,
+        1.5707963267948966
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 0,
+          "y": 0,
+          "level": 3,
+          "rectangle": [
+            -3.141592653589793,
+            1.1780972450961724,
+            -2.748893571891069,
+            1.5707963267948966
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "original terrain range level 4",
+      "scheme": "geographic",
+      "address": [
+        0,
+        0,
+        4
+      ],
+      "base": true,
+      "minimumTerrainLevel": 2,
+      "maximumTerrainLevel": 4,
+      "geometricError": 4891.96981025128,
+      "terrainRectangle": [
+        -3.141592653589793,
+        1.3744467859455345,
+        -2.945243112740431,
+        1.5707963267948966
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 0,
+          "y": 0,
+          "level": 4,
+          "rectangle": [
+            -3.141592653589793,
+            1.3744467859455345,
+            -2.945243112740431,
+            1.5707963267948966
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0,
+            0,
+            1,
+            1
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "original terrain range level 5",
+      "scheme": "geographic",
+      "address": [
+        0,
+        0,
+        5
+      ],
+      "base": true,
+      "minimumTerrainLevel": 2,
+      "maximumTerrainLevel": 4,
+      "geometricError": 2445.98490512564,
+      "terrainRectangle": [
+        -3.141592653589793,
+        1.4726215563702154,
+        -3.043417883165112,
+        1.5707963267948966
+      ],
+      "created": false,
+      "mappings": []
+    },
+    {
+      "name": "mercator polar/date-edge 0/0/3",
+      "scheme": "mercator",
+      "address": [
+        0,
+        0,
+        3
+      ],
+      "base": true,
+      "geometricError": 9783.93962050256,
+      "terrainRectangle": [
+        -3.141592653589793,
+        1.1780972450961724,
+        -2.748893571891069,
+        1.5707963267948966
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 0,
+          "y": 0,
+          "level": 3,
+          "rectangle": [
+            -3.141592653589793,
+            1.3818004626805414,
+            -2.356194490192345,
+            1.4844222297453322
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0.5187259840364193,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0,
+            -1.9849903525414805,
+            0.5,
+            3.8266645852121335
+          ],
+          "useWebMercatorT": false
+        },
+        {
+          "x": 0,
+          "y": 1,
+          "level": 3,
+          "rectangle": [
+            -3.141592653589793,
+            1.1608753909688043,
+            -2.356194490192345,
+            1.3818004626805414
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            0.5187259840364193
+          ],
+          "translationAndScale": [
+            0,
+            0.07795337122189178,
+            0.5,
+            1.777521576234307
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "mercator polar/date-edge 15/0/3",
+      "scheme": "mercator",
+      "address": [
+        15,
+        0,
+        3
+      ],
+      "base": true,
+      "geometricError": 9783.93962050256,
+      "terrainRectangle": [
+        2.7488935718910685,
+        1.1780972450961724,
+        3.141592653589793,
+        1.5707963267948966
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 7,
+          "y": 0,
+          "level": 3,
+          "rectangle": [
+            2.3561944901923453,
+            1.3818004626805414,
+            3.141592653589793,
+            1.4844222297453322
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0.5187259840364193,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0.4999999999999992,
+            -1.9849903525414805,
+            0.5000000000000009,
+            3.8266645852121335
+          ],
+          "useWebMercatorT": false
+        },
+        {
+          "x": 7,
+          "y": 1,
+          "level": 3,
+          "rectangle": [
+            2.3561944901923453,
+            1.1608753909688043,
+            3.141592653589793,
+            1.3818004626805414
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            0.5187259840364193
+          ],
+          "translationAndScale": [
+            0.4999999999999992,
+            0.07795337122189178,
+            0.5000000000000009,
+            1.777521576234307
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "mercator polar/date-edge 0/7/3",
+      "scheme": "mercator",
+      "address": [
+        0,
+        7,
+        3
+      ],
+      "base": true,
+      "geometricError": 9783.93962050256,
+      "terrainRectangle": [
+        -3.141592653589793,
+        -1.5707963267948966,
+        -2.748893571891069,
+        -1.1780972450961724
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 0,
+          "y": 6,
+          "level": 3,
+          "rectangle": [
+            -3.141592653589793,
+            -1.3818004626805416,
+            -2.356194490192345,
+            -1.1608753909688043
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0.48127401596358005,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0,
+            -0.855474947456197,
+            0.5,
+            1.7775215762343053
+          ],
+          "useWebMercatorT": false
+        },
+        {
+          "x": 0,
+          "y": 7,
+          "level": 3,
+          "rectangle": [
+            -3.141592653589793,
+            -1.4844222297453324,
+            -2.356194490192345,
+            -1.3818004626805416
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            0.48127401596358005
+          ],
+          "translationAndScale": [
+            0,
+            -0.8416742326706507,
+            0.5,
+            3.8266645852121335
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    },
+    {
+      "name": "mercator polar/date-edge 15/7/3",
+      "scheme": "mercator",
+      "address": [
+        15,
+        7,
+        3
+      ],
+      "base": true,
+      "geometricError": 9783.93962050256,
+      "terrainRectangle": [
+        2.7488935718910685,
+        -1.5707963267948966,
+        3.141592653589793,
+        -1.1780972450961724
+      ],
+      "created": true,
+      "mappings": [
+        {
+          "x": 7,
+          "y": 6,
+          "level": 3,
+          "rectangle": [
+            2.3561944901923453,
+            -1.3818004626805416,
+            3.141592653589793,
+            -1.1608753909688043
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0.48127401596358005,
+            1,
+            1
+          ],
+          "translationAndScale": [
+            0.4999999999999992,
+            -0.855474947456197,
+            0.5000000000000009,
+            1.7775215762343053
+          ],
+          "useWebMercatorT": false
+        },
+        {
+          "x": 7,
+          "y": 7,
+          "level": 3,
+          "rectangle": [
+            2.3561944901923453,
+            -1.4844222297453324,
+            3.141592653589793,
+            -1.3818004626805416
+          ],
+          "textureCoordinateRectangle": [
+            0,
+            0,
+            1,
+            0.48127401596358005
+          ],
+          "translationAndScale": [
+            0.4999999999999992,
+            -0.8416742326706507,
+            0.5000000000000009,
+            3.8266645852121335
+          ],
+          "useWebMercatorT": false
+        }
+      ]
+    }
+  ]
+}

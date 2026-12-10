@@ -1,0 +1,7 @@
+{
+  "build": {"typecheckProjects": ["tsconfig.main.json", "tsconfig.render.json", "tsconfig.resource.json", "tsconfig.tests.json"]},
+  "tests": {
+    "unitEntries": ["tests/render/CloudStorageWorkspace.test.ts", "tests/render/gpu/GpuBufferPool.test.ts", "tests/render/gpu/GpuBufferManager.test.ts", "tests/render/gpu/WebGPUBackend.test.ts", "tests/render/FrameTransaction.test.ts"],
+    "unitOutputDirectory": ".tmp/.build/cloudStorage/cpu"
+  }
+}

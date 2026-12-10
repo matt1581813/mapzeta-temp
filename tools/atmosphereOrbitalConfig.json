@@ -1,0 +1,66 @@
+{
+  "outputDirectory": "artifacts/migration/atmosphereOrbital",
+  "maximumMs": 180000,
+  "queryDistanceMeters": 1000000000,
+  "heightsMeters": [
+    9000000,
+    9500000,
+    10000000,
+    10500000,
+    11000000
+  ],
+  "absoluteTransmissionLimit": 0.0015,
+  "absoluteGroundTransmissionLimit": 0.0015,
+  "groundEndAgreementLimit": 0.0015,
+  "altitudeRangeLimit": 0.0015,
+  "atmosphere": {
+    "enabled": true,
+    "quality": "standard",
+    "parameters": {
+      "bottomRadius": 6360000,
+      "atmosphereHeight": 100000,
+      "rayleighScattering": [
+        4e-05,
+        4e-05,
+        4e-05
+      ],
+      "rayleighScaleHeight": 8000,
+      "mieScattering": [
+        0,
+        0,
+        0
+      ],
+      "mieExtinction": [
+        0,
+        0,
+        0
+      ],
+      "absorptionExtinction": [
+        0,
+        0,
+        0
+      ],
+      "groundAlbedo": [
+        0,
+        0,
+        0
+      ]
+    }
+  },
+  "oracleScope": "Radial Beer-Lambert analytic optical depth. Native center query interpolates near-radial128x128 rays;1.5e-3 includes FP16 quantization and small angular interpolation,not arbitrary large integration bias. Fixed thresholds precede the first product measurement.",
+  "groundOffsetsMeters": [
+    -100,
+    -1,
+    0,
+    1,
+    100
+  ],
+  "nearGroundTransmissionLimit": 0.0015,
+  "glowPose": {
+    "heightMeters": 100,
+    "cosViewZenith": -0.0066,
+    "cosLightZenith": 0.005,
+    "lux": 50000
+  },
+  "minimumGlowDelta": 1e-06
+}

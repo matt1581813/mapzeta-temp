@@ -1,0 +1,14 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>主线程任务错误恢复验收</title><link rel="icon" href="data:,"><style>body{margin:0}#stage{width:320px;height:240px}</style><div id="stage"></div>
+<script type="module">
+const NativeWorker=Worker;window.errors=[];window.retired=[];window.inputs=0;
+/** Keep actual Workers and the ordinary wire;only test-only final ownership observations are intercepted. */
+window.Worker=class ObservedWorker extends NativeWorker{
+ /** Observe only the real Scene owner. */
+ constructor(url,options){super(url,options);this.scene=options?.name==='MapZeta Scene';if(this.scene)this.addEventListener('message',event=>{if(event.data.__clockFinal===true){retired.push(event.data.state);event.stopImmediatePropagation();}});}
+ /** Count actual native input packets while retaining native synchronous clone semantics. */
+ postMessage(message,transfer){if(this.scene&&message.type==='cameraInput')inputs++;super.postMessage(message,transfer??[]);}
+};
+window.m=await import('/dist/mapzeta.js');
+/** Ordinary Viewer owns the actual DOM/input/Clock and both native Workers. */
+window.initialize=async function(probe){window.viewer=await m.Viewer.create('stage',{globe:false,width:320,height:240,pixelRatio:1,clearColor:[0,0,0,1],rendering:{targetFrameRate:60},camera:{view:{destination:{x:8378137,y:0,z:0},orientation:{direction:{x:-1,y:0,z:0},up:{x:0,y:0,z:1}}}},cameraController:{inertiaZoom:1},...(probe?{workerBaseUrl:'/testAssets/mainTaskRecovery/'}:{})});viewer.addEventListener('error',event=>errors.push(event.message));return viewer.inspect();};
+</script></html>

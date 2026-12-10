@@ -1,0 +1,29 @@
+import assert from "node:assert/strict";
+import {createServer} from "node:http";
+import {readFile,writeFile,mkdir} from "node:fs/promises";
+import {createHash} from "node:crypto";
+import {resolve} from "node:path";
+import {build} from "esbuild";
+import {chromium} from "playwright-core";
+import {closeServer,projectRoot,readProjectConfig,startServer} from "./projectTools.mjs";
+
+/** @private Count actual compositor pixels against the real red PNG input.
+ * @param {import('playwright-core').Page} page Real OffscreenCanvas host.
+ * @param {string} path Retained screenshot.
+ * @returns {Promise<{matching:number,total:number}>} Actual red pixel count.
+ * @throws {Error} Native screenshot/decode failure.
+ */
+async function _pixels(page,path){const bytes=await page.locator("canvas").screenshot({path});return page.evaluate(async raw=>{const image=new Image();image.src="data:image/png;base64,"+raw;await image.decode();const canvas=document.createElement("canvas");canvas.width=image.width;canvas.height=image.height;const context=canvas.getContext("2d");context.drawImage(image,0,0);const data=context.getImageData(0,0,canvas.width,canvas.height).data;let matching=0;for(let i=0;i<data.length;i+=4)if(data[i]>=253&&data[i+1]<=2&&data[i+2]<=2)matching++;return {matching,total:canvas.width*canvas.height};},bytes.toString("base64"));}
+
+/** Verify genuine policy preparation waiting/cancellation and actual GPU/cache ownership for both source projections.
+ * @param {string} configPath Existing browser/build/finite watchdog settings.
+ * @returns {Promise<void>} Both build identities, actual decoded bitmap close, HTTP persistence and full compositor pixels.
+ * @throws {Error} Any readiness, cancellation, stale publication or lifetime failure, retaining the result.
+ */
+export async function main(configPath){const config=await readProjectConfig(configPath),id=new Date().toISOString().replaceAll(":","-").replaceAll(".","-"),output=resolve(projectRoot,"artifacts/migration/imageryDiscard/readyBrowser",id);await mkdir(output,{recursive:true});const report={status:"running",errors:[],cases:[]},counts={};let host,http,browser,watchdog;
+  try{const built=await build({absWorkingDir:projectRoot,entryPoints:{"imageryDiscard/readyWorker":"tests/browser/imageryDiscard/readyWorker.ts"},outdir:".tmp/.build/browserTests",bundle:true,format:"esm",platform:"browser",target:"es2022",metafile:true,loader:{".wgsl":"text"}}),sources=[];for(const path of [...Object.keys(built.metafile.inputs),...Object.keys(built.metafile.outputs),"tools/runImageryDiscardReadyAcceptance.mjs","tests/browser/imageryDiscard/ready.html","tests/browser/imageryDiscard/createTileDiscardPolicy.js","tests/browser/imageryLayers/fixtures/red.png","package-lock.json"])sources.push({path,sha256:createHash("sha256").update(await readFile(path)).digest("hex")});await writeFile(resolve(output,"testBuildMetadata.json"),JSON.stringify({sources,metafile:built.metafile},null,2)+"\n");await writeFile(resolve(output,"buildMetadata.json"),await readFile(config.build.metadataPath));host=await startServer("127.0.0.1",0,config.build.outputDirectory);const red=await readFile("tests/browser/imageryLayers/fixtures/red.png");http=createServer(/** Deliver actual PNG bytes; application readiness is completed only inside the native test Worker. */(request,response)=>{const key=request.url.split("/").slice(1,3).join("/");counts[key]=(counts[key]??0)+1;response.setHeader("Access-Control-Allow-Origin","*");response.writeHead(200,{"Content-Type":"image/png","Cache-Control":"public, max-age=3600"}).end(red);});await new Promise(done=>http.listen(0,"127.0.0.1",done));browser=await chromium.launch({executablePath:config.tests.browserExecutable,headless:true});watchdog=setTimeout(()=>{report.watchdogExpired=true;void browser.close();},config.tests.browserTimeoutMs*4);
+    for(const scheme of ["geographic","web-mercator"]){const page=await browser.newPage(),result={scheme};report.cases.push(result);page.on("pageerror",error=>report.errors.push(error.message));await page.goto(host.url+"/tests/browser/imageryDiscard/ready.html");await page.waitForFunction(()=>window.start!==undefined);await page.evaluate(options=>window.start(options),{origin:"http://127.0.0.1:"+http.address().port,partition:id+"-"+scheme,moduleUrl:host.url+"/tests/browser/imageryDiscard/createTileDiscardPolicy.js",scheme});for(const phase of ["first-ready","recovered"]){await page.waitForFunction(name=>window.phase?.phase===name||window.result!==undefined,phase);const state=await page.evaluate(()=>({phase:window.phase,result:window.result}));assert.equal(state.result,undefined,state.result?.failure);result[phase]=state.phase;result[phase+"Pixels"]=await _pixels(page,resolve(output,scheme+"-"+phase+".png"));assert.equal(result[phase+"Pixels"].matching,result[phase+"Pixels"].total);await page.evaluate(()=>window.worker.postMessage({type:"continue"}));}await page.waitForFunction(()=>window.result!==undefined);result.actual=await page.evaluate(()=>window.result);assert.equal(result.actual.status,"passed",result.actual.failure);assert.equal(result.actual.evidence.end.frames,result.actual.evidence.end.submissions);assert.ok(counts["cancel/"+scheme]>=2,"An unaccepted cancelled source must fetch actual replacement bytes.");await page.close();}assert.deepEqual(report.errors,[]);report.status="passed";
+  }catch(error){report.status="failed";report.failure=error.stack??String(error);throw error;}
+  finally{if(watchdog!==undefined)clearTimeout(watchdog);report.http=counts;await writeFile(resolve(output,"results.json"),JSON.stringify(report,null,2)+"\n");if(browser!==undefined)await browser.close();if(http!==undefined)await closeServer(http);if(host!==undefined)await closeServer(host.server);console.log("Imagery discard readiness acceptance: "+resolve(output,"results.json"));}
+}
+try{await main(process.argv[2]??"tools/projectConfig.json");}catch(error){console.error(error);process.exitCode=1;}

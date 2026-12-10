@@ -1,0 +1,6 @@
+{
+  "source": "C:\\gitcode\\web\\cesium_webgpu\\cesium-1.142\\packages\\engine\\Source\\Core\\TerrainProvider.js",
+  "sha256": "d5f4662229a2b7e366b4f790c450c220b60899662fad0f5d242f88bda1918826",
+  "excerptSha256": "8fbea220e904608d206717dc601775b3c8e071f5e953357353779c78dc47c743",
+  "scope": "Exact default heightmap error estimator only; no whole-engine assertion"
+}

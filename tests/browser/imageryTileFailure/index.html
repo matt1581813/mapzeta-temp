@@ -1,0 +1,17 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>MapZeta 单瓦片失败验收</title><link rel="icon" href="data:,"><style>html,body{margin:0;overflow:hidden;background:#000}#stage{width:100vw;height:100vh}#testStatus{position:fixed;top:10px;left:10px;z-index:10;pointer-events:none;margin:0;padding:9px 12px;background:rgba(0,0,0,.8);color:#fff;font:13px/1.55 Consolas,monospace;white-space:pre;border:1px solid #65738a;border-radius:4px}</style><div id="stage"></div><pre id="testStatus">MapZeta · 测试准备中</pre>
+<script type="module">
+window.errors=[];window.m=await import('/dist/mapzeta.js');
+/** Host phase boundaries only update this label; nothing here runs per frame. */
+window.setTestPhase=function(phase){document.getElementById('testStatus').textContent=window.testDescription+'\n阶段：'+phase;};
+/** Ordinary Viewer with ordinary Workers and the frozen 20-layer Esri scene behind the local failure-injecting forwarder; no persistent cache. */
+window.initialize=async function(config){window.testDescription=config.testName+'\n'+config.width+'×'+config.height+' · UE HDR · TAA · 大气 standard · Web Mercator LOD18';window.setTestPhase(config.phase);const ratio=devicePixelRatio;
+  window.viewer=await m.Viewer.create('stage',{width:config.width/ratio,height:config.height/ratio,pixelRatio:ratio,workerBaseUrl:'/dist/workers/',rendering:{targetFrameRate:240,loadTimeRatio:.5},globe:{enableLighting:true,maximumScreenSpaceError:2},clock:{currentTime:m.JulianDate.fromIso8601('2026-10-21T00:00:00Z'),shouldAnimate:false},camera:{view:{destination:m.Cartesian3.fromDegrees(config.longitude,config.latitude,config.altitude),orientation:{heading:0,pitch:-Math.PI/2,roll:0}}},environment:{atmosphere:{enabled:true,quality:'standard'},sky:true,naturalLighting:{exposureEV100:14},sun:{},sunBloom:true},hdrConfiguration:{enabled:true,pipeline:'unreal'},antiAliasingConfiguration:{mode:'taa'}});
+  for(const name of ['error','environmenterror','hdrerror','antiAliasingerror'])viewer.addEventListener(name,event=>errors.push(name+': '+event.message));
+  window.layers=[];
+  for(let index=0;index<config.layerCount;index++){const layer=await viewer.scene.imageryLayers.add({alpha:.5,source:{type:'url-template',url:config.imageryUrl+'?mapzetaLayer='+index,tilingScheme:'web-mercator',maximumLevel:18,hasAlphaChannel:true,tileWidth:256,tileHeight:256,httpCache:'no-store'}});layer.addEventListener('error',event=>errors.push('layer '+layer.id+': '+event.message));layers.push(layer);}
+  await Promise.all(layers.map(layer=>layer.readyPromise));return {width:viewer.canvas.width,height:viewer.canvas.height,devicePixelRatio};};
+/** Explicit per-layer state request at a phase boundary. */
+window.layerStates=async function(){return Promise.all(layers.map(async layer=>{const state=await layer.inspect();return {id:state.id,index:state.index,status:state.status,error:state.error};}));};
+/** Move the camera once at the phase boundary. */
+window.moveTo=function(view){return viewer.camera.setView({destination:m.Cartesian3.fromDegrees(view.longitude,view.latitude,view.altitude),orientation:{heading:0,pitch:-Math.PI/2,roll:0}});};
+</script></html>

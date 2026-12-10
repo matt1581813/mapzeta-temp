@@ -1,0 +1,26 @@
+{
+  "package": "meshoptimizer",
+  "version": "1.1.1",
+  "license": "MIT",
+  "source": "C:/gitcode/web/cesium_webgpu/cesium-1.142/node_modules/meshoptimizer",
+  "files": [
+    {
+      "file": "meshopt_decoder.mjs",
+      "sha256": "d428e73a000057c6c94bfcedc3412d0c2dc14ca8800e88553aab05113ad2bf19"
+    },
+    {
+      "file": "meshopt_decoder.d.ts",
+      "sha256": "804e95c2fea13467a2e8002a8aa41fb470a17b3fea5a8d7eaaa156c635c03a70"
+    },
+    {
+      "file": "LICENSE.md",
+      "sha256": "f03037ca7bad1e3eb7f4a63fa6084a8baabd5ba30d3c239a9a7f35705d873e26"
+    }
+  ],
+  "declarationAlias": {
+    "file": "meshopt_decoder.d.mts",
+    "copiedFrom": "meshopt_decoder.d.ts",
+    "sha256": "804e95c2fea13467a2e8002a8aa41fb470a17b3fea5a8d7eaaa156c635c03a70",
+    "reason": "TypeScript Bundler resolution requires .d.mts for the unmodified .mjs module."
+  }
+}

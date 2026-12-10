@@ -1,0 +1,9 @@
+{
+  "progress":"artifacts/migration/performance/formal/controller/progress.json",
+  "output":"artifacts/migration/performance/formal/summary.json",
+  "minimumFps":235,
+  "maximumGpuPercent":60,
+  "maximumInitializationMs":25000,
+  "staticMaximumIntervalMs":50,
+  "movingMaximumIntervalMs":60
+}

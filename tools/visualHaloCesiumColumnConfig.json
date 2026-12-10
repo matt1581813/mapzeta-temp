@@ -1,0 +1,25 @@
+{
+  "outputDirectory": "artifacts/migration/visualHalo/physicalColumnFix/visualCesium",
+  "testName": "地表光柱修复 · Cesium HDR验收",
+  "targetFrameRate": 240,
+  "pipeline": "cesium",
+  "antiAliasing": "taa",
+  "longitude": 88.52526816657706,
+  "latitude": 10.062629018007897,
+  "altitude": 8007880.999241024,
+  "imageryUrl": "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  "layerCount": 1,
+  "layerAlpha": 1,
+  "maximumLevel": 18,
+  "quality": "standard",
+  "maximumMs": 180000,
+  "readyTimeoutMs": 45000,
+  "settleMs": 600,
+  "states": [
+    {"name": "standardTaa", "expectedLighting": true},
+    {"name": "standardGround", "sky": false, "antiAliasing": "off", "sunBloom": false, "expectedLighting": true},
+    {"name": "lowGround", "quality": "low", "expectedLighting": true},
+    {"name": "highGround", "quality": "high", "expectedLighting": true},
+    {"name": "standardRestored", "quality": "standard", "sky": true, "sunBloom": true, "antiAliasing": "taa", "expectedLighting": true}
+  ]
+}

@@ -1,0 +1,49 @@
+{
+  "outputDirectory": "artifacts/migration/performance/auxBatchTexturePool/runs/baseline",
+  "baseline": "artifacts/migration/performance/auxBatchTexturePool/baselineManifest.json",
+  "layerCount": 20,
+  "targetFrameRate": 240,
+  "pipeline": "unreal",
+  "antiAliasing": "taa",
+  "longitude": 105,
+  "latitude": 25,
+  "altitude": 10000000,
+  "imageryUrl": "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  "maximumLevel": 18,
+  "initialTimeoutMs": 360000,
+  "stationaryMs": 60000,
+  "movingMs": 600000,
+  "randomSeed": 20261024,
+  "recoveryTimeoutMs": 180000,
+  "entryGpuLimit": 60,
+  "readinessSamples": 3,
+  "captureTrace": true,
+  "capturePresentation": false,
+  "gcOnlyTrace": true,
+  "allocationDiagnostics": false,
+  "maximumInitializationReferenceMs": 25000,
+  "originalInitializationDeadlineMs": 60000,
+  "testName": "基线：改动前 · 20层Esri LOD18 · UE HDR/TAA · 600秒固定种子移动",
+  "headless": false,
+  "tilingScheme": "web-mercator",
+  "layerAlpha": 0.5,
+  "firstLayerAlpha": 0.5,
+  "hdrConfiguration": {
+    "enabled": true,
+    "pipeline": "unreal"
+  },
+  "environment": {
+    "atmosphere": {
+      "enabled": true,
+      "quality": "standard"
+    },
+    "sky": true,
+    "naturalLighting": {
+      "exposureEV100": 14
+    },
+    "sun": {},
+    "sunBloom": true
+  },
+  "enableLighting": true,
+  "captureLoadingProtocol": true
+}

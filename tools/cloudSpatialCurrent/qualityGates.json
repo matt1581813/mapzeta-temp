@@ -1,0 +1,15 @@
+{
+  "absolute": 0.00001,
+  "relative": 0.0001,
+  "groups": ["untruncated-phase-", "thin-inside-phase-"],
+  "staticFramesPerGroup": 16,
+  "region": "all untruncated target pixels, including unsupported output",
+  "groupRgbMean": "candidate < baseline - (absolute + relative * abs(baseline))",
+  "groupAlphaMean": "candidate <= baseline + absolute + relative * abs(baseline)",
+  "worstFrameRgbAndAlphaMae": "candidate <= baseline + absolute + relative * abs(baseline)",
+  "eachVisualRgbAndAlphaMae": "candidate <= baseline + absolute + relative * abs(baseline)",
+  "exactTarget": "fresh/truncated RGBA and front use unchanged absolute/relative gates; truncated complete0",
+  "unsupported": "untruncated nonfresh no-complete-support => zero RGBA, front-1, complete0; complete empty support => complete1",
+  "baseline": "passed Alpha+repair 3f8a99d2 and same-slice full, not hard/unrestricted",
+  "notes": "All per-scene MAE/max/worst pixels and adverse samples remain reported; no RGB identity requirement for the spatial change."
+}

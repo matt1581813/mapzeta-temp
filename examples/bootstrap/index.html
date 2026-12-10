@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>MapZeta · 框架验证</title>
+  <link rel="icon" href="data:,">
+  <style>
+    body{margin:32px;background:#111820;color:#e6edf3;font:16px/1.6 system-ui,sans-serif}
+    main{max-width:960px;margin:auto}h1{font-size:24px}p{color:#b3c0cc}
+    #viewport{width:640px;height:360px;max-width:100%;border:1px solid #394957}
+    button{margin:16px 12px 0 0;padding:8px 16px;background:#233647;color:inherit;border:1px solid #536b80;border-radius:5px;cursor:pointer}
+    pre{white-space:pre-wrap;font-size:13px;color:#b3c0cc}
+  </style>
+</head>
+<body>
+  <main>
+    <h1>MapZeta · 框架验证</h1>
+    <p>当前展示真实 Scene Worker 的 WebGPU 清屏。地球、模型、HDR 和 TAA 尚未移植。</p>
+    <div id="viewport"></div>
+    <button id="inspect" disabled>读取运行状态</button>
+    <button id="destroy" disabled>关闭场景</button>
+    <pre id="status">正在初始化…</pre>
+  </main>
+  <script type="module" src="main.js"></script>
+</body>
+</html>

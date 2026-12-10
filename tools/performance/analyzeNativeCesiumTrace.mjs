@@ -1,0 +1,19 @@
+import assert from 'node:assert/strict';
+import {readFile,writeFile} from 'node:fs/promises';
+import {createHash} from 'node:crypto';
+import {measureGcWindow,findMarker,collectCompleteIntervals,mergeIntervals,clipIntervals,totalLength,MINOR_GC_EVENT_NAMES,MAJOR_GC_EVENT_NAME} from './performanceStatistics.mjs';
+
+/** Analyze a complete native-reference trace on its real main rendering thread using the shared original GC arithmetic.
+ * @param {string} directory Stopped native run containing trace and phase samples.
+ * @param {{dataLossOccurred:boolean}} trace Actual native trace-export completion facts.
+ * @param {string[]} phases Unique loading/stationary/moving marker names.
+ * @param {{marker:string,kind:string}} realm Actual identity marker and execution-realm description;defaults to the unchanged native WebGL control.
+ * Modification: Codex,2026-11-01;reuse the same stopped-record GC arithmetic for the actual optimized WebGPU Scene Worker without labelling it as main-thread WebGL.
+ * @returns {Promise<object>} Exact-thread GC,render-return long intervals and same-thread temporal overlap;no native cause is inferred.
+ * @throws {Error} Missing/ambiguous identity,clock drift,event loss or incomplete records.
+ */
+export async function analyzeNativeCesiumTrace(directory,trace,phases=['loading','stationary','moving'],realm={marker:'nativeCesium.main.identity',kind:'native WebGL main thread;not Scene Worker'}){
+  assert.equal(trace.dataLossOccurred,false);const bytes=await readFile(directory+'/native-trace.json'),events=JSON.parse(bytes).traceEvents,identity=events.filter(event=>event.ph==='I'&&event.name===realm.marker);assert.equal(identity.length,1);const {pid,tid}=identity[0],complete=events.filter(event=>event.ph==='X'&&event.pid===pid&&event.tid===tid),minor=collectCompleteIntervals(complete,pid,tid,MINOR_GC_EVENT_NAMES),major=collectCompleteIntervals(complete,pid,tid,[MAJOR_GC_EVENT_NAME]),sweeps=complete.filter(event=>event.name.startsWith('CppGC.Sweep')).map(event=>({start:event.ts/1000,end:(event.ts+event.dur)/1000})),pauses=mergeIntervals([...minor,...major,...sweeps]),windows=[];
+  for(const phase of phases){const raw=JSON.parse(await readFile(directory+'/'+phase+'-samples.json','utf8'));assert.equal(raw.overflow,false);assert.equal(raw.frames.length,raw.frameCount*raw.columns);const left=findMarker(events,pid,tid,'gcTrace:'+phase+':start')/1000,right=findMarker(events,pid,tid,'gcTrace:'+phase+':end')/1000,offset=left-raw.start,residual=right-raw.recordedEnd-offset;assert.ok(Math.abs(residual)<.2,'Observed rendering-realm clocks drifted');const gc=measureGcWindow(events,pid,tid,phase),gaps=[];for(let index=1;index<raw.frameCount;index++){const before=raw.frames[(index-1)*raw.columns+raw.timestampColumn],after=raw.frames[index*raw.columns+raw.timestampColumn],interval=after-before;if(interval>=25)gaps.push({index,serial:raw.frames[index*raw.columns+3],intervalMs:interval,renderCpuWallMs:raw.frames[index*raw.columns+1],sameThreadGcSweepUnionMs:totalLength(clipIntervals(pauses,before+offset,after+offset))});}windows.push({phase,windowMs:right-left,clockOffsetMs:offset,clockResidualMs:residual,gc:{...gc,collectionsPerSecond:gc.pauseCount/gc.windowMs*1000},gaps});}
+  const result={traceSha256:createHash('sha256').update(bytes).digest('hex'),dataLossOccurred:false,renderRealm:{kind:realm.kind,pid,tid},phases:windows,limitations:['Auxiliary workers are reported separately in boundary heap observations;their GC is not substituted for the selected rendering realm.','Same-thread GC/sweep overlap is temporal evidence,not object-type accounting or a proven native cause.','Each stopped record declares its actual interval clock;neither renderer return nor submit entry proves physical presentation.']};await writeFile(directory+'/native-analysis.json',JSON.stringify(result,null,2)+'\n',{flag:'wx'});return result;
+}

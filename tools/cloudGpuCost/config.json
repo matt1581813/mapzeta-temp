@@ -1,0 +1,15 @@
+{
+  "revision": 1,
+  "stage": ".tmp/.build/cloudGpuCost",
+  "artifacts": "artifacts/migration/cloudGpuCost",
+  "browserExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "maximumNativeLaunches": 2,
+  "nativeDeadlineMs": 150000,
+  "maximumRetainedBytes": 536870912,
+  "frames": 96,
+  "warmupFrames": 32,
+  "maximumPassesPerFrame": 32,
+  "movement": {"method": "Camera.applyMotion", "admittedMotion": {"kind": "right", "amount": 16}, "metresPerFrame": 16, "totalFrames": 128, "totalMetres": 2048},
+  "windows": ["belowStatic", "belowMoving", "aboveStatic"],
+  "scope": "One ordinary Viewer; real Scene Worker rAF, render+compute passes, original encoder/submit and compositor. D coverage0.6/default clouds/low atmosphere/AA off/Cesium HDR/frozen daylight/bare globe."
+}

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GPU Buffer Pool功能门禁</title><link rel="icon" href="data:,"><style>
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#111}canvas{display:block;width:100vw;height:100vh}#status{position:fixed;left:12px;top:12px;margin:0;padding:12px 16px;color:#fff;background:#000c;font:14px/1.6 Consolas,monospace;white-space:pre-wrap;max-width:90vw}
+</style></head>
+<body><canvas id="surface"></canvas><pre id="status">GPU Buffer Pool功能门禁
+无地球/影像 · HDR/TAA关闭
+等待有界测试配置</pre><script type="module">
+const surface=document.querySelector('#surface'),status=document.querySelector('#status');
+/** Transfer the actual DOM canvas once; progress is event-driven and no Worker polling is installed. */
+window.runPoolGate=(options)=>new Promise((resolveRun)=>{
+  surface.width=options.width;surface.height=options.height;
+  const lines=['GPU Buffer Pool功能门禁','无地球/影像 · HDR/TAA关闭',`${options.width} × ${options.height} 物理像素；测试 DPR=1`,`实际adapter：等待初始化`,'当前用例：初始化'];
+  status.textContent=lines.join('\n');
+  const worker=new Worker('/testAssets/gpuBufferPoolNative/sceneWorker.js',{type:'module',name:'GPU Buffer Pool functional gate'});
+  /** Preserve the finite final Worker report before terminating its one execution context. */
+  const finish=(result)=>{worker.terminate();resolveRun({...result,page:{width:surface.width,height:surface.height,devicePixelRatio:window.devicePixelRatio}});};
+  /** Only initialization, finite case progress and the final report update this HUD. */
+  worker.onmessage=(event)=>{const message=event.data;if(message.type==='progress'){if(message.adapter)lines[3]=`实际adapter：${message.adapter}`;lines[4]=`当前用例：${message.case}`;status.textContent=lines.join('\n');console.log(`[PoolGate] ${message.case}`);}else finish(message.result);};
+  /** Worker module faults are explicit failed results, never empty success. */
+  worker.onerror=(event)=>finish({status:'failed',errors:[`Worker error: ${event.message}`]});
+  const canvas=surface.transferControlToOffscreen();
+  worker.postMessage({...options,canvas},[canvas]);
+});
+</script></body></html>

@@ -1,0 +1,24 @@
+{
+  "productBaseline": "artifacts/migration/imageryViewSkip/candidate2/manifest.json",
+  "productFileCount": 561,
+  "plan": "artifacts/migration/imageryViewSkip/plan2.md",
+  "outputDirectory": "artifacts/migration/imageryViewSkip/runs",
+  "budgetPath": "artifacts/migration/imageryViewSkip/budget2.json",
+  "sceneConfig": "tools/optimizedCesiumHundredMapzetaFunctionalConfig.json",
+  "views": [
+    {"name": "orbit18000", "longitude": 105, "latitude": 30, "height": 18000000, "pitchDegrees": -90},
+    {"name": "down3000", "longitude": 105, "latitude": 30, "height": 3000000, "pitchDegrees": -90},
+    {"name": "down1000", "longitude": 105, "latitude": 30, "height": 1000000, "pitchDegrees": -90},
+    {"name": "oblique300", "longitude": 105, "latitude": 30, "height": 300000, "pitchDegrees": -45}
+  ],
+  "frames": 64,
+  "warmupFrames": 32,
+  "maximumPassesPerFrame": 8,
+  "initializationTimeoutMs": 180000,
+  "phaseTimeoutMs": 180000,
+  "captureTimeoutMs": 15000,
+  "watchdogMs": 900000,
+  "entryGpuLimit": 60,
+  "testName": "100层机位GPU · 区域外跳过候选 第2轮 · 非性能验收",
+  "functionalOnly": true
+}

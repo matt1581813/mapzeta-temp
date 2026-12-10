@@ -1,0 +1,61 @@
+{
+  "outputDirectory": "artifacts/migration/optimizedCesiumComparison/performance/mapzeta",
+  "baseline": "artifacts/migration/imageryProfileResidency/checkpoint/sourceSnapshot/manifest.json",
+  "testName": "MapZeta匹配旧优化版20层长测",
+  "targetFrameRate": 240,
+  "layerCount": 20,
+  "layerAlpha": 0.5,
+  "pipeline": "cesium",
+  "hdrConfiguration": {
+    "enabled": false,
+    "pipeline": "cesium",
+    "cesium": {
+      "tonemapper": "ACES",
+      "exposure": 1,
+      "gamma": 2.2
+    }
+  },
+  "antiAliasing": "off",
+  "longitude": 105,
+  "latitude": 25,
+  "altitude": 10000000,
+  "imageryUrl": "/sharedImagery/{z}/{x}/{reverseY}.jpg",
+  "imagerySources": [
+    "/sharedImagery/{z}/{x}/{reverseY}.jpg"
+  ],
+  "layerCopies": 20,
+  "tilingScheme": "geographic",
+  "maximumLevel": 2,
+  "clearColor": [
+    0,
+    0,
+    0,
+    1
+  ],
+  "environment": {
+    "atmosphere": {
+      "enabled": true,
+      "style": "standardEarth",
+      "quality": "standard"
+    },
+    "sky": true,
+    "naturalLighting": {
+      "exposureEV100": 14
+    },
+    "sun": {},
+    "sunBloom": true
+  },
+  "headless": true,
+  "sharedLocalReference": true,
+  "initialTimeoutMs": 60000,
+  "stationaryMs": 60000,
+  "movingMs": 600000,
+  "randomSeed": 20261024,
+  "recoveryTimeoutMs": 60000,
+  "entryGpuLimit": 60,
+  "readinessSamples": 3,
+  "captureTrace": true,
+  "capturePresentation": false,
+  "gcOnlyTrace": true,
+  "allocationDiagnostics": false
+}

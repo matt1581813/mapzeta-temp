@@ -1,0 +1,13 @@
+<!doctype html><meta charset="utf-8"><title>100层影像 GPU 成本隔离</title><link rel="icon" href="data:,">
+<style>html,body{margin:0;overflow:hidden;background:black}#stage{width:100vw;height:100vh}#label{position:fixed;top:10px;left:10px;background:#000c;color:white;padding:12px;font:14px monospace;white-space:pre;pointer-events:none}</style>
+<div id="stage"></div><div id="label">100层真实影像输入 · GPU成本隔离 · 准备</div>
+<script type="module">
+import * as m from '/dist/mapzeta.js';
+const NativeWorker=Worker;window.errors=[];window.retired=undefined;
+/** Observe final actual Backend cleanup before the ordinary protocol decoder. */
+window.Worker=class extends NativeWorker{constructor(url,options){super(url,options);if(options?.name==='MapZeta Scene')this.addEventListener('message',event=>{if(event.data.__performanceFinal===true){window.retired=event.data.state;event.stopImmediatePropagation();}});}};
+/** Create the normal two-Worker Viewer at the measured physical display size;only fixture geometry is controlled. */
+window.initialize=async function(c){window.errors=[];window.retired=undefined;window.viewer=await m.Viewer.create('stage',{width:c.width,height:c.height,pixelRatio:1,workerBaseUrl:c.workerBaseUrl,clearColor:[0,0,0,1],globe:{show:false,enableLighting:false},rendering:{targetFrameRate:240},clock:{currentTime:m.JulianDate.fromIso8601('2026-10-21T00:00:00Z'),shouldAnimate:false},environment:{atmosphere:{enabled:false},sky:false,sunBloom:false},hdrConfiguration:{enabled:false},antiAliasingConfiguration:{mode:'off'}});for(const name of ['error','environmenterror','hdrerror','antiAliasingerror'])viewer.addEventListener(name,event=>errors.push(name+': '+event.message));};
+/** Label intentionally changed diagnostic pixels so they cannot be mistaken for product output. */
+window.setTestPhase=function(name){document.getElementById('label').textContent='100层真实影像 · GPU成本隔离（非产品效果）\n'+name+' · 主屏物理分辨率 · AA/HDR/大气 Off';};
+</script>

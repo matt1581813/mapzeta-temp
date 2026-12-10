@@ -1,0 +1,78 @@
+{
+  "build": {
+    "outputDirectory": ".tmp/.build/legacyOptimizationMigration/staged",
+    "metadataPath": "artifacts/migration/legacyOptimizationMigration/stagedBuildMetadata.json",
+    "entryPoints": {
+      "mapzeta": "src/index.ts",
+      "workers/sceneWorker": "src/render/sceneWorker.ts",
+      "workers/resourceWorker": "src/resource/resourceWorker.ts"
+    },
+    "typecheckProjects": [
+      "tsconfig.main.json",
+      "tsconfig.render.json",
+      "tsconfig.resource.json",
+      "tsconfig.tests.json"
+    ]
+  },
+  "server": {
+    "hostname": "127.0.0.1",
+    "port": 8897
+  },
+  "tests": {
+    "unitEntries": [
+      "tests/render/globe/ImagerySurfaceDraw.test.ts",
+      "tests/render/globe/ImageryBatchLayout.test.ts",
+      "tests/render/resources/PublicationQueue.test.ts",
+      "tests/render/resources/ScenePreparation.test.ts",
+      "tests/render/FrameLoadingWindow.test.ts"
+    ],
+    "unitOutputDirectory": ".tmp/.build/legacyOptimizationMigration/targeted",
+    "browserExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+    "browserOutputDirectory": "artifacts/framework/browser",
+    "frameTaskOutputDirectory": "artifacts/migration/frameTaskBinding/browser",
+    "frameCadenceOutputDirectory": "artifacts/migration/frameCadence/browser",
+    "clockOutputDirectory": "artifacts/migration/clock/browser",
+    "geographicOutputDirectory": "artifacts/migration/geographic/browser",
+    "depthStateOutputDirectory": "artifacts/migration/depthState/browser",
+    "cameraOutputDirectory": "artifacts/migration/camera/browser",
+    "cameraNavigationOutputDirectory": "artifacts/migration/cameraNavigation/browser",
+    "uniformPageOutputDirectory": "artifacts/migration/uniformPages/browser",
+    "uniformValueHistoryOutputDirectory": "artifacts/migration/uniformValueHistory/browser",
+    "gBufferOutputDirectory": "artifacts/migration/gBuffer/browser",
+    "frameTransactionOutputDirectory": "artifacts/migration/frameTransaction/browser",
+    "shaderLayoutOutputDirectory": "artifacts/migration/shaderLayouts/browser",
+    "browserTimeoutMs": 30000,
+    "shaderModuleOutputDirectory": "artifacts/migration/shaderModuleCache/browser",
+    "shaderCompilerOutputDirectory": "artifacts/migration/shaderCompiler/browser",
+    "pipelinesOutputDirectory": "artifacts/migration/pipelines/browser",
+    "gpuResourcesOutputDirectory": "artifacts/migration/gpuResources/browser",
+    "bindGroupsOutputDirectory": "artifacts/migration/bindGroups/browser",
+    "uniformPackingOutputDirectory": "artifacts/migration/uniformPacking/browser",
+    "uniformLayoutReferenceOutputDirectory": "artifacts/migration/uniformLayoutReference/browser",
+    "drawBindingOutputDirectory": "artifacts/migration/drawBindings/browser",
+    "publicationQueueOutputDirectory": "artifacts/migration/publicationQueue/browser",
+    "fetchTransportOutputDirectory": "artifacts/migration/fetchTransport/browser",
+    "resourceClientOutputDirectory": "artifacts/migration/resourceClient/browser",
+    "resourceSharingOutputDirectory": "artifacts/migration/resourceSharing/browser",
+    "imageSharingOutputDirectory": "artifacts/migration/imageSharing/browser",
+    "loadBudgetOutputDirectory": "artifacts/migration/loadBudget/browser",
+    "indexedBlobStoreOutputDirectory": "artifacts/migration/indexedBlobStore/browser",
+    "indexedBlobStoreTimeoutMs": 90000,
+    "resourceBlobCacheOutputDirectory": "artifacts/migration/resourceBlobCache/browser",
+    "cacheControlOutputDirectory": "artifacts/migration/cacheControl/browser",
+    "cacheLeasesOutputDirectory": "artifacts/migration/cacheLeases/browser",
+    "resourceAddressOutputDirectory": "artifacts/migration/resourceAddress/browser",
+    "serverAdmissionOutputDirectory": "artifacts/migration/serverAdmission/browser",
+    "requestPriorityOutputDirectory": "artifacts/migration/requestPriority/browser",
+    "requestQueueCapacityOutputDirectory": "artifacts/migration/requestQueueCapacity/browser",
+    "requestRetryOutputDirectory": "artifacts/migration/requestRetry/browser",
+    "gltfAssetOutputDirectory": "artifacts/migration/gltfAsset/browser",
+    "modelSourceOutputDirectory": "artifacts/migration/modelSource/browser",
+    "minimalModelOutputDirectory": "artifacts/migration/minimalModel/browser",
+    "ellipsoidTerrainOutputDirectory": "artifacts/migration/ellipsoidTerrain/browser",
+    "quadtreeOutputDirectory": "artifacts/migration/quadtree/browser",
+    "globeStartupOutputDirectory": "artifacts/migration/globeStartup/browser",
+    "terrainFillResourceOutputDirectory": "artifacts/migration/terrainFill/resourceBrowser",
+    "terrainFillGlobeOutputDirectory": "artifacts/migration/terrainFill/globeBrowser"
+  }
+}

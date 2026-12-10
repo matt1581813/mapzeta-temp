@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>MapZeta 云与光照观察</title>
+  <link rel="icon" href="data:,">
+  <style>
+    :root{color-scheme:dark;font-family:"Segoe UI","Microsoft YaHei",sans-serif;color:#eef3f7;background:#152331}
+    *{box-sizing:border-box}body{margin:0;overflow:hidden}#viewer{width:100vw;height:100vh}
+    aside{position:fixed;left:18px;top:18px;width:310px;max-height:calc(100vh - 36px);overflow:auto;background:#162431ed;padding:20px;border:1px solid #647b8c;border-radius:8px}
+    h1{font-size:20px;margin:0 0 6px}p{font-size:12px;line-height:1.6;color:#c2cfda;margin:5px 0 14px}
+    fieldset{border:0;padding:0;margin:15px 0}legend{font-size:13px;color:#acc0d0;margin-bottom:8px}
+    .row{display:flex;gap:6px;margin-bottom:7px}button,select{font:inherit;font-size:13px;color:inherit;background:#2b4052;border:1px solid #62788b;border-radius:4px;padding:8px;cursor:pointer}button:hover{background:#3a5369}button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid #a8d5f5;outline-offset:2px}.row button{flex:1}label{display:block;font-size:13px;margin-top:10px}select,input[type=range]{width:100%;margin-top:5px}output{float:right;color:#badcf5}#status{border-top:1px solid #506372;padding-top:12px;overflow-wrap:anywhere}#summary{font-size:12px;color:#c2cfda;line-height:1.6}#restore{position:fixed;top:18px;left:18px;display:none}#error{color:#ffb6a7;white-space:pre-wrap;font-size:12px}
+    @media(max-width:600px){aside{width:270px;left:8px;top:8px;padding:14px}}
+  </style>
+</head>
+<body>
+  <div id="viewer"></div>
+  <aside id="panel">
+    <h1>云与光照观察</h1>
+    <p>去噪与去重复候选版 · TAA 开启<br>先看轮廓、明暗和远处大气，再移动视角。</p>
+    <fieldset id="controls" disabled>
+      <legend>观察位置</legend>
+      <div class="row"><button id="below">云底</button><button id="inside">云内</button><button id="above">云上</button></div>
+      <legend>光照预设</legend>
+      <div class="row"><button id="noon">正午</button><button id="backlight">逆光</button><button id="sunset">日落</button></div>
+      <label>光源高度角 <output id="elevationValue">45°</output><input id="elevation" type="range" min="-5" max="85" step="1" value="45"></label>
+      <label>光源方位角 <output id="azimuthValue">270°</output><input id="azimuth" type="range" min="0" max="360" step="1" value="270"></label>
+      <label>光照强度 <select id="illuminance"><option value="100000">100,000 lux</option><option value="30000">30,000 lux</option><option value="10000">10,000 lux</option><option value="0">0 lux · 检查光照响应</option></select></label>
+      <label>云量 <output id="coverageValue">40%</output><input id="coverage" type="range" min="0" max="1" step="0.05" value="0.4"></label>
+      <label>大气浑浊度 <select id="haze"><option value="1">清晰 · 1 倍气溶胶</option><option value="3">薄霾 · 3 倍气溶胶</option><option value="8">浓霾 · 8 倍气溶胶</option></select></label>
+      <label>大气质量 <select id="quality"><option value="low">LOW · 当前对照基线</option><option value="standard">STANDARD</option><option value="high">HIGH</option></select></label>
+      <label>色调映射 <select id="hdr"><option value="cesium">Cesium HDR</option><option value="unreal">UE HDR</option></select></label>
+      <label><input id="clouds" type="checkbox" checked> 显示云（关闭可对照天空）</label>
+      <div class="row" style="margin-top:15px"><button id="fullscreen">全屏观察</button><button id="hide">收起面板</button></div>
+    </fieldset>
+    <p id="status" role="status">准备候选 Worker…</p>
+    <div id="summary"></div><div id="error" role="alert"></div>
+    <p>鼠标拖动与滚轮使用引擎原有导航。滑块松开后应用。光源方位以初始位置为准，保持白色光源，颜色由大气计算；此页不显示太阳圆盘。按 H 收起／展开。</p>
+  </aside>
+  <button id="restore">展开观察面板</button>
+  <script type="module" src="/review/main.js"></script>
+</body>
+</html>

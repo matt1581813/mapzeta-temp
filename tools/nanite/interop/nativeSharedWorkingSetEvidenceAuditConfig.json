@@ -1,0 +1,7 @@
+{
+  "evidenceDirectory": "C:/gitcode/web/mapzeta/artifacts/migration/naniteSharedWorkingSetRecovery01",
+  "taskDirectory": ".ai/subagents_tasks/2026-11-15/nanite-shared-working-set/recovery01",
+  "outputFile": ".ai/subagents_tasks/2026-11-15/nanite-shared-working-set/recovery01/savedEvidenceAudit.json",
+  "expectedPhysicalBytes": 1062144,
+  "expectedDimensions": [2560, 1440]
+}

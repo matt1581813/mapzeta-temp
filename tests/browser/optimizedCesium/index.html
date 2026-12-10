@@ -1,0 +1,6 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>已优化Cesium正式Worker对照</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/Build/CesiumUnminified/Widgets/widgets.css"><style>html,body,#cesiumContainer{margin:0;width:100%;height:100%;overflow:hidden}#testStatus{position:fixed;top:8px;left:8px;z-index:100;white-space:pre-line;background:#000b;color:#fff;padding:8px;font:12px monospace;pointer-events:none}</style><div id="cesiumContainer"></div><div id="testStatus">已优化Cesium正式Worker · 准备</div><script>
+window.CESIUM_BASE_URL='/Build/CesiumUnminified/';window.optimizedFinal=undefined;
+const ActualWorker=Worker;
+/** Separate the test-only final ledger before the original main decoder;actual Worker construction is preserved. */
+window.Worker=class extends ActualWorker{constructor(url,options){super(url,options);if(String(url).endsWith('/sceneWorker.js'))this.addEventListener('message',event=>{if(event.data.__optimizedFinal===true){window.optimizedFinal=event.data.state;event.stopImmediatePropagation();}});}};
+</script><script type="importmap">{"imports":{"cesium":"/Build/CesiumUnminified/index.js"}}</script><script type="module" src="/tests/browser/optimizedCesium/page.mjs"></script></html>

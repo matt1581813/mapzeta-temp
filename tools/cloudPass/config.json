@@ -1,0 +1,7 @@
+{
+ "revision":6,"stage":".tmp/.build/cloudPass","dependencies":"D:/three-geospatial/three-geospatial/node_modules",
+ "browserExecutable":"C:/Program Files/Google/Chrome/Application/chrome.exe","maximumNativeLaunches":4,"nativeDeadlineMs":120000,
+ "shadow":{"resolution":32,"cascadeCount":3,"rangeECMeters":40000,"splitLambda":0.5},
+ "scope":"Small real Scene component acceptance;not ordinary Viewer or main-screen performance.",
+ "thresholds":{"cpuReferenceMatrixXY":1e-8,"cpuOriginalRadiusMeters":0.001,"cpuFrustumMeters":0.000001,"pixelAbsolute":0.00001,"pixelRelative":0.0001,"shadowWorldMeters":0.02}
+}

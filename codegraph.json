@@ -1,0 +1,17 @@
+{
+  "exclude": [
+    ".ai/",
+    ".skill/",
+    ".tmp/",
+    "artifacts/",
+    "dist/",
+    "**/node_modules/",
+    "packages/cesiumCore/lib/",
+    "packages/cesiumCore/upstream/",
+    "packages/cesiumCore/Assets/",
+    "**/*.tsbuildinfo"
+  ],
+  "deprioritize": [
+    "packages/cesiumCore/src/"
+  ]
+}

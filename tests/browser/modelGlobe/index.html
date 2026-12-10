@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>MapZeta glTF 地球遮挡与双 HDR/TAA 验收</title>
+<link rel="icon" href="data:,">
+<style>body{margin:0;background:#111;color:#eee;font:14px sans-serif}#label{padding:8px}#stage{width:760px;height:600px}</style>
+<div id="label">glTF · 椭球遮挡 · 功能验收</div><div id="stage"></div>
+<script type="module">
+window.mapzeta=await import('/dist/mapzeta.js');window.renderErrors=[];
+/** Wait on the ordinary subscribed main-task cadence,without a second frame driver. @param {number} count Received completed-frame notifications. @returns {Promise<void>} Actual Scene progress. */
+window.waitFrames=count=>new Promise(resolve=>{let remaining=count;const tasks=window.viewer.scene.frameTasks,id=tasks.addMainTask(()=>{if(--remaining===0){tasks.removeMainTask(id);resolve();}});});
+</script>
+</html>

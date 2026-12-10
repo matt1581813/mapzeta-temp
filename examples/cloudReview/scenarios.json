@@ -1,0 +1,66 @@
+{
+  "below": {
+    "label": "录屏一复核：云下仰视",
+    "heightMeters": 400,
+    "pitchRadians": 0.85,
+    "sunElevationDegrees": 45,
+    "sunAzimuthDegrees": 270,
+    "coverage": 0.4,
+    "width": 2560,
+    "height": 1440,
+    "durationMs": 12000,
+    "sourceVideo": "C:/Users/matt/Documents/QQ20261117-090625.mp4"
+  },
+  "above": {
+    "label": "录屏二复核：云上俯视",
+    "heightMeters": 3800,
+    "pitchRadians": -0.3,
+    "sunElevationDegrees": 65,
+    "sunAzimuthDegrees": 270,
+    "coverage": 0.4,
+    "width": 2560,
+    "height": 1440,
+    "durationMs": 12000,
+    "sourceVideo": "C:/Users/matt/Documents/QQ20261117-090911.mp4"
+  },
+  "backlight": {
+    "label": "逆光点阵 · 1150 米",
+    "heightMeters": 1150,
+    "pitchRadians": 0.095,
+    "sunElevationDegrees": 15,
+    "sunAzimuthDegrees": 90,
+    "coverage": 0.4,
+    "width": 2560,
+    "height": 1440
+  },
+  "zoom": {
+    "label": "高空缩放 · 原轨迹起点",
+    "view": {
+      "destination": { "x": 6536933.494655951, "y": -570941.9196282942, "z": 2.9720747394267923e-27 },
+      "orientation": {
+        "direction": { "x": -0.21127589744854924, "y": 0.9774264653452506, "z": -6.297729224801416e-33 },
+        "up": { "x": 0.9774264653452506, "y": 0.21127589744854924, "z": 2.449293598294708e-16 }
+      }
+    },
+    "sunElevationDegrees": 65,
+    "sunAzimuthDegrees": 270,
+    "coverage": 0.4,
+    "width": 2560,
+    "height": 1440
+  },
+  "orbit": {
+    "label": "高空云影 · 302.28 公里",
+    "view": {
+      "destination": { "x": 6614119.95256949, "y": -938787.3870267092, "z": 4.5294378161739985e-27 },
+      "orientation": {
+        "direction": { "x": -0.158335780596724, "y": 0.9873853252822964, "z": -2.0171832035608413e-34 },
+        "up": { "x": 0.9873853252822964, "y": 0.158335780596724, "z": 2.449293598294708e-16 }
+      }
+    },
+    "sunElevationDegrees": 65,
+    "sunAzimuthDegrees": 270,
+    "coverage": 0.4,
+    "width": 2560,
+    "height": 1440
+  }
+}

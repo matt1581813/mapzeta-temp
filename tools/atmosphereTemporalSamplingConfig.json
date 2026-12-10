@@ -1,0 +1,29 @@
+{
+  "productBaseline":"artifacts/migration/imageryRestoreDistribution/checkpoint/sourceSnapshot/manifest.json",
+  "plan":"artifacts/migration/atmosphereTemporalSampling/plan.md",
+  "outputDirectory":"artifacts/migration/atmosphereTemporalSampling/runs",
+  "budgetPath":"artifacts/migration/atmosphereTemporalSampling/budget.json",
+  "beforeDirectory":"artifacts/migration/atmosphereTemporalSampling/beforePatch",
+  "factorFiles":[
+    "src/render/features/environment/NaturalEnvironment.ts",
+    "src/render/features/environment/atmosphere/AtmosphereViewRenderer.ts",
+    "src/render/features/environment/atmosphere/AtmosphereCelestialTransmissionPass.ts",
+    "src/render/features/environment/atmosphere/shaders/celestialTransmission.wgsl",
+    "src/render/features/postProcess/hdr/AtmosphereComposite.ts",
+    "src/render/features/postProcess/hdr/shaders/atmosphereComposite.wgsl",
+    "src/render/features/postProcess/hdr/shaders/atmosphereCompositeHorizon.wgsl",
+    "src/render/features/postProcess/hdr/shaders/atmosphereHdrComposite.wgsl",
+    "src/render/features/postProcess/hdr/shaders/atmosphereHdrCompositeHorizon.wgsl",
+    "src/render/features/postProcess/hdr/shaders/atmosphereHdrUnormComposite.wgsl",
+    "src/render/features/postProcess/hdr/shaders/atmosphereHdrUnormCompositeHorizon.wgsl"
+  ],
+  "contextOrder":["baseline","candidate","candidate","baseline"],
+  "width":320,
+  "height":240,
+  "maximumColorDifference":2,
+  "maximumBrowserLaunches":1,
+  "maximumSceneInitializations":4,
+  "entryGpuLimit":60,
+  "timeoutMs":30000,
+  "watchdogMs":240000
+}

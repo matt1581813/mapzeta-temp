@@ -1,0 +1,6 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>MapZeta 影像地表 GPU 绘制验收</title><link rel="icon" href="data:,"><style>body{margin:0}canvas{width:256px;height:256px}</style><canvas width="256" height="256"></canvas><p>真实 Worker/rAF/WebGPU 的影像数组绘制。此页验证 GPU 消费者；普通图层/地球接入另行验收。</p><script type="module">
+window.worker=new Worker('/testAssets/imagerySurfaceDraw/worker.js',{type:'module'});
+window.worker.onmessage=event=>{if(event.data.type==='phase')window.phase=event.data;else window.result=event.data.report;};
+window.worker.onerror=event=>{window.result={status:'failed',failure:event.message};};
+const canvas=document.querySelector('canvas').transferControlToOffscreen();window.worker.postMessage({canvas},[canvas]);
+</script></html>

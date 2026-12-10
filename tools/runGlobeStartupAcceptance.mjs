@@ -1,0 +1,34 @@
+import assert from "node:assert/strict";
+import {mkdir,readFile,writeFile} from "node:fs/promises";
+import {resolve} from "node:path";
+import {chromium} from "playwright-core";
+import {closeServer,projectRoot,readProjectConfig,startServer} from "./projectTools.mjs";
+
+/** @private Wait for the latest view to run through actual frames and finish its real demand; this is a small functional fixture, not a performance sampler. */
+async function _settle(page,deadlineMs){
+  const first=await page.evaluate(()=>window.viewer.inspect()),minimum=first.frameSerial+2,deadline=Date.now()+deadlineMs;
+  while(Date.now()<deadline){const state=await page.evaluate(()=>window.viewer.inspect());if(state.frameSerial>=minimum&&state.globe.tilesLoaded&&state.globe.renderedTiles>0)return state;assert.equal(state.running,true);await new Promise(resolve=>setTimeout(resolve,40));}
+  throw new Error("Default globe did not converge");
+}
+/** @private Count the actual presented canvas's default blue ellipsoid, excluding the darker clear color. */
+async function _pixels(page,path){const bytes=await page.locator("canvas").screenshot({path});return page.evaluate(async base64=>{const image=new Image();image.src=`data:image/png;base64,${base64}`;await image.decode();const canvas=document.createElement("canvas");canvas.width=image.width;canvas.height=image.height;const context=canvas.getContext("2d");context.drawImage(image,0,0);const rgba=context.getImageData(0,0,canvas.width,canvas.height).data;let surface=0;for(let i=0;i<rgba.length;i+=4)if(rgba[i]<40&&rgba[i+1]<60&&rgba[i+2]>80)surface++;return {surface,width:canvas.width,height:canvas.height};},bytes.toString("base64"));}
+/**
+ * Verify original default globe/false semantics through the actual public Viewer and formal workers.
+ * @param {string} configPath Existing browser/deadline and startup evidence configuration.
+ * @returns {Promise<void>} Default, false, initially hidden, removal and recreation checks pass.
+ * @throws {Error} Actual source, pixel, lifecycle or native errors, saved with the original failure.
+ */
+export async function main(configPath){
+  const config=await readProjectConfig(configPath),id=new Date().toISOString().replaceAll(":","-").replaceAll(".","-"),output=resolve(projectRoot,config.tests.globeStartupOutputDirectory,id);await mkdir(output,{recursive:true});await writeFile(resolve(output,"buildMetadata.json"),await readFile(resolve(projectRoot,config.build.metadataPath)));const report={status:"running",scope:"public default/false/hidden globe and native loading; whole-engine performance separate",errors:[]};let host,browser,watchdog;
+  try{
+    host=await startServer("127.0.0.1",0);browser=await chromium.launch({executablePath:config.tests.browserExecutable,headless:true});watchdog=setTimeout(()=>{report.watchdogExpired=true;void browser.close();},config.tests.browserTimeoutMs);const page=await browser.newPage({viewport:{width:640,height:480},deviceScaleFactor:1});page.on("pageerror",error=>report.errors.push(error.message));page.on("console",message=>{if(message.type()==="error")report.errors.push(message.text());});await page.goto(host.url+"/tests/browser/framework.html");await page.waitForFunction(()=>window.mapzeta!==undefined);
+    report.initial=await page.evaluate(async()=>{window.viewer=await window.mapzeta.Viewer.create("stage",{width:512,height:384,pixelRatio:1});window.viewer.addEventListener("error",event=>window.renderErrors.push(event.message));return window.viewer.scene.getSnapshot();});
+    assert.ok(report.initial.globe,"omitting globe must create the original default surface");assert.equal(report.initial.globe.show,true);assert.equal(report.initial.globe.maximumScreenSpaceError,2);assert.equal(report.initial.resourceConnected,true);report.ready=await _settle(page,config.tests.browserTimeoutMs);report.defaultPixels=await _pixels(page,resolve(output,"default.png"));assert.ok(report.defaultPixels.surface>1000);
+    report.removed=await page.evaluate(async()=>{await window.viewer.scene.globe.remove();const state=await window.viewer.inspect();let rejected=false;try{await window.viewer.scene.globe.configure({show:true});}catch{rejected=true;}await window.viewer.destroy();return {state,rejected,canvases:document.querySelectorAll("#stage canvas").length};});assert.equal(report.removed.state.globe,undefined);assert.equal(report.removed.rejected,true);assert.equal(report.removed.canvases,0);assert.equal(report.removed.state.gpu.buffers,0);assert.equal(report.removed.state.gpu.textures,0);
+    report.disabled=await page.evaluate(async()=>{window.viewer=await window.mapzeta.Viewer.create("stage",{width:512,height:384,pixelRatio:1,globe:false});window.viewer.addEventListener("error",event=>window.renderErrors.push(event.message));return window.viewer.inspect();});assert.equal(report.disabled.globe,undefined);assert.equal(report.disabled.gpu.buffers,0);assert.equal(report.disabled.gpu.textures,0);report.disabledPixels=await _pixels(page,resolve(output,"disabled.png"));assert.equal(report.disabledPixels.surface,0);await page.evaluate(()=>window.viewer.destroy());
+    report.hidden=await page.evaluate(async()=>{window.viewer=await window.mapzeta.Viewer.create("stage",{width:512,height:384,pixelRatio:1,globe:{show:false}});window.viewer.addEventListener("error",event=>window.renderErrors.push(event.message));return window.viewer.inspect();});assert.equal(report.hidden.globe.show,false);assert.equal(report.hidden.globe.tiles,0);assert.equal(report.hidden.globe.loadingTiles,0);report.hiddenPixels=await _pixels(page,resolve(output,"hidden.png"));assert.equal(report.hiddenPixels.surface,0);await page.evaluate(()=>window.viewer.scene.globe.configure({show:true}));report.shown=await _settle(page,config.tests.browserTimeoutMs);report.shownPixels=await _pixels(page,resolve(output,"shown.png"));assert.ok(report.shownPixels.surface>1000);await page.evaluate(()=>window.viewer.destroy());
+    report.invalid=await page.evaluate(async()=>{let message;try{await window.mapzeta.Viewer.create("stage",{width:32,height:32,globe:null});}catch(error){message=error.message;}return {message,canvases:document.querySelectorAll("#stage canvas").length};});assert.equal(typeof report.invalid.message,"string");assert.equal(report.invalid.canvases,0);report.errors.push(...await page.evaluate(()=>window.renderErrors));assert.deepEqual(report.errors,[]);report.status="passed";
+  }catch(error){report.status="failed";report.failure=error.stack??String(error);throw error;}
+  finally{if(watchdog!==undefined)clearTimeout(watchdog);await writeFile(resolve(output,"results.json"),JSON.stringify(report,null,2)+'\n');if(browser!==undefined)await browser.close();if(host!==undefined)await closeServer(host.server);process.stdout.write(`Globe startup acceptance: ${resolve(output,"results.json")}\n`);}
+}
+try{await main(process.argv[2]??"tools/projectConfig.json");}catch(error){console.error(error);process.exitCode=1;}

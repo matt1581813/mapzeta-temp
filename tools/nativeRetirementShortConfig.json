@@ -1,0 +1,15 @@
+{
+ "outputDirectory":"artifacts/migration/performance/nativeRetirementShort/runs",
+ "testName":"命令对象与短呈现链 · 20层UE HDR/TAA · 正式Worker对照",
+ "profiles":[
+  {"name":"objectAudit","probed":true,"trace":false,"passLabels":true,"stationaryMs":3000,"movingMs":3000},
+  {"name":"formalShortTrace","probed":false,"trace":true}
+ ],
+ "layerCount":20,"targetFrameRate":240,"pipeline":"unreal","antiAliasing":"taa",
+ "longitude":105,"latitude":25,"altitude":10000000,
+ "imageryUrl":"https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+ "maximumLevel":18,"layerAlpha":0.5,"initialTimeoutMs":360000,"recoveryTimeoutMs":180000,
+ "stationaryMs":20000,"movingMs":40000,"entryGpuLimit":60,"readinessSamples":3,
+ "nativeFrameEvents":true,"capturePresentation":true,"traceAfterReady":true,"tracePerWindow":true,
+ "tracePreflightMs":3000,"traceBufferSizeInKb":65536,"traceExportTimeoutMs":180000
+}

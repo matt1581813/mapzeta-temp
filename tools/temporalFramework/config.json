@@ -1,0 +1,16 @@
+{
+  "taskDirectory": ".ai/subagents_tasks/2026-11-15/temporal-framework-foundation",
+  "baselineDirectory": ".ai/subagents_tasks/2026-11-15/temporal-framework-foundation/baseline/source",
+  "buildDirectory": ".tmp/.build/temporalFramework",
+  "outputDirectory": ".ai/subagents_tasks/2026-11-15/temporal-framework-foundation/runs/20261115-framework-native",
+  "browserExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "timeoutMs": 300000,
+  "maximumEvidenceBytes": 2147483648,
+  "reserveBytes": 805306368,
+  "evidenceRoots": [
+    ".ai/subagents_tasks/2026-11-15/temporal-framework-foundation",
+    ".tmp/.build/temporalFramework",
+    "tools/temporalFramework",
+    "tests/browser/temporalFramework"
+  ]
+}

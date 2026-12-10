@@ -1,0 +1,6 @@
+{
+  "outputDirectory": "artifacts/migration/canvasOutputPrecision",
+  "testName": "SDR输出位深对照 · 20层 · 1万公里",
+  "modes": ["blue8", "none8", "none16", "none8Restore"],
+  "measureMs": 10000
+}

@@ -1,0 +1,3 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>普通影像单额度验收</title><link rel="icon" href="data:,"><style>body{margin:0}</style><canvas width="512" height="384"></canvas><script type="module">
+window.worker=new Worker('/testAssets/imageryLayers/budgetWorker.js',{type:'module'});window.worker.onmessage=event=>{if(event.data.type==='phase')window.phase=event.data;else window.result=event.data.report;};window.worker.onerror=event=>window.result={status:'failed',failure:event.message};window.start=origin=>{const canvas=document.querySelector('canvas').transferControlToOffscreen();window.worker.postMessage({canvas,origin},[canvas]);};
+</script></html>

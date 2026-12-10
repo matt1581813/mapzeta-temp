@@ -1,0 +1,6 @@
+{
+  "directory": "artifacts/migration/finalMigrationClosure/twenty/runs/2026-11-07T12-45-24-895Z",
+  "output": "artifacts/migration/finalMigrationClosure/tailDetailsCorrected.json",
+  "minimumGapMs": 25,
+  "maximumEventsPerGap": 12
+}

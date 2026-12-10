@@ -1,0 +1,7 @@
+<!doctype html><meta charset="utf-8"><title>云默认与layer / 22案例复跑待验收</title>
+<style>body{margin:0;background:#101821;color:#eee;font:15px sans-serif}#label{padding:12px}canvas{width:512px;height:512px;image-rendering:pixelated}</style>
+<div id="label">默认与layer / 第一阶段22案例 / 尚未运行</div><canvas width="16" height="16"></canvas>
+<script type="module">
+// A future reviewed launcher starts this finite regression before the temporal page, sequentially.
+window.startReviewedRegression=()=>{const events=[],waiters=[],worker=new Worker('/dist/stageOneWorker.js',{type:'module'});window.cloudWorker=worker;worker.onmessage=event=>{const waiter=waiters.shift();if(waiter)waiter.resolve(event.data);else events.push(event.data);};worker.onerror=event=>{for(const waiter of waiters)waiter.reject(new Error(event.message));};window.nextEvent=()=>events.length?Promise.resolve(events.shift()):new Promise((resolve,reject)=>waiters.push({resolve,reject}));window.captureDone=()=>worker.postMessage({captureDone:true});const canvas=document.querySelector('canvas').transferControlToOffscreen();worker.postMessage({canvas},[canvas]);};
+</script>

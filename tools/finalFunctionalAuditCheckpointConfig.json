@@ -1,0 +1,90 @@
+{
+  "directory": "artifacts/migration/finalReleaseAudit",
+  "baseline": "artifacts/migration/cpuFrameDiagnostics/checkpoint/sourceSnapshot/manifest.json",
+  "regressionProgress": "artifacts/migration/finalReleaseAudit/functionalProgress.json",
+  "freshGates": 113,
+  "reusedGates": 0,
+  "productChanges": [],
+  "unitLog": "artifacts/migration/cpuFrameDiagnostics/allCpuAccepted.log",
+  "strictLog": "artifacts/migration/cpuFrameDiagnostics/typecheckAccepted.log",
+  "nodeTests": 1760,
+  "sceneProtocol": 23,
+  "globalRegression": true,
+  "supplemental": [],
+  "recordedBuildManifests": [
+    "artifacts/migration/finalReleaseAudit/preMatrixBuildMetadata.json",
+    "artifacts/migration/finalReleaseAudit/ordinaryBeforeBuild.json",
+    "artifacts/migration/cpuFrameDiagnostics/checkpoint/buildMetadata.json"
+  ],
+  "status": "113fresh native feature gates source-verified;84scope rows with matrix-interop/performance/distribution requirements open;no product/core edits",
+  "inventoryUpdates": [
+    {
+      "number": 1,
+      "status": "113freshcurrentgates/sourceclosure;one retainedsetupfailure;84functional-scope rows,notentiremigrationpass",
+      "component": {
+        "name": "Current113gate full functional regression with retained setup failure and source identities",
+        "test": "104initial+9continued;allrealfeaturegates,5independentpublicationidentitytests;1760CPUexact-byte reuse",
+        "implementation": "492unchangedproduct/core inputs;3isolatedordinarygraphs;oneSceneGPUowner",
+        "qualification": "New independent-coreMatrix4 ingress issue remains open;source coverage is not finalperformance/distribution acceptance"
+      }
+    },
+    {
+      "number": 8,
+      "status": "sameSDKstaticmodel/globe/bothHDR-TAA gates accepted;independentcoreMatrix4 ingress incompatibility found,regression/fix pending",
+      "component": {
+        "name": "Actual independent SDK/core Matrix4 construction identity probe",
+        "test": "Real SDK and pinnedcore geographicMatrix4 objects showfalseinstanceof at current model ingress",
+        "implementation": "Read-only probe;no product change yet",
+        "qualification": "Same-SDK model gates remain valid;public independent-math type interoperability is not complete"
+      }
+    },
+    {
+      "number": 14,
+      "status": "current113native sourceclosed;original100matchedfunctional and2finite longslots terminal(oldrecoveryfailed/newcompletebutmetricsnotaccepted);matrix/package/finalperformance open",
+      "component": {
+        "name": "Current complete functional scope audit and independent100comparison",
+        "test": "113freshgroups plus100realfunctionalcases;old100failedrecovery retained;new100recovered/finalGPU0/closed2",
+        "implementation": "Test-only drivers/qualification;main/Scene/Resource boundary and492product bytes unchanged",
+        "qualification": "New100moving166.1FPS/GPU98.7%/92.4ms,27>=25/9>=50;not performance pass. No further long budget added."
+      }
+    }
+  ],
+  "retainedSources": [
+    "artifacts/migration/finalReleaseAudit/functionalSummary.json",
+    "artifacts/migration/finalReleaseAudit/requirementReview.json",
+    "artifacts/migration/finalReleaseAudit/workerOwnership.json",
+    "artifacts/migration/finalReleaseAudit/referenceStateCorrections.json",
+    "artifacts/migration/finalReleaseAudit/cpuReuse.json",
+    "artifacts/migration/finalReleaseAudit/preMatrixBuildMetadata.json",
+    "artifacts/migration/finalReleaseAudit/regressionSetupFailure.json",
+    "artifacts/migration/finalReleaseAudit/hotPathReview.json",
+    "artifacts/migration/finalReleaseAudit/offlineReviewToolNote.json",
+    "artifacts/migration/finalReleaseAudit/distributionPlan.json",
+    "artifacts/migration/finalReleaseAudit/mathProbeSetupFailure.json",
+    "artifacts/migration/finalReleaseAudit/independentMathObjectProbe.json",
+    "artifacts/migration/optimizedCesiumHundredComparison/functionalAcceptance.json",
+    "artifacts/migration/optimizedCesiumHundredComparison/preparation/plan.json",
+    "artifacts/migration/optimizedCesiumHundredComparison/preparation/optimizedLongOutcome.json",
+    "artifacts/migration/optimizedCesiumHundredComparison/preparation/remainingLongPlan.json",
+    "README.md"
+  ],
+  "unfavorableEvidence": [
+    "artifacts/migration/finalReleaseAudit/functional/test-shaderResourceBoundaries.log",
+    "artifacts/migration/finalReleaseAudit/regressionSetupFailure.json",
+    "artifacts/migration/finalReleaseAudit/mathProbeSetupFailure.json",
+    "artifacts/migration/optimizedCesiumHundredComparison/preparation/publicationSetupFailure.json",
+    "artifacts/migration/optimizedCesiumHundredComparison/preparation/bloomSetupFailure.json",
+    "artifacts/migration/optimizedCesiumHundredComparison/preparation/workerCloseObservationFailure.json",
+    "artifacts/migration/optimizedCesiumHundredComparison/preparation/pendingOperationSetupFailure.json",
+    "artifacts/migration/optimizedCesiumHundredComparison/performance/2026-11-01T11-17-08-460Z/optimized/results.json"
+  ],
+  "notRun": [
+    "Current84requirements are notallclosed:newindependentmathMatrix4 ingress defect plus finalperformance/distribution remain.",
+    "Original oldJasmine bodies notexecuted;30BackendoutsideV1cases notpasses.",
+    "No mobile60FPS/nativeUnregister/ACK cause proof;GC-only trace does not establish native GPU cause.",
+    "No extra20/native/uniform96/129budgets;both original100longslots nowterminal.",
+    "No new1760CPU/strict run in this tool/doc-only slice;exactidentityreuse recorded separately."
+  ],
+  "rollback": "No product/core changes in this checkpoint. Restore changed docs/inventory from beforeAudit/parent snapshot only after SHA-protecting later work;new artifacts retained. Prepared tests/config are not product. Any file removal uses same-disk safe recovery.",
+  "baselineQualification": "Current492product/core inputs and same145executedCPU scripts verified;113actual fresh feature gates. Independent100tools revised after diagnosed setup failures without product/oldformal edits."
+}

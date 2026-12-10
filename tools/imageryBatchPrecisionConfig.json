@@ -1,0 +1,9 @@
+{
+  "productBaseline": "artifacts/migration/distributionAcceptance/checkpoint/sourceSnapshot/manifest.json",
+  "outputDirectory": "artifacts/migration/imageryBatchPrecision/runs",
+  "width": 256,
+  "height": 256,
+  "maximumColorDifference": 2,
+  "timeoutMs": 15000,
+  "nativeRunBudget": 1
+}

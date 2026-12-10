@@ -1,0 +1,11 @@
+{
+  "projectConfiguration": "tools/projectConfig.json",
+  "outputDirectory": "D:/aitmp/mapzeta-nanite/artifacts/migration/webCadenceCeiling",
+  "warmupMs": 2000,
+  "windowMs": 8000,
+  "processWatchdogMs": 60000,
+  "variants": [
+    { "name": "defaultBrowser", "arguments": [], "rates": [240, null] },
+    { "name": "unsynchronizedBrowser", "arguments": ["--disable-frame-rate-limit", "--disable-gpu-vsync"], "rates": [null] }
+  ]
+}

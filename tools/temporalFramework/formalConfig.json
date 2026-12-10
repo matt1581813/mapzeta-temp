@@ -1,0 +1,9 @@
+{
+  "outputDirectory": ".ai/subagents_tasks/2026-11-15/temporal-framework-foundation/completion/runs/20261116-formal",
+  "supplementDirectory": ".ai/subagents_tasks/2026-11-15/temporal-framework-foundation/completion/runs/20261116-completion",
+  "buildMetadataPath": "artifacts/framework/buildMetadata.json",
+  "candidateDirectory": ".ai/subagents_tasks/2026-11-15/temporal-framework-foundation/completion/candidateSource",
+  "browserExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "timeoutMs": 120000,
+  "maximumEvidenceBytes": 2147483648
+}

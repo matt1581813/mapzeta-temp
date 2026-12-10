@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><title>MapZeta Clock 回调重入验收</title><link rel="icon" href="data:,">
+<style>body{margin:0}#stage{width:320px;height:240px}</style>
+<div id="stage"></div>
+<script type="module">
+const NativeWorker = window.Worker;
+window.sent = [];
+window.received = [];
+window.retired = [];
+window.errors = [];
+/** Observe the native Scene channel;the original Worker,postMessage and frame driver remain unchanged. */
+window.Worker = class ObservedWorker extends NativeWorker {
+  /** Register observation before the actual Viewer binds its message handler. */
+  constructor(url, options) {
+    super(url, options);
+    this.scene = options?.name === 'MapZeta Scene';
+    if (this.scene) this.addEventListener('message', event => {
+      if (event.data.__clockFinal === true) {
+        window.retired.push(event.data.state);
+        event.stopImmediatePropagation();
+        return;
+      }
+      window.received.push(event.data);
+    });
+  }
+  /** Capture only control data;the transferred canvas/port are passed straight to native postMessage. */
+  postMessage(message, transfer) {
+    if (this.scene) window.sent.push({type:message.type,requestId:message.requestId,enabled:message.enabled,intervalFrames:message.intervalFrames,patch:message.patch});
+    super.postMessage(message, transfer ?? []);
+  }
+};
+window.mapzeta = await import('/dist/mapzeta.js');
+/** Initialize the ordinary Viewer;the optional probe only observes native resource retirement. */
+window.initialize = async function(probe) {
+  const m = window.mapzeta;
+  window.start = m.JulianDate.fromIso8601('2026-10-09T00:00:00Z');
+  window.viewer = await m.Viewer.create('stage', {
+    width:320,height:240,pixelRatio:1,clearColor:[.03,.06,.09,1],
+    rendering:{targetFrameRate:60},globe:{maximumScreenSpaceError:100000},
+    camera:{view:{destination:m.Cartesian3.fromDegrees(60,20,12000000),orientation:{heading:0,pitch:-Math.PI/2,roll:0}}},
+    clock:{currentTime:window.start,clockStep:m.ClockStep.TICK_DEPENDENT,shouldAnimate:false},
+    workerTaskModules:[{moduleId:'clockCamera',version:'1',url:'/testAssets/clockFeedback/cameraTask.js'}],
+    ...(probe ? {workerBaseUrl:'/testAssets/clockFeedback/'} : {}),
+  });
+  window.viewer.addEventListener('error', event => window.errors.push(event.message));
+  window.layer = await window.viewer.scene.imageryLayers.add({source:{type:'url-template',url:'/tests/browser/urlTemplateImagery/fixtures/source.png',tilingScheme:'geographic',tileWidth:2,tileHeight:2,maximumLevel:0}});
+  await window.layer.readyPromise;
+  return window.viewer.inspect();
+};
+</script>
+</html>

@@ -1,0 +1,7 @@
+{
+  "rawDirectory": "D:/aitmp/mapzeta-nanite/artifacts/migration/naniteUe/2026-11-12-streaming-format-full03/raw",
+  "engineDirectory": "D:/ue_code/UE_5.9-preview-source",
+  "resources": ["mesh90", "mesh96"],
+  "maximumBlockBytes": 8388608,
+  "outputFile": "D:/aitmp/mapzeta-nanite/artifacts/migration/naniteUe/2026-11-13-native-lod-foundation/nativeDirectoryVerified.json"
+}

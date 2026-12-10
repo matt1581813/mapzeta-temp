@@ -1,0 +1,7 @@
+<!doctype html><meta charset="utf-8"><title>云私有时域组件 / GPU未验收</title>
+<style>body{margin:0;background:#101821;color:#eee;font:15px sans-serif}div{padding:12px}canvas{width:512px;height:512px;image-rendering:pixelated}</style>
+<div>云私有时域 / 低积分 → 独立历史 → 测试合成 / 数值组件，非性能测试</div><canvas width="16" height="16"></canvas>
+<script type="module">
+// Deliberately inert until a future reviewed launcher explicitly supplies authorization.
+window.startReviewedFixture=()=>{const worker=new Worker('/dist/fixtureRepair/sceneWorker.js',{type:'module'}),canvas=document.querySelector('canvas').transferControlToOffscreen();window.cloudWorker=worker;window.fixtureResult=new Promise((resolve,reject)=>{worker.onmessage=event=>resolve(event.data);worker.onerror=event=>reject(new Error(event.message));});worker.postMessage({canvas},[canvas]);};
+</script>

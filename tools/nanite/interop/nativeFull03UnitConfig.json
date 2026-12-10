@@ -1,0 +1,22 @@
+{
+  "entries": [
+    "tests/render/NativeFull03.test.ts",
+    "tests/render/NativeModelCollection.test.ts",
+    "tests/resource/loaders/MeshoptGeometry.test.ts",
+    "tests/render/NativeRootPrimitive.test.ts",
+    "tests/render/NativeResidencyState.test.ts",
+    "tests/render/NativeGeometryPool.test.ts",
+    "tests/render/NativeGeometryBank.test.ts",
+    "tests/render/NativeLodState.test.ts",
+    "tests/render/NativeCutTransaction.test.ts",
+    "tests/resource/loaders/NativeStream.test.ts",
+    "tests/resource/loaders/NativeIncremental.test.ts",
+    "tests/resource/loaders/NativeGeometry.test.ts",
+    "tests/resource/loaders/NativeGeometryHttp.test.ts",
+    "tests/resource/loaders/NativeRoot.test.ts",
+    "tests/render/gpu/WebGPUBackend.test.ts",
+    "tests/render/gpu/GpuBufferManager.test.ts",
+    "tests/render/gpu/GpuBufferPool.test.ts"
+  ],
+  "outputDirectory": ".tmp/.build/naniteFull03/cpu"
+}

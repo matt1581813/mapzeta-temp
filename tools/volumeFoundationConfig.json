@@ -1,0 +1,16 @@
+{
+  "build": {
+    "outputDirectory": ".tmp/.build/volumeFoundation/product",
+    "metadataPath": "artifacts/migration/volumeFoundation/buildMetadata.json",
+    "entryPoints": {"mapzeta":"src/index.ts","workers/sceneWorker":"src/render/sceneWorker.ts","workers/resourceWorker":"src/resource/resourceWorker.ts"},
+    "typecheckProjects": ["tsconfig.main.json","tsconfig.render.json","tsconfig.resource.json","tsconfig.tests.json"]
+  },
+  "tests": {
+    "unitEntries": ["tests/shared/HomogeneousVolume.test.ts","tests/render/environment/EnvironmentConfiguration.test.ts","tests/render/postProcess/HdrDisplayConsumer.test.ts","tests/render/postProcess/HdrCompositeConsumer.test.ts","tests/shared/SceneProtocol.test.ts"],
+    "unitOutputDirectory": ".tmp/.build/volumeFoundation/unit",
+    "browserExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+    "browserTimeoutMs": 90000,
+    "outputDirectory": "artifacts/migration/volumeFoundation/browser"
+  }
+  ,"server":{"hostname":"127.0.0.1","port":8899}
+}

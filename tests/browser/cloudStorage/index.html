@@ -1,0 +1,15 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><link rel="icon" href="data:,"><title>云计算 Storage 验收</title>
+<style>body{margin:0;background:#111}canvas{width:100vw;height:100vh;display:block}pre{position:fixed;top:8px;left:12px;color:white;background:#000c;padding:12px;font:14px monospace}</style>
+<canvas id="canvas"></canvas><pre id="label">云计算 Storage 功能验收 · 无地球 · HDR/TAA关闭</pre>
+<script type="module">
+/** Transfer one real DOM canvas and resolve only actual Worker output; no polling or frame timer. */
+window.runCloudStorage=options=>new Promise(resolve=>{
+ const canvas=document.querySelector('canvas'),label=document.querySelector('pre');canvas.width=options.width;canvas.height=options.height;
+ label.textContent+=`\n${options.width}×${options.height}物理像素\n初始化`;
+ const worker=new Worker('/testAssets/cloudStorage/worker.js',{type:'module'});
+ worker.onmessage=event=>{if(event.data.progress){label.textContent=`云计算 Storage 功能验收 · 无地球 · HDR/TAA关闭\n${options.width}×${options.height}\n${event.data.progress}`;console.log(event.data.progress);}
+  else{worker.terminate();resolve(event.data);}};
+ worker.onerror=event=>{worker.terminate();resolve({status:'failed',failure:event.message});};
+ const offscreen=canvas.transferControlToOffscreen();worker.postMessage({...options,canvas:offscreen},[offscreen]);
+});
+</script></html>

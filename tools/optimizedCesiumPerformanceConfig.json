@@ -1,0 +1,46 @@
+{
+  "mode": "performance",
+  "engines": [
+    "optimized"
+  ],
+  "outputDirectory": "artifacts/migration/optimizedCesiumComparison/performance/optimized",
+  "productBaseline": "artifacts/migration/imageryProfileResidency/checkpoint/sourceSnapshot/manifest.json",
+  "testName": "旧优化正式Worker匹配20层长测",
+  "width": 192,
+  "height": 192,
+  "layerCount": 20,
+  "layerAlpha": 0.5,
+  "longitude": 105,
+  "latitude": 25,
+  "altitude": 10000000,
+  "targetFrameRate": 240,
+  "maximumLevel": 2,
+  "tilingScheme": "geographic",
+  "timeoutMs": 60000,
+  "stationaryMs": 60000,
+  "movingMs": 600000,
+  "randomSeed": 20261024,
+  "hdrConfiguration": {
+    "enabled": false,
+    "pipeline": "cesium",
+    "cesium": {
+      "tonemapper": "ACES",
+      "exposure": 1,
+      "gamma": 2.2
+    }
+  },
+  "antiAliasing": "off",
+  "environment": {
+    "atmosphere": {
+      "enabled": true,
+      "style": "standardEarth",
+      "quality": "standard"
+    },
+    "sky": true,
+    "naturalLighting": {
+      "exposureEV100": 14
+    },
+    "sun": {},
+    "sunBloom": true
+  }
+}

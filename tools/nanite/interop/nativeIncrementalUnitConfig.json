@@ -1,0 +1,12 @@
+{
+  "entries": [
+    "tests/resource/loaders/NativeStream.test.ts",
+    "tests/resource/loaders/NativeIncremental.test.ts",
+    "tests/resource/loaders/NativeGeometry.test.ts",
+    "tests/resource/loaders/NativeGeometryHttp.test.ts",
+    "tests/resource/loaders/NativeRoot.test.ts",
+    "tests/resource/ResourceWorkerRuntime.test.ts",
+    "tests/render/resources/ResourceClient.test.ts"
+  ],
+  "outputDirectory": ".tmp/.build/nativeIncrementalCpu"
+}

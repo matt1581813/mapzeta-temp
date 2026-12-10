@@ -1,0 +1,9 @@
+{
+  "inputStage": "artifacts/migration/imagerySourceIdentity/live/runs/2026-11-01T16-41-43-310Z/initialStage.json",
+  "outputDirectory": "artifacts/migration/imageryResidencyAllocation/geometryCoverage",
+  "producer": "src/resource/loaders/createEllipsoidTerrainMesh.ts",
+  "topology": "src/shared/tiling/createTerrainGridIndices.ts",
+  "radii": [6378137, 6378137, 6356752.314245179],
+  "maximumSources": 300,
+  "maximumTriangles": 1024
+}

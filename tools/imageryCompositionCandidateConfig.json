@@ -1,0 +1,24 @@
+{
+  "productBaseline": "artifacts/migration/distributionAcceptance/checkpoint/sourceSnapshot/manifest.json",
+  "sourceRun": "artifacts/migration/imagerySourceIdentity/live/runs/2026-11-01T16-41-43-310Z",
+  "oldRun": "artifacts/migration/imageryGpuWorkload/runs/2026-11-01T14-20-14-058Z/results.json",
+  "baselineRun": "artifacts/migration/imageryBatchReplay/runs/2026-11-01T17-02-03-380Z",
+  "plan": "artifacts/migration/imageryBatchReplay/candidatePlan.md",
+  "outputDirectory": "artifacts/migration/imageryBatchReplay/candidate/runs",
+  "budgetPath": "artifacts/migration/imageryBatchReplay/candidate/budget.json",
+  "probeExtent": 512,
+  "minimumSubmits": 3,
+  "expectedInitialBatches": 101,
+  "expectedRestoredBatches": 15,
+  "expectedAssociations": 300,
+  "expectedSources": 30,
+  "maximumColorDifference": 2,
+  "entryGpuLimit": 60,
+  "timeoutMs": 20000,
+  "watchdogMs": 90000,
+  "maximumBrowserLaunches": 1,
+  "allowedProductChanges": [
+    "src/render/features/environment/NaturalEnvironment.ts",
+    "src/render/runtime/SceneWorkerRuntime.ts"
+  ]
+}

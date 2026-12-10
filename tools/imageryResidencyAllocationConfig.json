@@ -1,0 +1,20 @@
+{
+  "productBaseline": "artifacts/migration/imageryRestoreDistribution/checkpoint/sourceSnapshot/manifest.json",
+  "sceneConfig": "tools/currentRendererHundredPerformanceConfig.json",
+  "plan": "artifacts/migration/imageryResidencyAllocation/plan.md",
+  "outputDirectory": "artifacts/migration/imageryResidencyAllocation/runs",
+  "budgetPath": "artifacts/migration/imageryResidencyAllocation/budget.json",
+  "page": "tests/browser/performance/index.html",
+  "testName": "100层数组驻留/二页分批诊断 · 非完整性能验收",
+  "frames": 64,
+  "warmupFrames": 8,
+  "maximumPassesPerFrame": 8,
+  "maximumBrowserLaunches": 1,
+  "maximumSceneInitializations": 1,
+  "initializationTimeoutMs": 180000,
+  "readinessSamples": 3,
+  "captureTimeoutMs": 15000,
+  "watchdogMs": 660000,
+  "entryGpuLimit": 60,
+  "longitudeOffsetDegrees": 1
+}

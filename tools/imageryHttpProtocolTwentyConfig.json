@@ -1,0 +1,26 @@
+{
+  "baseline": "artifacts/migration/imageryPressureRecovery/checkpoint/sourceSnapshot/manifest.json",
+  "targetFrameRate": 240,
+  "pipeline": "unreal",
+  "antiAliasing": "taa",
+  "longitude": 105,
+  "latitude": 25,
+  "altitude": 10000000,
+  "imageryUrl": "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  "maximumLevel": 18,
+  "maximumMs": 210000,
+  "readyTimeoutMs": 180000,
+  "settleMs": 250,
+  "quality": "standard",
+  "states": [
+    {
+      "name": "initial",
+      "expectedLighting": true
+    }
+  ],
+  "observeLoading": true,
+  "observeProtocol": true,
+  "minimumRenderedLevel": 3,
+  "layerCount": 20,
+  "outputDirectory": "artifacts/migration/imageryHttpProtocol/twenty"
+}

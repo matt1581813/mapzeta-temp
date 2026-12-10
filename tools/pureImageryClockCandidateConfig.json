@@ -1,0 +1,14 @@
+{
+  "variant": "candidate",
+  "productBaseline": "artifacts/migration/imageryBatchReplay/checkpoint/sourceSnapshot/manifest.json",
+  "allowedProductChanges": ["src/render/features/environment/NaturalEnvironment.ts"],
+  "outputDirectory": "artifacts/migration/pureImageryClock/candidate/runs",
+  "budgetPath": "artifacts/migration/pureImageryClock/candidate/budget.json",
+  "plan": "artifacts/migration/pureImageryClock/plan.md",
+  "frames": 32,
+  "entryGpuLimit": 60,
+  "readinessTimeoutMs": 30000,
+  "captureTimeoutMs": 10000,
+  "watchdogMs": 120000,
+  "maximumBrowserLaunches": 1
+}

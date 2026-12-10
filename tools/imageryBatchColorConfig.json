@@ -1,0 +1,12 @@
+{
+  "productBaseline": "artifacts/migration/distributionAcceptance/checkpoint/sourceSnapshot/manifest.json",
+  "outputDirectory": "artifacts/migration/imageryBatchColor/runs",
+  "budgetPath": "artifacts/migration/imageryBatchColor/budget.json",
+  "planPath": "artifacts/migration/imageryBatchColor/plan.md",
+  "case": "color",
+  "width": 256,
+  "height": 256,
+  "maximumColorDifference": 2,
+  "timeoutMs": 15000,
+  "nativeRunBudget": 1
+}

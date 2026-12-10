@@ -1,0 +1,18 @@
+  it("keeps unbound CPU members writable but explicitly rejects strict vector aliases", () => {
+    const atmosphere = new Atmosphere();
+    atmosphere.lightIntensity = 3;
+    atmosphere.rayleighCoefficient.x = 7;
+    const vector = atmosphere.rayleighCoefficient;
+    atmosphere._enableWebGPUOnly();
+    expect(() => {
+      atmosphere.lightIntensity = 4;
+    }).toThrowError();
+    expect(() => {
+      vector.x = 8;
+    }).toThrowError();
+    expect(() => {
+      atmosphere.rayleighCoefficient = vector;
+    }).toThrowError();
+    atmosphere.configuration = { enabled: true };
+    expect(atmosphere.configuration.enabled).toBe(true);
+  });

@@ -1,0 +1,41 @@
+{
+  "outputDirectory": "artifacts/migration/visualRipple",
+  "targetFrameRate": 240,
+  "pipeline": "cesium",
+  "antiAliasing": "off",
+  "longitude": 105,
+  "latitude": 25,
+  "altitude": 10000000,
+  "imageryUrl": "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  "maximumLevel": 18,
+  "maximumMs": 180000,
+  "readyTimeoutMs": 45000,
+  "settleMs": 250,
+  "states": [
+    {
+      "name": "baseline",
+      "expectedLighting": true
+    },
+    {
+      "name": "atmosphereOff",
+      "atmosphere": false,
+      "expectedLighting": true
+    },
+    {
+      "name": "atmosphereRestored",
+      "atmosphere": true,
+      "expectedLighting": true
+    },
+    {
+      "name": "lightingOff",
+      "lighting": false,
+      "expectedLighting": false
+    },
+    {
+      "name": "lightingRestored",
+      "lighting": true,
+      "expectedLighting": true
+    }
+  ],
+  "quality": "low"
+}

@@ -1,0 +1,30 @@
+{
+  "absolute": 0.00001,
+  "relative": 0.0001,
+  "pngByte": 1,
+  "productionCompositionControls": 14,
+  "jitterSamples": 8,
+  "smallViewerExtent": [160, 90],
+  "smallReferenceFrames": 3,
+  "requiredScreenshotCount": 6,
+  "windowFrames": 32,
+  "windowDurationMs": 3000,
+  "maximumWindowFrames": 1000,
+  "windowConfigurations": ["cesium/off/static", "cesium/off/move", "cesium/taa/static", "cesium/taa/move", "unreal/off/static", "unreal/off/move", "unreal/taa/static", "unreal/taa/move"],
+  "strict": [
+    "actual Scene Worker NVIDIA Lovelace",
+    "raw composition matches independently fixed analytic values before physical range handling",
+    "bounded composition and actual encoded display preserve transparent/negative/Alpha>1 controls",
+    "actual scene history equals scene-only diagnostic output",
+    "cloud current inverseProjection and phase match same-raster full reference bindings",
+    "fresh and truncated cloud RGBA/front match full kernel within original tolerances; truncated complete0",
+    "small real Viewer reference contains opaque foreground and background pixels",
+    "real GlobeLighting surface probe has nontrivial cloud shadow and changes with coverage",
+    "native ground rejection flag4 occurs on accepted cloud enable/content/disable, not exposure-only edits",
+    "submit rejection advances neither history; recovery/accepted observer advance once",
+    "both HDR/off/taa restore and resize, native errors0, final Backend resources0, two actual workers closed",
+    "eight physical-extent windows each32 actual submissions, no added waits"
+  ],
+  "qualityObservations": "Retain full-kernel and correlated display RGB/Alpha MAE/max/worst pixel for sky/foreground/silhouette, range-limit counts and raw residual. No global cloud quality threshold is invented; strict gates establish integration and defined signal semantics only. Visual review remains required.",
+  "performance": "Report observed interval FPS/p95/p99/max/>=25/50ms and CPU samples. Full+off versus cloudTemporal+sceneTAA includes different AA work; no isolated optimization or240FPS acceptance is inferred."
+}

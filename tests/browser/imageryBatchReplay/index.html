@@ -1,0 +1,8 @@
+<!doctype html><meta charset="utf-8"><title>真实影像分批精度对照</title><link rel="icon" href="data:,">
+<style>html,body{margin:0;overflow:hidden;background:black}canvas{display:block}#label{position:fixed;top:10px;left:10px;padding:12px;color:white;background:#000c;font:14px monospace;white-space:pre;pointer-events:none}</style>
+<canvas></canvas><div id="label">真实GPU纹理 · 101/15/2批 · 纯合成功能验证</div>
+<script type="module">
+window.errors=[];window.phase=undefined;window.result=undefined;
+/** Transfer one actual display canvas;the Worker owns every rendering operation and frame. */
+window.initialize=function(configuration){const canvas=document.querySelector('canvas');canvas.width=configuration.width;canvas.height=configuration.height;window.worker=new Worker('/testAssets/imageryBatchReplay/worker.js',{type:'module',name:'MapZeta Batch Replay Scene'});worker.onmessage=event=>{if(event.data.type==='phase'){window.phase=event.data;document.getElementById('label').textContent='真实影像分批精度 · '+event.data.name+'\n'+configuration.width+'×'+configuration.height+' · 中心512像素quad · 非FPS测试';}else window.result=event.data.report;};worker.onerror=event=>{errors.push(event.message);window.result={status:'failed',failure:event.message};};const offscreen=canvas.transferControlToOffscreen();worker.postMessage({canvas:offscreen,configuration},[offscreen]);};
+</script>

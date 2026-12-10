@@ -1,0 +1,7 @@
+{
+  "revision": 3,
+  "foundationConfig": "tools/cloudWgslFoundation/foundationConfig.json",
+  "entry": "tests/browser/cloudWgslFoundation/samplerFailureWorker.mjs",
+  "kind": "sampler-nearest-failure",
+  "maximumSupplementalLaunches": 1
+}

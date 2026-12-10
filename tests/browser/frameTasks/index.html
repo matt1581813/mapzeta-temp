@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>MapZeta 三档任务验收</title>
+  <link rel="icon" href="data:,">
+  <style>body{font:15px system-ui;background:#151b22;color:#e6edf3}#stage{width:320px;height:180px}</style>
+</head>
+<body>
+  <h1>三档任务验收</h1>
+  <p>测试实际主线程回调、Worker 用户任务及 WebGPU 输出。尚未迁入的时钟和场景功能不计入本页通过。</p>
+  <div id="stage"></div>
+  <script type="module">
+    window.mapzeta = await import("/dist/mapzeta.js");
+    window.taskErrors = [];
+  </script>
+</body>
+</html>

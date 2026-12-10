@@ -1,0 +1,26 @@
+// Derived from Unreal Engine 5.7.4. Copyright Epic Games, Inc. All Rights Reserved.
+// Internal project/team build; Unreal Engine EULA applies.
+struct UnrealDisplayParameters {exposure:vec4f};
+@group(1) @binding(0) var<uniform> ueDisplay:UnrealDisplayParameters;
+@group(2) @binding(0) var hdrSceneColor:texture_2d<f32>;
+@group(2) @binding(1) var colorLut:texture_2d<f32>;
+@vertex fn displayVertexMain(@location(0) position:vec2f)->@builtin(position) vec4f {return vec4f(position,0,1);}
+fn ueLutLoad(p:vec3i)->vec3f {return textureLoad(colorLut,vec2i(p.x+p.z*32,p.y),0).rgb;}
+fn ueLookup(color:vec3f)->vec3f {
+ let black=exp2((-444.0/1023.0)*14.0)*.18;
+ let encoded=clamp(log2(color+black)/14.0-log2(.18)/14.0+444.0/1023.0,vec3f(0),vec3f(1));
+ // Equivalent coordinates to UE's UVW=encoded*31/32+.5/32. Explicit loads
+ // avoid slice bleeding and do not require a 3D render attachment or sampler.
+ let position=encoded*31.0;let lo=vec3i(floor(position));let hi=min(lo+vec3i(1),vec3i(31));let t=fract(position);
+ let a=mix(ueLutLoad(lo),ueLutLoad(vec3i(hi.x,lo.y,lo.z)),t.x);
+ let b=mix(ueLutLoad(vec3i(lo.x,hi.y,lo.z)),ueLutLoad(vec3i(hi.x,hi.y,lo.z)),t.x);
+ let c=mix(ueLutLoad(vec3i(lo.x,lo.y,hi.z)),ueLutLoad(vec3i(hi.x,lo.y,hi.z)),t.x);
+ let d=mix(ueLutLoad(vec3i(lo.x,hi.y,hi.z)),ueLutLoad(hi),t.x);
+ return mix(mix(a,b,t.y),mix(c,d,t.y),t.z)*1.05;
+}
+@fragment fn displayFragmentMain(@builtin(position) pixel:vec4f)->@location(0) vec4f {
+ let source=textureLoad(hdrSceneColor,vec2i(pixel.xy),0);
+ if(source.a<=0.0){return vec4f(0);}
+ let color=max(source.rgb/source.a*ueDisplay.exposure.x,vec3f(0));
+ return vec4f(clamp(ueLookup(color),vec3f(0),vec3f(1))*source.a,source.a);
+}

@@ -1,0 +1,23 @@
+{
+  "outputDirectory": "artifacts/migration/imageryPressureRecovery/sourceReleaseMotion",
+  "baseline": "artifacts/migration/imageryPressureRecovery/sourceReleaseCandidate/sourceSnapshot/manifest.json",
+  "targetFrameRate": 240,
+  "pipeline": "unreal",
+  "antiAliasing": "taa",
+  "longitude": 105,
+  "latitude": 25,
+  "altitude": 10000000,
+  "imageryUrl": "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  "maximumLevel": 18,
+  "initialTimeoutMs": 180000,
+  "stationaryMs": 2000,
+  "movingMs": 60000,
+  "randomSeed": 20261024,
+  "recoveryTimeoutMs": 180000,
+  "entryGpuLimit": 60,
+  "readinessSamples": 3,
+  "captureTrace": true,
+  "capturePresentation": false,
+  "gcOnlyTrace": true,
+  "allocationDiagnostics": false
+}

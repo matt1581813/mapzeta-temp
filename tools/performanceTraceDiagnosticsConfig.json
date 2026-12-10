@@ -1,0 +1,20 @@
+{
+  "outputDirectory": "artifacts/migration/performance/traceDiagnostics",
+  "baseline": "artifacts/migration/mainTaskRecovery/checkpoint/sourceSnapshot/manifest.json",
+  "targetFrameRate": 240,
+  "pipeline": "cesium",
+  "antiAliasing": "off",
+  "longitude": 105,
+  "latitude": 25,
+  "altitude": 10000000,
+  "imageryUrl": "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  "initialTimeoutMs": 60000,
+  "stationaryMs": 5000,
+  "movingMs": 3000,
+  "recoveryTimeoutMs": 60000,
+  "entryGpuLimit": 60,
+  "readinessSamples": 3,
+  "captureTrace": true,
+  "capturePresentation": true,
+  "allocationDiagnostics": true
+}

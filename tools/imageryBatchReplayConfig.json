@@ -1,0 +1,19 @@
+{
+  "productBaseline": "artifacts/migration/distributionAcceptance/checkpoint/sourceSnapshot/manifest.json",
+  "sourceRun": "artifacts/migration/imagerySourceIdentity/live/runs/2026-11-01T16-41-43-310Z",
+  "oldRun": "artifacts/migration/imageryGpuWorkload/runs/2026-11-01T14-20-14-058Z/results.json",
+  "plan": "artifacts/migration/imageryBatchReplay/plan.md",
+  "outputDirectory": "artifacts/migration/imageryBatchReplay/runs",
+  "budgetPath": "artifacts/migration/imageryBatchReplay/budget.json",
+  "probeExtent": 512,
+  "entryGpuLimit": 60,
+  "minimumSubmits": 3,
+  "timeoutMs": 15000,
+  "watchdogMs": 60000,
+  "maximumColorDifference": 2,
+  "expectedInitialBatches": 101,
+  "expectedRestoredBatches": 15,
+  "expectedAssociations": 300,
+  "expectedSources": 30,
+  "maximumBrowserLaunches": 1
+}

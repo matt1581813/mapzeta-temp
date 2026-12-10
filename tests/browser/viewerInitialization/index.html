@@ -1,0 +1,25 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>MapZeta 初始化取消验收</title><link rel="icon" href="data:,"><style>body{margin:0;background:#111;color:white;font:14px sans-serif}#case{padding:8px}#stage{width:160px;height:90px}</style><div id="case">MapZeta：初始化取消验收（160×90，功能测试）</div><div id="stage"></div>
+<script type="module">
+const NativeWorker=Worker;window.workerRecords=[];window.errors=[];window.abortAfterAck=false;
+/** Observe genuine Worker construction/termination and intercept one test-only marker before the product protocol sees it. */
+window.Worker=class ObservedWorker extends NativeWorker{
+ constructor(url,options){super(url,options);this.record={name:options?.name,url:String(url),terminateCalls:0};workerRecords.push(this.record);this.scene=options?.name==='MapZeta Scene';if(this.scene)this.addEventListener('message',event=>{if(event.data.__viewerInitialization===true){event.stopImmediatePropagation();window.heldState=event.data.state;window.resolveHeld(event.data.state);}});}
+ /** Preserve the native handler identity while allowing the fixture to observe its completed synchronous work. */
+ get onmessage(){return this.mainHandler??null;}
+ /** Native callbacks have microtask checkpoints between separate listeners.This wrapper aborts in the same native callback after the genuine Client processes its ACK. */
+ set onmessage(handler){this.mainHandler=handler;const owner=this;super.onmessage=handler===null?null:function(event){handler.call(this,event);if(owner.scene&&window.abortAfterAck&&event.data.type==='result'&&event.data.requestId===owner.initialRequestId){window.ackObserved={frameSerial:event.data.snapshot.frameSerial,insideNativeCallback:true};window.startupController.abort(window.abortReason);}};}
+ /** Capture the real request identity without changing the native wire or reply. */
+ postMessage(message,transfer){if(this.scene&&message.type==='initialize')this.initialRequestId=message.requestId;super.postMessage(message,transfer??[]);}
+ /** Count real native termination requests;no Worker state or rendering algorithm is emulated. */
+ terminate(){this.record.terminateCalls++;super.terminate();}
+};
+window.m=await import('/dist/mapzeta.js');
+/** Keep failure data in the page without an unhandled Promise;the native abort reason remains a main-local object. */
+function outcome(promise){return promise.then(value=>{window.viewer=value;return {published:true};},error=>({published:false,sameReason:error===window.abortReason,name:error?.name,message:error?.message}));}
+/** Start a real Viewer whose native GPU completion is held by the test Worker. */
+window.beginHeld=function(){document.getElementById('case').textContent='MapZeta：预热等待期间取消（真实 Worker/GPU，160×90）';window.startupController=new AbortController();window.abortReason=new DOMException('held initialization cancelled','AbortError');window.heldReached=new Promise(resolve=>{window.resolveHeld=resolve;});window.result=outcome(m.Viewer.create('stage',{globe:false,width:160,height:90,pixelRatio:1,signal:startupController.signal,workerBaseUrl:'/testAssets/viewerInitialization/'}));};
+/** Cancel after native ACK delivery but before the async Viewer factory can publish its result. */
+window.beginAckRace=function(){document.getElementById('case').textContent='MapZeta：初始化 ACK 后取消（正式 Worker，160×90）';window.abortAfterAck=true;window.startupController=new AbortController();window.abortReason=new DOMException('cancel after ACK','AbortError');window.result=outcome(m.Viewer.create('stage',{globe:false,width:160,height:90,pixelRatio:1,signal:startupController.signal}));};
+/** Await host animation ticks only;Scene Worker independently owns rAF and every actual GPU submission. */
+window.waitHostFrames=async function(count){for(let i=0;i<count;i++)await new Promise(resolve=>requestAnimationFrame(resolve));};
+</script></html>

@@ -1,0 +1,11 @@
+{
+  "outputDirectory": "artifacts/migration/atmosphereQuality",
+  "maximumMs": 180000,
+  "transitionTimeoutMs": 20000,
+  "pollMs": 50,
+  "cases": [
+    {"first": "standard", "replacement": "low"},
+    {"first": "low", "replacement": "high"},
+    {"first": "high", "replacement": "standard"}
+  ]
+}

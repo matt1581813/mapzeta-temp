@@ -1,0 +1,31 @@
+{
+  "revision": 2,
+  "stage": ".tmp/.build/cloudWgslFoundation",
+  "dependencies": "D:/three-geospatial/three-geospatial/node_modules",
+  "browserExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "maximumNativeLaunches": 6,
+  "nativeDeadlineMs": 120000,
+  "thresholds": {
+    "basis": "Frozen before candidate native output. R8 texture interpolation/mip quantization:2/255 absolute; nonlinear weather/media allowance derives from densityScale<=0.2 and filter remaps; f32 intersections keep Earth-scale cancellation separate from geometric accuracy. Optical-depth allowance includes accumulated density quantization. No threshold is a visual acceptance criterion.",
+    "textureAbsolute": 0.00784313725490196,
+    "heightFractionAbsolute": 0.0002,
+    "densityAbsolute": 0.002,
+    "weightAbsolute": 0.02,
+    "coefficientAbsolute": 0.004,
+    "uvAbsolute": 0.0001,
+    "distanceAbsoluteMeters": 1,
+    "distanceRelative": 1e-05,
+    "opticalDepthAbsolute": 0.03,
+    "opticalDepthRelative": 0.005,
+    "highLowRelativeMeters": 0.0003,
+    "nonFinite": "Require matching nonfinite classification;zero-density weight may remain original 0/0;do not sanitize it.",
+    "lod0Absolute": 1e-06,
+    "texelLoadBytes": "exact integer byte after nearest/texelLoad normalized output conversion",
+    "mipOnlyQuantizationAbsolute": 0.00784313725490196,
+    "nonzeroRequired": "Require nonzero weather density,media extinction,and multi-step optical depth in each applicable nonzero-coverage batch;report counts/max errors/worst input per output row.",
+    "opticalRayDistanceAbsolute": 1e-05
+  },
+  "inputVersion": "original160PlusAppended160PlanetDirections",
+  "packedInputSha256": "310116e24029ca95a96aa20864a33ce14c01aa82407581b1e175149572210da4",
+  "appendedWeatherCoordinatePolicy": "actual getGlobeUv(position);original160 keep explicit c.xy;direct2D mip queries unchanged"
+}

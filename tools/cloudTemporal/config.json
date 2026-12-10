@@ -1,0 +1,16 @@
+{
+  "revision": 2,
+  "stage": ".tmp/.build/cloudTemporal",
+  "artifacts": "artifacts/migration/cloudTemporal",
+  "taskDirectory": ".ai/subagents_tasks/2026-11-13/cloud-temporal-reconstruction",
+  "browserExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "maximumNativeLaunches": 2,
+  "stageOneMaximumLaunches": 2,
+  "integrationMaximumLaunches": 0,
+  "nativeDeadlineMs": 300000,
+  "maximumRetainedBytes": 536870912,
+  "dependencies": "D:/three-geospatial/three-geospatial/node_modules",
+  "thresholds": {"pixelAbsolute": 0.00001, "pixelRelative": 0.0001, "shadowWorldMeters": 0.02, "pngByte": 1},
+  "shadow": {"resolution": 32, "cascadeCount": 3, "rangeECMeters": 40000, "splitLambda": 0.5},
+  "scope": "Stage one only: full-resolution independent cloud color/opacity/front and equivalent recomposition; small true Scene component fixture, no performance claim. Native requires reviewer release."
+}

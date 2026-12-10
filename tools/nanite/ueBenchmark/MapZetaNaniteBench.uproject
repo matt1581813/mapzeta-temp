@@ -1,0 +1,11 @@
+{
+  "FileVersion": 3,
+  "EngineAssociation": "",
+  "Description": "Isolated China-Zun Nanite construction benchmark, UE 5.8.1",
+  "Modules": [{"Name": "MapZetaNaniteBench", "Type": "Runtime", "LoadingPhase": "Default"}],
+  "Plugins": [
+    {"Name": "PythonScriptPlugin", "Enabled": true},
+    {"Name": "EditorScriptingUtilities", "Enabled": true},
+    {"Name": "InterchangeEditor", "Enabled": true}
+  ]
+}

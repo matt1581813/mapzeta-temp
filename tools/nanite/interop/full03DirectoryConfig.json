@@ -1,0 +1,9 @@
+{
+  "rawDirectory": "D:/aitmp/mapzeta-nanite/artifacts/migration/naniteUe/2026-11-12-streaming-format-full03/raw",
+  "encodedDirectory": "D:/aitmp/mapzeta-nanite/artifacts/migration/naniteUe/2026-11-12-streaming-format-chunks/encoded",
+  "engineDirectory": "D:/ue_code/UE_5.9-preview-source",
+  "maximumBlockBytes": 8388608,
+  "meshoptModule": "C:/gitcode/web/cesium_webgpu/cesium-1.142/node_modules/meshoptimizer/index.js",
+  "formatVersion": 2,
+  "outputDirectory": "D:/aitmp/mapzeta-nanite/artifacts/migration/naniteWebFull03Data"
+}

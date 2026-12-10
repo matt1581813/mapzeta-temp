@@ -1,0 +1,224 @@
+{
+  "fixture": {
+    "width": 16,
+    "height": 16,
+    "resizeWidth": 24,
+    "resizeHeight": 12,
+    "radius": 6360000,
+    "background": [
+      0.025,
+      0.05,
+      0.1,
+      0.25
+    ],
+    "opaque": [
+      0.4,
+      0.1,
+      0.05,
+      1
+    ],
+    "colorScale": 0.0000152587890625
+  },
+  "light": {
+    "revision": 1,
+    "solar": true,
+    "direction": [
+      1,
+      0,
+      0
+    ],
+    "color": [
+      1,
+      0.8,
+      0.6
+    ],
+    "illuminanceLux": 100000,
+    "moonDirection": [
+      0,
+      1,
+      0
+    ],
+    "moonColor": [
+      0.6,
+      0.8,
+      1
+    ],
+    "moonIlluminanceLux": 0,
+    "moonPosition": [
+      0,
+      0,
+      0
+    ]
+  },
+  "poses": [
+    {
+      "name": "below",
+      "position": [
+        6360400,
+        0,
+        0
+      ],
+      "direction": [
+        1,
+        0,
+        0
+      ],
+      "up": [
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "name": "inside",
+      "position": [
+        6361100,
+        0,
+        0
+      ],
+      "direction": [
+        0,
+        1,
+        0
+      ],
+      "up": [
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "name": "above",
+      "position": [
+        6369000,
+        0,
+        0
+      ],
+      "direction": [
+        -1,
+        0,
+        0
+      ],
+      "up": [
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "name": "horizon",
+      "position": [
+        6360400,
+        0,
+        0
+      ],
+      "direction": [
+        0,
+        1,
+        0
+      ],
+      "up": [
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "name": "space-empty",
+      "position": [
+        6369000,
+        0,
+        0
+      ],
+      "direction": [
+        1,
+        0,
+        0
+      ],
+      "up": [
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "name": "geo",
+      "position": [
+        42146000,
+        0,
+        0
+      ],
+      "direction": [
+        -1,
+        0,
+        0
+      ],
+      "up": [
+        0,
+        0,
+        1
+      ],
+      "fov": 0.1
+    }
+  ],
+  "cloudOptions": {
+    "coverage": 1,
+    "bottomRadius": 6360000,
+    "layers": [
+      {
+        "channel": "r",
+        "altitude": 750,
+        "height": 650,
+        "shadow": true,
+        "densityScale": 0.002
+      },
+      {
+        "channel": "g",
+        "altitude": 1000,
+        "height": 1200,
+        "shadow": true,
+        "densityScale": 0.002
+      },
+      {
+        "channel": "b",
+        "altitude": 7500,
+        "height": 500,
+        "densityScale": 0.00003,
+        "shapeAmount": 0.4,
+        "shapeDetailAmount": 0,
+        "coverageFilterWidth": 0.5
+      },
+      {
+        "channel": "a"
+      }
+    ]
+  },
+  "frozenCases": [
+    "below-occluder-before",
+    "below-occluder-after",
+    "inside",
+    "above",
+    "horizon",
+    "space-empty",
+    "geo-rebased",
+    "moon-only",
+    "dark",
+    "bsm-off",
+    "empty-cloud",
+    "orthographic-far-zero",
+    "resize-old-baseline",
+    "resize-old-still-live",
+    "resize-new",
+    "exposure-double",
+    "post-release-current-view"
+  ],
+  "shadow": {
+    "resolution": 32,
+    "cascadeCount": 3,
+    "rangeECMeters": 40000,
+    "splitLambda": 0.5
+  },
+  "geoShadowRangeECMeters": 40000000,
+  "orthographicFarECMeters": 1025,
+  "scope": "Small real Scene component acceptance;not ordinary Viewer or main-screen performance."
+}

@@ -1,0 +1,75 @@
+{
+  "directory": "artifacts/migration/cpuFrameDiagnostics",
+  "baseline": "artifacts/migration/gpuTimestampDiagnostics/checkpoint/sourceSnapshot/manifest.json",
+  "regressionProgress": "artifacts/migration/cpuFrameDiagnostics/regressionProgress.json",
+  "freshGates": 2,
+  "reusedGates": 0,
+  "productChanges": [],
+  "unitLog": "artifacts/migration/cpuFrameDiagnostics/allCpuAccepted.log",
+  "strictLog": "artifacts/migration/cpuFrameDiagnostics/typecheckAccepted.log",
+  "nodeTests": 1760,
+  "sceneProtocol": 23,
+  "globalRegression": false,
+  "status": "CPU diagnostic publication/reuse function accepted;originalBackend scope mappings complete but not all tests passing;whole14module/performance remains active",
+  "supplemental": [],
+  "inventoryUpdates": [
+    {
+      "number": 5,
+      "status": "1760CPU/strict4/twofreshnative;original93mapped3equivalent/60APIadaptations/30outsideV1/0pending;not93Jasminepasses/fullmodule/performance acceptance",
+      "component": {
+        "name": "CPU fixed-record/publication/source adaptation and final Backend diagnostic scope audit",
+        "test": "SixCPUcontracts;actual Viewer32rAFframes/36attempts35accepted/two-record reuse/rejection/postaccept exception/recovery/closedtwoWorkers;observerstop freshgate",
+        "implementation": "Diagnostic-only CpuFrameDiagnostics with two records+pending,no GPUobjects/clock/Promise or perframevalidation;492product/core/ordinary3 unchanged",
+        "source": "tests/browser/shared/CpuFrameDiagnostics.ts",
+        "qualification": "79–83unused queue-span and84outsideNPVG composite explicitly deferred/notpassed from1864SHA source audit;90–92 verified APIadaptation,originalJasmine bodiesunexecuted"
+      }
+    },
+    {
+      "number": 14,
+      "status": "partial:CPU/GPU diagnostic tools and Backend scope ledger reconciled;full14requirements/matched100performance/finaldistribution open",
+      "component": {
+        "name": "CPU stage measurement on ordinary Viewer native frame boundaries",
+        "test": "Actual task/model/encode/queue timings and source identities,acceptednative serial vs Scene source distinction;formalFrameScheduler resumes35→84;allrealWorkerclosures/resource0",
+        "implementation": "Cold test Worker hooks restore original methods before normalrAF resumes;no mainperframe RPC or queuecompletion",
+        "source": "tools/runCpuFrameDiagnosticsAcceptance.mjs",
+        "qualification": "128x72/noimagery/HDR-AAoff functionalfixture;not newFPS/GC/wholecardGPUload/nativeunregister/ACK claim or default longmeasurement instrumentation"
+      }
+    }
+  ],
+  "retainedSources": [
+    "artifacts/migration/cpuFrameDiagnostics/plan.md",
+    "artifacts/migration/cpuFrameDiagnostics/beforePatch/manifest.json",
+    "artifacts/migration/cpuFrameDiagnostics/reference/sourceIdentity.json",
+    "artifacts/migration/cpuFrameDiagnostics/reference/WebGPURenderBackend.js",
+    "artifacts/migration/cpuFrameDiagnostics/reference/WebGPUFrameDiagnostics.js",
+    "artifacts/migration/cpuFrameDiagnostics/reference/SceneWebGPUOverlay.js",
+    "artifacts/migration/cpuFrameDiagnostics/reference/WebGPURenderBackendSpec.js",
+    "artifacts/migration/cpuFrameDiagnostics/reference/formalDiagnosticCallers.json",
+    "artifacts/migration/cpuFrameDiagnostics/reference/experimentCompletionSearch.json",
+    "artifacts/migration/cpuFrameDiagnostics/reference/experimentCompletionReferences.log",
+    "artifacts/migration/cpuFrameDiagnostics/reference/batchCallers.json",
+    "artifacts/migration/cpuFrameDiagnostics/reference/batchCallerIdentity.json",
+    "artifacts/migration/cpuFrameDiagnostics/cpuRed/sourceManifest.json",
+    "artifacts/migration/cpuFrameDiagnostics/firstBrowserFailure/sourceManifest.json",
+    "artifacts/migration/cpuFrameDiagnostics/scopeAudit.json",
+    "artifacts/migration/cpuFrameDiagnostics/productIdentity.json",
+    "artifacts/migration/cpuFrameDiagnostics/assertionMapping.json",
+    "artifacts/migration/backendContractAudit/assertionMapping.json",
+    "docs/acceptance/cpuFrameDiagnostics.md"
+  ],
+  "unfavorableEvidence": [
+    "artifacts/migration/cpuFrameDiagnostics/cpuRed.log",
+    "artifacts/migration/cpuFrameDiagnostics/browserFirst.log",
+    "artifacts/migration/cpuFrameDiagnostics/firstBrowserFailure/sourceManifest.json",
+    "artifacts/migration/cpuFrameDiagnostics/browser/2026-11-01T09-48-30-556Z/results.json"
+  ],
+  "notRun": [
+    "Original93Jasmine bodies notexecuted;30outsideV1 are notpasses;scope mapping closure is not entireBackend/14module acceptance",
+    "No defaultlongperformance CPU diagnostic enablement;this is finite128x72 functional measurement",
+    "No freshglobalnative regression;two relatedgroups only",
+    "No FPS/GC/wholecardGPUload/nativeunregister/ACK/nativeobject-total0/mobile60FPS proof",
+    "No129/Low128adoption/closed20-native-uniform96budget append;optimized100/full14scope/finaldistribution remain"
+  ],
+  "rollback": "No src/core/defaultWorker edits.Restore projectConfig/mapping from beforePatch;diagnostic tests/helper/runner may remain unimported.Retain failures/scope evidence;removal only same-disk safe recovery.",
+  "baselineQualification": "ParentgpuTimestamp1796declaredfiles/492productinputs;only diagnostic tests/helper/runner/newunitentry/docs/mapping.One native fixture full-loop config failure preserved;product validation unchanged."
+}

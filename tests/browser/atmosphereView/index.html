@@ -1,0 +1,8 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><link rel="icon" href="data:,"><title>大气视角真实 GPU 验收</title><canvas width="64" height="32"></canvas>
+<script type="module">
+const worker=new Worker("/testAssets/atmosphereView/worker.js",{type:"module"}),pending=new Map();let nextId=0;
+worker.onmessage=event=>{const entry=pending.get(event.data.id);pending.delete(event.data.id);if(event.data.error!==undefined)entry.reject(new Error(event.data.error));else entry.resolve(event.data.result);};worker.onerror=event=>{for(const entry of pending.values())entry.reject(new Error(event.message));pending.clear();};
+/** Test-only FIFO; no diagnostic requests enter ordinary workers. */
+window.operation=(action,values={},transfer=[])=>new Promise((resolve,reject)=>{const id=++nextId;pending.set(id,{resolve,reject});worker.postMessage({id,action,...values},transfer);});
+window.initialize=(options={})=>{const canvas=document.querySelector("canvas").transferControlToOffscreen();return window.operation("initialize",{canvas,...options},[canvas]);};window.closeFixture=async()=>{try{return await window.operation("destroy");}finally{worker.terminate();}};
+</script></html>

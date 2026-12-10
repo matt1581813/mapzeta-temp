@@ -1,0 +1,8 @@
+{
+  "testName":"MapZeta新版 · 当前迁移构建 · 100层手动查看",
+  "workspace":"C:/gitcode/web/mapzeta/.tmp/.build/legacyOptimizationComparison/candidate",
+  "buildMetadata":"artifacts/framework/buildMetadata.json",
+  "distributionDirectory":"dist",
+  "outputDirectory":"artifacts/migration/mapzetaHundredManualPreview",
+  "startupTimeoutMs":180000
+}

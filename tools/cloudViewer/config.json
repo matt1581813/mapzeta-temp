@@ -1,0 +1,33 @@
+{
+  "revision": 7,
+  "stage": ".tmp/.build/cloudViewer",
+  "browserExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "maximumNativeLaunches": 3,
+  "nativeDeadlineMs": 180000,
+  "monitor": {
+    "width": 2560,
+    "height": 1440
+  },
+  "numericExtent": {
+    "width": 160,
+    "height": 90
+  },
+  "shortWindowFrames": 8,
+  "thresholds": {
+    "linearAbsolute": 2e-05,
+    "linearRelative": 0.001,
+    "restoreByte": 1,
+    "minimumCloudDelta": 1e-05,
+    "minimumSurfaceTau": 1e-06
+  },
+  "scope": "Ordinary three-entry Viewer with real Resource and newly produced atmosphere/sky; bounded numerical ROI and physical main-monitor screenshots, AA off.",
+  "unrealDaylightExposure": {
+    "mode": "manual",
+    "physicalCamera": true,
+    "fStop": 16,
+    "shutterSpeed": 128,
+    "iso": 100,
+    "lensAttenuation": 0.65,
+    "compensation": 0
+  }
+}

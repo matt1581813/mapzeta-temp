@@ -1,0 +1,55 @@
+{
+  "outputDirectory": "artifacts/migration/lowAtmosphereTerminator/adopted",
+  "testName": "Low色带修复 · 正式UE输出 · AA关闭",
+  "targetFrameRate": 240,
+  "pipeline": "unreal",
+  "antiAliasing": "off",
+  "longitude": 88.52526816657706,
+  "latitude": 10.062629018007897,
+  "altitude": 8007880.999241024,
+  "imageryUrl": "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  "maximumLevel": 18,
+  "layerCount": 1,
+  "layerAlpha": 1,
+  "quality": "low",
+  "maximumMs": 180000,
+  "readyTimeoutMs": 45000,
+  "settleMs": 600,
+  "states": [
+    {
+      "name": "lowGround",
+      "sky": false,
+      "sunBloom": false,
+      "expectedLighting": true
+    },
+    {
+      "name": "lowStable",
+      "expectedLighting": true
+    },
+    {
+      "name": "standardGround",
+      "quality": "standard",
+      "expectedLighting": true
+    },
+    {
+      "name": "highGround",
+      "quality": "high",
+      "expectedLighting": true
+    },
+    {
+      "name": "lowRestored",
+      "quality": "low",
+      "expectedLighting": true
+    },
+    {
+      "name": "lowTaa",
+      "antiAliasing": "taa",
+      "expectedLighting": true
+    },
+    {
+      "name": "lowFinal",
+      "antiAliasing": "off",
+      "expectedLighting": true
+    }
+  ]
+}

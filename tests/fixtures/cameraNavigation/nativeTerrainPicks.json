@@ -1,0 +1,101 @@
+{
+  "basis": "Frozen HeightmapTerrainData._createMeshSync and TerrainMesh.pick / TerrainPicker; asynchronous child construction disabled at external host boundary only",
+  "reference": {
+    "path": "artifacts/migration/terrainFill/reference/nativeReference.mjs",
+    "sha256": "c767cbe1bc62e03a5ae921e1910e9ea7420154e8224900aea5df32bee5fb0d31"
+  },
+  "samples": [
+    {
+      "tile": {
+        "x": 1,
+        "y": 0,
+        "level": 0
+      },
+      "origin": [
+        8378137,
+        0,
+        0
+      ],
+      "direction": [
+        -0.8574929257125443,
+        0.5144957554275266,
+        0
+      ],
+      "point": [
+        6206478.855279624,
+        1302994.8868322254,
+        0
+      ],
+      "distance": 2532566.834782701
+    },
+    {
+      "tile": {
+        "x": 2,
+        "y": 0,
+        "level": 1
+      },
+      "origin": [
+        8378137,
+        0,
+        0
+      ],
+      "direction": [
+        -0.8574929257125443,
+        0.5144957554275266,
+        0
+      ],
+      "point": [
+        6246191.058823233,
+        1279167.5647060606,
+        0
+      ],
+      "distance": 2486254.845082484
+    },
+    {
+      "tile": {
+        "x": 4,
+        "y": 1,
+        "level": 2
+      },
+      "origin": [
+        8378137,
+        0,
+        0
+      ],
+      "direction": [
+        -0.8574929257125443,
+        0.5144957554275266,
+        0
+      ],
+      "point": [
+        6247614.06764267,
+        1278313.759414398,
+        0
+      ],
+      "distance": 2484595.345888068
+    },
+    {
+      "tile": {
+        "x": 8,
+        "y": 3,
+        "level": 3
+      },
+      "origin": [
+        8378137,
+        0,
+        0
+      ],
+      "direction": [
+        -0.8574929257125443,
+        0.5144957554275266,
+        0
+      ],
+      "point": [
+        6248350.411230333,
+        1277871.9532618,
+        0
+      ],
+      "distance": 2483736.6290805195
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>MapZeta 地球参考系计算验收</title><link rel="icon" href="data:,"></head>
+<body><h1>地球参考系计算</h1><p>原始 EOP/XYS/STK 数据、主线程与真实资源 Worker。此页不声明卫星传播或普通场景精密参考系已接通。</p><pre id="result"></pre>
+<script type="module">
+window.mapzeta=await import('/dist/mapzeta.js');
+window.runCalculationFixture=(await import('/testAssets/earthOrientation/runCalculationFixture.js')).runCalculationFixture;
+</script></body>
+</html>

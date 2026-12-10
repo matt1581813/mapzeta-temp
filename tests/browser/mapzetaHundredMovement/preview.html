@@ -1,0 +1,36 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>MapZeta新版 · 100层手动查看</title><link rel="icon" href="data:,">
+<style>html,body{margin:0;overflow:hidden;background:#000}#stage{width:100vw;height:100vh}#testStatus{position:fixed;top:8px;left:8px;z-index:100;white-space:pre-line;background:#000b;color:#fff;padding:8px;font:13px monospace;pointer-events:none}</style>
+<div id="stage"></div><div id="testStatus">MapZeta新版 · 当前迁移构建
+100层 · 正在启动…</div>
+<script type="module">
+import * as m from '/dist/mapzeta.js';
+const label=document.getElementById('testStatus');window.errors=[];
+/** Show real initialization/runtime failures instead of leaving an unexplained empty preview.
+ * @param {Event} event Original Viewer or imagery error event. @returns {void} Retains and displays its actual message. @throws Never for the normal error event contract.
+ */
+function showError(event){const message=event.message??String(event);window.errors.push(message);label.textContent='MapZeta新版 · 100层\n'+message;}
+/** Create the real new engine from the exact same100-layer source/camera settings as the old preview.
+ * @returns {Promise<{layers:number,width:number,height:number}>} Actual public Viewer setup;image downloads and publication remain asynchronous.
+ * @throws Configuration,native Worker or public imagery failure,shown in the visible label.
+ */
+async function initialize(){
+  const response=await fetch('../legacyHundredMovement/previewSceneConfig.json');if(!response.ok)throw new Error('场景配置读取失败：'+response.status);const config=await response.json(),layerCount=Number(new URLSearchParams(location.search).get('layers')??config.layerCount);
+  window.viewer=await m.Viewer.create('stage',{
+    width:innerWidth,height:innerHeight,pixelRatio:1,workerBaseUrl:'/dist/workers/',clearColor:[0,0,0,1],
+    rendering:{targetFrameRate:config.targetFrameRate,loadTimeRatio:.5},globe:{enableLighting:false,maximumScreenSpaceError:2},
+    clock:{currentTime:m.JulianDate.fromIso8601(config.time),shouldAnimate:false},
+    camera:{view:{destination:m.Cartesian3.fromDegrees(config.longitude,config.latitude,config.altitude),orientation:{heading:0,pitch:-Math.PI/2,roll:0}}},
+    environment:{atmosphere:{enabled:false},sky:false,sunBloom:false},hdrConfiguration:config.hdrConfiguration,antiAliasingConfiguration:{mode:'off'}
+  });
+  for(const name of ['error','environmenterror','hdrerror','antiAliasingerror'])viewer.addEventListener(name,showError);
+  window.layers=[];
+  for(let index=0;index<layerCount;index++){
+    const layer=await viewer.scene.imageryLayers.add({alpha:index===0?config.firstLayerAlpha:config.layerAlpha,source:{type:'url-template',url:config.imagerySources[index%config.imagerySources.length],tilingScheme:'web-mercator',maximumLevel:config.maximumLevel,hasAlphaChannel:true,tileWidth:256,tileHeight:256}});
+    layer.addEventListener('error',showError);layers.push(layer);
+  }
+  await Promise.all(layers.map(layer=>layer.readyPromise));
+  label.textContent='MapZeta新版 · 当前迁移构建\n'+layerCount+'层 · 影像正在加载 · 可拖拽/滚轮缩放\n与旧版相同视角/图层 · HDR/AA/大气 Off · 目标240 FPS';
+  return {layers:layers.length,width:viewer.canvas.width,height:viewer.canvas.height};
+}
+window.previewReady=initialize();window.previewReady.catch(error=>{window.previewError=String(error);showError(error);console.error(error);});
+</script></html>

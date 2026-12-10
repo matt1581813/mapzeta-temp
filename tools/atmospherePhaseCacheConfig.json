@@ -1,0 +1,26 @@
+{
+  "productBaseline":"artifacts/migration/imageryRestoreDistribution/checkpoint/sourceSnapshot/manifest.json",
+  "plan":"artifacts/migration/atmospherePhaseCache/plan.md",
+  "outputDirectory":"artifacts/migration/atmospherePhaseCache/runs",
+  "budgetPath":"artifacts/migration/atmospherePhaseCache/budget.json",
+  "gpuBudgetPath":"artifacts/migration/atmospherePhaseCache/gpuBudget.json",
+  "beforeDirectory":"artifacts/migration/atmospherePhaseCache/beforePatch",
+  "factorFiles":[
+    "src/render/features/environment/NaturalEnvironment.ts",
+    "src/render/features/environment/atmosphere/AtmosphereViewRenderer.ts"
+  ],
+  "newProductInputs":["src/render/features/environment/atmosphere/AtmospherePhaseCache.ts"],
+  "fixtureName":"atmospherePhaseCache",
+  "sceneEntry":"tests/browser/atmospherePhaseCache/sceneWorker.ts",
+  "page":"tests/browser/atmospherePhaseCache/index.html",
+  "cacheObservation":true,
+  "contextOrder":["baseline","candidate","candidate","baseline"],
+  "width":320,
+  "height":240,
+  "maximumColorDifference":2,
+  "maximumBrowserLaunches":1,
+  "maximumSceneInitializations":4,
+  "entryGpuLimit":60,
+  "timeoutMs":30000,
+  "watchdogMs":360000
+}

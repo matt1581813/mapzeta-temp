@@ -1,0 +1,49 @@
+{
+  "outputDirectory": "artifacts/migration/currentRendererPerformance/twenty/runs",
+  "baseline": "artifacts/migration/imageryRestoreDistribution/checkpoint/sourceSnapshot/manifest.json",
+  "layerCount": 20,
+  "targetFrameRate": 240,
+  "pipeline": "unreal",
+  "antiAliasing": "taa",
+  "longitude": 105,
+  "latitude": 25,
+  "altitude": 10000000,
+  "imageryUrl": "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  "maximumLevel": 18,
+  "initialTimeoutMs": 180000,
+  "stationaryMs": 60000,
+  "movingMs": 600000,
+  "randomSeed": 20261024,
+  "recoveryTimeoutMs": 180000,
+  "entryGpuLimit": 60,
+  "readinessSamples": 3,
+  "captureTrace": true,
+  "capturePresentation": false,
+  "gcOnlyTrace": true,
+  "allocationDiagnostics": false,
+  "maximumInitializationReferenceMs": 25000,
+  "originalInitializationDeadlineMs": 60000,
+  "testName": "当前正式渲染 · 20层Esri LOD18 · UE HDR/TAA · 综合验收",
+  "headless": false,
+  "tilingScheme": "web-mercator",
+  "layerAlpha": 0.5,
+  "firstLayerAlpha": 0.5,
+  "hdrConfiguration": {
+    "enabled": true,
+    "pipeline": "unreal"
+  },
+  "environment": {
+    "atmosphere": {
+      "enabled": true,
+      "quality": "standard"
+    },
+    "sky": true,
+    "naturalLighting": {
+      "exposureEV100": 14
+    },
+    "sun": {},
+    "sunBloom": true
+  },
+  "enableLighting": true,
+  "captureLoadingProtocol": true
+}

@@ -1,0 +1,12 @@
+{
+  "outputDirectory": "artifacts/migration/performance/opaqueCanvasAudit/lifecyclePreflightRemainingCandidate",
+  "stagingDirectory": ".tmp/.build/canvasAlphaPresentationRemainingCandidate",
+  "budgetRuns": 1,
+  "deadlineMs": 120000,
+  "compositorSettleMs": 250,
+  "modes": ["candidate"],
+  "candidateAlphaMode": "premultiplied",
+  "reuseBaselineResults": "artifacts/migration/performance/opaqueCanvasAudit/lifecyclePreflight/runs/2026-11-09T07-14-08-185Z/results.json",
+  "backgroundRgb": [255, 0, 255],
+  "normalRgb": [51, 102, 153]
+}

@@ -1,0 +1,9 @@
+<!doctype html><meta charset="utf-8"><title>MapZeta GPU 输入指纹自检</title><link rel="icon" href="data:,">
+<style>body{margin:0;background:#152535;color:white;font:14px sans-serif}#label{padding:12px}canvas{width:256px;height:192px;display:block}</style>
+<div id="label">GPU 输入指纹自检 · 多mip/数组层/真实UBO · 功能门禁</div><canvas width="256" height="192"></canvas>
+<script type="module">
+window.worker=new Worker('/testAssets/imagerySourceIdentity/selfcheckWorker.js',{type:'module'});
+window.worker.onmessage=event=>{if(event.data.type==='phase')window.phase=event.data.name;else if(event.data.type==='stage')window.nativeStage=event.data.name;else window.result=event.data.report;};
+window.worker.onerror=event=>{window.result={status:'failed',failure:event.message};};
+const canvas=document.querySelector('canvas').transferControlToOffscreen();window.worker.postMessage({canvas},[canvas]);
+</script>

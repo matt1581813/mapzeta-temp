@@ -1,0 +1,90 @@
+{
+  "type": "result",
+  "version": 23,
+  "requestId": 1,
+  "snapshot": {
+    "running": true,
+    "frameSerial": 1,
+    "timestamp": 243.3,
+    "targetFrameRate": 240,
+    "loadTimeRatio": 0.5,
+    "width": 320,
+    "height": 180,
+    "format": "bgra8unorm",
+    "resourceConnected": true,
+    "backgroundColor": [
+      0.125,
+      0.25,
+      0.5,
+      1
+    ],
+    "frameTasks": {
+      "workerCount": 0,
+      "systemCount": 1,
+      "mainNotificationCount": 0
+    },
+    "clock": {
+      "startTime": {
+        "dayNumber": 2461345,
+        "secondsOfDay": 70071.76
+      },
+      "stopTime": {
+        "dayNumber": 2461346,
+        "secondsOfDay": 70071.76
+      },
+      "currentTime": {
+        "dayNumber": 2461345,
+        "secondsOfDay": 70071.76
+      },
+      "multiplier": 1,
+      "clockStep": 1,
+      "clockRange": 0,
+      "canAnimate": true,
+      "shouldAnimate": false,
+      "revision": 0,
+      "tickCount": 1,
+      "stopCount": 0
+    },
+    "camera": {
+      "revision": 2,
+      "position": [
+        26378137,
+        0,
+        0
+      ],
+      "direction": [
+        -1,
+        0,
+        2.220446049250313e-16
+      ],
+      "up": [
+        2.220446049250313e-16,
+        2.220446049250313e-16,
+        1
+      ],
+      "right": [
+        -4.930380657631324e-32,
+        1,
+        -2.220446049250313e-16
+      ],
+      "heading": 6.283185307179586,
+      "pitch": -1.5707963267948966,
+      "roll": 0,
+      "projection": {
+        "kind": "perspective",
+        "fov": 1.0471975511965976,
+        "near": 1,
+        "far": 500000000
+      },
+      "aspectRatio": 1.7777777777777777,
+      "depthConvention": "reverse-z-infinite-perspective"
+    },
+    "gpu": {
+      "buffers": 0,
+      "textures": 0,
+      "bindGroupCreates": 0,
+      "models": 0,
+      "draws": 0
+    }
+  }
+}

@@ -1,0 +1,22 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>MapZeta 体积基础</title><link rel="icon" href="data:,"><style>html,body{margin:0;height:100%;background:#101820;color:#e4eef5;font:14px sans-serif}#stage{width:100%;height:100%}#controls{position:absolute;left:16px;top:16px;padding:14px;background:#14202be8;border:1px solid #52606e;border-radius:6px;max-width:460px}button,input,select{margin:8px 6px 0 0}#status{margin-top:8px;color:#a6c9dd}</style>
+<div id="stage"></div><div id="controls"><div>MapZeta · 均匀体积基础 · 真实 Scene Worker</div><div>椭球地形遮挡 · 大气关闭 · TAA Off · 非性能测试</div><label>消光 / 米 <input id="density" type="range" min="0" max="0.001" step="0.00001" value="0.0002"></label><div><button id="visibility">隐藏体积</button><select id="hdr"><option value="cesium">Cesium HDR</option><option value="unreal">UE HDR</option></select></div><div id="status">准备地球与体积…</div></div>
+<script type="module">
+import {Viewer,Cartesian3,Matrix4,Transforms} from '/dist/mapzeta.js';
+const status=document.getElementById('status'),centre=Cartesian3.fromDegrees(116.3913,39.9075,2500),matrix=Transforms.eastNorthUpToFixedFrame(centre);
+const eye=Matrix4.multiplyByPoint(matrix,new Cartesian3(22000,-45000,27000),new Cartesian3());
+const direction=Cartesian3.normalize(Cartesian3.subtract(centre,eye,new Cartesian3()),new Cartesian3()),up=Cartesian3.normalize(eye,new Cartesian3());
+let show=true,density=.0002;
+/** Public environment replacement;the Worker captures and owns the resulting medium. */
+function environment(){return {light:{kind:'directional',direction:[-1,0,0],illuminanceLux:100000},volumes:[{modelMatrix:matrix,dimensions:[22000,18000,9000],extinctionPerMeter:density,scatteringAlbedo:[.95,.97,1],show}]};}
+window.errors=[];
+window.volumeDemoReady=(async()=>{
+ window.viewer=await Viewer.create('stage',{pixelRatio:1,globe:{baseColor:[.08,.19,.28,1],maximumScreenSpaceError:8},clearColor:[.025,.045,.075,1],rendering:{targetFrameRate:240},clock:{shouldAnimate:false},camera:{view:{destination:eye,orientation:{direction,up}},projection:{kind:'perspective',fov:Math.PI/3,near:1,far:5e7}},hdrConfiguration:{enabled:true,pipeline:'cesium'},environment:environment()});
+ for(const name of ['error','environmenterror','hdrerror'])viewer.addEventListener(name,event=>{errors.push(name);status.textContent=event.message??name;});
+ status.textContent='使用鼠标旋转、缩放，检查体积与地形的遮挡。';
+ document.getElementById('density').oninput=async event=>{density=Number(event.target.value);await viewer.scene.configureEnvironment(environment());};
+ document.getElementById('visibility').onclick=async event=>{show=!show;await viewer.scene.configureEnvironment(environment());event.target.textContent=show?'隐藏体积':'显示体积';};
+ document.getElementById('hdr').onchange=async event=>{await viewer.scene.updateHdrConfiguration({enabled:true,pipeline:event.target.value,unreal:{exposure:{physicalCamera:false}}});};
+ return viewer.inspect();
+})();
+window.addEventListener('resize',()=>{if(window.viewer)void viewer.resize(window.innerWidth,window.innerHeight,1);});
+</script></html>

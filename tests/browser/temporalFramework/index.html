@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <title>MapZeta 公共时域框架验收</title>
+  <link rel="icon" href="data:," />
+  <style>
+    html,body{margin:0;background:#000;overflow:hidden}#stage{width:100vw;height:100vh}
+    #status{position:fixed;left:8px;top:8px;z-index:1;padding:8px;background:#111e;color:white;white-space:pre;font:14px monospace;pointer-events:none}
+  </style>
+  <div id="stage"></div>
+  <div id="status">公共时域框架 · 准备</div>
+  <script type="module">
+    const NativeWorker = Worker;
+    window.errors = [];
+    window.retired = undefined;
+    window.Worker = class extends NativeWorker {
+      constructor(url, options) {
+        super(url, options);
+        if (options?.name === 'MapZeta Scene') {
+          this.addEventListener('message', (event) => {
+            if (event.data.__temporalFrameworkFinal === true) {
+              window.retired = event.data.state;
+              event.stopImmediatePropagation();
+            }
+          });
+        }
+      }
+    };
+    const m = await import('/dist/mapzeta.js');
+    window.initialize = async (config) => {
+      document.getElementById('status').textContent = `MapZeta · ${config.variant} · ${config.hdr} HDR · ${config.aa}\n${config.width}×${config.height} · 地理坐标 glTF · 初始化`;
+      const anchor = m.Cartesian3.fromDegrees(116.3913, 39.9075, 50);
+      const matrix = m.Transforms.headingPitchRollToFixedFrame(anchor, new m.HeadingPitchRoll());
+      const destination = m.Matrix4.multiplyByPoint(matrix, new m.Cartesian3(30,-45,35), new m.Cartesian3());
+      window.viewer = await m.Viewer.create('stage', {
+        width: config.width, height: config.height, pixelRatio: 1, workerBaseUrl: '/dist/workers/',
+        globe: false, clearColor: [0.08,0.16,0.24,1], rendering: { targetFrameRate: 240 },
+        clock: { currentTime: m.JulianDate.fromIso8601('2026-10-21T12:00:00Z'), shouldAnimate: false },
+        hdrConfiguration: { enabled: true, pipeline: config.hdr, unreal: { exposure: { physicalCamera: false, compensation: 0 } } },
+        antiAliasingConfiguration: { mode: config.aa },
+        camera: {
+          view: { destination, orientation: { heading: Math.atan2(-30,45), pitch: -Math.atan2(35,Math.hypot(30,45)), roll: 0 } },
+          projection: { kind: 'perspective', fov: Math.PI/3, near: 0.1, far: 10000 }
+        }
+      });
+      for (const name of ['error','environmenterror','hdrerror','antiAliasingerror']) {
+        viewer.addEventListener(name, (event) => window.errors.push(`${name}: ${event.message}`));
+      }
+      await viewer.cameraController.configure({ enableInputs: false });
+      window.model = await viewer.scene.models.load({ url: new URL('/tests/browser/temporalQuality/fixtures/diagonal.gltf',location.href).href, modelMatrix: matrix, scale: 10 });
+      return { width: viewer.canvas.width, height: viewer.canvas.height, model: model.id };
+    };
+    window.setPhase = (phase) => {
+      const label = document.getElementById('status');
+      label.textContent = label.textContent.split('\n').slice(0,2).join('\n') + '\n' + phase;
+    };
+  </script>
+</html>

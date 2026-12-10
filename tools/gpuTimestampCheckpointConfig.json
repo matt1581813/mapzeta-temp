@@ -1,0 +1,75 @@
+{
+  "directory": "artifacts/migration/gpuTimestampDiagnostics",
+  "baseline": "artifacts/migration/gpuPassState/checkpoint/sourceSnapshot/manifest.json",
+  "regressionProgress": "artifacts/migration/gpuTimestampDiagnostics/regressionProgress.json",
+  "freshGates": 2,
+  "reusedGates": 0,
+  "productChanges": [],
+  "unitLog": "artifacts/migration/gpuTimestampDiagnostics/allCpuFinal.log",
+  "strictLog": "artifacts/migration/gpuTimestampDiagnostics/typecheckFinalState.log",
+  "nodeTests": 1754,
+  "sceneProtocol": 23,
+  "globalRegression": false,
+  "status": "Bounded diagnostic GPU timestamp function accepted;ordinary product unchanged;whole14module/performance remains active",
+  "supplemental": [],
+  "inventoryUpdates": [
+    {
+      "number": 5,
+      "status": "1754CPU/strict4/twofreshnative;original93now3equivalent/57APIadaptations/24outsideV1/9pending;ordinaryproductunchanged/whole14/performanceopen",
+      "component": {
+        "name": "Original bounded timestamp diagnostic contracts adapted outside product",
+        "test": "EightCPU/contracts;actual121WorkerRAF/sameencoder render+compute,oneboundarymap/copy,0queuecompletion;actual failedsubmit/source17retry/storage/cleanup",
+        "implementation": "tests/browser/shared/GpuTimestampCapture.ts;preallocatedfourlane tokens/writes,originalcapacity/overflow/16bytepair/256resolve;no src/core/defaultWorker edits",
+        "source": "tests/browser/shared/GpuTimestampCapture.ts",
+        "qualification": "Original67/68/69/85–89 bodiesunexecuted;diagnostic tool API adaptation,no product publictimestampAPI or ordinaryscene totalGPUtime/performance claim"
+      }
+    },
+    {
+      "number": 14,
+      "status": "partial:sourcebound diagnostic timestamp tool accepted;final full14requirements/optimized100performance remain open",
+      "component": {
+        "name": "Finite opt-in native GPU timing without frame waits",
+        "test": "NVIDIA/Lovelace actualquery data/greenpixels/storage121/recovered122;1754CPU/strict4/twofreshrelatedgroups and finalGPUresourceledger0",
+        "implementation": "Independent test Worker/coldfeature request;measurement closes before a single boundarycopy/map;ordinarythreegraphs contain0diagnosticinputs",
+        "source": "tools/runGpuTimestampAcceptance.mjs",
+        "qualification": "Manytiny-pass timestamps quantize0;notwholecardGPUload/FPS/GC/nativeunregister/ACK acceptance and not long-window performance integration"
+      }
+    }
+  ],
+  "retainedSources": [
+    "artifacts/migration/gpuTimestampDiagnostics/plan.md",
+    "artifacts/migration/gpuTimestampDiagnostics/beforePatch/manifest.json",
+    "artifacts/migration/gpuTimestampDiagnostics/reference/sourceIdentity.json",
+    "artifacts/migration/gpuTimestampDiagnostics/reference/WebGPURenderBackendSpec.js",
+    "artifacts/migration/gpuTimestampDiagnostics/reference/WebGPURenderBackend.js",
+    "artifacts/migration/gpuTimestampDiagnostics/reference/WebGPUTimestampProfiler.js",
+    "artifacts/migration/gpuTimestampDiagnostics/reference/summarizeWebGPUTimestamps.js",
+    "artifacts/migration/gpuTimestampDiagnostics/reference/installedHdrPerformanceProbe.js",
+    "artifacts/migration/gpuTimestampDiagnostics/cpuRed/sourceManifest.json",
+    "artifacts/migration/gpuTimestampDiagnostics/firstCpuFailure/sourceManifest.json",
+    "artifacts/migration/gpuTimestampDiagnostics/firstBrowserFailure/sourceManifest.json",
+    "artifacts/migration/gpuTimestampDiagnostics/productIdentity.json",
+    "artifacts/migration/gpuTimestampDiagnostics/assertionMapping.json",
+    "artifacts/migration/backendContractAudit/assertionMapping.json",
+    "docs/acceptance/gpuTimestampDiagnostics.md",
+    "package-lock.json"
+  ],
+  "unfavorableEvidence": [
+    "artifacts/migration/gpuTimestampDiagnostics/cpuRed.log",
+    "artifacts/migration/gpuTimestampDiagnostics/cpuFirst.log",
+    "artifacts/migration/gpuTimestampDiagnostics/firstCpuFailure/sourceManifest.json",
+    "artifacts/migration/gpuTimestampDiagnostics/typecheckFirst.log",
+    "artifacts/migration/gpuTimestampDiagnostics/browserFirst.log",
+    "artifacts/migration/gpuTimestampDiagnostics/firstBrowserFailure/sourceManifest.json",
+    "artifacts/migration/gpuTimestampDiagnostics/browser/2026-11-01T09-13-04-062Z/results.json"
+  ],
+  "notRun": [
+    "OriginalJasmine bodies notexecuted;nineBackend/full14scope/optimized100comparison/finalperformance remain",
+    "Diagnostic helper not enabled in ordinary longperformance entry;measures only explicit fixture passes,not the entire normal Scene GPU frame",
+    "No fresh globalnative regression;two relatedgroups only",
+    "No FPS/wholecardGPUload/GC/nativeunregister/ACK/mobile60FPS/nativeobject-total0 acceptance;timestampquantization0 is not noGPUwork",
+    "No129/Low128adoption/closed20-native-uniform96budget append"
+  ],
+  "rollback": "No src/core/defaultWorker changes.Restore projectConfig/mapping from beforePatch;diagnostic helper/tests/runner can remain unimported.Preserve all failures/sources;removal only via same-disk safe recovery.",
+  "baselineQualification": "ParentgpuPassState1774declaredfiles/492productinputs;no product/core/ordinary graph changes.New test-only helper/fixture/runner and one appendedunitentry;1754CPU newly executed."
+}

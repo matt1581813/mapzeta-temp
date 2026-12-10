@@ -1,0 +1,155 @@
+import { readModelTransformPatch } from '../shared/protocol/ModelProtocol.js';
+import type { ModelSnapshot } from '../shared/protocol/ModelProtocol.js';
+import type { Matrix4 } from '@cesium/core';
+import type { SceneWorkerClient } from './bridge/SceneWorkerClient.js';
+
+/** Stable main-thread model identity; all authoritative geometry/GPU state remains in Scene Worker. */
+export class ModelHandle {
+  readonly id: number;
+  readonly readyPromise: Promise<ModelHandle>;
+  private readonly _bridge: SceneWorkerClient;
+  private readonly _signal: AbortSignal | undefined;
+  private readonly _removed: (id: number) => void;
+  private _snapshot: ModelSnapshot;
+  private _resolveReady: ((handle: ModelHandle) => void) | undefined;
+  private _rejectReady: ((error: unknown) => void) | undefined;
+  private _destroying: Promise<ModelSnapshot> | undefined;
+
+  /**
+   * @internal
+   * @param bridge Viewer channel.
+   * @param initial Prepared loading mirror.
+   * @param signal Local loading cancellation only.
+   * @param removed Collection lifetime callback.
+   */
+  constructor(
+    bridge: SceneWorkerClient,
+    initial: ModelSnapshot,
+    signal: AbortSignal | undefined,
+    removed: (id: number) => void
+  ) {
+    this._bridge = bridge;
+    this.id = initial.id;
+    this._snapshot = initial;
+    this._signal = signal;
+    this._removed = removed;
+    this.readyPromise = new Promise((resolve, reject) => {
+      this._resolveReady = resolve;
+      this._rejectReady = reject;
+    });
+    // add() deliberately permits observing a loading handle without awaiting readiness immediately.
+    void this.readyPromise.catch(_observeReadyFailure);
+    signal?.addEventListener('abort', this._onAbort, { once: true });
+  }
+  /**
+   * @returns Most recent explicit/terminal mirror without an RPC.
+   * @throws Closed/faulted Viewer.
+   */
+  getSnapshot(): ModelSnapshot {
+    this._bridge.requireLive();
+    return this._snapshot;
+  }
+  /**
+   * @param patch New affine geographic matrix, scale and/or show; omitted fields retain their values.
+   * @returns Updated authoritative mirror.
+   * @throws Invalid input, unavailable model or Worker failure.
+   */
+  async configure(patch: {
+    readonly modelMatrix?: Matrix4 | readonly number[];
+    readonly scale?: number;
+    readonly show?: boolean;
+  }): Promise<ModelSnapshot> {
+    this._bridge.requireLive();
+    const result = await this._bridge.requestModel({
+      type: 'configureModel',
+      id: this.id,
+      patch: readModelTransformPatch(patch),
+    });
+    this.adopt(result);
+    return this._snapshot;
+  }
+  /**
+   * @returns Explicit Worker model state.
+   * @throws Closed/faulted/deleted ownership.
+   */
+  async inspect(): Promise<ModelSnapshot> {
+    const result = await this._bridge.requestModel({ type: 'inspectModel', id: this.id });
+    this.adopt(result);
+    return this._snapshot;
+  }
+  /**
+   * @returns Terminal model state after its real resource owner retires.
+   * @throws Worker/channel failure.
+   */
+  destroy(): Promise<ModelSnapshot> {
+    if (this._destroying !== undefined) {
+      return this._destroying;
+    }
+    this._rejectLoading(new DOMException('Model loading was aborted.', 'AbortError'));
+    this._destroying = this._destroyRemote();
+    return this._destroying;
+  }
+  /**
+   * @internal
+   * @param snapshot Already-admitted model reply/event; older loading ACKs cannot undo a completed load.
+   * @returns No value.
+   */
+  adopt(snapshot: ModelSnapshot): void {
+    if (snapshot.revision < this._snapshot.revision) {
+      return;
+    }
+    this._snapshot = snapshot;
+    if (snapshot.status === 'ready') {
+      this._signal?.removeEventListener('abort', this._onAbort);
+      this._resolveReady?.(this);
+      this._resolveReady = undefined;
+      this._rejectReady = undefined;
+    } else if (snapshot.status === 'failed') {
+      const error = new Error(snapshot.error!.message);
+      error.name = snapshot.error!.name;
+      this._rejectLoading(error);
+    } else if (snapshot.status === 'destroyed') {
+      this._rejectLoading(new DOMException('Model loading was aborted.', 'AbortError'));
+    }
+  }
+  /**
+   * @internal
+   * @param reason Actual Viewer shutdown/channel failure.
+   * @returns No value; removes local loading listeners and settles readiness.
+   */
+  close(reason: unknown): void {
+    this._rejectLoading(reason);
+  }
+  /**
+   * @private Settle loading ownership once; callers can still explicitly remove a failed model handle.
+   */
+  private _rejectLoading(error: unknown): void {
+    this._signal?.removeEventListener('abort', this._onAbort);
+    this._rejectReady?.(error);
+    this._resolveReady = undefined;
+    this._rejectReady = undefined;
+  }
+  /**
+   * @private Removal acknowledgement carries the actual destroyed state; local cancellation never releases remote credits early.
+   */
+  private async _destroyRemote(): Promise<ModelSnapshot> {
+    const snapshot = await this._bridge.requestModel({ type: 'destroyModel', id: this.id });
+    this.adopt(snapshot);
+    this._removed(this.id);
+    return this._snapshot;
+  }
+  /**
+   * @private Native local AbortSignal is translated into one explicit removal; no callback/signal is cloned to Worker.
+   */
+  private readonly _onAbort = (): void => {
+    void this.destroy().catch((error) =>
+      this._bridge.dispatchEvent(
+        new ErrorEvent('error', { message: error instanceof Error ? error.message : String(error), error })
+      )
+    );
+  };
+}
+/**
+ * @private Readiness failure is also observable on the public Promise; avoid an unrelated unhandled event for add-only callers.
+ */
+function _observeReadyFailure(): void {}

@@ -1,0 +1,44 @@
+{
+  "managedRoots": ["src", "tests", "widgets", "packages/cesiumCore"],
+  "extensions": [".ts", ".tsx", ".mts", ".cts"],
+  "protectedRoots": [
+    "node_modules",
+    ".ai",
+    ".tmp",
+    "artifacts",
+    "dist",
+    "packages/cesiumCore/upstream",
+    "packages/cesiumCore/lib",
+    "packages/cesiumCore/dist"
+  ],
+  "excludedFiles": [
+    {
+      "path": "src/resource/codecs/meshopt/meshopt_decoder.d.ts",
+      "reason": "Upstream meshoptimizer declaration; preserve third-party bytes."
+    },
+    {
+      "path": "src/resource/codecs/meshopt/meshopt_decoder.d.mts",
+      "reason": "Upstream meshoptimizer declaration; preserve third-party bytes."
+    },
+    {
+      "path": "tests/browser/solarBloom/fixtures/originalNumerics.ts",
+      "reason": "Frozen independent numerical expectations; preserve golden payload bytes."
+    },
+    {
+      "path": "tests/browser/cesiumHdrDisplay/originalNumerics.ts",
+      "reason": "Frozen original independent 540-case GLSL numerical expectations."
+    },
+    {
+      "path": "tests/browser/hdrComposition/originalNumerics.ts",
+      "reason": "Frozen original four common-HDR numerical expectations."
+    },
+    {
+      "path": "tests/browser/surfaceColorProfiles/originalNumerics.ts",
+      "reason": "Frozen original 20-layer color/alpha numerical expectations."
+    },
+    {
+      "path": "tests/browser/temporalResolve/originalCases.ts",
+      "reason": "Frozen original 22-case GPU resolve expectations and their local payload interface."
+    }
+  ]
+}

@@ -1,0 +1,543 @@
+{
+  "source": "Original updateImageryOcclusion function executed without a replacement decision algorithm",
+  "cases": [
+    {
+      "name": "empty",
+      "layers": [],
+      "prefix": 0
+    },
+    {
+      "name": "single",
+      "layers": [
+        {
+          "ready": true,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        }
+      ],
+      "prefix": 0
+    },
+    {
+      "name": "full opaque",
+      "layers": [
+        {
+          "ready": false,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        },
+        {
+          "ready": true,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        }
+      ],
+      "prefix": 1
+    },
+    {
+      "name": "opacity removed",
+      "layers": [
+        {
+          "ready": false,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        },
+        {
+          "ready": true,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 0.5,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        }
+      ],
+      "prefix": 0
+    },
+    {
+      "name": "zero opacity",
+      "layers": [
+        {
+          "ready": false,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        },
+        {
+          "ready": true,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 0,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        }
+      ],
+      "prefix": 0
+    },
+    {
+      "name": "alpha channel",
+      "layers": [
+        {
+          "ready": false,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        },
+        {
+          "ready": true,
+          "hasAlphaChannel": true,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        }
+      ],
+      "prefix": 0
+    },
+    {
+      "name": "unknown transparency",
+      "layers": [
+        {
+          "ready": false,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        },
+        {
+          "ready": true,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        }
+      ],
+      "prefix": 0
+    },
+    {
+      "name": "hidden",
+      "layers": [
+        {
+          "ready": false,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        },
+        {
+          "ready": true,
+          "hasAlphaChannel": false,
+          "show": false,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        }
+      ],
+      "prefix": 0
+    },
+    {
+      "name": "not ready",
+      "layers": [
+        {
+          "ready": false,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        },
+        {
+          "ready": false,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        }
+      ],
+      "prefix": 0
+    },
+    {
+      "name": "west partial",
+      "layers": [
+        {
+          "ready": false,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        },
+        {
+          "ready": true,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0.01,
+            0,
+            1,
+            1
+          ]
+        }
+      ],
+      "prefix": 0
+    },
+    {
+      "name": "south partial",
+      "layers": [
+        {
+          "ready": false,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        },
+        {
+          "ready": true,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0.01,
+            1,
+            1
+          ]
+        }
+      ],
+      "prefix": 0
+    },
+    {
+      "name": "east partial",
+      "layers": [
+        {
+          "ready": false,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        },
+        {
+          "ready": true,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            0.99,
+            1
+          ]
+        }
+      ],
+      "prefix": 0
+    },
+    {
+      "name": "north partial",
+      "layers": [
+        {
+          "ready": false,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        },
+        {
+          "ready": true,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            0.99
+          ]
+        }
+      ],
+      "prefix": 0
+    },
+    {
+      "name": "strict boundary",
+      "layers": [
+        {
+          "ready": false,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        },
+        {
+          "ready": true,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            2.220446049250313e-16,
+            0,
+            1,
+            1
+          ]
+        }
+      ],
+      "prefix": 0
+    },
+    {
+      "name": "extended coverage",
+      "layers": [
+        {
+          "ready": false,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        },
+        {
+          "ready": true,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            -0.1,
+            -0.1,
+            1.1,
+            1.1
+          ]
+        }
+      ],
+      "prefix": 1
+    },
+    {
+      "name": "middle opaque",
+      "layers": [
+        {
+          "ready": false,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        },
+        {
+          "ready": true,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        },
+        {
+          "ready": true,
+          "hasAlphaChannel": true,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        }
+      ],
+      "prefix": 1
+    },
+    {
+      "name": "highest opaque",
+      "layers": [
+        {
+          "ready": false,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        },
+        {
+          "ready": true,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        },
+        {
+          "ready": true,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        }
+      ],
+      "prefix": 2
+    },
+    {
+      "name": "pending upper keeps middle",
+      "layers": [
+        {
+          "ready": false,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        },
+        {
+          "ready": true,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        },
+        {
+          "ready": false,
+          "hasAlphaChannel": false,
+          "show": true,
+          "alpha": 1,
+          "mask": [
+            0,
+            0,
+            1,
+            1
+          ]
+        }
+      ],
+      "prefix": 1
+    }
+  ]
+}

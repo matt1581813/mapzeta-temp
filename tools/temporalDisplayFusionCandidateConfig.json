@@ -1,0 +1,11 @@
+{
+  "build": {
+    "metadataPath": "artifacts/framework/buildMetadata.json",
+    "outputDirectory": "dist"
+  },
+  "tests": {
+    "browserExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+    "browserTimeoutMs": 120000,
+    "temporalPhysicalPasses": 3
+  }
+}

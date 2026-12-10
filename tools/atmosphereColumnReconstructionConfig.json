@@ -1,0 +1,9 @@
+{
+  "outputDirectory": "artifacts/migration/atmosphereColumnReconstruction",
+  "testName": "大气网格定位 · 20层 · 2560×1440 · 单次对照",
+  "columnReconstruction": true,
+  "columnBaseline": "artifacts/migration/atmosphereColumnReconstruction/baselineGroundBoundarySampling.wgsl",
+  "factors": ["linear", "cubic", "cubicBlue", "branch", "linearRestore"],
+  "sampleCount": 0,
+  "measureMs": 10000
+}

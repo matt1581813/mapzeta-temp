@@ -1,0 +1,21 @@
+{
+  "warmupMs": 1500,
+  "measureMs": 3000,
+  "requiredScreenshots": 4,
+  "smallExtent": [160, 90],
+  "poses": ["local", "below"],
+  "strict": [
+    "actual Scene NVIDIA Lovelace and primary physical extent",
+    "same-dependency before/candidate with frozen allowed product changes",
+    "seven shared actual GPU helper controls and production resolve rejection/feedback controls",
+    "full-support fractional footprint does not decay; fresh grows to bounded8; nonfresh does not increment",
+    "actual stable resource factories and no completion waits",
+    "both HDR composition, rejected submit recovery, final resources zero and four Workers closed",
+    "Real opaque Box produces nonzero truncated rays; exact current repair and fixed camera direction/up during translation"
+  ],
+  "qualityObservations": "Actual full-kernel/sequence ROI and original local/below screenshots assess convergence, error, block noise and response. Numerical mechanism success is not automatic whole-scene visual acceptance. Native group is finite; no long-term or mobile claim.",
+  "performance": "Short same300m/s intervals report FPS,p95,p99,max,>=25/50,CPU,whole-card GPU/VRAM. Performance optimization is deferred by user.",
+  "sharedStatisticsControls": 7,
+  "productionResolveControls": 42,
+  "comparison": "First denoising candidate (metre front gate) versus corrected pixel-footprint front gate. Common corrected translation/orientation fixture."
+}

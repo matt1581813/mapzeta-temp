@@ -1,0 +1,8 @@
+<!doctype html><meta charset="utf-8"><title>影像覆盖取样对照</title><link rel="icon" href="data:,"><style>html,body{margin:0;overflow:hidden;background:black}#stage{width:100vw;height:100vh}#label{position:fixed;top:10px;left:10px;background:#000c;color:white;padding:12px;font:14px monospace;white-space:pre;pointer-events:none}</style><div id="stage"></div><div id="label">Raw影像覆盖取样 · 准备</div>
+<script type="module">
+import * as m from '/dist/mapzeta.js';
+const NativeWorker=Worker;window.errors=[];window.retired=undefined;
+window.Worker=class extends NativeWorker{constructor(url,options){super(url,options);if(options?.name==='MapZeta Scene')this.addEventListener('message',event=>{if(event.data.__performanceFinal===true){window.retired=event.data.state;event.stopImmediatePropagation();}});}};
+window.initialize=async function(c){window.errors=[];window.retired=undefined;window.viewer=await m.Viewer.create('stage',{width:c.width,height:c.height,pixelRatio:1,workerBaseUrl:c.workerBaseUrl,clearColor:[0,0,0,1],globe:{show:false,enableLighting:false},rendering:{targetFrameRate:240},clock:{currentTime:m.JulianDate.fromIso8601('2026-10-21T00:00:00Z'),shouldAnimate:false},environment:{atmosphere:{enabled:false},sky:false,sunBloom:false},hdrConfiguration:{enabled:false},antiAliasingConfiguration:{mode:'off'}});for(const name of ['error','environmenterror','hdrerror','antiAliasingerror'])viewer.addEventListener(name,event=>errors.push(name+': '+event.message));};
+window.setTestPhase=name=>{document.getElementById('label').textContent='真实Viewer/Scene/Resource · Raw影像覆盖取样\n'+name+' · 主屏尺寸 · 非完整场景FPS/GC测试';};
+</script>

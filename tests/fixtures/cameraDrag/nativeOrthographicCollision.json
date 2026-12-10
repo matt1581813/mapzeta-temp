@@ -1,0 +1,333 @@
+{
+  "basis": "Original adjustHeightForTerrain with original orthographic Camera; external ground-height result fixed at 1000 metres, no MapZeta algorithm",
+  "reference": {
+    "path": "artifacts/migration/cameraDrag/reference/nativeDragReference.mjs",
+    "sha256": "c8e5cbca48291181704101b458d94f6575f10094db4005706325a848a959ddd8",
+    "bytes": 3554967
+  },
+  "initial": {
+    "position": [
+      6378147,
+      0,
+      0
+    ],
+    "width": 10
+  },
+  "steps": [
+    {
+      "time": 1000,
+      "position": [
+        6378147,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1017,
+      "position": [
+        6378147,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1034,
+      "position": [
+        6378147,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1051,
+      "position": [
+        6378147,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1068,
+      "position": [
+        6378147,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1085,
+      "position": [
+        6378147,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1102,
+      "position": [
+        6378147,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1119,
+      "position": [
+        6378147,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1136,
+      "position": [
+        6378147,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1153,
+      "position": [
+        6378147,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1170,
+      "position": [
+        6378147,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1187,
+      "position": [
+        6378147,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1204,
+      "position": [
+        6378147,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1221,
+      "position": [
+        6378147,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1238,
+      "position": [
+        6378147,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1255,
+      "position": [
+        6378147,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1272,
+      "position": [
+        6378147,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1289,
+      "position": [
+        6378147,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1306,
+      "position": [
+        6378147,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1323,
+      "position": [
+        6378147,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1340,
+      "position": [
+        6378147,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1357,
+      "position": [
+        6378147,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1374,
+      "position": [
+        6378147,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1391,
+      "position": [
+        6379138,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1408,
+      "position": [
+        6379138,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1425,
+      "position": [
+        6379138,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1442,
+      "position": [
+        6379138,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1459,
+      "position": [
+        6379138,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1476,
+      "position": [
+        6379138,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1493,
+      "position": [
+        6379138,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1510,
+      "position": [
+        6379138,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1527,
+      "position": [
+        6379138,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1544,
+      "position": [
+        6379138,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1561,
+      "position": [
+        6379138,
+        0,
+        0
+      ],
+      "width": 10
+    },
+    {
+      "time": 1578,
+      "position": [
+        6379138,
+        0,
+        0
+      ],
+      "width": 10
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "taskDirectory": ".ai/subagents_tasks/2026-11-15/nanite-multi-bank",
+  "sourceClosureFile": ".ai/subagents_tasks/2026-11-15/nanite-multi-bank/nativeWorkerSources.json",
+  "outputDirectory": "C:/gitcode/web/mapzeta/artifacts/migration/naniteMultiBank",
+  "encodedDirectory": "D:/aitmp/mapzeta-nanite/artifacts/migration/naniteUe/2026-11-12-streaming-format-chunks/encoded",
+  "sidecarDirectory": "D:/aitmp/mapzeta-nanite/artifacts/migration/naniteUe/2026-11-13-native-runtime-lod/sidecars",
+  "directoryFixture": "D:/aitmp/mapzeta-nanite/artifacts/migration/naniteUe/2026-11-13-native-runtime-lod/sidecars/mesh90.lod.json",
+  "baselineDirectory": "D:/aitmp/mapzeta-nanite/artifacts/migration/naniteUe/2026-11-13-native-lod-foundation",
+  "sourceOracle": {"file": "C:/gitcode/web/mapzeta/artifacts/migration/naniteUe/2026-11-10-03/assets/spatial32-parts/part03.glb"},
+  "browserExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "requiredVendor": "nvidia",
+  "timeoutMs": 240000,
+  "maximumPreparations": 1,
+  "maximumBrowserRuns": 1,
+  "maximumEvidenceBytes": 134217728
+}

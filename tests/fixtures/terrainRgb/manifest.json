@@ -1,0 +1,7 @@
+{
+  "source": "MapLibre demotiles, frozen 2026-11-10; AW3D30/JAXA per upstream TileJSON; vertical datum unconfirmed",
+  "files": {
+    "maplibreAlps10.png": "c99b69808acfd223a84a557a2ac83d48fe4165f1f78bb82382ac2cc45c485108",
+    "maplibreAlps12.png": "7ac8cc563863f2836f9cb9e69c0c892370a2d5d12e386d936a245fc632d908e1"
+  }
+}

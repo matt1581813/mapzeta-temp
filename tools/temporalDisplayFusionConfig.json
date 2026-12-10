@@ -1,0 +1,13 @@
+{
+  "outputDirectory": "artifacts/migration/performance/temporalDisplayFusion",
+  "unitOutputDirectory": ".tmp/.build/temporalDisplayFusion/unit",
+  "unitEntries": [
+    "tests/render/postProcess/PostProcessStageContract.test.ts",
+    "tests/render/postProcess/PostProcessPipeline.test.ts",
+    "tests/render/postProcess/PostProcessTargetSet.test.ts"
+  ],
+  "baselineConfig": "tools/temporalDisplayFusionBaselineConfig.json",
+  "candidateConfig": "tools/temporalDisplayFusionCandidateConfig.json",
+  "childDeadlineMs": 150000,
+  "maximumGpuGates": 4
+}

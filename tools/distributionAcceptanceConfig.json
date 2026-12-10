@@ -1,0 +1,17 @@
+{
+  "productBaseline": "artifacts/migration/modelMatrixPackageInterop/checkpoint/sourceSnapshot/manifest.json",
+  "outputDirectory": "artifacts/migration/distributionAcceptance",
+  "releaseDirectory": "artifacts/releases/mapzeta",
+  "consumerDirectory": ".tmp/.build/distributionConsumer",
+  "npmCli": "C:/nvm4w/nodejs/node_modules/npm/bin/npm-cli.js",
+  "sdkPackage": "mapzeta",
+  "corePackage": "@cesium/core",
+  "coreDirectory": "packages/cesiumCore",
+  "maximumTarballBytes": 268435456,
+  "installOffline": true,
+  "width": 192,
+  "height": 192,
+  "timeoutMs": 15000,
+  "functionalOnly": true,
+  "scope": "Independent private SDK/core install,public types,actual packaged default Worker/chunk/XYS/notice routes,native model matrix interop and normal lifecycle;not performance or public publication."
+}

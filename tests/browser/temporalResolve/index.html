@@ -1,0 +1,4 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>TAA 原数值门禁</title><link rel="icon" href="data:,"><body><canvas id="view" width="8" height="4"></canvas><script type="module">
+/** Run the actual production resolve on a transferred canvas and return bounded numeric evidence. */
+window.run=()=>new Promise((resolve,reject)=>{const worker=new Worker('/testAssets/temporalResolve/worker.js',{type:'module'}),canvas=document.getElementById('view').transferControlToOffscreen();worker.onmessage=event=>{worker.terminate();if(event.data.type==='failure')reject(new Error(event.data.message));else resolve(event.data.result);};worker.onerror=event=>{worker.terminate();reject(new Error(event.message));};worker.postMessage({canvas},[canvas]);});
+</script></body></html>

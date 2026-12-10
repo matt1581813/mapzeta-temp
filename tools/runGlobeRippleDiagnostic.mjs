@@ -1,0 +1,82 @@
+import assert from 'node:assert/strict';
+import {readFile,writeFile,mkdir} from 'node:fs/promises';
+import {createHash} from 'node:crypto';
+import {resolve} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import {chromium} from 'playwright-core';
+import {readProjectConfig,startServer,closeServer} from './projectTools.mjs';
+import {readPrimaryDisplayMode} from './performance/readPrimaryDisplayMode.mjs';
+import {NetworkProtocolObserver} from './performance/NetworkProtocolObserver.mjs';
+const exec=promisify(execFile);
+
+/** @private Await actual adopted environment/lighting and complete visible image coverage on three new submissions.
+ * @param {import('playwright-core').Page} page Owned ordinary Viewer page.
+ * @param {number} timeoutMs Finite readiness deadline in milliseconds.
+ * @param {boolean} lighting Actual expected adopted surface-lighting value.
+ * @returns {Promise<import('../src/shared/protocol/SceneProtocol.js').SceneSnapshot>} Current Scene state with three distinct ready submissions.
+ * @throws {Error} Native error or nonconvergence;the last state remains attached to the failure.
+ */
+async function _ready(page,timeoutMs,lighting,loading,layerCount){
+ const until=Date.now()+timeoutMs;let previous=-1,stable=0,state;
+ while(Date.now()<until){state=await page.evaluate(()=>viewer.inspect());if(loading!==undefined)loading.push({hostAt:Date.now(),frameSerial:state.frameSerial,workerTimestamp:state.timestamp,imagery:state.imagery,globe:state.globe,environmentStatus:state.environment?.status,hdrStatus:state.hdr?.status});assert.deepEqual(await page.evaluate(()=>errors),[]);if(state.frameSerial!==previous){const ready=state.globe?.tilesLoaded&&state.globe.activeLighting===lighting&&state.imagery?.tilesLoaded&&state.imagery.visibleLayers===layerCount&&state.imagery.pendingImages===0&&state.environment?.activeRevision===state.environment?.revision&&['ready','disabled'].includes(state.environment?.status)&&state.hdr?.activeRevision===state.hdr?.revision&&state.hdr?.status==='ready'&&['ready','disabled'].includes(state.antiAliasing.status);stable=ready?stable+1:0;previous=state.frameSerial;if(stable===3)return state;}await delay(50);}
+ throw Object.assign(new Error('Ripple diagnostic scene did not adopt the requested real state'),{state});
+}
+
+/** Capture one frozen-camera ordinary rendering chain with atmosphere/lighting off and restored.
+ * Modification: Codex,2026-10-31 — bind complete source/build bytes and verify each requested quality without replacing its native budget.
+ * Modification: Codex,2026-10-31 — optionally verify a complete product baseline and passively retain actual Worker Network protocol/connection facts;normal rendering and requests stay native.
+ * @param {string} configPath Fixed20layer scene and bounded five-state diagnostic;no product configuration is changed on disk.
+ * @returns {Promise<void>} Actual canvas PNGs,state/source identities and native Worker retirement in a new retained directory.
+ * @throws {Error} Busy entryGPU,source mismatch,actual loading/native failure or timeout;available evidence is retained.
+ */
+export async function main(configPath){
+ const c=JSON.parse(await readFile(configPath,'utf8')),project=await readProjectConfig('tools/projectConfig.json'),display=await readPrimaryDisplayMode(),out=resolve(c.outputDirectory,new Date().toISOString().replaceAll(':','-').replaceAll('.','-'));await mkdir(out,{recursive:true});
+ const report={status:'running',scope:'Real ordinary canvas functional diagnostic,not a performance run',configPath,display,states:[],errors:[],network:[],loading:[],cancellationTrace:[]};const networkEntries=new Map();let browser,host,page,watchdog,protocol,runBudget;
+ try{
+  if(c.variantManifest!==undefined){const bytes=await readFile(c.variantManifest),variant=JSON.parse(bytes.toString('utf8'));for(const file of [...variant.sources,...variant.outputs])assert.equal(createHash('sha256').update(await readFile(file.path)).digest('hex'),file.sha256,file.path);report.variant={manifest:c.variantManifest,sha256:createHash('sha256').update(bytes).digest('hex'),factor:variant.factor};await writeFile(resolve(out,'variantManifest.json'),bytes);}
+  if(c.baseline!==undefined){const bytes=await readFile(c.baseline),baseline=JSON.parse(bytes.toString('utf8'));let productFiles=0;for(const item of baseline.files)if(item.path.startsWith('src/')||item.path.startsWith('packages/cesiumCore/')){assert.equal(createHash('sha256').update(await readFile(item.path)).digest('hex'),item.sha256,item.path);productFiles++;}report.sourceBaseline={path:c.baseline,sha256:createHash('sha256').update(bytes).digest('hex'),productFiles};await writeFile(resolve(out,'sourceBaseline.json'),bytes);}
+  const metadataBytes=await readFile(project.build.metadataPath),metadata=JSON.parse(metadataBytes.toString('utf8')),sources=[];await mkdir(resolve(out,'sourceStore'));for(const item of [...metadata.sources,...metadata.outputs]){const bytes=await readFile(item.path);assert.equal(createHash('sha256').update(bytes).digest('hex'),item.sha256,item.path);const snapshot=resolve(out,'sourceStore',item.sha256);await writeFile(snapshot,bytes);sources.push({...item,snapshot});}for(const path of [configPath,'tools/runGlobeRippleDiagnostic.mjs','tools/performance/NetworkProtocolObserver.mjs','tools/performance/DevtoolsConnection.mjs','tests/browser/performance/index.html','tools/projectConfig.json','package-lock.json']){const bytes=await readFile(path),sha256=createHash('sha256').update(bytes).digest('hex'),snapshot=resolve(out,'sourceStore',sha256);await writeFile(snapshot,bytes);sources.push({path,sha256,snapshot});}await writeFile(resolve(out,'sourceSnapshot.json'),JSON.stringify({files:sources},null,2)+'\n');await writeFile(resolve(out,'buildMetadata.json'),metadataBytes);await writeFile(resolve(out,'config.json'),JSON.stringify(c,null,2)+'\n');
+  const gpu=await exec('C:/Windows/System32/nvidia-smi.exe',['--query-gpu=utilization.gpu','--format=csv,noheader,nounits'],{windowsHide:true});report.entryGpuPercent=Number(gpu.stdout.trim());assert.ok(report.entryGpuPercent<60,'Whole-card GPU busy before visual diagnostic');
+  // Optional external run-budget ingress; consume once before launching, and preserve every failed launch.
+  if(c.budgetPath!==undefined){runBudget=JSON.parse(await readFile(c.budgetPath,'utf8'));assert.equal(runBudget.runRecords?.visual,undefined,'Visual budget already spent');runBudget.runsUsed++;runBudget.runRecords??={};runBudget.runRecords.visual={status:'running',startedAt:new Date().toISOString(),pid:process.pid,outputDirectory:out};await writeFile(c.budgetPath,JSON.stringify(runBudget,null,2)+'\n');}
+  host=await startServer('127.0.0.1',0);browser=await chromium.launch({executablePath:project.tests.browserExecutable,headless:false,args:['--enable-unsafe-webgpu','--enable-automation',...(c.observeProtocol?['--remote-debugging-port=0','--remote-debugging-address=127.0.0.1']:[])]});watchdog=setTimeout(()=>{report.watchdogExpired=true;void browser.close();},c.maximumMs);
+  page=await browser.newPage({viewport:null});page.on('pageerror',error=>report.errors.push(error.message));page.on('console',message=>{if(message.type()==='error')report.errors.push(message.text());if(message.text().startsWith('TILE_CANCEL_TRACE '))report.cancellationTrace.push(message.text().slice(18));});
+  // Optional host-only HTTP timing; no GPU factory, Worker rAF or product task is wrapped.
+  if(c.observeLoading){page.on('request',request=>{if(request.url().startsWith(c.imageryUrl.split('{')[0])){const url=new URL(request.url()),parts=url.pathname.split('/').slice(-3),row={url:request.url(),layer:Number(url.searchParams.get('mapzetaLayer')),level:Number(parts[0]),hostStartedAt:Date.now()};networkEntries.set(request,row);report.network.push(row);}});page.on('response',response=>{const row=networkEntries.get(response.request());if(row!==undefined)row.status=response.status();});page.on('requestfinished',request=>{const row=networkEntries.get(request);if(row!==undefined){row.hostFinishedAt=Date.now();row.timing=request.timing();networkEntries.delete(request);}});page.on('requestfailed',request=>{const row=networkEntries.get(request);if(row!==undefined){row.hostFinishedAt=Date.now();row.failure=request.failure()?.errorText;row.timing=request.timing();networkEntries.delete(request);}});}
+  report.hostStartedAt=Date.now();
+  const session=await browser.newBrowserCDPSession(),target=(await(await page.context().newCDPSession(page)).send('Target.getTargetInfo')).targetInfo,window=await session.send('Browser.getWindowForTarget',{targetId:target.targetId});await session.send('Browser.setWindowBounds',{windowId:window.windowId,bounds:{windowState:'fullscreen'}});
+  if(c.observeProtocol)protocol=await NetworkProtocolObserver.start(session,target.targetId,c.imageryUrl.split('{')[0]);
+  await page.goto(host.url+'/tests/browser/performance/index.html');await page.waitForFunction(()=>window.initialize!==undefined);report.initial=await page.evaluate(c=>window.initialize(c),{...c,width:display.physicalWidth,height:display.physicalHeight,observer:'ordinary'});assert.equal(report.initial.presentation.width,display.physicalWidth);assert.equal(report.initial.presentation.height,display.physicalHeight);report.workerUrls=page.workers().map(worker=>worker.url());assert.ok(report.workerUrls.every(url=>url.includes(c.workerBaseUrl??'/dist/workers/')));
+  // This is a fixed-view visual fixture:user input must not change the independent variable between captures.
+  report.lockedCamera=await page.evaluate(async c=>{await viewer.cameraController.configure({enableInputs:false});return viewer.camera.setView({destination:m.Cartesian3.fromDegrees(c.longitude,c.latitude,c.altitude),orientation:{heading:0,pitch:-Math.PI/2,roll:0}});},c);
+  let quality=c.quality??'standard';const environment={atmosphere:{enabled:true,quality},sky:true,naturalLighting:{exposureEV100:14},sun:{},sunBloom:true};
+  if(quality!=='standard')await page.evaluate(options=>viewer.scene.configureEnvironment(options),environment);
+  for(const state of c.states){
+   // Host-only diagnostic transitions:the ordinary Scene still owns every actual pass and adopted configuration.
+   if(state.antiAliasing!==undefined)await page.evaluate(mode=>viewer.scene.updateAntiAliasingConfiguration({mode}),state.antiAliasing);
+   // configureEnvironment is replacement,not patch:retain Sun,exposure and all
+   // other admitted settings while changing only this state's named factors.
+   if(state.sunBloom!==undefined)environment.sunBloom=state.sunBloom;
+   if(state.sky!==undefined)environment.sky=state.sky;
+   if(state.parameters!==undefined)environment.atmosphere.parameters=state.parameters;
+   if(state.quality!==undefined){quality=state.quality;environment.atmosphere.quality=quality;}
+   if(state.atmosphere!==undefined)environment.atmosphere.enabled=state.atmosphere;
+   if(state.sunBloom!==undefined||state.sky!==undefined||state.parameters!==undefined||state.quality!==undefined||state.atmosphere!==undefined)await page.evaluate(options=>viewer.scene.configureEnvironment(options),environment);
+   if(state.lighting!==undefined)await page.evaluate(enabled=>viewer.scene.globe.configure({enableLighting:enabled}),state.lighting);
+   const loading=c.observeLoading?[]:undefined;if(loading!==undefined)report.loading.push({state:state.name,samples:loading});const actual=await _ready(page,c.readyTimeoutMs,state.expectedLighting,loading,c.layerCount??20);assert.equal(actual.environment.requested.atmosphere.quality,quality);assert.deepEqual(actual.camera.position,report.lockedCamera.position,'Diagnostic camera must remain frozen');assert.deepEqual(actual.camera.direction,report.lockedCamera.direction);await page.evaluate(({name,mode,quality,prefix})=>{window.describeTest({...window.testConfiguration,antiAliasing:mode,quality});window.setTestPhase(prefix+' · '+name);},{name:state.name,mode:actual.antiAliasing.requested.mode,quality,prefix:c.phasePrefix??'光圈定位'});await delay(c.settleMs);if(c.inspectNativeAtmosphere&&state.name==='nativeColumn'){const worker=page.workers().find(item=>item.url().endsWith('/sceneWorker.js'));const native=await worker.evaluate(async url=>(await import(url)).readHaloView(),worker.url());await writeFile(resolve(out,'nativeColumn.json'),JSON.stringify(native)+'\n');}
+   // Optional fixed-view stationary sample: Worker frame serial/timestamp deltas and whole-card GPU%; host polling only.
+   if(state.measureMs!==undefined){const first=await page.evaluate(()=>viewer.inspect()),gpuSamples=[],until=Date.now()+state.measureMs;while(Date.now()<until){const g=await exec('C:/Windows/System32/nvidia-smi.exe',['--query-gpu=utilization.gpu,memory.used','--format=csv,noheader,nounits'],{windowsHide:true});const [u,mem]=g.stdout.trim().split(',').map(Number);gpuSamples.push({hostAt:Date.now(),gpu:u,memoryMiB:mem});await delay(500);}const last=await page.evaluate(()=>viewer.inspect());state.measured={frames:last.frameSerial-first.frameSerial,workerMs:last.timestamp-first.timestamp,fps:(last.frameSerial-first.frameSerial)*1000/(last.timestamp-first.timestamp),gpuSamples};console.log('Measured '+state.name+' fps='+state.measured.fps.toFixed(2));}
+   // Codex,2026-11-07: screenshots sample real displayed frames, not necessarily consecutive 240-Hz frames.
+   // Serial brackets make that limitation explicit; their RPCs are outside the timing window above.
+   const burst=[],burstSamples=[];for(let index=0;index<(state.burstFrames??0);index++){const name=state.name+'_f'+String(index).padStart(2,'0')+'.png',before=await page.evaluate(()=>viewer.inspect());await page.locator('canvas').screenshot({path:resolve(out,name)});const after=await page.evaluate(()=>viewer.inspect());burst.push(name);burstSamples.push({png:name,hostAt:Date.now(),beforeSerial:before.frameSerial,afterSerial:after.frameSerial});}
+   const png=state.name+'.png';await page.locator('canvas').screenshot({path:resolve(out,png)});report.states.push({name:state.name,png,burst,burstSamples,measured:state.measured,state:actual});await writeFile(resolve(out,'progress.json'),JSON.stringify(report,null,2)+'\n');if(c.minimumRenderedLevel!==undefined)assert.ok(actual.globe.maximumRenderedLevel>=c.minimumRenderedLevel,'Actual drawn terrain must reach the required near-ground LOD');console.log('Captured '+state.name);
+  }
+  if(c.observeLoading)report.layerStates=await page.evaluate(()=>layers.map(layer=>layer.getSnapshot()));
+  if(protocol!==undefined){report.protocolCapture=await protocol.finish();assert.equal(report.protocolCapture.overflow,false);assert.deepEqual(report.protocolCapture.errors,[]);const resource=report.protocolCapture.targets.find(target=>target.type==='worker'&&target.url.endsWith('/resourceWorker.js'));assert.ok(resource,'Actual Resource Worker Network target must be observed');assert.ok(report.protocolCapture.records.some(row=>row.sessionId===resource.sessionId&&typeof row.protocol==='string'&&typeof row.connectionId==='number'),'Protocol must come from actual Resource Worker responses');}
+  const closed=Promise.all(page.workers().map(worker=>new Promise(done=>worker.once('close',done))));await page.evaluate(()=>viewer.destroy());await closed;report.final={actualWorkersClosed:true,ownerCounters:'not instrumented'};assert.deepEqual(report.errors,[]);assert.deepEqual(await page.evaluate(()=>errors),[]);assert.notEqual(report.watchdogExpired,true);report.status='completed';
+ }catch(error){report.status='failed';report.failure=error.stack??String(error);report.lastState=error.state;process.exitCode=1;}
+ finally{if(watchdog!==undefined)clearTimeout(watchdog);if(protocol!==undefined){try{report.protocolCapture??=await protocol.finish();}catch(error){report.protocolCaptureError=String(error);}protocol.close();}if(browser!==undefined)await browser.close();if(host!==undefined)await closeServer(host.server);await writeFile(resolve(out,'results.json'),JSON.stringify(report,null,2)+'\n');if(runBudget!==undefined){runBudget.runRecords.visual.status=report.status;await writeFile(c.budgetPath,JSON.stringify(runBudget,null,2)+'\n');}console.log('Globe ripple diagnostic: '+resolve(out,'results.json'));}
+}
+try{await main(process.argv[2]??'tools/globeRippleDiagnosticConfig.json');}catch(error){console.error(error);process.exitCode=1;}

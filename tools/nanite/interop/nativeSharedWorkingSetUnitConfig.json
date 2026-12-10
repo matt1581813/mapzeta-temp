@@ -1,0 +1,17 @@
+{
+  "entries": [
+    "tests/render/NativeResidencyState.test.ts",
+    "tests/render/NativeGeometryPool.test.ts",
+    "tests/render/NativeGeometryBank.test.ts",
+    "tests/render/NativeRootPrimitive.test.ts",
+    "tests/render/NativeLodState.test.ts",
+    "tests/render/NativeCutTransaction.test.ts",
+    "tests/render/gpu/WebGPUBackend.test.ts",
+    "tests/render/gpu/GpuBufferManager.test.ts",
+    "tests/render/gpu/GpuBufferPool.test.ts",
+    "tests/render/gpu/BufferRangeAllocator.test.ts",
+    "tests/render/gpu/GpuResourceRegistry.test.ts",
+    "tests/render/FrameTransaction.test.ts"
+  ],
+  "outputDirectory": ".tmp/.build/naniteSharedWorkingSet/cpu"
+}

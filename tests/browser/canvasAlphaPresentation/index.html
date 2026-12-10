@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><title>MapZeta · 画布 alpha 生命周期验证</title><link rel="icon" href="data:,"><style>
+html,body{margin:0;overflow:hidden;background:rgb(255,0,255)}
+#stage{width:100vw;height:100vh}
+#status{position:fixed;top:8px;left:8px;z-index:1;padding:8px;background:#111;color:#fff;white-space:pre;font:14px monospace;pointer-events:none}
+</style><div id="stage"></div><div id="status">离线画布 alpha 生命周期验证</div>
+<script type="module">
+window.m=await import('/dist/mapzeta.js');
+window.errors=[];
+/** Initialize an ordinary empty Viewer with alpha=1 so the failure test is independent of HDR/output-shader changes. */
+window.initialize=async function(configuration){
+  document.getElementById('status').textContent='MapZeta · '+configuration.mode+'\n离线 · 真实 Scene/Resource Worker · '+configuration.width+'×'+configuration.height;
+  window.viewer=await m.Viewer.create('stage',{width:configuration.width/devicePixelRatio,height:configuration.height/devicePixelRatio,pixelRatio:devicePixelRatio,workerBaseUrl:'/dist/'+configuration.mode+'/',clearColor:[.2,.4,.6,1],globe:false,rendering:{targetFrameRate:240}});
+  viewer.addEventListener('error',event=>errors.push(event.message));
+  return await viewer.inspect();
+};
+/** Keep the phase label outside the central pixel oracle. */
+window.setPhase=function(phase){document.getElementById('status').textContent+='\n'+phase;};
+</script></html>

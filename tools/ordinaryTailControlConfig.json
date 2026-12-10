@@ -1,0 +1,22 @@
+{
+  "outputDirectory": "artifacts/migration/performance/ordinaryTailControl",
+  "targetFrameRate": 240,
+  "pipeline": "cesium",
+  "antiAliasing": "off",
+  "longitude": 105,
+  "latitude": 25,
+  "altitude": 10000000,
+  "imageryUrl": "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  "maximumLevel": 2,
+  "initialTimeoutMs": 60000,
+  "stationaryMs": 60000,
+  "movingMs": 60000,
+  "recoveryTimeoutMs": 60000,
+  "entryGpuLimit": 60,
+  "readinessSamples": 3,
+  "nativeFrameEvents": true,
+  "profiles": [
+    {"name": "ordinaryNativeFrames", "probed": false, "trace": true}
+  ],
+  "scope": "One finite unmodified-dist-Worker control,no prototype wrappers or fixed numeric frame arrays.Native FireAnimationFrame gaps are not queue.submit or physical scanout intervals.Public ready gate plus2s settle;no private resource readiness polling."
+}

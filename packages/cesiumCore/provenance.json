@@ -1,0 +1,1427 @@
+{
+  "upstream": {
+    "name": "@cesium/core",
+    "version": "0.1.0",
+    "integrity": "sha512-SD5H3dnWMIiJs04YQnV71ziFzAKcigPEwUFUv9mCX7Y0X7wZXgxGvNz4NCqmoVqHqfSQgdTDzP52fRHl7Jthpg=="
+  },
+  "localVersion": "0.1.0-mapzeta.3",
+  "sourceOrigins": [
+    "artifacts/migration/earthOrientation/reference/manifest.json",
+    "artifacts/migration/atmosphereComposite/reference/manifest.json",
+    "artifacts/migration/temporalJitter/reference/manifest.json"
+  ],
+  "changes": "Original official upstream/Source and upstream/index.js bytes remain unchanged. Astronomy imports use those same package constructors. Initial extraction file hashes remain below; maintained changes are listed separately. No Scene/IO/GPU implementation is imported.",
+  "files": [
+    {
+      "kind": "official-npm-package",
+      "source": "LICENSE.md",
+      "destination": "LICENSE.md",
+      "sha256": "0600f0d85e600431f65b25a4b1b4fc108ad8219b4ee537f36fdca1652d796f7e"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "README.md",
+      "destination": "upstream/README.md",
+      "sha256": "26b70e85f0af907a76139119df16e6a21cdd2a75f15f55298756f1dcbfbde44b"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/ArcType.js",
+      "destination": "upstream/Source/ArcType.js",
+      "sha256": "c336663271a9ebe08de6b2591b9e699efa1be954d29d6ab119a0f77e2e7b6893"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/AssociativeArray.js",
+      "destination": "upstream/Source/AssociativeArray.js",
+      "sha256": "7b0b63a1a149de47c8db9babe2167eeb164b9b117a49680de1900922db35b503"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/AttributeCompression.js",
+      "destination": "upstream/Source/AttributeCompression.js",
+      "sha256": "2383f5d5d060498149c30e8f5f5b57c63c17d75bf212e477c3590bea475701dd"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/AttributeType.js",
+      "destination": "upstream/Source/AttributeType.js",
+      "sha256": "c00fdb2d2da63ce26b7a83c31ac677be1f2eeb2802cc831b67cbfb05110a5085"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/AxisAlignedBoundingBox.js",
+      "destination": "upstream/Source/AxisAlignedBoundingBox.js",
+      "sha256": "277f21c1ba2679e9abe9a89f46818bb5761dc367bf60c2721ff6bd506dc723f9"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/BoundingRectangle.js",
+      "destination": "upstream/Source/BoundingRectangle.js",
+      "sha256": "3d9251f5356f6265d9bcbd57393b370d5d44e5722920fa578b7dfd70504a2bda"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/BoundingSphere.js",
+      "destination": "upstream/Source/BoundingSphere.js",
+      "sha256": "bd9725698d5066f5d5dfdf5b6d93e58c14f368692e1456e904cef51f08df2450"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/BoxGeometry.js",
+      "destination": "upstream/Source/BoxGeometry.js",
+      "sha256": "93edc7a8810c926953ce285b23c3ff4598e3a996cd2711a572aa538248936f60"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/BoxOutlineGeometry.js",
+      "destination": "upstream/Source/BoxOutlineGeometry.js",
+      "sha256": "7f1c23d6ed78f3c49f5ad9e6e0b7f51ddbcf6a14652cc079e0bc97cbca349c83"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Cartesian2.js",
+      "destination": "upstream/Source/Cartesian2.js",
+      "sha256": "02001896df3035e508500c31bf6e3ce0a700568af77bac750f14a0956ebae7f8"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Cartesian3.js",
+      "destination": "upstream/Source/Cartesian3.js",
+      "sha256": "319de50d5254e1f120d361b74116e1c3065d7582e579e8deb27b6f1a4b384108"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Cartesian4.js",
+      "destination": "upstream/Source/Cartesian4.js",
+      "sha256": "8b93c84ac54e30521192af6dbd45fe0fbd70bc824927ceadd7362d27695bf25c"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Cartographic.js",
+      "destination": "upstream/Source/Cartographic.js",
+      "sha256": "828e83dbc985c23b8276102ba1e271023aaa35b6f09670833e225a88624bba73"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/CatmullRomSpline.js",
+      "destination": "upstream/Source/CatmullRomSpline.js",
+      "sha256": "fd4cf176ff200be4f669df3fd6518c6d85d8fedbd95fbb6f25084305459c8aeb"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Check.d.ts",
+      "destination": "upstream/Source/Check.d.ts",
+      "sha256": "b526dffda69483f07ac22089f54527726aca0d8db72d6a22a89d657a8025eca8"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Check.js",
+      "destination": "upstream/Source/Check.js",
+      "sha256": "6ea1698c61ce362a8f29498c50cebc0a21dadb0e96ec9aacb29f489367b45f4b"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/CircleGeometry.js",
+      "destination": "upstream/Source/CircleGeometry.js",
+      "sha256": "a26d17d00413f65a7bc760aa959c13494c4f29f8d653ffe1e321ebb6fdfb8d18"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/CircleOutlineGeometry.js",
+      "destination": "upstream/Source/CircleOutlineGeometry.js",
+      "sha256": "d2922f6e9d62a2ddcccca13cc33095be4ccbfd793b06d208e19e1e641cb48e6c"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Clock.js",
+      "destination": "upstream/Source/Clock.js",
+      "sha256": "c153394f537ba4f67c931f6516070f13e9323e42ac981846f315ae155d4cf4b3"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/ClockRange.js",
+      "destination": "upstream/Source/ClockRange.js",
+      "sha256": "713497a0df29cd5d03132507eb5c73e484881ee58eaccf3656e8c64ecea8c875"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/ClockStep.js",
+      "destination": "upstream/Source/ClockStep.js",
+      "sha256": "d509f10b15d6d890245a576ee412e93f107b72bd6655e1f7b8126e358c07ad71"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Color.js",
+      "destination": "upstream/Source/Color.js",
+      "sha256": "0c6cab1b8ef3eac5d177112c19db3a3c5a0a8ab8c6fc48ab99dfa2c8be7c3973"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/ColorGeometryInstanceAttribute.js",
+      "destination": "upstream/Source/ColorGeometryInstanceAttribute.js",
+      "sha256": "979decdb2320fc4b15b13dc7f7f0a4a58a34b731d9a1b773481c74192c2157a4"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/ComponentDatatype.js",
+      "destination": "upstream/Source/ComponentDatatype.js",
+      "sha256": "ad1c577cd1756fc9da862264d69858c3221c18b8b51bf388a1da8af28331137d"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/ConstantSpline.js",
+      "destination": "upstream/Source/ConstantSpline.js",
+      "sha256": "2525a16fd1c53b688085eeed35afe5caa1c0a2a620007e9fa80fc5a89b516240"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/CoplanarPolygonGeometry.js",
+      "destination": "upstream/Source/CoplanarPolygonGeometry.js",
+      "sha256": "8cde62f47d63f1b8ab0c6182bf7df9db9caa76b267d2c044f8f93ee8461f14c2"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/CoplanarPolygonGeometryLibrary.js",
+      "destination": "upstream/Source/CoplanarPolygonGeometryLibrary.js",
+      "sha256": "2890dcdfbd8c38d8e7add0a59747c3c59360041ec69ac140a7aa08d0f9631189"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/CoplanarPolygonOutlineGeometry.js",
+      "destination": "upstream/Source/CoplanarPolygonOutlineGeometry.js",
+      "sha256": "502ace3c2eecd9b07d9c80637cace7fe8271e7d9c03f011c9c08f3cfe6a7773a"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/CornerType.js",
+      "destination": "upstream/Source/CornerType.js",
+      "sha256": "1c6acaf99df3a42eeacd3e594bc7ad7dcf8fa35383db52c785176482a95f4f4d"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/CorridorGeometry.js",
+      "destination": "upstream/Source/CorridorGeometry.js",
+      "sha256": "004e3e76c4cfa3077973addc46bd06ba80dc3dad763c38adf199e9a017e9339a"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/CorridorGeometryLibrary.js",
+      "destination": "upstream/Source/CorridorGeometryLibrary.js",
+      "sha256": "d4e040e851045cff862e8f69a74b0907878e41cf70cc6be5aed9c931e8ec25d8"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/CorridorOutlineGeometry.js",
+      "destination": "upstream/Source/CorridorOutlineGeometry.js",
+      "sha256": "e4c5bc9ef7e6fcec42cfd182c65a7f41c0396340f1d7e7426013bd7b6e9fafd7"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/CubicRealPolynomial.js",
+      "destination": "upstream/Source/CubicRealPolynomial.js",
+      "sha256": "951c10932f9d6c2739fdfa1ee8bf41ecf312d04ed9cb8e9651be0ac55766594f"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/CullingVolume.js",
+      "destination": "upstream/Source/CullingVolume.js",
+      "sha256": "477662f31fe16695668bb134a3cf85559d895989cda65880c08691d2e9d8ee92"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/CylinderGeometry.js",
+      "destination": "upstream/Source/CylinderGeometry.js",
+      "sha256": "66c6ea72392e2f0c7fdc50b709b3ecac4d36a7a4b950896a6efce9b282049ca5"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/CylinderGeometryLibrary.js",
+      "destination": "upstream/Source/CylinderGeometryLibrary.js",
+      "sha256": "e6d61834ef630ec254bd5f6c1854c38ac83e2d8d3adacbe8816b96760876a91b"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/CylinderOutlineGeometry.js",
+      "destination": "upstream/Source/CylinderOutlineGeometry.js",
+      "sha256": "dd5f452e97c5540af525464883a3c9ea665b8b15f7ab51bc11113aaf3b3a39a6"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/DeveloperError.js",
+      "destination": "upstream/Source/DeveloperError.js",
+      "sha256": "00f732119c76a82375180e14124ddb7ca1901a505cca0f0c96dddafbb0db014b"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/DistanceDisplayCondition.js",
+      "destination": "upstream/Source/DistanceDisplayCondition.js",
+      "sha256": "2f18ab3438869aa88fdfbc8b4ccf6d25d2db80dba63e883fc3ac0a199a6ce069"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/DistanceDisplayConditionGeometryInstanceAttribute.js",
+      "destination": "upstream/Source/DistanceDisplayConditionGeometryInstanceAttribute.js",
+      "sha256": "0839118eb6722269442f55374f83206d203669fcc3086b4951cb18137e575f39"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/EllipseGeometry.js",
+      "destination": "upstream/Source/EllipseGeometry.js",
+      "sha256": "31ebc38e6d90c27db42f2bf732dd7ffba639a121f134f15fdf9d97ad02366a0d"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/EllipseGeometryLibrary.js",
+      "destination": "upstream/Source/EllipseGeometryLibrary.js",
+      "sha256": "278874e148d87f0208ac860fb156f73bfff3abbc879564869dbe3a1f51bf2fd3"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/EllipseOutlineGeometry.js",
+      "destination": "upstream/Source/EllipseOutlineGeometry.js",
+      "sha256": "c26acda8ada33cdfdca037b24ce94291e67f0c31fa7395890f4b9ec52c73f356"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Ellipsoid.js",
+      "destination": "upstream/Source/Ellipsoid.js",
+      "sha256": "4c138db07d19a36d2922d7e35e2a0d252c7c0b084df1fce1026497633eec5a80"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/EllipsoidGeodesic.js",
+      "destination": "upstream/Source/EllipsoidGeodesic.js",
+      "sha256": "c79d72f2367081e99b3c27e2ffcd0ef422fc6152d9f81db710309b3374e499a7"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/EllipsoidGeometry.js",
+      "destination": "upstream/Source/EllipsoidGeometry.js",
+      "sha256": "4280152968e391d58209fcf90ea968297b239e8a92c36af72cc2b5c70247361b"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/EllipsoidOutlineGeometry.js",
+      "destination": "upstream/Source/EllipsoidOutlineGeometry.js",
+      "sha256": "8fbe4b49f2b1061edecda9f4cdb3fa7b7b5e78f40fd7cc1580a959e2ff2842f2"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/EllipsoidRhumbLine.js",
+      "destination": "upstream/Source/EllipsoidRhumbLine.js",
+      "sha256": "6dc7515c16759f67e76091092b9e1eff1678cc337036db4e78ffcd04783fd5ac"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/EllipsoidTangentPlane.js",
+      "destination": "upstream/Source/EllipsoidTangentPlane.js",
+      "sha256": "87be03a6ff1894894b016c1dd32de19ba0ea805271a7c6fc81a60e7cd7269cab"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/EllipsoidalOccluder.js",
+      "destination": "upstream/Source/EllipsoidalOccluder.js",
+      "sha256": "53cc8311be49f93b5a3b3e46d06c203c528fc1e46577e839d94b1f012cc1f146"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/EncodedCartesian3.js",
+      "destination": "upstream/Source/EncodedCartesian3.js",
+      "sha256": "0abe14f25affc79cecdbc98a833b680e79ddd4f7ac88dc96756631a20c4b1ce0"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Event.js",
+      "destination": "upstream/Source/Event.js",
+      "sha256": "5dcf679cbbc0d099ce6ccd241574da11d29a0a2f610f824046a55ea7d22ab13d"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/EventHelper.js",
+      "destination": "upstream/Source/EventHelper.js",
+      "sha256": "81f5315ed8f21950e04e56c87ce05bec16a033e7320947b0829eb360d5582069"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/ExtrapolationType.js",
+      "destination": "upstream/Source/ExtrapolationType.js",
+      "sha256": "42787c02f1fc3f320bdfd771ec11f2a12ef131fdd5638883a0431bfebec0870d"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/FixedFrameTransforms.js",
+      "destination": "upstream/Source/FixedFrameTransforms.js",
+      "sha256": "ff7489c317a55aa25bb79b6f4ff1857bb3ca73ee9519cec1ce6802ddb249742d"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Frozen.js",
+      "destination": "upstream/Source/Frozen.js",
+      "sha256": "4d62cd69efb24c77cfe3993b28f751d659df2650c2f090ec777331d825750f18"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/GeographicProjection.js",
+      "destination": "upstream/Source/GeographicProjection.js",
+      "sha256": "817a2157f66403bdbcb297a71517c524e38ac39bfb28a5c5fe4a009cc01be7c2"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Geometry.js",
+      "destination": "upstream/Source/Geometry.js",
+      "sha256": "106196fe58eeb17cda2a44604f25c58303dd4ed989d4ffa8e0975f2f877d6d6c"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/GeometryAttribute.js",
+      "destination": "upstream/Source/GeometryAttribute.js",
+      "sha256": "2a9e7466f4f2041abbaad8a37b28723695868c18ec116bd02bd01e8ae56c2416"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/GeometryAttributes.js",
+      "destination": "upstream/Source/GeometryAttributes.js",
+      "sha256": "ef61c5da92179c83582be83acf68a82085accf657d3a968a8f98d69c89dedd0a"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/GeometryFactory.js",
+      "destination": "upstream/Source/GeometryFactory.js",
+      "sha256": "0922b4ea8ae2f9ba4f9f6dfe2c8a91e7307325fbde59ad3dfb60587cc6718caa"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/GeometryInstance.js",
+      "destination": "upstream/Source/GeometryInstance.js",
+      "sha256": "2efd97114f6764230f916c46c84f5b018769f197f2efc53c00a41ecc92a64140"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/GeometryInstanceAttribute.js",
+      "destination": "upstream/Source/GeometryInstanceAttribute.js",
+      "sha256": "28d613b459aa2ec27dcc001e4e145d04ad94bdbe3e688c79dc359e1e59d3b598"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/GeometryOffsetAttribute.js",
+      "destination": "upstream/Source/GeometryOffsetAttribute.js",
+      "sha256": "1c49150fc139d487fe5198e0fc24eb77b5e85b61d6b1627d4dcf2c70f5f1ada4"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/GeometryPipeline.js",
+      "destination": "upstream/Source/GeometryPipeline.js",
+      "sha256": "3a7e13700011c3b0205a36a0728dda09ea0ba967fce2653b09e2cfd79059ad52"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/GeometryType.js",
+      "destination": "upstream/Source/GeometryType.js",
+      "sha256": "5d75ffec78c9f2d7fdfbd52c2a55f9a28b85cd6377f3c144b47ce8f13f288c0f"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/GregorianDate.js",
+      "destination": "upstream/Source/GregorianDate.js",
+      "sha256": "bd0ff5363f639bb59c24e80142b331c32133df4aa9d6730630ac0d8d55931c3e"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/HeadingPitchRange.js",
+      "destination": "upstream/Source/HeadingPitchRange.js",
+      "sha256": "8899f25d821c8f44e0b8bd7724a548bbe5ed51fa231dbee372dd60204f6616a7"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/HeadingPitchRoll.js",
+      "destination": "upstream/Source/HeadingPitchRoll.js",
+      "sha256": "79a2bbcf2d77931d321ac8618d25a708b6325d3904d7f9f5161489b989e8b739"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/HermitePolynomialApproximation.js",
+      "destination": "upstream/Source/HermitePolynomialApproximation.js",
+      "sha256": "b83c9fb11ebbc9ed5b2b0a5bf5258f440ad73c53cd553751c2746bbfe03da354"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/HermiteSpline.js",
+      "destination": "upstream/Source/HermiteSpline.js",
+      "sha256": "57f8b6b003444544f59954353762b7ee05bce6fc273d1dfdc54f0239cd9b56d5"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/HilbertOrder.js",
+      "destination": "upstream/Source/HilbertOrder.js",
+      "sha256": "e9c6b6a17f0ff0716236372bd52ed0bcfbc6441849c41f3649e7092184e52b9e"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/IndexDatatype.js",
+      "destination": "upstream/Source/IndexDatatype.js",
+      "sha256": "f11b242d658e4ac80759ddb6535ae71ab3f68897485f906c181572a8b7196b43"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/InterpolationType.js",
+      "destination": "upstream/Source/InterpolationType.js",
+      "sha256": "b147fd15c96e2e985751c25a2794ac5f5990a60917a107b87d6b04e1a6683569"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Intersect.js",
+      "destination": "upstream/Source/Intersect.js",
+      "sha256": "a4d9cd70e7809065fb7e676d7c5c6f417d0e9d4a2e5f318aa65fd6f5c56871a8"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/IntersectionTests.js",
+      "destination": "upstream/Source/IntersectionTests.js",
+      "sha256": "aafe02432d786b58506b14eb692e183f27595316942e0354fd9472236b9a06b0"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Intersections2D.js",
+      "destination": "upstream/Source/Intersections2D.js",
+      "sha256": "f17f0dc7153a632a60a151999431d909742ee38cfe7112ff888e9d3286653cb3"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Interval.js",
+      "destination": "upstream/Source/Interval.js",
+      "sha256": "1e8151e26534a0e398e8b68be78b861433ff396678b1f3540b85718ec95f21ad"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Iso8601.js",
+      "destination": "upstream/Source/Iso8601.js",
+      "sha256": "f18adf92e0de4d9e8bbbc10a228e9291058d6d8d9f3a943dd7400137a7610b4f"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/JulianDate.js",
+      "destination": "upstream/Source/JulianDate.js",
+      "sha256": "43308c45e74152f80b593859a467b36028b226749a59de0b189ac009c6263b4a"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/LagrangePolynomialApproximation.js",
+      "destination": "upstream/Source/LagrangePolynomialApproximation.js",
+      "sha256": "d7ca7534880249e578960872c93924416a4eca63739a68083ce4497945467efd"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/LeapSecond.js",
+      "destination": "upstream/Source/LeapSecond.js",
+      "sha256": "7482e5cf0f80d8d93b7497a59995fa1a10ebff65f6104d5ab6d13177e265d299"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/LinearApproximation.js",
+      "destination": "upstream/Source/LinearApproximation.js",
+      "sha256": "8665d3ecaf167c3b880a29d3747d331bb52cc9eab69126f03494115291faddae"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/LinearSpline.js",
+      "destination": "upstream/Source/LinearSpline.js",
+      "sha256": "f09ea6d5eb688a139e150198967071e3a62e1e933e6c1211d628711ffb4d068c"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/MapProjection.js",
+      "destination": "upstream/Source/MapProjection.js",
+      "sha256": "bcd4cd2bb01517e6bb467f89564b0d6e227fdba3feacf3559d3a863f42144dcd"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Math.js",
+      "destination": "upstream/Source/Math.js",
+      "sha256": "f55e66f144f8e6151e1ece7df82a62534dcdbbaf3226563c914ef52dcb40506d"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Matrix2.js",
+      "destination": "upstream/Source/Matrix2.js",
+      "sha256": "9b006ba9990508e7f962a0bff871128b8729eff2c18a0e70020827fd7f3f36e0"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Matrix3.js",
+      "destination": "upstream/Source/Matrix3.js",
+      "sha256": "03769c68d41558193b0fd8bd6d3d33e99e1e208a9b42d601a6aa9397608a5217"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Matrix4.js",
+      "destination": "upstream/Source/Matrix4.js",
+      "sha256": "c5674cee5d2be5c6a42ebb04c452c3fe955e3e617f4e7e0eb13dce08491d2b30"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/MorphWeightSpline.js",
+      "destination": "upstream/Source/MorphWeightSpline.js",
+      "sha256": "e43df63ea054a82800b403d541e569d6b269361dc18e35743f1434b15cf9ec2f"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/NearFarScalar.js",
+      "destination": "upstream/Source/NearFarScalar.js",
+      "sha256": "f485f81af57c7dcad5b9188ca15f77b7afcf23b36e7e27d748d4536387f82806"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Occluder.js",
+      "destination": "upstream/Source/Occluder.js",
+      "sha256": "443f95464ad93302ac2d3281c3240fb5286853506cf898a341ce74c22a1d4c33"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/OrientedBoundingBox.js",
+      "destination": "upstream/Source/OrientedBoundingBox.js",
+      "sha256": "8015807ac8be50dfa6ffd68e943dfc068a80a0db92fc731ae3ee4618f38e66b8"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/OrthographicFrustum.js",
+      "destination": "upstream/Source/OrthographicFrustum.js",
+      "sha256": "6aa3432dc7b5442f86fdcec64a07d01b956a4e9e5158dbc345c3eca98a791f54"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/OrthographicOffCenterFrustum.js",
+      "destination": "upstream/Source/OrthographicOffCenterFrustum.js",
+      "sha256": "5c058724e1a1b533029f89d54d2066b12fda8e652b6e18b026154c6d645c766d"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Packable.js",
+      "destination": "upstream/Source/Packable.js",
+      "sha256": "d66d56629acc59877aa5b32611210dd01a1a7da1b3a59f0f776522b824147436"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/PackableForInterpolation.js",
+      "destination": "upstream/Source/PackableForInterpolation.js",
+      "sha256": "9dfc879f414d803c200e280678114e4d7ea534cc26f6c7a4f3015aa1b77526d2"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/PerspectiveFrustum.js",
+      "destination": "upstream/Source/PerspectiveFrustum.js",
+      "sha256": "3a6e877bae9c37af805b67c628f8c2872449931f4dc800e331d9ad22aeeaf75e"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/PerspectiveOffCenterFrustum.js",
+      "destination": "upstream/Source/PerspectiveOffCenterFrustum.js",
+      "sha256": "8523ae352e1b9875d9f406aca82d0863bc85d2184e4388531319dd8b9835340b"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/PixelDatatype.js",
+      "destination": "upstream/Source/PixelDatatype.js",
+      "sha256": "848010aaad8ce670fbec678aaed5843dac5df0cce1bb8eda6ef7ef6352b6fd33"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/PixelFormat.js",
+      "destination": "upstream/Source/PixelFormat.js",
+      "sha256": "a630080170246d97b026a946f5e240bfe11dab2cc6ae5c39a96ca44f5e58fa7e"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Plane.js",
+      "destination": "upstream/Source/Plane.js",
+      "sha256": "8cd9df63499600ed5f3f510886e9dc4641b2b338705ddff1d55448fb0c21e9a2"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/PlaneGeometry.js",
+      "destination": "upstream/Source/PlaneGeometry.js",
+      "sha256": "2a82421f953d022036b9a3c752821513ff80e98836a1e61e158fbce8d98e4787"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/PlaneOutlineGeometry.js",
+      "destination": "upstream/Source/PlaneOutlineGeometry.js",
+      "sha256": "fbb0470686c0c38347bd8fef9e71750a1e8de92c96c15be9896f1c9823d799e8"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/PolygonGeometry.js",
+      "destination": "upstream/Source/PolygonGeometry.js",
+      "sha256": "ae2b2a74925738ed6ccb5755ee49606b9534a202cb8c6912cf628505f1808db5"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/PolygonGeometryLibrary.js",
+      "destination": "upstream/Source/PolygonGeometryLibrary.js",
+      "sha256": "1910ec3ddd569b076f375f5076995bcdc6d221d4fffc1a149bb54e2d8e4641ba"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/PolygonHierarchy.js",
+      "destination": "upstream/Source/PolygonHierarchy.js",
+      "sha256": "cdb3293cd36c3bdbdeff77928df7d7ecc351219789f3f93d1118e5091ce9b64e"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/PolygonOutlineGeometry.js",
+      "destination": "upstream/Source/PolygonOutlineGeometry.js",
+      "sha256": "57c1c775abf4787d30df1e8c2abf7b93a6f9b378cf062a1cad1ac5dda23d91f7"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/PolygonPipeline.js",
+      "destination": "upstream/Source/PolygonPipeline.js",
+      "sha256": "7d130056ed797b13ff64bcb6b15395752d43e294e4ecf05c163848a712d87c93"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/PolylineGeometry.js",
+      "destination": "upstream/Source/PolylineGeometry.js",
+      "sha256": "ed26d52cc54df5288549214ba2ad9c8b60c4f7082057c0682eac92ede246dbae"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/PolylinePipeline.js",
+      "destination": "upstream/Source/PolylinePipeline.js",
+      "sha256": "b9a7b37c045e12861d84732c4b71e12463786c0945fc87e12d1267a2018f1fa0"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/PolylineVolumeGeometry.js",
+      "destination": "upstream/Source/PolylineVolumeGeometry.js",
+      "sha256": "950e703d2d98e8808b732ea09bf9178450986705944ea9b53d343bf0077f2ebf"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/PolylineVolumeGeometryLibrary.js",
+      "destination": "upstream/Source/PolylineVolumeGeometryLibrary.js",
+      "sha256": "26a996baaa0d100f572b52a08c6a7c152fdf438b8cd40dc0218e2e401edecb91"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/PolylineVolumeOutlineGeometry.js",
+      "destination": "upstream/Source/PolylineVolumeOutlineGeometry.js",
+      "sha256": "c46d34408fb044c88446904c4b49ae33ff457483f4ea441677a7196a828e0049"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/PrimitiveType.js",
+      "destination": "upstream/Source/PrimitiveType.js",
+      "sha256": "9c62feb407072bc845748ae1f0078ded67e72f8c5a742ff4507964027db51f08"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/QuadraticRealPolynomial.js",
+      "destination": "upstream/Source/QuadraticRealPolynomial.js",
+      "sha256": "47e8fdc709ed623f070fc5830890ed51955a4d6ff3681b5081552e8686225e28"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/QuarticRealPolynomial.js",
+      "destination": "upstream/Source/QuarticRealPolynomial.js",
+      "sha256": "7bd65a2cc5f48ee7174246399d3ec082cf254f75c409448472de0a0a99235fc5"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Quaternion.js",
+      "destination": "upstream/Source/Quaternion.js",
+      "sha256": "466fccbf00a4f237a94f98b81327164d1ad7dd5fe11c2f7fe96c0d5d7cf5dae6"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/QuaternionSpline.js",
+      "destination": "upstream/Source/QuaternionSpline.js",
+      "sha256": "1a63f251a688e625a00c266bcc3319448c67539d84db059da7ebb17d493f6099"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Queue.js",
+      "destination": "upstream/Source/Queue.js",
+      "sha256": "91ff6fe6d1bf2bbdec0efec28feb28dd063f198fd536e2a86ece4e433df45f4b"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Ray.js",
+      "destination": "upstream/Source/Ray.js",
+      "sha256": "f4edd847f8d81a00c8f02f59ad5f50488c0ae4d12e244dbf1de705c3df418563"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Rectangle.js",
+      "destination": "upstream/Source/Rectangle.js",
+      "sha256": "6915498cb3ef8475afbe1b067e15fa0e40840aa5b9618858f4e4460d865958a4"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/RectangleGeometry.js",
+      "destination": "upstream/Source/RectangleGeometry.js",
+      "sha256": "6c0833afb6bcf1f1e1118e09c6a2d7a3d64e7a94f99f664b2bc6796b132ee4eb"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/RectangleGeometryLibrary.js",
+      "destination": "upstream/Source/RectangleGeometryLibrary.js",
+      "sha256": "00d0e4b978ceb17bf212ffbf83a7cab9ae57e26eac38a3242f73be448cb77f11"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/RectangleOutlineGeometry.js",
+      "destination": "upstream/Source/RectangleOutlineGeometry.js",
+      "sha256": "3631bd41c570c6863af7afcf26638cb52cbb1afc3c924db92446e852846a18a4"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/ReferenceFrame.js",
+      "destination": "upstream/Source/ReferenceFrame.js",
+      "sha256": "5361ac4fd4574f45cf21721bdcc5cf6b583b85a706201ed4b556c51960782643"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/RuntimeError.js",
+      "destination": "upstream/Source/RuntimeError.js",
+      "sha256": "6a2ed7496087fc2b575e76388122bef7064762bdadad837fdd1c11abc67e3c52"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/ShowGeometryInstanceAttribute.js",
+      "destination": "upstream/Source/ShowGeometryInstanceAttribute.js",
+      "sha256": "2545fa819ae3572ac2d22c37a3bf485ffa283ac3f3241f8bdb778d9bbd55c961"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/SimplePolylineGeometry.js",
+      "destination": "upstream/Source/SimplePolylineGeometry.js",
+      "sha256": "7456ec96815192f3082efc3ae40969a8d656926323aba9324ec58b4e51caec58"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/SphereGeometry.js",
+      "destination": "upstream/Source/SphereGeometry.js",
+      "sha256": "961465cb40cb7ffabcd185c336cd55d502eb966e148bbbb14f80f4638a687f58"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/SphereOutlineGeometry.js",
+      "destination": "upstream/Source/SphereOutlineGeometry.js",
+      "sha256": "a83d54ca476599170515218b00a3280117284f5e93f4140dfa8e3a07e0b14386"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Spherical.js",
+      "destination": "upstream/Source/Spherical.js",
+      "sha256": "29169a68753d9c433568450a7f7a6323ba57f0196aaedfd1a0d9afcf7a01f686"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Spline.js",
+      "destination": "upstream/Source/Spline.js",
+      "sha256": "188b56032a4625f2821dbb9515cdb46ca720ec37a85fec70297a6611dfe1bc77"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/SteppedSpline.js",
+      "destination": "upstream/Source/SteppedSpline.js",
+      "sha256": "7796692a20f5fb61d31ffd46eb00335986b71efe3523e81ebc9fae0a97730cb9"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Stereographic.js",
+      "destination": "upstream/Source/Stereographic.js",
+      "sha256": "9074a6a956f919bb6e74b190b6e96be3134131a5616ad93df9c4917af7ef784b"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/TimeConstants.js",
+      "destination": "upstream/Source/TimeConstants.js",
+      "sha256": "70222541e3960bbdaf1ed7719dbc989442a67e2d7c0643b066c5d3565ac5fd6f"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/TimeInterval.js",
+      "destination": "upstream/Source/TimeInterval.js",
+      "sha256": "adca651cd294e0a93140ab41bbc9fa12fd2a36a391f119e25e97926810fcc567"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/TimeIntervalCollection.js",
+      "destination": "upstream/Source/TimeIntervalCollection.js",
+      "sha256": "c18ffff4d87bdbc8604cf3286226b68b7c54a197fde8c3d3e2a0eaf8546b187d"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/TimeStandard.js",
+      "destination": "upstream/Source/TimeStandard.js",
+      "sha256": "9e7defbd451f4ec545d1bc4754beb92818cf1be13b32e1e80d378ca15d389b1d"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Tipsify.js",
+      "destination": "upstream/Source/Tipsify.js",
+      "sha256": "5053301d4fe7ee12977390954950b4b160263d07fd368279e591147acef0ec9f"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/TrackingReferenceFrame.js",
+      "destination": "upstream/Source/TrackingReferenceFrame.js",
+      "sha256": "eaa7bb8c82e291fe77cf1b36b4f49bbf3ccc817cb94246631423932c0335b071"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/TranslationRotationScale.js",
+      "destination": "upstream/Source/TranslationRotationScale.js",
+      "sha256": "922f81e00df6a8ac2d1480bd700934054f87d2e21e19fc43c03db23dc976abf6"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/TridiagonalSystemSolver.js",
+      "destination": "upstream/Source/TridiagonalSystemSolver.js",
+      "sha256": "517b9d8b5645bb7dbe89a19a019942a1b1a68874ae091797a5a324050757e23e"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/VertexFormat.js",
+      "destination": "upstream/Source/VertexFormat.js",
+      "sha256": "d95bdcd6ac123d91d4cf567068018fd9c9edb884106075eff05d74f14107b686"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/VerticalExaggeration.js",
+      "destination": "upstream/Source/VerticalExaggeration.js",
+      "sha256": "92e1f11aac93b0e4cae216224ca9dae1355ed10c44d75bd70c57fd73161aedfa"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/Visibility.js",
+      "destination": "upstream/Source/Visibility.js",
+      "sha256": "a50d0ed62ff4dad52e705de23a22bf117a737d1c0c6d3cb242f5dfd49103014c"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/WallGeometry.js",
+      "destination": "upstream/Source/WallGeometry.js",
+      "sha256": "f9fd005ae9c8d82bcb9648964dc5f721db41776571c1a9cea0ac1d8dd2609590"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/WallGeometryLibrary.js",
+      "destination": "upstream/Source/WallGeometryLibrary.js",
+      "sha256": "d7d877c385c21c72aa80b58c0e85d77b12c29cd3bf24dfc003a9cfbacdd4cf0b"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/WallOutlineGeometry.js",
+      "destination": "upstream/Source/WallOutlineGeometry.js",
+      "sha256": "72064d730d12a1b33c429ae4e3191d6af16190d7c3334ecec83cb6c266cdb147"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/WebGLConstants.js",
+      "destination": "upstream/Source/WebGLConstants.js",
+      "sha256": "f78809e7b4ce87f15f07206b81950ea46e776618e44c0fa1ebe373ded63be064"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/WebMercatorProjection.js",
+      "destination": "upstream/Source/WebMercatorProjection.js",
+      "sha256": "a901f3049371b85ac5a763671197c1940960b49a35795a6821e28179543d2a24"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/WindingOrder.js",
+      "destination": "upstream/Source/WindingOrder.js",
+      "sha256": "d991af274363d3f832a6f07dc4e3454dee2720333379e591544e674144b16829"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/addAllToArray.js",
+      "destination": "upstream/Source/addAllToArray.js",
+      "sha256": "9a3340cfd3611d5c42b3a49bf8500046a9d9835fbaef6d99c3b6526c27a248c4"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/arrayRemoveDuplicates.js",
+      "destination": "upstream/Source/arrayRemoveDuplicates.js",
+      "sha256": "d88b4d3c6dc24bb38f2a4b8207035dd8b7fb26dc686efe5d3174227b58161728"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/assert.js",
+      "destination": "upstream/Source/assert.js",
+      "sha256": "a2cae8d21bc6293ef29eb2c947c30c751cfdced6b09eadf784d1c4fb30ba9869"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/barycentricCoordinates.js",
+      "destination": "upstream/Source/barycentricCoordinates.js",
+      "sha256": "d90dd20a29bde8f6c65eaaa9b933087130b62aefbd37748490f32f16b4372130"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/binarySearch.js",
+      "destination": "upstream/Source/binarySearch.js",
+      "sha256": "0800666dea937c78550d632366dec9f0f0ad3e5c4e5ee74fd3d3c91de34effbf"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/clone.js",
+      "destination": "upstream/Source/clone.js",
+      "sha256": "de33bbec0d527d4f81fec96c5653c20209d352e56697977083f01e3d527eb004"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/combine.js",
+      "destination": "upstream/Source/combine.js",
+      "sha256": "e5b9d3f6bd653272220f99fd5ee062b9613fbeee5a993de6824303aaa671d307"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/createGuid.js",
+      "destination": "upstream/Source/createGuid.js",
+      "sha256": "13b7997dc5dd346fa2f169c36cb81c272835735cd91424165f72fbaf148f365b"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/defined.d.ts",
+      "destination": "upstream/Source/defined.d.ts",
+      "sha256": "d7177078657d7ab99a7a05a07b2ba0f12d7269b0d0d5b771f31f173056e14b28"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/defined.js",
+      "destination": "upstream/Source/defined.js",
+      "sha256": "9daeb8ab95dbbf5180e74bbc9a2c5817a666d7a1f73c6a7758facca675a3aff7"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/deprecationWarning.js",
+      "destination": "upstream/Source/deprecationWarning.js",
+      "sha256": "7ee705623bfb249d4ac6c40c6e0d2ea2cc7a8ff8496a100908317e7edf308638"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/destroyObject.js",
+      "destination": "upstream/Source/destroyObject.js",
+      "sha256": "6000749427de40e5659c679ab846d20156b461f40faef09cb249020beb646f77"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/formatError.js",
+      "destination": "upstream/Source/formatError.js",
+      "sha256": "613b7fa216a12c4f2dca95bf85bb7b6d06178b81f12e660a97090d0ee74872f5"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/getAbsoluteUri.js",
+      "destination": "upstream/Source/getAbsoluteUri.js",
+      "sha256": "a3ed826303b43e6e79108ecaf825425a7a7430224b6aa5e25ec8d96e0415931a"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/getBaseUri.js",
+      "destination": "upstream/Source/getBaseUri.js",
+      "sha256": "4d69320fad96aaa7c751e7c48bdbbf16b9573f6814d8c77143686616f45ff4ae"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/getExtensionFromUri.js",
+      "destination": "upstream/Source/getExtensionFromUri.js",
+      "sha256": "92d7ef8f9cc9a274bb4f799aa12dd80b9167b84d6372c1702273df2a2f7a4b79"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/getFilenameFromUri.js",
+      "destination": "upstream/Source/getFilenameFromUri.js",
+      "sha256": "52cfa30af282d41275f68c0d883404b73f8a3c7d62c3f220b69e6f0f27271dca"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/getJsonFromTypedArray.js",
+      "destination": "upstream/Source/getJsonFromTypedArray.js",
+      "sha256": "4fd385b4039da6a19245738e5ce4bb35e2cf5725b2da2bcd6d969aed771dc630"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/getMagic.js",
+      "destination": "upstream/Source/getMagic.js",
+      "sha256": "e1524635aefa712a5ff2947d3863c481b3d28d2728a22f1990f9a1ab3abd51d8"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/getStringFromTypedArray.js",
+      "destination": "upstream/Source/getStringFromTypedArray.js",
+      "sha256": "35f3936c38946983085f23ea952625f4641ebe081751cbe2808ccb661b513eeb"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/getTimestamp.js",
+      "destination": "upstream/Source/getTimestamp.js",
+      "sha256": "704f04012831091ff5d19fc03d9afd5460bc35ecce8ef30fca156c80c1f82609"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/isLeapYear.js",
+      "destination": "upstream/Source/isLeapYear.js",
+      "sha256": "0073dc3bc209276a20c579ab95dedf7b5e431a671ca47cc55b5a2dac4b1f4414"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/mergeSort.js",
+      "destination": "upstream/Source/mergeSort.js",
+      "sha256": "7dbb257f75c5fe34a3675259de7a6ec75930ea1b505b8dbc83654d5676110fd4"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/objectToQuery.js",
+      "destination": "upstream/Source/objectToQuery.js",
+      "sha256": "b81c5325b6775cfe84e9e562da57ebf01895ee9dfbedec26cf5d729826a151a8"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/oneTimeWarning.js",
+      "destination": "upstream/Source/oneTimeWarning.js",
+      "sha256": "f045022a2b1271c94090cf61a39d7c10dcbf3cead03646e26a568aca6292423b"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/pointInsideTriangle.js",
+      "destination": "upstream/Source/pointInsideTriangle.js",
+      "sha256": "10b3ced0a2fc6d87348294af5af8c8d1c9003645a60e903804e26af0fee2ddba"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/queryToObject.js",
+      "destination": "upstream/Source/queryToObject.js",
+      "sha256": "cb160a7bf4d33fd8ff1aff3595c7088b8032b9cefe420315dad18f7727fab2b8"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/scaleToGeodeticSurface.js",
+      "destination": "upstream/Source/scaleToGeodeticSurface.js",
+      "sha256": "80add6b806e6390b3615d06d021ddd4d745ae1e2ee6dbcf76f173d635a5beea0"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/srgbToLinear.js",
+      "destination": "upstream/Source/srgbToLinear.js",
+      "sha256": "9dde3b97aced2c9c623ba324d348e4f34f0db92278bc86cec77cfedac97052cf"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/subdivideArray.js",
+      "destination": "upstream/Source/subdivideArray.js",
+      "sha256": "65a217be810ef2b792bce662da1659e5c6052571c8ec693516073d4f9c4a8712"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "Source/typedArrayTypes.js",
+      "destination": "upstream/Source/typedArrayTypes.js",
+      "sha256": "4c59a101f4d6ca585b87d29e5a49cf18a2d2638b08dfebfe88140c101f93eb69"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "index.d.ts",
+      "destination": "upstream/declarations.d.ts",
+      "sha256": "53e0e5a1aad837b21dbd4c5c416dd1bd7b952d1a58b84f4089d8acc409997753"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "index.js",
+      "destination": "upstream/index.js",
+      "sha256": "c989ed7033a220f14888cf9f8911395a3d0829244a47e46bb74373e1bfdfe871"
+    },
+    {
+      "kind": "official-npm-package",
+      "source": "package.json",
+      "destination": "upstream/package.json",
+      "sha256": "04204071eab73501125de8385ac43867557e023356a82c5551d6738a99b7e0a0"
+    },
+    {
+      "kind": "MapZeta-accepted-or-in-progress-Cesium-migration",
+      "source": "src/shared/astronomy/AstronomyJsonLoader.ts",
+      "destination": "src/astronomy/AstronomyJsonLoader.ts",
+      "sourceSha256": "8d70a9fda25ff8d185cf0f7eb9c5c08133c990e4fbbc7bfb91d58d130d22a3eb",
+      "sha256": "8d70a9fda25ff8d185cf0f7eb9c5c08133c990e4fbbc7bfb91d58d130d22a3eb"
+    },
+    {
+      "kind": "MapZeta-accepted-or-in-progress-Cesium-migration",
+      "source": "src/shared/astronomy/EarthOrientationParameters.ts",
+      "destination": "src/astronomy/EarthOrientationParameters.ts",
+      "sourceSha256": "353a4cdb1e043b262334a255cc8c5ca9d87c92f2e2277609b0906564154e899b",
+      "sha256": "b4792510b2800522796eceb7f2149b7bfa3966327676c743fc686cb0db489c63"
+    },
+    {
+      "kind": "MapZeta-accepted-or-in-progress-Cesium-migration",
+      "source": "src/shared/astronomy/EarthOrientationParametersSample.ts",
+      "destination": "src/astronomy/EarthOrientationParametersSample.ts",
+      "sourceSha256": "922673a60824f1c4aee1cad93a14468cd2045a484dc4561cc01a17ab32fd7014",
+      "sha256": "922673a60824f1c4aee1cad93a14468cd2045a484dc4561cc01a17ab32fd7014"
+    },
+    {
+      "kind": "MapZeta-accepted-or-in-progress-Cesium-migration",
+      "source": "src/shared/astronomy/Iau2000Orientation.ts",
+      "destination": "src/astronomy/Iau2000Orientation.ts",
+      "sourceSha256": "71560e2ce68ca33f4622b1b587c8402d1d15473b1c66a07332973f7bc9b07e69",
+      "sha256": "e8f732294691807c6cb1aabfb80bde203c18022692d00db55527a788cee45728"
+    },
+    {
+      "kind": "MapZeta-accepted-or-in-progress-Cesium-migration",
+      "source": "src/shared/astronomy/Iau2006XysData.ts",
+      "destination": "src/astronomy/Iau2006XysData.ts",
+      "sourceSha256": "1f882106bdc9a2411e88bb4b79fed8dd32447b4efe7bad4cd83dd8909783c75a",
+      "sha256": "92ee6c0557b72647fb92dfa7b3b67364333f39745c087c015ac21e0da2370d06"
+    },
+    {
+      "kind": "MapZeta-accepted-or-in-progress-Cesium-migration",
+      "source": "src/shared/astronomy/Iau2006XysSample.ts",
+      "destination": "src/astronomy/Iau2006XysSample.ts",
+      "sourceSha256": "1aca0276221c31d06c1b7a24bac2cd53c71d9a694c1f5b207ba5ad02daf87cea",
+      "sha256": "1aca0276221c31d06c1b7a24bac2cd53c71d9a694c1f5b207ba5ad02daf87cea"
+    },
+    {
+      "kind": "MapZeta-accepted-or-in-progress-Cesium-migration",
+      "source": "src/shared/astronomy/IauOrientationAxes.ts",
+      "destination": "src/astronomy/IauOrientationAxes.ts",
+      "sourceSha256": "79e62af89ec0f0cf2dafcb35b524a44c71582833dad57e154f202e429b8dcd97",
+      "sha256": "bb39a4c53a556a67bb50359b1bc3c30059825576d6fcff4ea2e15e3eb0c68f80"
+    },
+    {
+      "kind": "MapZeta-accepted-or-in-progress-Cesium-migration",
+      "source": "src/shared/astronomy/IcrfFixedTransforms.ts",
+      "destination": "src/astronomy/IcrfFixedTransforms.ts",
+      "sourceSha256": "12fd52a9f57873580a67b47254da41977a2abe9720719d5b16a2b43b289e9b8c",
+      "sha256": "67259daf055ba4e950939874fa78e6089c15003f10d84eefadd948d87d679c52"
+    },
+    {
+      "kind": "MapZeta-accepted-or-in-progress-Cesium-migration",
+      "source": "src/shared/astronomy/Simon1994PlanetaryPositions.ts",
+      "destination": "src/astronomy/Simon1994PlanetaryPositions.ts",
+      "sourceSha256": "60f3c69bc0c16b57cc321ad26cd10a2630aa89f8fea7bf0c0a128920c0dd0130",
+      "sha256": "a7f6d5df7e4079c13146352214825ca5d10589fe00049f00b1e82daa3aeecfc0"
+    },
+    {
+      "kind": "MapZeta-accepted-or-in-progress-Cesium-migration",
+      "source": "src/shared/astronomy/computeTemeToPseudoFixedMatrix.ts",
+      "destination": "src/astronomy/computeTemeToPseudoFixedMatrix.ts",
+      "sourceSha256": "e862e13f2ae5ae901bb6f8f6bd14da377dde0bda91a4aac329aa781c2868a9de",
+      "sha256": "fe722f5004cc05cc770b904909f8b93aa9364c71fc8ff0ed42e55080872de53f"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_0.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_0.json",
+      "sha256": "eacde1b661c07ae81779214f2ee1c840dd24ea56cdba38735d9f63bb51d3f534"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_1.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_1.json",
+      "sha256": "687cb449340f43ed67ccdb59e009c76642ec4a7dda63504c537f6c8b03371632"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_10.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_10.json",
+      "sha256": "3337da09252e812c2609fe17966824d9387600b16b5faeca3b279121ce951a55"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_11.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_11.json",
+      "sha256": "1213a76851024f19bedb1f1177099cc867876c9477214ce25c4aca5922ae0c59"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_12.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_12.json",
+      "sha256": "ecea15bed860ca0dd962e427ddc929c356c8de4f5ea0599dd4a4d117c9ba5fdc"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_13.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_13.json",
+      "sha256": "a7f459cda58803d906bb3e63d98f250c9211c16e99a964b39cab1af20c3c54a7"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_14.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_14.json",
+      "sha256": "051627ca694ce9a0585eea402b11a7e74b70c4a941863ee731e1537da77354b8"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_15.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_15.json",
+      "sha256": "ef41a0fb36667716e1aac3ed84c1e92fc0b80697a11434a08dfec80c10fa3b38"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_16.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_16.json",
+      "sha256": "17c2ec764a2b2d4a93558009e1eb02912757999f3dedea775c961d689bec6155"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_17.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_17.json",
+      "sha256": "95bbcd68070cff4725867054f6da18e6d79d1e7876efd116f046f6d99b6ffec7"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_18.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_18.json",
+      "sha256": "19ec8e50b7a8604bcd93bf20850f033e153242663107f372e3af09194f903497"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_19.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_19.json",
+      "sha256": "9d33b633af09f381d2aeabf1c08a80b327fea00105145310f706a7a2f3f3b395"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_2.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_2.json",
+      "sha256": "79e5007d0f7d284035286ff31e7959f1d8c5654261ffb5a01ec298fc7ecfdaf2"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_20.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_20.json",
+      "sha256": "d4a6ee787228e9ca38799199a6d69aaaf1a2401d0bad5f9b3ff30c30a6e35685"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_21.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_21.json",
+      "sha256": "deab5998d0e85929227c82fd4267f179940b77ac9fe3d9da51ee222745658773"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_22.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_22.json",
+      "sha256": "cbc988d6f44052aae9bea4d437b74f97a9a11d1370137cf3944d7a3dfdb00c28"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_23.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_23.json",
+      "sha256": "fe1cbcb3177839ba821ae202184f4862a17321525556c06e3c000ab02d449645"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_24.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_24.json",
+      "sha256": "336a61b2b5c63a31b169f19c95dfa4607874f2a2cdca3f5f6b995a2526e8090f"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_25.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_25.json",
+      "sha256": "7b9d89953db4bb5d4d51b287cbf01b2c1c0a4d1d2fcf3696b4682f77cb9a12c5"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_26.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_26.json",
+      "sha256": "03c47eff883b79a9863011ba286dea815320f274049ec9f71649c9a45b52db95"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_27.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_27.json",
+      "sha256": "d9d755dd689d6af3d117c82e5e07c2f9986e43fe966cd3520d4a8e28201d7c6e"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_3.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_3.json",
+      "sha256": "2c9ad7c9ca22e45f93354a078be51e63579cc67d960df3fb9cddd237a0fa7d05"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_4.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_4.json",
+      "sha256": "2019a8459a5795b4203d58cedc5ab54e0ab17c66084198106da4755ccd89321e"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_5.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_5.json",
+      "sha256": "b5cd2ed128bb530e920633cee2f9131687dc46673116fa482a59916945ab5e5e"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_6.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_6.json",
+      "sha256": "775adc76b9497c0abfb6a71ec77149abf1f160aeb6dd1380056391916dc9d3c6"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_7.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_7.json",
+      "sha256": "f3e330690aad3c977a66f3bb98952bcedd3c73886502e9477df9fe27855dd0cd"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_8.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_8.json",
+      "sha256": "5da58dafb2a105234978e29f659dbb75ca716222cdf35dae975a9f380fa97fb6"
+    },
+    {
+      "kind": "original-Cesium-XYS-asset",
+      "source": "artifacts/migration/earthOrientation/reference/xys/IAU2006_XYS_9.json",
+      "destination": "Assets/IAU2006_XYS/IAU2006_XYS_9.json",
+      "sha256": "36dc6631c6018fc9cd3df3f649b74308bb5c6a3303ac7b59067c4b4fe1e564c0"
+    }
+  ],
+  "localChanges": [
+    {
+      "file": "src/astronomy/EarthOrientationParameters.ts",
+      "reason": "Validate the full external table before committing realm-wide leap-second transitions; reproduced rejected-table side effect.",
+      "sha256": "95998cb94547d0b9d13475b632e8ac2616a1cc9e9aab4762a6ae9d2d52244551"
+    },
+    {
+      "file": "src/astronomy/IcrfFixedTransforms.ts",
+      "reason": "Retain owned writable Matrix3 scratch and allocate an optional result only after data is available.",
+      "sha256": "c5579bf0c2fc8ddf4ddf1b31377fe8226e8067780d7dc9711d03440348d2b72b"
+    },
+    {
+      "file": "src/astronomy/Iau2006XysData.ts",
+      "reason": "Preload the actual unchanged query interpolation window; reproduced missing next chunk at sample995. Original numerical query kernel is unchanged.",
+      "sha256": "72820661cbd7252c372658062485eb6a475e8ee20df3ebcfb7e923a41de8541d"
+    },
+    {
+      "file": "src/projection/ProjectionJitter.ts",
+      "reason": "User-directed independent calculation boundary: original eight-phase Halton/projection/inverse math,canonical Matrix4 identities,explicit output workspaces and no execution/GPU/IO owner.",
+      "sha256": "125870dffe8f521c2fcbfc8027767a0ac7cf8e7e15b816fc75869c1eb2365324"
+    },
+    {
+      "file": "src/index.ts",
+      "reason": "User-directed independent calculation boundary: original eight-phase Halton/projection/inverse math,canonical Matrix4 identities,explicit output workspaces and no execution/GPU/IO owner.",
+      "sha256": "e22a33c5a50bb9941270a56be6a9a0cfe87521b21e9cc4da3697cb0b8bc73f28"
+    }
+  ],
+  "integrationStage": {
+    "baseline": "artifacts/migration/earthOrientation/checkpoint/sourceSnapshot/manifest.json",
+    "plan": "artifacts/migration/sceneEarthOrientation/plan.md",
+    "addedApi": [
+      "EarthOrientationParameters.coverageAt(TAI date)",
+      "Iau2006XysData.containsDate(TT day,seconds)"
+    ],
+    "repairs": [
+      "Repeated exact final EOP observation no longer falls into the strictly-after-table zero fallback.",
+      "Native URL-encoded XYS placeholder is normalized once at dataset admission."
+    ]
+  },
+  "projectionJitter": {
+    "source": "artifacts/migration/temporalJitter/reference/manifest.json",
+    "samples": 8,
+    "algorithm": "Original Halton(2,3) pixel offsets; left clip XY translation and exact right inverse clip translation in Float64.",
+    "executionBoundary": "Mathematics only; Scene assembles borrowed frame data and advances phases only after accepted submission."
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "output": ".tmp/.build/cloudMotionRevision4Cpu",
+  "evidence": ".ai/subagents_tasks/2026-11-17/cloud-motion-reconstruction/runs",
+  "entries": [
+    "tests/render/volume/cloudTemporal/temporal/CloudTemporal.test.mjs"
+  ]
+}

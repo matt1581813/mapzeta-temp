@@ -1,0 +1,4742 @@
+{
+  "basis": "Frozen original ScreenSpaceEventHandler + CameraEventAggregator + update3D/reactToInput/activateInertia and actions with original Camera. Only DOM host capabilities/events, external surface/depth/height and Date are controlled; no MapZeta code.",
+  "reference": {
+    "path": "artifacts/migration/cameraMouse/reference/nativeMouseReference.mjs",
+    "sha256": "2c762ed2f0f7da23bf81d7261074dc557cdbe9127ad2c4f611e037e8501b3772",
+    "bytes": 3555072
+  },
+  "samples": [
+    {
+      "input": {
+        "name": "right-center-in",
+        "surface": "ellipsoid",
+        "altitude": 2000000,
+        "action": "zoom",
+        "motions": [
+          [
+            [
+              400,
+              300
+            ],
+            [
+              400,
+              330
+            ]
+          ]
+        ]
+      },
+      "initial": {
+        "position": [
+          8378137,
+          0,
+          0
+        ],
+        "direction": [
+          -1,
+          0,
+          2.220446049250313e-16
+        ],
+        "up": [
+          2.220446049250313e-16,
+          -2.220446049250313e-16,
+          1
+        ],
+        "right": [
+          4.930380657631324e-32,
+          1,
+          2.220446049250313e-16
+        ],
+        "projection": {
+          "kind": "perspective",
+          "fov": 1.0471975511965976,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 0,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "start",
+                "action": "zoom",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "zoom",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  400,
+                  330
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              7878137.25,
+              0,
+              1.1102224695136442e-10
+            ],
+            "direction": [
+              -1,
+              0,
+              2.078571799695936e-16
+            ],
+            "up": [
+              2.078571799695936e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.6153565407179544e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 2,
+              "depth": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "input": {
+        "name": "right-center-out",
+        "surface": "ellipsoid",
+        "altitude": 2000000,
+        "action": "zoom",
+        "motions": [
+          [
+            [
+              400,
+              300
+            ],
+            [
+              400,
+              270
+            ]
+          ]
+        ]
+      },
+      "initial": {
+        "position": [
+          8378137,
+          0,
+          0
+        ],
+        "direction": [
+          -1,
+          0,
+          2.220446049250313e-16
+        ],
+        "up": [
+          2.220446049250313e-16,
+          -2.220446049250313e-16,
+          1
+        ],
+        "right": [
+          4.930380657631324e-32,
+          1,
+          2.220446049250313e-16
+        ],
+        "projection": {
+          "kind": "perspective",
+          "fov": 1.0471975511965976,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 0,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "start",
+                "action": "zoom",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "zoom",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  400,
+                  270
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              8878137,
+              0,
+              -1.1102230246251565e-10
+            ],
+            "direction": [
+              -1,
+              0,
+              2.346340183242931e-16
+            ],
+            "up": [
+              2.346340183242931e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              5.209921790079021e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 2,
+              "depth": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "input": {
+        "name": "right-off-center",
+        "surface": "ellipsoid",
+        "altitude": 2000000,
+        "action": "zoom",
+        "motions": [
+          [
+            [
+              600,
+              250
+            ],
+            [
+              615,
+              280
+            ]
+          ]
+        ]
+      },
+      "initial": {
+        "position": [
+          8378137,
+          0,
+          0
+        ],
+        "direction": [
+          -1,
+          0,
+          2.220446049250313e-16
+        ],
+        "up": [
+          2.220446049250313e-16,
+          -2.220446049250313e-16,
+          1
+        ],
+        "right": [
+          4.930380657631324e-32,
+          1,
+          2.220446049250313e-16
+        ],
+        "projection": {
+          "kind": "perspective",
+          "fov": 1.0471975511965976,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 0,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "start",
+                "action": "zoom",
+                "position": [
+                  600,
+                  250
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "zoom",
+                "from": [
+                  600,
+                  250
+                ],
+                "to": [
+                  615,
+                  280
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              7874205.489283723,
+              241435.78831483884,
+              60358.94707870991
+            ],
+            "direction": [
+              -0.9995005308773566,
+              -0.030646291733418526,
+              -0.007713208079179491
+            ],
+            "up": [
+              -0.007709584908717428,
+              -0.00023638825689161,
+              0.9999702527681148
+            ],
+            "right": [
+              -0.030647203402884782,
+              0.9995302641359001,
+              2.2201749987071912e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 2,
+              "depth": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "input": {
+        "name": "right-low-and-inertia",
+        "surface": "ellipsoid",
+        "altitude": 50000,
+        "action": "zoom",
+        "motions": [
+          [
+            [
+              400,
+              300
+            ],
+            [
+              410,
+              315
+            ]
+          ],
+          [
+            [
+              410,
+              315
+            ],
+            [
+              420,
+              330
+            ]
+          ]
+        ],
+        "inertiaTimes": [
+          1035,
+          1100,
+          1400,
+          2200
+        ]
+      },
+      "initial": {
+        "position": [
+          6428137,
+          0,
+          0
+        ],
+        "direction": [
+          -1,
+          0,
+          2.220446049250313e-16
+        ],
+        "up": [
+          2.220446049250313e-16,
+          -2.220446049250313e-16,
+          1
+        ],
+        "right": [
+          4.930380657631324e-32,
+          1,
+          2.220446049250313e-16
+        ],
+        "projection": {
+          "kind": "perspective",
+          "fov": 1.0471975511965976,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 0,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "start",
+                "action": "zoom",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "zoom",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  410,
+                  315
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              6421887.125,
+              0,
+              0
+            ],
+            "direction": [
+              -1,
+              0,
+              2.220446049250313e-16
+            ],
+            "up": [
+              2.220446049250313e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.930380657631324e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 2,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1017,
+            "events": [
+              {
+                "kind": "move",
+                "action": "zoom",
+                "from": [
+                  410,
+                  315
+                ],
+                "to": [
+                  420,
+                  330
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              6416418.484375,
+              0,
+              0
+            ],
+            "direction": [
+              -1,
+              0,
+              2.220446049250313e-16
+            ],
+            "up": [
+              2.220446049250313e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.930380657631324e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 4,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1035,
+            "events": [
+              {
+                "kind": "end",
+                "action": "zoom",
+                "time": 1018
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              6414220.915928045,
+              0,
+              0
+            ],
+            "direction": [
+              -1,
+              0,
+              2.220446049250313e-16
+            ],
+            "up": [
+              2.220446049250313e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.930380657631324e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 5,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1100,
+            "events": []
+          },
+          "state": {
+            "position": [
+              6412724.263666715,
+              0,
+              0
+            ],
+            "direction": [
+              -1,
+              0,
+              2.220446049250313e-16
+            ],
+            "up": [
+              2.220446049250313e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.930380657631324e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 6,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1400,
+            "events": []
+          },
+          "state": {
+            "position": [
+              6412404.166960798,
+              0,
+              0
+            ],
+            "direction": [
+              -1,
+              0,
+              2.220446049250313e-16
+            ],
+            "up": [
+              2.220446049250313e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.930380657631324e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 7,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 2200,
+            "events": []
+          },
+          "state": {
+            "position": [
+              6412404.166960798,
+              0,
+              0
+            ],
+            "direction": [
+              -1,
+              0,
+              2.220446049250313e-16
+            ],
+            "up": [
+              2.220446049250313e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.930380657631324e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 7,
+              "depth": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "input": {
+        "name": "right-orthographic",
+        "surface": "ellipsoid",
+        "altitude": 2000000,
+        "orthographic": true,
+        "action": "zoom",
+        "motions": [
+          [
+            [
+              400,
+              300
+            ],
+            [
+              400,
+              330
+            ]
+          ],
+          [
+            [
+              400,
+              330
+            ],
+            [
+              400,
+              350
+            ]
+          ]
+        ]
+      },
+      "initial": {
+        "position": [
+          8378137,
+          0,
+          0
+        ],
+        "direction": [
+          -1,
+          0,
+          2.220446049250313e-16
+        ],
+        "up": [
+          2.220446049250313e-16,
+          -2.220446049250313e-16,
+          1
+        ],
+        "right": [
+          4.930380657631324e-32,
+          1,
+          2.220446049250313e-16
+        ],
+        "projection": {
+          "kind": "orthographic",
+          "width": 1999999.999999999,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 1,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "start",
+                "action": "zoom",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "zoom",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  400,
+                  330
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              7878137.25,
+              0,
+              1.1102224695136442e-10
+            ],
+            "direction": [
+              -1,
+              0,
+              2.078571799695936e-16
+            ],
+            "up": [
+              2.078571799695936e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.6153565407179544e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "orthographic",
+              "width": 1500000.249999999,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 5,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1017,
+            "events": [
+              {
+                "kind": "move",
+                "action": "zoom",
+                "from": [
+                  400,
+                  330
+                ],
+                "to": [
+                  400,
+                  350
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              7628137.375,
+              0,
+              1.629865159616153e-10
+            ],
+            "direction": [
+              -1,
+              0,
+              2.005341161925216e-16
+            ],
+            "up": [
+              2.005341161925216e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.452751860395878e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "orthographic",
+              "width": 1250000.375,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 8,
+              "depth": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "input": {
+        "name": "right-underground",
+        "surface": "ellipsoid",
+        "altitude": -100,
+        "enableCollisionDetection": false,
+        "action": "zoom",
+        "motions": [
+          [
+            [
+              400,
+              300
+            ],
+            [
+              410,
+              315
+            ]
+          ]
+        ]
+      },
+      "initial": {
+        "position": [
+          6378037,
+          0,
+          0
+        ],
+        "direction": [
+          -1,
+          0,
+          2.220446049250313e-16
+        ],
+        "up": [
+          2.220446049250313e-16,
+          -2.220446049250313e-16,
+          1
+        ],
+        "right": [
+          4.930380657631324e-32,
+          1,
+          2.220446049250313e-16
+        ],
+        "projection": {
+          "kind": "perspective",
+          "fov": 1.0471975511965976,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 0,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "start",
+                "action": "zoom",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "zoom",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  410,
+                  315
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              6378012.125,
+              0,
+              5.523359547510154e-15
+            ],
+            "direction": [
+              -1,
+              0,
+              2.220446049250313e-16
+            ],
+            "up": [
+              2.220446049250313e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.930380657631324e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 1,
+              "depth": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "input": {
+        "name": "right-no-globe-depth",
+        "surface": "none",
+        "altitude": 50000,
+        "depthDistance": 2000,
+        "action": "zoom",
+        "motions": [
+          [
+            [
+              400,
+              300
+            ],
+            [
+              420,
+              330
+            ]
+          ],
+          [
+            [
+              420,
+              330
+            ],
+            [
+              430,
+              340
+            ]
+          ]
+        ],
+        "inertiaTimes": [
+          1035,
+          1100,
+          1400
+        ]
+      },
+      "initial": {
+        "position": [
+          6428137,
+          0,
+          0
+        ],
+        "direction": [
+          -1,
+          0,
+          2.220446049250313e-16
+        ],
+        "up": [
+          2.220446049250313e-16,
+          -2.220446049250313e-16,
+          1
+        ],
+        "right": [
+          4.930380657631324e-32,
+          1,
+          2.220446049250313e-16
+        ],
+        "projection": {
+          "kind": "perspective",
+          "fov": 1.0471975511965976,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 0,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "start",
+                "action": "zoom",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "zoom",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  420,
+                  330
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              6427637.25,
+              0,
+              0
+            ],
+            "direction": [
+              -1,
+              0,
+              2.220446049250313e-16
+            ],
+            "up": [
+              2.220446049250313e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.930380657631324e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 1
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1017,
+            "events": [
+              {
+                "kind": "move",
+                "action": "zoom",
+                "from": [
+                  420,
+                  330
+                ],
+                "to": [
+                  430,
+                  340
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              6427512.3125,
+              0,
+              0
+            ],
+            "direction": [
+              -1,
+              0,
+              2.220446049250313e-16
+            ],
+            "up": [
+              2.220446049250313e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.930380657631324e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 2
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1035,
+            "events": [
+              {
+                "kind": "end",
+                "action": "zoom",
+                "time": 1018
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              6427354.522135768,
+              0,
+              0
+            ],
+            "direction": [
+              -1,
+              0,
+              2.220446049250313e-16
+            ],
+            "up": [
+              2.220446049250313e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.930380657631324e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 2
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1100,
+            "events": []
+          },
+          "state": {
+            "position": [
+              6427253.603983305,
+              0,
+              0
+            ],
+            "direction": [
+              -1,
+              0,
+              2.220446049250313e-16
+            ],
+            "up": [
+              2.220446049250313e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.930380657631324e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 2
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1400,
+            "events": []
+          },
+          "state": {
+            "position": [
+              6427232.9540996635,
+              0,
+              0
+            ],
+            "direction": [
+              -1,
+              0,
+              2.220446049250313e-16
+            ],
+            "up": [
+              2.220446049250313e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.930380657631324e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 2
+            }
+          }
+        }
+      ]
+    },
+    {
+      "input": {
+        "name": "right-maximum-distance",
+        "surface": "none",
+        "altitude": 2000000,
+        "maximumZoomDistance": 2100000,
+        "action": "zoom",
+        "motions": [
+          [
+            [
+              400,
+              300
+            ],
+            [
+              400,
+              0
+            ]
+          ]
+        ]
+      },
+      "initial": {
+        "position": [
+          8378137,
+          0,
+          0
+        ],
+        "direction": [
+          -1,
+          0,
+          2.220446049250313e-16
+        ],
+        "up": [
+          2.220446049250313e-16,
+          -2.220446049250313e-16,
+          1
+        ],
+        "right": [
+          4.930380657631324e-32,
+          1,
+          2.220446049250313e-16
+        ],
+        "projection": {
+          "kind": "perspective",
+          "fov": 1.0471975511965976,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 0,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "start",
+                "action": "zoom",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "zoom",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  400,
+                  0
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              8478137,
+              0,
+              -2.220446049250313e-11
+            ],
+            "direction": [
+              -1,
+              0,
+              2.220446049250313e-16
+            ],
+            "up": [
+              2.220446049250313e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.930380657631324e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "input": {
+        "name": "right-minimum-distance",
+        "surface": "none",
+        "altitude": 500,
+        "maximumMovementRatio": 1,
+        "action": "zoom",
+        "motions": [
+          [
+            [
+              400,
+              300
+            ],
+            [
+              400,
+              6300
+            ]
+          ]
+        ]
+      },
+      "initial": {
+        "position": [
+          6378637,
+          0,
+          0
+        ],
+        "direction": [
+          -1,
+          0,
+          2.220446049250313e-16
+        ],
+        "up": [
+          2.220446049250313e-16,
+          -2.220446049250313e-16,
+          1
+        ],
+        "right": [
+          4.930380657631324e-32,
+          1,
+          2.220446049250313e-16
+        ],
+        "projection": {
+          "kind": "perspective",
+          "fov": 1.0471975511965976,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 0,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "start",
+                "action": "zoom",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "zoom",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  400,
+                  6300
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              6378139.000000001,
+              0,
+              1.105782132524588e-13
+            ],
+            "direction": [
+              -1,
+              0,
+              2.220446049250313e-16
+            ],
+            "up": [
+              2.220446049250313e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.930380657631324e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "input": {
+        "name": "right-custom-spheroid",
+        "surface": "ellipsoid",
+        "radii": [
+          500000,
+          500000,
+          400000
+        ],
+        "altitude": 2000000,
+        "action": "zoom",
+        "motions": [
+          [
+            [
+              400,
+              300
+            ],
+            [
+              400,
+              330
+            ]
+          ]
+        ]
+      },
+      "initial": {
+        "position": [
+          2500000,
+          0,
+          0
+        ],
+        "direction": [
+          -1,
+          0,
+          2.220446049250313e-16
+        ],
+        "up": [
+          2.220446049250313e-16,
+          -2.220446049250313e-16,
+          1
+        ],
+        "right": [
+          4.930380657631324e-32,
+          1,
+          2.220446049250313e-16
+        ],
+        "projection": {
+          "kind": "perspective",
+          "fov": 1.0471975511965976,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 0,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "start",
+                "action": "zoom",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "zoom",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  400,
+                  330
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              2000000.25,
+              0,
+              1.1102224695136442e-10
+            ],
+            "direction": [
+              -1,
+              0,
+              1.3530848533629278e-16
+            ],
+            "up": [
+              1.3530848533629278e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              3.0044519169501523e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 2,
+              "depth": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "input": {
+        "name": "shift-look",
+        "surface": "ellipsoid",
+        "altitude": 2000000,
+        "action": "look",
+        "motions": [
+          [
+            [
+              400,
+              300
+            ],
+            [
+              440,
+              325
+            ]
+          ],
+          [
+            [
+              440,
+              325
+            ],
+            [
+              470,
+              340
+            ]
+          ]
+        ]
+      },
+      "initial": {
+        "position": [
+          8378137,
+          0,
+          0
+        ],
+        "direction": [
+          -1,
+          0,
+          2.220446049250313e-16
+        ],
+        "up": [
+          2.220446049250313e-16,
+          -2.220446049250313e-16,
+          1
+        ],
+        "right": [
+          4.930380657631324e-32,
+          1,
+          2.220446049250313e-16
+        ],
+        "projection": {
+          "kind": "perspective",
+          "fov": 1.0471975511965976,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 0,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "start",
+                "action": "look",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "look",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  440,
+                  325
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              8378137,
+              0,
+              0
+            ],
+            "direction": [
+              -0.9981121985428433,
+              -0.052881276118055764,
+              0.03123475237772154
+            ],
+            "up": [
+              0.031191006204464192,
+              0.0016525398786890267,
+              0.9995120760870787
+            ],
+            "right": [
+              -0.052907090752797134,
+              0.9985994390886043,
+              2.335842712943623e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1017,
+            "events": [
+              {
+                "kind": "move",
+                "action": "look",
+                "from": [
+                  440,
+                  325
+                ],
+                "to": [
+                  470,
+                  340
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              8378137,
+              0,
+              0
+            ],
+            "direction": [
+              -0.9944842392383059,
+              -0.09224839971064866,
+              0.04991323128622901
+            ],
+            "up": [
+              0.04981396108081665,
+              0.0033797885538381593,
+              0.9987527953957227
+            ],
+            "right": [
+              -0.09230204324957861,
+              0.9957302896769566,
+              0.0012341117442037954
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "input": {
+        "name": "shift-look-no-inertia",
+        "surface": "ellipsoid",
+        "altitude": 2000000,
+        "action": "look",
+        "motions": [
+          [
+            [
+              400,
+              300
+            ],
+            [
+              440,
+              325
+            ]
+          ],
+          [
+            [
+              440,
+              325
+            ],
+            [
+              470,
+              340
+            ]
+          ]
+        ],
+        "inertiaTimes": [
+          1035,
+          1100,
+          1400
+        ]
+      },
+      "initial": {
+        "position": [
+          8378137,
+          0,
+          0
+        ],
+        "direction": [
+          -1,
+          0,
+          2.220446049250313e-16
+        ],
+        "up": [
+          2.220446049250313e-16,
+          -2.220446049250313e-16,
+          1
+        ],
+        "right": [
+          4.930380657631324e-32,
+          1,
+          2.220446049250313e-16
+        ],
+        "projection": {
+          "kind": "perspective",
+          "fov": 1.0471975511965976,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 0,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "start",
+                "action": "look",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "look",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  440,
+                  325
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              8378137,
+              0,
+              0
+            ],
+            "direction": [
+              -0.9981121985428433,
+              -0.052881276118055764,
+              0.03123475237772154
+            ],
+            "up": [
+              0.031191006204464192,
+              0.0016525398786890267,
+              0.9995120760870787
+            ],
+            "right": [
+              -0.052907090752797134,
+              0.9985994390886043,
+              2.335842712943623e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1017,
+            "events": [
+              {
+                "kind": "move",
+                "action": "look",
+                "from": [
+                  440,
+                  325
+                ],
+                "to": [
+                  470,
+                  340
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              8378137,
+              0,
+              0
+            ],
+            "direction": [
+              -0.9944842392383059,
+              -0.09224839971064866,
+              0.04991323128622901
+            ],
+            "up": [
+              0.04981396108081665,
+              0.0033797885538381593,
+              0.9987527953957227
+            ],
+            "right": [
+              -0.09230204324957861,
+              0.9957302896769566,
+              0.0012341117442037954
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1035,
+            "events": [
+              {
+                "kind": "end",
+                "action": "look",
+                "time": 1018
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              8378137,
+              0,
+              0
+            ],
+            "direction": [
+              -0.9944842392383059,
+              -0.09224839971064866,
+              0.04991323128622901
+            ],
+            "up": [
+              0.04981396108081665,
+              0.0033797885538381593,
+              0.9987527953957227
+            ],
+            "right": [
+              -0.09230204324957861,
+              0.9957302896769566,
+              0.0012341117442037954
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1100,
+            "events": []
+          },
+          "state": {
+            "position": [
+              8378137,
+              0,
+              0
+            ],
+            "direction": [
+              -0.9944842392383059,
+              -0.09224839971064866,
+              0.04991323128622901
+            ],
+            "up": [
+              0.04981396108081665,
+              0.0033797885538381593,
+              0.9987527953957227
+            ],
+            "right": [
+              -0.09230204324957861,
+              0.9957302896769566,
+              0.0012341117442037954
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1400,
+            "events": []
+          },
+          "state": {
+            "position": [
+              8378137,
+              0,
+              0
+            ],
+            "direction": [
+              -0.9944842392383059,
+              -0.09224839971064866,
+              0.04991323128622901
+            ],
+            "up": [
+              0.04981396108081665,
+              0.0033797885538381593,
+              0.9987527953957227
+            ],
+            "right": [
+              -0.09230204324957861,
+              0.9957302896769566,
+              0.0012341117442037954
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "input": {
+        "name": "shift-look-orthographic",
+        "surface": "ellipsoid",
+        "altitude": 2000000,
+        "orthographic": true,
+        "action": "look",
+        "motions": [
+          [
+            [
+              400,
+              300
+            ],
+            [
+              440,
+              325
+            ]
+          ]
+        ]
+      },
+      "initial": {
+        "position": [
+          8378137,
+          0,
+          0
+        ],
+        "direction": [
+          -1,
+          0,
+          2.220446049250313e-16
+        ],
+        "up": [
+          2.220446049250313e-16,
+          -2.220446049250313e-16,
+          1
+        ],
+        "right": [
+          4.930380657631324e-32,
+          1,
+          2.220446049250313e-16
+        ],
+        "projection": {
+          "kind": "orthographic",
+          "width": 1999999.999999999,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 1,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "start",
+                "action": "look",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "look",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  440,
+                  325
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              8378137,
+              0,
+              0
+            ],
+            "direction": [
+              -0.9892975621405015,
+              -0.13190634161861767,
+              0.06237828615514911
+            ],
+            "up": [
+              0.06183109763375008,
+              0.008244146351159184,
+              0.9980525784828905
+            ],
+            "right": [
+              -0.1321637200909039,
+              0.99122790068265,
+              2.4895727785059636e-16
+            ],
+            "projection": {
+              "kind": "orthographic",
+              "width": 1999999.999999999,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 1,
+              "depth": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "input": {
+        "name": "shift-look-near-pole",
+        "surface": "miss",
+        "altitude": 50000,
+        "direction": [
+          -0.01,
+          0,
+          0.99995
+        ],
+        "action": "look",
+        "motions": [
+          [
+            [
+              400,
+              300
+            ],
+            [
+              405,
+              1500
+            ]
+          ],
+          [
+            [
+              405,
+              1500
+            ],
+            [
+              405,
+              -3000
+            ]
+          ]
+        ]
+      },
+      "initial": {
+        "position": [
+          6428137,
+          0,
+          0
+        ],
+        "direction": [
+          -0.010000000000000031,
+          -1.665334536937735e-16,
+          0.9999499987499375
+        ],
+        "up": [
+          0.9999499987499375,
+          -2.47198095326695e-16,
+          0.01000000000000003
+        ],
+        "right": [
+          2.4552040057597784e-16,
+          1,
+          1.6899710776617857e-16
+        ],
+        "projection": {
+          "kind": "perspective",
+          "fov": 1.0471975511965976,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 0,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "start",
+                "action": "look",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "look",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  405,
+                  1500
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              6428137,
+              0,
+              0
+            ],
+            "direction": [
+              0.8264618104644539,
+              -0.003673511232433947,
+              0.5629807999914759
+            ],
+            "up": [
+              0.5629927809999383,
+              0.005510266848712311,
+              -0.8264434436192302
+            ],
+            "right": [
+              -0.00006622516554793262,
+              0.9999780708967977,
+              0.006622185420711535
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1017,
+            "events": [
+              {
+                "kind": "move",
+                "action": "look",
+                "from": [
+                  405,
+                  1500
+                ],
+                "to": [
+                  405,
+                  -3000
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              6428137,
+              0,
+              0
+            ],
+            "direction": [
+              -0.9741574605225621,
+              -0.0015602650710544582,
+              0.22586457819043076
+            ],
+            "up": [
+              0.2258699575473921,
+              -0.006436093413467811,
+              0.9741362014518877
+            ],
+            "right": [
+              -0.00006622516554793262,
+              0.9999780708967978,
+              0.006622185420711538
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "input": {
+        "name": "shift-look-no-globe",
+        "surface": "none",
+        "altitude": 2000000,
+        "action": "look",
+        "motions": [
+          [
+            [
+              400,
+              300
+            ],
+            [
+              440,
+              325
+            ]
+          ]
+        ]
+      },
+      "initial": {
+        "position": [
+          8378137,
+          0,
+          0
+        ],
+        "direction": [
+          -1,
+          0,
+          2.220446049250313e-16
+        ],
+        "up": [
+          2.220446049250313e-16,
+          -2.220446049250313e-16,
+          1
+        ],
+        "right": [
+          4.930380657631324e-32,
+          1,
+          2.220446049250313e-16
+        ],
+        "projection": {
+          "kind": "perspective",
+          "fov": 1.0471975511965976,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 0,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "start",
+                "action": "look",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "look",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  440,
+                  325
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              8378137,
+              0,
+              0
+            ],
+            "direction": [
+              -0.9981121985428433,
+              -0.052881276118055764,
+              0.03123475237772154
+            ],
+            "up": [
+              0.031191006204464192,
+              0.0016525398786890267,
+              0.9995120760870787
+            ],
+            "right": [
+              -0.052907090752797134,
+              0.9985994390886043,
+              2.335842712943623e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "input": {
+        "name": "browser-right400",
+        "surface": "ellipsoid",
+        "altitude": 2000000,
+        "width": 400,
+        "height": 300,
+        "action": "zoom",
+        "motions": [
+          [
+            [
+              200,
+              150
+            ],
+            [
+              200,
+              165
+            ]
+          ]
+        ]
+      },
+      "initial": {
+        "position": [
+          8378137,
+          0,
+          0
+        ],
+        "direction": [
+          -1,
+          0,
+          2.220446049250313e-16
+        ],
+        "up": [
+          2.220446049250313e-16,
+          -2.220446049250313e-16,
+          1
+        ],
+        "right": [
+          4.930380657631324e-32,
+          1,
+          2.220446049250313e-16
+        ],
+        "projection": {
+          "kind": "perspective",
+          "fov": 1.0471975511965976,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 0,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "start",
+                "action": "zoom",
+                "position": [
+                  200,
+                  150
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "zoom",
+                "from": [
+                  200,
+                  150
+                ],
+                "to": [
+                  200,
+                  165
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              7878137.25,
+              0,
+              1.1102224695136442e-10
+            ],
+            "direction": [
+              -1,
+              0,
+              2.078571799695936e-16
+            ],
+            "up": [
+              2.078571799695936e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.6153565407179544e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 2,
+              "depth": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "input": {
+        "name": "browser-look400",
+        "surface": "ellipsoid",
+        "altitude": 2000000,
+        "width": 400,
+        "height": 300,
+        "action": "look",
+        "motions": [
+          [
+            [
+              200,
+              150
+            ],
+            [
+              220,
+              162.5
+            ]
+          ]
+        ]
+      },
+      "initial": {
+        "position": [
+          8378137,
+          0,
+          0
+        ],
+        "direction": [
+          -1,
+          0,
+          2.220446049250313e-16
+        ],
+        "up": [
+          2.220446049250313e-16,
+          -2.220446049250313e-16,
+          1
+        ],
+        "right": [
+          4.930380657631324e-32,
+          1,
+          2.220446049250313e-16
+        ],
+        "projection": {
+          "kind": "perspective",
+          "fov": 1.0471975511965976,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 0,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "start",
+                "action": "look",
+                "position": [
+                  200,
+                  150
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "look",
+                "from": [
+                  200,
+                  150
+                ],
+                "to": [
+                  220,
+                  162.5
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              8378137,
+              0,
+              0
+            ],
+            "direction": [
+              -0.9981121985428433,
+              -0.052881276118055764,
+              0.03123475237772154
+            ],
+            "up": [
+              0.031191006204464192,
+              0.0016525398786890267,
+              0.9995120760870787
+            ],
+            "right": [
+              -0.052907090752797134,
+              0.9985994390886043,
+              2.335842712943623e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "input": {
+        "name": "left-drag-does-not-disable-wheel-inertia",
+        "surface": "ellipsoid",
+        "altitude": 2000000,
+        "frames": [
+          {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "wheel",
+                "position": [
+                  400,
+                  300
+                ],
+                "delta": 120
+              }
+            ]
+          },
+          {
+            "time": 1017,
+            "events": [
+              {
+                "kind": "start",
+                "action": "rotate",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "rotate",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  430,
+                  325
+                ]
+              }
+            ]
+          },
+          {
+            "time": 1034,
+            "events": []
+          }
+        ]
+      },
+      "initial": {
+        "position": [
+          8378137,
+          0,
+          0
+        ],
+        "direction": [
+          -1,
+          0,
+          2.220446049250313e-16
+        ],
+        "up": [
+          2.220446049250313e-16,
+          -2.220446049250313e-16,
+          1
+        ],
+        "right": [
+          4.930380657631324e-32,
+          1,
+          2.220446049250313e-16
+        ],
+        "projection": {
+          "kind": "perspective",
+          "fov": 1.0471975511965976,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 0,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "wheel",
+                "position": [
+                  400,
+                  300
+                ],
+                "delta": 120
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              8116337.743100544,
+              0,
+              5.813111256790637e-11
+            ],
+            "direction": [
+              -1,
+              0,
+              2.1483410077105728e-16
+            ],
+            "up": [
+              2.1483410077105728e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.770275303013378e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 2,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1017,
+            "events": [
+              {
+                "kind": "start",
+                "action": "rotate",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "rotate",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  430,
+                  325
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              8010897.03271559,
+              -94586.24200110215,
+              78821.86833425182
+            ],
+            "direction": [
+              -0.9998819097941295,
+              0.011805799157803599,
+              -0.009838169173684443
+            ],
+            "up": [
+              -0.009838169173460731,
+              0.00005807717278471056,
+              0.9999516023560122
+            ],
+            "right": [
+              0.011805799157989953,
+              0.9999303074381173,
+              0.00005807713490295199
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 4,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1034,
+            "events": []
+          },
+          "state": {
+            "position": [
+              7920698.075802142,
+              -93521.23856647273,
+              77934.37093197464
+            ],
+            "direction": [
+              -0.9998819098038765,
+              0.011805798330815898,
+              -0.009838169175443766
+            ],
+            "up": [
+              -0.009838169175268028,
+              0.000058077164668367144,
+              0.9999516023559949
+            ],
+            "right": [
+              0.011805798330962325,
+              0.9999303074478816,
+              0.00005807713490306255
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 5,
+              "depth": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "input": {
+        "name": "right-and-wheel-share-zoom-inertia",
+        "surface": "ellipsoid",
+        "altitude": 2000000,
+        "frames": [
+          {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "wheel",
+                "position": [
+                  400,
+                  300
+                ],
+                "delta": 120
+              }
+            ]
+          },
+          {
+            "time": 1017,
+            "events": [
+              {
+                "kind": "start",
+                "action": "rotate",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "rotate",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  430,
+                  325
+                ]
+              },
+              {
+                "kind": "end",
+                "action": "rotate"
+              }
+            ]
+          },
+          {
+            "time": 1034,
+            "events": [
+              {
+                "kind": "start",
+                "action": "zoom",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "zoom",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  400,
+                  320
+                ]
+              }
+            ]
+          },
+          {
+            "time": 1051,
+            "events": []
+          }
+        ]
+      },
+      "initial": {
+        "position": [
+          8378137,
+          0,
+          0
+        ],
+        "direction": [
+          -1,
+          0,
+          2.220446049250313e-16
+        ],
+        "up": [
+          2.220446049250313e-16,
+          -2.220446049250313e-16,
+          1
+        ],
+        "right": [
+          4.930380657631324e-32,
+          1,
+          2.220446049250313e-16
+        ],
+        "projection": {
+          "kind": "perspective",
+          "fov": 1.0471975511965976,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 0,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "wheel",
+                "position": [
+                  400,
+                  300
+                ],
+                "delta": 120
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              8116337.743100544,
+              0,
+              5.813111256790637e-11
+            ],
+            "direction": [
+              -1,
+              0,
+              2.1483410077105728e-16
+            ],
+            "up": [
+              2.1483410077105728e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.770275303013378e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 2,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1017,
+            "events": [
+              {
+                "kind": "start",
+                "action": "rotate",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "rotate",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  430,
+                  325
+                ]
+              },
+              {
+                "kind": "end",
+                "action": "rotate"
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              8010897.03271559,
+              -94586.24200110215,
+              78821.86833425182
+            ],
+            "direction": [
+              -0.9998819097941295,
+              0.011805799157803599,
+              -0.009838169173684443
+            ],
+            "up": [
+              -0.009838169173460731,
+              0.00005807717278471056,
+              0.9999516023560122
+            ],
+            "right": [
+              0.011805799157989953,
+              0.9999303074381173,
+              0.00005807713490295199
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 4,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1034,
+            "events": [
+              {
+                "kind": "start",
+                "action": "zoom",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "zoom",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  400,
+                  320
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              7663478.850885143,
+              -90484.20830245496,
+              75403.50581212928
+            ],
+            "direction": [
+              -0.9998819097925136,
+              0.011805799293267328,
+              -0.009838169175354983
+            ],
+            "up": [
+              -0.009838169175123347,
+              0.000058077174137197046,
+              0.9999516023559958
+            ],
+            "right": [
+              0.011805799293460335,
+              0.9999303074365178,
+              0.000058077134903062665
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 6,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1051,
+            "events": []
+          },
+          "state": {
+            "position": [
+              7598250.413903303,
+              -89714.04351831468,
+              74761.70162326813
+            ],
+            "direction": [
+              -0.9998819097925136,
+              0.011805799293267328,
+              -0.009838169175354983
+            ],
+            "up": [
+              -0.009838169175123347,
+              0.000058077174137197046,
+              0.9999516023559958
+            ],
+            "right": [
+              0.011805799293460335,
+              0.9999303074365178,
+              0.000058077134903062665
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 6,
+              "depth": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "input": {
+        "name": "look-keeps-existing-zoom-inertia",
+        "surface": "ellipsoid",
+        "altitude": 2000000,
+        "frames": [
+          {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "wheel",
+                "position": [
+                  400,
+                  300
+                ],
+                "delta": 120
+              }
+            ]
+          },
+          {
+            "time": 1017,
+            "events": [
+              {
+                "kind": "start",
+                "action": "look",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "look",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  440,
+                  325
+                ]
+              }
+            ]
+          },
+          {
+            "time": 1034,
+            "events": []
+          }
+        ]
+      },
+      "initial": {
+        "position": [
+          8378137,
+          0,
+          0
+        ],
+        "direction": [
+          -1,
+          0,
+          2.220446049250313e-16
+        ],
+        "up": [
+          2.220446049250313e-16,
+          -2.220446049250313e-16,
+          1
+        ],
+        "right": [
+          4.930380657631324e-32,
+          1,
+          2.220446049250313e-16
+        ],
+        "projection": {
+          "kind": "perspective",
+          "fov": 1.0471975511965976,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 0,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "wheel",
+                "position": [
+                  400,
+                  300
+                ],
+                "delta": 120
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              8116337.743100544,
+              0,
+              5.813111256790637e-11
+            ],
+            "direction": [
+              -1,
+              0,
+              2.1483410077105728e-16
+            ],
+            "up": [
+              2.1483410077105728e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.770275303013378e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 2,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1017,
+            "events": [
+              {
+                "kind": "start",
+                "action": "look",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "look",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  440,
+                  325
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              8011843.278345721,
+              0,
+              8.058008693906173e-11
+            ],
+            "direction": [
+              -0.9981121985428433,
+              -0.052881276118055764,
+              0.031234752377721532
+            ],
+            "up": [
+              0.031191006204464182,
+              0.0016525398786890267,
+              0.9995120760870787
+            ],
+            "right": [
+              -0.052907090752797134,
+              0.9985994390886043,
+              2.3304882696874505e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 4,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1034,
+            "events": []
+          },
+          "state": {
+            "position": [
+              7921805.815571589,
+              1516.0157646444613,
+              -895.4469423860651
+            ],
+            "direction": [
+              -0.9980984993442783,
+              -0.05307228568909967,
+              0.031348334859037846
+            ],
+            "up": [
+              0.03130443116472157,
+              0.0016585307161287662,
+              0.9995085201564402
+            ],
+            "right": [
+              -0.05309819390669503,
+              0.9985892958406867,
+              0.000006020695224345568
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 5,
+              "depth": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "input": {
+        "name": "wheel-inertia-follows-hover-cursor",
+        "surface": "ellipsoid",
+        "altitude": 50000,
+        "frames": [
+          {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "wheel",
+                "position": [
+                  400,
+                  300
+                ],
+                "delta": 120
+              }
+            ]
+          },
+          {
+            "time": 1017,
+            "events": [
+              {
+                "kind": "move",
+                "action": "rotate",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  500,
+                  280
+                ]
+              }
+            ]
+          },
+          {
+            "time": 1034,
+            "events": [
+              {
+                "kind": "move",
+                "action": "look",
+                "from": [
+                  500,
+                  280
+                ],
+                "to": [
+                  550,
+                  310
+                ]
+              }
+            ]
+          },
+          {
+            "time": 1100,
+            "events": []
+          }
+        ]
+      },
+      "initial": {
+        "position": [
+          6428137,
+          0,
+          0
+        ],
+        "direction": [
+          -1,
+          0,
+          2.220446049250313e-16
+        ],
+        "up": [
+          2.220446049250313e-16,
+          -2.220446049250313e-16,
+          1
+        ],
+        "right": [
+          4.930380657631324e-32,
+          1,
+          2.220446049250313e-16
+        ],
+        "projection": {
+          "kind": "perspective",
+          "fov": 1.0471975511965976,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 0,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "wheel",
+                "position": [
+                  400,
+                  300
+                ],
+                "delta": 120
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              6421592.146204716,
+              0,
+              0
+            ],
+            "direction": [
+              -1,
+              0,
+              2.220446049250313e-16
+            ],
+            "up": [
+              2.220446049250313e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.930380657631324e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 2,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1017,
+            "events": [
+              {
+                "kind": "move",
+                "action": "rotate",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  500,
+                  280
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              6418979.835526922,
+              0,
+              5.80049492392101e-13
+            ],
+            "direction": [
+              -1,
+              0,
+              2.220446049250313e-16
+            ],
+            "up": [
+              2.220446049250313e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.930380657631324e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 2,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1034,
+            "events": [
+              {
+                "kind": "move",
+                "action": "look",
+                "from": [
+                  500,
+                  280
+                ],
+                "to": [
+                  550,
+                  310
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              6416724.641952537,
+              0,
+              1.0808030586459326e-12
+            ],
+            "direction": [
+              -1,
+              0,
+              2.220446049250313e-16
+            ],
+            "up": [
+              2.220446049250313e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.930380657631324e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 2,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1100,
+            "events": []
+          },
+          "state": {
+            "position": [
+              6415192.85495192,
+              0,
+              1.4209280980273045e-12
+            ],
+            "direction": [
+              -1,
+              0,
+              2.220446049250313e-16
+            ],
+            "up": [
+              2.220446049250313e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.930380657631324e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 2,
+              "depth": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "input": {
+        "name": "held-left-transfers-shift-and-back",
+        "surface": "ellipsoid",
+        "altitude": 2000000,
+        "frames": [
+          {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "start",
+                "action": "rotate",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "rotate",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  430,
+                  325
+                ]
+              }
+            ]
+          },
+          {
+            "time": 1017,
+            "events": [
+              {
+                "kind": "move",
+                "action": "look",
+                "from": [
+                  430,
+                  325
+                ],
+                "to": [
+                  450,
+                  330
+                ]
+              }
+            ]
+          },
+          {
+            "time": 1034,
+            "events": [
+              {
+                "kind": "move",
+                "action": "rotate",
+                "from": [
+                  450,
+                  330
+                ],
+                "to": [
+                  470,
+                  340
+                ]
+              }
+            ]
+          },
+          {
+            "time": 1051,
+            "events": [
+              {
+                "kind": "end",
+                "action": "rotate",
+                "time": 1035
+              }
+            ]
+          },
+          {
+            "time": 1100,
+            "events": []
+          }
+        ]
+      },
+      "initial": {
+        "position": [
+          8378137,
+          0,
+          0
+        ],
+        "direction": [
+          -1,
+          0,
+          2.220446049250313e-16
+        ],
+        "up": [
+          2.220446049250313e-16,
+          -2.220446049250313e-16,
+          1
+        ],
+        "right": [
+          4.930380657631324e-32,
+          1,
+          2.220446049250313e-16
+        ],
+        "projection": {
+          "kind": "perspective",
+          "fov": 1.0471975511965976,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 0,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "start",
+                "action": "rotate",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "rotate",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  430,
+                  325
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              8376826.952869452,
+              -113815.53440318553,
+              94846.27866932124
+            ],
+            "direction": [
+              -0.999843635031207,
+              0.013584826125806434,
+              -0.011320688438171802
+            ],
+            "up": [
+              -0.011320688438171805,
+              0.00007690080432420523,
+              0.9999359159963963
+            ],
+            "right": [
+              0.01358482612580643,
+              0.9999077190348107,
+              0.00007690080432465424
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1017,
+            "events": [
+              {
+                "kind": "move",
+                "action": "look",
+                "from": [
+                  430,
+                  325
+                ],
+                "to": [
+                  450,
+                  330
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              8376826.952869452,
+              -113815.53440318553,
+              94846.27866932124
+            ],
+            "direction": [
+              -0.9999048235331968,
+              -0.012828646437812508,
+              -0.005076387063642533
+            ],
+            "up": [
+              -0.005078818850559069,
+              0.00015698749288228542,
+              0.9999870903936761
+            ],
+            "right": [
+              -0.012827683895759308,
+              0.9999176972058755,
+              -0.00022212692272290016
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1034,
+            "events": [
+              {
+                "kind": "move",
+                "action": "rotate",
+                "from": [
+                  450,
+                  330
+                ],
+                "to": [
+                  470,
+                  340
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              8374942.20012098,
+              -189503.44525962512,
+              132707.11976576273
+            ],
+            "direction": [
+              -0.9999467610815517,
+              -0.0037929136268325227,
+              -0.009596291405241788
+            ],
+            "up": [
+              -0.009597204270106892,
+              0.00022254857159844876,
+              0.9999539210095297
+            ],
+            "right": [
+              -0.0037906032122567756,
+              0.9999927821131279,
+              -0.00025893809020877817
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1051,
+            "events": [
+              {
+                "kind": "end",
+                "action": "rotate",
+                "time": 1035
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              8372682.581880388,
+              -244132.80467462618,
+              178227.79673081503
+            ],
+            "direction": [
+              -0.9998833063674621,
+              0.0027306899222958344,
+              -0.015030534927961681
+            ],
+            "up": [
+              -0.015029621427923103,
+              0.00035474524206689393,
+              0.9998869859316839
+            ],
+            "right": [
+              0.0027357133266698195,
+              0.9999962087369941,
+              -0.0003136626097868203
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1100,
+            "events": []
+          },
+          "state": {
+            "position": [
+              8370179.890943632,
+              -292452.4919298419,
+              218494.21954812115
+            ],
+            "direction": [
+              -0.9997670490622709,
+              0.008501942354410397,
+              -0.019838462277132606
+            ],
+            "up": [
+              -0.01983491584694636,
+              0.0005012564311664578,
+              0.9998031430513383
+            ],
+            "right": [
+              0.008510212844781675,
+              0.9999637322014197,
+              -0.0003325043518754556
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "input": {
+        "name": "same-turn-shift-transfer-and-physical-release",
+        "surface": "ellipsoid",
+        "altitude": 2000000,
+        "frames": [
+          {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "start",
+                "action": "rotate",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "rotate",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  430,
+                  325
+                ]
+              }
+            ]
+          },
+          {
+            "time": 1017,
+            "events": [
+              {
+                "kind": "move",
+                "action": "rotate",
+                "from": [
+                  430,
+                  325
+                ],
+                "to": [
+                  440,
+                  330
+                ],
+                "time": 1010
+              },
+              {
+                "kind": "move",
+                "action": "look",
+                "from": [
+                  440,
+                  330
+                ],
+                "to": [
+                  460,
+                  340
+                ],
+                "time": 1012
+              },
+              {
+                "kind": "end",
+                "action": "look",
+                "time": 1015
+              }
+            ]
+          },
+          {
+            "time": 1034,
+            "events": []
+          }
+        ]
+      },
+      "initial": {
+        "position": [
+          8378137,
+          0,
+          0
+        ],
+        "direction": [
+          -1,
+          0,
+          2.220446049250313e-16
+        ],
+        "up": [
+          2.220446049250313e-16,
+          -2.220446049250313e-16,
+          1
+        ],
+        "right": [
+          4.930380657631324e-32,
+          1,
+          2.220446049250313e-16
+        ],
+        "projection": {
+          "kind": "perspective",
+          "fov": 1.0471975511965976,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 0,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "start",
+                "action": "rotate",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "rotate",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  430,
+                  325
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              8376826.952869452,
+              -113815.53440318553,
+              94846.27866932124
+            ],
+            "direction": [
+              -0.999843635031207,
+              0.013584826125806434,
+              -0.011320688438171802
+            ],
+            "up": [
+              -0.011320688438171805,
+              0.00007690080432420523,
+              0.9999359159963963
+            ],
+            "right": [
+              0.01358482612580643,
+              0.9999077190348107,
+              0.00007690080432465424
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1017,
+            "events": [
+              {
+                "kind": "move",
+                "action": "rotate",
+                "from": [
+                  430,
+                  325
+                ],
+                "to": [
+                  440,
+                  330
+                ],
+                "time": 1010
+              },
+              {
+                "kind": "move",
+                "action": "look",
+                "from": [
+                  440,
+                  330
+                ],
+                "to": [
+                  460,
+                  340
+                ],
+                "time": 1012
+              },
+              {
+                "kind": "end",
+                "action": "look",
+                "time": 1015
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              8375987.904513481,
+              -151801.2518433031,
+              113853.3888458104
+            ],
+            "direction": [
+              -0.9999653388351987,
+              -0.008251331014267399,
+              -0.0011120542700587387
+            ],
+            "up": [
+              -0.0011140422900587973,
+              0.00023634091655915922,
+              0.9999993515261634
+            ],
+            "right": [
+              -0.00825106283956967,
+              0.9999659292593245,
+              -0.00024552505640686867
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1034,
+            "events": []
+          },
+          "state": {
+            "position": [
+              8374093.001188996,
+              -206031.53375097245,
+              159050.32318958937
+            ],
+            "direction": [
+              -0.9999772473420867,
+              -0.0017759277161468754,
+              -0.006507755288157063
+            ],
+            "up": [
+              -0.006508280454588551,
+              0.00029009506642385614,
+              0.9999787788400202
+            ],
+            "right": [
+              -0.0017740021611981098,
+              0.9999983809614895,
+              -0.0003016467016338081
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 0,
+              "depth": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "input": {
+        "name": "held-right-shift-interruption-and-return",
+        "surface": "ellipsoid",
+        "altitude": 50000,
+        "frames": [
+          {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "start",
+                "action": "zoom",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "zoom",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  400,
+                  320
+                ]
+              }
+            ]
+          },
+          {
+            "time": 1017,
+            "events": [
+              {
+                "kind": "move",
+                "action": "look",
+                "from": [
+                  400,
+                  320
+                ],
+                "to": [
+                  410,
+                  330
+                ]
+              }
+            ]
+          },
+          {
+            "time": 1034,
+            "events": [
+              {
+                "kind": "move",
+                "action": "zoom",
+                "from": [
+                  410,
+                  330
+                ],
+                "to": [
+                  420,
+                  350
+                ]
+              }
+            ]
+          },
+          {
+            "time": 1051,
+            "events": [
+              {
+                "kind": "end",
+                "action": "zoom",
+                "time": 1035
+              }
+            ]
+          }
+        ]
+      },
+      "initial": {
+        "position": [
+          6428137,
+          0,
+          0
+        ],
+        "direction": [
+          -1,
+          0,
+          2.220446049250313e-16
+        ],
+        "up": [
+          2.220446049250313e-16,
+          -2.220446049250313e-16,
+          1
+        ],
+        "right": [
+          4.930380657631324e-32,
+          1,
+          2.220446049250313e-16
+        ],
+        "projection": {
+          "kind": "perspective",
+          "fov": 1.0471975511965976,
+          "near": 1,
+          "far": 500000000
+        },
+        "counts": {
+          "ground": 0,
+          "depth": 0
+        }
+      },
+      "steps": [
+        {
+          "frame": {
+            "time": 1000,
+            "events": [
+              {
+                "kind": "start",
+                "action": "zoom",
+                "position": [
+                  400,
+                  300
+                ]
+              },
+              {
+                "kind": "move",
+                "action": "zoom",
+                "from": [
+                  400,
+                  300
+                ],
+                "to": [
+                  400,
+                  320
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              6419803.833333334,
+              0,
+              0
+            ],
+            "direction": [
+              -1,
+              0,
+              2.220446049250313e-16
+            ],
+            "up": [
+              2.220446049250313e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.930380657631324e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 2,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1017,
+            "events": [
+              {
+                "kind": "move",
+                "action": "look",
+                "from": [
+                  400,
+                  320
+                ],
+                "to": [
+                  410,
+                  330
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              6419803.833333334,
+              0,
+              0
+            ],
+            "direction": [
+              -1,
+              0,
+              2.220446049250313e-16
+            ],
+            "up": [
+              2.220446049250313e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.930380657631324e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 2,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1034,
+            "events": [
+              {
+                "kind": "move",
+                "action": "zoom",
+                "from": [
+                  410,
+                  330
+                ],
+                "to": [
+                  420,
+                  350
+                ]
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              6412859.527777778,
+              0,
+              0
+            ],
+            "direction": [
+              -1,
+              0,
+              2.220446049250313e-16
+            ],
+            "up": [
+              2.220446049250313e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.930380657631324e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 4,
+              "depth": 0
+            }
+          }
+        },
+        {
+          "frame": {
+            "time": 1051,
+            "events": [
+              {
+                "kind": "end",
+                "action": "zoom",
+                "time": 1035
+              }
+            ]
+          },
+          "state": {
+            "position": [
+              6410188.526955846,
+              0,
+              0
+            ],
+            "direction": [
+              -1,
+              0,
+              2.220446049250313e-16
+            ],
+            "up": [
+              2.220446049250313e-16,
+              -2.220446049250313e-16,
+              1
+            ],
+            "right": [
+              4.930380657631324e-32,
+              1,
+              2.220446049250313e-16
+            ],
+            "projection": {
+              "kind": "perspective",
+              "fov": 1.0471975511965976,
+              "near": 1,
+              "far": 500000000
+            },
+            "counts": {
+              "ground": 5,
+              "depth": 0
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

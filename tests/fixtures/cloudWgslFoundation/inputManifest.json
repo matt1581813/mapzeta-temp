@@ -1,0 +1,14 @@
+{
+  "version": "original160PlusAppended160PlanetDirections",
+  "count": 320,
+  "originalCount": 160,
+  "appendedCount": 160,
+  "queryStrideFloats": 40,
+  "outputRows": 13,
+  "packedInputPath": "tests/fixtures/cloudWgslFoundation/packedInputs.bin",
+  "packedSha256": "310116e24029ca95a96aa20864a33ce14c01aa82407581b1e175149572210da4",
+  "originalPrefixSha256": "360c755c6fde48f92f3628eff4c3ecd0326b7cc2a0fc76bd00eac2ce9ee61d56",
+  "sourceSha256": "4b18ee15b0a6e7f78b27da398ac9b59a8a1f3df6a82e3a1de390ccebeaadddc9",
+  "purpose": "Original zero-tau paths retained;appended angles and lower-layer heights provide deterministic multi-step extinction coverage without changing density/thresholds.",
+  "appendedWeatherCoordinatePolicy": "actual getGlobeUv(position);original160 keep explicit c.xy;direct2D mip queries unchanged"
+}

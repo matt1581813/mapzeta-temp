@@ -1,0 +1,18 @@
+{
+  "entries": [
+    "tests/render/NativeResidencyState.test.ts",
+    "tests/render/NativeGeometryPool.test.ts",
+    "tests/render/NativeGeometryBank.test.ts",
+    "tests/render/NativeLodState.test.ts",
+    "tests/render/NativeCutTransaction.test.ts",
+    "tests/render/gpu/WebGPUBackend.test.ts",
+    "tests/resource/loaders/NativeStream.test.ts",
+    "tests/resource/loaders/NativeIncremental.test.ts",
+    "tests/resource/loaders/NativeGeometry.test.ts",
+    "tests/resource/loaders/NativeGeometryHttp.test.ts",
+    "tests/resource/loaders/NativeRoot.test.ts",
+    "tests/resource/ResourceWorkerRuntime.test.ts",
+    "tests/render/resources/ResourceClient.test.ts"
+  ],
+  "outputDirectory": ".tmp/.build/nativeResidencyCpu"
+}

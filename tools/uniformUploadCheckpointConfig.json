@@ -1,0 +1,76 @@
+{
+  "directory": "artifacts/migration/uniformUploadRanges",
+  "baseline": "artifacts/migration/presentationAttachment/checkpoint/sourceSnapshot/manifest.json",
+  "regressionProgress": "artifacts/migration/uniformUploadRanges/regressionProgress.json",
+  "freshGates": 4,
+  "reusedGates": 0,
+  "productChanges": [
+    "src/render/features/globe/GlobeSurface.ts",
+    "src/render/globe/imagery/ImagerySurfaceDraw.ts",
+    "src/render/gpu/UniformPageSet.ts"
+  ],
+  "unitLog": "artifacts/migration/uniformUploadRanges/allCpu.log",
+  "strictLog": "artifacts/migration/uniformUploadRanges/typecheckCandidate.log",
+  "nodeTests": 1718,
+  "sceneProtocol": 23,
+  "globalRegression": false,
+  "status": "Sparse surface uniform spans function accepted;whole14module migration/performance remains active",
+  "supplemental": [
+    {
+      "path": "artifacts/migration/uniformUploadRanges/candidate/2026-11-01T04-29-54-353Z/results.json",
+      "expectedStatus": "passed",
+      "scope": "Exactly96native frames;not FPS/GC acceptance"
+    }
+  ],
+  "inventoryUpdates": [
+    {
+      "number": 5,
+      "status": "1718CPU/strict4;bounded surface uniform span accepted with4fresh related native groups;original93Backend remains3equivalent/30APIadaptation/24outsideV1/36pending;RenderBundle and whole-module acceptance open",
+      "component": {
+        "name": "Sparse terrain/imagery uniform-page upload spans",
+        "test": "Existing33page/history plus4new real CPU assertions;native3073slots unchanged and actual clean middle/discard/retry readback;paired96nativeframes/3exactPNG;1718allCPU/strict4/4freshrelatedgates",
+        "implementation": "Optional constructor-admitted span strategy only on two CPU-mirrored128-slot surface owners;stable buffers/addresses/bindings;default adjacent behavior preserved",
+        "source": "src/render/gpu/UniformPageSet.ts",
+        "qualification": "Extra1248/10880bytes perframe measured;not FPS/GC/native-unregister or historical45.16vs7.92 full causal proof"
+      }
+    },
+    {
+      "number": 14,
+      "status": "partial:official native20and bounded native100anomaly plus matched optimized20comparison completed and budgets terminal;stopped-observer fix and96frame upload attribution accepted;optimized100/full14scope/performance audit stillpending",
+      "component": {
+        "name": "Bounded per-frame native uniform upload attribution",
+        "test": "Two fixed ready geographic poses/20local layers/physical2560x1440;16static+32movingframes perpose;raw ranges/stable buffer IDs/original source identities/hostGPU/restore/zero final ledgers",
+        "implementation": "Test-only fixed numeric arrays;source-bound baseline/candidate;no product loop,RPC,timer or additional submission",
+        "source": "tests/browser/uniformUpload/sceneWorker.ts",
+        "qualification": "No new long run;baseline/candidate outside load differs;PNG and calls accepted only,not GPU/FPS/GC gain"
+      }
+    }
+  ],
+  "retainedSources": [
+    "artifacts/migration/uniformUploadRanges/plan.md",
+    "artifacts/migration/uniformUploadRanges/beforePatch/manifest.json",
+    "artifacts/migration/uniformUploadRanges/red/manifest.json",
+    "artifacts/migration/uniformUploadRanges/baseline/2026-11-01T04-22-19-080Z/sourceManifest.json",
+    "artifacts/migration/uniformUploadRanges/candidate/2026-11-01T04-29-54-353Z/sourceManifest.json",
+    "artifacts/migration/uniformUploadRanges/candidateProduct/manifest.json",
+    "artifacts/migration/uniformUploadRanges/comparison.json",
+    "tools/recordMigrationCheckpoint.mjs",
+    "docs/acceptance/uniformUploadRanges.md"
+  ],
+  "unfavorableEvidence": [
+    "artifacts/migration/uniformUploadRanges/typecheckFirst.log",
+    "artifacts/migration/uniformUploadRanges/cpuRed.log",
+    "artifacts/migration/uniformUploadRanges/nativeRed.log",
+    "artifacts/migration/uniformPages/browser/2026-11-01T04-27-28-007Z/results.json",
+    "artifacts/migration/uniformUploadRanges/comparison.json"
+  ],
+  "notRun": [
+    "No full native109-group regression rerun;four related groups only",
+    "Original93Backend/whole14module completion not established;36Backend cases and RenderBundle remain",
+    "No additional terminated20/native windows or new100layer performance run",
+    "No new FPS/percentiles/GC/native unregister/ACK causality acceptance",
+    "No low-device performance or129layer tests"
+  ],
+  "rollback": "Restore the three product sources from artifacts/migration/uniformUploadRanges/beforePatch/manifest.json and rebuild all ordinary entries;restore its unit/native/runner bytes for test rollback;keep failures and diagnostic evidence.",
+  "baselineQualification": "Prior presentationAttachment checkpoint covers its declared complete directories;new nonproduct paths in this snapshot include the intervening stopped-observer slice and diagnostic/test work,not all are new in this product patch. Exact product changes are the three asserted paths."
+}

@@ -1,0 +1,12 @@
+{
+  "outputDirectory":"artifacts/migration/performance/nativeSweep/retirementFollowup/browser",
+  "profiles":[{"name":"formalWorker","probed":false,"trace":true}],
+  "testName":"呈现纹理退休后原生定位 · 正式Worker · 60秒静止＋120秒移动",
+  "layerCount":20,"targetFrameRate":240,"pipeline":"unreal","antiAliasing":"taa",
+  "longitude":105,"latitude":25,"altitude":10000000,
+  "imageryUrl":"https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  "layerAlpha":0.5,"maximumLevel":18,"initialTimeoutMs":360000,
+  "stationaryMs":60000,"movingMs":120000,"recoveryTimeoutMs":180000,"readinessSamples":3,"entryGpuLimit":60,
+  "nativeFrameEvents":true,"capturePresentation":true,"traceAfterReady":true,"traceBufferSizeInKb":262144,
+  "nativeCaptureConfig":"artifacts/migration/performance/nativeSweep/retirementFollowup/captureConfig.json"
+}

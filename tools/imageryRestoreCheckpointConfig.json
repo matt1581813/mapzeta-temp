@@ -1,0 +1,77 @@
+{
+  "directory": "artifacts/migration/imageryCompositionRestore",
+  "baseline": "artifacts/migration/imageryBatchReplay/checkpoint/sourceSnapshot/manifest.json",
+  "regressionProgress": "artifacts/migration/pureImageryClock/regression/progress.json",
+  "freshGates": 4,
+  "reusedGates": 0,
+  "productChanges": ["src/render/features/environment/NaturalEnvironment.ts"],
+  "unitLog": "artifacts/migration/pureImageryClock/allCpu.log",
+  "strictLog": "artifacts/migration/imageryCompositionRestore/typecheck.log",
+  "nodeTests": 1761,
+  "sceneProtocol": 23,
+  "globalRegression": false,
+  "status": "Actual-consumer dispatch and original100-20-1-100 FP16 restoration accepted:1761CPU/strict4/threeisolatedentries/fourfreshregressions/twocurrentnativefunctionaldiagnostics;M14performance/currentdistribution remainopen",
+  "supplemental": [
+    {"path":"artifacts/migration/pureImageryClock/candidate/runs/2026-11-01T18-12-33-974Z/results.json","expectedStatus":"passed_native_consumer_gate"},
+    {"path":"artifacts/migration/imageryCompositionRestore/runs/2026-11-01T18-39-46-337Z/results.json","expectedStatus":"passed_original_restore_functional"}
+  ],
+  "inventoryUpdates": [
+    {
+      "number":10,
+      "status":"functional:original100restoration nowpasses actualsource/batch changes within original2level threshold;overallperformance separate",
+      "component":{
+        "name":"Postpatch original100-20-1-100 source/batch restoration",
+        "test":"2560x1440;actual121to2selecteddraws/2644to526scene;30sources/arrays/all9mips/UBO/nativebinding match;fullRGBAmax1/probe0/ledger0/twoWorkerclose",
+        "implementation":"Original productionViewer/Scene/Resource/Offscreen/nativeRAF/submit;real publiclayer visibility transitions;noShader/scheduler change in this functional gate",
+        "source":"tools/runImageryCompositionRestore.mjs",
+        "qualification":"M10.4/M10.5functional restoration gapclosed. SelectedtileGPUbytes only,notallScene texels or fullcausal attribution of every oldfailedpixel. No FPS/GC acceptance."
+      }
+    },
+    {
+      "number":14,
+      "status":"partial:currentfunctionalrestoration/consumerdispatch accepted;M14.3/M14.4/M14.5performance andcurrentpackaging remainopen",
+      "component":{
+        "name":"Source-bound consumer dispatch and Worker-authority continuation",
+        "test":"Real advancingClock fivecalltypes0/32/32/0 acrossraw/lit/retained/raw;1761CPU/strict4/fourfreshnative plusoriginal100functional",
+        "implementation":"OneNaturalEnvironment work-dispatch edit/coreunchanged;main19/0render/0resource,Scene0main/194render/0resource,Resource0main/0render/8resource",
+        "source":"src/render/features/environment/NaturalEnvironment.ts",
+        "qualification":"Userreconfirmed SceneWorker soleScene/Camera/LOD/GPU/Shader/HDR-TAA/nativeRAF/submit2026-11-02. No currentperformance/GC/nativeUnregister/ACK or mobile60claim;olderprivatepackages predate rendererchanges."
+      }
+    }
+  ],
+  "retainedSources": [
+    "AGENTS.md",
+    "artifacts/migration/finalReleaseAudit/continuation.json",
+    "artifacts/migration/finalReleaseAudit/requirementReview.json",
+    "artifacts/migration/pureImageryClock/plan.md",
+    "artifacts/migration/pureImageryClock/beforePatch/NaturalEnvironment.ts",
+    "artifacts/migration/pureImageryClock/typecheckProbe.log",
+    "artifacts/migration/pureImageryClock/typecheckProbeCorrected.log",
+    "artifacts/migration/pureImageryClock/baseline/budget.json",
+    "artifacts/migration/pureImageryClock/candidate/budget.json",
+    "artifacts/migration/pureImageryClock/baseline/runs/2026-11-01T18-10-37-809Z/results.json",
+    "artifacts/migration/pureImageryClock/candidate/runs/2026-11-01T18-12-33-974Z/results.json",
+    "artifacts/migration/pureImageryClock/candidate/runs/2026-11-01T18-12-33-974Z/testBuildMetadata.json",
+    "artifacts/migration/imageryCompositionRestore/plan.md",
+    "artifacts/migration/imageryCompositionRestore/budget.json",
+    "artifacts/migration/imageryCompositionRestore/runs/2026-11-01T18-39-46-337Z/results.json",
+    "artifacts/migration/imageryCompositionRestore/runs/2026-11-01T18-39-46-337Z/testBuildMetadata.json"
+  ],
+  "unfavorableEvidence": [
+    "artifacts/migration/pureImageryClock/typecheckProbe.log",
+    "artifacts/migration/pureImageryClock/baseline/runs/2026-11-01T18-10-37-809Z/results.json",
+    "artifacts/migration/imageryGpuWorkload/runs/2026-11-01T14-20-14-058Z/results.json",
+    "artifacts/migration/imageryBatchReplay/runs/2026-11-01T17-02-03-380Z/results.json",
+    "artifacts/migration/optimizedCesiumHundredComparison/performanceSummary.json"
+  ],
+  "notRun": [
+    "Fourcurrentfresh native regressions andtwoadditional currentdiagnostics;notfresh113global",
+    "No repeated terminated large-input baseline/candidate/selfcheck/liveprobe/GPUWorkload/gray/RGB/20/native/uniform96/100long budgets;no129",
+    "WholeScene desiredinputs/nativeparents exported;only oneactualtile GPUtexels/UBO read,not wholeSceneGPUgeometry/texels",
+    "Conditional destroy/readd99 notrun because originalrestoration alreadychangedsources ANDbatches",
+    "No currentFPS/GC/CPU-GPUperformance/tail/nativeUnregister-ACK/mobile60acceptance",
+    "CurrentSDK/core independentpackage verification remainsrequired;oldarchives are prepatch"
+  ],
+  "rollback":"First protect laterchanges;restore onlyNaturalEnvironment.ts from pureImageryClock/beforePatch for thisconsumerdispatch slice,or thethreeolderproductfiles from imageryBatchReplay/beforePatch for precision repair. Keepfailures/rawbytes. No rollback/deletion/commit/push performed;oldCesium readonly.",
+  "baselineQualification":"LatestbatchReplay2020file/492product-core checkpoint;onefurtherNaturalEnvironmentconsumerdispatch edit. Its1761CPU/strict4/fourfreshnative plus original100workflow are current;historical longperformance/packaging are not."
+}

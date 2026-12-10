@@ -1,0 +1,27 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>MapZeta 均匀体积基础验收</title><link rel="icon" href="data:,"><style>body{margin:0;background:#17202a;color:white;font:14px sans-serif}#label{padding:12px}#stage{width:129px;height:129px}</style>
+<div id="label">MapZeta · 均匀体积 · 解析功能测试 · 大气关闭 / TAA Off · 非性能测试</div><div id="stage"></div>
+<script type="module">
+const NativeWorker=Worker,pending=new Map();let sequence=0,finish;
+window.retired=new Promise(resolve=>{finish=resolve;});window.errors=[];
+window.Worker=class extends NativeWorker{
+  /** Route test replies outside the public protocol while preserving the real Worker transport. */
+  constructor(url,options){super(url,options);if(options?.name==='MapZeta Scene'){window.sceneWorker=this;let consumer;this.addEventListener('message',event=>{const data=event.data;if(data.__volumeFinal){finish(data.state);return;}if(data.__volumeReply){const p=pending.get(data.__volumeReply);pending.delete(data.__volumeReply);if(data.error)p.reject(new Error(data.error));else p.resolve(data.result);return;}consumer?.(event);});Object.defineProperty(this,'onmessage',{get:()=>consumer,set:value=>{consumer=value;}});}}
+};
+window.m=await import('/dist/mapzeta.js');
+/** Explicit finite test requests,never a rendering or per-frame polling driver. */
+window.probe=(operation,count)=>new Promise((resolve,reject)=>{const id=++sequence;pending.set(id,{resolve,reject});sceneWorker.postMessage({__volumeProbe:true,id,operation,count});});
+/** Use the ordinary public Viewer and actual production Scene/Resource runtime. */
+window.initialize=async(probeEnabled=true,globe=false,startWithVolume=false)=>{
+ const options={width:129,height:129,pixelRatio:1,globe:false,clearColor:[1,1,1,1],rendering:{targetFrameRate:240},clock:{shouldAnimate:false},hdrConfiguration:{enabled:true,pipeline:'cesium',cesium:{gamma:1,exposure:1,tonemapper:'REINHARD'}},environment:{volumes:[]},camera:{view:{destination:{x:6378137+30,y:0,z:0},orientation:{direction:{x:-1,y:0,z:0},up:{x:0,y:0,z:1}}},projection:{kind:'perspective',fov:Math.PI/3,near:.1,far:10000000}}};
+ options.globe=globe;if(globe){options.camera.view.destination.x=6378137+2000000;options.camera.projection.far=20000000;}if(startWithVolume)options.environment.volumes=[box()];
+ if(probeEnabled)options.workerBaseUrl='/testAssets/volumeFoundation/';window.viewer=await m.Viewer.create('stage',options);
+ for(const name of ['error','environmenterror','hdrerror','antiAliasingerror'])viewer.addEventListener(name,event=>errors.push(event.message??event.detail?.message??name));
+ await window.readyEnvironment();return viewer.inspect();
+};
+/** Wait for explicit configuration adoption,within the host watchdog. */
+window.readyEnvironment=async()=>{for(let i=0;i<900;i++){const state=await viewer.inspect();if(state.environment?.status==='failed'||state.hdr?.status==='failed')throw new Error(JSON.stringify(state));if(['ready','disabled'].includes(state.environment?.status)&&state.hdr?.status==='ready')return state;await new Promise(requestAnimationFrame);}throw new Error('Environment adoption timed out');};
+/** Build a world-aligned affine box around an ECEF anchor;world metre axes make the analytic path independent of ENU helpers. */
+window.box=(x=6378137,sigma=.1,albedo=[0,0,0],dimensions=[10,10,10])=>({modelMatrix:m.Matrix4.fromTranslation(new m.Cartesian3(x,0,0)),dimensions,extinctionPerMeter:sigma,scatteringAlbedo:albedo});
+/** Apply real configuration and await its accepted native frame. */
+window.setVolumes=async(volumes,extra={})=>{await viewer.scene.configureEnvironment({volumes,...extra});return readyEnvironment();};
+</script></html>

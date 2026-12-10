@@ -1,0 +1,20 @@
+{
+  "taskDirectory": ".ai/subagents_tasks/2026-11-15/nanite-full03-comparison",
+  "outputDirectory": "C:/gitcode/web/mapzeta/artifacts/migration/naniteFull03Benchmark",
+  "catalogFile": "D:/aitmp/mapzeta-nanite/artifacts/migration/naniteWebFull03Data/catalog.json",
+  "workingSetPlan": ".ai/subagents_tasks/2026-11-15/nanite-full03-comparison/workingSetPlanWithGroups.json",
+  "ueBaseline": "D:/aitmp/mapzeta-nanite/artifacts/migration/naniteUe/2026-11-12-transparency59-model-performance/performance-comparison.json",
+  "browserExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "maximumBrowserRuns": 1,
+  "constantAxisControls": [
+    {
+      "resource": "mesh154",
+      "page": 0,
+      "expected": 0.04999999701976776
+    }
+  ],
+  "timeoutMs": 240000,
+  "maximumEvidenceBytes": 134217728,
+  "maximumChromePrivateBytes": 8589934592,
+  "runName": "authorizedRecovery"
+}

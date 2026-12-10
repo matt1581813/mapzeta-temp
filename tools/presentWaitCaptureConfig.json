@@ -1,0 +1,17 @@
+{
+  "mode": "present-wait",
+  "outputDirectory": "artifacts/migration/performance/nativeSweep/presentWaitCapture",
+  "buildDirectory": ".tmp/.build/presentWaitCapture",
+  "candidateManifest": "artifacts/migration/performance/temporalDisplayFusion/candidateManifest.json",
+  "warmupMs": 5000,
+  "prehistoryMs": 2000,
+  "maximumWindowMs": 55000,
+  "initializationTimeoutMs": 30000,
+  "traceExportDeadlineMs": 30000,
+  "browserDeadlineMs": 180000,
+  "nativeDeadlineMs": 60000,
+  "nativeMergeDeadlineMs": 240000,
+  "maximumTraceBytes": 134217728,
+  "maximumNativeBytes": 1073741824,
+  "nativeObjectTypesAvailable": false
+}

@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MapZeta Unified Single-Layer Cloud Lab (M2)</title>
+    <link rel="stylesheet" href="/lab.css" />
+  </head>
+  <body>
+    <canvas id="viewport"></canvas>
+
+    <div id="viewport-badge" role="status">UnifiedCloud M2 | initializing WebGPU Scene Worker…</div>
+    <div id="error-banner" role="alert"></div>
+
+    <button id="hud-toggle" type="button">隐藏面板</button>
+
+    <aside id="hud-panel" aria-label="云场控制面板">
+      <header class="hud-header">
+        <div>
+          <h1>统一云场实验台 · M2</h1>
+          <p class="subtitle">three-geospatial × Nubis × 英雄VDB + 高空薄云</p>
+        </div>
+        <button id="btn-reset" type="button" class="mini-btn">全部重置</button>
+      </header>
+
+      <section class="hud-section timing-card">
+        <div class="timing-hero">
+          <div>
+            <div class="stat-label">低云耗时 (march + resolve)</div>
+            <div id="stat-cloud-budget" class="stat-sub">预算 ≤ 5.0 ms</div>
+          </div>
+          <div id="stat-cloud-total" class="stat-val neutral">—</div>
+        </div>
+        <div class="stat-grid">
+          <div class="stat-cell"><span>march</span><strong id="stat-march">—</strong></div>
+          <div class="stat-cell"><span>resolve</span><strong id="stat-resolve">—</strong></div>
+          <div class="stat-cell"><span>大气 standard*</span><strong id="stat-atmo">—</strong></div>
+          <div class="stat-cell"><span>composite*</span><strong id="stat-composite">—</strong></div>
+          <div class="stat-cell wide"><span>Teacher MC*</span><strong id="stat-teacher">未启用</strong></div>
+          <div class="stat-cell"><span>总 GPU 跨度</span><strong id="stat-span">—</strong></div>
+          <div class="stat-cell"><span>提交帧率</span><strong id="stat-fps">—</strong></div>
+          <div class="stat-cell"><span>CPU 编码</span><strong id="stat-cpu">—</strong></div>
+          <div class="stat-cell"><span>日间月球</span><strong id="stat-moon">—</strong></div>
+          <div class="stat-cell wide"><span>GPU 资源</span><strong id="stat-res">—</strong></div>
+          <div class="stat-cell wide"><span>GPU 适配器</span><strong id="stat-gpu">—</strong></div>
+        </div>
+        <p class="footnote">* 大气 (standard)、composite (降噪+高空云) 与 Teacher MC 单独统计，不计入低云 1/3/5 ms 预算。</p>
+      </section>
+
+      <section class="hud-section">
+        <div class="chip-grid cols-2">
+          <button id="btn-low-toggle" type="button" class="chip active">低空积云: 显示</button>
+          <button id="btn-high-toggle" type="button" class="chip active">高空薄云: 显示</button>
+        </div>
+        <nav class="tab-bar" role="tablist" aria-label="参数分页">
+          <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="low">低空积云</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="high">高空薄云</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="global">全局 / 视角</button>
+        </nav>
+      </section>
+
+      <div id="tab-low" class="tab-pane active" role="tabpanel">
+        <section class="hud-section">
+          <h2>低空云系 · WMO 气象分类</h2>
+          <div class="sub-label">小片云 · 局地对流积云 (1.0–5.4 km)</div>
+          <div class="chip-grid cols-3">
+            <button type="button" class="chip" data-lowregime="cumulusHumilis">淡积云</button>
+            <button type="button" class="chip active" data-lowregime="cumulusMediocris">中积云群</button>
+            <button type="button" class="chip" data-lowregime="cumulusCongestus">浓积云塔</button>
+          </div>
+          <div class="sub-label mt-8">大片云 · 中尺度成片云系 (0.65–2.6 km)</div>
+          <div class="chip-grid cols-3">
+            <button type="button" class="chip" data-lowregime="stratocumulus">成片层积云</button>
+            <button type="button" class="chip" data-lowregime="cumulusRadiatus">辐辏云街</button>
+            <button type="button" class="chip" data-lowregime="stratusOvercast">蔽光层云幕</button>
+          </div>
+          <p class="footnote">按 WMO 低云物理高度、3D 下垂云枕与连续叠层云底（高位主云幕 + 贴合下垂云枕）建模，大片云整体伸缩不碎裂。</p>
+        </section>
+
+        <section id="sec-low-sliders" class="hud-section">
+          <div class="section-head">
+            <h2 id="low-sliders-title">低空云 · 中积云群 (Cu mediocris)</h2>
+            <div class="head-actions">
+              <span id="low-sliders-tag" class="section-tag">已启用</span>
+              <button id="btn-low-reset" type="button" class="mini-btn" title="重置当前低空云为标准物理默认值，不动高空云">默认物理</button>
+            </div>
+          </div>
+          <div class="sub-label">宏观高度 &amp; 尺度</div>
+          <div id="low-macro-sliders" class="slider-list"></div>
+          <div class="sub-label mt-8">形态雕刻（仅低云）</div>
+          <div id="low-morph-sliders" class="slider-list"></div>
+          <div class="sub-label mt-8">光照 &amp; 边界层风（仅低云）</div>
+          <div id="low-light-sliders" class="slider-list"></div>
+        </section>
+      </div>
+
+      <div id="tab-high" class="tab-pane" role="tabpanel">
+        <section class="hud-section">
+          <h2>高空云系 · WMO 气象分类</h2>
+          <button type="button" class="chip full-width active" data-highpack="synoptic">
+            锋面急流综合云系（推荐）
+          </button>
+          <div class="sub-label mt-8">中高云 · 高积云属 (4.6–5.2 km)</div>
+          <div class="chip-grid cols-3">
+            <button type="button" class="chip" data-highpack="altocumulusRadiatus">辐辏高积云</button>
+            <button type="button" class="chip" data-highpack="altocumulusFrontal">锋面高积云</button>
+            <button type="button" class="chip" data-highpack="altocumulusUndulatus">波状高积云</button>
+          </div>
+          <div class="sub-label mt-8">高云 · 卷云 / 卷层云属 (8.2–10.2 km)</div>
+          <div class="chip-grid cols-2">
+            <button type="button" class="chip" data-highpack="cirrostratusFibratus">毛卷层云</button>
+            <button type="button" class="chip" data-highpack="cirrusVertebratus">羽状毛卷云</button>
+          </div>
+          <p class="footnote">综合云系以 200–550 km 锋面气旋序列组织急流辐辏带、3D 冰晶尾幡、局地重力波包与高低云日光投影。</p>
+        </section>
+
+        <section id="sec-high-sliders" class="hud-section">
+          <div class="section-head">
+            <h2 id="high-sliders-title">高空云 · 锋面急流综合云系</h2>
+            <div class="head-actions">
+              <span id="high-sliders-tag" class="section-tag">已启用</span>
+              <button id="btn-ue59-raw" type="button" class="mini-btn" title="重置当前高空云为标准物理默认值，不动低空积云">默认物理</button>
+            </div>
+          </div>
+          <div class="sub-label">球壳覆盖 · 高度 · 独立周期</div>
+          <div id="high-shell-sliders" class="slider-list"></div>
+          <div class="sub-label mt-8">形态雕刻（仅高云）</div>
+          <div id="high-morph-sliders" class="slider-list"></div>
+          <div class="sub-label mt-8">光照 &amp; 独立急流风（仅高云）</div>
+          <div id="high-light-sliders" class="slider-list"></div>
+        </section>
+      </div>
+
+      <div id="tab-global" class="tab-pane" role="tabpanel">
+        <section class="hud-section">
+          <h2>视角预设（自然物理高度与 FOV）</h2>
+          <div id="camera-presets" class="chip-grid cols-2"></div>
+          <button id="btn-motion" type="button" class="chip full-width">开启横移测试</button>
+        </section>
+
+        <section class="hud-section">
+          <h2>昼夜时段</h2>
+          <div id="time-presets" class="chip-grid cols-3"></div>
+        </section>
+
+        <section class="hud-section">
+          <div class="section-head">
+            <h2>太阳光学与风格</h2>
+            <button id="btn-sun-reset" type="button" class="mini-btn" title="恢复海洋港口默认物理太阳参数">默认物理</button>
+          </div>
+          <div class="sub-label">物理气象（严格 1.0× 天文日盘）</div>
+          <div id="sun-presets-physical" class="chip-grid cols-3">
+            <button type="button" class="chip active" data-sunpreset="harborMarine">海洋港口</button>
+            <button type="button" class="chip" data-sunpreset="alpineClear">高原干洁</button>
+            <button type="button" class="chip" data-sunpreset="humidHaze">闷湿雾霾</button>
+          </div>
+          <div class="sub-label mt-8">摄影 / 电影风格（观感补偿与调色）</div>
+          <div id="sun-presets-stylized" class="chip-grid cols-3">
+            <button type="button" class="chip" data-sunpreset="telephotoHero">长焦大落日</button>
+            <button type="button" class="chip" data-sunpreset="crimsonDusk">绯红残阳</button>
+            <button type="button" class="chip" data-sunpreset="nordicCrisp">北欧清冷</button>
+          </div>
+          <p id="sun-preset-desc" class="footnote mt-6"></p>
+          <div id="sun-optics-sliders" class="slider-list mt-6"></div>
+        </section>
+
+        <section class="hud-section">
+          <div class="section-head">
+            <h2>月亮光学与风格</h2>
+            <button id="btn-moon-reset" type="button" class="mini-btn" title="恢复清辉满月默认物理参数">默认物理</button>
+          </div>
+          <div class="sub-label">物理天文气象（严格 1.0× 天文月盘）</div>
+          <div id="moon-presets-physical" class="chip-grid cols-3">
+            <button type="button" class="chip active" data-moonpreset="clearFullMoon">清辉满月</button>
+            <button type="button" class="chip" data-moonpreset="cirrusHaloMoon">卷云月晕</button>
+            <button type="button" class="chip" data-moonpreset="harvestHorizon">丰收低月</button>
+          </div>
+          <div class="sub-label mt-8">摄影 / 电影风格（大月盘、月食与月相）</div>
+          <div id="moon-presets-stylized" class="chip-grid cols-3">
+            <button type="button" class="chip" data-moonpreset="superMoonHero">超级满月</button>
+            <button type="button" class="chip" data-moonpreset="bloodEclipseMoon">绯红血月</button>
+            <button type="button" class="chip" data-moonpreset="crescentSilver">峨眉银钩</button>
+          </div>
+          <p id="moon-preset-desc" class="footnote mt-6"></p>
+          <div id="moon-optics-sliders" class="slider-list mt-6"></div>
+        </section>
+
+        <section class="hud-section">
+          <h2>质量档位</h2>
+          <div class="chip-grid cols-2">
+            <button type="button" class="chip" data-quality="low">低档 ≤1 ms (4×4)</button>
+            <button type="button" class="chip" data-quality="medium">中档 ≤3 ms (4×4)</button>
+            <button type="button" class="chip" data-quality="high">高档 ≤5 ms (2×2)</button>
+            <button type="button" class="chip" data-quality="reference">真值 1×1 (无历史)</button>
+          </div>
+        </section>
+
+        <section class="hud-section">
+          <h2>低云光照后端 (共享同一密度场)</h2>
+          <div class="chip-grid cols-3">
+            <button type="button" class="chip" data-lighting="analytic">Analytic</button>
+            <button type="button" class="chip" data-lighting="teacher">Teacher MC*</button>
+            <button type="button" class="chip" data-lighting="student">Student (M3)</button>
+          </div>
+          <div id="global-sliders" class="slider-list mt-6"></div>
+        </section>
+
+        <section class="hud-section">
+          <h2>色调映射 &amp; 曝光</h2>
+          <div class="chip-grid cols-3">
+            <button type="button" class="chip" data-tone="agx">AgX</button>
+            <button type="button" class="chip" data-tone="cesiumAces">ACES</button>
+            <button type="button" class="chip" data-tone="ueFilmic">UE Filmic</button>
+          </div>
+          <div class="chip-grid cols-2 mt-6">
+            <button type="button" class="chip" data-exposure="auto">自动曝光</button>
+            <button type="button" class="chip" data-exposure="fixed">固定 EV100</button>
+          </div>
+          <label class="slider-row mt-6">
+            <div class="slider-head">
+              <span>EV100 (−6 夜 ~ 18 强光)</span>
+              <span id="val-ev" class="slider-val">auto</span>
+            </div>
+            <input id="slider-ev" type="range" min="-6" max="18" step="0.1" value="13.6" />
+          </label>
+        </section>
+      </div>
+
+      <footer class="hud-footer">左键拖拽转向 · 滚轮升降 · WASD/QE 飞行 (Shift 加速)</footer>
+    </aside>
+
+    <script type="module" src="/build/main.js"></script>
+  </body>
+</html>

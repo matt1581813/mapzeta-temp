@@ -1,0 +1,7 @@
+{
+  "outputDirectory":"artifacts/migration/timeline/browser",
+  "buildDirectory":".tmp/.build/timeline/product",
+  "browserExecutable":"C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "browserDeadlineMs":90000,
+  "maximumBrowserRuns":1
+}

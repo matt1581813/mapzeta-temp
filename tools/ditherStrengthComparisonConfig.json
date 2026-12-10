@@ -1,0 +1,8 @@
+{
+  "outputDirectory": "artifacts/migration/ditherStrengthComparison",
+  "testName": "8位抖动强度对照 · 原强度/半强度/四分之一",
+  "modes": ["blue8", "blueHalf8", "blueQuarter8", "blue8Restore"],
+  "restoreFrom": "blue8",
+  "ditherStrengthComparison": true,
+  "measureMs": 10000
+}

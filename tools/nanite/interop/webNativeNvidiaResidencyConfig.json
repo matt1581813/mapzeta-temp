@@ -1,0 +1,14 @@
+{
+  "encodedDirectory": "D:/aitmp/mapzeta-nanite/artifacts/migration/naniteUe/2026-11-12-streaming-format-chunks/encoded",
+  "sidecarDirectory": "D:/aitmp/mapzeta-nanite/artifacts/migration/naniteUe/2026-11-13-native-runtime-lod/sidecars",
+  "baselineDirectory": "D:/aitmp/mapzeta-nanite/artifacts/migration/naniteUe/2026-11-13-native-lod-foundation",
+  "outputDirectory": "D:/aitmp/mapzeta-nanite/artifacts/migration/naniteUe/2026-11-15-native-nvidia-residency",
+  "sourceOracle": {"file":"C:/gitcode/web/mapzeta/artifacts/migration/naniteUe/2026-11-10-03/assets/spatial32-parts/part03.glb"},
+  "browserExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "requiredVendor": "nvidia",
+  "width": 2560,
+  "height": 1440,
+  "timeoutMs": 240000,
+  "maximumPreparations": 1,
+  "maximumBrowserRuns": 1
+}

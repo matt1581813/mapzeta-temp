@@ -1,0 +1,11 @@
+{
+  "mode":"functional",
+  "testName":"原生Cesium1.146 控制页功能验收（非性能样本）",
+  "outputDirectory":"artifacts/migration/nativeCesiumComparison/functional",
+  "productBaseline":"artifacts/migration/imageryProfileResidency/checkpoint/sourceSnapshot/manifest.json",
+  "width":128,"height":128,"layerCount":1,"layerAlpha":1,"maximumLevel":0,
+  "longitude":0,"latitude":0,"altitude":12756274,
+  "imageryUrl":"https://functional.invalid/{z}/{y}/{x}.png",
+  "initialTimeoutMs":30000,"stationaryMs":500,"movingMs":1500,"recoveryTimeoutMs":30000,
+  "entryGpuLimit":60
+}

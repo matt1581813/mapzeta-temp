@@ -1,0 +1,33 @@
+{
+  "outputDirectory": "artifacts/migration/performance/gpuFactoryAblation/calibrationStatic",
+  "targetFrameRate": 240,
+  "pipeline": "cesium",
+  "antiAliasing": "off",
+  "longitude": 105,
+  "latitude": 25,
+  "altitude": 10000000,
+  "imageryUrl": "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  "maximumLevel": 2,
+  "initialTimeoutMs": 60000,
+  "stationaryMs": 2000,
+  "movingMs": 2000,
+  "recoveryTimeoutMs": 60000,
+  "entryGpuLimit": 60,
+  "readinessSamples": 3,
+  "nativeFrameEvents": true,
+  "captureStationaryImage": true,
+  "profiles": [
+    {
+      "name": "factoryCountersOn",
+      "probed": true,
+      "trace": true,
+      "gpuFactoryCounters": true
+    },
+    {
+      "name": "factoryCountersOff",
+      "probed": true,
+      "trace": true,
+      "gpuFactoryCounters": false
+    }
+  ]
+}

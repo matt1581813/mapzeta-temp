@@ -1,0 +1,35 @@
+{
+  "outputDirectory": "artifacts/migration/atmosphereQualityFarCompare/runs",
+  "testName": "大气三档对照 2026-11-07 · 远景1万公里 · 不断网",
+  "phasePrefix": "当前档位",
+  "targetFrameRate": 240,
+  "pipeline": "unreal",
+  "antiAliasing": "taa",
+  "longitude": 105,
+  "latitude": 25,
+  "altitude": 10000000,
+  "imageryUrl": "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  "layerCount": 20,
+  "layerAlpha": 0.5,
+  "maximumLevel": 18,
+  "quality": "standard",
+  "maximumMs": 600000,
+  "readyTimeoutMs": 180000,
+  "settleMs": 1500,
+  "states": [
+    {
+      "name": "standard",
+      "expectedLighting": true
+    },
+    {
+      "name": "low",
+      "quality": "low",
+      "expectedLighting": true
+    },
+    {
+      "name": "high",
+      "quality": "high",
+      "expectedLighting": true
+    }
+  ]
+}

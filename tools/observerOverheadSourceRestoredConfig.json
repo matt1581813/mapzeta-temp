@@ -1,0 +1,50 @@
+{
+  "outputDirectory": "artifacts/migration/performance/observerOverheadSourceRestored",
+  "targetFrameRate": 240,
+  "pipeline": "cesium",
+  "antiAliasing": "off",
+  "longitude": 105,
+  "latitude": 25,
+  "altitude": 10000000,
+  "imageryUrl": "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  "maximumLevel": 2,
+  "initialTimeoutMs": 60000,
+  "stationaryMs": 10000,
+  "movingMs": 10000,
+  "recoveryTimeoutMs": 60000,
+  "entryGpuLimit": 60,
+  "readinessSamples": 3,
+  "profiles": [
+    {
+      "name": "ordinaryBoundaryA",
+      "probed": false,
+      "trace": false
+    },
+    {
+      "name": "ordinaryTraceA",
+      "probed": false,
+      "trace": true
+    },
+    {
+      "name": "probedTraceA",
+      "probed": true,
+      "trace": true
+    },
+    {
+      "name": "probedTraceB",
+      "probed": true,
+      "trace": true
+    },
+    {
+      "name": "ordinaryTraceB",
+      "probed": false,
+      "trace": true
+    },
+    {
+      "name": "ordinaryBoundaryB",
+      "probed": false,
+      "trace": false
+    }
+  ],
+  "replacesUnqualifiedCohort": "artifacts/migration/performance/observerOverhead/progress.json"
+}

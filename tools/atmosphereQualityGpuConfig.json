@@ -1,0 +1,20 @@
+{
+  "outputDirectory": "artifacts/migration/atmosphereQualityGpu",
+  "testName": "大气三档GPU短对照 · 20层 · 正式Worker",
+  "qualities": ["low", "standard", "high"],
+  "measureMs": 10000,
+  "warmupMs": 2000,
+  "restoreMs": 5000,
+  "readyTimeoutMs": 180000,
+  "watchdogMs": 420000,
+  "longitude": 105,
+  "latitude": 25,
+  "altitude": 10000000,
+  "layerCount": 20,
+  "layerAlpha": 0.5,
+  "maximumLevel": 18,
+  "imageryUrl": "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  "pipeline": "unreal",
+  "antiAliasing": "taa",
+  "targetFrameRate": 240
+}

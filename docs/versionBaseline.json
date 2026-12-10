@@ -1,0 +1,217 @@
+{
+  "schemaVersion": 1,
+  "recordedDate": "2026-10-27",
+  "timezone": "Asia/Shanghai",
+  "project": "MapZeta",
+  "workspace": "C:/gitcode/web/mapzeta",
+  "implementationState": "Currentfunctional andprivateSDK-core accepted,current20-100metrics complete,strictperformance remainsopen",
+  "implementationPlan": {
+    "sourceLanguage": "TypeScript",
+    "typeChecking": "strict",
+    "runtimeModules": "JavaScript ESM",
+    "shaderLanguage": "WGSL",
+    "sourceRoots": [
+      "main",
+      "render",
+      "resource",
+      "shared"
+    ],
+    "shaderOrganization": "Feature-local WGSL plus shared render/gpu/shaderLibrary",
+    "wasm": "Future measured batch-compute migration; not implemented",
+    "compilerVersion": "7.0.2",
+    "toolVersions": {
+      "@types/node": "24.19.2",
+      "@webgpu/types": "0.1.74",
+      "esbuild": "0.28.2",
+      "playwright-core": "1.64.1",
+      "typescript": "7.0.2",
+      "jasmine-core": "7.0.2"
+    }
+  },
+  "scopeAuthority": "Rebuild the features accepted by the user in this conversation; implementation order must not reduce first-release scope.",
+  "upstreamReference": {
+    "repository": "https://github.com/CesiumGS/cesium",
+    "packageVersion": "1.146.0",
+    "tag": "1.146",
+    "tagObject": "b90bf5fa30c8f573072181165c9462d987e26580",
+    "commit": "b8d3a36fe98a3e432eb89253c95d5f20e605e0f1",
+    "releaseUrl": "https://github.com/CesiumGS/cesium/releases/tag/1.146",
+    "role": "Algorithms, behavior and common API concepts; not a directory template or full compatibility certification."
+  },
+  "mathDependency": {
+    "name": "@cesium/core",
+    "version": "0.1.0-mapzeta.3",
+    "license": "Apache-2.0",
+    "nodeRequirement": ">=22.0.0",
+    "tarball": "https://registry.npmjs.org/@cesium/core/-/core-0.1.0.tgz",
+    "registryIntegrity": "sha512-SD5H3dnWMIiJs04YQnV71ziFzAKcigPEwUFUv9mCX7Y0X7wZXgxGvNz4NCqmoVqHqfSQgdTDzP52fRHl7Jthpg==",
+    "integrityStatus": "official 0.1.0 bytes and original registry integrity retained in packages/cesiumCore/provenance.json; local workspace and independent packed install verified separately",
+    "installationState": "local npm workspace; maintained derivative, not an official release",
+    "declaredRuntimeDependencies": {
+      "earcut": "3.0.2",
+      "mersenne-twister": "1.1.0",
+      "urijs": "1.19.7"
+    },
+    "compatibilityDependencies": {
+      "mersenne-twister": "1.1.0",
+      "urijs": "1.19.7",
+      "earcut": "3.0.2"
+    },
+    "compatibilityReason": "Published core 0.1.0 source imports these packages despite declaring empty dependencies",
+    "installedLockIntegrity": null,
+    "fixedFrames": {
+      "nativeExport": "FixedFrameTransforms",
+      "mapzetaExport": "FixedFrameTransforms and Transforms (same identity)",
+      "status": "ENU/HPR/result reuse and TAI-independent ellipsoid-height calculations verified; no custom Transforms implementation"
+    },
+    "upstreamVersion": "0.1.0",
+    "localPackageDirectory": "packages/cesiumCore",
+    "astronomy": "Original EOP/XYS/ICRF and ephemeris plus ordinary Scene precise-frame adoption/coverage/real native celestial lifecycle accepted; no satellite propagation.",
+    "acceptanceReport": "docs/acceptance/temporalJitter.md",
+    "projectionJitter": "Original fixed8phase Halton/clip/inverse calculations and main/Worker/standalone exact values accepted; no ordinary Scene TAA claim.",
+    "upstreamDeclaredRuntimeDependencies": {},
+    "relatedAcceptanceReports": [
+      "docs/acceptance/corePackage.md",
+      "docs/acceptance/sceneEarthOrientation.md"
+    ]
+  },
+  "referenceOnlyPackages": {
+    "@cesium/engine": "26.4.0",
+    "@cesium/widgets": "16.3.0"
+  },
+  "legacyAcceptedReference": {
+    "root": "C:/gitcode/web/cesium_webgpu/cesium-1.142",
+    "recordedGitHead": "60f077b5ee14e1ebccf0f0df259240f86de594c1",
+    "sourceAuthority": ".ai/.doc/2026-10-27-taa-deployment/candidate-K993vT/manifest.json and its sourceStore, not Git HEAD alone",
+    "reportedInputCount": 1864,
+    "evidenceFiles": [
+      {
+        "id": "formal-manifest",
+        "path": ".ai/.doc/2026-10-27-taa-deployment/candidate-K993vT/manifest.json",
+        "sha256": "eef7c5cd5fb89581d9d4c34bc08c2ac826e950cb4fe5f7dc0b1da584283b1531"
+      },
+      {
+        "id": "formal-deployment",
+        "path": ".ai/.doc/2026-10-27-taa-deployment/report.md",
+        "sha256": "0b2593b212bd7004c608e1ff413d037bb075dea53ad4f56523396cdbcbebcd73"
+      },
+      {
+        "id": "accepted-commit-scope",
+        "path": ".ai/.doc/2026-10-26-commit-preparation/commit-plan.md",
+        "sha256": "49d86839259fac17a4d7bc3780bfd001240beb735d1de9fdd6c297acf4d5f715"
+      },
+      {
+        "id": "taa-hdr-quality",
+        "path": ".ai/.doc/2026-10-27-taa-unreal-hdr/report.md",
+        "sha256": "4147b66576da42f12da54a7e0e5fac9341d531c32b37dfca5e2a922c72fcecad"
+      },
+      {
+        "id": "review-fixes",
+        "path": ".ai/.doc/2026-10-27-taa-followup-fixes/report.md",
+        "sha256": "18d2d47cdf6ad3bde31eca550e9a622c228c0de3074219881e051d13fdc5d346"
+      },
+      {
+        "id": "user-performance-acceptance",
+        "path": ".ai/.doc/2026-10-27-ue-taa-moving-repeat-2/user-acceptance.json",
+        "sha256": "18ad7338116593b80260da9a5ea53965fa8227ab57fb2d785f4fe7c7e2f94f21"
+      },
+      {
+        "id": "capability-boundaries",
+        "path": ".ai/.doc/2026-10-27-rendering-baseline/baseline.md",
+        "sha256": "eaf78f4b61881f2f5d3b2230def2656d774716d5816a07a893d8d457bd4b8db4"
+      }
+    ],
+    "verificationPerformed": "Read the listed reports and hash the seven evidence files. No full sourceStore or product-artifact revalidation in this documentation task.",
+    "mapzetaAcceptance": "Functional migrated slices are accepted separately; see currentAcceptanceCheckpoint and docs/migrationProgress.md. Complete V1 is not yet accepted."
+  },
+  "frameworkEvidence": {
+    "report": "docs/frameworkStatus.md",
+    "browserResults": "artifacts/framework/browser/2026-10-27T14-45-25-800Z/results.json",
+    "unitTestsPassed": 11,
+    "browserCheckGroupsPassed": 7,
+    "businessFeatureAcceptance": "not completed",
+    "currentUnitTestsPassed": 1761,
+    "migratedOriginalQueueCasesPassed": 12,
+    "frameTaskBindingAcceptance": "artifacts/migration/frameTaskBinding/provenance.json",
+    "frameCadenceAcceptance": "artifacts/migration/frameCadence/provenance.json",
+    "nativeClockAcceptance": "artifacts/migration/clock/provenance.json",
+    "fixedFrameAcceptance": "artifacts/migration/geographic/provenance.json",
+    "depthPreparationAcceptance": "artifacts/migration/depthState/provenance.json",
+    "cameraFoundationAcceptance": "artifacts/migration/camera/provenance.json",
+    "uniformPageAcceptance": "artifacts/migration/uniformPages/provenance.json",
+    "uniformValueHistoryAcceptance": "artifacts/migration/uniformValueHistory/provenance.json",
+    "gBufferFoundationAcceptance": "artifacts/migration/gBuffer/provenance.json",
+    "frameTransactionAcceptance": "artifacts/migration/frameTransaction/provenance.json",
+    "shaderLayoutAcceptance": "artifacts/migration/shaderLayouts/provenance.json",
+    "shaderDiagnosticAcceptance": "artifacts/migration/shaderDiagnostics/provenance.json",
+    "shaderModuleCacheAcceptance": "artifacts/migration/shaderModuleCache/provenance.json",
+    "shaderCompilerAcceptance": "artifacts/migration/shaderCompiler/provenance.json",
+    "pipelinesAcceptance": "artifacts/migration/pipelines/provenance.json",
+    "gpuResourceAcceptance": "artifacts/migration/gpuResources/provenance.json",
+    "bindGroupAcceptance": "artifacts/migration/bindGroups/provenance.json",
+    "uniformPackingAcceptance": "artifacts/migration/uniformPacking/provenance.json",
+    "uniformLayoutReferenceAcceptance": "artifacts/migration/uniformLayoutReference/provenance.json",
+    "drawBindingAcceptance": "artifacts/migration/drawBindings/provenance.json",
+    "publicationQueueAcceptance": "artifacts/migration/publicationQueue/provenance.json",
+    "fetchTransportAcceptance": "artifacts/migration/fetchTransport/provenance.json",
+    "resourceClientAcceptance": "artifacts/migration/resourceClient/provenance.json",
+    "resourceSharingAcceptance": "artifacts/migration/resourceSharing/provenance.json",
+    "imageSharingAcceptance": "artifacts/migration/imageSharing/provenance.json",
+    "loadingBudgetAcceptance": "artifacts/migration/loadBudget/provenance.json",
+    "indexedBlobStoreAcceptance": "artifacts/migration/indexedBlobStore/provenance.json",
+    "independentNativeCacheCasesPassed": 24,
+    "resourceBlobCacheAcceptance": "artifacts/migration/resourceBlobCache/provenance.json",
+    "independentNativeHttpCacheCasesPassed": 24,
+    "cacheControlAcceptance": "artifacts/migration/cacheControl/provenance.json",
+    "cacheControlNativeCasesPassed": 9,
+    "cacheLeaseAcceptance": "artifacts/migration/cacheLeases/provenance.json",
+    "cacheLeaseNativeCasesPassed": 11,
+    "currentResourceProtocolVersion": 9,
+    "resourceAddressAcceptance": "artifacts/migration/resourceAddress/provenance.json",
+    "serverAdmissionAcceptance": "artifacts/migration/serverAdmission/provenance.json",
+    "requestPriorityAcceptance": "artifacts/migration/requestPriority/provenance.json",
+    "requestQueueCapacityAcceptance": "artifacts/migration/requestQueueCapacity/provenance.json",
+    "requestRetryAcceptance": "artifacts/migration/requestRetry/provenance.json",
+    "gltfAssetAcceptance": "artifacts/migration/gltfAsset/provenance.json",
+    "modelSourceAcceptance": "artifacts/migration/modelSource/provenance.json",
+    "currentSceneProtocolVersion": 23,
+    "currentAcceptanceCheckpoint": "artifacts/migration/imageryRestoreDistribution/checkpoint/provenance.json",
+    "currentImplementationStatus": "Accepted functional slices; complete 14 modules and V1 remain active. See docs/migrationProgress.md.",
+    "currentCalculationPackage": "packages/cesiumCore",
+    "currentBrowserGroups": 1,
+    "currentOrdinaryInputs": 457,
+    "temporalHistoryAcceptance": "artifacts/migration/temporalHistory/checkpoint/provenance.json",
+    "projectionJitterAcceptance": "artifacts/migration/temporalJitter/checkpoint/provenance.json",
+    "temporalSurfaceAcceptance": "artifacts/migration/temporalSurface/checkpoint/provenance.json",
+    "currentCheckpointBrowserGroups": 1,
+    "currentGlobalBrowserGroupsCheckpoint": "artifacts/migration/finalReleaseAudit/checkpoint/provenance.json",
+    "temporalIntegrationAcceptance": "artifacts/migration/temporalIntegration/checkpoint/provenance.json",
+    "temporalFacadeAcceptance": "artifacts/migration/temporalFacade/checkpoint/provenance.json",
+    "temporalQualityAcceptance": "artifacts/migration/temporalQuality/checkpoint/provenance.json",
+    "temporalPhotometryAcceptance": "artifacts/migration/temporalPhotometry/checkpoint/provenance.json",
+    "temporalEnvironmentAcceptance": "artifacts/migration/temporalEnvironment/checkpoint/provenance.json",
+    "clockFeedbackAcceptance": "artifacts/migration/clockFeedback/checkpoint/provenance.json",
+    "lastFullGlobalCheckpoint": "artifacts/migration/temporalEnvironment/checkpoint/provenance.json",
+    "lastFullGlobalSceneProtocol": 21,
+    "lastFullGlobalBrowserGroups": 99,
+    "loadTimeRatioAcceptance": "artifacts/migration/loadTimeRatio/checkpoint/provenance.json",
+    "currentOrdinarySourceFiles": 457,
+    "currentOrdinaryMetafileInputs": 471,
+    "currentOrdinaryRecords": 497,
+    "latestDiagnostic": "artifacts/migration/imageryGpuWorkload/provenance.json",
+    "openRequirements": [
+      "M10.4",
+      "M10.5",
+      "M14.3",
+      "M14.5"
+    ],
+    "currentPerformanceSummary": "artifacts/migration/currentRendererPerformance/summary.json",
+    "currentPerformanceAccepted": false
+  },
+  "migrationPlan": {
+    "path": "docs/migrationPlan.md",
+    "inventory": "docs/migrationInventory.json",
+    "moduleCount": 14,
+    "testCodeAndPagesBeforeImplementation": true
+  }
+}

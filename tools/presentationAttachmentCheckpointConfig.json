@@ -1,0 +1,71 @@
+{
+  "directory": "artifacts/migration/presentationAttachment",
+  "baseline": "artifacts/migration/presentationAttachment/baseline/manifest.json",
+  "regressionProgress": "artifacts/migration/presentationAttachment/regressionProgress.json",
+  "freshGates": 6,
+  "reusedGates": 0,
+  "productChanges": [
+    "src/render/features/environment/NaturalEnvironment.ts",
+    "src/render/features/gbufferDebug/GBufferDebugStage.ts",
+    "src/render/features/postProcess/PostProcessColorPass.ts",
+    "src/render/features/postProcess/hdr/AtmosphereComposite.ts",
+    "src/render/features/postProcess/hdr/CelestialComposite.ts",
+    "src/render/features/postProcess/hdr/HdrDisplayConsumer.ts",
+    "src/render/features/postProcess/hdr/HdrScenePasses.ts",
+    "src/render/features/postProcess/hdr/unreal/UnrealSdrDisplayConsumer.ts",
+    "src/render/features/postProcess/hdr/unreal/UnrealSdrOutputPass.ts",
+    "src/render/gpu/WebGPUBackend.ts",
+    "src/render/pipeline/contracts/SceneFrameEffect.ts",
+    "src/render/gpu/selectPresentationAttachment.ts"
+  ],
+  "unitLog": "artifacts/migration/presentationAttachment/allCpu.log",
+  "strictLog": "artifacts/migration/presentationAttachment/typecheckAccepted.log",
+  "nodeTests": 1714,
+  "sceneProtocol": 23,
+  "globalRegression": false,
+  "status": "Presentation attachment shorthand function accepted;whole14module migration/performance remains active",
+  "supplemental": [
+    {
+      "path": "artifacts/migration/presentationAttachment/functional/2026-11-01T03-40-21-030Z/results.json",
+      "expectedStatus": "completed",
+      "scope": "Actual matched20layer121static/4319moving newsubmits;zero stable explicit views,restored pixels and finalGPU/request0"
+    }
+  ],
+  "inventoryUpdates": [
+    {
+      "number": 5,
+      "status": "1714CPU/strict4;native presentation attachment shorthand accepted with6fresh related gates and20layer function;original93Backend remains3equivalent/30APIadaptation/24outsideV1/36pending,not whole-module completion",
+      "component": {
+        "name": "Standard native GPUTexture presentation attachment selection",
+        "test": "Original4selector core assertions adapted plus retained Backend lifetime tests;150targeted/1714allCPU;16Solar and18MRT+3HDR exact baseline/candidate pixels;6fresh gates+ordinary20layercounter proof",
+        "implementation": "One initialization-only selector;native attachment types only at outputs;sampled views remain explicit;no new frame checks/submits/passes",
+        "source": "src/render/gpu/selectPresentationAttachment.ts",
+        "qualification": "OldJasmine bodies/hardwareWorker unchanged execution is not claimed;actual oldWebIDL hardware fallback not tested"
+      }
+    }
+  ],
+  "retainedSources": [
+    "artifacts/migration/presentationAttachment/baseline/manifest.json",
+    "artifacts/migration/presentationAttachment/baseline/nativeManifest.json",
+    "artifacts/migration/presentationAttachment/reference/manifest.json",
+    "artifacts/migration/presentationAttachment/candidate/manifest.json",
+    "artifacts/migration/presentationAttachment/solarPixelIdentity.json",
+    "artifacts/migration/presentationAttachment/mrtPixelIdentity.json",
+    "artifacts/migration/presentationAttachment/nativeViewReduction.json",
+    "tools/recordMigrationCheckpoint.mjs",
+    "docs/acceptance/presentationAttachment.md"
+  ],
+  "unfavorableEvidence": [
+    "artifacts/migration/presentationAttachment/baselineRed.log",
+    "artifacts/migration/presentationAttachment/typecheckFirst.log",
+    "artifacts/migration/presentationAttachment/typecheckFinal.log"
+  ],
+  "notRun": [
+    "No new10min performance/GC/nativeUnregister attribution window",
+    "No entire109-gate global rerun after this slice;only6relevant gates are fresh",
+    "No129layers;Low128notadopted;oldNative100andfiniteoptimized20pair terminal",
+    "RenderBundle,uniform-upload batching,remaining36Backend/full14audit andoptimized100reference pending"
+  ],
+  "rollback": "Restore11changed existing src files from baseline snapshots and rebuild all3MapZeta entries;added selector file must use the user same-drive safe recovery if rollback removes it.Old Cesium6formal artifacts remain unchanged.",
+  "baselineQualification": "The starting manifest covers every product/core input plus selected relevant native fixtures.It does not inventory all prior tests/tools/docs;non-product entries marked added may only be first recorded here,not created during this slice.Actual product edits are the12explicitly verified paths."
+}

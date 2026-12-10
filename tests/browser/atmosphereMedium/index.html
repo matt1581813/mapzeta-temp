@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><link rel="icon" href="data:,"><title>大气介质真实 GPU 验收</title>
+<canvas id="scene" width="64" height="32"></canvas>
+<script type="module">
+const worker=new Worker("/testAssets/atmosphereMedium/worker.js",{type:"module"}),pending=new Map();let nextId=0;
+worker.onmessage=event=>{const entry=pending.get(event.data.id);if(entry===undefined)return;pending.delete(event.data.id);if(event.data.error!==undefined)entry.reject(new Error(event.data.error));else entry.resolve(event.data.result);};
+worker.onerror=event=>{for(const entry of pending.values())entry.reject(new Error(event.message));pending.clear();};
+/** Test-only operation boundary; no diagnostic API is shipped in ordinary Workers. */
+window.operation=(action,values={},transfer=[])=>new Promise((resolve,reject)=>{const id=++nextId;pending.set(id,{resolve,reject});worker.postMessage({id,action,...values},transfer);});
+window.initialize=()=>{const canvas=document.querySelector("canvas").transferControlToOffscreen();return window.operation("initialize",{canvas},[canvas]);};
+window.closeFixture=async()=>{try{return await window.operation("destroy");}finally{worker.terminate();}};
+</script></html>

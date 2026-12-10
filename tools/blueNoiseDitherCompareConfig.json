@@ -1,0 +1,28 @@
+{
+  "outputDirectory": "artifacts/migration/blueNoiseDither/runs",
+  "budgetPath": "artifacts/migration/blueNoiseDither/budget.json",
+  "testName": "蓝噪声抖动对照 2026-11-07 · 远景1万公里 · 20层",
+  "phasePrefix": "蓝噪声+每帧偏移",
+  "targetFrameRate": 240,
+  "pipeline": "unreal",
+  "antiAliasing": "taa",
+  "longitude": 105,
+  "latitude": 25,
+  "altitude": 10000000,
+  "imageryUrl": "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  "layerCount": 20,
+  "layerAlpha": 0.5,
+  "maximumLevel": 18,
+  "quality": "standard",
+  "maximumMs": 600000,
+  "readyTimeoutMs": 180000,
+  "settleMs": 1500,
+  "states": [
+    {
+      "name": "standard",
+      "expectedLighting": true,
+      "measureMs": 20000,
+      "burstFrames": 16
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>MapZeta framework acceptance fixture</title>
+  <link rel="icon" href="data:,">
+  <style>html,body{margin:0;background:#111}#stage{width:320px;height:180px}</style>
+</head>
+<body>
+  <div id="stage"></div>
+  <script type="module">
+    window.mapzeta = await import("/dist/mapzeta.js");
+    window.renderErrors = [];
+  </script>
+</body>
+</html>

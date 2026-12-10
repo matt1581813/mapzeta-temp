@@ -1,0 +1,16 @@
+{
+  "outputDirectory": "artifacts/migration/performanceObserverStop/browser",
+  "width": 128,
+  "height": 72,
+  "targetFrameRate": 60,
+  "pipeline": "cesium",
+  "antiAliasing": "off",
+  "longitude": 105,
+  "latitude": 25,
+  "altitude": 10000000,
+  "layerCount": 0,
+  "imageryUrl": "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  "missingPath": "/tests/browser/performance/missing/{z}/{x}/{y}.png",
+  "maximumMs": 30000,
+  "testName": "观察器停止边界功能验收 · 非性能长测"
+}

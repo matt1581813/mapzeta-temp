@@ -1,0 +1,53 @@
+{
+  "directory": "artifacts/migration/gpuPassState",
+  "baseline": "artifacts/migration/viewerInitialization/checkpoint/sourceSnapshot/manifest.json",
+  "regressionProgress": "artifacts/migration/gpuPassState/regressionProgress.json",
+  "freshGates": 2,
+  "reusedGates": 0,
+  "productChanges": [],
+  "unitLog": "artifacts/migration/viewerInitialization/allCpuAccepted.log",
+  "strictLog": "artifacts/migration/gpuPassState/typecheckAccepted.log",
+  "nodeTests": 1746,
+  "sceneProtocol": 23,
+  "globalRegression": false,
+  "status": "Native pass state/explicit clear function accepted;test-only;1746CPU prior execution identity-reused;whole14module/performance remains active",
+  "supplemental": [],
+  "inventoryUpdates": [
+    {
+      "number": 5,
+      "status": "1746CPUprior-execution reused/strict4/twofreshnative;original93now3equivalent/49APIadaptations/24outsideV1/17pending;whole14/performance open",
+      "component": {
+        "name": "Native consumer-owned dynamic state and explicit clear stage contracts",
+        "test": "Eight independent pixels/viewportdepth.375;cache1record-3hits-4plays;sixrealScene submits,oneencoder/finish/submit each;clear/discard/load/readonly/draw order;22MRTandordinarythree-displayrecovery",
+        "implementation": "Test-only;production Backend/compiler/FrameGraph/cache/transaction;492productinputs/ordinary3 unchanged",
+        "source": "tests/browser/sceneFrameGraph/passStateContract.ts",
+        "qualification": "Original12/17/51–53 bodiesunexecuted;explicitAPIadaptation,no old flatdynamicState/admission/clearabsorption.Discarded contentunread;noScene stencil/MSAA/FPS/GC claim"
+      }
+    }
+  ],
+  "retainedSources": [
+    "artifacts/migration/gpuPassState/plan.md",
+    "artifacts/migration/gpuPassState/beforePatch/manifest.json",
+    "artifacts/migration/gpuPassState/reference/sourceIdentity.json",
+    "artifacts/migration/gpuPassState/reference/WebGPURenderBackendSpec.js",
+    "artifacts/migration/gpuPassState/reference/WebGPURenderBackend.js",
+    "artifacts/migration/gpuPassState/cpuExecutionIdentity.json",
+    "artifacts/migration/gpuPassState/cpuVerifierFailure.json",
+    "artifacts/migration/gpuPassState/productIdentity.json",
+    "artifacts/migration/gpuPassState/assertionMapping.json",
+    "artifacts/migration/backendContractAudit/assertionMapping.json",
+    "docs/acceptance/gpuPassState.md"
+  ],
+  "unfavorableEvidence": [
+    "artifacts/migration/gpuPassState/cpuVerifierFailure.json"
+  ],
+  "notRun": [
+    "OriginalJasmine bodies unexecuted;17Backenddiagnostic/full14scope/final100performance open",
+    "No fresh1746CPUexecution;397recordedinputs/143regeneratedscript byteidentity plus genuine parentnative lock identity",
+    "No globalnative regression;two fresh relatedgroups only",
+    "No new productpass/FPS/GC/nativeunregister/ACK/mobile60FPS/nativeobject-total0 claim",
+    "No129/Low128default/newAA/PBR/GI or closed20/native/uniform96budget append"
+  ],
+  "rollback": "No product changes.Restore tests/browser/sceneFrameGraph/worker.ts and tools/runSceneFrameGraphAcceptance.mjs plus mapping from beforePatch;new passStateContract.ts can remain unimported.Preserve evidence;removal only via same-disk safe recovery.",
+  "baselineQualification": "Parent ViewerInitialization1761declaredfiles/492productinputs;all product/core and ordinary graphs unchanged.1746CPU historical execution reused only after precise397source/config/143compiled output/lock checks."
+}

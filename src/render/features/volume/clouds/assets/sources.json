@@ -1,0 +1,186 @@
+{
+  "referenceCommit": "55e36d6f5649c3d110300ec28d5824f8e72a2a78",
+  "assets": [
+    {
+      "path": "clouds/local_weather.png",
+      "url": "https://media.githubusercontent.com/media/takram-design-engineering/three-geospatial/45a1c6c1bb9fd38b3680fd120795ff4c32df68ff/packages/clouds/assets/local_weather.png",
+      "bytes": 679653,
+      "sha256": "b84daef855dc5eebcc9b174fe832ba75a98e44b846dde201bce354417cc08031",
+      "encoding": "PNG",
+      "width": 512,
+      "height": 512,
+      "depth": 1,
+      "licenseStatus": "repository/package MIT retained; no asset-specific separate notice found in selected tree"
+    },
+    {
+      "path": "clouds/shape.bin",
+      "url": "https://media.githubusercontent.com/media/takram-design-engineering/three-geospatial/45a1c6c1bb9fd38b3680fd120795ff4c32df68ff/packages/clouds/assets/shape.bin",
+      "bytes": 2097152,
+      "sha256": "ef65cf6156894720c00bf572c49e3e254f8899c4b5158246e5a35a1922e2519c",
+      "encoding": "rawUint8",
+      "width": 128,
+      "height": 128,
+      "depth": 128,
+      "licenseStatus": "repository/package MIT retained; no asset-specific separate notice found in selected tree"
+    },
+    {
+      "path": "clouds/shape_detail.bin",
+      "url": "https://media.githubusercontent.com/media/takram-design-engineering/three-geospatial/45a1c6c1bb9fd38b3680fd120795ff4c32df68ff/packages/clouds/assets/shape_detail.bin",
+      "bytes": 32768,
+      "sha256": "c09112199c6e0281b74ff5283c11c2943ae082650b9b67978cf5d59ed2956e4f",
+      "encoding": "rawUint8",
+      "width": 32,
+      "height": 32,
+      "depth": 32,
+      "licenseStatus": "repository/package MIT retained; no asset-specific separate notice found in selected tree"
+    },
+    {
+      "path": "clouds/turbulence.png",
+      "url": "https://media.githubusercontent.com/media/takram-design-engineering/three-geospatial/45a1c6c1bb9fd38b3680fd120795ff4c32df68ff/packages/clouds/assets/turbulence.png",
+      "bytes": 49691,
+      "sha256": "ec2b1b0af4a6a6104102b21e58beb300b0a3d334c0281d84fde8c91d322910f9",
+      "encoding": "PNG",
+      "width": 128,
+      "height": 128,
+      "depth": 1,
+      "licenseStatus": "repository/package MIT retained; no asset-specific separate notice found in selected tree"
+    },
+    {
+      "path": "core/stbn.bin",
+      "url": "https://media.githubusercontent.com/media/takram-design-engineering/three-geospatial/9627216cc50057994c98a2118f3c4a23765d43b9/packages/core/assets/stbn.bin",
+      "bytes": 1048576,
+      "sha256": "51f52f21e5578384585050390821a0a486dcb81e11a716fa7b92fbb6515ba852",
+      "encoding": "rawUint8",
+      "width": 128,
+      "height": 128,
+      "depth": 64,
+      "licenseStatus": "repository MIT retained; separate STBN source-image license/provenance not present in pinned tree, unresolved before redistribution"
+    },
+    {
+      "path": "clouds/global_clouds_4k.jpg",
+      "url": "https://visibleearth.nasa.gov/collection/1484/blue-marble",
+      "bytes": 2922802,
+      "sha256": "33936f8845e9fde9c6d88ceb800b307a7bc02ff90e7cb42705586841effa5c1a",
+      "encoding": "JPEG",
+      "width": 4096,
+      "height": 2048,
+      "depth": 1,
+      "attribution": "NASA Visible Earth Blue Marble cloud coverage, alpha extracted to opaque grayscale from the staged NASA mask.",
+      "licenseStatus": "Public domain (NASA Visible Earth credit retained)."
+    },
+    {
+      "path": "clouds/high_alt_clouds.png",
+      "url": "local:tools/clouds/generateHighAltCloudTexture.mjs",
+      "bytes": 1548278,
+      "sha256": "24800a9b44d9d742b073a2604d915a9d64af6fd29f04aecacc9f47c0d3cfb744",
+      "encoding": "PNG",
+      "width": 1024,
+      "height": 1024,
+      "depth": 1,
+      "attribution": "MapZeta original procedural tileable high-altitude cloud detail atlas (R: frontal billows, G: fibrous cirrus streaks, B: stratosphere waves, A: macro deck modulation).",
+      "licenseStatus": "MapZeta original asset (MIT)."
+    },
+    {
+      "path": "clouds/cyclone_cat5_384.mzcv",
+      "url": "local:tools/clouds/bakeCycloneVolume.py",
+      "bytes": 5365394,
+      "sha256": "f976bf1f08c601f95ce7765e30e1139a420ba2cccae6dc20690e9818b7846d47",
+      "encoding": "MZCV-RGBA8-deflate",
+      "width": 384,
+      "height": 384,
+      "depth": 48,
+      "attribution": "MapZeta original curved spherical-shell Category-5 Hurricane / Super-Typhoon 3D volumetric cloud asset (R: density, G: convective factor, B: pre-baked stadium ambient, A: exact conservative 3D EDT SDF).",
+      "licenseStatus": "MapZeta original asset (MIT)."
+    },
+    {
+      "path": "clouds/regional_cloud_sea_512.mzcs",
+      "url": "local:tools/clouds/packRegionalCloudSea.py",
+      "bytes": 21533148,
+      "sha256": "95a00058a46ea7c8a9d995cbf3c97e491b8159b2acf96d51088c7d8146569208",
+      "encoding": "MZCS-v1-deflate",
+      "width": 512,
+      "height": 512,
+      "depth": 64,
+      "attribution": "MapZeta V2.5 periodic cumulus and erosion volumes using Takram three-geospatial Nubis weather, shape, turbulence and cirrus.",
+      "licenseStatus": "MapZeta and Takram three-geospatial repository/package MIT notices retained."
+    },
+    {
+      "path": "clouds/solar_student_v2.bin",
+      "url": "local:teacher-clouds-6styles/neural-lighting/weights.bin",
+      "bytes": 17312,
+      "encoding": "little-endian float32 blocked mat4",
+      "attribution": "MapZeta Solar/Sky Neural Lighting Student V2, 32 inputs and seven trained targets in eight output lanes."
+    },
+    {
+      "path": "clouds/local_student_v1.bin",
+      "url": "local:teacher-clouds-6styles/neural-local-lighting/weights.bin",
+      "bytes": 2000,
+      "encoding": "little-endian float32 blocked mat4",
+      "attribution": "MapZeta 28-16-2 finite-segment Local-Light Student, 498 trained parameters."
+    },
+    {
+      "path": "weather/cumulus-sea.mzwv",
+      "bytes": 1603528,
+      "encoding": "MZWV-v1-RGBA8-gzip",
+      "width": 256,
+      "height": 256,
+      "depth": 48,
+      "url": "local:teacher-clouds-6styles/assets/cumulus-sea"
+    },
+    {
+      "path": "weather/cumulus-congestus.mzwv",
+      "bytes": 2107147,
+      "encoding": "MZWV-v1-RGBA8-gzip",
+      "width": 256,
+      "height": 256,
+      "depth": 48,
+      "url": "local:teacher-clouds-6styles/assets/cumulus-congestus"
+    },
+    {
+      "path": "weather/stratocumulus-banks.mzwv",
+      "bytes": 1778767,
+      "encoding": "MZWV-v1-RGBA8-gzip",
+      "width": 256,
+      "height": 256,
+      "depth": 48,
+      "url": "local:teacher-clouds-6styles/assets/stratocumulus-banks"
+    },
+    {
+      "path": "weather/overcast.mzwv",
+      "bytes": 2514808,
+      "encoding": "MZWV-v1-RGBA8-gzip",
+      "width": 256,
+      "height": 256,
+      "depth": 48,
+      "url": "local:teacher-clouds-6styles/assets/overcast"
+    },
+    {
+      "path": "weather/rain.mzwv",
+      "bytes": 3243590,
+      "encoding": "MZWV-v1-RGBA8-gzip",
+      "width": 256,
+      "height": 256,
+      "depth": 48,
+      "url": "local:teacher-clouds-6styles/assets/rain"
+    },
+    {
+      "path": "weather/storm.mzwv",
+      "bytes": 1814989,
+      "encoding": "MZWV-v1-RGBA8-gzip",
+      "width": 256,
+      "height": 256,
+      "depth": 48,
+      "url": "local:teacher-clouds-6styles/assets/storm"
+    },
+    {
+      "path": "weather/weather_noise_64.rgba8",
+      "bytes": 1048576,
+      "encoding": "RGBA8",
+      "width": 64,
+      "height": 64,
+      "depth": 64,
+      "url": "local:teacher-clouds-6styles/assets/weatherNoise.rgba8"
+    }
+  ],
+  "stbnLicenseLimitation": "Upstream repository/package MIT retained. Separate provenance/license of original STBN source PNG images was not present in the frozen source tree; no independent asset-license clearance is claimed."
+}

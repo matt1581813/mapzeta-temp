@@ -1,0 +1,12 @@
+{
+  "encodedDirectory": "D:/aitmp/mapzeta-nanite/artifacts/migration/naniteUe/2026-11-12-streaming-format-chunks/encoded",
+  "rawDirectory": "D:/aitmp/mapzeta-nanite/artifacts/migration/naniteUe/2026-11-12-streaming-format-full03/raw",
+  "outputDirectory": "D:/aitmp/mapzeta-nanite/artifacts/migration/naniteUe/2026-11-12-web-native-root",
+  "browserExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "timeoutMs": 180000,
+  "maximumAttempts": 3,
+  "width": 2560,
+  "height": 1440,
+  "rootId": "mesh93.root",
+  "unsupportedRootId": "mesh96.root"
+}

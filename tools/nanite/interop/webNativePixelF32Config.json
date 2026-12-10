@@ -1,0 +1,18 @@
+{
+  "encodedDirectory": "D:/aitmp/mapzeta-nanite/artifacts/migration/naniteUe/2026-11-12-streaming-format-chunks/encoded",
+  "rawDirectory": "D:/aitmp/mapzeta-nanite/artifacts/migration/naniteUe/2026-11-12-streaming-format-full03/raw",
+  "outputDirectory": "D:/aitmp/mapzeta-nanite/artifacts/migration/naniteUe/2026-11-13-web-native-pixel-f32",
+  "browserExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "timeoutMs": 180000,
+  "maximumBrowserRuns": 1,
+  "maximumPreparations": 1,
+  "sourceOracle": {
+    "file": "C:/gitcode/web/mapzeta/artifacts/migration/naniteUe/2026-11-10-03/assets/spatial32-parts/part03.glb",
+    "resources": ["mesh90"]
+  },
+  "width": 2560,
+  "height": 1440,
+  "cases": [
+    {"id":"mesh90Full","resource":"mesh90","cut":"full","legacy":false,"oracle":true}
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "taskDirectory": ".ai/.doc/2026-11-15-cloud-storage-integration",
+  "artifactDirectory": "artifacts/migration/cloudStorage",
+  "buildDirectory": ".tmp/.build/browserTests/cloudStorage",
+  "browserExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "executionRevision": 3,
+  "deadlineMs": 300000,
+  "browserLaunches": 1,
+  "maximumEvidenceBytes": 16777216,
+  "note": "One explicit reference-contract correction. Both earlier failed budgets retained. Preserve original cloud nonfinite classifications; candidate GPU words must still match all old reference bits exactly."
+}

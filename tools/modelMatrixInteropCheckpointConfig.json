@@ -1,0 +1,72 @@
+{
+  "directory": "artifacts/migration/modelMatrixPackageInterop",
+  "baseline": "artifacts/migration/finalReleaseAudit/checkpoint/sourceSnapshot/manifest.json",
+  "regressionProgress": "artifacts/migration/modelMatrixPackageInterop/functional/progress.json",
+  "freshGates": 5,
+  "reusedGates": 0,
+  "productChanges": [
+    "src/shared/protocol/ModelProtocol.ts"
+  ],
+  "unitLog": "artifacts/migration/modelMatrixPackageInterop/allCpu.log",
+  "strictLog": "artifacts/migration/modelMatrixPackageInterop/typecheck.log",
+  "nodeTests": 1760,
+  "sceneProtocol": 23,
+  "globalRegression": false,
+  "supplemental": [],
+  "recordedBuildManifests": [
+    "artifacts/migration/finalReleaseAudit/preMatrixBuildMetadata.json",
+    "artifacts/migration/finalReleaseAudit/checkpoint/buildMetadata.json"
+  ],
+  "status": "Independent core/SDK Matrix4 numerical ingress accepted;2standaloneCPU/1760freshCPU/strict4/5freshnative pass;full migration performance/distribution still open",
+  "inventoryUpdates": [
+    {
+      "number": 8,
+      "status": "staticmodel/same-and-independentcoreMatrix4/publicnativecreate-configure/highlow/bothHDR-TAA functionalaccepted;finaldistribution/performance open",
+      "component": {
+        "name": "Independent math package Matrix4 at actual SDK model ingress",
+        "test": "2realconstructor red-green;1760CPU/strict4;5nativegroups;actualforeigncreate-configure and exactPNG restored",
+        "implementation": "Single ModelProtocol._matrix control boundary admits16finiteaffine values;Float64/DTO unchanged;no frame/GPU/Shader changes",
+        "source": "src/shared/protocol/ModelProtocol.ts",
+        "qualification": "Actual independent math build/native SDK proved;not installednpm/type/defaultasset distribution acceptance"
+      }
+    },
+    {
+      "number": 14,
+      "status": "113prepatchbaseline+5affectedfreshnative and1760freshCPU/strict4;100slots terminal with failedold/notacceptednewperformance;SDKdistribution/finalmetrics remain",
+      "component": {
+        "name": "Source-bound minimal math ingress correction and actual native/pixel proof",
+        "test": "Old113snapshot preserved;new1productpath/zeroCorechanges;bothHDR/TAA/highlow/native model;no performance budget append",
+        "implementation": "Real separate math constructors,original unchanged numeric/affine constraints;singleSceneWorker GPU ownership",
+        "qualification": "Two long slots measured earlier source;100currentperformance notaccepted;SDKpackaging gap stillopen"
+      }
+    }
+  ],
+  "retainedSources": [
+    "artifacts/migration/modelMatrixPackageInterop/beforePatch/manifest.json",
+    "artifacts/migration/modelMatrixPackageInterop/red/execution.json",
+    "artifacts/migration/modelMatrixPackageInterop/red.log",
+    "artifacts/migration/modelMatrixPackageInterop/green.log",
+    "artifacts/migration/modelMatrixPackageInterop/green-modelProtocol.mjs",
+    "artifacts/migration/modelMatrixPackageInterop/nativeResultSummary.json",
+    "artifacts/migration/modelMatrixPackageInterop/productDiff.json",
+    "artifacts/migration/modelMatrixPackageInterop/regressionPlan.json",
+    "docs/acceptance/modelMatrixPackageInterop.md",
+    "artifacts/migration/finalReleaseAudit/independentMathObjectProbe.json",
+    "artifacts/migration/finalReleaseAudit/checkpointSetupFailure.json",
+    "artifacts/migration/optimizedCesiumHundredComparison/performanceSummary.json",
+    "artifacts/migration/optimizedCesiumHundredComparison/report.md"
+  ],
+  "unfavorableEvidence": [
+    "artifacts/migration/modelMatrixPackageInterop/red.log",
+    "artifacts/migration/finalReleaseAudit/checkpointHost.log",
+    "artifacts/migration/finalReleaseAudit/mathProbeSetupFailure.json"
+  ],
+  "notRun": [
+    "No fresh113fullglobal rerun afterthissinglecontrol-boundaryfix;5affectednativegroups run.",
+    "Independent npmSDK/core install/publictypes/defaultWorker/assets/notice distribution gate notyetimplemented/executed.",
+    "No new20/native/100/129/closed96performance append;100GPU98.7%/92.4mstails remainnotaccepted.",
+    "No nativeGPUobjecttotal0/DoUnregister/Present/ACKrootcause or mobile60FPS claim."
+  ],
+  "rollback": "Restore only ModelProtocol from beforePatch after checking later edits;this reintroduces the reproduced cross-package rejection. No rollback/deletion performed;oldformalWorker untouched.",
+  "baselineQualification": "Prepatch113global source identities verified;145CPUexecuted scripts preserved. Exactly1srcfile changes,core unchanged;new1760CPU/strict4/3ordinarygraphs and5affectednative gates."
+}

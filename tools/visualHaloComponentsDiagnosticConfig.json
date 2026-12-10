@@ -1,0 +1,70 @@
+{
+  "outputDirectory": "artifacts/migration/visualHalo/singleLayer",
+  "targetFrameRate": 240,
+  "pipeline": "unreal",
+  "antiAliasing": "off",
+  "longitude": 88.52526816657706,
+  "latitude": 10.062629018007897,
+  "altitude": 8007880.999241024,
+  "imageryUrl": "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  "maximumLevel": 18,
+  "maximumMs": 180000,
+  "readyTimeoutMs": 45000,
+  "settleMs": 600,
+  "states": [
+    {
+      "name": "baseline",
+      "sunBloom": false,
+      "expectedLighting": true
+    },
+    {
+      "name": "skyOff",
+      "sky": false,
+      "expectedLighting": true
+    },
+    {
+      "name": "skyRestored",
+      "sky": true,
+      "expectedLighting": true
+    },
+    {
+      "name": "mieScatterOff",
+      "parameters": {
+        "mieScattering": [
+          0,
+          0,
+          0
+        ]
+      },
+      "expectedLighting": true
+    },
+    {
+      "name": "mieRestored",
+      "parameters": {},
+      "expectedLighting": true
+    },
+    {
+      "name": "isotropicMie",
+      "parameters": {
+        "mieAnisotropy": 0
+      },
+      "expectedLighting": true
+    },
+    {
+      "name": "mieRestoredAgain",
+      "parameters": {},
+      "expectedLighting": true
+    },
+    {
+      "name": "allRestored",
+      "sunBloom": true,
+      "antiAliasing": "taa",
+      "expectedLighting": true
+    }
+  ],
+  "testName": "球面光斑 · 大气单因素定位",
+  "baseline": "artifacts/migration/imageryCategoryPressure/concurrentRecovery/checkpoint/sourceSnapshot/manifest.json",
+  "layerCount": 1,
+  "layerAlpha": 1,
+  "quality": "standard"
+}

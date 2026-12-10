@@ -1,0 +1,40 @@
+{
+  "productBaseline": "artifacts/migration/imageryExplicitLod/baseline/manifest.json",
+  "shader": "src/render/globe/imagery/shaders/imagerySurfaceFragment.wgsl",
+  "beforeShader": "artifacts/migration/imageryExplicitLod/beforePatch/imagerySurfaceFragment.wgsl",
+  "sourceRun": "artifacts/migration/imagerySourceIdentity/live/runs/2026-11-01T16-41-43-310Z",
+  "oldRun": "artifacts/migration/imageryGpuWorkload/runs/2026-11-01T14-20-14-058Z/results.json",
+  "expectedInitialBatches": 101,
+  "expectedRestoredBatches": 15,
+  "expectedAssociations": 300,
+  "expectedSources": 30,
+  "plan": "artifacts/migration/imageryExplicitLod/plan.md",
+  "outputDirectory": "artifacts/migration/imageryExplicitLod/runs",
+  "budgetPath": "artifacts/migration/imageryExplicitLod/budget.json",
+  "contextOrder": [
+    "baseline",
+    "candidate",
+    "candidate",
+    "baseline"
+  ],
+  "partitions": [
+    "reference",
+    "initial"
+  ],
+  "probeExtents": [
+    512,
+    64
+  ],
+  "frames": 64,
+  "warmupFrames": 8,
+  "maximumPassesPerFrame": 4,
+  "maximumColorDifference": 2,
+  "minimumRelativeGpuReduction": 0.1,
+  "minimumAbsoluteGpuReductionMs": 0.05,
+  "maximumBrowserLaunches": 1,
+  "maximumSceneInitializations": 4,
+  "entryGpuLimit": 60,
+  "timeoutMs": 30000,
+  "watchdogMs": 240000,
+  "productFileCount": 561
+}

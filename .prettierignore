@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.tmp/
+.ai/
+artifacts/
+packages/cesiumCore/upstream/
+packages/cesiumCore/lib/
+packages/cesiumCore/dist/
+src/resource/codecs/meshopt/meshopt_decoder.mjs
+src/resource/codecs/meshopt/meshopt_decoder.d.ts
+src/resource/codecs/meshopt/meshopt_decoder.d.mts
+tests/browser/solarBloom/fixtures/originalNumerics.ts
+tests/browser/cesiumHdrDisplay/originalNumerics.ts
+tests/browser/hdrComposition/originalNumerics.ts
+tests/browser/surfaceColorProfiles/originalNumerics.ts
+tests/browser/temporalResolve/originalCases.ts

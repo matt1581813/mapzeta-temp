@@ -1,0 +1,78 @@
+<!doctype html><meta charset="utf-8" /><link rel="icon" href="data:," /><title>
+  MapZeta weather acceptance
+</title>
+<style>
+  html,
+  body,
+  #map {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+  }
+</style>
+<div id="map"></div>
+<script type="module">
+  import * as m from '/dist/mapzeta.js';
+  window.errors = [];
+  window.create = async (width, height, aa = 'taa', weather = { enabled: true, preset: 'clear' }, clouds) => {
+    const date = m.JulianDate.fromIso8601('2025-12-21T14:54:00Z');
+    window.seek = (seconds) =>
+      viewer.clock.configure({
+        shouldAnimate: false,
+        currentTime: { dayNumber: date.dayNumber, secondsOfDay: date.secondsOfDay + seconds },
+      });
+    window.viewer = await m.Viewer.create('map', {
+      width,
+      height,
+      pixelRatio: 1,
+      globe: { enableLighting: true, baseColor: [0.22, 0.29, 0.2, 1], maximumScreenSpaceError: 100000 },
+      clock: {
+        currentTime: { dayNumber: date.dayNumber, secondsOfDay: date.secondsOfDay },
+        shouldAnimate: false,
+      },
+      camera: {
+        projection: { kind: 'perspective', fov: (91.4928445 * Math.PI) / 180, near: 1, far: 600000 },
+        view: pose(0),
+      },
+      environment: {
+        atmosphere: { enabled: true, quality: 'low' },
+        naturalLighting: { exposureEV100: 15, moonEnabled: false },
+        sky: true,
+        sunBloom: false,
+        ...(weather === null ? {} : { weather }),
+        ...(clouds && { clouds }),
+      },
+      hdrConfiguration: { enabled: true, pipeline: 'cesium' },
+      antiAliasingConfiguration: { mode: aa },
+    });
+    window.w = viewer.scene.weather;
+    for (const name of ['error', 'environmenterror', 'hdrerror', 'antiAliasingerror']) {
+      viewer.addEventListener(name, (e) => errors.push(e.message ?? e.detail?.error ?? String(e)));
+    }
+  };
+  window.pose = (y) => ({
+    destination: { x: 6378137 + 3550, y, z: 0 },
+    orientation: { direction: { x: -0.13, y: 0.986, z: 0.111 }, up: { x: 1, y: 0, z: 0 } },
+  });
+  window.ready = async () => {
+    const deadline = performance.now() + 90000;
+    while (performance.now() < deadline) {
+      const state = await viewer.inspect();
+      if (w.getSnapshot().status === 'failed') {
+        throw new Error(w.getSnapshot().error);
+      }
+      if (state.environment?.status === 'failed') {
+        throw new Error(state.environment.error);
+      }
+      if (
+        state.environment?.status === 'ready' &&
+        (w.getSnapshot().status === 'ready' || w.getSnapshot().status === 'disabled')
+      ) {
+        return w.getSnapshot();
+      }
+      await new Promise((r) => setTimeout(r, 70));
+    }
+    throw new Error('Weather readiness timeout ' + JSON.stringify((await viewer.inspect()).environment));
+  };
+</script>

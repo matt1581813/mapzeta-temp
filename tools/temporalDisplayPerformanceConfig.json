@@ -1,0 +1,19 @@
+{
+  "outputDirectory": "artifacts/migration/performance/temporalDisplayFusion/performanceComparison",
+  "buildDirectory": ".tmp/.build/temporalDisplayPerformance",
+  "baselineDirectory": "artifacts/migration/performance/temporalDisplayFusion/baselineSource",
+  "baselineManifest": "artifacts/migration/performance/temporalDisplayFusion/baselineManifest.json",
+  "candidateManifest": "artifacts/migration/performance/temporalDisplayFusion/candidateManifest.json",
+  "order": ["baseline", "candidate"],
+  "warmupMs": 5000,
+  "stationaryMs": 30000,
+  "movingMs": 60000,
+  "betweenWindowsMs": 2000,
+  "initializationTimeoutMs": 30000,
+  "browserDeadlineMs": 180000,
+  "traceExportDeadlineMs": 30000,
+  "maximumAnalysisTraceBytes": 134217728,
+  "entryGpuLimit": 60,
+  "motion": {"periodMs": 10000, "horizontalMeters": 5, "verticalMeters": 2},
+  "acceptance": {"minimumFps": 235, "maximumMovingGapMsExclusive": 60, "stationaryGapsAtLeast50ms": 0, "maximumMeanGpuPercentExclusive": 60, "maximumCpuWallRegressionRatio": 0.05, "minimumCpuWallRegressionAllowanceMs": 0.05, "maximumGpuRegressionPercentagePoints": 3}
+}

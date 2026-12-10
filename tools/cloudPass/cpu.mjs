@@ -1,0 +1,7 @@
+import {build} from 'esbuild';
+import {readFile,writeFile,mkdir} from 'node:fs/promises';
+import {spawnSync} from 'node:child_process';
+import path from 'node:path';
+const config=JSON.parse(await readFile(process.argv[2],'utf8')),id=new Date().toISOString().replaceAll(':','-').replaceAll('.','-'),directory='artifacts/migration/cloudPass/cpu/'+id;await mkdir(directory,{recursive:true});
+const output=path.join(config.stage,'cpu/CloudShadowCoordinates.test.js');const result=await build({entryPoints:['tests/render/volume/cloudPass/CloudShadowCoordinates.test.mjs'],outfile:output,bundle:true,format:'esm',platform:'node',target:'node24',loader:{'.wgsl':'text'},alias:{three:path.join(config.dependencies,'three'),'tiny-invariant':path.join(config.dependencies,'tiny-invariant/dist/tiny-invariant.esm.js'),'@takram/three-geospatial':path.resolve('tests/browser/cloudWgslFoundation/referenceCore.mjs'),'@petamoriken/float16':path.join(config.dependencies,'@petamoriken/float16/src/index.mjs')},metafile:true});await writeFile(directory+'/metafile.json',JSON.stringify(result.metafile,null,2));
+const test=spawnSync(process.execPath,['--max-old-space-size=2048','--test','--test-concurrency=1',output],{encoding:'utf8',windowsHide:true});await writeFile(directory+'/results.log',test.stdout+test.stderr);console.log(test.stdout);console.log(test.stderr);console.log(directory);if(test.status!==0)throw new Error('C2 affected CPU checks failed.');

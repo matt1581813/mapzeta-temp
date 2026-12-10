@@ -1,0 +1,33 @@
+{
+  "outputDirectory": "artifacts/migration/uniformUploadRanges/baseline",
+  "productBaseline": "artifacts/migration/presentationAttachment/checkpoint/sourceSnapshot/manifest.json",
+  "testName": "MapZeta · uniform上传范围诊断 · 非性能验收",
+  "layerCount": 20,
+  "layerAlpha": 0.5,
+  "longitude": 105,
+  "latitude": 25,
+  "altitude": 10000000,
+  "poses": [
+    { "longitude": 105, "latitude": 25, "altitude": 10000000 },
+    { "longitude": 175, "latitude": 35, "altitude": 3000000 }
+  ],
+  "stationaryFrames": 16,
+  "movingFrames": 32,
+  "motionDelta": { "longitude": 0.04, "latitude": 0.02, "altitude": -1000 },
+  "targetFrameRate": 240,
+  "maximumLevel": 2,
+  "tilingScheme": "geographic",
+  "imageryUrl": "/sharedImagery/{z}/{x}/{reverseY}.jpg",
+  "imagerySources": ["/sharedImagery/{z}/{x}/{reverseY}.jpg"],
+  "timeoutMs": 60000,
+  "maximumMs": 240000,
+  "hdrConfiguration": { "enabled": false, "pipeline": "cesium" },
+  "antiAliasing": "off",
+  "environment": {
+    "atmosphere": { "enabled": true, "style": "standardEarth", "quality": "standard" },
+    "sky": true,
+    "naturalLighting": { "exposureEV100": 14 },
+    "sun": {},
+    "sunBloom": true
+  }
+}

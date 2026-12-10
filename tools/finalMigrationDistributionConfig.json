@@ -1,0 +1,17 @@
+{
+  "productBaseline": "artifacts/migration/finalMigrationClosure/productManifest.json",
+  "outputDirectory": "artifacts/migration/finalMigrationClosure/distribution",
+  "releaseDirectory": "artifacts/releases/mapzeta",
+  "consumerDirectory": ".tmp/.build/distributionConsumer",
+  "npmCli": "C:/nvm4w/nodejs/node_modules/npm/bin/npm-cli.js",
+  "sdkPackage": "mapzeta",
+  "corePackage": "@cesium/core",
+  "coreDirectory": "packages/cesiumCore",
+  "maximumTarballBytes": 268435456,
+  "installOffline": true,
+  "width": 192,
+  "height": 192,
+  "timeoutMs": 15000,
+  "functionalOnly": true,
+  "scope": "User-approved current migration closure: one independent internal SDK/core package-install-types-defaultWorkers-XYS-model-lifecycle acceptance; no public publication or performance claim."
+}

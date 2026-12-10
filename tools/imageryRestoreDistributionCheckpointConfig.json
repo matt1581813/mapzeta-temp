@@ -1,0 +1,61 @@
+{
+  "directory":"artifacts/migration/imageryRestoreDistribution",
+  "baseline":"artifacts/migration/imageryCompositionRestore/checkpoint/sourceSnapshot/manifest.json",
+  "regressionProgress":"artifacts/migration/imageryRestoreDistribution/progress.json",
+  "freshGates":1,
+  "reusedGates":0,
+  "productChanges":[],
+  "unitLog":"artifacts/migration/pureImageryClock/allCpu.log",
+  "strictLog":"artifacts/migration/imageryCompositionRestore/typecheck.log",
+  "nodeTests":1761,
+  "sceneProtocol":23,
+  "globalRegression":false,
+  "supplemental":[],
+  "status":"Current492product-core privateSDK/core distribution accepted viafreshstaged3entries/pack/offlineconsumer/strictpublishedtypes/defaultWorkers-XYS/model/lifecycle;earliercurrent1761CPU/strict4/sourceboundfunctional gates retained;M14.3/M14.5performance remainopen",
+  "inventoryUpdates":[
+    {
+      "number":14,
+      "status":"partial:currentpackage/functionaldelivery accepted;M14.3/M14.5overallperformance open",
+      "component":{
+        "name":"Current repaired renderer independent SDK/core distribution",
+        "test":"Onefresh actualstagedbuild/SDK121selectedfiles/core259/offlineinstall/allSHA/strictconsumer/consumer-onlyresolution/realdefaultWorker-XYS-Matrix4-pixels-resize-twoWorkerclose",
+        "implementation":"492product/core unchanged from accepted original100restore checkpoint;main19/0render/0resource,Scene0main/194render/0resource,Resource0main/0render/8resource",
+        "source":"tools/runDistributionAcceptance.mjs",
+        "qualification":"M14.4currentpackage gapclosed;internalprivatepair only. 192x192functionality notprimaryperformance;1761CPU/strict4/fourfunctionalnative are earlier source-bound current executions,notnewfullregression."
+      }
+    }
+  ],
+  "retainedSources":[
+    "package.json",
+    "package-lock.json",
+    "AGENTS.md",
+    "artifacts/migration/imageryRestoreDistribution/plan.md",
+    "artifacts/migration/imageryRestoreDistribution/budget.json",
+    "artifacts/migration/imageryRestoreDistribution/releaseManifest.json",
+    "artifacts/migration/imageryRestoreDistribution/moonDelivery.json",
+    "artifacts/migration/imageryRestoreDistribution/2026-11-01T18-49-58-489Z/results.json",
+    "artifacts/migration/imageryRestoreDistribution/2026-11-01T18-49-58-489Z/browser.json",
+    "artifacts/migration/imageryRestoreDistribution/2026-11-01T18-49-58-489Z/buildMetadata.json",
+    "artifacts/migration/imageryRestoreDistribution/2026-11-01T18-49-58-489Z/inputSnapshot/manifest.json",
+    "artifacts/migration/imageryRestoreDistribution/2026-11-01T18-49-58-489Z/consumerPackageLock.json",
+    "artifacts/migration/imageryRestoreDistribution/2026-11-01T18-49-58-489Z/expectedSdkFiles.json",
+    "artifacts/migration/imageryRestoreDistribution/2026-11-01T18-49-58-489Z/packCoverage.json",
+    "artifacts/migration/imageryRestoreDistribution/2026-11-01T18-49-58-489Z/sdkPack-archive.json",
+    "artifacts/migration/imageryRestoreDistribution/2026-11-01T18-49-58-489Z/corePack-archive.json",
+    "artifacts/migration/finalReleaseAudit/requirementReview.json",
+    "artifacts/migration/finalReleaseAudit/continuation.json"
+  ],
+  "unfavorableEvidence":[
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-43-28-565Z/results.json",
+    "artifacts/migration/distributionAcceptance/2026-11-01T13-43-28-565Z/packCoverage.json",
+    "artifacts/migration/optimizedCesiumHundredComparison/performanceSummary.json"
+  ],
+  "notRun":[
+    "Current1761CPU/strict4 and4affectednative remain earlier actualsource-bound results,notfreshwholeCPU/global113reruns",
+    "No primaryresolutionperformance/FPS/GC/tail/nativeUnregister-ACK/mobile60claim;192x192fixture is functionalonly",
+    "No repeated terminal20/native/uniform96/100long or imageryprobe/baseline/candidate budgets;no129",
+    "No publicpublication/commit/push;currentdistributionpackage passed for authorized privateproject/team scope"
+  ],
+  "rollback":"Currentproduct/core unchanged. For private deployment rollback select preservedprepatchpairedarchives from distributionAcceptance/releaseManifest.json;thisloses rendererrepairs. Protectlaterchanges;no rollback/deletion performed.",
+  "baselineQualification":"2043file/492product-core acceptedconsumerdispatch+original100restore checkpoint. Thisdistribution slice changes onlyconfiguration/tools-docs-evidence,not product/core sources;actual packaging/installedpublictypes/nativeworker route arefresh."
+}

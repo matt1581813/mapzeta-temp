@@ -1,0 +1,792 @@
+import type { WeatherLightningEventDetail } from '../weather/WeatherTypes.js';
+import {
+  isWeatherOperation,
+  readWeatherOperation,
+  readWeatherLightning,
+  readWeatherSnapshot,
+  readWeatherLocalState,
+  type WeatherOperation,
+} from './WeatherProtocol.js';
+import type { WeatherSnapshot } from '../weather/WeatherTypes.js';
+import { readAssetLoaderSlots, type AssetLoaderGroup } from '../assets/AssetLoaderOptions.js';
+import { NATIVE_STREAMING_GEOMETRY_MAX_BYTES } from '../nanite/NativeProfileLimits.js';
+import { readFrameTaskOperation, readWorkerTaskModules } from './FrameTaskProtocol.js';
+import type { FrameTaskOperation, WorkerTaskModuleRegistration } from './FrameTaskProtocol.js';
+import { readClockState } from './ClockProtocol.js';
+import type { ClockConfiguration, ClockState } from './ClockProtocol.js';
+import { readCameraMotion, readCameraSnapshot } from './CameraProtocol.js';
+import type {
+  CameraConfiguration,
+  CameraMotion,
+  CameraProjection,
+  CameraSnapshot,
+  CameraView,
+} from './CameraProtocol.js';
+import type { ResourceEnvironmentOptions } from '../data/ResourceAddress.js';
+import { readModelCreateConfiguration, readModelTransformPatch, readModelSnapshot } from './ModelProtocol.js';
+import type { ModelCreateConfiguration, ModelTransformPatch, ModelSnapshot } from './ModelProtocol.js';
+import { readGlobeConfiguration, readGlobePatch, readGlobeSnapshot } from './GlobeProtocol.js';
+import type { GlobeConfiguration, GlobePatch, GlobeSnapshot } from './GlobeProtocol.js';
+import { readCameraControllerConfiguration, readCameraInput } from './CameraInputProtocol.js';
+import type {
+  CameraControllerConfiguration,
+  CameraControllerPatch,
+  CameraInput,
+} from './CameraInputProtocol.js';
+import {
+  readImageryLayerConfiguration,
+  readImageryLayerPatch,
+  readImageryLayerSnapshot,
+  readImagerySnapshot,
+  readImageryTileErrors,
+} from './ImageryProtocol.js';
+import type {
+  ImageryLayerConfiguration,
+  ImageryLayerPatch,
+  ImageryLayerSnapshot,
+  ImagerySnapshot,
+  ImageryTileError,
+} from './ImageryProtocol.js';
+import {
+  readResourceCacheConfiguration,
+  readSceneCacheCommand,
+  readSceneCacheResult,
+} from './SceneCacheProtocol.js';
+import type {
+  ResourceCacheConfiguration,
+  SceneCacheCommand,
+  SceneCacheResult,
+} from './SceneCacheProtocol.js';
+
+import { readEnvironmentSnapshot } from '../environment/EnvironmentConfiguration.js';
+import type { EnvironmentOptions, EnvironmentSnapshot } from '../environment/EnvironmentConfiguration.js';
+import { readHdrState } from '../postProcess/HdrState.js';
+import type { HdrState } from '../postProcess/HdrState.js';
+import type { HdrConfigurationSnapshot } from '../postProcess/HdrTypes.js';
+import { readEarthOrientationSnapshot } from '../astronomy/EarthOrientationConfiguration.js';
+import type {
+  EarthOrientationOptions,
+  EarthOrientationSnapshot,
+} from '../astronomy/EarthOrientationConfiguration.js';
+import { readAntiAliasingState } from '../postProcess/AntiAliasingState.js';
+import type { AntiAliasingState } from '../postProcess/AntiAliasingState.js';
+import type { AntiAliasingSnapshot } from '../postProcess/AntiAliasingConfiguration.js';
+
+/** Version23 confirms the actual loading-window ratio;Resource protocol remains independent. */
+/** Version29 adds bounded non-temporal clouds to environment configuration. */
+export const SCENE_PROTOCOL_VERSION = 32;
+
+/** Normalized drawing-buffer dimensions and linear RGBA clear color. */
+export interface SurfaceConfiguration {
+  readonly width: number;
+  readonly height: number;
+  /** Drawing scale for CSS-pixel LOD. Direct low-level surfaces may omit it to use 1. */
+  readonly pixelRatio?: number;
+  readonly clearColor: readonly [number, number, number, number];
+}
+
+/** Explicit loop ownership/configuration; enabled=false is a user pause, never an idle-view heuristic. */
+export interface RenderLoopConfiguration {
+  readonly enabled: boolean;
+  readonly targetFrameRate: number | null;
+  /** Resource preparation/publication share in[0,1];creation defaults0.5,subsequent omission preserves the active ratio. */
+  readonly loadTimeRatio?: number;
+}
+
+/** A requested operation; initialization transfers canvas and resource-port ownership. */
+export type SceneOperation =
+  | { readonly type: 'pick'; readonly u: number; readonly v: number }
+  | WeatherOperation
+  | {
+      readonly type: 'initialize';
+      readonly canvas: OffscreenCanvas;
+      readonly resourcePort: MessagePort;
+      readonly surface: SurfaceConfiguration;
+      readonly resourceEnvironment?: ResourceEnvironmentOptions;
+      readonly workerTaskModules?: readonly WorkerTaskModuleRegistration[];
+      readonly renderLoop?: RenderLoopConfiguration;
+      readonly naniteInitialGeometryBytes?: number;
+      readonly clock?: ClockConfiguration;
+      readonly camera?: CameraConfiguration;
+      readonly globe?: GlobeConfiguration | undefined;
+      readonly cameraController?: CameraControllerPatch;
+      readonly resourceCache?: ResourceCacheConfiguration;
+      readonly environment?: EnvironmentOptions;
+      readonly earthOrientation?: EarthOrientationOptions;
+      readonly hdrConfiguration?: HdrConfigurationSnapshot;
+      readonly antiAliasingConfiguration?: AntiAliasingSnapshot;
+    }
+  | { readonly type: 'configureEnvironment'; readonly configuration: EnvironmentOptions }
+  | { readonly type: 'configureEarthOrientation'; readonly configuration: EarthOrientationOptions }
+  | { readonly type: 'configureHdr'; readonly configuration: HdrConfigurationSnapshot }
+  | { readonly type: 'configureAntiAliasing'; readonly configuration: AntiAliasingSnapshot }
+  | { readonly type: 'resetAntiAliasingHistory' }
+  | { readonly type: 'resize'; readonly width: number; readonly height: number; readonly pixelRatio?: number }
+  | { readonly type: 'inspect'; readonly naniteDraws?: boolean }
+  | { readonly type: 'destroy' }
+  | { readonly type: 'configureRenderLoop'; readonly configuration: RenderLoopConfiguration }
+  | { readonly type: 'configureClock'; readonly configuration: ClockConfiguration }
+  | { readonly type: 'tickClock' }
+  | { readonly type: 'setCameraView'; readonly view: CameraView }
+  | { readonly type: 'setCameraProjection'; readonly projection: CameraProjection }
+  | { readonly type: 'moveCamera'; readonly motion: CameraMotion }
+  | { readonly type: 'configureCameraController'; readonly configuration: CameraControllerPatch }
+  | {
+      readonly type: 'createModel';
+      readonly group?: AssetLoaderGroup;
+      readonly id: number;
+      readonly configuration: ModelCreateConfiguration;
+    }
+  | { readonly type: 'configureModel'; readonly id: number; readonly patch: ModelTransformPatch }
+  | { readonly type: 'inspectModel' | 'destroyModel'; readonly id: number }
+  | { readonly type: 'configureGlobe'; readonly patch: GlobePatch }
+  | { readonly type: 'removeGlobe' }
+  | {
+      readonly type: 'createImageryLayer';
+      readonly id: number;
+      readonly configuration: ImageryLayerConfiguration;
+      readonly index?: number | undefined;
+    }
+  | { readonly type: 'configureImageryLayer'; readonly id: number; readonly patch: ImageryLayerPatch }
+  | { readonly type: 'moveImageryLayer'; readonly id: number; readonly index: number }
+  | { readonly type: 'inspectImageryLayer' | 'destroyImageryLayer'; readonly id: number }
+  | { readonly type: 'resourceCache'; readonly command: SceneCacheCommand }
+  | FrameTaskOperation;
+
+/** The request ID belongs to an explicit API operation, never to each rendered frame. */
+export type SceneCommand = SceneOperation & {
+  readonly version: typeof SCENE_PROTOCOL_VERSION;
+  readonly requestId: number;
+};
+/** Same FIFO channel as API commands, without a request/reply allocation for native input. */
+export type SceneMessage =
+  | SceneCommand
+  | {
+      readonly type: 'cameraInput';
+      readonly version: typeof SCENE_PROTOCOL_VERSION;
+      readonly input: CameraInput;
+    };
+
+/** Root and detail color-pass instances in one submitted MZTT frame. */
+export interface NaniteDrawSample {
+  readonly frameSerial: number;
+  readonly opaqueCandidateClusters: number;
+  readonly opaqueCandidateTriangles: number;
+  readonly opaqueDrawnClusters: number;
+  readonly opaqueDrawnTriangles: number;
+  readonly glassCandidateClusters: number;
+  readonly glassCandidateTriangles: number;
+  readonly glassDrawnClusters: number;
+  readonly glassDrawnTriangles: number;
+}
+
+/** Framework state; frameSerial counts accepted submissions, not monitor refreshes. */
+export interface SceneSnapshot {
+  readonly weather?: WeatherSnapshot | undefined;
+  readonly running: boolean;
+  readonly frameSerial: number;
+  readonly width: number;
+  readonly height: number;
+  readonly format: string;
+  readonly resourceConnected: boolean;
+  readonly targetFrameRate: number | null;
+  /** Actual Worker loading-window configuration,independent of achieved FPS or per-frame preparation count. */
+  readonly loadTimeRatio: number;
+  readonly timestamp: number;
+  readonly backgroundColor: readonly [number, number, number, number];
+  readonly frameTasks: {
+    readonly workerCount: number;
+    readonly systemCount: number;
+    readonly mainNotificationCount: number;
+  };
+  readonly clock: ClockState;
+  readonly camera: CameraSnapshot;
+  readonly globe?: GlobeSnapshot | undefined;
+  readonly imagery?: ImagerySnapshot | undefined;
+  readonly environment?: EnvironmentSnapshot | undefined;
+  readonly hdr?: HdrState | undefined;
+  readonly earthOrientation?: EarthOrientationSnapshot | undefined;
+  readonly antiAliasing?: AntiAliasingState | undefined;
+  /** Explicit owned-resource counters; draws counts model draw definitions, while actual selected globe draws are globe.renderedTiles. */
+  readonly gpu?:
+    | {
+        readonly buffers: number;
+        readonly textures: number;
+        readonly bindGroupCreates: number;
+        readonly models: number;
+        readonly draws: number;
+        readonly naniteStreaming?: {
+          readonly registrations: number;
+          readonly rootRegistrations: number;
+          readonly residentMzttTiles: number;
+          readonly loaders?: readonly {
+            readonly id: number;
+            readonly members: number;
+            readonly readSlots: number;
+            readonly activeReads: number;
+            readonly waitingReads: number;
+            readonly queuedPages: number;
+            readonly readingBatches: number;
+            readonly heldSlots: number;
+          }[];
+          readonly contributedBytes: number;
+          readonly geometryBanks: number;
+          readonly geometryBackingBytes: number;
+          readonly geometryUsedBytes: number;
+          readonly indexBanks: number;
+          readonly indexAllocations: number;
+          readonly indexBackingBytes: number;
+          readonly indexUsedBytes: number;
+        };
+        readonly naniteDraws?: NaniteDrawSample;
+        readonly fineClusters?: number;
+        readonly fineComponents?: number;
+        readonly glassFineClusters?: number;
+        readonly glassGpuComponents?: number;
+        readonly fineErrors?: number;
+        readonly fineError?: string;
+      }
+    | undefined;
+}
+
+/** Explicit request responses and asynchronous GPU/worker faults. */
+export type SceneReply =
+  | {
+      readonly type: 'result';
+      readonly requestId: number;
+      readonly snapshot: SceneSnapshot;
+      readonly pick?: import('../data/ScenePick.js').ScenePickResult | undefined;
+      readonly lightning?: WeatherLightningEventDetail | undefined;
+      readonly weatherQuery?: WeatherSnapshot['localState'] | undefined;
+      readonly model?: ModelSnapshot | undefined;
+      readonly cameraController?: CameraControllerConfiguration | undefined;
+      readonly imageryLayer?: ImageryLayerSnapshot | undefined;
+      readonly resourceCache?: SceneCacheResult | undefined;
+    }
+  | { readonly type: 'lightning'; readonly lightning: WeatherLightningEventDetail }
+  | { readonly type: 'weatherState'; readonly weather: WeatherSnapshot }
+  | { readonly type: 'environmentState'; readonly environment: EnvironmentSnapshot }
+  | { readonly type: 'earthOrientationState'; readonly earthOrientation: EarthOrientationSnapshot }
+  | { readonly type: 'hdrState'; readonly hdr: HdrState }
+  | { readonly type: 'antiAliasingState'; readonly antiAliasing: AntiAliasingState }
+  | { readonly type: 'modelState'; readonly model: ModelSnapshot }
+  | { readonly type: 'imageryLayerState'; readonly imageryLayer: ImageryLayerSnapshot }
+  | { readonly type: 'imageryTileErrors'; readonly errors: readonly ImageryTileError[] }
+  | { readonly type: 'cameraInputInterest'; readonly trackCursor: boolean }
+  | { readonly type: 'error'; readonly requestId: number; readonly message: string }
+  | { readonly type: 'frameTasks'; readonly snapshot: SceneSnapshot }
+  | { readonly type: 'fault'; readonly message: string };
+
+/**
+ * Admit a command at the Worker message boundary.
+ * @param value Structured-clone input received from the main thread.
+ * @returns The admitted command; frame execution does not repeat these checks.
+ * @throws TypeError or RangeError when the envelope or operation is invalid.
+ */
+export function readSceneMessage(value: unknown): SceneMessage {
+  const record = _readRecord(value);
+  if (record.version !== SCENE_PROTOCOL_VERSION) {
+    throw new TypeError('Unsupported Scene protocol version');
+  }
+  if (record.type === 'cameraInput') {
+    readCameraInput(record.input);
+    return value as SceneMessage;
+  }
+  _readPositiveInteger(record.requestId, 'requestId');
+  if (isWeatherOperation(record.type)) {
+    return {
+      ...readWeatherOperation(record.type, record),
+      version: SCENE_PROTOCOL_VERSION,
+      requestId: record.requestId as number,
+    };
+  }
+  switch (record.type) {
+    case 'initialize':
+      if (!(record.canvas instanceof OffscreenCanvas)) {
+        throw new TypeError('initialize.canvas must be an OffscreenCanvas');
+      }
+      if (!(record.resourcePort instanceof MessagePort)) {
+        throw new TypeError('initialize.resourcePort must be a MessagePort');
+      }
+      readSurfaceConfiguration(record.surface);
+      if (record.workerTaskModules !== undefined) {
+        readWorkerTaskModules(record.workerTaskModules);
+      }
+      if (record.naniteInitialGeometryBytes !== undefined) {
+        readNaniteInitialGeometryBytes(record.naniteInitialGeometryBytes);
+      }
+      if (record.renderLoop !== undefined) {
+        readRenderLoopConfiguration(record.renderLoop);
+      }
+      return {
+        ...(value as SceneCommand),
+        ...(record.globe === undefined ? {} : { globe: readGlobeConfiguration(record.globe) }),
+        ...(record.resourceCache === undefined
+          ? {}
+          : { resourceCache: readResourceCacheConfiguration(record.resourceCache) }),
+      } as SceneCommand;
+    case 'pick':
+      for (const coordinate of [record.u, record.v]) {
+        if (typeof coordinate !== 'number' || !(coordinate >= 0 && coordinate < 1)) {
+          throw new RangeError('Pick coordinates must fall inside the viewport.');
+        }
+      }
+      break;
+    case 'resize':
+      _readPositiveInteger(record.width, 'width');
+      _readPositiveInteger(record.height, 'height');
+      _readPixelRatio(record.pixelRatio);
+      break;
+    case 'inspect':
+      if (record.naniteDraws !== undefined && typeof record.naniteDraws !== 'boolean') {
+        throw new TypeError('Invalid Nanite draw sample option');
+      }
+      break;
+    case 'destroy':
+    case 'configureEnvironment':
+    case 'configureEarthOrientation':
+    case 'configureHdr':
+    case 'configureAntiAliasing':
+    case 'resetAntiAliasingHistory':
+    case 'configureClock':
+    case 'tickClock':
+    case 'setCameraView':
+    case 'setCameraProjection':
+    case 'configureCameraController':
+      // Clock's owner validates config at the command ingress, with the current interval available.
+      break;
+    case 'addWorkerTask':
+    case 'removeWorkerTask':
+    case 'setMainFrameTasks':
+      readFrameTaskOperation(value);
+      break;
+    case 'configureRenderLoop':
+      readRenderLoopConfiguration(record.configuration);
+      break;
+    case 'moveCamera':
+      readCameraMotion(record.motion);
+      break;
+    case 'createModel':
+      if (record.group !== undefined) {
+        const group = _readRecord(record.group);
+        _readPositiveInteger(group.id, 'loader id');
+        readAssetLoaderSlots(group.readSlots);
+      }
+      _readPositiveInteger(record.id, 'model id');
+      return {
+        ...(value as SceneCommand),
+        configuration: readModelCreateConfiguration(record.configuration),
+      } as SceneCommand;
+    case 'configureModel':
+      _readPositiveInteger(record.id, 'model id');
+      return { ...(value as SceneCommand), patch: readModelTransformPatch(record.patch) } as SceneCommand;
+    case 'inspectModel':
+    case 'destroyModel':
+      _readPositiveInteger(record.id, 'model id');
+      break;
+    case 'configureGlobe':
+      return { ...(value as SceneCommand), patch: readGlobePatch(record.patch) } as SceneCommand;
+    case 'removeGlobe':
+      break;
+    case 'resourceCache':
+      return { ...(value as SceneCommand), command: readSceneCacheCommand(record.command) } as SceneCommand;
+    case 'createImageryLayer':
+      _readPositiveInteger(record.id, 'imagery layer id');
+      if (record.index !== undefined && !_taskCount(record.index)) {
+        throw new RangeError('Invalid imagery insertion index.');
+      }
+      return {
+        ...(value as SceneCommand),
+        configuration: readImageryLayerConfiguration(record.configuration),
+      } as SceneCommand;
+    case 'configureImageryLayer':
+      _readPositiveInteger(record.id, 'imagery layer id');
+      return { ...(value as SceneCommand), patch: readImageryLayerPatch(record.patch) } as SceneCommand;
+    case 'moveImageryLayer':
+      if (!_taskCount(record.index)) {
+        throw new RangeError('Invalid imagery move index.');
+      }
+      _readPositiveInteger(record.id, 'imagery layer id');
+      break;
+    case 'inspectImageryLayer':
+    case 'destroyImageryLayer':
+      _readPositiveInteger(record.id, 'imagery layer id');
+      break;
+    default:
+      throw new TypeError('Unsupported Scene operation');
+  }
+  return value as SceneCommand;
+}
+
+/**
+ * @param value External RPC command.
+ * @returns Admitted RPC, never a one-way input event.
+ * @throws TypeError for invalid input or a non-RPC message.
+ */
+export function readSceneCommand(value: unknown): SceneCommand {
+  const message = readSceneMessage(value);
+  if (message.type === 'cameraInput') {
+    throw new TypeError('Camera input is not an RPC command.');
+  }
+  return message;
+}
+
+/**
+ * Admit a loop configuration once at public or Worker message ingress.
+ * Modification: Codex,2026-10-31;admit the optional loading-window ratio only at this actual public/wire boundary.
+ * @param value Explicit enabled flag,positive finite cap or null,and optional loadTimeRatio in[0,1].
+ * @returns The admitted configuration;stable frame execution consumes prepared scalars.
+ * @throws TypeError for invalid external fields; leaves the active scheduler unchanged.
+ */
+export function readRenderLoopConfiguration(value: unknown): RenderLoopConfiguration {
+  const record = _readRecord(value);
+  if (typeof record.enabled !== 'boolean') {
+    throw new TypeError('Render loop enabled must be boolean');
+  }
+  const rate = record.targetFrameRate;
+  if (
+    rate !== null &&
+    (typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0 || !Number.isFinite(1000 / rate))
+  ) {
+    throw new TypeError('targetFrameRate must be a positive finite rate or null');
+  }
+  if (record.loadTimeRatio !== undefined) {
+    _readLoadTimeRatio(record.loadTimeRatio);
+  }
+  return value as RenderLoopConfiguration;
+}
+
+/**
+ * @private Shared only by actual configuration/received-state ingress;never called from frame scheduling or budget execution.
+ */
+function _readLoadTimeRatio(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
+    throw new TypeError('loadTimeRatio must be a finite number in[0,1]');
+  }
+  return value;
+}
+
+/**
+ * Validate a surface at a configuration or message ingress.
+ * @param value Unknown dimensions and RGBA values.
+ * @returns The validated surface; callers must retain its admitted ownership.
+ * @throws TypeError or RangeError for invalid dimensions or color values.
+ */
+export function readSurfaceConfiguration(value: unknown): SurfaceConfiguration {
+  const record = _readRecord(value);
+  _readPositiveInteger(record.width, 'width');
+  _readPositiveInteger(record.height, 'height');
+  _readPixelRatio(record.pixelRatio);
+  if (!Array.isArray(record.clearColor) || record.clearColor.length !== 4) {
+    throw new TypeError('clearColor must contain four numbers');
+  }
+  for (const component of record.clearColor) {
+    if (typeof component !== 'number' || !Number.isFinite(component) || component < 0 || component > 1) {
+      throw new RangeError('clearColor components must be finite numbers between 0 and 1');
+    }
+  }
+  return value as SurfaceConfiguration;
+}
+
+/**
+ * @private Only new initialization/resize messages admit the physical/CSS scale; frame selection uses the stored scalar.
+ */
+function _readPixelRatio(value: unknown): void {
+  if (value !== undefined && (typeof value !== 'number' || !Number.isFinite(value) || value <= 0)) {
+    throw new RangeError('pixelRatio must be finite and positive');
+  }
+}
+
+/**
+ * Admit a reply at the main-thread message boundary.
+ * @param value Structured-clone input from Scene Worker.
+ * @returns A validated response or fault.
+ * @throws TypeError for malformed reply data.
+ */
+export function readSceneReply(value: unknown): SceneReply {
+  const record = _readRecord(value);
+  if (record.type === 'cameraInputInterest') {
+    if (typeof record.trackCursor !== 'boolean') {
+      throw new TypeError('Invalid camera cursor interest.');
+    }
+    return value as SceneReply;
+  }
+  if (record.type === 'lightning') {
+    return { type: 'lightning', lightning: readWeatherLightning(record.lightning) };
+  }
+  if (record.type === 'weatherState') {
+    return { type: 'weatherState', weather: readWeatherSnapshot(record.weather) };
+  }
+  if (record.type === 'environmentState') {
+    return { type: 'environmentState', environment: readEnvironmentSnapshot(record.environment) };
+  }
+  if (record.type === 'earthOrientationState') {
+    return {
+      type: 'earthOrientationState',
+      earthOrientation: readEarthOrientationSnapshot(record.earthOrientation),
+    };
+  }
+  if (record.type === 'modelState') {
+    return { type: 'modelState', model: readModelSnapshot(record.model) };
+  }
+  if (record.type === 'hdrState') {
+    return { type: 'hdrState', hdr: readHdrState(record.hdr) };
+  }
+  if (record.type === 'antiAliasingState') {
+    return { type: 'antiAliasingState', antiAliasing: readAntiAliasingState(record.antiAliasing) };
+  }
+  if (record.type === 'imageryLayerState') {
+    return { type: 'imageryLayerState', imageryLayer: readImageryLayerSnapshot(record.imageryLayer) };
+  }
+  if (record.type === 'imageryTileErrors') {
+    return { type: 'imageryTileErrors', errors: readImageryTileErrors(record.errors) };
+  }
+  if (record.type === 'fault') {
+    if (typeof record.message !== 'string') {
+      throw new TypeError('Invalid Worker fault');
+    }
+    return value as SceneReply;
+  }
+  if (record.type === 'frameTasks') {
+    return { type: 'frameTasks', snapshot: _readSnapshot(record.snapshot) };
+  }
+  _readPositiveInteger(record.requestId, 'requestId');
+  if (record.type === 'error') {
+    if (typeof record.message !== 'string') {
+      throw new TypeError('Invalid Worker error');
+    }
+  } else if (record.type === 'result') {
+    const snapshot = _readSnapshot(record.snapshot);
+    return {
+      type: 'result',
+      requestId: record.requestId as number,
+      snapshot,
+      ...(record.pick === undefined ? {} : { pick: readPick(record.pick) }),
+      ...(record.lightning === undefined ? {} : { lightning: readWeatherLightning(record.lightning) }),
+      ...(record.weatherQuery === undefined
+        ? {}
+        : { weatherQuery: readWeatherLocalState(record.weatherQuery) }),
+      ...(record.model === undefined ? {} : { model: readModelSnapshot(record.model) }),
+      ...(record.cameraController === undefined
+        ? {}
+        : { cameraController: readCameraControllerConfiguration(record.cameraController) }),
+      ...(record.imageryLayer === undefined
+        ? {}
+        : { imageryLayer: readImageryLayerSnapshot(record.imageryLayer) }),
+      ...(record.resourceCache === undefined
+        ? {}
+        : { resourceCache: readSceneCacheResult(record.resourceCache) }),
+    };
+  } else {
+    throw new TypeError('Unsupported Scene reply');
+  }
+  return value as SceneReply;
+}
+
+/**
+ * @private Validate received state once on explicit replies or subscribed low-rate notifications.
+ */
+function readPick(value: unknown): import('../data/ScenePick.js').ScenePickResult {
+  const hit = _readRecord(value);
+  _readPositiveInteger(hit.modelId, 'modelId');
+  if (hit.kind !== 'gltf' && hit.kind !== 'mztt') throw new TypeError('Invalid model pick result.');
+  return value as import('../data/ScenePick.js').ScenePickResult;
+}
+function _readSnapshot(value: unknown): SceneSnapshot {
+  const snapshot = _readRecord(value);
+  if (
+    typeof snapshot.running !== 'boolean' ||
+    typeof snapshot.resourceConnected !== 'boolean' ||
+    typeof snapshot.format !== 'string'
+  ) {
+    throw new TypeError('Invalid Worker snapshot');
+  }
+  if (
+    typeof snapshot.frameSerial !== 'number' ||
+    !Number.isSafeInteger(snapshot.frameSerial) ||
+    snapshot.frameSerial < 0
+  ) {
+    throw new TypeError('Invalid frameSerial');
+  }
+  _readPositiveInteger(snapshot.width, 'width');
+  _readPositiveInteger(snapshot.height, 'height');
+  if (typeof snapshot.timestamp !== 'number' || !Number.isFinite(snapshot.timestamp)) {
+    throw new TypeError('Invalid frame timestamp');
+  }
+  if (
+    snapshot.targetFrameRate !== null &&
+    (typeof snapshot.targetFrameRate !== 'number' ||
+      !Number.isFinite(snapshot.targetFrameRate) ||
+      snapshot.targetFrameRate <= 0)
+  ) {
+    throw new TypeError('Invalid targetFrameRate');
+  }
+  _readLoadTimeRatio(snapshot.loadTimeRatio);
+  if (
+    !Array.isArray(snapshot.backgroundColor) ||
+    snapshot.backgroundColor.length !== 4 ||
+    !snapshot.backgroundColor.every(_finiteComponent)
+  ) {
+    throw new TypeError('Invalid Scene background color');
+  }
+  const tasks = _readRecord(snapshot.frameTasks);
+  if (
+    !_taskCount(tasks.workerCount) ||
+    !_taskCount(tasks.systemCount) ||
+    !_taskCount(tasks.mainNotificationCount)
+  ) {
+    throw new TypeError('Invalid frame task counts');
+  }
+  readClockState(snapshot.clock);
+  readCameraSnapshot(snapshot.camera);
+  if (snapshot.globe !== undefined) {
+    readGlobeSnapshot(snapshot.globe);
+  }
+  if (snapshot.imagery !== undefined) {
+    readImagerySnapshot(snapshot.imagery);
+  }
+  if (snapshot.gpu !== undefined) {
+    const gpu = _readRecord(snapshot.gpu);
+    if (gpu.naniteDraws !== undefined) {
+      const sample = _readRecord(gpu.naniteDraws);
+      for (const name of [
+        'frameSerial',
+        'opaqueCandidateClusters',
+        'opaqueCandidateTriangles',
+        'opaqueDrawnClusters',
+        'opaqueDrawnTriangles',
+        'glassCandidateClusters',
+        'glassCandidateTriangles',
+        'glassDrawnClusters',
+        'glassDrawnTriangles',
+      ]) {
+        if (!_taskCount(sample[name])) {
+          throw new TypeError('Invalid Nanite draw sample field ' + name);
+        }
+      }
+    }
+    for (const name of ['buffers', 'textures', 'bindGroupCreates', 'models', 'draws']) {
+      if (!_taskCount(gpu[name])) {
+        throw new TypeError('Invalid explicit GPU counters');
+      }
+    }
+    for (const name of [
+      'fineClusters',
+      'fineComponents',
+      'glassFineClusters',
+      'glassGpuComponents',
+      'fineErrors',
+    ]) {
+      if (gpu[name] !== undefined && !_taskCount(gpu[name])) {
+        throw new TypeError('Invalid MZTT detail counters');
+      }
+    }
+    if (gpu.naniteStreaming !== undefined) {
+      const counters = _readRecord(gpu.naniteStreaming);
+      if (counters.loaders !== undefined) {
+        if (!Array.isArray(counters.loaders)) {
+          throw new TypeError('Invalid Nanite loader statistics.');
+        }
+        for (const entry of counters.loaders) {
+          const loader = _readRecord(entry);
+          for (const name of [
+            'id',
+            'members',
+            'readSlots',
+            'activeReads',
+            'waitingReads',
+            'queuedPages',
+            'readingBatches',
+            'heldSlots',
+          ]) {
+            if (!_taskCount(loader[name])) {
+              throw new TypeError('Invalid Nanite loader counter: ' + name);
+            }
+          }
+        }
+      }
+      for (const name of [
+        'registrations',
+        'rootRegistrations',
+        'residentMzttTiles',
+        'contributedBytes',
+        'geometryBanks',
+        'geometryBackingBytes',
+        'geometryUsedBytes',
+        'indexBanks',
+        'indexAllocations',
+        'indexBackingBytes',
+        'indexUsedBytes',
+      ]) {
+        if (!_taskCount(counters[name])) {
+          throw new TypeError('Invalid Nanite streaming counter: ' + name);
+        }
+      }
+    }
+    if (gpu.fineError !== undefined && typeof gpu.fineError !== 'string') {
+      throw new TypeError('Invalid MZTT detail error');
+    }
+  }
+  return snapshot.weather === undefined &&
+    snapshot.environment === undefined &&
+    snapshot.hdr === undefined &&
+    snapshot.earthOrientation === undefined &&
+    snapshot.antiAliasing === undefined
+    ? (value as SceneSnapshot)
+    : {
+        ...(value as SceneSnapshot),
+        ...(snapshot.weather === undefined ? {} : { weather: readWeatherSnapshot(snapshot.weather) }),
+        ...(snapshot.antiAliasing === undefined
+          ? {}
+          : { antiAliasing: readAntiAliasingState(snapshot.antiAliasing) }),
+        ...(snapshot.environment === undefined
+          ? {}
+          : { environment: readEnvironmentSnapshot(snapshot.environment) }),
+        ...(snapshot.hdr === undefined ? {} : { hdr: readHdrState(snapshot.hdr) }),
+        ...(snapshot.earthOrientation === undefined
+          ? {}
+          : { earthOrientation: readEarthOrientationSnapshot(snapshot.earthOrientation) }),
+      };
+}
+
+/**
+ * @private Scene color may exceed display range; only external configuration restricts normalized RGBA.
+ */
+function _finiteComponent(value: unknown): boolean {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+/**
+ * @private Queue sizes are nonnegative exact counters, inspected outside rendering.
+ */
+function _taskCount(value: unknown): boolean {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * @private Require an object at a decoding boundary; never called by the frame loop.
+ */
+function _readRecord(value: unknown): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) {
+    throw new TypeError('Expected a message object');
+  }
+  return value as Record<string, unknown>;
+}
+
+/**
+ * @private Require a positive safe integer for message IDs or pixel dimensions.
+ */
+function _readPositiveInteger(value: unknown, name: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw new RangeError(`${name} must be a positive safe integer`);
+  }
+  return value;
+}
+
+export function readNaniteInitialGeometryBytes(value: unknown): number {
+  const bytes = _readPositiveInteger(value, 'naniteInitialGeometryBytes');
+  if (bytes > NATIVE_STREAMING_GEOMETRY_MAX_BYTES) {
+    throw new RangeError('Nanite initial capacity exceeds the geometry budget.');
+  }
+  return bytes;
+}

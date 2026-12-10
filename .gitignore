@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Build outputs & TypeScript incremental info
+.tmp/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Local verification artifacts, AI archives & CodeGraph index
+artifacts/
+.ai/
+.codegraph/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Logs, OS & stray temporary files
+*.log
+.DS_Store
+Thumbs.db
+--json

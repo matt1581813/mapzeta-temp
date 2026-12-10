@@ -1,0 +1,16 @@
+import assert from 'node:assert/strict';
+
+/** Convert a stopped original optimized-Worker observation into the shared flat numeric output.
+ * @param {{kind:string,edges:{startedAt:number,stoppedAt:number},serialBefore:number,serialAfter:number,original:{submits:number[],submitCpu:number[],frameCpu?:number[],frameWall?:number[],frameStart?:number[],rawRafTime?:number[],submitSegment?:number[],plan?:object,serialDelta:number,overflow:boolean},objectFrames:number,objectOverflow:boolean,names:string[],objects:number[],counts:number[]}} capture Original raw clocks/CPU/serials and actual per-frame native factory deltas;never an active Worker buffer.
+ * @param {number} observerNumericBytes Full fixed numeric storage of the old plus supplemental test observers.
+ * @returns {{start:number,recordedEnd:number,frameCount:number,columns:number,objectOffset:number,submitTimestampColumn:number,timestampColumn:number,frames:number[],raw:number[],rawCount:number,names:string[],counts:number[],overflow:boolean,observerNumericBytes:number,motion:object|undefined,intervalClock:string,frameCpuScope:string,frameStartScope:string}} Existing actual successful-submit layout;static entry timestamps remain explicitly unobserved.
+ * @throws {Error} Overflow,missing CPU/counter rows or inconsistent actual Scene serials;never invents rows.
+ */
+export function convertOptimizedCesiumRecords(capture,observerNumericBytes){
+  assert.ok(capture.kind==='stationary'||capture.kind==='moving');const source=capture.original,moving=capture.kind==='moving',count=source.submits.length,cpu=moving?source.frameWall:source.frameCpu;
+  assert.equal(source.overflow,false);assert.equal(capture.objectOverflow,false);assert.equal(source.submitCpu.length,count);assert.equal(cpu.length,count);assert.equal(capture.objectFrames,count);assert.equal(source.serialDelta,count);assert.equal(capture.serialAfter-capture.serialBefore,count);assert.equal(capture.objects.length,count*capture.names.length);
+  if(moving){assert.equal(source.frameStart.length,count);assert.equal(source.submitSegment.length,count);}
+  const objectOffset=5,columns=objectOffset+capture.names.length,frames=new Array(columns*count).fill(0);
+  for(let index=0;index<count;index++){const offset=index*columns;frames[offset]=moving?source.frameStart[index]:0;frames[offset+1]=cpu[index];frames[offset+2]=source.submitCpu[index];frames[offset+3]=capture.serialBefore+index+1;frames[offset+4]=source.submits[index];for(let column=0;column<capture.names.length;column++)frames[offset+objectOffset+column]=capture.objects[index*capture.names.length+column];}
+  return {start:capture.edges.startedAt,recordedEnd:capture.edges.stoppedAt,frameCount:count,columns,objectOffset,submitTimestampColumn:4,timestampColumn:4,frames,raw:moving?source.rawRafTime:[],rawCount:moving?source.rawRafTime.length:0,names:capture.names,counts:capture.counts,overflow:false,observerNumericBytes,intervalClock:'Actual successful GPUQueue.submit call entry in the original optimized Scene Worker',frameCpuScope:'Original synchronous runtime._executeFrame;moving includes its original camera interpolation',frameStartScope:moving?'Actual original runtime._executeFrame entry':'Unobserved;column0 is unused for stationary',motion:moving?{plan:source.plan,frameLabels:source.submitSegment,motionTimes:source.frameStart}:undefined};
+}

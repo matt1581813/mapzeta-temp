@@ -1,0 +1,30 @@
+{
+  "width": 320,
+  "height": 240,
+  "referenceScale": 4,
+  "settleMs": 600,
+  "timeoutMs": 45000,
+  "outputRoot": "artifacts/migration/temporalQuality/unreal",
+  "buildRoot": ".tmp/.build/browserTests/temporalQuality",
+  "pageEntry": "tests/browser/temporalQuality/index.html",
+  "workerEntry": "tests/browser/temporalQuality/sceneWorker.ts",
+  "viewerOptions": {
+    "layerCount": 0,
+    "targetFrameRate": 60,
+    "hdrConfiguration": {
+      "enabled": true,
+      "pipeline": "unreal",
+      "unreal": {
+        "exposure": {
+          "physicalCamera": false
+        }
+      }
+    },
+    "antiAliasingConfiguration": {
+      "mode": "off"
+    }
+  },
+  "verifyMultiObject": true,
+  "internalUnreal": true,
+  "projectConfiguration": "tools/projectConfig.json"
+}

@@ -1,0 +1,6 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>投影抖动计算验收</title><link rel="icon" href="data:,"><body><pre id="result">等待计算验收</pre><script type="module">
+import {evaluateProjectionJitter} from '/testAssets/temporalJitter/main.js';
+import {ProjectionJitter,Matrix4} from '/dist/mapzeta.js';
+/** Execute real main and DedicatedWorker computations; neither path initializes a renderer. */
+window.run=async()=>{const local=[evaluateProjectionJitter(false),evaluateProjectionJitter(true)],publicValue=new ProjectionJitter({width:640,height:360});publicValue.prepare(Matrix4.IDENTITY,Matrix4.IDENTITY);const canonical=publicValue.projection instanceof Matrix4,worker=await new Promise((resolve,reject)=>{const worker=new Worker('/testAssets/temporalJitter/worker.js',{type:'module'});worker.onmessage=event=>{worker.terminate();if(event.data.type==='failure')reject(new Error(event.data.message));else resolve(event.data);};worker.onerror=event=>{worker.terminate();reject(new Error(event.message));};worker.postMessage({type:'run'});});const result={canonical,local,worker};document.getElementById('result').textContent=JSON.stringify(result,null,2);return result;};
+</script></body></html>

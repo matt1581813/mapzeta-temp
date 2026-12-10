@@ -1,0 +1,14 @@
+{
+  "variant": "baseline",
+  "productBaseline": "artifacts/migration/imageryBatchReplay/checkpoint/sourceSnapshot/manifest.json",
+  "allowedProductChanges": [],
+  "outputDirectory": "artifacts/migration/pureImageryClock/baseline/runs",
+  "budgetPath": "artifacts/migration/pureImageryClock/baseline/budget.json",
+  "plan": "artifacts/migration/pureImageryClock/plan.md",
+  "frames": 32,
+  "entryGpuLimit": 60,
+  "readinessTimeoutMs": 30000,
+  "captureTimeoutMs": 10000,
+  "watchdogMs": 120000,
+  "maximumBrowserLaunches": 1
+}

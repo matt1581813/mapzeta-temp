@@ -1,0 +1,59 @@
+{
+  "testName": "100层性能 2026-11-07 · 10服务×10 LOD8 · 单瓦片失败修正后",
+  "outputDirectory": "artifacts/migration/hundredLayerAfterTileFailure/runs",
+  "baseline": "artifacts/migration/hundredLayerAfterTileFailure/manifest.json",
+  "reference": "artifacts/migration/imageryScaleGcAcceptance/hundredLayer/reference.json",
+  "transport": "Live ArcGIS HTTP; original recorded5ms replay is unavailable. Not a direct old-replay load-time comparison.",
+  "layerCount": 100,
+  "layerCopies": 10,
+  "imagerySources": [
+    "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    "https://services.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
+    "https://services.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}",
+    "https://services.arcgisonline.com/ArcGIS/rest/services/NatGeo_World_Map/MapServer/tile/{z}/{y}/{x}",
+    "https://services.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Base/MapServer/tile/{z}/{y}/{x}",
+    "https://services.arcgisonline.com/ArcGIS/rest/services/World_Shaded_Relief/MapServer/tile/{z}/{y}/{x}",
+    "https://services.arcgisonline.com/ArcGIS/rest/services/World_Physical_Map/MapServer/tile/{z}/{y}/{x}",
+    "https://services.arcgisonline.com/ArcGIS/rest/services/World_Terrain_Base/MapServer/tile/{z}/{y}/{x}",
+    "https://services.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+    "https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}"
+  ],
+  "imageryUrl": "https://services.arcgisonline.com/ArcGIS/rest/services/",
+  "firstLayerAlpha": 1,
+  "layerAlpha": 0.08,
+  "targetFrameRate": 240,
+  "pipeline": "cesium",
+  "hdrConfiguration": {
+    "enabled": false
+  },
+  "antiAliasing": "off",
+  "environment": {
+    "atmosphere": {
+      "enabled": false
+    },
+    "sky": false,
+    "sunBloom": false
+  },
+  "expectedEnvironmentStatus": "disabled",
+  "enableLighting": false,
+  "longitude": 105,
+  "latitude": 30,
+  "altitude": 18000000,
+  "maximumLevel": 8,
+  "initialTimeoutMs": 180000,
+  "stationaryMs": 60000,
+  "movingMs": 600000,
+  "randomSeed": 20261024,
+  "recoveryTimeoutMs": 180000,
+  "entryGpuLimit": 60,
+  "readinessSamples": 3,
+  "captureTrace": true,
+  "capturePresentation": false,
+  "gcOnlyTrace": true,
+  "allocationDiagnostics": false,
+  "originalInitializationDeadlineMs": 180000,
+  "referenceStationaryMs": 20000,
+  "referenceMovingMs": 5000,
+  "headless": false,
+  "captureLoadingProtocol": true
+}

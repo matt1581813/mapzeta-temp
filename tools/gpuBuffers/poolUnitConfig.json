@@ -1,0 +1,20 @@
+{
+  "build": {
+    "typecheckProjects": ["tsconfig.main.json", "tsconfig.render.json", "tsconfig.resource.json", "tsconfig.tests.json"]
+  },
+  "tests": {
+    "unitEntries": [
+      "tests/render/gpu/GpuBufferPool.test.ts",
+      "tests/render/gpu/GpuBufferManager.test.ts",
+      "tests/render/gpu/WebGPUBackend.test.ts",
+      "tests/render/gpu/BufferRangeAllocator.test.ts",
+      "tests/render/gpu/GpuResourceRegistry.test.ts",
+      "tests/render/FrameTransaction.test.ts",
+      "tests/render/NativeGeometryPool.test.ts",
+      "tests/render/NativeGeometryBank.test.ts",
+      "tests/render/NativeResidencyState.test.ts",
+      "tests/render/NativeCutTransaction.test.ts"
+    ],
+    "unitOutputDirectory": ".tmp/.build/gpuBuffers/poolCpu"
+  }
+}

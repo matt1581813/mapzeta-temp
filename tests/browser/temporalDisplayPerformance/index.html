@@ -1,0 +1,24 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>MapZeta · TAA显示合并性能对照</title><link rel="icon" href="data:,"><style>
+html,body{margin:0;overflow:hidden;background:#000}#stage{width:100vw;height:100vh}
+#status{position:fixed;left:8px;top:8px;z-index:1;padding:8px;background:#111e;color:#fff;white-space:pre;font:14px monospace;pointer-events:none}
+</style><div id="stage"></div><div id="status">离线 glTF · 性能对照准备</div><script type="module">
+const NativeWorker=Worker;window.errors=[];window.retired=undefined;
+window.Worker=class extends NativeWorker{
+  /** Observe final test-only ownership before the ordinary protocol decoder receives messages. */
+  constructor(url,options){super(url,options);if(options?.name==='MapZeta Scene')this.addEventListener('message',event=>{if(event.data.__performanceFinal===true){window.retired=event.data.state;event.stopImmediatePropagation();}});}
+};
+const m=await import('/dist/mapzeta.js');
+/** Initialize the same actual georeferenced local model on an independently built ordinary Viewer. */
+window.initialize=async function(config){
+  window.description='MapZeta · '+config.variant+' · 离线 glTF（0影像层）\nUE HDR＋TAA · '+config.width+'×'+config.height+' · 目标240 FPS';
+  window.setPhase('初始化');
+  const anchor=m.Cartesian3.fromDegrees(116.3913,39.9075,50),matrix=m.Transforms.headingPitchRollToFixedFrame(anchor,new m.HeadingPitchRoll(0,0,0)),destination=m.Matrix4.multiplyByPoint(matrix,new m.Cartesian3(30,-45,35),new m.Cartesian3());
+  window.viewer=await m.Viewer.create('stage',{width:config.width/devicePixelRatio,height:config.height/devicePixelRatio,pixelRatio:devicePixelRatio,workerBaseUrl:'/dist/workers/',globe:false,clearColor:[.05,.05,.06,1],rendering:{targetFrameRate:240},clock:{currentTime:m.JulianDate.fromIso8601('2026-10-21T12:00:00Z'),shouldAnimate:false},hdrConfiguration:{enabled:true,pipeline:'unreal',unreal:{exposure:{physicalCamera:false,compensation:0}}},antiAliasingConfiguration:{mode:'taa'},camera:{view:{destination,orientation:{heading:Math.atan2(-30,45),pitch:-Math.atan2(35,Math.hypot(30,45)),roll:0}},projection:{kind:'perspective',fov:Math.PI/3,near:.1,far:10000}}});
+  for(const name of ['error','environmenterror','hdrerror','antiAliasingerror'])viewer.addEventListener(name,event=>errors.push(name+': '+event.message));
+  await viewer.cameraController.configure({enableInputs:false});
+  window.model=await viewer.scene.models.load({url:new URL('/tests/browser/temporalQuality/fixtures/diagonal.gltf',location.href).href,modelMatrix:matrix,scale:10});
+  return {width:viewer.canvas.width,height:viewer.canvas.height,devicePixelRatio,visibility:document.visibilityState,source:'/tests/browser/temporalQuality/fixtures/diagonal.gltf'};
+};
+/** Update test identity only at host phase boundaries;no per-frame main-thread observer. */
+window.setPhase=function(phase){document.getElementById('status').textContent=window.description+'\n'+phase;};
+</script></html>

@@ -1,0 +1,13 @@
+{
+  "productBaseline":"artifacts/migration/imageryRestoreDistribution/checkpoint/sourceSnapshot/manifest.json",
+  "plan":"artifacts/migration/currentRendererPerformance/plan.md",
+  "progress":"artifacts/migration/currentRendererPerformance/progress.json",
+  "frozenInputs":"artifacts/migration/currentRendererPerformance/frozenInputs.json",
+  "runner":"tools/runRandomMotionPerformance.mjs",
+  "entryGpuLimit":60,
+  "maximumRuns":2,
+  "runs":[
+    {"id":"twenty","configuration":"tools/currentRendererTwentyPerformanceConfig.json","logPrefix":"artifacts/migration/currentRendererPerformance/twentyHost","maximumRunnerMs":1110000},
+    {"id":"hundred","configuration":"tools/currentRendererHundredPerformanceConfig.json","logPrefix":"artifacts/migration/currentRendererPerformance/hundredHost","maximumRunnerMs":1110000}
+  ]
+}

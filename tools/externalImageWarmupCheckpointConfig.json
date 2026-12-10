@@ -1,0 +1,71 @@
+{
+  "directory": "artifacts/migration/externalImageWarmup",
+  "baseline": "artifacts/migration/backendContractAudit/passAttachments/checkpoint/sourceSnapshot/manifest.json",
+  "regressionProgress": "artifacts/migration/externalImageWarmup/regressionProgress.json",
+  "freshGates": 7,
+  "reusedGates": 0,
+  "productChanges": [
+    "src/render/gpu/WebGPUBackend.ts",
+    "src/render/gpu/prewarmExternalImageCopy.ts"
+  ],
+  "unitLog": "artifacts/migration/externalImageWarmup/allCpuFinal.log",
+  "strictLog": "artifacts/migration/externalImageWarmup/typecheckLossAccepted.log",
+  "nodeTests": 1739,
+  "sceneProtocol": 23,
+  "globalRegression": false,
+  "status": "External image copy warmup and observed-startup-device-loss function accepted;whole14module/performance migration remains active",
+  "supplemental": [],
+  "inventoryUpdates": [
+    {
+      "number": 5,
+      "status": "1739CPU/Backend44/strict4/460ordinarysources;one-cold rgba8imagecopy warmup/startup native-loss accepted;original93now3equivalent/43APIadaptations/24outsideV1/23pending;wholemodule/14/performance open",
+      "component": {
+        "name": "Initialization-only external-image copy warmup",
+        "test": "Original57–61/63 APIadaptations;old34+8red→42green,then42+2lossred→44green;real13Workerframes/onewarmup/onecompletion/actualpixel17-61-173-255 and native startup loss;7freshrelatednativegroups",
+        "implementation": "OneSceneWorker device before firstSceneFrame,one1x1 rgba8temporary bitmap/texture;frozen diagnostic;optional failures do not mask later uploads;observeddevice loss rejects factory and clears context",
+        "source": "src/render/gpu/prewarmExternalImageCopy.ts",
+        "qualification": "Old62 early-instance destroy remains pending;no first-copy32–110ms reproduction or newFPS/GC/native-unregister/ACK acceptance"
+      }
+    },
+    {
+      "number": 2,
+      "status": "partial:main handles/config/protocol plus observed native startup-loss rejection/cleanup accepted;final complete first-release/performance audit pending",
+      "component": {
+        "name": "Reject factory after native device loss observed during startup awaits",
+        "test": "Two CPU loss points and actual native Device.destroy→device.lost→startup reject;one texture/bitmap cleanup,context unconfigure1,Scene submits0",
+        "implementation": "Cold helper ownership checks and factory partial-context cleanup;no new main API/protocol/frame checks",
+        "source": "src/render/gpu/WebGPUBackend.ts",
+        "qualification": "Factory owns the device before publication;no early Backend instance/destroy API restored;not TDR/nativeobject-total0 proof"
+      }
+    }
+  ],
+  "retainedSources": [
+    "artifacts/migration/externalImageWarmup/plan.md",
+    "artifacts/migration/externalImageWarmup/beforePatch/manifest.json",
+    "artifacts/migration/externalImageWarmup/beforeNativeAdaptation/manifest.json",
+    "artifacts/migration/externalImageWarmup/reference/sourceIdentity.json",
+    "artifacts/migration/externalImageWarmup/cpuRed/sourceManifest.json",
+    "artifacts/migration/externalImageWarmup/lossRed/sourceManifest.json",
+    "artifacts/migration/externalImageWarmup/provisionalSourceManifest.json",
+    "artifacts/migration/externalImageWarmup/provisionalRegressionProgress.json",
+    "artifacts/migration/externalImageWarmup/candidateProduct/manifest.json",
+    "artifacts/migration/externalImageWarmup/finalProduct/manifest.json",
+    "artifacts/migration/externalImageWarmup/assertionMapping.json",
+    "artifacts/migration/backendContractAudit/assertionMapping.json",
+    "docs/acceptance/externalImageWarmup.md"
+  ],
+  "unfavorableEvidence": [
+    "artifacts/migration/externalImageWarmup/cpuRed.log",
+    "artifacts/migration/externalImageWarmup/lossRed.log",
+    "artifacts/migration/externalImageWarmup/typecheckLossFirst.log",
+    "artifacts/migration/externalImageWarmup/lossRed/sourceManifest.json"
+  ],
+  "notRun": [
+    "Original93Jasmine bodies notexecuted;original62 and22otherBackend contracts/full14scope remain",
+    "No new FPS/GC/nativeunregister/ACK/first-copy long-tail/100layer/long performance acceptance",
+    "Initial7nativegroups are provisional and source-bound separately;only final7 after loss fix certify current2productfiles",
+    "Fixed rgba8canonical upload only;no sRGB lunar prewarm/MSAA/stencil/mobile60FPS/129layer/Low128adoption claim"
+  ],
+  "rollback": "Restore Backend/unit from beforePatch and Worker/runner from beforeNativeAdaptation,rebuild3ordinaryentries.New product helper may stay unimported;to restore full tests typecheck,move the new browser fixture outside active tests using same-disk safe recovery.Preserve both red stages/provisional7/final7.",
+  "baselineQualification": "Parent passAttachments checkpoint covers1726declaredfiles and491product/coreinputs;this slice changes Backend plus1newhelper,core/main/resource/protocol/frame loops unchanged."
+}

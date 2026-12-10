@@ -1,0 +1,10 @@
+{
+  "state": "consumed",
+  "task": "2026-11-15/cloud-nvidia-temporal-acceptance/diagnostic-repair",
+  "revision": 3,
+  "maximumLaunches": 1,
+  "deadlineMs": 300000,
+  "decision": "2026-11-15 user explicitly approved: add one NVIDIA functional run to locate the original masked failure. One browser launch, maximum 300 seconds, cumulative disk 2GiB, unchanged Node memory limit.",
+  "executionClosureSHA": "154a0c2ede7a01d867966f0ea8aadd06e1ca46abf3436d431c64835c5a4412f1",
+  "note": "Consumed by run-2026-11-15T12-34-07-496Z. Original failure captured: WGSL reserved keyword target in cloud temporal resolve. Regression passed; zero temporal cases reached; cleanup ledgers zero. No further launch authorized. Reservation-r3 and raw results retained."
+}

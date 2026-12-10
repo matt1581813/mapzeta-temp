@@ -1,0 +1,76 @@
+{
+  "directory": "artifacts/migration/viewerInitialization",
+  "baseline": "artifacts/migration/externalImageWarmup/checkpoint/sourceSnapshot/manifest.json",
+  "regressionProgress": "artifacts/migration/viewerInitialization/regressionProgress.json",
+  "freshGates": 5,
+  "reusedGates": 0,
+  "productChanges": [
+    "src/main/Viewer.ts",
+    "src/main/bridge/SceneWorkerClient.ts",
+    "src/main/parseViewerOptions.ts"
+  ],
+  "unitLog": "artifacts/migration/viewerInitialization/allCpuAccepted.log",
+  "strictLog": "artifacts/migration/viewerInitialization/typecheckAccepted.log",
+  "nodeTests": 1746,
+  "sceneProtocol": 23,
+  "globalRegression": false,
+  "status": "Cancellable Viewer initialization/native Worker ownership accepted;whole14module/performance migration remains active",
+  "supplemental": [],
+  "inventoryUpdates": [
+    {
+      "number": 2,
+      "status": "partial:typed handles/config/protocol and main-local initialization cancellation/native Worker closure accepted;1746CPU/strict4;complete14scope/performance open",
+      "component": {
+        "name": "AbortSignal-scoped asynchronous Viewer initialization",
+        "test": "SevenCPUred→green;actual native copy completion-held cancellation,ACK callback guard,late signal detached,fullPNG exact/native frame advance/six realWorker closures;four relatedgroups",
+        "implementation": "Three main-only files;native reason preserved;Client terminal disposal once;signal nevercloned;both actual Worker output graphs unchanged",
+        "source": "src/main/Viewer.ts",
+        "qualification": "Initialization-only Signal is a new typed factory adaptation,not lifetime auto-destroy or original earlyBackend instance.NativeJS finally/object-total0/TDR not inferred from Worker closure"
+      }
+    },
+    {
+      "number": 5,
+      "status": "1746CPU/Backend44/strict4;original93now3equivalent/44APIadaptations/24outsideV1/22pending;init cancellation62 via main-owned Worker lifetime;whole14/performance open",
+      "component": {
+        "name": "Original Backend62 early-initialization cancellation API adaptation",
+        "test": "Native prewarm accepted actual copy/done,Scene submits0,then both nativeWorkersclosed/Canvasremoved/sameAbortReason;actualACK publication and normalrecreation also pass",
+        "implementation": "Current async factory exposes cancellation signal instead of an earlyBackend instance;no render/resource/core/23-9 protocol edits",
+        "source": "src/main/Viewer.ts",
+        "qualification": "OriginalJasmine body unexecuted;browser teardown rather than JS-visible backend.destroy during factory;no GPU nativeobject-total0 proof"
+      }
+    }
+  ],
+  "retainedSources": [
+    "artifacts/migration/viewerInitialization/plan.md",
+    "artifacts/migration/viewerInitialization/beforePatch/manifest.json",
+    "artifacts/migration/viewerInitialization/reference/sourceIdentity.json",
+    "artifacts/migration/viewerInitialization/reference/WebGPURenderBackendSpec.js",
+    "artifacts/migration/viewerInitialization/cpuRed/sourceManifest.json",
+    "artifacts/migration/viewerInitialization/cpuRedComplete/sourceManifest.json",
+    "artifacts/migration/viewerInitialization/firstBrowserFailure/sourceManifest.json",
+    "artifacts/migration/viewerInitialization/secondBrowserFailure/sourceManifest.json",
+    "artifacts/migration/viewerInitialization/candidateProduct/manifest.json",
+    "artifacts/migration/viewerInitialization/workerBinaryIdentity.json",
+    "artifacts/migration/viewerInitialization/assertionMapping.json",
+    "artifacts/migration/backendContractAudit/assertionMapping.json",
+    "docs/acceptance/viewerInitialization.md"
+  ],
+  "unfavorableEvidence": [
+    "artifacts/migration/viewerInitialization/cpuRed.log",
+    "artifacts/migration/viewerInitialization/cpuRedComplete.log",
+    "artifacts/migration/viewerInitialization/typecheckFirst.log",
+    "artifacts/migration/viewerInitialization/browserFirst.log",
+    "artifacts/migration/viewerInitialization/browserAccepted.log",
+    "artifacts/migration/viewerInitialization/firstBrowserFailure/sourceManifest.json",
+    "artifacts/migration/viewerInitialization/secondBrowserFailure/sourceManifest.json"
+  ],
+  "notRun": [
+    "OriginalJasmine body notexecuted;22Backend/full14scope/finalperformance remain",
+    "No fresh full native regression;five relatedgroups only",
+    "No new FPS/GC/currentnativeunregister/ACK/100layer/mobile60FPS acceptance",
+    "No nativeWebGPUobject-total0/driverhang/TDR/JSfinally-after-worker-terminate proof;hold happens after actual nativework completed",
+    "No lifetime abortSignal binding after Viewer resolves;no129/Low128default/newAA/PBR/GI additions"
+  ],
+  "rollback": "Restore three main files and projectConfig from beforePatch;rebuild3ordinaryentries.New test/runner/fixture can stay unimported or use same-disk safe recovery if moved;retain red/failed sources and Worker hash proof.",
+  "baselineQualification": "Parent externalImageWarmup checkpoint1742declaredfiles/492productinputs;only3main files change;both Worker execution output graphs are byte-identical to parent.GPU/core/resource algorithms and formal oldCesiumworkers remain untouched."
+}

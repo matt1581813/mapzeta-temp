@@ -1,0 +1,16 @@
+{
+  "build": {
+    "typecheckProjects": [
+      "tsconfig.render.json",
+      "tsconfig.tests.json"
+    ]
+  },
+  "tests": {
+    "unitEntries": [
+      "tests/render/gpu/BufferRangeAllocator.test.ts",
+      "tests/render/NativeResidencyState.test.ts",
+      "tests/render/NativeCutTransaction.test.ts"
+    ],
+    "unitOutputDirectory": ".tmp/.build/gpuBuffers/cpu"
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "outputDirectory": "artifacts/migration/imageryBudget/convergence",
+  "baseline": "artifacts/migration/imageryBudget/candidate/sourceSnapshot.json",
+  "layerCounts": [20],
+  "targetFrameRate": 240,
+  "pipeline": "unreal",
+  "antiAliasing": "taa",
+  "longitude": 105,
+  "latitude": 25,
+  "altitude": 10000000,
+  "imageryUrl": "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  "maximumLevel": 18,
+  "readyTimeoutMs": 180000,
+  "maximumMs": 200000,
+  "entryGpuLimit": 60
+}

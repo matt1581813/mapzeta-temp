@@ -1,0 +1,1 @@
+let encodedSource=textureLoad(sceneColor,xy,0);let encodedStraight=encodedSource.rgb/max(encodedSource.a,1.0e-20);let linearStraight=select(pow((max(encodedStraight,vec3f(0.0))+.055)/1.055,vec3f(2.4)),encodedStraight/12.92,encodedStraight<=vec3f(.04045));let source=vec4f(linearStraight*encodedSource.a,encodedSource.a);
