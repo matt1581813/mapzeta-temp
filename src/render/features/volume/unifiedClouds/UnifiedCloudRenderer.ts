@@ -2173,6 +2173,7 @@ export class UnifiedCloudRenderer {
       settings.shapeErosion.toFixed(4),
       settings.detailErosion.toFixed(4),
       settings.curlStrengthMetres.toFixed(1),
+      settings.curlWispiness.toFixed(3),
       settings.powderStrength.toFixed(4),
       settings.multiScatterGain.toFixed(4),
       settings.skyAmbientGain.toFixed(4),
@@ -2758,8 +2759,16 @@ export class UnifiedCloudRenderer {
         : 0.0;
     const rotLowPolarU = sx * cosLowYaw - sy * sinLowYaw;
     const rotLowPolarV = sx * sinLowYaw + sy * cosLowYaw;
-    // Exact Float64-wrapped isometric polar-cap macro phase for low clouds (xy) + convective suppression strength (z).
-    d.set([posFract64(rotLowPolarU / lowMacroPeriodM), posFract64(rotLowPolarV / lowMacroPeriodM), convSuppStrength, 0.0], 260);
+    // Exact Float64-wrapped isometric polar-cap macro phase for low clouds (xy), convective suppression (z), and curl wispiness (w).
+    d.set(
+      [
+        posFract64(rotLowPolarU / lowMacroPeriodM),
+        posFract64(rotLowPolarV / lowMacroPeriodM),
+        convSuppStrength,
+        settings.curlWispiness,
+      ],
+      260
+    );
 
     // Pack independent mid-level (CM, slot 0) and high-level (CH, slot 1) curved-shell descriptors (264..423).
     const mDriftE =

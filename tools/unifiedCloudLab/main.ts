@@ -271,7 +271,8 @@ const LOW_REGIME_PRESETS: Readonly<Record<UnifiedCloudLowRegime, Partial<Unified
     vdbBlendWeight: 0.0,
     shapeErosion: 0.74,
     detailErosion: 0.56,
-    curlStrengthMetres: 95,
+    curlStrengthMetres: 62,
+    curlWispiness: 0.5,
     powderStrength: 0.62,
   },
   cumulusMediocris: {
@@ -285,7 +286,8 @@ const LOW_REGIME_PRESETS: Readonly<Record<UnifiedCloudLowRegime, Partial<Unified
     vdbBlendWeight: 0.36,
     shapeErosion: 0.76,
     detailErosion: 0.54,
-    curlStrengthMetres: 120,
+    curlStrengthMetres: 76,
+    curlWispiness: 0.5,
     powderStrength: 0.64,
   },
   cumulusCongestus: {
@@ -299,7 +301,8 @@ const LOW_REGIME_PRESETS: Readonly<Record<UnifiedCloudLowRegime, Partial<Unified
     vdbBlendWeight: 0.94,
     shapeErosion: 0.78,
     detailErosion: 0.56,
-    curlStrengthMetres: 130,
+    curlStrengthMetres: 82,
+    curlWispiness: 0.5,
     powderStrength: 0.68,
   },
   stratocumulus: {
@@ -313,7 +316,8 @@ const LOW_REGIME_PRESETS: Readonly<Record<UnifiedCloudLowRegime, Partial<Unified
     vdbBlendWeight: 0.0,
     shapeErosion: 0.68,
     detailErosion: 0.52,
-    curlStrengthMetres: 135,
+    curlStrengthMetres: 84,
+    curlWispiness: 0.5,
     powderStrength: 0.58,
   },
   cumulusRadiatus: {
@@ -327,7 +331,8 @@ const LOW_REGIME_PRESETS: Readonly<Record<UnifiedCloudLowRegime, Partial<Unified
     vdbBlendWeight: 0.0,
     shapeErosion: 0.72,
     detailErosion: 0.54,
-    curlStrengthMetres: 135,
+    curlStrengthMetres: 84,
+    curlWispiness: 0.5,
     powderStrength: 0.62,
   },
   stratusOvercast: {
@@ -341,7 +346,8 @@ const LOW_REGIME_PRESETS: Readonly<Record<UnifiedCloudLowRegime, Partial<Unified
     vdbBlendWeight: 0.0,
     shapeErosion: 0.66,
     detailErosion: 0.5,
-    curlStrengthMetres: 155,
+    curlStrengthMetres: 94,
+    curlWispiness: 0.5,
     powderStrength: 0.54,
   },
 };
@@ -754,6 +760,7 @@ const LOW_MORPH_SLIDERS: readonly SliderDef[] = [
     step: 5,
     fmt: (v) => `${Math.round(v)} m`,
   },
+  { key: 'curlWispiness', label: '边缘拉丝 Wisp', min: 0, max: 1, step: 0.02, fmt: (v) => v.toFixed(2) },
   { key: 'powderStrength', label: '糖粉明暗 Powder', min: 0, max: 1, step: 0.02, fmt: (v) => v.toFixed(2) },
 ];
 

@@ -571,6 +571,8 @@ export interface UnifiedCloudSettings {
   readonly detailErosion: number;
   /** 3D curl displacement strength in metres [0, 450]. */
   readonly curlStrengthMetres: number;
+  /** Low-cloud edge curl wispiness in [0, 1] (0 = isotropic billowing cumulus, 0.5 = soft silky wisps, 1 = stylized strong streaking). */
+  readonly curlWispiness: number;
   /** Schneider Beer-Powder relief weight in [0, 1]. */
   readonly powderStrength: number;
   /** Multi-scattering floor/bounce gain in [0.2, 2.0]. */
@@ -701,7 +703,8 @@ export const defaultUnifiedCloudSettings: UnifiedCloudSettings = Object.freeze({
   weatherPeriodMetres: 46000,
   shapeErosion: 0.76,
   detailErosion: 0.54,
-  curlStrengthMetres: 120,
+  curlStrengthMetres: 76,
+  curlWispiness: 0.5,
   powderStrength: 0.64,
   multiScatterGain: 1.0,
   skyAmbientGain: 1.02,
@@ -916,6 +919,7 @@ export function normalizeUnifiedCloudSettings(
     shapeErosion: clampNumber(input.shapeErosion, base.shapeErosion, 0.0, 1.0),
     detailErosion: clampNumber(input.detailErosion, base.detailErosion, 0.0, 1.0),
     curlStrengthMetres: clampNumber(input.curlStrengthMetres, base.curlStrengthMetres, 0.0, 450.0),
+    curlWispiness: clampNumber(input.curlWispiness, base.curlWispiness, 0.0, 1.0),
     powderStrength: clampNumber(input.powderStrength, base.powderStrength, 0.0, 1.0),
     multiScatterGain: clampNumber(input.multiScatterGain, base.multiScatterGain, 0.2, 2.0),
     skyAmbientGain: clampNumber(input.skyAmbientGain, base.skyAmbientGain, 0.2, 2.5),

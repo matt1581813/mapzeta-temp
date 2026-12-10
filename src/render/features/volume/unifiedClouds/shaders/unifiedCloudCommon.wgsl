@@ -171,7 +171,7 @@ struct UnifiedCloudUniforms {
   moonOpticsB: vec4f,
   // Phase-B global cloud map controls: (readyAndEnabled, globalBlend, climateDrive, lonOffsetRad).
   globalCloud: vec4f,
-  // Low-cloud polar macro phase (xy = rotated ECEF x/y frac), daytime convective suppression strength (z), pad (w).
+  // Low-cloud polar macro phase (xy = rotated ECEF x/y frac), daytime convective suppression strength (z), curl wispiness [0, 1] (w).
   lowPolarPhase: vec4f,
   // Extensible stratified curved-shell cloud layers: slot 0 = mid (CM), slot 1 = high (CH).
   shells: array<UcCloudShell, 2>,

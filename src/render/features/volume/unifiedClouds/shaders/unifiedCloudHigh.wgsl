@@ -145,7 +145,8 @@ fn ucShellDetail3D(
   let sz1 = select(920.0, 650.0, isIce);
   let n1x = max(4.0, floor(effPeriod / sx1 + 0.5));
   let n1y = max(5.0, floor(effPeriod / sy1 + 0.5));
-  let uvw1 = vec3f(uvFlow.x * n1x, uvFlow.y * n1y, hAltM / sz1) + curlMid.xyz * 0.075;
+  // Weight curlMid (weather_noise_64 R/G/B) inversely by channel gradient RMS to keep shell detail advection fold-free.
+  let uvw1 = vec3f(uvFlow.x * n1x, uvFlow.y * n1y, hAltM / sz1) + curlMid.xyz * vec3f(0.042, 0.026, 0.020);
   let s1 = mzRemap(textureSampleLevel(ucShapeTex, ucRepeatLinear, uvw1, 0.0).r, 0.54, 0.93);
   var fbm = s1 * 0.72 + curlMid.w * 0.28;
 
@@ -156,7 +157,7 @@ fn ucShellDetail3D(
     let sz2 = select(420.0, 300.0, isIce);
     let n2x = max(10.0, floor(effPeriod / sx2 + 0.5));
     let n2y = max(14.0, floor(effPeriod / sy2 + 0.5));
-    let uvw2 = vec3f(uvFlow.y * n2y + 0.37, uvFlow.x * n2x + 0.19, hAltM / sz2 + 0.53) + curlMid.yzx * 0.06;
+    let uvw2 = vec3f(uvFlow.y * n2y + 0.37, uvFlow.x * n2x + 0.19, hAltM / sz2 + 0.53) + curlMid.yzx * vec3f(0.036, 0.024, 0.042);
     let s2 = mzRemap(textureSampleLevel(ucShapeTex, ucRepeatLinear, uvw2, 0.0).r, 0.54, 0.93);
     fbm = mix(fbm, fbm * 0.60 + s2 * 0.40, w2);
   }

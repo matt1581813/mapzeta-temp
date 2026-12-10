@@ -412,6 +412,23 @@ struct UcPrimaryDensity {
 //   2 = realtime primary ray: soaring VDB hero + fine 3-9 m detail (VDB 3-tap sun shadow evaluated on demand in lighting!)
 //   3 = Teacher physical MC: soaring VDB hero (without analytic shadow probes) + fine detail
 //   4 = fast conservative in-bank empty-skip probe: coarse shape + 1-tap VDB density (no shape1 / detail / micro)
+// Maps normalized low-cloud curlWispiness in [0, 1] (validated on CPU into lowPolarPhase.w) from isotropic fold-free
+// advection (0.0 -> G=0.42, B=0.35, 0.30x detail) through balanced soft wisps (0.5 -> G=0.52, B=0.62, 1.0x detail)
+// to stylized high-contrast streaking (1.0 -> G=0.65, B=1.00, 1.0x detail). Shared identically by primary and shadow paths.
+fn ucLowWarpOffset(wn: vec3f, curlAmp: f32) -> vec3f {
+  let wisp = uc.lowPolarPhase.w;
+  let lo = min(wisp * 2.0, 1.0);
+  let hi = max(wisp * 2.0 - 1.0, 0.0);
+  let wg = mix(mix(0.42, 0.52, lo), 0.65, hi);
+  let wb = mix(mix(0.35, 0.62, lo), 1.00, hi);
+  return vec3f(wn.x - 0.5, (wn.y - 0.5) * wg, (wn.z - 0.5) * wb) * (2.0 * curlAmp);
+}
+
+fn ucLowDetailWarpPos(relPos: vec3f, warped: vec3f) -> vec3f {
+  let detScale = mix(0.30, 1.0, min(uc.lowPolarPhase.w * 2.0, 1.0));
+  return mix(relPos, warped, detScale);
+}
+
 fn ucEvaluateDensityCore(
   relPos: vec3f,
   h: f32,
@@ -495,8 +512,7 @@ fn ucEvaluateDensityCore(
     // Primary & shadow curl formulas stay identical to avoid backlit underside stipple.
     let baseCalm = mix(mix(0.60, 0.24, deckPillowW), 0.94, smoothstep(0.14, 0.74, hf));
     let curlAmp = uc.cloudDetail.x * baseCalm * (1.0 - smoothstep(40.0, 170.0, footprintM));
-    let warpDir = vec3f(wn.r - 0.5, (wn.g - 0.5) * 0.65, wn.b - 0.5) * 2.0;
-    warped = relPos + warpDir * curlAmp;
+    warped = relPos + ucLowWarpOffset(wn.rgb, curlAmp);
   }
 
   // --- 1) Shallow connected three-geospatial x Nubis procedural cloud deck (100% preserved M1 quality) ---
@@ -572,12 +588,13 @@ fn ucEvaluateDensityCore(
         let edgeLo = clamp(mix(0.42, 0.52, underZone) + convSupp * 0.14, 0.36, 0.74);
         let edgeBand = 1.0 - smoothstep(edgeLo, 0.96, pDen);
         if (edgeBand > 0.01) {
-          let dCoord0 = uc.detailPhase.xyz + warped * uc.detailPhase.w;
+          let detPos = ucLowDetailWarpPos(relPos, warped);
+          let dCoord0 = uc.detailPhase.xyz + detPos * uc.detailPhase.w;
           let det0 = mzRemap(textureSampleLevel(ucDetailTex, ucRepeatLinear, dCoord0, 0.0).r, 0.44, 0.90);
           var detFbm = det0 * 0.78 + wn.b * 0.22;
           let microFade = 1.0 - smoothstep(4.0, 19.0, footprintM);
           if (microFade > 0.01) {
-            let dCoord1 = uc.microPhase.xyz + warped * uc.microPhase.w + wn.rgb * 0.10;
+            let dCoord1 = uc.microPhase.xyz + detPos * uc.microPhase.w;
             let det1 = textureSampleLevel(ucCurlTex, ucRepeatLinear, dCoord1, 0.0).b;
             detFbm = mix(detFbm, detFbm * 0.78 + det1 * 0.22, microFade);
           }
@@ -623,7 +640,8 @@ fn ucEvaluateDensityCore(
       if (edgeBand > 0.01) {
         var detFbm = detFbmCached;
         if (detFbm < 0.0) {
-          let d0 = mzRemap(textureSampleLevel(ucDetailTex, ucRepeatLinear, uc.detailPhase.xyz + warped * uc.detailPhase.w, 0.0).r, 0.44, 0.90);
+          let vdbDetPos = ucLowDetailWarpPos(relPos, warped);
+          let d0 = mzRemap(textureSampleLevel(ucDetailTex, ucRepeatLinear, uc.detailPhase.xyz + vdbDetPos * uc.detailPhase.w, 0.0).r, 0.44, 0.90);
           detFbm = d0 * 0.78 + wn.b * 0.22;
         }
         let billowMod = pow(clamp(1.0 - detFbm, 0.0, 1.0), 1.38);
@@ -756,8 +774,7 @@ fn ucEvaluateShadowSigma(
       wn = textureSampleLevel(ucCurlTex, ucRepeatLinear, worleyCoord, 0.0);
       let baseCalm = mix(mix(0.60, 0.24, deckPillowW), 0.94, smoothstep(0.14, 0.74, hf));
       let curlAmp = uc.cloudDetail.x * baseCalm * (1.0 - smoothstep(40.0, 170.0, footprintM));
-      let warpDir = vec3f(wn.r - 0.5, (wn.g - 0.5) * 0.65, wn.b - 0.5) * 2.0;
-      warped = relPos + warpDir * curlAmp;
+      warped = relPos + ucLowWarpOffset(wn.rgb, curlAmp);
     }
     let sCoord0 = uc.shapePhase.xyz + warped * uc.shapePhase.w;
     let shape0 = mzRemap(textureSampleLevel(ucShapeTex, ucRepeatLinear, sCoord0, 0.0).r, 0.54, 0.93);
@@ -796,7 +813,8 @@ fn ucEvaluateShadowSigma(
     let edgeLo = clamp(mix(0.42, 0.52, underZone) + convSupp * 0.14, 0.36, 0.74);
     let edgeBand = 1.0 - smoothstep(edgeLo, 0.96, pDen);
     if (detailFade > 0.01 && edgeBand > 0.01) {
-      let dCoord0 = uc.detailPhase.xyz + warped * uc.detailPhase.w;
+      let detPos = ucLowDetailWarpPos(relPos, warped);
+      let dCoord0 = uc.detailPhase.xyz + detPos * uc.detailPhase.w;
       let det0 = mzRemap(textureSampleLevel(ucDetailTex, ucRepeatLinear, dCoord0, 0.0).r, 0.44, 0.90);
       let detFbm = det0 * 0.78 + wn.b * 0.22;
       let wispMod = mix(
