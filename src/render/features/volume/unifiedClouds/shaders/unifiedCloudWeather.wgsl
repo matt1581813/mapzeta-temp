@@ -726,8 +726,8 @@ fn ucHighCellHash3(cell: vec2i, period: vec2i, seed: f32) -> vec3f {
 fn ucHighIssrWarp(mUv: vec2f, seed: f32, amp: f32) -> vec2f {
   let off = vec2f(seed * 0.13, seed * 0.29);
   let w0 = textureSampleLevel(ucTurbulenceTex, ucRepeatLinear, mUv * 1.15 + off, 3.8).rg - vec2f(0.5);
-  let w1 = textureSampleLevel(ucTurbulenceTex, ucRepeatLinear, mUv * 3.25 - off * 1.7, 2.2).rg - vec2f(0.5);
-  return (w0 * 1.18 + w1 * 0.44) * amp;
+  let w1 = textureSampleLevel(ucTurbulenceTex, ucRepeatLinear, mUv * 3.25 - off * 1.7, 3.2).rg - vec2f(0.5);
+  return (w0 * 1.18 + w1 * 0.24) * amp;
 }
 
 // Monotonic mesoscale Ice Supersaturated Region (ISSR) coherent patch potential in [0, 1].
