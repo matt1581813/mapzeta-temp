@@ -9,12 +9,71 @@ const UC_PEAK_SIGMA_BASE: f32 = 0.048;
 
 // Pipeline specialization constants:
 //   - UC_ENABLE_VDB: set false when vdbBlendWeight == 0 to strip hero VDB DDA / atlas / shadow code.
-//   - UC_ENABLE_HIGH / UC_ENABLE_HIGH_NEAR_SLAB / UC_HIGH_PACK_SPECIALIZE: allow cold start to compile
-//     only the initial high-cloud variant while warming up the generic full pipeline asynchronously.
+//   - UC_ENABLE_HIGH / UC_ENABLE_HIGH_NEAR_SLAB: allow cold start to compile only active shell features
+//     while warming up the generic full pipeline asynchronously.
 override UC_ENABLE_VDB: bool = true;
 override UC_ENABLE_HIGH: bool = true;
 override UC_ENABLE_HIGH_NEAR_SLAB: bool = true;
-override UC_HIGH_PACK_SPECIALIZE: i32 = 0;
+
+const UC_SHELL_COUNT: u32 = 2u;
+const UC_SHELL_KERNEL_NONE: i32 = 0;
+const UC_SHELL_KERNEL_SYNOPTIC_MIXED: i32 = 1;
+const UC_SHELL_KERNEL_VOLUME_BANK: i32 = 2;
+const UC_SHELL_KERNEL_BACKLIT_WAVE: i32 = 3;
+const UC_SHELL_KERNEL_ICE_VEIL: i32 = 4;
+const UC_SHELL_KERNEL_FEATHERED_PLUMES: i32 = 5;
+
+const UC_SHELL_FLAG_VOLUME_MARCH: u32 = 1u;
+const UC_SHELL_FLAG_ICE_PHASE: u32 = 2u;
+const UC_SHELL_FLAG_ROT45: u32 = 4u;
+const UC_SHELL_FLAG_BANK_FLOOR: u32 = 8u;
+const UC_SHELL_FLAG_FAR_WEATHER_BREAK: u32 = 16u;
+const UC_SHELL_FLAG_READY: u32 = 32u;
+
+// Data-driven descriptor for one stratified curved-shell cloud layer (20 x vec4f = 320 bytes).
+// Matches `packCloudShellUniform` in `packCloudShellUniforms.ts` 1:1.
+struct UcCloudShell {
+  // geom: altitudeM, coverage [0..1], densityScale, kernelId
+  geom: vec4f,
+  // scale: invPeriodM, macroInvPeriodM, flagBits, texSlot (0=mid, 1=high)
+  scale: vec4f,
+  // phaseMerc: uFrac, vFrac, obsSecLat, curlAmpScale
+  phaseMerc: vec4f,
+  // macroMerc: macroUFrac, macroVFrac, gridNx, gridNy
+  macroMerc: vec4f,
+  // polarPhase: polarUFrac, polarVFrac, macroPolarUFrac, macroPolarVFrac
+  polarPhase: vec4f,
+  // optics: tauScaleA, tauScaleB, tauScaleC, layerGain
+  optics: vec4f,
+  // vertical: sigmaM, shearMetres, minJetCurlM, channelIndex (0..3)
+  vertical: vec4f,
+  // macroCtrl: macroSeed, bankFloorCut, softMu, maxAirMass
+  macroCtrl: vec4f,
+  // veilCtrl: veilTauCut, veilTauScale, grazingDamp, haloStrength
+  veilCtrl: vec4f,
+  // phaseFn: g1, g2, blend, shadowWeight
+  phaseFn: vec4f,
+  // ms: msContrib, msOcc, msEcc, albedo
+  ms: vec4f,
+  // morph: shapeErosion, detailErosion, curlStrengthM, powderStrength
+  morph: vec4f,
+  // lightGain: msGain, skyGain, gndGain, duskChromaWeight
+  lightGain: vec4f,
+  // sunGain: directGainNight, directGainDay, reliefShadeLo, reliefShadeHi
+  sunGain: vec4f,
+  // sunDusk: rgb, reliefTauMax (w)
+  sunDusk: vec4f,
+  // sunDay: rgb, selfOccRate (w)
+  sunDay: vec4f,
+  // skyDusk: rgb, skyVisFloor (w)
+  skyDusk: vec4f,
+  // skyDay: rgb, bounceVis (w)
+  skyDay: vec4f,
+  // moonCtrl: moonGain, moonSkyGain, globalBandIndex (1=mid, 2=high), pad
+  moonCtrl: vec4f,
+  // reserved for per-shell Phase-B planetary climate forcing (keeps 320-byte stride)
+  reserved: vec4f,
+};
 
 struct UnifiedCloudUniforms {
   invProjection: mat4x4f,
@@ -90,28 +149,8 @@ struct UnifiedCloudUniforms {
   vdbCellFrac: vec4f,
   // Exact integer cell origin modulo 1024 (xyz) and atlas ready flag (w: 1 when loaded).
   vdbCellOrigin: vec4f,
-  // High-altitude cirrus shell: altM, coverage [0..1], densityScale, vdbMix [0..1].
-  highCirrus: vec4f,
-  // High-altitude altocumulus wave-bank shell: altM, coverage [0..1], densityScale, packMode (0=ue59, 1=mit).
-  highWave: vec4f,
-  // Layer toggles & atlas state: lowCloudEnabled, highCloudEnabled, cirrusPeriodM, highAtlasReady.
+  // Layer toggles & curved-shell summary: lowCloudEnabled, anyShellActive, activeShellCount, anyShellReady.
   highFlags: vec4f,
-  // CPU Float64-wrapped surface phases for high-altitude cirrus, wave bank, and synoptic windows.
-  highCirrusPhase: vec4f,
-  highWavePhase: vec4f,
-  highMacroPhase: vec4f,
-  // Independent high-cloud morphology: shapeErosion, detailErosion, curlStrengthM, powderStrength.
-  highMorph: vec4f,
-  // Independent high-cloud lighting: multiScatterGain, skyAmbientGain, groundBounceGain, wavePeriodM.
-  highLight: vec4f,
-  // UE 5.9 360 curved-shell optics (midTauMax, highTauMax, uvOffsetX, uvOffsetY; 0 when legacy atlas).
-  highUe59Optics: vec4f,
-  // UE 5.9 360 curved-shell physical vertical thickness & layer gains (midSigmaM, highSigmaM, midGain, highGain).
-  highUe59Layers: vec4f,
-  // UE 5.9 360 dual-lobe HG phase & volume shadow weight (g1, g2, blend, shadowWeight).
-  highUe59Phase: vec4f,
-  // UE 5.9 360 2-octave multi-scattering & albedo (msContrib, msOcc, msEcc, albedoMid).
-  highUe59Ms: vec4f,
   // WMO low-cloud physical regime: (regimeId 0..5, macroCoherence, solidCore, tierStepM).
   lowRegime: vec4f,
   // Exact Float64-wrapped conformal Mercator mesoscale phase for low-cloud airmass slabs / cloud streets.
@@ -127,9 +166,15 @@ struct UnifiedCloudUniforms {
   sunOpticsB: vec4f,
   // Lunar optics & style controls:
   //   moonOpticsA = (angularScale, phaseDeg (<0 auto), detailContrast, coronaScale)
-  //   moonOpticsB = (coronaIntensity, iceHaloIntensity, tintWarmth, 0)
+  //   moonOpticsB = (coronaIntensity, reserved, tintWarmth, 0)
   moonOpticsA: vec4f,
   moonOpticsB: vec4f,
+  // Phase-B global cloud map controls: (readyAndEnabled, globalBlend, climateDrive, lonOffsetRad).
+  globalCloud: vec4f,
+  // Exact Float64-wrapped isometric polar-cap macro phase for low clouds (xy = ECEF x/y frac).
+  lowPolarPhase: vec4f,
+  // Extensible stratified curved-shell cloud layers: slot 0 = mid (CM), slot 1 = high (CH).
+  shells: array<UcCloudShell, 2>,
 };
 
 @group(0) @binding(0) var<uniform> uc: UnifiedCloudUniforms;

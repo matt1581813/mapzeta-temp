@@ -3,6 +3,43 @@
  * Shared across main and Scene Worker without DOM, WebGPU, or network dependencies.
  */
 
+import {
+  isHighCloudType,
+  isMidCloudType,
+  mapLegacyHighPackToLayers,
+  type UnifiedCloudHighPack,
+  type UnifiedCloudHighType,
+  type UnifiedCloudMidType,
+} from './CloudShellCatalog.js';
+
+export type {
+  CloudShellAtlasId,
+  CloudShellBand,
+  CloudShellKernel,
+  CloudShellSpeciesSpec,
+  UnifiedCloudHighPack,
+  UnifiedCloudHighType,
+  UnifiedCloudMidType,
+} from './CloudShellCatalog.js';
+export {
+  CLOUD_SHELL_FLAG_BANK_FLOOR,
+  CLOUD_SHELL_FLAG_FAR_WEATHER_BREAK,
+  CLOUD_SHELL_FLAG_ICE_PHASE,
+  CLOUD_SHELL_FLAG_READY,
+  CLOUD_SHELL_FLAG_ROT45,
+  CLOUD_SHELL_FLAG_VOLUME_MARCH,
+  CLOUD_SHELL_KERNEL_ID,
+  CLOUD_SHELL_SLOT_COUNT,
+  CLOUD_SHELL_UNIFORM_FLOATS,
+  highCloudSpecies,
+  highCloudSpeciesList,
+  isHighCloudType,
+  isMidCloudType,
+  mapLegacyHighPackToLayers,
+  midCloudSpecies,
+  midCloudSpeciesList,
+} from './CloudShellCatalog.js';
+
 export type UnifiedCloudQuality = 'low' | 'medium' | 'high' | 'reference';
 export type UnifiedCloudLightingMode = 'analytic' | 'teacher' | 'student';
 export type UnifiedCloudToneMapper = 'agx' | 'cesiumAces' | 'ueFilmic';
@@ -14,13 +51,6 @@ export type UnifiedCloudLowRegime =
   | 'stratocumulus'
   | 'cumulusRadiatus'
   | 'stratusOvercast';
-export type UnifiedCloudHighPack =
-  | 'synoptic'
-  | 'altocumulusRadiatus'
-  | 'altocumulusFrontal'
-  | 'altocumulusUndulatus'
-  | 'cirrostratusFibratus'
-  | 'cirrusVertebratus';
 export type UnifiedCloudSunPreset =
   | 'harborMarine'
   | 'alpineClear'
@@ -30,7 +60,6 @@ export type UnifiedCloudSunPreset =
   | 'nordicCrisp';
 export type UnifiedCloudMoonPreset =
   | 'clearFullMoon'
-  | 'cirrusHaloMoon'
   | 'harvestHorizon'
   | 'superMoonHero'
   | 'bloodEclipseMoon'
@@ -51,8 +80,6 @@ export interface UnifiedCloudMoonPresetSpec {
   readonly moonCoronaScale: number;
   /** Lunar corona, backlit thin-cloud glow & nighttime 6-level Bloom intensity [0, 2.2]. */
   readonly moonCoronaIntensity: number;
-  /** 22-degree hexagonal ice-crystal cirrus halo intensity [0, 1.5]. */
-  readonly moonIceHaloIntensity: number;
   /** Chromatic warmth / eclipse tint [-1, 1.5]: 0 = pure atmospheric transmittance, >0 harvest gold / blood eclipse, <0 cool silver. */
   readonly moonTintWarmth: number;
 }
@@ -69,21 +96,7 @@ export const unifiedCloudMoonPresets: Readonly<Record<UnifiedCloudMoonPreset, Un
       moonDetailContrast: 1.0,
       moonCoronaScale: 0.85,
       moonCoronaIntensity: 0.85,
-      moonIceHaloIntensity: 0.0,
       moonTintWarmth: 0.0,
-    }),
-    cirrusHaloMoon: Object.freeze({
-      id: 'cirrusHaloMoon',
-      category: 'physical',
-      label: '卷云月晕 · 22° 冰晶环',
-      description: '1.0× 真月盘叠加高空薄卷云六角冰晶 22° 银白月晕（微暖内缘 + 淡蓝外缘）与柔和月华。',
-      moonAngularScale: 1.0,
-      moonPhaseDeg: -1,
-      moonDetailContrast: 0.95,
-      moonCoronaScale: 1.15,
-      moonCoronaIntensity: 1.05,
-      moonIceHaloIntensity: 1.0,
-      moonTintWarmth: -0.08,
     }),
     harvestHorizon: Object.freeze({
       id: 'harvestHorizon',
@@ -95,7 +108,6 @@ export const unifiedCloudMoonPresets: Readonly<Record<UnifiedCloudMoonPreset, Un
       moonDetailContrast: 1.08,
       moonCoronaScale: 1.32,
       moonCoronaIntensity: 1.22,
-      moonIceHaloIntensity: 0.0,
       moonTintWarmth: 0.42,
     }),
     superMoonHero: Object.freeze({
@@ -108,7 +120,6 @@ export const unifiedCloudMoonPresets: Readonly<Record<UnifiedCloudMoonPreset, Un
       moonDetailContrast: 1.12,
       moonCoronaScale: 1.15,
       moonCoronaIntensity: 1.12,
-      moonIceHaloIntensity: 0.0,
       moonTintWarmth: 0.06,
     }),
     bloodEclipseMoon: Object.freeze({
@@ -121,7 +132,6 @@ export const unifiedCloudMoonPresets: Readonly<Record<UnifiedCloudMoonPreset, Un
       moonDetailContrast: 1.25,
       moonCoronaScale: 1.22,
       moonCoronaIntensity: 1.15,
-      moonIceHaloIntensity: 0.0,
       moonTintWarmth: 1.4,
     }),
     crescentSilver: Object.freeze({
@@ -134,7 +144,6 @@ export const unifiedCloudMoonPresets: Readonly<Record<UnifiedCloudMoonPreset, Un
       moonDetailContrast: 1.05,
       moonCoronaScale: 0.82,
       moonCoronaIntensity: 0.85,
-      moonIceHaloIntensity: 0.0,
       moonTintWarmth: -0.18,
     }),
   });
@@ -379,9 +388,23 @@ export interface UnifiedCloudSettings {
   readonly lowCloudEnabled: boolean;
   /** WMO physical low-cloud organizational regime (small convective cumulus vs. large mesoscale sheets/streets). */
   readonly lowCloudRegime: UnifiedCloudLowRegime;
-  /** Toggle for analytic curved-shell high-altitude thin clouds (cirrus veil + altocumulus wave bank). */
+  /** Toggle for independent WMO mid-level curved-shell clouds (CM: altocumulus 3-7 km). */
+  readonly midCloudEnabled: boolean;
+  /** Active WMO mid-level (CM) cloud species identifier from `midCloudSpecies`. */
+  readonly midCloudType: UnifiedCloudMidType;
+  /** Mid-level curved-shell altitude above mapped ellipsoid, in metres. */
+  readonly midCloudAltitudeMetres: number;
+  /** Mid-level curved-shell macro coverage in [0, 1]. */
+  readonly midCloudCoverage: number;
+  /** Mid-level curved-shell optical-depth scale multiplier in [0, 3]. */
+  readonly midCloudDensity: number;
+  /** Mid-level periodic horizontal world scale, in metres. */
+  readonly midCloudPeriodMetres: number;
+  /** Toggle for independent WMO high-level curved-shell ice clouds (CH: cirrus / cirrostratus 6-13+ km). */
   readonly highCloudEnabled: boolean;
-  /** Active WMO physical high-altitude cloud system / species. */
+  /** Active WMO high-level (CH) cloud species identifier from `highCloudSpecies`. */
+  readonly highCloudType: UnifiedCloudHighType;
+  /** Legacy combined selector mirrored for backwards compatibility; prefer `midCloudType` + `highCloudType`. */
   readonly highCloudPack: UnifiedCloudHighPack;
   /** Upper fibrous cirrus / cirrostratus shell altitude above mapped ellipsoid, in metres. */
   readonly highCirrusAltitudeMetres: number;
@@ -441,10 +464,16 @@ export interface UnifiedCloudSettings {
   readonly moonCoronaScale: number;
   /** Lunar corona, thin-cloud silver-lining & nighttime Bloom intensity [0, 2.2]. */
   readonly moonCoronaIntensity: number;
-  /** 22-degree hexagonal ice-crystal cirrus halo intensity [0, 1.5]. */
-  readonly moonIceHaloIntensity: number;
   /** Lunar chromatic warmth / eclipse tint [-1.0, 1.5] (0 = pure physical atmospheric transmittance). */
   readonly moonTintWarmth: number;
+  /** Enable Phase-B 4K spherical global cloud map modulation and seamless orbital planet-scale cloud shell. */
+  readonly globalCloudEnabled: boolean;
+  /** Weight [0, 1] blending planetary satellite cloud distribution at mesoscale/stratospheric/orbital distances. */
+  readonly globalCloudBlend: number;
+  /** Drive low- and high-altitude local coverage directly from the global satellite map and zonal climate belts. */
+  readonly globalClimateDrive: boolean;
+  /** Longitude offset applied to the global equirectangular cloud map in degrees [-180, 180]. */
+  readonly globalCloudLongitudeOffsetDeg: number;
 }
 
 export const defaultUnifiedCloudSettings: UnifiedCloudSettings = Object.freeze({
@@ -473,7 +502,14 @@ export const defaultUnifiedCloudSettings: UnifiedCloudSettings = Object.freeze({
   groundAlbedo: Object.freeze([0.085, 0.115, 0.072] as const),
   lowCloudEnabled: true,
   lowCloudRegime: 'cumulusMediocris',
+  midCloudEnabled: true,
+  midCloudType: 'synopticMid',
+  midCloudAltitudeMetres: 5400,
+  midCloudCoverage: 0.62,
+  midCloudDensity: 1.0,
+  midCloudPeriodMetres: 45000,
   highCloudEnabled: true,
+  highCloudType: 'cirrusJet',
   highCloudPack: 'synoptic',
   highCirrusAltitudeMetres: 9400,
   highCirrusCoverage: 0.66,
@@ -504,8 +540,11 @@ export const defaultUnifiedCloudSettings: UnifiedCloudSettings = Object.freeze({
   moonDetailContrast: 1.0,
   moonCoronaScale: 0.85,
   moonCoronaIntensity: 0.85,
-  moonIceHaloIntensity: 0.0,
   moonTintWarmth: 0.0,
+  globalCloudEnabled: true,
+  globalCloudBlend: 0.88,
+  globalClimateDrive: false,
+  globalCloudLongitudeOffsetDeg: 0.0,
 });
 
 function clampNumber(value: unknown, fallback: number, min: number, max: number): number {
@@ -551,7 +590,7 @@ export function normalizeUnifiedCloudSettings(
       ? rawLowRegime
       : base.lowCloudRegime;
   const rawPack = input.highCloudPack as string | undefined;
-  const highCloudPack: UnifiedCloudHighPack =
+  const explicitLegacyPack: UnifiedCloudHighPack | undefined =
     rawPack === 'synoptic'
       ? 'synoptic'
       : rawPack === 'altocumulusRadiatus' || rawPack === 'ue59Sea' || rawPack === 'ue59'
@@ -564,7 +603,55 @@ export function normalizeUnifiedCloudSettings(
               ? 'cirrostratusFibratus'
               : rawPack === 'cirrusVertebratus' || rawPack === 'ue59Cirrus'
                 ? 'cirrusVertebratus'
-                : base.highCloudPack;
+                : undefined;
+  const legacyLayers = explicitLegacyPack ? mapLegacyHighPackToLayers(explicitLegacyPack) : undefined;
+  const midCloudType: UnifiedCloudMidType = isMidCloudType(input.midCloudType)
+    ? input.midCloudType
+    : (legacyLayers?.midCloudType ?? base.midCloudType);
+  const highCloudType: UnifiedCloudHighType = isHighCloudType(input.highCloudType)
+    ? input.highCloudType
+    : (legacyLayers?.highCloudType ?? base.highCloudType);
+  const midCloudEnabled =
+    typeof input.midCloudEnabled === 'boolean'
+      ? input.midCloudEnabled
+      : (legacyLayers?.midCloudEnabled ?? base.midCloudEnabled);
+  const highCloudEnabled =
+    typeof input.highCloudEnabled === 'boolean'
+      ? input.highCloudEnabled
+      : (legacyLayers?.highCloudEnabled ?? base.highCloudEnabled);
+  const highCloudPack: UnifiedCloudHighPack =
+    explicitLegacyPack ??
+    (midCloudEnabled
+      ? midCloudType === 'synopticMid'
+        ? 'synoptic'
+        : midCloudType
+      : highCloudType === 'cirrusJet'
+        ? 'synoptic'
+        : highCloudType);
+  const midCloudAltitudeMetres = clampNumber(
+    input.midCloudAltitudeMetres ?? input.highWaveAltitudeMetres,
+    base.midCloudAltitudeMetres,
+    2400,
+    12000
+  );
+  const midCloudCoverage = clampNumber(
+    input.midCloudCoverage ?? input.highWaveCoverage,
+    base.midCloudCoverage,
+    0.0,
+    1.0
+  );
+  const midCloudDensity = clampNumber(
+    input.midCloudDensity ?? input.highWaveDensity,
+    base.midCloudDensity,
+    0.0,
+    3.0
+  );
+  const midCloudPeriodMetres = clampNumber(
+    input.midCloudPeriodMetres ?? input.highWavePeriodMetres,
+    base.midCloudPeriodMetres,
+    10000,
+    120000
+  );
   const rawSunPreset = input.sunPreset as string | undefined;
   const sunPreset: UnifiedCloudSunPreset =
     rawSunPreset === 'harborMarine' ||
@@ -578,7 +665,6 @@ export function normalizeUnifiedCloudSettings(
   const rawMoonPreset = input.moonPreset as string | undefined;
   const moonPreset: UnifiedCloudMoonPreset =
     rawMoonPreset === 'clearFullMoon' ||
-    rawMoonPreset === 'cirrusHaloMoon' ||
     rawMoonPreset === 'harvestHorizon' ||
     rawMoonPreset === 'superMoonHero' ||
     rawMoonPreset === 'bloodEclipseMoon' ||
@@ -638,8 +724,14 @@ export function normalizeUnifiedCloudSettings(
     lowCloudEnabled:
       typeof input.lowCloudEnabled === 'boolean' ? input.lowCloudEnabled : base.lowCloudEnabled,
     lowCloudRegime,
-    highCloudEnabled:
-      typeof input.highCloudEnabled === 'boolean' ? input.highCloudEnabled : base.highCloudEnabled,
+    midCloudEnabled,
+    midCloudType,
+    midCloudAltitudeMetres,
+    midCloudCoverage,
+    midCloudDensity,
+    midCloudPeriodMetres,
+    highCloudEnabled,
+    highCloudType,
     highCloudPack,
     highCirrusAltitudeMetres: clampNumber(
       input.highCirrusAltitudeMetres,
@@ -655,15 +747,10 @@ export function normalizeUnifiedCloudSettings(
       14000,
       140000
     ),
-    highWaveAltitudeMetres: clampNumber(
-      input.highWaveAltitudeMetres,
-      base.highWaveAltitudeMetres,
-      3200,
-      13000
-    ),
-    highWaveCoverage: clampNumber(input.highWaveCoverage, base.highWaveCoverage, 0.0, 1.0),
-    highWaveDensity: clampNumber(input.highWaveDensity, base.highWaveDensity, 0.0, 3.0),
-    highWavePeriodMetres: clampNumber(input.highWavePeriodMetres, base.highWavePeriodMetres, 10000, 120000),
+    highWaveAltitudeMetres: midCloudAltitudeMetres,
+    highWaveCoverage: midCloudCoverage,
+    highWaveDensity: midCloudDensity,
+    highWavePeriodMetres: midCloudPeriodMetres,
     highShapeErosion: clampNumber(input.highShapeErosion, base.highShapeErosion, 0.0, 1.0),
     highDetailErosion: clampNumber(input.highDetailErosion, base.highDetailErosion, 0.0, 1.0),
     highCurlStrengthMetres: clampNumber(
@@ -700,8 +787,18 @@ export function normalizeUnifiedCloudSettings(
     moonDetailContrast: clampNumber(input.moonDetailContrast, base.moonDetailContrast, 0.0, 1.5),
     moonCoronaScale: clampNumber(input.moonCoronaScale, base.moonCoronaScale, 0.2, 2.2),
     moonCoronaIntensity: clampNumber(input.moonCoronaIntensity, base.moonCoronaIntensity, 0.0, 2.2),
-    moonIceHaloIntensity: clampNumber(input.moonIceHaloIntensity, base.moonIceHaloIntensity, 0.0, 1.5),
     moonTintWarmth: clampNumber(input.moonTintWarmth, base.moonTintWarmth, -1.0, 1.5),
+    globalCloudEnabled:
+      typeof input.globalCloudEnabled === 'boolean' ? input.globalCloudEnabled : base.globalCloudEnabled,
+    globalCloudBlend: clampNumber(input.globalCloudBlend, base.globalCloudBlend, 0.0, 1.0),
+    globalClimateDrive:
+      typeof input.globalClimateDrive === 'boolean' ? input.globalClimateDrive : base.globalClimateDrive,
+    globalCloudLongitudeOffsetDeg: clampNumber(
+      input.globalCloudLongitudeOffsetDeg,
+      base.globalCloudLongitudeOffsetDeg,
+      -180.0,
+      180.0
+    ),
   });
 }
 

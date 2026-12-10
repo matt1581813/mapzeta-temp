@@ -8,14 +8,20 @@ import {
   resolveAtmosphereParameters,
 } from '../../../../shared/environment/AtmosphereParameters.js';
 import {
+  CLOUD_SHELL_SLOT_COUNT,
+  CLOUD_SHELL_UNIFORM_FLOATS,
   UNIFIED_CLOUD_SECONDARY_LIGHT_THRESHOLD,
+  highCloudSpecies,
+  midCloudSpecies,
   unifiedCloudBayerOffset,
   unifiedCloudQualitySpecs,
+  type CloudShellAtlasId,
   type UnifiedCloudHighPack,
   type UnifiedCloudQuality,
   type UnifiedCloudSettings,
   type UnifiedCloudTimingSnapshot,
 } from '../../../../shared/volume/UnifiedClouds.js';
+import { packCloudShellUniform, type CloudShellAtlasMeta } from './packCloudShellUniforms.js';
 
 import fullscreenTriangleUvVertexCode from '../../../gpu/shaderLibrary/fullscreenTriangleUvVertex.wgsl';
 import scatteringUtilsCode from '../../../gpu/shaderLibrary/scatteringUtils.wgsl';
@@ -75,6 +81,8 @@ export interface UnifiedCloudAssetBundle {
   };
   /** Physical 2048^2 torus-periodic high-altitude cloud packs keyed by WMO cloud system ID. */
   readonly highCloudPacks?: Partial<Record<UnifiedCloudHighPackId, UnifiedCloudHighPackAsset>>;
+  /** Optional 2:1 equirectangular global satellite cloud map (defaults to 1x1 fallback until registered). */
+  readonly globalCloudMap?: ImageBitmap;
 }
 
 /** Optional startup hints used to specialize the initial pipelines while warming generic variants asynchronously. */
@@ -86,53 +94,35 @@ export interface UnifiedCloudCreateOptions {
 interface CompositeSpecialization {
   readonly enableHigh: boolean;
   readonly enableNearSlab: boolean;
-  readonly packMode: number;
 }
 
 const HIGH_SLAB_FADE_METRES = 450.0;
 
-function highCloudPackMode(pack: UnifiedCloudHighPackId): number {
-  switch (pack) {
-    case 'synoptic':
-      return 7;
-    case 'cirrusVertebratus':
-      return 8;
-    case 'altocumulusRadiatus':
-      return 6;
-    case 'altocumulusFrontal':
-      return 2;
-    case 'altocumulusUndulatus':
-      return 3;
-    case 'cirrostratusFibratus':
-      return 4;
-  }
-}
-
 function resolveStartupCompositeSpec(options?: UnifiedCloudCreateOptions): CompositeSpecialization {
   const init = options?.initialSettings;
   if (!init) {
-    return { enableHigh: true, enableNearSlab: true, packMode: 0 };
+    return { enableHigh: true, enableNearSlab: true };
   }
-  const enableHigh = (init.enabled ?? true) && (init.highCloudEnabled ?? true);
+  const midEnabled = init.midCloudEnabled ?? true;
+  const highEnabled = init.highCloudEnabled ?? true;
+  const enableHigh = (init.enabled ?? true) && (midEnabled || highEnabled);
   if (!enableHigh) {
-    return { enableHigh: false, enableNearSlab: false, packMode: 0 };
+    return { enableHigh: false, enableNearSlab: false };
   }
   const camH = options?.initialCameraHeightMetres;
-  const waveAlt = init.highWaveAltitudeMetres ?? 5400;
+  const midAlt = init.midCloudAltitudeMetres ?? init.highWaveAltitudeMetres ?? 5400;
   const cirrusAlt = init.highCirrusAltitudeMetres ?? 9400;
   const enableNearSlab =
     camH === undefined ||
-    Math.abs(camH - waveAlt) < HIGH_SLAB_FADE_METRES ||
-    Math.abs(camH - cirrusAlt) < HIGH_SLAB_FADE_METRES;
-  const packMode = init.highCloudPack ? highCloudPackMode(init.highCloudPack) : 0;
-  return { enableHigh: true, enableNearSlab, packMode };
+    (midEnabled && Math.abs(camH - midAlt) < HIGH_SLAB_FADE_METRES) ||
+    (highEnabled && Math.abs(camH - cirrusAlt) < HIGH_SLAB_FADE_METRES);
+  return { enableHigh: true, enableNearSlab };
 }
 
 function buildCompositeConstants(spec: CompositeSpecialization): Record<string, number> {
   return {
     UC_ENABLE_HIGH: spec.enableHigh ? 1 : 0,
     UC_ENABLE_HIGH_NEAR_SLAB: spec.enableNearSlab ? 1 : 0,
-    UC_HIGH_PACK_SPECIALIZE: spec.packMode,
   };
 }
 
@@ -170,7 +160,8 @@ export interface UnifiedCloudFrameLight {
   readonly timeCut: boolean;
 }
 
-const UNIFORM_FLOATS = 300;
+const UNIFORM_SHELLS_OFFSET = 264;
+const UNIFORM_FLOATS = UNIFORM_SHELLS_OFFSET + CLOUD_SHELL_SLOT_COUNT * CLOUD_SHELL_UNIFORM_FLOATS;
 const UNIFORM_BYTES = UNIFORM_FLOATS * 4;
 const AP_WIDTH = 64;
 const AP_HEIGHT = 64;
@@ -278,24 +269,30 @@ export class UnifiedCloudRenderer {
   private _uniformBuffer!: GPUBuffer;
   private _repeatSampler!: GPUSampler;
   private _clampSampler!: GPUSampler;
+  private _equirectSampler!: GPUSampler;
 
   private _transmittanceTex!: GPUTexture;
   private _multiScatterTex!: GPUTexture;
   private _skyIrradianceTex!: GPUTexture;
   private _skyViewTex!: GPUTexture;
   private _aerialTex!: GPUTexture;
+  private _globalCloudTex!: GPUTexture;
+  private _globalCloudView!: GPUTextureView;
+  private _defaultHighTex!: GPUTexture;
+  private _defaultHighView!: GPUTextureView;
+  private _hasGlobalCloudMap = false;
 
   private _sharedGroup!: GPUBindGroup;
   private _emptyGroup!: GPUBindGroup;
   private _materialLayout!: GPUBindGroupLayout;
+  private _compositeMaterialLayout!: GPUBindGroupLayout;
   private _baseMaterialEntries: GPUBindGroupEntry[] = [];
-  private _materialGroup!: GPUBindGroup;
-  private readonly _highPackTextures = new Map<UnifiedCloudHighPackId, GPUTexture>();
-  private readonly _materialGroupsHigh = new Map<UnifiedCloudHighPackId, GPUBindGroup>();
-  private readonly _highPackMeta = new Map<
-    UnifiedCloudHighPackId,
-    Omit<UnifiedCloudHighPackAsset, 'bitmap'>
-  >();
+  private _compositeBaseMaterialEntries: GPUBindGroupEntry[] = [];
+  private readonly _highPackTextures = new Map<CloudShellAtlasId, GPUTexture>();
+  private readonly _highPackViews = new Map<CloudShellAtlasId, GPUTextureView>();
+  private readonly _materialPairGroups = new Map<string, GPUBindGroup>();
+  private readonly _compositeMaterialPairGroups = new Map<string, GPUBindGroup>();
+  private readonly _highPackMeta = new Map<CloudShellAtlasId, CloudShellAtlasMeta>();
   private _atmoComputeMaterialGroup!: GPUBindGroup;
   private _atmoComputeOutGroup!: GPUBindGroup;
 
@@ -321,7 +318,7 @@ export class UnifiedCloudRenderer {
   private _resolvePipeline!: GPURenderPipeline;
   private _teacherPipeline: GPURenderPipeline | undefined;
   private _teacherCompilePromise: Promise<void> | undefined;
-  private _compositeSpec: CompositeSpecialization = { enableHigh: true, enableNearSlab: true, packMode: 0 };
+  private _compositeSpec: CompositeSpecialization = { enableHigh: true, enableNearSlab: true };
   private _compositeStartupPipeline!: GPURenderPipeline;
   private _compositeFullPipeline: GPURenderPipeline | undefined;
   private _compositeFullWarmupPromise: Promise<void> | undefined;
@@ -406,9 +403,45 @@ export class UnifiedCloudRenderer {
     }
   }
 
+  /** Whether the specified stratified curved-shell atlas has already been uploaded to the GPU. */
+  hasShellAtlas(id: CloudShellAtlasId): boolean {
+    return this._highPackTextures.has(id);
+  }
+
+  /** Upload a 2048^2 curved-shell cloud atlas lazily and invalidate cached slot-pair bind groups. */
+  registerShellAtlas(id: CloudShellAtlasId, pack: UnifiedCloudHighPackAsset): void {
+    this.registerHighCloudPack(id, pack);
+  }
+
   /** Whether the specified high-altitude cloud atlas pack has already been uploaded to the GPU. */
   hasHighCloudPack(id: UnifiedCloudHighPackId): boolean {
-    return this._materialGroupsHigh.has(id);
+    return this._highPackTextures.has(id);
+  }
+
+  /** Whether the 2:1 global equirectangular satellite cloud map has already been uploaded to the GPU. */
+  hasGlobalCloudMap(): boolean {
+    return this._hasGlobalCloudMap;
+  }
+
+  /** Upload a 2:1 global equirectangular cloud map lazily with U-repeat / V-clamp mip generation. */
+  registerGlobalCloudMap(bitmap: ImageBitmap): void {
+    if (this._destroyed || bitmap.width <= 1 || bitmap.height <= 1) {
+      return;
+    }
+    if (bitmap.width !== bitmap.height * 2) {
+      throw new RangeError('Unified cloud global map must be a 2:1 equirectangular bitmap.');
+    }
+    const prev = this._globalCloudTex;
+    const tex = this._uploadBitmap2D(bitmap, 'ucGlobalCloud');
+    this._generateMipmaps([tex], this._equirectSampler);
+    this._globalCloudTex = tex;
+    this._globalCloudView = tex.createView();
+    this._hasGlobalCloudMap = true;
+    this._clearMaterialPairGroups();
+    if (prev) {
+      this._releaseTexture(prev);
+    }
+    this._histValid = false;
   }
 
   /** Upload a 2048^2 high-altitude cloud pack lazily, generate its mip chain, and bind it without stalling startup. */
@@ -416,15 +449,12 @@ export class UnifiedCloudRenderer {
     if (this._destroyed || pack.bitmap.width <= 1 || pack.bitmap.height <= 1) {
       return;
     }
+    const replaced = this._highPackTextures.has(id);
     const tex = this._setHighCloudPackTexture(id, pack);
     this._generateMipmaps([tex]);
-    this._materialGroupsHigh.set(
-      id,
-      this.device.createBindGroup({
-        layout: this._materialLayout,
-        entries: [...this._baseMaterialEntries, { binding: 12, resource: tex.createView() }],
-      })
-    );
+    if (replaced) {
+      this._clearMaterialPairGroups();
+    }
   }
 
   /** Wait for any in-flight background pipeline variant required by `settings` and `cameraHeightMetres`. */
@@ -439,13 +469,13 @@ export class UnifiedCloudRenderer {
         pending.push(this._marchWarmupPromise);
       }
     }
-    if (settings.enabled && settings.highCloudEnabled) {
+    const wantAnyShell = settings.enabled && (settings.midCloudEnabled || settings.highCloudEnabled);
+    if (wantAnyShell) {
       const matches = this._matchesStartupComposite(
         true,
-        highCloudPackMode(settings.highCloudPack),
         cameraHeightMetres,
-        settings.highWaveAltitudeMetres,
-        settings.highCirrusAltitudeMetres
+        settings.midCloudEnabled ? settings.midCloudAltitudeMetres : undefined,
+        settings.highCloudEnabled ? settings.highCirrusAltitudeMetres : undefined
       );
       if (!matches && !this._compositeFullPipeline && this._compositeFullWarmupPromise) {
         pending.push(this._compositeFullWarmupPromise);
@@ -542,6 +572,15 @@ export class UnifiedCloudRenderer {
       mipmapFilter: 'nearest',
     });
 
+    this._equirectSampler = dev.createSampler({
+      label: 'UnifiedCloudEquirectMip',
+      addressModeU: 'repeat',
+      addressModeV: 'clamp-to-edge',
+      magFilter: 'linear',
+      minFilter: 'linear',
+      mipmapFilter: 'linear',
+    });
+
     // Dedicated tiny fullscreen vertex module compiled ONCE and shared across all render passes.
     const vertexModule = dev.createShaderModule({ label: 'ucVertex', code: vertexCode });
     this._vertexModule = vertexModule;
@@ -627,14 +666,12 @@ export class UnifiedCloudRenderer {
       ],
     });
 
-    const materialLayout = dev.createBindGroupLayout({
-      label: 'ucMaterialLayout',
-      entries: [
-        {
-          binding: 0,
-          visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: 'float', viewDimension: '2d' },
-        },
+    const materialLayoutEntries: GPUBindGroupLayoutEntry[] = [
+      {
+        binding: 0,
+        visibility: GPUShaderStage.FRAGMENT,
+        texture: { sampleType: 'float', viewDimension: '2d' },
+      },
         {
           binding: 1,
           visibility: GPUShaderStage.FRAGMENT,
@@ -695,7 +732,25 @@ export class UnifiedCloudRenderer {
           visibility: GPUShaderStage.FRAGMENT,
           texture: { sampleType: 'float', viewDimension: '2d' },
         },
-      ],
+        {
+          binding: 13,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: 'float', viewDimension: '2d' },
+        },
+        {
+          binding: 14,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: 'float', viewDimension: '2d' },
+        },
+    ];
+    const materialLayout = dev.createBindGroupLayout({
+      label: 'ucMaterialLayout',
+      entries: materialLayoutEntries,
+    });
+    // Omit ucDetailTex (3) and ucVdbAtlasTex (6) unused by composite so group1(13) + group2(3) = 16 <= WebGPU base limit 16.
+    const compositeMaterialLayout = dev.createBindGroupLayout({
+      label: 'ucCompositeMaterialLayout',
+      entries: materialLayoutEntries.filter((e) => e.binding !== 3 && e.binding !== 6),
     });
 
     // Separate compute material layout omits skyView/aerial to avoid read+write subresource aliasing.
@@ -885,7 +940,7 @@ export class UnifiedCloudRenderer {
     });
     const compositePipeLayout = dev.createPipelineLayout({
       label: 'ucCompositePipeLayout',
-      bindGroupLayouts: [sharedLayout, materialLayout, this._compositeLayout],
+      bindGroupLayouts: [sharedLayout, compositeMaterialLayout, this._compositeLayout],
     });
     const bloomPipeLayout = dev.createPipelineLayout({
       label: 'ucBloomPipeLayout',
@@ -897,6 +952,7 @@ export class UnifiedCloudRenderer {
     });
 
     this._materialLayout = materialLayout;
+    this._compositeMaterialLayout = compositeMaterialLayout;
     this._marchModule = marchMod;
     this._marchPipeLayout = marchPipeLayout;
     this._compositeModule = compositeMod;
@@ -905,8 +961,7 @@ export class UnifiedCloudRenderer {
     const preferVdb = (options?.initialSettings?.vdbBlendWeight ?? 0.36) > 0.001;
     const startupCompSpec = resolveStartupCompositeSpec(options);
     this._compositeSpec = startupCompSpec;
-    const isStartupCompFull =
-      startupCompSpec.enableHigh && startupCompSpec.enableNearSlab && startupCompSpec.packMode === 0;
+    const isStartupCompFull = startupCompSpec.enableHigh && startupCompSpec.enableNearSlab;
 
     const tView = this._transmittanceTex.createView();
     const msView = this._multiScatterTex.createView();
@@ -963,8 +1018,30 @@ export class UnifiedCloudRenderer {
         this._highPackTextures.get('synoptic') ??
         this._highPackTextures.values().next().value ??
         this._uploadRaw2D(new Uint8Array(4) as Uint8Array<ArrayBuffer>, 1, 1, 'ucHighCloudFallback');
+      this._defaultHighTex = defaultHighTex;
+      this._defaultHighView = defaultHighTex.createView();
+
+      if (assets.globalCloudMap && assets.globalCloudMap.width > 1 && assets.globalCloudMap.height > 1) {
+        if (assets.globalCloudMap.width !== assets.globalCloudMap.height * 2) {
+          throw new RangeError('Unified cloud global map must be a 2:1 equirectangular bitmap.');
+        }
+        this._globalCloudTex = this._uploadBitmap2D(assets.globalCloudMap, 'ucGlobalCloud');
+        this._hasGlobalCloudMap = true;
+      } else {
+        this._globalCloudTex = this._uploadRaw2D(
+          new Uint8Array([128, 128, 128, 255]) as Uint8Array<ArrayBuffer>,
+          1,
+          1,
+          'ucGlobalCloudFallback'
+        );
+        this._hasGlobalCloudMap = false;
+      }
 
       this._generateMipmaps(mipTargets);
+      if (this._hasGlobalCloudMap) {
+        this._generateMipmaps([this._globalCloudTex], this._equirectSampler);
+      }
+      this._globalCloudView = this._globalCloudTex.createView();
       this._baseMaterialEntries = [
         { binding: 0, resource: weatherTex.createView() },
         { binding: 1, resource: turbulenceTex.createView() },
@@ -979,19 +1056,10 @@ export class UnifiedCloudRenderer {
         { binding: 10, resource: skyViewV },
         { binding: 11, resource: aerialV },
       ];
-      this._materialGroup = dev.createBindGroup({
-        layout: materialLayout,
-        entries: [...this._baseMaterialEntries, { binding: 12, resource: defaultHighTex.createView() }],
-      });
-      for (const [id, tex] of this._highPackTextures) {
-        this._materialGroupsHigh.set(
-          id,
-          dev.createBindGroup({
-            layout: materialLayout,
-            entries: [...this._baseMaterialEntries, { binding: 12, resource: tex.createView() }],
-          })
-        );
-      }
+      this._compositeBaseMaterialEntries = this._baseMaterialEntries.filter(
+        (e) => e.binding !== 3 && e.binding !== 6
+      );
+      this._clearMaterialPairGroups();
     });
 
     const [
@@ -1187,26 +1255,22 @@ export class UnifiedCloudRenderer {
   }
 
   private _matchesStartupComposite(
-    wantHigh: boolean,
-    packMode: number,
+    wantAnyShell: boolean,
     cameraHeightMetres: number,
-    waveAltMetres: number,
-    cirrusAltMetres: number
+    midAltMetres: number | undefined,
+    highAltMetres: number | undefined
   ): boolean {
-    if (!wantHigh) {
+    if (!wantAnyShell) {
       return true;
     }
     const spec = this._compositeSpec;
     if (!spec.enableHigh) {
       return false;
     }
-    if (spec.packMode !== 0 && spec.packMode !== packMode) {
-      return false;
-    }
     if (
       !spec.enableNearSlab &&
-      (Math.abs(cameraHeightMetres - waveAltMetres) < HIGH_SLAB_FADE_METRES ||
-        Math.abs(cameraHeightMetres - cirrusAltMetres) < HIGH_SLAB_FADE_METRES)
+      ((midAltMetres !== undefined && Math.abs(cameraHeightMetres - midAltMetres) < HIGH_SLAB_FADE_METRES) ||
+        (highAltMetres !== undefined && Math.abs(cameraHeightMetres - highAltMetres) < HIGH_SLAB_FADE_METRES))
     ) {
       return false;
     }
@@ -1255,7 +1319,7 @@ export class UnifiedCloudRenderer {
           fragment: {
             module: this._compositeModule,
             entryPoint: 'ucCompositeFragmentMain',
-            constants: { UC_ENABLE_HIGH: 1, UC_ENABLE_HIGH_NEAR_SLAB: 1, UC_HIGH_PACK_SPECIALIZE: 0 },
+            constants: { UC_ENABLE_HIGH: 1, UC_ENABLE_HIGH_NEAR_SLAB: 1 },
             targets: [{ format: 'rgba16float' }],
           },
           primitive: { topology: 'triangle-list' },
@@ -1280,6 +1344,7 @@ export class UnifiedCloudRenderer {
     }
     const tex = this._uploadBitmap2D(pack.bitmap, `ucHighCloud_${id}`);
     this._highPackTextures.set(id, tex);
+    this._highPackViews.set(id, tex.createView());
     this._highPackMeta.set(id, {
       midTauMax: pack.midTauMax,
       highTauMax: pack.highTauMax,
@@ -1301,7 +1366,38 @@ export class UnifiedCloudRenderer {
     return tex;
   }
 
-  private _generateMipmaps(mipTextures: readonly GPUTexture[]): void {
+  private _clearMaterialPairGroups(): void {
+    this._materialPairGroups.clear();
+    this._compositeMaterialPairGroups.clear();
+  }
+
+  private _getMaterialBindGroup(
+    midAtlasId: CloudShellAtlasId | undefined,
+    highAtlasId: CloudShellAtlasId | undefined,
+    forComposite: boolean
+  ): GPUBindGroup {
+    const key = `${midAtlasId ?? '_default'}|${highAtlasId ?? '_default'}`;
+    const cache = forComposite ? this._compositeMaterialPairGroups : this._materialPairGroups;
+    const cached = cache.get(key);
+    if (cached) {
+      return cached;
+    }
+    const midView = (midAtlasId ? this._highPackViews.get(midAtlasId) : undefined) ?? this._defaultHighView;
+    const highView = (highAtlasId ? this._highPackViews.get(highAtlasId) : undefined) ?? this._defaultHighView;
+    const group = this.device.createBindGroup({
+      layout: forComposite ? this._compositeMaterialLayout : this._materialLayout,
+      entries: [
+        ...(forComposite ? this._compositeBaseMaterialEntries : this._baseMaterialEntries),
+        { binding: 12, resource: midView },
+        { binding: 13, resource: this._globalCloudView },
+        { binding: 14, resource: highView },
+      ],
+    });
+    cache.set(key, group);
+    return group;
+  }
+
+  private _generateMipmaps(mipTextures: readonly GPUTexture[], sampler: GPUSampler = this._repeatSampler): void {
     const dev = this.device;
     const enc = dev.createCommandEncoder({ label: 'ucMipGenerate' });
     let encoded = false;
@@ -1312,7 +1408,7 @@ export class UnifiedCloudRenderer {
         const bg = dev.createBindGroup({
           layout: this._mipLayout,
           entries: [
-            { binding: 0, resource: this._repeatSampler },
+            { binding: 0, resource: sampler },
             { binding: 1, resource: srcView },
           ],
         });
@@ -1955,12 +2051,36 @@ export class UnifiedCloudRenderer {
       camera.unitUp[1] * light.sunDirectionMapped[1] +
       camera.unitUp[2] * light.sunDirectionMapped[2];
     const sunElevDeg = (Math.asin(Math.max(-1, Math.min(1, sunDotUp))) * 180) / Math.PI;
-    const sunActive = light.sunLux > 0 && sunElevDeg > -14.0;
+    // Geometric Earth-limb dip angle expands the visible illuminated hemisphere at stratospheric/orbital altitude.
+    const camHeightClamped = Math.max(0.0, camera.heightMetres);
+    const horizonDipDeg =
+      (Math.acos(Math.min(1.0, this.bottomRadiusMetres / (this.bottomRadiusMetres + camHeightClamped))) * 180.0) /
+      Math.PI;
+    const orbExpT = Math.max(0.0, Math.min(1.0, (camHeightClamped - 8000.0) / 82000.0));
+    const orbExpWeight = orbExpT * orbExpT * (3.0 - 2.0 * orbExpT);
+    const invV = camera.inverseViewRotation;
+    const fwdX = -(invV[8] ?? 0) * camera.mapScale[0];
+    const fwdY = -(invV[9] ?? 0) * camera.mapScale[1];
+    const fwdZ = -(invV[10] ?? 0) * camera.mapScale[2];
+    const fwdLen = Math.hypot(fwdX, fwdY, fwdZ);
+    const fwdDotSun =
+      fwdLen > 1e-8
+        ? (fwdX * light.sunDirectionMapped[0] +
+            fwdY * light.sunDirectionMapped[1] +
+            fwdZ * light.sunDirectionMapped[2]) /
+          fwdLen
+        : 0.0;
+    const viewTowardSun = Math.max(0.0, Math.min(1.0, fwdDotSun * 0.5 + 0.5));
+    const orbitalSunElevDeg = Math.min(90.0, sunElevDeg + horizonDipDeg * (0.48 + 0.44 * viewTowardSun));
+    const exposureSunElevDeg = sunElevDeg + (orbitalSunElevDeg - sunElevDeg) * orbExpWeight;
+    const horizonSunElevDeg = sunElevDeg + horizonDipDeg * orbExpWeight;
+
+    const sunActive = light.sunLux > 0 && horizonSunElevDeg > -14.0;
     const effectiveSunLux = sunActive ? light.sunLux : 0;
     const secondaryMoonSkipped =
       light.moonLux > 0 &&
       effectiveSunLux > 0 &&
-      sunElevDeg > 1.0 &&
+      exposureSunElevDeg > 1.0 &&
       light.moonLux < effectiveSunLux * UNIFIED_CLOUD_SECONDARY_LIGHT_THRESHOLD;
     const baseMoonLux = secondaryMoonSkipped ? 0 : light.moonLux;
     // Scale scene lunar irradiance smoothly when moonPhaseDeg overrides ephemeris phase so skyView/clouds
@@ -1980,7 +2100,7 @@ export class UnifiedCloudRenderer {
 
     // Anchor FP16 scaling and night auto-EV to baseMoonLux so dimming phase override darkens the night naturally
     // instead of auto-exposure pumping a new moon back up to full-moon brightness.
-    const twilightSunFactor = Math.max(0, Math.min(1, (sunElevDeg + 9.0) / 14.0));
+    const twilightSunFactor = Math.max(0, Math.min(1, (exposureSunElevDeg + 9.0) / 14.0));
     const dominantLux = Math.max(effectiveSunLux * twilightSunFactor, baseMoonLux, 0.02);
     const radScale = Math.max(0.04, dominantLux * 0.65);
 
@@ -2009,16 +2129,16 @@ export class UnifiedCloudRenderer {
         [45.0, 13.75],
         [90.0, 13.95],
       ];
-      if (sunElevDeg <= anchors[0]![0]) {
+      if (exposureSunElevDeg <= anchors[0]![0]) {
         ev100 = anchors[0]![1];
-      } else if (sunElevDeg >= anchors[anchors.length - 1]![0]) {
+      } else if (exposureSunElevDeg >= anchors[anchors.length - 1]![0]) {
         ev100 = anchors[anchors.length - 1]![1];
       } else {
         for (let i = 0; i < anchors.length - 1; i++) {
           const [e0, v0] = anchors[i]!;
           const [e1, v1] = anchors[i + 1]!;
-          if (sunElevDeg >= e0 && sunElevDeg <= e1) {
-            const u = (sunElevDeg - e0) / (e1 - e0);
+          if (exposureSunElevDeg >= e0 && exposureSunElevDeg <= e1) {
+            const u = (exposureSunElevDeg - e0) / (e1 - e0);
             const s = u * u * (3.0 - 2.0 * u);
             ev100 = v0 + (v1 - v0) * s;
             break;
@@ -2047,13 +2167,26 @@ export class UnifiedCloudRenderer {
       settings.vdbBlendWeight.toFixed(4),
       settings.macroProbabilityOverride.toFixed(4),
       settings.groundAlbedo.join(','),
+      settings.midCloudEnabled ? '1' : '0',
+      settings.midCloudType,
+      settings.midCloudAltitudeMetres.toFixed(1),
+      settings.midCloudCoverage.toFixed(3),
+      settings.midCloudDensity.toFixed(3),
+      settings.midCloudPeriodMetres.toFixed(1),
       settings.highCloudEnabled ? '1' : '0',
-      settings.highCloudPack,
-      settings.highWaveCoverage.toFixed(3),
-      settings.highWaveDensity.toFixed(3),
+      settings.highCloudType,
+      settings.highCirrusAltitudeMetres.toFixed(1),
       settings.highCirrusCoverage.toFixed(3),
       settings.highCirrusDensity.toFixed(3),
+      settings.highCirrusPeriodMetres.toFixed(1),
+      settings.highShapeErosion.toFixed(3),
+      settings.highDetailErosion.toFixed(3),
       settings.highCurlStrengthMetres.toFixed(1),
+      settings.highPowderStrength.toFixed(3),
+      settings.globalCloudEnabled ? '1' : '0',
+      settings.globalCloudBlend.toFixed(3),
+      settings.globalClimateDrive ? '1' : '0',
+      settings.globalCloudLongitudeOffsetDeg.toFixed(2),
     ].join('|');
     const lightSig = [
       light.sunDirectionMapped.map((v) => v.toFixed(5)).join(','),
@@ -2138,8 +2271,10 @@ export class UnifiedCloudRenderer {
     const obs = camera.mappedPosition;
     const r0 = this.bottomRadiusMetres + camera.heightMetres;
     const surfScale = this.bottomRadiusMetres / r0;
-    const sx = obs[0] * surfScale + this._driftMetresX;
-    const sy = obs[1] * surfScale + this._driftMetresY;
+    const baseSurfX = obs[0] * surfScale;
+    const baseSurfY = obs[1] * surfScale;
+    const sx = baseSurfX + this._driftMetresX;
+    const sy = baseSurfY + this._driftMetresY;
     const sz = obs[2] * surfScale + this._driftMetresZ;
     const wx = obs[0] + this._driftMetresX;
     const wy = obs[1] + this._driftMetresY;
@@ -2179,7 +2314,7 @@ export class UnifiedCloudRenderer {
       ],
       88
     );
-    d.set([light.sunColor[0], light.sunColor[1], light.sunColor[2], sunElevDeg > 0 ? 1 : 0], 92);
+    d.set([light.sunColor[0], light.sunColor[1], light.sunColor[2], horizonSunElevDeg > 0 ? 1 : 0], 92);
     d.set(
       [
         light.moonDirectionMapped[0],
@@ -2221,10 +2356,14 @@ export class UnifiedCloudRenderer {
     const camHorizM = Math.sqrt(
       Math.max(0.0, 2.0 * this.bottomRadiusMetres * Math.max(0.0, camera.heightMetres))
     );
+    const effCovHint =
+      settings.macroProbabilityOverride >= 0 ? settings.macroProbabilityOverride : settings.coverage;
+    const overcastT = Math.max(0.0, Math.min(1.0, (effCovHint - 0.76) / 0.18));
+    const lowMaxRayDistM = MAX_RAY_DIST_M + 100000.0 * overcastT;
     const dynamicMaxRayDistM =
       camera.heightMetres <= 10000.0
-        ? MAX_RAY_DIST_M
-        : Math.min(1400000.0, Math.max(MAX_RAY_DIST_M, camera.heightMetres * 2.5 + camHorizM * 0.65));
+        ? lowMaxRayDistM
+        : Math.min(1400000.0, Math.max(lowMaxRayDistM, camera.heightMetres * 2.5 + camHorizM * 0.65));
     d.set(
       [
         settings.baseAltitudeMetres,
@@ -2369,7 +2508,8 @@ export class UnifiedCloudRenderer {
     const obsLat = Math.asin(obsSinLat);
     const obsCosLat = Math.max(0.12, Math.cos(obsLat));
     const obsSecLat = 1.0 / obsCosLat;
-    const obsTanLatOverR = Math.tan(obsLat) / Math.max(1.0, this.bottomRadiusMetres);
+    const clampedTanLat = Math.max(-3.0, Math.min(3.0, Math.tan(obsLat)));
+    const obsTanLatOverR = clampedTanLat / Math.max(1.0, this.bottomRadiusMetres);
     const teacherPipeline =
       settings.lightingMode === 'teacher' ? this._ensureTeacherPipeline() : undefined;
     const isTeacher = teacherPipeline !== undefined;
@@ -2442,157 +2582,44 @@ export class UnifiedCloudRenderer {
       212
     );
 
-    // Analytic high-altitude cloud shells (exact Float64-modulo wrapped conformal Mercator world phases).
-    const requestedPack = settings.highCloudPack;
-    const activeHighId: UnifiedCloudHighPackId | undefined = this._materialGroupsHigh.has(requestedPack)
-      ? requestedPack
+    // Extensible stratified curved-shell layers: slot 0 = mid (CM, binding 12), slot 1 = high (CH, binding 14).
+    const lowActive = settings.enabled && settings.lowCloudEnabled;
+    const midSpec = midCloudSpecies[settings.midCloudType];
+    const highSpec = highCloudSpecies[settings.highCloudType];
+    const midAtlasId: CloudShellAtlasId | undefined = this._highPackTextures.has(midSpec.atlasId)
+      ? midSpec.atlasId
       : undefined;
-    const activeHighMeta = activeHighId ? this._highPackMeta.get(activeHighId) : undefined;
-    const packMode = highCloudPackMode(requestedPack);
-    const hasHighAtlas = activeHighMeta !== undefined;
-    const wantHigh = settings.enabled && settings.highCloudEnabled && hasHighAtlas;
+    const highAtlasId: CloudShellAtlasId | undefined = this._highPackTextures.has(highSpec.atlasId)
+      ? highSpec.atlasId
+      : undefined;
+    const midEnabled = settings.enabled && settings.midCloudEnabled;
+    const highEnabled = settings.enabled && settings.highCloudEnabled;
+    const wantAnyShell = midEnabled || highEnabled;
     const matchesStartupComposite = this._matchesStartupComposite(
-      wantHigh,
-      packMode,
+      wantAnyShell,
       camera.heightMetres,
-      settings.highWaveAltitudeMetres,
-      settings.highCirrusAltitudeMetres
+      midEnabled ? settings.midCloudAltitudeMetres : undefined,
+      highEnabled ? settings.highCirrusAltitudeMetres : undefined
     );
     const activeCompositePipeline = matchesStartupComposite
       ? this._compositeStartupPipeline
       : (this._compositeFullPipeline ?? this._compositeStartupPipeline);
-    const highReadyForPipeline =
-      hasHighAtlas && (matchesStartupComposite || this._compositeFullPipeline !== undefined);
-    const lowActive = settings.enabled && settings.lowCloudEnabled;
-    const cPeriod = settings.highCirrusPeriodMetres;
-    const wPeriod = settings.highWavePeriodMetres;
-    const isSoloWaveOrBank =
-      requestedPack === 'altocumulusFrontal' || requestedPack === 'altocumulusUndulatus';
-    const isSoloCirrus = requestedPack === 'cirrostratusFibratus' || requestedPack === 'cirrusVertebratus';
-    const mPeriod =
-      requestedPack === 'synoptic'
-        ? Math.max(220000, wPeriod * 4.6)
-        : isSoloWaveOrBank
-          ? Math.max(185000, wPeriod * 3.8)
-          : isSoloCirrus
-            ? Math.max(185000, cPeriod * 3.8)
-            : Math.max(210000, cPeriod * 3.6, wPeriod * 4.5);
+    const pipelineReadyForShells = matchesStartupComposite || this._compositeFullPipeline !== undefined;
+    const midMeta =
+      midEnabled && pipelineReadyForShells && midAtlasId ? this._highPackMeta.get(midAtlasId) : undefined;
+    const highMeta =
+      highEnabled && pipelineReadyForShells && highAtlasId ? this._highPackMeta.get(highAtlasId) : undefined;
+    const anyShellReady = midMeta !== undefined || highMeta !== undefined;
     d.set(
-      [settings.highCirrusAltitudeMetres, settings.highCirrusCoverage, settings.highCirrusDensity, 0.0],
+      [lowActive ? 1.0 : 0.0, wantAnyShell ? 1.0 : 0.0, CLOUD_SHELL_SLOT_COUNT, anyShellReady ? 1.0 : 0.0],
       216
     );
-    d.set(
-      [settings.highWaveAltitudeMetres, settings.highWaveCoverage, settings.highWaveDensity, packMode],
-      220
-    );
-    d.set(
-      [lowActive ? 1.0 : 0.0, settings.highCloudEnabled ? 1.0 : 0.0, cPeriod, highReadyForPipeline ? 1.0 : 0.0],
-      224
-    );
+
     const obsLon = Math.atan2(obs[1], obs[0]);
     const mercE = this.bottomRadiusMetres * obsLon;
     const mercS = -this.bottomRadiusMetres * Math.asinh(Math.tan(obsLat));
-    if (activeHighMeta) {
-      // Exact Float64 conformal Mercator world coordinates (+East -> U, +South -> V) -> zero mid-latitude skew.
-      const hDriftE =
-        this._highDriftX * camera.east[0] +
-        this._highDriftY * camera.east[1] +
-        this._highDriftZ * camera.east[2];
-      const hDriftS = -(
-        this._highDriftX * camera.north[0] +
-        this._highDriftY * camera.north[1] +
-        this._highDriftZ * camera.north[2]
-      );
-      // For synoptic (packMode 7) and cirrusVertebratus (packMode 8), uvOffsetX/Y carry extra channel optical-depth
-      // scales inside highUe59Optics.zw, while Mercator UV phase stays unshifted so all 4 channels align seamlessly.
-      const isPacked4Ch = activeHighId === 'synoptic' || activeHighId === 'cirrusVertebratus';
-      const uvOffX = isPacked4Ch ? 0.0 : activeHighMeta.uvOffsetX;
-      const uvOffY = isPacked4Ch ? 0.0 : activeHighMeta.uvOffsetY;
-      d.set(
-        [
-          posFract64((mercE + hDriftE * obsSecLat) / cPeriod + uvOffX),
-          posFract64((mercS + hDriftS * obsSecLat) / cPeriod + uvOffY),
-          obsSecLat,
-          1.0 / cPeriod,
-        ],
-        228
-      );
-      d.set(
-        [
-          posFract64((mercE + hDriftE * 0.62 * obsSecLat) / wPeriod + uvOffX),
-          posFract64((mercS + hDriftS * 0.62 * obsSecLat) / wPeriod + uvOffY),
-          obsSecLat,
-          1.0 / wPeriod,
-        ],
-        232
-      );
-      d.set(
-        [
-          posFract64((mercE + hDriftE * obsSecLat) / mPeriod),
-          posFract64((mercS + hDriftS * obsSecLat) / mPeriod),
-          obsSecLat,
-          1.0 / mPeriod,
-        ],
-        236
-      );
-    } else {
-      d.fill(0, 228, 240);
-    }
-    d.set(
-      [
-        settings.highShapeErosion,
-        settings.highDetailErosion,
-        settings.highCurlStrengthMetres,
-        settings.highPowderStrength,
-      ],
-      240
-    );
-    d.set(
-      [settings.highMultiScatterGain, settings.highSkyAmbientGain, settings.highGroundBounceGain, wPeriod],
-      244
-    );
-    if (activeHighMeta) {
-      d.set(
-        [
-          activeHighMeta.midTauMax,
-          activeHighMeta.highTauMax,
-          activeHighMeta.uvOffsetX,
-          activeHighMeta.uvOffsetY,
-        ],
-        248
-      );
-      d.set(
-        [
-          activeHighMeta.midSigmaM,
-          activeHighMeta.highSigmaM,
-          activeHighMeta.midGain,
-          activeHighMeta.highGain,
-        ],
-        252
-      );
-      d.set(
-        [
-          activeHighMeta.phaseG,
-          activeHighMeta.phaseG2,
-          activeHighMeta.phaseBlend,
-          activeHighMeta.shadowWeight,
-        ],
-        256
-      );
-      d.set(
-        [
-          activeHighMeta.msContrib,
-          activeHighMeta.msOcc,
-          activeHighMeta.msEcc,
-          activeHighMeta.albedoMid ?? 0.96,
-        ],
-        260
-      );
-    } else {
-      d.fill(0, 248, 264);
-    }
 
-    // WMO low-cloud physical regime + exact Float64-wrapped conformal Mercator mesoscale phase (264..283).
+    // WMO low-cloud physical regime + exact Float64-wrapped conformal Mercator mesoscale phase (220..239).
     // Branchless integer-harmonic wave tables keep ucSampleMacroWeather compact with zero register spill.
     const lowDriftE =
       this._driftMetresX * camera.east[0] +
@@ -2647,7 +2674,7 @@ export class UnifiedCloudRenderer {
           : lowRegimeId === 5
             ? [0.68, 0.24, 0.08, 0.09]
             : [0.4, 0.36, 0.24, 0.11];
-    d.set([lowRegimeId, lowMacroCoherence, lowSolidCore, lowTierStepM], 264);
+    d.set([lowRegimeId, lowMacroCoherence, lowSolidCore, lowTierStepM], 220);
     d.set(
       [
         posFract64((mercE + lowDriftE * obsSecLat) / lowMacroPeriodM),
@@ -2655,11 +2682,11 @@ export class UnifiedCloudRenderer {
         obsSecLat,
         1.0 / lowMacroPeriodM,
       ],
-      268
+      224
     );
-    d.set(lowWaveA, 272);
-    d.set(lowWaveB, 276);
-    d.set(lowWaveC, 280);
+    d.set(lowWaveA, 228);
+    d.set(lowWaveB, 232);
+    d.set(lowWaveC, 236);
     d.set(
       [
         settings.sunAngularScale,
@@ -2667,9 +2694,9 @@ export class UnifiedCloudRenderer {
         settings.sunCoronaIntensity,
         settings.sunBloomIntensity,
       ],
-      284
+      240
     );
-    d.set([settings.sunHazeBias, settings.sunWarmth, 0.0, 0.0], 288);
+    d.set([settings.sunHazeBias, settings.sunWarmth, 0.0, 0.0], 244);
     d.set(
       [
         settings.moonAngularScale,
@@ -2677,12 +2704,90 @@ export class UnifiedCloudRenderer {
         settings.moonDetailContrast,
         settings.moonCoronaScale,
       ],
-      292
+      248
     );
     d.set(
-      [settings.moonCoronaIntensity, settings.moonIceHaloIntensity, settings.moonTintWarmth, 0.0],
-      296
+      [settings.moonCoronaIntensity, 0.0, settings.moonTintWarmth, 0.0],
+      252
     );
+    const globalReady = settings.globalCloudEnabled && this._hasGlobalCloudMap;
+    const lonOffsetRad = (settings.globalCloudLongitudeOffsetDeg * Math.PI) / 180.0;
+    d.set(
+      [
+        globalReady ? 1.0 : 0.0,
+        settings.globalCloudBlend,
+        settings.globalClimateDrive ? 1.0 : 0.0,
+        lonOffsetRad,
+      ],
+      256
+    );
+    // Exact Float64-wrapped isometric polar-cap macro phase for low clouds (ECEF x/y metres).
+    d.set([posFract64(sx / lowMacroPeriodM), posFract64(sy / lowMacroPeriodM), 0.0, 0.0], 260);
+
+    // Pack independent mid-level (CM, slot 0) and high-level (CH, slot 1) curved-shell descriptors (264..423).
+    const hDriftE =
+      this._highDriftX * camera.east[0] +
+      this._highDriftY * camera.east[1] +
+      this._highDriftZ * camera.east[2];
+    const hDriftS = -(
+      this._highDriftX * camera.north[0] +
+      this._highDriftY * camera.north[1] +
+      this._highDriftZ * camera.north[2]
+    );
+    packCloudShellUniform(d, UNIFORM_SHELLS_OFFSET, {
+      enabled: midEnabled,
+      spec: midSpec,
+      meta: midMeta,
+      texSlot: 0,
+      altitudeMetres: settings.midCloudAltitudeMetres,
+      coverage: settings.midCloudCoverage,
+      density: settings.midCloudDensity,
+      periodMetres: settings.midCloudPeriodMetres,
+      shapeErosion: settings.highShapeErosion,
+      detailErosion: settings.highDetailErosion,
+      curlStrengthMetres: settings.highCurlStrengthMetres,
+      powderStrength: settings.highPowderStrength,
+      multiScatterGain: settings.highMultiScatterGain,
+      skyAmbientGain: settings.highSkyAmbientGain,
+      groundBounceGain: settings.highGroundBounceGain,
+      mercE,
+      mercS,
+      obsSecLat,
+      baseSurfX,
+      baseSurfY,
+      driftE: hDriftE,
+      driftS: hDriftS,
+      driftX: this._highDriftX,
+      driftY: this._highDriftY,
+      companionPeriodMetres: settings.highCirrusPeriodMetres,
+    });
+    packCloudShellUniform(d, UNIFORM_SHELLS_OFFSET + CLOUD_SHELL_UNIFORM_FLOATS, {
+      enabled: highEnabled,
+      spec: highSpec,
+      meta: highMeta,
+      texSlot: 1,
+      altitudeMetres: settings.highCirrusAltitudeMetres,
+      coverage: settings.highCirrusCoverage,
+      density: settings.highCirrusDensity,
+      periodMetres: settings.highCirrusPeriodMetres,
+      shapeErosion: settings.highShapeErosion,
+      detailErosion: settings.highDetailErosion,
+      curlStrengthMetres: settings.highCurlStrengthMetres,
+      powderStrength: settings.highPowderStrength,
+      multiScatterGain: settings.highMultiScatterGain,
+      skyAmbientGain: settings.highSkyAmbientGain,
+      groundBounceGain: settings.highGroundBounceGain,
+      mercE,
+      mercS,
+      obsSecLat,
+      baseSurfX,
+      baseSurfY,
+      driftE: hDriftE,
+      driftS: hDriftS,
+      driftX: this._highDriftX,
+      driftY: this._highDriftY,
+      companionPeriodMetres: settings.midCloudPeriodMetres,
+    });
 
     this.device.queue.writeBuffer(this._uniformBuffer, 0, d);
 
@@ -2727,9 +2832,7 @@ export class UnifiedCloudRenderer {
       }
     }
 
-    const activeMaterialGroup = activeHighId
-      ? this._materialGroupsHigh.get(activeHighId)!
-      : this._materialGroup;
+    const activeMaterialGroup = this._getMaterialBindGroup(midAtlasId, highAtlasId, false);
     const writeHist: 0 | 1 = this._histIndex === 0 ? 1 : 0;
     const writeTeacher: 0 | 1 = this._teacherIndex === 0 ? 1 : 0;
 
@@ -2858,9 +2961,10 @@ export class UnifiedCloudRenderer {
             }
           : {}),
       });
+      const activeCompositeMaterialGroup = this._getMaterialBindGroup(midAtlasId, highAtlasId, true);
       pass.setPipeline(activeCompositePipeline);
       pass.setBindGroup(0, this._sharedGroup);
-      pass.setBindGroup(1, activeMaterialGroup);
+      pass.setBindGroup(1, activeCompositeMaterialGroup);
       pass.setBindGroup(
         2,
         isTeacher ? targets.compositeTeacherGroups[writeTeacher] : targets.compositeRealtimeGroups[writeHist]
@@ -3065,10 +3169,12 @@ export class UnifiedCloudRenderer {
     this._compositeFullWarmupPromise = undefined;
     this._teacherPipeline = undefined;
     this._teacherCompilePromise = undefined;
-    this._materialGroupsHigh.clear();
+    this._clearMaterialPairGroups();
+    this._highPackViews.clear();
     this._highPackTextures.clear();
     this._highPackMeta.clear();
     this._baseMaterialEntries = [];
+    this._compositeBaseMaterialEntries = [];
     this._timingListeners.length = 0;
     this._releaseSizeTargets();
     for (const slot of this._tsRing) {

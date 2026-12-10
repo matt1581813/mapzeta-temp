@@ -35,6 +35,7 @@ ASSET_MAP: dict[str, Path] = {
     "ue59_veil_2048.png": LAB_ASSETS_DIR / "ue59_veil_2048.png",
     "ue59_cirrus_2048.png": LAB_ASSETS_DIR / "ue59_cirrus_2048.png",
     "ue59_high360_manifest.json": LAB_ASSETS_DIR / "ue59_high360_manifest.json",
+    "global_clouds_4k.jpg": CLOUD_ASSETS_DIR / "global_clouds_4k.jpg",
 }
 
 NO_STORE_HEADERS = {

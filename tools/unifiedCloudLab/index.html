@@ -18,7 +18,7 @@
       <header class="hud-header">
         <div>
           <h1>统一云场实验台 · M2</h1>
-          <p class="subtitle">three-geospatial × Nubis × 英雄VDB + 高空薄云</p>
+          <p class="subtitle">WMO 三族：低云 CL · 中云 CM · 高云 CH</p>
         </div>
         <button id="btn-reset" type="button" class="mini-btn">全部重置</button>
       </header>
@@ -44,18 +44,20 @@
           <div class="stat-cell wide"><span>GPU 资源</span><strong id="stat-res">—</strong></div>
           <div class="stat-cell wide"><span>GPU 适配器</span><strong id="stat-gpu">—</strong></div>
         </div>
-        <p class="footnote">* 大气 (standard)、composite (降噪+高空云) 与 Teacher MC 单独统计，不计入低云 1/3/5 ms 预算。</p>
+        <p class="footnote">* 大气 (standard)、composite (降噪+中/高曲壳云) 与 Teacher MC 单独统计，不计入低云 1/3/5 ms 预算。</p>
       </section>
 
       <section class="hud-section">
-        <div class="chip-grid cols-2">
-          <button id="btn-low-toggle" type="button" class="chip active">低空积云: 显示</button>
-          <button id="btn-high-toggle" type="button" class="chip active">高空薄云: 显示</button>
+        <div class="chip-grid cols-3">
+          <button id="btn-low-toggle" type="button" class="chip active">低云 CL: 开</button>
+          <button id="btn-mid-toggle" type="button" class="chip active">中云 CM: 开</button>
+          <button id="btn-high-toggle" type="button" class="chip active">高云 CH: 开</button>
         </div>
-        <nav class="tab-bar" role="tablist" aria-label="参数分页">
-          <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="low">低空积云</button>
-          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="high">高空薄云</button>
-          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="global">全局 / 视角</button>
+        <nav class="tab-bar cols-4" role="tablist" aria-label="参数分页">
+          <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="low">低云 CL</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="mid">中云 CM</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="high">高云 CH</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="global">全局</button>
         </nav>
       </section>
 
@@ -94,39 +96,50 @@
         </section>
       </div>
 
+      <div id="tab-mid" class="tab-pane" role="tabpanel">
+        <section class="hud-section">
+          <h2>中云系 (CM) · 高积云 / 混合相层云 (4.6–5.4 km)</h2>
+          <div id="mid-type-grid" class="chip-grid cols-2"></div>
+          <p id="mid-type-desc" class="footnote"></p>
+        </section>
+
+        <section id="sec-mid-sliders" class="hud-section">
+          <div class="section-head">
+            <h2 id="mid-sliders-title">中云 · 锋面综合中云</h2>
+            <div class="head-actions">
+              <span id="mid-sliders-tag" class="section-tag">已启用</span>
+              <button id="btn-mid-reset" type="button" class="mini-btn" title="重置当前中云为默认物理高度与覆盖，不动低云和高云">默认物理</button>
+            </div>
+          </div>
+          <div class="sub-label">曲壳覆盖 · 高度 · 独立周期（仅中云 CM）</div>
+          <div id="mid-shell-sliders" class="slider-list"></div>
+          <div class="sub-label mt-8">形态雕刻（中/高曲壳共用）</div>
+          <div id="mid-morph-sliders" class="slider-list"></div>
+          <div class="sub-label mt-8">光照 &amp; 急流风（中/高曲壳共用）</div>
+          <div id="mid-light-sliders" class="slider-list"></div>
+        </section>
+      </div>
+
       <div id="tab-high" class="tab-pane" role="tabpanel">
         <section class="hud-section">
-          <h2>高空云系 · WMO 气象分类</h2>
-          <button type="button" class="chip full-width active" data-highpack="synoptic">
-            锋面急流综合云系（推荐）
-          </button>
-          <div class="sub-label mt-8">中高云 · 高积云属 (4.6–5.2 km)</div>
-          <div class="chip-grid cols-3">
-            <button type="button" class="chip" data-highpack="altocumulusRadiatus">辐辏高积云</button>
-            <button type="button" class="chip" data-highpack="altocumulusFrontal">锋面高积云</button>
-            <button type="button" class="chip" data-highpack="altocumulusUndulatus">波状高积云</button>
-          </div>
-          <div class="sub-label mt-8">高云 · 卷云 / 卷层云属 (8.2–10.2 km)</div>
-          <div class="chip-grid cols-2">
-            <button type="button" class="chip" data-highpack="cirrostratusFibratus">毛卷层云</button>
-            <button type="button" class="chip" data-highpack="cirrusVertebratus">羽状毛卷云</button>
-          </div>
-          <p class="footnote">综合云系以 200–550 km 锋面气旋序列组织急流辐辏带、3D 冰晶尾幡、局地重力波包与高低云日光投影。</p>
+          <h2>高云系 (CH) · 卷云 / 卷层云冰晶层 (8.2–10.2 km)</h2>
+          <div id="high-type-grid" class="chip-grid cols-2"></div>
+          <p id="high-type-desc" class="footnote"></p>
         </section>
 
         <section id="sec-high-sliders" class="hud-section">
           <div class="section-head">
-            <h2 id="high-sliders-title">高空云 · 锋面急流综合云系</h2>
+            <h2 id="high-sliders-title">高云 · 急流钩卷云</h2>
             <div class="head-actions">
               <span id="high-sliders-tag" class="section-tag">已启用</span>
-              <button id="btn-ue59-raw" type="button" class="mini-btn" title="重置当前高空云为标准物理默认值，不动低空积云">默认物理</button>
+              <button id="btn-high-reset" type="button" class="mini-btn" title="重置当前高云为默认物理高度与覆盖，不动低云和中云">默认物理</button>
             </div>
           </div>
-          <div class="sub-label">球壳覆盖 · 高度 · 独立周期</div>
+          <div class="sub-label">曲壳覆盖 · 高度 · 独立周期（仅高云 CH）</div>
           <div id="high-shell-sliders" class="slider-list"></div>
-          <div class="sub-label mt-8">形态雕刻（仅高云）</div>
+          <div class="sub-label mt-8">形态雕刻（中/高曲壳共用）</div>
           <div id="high-morph-sliders" class="slider-list"></div>
-          <div class="sub-label mt-8">光照 &amp; 独立急流风（仅高云）</div>
+          <div class="sub-label mt-8">光照 &amp; 急流风（中/高曲壳共用）</div>
           <div id="high-light-sliders" class="slider-list"></div>
         </section>
       </div>
@@ -170,9 +183,8 @@
             <button id="btn-moon-reset" type="button" class="mini-btn" title="恢复清辉满月默认物理参数">默认物理</button>
           </div>
           <div class="sub-label">物理天文气象（严格 1.0× 天文月盘）</div>
-          <div id="moon-presets-physical" class="chip-grid cols-3">
+          <div id="moon-presets-physical" class="chip-grid cols-2">
             <button type="button" class="chip active" data-moonpreset="clearFullMoon">清辉满月</button>
-            <button type="button" class="chip" data-moonpreset="cirrusHaloMoon">卷云月晕</button>
             <button type="button" class="chip" data-moonpreset="harvestHorizon">丰收低月</button>
           </div>
           <div class="sub-label mt-8">摄影 / 电影风格（大月盘、月食与月相）</div>
@@ -193,6 +205,15 @@
             <button type="button" class="chip" data-quality="high">高档 ≤5 ms (2×2)</button>
             <button type="button" class="chip" data-quality="reference">真值 1×1 (无历史)</button>
           </div>
+        </section>
+
+        <section class="hud-section">
+          <h2>全球云系 · 4K 卫星驱动 (Phase B)</h2>
+          <div class="chip-grid cols-2">
+            <button type="button" id="btn-global-toggle" class="chip active">全球云图: 开启</button>
+            <button type="button" id="btn-climate-toggle" class="chip">气候带驱动: 关闭</button>
+          </div>
+          <div id="global-cloud-sliders" class="slider-list mt-6"></div>
         </section>
 
         <section class="hud-section">

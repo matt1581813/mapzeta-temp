@@ -9,7 +9,10 @@ import {
 } from '@cesium/core';
 import {
   defaultUnifiedCloudSettings,
+  highCloudSpecies,
+  midCloudSpecies,
   normalizeUnifiedCloudSettings,
+  type CloudShellAtlasId,
   type UnifiedCloudSettings,
   type UnifiedCloudTimingSnapshot,
 } from '../../src/shared/volume/UnifiedClouds.js';
@@ -164,6 +167,33 @@ export const CAMERA_PRESETS: Record<string, CameraSpec & { label: string }> = {
     altitude: 25,
     headingDeg: 0,
     pitchDeg: 18,
+    fovDeg: 50,
+  },
+  stratosphere55k: {
+    label: '平流层俯瞰 (55 km)',
+    longitude: -28.0,
+    latitude: 42.0,
+    altitude: 55000,
+    headingDeg: 120,
+    pitchDeg: -22,
+    fovDeg: 58,
+  },
+  leo360k: {
+    label: '低轨弧面 (360 km)',
+    longitude: -32.0,
+    latitude: 34.0,
+    altitude: 360000,
+    headingDeg: 112,
+    pitchDeg: -28,
+    fovDeg: 62,
+  },
+  fullGlobe: {
+    label: '太空整球 (12,500 km)',
+    longitude: -18.0,
+    latitude: 18.0,
+    altitude: 12500000,
+    headingDeg: 0,
+    pitchDeg: -89,
     fovDeg: 50,
   },
 };
@@ -657,6 +687,48 @@ let initSession = 0;
 let assetBaseUrl = '';
 let cachedHighManifest: Partial<Record<string, HighCloudManifestPack>> | undefined;
 const highPackInflight = new Map<UnifiedCloudHighPackId, Promise<void>>();
+let globalCloudInflight: Promise<void> | undefined;
+
+function needsGlobalCloudMapNow(): boolean {
+  return settings.enabled && settings.globalCloudEnabled && (cameraSpec.altitude >= 14000 || settings.globalClimateDrive);
+}
+
+function ensureGlobalCloudMapLoaded(session: number): Promise<void> {
+  if (session !== initSession || !renderer || renderer.hasGlobalCloudMap()) {
+    return Promise.resolve();
+  }
+  if (globalCloudInflight) {
+    return globalCloudInflight;
+  }
+  const task = fetchOptionalImage(assetBaseUrl + 'global_clouds_4k.jpg', false)
+    .then((bmp) => {
+      if (!bmp) {
+        return;
+      }
+      try {
+        if (session !== initSession || !running || !renderer || renderer.hasGlobalCloudMap()) {
+          return;
+        }
+        renderer.registerGlobalCloudMap(bmp);
+      } finally {
+        bmp.close();
+      }
+    })
+    .catch((err: unknown) => {
+      if (session === initSession && running) {
+        const text = err instanceof Error ? err.message : String(err);
+        errors.push(text);
+        self.postMessage({ type: 'gpuError', message: text });
+      }
+    })
+    .finally(() => {
+      if (globalCloudInflight === task) {
+        globalCloudInflight = undefined;
+      }
+    });
+  globalCloudInflight = task;
+  return task;
+}
 let pendingRuntimeSync: Promise<void> = Promise.resolve();
 
 function buildHighPackAsset(
@@ -759,12 +831,35 @@ function ensureHighCloudPackLoaded(id: UnifiedCloudHighPackId, session: number):
   return task;
 }
 
-async function prefetchRemainingHighPacks(session: number, initialPack: UnifiedCloudHighPackId | undefined): Promise<void> {
+function collectRequiredShellAtlases(s: UnifiedCloudSettings): CloudShellAtlasId[] {
+  if (!s.enabled) {
+    return [];
+  }
+  const ids: CloudShellAtlasId[] = [];
+  if (s.midCloudEnabled) {
+    ids.push(midCloudSpecies[s.midCloudType].atlasId);
+  }
+  if (s.highCloudEnabled) {
+    const highId = highCloudSpecies[s.highCloudType].atlasId;
+    if (!ids.includes(highId)) {
+      ids.push(highId);
+    }
+  }
+  return ids;
+}
+
+async function prefetchRemainingHighPacks(
+  session: number,
+  initialPacks: readonly CloudShellAtlasId[]
+): Promise<void> {
+  if (session === initSession && running && renderer && settings.globalCloudEnabled && !renderer.hasGlobalCloudMap()) {
+    await ensureGlobalCloudMapLoaded(session);
+  }
   for (const [id] of HIGH_PACK_SPECS) {
     if (session !== initSession || !running || !renderer) {
       return;
     }
-    if (id === initialPack || renderer.hasHighCloudPack(id)) {
+    if (initialPacks.includes(id) || renderer.hasHighCloudPack(id)) {
       continue;
     }
     await ensureHighCloudPackLoaded(id, session);
@@ -777,8 +872,13 @@ function syncRuntimeForCurrentState(session: number): Promise<void> {
     return Promise.resolve();
   }
   const tasks: Promise<void>[] = [activeRenderer.ensureVariantsReady(settings, cameraSpec.altitude)];
-  if (settings.enabled && settings.highCloudEnabled && !activeRenderer.hasHighCloudPack(settings.highCloudPack)) {
-    tasks.push(ensureHighCloudPackLoaded(settings.highCloudPack, session));
+  for (const atlasId of collectRequiredShellAtlases(settings)) {
+    if (!activeRenderer.hasHighCloudPack(atlasId)) {
+      tasks.push(ensureHighCloudPackLoaded(atlasId, session));
+    }
+  }
+  if (needsGlobalCloudMapNow() && !activeRenderer.hasGlobalCloudMap()) {
+    tasks.push(ensureGlobalCloudMapLoaded(session));
   }
   const combined = Promise.all(tasks).then(() => undefined);
   pendingRuntimeSync = pendingRuntimeSync.then(() => combined, () => combined);
@@ -797,6 +897,7 @@ async function init(msg: {
   const t0 = performance.now();
   const session = ++initSession;
   highPackInflight.clear();
+  globalCloudInflight = undefined;
   pendingRuntimeSync = Promise.resolve();
 
   // Apply initial settings/camera BEFORE adapter creation & asset fetches so only the first-frame high-cloud pack blocks startup.
@@ -855,9 +956,10 @@ async function init(msg: {
     return (await resp.json()) as T;
   };
 
-  const initialHighPack: UnifiedCloudHighPackId | undefined =
-    settings.enabled && settings.highCloudEnabled ? settings.highCloudPack : undefined;
-  const initialHighSpec = initialHighPack ? HIGH_PACK_SPECS.find((entry) => entry[0] === initialHighPack) : undefined;
+  const initialAtlasIds = collectRequiredShellAtlases(settings);
+  const initialShellSpecs = initialAtlasIds
+    .map((id) => HIGH_PACK_SPECS.find((entry) => entry[0] === id))
+    .filter((entry): entry is (typeof HIGH_PACK_SPECS)[number] => entry !== undefined);
   const openedBitmaps: ImageBitmap[] = [];
   const trackBmp = <T extends ImageBitmap | undefined>(bmp: T): T => {
     if (bmp) {
@@ -867,6 +969,7 @@ async function init(msg: {
   };
 
   // Launch core asset fetches & ImageBitmap decoding immediately so they overlap with requestAdapter/requestDevice and pipeline compilation.
+  // Default mid (synopticMid) and high (cirrusJet) share the `synoptic` atlas, so startup still fetches only one 2048^2 shell PNG.
   const assetsPromise = Promise.all([
     loadImage(base + 'local_weather.png', true).then(trackBmp),
     loadImage(base + 'turbulence.png', true).then(trackBmp),
@@ -878,13 +981,18 @@ async function init(msg: {
     loadOptionalJson<{ readonly packs: Partial<Record<string, HighCloudManifestPack>> }>(
       base + 'ue59_high360_manifest.json'
     ),
-    initialHighSpec ? fetchOptionalImage(base + initialHighSpec[2], false).then(trackBmp) : Promise.resolve(undefined),
-  ]).then(([weather, turbulence, shape, detail, curl, stbn, vdbRaw, highManifest, initialHighBmp]) => {
+    Promise.all(initialShellSpecs.map((spec) => fetchOptionalImage(base + spec[2], false).then(trackBmp))),
+    needsGlobalCloudMapNow() ? fetchOptionalImage(base + 'global_clouds_4k.jpg', false).then(trackBmp) : Promise.resolve(undefined),
+  ]).then(([weather, turbulence, shape, detail, curl, stbn, vdbRaw, highManifest, initialShellBmps, globalCloudMap]) => {
     cachedHighManifest = highManifest?.packs;
     const highCloudPacks: Partial<Record<UnifiedCloudHighPackId, UnifiedCloudHighPackAsset>> = {};
-    if (initialHighSpec && initialHighBmp) {
-      const [id, manifestKey] = initialHighSpec;
-      const asset = buildHighPackAsset(id, manifestKey, initialHighBmp, cachedHighManifest);
+    for (let i = 0; i < initialShellSpecs.length; i++) {
+      const bmp = initialShellBmps[i];
+      if (!bmp) {
+        continue;
+      }
+      const [id, manifestKey] = initialShellSpecs[i]!;
+      const asset = buildHighPackAsset(id, manifestKey, bmp, cachedHighManifest);
       if (asset) {
         highCloudPacks[id] = asset;
       }
@@ -900,6 +1008,7 @@ async function init(msg: {
         ? { vdbAtlas: { data: vdbRaw, width: 256, height: 256, depth: 96, format: 'rg8unorm' as const } }
         : {}),
       ...(Object.keys(highCloudPacks).length > 0 ? { highCloudPacks } : {}),
+      ...(globalCloudMap ? { globalCloudMap } : {}),
     };
   });
 
@@ -974,8 +1083,8 @@ async function init(msg: {
     liveResources: renderer.liveResourceCount(),
   });
   rafHandle = self.requestAnimationFrame(tick);
-  // Lazily stream and register the remaining 2048^2 high-altitude cloud atlases one by one after first-frame readiness.
-  void prefetchRemainingHighPacks(session, initialHighPack);
+  // Lazily stream and register the remaining 2048^2 curved-shell cloud atlases one by one after first-frame readiness.
+  void prefetchRemainingHighPacks(session, initialAtlasIds);
 }
 
 self.addEventListener('message', (event: MessageEvent) => {
@@ -1017,12 +1126,12 @@ self.addEventListener('message', (event: MessageEvent) => {
       cameraSpec = {
         longitude: Number.isFinite(msg.camera.longitude) ? msg.camera.longitude : cameraSpec.longitude,
         latitude: Math.max(
-          -85,
-          Math.min(85, Number.isFinite(msg.camera.latitude) ? msg.camera.latitude : cameraSpec.latitude)
+          -89.9,
+          Math.min(89.9, Number.isFinite(msg.camera.latitude) ? msg.camera.latitude : cameraSpec.latitude)
         ),
         altitude: Math.max(
-          50,
-          Math.min(400000, Number.isFinite(msg.camera.altitude) ? msg.camera.altitude : cameraSpec.altitude)
+          25,
+          Math.min(25000000, Number.isFinite(msg.camera.altitude) ? msg.camera.altitude : cameraSpec.altitude)
         ),
         headingDeg:
           (((Number.isFinite(msg.camera.headingDeg) ? msg.camera.headingDeg : cameraSpec.headingDeg) % 360) +
@@ -1138,6 +1247,7 @@ self.addEventListener('message', (event: MessageEvent) => {
     case 'destroy':
       initSession += 1;
       highPackInflight.clear();
+      globalCloudInflight = undefined;
       cachedHighManifest = undefined;
       running = false;
       if (rafHandle) {

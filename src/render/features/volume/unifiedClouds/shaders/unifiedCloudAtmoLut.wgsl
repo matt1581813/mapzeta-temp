@@ -14,7 +14,9 @@
 @group(1) @binding(9) var ucSkyIrradianceTex: texture_2d<f32>;
 @group(1) @binding(10) var ucSkyViewTex: texture_2d<f32>;
 @group(1) @binding(11) var ucAerialTex: texture_3d<f32>;
-@group(1) @binding(12) var ucHighCloudTex: texture_2d<f32>;
+@group(1) @binding(12) var ucMidCloudTex: texture_2d<f32>;
+@group(1) @binding(13) var ucGlobalCloudTex: texture_2d<f32>;
+@group(1) @binding(14) var ucHighCloudTex: texture_2d<f32>;
 
 fn ucStbn(pixel: vec2i, sliceIdx: i32) -> f32 {
   let coord = vec3i(pixel.x & 127, pixel.y & 127, sliceIdx & 63);

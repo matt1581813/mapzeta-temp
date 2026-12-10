@@ -46,14 +46,13 @@ fn ucMultiScatterDirect(tau: f32, cosTheta: f32, msGain: f32, heightFrac: f32, m
 // Ultra-light 1-tap macro overcast occlusion (1 weather fetch, ZERO triplanar loop / turbulence / 3D textures!).
 // Keeps hot raymarch register count lean while physically blocking direct low-sun rays under closed overcast decks.
 fn ucFarDeckCoverage(qFar: vec3f, dhFar: f32, distFar: f32) -> f32 {
-  let targetCov = select(uc.cloudShape.x, uc.cloudExtra.z, uc.cloudExtra.z >= 0.0);
+  let n = ucUnitUpAt(qFar);
+  let targetCov = ucLowTargetCoverage(n);
   let surfD = ucSurfaceDelta(qFar, dhFar);
-  let effCov = clamp(targetCov * ucLowHorizonFade(surfD), 0.0, 1.0);
+  let effCov = clamp(targetCov * ucLowHorizonFade(surfD, targetCov), 0.0, 1.0);
   if (effCov <= 0.04) {
     return 0.0;
   }
-  let _unusedFar = distFar * 0.0;
-  let n = ucUnitUpAt(qFar);
   let an = abs(n);
   var faceAxis = 2u;
   var delta2 = surfD.xy;
@@ -66,7 +65,7 @@ fn ucFarDeckCoverage(qFar: vec3f, dhFar: f32, distFar: f32) -> f32 {
   }
   let deck = ucSampleFaceDeckAt(delta2, faceAxis);
   let regime = i32(uc.lowRegime.x + 0.5);
-  let macroPot = ucLowMacroPotential(surfD).x;
+  let macroPot = ucLowMacroPotential(surfD, n, distFar * uc.mapScale.w).x;
   if (regime >= 3) {
     if (effCov >= 0.96) {
       return mix(0.62, 1.0, deck);

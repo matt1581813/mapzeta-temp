@@ -1,12 +1,20 @@
 import {
   defaultUnifiedCloudSettings,
+  highCloudSpecies,
+  highCloudSpeciesList,
+  isHighCloudType,
+  isMidCloudType,
+  midCloudSpecies,
+  midCloudSpeciesList,
   normalizeUnifiedCloudSettings,
   unifiedCloudMoonPresets,
   unifiedCloudQualitySpecs,
   unifiedCloudSunPresets,
   type UnifiedCloudHighPack,
+  type UnifiedCloudHighType,
   type UnifiedCloudLightingMode,
   type UnifiedCloudLowRegime,
+  type UnifiedCloudMidType,
   type UnifiedCloudMoonPreset,
   type UnifiedCloudQuality,
   type UnifiedCloudSettings,
@@ -180,6 +188,36 @@ const CAMERA_PRESETS: Record<string, CameraSpec & { label: string; short: string
     altitude: 25,
     headingDeg: 0,
     pitchDeg: 18,
+    fovDeg: 50,
+  },
+  stratosphere55k: {
+    label: '平流层 55 km',
+    short: 'strat55k',
+    longitude: -28.0,
+    latitude: 42.0,
+    altitude: 55000,
+    headingDeg: 120,
+    pitchDeg: -22,
+    fovDeg: 58,
+  },
+  leo360k: {
+    label: '低轨 360 km',
+    short: 'leo360k',
+    longitude: -32.0,
+    latitude: 34.0,
+    altitude: 360000,
+    headingDeg: 112,
+    pitchDeg: -28,
+    fovDeg: 62,
+  },
+  fullGlobe: {
+    label: '太空整球',
+    short: 'globe',
+    longitude: -18.0,
+    latitude: 18.0,
+    altitude: 12500000,
+    headingDeg: 0,
+    pitchDeg: -89,
     fovDeg: 50,
   },
 };
@@ -362,13 +400,6 @@ function parseInitialParams(): {
   if (lowParam === '1' || lowParam === 'true') {
     patch.lowCloudEnabled = true;
   }
-  const highParam = sp.get('high');
-  if (highParam === '0' || highParam === 'false') {
-    patch.highCloudEnabled = false;
-  }
-  if (highParam === '1' || highParam === 'true') {
-    patch.highCloudEnabled = true;
-  }
   const hp = sp.get('highpack');
   const hpAlias: Readonly<Record<string, UnifiedCloudHighPack>> = {
     synoptic: 'synoptic',
@@ -386,6 +417,40 @@ function parseInitialParams(): {
   };
   if (hp && hpAlias[hp]) {
     patch.highCloudPack = hpAlias[hp];
+  }
+  const mt = sp.get('midtype');
+  if (mt && isMidCloudType(mt)) {
+    const spec = midCloudSpecies[mt];
+    patch.midCloudType = spec.id;
+    patch.midCloudAltitudeMetres = spec.defaultAltitudeMetres;
+    patch.midCloudCoverage = spec.defaultCoverage;
+    patch.midCloudDensity = spec.defaultDensity;
+    patch.midCloudPeriodMetres = spec.defaultPeriodMetres;
+    patch.midCloudEnabled = true;
+  }
+  const ht = sp.get('hightype');
+  if (ht && isHighCloudType(ht)) {
+    const spec = highCloudSpecies[ht];
+    patch.highCloudType = spec.id;
+    patch.highCirrusAltitudeMetres = spec.defaultAltitudeMetres;
+    patch.highCirrusCoverage = spec.defaultCoverage;
+    patch.highCirrusDensity = spec.defaultDensity;
+    patch.highCirrusPeriodMetres = spec.defaultPeriodMetres;
+    patch.highCloudEnabled = true;
+  }
+  const midParam = sp.get('mid');
+  if (midParam === '0' || midParam === 'false') {
+    patch.midCloudEnabled = false;
+  }
+  if (midParam === '1' || midParam === 'true') {
+    patch.midCloudEnabled = true;
+  }
+  const highParam = sp.get('high');
+  if (highParam === '0' || highParam === 'false') {
+    patch.highCloudEnabled = false;
+  }
+  if (highParam === '1' || highParam === 'true') {
+    patch.highCloudEnabled = true;
   }
 
   const presetRaw = sp.get('preset') ?? 'lowUp';
@@ -451,14 +516,17 @@ function updateViewportBadge(): void {
     latestTiming && latestTiming.timestampsSupported && currentSettings.lightingMode !== 'teacher'
       ? ` · cloud ${latestTiming.cloudTotalMs.toFixed(2)}ms`
       : '';
-  const layerTag =
-    currentSettings.lowCloudEnabled && currentSettings.highCloudEnabled
-      ? `low(${currentSettings.lowCloudRegime})+high(${currentSettings.highCloudPack})`
-      : currentSettings.highCloudEnabled
-        ? `high-only(${currentSettings.highCloudPack})`
-        : currentSettings.lowCloudEnabled
-          ? `low-only(${currentSettings.lowCloudRegime})`
-          : 'clouds off';
+  const activeLayers: string[] = [];
+  if (currentSettings.lowCloudEnabled) {
+    activeLayers.push(`CL(${currentSettings.lowCloudRegime})`);
+  }
+  if (currentSettings.midCloudEnabled) {
+    activeLayers.push(`CM(${currentSettings.midCloudType})`);
+  }
+  if (currentSettings.highCloudEnabled) {
+    activeLayers.push(`CH(${currentSettings.highCloudType})`);
+  }
+  const layerTag = activeLayers.length > 0 ? activeLayers.join('+') : 'clouds off';
   const compMs =
     latestTiming && latestTiming.timestampsSupported
       ? ` · comp ${latestTiming.compositeMs.toFixed(2)}ms`
@@ -713,10 +781,45 @@ const LOW_LIGHT_SLIDERS: readonly SliderDef[] = [
   },
 ];
 
+const MID_SHELL_SLIDERS: readonly SliderDef[] = [
+  {
+    key: 'midCloudCoverage',
+    label: '中云覆盖 Coverage',
+    min: 0,
+    max: 1,
+    step: 0.01,
+    fmt: (v) => v.toFixed(2),
+  },
+  {
+    key: 'midCloudDensity',
+    label: '中云厚度 Tau',
+    min: 0,
+    max: 2.6,
+    step: 0.02,
+    fmt: (v) => `${v.toFixed(2)}×`,
+  },
+  {
+    key: 'midCloudAltitudeMetres',
+    label: '中云高度 Alt',
+    min: 2500,
+    max: 8500,
+    step: 100,
+    fmt: (v) => `${(v / 1000).toFixed(1)} km`,
+  },
+  {
+    key: 'midCloudPeriodMetres',
+    label: '中云周期 Scale',
+    min: 10000,
+    max: 120000,
+    step: 1000,
+    fmt: (v) => `${Math.round(v / 1000)} km`,
+  },
+];
+
 const HIGH_SHELL_SLIDERS: readonly SliderDef[] = [
   {
     key: 'highCirrusCoverage',
-    label: '卷云覆盖 Coverage',
+    label: '高云覆盖 Coverage',
     min: 0,
     max: 1,
     step: 0.01,
@@ -724,7 +827,7 @@ const HIGH_SHELL_SLIDERS: readonly SliderDef[] = [
   },
   {
     key: 'highCirrusDensity',
-    label: '卷云厚度 Tau',
+    label: '高云厚度 Tau',
     min: 0,
     max: 2.6,
     step: 0.02,
@@ -732,48 +835,16 @@ const HIGH_SHELL_SLIDERS: readonly SliderDef[] = [
   },
   {
     key: 'highCirrusAltitudeMetres',
-    label: '卷云高度 Alt',
-    min: 5000,
+    label: '高云高度 Alt',
+    min: 5500,
     max: 15000,
     step: 100,
     fmt: (v) => `${(v / 1000).toFixed(1)} km`,
   },
   {
     key: 'highCirrusPeriodMetres',
-    label: '卷云周期 Scale',
+    label: '高云周期 Scale',
     min: 16000,
-    max: 120000,
-    step: 1000,
-    fmt: (v) => `${Math.round(v / 1000)} km`,
-  },
-  {
-    key: 'highWaveCoverage',
-    label: '波状云覆盖 Coverage',
-    min: 0,
-    max: 1,
-    step: 0.01,
-    fmt: (v) => v.toFixed(2),
-  },
-  {
-    key: 'highWaveDensity',
-    label: '波状云厚度 Tau',
-    min: 0,
-    max: 2.6,
-    step: 0.02,
-    fmt: (v) => `${v.toFixed(2)}×`,
-  },
-  {
-    key: 'highWaveAltitudeMetres',
-    label: '波状云高度 Alt',
-    min: 3400,
-    max: 12000,
-    step: 100,
-    fmt: (v) => `${(v / 1000).toFixed(1)} km`,
-  },
-  {
-    key: 'highWavePeriodMetres',
-    label: '波状云周期 Scale',
-    min: 10000,
     max: 120000,
     step: 1000,
     fmt: (v) => `${Math.round(v / 1000)} km`,
@@ -847,6 +918,25 @@ const HIGH_LIGHT_SLIDERS: readonly SliderDef[] = [
     max: 80,
     step: 1,
     fmt: (v) => `${v.toFixed(0)} m/s`,
+  },
+];
+
+const GLOBAL_CLOUD_SLIDERS: readonly SliderDef[] = [
+  {
+    key: 'globalCloudBlend',
+    label: '全球宏观融合 Blend',
+    min: 0.0,
+    max: 1.0,
+    step: 0.02,
+    fmt: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    key: 'globalCloudLongitudeOffsetDeg',
+    label: '经度相位偏移 Lon',
+    min: -180.0,
+    max: 180.0,
+    step: 1.0,
+    fmt: (v) => `${v > 0 ? '+' : ''}${Math.round(v)}°`,
   },
 ];
 
@@ -957,14 +1047,6 @@ const MOON_OPTICS_SLIDERS: readonly SliderDef[] = [
     fmt: (v) => `${v.toFixed(2)}×`,
   },
   {
-    key: 'moonIceHaloIntensity',
-    label: '22° 冰晶月晕 Halo',
-    min: 0.0,
-    max: 1.5,
-    step: 0.02,
-    fmt: (v) => `${v.toFixed(2)}×`,
-  },
-  {
     key: 'moonTintWarmth',
     label: '冷银↔丰收↔血月 Tint',
     min: -1.0,
@@ -974,16 +1056,15 @@ const MOON_OPTICS_SLIDERS: readonly SliderDef[] = [
   },
 ];
 
-const sliderInputs = new Map<
-  string,
-  {
-    row: HTMLLabelElement;
-    nameEl: HTMLSpanElement;
-    input: HTMLInputElement;
-    valEl: HTMLSpanElement;
-    def: SliderDef;
-  }
->();
+interface SliderBinding {
+  readonly row: HTMLLabelElement;
+  readonly nameEl: HTMLSpanElement;
+  readonly input: HTMLInputElement;
+  readonly valEl: HTMLSpanElement;
+  readonly def: SliderDef;
+}
+
+const sliderInputs = new Map<string, SliderBinding[]>();
 const evSlider = document.getElementById('slider-ev') as HTMLInputElement;
 const evValueEl = document.getElementById('val-ev') as HTMLSpanElement;
 
@@ -1067,108 +1148,67 @@ function buildControls(): void {
   lowToggleBtn.addEventListener('click', () => {
     void applySettings({ lowCloudEnabled: !currentSettings.lowCloudEnabled });
   });
+  const midToggleBtn = document.getElementById('btn-mid-toggle') as HTMLButtonElement;
+  midToggleBtn.addEventListener('click', () => {
+    void applySettings({ midCloudEnabled: !currentSettings.midCloudEnabled });
+  });
   const highToggleBtn = document.getElementById('btn-high-toggle') as HTMLButtonElement;
   highToggleBtn.addEventListener('click', () => {
     void applySettings({ highCloudEnabled: !currentSettings.highCloudEnabled });
   });
-  const HIGH_PACK_PRESETS: Record<UnifiedCloudHighPack, Partial<UnifiedCloudSettings>> = {
-    synoptic: {
-      highCloudEnabled: true,
-      highCloudPack: 'synoptic',
-      highWaveAltitudeMetres: 5400,
-      highWaveCoverage: 0.62,
-      highWaveDensity: 1.0,
-      highWavePeriodMetres: 45000,
-      highCirrusAltitudeMetres: 9400,
-      highCirrusCoverage: 0.66,
-      highCirrusDensity: 1.0,
-      highCirrusPeriodMetres: 50000,
-      highShapeErosion: 0.0,
-      highDetailErosion: 0.68,
-      highCurlStrengthMetres: 165,
-      highPowderStrength: 0.62,
-    },
-    altocumulusRadiatus: {
-      highCloudEnabled: true,
-      highCloudPack: 'altocumulusRadiatus',
-      highWaveAltitudeMetres: 5200,
-      highWaveCoverage: 0.96,
-      highWaveDensity: 1.0,
-      highWavePeriodMetres: 39000,
-      highCirrusAltitudeMetres: 9200,
-      highCirrusCoverage: 0.96,
-      highCirrusDensity: 1.0,
-      highCirrusPeriodMetres: 50000,
-      highShapeErosion: 0.0,
-      highDetailErosion: 0.64,
-      highCurlStrengthMetres: 0,
-      highPowderStrength: 0.62,
-    },
-    altocumulusFrontal: {
-      highCloudEnabled: true,
-      highCloudPack: 'altocumulusFrontal',
-      highWaveAltitudeMetres: 4600,
-      highWaveCoverage: 0.62,
-      highWaveDensity: 1.0,
-      highWavePeriodMetres: 60000,
-      highShapeErosion: 0.0,
-      highDetailErosion: 0.68,
-      highCurlStrengthMetres: 95,
-      highPowderStrength: 0.62,
-    },
-    altocumulusUndulatus: {
-      highCloudEnabled: true,
-      highCloudPack: 'altocumulusUndulatus',
-      highWaveAltitudeMetres: 4800,
-      highWaveCoverage: 0.96,
-      highWaveDensity: 1.0,
-      highWavePeriodMetres: 26000,
-      highShapeErosion: 0.0,
-      highDetailErosion: 0.48,
-      highCurlStrengthMetres: 0,
-      highPowderStrength: 0.64,
-    },
-    cirrostratusFibratus: {
-      highCloudEnabled: true,
-      highCloudPack: 'cirrostratusFibratus',
-      highCirrusAltitudeMetres: 8200,
-      highCirrusCoverage: 0.96,
-      highCirrusDensity: 1.0,
-      highCirrusPeriodMetres: 34000,
-      highShapeErosion: 0.0,
-      highDetailErosion: 0.56,
-      highCurlStrengthMetres: 0,
-      highPowderStrength: 0.56,
-    },
-    cirrusVertebratus: {
-      highCloudEnabled: true,
-      highCloudPack: 'cirrusVertebratus',
-      highCirrusAltitudeMetres: 10200,
-      highCirrusCoverage: 0.68,
-      highCirrusDensity: 1.0,
-      highCirrusPeriodMetres: 78000,
-      highShapeErosion: 0.0,
-      highDetailErosion: 0.52,
-      highCurlStrengthMetres: 24,
-      highPowderStrength: 0.54,
-    },
-  };
-  document.querySelectorAll<HTMLButtonElement>('[data-highpack]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const pack = btn.dataset.highpack as UnifiedCloudHighPack;
-      // Independent high-cloud presets never mutate lower volumetric cloud parameters.
-      void applySettings(HIGH_PACK_PRESETS[pack] ?? { highCloudPack: pack });
-    });
-  });
 
-  document.getElementById('btn-ue59-raw')!.addEventListener('click', () => {
-    const pack = currentSettings.highCloudPack;
-    void applySettings({
-      ...HIGH_PACK_PRESETS[pack],
-      highMultiScatterGain: 1.0,
-      highSkyAmbientGain: 1.0,
-      highGroundBounceGain: 1.0,
-    });
+  const buildMidPatch = (id: UnifiedCloudMidType): Partial<UnifiedCloudSettings> => {
+    const spec = midCloudSpecies[id];
+    return {
+      midCloudEnabled: true,
+      midCloudType: spec.id,
+      midCloudAltitudeMetres: spec.defaultAltitudeMetres,
+      midCloudCoverage: spec.defaultCoverage,
+      midCloudDensity: spec.defaultDensity,
+      midCloudPeriodMetres: spec.defaultPeriodMetres,
+    };
+  };
+  const buildHighPatch = (id: UnifiedCloudHighType): Partial<UnifiedCloudSettings> => {
+    const spec = highCloudSpecies[id];
+    return {
+      highCloudEnabled: true,
+      highCloudType: spec.id,
+      highCirrusAltitudeMetres: spec.defaultAltitudeMetres,
+      highCirrusCoverage: spec.defaultCoverage,
+      highCirrusDensity: spec.defaultDensity,
+      highCirrusPeriodMetres: spec.defaultPeriodMetres,
+    };
+  };
+
+  // Populate mid (CM) and high (CH) species selectors directly from the shared CloudShellCatalog registry.
+  const midGrid = document.getElementById('mid-type-grid')!;
+  for (const spec of midCloudSpeciesList) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'chip';
+    btn.dataset.midtype = spec.id;
+    btn.textContent = spec.shortLabel;
+    btn.title = `${spec.label} (${spec.wmoCode})`;
+    btn.addEventListener('click', () => void applySettings(buildMidPatch(spec.id)));
+    midGrid.appendChild(btn);
+  }
+  const highGrid = document.getElementById('high-type-grid')!;
+  for (const spec of highCloudSpeciesList) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = spec.id === 'cirrusJet' ? 'chip wide' : 'chip';
+    btn.dataset.hightype = spec.id;
+    btn.textContent = spec.shortLabel;
+    btn.title = `${spec.label} (${spec.wmoCode})`;
+    btn.addEventListener('click', () => void applySettings(buildHighPatch(spec.id)));
+    highGrid.appendChild(btn);
+  }
+
+  document.getElementById('btn-mid-reset')!.addEventListener('click', () => {
+    void applySettings(buildMidPatch(currentSettings.midCloudType));
+  });
+  document.getElementById('btn-high-reset')!.addEventListener('click', () => {
+    void applySettings(buildHighPatch(currentSettings.highCloudType));
   });
 
   document.querySelectorAll<HTMLButtonElement>('[data-lowregime]').forEach((btn) => {
@@ -1275,7 +1315,6 @@ function buildControls(): void {
         moonDetailContrast: spec.moonDetailContrast,
         moonCoronaScale: spec.moonCoronaScale,
         moonCoronaIntensity: spec.moonCoronaIntensity,
-        moonIceHaloIntensity: spec.moonIceHaloIntensity,
         moonTintWarmth: spec.moonTintWarmth,
       });
     });
@@ -1290,7 +1329,6 @@ function buildControls(): void {
       moonDetailContrast: def.moonDetailContrast,
       moonCoronaScale: def.moonCoronaScale,
       moonCoronaIntensity: def.moonCoronaIntensity,
-      moonIceHaloIntensity: def.moonIceHaloIntensity,
       moonTintWarmth: def.moonTintWarmth,
     });
   });
@@ -1326,7 +1364,13 @@ function buildControls(): void {
       input.step = String(def.step);
       input.addEventListener('input', () => {
         const n = Number(input.value);
-        valEl.textContent = def.fmt(n);
+        const bindings = sliderInputs.get(def.key);
+        if (bindings) {
+          for (const b of bindings) {
+            b.input.value = String(n);
+            b.valEl.textContent = b.def.fmt(n);
+          }
+        }
         const patch = { [def.key]: n } as Partial<UnifiedCloudSettings>;
         currentSettings = normalizeUnifiedCloudSettings(patch, currentSettings);
         worker.postMessage({ type: 'setSettings', patch });
@@ -1334,18 +1378,30 @@ function buildControls(): void {
       });
       row.append(head, input);
       container.appendChild(row);
-      sliderInputs.set(def.key, { row, nameEl, input, valEl, def });
+      const list = sliderInputs.get(def.key) ?? [];
+      list.push({ row, nameEl, input, valEl, def });
+      sliderInputs.set(def.key, list);
     }
   };
   mountSliders(document.getElementById('low-macro-sliders')!, LOW_MACRO_SLIDERS);
   mountSliders(document.getElementById('low-morph-sliders')!, LOW_MORPH_SLIDERS);
   mountSliders(document.getElementById('low-light-sliders')!, LOW_LIGHT_SLIDERS);
+  mountSliders(document.getElementById('mid-shell-sliders')!, MID_SHELL_SLIDERS);
+  mountSliders(document.getElementById('mid-morph-sliders')!, HIGH_MORPH_SLIDERS);
+  mountSliders(document.getElementById('mid-light-sliders')!, HIGH_LIGHT_SLIDERS);
   mountSliders(document.getElementById('high-shell-sliders')!, HIGH_SHELL_SLIDERS);
   mountSliders(document.getElementById('high-morph-sliders')!, HIGH_MORPH_SLIDERS);
   mountSliders(document.getElementById('high-light-sliders')!, HIGH_LIGHT_SLIDERS);
   mountSliders(document.getElementById('sun-optics-sliders')!, SUN_OPTICS_SLIDERS);
   mountSliders(document.getElementById('moon-optics-sliders')!, MOON_OPTICS_SLIDERS);
+  mountSliders(document.getElementById('global-cloud-sliders')!, GLOBAL_CLOUD_SLIDERS);
   mountSliders(document.getElementById('global-sliders')!, GLOBAL_SLIDERS);
+  document.getElementById('btn-global-toggle')!.addEventListener('click', () => {
+    void applySettings({ globalCloudEnabled: !currentSettings.globalCloudEnabled });
+  });
+  document.getElementById('btn-climate-toggle')!.addEventListener('click', () => {
+    void applySettings({ globalClimateDrive: !currentSettings.globalClimateDrive });
+  });
 
   document.getElementById('btn-reset')!.addEventListener('click', () => {
     void applySettings({ ...defaultUnifiedCloudSettings });
@@ -1357,15 +1413,31 @@ function buildControls(): void {
 function syncControlsFromState(): void {
   const lowToggleBtn = document.getElementById('btn-low-toggle') as HTMLButtonElement;
   lowToggleBtn.classList.toggle('active', currentSettings.lowCloudEnabled);
-  lowToggleBtn.textContent = currentSettings.lowCloudEnabled ? '低空积云: 显示' : '低空积云: 隐藏';
+  lowToggleBtn.textContent = currentSettings.lowCloudEnabled ? '低云 CL: 开' : '低云 CL: 关';
+  const midToggleBtn = document.getElementById('btn-mid-toggle') as HTMLButtonElement;
+  midToggleBtn.classList.toggle('active', currentSettings.midCloudEnabled);
+  midToggleBtn.textContent = currentSettings.midCloudEnabled ? '中云 CM: 开' : '中云 CM: 关';
   const highToggleBtn = document.getElementById('btn-high-toggle') as HTMLButtonElement;
   highToggleBtn.classList.toggle('active', currentSettings.highCloudEnabled);
-  highToggleBtn.textContent = currentSettings.highCloudEnabled ? '高空薄云: 显示' : '高空薄云: 隐藏';
+  highToggleBtn.textContent = currentSettings.highCloudEnabled ? '高云 CH: 开' : '高云 CH: 关';
+  const globalToggleBtn = document.getElementById('btn-global-toggle') as HTMLButtonElement | null;
+  if (globalToggleBtn) {
+    globalToggleBtn.classList.toggle('active', currentSettings.globalCloudEnabled);
+    globalToggleBtn.textContent = currentSettings.globalCloudEnabled ? '全球云图: 开启' : '全球云图: 关闭';
+  }
+  const climateToggleBtn = document.getElementById('btn-climate-toggle') as HTMLButtonElement | null;
+  if (climateToggleBtn) {
+    climateToggleBtn.classList.toggle('active', currentSettings.globalClimateDrive);
+    climateToggleBtn.textContent = currentSettings.globalClimateDrive ? '气候带驱动: 开启' : '气候带驱动: 关闭';
+  }
   document.querySelectorAll<HTMLButtonElement>('[data-lowregime]').forEach((b) => {
     b.classList.toggle('active', b.dataset.lowregime === currentSettings.lowCloudRegime);
   });
-  document.querySelectorAll<HTMLButtonElement>('[data-highpack]').forEach((b) => {
-    b.classList.toggle('active', b.dataset.highpack === currentSettings.highCloudPack);
+  document.querySelectorAll<HTMLButtonElement>('[data-midtype]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.midtype === currentSettings.midCloudType);
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-hightype]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.hightype === currentSettings.highCloudType);
   });
   document.querySelectorAll<HTMLButtonElement>('[data-preset]').forEach((b) => {
     b.classList.toggle('active', b.dataset.preset === activePreset);
@@ -1409,98 +1481,79 @@ function syncControlsFromState(): void {
       ? `auto (${currentSettings.exposureEV100.toFixed(1)})`
       : currentSettings.exposureEV100.toFixed(1);
 
-  for (const [key, entry] of sliderInputs) {
+  for (const [key, bindings] of sliderInputs) {
     const val = currentSettings[key as keyof UnifiedCloudSettings] as number;
-    entry.input.value = String(val);
-    entry.valEl.textContent = entry.def.fmt(val);
+    for (const entry of bindings) {
+      entry.input.value = String(val);
+      entry.valEl.textContent = entry.def.fmt(val);
+    }
   }
 
-  // Show only the active high-cloud shell sliders & context-specific labels so no slider appears broken.
-  const hp = currentSettings.highCloudPack;
-  const usesCirrus =
-    hp === 'synoptic' ||
-    hp === 'altocumulusRadiatus' ||
-    hp === 'cirrostratusFibratus' ||
-    hp === 'cirrusVertebratus';
-  const usesWave =
-    hp === 'synoptic' ||
-    hp === 'altocumulusRadiatus' ||
-    hp === 'altocumulusFrontal' ||
-    hp === 'altocumulusUndulatus';
-  const setRow = (key: keyof UnifiedCloudSettings, visible: boolean, label?: string): void => {
-    const e = sliderInputs.get(key);
-    if (!e) {
+  const midSpec = midCloudSpecies[currentSettings.midCloudType];
+  const highSpec = highCloudSpecies[currentSettings.highCloudType];
+  const setLabel = (key: keyof UnifiedCloudSettings, label: string): void => {
+    const bindings = sliderInputs.get(key);
+    if (!bindings) {
       return;
     }
-    e.row.classList.toggle('is-hidden', !visible);
-    if (label) {
-      e.nameEl.textContent = label;
+    for (const b of bindings) {
+      b.nameEl.textContent = label;
     }
   };
-  const cirPrefix =
-    hp === 'synoptic'
-      ? '上层冰卷云'
-      : hp === 'cirrostratusFibratus'
-        ? '毛卷层云'
-        : hp === 'cirrusVertebratus'
-          ? '羽状毛卷云'
-          : '上层卷云';
-  setRow('highCirrusCoverage', usesCirrus, `${cirPrefix}覆盖 Coverage`);
-  setRow('highCirrusDensity', usesCirrus, `${cirPrefix}厚度 Tau`);
-  setRow('highCirrusAltitudeMetres', usesCirrus, `${cirPrefix}高度 Alt`);
-  setRow('highCirrusPeriodMetres', usesCirrus, `${cirPrefix}周期 Scale`);
+  setLabel('midCloudCoverage', `${midSpec.shortLabel}覆盖 Coverage`);
+  setLabel('midCloudDensity', `${midSpec.shortLabel}厚度 Tau`);
+  setLabel('midCloudAltitudeMetres', `${midSpec.shortLabel}高度 Alt`);
+  setLabel('midCloudPeriodMetres', `${midSpec.shortLabel}周期 Scale`);
+  setLabel('highCirrusCoverage', `${highSpec.shortLabel}覆盖 Coverage`);
+  setLabel('highCirrusDensity', `${highSpec.shortLabel}厚度 Tau`);
+  setLabel('highCirrusAltitudeMetres', `${highSpec.shortLabel}高度 Alt`);
+  setLabel('highCirrusPeriodMetres', `${highSpec.shortLabel}周期 Scale`);
 
-  const wavePrefix =
-    hp === 'synoptic'
-      ? '中层锋面云系'
-      : hp === 'altocumulusFrontal'
-        ? '锋面高积云'
-        : hp === 'altocumulusRadiatus'
-          ? '辐辏高积云'
-          : '波状高积云';
-  setRow('highWaveCoverage', usesWave, `${wavePrefix}覆盖 Coverage`);
-  setRow('highWaveDensity', usesWave, `${wavePrefix}厚度 Tau`);
-  setRow('highWaveAltitudeMetres', usesWave, `${wavePrefix}高度 Alt`);
-  setRow('highWavePeriodMetres', usesWave, `${wavePrefix}周期 Scale`);
+  const midDescEl = document.getElementById('mid-type-desc');
+  if (midDescEl) {
+    midDescEl.textContent = `${midSpec.wmoCode} · ${midSpec.description}`;
+  }
+  const highDescEl = document.getElementById('high-type-desc');
+  if (highDescEl) {
+    highDescEl.textContent = `${highSpec.wmoCode} · ${highSpec.description}`;
+  }
 
   const lowTitle = document.getElementById('low-sliders-title');
   if (lowTitle) {
     const lr = currentSettings.lowCloudRegime;
     lowTitle.textContent =
       lr === 'cumulusHumilis'
-        ? '低空云 · 淡积云 (Cu humilis)'
+        ? '低云 · 淡积云 (Cu humilis)'
         : lr === 'cumulusMediocris'
-          ? '低空云 · 中积云群 (Cu mediocris)'
+          ? '低云 · 中积云群 (Cu mediocris)'
           : lr === 'cumulusCongestus'
-            ? '低空云 · 浓积云塔 (Cu congestus)'
+            ? '低云 · 浓积云塔 (Cu congestus)'
             : lr === 'stratocumulus'
-              ? '低空云 · 成片层积云 (Sc stratiformis)'
+              ? '低云 · 成片层积云 (Sc stratiformis)'
               : lr === 'cumulusRadiatus'
-                ? '低空云 · 辐辏云街 (Cu/Sc radiatus)'
-                : '低空云 · 蔽光层云幕 (Sc opacus / St)';
+                ? '低云 · 辐辏云街 (Cu/Sc radiatus)'
+                : '低云 · 蔽光层云幕 (Sc opacus / St)';
+  }
+  const midTitle = document.getElementById('mid-sliders-title');
+  if (midTitle) {
+    midTitle.textContent = `中云 · ${midSpec.label} (${midSpec.wmoCode})`;
   }
   const highTitle = document.getElementById('high-sliders-title');
   if (highTitle) {
-    highTitle.textContent =
-      hp === 'synoptic'
-        ? '高空云 · 锋面急流综合云系 (Synoptic)'
-        : hp === 'altocumulusRadiatus'
-          ? '高空云 · 辐辏高积云 + 卷云 (Ac radiatus)'
-          : hp === 'altocumulusFrontal'
-            ? '高空云 · 锋面高积云 (Ac stratiformis)'
-            : hp === 'altocumulusUndulatus'
-              ? '高空云 · 波状高积云 (Ac undulatus)'
-              : hp === 'cirrostratusFibratus'
-                ? '高空云 · 毛卷层云 (Cs fibratus)'
-                : '高空云 · 羽状毛卷云 (Ci vertebratus)';
+    highTitle.textContent = `高云 · ${highSpec.label} (${highSpec.wmoCode})`;
   }
+  document.getElementById('sec-low-sliders')?.classList.toggle('is-dimmed', !currentSettings.lowCloudEnabled);
+  document.getElementById('sec-mid-sliders')?.classList.toggle('is-dimmed', !currentSettings.midCloudEnabled);
   document
     .getElementById('sec-high-sliders')
     ?.classList.toggle('is-dimmed', !currentSettings.highCloudEnabled);
-  document.getElementById('sec-low-sliders')?.classList.toggle('is-dimmed', !currentSettings.lowCloudEnabled);
   const lowTag = document.getElementById('low-sliders-tag');
   if (lowTag) {
     lowTag.textContent = currentSettings.lowCloudEnabled ? '已启用' : '已隐藏';
+  }
+  const midTag = document.getElementById('mid-sliders-tag');
+  if (midTag) {
+    midTag.textContent = currentSettings.midCloudEnabled ? '已启用' : '已隐藏';
   }
   const highTag = document.getElementById('high-sliders-tag');
   if (highTag) {

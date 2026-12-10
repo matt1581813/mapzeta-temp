@@ -244,14 +244,6 @@ fn ucLunarSurfaceGeology(sph: vec3f, detailContrast: f32) -> vec2f {
   return vec2f(albedo, microRelief * detailContrast);
 }
 
-// Asymmetric hexagonal ice-crystal 22-deg minimum-deviation dispersion profile (crisp inner edge, gossamer outer wing).
-fn ucIceHaloBand(ang: f32, peakAng: f32) -> f32 {
-  let d = ang - peakAng;
-  let sig = select(0.022, 0.0085, d < 0.0);
-  let x = d / sig;
-  return exp(-x * x);
-}
-
 // Smooth soft sun-ray cloud shadow on curved Earth using macro envelope + coarse shape (zero harsh specks).
 fn ucGroundCloudShadow(gndPos: vec3f, gndUp: vec3f, lightDir: vec3f, viewDistM: f32) -> f32 {
   if (uc.groundAlbedo.w < 0.5 || uc.highFlags.x < 0.5 || uc.cloudShape.x <= 0.001 || uc.cloudShape.y <= 0.001) {
@@ -275,9 +267,152 @@ fn ucGroundCloudShadow(gndPos: vec3f, gndUp: vec3f, lightDir: vec3f, viewDistM: 
   let heroSoft = ucHeroEnvelopeActive(sDelta0, n0, h0, p0Dist);
   let effCov = clamp(max(max(w0.coverage, w0.subCov * 0.72), heroSoft * 0.72), 0.0, 1.0);
   let effType = max(w0.cloudType, heroSoft * 0.85);
-  let fade = ucLowHorizonFade(sDelta0);
+  let targetCov0 = ucLowTargetCoverage(n0);
+  let fade = ucLowHorizonFade(sDelta0, targetCov0);
   let covShadow = smoothstep(0.08, 0.82, effCov) * (0.42 + 0.34 * effType);
   return mix(1.0, 1.0 - covShadow, fade * 0.72);
+}
+
+// Seamless planet-scale cloud shell evaluated inside the existing composite pass (zero cost below 16 km):
+// extends the same 4K equirectangular satellite cloud map beyond the local volume horizon out to the curved limb
+// and takes over smoothly across 145-340 km for LEO and full-globe orbital views.
+fn ucEvalGlobalPlanetCloud(
+  dir: vec3f,
+  hitsGround: bool,
+  groundT: f32,
+  skyL: vec3f,
+  lowEnabled: bool,
+  highEnabled: bool
+) -> vec4f {
+  let camH = max(0.0, uc.cameraUp.w);
+  if (
+    uc.groundAlbedo.w < 0.5 ||
+    uc.globalCloud.x < 0.5 ||
+    uc.globalCloud.y <= 0.01 ||
+    (!lowEnabled && !highEnabled) ||
+    camH < 16000.0
+  ) {
+    return vec4f(0.0);
+  }
+  let lowCov = select(0.0, select(uc.cloudShape.x, uc.cloudExtra.z, uc.cloudExtra.z >= 0.0), lowEnabled);
+  var shellCov = 0.0;
+  var shellDen = 0.0;
+  if (highEnabled) {
+    for (var sh = 0u; sh < UC_SHELL_COUNT; sh++) {
+      let s = uc.shells[sh];
+      if (ucShellIsActive(s)) {
+        shellCov = max(shellCov, s.geom.y);
+        shellDen = max(shellDen, s.geom.z);
+      }
+    }
+  }
+  let userCov = max(lowCov, shellCov * 0.72);
+  if (userCov <= 0.002) {
+    return vec4f(0.0);
+  }
+  let shellAltM = 5800.0;
+  let roots = ucSphereRoots(dir, shellAltM);
+  let hitDist = select(roots.y, roots.x, camH > shellAltM && roots.x > 0.0);
+  if (hitDist <= 0.0 || (hitsGround && hitDist >= groundT)) {
+    return vec4f(0.0);
+  }
+  let altIn = smoothstep(24000.0, 108000.0, camH);
+  let distIn = smoothstep(135000.0, 300000.0, hitDist) * smoothstep(16000.0, 36000.0, camH);
+  let orbFull = smoothstep(95000.0, 195000.0, camH);
+  let shellW = max(max(altIn, distIn) * uc.globalCloud.y, orbFull);
+  if (shellW <= 0.002) {
+    return vec4f(0.0);
+  }
+
+  let p = dir * hitDist;
+  let up = ucUnitUpAt(p);
+  let viewMu = abs(dot(up, dir));
+  let foot = (hitDist * uc.mapScale.w) / max(0.18, viewMu);
+  let gLod = ucGlobalSatelliteLod(foot * 0.90);
+  let sat0 = ucSampleGlobalCloud(up, gLod);
+
+  // Inject isotropic spherical triplanar mesoscale carving at stratospheric & low-Earth orbit distances.
+  var satCarved = sat0;
+  let detW = (1.0 - smoothstep(1800.0, 14000.0, foot)) * 0.34;
+  if (detW > 0.005) {
+    let tw = mzTriplanarWeights(up);
+    let tileScale = uc.planet.x * (1.0 / 95000.0);
+    let dLod = clamp(log2(max(1.0, (foot * 1024.0) / 95000.0)), 0.5, 6.5);
+    var det = 0.0;
+    if (tw.x > 0.0) {
+      let rg = textureSampleLevel(ucWeatherTex, ucRepeatLinear, up.yz * tileScale, dLod).rg;
+      det += tw.x * (rg.x * 0.68 + rg.y * 0.32);
+    }
+    if (tw.y > 0.0) {
+      let rg = textureSampleLevel(ucWeatherTex, ucRepeatLinear, up.zx * tileScale + vec2f(0.31, 0.57), dLod).rg;
+      det += tw.y * (rg.x * 0.68 + rg.y * 0.32);
+    }
+    if (tw.z > 0.0) {
+      let rg = textureSampleLevel(ucWeatherTex, ucRepeatLinear, up.xy * tileScale + vec2f(0.67, 0.19), dLod).rg;
+      det += tw.z * (rg.x * 0.68 + rg.y * 0.32);
+    }
+    let edgeEnv = smoothstep(0.03, 0.28, sat0) * (1.0 - smoothstep(0.65, 0.96, sat0) * 0.55);
+    satCarved = clamp(sat0 + (det - 0.44) * detW * edgeEnv, 0.0, 1.0);
+  }
+  if (uc.globalCloud.z > 0.5) {
+    satCarved = clamp(satCarved + ucZonalClimateBias(up) * 0.14 * smoothstep(0.02, 0.20, satCarved), 0.0, 1.0);
+  }
+
+  let satLift = pow(clamp((satCarved - 0.014) / 0.82, 0.0, 1.0), 0.72);
+  let covGamma = mix(2.15, 0.62, clamp(userCov, 0.0, 1.0));
+  let covRaw = clamp(pow(satLift, covGamma) * smoothstep(0.0, 0.08, userCov), 0.0, 1.0);
+  let densityHint = clamp(
+    max(select(0.0, uc.cloudShape.y, lowEnabled), shellDen),
+    0.25,
+    1.8
+  );
+  let airMass = min(1.0 / sqrt(viewMu * viewMu + 0.085), 2.75);
+  let wispyCurve = mix(covRaw * 0.52, pow(covRaw, 1.18), smoothstep(0.12, 0.58, covRaw));
+  let tau = wispyCurve * 3.15 * densityHint * airMass;
+  let alpha = (1.0 - exp(-tau)) * shellW * smoothstep(0.004, 0.045, covRaw);
+  if (alpha <= 0.001) {
+    return vec4f(0.0);
+  }
+
+  var cloudL = vec3f(0.0);
+  let albedo = vec3f(0.76, 0.78, 0.81) * mix(0.72, 1.0, smoothstep(0.15, 0.75, covRaw));
+  if (uc.sunDirLux.w > 0.0) {
+    let sDir = uc.sunDirLux.xyz;
+    let muS = dot(up, sDir);
+    var reliefSh = 1.0;
+    if (muS > -0.10) {
+      let tanSun = sDir - up * muS;
+      let tanLen = length(tanSun);
+      if (tanLen > 1e-4) {
+        let stepAng = clamp(foot * 3.8, 12000.0, 42000.0) / uc.planet.x;
+        let upSh = normalize(up + (tanSun / tanLen) * stepAng);
+        let satSh = ucSampleGlobalCloud(upSh, max(gLod, 0.6));
+        let reliefGain = mix(2.2, 0.65, smoothstep(0.05, 0.55, max(0.0, muS)));
+        reliefSh = clamp(1.0 - max(0.0, satSh - sat0) * reliefGain, 0.42, 1.0);
+      }
+    }
+    let tSun = ucSampleTransmittance(5.8, muS);
+    let skyIrr = ucSampleSkyIrradiance(5.8, muS);
+    let twiBand = exp(-pow((muS - 0.015) / 0.058, 2.0));
+    let sunTerm = tSun * max(0.0, muS) * reliefSh * 1.16 + skyIrr * 0.90 + vec3f(0.095, 0.042, 0.022) * twiBand;
+    cloudL += (albedo * UC_INV_PI) * sunTerm * uc.sunColor.rgb * uc.sunDirLux.w;
+  }
+  if (uc.moonDirLux.w > 0.0) {
+    let muM = dot(up, uc.moonDirLux.xyz);
+    let moonTerm = ucSampleTransmittance(5.8, muM) * max(0.0, muM) + ucSampleSkyIrradiance(5.8, muM) * 0.85;
+    cloudL += (vec3f(0.68, 0.75, 0.88) * UC_INV_PI) * moonTerm * uc.moonColor.rgb * uc.moonDirLux.w;
+  }
+
+  let atmSpanM = uc.planet.y - uc.planet.x;
+  let tShellTop = ucSampleTransmittance(5.8, viewMu);
+  let tView = select(
+    tShellTop,
+    min(vec3f(1.0), tShellTop / max(vec3f(0.08), ucSampleTransmittance(camH * 0.001, viewMu))),
+    camH < atmSpanM
+  );
+  let upperAirFrac = mix(0.86, 0.46, smoothstep(0.04, 0.52, viewMu));
+  let aboveInScat = skyL * upperAirFrac * clamp((1.0 - mzLuma(tView)) * 2.1 + 0.14, 0.0, 0.92);
+  return vec4f(max(vec3f(0.0), cloudL * tView * alpha + aboveInScat * alpha), alpha);
 }
 
 @fragment fn ucCompositeFragmentMain(@builtin(position) pos: vec4f) -> @location(0) vec4f {
@@ -334,7 +469,6 @@ fn ucGroundCloudShadow(gndPos: vec3f, gndUp: vec3f, lightDir: vec3f, viewDistM: 
   var moonNightVis = 0.0;
   var moonAtmoScale = 1.0;
   var moonBoundaryHaze = 0.0;
-  var moonIceHaloL = vec3f(0.0);
 
   if (!hitsGround) {
     if (nearSunCone) {
@@ -455,7 +589,7 @@ fn ucGroundCloudShadow(gndPos: vec3f, gndUp: vec3f, lightDir: vec3f, viewDistM: 
     }
     // Physically coupled lunar optics: 3D tidally-locked lunar maria & Lommel-Seeliger opposition reflection,
     // real astronomical or user-chosen lunar phase + blue Earthshine, horizon atmospheric refraction & harvest reddening,
-    // humid Mie lunar corona, and 22-deg hexagonal ice-crystal cirrus halo!
+    // and humid forward-diffraction Mie lunar corona.
     if (nearMoonCone) {
       let hCamKmM = max(0.0, uc.cameraUp.w * 0.001);
       let camUpM = uc.cameraUp.xyz;
@@ -561,11 +695,10 @@ fn ucGroundCloudShadow(gndPos: vec3f, gndUp: vec3f, lightDir: vec3f, viewDistM: 
         sceneL += select(diskExp / expGainM, rawPhysMoon * moonEdge * diskSafety, teacherMode);
       }
 
-      // 2) Humid forward-diffraction lunar corona (0.5-6 deg) + 22-deg hexagonal ice-crystal cirrus halo!
+      // 2) Humid forward-diffraction lunar corona (0.5-6 deg) and wide atmospheric aureole.
       if (!teacherMode && moonNightVis > 0.01 && any(moonCenterT > vec3f(1e-5))) {
         let mCoronaScale = max(0.2, uc.moonOpticsA.w);
         let mCoronaInt = max(0.0, uc.moonOpticsB.x);
-        let mIceInt = max(0.0, uc.moonOpticsB.y);
         let sizeMatch = mix(1.0, moonAngScale, 0.45);
 
         // Broad luminous inner lunar corona (2-6 deg) + expansive night-sky atmospheric aureole (6-18 deg):
@@ -586,20 +719,6 @@ fn ucGroundCloudShadow(gndPos: vec3f, gndUp: vec3f, lightDir: vec3f, viewDistM: 
         let mWideAmp = 0.19 * (0.28 + 0.72 * moonBoundaryHaze + 0.45 * lowMoonFactor) * moonAtmoScale * mCoronaInt * moonPhaseFlux * moonNightVis;
         let coronaExp = coronaColor * (diffRing * (mInnerPsf * mInnerAmp) + vec3f(0.86, 0.92, 1.08) * (mWidePsf * mWideAmp));
         sceneL += coronaExp / expGainM;
-
-        // 22-degree hexagonal ice-crystal cirrus halo: delicate gossamer silvery-white ring (90% lunar silver + 10% subtle
-        // ice prism warmth/blue, zero muddy brown edge!), strictly modulated later by per-pixel cirrus ice presence!
-        if (mIceInt > 0.005 && moonLimbAng > 0.34 && moonLimbAng < 0.48) {
-          let haloMono = ucIceHaloBand(moonLimbAng, 0.3845);
-          let haloPrism = vec3f(
-            ucIceHaloBand(moonLimbAng, 0.3826),
-            haloMono,
-            ucIceHaloBand(moonLimbAng, 0.3866)
-          );
-          let haloSpec = mix(vec3f(haloMono) * vec3f(0.96, 0.99, 1.05), haloPrism, 0.12);
-          let haloStrength = 0.105 * mIceInt * moonPhaseFlux * moonNightVis * (0.35 + 0.65 * moonAtmoScale) * moonConeFade;
-          moonIceHaloL = (haloSpec * coronaColor * haloStrength) / expGainM;
-        }
       }
     }
   } else {
@@ -634,9 +753,18 @@ fn ucGroundCloudShadow(gndPos: vec3f, gndUp: vec3f, lightDir: vec3f, viewDistM: 
     var gndIrr = vec3f(0.0);
     if (uc.sunDirLux.w > 0.0) {
       let muS = dot(gUp, uc.sunDirLux.xyz);
+      let gTargetCov = ucLowTargetCoverage(gUp);
       let lowSh = ucGroundCloudShadow(gPos, gUp, uc.sunDirLux.xyz, gDist);
-      let highSh = mix(1.0, ucHighSunTransmittance(gPos, 0.0, gUp, uc.sunDirLux.xyz), ucLowHorizonFade(surfD));
-      let sh = lowSh * highSh;
+      let highSh = mix(1.0, ucHighSunTransmittance(gPos, 0.0, gUp, uc.sunDirLux.xyz), ucLowHorizonFade(surfD, gTargetCov));
+      var globalSh = 1.0;
+      let orbShW = smoothstep(28000.0, 145000.0, max(0.0, uc.cameraUp.w)) * uc.globalCloud.x * uc.globalCloud.y;
+      if (orbShW > 0.005 && muS > 0.02 && (lowEnabled || uc.highFlags.y > 0.5)) {
+        let shiftRad = min(28000.0, 5800.0 / max(0.22, muS)) / uc.planet.x;
+        let upSh = normalize(gUp + (uc.sunDirLux.xyz - gUp * muS) * shiftRad);
+        let satSh = ucSampleGlobalCloud(upSh, ucGlobalSatelliteLod(max(gDist * uc.mapScale.w, 3000.0)));
+        globalSh = mix(1.0, 1.0 - smoothstep(0.10, 0.72, satSh) * 0.62, orbShW);
+      }
+      let sh = lowSh * highSh * globalSh;
       gndIrr += (ucSampleTransmittance(0.0, muS) * max(0.0, muS) * sh +
                  ucSampleSkyIrradiance(0.0, muS) * mix(0.68, 1.0, sh)) * uc.sunColor.rgb * uc.sunDirLux.w;
     }
@@ -647,15 +775,80 @@ fn ucGroundCloudShadow(gndPos: vec3f, gndUp: vec3f, lightDir: vec3f, viewDistM: 
     }
     let gndRad = albedo * gndIrr * UC_INV_PI;
     let air = ucSampleAerialPerspective(uv, dir, gDist);
-    let gndFinal = gndRad * air.transmittance + air.inScatter;
+    let gndNear = gndRad * air.transmittance + air.inScatter;
+    // Beyond the 96 km aerial-perspective LUT (stratosphere & orbit), blend to full-column Rayleigh/Mie transmittance + skyView path scatter.
+    let hCam = max(0.0, uc.cameraUp.w);
+    let orbAtmW = smoothstep(35000.0, 115000.0, hCam);
+    var gndFinal = gndNear;
+    if (orbAtmW > 0.001) {
+      let gViewMu = abs(dot(gUp, dir));
+      let tGndTop = ucSampleTransmittance(0.0, gViewMu);
+      let atmSpanM = uc.planet.y - uc.planet.x;
+      let tGndView = select(
+        tGndTop,
+        min(vec3f(1.0), tGndTop / max(vec3f(0.08), ucSampleTransmittance(hCam * 0.001, gViewMu))),
+        hCam < atmSpanM
+      );
+      let gndOrb = gndRad * tGndView + skyTex.rgb;
+      gndFinal = mix(gndNear, gndOrb, orbAtmW);
+    }
     // Analytic sub-pixel horizon coverage AA (1.5 px across the curved Earth limb):
     // eliminates the 1-px hard boolean silhouette staircase and low-res 64^2 aerial-LUT dip on the central horizon arc.
-    let hCam = max(0.0, uc.cameraUp.w);
     let rCam = uc.planet.x + hCam;
     let horizMu = -sqrt(max(0.0, hCam * (2.0 * uc.planet.x + hCam))) / rCam;
     let horizPx = (horizMu - dot(dir, uc.cameraUp.xyz)) / max(1e-6, uc.mapScale.w);
     let gndCov = smoothstep(0.0, 1.55, horizPx);
     sceneL = mix(skyTex.rgb, gndFinal, gndCov);
+  }
+
+  // Seal the extreme grazing horizon band (0..5 deg) under closed overcast decks (coverage >= 0.78)
+  // so distant low-cloud ray truncation never cracks open a glowing sunlit/moonlit slit along the horizon.
+  var ovcSeal = 0.0;
+  if (lowEnabled && !hitsGround && !teacherMode && uc.globalCloud.z < 0.5) {
+    let baseLowCov = select(uc.cloudShape.x, uc.cloudExtra.z, uc.cloudExtra.z >= 0.0);
+    let hCamS = max(0.0, uc.cameraUp.w);
+    if (baseLowCov > 0.78 && hCamS < uc.shell.y) {
+      let rCamS = uc.planet.x + hCamS;
+      let horizMuS = -sqrt(max(0.0, hCamS * (2.0 * uc.planet.x + hCamS))) / rCamS;
+      let elevAbove = dot(dir, uc.cameraUp.xyz) - horizMuS;
+      let closeW = smoothstep(0.78, 0.93, baseLowCov);
+      let altW = 1.0 - smoothstep(uc.shell.x, uc.shell.y, hCamS);
+      let bandW = 1.0 - smoothstep(0.036, 0.118, max(0.0, elevAbove));
+      ovcSeal = closeW * altW * bandW;
+      if (ovcSeal > 0.001) {
+        let hKmS = max(0.15, hCamS * 0.001);
+        var ovcL = vec3f(0.0);
+        if (hasSun) {
+          let sMuZ = dot(uc.cameraUp.xyz, sunDir);
+          let sIrr = ucSampleSkyIrradiance(hKmS, sMuZ) * uc.sunColor.rgb * uc.sunDirLux.w;
+          let softFwd = 1.0 + pow(max(0.0, cosS), 2.5) * 0.20;
+          ovcL += sIrr * vec3f(0.068, 0.066, 0.070) * softFwd;
+        }
+        if (hasMoon) {
+          let mMuZ = dot(uc.cameraUp.xyz, moonDir);
+          let mIrr = ucSampleSkyIrradiance(hKmS, mMuZ) * uc.moonColor.rgb * uc.moonDirLux.w;
+          ovcL += mIrr * vec3f(0.095, 0.105, 0.125);
+        }
+        let ovcGrad = mix(0.86, 1.05, smoothstep(0.0, 0.068, max(0.0, elevAbove)));
+        sceneL = mix(sceneL, ovcL * ovcGrad, ovcSeal);
+        sunCenterT *= (1.0 - ovcSeal);
+        moonCenterT *= (1.0 - ovcSeal);
+      }
+    }
+  }
+
+  // Blend the seamless global 4K orbital cloud shell underneath local volumetric/high-altitude cloud layers.
+  let globalGroundT = select(1.0e9, gnd.x, hitsGround);
+  let globalCloud = ucEvalGlobalPlanetCloud(
+    dir,
+    hitsGround,
+    globalGroundT,
+    skyTex.rgb,
+    lowEnabled,
+    uc.highFlags.y > 0.5
+  );
+  if (globalCloud.a > 0.001) {
+    sceneL = globalCloud.rgb + sceneL * (1.0 - globalCloud.a);
   }
 
   // Composite sky/ground, exact distance-sorted analytic high-altitude cloud shells, and lower volumetric clouds.
@@ -665,41 +858,23 @@ fn ucGroundCloudShadow(gndPos: vec3f, gndUp: vec3f, lightDir: vec3f, viewDistM: 
   let skyTrans = (1.0 - cldA) * smoothstep(0.9992, 0.993, cldA);
   var hdr: vec3f;
   var highTrans = 1.0;
-  var totalCloudTrans = skyTrans;
+  var totalCloudTrans = skyTrans * (1.0 - ovcSeal);
   if (highActive) {
     let isLowTier = uc.phase.z > 2.5 && uc.marchA.x < 70.0;
     let lowOpaque = lowEnabled && skyTrans <= 0.002;
     let groundT = select(2000000.0, gnd.x, hitsGround);
 
-    var packMode = UC_HIGH_PACK_SPECIALIZE;
-    if (UC_HIGH_PACK_SPECIALIZE <= 0) {
-      packMode = i32(uc.highWave.w + 0.5);
-    }
-    // Single uniform-bounded loop keeps Tint/DXC from cloning the full high-cloud evaluator twice.
-    let emptyHit = UcHighHit(vec3f(0.0), 0.0, -1.0);
-    var hits = array<UcHighHit, 4>(emptyHit, emptyHit, emptyHit, emptyHit);
-    let shellCount = select(0u, 2u, uc.highFlags.y > 0.5);
+    // Single uniform-bounded loop evaluates all registered curved cloud shells (slot 0 = mid CM, slot 1 = high CH).
+    let emptyHit = UcShellHit(vec3f(0.0), 0.0, -1.0);
+    var hits = array<UcShellHit, 4>(emptyHit, emptyHit, emptyHit, emptyHit);
+    let shellCount = min(UC_SHELL_COUNT, u32(uc.highFlags.z + 0.5));
     for (var sh = 0u; sh < shellCount; sh++) {
-      let isWave = sh == 0u;
-      let pair = ucHighEvalShell(
-        uv,
-        dir,
-        select(uc.highCirrus.x, uc.highWave.x, isWave),
-        select(uc.highCirrus.y, uc.highWave.y, isWave),
-        select(uc.highCirrus.z, uc.highWave.z, isWave),
-        hitsGround,
-        groundT,
-        lowOpaque,
-        isWave,
-        packMode,
-        isLowTier,
-        skyTex.rgb
-      );
+      let pair = ucShellEval(uc.shells[sh], uv, dir, hitsGround, groundT, lowOpaque, isLowTier, skyTex.rgb);
       hits[sh * 2u] = pair.h0;
       hits[sh * 2u + 1u] = pair.h1;
     }
 
-    // Sort up to 4 shell crossings strictly back-to-front by ray distance.
+    // Sort up to 2 * UC_SHELL_COUNT shell crossings strictly back-to-front by ray distance.
     for (var i = 0u; i < 3u; i++) {
       for (var j = i + 1u; j < 4u; j++) {
         if (hits[j].dist > hits[i].dist) {
@@ -727,13 +902,14 @@ fn ucGroundCloudShadow(gndPos: vec3f, gndUp: vec3f, lightDir: vec3f, viewDistM: 
         col = cldL + col * skyTrans;
         lowDone = true;
       }
-      col = ucHighBlendOver(col, h);
-      highTrans *= clamp(1.0 - h.alpha, 0.0, 1.0);
+      col = ucShellBlendOver(col, h);
+      let layerT = clamp(1.0 - h.alpha, 0.0, 1.0);
+      highTrans *= layerT;
     }
     if (!lowDone) {
       col = cldL + col * skyTrans;
     }
-    totalCloudTrans = skyTrans * highTrans;
+    totalCloudTrans = skyTrans * highTrans * (1.0 - ovcSeal);
     hdr = max(vec3f(0.0), col);
   } else {
     hdr = max(vec3f(0.0), cldL + sceneL * skyTrans);
@@ -773,19 +949,6 @@ fn ucGroundCloudShadow(gndPos: vec3f, gndUp: vec3f, lightDir: vec3f, viewDistM: 
   }
 
   if (nearMoonCone && !teacherMode && moonNightVis > 0.01 && any(moonCenterT > vec3f(1e-5))) {
-    // 22-degree high-cirrus ice halo ONLY refracts where real high-altitude cirrus ice crystals exist at that pixel!
-    // Clear sky holes break the ring naturally, thin cirrus filaments glow like gossamer, and foreground low clouds occlude it.
-    let highAlphaM = clamp(1.0 - highTrans, 0.0, 1.0);
-    // Physical cirrostratus optical depth is thin (alpha ~ 0.03..0.22): stay strictly 0 in clear sky holes (<0.012),
-    // and reveal delicate gossamer 22-deg refraction wherever real cirrus ice filaments cross the ring!
-    let pixelIceCloud = smoothstep(0.012, 0.14, highAlphaM) * (0.55 + 0.45 * pow(highTrans, 0.35));
-    // Subtle physical Alexander dark-interior effect (< 21.7 deg minimum deviation): ice crystals cannot refract light inside the ring.
-    let mIceIntApply = max(0.0, uc.moonOpticsB.y);
-    if (mIceIntApply > 0.005 && pixelIceCloud > 0.01 && moonLimbAng < 0.380) {
-      let innerDark = 0.09 * smoothstep(0.14, 0.36, moonLimbAng) * smoothstep(0.382, 0.365, moonLimbAng);
-      hdr *= 1.0 - innerDark * mIceIntApply * pixelIceCloud * moonNightVis * skyTrans;
-    }
-    hdr += moonIceHaloL * pixelIceCloud * skyTrans;
     // Physical backlit lunar silver-lining strictly near the forward diffraction cone (prevents uniform outlining of distant clouds).
     let totalAlphaM = clamp(1.0 - totalCloudTrans, 0.0, 1.0);
     let moonBurnGate = smoothstep(0.86, 0.96, cosM);

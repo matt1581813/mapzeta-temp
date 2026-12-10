@@ -7,7 +7,8 @@ struct UcMarchOut {
 };
 
 @fragment fn ucMarchFragmentMain(@builtin(position) lowPos: vec4f) -> UcMarchOut {
-  if (uc.groundAlbedo.w < 0.5 || uc.cloudShape.x <= 0.001 || uc.cloudShape.y <= 0.001) {
+  let orbSkipLow = uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01 && uc.cameraUp.w >= 342000.0;
+  if (uc.groundAlbedo.w < 0.5 || uc.cloudShape.x <= 0.001 || uc.cloudShape.y <= 0.001 || orbSkipLow) {
     return UcMarchOut(vec4f(0.0), -1.0);
   }
   let fullPixelInit = min(floor(lowPos.xy) * uc.phase.z + uc.phase.xy, uc.viewport.xy - vec2f(1.0)) + vec2f(0.5);
