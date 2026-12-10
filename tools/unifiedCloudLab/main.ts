@@ -10,6 +10,8 @@ import {
   unifiedCloudMoonPresets,
   unifiedCloudQualitySpecs,
   unifiedCloudSunPresets,
+  unifiedCloudWeatherPresetList,
+  unifiedCloudWeatherPresets,
   type UnifiedCloudHighPack,
   type UnifiedCloudHighType,
   type UnifiedCloudLightingMode,
@@ -21,6 +23,7 @@ import {
   type UnifiedCloudSunPreset,
   type UnifiedCloudTimingSnapshot,
   type UnifiedCloudToneMapper,
+  type UnifiedCloudWeatherPreset,
 } from '../../src/shared/volume/UnifiedClouds.js';
 
 interface CameraSpec {
@@ -241,6 +244,7 @@ let currentSettings: UnifiedCloudSettings = defaultUnifiedCloudSettings;
 let currentCamera: CameraSpec = { ...CAMERA_PRESETS.lowUp! };
 let activePreset = 'lowUp';
 let activeTimePreset = 'noon';
+let activeWeatherPreset: UnifiedCloudWeatherPreset | undefined;
 let activeMotion: 'none' | 'lateral' = 'none';
 let adapterMeta: AdapterMeta = { vendor: '', architecture: '', device: '', description: '' };
 let currentWidth = 1;
@@ -921,6 +925,25 @@ const HIGH_LIGHT_SLIDERS: readonly SliderDef[] = [
   },
 ];
 
+const DYNAMICS_SLIDERS: readonly SliderDef[] = [
+  {
+    key: 'windHeadingDeg',
+    label: '基底风向 Heading',
+    min: 0,
+    max: 359,
+    step: 1,
+    fmt: (v) => `${Math.round(v)}°`,
+  },
+  {
+    key: 'windShearDeg',
+    label: '垂直风切变 Ekman Shear',
+    min: -90,
+    max: 90,
+    step: 1,
+    fmt: (v) => `${v > 0 ? '+' : ''}${Math.round(v)}°`,
+  },
+];
+
 const GLOBAL_CLOUD_SLIDERS: readonly SliderDef[] = [
   {
     key: 'globalCloudBlend',
@@ -1113,7 +1136,36 @@ async function applyTimePreset(name: string): Promise<void> {
   await rpc({ type: 'setTime', preset: name });
 }
 
+async function applyWeatherPreset(id: UnifiedCloudWeatherPreset): Promise<UnifiedCloudSettings> {
+  const spec = unifiedCloudWeatherPresets[id];
+  if (!spec) {
+    throw new Error(`Unknown weather preset: ${id}`);
+  }
+  activeWeatherPreset = id;
+  await applyTimePreset(spec.recommendedTimePreset);
+  const next = await applySettings(spec.settings);
+  activeWeatherPreset = id;
+  syncControlsFromState();
+  return next;
+}
+
 function buildControls(): void {
+  const weatherGroup = document.getElementById('weather-presets')!;
+  for (const spec of unifiedCloudWeatherPresetList) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = spec.id === 'marineOvercast' ? 'chip wide' : 'chip';
+    btn.dataset.weatherpreset = spec.id;
+    btn.textContent = spec.shortLabel;
+    btn.title = spec.label;
+    btn.addEventListener('click', () => void applyWeatherPreset(spec.id));
+    weatherGroup.appendChild(btn);
+  }
+  document.getElementById('btn-supp-toggle')!.addEventListener('click', () => {
+    activeWeatherPreset = undefined;
+    void applySettings({ convectiveSuppression: !currentSettings.convectiveSuppression });
+  });
+
   const camGroup = document.getElementById('camera-presets')!;
   for (const [key, spec] of Object.entries(CAMERA_PRESETS)) {
     const btn = document.createElement('button');
@@ -1394,6 +1446,7 @@ function buildControls(): void {
   mountSliders(document.getElementById('high-light-sliders')!, HIGH_LIGHT_SLIDERS);
   mountSliders(document.getElementById('sun-optics-sliders')!, SUN_OPTICS_SLIDERS);
   mountSliders(document.getElementById('moon-optics-sliders')!, MOON_OPTICS_SLIDERS);
+  mountSliders(document.getElementById('dynamics-sliders')!, DYNAMICS_SLIDERS);
   mountSliders(document.getElementById('global-cloud-sliders')!, GLOBAL_CLOUD_SLIDERS);
   mountSliders(document.getElementById('global-sliders')!, GLOBAL_SLIDERS);
   document.getElementById('btn-global-toggle')!.addEventListener('click', () => {
@@ -1420,6 +1473,22 @@ function syncControlsFromState(): void {
   const highToggleBtn = document.getElementById('btn-high-toggle') as HTMLButtonElement;
   highToggleBtn.classList.toggle('active', currentSettings.highCloudEnabled);
   highToggleBtn.textContent = currentSettings.highCloudEnabled ? '高云 CH: 开' : '高云 CH: 关';
+  document.querySelectorAll<HTMLButtonElement>('[data-weatherpreset]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.weatherpreset === activeWeatherPreset);
+  });
+  const weatherDescEl = document.getElementById('weather-preset-desc');
+  if (weatherDescEl) {
+    weatherDescEl.textContent = activeWeatherPreset
+      ? unifiedCloudWeatherPresets[activeWeatherPreset].description
+      : '保留各层独立开关与自由混搭，点击可一键加载物理自洽的三族组合与推荐时段。';
+  }
+  const suppToggleBtn = document.getElementById('btn-supp-toggle') as HTMLButtonElement | null;
+  if (suppToggleBtn) {
+    suppToggleBtn.classList.toggle('active', currentSettings.convectiveSuppression);
+    suppToggleBtn.textContent = currentSettings.convectiveSuppression
+      ? '上层遮挡抑制低云对流: 开启'
+      : '上层遮挡抑制低云对流: 关闭';
+  }
   const globalToggleBtn = document.getElementById('btn-global-toggle') as HTMLButtonElement | null;
   if (globalToggleBtn) {
     globalToggleBtn.classList.toggle('active', currentSettings.globalCloudEnabled);
@@ -1722,6 +1791,7 @@ const cloudLab = {
     return rpc({ type: 'setCamera', camera: currentCamera, cut });
   },
   setTime: (preset: string) => applyTimePreset(preset),
+  applyWeatherPreset,
   setMotion: async (mode: 'none' | 'lateral') => {
     activeMotion = mode;
     syncControlsFromState();

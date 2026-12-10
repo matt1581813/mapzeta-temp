@@ -75,6 +75,7 @@ struct UcMarchOut {
   var heroFreeUntilT = -1.0;
 
   // Evaluate overhead high-cloud sunlight transmittance ONCE BEFORE the march loop (< 0.04 ms!).
+  // Reuse the same scalar to drive daytime thermal convective suppression beneath thick CM/CH shade (0 extra fetches!).
   var highSunT = 1.0;
   if (uc.highFlags.y > 0.5 && uc.highFlags.w > 0.5 && uc.sunDirLux.w > 0.0) {
     let tSh = min(interval.y, interval.x + min(chord * 0.45, 4200.0));
@@ -82,6 +83,7 @@ struct UcMarchOut {
     let hSh = uc.cameraUp.w + ucHeightDelta(pSh);
     highSunT = ucHighSunTransmittance(pSh, hSh, ucUnitUpAt(pSh), uc.sunDirLux.xyz);
   }
+  let convSupp = ucConvectiveSuppression(highSunT);
 
   for (var i = 0u; i < maxSteps; i++) {
     if (rayT >= interval.y || T <= stopT) {
@@ -245,7 +247,7 @@ struct UcMarchOut {
     let detMode = select(select(2u, 4u, reuseDeepLit && T < 0.08), 4u, inFastSkip);
 
     let checkVdb = UC_ENABLE_VDB && vdbActive && sampleT < 92000.0 && (h > uc.shell.y || prevInHero || sampleT >= heroFreeUntilT);
-    let primary = ucEvaluatePrimaryDensity(relPos, h, dh, effFootprint, sampleT, detMode, checkVdb, !reuseDeepLit);
+    let primary = ucEvaluatePrimaryDensity(relPos, h, dh, effFootprint, sampleT, detMode, checkVdb, !reuseDeepLit, convSupp);
     let eval = primary.eval;
     let curInHero = UC_ENABLE_VDB && (eval.inHeroBounds != 0u);
     stateBits = (stateBits & ~4u) | select(0u, 4u, curInHero);

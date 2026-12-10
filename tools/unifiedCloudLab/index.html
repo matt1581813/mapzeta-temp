@@ -146,6 +146,19 @@
 
       <div id="tab-global" class="tab-pane" role="tabpanel">
         <section class="hud-section">
+          <h2>气象型三族预设（CL + CM + CH 联动）</h2>
+          <div id="weather-presets" class="chip-grid cols-2"></div>
+          <p id="weather-preset-desc" class="footnote">保留各层独立开关与自由混搭，点击可一键加载物理自洽的三族组合与推荐时段。</p>
+        </section>
+
+        <section class="hud-section">
+          <h2>层间动力学 &amp; 热力耦合</h2>
+          <button type="button" id="btn-supp-toggle" class="chip full-width active">上层遮挡抑制低云对流: 开启</button>
+          <div id="dynamics-sliders" class="slider-list mt-6"></div>
+          <p class="footnote">基底风向驱动三层共轭流向与平流漂移，垂直风切变按 Ekman 螺线随高度顺转（南半球自动逆转）。</p>
+        </section>
+
+        <section class="hud-section">
           <h2>视角预设（自然物理高度与 FOV）</h2>
           <div id="camera-presets" class="chip-grid cols-2"></div>
           <button id="btn-motion" type="button" class="chip full-width">开启横移测试</button>

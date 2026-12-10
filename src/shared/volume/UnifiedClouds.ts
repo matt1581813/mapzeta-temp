@@ -167,6 +167,211 @@ export interface UnifiedCloudSunPresetSpec {
   readonly sunWarmth: number;
 }
 
+export type UnifiedCloudWeatherPreset =
+  | 'fairWeatherHigh'
+  | 'warmFrontApproach'
+  | 'postColdFront'
+  | 'sunsetAfterglow'
+  | 'marineOvercast';
+
+export interface UnifiedCloudWeatherPresetSpec {
+  readonly id: UnifiedCloudWeatherPreset;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly description: string;
+  readonly recommendedTimePreset: 'noon' | 'sunset6' | 'sunrise' | 'dusk' | 'moonrise' | 'night';
+  readonly settings: Partial<UnifiedCloudSettings>;
+}
+
+export const unifiedCloudWeatherPresets: Readonly<
+  Record<UnifiedCloudWeatherPreset, UnifiedCloudWeatherPresetSpec>
+> = Object.freeze({
+  fairWeatherHigh: Object.freeze({
+    id: 'fairWeatherHigh',
+    label: '高压晴空 · 淡积配羽卷',
+    shortLabel: '高压晴空',
+    description: '对流层中层干沉降晴朗，仅留稀疏午后热力淡积云（CL）与高空 10.2 km 羽状毛卷云（CH）。',
+    recommendedTimePreset: 'noon',
+    settings: Object.freeze({
+      enabled: true,
+      lowCloudEnabled: true,
+      lowCloudRegime: 'cumulusHumilis',
+      coverage: 0.44,
+      densityScale: 1.08,
+      baseAltitudeMetres: 1150,
+      topAltitudeMetres: 2050,
+      weatherPeriodMetres: 36000,
+      vdbBlendWeight: 0.0,
+      midCloudEnabled: false,
+      highCloudEnabled: true,
+      highCloudType: 'cirrusVertebratus',
+      highCirrusAltitudeMetres: 10200,
+      highCirrusCoverage: 0.46,
+      highCirrusDensity: 0.96,
+      highCirrusPeriodMetres: 68000,
+      highCurlStrengthMetres: 32,
+      highDetailErosion: 0.54,
+      windSpeedMetresPerSecond: 5.0,
+      highWindSpeedMetresPerSecond: 28.0,
+      windHeadingDeg: 62.0,
+      windShearDeg: 30.0,
+      convectiveSuppression: true,
+    }),
+  }),
+  warmFrontApproach: Object.freeze({
+    id: 'warmFrontApproach',
+    label: '暖锋渐近 · 三族滑升云序',
+    shortLabel: '暖锋渐近',
+    description: '经典暖锋前部层状叠合（Cs → Ac frontal → Sc），强暖平流风向顺转 42° 与中性岩灰漫射天光。',
+    recommendedTimePreset: 'noon',
+    settings: Object.freeze({
+      enabled: true,
+      lowCloudEnabled: true,
+      lowCloudRegime: 'stratocumulus',
+      coverage: 0.60,
+      densityScale: 0.88,
+      baseAltitudeMetres: 950,
+      topAltitudeMetres: 2400,
+      weatherPeriodMetres: 52000,
+      vdbBlendWeight: 0.0,
+      midCloudEnabled: true,
+      midCloudType: 'altocumulusFrontal',
+      midCloudAltitudeMetres: 4600,
+      midCloudCoverage: 0.72,
+      midCloudDensity: 1.0,
+      midCloudPeriodMetres: 58000,
+      highCloudEnabled: true,
+      highCloudType: 'cirrostratusFibratus',
+      highCirrusAltitudeMetres: 8200,
+      highCirrusCoverage: 0.84,
+      highCirrusDensity: 1.0,
+      highCirrusPeriodMetres: 38000,
+      highCurlStrengthMetres: 65,
+      highDetailErosion: 0.60,
+      windSpeedMetresPerSecond: 8.0,
+      highWindSpeedMetresPerSecond: 40.0,
+      windHeadingDeg: 95.0,
+      windShearDeg: 42.0,
+      convectiveSuppression: true,
+    }),
+  }),
+  postColdFront: Object.freeze({
+    id: 'postColdFront',
+    label: '冷锋后云街 · 辐辏重力波',
+    shortLabel: '冷锋云街',
+    description: '不稳定冷平流在低空排布辐辏云街（CL），中空伴生重力波状高积云，高空残着急流丝缕卷云。',
+    recommendedTimePreset: 'noon',
+    settings: Object.freeze({
+      enabled: true,
+      lowCloudEnabled: true,
+      lowCloudRegime: 'cumulusRadiatus',
+      coverage: 0.52,
+      densityScale: 1.02,
+      baseAltitudeMetres: 950,
+      topAltitudeMetres: 2550,
+      weatherPeriodMetres: 44000,
+      vdbBlendWeight: 0.0,
+      midCloudEnabled: true,
+      midCloudType: 'altocumulusUndulatus',
+      midCloudAltitudeMetres: 5000,
+      midCloudCoverage: 0.48,
+      midCloudDensity: 0.92,
+      midCloudPeriodMetres: 36000,
+      highCloudEnabled: true,
+      highCloudType: 'cirrusJet',
+      highCirrusAltitudeMetres: 9400,
+      highCirrusCoverage: 0.48,
+      highCirrusDensity: 0.96,
+      highCirrusPeriodMetres: 52000,
+      highCurlStrengthMetres: 110,
+      highDetailErosion: 0.58,
+      windSpeedMetresPerSecond: 11.0,
+      highWindSpeedMetresPerSecond: 46.0,
+      windHeadingDeg: 132.0,
+      windShearDeg: 28.0,
+      convectiveSuppression: true,
+    }),
+  }),
+  sunsetAfterglow: Object.freeze({
+    id: 'sunsetAfterglow',
+    label: '晚霞叠层 · 波云羽卷夕照',
+    shortLabel: '晚霞叠层',
+    description: '低太阳角 6° 穿透三层空隙，低层积云吃进暖霞漫射，中层波状高积与高层羽卷拉开垂直金粉阶梯。',
+    recommendedTimePreset: 'sunset6',
+    settings: Object.freeze({
+      enabled: true,
+      lowCloudEnabled: true,
+      lowCloudRegime: 'stratocumulus',
+      coverage: 0.48,
+      densityScale: 0.88,
+      baseAltitudeMetres: 950,
+      topAltitudeMetres: 2400,
+      weatherPeriodMetres: 48000,
+      vdbBlendWeight: 0.0,
+      midCloudEnabled: true,
+      midCloudType: 'altocumulusUndulatus',
+      midCloudAltitudeMetres: 4800,
+      midCloudCoverage: 0.72,
+      midCloudDensity: 0.98,
+      midCloudPeriodMetres: 30000,
+      highCloudEnabled: true,
+      highCloudType: 'cirrusVertebratus',
+      highCirrusAltitudeMetres: 10200,
+      highCirrusCoverage: 0.74,
+      highCirrusDensity: 1.02,
+      highCirrusPeriodMetres: 72000,
+      highCurlStrengthMetres: 35,
+      highDetailErosion: 0.52,
+      windSpeedMetresPerSecond: 6.0,
+      highWindSpeedMetresPerSecond: 34.0,
+      windHeadingDeg: 78.0,
+      windShearDeg: 34.0,
+      convectiveSuppression: true,
+    }),
+  }),
+  marineOvercast: Object.freeze({
+    id: 'marineOvercast',
+    label: '层积阴幕 · 多层闭合灰天',
+    shortLabel: '层积阴幕',
+    description: '厚实连续蔽光层云幕（CL）叠合综合中云与毛卷层云，呈现 Two-stream 中性岩灰漫射光照。',
+    recommendedTimePreset: 'noon',
+    settings: Object.freeze({
+      enabled: true,
+      lowCloudEnabled: true,
+      lowCloudRegime: 'stratusOvercast',
+      coverage: 0.82,
+      densityScale: 0.74,
+      baseAltitudeMetres: 650,
+      topAltitudeMetres: 2350,
+      weatherPeriodMetres: 88000,
+      vdbBlendWeight: 0.0,
+      midCloudEnabled: true,
+      midCloudType: 'synopticMid',
+      midCloudAltitudeMetres: 5200,
+      midCloudCoverage: 0.74,
+      midCloudDensity: 1.0,
+      midCloudPeriodMetres: 48000,
+      highCloudEnabled: true,
+      highCloudType: 'cirrostratusFibratus',
+      highCirrusAltitudeMetres: 8600,
+      highCirrusCoverage: 0.78,
+      highCirrusDensity: 1.0,
+      highCirrusPeriodMetres: 42000,
+      highCurlStrengthMetres: 120,
+      highDetailErosion: 0.62,
+      windSpeedMetresPerSecond: 9.0,
+      highWindSpeedMetresPerSecond: 36.0,
+      windHeadingDeg: 52.0,
+      windShearDeg: 24.0,
+      convectiveSuppression: true,
+    }),
+  }),
+});
+
+export const unifiedCloudWeatherPresetList: readonly UnifiedCloudWeatherPresetSpec[] = Object.freeze(
+  Object.values(unifiedCloudWeatherPresets)
+);
+
 export const unifiedCloudSunPresets: Readonly<Record<UnifiedCloudSunPreset, UnifiedCloudSunPresetSpec>> =
   Object.freeze({
     harborMarine: Object.freeze({
@@ -438,6 +643,12 @@ export interface UnifiedCloudSettings {
   readonly highGroundBounceGain: number;
   /** Independent upper-troposphere jet-stream wind speed in m/s [0, 100]. */
   readonly highWindSpeedMetresPerSecond: number;
+  /** Shared boundary-layer synoptic flow heading azimuth in degrees [0, 360) (0=north, 90=east). */
+  readonly windHeadingDeg: number;
+  /** Total vertical Ekman directional wind shear from CL to CH in degrees [-90, 90] (flips sign in Southern Hemisphere). */
+  readonly windShearDeg: number;
+  /** Suppress shallow daytime thermal cumulus (CL=0..2) beneath optically shaded CM/CH decks using overhead transmittance. */
+  readonly convectiveSuppression: boolean;
   /** Active physical or stylized solar optics preset identifier. */
   readonly sunPreset: UnifiedCloudSunPreset;
   /** Solar disk angular radius multiplier relative to 0.2666 deg [0.5, 3.0] (1.0 = exact astronomy). */
@@ -527,6 +738,9 @@ export const defaultUnifiedCloudSettings: UnifiedCloudSettings = Object.freeze({
   highSkyAmbientGain: 1.0,
   highGroundBounceGain: 1.0,
   highWindSpeedMetresPerSecond: 0.0,
+  windHeadingDeg: 67.4,
+  windShearDeg: 36.0,
+  convectiveSuppression: true,
   sunPreset: 'harborMarine',
   sunAngularScale: 1.0,
   sunCoronaScale: 1.0,
@@ -769,6 +983,19 @@ export function normalizeUnifiedCloudSettings(
       0.0,
       100.0
     ),
+    windHeadingDeg: (() => {
+      const raw = input.windHeadingDeg;
+      if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+        return base.windHeadingDeg;
+      }
+      const wrapped = ((raw % 360) + 360) % 360;
+      return wrapped >= 360 ? 0 : wrapped;
+    })(),
+    windShearDeg: clampNumber(input.windShearDeg, base.windShearDeg, -90.0, 90.0),
+    convectiveSuppression:
+      typeof input.convectiveSuppression === 'boolean'
+        ? input.convectiveSuppression
+        : base.convectiveSuppression,
     sunPreset,
     sunAngularScale: clampNumber(input.sunAngularScale, base.sunAngularScale, 0.5, 3.0),
     sunCoronaScale: clampNumber(input.sunCoronaScale, base.sunCoronaScale, 0.2, 2.2),

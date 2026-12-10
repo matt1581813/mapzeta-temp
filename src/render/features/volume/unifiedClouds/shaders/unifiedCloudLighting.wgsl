@@ -43,47 +43,6 @@ fn ucMultiScatterDirect(tau: f32, cosTheta: f32, msGain: f32, heightFrac: f32, m
   return sum + highOrderDiffuse + deepSlab;
 }
 
-// Ultra-light 1-tap macro overcast occlusion (1 weather fetch, ZERO triplanar loop / turbulence / 3D textures!).
-// Keeps hot raymarch register count lean while physically blocking direct low-sun rays under closed overcast decks.
-fn ucFarDeckCoverage(qFar: vec3f, dhFar: f32, distFar: f32) -> f32 {
-  let n = ucUnitUpAt(qFar);
-  let targetCov = ucLowTargetCoverage(n);
-  let surfD = ucSurfaceDelta(qFar, dhFar);
-  let effCov = clamp(targetCov * ucLowHorizonFade(surfD, targetCov), 0.0, 1.0);
-  if (effCov <= 0.04) {
-    return 0.0;
-  }
-  let an = abs(n);
-  var faceAxis = 2u;
-  var delta2 = surfD.xy;
-  if (an.x >= an.y && an.x >= an.z) {
-    faceAxis = 0u;
-    delta2 = surfD.yz;
-  } else if (an.y >= an.x && an.y >= an.z) {
-    faceAxis = 1u;
-    delta2 = surfD.zx;
-  }
-  let deck = ucSampleFaceDeckAt(delta2, faceAxis);
-  let regime = i32(uc.lowRegime.x + 0.5);
-  let macroPot = ucLowMacroPotential(surfD, n, distFar * uc.mapScale.w).x;
-  if (regime >= 3) {
-    if (effCov >= 0.96) {
-      return mix(0.62, 1.0, deck);
-    }
-    let cNorm = clamp(effCov / 0.96, 0.0, 1.0);
-    let cCurve = mix(cNorm, sqrt(cNorm), 0.16);
-    let critLo = select(select(0.76, 0.78, regime == 4), 0.84, regime == 5);
-    let crit = mix(critLo, -0.06, cCurve);
-    let rampW = select(select(0.28, 0.42, regime == 4), 0.24, regime == 5);
-    let ruffleSpan = select(select(0.30, 0.40, regime == 4), 0.20, regime == 5);
-    return smoothstep(crit, crit + rampW, macroPot + (deck - 0.45) * ruffleSpan);
-  }
-  let clustered = clamp(deck + (macroPot - 0.50) * 0.30, 0.0, 1.0);
-  let convCurve = mix(effCov, sqrt(effCov), 0.24);
-  let thresh = 1.0 - mix(0.0, 0.94, convCurve);
-  return mzRemap(mix(clustered, 1.0, 0.44), thresh, thresh + 0.44);
-}
-
 // Jittered exponential cone shadow march (starts tight at 20 m to carve crisp cauliflower & underside self-shadows,
 // reaches out to ~2.2 km for realistic inter-cloud shading & undulating dark cloud bases).
 // Single-path lean ucEvaluateShadowSigma cuts 3D reads in half with ZERO extra VGPR or function duplication:
@@ -101,7 +60,8 @@ fn ucShadowConeDepth(
   nearWeather: UcMacroWeather,
   hasNearWeather: bool,
   allowFarOcc: bool,
-  tauEarlyBreak: f32
+  tauEarlyBreak: f32,
+  convSupp: f32
 ) -> vec2f {
   let rAxis = mzBasisRight(lightDir);
   let uAxis = cross(lightDir, rAxis);
@@ -146,7 +106,7 @@ fn ucShadowConeDepth(
     let sample3d = i < 5u;
     let probeFp = max(footprintM, select(24.0 + d * 0.04, footprintM, useFine));
     let reuseW = hasNearWeather && i <= 2u;
-    let s = ucEvaluateShadowSigma(q, h, dh, probeFp, length(q), useFine, sampleCurl, sample3d, nearWeather, reuseW);
+    let s = ucEvaluateShadowSigma(q, h, dh, probeFp, length(q), useFine, sampleCurl, sample3d, nearWeather, reuseW, convSupp);
     let contrib = s * widths[i];
     tauTotal += contrib;
     if (i < 3u) {
@@ -217,10 +177,13 @@ fn ucAnalyticOneLight(
   let directT = ucSampleTransmittance(hKm, muLight);
   let directRad = directT * lightColor * lightLux * select(highSunTrans, 1.0, isLunar);
   let skyUnit = ucSampleSkyIrradiance(hKm, muLight);
-  // Under bright optically thick high-altitude decks, overhead forward-scattered sky dome lifts diffuse ambient fill
-  // so sparse shadowed low cumulus below maintain natural luminous tone instead of turning flat charcoal.
-  let highDiffBoost = select(1.0 + (1.0 - highSunTrans) * 0.52, 1.0, isLunar);
-  var skyIrr = skyUnit * lightColor * lightLux * highDiffBoost;
+  // Two-stream overhead cloud-deck diffuse coupling (branchless, zero extra texture fetches; exact identity when highSunTrans == 1.0).
+  let overDeck = select(clamp((1.0 - highSunTrans) * 1.42857, 0.0, 1.0), 0.0, isLunar);
+  let skyBase = skyUnit * lightColor * lightLux * (1.0 + overDeck * 0.38);
+  let lowWarm = 1.0 - smoothstep(0.04, 0.26, max(0.0, muLight));
+  let dtNorm = directT / max(1e-4, max(directT.r, max(directT.g, directT.b)));
+  let canopyTint = mix(vec3f(0.98, 0.99, 1.02), dtNorm * vec3f(1.04, 0.96, 0.90), lowWarm * 0.58);
+  var skyIrr = mix(skyBase, vec3f(mzLuma(skyBase)) * canopyTint, overDeck * mix(0.68, 0.78, lowWarm));
   let lowMoon = select(0.0, 1.0 - smoothstep(0.06, 0.34, max(0.0, muLight)), isLunar);
   if (isLunar) {
     let rawLuma = mzLuma(skyIrr);
@@ -247,7 +210,8 @@ fn ucAnalyticOneLight(
       let effTaps = select(tapCount, min(tapCount, 4u), curT < 0.25 || heroTrim);
       let tauBreak = select(42.0, 26.0, curT < 0.25);
       depthPair = ucShadowConeDepth(
-        relPos, lightDir, footprintM, jitter, effTaps, fineTaps, nearWeather, hasNearWeather, !isLunar, tauBreak
+        relPos, lightDir, footprintM, jitter, effTaps, fineTaps, nearWeather, hasNearWeather, !isLunar, tauBreak,
+        ucConvectiveSuppression(highSunTrans)
       ) * shallowFade;
     }
     let vdbLightMatch = (!isLunar && uc.sunDirLux.w > 0.0) || (isLunar && uc.sunDirLux.w <= 0.0);
@@ -356,8 +320,9 @@ fn ucAnalyticOneLight(
       skyFactor *= mix(1.0, duskSculpt, duskWrap * 0.85);
     }
   }
-  var cavityTint = mix(vec3f(1.0), vec3f(0.82, 0.90, 1.15), highDay * (1.0 - min(1.0, skyFactor)) * 0.68);
-  cavityTint = mix(cavityTint, vec3f(0.90, 0.92, 1.10), twilight * (1.0 - min(1.0, skyFactor)) * 0.48);
+  let blueSkyWeight = 1.0 - overDeck * 0.65;
+  var cavityTint = mix(vec3f(1.0), vec3f(0.82, 0.90, 1.15), highDay * (1.0 - min(1.0, skyFactor)) * 0.68 * blueSkyWeight);
+  cavityTint = mix(cavityTint, vec3f(0.90, 0.92, 1.10), twilight * (1.0 - min(1.0, skyFactor)) * 0.48 * blueSkyWeight);
   if (duskWrap > 0.001) {
     cavityTint = mix(cavityTint, vec3f(0.74, 0.90, 1.26), duskWrap * (1.0 - min(1.0, skyFactor * 0.75)) * 0.55);
   }
@@ -371,7 +336,7 @@ fn ucAnalyticOneLight(
   if (uc.cloudExtra.x > 0.001) {
     let gndSunT = ucSampleTransmittance(0.0, muLight);
     let gndSky = ucSampleSkyIrradiance(0.0, muLight);
-    let cloudShadowAtten = 1.0 - 0.42 * eval.macroCov;
+    let cloudShadowAtten = (1.0 - 0.42 * eval.macroCov) * select(highSunTrans, 1.0, isLunar);
     let gndIrr = (gndSunT * max(0.0, muLight) * cloudShadowAtten + gndSky) * lightColor * lightLux;
     let baseVis = exp(-eval.heightFrac * 2.3) * mix(1.0, 0.56, eval.dimProfile * eval.heightFrac) *
       mix(1.0, mix(0.78, 1.24, puffOpen), baseZone);
@@ -409,7 +374,10 @@ fn ucEvaluateAnalyticLighting(
     let hUp = uc.cameraUp.w + dhUp;
     let sUp = select(
       0.0,
-      ucEvaluateShadowSigma(qUp, hUp, dhUp, max(footprintM, 34.0), length(qUp), false, false, true, nearWeather, hasNearWeather),
+      ucEvaluateShadowSigma(
+        qUp, hUp, dhUp, max(footprintM, 34.0), length(qUp), false, false, true, nearWeather, hasNearWeather,
+        ucConvectiveSuppression(highSunTrans)
+      ),
       hUp <= uc.shell.y
     );
     skyVis = mix(0.66, 1.0, exp(-sUp * 145.0));

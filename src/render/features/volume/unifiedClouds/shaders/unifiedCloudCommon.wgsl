@@ -71,7 +71,7 @@ struct UcCloudShell {
   skyDay: vec4f,
   // moonCtrl: moonGain, moonSkyGain, globalBandIndex (1=mid, 2=high), pad
   moonCtrl: vec4f,
-  // reserved for per-shell Phase-B planetary climate forcing (keeps 320-byte stride)
+  // reserved: xy = (cosYaw, sinYaw) world-locked Ekman wind-shear UV basis; zw reserved for Phase-B climate forcing.
   reserved: vec4f,
 };
 
@@ -161,7 +161,7 @@ struct UnifiedCloudUniforms {
   lowWaveC: vec4f,
   // Solar optics & style controls:
   //   sunOpticsA = (angularScale, coronaScale, coronaIntensity, bloomIntensity)
-  //   sunOpticsB = (hazeBias, warmth, 0, 0)
+  //   sunOpticsB = (hazeBias, warmth, cosLowYaw, sinLowYaw)
   sunOpticsA: vec4f,
   sunOpticsB: vec4f,
   // Lunar optics & style controls:
@@ -171,7 +171,7 @@ struct UnifiedCloudUniforms {
   moonOpticsB: vec4f,
   // Phase-B global cloud map controls: (readyAndEnabled, globalBlend, climateDrive, lonOffsetRad).
   globalCloud: vec4f,
-  // Exact Float64-wrapped isometric polar-cap macro phase for low clouds (xy = ECEF x/y frac).
+  // Low-cloud polar macro phase (xy = rotated ECEF x/y frac), daytime convective suppression strength (z), pad (w).
   lowPolarPhase: vec4f,
   // Extensible stratified curved-shell cloud layers: slot 0 = mid (CM), slot 1 = high (CH).
   shells: array<UcCloudShell, 2>,

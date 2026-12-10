@@ -90,6 +90,17 @@ fn ucShellMacroMercPhase(shell: UcCloudShell) -> vec4f {
   return vec4f(shell.macroMerc.xy, shell.phaseMerc.z, shell.scale.y);
 }
 
+fn ucShellMercUv(surfD: vec3f, shell: UcCloudShell) -> vec2f {
+  let dE = dot(surfD, uc.localEast.xyz);
+  let dS = -dot(surfD, uc.localNorth.xyz);
+  let locScale = shell.phaseMerc.z * clamp(1.0 - 0.5 * uc.localNorth.w * dS, 0.72, 1.38);
+  return shell.phaseMerc.xy + mzRotate2(vec2f(dE, dS), shell.reserved.xy) * (locScale * shell.scale.x);
+}
+
+fn ucShellPolarUv(surfD: vec3f, shell: UcCloudShell) -> vec2f {
+  return shell.polarPhase.xy + mzRotate2(surfD.xy, shell.reserved.xy) * shell.scale.x;
+}
+
 fn ucShellEffectiveMacroUv(surfD: vec3f, shell: UcCloudShell, poleW: f32) -> vec2f {
   if (poleW > 0.5) {
     return ucHighPolarUv(surfD, shell.polarPhase.zw, shell.scale.y);
@@ -225,17 +236,28 @@ fn ucEvalLowLattice(mUv: vec2f, synRg: vec2f) -> vec2f {
 // Singularity-free, aperiodic spherical mesoscale potential: isometric polar caps eliminate sec(lat) compression,
 // synoptic warp breaks low-altitude tiling, and global 4K satellite cloud probability dominates from stratosphere to orbit
 // (bypassed entirely in the near low-altitude hot path to avoid per-step atan2/asin cost).
+fn ucLowMercUv(surfD: vec3f, phaseVec: vec4f) -> vec2f {
+  let dE = dot(surfD, uc.localEast.xyz);
+  let dS = -dot(surfD, uc.localNorth.xyz);
+  let locScale = phaseVec.z * clamp(1.0 - 0.5 * uc.localNorth.w * dS, 0.72, 1.38);
+  return phaseVec.xy + mzRotate2(vec2f(dE, dS), uc.sunOpticsB.zw) * (locScale * phaseVec.w);
+}
+
+fn ucLowPolarUv(surfD: vec3f, polarXY: vec2f, invPeriod: f32) -> vec2f {
+  return polarXY + mzRotate2(surfD.xy, uc.sunOpticsB.zw) * invPeriod;
+}
+
 fn ucLowMacroPotential(surfD: vec3f, n: vec3f, footprintM: f32) -> vec2f {
   let poleW = ucPolarBlend(n);
   let synRg = ucSampleSynopticWarp(surfD, n);
   var latPot: vec2f;
   if (poleW <= 0.001) {
-    latPot = ucEvalLowLattice(ucHighUe59Uv(surfD, uc.lowMacroPhase), synRg);
+    latPot = ucEvalLowLattice(ucLowMercUv(surfD, uc.lowMacroPhase), synRg);
   } else if (poleW >= 0.999) {
-    latPot = ucEvalLowLattice(ucHighPolarUv(surfD, uc.lowPolarPhase.xy, uc.lowMacroPhase.w), synRg);
+    latPot = ucEvalLowLattice(ucLowPolarUv(surfD, uc.lowPolarPhase.xy, uc.lowMacroPhase.w), synRg);
   } else {
-    let pMerc = ucEvalLowLattice(ucHighUe59Uv(surfD, uc.lowMacroPhase), synRg);
-    let pPole = ucEvalLowLattice(ucHighPolarUv(surfD, uc.lowPolarPhase.xy, uc.lowMacroPhase.w), synRg);
+    let pMerc = ucEvalLowLattice(ucLowMercUv(surfD, uc.lowMacroPhase), synRg);
+    let pPole = ucEvalLowLattice(ucLowPolarUv(surfD, uc.lowPolarPhase.xy, uc.lowMacroPhase.w), synRg);
     latPot = mix(pMerc, pPole, poleW);
   }
   if (uc.globalCloud.x < 0.5 || uc.globalCloud.y <= 0.005) {
@@ -327,9 +349,28 @@ fn ucBuildMacroWeather(
   }
 
   // Small convective cumulus regimes (0=humilis, 1=mediocris, 2=congestus):
-  let clusterCenter = select(0.48, 0.56, regime == 2);
-  let clusterBias = select(select(0.24, 0.30, regime == 1), 0.42, regime == 2);
-  let clusteredDeck = clamp(deckSignal + (macroPot.x - clusterCenter) * clusterBias, 0.0, 1.0);
+  // Combine 4 existing spatial octaves (0 extra fetches) for natural power-law cumulus sizing:
+  // moist broad patches merge into wide hero pads, mid bands form distinct medium cumulus,
+  // and drier fringes trigger only on sharp raw.y peaks as small detached fractus wisps.
+  let broadEnv = clamp(macroRaw.x * 0.56 + macroPot.x * 0.44, 0.0, 1.0);
+  let broadPatch = smoothstep(0.24, 0.76, broadEnv);
+  let smallCell = raw.x * 0.52 + raw.y * 0.48;
+  let strayWisp = pow(clamp(raw.y * 0.72 + macroRaw.y * 0.28, 0.0, 1.0), 1.45) * 0.38;
+  // Gently lift the dry-fringe floor and soften clustering only at low coverage (< 0.42) so sparse skies
+  // do not empty out to a single puff when looking across a broadPatch trough, while mid/high coverage stays untouched.
+  let lowCovLift = 1.0 - smoothstep(0.18, 0.42, effCov);
+  let multiScaleDeck = clamp(
+    mix(
+      smallCell * 0.80 + strayWisp + 0.055 + lowCovLift * 0.21,
+      0.42 + raw.x * 0.50 + raw.y * 0.24 + (macroRaw.x - 0.42) * 0.46,
+      broadPatch
+    ),
+    0.0,
+    1.0
+  );
+  let clusterCenter = select(0.49, 0.56, regime == 2);
+  let clusterBias = select(select(0.33, 0.38, regime == 1), 0.46, regime == 2) * (1.0 - lowCovLift * 0.36);
+  let clusteredDeck = clamp(multiScaleDeck + (macroPot.x - clusterCenter) * clusterBias, 0.0, 1.0);
   let effConvCov = select(
     effCov,
     mix(effCov * 0.78, effCov, smoothstep(0.82, 1.0, effCov)),
@@ -341,19 +382,25 @@ fn ucBuildMacroWeather(
   let cov = mzRemap(mix(clusteredDeck, 1.0, filterW), threshold, threshold + filterW);
 
   let rawType = clamp(smoothstep(0.06, 0.78, towerSignal) * mix(0.48, 1.14, effConvCov), 0.0, 1.0);
+  let humilisType = clamp(pow(rawType, 1.15) * 0.58 * mix(0.42, 1.24, broadPatch) + 0.04, 0.04, 0.68);
   let cloudType = select(
-    select(rawType, clamp(rawType * 1.18 + macroPot.x * 0.22, 0.0, 1.0), regime == 2),
-    clamp(rawType * 0.42 + 0.12, 0.0, 0.45),
+    select(rawType * mix(0.68, 1.16, broadPatch), clamp(rawType * 1.18 + macroPot.x * 0.22, 0.0, 1.0), regime == 2),
+    humilisType,
     regime == 0
   );
   let densityBias = mix(0.74, 1.24, smoothstep(0.14, 0.82, max(clusteredDeck, towerSignal)));
-  // Physically staggered LCL base: moist thick convective cores sit lower (-160 m); smaller/drier clouds sit +320 m higher!
-  let baseSpread = select(360.0, 260.0, regime == 0);
-  let mainBaseM = (lclTerrace - 0.38) * baseSpread + sizeDropM + (1.0 - smoothstep(0.15, 0.70, cov)) * 150.0;
-  // Secondary higher-altitude detrained puffs / WMO CL=8 upper shelf (spatially shifted via rotated macroRaw!).
+  // Physically staggered LCL base: fair-weather Cu humilis share a noticeably steadier mixed-layer LCL plane,
+  // while taller mediocris/congestus retain deeper moist-core base drops.
+  let baseSpread = select(320.0, 155.0, regime == 0);
+  let baseSizeDrop = select(sizeDropM, sizeDropM * 0.52, regime == 0);
+  let thinLiftM = select(140.0, 82.0, regime == 0);
+  let mainBaseM = (lclTerrace - 0.38) * baseSpread + baseSizeDrop + (1.0 - smoothstep(0.15, 0.70, cov)) * thinLiftM;
+  // Secondary higher-altitude detrained puffs / WMO CL=8 upper shelf biased near larger convective clusters
+  // so small isolated humilis do not sprout floating equal-sized satellite beads.
   let subSig = clamp(macroRaw.y * 0.58 + macroRaw.x * 0.42 + (macroPot.y - 0.48) * 0.26, 0.0, 1.0);
   let subThresh = 1.0 - mix(0.0, 0.72, mix(effConvCov, sqrt(effConvCov), 0.16));
-  let subCov = mzRemap(subSig, subThresh, subThresh + 0.32) * select(0.76, 0.56, regime == 0);
+  let subClusterMask = mix(0.32, 1.0, broadPatch);
+  let subCov = mzRemap(subSig, subThresh, subThresh + 0.32) * select(0.76, 0.38, regime == 0) * subClusterMask;
   let subBaseM = tierStepM + (macroPot.y - 0.45) * 180.0;
   return UcMacroWeather(cov, cloudType, densityBias, mainBaseM, subCov, subBaseM);
 }
@@ -816,7 +863,8 @@ fn ucHighSunTransmittance(relPos: vec3f, hM: f32, up: vec3f, lightDir: vec3f) ->
     return 1.0;
   }
   let muL = dot(up, lightDir);
-  if (muL <= 0.05) {
+  let sunGate = smoothstep(-0.025, 0.055, muL);
+  if (sunGate <= 0.002) {
     return 1.0;
   }
   let orbFade = ucHighOrbitalFade();
@@ -838,8 +886,8 @@ fn ucHighSunTransmittance(relPos: vec3f, hM: f32, up: vec3f, lightDir: vec3f) ->
     let shUp = ucUnitUpAt(pSh);
     let shPoleW = ucPolarBlend(shUp);
     let shSurfD = ucSurfaceDelta(pSh, hShell - uc.cameraUp.w);
-    let uv0 = ucHighUe59Uv(shSurfD, ucShellMercPhase(shell));
-    let uv0P = ucHighPolarUv(shSurfD, shell.polarPhase.xy, shell.scale.x);
+    let uv0 = ucShellMercUv(shSurfD, shell);
+    let uv0P = ucShellPolarUv(shSurfD, shell);
     let rot45 = ucShellHasFlag(shell, UC_SHELL_FLAG_ROT45);
     let sUv = select(uv0, vec2f(uv0.x + uv0.y, uv0.y - uv0.x), rot45);
     let sUvP = select(uv0P, vec2f(uv0P.x + uv0P.y, uv0P.y - uv0P.x), rot45);
@@ -887,5 +935,113 @@ fn ucHighSunTransmittance(relPos: vec3f, hM: f32, up: vec3f, lightDir: vec3f) ->
   }
   totalTau *= orbFade;
   let airSun = min(1.0 / sqrt(muL * muL + 0.05), 3.8);
-  return clamp(exp(-totalTau * airSun * 1.18), 0.30, 1.0);
+  let rawT = clamp(exp(-totalTau * airSun * 1.18), 0.30, 1.0);
+  return mix(1.0, rawT, sunGate);
+}
+
+// Ultra-light 1-tap macro low-cloud coverage helper shared by march overcast occlusion and curved-shell coupling
+// (1 weather texture fetch + analytic macro wave, ZERO triplanar loop / turbulence / 3D textures).
+fn ucFarDeckCoverage(qFar: vec3f, dhFar: f32, distFar: f32) -> f32 {
+  let n = ucUnitUpAt(qFar);
+  let targetCov = ucLowTargetCoverage(n);
+  let surfD = ucSurfaceDelta(qFar, dhFar);
+  let effCov = clamp(targetCov * ucLowHorizonFade(surfD, targetCov), 0.0, 1.0);
+  if (effCov <= 0.04) {
+    return 0.0;
+  }
+  let an = abs(n);
+  var faceAxis = 2u;
+  var delta2 = surfD.xy;
+  if (an.x >= an.y && an.x >= an.z) {
+    faceAxis = 0u;
+    delta2 = surfD.yz;
+  } else if (an.y >= an.x && an.y >= an.z) {
+    faceAxis = 1u;
+    delta2 = surfD.zx;
+  }
+  let deck = ucSampleFaceDeckAt(delta2, faceAxis);
+  let regime = i32(uc.lowRegime.x + 0.5);
+  let macroPot = ucLowMacroPotential(surfD, n, distFar * uc.mapScale.w).x;
+  if (regime >= 3) {
+    if (effCov >= 0.96) {
+      return mix(0.62, 1.0, deck);
+    }
+    let cNorm = clamp(effCov / 0.96, 0.0, 1.0);
+    let cCurve = mix(cNorm, sqrt(cNorm), 0.16);
+    let critLo = select(select(0.76, 0.78, regime == 4), 0.84, regime == 5);
+    let crit = mix(critLo, -0.06, cCurve);
+    let rampW = select(select(0.28, 0.42, regime == 4), 0.24, regime == 5);
+    let ruffleSpan = select(select(0.30, 0.40, regime == 4), 0.20, regime == 5);
+    return smoothstep(crit, crit + rampW, macroPot + (deck - 0.45) * ruffleSpan);
+  }
+  let clustered = clamp(deck + (macroPot - 0.50) * 0.30, 0.0, 1.0);
+  let convCurve = mix(effCov, sqrt(effCov), 0.24);
+  let thresh = 1.0 - mix(0.0, 0.94, convCurve);
+  return mzRemap(mix(clustered, 1.0, 0.44), thresh, thresh + 0.44);
+}
+
+// Ultra-lean single-layer transmittance through upper ice shell `uc.shells[1]` (CH -> CM coupling).
+// Avoids inlining the multi-shell kernel loop + 2x2 Voronoi shadow field into composite fragment registers (1 texture tap).
+fn ucUpperIceShellTransmittance(relPos: vec3f, hM: f32, up: vec3f, lightDir: vec3f) -> f32 {
+  let shell = uc.shells[1];
+  if (!ucShellIsActive(shell)) {
+    return 1.0;
+  }
+  let hShell = shell.geom.x;
+  let muL = dot(up, lightDir);
+  let sunGate = smoothstep(-0.025, 0.055, muL);
+  if (hM >= hShell - 120.0 || sunGate <= 0.002) {
+    return 1.0;
+  }
+  let dtSun = min((hShell - hM) / max(0.16, muL), 65000.0);
+  let pSh = relPos + lightDir * dtSun;
+  let shUp = ucUnitUpAt(pSh);
+  let shPoleW = ucPolarBlend(shUp);
+  let shSurfD = ucSurfaceDelta(pSh, hShell - uc.cameraUp.w);
+  let uv0 = ucShellMercUv(shSurfD, shell);
+  let uv0P = ucShellPolarUv(shSurfD, shell);
+  let rot45 = ucShellHasFlag(shell, UC_SHELL_FLAG_ROT45);
+  let tex = ucShellSampleTex(
+    shell.scale.w,
+    select(uv0, vec2f(uv0.x + uv0.y, uv0.y - uv0.x), rot45),
+    select(uv0P, vec2f(uv0P.x + uv0P.y, uv0P.y - uv0P.x), rot45),
+    shPoleW,
+    4.2
+  );
+  let chVal = ucShellPickChannel(tex, shell.vertical.w);
+  let effCov = ucHighTargetCoverage(shUp, shell.geom.y);
+  let tau = (chVal * chVal) * shell.optics.x * shell.geom.z * shell.optics.w * effCov * 0.46;
+  let airSun = min(1.0 / sqrt(muL * muL + 0.05), 3.8);
+  return mix(1.0, clamp(exp(-tau * airSun * 1.18), 0.34, 1.0), sunGate * ucHighOrbitalFade());
+}
+
+// Lean spherical-limb grazing transmittance through the distant low-cloud shell (CL -> CM/CH twilight shadow).
+// Single face-projected weather fetch (no macro harmonic table inline), strictly skipped whenever muL >= -0.006.
+fn ucLowLimbSunTransmittance(relPos: vec3f, hAltM: f32, muL: f32, lDir: vec3f) -> f32 {
+  let targetCov = select(uc.cloudShape.x, uc.cloudExtra.z, uc.cloudExtra.z >= 0.0);
+  if (uc.highFlags.x < 0.5 || muL >= -0.006 || targetCov <= 0.05 || hAltM <= uc.shell.y + 150.0) {
+    return 1.0;
+  }
+  let rBot = uc.planet.x;
+  let rCloud = rBot + hAltM;
+  let bPerp2 = rCloud * rCloud * max(0.0, 1.0 - muL * muL);
+  let rLowTop = rBot + uc.shell.y;
+  if (bPerp2 >= rLowTop * rLowTop) {
+    return 1.0;
+  }
+  let rLowMid = rBot + mix(uc.shell.x, uc.shell.y, 0.62);
+  let hitR2 = max(bPerp2, rLowMid * rLowMid);
+  let dLow = min(max(0.0, -rCloud * muL - sqrt(max(0.0, hitR2 - bPerp2))), 260000.0);
+  let qLow = relPos + lDir * dLow;
+  let n = ucUnitUpAt(qLow);
+  let surfD = ucSurfaceDelta(qLow, ucHeightDelta(qLow));
+  let an = abs(n);
+  let useX = an.x >= an.y && an.x >= an.z;
+  let useY = !useX && an.y >= an.z;
+  let faceAxis = select(select(2u, 1u, useY), 0u, useX);
+  let delta2 = select(select(surfD.xy, surfD.zx, useY), surfD.yz, useX);
+  let covLow = clamp(ucSampleFaceDeckAt(delta2, faceAxis) * targetCov * 1.45, 0.0, 1.0);
+  let penDepth = smoothstep(0.0, 900.0, rLowTop - sqrt(bPerp2));
+  let occ = smoothstep(0.18, 0.84, covLow) * penDepth * smoothstep(-0.006, -0.022, muL);
+  return mix(1.0, 0.42, occ);
 }

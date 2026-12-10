@@ -75,7 +75,7 @@ fn ucShellApplyAerial(
   let ozMid = ucAtmDensity(hMid).z;
   let extExact = uc.rayleigh.rgb * rhoR + uc.mieExtinction.rgb * rhoM + uc.ozoneExtinction.rgb * ozMid;
   let extLuma = mzLuma(extExact);
-  let extSoft = mix(extExact, vec3f(extLuma), smoothstep(20.0, 82.0, distKm) * 0.84);
+  let extSoft = mix(extExact, vec3f(extLuma), smoothstep(20.0, 82.0, distKm) * 0.48);
   let specT = exp(-extSoft * distKm);
 
   var inScat = apNear;
@@ -274,8 +274,8 @@ fn ucShellEvalDensity(
   let texSlot = shell.scale.w;
   let texDims = ucShellTexDimsX(texSlot);
   let lod = ucShellComputeLod(dist, effInvP, viewMu, texDims);
-  let uv0 = ucHighUe59Uv(surfD, phaseVec);
-  let uv0P = ucHighPolarUv(surfD, shell.polarPhase.xy, invPeriod);
+  let uv0 = ucShellMercUv(surfD, shell);
+  let uv0P = ucShellPolarUv(surfD, shell);
   let mUv = ucShellEffectiveMacroUv(surfD, shell, poleW);
 
   let macroState = select(ucShellEvalMacroState(shell, mUv, up, length(surfD), dist), macroStateIn, hasHoisted);
@@ -453,17 +453,57 @@ fn ucShellEvalDensity(
   return UcShellSample(max(0.0, tauBase * denScale), rel, macroEnv, detFbm);
 }
 
+// Altitude-dependent geometric Earth-horizon twilight envelope producing natural vertical afterglow lag
+// (CM at ~4.8 km dips into shadow earlier near -2.2 deg while CH at ~9.4 km still catches soft pink-gold light)
+// and preventing low-sun auto-exposure gain boost from clipping upper curved shells to flat yellow-white.
+fn ucShellSolarTwilight(hKm: f32, muL: f32) -> f32 {
+  let dipMu = -sqrt(max(0.0, 2.0 * hKm / max(1.0, uc.planet.x * 0.001)));
+  let geomTw = smoothstep(-0.014, 0.088, muL - dipMu);
+  let autoEvBalance = mix(0.20, 1.0, smoothstep(-0.01, 0.24, muL));
+  return geomTw * autoEvBalance;
+}
+
+// Effective Two-stream 2-pi lower-hemisphere albedo blending terrain reflectance with sunlit low-cloud tops
+// (0 extra texture reads; hemisphere-wide bounce seen from 4.6-10.2 km is naturally governed by macroscopic coverage).
+fn ucShellLowerAlbedo(hAltM: f32) -> vec3f {
+  let lowCov = clamp(select(uc.cloudShape.x, uc.cloudExtra.z, uc.cloudExtra.z >= 0.0), 0.0, 1.0);
+  let lowWeight = select(0.0, lowCov * 0.78, uc.highFlags.x > 0.5 && hAltM > uc.shell.x);
+  return mix(uc.groundAlbedo.rgb, vec3f(0.62, 0.61, 0.60), lowWeight);
+}
+
+// Evaluate cross-layer incoming transmittance once at the single shell-crossing call site:
+//   x = upper CH ice-shell transmittance onto CM (1.0 for CH), y = distant CL spherical-limb twilight transmittance.
+fn ucShellCrossLayerTrans(relP: vec3f, hAltM: f32, up: vec3f, isIce: bool) -> vec2f {
+  let useSun = uc.sunDirLux.w > 0.0;
+  if (!useSun && uc.moonDirLux.w <= 0.0) {
+    return vec2f(1.0);
+  }
+  let lDir = select(uc.moonDirLux.xyz, uc.sunDirLux.xyz, useSun);
+  var aboveT = 1.0;
+  if (!isIce && uc.highFlags.z > 1.5) {
+    let rawT = ucUpperIceShellTransmittance(relP, hAltM, up, lDir);
+    aboveT = select(mix(1.0, rawT, 0.72), rawT, useSun);
+  }
+  var limbT = 1.0;
+  if (useSun) {
+    limbT = ucLowLimbSunTransmittance(relP, hAltM, dot(up, lDir), lDir);
+  }
+  return vec2f(aboveT, limbT);
+}
+
 // Unified 2-octave multi-scattering + height-stratified volume shadow shading parameterized purely by `UcCloudShell`.
 fn ucShellShade(
   shell: UcCloudShell,
   req: UcShellShadeRequest,
   dir: vec3f,
   isLowTier: bool,
-  camAbove: bool
+  camAbove: bool,
+  crossT: vec2f
 ) -> vec3f {
   let hKm = max(0.0, req.hAltM * 0.001);
   let isIce = ucShellHasFlag(shell, UC_SHELL_FLAG_ICE_PHASE);
-  let lowLitBoost = select(1.0, 1.38, uc.highFlags.x > 0.5);
+  let aboveSunT = select(1.0, crossT.x, uc.sunDirLux.w > 0.0);
+  let limbLowT = crossT.y;
   let powderVal = clamp(shell.morph.w, 0.0, 1.0);
   let msGain = clamp(shell.lightGain.x, 0.2, 2.0);
   let skyGain = clamp(shell.lightGain.y, 0.2, 2.5);
@@ -585,26 +625,31 @@ fn ucShellShade(
       }
       let styleSunTint = mix(shell.sunDusk.xyz, shell.sunDay.xyz, dayMix);
       let directScatter = albedo * (o0 * sideLift + o1 * mix(0.85, 1.08, sideLift) + o2) * toneFactor;
-      let twilightScale = mix(0.36, 1.0, smoothstep(-0.035, 0.14, muL));
-      let duskRamp = 1.0 - smoothstep(-0.04, 0.10, muL);
-      let duskChroma = clamp(duskRamp * shell.lightGain.w * (0.24 + (1.0 - exp(-tauSun * 0.45)) * 0.12), 0.0, 0.42);
+      let twilightScale = ucShellSolarTwilight(hKm, muL);
+      let duskRamp = 1.0 - smoothstep(-0.04, 0.14, muL);
+      let duskChroma = clamp(duskRamp * shell.lightGain.w * (0.20 + (1.0 - exp(-tauSun * 0.45)) * 0.10), 0.0, 0.34);
       let ltLuma = mzLuma(lightT);
-      let rosePeach = vec3f(lightT.r, mix(lightT.g, ltLuma * 1.04, 0.24), mix(lightT.b, ltLuma * 0.88, 0.18));
-      let duskLightT = mix(lightT, mix(rosePeach, vec3f(ltLuma), 0.54), duskChroma);
-      let effLightT = mix(duskLightT, vec3f(ltLuma), dayMix * 0.50);
-      rad += effLightT * sunCol * styleSunTint * directScatter * (baseGain * twilightScale);
+      let rosePeach = vec3f(lightT.r, mix(lightT.g, ltLuma * 0.96, 0.22), mix(lightT.b, ltLuma * 0.86, 0.20));
+      let duskLightT = mix(lightT, mix(rosePeach, vec3f(ltLuma), 0.28), duskChroma);
+      let effLightT = mix(duskLightT, vec3f(ltLuma), dayMix * 0.24);
+      rad += effLightT * sunCol * styleSunTint * directScatter * (baseGain * twilightScale * aboveSunT * limbLowT);
     }
 
-    let skyIrr = ucSampleSkyIrradiance(hKm, muL);
+    let skyIrrRaw = ucSampleSkyIrradiance(hKm, muL);
+    let upperOver = clamp((1.0 - aboveSunT) / 0.70, 0.0, 1.0);
+    let skyIrr = mix(skyIrrRaw, vec3f(mzLuma(skyIrrRaw)), upperOver * 0.55) * (1.0 + upperOver * 0.26);
     let daySkyMix = smoothstep(0.06, 0.28, muL);
     let skyTint = mix(shell.skyDusk.xyz, shell.skyDay.xyz, daySkyMix);
     let selfOcc = exp(-req.tau * req.aboveFrac * shell.sunDay.w);
     let skyVis = select(mix(shell.skyDusk.w, 1.0, selfOcc), mix(0.66, 0.90, selfOcc), camAbove);
-    rad += skyIrr * sunCol * skyTint * UC_INV_PI * skyVis * shell.moonCtrl.w * skyGain;
+    let skyTwScale = mix(0.46, 1.0, smoothstep(-0.04, 0.14, muL));
+    rad += skyIrr * sunCol * skyTint * UC_INV_PI * skyVis * shell.moonCtrl.w * skyGain * skyTwScale;
     if (gndGain > 0.01) {
-      let gndEst = lightT * max(0.0, muL) * 0.72 + skyIrr * 0.85;
-      let bounceVis = select(shell.skyDay.w, 0.28, camAbove);
-      rad += uc.groundAlbedo.rgb * lowLitBoost * gndEst * sunCol * (UC_INV_PI * 0.22 * bounceVis * gndGain);
+      let lowerAlbedo = ucShellLowerAlbedo(req.hAltM);
+      let gndSunVis = max(0.0, muL) * aboveSunT * limbLowT;
+      let gndEst = lightT * gndSunVis * 0.62 + skyIrr * 0.68;
+      let bounceVis = select(shell.skyDay.w, 0.22, camAbove);
+      rad += lowerAlbedo * gndEst * sunCol * (UC_INV_PI * 0.20 * bounceVis * gndGain * skyTwScale);
     }
   }
 
@@ -614,15 +659,16 @@ fn ucShellShade(
     let cosM = dot(dir, mDir);
     let mT = ucSampleTransmittance(hKm, muM);
     let moonCol = uc.moonColor.rgb * uc.moonDirLux.w;
+    let aboveMoonT = select(crossT.x, 1.0, uc.sunDirLux.w > 0.0);
     if (any(mT > vec3f(1e-6))) {
       let phaseM = min(mix(mzHenyeyGreensteinPhase(g1, cosM), mzHenyeyGreensteinPhase(g2, cosM), pBlend), 1.35);
       let mTau = req.tau * req.aboveFrac / sqrt(muM * muM + 0.03);
       let moonGain = shell.moonCtrl.x * select(1.0, 0.65, camAbove);
       let msM = albedo * (exp(-mTau * 0.80) * phaseM + exp(-mTau * 0.28) * UC_INV_4PI * 0.82 * msGain) * moonGain;
-      rad += mT * moonCol * vec3f(0.90, 0.96, 1.12) * msM;
+      rad += mT * moonCol * vec3f(0.88, 0.95, 1.12) * msM * aboveMoonT;
     }
     let mSky = ucSampleSkyIrradiance(hKm, muM);
-    rad += mSky * moonCol * vec3f(0.80, 0.92, 1.24) * UC_INV_PI * shell.moonCtrl.y * skyGain;
+    rad += mSky * moonCol * vec3f(0.80, 0.92, 1.20) * UC_INV_PI * shell.moonCtrl.y * skyGain;
   }
   return max(vec3f(0.0), rad);
 }
@@ -633,10 +679,10 @@ fn ucShellShadeBacklitWave(
   dir: vec3f,
   hAltM: f32,
   tauSlant: f32,
-  hitDist: f32
+  hitDist: f32,
+  crossT: vec2f
 ) -> vec3f {
   let hKm = max(0.0, hAltM * 0.001);
-  let lowLitBoost = select(1.0, 1.38, uc.highFlags.x > 0.5);
   let skyGain = clamp(shell.lightGain.y, 0.2, 2.5);
   let gndGain = clamp(shell.lightGain.z, 0.0, 2.5);
   let powderVal = clamp(shell.morph.w, 0.0, 1.0);
@@ -656,33 +702,39 @@ fn ucShellShadeBacklitWave(
     let lightT = ucSampleTransmittance(hKm, muL);
     let sunCol = uc.sunColor.rgb * uc.sunDirLux.w;
     let dayMix = smoothstep(0.06, 0.28, muL);
+    let aboveSunT = crossT.x;
+    let limbLowT = crossT.y;
     if (any(lightT > vec3f(1e-6))) {
       let lowSunSoft = smoothstep(-0.04, 0.18, muL);
       let pCap = mix(0.85, 1.38, lowSunSoft);
       let p0 = min(mix(mzHenyeyGreensteinPhase(g1, cosT), mzHenyeyGreensteinPhase(g2, cosT), pBlend), pCap);
       let p1 = min(mix(mzHenyeyGreensteinPhase(g1 * msEcc, cosT), mzHenyeyGreensteinPhase(g2 * msEcc, cosT), pBlend), pCap * 0.85);
-      let twilightScale = mix(0.36, 1.0, smoothstep(-0.035, 0.14, muL));
-      let duskChroma = clamp((1.0 - smoothstep(-0.04, 0.10, muL)) * 0.28, 0.0, 0.36);
+      let twilightScale = ucShellSolarTwilight(hKm, muL);
+      let duskChroma = clamp((1.0 - smoothstep(-0.04, 0.14, muL)) * 0.24, 0.0, 0.30);
       let ltLuma = mzLuma(lightT);
-      let rosePeach = vec3f(lightT.r, mix(lightT.g, ltLuma * 1.04, 0.24), mix(lightT.b, ltLuma * 0.88, 0.18));
-      let duskLightT = mix(lightT, mix(rosePeach, vec3f(ltLuma), 0.50), duskChroma);
-      let effLightT = mix(duskLightT, vec3f(ltLuma), dayMix * 0.58);
+      let rosePeach = vec3f(lightT.r, mix(lightT.g, ltLuma * 0.96, 0.22), mix(lightT.b, ltLuma * 0.86, 0.20));
+      let duskLightT = mix(lightT, mix(rosePeach, vec3f(ltLuma), 0.28), duskChroma);
+      let effLightT = mix(duskLightT, vec3f(ltLuma), dayMix * 0.28);
       let slitPhase = UC_INV_4PI * 0.52 + p0 * 0.28 + p1 * 0.20;
-      let slitTint = mix(vec3f(1.08, 0.90, 0.72), vec3f(0.94, 0.99, 1.05), dayMix);
-      let waveGain = 11.80 * twilightScale;
+      let slitTint = mix(vec3f(1.04, 0.93, 0.80), vec3f(0.96, 0.99, 1.04), dayMix);
+      let waveGain = 9.20 * twilightScale * aboveSunT * limbLowT;
       slitL += effLightT * sunCol * slitTint * slitPhase * waveGain;
       let ribPhase = UC_INV_4PI * 0.40 + p0 * 0.26 + p1 * 0.34;
-      let ribTint = mix(vec3f(0.74, 0.64, 0.68), vec3f(0.50, 0.72, 1.22), dayMix);
-      let ribRatio = mix(0.14, 0.018, powderVal);
+      let ribTint = mix(vec3f(0.80, 0.72, 0.74), vec3f(0.66, 0.82, 1.12), dayMix);
+      let ribRatio = mix(0.14, 0.022, powderVal);
       ribL += effLightT * sunCol * ribTint * (albedo * ribPhase) * (waveGain * ribRatio);
     }
-    let skyIrr = ucSampleSkyIrradiance(hKm, muL);
-    let slitSkyTint = mix(vec3f(1.06, 0.88, 0.70), vec3f(0.90, 0.97, 1.06), dayMix);
-    slitL += skyIrr * sunCol * slitSkyTint * UC_INV_PI * (0.62 * skyGain);
-    ribL += skyIrr * sunCol * vec3f(0.44, 0.70, 1.26) * UC_INV_PI * (0.068 * skyGain);
+    let skyIrrRaw = ucSampleSkyIrradiance(hKm, muL);
+    let upperOver = clamp((1.0 - aboveSunT) / 0.70, 0.0, 1.0);
+    let skyIrr = mix(skyIrrRaw, vec3f(mzLuma(skyIrrRaw)), upperOver * 0.55) * (1.0 + upperOver * 0.24);
+    let skyTwScale = mix(0.46, 1.0, smoothstep(-0.04, 0.14, muL));
+    let slitSkyTint = mix(vec3f(1.03, 0.92, 0.80), vec3f(0.94, 0.98, 1.04), dayMix);
+    slitL += skyIrr * sunCol * slitSkyTint * UC_INV_PI * (0.58 * skyGain * skyTwScale);
+    ribL += skyIrr * sunCol * vec3f(0.64, 0.80, 1.12) * UC_INV_PI * (0.078 * skyGain * skyTwScale);
     if (gndGain > 0.01) {
-      let gndEst = lightT * max(0.0, muL) * 0.72 + skyIrr * 0.85;
-      ribL += uc.groundAlbedo.rgb * lowLitBoost * gndEst * sunCol * (UC_INV_PI * 0.02 * gndGain);
+      let lowerAlbedo = ucShellLowerAlbedo(hAltM);
+      let gndEst = lightT * max(0.0, muL) * aboveSunT * limbLowT * 0.62 + skyIrr * 0.68;
+      ribL += lowerAlbedo * gndEst * sunCol * (UC_INV_PI * 0.045 * gndGain * skyTwScale);
     }
   }
   if (uc.moonDirLux.w > 0.0) {
@@ -691,15 +743,16 @@ fn ucShellShadeBacklitWave(
     let cosM = dot(dir, mDir);
     let mT = ucSampleTransmittance(hKm, muM);
     let moonCol = uc.moonColor.rgb * uc.moonDirLux.w;
+    let aboveMoonT = select(crossT.x, 1.0, uc.sunDirLux.w > 0.0);
     if (any(mT > vec3f(1e-6))) {
       let phaseM = min(mix(mzHenyeyGreensteinPhase(g1, cosM), mzHenyeyGreensteinPhase(g2, cosM), pBlend), 1.25);
-      let mBase = mT * moonCol * (UC_INV_4PI * 0.45 + phaseM * 0.55) * 6.20;
+      let mBase = mT * moonCol * (UC_INV_4PI * 0.45 + phaseM * 0.55) * 4.90 * aboveMoonT;
       slitL += mBase;
-      ribL += mBase * vec3f(0.20, 0.27, 0.40);
+      ribL += mBase * vec3f(0.22, 0.29, 0.42);
     }
     let mSky = ucSampleSkyIrradiance(hKm, muM);
-    slitL += mSky * moonCol * vec3f(0.88, 0.94, 1.06) * UC_INV_PI * 0.48 * skyGain;
-    ribL += mSky * moonCol * vec3f(0.60, 0.76, 1.12) * UC_INV_PI * 0.16 * skyGain;
+    slitL += mSky * moonCol * vec3f(0.88, 0.94, 1.06) * UC_INV_PI * 0.44 * skyGain;
+    ribL += mSky * moonCol * vec3f(0.62, 0.78, 1.10) * UC_INV_PI * 0.16 * skyGain;
   }
   let directWaveL = mix(ribL, slitL, tRib);
   let horizonMist = smoothstep(26000.0, 102000.0, hitDist) * 0.76;
@@ -775,8 +828,8 @@ fn ucShellMarchVolume(
   let jetMid = ucShellEvalJet(shell, mUvMid);
   let shearAxis = (uc.localEast.xyz * jetMid.z - uc.localNorth.xyz * jetMid.w) * shell.vertical.y;
   let phaseVecMid = ucShellMercPhase(shell);
-  let uvMid = ucHighUe59Uv(midSurfD, phaseVecMid) + jetMid.xy;
-  let uvMidP = ucHighPolarUv(midSurfD, shell.polarPhase.xy, shell.scale.x) + jetMid.xy;
+  let uvMid = ucShellMercUv(midSurfD, shell) + jetMid.xy;
+  let uvMidP = ucShellPolarUv(midSurfD, shell) + jetMid.xy;
   let uvDetailMid = select(uvMid, uvMidP, midPoleW > 0.5);
   let footMid = (tMid * uc.mapScale.w) / max(0.22, midViewMu);
   let detUserMid = clamp(shell.morph.y, 0.0, 1.0);
@@ -879,8 +932,8 @@ fn ucShellMarchVolume(
   let repUp = ucUnitUpAt(repP);
   let repSurfD = ucSurfaceDelta(repP, repDh);
   let repUv = select(
-    ucHighUe59Uv(repSurfD, phaseVecMid),
-    ucHighPolarUv(repSurfD, shell.polarPhase.xy, shell.scale.x),
+    ucShellMercUv(repSurfD, shell),
+    ucShellPolarUv(repSurfD, shell),
     ucPolarBlend(repUp) > 0.5
   ) + jetMid.xy;
   return UcShellShadeRequest(
@@ -927,8 +980,8 @@ fn ucShellEvalSingleCrossing(
     let surfD = ucSurfaceDelta(p, shellH - uc.cameraUp.w);
     let poleW = ucPolarBlend(up);
     let uvRef = select(
-      ucHighUe59Uv(surfD, ucShellMercPhase(shell)),
-      ucHighPolarUv(surfD, shell.polarPhase.xy, shell.scale.x),
+      ucShellMercUv(surfD, shell),
+      ucShellPolarUv(surfD, shell),
       poleW > 0.5
     );
     let curlS = select(vec4f(0.0, 0.0, 0.0, 0.5), ucShellSampleCurlMid(uvRef, shell.scale.x, shellH), !isLowTier);
@@ -952,7 +1005,8 @@ fn ucShellEvalSingleCrossing(
       }
       let rimSoften = 1.0 - smoothstep(0.18, 0.86, softPatch);
       let tauWave = uSamp.tau * mix(1.0, 0.48, rimSoften) * min(1.0 / sqrt(viewMu * viewMu + 0.014), 4.6) * 2.30;
-      let waveL = ucShellShadeBacklitWave(shell, up, dir, shellH, tauWave, hitDist);
+      let waveCrossT = ucShellCrossLayerTrans(p, shellH, up, false);
+      let waveL = ucShellShadeBacklitWave(shell, up, dir, shellH, tauWave, hitDist, waveCrossT);
       return UcShellHit(ucShellApplyAerial(uv, dir, hitDist, waveL * sheetAlpha, sheetAlpha, skyL), sheetAlpha, hitDist);
     }
     let topTau = select(
@@ -976,7 +1030,8 @@ fn ucShellEvalSingleCrossing(
       true, surfD, up, hitDist, shellH, viewMu, uSamp.tau, uSamp.muOff, uSamp.macroEnv, 0.42, uSamp.det, uvRef, curlS, alpha
     );
   }
-  let scatterL = ucShellShade(shell, req, dir, isLowTier, camAbove);
+  let crossT = ucShellCrossLayerTrans(dir * req.hitDist, req.hAltM, req.up, isIce);
+  let scatterL = ucShellShade(shell, req, dir, isLowTier, camAbove, crossT);
   return UcShellHit(ucShellApplyAerial(uv, dir, req.hitDist, scatterL * req.alpha, req.alpha, skyL), req.alpha, req.hitDist);
 }
 
@@ -1065,15 +1120,15 @@ fn ucShellEvalNearSlab(
     let stepA = 1.0 - stepT;
     let nearAbove = 1.0 / (1.0 + exp(clamp(1.75 * dz, -8.0, 8.0)));
     let nearUv = select(
-      ucHighUe59Uv(surfD, ucShellMercPhase(shell)),
-      ucHighPolarUv(surfD, shell.polarPhase.xy, shell.scale.x),
+      ucShellMercUv(surfD, shell),
+      ucShellPolarUv(surfD, shell),
       ucPolarBlend(up) > 0.5
     );
     let nearReq = UcShellShadeRequest(
       true, surfD, up, effDist, h, max(rawMu, mix(0.28, 0.58, horizSoft)),
       us.tau, us.muOff, us.macroEnv, nearAbove, us.det, nearUv, zeroCurl, stepA
     );
-    let rawL = ucShellShade(shell, nearReq, dir, true, h0 > zMid);
+    let rawL = ucShellShade(shell, nearReq, dir, true, h0 > zMid, vec2f(1.0));
     accL += trans * mix(rawL, min(rawL, skyL * 1.35), horizSoft * 0.72) * stepA;
     wDist += trans * stepA * t;
     wSum += trans * stepA;

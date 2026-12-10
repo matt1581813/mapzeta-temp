@@ -54,6 +54,8 @@ export interface CloudShellPackInput {
   readonly driftS: number;
   readonly driftX: number;
   readonly driftY: number;
+  readonly cosYaw: number;
+  readonly sinYaw: number;
   readonly companionPeriodMetres: number;
 }
 
@@ -82,15 +84,24 @@ export function packCloudShellUniform(out: Float32Array, offset: number, input: 
 
   const uvOffX = spec.packedMultiChannelOptics ? 0.0 : meta.uvOffsetX;
   const uvOffY = spec.packedMultiChannelOptics ? 0.0 : meta.uvOffsetY;
-  const dFactor = spec.driftFactor;
-  const uMerc = posFract64((input.mercE + input.driftE * dFactor * input.obsSecLat) * invPeriod + uvOffX);
-  const vMerc = posFract64((input.mercS + input.driftS * dFactor * input.obsSecLat) * invPeriod + uvOffY);
-  const uMacro = posFract64((input.mercE + input.driftE * input.obsSecLat) * invMacroPeriod + spec.macroUvOffset[0]);
-  const vMacro = posFract64((input.mercS + input.driftS * input.obsSecLat) * invMacroPeriod + spec.macroUvOffset[1]);
-  const uPolar = posFract64((input.baseSurfX + input.driftX * dFactor) * invPeriod + uvOffX);
-  const vPolar = posFract64((input.baseSurfY + input.driftY * dFactor) * invPeriod + uvOffY);
-  const uMacroPolar = posFract64((input.baseSurfX + input.driftX) * invMacroPeriod + spec.macroUvOffset[0]);
-  const vMacroPolar = posFract64((input.baseSurfY + input.driftY) * invMacroPeriod + spec.macroUvOffset[1]);
+  const cosYaw = input.cosYaw;
+  const sinYaw = input.sinYaw;
+  const rawMercE = input.mercE + input.driftE * input.obsSecLat;
+  const rawMercS = input.mercS + input.driftS * input.obsSecLat;
+  const rotMercU = rawMercE * cosYaw - rawMercS * sinYaw;
+  const rotMercV = rawMercE * sinYaw + rawMercS * cosYaw;
+  const uMerc = posFract64(rotMercU * invPeriod + uvOffX);
+  const vMerc = posFract64(rotMercV * invPeriod + uvOffY);
+  const uMacro = posFract64(rawMercE * invMacroPeriod + spec.macroUvOffset[0]);
+  const vMacro = posFract64(rawMercS * invMacroPeriod + spec.macroUvOffset[1]);
+  const rawPolarX = input.baseSurfX + input.driftX;
+  const rawPolarY = input.baseSurfY + input.driftY;
+  const rotPolarU = rawPolarX * cosYaw - rawPolarY * sinYaw;
+  const rotPolarV = rawPolarX * sinYaw + rawPolarY * cosYaw;
+  const uPolar = posFract64(rotPolarU * invPeriod + uvOffX);
+  const vPolar = posFract64(rotPolarV * invPeriod + uvOffY);
+  const uMacroPolar = posFract64(rawPolarX * invMacroPeriod + spec.macroUvOffset[0]);
+  const vMacroPolar = posFract64(rawPolarY * invMacroPeriod + spec.macroUvOffset[1]);
 
   let flags = CLOUD_SHELL_FLAG_READY;
   if (spec.isVolumeMarch) {
@@ -224,9 +235,9 @@ export function packCloudShellUniform(out: Float32Array, offset: number, input: 
   out[offset + 73] = spec.moonSkyGain;
   out[offset + 74] = spec.globalBandIndex;
   out[offset + 75] = spec.skyGain;
-  // 19: reserved (aligned 320-byte stride for future Phase-B per-shell global forcing)
-  out[offset + 76] = 0.0;
-  out[offset + 77] = 0.0;
+  // 19: flowBasis / reserved: (cosYaw, sinYaw) world-locked Ekman wind-shear rotation; zw reserved for Phase B forcing.
+  out[offset + 76] = cosYaw;
+  out[offset + 77] = sinYaw;
   out[offset + 78] = 0.0;
   out[offset + 79] = 0.0;
 }

@@ -343,6 +343,9 @@ export class UnifiedCloudRenderer {
   private _prevDriftMetresX = 0;
   private _prevDriftMetresY = 0;
   private _prevDriftMetresZ = 0;
+  private _midDriftX = 0;
+  private _midDriftY = 0;
+  private _midDriftZ = 0;
   private _highDriftX = 0;
   private _highDriftY = 0;
   private _highDriftZ = 0;
@@ -2020,24 +2023,34 @@ export class UnifiedCloudRenderer {
     const spec = unifiedCloudQualitySpecs[settings.quality];
     const targets = this._ensureTargets(width, height, settings.quality);
 
-    // Optional independent horizontal wind drift strictly along the local tangent plane:
-    //   - Lower cumulus deck: unit (12/13 east + 5/13 north)
-    //   - Upper-troposphere jet stream: ~21 deg directional shear, independent speed even when low clouds are still.
+    // Shared synoptic flow heading + vertical Ekman/thermal-wind directional shear along the local tangent plane
+    // (Northern Hemisphere veers clockwise for positive shear; Southern Hemisphere flips sign automatically).
+    const hemiSign = camera.unitUp[2] < -0.02 ? -1.0 : 1.0;
+    const degToRad = Math.PI / 180.0;
+    const lowHeadingRad = settings.windHeadingDeg * degToRad;
+    const midHeadingRad = lowHeadingRad + hemiSign * settings.windShearDeg * 0.55 * degToRad;
+    const highHeadingRad = lowHeadingRad + hemiSign * settings.windShearDeg * degToRad;
     if (this._lastTimestampMs !== undefined) {
       const dt = Math.max(0, Math.min(0.25, (timestampMs - this._lastTimestampMs) * 0.001));
       if (settings.windSpeedMetresPerSecond > 0) {
         const dist = settings.windSpeedMetresPerSecond * dt;
-        const eW = 12.0 / 13.0;
-        const nW = 5.0 / 13.0;
+        const eW = Math.sin(lowHeadingRad);
+        const nW = Math.cos(lowHeadingRad);
         this._driftMetresX += (camera.east[0] * eW + camera.north[0] * nW) * dist;
         this._driftMetresY += (camera.east[1] * eW + camera.north[1] * nW) * dist;
         this._driftMetresZ += (camera.east[2] * eW + camera.north[2] * nW) * dist;
       }
       if (settings.highWindSpeedMetresPerSecond > 0) {
-        // Align jet-stream drift with the -15.3 deg cirrus streak heading (cos(-15.3 deg), sin(-15.3 deg)).
+        const mDist = settings.highWindSpeedMetresPerSecond * 0.62 * dt;
+        const meW = Math.sin(midHeadingRad);
+        const mnW = Math.cos(midHeadingRad);
+        this._midDriftX += (camera.east[0] * meW + camera.north[0] * mnW) * mDist;
+        this._midDriftY += (camera.east[1] * meW + camera.north[1] * mnW) * mDist;
+        this._midDriftZ += (camera.east[2] * meW + camera.north[2] * mnW) * mDist;
+
         const hDist = settings.highWindSpeedMetresPerSecond * dt;
-        const heW = 0.9645574239;
-        const hnW = -0.2638730301;
+        const heW = Math.sin(highHeadingRad);
+        const hnW = Math.cos(highHeadingRad);
         this._highDriftX += (camera.east[0] * heW + camera.north[0] * hnW) * hDist;
         this._highDriftY += (camera.east[1] * heW + camera.north[1] * hnW) * hDist;
         this._highDriftZ += (camera.east[2] * heW + camera.north[2] * hnW) * hDist;
@@ -2187,6 +2200,9 @@ export class UnifiedCloudRenderer {
       settings.globalCloudBlend.toFixed(3),
       settings.globalClimateDrive ? '1' : '0',
       settings.globalCloudLongitudeOffsetDeg.toFixed(2),
+      settings.windHeadingDeg.toFixed(1),
+      settings.windShearDeg.toFixed(1),
+      settings.convectiveSuppression ? '1' : '0',
     ].join('|');
     const lightSig = [
       light.sunDirectionMapped.map((v) => v.toFixed(5)).join(','),
@@ -2674,11 +2690,22 @@ export class UnifiedCloudRenderer {
           : lowRegimeId === 5
             ? [0.68, 0.24, 0.08, 0.09]
             : [0.4, 0.36, 0.24, 0.11];
+    // Relative pattern rotation anchored at default (67.4 deg heading, 36 deg shear) so baseline framing stays unchanged.
+    const lowYawRad = -(settings.windHeadingDeg - 67.4) * degToRad;
+    const cosLowYaw = Math.cos(lowYawRad);
+    const sinLowYaw = Math.sin(lowYawRad);
+    const shearDeltaDeg = hemiSign * (settings.windShearDeg - 36.0);
+    const midYawRad = lowYawRad - shearDeltaDeg * 0.55 * degToRad;
+    const highYawRad = lowYawRad - shearDeltaDeg * degToRad;
+    const rawLowMercE = mercE + lowDriftE * obsSecLat;
+    const rawLowMercS = mercS + lowDriftS * obsSecLat;
+    const rotLowMercU = rawLowMercE * cosLowYaw - rawLowMercS * sinLowYaw;
+    const rotLowMercV = rawLowMercE * sinLowYaw + rawLowMercS * cosLowYaw;
     d.set([lowRegimeId, lowMacroCoherence, lowSolidCore, lowTierStepM], 220);
     d.set(
       [
-        posFract64((mercE + lowDriftE * obsSecLat) / lowMacroPeriodM),
-        posFract64((mercS + lowDriftS * obsSecLat) / lowMacroPeriodM),
+        posFract64(rotLowMercU / lowMacroPeriodM),
+        posFract64(rotLowMercV / lowMacroPeriodM),
         obsSecLat,
         1.0 / lowMacroPeriodM,
       ],
@@ -2696,7 +2723,7 @@ export class UnifiedCloudRenderer {
       ],
       240
     );
-    d.set([settings.sunHazeBias, settings.sunWarmth, 0.0, 0.0], 244);
+    d.set([settings.sunHazeBias, settings.sunWarmth, cosLowYaw, sinLowYaw], 244);
     d.set(
       [
         settings.moonAngularScale,
@@ -2721,10 +2748,29 @@ export class UnifiedCloudRenderer {
       ],
       256
     );
-    // Exact Float64-wrapped isometric polar-cap macro phase for low clouds (ECEF x/y metres).
-    d.set([posFract64(sx / lowMacroPeriodM), posFract64(sy / lowMacroPeriodM), 0.0, 0.0], 260);
+    // Daytime thermal convective suppression strength (applies solely to convective cumulus regimes 0..2).
+    const daySuppT = Math.max(0.0, Math.min(1.0, (sunElevDeg - 4.0) / 14.0));
+    const daySuppSmooth = daySuppT * daySuppT * (3.0 - 2.0 * daySuppT);
+    const regimeSupp = lowRegimeId === 0 ? 0.72 : lowRegimeId === 1 ? 0.52 : lowRegimeId === 2 ? 0.26 : 0.0;
+    const convSuppStrength =
+      settings.convectiveSuppression && anyShellReady && settings.macroProbabilityOverride < 0
+        ? regimeSupp * daySuppSmooth
+        : 0.0;
+    const rotLowPolarU = sx * cosLowYaw - sy * sinLowYaw;
+    const rotLowPolarV = sx * sinLowYaw + sy * cosLowYaw;
+    // Exact Float64-wrapped isometric polar-cap macro phase for low clouds (xy) + convective suppression strength (z).
+    d.set([posFract64(rotLowPolarU / lowMacroPeriodM), posFract64(rotLowPolarV / lowMacroPeriodM), convSuppStrength, 0.0], 260);
 
     // Pack independent mid-level (CM, slot 0) and high-level (CH, slot 1) curved-shell descriptors (264..423).
+    const mDriftE =
+      this._midDriftX * camera.east[0] +
+      this._midDriftY * camera.east[1] +
+      this._midDriftZ * camera.east[2];
+    const mDriftS = -(
+      this._midDriftX * camera.north[0] +
+      this._midDriftY * camera.north[1] +
+      this._midDriftZ * camera.north[2]
+    );
     const hDriftE =
       this._highDriftX * camera.east[0] +
       this._highDriftY * camera.east[1] +
@@ -2755,10 +2801,12 @@ export class UnifiedCloudRenderer {
       obsSecLat,
       baseSurfX,
       baseSurfY,
-      driftE: hDriftE,
-      driftS: hDriftS,
-      driftX: this._highDriftX,
-      driftY: this._highDriftY,
+      driftE: mDriftE,
+      driftS: mDriftS,
+      driftX: this._midDriftX,
+      driftY: this._midDriftY,
+      cosYaw: Math.cos(midYawRad),
+      sinYaw: Math.sin(midYawRad),
       companionPeriodMetres: settings.highCirrusPeriodMetres,
     });
     packCloudShellUniform(d, UNIFORM_SHELLS_OFFSET + CLOUD_SHELL_UNIFORM_FLOATS, {
@@ -2786,6 +2834,8 @@ export class UnifiedCloudRenderer {
       driftS: hDriftS,
       driftX: this._highDriftX,
       driftY: this._highDriftY,
+      cosYaw: Math.cos(highYawRad),
+      sinYaw: Math.sin(highYawRad),
       companionPeriodMetres: settings.midCloudPeriodMetres,
     });
 
