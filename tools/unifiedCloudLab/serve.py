@@ -43,12 +43,18 @@ NO_STORE_HEADERS = {
     "Cross-Origin-Embedder-Policy": "require-corp",
 }
 
+ASSET_CACHE_HEADERS = {
+    "Cache-Control": "public, max-age=3600",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Embedder-Policy": "require-corp",
+}
 
-def serve_file(path: Path, media_type: str | None = None) -> Response:
+
+def serve_file(path: Path, media_type: str | None = None, headers: dict[str, str] | None = None) -> Response:
     if not path.is_file():
         return PlainTextResponse(f"Not found: {path.name}", status_code=404)
     mt = media_type or mimetypes.guess_type(str(path))[0] or "application/octet-stream"
-    return FileResponse(path, media_type=mt, headers=NO_STORE_HEADERS)
+    return FileResponse(path, media_type=mt, headers=headers or NO_STORE_HEADERS)
 
 
 async def index(_request) -> Response:
@@ -75,7 +81,11 @@ async def cloud_asset(request) -> Response:
     target = ASSET_MAP.get(name)
     if target is None:
         return PlainTextResponse(f"Unknown asset: {name}", status_code=404)
-    return serve_file(target, "application/octet-stream" if name.endswith((".bin", ".rgba8", ".rg8")) else None)
+    return serve_file(
+        target,
+        "application/octet-stream" if name.endswith((".bin", ".rgba8", ".rg8")) else None,
+        ASSET_CACHE_HEADERS,
+    )
 
 
 async def health(_request) -> Response:

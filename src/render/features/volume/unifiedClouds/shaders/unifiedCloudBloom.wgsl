@@ -5,31 +5,18 @@
 //   - Occlusion is 100% physically consistent: opaque clouds block the sun before prefilter -> glare vanishes naturally;
 //     thin cloud gaps let high HDR solar energy leak through and bloom organically across nearby cloud rims!
 
+// Vertex output contract matched against shaderLibrary/fullscreenTriangleUvVertex.wgsl.
 struct UcBloomVertOut {
   @builtin(position) pos: vec4f,
   @location(0) uv: vec2f,
 };
 
-@vertex fn ucBloomVertexMain(@builtin(vertex_index) idx: u32) -> UcBloomVertOut {
-  let verts = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
-  let uvs = array<vec2f, 3>(vec2f(0.0, 1.0), vec2f(2.0, 1.0), vec2f(0.0, -1.0));
-  return UcBloomVertOut(vec4f(verts[idx], 0.0, 1.0), uvs[idx]);
-}
-
 @group(2) @binding(0) var ucBloomSrcTex: texture_2d<f32>;
-
-fn ucBloomLuma(c: vec3f) -> f32 {
-  return dot(c, vec3f(0.2126, 0.7152, 0.0722));
-}
-
-fn ucKarisWeight(c: vec3f) -> f32 {
-  return 1.0 / (1.0 + ucBloomLuma(max(c, vec3f(0.0))));
-}
 
 // Soft-knee super-sky HDR optical threshold + hue-preserving peak cap so a 1-px spike cannot wash the whole frame.
 fn ucBloomExtract(c: vec3f) -> vec3f {
   let posC = max(c, vec3f(0.0));
-  let luma = ucBloomLuma(posC);
+  let luma = mzLuma(posC);
   // Keep threshold strictly above ordinary sunlit noon cumulus (luma <= 1.65) so everyday clouds stay 100% crisp!
   let thresh = 1.80;
   let knee = 0.65;
@@ -161,12 +148,6 @@ fn ucBloomExtract(c: vec3f) -> vec3f {
 
 @group(2) @binding(1) var ucBloomGlareTex: texture_2d<f32>;
 
-fn ucPresentLinearToSrgb(c: vec3f) -> vec3f {
-  let lo = c * 12.92;
-  let hi = 1.055 * pow(max(c, vec3f(0.0)), vec3f(1.0 / 2.4)) - 0.055;
-  return select(lo, hi, c > vec3f(0.0031308));
-}
-
 fn ucPresentAgxDefaultContrast(x: vec3f) -> vec3f {
   let x2 = x * x;
   let x4 = x2 * x2;
@@ -187,7 +168,7 @@ fn ucPresentToneMapAgxPunchy(col: vec3f) -> vec3f {
   var v = agxMat * max(col, vec3f(1e-7));
   v = clamp((log2(v) - (-12.47393)) / (4.026069 - (-12.47393)), vec3f(0.0), vec3f(1.0));
   v = ucPresentAgxDefaultContrast(v);
-  let luma = dot(v, vec3f(0.2126, 0.7152, 0.0722));
+  let luma = mzLuma(v);
   v = pow(max(v, vec3f(0.0)), vec3f(1.16));
   v = vec3f(luma) + (v - vec3f(luma)) * 1.16;
   let srgbOut = clamp(agxInv * v, vec3f(0.0), vec3f(1.0));
@@ -197,7 +178,7 @@ fn ucPresentToneMapAgxPunchy(col: vec3f) -> vec3f {
   // Preserving AgX's exact monotonic luminance `agxY` mathematically guarantees ZERO dark rings or ground bowl edges,
   // while keeping neutral noon white clouds & blue skies 100% untouched (sunsetChromaW == 0).
   let agxLin = pow(srgbOut, vec3f(2.2));
-  let lumaW = vec3f(0.2126, 0.7152, 0.0722);
+  let lumaW = MZ_LUMA_WEIGHTS;
   let agxY = dot(agxLin, lumaW);
   let cPos = max(col, vec3f(0.0));
   let maxC = max(cPos.r, max(cPos.g, cPos.b));
@@ -293,7 +274,7 @@ fn ucPresentToneMapUeFilmic(col: vec3f) -> vec3f {
   } else {
     mapped = ucPresentToneMapAgxPunchy(exposed);
   }
-  let srgb = ucPresentLinearToSrgb(mapped);
+  let srgb = mzLinearToSrgb(mapped);
   // Interleaved gradient noise 1/255 dither (zero extra texture binding).
   let ign = fract(52.9829189 * fract(dot(in.pos.xy, vec2f(0.06711056, 0.00583715))));
   let dither = (ign - 0.5) * (1.0 / 255.0);

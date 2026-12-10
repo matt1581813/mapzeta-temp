@@ -97,11 +97,11 @@ fn ucSkyViewMain(@builtin(global_invocation_id) id: vec3u) {
   }
 
   let cosS = dot(dir, uc.sunDirLux.xyz);
-  let rPhaseS = ucRayleighPhase(cosS);
-  let mPhaseS = ucMiePhase(cosS);
+  let rPhaseS = mzRayleighPhase(cosS);
+  let mPhaseS = mzCornetteShanksPhase(uc.rayleigh.w, cosS);
   let cosM = dot(dir, uc.moonDirLux.xyz);
-  let rPhaseM = ucRayleighPhase(cosM);
-  let mPhaseM = ucMiePhase(cosM);
+  let rPhaseM = mzRayleighPhase(cosM);
+  let mPhaseM = mzCornetteShanksPhase(uc.rayleigh.w, cosM);
 
   const STEPS: u32 = 24u;
   var T = vec3f(1.0);
@@ -116,7 +116,7 @@ fn ucSkyViewMain(@builtin(global_invocation_id) id: vec3u) {
     let den = ucAtmDensity(hk);
     let ext = ucAtmExtinction(den);
     let src = ucAtmScatteringSource(relKm, hk, dir, den, rPhaseS, mPhaseS, rPhaseM, mPhaseM);
-    L += T * src * ucSourceIntegral(ext, ds);
+    L += T * src * atm_sourceIntegral(ext, ds);
     T *= exp(-ext * ds);
   }
   let greyT = (T.x + T.y + T.z) * (1.0 / 3.0);
@@ -137,11 +137,11 @@ fn ucAerialPerspectiveMain(@builtin(global_invocation_id) id: vec3u) {
   let invScale = 1.0 / max(1e-6, uc.mieExtinction.w);
 
   let cosS = dot(dir, uc.sunDirLux.xyz);
-  let rPhaseS = ucRayleighPhase(cosS);
-  let mPhaseS = ucMiePhase(cosS);
+  let rPhaseS = mzRayleighPhase(cosS);
+  let mPhaseS = mzCornetteShanksPhase(uc.rayleigh.w, cosS);
   let cosM = dot(dir, uc.moonDirLux.xyz);
-  let rPhaseM = ucRayleighPhase(cosM);
-  let mPhaseM = ucMiePhase(cosM);
+  let rPhaseM = mzRayleighPhase(cosM);
+  let mPhaseM = mzCornetteShanksPhase(uc.rayleigh.w, cosM);
 
   var prevT = seg.x;
   var T = vec3f(1.0);
@@ -164,7 +164,7 @@ fn ucAerialPerspectiveMain(@builtin(global_invocation_id) id: vec3u) {
         let den = ucAtmDensity(hk);
         let ext = ucAtmExtinction(den);
         let src = ucAtmScatteringSource(relKm, hk, dir, den, rPhaseS, mPhaseS, rPhaseM, mPhaseM);
-        L += T * src * ucSourceIntegral(ext, ds);
+        L += T * src * atm_sourceIntegral(ext, ds);
         T *= exp(-ext * ds);
       }
     }

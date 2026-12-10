@@ -117,7 +117,7 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
   // sigma.rgb or leave ringing/speckle burrs along high-contrast silhouettes.
   let expGain = max(1e-4, uc.mieExtinction.w * uc.ozoneExtinction.w);
   let invExpGain = 1.0 / expGain;
-  let centerP = ucToPerceptual(centerColor, expGain);
+  let centerP = mzToPerceptual(centerColor, expGain);
 
   let lowPosF = (pos.xy - uc.phase.xy - vec2f(0.5)) / uc.phase.z;
   let bBase = vec2i(floor(lowPosF));
@@ -128,7 +128,7 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
   for (var by = 0; by < 2; by++) {
     for (var bx = 0; bx < 2; bx++) {
       let bw = select(1.0 - bFrac.x, bFrac.x, bx == 1) * select(1.0 - bFrac.y, bFrac.y, by == 1);
-      let bc = ucToPerceptual(ucLoadCurr(bBase + vec2i(bx, by)), expGain);
+      let bc = mzToPerceptual(ucLoadCurr(bBase + vec2i(bx, by)), expGain);
       let bf = ucLoadCurrFront(bBase + vec2i(bx, by));
       bilinEst += bc * bw;
       if (bf >= 0.0) {
@@ -156,7 +156,7 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
   for (var dy = -1; dy <= 1; dy++) {
     for (var dx = -1; dx <= 1; dx++) {
       let nc = centerLow + vec2i(dx, dy);
-      let c = ucToPerceptual(ucLoadCurr(nc), expGain);
+      let c = mzToPerceptual(ucLoadCurr(nc), expGain);
       let f = ucLoadCurrFront(nc);
       let off = vec2f(nc) - lowPosF;
       let kW = exp(-dot(off, off) * 0.90);
@@ -218,7 +218,7 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
 
   if (!histValid) {
     let initCol = select(disoccEst, mix(centerClamped, spatialEst, 0.35 + edgeNoise * 0.42), isFresh);
-    return UcResolveOut(ucFromPerceptual(initCol, invExpGain), storeFront, freshState);
+    return UcResolveOut(mzFromPerceptual(initCol, invExpGain), storeFront, freshState);
   }
 
   let ray = ucPixelRay(pos.xy);
@@ -234,7 +234,7 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
     centerFront > nearFront * 1.8 && fgMotion < 1.2;
   let prevPx = select(rawPrevPx, fgPrevPx, grazingMissLock);
   if (any(prevPx < vec2f(0.5)) || any(prevPx > uc.viewport.xy - vec2f(0.5))) {
-    return UcResolveOut(ucFromPerceptual(disoccEst, invExpGain), storeFront, freshState);
+    return UcResolveOut(mzFromPerceptual(disoccEst, invExpGain), storeFront, freshState);
   }
   let pxMotion = length(pos.xy - prevPx);
   let speedW = smoothstep(0.45, 5.5, pxMotion);
@@ -270,7 +270,7 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
         continue;
       }
       let hf = textureLoad(ucHistFrontTex, hc, 0).r;
-      let hcol = ucToPerceptual(textureLoad(ucHistColorTex, hc, 0), expGain);
+      let hcol = mzToPerceptual(textureLoad(ucHistColorTex, hc, 0), expGain);
       var depthCompat = 1.0;
       if (hf < 0.0) {
         let fastSky = select(select(0.88, 0.35, spatialEst.a > 0.28), 0.96, isSkyBorder);
@@ -309,7 +309,7 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
   }
 
   if (wSum <= 0.12) {
-    return UcResolveOut(ucFromPerceptual(disoccEst, invExpGain), storeFront, freshState);
+    return UcResolveOut(mzFromPerceptual(disoccEst, invExpGain), storeFront, freshState);
   }
 
   let histColor = histSum / wSum;
@@ -378,7 +378,7 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
       histFront >= 0.0 && storeFront >= 0.0
     );
     let newCount = max(2.2, min(maxStoredCount, histCount * retain + 1.0));
-    return UcResolveOut(ucFromPerceptual(merged, invExpGain), mergedFront, vec2f(1.0, newCount / UC_COUNT_NORM));
+    return UcResolveOut(mzFromPerceptual(merged, invExpGain), mergedFront, vec2f(1.0, newCount / UC_COUNT_NORM));
   }
 
   // Non-fresh pixels glide along exact reprojected history during sub-pixel wind drift (zero 1/4-res Bayer pull!),
@@ -400,5 +400,5 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
   let weightDecay = mix(0.75, 1.0, smoothstep(0.20, 0.92, wSum));
   let keptCount = max(2.0, min(maxStoredCount, histCount * (1.0 - pull * 0.45) * weightDecay));
   let keepDirect = select(0.5, 1.0, directW > wSum * 0.35);
-  return UcResolveOut(ucFromPerceptual(outColor, invExpGain), outFront, vec2f(keepDirect, keptCount / UC_COUNT_NORM));
+  return UcResolveOut(mzFromPerceptual(outColor, invExpGain), outFront, vec2f(keepDirect, keptCount / UC_COUNT_NORM));
 }

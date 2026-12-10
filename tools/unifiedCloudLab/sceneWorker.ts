@@ -624,6 +624,167 @@ function tick(nowMs: number): void {
   }
 }
 
+interface HighCloudManifestPack {
+  readonly id: string;
+  readonly out: string;
+  readonly midTauMax: number;
+  readonly highTauMax: number;
+  readonly uvOffsetX: number;
+  readonly uvOffsetY: number;
+  readonly midSigmaM: number;
+  readonly highSigmaM: number;
+  readonly midGain: number;
+  readonly highGain: number;
+  readonly phaseG: number;
+  readonly phaseG2: number;
+  readonly phaseBlend: number;
+  readonly msContrib: number;
+  readonly msOcc: number;
+  readonly msEcc: number;
+  readonly shadowWeight: number;
+}
+
+const HIGH_PACK_SPECS: readonly (readonly [UnifiedCloudHighPackId, string, string])[] = [
+  ['synoptic', 'synoptic', 'ue59_synoptic_2048.png'],
+  ['altocumulusRadiatus', 'ue59Sea', 'ue59_sea_2048.png'],
+  ['altocumulusFrontal', 'ue59Bank', 'ue59_bank_2048.png'],
+  ['altocumulusUndulatus', 'ue59Wave', 'ue59_wave_2048.png'],
+  ['cirrostratusFibratus', 'ue59Veil', 'ue59_veil_2048.png'],
+  ['cirrusVertebratus', 'ue59Cirrus', 'ue59_cirrus_2048.png'],
+];
+
+let initSession = 0;
+let assetBaseUrl = '';
+let cachedHighManifest: Partial<Record<string, HighCloudManifestPack>> | undefined;
+const highPackInflight = new Map<UnifiedCloudHighPackId, Promise<void>>();
+let pendingRuntimeSync: Promise<void> = Promise.resolve();
+
+function buildHighPackAsset(
+  id: UnifiedCloudHighPackId,
+  manifestKey: string,
+  bitmap: ImageBitmap,
+  packs: Partial<Record<string, HighCloudManifestPack>> | undefined
+): UnifiedCloudHighPackAsset | undefined {
+  const meta = packs?.[id] ?? packs?.[manifestKey];
+  if (!meta) {
+    return undefined;
+  }
+  return {
+    bitmap,
+    midTauMax: meta.midTauMax,
+    highTauMax: meta.highTauMax,
+    uvOffsetX: meta.uvOffsetX,
+    uvOffsetY: meta.uvOffsetY,
+    midSigmaM: meta.midSigmaM,
+    highSigmaM: meta.highSigmaM,
+    midGain: meta.midGain,
+    highGain: meta.highGain,
+    phaseG: meta.phaseG,
+    phaseG2: meta.phaseG2,
+    phaseBlend: meta.phaseBlend,
+    msContrib: meta.msContrib,
+    msOcc: meta.msOcc,
+    msEcc: meta.msEcc,
+    shadowWeight: meta.shadowWeight,
+    albedoMid:
+      id === 'cirrusVertebratus' || id === 'cirrostratusFibratus'
+        ? 0.996
+        : id === 'altocumulusRadiatus'
+          ? 0.955
+          : id === 'synoptic'
+            ? 0.968
+            : 0.992,
+  };
+}
+
+async function fetchOptionalImage(url: string, flipY: boolean): Promise<ImageBitmap | undefined> {
+  const resp = await fetch(url);
+  if (resp.status === 404) {
+    return undefined;
+  }
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch ${url}: ${resp.status}`);
+  }
+  const blob = await resp.blob();
+  return createImageBitmap(blob, {
+    imageOrientation: flipY ? 'flipY' : 'from-image',
+    premultiplyAlpha: 'none',
+    colorSpaceConversion: 'none',
+  });
+}
+
+function ensureHighCloudPackLoaded(id: UnifiedCloudHighPackId, session: number): Promise<void> {
+  if (session !== initSession || !renderer || renderer.hasHighCloudPack(id)) {
+    return Promise.resolve();
+  }
+  const existing = highPackInflight.get(id);
+  if (existing) {
+    return existing;
+  }
+  const spec = HIGH_PACK_SPECS.find((entry) => entry[0] === id);
+  if (!spec) {
+    return Promise.resolve();
+  }
+  const [, manifestKey, fileName] = spec;
+  const task = fetchOptionalImage(assetBaseUrl + fileName, false)
+    .then((bmp) => {
+      if (!bmp) {
+        return;
+      }
+      try {
+        if (session !== initSession || !running || !renderer || renderer.hasHighCloudPack(id)) {
+          return;
+        }
+        const asset = buildHighPackAsset(id, manifestKey, bmp, cachedHighManifest);
+        if (asset) {
+          renderer.registerHighCloudPack(id, asset);
+        }
+      } finally {
+        bmp.close();
+      }
+    })
+    .catch((err: unknown) => {
+      if (session === initSession && running) {
+        const text = err instanceof Error ? err.message : String(err);
+        errors.push(text);
+        self.postMessage({ type: 'gpuError', message: text });
+      }
+    })
+    .finally(() => {
+      if (highPackInflight.get(id) === task) {
+        highPackInflight.delete(id);
+      }
+    });
+  highPackInflight.set(id, task);
+  return task;
+}
+
+async function prefetchRemainingHighPacks(session: number, initialPack: UnifiedCloudHighPackId | undefined): Promise<void> {
+  for (const [id] of HIGH_PACK_SPECS) {
+    if (session !== initSession || !running || !renderer) {
+      return;
+    }
+    if (id === initialPack || renderer.hasHighCloudPack(id)) {
+      continue;
+    }
+    await ensureHighCloudPackLoaded(id, session);
+  }
+}
+
+function syncRuntimeForCurrentState(session: number): Promise<void> {
+  const activeRenderer = renderer;
+  if (!activeRenderer || session !== initSession) {
+    return Promise.resolve();
+  }
+  const tasks: Promise<void>[] = [activeRenderer.ensureVariantsReady(settings, cameraSpec.altitude)];
+  if (settings.enabled && settings.highCloudEnabled && !activeRenderer.hasHighCloudPack(settings.highCloudPack)) {
+    tasks.push(ensureHighCloudPackLoaded(settings.highCloudPack, session));
+  }
+  const combined = Promise.all(tasks).then(() => undefined);
+  pendingRuntimeSync = pendingRuntimeSync.then(() => combined, () => combined);
+  return combined;
+}
+
 async function init(msg: {
   canvas: OffscreenCanvas;
   width: number;
@@ -634,6 +795,27 @@ async function init(msg: {
   initialTimePreset?: string;
 }): Promise<void> {
   const t0 = performance.now();
+  const session = ++initSession;
+  highPackInflight.clear();
+  pendingRuntimeSync = Promise.resolve();
+
+  // Apply initial settings/camera BEFORE adapter creation & asset fetches so only the first-frame high-cloud pack blocks startup.
+  if (msg.initialSettings) {
+    settings = normalizeUnifiedCloudSettings(msg.initialSettings, settings);
+  }
+  if (msg.initialCamera) {
+    cameraSpec = { ...cameraSpec, ...msg.initialCamera };
+  }
+  if (msg.initialTimePreset && TIME_PRESETS[msg.initialTimePreset]) {
+    const tp = TIME_PRESETS[msg.initialTimePreset]!;
+    timeIso = tp.iso;
+    fixedMoon = Boolean(tp.fixedMoon);
+    moonElevOverrideDeg = tp.moonElevOverrideDeg ?? 37.5;
+    moonAzimuthDeg = tp.moonAzimuthDeg ?? 128;
+    solarElevOverrideDeg = tp.solarElevOverrideDeg;
+    solarAzimuthDeg = tp.solarAzimuthDeg;
+  }
+
   canvas = msg.canvas;
   canvas.width = Math.max(1, Math.round(msg.width));
   canvas.height = Math.max(1, Math.round(msg.height));
@@ -641,33 +823,9 @@ async function init(msg: {
   if (!navigator.gpu) {
     throw new Error('WebGPU is not available in this Worker.');
   }
-  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-  if (!adapter) {
-    throw new Error('No WebGPU adapter returned.');
-  }
-  const info = adapter.info;
-  adapterMeta = {
-    vendor: info.vendor ?? '',
-    architecture: info.architecture ?? '',
-    device: info.device ?? '',
-    description: info.description ?? '',
-  };
-  const requiredFeatures: GPUFeatureName[] = [];
-  if (adapter.features.has('timestamp-query')) {
-    requiredFeatures.push('timestamp-query');
-  }
-  device = await adapter.requestDevice({ requiredFeatures });
-  device.addEventListener('uncapturederror', (ev) => {
-    const text = (ev as GPUUncapturedErrorEvent).error.message;
-    errors.push(text);
-    self.postMessage({ type: 'gpuError', message: text });
-  });
-
-  const format = navigator.gpu.getPreferredCanvasFormat();
-  context = canvas.getContext('webgpu') as GPUCanvasContext;
-  context.configure({ device, format, alphaMode: 'opaque' });
 
   const base = msg.origin + '/assets/clouds/';
+  assetBaseUrl = base;
   const vdbAtlasBytes = 256 * 256 * 96 * 2;
   const loadOptionalRaw = async (
     url: string,
@@ -686,21 +844,6 @@ async function init(msg: {
     }
     return new Uint8Array(buf);
   };
-  const loadOptionalImage = async (url: string, flipY: boolean): Promise<ImageBitmap | undefined> => {
-    const resp = await fetch(url);
-    if (resp.status === 404) {
-      return undefined;
-    }
-    if (!resp.ok) {
-      throw new Error(`Failed to fetch ${url}: ${resp.status}`);
-    }
-    const blob = await resp.blob();
-    return createImageBitmap(blob, {
-      imageOrientation: flipY ? 'flipY' : 'from-image',
-      premultiplyAlpha: 'none',
-      colorSpaceConversion: 'none',
-    });
-  };
   const loadOptionalJson = async <T>(url: string): Promise<T | undefined> => {
     const resp = await fetch(url);
     if (resp.status === 404) {
@@ -711,43 +854,22 @@ async function init(msg: {
     }
     return (await resp.json()) as T;
   };
-  interface HighCloudManifestPack {
-    readonly id: string;
-    readonly out: string;
-    readonly midTauMax: number;
-    readonly highTauMax: number;
-    readonly uvOffsetX: number;
-    readonly uvOffsetY: number;
-    readonly midSigmaM: number;
-    readonly highSigmaM: number;
-    readonly midGain: number;
-    readonly highGain: number;
-    readonly phaseG: number;
-    readonly phaseG2: number;
-    readonly phaseBlend: number;
-    readonly msContrib: number;
-    readonly msOcc: number;
-    readonly msEcc: number;
-    readonly shadowWeight: number;
-  }
-  const [
-    weather,
-    turbulence,
-    shape,
-    detail,
-    curl,
-    stbn,
-    vdbRaw,
-    highManifest,
-    synopticBmp,
-    radiatusBmp,
-    frontalBmp,
-    undulatusBmp,
-    cirrostratusBmp,
-    vertebratusBmp,
-  ] = await Promise.all([
-    loadImage(base + 'local_weather.png', true),
-    loadImage(base + 'turbulence.png', true),
+
+  const initialHighPack: UnifiedCloudHighPackId | undefined =
+    settings.enabled && settings.highCloudEnabled ? settings.highCloudPack : undefined;
+  const initialHighSpec = initialHighPack ? HIGH_PACK_SPECS.find((entry) => entry[0] === initialHighPack) : undefined;
+  const openedBitmaps: ImageBitmap[] = [];
+  const trackBmp = <T extends ImageBitmap | undefined>(bmp: T): T => {
+    if (bmp) {
+      openedBitmaps.push(bmp);
+    }
+    return bmp;
+  };
+
+  // Launch core asset fetches & ImageBitmap decoding immediately so they overlap with requestAdapter/requestDevice and pipeline compilation.
+  const assetsPromise = Promise.all([
+    loadImage(base + 'local_weather.png', true).then(trackBmp),
+    loadImage(base + 'turbulence.png', true).then(trackBmp),
     loadRaw(base + 'shape.bin', 128 * 128 * 128),
     loadRaw(base + 'shape_detail.bin', 32 * 32 * 32),
     loadRaw(base + 'weather_noise_64.rgba8', 64 * 64 * 64 * 4),
@@ -756,57 +878,18 @@ async function init(msg: {
     loadOptionalJson<{ readonly packs: Partial<Record<string, HighCloudManifestPack>> }>(
       base + 'ue59_high360_manifest.json'
     ),
-    loadOptionalImage(base + 'ue59_synoptic_2048.png', false),
-    loadOptionalImage(base + 'ue59_sea_2048.png', false),
-    loadOptionalImage(base + 'ue59_bank_2048.png', false),
-    loadOptionalImage(base + 'ue59_wave_2048.png', false),
-    loadOptionalImage(base + 'ue59_veil_2048.png', false),
-    loadOptionalImage(base + 'ue59_cirrus_2048.png', false),
-  ]);
-
-  const highCloudPacks: Partial<Record<UnifiedCloudHighPackId, UnifiedCloudHighPackAsset>> = {};
-  const highEntries: readonly (readonly [UnifiedCloudHighPackId, string, ImageBitmap | undefined])[] = [
-    ['synoptic', 'synoptic', synopticBmp],
-    ['altocumulusRadiatus', 'ue59Sea', radiatusBmp],
-    ['altocumulusFrontal', 'ue59Bank', frontalBmp],
-    ['altocumulusUndulatus', 'ue59Wave', undulatusBmp],
-    ['cirrostratusFibratus', 'ue59Veil', cirrostratusBmp],
-    ['cirrusVertebratus', 'ue59Cirrus', vertebratusBmp],
-  ];
-  for (const [id, manifestKey, bmp] of highEntries) {
-    const meta = highManifest?.packs?.[id] ?? highManifest?.packs?.[manifestKey];
-    if (bmp && meta) {
-      highCloudPacks[id] = {
-        bitmap: bmp,
-        midTauMax: meta.midTauMax,
-        highTauMax: meta.highTauMax,
-        uvOffsetX: meta.uvOffsetX,
-        uvOffsetY: meta.uvOffsetY,
-        midSigmaM: meta.midSigmaM,
-        highSigmaM: meta.highSigmaM,
-        midGain: meta.midGain,
-        highGain: meta.highGain,
-        phaseG: meta.phaseG,
-        phaseG2: meta.phaseG2,
-        phaseBlend: meta.phaseBlend,
-        msContrib: meta.msContrib,
-        msOcc: meta.msOcc,
-        msEcc: meta.msEcc,
-        shadowWeight: meta.shadowWeight,
-        albedoMid:
-          id === 'cirrusVertebratus' || id === 'cirrostratusFibratus'
-            ? 0.996
-            : id === 'altocumulusRadiatus'
-              ? 0.955
-              : id === 'synoptic'
-                ? 0.968
-                : 0.992,
-      };
+    initialHighSpec ? fetchOptionalImage(base + initialHighSpec[2], false).then(trackBmp) : Promise.resolve(undefined),
+  ]).then(([weather, turbulence, shape, detail, curl, stbn, vdbRaw, highManifest, initialHighBmp]) => {
+    cachedHighManifest = highManifest?.packs;
+    const highCloudPacks: Partial<Record<UnifiedCloudHighPackId, UnifiedCloudHighPackAsset>> = {};
+    if (initialHighSpec && initialHighBmp) {
+      const [id, manifestKey] = initialHighSpec;
+      const asset = buildHighPackAsset(id, manifestKey, initialHighBmp, cachedHighManifest);
+      if (asset) {
+        highCloudPacks[id] = asset;
+      }
     }
-  }
-
-  try {
-    renderer = await UnifiedCloudRenderer.create(device, format, {
+    return {
       weather,
       turbulence,
       shape,
@@ -817,16 +900,45 @@ async function init(msg: {
         ? { vdbAtlas: { data: vdbRaw, width: 256, height: 256, depth: 96, format: 'rg8unorm' as const } }
         : {}),
       ...(Object.keys(highCloudPacks).length > 0 ? { highCloudPacks } : {}),
+    };
+  });
+
+  try {
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) {
+      throw new Error('No WebGPU adapter returned.');
+    }
+    const info = adapter.info;
+    adapterMeta = {
+      vendor: info.vendor ?? '',
+      architecture: info.architecture ?? '',
+      device: info.device ?? '',
+      description: info.description ?? '',
+    };
+    const requiredFeatures: GPUFeatureName[] = [];
+    if (adapter.features.has('timestamp-query')) {
+      requiredFeatures.push('timestamp-query');
+    }
+    device = await adapter.requestDevice({ requiredFeatures });
+    device.addEventListener('uncapturederror', (ev) => {
+      const text = (ev as GPUUncapturedErrorEvent).error.message;
+      errors.push(text);
+      self.postMessage({ type: 'gpuError', message: text });
+    });
+
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    context = canvas.getContext('webgpu') as GPUCanvasContext;
+    context.configure({ device, format, alphaMode: 'opaque' });
+
+    renderer = await UnifiedCloudRenderer.create(device, format, assetsPromise, {
+      initialSettings: settings,
+      initialCameraHeightMetres: cameraSpec.altitude,
     });
   } finally {
-    weather.close();
-    turbulence.close();
-    synopticBmp?.close();
-    radiatusBmp?.close();
-    frontalBmp?.close();
-    undulatusBmp?.close();
-    cirrostratusBmp?.close();
-    vertebratusBmp?.close();
+    await assetsPromise.catch(() => undefined);
+    for (const bmp of openedBitmaps) {
+      bmp.close();
+    }
   }
 
   renderer.addTimingListener((snap) => {
@@ -848,22 +960,6 @@ async function init(msg: {
     }
   });
 
-  if (msg.initialSettings) {
-    settings = normalizeUnifiedCloudSettings(msg.initialSettings, settings);
-  }
-  if (msg.initialCamera) {
-    cameraSpec = { ...cameraSpec, ...msg.initialCamera };
-  }
-  if (msg.initialTimePreset && TIME_PRESETS[msg.initialTimePreset]) {
-    const tp = TIME_PRESETS[msg.initialTimePreset]!;
-    timeIso = tp.iso;
-    fixedMoon = Boolean(tp.fixedMoon);
-    moonElevOverrideDeg = tp.moonElevOverrideDeg ?? 37.5;
-    moonAzimuthDeg = tp.moonAzimuthDeg ?? 128;
-    solarElevOverrideDeg = tp.solarElevOverrideDeg;
-    solarAzimuthDeg = tp.solarAzimuthDeg;
-  }
-
   running = true;
   const startupMs = performance.now() - t0;
   self.postMessage({
@@ -878,6 +974,8 @@ async function init(msg: {
     liveResources: renderer.liveResourceCount(),
   });
   rafHandle = self.requestAnimationFrame(tick);
+  // Lazily stream and register the remaining 2048^2 high-altitude cloud atlases one by one after first-frame readiness.
+  void prefetchRemainingHighPacks(session, initialHighPack);
 }
 
 self.addEventListener('message', (event: MessageEvent) => {
@@ -904,13 +1002,18 @@ self.addEventListener('message', (event: MessageEvent) => {
         }
       }
       break;
-    case 'setSettings':
+    case 'setSettings': {
       settings = normalizeUnifiedCloudSettings(msg.patch, settings);
+      const sync = syncRuntimeForCurrentState(initSession);
       if (msg.id !== undefined) {
-        self.postMessage({ type: 'ack', id: msg.id, settings });
+        const ackId = msg.id;
+        void sync.then(() => {
+          self.postMessage({ type: 'ack', id: ackId, settings });
+        });
       }
       break;
-    case 'setCamera':
+    }
+    case 'setCamera': {
       cameraSpec = {
         longitude: Number.isFinite(msg.camera.longitude) ? msg.camera.longitude : cameraSpec.longitude,
         latitude: Math.max(
@@ -937,10 +1040,15 @@ self.addEventListener('message', (event: MessageEvent) => {
       if (msg.cut !== false) {
         cameraCutPending = true;
       }
+      const sync = syncRuntimeForCurrentState(initSession);
       if (msg.id !== undefined) {
-        self.postMessage({ type: 'ack', id: msg.id, camera: cameraSpec });
+        const ackId = msg.id;
+        void sync.then(() => {
+          self.postMessage({ type: 'ack', id: ackId, camera: cameraSpec });
+        });
       }
       break;
+    }
     case 'setTime':
       if (msg.preset && TIME_PRESETS[msg.preset]) {
         const tp = TIME_PRESETS[msg.preset]!;
@@ -975,22 +1083,26 @@ self.addEventListener('message', (event: MessageEvent) => {
       break;
     case 'waitFrames': {
       const target = Math.max(1, Math.round(msg.count ?? 20));
-      const start = renderer?.latestTiming.frameIndex ?? 0;
-      const poll = (): void => {
-        if (!running || !renderer) {
-          self.postMessage({ type: 'ack', id: msg.id });
-          return;
-        }
-        if (renderer.latestTiming.frameIndex >= start + target) {
-          forceTelemetryPost = true;
-          self.requestAnimationFrame(() => {
-            self.postMessage({ type: 'ack', id: msg.id, frameIndex: renderer?.latestTiming.frameIndex ?? 0 });
-          });
-        } else {
-          self.requestAnimationFrame(poll);
-        }
+      const ackId = msg.id;
+      const beginWait = (): void => {
+        const start = renderer?.latestTiming.frameIndex ?? 0;
+        const poll = (): void => {
+          if (!running || !renderer) {
+            self.postMessage({ type: 'ack', id: ackId });
+            return;
+          }
+          if (renderer.latestTiming.frameIndex >= start + target) {
+            forceTelemetryPost = true;
+            self.requestAnimationFrame(() => {
+              self.postMessage({ type: 'ack', id: ackId, frameIndex: renderer?.latestTiming.frameIndex ?? 0 });
+            });
+          } else {
+            self.requestAnimationFrame(poll);
+          }
+        };
+        self.requestAnimationFrame(poll);
       };
-      self.requestAnimationFrame(poll);
+      void pendingRuntimeSync.then(beginWait, beginWait);
       break;
     }
     case 'waitTeacher':
@@ -1024,6 +1136,9 @@ self.addEventListener('message', (event: MessageEvent) => {
       });
       break;
     case 'destroy':
+      initSession += 1;
+      highPackInflight.clear();
+      cachedHighManifest = undefined;
       running = false;
       if (rafHandle) {
         self.cancelAnimationFrame(rafHandle);

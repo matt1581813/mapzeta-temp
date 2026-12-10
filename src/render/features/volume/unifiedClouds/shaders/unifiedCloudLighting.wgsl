@@ -1,30 +1,16 @@
-// Unified atmosphere-coupled cloud lighting:
-//   - Energy-conserving dual HG + Draine liquid-droplet phase
-//   - Analytic realtime backend: physically luminous 5-octave multi-scatter + similarity diffuse escape
-//     + crisp near-to-far jittered cone shadow march + Schneider Beer-Powder relief
-//     + cool-blue shaded sky cavities + Lambertian Earth ground bounce
-//   - Physical Teacher backend (UNTIMED): unbiased progressive Monte Carlo delta/ratio-tracking
-//     with macro-envelope empty-space skipping for fast TDR-safe convergence at 2560x1440.
-
-fn ucHenyeyGreenstein(g: f32, cosTheta: f32) -> f32 {
-  let gg = g * g;
-  let denom = max(1e-6, 1.0 + gg - 2.0 * g * cosTheta);
-  return UC_INV_4PI * (1.0 - gg) / (denom * sqrt(denom));
-}
-
-fn ucDraine(cosTheta: f32, g: f32, alpha: f32) -> f32 {
-  let gg = g * g;
-  let denom = max(1e-6, 1.0 + gg - 2.0 * g * cosTheta);
-  return (1.0 - gg) * (1.0 + alpha * cosTheta * cosTheta) /
-    (4.0 * (1.0 + alpha * (2.0 * gg + 1.0) / 3.0) * UC_PI * denom * sqrt(denom));
-}
+// Unified atmosphere-coupled realtime analytic cloud lighting:
+//   - Energy-conserving dual HG + Draine liquid-droplet phase (from shaderLibrary/scatteringUtils.wgsl)
+//   - Physically luminous 5-octave multi-scatter + similarity diffuse escape
+//   - Crisp near-to-far jittered cone shadow march + Schneider Beer-Powder relief
+//   - Cool-blue shaded sky cavities + Lambertian Earth ground bounce
+// (Unbiased Monte Carlo Teacher backend lives in unifiedCloudTeacher.wgsl and compiles lazily on demand.)
 
 // Dual HG+Draine phase matching liquid cloud droplet Mie scattering (crisp silver lining + clean backscatter).
 fn ucCloudPhase(cosTheta: f32, orderAtten: f32) -> f32 {
-  let hgFwd = ucHenyeyGreenstein(0.92 * orderAtten, cosTheta);
-  let draine = ucDraine(cosTheta, 0.55567 * orderAtten, 21.9955);
+  let hgFwd = mzHenyeyGreensteinPhase(0.92 * orderAtten, cosTheta);
+  let draine = mzDrainePhase(cosTheta, 0.55567 * orderAtten, 21.9955);
   let basePhase = mix(hgFwd, draine, 0.52);
-  let backLobe = ucHenyeyGreenstein(-0.34 * orderAtten, cosTheta);
+  let backLobe = mzHenyeyGreensteinPhase(-0.34 * orderAtten, cosTheta);
   return mix(basePhase, backLobe, 0.18);
 }
 
@@ -55,12 +41,6 @@ fn ucMultiScatterDirect(tau: f32, cosTheta: f32, msGain: f32, heightFrac: f32, m
   let highOrderDiffuse = 0.28 * msGain * sunLitFace * crownLift * exp(-tau * 0.175);
   let deepSlab = 0.056 * msGain * (1.0 / (1.0 + 0.095 * tau));
   return sum + highOrderDiffuse + deepSlab;
-}
-
-// Orthonormal tangent frame around a unit direction vector.
-fn ucBasisRight(d: vec3f) -> vec3f {
-  let refAxis = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(d.x) > 0.8);
-  return normalize(cross(d, refAxis));
 }
 
 // Ultra-light 1-tap macro overcast occlusion (1 weather fetch, ZERO triplanar loop / turbulence / 3D textures!).
@@ -102,7 +82,7 @@ fn ucFarDeckCoverage(qFar: vec3f, dhFar: f32, distFar: f32) -> f32 {
   let clustered = clamp(deck + (macroPot - 0.50) * 0.30, 0.0, 1.0);
   let convCurve = mix(effCov, sqrt(effCov), 0.24);
   let thresh = 1.0 - mix(0.0, 0.94, convCurve);
-  return ucRemap(mix(clustered, 1.0, 0.44), thresh, thresh + 0.44);
+  return mzRemap(mix(clustered, 1.0, 0.44), thresh, thresh + 0.44);
 }
 
 // Jittered exponential cone shadow march (starts tight at 20 m to carve crisp cauliflower & underside self-shadows,
@@ -124,7 +104,7 @@ fn ucShadowConeDepth(
   allowFarOcc: bool,
   tauEarlyBreak: f32
 ) -> vec2f {
-  let rAxis = ucBasisRight(lightDir);
+  let rAxis = mzBasisRight(lightDir);
   let uAxis = cross(lightDir, rAxis);
   let coneOffsets = array<vec2f, 6>(
     vec2f(0.18, 0.12),
@@ -242,9 +222,13 @@ fn ucAnalyticOneLight(
   // so sparse shadowed low cumulus below maintain natural luminous tone instead of turning flat charcoal.
   let highDiffBoost = select(1.0 + (1.0 - highSunTrans) * 0.52, 1.0, isLunar);
   var skyIrr = skyUnit * lightColor * lightLux * highDiffBoost;
+  let lowMoon = select(0.0, 1.0 - smoothstep(0.06, 0.34, max(0.0, muLight)), isLunar);
   if (isLunar) {
-    let luma = dot(skyIrr, vec3f(0.2126, 0.7152, 0.0722));
-    skyIrr = mix(skyIrr, vec3f(luma) * vec3f(0.84, 0.93, 1.16), 0.45);
+    let rawLuma = mzLuma(skyIrr);
+    // Lift severely attenuated low-elevation moonrise ambient sky fill with cool night-sky tone so clouds keep volume instead of turning charcoal.
+    let lunarLuma = max(rawLuma, lightLux * (0.042 + 0.175 * lowMoon));
+    let coolNightSky = mix(vec3f(0.84, 0.93, 1.16), vec3f(0.74, 0.86, 1.14), lowMoon);
+    skyIrr = mix(skyIrr, vec3f(lunarLuma) * coolNightSky, mix(0.45, 0.72, lowMoon));
   }
 
   var L = vec3f(0.0);
@@ -307,7 +291,7 @@ fn ucAnalyticOneLight(
     // Keep sunlit & mid-scattered low-sun cheeks richly warm peach-gold while cooling deeply shadowed cores
     // into clean neutral silver-slate so high-order diffuse deepSlab never turns muddy brown.
     let lowSunDesat = 0.62 * (1.0 - smoothstep(0.06, 0.30, max(0.0, muLight)));
-    let directLuma = dot(directRad, vec3f(0.2126, 0.7152, 0.0722));
+    let directLuma = mzLuma(directRad);
     let fillColor = mix(directRad, vec3f(directLuma), lowSunDesat);
     let directFrac = exp(-tau * 0.24);
     let effColor = mix(fillColor, directRad, directFrac);
@@ -354,8 +338,9 @@ fn ucAnalyticOneLight(
   );
   if (isLunar) {
     // Moonlight sky irradiance is much dimmer relative to direct moonlit rims under AgX auto-exposure;
-    // keep deep-indigo underside readable instead of crushing into pitch-black holes.
-    skyFactor = max(skyFactor, 0.44 * baseZone * underSculpt * mix(0.58, 1.0, eval.vdbAo));
+    // keep deep-indigo underside readable instead of crushing into pitch-black holes, especially during low moonrise.
+    let lunarFloor = mix(0.44, 0.78, lowMoon) * mix(baseZone, 1.0, lowMoon * 0.72);
+    skyFactor = max(skyFactor, lunarFloor * underSculpt * mix(0.58, 1.0, eval.vdbAo));
   } else {
     // At golden hour / twilight, bright low-elevation horizon sky & cloud-to-cloud lateral scatter illuminate
     // cloud undersides horizontally (bypassing overhead skyVis blockage while preserving cavity/pillow relief).
@@ -366,7 +351,7 @@ fn ucAnalyticOneLight(
     if (duskWrap > 0.001) {
       // Civil-twilight ("blue hour") clouds are cool deep slate-blue with sculpted canopy relief, NOT flat magenta fog:
       // neutralize excess ozone Chappuis purple tint in skyIrr and preserve crown-to-trough depth contrast!
-      let duskLuma = dot(skyIrr, vec3f(0.2126, 0.7152, 0.0722));
+      let duskLuma = mzLuma(skyIrr);
       skyIrr = mix(skyIrr, vec3f(duskLuma) * vec3f(0.76, 0.92, 1.24), duskWrap * 0.64);
       let duskSculpt = mix(0.48, 1.32, clamp(eval.heightFrac * 0.52 + eval.baseRelief * 0.48, 0.0, 1.0));
       skyFactor *= mix(1.0, duskSculpt, duskWrap * 0.85);
@@ -391,7 +376,7 @@ fn ucAnalyticOneLight(
     let gndIrr = (gndSunT * max(0.0, muLight) * cloudShadowAtten + gndSky) * lightColor * lightLux;
     let baseVis = exp(-eval.heightFrac * 2.3) * mix(1.0, 0.56, eval.dimProfile * eval.heightFrac) *
       mix(1.0, mix(0.78, 1.24, puffOpen), baseZone);
-    let gLuma = dot(uc.groundAlbedo.rgb, vec3f(0.2126, 0.7152, 0.0722));
+    let gLuma = mzLuma(uc.groundAlbedo.rgb);
     let softAlbedo = mix(uc.groundAlbedo.rgb, vec3f(gLuma), 0.72);
     L += gndIrr * softAlbedo * (UC_INV_PI * UC_INV_PI * 1.48 * uc.cloudExtra.x) * baseVis;
   }
@@ -450,449 +435,4 @@ fn ucEvaluateAnalyticLighting(
     );
   }
   return L;
-}
-
-// ============================================================================
-// PHYSICAL TEACHER BACKEND (UNTIMED strictly unbiased progressive Monte Carlo)
-//   - Conservative majorant (1.60x peak sigma >= 1.22 * 1.24 = 1.513x exact bound)
-//   - Backtracking macro-envelope empty-space skip (zero front-edge clipping!)
-//   - Strictly unbiased ratio-tracking NEE up to 85 km (captures 1-6 deg long shadows)
-//   - High-order multi-scattering (up to 64 bounces, default 32, albedo 0.999)
-//   - Directional Rayleigh+Mie sky dome escape via ucSampleSkyView
-//   - Unbiased Russian roulette (starts at bounce 16) + 4x4 progressive tile pass (TDR-safe)
-// ============================================================================
-
-fn ucPcgNext(state: ptr<function, u32>) -> f32 {
-  let old = *state;
-  *state = old * 747796405u + 2891336453u;
-  let word = ((old >> ((old >> 28u) + 4u)) ^ old) * 277803737u;
-  let res = (word >> 22u) ^ word;
-  return f32(res) * (1.0 / 4294967296.0);
-}
-
-fn ucInitRng(pixel: vec2u, sampleIdx: u32) -> u32 {
-  var s = pixel.x * 1973u + pixel.y * 9277u + sampleIdx * 26699u + 9119u;
-  let _w = ucPcgNext(&s);
-  return s;
-}
-
-fn ucTeacherPhaseEval(cosTheta: f32) -> f32 {
-  return mix(
-    ucHenyeyGreenstein(0.85, cosTheta),
-    ucHenyeyGreenstein(-0.32, cosTheta),
-    0.15
-  );
-}
-
-// Exact dual Henyey-Greenstein importance sampling matching ucTeacherPhaseEval (unit weight).
-fn ucSampleCloudPhaseDir(inDir: vec3f, rng: ptr<function, u32>) -> vec3f {
-  let uChoice = ucPcgNext(rng);
-  let u1 = ucPcgNext(rng);
-  let u2 = ucPcgNext(rng);
-  let g = select(0.85, -0.32, uChoice < 0.15);
-  var cosTheta: f32;
-  if (abs(g) < 1e-4) {
-    cosTheta = 1.0 - 2.0 * u1;
-  } else {
-    let sqrTerm = (1.0 - g * g) / (1.0 - g + 2.0 * g * u1);
-    cosTheta = clamp((1.0 + g * g - sqrTerm * sqrTerm) / (2.0 * g), -1.0, 1.0);
-  }
-  let sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
-  let phi = 2.0 * UC_PI * u2;
-  let rAxis = ucBasisRight(inDir);
-  let uAxis = cross(inDir, rAxis);
-  return normalize(inDir * cosTheta + (rAxis * cos(phi) + uAxis * sin(phi)) * sinTheta);
-}
-
-// Strictly unbiased ratio-tracking transmittance with constant conservative majorant inside cloud hulls
-// and backtracking empty-air skip across clear sky (up to 85 km for grazing sunrise/sunset shadows).
-fn ucRatioTrackTransmittance(
-  startPos: vec3f,
-  lightDir: vec3f,
-  sigmaMax: f32,
-  rng: ptr<function, u32>
-) -> f32 {
-  let invMaj = 1.0 / max(1e-4, sigmaMax);
-  let lowerPad = max(50.0, uc.shell.x - 140.0);
-  let topAlt = ucCloudTopAlt();
-  var traveled = 0.0;
-  var prevEmptyD = 0.0;
-  var inHull = true;
-  var emptyHullCount = 0u;
-  var tr = 1.0;
-
-  for (var s = 0u; s < 256u; s++) {
-    if (traveled > 85000.0) {
-      break;
-    }
-    if (!inHull) {
-      let skipLen = clamp(120.0 + traveled * 0.03, 120.0, 1100.0);
-      let probeD = traveled + skipLen * ucPcgNext(rng);
-      if (probeD > 85000.0) {
-        break;
-      }
-      let p = startPos + lightDir * probeD;
-      let dhP = ucHeightDelta(p);
-      let hP = uc.cameraUp.w + dhP;
-      if (hP > topAlt) {
-        break;
-      }
-      if (hP < 0.0) {
-        return 0.0;
-      }
-      if (hP < lowerPad) {
-        let muP = dot(ucUnitUpAt(p), lightDir);
-        if (muP <= 0.0) {
-          return 0.0;
-        }
-        let jump = clamp((lowerPad - hP) / max(0.04, muP), 80.0, 6000.0);
-        traveled = probeD + jump;
-        prevEmptyD = traveled;
-        continue;
-      }
-      let dcP = length(p);
-      let envP = ucEvaluateMacroEnvelope(p, hP, dhP, clamp(dcP * uc.mapScale.w, 6.0, 120.0), dcP);
-      if (envP.x > 0.0005) {
-        // Backtrack to last known-empty distance so front cloud edge is never clipped.
-        traveled = prevEmptyD;
-        inHull = true;
-        emptyHullCount = 0u;
-        continue;
-      }
-      prevEmptyD = probeD;
-      traveled += skipLen;
-      continue;
-    }
-
-    let dt = -log(max(1e-6, 1.0 - ucPcgNext(rng))) * invMaj;
-    traveled += dt;
-    if (traveled > 85000.0) {
-      break;
-    }
-    let pos = startPos + lightDir * traveled;
-    let dh = ucHeightDelta(pos);
-    let h = uc.cameraUp.w + dh;
-    if (h > topAlt) {
-      break;
-    }
-    if (h < 0.0) {
-      return 0.0;
-    }
-    if (h < lowerPad) {
-      let mu = dot(ucUnitUpAt(pos), lightDir);
-      if (mu <= 0.0) {
-        return 0.0;
-      }
-      let jump = clamp((lowerPad - h) / max(0.04, mu), 80.0, 6000.0);
-      traveled += jump;
-      prevEmptyD = traveled;
-      inHull = false;
-      continue;
-    }
-    let distCam = length(pos);
-    let fp = clamp(distCam * uc.mapScale.w, 4.0, 110.0);
-    let detMode = select(0u, 3u, traveled < 2200.0 || h > uc.shell.y);
-    let eval = ucEvaluateDensity(pos, h, dh, fp, distCam, detMode);
-    if (eval.dimProfile <= 0.0005) {
-      emptyHullCount += 1u;
-      if (emptyHullCount >= 6u) {
-        inHull = false;
-        emptyHullCount = 0u;
-        prevEmptyD = traveled;
-      }
-      continue;
-    }
-    emptyHullCount = 0u;
-    tr *= max(0.0, 1.0 - eval.sigma * invMaj);
-    // Unbiased Russian roulette once transmittance is very low (no biased hard zero clamp).
-    if (tr < 0.015) {
-      let q = 0.25;
-      if (ucPcgNext(rng) > q) {
-        return 0.0;
-      }
-      tr /= q;
-    }
-  }
-  return tr;
-}
-
-struct UcTeacherRayResult {
-  radiance: vec3f,
-  opacity: f32,
-  frontM: f32,
-};
-
-fn ucTeacherSkyEscape(pos: vec3f, dir: vec3f, h: f32) -> vec3f {
-  // Use physical directional Rayleigh+Mie skyView dome for upward escape (captures warm horizon vs cool zenith).
-  let skyDir = ucSampleSkyView(dir).rgb;
-  let muUp = dot(ucUnitUpAt(pos), dir);
-  if (muUp >= 0.0) {
-    return skyDir;
-  }
-  let skyUp = ucUnitUpAt(pos);
-  var fallback = vec3f(0.0);
-  if (uc.sunDirLux.w > 0.0) {
-    fallback += ucSampleSkyIrradiance(max(0.01, h * 0.001), dot(skyUp, uc.sunDirLux.xyz)) *
-      uc.sunColor.rgb * uc.sunDirLux.w * UC_INV_PI;
-  }
-  if (uc.moonDirLux.w > 0.0) {
-    fallback += ucSampleSkyIrradiance(max(0.01, h * 0.001), dot(skyUp, uc.moonDirLux.xyz)) *
-      uc.moonColor.rgb * uc.moonDirLux.w * UC_INV_PI;
-  }
-  return fallback;
-}
-
-// One full-energy unbiased Monte Carlo Woodcock delta-tracking path per updated pixel.
-fn ucTraceTeacherPath(rayDir: vec3f, interval: vec2f, rng: ptr<function, u32>) -> UcTeacherRayResult {
-  // Exact field bound is 1.22 (heightDensity) * 1.24 (densityBias) = 1.5128; 1.60 is strictly conservative.
-  let sigmaMax = max(0.004, UC_PEAK_SIGMA_BASE * max(0.05, uc.cloudShape.y) * 1.60);
-  let invMaj = 1.0 / sigmaMax;
-  let maxBounces = u32(clamp(uc.cloudExtra.w, 1.0, 64.0));
-  let albedo = 0.999;
-  let lowerPad = max(50.0, uc.shell.x - 140.0);
-  let topAlt = ucCloudTopAlt();
-
-  // Primary ray: backtracking empty-air skip + exact Woodcock delta tracking inside cloud hulls.
-  var t = interval.x;
-  var prevEmptyT = interval.x;
-  var inHull = interval.x <= 0.01 &&
-    ucEvaluateMacroEnvelope(vec3f(0.0), uc.cameraUp.w, 0.0, 0.0, 0.0).x > 0.0005;
-  var emptyHullCount = 0u;
-  var hit = false;
-  var pos = vec3f(0.0);
-  var hitH = 0.0;
-
-  for (var iter = 0u; iter < 960u; iter++) {
-    if (t >= interval.y) {
-      break;
-    }
-    if (!inHull) {
-      let skipLen = clamp(85.0 + (t - interval.x) * 0.016, 85.0, 420.0);
-      let probeT = min(interval.y, t + skipLen * ucPcgNext(rng));
-      let probePos = rayDir * probeT;
-      let dhP = ucHeightDelta(probePos);
-      let hP = uc.cameraUp.w + dhP;
-      let env = ucEvaluateMacroEnvelope(probePos, hP, dhP, probeT * uc.mapScale.w, probeT);
-      if (env.x > 0.0005) {
-        // Backtrack to last known-empty point so thin leading cloud edges are never clipped.
-        t = prevEmptyT;
-        inHull = true;
-        emptyHullCount = 0u;
-        continue;
-      }
-      prevEmptyT = probeT;
-      t += skipLen;
-      continue;
-    }
-
-    let dt = -log(max(1e-6, 1.0 - ucPcgNext(rng))) * invMaj;
-    t += dt;
-    if (t >= interval.y) {
-      break;
-    }
-    let cand = rayDir * t;
-    let dh = ucHeightDelta(cand);
-    let h = uc.cameraUp.w + dh;
-    let eval = ucEvaluateDensity(cand, h, dh, t * uc.mapScale.w, t, 3u);
-    if (eval.dimProfile <= 0.0005) {
-      emptyHullCount += 1u;
-      if (emptyHullCount >= 8u) {
-        inHull = false;
-        emptyHullCount = 0u;
-        prevEmptyT = t;
-      }
-      continue;
-    }
-    emptyHullCount = 0u;
-    if (ucPcgNext(rng) * sigmaMax < eval.sigma) {
-      hit = true;
-      pos = cand;
-      hitH = h;
-      break;
-    }
-  }
-
-  if (!hit) {
-    return UcTeacherRayResult(vec3f(0.0), 0.0, -1.0);
-  }
-
-  let firstDist = t;
-  var throughput = vec3f(1.0);
-  var dir = rayDir;
-  var L = vec3f(0.0);
-
-  for (var bounce = 0u; bounce < maxBounces; bounce++) {
-    let up = ucUnitUpAt(pos);
-    let hKm = max(0.01, hitH * 0.001);
-
-    // Next-Event Estimation to Sun (and Moon when active) at every scattering order.
-    if (uc.sunDirLux.w > 0.0) {
-      let muS = dot(up, uc.sunDirLux.xyz);
-      let atmT = ucSampleTransmittance(hKm, muS);
-      if (atmT.x + atmT.y + atmT.z > 1e-6) {
-        let cldT = ucRatioTrackTransmittance(pos, uc.sunDirLux.xyz, sigmaMax, rng);
-        if (cldT > 0.0) {
-          let ph = min(ucTeacherPhaseEval(dot(dir, uc.sunDirLux.xyz)), 18.0);
-          L += throughput * atmT * uc.sunColor.rgb * uc.sunDirLux.w * cldT * ph * albedo;
-        }
-      }
-    }
-    if (uc.moonDirLux.w > 0.0) {
-      let muM = dot(up, uc.moonDirLux.xyz);
-      let atmT = ucSampleTransmittance(hKm, muM);
-      if (atmT.x + atmT.y + atmT.z > 1e-6) {
-        let cldT = ucRatioTrackTransmittance(pos, uc.moonDirLux.xyz, sigmaMax, rng);
-        if (cldT > 0.0) {
-          let ph = min(ucTeacherPhaseEval(dot(dir, uc.moonDirLux.xyz)), 18.0);
-          L += throughput * atmT * uc.moonColor.rgb * uc.moonDirLux.w * cldT * ph * albedo;
-        }
-      }
-    }
-
-    throughput *= albedo;
-    // Start unbiased Russian roulette only after 16 bounces so optically thick cumulus retains full white multi-scatter.
-    if (bounce >= 16u) {
-      let pSurvive = clamp(max(throughput.x, max(throughput.y, throughput.z)) * 0.96, 0.25, 0.96);
-      if (ucPcgNext(rng) > pSurvive) {
-        return UcTeacherRayResult(L, 1.0, firstDist);
-      }
-      throughput /= pSurvive;
-    }
-
-    // Scatter into a new 3D direction (captures deep subsurface glow & cloud-to-cloud lateral bounce).
-    dir = ucSampleCloudPhaseDir(dir, rng);
-    let bounceOrigin = pos;
-    var segDist = 0.0;
-    var prevEmptySeg = 0.0;
-    var segInHull = true;
-    var segEmptyCount = 0u;
-    var nextHit = false;
-
-    for (var stepIdx = 0u; stepIdx < 384u; stepIdx++) {
-      if (segDist > 65000.0) {
-        L += throughput * ucTeacherSkyEscape(bounceOrigin + dir * segDist, dir, hitH);
-        return UcTeacherRayResult(L, 1.0, firstDist);
-      }
-      if (!segInHull) {
-        let skipLen = clamp(120.0 + segDist * 0.028, 120.0, 1000.0);
-        let probeS = segDist + skipLen * ucPcgNext(rng);
-        let p = bounceOrigin + dir * probeS;
-        let dhP = ucHeightDelta(p);
-        let hP = uc.cameraUp.w + dhP;
-        if (hP > topAlt || probeS > 65000.0) {
-          L += throughput * ucTeacherSkyEscape(p, dir, max(topAlt, hP));
-          return UcTeacherRayResult(L, 1.0, firstDist);
-        }
-        if (hP < lowerPad) {
-          let gUp = ucUnitUpAt(p);
-          if (dot(gUp, dir) < 0.0) {
-            var gIrr = vec3f(0.0);
-            if (uc.sunDirLux.w > 0.0) {
-              let muG = dot(gUp, uc.sunDirLux.xyz);
-              let gTr = ucRatioTrackTransmittance(p, uc.sunDirLux.xyz, sigmaMax, rng);
-              gIrr += (ucSampleTransmittance(0.0, muG) * max(0.0, muG) * gTr +
-                       ucSampleSkyIrradiance(0.0, muG)) * uc.sunColor.rgb * uc.sunDirLux.w;
-            }
-            if (uc.moonDirLux.w > 0.0) {
-              let muG = dot(gUp, uc.moonDirLux.xyz);
-              gIrr += ucSampleSkyIrradiance(0.0, muG) * uc.moonColor.rgb * uc.moonDirLux.w;
-            }
-            L += throughput * gIrr * uc.groundAlbedo.rgb * UC_INV_PI * uc.cloudExtra.x;
-            return UcTeacherRayResult(L, 1.0, firstDist);
-          }
-          let jump = clamp((lowerPad - hP) / max(0.04, dot(gUp, dir)), 80.0, 5000.0);
-          segDist = probeS + jump;
-          prevEmptySeg = segDist;
-          continue;
-        }
-        let dcP = length(p);
-        let envP = ucEvaluateMacroEnvelope(p, hP, dhP, clamp(dcP * uc.mapScale.w, 6.0, 120.0), dcP);
-        if (envP.x > 0.0005) {
-          segDist = prevEmptySeg;
-          segInHull = true;
-          segEmptyCount = 0u;
-          continue;
-        }
-        prevEmptySeg = probeS;
-        segDist += skipLen;
-        continue;
-      }
-
-      let dt = -log(max(1e-6, 1.0 - ucPcgNext(rng))) * invMaj;
-      segDist += dt;
-      let cand = bounceOrigin + dir * segDist;
-      let dh = ucHeightDelta(cand);
-      let h = uc.cameraUp.w + dh;
-      if (h > topAlt || segDist > 65000.0) {
-        L += throughput * ucTeacherSkyEscape(cand, dir, max(topAlt, h));
-        return UcTeacherRayResult(L, 1.0, firstDist);
-      }
-      if (h < lowerPad) {
-        let gUp = ucUnitUpAt(cand);
-        if (dot(gUp, dir) < 0.0) {
-          var gIrr = vec3f(0.0);
-          if (uc.sunDirLux.w > 0.0) {
-            let muG = dot(gUp, uc.sunDirLux.xyz);
-            let gTr = ucRatioTrackTransmittance(cand, uc.sunDirLux.xyz, sigmaMax, rng);
-            gIrr += (ucSampleTransmittance(0.0, muG) * max(0.0, muG) * gTr +
-                     ucSampleSkyIrradiance(0.0, muG)) * uc.sunColor.rgb * uc.sunDirLux.w;
-          }
-          if (uc.moonDirLux.w > 0.0) {
-            let muG = dot(gUp, uc.moonDirLux.xyz);
-            gIrr += ucSampleSkyIrradiance(0.0, muG) * uc.moonColor.rgb * uc.moonDirLux.w;
-          }
-          L += throughput * gIrr * uc.groundAlbedo.rgb * UC_INV_PI * uc.cloudExtra.x;
-          return UcTeacherRayResult(L, 1.0, firstDist);
-        }
-        let jump = clamp((lowerPad - h) / max(0.04, dot(gUp, dir)), 80.0, 5000.0);
-        segDist += jump;
-        prevEmptySeg = segDist;
-        segInHull = false;
-        continue;
-      }
-      let dc = length(cand);
-      let fpC = clamp(dc * uc.mapScale.w, 6.0, 110.0);
-      let detMode = select(0u, 3u, (bounce < 3u && segDist < 2200.0) || h > uc.shell.y);
-      let eval = ucEvaluateDensity(cand, h, dh, fpC, dc, detMode);
-      if (eval.dimProfile <= 0.0005) {
-        segEmptyCount += 1u;
-        if (segEmptyCount >= 6u) {
-          segInHull = false;
-          segEmptyCount = 0u;
-          prevEmptySeg = segDist;
-        }
-        continue;
-      }
-      segEmptyCount = 0u;
-      if (ucPcgNext(rng) * sigmaMax < eval.sigma) {
-        pos = cand;
-        hitH = h;
-        nextHit = true;
-        break;
-      }
-    }
-    if (!nextHit) {
-      // Photon traveled >384 null steps inside a vast tenuous hull without escaping: collect diffuse sky residual.
-      L += throughput * ucTeacherSkyEscape(bounceOrigin + dir * segDist, dir, hitH);
-      return UcTeacherRayResult(L, 1.0, firstDist);
-    }
-  }
-
-  // Tiny fraction of photons surviving past maxBounces (e.g. 32+): add equilibrium sky+ground residual.
-  let upEnd = ucUnitUpAt(pos);
-  if (uc.sunDirLux.w > 0.0) {
-    let muS = dot(upEnd, uc.sunDirLux.xyz);
-    let hKmEnd = max(0.01, hitH * 0.001);
-    let skyRes = ucSampleSkyIrradiance(hKmEnd, muS) * uc.sunColor.rgb * uc.sunDirLux.w * UC_INV_PI;
-    let sunDiff = ucSampleTransmittance(hKmEnd, muS) * max(0.0, muS) * uc.sunColor.rgb * uc.sunDirLux.w * (UC_INV_PI * 0.55);
-    let heightW = clamp((hitH - uc.shell.x) / max(200.0, uc.shell.y - uc.shell.x), 0.0, 1.0);
-    L += throughput * mix(skyRes * 0.5, skyRes + sunDiff, heightW * 0.65);
-  }
-  if (uc.moonDirLux.w > 0.0) {
-    let muM = dot(upEnd, uc.moonDirLux.xyz);
-    let hKmEnd = max(0.01, hitH * 0.001);
-    let skyRes = ucSampleSkyIrradiance(hKmEnd, muM) * uc.moonColor.rgb * uc.moonDirLux.w * UC_INV_PI;
-    L += throughput * skyRes * 0.5;
-  }
-  return UcTeacherRayResult(L, 1.0, firstDist);
 }

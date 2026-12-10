@@ -28,12 +28,6 @@ struct UcHighShellPair {
   h1: UcHighHit,
 };
 
-fn ucHighHg(g: f32, cosTheta: f32) -> f32 {
-  let gg = g * g;
-  let denom = max(1e-5, 1.0 + gg - 2.0 * g * cosTheta);
-  return UC_INV_4PI * (1.0 - gg) / (denom * sqrt(denom));
-}
-
 // Fast loop-free aerial perspective reusing the 3D LUT up to apMaxDistKm and blending smoothly
 // toward the already-loaded full-sky `skyL` beyond apMaxDistKm -> zero horizon seam.
 fn ucHighApplyAerial(
@@ -52,7 +46,7 @@ fn ucHighApplyAerial(
   let dims = vec3f(textureDimensions(ucAerialTex));
   let clampedKm = min(distKm, maxKm);
   let zNorm = sqrt(clamp(clampedKm / maxKm, 0.0, 1.0));
-  let uvw = (vec3f(clamp(uv, vec2f(0.0), vec2f(1.0)), zNorm) * (dims - vec3f(1.0)) + vec3f(0.5)) / dims;
+  let uvw = mzHalfTexelUv3(vec3f(clamp(uv, vec2f(0.0), vec2f(1.0)), zNorm), dims);
   let apNear = textureSampleLevel(ucAerialTex, ucClampLinear, uvw, 0.0).rgb * uc.mieExtinction.w;
 
   // Exact analytical closed-form exponential integral of Rayleigh (hR) & Mie (hM) densities between h0 and hEnd.
@@ -67,7 +61,7 @@ fn ucHighApplyAerial(
   let hMid = 0.5 * (h0 + hEnd);
   let ozMid = ucAtmDensity(hMid).z;
   let extExact = uc.rayleigh.rgb * rhoR + uc.mieExtinction.rgb * rhoM + uc.ozoneExtinction.rgb * ozMid;
-  let extLuma = dot(extExact, vec3f(0.2126, 0.7152, 0.0722));
+  let extLuma = mzLuma(extExact);
   let extSoft = mix(extExact, vec3f(extLuma), smoothstep(20.0, 82.0, distKm) * 0.84);
   let Tspec = exp(-extSoft * distKm);
 
@@ -99,7 +93,7 @@ fn ucHighIsUe59360(packMode: i32) -> bool {
 //   - Grazing horizon crossings (6.6 km pass) and orbital altitude (80-180 km) automatically filter sub-pixel aliasing!
 fn ucHighComputeLod(dist: f32, invPeriod: f32, viewMu: f32, texDims: f32) -> f32 {
   let ueBase = dist * invPeriod * (texDims / 1750.0);
-  let effMu = max(0.12, viewMu);
+  let effMu = max(0.035, viewMu);
   let nyqTexels = (dist * uc.mapScale.w / effMu) * (invPeriod * texDims) * 0.85;
   return clamp(log2(max(max(ueBase, nyqTexels), 1.0)), 0.0, 6.2);
 }
@@ -150,7 +144,7 @@ fn ucHighDetail3D(
   let n1x = max(4.0, floor(effPeriod / sx1 + 0.5));
   let n1y = max(5.0, floor(effPeriod / sy1 + 0.5));
   let uvw1 = vec3f(uvFlow.x * n1x, uvFlow.y * n1y, hAltM / sz1) + curlMid.xyz * 0.075;
-  let s1 = ucRemap(textureSampleLevel(ucShapeTex, ucRepeatLinear, uvw1, 0.0).r, 0.54, 0.93);
+  let s1 = mzRemap(textureSampleLevel(ucShapeTex, ucRepeatLinear, uvw1, 0.0).r, 0.54, 0.93);
   var fbm = s1 * 0.72 + curlMid.w * 0.28;
 
   // Cascade 2: close-up 128^3 rotated sub-billow lobes (~8.6-13 m/voxel) -> crisp 35-120 m tufts strictly < 26 m/px!
@@ -162,7 +156,7 @@ fn ucHighDetail3D(
     let n2x = max(10.0, floor(effPeriod / sx2 + 0.5));
     let n2y = max(14.0, floor(effPeriod / sy2 + 0.5));
     let uvw2 = vec3f(uvFlow.y * n2y + 0.37, uvFlow.x * n2x + 0.19, hAltM / sz2 + 0.53) + curlMid.yzx * 0.06;
-    let s2 = ucRemap(textureSampleLevel(ucShapeTex, ucRepeatLinear, uvw2, 0.0).r, 0.54, 0.93);
+    let s2 = mzRemap(textureSampleLevel(ucShapeTex, ucRepeatLinear, uvw2, 0.0).r, 0.54, 0.93);
     fbm = mix(fbm, fbm * 0.60 + s2 * 0.40, w2);
   }
 
@@ -175,7 +169,7 @@ fn ucHighDetail3D(
     let n3x = max(24.0, floor(effPeriod / sx3 + 0.5));
     let n3y = max(32.0, floor(effPeriod / sy3 + 0.5));
     let uvw3 = vec3f(uvFlow.x * n3x + 0.61, uvFlow.y * n3y + 0.27, hAltM / sz3 + 0.17);
-    let s3 = ucRemap(textureSampleLevel(ucShapeTex, ucRepeatLinear, uvw3, 0.0).r, 0.54, 0.93);
+    let s3 = mzRemap(textureSampleLevel(ucShapeTex, ucRepeatLinear, uvw3, 0.0).r, 0.54, 0.93);
     fbm = mix(fbm, fbm * 0.70 + s3 * 0.30, w3);
   }
   return vec2f(clamp(fbm, 0.0, 1.0), w1);
@@ -200,7 +194,7 @@ fn ucHighApplyDetail3D(
   let normT = clamp(tauIn / safeRef, 0.0, 1.0);
   let edgeMask = 1.0 - smoothstep(0.14, 0.76, normT);
   let erodeAmp = select(0.46, 0.38, isCirrus) * w * edgeMask;
-  let sculpted = ucRemap(normT, (1.0 - detFbm) * erodeAmp, 1.0) * safeRef;
+  let sculpted = mzRemap(normT, (1.0 - detFbm) * erodeAmp, 1.0) * safeRef;
   let baseT = select(sculpted, tauIn, normT >= 0.999);
   let coreMod = mix(1.0, mix(0.78, 1.24, detFbm), w * select(0.72, 0.55, isCirrus));
   return max(0.0, baseT * coreMod * (1.0 + 0.09 * w * edgeMask));
@@ -275,7 +269,7 @@ fn ucHighEvalSynopticStep(
     // 2) CloudBank sculpted billowing frontal wall (10.4 deg): dissolve uniform 0.40 floor organically
     //    so frontal banks look like crisp 3D billowing altocumulus instead of smooth solid eggs!
     let bankFloor = 0.38 + (1.0 - envPatch) * 0.14;
-    let gSculpt = ucRemap(texMid.g + (detFbm - 0.48) * 0.14 * detStr, bankFloor, 0.96);
+    let gSculpt = mzRemap(texMid.g + (detFbm - 0.48) * 0.14 * detStr, bankFloor, 0.96);
     let bankRaw = (gSculpt * gSculpt) * uc.highUe59Optics.z * 1.38;
 
     // 3) WaveBank altocumulus undulatus pockets: CleanWave2048 is natively wind-aligned (176.8 deg, within 3.2 deg
@@ -285,7 +279,7 @@ fn ucHighEvalSynopticStep(
       let uvWave = uvMid * 2.0;
       let wLod = clamp(lod + 0.65, 0.0, 6.2);
       let texW = textureSampleLevel(ucHighCloudTex, ucRepeatLinear, uvWave, wLod).b;
-      let wSculpt = ucRemap(texW + (detFbm - 0.48) * 0.14 * detStr, 0.22, 0.68);
+      let wSculpt = mzRemap(texW + (detFbm - 0.48) * 0.14 * detStr, 0.22, 0.68);
       waveRaw = (wSculpt * wSculpt * (3.0 - 2.0 * wSculpt)) * uc.highUe59Optics.w * 1.18;
     }
 
@@ -467,7 +461,7 @@ fn ucHighEvalUe59FieldAt(
       rRaw = mix(rRaw, max(rRaw, rSh * 0.85), 0.28);
     }
     let subCut1 = mix(0.46, 0.0, smoothstep(0.04, 0.36, covLoc));
-    let rGrown = ucRemap(rRaw, subCut1, 1.0) * smoothstep(0.01, 0.14, covLoc);
+    let rGrown = mzRemap(rRaw, subCut1, 1.0) * smoothstep(0.01, 0.14, covLoc);
     let spine1Tau = (rGrown * rGrown) * uc.highUe59Optics.x * layerGain;
 
     // 2) Tier-2 Widely-Spaced Parallel Plumes (G): nucleate in adjacent 27.6 km uplift lane once RHi > ~118%!
@@ -478,7 +472,7 @@ fn ucHighEvalUe59FieldAt(
       gRaw = mix(gRaw, max(gRaw, gSh * 0.85), 0.28);
     }
     let subCut2 = mix(0.52, 0.0, smoothstep(0.32, 0.68, covLoc));
-    let gGrown = ucRemap(gRaw, subCut2, 1.0) * smoothstep(0.28, 0.44, covLoc);
+    let gGrown = mzRemap(gRaw, subCut2, 1.0) * smoothstep(0.28, 0.44, covLoc);
     let spine2Tau = (gGrown * gGrown) * uc.highUe59Optics.z * layerGain;
 
     var spineTau = max(spine1Tau, spine2Tau) + min(spine1Tau, spine2Tau) * 0.25;
@@ -541,7 +535,7 @@ fn ucHighEvalUe59FieldAt(
     var edgeSrc = tauBase;
     if (packMode == 2) {
       // CloudBank's smooth 0.40 floor dissolves cleanly along outer rims into 3D wispy tufts instead of smooth ovals!
-      let bankEdge = ucRemap(rawCh + (detFbm - 0.48) * 0.14 * detStr, 0.38 * (1.0 - macroEnv), 1.0);
+      let bankEdge = mzRemap(rawCh + (detFbm - 0.48) * 0.14 * detStr, 0.38 * (1.0 - macroEnv), 1.0);
       edgeSrc = (bankEdge * bankEdge) * tauMax * layerGain;
     }
     tauBase = ucHighApplyPatchEnvelope3D(edgeSrc, macroEnv, tauMax * layerGain * 0.72, detFbm);
@@ -639,18 +633,33 @@ fn ucHighShadeUe59(
           let stepH = clamp(sigmaM / max(0.16, abs(muL)), 34.0, 880.0);
           let sinElev = max(0.10, muL);
 
-          let d1 = stepH * 1.8;
-          let s1 = ucHighEvalUe59FieldAt(surfD + lHDir * d1, up, hAltM, hitDist, viewMu, isWave, packMode, true, false, macroEnv, curlMid, false, vec2f(0.5, 0.0), false);
-          let w1 = smoothstep(-sigmaM * 2.1, sigmaM * 1.1, (s1.muOff - relief) * domeM - d1 * sinElev * 0.25);
-
-          let d2 = stepH * 5.2;
-          let s2 = ucHighEvalUe59FieldAt(surfD + lHDir * d2, up, hAltM, hitDist, viewMu, isWave, packMode, true, false, macroEnv, curlMid, false, vec2f(0.5, 0.0), false);
-          let w2 = smoothstep(-sigmaM * 2.3, sigmaM * 1.3, (s2.muOff - relief) * domeM - d2 * sinElev * 0.30);
-
-          let upstreamTau = s1.tau * (0.36 + 0.64 * w1) * 0.62 + s2.tau * (0.24 + 0.76 * w2) * 0.38;
+          // Single uniform-bounded loop avoids cloning ucHighEvalUe59FieldAt twice per shade call-site.
+          let tapCount = select(0u, 2u, uc.highFlags.y > 0.5);
+          var upstreamTau = 0.0;
+          var s1MuOff = relief;
+          var s1Tau = tauVert;
+          for (var st = 0u; st < tapCount; st++) {
+            let isFirst = st == 0u;
+            let dTap = stepH * select(5.2, 1.8, isFirst);
+            let sTap = ucHighEvalUe59FieldAt(
+              surfD + lHDir * dTap, up, hAltM, hitDist, viewMu, isWave, packMode, true, false,
+              macroEnv, curlMid, false, vec2f(0.5, 0.0), false
+            );
+            let slopeK = select(0.30, 0.25, isFirst);
+            let loK = select(-2.3, -2.1, isFirst);
+            let hiK = select(1.3, 1.1, isFirst);
+            let wTap = smoothstep(sigmaM * loK, sigmaM * hiK, (sTap.muOff - relief) * domeM - dTap * sinElev * slopeK);
+            let baseW = select(0.24, 0.36, isFirst);
+            let mixW = select(0.38, 0.62, isFirst);
+            upstreamTau += sTap.tau * (baseW + (1.0 - baseW) * wTap) * mixW;
+            if (isFirst) {
+              s1MuOff = sTap.muOff;
+              s1Tau = sTap.tau;
+            }
+          }
           let colTau = mix(tauVert * aboveFrac, upstreamTau * (0.25 + 0.75 * aboveFrac), 0.58);
           tauSun = colTau * airMassL * shadowW;
-          reliefSlope = clamp((relief - s1.muOff) * 1.35 + (tauVert - s1.tau) * 1.05, -0.75, 0.85);
+          reliefSlope = clamp((relief - s1MuOff) * 1.35 + (tauVert - s1Tau) * 1.05, -0.75, 0.85);
 
           // Single sun-shifted 128^3 3D micro-billow tap at weighted centroid -> crisp sunlit white crowns & cool shadows!
           let detUser = clamp(uc.highMorph.y, 0.0, 1.0);
@@ -672,8 +681,8 @@ fn ucHighShadeUe59(
       }
 
       // Exact UE 5.9 2-octave multi-scattering approximation + 3rd isotropic fill floor.
-      let p0Raw = mix(ucHighHg(g1, cosT), ucHighHg(g2, cosT), pBlend);
-      let p1Raw = mix(ucHighHg(g1 * msEcc, cosT), ucHighHg(g2 * msEcc, cosT), pBlend);
+      let p0Raw = mix(mzHenyeyGreensteinPhase(g1, cosT), mzHenyeyGreensteinPhase(g2, cosT), pBlend);
+      let p1Raw = mix(mzHenyeyGreensteinPhase(g1 * msEcc, cosT), mzHenyeyGreensteinPhase(g2 * msEcc, cosT), pBlend);
       let lowSunSoft = smoothstep(-0.04, 0.18, muL);
       // From above the cloud deck, forward Mie scatter points INTO the deck rather than back up to the high camera;
       // similarly, near-horizontal grazing crossings isotropize thick optical paths so they never blow out solid white!
@@ -751,7 +760,7 @@ fn ucHighShadeUe59(
       let duskRamp = 1.0 - smoothstep(-0.04, 0.10, muL);
       let duskWeight = select(0.55, 1.0, isWave);
       let duskChroma = clamp(duskRamp * duskWeight * (0.24 + (1.0 - exp(-tauSun * 0.45)) * 0.12), 0.0, 0.42);
-      let ltLuma = dot(lightT, vec3f(0.2126, 0.7152, 0.0722));
+      let ltLuma = mzLuma(lightT);
       let rosePeach = vec3f(lightT.r, mix(lightT.g, ltLuma * 1.04, 0.24), mix(lightT.b, ltLuma * 0.88, 0.18));
       let duskLightT = mix(lightT, mix(rosePeach, vec3f(ltLuma), 0.54), duskChroma);
       let effLightT = mix(duskLightT, vec3f(ltLuma), dayMix * 0.50);
@@ -796,7 +805,7 @@ fn ucHighShadeUe59(
     let moonCol = uc.moonColor.rgb * uc.moonDirLux.w;
     let isPureMoonIce = isVeilPack || isCirrusPack || (packMode == 7 && !isWave);
     if (any(mT > vec3f(1e-6))) {
-      let phaseM = min(mix(ucHighHg(g1, cosM), ucHighHg(g2, cosM), pBlend), 1.35);
+      let phaseM = min(mix(mzHenyeyGreensteinPhase(g1, cosM), mzHenyeyGreensteinPhase(g2, cosM), pBlend), 1.35);
       let mTau = tauVert * aboveFrac / sqrt(muM * muM + 0.03);
       // Match daytime ice-crystal vs altocumulus gain ratio so moonlit cirrus plumes glow softly against the dark night sky.
       let moonGain = select(7.80, 12.20, isPureMoonIce) * select(1.0, 0.65, camAbove);
@@ -848,13 +857,13 @@ fn ucHighShadeUe59WaveBacklit(
     if (any(lightT > vec3f(1e-6))) {
       let lowSunSoft = smoothstep(-0.04, 0.18, muL);
       let pCap = mix(0.85, 1.38, lowSunSoft);
-      let p0 = min(mix(ucHighHg(g1, cosT), ucHighHg(g2, cosT), pBlend), pCap);
-      let p1 = min(mix(ucHighHg(g1 * msEcc, cosT), ucHighHg(g2 * msEcc, cosT), pBlend), pCap * 0.85);
+      let p0 = min(mix(mzHenyeyGreensteinPhase(g1, cosT), mzHenyeyGreensteinPhase(g2, cosT), pBlend), pCap);
+      let p1 = min(mix(mzHenyeyGreensteinPhase(g1 * msEcc, cosT), mzHenyeyGreensteinPhase(g2 * msEcc, cosT), pBlend), pCap * 0.85);
       let twilightScale = mix(0.36, 1.0, smoothstep(-0.035, 0.14, muL));
 
       let duskRamp = 1.0 - smoothstep(-0.04, 0.10, muL);
       let duskChroma = clamp(duskRamp * 0.28, 0.0, 0.36);
-      let ltLuma = dot(lightT, vec3f(0.2126, 0.7152, 0.0722));
+      let ltLuma = mzLuma(lightT);
       let rosePeach = vec3f(lightT.r, mix(lightT.g, ltLuma * 1.04, 0.24), mix(lightT.b, ltLuma * 0.88, 0.18));
       let duskLightT = mix(lightT, mix(rosePeach, vec3f(ltLuma), 0.50), duskChroma);
       let effLightT = mix(duskLightT, vec3f(ltLuma), dayMix * 0.58);
@@ -890,7 +899,7 @@ fn ucHighShadeUe59WaveBacklit(
     let mT = ucSampleTransmittance(hKm, muM);
     let moonCol = uc.moonColor.rgb * uc.moonDirLux.w;
     if (any(mT > vec3f(1e-6))) {
-      let phaseM = min(mix(ucHighHg(g1, cosM), ucHighHg(g2, cosM), pBlend), 1.25);
+      let phaseM = min(mix(mzHenyeyGreensteinPhase(g1, cosM), mzHenyeyGreensteinPhase(g2, cosM), pBlend), 1.25);
       let mBase = mT * moonCol * (UC_INV_4PI * 0.45 + phaseM * 0.55) * 6.20;
       slitL += mBase;
       ribL += mBase * vec3f(0.20, 0.27, 0.40);
@@ -907,9 +916,26 @@ fn ucHighShadeUe59WaveBacklit(
   return max(vec3f(0.0), mix(directWaveL, mistL, horizonMist));
 }
 
+struct UcHighShadeRequest {
+  valid: bool,
+  surfD: vec3f,
+  up: vec3f,
+  hitDist: f32,
+  hAltM: f32,
+  viewMu: f32,
+  tau: f32,
+  muOff: f32,
+  macroEnv: f32,
+  aboveFrac: f32,
+  det: f32,
+  uvFlow: vec2f,
+  invPeriod: f32,
+  curlMid: vec4f,
+  alpha: f32,
+};
+
 // Fast, zero-stipple 10-step STBN-jittered 3D curved-shell volumetric ray-march for UE 5.9 SeaRadiatus & CloudBank.
-// Integrates exact UE 5.9 bell+tail vertical 3D profile & height-stratified crown/belly weights in the loop,
-// then evaluates full multi-scatter + upstream 3D dome shadow shading ONCE at the weighted 3D centroid (~4x faster!).
+// Returns the weighted 3D centroid payload so ucHighEvalSingleCrossing keeps a single full ucHighShadeUe59 call-site.
 fn ucHighMarchUe59Volume(
   uv: vec2f,
   dir: vec3f,
@@ -918,9 +944,10 @@ fn ucHighMarchUe59Volume(
   isWave: bool,
   packMode: i32,
   isLowTier: bool,
-  camAbove: bool,
-  skyL: vec3f
-) -> UcHighHit {
+  camAbove: bool
+) -> UcHighShadeRequest {
+  var emptyReq: UcHighShadeRequest;
+  emptyReq.valid = false;
   let rawSigma = max(14.0, select(uc.highUe59Layers.y, uc.highUe59Layers.x, isWave));
   let sigmaBase = select(rawSigma, max(rawSigma, 46.0), packMode == 2);
   let slabHalf = sigmaBase * 2.55;
@@ -934,13 +961,13 @@ fn ucHighMarchUe59Volume(
   var tExit = -1.0;
   if (h0 < botH) {
     if (botR.y <= 0.0 || topR.y <= botR.y) {
-      return UcHighHit(vec3f(0.0), 0.0, -1.0);
+      return emptyReq;
     }
     tEnter = botR.y;
     tExit = topR.y;
   } else if (h0 > topH) {
     if (topR.x < 0.0) {
-      return UcHighHit(vec3f(0.0), 0.0, -1.0);
+      return emptyReq;
     }
     tEnter = topR.x;
     tExit = select(topR.y, botR.x, botR.x > topR.x);
@@ -951,12 +978,12 @@ fn ucHighMarchUe59Volume(
 
   let fadeR = ucHighFarFadeRange(h0, shellH);
   if (tEnter >= fadeR.y || tEnter >= maxDist) {
-    return UcHighHit(vec3f(0.0), 0.0, -1.0);
+    return emptyReq;
   }
   tExit = min(tExit, min(maxDist, fadeR.y));
   let span = min(tExit - tEnter, 7800.0);
   if (span <= 1.0) {
-    return UcHighHit(vec3f(0.0), 0.0, -1.0);
+    return emptyReq;
   }
   tExit = tEnter + span;
 
@@ -995,13 +1022,13 @@ fn ucHighMarchUe59Volume(
     if (isWave) {
       synMid = ucHighSynopticMidState(mUvMid, uc.highWave.y);
       if (synMid.x <= 0.002) {
-        return UcHighHit(vec3f(0.0), 0.0, -1.0);
+        return emptyReq;
       }
     } else {
       let phiC = ucHighIssrPatchField(mUvMid + vec2f(0.31, 0.19), vec2f(3.0, 3.0), 11.7, 0.125);
       let eC = ucHighPatchCoverageMask(phiC, uc.highCirrus.y);
       if (eC <= 0.002) {
-        return UcHighHit(vec3f(0.0), 0.0, -1.0);
+        return emptyReq;
       }
       synMid = vec4f(0.0, 0.0, 0.0, eC);
     }
@@ -1017,7 +1044,7 @@ fn ucHighMarchUe59Volume(
       let seed = select(f32(packMode) * 2.3 + 1.1, 7.3, !isWave);
       soloPatchEnv = ucHighPatchCoverageMask(ucHighIssrPatchField(mUvMid, gN, seed, 0.125), covSolo);
       if (soloPatchEnv <= 0.002) {
-        return UcHighHit(vec3f(0.0), 0.0, -1.0);
+        return emptyReq;
       }
     }
     if (packMode == 6 && !isWave) {
@@ -1132,7 +1159,7 @@ fn ucHighMarchUe59Volume(
   }
 
   if (wSum <= 1e-5) {
-    return UcHighHit(vec3f(0.0), 0.0, -1.0);
+    return emptyReq;
   }
   let invW = 1.0 / wSum;
   let repDist = wDist * invW;
@@ -1140,7 +1167,7 @@ fn ucHighMarchUe59Volume(
   let horizFade = linFade * sqrt(linFade);
   let alpha = (1.0 - trans) * horizFade;
   if (alpha <= 0.001) {
-    return UcHighHit(vec3f(0.0), 0.0, -1.0);
+    return emptyReq;
   }
 
   let repP = dir * repDist;
@@ -1150,10 +1177,10 @@ fn ucHighMarchUe59Volume(
   let repMu = abs(dot(repUp, dir));
   let repSurfD = ucSurfaceDelta(repP, repDh);
   let repUvFlow = ucHighUe59Uv(repSurfD, phaseVecMid) + jetMidFull.xy;
-  let scatterL = ucHighShadeUe59(
+  return UcHighShadeRequest(
+    true,
     repSurfD,
     repUp,
-    dir,
     repDist,
     repH,
     repMu,
@@ -1165,13 +1192,8 @@ fn ucHighMarchUe59Volume(
     repUvFlow,
     phaseVecMid.w,
     curlMid,
-    isWave,
-    packMode,
-    isLowTier,
-    camAbove
+    alpha
   );
-  let finalL = ucHighApplyAerial(uv, dir, repDist, scatterL * alpha, alpha, skyL);
-  return UcHighHit(finalL, alpha, repDist);
 }
 
 fn ucHighEvalSingleCrossing(
@@ -1202,90 +1224,111 @@ fn ucHighEvalSingleCrossing(
   let surfD = ucSurfaceDelta(p, dh0);
 
   if (ucHighIsUe59360(packMode)) {
+    var req: UcHighShadeRequest;
+    req.valid = false;
     // True 3D curved-shell volumetric ray-marching for thick billowing styles (Synoptic, SeaRadiatus & CloudBank).
     if (packMode == 7 || packMode == 6 || packMode == 2) {
-      return ucHighMarchUe59Volume(uv, dir, shellH, fadeR.y, isWave, packMode, isLowTier, camAbove, skyL);
-    }
-    let phaseVecS = select(uc.highCirrusPhase, uc.highWavePhase, isWave);
-    let uv0S = ucHighUe59Uv(surfD, phaseVecS);
-    let curlS = select(vec4f(0.0, 0.0, 0.0, 0.5), ucHighSampleCurlMid(uv0S, phaseVecS.w, shellH), !isLowTier);
-    let uSamp = ucHighEvalUe59FieldAt(surfD, up, shellH, hitDist, viewMu, isWave, packMode, isLowTier, true, -1.0, curlS, !isLowTier, vec2f(0.5, 0.0), false);
-    let minTauCut = select(0.0005, 0.000001, packMode == 8 || packMode == 4);
-    if (uSamp.tau <= minTauCut) {
-      return UcHighHit(vec3f(0.0), 0.0, -1.0);
-    }
-    // Backlit overcast altocumulus undulatus sheet (WaveBank360 viewed from underneath): strictly monotonic Beer-Lambert transmission!
-    if (packMode == 3 && !camAbove) {
-      let env = clamp(uSamp.macroEnv, 0.0, 1.0);
-      let ribNorm = clamp(uSamp.tau / max(0.12, uc.highUe59Optics.x * uc.highUe59Layers.z * 0.38), 0.0, 1.0);
-      // Strictly C1-continuous 3D-feathered perimeter dissolve from env=0.0 to env=1.0 (ZERO branch jump at 0.995!):
-      // thick wave ribs taper gracefully into wispy feathery cloudlets while thin slits melt smoothly into blue sky!
-      let edgeZone = pow(env, 0.72) * (1.0 - env) * 3.45;
-      let organic = clamp(env + (uSamp.det - 0.48) * 0.56 * edgeZone + (ribNorm - 0.36) * 0.44 * edgeZone, 0.0, 1.0);
-      let softPatch = smoothstep(0.05, 0.94, organic);
-      let tauFadeHi = mix(0.085, 0.018, smoothstep(0.60, 1.0, env));
-      let sheetAlpha = pow(softPatch, 1.32) * smoothstep(0.0, tauFadeHi, uSamp.tau) * horizFade;
-      if (sheetAlpha <= 0.001) {
+      req = ucHighMarchUe59Volume(uv, dir, shellH, fadeR.y, isWave, packMode, isLowTier, camAbove);
+      if (!req.valid) {
         return UcHighHit(vec3f(0.0), 0.0, -1.0);
       }
-      let rimSoften = 1.0 - smoothstep(0.18, 0.86, softPatch);
-      let airMassWave = min(1.0 / sqrt(viewMu * viewMu + 0.014), 4.6) * 2.30;
-      let tauWave = uSamp.tau * mix(1.0, 0.48, rimSoften) * airMassWave;
-      let waveL = ucHighShadeUe59WaveBacklit(up, dir, shellH, tauWave, hitDist, clamp(uc.highMorph.w, 0.0, 1.0));
-      let finalL = ucHighApplyAerial(uv, dir, hitDist, waveL * sheetAlpha, sheetAlpha, skyL);
-      return UcHighHit(finalL, sheetAlpha, hitDist);
-    }
-    // Airy gossamer FeatherVeil (or top-down WaveBank): apply smooth perimeter feather on top-down WaveBank too.
-    let topWaveTau = select(
-      uSamp.tau,
-      ucHighApplyPatchEnvelope3D(uSamp.tau, uSamp.macroEnv, uc.highUe59Optics.x * 0.65, uSamp.det),
-      packMode == 3 && uSamp.macroEnv < 0.995
-    );
-    let isVeilPack = packMode == 4;
-    let isCirrusPack = packMode == 8;
-    let softMu = select(select(select(0.012, 0.009, isWave), 0.075, isVeilPack), 0.068, isCirrusPack);
-    let maxAir = select(select(6.8, 2.45, isVeilPack), 2.35, isCirrusPack);
-    let cleanTau = select(topWaveTau, max(0.0, topWaveTau - 0.024), isVeilPack);
-    let effTau = select(
-      select(cleanTau, pow(clamp(cleanTau / 0.22, 0.0, 2.0), 1.32) * 0.22, isVeilPack),
-      cleanTau,
-      isCirrusPack
-    );
-    let tauScale = select(select(1.0, 0.56, isVeilPack), 0.78, isCirrusPack);
-    let airMassV = min(1.0 / sqrt(viewMu * viewMu + softMu), maxAir);
-    let tauSlant = effTau * airMassV * tauScale;
-    var alpha = (1.0 - exp(-tauSlant)) * horizFade;
-    if (isCirrusPack || isVeilPack) {
-      // Smooth sub-threshold rolloff down to 1e-6 eliminates ANY 1-pixel radiance cliff on luminous ice veils!
-      alpha *= smoothstep(0.0, 0.008, alpha);
-      if (alpha <= 0.000005) {
+    } else {
+      let phaseVecS = select(uc.highCirrusPhase, uc.highWavePhase, isWave);
+      let uv0S = ucHighUe59Uv(surfD, phaseVecS);
+      let curlS = select(vec4f(0.0, 0.0, 0.0, 0.5), ucHighSampleCurlMid(uv0S, phaseVecS.w, shellH), !isLowTier);
+      let uSamp = ucHighEvalUe59FieldAt(surfD, up, shellH, hitDist, viewMu, isWave, packMode, isLowTier, true, -1.0, curlS, !isLowTier, vec2f(0.5, 0.0), false);
+      let minTauCut = select(0.0005, 0.000001, packMode == 8 || packMode == 4);
+      if (uSamp.tau <= minTauCut) {
         return UcHighHit(vec3f(0.0), 0.0, -1.0);
       }
-    } else if (alpha <= 0.001) {
-      return UcHighHit(vec3f(0.0), 0.0, -1.0);
+      // Backlit overcast altocumulus undulatus sheet (WaveBank360 viewed from underneath): strictly monotonic Beer-Lambert transmission!
+      if (packMode == 3 && !camAbove) {
+        let env = clamp(uSamp.macroEnv, 0.0, 1.0);
+        let ribNorm = clamp(uSamp.tau / max(0.12, uc.highUe59Optics.x * uc.highUe59Layers.z * 0.38), 0.0, 1.0);
+        let edgeZone = pow(env, 0.72) * (1.0 - env) * 3.45;
+        let organic = clamp(env + (uSamp.det - 0.48) * 0.56 * edgeZone + (ribNorm - 0.36) * 0.44 * edgeZone, 0.0, 1.0);
+        let softPatch = smoothstep(0.05, 0.94, organic);
+        let tauFadeHi = mix(0.085, 0.018, smoothstep(0.60, 1.0, env));
+        let sheetAlpha = pow(softPatch, 1.32) * smoothstep(0.0, tauFadeHi, uSamp.tau) * horizFade;
+        if (sheetAlpha <= 0.001) {
+          return UcHighHit(vec3f(0.0), 0.0, -1.0);
+        }
+        let rimSoften = 1.0 - smoothstep(0.18, 0.86, softPatch);
+        let airMassWave = min(1.0 / sqrt(viewMu * viewMu + 0.014), 4.6) * 2.30;
+        let tauWave = uSamp.tau * mix(1.0, 0.48, rimSoften) * airMassWave;
+        let waveL = ucHighShadeUe59WaveBacklit(up, dir, shellH, tauWave, hitDist, clamp(uc.highMorph.w, 0.0, 1.0));
+        let finalL = ucHighApplyAerial(uv, dir, hitDist, waveL * sheetAlpha, sheetAlpha, skyL);
+        return UcHighHit(finalL, sheetAlpha, hitDist);
+      }
+      // Airy gossamer FeatherVeil (or top-down WaveBank): apply smooth perimeter feather on top-down WaveBank too.
+      let topWaveTau = select(
+        uSamp.tau,
+        ucHighApplyPatchEnvelope3D(uSamp.tau, uSamp.macroEnv, uc.highUe59Optics.x * 0.65, uSamp.det),
+        packMode == 3 && uSamp.macroEnv < 0.995
+      );
+      let isVeilPack = packMode == 4;
+      let isCirrusPack = packMode == 8;
+      let softMu = select(select(select(0.012, 0.009, isWave), 0.075, isVeilPack), 0.068, isCirrusPack);
+      let maxAir = select(select(6.8, 2.45, isVeilPack), 2.35, isCirrusPack);
+      let cleanTau = select(topWaveTau, max(0.0, topWaveTau - 0.024), isVeilPack);
+      let effTau = select(
+        select(cleanTau, pow(clamp(cleanTau / 0.22, 0.0, 2.0), 1.32) * 0.22, isVeilPack),
+        cleanTau,
+        isCirrusPack
+      );
+      let tauScale = select(select(1.0, 0.56, isVeilPack), 0.78, isCirrusPack);
+      let airMassV = min(1.0 / sqrt(viewMu * viewMu + softMu), maxAir);
+      let tauSlant = effTau * airMassV * tauScale;
+      var alpha = (1.0 - exp(-tauSlant)) * horizFade;
+      if (isCirrusPack || isVeilPack) {
+        // Smooth sub-threshold rolloff down to 1e-6 eliminates ANY 1-pixel radiance cliff on luminous ice veils!
+        alpha *= smoothstep(0.0, 0.008, alpha);
+        if (alpha <= 0.000005) {
+          return UcHighHit(vec3f(0.0), 0.0, -1.0);
+        }
+      } else if (alpha <= 0.001) {
+        return UcHighHit(vec3f(0.0), 0.0, -1.0);
+      }
+      req = UcHighShadeRequest(
+        true,
+        surfD,
+        up,
+        hitDist,
+        shellH,
+        viewMu,
+        uSamp.tau,
+        uSamp.muOff,
+        uSamp.macroEnv,
+        0.42,
+        uSamp.det,
+        uv0S,
+        phaseVecS.w,
+        curlS,
+        alpha
+      );
     }
     let scatterL = ucHighShadeUe59(
-      surfD,
-      up,
+      req.surfD,
+      req.up,
       dir,
-      hitDist,
-      shellH,
-      viewMu,
-      uSamp.tau,
-      uSamp.muOff,
-      uSamp.macroEnv,
-      0.42,
-      uSamp.det,
-      uv0S,
-      phaseVecS.w,
-      curlS,
+      req.hitDist,
+      req.hAltM,
+      req.viewMu,
+      req.tau,
+      req.muOff,
+      req.macroEnv,
+      req.aboveFrac,
+      req.det,
+      req.uvFlow,
+      req.invPeriod,
+      req.curlMid,
       isWave,
       packMode,
       isLowTier,
       camAbove
     );
-    let finalL = ucHighApplyAerial(uv, dir, hitDist, scatterL * alpha, alpha, skyL);
-    return UcHighHit(finalL, alpha, hitDist);
+    let finalL = ucHighApplyAerial(uv, dir, req.hitDist, scatterL * req.alpha, req.alpha, skyL);
+    return UcHighHit(finalL, req.alpha, req.hitDist);
   }
   return UcHighHit(vec3f(0.0), 0.0, -1.0);
 }
@@ -1337,12 +1380,14 @@ fn ucHighEvalNearSlab(
   tExit = tEnter + span;
 
   let ueSigma = max(22.0, select(uc.highUe59Layers.y, uc.highUe59Layers.x, isWave));
-  let horizSoft = 1.0 - smoothstep(0.0, 0.11, abs(dot(dir, uc.cameraUp.xyz)));
-  let sigmaZ = mix(ueSigma, 108.0, horizSoft);
+  let horizSoft = 1.0 - smoothstep(0.0, 0.16, abs(dot(dir, uc.cameraUp.xyz)));
+  let sigmaZ = mix(ueSigma, 128.0, horizSoft);
   let invNormPdf = 1.0 / (sigmaZ * 2.5066283);
-  let pathSoft = (1.0 / (1.0 + span * 0.00018)) * (1.0 - 0.58 * horizSoft * smoothstep(2800.0, 14000.0, span));
+  let veilSuppress = select(1.0, 1.0 - 0.62 * horizSoft, packMode == 4 || packMode == 8);
+  let pathSoft = (1.0 / (1.0 + span * 0.00024)) * (1.0 - 0.66 * horizSoft * smoothstep(2200.0, 13000.0, span)) * veilSuppress;
   let stepCount = select(8u, 4u, isLowTier);
   let dt = span / f32(stepCount);
+  let nearJit = mix(0.5, ucStbn(vec2i(uv * uc.viewport.xy), 1), horizSoft);
 
   var accL = vec3f(0.0);
   var trans = 1.0;
@@ -1350,27 +1395,30 @@ fn ucHighEvalNearSlab(
   var wSum = 0.0;
 
   for (var i = 0u; i < stepCount; i++) {
-    let t = tEnter + (f32(i) + 0.5) * dt;
+    let t = tEnter + (f32(i) + nearJit) * dt;
     let p = dir * t;
     let dh = ucHeightDelta(p);
     let h = h0 + dh;
     let up = ucUnitUpAt(p);
-    let effDist = t * (1.0 + horizSoft * 4.5);
-    let viewMu = max(abs(dot(up, dir)), mix(0.28, 0.58, horizSoft));
+    let rawMu = abs(dot(up, dir));
+    // Match mip footprint to the long grazing march chord so vertically extruded 2D layers dissolve smoothly instead of banding.
+    let effDist = t * (1.0 + horizSoft * 9.0) + dt * horizSoft * 4.5;
+    let sampleMu = max(rawMu, 0.04);
+    let shadeMu = max(rawMu, mix(0.28, 0.58, horizSoft));
     let surfD = ucSurfaceDelta(p, dh);
     let phaseNear = select(uc.highCirrusPhase, uc.highWavePhase, isWave);
     let nearCurl = vec4f(0.0, 0.0, 0.0, 0.5);
-    let us = ucHighEvalUe59FieldAt(surfD, up, h, effDist, viewMu, isWave, packMode, isLowTier, !isLowTier, -1.0, nearCurl, false, vec2f(0.5, 0.0), false);
+    let us = ucHighEvalUe59FieldAt(surfD, up, h, effDist, sampleMu, isWave, packMode, isLowTier, !isLowTier && horizSoft < 0.5, -1.0, nearCurl, false, vec2f(0.5, 0.0), false);
     if (us.tau <= 0.0006) {
       continue;
     }
     let zMid = shellH + us.muOff * (ueSigma * 1.15);
     let dz = (h - zMid) / sigmaZ;
     let pdf = exp(-0.5 * dz * dz) * invNormPdf;
-    let nearFade = smoothstep(30.0, 260.0, t);
+    let nearFade = smoothstep(30.0, 320.0, t);
     let farFade = 1.0 - smoothstep(fadeR.x, fadeR.y, t);
-    let edgeFade = 1.0 - smoothstep(tEnter + span * 0.65, tExit, t) * horizSoft;
-    let stepTau = min(us.tau * pdf * dt * pathSoft, 1.4) * nearFade * farFade * edgeFade;
+    let edgeFade = 1.0 - smoothstep(tEnter + span * 0.58, tExit, t) * horizSoft;
+    let stepTau = min(us.tau * pdf * dt * pathSoft, 1.2) * nearFade * farFade * edgeFade;
     if (stepTau <= 0.0004) {
       continue;
     }
@@ -1378,7 +1426,8 @@ fn ucHighEvalNearSlab(
     let stepA = 1.0 - stepT;
     let nearAbove = 1.0 / (1.0 + exp(clamp(1.75 * dz, -8.0, 8.0)));
     let nearUv = ucHighUe59Uv(surfD, phaseNear);
-    let scatterL = ucHighShadeUe59(surfD, up, dir, effDist, h, viewMu, us.tau, us.muOff, us.macroEnv, nearAbove, us.det, nearUv, phaseNear.w, nearCurl, isWave, packMode, true, h0 > zMid);
+    let rawScatterL = ucHighShadeUe59(surfD, up, dir, effDist, h, shadeMu, us.tau, us.muOff, us.macroEnv, nearAbove, us.det, nearUv, phaseNear.w, nearCurl, isWave, packMode, true, h0 > zMid);
+    let scatterL = mix(rawScatterL, min(rawScatterL, skyL * 1.35), horizSoft * 0.72);
     accL += trans * scatterL * stepA;
     wDist += trans * stepA * t;
     wSum += trans * stepA;
@@ -1430,44 +1479,65 @@ fn ucHighEvalShell(
     return UcHighShellPair(empty, empty);
   }
 
-  if (distToShell < UC_HIGH_SLAB_FADE_M) {
-    let slab = ucHighEvalNearSlab(uv, dir, shellH, maxDist, isWave, packMode, isLowTier, skyL);
-    let slabW = 1.0 - smoothstep(210.0, UC_HIGH_SLAB_FADE_M, distToShell);
+  let inSlabZone = UC_ENABLE_HIGH_NEAR_SLAB && distToShell < UC_HIGH_SLAB_FADE_M;
+  var slab = empty;
+  var slabW = 0.0;
+  if (inSlabZone) {
+    slab = ucHighEvalNearSlab(uv, dir, shellH, maxDist, isWave, packMode, isLowTier, skyL);
+    slabW = 1.0 - smoothstep(210.0, UC_HIGH_SLAB_FADE_M, distToShell);
     if (slabW >= 0.995) {
       return UcHighShellPair(slab, empty);
     }
-    let roots = ucSphereRoots(dir, shellH);
+  }
+
+  let roots = ucSphereRoots(dir, shellH);
+  var tList = array<f32, 2>(-1.0, -1.0);
+  var aboveList = array<bool, 2>(false, false);
+  var crossCount = 0u;
+  if (inSlabZone) {
     let tSingle = select(roots.y, roots.x, camH > shellH);
-    var thin = empty;
     if (tSingle > 0.0 && tSingle < maxDist) {
-      thin = ucHighEvalSingleCrossing(uv, dir, tSingle, shellH, isWave, packMode, isLowTier, camH > shellH, skyL);
+      tList[0] = tSingle;
+      aboveList[0] = camH > shellH;
+      crossCount = 1u;
     }
+  } else if (camH < shellH) {
+    if (roots.y > 0.0 && roots.y < maxDist) {
+      tList[0] = roots.y;
+      aboveList[0] = false;
+      crossCount = 1u;
+    }
+  } else {
+    if (roots.x > 0.0 && roots.x < maxDist) {
+      tList[0] = roots.x;
+      aboveList[0] = true;
+      crossCount = 1u;
+    }
+    if (!hitsGround && !lowFullyOpaque && roots.y > roots.x + 100.0 && roots.y < maxDist) {
+      tList[crossCount] = roots.y;
+      aboveList[crossCount] = false;
+      crossCount += 1u;
+    }
+  }
+
+  // Single crossing call-site inside a runtime-bounded loop prevents Tint/DXC from duplicating
+  // the volumetric high-cloud evaluator 4x per shell during pipeline compilation.
+  var outHits = array<UcHighHit, 2>(empty, empty);
+  for (var ci = 0u; ci < crossCount; ci++) {
+    if (ci == 1u && outHits[0].alpha >= 0.96) {
+      break;
+    }
+    outHits[ci] = ucHighEvalSingleCrossing(uv, dir, tList[ci], shellH, isWave, packMode, isLowTier, aboveList[ci], skyL);
+  }
+
+  if (inSlabZone) {
+    let thin = outHits[0];
     let a = mix(thin.alpha, slab.alpha, slabW);
     let r = mix(thin.rad, slab.rad, slabW);
     let d = select(thin.dist, slab.dist, slab.dist > 0.0 && (thin.dist < 0.0 || slabW > 0.5));
     return UcHighShellPair(UcHighHit(r, a, d), empty);
   }
-
-  let roots = ucSphereRoots(dir, shellH);
-  if (camH < shellH) {
-    if (roots.y > 0.0 && roots.y < maxDist) {
-      return UcHighShellPair(
-        ucHighEvalSingleCrossing(uv, dir, roots.y, shellH, isWave, packMode, isLowTier, false, skyL),
-        empty
-      );
-    }
-    return UcHighShellPair(empty, empty);
-  }
-
-  var nearHit = empty;
-  var farHit = empty;
-  if (roots.x > 0.0 && roots.x < maxDist) {
-    nearHit = ucHighEvalSingleCrossing(uv, dir, roots.x, shellH, isWave, packMode, isLowTier, true, skyL);
-  }
-  if (!hitsGround && !lowFullyOpaque && nearHit.alpha < 0.96 && roots.y > roots.x + 100.0 && roots.y < maxDist) {
-    farHit = ucHighEvalSingleCrossing(uv, dir, roots.y, shellH, isWave, packMode, isLowTier, false, skyL);
-  }
-  return UcHighShellPair(nearHit, farHit);
+  return UcHighShellPair(outHits[0], outHits[1]);
 }
 
 fn ucHighBlendOver(bg: vec3f, hit: UcHighHit) -> vec3f {

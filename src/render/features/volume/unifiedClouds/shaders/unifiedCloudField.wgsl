@@ -26,71 +26,6 @@ struct UcDensityEval {
   inHeroBounds: u32,
 };
 
-fn ucHashCell2(cellId: vec2i, faceId: u32) -> vec4f {
-  let cx = u32(cellId.x & 1023);
-  let cy = u32(cellId.y & 1023);
-  var h0 = (cx * 73856093u) ^ (cy * 19349663u) ^ (faceId * 83492791u) ^ 0x9e3779b9u;
-  h0 = (h0 ^ (h0 >> 16u)) * 0x45d9f3bu;
-  h0 = (h0 ^ (h0 >> 16u)) * 0x45d9f3bu;
-  h0 = h0 ^ (h0 >> 16u);
-  var h1 = h0 * 1664525u + 1013904223u;
-  h1 = (h1 ^ (h1 >> 15u)) * 0x2c1b3c6du;
-  var h2 = h1 * 2246822519u + 3266489917u;
-  h2 = (h2 ^ (h2 >> 13u)) * 0x27d4eb2du;
-  var h3 = h2 * 747796405u + 2891336453u;
-  h3 = (h3 ^ (h3 >> 16u)) * 277803737u;
-  let inv = 1.0 / 4294967296.0;
-  return vec4f(f32(h0) * inv, f32(h1) * inv, f32(h2) * inv, f32(h3) * inv);
-}
-
-struct UcHeroFace {
-  frac2: vec2f,
-  delta2: vec2f,
-  baseId2: vec2f,
-  light2: vec2f,
-  faceId: u32,
-  faceAxis: u32,
-  domW: f32,
-};
-
-fn ucResolveHeroFace(surfDelta: vec3f, n: vec3f, lightDir: vec3f) -> UcHeroFace {
-  let an = abs(n);
-  if (an.x >= an.y && an.x >= an.z) {
-    let domW = smoothstep(0.02, 0.16, an.x - max(an.y, an.z));
-    return UcHeroFace(
-      uc.vdbCellFrac.yz,
-      surfDelta.yz,
-      uc.vdbCellOrigin.yz,
-      lightDir.yz,
-      select(1u, 0u, n.x >= 0.0),
-      0u,
-      domW
-    );
-  }
-  if (an.y >= an.x && an.y >= an.z) {
-    let domW = smoothstep(0.02, 0.16, an.y - max(an.x, an.z));
-    return UcHeroFace(
-      uc.vdbCellFrac.zx,
-      surfDelta.zx,
-      uc.vdbCellOrigin.zx,
-      lightDir.zx,
-      select(3u, 2u, n.y >= 0.0),
-      1u,
-      domW
-    );
-  }
-  let domW = smoothstep(0.02, 0.16, an.z - max(an.x, an.y));
-  return UcHeroFace(
-    uc.vdbCellFrac.xy,
-    surfDelta.xy,
-    uc.vdbCellOrigin.xy,
-    lightDir.xy,
-    select(5u, 4u, n.z >= 0.0),
-    2u,
-    domW
-  );
-}
-
 struct UcVdbHeroSample {
   density: f32,
   ao: f32,
@@ -99,81 +34,6 @@ struct UcVdbHeroSample {
   presence: f32,
   inBounds: u32,
 };
-
-fn ucHeroTileHeightScale(tIdx: u32) -> f32 {
-  // Matches exact native horizontal:vertical simulation proportions of the 4 cinema hero tiles:
-  //   0: Disney WDAS Cloud (aspect 1.82) | 1: Phoenix Cumulus_A (aspect 1.57)
-  //   2: Phoenix Cumulus_B (aspect 2.13) | 3: Phoenix Cumulus_C (aspect 1.54)
-  if (tIdx == 0u) {
-    return 0.84;
-  }
-  if (tIdx == 2u) {
-    return 0.72;
-  }
-  if (tIdx == 3u) {
-    return 1.00;
-  }
-  return 0.94;
-}
-
-// Fast SFU-free approximation of mix(0.62, 0.04, pow(clamp(cov, 0, 1), 0.72)) (max error < 0.01).
-fn ucHeroSpawnThresh(targetCov: f32) -> f32 {
-  let tc = clamp(targetCov, 0.0, 1.0);
-  return mix(0.62, 0.04, mix(tc, sqrt(tc), 0.56));
-}
-
-// Fast 1-cell non-overlapping analytic bounding check (ZERO 2x2 loop, ZERO 3D texture reads!).
-// Returns smooth radial falloff [0, 1] so BOTH ray coarse-skip AND soft ground shadows are free of hard discs.
-// Invariant: ctr in [0.345, 0.655], active radial feather ends at r <= 0.96 * 0.345 = 0.331 -> 100% strictly inside 1 cell!
-fn ucHeroEnvelopeActive(surfDelta: vec3f, n: vec3f, h: f32, distM: f32) -> f32 {
-  let vdbW = uc.cloudExtra.y * uc.vdbCellOrigin.w;
-  if (vdbW <= 0.001 || distM >= 92000.0 || h < uc.shell.x - 80.0 || h > ucCloudTopAlt()) {
-    return 0.0;
-  }
-  let targetCov = select(uc.cloudShape.x, uc.cloudExtra.z, uc.cloudExtra.z >= 0.0);
-  if (targetCov <= 0.04) {
-    return 0.0;
-  }
-  let f = ucResolveHeroFace(surfDelta, n, vec3f(0.0, 1.0, 0.0));
-  if (f.domW <= 0.002) {
-    return 0.0;
-  }
-  let invCell = uc.vdbCellFrac.w;
-  let p = f.frac2 + f.delta2 * invCell;
-  let cell = floor(p);
-  let cid = (vec2i(f.baseId2) + vec2i(cell)) & vec2i(1023);
-  let hA = ucHashCell2(cid, f.faceId);
-  // Sparse heroic cadence (~62% candidates x ~55% cloud-bank cells = ~1 cinema 4.5 km tower per ~125 km^2).
-  if (hA.w > 0.58) {
-    return 0.0;
-  }
-  let hB = ucHashCell2(cid + vec2i(317, 613), f.faceId ^ 7u);
-  let center = cell + vec2f(0.5) + (hA.xy - vec2f(0.5)) * 0.20;
-  let diff = p - center;
-  let halfSpan = mix(0.28, 0.395, hB.x);
-  let maxR = halfSpan * 0.96;
-  let d2 = dot(diff, diff);
-  if (d2 >= maxR * maxR) {
-    return 0.0;
-  }
-  let tIdx = u32(min(3.0, floor(fract(hA.w * 17.31 + hB.z * 5.71) * 4.0)));
-  let heroBase = uc.shell.x + mix(-40.0, 220.0, hB.z);
-  let heroTop = uc.shell.y + mix(0.24, 0.98, hB.w) * ucHeroTileHeightScale(tIdx) * (1450.0 * vdbW);
-  if (h <= heroBase || h >= heroTop) {
-    return 0.0;
-  }
-  // Keep 1-tap cell weather check ultra-light inside the hot ray marcher (zero register spill!).
-  let spawnThresh = ucHeroSpawnThresh(targetCov);
-  let centerDelta2 = (center - f.frac2) / invCell;
-  let cellDeck = ucSampleFaceDeckAt(centerDelta2, f.faceAxis);
-  let deckGate = smoothstep(spawnThresh, spawnThresh + 0.14, cellDeck);
-  if (deckGate <= 0.004) {
-    return 0.0;
-  }
-  let radialSoft = smoothstep(maxR, maxR * 0.18, sqrt(d2));
-  let surfDist = length(surfDelta);
-  return radialSoft * radialSoft * deckGate * f.domW * (1.0 - smoothstep(68000.0, 92000.0, surfDist));
-}
 
 // World-locked, non-repeating 1-CELL cinema hero cumulus lookup into 256x256x96 RG8 atlas (12.0 MB).
 // Keeping optional 3-tap L1 intra-tile sun shadow inside ucSampleVdbHero (gated strictly by withSunShadow && rawD > 0.025)
@@ -284,7 +144,7 @@ fn ucSampleVdbHero(
           qLoc.y > padU && qLoc.y < 1.0 - padU &&
           qLoc.z > padW && qLoc.z < 1.0 - padW) {
         let qUvw = vec3f((tCol + qLoc.x) * invGrid, (tRow + qLoc.y) * invGrid, qLoc.z);
-        let qd = ucRemap(textureSampleLevel(ucVdbAtlasTex, ucClampLinear, qUvw, 0.0).r, 0.04, 0.86);
+        let qd = mzRemap(textureSampleLevel(ucVdbAtlasTex, ucClampLinear, qUvw, 0.0).r, 0.04, 0.86);
         acc += pow(qd, 1.08) * sWidth;
       } else {
         break;
@@ -316,7 +176,7 @@ fn ucEvalTierProfile(
   let topFade = max(0.0, 1.0 - smoothstep(topStart, 1.0, hf));
   let topCurve = mix(topFade, sqrt(topFade), mix(0.38, 0.48, solidCore));
   let vertEnv = baseRamp * topCurve;
-  let covDrive = ucRemap(cov, (1.0 - vertEnv) * mix(0.92, 0.82, solidCore), 1.02);
+  let covDrive = mzRemap(cov, (1.0 - vertEnv) * mix(0.92, 0.82, solidCore), 1.02);
   let humilisTrim = select(1.0, 1.0 - 0.07 * smoothstep(0.58, 0.96, hf), isHumilis);
   let dimProfile = clamp(covDrive * vertEnv * humilisTrim, 0.0, 0.96);
   return vec2f(dimProfile, hf);
@@ -638,7 +498,7 @@ fn ucEvaluateDensityCore(
   var detFbmCached = -1.0;
   if (hasShallow && heroRes.density * heroRes.presence < 0.72) {
     let sCoord0 = uc.shapePhase.xyz + warped * uc.shapePhase.w;
-    let shape0 = ucRemap(textureSampleLevel(ucShapeTex, ucRepeatLinear, sCoord0, 0.0).r, 0.54, 0.93);
+    let shape0 = mzRemap(textureSampleLevel(ucShapeTex, ucRepeatLinear, sCoord0, 0.0).r, 0.54, 0.93);
     // Pure broad macro dome BEFORE high-frequency knuckle/wn.g -> sweeping silky 1.5-2.5 km hanging pillows!
     let macroLobe = clamp(shape0 * 0.76 + wn.r * 0.24, 0.0, 1.0);
     var billowMacro = clamp(shape0 * 0.66 + wn.r * 0.24 + wn.g * 0.10, 0.0, 1.0);
@@ -674,7 +534,7 @@ fn ucEvaluateDensityCore(
         warped.x * 0.48 - warped.y * 0.60 + warped.z * 0.64
       );
       let sCoord1 = uc.shape2Phase.xyz + sPerm * uc.shape2Phase.w;
-      let shape1 = ucRemap(textureSampleLevel(ucShapeTex, ucRepeatLinear, sCoord1, 0.0).r, 0.54, 0.93);
+      let shape1 = mzRemap(textureSampleLevel(ucShapeTex, ucRepeatLinear, sCoord1, 0.0).r, 0.54, 0.93);
       let knuckle = shape1 * 0.64 + wn.g * 0.26 + wn.b * 0.10;
       billowMacro = mix(billowMacro, billowMacro * 0.62 + knuckle * 0.38, midWeight);
     }
@@ -693,14 +553,14 @@ fn ucEvaluateDensityCore(
       1.08
     );
     let carveFloor = (1.0 - billowMacro) * shapeAmt * 0.82;
-    var pDen = ucRemap(sculptedProfile, carveFloor, 1.0);
+    var pDen = mzRemap(sculptedProfile, carveFloor, 1.0);
 
     if (pDen > 0.001 && wantFineDetail && detailFade > 0.01 && uc.cloudShape.w > 0.001) {
       let edgeLo = mix(0.42, 0.52, underZone);
       let edgeBand = 1.0 - smoothstep(edgeLo, 0.94, pDen);
       if (edgeBand > 0.01) {
         let dCoord0 = uc.detailPhase.xyz + warped * uc.detailPhase.w;
-        let det0 = ucRemap(textureSampleLevel(ucDetailTex, ucRepeatLinear, dCoord0, 0.0).r, 0.44, 0.90);
+        let det0 = mzRemap(textureSampleLevel(ucDetailTex, ucRepeatLinear, dCoord0, 0.0).r, 0.44, 0.90);
         var detFbm = det0 * 0.78 + wn.b * 0.22;
         let microFade = 1.0 - smoothstep(4.0, 19.0, footprintM);
         if (microFade > 0.01) {
@@ -718,7 +578,7 @@ fn ucEvaluateDensityCore(
         let billowMod = pow(clamp(1.0 - detFbm, 0.0, 1.0), 1.32);
         let modifier = mix(wispMod, billowMod, mix(0.75, 1.0, smoothstep(0.05, 0.28, hfLocal)));
         let cut = modifier * uc.cloudShape.w * detailFade * edgeBand * (0.62 * mix(1.0, 0.28, underZone));
-        pDen = ucRemap(pDen, cut, 1.0);
+        pDen = mzRemap(pDen, cut, 1.0);
       }
     }
 
@@ -727,7 +587,7 @@ fn ucEvaluateDensityCore(
       // so every vaulted canyon & protruding pillow ramps smoothly over 3-4 steps -> ZERO jitter stipple!
       let solidBody = smoothstep(0.18, 0.66, activeCov) * smoothstep(0.06, 0.36, hfLocal);
       let rampHi = mix(0.74, 0.44, solidBody * farSoft);
-      let crisp = ucRemap(pDen, 0.0, rampHi);
+      let crisp = mzRemap(pDen, 0.0, rampHi);
       // Peak remains strictly 1.22 so 1.22 * 1.24 = 1.5128 < 1.60 Teacher majorant stays exact.
       let heightDensity = mix(0.46, 1.22, smoothstep(0.0, 0.36, hfLocal)) * (1.0 - 0.12 * smoothstep(0.84, 1.0, hf));
       procSigma = pow(crisp, 1.02) * heightDensity * weather.densityBias * farSoft * peakBase;
@@ -740,18 +600,18 @@ fn ucEvaluateDensityCore(
   // --- 2) Towering M2 EmberGen VDB Hero Cumulus Congestus (native fluid skeleton + lean 9 m edge carving) ---
   var heroSigma = 0.0;
   if (UC_ENABLE_VDB && hasHero) {
-    var hDen = ucRemap(heroRes.density, 0.035, 0.86);
+    var hDen = mzRemap(heroRes.density, 0.035, 0.86);
     if (hDen > 0.001 && heroNeedsDetail && detailFade > 0.01 && uc.cloudShape.w > 0.001) {
       let edgeBand = 1.0 - smoothstep(0.28, 0.86, hDen);
       if (edgeBand > 0.01) {
         var detFbm = detFbmCached;
         if (detFbm < 0.0) {
-          let d0 = ucRemap(textureSampleLevel(ucDetailTex, ucRepeatLinear, uc.detailPhase.xyz + warped * uc.detailPhase.w, 0.0).r, 0.44, 0.90);
+          let d0 = mzRemap(textureSampleLevel(ucDetailTex, ucRepeatLinear, uc.detailPhase.xyz + warped * uc.detailPhase.w, 0.0).r, 0.44, 0.90);
           detFbm = d0 * 0.78 + wn.b * 0.22;
         }
         let billowMod = pow(clamp(1.0 - detFbm, 0.0, 1.0), 1.38);
         let fineCut = billowMod * uc.cloudShape.w * detailFade * 0.54 * edgeBand;
-        hDen = ucRemap(hDen, fineCut, 1.0);
+        hDen = mzRemap(hDen, fineCut, 1.0);
       }
     }
 
@@ -759,7 +619,7 @@ fn ucEvaluateDensityCore(
       // Crisp, opaque cumulus congestus density ramp — keeps deep EmberGen turbulent crevices carved!
       // Strict upper bound: 1.24 * 1.18 * 1.0 = 1.463 < 1.513 < 1.60 Teacher majorant.
       let heroRampHi = mix(0.74, 0.48, smoothstep(0.06, 0.42, heroRes.vz) * farSoft);
-      let hCrisp = ucRemap(hDen, 0.0, heroRampHi);
+      let hCrisp = mzRemap(hDen, 0.0, heroRampHi);
       let hVert = mix(0.62, 1.24, smoothstep(0.0, 0.28, heroRes.vz)) * (1.0 - 0.10 * smoothstep(0.88, 1.0, heroRes.vz));
       heroSigma = pow(hCrisp, 0.98) * hVert * 1.18 * farSoft * peakBase * heroRes.presence;
     }
@@ -870,7 +730,7 @@ fn ucEvaluateShadowSigma(
       warped = relPos + warpDir * curlAmp;
     }
     let sCoord0 = uc.shapePhase.xyz + warped * uc.shapePhase.w;
-    let shape0 = ucRemap(textureSampleLevel(ucShapeTex, ucRepeatLinear, sCoord0, 0.0).r, 0.54, 0.93);
+    let shape0 = mzRemap(textureSampleLevel(ucShapeTex, ucRepeatLinear, sCoord0, 0.0).r, 0.54, 0.93);
     macroLobe = clamp(shape0 * 0.76 + wn.r * 0.24, 0.0, 1.0);
     billowMacro = clamp(shape0 * 0.66 + wn.r * 0.24 + wn.g * 0.10, 0.0, 1.0);
     let lobe01 = smoothstep(0.22, 0.78, macroLobe);
@@ -894,7 +754,7 @@ fn ucEvaluateShadowSigma(
     1.08
   );
   let carveFloor = (1.0 - billowMacro) * shapeAmt * 0.82;
-  var pDen = ucRemap(sculptedProfile, carveFloor, 1.0);
+  var pDen = mzRemap(sculptedProfile, carveFloor, 1.0);
   if (pDen <= 0.001) {
     return 0.0;
   }
@@ -905,7 +765,7 @@ fn ucEvaluateShadowSigma(
     let edgeBand = 1.0 - smoothstep(edgeLo, 0.94, pDen);
     if (detailFade > 0.01 && edgeBand > 0.01) {
       let dCoord0 = uc.detailPhase.xyz + warped * uc.detailPhase.w;
-      let det0 = ucRemap(textureSampleLevel(ucDetailTex, ucRepeatLinear, dCoord0, 0.0).r, 0.44, 0.90);
+      let det0 = mzRemap(textureSampleLevel(ucDetailTex, ucRepeatLinear, dCoord0, 0.0).r, 0.44, 0.90);
       let detFbm = det0 * 0.78 + wn.b * 0.22;
       let wispMod = mix(
         pow(clamp(1.0 - detFbm, 0.0, 1.0), 1.55),
@@ -915,7 +775,7 @@ fn ucEvaluateShadowSigma(
       let billowMod = pow(clamp(1.0 - detFbm, 0.0, 1.0), 1.32);
       let modifier = mix(wispMod, billowMod, mix(0.75, 1.0, smoothstep(0.05, 0.28, hfLocal)));
       let cut = modifier * uc.cloudShape.w * detailFade * edgeBand * (0.62 * mix(1.0, 0.28, underZone));
-      pDen = ucRemap(pDen, cut, 1.0);
+      pDen = mzRemap(pDen, cut, 1.0);
       if (pDen <= 0.001) {
         return 0.0;
       }
@@ -927,23 +787,9 @@ fn ucEvaluateShadowSigma(
   let farSoft = mix(1.0, 0.48, smoothstep(45000.0, farSoftEnd, surfDistS));
   let solidBody = smoothstep(0.18, 0.66, activeCov) * smoothstep(0.06, 0.36, hfLocal);
   let rampHi = mix(0.74, 0.44, solidBody * farSoft);
-  let crisp = ucRemap(pDen, 0.0, rampHi);
+  let crisp = mzRemap(pDen, 0.0, rampHi);
   let heightDensity = mix(0.46, 1.22, smoothstep(0.0, 0.36, hfLocal)) * (1.0 - 0.12 * smoothstep(0.84, 1.0, hf));
   return pow(crisp, 1.02) * heightDensity * weather.densityBias * farSoft * (UC_PEAK_SIGMA_BASE * uc.cloudShape.y);
-}
-
-// Fast density evaluation reusing pre-sampled macro weather (kept intact for Teacher MC & feature probes).
-fn ucEvaluateDensityWithWeather(
-  relPos: vec3f,
-  h: f32,
-  dh: f32,
-  footprintM: f32,
-  distM: f32,
-  detailMode: u32,
-  weatherIn: UcMacroWeather,
-  hasWeatherIn: bool
-) -> UcDensityEval {
-  return ucEvaluateDensityCore(relPos, h, dh, footprintM, distM, detailMode, weatherIn, hasWeatherIn, true, detailMode == 2u).eval;
 }
 
 fn ucEvaluateDensity(

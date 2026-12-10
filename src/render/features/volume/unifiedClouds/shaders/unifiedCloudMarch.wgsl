@@ -323,46 +323,11 @@ struct UcMarchOut {
   let outPixel = min(floor(lowPos.xy) * uc.phase.z + uc.phase.xy, uc.viewport.xy - vec2f(1.0)) + vec2f(0.5);
   let screenUv = outPixel / uc.viewport.xy;
   let air = ucSampleAerialPerspective(screenUv, rayDir, frontM);
+  // Under moonlit night views, avoid excessive Rayleigh blue stripping yellowing distant cloud tops into muddy amber (matches high-cloud extSoft).
+  let isMoonOnly = uc.sunDirLux.w <= 0.0 && uc.moonDirLux.w > 0.0;
+  let nightDesat = select(0.0, smoothstep(35000.0, 130000.0, frontM) * 0.78, isMoonOnly);
+  let airT = mix(air.transmittance, vec3f(mzLuma(air.transmittance)), nightDesat);
   let invScale = 1.0 / max(1e-6, uc.mieExtinction.w);
-  let outL = (L * air.transmittance + air.inScatter * opacity) * invScale;
+  let outL = (L * airT + air.inScatter * opacity) * invScale;
   return UcMarchOut(vec4f(max(outL, vec3f(0.0)), opacity), frontM);
-}
-
-// ============================================================================
-// UNTIMED PROGRESSIVE TEACHER PASS (full-resolution rgba32float accumulation)
-// ============================================================================
-
-@group(2) @binding(0) var ucTeacherPrevTex: texture_2d<f32>;
-
-@fragment fn ucTeacherFragmentMain(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-  let px = vec2i(pos.xy);
-  let subIdx = u32(uc.temporal.z);
-  let prev = select(vec4f(0.0), textureLoad(ucTeacherPrevTex, px, 0), subIdx >= 16u);
-  if (uc.groundAlbedo.w < 0.5 || uc.cloudShape.x <= 0.001 || uc.cloudShape.y <= 0.001) {
-    return vec4f(0.0);
-  }
-  // 4x4 progressive tile cadence (16 sub-frames = 1 full-res SPP): keeps each GPU submission short
-  // and TDR-safe even with full 32-64 bounce high-order unbiased Woodcock + ratio tracking at 1440p.
-  let tileIdx = subIdx & 15u;
-  let tx = i32(tileIdx & 3u);
-  let ty = i32((tileIdx >> 2u) & 3u);
-  if ((px.x & 3) != tx || (px.y & 3) != ty) {
-    return select(textureLoad(ucTeacherPrevTex, px, 0), vec4f(0.0), subIdx == 0u);
-  }
-  let pixelSpp = subIdx >> 4u;
-  let ray = ucPixelRay(pos.xy);
-  let interval = ucShellInterval(ray.dirMapped);
-  var cur = vec4f(0.0);
-  if (interval.y > interval.x) {
-    var rng = ucInitRng(vec2u(px), pixelSpp);
-    let mc = ucTraceTeacherPath(ray.dirMapped, interval, &rng);
-    if (mc.opacity > 0.0) {
-      let screenUv = pos.xy / uc.viewport.xy;
-      let air = ucSampleAerialPerspective(screenUv, ray.dirMapped, mc.frontM);
-      let rad = (mc.radiance * air.transmittance + air.inScatter * mc.opacity) / max(1e-6, uc.mieExtinction.w);
-      cur = vec4f(max(rad, vec3f(0.0)), mc.opacity);
-    }
-  }
-  let weight = 1.0 / f32(pixelSpp + 1u);
-  return mix(prev, cur, weight);
 }

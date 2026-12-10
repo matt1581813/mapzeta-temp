@@ -41,8 +41,7 @@ fn ucExtractLightingFeatures(
 ) -> UcLightingFeatures {
   let up = ucUnitUpAt(relPos);
   let muLight = dot(up, lightDir);
-  let refAxis = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(up.x) > 0.8);
-  let tA = normalize(cross(up, refAxis));
+  let tA = mzBasisRight(up);
   let tB = cross(up, tA);
 
   // Near-to-far solar optical probes along light direction.
@@ -86,6 +85,6 @@ fn ucExtractLightingFeatures(
   feat.groups[4] = ucEncodeTau(vec4f(tauNear, tauMid, tauFar, tauTotal));
   feat.groups[5] = ucEncodeTau(vec4f(tauUp, tauDown, b0 * 480.0, b1 * 920.0));
   feat.groups[6] = ucEncodeSigma(vec4f(u0, d0, o0, o1));
-  feat.groups[7] = vec4f(ucEncodeSigma(vec4f(o2, b0, b1, 0.0)).xyz, dot(uc.groundAlbedo.rgb, vec3f(0.2126, 0.7152, 0.0722)));
+  feat.groups[7] = vec4f(ucEncodeSigma(vec4f(o2, b0, b1, 0.0)).xyz, mzLuma(uc.groundAlbedo.rgb));
   return feat;
 }
