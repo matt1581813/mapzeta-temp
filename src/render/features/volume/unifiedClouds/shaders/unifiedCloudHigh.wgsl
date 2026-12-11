@@ -514,8 +514,8 @@ fn ucShellSolarTwilight(hKm: f32, muL: f32) -> f32 {
 
 // Effective Two-stream 2-pi lower-hemisphere albedo blending terrain reflectance with sunlit low-cloud tops
 // (0 extra texture reads; hemisphere-wide bounce seen from 4.6-10.2 km is naturally governed by macroscopic coverage).
-fn ucShellLowerAlbedo(hAltM: f32) -> vec3f {
-  let lowCov = clamp(select(uc.cloudShape.x, uc.cloudExtra.z, uc.cloudExtra.z >= 0.0), 0.0, 1.0);
+fn ucShellLowerAlbedo(hAltM: f32, up: vec3f) -> vec3f {
+  let lowCov = clamp(ucLowTargetCoverage(up), 0.0, 1.0);
   let lowWeight = select(0.0, lowCov * 0.78, uc.highFlags.x > 0.5 && hAltM > uc.shell.x);
   return mix(uc.groundAlbedo.rgb, vec3f(0.62, 0.61, 0.60), lowWeight);
 }
@@ -576,6 +576,16 @@ fn ucShellShade(
     let cosT = dot(dir, lDir);
     let lightT = ucSampleTransmittance(hKm, muL);
     let sunCol = uc.sunColor.rgb * uc.sunDirLux.w;
+    // Closed daytime mid/high overcast decks driven by globalClimateDrive reach high slant optical depth;
+    // taper the ground-tuned sparse-atlas gains smoothly by slantTau (keeping golden-hour muL <= 0.20,
+    // above-cloud nadir views, sparse cirrus wisps, and standalone presets untouched).
+    let slantTau = req.tau / max(0.18, req.viewMu);
+    let belowOvercastW = select(
+      0.0,
+      smoothstep(0.12, 0.76, slantTau) * smoothstep(0.20, 0.46, muL),
+      !camAbove && uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5
+    );
+    let thicknessShade = smoothstep(0.12, 0.85, req.tau);
 
     if (any(lightT > vec3f(1e-6))) {
       let airMassL = min(1.0 / sqrt(muL * muL + 0.024), 5.6);
@@ -662,7 +672,12 @@ fn ucShellShade(
       let dayMix = smoothstep(0.06, 0.28, muL);
       let tauRamp = smoothstep(0.04, max(0.08, shell.sunDusk.w), req.tau);
       let rawRelief = mix(shell.sunGain.z, shell.sunGain.w, tauRamp * select(0.35 + 0.65 * req.aboveFrac, 1.0, isIce));
-      let belowTone = select(mix(1.0, rawRelief, mix(0.30, 1.0, powderVal)), rawRelief, isIce);
+      let rawBelowTone = select(mix(1.0, rawRelief, mix(0.30, 1.0, powderVal)), rawRelief, isIce);
+      let belowTone = select(
+        rawBelowTone,
+        mix(rawBelowTone, mix(1.02, 0.76, thicknessShade), belowOvercastW),
+        isIce
+      );
       let hasMidBillow = !isIce && abs(shell.sunGain.z - shell.sunGain.w) > 0.01;
       let aboveTone = select(belowTone, mix(0.76, 1.02, smoothstep(-0.4, 0.6, reliefSlope)), hasMidBillow);
       let toneFactor = select(belowTone, aboveTone, camAbove);
@@ -675,8 +690,9 @@ fn ucShellShade(
           let nadirAlign = smoothstep(0.28, 0.82, req.viewMu) * smoothstep(9000.0, 22000.0, uc.cameraUp.w);
           baseGain *= mix(1.0, select(1.32, 1.18, isIce), nadirAlign);
         }
-      } else if (uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5) {
-        baseGain *= mix(1.0, select(0.68, 0.70, isIce), smoothstep(0.38, 1.35, req.tau));
+      } else if (belowOvercastW > 0.001) {
+        let reliefBreak = clamp(0.92 + reliefSlope * 0.28 - thicknessShade * 0.32, 0.48, 1.22);
+        baseGain *= mix(1.0, select(0.28, 0.15, isIce) * reliefBreak, belowOvercastW);
       }
       let styleSunTint = mix(shell.sunDusk.xyz, shell.sunDay.xyz, dayMix);
       let directScatter = albedo * (o0 * sideLift + o1 * mix(0.85, 1.08, sideLift) + o2) * toneFactor;
@@ -697,14 +713,15 @@ fn ucShellShade(
     let skyTint = mix(shell.skyDusk.xyz, shell.skyDay.xyz, daySkyMix);
     let selfOcc = exp(-req.tau * req.aboveFrac * shell.sunDay.w);
     let skyVis = select(mix(shell.skyDusk.w, 1.0, selfOcc), mix(0.66, 0.90, selfOcc), camAbove);
+    let belowSkyScale = mix(1.0, select(0.38, 0.34, isIce) * mix(1.0, 0.72, thicknessShade), belowOvercastW);
     let skyTwScale = mix(0.46, 1.0, smoothstep(-0.04, 0.14, muL));
-    rad += skyIrr * sunCol * skyTint * UC_INV_PI * skyVis * shell.moonCtrl.w * skyGain * skyTwScale;
+    rad += skyIrr * sunCol * skyTint * UC_INV_PI * skyVis * shell.moonCtrl.w * skyGain * skyTwScale * belowSkyScale;
     if (gndGain > 0.01) {
-      let lowerAlbedo = ucShellLowerAlbedo(req.hAltM);
+      let lowerAlbedo = ucShellLowerAlbedo(req.hAltM, req.up);
       let gndSunVis = max(0.0, muL) * aboveSunT * limbLowT;
       let gndEst = lightT * gndSunVis * 0.62 + skyIrr * 0.68;
       let bounceVis = select(shell.skyDay.w, 0.22, camAbove);
-      rad += lowerAlbedo * gndEst * sunCol * (UC_INV_PI * 0.20 * bounceVis * gndGain * skyTwScale);
+      rad += lowerAlbedo * gndEst * sunCol * (UC_INV_PI * 0.20 * bounceVis * gndGain * skyTwScale * belowSkyScale);
     }
   }
 
@@ -787,7 +804,7 @@ fn ucShellShadeBacklitWave(
     slitL += skyIrr * sunCol * slitSkyTint * UC_INV_PI * (0.58 * skyGain * skyTwScale);
     ribL += skyIrr * sunCol * vec3f(0.64, 0.80, 1.12) * UC_INV_PI * (0.078 * skyGain * skyTwScale);
     if (gndGain > 0.01) {
-      let lowerAlbedo = ucShellLowerAlbedo(hAltM);
+      let lowerAlbedo = ucShellLowerAlbedo(hAltM, up);
       let gndEst = lightT * max(0.0, muL) * aboveSunT * limbLowT * 0.62 + skyIrr * 0.68;
       ribL += lowerAlbedo * gndEst * sunCol * (UC_INV_PI * 0.045 * gndGain * skyTwScale);
     }

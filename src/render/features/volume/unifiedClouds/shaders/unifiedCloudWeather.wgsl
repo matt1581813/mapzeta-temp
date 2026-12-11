@@ -1111,7 +1111,8 @@ fn ucHighPatchCoverageMask(phi: f32, cov: f32) -> f32 {
   let cNorm = clamp(cov / 0.95, 0.0, 1.0);
   let crit = mix(0.88, -0.04, pow(cNorm, 0.88));
   let edgeW = mix(0.22, 0.34, cNorm);
-  return smoothstep(crit, crit + edgeW, phi);
+  let mask = smoothstep(crit, crit + edgeW, phi);
+  return mix(mask, 1.0, smoothstep(0.84, 0.95, cov));
 }
 
 // High-resolution 3D-feathered perimeter dissolve strictly along the outer margin of a coherent ISSR patch.
