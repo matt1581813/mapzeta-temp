@@ -4,7 +4,7 @@ import type { SceneDepthSnapshot } from './SceneDepth.js';
 import type { TemporalGeometry } from '../../features/temporalReconstruction/TemporalGeometry.js';
 
 export type NaniteCullPhase = 'main' | 'queue' | 'post';
-export type NaniteSurfacePhase = 'all' | 'main' | 'post';
+export type NaniteSurfacePhase = 'all' | 'main' | 'post' | 'resolve';
 
 /** Scene-local geometry producer; the existing Backend remains the sole encoder/submit owner. */
 export interface SceneGeometryWork {
@@ -20,6 +20,7 @@ export interface SceneGeometryWork {
   readonly primitiveOccluder?: import('../../gpu/IndexedDraw.js').IndexedDraw | undefined;
   readonly hasClusterOcclusion?: boolean;
   readonly ownsClusterHzb?: boolean;
+  readonly ownsClusterVisBuffer?: boolean;
   /** Identifies the same static cluster occluders and cuts. Other producers opt out by omitting it. */
   readonly clusterOcclusionRevision?: number | undefined;
   readonly interactiveClusterView?: boolean;
@@ -30,6 +31,15 @@ export interface SceneGeometryWork {
     frameView: FrameView
   ): boolean;
   buildClusterRecovery?(encoder: GPUCommandEncoder, depth: SceneDepthSnapshot, frameView: FrameView): void;
+  encodeVisMain?(
+    encoder: GPUCommandEncoder,
+    depth: SceneDepthSnapshot,
+    frameView: FrameView,
+    temporal: TemporalGeometry | undefined,
+    reusingVisibility: boolean
+  ): void;
+  encodeVisPost?(encoder: GPUCommandEncoder, depth: SceneDepthSnapshot): void;
+  encodeVisClassify?(encoder: GPUCommandEncoder, depth: SceneDepthSnapshot): void;
   captureClusterHistoryHzb?(
     encoder: GPUCommandEncoder,
     depth: SceneDepthSnapshot,

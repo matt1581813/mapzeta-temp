@@ -24,6 +24,8 @@ import transcodeCode from './shaders/naniteTranscode.wgsl';
 import resolveSameCode from './shaders/naniteResolveRefsSame.wgsl';
 import resolveCrossCode from './shaders/naniteResolveRefsCross.wgsl';
 
+const BANK_GUARD_TAIL_BYTES = 16;
+
 export interface NanitePoolPageOwner {
   onPageEvicted(pageKey: number): void;
 }
@@ -1114,7 +1116,7 @@ export class NanitePagePool {
     const index = this._banks.length;
     const backing = manager.tryCreateBacking({
       label: 'nanite unified chunk bank ' + index,
-      size: this.geometry.bankBytes,
+      size: this.geometry.bankBytes + BANK_GUARD_TAIL_BYTES,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
     });
     if ('reason' in backing) {

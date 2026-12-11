@@ -487,7 +487,7 @@ export class NaniteRasterPass {
   }
 
   /** Draw all 3 visibility phases into the PickPass rgba32uint attachment on user click. */
-  encodePick(pick: PickDraws, resolve: ResolvePick): void {
+  encodePick(pick: PickDraws, resolve: ResolvePick, startPhase = 0): void {
     const bindings = this._boundKey;
     if (this._bankGroups.length === 0 || bindings === undefined) {
       return;
@@ -504,7 +504,7 @@ export class NaniteRasterPass {
       for (let mode = 0; mode < NANITE_MODES_PER_BANK; mode++) {
         pass.setPipeline(this._pickGpuPipelines[mode]!);
         const firstBin = b * NANITE_BINS_PER_BANK + mode * NANITE_BANDS_PER_MODE;
-        for (let phase = 0; phase < NANITE_PHASE_COUNT; phase++) {
+        for (let phase = startPhase; phase < NANITE_PHASE_COUNT; phase++) {
           const phaseOffsetBytes = phase * bindings.totalBins * NANITE_INDIRECT_RECORD_BYTES;
           for (let band = 0; band < NANITE_BANDS_PER_MODE; band++) {
             const bin = firstBin + band;

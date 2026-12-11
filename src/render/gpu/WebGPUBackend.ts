@@ -118,6 +118,11 @@ export class WebGPUBackend implements UniformPageOwner {
     label: 'Opaque surface after primitive occlusion',
     colorAttachments: this._resumeColors,
   };
+  private _visResolveDepth: GPURenderPassDepthStencilAttachment | undefined;
+  private readonly _visResolvePass: GPURenderPassDescriptor = {
+    label: scenePassDefinitions.forwardOpaque.label,
+    colorAttachments: [],
+  };
   private _firstMaskedPrimitive = -1;
   private readonly _commands: GPUCommandBuffer[] = [];
   private readonly _frameTransaction: FrameTransaction;
@@ -1217,7 +1222,9 @@ export class WebGPUBackend implements UniformPageOwner {
       }
       this._bundlePass.depthStencilFormat = depthFormat;
     }
-    if (filter && !this._naniteVisibility.reuseVisibility) {
+    const useVisResolve = Boolean(unifiedHzb && work!.ownsClusterVisBuffer);
+    const reuse = this._naniteVisibility.reuseVisibility;
+    if (filter && !reuse) {
       if (unifiedHzb) {
         this._unifiedHistoryValid = work!.prepareClusterVisibility!(encoder, inputs.depth!, inputs.view!);
       } else {
@@ -1229,25 +1236,37 @@ export class WebGPUBackend implements UniformPageOwner {
         prediction.end();
       }
     }
-    let pass = encoder.beginRenderPass(this._pass);
+    if (useVisResolve) {
+      work!.encodeVisMain!(encoder, inputs.depth!, inputs.view!, geometry, reuse);
+      if (!reuse) {
+        work!.buildClusterRecovery!(encoder, inputs.depth!, inputs.view!);
+        work!.encodeVisPost!(encoder, inputs.depth!);
+      }
+      work!.encodeVisClassify!(encoder, inputs.depth!);
+    }
+    let pass = encoder.beginRenderPass(useVisResolve ? this._prepareVisResolvePass(inputs.depth!) : this._pass);
     this.renderBundles.beginPass(this._bundlePass);
     try {
-      work?.encodeSurface?.(pass, colorFormat, geometry, filter ? 'main' : 'all');
-      if (filter) {
-        // At a fixed camera, subpixel TAA samples must not reclassify an unchanged cluster cut.
-        // Both accepted indirect lists still draw into this frame's fresh depth and color targets.
-        if (!this._naniteVisibility.reuseVisibility) {
-          pass.end();
-          if (unifiedHzb) {
-            work!.buildClusterRecovery!(encoder, inputs.depth!, inputs.view!);
-          } else {
-            const recovery = legacyFilter!.begin(encoder, inputs.depth!);
-            work!.filterOpaqueClusters!(recovery, legacyFilter!, 'post');
-            recovery.end();
+      if (useVisResolve) {
+        work!.encodeSurface!(pass, colorFormat, geometry, 'resolve');
+      } else {
+        work?.encodeSurface?.(pass, colorFormat, geometry, filter ? 'main' : 'all');
+        if (filter) {
+          // At a fixed camera, subpixel TAA samples must not reclassify an unchanged cluster cut.
+          // Both accepted indirect lists still draw into this frame's fresh depth and color targets.
+          if (!reuse) {
+            pass.end();
+            if (unifiedHzb) {
+              work!.buildClusterRecovery!(encoder, inputs.depth!, inputs.view!);
+            } else {
+              const recovery = legacyFilter!.begin(encoder, inputs.depth!);
+              work!.filterOpaqueClusters!(recovery, legacyFilter!, 'post');
+              recovery.end();
+            }
+            pass = this._resumeSurface(encoder, inputs.depth!);
           }
-          pass = this._resumeSurface(encoder, inputs.depth!);
+          work!.encodeSurface!(pass, colorFormat, geometry, 'post');
         }
-        work!.encodeSurface!(pass, colorFormat, geometry, 'post');
       }
       for (let index = 0; index < inputs.draws.length; index++) {
         if (index === this._firstMaskedPrimitive) {
@@ -1275,6 +1294,21 @@ export class WebGPUBackend implements UniformPageOwner {
       this.renderBundles.endPass();
     }
   };
+
+  private _prepareVisResolvePass(depth: SceneDepthSnapshot): GPURenderPassDescriptor {
+    this._visResolvePass.colorAttachments = this._pass.colorAttachments;
+    if (this._visResolveDepth === undefined) {
+      this._visResolveDepth = {
+        view: depth.view,
+        depthLoadOp: 'load',
+        depthStoreOp: 'store',
+      };
+    } else {
+      this._visResolveDepth.view = depth.view;
+    }
+    this._visResolvePass.depthStencilAttachment = this._visResolveDepth;
+    return this._visResolvePass;
+  }
 
   private _resumeSurface(encoder: GPUCommandEncoder, depth: SceneDepthSnapshot): GPURenderPassEncoder {
     const colors = this._pass.colorAttachments as GPURenderPassColorAttachment[];

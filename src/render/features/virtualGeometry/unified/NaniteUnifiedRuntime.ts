@@ -51,6 +51,7 @@ import {
   type ResolvedVertexTarget,
 } from './NanitePagePool.js';
 import { NaniteRasterPass } from './NaniteRasterPass.js';
+import { NaniteVisibilityPass } from './NaniteVisibilityPass.js';
 import {
   NaniteSceneTable,
   buildBootstrapRootDirectory,
@@ -280,6 +281,7 @@ export class NaniteUnifiedRuntime {
     private readonly _scene: NaniteSceneTable,
     private readonly _cull: NaniteCullPipeline,
     private readonly _raster: NaniteRasterPass,
+    private readonly _vis: NaniteVisibilityPass,
     private readonly _hzb: NaniteHzbPyramid,
     private readonly _feedback: NaniteFeedback,
     private readonly _viewUniforms: ModelViewUniforms
@@ -293,6 +295,7 @@ export class NaniteUnifiedRuntime {
     let scene: NaniteSceneTable | undefined;
     let cull: NaniteCullPipeline | undefined;
     let raster: NaniteRasterPass | undefined;
+    let vis: NaniteVisibilityPass | undefined;
     let hzb: NaniteHzbPyramid | undefined;
     let feedback: NaniteFeedback | undefined;
     let viewUniforms: ModelViewUniforms | undefined;
@@ -300,6 +303,7 @@ export class NaniteUnifiedRuntime {
       scene = NaniteSceneTable.create(backend, { maxBanks: pool.geometry.maxBanks });
       cull = await NaniteCullPipeline.create(backend, { maxBanks: pool.geometry.maxBanks });
       raster = await NaniteRasterPass.create(backend, pool);
+      vis = await NaniteVisibilityPass.create(backend, pool);
       hzb = await NaniteHzbPyramid.create(backend, { halfResolution: true });
       feedback = NaniteFeedback.create(backend);
       viewUniforms = await ModelViewUniforms.create(backend);
@@ -310,6 +314,7 @@ export class NaniteUnifiedRuntime {
         scene,
         cull,
         raster,
+        vis,
         hzb,
         feedback,
         viewUniforms
@@ -320,6 +325,7 @@ export class NaniteUnifiedRuntime {
       viewUniforms?.destroy();
       feedback?.destroy();
       hzb?.destroy();
+      vis?.destroy();
       raster?.destroy();
       cull?.destroy();
       scene?.destroy();
@@ -327,6 +333,8 @@ export class NaniteUnifiedRuntime {
       throw error;
     }
   }
+
+  readonly ownsClusterVisBuffer = true;
 
   get hasMountedTiles(): boolean {
     return this._tiles.size > 0;
@@ -938,6 +946,7 @@ export class NaniteUnifiedRuntime {
       this._hasHzbHistory = false;
       this._cull.invalidateCommittedHistory();
     }
+    this._vis.ensureForDepth(depth);
     const cullInput = this._latestCullInput;
     const pyramidView = this._hzb.pyramidView;
     if (cullInput === undefined || pyramidView === undefined) {
@@ -978,6 +987,7 @@ export class NaniteUnifiedRuntime {
 
   buildClusterRecovery(encoder: GPUCommandEncoder, depth: SceneDepthSnapshot, frameView: FrameView): void {
     this._hzb.ensureForDepth(depth);
+    this._vis.ensureForDepth(depth);
     const cullInput = this._latestCullInput;
     if (cullInput === undefined) {
       return;
@@ -1009,6 +1019,37 @@ export class NaniteUnifiedRuntime {
     Matrix4.clone(frameView.viewMatrix, this._pendingHzbViewMatrix);
     Cartesian3.clone(frameView.positionWC, this._pendingHzbEye);
     this._feedback.encodeCopy(encoder, this._scene, performance.now());
+  }
+
+  encodeVisMain(
+    encoder: GPUCommandEncoder,
+    depth: SceneDepthSnapshot,
+    frameView: FrameView,
+    temporal: TemporalGeometry | undefined,
+    reusingVisibility: boolean
+  ): void {
+    const rasterView = this._rasterView ?? frameView;
+    this._vis.encodeVisMain(
+      encoder,
+      depth,
+      this._cull,
+      this._scene,
+      this._viewUniforms,
+      rasterView,
+      temporal,
+      reusingVisibility,
+      this._colorScale,
+      this._cutRebuiltThisFrame,
+      this._hadSubmittedFrame
+    );
+  }
+
+  encodeVisPost(encoder: GPUCommandEncoder, depth: SceneDepthSnapshot): void {
+    this._vis.encodeVisPost(encoder, depth);
+  }
+
+  encodeVisClassify(encoder: GPUCommandEncoder, depth: SceneDepthSnapshot): void {
+    this._vis.encodeVisClassify(encoder, depth);
   }
 
   captureClusterHistoryHzb(
@@ -1047,6 +1088,10 @@ export class NaniteUnifiedRuntime {
     if (!this.hasActiveInstances) {
       return;
     }
+    if (phase === 'resolve') {
+      this._vis.encodeResolve(pass, colorFormat, temporal !== undefined);
+      return;
+    }
     this._ensureRasterUniform(temporal);
     this._raster.encodeOpaque(pass, colorFormat, temporal !== undefined, phase === 'post' ? 'post' : 'main');
   }
@@ -1071,7 +1116,7 @@ export class NaniteUnifiedRuntime {
     const pageSnap = this._slotPageIndex.slice();
     const localSnap = this._slotLocalCluster.slice();
     const instSnap = new Map(this._instanceMeta);
-    this._raster.encodePick(pick, (instanceId, clusterSlot, packedTriVert) => {
+    const resolveHit = (instanceId: number, clusterSlot: number, packedTriVert: number) => {
       const meta = instSnap.get(instanceId);
       const page = pageSnap[clusterSlot] ?? -1;
       if (meta === undefined || page < 0) {
@@ -1084,7 +1129,14 @@ export class NaniteUnifiedRuntime {
         triangle: packedTriVert & 0xffff,
         vertex: packedTriVert >>> 16,
       });
-    });
+    };
+    if (this._vis.encodePick(pick, resolveHit)) {
+      if (this.hasGlass) {
+        this._raster.encodePick(pick, resolveHit, 2);
+      }
+      return;
+    }
+    this._raster.encodePick(pick, resolveHit);
   }
 
   requestDrawStatistics(): void {
@@ -1236,6 +1288,7 @@ export class NaniteUnifiedRuntime {
       }
       this._drawStatsBacking = undefined;
     }
+    this._vis.destroy();
     this._raster.destroy();
     this._cull.destroy();
     this._hzb.destroy();

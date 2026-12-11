@@ -187,11 +187,19 @@ export async function createNativeGeometryBackingFixture(
       state.groups.push(descriptor);
       const entries = Array.from(descriptor.entries);
       if (entries.length === 5 && descriptor.label !== 'native cross-BANK references') {
-        const parameter = entries[1]!.resource as GPUBufferBinding;
-        const raw = (parameter.buffer as unknown as NativeBuffer).bytes;
-        const byteOffset = parameter.offset ?? 0;
-        const byteLength = parameter.size ?? raw.byteLength - byteOffset;
-        state.parameters.push(new Uint32Array(raw, byteOffset, byteLength / 4).slice());
+        const resource = entries[1]!.resource;
+        if (
+          typeof resource === 'object' &&
+          resource !== null &&
+          'buffer' in resource &&
+          (resource.buffer as unknown as NativeBuffer | undefined)?.bytes instanceof ArrayBuffer
+        ) {
+          const parameter = resource as GPUBufferBinding;
+          const raw = (parameter.buffer as unknown as NativeBuffer).bytes;
+          const byteOffset = parameter.offset ?? 0;
+          const byteLength = parameter.size ?? raw.byteLength - byteOffset;
+          state.parameters.push(new Uint32Array(raw, byteOffset, byteLength / 4).slice());
+        }
       }
       return {} as GPUBindGroup;
     },
@@ -204,13 +212,19 @@ export async function createNativeGeometryBackingFixture(
         /**
          * @returns Native startup capability pass.
          */ beginRenderPass() {
-          return { end() {} };
+          return { setPipeline() {}, setBindGroup() {}, draw() {}, drawIndirect() {}, end() {} };
         },
         /**
          * @returns Native compute recording port for the unchanged installation.
          */ beginComputePass() {
           state.computes++;
-          return { setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, end() {} };
+          return {
+            setPipeline() {},
+            setBindGroup() {},
+            dispatchWorkgroups() {},
+            dispatchWorkgroupsIndirect() {},
+            end() {},
+          };
         },
         /** Native command seam only; GPU data correctness is checked on the actual device. */
         copyBufferToBuffer() {},

@@ -9,6 +9,9 @@ import {
   computeQuantizedClusterBoxes,
 } from '../../../src/render/features/virtualGeometry/unified/NaniteSceneTable.js';
 import { NaniteVisibilityState } from '../../../src/render/features/virtualGeometry/unified/NaniteVisibilityState.js';
+import { NanitePagePool } from '../../../src/render/features/virtualGeometry/unified/NanitePagePool.js';
+import { NaniteCullPipeline } from '../../../src/render/features/virtualGeometry/unified/NaniteCullPipeline.js';
+import { NaniteVisibilityPass } from '../../../src/render/features/virtualGeometry/unified/NaniteVisibilityPass.js';
 import {
   computeHzbPyramidPlan,
   computeNodeCullGroupCount,
@@ -531,4 +534,150 @@ test('TileGpuResidency enforces 3000ms off-screen grace period and immediate hid
   assert.equal(residency.resident, undefined);
   assert.equal(destroyed, 1);
   await residency.destroy();
+});
+
+test('NaniteVisibilityPass tracks depth resizes, RenderBundles, 3-bank batching, and zero-leak destroy', async (t) => {
+  const n = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 128 * 1024 * 1024, maximumBackings: 128 },
+    maxBufferSize: 128 * 1024 * 1024,
+  });
+  t.after(n.close);
+
+  let createdTextures = 0;
+  let destroyedTextures = 0;
+  let recordedBundles = 0;
+  let executedBundles = 0;
+  let indirectDraws = 0;
+  (n.backend.device as { createTexture: GPUDevice['createTexture'] }).createTexture = (() => {
+    createdTextures++;
+    return {
+      createView: () => ({ label: 'dummy vis view' }) as unknown as GPUTextureView,
+      destroy: () => {
+        destroyedTextures++;
+      },
+    } as unknown as GPUTexture;
+  }) as GPUDevice['createTexture'];
+  (
+    n.backend.device as { createRenderBundleEncoder: GPUDevice['createRenderBundleEncoder'] }
+  ).createRenderBundleEncoder = (() => {
+    recordedBundles++;
+    return {
+      setBindGroup: () => {},
+      setPipeline: () => {},
+      drawIndirect: () => {},
+      finish: () => ({ label: 'bundle' }) as unknown as GPURenderBundle,
+    } as unknown as GPURenderBundleEncoder;
+  }) as GPUDevice['createRenderBundleEncoder'];
+  if (typeof n.backend.device.queue.writeBuffer !== 'function') {
+    (n.backend.device.queue as { writeBuffer: GPUQueue['writeBuffer'] }).writeBuffer = () => {};
+  }
+
+  const { ModelViewUniforms } = await import('../../../src/render/features/model/ModelViewUniforms.js');
+  const pool = await NanitePagePool.create(n.backend, { maxBytes: 8 * 1024 * 1024, initialBanks: 1 });
+  const scene = NaniteSceneTable.create(n.backend, { maxBanks: pool.geometry.maxBanks });
+  const cull = await NaniteCullPipeline.create(n.backend, {
+    maxBanks: pool.geometry.maxBanks,
+    initialVisibleCapacity: 16,
+  });
+  const viewUniforms = await ModelViewUniforms.create(n.backend);
+  const vis = await NaniteVisibilityPass.create(n.backend, pool);
+
+  const d720: SceneDepthSnapshot = {
+    texture: {} as GPUTexture,
+    view: { label: 'depth720' } as unknown as GPUTextureView,
+    format: 'depth32float',
+    width: 1280,
+    height: 720,
+    sampleCount: 1,
+    attachmentGeneration: 1,
+    deviceGeneration: 1,
+  };
+  const d1080: SceneDepthSnapshot = { ...d720, width: 1920, height: 1080 };
+  assert.equal(vis.ensureForDepth(d720), true);
+  assert.equal(vis.ensureForDepth(d720), false);
+  assert.equal(createdTextures, 1);
+  assert.equal(vis.ensureForDepth(d1080), true);
+  assert.equal(createdTextures, 2);
+  assert.equal(destroyedTextures, 1);
+  assert.equal(vis.activeBatchCount, 1);
+
+  const hierarchy = new Uint32Array(60);
+  const hf = new Float32Array(hierarchy.buffer);
+  hf[3] = 50;
+  hierarchy[19] = (0x3c00 << 16) | 0x3c00;
+  hierarchy[48] = 1;
+  hierarchy[49] = 1 << 16;
+  const res = scene.registerResource({
+    format: 'native-lod-directory-v2',
+    engineCommit: 'test',
+    resource: 'vis-test-res',
+    hierarchy,
+    roots: [0],
+    rootReferences: [],
+    pageRanges: [0, 1],
+    pages: [
+      {
+        byteLength: 256,
+        dependencies: [],
+        vertexBase: 0,
+        indexBase: 0,
+        vertexCount: 16,
+        triangleCount: 8,
+        clusters: [{ vertices: 16, triangles: 8, flags: 2, vertexBase: 0, indexBase: 0 }],
+      },
+    ],
+    groups: [
+      {
+        pages: [0],
+        parts: [{ page: 0, firstCluster: 0, numClusters: 1, leafCounter: 0, locations: [0] }],
+        parents: [],
+      },
+    ],
+    vertexCount: 16,
+    indexCount: 24,
+    clusterLod: Uint32Array.from([0, 0, 0, 10, 0x3c00]),
+  });
+  scene.addInstance(res, { modelMatrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] });
+
+  const enc = n.backend.device.createCommandEncoder();
+  const origRender = enc.beginRenderPass.bind(enc);
+  enc.beginRenderPass = ((desc: GPURenderPassDescriptor) => {
+    const pass = origRender(desc);
+    return Object.assign(pass, {
+      executeBundles: (bundles: readonly GPURenderBundle[]) => {
+        executedBundles += bundles.length;
+      },
+      drawIndirect: () => {
+        indirectDraws++;
+      },
+    });
+  }) as GPUCommandEncoder['beginRenderPass'];
+
+  const camera = new Camera(1920, 1080);
+  const frameView = camera.frameView;
+  viewUniforms.prepareFrame(frameView);
+
+  vis.encodeVisMain(enc, d1080, cull, scene, viewUniforms, frameView, undefined, false, 1, true, false);
+  vis.encodeVisPost(enc, d1080);
+  vis.encodeVisClassify(enc, d1080);
+  const resolvePass = enc.beginRenderPass({ colorAttachments: [] });
+  vis.encodeResolve(resolvePass, 'rgba16float', true);
+  resolvePass.end();
+
+  assert.equal(recordedBundles, 2);
+  assert.equal(executedBundles, 2);
+  assert.equal(indirectDraws, 1);
+
+  executedBundles = 0;
+  vis.encodeVisMain(enc, d1080, cull, scene, viewUniforms, frameView, undefined, true, 1, false, true);
+  assert.equal(recordedBundles, 2);
+  assert.equal(executedBundles, 2);
+
+  vis.destroy();
+  viewUniforms.destroy();
+  cull.destroy();
+  scene.destroy();
+  pool.destroy();
+  assert.equal(destroyedTextures, createdTextures);
+  assert.equal(n.stats().backingCount, 0);
 });

@@ -666,6 +666,9 @@ export class ModelCollection implements SceneGeometryWork {
   get ownsClusterHzb(): boolean {
     return this._unifiedActive;
   }
+  get ownsClusterVisBuffer(): boolean {
+    return this._unifiedActive && Boolean(this._unified?.ownsClusterVisBuffer);
+  }
   get clusterOcclusionRevision(): number | undefined {
     if (this._unifiedActive) {
       return this._nativeFrame.length === 0 ? this._unified!.clusterOcclusionRevision : undefined;
@@ -681,6 +684,21 @@ export class ModelCollection implements SceneGeometryWork {
   }
   buildClusterRecovery(encoder: GPUCommandEncoder, depth: SceneDepthSnapshot, frameView: FrameView): void {
     this._unified!.buildClusterRecovery(encoder, depth, frameView);
+  }
+  encodeVisMain(
+    encoder: GPUCommandEncoder,
+    depth: SceneDepthSnapshot,
+    frameView: FrameView,
+    temporal: import('../temporalReconstruction/TemporalGeometry.js').TemporalGeometry | undefined,
+    reusingVisibility: boolean
+  ): void {
+    this._unified!.encodeVisMain(encoder, depth, frameView, temporal, reusingVisibility);
+  }
+  encodeVisPost(encoder: GPUCommandEncoder, depth: SceneDepthSnapshot): void {
+    this._unified!.encodeVisPost(encoder, depth);
+  }
+  encodeVisClassify(encoder: GPUCommandEncoder, depth: SceneDepthSnapshot): void {
+    this._unified!.encodeVisClassify(encoder, depth);
   }
   captureClusterHistoryHzb(
     encoder: GPUCommandEncoder,

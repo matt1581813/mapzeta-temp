@@ -1,8 +1,10 @@
 # MapZeta 不透明 Nanite 对齐 UE 5.9.0 实施设计（`Opaque-1 → Opaque-3`）
 
 > 状态记录（2026-12-11）：
-> - **当前阶段**：`Opaque-1` 实施与真机验收中。
-> - **后续规划阶段**：`Opaque-2`（`naniteTriCull` + `r32uint` Visibility Buffer + `8×8` tile 延迟解析）、`Opaque-3`（`4 MiB` 合并 staging、每帧字节硬预算与页级 LRU）、半透明 `NativeGlassOit` 专题优化及 `M4` 默认切换（`naniteUnified = true`）与旧管线清理——以上均为后续待实施规划，尚未落地。
+> - **`Opaque-1`（已完成，tag `v0.6.0-nanite-opaque1`）**：UE 5.9 自适应 1–3 层 `NodeCull` + Two-Pass Reverse-Z HZB + 无条件步进水位线，全景 `orbit_raf` 不透明耗时 `0.5221 ms`。
+> - **`Opaque-2`（已完成，tag `v0.6.0-nanite-opaque2`）**：经实测调整为硬件 `RenderBundle` 直写 `r32uint` Visibility Buffer + `O(1)` 位移 `8×8` tile 分类 + 3-bank 延迟解析与 `1px` Pick（`orbit_raf` `0.5897 ms`、`near_raf` `0.8885 ms`、`GPU 61%`、峰值缓冲记账 `297.67 MB`）。
+> - **当前阶段（`Opaque-3`）**：`4 MiB` 合并 staging、每帧上传字节硬预算、4096-slot GPU 优先级反馈哈希表与池水位 `< 85%` `15,000 ms` 滞回 / 页级 LRU。
+> - **后续规划**：半透明 `NativeGlassOit` 专题优化，及 `M4` 默认切换（`naniteUnified = true`）与旧管线清理。
 > - **隔离约定**：在 `Opaque-1 → Opaque-3` 全部完成真机验收前，[ModelCollection.ts](../src/render/features/model/ModelCollection.ts) 中 `naniteUnified` 保持默认 `false`；不修改 MZTT/MZFT 资产格式、Resource Worker、缓存及跨 Worker `MessagePort` 协议；Scene Worker 独占渲染。
 
 ---
@@ -47,13 +49,12 @@
   4. `NaniteHzbPyramid`：`mip0` 默认升级为 `prevPow2(depthWidth) × prevPow2(depthHeight)`（`2561×1440 → 2048×1024`），保留 `halfResolution` 配置项供 Chrome 单因子对比；`naniteHzbSample.wgsl` 实现 `mip-0` 快路径 + 1-tap 早退 + 3 角并行读取。
 - **验收门槛**：9 段中国尊 0 报错/0 泄漏；TAA 3 轮重访 `visit0 == visit1 == visit2`（`diff = 0`）；`mainCull + postCullAndGlass + hzbHistory` 较 M3（全景 `0.442 ms` / 近景 `0.628 ms`）显著下降且视觉一致。
 
-### 3.2 `Opaque-2` · `naniteTriCull` + `r32uint` Visibility Buffer + `8×8` Tile 延迟解析（规划）
+### 3.2 `Opaque-2` · 硬件直写 `r32uint` Visibility Buffer + `8×8` Tile 延迟解析（已完成）
 
-- 每 `32 MiB` pool bank 末尾预留 `16 B` 零保护尾消除跨字边界分支。
-- 新增 `naniteTriCull.wgsl`（`@workgroup_size(128)`）：每簇预缓存 `48 B` `resolvedClusterHeaders`；唯一顶点 1× 解包变换进 `4 KiB` LDS `smClip`；每三角 1× 调用 `decodeStripTriangle()`；依次做齐次 `det3` 背面/零面积剔除（跨近裁剪面准确，光栅统一 `cullMode: 'none'`、每 bank 1 次 `drawIndirect`）、视锥、亚像素像素中心覆盖（TAA 时放宽至 1px 保护以允许静止帧复用 `survivingTris`）及可选单三角 Hi-Z；4-word `atomicOr` ballot 压实输出 `8 B/三角` `survivingTris`。
-- `naniteVisRaster.wgsl` 仅输出 `r32uint` `visBuffer`（`14.1 MiB`）+ Reverse-Z `depth32float`；VS 零 strip 解码。
-- `naniteVisClassify.wgsl`（`@workgroup_size(8, 8)`）+ `naniteVisResolve.wgsl`（嵌入现有 `Forward opaque surface and motion` pass 首部）：空瓦片跳过，按 tile quad 做解析齐次重心坐标解算与 TAA motion/surface 输出（并预留 16-bit `shadingBin` 后续直接接入已驻留法线与 PBR）；`PickPass` 新增 `naniteVisPick` 1 像素直读，零几何重画。
-- **验收门槛**：`triCull` 剔除率 `≥ 55%`；静止 TAA `TriCull = 0 ms`；不透明合计耗时全景逼近 **`≤ 0.45 ms`**（对标 UE 5.9 `~0.456 ms`）；关 TAA Pick `18/18` 全匹配。
+- 每 `32 MiB` pool bank 末尾预留 `16 B` 零保护尾消除跨字边界分支（`NanitePagePool.ts` `BANK_GUARD_TAIL_BYTES = 16`）。
+- **结构核查与收敛**：初版落地软件 `naniteTriCull` 实测后查明九段中国尊 `MZTT` 资产中 **3,176 / 3,176 个不透明实例全标记 `doubleSided`**（无法背面剔除），且 TAA `0.55 px` 静止保护窗使亚像素剔除几乎无效（仅剔除 `2.33%–4.27%`，却额外耗费 `0.3006 ms` 并增加 `~69.3 MB` `visClusters`/`survivingTris` 缓冲）。遂安全回收无用软件 `triCull` 着色器，改为复用 `binnedRefs` + 硬件 `SURFACE_MODES`（`ccw`/`cw`/`none`）预录制 `RenderBundle` 直写 `r32uint` VisBuffer（`14.1 MiB`）+ Reverse-Z 深度，`visId = valid(1) | batchGroup(3) | refIdx(21) | triIdx(7)`。
+- `naniteVisClassify.wgsl`（`@workgroup_size(8, 8)`）通过 `O(1)` 右移 `(visId >> 28u) & 7u` 统计非空瓦片；`naniteVisResolve.wgsl` 按每批 `3` bank 分批（片段阶段严格 `3 + 4 = 7` storage buffer），嵌入 `Forward opaque surface and motion` 首部做解析重心坐标着色与 TAA motion/surface 输出（并预留双阶段扩展接入法线/PBR）；`naniteVisPick.wgsl` 实现 1 像素直读 `visBuffer + binnedRefs + clusterDirectory` 解码 `tri.x`。
+- **实测结果（RTX 4080，`2561×1440`）**：`0` 报错/`0` 泄漏；关 TAA Pick `18/18`；TAA 3 次重访 `0` 差异；`orbit_raf` 不透明 **`0.5897 ms`**（`240.01 FPS`、`GPU 61%`）；`near_raf` 不透明 **`0.8885 ms`**（其中光栅+分类+解析 `0.3962 ms`，快于 Stage 1 前向光栅 `0.4548 ms`），峰值缓冲记账 `297.67 MB`。
 
 ### 3.3 `Opaque-3` · 流式合并上传节流与优先级页级 LRU（规划）
 

@@ -1,0 +1,1003 @@
+import { encodePositionHighLow } from '../../../gpu/coordinates/encodePositionHighLow.js';
+import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
+import type { ManagedBufferBacking } from '../../../gpu/buffers/GpuBufferManager.js';
+import type { BindGroupLayoutRecord } from '../../../gpu/shaders/BindGroupLayoutCache.js';
+import type { PipelineHandle } from '../../../gpu/shaders/PipelineHandle.js';
+import type { ShaderModuleHandle } from '../../../gpu/shaders/ShaderModuleHandle.js';
+import { createShaderSource } from '../../../gpu/shaders/ShaderSource.js';
+import highLowCode from '../../../gpu/shaderLibrary/translateHighLowRelativeToEye.wgsl';
+import type { FrameView } from '../../../pipeline/contracts/FrameView.js';
+import type { SceneDepthSnapshot } from '../../../pipeline/contracts/SceneDepth.js';
+import type { PickDraws, ResolvePick } from '../../picking/PickPass.js';
+import type { ModelViewUniforms } from '../../model/ModelViewUniforms.js';
+import type { TemporalGeometry } from '../../temporalReconstruction/TemporalGeometry.js';
+import {
+  NANITE_BANDS_PER_MODE,
+  NANITE_BINS_PER_BANK,
+  NANITE_INDIRECT_RECORD_BYTES,
+  NANITE_MODES_PER_BANK,
+} from './NaniteLimits.js';
+import type { NaniteCullPipeline } from './NaniteCullPipeline.js';
+import type { NanitePagePool } from './NanitePagePool.js';
+import type { NaniteSceneTable } from './NaniteSceneTable.js';
+import visDecodeCode from './shaders/naniteVisDecode.wgsl';
+import visRasterCode from './shaders/naniteVisRaster.wgsl';
+import visClassifyCode from './shaders/naniteVisClassify.wgsl';
+import visResolveCode from './shaders/naniteVisResolve.wgsl';
+import visPickCode from './shaders/naniteVisPick.wgsl';
+
+const MAX_BANKS_PER_BATCH = 3;
+const MAX_BATCH_GROUPS = 8;
+const STAGE_VERTEX = 1;
+const STAGE_FRAGMENT = 2;
+const STAGE_COMPUTE = 4;
+
+const SURFACE_MODES = [
+  { topology: 'triangle-list', frontFace: 'ccw', cullMode: 'back' },
+  { topology: 'triangle-list', frontFace: 'cw', cullMode: 'back' },
+  { topology: 'triangle-list', cullMode: 'none' },
+] as const;
+
+const CLASSIFY_SLICE_BYTES = 16;
+const TILE_INDIRECT_BYTES = MAX_BATCH_GROUPS * 16;
+const VIS_RESOLVE_UNIFORM_STRIDE = 256;
+const VIS_RESOLVE_SLICE_BYTES = 240;
+
+interface BoundSceneKey {
+  readonly binnedRefs: GPUBuffer;
+  readonly binWords: GPUBuffer;
+  readonly indirectArgs: GPUBuffer;
+  readonly instances: GPUBuffer;
+  readonly transforms: GPUBuffer;
+  readonly view: ModelViewUniforms;
+  readonly viewGroup: GPUBindGroup;
+  readonly totalBins: number;
+  readonly bankRevision: number;
+  readonly dirRevision: number;
+}
+
+/**
+ * Direct hardware r32uint Visibility Buffer pass for unified Nanite opaque geometry (Opaque-2).
+ * Draws opaque clusters directly from binnedRefs via pre-recorded RenderBundles into an r32uint VisBuffer,
+ * classifies non-empty 8x8 tiles by bitshifted batch group, resolves inside Forward, and supports 1-pixel Pick.
+ */
+export class NaniteVisibilityPass {
+  readonly emptyLayout: BindGroupLayoutRecord;
+  readonly viewLayout: BindGroupLayoutRecord;
+  readonly rasterBankLayout: BindGroupLayoutRecord;
+  readonly resolveBankLayout: BindGroupLayoutRecord;
+  readonly classifyLayout: BindGroupLayoutRecord;
+  readonly visResolveLayout: BindGroupLayoutRecord;
+  readonly visPickDataLayout: BindGroupLayoutRecord;
+
+  private readonly _modules: readonly ShaderModuleHandle[];
+  private readonly _resetTileIndirectPipeline: PipelineHandle<GPUComputePipeline>;
+  private readonly _classifyTilesPipeline: PipelineHandle<GPUComputePipeline>;
+  private readonly _visRasterPipelines: readonly PipelineHandle<GPURenderPipeline>[];
+  private readonly _visResolvePipelines: readonly PipelineHandle<GPURenderPipeline>[];
+
+  private _pickGpuPipeline: GPURenderPipeline | undefined;
+
+  private readonly _classifyUniformBacking: ManagedBufferBacking;
+  private readonly _visResolveUniformBacking: ManagedBufferBacking;
+  private readonly _tileIndirectBacking: ManagedBufferBacking;
+  private _nonEmptyTilesBacking: ManagedBufferBacking | undefined;
+
+  private readonly _emptyGroup: GPUBindGroup;
+  private _rasterBankGroups: GPUBindGroup[] = [];
+  private _resolveBankGroups: GPUBindGroup[] = [];
+  private _classifyGroup: GPUBindGroup | undefined;
+  private _visResolveGroup: GPUBindGroup | undefined;
+  private _visPickGroup: GPUBindGroup | undefined;
+
+  private _visMainBundle: GPURenderBundle | undefined;
+  private _visPostBundle: GPURenderBundle | undefined;
+  private _boundKey: BoundSceneKey | undefined;
+
+  private _visTexture: GPUTexture | undefined;
+  private _visBufferView: GPUTextureView | undefined;
+  private _visWidth = 0;
+  private _visHeight = 0;
+  private _maxTilesPerBatch = 1;
+  private _allocatedBatchCount: number;
+  private _activeBatchCount: number;
+
+  private _cachedCull: NaniteCullPipeline | undefined;
+  private _cachedScene: NaniteSceneTable | undefined;
+  private _cachedDirRev = -1;
+  private _cachedSceneRev = -1;
+  private _cachedCullRev = -1;
+  private _cachedBankRev = -1;
+
+  private readonly _classifyWords = new Uint32Array(CLASSIFY_SLICE_BYTES / 4);
+  private readonly _visResolveBytes = new ArrayBuffer(VIS_RESOLVE_SLICE_BYTES);
+  private readonly _visResolveFloats = new Float32Array(this._visResolveBytes);
+  private readonly _visResolveWords = new Uint32Array(this._visResolveBytes);
+  private readonly _camHigh = [0, 0, 0, 0];
+  private readonly _camLow = [0, 0, 0, 0];
+  private _visRasterHasGeometry = false;
+  private _destroyed = false;
+
+  private constructor(
+    private readonly _backend: WebGPUBackend,
+    private readonly _pool: NanitePagePool,
+    initialBatchCount: number,
+    emptyLayout: BindGroupLayoutRecord,
+    viewLayout: BindGroupLayoutRecord,
+    rasterBankLayout: BindGroupLayoutRecord,
+    resolveBankLayout: BindGroupLayoutRecord,
+    classifyLayout: BindGroupLayoutRecord,
+    visResolveLayout: BindGroupLayoutRecord,
+    visPickDataLayout: BindGroupLayoutRecord,
+    modules: readonly ShaderModuleHandle[],
+    resetTileIndirectPipeline: PipelineHandle<GPUComputePipeline>,
+    classifyTilesPipeline: PipelineHandle<GPUComputePipeline>,
+    visRasterPipelines: readonly PipelineHandle<GPURenderPipeline>[],
+    visResolvePipelines: readonly PipelineHandle<GPURenderPipeline>[],
+    classifyUniformBacking: ManagedBufferBacking,
+    visResolveUniformBacking: ManagedBufferBacking,
+    tileIndirectBacking: ManagedBufferBacking
+  ) {
+    this._allocatedBatchCount = initialBatchCount;
+    this._activeBatchCount = initialBatchCount;
+    this.emptyLayout = emptyLayout;
+    this.viewLayout = viewLayout;
+    this.rasterBankLayout = rasterBankLayout;
+    this.resolveBankLayout = resolveBankLayout;
+    this.classifyLayout = classifyLayout;
+    this.visResolveLayout = visResolveLayout;
+    this.visPickDataLayout = visPickDataLayout;
+    this._modules = modules;
+    this._resetTileIndirectPipeline = resetTileIndirectPipeline;
+    this._classifyTilesPipeline = classifyTilesPipeline;
+    this._visRasterPipelines = visRasterPipelines;
+    this._visResolvePipelines = visResolvePipelines;
+    this._classifyUniformBacking = classifyUniformBacking;
+    this._visResolveUniformBacking = visResolveUniformBacking;
+    this._tileIndirectBacking = tileIndirectBacking;
+    this._emptyGroup = _backend.device.createBindGroup({
+      label: 'nanite vis empty',
+      layout: emptyLayout.layout,
+      entries: [],
+    });
+  }
+
+  static async create(backend: WebGPUBackend, pool: NanitePagePool): Promise<NaniteVisibilityPass> {
+    const manager = backend.buffers;
+    if (manager === undefined) {
+      throw new Error('NaniteVisibilityPass requires an initialized Backend buffer manager.');
+    }
+    const initialBatches = Math.min(
+      MAX_BATCH_GROUPS,
+      Math.max(1, Math.ceil(pool.banks.length / MAX_BANKS_PER_BATCH))
+    );
+    const modules: ShaderModuleHandle[] = [];
+    const computePipelines: PipelineHandle<GPUComputePipeline>[] = [];
+    const renderPipelines: PipelineHandle<GPURenderPipeline>[] = [];
+    const backings: ManagedBufferBacking[] = [];
+
+    const alloc = (label: string, size: number, usage: GPUBufferUsageFlags): ManagedBufferBacking => {
+      const res = manager.tryCreateBacking({ label, size, usage });
+      if ('reason' in res) {
+        throw new RangeError(`NaniteVisibilityPass backing rejected (${label}): ${res.reason}`, {
+          cause: res,
+        });
+      }
+      backings.push(res);
+      return res;
+    };
+
+    try {
+      const storageEntry = (binding: number, vis: number): GPUBindGroupLayoutEntry => ({
+        binding,
+        visibility: vis,
+        buffer: { type: 'read-only-storage' },
+      });
+
+      const emptyLayout = await backend.bindGroupLayouts.getOrCreate({ entries: [] });
+      const viewLayout = await backend.bindGroupLayouts.getOrCreate({
+        entries: [{ binding: 0, visibility: STAGE_VERTEX, buffer: { type: 'uniform', minBindingSize: 96 } }],
+      });
+      const rasterBankLayout = await backend.bindGroupLayouts.getOrCreate({
+        entries: [0, 1, 2, 3, 4, 5].map((binding) => storageEntry(binding, STAGE_VERTEX)),
+      });
+      const resolveBankLayout = await backend.bindGroupLayouts.getOrCreate({
+        entries: [0, 1, 2].map((binding) => storageEntry(binding, STAGE_FRAGMENT)),
+      });
+      const classifyLayout = await backend.bindGroupLayouts.getOrCreate({
+        entries: [
+          {
+            binding: 0,
+            visibility: STAGE_COMPUTE,
+            buffer: { type: 'uniform', minBindingSize: CLASSIFY_SLICE_BYTES },
+          },
+          { binding: 1, visibility: STAGE_COMPUTE, texture: { sampleType: 'uint' } },
+          { binding: 2, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
+          { binding: 3, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
+        ],
+      });
+      const visResolveLayout = await backend.bindGroupLayouts.getOrCreate({
+        entries: [
+          {
+            binding: 0,
+            visibility: STAGE_VERTEX | STAGE_FRAGMENT,
+            buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: VIS_RESOLVE_SLICE_BYTES },
+          },
+          { binding: 1, visibility: STAGE_FRAGMENT, texture: { sampleType: 'uint' } },
+          storageEntry(2, STAGE_VERTEX),
+          storageEntry(3, STAGE_FRAGMENT),
+          storageEntry(4, STAGE_FRAGMENT),
+          storageEntry(5, STAGE_FRAGMENT),
+          storageEntry(6, STAGE_FRAGMENT),
+        ],
+      });
+      const visPickDataLayout = await backend.bindGroupLayouts.getOrCreate({
+        entries: [
+          { binding: 0, visibility: STAGE_FRAGMENT, texture: { sampleType: 'uint' } },
+          storageEntry(1, STAGE_FRAGMENT),
+          storageEntry(2, STAGE_FRAGMENT),
+        ],
+      });
+
+      const classifyMod = await backend.shaderCompiler.acquireModule({
+        source: await createShaderSource({
+          id: 'naniteUnified.visClassify',
+          stage: 'compute',
+          entryPoints: ['resetTileIndirect', 'classifyVisTiles'],
+          code: visClassifyCode,
+        }),
+      });
+      modules.push(classifyMod);
+
+      const visRasterVertMod = await backend.shaderCompiler.acquireModule({
+        source: await createShaderSource({
+          id: 'naniteUnified.visRaster.vertex',
+          stage: 'vertex',
+          entryPoints: ['drawVisCluster'],
+          code: highLowCode + visRasterCode,
+        }),
+      });
+      modules.push(visRasterVertMod);
+
+      const visRasterFragMod = await backend.shaderCompiler.acquireModule({
+        source: await createShaderSource({
+          id: 'naniteUnified.visRaster.fragment',
+          stage: 'fragment',
+          entryPoints: ['writeVisId'],
+          code: highLowCode + visRasterCode,
+        }),
+      });
+      modules.push(visRasterFragMod);
+
+      const visResolveVertMod = await backend.shaderCompiler.acquireModule({
+        source: await createShaderSource({
+          id: 'naniteUnified.visResolve.vertex',
+          stage: 'vertex',
+          entryPoints: ['drawVisTile'],
+          code: highLowCode + visDecodeCode + visResolveCode,
+        }),
+      });
+      modules.push(visResolveVertMod);
+
+      const visResolveFragMod = await backend.shaderCompiler.acquireModule({
+        source: await createShaderSource({
+          id: 'naniteUnified.visResolve.fragment',
+          stage: 'fragment',
+          entryPoints: ['resolveVisColor', 'resolveVisTemporal'],
+          code: highLowCode + visDecodeCode + visResolveCode,
+        }),
+      });
+      modules.push(visResolveFragMod);
+
+      const classifyPl = await backend.pipelineLayouts.getOrCreate([
+        classifyLayout,
+        emptyLayout,
+        emptyLayout,
+        emptyLayout,
+      ]);
+      const visRasterPl = await backend.pipelineLayouts.getOrCreate([
+        rasterBankLayout,
+        viewLayout,
+        emptyLayout,
+        emptyLayout,
+      ]);
+      const visResolvePl = await backend.pipelineLayouts.getOrCreate([
+        visResolveLayout,
+        resolveBankLayout,
+        emptyLayout,
+        emptyLayout,
+      ]);
+
+      const resetTileIndirectPipeline = await backend.pipelineCompiler.acquireCompute({
+        layout: classifyPl,
+        compute: { module: classifyMod, entryPoint: 'resetTileIndirect' },
+      });
+      computePipelines.push(resetTileIndirectPipeline);
+
+      const classifyTilesPipeline = await backend.pipelineCompiler.acquireCompute({
+        layout: classifyPl,
+        compute: { module: classifyMod, entryPoint: 'classifyVisTiles' },
+      });
+      computePipelines.push(classifyTilesPipeline);
+
+      const visRasterPipelines: PipelineHandle<GPURenderPipeline>[] = [];
+      for (const primitive of SURFACE_MODES) {
+        const p = await backend.pipelineCompiler.acquireRender({
+          layout: visRasterPl,
+          vertex: { module: visRasterVertMod, entryPoint: 'drawVisCluster' },
+          fragment: {
+            module: visRasterFragMod,
+            entryPoint: 'writeVisId',
+            targets: [{ format: 'r32uint' }],
+          },
+          primitive,
+          depthStencil: {
+            format: 'depth32float',
+            depthWriteEnabled: true,
+            depthCompare: 'greater-equal',
+          },
+        });
+        renderPipelines.push(p);
+        visRasterPipelines.push(p);
+      }
+
+      const resolveFormats: readonly GPUTextureFormat[][] = [
+        [backend.format],
+        ['rgba16float'],
+        ['rgba16float', 'rg16float', 'rg32float'],
+      ];
+      const visResolvePipelines: PipelineHandle<GPURenderPipeline>[] = [];
+      for (const formats of resolveFormats) {
+        const temporal = formats.length === 3;
+        const p = await backend.pipelineCompiler.acquireRender({
+          layout: visResolvePl,
+          vertex: { module: visResolveVertMod, entryPoint: 'drawVisTile' },
+          fragment: {
+            module: visResolveFragMod,
+            entryPoint: temporal ? 'resolveVisTemporal' : 'resolveVisColor',
+            targets: formats.map((format) => ({ format })),
+          },
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
+          depthStencil: {
+            format: 'depth32float',
+            depthWriteEnabled: false,
+            depthCompare: 'always',
+          },
+        });
+        renderPipelines.push(p);
+        visResolvePipelines.push(p);
+      }
+
+      const classifyUniformBacking = alloc(
+        'nanite vis classify uniform',
+        256,
+        GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      );
+      const visResolveUniformBacking = alloc(
+        'nanite vis resolve uniform',
+        VIS_RESOLVE_UNIFORM_STRIDE * MAX_BATCH_GROUPS,
+        GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      );
+      const tileIndirectBacking = alloc(
+        'nanite vis tile indirect',
+        TILE_INDIRECT_BYTES,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT
+      );
+
+      return new NaniteVisibilityPass(
+        backend,
+        pool,
+        initialBatches,
+        emptyLayout,
+        viewLayout,
+        rasterBankLayout,
+        resolveBankLayout,
+        classifyLayout,
+        visResolveLayout,
+        visPickDataLayout,
+        modules,
+        resetTileIndirectPipeline,
+        classifyTilesPipeline,
+        visRasterPipelines,
+        visResolvePipelines,
+        classifyUniformBacking,
+        visResolveUniformBacking,
+        tileIndirectBacking
+      );
+    } catch (error) {
+      for (const p of computePipelines) {
+        backend.pipelineCompiler.release(p);
+      }
+      for (const p of renderPipelines) {
+        backend.pipelineCompiler.release(p);
+      }
+      for (const m of modules) {
+        backend.shaderCompiler.release(m);
+      }
+      for (const b of backings) {
+        manager.releaseBacking(b);
+      }
+      throw error;
+    }
+  }
+
+  get visBufferView(): GPUTextureView | undefined {
+    return this._visBufferView;
+  }
+
+  get activeBatchCount(): number {
+    return this._activeBatchCount;
+  }
+
+  /**
+   * Ensure the r32uint VisBuffer and per-batch non-empty tile list match the depth attachment dimensions.
+   */
+  ensureForDepth(depth: SceneDepthSnapshot): boolean {
+    this._requireAlive();
+    const width = Math.max(1, depth.width);
+    const height = Math.max(1, depth.height);
+    const neededBatches = Math.min(
+      MAX_BATCH_GROUPS,
+      Math.max(1, Math.ceil(this._pool.banks.length / MAX_BANKS_PER_BATCH))
+    );
+    this._activeBatchCount = neededBatches;
+    if (
+      this._visTexture !== undefined &&
+      this._visWidth === width &&
+      this._visHeight === height &&
+      this._nonEmptyTilesBacking !== undefined &&
+      neededBatches <= this._allocatedBatchCount
+    ) {
+      return false;
+    }
+
+    const allocatedBatches = Math.max(this._allocatedBatchCount, neededBatches);
+    const tilesX = Math.ceil(width / 8);
+    const tilesY = Math.ceil(height / 8);
+    const maxTilesPerBatch = Math.max(1, tilesX * tilesY);
+
+    if (this._visTexture === undefined || this._visWidth !== width || this._visHeight !== height) {
+      this._visTexture?.destroy();
+      this._visTexture = this._backend.device.createTexture({
+        label: 'nanite r32uint vis buffer',
+        size: { width, height },
+        format: 'r32uint',
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      });
+      this._visBufferView = this._visTexture.createView();
+      this._visWidth = width;
+      this._visHeight = height;
+    }
+
+    this._ensureTileListBacking(allocatedBatches, maxTilesPerBatch);
+    this._visResolveGroup = undefined;
+    this._classifyGroup = undefined;
+    this._visPickGroup = undefined;
+    return true;
+  }
+
+  /**
+   * Rasterize main-pass (or main+post when reusingVisibility) into r32uint VisBuffer + Reverse-Z depth
+   * via pre-recorded RenderBundles backed directly by binnedRefs.
+   */
+  encodeVisMain(
+    encoder: GPUCommandEncoder,
+    depth: SceneDepthSnapshot,
+    cull: NaniteCullPipeline,
+    scene: NaniteSceneTable,
+    view: ModelViewUniforms,
+    rasterView: FrameView,
+    temporal: TemporalGeometry | undefined,
+    reusingVisibility: boolean,
+    colorScale: number,
+    cutRebuilt: boolean,
+    historyValid: boolean
+  ): void {
+    this._requireAlive();
+    this.ensureForDepth(depth);
+    const hasGeo = scene.activeInstanceCount > 0 && this._pool.banks.length > 0;
+    this._visRasterHasGeometry = hasGeo;
+    if (hasGeo) {
+      this._ensureBundles(cull, scene, view);
+      this._refreshResolveBindGroups(cull, scene);
+      this._writeResolveUniform(scene, rasterView, temporal, colorScale, cutRebuilt, historyValid);
+    }
+
+    const pass = encoder.beginRenderPass({
+      label: 'nanite.visMain',
+      colorAttachments: [
+        {
+          view: this._visBufferView!,
+          clearValue: [0, 0, 0, 0],
+          loadOp: 'clear',
+          storeOp: 'store',
+        },
+      ],
+      depthStencilAttachment: {
+        view: depth.view,
+        depthClearValue: 0,
+        depthLoadOp: 'clear',
+        depthStoreOp: 'store',
+      },
+    });
+    if (hasGeo && this._visMainBundle !== undefined) {
+      if (reusingVisibility && this._visPostBundle !== undefined) {
+        pass.executeBundles([this._visMainBundle, this._visPostBundle]);
+      } else {
+        pass.executeBundles([this._visMainBundle]);
+      }
+    }
+    pass.end();
+  }
+
+  /**
+   * Rasterize HZB-rescued post-pass clusters into the existing r32uint VisBuffer + Reverse-Z depth.
+   */
+  encodeVisPost(encoder: GPUCommandEncoder, depth: SceneDepthSnapshot): void {
+    this._requireAlive();
+    if (
+      !this._visRasterHasGeometry ||
+      this._visBufferView === undefined ||
+      this._visPostBundle === undefined
+    ) {
+      return;
+    }
+    const pass = encoder.beginRenderPass({
+      label: 'nanite.visPost',
+      colorAttachments: [
+        {
+          view: this._visBufferView,
+          loadOp: 'load',
+          storeOp: 'store',
+        },
+      ],
+      depthStencilAttachment: {
+        view: depth.view,
+        depthLoadOp: 'load',
+        depthStoreOp: 'store',
+      },
+    });
+    pass.executeBundles([this._visPostBundle]);
+    pass.end();
+  }
+
+  /**
+   * Classify non-empty 8x8 VisBuffer tiles per 3-bank batch group using O(1) bitshift batch lookup.
+   */
+  encodeVisClassify(encoder: GPUCommandEncoder, depth: SceneDepthSnapshot): void {
+    this._requireAlive();
+    if (!this._visRasterHasGeometry || this._classifyGroup === undefined) {
+      return;
+    }
+    const width = Math.max(1, depth.width);
+    const height = Math.max(1, depth.height);
+    const cw = this._classifyWords;
+    cw[0] = width;
+    cw[1] = height;
+    cw[2] = this._maxTilesPerBatch;
+    cw[3] = this._activeBatchCount;
+    this._backend.device.queue.writeBuffer(this._classifyUniformBacking.resource.resource!, 0, cw);
+
+    const pass = encoder.beginComputePass({ label: 'nanite.visClassify' });
+    pass.setPipeline(this._resetTileIndirectPipeline.pipeline!);
+    pass.setBindGroup(0, this._classifyGroup);
+    pass.dispatchWorkgroups(1);
+
+    pass.setPipeline(this._classifyTilesPipeline.pipeline!);
+    pass.setBindGroup(0, this._classifyGroup);
+    pass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
+    pass.end();
+  }
+
+  /**
+   * Deferred 8x8 tile resolve inside the active Forward opaque render pass.
+   */
+  encodeResolve(pass: GPURenderPassEncoder, colorFormat: GPUTextureFormat, temporal: boolean): void {
+    this._requireAlive();
+    if (!this._visRasterHasGeometry || this._visResolveGroup === undefined) {
+      return;
+    }
+    const variant = temporal ? 2 : colorFormat === 'rgba16float' ? 1 : 0;
+    const tileBuf = this._tileIndirectBacking.resource.resource!;
+    pass.setPipeline(this._visResolvePipelines[variant]!.pipeline!);
+    for (let bg = 0; bg < this._activeBatchCount; bg++) {
+      pass.setBindGroup(0, this._visResolveGroup, [bg * VIS_RESOLVE_UNIFORM_STRIDE]);
+      pass.setBindGroup(1, this._resolveBankGroups[bg]!);
+      pass.drawIndirect(tileBuf, bg * 16);
+    }
+  }
+
+  /**
+   * Resolve clicked opaque pixels directly from the r32uint VisBuffer + binnedRefs in 1 draw call.
+   */
+  encodePick(pick: PickDraws, resolve: ResolvePick): boolean {
+    this._requireAlive();
+    if (
+      !this._visRasterHasGeometry ||
+      this._visBufferView === undefined ||
+      this._visPickGroup === undefined
+    ) {
+      return false;
+    }
+    if (this._pickGpuPipeline === undefined) {
+      this._createPickPipeline(pick.owner.tokenLayout);
+    }
+    pick.clusterToken(resolve);
+    const pass = pick.pass;
+    pass.setPipeline(this._pickGpuPipeline!);
+    pass.setBindGroup(0, this._visPickGroup);
+    pass.setBindGroup(2, this._emptyGroup);
+    for (let bg = 0; bg < this._activeBatchCount; bg++) {
+      pass.setBindGroup(1, this._resolveBankGroups[bg]!);
+      pass.draw(3, 1, 0, bg);
+    }
+    return true;
+  }
+
+  destroy(): void {
+    if (this._destroyed) {
+      return;
+    }
+    this._destroyed = true;
+    this._visTexture?.destroy();
+    this._visTexture = undefined;
+    this._visBufferView = undefined;
+    this._rasterBankGroups.length = 0;
+    this._resolveBankGroups.length = 0;
+    this._visMainBundle = undefined;
+    this._visPostBundle = undefined;
+    this._boundKey = undefined;
+    this._classifyGroup = undefined;
+    this._visResolveGroup = undefined;
+    this._visPickGroup = undefined;
+    this._pickGpuPipeline = undefined;
+
+    const manager = this._backend.buffers!;
+    manager.releaseBacking(this._classifyUniformBacking);
+    manager.releaseBacking(this._visResolveUniformBacking);
+    manager.releaseBacking(this._tileIndirectBacking);
+    if (this._nonEmptyTilesBacking !== undefined) {
+      manager.releaseBacking(this._nonEmptyTilesBacking);
+      this._nonEmptyTilesBacking = undefined;
+    }
+    this._backend.pipelineCompiler.release(this._resetTileIndirectPipeline);
+    this._backend.pipelineCompiler.release(this._classifyTilesPipeline);
+    for (const p of this._visRasterPipelines) {
+      this._backend.pipelineCompiler.release(p);
+    }
+    for (const p of this._visResolvePipelines) {
+      this._backend.pipelineCompiler.release(p);
+    }
+    for (const m of this._modules) {
+      this._backend.shaderCompiler.release(m);
+    }
+  }
+
+  private _ensureTileListBacking(batchCount: number, maxTilesPerBatch: number): void {
+    const neededBytes = batchCount * maxTilesPerBatch * 4;
+    if (
+      this._nonEmptyTilesBacking !== undefined &&
+      this._nonEmptyTilesBacking.resource.resource!.size >= neededBytes &&
+      this._allocatedBatchCount >= batchCount &&
+      this._maxTilesPerBatch === maxTilesPerBatch
+    ) {
+      return;
+    }
+    const next = this._backend.buffers!.tryCreateBacking({
+      label: 'nanite vis non empty tiles',
+      size: neededBytes,
+      usage: GPUBufferUsage.STORAGE,
+    });
+    if ('reason' in next) {
+      throw new RangeError(`Vis non-empty tiles backing rejected: ${next.reason}`, { cause: next });
+    }
+    if (this._nonEmptyTilesBacking !== undefined) {
+      this._backend.buffers!.releaseBacking(this._nonEmptyTilesBacking);
+    }
+    this._nonEmptyTilesBacking = next;
+    this._allocatedBatchCount = Math.max(this._allocatedBatchCount, batchCount);
+    this._maxTilesPerBatch = maxTilesPerBatch;
+  }
+
+  private _ensureBundles(cull: NaniteCullPipeline, scene: NaniteSceneTable, view: ModelViewUniforms): void {
+    const prev = this._boundKey;
+    const viewGroup = view.command.record.bindGroup;
+    const bankRev = this._pool.bankRevision;
+    const dirRev = this._pool.directoryRevision;
+    const totalBins = Math.min(cull.maxBins, this._pool.banks.length * NANITE_BINS_PER_BANK);
+    if (
+      prev !== undefined &&
+      viewGroup !== undefined &&
+      prev.binnedRefs === cull.binnedRefsBuffer &&
+      prev.binWords === cull.binWordsBuffer &&
+      prev.indirectArgs === cull.indirectArgsBuffer &&
+      prev.instances === scene.instancesBuffer &&
+      prev.transforms === scene.transformsBuffer &&
+      prev.view === view &&
+      prev.viewGroup === viewGroup &&
+      prev.totalBins === totalBins &&
+      prev.bankRevision === bankRev &&
+      prev.dirRevision === dirRev
+    ) {
+      return;
+    }
+
+    const device = this._backend.device;
+    const banks = this._pool.banks;
+    const directoryBuffer = this._pool.clusterDirectoryBuffer;
+    const groups: GPUBindGroup[] = [];
+    for (let b = 0; b < banks.length; b++) {
+      groups.push(
+        device.createBindGroup({
+          label: `nanite vis raster bank ${b}`,
+          layout: this.rasterBankLayout.layout,
+          entries: [
+            { binding: 0, resource: { buffer: banks[b]!.buffer } },
+            { binding: 1, resource: { buffer: directoryBuffer } },
+            { binding: 2, resource: { buffer: cull.binnedRefsBuffer } },
+            { binding: 3, resource: { buffer: cull.binWordsBuffer } },
+            { binding: 4, resource: { buffer: scene.instancesBuffer } },
+            { binding: 5, resource: { buffer: scene.transformsBuffer } },
+          ],
+        })
+      );
+    }
+
+    const recordPhase = (isPost: boolean): GPURenderBundle => {
+      const phaseOffsetBytes = isPost ? totalBins * NANITE_INDIRECT_RECORD_BYTES : 0;
+      const enc = device.createRenderBundleEncoder({
+        label: isPost ? 'nanite vis post bundle' : 'nanite vis main bundle',
+        colorFormats: ['r32uint'],
+        depthStencilFormat: 'depth32float',
+      });
+      enc.setBindGroup(1, viewGroup!);
+      for (let b = 0; b < groups.length; b++) {
+        enc.setBindGroup(0, groups[b]!);
+        for (let mode = 0; mode < NANITE_MODES_PER_BANK; mode++) {
+          enc.setPipeline(this._visRasterPipelines[mode]!.pipeline!);
+          const firstBin = b * NANITE_BINS_PER_BANK + mode * NANITE_BANDS_PER_MODE;
+          for (let band = 0; band < NANITE_BANDS_PER_MODE; band++) {
+            const bin = firstBin + band;
+            enc.drawIndirect(cull.indirectArgsBuffer, phaseOffsetBytes + bin * NANITE_INDIRECT_RECORD_BYTES);
+          }
+        }
+      }
+      return enc.finish();
+    };
+
+    this._rasterBankGroups = groups;
+    this._visMainBundle = recordPhase(false);
+    this._visPostBundle = recordPhase(true);
+    this._boundKey = {
+      binnedRefs: cull.binnedRefsBuffer,
+      binWords: cull.binWordsBuffer,
+      indirectArgs: cull.indirectArgsBuffer,
+      instances: scene.instancesBuffer,
+      transforms: scene.transformsBuffer,
+      view,
+      viewGroup: viewGroup!,
+      totalBins,
+      bankRevision: bankRev,
+      dirRevision: dirRev,
+    };
+  }
+
+  private _refreshResolveBindGroups(cull: NaniteCullPipeline, scene: NaniteSceneTable): void {
+    const device = this._backend.device;
+    const banks = this._pool.banks;
+    if (
+      this._cachedBankRev !== this._pool.bankRevision ||
+      this._resolveBankGroups.length < this._activeBatchCount
+    ) {
+      const groups: GPUBindGroup[] = [];
+      for (let bg = 0; bg < this._activeBatchCount; bg++) {
+        const base = bg * MAX_BANKS_PER_BATCH;
+        const b0 = banks[base]!.buffer;
+        const b1 = (banks[base + 1] ?? banks[base])!.buffer;
+        const b2 = (banks[base + 2] ?? banks[base])!.buffer;
+        groups.push(
+          device.createBindGroup({
+            label: `nanite vis resolve bank batch ${bg}`,
+            layout: this.resolveBankLayout.layout,
+            entries: [
+              { binding: 0, resource: { buffer: b0 } },
+              { binding: 1, resource: { buffer: b1 } },
+              { binding: 2, resource: { buffer: b2 } },
+            ],
+          })
+        );
+      }
+      this._resolveBankGroups = groups;
+      this._cachedBankRev = this._pool.bankRevision;
+    }
+
+    const baseChanged =
+      this._cachedCull !== cull ||
+      this._cachedScene !== scene ||
+      this._cachedDirRev !== this._pool.directoryRevision ||
+      this._cachedSceneRev !== scene.bindingRevision ||
+      this._cachedCullRev !== cull.bindingRevision;
+
+    if (baseChanged) {
+      this._visResolveGroup = undefined;
+      this._visPickGroup = undefined;
+      this._cachedCull = cull;
+      this._cachedScene = scene;
+      this._cachedDirRev = this._pool.directoryRevision;
+      this._cachedSceneRev = scene.bindingRevision;
+      this._cachedCullRev = cull.bindingRevision;
+    }
+
+    if (
+      this._visBufferView !== undefined &&
+      this._nonEmptyTilesBacking !== undefined &&
+      this._classifyGroup === undefined
+    ) {
+      this._classifyGroup = device.createBindGroup({
+        label: 'nanite vis classify',
+        layout: this.classifyLayout.layout,
+        entries: [
+          {
+            binding: 0,
+            resource: {
+              buffer: this._classifyUniformBacking.resource.resource!,
+              offset: 0,
+              size: CLASSIFY_SLICE_BYTES,
+            },
+          },
+          { binding: 1, resource: this._visBufferView },
+          { binding: 2, resource: { buffer: this._tileIndirectBacking.resource.resource! } },
+          { binding: 3, resource: { buffer: this._nonEmptyTilesBacking.resource.resource! } },
+        ],
+      });
+    }
+
+    if (
+      this._visBufferView !== undefined &&
+      this._nonEmptyTilesBacking !== undefined &&
+      this._visResolveGroup === undefined
+    ) {
+      this._visResolveGroup = device.createBindGroup({
+        label: 'nanite vis resolve',
+        layout: this.visResolveLayout.layout,
+        entries: [
+          {
+            binding: 0,
+            resource: {
+              buffer: this._visResolveUniformBacking.resource.resource!,
+              offset: 0,
+              size: VIS_RESOLVE_SLICE_BYTES,
+            },
+          },
+          { binding: 1, resource: this._visBufferView },
+          { binding: 2, resource: { buffer: this._nonEmptyTilesBacking.resource.resource! } },
+          { binding: 3, resource: { buffer: cull.binnedRefsBuffer } },
+          { binding: 4, resource: { buffer: this._pool.clusterDirectoryBuffer } },
+          { binding: 5, resource: { buffer: scene.instancesBuffer } },
+          { binding: 6, resource: { buffer: scene.transformsBuffer } },
+        ],
+      });
+    }
+
+    if (this._visBufferView !== undefined && this._visPickGroup === undefined) {
+      this._visPickGroup = device.createBindGroup({
+        label: 'nanite vis pick',
+        layout: this.visPickDataLayout.layout,
+        entries: [
+          { binding: 0, resource: this._visBufferView },
+          { binding: 1, resource: { buffer: cull.binnedRefsBuffer } },
+          { binding: 2, resource: { buffer: this._pool.clusterDirectoryBuffer } },
+        ],
+      });
+    }
+  }
+
+  private _writeResolveUniform(
+    scene: NaniteSceneTable,
+    rasterView: FrameView,
+    temporal: TemporalGeometry | undefined,
+    colorScale: number,
+    cutRebuilt: boolean,
+    historyValid: boolean
+  ): void {
+    const validPrev = temporal !== undefined && historyValid && temporal.history.valid;
+    const prevView = validPrev
+      ? temporal.history.previousRelativeViewProjection
+      : rasterView.relativeViewProjection;
+    scene.updatePreviousViewTransformAndUpload(prevView);
+
+    const rf = this._visResolveFloats;
+    const rw = this._visResolveWords;
+    rf.set(rasterView.relativeViewProjection, 0);
+    encodePositionHighLow(
+      rasterView.positionWC.x,
+      rasterView.positionWC.y,
+      rasterView.positionWC.z,
+      this._camHigh,
+      this._camLow
+    );
+    rf[16] = this._camHigh[0]!;
+    rf[17] = this._camHigh[1]!;
+    rf[18] = this._camHigh[2]!;
+    rf[19] = 0;
+    rf[20] = this._camLow[0]!;
+    rf[21] = this._camLow[1]!;
+    rf[22] = this._camLow[2]!;
+    rf[23] = 0;
+
+    if (validPrev) {
+      rf.set(temporal.history.previousRelativeViewProjection, 24);
+      rf.set(temporal.history.previousCameraHigh, 40);
+      rf.set(temporal.history.previousCameraLow, 44);
+    } else {
+      rf.set(rasterView.relativeViewProjection, 24);
+      rf[40] = this._camHigh[0]!;
+      rf[41] = this._camHigh[1]!;
+      rf[42] = this._camHigh[2]!;
+      rf[43] = 0;
+      rf[44] = this._camLow[0]!;
+      rf[45] = this._camLow[1]!;
+      rf[46] = this._camLow[2]!;
+      rf[47] = 0;
+    }
+
+    const ju = temporal !== undefined ? temporal.jitter.uv[0]! : 0;
+    const jv = temporal !== undefined ? temporal.jitter.uv[1]! : 0;
+    rf[48] = ju;
+    rf[49] = jv;
+    rf[50] = colorScale;
+    rf[51] = validPrev ? (cutRebuilt ? 2 : 1) : 0;
+    rf[52] = 1 / this._visWidth;
+    rf[53] = 1 / this._visHeight;
+    rf[54] = 0;
+    rf[55] = 0;
+    rw[57] = scene.transformStride;
+    rw[58] = this._maxTilesPerBatch;
+    rw[59] = (this._visWidth & 0xffff) | ((this._visHeight & 0xffff) << 16);
+
+    const queue = this._backend.device.queue;
+    const buf = this._visResolveUniformBacking.resource.resource!;
+    for (let bg = 0; bg < this._activeBatchCount; bg++) {
+      rw[56] = bg;
+      queue.writeBuffer(buf, bg * VIS_RESOLVE_UNIFORM_STRIDE, this._visResolveBytes);
+    }
+  }
+
+  private _createPickPipeline(tokenLayout: GPUBindGroupLayout): void {
+    const device = this._backend.device;
+    const layout = device.createPipelineLayout({
+      bindGroupLayouts: [
+        this.visPickDataLayout.layout,
+        this.resolveBankLayout.layout,
+        this.emptyLayout.layout,
+        tokenLayout,
+      ],
+    });
+    const mod = device.createShaderModule({
+      label: 'nanite vis pick',
+      code: visDecodeCode + visPickCode,
+    });
+    this._pickGpuPipeline = device.createRenderPipeline({
+      label: 'nanite vis pick',
+      layout,
+      vertex: { module: mod, entryPoint: 'pickVisVertex' },
+      fragment: {
+        module: mod,
+        entryPoint: 'pickVisFragment',
+        targets: [{ format: 'rgba32uint' }],
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: false,
+        depthCompare: 'always',
+      },
+    });
+  }
+
+  private _requireAlive(): void {
+    if (this._destroyed) {
+      throw new Error('NaniteVisibilityPass is destroyed.');
+    }
+  }
+}
