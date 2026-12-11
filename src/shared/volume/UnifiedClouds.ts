@@ -216,6 +216,7 @@ export const unifiedCloudWeatherPresets: Readonly<
       windHeadingDeg: 62.0,
       windShearDeg: 30.0,
       convectiveSuppression: true,
+      globalClimateDrive: false,
     }),
   }),
   warmFrontApproach: Object.freeze({
@@ -253,6 +254,7 @@ export const unifiedCloudWeatherPresets: Readonly<
       windHeadingDeg: 95.0,
       windShearDeg: 42.0,
       convectiveSuppression: true,
+      globalClimateDrive: false,
     }),
   }),
   postColdFront: Object.freeze({
@@ -290,6 +292,7 @@ export const unifiedCloudWeatherPresets: Readonly<
       windHeadingDeg: 132.0,
       windShearDeg: 28.0,
       convectiveSuppression: true,
+      globalClimateDrive: false,
     }),
   }),
   sunsetAfterglow: Object.freeze({
@@ -327,6 +330,7 @@ export const unifiedCloudWeatherPresets: Readonly<
       windHeadingDeg: 78.0,
       windShearDeg: 34.0,
       convectiveSuppression: true,
+      globalClimateDrive: false,
     }),
   }),
   marineOvercast: Object.freeze({
@@ -364,6 +368,7 @@ export const unifiedCloudWeatherPresets: Readonly<
       windHeadingDeg: 52.0,
       windShearDeg: 24.0,
       convectiveSuppression: true,
+      globalClimateDrive: false,
     }),
   }),
 });

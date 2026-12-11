@@ -1098,6 +1098,21 @@ const sliderInputs = new Map<string, SliderBinding[]>();
 const evSlider = document.getElementById('slider-ev') as HTMLInputElement;
 const evValueEl = document.getElementById('val-ev') as HTMLSpanElement;
 
+type GlobalCloudSource = 'nasa' | 'procedural';
+let activeGlobalCloudSource: GlobalCloudSource = 'nasa';
+
+async function setGlobalCloudSource(source: GlobalCloudSource): Promise<GlobalCloudSource> {
+  const normalized: GlobalCloudSource = source === 'procedural' ? 'procedural' : 'nasa';
+  activeGlobalCloudSource = normalized;
+  syncControlsFromState();
+  const res = await rpc<{ source: GlobalCloudSource }>({ type: 'setGlobalCloudSource', source: normalized });
+  if (res?.source) {
+    activeGlobalCloudSource = res.source;
+    syncControlsFromState();
+  }
+  return activeGlobalCloudSource;
+}
+
 async function applySettings(patch: Partial<UnifiedCloudSettings>): Promise<UnifiedCloudSettings> {
   currentSettings = normalizeUnifiedCloudSettings(patch, currentSettings);
   syncControlsFromState();
@@ -1462,6 +1477,12 @@ function buildControls(): void {
   document.getElementById('btn-climate-toggle')!.addEventListener('click', () => {
     void applySettings({ globalClimateDrive: !currentSettings.globalClimateDrive });
   });
+  document.querySelectorAll<HTMLButtonElement>('[data-globalsource]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const src = btn.dataset.globalsource === 'procedural' ? 'procedural' : 'nasa';
+      void setGlobalCloudSource(src);
+    });
+  });
 
   document.getElementById('btn-reset')!.addEventListener('click', () => {
     void applySettings({ ...defaultUnifiedCloudSettings });
@@ -1504,8 +1525,11 @@ function syncControlsFromState(): void {
   const climateToggleBtn = document.getElementById('btn-climate-toggle') as HTMLButtonElement | null;
   if (climateToggleBtn) {
     climateToggleBtn.classList.toggle('active', currentSettings.globalClimateDrive);
-    climateToggleBtn.textContent = currentSettings.globalClimateDrive ? '气候带驱动: 开启' : '气候带驱动: 关闭';
+    climateToggleBtn.textContent = currentSettings.globalClimateDrive ? '全球驱动: 开启' : '全球驱动: 关闭';
   }
+  document.querySelectorAll<HTMLButtonElement>('[data-globalsource]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.globalsource === activeGlobalCloudSource);
+  });
   document.querySelectorAll<HTMLButtonElement>('[data-lowregime]').forEach((b) => {
     b.classList.toggle('active', b.dataset.lowregime === currentSettings.lowCloudRegime);
   });
@@ -1798,6 +1822,7 @@ const cloudLab = {
     return rpc({ type: 'setCamera', camera: currentCamera, cut });
   },
   setTime: (preset: string) => applyTimePreset(preset),
+  setGlobalCloudSource,
   applyWeatherPreset,
   setMotion: async (mode: 'none' | 'lateral') => {
     activeMotion = mode;

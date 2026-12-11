@@ -683,39 +683,63 @@ const HIGH_PACK_SPECS: readonly (readonly [UnifiedCloudHighPackId, string, strin
   ['cirrusVertebratus', 'ue59Cirrus', 'ue59_cirrus_2048.png'],
 ];
 
+type GlobalCloudSource = 'nasa' | 'procedural';
+
 let initSession = 0;
 let assetBaseUrl = '';
 let cachedHighManifest: Partial<Record<string, HighCloudManifestPack>> | undefined;
 const highPackInflight = new Map<UnifiedCloudHighPackId, Promise<void>>();
 let globalCloudInflight: Promise<void> | undefined;
+let globalCloudSource: GlobalCloudSource = 'nasa';
+let globalSourceToken = 0;
 
 function needsGlobalCloudMapNow(): boolean {
   return settings.enabled && settings.globalCloudEnabled && (cameraSpec.altitude >= 14000 || settings.globalClimateDrive);
 }
 
-function ensureGlobalCloudMapLoaded(session: number): Promise<void> {
-  if (session !== initSession || !renderer || renderer.hasGlobalCloudMap()) {
+async function fetchGlobalCloudStateBitmap(base: string, source: GlobalCloudSource): Promise<ImageBitmap | undefined> {
+  if (source === 'procedural') {
+    return fetchOptionalImage(base + 'global_weather_state_proc_4k.png', false);
+  }
+  const stratified = await fetchOptionalImage(base + 'global_weather_state_nasa_4k.png', false);
+  if (stratified) {
+    return stratified;
+  }
+  return fetchOptionalImage(base + 'global_clouds_4k.jpg', false);
+}
+
+function loadGlobalCloudMap(session: number, force: boolean): Promise<void> {
+  if (session !== initSession || !renderer || (!force && renderer.hasGlobalCloudMap())) {
     return Promise.resolve();
   }
-  if (globalCloudInflight) {
+  if (!force && globalCloudInflight) {
     return globalCloudInflight;
   }
-  const task = fetchOptionalImage(assetBaseUrl + 'global_clouds_4k.jpg', false)
+  const source = globalCloudSource;
+  const token = ++globalSourceToken;
+  const task = fetchGlobalCloudStateBitmap(assetBaseUrl, source)
     .then((bmp) => {
       if (!bmp) {
         return;
       }
       try {
-        if (session !== initSession || !running || !renderer || renderer.hasGlobalCloudMap()) {
+        if (
+          session !== initSession ||
+          token !== globalSourceToken ||
+          !running ||
+          !renderer ||
+          (!force && renderer.hasGlobalCloudMap())
+        ) {
           return;
         }
         renderer.registerGlobalCloudMap(bmp);
+        renderer.invalidateHistory();
       } finally {
         bmp.close();
       }
     })
     .catch((err: unknown) => {
-      if (session === initSession && running) {
+      if (session === initSession && token === globalSourceToken && running) {
         const text = err instanceof Error ? err.message : String(err);
         errors.push(text);
         self.postMessage({ type: 'gpuError', message: text });
@@ -728,6 +752,10 @@ function ensureGlobalCloudMapLoaded(session: number): Promise<void> {
     });
   globalCloudInflight = task;
   return task;
+}
+
+function ensureGlobalCloudMapLoaded(session: number): Promise<void> {
+  return loadGlobalCloudMap(session, false);
 }
 let pendingRuntimeSync: Promise<void> = Promise.resolve();
 
@@ -982,7 +1010,9 @@ async function init(msg: {
       base + 'ue59_high360_manifest.json'
     ),
     Promise.all(initialShellSpecs.map((spec) => fetchOptionalImage(base + spec[2], false).then(trackBmp))),
-    needsGlobalCloudMapNow() ? fetchOptionalImage(base + 'global_clouds_4k.jpg', false).then(trackBmp) : Promise.resolve(undefined),
+    needsGlobalCloudMapNow()
+      ? fetchGlobalCloudStateBitmap(base, globalCloudSource).then(trackBmp)
+      : Promise.resolve(undefined),
   ]).then(([weather, turbulence, shape, detail, curl, stbn, vdbRaw, highManifest, initialShellBmps, globalCloudMap]) => {
     cachedHighManifest = highManifest?.packs;
     const highCloudPacks: Partial<Record<UnifiedCloudHighPackId, UnifiedCloudHighPackAsset>> = {};
@@ -1183,6 +1213,22 @@ self.addEventListener('message', (event: MessageEvent) => {
         self.postMessage({ type: 'ack', id: msg.id });
       }
       break;
+    case 'setGlobalCloudSource': {
+      globalCloudSource = msg.source === 'procedural' ? 'procedural' : 'nasa';
+      const task = renderer ? loadGlobalCloudMap(initSession, true) : Promise.resolve();
+      pendingRuntimeSync = pendingRuntimeSync.then(
+        () => task,
+        () => task
+      );
+      if (msg.id !== undefined) {
+        const ackId = msg.id;
+        const source = globalCloudSource;
+        void task.then(() => {
+          self.postMessage({ type: 'ack', id: ackId, source });
+        });
+      }
+      break;
+    }
     case 'setMotion':
       motionMode = msg.mode === 'lateral' ? 'lateral' : 'none';
       motionStartMs = performance.now();
@@ -1241,11 +1287,14 @@ self.addEventListener('message', (event: MessageEvent) => {
         width: canvas?.width ?? 0,
         height: canvas?.height ?? 0,
         liveResources: renderer?.liveResourceCount() ?? 0,
+        globalCloudSource,
         timing: renderer?.latestTiming,
       });
       break;
     case 'destroy':
       initSession += 1;
+      globalSourceToken += 1;
+      globalCloudSource = 'nasa';
       highPackInflight.clear();
       globalCloudInflight = undefined;
       cachedHighManifest = undefined;

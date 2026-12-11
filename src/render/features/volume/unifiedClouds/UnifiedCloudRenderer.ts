@@ -81,7 +81,7 @@ export interface UnifiedCloudAssetBundle {
   };
   /** Physical 2048^2 torus-periodic high-altitude cloud packs keyed by WMO cloud system ID. */
   readonly highCloudPacks?: Partial<Record<UnifiedCloudHighPackId, UnifiedCloudHighPackAsset>>;
-  /** Optional 2:1 equirectangular global satellite cloud map (defaults to 1x1 fallback until registered). */
+  /** Optional 2:1 equirectangular non-premultiplied RGBA8 global cloud state map (R=CL, G=CM, B=CH, A=convIndex). */
   readonly globalCloudMap?: ImageBitmap;
 }
 
@@ -426,7 +426,7 @@ export class UnifiedCloudRenderer {
     return this._hasGlobalCloudMap;
   }
 
-  /** Upload a 2:1 global equirectangular cloud map lazily with U-repeat / V-clamp mip generation. */
+  /** Upload or hot-swap a 2:1 equirectangular non-premultiplied RGBA8 global cloud state map (R=CL, G=CM, B=CH, A=convIndex). */
   registerGlobalCloudMap(bitmap: ImageBitmap): void {
     if (this._destroyed || bitmap.width <= 1 || bitmap.height <= 1) {
       return;
@@ -1032,7 +1032,7 @@ export class UnifiedCloudRenderer {
         this._hasGlobalCloudMap = true;
       } else {
         this._globalCloudTex = this._uploadRaw2D(
-          new Uint8Array([128, 128, 128, 255]) as Uint8Array<ArrayBuffer>,
+          new Uint8Array([128, 72, 88, 96]) as Uint8Array<ArrayBuffer>,
           1,
           1,
           'ucGlobalCloudFallback'

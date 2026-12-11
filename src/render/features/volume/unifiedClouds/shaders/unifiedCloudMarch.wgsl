@@ -7,7 +7,7 @@ struct UcMarchOut {
 };
 
 @fragment fn ucMarchFragmentMain(@builtin(position) lowPos: vec4f) -> UcMarchOut {
-  let orbSkipLow = uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01 && uc.cameraUp.w >= 342000.0;
+  let orbSkipLow = ucLowOrbitalFade() <= 0.002;
   if (uc.groundAlbedo.w < 0.5 || uc.cloudShape.x <= 0.001 || uc.cloudShape.y <= 0.001 || orbSkipLow) {
     return UcMarchOut(vec4f(0.0), -1.0);
   }
@@ -40,8 +40,12 @@ struct UcMarchOut {
     outsideShell
   );
   let rayMu0 = dot(rayDir, uc.cameraUp.xyz);
-  let vertCap = select(maxStep, max(minStep, (minStep * 1.45) / max(0.08, abs(rayMu0))), outsideShell);
-  let effMaxStep = min(maxStep, max(minStep, min(chordCap, vertCap)));
+  let globalReady = uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01;
+  let highAltT = select(0.0, smoothstep(22000.0, 58000.0, uc.cameraUp.w), globalReady);
+  let highAltStepBoost = mix(1.0, 2.75, highAltT);
+  let highAltFootBoost = mix(1.0, 2.55, smoothstep(24000.0, 60000.0, uc.cameraUp.w) * select(0.0, 1.0, globalReady));
+  let vertCap = select(maxStep, max(minStep, (minStep * 1.45 * highAltStepBoost) / max(0.08, abs(rayMu0))), outsideShell);
+  let effMaxStep = min(maxStep * highAltStepBoost, max(minStep, min(chordCap * highAltStepBoost, vertCap)));
 
   // Exact crossing distance with shallow procedural ceiling uc.shell.y (only needed when VDB extends topAlt above shell.y).
   var shallowRoots = vec2f(-1.0, -1.0);
@@ -96,8 +100,8 @@ struct UcMarchOut {
     let nearScale = select(1.0, mix(0.32, 1.0, smoothstep(0.0, 620.0, shellT)), atObserverInside);
     let farFineBoost = mix(1.0, 1.75, smoothstep(92000.0, 170000.0, rayT));
     let localMaxFine = min(effMaxStep * farFineBoost, vertCap);
-    let baseFine = uc.marchA.y * nearScale + interval.x * 0.0020 + shellT * uc.marchA.w;
-    let fineStep = clamp(baseFine, uc.marchA.y * nearScale, max(uc.marchA.y * nearScale, localMaxFine));
+    let baseFine = (uc.marchA.y * nearScale + interval.x * 0.0020 + shellT * uc.marchA.w) * highAltStepBoost;
+    let fineStep = clamp(baseFine, uc.marchA.y * nearScale * highAltStepBoost, max(uc.marchA.y * nearScale * highAltStepBoost, localMaxFine));
     let invR0 = 1.0 / (uc.planet.x + uc.cameraUp.w);
     let budgetScale = clamp(96.0 / max(1.0, uc.marchA.x), 0.75, 1.85);
 
@@ -238,7 +242,7 @@ struct UcMarchOut {
     let relPos = rayDir * sampleT;
     let dh = ucHeightDelta(relPos);
     let h = uc.cameraUp.w + dh;
-    let angFootprint = sampleT * uc.mapScale.w;
+    let angFootprint = sampleT * uc.mapScale.w * highAltFootBoost;
     let effFootprint = max(angFootprint, fineStep * 0.34);
 
     let litSkipped = (stateBits & 8u) != 0u;

@@ -210,13 +210,15 @@ fn ucShellEvalMacroState(
   dist: f32
 ) -> vec4f {
   let kernel = i32(shell.geom.w + 0.5);
-  let cov = ucHighTargetCoverage(up, shell.geom.y);
+  let isIce = ucShellHasFlag(shell, UC_SHELL_FLAG_ICE_PHASE);
+  let cov = ucShellTargetCoverage(up, shell.geom.y, isIce);
   let orbW = ucGlobalOrbitalMacroWeight(surfDist);
-  let satEnv = select(
-    1.0,
-    smoothstep(0.06, 0.56, ucSampleGlobalCloud(up, ucGlobalSatelliteLod(max(dist * uc.mapScale.w, 3200.0)))),
-    orbW > 0.005
-  );
+  // Avoid double-thresholding CM/CH fringe decks when globalClimateDrive already drives `cov` from the G/B state channels.
+  var satEnv = 1.0;
+  if (orbW > 0.005 && uc.globalCloud.z < 0.5) {
+    let stOrb = ucSampleGlobalState(up, ucGlobalSatelliteLod(max(dist * uc.mapScale.w, 3200.0)));
+    satEnv = smoothstep(0.05, 0.52, select(stOrb.g, stOrb.b, isIce));
+  }
   let orbScale = mix(1.0, satEnv, orbW);
   if (kernel == UC_SHELL_KERNEL_SYNOPTIC_MIXED) {
     var syn = ucHighSynopticMidState(mUv, cov);
@@ -263,7 +265,7 @@ fn ucShellEvalDensity(
   let kernel = i32(shell.geom.w + 0.5);
   let denScale = shell.geom.z;
   let layerGain = shell.optics.w;
-  let cov = ucHighTargetCoverage(up, shell.geom.y);
+  let cov = ucShellTargetCoverage(up, shell.geom.y, ucShellHasFlag(shell, UC_SHELL_FLAG_ICE_PHASE));
   if (kernel == UC_SHELL_KERNEL_NONE || layerGain <= 0.001 || cov <= 0.002 || denScale <= 0.002) {
     return UcShellSample(0.0, 0.0, 0.0, 0.5);
   }
