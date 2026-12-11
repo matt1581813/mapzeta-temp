@@ -721,7 +721,8 @@ fn ucEvaluateDensityCore(
         (1.0 - smoothstep(0.60, 0.76, hf));
       let crownCarve = mix(1.0, 1.24, smoothstep(0.50, 0.92, effHf));
       let underSoftCarve = mix(1.0, 0.70, underZone);
-      let orbCarveSoft = select(0.0, smoothstep(14000.0, 42000.0, camH), globalActive);
+      let rawCarveSoft = select(0.0, smoothstep(16000.0, 44000.0, camH), globalActive);
+      let orbCarveSoft = rawCarveSoft * select(1.0, ucGlobalDryHandoffScale(n), rawCarveSoft > 0.001);
       let shapeAmt = clamp(
         uc.cloudShape.z * crownCarve * underSoftCarve * mix(1.0, 0.34, interiorCore) * mix(1.0, 0.28, orbCarveSoft),
         0.0,

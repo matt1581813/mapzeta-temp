@@ -580,9 +580,13 @@ fn ucShellShade(
     // taper the ground-tuned sparse-atlas gains smoothly by slantTau (keeping golden-hour muL <= 0.20,
     // above-cloud nadir views, sparse cirrus wisps, and standalone presets untouched).
     let slantTau = req.tau / max(0.18, req.viewMu);
+    let dayOvercastW = smoothstep(0.12, 0.76, slantTau) * smoothstep(0.20, 0.46, muL);
+    // Also restrain thick solid overcast decks near low sun (el ~ 5-15 deg, where dayMix is already climbing
+    // under lower exposure) while leaving thin or broken golden-hour streaks untouched and keeping muL monotonic.
+    let duskOvercastW = smoothstep(0.45, 1.30, slantTau) * smoothstep(0.05, 0.17, muL) * 0.94;
     let belowOvercastW = select(
       0.0,
-      smoothstep(0.12, 0.76, slantTau) * smoothstep(0.20, 0.46, muL),
+      max(dayOvercastW, duskOvercastW),
       !camAbove && uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5
     );
     let thicknessShade = smoothstep(0.12, 0.85, req.tau);
