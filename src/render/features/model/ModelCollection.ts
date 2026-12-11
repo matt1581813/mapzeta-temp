@@ -1,7 +1,6 @@
 import { tilePickResolver } from '../virtualGeometry/mztt/MzttPick.js';
 import { propertyRow } from '../../../shared/data/GltfProperties.js';
-import type { NaniteCullPhase, NaniteSurfacePhase } from '../../pipeline/contracts/SceneGeometryWork.js';
-import { NaniteDrawStatistics } from '../virtualGeometry/NaniteDrawStatistics.js';
+import type { NaniteSurfacePhase, SceneGeometryWork } from '../../pipeline/contracts/SceneGeometryWork.js';
 import type { OcclusionPass, OcclusionBatch } from '../occlusion/OcclusionPass.js';
 import { NativeGlassOit } from '../virtualGeometry/NativeGlassOit.js';
 import type { SceneDepthSnapshot } from '../../pipeline/contracts/SceneDepth.js';
@@ -28,28 +27,16 @@ import type { FrameView } from '../../pipeline/contracts/FrameView.js';
 import type { TemporalGeometry, TemporalIndexedDraw } from '../temporalReconstruction/TemporalGeometry.js';
 import { rigidTemporalMaterialPolicy } from '../../../shared/materials/TemporalMaterialPolicy.js';
 import { readFetchOperation } from '../../../shared/data/ResourceRequest.js';
-import { NativeModelCollection } from '../virtualGeometry/NativeModelCollection.js';
-import type { NativeGlassDraw } from '../virtualGeometry/NativeModelCollection.js';
-import {
-  maximumNativeModelManifestBytes,
-  readNativeModelManifest,
-} from '../virtualGeometry/readNativeModelManifest.js';
-import type { SceneGeometryWork } from '../../pipeline/contracts/SceneGeometryWork.js';
-import { installTile } from '../virtualGeometry/mztt/installTile.js';
 import { TileGpuResidency } from '../virtualGeometry/mztt/TileGpuResidency.js';
-import type { ResidentTile } from '../virtualGeometry/mztt/TileGpuResidency.js';
 import { readTilePlacement } from '../virtualGeometry/mztt/readTilePlacement.js';
 import { NaniteLoaderGroup } from '../../resources/NaniteLoaderGroup.js';
 import { defaultAssetLoaderGroup, type AssetLoaderGroup } from '../../../shared/assets/AssetLoaderOptions.js';
-import { NaniteStreamingManager } from '../virtualGeometry/NaniteStreamingManager.js';
 import {
   NANITE_DEFAULT_TILE_RETIRE_DELAY_MS,
   NANITE_POOL_HIGH_WATERMARK,
   NANITE_RELAXED_TILE_RETIRE_DELAY_MS,
 } from '../virtualGeometry/unified/NaniteLimits.js';
 import { NaniteUnifiedRuntime } from '../virtualGeometry/unified/NaniteUnifiedRuntime.js';
-import { MzttViewDetail } from '../virtualGeometry/mztt/MzttViewDetail.js';
-import { nativeModelBufferManagerOptions } from '../virtualGeometry/prepareNativeStorage.js';
 import type { NativeRootPrimitive } from '../virtualGeometry/NativeRootPrimitive.js';
 
 interface Geometry {
@@ -105,7 +92,6 @@ interface Instance {
   readonly viewSlots: UniformPageSlot[];
   bounds: BoundingSphere | undefined;
   primitiveBatch?: OcclusionBatch & { rows: Float32Array<ArrayBuffer> };
-  readonly native: NativeInstance | undefined;
   readonly mztt: MzttInstance | undefined;
 }
 interface MzttInstance {
@@ -115,12 +101,6 @@ interface MzttInstance {
   residency?: TileGpuResidency;
   unsubscribe?: () => void;
 }
-interface NativeInstance {
-  readonly controller: AbortController;
-  work: Promise<void> | undefined;
-  keys: readonly string[];
-  collection: NativeModelCollection | undefined;
-}
 interface Placement {
   readonly world: Matrix4;
   readonly mirrored: boolean;
@@ -128,9 +108,8 @@ interface Placement {
 }
 // Accepted Cesium glTF correction: X -> local north, Y -> up, Z -> east; apply exactly once before node-world.
 const gltfToLocal = Matrix4.fromArray([0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1]);
-const mib = 1024 * 1024;
 
-/** Static glTF and streamed Nanite models share the Scene Worker and original surface submission. */
+/** Static glTF and streamed unified Nanite MZTT models share the Scene Worker and original surface submission. */
 export class ModelCollection implements SceneGeometryWork {
   private _oitStage: NativeGlassOit | undefined;
   private _oitPreparing: Promise<NativeGlassOit> | undefined;
@@ -142,27 +121,17 @@ export class ModelCollection implements SceneGeometryWork {
   primitiveOccluder: IndexedDraw | undefined;
   private readonly _primitiveFrame: Instance[] = [];
   get hasNativeSurface(): boolean {
-    return this._unifiedActive || this._mzttFrame.length > 0 || this._nativeFrame.length > 0;
+    return this._unifiedActive;
   }
   private readonly _oitDraws: IndexedDraw[] = [];
   private readonly _loaders = new Map<number, NaniteLoaderGroup>();
-  private readonly _streaming: NaniteStreamingManager;
   private readonly _backend: WebGPUBackend;
   private readonly _resources: ResourceClient;
   private readonly _sources: ModelSourceLoader;
   private readonly _notify: (snapshot: ModelSnapshot) => void;
   private readonly _instances = new Map<number, Instance>();
   private readonly _commands: IndexedDraw[] = [];
-  private readonly _nativeKeys = new Set<string>();
-  private readonly _nativeFrame = new Array<NativeModelCollection>();
-  private readonly _mzttFrame = new Array<ResidentTile>();
-  private readonly _occlusionTiles = new Array<ResidentTile>();
-  private _clusterOcclusionRevision = 0;
   private readonly _mzttGlassFrame: IndexedDraw[] = [];
-  private readonly _glass = new Array<NativeGlassDraw>();
-  private _glassView = -1;
-  private _glassProjection = -1;
-  private _glassDirty = false;
   private _programPromise: Promise<StaticModelProgram> | undefined;
   private _program: StaticModelProgram | undefined;
   private _colorFormat: SurfaceColorFormat = 'presentation';
@@ -171,14 +140,11 @@ export class ModelCollection implements SceneGeometryWork {
   private _viewUniforms: ModelViewUniforms | undefined;
   private _viewPromise: Promise<ModelViewUniforms> | undefined;
   private _closed = false;
-  private _drawStats: NaniteDrawStatistics | undefined;
-  private _drawStatsLoading: Promise<NaniteDrawStatistics> | undefined;
   private _drawsRevision = 0;
   private _temporal: TemporalGeometry | undefined;
   private readonly _temporalOwners = new Set<TemporalGeometry>();
 
   private readonly _cache: SceneResourceCache | undefined;
-  private readonly _useUnifiedNanite: boolean;
   /**
    * @param backend Sole Scene GPU owner.
    * @param resources Existing bounded resource/preparation channel.
@@ -190,17 +156,14 @@ export class ModelCollection implements SceneGeometryWork {
     resources: ResourceClient,
     notify: (snapshot: ModelSnapshot) => void,
     cache?: SceneResourceCache,
-    naniteInitialGeometryBytes?: number,
-    naniteIndicesPerVertex?: 2 | 3,
-    naniteUnified = false
+    _naniteInitialGeometryBytes?: number,
+    _naniteIndicesPerVertex?: 2 | 3
   ) {
     this._backend = backend;
-    this._streaming = new NaniteStreamingManager(backend, naniteInitialGeometryBytes, naniteIndicesPerVertex);
     this._resources = resources;
     this._sources = new ModelSourceLoader(resources);
     this._notify = notify;
     this._cache = cache;
-    this._useUnifiedNanite = naniteUnified;
   }
 
   /**
@@ -216,10 +179,7 @@ export class ModelCollection implements SceneGeometryWork {
       this._program ?? (this._programPromise === undefined ? undefined : await this._programPromise);
     const work = [program?.prepareColorFormat(format)];
     for (const entry of this._instances.values()) {
-      if (entry.status === 'ready' && entry.native?.collection !== undefined) {
-        work.push(entry.native.collection.prepareColorFormat(format));
-      }
-      for (const primitive of _mzttSurfaces(entry.mztt?.residency?.resident)) {
+      for (const primitive of entry.mztt?.residency?.resident?.glass ?? []) {
         work.push(primitive.prepareColorFormat(format));
       }
     }
@@ -237,13 +197,7 @@ export class ModelCollection implements SceneGeometryWork {
     this._colorScale = scale;
     this._unified?.setColorScale(scale);
     for (const entry of this._instances.values()) {
-      if (entry.status === 'ready') {
-        entry.native?.collection?.adoptColorFormat(format, scale);
-      }
-      const tile = entry.mztt?.residency?.resident;
-      tile?.raster?.setColorScale(scale);
-      tile?.detail?.setColorScale(scale);
-      for (const primitive of _mzttSurfaces(tile)) {
+      for (const primitive of entry.mztt?.residency?.resident?.glass ?? []) {
         primitive.adoptColorFormat(format, scale);
       }
       for (const draw of entry.draws) {
@@ -276,24 +230,14 @@ export class ModelCollection implements SceneGeometryWork {
       do {
         revision = this._drawsRevision;
         for (const entry of this._instances.values()) {
-          const native = entry.native?.collection;
-          if (entry.status === 'ready' && native !== undefined) {
-            try {
-              await native.prepareTemporal(geometry);
-            } catch (error) {
-              if (entry.status === 'ready' && this._temporalOwners.has(geometry)) {
-                throw error;
-              }
-            }
-          }
           for (const draw of entry.draws) {
             await this._prepareTemporalDraw(draw, geometry);
           }
           const model = entry.mztt?.residency;
           const tile = model?.resident;
-          if (tile !== undefined) {
+          if (tile !== undefined && tile.glass !== undefined && tile.glass.length > 0) {
             try {
-              await this._prepareMzttTemporal(tile, geometry);
+              await this._prepareMzttTemporal(tile.glass, geometry);
             } catch (error) {
               if (model?.resident === tile && this._temporalOwners.has(geometry)) {
                 throw error;
@@ -317,10 +261,7 @@ export class ModelCollection implements SceneGeometryWork {
   adoptTemporal(geometry: TemporalGeometry | undefined): void {
     this._temporal = geometry;
     for (const entry of this._instances.values()) {
-      if (entry.status === 'ready') {
-        entry.native?.collection?.adoptTemporal(geometry);
-      }
-      for (const primitive of _mzttSurfaces(entry.mztt?.residency?.resident)) {
+      for (const primitive of entry.mztt?.residency?.resident?.glass ?? []) {
         primitive.adoptTemporal(geometry);
       }
       for (const draw of entry.draws) {
@@ -338,8 +279,7 @@ export class ModelCollection implements SceneGeometryWork {
       this.adoptTemporal(undefined);
     }
     for (const entry of this._instances.values()) {
-      entry.native?.collection?.releaseTemporal(geometry);
-      for (const primitive of _mzttSurfaces(entry.mztt?.residency?.resident)) {
+      for (const primitive of entry.mztt?.residency?.resident?.glass ?? []) {
         primitive.releaseTemporal(geometry);
       }
       for (const draw of entry.draws) {
@@ -372,13 +312,12 @@ export class ModelCollection implements SceneGeometryWork {
     if (this._instances.size >= this._resources.maximumRequests) {
       throw new Error('Model instance capacity is full.');
     }
-    const native: NativeInstance | undefined =
-      configuration.type === 'nanite'
-        ? { controller: new AbortController(), work: undefined, keys: [], collection: undefined }
-        : undefined;
+    if (configuration.type === 'nanite') {
+      throw new TypeError('Legacy manifest model type "nanite" has been retired; use "mztt".');
+    }
     const mztt: MzttInstance | undefined =
       configuration.type === 'mztt' ? { controller: new AbortController() } : undefined;
-    if (native || mztt) {
+    if (mztt !== undefined) {
       let loader = this._loaders.get(group.id);
       if (!loader) {
         loader = new NaniteLoaderGroup(this._backend, this._resources, group.readSlots);
@@ -401,17 +340,14 @@ export class ModelCollection implements SceneGeometryWork {
       viewUniforms: undefined,
       viewSlots: [],
       bounds: undefined,
-      native,
       mztt,
     };
     this._instances.set(id, entry);
     const snapshot = this._snapshot(entry);
     if (mztt !== undefined) {
       mztt.work = this._loadMztt(entry, mztt);
-    } else if (native === undefined) {
-      void this._load(entry);
     } else {
-      native.work = this._loadNative(entry, native);
+      void this._load(entry);
     }
     return snapshot;
   }
@@ -424,13 +360,12 @@ export class ModelCollection implements SceneGeometryWork {
   configure(id: number, patch: ModelTransformPatch): ModelSnapshot {
     const entry = this._get(id);
     const next = { ...entry.configuration, ...patch };
-    if (entry.native !== undefined || entry.mztt !== undefined) {
+    if (entry.mztt !== undefined) {
       if (patch.modelMatrix !== undefined || patch.scale !== undefined) {
         throw new TypeError('Nanite placement and scale are set when adding the model.');
       }
-      this._glassDirty ||= entry.configuration.show !== next.show;
       if (!next.show) {
-        entry.mztt?.residency?.hide();
+        entry.mztt.residency?.hide();
       }
       entry.configuration = next;
       entry.revision++;
@@ -475,14 +410,8 @@ export class ModelCollection implements SceneGeometryWork {
       this._commands.length = 0;
       this._drawsRevision++;
       await this._retireMztt(entry.mztt).finally(() => this._releaseLoader(entry.loaderId));
-    } else if (entry.native === undefined) {
-      this._release(entry);
     } else {
-      this._commands.length = 0;
-      this._glass.length = 0;
-      this._glassDirty = true;
-      this._drawsRevision++;
-      await this._retireNative(entry.native).finally(() => this._releaseLoader(entry.loaderId));
+      this._release(entry);
     }
     return this._snapshot(entry);
   }
@@ -503,22 +432,9 @@ export class ModelCollection implements SceneGeometryWork {
     let primitiveCount = 0;
     this._viewUniforms?.prepareFrame(view);
     this._commands.length = 0;
-    this._nativeFrame.length = 0;
-    this._mzttFrame.length = 0;
     this._mzttGlassFrame.length = 0;
     this._oitActive = false;
     this._oitDraws.length = 0;
-    const base = camera.frameView;
-    const collectGlass =
-      this._glassDirty ||
-      this._glassView !== base.viewRevision ||
-      this._glassProjection !== base.projectionRevision;
-    if (collectGlass) {
-      this._glass.length = 0;
-      this._glassView = base.viewRevision;
-      this._glassProjection = base.projectionRevision;
-      this._glassDirty = false;
-    }
     for (const entry of this._instances.values()) {
       if (entry.status !== 'ready' || !entry.configuration.show) {
         continue;
@@ -528,29 +444,8 @@ export class ModelCollection implements SceneGeometryWork {
         for (const draw of residency.prepareFrame(camera, view, this._mzttGlassFrame)) {
           this._commands.push(draw);
         }
-        const tile = residency.frameResident;
-        if (tile?.unified) {
+        if (residency.frameResident?.unified) {
           this._unifiedActive = true;
-          continue;
-        }
-        if (tile?.clusteredGlass) {
-          this._oitActive = true;
-          if (tile.raster && tile.glassBounds) {
-            this.hasOcclusionCandidates = true;
-          }
-        }
-        if (tile?.raster !== undefined) {
-          this._mzttFrame.push(tile);
-          this.hasClusterOcclusion ||=
-            tile.raster.hasClusterOcclusion || tile.detail?.hasClusterOcclusion === true;
-        }
-        continue;
-      }
-      if (entry.native !== undefined) {
-        const native = entry.native.collection!;
-        this._nativeFrame.push(native);
-        for (const draw of native.prepareFrame(camera, view, collectGlass ? this._glass : false)) {
-          this._commands.push(draw);
         }
         continue;
       }
@@ -584,7 +479,7 @@ export class ModelCollection implements SceneGeometryWork {
       if (this._unifiedActive) {
         this._unified.prepareFrame(camera, view);
         this.interactiveClusterView = this._unified.interactiveClusterView;
-        this.hasClusterOcclusion ||= this._unified.hasActiveInstances;
+        this.hasClusterOcclusion = this._unified.hasActiveInstances;
         if (this._unified.hasGlass && this._oitStage !== undefined) {
           this._oitActive = true;
         }
@@ -592,12 +487,6 @@ export class ModelCollection implements SceneGeometryWork {
     }
     if (primitiveCount <= 1) {
       this.primitiveOccluder = undefined;
-    }
-    if (collectGlass && this._glass.length > 1) {
-      this._glass.sort(_fartherGlassFirst);
-    }
-    for (const row of this._glass) {
-      this._commands.push(row.draw);
     }
     for (const draw of this._mzttGlassFrame) {
       this._commands.push(draw);
@@ -629,12 +518,7 @@ export class ModelCollection implements SceneGeometryWork {
       }
       const tile = entry.mztt?.residency?.frameResident;
       if (tile) {
-        const resolve = entry.mztt!.pick!;
-        tile.pickIndexed?.(pick, submitted, resolve);
-        if (!tile.unified && (pick.paused || !tile.raster || this._mzttFrame.includes(tile))) {
-          tile.raster?.encodePick(pick, resolve);
-          tile.detail?.encodePick(pick, resolve, submitted);
-        }
+        tile.pickIndexed?.(pick, submitted, entry.mztt!.pick!);
       }
       for (const draw of entry.draws) {
         if (!submitted.has(draw.command)) {
@@ -674,10 +558,7 @@ export class ModelCollection implements SceneGeometryWork {
     return this._unifiedActive && Boolean(this._unified?.ownsClusterVisBuffer);
   }
   get clusterOcclusionRevision(): number | undefined {
-    if (this._unifiedActive) {
-      return this._nativeFrame.length === 0 ? this._unified!.clusterOcclusionRevision : undefined;
-    }
-    return this._nativeFrame.length === 0 ? this._clusterOcclusionRevision : undefined;
+    return this._unifiedActive ? this._unified!.clusterOcclusionRevision : undefined;
   }
   prepareClusterVisibility(
     encoder: GPUCommandEncoder,
@@ -712,12 +593,6 @@ export class ModelCollection implements SceneGeometryWork {
   ): void {
     this._unified!.captureClusterHistoryHzb(encoder, depth, frameView, force);
   }
-  filterOpaqueClusters(pass: GPUComputePassEncoder, stage: OcclusionPass, phase: NaniteCullPhase): void {
-    for (const tile of this._mzttFrame) {
-      tile.raster!.filterOpaqueClusters(pass, stage, phase);
-      tile.detail?.filterOpaqueClusters(pass, stage, phase);
-    }
-  }
 
   encodePrimitiveOcclusion(pass: GPUComputePassEncoder, stage: OcclusionPass, view: FrameView): void {
     for (const entry of this._primitiveFrame) {
@@ -736,16 +611,6 @@ export class ModelCollection implements SceneGeometryWork {
       }
       if (masked) {
         stage.maskPrimitives(pass, batch, batch.rows);
-      }
-    }
-  }
-
-  encodeOcclusion(pass: GPUComputePassEncoder, stage: OcclusionPass, rasterView: FrameView): void {
-    for (const tile of this._mzttFrame) {
-      if (tile.clusteredGlass && tile.glassBounds) {
-        const bound = stage.project(tile.glassBounds, rasterView);
-        tile.raster!.maskGlass(pass, stage, bound);
-        tile.detail?.maskGlass(pass, stage, bound);
       }
     }
   }
@@ -770,10 +635,6 @@ export class ModelCollection implements SceneGeometryWork {
       }
       stage.drawIndexed(pass, draw);
     }
-    for (const tile of this._mzttFrame) {
-      tile.raster!.encodeGlass(pass, stage);
-      tile.detail?.encodeGlass(pass, stage);
-    }
     if (this._unifiedActive && this._oitStage?.collectBindGroup !== undefined) {
       this._unified!.encodeGlass(pass, format, this._oitStage.collectBindGroup, temporal);
     }
@@ -786,23 +647,6 @@ export class ModelCollection implements SceneGeometryWork {
     if (this._unifiedActive) {
       this._unified!.encode(encoder);
     }
-    for (const native of this._nativeFrame) {
-      native.encode(encoder);
-    }
-    let changed = this._occlusionTiles.length !== this._mzttFrame.length;
-    for (let i = 0; i < this._mzttFrame.length; i++) {
-      const tile = this._mzttFrame[i]!;
-      const detailChanged = tile.detail?.encode(encoder);
-      const rootChanged = tile.raster!.encode(encoder);
-      if (detailChanged || rootChanged || this._occlusionTiles[i] !== tile) {
-        changed = true;
-      }
-      this._occlusionTiles[i] = tile;
-    }
-    this._occlusionTiles.length = this._mzttFrame.length;
-    if (changed) {
-      this._clusterOcclusionRevision++;
-    }
   }
 
   encodeSurface(
@@ -814,37 +658,17 @@ export class ModelCollection implements SceneGeometryWork {
     if (this._unifiedActive) {
       this._unified!.encodeSurface(pass, colorFormat, temporal, phase);
     }
-    if (phase !== 'post') {
-      for (const native of this._nativeFrame) {
-        native.encodeSurface(pass, colorFormat, temporal);
-      }
-    }
-    for (const tile of this._mzttFrame) {
-      tile.raster!.encodeSurface(pass, colorFormat, temporal, phase);
-      tile.detail?.encodeSurface(pass, colorFormat, temporal, phase);
-    }
   }
 
   settle(submitted: boolean): void {
     if (this._unifiedActive) {
       this._unified!.settle(submitted);
     }
-    this._drawStats?.settle(submitted);
-    for (const native of this._nativeFrame) {
-      native.settle(submitted);
-    }
-    for (const tile of this._mzttFrame) {
-      tile.raster!.settle(submitted);
-      tile.detail?.settle(submitted);
-    }
     if (submitted) {
-      this._streaming.notifyFrameSubmitted();
       for (const loader of this._loaders.values()) {
         loader.notifyFrameSubmitted();
       }
     }
-    this._nativeFrame.length = 0;
-    this._mzttFrame.length = 0;
     this._mzttGlassFrame.length = 0;
   }
   /** Registered models share one scene-linear SDR surface. */
@@ -852,88 +676,55 @@ export class ModelCollection implements SceneGeometryWork {
     return this._instances.size !== 0;
   }
   async requestDrawStatistics(): Promise<void> {
-    if (this._useUnifiedNanite) {
-      if (this._unified === undefined && this._unifiedPreparing !== undefined) {
-        await this._unifiedPreparing;
-      }
-      this._unified?.requestDrawStatistics();
-      return;
+    if (this._unified === undefined && this._unifiedPreparing !== undefined) {
+      await this._unifiedPreparing;
     }
-    const stats = await (this._drawStatsLoading ??= NaniteDrawStatistics.create(this._backend).catch(
-      (error) => {
-        this._drawStatsLoading = undefined;
-        throw error;
-      }
-    ));
-    if (!this._closed) {
-      this._drawStats = stats;
-      stats.request();
-    }
+    this._unified?.requestDrawStatistics();
   }
   encodeDrawStatistics(encoder: GPUCommandEncoder): void {
     if (this._unifiedActive) {
       this._unified!.encodeDrawStatistics(encoder);
-      return;
     }
-    const stats = this._drawStats;
-    if (!stats?.requested) {
-      return;
-    }
-    const pass = stats.begin(encoder);
-    for (const tile of this._mzttFrame) {
-      tile.raster!.recordDrawNumbers(pass, stats);
-      tile.detail?.recordDrawNumbers(pass, stats);
-    }
-    stats.finish(encoder, pass);
   }
   /** Explicit inspect-only counters; ordinary frames create no diagnostics object. */
   get diagnostics() {
     let draws = 0;
     let residentMzttTiles = 0;
-    let fineClusters = 0;
-    let fineComponents = 0;
-    let glassFineClusters = 0;
-    let glassGpuComponents = 0;
-    let fineErrors = 0;
-    let fineError: string | undefined;
     for (const entry of this._instances.values()) {
-      draws +=
-        entry.status === 'ready' && entry.native !== undefined
-          ? entry.native.collection!.drawableCount
-          : (entry.mztt?.residency?.drawableCount ?? entry.draws.length);
-      const resident = entry.mztt?.residency?.resident;
-      if (resident !== undefined) {
+      draws += entry.mztt?.residency?.drawableCount ?? entry.draws.length;
+      if (entry.mztt?.residency?.resident !== undefined) {
         residentMzttTiles++;
-      }
-      const detail = resident?.detail?.diagnostics;
-      if (detail !== undefined) {
-        fineClusters += detail.clusters;
-        fineComponents += detail.components;
-        glassFineClusters += detail.glassFineClusters;
-        glassGpuComponents += detail.glassGpuComponents;
-        fineErrors += detail.errors;
-        fineError ??= detail.firstError;
       }
     }
     const unifiedDiag = this._unified?.diagnostics;
-    const resolvedFineError = unifiedDiag?.firstError ?? fineError;
-    const drawSample = this._useUnifiedNanite ? this._unified?.drawSample : this._drawStats?.sample;
+    const poolDiag = unifiedDiag?.pool;
+    const drawSample = this._unified?.drawSample;
+    const usedBytes = (poolDiag?.usedChunks ?? 0) * 16384;
     return {
       naniteStreaming: {
-        ...this._streaming.diagnostics,
+        registrations: unifiedDiag?.scene.resourceCount ?? 0,
+        rootRegistrations: residentMzttTiles,
         residentMzttTiles,
+        contributedBytes: usedBytes,
+        geometryBanks: poolDiag?.bankCount ?? 0,
+        geometryBackingBytes: poolDiag?.backingBytes ?? 0,
+        geometryUsedBytes: usedBytes,
+        indexBanks: 0,
+        indexAllocations: 0,
+        indexBackingBytes: 0,
+        indexUsedBytes: 0,
         loaders: Array.from(this._loaders, ([id, group]) => ({ id, ...group.diagnostics })),
       },
       models: this._instances.size,
       draws,
       ...(drawSample ? { naniteDraws: drawSample } : {}),
       ...(unifiedDiag === undefined ? {} : { unifiedNanite: unifiedDiag }),
-      fineClusters,
-      fineComponents: unifiedDiag ? unifiedDiag.fineResources : fineComponents,
-      glassFineClusters,
-      glassGpuComponents,
-      fineErrors: unifiedDiag ? unifiedDiag.errors : fineErrors,
-      ...(resolvedFineError === undefined ? {} : { fineError: resolvedFineError }),
+      fineClusters: 0,
+      fineComponents: unifiedDiag?.fineResources ?? 0,
+      glassFineClusters: 0,
+      glassGpuComponents: 0,
+      fineErrors: unifiedDiag?.errors ?? 0,
+      ...(unifiedDiag?.firstError === undefined ? {} : { fineError: unifiedDiag.firstError }),
     };
   }
   /**
@@ -945,22 +736,16 @@ export class ModelCollection implements SceneGeometryWork {
     }
     this._closed = true;
     this._backend.clearGeometryWork(this);
-    this._occlusionTiles.length = 0;
     this._oitDraws.length = 0;
-    this._nativeFrame.length = 0;
-    this._mzttFrame.length = 0;
     this._mzttGlassFrame.length = 0;
-    this._glass.length = 0;
     const retirement: Promise<void>[] = [];
     for (const entry of this._instances.values()) {
       entry.status = 'destroyed';
       entry.current?.cancel();
       if (entry.mztt !== undefined) {
         retirement.push(this._retireMztt(entry.mztt).finally(() => this._releaseLoader(entry.loaderId)));
-      } else if (entry.native === undefined) {
-        this._release(entry);
       } else {
-        retirement.push(this._retireNative(entry.native).finally(() => this._releaseLoader(entry.loaderId)));
+        this._release(entry);
       }
     }
     this._instances.clear();
@@ -971,9 +756,6 @@ export class ModelCollection implements SceneGeometryWork {
     this._sources.destroy();
     this._program?.destroy();
     this._viewUniforms?.destroy();
-    if (this._drawStatsLoading) {
-      retirement.push(this._drawStatsLoading.then((stats) => stats.destroy()));
-    }
     const results = await Promise.allSettled(retirement);
     if (this._unifiedPreparing !== undefined) {
       await this._unifiedPreparing.catch(() => undefined);
@@ -1043,127 +825,47 @@ export class ModelCollection implements SceneGeometryWork {
             () => this._resources.requestMzttTile(request, installSignal).promise
           );
           installSignal.throwIfAborted();
-          if (this._useUnifiedNanite) {
-            const runtime = (this._unified ??= await (this._unifiedPreparing ??= NaniteUnifiedRuntime.create(
-              this._backend,
-              this._resources
-            ).catch((error) => {
-              this._unifiedPreparing = undefined;
-              throw error;
-            })));
-            installSignal.throwIfAborted();
-            runtime.setColorScale(this._colorScale);
-            if (clusteredGlass) {
-              this._oitPreparing ??= NativeGlassOit.create(this._backend).catch((error) => {
-                this._oitPreparing = undefined;
-                throw error;
-              });
-              this._oitStage = await this._oitPreparing;
-              await runtime.prepareGlass();
-            }
-            const tile = await runtime.mountTile({
-              prepared,
-              request,
-              catalog,
-              components,
-              detailCandidates: detail,
-              pickResolve: owner.pick!,
-              loader,
-              signal: installSignal,
-              prepareIndexedGlass: this._prepareMzttDetailSurface,
-            });
-            this._backend.setGeometryWork(this);
-            this._drawsRevision++;
-            return { ...tile, glassBounds: sphere, clusteredGlass };
-          }
-          const tile = await installTile(
+          const runtime = (this._unified ??= await (this._unifiedPreparing ??= NaniteUnifiedRuntime.create(
             this._backend,
-            prepared.geometries,
-            [components],
-            installSignal,
-            true,
-            this._streaming
-          );
-          try {
-            if (clusteredGlass) {
-              this._oitPreparing ??= NativeGlassOit.create(this._backend).catch((error) => {
-                this._oitPreparing = undefined;
-                throw error;
-              });
-              this._oitStage = await this._oitPreparing;
-              await this._backend.prepareOcclusion();
-              this._backend.setGeometryWork(this);
-            }
-            await Promise.all(
-              Array.from(_mzttSurfaces(tile), (primitive) => primitive.prepareColorFormat('hdr'))
-            );
-            const preparedOwners = new Set<TemporalGeometry>();
-            for (const geometry of this._temporalOwners) {
-              installSignal.throwIfAborted();
-              await this._prepareMzttTemporal(tile, geometry);
-              preparedOwners.add(geometry);
-            }
-            installSignal.throwIfAborted();
-            if (tile.raster !== undefined) {
-              tile.raster.setColorScale(this._colorScale);
-              this._backend.setGeometryWork(this);
-            }
-            for (const primitive of _mzttSurfaces(tile)) {
-              for (const geometry of preparedOwners) {
-                if (!this._temporalOwners.has(geometry)) {
-                  primitive.releaseTemporal(geometry);
-                }
-              }
-              primitive.adoptColorFormat(this._colorFormat, this._colorScale);
-              primitive.adoptTemporal(this._temporal);
-            }
-            this._drawsRevision++;
-            if (catalog === undefined || detail.length === 0) {
-              return { ...tile, clusteredGlass, glassBounds: sphere };
-            }
-            const refinement = new MzttViewDetail(
-              this._backend,
-              this._resources,
-              request,
-              catalog,
-              detail,
-              tile.view!,
-              this._prepareMzttDetailSurface,
-              this._streaming,
-              loader,
-              tile.raster,
-              mztt!.detailPoolBudgetBytes
-            );
-            return {
-              ...tile,
-              detail: refinement,
-              glassBounds: sphere,
-              clusteredGlass,
-              async destroy() {
-                // Fine primitives borrow the root View. Release their bindings before the View retires.
-                try {
-                  await refinement.destroy();
-                } finally {
-                  await tile.destroy();
-                }
-              },
-            };
-          } catch (error) {
-            await tile.destroy();
+            this._resources
+          ).catch((error) => {
+            this._unifiedPreparing = undefined;
             throw error;
+          })));
+          installSignal.throwIfAborted();
+          runtime.setColorScale(this._colorScale);
+          if (clusteredGlass) {
+            this._oitPreparing ??= NativeGlassOit.create(this._backend).catch((error) => {
+              this._oitPreparing = undefined;
+              throw error;
+            });
+            this._oitStage = await this._oitPreparing;
+            await runtime.prepareGlass();
           }
+          const tile = await runtime.mountTile({
+            prepared,
+            request,
+            catalog,
+            components,
+            detailCandidates: detail,
+            pickResolve: owner.pick!,
+            loader,
+            signal: installSignal,
+            prepareIndexedGlass: this._prepareMzttDetailSurface,
+          });
+          this._backend.setGeometryWork(this);
+          this._drawsRevision++;
+          return { ...tile, glassBounds: sphere, clusteredGlass };
         },
         (error) => {
           if (!signal.aborted) {
             this._fail(entry, error);
           }
         },
-        this._useUnifiedNanite
-          ? () =>
-              this._unified !== undefined && this._unified.poolOccupancyRatio < NANITE_POOL_HIGH_WATERMARK
-                ? NANITE_RELAXED_TILE_RETIRE_DELAY_MS
-                : NANITE_DEFAULT_TILE_RETIRE_DELAY_MS
-          : NANITE_DEFAULT_TILE_RETIRE_DELAY_MS
+        () =>
+          this._unified !== undefined && this._unified.poolOccupancyRatio < NANITE_POOL_HIGH_WATERMARK
+            ? NANITE_RELAXED_TILE_RETIRE_DELAY_MS
+            : NANITE_DEFAULT_TILE_RETIRE_DELAY_MS
       );
       entry.status = 'ready';
       entry.revision++;
@@ -1190,8 +892,11 @@ export class ModelCollection implements SceneGeometryWork {
     owner.work = this._loadMztt(entry, owner, retirement);
   }
 
-  private async _prepareMzttTemporal(tile: ResidentTile, geometry: TemporalGeometry): Promise<void> {
-    await Promise.all(Array.from(_mzttSurfaces(tile), (primitive) => primitive.prepareTemporal(geometry)));
+  private async _prepareMzttTemporal(
+    surfaces: readonly NativeRootPrimitive[],
+    geometry: TemporalGeometry
+  ): Promise<void> {
+    await Promise.all(surfaces.map((primitive) => primitive.prepareTemporal(geometry)));
   }
 
   private readonly _prepareMzttDetailSurface = async (
@@ -1225,127 +930,6 @@ export class ModelCollection implements SceneGeometryWork {
     owner.unsubscribe?.();
     await owner.residency?.destroy();
     await owner.work;
-  }
-
-  private async _loadNative(entry: Instance, native: NativeInstance): Promise<void> {
-    const { signal } = native.controller;
-    try {
-      const request = this._resources.resolveRequest(
-        readFetchOperation({ url: entry.configuration.source.url, responseType: 'blob', signal }).request
-      );
-      const loader = this._loaders.get(entry.loaderId)!;
-      const blob = await loader.reads.run(signal, async () => {
-        const operation = this._resources.fetchPrepared(request, undefined, 0, undefined);
-        signal.addEventListener('abort', operation.cancel, { once: true });
-        try {
-          return (await operation.promise) as Blob;
-        } finally {
-          signal.removeEventListener('abort', operation.cancel);
-        }
-      });
-      if (blob.size > maximumNativeModelManifestBytes) {
-        throw new RangeError('Nanite model manifest exceeds its byte limit.');
-      }
-      const source: unknown = JSON.parse(await blob.text());
-      signal.throwIfAborted();
-      const manifest = readNativeModelManifest(source, request.url, entry.configuration);
-      const keys = manifest.resources.map(({ key }) => key);
-      // The Resource stream uses sidecar SHA identity. Reserve until actual close so a retired
-      // handle cannot remove a newly opened stream for the same geometry.
-      if (keys.some((key) => this._nativeKeys.has(key))) {
-        throw new Error('Nanite geometry is already open in this Scene. Use placements in the same package.');
-      }
-      for (const key of keys) {
-        this._nativeKeys.add(key);
-      }
-      native.keys = keys;
-      this._backend.buffers ?? this._backend.initializeBufferManager(nativeModelBufferManagerOptions);
-      const { rootVertices, rootIndices } = manifest.preparedRoots.storage;
-      const rootBytes = rootVertices * 24 + rootIndices * 4;
-      let budgetBytes = 32 * mib;
-      // Segment 03 at the close reference view requires the 256 MiB BANK plan; the half-sized plan churns.
-      while (budgetBytes < rootBytes * 24 && budgetBytes < 512 * mib) {
-        budgetBytes *= 2;
-      }
-      const collection = await NativeModelCollection.create(
-        this._backend,
-        this._resources,
-        manifest.resources,
-        manifest.glass,
-        { budgetBytes },
-        {
-          gpuLod: true,
-          preparedRoots: manifest.preparedRoots,
-          externalGeometryWork: true,
-          clusterRaster: true,
-          loader,
-          signal,
-        }
-      );
-      native.collection = collection;
-      await collection.prepareColorFormat('hdr');
-      for (const geometry of this._temporalOwners) {
-        signal.throwIfAborted();
-        try {
-          await collection.prepareTemporal(geometry);
-        } catch (error) {
-          if (this._temporalOwners.has(geometry)) {
-            throw error;
-          }
-        }
-        if (!this._temporalOwners.has(geometry)) {
-          collection.releaseTemporal(geometry);
-        }
-      }
-      signal.throwIfAborted();
-      collection.adoptColorFormat(this._colorFormat, this._colorScale);
-      collection.adoptTemporal(this._temporal);
-      this._backend.setGeometryWork(this);
-      this._glassDirty = true;
-      entry.bounds = manifest.bounds;
-      entry.status = 'ready';
-      entry.revision++;
-      this._drawsRevision++;
-      this._notify(this._snapshot(entry));
-    } catch (failure) {
-      let error = failure;
-      try {
-        await this._releaseNative(native);
-      } catch (cleanup) {
-        error = new AggregateError(
-          [failure, cleanup],
-          `${String(failure)}. Retirement failed with ${String(cleanup)}.`
-        );
-      }
-      if (entry.status === 'destroyed') {
-        if (error !== failure) {
-          throw error;
-        }
-        return;
-      }
-      this._fail(entry, error);
-    }
-  }
-
-  private async _retireNative(native: NativeInstance): Promise<void> {
-    native.controller.abort();
-    try {
-      await native.work;
-    } finally {
-      await this._releaseNative(native);
-    }
-  }
-
-  private async _releaseNative(native: NativeInstance): Promise<void> {
-    try {
-      await native.collection?.destroy();
-    } finally {
-      native.collection = undefined;
-      for (const key of native.keys) {
-        this._nativeKeys.delete(key);
-      }
-      native.keys = [];
-    }
   }
 
   /**
@@ -1762,11 +1346,7 @@ export class ModelCollection implements SceneGeometryWork {
     entry.buffers.length = 0;
     entry.geometry.length = 0;
     for (const other of this._instances.values()) {
-      if (
-        other !== entry &&
-        other.native === undefined &&
-        (other.draws.length !== 0 || other.status === 'loading')
-      ) {
+      if (other !== entry && (other.draws.length !== 0 || other.status === 'loading')) {
         return;
       }
     }
@@ -1859,23 +1439,4 @@ export class ModelCollection implements SceneGeometryWork {
       error: entry.error,
     };
   }
-}
-
-function* _mzttSurfaces(tile: ResidentTile | undefined): Iterable<NativeRootPrimitive> {
-  if (tile !== undefined) {
-    for (const group of tile.placements) {
-      for (const primitive of group) {
-        if (primitive !== undefined) {
-          yield primitive;
-        }
-      }
-    }
-    if (tile.detail !== undefined) {
-      yield* tile.detail.surfaces();
-    }
-  }
-}
-
-function _fartherGlassFirst(a: NativeGlassDraw, b: NativeGlassDraw): number {
-  return b.distanceSquared - a.distanceSquared;
 }

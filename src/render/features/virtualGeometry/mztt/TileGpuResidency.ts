@@ -1,11 +1,9 @@
-import type { BoundingSphere, CullingVolume } from '@cesium/core';
+import type { BoundingSphere } from '@cesium/core';
 import type { IndexedDraw } from '../../../gpu/IndexedDraw.js';
 import type { Camera } from '../../../scene/Camera.js';
 import type { FrameView } from '../../../pipeline/contracts/FrameView.js';
 import type { NativeRootPrimitive } from '../NativeRootPrimitive.js';
 import type { ModelViewUniforms } from '../../model/ModelViewUniforms.js';
-import type { MzttViewDetail } from './MzttViewDetail.js';
-import type { MzttGpuRootRaster } from './MzttGpuRootRaster.js';
 
 export interface ResidentTile {
   /** One set of draw consumers per placement, all borrowing the same geometry. */
@@ -16,9 +14,7 @@ export interface ResidentTile {
     submitted: ReadonlySet<IndexedDraw>,
     resolve: import('./MzttPick.js').ResolveMztt
   ) => void;
-  readonly raster?: MzttGpuRootRaster | undefined;
   readonly glass?: readonly NativeRootPrimitive[];
-  readonly detail?: MzttViewDetail;
   readonly clusteredGlass?: boolean;
   readonly glassBounds?: BoundingSphere;
   readonly unified?: true;
@@ -34,7 +30,6 @@ export class TileGpuResidency {
   private _glassCount = 0;
   private _view = -1;
   private _projection = -1;
-  private _volume: CullingVolume | undefined;
   private _resident: ResidentTile | undefined;
   private _job: Promise<void> | undefined;
   private _retiring: Promise<void> | undefined;
@@ -72,12 +67,7 @@ export class TileGpuResidency {
   }
 
   get drawableCount(): number {
-    return (
-      this._draws.length +
-      this._glassCount +
-      (this.frameResident?.raster?.drawCount ?? 0) +
-      (this.frameResident?.detail?.gpuDrawCount ?? 0)
-    );
+    return this._draws.length + this._glassCount;
   }
 
   hide(): void {
@@ -102,7 +92,6 @@ export class TileGpuResidency {
       this._projection = base.projectionRevision;
       this._visible.length = 0;
       const volume = camera.frustum.computeCullingVolume(camera.positionWC, camera.directionWC, camera.upWC);
-      this._volume = volume;
       for (let index = 0; index < this._bounds.length; index++) {
         if (volume.computeVisibility(this._bounds[index]!) !== -1) {
           this._visible.push(index);
@@ -161,30 +150,14 @@ export class TileGpuResidency {
       return this._draws;
     }
     this._resident.view?.prepareFrame(view);
-    this._resident.raster?.prepareFrustum(cameraChanged);
-    const detail = this._resident.detail;
-    // A stationary view can gain a complete refinement group between submissions.
-    detail?.prepare(camera, this._volume!);
-    if (this._resident.raster !== undefined) {
-      detail?.appendRasterDetails(camera, view, this._draws);
-      const glass = glassCommands ?? this._draws;
-      const start = glass.length;
-      for (const primitive of this._resident.glass!) {
-        for (const command of primitive.prepareFrame(camera, view)) {
-          glass.push(command);
-        }
-      }
-      if (glassCommands) {
-        this._glassCount = glass.length - start;
-      }
-      return this._draws;
-    }
     for (const index of this._visible) {
       const placement = this._resident.placements[index]!;
       for (let component = 0; component < placement.length; component++) {
-        const draws =
-          detail?.drawComponent(component, camera, view) ?? placement[component]!.prepareFrame(camera, view);
-        for (const draw of draws) {
+        const primitive = placement[component];
+        if (primitive === undefined) {
+          continue;
+        }
+        for (const draw of primitive.prepareFrame(camera, view)) {
           this._draws.push(draw);
         }
       }

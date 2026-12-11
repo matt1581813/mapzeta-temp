@@ -1,11 +1,4 @@
-import boxProjection from '../virtualGeometry/shaders/nativeOcclusionBox.wgsl';
-import classifyPages from '../virtualGeometry/shaders/nativePageOcclusion.wgsl';
-import parentBindings from '../virtualGeometry/shaders/nativeParentBindings.wgsl';
-import parentCandidates from '../virtualGeometry/shaders/nativeParentCandidates.wgsl';
-import recoveryQueue from '../virtualGeometry/shaders/nativeBuildRecoveryQueue.wgsl';
-import recoverCandidates from '../virtualGeometry/shaders/nativeRecoverCandidates.wgsl';
-import parentCut from '../virtualGeometry/shaders/nativeParentCut.wgsl';
-import { Cartesian3, Matrix4, type BoundingSphere } from '@cesium/core';
+import type { BoundingSphere } from '@cesium/core';
 import type { WebGPUBackend } from '../../gpu/WebGPUBackend.js';
 import type { FrameView } from '../../pipeline/contracts/FrameView.js';
 import { scenePassDefinitions } from '../../pipeline/scenePassDefinitions.js';
@@ -13,11 +6,6 @@ import type { SceneDepthSnapshot } from '../../pipeline/contracts/SceneDepth.js'
 import type { ShaderModuleHandle } from '../../gpu/shaders/ShaderModuleHandle.js';
 import type { PipelineHandle } from '../../gpu/shaders/PipelineHandle.js';
 import { createShaderSource } from '../../gpu/shaders/ShaderSource.js';
-import compact from '../virtualGeometry/shaders/nativeClusterCompact.wgsl';
-import deferredSlots from '../virtualGeometry/shaders/nativeDeferredSlots.wgsl';
-import triangleBounds from '../virtualGeometry/shaders/nativeClusterBounds.wgsl';
-import clusterFilter from '../virtualGeometry/shaders/nativeClusterOcclusion.wgsl';
-import highLow from '../../gpu/shaderLibrary/translateHighLowRelativeToEye.wgsl';
 import reduction from './shaders/reduceDepth.wgsl';
 import masking from './shaders/cullIndirect.wgsl';
 import testBounds from './shaders/fullyOccluded.wgsl';
@@ -43,14 +31,6 @@ export class OcclusionPass {
   private _source: SceneDepthSnapshot | undefined;
   private _texture: GPUTexture | undefined;
   private _pyramid: GPUTextureView | undefined;
-  private _clusterPrograms: Promise<void> | undefined;
-  private readonly _submittedView = new Matrix4();
-  private readonly _submittedEye = new Cartesian3();
-  private _hasPredictionHistory = false;
-  private _predicted = false;
-  private _built = false;
-  pyramidSerial = -1;
-  historyValid = false;
   private readonly _projected = new Float32Array(8);
 
   private constructor(private readonly _backend: WebGPUBackend) {}
@@ -66,15 +46,7 @@ export class OcclusionPass {
     }
   }
 
-  /** Ordinary glTF and glass do not compile Nanite's cluster programs on first use. */
-  prepareClusterPrograms(): Promise<void> {
-    return (this._clusterPrograms ??= this._prepare(true).catch((error) => {
-      this._clusterPrograms = undefined;
-      throw error;
-    }));
-  }
-
-  private async _prepare(clusters = false): Promise<void> {
+  private async _prepare(): Promise<void> {
     const b = this._backend;
     const visibility = GPUShaderStage.COMPUTE;
     const sampled = (sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry => ({
@@ -88,137 +60,38 @@ export class OcclusionPass {
       storageTexture: { format: 'r32float', access: 'write-only' },
     };
     const empty = await b.bindGroupLayouts.getOrCreate({ entries: [] });
-    const buffers = (types: GPUBufferBindingType[], first = 0): GPUBindGroupLayoutEntry[] =>
-      types.map((type, i) => ({ binding: first + i, visibility, buffer: { type } }));
-    const clusterLists = (recovery: boolean, classified: boolean) => ({
-      id: (recovery ? 'nativeRecovery' : 'nativeMain') + (classified ? 'Classified' : ''),
-      entry: 'compactClusters',
-      code:
-        `const recovery = ${recovery};\nconst classified = ${classified};\n` +
-        highLow +
-        testBounds +
-        boxProjection +
-        clusterFilter +
-        deferredSlots +
-        compact,
-      entries: [
-        sampled('unfilterable-float'),
-        ...buffers(
-          [
-            'read-only-storage',
-            'read-only-storage',
-            'read-only-storage',
-            'read-only-storage',
-            'read-only-storage',
-            'storage',
-            'storage',
-            'uniform',
-            'uniform',
-            'storage',
-          ],
-          1
-        ),
-      ],
-    });
-    const variants = !clusters
-      ? [
-          { id: 'depth', entry: 'reduceDepth', code: reduction, entries: [sampled('depth'), output] },
-          {
-            id: 'mip',
-            entry: 'reduceDepth',
-            code: reduction
-              .replace('/*SOURCE_TYPE*/texture_depth_2d', 'texture_2d<f32>')
-              .replace('/*SOURCE_CHANNEL*/', '.x'),
-            entries: [sampled('unfilterable-float'), output],
-          },
-          {
-            id: 'draws',
-            entry: 'maskDraws',
-            code: testBounds + masking,
-            entries: [
-              sampled('unfilterable-float'),
-              { binding: 1, visibility, buffer: { type: 'uniform' } },
-              { binding: 2, visibility, buffer: { type: 'read-only-storage' } },
-              { binding: 3, visibility, buffer: { type: 'storage' } },
-            ] satisfies GPUBindGroupLayoutEntry[],
-          },
-          {
-            id: 'indexedPrimitives',
-            entry: 'maskPrimitives',
-            code: testBounds + indexedMasking,
-            entries: [
-              sampled('unfilterable-float'),
-              { binding: 1, visibility, buffer: { type: 'read-only-storage' } },
-              { binding: 2, visibility, buffer: { type: 'storage' } },
-            ] satisfies GPUBindGroupLayoutEntry[],
-          },
-        ]
-      : [
-          {
-            id: 'nativeBounds',
-            entry: 'buildClusterBounds',
-            code: triangleBounds,
-            entries: buffers([
-              'read-only-storage',
-              'read-only-storage',
-              'read-only-storage',
-              'read-only-storage',
-              'storage',
-              'uniform',
-              'read-only-storage',
-            ]),
-          },
-          clusterLists(true, false),
-          clusterLists(false, false),
-          {
-            id: 'nativePageVisibility',
-            entry: 'classifyPages',
-            code: highLow + testBounds + boxProjection + classifyPages,
-            entries: [
-              sampled('unfilterable-float'),
-              ...buffers(['storage', 'read-only-storage', 'read-only-storage', 'uniform'], 1),
-            ],
-          },
-          ...[false, true].map((recovery) => ({
-            id: recovery ? 'nativeParentRecovery' : 'nativeParentMain',
-            entry: recovery ? 'recoverCandidates' : 'visitParent',
-            code:
-              highLow +
-              testBounds +
-              boxProjection +
-              parentBindings +
-              (recovery ? recoverCandidates : parentCandidates),
-            entries: [
-              sampled('unfilterable-float'),
-              ...buffers(
-                [
-                  'storage',
-                  'read-only-storage',
-                  'read-only-storage',
-                  'uniform',
-                  'read-only-storage',
-                  'uniform',
-                  recovery ? 'read-only-storage' : 'storage',
-                ],
-                1
-              ),
-            ],
-          })),
-          clusterLists(false, true),
-          clusterLists(true, true),
-          {
-            id: 'nativeParentCut',
-            entry: 'markSelectedParents',
-            code: parentCut,
-            entries: buffers(['storage', 'read-only-storage', 'uniform']),
-          },
-          {
-            id: 'nativeRecovery.finishQueue',
-            entry: 'finishQueue',
-            code: recoveryQueue,
-            entries: buffers(['storage', 'storage']),
-          },
-        ];
+    const variants = [
+      { id: 'depth', entry: 'reduceDepth', code: reduction, entries: [sampled('depth'), output] },
+      {
+        id: 'mip',
+        entry: 'reduceDepth',
+        code: reduction
+          .replace('/*SOURCE_TYPE*/texture_depth_2d', 'texture_2d<f32>')
+          .replace('/*SOURCE_CHANNEL*/', '.x'),
+        entries: [sampled('unfilterable-float'), output],
+      },
+      {
+        id: 'draws',
+        entry: 'maskDraws',
+        code: testBounds + masking,
+        entries: [
+          sampled('unfilterable-float'),
+          { binding: 1, visibility, buffer: { type: 'uniform' } },
+          { binding: 2, visibility, buffer: { type: 'read-only-storage' } },
+          { binding: 3, visibility, buffer: { type: 'storage' } },
+        ] satisfies GPUBindGroupLayoutEntry[],
+      },
+      {
+        id: 'indexedPrimitives',
+        entry: 'maskPrimitives',
+        code: testBounds + indexedMasking,
+        entries: [
+          sampled('unfilterable-float'),
+          { binding: 1, visibility, buffer: { type: 'read-only-storage' } },
+          { binding: 2, visibility, buffer: { type: 'storage' } },
+        ] satisfies GPUBindGroupLayoutEntry[],
+      },
+    ];
     const initialPipelines = this._pipelines.length;
     const initialModules = this._modules.length;
     try {
@@ -249,50 +122,12 @@ export class OcclusionPass {
     }
   }
 
-  /** The previous pyramid predicts main-pass visibility. Fresh textures start at Reverse-Z far depth. */
-  beginPrediction(
-    encoder: GPUCommandEncoder,
-    depth: SceneDepthSnapshot,
-    view: FrameView
-  ): GPUComputePassEncoder {
-    if (this._source !== depth) {
-      this._resize(depth);
-    }
-    // UE's ordinary view-state reset uses 75 degrees or 10,000 cm of displacement.
-    this.historyValid =
-      this._hasPredictionHistory &&
-      Cartesian3.distanceSquared(view.positionWC, this._submittedEye) <= 100 * 100;
-    for (let axis = 0; this.historyValid && axis < 3; axis++) {
-      const a = view.viewMatrix;
-      const b = this._submittedView;
-      const dot = a[axis]! * b[axis]! + a[axis + 4]! * b[axis + 4]! + a[axis + 8]! * b[axis + 8]!;
-      this.historyValid = dot >= 0.25881904510252074;
-    }
-    this._predicted = true;
-    return encoder.beginComputePass({ label: 'Nanite historical HZB classification' });
-  }
-
-  /** Advance the view only if the matching pyramid actually reached the device queue. */
-  settlePrediction(submitted: boolean, view: FrameView | undefined, reused = false): void {
-    if (submitted) {
-      this._hasPredictionHistory = this._predicted || (reused && this._hasPredictionHistory);
-      if (this._built && view) {
-        this.pyramidSerial = this._backend.frameSubmissionSerial;
-        Matrix4.clone(view.viewMatrix, this._submittedView);
-        Cartesian3.clone(view.positionWC, this._submittedEye);
-      }
-    }
-    this._predicted = false;
-    this._built = false;
-  }
-
   /** Rebuild numeric depth every frame; views and bindings last for the attachment generation. */
   begin(encoder: GPUCommandEncoder, depth: SceneDepthSnapshot): GPUComputePassEncoder {
     if (this._source !== depth) {
       this._resize(depth);
     }
     const pass = encoder.beginComputePass({ label: scenePassDefinitions.occlusion.label });
-    this._built = true;
     for (let i = 0; i < this._levels.length; i++) {
       const level = this._levels[i]!;
       if (i < 2) {
@@ -421,36 +256,11 @@ export class OcclusionPass {
     pass.dispatchWorkgroups(Math.ceil(rows.length / (8 * 64)));
   }
 
-  get pageVisibilityPipeline(): GPUComputePipeline {
-    return this._pipelines[7]!.pipeline!;
-  }
-  parentCandidatePipeline(recovery: boolean): GPUComputePipeline {
-    return this._pipelines[recovery ? 9 : 8]!.pipeline!;
-  }
-  classifiedListPipeline(recovery: boolean): GPUComputePipeline {
-    return this._pipelines[recovery ? 11 : 10]!.pipeline!;
-  }
-  get finishRecoveryQueuePipeline(): GPUComputePipeline {
-    return this._pipelines[13]!.pipeline!;
-  }
-  get parentCutPipeline(): GPUComputePipeline {
-    return this._pipelines[12]!.pipeline!;
-  }
-  get clusterBoundsPipeline(): GPUComputePipeline {
-    return this._pipelines[4]!.pipeline!;
-  }
-  get clusterFilterPipeline(): GPUComputePipeline {
-    return this._pipelines[5]!.pipeline!;
-  }
-  get clusterMainPipeline(): GPUComputePipeline {
-    return this._pipelines[6]!.pipeline!;
-  }
   get pyramidView(): GPUTextureView {
     return this._pyramid!;
   }
 
   releaseScreen(): void {
-    this._hasPredictionHistory = false;
     if (this._texture) {
       this._backend.releaseTextureResource(this._texture);
     }

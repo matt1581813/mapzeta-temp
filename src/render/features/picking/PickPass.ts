@@ -3,9 +3,7 @@ import type { IndexedDraw } from '../../gpu/IndexedDraw.js';
 import type { SceneDepthSnapshot } from '../../pipeline/contracts/SceneDepth.js';
 import highLow from '../../gpu/shaderLibrary/translateHighLowRelativeToEye.wgsl';
 import modelVertex from '../model/shaders/staticModelVertex.wgsl';
-import clusterVertex from '../virtualGeometry/shaders/nativeClusterRaster.wgsl';
 import modelPick from './shaders/modelPick.wgsl';
-import clusterPick from './shaders/clusterPick.wgsl';
 
 export interface PickRequest {
   u: number;
@@ -38,9 +36,8 @@ export class PickPass {
       entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } }],
     });
   }
-  pipeline(kind: 'cluster' | 'model' | 'range', mode: number, source: GPURenderPipeline): GPURenderPipeline {
-    const native = kind === 'cluster',
-      range = kind === 'range';
+  pipeline(kind: 'model' | 'range', mode: number, source: GPURenderPipeline): GPURenderPipeline {
+    const range = kind === 'range';
     const key = kind + mode;
     let pipeline = this.pipelines.get(key);
     if (!pipeline) {
@@ -48,23 +45,23 @@ export class PickPass {
       if (!module) {
         module = this.device.createShaderModule({
           label: 'scene pick',
-          code: highLow + (native ? clusterVertex + clusterPick : modelVertex + modelPick),
+          code: highLow + modelVertex + modelPick,
         });
         this.modules.set(kind, module);
       }
       const layouts = [source.getBindGroupLayout(0), source.getBindGroupLayout(1)];
-      if (range) layouts.push(this.rangeLayout);
-      if (native) layouts.push(source.getBindGroupLayout(2), this.tokenLayout);
+      if (range) {
+        layouts.push(this.rangeLayout);
+      }
       pipeline = this.device.createRenderPipeline({
         label: key + ' pick',
         layout: this.device.createPipelineLayout({ bindGroupLayouts: layouts }),
         vertex: {
           module,
-          entryPoint: native ? 'pickCluster' : range ? 'pickRange' : 'pickModel',
-          buffers:
-            native || range
-              ? []
-              : [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }],
+          entryPoint: range ? 'pickRange' : 'pickModel',
+          buffers: range
+            ? []
+            : [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }],
         },
         fragment: { module, entryPoint: 'pickFragment', targets: [{ format: 'rgba32uint' }] },
         primitive: { frontFace: mode === 1 ? 'cw' : 'ccw', cullMode: mode === 2 ? 'none' : 'back' },
@@ -85,10 +82,10 @@ export class PickPass {
       x: Math.floor(u * size.width),
       y: Math.floor(v * size.height),
     }));
-    const xs = pixels.map((p) => p.x),
-      ys = pixels.map((p) => p.y);
-    const left = Math.min(...xs),
-      top = Math.min(...ys);
+    const xs = pixels.map((p) => p.x);
+    const ys = pixels.map((p) => p.y);
+    const left = Math.min(...xs);
+    const top = Math.min(...ys);
     const color = this.device.createTexture({
       label: 'pick identity',
       size,
@@ -112,8 +109,12 @@ export class PickPass {
     const release = () => {
       color.destroy();
       z.destroy();
-      for (const b of transient) b.destroy();
-      if (mapped) out.unmap();
+      for (const b of transient) {
+        b.destroy();
+      }
+      if (mapped) {
+        out.unmap();
+      }
       out.destroy();
     };
     try {
@@ -132,8 +133,9 @@ export class PickPass {
       pass.setScissorRect(left, top, Math.max(...xs) - left + 1, Math.max(...ys) - top + 1);
       jobs[0]!.draw(new PickDraws(this, pass, paused, resolvers, transient));
       pass.end();
-      for (const [i, origin] of pixels.entries())
+      for (const [i, origin] of pixels.entries()) {
         encoder.copyTextureToBuffer({ texture: color, origin }, { buffer: out, offset: 16 * i }, [1, 1]);
+      }
     } catch (error) {
       release();
       throw error;
@@ -152,10 +154,11 @@ export class PickPass {
         release();
       }
       for (const [i, job] of jobs.entries()) {
-        const at = i * 4,
-          token = words[at]!;
-        if (!token) job.resolve(undefined);
-        else {
+        const at = i * 4;
+        const token = words[at]!;
+        if (!token) {
+          job.resolve(undefined);
+        } else {
           try {
             void Promise.resolve(resolvers[token - 1]!(words[at + 1]!, words[at + 2]!, words[at + 3]!)).then(
               job.resolve,
@@ -180,8 +183,9 @@ export class PickDraws {
   model(draw: IndexedDraw, mode: number, resolve: ResolvePick): void {
     const token = this.resolvers.push(resolve);
     this.pass.setPipeline(this.owner.pipeline('model', mode, draw.pipeline));
-    for (const cmd of draw.bindings.bindGroups.slice(0, 2))
+    for (const cmd of draw.bindings.bindGroups.slice(0, 2)) {
       this.pass.setBindGroup(cmd.index, cmd.record.bindGroup!, cmd.dynamicOffsets);
+    }
     this.pass.setVertexBuffer(0, draw.positions);
     this.pass.setIndexBuffer(draw.indices, draw.indexFormat);
     this.pass.drawIndexed(draw.indexCount, 1, draw.firstIndex ?? 0, 0, token);
@@ -189,8 +193,9 @@ export class PickDraws {
   range(draw: IndexedDraw, mode: number, resolve: ResolvePick): void {
     const token = this.resolvers.push(resolve);
     this.pass.setPipeline(this.owner.pipeline('range', mode, draw.pipeline));
-    for (const cmd of draw.bindings.bindGroups.slice(0, 2))
+    for (const cmd of draw.bindings.bindGroups.slice(0, 2)) {
       this.pass.setBindGroup(cmd.index, cmd.record.bindGroup!, cmd.dynamicOffsets);
+    }
     this.pass.setBindGroup(
       2,
       this.owner.device.createBindGroup({

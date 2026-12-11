@@ -1075,16 +1075,8 @@ export class WebGPUBackend implements UniformPageOwner {
             } else if (!this._naniteVisibility.reuseVisibility) {
               geometryWork.captureClusterHistoryHzb!(encoder, this._indexedDepthSnapshot, frameView!, false);
             }
-          } else if (
-            geometryWork?.hasOcclusionCandidates &&
-            this._occlusion &&
-            !this._naniteVisibility.shouldSkipGlassOcclusion(draws.length)
-          ) {
-            const pass = this._occlusion.begin(encoder, this._indexedDepthSnapshot);
-            geometryWork.encodeOcclusion!(pass, this._occlusion, frameView!);
-            pass.end();
-          } else if (this._naniteVisibility.captureReferenceDepth) {
-            this._occlusion!.begin(encoder, this._indexedDepthSnapshot).end();
+          } else if (this._naniteVisibility.captureReferenceDepth && this._occlusion) {
+            this._occlusion.begin(encoder, this._indexedDepthSnapshot).end();
           }
           geometryWork?.encodeGlass?.(
             encoder,
@@ -1121,9 +1113,7 @@ export class WebGPUBackend implements UniformPageOwner {
             const submitted = this._frameSubmissionSerial !== serial;
             this._naniteVisibility.settle(submitted, {
               hasClusterOcclusion: Boolean(geometryWork?.hasClusterOcclusion),
-              historyValid: geometryWork?.ownsClusterHzb
-                ? this._unifiedHistoryValid
-                : Boolean(this._occlusion?.historyValid),
+              historyValid: Boolean(geometryWork?.ownsClusterHzb && this._unifiedHistoryValid),
               interactiveClusterView: Boolean(geometryWork?.interactiveClusterView),
               revision: geometryWork?.clusterOcclusionRevision,
               hasTemporal: temporal !== undefined,
@@ -1133,7 +1123,6 @@ export class WebGPUBackend implements UniformPageOwner {
               drawsLength: draws.length,
               hasOcclusionCandidates: Boolean(geometryWork?.hasOcclusionCandidates),
             });
-            this._occlusion?.settlePrediction(submitted, frameView, this._naniteVisibility.reuseVisibility);
             geometryWork?.settle(submitted);
           }
         }
@@ -1197,12 +1186,7 @@ export class WebGPUBackend implements UniformPageOwner {
    */
   private readonly _encodeSurfacePass = (encoder: GPUCommandEncoder, inputs: SceneFrameInputs): void => {
     const work = this._geometryWork;
-    const unifiedHzb = Boolean(work?.ownsClusterHzb && work.hasClusterOcclusion && inputs.depth);
-    const legacyFilter =
-      !unifiedHzb && work?.hasClusterOcclusion && inputs.depth && this._occlusion
-        ? this._occlusion
-        : undefined;
-    const filter = unifiedHzb || legacyFilter !== undefined;
+    const filter = Boolean(work?.ownsClusterHzb && work.hasClusterOcclusion && inputs.depth);
     const geometry = this._temporalGeometry;
     const temporal = geometry !== undefined;
     const colorFormat = this._effect?.surface?.format ?? this.format;
@@ -1222,19 +1206,10 @@ export class WebGPUBackend implements UniformPageOwner {
       }
       this._bundlePass.depthStencilFormat = depthFormat;
     }
-    const useVisResolve = Boolean(unifiedHzb && work!.ownsClusterVisBuffer);
+    const useVisResolve = Boolean(filter && work!.ownsClusterVisBuffer);
     const reuse = this._naniteVisibility.reuseVisibility;
     if (filter && !reuse) {
-      if (unifiedHzb) {
-        this._unifiedHistoryValid = work!.prepareClusterVisibility!(encoder, inputs.depth!, inputs.view!);
-      } else {
-        const prediction = legacyFilter!.beginPrediction(encoder, inputs.depth!, inputs.view!);
-        work!.filterOpaqueClusters!(prediction, legacyFilter!, 'main');
-        if (legacyFilter!.historyValid) {
-          work!.filterOpaqueClusters!(prediction, legacyFilter!, 'queue');
-        }
-        prediction.end();
-      }
+      this._unifiedHistoryValid = work!.prepareClusterVisibility!(encoder, inputs.depth!, inputs.view!);
     }
     if (useVisResolve) {
       work!.encodeVisMain!(encoder, inputs.depth!, inputs.view!, geometry, reuse);
@@ -1256,13 +1231,7 @@ export class WebGPUBackend implements UniformPageOwner {
           // Both accepted indirect lists still draw into this frame's fresh depth and color targets.
           if (!reuse) {
             pass.end();
-            if (unifiedHzb) {
-              work!.buildClusterRecovery!(encoder, inputs.depth!, inputs.view!);
-            } else {
-              const recovery = legacyFilter!.begin(encoder, inputs.depth!);
-              work!.filterOpaqueClusters!(recovery, legacyFilter!, 'post');
-              recovery.end();
-            }
+            work!.buildClusterRecovery!(encoder, inputs.depth!, inputs.view!);
             pass = this._resumeSurface(encoder, inputs.depth!);
           }
           work!.encodeSurface!(pass, colorFormat, geometry, 'post');

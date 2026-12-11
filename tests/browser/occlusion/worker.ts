@@ -1,6 +1,5 @@
 import { WebGPUBackend } from '../../../src/render/gpu/WebGPUBackend.js';
 import { OcclusionPass } from '../../../src/render/features/occlusion/OcclusionPass.js';
-import { verifyNativeClusters } from './nativeClusters.js';
 import type { SceneDepthSnapshot } from '../../../src/render/pipeline/contracts/SceneDepth.js';
 
 import depthTest from '../../../src/render/features/occlusion/shaders/fullyOccluded.wgsl';
@@ -168,7 +167,7 @@ async function verify() {
         }
         observed[name] = result[1]!;
       }
-      return { ...observed, opaqueClusters: await verifyNativeClusters(d, stage, input) };
+      return observed;
     } finally {
       stage.destroy();
     }

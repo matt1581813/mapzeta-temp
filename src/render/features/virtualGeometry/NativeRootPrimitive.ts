@@ -8,10 +8,14 @@ import { StaticModelProgram } from '../model/StaticModelProgram.js';
 import { ModelViewUniforms } from '../model/ModelViewUniforms.js';
 import type { ModelProjectionUniform } from '../model/ModelViewUniforms.js';
 import { encodePositionHighLow } from '../../gpu/coordinates/encodePositionHighLow.js';
-import type { NativeRootGeometry } from './NativeRootGeometry.js';
 import type { PreparedDrawBindings } from '../../gpu/shaders/DrawBindingCompiler.js';
-import type { NativeGeometryStreams } from './NativeGeometryPool.js';
 import { NATIVE_RESOURCE_MAXIMUM_CLUSTERS } from '../../../shared/nanite/NativeProfileLimits.js';
+
+export interface NativeRootGeometryStreams {
+  readonly positions: GPUBuffer;
+  readonly indices: GPUBuffer;
+  readonly indexCount: number;
+}
 import type { SurfaceColorFormat } from '../../pipeline/contracts/SurfaceColor.js';
 import type { TemporalGeometry, TemporalIndexedDraw } from '../temporalReconstruction/TemporalGeometry.js';
 import { rigidTemporalMaterialPolicy } from '../../../shared/materials/TemporalMaterialPolicy.js';
@@ -86,7 +90,7 @@ export class NativeRootPrimitive {
    */
   static async create(
     backend: WebGPUBackend,
-    geometry: Pick<NativeRootGeometry, 'positions' | 'indices' | 'indexCount'>,
+    geometry: NativeRootGeometryStreams,
     modelMatrix: Matrix4,
     color: readonly number[],
     doubleSided: boolean,
@@ -203,7 +207,7 @@ export class NativeRootPrimitive {
    */
   static async createRanged(
     backend: WebGPUBackend,
-    geometry: Pick<NativeRootGeometry, 'positions' | 'indices' | 'indexCount'>,
+    geometry: NativeRootGeometryStreams,
     modelMatrix: Matrix4,
     color: readonly number[],
     doubleSided: boolean,
@@ -256,7 +260,7 @@ export class NativeRootPrimitive {
     slot: number,
     spans: Uint32Array,
     count: number,
-    banks?: readonly NativeGeometryStreams[],
+    banks?: readonly Pick<NativeRootGeometryStreams, 'positions' | 'indices'>[],
     bankIds?: Uint8Array
   ): void {
     this.invalidateGeometry();

@@ -2,10 +2,7 @@ import type { WebGPUBackend } from '../gpu/WebGPUBackend.js';
 import { MeshoptGpuDecoder } from '../gpu/codecs/MeshoptGpuDecoder.js';
 import type { ResourceClient } from './ResourceClient.js';
 import { AssetReadQueue } from './AssetReadQueue.js';
-import { NativeDetailBatch } from '../features/virtualGeometry/NativeDetailBatch.js';
 
-/** Maximum detail pages grouped into one preparePages batch after the initial ramp. */
-const maximumDetailBatchPages = 12;
 /** Dedicated directory-open lanes keep MZTT root opening from queuing behind detail page waves. */
 const maximumFineReadSlots = 8;
 /** Maximum newly adopted detail rows installed per real submitted Scene frame. */
@@ -25,7 +22,6 @@ export class NaniteLoaderGroup {
   lastGpuSerial = -1;
   readonly reads: AssetReadQueue;
   readonly fineReads: AssetReadQueue;
-  private _batch?: NativeDetailBatch;
   private _rowCredits = rowCreditsPerFrame;
   private _firstRowAt: number | undefined;
   private readonly _rowWaiters: RowWaiter[] = [];
@@ -36,16 +32,13 @@ export class NaniteLoaderGroup {
       readSlots: this.readSlots,
       activeReads: this.reads.active + this.fineReads.active,
       waitingReads: this.reads.waiting + this.fineReads.waiting,
-      ...(this._batch?.diagnostics ?? { queuedPages: 0, readingBatches: 0, heldSlots: 0 }),
+      queuedPages: 0,
+      readingBatches: 0,
+      heldSlots: 0,
     };
   }
 
-  /** Whether the shared detail batch is actively consuming or installing pages. */
-  get detailBatchBusy(): boolean {
-    return this._batch?.isRunning === true;
-  }
-
-  private _pending: Promise<{ decoder: MeshoptGpuDecoder; batch: NativeDetailBatch }> | undefined;
+  private _pending: Promise<MeshoptGpuDecoder> | undefined;
 
   constructor(
     private readonly _backend: WebGPUBackend,
@@ -92,25 +85,11 @@ export class NaniteLoaderGroup {
     });
   }
 
-  prepare() {
-    return (this._pending ??= MeshoptGpuDecoder.create(this._backend).then(
-      (decoder) => {
-        this._batch = new NativeDetailBatch(
-          this._backend,
-          this._resources,
-          decoder,
-          false,
-          maximumDetailBatchPages,
-          this.reads,
-          true
-        );
-        return { decoder, batch: this._batch };
-      },
-      (error: unknown) => {
-        this._pending = undefined;
-        throw error;
-      }
-    ));
+  prepare(): Promise<MeshoptGpuDecoder> {
+    return (this._pending ??= MeshoptGpuDecoder.create(this._backend).catch((error: unknown) => {
+      this._pending = undefined;
+      throw error;
+    }));
   }
 
   /** Advance row-adoption credits and same-bank detail wave gates once a real frame submission completes. */
@@ -120,18 +99,13 @@ export class NaniteLoaderGroup {
     while (this._rowWaiters.length > 0 && this.takeRow()) {
       this._rowWaiters.shift()!.grant();
     }
-    this._batch?.notifyFrameSubmitted();
   }
 
   async close(): Promise<void> {
     if (!this._pending) {
       return;
     }
-    const { batch, decoder } = await this._pending;
-    try {
-      await batch.close();
-    } finally {
-      await decoder.destroy();
-    }
+    const decoder = await this._pending;
+    await decoder.destroy();
   }
 }

@@ -1,12 +1,12 @@
-# MapZeta 不透明 Nanite 对齐 UE 5.9.0 实施设计（`Opaque-1 → Opaque-3`）
+# MapZeta 不透明 Nanite 对齐 UE 5.9.0 实施设计（`Opaque-1 → Glass-1 → M4`）
 
 > 状态记录（2026-12-11）：
 > - **`Opaque-1`（已完成，tag `v0.6.0-nanite-opaque1`）**：UE 5.9 自适应 1–3 层 `NodeCull` + Two-Pass Reverse-Z HZB + 无条件步进水位线，全景 `orbit_raf` 不透明耗时 `0.5221 ms`。
-> - **`Opaque-2`（已完成，tag `v0.6.0-nanite-opaque2`）**：经实测调整为硬件 `RenderBundle` 直写 `r32uint` Visibility Buffer + `O(1)` 位移 `8×8` tile 分类 + 3-bank 延迟解析与 `1px` Pick（`orbit_raf` `0.5897 ms`、`near_raf` `0.8885 ms`、`GPU 61%`、峰值缓冲记账 `297.67 MB`）。
+> - **`Opaque-2`（已完成，tag `v0.6.0-nanite-opaque2`）**：硬件 `RenderBundle` 直写 `r32uint` Visibility Buffer + `O(1)` 位移 `8×8` tile 分类 + 3-bank 延迟解析与 `1px` Pick（`orbit_raf` `0.5897 ms`、`near_raf` `0.8885 ms`、`GPU 61%`、峰值缓冲记账 `297.67 MB`）。
 > - **`Opaque-3`（已完成，tag `v0.6.0-nanite-opaque3`）**：`4 MiB` 合并 staging、每帧上传字节硬预算、4096-slot GPU 优先级反馈哈希表、3 槽反馈环与池水位 `< 85%` `15,000 ms` 滞回 / 页级 LRU。
-> - **`Glass-1`（已通过 RTX 4080 实机验收，待打标）**：半透明 `NativeGlassOit` 改用 `16×16` 稀疏瓦片 `drawIndirect`、显式 `textureLoad(opaqueDepth)` 提前剔除、稳态自清理 `heads`/`tileSeen`（零全屏清零）、1–2 层快路径与 `144 B` 紧致 12 层排序；`orbit_raf` 半透明耗时 `0.1638 ms`、`near_raf` `0.3241 ms`（降幅约 **70%**）。
-> - **下一步规划**：可选玻璃双面审计与 16 层 / 动态 `nodes` 扩容加固、`Glass-1` 提交打标、`M4` 默认切换（`naniteUnified = true`），以及面向大量叶片 / 粒子的高过绘分桶管线接入。
-> - **隔离约定**：在 `Opaque-1 → Opaque-3` 全部完成真机验收前，[ModelCollection.ts](../src/render/features/model/ModelCollection.ts) 中 `naniteUnified` 保持默认 `false`；不修改 MZTT/MZFT 资产格式、Resource Worker、缓存及跨 Worker `MessagePort` 协议；Scene Worker 独占渲染。
+> - **`Glass-1`（已完成，commit `2c554fb`，tag `v0.6.0-nanite-glass1`）**：半透明 `NativeGlassOit` 改用 `16×16` 稀疏瓦片 `drawIndirect`、显式 `textureLoad(opaqueDepth)` 提前剔除、稳态自清理 `heads`/`tileSeen`（零全屏清零）、1–2 层快路径与 `144 B` 紧致 12 层排序；`orbit_raf` 半透明耗时 `0.1638 ms`、`near_raf` `0.3241 ms`（降幅约 **70%**）。
+> - **`M4`（默认切换 + 旧代码彻底退役 + RTX 4080 单因子消融已完成）**：[ModelCollection.ts](../src/render/features/model/ModelCollection.ts) 与 `Scene` / `WebGPUBackend` 移除旧 Nanite/MZTT 路径，默认无条件启用 `NaniteUnifiedRuntime`；已通过 `C:/AI/tools/safe-delete.ps1` 安全回收 **76 个旧条目 / 96 个文件（1,004,350 字节）**；原生默认构建通过拾取 `18/18`、TAA 3 次回访 `0` 差异、销毁零泄漏与 7 轨迹 `239–240 FPS` 验收，并完成四组单因子消融对照（详见第 5 节）。
+> - **隔离约定**：严格保持三入口隔离（`main` / `render` / `resource`）、Scene Worker 独占渲染、不修改 MZTT/MZFT 资产格式、Resource Worker 及跨 Worker `MessagePort` 协议。
 
 ---
 
@@ -116,5 +116,65 @@
    - 若少量植物资产必须使用多层软边缘半透明贴图混合（且存在大量叠层），**不写入 `NativeGlassOit` 链表**，应单独建立低成本的 **WBOIT（Weighted Blended OIT，单 Pass 硬件加性混合 `accum` + `reveal`，零原子操作、零节点池、内存与耗时对叠层数 $O(1)$ 恒定）** 渲染桶；待未来需要彩色穿透染色时再扩展轻量 Froxel VBOIT（同样复用不透明深度，禁用 `SceneColor` 折射采样）。
 3. **硬表面精确链表 OIT 自身抗溢出加固路线**：
    - **排序层数与动态池容量**：硬表面 OIT 可按需由 `12` 层微调至 **`16` 层**（`192 B`）；将 `nodes` 池由固定上限改为 **按需 `2×` 弹性扩容**（如起步 `1M` 节点 = `16 MiB`，发生溢出时下一帧自动扩至 `8M`），既减少闲置显存又避免突发溢出；
-   - **链表 + WBOIT 混合兜底 / 远端截断（可选扩展）**：若将来仍出现几十层玻璃叠加走廊，可对 `NativeGlassOit` 增加每像素节点计数上限（如 `≤ 16`）：超出 `16` 节点或池满后不再 `discard`，改落入硬件加性 WBOIT 兜底附件合成背景尾层；或配合粗略由近及远提交及 per-pixel `atomicMin` 记录最远保留深度实现超出层提前早退；
+   - **链表 + WBOIT 混合兜底 / 远端截断（可选扩展）**：若将来仍出现几十层玻璃叠加走廊，可对 `NativeGlassOit` 增加每像素节点计数上限（如 `≤ 16`）：超出 `16` 节点或池满后不再 `discard`，改落入硬件加性 WBOIT 兜底附件合成背景尾层；或配合粗略由近及远提交及 per-pixel `atomicMin` 记录最远保留深度实现超出层提前早退。
+
+---
+
+## 5. M4 旧代码彻底退役与 RTX 4080 单因子消融试验
+
+### 5.1 M4 代码退役与解耦清单
+
+1. **架构切换与保留模块解耦**：
+   - [ModelCollection.ts](../src/render/features/model/ModelCollection.ts)：移除 `naniteUnified` 开关及所有旧 `NativeModelCollection` / `installTile` / `MzttViewDetail` / `NaniteStreamingManager` / `NaniteDrawStatistics` 路径，MZTT 无条件走 `NaniteUnifiedRuntime`；拒绝已退役的旧 `'nanite'` manifest 类型。
+   - 保留通用基础设施解耦重用：[OcclusionPass.ts](../src/render/features/occlusion/OcclusionPass.ts) 仅保留普通 glTF 遮挡与深度金字塔；[PickPass.ts](../src/render/features/picking/PickPass.ts) 移除 `'cluster'` 管线并保留 `tokenLayout` / `clusterToken` 供统一管线拾取；[NativeGlassOit.ts](../src/render/features/virtualGeometry/NativeGlassOit.ts) 精简旧 cluster bundle（collect 管线由 12 降至 6，保留 indexed 玻璃与核心 `collectLayout`/`resolve` 阶段，`nativeGlassCollect.wgsl` 保留 `collectIndexed` 与统一 `NaniteRasterPass` 使用的 `collectCluster`）；`TileComponent` 与 `MzttDetailCandidate` 迁入 [readTilePlacement.ts](../src/render/features/virtualGeometry/mztt/readTilePlacement.ts)；[NativeRootPrimitive.ts](../src/render/features/virtualGeometry/NativeRootPrimitive.ts)、[MzttPick.ts](../src/render/features/virtualGeometry/mztt/MzttPick.ts)、[TileGpuResidency.ts](../src/render/features/virtualGeometry/mztt/TileGpuResidency.ts)、[NaniteLoaderGroup.ts](../src/render/resources/NaniteLoaderGroup.ts)、[SceneGeometryWork.ts](../src/render/pipeline/contracts/SceneGeometryWork.ts) 及 [WebGPUBackend.ts](../src/render/gpu/WebGPUBackend.ts) 清理遗留绑定与 `legacyFilter` 分支。
+2. **安全回收统计（`C:/AI/tools/safe-delete.ps1` → 同盘回收区 `C:\AI\recovery\trash`）**：
+   - 共退役 **76 个条目（96 个文件，合计 `1,004,350` 字节 / `~980.8 KiB`，100% 核验通过）**：
+     - 渲染源码 TS **27** 个：`virtualGeometry/mztt/{installTile,MzttGpuDetailRaster,MzttGpuRootRaster,MzttViewDetail}.ts`（4 个）+ `virtualGeometry/` 下旧 LOD/Bank/Pool/ClusterRaster/Compactor/StreamingManager/Manifest 等（23 个）；
+     - 遗留 WGSL **23** 个：`virtualGeometry/shaders/*.wgsl`（22 个）+ `picking/shaders/clusterPick.wgsl`（1 个）；现保留全项目 `216` 个 `.wgsl`；
+     - 遗留测试 **13** 个单元测试 + **12** 个浏览器验收目录（`tests/browser/{mzttCache,native*}`）+ **1** 个 `tests/browser/occlusion/nativeClusters.ts`（`NativeRootPrimitive.test.ts` 与 `TileGpuResidency.test.ts` 解耦保留，`tools/projectConfig.json` 已并入 `NativeGlassOit.test.ts`）。
+   - M4 正式构建产物：3 个严格隔离入口、`738` 个源文件输入；`dist/mapzeta.js` `149 inputs / 151,546 B`、`dist/workers/sceneWorker.js` `562 inputs / 3,563,777 B`、`dist/workers/resourceWorker.js` `138 inputs / 337,531 B`。
+
+### 5.2 M4 原生默认构建实机验收（RTX 4080 Laptop，`2561×1440`）
+
+直接加载未改动的 `dist/workers/sceneWorker.js`（零调试参数注入）：
+- **正确性与稳定性**：无 TAA Pick **`18/18`**；TAA 3 次往返重访 `within = [0, 0, 0]`、`crossDiffs = 0`；`destroy()` 后 `postDestroyBuffers` 全部归 `0`（`peakBudgetChargedBytes = 351,583,296 B ≈ 335.3 MiB`）；全过程 `0` console/page/WebGPU 报错、`0` 次 `≥50 ms` 长帧。
+
+| 场景 | Submit FPS | 最大帧间隔 ms | 整卡 GPU 均值 / 峰值 | `mainGpuMs` | 不透明耗时 ms（Cull+HZB / Vis） | 半透明耗时 ms（Collect / Resolve） |
+| --- | ---: | ---: | --- | ---: | --- | --- |
+| `still` | `240.01` | `5.6` | `43.25% / 44%` | `0.866` | `0.2574` (`0 / 0.2574`) | `0.1637` (`0.1440 / 0.0197`) |
+| `orbit_20hz` | `239.97` | `5.7` | `47.00% / 48%` | `0.918` | `0.5791` (`0.3143 / 0.2648`) | `0.1613` (`0.1418 / 0.0195`) |
+| `orbit_raf` | `238.84` | `23.3` | `53.67% / 54%` | `1.180` | `0.5836` (`0.3196 / 0.2640`) | `0.1576` (`0.1378 / 0.0198`) |
+| `rotate_raf` | `239.40` | `24.2` | `53.27% / 55%` | `1.172` | `0.5839` (`0.3216 / 0.2623`) | `0.1507` (`0.1328 / 0.0179`) |
+| `zoom_20hz` | `239.67` | `12.3` | `47.17% / 49%` | `0.943` | `0.6235` (`0.3555 / 0.2680`) | `0.1643` (`0.1435 / 0.0208`) |
+| `near_20hz` | `239.00` | `16.9` | `55.00% / 63%` | `1.252` | `0.8607` (`0.4615 / 0.3992`) | `0.2903` (`0.2398 / 0.0505`) |
+| `near_raf` | `240.00` | `5.7` | `59.50% / 71%` | `1.531` | `0.7690` (`0.3726 / 0.3964`) | `0.3079` (`0.2464 / 0.0615`) |
+
+### 5.3 中国尊 9 区段玻璃双面（`doubleSided`）资产审计
+
+扫描 9 个 `.mztt` 材质与 placement 目录（`flags & 4`）：**全楼 3,839 个构件全部开启 `doubleSided = true`**（0 个单面构件，0 个 indexed glass）：
+- `bottom`：122（不透明 120 + 玻璃 2）｜ `01`：371（323 + 48）｜ `02`：286（246 + 40）｜ `03`：261（229 + 32）｜ `04`：225（193 + 32）｜ `05`：253（213 + 40）｜ `06`：238（198 + 40）｜ `07`：228（180 + 48）｜ `top`：1,855（1,474 + 381）
+- 合计：**不透明 3,176 个**（全双面）、**玻璃 663 个**（全 `native` 聚类、全双面）。
+
+### 5.4 RTX 4080 单因子消融试验结果（`2561×1440`，`P0 / 2475 MHz` 同构编译对比）
+
+以未补丁同构包 `A0_single` 为对照基准，每次仅修改单一项编译 `sceneWorker` 验证对应机制净收益与代价（像素差异在**关 TAA + 排除左上角 HUD** 下精确统计；首次全量连跑期间 `A2_hzbFull near_raf` 与 `A3` 曾受短暂驱动降频至 100% 占用干扰，下表性能取锁定 `P0 / 2475 MHz` 复核实测，实绘簇/三角与 OIT 节点取 `whole_tower` / `lower_side`）：
+
+| 消融组（单一改动） | 全景/近景实绘不透明三角 | 全景/近景 OIT 节点数 | `orbit_raf` 耗时 (cullHzb / vis / glass) | `near_raf` 耗时 (cullHzb / vis / glass) | 关键净影响与画质差异（关 TAA 去 HUD） |
+| --- | --- | --- | --- | --- | --- |
+| **`A0_single`（M4 完整基线）** | `770,800` / `895,367` | `513,032` / `1,841,742` | `0.3246` / `0.2607` / `0.1641` ms | `0.3935` / `0.3973` / `0.3245` ms | `240 / 234–237 FPS`，`GPU 50%–62%`，`mainGpu 0.87–1.57 ms` |
+| **`A1_noHzb`**（保留视锥/LOD，仅关 HZB 剔除） | `1,077,886` **`(+39.8%)`** / `1,449,764` **`(+61.9%)`** | `509,623` / `1,840,890` | `0.3029` / `0.3177` **`(+21.9%)`** / `0.1714` ms | `0.3992` / `0.4761` **`(+19.8%)`** / `0.3157` ms | HZB 拦截 `39%–63%` 背面三角并净降 Vis 光栅 **`19%–24%`**；画质 **`>2/255` 差异 `0.000%`**（`maxD=1`） |
+| **`A2_hzbFull`**（`2048×1024` 全分辨率 HZB vs `1024×512`） | `766,607` `(-0.54%)` / `893,096` `(-0.25%)` | `512,517` / `1,841,743` | `0.3967` **`(+22.2%)`** / `0.2590` / `0.1755` ms | `0.5271` **`(+34.0%)`** / `0.3964` / `0.3243` ms | 全分辨率让 HZB 多耗时 `+0.072~+0.134 ms`，而 Vis 仅省 `~0.001 ms`，证实 **`halfResolution=true` 最优** |
+| **`A3_glassSingleSided`**（强制玻璃 `cullMode: back`） | `770,800` / `895,367` | **`249,857 (-51.3%)`** / **`904,840 (-50.9%)`** | `0.3217` / `0.2593` / **`0.1240 (-24.4%)`** ms | `0.4125` / `0.3970` / **`0.2272 (-30.0%)`** ms | 节点减半、半透明快 `24%–30%`；但改变双面材质致 **`>16/255` 差异全楼 `6.86%`、近景 `25.31%`**（须保持双面或从资产改单壁） |
+| **`A4_oit16`**（Resolve 排序由 12 层扩至 16 层） | `770,800` / `895,367` | `511,274` / `1,840,890` | `0.3165` / `0.2621` / `0.1616` ms | `0.3840` / `0.3982` / `0.3054` ms | 12 层+尾部吸收与 16 层**画质 `>2/255` 差异 `0.000%`**（`maxD=1`），省下 `25%` 寄存器栈（`144 B vs 192 B`） |
+
+### 5.5 跨阶段演进消融总表（MapZeta `M3 → M4` vs `UE 5.9 Preview`）
+
+| 阶段里程碑 | 核心模块演进 | 全景 `orbit_raf` 不透明 / 半透明 GPU ms | 近景 `near_raf` 不透明 / 半透明 GPU ms | 峰值帧间 / 关键流送与显存收益 |
+| --- | --- | --- | --- | --- |
+| **UE 5.9 Preview（Unlit, 无 HDR/AA）** | C++ Nanite + `r.OIT.Method=0` | `Nanite::DrawGeometry 0.4563` / `Translucency 0.1795` | — | `326.1 / 310.95 FPS`，WDDM 专用显存 `~1,595 MiB`（池 `576 MiB`） |
+| **M3 基线（WebGPU 原旧路径前序）** | 旧多步 CPU/GPU 细化与 Forward | `~0.648`（cullHzb `0.442`）/ 独立排序 | `~1.028`（cullHzb `0.628`）/ 独立排序 | 近景 `writeBuffer 801–954 KB/f`，存在 `55 ms` 偶发长尾与 `250–306` 次 HTTP 206 重拉 |
+| **`Opaque-1`（`v0.6.0-nanite-opaque1`）** | 自适应 1–3 层 NodeCull + 统一场景表 + 三级 HZB | `0.5221` (`0.3251` cullHzb) / `—` | `0.8881` (`0.4333` cullHzb) / `—` | 去除 3× 滞回重扫与人为数量上限；TAA 跨轮重访实现 `0` 差异 |
+| **`Opaque-2`（`v0.6.0-nanite-opaque2`）** | 硬件 `RenderBundle` 直写 `r32uint` VisBuffer + `8×8` 分批解析 | `0.5897` / 全屏 32 层 OIT `~0.551`（仅 resolve `0.4682`） | `0.8885`（光栅+解析 `0.3962`）/ `~1.088`（仅 resolve `0.9625`） | 峰缓冲记账 `297.67 MB`；`1px` VisBuffer Pick `18/18` |
+| **`Opaque-3`（`v0.6.0-nanite-opaque3`）** | `4 MiB` 合并 staging + 帧上传预算 + `4096`-slot hash + LRU | `0.6286` / `0.5514` (`resolve 0.4793`) | `0.9314` / `1.0876` (`resolve 0.9799`) | `near_raf maxMs 21.3→6.7 ms`、`transcode 927→15`、`wb 848→69.9 KB/f`、`rotate_raf 206: 39→2` |
+| **`Glass-1 + M4`（默认唯一路径，当前工作区）** | `16×16` 稀疏 `drawIndirect` OIT + 稳态自清理 + 旧代码彻底退役 | **`0.5836`** / **`0.1576`**（`238.8 FPS`, `mainGpu 1.18 ms`, `GPU 53.7%`） | **`0.7690`** / **`0.3079`**（`240.0 FPS`, `mainGpu 1.53 ms`, `GPU 59.5%`） | 玻璃 `-70%`（全景低于 UE 无 OIT `0.1795 ms`），OIT 显存 `-61 MiB`，退役 `96` 个旧文件（`~981 KiB`） |
    - **玻璃双面审计待办**：后续择机对 9 段中国尊玻璃组件做一次 `doubleSided` 几何属性审计与背面剔除 A/B 实验（核实是闭合双壁薄盒还是单面薄片，以决定是否还能进一步裁剪玻璃 collect 开销）。

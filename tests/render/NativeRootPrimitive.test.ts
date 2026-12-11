@@ -2,14 +2,32 @@ import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { Cartesian3, Matrix4 } from '@cesium/core';
 
-import { NativeGeometryPool } from '../../src/render/features/virtualGeometry/NativeGeometryPool.js';
 import { NativeRootPrimitive } from '../../src/render/features/virtualGeometry/NativeRootPrimitive.js';
+import type { WebGPUBackend } from '../../src/render/gpu/WebGPUBackend.js';
 import { Camera } from '../../src/render/scene/Camera.js';
 import { ModelViewUniforms } from '../../src/render/features/model/ModelViewUniforms.js';
 import { StaticModelProgram } from '../../src/render/features/model/StaticModelProgram.js';
 import { UniformPacker } from '../../src/render/gpu/uniforms/UniformPacker.js';
 import { TemporalDrawUniforms } from '../../src/render/features/temporalReconstruction/TemporalDrawUniforms.js';
 import { createNativeGeometryBackingFixture } from './nativeGeometryBackingFixture.js';
+
+function _createTestStreams(backend: WebGPUBackend, bankCount = 1) {
+  const banks = Array.from({ length: bankCount }, () => ({
+    positions: backend.createBufferResource({ size: 64, usage: GPUBufferUsage.VERTEX }),
+    indices: backend.createBufferResource({ size: 64, usage: GPUBufferUsage.INDEX }),
+  }));
+  return {
+    positions: banks[0]!.positions,
+    indices: banks[0]!.indices,
+    banks,
+    destroy() {
+      for (const bank of banks) {
+        backend.releaseBufferResource(bank.positions);
+        backend.releaseBufferResource(bank.indices);
+      }
+    },
+  };
+}
 
 test('model presentation, HDR and temporal pipelines use UE near-or-equal while glass remains depth read-only', async (t) => {
   const native = await createNativeGeometryBackingFixture();
@@ -54,7 +72,7 @@ test('actual model vertex and fragment modules read the same 48-byte static inst
   const native = await createNativeGeometryBackingFixture({
     managerOptions: { budgetBytes: 1024, maximumBackings: 6 },
   });
-  let pool: NativeGeometryPool | undefined;
+  let pool: ReturnType<typeof _createTestStreams> | undefined;
   let model: NativeRootPrimitive | undefined;
   t.after(() => {
     model?.destroy();
@@ -67,7 +85,7 @@ test('actual model vertex and fragment modules read the same 48-byte static inst
     codes.push(descriptor.code);
     return createModule.call(this, descriptor);
   };
-  pool = NativeGeometryPool.create(native.backend, 4, 4, 4, 1);
+  pool = _createTestStreams(native.backend);
   model = await NativeRootPrimitive.create(
     native.backend,
     { positions: pool.positions, indices: pool.indices, indexCount: 3 },
@@ -103,7 +121,7 @@ test('moving a static native model updates the shared View and original double-p
     managerOptions: { budgetBytes: 1024, maximumBackings: 6 },
   });
   t.after(n.close);
-  const geometry = NativeGeometryPool.create(n.backend, 4, 4, 4, 1);
+  const geometry = _createTestStreams(n.backend);
   const primitive = await NativeRootPrimitive.create(
     n.backend,
     { positions: geometry.positions, indices: geometry.indices, indexCount: 3 },
@@ -142,7 +160,7 @@ test('a ranged glass root keeps its material and sidedness through cluster and i
     managerOptions: { budgetBytes: 1024, maximumBackings: 6 },
   });
   t.after(native.close);
-  const pool = NativeGeometryPool.create(native.backend, 4, 4, 4, 1);
+  const pool = _createTestStreams(native.backend);
   const view = await ModelViewUniforms.create(native.backend);
   const program = await StaticModelProgram.create(native.backend, true, view.layout);
   const primitive = await NativeRootPrimitive.createRanged(
@@ -178,7 +196,7 @@ test('staged BANK identities change only the proposed packet slot and stable pac
     managerOptions: { budgetBytes: 1024, maximumBackings: 6 },
   });
   t.after(n.close);
-  const pool = NativeGeometryPool.create(n.backend, 4, 4, 4, 2);
+  const pool = _createTestStreams(n.backend, 2);
   const primitive = await NativeRootPrimitive.createRanged(
     n.backend,
     { positions: pool.positions, indices: pool.indices, indexCount: 4 },
@@ -244,7 +262,7 @@ test('197 primitives retain static data and share one exact-linear double-precis
     }
   );
   t.after(() => mock.restoreAll());
-  const geometry = NativeGeometryPool.create(n.backend, 4, 4, 4, 1);
+  const geometry = _createTestStreams(n.backend);
   const pages = n.backend.createUniformPageSet({
     blockSize: 48,
     pageSlots: 256,
@@ -386,7 +404,7 @@ test('a failed borrowed placement releases its slot without retiring a live peer
     managerOptions: { budgetBytes: 1024, maximumBackings: 6 },
   });
   t.after(n.close);
-  const geometry = NativeGeometryPool.create(n.backend, 4, 4, 4, 1);
+  const geometry = _createTestStreams(n.backend);
   const streams = { positions: geometry.positions, indices: geometry.indices, indexCount: 4 };
   const pages = n.backend.createUniformPageSet({
     blockSize: 48,
@@ -440,7 +458,7 @@ test('retiring a borrowed-program primitive leaves its peer and collection progr
     managerOptions: { budgetBytes: 8192, maximumBackings: 16 },
   });
   const view = await ModelViewUniforms.create(native.backend);
-  const geometry = NativeGeometryPool.create(native.backend, 4, 4, 4, 1);
+  const geometry = _createTestStreams(native.backend);
   const program = await StaticModelProgram.create(native.backend, false, view.layout);
   const geometryInput = { positions: geometry.positions, indices: geometry.indices, indexCount: 3 };
   let first: NativeRootPrimitive | undefined;

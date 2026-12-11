@@ -9,11 +9,7 @@
       "tests/render/gpu/WebGPUBackend.test.ts",
       "tests/render/gpu/BufferRangeAllocator.test.ts",
       "tests/render/gpu/GpuResourceRegistry.test.ts",
-      "tests/render/FrameTransaction.test.ts",
-      "tests/render/NativeGeometryPool.test.ts",
-      "tests/render/NativeGeometryBank.test.ts",
-      "tests/render/NativeResidencyState.test.ts",
-      "tests/render/NativeCutTransaction.test.ts"
+      "tests/render/FrameTransaction.test.ts"
     ],
     "unitOutputDirectory": ".tmp/.build/gpuBuffers/poolCpu"
   }

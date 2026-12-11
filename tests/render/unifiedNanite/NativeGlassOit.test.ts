@@ -50,7 +50,7 @@ test('NativeGlassOit executes Early-Z depthReadOnly collect, self-clearing stead
   // Collect pipelines omit depthStencil so explicit textureLoad(opaqueDepth) rejects occluded fragments before UAV writes.
   const collectPipelines = pipelineDescriptors.filter((d) => d.fragment?.targets[0]?.writeMask === 0);
   const resolvePipelines = pipelineDescriptors.filter((d) => d.vertex.entryPoint === 'tileQuad');
-  assert.equal(collectPipelines.length, 12);
+  assert.equal(collectPipelines.length, 6);
   assert.equal(resolvePipelines.length, 4);
   for (const p of collectPipelines) {
     assert.equal(p.depthStencil, undefined);

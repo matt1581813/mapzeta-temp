@@ -3,7 +3,6 @@ import type { FrameView } from './FrameView.js';
 import type { SceneDepthSnapshot } from './SceneDepth.js';
 import type { TemporalGeometry } from '../../features/temporalReconstruction/TemporalGeometry.js';
 
-export type NaniteCullPhase = 'main' | 'queue' | 'post';
 export type NaniteSurfacePhase = 'all' | 'main' | 'post' | 'resolve';
 
 /** Scene-local geometry producer; the existing Backend remains the sole encoder/submit owner. */
@@ -24,7 +23,6 @@ export interface SceneGeometryWork {
   /** Identifies the same static cluster occluders and cuts. Other producers opt out by omitting it. */
   readonly clusterOcclusionRevision?: number | undefined;
   readonly interactiveClusterView?: boolean;
-  filterOpaqueClusters?(pass: GPUComputePassEncoder, stage: OcclusionPass, phase: NaniteCullPhase): void;
   prepareClusterVisibility?(
     encoder: GPUCommandEncoder,
     depth: SceneDepthSnapshot,
@@ -50,7 +48,6 @@ export interface SceneGeometryWork {
   encodePrimitiveOcclusion?(pass: GPUComputePassEncoder, stage: OcclusionPass, rasterView: FrameView): void;
   encodeDrawStatistics?(encoder: GPUCommandEncoder): void;
   readonly hasOcclusionCandidates?: boolean;
-  encodeOcclusion?(pass: GPUComputePassEncoder, stage: OcclusionPass, rasterView: FrameView): void;
   /** Scene-wide glass lists are collected after opaque depth and resolved before HDR/TAA. */
   encodeGlass?(
     encoder: GPUCommandEncoder,

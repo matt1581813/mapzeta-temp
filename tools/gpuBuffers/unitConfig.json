@@ -7,9 +7,7 @@
   },
   "tests": {
     "unitEntries": [
-      "tests/render/gpu/BufferRangeAllocator.test.ts",
-      "tests/render/NativeResidencyState.test.ts",
-      "tests/render/NativeCutTransaction.test.ts"
+      "tests/render/gpu/BufferRangeAllocator.test.ts"
     ],
     "unitOutputDirectory": ".tmp/.build/gpuBuffers/cpu"
   }

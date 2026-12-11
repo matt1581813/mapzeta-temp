@@ -1,8 +1,22 @@
 import { BoundingSphere, Cartesian3, FixedFrameTransforms, Matrix4 } from '@cesium/core';
 import type { ModelCreateConfiguration } from '../../../../shared/protocol/ModelProtocol.js';
 import type { PreparedMzttTile } from '../../../../shared/nanite/MzttTile.js';
-import type { TileComponent } from './installTile.js';
-import type { MzttDetailCandidate } from './MzttViewDetail.js';
+
+export interface TileComponent {
+  readonly geometry: number;
+  readonly matrix: Matrix4;
+  readonly color: readonly number[];
+  readonly doubleSided: boolean;
+  readonly blend: boolean;
+}
+
+export interface MzttDetailCandidate {
+  readonly row: number;
+  readonly index: number;
+  readonly component: TileComponent;
+  readonly bounds: BoundingSphere;
+  readonly error: number;
+}
 
 /** Derive the stable ECEF transform and draw description once from admitted MZTT profile-1 tables. */
 export function readTilePlacement(tile: PreparedMzttTile, configuration: ModelCreateConfiguration) {

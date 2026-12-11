@@ -1,4 +1,3 @@
-import type { NativeGpuClusterRaster } from './NativeGpuClusterRaster.js';
 import type { WebGPUBackend } from '../../gpu/WebGPUBackend.js';
 import type { SceneDepthSnapshot } from '../../pipeline/contracts/SceneDepth.js';
 import type { IndexedDraw } from '../../gpu/IndexedDraw.js';
@@ -7,7 +6,6 @@ import type { ShaderModuleHandle } from '../../gpu/shaders/ShaderModuleHandle.js
 import type { PipelineHandle } from '../../gpu/shaders/PipelineHandle.js';
 import highLow from '../../gpu/shaderLibrary/translateHighLowRelativeToEye.wgsl';
 import indexedVertex from '../model/shaders/staticModelVertex.wgsl';
-import clusterVertex from './shaders/nativeClusterRaster.wgsl';
 import collectSource from './shaders/nativeGlassCollect.wgsl';
 import resolveSource from './shaders/nativeGlassResolve.wgsl';
 import { TemporalSurfaceShaders } from '../temporalReconstruction/TemporalSurfaceShaders.js';
@@ -19,7 +17,6 @@ const OIT_TILE_SIZE = 1 << OIT_TILE_SHIFT;
 const MAX_OIT_NODES = 4_000_000;
 
 interface Screen {
-  bundles: WeakMap<NativeGpuClusterRaster, { banks: number; bundles: GPURenderBundle[] }>[];
   depth: SceneDepthSnapshot;
   buffers: GPUBuffer[];
   counters: GPUBuffer;
@@ -96,18 +93,7 @@ export class NativeGlassOit {
     const view = await group([
       { binding: 0, visibility: v, buffer: { type: 'uniform', minBindingSize: 96 } },
     ]);
-    const bank = await group(
-      Array.from({ length: 7 }, (_, binding) => ({
-        binding,
-        visibility: v,
-        buffer: { type: 'read-only-storage' },
-      }))
-    );
-    const frame = await group([
-      { binding: 0, visibility: v | f, buffer: { type: 'uniform', minBindingSize: 112 } },
-    ]);
     const indexed = await b.pipelineLayouts.getOrCreate([instance, view, empty, collect]);
-    const cluster = await b.pipelineLayouts.getOrCreate([bank, view, frame, collect]);
     const composite = await b.pipelineLayouts.getOrCreate([resolve, empty, empty, empty]);
     const acquire = async (id: string, stage: 'vertex' | 'fragment', entryPoints: string[], code: string) => {
       const handle = await b.shaderCompiler.acquireModule({
@@ -117,13 +103,7 @@ export class NativeGlassOit {
       return handle;
     };
     const iv = await acquire('glassOit.indexed', 'vertex', ['main'], highLow + indexedVertex);
-    const cv = await acquire('glassOit.cluster', 'vertex', ['drawCluster'], highLow + clusterVertex);
-    const fc = await acquire(
-      'glassOit.collect',
-      'fragment',
-      ['collectIndexed', 'collectCluster'],
-      collectSource
-    );
+    const fc = await acquire('glassOit.collect', 'fragment', ['collectIndexed'], collectSource);
     const fv = await acquire('glassOit.tileQuad', 'vertex', ['tileQuad'], resolveSource);
     const fr = await acquire('glassOit.resolve', 'fragment', ['resolveGlass'], resolveSource);
     const coverage = await acquire(
@@ -133,36 +113,32 @@ export class NativeGlassOit {
       TemporalSurfaceShaders.translucentFragment(resolveSource, 'nearestDepth')
     );
     for (const format of [b.format, 'rgba16float'] as const) {
-      for (const isCluster of [false, true]) {
-        for (const primitive of [
-          { topology: 'triangle-list', frontFace: 'ccw', cullMode: 'back' },
-          { topology: 'triangle-list', frontFace: 'cw', cullMode: 'back' },
-          { topology: 'triangle-list', cullMode: 'none' },
-        ] as const) {
-          this._pipelines.push(
-            await b.pipelineCompiler.acquireRender({
-              layout: isCluster ? cluster : indexed,
-              vertex: isCluster
-                ? { module: cv, entryPoint: 'drawCluster' }
-                : {
-                    module: iv,
-                    entryPoint: 'main',
-                    buffers: [
-                      {
-                        arrayStride: 12,
-                        attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
-                      },
-                    ],
-                  },
-              fragment: {
-                module: fc,
-                entryPoint: isCluster ? 'collectCluster' : 'collectIndexed',
-                targets: [{ format, writeMask: 0 }],
-              },
-              primitive,
-            })
-          );
-        }
+      for (const primitive of [
+        { topology: 'triangle-list', frontFace: 'ccw', cullMode: 'back' },
+        { topology: 'triangle-list', frontFace: 'cw', cullMode: 'back' },
+        { topology: 'triangle-list', cullMode: 'none' },
+      ] as const) {
+        this._pipelines.push(
+          await b.pipelineCompiler.acquireRender({
+            layout: indexed,
+            vertex: {
+              module: iv,
+              entryPoint: 'main',
+              buffers: [
+                {
+                  arrayStride: 12,
+                  attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
+                },
+              ],
+            },
+            fragment: {
+              module: fc,
+              entryPoint: 'collectIndexed',
+              targets: [{ format, writeMask: 0 }],
+            },
+            primitive,
+          })
+        );
       }
       const blend = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' };
       const color = { format, blend: { color: blend, alpha: blend } };
@@ -199,7 +175,7 @@ export class NativeGlassOit {
     }
     this._needsFullClear = true;
     encoder.copyBufferToBuffer(screen.initCounters, 0, screen.counters, 0, 20);
-    this._variant = format === 'rgba16float' ? 8 : 0;
+    this._variant = format === 'rgba16float' ? 5 : 0;
     screen.color.view = view;
     return encoder.beginRenderPass(screen.pass);
   }
@@ -215,28 +191,6 @@ export class NativeGlassOit {
       pass.drawIndexed(draw.indexCount, 1, draw.firstIndex ?? 0);
     }
   }
-  drawClusters(pass: GPURenderPassEncoder, raster: NativeGpuClusterRaster): void {
-    const hdr = this._variant !== 0;
-    const screen = this._screen!;
-    const cache = screen.bundles[Number(hdr)]!;
-    const bankGroups = raster.glassBankGroups;
-    let recorded = cache.get(raster);
-    if (!recorded || recorded.banks !== bankGroups) {
-      const encoder = this._backend.device.createRenderBundleEncoder({
-        label: 'native glass cluster indirect',
-        colorFormats: [hdr ? 'rgba16float' : this._backend.format],
-      });
-      raster.recordGlass(encoder, this);
-      recorded = { banks: bankGroups, bundles: [encoder.finish()] };
-      cache.set(raster, recorded);
-    }
-    pass.executeBundles(recorded.bundles);
-  }
-
-  bindClusters(pass: GPURenderBundleEncoder, mode: number): void {
-    pass.setPipeline(this._pipelines[this._variant + 3 + mode]!.pipeline!);
-    pass.setBindGroup(3, this._screen!.collect);
-  }
   resolve(encoder: GPUCommandEncoder, history: TemporalHistory | undefined): void {
     const screen = this._screen!;
     const motionView = history?.motion.view;
@@ -249,7 +203,7 @@ export class NativeGlassOit {
     }
     // The sorted sparse-tile OIT list supplies the nearest contributing fixed-world glass surface.
     const pass = encoder.beginRenderPass(history ? screen.coveragePass! : screen.resolvePass);
-    pass.setPipeline(this._pipelines[this._variant + (history ? 7 : 6)]!.pipeline!);
+    pass.setPipeline(this._pipelines[this._variant + (history ? 4 : 3)]!.pipeline!);
     pass.setBindGroup(0, screen.resolve);
     pass.drawIndirect(screen.counters, 4);
     pass.end();
@@ -351,7 +305,6 @@ export class NativeGlassOit {
       const color: GPURenderPassColorAttachment = { view, loadOp: 'load', storeOp: 'store' };
       this._screen = {
         depth,
-        bundles: [new WeakMap(), new WeakMap()],
         buffers,
         counters,
         initCounters,
