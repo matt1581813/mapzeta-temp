@@ -29,6 +29,37 @@ test('two physical BANKs share one Manager budget and paired slots retain distin
   assert.equal(n.released.length, 6);
 });
 
+test('stream growth waits for a complete BANK of backing slots and wakes when draw metadata retires', async (t) => {
+  const n = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 1024, maximumBackings: 6 },
+  });
+  t.after(n.close);
+  const pool = NativeGeometryPool.create(n.backend, 4, 4, 4, 2, 1);
+  const owner = { retireNativePage(_page: number) {} };
+  const root = pool.reserve(owner, 0, 4, 4);
+  const manager = n.backend.buffers!;
+  const draw = manager.tryCreateBacking({ size: 16, usage: GPUBufferUsage.COPY_SRC });
+  assert.ok('resource' in draw);
+  const extents = [{ page: 1, vertices: 4, indices: 4, compactIndices: 4 }];
+  assert.equal(pool.reserve(owner, 1, 4, 4), -1);
+  assert.equal(pool.reserveAvailableGroup(owner, extents), undefined);
+  assert.equal(n.creates, 4);
+  const revision = pool.capacityRevision;
+  pool.notifyFrameSubmitted();
+  assert.equal(pool.capacityRevision, revision);
+  manager.releaseBacking(draw);
+  pool.notifyFrameSubmitted();
+  assert.ok(pool.capacityRevision > revision);
+  const slots = pool.reserveAvailableGroup(owner, extents)!;
+  assert.equal(pool.banks.length, 2);
+  assert.equal(pool.state.bank[root], 0);
+  for (const slot of [root, ...slots]) {
+    pool.unpin(slot);
+    pool.release(slot);
+  }
+  pool.destroy();
+});
+
 test('a later BANK native creation failure retires all parents admitted by the same pool request', async () => {
   for (const failAt of [4, 6]) {
     const n = await createNativeGeometryBackingFixture({

@@ -19,10 +19,23 @@ export interface SceneGeometryWork {
   ): void;
   readonly primitiveOccluder?: import('../../gpu/IndexedDraw.js').IndexedDraw | undefined;
   readonly hasClusterOcclusion?: boolean;
+  readonly ownsClusterHzb?: boolean;
   /** Identifies the same static cluster occluders and cuts. Other producers opt out by omitting it. */
   readonly clusterOcclusionRevision?: number | undefined;
   readonly interactiveClusterView?: boolean;
   filterOpaqueClusters?(pass: GPUComputePassEncoder, stage: OcclusionPass, phase: NaniteCullPhase): void;
+  prepareClusterVisibility?(
+    encoder: GPUCommandEncoder,
+    depth: SceneDepthSnapshot,
+    frameView: FrameView
+  ): boolean;
+  buildClusterRecovery?(encoder: GPUCommandEncoder, depth: SceneDepthSnapshot, frameView: FrameView): void;
+  captureClusterHistoryHzb?(
+    encoder: GPUCommandEncoder,
+    depth: SceneDepthSnapshot,
+    frameView: FrameView,
+    force: boolean
+  ): void;
   readonly hasNativeSurface?: boolean;
   encodePrimitiveOcclusion?(pass: GPUComputePassEncoder, stage: OcclusionPass, rasterView: FrameView): void;
   encodeDrawStatistics?(encoder: GPUCommandEncoder): void;

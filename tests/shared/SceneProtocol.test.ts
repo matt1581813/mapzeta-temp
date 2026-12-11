@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   readNaniteInitialGeometryBytes,
+  readNaniteIndicesPerVertex,
   readSceneCommand,
   readSceneMessage,
   readSceneReply,
@@ -318,5 +319,13 @@ test('admits a byte budget for initial Nanite residency at Viewer and Worker ing
   assert.equal(readNaniteInitialGeometryBytes(48 * 1024 ** 2), 48 * 1024 ** 2);
   for (const bytes of [0, 1.5, NaN, 512 * 1024 ** 2 + 1]) {
     assert.throws(() => readNaniteInitialGeometryBytes(bytes), RangeError);
+  }
+});
+
+test('admits the two shared Nanite geometry BANK layouts at initialization', () => {
+  assert.equal(readNaniteIndicesPerVertex(2), 2);
+  assert.equal(readNaniteIndicesPerVertex(3), 3);
+  for (const ratio of [0, 2.5, 4, '2']) {
+    assert.throws(() => readNaniteIndicesPerVertex(ratio), RangeError);
   }
 });

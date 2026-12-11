@@ -3,6 +3,7 @@ import { stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { startWholeCardTelemetry } from '../../tools/performance/startWholeCardTelemetry.mjs';
 
 const example = dirname(fileURLToPath(import.meta.url));
 const project = resolve(example, '../..');
@@ -13,6 +14,38 @@ const types = new Map([
   ['.json', 'application/json'],
   ['.wasm', 'application/wasm'],
 ]);
+
+// All open HUDs share one local NVIDIA sampler. Closing the last stream releases it.
+const gpuClients = new Set();
+let gpuMonitor;
+function streamGpu(response) {
+  response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
+  response.flushHeaders();
+  gpuClients.add(response);
+  response.once('close', () => {
+    gpuClients.delete(response);
+    if (!gpuClients.size && gpuMonitor) {
+      gpuMonitor.child.kill();
+      gpuMonitor = undefined;
+    }
+  });
+  if (gpuMonitor) return;
+  const monitor = startWholeCardTelemetry({
+    gpuIndex: 0,
+    onSample({ gpuPercent }) {
+      const message = 'data: ' + JSON.stringify(gpuPercent) + '\n\n';
+      for (const client of gpuClients) client.write(message);
+    },
+  });
+  gpuMonitor = monitor;
+  // Both startup failure and an unexpected exit end the stream through done.
+  monitor.ready.catch(() => {});
+  void monitor.done.then(() => {
+    if (gpuMonitor !== monitor) return;
+    gpuMonitor = undefined;
+    for (const client of gpuClients) client.end('event: unavailable\ndata: null\n\n');
+  });
+}
 
 async function main() {
   if (!process.argv[2])
@@ -32,6 +65,11 @@ async function main() {
     }
     try {
       const path = decodeURIComponent(new URL(request.url, 'http://localhost').pathname);
+      if (path === '/metrics/gpu') {
+        if (request.method === 'HEAD') response.writeHead(200, { 'Content-Type': 'text/event-stream' }).end();
+        else streamGpu(response);
+        return;
+      }
       const root = /^\/(?:mapzeta\.js$|workers\/|chunks\/|assets\/)/.test(path)
         ? resolve(project, 'dist')
         : tiles;

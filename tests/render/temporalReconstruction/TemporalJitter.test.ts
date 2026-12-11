@@ -45,6 +45,8 @@ for (const orthographic of [false, true]) {
     const product = new Matrix4();
     for (let phase = 0; phase < 8; phase++) {
       const depth = jitter.prepare(base);
+      assert.equal(depth.jitterUv, jitter.uv);
+      assert.equal(base.jitterUv, undefined);
       assert.ok(Matrix4.equals(base.projection, before));
       Matrix4.multiply(depth.projection, depth.inverseProjection, product);
       assert.ok(Matrix4.equalsEpsilon(product, Matrix4.IDENTITY, 1e-12));

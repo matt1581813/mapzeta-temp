@@ -6,16 +6,18 @@ async function main() {
   const enu = Transforms.eastNorthUpToFixedFrame(Cartesian3.fromDegrees(116.459, 39.912, 0));
   const center = new Cartesian3(0, 0, 263.7249688720703);
   const target = Matrix4.multiplyByPoint(enu, center, new Cartesian3());
+  const lowerCenter = new Cartesian3(0, 0, 117);
+  const lowerTarget = Matrix4.multiplyByPoint(enu, lowerCenter, new Cartesian3());
   const up = Matrix4.multiplyByPointAsVector(enu, Cartesian3.UNIT_Z, new Cartesian3());
-  function pose(distance, angle) {
+  function pose(distance, angle, lowerSide = false) {
     const local = Cartesian3.add(
-      center,
-      new Cartesian3(distance * Math.cos(angle), distance * Math.sin(angle), 0),
+      lowerSide ? lowerCenter : center,
+      new Cartesian3(distance * Math.cos(angle), distance * Math.sin(angle), lowerSide ? 8 : 0),
       new Cartesian3()
     );
     const destination = Matrix4.multiplyByPoint(enu, local, new Cartesian3());
     const direction = Cartesian3.normalize(
-      Cartesian3.subtract(target, destination, new Cartesian3()),
+      Cartesian3.subtract(lowerSide ? lowerTarget : target, destination, new Cartesian3()),
       new Cartesian3()
     );
     return { destination, orientation: { direction, up } };
@@ -26,7 +28,7 @@ async function main() {
     pixelRatio: devicePixelRatio,
     globe: false,
     camera: { view: pose(1200, Math.PI / 4) },
-    rendering: { targetFrameRate: 240 },
+    rendering: { targetFrameRate: 240, naniteIndicesPerVertex: 2 },
     hdrConfiguration: { enabled: true, pipeline: 'unreal' },
     antiAliasingConfiguration: { mode: 'taa' },
   });
@@ -63,33 +65,62 @@ async function main() {
   });
   const distance = 585.68;
   let animation = 0;
+  let timer = 0;
+  let lastPose;
+  let motionRevision = 0;
   const buttons = document.querySelectorAll('button[data-mode]');
-  function setMode(mode) {
+  function setMode(selected) {
+    const mode = selected.dataset.mode;
+    const revision = ++motionRevision;
     cancelAnimationFrame(animation);
-    for (const button of buttons) button.setAttribute('aria-pressed', String(button.dataset.mode === mode));
+    clearTimeout(timer);
+    const baseline = mode === 'orbit' || mode === 'zoom';
+    hud.setLabel(selected.textContent + (baseline ? ' · 相机 20 Hz' : ''));
+    for (const button of buttons) button.setAttribute('aria-pressed', String(button === selected));
     if (mode === 'still') {
+      if (lastPose) void viewer.camera.setView(lastPose).catch((error) => { status.textContent = String(error); });
+      lastPose = undefined;
       return;
     }
     const start = performance.now();
-    function move(t) {
-      const wave = Math.sin(((t - start) * 2 * Math.PI) / 6000);
-      viewer.camera.setView({
-        ...pose(
-          distance * (mode === 'zoom' ? 1 + 0.23 * wave : 1),
-          Math.PI / 4 + (mode === 'orbit' ? 0.32 * wave : 0)
-        ),
-        interactive: true,
-      });
-      animation = requestAnimationFrame(move);
+    async function move(t) {
+      const step = Math.round((t - start) / 50);
+      const wave = Math.sin((2 * Math.PI * step) / 120);
+      let radius = distance;
+      let angle = Math.PI / 4;
+      if (mode === 'orbit') angle += 0.32 * wave;
+      if (mode === 'rotate') angle += ((t - start) * 2 * Math.PI) / 12000;
+      if (mode === 'zoom') radius *= 1 + 0.23 * wave;
+      if (mode === 'near') {
+        angle = (151 * Math.PI) / 180;
+        radius -= ((distance - 169) * (1 - Math.cos(((t - start) * 2 * Math.PI) / 6000))) / 2;
+      }
+      lastPose = pose(radius, angle, mode === 'near');
+      try {
+        await viewer.camera.setView({ ...lastPose, interactive: true });
+      } catch (error) {
+        if (motionRevision === revision) status.textContent = String(error);
+        return;
+      }
+      if (motionRevision !== revision) return;
+      if (baseline) {
+        const next = Math.max(step + 1, Math.ceil((performance.now() - start) / 50));
+        timer = setTimeout(() => void move(start + next * 50), Math.max(0, start + next * 50 - performance.now()));
+      } else {
+        animation = requestAnimationFrame(move);
+      }
     }
-    move(start);
+    void move(start);
   }
-  for (const button of buttons) button.addEventListener('click', () => setMode(button.dataset.mode));
+  for (const button of buttons) button.addEventListener('click', () => setMode(button));
   await viewer.camera.setView(pose(distance, Math.PI / 4));
+  hud.setLabel('静止');
   window.addEventListener(
     'pagehide',
     () => {
       cancelAnimationFrame(animation);
+      clearTimeout(timer);
+      motionRevision++;
       hud.destroy();
       void viewer.destroy();
     },

@@ -29,7 +29,8 @@ export class NaniteStreamingManager {
 
   constructor(
     private readonly _backend: WebGPUBackend,
-    private readonly _initialBytes = bankBytes
+    private readonly _initialBytes = bankBytes,
+    private readonly _indicesPerVertex: 2 | 3 = 3
   ) {}
 
   registerRoots(directories: readonly NativeLodDirectory[]): NaniteRegistration {
@@ -39,9 +40,11 @@ export class NaniteStreamingManager {
       vertices += directory.vertexCount;
       indices += directory.indexCount;
     }
-    // Each resident vertex uses 24 bytes. The common BANK layout reserves three u32 indices per vertex.
+    // Root registrations fund enough paired capacity for whichever stream fills first.
+    const bytesPerVertex = 24 + 4 * this._indicesPerVertex;
     const contribution =
-      bankBytes * Math.max(1, Math.ceil(Math.max(vertices * 36, indices * 12) / bankBytes));
+      bankBytes *
+      Math.max(1, Math.ceil((Math.max(vertices, indices / this._indicesPerVertex) * bytesPerVertex) / bankBytes));
     return this._register(contribution, true);
   }
 
@@ -55,7 +58,10 @@ export class NaniteStreamingManager {
       const buffers = backend.buffers ?? backend.initializeBufferManager(nativeModelBufferManagerOptions);
       const limits = backend.device.limits;
       const streamLimit = Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize);
-      const vertices = Math.min(Math.floor(bankBytes / 36), Math.floor(streamLimit / 12));
+      const vertices = Math.min(
+        Math.floor(bankBytes / (24 + 4 * this._indicesPerVertex)),
+        Math.floor(streamLimit / 12)
+      );
       const indices = Math.min(Math.floor((bankBytes - vertices * 24) / 4), Math.floor(streamLimit / 4));
       const bytes = vertices * 24 + indices * 4;
       const initialBanks = Math.min(maximumBanks, Math.ceil(this._initialBytes / bytes));

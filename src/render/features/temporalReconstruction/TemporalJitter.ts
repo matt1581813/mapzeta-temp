@@ -21,6 +21,7 @@ export class TemporalJitter {
       inverseViewMatrix: Matrix4.IDENTITY,
       relativeViewMatrix: Matrix4.IDENTITY,
       projection: this._math.projection,
+      jitterUv: this._math.uv,
       inverseProjection: this._math.inverseProjection,
       viewProjection: new Matrix4(),
       relativeViewProjection: new Matrix4(),

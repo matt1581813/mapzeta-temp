@@ -119,6 +119,10 @@ export class ModelViewUniforms {
     return this._revision.value;
   }
 
+  get jitterUv(): Float64Array | undefined {
+    return this._source?.jitterUv;
+  }
+
   /** Pack the submitted camera for use with that frame's occlusion pyramid. */
   packOcclusionView(out: Float32Array): void {
     out.set(this._values.relativeViewProjection, 0);

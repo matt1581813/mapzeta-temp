@@ -5,6 +5,22 @@ export function attachDrawHud(viewer, parent) {
     'position:absolute;top:12px;left:12px;z-index:2;background:#101820eb;color:#f0f6fa;padding:12px 16px;border-radius:5px;font:14px/1.5 system-ui;font-variant-numeric:tabular-nums;pointer-events:none';
   const heading = document.createElement('strong');
   const status = document.createElement('div');
+  const performanceRow = document.createElement('div');
+  const fps = document.createElement('span');
+  const gpu = document.createElement('span');
+  fps.textContent = '提交 FPS —';
+  gpu.textContent = 'GPU 0 整卡 —';
+  performanceRow.append(fps, '　', gpu);
+  const telemetry = new EventSource('/metrics/gpu');
+  telemetry.onmessage = ({ data }) => {
+    const value = JSON.parse(data);
+    gpu.textContent = Number.isFinite(value) ? 'GPU 0 整卡 ' + value + '%' : 'GPU 0 整卡不可用';
+  };
+  telemetry.onerror = () => { gpu.textContent = 'GPU 0 整卡不可用'; };
+  telemetry.addEventListener('unavailable', () => {
+    gpu.textContent = 'GPU 0 整卡不可用';
+    telemetry.close();
+  });
   const table = document.createElement('table');
   const header = table.insertRow();
   for (const label of ['通道', '实绘簇 / 候选簇', '实绘三角 / 候选三角']) {
@@ -20,11 +36,13 @@ export function attachDrawHud(viewer, parent) {
   });
   heading.textContent = '九段中国尊 · HDR / TAA';
   status.textContent = '等候 GPU 样本';
-  box.append(heading, status, table);
+  box.append(heading, performanceRow, status, table);
   parent.append(box);
   const numbers = new Intl.NumberFormat('zh-CN');
   let timer,
     active = true;
+  let previousFrame;
+  let previousTimestamp;
   function show(s) {
     status.textContent = '已提交帧 #' + s.frameSerial;
     for (const [i, prefix] of ['opaque', 'glass'].entries()) {
@@ -39,6 +57,16 @@ export function attachDrawHud(viewer, parent) {
     if (!active) return;
     try {
       const snapshot = await viewer.inspect({ naniteDraws: true });
+      if (!active) return;
+      if (previousFrame !== undefined) {
+        const frames = snapshot.frameSerial - previousFrame;
+        const elapsed = snapshot.timestamp - previousTimestamp;
+        if (elapsed > 0 || frames === 0) {
+          fps.textContent = '提交 FPS ' + (frames === 0 ? '0.0' : (1000 * frames / elapsed).toFixed(1));
+        }
+      }
+      previousFrame = snapshot.frameSerial;
+      previousTimestamp = snapshot.timestamp;
       if (snapshot.gpu?.naniteDraws) show(snapshot.gpu.naniteDraws);
     } catch (error) {
       status.textContent = String(error);
@@ -50,12 +78,15 @@ export function attachDrawHud(viewer, parent) {
   function pause() {
     active = false;
     clearTimeout(timer);
+    telemetry.close();
   }
   return {
     show,
     pause,
     setLabel(label) {
       heading.textContent = '九段中国尊 · HDR / TAA · ' + label;
+      previousFrame = undefined;
+      fps.textContent = '提交 FPS —';
     },
     destroy() {
       pause();

@@ -37,6 +37,14 @@ export class NativeGlassOit {
 
   private constructor(private readonly _backend: WebGPUBackend) {}
 
+  get collectLayout(): GPUBindGroupLayout {
+    return this._collectLayout;
+  }
+
+  get collectBindGroup(): GPUBindGroup | undefined {
+    return this._screen?.collect;
+  }
+
   static async create(backend: WebGPUBackend): Promise<NativeGlassOit> {
     const stage = new NativeGlassOit(backend);
     try {

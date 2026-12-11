@@ -21,6 +21,8 @@ export interface ResidentTile {
   readonly detail?: MzttViewDetail;
   readonly clusteredGlass?: boolean;
   readonly glassBounds?: BoundingSphere;
+  readonly unified?: true;
+  setVisible?(visible: boolean): void;
   destroy(): void | Promise<void>;
 }
 
@@ -40,11 +42,14 @@ export class TileGpuResidency {
   private _adoptions = 0;
   private _retirements = 0;
   private _canceled = 0;
+  private _outsideSinceMs = -1;
 
   constructor(
     private readonly _bounds: readonly BoundingSphere[],
     private readonly _install: (signal: AbortSignal) => Promise<ResidentTile>,
-    private readonly _onError: (error: unknown) => void
+    private readonly _onError: (error: unknown) => void,
+    private readonly _retireDelayMs = 0,
+    private readonly _now: () => number = () => performance.now()
   ) {}
 
   get diagnostics() {
@@ -81,6 +86,7 @@ export class TileGpuResidency {
     this._draws.length = 0;
     this._frameResident = undefined;
     this._glassCount = 0;
+    this._outsideSinceMs = -1;
     this._retire();
   }
 
@@ -88,6 +94,7 @@ export class TileGpuResidency {
   prepareFrame(camera: Camera, view: FrameView, glassCommands?: IndexedDraw[]): readonly IndexedDraw[] {
     const base = camera.frameView;
     const cameraChanged = base.viewRevision !== this._view || base.projectionRevision !== this._projection;
+    const now = this._retireDelayMs > 0 ? this._now() : 0;
     if (cameraChanged) {
       this._view = base.viewRevision;
       this._projection = base.projectionRevision;
@@ -101,12 +108,31 @@ export class TileGpuResidency {
       }
       if (this._visible.length === 0) {
         this._draws.length = 0;
-        this._retire();
+        if (this._retireDelayMs <= 0) {
+          this._retire();
+        } else {
+          if (this._outsideSinceMs < 0) {
+            this._outsideSinceMs = now;
+          }
+          this._resident?.setVisible?.(false);
+        }
+      } else {
+        this._outsideSinceMs = -1;
+        this._resident?.setVisible?.(true);
       }
+    }
+    if (
+      this._visible.length === 0 &&
+      this._outsideSinceMs >= 0 &&
+      this._retireDelayMs > 0 &&
+      now - this._outsideSinceMs >= this._retireDelayMs
+    ) {
+      this._outsideSinceMs = -1;
+      this._retire();
     }
 
     this._draws.length = 0;
-    this._frameResident = this._resident;
+    this._frameResident = this._visible.length === 0 ? undefined : this._resident;
     this._glassCount = 0;
     if (this._visible.length === 0) {
       return this._draws;
@@ -114,6 +140,21 @@ export class TileGpuResidency {
     if (this._resident === undefined) {
       if (this._job === undefined && this._retiring === undefined) {
         this._beginInstallation();
+      }
+      return this._draws;
+    }
+    if (this._resident.unified) {
+      if (this._resident.glass !== undefined && this._resident.glass.length > 0) {
+        const glass = glassCommands ?? this._draws;
+        const start = glass.length;
+        for (const primitive of this._resident.glass) {
+          for (const command of primitive.prepareFrame(camera, view)) {
+            glass.push(command);
+          }
+        }
+        if (glassCommands) {
+          this._glassCount = glass.length - start;
+        }
       }
       return this._draws;
     }
@@ -185,6 +226,9 @@ export class TileGpuResidency {
         }
         this._resident = tile;
         this._adoptions++;
+        if (this._visible.length === 0) {
+          tile.setVisible?.(false);
+        }
       })
       .catch((error: unknown) => {
         if (!owner.signal.aborted || error !== owner.signal.reason) {

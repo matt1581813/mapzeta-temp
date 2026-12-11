@@ -46,6 +46,7 @@ await Promise.all(models.map(model => model.readyPromise));
 | `model.configure(configuration)` / `model.destroy()` | 已实现的刚体矩阵、缩放、显隐变更与资源释放 |
 | `scene.models.add({ type: 'mztt', url, mztt: { byteLength, bounds, detailCatalog, detailPoolBudgetBytes } })` | 首包和可选细节目录按 URL 和声明的字节数加载。Scene Worker 执行 Meshopt 解码，每个输入块读回 4 字节状态。瓦片注册细节时向场景的共享几何池贡献 `detailPoolBudgetBytes` 字节，默认 32 MiB。可见根几何另按几何量贡献容量，所有已注册瓦片都可使用池内的空闲范围。 |
 | `Viewer.create(container, { rendering: { naniteInitialGeometryBytes } })` | 首次使用 MZTT 几何时预分配的显存容量，默认 32 MiB，按 BANK 向上取整。当前视角实际需要的细节组在普通预约与可回收空间均不足、且需求持续两个提交帧后，可以超出注册贡献按需创建 BANK，场景几何池最多 512 MiB。单纯预取沿用注册额度。已发布的几何地址保持有效，最后一个使用者退出时释放几何和簇映射索引两个池。 |
+| `Viewer.create(container, { rendering: { naniteIndicesPerVertex } })` | 设置每个共享 MZTT 几何 BANK 的索引容量与顶点容量之比，支持 2 和 3，默认 3。九段中国尊示例使用 2，为实测近景分配更多顶点空间。比值只决定 32 MiB BANK 内的容量分配。 |
 | `(await viewer.inspect()).gpu?.naniteStreaming` | 返回已注册根与细节的数量、驻留瓦片数，以及两个池各自的物理容量和实际使用字节。独立玻璃、选簇计算的临时结果、解码缓冲以及 CPU 缓存另计。 |
 | `scene.updateHdrConfiguration(configuration)` | 已实现Cesium及内部UE手动SDR HDR初始化/参数patch/切换，连续调用按发起顺序合并；报告requested/active、revision和失败原因。UE曝光、Film/白平衡/调色/gamut/output使用独立真实消费者，组合曝光在状态修改前准入 |
 | `scene.updateAntiAliasingConfiguration(configuration)` | Off/TAA 更新，报告准备/发布状态；默认 Off |

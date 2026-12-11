@@ -106,6 +106,7 @@ export type SceneOperation =
       readonly workerTaskModules?: readonly WorkerTaskModuleRegistration[];
       readonly renderLoop?: RenderLoopConfiguration;
       readonly naniteInitialGeometryBytes?: number;
+      readonly naniteIndicesPerVertex?: 2 | 3;
       readonly clock?: ClockConfiguration;
       readonly camera?: CameraConfiguration;
       readonly globe?: GlobeConfiguration | undefined;
@@ -314,6 +315,9 @@ export function readSceneMessage(value: unknown): SceneMessage {
       }
       if (record.naniteInitialGeometryBytes !== undefined) {
         readNaniteInitialGeometryBytes(record.naniteInitialGeometryBytes);
+      }
+      if (record.naniteIndicesPerVertex !== undefined) {
+        readNaniteIndicesPerVertex(record.naniteIndicesPerVertex);
       }
       if (record.renderLoop !== undefined) {
         readRenderLoopConfiguration(record.renderLoop);
@@ -779,6 +783,13 @@ function _readRecord(value: unknown): Record<string, unknown> {
 function _readPositiveInteger(value: unknown, name: string): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
     throw new RangeError(`${name} must be a positive safe integer`);
+  }
+  return value;
+}
+
+export function readNaniteIndicesPerVertex(value: unknown): 2 | 3 {
+  if (value !== 2 && value !== 3) {
+    throw new RangeError('naniteIndicesPerVertex must be 2 or 3.');
   }
   return value;
 }

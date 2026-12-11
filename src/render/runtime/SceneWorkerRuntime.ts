@@ -149,7 +149,8 @@ export class SceneWorkerRuntime {
           this._resources,
           this._onModelState,
           this._resourceCache,
-          command.naniteInitialGeometryBytes
+          command.naniteInitialGeometryBytes,
+          command.naniteIndicesPerVertex
         );
         if (command.globe !== undefined) {
           this._globe = await GlobeSurface.create(

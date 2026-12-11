@@ -1,7 +1,7 @@
 // Coverage owns the authored count. This pass writes only this camera's compact draw list.
 struct Placement { color: vec4f, high: vec4f, low: vec4f, projection: vec4u }
 struct View { matrix: mat4x4f, high: vec4f, low: vec4f }
-struct Cut { epoch: vec4u, viewport: vec2u }
+struct Cut { epoch: vec4u, viewport: vec2u, clipJitter: vec2f }
 @group(0) @binding(0) var<storage, read> roots: array<u32>;
 @group(0) @binding(1) var<storage, read_write> visible: array<u32>;
 @group(0) @binding(2) var<storage, read> mapping: array<u32>;
@@ -46,8 +46,10 @@ fn filterRoots(@builtin(workgroup_id) work: vec3u, @builtin(num_workgroups) grou
     let origin = translateHighLowRelativeToEye(placement.high.xyz, placement.low.xyz, view.high.xyz, view.low.xyz);
     var local = projections[placement.projection.x];
     local[3] = view.matrix * vec4f(origin, 1);
-    let m = transpose(local);
-    // A reused cut must cover the entire subpixel TAA sequence around this raster sample.
+    var m = transpose(local);
+    // Center the guarded frustum on the physical camera for every TAA sample.
+    m[0] -= cut.clipJitter.x * m[3];
+    m[1] -= cut.clipJitter.y * m[3];
     let guard = vec2f(1) + vec2f(2) / vec2f(cut.viewport);
     planes[0] = m[3] * guard.x + m[0];
     planes[1] = m[3] * guard.x - m[0];

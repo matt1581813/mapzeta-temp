@@ -114,3 +114,23 @@ UE 给每个流送页一个固定 128 KiB GPU 槽，通过槽号定位整页。�
 2026-12-10。在同一条九段轨迹对照了现版、混合固定槽和只改顶点/索引容量配比的版本。现版首次下部侧面、下部对侧、返回下部侧面的稳态缺页为 25、71、87。每一个缺页都能在每个 BANK 找到足够的连续绘制索引空间，连续顶点空位均不足。固定槽对应 28、46、74 个缺页，三个机位槽内空置 41～45 MiB。保留变长分配，把每个 32 MiB BANK 的设计容量从每顶点 3 个索引调为 2 个，三个机位和另外五站的稳态缺页均为 0。三个近景的目标页 ID 完全相同，总上限为 512 MiB。正式 Worker 的配比仍为 3。该组用于驻留正确性，未测帧率收益。[实验报告](D:/aitmp/mapzeta-nanite/page-slot-index-20261210065225/report.md) · [逐 BANK 结果](D:/aitmp/mapzeta-nanite/page-slot-index-20261210065225/results.json)
 
 调整配比后，每次停下并收敛，后续约 2.6 秒的绘制计数稳定，首末簇 ID 一致。首次和返回下部侧面的 1,058 个目标页都齐全，但第一次有 529 个不透明簇走普通索引绘制，返回时这 529 个都进入 GPU 候选。合并两条路径后，返回时还多 3 个根簇候选。跨停靠点的绘制路径一致性仍待验证。[首次清单](D:/aitmp/mapzeta-nanite/page-slot-index-20261210065225/ratio/lower-ids-b.json) · [返回清单](D:/aitmp/mapzeta-nanite/page-slot-index-20261210065225/ratio/returnLower-ids-b.json)
+
+## 共享几何池两端分配与三次同机位回访
+
+2026-12-10。两组均用每顶点 2 个索引的容量配比和 512 MiB 上限。九段真实 Viewer 完成 16 个停靠点，其中 4 次在完全相同的下部侧面请求相同的 1,058 个目标页，两组每站均无稳态缺页。根页从低地址、细节页从高地址的候选在第一次返回时最大连续顶点空位为 76,224 个，原分配器为 106,489 个。第二次为 155,933 对 106,489，第三次为 304,403 对 76,224。最后两组顶点空位总数完全相同，各有 9 个 BANK 能立即安装代表性大页。两端分配值得保留为实验，本轮没有证明应设成全局默认。[验收报告](D:/aitmp/mapzeta-nanite/bank-ends-20261210-1514/report.md) · [逐机位数据](D:/aitmp/mapzeta-nanite/bank-ends-20261210-1514/results.json)
+
+每次停稳后继续观察的 49～52 个提交帧内，采样的簇和三角数稳定，首末簇 ID 一致。跨机位往返的绘制集合仍有差异。候选首次有 529 个簇走普通索引绘制，返回时该路径为 0；合并两条路径后，首次和第三次各有 209 和 5 个独有的实绘簇。此事需要单独验证绘制路径交接。正式 Worker 和全局默认配比保持原状。
+
+## 缩放停止后细节组件转入 GPU 绘制
+
+2026-12-10。修复了首批 GPU 细节批次创建后，后到组件长期留在普通索引绘制的问题，并把每个不透明批次各 BANK 的偏移量合并到一个 Uniform Buffer。九段在相同的 2∶1 实验配比下跑了 11 个停靠点，均装齐目标页，普通路径残留、重复实绘 ID 和细节错误均为 0。每站收敛后再观察约 2.6 秒，采到的簇数和三角数稳定，首末 ID 相同。正式构建使用默认 3∶1 配比另验一次下部侧面，绘制正常，实际点选返回 Feature ID 1804。[验收报告](D:/aitmp/mapzeta-nanite/detail-handoff-20261210-1534/report.md) · [正式页面结果](D:/aitmp/mapzeta-nanite/detail-handoff-20261210-1534/formal/smoke.json)
+
+三次停在完全相同的下部侧面，1,058 个目标页及细节簇候选 ID 相同。正常八相位 TAA 的三次实绘为 13,133、13,179、13,143 个簇。诊断中固定子像素采样相位后，三次的候选和实绘 ID 完全一致，均为 13,134 个簇、1,376,975 个三角形。正式渲染保留正常 TAA，本轮未测 FPS 收益。[逐站 ID 对比](D:/aitmp/mapzeta-nanite/detail-handoff-20261210-1534/results.json)
+
+## 保留八相位 TAA 的同机位实绘簇验收
+
+2026-12-10。九段示例在 HDR 和八相位 TAA 下，三次停稳在完全相同的下部侧面。三次均装齐同一批 1,058 个目标页，19,326 个候选簇、13,143 个实绘簇的 ID 逐个一致，实绘 1,377,919 个三角形。不透明占 11,546 簇和 1,223,897 个三角形，玻璃占 1,597 簇和 154,022 个三角形。两次返回的实绘 ID 对称差均为 0，修复前用已装齐页面的对照分别为 52 和 20。11 个停靠点各继续绘制约 2.6 秒，覆盖 50～52 个提交帧，八个相位均有实际提交，采样计数和首末 ID 稳定。收敛后观察窗中新增参考深度构建与可见性复核次数均为 0。[逐站实测](D:/aitmp/mapzeta-nanite/settled-visibility-20261210-1796891173198/defaultConfigured-result.json) · [首次清单](D:/aitmp/mapzeta-nanite/settled-visibility-20261210-1796891173198/defaultConfigured/lower-ids-b.json) · [第二次回访清单](D:/aitmp/mapzeta-nanite/settled-visibility-20261210-1796891173198/defaultConfigured/returnLower2-ids-b.json)
+
+根簇视锥从光栅投影里扣除 TAA 的 XY 偏移，并保留覆盖完整序列的像素边界。可见性刚改变时立即绘制；相机和簇集合相同后，取自然到来的相位 0 完整不透明深度，在相位 1 用这份深度和匹配的历史变换预测，再用当帧深度复核。成功提交后复用该结果，后续相位继续生成自己的颜色和深度。核对 UE 5.9 Preview 主视图源码，Nanite 保存当前和上一帧矩阵，主阶段用历史投影和历史 HZB，后阶段用当前投影和当前 HZB。固定参考相位是 Web 用来满足同机位回访确定性的策略。[UE 视图](D:/ue_code/UE_5.9-preview-source/Engine/Source/Runtime/Renderer/Private/Nanite/NaniteShared.cpp:407) · [UE 遮挡测试](D:/ue_code/UE_5.9-preview-source/Engine/Shaders/Private/Nanite/NaniteCullingCommon.ush:649) · [Web 根簇视锥](C:/gitcode/web/mapzeta/src/render/features/virtualGeometry/shaders/nativeRootFrustum.wgsl:51) · [Web 深度与复核](C:/gitcode/web/mapzeta/src/render/gpu/WebGPUBackend.ts:998)
+
+只改可见性、保留原 3∶1 池布局时，三次分别缺 29、58、65 页；两次回访分别有 2,177 和 1,525 个实绘 ID 与首次不同。九段页面现通过 Viewer 的 naniteIndicesPerVertex 选用 2∶1，在相同的 512 MiB 上限内为顶点多留空间。正式分配器的 11 站均无稳态缺页、普通路径残留、细节错误、重复提交或失败的 HTTP 响应。其他 Viewer 的默认值为 3。另用未注入统计探针的正式构建检查了同一机位的绘制和鼠标点选，取得相同绘制计数，Feature ID 和 sourceMesh 均为 1804，sourcePrimitive 为 0。本轮限 20 FPS 验证正确性，没有重测 240 FPS、逐像素质量或 UE 运行时簇清单。[原配比](D:/aitmp/mapzeta-nanite/settled-visibility-20261210-1796891173198/default-result.json) · [正式页面](D:/aitmp/mapzeta-nanite/settled-visibility-20261210-1796891173198/formal/smoke.json)

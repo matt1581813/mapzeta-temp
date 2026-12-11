@@ -14,6 +14,8 @@ export interface FrameView {
   readonly inverseViewMatrix: Matrix4;
   readonly relativeViewMatrix: Matrix4;
   readonly projection: Matrix4;
+  /** Top-left UV displacement applied to the raster projection by TAA. */
+  readonly jitterUv?: Float64Array;
   readonly inverseProjection: Matrix4;
   readonly viewProjection: Matrix4;
   readonly relativeViewProjection: Matrix4;

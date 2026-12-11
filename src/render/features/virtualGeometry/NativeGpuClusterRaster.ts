@@ -60,6 +60,8 @@ interface ClusterListSource {
 }
 interface OpaqueClusterBuffers {
   stage: OcclusionPass;
+  bankOffsets: GPUBuffer;
+  bankOffsetStride: number;
   previousView: GPUBufferBinding;
   previousMatrices: GPUBufferBinding;
   parentOffset: number;
@@ -114,6 +116,7 @@ export class NativeGpuClusterRaster {
   private readonly _lastPreviousView = new Matrix4();
   private readonly _rasterFrame = new Float32Array(28);
   private readonly _cutWords = new Uint32Array(8);
+  private readonly _cutClipJitter = new Float32Array(this._cutWords.buffer, 24, 2);
   private _rootFrustum?: {
     pipeline: PipelineHandle<GPUComputePipeline>;
     group: GPUBindGroup;
@@ -407,9 +410,19 @@ export class NativeGpuClusterRaster {
         ['rgba16float', 'rg16float', 'rg32float'],
       ];
       // Larger legacy allocations retain their original direct renderer.
+      const bankOffsetStride = Math.max(16, backend.device.limits.minUniformBufferOffsetAlignment);
+      const bankOffsetBytes = (maximumGeometryBanks - 1) * bankOffsetStride + 16;
       const opaque = cullOpaque
         ? {
             stage: opaqueStage,
+            bankOffsets: allocate(
+              backend,
+              buffers,
+              'opaque BANK offsets',
+              bankOffsetBytes,
+              GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+            ),
+            bankOffsetStride,
             bounds: allocate(backend, buffers, 'opaque cluster bounds', boundsBytes, written),
             parentOffset,
             parentCount: pageCount,
@@ -434,6 +447,14 @@ export class NativeGpuClusterRaster {
             ),
           }
         : undefined;
+      if (opaque) {
+        // Reserve all BANK offsets before publishing this raster. New page addresses then only bind a range.
+        const offsets = new Uint32Array(bankOffsetBytes / 4);
+        for (let bank = 0; bank < maximumGeometryBanks; bank++) {
+          offsets[(bank * bankOffsetStride) / 4] = bank * bankStride;
+        }
+        backend.device.queue.writeBuffer(opaque.bankOffsets, 0, offsets);
+      }
       for (const formats of surfaceFormats) {
         const temporal = formats.length === 3;
         for (const primitive of [
@@ -592,25 +613,20 @@ export class NativeGpuClusterRaster {
         this._postBundles,
         this._binCount
       );
-      const bankBase = allocate(
-        this._backend,
-        this._buffers,
-        'opaque BANK bin offset',
-        16,
-        GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-      );
-      this._backend.device.queue.writeBuffer(bankBase, 0, new Uint32Array([bank * this._bankStride]));
+      const bankOffset = { buffer: opaque.bankOffsets, offset: bank * opaque.bankOffsetStride, size: 16 };
       const boundsGroup = this._backend.device.createBindGroup({
         layout: opaque.stage.clusterBoundsPipeline.getBindGroupLayout(0),
-        entries: storageBindings([
-          streams.positions,
-          streams.indices,
-          this._references,
-          this._bins,
-          opaque.bounds,
-          bankBase,
-          this._lastSelected,
-        ]),
+        entries: [
+          ...storageBindings([
+            streams.positions,
+            streams.indices,
+            this._references,
+            this._bins,
+            opaque.bounds,
+          ]),
+          { binding: 5, resource: bankOffset },
+          { binding: 6, resource: { buffer: this._lastSelected } },
+        ],
       });
       const filterEntries = storageBindings([
         this._references,
@@ -623,7 +639,7 @@ export class NativeGpuClusterRaster {
       ]).map((entry) => ({ ...entry, binding: entry.binding + 1 }));
       filterEntries.push(
         { binding: 8, resource: { buffer: view.viewSlot.buffer, offset: view.viewSlot.offset, size: 96 } },
-        { binding: 9, resource: { buffer: bankBase } },
+        { binding: 9, resource: bankOffset },
         { binding: 10, resource: { buffer: this._lastSelected } }
       );
       const mainEntries = filterEntries.map((entry) =>
@@ -1171,6 +1187,11 @@ export class NativeGpuClusterRaster {
     this._cutWords[3] = this._opaque?.parentCount ?? 0;
     this._cutWords[4] = this._backend.width;
     this._cutWords[5] = this._backend.height;
+    if (this._rootFrustum) {
+      const jitter = this._view!.jitterUv;
+      this._cutClipJitter[0] = 2 * (jitter?.[0] ?? 0);
+      this._cutClipJitter[1] = -2 * (jitter?.[1] ?? 0);
+    }
     this._backend.device.queue.writeBuffer(this._epochUniform, 0, this._cutWords);
     encoder.clearBuffer(this._bins);
     encoder.clearBuffer(this._feedback);

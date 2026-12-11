@@ -77,9 +77,10 @@ export class MzttViewDetail {
   private readonly _active: Detail[] = [];
   private readonly _recentlyOutside = new Map<Detail, number>();
   private _nextOutsideExpiry = Infinity;
-  private _gpuBatch: MzttGpuDetailRaster | undefined;
-  private _frameBatch: MzttGpuDetailRaster | undefined;
-  private _gpuRetiring: Promise<void> | undefined;
+  // Publish a new list only at membership changes. Every pass in a frame borrows the same list.
+  private _gpuBatches: readonly MzttGpuDetailRaster[] = [];
+  private _frameBatches = this._gpuBatches;
+  private readonly _gpuRetiring = new Set<Promise<void>>();
   private _gpuJob: Promise<void> | undefined;
   private _gpuError: unknown;
   private _membership = 0;
@@ -177,7 +178,7 @@ export class MzttViewDetail {
       gpuComponents,
       glassFineClusters,
       glassGpuComponents,
-      gpuBatches: Number(this._gpuBatch !== undefined),
+      gpuBatches: this._gpuBatches.length,
     };
   }
 
@@ -239,8 +240,7 @@ export class MzttViewDetail {
       !this._loader.detailBatchBusy &&
       this._loader.lastGpuSerial !== this._backend.frameSubmissionSerial &&
       this._gpuJob === undefined &&
-      this._gpuBatch === undefined &&
-      this._gpuRetiring === undefined &&
+      this._gpuRetiring.size === 0 &&
       this._gpuAttempt !== this._membership &&
       this._gpuError === undefined
     ) {
@@ -327,8 +327,10 @@ export class MzttViewDetail {
 
   /** New or over-capacity sets retain the indexed path until their GPU batch is published. */
   appendRasterDetails(camera: Camera, view: FrameView, output: IndexedDraw[]): void {
-    this._frameBatch = this._gpuBatch;
-    this._gpuBatch?.prepareFrame(camera);
+    this._frameBatches = this._gpuBatches;
+    for (const batch of this._frameBatches) {
+      batch.prepareFrame(camera);
+    }
     for (const entry of this._active) {
       if (entry.gpu !== undefined) {
         continue;
@@ -345,33 +347,53 @@ export class MzttViewDetail {
   }
 
   get gpuDrawCount(): number {
-    return this._frameBatch?.drawCount ?? 0;
+    let count = 0;
+    for (const batch of this._frameBatches) {
+      count += batch.drawCount;
+    }
+    return count;
   }
 
   setColorScale(scale: number): void {
-    this._gpuBatch?.setColorScale(scale);
+    for (const batch of this._gpuBatches) {
+      batch.setColorScale(scale);
+    }
   }
 
   encode(encoder: GPUCommandEncoder): boolean {
-    return this._frameBatch?.encode(encoder) ?? false;
+    let encoded = false;
+    for (const batch of this._frameBatches) {
+      if (batch.encode(encoder)) {
+        encoded = true;
+      }
+    }
+    return encoded;
   }
 
   recordDrawNumbers(pass: GPUComputePassEncoder, stats: NaniteDrawStatistics): void {
-    this._frameBatch?.recordDrawNumbers(pass, stats);
+    for (const batch of this._frameBatches) {
+      batch.recordDrawNumbers(pass, stats);
+    }
   }
   get hasClusterOcclusion(): boolean {
-    return this._frameBatch?.hasClusterOcclusion ?? false;
+    return this._frameBatches.some((batch) => batch.hasClusterOcclusion);
   }
   filterOpaqueClusters(pass: GPUComputePassEncoder, stage: OcclusionPass, phase: NaniteCullPhase): void {
-    this._frameBatch?.filterOpaqueClusters(pass, stage, phase);
+    for (const batch of this._frameBatches) {
+      batch.filterOpaqueClusters(pass, stage, phase);
+    }
   }
 
   maskGlass(pass: GPUComputePassEncoder, stage: OcclusionPass, bound: Float32Array<ArrayBuffer>): void {
-    this._frameBatch?.maskGlass(pass, stage, bound);
+    for (const batch of this._frameBatches) {
+      batch.maskGlass(pass, stage, bound);
+    }
   }
 
   encodeGlass(pass: GPURenderPassEncoder, stage: NativeGlassOit): void {
-    this._frameBatch?.encodeGlass(pass, stage);
+    for (const batch of this._frameBatches) {
+      batch.encodeGlass(pass, stage);
+    }
   }
 
   encodePick(
@@ -379,9 +401,15 @@ export class MzttViewDetail {
     resolve: import('./MzttPick.js').ResolveMztt,
     submitted: ReadonlySet<IndexedDraw>
   ): void {
-    this._frameBatch?.encodePick(pick, resolve);
+    for (const batch of this._frameBatches) {
+      batch.encodePick(pick, resolve);
+    }
     for (const entry of this._active) {
-      if ((entry.gpu && entry.gpu.owner === this._frameBatch) || !entry.set?.pickRanges.length || !entry.bank) {
+      if (
+        !entry.set?.pickRanges.length ||
+        !entry.bank ||
+        (entry.gpu && this._frameBatches.includes(entry.gpu.owner))
+      ) {
         continue;
       }
       const bank = entry.bank;
@@ -405,11 +433,15 @@ export class MzttViewDetail {
     temporal: TemporalGeometry | undefined,
     phase: NaniteSurfacePhase = 'all'
   ): void {
-    this._frameBatch?.encodeSurface(pass, format, temporal, phase);
+    for (const batch of this._frameBatches) {
+      batch.encodeSurface(pass, format, temporal, phase);
+    }
   }
 
   settle(submitted: boolean): void {
-    this._frameBatch?.settle(submitted);
+    for (const batch of this._frameBatches) {
+      batch.settle(submitted);
+    }
   }
 
   async destroy(): Promise<void> {
@@ -427,7 +459,7 @@ export class MzttViewDetail {
       ...this._openGroups.values(),
       this._gpuJob,
       ...this._entries.map((entry) => entry.retiring),
-      this._gpuRetiring,
+      ...this._gpuRetiring,
     ]);
     this._program?.destroy();
     this._surfaceProgram?.destroy();
@@ -465,7 +497,7 @@ export class MzttViewDetail {
     for (const [index, entry] of entries.entries()) {
       entry.gpu = { owner, index };
     }
-    this._gpuBatch = owner;
+    this._gpuBatches = [...this._gpuBatches, owner];
   }
 
   private _selectNext(): void {
@@ -501,16 +533,17 @@ export class MzttViewDetail {
         delete entry.gpu;
         gpu.owner.retire(gpu.index, !this._closed);
         if (gpu.owner.size === 0) {
-          this._gpuBatch = undefined;
-          this._frameBatch = undefined;
-          this._gpuRetiring = gpu.owner
+          this._gpuBatches = this._gpuBatches.filter((batch) => batch !== gpu.owner);
+          this._frameBatches = this._frameBatches.filter((batch) => batch !== gpu.owner);
+          const retiring = gpu.owner
             .destroy()
             .catch((error: unknown) => {
               this._gpuError = error;
             })
             .finally(() => {
-              this._gpuRetiring = undefined;
+              this._gpuRetiring.delete(retiring);
             });
+          this._gpuRetiring.add(retiring);
         }
       } else if (!this._closed) {
         this._rootRaster.setDetailed(entry.input.index, false);

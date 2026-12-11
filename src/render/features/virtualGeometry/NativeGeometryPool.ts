@@ -35,6 +35,7 @@ export class NativeGeometryPool {
   private readonly _listeners = new Set<() => void>();
   private readonly _viewGrowthRetries = new Map<() => void, number>();
   private _notification = false;
+  private _waitingBackingSlots = 0;
   private _destroyed = false;
   capacityRevision = 0;
   /** Original native streams remain borrowable;the exact Manager handles own their retirement. */
@@ -169,6 +170,10 @@ export class NativeGeometryPool {
   }
 
   notifyFrameSubmitted(): void {
+    if (this._waitingBackingSlots && this._manager.availableBackingSlots >= this._waitingBackingSlots) {
+      this._waitingBackingSlots = 0;
+      this._changed();
+    }
     if (this._viewGrowthRetries.size !== 0) {
       queueMicrotask(this._retryViewGrowth);
     }
@@ -182,6 +187,14 @@ export class NativeGeometryPool {
       }
     }
   };
+
+  /** A BANK publishes positions, normals and indices together. Draw metadata shares their manager slots. */
+  private _canGrowTo(count: number): boolean {
+    const required = (count - this._streams.length) * 3;
+    if (this._manager.availableBackingSlots >= required) return true;
+    this._waitingBackingSlots = this._waitingBackingSlots ? Math.min(required, this._waitingBackingSlots) : required;
+    return false;
+  }
   /**
    * @internal Reserve one page;only unborrowed LRU pages can be replaced.
    * @param owner Actual BANK receiving revocation.
@@ -211,6 +224,10 @@ export class NativeGeometryPool {
       slot = this.state.reserve(vertices, indices, compactIndices);
     }
     if (this.state.bank[slot]! >= this._streams.length) {
+      if (!this._canGrowTo(this.state.bank[slot]! + 1)) {
+        this.state.release(slot);
+        return -1;
+      }
       try {
         this._allocateBanks(this.state.bank[slot]! + 1);
       } catch (error) {
@@ -255,6 +272,11 @@ export class NativeGeometryPool {
       requiredBanks = Math.max(requiredBanks, this.state.bank[slot]! + 1);
     }
     if (requiredBanks > this._streams.length) {
+      if (!this._canGrowTo(requiredBanks)) {
+        this.state.availableBanks = allowance;
+        for (const slot of slots) this.state.release(slot);
+        return undefined;
+      }
       try {
         this._allocateBanks(requiredBanks);
       } catch (error) {

@@ -4,13 +4,15 @@ import { spawn } from "node:child_process";
  * Modification: Codex, 2026-10-25 — share the same host-only sampler with paired short runs.
  * Modification: Codex, 2026-10-26 — extract without changing process, sampling
  * interval, records or startup/exit Promise semantics; keep the legacy re-export.
+ * @param {{gpuIndex?:number,onSample?:(sample:{at:number,gpuPercent:number,usedMiB:number})=>void}} [options] A live consumer receives records directly without retaining a growing history.
  * @returns {{child:import('node:child_process').ChildProcess,rows:Array<{at:number,gpuPercent:number,usedMiB:number}>,ready:Promise<void>,done:Promise<{code?:number|null,stderr?:string,error?:string}>}} Owned sampler, timestamped whole-card GPU/VRAM records, first-sample and exit completion. The caller must kill child and await done when observation ends.
  * @throws {Error} Spawn failure rejects ready; original process error is retained.
  */
-export function startWholeCardTelemetry() {
+export function startWholeCardTelemetry({ gpuIndex, onSample } = {}) {
   const child = spawn(
     "C:/Windows/System32/nvidia-smi.exe",
     [
+      ...(gpuIndex === undefined ? [] : ["--id=" + gpuIndex]),
       "--query-gpu=utilization.gpu,memory.used",
       "--format=csv,noheader,nounits",
       "--loop=1",
@@ -18,6 +20,7 @@ export function startWholeCardTelemetry() {
     { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
   );
   const rows = [];
+  let received = false;
   let pending = "",
     stderr = "",
     readyResolve,
@@ -36,7 +39,10 @@ export function startWholeCardTelemetry() {
         continue;
       }
       const values = line.split(",").map(Number);
-      rows.push({ at: Date.now(), gpuPercent: values[0], usedMiB: values[1] });
+      const sample = { at: Date.now(), gpuPercent: values[0], usedMiB: values[1] };
+      if (onSample) onSample(sample);
+      else rows.push(sample);
+      received = true;
       readyResolve();
     }
   });
@@ -49,7 +55,7 @@ export function startWholeCardTelemetry() {
       complete({ error: error.message });
     });
     child.once("exit", (code) => {
-      if (!rows.length) {
+      if (!received) {
         readyReject(
           new Error(`GPU sampler exited before its first sample: ${code}`),
         );

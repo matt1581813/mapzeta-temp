@@ -6,15 +6,17 @@
   <title>九段中国尊 · Nanite 绘制统计</title>
   <style>
     html,body,#stage{margin:0;width:100%;height:100%;overflow:hidden;background:#000;color:white;font:14px system-ui}
-    nav{position:absolute;bottom:16px;left:16px;display:flex;gap:8px}button{font:inherit;border:1px solid #77899a;color:white;background:#17232e;padding:7px 12px;border-radius:4px}button[aria-pressed=true]{background:#32576c}
-    #status{position:absolute;bottom:60px;left:16px}
+    footer{position:absolute;bottom:16px;left:16px;right:16px;pointer-events:none}nav{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}button{pointer-events:auto;font:inherit;border:1px solid #77899a;color:white;background:#17232e;padding:7px 12px;border-radius:4px}button[aria-pressed=true]{background:#32576c}
   </style>
   <div id="stage"></div>
-  <output id="status">正在加载九段中国尊</output>
+  <footer><output id="status">正在加载九段中国尊</output>
   <nav aria-label="相机">
     <button data-mode="still" aria-pressed="true">静止</button
-    ><button data-mode="orbit" aria-pressed="false">环绕</button
-    ><button data-mode="zoom" aria-pressed="false">缩放</button>
+    ><button data-mode="orbit" aria-pressed="false">环绕摆动</button
+    ><button data-mode="rotate" aria-pressed="false">旋转 360°</button
+    ><button data-mode="zoom" aria-pressed="false">短程缩放</button
+    ><button data-mode="near" aria-pressed="false">近景 ZOOM</button>
   </nav>
+  </footer>
   <script type="module" src="/example/main.js"></script>
 </html>

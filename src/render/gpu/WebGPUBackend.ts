@@ -1,5 +1,6 @@
 import { PickPass, type PickDraws, type PickRequest } from '../features/picking/PickPass.js';
 import type { ScenePickResult } from '../../shared/data/ScenePick.js';
+import { NaniteVisibilityState } from '../features/virtualGeometry/unified/NaniteVisibilityState.js';
 import { OcclusionPass } from '../features/occlusion/OcclusionPass.js';
 import type { SurfaceConfiguration } from '../../shared/protocol/SceneProtocol.js';
 import { UniformPageSet } from './UniformPageSet.js';
@@ -103,12 +104,8 @@ export class WebGPUBackend implements UniformPageOwner {
   private readonly _context: GPUCanvasContext;
   private _presentationTexture: GPUTexture | undefined;
   private _geometryWork: SceneGeometryWork | undefined;
-  private _visibilityRevision: number | undefined;
-  private _visibilityView = -1;
-  private _visibilityProjection = -1;
-  private _visibilityDepth: SceneDepthSnapshot | undefined;
-  private _reuseVisibility = false;
-  private _glassDepthWasClusterOnly = false;
+  private readonly _naniteVisibility = new NaniteVisibilityState();
+  private _unifiedHistoryValid = false;
   private readonly _getPresentationAttachment: (texture: GPUTexture) => GPURenderPassColorAttachment['view'];
   private readonly _clearValue: GPUColorDict;
   // Carry the prepared graph's semantic name into native diagnostics once;all frames reuse this descriptor.
@@ -322,15 +319,14 @@ export class WebGPUBackend implements UniformPageOwner {
   /** Cold collection publication; this work only borrows the original Scene encoder. */
   setGeometryWork(work: SceneGeometryWork): void {
     this._geometryWork = work;
-    this._visibilityRevision = undefined;
+    this._naniteVisibility.reset();
   }
 
   /** A retiring collection cannot revoke a newer geometry producer. */
   clearGeometryWork(work: SceneGeometryWork): void {
     if (this._geometryWork === work) {
       this._geometryWork = undefined;
-      this._visibilityRevision = undefined;
-      this._visibilityDepth = undefined;
+      this._naniteVisibility.reset();
     }
   }
   /**
@@ -357,6 +353,7 @@ export class WebGPUBackend implements UniformPageOwner {
    * @returns No value;prepare graph dependencies once at actual installation.
    */
   setTemporalGeometry(geometry: TemporalGeometry | undefined): void {
+    this._naniteVisibility.reset();
     this._temporalGeometry = geometry;
     this._bundleFormats.length = 0;
     if (geometry === undefined) {
@@ -979,17 +976,18 @@ export class WebGPUBackend implements UniformPageOwner {
     const temporal = this._temporalGeometry;
     const geometryWork = this._geometryWork;
     const serial = this._frameSubmissionSerial;
+    this._unifiedHistoryValid = false;
     try {
       try {
         geometryWork?.encode(encoder);
-        const visibility = geometryWork?.clusterOcclusionRevision;
-        this._reuseVisibility =
-          visibility !== undefined &&
-          visibility === this._visibilityRevision &&
-          this._bundleHasTemporal === (temporal !== undefined) &&
-          this._visibilityDepth === this._indexedDepthSnapshot &&
-          this._visibilityView === baseView?.viewRevision &&
-          this._visibilityProjection === baseView.projectionRevision;
+        this._naniteVisibility.beginFrame({
+          revision: geometryWork?.clusterOcclusionRevision,
+          hasTemporal: temporal !== undefined,
+          jitterIndex: temporal?.jitter.index,
+          depth: this._indexedDepthSnapshot,
+          viewRevision: baseView?.viewRevision,
+          projectionRevision: baseView?.projectionRevision,
+        });
         const texture = this._context.getCurrentTexture();
         // A different native identity confirms that the previous canvas lease expired.
         // Retire its mailbox now instead of batching that native cleanup in CppGC;
@@ -1066,13 +1064,22 @@ export class WebGPUBackend implements UniformPageOwner {
             : this._temporalEffectSurfaceFrame!
         ).encode(encoder, this._frameInputs);
         if (this._indexedDepthSnapshot !== undefined) {
-          if (
-            geometryWork?.hasOcclusionCandidates && this._occlusion &&
-            !(this._reuseVisibility && this._glassDepthWasClusterOnly && draws.length === 0)
+          if (geometryWork?.ownsClusterHzb && geometryWork.hasClusterOcclusion) {
+            if (this._naniteVisibility.captureReferenceDepth) {
+              geometryWork.captureClusterHistoryHzb!(encoder, this._indexedDepthSnapshot, frameView!, true);
+            } else if (!this._naniteVisibility.reuseVisibility) {
+              geometryWork.captureClusterHistoryHzb!(encoder, this._indexedDepthSnapshot, frameView!, false);
+            }
+          } else if (
+            geometryWork?.hasOcclusionCandidates &&
+            this._occlusion &&
+            !this._naniteVisibility.shouldSkipGlassOcclusion(draws.length)
           ) {
             const pass = this._occlusion.begin(encoder, this._indexedDepthSnapshot);
             geometryWork.encodeOcclusion!(pass, this._occlusion, frameView!);
             pass.end();
+          } else if (this._naniteVisibility.captureReferenceDepth) {
+            this._occlusion!.begin(encoder, this._indexedDepthSnapshot).end();
           }
           geometryWork?.encodeGlass?.(
             encoder,
@@ -1106,19 +1113,23 @@ export class WebGPUBackend implements UniformPageOwner {
             this._frameInputs.view = undefined;
             this._frameInputs.depth = undefined;
             this._frameInputs.depthEncoded = false;
-            if (this._frameSubmissionSerial !== serial) {
-              this._visibilityRevision =
-                geometryWork?.hasClusterOcclusion && this._indexedDepthSnapshot &&
-                (this._reuseVisibility || this._occlusion?.historyValid || geometryWork.interactiveClusterView)
-                  ? geometryWork.clusterOcclusionRevision
-                  : undefined;
-              this._visibilityView = baseView?.viewRevision ?? -1;
-              this._visibilityProjection = baseView?.projectionRevision ?? -1;
-              this._visibilityDepth = this._indexedDepthSnapshot;
-              this._glassDepthWasClusterOnly = draws.length === 0 && geometryWork?.hasOcclusionCandidates === true;
-            }
-            this._occlusion?.settlePrediction(this._frameSubmissionSerial !== serial, frameView, this._reuseVisibility);
-            geometryWork?.settle(this._frameSubmissionSerial !== serial);
+            const submitted = this._frameSubmissionSerial !== serial;
+            this._naniteVisibility.settle(submitted, {
+              hasClusterOcclusion: Boolean(geometryWork?.hasClusterOcclusion),
+              historyValid: geometryWork?.ownsClusterHzb
+                ? this._unifiedHistoryValid
+                : Boolean(this._occlusion?.historyValid),
+              interactiveClusterView: Boolean(geometryWork?.interactiveClusterView),
+              revision: geometryWork?.clusterOcclusionRevision,
+              hasTemporal: temporal !== undefined,
+              depth: this._indexedDepthSnapshot,
+              viewRevision: baseView?.viewRevision,
+              projectionRevision: baseView?.projectionRevision,
+              drawsLength: draws.length,
+              hasOcclusionCandidates: Boolean(geometryWork?.hasOcclusionCandidates),
+            });
+            this._occlusion?.settlePrediction(submitted, frameView, this._naniteVisibility.reuseVisibility);
+            geometryWork?.settle(submitted);
           }
         }
       }
@@ -1181,7 +1192,12 @@ export class WebGPUBackend implements UniformPageOwner {
    */
   private readonly _encodeSurfacePass = (encoder: GPUCommandEncoder, inputs: SceneFrameInputs): void => {
     const work = this._geometryWork;
-    const filter = work?.hasClusterOcclusion && inputs.depth && this._occlusion;
+    const unifiedHzb = Boolean(work?.ownsClusterHzb && work.hasClusterOcclusion && inputs.depth);
+    const legacyFilter =
+      !unifiedHzb && work?.hasClusterOcclusion && inputs.depth && this._occlusion
+        ? this._occlusion
+        : undefined;
+    const filter = unifiedHzb || legacyFilter !== undefined;
     const geometry = this._temporalGeometry;
     const temporal = geometry !== undefined;
     const colorFormat = this._effect?.surface?.format ?? this.format;
@@ -1201,13 +1217,17 @@ export class WebGPUBackend implements UniformPageOwner {
       }
       this._bundlePass.depthStencilFormat = depthFormat;
     }
-    if (filter && !this._reuseVisibility) {
-      const prediction = filter.beginPrediction(encoder, inputs.depth!, inputs.view!);
-      work!.filterOpaqueClusters!(prediction, filter, 'main');
-      if (filter.historyValid) {
-        work!.filterOpaqueClusters!(prediction, filter, 'queue');
+    if (filter && !this._naniteVisibility.reuseVisibility) {
+      if (unifiedHzb) {
+        this._unifiedHistoryValid = work!.prepareClusterVisibility!(encoder, inputs.depth!, inputs.view!);
+      } else {
+        const prediction = legacyFilter!.beginPrediction(encoder, inputs.depth!, inputs.view!);
+        work!.filterOpaqueClusters!(prediction, legacyFilter!, 'main');
+        if (legacyFilter!.historyValid) {
+          work!.filterOpaqueClusters!(prediction, legacyFilter!, 'queue');
+        }
+        prediction.end();
       }
-      prediction.end();
     }
     let pass = encoder.beginRenderPass(this._pass);
     this.renderBundles.beginPass(this._bundlePass);
@@ -1216,11 +1236,15 @@ export class WebGPUBackend implements UniformPageOwner {
       if (filter) {
         // At a fixed camera, subpixel TAA samples must not reclassify an unchanged cluster cut.
         // Both accepted indirect lists still draw into this frame's fresh depth and color targets.
-        if (!this._reuseVisibility) {
+        if (!this._naniteVisibility.reuseVisibility) {
           pass.end();
-          const recovery = filter.begin(encoder, inputs.depth!);
-          work!.filterOpaqueClusters!(recovery, filter, 'post');
-          recovery.end();
+          if (unifiedHzb) {
+            work!.buildClusterRecovery!(encoder, inputs.depth!, inputs.view!);
+          } else {
+            const recovery = legacyFilter!.begin(encoder, inputs.depth!);
+            work!.filterOpaqueClusters!(recovery, legacyFilter!, 'post');
+            recovery.end();
+          }
           pass = this._resumeSurface(encoder, inputs.depth!);
         }
         work!.encodeSurface!(pass, colorFormat, geometry, 'post');

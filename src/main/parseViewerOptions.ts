@@ -33,6 +33,8 @@ export interface ViewerOptions {
   readonly rendering?: {
     /** Shared geometry capacity allocated on first MZTT demand, in bytes. Default 32 MiB. */
     readonly naniteInitialGeometryBytes?: number;
+    /** Index capacity per vertex in each shared MZTT geometry BANK. Defaults to 3. */
+    readonly naniteIndicesPerVertex?: 2 | 3;
     /** Default240;null uses native browser callback cadence. */
     readonly targetFrameRate?: number | null;
     /** Frame-interval share for existing resource preparation/publication after rendering,in[0,1],default0.5;not a request/GPU-operation count. */

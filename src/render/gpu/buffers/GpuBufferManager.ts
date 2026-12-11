@@ -87,6 +87,11 @@ export class GpuBufferManager {
   private readonly _pools = new Set<GpuBufferPool>();
   private _nextPoolId = 1;
 
+  /** Slots still available for a synchronous group of native backing allocations. */
+  get availableBackingSlots(): number {
+    return this.maximumBackings - this._byBuffer.size - this._pendingCreateCount;
+  }
+
   /**
    * Admit explicit limits once, without creating any backing.
    * @param owner Actual Backend's native factory, Registry and retirement port.
