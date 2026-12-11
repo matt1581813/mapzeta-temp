@@ -583,7 +583,9 @@ fn ucShellShade(
     let dayOvercastW = smoothstep(0.12, 0.76, slantTau) * smoothstep(0.20, 0.46, muL);
     // Also restrain thick solid overcast decks near low sun (el ~ 5-15 deg, where dayMix is already climbing
     // under lower exposure) while leaving thin or broken golden-hour streaks untouched and keeping muL monotonic.
-    let duskOvercastW = smoothstep(0.45, 1.30, slantTau) * smoothstep(0.05, 0.17, muL) * 0.94;
+    let duskTauLo = select(0.42, 0.14, isIce);
+    let duskTauHi = select(1.22, 0.68, isIce);
+    let duskOvercastW = smoothstep(duskTauLo, duskTauHi, slantTau) * smoothstep(0.05, 0.16, muL) * 0.95;
     let belowOvercastW = select(
       0.0,
       max(dayOvercastW, duskOvercastW),
@@ -696,7 +698,8 @@ fn ucShellShade(
         }
       } else if (belowOvercastW > 0.001) {
         let reliefBreak = clamp(0.92 + reliefSlope * 0.28 - thicknessShade * 0.32, 0.48, 1.22);
-        baseGain *= mix(1.0, select(0.28, 0.15, isIce) * reliefBreak, belowOvercastW);
+        let fwdIsoDamp = mix(1.0, 0.26, smoothstep(-0.10, 0.72, cosT) * smoothstep(0.18, 0.65, req.tau));
+        baseGain *= mix(1.0, select(0.28, 0.15, isIce) * reliefBreak * fwdIsoDamp, belowOvercastW);
       }
       let styleSunTint = mix(shell.sunDusk.xyz, shell.sunDay.xyz, dayMix);
       let directScatter = albedo * (o0 * sideLift + o1 * mix(0.85, 1.08, sideLift) + o2) * toneFactor;

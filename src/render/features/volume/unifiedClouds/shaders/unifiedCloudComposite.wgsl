@@ -387,19 +387,22 @@ fn ucShadeGlobalShellLayer(
   if (uc.sunDirLux.w > 0.0) {
     let muS = dot(up, uc.sunDirLux.xyz);
     let muAboveHoriz = muS - dipMu;
-    let sunVis = smoothstep(-0.012, 0.048, muAboveHoriz);
+    let sunVis = smoothstep(-0.014, 0.088, muAboveHoriz);
+    let lowSunBal = mix(0.45, 1.0, smoothstep(-0.015, 0.075, muS));
     let tSun = ucSampleTransmittance(hKm, max(muS, dipMu + 0.002));
     let skyIrr = ucSampleSkyIrradiance(hKm, muS);
     let twiCenter = select(0.016, 0.004, isUpperIce);
     let twiWidth = select(0.044, 0.052, isUpperIce);
     let twiBand = exp(-pow((muAboveHoriz - twiCenter) / twiWidth, 2.0)) * smoothstep(-0.042, 0.004, muAboveHoriz);
-    let twiTint = select(vec3f(0.088, 0.040, 0.022), vec3f(0.145, 0.056, 0.032), isUpperIce);
+    // Match synthetic twilight fill to physical civil-twilight exposure scale (aligns 74-300 km shells with local clouds).
+    let twiTint = select(vec3f(0.014, 0.0048, 0.0020), vec3f(0.020, 0.0064, 0.0026), isUpperIce);
     let directGain = select(1.30, 1.38, isUpperIce);
     let ambientShadow = mix(0.76, 1.0, upperCastT);
-    let coolDuskFill = select(vec3f(0.010, 0.015, 0.026), vec3f(0.006, 0.010, 0.020), isUpperIce) *
+    let skyTwScale = mix(0.46, 1.0, smoothstep(-0.04, 0.14, muS));
+    let coolDuskFill = select(vec3f(0.0006, 0.0009, 0.0017), vec3f(0.0004, 0.0007, 0.0013), isUpperIce) *
       smoothstep(-0.095, -0.015, muAboveHoriz) * (1.0 - sunVis);
-    let sunTerm = tSun * max(0.0, muAboveHoriz) * sunVis * reliefSh * upperCastT * directGain +
-      skyIrr * (select(0.92, 0.98, isUpperIce) * ambientShadow) +
+    let sunTerm = tSun * max(0.0, muAboveHoriz) * sunVis * lowSunBal * reliefSh * upperCastT * directGain +
+      skyIrr * (select(0.92, 0.98, isUpperIce) * ambientShadow * skyTwScale) +
       twiTint * twiBand * mix(0.45, 1.0, upperCastT) +
       coolDuskFill;
     cloudL += (albedo * UC_INV_PI) * sunTerm * uc.sunColor.rgb * uc.sunDirLux.w;
@@ -521,7 +524,10 @@ fn ucEvalGlobalPlanetCloud(
         let airL = min(1.0 / sqrt(viewMuL * viewMuL + 0.095), 2.65);
         let lowTexSpread = mix(0.14, 0.26, brokenLowMask);
         let lowTexMod = mix(1.0, mix(1.0 - lowTexSpread, 1.0 + lowTexSpread, detLC), detGateL * nearOrbNwp * (1.0 - smoothstep(0.55, 0.90, hydroL.g)));
-        let tauL = pow(clCov, 1.26) * smoothstep(0.025, 0.20, clCov) * mix(2.85, 3.75, convL) * denL * airL * hydroOptL.x * thinHandoffScale * lowTexMod;
+        let lowMoist = hydroL.g + hydroL.r * 0.55;
+        let closedDryW = nearOrbNwp * smoothstep(0.68, 0.92, clRaw) * smoothstep(0.048, 0.088, lowMoist) * (1.0 - smoothstep(0.18, 0.34, lowMoist));
+        let effOptL = mix(hydroOptL.x, max(hydroOptL.x, 0.82), closedDryW);
+        let tauL = pow(clCov, 1.26) * smoothstep(0.025, 0.20, clCov) * mix(2.85, 3.75, convL) * denL * airL * effOptL * thinHandoffScale * lowTexMod;
         let alphaL = (1.0 - exp(-tauL)) * shellWL * smoothstep(0.02, 0.08, clCov);
         if (alphaL > 0.001) {
           var reliefL = 1.0;
@@ -552,10 +558,20 @@ fn ucEvalGlobalPlanetCloud(
               if (upperCovUser > 0.005 && muSL > -0.015) {
                 let dCast = min((hHighM - hLowM) / max(0.085, muSL), 96000.0);
                 let upCast = ucGlobalWarpUnitUp(ucUnitUpAt(pL + sDir * dCast), footL, viewMuL, 6200.0);
-                let stCast = ucSampleGlobalState(upCast, max(gLodL, 0.8));
+                let pairCast = ucSampleGlobalRawPair(upCast, max(gLodL, 0.8));
+                let stCast = select(
+                  pairCast.state,
+                  mix(pairCast.state, ucApplyGlobalHydroArea(pairCast.state, pairCast.hydro), pairCast.hydroWeight),
+                  pairCast.hydroWeight > 0.001
+                );
+                let castOpt = select(
+                  vec3f(1.0),
+                  mix(vec3f(1.0), ucGlobalHydroOpticalScale(pairCast.hydro, stCast.a), pairCast.hydroWeight),
+                  pairCast.hydroWeight > 0.001
+                );
                 let castCovM = ucGlobalMapLayerCov(stCast.g, midCovUser);
                 let castCovH = ucGlobalMapLayerCov(stCast.b, highCovUser);
-                let tauCast = (castCovM * 1.42 + castCovH * 0.96) * clamp(shellDen, 0.4, 1.6);
+                let tauCast = (castCovM * 1.42 * castOpt.y + castCovH * 0.96 * castOpt.z) * clamp(shellDen, 0.4, 1.6);
                 upperCastT = mix(0.28, 1.0, exp(-tauCast * 1.18));
               }
             }
