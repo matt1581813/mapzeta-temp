@@ -42,7 +42,11 @@ import { readTilePlacement } from '../virtualGeometry/mztt/readTilePlacement.js'
 import { NaniteLoaderGroup } from '../../resources/NaniteLoaderGroup.js';
 import { defaultAssetLoaderGroup, type AssetLoaderGroup } from '../../../shared/assets/AssetLoaderOptions.js';
 import { NaniteStreamingManager } from '../virtualGeometry/NaniteStreamingManager.js';
-import { NANITE_DEFAULT_TILE_RETIRE_DELAY_MS } from '../virtualGeometry/unified/NaniteLimits.js';
+import {
+  NANITE_DEFAULT_TILE_RETIRE_DELAY_MS,
+  NANITE_POOL_HIGH_WATERMARK,
+  NANITE_RELAXED_TILE_RETIRE_DELAY_MS,
+} from '../virtualGeometry/unified/NaniteLimits.js';
 import { NaniteUnifiedRuntime } from '../virtualGeometry/unified/NaniteUnifiedRuntime.js';
 import { MzttViewDetail } from '../virtualGeometry/mztt/MzttViewDetail.js';
 import { nativeModelBufferManagerOptions } from '../virtualGeometry/prepareNativeStorage.js';
@@ -1154,7 +1158,12 @@ export class ModelCollection implements SceneGeometryWork {
             this._fail(entry, error);
           }
         },
-        NANITE_DEFAULT_TILE_RETIRE_DELAY_MS
+        this._useUnifiedNanite
+          ? () =>
+              this._unified !== undefined && this._unified.poolOccupancyRatio < NANITE_POOL_HIGH_WATERMARK
+                ? NANITE_RELAXED_TILE_RETIRE_DELAY_MS
+                : NANITE_DEFAULT_TILE_RETIRE_DELAY_MS
+          : NANITE_DEFAULT_TILE_RETIRE_DELAY_MS
       );
       entry.status = 'ready';
       entry.revision++;

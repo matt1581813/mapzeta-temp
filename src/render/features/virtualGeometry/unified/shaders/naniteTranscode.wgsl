@@ -15,7 +15,8 @@ var<workgroup> referenceScan: array<u32, 256>;
 var<workgroup> nonReferenceToVertex: array<u32, 256>;
 
 fn safeWordAt(address: u32) -> u32 {
-  let totalBytes = arrayLength(&source) * 4u;
+  let bound = _p(37u);
+  let totalBytes = select(arrayLength(&source) * 4u, bound, bound != 0u);
   if (address + 4u <= totalBytes) {
     return wordAt(address);
   }

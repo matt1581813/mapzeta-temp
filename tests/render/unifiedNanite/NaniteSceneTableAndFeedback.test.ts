@@ -742,3 +742,124 @@ test('NaniteCullPipeline adaptive step watermark shrinks cleanly and restores on
   pool.destroy();
   assert.equal(n.stats().backingCount, 0);
 });
+
+test('NaniteFeedback 3-slot ring pipelines while mapAsync pends and decodes 4096-slot priority hash', async (t) => {
+  const n = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 64 },
+    maxBufferSize: 128 * 1024 * 1024,
+  });
+  t.after(n.close);
+
+  const readbackWords = new Map<GPUBuffer, Uint32Array>();
+  const resolvers: (() => void)[] = [];
+  const origCreateBuffer = n.backend.device.createBuffer.bind(n.backend.device);
+  n.backend.device.createBuffer = ((desc: GPUBufferDescriptor) => {
+    const buf = origCreateBuffer(desc);
+    if ((desc.usage & GPUBufferUsage.MAP_READ) !== 0) {
+      const words = new Uint32Array(Math.max(16, Math.ceil(desc.size / 4)));
+      readbackWords.set(buf, words);
+      Object.assign(buf, {
+        mapAsync: () =>
+          new Promise<void>((resolve) => {
+            resolvers.push(resolve);
+          }),
+        getMappedRange: (offset = 0, size = desc.size - offset) => words.buffer.slice(offset, offset + size),
+        unmap: () => {},
+      });
+    }
+    return buf;
+  }) as GPUDevice['createBuffer'];
+
+  const scene = NaniteSceneTable.create(n.backend, { maxBanks: 2 });
+  const hierarchy = new Uint32Array(60);
+  const hf = new Float32Array(hierarchy.buffer);
+  hf[3] = 20;
+  hierarchy[19] = (0x3c00 << 16) | 0x3c00;
+  hierarchy[48] = 1;
+  hierarchy[49] = 1 << 16;
+  const res = scene.registerResource({
+    format: 'native-lod-directory-v2',
+    engineCommit: 'test',
+    resource: 'prio-hash-test',
+    hierarchy,
+    roots: [0],
+    rootReferences: [],
+    pageRanges: [0, 1],
+    pages: Array.from({ length: 4 }, (_, p) => ({
+      byteLength: 256,
+      dependencies: p === 0 ? [] : [0],
+      vertexBase: p * 8,
+      indexBase: p * 12,
+      vertexCount: 8,
+      triangleCount: 4,
+      clusters: [{ vertices: 8, triangles: 4, flags: p === 0 ? 2 : 0, vertexBase: 0, indexBase: 0 }],
+    })),
+    groups: [
+      {
+        pages: [0, 1, 2, 3],
+        parts: [{ page: 0, firstCluster: 0, numClusters: 1, leafCounter: 0, locations: [0] }],
+        parents: [],
+      },
+    ],
+    vertexCount: 32,
+    indexCount: 48,
+    clusterLod: new Uint32Array(20),
+  });
+  const inst = scene.addInstance(res, { modelMatrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] });
+  scene.flush(n.backend.device.createCommandEncoder());
+
+  const feedback = NaniteFeedback.create(n.backend, { minIntervalMs: 16, initialRequestWords: 32 });
+  const demands: { page: number; wanted: boolean; used: boolean; prio: number }[] = [];
+  const cb = {
+    onPageDemand: (_inst: unknown, page: number, wanted: boolean, used: boolean, prio?: number) => {
+      demands.push({ page, wanted, used, prio: prio ?? 0 });
+    },
+  };
+
+  // Encode & submit slot 0, 1, 2 without resolving any mapAsync yet.
+  const enc = n.backend.device.createCommandEncoder();
+  assert.equal(feedback.encodeCopy(enc, scene, 100), true);
+  feedback.onSubmitted(scene, 1, 100, cb);
+  feedback.markDirty();
+  assert.equal(feedback.encodeCopy(enc, scene, 120), true);
+  feedback.onSubmitted(scene, 2, 120, cb);
+  feedback.markDirty();
+  assert.equal(feedback.encodeCopy(enc, scene, 140), true);
+  feedback.onSubmitted(scene, 3, 140, cb);
+
+  // All 3 ring slots now pending -> 4th attempt must stall gracefully instead of overwriting.
+  feedback.markDirty();
+  assert.equal(feedback.encodeCopy(enc, scene, 160), false);
+
+  // Populate slot 0 readback words with priorityOverflow + wanted request bits + 2 priority hash entries for (inst.instanceId, page=2) & page=3.
+  const firstReadback = Array.from(readbackWords.values())[0]!;
+  firstReadback[2] = 7; // priorityOverflow
+  const key2 = (0x80000000 | ((inst.instanceId & 0x1ffff) << 14) | 2) >>> 0;
+  const key3 = (0x80000000 | ((inst.instanceId & 0x1ffff) << 14) | 3) >>> 0;
+  firstReadback[4] = key2;
+  firstReadback[5] = 12345;
+  firstReadback[6] = key3;
+  firstReadback[7] = 67890;
+  firstReadback[4 + 8192] = (1 << 4) | (1 << 6); // wanted bits for page 2 & page 3
+
+  resolvers.shift()!();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(feedback.priorityOverflowCount, 7);
+
+  while (resolvers.length > 0) {
+    resolvers.shift()!();
+    await Promise.resolve();
+  }
+  await feedback.whenIdle();
+
+  assert.equal(feedback.snapshots, 3);
+  const p2 = demands.find((d) => d.page === 2);
+  const p3 = demands.find((d) => d.page === 3);
+  assert.ok(p2 !== undefined && p2.prio === 12345 && p2.wanted === true);
+  assert.ok(p3 !== undefined && p3.prio === 67890 && p3.wanted === true);
+
+  feedback.destroy();
+  scene.destroy();
+  assert.equal(n.stats().backingCount, 0);
+});

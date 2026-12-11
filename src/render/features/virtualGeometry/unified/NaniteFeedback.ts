@@ -2,15 +2,21 @@ import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
 import type { GpuBufferManager, ManagedBufferBacking } from '../../../gpu/buffers/GpuBufferManager.js';
 import {
   NANITE_DEFAULT_FEEDBACK_INTERVAL_MS,
+  NANITE_PRIORITY_HASH_SLOTS,
+  NANITE_PRIORITY_HASH_WORDS,
   NANITE_REQUEST_USED_BIT,
   NANITE_REQUEST_WANTED_BIT,
   NANITE_STATE_HEADER_WORDS,
 } from './NaniteLimits.js';
 import type { NaniteInstanceHandle, NaniteSceneTable } from './NaniteSceneTable.js';
 
+const FEEDBACK_RING_SLOTS = 3;
+const FEEDBACK_PREFIX_WORDS = NANITE_STATE_HEADER_WORDS + NANITE_PRIORITY_HASH_WORDS;
+
 export interface NaniteFeedbackSummary {
   readonly visibleCount: number;
   readonly overflowCount: number;
+  readonly priorityOverflowCount: number;
   readonly submissionSerial: number;
 }
 
@@ -20,7 +26,8 @@ export interface NaniteFeedbackCallbacks {
     instance: NaniteInstanceHandle,
     pageIndex: number,
     wanted: boolean,
-    used: boolean
+    used: boolean,
+    priority?: number
   ) => void;
   readonly onComplete?: (submissionSerial: number) => void;
 }
@@ -30,31 +37,37 @@ export interface NaniteFeedbackOptions {
   readonly initialRequestWords?: number;
 }
 
+interface FeedbackRingSlot {
+  backing: ManagedBufferBacking;
+  capacityReqWords: number;
+  copiedReqWords: number;
+  busy: boolean;
+  deferredRelease: boolean;
+  mapping: Promise<void> | undefined;
+}
+
 /**
- * Single scene-wide <=60 Hz asynchronous readback channel for Nanite selection counts and
- * 2-bit per-page streaming demand (wanted + resident-used) without blocking render frames.
+ * Single scene-wide 3-slot ring <=60 Hz asynchronous readback channel for Nanite selection counts,
+ * GPU 4096-slot projected-error priority hash, and 2-bit per-page streaming demand without stalling frames.
  */
 export class NaniteFeedback {
   snapshots = 0;
+  priorityOverflowCount = 0;
 
-  private _readBacking: ManagedBufferBacking;
-  private _capacityReqWords: number;
+  private readonly _ring: FeedbackRingSlot[];
+  private readonly _priorityMap = new Map<number, number>();
+  private _ringCursor = 0;
   private _dirty = true;
-  private _encoded = false;
-  private _copiedReqWords = 0;
+  private _encodedSlot: FeedbackRingSlot | undefined;
   private _nextAllowedMs = -Infinity;
-  private _mapping: Promise<void> | undefined;
-  private _deferredRelease = false;
   private _destroyed = false;
 
   private constructor(
     private readonly _manager: GpuBufferManager,
-    readBacking: ManagedBufferBacking,
-    capacityReqWords: number,
+    ring: FeedbackRingSlot[],
     private readonly _minIntervalMs: number
   ) {
-    this._readBacking = readBacking;
-    this._capacityReqWords = capacityReqWords;
+    this._ring = ring;
   }
 
   static create(backend: WebGPUBackend, options: NaniteFeedbackOptions = {}): NaniteFeedback {
@@ -70,8 +83,25 @@ export class NaniteFeedback {
     if (!Number.isInteger(initialRequestWords) || initialRequestWords < 1) {
       throw new RangeError('NaniteFeedback initialRequestWords must be a positive integer.');
     }
-    const backing = _createReadBacking(manager, initialRequestWords);
-    return new NaniteFeedback(manager, backing, initialRequestWords, minIntervalMs);
+    const ring: FeedbackRingSlot[] = [];
+    try {
+      for (let i = 0; i < FEEDBACK_RING_SLOTS; i++) {
+        ring.push({
+          backing: _createReadBacking(manager, initialRequestWords),
+          capacityReqWords: initialRequestWords,
+          copiedReqWords: 0,
+          busy: false,
+          deferredRelease: false,
+          mapping: undefined,
+        });
+      }
+      return new NaniteFeedback(manager, ring, minIntervalMs);
+    } catch (error) {
+      for (const slot of ring) {
+        manager.releaseBacking(slot.backing);
+      }
+      throw error;
+    }
   }
 
   markDirty(): void {
@@ -81,55 +111,63 @@ export class NaniteFeedback {
   }
 
   /**
-   * Copy state header + dense request words into the single readback buffer when dirty and
-   * throttle interval has elapsed and no previous mapAsync is still in flight.
+   * Copy state header + 4096-slot priority hash + dense request words into an idle ring readback slot
+   * when dirty and throttle interval has elapsed. Never blocks waiting on an earlier in-flight mapAsync.
    */
   encodeCopy(encoder: GPUCommandEncoder, scene: NaniteSceneTable, nowMs: number): boolean {
-    if (
-      this._destroyed ||
-      this._encoded ||
-      this._mapping !== undefined ||
-      !this._dirty ||
-      nowMs < this._nextAllowedMs
-    ) {
+    if (this._destroyed || this._encodedSlot !== undefined || !this._dirty || nowMs < this._nextAllowedMs) {
+      return false;
+    }
+
+    let slot: FeedbackRingSlot | undefined;
+    for (let i = 0; i < this._ring.length; i++) {
+      const idx = (this._ringCursor + i) % this._ring.length;
+      const candidate = this._ring[idx]!;
+      if (!candidate.busy && !candidate.deferredRelease) {
+        slot = candidate;
+        this._ringCursor = (idx + 1) % this._ring.length;
+        break;
+      }
+    }
+    if (slot === undefined) {
       return false;
     }
 
     const reqWords = scene.requestHighWaterWords;
-    if (reqWords > this._capacityReqWords) {
-      let nextCap = this._capacityReqWords;
+    if (reqWords > slot.capacityReqWords) {
+      let nextCap = slot.capacityReqWords;
       while (nextCap < reqWords) {
         nextCap *= 2;
       }
       const nextBacking = _createReadBacking(this._manager, nextCap);
-      this._manager.releaseBacking(this._readBacking);
-      this._readBacking = nextBacking;
-      this._capacityReqWords = nextCap;
+      this._manager.releaseBacking(slot.backing);
+      slot.backing = nextBacking;
+      slot.capacityReqWords = nextCap;
     }
 
-    const dst = this._readBacking.resource.resource!;
+    const dst = slot.backing.resource.resource!;
     const src = scene.selectionStateBuffer;
-    encoder.copyBufferToBuffer(src, 0, dst, 0, NANITE_STATE_HEADER_WORDS * 4);
+    encoder.copyBufferToBuffer(src, 0, dst, 0, FEEDBACK_PREFIX_WORDS * 4);
     if (reqWords > 0) {
       encoder.copyBufferToBuffer(
         src,
         scene.requestBaseWord * 4,
         dst,
-        NANITE_STATE_HEADER_WORDS * 4,
+        FEEDBACK_PREFIX_WORDS * 4,
         reqWords * 4
       );
     }
 
-    this._copiedReqWords = reqWords;
-    this._encoded = true;
+    slot.copiedReqWords = reqWords;
+    this._encodedSlot = slot;
     this._dirty = false;
     return true;
   }
 
   /** Roll back pending copy flag if the caller's command encoder submission failed or aborted. */
   cancelEncoded(): void {
-    if (this._encoded) {
-      this._encoded = false;
+    if (this._encodedSlot !== undefined) {
+      this._encodedSlot = undefined;
       this._dirty = true;
     }
   }
@@ -141,16 +179,18 @@ export class NaniteFeedback {
     nowMs: number,
     callbacks: NaniteFeedbackCallbacks
   ): void {
-    if (!this._encoded || this._destroyed) {
+    const slot = this._encodedSlot;
+    if (slot === undefined || this._destroyed) {
       return;
     }
-    this._encoded = false;
-    const copiedWords = this._copiedReqWords;
-    const backing = this._readBacking;
+    this._encodedSlot = undefined;
+    const copiedWords = slot.copiedReqWords;
+    const backing = slot.backing;
     const buffer = backing.resource.resource!;
+    slot.busy = true;
     this._nextAllowedMs = nowMs + this._minIntervalMs;
 
-    this._mapping = buffer
+    slot.mapping = buffer
       .mapAsync(1)
       .then(
         () => {
@@ -158,27 +198,49 @@ export class NaniteFeedback {
             return;
           }
           try {
-            const totalBytes = (NANITE_STATE_HEADER_WORDS + copiedWords) * 4;
+            const totalBytes = (FEEDBACK_PREFIX_WORDS + copiedWords) * 4;
             const mapped = new Uint32Array(buffer.getMappedRange(0, totalBytes));
             const visibleCount = mapped[0]!;
             const overflowCount = mapped[1]!;
-            callbacks.onSummary?.({ visibleCount, overflowCount, submissionSerial });
+            const priorityOverflow = mapped[2]!;
+            this.priorityOverflowCount = priorityOverflow;
+            callbacks.onSummary?.({
+              visibleCount,
+              overflowCount,
+              priorityOverflowCount: priorityOverflow,
+              submissionSerial,
+            });
+
+            this._priorityMap.clear();
+            for (let i = 0; i < NANITE_PRIORITY_HASH_SLOTS; i++) {
+              const key = mapped[NANITE_STATE_HEADER_WORDS + i * 2]!;
+              if (key !== 0) {
+                this._priorityMap.set(key >>> 0, mapped[NANITE_STATE_HEADER_WORDS + i * 2 + 1]!);
+              }
+            }
 
             scene.forEachLiveInstanceRequest((instance, reqRelWord, pageCount) => {
               const reqWords = Math.ceil((pageCount * 2) / 32);
               if (reqRelWord + reqWords > copiedWords) {
                 return;
               }
-              const base = NANITE_STATE_HEADER_WORDS + reqRelWord;
+              const base = FEEDBACK_PREFIX_WORDS + reqRelWord;
+              const instKeyPrefix = (0x80000000 | ((instance.instanceId & 0x1ffff) << 14)) >>> 0;
+              const canHashLookup = instance.instanceId <= 0x1ffff;
               for (let page = 0; page < pageCount; page++) {
                 const w = mapped[base + (page >>> 4)]!;
                 const code = (w >>> ((page & 15) * 2)) & 0x3;
                 if (code !== 0) {
+                  const priority =
+                    canHashLookup && page <= 0x3fff
+                      ? (this._priorityMap.get((instKeyPrefix | page) >>> 0) ?? 0)
+                      : 0;
                   callbacks.onPageDemand(
                     instance,
                     page,
                     (code & NANITE_REQUEST_WANTED_BIT) !== 0,
-                    (code & NANITE_REQUEST_USED_BIT) !== 0
+                    (code & NANITE_REQUEST_USED_BIT) !== 0,
+                    priority
                   );
                 }
               }
@@ -187,6 +249,7 @@ export class NaniteFeedback {
             this.snapshots++;
             callbacks.onComplete?.(submissionSerial);
           } finally {
+            this._priorityMap.clear();
             buffer.unmap();
           }
         },
@@ -195,18 +258,17 @@ export class NaniteFeedback {
         }
       )
       .finally(() => {
-        this._mapping = undefined;
-        if (this._deferredRelease) {
-          this._deferredRelease = false;
+        slot.busy = false;
+        slot.mapping = undefined;
+        if (slot.deferredRelease) {
+          slot.deferredRelease = false;
           this._manager.releaseBacking(backing);
         }
       });
   }
 
   async whenIdle(): Promise<void> {
-    if (this._mapping !== undefined) {
-      await this._mapping;
-    }
+    await Promise.all(this._ring.map((s) => s.mapping));
   }
 
   destroy(): void {
@@ -215,11 +277,13 @@ export class NaniteFeedback {
     }
     this._destroyed = true;
     this._dirty = false;
-    this._encoded = false;
-    if (this._mapping === undefined) {
-      this._manager.releaseBacking(this._readBacking);
-    } else {
-      this._deferredRelease = true;
+    this._encodedSlot = undefined;
+    for (const slot of this._ring) {
+      if (!slot.busy) {
+        this._manager.releaseBacking(slot.backing);
+      } else {
+        slot.deferredRelease = true;
+      }
     }
   }
 }
@@ -227,7 +291,7 @@ export class NaniteFeedback {
 function _createReadBacking(manager: GpuBufferManager, requestWords: number): ManagedBufferBacking {
   const res = manager.tryCreateBacking({
     label: 'nanite scene feedback readback',
-    size: (NANITE_STATE_HEADER_WORDS + requestWords) * 4,
+    size: (FEEDBACK_PREFIX_WORDS + requestWords) * 4,
     usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
   });
   if ('reason' in res) {

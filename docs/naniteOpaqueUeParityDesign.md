@@ -3,8 +3,8 @@
 > 状态记录（2026-12-11）：
 > - **`Opaque-1`（已完成，tag `v0.6.0-nanite-opaque1`）**：UE 5.9 自适应 1–3 层 `NodeCull` + Two-Pass Reverse-Z HZB + 无条件步进水位线，全景 `orbit_raf` 不透明耗时 `0.5221 ms`。
 > - **`Opaque-2`（已完成，tag `v0.6.0-nanite-opaque2`）**：经实测调整为硬件 `RenderBundle` 直写 `r32uint` Visibility Buffer + `O(1)` 位移 `8×8` tile 分类 + 3-bank 延迟解析与 `1px` Pick（`orbit_raf` `0.5897 ms`、`near_raf` `0.8885 ms`、`GPU 61%`、峰值缓冲记账 `297.67 MB`）。
-> - **当前阶段（`Opaque-3`）**：`4 MiB` 合并 staging、每帧上传字节硬预算、4096-slot GPU 优先级反馈哈希表与池水位 `< 85%` `15,000 ms` 滞回 / 页级 LRU。
-> - **后续规划**：半透明 `NativeGlassOit` 专题优化，及 `M4` 默认切换（`naniteUnified = true`）与旧管线清理。
+> - **当前阶段（已完成 `Opaque-3`，tag `v0.6.0-nanite-opaque3`）**：`4 MiB` 合并 staging、每帧上传字节硬预算、4096-slot GPU 优先级反馈哈希表与池水位 `< 85%` `15,000 ms` 滞回 / 页级 LRU。
+> - **下一步 / 现阶段进行中（`Glass-1`）**：半透明 `NativeGlassOit` 专题优化（Early-Z 硬件剔除、`16×16` 稀疏 Tile 驱动、自清理零全屏清空、`144 B` 紧致排序与 Fast-path），及随后的 `M4` 默认切换（`naniteUnified = true`）与旧管线清理。
 > - **隔离约定**：在 `Opaque-1 → Opaque-3` 全部完成真机验收前，[ModelCollection.ts](../src/render/features/model/ModelCollection.ts) 中 `naniteUnified` 保持默认 `false`；不修改 MZTT/MZFT 资产格式、Resource Worker、缓存及跨 Worker `MessagePort` 协议；Scene Worker 独占渲染。
 
 ---
@@ -56,10 +56,13 @@
 - `naniteVisClassify.wgsl`（`@workgroup_size(8, 8)`）通过 `O(1)` 右移 `(visId >> 28u) & 7u` 统计非空瓦片；`naniteVisResolve.wgsl` 按每批 `3` bank 分批（片段阶段严格 `3 + 4 = 7` storage buffer），嵌入 `Forward opaque surface and motion` 首部做解析重心坐标着色与 TAA motion/surface 输出（并预留双阶段扩展接入法线/PBR）；`naniteVisPick.wgsl` 实现 1 像素直读 `visBuffer + binnedRefs + clusterDirectory` 解码 `tri.x`。
 - **实测结果（RTX 4080，`2561×1440`）**：`0` 报错/`0` 泄漏；关 TAA Pick `18/18`；TAA 3 次重访 `0` 差异；`orbit_raf` 不透明 **`0.5897 ms`**（`240.01 FPS`、`GPU 61%`）；`near_raf` 不透明 **`0.8885 ms`**（其中光栅+分类+解析 `0.3962 ms`，快于 Stage 1 前向光栅 `0.4548 ms`），峰值缓冲记账 `297.67 MB`。
 
-### 3.3 `Opaque-3` · 流式合并上传节流与优先级页级 LRU（规划）
+### 3.3 `Opaque-3` · 流式合并上传节流与优先级页级 LRU（已完成）
 
-- `NanitePagePool` 增加持久化 3-slot 复用 staging（每 slot 起步 `1 MiB`、上限 `4 MiB`），单帧多页按目标 bank 合并为 `1` 次 `pageTranscode` + `1` 次 `pageResolveRefs`；跨簇引用查询由 `O(C)` 线性改为 `O(log C)` 二分查找。
-- `NaniteUnifiedRuntime` 增加每帧安装字节硬预算（稳态 `768 KiB/帧`，首秒恢复窗口 `2 MiB/帧`，`≤ 8 页/帧`，`≤ 3 ms`）。
-- 反馈端由全表线性扫描升级为 `4,096`-slot GPU 开放寻址误差优先级哈希表 + `3-slot` 环形 `MAP_READ` + Hi-Z warmup 门控 + `Float64Array` 52-bit 键排序。
-- 池水位 `< 85%` 时将离屏 tile 退休滞回放宽至 **`15,000 ms`**，高水位由池内页级 LRU 精准替换非 pin 叶子页。
-- **验收门槛**：`near_*` `pageTranscode` dispatch 收敛至每安装帧 `~1×/bank`、`≥ 50 ms` 尖峰归 `0`、`retires = 0`（池未满 `< 85%`）、`destroy()` 全归零。
+- `NanitePagePool` 增加持久化 3-slot 复用 staging（每 slot 起步 `1 MiB`、上限 `4 MiB`），单帧多页按 `(sourceBuffer, bank)` 合并为 `1` 次 `nanite.pageTranscode` + `1` 次 `nanite.pageResolveRefs`；页内依赖引用查表升级为单调 `O(log C)` 二分查找。
+- `NaniteUnifiedRuntime` 增加每帧安装字节硬预算（稳态 `768 KiB/帧`，挂载/相机跃迁恢复窗口 `1000 ms` 内 `2 MiB/帧`，`≤ 8 页/帧`，`≤ 3 ms`，单页超限保底放行），以及 Hi-Z 预热反馈门控与 `3-slot` 持久化源字节 `writeBuffer` 环。
+- 反馈端由全表线性扫描升级为 `4,096`-slot GPU 开放寻址误差优先级哈希表 + `3-slot` 环形 `MAP_READ` + `Float64Array` 52-bit 键排序。
+- 池水位 `< 85%` 时将离屏 tile 与外围 entry 滞回放宽至 **`15,000 ms`**，高水位由池内页级 LRU 精准替换非 pin 叶子页。
+- **实测结果（RTX 4080，`2561×1440`）**：`0` 报错 / `0` 泄漏；`ge50ms = 0`；关 TAA Pick `18/18`；TAA 3 次重访 `0` 差异；`postDestroyBuffers` 全归 `0`。
+  - `near_20hz`：`pageTranscode` dispatch `1154 → 177`（`-84.7%`），`maxMs` `42.1 → 21.9 ms`，`tileRetires` `2 → 0`，`writeBuffer` `1276.1 → 347.17 KB/帧`，`238.32 FPS`。
+  - `near_raf`：`pageTranscode` dispatch `927 → 15`（`-98.4%`，严格 `1×/帧`），`maxMs` `21.3 → 6.7 ms`，`tileRetires` `2 → 0`，`writeBuffer` `848.1 → 69.93 KB/帧`，`239.97 FPS`。
+  - `rotate_raf`：HTTP 206 重拉 `39 → 2`（`-94.9%`），`239.41 FPS`。

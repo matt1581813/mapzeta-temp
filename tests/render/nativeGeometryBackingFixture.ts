@@ -247,6 +247,29 @@ export async function createNativeGeometryBackingFixture(
         }
         state.submits++;
       },
+      writeBuffer(
+        buffer: GPUBuffer,
+        bufferOffset: number,
+        data: ArrayBufferView | ArrayBuffer,
+        dataOffset = 0,
+        size?: number
+      ) {
+        const dst = (buffer as unknown as NativeBuffer).bytes;
+        if (!(dst instanceof ArrayBuffer)) {
+          return;
+        }
+        let src: Uint8Array;
+        if (ArrayBuffer.isView(data)) {
+          const elemBytes = (data as ArrayBufferView & { BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT ?? 1;
+          const byteOffset = data.byteOffset + dataOffset * elemBytes;
+          const byteLength = size !== undefined ? size * elemBytes : data.byteLength - dataOffset * elemBytes;
+          src = new Uint8Array(data.buffer, byteOffset, byteLength);
+        } else {
+          const byteLength = size !== undefined ? size : data.byteLength - dataOffset;
+          src = new Uint8Array(data, dataOffset, byteLength);
+        }
+        new Uint8Array(dst, bufferOffset, src.byteLength).set(src);
+      },
     },
     /**
      * @returns No value;observe actual Backend device disposal.

@@ -41,6 +41,8 @@ export const NANITE_DEFAULT_CANDIDATE_CLUSTER_CAPACITY = 131_072;
 export const NANITE_DEFAULT_OCCLUDED_INSTANCE_CAPACITY = 16_384;
 export const NANITE_CHILD_FLAG_STOP_DESCENT = 1 << 16;
 export const NANITE_STATE_HEADER_WORDS = 4;
+export const NANITE_PRIORITY_HASH_SLOTS = 4096;
+export const NANITE_PRIORITY_HASH_WORDS = NANITE_PRIORITY_HASH_SLOTS * 2;
 export const NANITE_REQUEST_WANTED_BIT = 1;
 export const NANITE_REQUEST_USED_BIT = 2;
 export const NANITE_DEFAULT_VISIBLE_CLUSTER_CAPACITY = 65_536;
@@ -53,6 +55,8 @@ export const NANITE_HZB_MAX_DISPATCHES = 4;
 // 5: postScatter, 6..9: hzbRefresh[0..3], 10: glassScatter, 11: occNodeSeed, 12..15: reserved.
 export const NANITE_DISPATCH_RECORD_COUNT = 16;
 export const NANITE_DEFAULT_TILE_RETIRE_DELAY_MS = 3_000;
+export const NANITE_RELAXED_TILE_RETIRE_DELAY_MS = 15_000;
+export const NANITE_POOL_HIGH_WATERMARK = 0.85;
 
 export interface NaniteNodeCullSplit {
   readonly baseDepth: 1 | 2;

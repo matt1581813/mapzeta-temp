@@ -14,6 +14,7 @@ import {
   NANITE_INSTANCE_CULL_WORDS,
   NANITE_INSTANCE_RECORD_WORDS,
   NANITE_NODE_CHILD_WORDS,
+  NANITE_PRIORITY_HASH_WORDS,
   NANITE_RESOURCE_RECORD_WORDS,
   NANITE_STATE_HEADER_WORDS,
 } from './NaniteLimits.js';
@@ -496,7 +497,7 @@ export class NaniteSceneTable {
     maxBanks: number
   ) {
     this.maxBins = maxBanks * NANITE_BINS_PER_BANK;
-    this.requestBaseWord = NANITE_STATE_HEADER_WORDS;
+    this.requestBaseWord = NANITE_STATE_HEADER_WORDS + NANITE_PRIORITY_HASH_WORDS;
     this.historyBank0BaseWord = this.requestBaseWord + this._requestAlloc.capacity;
     this.historyBank1BaseWord = this.historyBank0BaseWord + this._historyAlloc.capacity;
 
@@ -1867,7 +1868,7 @@ export class NaniteSceneTable {
       nextCap *= 2;
     }
     alloc.grow(nextCap);
-    this.requestBaseWord = NANITE_STATE_HEADER_WORDS;
+    this.requestBaseWord = NANITE_STATE_HEADER_WORDS + NANITE_PRIORITY_HASH_WORDS;
     this.historyBank0BaseWord = this.requestBaseWord + this._requestAlloc.capacity;
     this.historyBank1BaseWord = this.historyBank0BaseWord + this._historyAlloc.capacity;
 

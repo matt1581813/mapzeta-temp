@@ -681,3 +681,52 @@ test('NaniteVisibilityPass tracks depth resizes, RenderBundles, 3-bank batching,
   assert.equal(destroyedTextures, createdTextures);
   assert.equal(n.stats().backingCount, 0);
 });
+
+test('TileGpuResidency honors dynamic retireDelayMs callback across pool watermark transitions', async () => {
+  const camera = new Camera(800, 600);
+  const makeView = (x: number) => ({
+    destination: new Cartesian3(x, -100, 0),
+    orientation: { direction: Cartesian3.UNIT_Y, up: Cartesian3.UNIT_Z },
+  });
+  let clockMs = 1000;
+  let highWatermark = false;
+  let destroyed = 0;
+  const tile: ResidentTile = {
+    unified: true,
+    placements: [[]],
+    setVisible() {},
+    destroy() {
+      destroyed++;
+    },
+  };
+  const residency = new TileGpuResidency(
+    [new BoundingSphere(Cartesian3.ZERO, 10)],
+    async () => tile,
+    (err) => {
+      throw err;
+    },
+    () => (highWatermark ? 3000 : 15000),
+    () => clockMs
+  );
+
+  camera.setView(makeView(0));
+  residency.prepareFrame(camera, camera.frameView);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(residency.resident, tile);
+
+  // Move off-screen under <85% occupancy: 3.5s elapsed must NOT retire (waits 15s).
+  camera.setView(makeView(10000));
+  clockMs = 1000;
+  residency.prepareFrame(camera, camera.frameView);
+  clockMs = 4500;
+  residency.prepareFrame(camera, camera.frameView);
+  assert.equal(destroyed, 0);
+  assert.equal(residency.resident, tile);
+
+  // Cross >=85% watermark -> retire delay tightens to 3000ms and retires immediately at 4500ms.
+  highWatermark = true;
+  residency.prepareFrame(camera, camera.frameView);
+  assert.equal(destroyed, 1);
+  assert.equal(residency.resident, undefined);
+  await residency.destroy();
+});

@@ -25,6 +25,9 @@ import resolveSameCode from './shaders/naniteResolveRefsSame.wgsl';
 import resolveCrossCode from './shaders/naniteResolveRefsCross.wgsl';
 
 const BANK_GUARD_TAIL_BYTES = 16;
+const STAGING_RING_SLOTS = 3;
+const INITIAL_STAGING_SLOT_BYTES = 1024 * 1024;
+const MAX_STAGING_SLOT_BYTES = 4 * 1024 * 1024;
 
 export interface NanitePoolPageOwner {
   onPageEvicted(pageKey: number): void;
@@ -90,6 +93,23 @@ export interface NaniteInstallTransaction {
   settle(submitted: boolean): ResidentPageHandle | undefined;
 }
 
+export interface NaniteBatchInstallItem {
+  readonly reserved: ReservedPage;
+  readonly sourceBinding: GPUBufferBinding;
+  readonly rawParameters: Uint32Array;
+  readonly resolveExternalRef?: ((logicalVertex: number) => ResolvedVertexTarget | undefined) | undefined;
+}
+
+export interface NaniteBatchInstallTransaction {
+  settle(submitted: boolean): (ResidentPageHandle | undefined)[];
+}
+
+interface StagingRingSlot {
+  backing: ManagedBufferBacking | undefined;
+  size: number;
+  inUse: boolean;
+}
+
 export interface NanitePagePoolDiagnostics {
   readonly bankCount: number;
   readonly maxBanks: number;
@@ -145,6 +165,13 @@ export class NanitePagePool {
   private readonly _overflowBacking: ManagedBufferBacking;
   private readonly _overflowReadBacking: ManagedBufferBacking;
   private readonly _overflowBuffer: GPUBuffer;
+  private readonly _stagingRing: StagingRingSlot[] = Array.from({ length: STAGING_RING_SLOTS }, () => ({
+    backing: undefined,
+    size: 0,
+    inUse: false,
+  }));
+  private _stagingCursor = 0;
+  private _stagingScratch = new ArrayBuffer(256 * 1024);
 
   private readonly _transcodeLayout: BindGroupLayoutRecord;
   private readonly _sameLayout: BindGroupLayoutRecord;
@@ -331,6 +358,18 @@ export class NanitePagePool {
 
   get clusterCapacity(): number {
     return this._clusterFreelist.capacity;
+  }
+
+  get occupancyRatio(): number {
+    const totalChunks = this.geometry.maxBanks * this.geometry.chunksPerBank;
+    if (totalChunks <= 0) {
+      return 0;
+    }
+    let usedChunks = 0;
+    for (let i = 0; i < this._banks.length; i++) {
+      usedChunks += this._banks[i]!.chunks.usedCount;
+    }
+    return usedChunks / totalChunks;
   }
 
   get diagnostics(): NanitePagePoolDiagnostics {
@@ -539,8 +578,7 @@ export class NanitePagePool {
   }
 
   /**
-   * Encode GPU transcoding, intra/cross-bank reference resolution, and ClusterRecord directory upload
-   * into the caller's command encoder. Directory writes precede pass encoding on the queue.
+   * Encode single-page GPU transcoding, reference resolution, and ClusterRecord upload via encodeInstallBatch.
    */
   encodeInstall(
     encoder: GPUCommandEncoder,
@@ -549,15 +587,43 @@ export class NanitePagePool {
     rawParameters: Uint32Array,
     resolveExternalRef?: (logicalVertex: number) => ResolvedVertexTarget | undefined
   ): NaniteInstallTransaction {
+    const batchTx = this.encodeInstallBatch(encoder, [
+      { reserved, sourceBinding, rawParameters, resolveExternalRef },
+    ]);
+    return {
+      settle: (submitted: boolean): ResidentPageHandle | undefined => batchTx.settle(submitted)[0],
+    };
+  }
+
+  /**
+   * Coalesce multi-page GPU transcoding, intra/cross-bank reference resolution, and ClusterRecord writes
+   * into one unified persistent staging upload (<=4 MiB ring) and 1 pass per stage.
+   */
+  encodeInstallBatch(
+    encoder: GPUCommandEncoder,
+    items: readonly NaniteBatchInstallItem[]
+  ): NaniteBatchInstallTransaction {
     if (this._destroyed) {
       throw new Error('NanitePagePool is destroyed.');
     }
+    if (items.length === 0) {
+      let settled = false;
+      return {
+        settle: () => {
+          if (settled) {
+            throw new Error('NaniteBatchInstallTransaction already settled.');
+          }
+          settled = true;
+          return [];
+        },
+      };
+    }
+
     const temporaryBackings: ManagedBufferBacking[] = [];
     const manager = this.backend.buffers!;
     const oldPendingBackings = this._pendingOldDirectoryBackings;
     this._pendingOldDirectoryBackings = [];
 
-    // Flush any deferred directory copies before new cluster records are written.
     for (const old of oldPendingBackings) {
       const oldBuf = old.resource.resource;
       if (oldBuf !== undefined) {
@@ -565,120 +631,179 @@ export class NanitePagePool {
       }
     }
 
-    const clusterCount = reserved.clusters.length;
     const align = this.backend.device.limits.minStorageBufferOffsetAlignment;
     const alignBytes = (bytes: number) => Math.ceil(bytes / align) * align;
 
-    // Group transcode clusters by target bank so each bank uses one staging slice + dispatch.
-    const byBank = new Map<number, PlannedClusterPlacement[]>();
-    for (const c of reserved.clusters) {
-      let list = byBank.get(c.bank);
-      if (list === undefined) {
-        list = [];
-        byBank.set(c.bank, list);
-      }
-      list.push(c);
-    }
-
-    // Build reference tasks split into same-bank and cross-bank groups.
+    const dirChunks: {
+      readonly reserved: ReservedPage;
+      readonly offset: number;
+      readonly clusterCount: number;
+    }[] = [];
+    const transcodeGroups = new Map<
+      GPUBuffer,
+      Map<
+        number,
+        {
+          readonly sourceOffset: number;
+          readonly sourceBound: number;
+          readonly rawParameters: Uint32Array;
+          readonly placement: PlannedClusterPlacement;
+        }[]
+      >
+    >();
     const sameBankTasks = new Map<number, number[]>();
     const crossBankTasks = new Map<string, { srcBank: number; dstBank: number; words: number[] }>();
 
-    const table = rawParameters[37]!;
-    if (table !== clusterCount * 64) {
-      throw new RangeError('Unexpected parameter reference table offset.');
-    }
-    // Map each cluster's page-local vertex range [start, start + count) for intra-page reference lookup.
-    const clusterPageLocalStart = new Uint32Array(clusterCount);
-    for (let c = 0; c < clusterCount; c++) {
-      clusterPageLocalStart[c] = rawParameters[c * 64 + 23]! - reserved.pageVertexBase;
-    }
+    let stagingBytes = 0;
 
-    for (let c = 0; c < clusterCount; c++) {
-      const dst = reserved.clusters[c]!;
-      const refCount = rawParameters[c * 64 + 25]!;
-      if (refCount === 0) {
-        continue;
+    for (let itemIdx = 0; itemIdx < items.length; itemIdx++) {
+      const { reserved, sourceBinding, rawParameters, resolveExternalRef } = items[itemIdx]!;
+      const clusterCount = reserved.clusters.length;
+      const dirOffset = alignBytes(stagingBytes);
+      const dirSize = clusterCount * NANITE_CLUSTER_RECORD_WORDS * 4;
+      stagingBytes = dirOffset + dirSize;
+      dirChunks.push({ reserved, offset: dirOffset, clusterCount });
+
+      const sourceBuffer = sourceBinding.buffer;
+      const sourceOffset = sourceBinding.offset ?? 0;
+      const sourceSize = sourceBinding.size ?? Math.max(0, sourceBuffer.size - sourceOffset);
+      const sourceBound = (sourceOffset + sourceSize) >>> 0;
+
+      let bankMap = transcodeGroups.get(sourceBuffer);
+      if (bankMap === undefined) {
+        bankMap = new Map();
+        transcodeGroups.set(sourceBuffer, bankMap);
       }
-      const dstStart = clusterPageLocalStart[c]!;
-      for (let localV = 0; localV < dst.vertexCount; localV++) {
-        const pageLocalV = dstStart + localV;
-        const expectedLogical = reserved.pageVertexBase + pageLocalV;
-        const targetLogical = rawParameters[table + pageLocalV]!;
-        if (targetLogical === expectedLogical) {
+      for (let c = 0; c < clusterCount; c++) {
+        const placement = reserved.clusters[c]!;
+        let list = bankMap.get(placement.bank);
+        if (list === undefined) {
+          list = [];
+          bankMap.set(placement.bank, list);
+        }
+        list.push({ sourceOffset, sourceBound, rawParameters, placement });
+      }
+
+      const table = rawParameters[37]!;
+      if (table !== clusterCount * 64) {
+        throw new RangeError('Unexpected parameter reference table offset.');
+      }
+
+      const clusterPageLocalStart = new Uint32Array(clusterCount);
+      let monotonic = true;
+      for (let c = 0; c < clusterCount; c++) {
+        const start = rawParameters[c * 64 + 23]! - reserved.pageVertexBase;
+        clusterPageLocalStart[c] = start;
+        if (c > 0 && start < clusterPageLocalStart[c - 1]!) {
+          monotonic = false;
+        }
+      }
+
+      for (let c = 0; c < clusterCount; c++) {
+        const dst = reserved.clusters[c]!;
+        const refCount = rawParameters[c * 64 + 25]!;
+        if (refCount === 0) {
           continue;
         }
+        const dstStart = clusterPageLocalStart[c]!;
+        for (let localV = 0; localV < dst.vertexCount; localV++) {
+          const pageLocalV = dstStart + localV;
+          const expectedLogical = reserved.pageVertexBase + pageLocalV;
+          const targetLogical = rawParameters[table + pageLocalV]!;
+          if (targetLogical === expectedLogical) {
+            continue;
+          }
 
-        let srcBank: number;
-        let srcWordOffset: number;
-        let srcLocalV: number;
+          let srcBank: number;
+          let srcWordOffset: number;
+          let srcLocalV: number;
 
-        if (
-          targetLogical >= reserved.pageVertexBase &&
-          targetLogical < reserved.pageVertexBase + reserved.pageVertexCount
-        ) {
-          const targetInPage = targetLogical - reserved.pageVertexBase;
-          let found = -1;
-          for (let k = 0; k < clusterCount; k++) {
-            const s = clusterPageLocalStart[k]!;
-            if (targetInPage >= s && targetInPage < s + reserved.clusters[k]!.vertexCount) {
-              found = k;
-              break;
+          if (
+            targetLogical >= reserved.pageVertexBase &&
+            targetLogical < reserved.pageVertexBase + reserved.pageVertexCount
+          ) {
+            const targetInPage = targetLogical - reserved.pageVertexBase;
+            let found = -1;
+            if (monotonic && clusterCount > 0) {
+              let lo = 0;
+              let hi = clusterCount - 1;
+              while (lo <= hi) {
+                const mid = (lo + hi) >>> 1;
+                const s = clusterPageLocalStart[mid]!;
+                if (targetInPage < s) {
+                  hi = mid - 1;
+                } else if (targetInPage >= s + reserved.clusters[mid]!.vertexCount) {
+                  lo = mid + 1;
+                } else {
+                  found = mid;
+                  break;
+                }
+              }
+            } else {
+              for (let k = 0; k < clusterCount; k++) {
+                const s = clusterPageLocalStart[k]!;
+                if (targetInPage >= s && targetInPage < s + reserved.clusters[k]!.vertexCount) {
+                  found = k;
+                  break;
+                }
+              }
             }
+            if (found === -1) {
+              throw new Error('Intra-page reference target falls outside page clusters.');
+            }
+            const srcPlacement = reserved.clusters[found]!;
+            srcBank = srcPlacement.bank;
+            srcWordOffset = srcPlacement.chunkWordOffset;
+            srcLocalV = targetInPage - clusterPageLocalStart[found]!;
+          } else {
+            const resolved = resolveExternalRef?.(targetLogical);
+            if (resolved === undefined) {
+              throw new Error(`Missing cross-page reference target for logical vertex ${targetLogical}.`);
+            }
+            srcBank = resolved.bank;
+            srcWordOffset = resolved.clusterWordOffset;
+            srcLocalV = resolved.localVertex;
           }
-          if (found === -1) {
-            throw new Error('Intra-page reference target falls outside page clusters.');
-          }
-          const srcPlacement = reserved.clusters[found]!;
-          srcBank = srcPlacement.bank;
-          srcWordOffset = srcPlacement.chunkWordOffset;
-          srcLocalV = targetInPage - clusterPageLocalStart[found]!;
-        } else {
-          const resolved = resolveExternalRef?.(targetLogical);
-          if (resolved === undefined) {
-            throw new Error(`Missing cross-page reference target for logical vertex ${targetLogical}.`);
-          }
-          srcBank = resolved.bank;
-          srcWordOffset = resolved.clusterWordOffset;
-          srcLocalV = resolved.localVertex;
-        }
 
-        if (srcBank === dst.bank) {
-          let words = sameBankTasks.get(dst.bank);
-          if (words === undefined) {
-            words = [];
-            sameBankTasks.set(dst.bank, words);
+          if (srcBank === dst.bank) {
+            let words = sameBankTasks.get(dst.bank);
+            if (words === undefined) {
+              words = [];
+              sameBankTasks.set(dst.bank, words);
+            }
+            words.push(dst.chunkWordOffset, localV, srcWordOffset, srcLocalV);
+          } else {
+            const key = `${srcBank}:${dst.bank}`;
+            let entry = crossBankTasks.get(key);
+            if (entry === undefined) {
+              entry = { srcBank, dstBank: dst.bank, words: [] };
+              crossBankTasks.set(key, entry);
+            }
+            entry.words.push(dst.chunkWordOffset, localV, srcWordOffset, srcLocalV);
           }
-          words.push(dst.chunkWordOffset, localV, srcWordOffset, srcLocalV);
-        } else {
-          const key = `${srcBank}:${dst.bank}`;
-          let entry = crossBankTasks.get(key);
-          if (entry === undefined) {
-            entry = { srcBank, dstBank: dst.bank, words: [] };
-            crossBankTasks.set(key, entry);
-          }
-          entry.words.push(dst.chunkWordOffset, localV, srcWordOffset, srcLocalV);
         }
       }
     }
 
-    // Compute single staging buffer size for all parameter slices + reference task slices.
-    let stagingBytes = 0;
-    const directorySliceOffset = alignBytes(stagingBytes);
-    const directorySliceSize = clusterCount * NANITE_CLUSTER_RECORD_WORDS * 4;
-    stagingBytes = directorySliceOffset + directorySliceSize;
-
     const bankParamSlices: {
-      bank: number;
-      offset: number;
-      size: number;
-      clusters: PlannedClusterPlacement[];
+      readonly sourceBuffer: GPUBuffer;
+      readonly bank: number;
+      readonly offset: number;
+      readonly size: number;
+      readonly entries: {
+        readonly sourceOffset: number;
+        readonly sourceBound: number;
+        readonly rawParameters: Uint32Array;
+        readonly placement: PlannedClusterPlacement;
+      }[];
     }[] = [];
-    for (const [bank, clusters] of byBank) {
-      const offset = alignBytes(stagingBytes);
-      const size = clusters.length * 64 * 4;
-      bankParamSlices.push({ bank, offset, size, clusters });
-      stagingBytes = offset + size;
+    for (const [sourceBuffer, bankMap] of transcodeGroups) {
+      for (const [bank, entries] of bankMap) {
+        const offset = alignBytes(stagingBytes);
+        const size = entries.length * 64 * 4;
+        bankParamSlices.push({ sourceBuffer, bank, offset, size, entries });
+        stagingBytes = offset + size;
+      }
     }
 
     const sameSlices: { bank: number; offset: number; size: number; count: number; words: number[] }[] = [];
@@ -704,123 +829,127 @@ export class NanitePagePool {
       stagingBytes = offset + size;
     }
 
-    const stagingBackingResult = manager.tryCreateBacking({
-      label: 'nanite unified transcode staging',
-      size: Math.max(256, stagingBytes),
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-      mappedAtCreation: true,
-    });
-    if ('reason' in stagingBackingResult) {
-      throw new RangeError(`Staging backing rejected: ${stagingBackingResult.reason}`, {
-        cause: stagingBackingResult,
-      });
-    }
-    temporaryBackings.push(stagingBackingResult);
-    const stagingBuffer = stagingBackingResult.resource.resource!;
-    const mapped = stagingBuffer.getMappedRange();
-    try {
-      const dirFloats = new Float32Array(
-        mapped,
-        directorySliceOffset,
-        clusterCount * NANITE_CLUSTER_RECORD_WORDS
-      );
-      const dirWords = new Uint32Array(
-        mapped,
-        directorySliceOffset,
-        clusterCount * NANITE_CLUSTER_RECORD_WORDS
-      );
-      for (let c = 0; c < clusterCount; c++) {
-        const item = reserved.clusters[c]!;
-        const wBase = c * NANITE_CLUSTER_RECORD_WORDS;
-        if (reserved.clusterBounds !== undefined) {
-          const b = c * 8;
-          dirFloats[wBase] = reserved.clusterBounds[b]!;
-          dirFloats[wBase + 1] = reserved.clusterBounds[b + 1]!;
-          dirFloats[wBase + 2] = reserved.clusterBounds[b + 2]!;
-          dirFloats[wBase + 4] = reserved.clusterBounds[b + 4]!;
-          dirFloats[wBase + 5] = reserved.clusterBounds[b + 5]!;
-          dirFloats[wBase + 6] = reserved.clusterBounds[b + 6]!;
-        }
-        dirWords[wBase + 3] = item.chunkWordOffset;
-        const band = triangleBandIndex(item.triangleCount);
-        dirWords[wBase + 7] =
-          ((item.bank & 0xff) |
-            ((item.triangleCount & 0xff) << 8) |
-            ((reserved.cullMode & 0x3) << 16) |
-            ((reserved.blend ? 1 : 0) << 18) |
-            ((band & 0x3) << 19)) >>>
-          0;
-        dirWords[wBase + 8] = reserved.pageSlot;
-        dirWords[wBase + 9] = item.localCluster;
-      }
-      for (const slice of bankParamSlices) {
-        const view = new Uint32Array(mapped, slice.offset, slice.clusters.length * 64);
-        for (let i = 0; i < slice.clusters.length; i++) {
-          const item = slice.clusters[i]!;
-          const srcBase = item.localCluster * 64;
-          view.set(rawParameters.subarray(srcBase, srcBase + 64), i * 64);
-          const dstBase = i * 64;
-          view[dstBase + 32] = item.chunkWordOffset;
-          view[dstBase + 33] = item.forceF32 ? NANITE_CLUSTER_FLAG_F32_POS : 0;
-          view[dstBase + 34] = item.normalWordOffset;
-          view[dstBase + 35] = item.stripWordOffset;
-          view[dstBase + 36] = item.hasIndices ? item.indexDataWords : 0;
+    const alignedStagingBytes = Math.ceil(Math.max(256, stagingBytes) / 4) * 4;
+    let ringSlot: StagingRingSlot | undefined;
+    if (alignedStagingBytes <= MAX_STAGING_SLOT_BYTES) {
+      for (let i = 0; i < this._stagingRing.length; i++) {
+        const idx = (this._stagingCursor + i) % this._stagingRing.length;
+        const candidate = this._stagingRing[idx]!;
+        if (!candidate.inUse) {
+          ringSlot = candidate;
+          this._stagingCursor = (idx + 1) % this._stagingRing.length;
+          break;
         }
       }
-      for (const slice of sameSlices) {
-        new Uint32Array(mapped, slice.offset, slice.words.length).set(slice.words);
-      }
-      for (const slice of crossSlices) {
-        new Uint32Array(mapped, slice.offset, slice.words.length).set(slice.words);
-      }
-    } finally {
-      stagingBuffer.unmap();
     }
 
-    // Copy ClusterRecord runs on the encoder after any directory growth copy so older slots are never overwritten.
-    const rowBytes = NANITE_CLUSTER_RECORD_WORDS * 4;
-    let runStart = 0;
-    while (runStart < clusterCount) {
-      let runEnd = runStart + 1;
-      while (
-        runEnd < clusterCount &&
-        reserved.clusterSlots[runEnd]! === reserved.clusterSlots[runEnd - 1]! + 1
-      ) {
-        runEnd++;
-      }
-      encoder.copyBufferToBuffer(
-        stagingBuffer,
-        directorySliceOffset + runStart * rowBytes,
-        this._clusterDirectoryBuffer,
-        reserved.clusterSlots[runStart]! * rowBytes,
-        (runEnd - runStart) * rowBytes
+    let stagingBuffer: GPUBuffer;
+    if (ringSlot !== undefined) {
+      const neededSlotSize = _growPow2Clamped(
+        Math.max(INITIAL_STAGING_SLOT_BYTES, alignedStagingBytes),
+        MAX_STAGING_SLOT_BYTES
       );
-      runStart = runEnd;
+      if (ringSlot.backing === undefined || ringSlot.size < neededSlotSize) {
+        const nextBackingRes = manager.tryCreateBacking({
+          label: 'nanite unified persistent transcode staging',
+          size: neededSlotSize,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+        if ('reason' in nextBackingRes) {
+          ringSlot = undefined;
+        } else {
+          if (ringSlot.backing !== undefined) {
+            manager.releaseBacking(ringSlot.backing);
+          }
+          ringSlot.backing = nextBackingRes;
+          ringSlot.size = neededSlotSize;
+        }
+      }
+    }
+
+    if (ringSlot !== undefined && ringSlot.backing !== undefined) {
+      if (this._stagingScratch.byteLength < alignedStagingBytes) {
+        this._stagingScratch = new ArrayBuffer(alignedStagingBytes);
+      }
+      stagingBuffer = ringSlot.backing.resource.resource!;
+      this._populateStagingBytes(this._stagingScratch, dirChunks, bankParamSlices, sameSlices, crossSlices);
+      ringSlot.inUse = true;
+      this.backend.device.queue.writeBuffer(stagingBuffer, 0, this._stagingScratch, 0, alignedStagingBytes);
+    } else {
+      const stagingBackingResult = manager.tryCreateBacking({
+        label: 'nanite unified transcode staging',
+        size: alignedStagingBytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+        mappedAtCreation: true,
+      });
+      if ('reason' in stagingBackingResult) {
+        if (oldPendingBackings.length > 0) {
+          this._pendingOldDirectoryBackings.unshift(...oldPendingBackings);
+        }
+        for (const item of items) {
+          this._rollbackReservation(item.reserved);
+        }
+        throw new RangeError(`Staging backing rejected: ${stagingBackingResult.reason}`, {
+          cause: stagingBackingResult,
+        });
+      }
+      temporaryBackings.push(stagingBackingResult);
+      stagingBuffer = stagingBackingResult.resource.resource!;
+      const mapped = stagingBuffer.getMappedRange();
+      try {
+        this._populateStagingBytes(mapped, dirChunks, bankParamSlices, sameSlices, crossSlices);
+      } finally {
+        stagingBuffer.unmap();
+      }
+    }
+
+    const rowBytes = NANITE_CLUSTER_RECORD_WORDS * 4;
+    for (let d = 0; d < dirChunks.length; d++) {
+      const chunk = dirChunks[d]!;
+      let runStart = 0;
+      while (runStart < chunk.clusterCount) {
+        let runEnd = runStart + 1;
+        while (
+          runEnd < chunk.clusterCount &&
+          chunk.reserved.clusterSlots[runEnd]! === chunk.reserved.clusterSlots[runEnd - 1]! + 1
+        ) {
+          runEnd++;
+        }
+        encoder.copyBufferToBuffer(
+          stagingBuffer,
+          chunk.offset + runStart * rowBytes,
+          this._clusterDirectoryBuffer,
+          chunk.reserved.clusterSlots[runStart]! * rowBytes,
+          (runEnd - runStart) * rowBytes
+        );
+        runStart = runEnd;
+      }
     }
 
     const device = this.backend.device;
     const maxWg = device.limits.maxComputeWorkgroupsPerDimension;
-    const transcodePass = encoder.beginComputePass({ label: 'nanite.pageTranscode' });
-
-    transcodePass.setPipeline(this._transcodePipeline.pipeline!);
-    for (const slice of bankParamSlices) {
-      const bankRecord = this._banks[slice.bank]!;
-      const group = device.createBindGroup({
-        label: 'nanite transcode bank ' + slice.bank,
-        layout: this._transcodeLayout.layout,
-        entries: [
-          { binding: 0, resource: sourceBinding },
-          { binding: 1, resource: { buffer: stagingBuffer, offset: slice.offset, size: slice.size } },
-          { binding: 2, resource: { buffer: bankRecord.buffer } },
-        ],
-      });
-      transcodePass.setBindGroup(0, group);
-      const count = slice.clusters.length;
-      const wx = Math.min(count, maxWg);
-      const wy = Math.ceil(count / wx);
-      transcodePass.dispatchWorkgroups(wx, wy);
+    if (bankParamSlices.length > 0) {
+      const transcodePass = encoder.beginComputePass({ label: 'nanite.pageTranscode' });
+      transcodePass.setPipeline(this._transcodePipeline.pipeline!);
+      for (const slice of bankParamSlices) {
+        const bankRecord = this._banks[slice.bank]!;
+        const group = device.createBindGroup({
+          label: 'nanite transcode bank ' + slice.bank,
+          layout: this._transcodeLayout.layout,
+          entries: [
+            { binding: 0, resource: { buffer: slice.sourceBuffer } },
+            { binding: 1, resource: { buffer: stagingBuffer, offset: slice.offset, size: slice.size } },
+            { binding: 2, resource: { buffer: bankRecord.buffer } },
+          ],
+        });
+        transcodePass.setBindGroup(0, group);
+        const count = slice.entries.length;
+        const wx = Math.min(count, maxWg);
+        const wy = Math.ceil(count / wx);
+        transcodePass.dispatchWorkgroups(wx, wy);
+      }
+      transcodePass.end();
     }
-    transcodePass.end();
 
     if (sameSlices.length > 0 || crossSlices.length > 0) {
       const refPass = encoder.beginComputePass({ label: 'nanite.pageResolveRefs' });
@@ -872,11 +1001,14 @@ export class NanitePagePool {
 
     let settled = false;
     return {
-      settle: (submitted: boolean): ResidentPageHandle | undefined => {
+      settle: (submitted: boolean): (ResidentPageHandle | undefined)[] => {
         if (settled) {
-          throw new Error('NaniteInstallTransaction already settled.');
+          throw new Error('NaniteBatchInstallTransaction already settled.');
         }
         settled = true;
+        if (ringSlot !== undefined) {
+          ringSlot.inUse = false;
+        }
         for (const backing of temporaryBackings) {
           manager.releaseBacking(backing);
         }
@@ -884,34 +1016,136 @@ export class NanitePagePool {
           if (oldPendingBackings.length > 0) {
             this._pendingOldDirectoryBackings.unshift(...oldPendingBackings);
           }
-          this._rollbackReservation(reserved);
-          return undefined;
+          for (const item of items) {
+            this._rollbackReservation(item.reserved);
+          }
+          return items.map(() => undefined);
         }
         for (const old of oldPendingBackings) {
           manager.releaseBacking(old);
         }
-        const handle: ResidentPageHandle = {
-          owner: reserved.owner,
-          pageKey: reserved.pageKey,
-          pageSlot: reserved.pageSlot,
-          chunkIds: reserved.chunkIds,
-          clusterSlots: reserved.clusterSlots,
-          clusters: reserved.clusters,
-          byteLength: reserved.byteLength,
-          forceF32: reserved.forceF32,
-          pinCount: 1,
-        };
-        this._pages[reserved.pageSlot] = {
-          handle,
-          lruPrev: -1,
-          lruNext: -1,
-          inLru: false,
-        };
-        this._residentPageCount++;
+        const handles: ResidentPageHandle[] = new Array(items.length);
+        for (let i = 0; i < items.length; i++) {
+          const { reserved } = items[i]!;
+          const handle: ResidentPageHandle = {
+            owner: reserved.owner,
+            pageKey: reserved.pageKey,
+            pageSlot: reserved.pageSlot,
+            chunkIds: reserved.chunkIds,
+            clusterSlots: reserved.clusterSlots,
+            clusters: reserved.clusters,
+            byteLength: reserved.byteLength,
+            forceF32: reserved.forceF32,
+            pinCount: 1,
+          };
+          this._pages[reserved.pageSlot] = {
+            handle,
+            lruPrev: -1,
+            lruNext: -1,
+            inLru: false,
+          };
+          this._residentPageCount++;
+          handles[i] = handle;
+        }
         this.directoryRevision++;
-        return handle;
+        return handles;
       },
     };
+  }
+
+  private _populateStagingBytes(
+    target: ArrayBuffer,
+    dirChunks: readonly {
+      readonly reserved: ReservedPage;
+      readonly offset: number;
+      readonly clusterCount: number;
+    }[],
+    bankParamSlices: readonly {
+      readonly offset: number;
+      readonly entries: readonly {
+        readonly sourceOffset: number;
+        readonly sourceBound: number;
+        readonly rawParameters: Uint32Array;
+        readonly placement: PlannedClusterPlacement;
+      }[];
+    }[],
+    sameSlices: readonly { offset: number; words: number[] }[],
+    crossSlices: readonly { offset: number; words: number[] }[]
+  ): void {
+    for (let d = 0; d < dirChunks.length; d++) {
+      const { reserved, offset, clusterCount } = dirChunks[d]!;
+      const dirFloats = new Float32Array(target, offset, clusterCount * NANITE_CLUSTER_RECORD_WORDS);
+      const dirWords = new Uint32Array(target, offset, clusterCount * NANITE_CLUSTER_RECORD_WORDS);
+      for (let c = 0; c < clusterCount; c++) {
+        const item = reserved.clusters[c]!;
+        const wBase = c * NANITE_CLUSTER_RECORD_WORDS;
+        if (reserved.clusterBounds !== undefined) {
+          const b = c * 8;
+          dirFloats[wBase] = reserved.clusterBounds[b]!;
+          dirFloats[wBase + 1] = reserved.clusterBounds[b + 1]!;
+          dirFloats[wBase + 2] = reserved.clusterBounds[b + 2]!;
+          dirFloats[wBase + 4] = reserved.clusterBounds[b + 4]!;
+          dirFloats[wBase + 5] = reserved.clusterBounds[b + 5]!;
+          dirFloats[wBase + 6] = reserved.clusterBounds[b + 6]!;
+        }
+        dirWords[wBase + 3] = item.chunkWordOffset;
+        const band = triangleBandIndex(item.triangleCount);
+        dirWords[wBase + 7] =
+          ((item.bank & 0xff) |
+            ((item.triangleCount & 0xff) << 8) |
+            ((reserved.cullMode & 0x3) << 16) |
+            ((reserved.blend ? 1 : 0) << 18) |
+            ((band & 0x3) << 19)) >>>
+          0;
+        dirWords[wBase + 8] = reserved.pageSlot;
+        dirWords[wBase + 9] = item.localCluster;
+      }
+    }
+
+    for (let s = 0; s < bankParamSlices.length; s++) {
+      const slice = bankParamSlices[s]!;
+      const view = new Uint32Array(target, slice.offset, slice.entries.length * 64);
+      for (let i = 0; i < slice.entries.length; i++) {
+        const { sourceOffset, sourceBound, rawParameters, placement } = slice.entries[i]!;
+        const srcBase = placement.localCluster * 64;
+        const dstBase = i * 64;
+        view.set(rawParameters.subarray(srcBase, srcBase + 64), dstBase);
+        if (sourceOffset !== 0) {
+          if (placement.hasIndices) {
+            view[dstBase + 2] = (view[dstBase + 2]! + sourceOffset) >>> 0;
+            view[dstBase + 3] = (view[dstBase + 3]! + sourceOffset) >>> 0;
+          }
+          if (view[dstBase + 9]! > 0) {
+            view[dstBase + 6] = (view[dstBase + 6]! + sourceOffset) >>> 0;
+            view[dstBase + 7] = (view[dstBase + 7]! + sourceOffset) >>> 0;
+            view[dstBase + 8] = (view[dstBase + 8]! + sourceOffset) >>> 0;
+          }
+          if (view[dstBase + 13]! > 0) {
+            view[dstBase + 10] = (view[dstBase + 10]! + sourceOffset) >>> 0;
+            view[dstBase + 11] = (view[dstBase + 11]! + sourceOffset) >>> 0;
+            view[dstBase + 12] = (view[dstBase + 12]! + sourceOffset) >>> 0;
+          }
+          if (placement.vertexCount > 0) {
+            view[dstBase + 22] = (view[dstBase + 22]! + sourceOffset) >>> 0;
+          }
+        }
+        view[dstBase + 32] = placement.chunkWordOffset;
+        view[dstBase + 33] = placement.forceF32 ? NANITE_CLUSTER_FLAG_F32_POS : 0;
+        view[dstBase + 34] = placement.normalWordOffset;
+        view[dstBase + 35] = placement.stripWordOffset;
+        view[dstBase + 36] = placement.hasIndices ? placement.indexDataWords : 0;
+        view[dstBase + 37] = sourceBound;
+      }
+    }
+
+    for (let i = 0; i < sameSlices.length; i++) {
+      const slice = sameSlices[i]!;
+      new Uint32Array(target, slice.offset, slice.words.length).set(slice.words);
+    }
+    for (let i = 0; i < crossSlices.length; i++) {
+      const slice = crossSlices[i]!;
+      new Uint32Array(target, slice.offset, slice.words.length).set(slice.words);
+    }
   }
 
   pinPage(handle: ResidentPageHandle): void {
@@ -1032,6 +1266,14 @@ export class NanitePagePool {
     manager.releaseBacking(this._clusterDirectoryBacking);
     manager.releaseBacking(this._overflowBacking);
     manager.releaseBacking(this._overflowReadBacking);
+    for (const slot of this._stagingRing) {
+      if (slot.backing !== undefined) {
+        manager.releaseBacking(slot.backing);
+        slot.backing = undefined;
+        slot.size = 0;
+        slot.inUse = false;
+      }
+    }
     this.backend.pipelineCompiler.release(this._transcodePipeline);
     this.backend.pipelineCompiler.release(this._samePipeline);
     this.backend.pipelineCompiler.release(this._crossPipeline);
@@ -1188,4 +1430,12 @@ export class NanitePagePool {
     entry.lruNext = -1;
     entry.inLru = false;
   }
+}
+
+function _growPow2Clamped(needed: number, maxBytes: number): number {
+  let cap = 1;
+  while (cap < needed && cap < maxBytes) {
+    cap *= 2;
+  }
+  return Math.min(cap, maxBytes);
 }

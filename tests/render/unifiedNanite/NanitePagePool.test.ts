@@ -189,3 +189,121 @@ test('NanitePagePool spans multiple banks with zero external fragmentation, fall
   pool.destroy();
   assert.equal(n.stats().backingCount, 0);
 });
+
+test('NanitePagePool.encodeInstallBatch coalesces compute passes, reuses 1->4 MiB staging ring, resolves O(log C) refs, and exposes occupancyRatio', async (t) => {
+  const n = await createNativeGeometryBackingFixture({
+    managerOptions: {
+      budgetBytes: 64 * 1024 * 1024,
+      maximumBackings: 64,
+    },
+    maxBufferSize: 64 * 1024 * 1024,
+  });
+  t.after(n.close);
+
+  const pool = await NanitePagePool.create(n.backend, {
+    bankBytes: 8 * NANITE_CHUNK_BYTES,
+    maxBytes: 16 * NANITE_CHUNK_BYTES,
+    initialBanks: 1,
+  });
+  assert.equal(pool.occupancyRatio, 0);
+
+  const owner = { onPageEvicted() {} };
+  const sourceBuf = n.backend.createBufferResource({ size: 256, usage: GPUBufferUsage.STORAGE });
+
+  // Multi-cluster page with intra-page references resolved across clusters via O(log C) binary search.
+  const pageA = makeSyntheticGeometry(
+    [
+      { vertices: 8, triangles: 4, refCount: 0 },
+      { vertices: 8, triangles: 4, refCount: 0 },
+      { vertices: 8, triangles: 4, refCount: 2 },
+    ],
+    100,
+    [
+      { pageLocalV: 16, targetLogicalV: 103 }, // in cluster 0
+      { pageLocalV: 17, targetLogicalV: 111 }, // in cluster 1
+    ]
+  );
+  const pageB = makeSyntheticGeometry([{ vertices: 6, triangles: 3, refCount: 1 }], 200, [
+    { pageLocalV: 4, targetLogicalV: 201 }, // intra-page cluster 0
+  ]);
+
+  const resA = pool.planAndReservePage(owner, 1, pageA, 100);
+  const resB = pool.planAndReservePage(owner, 2, pageB, 200);
+  assert.ok(resA !== undefined && resB !== undefined);
+  assert.ok(pool.occupancyRatio > 0 && pool.occupancyRatio <= 1);
+
+  let computePasses = 0;
+  let totalDispatches = 0;
+  const origEnc = n.backend.device.createCommandEncoder.bind(n.backend.device);
+  const installBatchAndCount = (
+    items: readonly { reserved: NonNullable<typeof resA>; parameters: Uint32Array }[]
+  ) => {
+    computePasses = 0;
+    totalDispatches = 0;
+    const enc = origEnc();
+    const origCompute = enc.beginComputePass.bind(enc);
+    enc.beginComputePass = ((desc?: GPUComputePassDescriptor) => {
+      computePasses++;
+      const p = origCompute(desc);
+      const origDispatch = p.dispatchWorkgroups.bind(p);
+      p.dispatchWorkgroups = (x: number, y?: number, z?: number) => {
+        totalDispatches++;
+        origDispatch(x, y, z);
+      };
+      return p;
+    }) as GPUCommandEncoder['beginComputePass'];
+    const tx = pool.encodeInstallBatch(
+      enc,
+      items.map((it) => ({
+        reserved: it.reserved,
+        sourceBinding: { buffer: sourceBuf, offset: 0, size: 64 },
+        rawParameters: it.parameters,
+      }))
+    );
+    enc.finish();
+    return tx.settle(true);
+  };
+
+  const handles1 = installBatchAndCount([
+    { reserved: resA, parameters: pageA.parameters },
+    { reserved: resB, parameters: pageB.parameters },
+  ]);
+  assert.equal(handles1.length, 2);
+  assert.ok(handles1[0] !== undefined && handles1[1] !== undefined);
+  // 1 nanite.pageTranscode compute pass + 1 nanite.pageResolveRefs compute pass for the entire batch.
+  assert.equal(computePasses, 2);
+  assert.ok(totalDispatches >= 2);
+
+  // Fill remaining 2 slots of the 3-slot persistent 1->4 MiB staging ring, then verify the 4th batch reuses slot 0 with 0 allocations.
+  const pageC = makeSyntheticGeometry([{ vertices: 6, triangles: 3, refCount: 1 }], 300, [
+    { pageLocalV: 4, targetLogicalV: 301 },
+  ]);
+  const resC = pool.planAndReservePage(owner, 3, pageC, 300)!;
+  const handles2 = installBatchAndCount([{ reserved: resC, parameters: pageC.parameters }]);
+  assert.ok(handles2[0] !== undefined);
+
+  const pageD = makeSyntheticGeometry([{ vertices: 6, triangles: 3, refCount: 1 }], 400, [
+    { pageLocalV: 4, targetLogicalV: 401 },
+  ]);
+  const resD = pool.planAndReservePage(owner, 4, pageD, 400)!;
+  const handles3 = installBatchAndCount([{ reserved: resD, parameters: pageD.parameters }]);
+  assert.ok(handles3[0] !== undefined);
+  const backingsAfterRingWarmup = n.stats().backingCount;
+
+  const pageE = makeSyntheticGeometry([{ vertices: 6, triangles: 3, refCount: 1 }], 500, [
+    { pageLocalV: 4, targetLogicalV: 501 },
+  ]);
+  const resE = pool.planAndReservePage(owner, 5, pageE, 500)!;
+  const handles4 = installBatchAndCount([{ reserved: resE, parameters: pageE.parameters }]);
+  assert.ok(handles4[0] !== undefined);
+  assert.equal(n.stats().backingCount, backingsAfterRingWarmup);
+
+  pool.releasePage(handles1[0]!, true);
+  pool.releasePage(handles1[1]!, true);
+  pool.releasePage(handles2[0]!, true);
+  pool.releasePage(handles3[0]!, true);
+  pool.releasePage(handles4[0]!, true);
+  n.backend.releaseBufferResource(sourceBuf);
+  pool.destroy();
+  assert.equal(n.stats().backingCount, 0);
+});

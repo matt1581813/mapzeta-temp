@@ -48,7 +48,7 @@ export class TileGpuResidency {
     private readonly _bounds: readonly BoundingSphere[],
     private readonly _install: (signal: AbortSignal) => Promise<ResidentTile>,
     private readonly _onError: (error: unknown) => void,
-    private readonly _retireDelayMs = 0,
+    private readonly _retireDelayMs: number | (() => number) = 0,
     private readonly _now: () => number = () => performance.now()
   ) {}
 
@@ -94,7 +94,9 @@ export class TileGpuResidency {
   prepareFrame(camera: Camera, view: FrameView, glassCommands?: IndexedDraw[]): readonly IndexedDraw[] {
     const base = camera.frameView;
     const cameraChanged = base.viewRevision !== this._view || base.projectionRevision !== this._projection;
-    const now = this._retireDelayMs > 0 ? this._now() : 0;
+    const retireDelayMs =
+      typeof this._retireDelayMs === 'function' ? this._retireDelayMs() : this._retireDelayMs;
+    const now = retireDelayMs > 0 ? this._now() : 0;
     if (cameraChanged) {
       this._view = base.viewRevision;
       this._projection = base.projectionRevision;
@@ -108,7 +110,7 @@ export class TileGpuResidency {
       }
       if (this._visible.length === 0) {
         this._draws.length = 0;
-        if (this._retireDelayMs <= 0) {
+        if (retireDelayMs <= 0) {
           this._retire();
         } else {
           if (this._outsideSinceMs < 0) {
@@ -124,8 +126,8 @@ export class TileGpuResidency {
     if (
       this._visible.length === 0 &&
       this._outsideSinceMs >= 0 &&
-      this._retireDelayMs > 0 &&
-      now - this._outsideSinceMs >= this._retireDelayMs
+      retireDelayMs > 0 &&
+      now - this._outsideSinceMs >= retireDelayMs
     ) {
       this._outsideSinceMs = -1;
       this._retire();

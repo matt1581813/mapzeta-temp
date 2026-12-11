@@ -88,6 +88,31 @@ fn updateOutQueueDispatch(outHeader: u32, newEnd: u32) {
   atomicMax(&outNodeQueue.header[outHeader + 1u], wy);
 }
 
+fn recordPriorityDemand(instanceId: u32, pg: u32, prio: u32) {
+  if (instanceId > 0x1ffffu || pg > 0x3fffu) {
+    return;
+  }
+  let key = 0x80000000u | ((instanceId & 0x1ffffu) << 14u) | (pg & 0x3fffu);
+  var slot = ((key * 2654435761u) >> 20u) & 4095u;
+  for (var probe = 0u; probe < 16u; probe++) {
+    let base = 4u + slot * 2u;
+    let existing = atomicLoad(&selectionState[base]);
+    if (existing == key) {
+      atomicMax(&selectionState[base + 1u], prio);
+      return;
+    }
+    if (existing == 0u) {
+      let cas = atomicCompareExchangeWeak(&selectionState[base], 0u, key);
+      if (cas.exchanged || cas.old_value == key) {
+        atomicMax(&selectionState[base + 1u], prio);
+        return;
+      }
+    }
+    slot = (slot + 1u) & 4095u;
+  }
+  atomicAdd(&selectionState[2u], 1u);
+}
+
 fn ballotPrefix64(mask0: u32, mask1: u32, lane: u32) -> u32 {
   let c0 = countOneBits(mask0);
   let bit = lane & 31u;
@@ -188,6 +213,8 @@ fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
   var emitCandLen = 0u;
   var emitFirstCluster = 0u;
   var laneOccluded = false;
+  var leafPrio = 1u;
+  var instId = 0u;
 
   if (frontierValid) {
     let cOff = nodeBase + (parentRef * 4u + childIndex) * 16u;
@@ -198,6 +225,7 @@ fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
       let rotCol0 = vVec4(instBase + 36u);
       let rotCol1 = vVec4(instBase + 40u);
       let rotCol2 = vVec4(instBase + 44u);
+      instId = bitcast<u32>(rotCol1.w);
       let maxScale = relAnchor.w;
       let minScale = rotCol0.w;
       let ortho = (cf.sceneBases.w & 1u) != 0u;
@@ -217,13 +245,17 @@ fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
         let maxParentErr = sFloat(cOff + 11u);
         if (edge.x > effectiveScale * maxParentErr) {
           visible = false;
-        } else if (kind == 2u) {
-          let partCounterBase = staticScene[rBase + 12u];
-          let partIndex = staticScene[cOff + 15u];
-          let partCounter = bitcast<i32>(residencyData[partCounterBase + partIndex]);
-          let minimumErr = sFloat(cOff + 7u) * select(1.0, -1.0, partCounter > 0);
-          if (edge.y < effectiveScale * minimumErr) {
-            visible = false;
+        } else {
+          let projRatio = (effectiveScale * max(maxParentErr, 1e-4)) / max(edge.x, 1e-6);
+          leafPrio = clamp(u32(projRatio * 256.0), 1u, 0x00ffffffu);
+          if (kind == 2u) {
+            let partCounterBase = staticScene[rBase + 12u];
+            let partIndex = staticScene[cOff + 15u];
+            let partCounter = bitcast<i32>(residencyData[partCounterBase + partIndex]);
+            let minimumErr = sFloat(cOff + 7u) * select(1.0, -1.0, partCounter > 0);
+            if (edge.y < effectiveScale * minimumErr) {
+              visible = false;
+            }
           }
         }
       }
@@ -292,6 +324,9 @@ fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
               let pageReady = (residencyData[pageReadyWordBase + (pg >> 5u)] & (1u << (pg & 31u))) != 0u;
               if (includeResident || !pageReady) {
                 atomicOr(&selectionState[reqAbsBase + (pg >> 4u)], 1u << ((pg & 15u) * 2u));
+              }
+              if (!pageReady) {
+                recordPriorityDemand(instId, pg, leafPrio);
               }
             }
           }
