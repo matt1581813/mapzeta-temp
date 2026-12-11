@@ -642,8 +642,12 @@ fn ucEvaluateDensityCore(
   // Shared Worley noise (used by shallow procedural clouds AND close-up sub-voxel carving on hero VDB rims).
   var wn = vec4f(0.5);
   var warped = relPos;
+  let globalActive = uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01;
+  let camH = max(0.0, uc.cameraUp.w);
+  let orbHandoff = select(0.0, smoothstep(10000.0, 38000.0, camH), globalActive);
+  let orbDetailMask = select(1.0, 1.0 - smoothstep(8000.0, 22000.0, camH), globalActive);
   let wantFineDetail = detailMode > 0u && detailMode != 4u;
-  let detailFade = 1.0 - smoothstep(uc.marchB.w * 0.22, uc.marchB.w * 0.90, footprintM);
+  let detailFade = (1.0 - smoothstep(uc.marchB.w * 0.22, uc.marchB.w * 0.90, footprintM)) * orbDetailMask;
   let heroNeedsDetail = hasHero && wantFineDetail && footprintM < 38.0 && heroRes.density < 0.84;
   if (hasShallow || heroNeedsDetail) {
     let worleyCoord = uc.curlPhase.xyz + relPos * uc.curlPhase.w;
@@ -652,7 +656,7 @@ fn ucEvaluateDensityCore(
     // while letting small convective cumulus (deckPillowW ~ 0) retain crisp turbulent LCL edges close overhead.
     // Primary & shadow curl formulas stay identical to avoid backlit underside stipple.
     let baseCalm = mix(mix(0.60, 0.24, deckPillowW), 0.94, smoothstep(0.14, 0.74, hf));
-    let curlAmp = uc.cloudDetail.x * baseCalm * (1.0 - smoothstep(40.0, 170.0, footprintM));
+    let curlAmp = uc.cloudDetail.x * baseCalm * (1.0 - smoothstep(40.0, 170.0, footprintM)) * (1.0 - orbHandoff * 0.80);
     warped = relPos + ucLowWarpOffset(wn.rgb, curlAmp);
   }
 
@@ -692,7 +696,7 @@ fn ucEvaluateDensityCore(
         1.0 - smoothstep(44.0, 220.0, footprintM),
         0.0,
         detailMode == 4u || (detailMode == 0u && footprintM >= 26.0)
-      ) * mix(1.0, 0.34, underZone);
+      ) * mix(1.0, 0.34, underZone) * (1.0 - orbHandoff * 0.90);
       if (midWeight > 0.01) {
         let sPerm = vec3f(
           warped.x * 0.80 - warped.z * 0.60,
@@ -705,6 +709,9 @@ fn ucEvaluateDensityCore(
         let knuckleMix = mix(0.48, 0.38, deckPillowW);
         billowMacro = mix(billowMacro, billowMacro * (1.0 - knuckleMix) + knuckle * knuckleMix, midWeight);
       }
+      if (orbHandoff > 0.005) {
+        billowMacro = mix(billowMacro, macroLobe, orbHandoff * 0.85);
+      }
 
       // Keep ONLY the upper-mid spine (hf in [0.46, 0.68]) continuous on large decks so underside vaults
       // never punch Swiss-cheese holes while BOTH underside pillows and rolling cloud tops stay 100% 3D sculpted!
@@ -714,8 +721,9 @@ fn ucEvaluateDensityCore(
         (1.0 - smoothstep(0.60, 0.76, hf));
       let crownCarve = mix(1.0, 1.24, smoothstep(0.50, 0.92, effHf));
       let underSoftCarve = mix(1.0, 0.70, underZone);
+      let orbCarveSoft = select(0.0, smoothstep(14000.0, 42000.0, camH), globalActive);
       let shapeAmt = clamp(
-        uc.cloudShape.z * crownCarve * underSoftCarve * mix(1.0, 0.34, interiorCore),
+        uc.cloudShape.z * crownCarve * underSoftCarve * mix(1.0, 0.34, interiorCore) * mix(1.0, 0.28, orbCarveSoft),
         0.0,
         1.08
       );
@@ -759,12 +767,13 @@ fn ucEvaluateDensityCore(
         // Measure solidBody & vertical extinction ramp from `hfLocal` (above the curved hanging surface!)
         // so every vaulted canyon & protruding pillow ramps smoothly over 3-4 steps -> ZERO jitter stipple!
         let solidBody = smoothstep(0.18, 0.66, activeCov) * smoothstep(0.06, 0.36, hfLocal);
-        let rampHi = mix(mix(0.67, 0.74, deckPillowW), 0.44, solidBody * farSoft);
+        let baseRampHi = mix(mix(0.67, 0.74, deckPillowW), 0.44, solidBody * farSoft);
+        let rampHi = mix(baseRampHi, 0.96, orbHandoff * (1.0 - solidBody * 0.30));
         let crisp = mzRemap(pDen, 0.0, rampHi);
         // Peak remains strictly 1.22 so 1.22 * 1.24 = 1.5128 < 1.60 Teacher majorant stays exact.
         let heightDensity = mix(0.46, 1.22, smoothstep(0.0, 0.36, hfLocal)) * (1.0 - 0.12 * smoothstep(0.84, 1.0, hf));
         let suppSigmaScale = 1.0 - convSupp * 0.32;
-        procSigma = pow(crisp, 1.02) * heightDensity * weather.densityBias * farSoft * suppSigmaScale * peakBase;
+        procSigma = pow(crisp, mix(1.02, 1.34, orbHandoff)) * heightDensity * weather.densityBias * farSoft * suppSigmaScale * peakBase;
         let fineTerm = select(wn.g * 0.65 + wn.b * 0.35, detFbmCached, detFbmCached >= 0.0);
         let smoothRelief = mix(fineTerm, macroLobe, underZone * 0.75);
         procRelief = clamp(macroLobe * 0.56 + smoothRelief * 0.44, 0.0, 1.0);

@@ -682,12 +682,9 @@ export class UnifiedCloudRenderer {
     if (this._destroyed || pack.bitmap.width <= 1 || pack.bitmap.height <= 1) {
       return;
     }
-    const replaced = this._highPackTextures.has(id);
     const tex = this._setHighCloudPackTexture(id, pack);
     this._generateMipmaps([tex]);
-    if (replaced) {
-      this._clearMaterialPairGroups();
-    }
+    this._clearMaterialPairGroups();
   }
 
   /** Wait for any in-flight background pipeline variant required by `settings` and `cameraHeightMetres`. */
@@ -3100,8 +3097,22 @@ export class UnifiedCloudRenderer {
       this._lastRadScale < 0 ||
       Math.abs(radScale - this._lastRadScale) / Math.max(1e-4, this._lastRadScale) > 0.02;
 
+    const moveDist = this._hasPrevPose
+      ? Math.hypot(
+          camera.mappedPosition[0] - this._prevMappedPos[0],
+          camera.mappedPosition[1] - this._prevMappedPos[1],
+          camera.mappedPosition[2] - this._prevMappedPos[2]
+        )
+      : 0;
+    const jumpLimit = Math.max(15000, Math.abs(camera.heightMetres) * 0.55);
+    const forwardDot = this._hasPrevPose
+      ? camera.viewRotation[2]! * this._prevViewRot[2]! +
+        camera.viewRotation[6]! * this._prevViewRot[6]! +
+        camera.viewRotation[10]! * this._prevViewRot[10]!
+      : 1;
+    const poseTeleport = this._hasPrevPose && (moveDist > jumpLimit || forwardDot < 0.7);
     const hardReset =
-      camera.cameraCut || light.timeCut || hardResetKey !== this._prevHardResetKey || radScaleChanged;
+      camera.cameraCut || poseTeleport || light.timeCut || hardResetKey !== this._prevHardResetKey || radScaleChanged;
     const softParamChanged = this._prevSoftParamKey.length > 0 && softParamKey !== this._prevSoftParamKey;
     const lightChanged = this._prevLightSig.length > 0 && lightSig !== this._prevLightSig;
 

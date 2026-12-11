@@ -232,6 +232,11 @@ fn ucShellEvalMacroState(
   if (cov < 0.95) {
     let phi = ucHighIssrPatchField(mUv, shell.macroMerc.zw, shell.macroCtrl.x, 0.125);
     env = ucHighPatchCoverageMask(phi, cov);
+    // Avoid punching ~77 km synthetic clear holes through high-coverage NWP sheets already localized by the global map.
+    if (uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5) {
+      let driveFill = smoothstep(0.45, 0.88, cov) * mix(0.45, 0.84, smoothstep(8000.0, 28000.0, max(0.0, uc.cameraUp.w)));
+      env = mix(env, 1.0, driveFill);
+    }
   }
   return vec4f(env * orbScale, 0.0, 0.0, 0.0);
 }
@@ -242,6 +247,41 @@ fn ucShellEvalJet(shell: UcCloudShell, mUv: vec2f) -> vec4f {
     return ucHighJetStream(mUv, max(shell.morph.z, minCurl));
   }
   return vec4f(0.0, 0.0, 1.0, 0.0);
+}
+
+// Bridge sparse ground-tuned CM/CH atlas optical depth to orbital stratiform fronts (altostratus / cirrostratus)
+// strictly under globalClimateDrive while leaving low-coverage broken decks and standalone presets untouched.
+fn ucShellApplyGlobalOvercast(
+  tauIn: f32,
+  cov: f32,
+  macroEnv: f32,
+  texDeck: f32,
+  viewMu: f32,
+  globalHydroOpt: f32,
+  isIce: bool,
+  allowSheetBase: bool
+) -> f32 {
+  if (uc.globalCloud.x < 0.5 || uc.globalCloud.z < 0.5) {
+    return tauIn;
+  }
+  let optRef = select(1.48, 1.32, isIce);
+  let optFrac = clamp(globalHydroOpt / optRef, 0.0, 1.0);
+  var tau = tauIn * mix(select(0.68, 0.72, isIce), 1.28, optFrac);
+  if (!allowSheetBase || macroEnv <= 0.002) {
+    return tau;
+  }
+  let covLo = select(0.42, 0.48, isIce);
+  let covHi = select(0.94, 0.96, isIce);
+  let sheetCov = smoothstep(covLo, covHi, cov);
+  if (sheetCov <= 0.002) {
+    return tau;
+  }
+  let hydroScale = mix(select(0.28, 0.24, isIce), select(1.42, 1.32, isIce), optFrac);
+  let texMod = mix(select(0.58, 0.62, isIce), select(1.36, 1.24, isIce), smoothstep(0.24, 0.78, texDeck));
+  let angleLift = mix(select(0.28, 0.30, isIce), select(1.04, 0.96, isIce), smoothstep(0.25, 0.88, viewMu));
+  let basePeak = select(1.02, 0.58, isIce);
+  tau += pow(sheetCov, 1.30) * basePeak * hydroScale * texMod * angleLift * macroEnv;
+  return tau;
 }
 
 fn ucShellEvalDensity(
@@ -260,7 +300,8 @@ fn ucShellEvalDensity(
   hasCurl: bool,
   detIn: vec2f,
   hasDet: bool,
-  reliefOverride: f32
+  reliefOverride: f32,
+  hydroOptIn: f32
 ) -> UcShellSample {
   let kernel = i32(shell.geom.w + 0.5);
   let denScale = shell.geom.z;
@@ -293,6 +334,7 @@ fn ucShellEvalDensity(
   let foot = (dist * uc.mapScale.w) / max(0.22, viewMu);
   let detVal = clamp(shell.morph.y, 0.0, 1.0);
   let isIce = ucShellHasFlag(shell, UC_SHELL_FLAG_ICE_PHASE);
+  let globalHydroOpt = select(ucShellGlobalHydroOpt(up, isIce), hydroOptIn, hasHoisted);
 
   var curlLoc = curlIn;
   if (includeMicro && !isLowTier && !hasCurl && (detVal > 0.01 || macroEnv < 0.995) && foot < 195.0) {
@@ -354,7 +396,9 @@ fn ucShellEvalDensity(
       localRel = clamp(loMix * 1.60 - 0.44, -1.0, 1.0);
     }
     let rel = clamp(localRel + (detFbm - 0.50) * 0.36 * detStr * detVal, -1.0, 1.0);
-    return UcShellSample(max(0.0, tauOut * denScale), rel, macroEnv, detFbm);
+    let texDeck = clamp(tex.g * 0.50 + tex.b * 0.30 + tex.r * 0.20 + (detFbm - 0.50) * 0.26 * detStr, 0.0, 1.0);
+    let tauFinal = ucShellApplyGlobalOvercast(tauOut, cov, macroEnv, texDeck, viewMu, globalHydroOpt, false, true);
+    return UcShellSample(max(0.0, tauFinal * denScale), rel, macroEnv, detFbm);
   }
 
   if (kernel == UC_SHELL_KERNEL_FEATHERED_PLUMES) {
@@ -399,9 +443,10 @@ fn ucShellEvalDensity(
       veilTau *= mix(1.0, mix(0.92, 1.08, detFbm), detStr * detVal * 0.24);
     }
     let tauCirrus = (spineTau + veilTau) * macroEnv;
+    let tauFinal = ucShellApplyGlobalOvercast(tauCirrus, cov, macroEnv, tex.b, viewMu, globalHydroOpt, true, true);
     let reliefCir = (clamp((tex.a - 0.20) * 1.25, 0.0, 1.0) - 0.5) * 2.0;
     let rel = clamp(reliefCir + (detFbm - 0.50) * 0.28 * detStr * detVal, -1.0, 1.0);
-    return UcShellSample(max(0.0, tauCirrus * denScale), rel, macroEnv, detFbm);
+    return UcShellSample(max(0.0, tauFinal * denScale), rel, macroEnv, detFbm);
   }
 
   // Single-channel kernels: `volumeBank`, `backlitWave`, and `iceVeil`.
@@ -453,7 +498,8 @@ fn ucShellEvalDensity(
     }
   }
   let rel = clamp(baseRel + (detFbm - 0.50) * 0.40 * detStr * detVal, -1.0, 1.0);
-  return UcShellSample(max(0.0, tauBase * denScale), rel, macroEnv, detFbm);
+  let tauFinal = ucShellApplyGlobalOvercast(tauBase, cov, macroEnv, rawCh, viewMu, globalHydroOpt, isIce, !isWave);
+  return UcShellSample(max(0.0, tauFinal * denScale), rel, macroEnv, detFbm);
 }
 
 // Altitude-dependent geometric Earth-horizon twilight envelope producing natural vertical afterglow lag
@@ -553,7 +599,7 @@ fn ucShellShade(
             let dTap = stepH * select(5.2, 1.8, isFirst);
             let sTap = ucShellEvalDensity(
               shell, req.surfD + lHDir * dTap, req.up, req.hAltM, req.hitDist, req.viewMu,
-              true, false, false, vec4f(0.0), vec4f(0.0), req.curlMid, false, vec2f(0.5, 0.0), false, -99.0
+              true, false, false, vec4f(0.0), vec4f(0.0), req.curlMid, false, vec2f(0.5, 0.0), false, -99.0, 1.0
             );
             let slopeK = select(0.30, 0.25, isFirst);
             let loK = select(-2.3, -2.1, isFirst);
@@ -625,6 +671,12 @@ fn ucShellShade(
       var baseGain = mix(shell.sunGain.x, shell.sunGain.y, dayMix) * select(veilGrazingDamp, 1.0, camAbove);
       if (camAbove) {
         baseGain *= select(mix(0.42, 0.58, dayMix), mix(0.38, 0.48, dayMix), isIce);
+        if (uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5) {
+          let nadirAlign = smoothstep(0.28, 0.82, req.viewMu) * smoothstep(9000.0, 22000.0, uc.cameraUp.w);
+          baseGain *= mix(1.0, select(1.32, 1.18, isIce), nadirAlign);
+        }
+      } else if (uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5) {
+        baseGain *= mix(1.0, select(0.68, 0.70, isIce), smoothstep(0.38, 1.35, req.tau));
       }
       let styleSunTint = mix(shell.sunDusk.xyz, shell.sunDay.xyz, dayMix);
       let directScatter = albedo * (o0 * sideLift + o1 * mix(0.85, 1.08, sideLift) + o2) * toneFactor;
@@ -828,6 +880,7 @@ fn ucShellMarchVolume(
   if (macroMid.x <= 0.002) {
     return emptyReq;
   }
+  let hydroOptMid = ucShellGlobalHydroOpt(midUp, isIce);
   let jetMid = ucShellEvalJet(shell, mUvMid);
   let shearAxis = (uc.localEast.xyz * jetMid.z - uc.localNorth.xyz * jetMid.w) * shell.vertical.y;
   let phaseVecMid = ucShellMercPhase(shell);
@@ -887,7 +940,7 @@ fn ucShellMarchVolume(
     let fallNorm = max(0.0, (shellH - h) / max(sigmaBase, 12.0));
     let surfD = ucSurfaceDelta(p, dh) + shearAxis * fallNorm;
     let samp = ucShellEvalDensity(
-      shell, surfD, up, h, t, viewMu, isLowTier, true, true, jetMid, macroMid, curlMid, needCurl, detMid, true, reliefMid
+      shell, surfD, up, h, t, viewMu, isLowTier, true, true, jetMid, macroMid, curlMid, needCurl, detMid, true, reliefMid, hydroOptMid
     );
     if (samp.tau <= 0.0005) {
       continue;
@@ -989,7 +1042,7 @@ fn ucShellEvalSingleCrossing(
     );
     let curlS = select(vec4f(0.0, 0.0, 0.0, 0.5), ucShellSampleCurlMid(uvRef, shell.scale.x, shellH), !isLowTier);
     let uSamp = ucShellEvalDensity(
-      shell, surfD, up, shellH, hitDist, viewMu, isLowTier, true, false, vec4f(0.0), vec4f(0.0), curlS, !isLowTier, vec2f(0.5, 0.0), false, -99.0
+      shell, surfD, up, shellH, hitDist, viewMu, isLowTier, true, false, vec4f(0.0), vec4f(0.0), curlS, !isLowTier, vec2f(0.5, 0.0), false, -99.0, 1.0
     );
     let minCut = select(0.0005, 0.000001, isIce);
     if (uSamp.tau <= minCut) {
@@ -1104,7 +1157,7 @@ fn ucShellEvalNearSlab(
     let surfD = ucSurfaceDelta(p, dh);
     let us = ucShellEvalDensity(
       shell, surfD, up, h, effDist, max(rawMu, 0.04), isLowTier, !isLowTier && horizSoft < 0.5,
-      false, vec4f(0.0), vec4f(0.0), zeroCurl, false, vec2f(0.5, 0.0), false, -99.0
+      false, vec4f(0.0), vec4f(0.0), zeroCurl, false, vec2f(0.5, 0.0), false, -99.0, 1.0
     );
     if (us.tau <= 0.0006) {
       continue;

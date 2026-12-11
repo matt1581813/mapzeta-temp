@@ -175,9 +175,11 @@ fn ucAnalyticOneLight(
   }
   let muLight = dot(up, lightDir);
   let storm = select(ucGlobalStormFactor(up), 0.0, isLunar);
-  let stormBase = storm * (1.0 - smoothstep(0.32, 0.85, eval.heightFrac));
+  // Confine storm ambient/tint darkening strictly to lower/mid interiors so sunlit storm tops stay crisp bright white.
+  let stormBase = storm * (1.0 - smoothstep(0.14, 0.54, eval.heightFrac));
   let directT = ucSampleTransmittance(hKm, muLight);
-  let midOverTrans = mix(ucGlobalMidOvercastTrans(up), 1.0, storm * 0.78);
+  let topProtect = smoothstep(0.28, 0.68, eval.heightFrac) * storm;
+  let midOverTrans = mix(ucGlobalMidOvercastTrans(up), 1.0, max(storm * 0.78, topProtect));
   let effHighSunTrans = select(highSunTrans * midOverTrans, 1.0, isLunar);
   let directRad = directT * lightColor * lightLux * effHighSunTrans;
   let skyUnit = ucSampleSkyIrradiance(hKm, muLight);
@@ -223,7 +225,8 @@ fn ucAnalyticOneLight(
     let subCloudMaskD = 1.0 - smoothstep(uc.shell.x - 220.0, uc.shell.x - 105.0, hKm * 1000.0);
     let macroThick = select(eval.baseRelief, clamp(nearWeather.coverage * 0.72 + eval.baseRelief * 0.28, 0.0, 1.0), hasNearWeather);
     let colTau = mix(mix(10.0, 58.0, smoothstep(0.62, 0.96, macroThick)), 72.0, stormBase * subCloudMaskD);
-    let stormOverTau = storm * (1.0 - eval.heightFrac) * colTau / max(0.28, max(0.0, muLight));
+    let stormDepthFrac = pow(max(0.0, 1.0 - eval.heightFrac), 1.65);
+    let stormOverTau = storm * stormDepthFrac * colTau / max(0.28, max(0.0, muLight));
     let tau = depthPair.x * mix(1.0, 0.55, eval.vdbWeight) + vdbTau + stormOverTau;
     let tauNear = max(depthPair.y * mix(1.0, 0.45, eval.vdbWeight), vdbTau * 0.58);
     let cosTheta = dot(viewDir, lightDir);
@@ -254,8 +257,8 @@ fn ucAnalyticOneLight(
     if (topDownMask > 0.005) {
       let crownH = smoothstep(0.26, 0.88, eval.heightFrac);
       let domeShape = clamp(eval.baseRelief * 0.54 + crownH * 0.24 + smoothstep(0.14, 0.84, eval.dimProfile) * 0.22, 0.0, 1.0);
-      let domeContrast = mix(0.42, 1.08, smoothstep(0.22, 0.82, domeShape));
-      let noonTopDamp = mix(1.0, 0.76, smoothstep(0.35, 0.82, muLight) * smoothstep(0.52, 0.92, viewDown));
+      let domeContrast = mix(mix(0.42, 0.76, storm), 1.08, smoothstep(0.22, 0.82, domeShape));
+      let noonTopDamp = mix(1.0, mix(0.76, 0.94, storm), smoothstep(0.35, 0.82, muLight) * smoothstep(0.52, 0.92, viewDown));
       scatter *= mix(1.0, domeContrast * noonTopDamp, topDownMask * (1.0 - eval.vdbWeight * 0.45));
     }
 

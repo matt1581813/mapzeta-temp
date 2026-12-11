@@ -258,6 +258,9 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
   var directW = 0.0;
   var wSum = 0.0;
 
+  // Translate previous-frame camera-space cloud front distance into the current camera frame before
+  // compatibility testing and blending so descending zooms cannot lag cldFront behind the Earth surface depth.
+  let camAlongRay = dot(uc.cameraDeltaHigh.xyz, ray.dirMapped) + dot(uc.cameraDeltaLow.xyz, ray.dirMapped);
   for (var y = 0; y < 2; y++) {
     for (var x = 0; x < 2; x++) {
       let bw = select(1.0 - frac.x, frac.x, x == 1) * select(1.0 - frac.y, frac.y, y == 1);
@@ -269,7 +272,8 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
       if (hState.r < 0.25) {
         continue;
       }
-      let hf = textureLoad(ucHistFrontTex, hc, 0).r;
+      let hfRaw = textureLoad(ucHistFrontTex, hc, 0).r;
+      let hf = select(-1.0, max(1.0, hfRaw - camAlongRay), hfRaw >= 0.0);
       let hcol = mzToPerceptual(textureLoad(ucHistColorTex, hc, 0), expGain);
       var depthCompat = 1.0;
       if (hf < 0.0) {
@@ -372,10 +376,12 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
     if (merged.a > 0.9985 && cleanFresh.a >= 0.9995) {
       merged.a = 1.0;
     }
+    let frontClose = histFront >= 0.0 && storeFront >= 0.0 &&
+      abs(histFront - storeFront) <= max(600.0, storeFront * 0.12);
     let mergedFront = select(
       storeFront,
       mix(histFront, storeFront, clamp(effBlend * 1.5, mix(0.03, 0.10, effVelW), 0.65)),
-      histFront >= 0.0 && storeFront >= 0.0
+      frontClose
     );
     let newCount = max(2.2, min(maxStoredCount, histCount * retain + 1.0));
     return UcResolveOut(mzFromPerceptual(merged, invExpGain), mergedFront, vec2f(1.0, newCount / UC_COUNT_NORM));
@@ -392,10 +398,12 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
   if (outColor.a > 0.9985 && spatialEst.a >= 0.9995) {
     outColor.a = 1.0;
   }
+  let outFrontClose = histFront >= 0.0 && storeFront >= 0.0 &&
+    abs(histFront - storeFront) <= max(600.0, storeFront * 0.12);
   let outFront = select(
     storeFront,
     mix(histFront, storeFront, clamp(pull + mix(0.01, 0.08, effVelW), mix(0.01, 0.08, effVelW), 0.60)),
-    histFront >= 0.0 && storeFront >= 0.0
+    outFrontClose
   );
   let weightDecay = mix(0.75, 1.0, smoothstep(0.20, 0.92, wSum));
   let keptCount = max(2.0, min(maxStoredCount, histCount * (1.0 - pull * 0.45) * weightDecay));

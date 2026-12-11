@@ -6,7 +6,12 @@ import {
   type GlobalWeatherFrameEntry,
   type GlobalWeatherRegionEntry,
 } from '../../../../shared/volume/GlobalWeatherStateManifest.js';
-import type { UnifiedCloudSettings } from '../../../../shared/volume/UnifiedClouds.js';
+import {
+  highCloudSpecies,
+  midCloudSpecies,
+  type CloudShellAtlasId,
+  type UnifiedCloudSettings,
+} from '../../../../shared/volume/UnifiedClouds.js';
 import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
 import type { FrameView } from '../../../pipeline/contracts/FrameView.js';
 import type { ResourceClient, ResourceOperation } from '../../../resources/ResourceClient.js';
@@ -17,12 +22,215 @@ import {
   type UnifiedCloudAssetBundle,
   type UnifiedCloudFrameCamera,
   type UnifiedCloudFrameLight,
+  type UnifiedCloudHighPackAsset,
 } from './UnifiedCloudRenderer.js';
 
 const SHAPE_BYTES = 128 * 128 * 128;
 const DETAIL_BYTES = 32 * 32 * 32;
 const CURL_BYTES = 64 * 64 * 64 * 4;
 const STBN_BYTES = 128 * 128 * 64;
+
+const HIGH_PACK_MANIFEST_ALIASES: readonly (readonly [CloudShellAtlasId, string, string, number])[] = [
+  ['synoptic', 'synoptic', 'ue59_synoptic_2048.png', 0.968],
+  ['altocumulusRadiatus', 'ue59Sea', 'ue59_sea_2048.png', 0.955],
+  ['altocumulusFrontal', 'ue59Bank', 'ue59_bank_2048.png', 0.992],
+  ['altocumulusUndulatus', 'ue59Wave', 'ue59_wave_2048.png', 0.992],
+  ['cirrostratusFibratus', 'ue59Veil', 'ue59_veil_2048.png', 0.996],
+  ['cirrusVertebratus', 'ue59Cirrus', 'ue59_cirrus_2048.png', 0.996],
+];
+
+interface ParsedHighPackEntry {
+  readonly url: string;
+  readonly midTauMax: number;
+  readonly highTauMax: number;
+  readonly uvOffsetX: number;
+  readonly uvOffsetY: number;
+  readonly midSigmaM: number;
+  readonly highSigmaM: number;
+  readonly midGain: number;
+  readonly highGain: number;
+  readonly phaseG: number;
+  readonly phaseG2: number;
+  readonly phaseBlend: number;
+  readonly msContrib: number;
+  readonly msOcc: number;
+  readonly msEcc: number;
+  readonly shadowWeight: number;
+  readonly albedoMid: number;
+}
+
+function readFinitePackNumber(record: Record<string, unknown>, key: string, packId: string): number {
+  const value = record[key];
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new TypeError(`High cloud manifest pack "${packId}" requires a finite numeric "${key}".`);
+  }
+  return value;
+}
+
+function resolveSafeAssetUrl(raw: string, baseUrl: string, label: string): string {
+  let resolved: URL;
+  try {
+    resolved = new URL(raw, new URL(baseUrl, 'https://cloud-assets.invalid/'));
+  } catch {
+    throw new TypeError(`High cloud manifest ${label} is not a valid URL.`);
+  }
+  if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+    throw new TypeError(`High cloud manifest ${label} uses an unsupported protocol.`);
+  }
+  return resolved.origin === 'https://cloud-assets.invalid'
+    ? `${resolved.pathname}${resolved.search}${resolved.hash}`
+    : resolved.href;
+}
+
+function parseHighCloudPackManifest(
+  raw: unknown,
+  manifestUrl: string
+): Partial<Record<CloudShellAtlasId, ParsedHighPackEntry>> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new TypeError('High cloud pack manifest must be a JSON object.');
+  }
+  const packsRaw = (raw as Record<string, unknown>).packs;
+  if (typeof packsRaw !== 'object' || packsRaw === null || Array.isArray(packsRaw)) {
+    throw new TypeError('High cloud pack manifest requires a "packs" object.');
+  }
+  const packsObj = packsRaw as Record<string, unknown>;
+  const result: Partial<Record<CloudShellAtlasId, ParsedHighPackEntry>> = {};
+  for (const [id, legacyKey, defaultFile, albedoMid] of HIGH_PACK_MANIFEST_ALIASES) {
+    const candidate = packsObj[id] ?? packsObj[legacyKey];
+    if (candidate === undefined) {
+      continue;
+    }
+    if (typeof candidate !== 'object' || candidate === null || Array.isArray(candidate)) {
+      throw new TypeError(`High cloud manifest pack "${id}" must be an object.`);
+    }
+    const rec = candidate as Record<string, unknown>;
+    const fileField = rec.url ?? rec.out ?? defaultFile;
+    if (typeof fileField !== 'string' || fileField.trim().length === 0) {
+      throw new TypeError(`High cloud manifest pack "${id}" requires a nonempty image path.`);
+    }
+    result[id] = {
+      url: resolveSafeAssetUrl(fileField, manifestUrl, `pack "${id}"`),
+      midTauMax: readFinitePackNumber(rec, 'midTauMax', id),
+      highTauMax: readFinitePackNumber(rec, 'highTauMax', id),
+      uvOffsetX: readFinitePackNumber(rec, 'uvOffsetX', id),
+      uvOffsetY: readFinitePackNumber(rec, 'uvOffsetY', id),
+      midSigmaM: readFinitePackNumber(rec, 'midSigmaM', id),
+      highSigmaM: readFinitePackNumber(rec, 'highSigmaM', id),
+      midGain: readFinitePackNumber(rec, 'midGain', id),
+      highGain: readFinitePackNumber(rec, 'highGain', id),
+      phaseG: readFinitePackNumber(rec, 'phaseG', id),
+      phaseG2: readFinitePackNumber(rec, 'phaseG2', id),
+      phaseBlend: readFinitePackNumber(rec, 'phaseBlend', id),
+      msContrib: readFinitePackNumber(rec, 'msContrib', id),
+      msOcc: readFinitePackNumber(rec, 'msOcc', id),
+      msEcc: readFinitePackNumber(rec, 'msEcc', id),
+      shadowWeight: readFinitePackNumber(rec, 'shadowWeight', id),
+      albedoMid,
+    };
+  }
+  return result;
+}
+
+function collectRequiredHighAtlasIds(settings: UnifiedCloudSettings): CloudShellAtlasId[] {
+  const ids: CloudShellAtlasId[] = [];
+  if (settings.midCloudEnabled) {
+    ids.push(midCloudSpecies[settings.midCloudType].atlasId);
+  }
+  if (settings.highCloudEnabled) {
+    const highId = highCloudSpecies[settings.highCloudType].atlasId;
+    if (!ids.includes(highId)) {
+      ids.push(highId);
+    }
+  }
+  return ids;
+}
+
+function toHighCloudPackAsset(entry: ParsedHighPackEntry, bitmap: ImageBitmap): UnifiedCloudHighPackAsset {
+  return {
+    bitmap,
+    midTauMax: entry.midTauMax,
+    highTauMax: entry.highTauMax,
+    uvOffsetX: entry.uvOffsetX,
+    uvOffsetY: entry.uvOffsetY,
+    midSigmaM: entry.midSigmaM,
+    highSigmaM: entry.highSigmaM,
+    midGain: entry.midGain,
+    highGain: entry.highGain,
+    phaseG: entry.phaseG,
+    phaseG2: entry.phaseG2,
+    phaseBlend: entry.phaseBlend,
+    msContrib: entry.msContrib,
+    msOcc: entry.msOcc,
+    msEcc: entry.msEcc,
+    shadowWeight: entry.shadowWeight,
+    albedoMid: entry.albedoMid,
+  };
+}
+
+class HighCloudPackResidencyController {
+  private readonly _controller = new AbortController();
+  private readonly _inflight = new Set<CloudShellAtlasId>();
+  private readonly _ops = new Set<ResourceOperation<ImageBitmap>>();
+  private _disposed = false;
+
+  constructor(
+    private readonly _resources: ResourceClient,
+    private readonly _renderer: UnifiedCloudRenderer,
+    private readonly _entries: Partial<Record<CloudShellAtlasId, ParsedHighPackEntry>>
+  ) {}
+
+  ensureForSettings(settings: UnifiedCloudSettings): void {
+    if (this._disposed || !settings.enabled) {
+      return;
+    }
+    for (const id of collectRequiredHighAtlasIds(settings)) {
+      if (this._renderer.hasHighCloudPack(id) || this._inflight.has(id)) {
+        continue;
+      }
+      const entry = this._entries[id];
+      if (entry === undefined) {
+        continue;
+      }
+      this._inflight.add(id);
+      const op = this._resources.image({
+        url: entry.url,
+        flipY: false,
+        premultiplyAlpha: false,
+        skipColorSpaceConversion: true,
+        signal: this._controller.signal,
+      });
+      this._ops.add(op);
+      void op.promise
+        .then((bitmap) => {
+          try {
+            if (!this._disposed && !this._controller.signal.aborted) {
+              this._renderer.registerHighCloudPack(id, toHighCloudPackAsset(entry, bitmap));
+            }
+          } finally {
+            bitmap.close();
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          this._inflight.delete(id);
+          this._ops.delete(op);
+        });
+    }
+  }
+
+  dispose(): void {
+    if (this._disposed) {
+      return;
+    }
+    this._disposed = true;
+    this._controller.abort();
+    for (const op of this._ops) {
+      op.cancel();
+    }
+    this._ops.clear();
+    this._inflight.clear();
+  }
+}
 
 interface MutableCameraWorkspace {
   readonly mappedPosition: [number, number, number];
@@ -257,7 +465,8 @@ class UnifiedCloudPassAdapter implements UnifiedCloudScenePass {
     radii: Readonly<Cartesian3>,
     initialSettings: UnifiedCloudSettings,
     globalLongitudeOffsetDeg: number,
-    private readonly _regionResidency?: WeatherRegionResidencyController
+    private readonly _regionResidency?: WeatherRegionResidencyController,
+    private readonly _highPackResidency?: HighCloudPackResidencyController
   ) {
     const bottom = _renderer.bottomRadiusMetres;
     this._camera = {
@@ -293,6 +502,7 @@ class UnifiedCloudPassAdapter implements UnifiedCloudScenePass {
     this._rawSettings = settings;
     this._rawLongitudeOffsetDeg = globalLongitudeOffsetDeg;
     this._effectiveSettings = resolveEffectiveSettings(settings, globalLongitudeOffsetDeg);
+    this._highPackResidency?.ensureForSettings(this._effectiveSettings);
   }
 
   invalidateHistory(): void {
@@ -585,6 +795,7 @@ export class UnifiedCloudSceneOwner {
     detail: string;
     curl: string;
     stbn: string;
+    highCloudManifestUrl: string | undefined;
     manifestUrl: string | undefined;
     frameIndex: number;
     globalCloudMap: string | undefined;
@@ -604,6 +815,7 @@ export class UnifiedCloudSceneOwner {
         ? new URL('weather/weather_noise_64.rgba8', base).href
         : new URL('weather/weather_noise_64.rgba8', assets!.weather).href;
     const stbn = assets?.stbn ?? new URL('stbn.bin', base!).href;
+    const highCloudManifestUrl = configuration.highCloudManifestUrl;
     const manifestUrl = configuration.globalMap.enabled ? configuration.globalMap.manifestUrl : undefined;
     const frameIndex = configuration.globalMap.frameIndex;
     const globalCloudMap =
@@ -614,7 +826,19 @@ export class UnifiedCloudSceneOwner {
       configuration.globalMap.enabled && manifestUrl === undefined && globalCloudMap !== undefined
         ? configuration.globalMap.layer1Url
         : undefined;
-    return { weather, turbulence, shape, detail, curl, stbn, manifestUrl, frameIndex, globalCloudMap, globalWeatherLayer1 };
+    return {
+      weather,
+      turbulence,
+      shape,
+      detail,
+      curl,
+      stbn,
+      highCloudManifestUrl,
+      manifestUrl,
+      frameIndex,
+      globalCloudMap,
+      globalWeatherLayer1,
+    };
   }
 
   private async _createGeneration(
@@ -626,6 +850,7 @@ export class UnifiedCloudSceneOwner {
       detail: string;
       curl: string;
       stbn: string;
+      highCloudManifestUrl: string | undefined;
       manifestUrl: string | undefined;
       frameIndex: number;
       globalCloudMap: string | undefined;
@@ -681,12 +906,19 @@ export class UnifiedCloudSceneOwner {
       let initialL1Url = urls.globalWeatherLayer1;
       let deferredFullUrls: { readonly layer0: string; readonly layer1: string | undefined } | undefined;
 
-      if (urls.manifestUrl !== undefined) {
-        const rawText = await fetchText(urls.manifestUrl);
-        if (this._destroyed || signal.aborted) {
-          throw createAbortError();
-        }
-        const manifest = parseGlobalWeatherStateManifest(JSON.parse(rawText) as unknown, urls.manifestUrl);
+      let highPackEntries: Partial<Record<CloudShellAtlasId, ParsedHighPackEntry>> | undefined;
+      const [rawWeatherManifest, rawHighManifest] = await Promise.all([
+        urls.manifestUrl !== undefined ? fetchText(urls.manifestUrl) : Promise.resolve(undefined),
+        urls.highCloudManifestUrl !== undefined ? fetchText(urls.highCloudManifestUrl) : Promise.resolve(undefined),
+      ]);
+      if (this._destroyed || signal.aborted) {
+        throw createAbortError();
+      }
+      if (rawHighManifest !== undefined && urls.highCloudManifestUrl !== undefined) {
+        highPackEntries = parseHighCloudPackManifest(JSON.parse(rawHighManifest) as unknown, urls.highCloudManifestUrl);
+      }
+      if (rawWeatherManifest !== undefined && urls.manifestUrl !== undefined) {
+        const manifest = parseGlobalWeatherStateManifest(JSON.parse(rawWeatherManifest) as unknown, urls.manifestUrl);
         if (urls.frameIndex < 0 || urls.frameIndex >= manifest.frames.length) {
           throw new RangeError(
             `Cloud global map frameIndex ${urls.frameIndex} out of range [0, ${manifest.frames.length - 1}].`
@@ -703,7 +935,11 @@ export class UnifiedCloudSceneOwner {
         }
       }
 
-      const [weather, turbulence, shape, detail, curl, stbn, globalCloudMap, globalWeatherLayer1] =
+      const initialHighIds =
+        highPackEntries !== undefined
+          ? collectRequiredHighAtlasIds(initialSettings).filter((id) => highPackEntries![id] !== undefined)
+          : [];
+      const [weather, turbulence, shape, detail, curl, stbn, globalCloudMap, globalWeatherLayer1, initialHighBitmaps] =
         await Promise.all([
           fetchImage(urls.weather, true),
           fetchImage(urls.turbulence, true),
@@ -713,9 +949,15 @@ export class UnifiedCloudSceneOwner {
           fetchBytes(urls.stbn, STBN_BYTES, 'stbn'),
           initialL0Url !== undefined ? fetchImage(initialL0Url, false) : Promise.resolve(undefined),
           initialL1Url !== undefined ? fetchImage(initialL1Url, false) : Promise.resolve(undefined),
+          Promise.all(initialHighIds.map((id) => fetchImage(highPackEntries![id]!.url, false))),
         ]);
       if (this._destroyed || signal.aborted) {
         throw createAbortError();
+      }
+      const highCloudPacks: Partial<Record<CloudShellAtlasId, UnifiedCloudHighPackAsset>> = {};
+      for (let i = 0; i < initialHighIds.length; i++) {
+        const id = initialHighIds[i]!;
+        highCloudPacks[id] = toHighCloudPackAsset(highPackEntries![id]!, initialHighBitmaps[i]!);
       }
       const bundle: UnifiedCloudAssetBundle = {
         weather,
@@ -724,6 +966,7 @@ export class UnifiedCloudSceneOwner {
         detail,
         curl,
         stbn,
+        ...(initialHighIds.length > 0 ? { highCloudPacks } : {}),
         ...(globalCloudMap !== undefined ? { globalCloudMap } : {}),
         ...(globalWeatherLayer1 !== undefined ? { globalWeatherLayer1 } : {}),
       };
@@ -740,6 +983,10 @@ export class UnifiedCloudSceneOwner {
       const regionResidency =
         manifestFrame !== undefined && manifestFrame.regions.length > 0
           ? new WeatherRegionResidencyController(this._resources, renderer, manifestFrame.regions)
+          : undefined;
+      const highPackResidency =
+        highPackEntries !== undefined
+          ? new HighCloudPackResidencyController(this._resources, renderer, highPackEntries)
           : undefined;
       const streamController = new AbortController();
       const streamOps: ResourceOperation<unknown>[] = [];
@@ -787,6 +1034,7 @@ export class UnifiedCloudSceneOwner {
         }
         streamOps.length = 0;
         regionResidency?.dispose();
+        highPackResidency?.dispose();
       };
       return {
         materialKey,
@@ -796,7 +1044,8 @@ export class UnifiedCloudSceneOwner {
           this._radii,
           initialSettings,
           globalLongitudeOffsetDeg,
-          regionResidency
+          regionResidency,
+          highPackResidency
         ),
         disposeStreams,
         references: 1,

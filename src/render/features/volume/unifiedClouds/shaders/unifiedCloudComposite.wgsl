@@ -329,19 +329,25 @@ fn ucGlobalWarpUnitUp(up: vec3f, foot: f32, viewMu: f32, ampM: f32) -> vec3f {
   let rotCos = cos(uc.globalCloud.w);
   let rotSin = sin(uc.globalCloud.w);
   let uRot = vec3f(up.x * rotCos - up.y * rotSin, up.x * rotSin + up.y * rotCos, up.z);
-  let an = abs(uRot);
-  var wUv = uRot.xy * 18.0 + vec2f(0.17, 0.43);
-  if (an.x >= an.y && an.x >= an.z) {
-    wUv = uRot.yz * 18.0;
-  } else if (an.y >= an.x && an.y >= an.z) {
-    wUv = uRot.zx * 18.0 + vec2f(0.39, 0.21);
+  let wRaw = pow(max(abs(uRot) - vec3f(0.32), vec3f(0.0)), vec3f(4.0));
+  let wTri = wRaw / max(1e-5, wRaw.x + wRaw.y + wRaw.z);
+  var wRg = vec2f(0.0);
+  if (wTri.x > 0.01) {
+    wRg += wTri.x * textureSampleLevel(ucWeatherTex, ucRepeatLinear, uRot.yz * 18.0, 2.2).rg;
   }
-  let wRg = textureSampleLevel(ucWeatherTex, ucRepeatLinear, wUv, 2.2).rg - vec2f(0.5);
+  if (wTri.y > 0.01) {
+    wRg += wTri.y * textureSampleLevel(ucWeatherTex, ucRepeatLinear, uRot.zx * 18.0 + vec2f(0.39, 0.21), 2.2).rg;
+  }
+  if (wTri.z > 0.01) {
+    wRg += wTri.z * textureSampleLevel(ucWeatherTex, ucRepeatLinear, uRot.xy * 18.0 + vec2f(0.17, 0.43), 2.2).rg;
+  }
+  wRg -= vec2f(0.5);
   let refA = select(vec3f(0.0, 0.0, 1.0), vec3f(1.0, 0.0, 0.0), abs(up.z) > 0.92);
   let t1 = normalize(cross(refA, up));
   let t2 = cross(up, t1);
   var offset = t1 * wRg.x + t2 * wRg.y;
-  var effAmp = select(ampM, ampM * 2.1, coarseNwp);
+  let handoffAlign = smoothstep(32000.0, 125000.0, max(0.0, uc.cameraUp.w));
+  var effAmp = select(ampM, ampM * mix(0.65, 2.1, handoffAlign), coarseNwp);
   if (hasHydro && abs(up.z) < 0.96) {
     let hydro = ucSampleGlobalHydro(up, 1.0);
     let east = normalize(vec3f(-up.y, up.x, 0.0));
@@ -498,19 +504,24 @@ fn ucEvalGlobalPlanetCloud(
         let inRegL = ucGlobalRegionUvWeight(upL).z > 0.35;
         let detFootMaxL = select(38000.0, 72000.0, hasHydroL && !inRegL);
         let detGateL = (1.0 - smoothstep(2200.0, detFootMaxL, footL)) * smoothstep(0.12, 0.40, viewMuL);
-        let detWL = detGateL * mix(0.32, 0.44, convL) * select(1.0, 1.28, hasHydroL && !inRegL);
+        let nearOrbNwp = select(0.0, 1.0 - smoothstep(90000.0, 320000.0, camH), hasHydroL && !inRegL);
+        let brokenLowMask = 1.0 - smoothstep(0.66, 0.90, clRaw);
+        let thinHandoffScale = mix(1.0, mix(0.60, 1.0, smoothstep(0.12, 0.34, hydroL.g)), nearOrbNwp * brokenLowMask);
+        let detWL = detGateL * mix(0.32, 0.44, convL) * select(1.0, mix(1.28, 1.56, nearOrbNwp), hasHydroL && !inRegL);
         var detCellL = 0.5;
         var detLC = 0.5;
         if (detWL > 0.005 && clRaw > 0.015) {
           detCellL = ucGlobalMesoDetail(upL, footL, viewMuL, MESO_TILE_L);
           detLC = clamp((detCellL - 0.28) * 1.72, 0.0, 1.0);
-          let edgeL = smoothstep(0.02, 0.30, clRaw) * (1.0 - smoothstep(0.68, 0.98, clRaw) * 0.62);
+          let edgeL = smoothstep(0.02, 0.30, clRaw) * (1.0 - smoothstep(0.68, 0.98, clRaw) * mix(0.62, 0.44, nearOrbNwp));
           clRaw = clamp(clRaw + (detLC - 0.50) * detWL * edgeL, 0.0, 1.0);
         }
         let clCov = ucGlobalMapLayerCov(clRaw, lowCov);
         let denL = clamp(uc.cloudShape.y, 0.25, 1.8);
         let airL = min(1.0 / sqrt(viewMuL * viewMuL + 0.095), 2.65);
-        let tauL = pow(clCov, 1.26) * smoothstep(0.025, 0.20, clCov) * mix(2.85, 3.75, convL) * denL * airL * hydroOptL.x;
+        let lowTexSpread = mix(0.14, 0.26, brokenLowMask);
+        let lowTexMod = mix(1.0, mix(1.0 - lowTexSpread, 1.0 + lowTexSpread, detLC), detGateL * nearOrbNwp * (1.0 - smoothstep(0.55, 0.90, hydroL.g)));
+        let tauL = pow(clCov, 1.26) * smoothstep(0.025, 0.20, clCov) * mix(2.85, 3.75, convL) * denL * airL * hydroOptL.x * thinHandoffScale * lowTexMod;
         let alphaL = (1.0 - exp(-tauL)) * shellWL * smoothstep(0.02, 0.08, clCov);
         if (alphaL > 0.001) {
           var reliefL = 1.0;
@@ -607,9 +618,13 @@ fn ucEvalGlobalPlanetCloud(
           let chCov = ucGlobalMapLayerCov(chMod, highCovUser);
           let denH = clamp(shellDen, 0.30, 1.8);
           let airH = min(1.0 / sqrt(viewMuH * viewMuH + 0.08), 2.80);
+          let nearOrbH = select(0.0, 1.0 - smoothstep(90000.0, 320000.0, camH), hasHydroH && !inRegH);
+          let upperTexMod = mix(1.0, mix(0.68, 1.24, detHC), detGateH * mix(0.35, 0.90, nearOrbH) * select(0.0, 1.0, hasHydroH && !inRegH));
+          let upperThinBase = mix(0.68, 0.80, iceFrac);
+          let upperThinScale = mix(1.0, mix(upperThinBase, 0.96, smoothstep(0.18, 0.58, pairH.hydro.g + pairH.hydro.r * 0.45)), nearOrbH);
           let tauM = pow(cmCov, 1.22) * smoothstep(0.025, 0.18, cmCov) * 2.20 * hydroOptH.y;
           let tauI = mix(chCov * 0.36, pow(chCov, 1.26) * 1.44, smoothstep(0.10, 0.62, chCov)) * hydroOptH.z;
-          let tauH = (tauM + tauI) * denH * airH;
+          let tauH = (tauM + tauI) * denH * airH * upperThinScale * upperTexMod;
           let covPeak = max(cmCov, chCov);
           let alphaH = (1.0 - exp(-tauH)) * shellWH * smoothstep(0.006, 0.055, covPeak);
           if (alphaH > 0.001) {

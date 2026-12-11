@@ -203,6 +203,8 @@ export interface CloudOptions {
   readonly coverage?: number;
   readonly layers?: readonly CloudLayerOptions[];
   readonly assets?: CloudAssetUrls | undefined;
+  /** Optional high/mid-altitude curved-shell atlas manifest JSON URL used by `clouds.unified` (CM/CH local layers). */
+  readonly highCloudManifestUrl?: string | undefined;
   readonly globalMap?: CloudGlobalMapOptions | undefined;
   readonly cyclones?: readonly CloudCycloneOptions[] | undefined;
   readonly motion?: CloudMotionOptions | undefined;
@@ -215,6 +217,7 @@ export interface CloudConfiguration {
   readonly coverage: number;
   readonly layers: readonly CloudLayerOptions[];
   readonly assets: CloudAssetUrls | undefined;
+  readonly highCloudManifestUrl: string | undefined;
   readonly globalMap: CloudGlobalMapConfiguration;
   readonly cyclones: readonly CloudCycloneConfiguration[];
   readonly motion: CloudMotionConfiguration;
@@ -226,6 +229,7 @@ const fields = new Set([
   'coverage',
   'layers',
   'assets',
+  'highCloudManifestUrl',
   'globalMap',
   'cyclones',
   'motion',
@@ -477,6 +481,7 @@ export function readCloudConfiguration(value: unknown, previous?: CloudConfigura
   const globalMap = _readGlobalMap(raw.globalMap, previous?.globalMap);
   const cyclones = _readCyclones(raw.cyclones, previous?.cyclones);
   const motion = _readMotion(raw.motion, previous?.motion);
+  const highCloudManifestUrl = _readGlobalMapUrl(raw.highCloudManifestUrl, 'highCloudManifestUrl');
   const regionalSea = _readRegionalSea(raw.regionalSea, previous?.regionalSea);
   const unified = _readUnified(raw.unified, previous?.unified);
   if (previous !== undefined) {
@@ -488,6 +493,7 @@ export function readCloudConfiguration(value: unknown, previous?: CloudConfigura
       coverage === previous.coverage &&
       layers === previous.layers &&
       assets === previous.assets &&
+      highCloudManifestUrl === previous.highCloudManifestUrl &&
       globalMap === previous.globalMap &&
       cyclones === previous.cyclones &&
       motion === previous.motion &&
@@ -497,7 +503,18 @@ export function readCloudConfiguration(value: unknown, previous?: CloudConfigura
       return previous;
     }
   }
-  return Object.freeze({ enabled, coverage, layers, assets, globalMap, cyclones, motion, regionalSea, unified });
+  return Object.freeze({
+    enabled,
+    coverage,
+    layers,
+    assets,
+    highCloudManifestUrl,
+    globalMap,
+    cyclones,
+    motion,
+    regionalSea,
+    unified,
+  });
 }
 
 function _readUnified(

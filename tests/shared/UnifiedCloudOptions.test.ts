@@ -103,3 +103,13 @@ test('clouds.globalMap.layer1Url defaults to undefined, retains identity, and re
     assert.throws(() => readCloudConfiguration({ globalMap: { frameIndex: badIdx as number } }), TypeError);
   }
 });
+
+test('clouds.highCloudManifestUrl defaults to undefined, retains identity, and rejects invalid protocols', () => {
+  assert.equal(readCloudConfiguration(undefined).highCloudManifestUrl, undefined);
+  const first = readCloudConfiguration({ highCloudManifestUrl: 'state/ue59_high360_manifest.json' });
+  assert.equal(first.highCloudManifestUrl, 'state/ue59_high360_manifest.json');
+  assert.equal(readCloudConfiguration(structuredClone(first), first), first);
+  for (const bad of ['', '   ', 'javascript:alert(1)', 'file:///c:/m.json', 42, null]) {
+    assert.throws(() => readCloudConfiguration({ highCloudManifestUrl: bad as string }), TypeError);
+  }
+});
