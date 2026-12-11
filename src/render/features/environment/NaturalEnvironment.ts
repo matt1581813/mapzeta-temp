@@ -10,6 +10,10 @@ import { weatherPresets } from '../../../shared/weather/WeatherPresets.js';
 import { disabledWeather } from '../../../shared/weather/WeatherConfiguration.js';
 import { CloudEnvironment, type CloudEnvironmentGeneration } from '../volume/clouds/CloudEnvironment.js';
 import type { CloudParameters } from '../volume/clouds/CloudParameters.js';
+import {
+  UnifiedCloudSceneOwner,
+  type UnifiedCloudGeneration,
+} from '../volume/unifiedClouds/UnifiedCloudSceneOwner.js';
 import { validateCloudPipeline, type CloudConfiguration } from '../../../shared/volume/Clouds.js';
 // Bounded ordinary environment ownership adapted from accepted Cesium (Apache-2.0).
 import { validateVolumePipeline } from '../../../shared/volume/HomogeneousVolume.js';
@@ -68,6 +72,7 @@ import { sceneTaaStrategy } from '../temporalReconstruction/TemporalDisplayResol
 
 interface Record {
   readonly clouds: CloudEnvironmentGeneration | undefined;
+  readonly unifiedClouds: UnifiedCloudGeneration | undefined;
   cloudConfiguration: CloudConfiguration;
   cloudParameters: CloudParameters | undefined;
   volumes: readonly HomogeneousVolumeConfiguration[];
@@ -189,6 +194,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
   private _bloomCelestial = -1;
   private _bloomConfiguration = -1;
   private readonly _clouds: CloudEnvironment;
+  private readonly _unifiedClouds: UnifiedCloudSceneOwner;
   private _medium: AtmosphereMedium | undefined;
   private _current: Record | undefined;
   private _ready: Record | undefined;
@@ -250,6 +256,12 @@ export class NaturalEnvironment implements SceneFrameEffect {
       options.scene.camera.ellipsoid.radii,
       options.cloudAssetBase,
       this._onCloudReady
+    );
+    this._unifiedClouds = new UnifiedCloudSceneOwner(
+      options.backend,
+      options.resources,
+      options.scene.camera.ellipsoid.radii,
+      options.cloudAssetBase
     );
   }
   /** Receive a complete already captured replacement at the Worker HDR boundary.
@@ -517,9 +529,14 @@ export class NaturalEnvironment implements SceneFrameEffect {
           weather.assetBaseUrl !== previousWeather.assetBaseUrl));
     // A change of consumer needs a new GPU generation even when both modes share the same texture.
     // The uniform-only fast path may keep the current view only if it can execute the new configuration.
+    const unifiedModeChanged =
+      (previousClouds.unified !== undefined) !== (configuration.clouds.unified !== undefined) ||
+      (configuration.clouds.unified !== undefined &&
+        previousClouds.globalMap.enabled !== configuration.clouds.globalMap.enabled);
     const cloudModeChanged =
+      unifiedModeChanged ||
       this._clouds.selectsPlanet(previousClouds, previousWeather.enabled) !==
-      this._clouds.selectsPlanet(configuration.clouds, weather.enabled);
+        this._clouds.selectsPlanet(configuration.clouds, weather.enabled);
     const cloudVolumeChanged =
       this._clouds.resolveCycloneUrl(previousClouds) !==
         this._clouds.resolveCycloneUrl(configuration.clouds) ||
@@ -595,6 +612,13 @@ export class NaturalEnvironment implements SceneFrameEffect {
     this._configureBloom(this._resizeReady?.record.bloom);
     if (!configuration.clouds.enabled || cloudMaterialChanged || previous.mediumKey !== resolved.mediumKey) {
       this._clouds.cancelPending();
+    }
+    if (
+      !configuration.clouds.enabled ||
+      configuration.clouds.unified === undefined ||
+      cloudMaterialChanged
+    ) {
+      this._unifiedClouds.cancelPending();
     }
     if (structural) {
       this._epoch++;
@@ -852,6 +876,13 @@ export class NaturalEnvironment implements SceneFrameEffect {
         inputs.draws.length > 0
       );
       frame.clouds?.pass!.encodeShadows(encoder);
+      frame.unifiedClouds?.pass.beginFrame(
+        this._scene.camera.frameView,
+        this._backend.width,
+        this._backend.height,
+        this._lightState.getSnapshot()!,
+        this._scene.timestamp
+      );
       frame.bodies.beginFrame();
       if (frame.view !== undefined) {
         frame.view.beginFrame(
@@ -1053,6 +1084,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
         current.bloomRequested,
         controller.signal,
         current.clouds,
+        current.unifiedClouds,
         current.cloudConfiguration
       );
       try {
@@ -1157,6 +1189,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
     this._temporal?.destroy();
     this._bodies.destroy();
     this._clouds.destroy();
+    this._unifiedClouds.destroy();
     this._medium?.destroy();
     this._medium = undefined;
     this._postProcess.destroy();
@@ -1255,17 +1288,32 @@ export class NaturalEnvironment implements SceneFrameEffect {
       return;
     }
     const requestedClouds = this._configuration.getSnapshot().clouds;
-    const clouds = requestedClouds.enabled
-      ? await this._clouds.prepare(
+    const wantsUnifiedClouds = requestedClouds.enabled && requestedClouds.unified !== undefined;
+    const clouds =
+      requestedClouds.enabled && !wantsUnifiedClouds
+        ? await this._clouds.prepare(
+            requestedClouds,
+            medium!,
+            signal,
+            this.weather.configuration.enabled ? this.weather : undefined
+          )
+        : undefined;
+    const unifiedClouds = wantsUnifiedClouds
+      ? await this._unifiedClouds.prepare(
           requestedClouds,
-          medium!,
           signal,
-          this.weather.configuration.enabled ? this.weather : undefined
+          this._scene.camera.frameView.positionWC
+            ? Math.hypot(
+                this._scene.camera.frameView.positionWC.x,
+                this._scene.camera.frameView.positionWC.y,
+                this._scene.camera.frameView.positionWC.z
+              ) - this._scene.camera.ellipsoid.maximumRadius
+            : undefined
         )
       : undefined;
     this._check(pending.epoch, signal);
     const cloudConfiguration = this._configuration.getSnapshot().clouds;
-    if (cloudConfiguration.enabled && clouds === undefined) {
+    if (cloudConfiguration.enabled && clouds === undefined && unifiedClouds === undefined) {
       return;
     }
     // A cancelled/failed first volume may have prepared depth without ever publishing a reader.
@@ -1280,6 +1328,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
     if (
       this._current !== undefined &&
       this._current.clouds === clouds &&
+      this._current.unifiedClouds === unifiedClouds &&
       this._current.cloudConfiguration === cloudConfiguration &&
       this._current.resolved.enabled === resolved.enabled &&
       this._current.volumes.length > 0 === this._configuration.getSnapshot().volumes.length > 0 &&
@@ -1330,7 +1379,8 @@ export class NaturalEnvironment implements SceneFrameEffect {
         layout,
         bloomRequested,
         signal,
-        clouds
+        clouds,
+        unifiedClouds
       );
       this._check(pending.epoch, signal);
       record.resolved = this._configuration.getResolved();
@@ -1363,6 +1413,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
     bloomRequested: boolean,
     signal: AbortSignal,
     clouds?: CloudEnvironmentGeneration,
+    unifiedClouds?: UnifiedCloudGeneration,
     cloudConfiguration: CloudConfiguration = this._configuration.getSnapshot().clouds
   ): Promise<Record> {
     const target = new SceneColorTarget(this._backend);
@@ -1393,6 +1444,9 @@ export class NaturalEnvironment implements SceneFrameEffect {
     let temporal: TemporalSceneHistoryEntry | undefined;
     if (clouds !== undefined) {
       this._clouds.retain(clouds);
+    }
+    if (unifiedClouds !== undefined) {
+      this._unifiedClouds.retain(unifiedClouds);
     }
     try {
       if (physical) {
@@ -1472,6 +1526,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
           signal,
           volumes,
           clouds: clouds?.pass,
+          unifiedClouds: unifiedClouds?.pass,
           temporal:
             temporal === undefined
               ? undefined
@@ -1530,6 +1585,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
       hdr?.configureVolumes(latestVolumes);
       const record: Record = {
         clouds,
+        unifiedClouds,
         cloudConfiguration,
         cloudParameters:
           clouds === undefined ? undefined : this._clouds.parameters(clouds, cloudConfiguration),
@@ -1584,6 +1640,9 @@ export class NaturalEnvironment implements SceneFrameEffect {
       if (clouds !== undefined) {
         this._clouds.release(clouds);
       }
+      if (unifiedClouds !== undefined) {
+        this._unifiedClouds.release(unifiedClouds);
+      }
       if (temporal !== undefined) {
         this._temporal!.release(temporal);
       }
@@ -1595,6 +1654,20 @@ export class NaturalEnvironment implements SceneFrameEffect {
    */
   private _configureCloudRecord(record: Record, configuration: CloudConfiguration): void {
     if (record.cloudConfiguration === configuration) {
+      return;
+    }
+    if (record.unifiedClouds !== undefined) {
+      if (
+        configuration.enabled &&
+        configuration.unified !== undefined &&
+        this._unifiedClouds.matchesMaterial(record.unifiedClouds, configuration)
+      ) {
+        record.cloudConfiguration = configuration;
+        record.unifiedClouds.pass.setSettings(
+          configuration.unified,
+          configuration.globalMap.longitudeOffsetDegrees
+        );
+      }
       return;
     }
     if (record.clouds === undefined) {
@@ -2006,7 +2079,11 @@ export class NaturalEnvironment implements SceneFrameEffect {
       this._hdrConfiguration.getSnapshot().enabled,
       this._aaConfiguration.getSnapshot().mode
     );
-    this._clouds.admit(snapshot.clouds, snapshot.weather);
+    if (snapshot.clouds.enabled && snapshot.clouds.unified !== undefined) {
+      this._unifiedClouds.materialKey(snapshot.clouds);
+    } else {
+      this._clouds.admit(snapshot.clouds, snapshot.weather);
+    }
     const requested = this._hdrSettings.getSnapshot().unreal
       ? this._unrealSettings!.snapshot.globalExposure
       : undefined;
@@ -2182,6 +2259,9 @@ export class NaturalEnvironment implements SceneFrameEffect {
     if (record.clouds !== undefined) {
       this._clouds.release(record.clouds);
     }
+    if (record.unifiedClouds !== undefined) {
+      this._unifiedClouds.release(record.unifiedClouds);
+    }
     if (releaseView) {
       record.view?.destroy();
     }
@@ -2215,7 +2295,12 @@ function _onlyCloudUniformControlsChanged(
     a.assets === b.assets &&
     a.coverage === b.coverage &&
     a.layers === b.layers &&
-    (a.globalMap !== b.globalMap || a.cyclones !== b.cyclones || a.motion !== b.motion) &&
+    (a.unified !== undefined) === (b.unified !== undefined) &&
+    a.globalMap.enabled === b.globalMap.enabled &&
+    (a.globalMap !== b.globalMap ||
+      a.cyclones !== b.cyclones ||
+      a.motion !== b.motion ||
+      a.unified !== b.unified) &&
     a.globalMap.url === b.globalMap.url &&
     JSON.stringify({ ...previous, clouds: undefined }) === JSON.stringify({ ...next, clouds: undefined })
   );

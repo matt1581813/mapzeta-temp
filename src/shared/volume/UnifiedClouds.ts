@@ -997,6 +997,9 @@ export function normalizeUnifiedCloudSettings(
       if (typeof raw !== 'number' || !Number.isFinite(raw)) {
         return base.windHeadingDeg;
       }
+      if (raw >= 0 && raw < 360) {
+        return raw === 0 ? 0 : raw;
+      }
       const wrapped = ((raw % 360) + 360) % 360;
       return wrapped >= 360 ? 0 : wrapped;
     })(),

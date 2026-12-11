@@ -3,6 +3,7 @@ import { LightningPasses } from '../../weather/LightningPasses.js';
 import { WeatherCompositePass } from '../../weather/WeatherCompositePass.js';
 import type { CloudScenePass } from '../../volume/clouds/CloudScenePass.js';
 import type { CloudViewPass } from '../../volume/clouds/CloudViewPass.js';
+import type { UnifiedCloudScenePass } from '../../volume/unifiedClouds/UnifiedCloudSceneOwner.js';
 import { CloudTemporalResolve } from '../../temporalReconstruction/clouds/CloudTemporalResolve.js';
 import { HomogeneousVolumePass } from '../../volume/HomogeneousVolumePass.js';
 import type { HomogeneousVolumeConfiguration } from '../../../../shared/volume/HomogeneousVolume.js';
@@ -40,6 +41,7 @@ import type { PostProcessResource, PostProcessStage } from '../PostProcessTypes.
 
 export interface HdrScenePassOptions {
   readonly clouds?: CloudScenePass | undefined;
+  readonly unifiedClouds?: UnifiedCloudScenePass | undefined;
   readonly backend: WebGPUBackend;
   readonly pipeline: PostProcessPipeline;
   readonly source: SceneColorSnapshot;
@@ -143,6 +145,7 @@ export class HdrScenePasses {
     this._volumeExposure = source;
     this._cloudComposition[0] = source;
     this._cloudView?.setPreparedColorScale(SCENE_COLOR_SCALE * source);
+    this.options.unifiedClouds?.setPreparedColorScale(SCENE_COLOR_SCALE * source);
     this._common?.setPreparedExposure(surface ?? source, sun, moon);
     this._bloomCommon?.setPreparedExposure(surface ?? source, sun, moon);
   }
@@ -188,6 +191,7 @@ export class HdrScenePasses {
   /** Invalidate only at a real content/light/camera-cut boundary; exposure leaves unexposed cloud history intact. */
   invalidateCloudHistory(reason: string): void {
     this._cloudTemporal?.invalidate(reason);
+    this.options.unifiedClouds?.invalidateHistory();
   }
   /** Encode the prepared composite/display plan inside Backend's current effect/abort boundary.
    * Modification:Codex,2026-11-09;TAA writes its unchanged linear histories and final display in the same MRT pass.
@@ -241,10 +245,12 @@ export class HdrScenePasses {
    */
   endFrame(accepted: boolean): void {
     if (!this._captured) {
+      this.options.unifiedClouds?.settleFrame(false);
       this.options.temporal?.state.settleFrame(false);
       return;
     }
     this._captured = false;
+    this.options.unifiedClouds?.settleFrame(accepted);
     this._unrealDisplay?.endFrame(accepted);
     this.options.pipeline.endFrame(accepted);
   }
@@ -296,7 +302,14 @@ export class HdrScenePasses {
    * @private Integrate admitted homogeneous media after real opaque depth and linear composition.
    */
   private readonly _encodeCloud = (encoder: GPUCommandEncoder): void => {
-    if (this._cloudTemporal !== undefined) {
+    if (this.options.unifiedClouds !== undefined) {
+      this.options.unifiedClouds.encode(
+        encoder,
+        this._cloudTarget!.view,
+        this._target!.view,
+        this.options.depth!.view
+      );
+    } else if (this._cloudTemporal !== undefined) {
       this._cloudTemporal.beginFrame(this._raster!, this.options.temporal?.geometry.jitter.uv);
       this._cloudComposition[1] = this._cloudTemporal.history.writeIndex;
       this._cloudTemporal.encode(encoder);
@@ -366,8 +379,9 @@ export class HdrScenePasses {
     const temporal = o.temporal;
     const weatherQuality = o.clouds?.weatherGpu?.quality;
     const cloudTemporal =
-      weatherQuality === 'realtime' ||
-      (weatherQuality === undefined && o.clouds !== undefined && temporal !== undefined);
+      o.unifiedClouds === undefined &&
+      (weatherQuality === 'realtime' ||
+        (weatherQuality === undefined && o.clouds !== undefined && temporal !== undefined));
     const separateComposition = cloudTemporal && temporal === undefined;
     // 仅准备当前真实消费者。水面反射/折射、GI/SSR 去噪应先向着色供信号；云独立重建及透明多层另定合成合同。
     const reconstruction = temporal?.strategy.prepare(
@@ -380,10 +394,10 @@ export class HdrScenePasses {
       o.settings.unreal ? 'unreal' : 'cesium',
       this._encodeDisplay,
       cloudTemporal,
-      weatherQuality === 'reference' ? 'cloudHdr' : 'commonHdr'
+      weatherQuality === 'reference' || o.unifiedClouds !== undefined ? 'cloudHdr' : 'commonHdr'
     );
     const hasVolumes = (o.volumes?.length ?? 0) > 0;
-    const hasClouds = o.clouds !== undefined;
+    const hasClouds = o.clouds !== undefined || o.unifiedClouds !== undefined;
     const displayInput = hasClouds ? 'cloudHdr' : hasVolumes ? 'volumeHdr' : 'commonHdr';
     for (const role of (temporal === undefined ? [0] : [0, 1]) as (0 | 1)[]) {
       const resources: PostProcessResource[] = [
@@ -619,8 +633,8 @@ export class HdrScenePasses {
     } else {
       await common;
     }
-    if (hasClouds && !cloudTemporal) {
-      this._cloudView = await o.clouds!.prepareView({
+    if (o.clouds !== undefined && !cloudTemporal) {
+      this._cloudView = await o.clouds.prepareView({
         source: this._target!,
         coverage: source,
         depth: o.depth!,

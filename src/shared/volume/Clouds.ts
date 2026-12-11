@@ -1,5 +1,10 @@
 import { validateWeatherPipeline } from '../weather/WeatherConfiguration.js';
 import { captureResourceFields } from '../data/ResourceRequest.js';
+import {
+  defaultUnifiedCloudSettings,
+  normalizeUnifiedCloudSettings,
+  type UnifiedCloudSettings,
+} from './UnifiedClouds.js';
 
 /** One fixed RGBA weather channel; heights use the global mapped atmosphere shell, in metres. */
 export interface CloudLayerOptions {
@@ -193,6 +198,7 @@ export interface CloudOptions {
   readonly cyclones?: readonly CloudCycloneOptions[] | undefined;
   readonly motion?: CloudMotionOptions | undefined;
   readonly regionalSea?: CloudRegionalSeaOptions | undefined;
+  readonly unified?: Partial<UnifiedCloudSettings> | undefined;
 }
 /** Detached values captured at each public/Worker receiving boundary. */
 export interface CloudConfiguration {
@@ -204,6 +210,7 @@ export interface CloudConfiguration {
   readonly cyclones: readonly CloudCycloneConfiguration[];
   readonly motion: CloudMotionConfiguration;
   readonly regionalSea: CloudRegionalSeaConfiguration;
+  readonly unified: UnifiedCloudSettings | undefined;
 }
 const fields = new Set([
   'enabled',
@@ -214,7 +221,9 @@ const fields = new Set([
   'cyclones',
   'motion',
   'regionalSea',
+  'unified',
 ]);
+const unifiedFields = new Set(Object.keys(defaultUnifiedCloudSettings));
 const globalMapRanges = {
   longitudeOffsetDegrees: [0, -360, 360],
   threshold: [0, 0, 0.95],
@@ -457,6 +466,7 @@ export function readCloudConfiguration(value: unknown, previous?: CloudConfigura
   const cyclones = _readCyclones(raw.cyclones, previous?.cyclones);
   const motion = _readMotion(raw.motion, previous?.motion);
   const regionalSea = _readRegionalSea(raw.regionalSea, previous?.regionalSea);
+  const unified = _readUnified(raw.unified, previous?.unified);
   if (previous !== undefined) {
     if (JSON.stringify(assets) === JSON.stringify(previous.assets)) {
       assets = previous.assets;
@@ -469,12 +479,43 @@ export function readCloudConfiguration(value: unknown, previous?: CloudConfigura
       globalMap === previous.globalMap &&
       cyclones === previous.cyclones &&
       motion === previous.motion &&
-      regionalSea === previous.regionalSea
+      regionalSea === previous.regionalSea &&
+      unified === previous.unified
     ) {
       return previous;
     }
   }
-  return Object.freeze({ enabled, coverage, layers, assets, globalMap, cyclones, motion, regionalSea });
+  return Object.freeze({ enabled, coverage, layers, assets, globalMap, cyclones, motion, regionalSea, unified });
+}
+
+function _readUnified(
+  value: unknown,
+  previous?: UnifiedCloudSettings
+): UnifiedCloudSettings | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const raw = captureResourceFields(value, unifiedFields, 'clouds.unified');
+  const captured: { [key: string]: unknown } = { ...raw };
+  if (raw.groundAlbedo !== undefined) {
+    if (!Array.isArray(raw.groundAlbedo) || raw.groundAlbedo.length !== 3) {
+      throw new TypeError('Cloud unified groundAlbedo must be a 3-element numeric array.');
+    }
+    const rgb: [number, number, number] = [0, 0, 0];
+    for (let i = 0; i < 3; i++) {
+      const desc = Object.getOwnPropertyDescriptor(raw.groundAlbedo, String(i));
+      if (desc === undefined || !('value' in desc)) {
+        throw new TypeError('Cloud unified groundAlbedo entries must be data values.');
+      }
+      rgb[i] = _number(desc.value, 'unified.groundAlbedo');
+    }
+    captured.groundAlbedo = rgb;
+  }
+  const normalized = normalizeUnifiedCloudSettings(captured as Partial<UnifiedCloudSettings>);
+  if (previous !== undefined && JSON.stringify(normalized) === JSON.stringify(previous)) {
+    return previous;
+  }
+  return normalized;
 }
 
 function _readRegionalSea(

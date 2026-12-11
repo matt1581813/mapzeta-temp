@@ -26,6 +26,7 @@ import { packCloudShellUniform, type CloudShellAtlasMeta } from './packCloudShel
 import fullscreenTriangleUvVertexCode from '../../../gpu/shaderLibrary/fullscreenTriangleUvVertex.wgsl';
 import scatteringUtilsCode from '../../../gpu/shaderLibrary/scatteringUtils.wgsl';
 import atmosphereSourceIntegralCode from '../../../gpu/shaderLibrary/atmosphereSourceIntegral.wgsl';
+import sceneDepthReconstructionCode from '../../../gpu/shaderLibrary/sceneDepthReconstruction.wgsl';
 
 import vertexCode from './shaders/unifiedCloudVertex.wgsl';
 import mipBlitCode from './shaders/unifiedCloudMipBlit.wgsl';
@@ -40,6 +41,8 @@ import resolveCode from './shaders/unifiedCloudResolve.wgsl';
 import atmosphereViewCode from './shaders/unifiedCloudAtmosphereView.wgsl';
 import highCloudCode from './shaders/unifiedCloudHigh.wgsl';
 import compositeCode from './shaders/unifiedCloudComposite.wgsl';
+import sceneCompositeCode from './shaders/unifiedCloudSceneComposite.wgsl';
+import sceneOverCode from './shaders/unifiedCloudSceneOver.wgsl';
 import bloomCode from './shaders/unifiedCloudBloom.wgsl';
 
 export type UnifiedCloudHighPackId = UnifiedCloudHighPack;
@@ -89,6 +92,54 @@ export interface UnifiedCloudAssetBundle {
 export interface UnifiedCloudCreateOptions {
   readonly initialSettings?: Partial<UnifiedCloudSettings>;
   readonly initialCameraHeightMetres?: number;
+  /** Compile premultiplied Reverse-Z main-scene composite & FP32 over pipelines during initialization. */
+  readonly enableSceneIntegration?: boolean;
+}
+
+interface PendingFrameState {
+  active: boolean;
+  atmoSig: string;
+  mappedPosX: number;
+  mappedPosY: number;
+  mappedPosZ: number;
+  readonly viewRot: Float64Array;
+  readonly proj: Float64Array;
+  lowActive: boolean;
+  isTeacher: boolean;
+  writeHist: 0 | 1;
+  writeTeacher: 0 | 1;
+  secondaryMoonSkipped: boolean;
+  prevLastTimestampMs: number | undefined;
+  prevDriftX: number;
+  prevDriftY: number;
+  prevDriftZ: number;
+  prevMidDriftX: number;
+  prevMidDriftY: number;
+  prevMidDriftZ: number;
+  prevHighDriftX: number;
+  prevHighDriftY: number;
+  prevHighDriftZ: number;
+  prevHistValid: boolean;
+  prevTeacherSamples: number;
+  prevParamMorphHold: number;
+  prevLastRadScale: number;
+  prevHardResetKey: string;
+  prevSoftParamKey: string;
+  prevTeacherKey: string;
+  prevLightSig: string;
+}
+
+interface PreparedFrameEncode {
+  readonly targets: SizeTargets;
+  readonly atmoDirty: boolean;
+  readonly lowActive: boolean;
+  readonly teacherPipeline: GPURenderPipeline | undefined;
+  readonly isTeacher: boolean;
+  readonly midAtlasId: CloudShellAtlasId | undefined;
+  readonly highAtlasId: CloudShellAtlasId | undefined;
+  readonly writeHist: 0 | 1;
+  readonly writeTeacher: 0 | 1;
+  readonly activeCompositePipeline: GPURenderPipeline;
 }
 
 interface CompositeSpecialization {
@@ -301,6 +352,8 @@ export class UnifiedCloudRenderer {
   private _resolveLayout!: GPUBindGroupLayout;
   private _teacherLayout!: GPUBindGroupLayout;
   private _compositeLayout!: GPUBindGroupLayout;
+  private _sceneCompositeLayout: GPUBindGroupLayout | undefined;
+  private _sceneOverLayout: GPUBindGroupLayout | undefined;
   private _bloomSrcLayout!: GPUBindGroupLayout;
   private _presentLayout!: GPUBindGroupLayout;
 
@@ -322,6 +375,19 @@ export class UnifiedCloudRenderer {
   private _compositeStartupPipeline!: GPURenderPipeline;
   private _compositeFullPipeline: GPURenderPipeline | undefined;
   private _compositeFullWarmupPromise: Promise<void> | undefined;
+  private _sceneCompositePipeline: GPURenderPipeline | undefined;
+  private _sceneOverPipeline: GPURenderPipeline | undefined;
+  private _sceneCompositeDepthView: GPUTextureView | undefined;
+  private _sceneCompositeRealtimeGroups: [GPUBindGroup | undefined, GPUBindGroup | undefined] = [
+    undefined,
+    undefined,
+  ];
+  private _sceneCompositeTeacherGroups: [GPUBindGroup | undefined, GPUBindGroup | undefined] = [
+    undefined,
+    undefined,
+  ];
+  private _sceneOverSourceView: GPUTextureView | undefined;
+  private _sceneOverGroup: GPUBindGroup | undefined;
   private _bloomPrefilterPipeline!: GPURenderPipeline;
   private _bloomDownPipeline!: GPURenderPipeline;
   private _bloomUpPipeline!: GPURenderPipeline;
@@ -365,6 +431,38 @@ export class UnifiedCloudRenderer {
   private _hasVdbAtlas = false;
   private _timingListeners: Array<(snap: UnifiedCloudTimingSnapshot) => void> = [];
   private _latestTiming: UnifiedCloudTimingSnapshot;
+  private readonly _pendingCommit: PendingFrameState = {
+    active: false,
+    atmoSig: '',
+    mappedPosX: 0,
+    mappedPosY: 0,
+    mappedPosZ: 0,
+    viewRot: new Float64Array(16),
+    proj: new Float64Array(16),
+    lowActive: false,
+    isTeacher: false,
+    writeHist: 0,
+    writeTeacher: 0,
+    secondaryMoonSkipped: false,
+    prevLastTimestampMs: undefined,
+    prevDriftX: 0,
+    prevDriftY: 0,
+    prevDriftZ: 0,
+    prevMidDriftX: 0,
+    prevMidDriftY: 0,
+    prevMidDriftZ: 0,
+    prevHighDriftX: 0,
+    prevHighDriftY: 0,
+    prevHighDriftZ: 0,
+    prevHistValid: false,
+    prevTeacherSamples: 0,
+    prevParamMorphHold: 0,
+    prevLastRadScale: -1,
+    prevHardResetKey: '',
+    prevSoftParamKey: '',
+    prevTeacherKey: '',
+    prevLightSig: '',
+  };
 
   private constructor(
     readonly device: GPUDevice,
@@ -1065,6 +1163,96 @@ export class UnifiedCloudRenderer {
       this._clearMaterialPairGroups();
     });
 
+    const enableSceneIntegration = options?.enableSceneIntegration === true;
+    let sceneCompositePipePromise: Promise<GPURenderPipeline> | undefined;
+    let sceneOverPipePromise: Promise<GPURenderPipeline> | undefined;
+    if (enableSceneIntegration) {
+      this._sceneCompositeLayout = dev.createBindGroupLayout({
+        label: 'ucSceneCompositeLayout',
+        entries: [
+          {
+            binding: 0,
+            visibility: GPUShaderStage.FRAGMENT,
+            texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+          },
+          {
+            binding: 1,
+            visibility: GPUShaderStage.FRAGMENT,
+            texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+          },
+          {
+            binding: 3,
+            visibility: GPUShaderStage.FRAGMENT,
+            texture: { sampleType: 'depth', viewDimension: '2d' },
+          },
+        ],
+      });
+      this._sceneOverLayout = dev.createBindGroupLayout({
+        label: 'ucSceneOverLayout',
+        entries: [
+          {
+            binding: 0,
+            visibility: GPUShaderStage.FRAGMENT,
+            texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+          },
+          {
+            binding: 1,
+            visibility: GPUShaderStage.FRAGMENT,
+            texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+          },
+        ],
+      });
+      const sceneCompositeMod = dev.createShaderModule({
+        label: 'ucSceneComposite',
+        code: [
+          scatteringUtilsCode,
+          atmosphereSourceIntegralCode,
+          sceneDepthReconstructionCode,
+          commonCode,
+          atmoLutCode,
+          weatherCode,
+          highCloudCode,
+          compositeCode,
+          sceneCompositeCode,
+        ].join('\n'),
+      });
+      const sceneOverMod = dev.createShaderModule({
+        label: 'ucSceneOver',
+        code: sceneOverCode,
+      });
+      const sceneCompositePipeLayout = dev.createPipelineLayout({
+        label: 'ucSceneCompositePipeLayout',
+        bindGroupLayouts: [sharedLayout, compositeMaterialLayout, this._sceneCompositeLayout],
+      });
+      const sceneOverPipeLayout = dev.createPipelineLayout({
+        label: 'ucSceneOverPipeLayout',
+        bindGroupLayouts: [emptyGroupLayout, emptyGroupLayout, this._sceneOverLayout],
+      });
+      sceneCompositePipePromise = dev.createRenderPipelineAsync({
+        label: 'ucSceneCompositePipeline',
+        layout: sceneCompositePipeLayout,
+        vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
+        fragment: {
+          module: sceneCompositeMod,
+          entryPoint: 'ucSceneCompositeFragmentMain',
+          constants: { UC_ENABLE_HIGH: 1, UC_ENABLE_HIGH_NEAR_SLAB: 1 },
+          targets: [{ format: 'rgba16float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      });
+      sceneOverPipePromise = dev.createRenderPipelineAsync({
+        label: 'ucSceneOverPipeline',
+        layout: sceneOverPipeLayout,
+        vertex: { module: bloomVertexModule, entryPoint: 'mzFullscreenUvVertexMain' },
+        fragment: {
+          module: sceneOverMod,
+          entryPoint: 'ucSceneOverFragmentMain',
+          targets: [{ format: 'rgba32float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      });
+    }
+
     const [
       skyP,
       airP,
@@ -1075,6 +1263,8 @@ export class UnifiedCloudRenderer {
       bloomDownP,
       bloomUpP,
       presentP,
+      sceneCompP,
+      sceneOverP,
     ] = await Promise.all([
       dev.createComputePipelineAsync({
         label: 'ucSkyViewPipeline',
@@ -1173,9 +1363,14 @@ export class UnifiedCloudRenderer {
         },
         primitive: { topology: 'triangle-list' },
       }),
+      sceneCompositePipePromise ?? Promise.resolve(undefined),
+      sceneOverPipePromise ?? Promise.resolve(undefined),
       atmoBakePromise,
       uploadAndMipPromise,
     ]);
+
+    this._sceneCompositePipeline = sceneCompP;
+    this._sceneOverPipeline = sceneOverP;
 
     this._skyViewPipeline = skyP;
     this._aerialPipeline = airP;
@@ -1984,7 +2179,62 @@ export class UnifiedCloudRenderer {
     return targets;
   }
 
+  private _clearSceneBindGroups(): void {
+    this._sceneCompositeDepthView = undefined;
+    this._sceneCompositeRealtimeGroups[0] = undefined;
+    this._sceneCompositeRealtimeGroups[1] = undefined;
+    this._sceneCompositeTeacherGroups[0] = undefined;
+    this._sceneCompositeTeacherGroups[1] = undefined;
+    this._sceneOverSourceView = undefined;
+    this._sceneOverGroup = undefined;
+  }
+
+  private _getSceneCompositeBindGroup(
+    targets: SizeTargets,
+    depthView: GPUTextureView,
+    index: 0 | 1,
+    isTeacher: boolean
+  ): GPUBindGroup {
+    if (this._sceneCompositeDepthView !== depthView) {
+      this._sceneCompositeDepthView = depthView;
+      this._sceneCompositeRealtimeGroups[0] = undefined;
+      this._sceneCompositeRealtimeGroups[1] = undefined;
+      this._sceneCompositeTeacherGroups[0] = undefined;
+      this._sceneCompositeTeacherGroups[1] = undefined;
+    }
+    const cache = isTeacher ? this._sceneCompositeTeacherGroups : this._sceneCompositeRealtimeGroups;
+    const cached = cache[index];
+    if (cached !== undefined) {
+      return cached;
+    }
+    const group = this.device.createBindGroup({
+      layout: this._sceneCompositeLayout!,
+      entries: [
+        { binding: 0, resource: isTeacher ? targets.teacherAccumView[index] : targets.histColorView[index] },
+        { binding: 1, resource: targets.histFrontView[index] },
+        { binding: 3, resource: depthView },
+      ],
+    });
+    cache[index] = group;
+    return group;
+  }
+
+  private _getSceneOverBindGroup(targets: SizeTargets, sourceColorView: GPUTextureView): GPUBindGroup {
+    if (this._sceneOverSourceView !== sourceColorView || this._sceneOverGroup === undefined) {
+      this._sceneOverSourceView = sourceColorView;
+      this._sceneOverGroup = this.device.createBindGroup({
+        layout: this._sceneOverLayout!,
+        entries: [
+          { binding: 0, resource: targets.hdrSceneView },
+          { binding: 1, resource: sourceColorView },
+        ],
+      });
+    }
+    return this._sceneOverGroup;
+  }
+
   private _releaseSizeTargets(): void {
+    this._clearSceneBindGroups();
     const t = this._targets;
     if (!t) {
       return;
@@ -2006,6 +2256,88 @@ export class UnifiedCloudRenderer {
     this._targets = undefined;
   }
 
+  /**
+   * Encode unified cloud passes directly into the host scene's sole GPUCommandEncoder without submitting.
+   * Callers must pair every invocation with {@link settleSceneFrame} once submission acceptance is known.
+   */
+  encodeSceneClouds(
+    encoder: GPUCommandEncoder,
+    targetView: GPUTextureView,
+    sourceColorView: GPUTextureView,
+    sceneDepthView: GPUTextureView,
+    width: number,
+    height: number,
+    camera: UnifiedCloudFrameCamera,
+    light: UnifiedCloudFrameLight,
+    settings: UnifiedCloudSettings,
+    colorScale: number,
+    timestampMs: number
+  ): void {
+    if (this._destroyed || width < 1 || height < 1) {
+      return;
+    }
+    if (this._sceneCompositePipeline === undefined || this._sceneOverPipeline === undefined) {
+      throw new Error('UnifiedCloudRenderer requires enableSceneIntegration: true for encodeSceneClouds.');
+    }
+    if (this._pendingCommit.active) {
+      this._rollbackPendingFrame();
+    }
+    const prepared = this._prepareFrameUniforms(width, height, camera, light, settings, timestampMs, colorScale);
+    this._encodeCoreCloudPasses(encoder, prepared, undefined);
+
+    const activeCompositeMaterialGroup = this._getMaterialBindGroup(
+      prepared.midAtlasId,
+      prepared.highAtlasId,
+      true
+    );
+    const layerGroup = this._getSceneCompositeBindGroup(
+      prepared.targets,
+      sceneDepthView,
+      prepared.isTeacher ? prepared.writeTeacher : prepared.writeHist,
+      prepared.isTeacher
+    );
+    {
+      const pass = encoder.beginRenderPass({
+        label: 'Unified cloud scene layer',
+        colorAttachments: [
+          { view: prepared.targets.hdrSceneView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
+        ],
+      });
+      pass.setPipeline(this._sceneCompositePipeline);
+      pass.setBindGroup(0, this._sharedGroup);
+      pass.setBindGroup(1, activeCompositeMaterialGroup);
+      pass.setBindGroup(2, layerGroup);
+      pass.draw(3);
+      pass.end();
+    }
+    {
+      const pass = encoder.beginRenderPass({
+        label: 'Unified cloud scene over',
+        colorAttachments: [
+          { view: targetView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
+        ],
+      });
+      pass.setPipeline(this._sceneOverPipeline);
+      pass.setBindGroup(0, this._emptyGroup);
+      pass.setBindGroup(1, this._emptyGroup);
+      pass.setBindGroup(2, this._getSceneOverBindGroup(prepared.targets, sourceColorView));
+      pass.draw(3);
+      pass.end();
+    }
+  }
+
+  /** Advance or revert pending temporal history, pose, and drift captured by {@link encodeSceneClouds}. */
+  settleSceneFrame(accepted: boolean): void {
+    if (!this._pendingCommit.active) {
+      return;
+    }
+    if (accepted) {
+      this._commitPendingFrame();
+    } else {
+      this._rollbackPendingFrame();
+    }
+  }
+
   /** Encode and submit one complete real frame using a single GPUCommandEncoder. */
   renderFrame(
     presentationView: GPUTextureView,
@@ -2019,7 +2351,243 @@ export class UnifiedCloudRenderer {
     if (this._destroyed || width < 1 || height < 1) {
       return;
     }
+    if (this._pendingCommit.active) {
+      this._rollbackPendingFrame();
+    }
     const cpuStart = performance.now();
+    const prepared = this._prepareFrameUniforms(width, height, camera, light, settings, timestampMs, undefined);
+    const { targets, isTeacher, writeHist, writeTeacher, midAtlasId, highAtlasId, activeCompositePipeline } =
+      prepared;
+    const secondaryMoonSkipped = this._pendingCommit.secondaryMoonSkipped;
+
+    // Choose a free timestamp slot (non-blocking; skips timing readback if ring is full).
+    let tsSlot: TimestampRingSlot | undefined;
+    if (this.timestampsSupported) {
+      const candidate = this._tsRing[this._tsCursor]!;
+      if (!candidate.pending) {
+        tsSlot = candidate;
+        tsSlot.mask = 0;
+        this._tsCursor = (this._tsCursor + 1) % TIMESTAMP_SLOTS;
+      }
+    }
+
+    const enc = this.device.createCommandEncoder({ label: 'ucFrameEncoder' });
+    this._encodeCoreCloudPasses(enc, prepared, tsSlot);
+
+    // 4. Composite sky + curved Earth + high/low clouds into exposure-scaled linear HDR target.
+    {
+      const pass = enc.beginRenderPass({
+        label: 'Unified cloud HDR composite',
+        colorAttachments: [
+          { view: targets.hdrSceneView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
+        ],
+        ...(tsSlot
+          ? {
+              timestampWrites: {
+                querySet: tsSlot.querySet,
+                beginningOfPassWriteIndex: 8,
+              },
+            }
+          : {}),
+      });
+      const activeCompositeMaterialGroup = this._getMaterialBindGroup(midAtlasId, highAtlasId, true);
+      pass.setPipeline(activeCompositePipeline);
+      pass.setBindGroup(0, this._sharedGroup);
+      pass.setBindGroup(1, activeCompositeMaterialGroup);
+      pass.setBindGroup(
+        2,
+        isTeacher ? targets.compositeTeacherGroups[writeTeacher] : targets.compositeRealtimeGroups[writeHist]
+      );
+      pass.draw(3);
+      pass.end();
+    }
+
+    // 5. Physical 6-level optical lens Bloom pyramid (1/2 -> 1/64 -> 1/2; strictly bypassed in unbiased Teacher MC mode).
+    if (!isTeacher) {
+      for (let lvl = 0; lvl < 6; lvl++) {
+        const pass = enc.beginRenderPass({
+          label: `Unified cloud bloom down ${lvl}`,
+          colorAttachments: [
+            { view: targets.bloomViews[lvl]!, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
+          ],
+        });
+        pass.setPipeline(lvl === 0 ? this._bloomPrefilterPipeline : this._bloomDownPipeline);
+        pass.setBindGroup(0, this._sharedGroup);
+        pass.setBindGroup(1, this._emptyGroup);
+        pass.setBindGroup(2, targets.bloomDownGroups[lvl]!);
+        pass.draw(3);
+        pass.end();
+      }
+      for (let step = 0; step < 5; step++) {
+        const dstLvl = 4 - step;
+        const pass = enc.beginRenderPass({
+          label: `Unified cloud bloom up ${dstLvl}`,
+          colorAttachments: [{ view: targets.bloomViews[dstLvl]!, loadOp: 'load', storeOp: 'store' }],
+        });
+        pass.setPipeline(this._bloomUpPipeline);
+        pass.setBindGroup(0, this._sharedGroup);
+        pass.setBindGroup(1, this._emptyGroup);
+        pass.setBindGroup(2, targets.bloomUpGroups[step]!);
+        pass.draw(3);
+        pass.end();
+      }
+    }
+
+    // 6. Final presentation pass (HDR scene + physical optical glare -> AgX / ACES / UE Filmic tone map + dither).
+    {
+      const pass = enc.beginRenderPass({
+        label: 'Unified cloud present',
+        colorAttachments: [
+          { view: presentationView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
+        ],
+        ...(tsSlot
+          ? {
+              timestampWrites: {
+                querySet: tsSlot.querySet,
+                endOfPassWriteIndex: 9,
+              },
+            }
+          : {}),
+      });
+      pass.setPipeline(this._presentPipeline);
+      pass.setBindGroup(0, this._sharedGroup);
+      pass.setBindGroup(1, this._emptyGroup);
+      pass.setBindGroup(2, targets.presentGroup);
+      pass.draw(3);
+      pass.end();
+      if (tsSlot) {
+        tsSlot.mask |= 1 << 4;
+      }
+    }
+
+    if (tsSlot && tsSlot.mask !== 0) {
+      enc.resolveQuerySet(tsSlot.querySet, 0, TIMESTAMP_QUERIES, tsSlot.resolveBuffer, 0);
+      enc.copyBufferToBuffer(tsSlot.resolveBuffer, 0, tsSlot.readBuffer, 0, TIMESTAMP_QUERIES * 8);
+    }
+
+    this.device.queue.submit([enc.finish()]);
+    const cpuEncodeMs = performance.now() - cpuStart;
+
+    // Advance history & proofs ONLY after queue.submit succeeded.
+    this._commitPendingFrame();
+
+    if (tsSlot && tsSlot.mask !== 0) {
+      tsSlot.pending = true;
+      tsSlot.frameIndex = this._frameIndex;
+      tsSlot.cpuEncodeMs = cpuEncodeMs;
+      tsSlot.teacherSamples = Math.floor(this._teacherSamples / 16);
+      tsSlot.secondaryMoonSkipped = secondaryMoonSkipped;
+      void tsSlot.readBuffer
+        .mapAsync(GPUMapMode.READ)
+        .then(() => {
+          if (this._destroyed) {
+            return;
+          }
+          const raw = new BigUint64Array(tsSlot.readBuffer.getMappedRange());
+          const delta = (bit: number, baseIdx: number): number => {
+            if ((tsSlot.mask & (1 << bit)) === 0) {
+              return 0;
+            }
+            const a = raw[baseIdx]!;
+            const b = raw[baseIdx + 1]!;
+            return b >= a ? Number(b - a) * 1e-6 : 0;
+          };
+          let minTs: bigint | undefined;
+          let maxTs: bigint | undefined;
+          for (let bit = 0; bit < 5; bit++) {
+            if ((tsSlot.mask & (1 << bit)) !== 0) {
+              const a = raw[bit * 2]!;
+              const b = raw[bit * 2 + 1]!;
+              if (minTs === undefined || a < minTs) {
+                minTs = a;
+              }
+              if (maxTs === undefined || b > maxTs) {
+                maxTs = b;
+              }
+            }
+          }
+          const atmosphereViewMs = delta(0, 0);
+          const cloudMarchMs = delta(1, 2);
+          const cloudResolveMs = delta(2, 4);
+          const teacherPassMs = delta(3, 6);
+          const compositeMs = delta(4, 8);
+          const totalGpuSpanMs =
+            minTs !== undefined && maxTs !== undefined && maxTs >= minTs ? Number(maxTs - minTs) * 1e-6 : 0;
+          tsSlot.readBuffer.unmap();
+          tsSlot.pending = false;
+
+          const snap: UnifiedCloudTimingSnapshot = Object.freeze({
+            timestampsSupported: true,
+            frameIndex: tsSlot.frameIndex,
+            submitFps: this._fpsEma,
+            cpuEncodeMs: tsSlot.cpuEncodeMs,
+            atmosphereViewMs,
+            cloudMarchMs,
+            cloudResolveMs,
+            compositeMs,
+            cloudTotalMs: cloudMarchMs + cloudResolveMs,
+            teacherPassMs,
+            teacherSamples: tsSlot.teacherSamples,
+            totalGpuSpanMs,
+            secondaryMoonSkipped: tsSlot.secondaryMoonSkipped,
+          });
+          this._latestTiming = snap;
+          for (const listener of this._timingListeners) {
+            listener(snap);
+          }
+        })
+        .catch(() => {
+          tsSlot.pending = false;
+        });
+    } else if (!this.timestampsSupported) {
+      const snap: UnifiedCloudTimingSnapshot = Object.freeze({
+        timestampsSupported: false,
+        frameIndex: this._frameIndex,
+        submitFps: this._fpsEma,
+        cpuEncodeMs,
+        atmosphereViewMs: 0,
+        cloudMarchMs: 0,
+        cloudResolveMs: 0,
+        compositeMs: 0,
+        cloudTotalMs: 0,
+        teacherPassMs: 0,
+        teacherSamples: Math.floor(this._teacherSamples / 16),
+        totalGpuSpanMs: 0,
+        secondaryMoonSkipped,
+      });
+      this._latestTiming = snap;
+    }
+  }
+
+  private _prepareFrameUniforms(
+    width: number,
+    height: number,
+    camera: UnifiedCloudFrameCamera,
+    light: UnifiedCloudFrameLight,
+    settings: UnifiedCloudSettings,
+    timestampMs: number,
+    overrideExposureScale: number | undefined
+  ): PreparedFrameEncode {
+    const p = this._pendingCommit;
+    p.prevLastTimestampMs = this._lastTimestampMs;
+    p.prevDriftX = this._driftMetresX;
+    p.prevDriftY = this._driftMetresY;
+    p.prevDriftZ = this._driftMetresZ;
+    p.prevMidDriftX = this._midDriftX;
+    p.prevMidDriftY = this._midDriftY;
+    p.prevMidDriftZ = this._midDriftZ;
+    p.prevHighDriftX = this._highDriftX;
+    p.prevHighDriftY = this._highDriftY;
+    p.prevHighDriftZ = this._highDriftZ;
+    p.prevHistValid = this._histValid;
+    p.prevTeacherSamples = this._teacherSamples;
+    p.prevParamMorphHold = this._paramMorphHold;
+    p.prevLastRadScale = this._lastRadScale;
+    p.prevHardResetKey = this._prevHardResetKey;
+    p.prevSoftParamKey = this._prevSoftParamKey;
+    p.prevTeacherKey = this._prevTeacherKey;
+    p.prevLightSig = this._prevLightSig;
+
     const spec = unifiedCloudQualitySpecs[settings.quality];
     const targets = this._ensureTargets(width, height, settings.quality);
 
@@ -2159,7 +2727,8 @@ export class UnifiedCloudRenderer {
         }
       }
     }
-    const exposureScale = 1.0 / (1.2 * Math.pow(2.0, ev100));
+    const exposureScale =
+      overrideExposureScale !== undefined ? overrideExposureScale : 1.0 / (1.2 * Math.pow(2.0, ev100));
 
     // Split structural history invalidation (camera/time teleport, tier/mode/regime switch, >2% radScale jump)
     // from continuous cloud parameter sliders & wind drift so temporal TAA stays ACTIVE while clouds morph or drift!
@@ -2850,18 +3419,42 @@ export class UnifiedCloudRenderer {
 
     this.device.queue.writeBuffer(this._uniformBuffer, 0, d);
 
-    // Choose a free timestamp slot (non-blocking; skips timing readback if ring is full).
-    let tsSlot: TimestampRingSlot | undefined;
-    if (this.timestampsSupported) {
-      const candidate = this._tsRing[this._tsCursor]!;
-      if (!candidate.pending) {
-        tsSlot = candidate;
-        tsSlot.mask = 0;
-        this._tsCursor = (this._tsCursor + 1) % TIMESTAMP_SLOTS;
-      }
-    }
+    const writeHist: 0 | 1 = this._histIndex === 0 ? 1 : 0;
+    const writeTeacher: 0 | 1 = this._teacherIndex === 0 ? 1 : 0;
+    p.active = true;
+    p.atmoSig = atmoSig;
+    p.mappedPosX = camera.mappedPosition[0];
+    p.mappedPosY = camera.mappedPosition[1];
+    p.mappedPosZ = camera.mappedPosition[2];
+    p.viewRot.set(camera.viewRotation);
+    p.proj.set(camera.projection);
+    p.lowActive = lowActive;
+    p.isTeacher = isTeacher;
+    p.writeHist = writeHist;
+    p.writeTeacher = writeTeacher;
+    p.secondaryMoonSkipped = secondaryMoonSkipped;
 
-    const enc = this.device.createCommandEncoder({ label: 'ucFrameEncoder' });
+    return {
+      targets,
+      atmoDirty,
+      lowActive,
+      teacherPipeline,
+      isTeacher,
+      midAtlasId,
+      highAtlasId,
+      writeHist,
+      writeTeacher,
+      activeCompositePipeline,
+    };
+  }
+
+  private _encodeCoreCloudPasses(
+    enc: GPUCommandEncoder,
+    prepared: PreparedFrameEncode,
+    tsSlot: TimestampRingSlot | undefined
+  ): void {
+    const { targets, atmoDirty, lowActive, teacherPipeline, midAtlasId, highAtlasId, writeHist, writeTeacher } =
+      prepared;
 
     // 1. Standard Atmosphere View LUTs (skyView + aerialPerspective; skipped when stationary).
     if (atmoDirty) {
@@ -2892,8 +3485,6 @@ export class UnifiedCloudRenderer {
     }
 
     const activeMaterialGroup = this._getMaterialBindGroup(midAtlasId, highAtlasId, false);
-    const writeHist: 0 | 1 = this._histIndex === 0 ? 1 : 0;
-    const writeTeacher: 0 | 1 = this._teacherIndex === 0 ? 1 : 0;
 
     if (lowActive && teacherPipeline) {
       // 2T. UNTIMED Physical Teacher Monte Carlo accumulation pass.
@@ -2945,7 +3536,7 @@ export class UnifiedCloudRenderer {
               }
             : {}),
         });
-        const useVdbPipeline = this._hasVdbAtlas && settings.vdbBlendWeight > 0.001;
+        const useVdbPipeline = this._hasVdbAtlas && this._uniformData[141]! > 0.001;
         const marchPipeline = useVdbPipeline
           ? (this._marchPipeline ?? this._marchPipelineNoVdb!)
           : (this._marchPipelineNoVdb ?? this._marchPipeline!);
@@ -3003,102 +3594,11 @@ export class UnifiedCloudRenderer {
         }
       }
     }
+  }
 
-    // 4. Composite sky + curved Earth + high/low clouds into exposure-scaled linear HDR target.
-    {
-      const pass = enc.beginRenderPass({
-        label: 'Unified cloud HDR composite',
-        colorAttachments: [
-          { view: targets.hdrSceneView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
-        ],
-        ...(tsSlot
-          ? {
-              timestampWrites: {
-                querySet: tsSlot.querySet,
-                beginningOfPassWriteIndex: 8,
-              },
-            }
-          : {}),
-      });
-      const activeCompositeMaterialGroup = this._getMaterialBindGroup(midAtlasId, highAtlasId, true);
-      pass.setPipeline(activeCompositePipeline);
-      pass.setBindGroup(0, this._sharedGroup);
-      pass.setBindGroup(1, activeCompositeMaterialGroup);
-      pass.setBindGroup(
-        2,
-        isTeacher ? targets.compositeTeacherGroups[writeTeacher] : targets.compositeRealtimeGroups[writeHist]
-      );
-      pass.draw(3);
-      pass.end();
-    }
-
-    // 5. Physical 6-level optical lens Bloom pyramid (1/2 -> 1/64 -> 1/2; strictly bypassed in unbiased Teacher MC mode).
-    if (!isTeacher) {
-      for (let lvl = 0; lvl < 6; lvl++) {
-        const pass = enc.beginRenderPass({
-          label: `Unified cloud bloom down ${lvl}`,
-          colorAttachments: [
-            { view: targets.bloomViews[lvl]!, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
-          ],
-        });
-        pass.setPipeline(lvl === 0 ? this._bloomPrefilterPipeline : this._bloomDownPipeline);
-        pass.setBindGroup(0, this._sharedGroup);
-        pass.setBindGroup(1, this._emptyGroup);
-        pass.setBindGroup(2, targets.bloomDownGroups[lvl]!);
-        pass.draw(3);
-        pass.end();
-      }
-      for (let step = 0; step < 5; step++) {
-        const dstLvl = 4 - step;
-        const pass = enc.beginRenderPass({
-          label: `Unified cloud bloom up ${dstLvl}`,
-          colorAttachments: [{ view: targets.bloomViews[dstLvl]!, loadOp: 'load', storeOp: 'store' }],
-        });
-        pass.setPipeline(this._bloomUpPipeline);
-        pass.setBindGroup(0, this._sharedGroup);
-        pass.setBindGroup(1, this._emptyGroup);
-        pass.setBindGroup(2, targets.bloomUpGroups[step]!);
-        pass.draw(3);
-        pass.end();
-      }
-    }
-
-    // 6. Final presentation pass (HDR scene + physical optical glare -> AgX / ACES / UE Filmic tone map + dither).
-    {
-      const pass = enc.beginRenderPass({
-        label: 'Unified cloud present',
-        colorAttachments: [
-          { view: presentationView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
-        ],
-        ...(tsSlot
-          ? {
-              timestampWrites: {
-                querySet: tsSlot.querySet,
-                endOfPassWriteIndex: 9,
-              },
-            }
-          : {}),
-      });
-      pass.setPipeline(this._presentPipeline);
-      pass.setBindGroup(0, this._sharedGroup);
-      pass.setBindGroup(1, this._emptyGroup);
-      pass.setBindGroup(2, targets.presentGroup);
-      pass.draw(3);
-      pass.end();
-      if (tsSlot) {
-        tsSlot.mask |= 1 << 4;
-      }
-    }
-
-    if (tsSlot && tsSlot.mask !== 0) {
-      enc.resolveQuerySet(tsSlot.querySet, 0, TIMESTAMP_QUERIES, tsSlot.resolveBuffer, 0);
-      enc.copyBufferToBuffer(tsSlot.resolveBuffer, 0, tsSlot.readBuffer, 0, TIMESTAMP_QUERIES * 8);
-    }
-
-    this.device.queue.submit([enc.finish()]);
-    const cpuEncodeMs = performance.now() - cpuStart;
-
-    // Advance history & proofs ONLY after queue.submit succeeded.
+  private _commitPendingFrame(): void {
+    const p = this._pendingCommit;
+    p.active = false;
     const now = performance.now();
     if (this._prevSubmitTime > 0) {
       const dtMs = Math.max(0.1, now - this._prevSubmitTime);
@@ -3106,22 +3606,22 @@ export class UnifiedCloudRenderer {
       this._fpsEma = this._fpsEma === 0 ? instFps : this._fpsEma * 0.9 + instFps * 0.1;
     }
     this._prevSubmitTime = now;
-
-    this._prevAtmoSig = atmoSig;
-    this._prevMappedPos = [camera.mappedPosition[0], camera.mappedPosition[1], camera.mappedPosition[2]];
+    this._prevAtmoSig = p.atmoSig;
+    this._prevMappedPos[0] = p.mappedPosX;
+    this._prevMappedPos[1] = p.mappedPosY;
+    this._prevMappedPos[2] = p.mappedPosZ;
     this._prevDriftMetresX = this._driftMetresX;
     this._prevDriftMetresY = this._driftMetresY;
     this._prevDriftMetresZ = this._driftMetresZ;
-    this._prevViewRot.set(camera.viewRotation);
-    this._prevProj.set(camera.projection);
+    this._prevViewRot.set(p.viewRot);
+    this._prevProj.set(p.proj);
     this._hasPrevPose = true;
-
-    if (lowActive) {
-      if (isTeacher) {
-        this._teacherIndex = writeTeacher;
+    if (p.lowActive) {
+      if (p.isTeacher) {
+        this._teacherIndex = p.writeTeacher;
         this._teacherSamples += 1;
       } else {
-        this._histIndex = writeHist;
+        this._histIndex = p.writeHist;
         this._histValid = true;
         this._phase = (this._phase + 1) & 1023;
         if (this._paramMorphHold > 0) {
@@ -3130,93 +3630,29 @@ export class UnifiedCloudRenderer {
       }
     }
     this._frameIndex += 1;
+  }
 
-    if (tsSlot && tsSlot.mask !== 0) {
-      tsSlot.pending = true;
-      tsSlot.frameIndex = this._frameIndex;
-      tsSlot.cpuEncodeMs = cpuEncodeMs;
-      tsSlot.teacherSamples = Math.floor(this._teacherSamples / 16);
-      tsSlot.secondaryMoonSkipped = secondaryMoonSkipped;
-      void tsSlot.readBuffer
-        .mapAsync(GPUMapMode.READ)
-        .then(() => {
-          if (this._destroyed) {
-            return;
-          }
-          const raw = new BigUint64Array(tsSlot.readBuffer.getMappedRange());
-          const delta = (bit: number, baseIdx: number): number => {
-            if ((tsSlot.mask & (1 << bit)) === 0) {
-              return 0;
-            }
-            const a = raw[baseIdx]!;
-            const b = raw[baseIdx + 1]!;
-            return b >= a ? Number(b - a) * 1e-6 : 0;
-          };
-          let minTs: bigint | undefined;
-          let maxTs: bigint | undefined;
-          for (let bit = 0; bit < 5; bit++) {
-            if ((tsSlot.mask & (1 << bit)) !== 0) {
-              const a = raw[bit * 2]!;
-              const b = raw[bit * 2 + 1]!;
-              if (minTs === undefined || a < minTs) {
-                minTs = a;
-              }
-              if (maxTs === undefined || b > maxTs) {
-                maxTs = b;
-              }
-            }
-          }
-          const atmosphereViewMs = delta(0, 0);
-          const cloudMarchMs = delta(1, 2);
-          const cloudResolveMs = delta(2, 4);
-          const teacherPassMs = delta(3, 6);
-          const compositeMs = delta(4, 8);
-          const totalGpuSpanMs =
-            minTs !== undefined && maxTs !== undefined && maxTs >= minTs ? Number(maxTs - minTs) * 1e-6 : 0;
-          tsSlot.readBuffer.unmap();
-          tsSlot.pending = false;
-
-          const snap: UnifiedCloudTimingSnapshot = Object.freeze({
-            timestampsSupported: true,
-            frameIndex: tsSlot.frameIndex,
-            submitFps: this._fpsEma,
-            cpuEncodeMs: tsSlot.cpuEncodeMs,
-            atmosphereViewMs,
-            cloudMarchMs,
-            cloudResolveMs,
-            compositeMs,
-            cloudTotalMs: cloudMarchMs + cloudResolveMs,
-            teacherPassMs,
-            teacherSamples: tsSlot.teacherSamples,
-            totalGpuSpanMs,
-            secondaryMoonSkipped: tsSlot.secondaryMoonSkipped,
-          });
-          this._latestTiming = snap;
-          for (const listener of this._timingListeners) {
-            listener(snap);
-          }
-        })
-        .catch(() => {
-          tsSlot.pending = false;
-        });
-    } else if (!this.timestampsSupported) {
-      const snap: UnifiedCloudTimingSnapshot = Object.freeze({
-        timestampsSupported: false,
-        frameIndex: this._frameIndex,
-        submitFps: this._fpsEma,
-        cpuEncodeMs,
-        atmosphereViewMs: 0,
-        cloudMarchMs: 0,
-        cloudResolveMs: 0,
-        compositeMs: 0,
-        cloudTotalMs: 0,
-        teacherPassMs: 0,
-        teacherSamples: Math.floor(this._teacherSamples / 16),
-        totalGpuSpanMs: 0,
-        secondaryMoonSkipped,
-      });
-      this._latestTiming = snap;
-    }
+  private _rollbackPendingFrame(): void {
+    const p = this._pendingCommit;
+    p.active = false;
+    this._lastTimestampMs = p.prevLastTimestampMs;
+    this._driftMetresX = p.prevDriftX;
+    this._driftMetresY = p.prevDriftY;
+    this._driftMetresZ = p.prevDriftZ;
+    this._midDriftX = p.prevMidDriftX;
+    this._midDriftY = p.prevMidDriftY;
+    this._midDriftZ = p.prevMidDriftZ;
+    this._highDriftX = p.prevHighDriftX;
+    this._highDriftY = p.prevHighDriftY;
+    this._highDriftZ = p.prevHighDriftZ;
+    this._histValid = p.prevHistValid;
+    this._teacherSamples = p.prevTeacherSamples;
+    this._paramMorphHold = p.prevParamMorphHold;
+    this._lastRadScale = p.prevLastRadScale;
+    this._prevHardResetKey = p.prevHardResetKey;
+    this._prevSoftParamKey = p.prevSoftParamKey;
+    this._prevTeacherKey = p.prevTeacherKey;
+    this._prevLightSig = p.prevLightSig;
   }
 
   destroy(): void {
@@ -3224,6 +3660,10 @@ export class UnifiedCloudRenderer {
       return;
     }
     this._destroyed = true;
+    this._pendingCommit.active = false;
+    this._clearSceneBindGroups();
+    this._sceneCompositePipeline = undefined;
+    this._sceneOverPipeline = undefined;
     this._marchWarmupPromise = undefined;
     this._compositeFullWarmupPromise = undefined;
     this._teacherPipeline = undefined;
