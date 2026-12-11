@@ -53,12 +53,10 @@ struct UcMarchOut {
     shallowRoots = ucSphereRoots(rayDir, uc.shell.y);
   }
 
-  // Short-circuit observer-inside check (WGSL select() does NOT short-circuit -> avoid evaluating weather on ground views!).
+  // Start directly in fine mode only when camera already resides inside the cloud band (exits to skip after 2 empty steps),
+  // avoiding a duplicate ucEvaluateShallowEnvelope inline tree ahead of the primary ray loop.
   let atObserverInside = interval.x <= 0.01 && !outsideShell;
-  var startInCloud = false;
-  if (interval.x <= 0.01) {
-    startInCloud = ucEvaluateShallowEnvelope(vec3f(0.0), uc.cameraUp.w, 0.0, 0.0, 0.0) > 0.0005;
-  }
+  let startInCloud = atObserverInside;
   let startNearStep = select(minStep + interval.x * 0.0020, minStep * 0.35, atObserverInside);
   let firstStep = min(clamp(startNearStep, minStep * 0.35, effMaxStep), chord);
 
@@ -88,10 +86,19 @@ struct UcMarchOut {
     highSunT = ucHighSunTransmittance(pSh, hSh, ucUnitUpAt(pSh), uc.sunDirLux.xyz);
   }
   let convSupp = ucConvectiveSuppression(highSunT);
+  // Single per-ray global weather fetch site refreshed every 2.4 km (0.9 km when a high-res regional overlay is resident).
+  let gCtxActive = uc.globalCloud.x > 0.5 && (uc.globalCloud.y > 0.005 || uc.globalCloud.z > 0.5);
+  let gCtxStepM = select(2400.0, 900.0, uc.globalRegionMeta.x > 0.5);
+  var gCtx = ucDefaultGlobalLowCtx();
+  var gCtxDist = -1.0e9;
 
   for (var i = 0u; i < maxSteps; i++) {
     if (rayT >= interval.y || T <= stopT) {
       break;
+    }
+    if (gCtxActive && abs(rayT - gCtxDist) >= gCtxStepM) {
+      gCtx = ucFetchGlobalLowCtx(ucUnitUpAt(rayDir * rayT));
+      gCtxDist = rayT;
     }
     let inFine = (stateBits & 1u) != 0u;
     let inFastSkip = (stateBits & 2u) != 0u;
@@ -182,7 +189,7 @@ struct UcMarchOut {
       let hP = uc.cameraUp.w + dhP;
       var shallowEnv = 0.0;
       if (!isUpper) {
-        shallowEnv = ucEvaluateShallowEnvelope(probePos, hP, dhP, probeT * uc.mapScale.w, probeT);
+        shallowEnv = ucEvaluateShallowEnvelope(probePos, hP, dhP, probeT * uc.mapScale.w, probeT, gCtx);
       }
       var hitHero = false;
       if (UC_ENABLE_VDB && vdbActive && insideHero && shallowEnv <= 0.0005 && probeT < 92000.0) {
@@ -205,7 +212,7 @@ struct UcMarchOut {
             let midPos = rayDir * midT;
             let dhM = ucHeightDelta(midPos);
             let hM = uc.cameraUp.w + dhM;
-            if (ucEvaluateShallowEnvelope(midPos, hM, dhM, midT * uc.mapScale.w, midT) > 0.0005) {
+            if (ucEvaluateShallowEnvelope(midPos, hM, dhM, midT * uc.mapScale.w, midT, gCtx) > 0.0005) {
               hiT = midT;
             } else {
               loT = midT;
@@ -251,7 +258,7 @@ struct UcMarchOut {
     let detMode = select(select(2u, 4u, reuseDeepLit && T < 0.08), 4u, inFastSkip);
 
     let checkVdb = UC_ENABLE_VDB && vdbActive && sampleT < 92000.0 && (h > uc.shell.y || prevInHero || sampleT >= heroFreeUntilT);
-    let primary = ucEvaluatePrimaryDensity(relPos, h, dh, effFootprint, sampleT, detMode, checkVdb, !reuseDeepLit, convSupp);
+    let primary = ucEvaluatePrimaryDensity(relPos, h, dh, effFootprint, sampleT, detMode, checkVdb, !reuseDeepLit, convSupp, gCtx);
     let eval = primary.eval;
     let curInHero = UC_ENABLE_VDB && (eval.inHeroBounds != 0u);
     stateBits = (stateBits & ~4u) | select(0u, 4u, curInHero);
@@ -281,7 +288,7 @@ struct UcMarchOut {
         let shJit = fract(shadowSeed + f32(i) * 0.38196601);
         scatterL = ucEvaluateAnalyticLighting(
           relPos, rayDir, h, dh, eval, effFootprint, shJit, T, highSunT,
-          primary.weather, primary.hasWeather
+          primary.weather, primary.hasWeather, gCtx
         );
         lastScatterL = scatterL;
         lastLitT = sampleT;
@@ -338,8 +345,7 @@ struct UcMarchOut {
   if (!isMoonOnly && ucHasGlobalHydro() && uc.globalCloud.z > 0.5) {
     let underBase = (1.0 - smoothstep(uc.shell.x - 100.0, uc.shell.y, uc.cameraUp.w)) * smoothstep(-0.06, 0.03, rayMu0);
     if (underBase > 0.001) {
-      let hitN = normalize(uc.cameraUp.xyz * (uc.planet.x + uc.cameraUp.w) + rayDir * min(frontM, 45000.0));
-      let stormAir = 0.5 * (ucGlobalStormFactor(uc.cameraUp.xyz) + ucGlobalStormFactor(hitN));
+      let stormAir = gCtx.hydroMod.w;
       let airShadow = underBase * stormAir * opacity;
       let overcastHaze = vec3f(mzLuma(air.inScatter)) * vec3f(0.81, 0.90, 1.08) * 0.34;
       effInScatter = mix(air.inScatter, overcastHaze, airShadow);

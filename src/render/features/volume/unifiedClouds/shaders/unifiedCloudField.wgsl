@@ -399,13 +399,12 @@ fn ucSamplePannusWeather(surfDelta: vec3f, n: vec3f, freqInt: f32) -> vec2f {
   return textureSampleLevel(ucWeatherTex, ucRepeatLinear, uv, 0.6).rg;
 }
 
-fn ucEvaluatePannusEnvelope(surfDelta: vec3f, n: vec3f, h: f32, distM: f32) -> f32 {
-  let gate = ucPannusBandGate(h, distM);
-  if (gate.y <= 0.005) {
+fn ucEvaluatePannusEnvelope(surfDelta: vec3f, n: vec3f, h: f32, distM: f32, pState: vec3f) -> f32 {
+  if (pState.x <= 0.01) {
     return 0.0;
   }
-  let pState = ucGlobalPannusState(n);
-  if (pState.x <= 0.01) {
+  let gate = ucPannusBandGate(h, distM);
+  if (gate.y <= 0.005) {
     return 0.0;
   }
   let w2 = ucSamplePannusWeather(surfDelta, n, 5.0);
@@ -426,14 +425,14 @@ fn ucEvaluatePannus(
   distM: f32,
   footprintM: f32,
   detailMode: u32,
-  peakBase: f32
+  peakBase: f32,
+  pState: vec3f
 ) -> vec2f {
-  let gate = ucPannusBandGate(h, distM);
-  if (gate.y <= 0.005) {
+  if (pState.x <= 0.01) {
     return vec2f(0.0);
   }
-  let pState = ucGlobalPannusState(n);
-  if (pState.x <= 0.01) {
+  let gate = ucPannusBandGate(h, distM);
+  if (gate.y <= 0.005) {
     return vec2f(0.0);
   }
   let zNorm = gate.x;
@@ -494,17 +493,17 @@ fn ucEvaluatePannus(
 }
 
 // Fast shallow-only envelope (used when hero bounding cylinders are already guarded by ucHeroUpperSkip DDA).
-fn ucEvaluateShallowEnvelope(relPos: vec3f, h: f32, dh: f32, footprintM: f32, distM: f32) -> f32 {
+fn ucEvaluateShallowEnvelope(relPos: vec3f, h: f32, dh: f32, footprintM: f32, distM: f32, gCtx: UcGlobalLowCtx) -> f32 {
   if (h < uc.shell.x - ucSubCloudPadM() - 20.0 || h > uc.shell.y) {
     return 0.0;
   }
   let n = ucUnitUpAt(relPos);
   let surfDelta = ucSurfaceDelta(relPos, dh);
-  let pannusEnv = ucEvaluatePannusEnvelope(surfDelta, n, h, distM);
+  let pannusEnv = ucEvaluatePannusEnvelope(surfDelta, n, h, distM, gCtx.fx.xyz);
   if (h < uc.shell.x - 240.0) {
     return pannusEnv;
   }
-  let weather = ucSampleMacroWeather(surfDelta, n, footprintM, distM);
+  let weather = ucSampleMacroWeatherWithCtx(surfDelta, n, footprintM, distM, gCtx);
   return max(ucDimensionalProfile(h, weather).x, pannusEnv);
 }
 
@@ -514,7 +513,8 @@ fn ucEvaluateMacroEnvelope(relPos: vec3f, h: f32, dh: f32, footprintM: f32, dist
   }
   let n = ucUnitUpAt(relPos);
   let surfDelta = ucSurfaceDelta(relPos, dh);
-  let pannusEnv = ucEvaluatePannusEnvelope(surfDelta, n, h, distM);
+  let gCtx = ucFetchGlobalLowCtx(n);
+  let pannusEnv = ucEvaluatePannusEnvelope(surfDelta, n, h, distM, gCtx.fx.xyz);
   if (h < uc.shell.x - 240.0) {
     return select(vec4f(0.0), vec4f(pannusEnv, 0.0, 0.85, 0.5), pannusEnv > 0.0005);
   }
@@ -525,7 +525,7 @@ fn ucEvaluateMacroEnvelope(relPos: vec3f, h: f32, dh: f32, footprintM: f32, dist
     return vec4f(heroSkip, 0.85, heroEnv * 0.75, 1.0);
   }
   // Check shallow macro weather FIRST inside the main layer — avoids running hero envelope loop when already inside a cloud bank!
-  let weather = ucSampleMacroWeather(surfDelta, n, footprintM, distM);
+  let weather = ucSampleMacroWeatherWithCtx(surfDelta, n, footprintM, distM, gCtx);
   let prof = ucDimensionalProfile(h, weather);
   let effCov = max(weather.coverage, weather.subCov);
   if (max(prof.x, pannusEnv) > 0.0005) {
@@ -576,7 +576,8 @@ fn ucEvaluateDensityCore(
   hasWeatherIn: bool,
   checkVdb: bool,
   withVdbShadow: bool,
-  convSupp: f32
+  convSupp: f32,
+  gCtx: UcGlobalLowCtx
 ) -> UcPrimaryDensity {
   let emptyW = UcMacroWeather(0.0, 0.0, 1.0, 0.0, 0.0, 0.0);
   let emptyE = UcDensityEval(0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 0u);
@@ -610,7 +611,7 @@ fn ucEvaluateDensityCore(
     if (hasWeatherIn) {
       weather = weatherIn;
     } else {
-      weather = ucSampleMacroWeather(surfDelta, n, footprintM, distM);
+      weather = ucSampleMacroWeatherWithCtx(surfDelta, n, footprintM, distM, gCtx);
     }
     weatherValid = true;
     let prof = ucDimensionalProfile(h, weather);
@@ -625,7 +626,7 @@ fn ucEvaluateDensityCore(
   let peakBase = UC_PEAK_SIGMA_BASE * uc.cloudShape.y;
   var pannus = vec2f(0.0);
   if (!aboveShallow && !solidHeroCore) {
-    pannus = ucEvaluatePannus(surfDelta, relPos, n, h, distM, footprintM, detailMode, peakBase);
+    pannus = ucEvaluatePannus(surfDelta, relPos, n, h, distM, footprintM, detailMode, peakBase, gCtx.fx.xyz);
   }
   let hasPannus = pannus.x > 1e-6;
   if (!hasHero && !hasShallow && !hasPannus) {
@@ -722,7 +723,7 @@ fn ucEvaluateDensityCore(
       let crownCarve = mix(1.0, 1.24, smoothstep(0.50, 0.92, effHf));
       let underSoftCarve = mix(1.0, 0.70, underZone);
       let rawCarveSoft = select(0.0, smoothstep(16000.0, 44000.0, camH), globalActive);
-      let orbCarveSoft = rawCarveSoft * select(1.0, ucGlobalDryHandoffScale(n), rawCarveSoft > 0.001);
+      let orbCarveSoft = rawCarveSoft * gCtx.macroA.w;
       let shapeAmt = clamp(
         uc.cloudShape.z * crownCarve * underSoftCarve * mix(1.0, 0.34, interiorCore) * mix(1.0, 0.28, orbCarveSoft),
         0.0,
@@ -867,10 +868,11 @@ fn ucEvaluatePrimaryDensity(
   detailMode: u32,
   checkVdb: bool,
   withVdbShadow: bool,
-  convSupp: f32
+  convSupp: f32,
+  gCtx: UcGlobalLowCtx
 ) -> UcPrimaryDensity {
   let emptyW = UcMacroWeather(0.0, 0.0, 1.0, 0.0, 0.0, 0.0);
-  return ucEvaluateDensityCore(relPos, h, dh, footprintM, distM, detailMode, emptyW, false, checkVdb, withVdbShadow, convSupp);
+  return ucEvaluateDensityCore(relPos, h, dh, footprintM, distM, detailMode, emptyW, false, checkVdb, withVdbShadow, convSupp, gCtx);
 }
 
 fn ucConvectiveSuppression(highSunTrans: f32) -> f32 {
@@ -892,7 +894,8 @@ fn ucEvaluateShadowSigma(
   sample3d: bool,
   weatherIn: UcMacroWeather,
   hasWeatherIn: bool,
-  convSupp: f32
+  convSupp: f32,
+  gCtx: UcGlobalLowCtx
 ) -> f32 {
   if (h < uc.shell.x - 260.0 || h > uc.shell.y || uc.cloudShape.y <= 0.0) {
     return 0.0;
@@ -901,7 +904,7 @@ fn ucEvaluateShadowSigma(
   if (!hasWeatherIn) {
     let n = ucUnitUpAt(relPos);
     let surfDelta = ucSurfaceDelta(relPos, dh);
-    weather = ucSampleShadowWeather(surfDelta, n, footprintM, distM);
+    weather = ucSampleShadowWeather(surfDelta, n, footprintM, distM, gCtx);
   }
   let prof = ucDimensionalProfile(h, weather);
   let dimProfile = prof.x;
@@ -1014,5 +1017,6 @@ fn ucEvaluateDensity(
   detailMode: u32
 ) -> UcDensityEval {
   let emptyW = UcMacroWeather(0.0, 0.0, 1.0, 0.0, 0.0, 0.0);
-  return ucEvaluateDensityCore(relPos, h, dh, footprintM, distM, detailMode, emptyW, false, true, detailMode == 2u, 0.0).eval;
+  let gCtx = ucFetchGlobalLowCtx(ucUnitUpAt(relPos));
+  return ucEvaluateDensityCore(relPos, h, dh, footprintM, distM, detailMode, emptyW, false, true, detailMode == 2u, 0.0, gCtx).eval;
 }

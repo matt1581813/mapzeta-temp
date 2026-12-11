@@ -61,7 +61,8 @@ fn ucShadowConeDepth(
   hasNearWeather: bool,
   allowFarOcc: bool,
   tauEarlyBreak: f32,
-  convSupp: f32
+  convSupp: f32,
+  gCtx: UcGlobalLowCtx
 ) -> vec2f {
   let rAxis = mzBasisRight(lightDir);
   let uAxis = cross(lightDir, rAxis);
@@ -106,7 +107,7 @@ fn ucShadowConeDepth(
     let sample3d = i < 5u;
     let probeFp = max(footprintM, select(24.0 + d * 0.04, footprintM, useFine));
     let reuseW = hasNearWeather && i <= 2u;
-    let s = ucEvaluateShadowSigma(q, h, dh, probeFp, length(q), useFine, sampleCurl, sample3d, nearWeather, reuseW, convSupp);
+    let s = ucEvaluateShadowSigma(q, h, dh, probeFp, length(q), useFine, sampleCurl, sample3d, nearWeather, reuseW, convSupp, gCtx);
     let contrib = s * widths[i];
     tauTotal += contrib;
     if (i < 3u) {
@@ -137,7 +138,7 @@ fn ucShadowConeDepth(
         let vertGate = smoothstep(deckBaseH, deckBaseH + 240.0, hFar) *
           smoothstep(deckTopH, deckTopH - 220.0, hFar) *
           smoothstep(midCloudH, midCloudH - 220.0, h0);
-        let covFar = ucFarDeckCoverage(qFar, dhFar, length(qFar));
+        let covFar = ucFarDeckCoverage(qFar, dhFar, gCtx);
         let solidDeck = smoothstep(0.38, 0.80, covFar) * vertGate;
         if (solidDeck > 0.01) {
           let farSpanM = min(5600.0, (deckTopH - hFar) / max(0.08, muL));
@@ -168,18 +169,19 @@ fn ucAnalyticOneLight(
   fineTaps: u32,
   highSunTrans: f32,
   nearWeather: UcMacroWeather,
-  hasNearWeather: bool
+  hasNearWeather: bool,
+  gCtx: UcGlobalLowCtx
 ) -> vec3f {
   if (lightLux <= 0.0) {
     return vec3f(0.0);
   }
   let muLight = dot(up, lightDir);
-  let storm = select(ucGlobalStormFactor(up), 0.0, isLunar);
+  let storm = select(gCtx.hydroMod.w, 0.0, isLunar);
   // Confine storm ambient/tint darkening strictly to lower/mid interiors so sunlit storm tops stay crisp bright white.
   let stormBase = storm * (1.0 - smoothstep(0.14, 0.54, eval.heightFrac));
   let directT = ucSampleTransmittance(hKm, muLight);
   let topProtect = smoothstep(0.28, 0.68, eval.heightFrac) * storm;
-  let midOverTrans = mix(ucGlobalMidOvercastTrans(up), 1.0, max(storm * 0.78, topProtect));
+  let midOverTrans = mix(gCtx.fx.w, 1.0, max(storm * 0.78, topProtect));
   let effHighSunTrans = select(highSunTrans * midOverTrans, 1.0, isLunar);
   let directRad = directT * lightColor * lightLux * effHighSunTrans;
   let skyUnit = ucSampleSkyIrradiance(hKm, muLight);
@@ -217,7 +219,7 @@ fn ucAnalyticOneLight(
       let tauBreak = select(42.0, 26.0, curT < 0.25);
       depthPair = ucShadowConeDepth(
         relPos, lightDir, footprintM, jitter, effTaps, fineTaps, nearWeather, hasNearWeather, !isLunar, tauBreak,
-        ucConvectiveSuppression(highSunTrans)
+        ucConvectiveSuppression(highSunTrans), gCtx
       ) * shallowFade;
     }
     let vdbLightMatch = (!isLunar && uc.sunDirLux.w > 0.0) || (isLunar && uc.sunDirLux.w <= 0.0);
@@ -388,7 +390,8 @@ fn ucEvaluateAnalyticLighting(
   curT: f32,
   highSunTrans: f32,
   nearWeather: UcMacroWeather,
-  hasNearWeather: bool
+  hasNearWeather: bool,
+  gCtx: UcGlobalLowCtx
 ) -> vec3f {
   let up = ucUnitUpAt(relPos);
   let hKm = max(0.01, h * 0.001);
@@ -405,7 +408,7 @@ fn ucEvaluateAnalyticLighting(
       0.0,
       ucEvaluateShadowSigma(
         qUp, hUp, dhUp, max(footprintM, 34.0), length(qUp), false, false, true, nearWeather, hasNearWeather,
-        ucConvectiveSuppression(highSunTrans)
+        ucConvectiveSuppression(highSunTrans), gCtx
       ),
       hUp <= uc.shell.y
     );
@@ -419,7 +422,7 @@ fn ucEvaluateAnalyticLighting(
     L += ucAnalyticOneLight(
       relPos, viewDir, up, hKm, dh, eval,
       uc.sunDirLux.xyz, uc.sunColor.rgb, uc.sunDirLux.w,
-      false, footprintM, jitter, curT, skyVis, tapCount, fineTaps, highSunTrans, nearWeather, hasNearWeather
+      false, footprintM, jitter, curT, skyVis, tapCount, fineTaps, highSunTrans, nearWeather, hasNearWeather, gCtx
     );
   }
   // Secondary lunar light is pre-culled on CPU during sunlit daytime (moonDirLux.w == 0).
@@ -427,7 +430,7 @@ fn ucEvaluateAnalyticLighting(
     L += ucAnalyticOneLight(
       relPos, viewDir, up, hKm, dh, eval,
       uc.moonDirLux.xyz, uc.moonColor.rgb, uc.moonDirLux.w,
-      true, footprintM, fract(jitter + 0.5), curT, skyVis, min(tapCount, 4u), 0u, 1.0, nearWeather, hasNearWeather
+      true, footprintM, fract(jitter + 0.5), curT, skyVis, min(tapCount, 4u), 0u, 1.0, nearWeather, hasNearWeather, gCtx
     );
   }
   return L;

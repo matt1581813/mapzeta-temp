@@ -1146,29 +1146,32 @@ fn ucEvalGlobalPlanetCloud(
     }
   }
 
-  // Blend the seamless global 4K orbital cloud shell underneath local volumetric/high-altitude cloud layers.
-  let globalGroundT = select(1.0e9, gnd.x, hitsGround);
-  let globalCloud = ucEvalGlobalPlanetCloud(
-    dir,
-    hitsGround,
-    globalGroundT,
-    skyTex.rgb,
-    lowFlagOn,
-    uc.highFlags.y > 0.5
-  );
-  if (globalCloud.a > 0.001) {
-    sceneL = globalCloud.rgb + sceneL * (1.0 - globalCloud.a);
-  }
-
-  // Composite sky/ground, exact distance-sorted analytic high-altitude cloud shells, and lower volumetric clouds.
   // Smoothly close the final ~1.5 FP16 ULPs below alpha=1.0 (tau >= 7) so a 200x brighter dusk/sunrise
   // horizon sky cannot bleed a razor horizontal line through completely opaque shadowed thunderheads,
   // while leaving all physical translucent cloud edges (cldA <= 0.993) 100% untouched.
   let skyTrans = (1.0 - cldA) * smoothstep(0.9992, 0.993, cldA);
+  let lowFullyOpaque = lowEnabled && skyTrans <= 0.0002;
+  // Blend the seamless global 4K orbital cloud shell underneath local volumetric/high-altitude cloud layers.
+  if (!lowFullyOpaque) {
+    let globalGroundT = select(1.0e9, gnd.x, hitsGround);
+    let globalCloud = ucEvalGlobalPlanetCloud(
+      dir,
+      hitsGround,
+      globalGroundT,
+      skyTex.rgb,
+      lowFlagOn,
+      uc.highFlags.y > 0.5
+    );
+    if (globalCloud.a > 0.001) {
+      sceneL = globalCloud.rgb + sceneL * (1.0 - globalCloud.a);
+    }
+  }
+
+  // Composite sky/ground, exact distance-sorted analytic high-altitude cloud shells, and lower volumetric clouds.
   var hdr: vec3f;
   var highTrans = 1.0;
   var totalCloudTrans = skyTrans * (1.0 - ovcSeal);
-  if (highActive) {
+  if (highActive && !(lowFullyOpaque && uc.cameraUp.w < uc.shell.y)) {
     let isLowTier = uc.phase.z > 2.5 && uc.marchA.x < 70.0;
     let lowOpaque = lowEnabled && skyTrans <= 0.002;
     let groundT = select(2000000.0, gnd.x, hitsGround);

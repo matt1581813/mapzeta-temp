@@ -82,28 +82,34 @@ fn ucLoadSceneDenoisedCloud(px: vec2i) -> vec4f {
     }
   }
 
-  // Sample sky-view path radiance strictly for premultiplied upper-air in-scattering inside cloud layers
-  // (never written to clear pixels; main scene AtmosphereComposite already renders sky, globe, sun, and moon).
-  let skyL = ucSampleSkyView(dir).rgb;
+  let lowTrans = (1.0 - cldA) * smoothstep(0.9992, 0.993, cldA);
+  let lowFullyOpaque = lowEnabled && lowTrans <= 0.0002;
+  let needHigh = highActive && !(lowFullyOpaque && uc.cameraUp.w < uc.shell.y);
 
   var cloudRgb = vec3f(0.0);
   var cloudTrans = 1.0;
-  let globalCloud = ucEvalGlobalPlanetCloud(
-    dir,
-    hitsGround,
-    opaqueDistM,
-    skyL,
-    lowFlagOn,
-    uc.highFlags.y > 0.5
-  );
-  if (globalCloud.a > 0.001) {
-    let ga = clamp(globalCloud.a, 0.0, 1.0);
-    cloudRgb = globalCloud.rgb;
-    cloudTrans = 1.0 - ga;
+  // Sample sky-view radiance and orbital cloud shells only when not completely occluded by the lower volumetric deck.
+  var skyL = vec3f(0.0);
+  if (!lowFullyOpaque || needHigh) {
+    skyL = ucSampleSkyView(dir).rgb;
+  }
+  if (!lowFullyOpaque) {
+    let globalCloud = ucEvalGlobalPlanetCloud(
+      dir,
+      hitsGround,
+      opaqueDistM,
+      skyL,
+      lowFlagOn,
+      uc.highFlags.y > 0.5
+    );
+    if (globalCloud.a > 0.001) {
+      let ga = clamp(globalCloud.a, 0.0, 1.0);
+      cloudRgb = globalCloud.rgb;
+      cloudTrans = 1.0 - ga;
+    }
   }
 
-  let lowTrans = (1.0 - cldA) * smoothstep(0.9992, 0.993, cldA);
-  if (highActive) {
+  if (needHigh) {
     let isLowTier = uc.phase.z > 2.5 && uc.marchA.x < 70.0;
     let lowOpaque = lowEnabled && lowTrans <= 0.002;
     let shellGroundT = select(2000000.0, opaqueDistM, hitsGround);
