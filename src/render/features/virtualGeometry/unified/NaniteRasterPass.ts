@@ -327,8 +327,12 @@ export class NaniteRasterPass {
     const b = this._backend;
     const collectLayout = await b.bindGroupLayouts.getOrCreate({
       entries: [
-        ...[0, 1, 2].map((binding) => ({ binding, visibility: 2, buffer: { type: 'storage' as const } })),
-        { binding: 3, visibility: 2, texture: { sampleType: 'depth' as const } },
+        ...[0, 1, 2, 3, 4].map((binding) => ({
+          binding,
+          visibility: 2,
+          buffer: { type: 'storage' as const },
+        })),
+        { binding: 5, visibility: 2, texture: { sampleType: 'depth' as const } },
       ],
     });
     const pipelineLayout = await b.pipelineLayouts.getOrCreate([

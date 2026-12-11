@@ -3,8 +3,9 @@
 > 状态记录（2026-12-11）：
 > - **`Opaque-1`（已完成，tag `v0.6.0-nanite-opaque1`）**：UE 5.9 自适应 1–3 层 `NodeCull` + Two-Pass Reverse-Z HZB + 无条件步进水位线，全景 `orbit_raf` 不透明耗时 `0.5221 ms`。
 > - **`Opaque-2`（已完成，tag `v0.6.0-nanite-opaque2`）**：经实测调整为硬件 `RenderBundle` 直写 `r32uint` Visibility Buffer + `O(1)` 位移 `8×8` tile 分类 + 3-bank 延迟解析与 `1px` Pick（`orbit_raf` `0.5897 ms`、`near_raf` `0.8885 ms`、`GPU 61%`、峰值缓冲记账 `297.67 MB`）。
-> - **当前阶段（已完成 `Opaque-3`，tag `v0.6.0-nanite-opaque3`）**：`4 MiB` 合并 staging、每帧上传字节硬预算、4096-slot GPU 优先级反馈哈希表与池水位 `< 85%` `15,000 ms` 滞回 / 页级 LRU。
-> - **下一步 / 现阶段进行中（`Glass-1`）**：半透明 `NativeGlassOit` 专题优化（Early-Z 硬件剔除、`16×16` 稀疏 Tile 驱动、自清理零全屏清空、`144 B` 紧致排序与 Fast-path），及随后的 `M4` 默认切换（`naniteUnified = true`）与旧管线清理。
+> - **`Opaque-3`（已完成，tag `v0.6.0-nanite-opaque3`）**：`4 MiB` 合并 staging、每帧上传字节硬预算、4096-slot GPU 优先级反馈哈希表、3 槽反馈环与池水位 `< 85%` `15,000 ms` 滞回 / 页级 LRU。
+> - **`Glass-1`（已通过 RTX 4080 实机验收，待打标）**：半透明 `NativeGlassOit` 改用 `16×16` 稀疏瓦片 `drawIndirect`、显式 `textureLoad(opaqueDepth)` 提前剔除、稳态自清理 `heads`/`tileSeen`（零全屏清零）、1–2 层快路径与 `144 B` 紧致 12 层排序；`orbit_raf` 半透明耗时 `0.1638 ms`、`near_raf` `0.3241 ms`（降幅约 **70%**）。
+> - **下一步规划**：可选玻璃双面审计与 16 层 / 动态 `nodes` 扩容加固、`Glass-1` 提交打标、`M4` 默认切换（`naniteUnified = true`），以及面向大量叶片 / 粒子的高过绘分桶管线接入。
 > - **隔离约定**：在 `Opaque-1 → Opaque-3` 全部完成真机验收前，[ModelCollection.ts](../src/render/features/model/ModelCollection.ts) 中 `naniteUnified` 保持默认 `false`；不修改 MZTT/MZFT 资产格式、Resource Worker、缓存及跨 Worker `MessagePort` 协议；Scene Worker 独占渲染。
 
 ---
@@ -66,3 +67,54 @@
   - `near_20hz`：`pageTranscode` dispatch `1154 → 177`（`-84.7%`），`maxMs` `42.1 → 21.9 ms`，`tileRetires` `2 → 0`，`writeBuffer` `1276.1 → 347.17 KB/帧`，`238.32 FPS`。
   - `near_raf`：`pageTranscode` dispatch `927 → 15`（`-98.4%`，严格 `1×/帧`），`maxMs` `21.3 → 6.7 ms`，`tileRetires` `2 → 0`，`writeBuffer` `848.1 → 69.93 KB/帧`，`239.97 FPS`。
   - `rotate_raf`：HTTP 206 重拉 `39 → 2`（`-94.9%`），`239.41 FPS`。
+
+### 3.4 `Glass-1` · 半透明稀疏瓦片精确链表 OIT（已验收，待打标）
+
+- **D3D12 / WebGPU UAV Late-Z 关键机制与显式剔除**（[nativeGlassCollect.wgsl](../src/render/features/virtualGeometry/shaders/nativeGlassCollect.wgsl)、[NativeGlassOit.ts](../src/render/features/virtualGeometry/NativeGlassOit.ts)、[NaniteRasterPass.ts](../src/render/features/virtualGeometry/unified/NaniteRasterPass.ts)）：
+  - 实测确认在 Windows D3D12 / Dawn 下，含 `var<storage, read_write>`（UAV）原子写与 `discard` 的片元着色器无法启用 `[earlydepthstencil]`：若撤销 `textureLoad(opaqueDepth)` 改用只读硬件 `depthStencilAttachment`（`depthReadOnly: true`），深度测试会退化为 **Late-Z**，导致被不透明墙体遮挡的背面玻璃在丢弃前已完成 `atomicAdd`/`atomicExchange` 写入（实测 `collect` 耗时翻 3 倍 `0.1077 → 0.3579 ms`、节点膨涨至 `3.18M`、混凝土出现 `40/55` 蓝边穿透）。
+  - 因此 `collectFragment` 必须无 `depthStencil`，先执行 `xy >= dims || color.a <= 0.0 || pixel.z < textureLoad(opaqueDepth, vec2i(xy), 0)` 提前 `discard`，再执行链表原子写入。
+- **`16×16` 稀疏瓦片调度与稳态零清空**：
+  - 首写像素（`old == 0u`）原子登记 `tileSeen[tileId]`，将非空瓦片追加至 `activeTiles` 并递增 `counters[2]`；顶点着色器 `tileQuad` 配合 `drawIndirect(screen.counters, 4)` 仅光栅化有玻璃的 `16×16` 瓦片。
+  - `resolveGlass` 入口在 `link == 0u` 判退前于 `(xy.x & 15u) == 0u && (xy.y & 15u) == 0u` 原位清零 `tileSeen[tileId]`，并对活跃像素自清理 `heads[pIdx] = 0u`；稳态帧跳过对 `heads` / `tileSeen` 的全缓冲 `clearBuffer`，每帧仅 `copyBufferToBuffer` 重置 `20 B` 计数器（若跳过 `resolve()` 则下帧自动回退全清）。
+- **快路径、紧致排序与显存收敛**：
+  - 1–2 层像素走零数组快路径；3 层以上改为仅存 `depths[12] + packedRg[12] + packedBa[12]`（`144 B`，可扩至 16 层 `192 B`；原 32 层为 `640 B`），第 12 层之后折叠进 `tailColor` 尾部吸收，并保留 `nearestDepth` 供 `TemporalSurfaceShaders.translucentFragment` 写入运动向量；`MAX_OIT_NODES` 从 `8M` 收紧至 `4M`（约节省 `61 MiB` 显存）。
+- **实测结果（RTX 4080，`2561×1440`）**：`0` 报错 / `0` 泄漏；`ge50ms = 0`；关 TAA Pick `18/18`；TAA 3 次重访 `0` 差异；`postDestroyBuffers` 全归 `0`。
+  - 半透明总耗时（`MZTT transparent clusters + MZTT transparent color and temporal coverage`）：
+    - `still`：`0.5856 → 0.1707 ms`（`-70.9%`，Resolve `0.5098 → 0.0188 ms`）；
+    - `orbit_raf`：`0.5514 → 0.1638 ms`（`-70.3%`，已快于 UE 5.9 默认 `RenderTranslucency` `0.1795 ms`）；
+    - `near_raf`：`1.0876 → 0.3241 ms`（`-70.2%`，`near_raf` `fps-gpu` 由 `229.65 FPS` 恢复至 `240.01 FPS`）。
+  - 稀疏瓦片与节点实采：`whole_tower` 活跃瓦片 `1,552 / 14,490`（`10.71%`）、节点 `509,623`；`lower_side` 活跃瓦片 `5,739 / 14,490`（`39.61%`）、节点 `1,840,769`（低于 `4,000,000` 上限，无溢出）。
+  - 视觉对比 `Opaque-3` 非 HUD 像素：`whole_tower` `>5/255` 差异仅 `0.002%`、`mean = 0.6365`；`lower_side` `>5/255` 差异仅 `0.056%`、`mean = 0.759`。
+
+---
+
+## 4. 半透明渲染选型、UE 5.9 `AVBOIT` 对比与大量叶片（Foliage）高过绘架构约定
+
+### 4.1 MapZeta `Glass-1` vs UE 5.9 正式版半透明管线
+
+依据 UE 5.9.0 正式版源码（`Engine/Source/Runtime/Renderer/Private/OIT/AVBOIT.md`、`Nanite/NaniteTranslucency.cpp`、`Shaders/Private/OITCommon.ush`）及项目[透明对照计划](naniteTransparencyComparisonPlan.md)：
+- UE 5.9 通过 `r.OIT.Method` 支持三档：`0`（传统物体级排序，即[九段基线](naniteNineDefaultResults.md)中的 `0.1795 ms`，`AVBOIT = 0`）、`2`（MLAB，强依赖硬件 **ROV**，WebGPU 1.0 Core 不支持）、`1`（默认 **AVBOIT**，SIGGRAPH 2025 自适应体素 OIT，共 6 步：GPU depth-warp LUT → `1/8` 分辨率消光 splat → Async Compute 3D 积分 → `16×16` 零透射早退深度 → 全分辨率 3×`R11G11B10` MRT → Dual-Source Blending 合成）。
+- **结论**：对于 MapZeta 的建筑幕墙、水体、BIM/CAD 玻璃外壳等中低层数（`1–16` 层）硬表面半透明场景，**`Glass-1` 的稀疏瓦片逐像素精确链表 OIT 更优**：
+  1. **画质与边缘锐度**：全分辨率逐像素精确排序，无 `AVBOIT` 的体素近似问题（同深度切片退化混合、`8×8` Froxel 边界渗色、相机进入大包围盒内自适曲线失效，以及实测多层颜色夹具差 `1/48/48`）；
+  2. **TAA 兼容**：Resolve 直接提供精确 `nearestDepth` 供 `temporalStaticGlassOutput` 使用；
+  3. **WebGPU 1.0 Core 契合度**：仅需 `Collect + 稀疏 drawIndirect Resolve` 2 个 Pass，不依赖 Async Compute 重叠隐藏开销、SM6 WaveMerge 原子归并及 Dual-Source Blending，且在整栋场景下已取得 `0.1638 ms` 优于 UE 无 OIT 基线（`0.1795 ms`）。
+
+### 4.2 高过绘边界约束（为何仅限制 Resolve 为 16 层不够）
+
+- **约束本质**：即使将 `resolveGlass` 排序上限设为 16 层（寄存器从 12 层 `144 B` 微增至 `192 B` 仍很轻量），若极端场景出现每像素 `50–200` 层叠加过绘（如密集半透明叶片、烟雾、粒子）：
+  1. `collectFragment` 仍会在链表尾插入前对所有 `200` 个片元执行 `atomicAdd`，迅速耗尽固定容量的 `nodes` 池并在溢出后 `discard` 丢失前景表面；
+  2. `resolveGlass` 仍必须沿 `node.next` 指针追完全部 `200` 个节点，导致长链表指针跳转与带宽雪崩。
+
+### 4.3 后续海量叶片（Foliage）与高过绘场景的架构落地约定
+
+为支撑后续大规模植被叶片资产接入，统一遵守以下分桶与防溢出准则，严禁让百层叶片拥塞进玻璃 OIT 链表：
+
+1. **实模叶片与 Alpha-Test 叶片优先走不透明 / Masked Nanite 主链路（核心准则）**：
+   - 带枝干、三维实模叶片或 `alphaMode = MASK`（二值裁剪 / Alpha-to-Coverage + TAA 抗锯齿）的树叶**必须**归入不透明 Nanite VisBuffer 与深度流程。
+   - 收益：免费继承 Two-Pass Reverse-Z HZB 遮挡剔除、Cluster 级 LOD、`r32uint` 高效硬件光栅与正常运动向量 TAA，**零 OIT 节点分配、无过绘排序负担**。
+2. **真·高过绘柔边半透明（Soft Foliage / 花瓣 / 烟雾 / 粒子）独立分桶**：
+   - 若少量植物资产必须使用多层软边缘半透明贴图混合（且存在大量叠层），**不写入 `NativeGlassOit` 链表**，应单独建立低成本的 **WBOIT（Weighted Blended OIT，单 Pass 硬件加性混合 `accum` + `reveal`，零原子操作、零节点池、内存与耗时对叠层数 $O(1)$ 恒定）** 渲染桶；待未来需要彩色穿透染色时再扩展轻量 Froxel VBOIT（同样复用不透明深度，禁用 `SceneColor` 折射采样）。
+3. **硬表面精确链表 OIT 自身抗溢出加固路线**：
+   - **排序层数与动态池容量**：硬表面 OIT 可按需由 `12` 层微调至 **`16` 层**（`192 B`）；将 `nodes` 池由固定上限改为 **按需 `2×` 弹性扩容**（如起步 `1M` 节点 = `16 MiB`，发生溢出时下一帧自动扩至 `8M`），既减少闲置显存又避免突发溢出；
+   - **链表 + WBOIT 混合兜底 / 远端截断（可选扩展）**：若将来仍出现几十层玻璃叠加走廊，可对 `NativeGlassOit` 增加每像素节点计数上限（如 `≤ 16`）：超出 `16` 节点或池满后不再 `discard`，改落入硬件加性 WBOIT 兜底附件合成背景尾层；或配合粗略由近及远提交及 per-pixel `atomicMin` 记录最远保留深度实现超出层提前早退；
+   - **玻璃双面审计待办**：后续择机对 9 段中国尊玻璃组件做一次 `doubleSided` 几何属性审计与背面剔除 A/B 实验（核实是闭合双壁薄盒还是单面薄片，以决定是否还能进一步裁剪玻璃 collect 开销）。

@@ -14,19 +14,28 @@ import { TemporalSurfaceShaders } from '../temporalReconstruction/TemporalSurfac
 import type { TemporalHistory } from '../temporalReconstruction/TemporalHistory.js';
 
 type Pipelines = PipelineHandle<GPURenderPipeline>[];
+const OIT_TILE_SHIFT = 4;
+const OIT_TILE_SIZE = 1 << OIT_TILE_SHIFT;
+const MAX_OIT_NODES = 4_000_000;
+
 interface Screen {
   bundles: WeakMap<NativeGpuClusterRaster, { banks: number; bundles: GPURenderBundle[] }>[];
   depth: SceneDepthSnapshot;
   buffers: GPUBuffer[];
+  counters: GPUBuffer;
+  initCounters: GPUBuffer;
+  heads: GPUBuffer;
+  tileSeen: GPUBuffer;
   collect: GPUBindGroup;
   resolve: GPUBindGroup;
   color: GPURenderPassColorAttachment;
   pass: GPURenderPassDescriptor;
+  resolvePass: GPURenderPassDescriptor;
   coveragePass: GPURenderPassDescriptor | undefined;
   motionView: GPUTextureView | undefined;
 }
 
-/** One fragment list for the visible tiles. Geometry selection remains in the Nanite owners. */
+/** One sparse-tile fragment list for visible tiles with Early-Z rejection and self-clearing resolve. */
 export class NativeGlassOit {
   private readonly _modules: ShaderModuleHandle[] = [];
   private readonly _pipelines: Pipelines = [];
@@ -34,6 +43,7 @@ export class NativeGlassOit {
   private _resolveLayout!: GPUBindGroupLayout;
   private _screen: Screen | undefined;
   private _variant = 0;
+  private _needsFullClear = true;
 
   private constructor(private readonly _backend: WebGPUBackend) {}
 
@@ -63,16 +73,15 @@ export class NativeGlassOit {
     const group = (entries: GPUBindGroupLayoutEntry[]) => b.bindGroupLayouts.getOrCreate({ entries });
     const empty = await group([]);
     const collect = await group([
-      ...[0, 1, 2].map((binding) => ({ binding, visibility: f, buffer: { type: 'storage' as const } })),
-      { binding: 3, visibility: f, texture: { sampleType: 'depth' } },
+      ...[0, 1, 2, 3, 4].map((binding) => ({ binding, visibility: f, buffer: { type: 'storage' as const } })),
+      { binding: 5, visibility: f, texture: { sampleType: 'depth' } },
     ]);
     const resolve = await group([
-      ...[0, 1].map((binding) => ({
-        binding,
-        visibility: f,
-        buffer: { type: 'read-only-storage' as const },
-      })),
-      { binding: 2, visibility: f, texture: { sampleType: 'depth' } },
+      { binding: 0, visibility: f, buffer: { type: 'storage' as const } },
+      { binding: 1, visibility: f, buffer: { type: 'read-only-storage' as const } },
+      { binding: 2, visibility: f, buffer: { type: 'storage' as const } },
+      { binding: 3, visibility: v, buffer: { type: 'read-only-storage' as const } },
+      { binding: 4, visibility: v | f, buffer: { type: 'uniform' as const, minBindingSize: 16 } },
     ]);
     this._collectLayout = collect.layout;
     this._resolveLayout = resolve.layout;
@@ -115,13 +124,13 @@ export class NativeGlassOit {
       ['collectIndexed', 'collectCluster'],
       collectSource
     );
-    const fv = await acquire('glassOit.fullscreen', 'vertex', ['fullscreen'], resolveSource);
+    const fv = await acquire('glassOit.tileQuad', 'vertex', ['tileQuad'], resolveSource);
     const fr = await acquire('glassOit.resolve', 'fragment', ['resolveGlass'], resolveSource);
     const coverage = await acquire(
       'glassOit.resolveTemporal',
       'fragment',
       ['resolveGlass'],
-      TemporalSurfaceShaders.translucentFragment(resolveSource, 'depths[0]')
+      TemporalSurfaceShaders.translucentFragment(resolveSource, 'nearestDepth')
     );
     for (const format of [b.format, 'rgba16float'] as const) {
       for (const isCluster of [false, true]) {
@@ -161,7 +170,7 @@ export class NativeGlassOit {
         this._pipelines.push(
           await b.pipelineCompiler.acquireRender({
             layout: composite,
-            vertex: { module: fv, entryPoint: 'fullscreen' },
+            vertex: { module: fv, entryPoint: 'tileQuad' },
             fragment: {
               module: fragment,
               entryPoint: 'resolveGlass',
@@ -184,8 +193,12 @@ export class NativeGlassOit {
       this._resize(depth, view);
     }
     const screen = this._screen!;
-    encoder.clearBuffer(screen.buffers[0]!);
-    encoder.clearBuffer(screen.buffers[2]!);
+    if (this._needsFullClear) {
+      encoder.clearBuffer(screen.heads);
+      encoder.clearBuffer(screen.tileSeen);
+    }
+    this._needsFullClear = true;
+    encoder.copyBufferToBuffer(screen.initCounters, 0, screen.counters, 0, 20);
     this._variant = format === 'rgba16float' ? 8 : 0;
     screen.color.view = view;
     return encoder.beginRenderPass(screen.pass);
@@ -234,12 +247,13 @@ export class NativeGlassOit {
         colorAttachments: [screen.color, { view: motionView, loadOp: 'load', storeOp: 'store' }],
       };
     }
-    // The sorted OIT list supplies the nearest contributing fixed-world glass surface.
-    const pass = encoder.beginRenderPass(history ? screen.coveragePass! : screen.pass);
+    // The sorted sparse-tile OIT list supplies the nearest contributing fixed-world glass surface.
+    const pass = encoder.beginRenderPass(history ? screen.coveragePass! : screen.resolvePass);
     pass.setPipeline(this._pipelines[this._variant + (history ? 7 : 6)]!.pipeline!);
     pass.setBindGroup(0, screen.resolve);
-    pass.draw(3);
+    pass.drawIndirect(screen.counters, 4);
     pass.end();
+    this._needsFullClear = false;
     if (history) {
       history.currentHasTranslucency = true;
     }
@@ -247,42 +261,117 @@ export class NativeGlassOit {
   private _resize(depth: SceneDepthSnapshot, view: GPURenderPassColorAttachment['view']): void {
     this.releaseScreen();
     const b = this._backend;
-    const pixels = depth.width * depth.height;
+    const width = depth.width;
+    const height = depth.height;
+    const tilesX = Math.ceil(width / OIT_TILE_SIZE);
+    const tilesY = Math.ceil(height / OIT_TILE_SIZE);
+    const tileCount = Math.max(1, tilesX * tilesY);
+    const pixels = Math.max(1, width * height);
     const nodes = Math.min(
-      8_000_000,
-      pixels * 4,
+      MAX_OIT_NODES,
+      pixels * 2,
       Math.floor(Math.min(b.device.limits.maxBufferSize, b.device.limits.maxStorageBufferBindingSize) / 16)
     );
     const buffers: GPUBuffer[] = [];
     try {
-      for (const [name, size, usage] of [
-        ['heads', pixels * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST],
-        ['nodes', nodes * 16, GPUBufferUsage.STORAGE],
-        ['allocation count', 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC],
-      ] as const) {
-        buffers.push(b.createBufferResource({ label: 'Scene glass OIT ' + name, size, usage }));
-      }
-      const entries = buffers.map((buffer, binding) => ({ binding, resource: { buffer } }));
+      const heads = b.createBufferResource({
+        label: 'Scene glass OIT heads',
+        size: pixels * 4,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      buffers.push(heads);
+      const nodeBuffer = b.createBufferResource({
+        label: 'Scene glass OIT nodes',
+        size: nodes * 16,
+        usage: GPUBufferUsage.STORAGE,
+      });
+      buffers.push(nodeBuffer);
+      const counters = b.createBufferResource({
+        label: 'Scene glass OIT counters',
+        size: 20,
+        usage:
+          GPUBufferUsage.STORAGE |
+          GPUBufferUsage.INDIRECT |
+          GPUBufferUsage.COPY_DST |
+          GPUBufferUsage.COPY_SRC,
+      });
+      buffers.push(counters);
+      const initCounters = b.createBufferResource({
+        label: 'Scene glass OIT init counters',
+        size: 20,
+        usage: GPUBufferUsage.COPY_SRC,
+        mappedAtCreation: true,
+      });
+      buffers.push(initCounters);
+      new Uint32Array(initCounters.getMappedRange()).set([0, 6, 0, 0, 0]);
+      initCounters.unmap();
+      const tileSeen = b.createBufferResource({
+        label: 'Scene glass OIT tileSeen',
+        size: tileCount * 4,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      buffers.push(tileSeen);
+      const activeTiles = b.createBufferResource({
+        label: 'Scene glass OIT activeTiles',
+        size: tileCount * 4,
+        usage: GPUBufferUsage.STORAGE,
+      });
+      buffers.push(activeTiles);
+      const oitParams = b.createBufferResource({
+        label: 'Scene glass OIT params',
+        size: 16,
+        usage: GPUBufferUsage.UNIFORM,
+        mappedAtCreation: true,
+      });
+      buffers.push(oitParams);
+      new Uint32Array(oitParams.getMappedRange()).set([width, height, tilesX, tilesY]);
+      oitParams.unmap();
+
       const collect = b.device.createBindGroup({
         layout: this._collectLayout,
-        entries: [...entries, { binding: 3, resource: depth.view }],
+        entries: [
+          { binding: 0, resource: { buffer: heads } },
+          { binding: 1, resource: { buffer: nodeBuffer } },
+          { binding: 2, resource: { buffer: counters } },
+          { binding: 3, resource: { buffer: tileSeen } },
+          { binding: 4, resource: { buffer: activeTiles } },
+          { binding: 5, resource: depth.view },
+        ],
       });
       const resolve = b.device.createBindGroup({
         layout: this._resolveLayout,
-        entries: [entries[0]!, entries[1]!, { binding: 2, resource: depth.view }],
+        entries: [
+          { binding: 0, resource: { buffer: heads } },
+          { binding: 1, resource: { buffer: nodeBuffer } },
+          { binding: 2, resource: { buffer: tileSeen } },
+          { binding: 3, resource: { buffer: activeTiles } },
+          { binding: 4, resource: { buffer: oitParams } },
+        ],
       });
       const color: GPURenderPassColorAttachment = { view, loadOp: 'load', storeOp: 'store' };
       this._screen = {
         depth,
         bundles: [new WeakMap(), new WeakMap()],
         buffers,
+        counters,
+        initCounters,
+        heads,
+        tileSeen,
         collect,
         resolve,
         color,
         coveragePass: undefined,
         motionView: undefined,
-        pass: { label: 'MZTT transparent clusters', colorAttachments: [color] },
+        pass: {
+          label: 'MZTT transparent clusters',
+          colorAttachments: [color],
+        },
+        resolvePass: {
+          label: 'MZTT transparent resolve',
+          colorAttachments: [color],
+        },
       };
+      this._needsFullClear = true;
     } catch (error) {
       for (const buffer of buffers) {
         b.releaseBufferResource(buffer);
@@ -296,6 +385,7 @@ export class NativeGlassOit {
         this._backend.releaseBufferResource(b);
       }
       this._screen = undefined;
+      this._needsFullClear = true;
     }
   }
   destroy(): void {
