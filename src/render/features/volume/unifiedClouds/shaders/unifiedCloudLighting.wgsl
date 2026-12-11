@@ -174,11 +174,15 @@ fn ucAnalyticOneLight(
     return vec3f(0.0);
   }
   let muLight = dot(up, lightDir);
+  let storm = select(ucGlobalStormFactor(up), 0.0, isLunar);
+  let stormBase = storm * (1.0 - smoothstep(0.32, 0.85, eval.heightFrac));
   let directT = ucSampleTransmittance(hKm, muLight);
-  let directRad = directT * lightColor * lightLux * select(highSunTrans, 1.0, isLunar);
+  let midOverTrans = mix(ucGlobalMidOvercastTrans(up), 1.0, storm * 0.78);
+  let effHighSunTrans = select(highSunTrans * midOverTrans, 1.0, isLunar);
+  let directRad = directT * lightColor * lightLux * effHighSunTrans;
   let skyUnit = ucSampleSkyIrradiance(hKm, muLight);
-  // Two-stream overhead cloud-deck diffuse coupling (branchless, zero extra texture fetches; exact identity when highSunTrans == 1.0).
-  let overDeck = select(clamp((1.0 - highSunTrans) * 1.42857, 0.0, 1.0), 0.0, isLunar);
+  // Two-stream overhead cloud-deck diffuse coupling (branchless, zero extra texture fetches; exact identity when effHighSunTrans == 1.0).
+  let overDeck = select(clamp((1.0 - effHighSunTrans) * 1.42857, 0.0, 1.0), 0.0, isLunar);
   let skyBase = skyUnit * lightColor * lightLux * (1.0 + overDeck * 0.38);
   let lowWarm = 1.0 - smoothstep(0.04, 0.26, max(0.0, muLight));
   let dtNorm = directT / max(1e-4, max(directT.r, max(directT.g, directT.b)));
@@ -216,7 +220,11 @@ fn ucAnalyticOneLight(
     }
     let vdbLightMatch = (!isLunar && uc.sunDirLux.w > 0.0) || (isLunar && uc.sunDirLux.w <= 0.0);
     let vdbTau = select(0.0, eval.vdbSunTau, UC_ENABLE_VDB && vdbLightMatch);
-    let tau = depthPair.x * mix(1.0, 0.55, eval.vdbWeight) + vdbTau;
+    let subCloudMaskD = 1.0 - smoothstep(uc.shell.x - 220.0, uc.shell.x - 105.0, hKm * 1000.0);
+    let macroThick = select(eval.baseRelief, clamp(nearWeather.coverage * 0.72 + eval.baseRelief * 0.28, 0.0, 1.0), hasNearWeather);
+    let colTau = mix(mix(10.0, 58.0, smoothstep(0.62, 0.96, macroThick)), 72.0, stormBase * subCloudMaskD);
+    let stormOverTau = storm * (1.0 - eval.heightFrac) * colTau / max(0.28, max(0.0, muLight));
+    let tau = depthPair.x * mix(1.0, 0.55, eval.vdbWeight) + vdbTau + stormOverTau;
     let tauNear = max(depthPair.y * mix(1.0, 0.45, eval.vdbWeight), vdbTau * 0.58);
     let cosTheta = dot(viewDir, lightDir);
 
@@ -257,7 +265,12 @@ fn ucAnalyticOneLight(
     let directLuma = mzLuma(directRad);
     let fillColor = mix(directRad, vec3f(directLuma), lowSunDesat);
     let directFrac = exp(-tau * 0.24);
-    let effColor = mix(fillColor, directRad, directFrac);
+    var effColor = mix(fillColor, directRad, directFrac);
+    if (stormBase > 0.001) {
+      let stormLuma = mzLuma(effColor);
+      // Deep multi-scattered light emerging beneath nimbostratus blends upper sky-hemisphere cool tint rather than warm direct beam.
+      effColor = mix(effColor, vec3f(stormLuma) * vec3f(0.82, 0.92, 1.10), stormBase * 0.62 * (1.0 - directFrac));
+    }
 
     // Warm golden-peach subsurface wrap at grazing sunset/sunrise elevation (~1..14 deg),
     // gentle enough across side-lit/cross-lit curved bolsters (cosTheta ~ 0..0.5) as well as backlit rims.
@@ -320,7 +333,7 @@ fn ucAnalyticOneLight(
       skyFactor *= mix(1.0, duskSculpt, duskWrap * 0.85);
     }
   }
-  let blueSkyWeight = 1.0 - overDeck * 0.65;
+  let blueSkyWeight = clamp(1.0 - overDeck * 0.65 - stormBase * 0.34, 0.0, 1.0);
   var cavityTint = mix(vec3f(1.0), vec3f(0.82, 0.90, 1.15), highDay * (1.0 - min(1.0, skyFactor)) * 0.68 * blueSkyWeight);
   cavityTint = mix(cavityTint, vec3f(0.90, 0.92, 1.10), twilight * (1.0 - min(1.0, skyFactor)) * 0.48 * blueSkyWeight);
   if (duskWrap > 0.001) {
@@ -329,14 +342,27 @@ fn ucAnalyticOneLight(
   if (isLunar) {
     cavityTint = mix(cavityTint, vec3f(0.72, 0.88, 1.32), (1.0 - min(1.0, skyFactor * 0.85)) * 0.68);
   }
+  if (stormBase > 0.001) {
+    let stormSkyLuma = mzLuma(skyIrr);
+    let stormOpen = select(puffOpen, clamp(puffOpen * 0.52 + (1.0 - nearWeather.coverage) * 2.1, 0.0, 1.0), hasNearWeather);
+    let stormRelief = mix(0.50, 1.85, smoothstep(0.14, 0.78, stormOpen));
+    let subCloudMask = 1.0 - smoothstep(uc.shell.x - 195.0, uc.shell.x - 95.0, hKm * 1000.0);
+    let pannusRelief = mix(0.62, 0.34, clamp((eval.baseRelief - 0.38) / 0.58, 0.0, 1.0));
+    let effRelief = mix(stormRelief, pannusRelief, subCloudMask);
+    skyFactor *= mix(1.0, effRelief, stormBase);
+    // Deep nimbostratus undersides sit beneath an opaque overcast canopy with cool steel-slate lateral bounce.
+    skyIrr = mix(skyIrr, vec3f(stormSkyLuma) * vec3f(0.80, 0.91, 1.12), stormBase * 0.90);
+    skyIrr *= mix(1.0, 0.44, stormBase);
+  }
   let skyAmbientScale = mix(0.68, 1.08, twilight);
   L += skyIrr * (UC_INV_PI * skyAmbientScale * uc.cloudDetail.w) * skyFactor * cavityTint;
 
   // Earth ground albedo bounce gently lifts underside relief of thick cloud decks (reads tiny L1-hot LUTs -> 0 live VGPRs!).
   if (uc.cloudExtra.x > 0.001) {
     let gndSunT = ucSampleTransmittance(0.0, muLight);
-    let gndSky = ucSampleSkyIrradiance(0.0, muLight);
-    let cloudShadowAtten = (1.0 - 0.42 * eval.macroCov) * select(highSunTrans, 1.0, isLunar);
+    let gndSky = ucSampleSkyIrradiance(0.0, muLight) * mix(1.0, 0.42, storm);
+    let baseShadowAtten = (1.0 - 0.42 * eval.macroCov) * select(highSunTrans, 1.0, isLunar);
+    let cloudShadowAtten = mix(baseShadowAtten, 0.18, storm);
     let gndIrr = (gndSunT * max(0.0, muLight) * cloudShadowAtten + gndSky) * lightColor * lightLux;
     let baseVis = exp(-eval.heightFrac * 2.3) * mix(1.0, 0.56, eval.dimProfile * eval.heightFrac) *
       mix(1.0, mix(0.78, 1.24, puffOpen), baseZone);

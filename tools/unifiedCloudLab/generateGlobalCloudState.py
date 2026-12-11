@@ -650,7 +650,10 @@ class _NetCdfDatasetAdapter:
         var = self._handle[name] if self._kind == 'h5py' else self._handle.variables[name]
         if self._kind == 'netCDF4':
             var.set_auto_maskandscale(False)
-        raw = var[:] if slices is None else var[slices]
+        if slices is None:
+            raw = var.data if (self._kind == 'scipy' and len(var.shape) == 0) else var[:]
+        else:
+            raw = var[slices]
         if self._kind == 'xarray':
             raw = raw.values
         arr = np.asarray(raw, dtype=np.float64)
@@ -947,15 +950,15 @@ def convert_netcdf_frames(
             t_units = ''
             indices = [0]
 
-        cl_var = _pick_var(available, var_overrides.get('cl'), ('lcc', 'cll', 'low_cloud_cover', 'cl_cov', 'clcov'))
-        cm_var = _pick_var(available, var_overrides.get('cm'), ('mcc', 'clm', 'medium_cloud_cover', 'mid_cloud_cover', 'cm_cov', 'cmcov'))
-        ch_var = _pick_var(available, var_overrides.get('ch'), ('hcc', 'clh', 'high_cloud_cover', 'ch_cov', 'chcov'))
-        cc_var = _pick_var(available, var_overrides.get('cc'), ('cc', 'cl', 'cloud_fraction', 'tcdc'))
-        conv_var = _pick_var(available, var_overrides.get('conv'), ('conv', 'conv_index', 'convindex', 'cape'))
-        precip_var = _pick_var(available, var_overrides.get('precip'), ('precip', 'precip_rate', 'tp', 'prate')) if include_layer1 else None
-        lwp_var = _pick_var(available, var_overrides.get('lwp'), ('lwp', 'tclw', 'cwp', 'clwvi')) if include_layer1 else None
-        u_var = _pick_var(available, var_overrides.get('u'), ('u', 'u10', 'u850', 'u_wind', 'wind_u')) if include_layer1 else None
-        v_var = _pick_var(available, var_overrides.get('v'), ('v', 'v10', 'v850', 'v_wind', 'wind_v')) if include_layer1 else None
+        cl_var = _pick_var(available, var_overrides.get('cl'), ('lcc', 'cll', 'low_cloud_cover', 'low_cloud_cover_low_cloud', 'cl_cov', 'clcov'))
+        cm_var = _pick_var(available, var_overrides.get('cm'), ('mcc', 'clm', 'medium_cloud_cover', 'medium_cloud_cover_middle_cloud', 'mid_cloud_cover', 'cm_cov', 'cmcov'))
+        ch_var = _pick_var(available, var_overrides.get('ch'), ('hcc', 'clh', 'high_cloud_cover', 'high_cloud_cover_high_cloud', 'ch_cov', 'chcov'))
+        cc_var = _pick_var(available, var_overrides.get('cc'), ('cc', 'cl', 'cloud_fraction', 'total_cloud_cover_isobaric', 'tcdc'))
+        conv_var = _pick_var(available, var_overrides.get('conv'), ('conv', 'conv_index', 'convindex', 'cape', 'convective_available_potential_energy_surface'))
+        precip_var = _pick_var(available, var_overrides.get('precip'), ('precip', 'precip_rate', 'precipitation_rate_surface', 'tp', 'prate')) if include_layer1 else None
+        lwp_var = _pick_var(available, var_overrides.get('lwp'), ('lwp', 'tclw', 'cwp', 'clwvi', 'cloud_water_entire_atmosphere_single_layer')) if include_layer1 else None
+        u_var = _pick_var(available, var_overrides.get('u'), ('u', 'u10', 'u850', 'u_wind', 'wind_u', 'u-component_of_wind_height_above_ground')) if include_layer1 else None
+        v_var = _pick_var(available, var_overrides.get('v'), ('v', 'v10', 'v850', 'v_wind', 'wind_v', 'v-component_of_wind_height_above_ground')) if include_layer1 else None
 
         if cl_var is None and cm_var is None and ch_var is None and cc_var is None:
             raise KeyError(
@@ -1012,6 +1015,11 @@ def convert_netcdf_frames(
                 pr = np.zeros_like(cl_g)
                 if precip_var is not None:
                     raw_pr = np.nan_to_num(_extract_2d_slice(ds, precip_var, idx, lat_dim, lon_dim, time_dim), nan=0.0, posinf=precip_max_mm_hr, neginf=0.0)
+                    pr_units = _decode_attr_str(ds.get_attrs(precip_var).get('units', '')).lower().replace(' ', '')
+                    if ('s-1' in pr_units or '/s' in pr_units) and ('kg' in pr_units or 'mm' in pr_units):
+                        raw_pr = raw_pr * 3600.0
+                    elif pr_units in ('m', 'meter', 'meters', 'metre', 'metres'):
+                        raw_pr = raw_pr * 1000.0
                     pr_g = np.maximum(0.0, _reorient_grid(raw_pr, lat, lon, region, target_size))
                     pr = np.clip(np.log1p(pr_g) / np.log1p(max(1e-3, precip_max_mm_hr)), 0.0, 1.0)
                 lw = np.zeros_like(cl_g)

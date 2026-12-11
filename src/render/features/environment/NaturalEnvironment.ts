@@ -580,6 +580,9 @@ export class NaturalEnvironment implements SceneFrameEffect {
       weatherPipelineChanged ||
       previousClouds.assets !== configuration.clouds.assets ||
       previousClouds.globalMap.url !== configuration.clouds.globalMap.url ||
+      previousClouds.globalMap.layer1Url !== configuration.clouds.globalMap.layer1Url ||
+      previousClouds.globalMap.manifestUrl !== configuration.clouds.globalMap.manifestUrl ||
+      previousClouds.globalMap.frameIndex !== configuration.clouds.globalMap.frameIndex ||
       cloudVolumeChanged ||
       cloudModeChanged;
     const structural =
@@ -2302,6 +2305,9 @@ function _onlyCloudUniformControlsChanged(
       a.motion !== b.motion ||
       a.unified !== b.unified) &&
     a.globalMap.url === b.globalMap.url &&
+    a.globalMap.layer1Url === b.globalMap.layer1Url &&
+    a.globalMap.manifestUrl === b.globalMap.manifestUrl &&
+    a.globalMap.frameIndex === b.globalMap.frameIndex &&
     JSON.stringify({ ...previous, clouds: undefined }) === JSON.stringify({ ...next, clouds: undefined })
   );
 }

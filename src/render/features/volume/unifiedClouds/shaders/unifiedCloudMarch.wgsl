@@ -334,7 +334,18 @@ struct UcMarchOut {
   let isMoonOnly = uc.sunDirLux.w <= 0.0 && uc.moonDirLux.w > 0.0;
   let nightDesat = select(0.0, smoothstep(35000.0, 130000.0, frontM) * 0.78, isMoonOnly);
   let airT = mix(air.transmittance, vec3f(mzLuma(air.transmittance)), nightDesat);
+  var effInScatter = air.inScatter;
+  if (!isMoonOnly && ucHasGlobalHydro() && uc.globalCloud.z > 0.5) {
+    let underBase = (1.0 - smoothstep(uc.shell.x - 100.0, uc.shell.y, uc.cameraUp.w)) * smoothstep(-0.06, 0.03, rayMu0);
+    if (underBase > 0.001) {
+      let hitN = normalize(uc.cameraUp.xyz * (uc.planet.x + uc.cameraUp.w) + rayDir * min(frontM, 45000.0));
+      let stormAir = 0.5 * (ucGlobalStormFactor(uc.cameraUp.xyz) + ucGlobalStormFactor(hitN));
+      let airShadow = underBase * stormAir * opacity;
+      let overcastHaze = vec3f(mzLuma(air.inScatter)) * vec3f(0.81, 0.90, 1.08) * 0.34;
+      effInScatter = mix(air.inScatter, overcastHaze, airShadow);
+    }
+  }
   let invScale = 1.0 / max(1e-6, uc.mieExtinction.w);
-  let outL = (L * airT + air.inScatter * opacity) * invScale;
+  let outL = (L * airT + effInScatter * opacity) * invScale;
   return UcMarchOut(vec4f(max(outL, vec3f(0.0)), opacity), frontM);
 }

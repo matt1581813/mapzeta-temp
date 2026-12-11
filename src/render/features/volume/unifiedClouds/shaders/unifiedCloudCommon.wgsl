@@ -166,7 +166,7 @@ struct UnifiedCloudUniforms {
   sunOpticsB: vec4f,
   // Lunar optics & style controls:
   //   moonOpticsA = (angularScale, phaseDeg (<0 auto), detailContrast, coronaScale)
-  //   moonOpticsB = (coronaIntensity, reserved, tintWarmth, 0)
+  //   moonOpticsB = (coronaIntensity, reserved, tintWarmth, hasGlobalWeatherLayer1)
   moonOpticsA: vec4f,
   moonOpticsB: vec4f,
   // Phase-B global cloud map controls: (readyAndEnabled, globalBlend, climateDrive, lonOffsetRad).
@@ -175,6 +175,11 @@ struct UnifiedCloudUniforms {
   lowPolarPhase: vec4f,
   // Extensible stratified curved-shell cloud layers: slot 0 = mid (CM), slot 1 = high (CH).
   shells: array<UcCloudShell, 2>,
+  // Optional active high-resolution nested weather region (slices 2/3 of ucGlobalCloudTex, zero extra bindings):
+  //   globalRegionBounds = (westRad, southRad, invLonSpanRad, invLatSpanRad)
+  //   globalRegionMeta   = (hasRegionL0, hasRegionL1, featherU, featherV)
+  globalRegionBounds: vec4f,
+  globalRegionMeta: vec4f,
 };
 
 @group(0) @binding(0) var<uniform> uc: UnifiedCloudUniforms;
@@ -239,11 +244,18 @@ fn ucCloudTopAlt() -> f32 {
   return uc.shell.y + ucHeroExtraTopM();
 }
 
+// Lower ray-shell margin below uc.shell.x: extend only when Layer 1 global hydrology drives sub-cloud pannus/scud
+// beneath lowered nimbostratus bases, leaving single-map and analytic ray start offsets bit-identical.
+fn ucSubCloudPadM() -> f32 {
+  let hasHydroDrive = uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5 &&
+    (uc.moonOpticsB.w > 0.5 || uc.globalRegionMeta.y > 0.5);
+  return select(240.0, 480.0, hasHydroDrive);
+}
+
 // Compute ray interval [tEnter, tExit] through single cloud shell [baseAlt - tierMargin, topAlt + heroExtra], clipped to ground.
 fn ucShellInterval(dir: vec3f) -> vec2f {
   let h0 = uc.cameraUp.w;
-  // Pad lower shell by 240 m to accommodate stepped LCL undulation and low sub-cloud Pannus/scud without flat clipping.
-  let baseH = max(50.0, uc.shell.x - 240.0);
+  let baseH = max(50.0, uc.shell.x - ucSubCloudPadM());
   let topH = ucCloudTopAlt();
   let maxDist = uc.shell.w;
   let gnd = ucSphereRoots(dir, 0.0);

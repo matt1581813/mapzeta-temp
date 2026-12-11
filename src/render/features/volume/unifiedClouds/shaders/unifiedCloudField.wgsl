@@ -365,23 +365,159 @@ fn ucHeroUpperSkip(
   return UcHeroSkip(min(maxSkipM, max(minAdvanceM, sExit + 20.0)), 1u);
 }
 
+// Height-normalized position and distance/altitude gate for evaporative sub-cloud pannus (scud) wisps.
+fn ucPannusBandGate(h: f32, distM: f32) -> vec2f {
+  if (!ucHasGlobalHydro() || uc.globalCloud.z < 0.5 || uc.cameraUp.w > 11500.0 || distM > 14500.0) {
+    return vec2f(0.0);
+  }
+  let bandBot = max(60.0, uc.shell.x - 420.0);
+  let bandTop = uc.shell.x + 20.0;
+  if (h < bandBot || h > bandTop) {
+    return vec2f(0.0);
+  }
+  let zNorm = (h - bandBot) / max(120.0, bandTop - bandBot);
+  let elevSin = (h - uc.cameraUp.w) / max(100.0, distM);
+  let horizGate = select(1.0, smoothstep(0.08, 0.21, elevSin), uc.cameraUp.w < bandBot);
+  let distGate = (1.0 - smoothstep(5000.0, 14500.0, distM)) *
+    (1.0 - smoothstep(4500.0, 11500.0, uc.cameraUp.w)) *
+    horizGate;
+  return vec2f(zNorm, distGate);
+}
+
+// Dominant-face world-anchored 2D weather lookup at exact integer frequency (zero wrap jump on Float64 phases).
+fn ucSamplePannusWeather(surfDelta: vec3f, n: vec3f, freqInt: f32) -> vec2f {
+  let an = abs(n);
+  let d = surfDelta * (freqInt / max(1.0, uc.shell.z));
+  var uv: vec2f;
+  if (an.x >= an.y && an.x >= an.z) {
+    uv = uc.weatherRotX.xy * freqInt + mzRotate2(d.yz, vec2f(0.92387953, 0.38268343));
+  } else if (an.y >= an.x && an.y >= an.z) {
+    uv = uc.weatherRotY.xy * freqInt + mzRotate2(d.zx, vec2f(0.70710678, -0.70710678));
+  } else {
+    uv = uc.weatherRotZ.xy * freqInt + mzRotate2(d.xy, vec2f(0.38268343, 0.92387953));
+  }
+  return textureSampleLevel(ucWeatherTex, ucRepeatLinear, uv, 0.6).rg;
+}
+
+fn ucEvaluatePannusEnvelope(surfDelta: vec3f, n: vec3f, h: f32, distM: f32) -> f32 {
+  let gate = ucPannusBandGate(h, distM);
+  if (gate.y <= 0.005) {
+    return 0.0;
+  }
+  let pState = ucGlobalPannusState(n);
+  if (pState.x <= 0.01) {
+    return 0.0;
+  }
+  let w2 = ucSamplePannusWeather(surfDelta, n, 5.0);
+  if (w2.r * 0.72 + w2.g * 0.28 <= 0.54) {
+    return 0.0;
+  }
+  return pState.x * gate.y * smoothstep(0.0, 0.08, gate.x) * 0.20;
+}
+
+// World-anchored thin, horizontally broad detached fractostratus (pannus/scud) clouds beneath precipitating
+// nimbostratus bases: 2D fractal weather islands give authentic 5:1..10:1 flat silhouettes (no vertical Worley pillars),
+// with mild ~12 deg shear drift and soft 3D edge carving.
+fn ucEvaluatePannus(
+  surfDelta: vec3f,
+  relPos: vec3f,
+  n: vec3f,
+  h: f32,
+  distM: f32,
+  footprintM: f32,
+  detailMode: u32,
+  peakBase: f32
+) -> vec2f {
+  let gate = ucPannusBandGate(h, distM);
+  if (gate.y <= 0.005) {
+    return vec2f(0.0);
+  }
+  let pState = ucGlobalPannusState(n);
+  if (pState.x <= 0.01) {
+    return vec2f(0.0);
+  }
+  let zNorm = gate.x;
+  let distGate = gate.y;
+  let rawWind = uc.localEast.xyz * pState.y + uc.localNorth.xyz * pState.z;
+  let windVec = rawWind / max(1e-4, length(rawWind));
+  let shearShift = -windVec * ((zNorm - 0.5) * 90.0);
+  let w2 = ucSamplePannusWeather(surfDelta + shearShift, n, 5.0);
+  let islandRaw = w2.r * 0.72 + w2.g * 0.28;
+  let thresh = mix(0.70, 0.58, pState.x);
+  let island = mzRemap(islandRaw, thresh, 0.88);
+  if (island <= 0.002) {
+    return vec2f(0.0);
+  }
+
+  let centerZ = mix(0.32, 0.68, smoothstep(0.30, 0.78, w2.g));
+  let halfSpan = mix(0.09, 0.165, pState.x) * mix(0.65, 1.18, smoothstep(0.0, 0.85, island));
+  let dz = zNorm - centerZ;
+  let botFade = smoothstep(-halfSpan, -halfSpan * 0.12, dz) * smoothstep(0.0, 0.14, zNorm);
+  let topFade = 1.0 - smoothstep(halfSpan * 0.12, halfSpan * 1.18, dz);
+  let vertEnv = botFade * topFade;
+  if (vertEnv <= 0.004) {
+    return vec2f(0.0);
+  }
+
+  var pDen = island * vertEnv;
+  if (detailMode != 4u) {
+    let shearPos = relPos + shearShift;
+    let cSample = textureSampleLevel(ucCurlTex, ucRepeatLinear, uc.curlPhase.xyz + shearPos * uc.curlPhase.w, 0.0);
+    let warpedPos = shearPos + ucLowWarpOffset(cSample.rgb, 95.0);
+    let s0 = mzRemap(
+      textureSampleLevel(ucShapeTex, ucRepeatLinear, uc.shapePhase.xyz + warpedPos * uc.shapePhase.w, 0.0).r,
+      0.69,
+      0.91
+    );
+    let edgeSoft = 1.0 - smoothstep(0.28, 0.86, pDen);
+    pDen = mzRemap(pDen, (1.0 - s0) * 0.34 * edgeSoft, 1.0);
+    if (pDen > 0.001 && detailMode >= 1u) {
+      let tearFade = 1.0 - smoothstep(16.0, 82.0, footprintM);
+      if (tearFade > 0.01) {
+        let d0 = mzRemap(
+          textureSampleLevel(ucDetailTex, ucRepeatLinear, uc.detailPhase.xyz + warpedPos * uc.detailPhase.w, 0.0).r,
+          0.44,
+          0.90
+        );
+        let tearCut = pow(clamp(1.0 - d0, 0.0, 1.0), 1.40) * 0.52 * tearFade * (1.0 - smoothstep(0.25, 0.85, pDen));
+        pDen = mzRemap(pDen, tearCut, 1.0);
+      }
+    }
+  }
+  if (pDen <= 0.001) {
+    return vec2f(0.0);
+  }
+  let crisp = smoothstep(0.0, 0.62, pDen);
+  let sigma = crisp * (0.58 * peakBase) * pState.x * distGate;
+  let relief = mix(0.40, 0.96, smoothstep(0.05, 0.72, crisp) * (1.0 - max(0.0, dz / max(0.05, halfSpan)) * 0.30));
+  return vec2f(sigma, relief);
+}
+
 // Fast shallow-only envelope (used when hero bounding cylinders are already guarded by ucHeroUpperSkip DDA).
 fn ucEvaluateShallowEnvelope(relPos: vec3f, h: f32, dh: f32, footprintM: f32, distM: f32) -> f32 {
-  if (h < uc.shell.x - 260.0 || h > uc.shell.y) {
+  if (h < uc.shell.x - ucSubCloudPadM() - 20.0 || h > uc.shell.y) {
     return 0.0;
   }
   let n = ucUnitUpAt(relPos);
   let surfDelta = ucSurfaceDelta(relPos, dh);
+  let pannusEnv = ucEvaluatePannusEnvelope(surfDelta, n, h, distM);
+  if (h < uc.shell.x - 240.0) {
+    return pannusEnv;
+  }
   let weather = ucSampleMacroWeather(surfDelta, n, footprintM, distM);
-  return ucDimensionalProfile(h, weather).x;
+  return max(ucDimensionalProfile(h, weather).x, pannusEnv);
 }
 
 fn ucEvaluateMacroEnvelope(relPos: vec3f, h: f32, dh: f32, footprintM: f32, distM: f32) -> vec4f {
-  if (h < uc.shell.x - 260.0 || h > ucCloudTopAlt()) {
+  if (h < uc.shell.x - ucSubCloudPadM() - 20.0 || h > ucCloudTopAlt()) {
     return vec4f(0.0);
   }
   let n = ucUnitUpAt(relPos);
   let surfDelta = ucSurfaceDelta(relPos, dh);
+  let pannusEnv = ucEvaluatePannusEnvelope(surfDelta, n, h, distM);
+  if (h < uc.shell.x - 240.0) {
+    return select(vec4f(0.0), vec4f(pannusEnv, 0.0, 0.85, 0.5), pannusEnv > 0.0005);
+  }
   if (h > uc.shell.y) {
     let heroEnv = ucHeroEnvelopeActive(surfDelta, n, h, distM);
     // Keep coarse-skip envelope strictly conservative out to r = maxR (ucHeroEnvelopeActive squares radialSoft for ground shadows).
@@ -392,8 +528,8 @@ fn ucEvaluateMacroEnvelope(relPos: vec3f, h: f32, dh: f32, footprintM: f32, dist
   let weather = ucSampleMacroWeather(surfDelta, n, footprintM, distM);
   let prof = ucDimensionalProfile(h, weather);
   let effCov = max(weather.coverage, weather.subCov);
-  if (prof.x > 0.0005) {
-    return vec4f(prof.x, prof.y, effCov, weather.cloudType);
+  if (max(prof.x, pannusEnv) > 0.0005) {
+    return vec4f(max(prof.x, pannusEnv), prof.y, max(effCov, select(0.0, 0.85, pannusEnv > 0.0005)), weather.cloudType);
   }
   let heroEnv = ucHeroEnvelopeActive(surfDelta, n, h, distM);
   let heroSkip = select(0.0, max(heroEnv, 0.02), heroEnv > 0.0);
@@ -445,7 +581,7 @@ fn ucEvaluateDensityCore(
   let emptyW = UcMacroWeather(0.0, 0.0, 1.0, 0.0, 0.0, 0.0);
   let emptyE = UcDensityEval(0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 0u);
   let topAlt = ucCloudTopAlt();
-  if (h < uc.shell.x - 260.0 || h > topAlt || uc.cloudShape.y <= 0.0) {
+  if (h < uc.shell.x - ucSubCloudPadM() - 20.0 || h > topAlt || uc.cloudShape.y <= 0.0) {
     return UcPrimaryDensity(emptyE, emptyW, false);
   }
   let n = ucUnitUpAt(relPos);
@@ -470,7 +606,7 @@ fn ucEvaluateDensityCore(
   var hf = heroRes.vz;
   var isSubTier = false;
   var overlapDamp = 1.0;
-  if (!aboveShallow && !solidHeroCore) {
+  if (h >= uc.shell.x - 240.0 && !aboveShallow && !solidHeroCore) {
     if (hasWeatherIn) {
       weather = weatherIn;
     } else {
@@ -486,7 +622,13 @@ fn ucEvaluateDensityCore(
 
   let deckPillowW = smoothstep(0.08, 0.42, uc.lowRegime.z);
   let hasShallow = dimProfile > 0.002;
-  if (!hasHero && !hasShallow) {
+  let peakBase = UC_PEAK_SIGMA_BASE * uc.cloudShape.y;
+  var pannus = vec2f(0.0);
+  if (!aboveShallow && !solidHeroCore) {
+    pannus = ucEvaluatePannus(surfDelta, relPos, n, h, distM, footprintM, detailMode, peakBase);
+  }
+  let hasPannus = pannus.x > 1e-6;
+  if (!hasHero && !hasShallow && !hasPannus) {
     return UcPrimaryDensity(
       UcDensityEval(0.0, 0.0, hf, weather.coverage, weather.cloudType, 1.0, 0.0, 0.0, 0.5, heroRes.inBounds),
       weather,
@@ -496,7 +638,6 @@ fn ucEvaluateDensityCore(
 
   let farSoftEnd = max(155000.0, uc.cameraUp.w * 2.60);
   let farSoft = mix(1.0, 0.48, smoothstep(45000.0, farSoftEnd, length(surfDelta)));
-  let peakBase = UC_PEAK_SIGMA_BASE * uc.cloudShape.y;
 
   // Shared Worley noise (used by shallow procedural clouds AND close-up sub-voxel carving on hero VDB rims).
   var wn = vec4f(0.5);
@@ -658,6 +799,15 @@ fn ucEvaluateDensityCore(
       let hVert = mix(0.62, 1.24, smoothstep(0.0, 0.28, heroRes.vz)) * (1.0 - 0.10 * smoothstep(0.88, 1.0, heroRes.vz));
       heroSigma = pow(hCrisp, 0.98) * hVert * 1.18 * farSoft * peakBase * heroRes.presence;
     }
+  }
+
+  if (hasPannus) {
+    let pannusW = pannus.x / max(1e-5, procSigma + pannus.x);
+    procSigma = min(1.48 * peakBase, max(procSigma, pannus.x) + min(procSigma, pannus.x) * 0.25);
+    procRelief = mix(procRelief, pannus.y, pannusW);
+    hf = mix(hf, 0.0, pannusW);
+    weather.coverage = max(weather.coverage, select(0.0, 0.92, !weatherValid));
+    dimProfile = max(dimProfile, clamp(pannus.x / max(1e-5, 0.62 * peakBase), 0.0, 0.72));
   }
 
   let totalSigma = max(procSigma, heroSigma);

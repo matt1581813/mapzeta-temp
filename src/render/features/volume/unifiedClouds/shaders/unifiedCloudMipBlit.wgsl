@@ -7,3 +7,8 @@
   let uv = (pos.xy * 2.0) / srcDims;
   return textureSampleLevel(ucMipSrc, ucMipSampler, uv, 0.0);
 }
+
+// Full-extent linear blit for arbitrary-size nested weather region staging textures (mip 0).
+@fragment fn ucStretchBlitMain(@location(0) uv: vec2f) -> @location(0) vec4f {
+  return textureSampleLevel(ucMipSrc, ucMipSampler, uv, 0.0);
+}

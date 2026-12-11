@@ -44,6 +44,12 @@ export interface CloudGlobalMapOptions {
   readonly enabled?: boolean;
   /** Static or live equirectangular image URL. Omission selects the bundled NASA cloud map. */
   readonly url?: string | undefined;
+  /** Optional Layer 1 equirectangular hydrology/wind image URL (R=precip, G=LWP, B=windU, A=windV) used by `clouds.unified`. */
+  readonly layer1Url?: string | undefined;
+  /** Optional `mapzeta.globalWeatherState.v1` JSON manifest URL supporting progressive preview, Layer 1, and nested regions. */
+  readonly manifestUrl?: string | undefined;
+  /** Zero-based frame index selected when `manifestUrl` lists multiple forecast/reanalysis timestamps. Defaults to 0. */
+  readonly frameIndex?: number | undefined;
   /** Scalar coverage source, or one channel per layer in RGBA mode. Defaults to luminance. */
   readonly channel?: CloudGlobalMapChannel;
   /** Eastward pattern rotation in degrees, from -360 to 360. Defaults to 0. */
@@ -73,6 +79,9 @@ export interface CloudGlobalMapOptions {
 export interface CloudGlobalMapConfiguration {
   readonly enabled: boolean;
   readonly url: string | undefined;
+  readonly layer1Url: string | undefined;
+  readonly manifestUrl: string | undefined;
+  readonly frameIndex: number;
   readonly channel: CloudGlobalMapChannel;
   readonly longitudeOffsetDegrees: number;
   readonly threshold: number;
@@ -239,6 +248,9 @@ const globalMapNumbers = Object.keys(globalMapRanges) as (keyof typeof globalMap
 const globalMapFields = new Set([
   'enabled',
   'url',
+  'layer1Url',
+  'manifestUrl',
+  'frameIndex',
   'channel',
   'crownProfile',
   'localWeatherCoverage',
@@ -744,23 +756,15 @@ function _readGlobalMap(value: unknown, previous?: CloudGlobalMapConfiguration):
   if (!globalCrownProfiles.has(crownProfile)) {
     throw new TypeError('Unsupported cloud crown profile.');
   }
-  const url = raw.url;
   if (typeof enabled !== 'boolean' || !globalMapChannels.has(channel)) {
     throw new TypeError('Cloud global map requires a boolean enabled and a supported channel.');
   }
-  if (url !== undefined) {
-    if (typeof url !== 'string' || url.trim().length === 0) {
-      throw new TypeError('Cloud global map URL must be a nonempty image URL.');
-    }
-    let parsed: URL;
-    try {
-      parsed = new URL(url, 'https://cloud-assets.invalid/');
-    } catch {
-      throw new TypeError('Cloud global map URL is invalid.');
-    }
-    if (!globalMapProtocols.has(parsed.protocol)) {
-      throw new TypeError('Cloud global map URL must use HTTP, HTTPS, blob, data or a relative path.');
-    }
+  const url = _readGlobalMapUrl(raw.url, 'URL');
+  const layer1Url = _readGlobalMapUrl(raw.layer1Url, 'layer1Url');
+  const manifestUrl = _readGlobalMapUrl(raw.manifestUrl, 'manifestUrl');
+  const frameIndex = raw.frameIndex === undefined ? 0 : raw.frameIndex;
+  if (typeof frameIndex !== 'number' || !Number.isInteger(frameIndex) || frameIndex < 0) {
+    throw new TypeError('Cloud global map frameIndex must be a nonnegative integer.');
   }
   const numbers = {} as Record<(typeof globalMapNumbers)[number], number>;
   for (const key of globalMapNumbers) {
@@ -778,6 +782,9 @@ function _readGlobalMap(value: unknown, previous?: CloudGlobalMapConfiguration):
     previous.crownProfile === crownProfile &&
     previous.localWeatherCoverage === localWeatherCoverage &&
     previous.url === url &&
+    previous.layer1Url === layer1Url &&
+    previous.manifestUrl === manifestUrl &&
+    previous.frameIndex === frameIndex &&
     globalMapNumbers.every((key) => previous[key] === numbers[key])
   ) {
     return previous;
@@ -788,8 +795,30 @@ function _readGlobalMap(value: unknown, previous?: CloudGlobalMapConfiguration):
     crownProfile: crownProfile as CloudCrownProfile,
     localWeatherCoverage,
     url,
+    layer1Url,
+    manifestUrl,
+    frameIndex,
     ...numbers,
   });
+}
+
+function _readGlobalMapUrl(value: unknown, label: string): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new TypeError(`Cloud global map ${label} must be a nonempty image URL.`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(value, 'https://cloud-assets.invalid/');
+  } catch {
+    throw new TypeError(`Cloud global map ${label} is invalid.`);
+  }
+  if (!globalMapProtocols.has(parsed.protocol)) {
+    throw new TypeError(`Cloud global map ${label} must use HTTP, HTTPS, blob, data or a relative path.`);
+  }
+  return value;
 }
 /** Admit only the implemented cloud composition at configuration ingress, before mutation or GPU allocation.
  * @param environment Captured atmosphere, clouds and volume values.

@@ -81,3 +81,25 @@ test('clouds.unified rejects null, arrays, unknown fields, getters, and invalid 
   }
   assert.equal(getterHits, 0);
 });
+
+test('clouds.globalMap.layer1Url defaults to undefined, retains identity, and rejects invalid protocols', () => {
+  assert.equal(readCloudConfiguration(undefined).globalMap.layer1Url, undefined);
+  const first = readCloudConfiguration({
+    globalMap: { url: 'state/l0.png', layer1Url: 'state/l1.png' },
+  });
+  assert.equal(first.globalMap.layer1Url, 'state/l1.png');
+  assert.equal(readCloudConfiguration(structuredClone(first), first), first);
+  for (const bad of ['', '   ', 'javascript:alert(1)', 'file:///c:/x.png', 123, null]) {
+    assert.throws(() => readCloudConfiguration({ globalMap: { layer1Url: bad } }), TypeError);
+    assert.throws(() => readCloudConfiguration({ globalMap: { manifestUrl: bad } }), TypeError);
+  }
+  const withManifest = readCloudConfiguration({
+    globalMap: { manifestUrl: 'state/gfs.manifest.json', frameIndex: 2 },
+  });
+  assert.equal(withManifest.globalMap.manifestUrl, 'state/gfs.manifest.json');
+  assert.equal(withManifest.globalMap.frameIndex, 2);
+  assert.equal(readCloudConfiguration(undefined).globalMap.frameIndex, 0);
+  for (const badIdx of [-1, 1.5, Number.NaN, '0', null]) {
+    assert.throws(() => readCloudConfiguration({ globalMap: { frameIndex: badIdx as number } }), TypeError);
+  }
+});
