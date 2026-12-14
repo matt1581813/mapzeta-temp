@@ -491,14 +491,14 @@ export const unifiedCloudQualitySpecs: Readonly<Record<UnifiedCloudQuality, Unif
       budgetMs: 1.0,
       bayerStride: 4,
       usesTemporalHistory: true,
-      maxMarchSteps: 60,
-      minStepMetres: 60,
-      maxStepMetres: 520,
-      stepGrowth: 0.024,
-      coarseMultiplier: 3.2,
-      shadowTaps: 4,
+      maxMarchSteps: 32,
+      minStepMetres: 96,
+      maxStepMetres: 720,
+      stepGrowth: 0.048,
+      coarseMultiplier: 4.0,
+      shadowTaps: 2,
       fineShadowTaps: 0,
-      detailMaxFootprintMetres: 22,
+      detailMaxFootprintMetres: 14,
       skyProbeEnabled: false,
     }),
     medium: Object.freeze({
@@ -507,14 +507,14 @@ export const unifiedCloudQualitySpecs: Readonly<Record<UnifiedCloudQuality, Unif
       budgetMs: 3.0,
       bayerStride: 4,
       usesTemporalHistory: true,
-      maxMarchSteps: 104,
-      minStepMetres: 36,
-      maxStepMetres: 380,
-      stepGrowth: 0.014,
-      coarseMultiplier: 2.75,
-      shadowTaps: 5,
-      fineShadowTaps: 1,
-      detailMaxFootprintMetres: 52,
+      maxMarchSteps: 80,
+      minStepMetres: 46,
+      maxStepMetres: 440,
+      stepGrowth: 0.021,
+      coarseMultiplier: 3.05,
+      shadowTaps: 4,
+      fineShadowTaps: 0,
+      detailMaxFootprintMetres: 46,
       skyProbeEnabled: true,
     }),
     high: Object.freeze({
@@ -523,14 +523,14 @@ export const unifiedCloudQualitySpecs: Readonly<Record<UnifiedCloudQuality, Unif
       budgetMs: 5.0,
       bayerStride: 2,
       usesTemporalHistory: true,
-      maxMarchSteps: 96,
-      minStepMetres: 40,
-      maxStepMetres: 410,
-      stepGrowth: 0.019,
-      coarseMultiplier: 2.9,
-      shadowTaps: 6,
-      fineShadowTaps: 1,
-      detailMaxFootprintMetres: 56,
+      maxMarchSteps: 76,
+      minStepMetres: 50,
+      maxStepMetres: 460,
+      stepGrowth: 0.026,
+      coarseMultiplier: 3.25,
+      shadowTaps: 5,
+      fineShadowTaps: 0,
+      detailMaxFootprintMetres: 52,
       skyProbeEnabled: true,
     }),
     reference: Object.freeze({
@@ -909,6 +909,11 @@ export function normalizeUnifiedCloudSettings(
         ] as const)
       : base.groundAlbedo;
 
+  const regimeDefaultVdb =
+    lowCloudRegime === 'cumulusMediocris' || lowCloudRegime === 'cumulusCongestus'
+      ? base.vdbBlendWeight
+      : 0.0;
+
   return Object.freeze({
     enabled: typeof input.enabled === 'boolean' ? input.enabled : base.enabled,
     quality,
@@ -929,7 +934,7 @@ export function normalizeUnifiedCloudSettings(
     multiScatterGain: clampNumber(input.multiScatterGain, base.multiScatterGain, 0.2, 2.0),
     skyAmbientGain: clampNumber(input.skyAmbientGain, base.skyAmbientGain, 0.2, 2.5),
     groundBounceGain: clampNumber(input.groundBounceGain, base.groundBounceGain, 0.0, 2.5),
-    vdbBlendWeight: clampNumber(input.vdbBlendWeight, base.vdbBlendWeight, 0.0, 1.0),
+    vdbBlendWeight: clampNumber(input.vdbBlendWeight, regimeDefaultVdb, 0.0, 1.0),
     teacherMaxBounces: Math.round(clampNumber(input.teacherMaxBounces, base.teacherMaxBounces, 1, 64)),
     windSpeedMetresPerSecond: clampNumber(
       input.windSpeedMetresPerSecond,

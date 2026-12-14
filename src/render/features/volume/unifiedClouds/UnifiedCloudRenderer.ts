@@ -143,6 +143,8 @@ interface PreparedFrameEncode {
   readonly targets: SizeTargets;
   readonly atmoDirty: boolean;
   readonly lowActive: boolean;
+  readonly runSkyShell: boolean;
+  readonly nearSlabActive: boolean;
   readonly teacherPipeline: GPURenderPipeline | undefined;
   readonly isTeacher: boolean;
   readonly midAtlasId: CloudShellAtlasId | undefined;
@@ -258,11 +260,17 @@ interface SizeTargets {
   readonly height: number;
   readonly lowWidth: number;
   readonly lowHeight: number;
+  readonly shellWidth: number;
+  readonly shellHeight: number;
   readonly quality: UnifiedCloudQuality;
   readonly marchColor: GPUTexture;
   readonly marchFront: GPUTexture;
   readonly marchColorView: GPUTextureView;
   readonly marchFrontView: GPUTextureView;
+  readonly skyShellBack: GPUTexture;
+  readonly skyShellFront: GPUTexture;
+  readonly skyShellBackView: GPUTextureView;
+  readonly skyShellFrontView: GPUTextureView;
   readonly histColor: readonly [GPUTexture, GPUTexture];
   readonly histFront: readonly [GPUTexture, GPUTexture];
   readonly histMeta: readonly [GPUTexture, GPUTexture];
@@ -274,6 +282,7 @@ interface SizeTargets {
   readonly resolveGroups: readonly [GPUBindGroup, GPUBindGroup];
   readonly teacherGroups: readonly [GPUBindGroup, GPUBindGroup];
   readonly compositeRealtimeGroups: readonly [GPUBindGroup, GPUBindGroup];
+  readonly compositePrepassRealtimeGroups: readonly [GPUBindGroup, GPUBindGroup];
   readonly compositeTeacherGroups: readonly [GPUBindGroup, GPUBindGroup];
   readonly hdrScene: GPUTexture;
   readonly hdrSceneView: GPUTextureView;
@@ -351,8 +360,11 @@ export class UnifiedCloudRenderer {
   private _emptyGroup!: GPUBindGroup;
   private _materialLayout!: GPUBindGroupLayout;
   private _compositeMaterialLayout!: GPUBindGroupLayout;
+  private _compositePrepassMaterialLayout!: GPUBindGroupLayout;
   private _baseMaterialEntries: GPUBindGroupEntry[] = [];
   private _compositeBaseMaterialEntries: GPUBindGroupEntry[] = [];
+  private _compositePrepassBaseMaterialEntries: GPUBindGroupEntry[] = [];
+  private readonly _compositePrepassMaterialPairGroups = new Map<string, GPUBindGroup>();
   private readonly _highPackTextures = new Map<CloudShellAtlasId, GPUTexture>();
   private readonly _highPackViews = new Map<CloudShellAtlasId, GPUTextureView>();
   private readonly _materialPairGroups = new Map<string, GPUBindGroup>();
@@ -367,7 +379,9 @@ export class UnifiedCloudRenderer {
   private _resolveLayout!: GPUBindGroupLayout;
   private _teacherLayout!: GPUBindGroupLayout;
   private _compositeLayout!: GPUBindGroupLayout;
+  private _compositePrepassLayout!: GPUBindGroupLayout;
   private _sceneCompositeLayout: GPUBindGroupLayout | undefined;
+  private _sceneCompositePrepassLayout: GPUBindGroupLayout | undefined;
   private _sceneOverLayout: GPUBindGroupLayout | undefined;
   private _bloomSrcLayout!: GPUBindGroupLayout;
   private _presentLayout!: GPUBindGroupLayout;
@@ -382,6 +396,13 @@ export class UnifiedCloudRenderer {
   private _aerialPipeline!: GPUComputePipeline;
   private _marchPipeline: GPURenderPipeline | undefined;
   private _marchPipelineNoVdb: GPURenderPipeline | undefined;
+  private _marchDayAnalyticPipeline: GPURenderPipeline | undefined;
+  private _marchDayGlobalPipeline: GPURenderPipeline | undefined;
+  private _marchDayGlobalNoPannusPipeline: GPURenderPipeline | undefined;
+  private _marchLowAnalyticPipeline: GPURenderPipeline | undefined;
+  private _marchLowGlobalPipeline: GPURenderPipeline | undefined;
+  private _marchNightPipeline: GPURenderPipeline | undefined;
+  private _marchLowNightPipeline: GPURenderPipeline | undefined;
   private _marchWarmupPromise: Promise<void> | undefined;
   private _resolvePipeline!: GPURenderPipeline;
   private _teacherPipeline: GPURenderPipeline | undefined;
@@ -390,10 +411,22 @@ export class UnifiedCloudRenderer {
   private _compositeStartupPipeline!: GPURenderPipeline;
   private _compositeFullPipeline: GPURenderPipeline | undefined;
   private _compositeFullWarmupPromise: Promise<void> | undefined;
+  private _skyShellPipeline!: GPURenderPipeline;
+  private _skyShellNoSlabPipeline!: GPURenderPipeline;
+  private _skyShellDayNoSlabPipeline!: GPURenderPipeline;
+  private _compositePrepassPipeline!: GPURenderPipeline;
   private _sceneCompositePipeline: GPURenderPipeline | undefined;
+  private _sceneSkyShellPipeline: GPURenderPipeline | undefined;
+  private _sceneSkyShellNoSlabPipeline: GPURenderPipeline | undefined;
+  private _sceneSkyShellDayNoSlabPipeline: GPURenderPipeline | undefined;
+  private _sceneCompositePrepassPipeline: GPURenderPipeline | undefined;
   private _sceneOverPipeline: GPURenderPipeline | undefined;
   private _sceneCompositeDepthView: GPUTextureView | undefined;
   private _sceneCompositeRealtimeGroups: [GPUBindGroup | undefined, GPUBindGroup | undefined] = [
+    undefined,
+    undefined,
+  ];
+  private _sceneCompositePrepassRealtimeGroups: [GPUBindGroup | undefined, GPUBindGroup | undefined] = [
     undefined,
     undefined,
   ];
@@ -990,6 +1023,12 @@ export class UnifiedCloudRenderer {
       label: 'ucCompositeMaterialLayout',
       entries: materialLayoutEntries.filter((e) => e.binding !== 3 && e.binding !== 6),
     });
+    // Prepass final composite omits 3D noise textures (2,3,4,5,6) while retaining high-atlas (12,14) for ground shadow -> group1(10) + group2(5) = 15 <= 16.
+    const prepassMatBindings = new Set([0, 1, 7, 8, 9, 10, 11, 12, 13, 14]);
+    const compositePrepassMaterialLayout = dev.createBindGroupLayout({
+      label: 'ucCompositePrepassMaterialLayout',
+      entries: materialLayoutEntries.filter((e) => prepassMatBindings.has(e.binding)),
+    });
 
     // Separate compute material layout omits skyView/aerial to avoid read+write subresource aliasing.
     const atmoComputeMatLayout = dev.createBindGroupLayout({
@@ -1087,6 +1126,37 @@ export class UnifiedCloudRenderer {
       ],
     });
 
+    this._compositePrepassLayout = dev.createBindGroupLayout({
+      label: 'ucCompositePrepassLayout',
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+        {
+          binding: 1,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+        {
+          binding: 4,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: 'float', viewDimension: '2d' },
+        },
+        {
+          binding: 5,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: 'float', viewDimension: '2d' },
+        },
+      ],
+    });
+
     this._bloomSrcLayout = dev.createBindGroupLayout({
       label: 'ucBloomSrcLayout',
       entries: [
@@ -1180,6 +1250,10 @@ export class UnifiedCloudRenderer {
       label: 'ucCompositePipeLayout',
       bindGroupLayouts: [sharedLayout, compositeMaterialLayout, this._compositeLayout],
     });
+    const compositePrepassPipeLayout = dev.createPipelineLayout({
+      label: 'ucCompositePrepassPipeLayout',
+      bindGroupLayouts: [sharedLayout, compositePrepassMaterialLayout, this._compositePrepassLayout],
+    });
     const bloomPipeLayout = dev.createPipelineLayout({
       label: 'ucBloomPipeLayout',
       bindGroupLayouts: [sharedLayout, emptyGroupLayout, this._bloomSrcLayout],
@@ -1191,6 +1265,7 @@ export class UnifiedCloudRenderer {
 
     this._materialLayout = materialLayout;
     this._compositeMaterialLayout = compositeMaterialLayout;
+    this._compositePrepassMaterialLayout = compositePrepassMaterialLayout;
     this._marchModule = marchMod;
     this._marchPipeLayout = marchPipeLayout;
     this._compositeModule = compositeMod;
@@ -1216,9 +1291,9 @@ export class UnifiedCloudRenderer {
       }
       const weatherTex = this._uploadBitmap2D(assets.weather, 'ucWeather');
       const turbulenceTex = this._uploadBitmap2D(assets.turbulence, 'ucTurbulence');
-      const shapeTex = this._uploadVolume3D(assets.shape, 128, 128, 128, 'r8unorm', 'ucShape');
+      const shapeTex = this._uploadVolume3D(assets.shape, 128, 128, 128, 'r8unorm', 'ucShape', true);
       const detailTex = this._uploadVolume3D(assets.detail, 32, 32, 32, 'r8unorm', 'ucDetail');
-      const curlTex = this._uploadVolume3D(assets.curl, 64, 64, 64, 'rgba8unorm', 'ucCurl');
+      const curlTex = this._uploadVolume3D(assets.curl, 64, 64, 64, 'rgba8unorm', 'ucCurl', true);
       const stbnTex = this._uploadVolume3D(assets.stbn, 128, 128, 64, 'r8unorm', 'ucStbn');
       const vdbData = assets.vdbAtlas ?? {
         data: new Uint8Array(2) as Uint8Array<ArrayBuffer>,
@@ -1302,11 +1377,18 @@ export class UnifiedCloudRenderer {
       this._compositeBaseMaterialEntries = this._baseMaterialEntries.filter(
         (e) => e.binding !== 3 && e.binding !== 6
       );
+      this._compositePrepassBaseMaterialEntries = this._baseMaterialEntries.filter((e) =>
+        prepassMatBindings.has(e.binding)
+      );
       this._clearMaterialPairGroups();
     });
 
     const enableSceneIntegration = options?.enableSceneIntegration === true;
     let sceneCompositePipePromise: Promise<GPURenderPipeline> | undefined;
+    let sceneSkyShellPipePromise: Promise<GPURenderPipeline> | undefined;
+    let sceneSkyShellNoSlabPipePromise: Promise<GPURenderPipeline> | undefined;
+    let sceneSkyShellDayNoSlabPipePromise: Promise<GPURenderPipeline> | undefined;
+    let sceneCompositePrepassPipePromise: Promise<GPURenderPipeline> | undefined;
     let sceneOverPipePromise: Promise<GPURenderPipeline> | undefined;
     if (enableSceneIntegration) {
       this._sceneCompositeLayout = dev.createBindGroupLayout({
@@ -1326,6 +1408,36 @@ export class UnifiedCloudRenderer {
             binding: 3,
             visibility: GPUShaderStage.FRAGMENT,
             texture: { sampleType: 'depth', viewDimension: '2d' },
+          },
+        ],
+      });
+      this._sceneCompositePrepassLayout = dev.createBindGroupLayout({
+        label: 'ucSceneCompositePrepassLayout',
+        entries: [
+          {
+            binding: 0,
+            visibility: GPUShaderStage.FRAGMENT,
+            texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+          },
+          {
+            binding: 1,
+            visibility: GPUShaderStage.FRAGMENT,
+            texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+          },
+          {
+            binding: 3,
+            visibility: GPUShaderStage.FRAGMENT,
+            texture: { sampleType: 'depth', viewDimension: '2d' },
+          },
+          {
+            binding: 4,
+            visibility: GPUShaderStage.FRAGMENT,
+            texture: { sampleType: 'float', viewDimension: '2d' },
+          },
+          {
+            binding: 5,
+            visibility: GPUShaderStage.FRAGMENT,
+            texture: { sampleType: 'float', viewDimension: '2d' },
           },
         ],
       });
@@ -1366,6 +1478,10 @@ export class UnifiedCloudRenderer {
         label: 'ucSceneCompositePipeLayout',
         bindGroupLayouts: [sharedLayout, compositeMaterialLayout, this._sceneCompositeLayout],
       });
+      const sceneCompositePrepassPipeLayout = dev.createPipelineLayout({
+        label: 'ucSceneCompositePrepassPipeLayout',
+        bindGroupLayouts: [sharedLayout, compositePrepassMaterialLayout, this._sceneCompositePrepassLayout],
+      });
       const sceneOverPipeLayout = dev.createPipelineLayout({
         label: 'ucSceneOverPipeLayout',
         bindGroupLayouts: [emptyGroupLayout, emptyGroupLayout, this._sceneOverLayout],
@@ -1378,6 +1494,54 @@ export class UnifiedCloudRenderer {
           module: sceneCompositeMod,
           entryPoint: 'ucSceneCompositeFragmentMain',
           constants: { UC_ENABLE_HIGH: 1, UC_ENABLE_HIGH_NEAR_SLAB: 1 },
+          targets: [{ format: 'rgba16float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      });
+      sceneSkyShellPipePromise = dev.createRenderPipelineAsync({
+        label: 'ucSceneSkyShellPipeline',
+        layout: sceneCompositePipeLayout,
+        vertex: { module: bloomVertexModule, entryPoint: 'mzFullscreenUvVertexMain' },
+        fragment: {
+          module: sceneCompositeMod,
+          entryPoint: 'ucSceneSkyShellFragmentMain',
+          constants: { UC_ENABLE_HIGH: 1, UC_ENABLE_HIGH_NEAR_SLAB: 1 },
+          targets: [{ format: 'rgba16float' }, { format: 'rgba16float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      });
+      sceneSkyShellNoSlabPipePromise = dev.createRenderPipelineAsync({
+        label: 'ucSceneSkyShellNoSlabPipeline',
+        layout: sceneCompositePipeLayout,
+        vertex: { module: bloomVertexModule, entryPoint: 'mzFullscreenUvVertexMain' },
+        fragment: {
+          module: sceneCompositeMod,
+          entryPoint: 'ucSceneSkyShellFragmentMain',
+          constants: { UC_ENABLE_HIGH: 1, UC_ENABLE_HIGH_NEAR_SLAB: 0 },
+          targets: [{ format: 'rgba16float' }, { format: 'rgba16float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      });
+      sceneSkyShellDayNoSlabPipePromise = dev.createRenderPipelineAsync({
+        label: 'ucSceneSkyShellDayNoSlabPipeline',
+        layout: sceneCompositePipeLayout,
+        vertex: { module: bloomVertexModule, entryPoint: 'mzFullscreenUvVertexMain' },
+        fragment: {
+          module: sceneCompositeMod,
+          entryPoint: 'ucSceneSkyShellFragmentMain',
+          constants: { UC_ENABLE_HIGH: 1, UC_ENABLE_HIGH_NEAR_SLAB: 0, UC_ENABLE_LUNAR: 0 },
+          targets: [{ format: 'rgba16float' }, { format: 'rgba16float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      });
+      sceneCompositePrepassPipePromise = dev.createRenderPipelineAsync({
+        label: 'ucSceneCompositePrepassPipeline',
+        layout: sceneCompositePrepassPipeLayout,
+        vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
+        fragment: {
+          module: sceneCompositeMod,
+          entryPoint: 'ucSceneCompositePrepassMain',
+          constants: { UC_ENABLE_HIGH: 1 },
           targets: [{ format: 'rgba16float' }],
         },
         primitive: { topology: 'triangle-list' },
@@ -1399,13 +1563,28 @@ export class UnifiedCloudRenderer {
       skyP,
       airP,
       startupMarchP,
+      marchDayAnalyticP,
+      marchDayGlobalP,
+      marchDayGlobalNoPannusP,
+      marchLowAnalyticP,
+      marchLowGlobalP,
+      marchNightP,
+      marchLowNightP,
       resolveP,
       startupCompP,
+      skyShellP,
+      skyShellNoSlabP,
+      skyShellDayNoSlabP,
+      compPrepassP,
       bloomPreP,
       bloomDownP,
       bloomUpP,
       presentP,
       sceneCompP,
+      sceneSkyShellP,
+      sceneSkyShellNoSlabP,
+      sceneSkyShellDayNoSlabP,
+      sceneCompPrepassP,
       sceneOverP,
     ] = await Promise.all([
       dev.createComputePipelineAsync({
@@ -1431,6 +1610,90 @@ export class UnifiedCloudRenderer {
         primitive: { topology: 'triangle-list' },
       }),
       dev.createRenderPipelineAsync({
+        label: 'ucMarchDayAnalyticPipeline',
+        layout: marchPipeLayout,
+        vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
+        fragment: {
+          module: marchMod,
+          entryPoint: 'ucMarchFragmentMain',
+          constants: { UC_ENABLE_VDB: 0, UC_ENABLE_GLOBAL_DRIVE: 0, UC_ENABLE_LUNAR: 0 },
+          targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      }),
+      dev.createRenderPipelineAsync({
+        label: 'ucMarchDayGlobalPipeline',
+        layout: marchPipeLayout,
+        vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
+        fragment: {
+          module: marchMod,
+          entryPoint: 'ucMarchFragmentMain',
+          constants: { UC_ENABLE_VDB: 0, UC_ENABLE_GLOBAL_DRIVE: 1, UC_ENABLE_LUNAR: 0, UC_ENABLE_PANNUS: 1 },
+          targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      }),
+      dev.createRenderPipelineAsync({
+        label: 'ucMarchDayGlobalNoPannusPipeline',
+        layout: marchPipeLayout,
+        vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
+        fragment: {
+          module: marchMod,
+          entryPoint: 'ucMarchFragmentMain',
+          constants: { UC_ENABLE_VDB: 0, UC_ENABLE_GLOBAL_DRIVE: 1, UC_ENABLE_LUNAR: 0, UC_ENABLE_PANNUS: 0 },
+          targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      }),
+      dev.createRenderPipelineAsync({
+        label: 'ucMarchLowAnalyticPipeline',
+        layout: marchPipeLayout,
+        vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
+        fragment: {
+          module: marchMod,
+          entryPoint: 'ucMarchFragmentMain',
+          constants: { UC_ENABLE_VDB: 0, UC_ENABLE_GLOBAL_DRIVE: 0, UC_ENABLE_LUNAR: 0, UC_LOW_TIER: 1 },
+          targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      }),
+      dev.createRenderPipelineAsync({
+        label: 'ucMarchLowGlobalPipeline',
+        layout: marchPipeLayout,
+        vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
+        fragment: {
+          module: marchMod,
+          entryPoint: 'ucMarchFragmentMain',
+          constants: { UC_ENABLE_VDB: 0, UC_ENABLE_GLOBAL_DRIVE: 1, UC_ENABLE_LUNAR: 0, UC_LOW_TIER: 1 },
+          targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      }),
+      dev.createRenderPipelineAsync({
+        label: 'ucMarchNightPipeline',
+        layout: marchPipeLayout,
+        vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
+        fragment: {
+          module: marchMod,
+          entryPoint: 'ucMarchFragmentMain',
+          constants: { UC_ENABLE_VDB: 0, UC_ENABLE_SUN: 0, UC_ENABLE_LUNAR: 1 },
+          targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      }),
+      dev.createRenderPipelineAsync({
+        label: 'ucMarchLowNightPipeline',
+        layout: marchPipeLayout,
+        vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
+        fragment: {
+          module: marchMod,
+          entryPoint: 'ucMarchFragmentMain',
+          constants: { UC_ENABLE_VDB: 0, UC_ENABLE_SUN: 0, UC_ENABLE_LUNAR: 1, UC_LOW_TIER: 1 },
+          targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      }),
+      dev.createRenderPipelineAsync({
         label: 'ucResolvePipeline',
         layout: resolvePipeLayout,
         vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
@@ -1449,6 +1712,54 @@ export class UnifiedCloudRenderer {
           module: compositeMod,
           entryPoint: 'ucCompositeFragmentMain',
           constants: buildCompositeConstants(startupCompSpec),
+          targets: [{ format: 'rgba16float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      }),
+      dev.createRenderPipelineAsync({
+        label: 'ucSkyShellPipeline',
+        layout: compositePipeLayout,
+        vertex: { module: bloomVertexModule, entryPoint: 'mzFullscreenUvVertexMain' },
+        fragment: {
+          module: compositeMod,
+          entryPoint: 'ucSkyShellFragmentMain',
+          constants: { UC_ENABLE_HIGH: 1, UC_ENABLE_HIGH_NEAR_SLAB: 1 },
+          targets: [{ format: 'rgba16float' }, { format: 'rgba16float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      }),
+      dev.createRenderPipelineAsync({
+        label: 'ucSkyShellNoSlabPipeline',
+        layout: compositePipeLayout,
+        vertex: { module: bloomVertexModule, entryPoint: 'mzFullscreenUvVertexMain' },
+        fragment: {
+          module: compositeMod,
+          entryPoint: 'ucSkyShellFragmentMain',
+          constants: { UC_ENABLE_HIGH: 1, UC_ENABLE_HIGH_NEAR_SLAB: 0 },
+          targets: [{ format: 'rgba16float' }, { format: 'rgba16float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      }),
+      dev.createRenderPipelineAsync({
+        label: 'ucSkyShellDayNoSlabPipeline',
+        layout: compositePipeLayout,
+        vertex: { module: bloomVertexModule, entryPoint: 'mzFullscreenUvVertexMain' },
+        fragment: {
+          module: compositeMod,
+          entryPoint: 'ucSkyShellFragmentMain',
+          constants: { UC_ENABLE_HIGH: 1, UC_ENABLE_HIGH_NEAR_SLAB: 0, UC_ENABLE_LUNAR: 0 },
+          targets: [{ format: 'rgba16float' }, { format: 'rgba16float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      }),
+      dev.createRenderPipelineAsync({
+        label: 'ucCompositePrepassPipeline',
+        layout: compositePrepassPipeLayout,
+        vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
+        fragment: {
+          module: compositeMod,
+          entryPoint: 'ucCompositePrepassMain',
+          constants: { UC_ENABLE_HIGH: 1 },
           targets: [{ format: 'rgba16float' }],
         },
         primitive: { topology: 'triangle-list' },
@@ -1506,12 +1817,20 @@ export class UnifiedCloudRenderer {
         primitive: { topology: 'triangle-list' },
       }),
       sceneCompositePipePromise ?? Promise.resolve(undefined),
+      sceneSkyShellPipePromise ?? Promise.resolve(undefined),
+      sceneSkyShellNoSlabPipePromise ?? Promise.resolve(undefined),
+      sceneSkyShellDayNoSlabPipePromise ?? Promise.resolve(undefined),
+      sceneCompositePrepassPipePromise ?? Promise.resolve(undefined),
       sceneOverPipePromise ?? Promise.resolve(undefined),
       atmoBakePromise,
       uploadAndMipPromise,
     ]);
 
     this._sceneCompositePipeline = sceneCompP;
+    this._sceneSkyShellPipeline = sceneSkyShellP;
+    this._sceneSkyShellNoSlabPipeline = sceneSkyShellNoSlabP;
+    this._sceneSkyShellDayNoSlabPipeline = sceneSkyShellDayNoSlabP;
+    this._sceneCompositePrepassPipeline = sceneCompPrepassP;
     this._sceneOverPipeline = sceneOverP;
 
     this._skyViewPipeline = skyP;
@@ -1521,11 +1840,22 @@ export class UnifiedCloudRenderer {
     } else {
       this._marchPipelineNoVdb = startupMarchP;
     }
+    this._marchDayAnalyticPipeline = marchDayAnalyticP;
+    this._marchDayGlobalPipeline = marchDayGlobalP;
+    this._marchDayGlobalNoPannusPipeline = marchDayGlobalNoPannusP;
+    this._marchLowAnalyticPipeline = marchLowAnalyticP;
+    this._marchLowGlobalPipeline = marchLowGlobalP;
+    this._marchNightPipeline = marchNightP;
+    this._marchLowNightPipeline = marchLowNightP;
     this._resolvePipeline = resolveP;
     this._compositeStartupPipeline = startupCompP;
     if (isStartupCompFull) {
       this._compositeFullPipeline = startupCompP;
     }
+    this._skyShellPipeline = skyShellP;
+    this._skyShellNoSlabPipeline = skyShellNoSlabP;
+    this._skyShellDayNoSlabPipeline = skyShellDayNoSlabP;
+    this._compositePrepassPipeline = compPrepassP;
     this._bloomPrefilterPipeline = bloomPreP;
     this._bloomDownPipeline = bloomDownP;
     this._bloomUpPipeline = bloomUpP;
@@ -1709,6 +2039,31 @@ export class UnifiedCloudRenderer {
   private _clearMaterialPairGroups(): void {
     this._materialPairGroups.clear();
     this._compositeMaterialPairGroups.clear();
+    this._compositePrepassMaterialPairGroups.clear();
+  }
+
+  private _getCompositePrepassMaterialGroup(
+    midAtlasId: CloudShellAtlasId | undefined,
+    highAtlasId: CloudShellAtlasId | undefined
+  ): GPUBindGroup {
+    const key = `${midAtlasId ?? '_default'}|${highAtlasId ?? '_default'}`;
+    const cached = this._compositePrepassMaterialPairGroups.get(key);
+    if (cached) {
+      return cached;
+    }
+    const midView = (midAtlasId ? this._highPackViews.get(midAtlasId) : undefined) ?? this._defaultHighView;
+    const highView = (highAtlasId ? this._highPackViews.get(highAtlasId) : undefined) ?? this._defaultHighView;
+    const group = this.device.createBindGroup({
+      layout: this._compositePrepassMaterialLayout,
+      entries: [
+        ...this._compositePrepassBaseMaterialEntries,
+        { binding: 12, resource: midView },
+        { binding: 13, resource: this._globalCloudView },
+        { binding: 14, resource: highView },
+      ],
+    });
+    this._compositePrepassMaterialPairGroups.set(key, group);
+    return group;
   }
 
   private _getMaterialBindGroup(
@@ -2013,22 +2368,86 @@ export class UnifiedCloudRenderer {
     height: number,
     depth: number,
     format: 'r8unorm' | 'rg8unorm' | 'rgba8unorm',
-    label: string
+    label: string,
+    generateMips = false
   ): GPUTexture {
     const bpp = format === 'rgba8unorm' ? 4 : format === 'rg8unorm' ? 2 : 1;
+    const minDim = Math.min(width, height, depth);
+    const mipLevelCount =
+      generateMips && minDim >= 16 ? Math.min(4, 1 + Math.floor(Math.log2(minDim))) : 1;
     const tex = this._trackTexture({
       label,
       size: [width, height, depth],
+      mipLevelCount,
       dimension: '3d',
       format,
       usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING,
     });
     this.device.queue.writeTexture(
-      { texture: tex },
+      { texture: tex, mipLevel: 0 },
       data,
       { bytesPerRow: width * bpp, rowsPerImage: height },
       [width, height, depth]
     );
+    if (mipLevelCount > 1) {
+      let src = data;
+      let sw = width;
+      let sh = height;
+      let sd = depth;
+      for (let level = 1; level < mipLevelCount; level++) {
+        const dw = Math.max(1, sw >> 1);
+        const dh = Math.max(1, sh >> 1);
+        const dd = Math.max(1, sd >> 1);
+        const dst = new Uint8Array(dw * dh * dd * bpp) as Uint8Array<ArrayBuffer>;
+        const sSlice = sw * sh;
+        for (let z = 0; z < dd; z++) {
+          const z0 = z * 2;
+          const z1 = Math.min(sd - 1, z0 + 1);
+          const dZOff = z * dw * dh;
+          for (let y = 0; y < dh; y++) {
+            const y0 = y * 2;
+            const y1 = Math.min(sh - 1, y0 + 1);
+            const dRow = (dZOff + y * dw) * bpp;
+            for (let x = 0; x < dw; x++) {
+              const x0 = x * 2;
+              const x1 = Math.min(sw - 1, x0 + 1);
+              const i000 = (z0 * sSlice + y0 * sw + x0) * bpp;
+              const i100 = (z0 * sSlice + y0 * sw + x1) * bpp;
+              const i010 = (z0 * sSlice + y1 * sw + x0) * bpp;
+              const i110 = (z0 * sSlice + y1 * sw + x1) * bpp;
+              const i001 = (z1 * sSlice + y0 * sw + x0) * bpp;
+              const i101 = (z1 * sSlice + y0 * sw + x1) * bpp;
+              const i011 = (z1 * sSlice + y1 * sw + x0) * bpp;
+              const i111 = (z1 * sSlice + y1 * sw + x1) * bpp;
+              const dIdx = dRow + x * bpp;
+              for (let c = 0; c < bpp; c++) {
+                dst[dIdx + c] =
+                  (src[i000 + c]! +
+                    src[i100 + c]! +
+                    src[i010 + c]! +
+                    src[i110 + c]! +
+                    src[i001 + c]! +
+                    src[i101 + c]! +
+                    src[i011 + c]! +
+                    src[i111 + c]! +
+                    4) >>
+                  3;
+              }
+            }
+          }
+        }
+        this.device.queue.writeTexture(
+          { texture: tex, mipLevel: level },
+          dst,
+          { bytesPerRow: dw * bpp, rowsPerImage: dh },
+          [dw, dh, dd]
+        );
+        src = dst;
+        sw = dw;
+        sh = dh;
+        sd = dd;
+      }
+    }
     return tex;
   }
 
@@ -2235,13 +2654,18 @@ export class UnifiedCloudRenderer {
     const stride = unifiedCloudQualitySpecs[quality].bayerStride;
     const lowWidth = Math.max(1, Math.ceil(width / stride));
     const lowHeight = Math.max(1, Math.ceil(height / stride));
+    const shellStride = quality === 'low' ? 4 : 2;
+    const shellWidth = Math.max(1, Math.ceil(width / shellStride));
+    const shellHeight = Math.max(1, Math.ceil(height / shellStride));
     const existing = this._targets;
     if (
       existing &&
       existing.width === width &&
       existing.height === height &&
       existing.lowWidth === lowWidth &&
-      existing.lowHeight === lowHeight
+      existing.lowHeight === lowHeight &&
+      existing.shellWidth === shellWidth &&
+      existing.shellHeight === shellHeight
     ) {
       return existing;
     }
@@ -2259,6 +2683,18 @@ export class UnifiedCloudRenderer {
       label: 'ucMarchFront',
       size: [lowWidth, lowHeight],
       format: 'r32float',
+      usage: rtUsage,
+    });
+    const skyShellBack = this._trackTexture({
+      label: 'ucSkyShellBack',
+      size: [shellWidth, shellHeight],
+      format: 'rgba16float',
+      usage: rtUsage,
+    });
+    const skyShellFront = this._trackTexture({
+      label: 'ucSkyShellFront',
+      size: [shellWidth, shellHeight],
+      format: 'rgba16float',
       usage: rtUsage,
     });
     const histColor: [GPUTexture, GPUTexture] = [
@@ -2310,6 +2746,8 @@ export class UnifiedCloudRenderer {
 
     const marchColorView = marchColor.createView();
     const marchFrontView = marchFront.createView();
+    const skyShellBackView = skyShellBack.createView();
+    const skyShellFrontView = skyShellFront.createView();
     const histColorView: [GPUTextureView, GPUTextureView] = [
       histColor[0].createView(),
       histColor[1].createView(),
@@ -2399,11 +2837,17 @@ export class UnifiedCloudRenderer {
       height,
       lowWidth,
       lowHeight,
+      shellWidth,
+      shellHeight,
       quality,
       marchColor,
       marchFront,
       marchColorView,
       marchFrontView,
+      skyShellBack,
+      skyShellFront,
+      skyShellBackView,
+      skyShellFrontView,
       histColor,
       histFront,
       histMeta,
@@ -2438,6 +2882,28 @@ export class UnifiedCloudRenderer {
             { binding: 0, resource: histColorView[1] },
             { binding: 1, resource: histFrontView[1] },
             { binding: 2, resource: histMetaView[1] },
+          ],
+        }),
+      ],
+      compositePrepassRealtimeGroups: [
+        dev.createBindGroup({
+          layout: this._compositePrepassLayout,
+          entries: [
+            { binding: 0, resource: histColorView[0] },
+            { binding: 1, resource: histFrontView[0] },
+            { binding: 2, resource: histMetaView[0] },
+            { binding: 4, resource: skyShellBackView },
+            { binding: 5, resource: skyShellFrontView },
+          ],
+        }),
+        dev.createBindGroup({
+          layout: this._compositePrepassLayout,
+          entries: [
+            { binding: 0, resource: histColorView[1] },
+            { binding: 1, resource: histFrontView[1] },
+            { binding: 2, resource: histMetaView[1] },
+            { binding: 4, resource: skyShellBackView },
+            { binding: 5, resource: skyShellFrontView },
           ],
         }),
       ],
@@ -2478,6 +2944,8 @@ export class UnifiedCloudRenderer {
     this._sceneCompositeDepthView = undefined;
     this._sceneCompositeRealtimeGroups[0] = undefined;
     this._sceneCompositeRealtimeGroups[1] = undefined;
+    this._sceneCompositePrepassRealtimeGroups[0] = undefined;
+    this._sceneCompositePrepassRealtimeGroups[1] = undefined;
     this._sceneCompositeTeacherGroups[0] = undefined;
     this._sceneCompositeTeacherGroups[1] = undefined;
     this._sceneOverSourceView = undefined;
@@ -2494,6 +2962,8 @@ export class UnifiedCloudRenderer {
       this._sceneCompositeDepthView = depthView;
       this._sceneCompositeRealtimeGroups[0] = undefined;
       this._sceneCompositeRealtimeGroups[1] = undefined;
+      this._sceneCompositePrepassRealtimeGroups[0] = undefined;
+      this._sceneCompositePrepassRealtimeGroups[1] = undefined;
       this._sceneCompositeTeacherGroups[0] = undefined;
       this._sceneCompositeTeacherGroups[1] = undefined;
     }
@@ -2511,6 +2981,38 @@ export class UnifiedCloudRenderer {
       ],
     });
     cache[index] = group;
+    return group;
+  }
+
+  private _getSceneCompositePrepassBindGroup(
+    targets: SizeTargets,
+    depthView: GPUTextureView,
+    index: 0 | 1
+  ): GPUBindGroup {
+    if (this._sceneCompositeDepthView !== depthView) {
+      this._sceneCompositeDepthView = depthView;
+      this._sceneCompositeRealtimeGroups[0] = undefined;
+      this._sceneCompositeRealtimeGroups[1] = undefined;
+      this._sceneCompositePrepassRealtimeGroups[0] = undefined;
+      this._sceneCompositePrepassRealtimeGroups[1] = undefined;
+      this._sceneCompositeTeacherGroups[0] = undefined;
+      this._sceneCompositeTeacherGroups[1] = undefined;
+    }
+    const cached = this._sceneCompositePrepassRealtimeGroups[index];
+    if (cached !== undefined) {
+      return cached;
+    }
+    const group = this.device.createBindGroup({
+      layout: this._sceneCompositePrepassLayout!,
+      entries: [
+        { binding: 0, resource: targets.histColorView[index] },
+        { binding: 1, resource: targets.histFrontView[index] },
+        { binding: 3, resource: depthView },
+        { binding: 4, resource: targets.skyShellBackView },
+        { binding: 5, resource: targets.skyShellFrontView },
+      ],
+    });
+    this._sceneCompositePrepassRealtimeGroups[index] = group;
     return group;
   }
 
@@ -2536,6 +3038,8 @@ export class UnifiedCloudRenderer {
     }
     this._releaseTexture(t.marchColor);
     this._releaseTexture(t.marchFront);
+    this._releaseTexture(t.skyShellBack);
+    this._releaseTexture(t.skyShellFront);
     this._releaseTexture(t.histColor[0]);
     this._releaseTexture(t.histColor[1]);
     this._releaseTexture(t.histFront[0]);
@@ -2580,18 +3084,18 @@ export class UnifiedCloudRenderer {
     const prepared = this._prepareFrameUniforms(width, height, camera, light, settings, timestampMs, colorScale);
     this._encodeCoreCloudPasses(encoder, prepared, undefined);
 
-    const activeCompositeMaterialGroup = this._getMaterialBindGroup(
-      prepared.midAtlasId,
-      prepared.highAtlasId,
-      true
-    );
-    const layerGroup = this._getSceneCompositeBindGroup(
-      prepared.targets,
-      sceneDepthView,
-      prepared.isTeacher ? prepared.writeTeacher : prepared.writeHist,
-      prepared.isTeacher
-    );
-    {
+    if (prepared.isTeacher || !this._sceneSkyShellPipeline || !this._sceneCompositePrepassPipeline) {
+      const activeCompositeMaterialGroup = this._getMaterialBindGroup(
+        prepared.midAtlasId,
+        prepared.highAtlasId,
+        true
+      );
+      const layerGroup = this._getSceneCompositeBindGroup(
+        prepared.targets,
+        sceneDepthView,
+        prepared.isTeacher ? prepared.writeTeacher : prepared.writeHist,
+        prepared.isTeacher
+      );
       const pass = encoder.beginRenderPass({
         label: 'Unified cloud scene layer',
         colorAttachments: [
@@ -2602,6 +3106,58 @@ export class UnifiedCloudRenderer {
       pass.setBindGroup(0, this._sharedGroup);
       pass.setBindGroup(1, activeCompositeMaterialGroup);
       pass.setBindGroup(2, layerGroup);
+      pass.draw(3);
+      pass.end();
+    } else {
+      if (prepared.runSkyShell) {
+        const activeCompositeMaterialGroup = this._getMaterialBindGroup(
+          prepared.midAtlasId,
+          prepared.highAtlasId,
+          true
+        );
+        const shellLayerGroup = this._getSceneCompositeBindGroup(
+          prepared.targets,
+          sceneDepthView,
+          prepared.writeHist,
+          false
+        );
+        const pass = encoder.beginRenderPass({
+          label: 'Unified cloud scene sky-shells',
+          colorAttachments: [
+            { view: prepared.targets.skyShellBackView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
+            { view: prepared.targets.skyShellFrontView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
+          ],
+        });
+        const lunarActive = this._uniformData[99]! > 0.0;
+        const sceneShellNoSlab = !lunarActive
+          ? (this._sceneSkyShellDayNoSlabPipeline ?? this._sceneSkyShellNoSlabPipeline)
+          : this._sceneSkyShellNoSlabPipeline;
+        pass.setPipeline(
+          prepared.nearSlabActive
+            ? this._sceneSkyShellPipeline
+            : (sceneShellNoSlab ?? this._sceneSkyShellPipeline)
+        );
+        pass.setBindGroup(0, this._sharedGroup);
+        pass.setBindGroup(1, activeCompositeMaterialGroup);
+        pass.setBindGroup(2, shellLayerGroup);
+        pass.draw(3);
+        pass.end();
+      }
+      const prepassLayerGroup = this._getSceneCompositePrepassBindGroup(
+        prepared.targets,
+        sceneDepthView,
+        prepared.writeHist
+      );
+      const pass = encoder.beginRenderPass({
+        label: 'Unified cloud scene layer',
+        colorAttachments: [
+          { view: prepared.targets.hdrSceneView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
+        ],
+      });
+      pass.setPipeline(this._sceneCompositePrepassPipeline);
+      pass.setBindGroup(0, this._sharedGroup);
+      pass.setBindGroup(1, this._getCompositePrepassMaterialGroup(prepared.midAtlasId, prepared.highAtlasId));
+      pass.setBindGroup(2, prepassLayerGroup);
       pass.draw(3);
       pass.end();
     }
@@ -2651,7 +3207,7 @@ export class UnifiedCloudRenderer {
     }
     const cpuStart = performance.now();
     const prepared = this._prepareFrameUniforms(width, height, camera, light, settings, timestampMs, undefined);
-    const { targets, isTeacher, writeHist, writeTeacher, midAtlasId, highAtlasId, activeCompositePipeline } =
+    const { targets, isTeacher, runSkyShell, nearSlabActive, writeHist, writeTeacher, midAtlasId, highAtlasId, activeCompositePipeline } =
       prepared;
     const secondaryMoonSkipped = this._pendingCommit.secondaryMoonSkipped;
 
@@ -2669,12 +3225,14 @@ export class UnifiedCloudRenderer {
     const enc = this.device.createCommandEncoder({ label: 'ucFrameEncoder' });
     this._encodeCoreCloudPasses(enc, prepared, tsSlot);
 
-    // 4. Composite sky + curved Earth + high/low clouds into exposure-scaled linear HDR target.
-    {
+    // 4. Offscreen reduced-resolution mid/high curved shells (skipped in Teacher MC or when shells inactive)
+    //    followed by full-resolution sky + Earth + orbital/low/shell HDR composite.
+    if (!isTeacher && runSkyShell) {
       const pass = enc.beginRenderPass({
-        label: 'Unified cloud HDR composite',
+        label: 'Unified cloud sky-shells',
         colorAttachments: [
-          { view: targets.hdrSceneView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
+          { view: targets.skyShellBackView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
+          { view: targets.skyShellFrontView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
         ],
         ...(tsSlot
           ? {
@@ -2686,13 +3244,42 @@ export class UnifiedCloudRenderer {
           : {}),
       });
       const activeCompositeMaterialGroup = this._getMaterialBindGroup(midAtlasId, highAtlasId, true);
-      pass.setPipeline(activeCompositePipeline);
+      const lunarActive = this._uniformData[99]! > 0.0;
+      const labShellNoSlab = !lunarActive ? this._skyShellDayNoSlabPipeline : this._skyShellNoSlabPipeline;
+      pass.setPipeline(nearSlabActive ? this._skyShellPipeline : labShellNoSlab);
       pass.setBindGroup(0, this._sharedGroup);
       pass.setBindGroup(1, activeCompositeMaterialGroup);
-      pass.setBindGroup(
-        2,
-        isTeacher ? targets.compositeTeacherGroups[writeTeacher] : targets.compositeRealtimeGroups[writeHist]
-      );
+      pass.setBindGroup(2, targets.compositeRealtimeGroups[writeHist]);
+      pass.draw(3);
+      pass.end();
+    }
+    {
+      const pass = enc.beginRenderPass({
+        label: 'Unified cloud HDR composite',
+        colorAttachments: [
+          { view: targets.hdrSceneView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
+        ],
+        ...(tsSlot && (isTeacher || !runSkyShell)
+          ? {
+              timestampWrites: {
+                querySet: tsSlot.querySet,
+                beginningOfPassWriteIndex: 8,
+              },
+            }
+          : {}),
+      });
+      if (isTeacher) {
+        const activeCompositeMaterialGroup = this._getMaterialBindGroup(midAtlasId, highAtlasId, true);
+        pass.setPipeline(activeCompositePipeline);
+        pass.setBindGroup(0, this._sharedGroup);
+        pass.setBindGroup(1, activeCompositeMaterialGroup);
+        pass.setBindGroup(2, targets.compositeTeacherGroups[writeTeacher]);
+      } else {
+        pass.setPipeline(this._compositePrepassPipeline);
+        pass.setBindGroup(0, this._sharedGroup);
+        pass.setBindGroup(1, this._getCompositePrepassMaterialGroup(midAtlasId, highAtlasId));
+        pass.setBindGroup(2, targets.compositePrepassRealtimeGroups[writeHist]);
+      }
       pass.draw(3);
       pass.end();
     }
@@ -3278,10 +3865,14 @@ export class UnifiedCloudRenderer {
       ],
       136
     );
+    const effectiveVdbBlendWeight =
+      settings.lightingMode !== 'teacher' && (settings.quality === 'low' || camera.heightMetres > 16000)
+        ? 0.0
+        : settings.vdbBlendWeight;
     d.set(
       [
         settings.groundBounceGain,
-        settings.vdbBlendWeight,
+        effectiveVdbBlendWeight,
         settings.macroProbabilityOverride,
         settings.teacherMaxBounces,
       ],
@@ -3499,12 +4090,16 @@ export class UnifiedCloudRenderer {
     const activeCompositePipeline = matchesStartupComposite
       ? this._compositeStartupPipeline
       : (this._compositeFullPipeline ?? this._compositeStartupPipeline);
-    const pipelineReadyForShells = matchesStartupComposite || this._compositeFullPipeline !== undefined;
+    const pipelineReadyForShells = !isTeacher || matchesStartupComposite || this._compositeFullPipeline !== undefined;
     const midMeta =
       midEnabled && pipelineReadyForShells && midAtlasId ? this._highPackMeta.get(midAtlasId) : undefined;
     const highMeta =
       highEnabled && pipelineReadyForShells && highAtlasId ? this._highPackMeta.get(highAtlasId) : undefined;
     const anyShellReady = midMeta !== undefined || highMeta !== undefined;
+    const runSkyShell = !isTeacher && anyShellReady && camera.heightMetres < 76000;
+    const nearSlabActive =
+      (midMeta !== undefined && Math.abs(camera.heightMetres - settings.midCloudAltitudeMetres) < HIGH_SLAB_FADE_METRES) ||
+      (highMeta !== undefined && Math.abs(camera.heightMetres - settings.highCirrusAltitudeMetres) < HIGH_SLAB_FADE_METRES);
     d.set(
       [lowActive ? 1.0 : 0.0, wantAnyShell ? 1.0 : 0.0, CLOUD_SHELL_SLOT_COUNT, anyShellReady ? 1.0 : 0.0],
       216
@@ -3757,6 +4352,8 @@ export class UnifiedCloudRenderer {
       targets,
       atmoDirty,
       lowActive,
+      runSkyShell,
+      nearSlabActive,
       teacherPipeline,
       isTeacher,
       midAtlasId,
@@ -3856,9 +4453,35 @@ export class UnifiedCloudRenderer {
             : {}),
         });
         const useVdbPipeline = this._hasVdbAtlas && this._uniformData[141]! > 0.001;
-        const marchPipeline = useVdbPipeline
-          ? (this._marchPipeline ?? this._marchPipelineNoVdb!)
-          : (this._marchPipelineNoVdb ?? this._marchPipeline!);
+        const sunActive = this._uniformData[91]! > 0.0;
+        const lunarActive = this._uniformData[99]! > 0.0;
+        const isLowTier = this._uniformData[159]! < 16.0;
+        const globalDriveActive =
+          this._uniformData[256]! > 0.5 && (this._uniformData[257]! > 0.005 || this._uniformData[258]! > 0.5);
+        const pannusPossible =
+          this._uniformData[258]! > 0.5 &&
+          (this._uniformData[255]! > 0.5 || this._globalRegionMeta[1]! > 0.5) &&
+          this._uniformData[71]! <= 11500.0;
+        let marchPipeline: GPURenderPipeline;
+        if (useVdbPipeline) {
+          marchPipeline = this._marchPipeline ?? this._marchPipelineNoVdb!;
+        } else if (!lunarActive && isLowTier) {
+          marchPipeline = globalDriveActive
+            ? (this._marchLowGlobalPipeline ?? this._marchDayGlobalNoPannusPipeline ?? this._marchPipelineNoVdb ?? this._marchPipeline!)
+            : (this._marchLowAnalyticPipeline ?? this._marchDayAnalyticPipeline ?? this._marchPipelineNoVdb ?? this._marchPipeline!);
+        } else if (!lunarActive) {
+          marchPipeline = globalDriveActive
+            ? (pannusPossible
+                ? (this._marchDayGlobalPipeline ?? this._marchPipelineNoVdb ?? this._marchPipeline!)
+                : (this._marchDayGlobalNoPannusPipeline ?? this._marchDayGlobalPipeline ?? this._marchPipelineNoVdb ?? this._marchPipeline!))
+            : (this._marchDayAnalyticPipeline ?? this._marchPipelineNoVdb ?? this._marchPipeline!);
+        } else if (!sunActive && isLowTier) {
+          marchPipeline = this._marchLowNightPipeline ?? this._marchNightPipeline ?? this._marchPipelineNoVdb ?? this._marchPipeline!;
+        } else if (!sunActive) {
+          marchPipeline = this._marchNightPipeline ?? this._marchPipelineNoVdb ?? this._marchPipeline!;
+        } else {
+          marchPipeline = this._marchPipelineNoVdb ?? this._marchPipeline!;
+        }
         pass.setPipeline(marchPipeline);
         pass.setBindGroup(0, this._sharedGroup);
         pass.setBindGroup(1, activeMaterialGroup);
@@ -3982,7 +4605,20 @@ export class UnifiedCloudRenderer {
     this._pendingCommit.active = false;
     this._clearSceneBindGroups();
     this._sceneCompositePipeline = undefined;
+    this._sceneSkyShellPipeline = undefined;
+    this._sceneSkyShellNoSlabPipeline = undefined;
+    this._sceneSkyShellDayNoSlabPipeline = undefined;
+    this._sceneCompositePrepassPipeline = undefined;
     this._sceneOverPipeline = undefined;
+    this._marchPipeline = undefined;
+    this._marchPipelineNoVdb = undefined;
+    this._marchDayAnalyticPipeline = undefined;
+    this._marchDayGlobalPipeline = undefined;
+    this._marchDayGlobalNoPannusPipeline = undefined;
+    this._marchLowAnalyticPipeline = undefined;
+    this._marchLowGlobalPipeline = undefined;
+    this._marchNightPipeline = undefined;
+    this._marchLowNightPipeline = undefined;
     this._marchWarmupPromise = undefined;
     this._compositeFullWarmupPromise = undefined;
     this._teacherPipeline = undefined;
@@ -3993,6 +4629,7 @@ export class UnifiedCloudRenderer {
     this._highPackMeta.clear();
     this._baseMaterialEntries = [];
     this._compositeBaseMaterialEntries = [];
+    this._compositePrepassBaseMaterialEntries = [];
     this._timingListeners.length = 0;
     this._releaseSizeTargets();
     for (const slot of this._tsRing) {

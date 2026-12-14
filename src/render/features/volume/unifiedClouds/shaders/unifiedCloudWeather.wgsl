@@ -171,37 +171,53 @@ fn ucGlobalRegionLod(baseLod: f32) -> f32 {
   return clamp(baseLod - zoomShift, 0.0, maxLod);
 }
 
-// Fetch raw (unmodulated) Layer 0 state and Layer 1 hydrology, compositing the active feathered region when inside bounds.
-fn ucSampleGlobalRawPair(unitN: vec3f, baseLod: f32) -> UcGlobalSample {
+struct UcGlobalEqCoord {
+  u: f32,
+  vBase: f32,
+  reg: vec3f,
+};
+
+fn ucGlobalEqCoord(unitN: vec3f) -> UcGlobalEqCoord {
+  let lat = asin(clamp(unitN.z, -1.0, 1.0));
+  let vBase = 0.5 - lat * UC_INV_PI;
+  let rawLon = atan2(unitN.y, unitN.x) + uc.globalCloud.w;
+  let u = fract(rawLon * (0.5 * UC_INV_PI) + 0.5);
+  let reg = ucGlobalRegionUvWeightFromLonLat(rawLon, lat);
+  return UcGlobalEqCoord(u, vBase, reg);
+}
+
+// Fetch raw Layer 0 state and Layer 1 hydrology from precomputed equirectangular + regional coordinates (zero atan2/asin).
+fn ucSampleGlobalRawPairAtCoord(coord: UcGlobalEqCoord, baseLod: f32) -> UcGlobalSample {
   let dims = vec2f(textureDimensions(ucGlobalCloudTex, 0));
   let maxLod = max(0.0, log2(max(dims.x, dims.y)) - 1.0);
   let lod = clamp(baseLod, 0.0, maxLod);
   let padV = min(0.45, (0.5 * exp2(lod)) / max(1.0, dims.y));
-  let lat = asin(clamp(unitN.z, -1.0, 1.0));
-  let v = clamp(0.5 - lat * UC_INV_PI, padV, 1.0 - padV);
-  let rawLon = atan2(unitN.y, unitN.x) + uc.globalCloud.w;
-  let u = fract(rawLon * (0.5 * UC_INV_PI) + 0.5);
-  var rawState = textureSampleLevel(ucGlobalCloudTex, ucRepeatLinear, vec2f(u, v), 0i, lod);
+  let v = clamp(coord.vBase, padV, 1.0 - padV);
+  var rawState = textureSampleLevel(ucGlobalCloudTex, ucRepeatLinear, vec2f(coord.u, v), 0i, lod);
   let hasGlobalL1 = uc.moonOpticsB.w > 0.5;
   var hydro = vec4f(0.0, 0.5, 0.5, 0.5);
   var hydroW = select(0.0, 1.0, hasGlobalL1);
   if (hasGlobalL1) {
-    hydro = textureSampleLevel(ucGlobalCloudTex, ucRepeatLinear, vec2f(u, v), 1i, lod);
+    hydro = textureSampleLevel(ucGlobalCloudTex, ucRepeatLinear, vec2f(coord.u, v), 1i, lod);
   }
-  let reg = ucGlobalRegionUvWeightFromLonLat(rawLon, lat);
-  if (reg.z > 0.001) {
+  if (coord.reg.z > 0.001) {
     let rLod = ucGlobalRegionLod(baseLod);
     let pad = min(vec2f(0.45), vec2f(0.5 * exp2(rLod)) / max(vec2f(1.0), dims));
-    let rUv = clamp(reg.xy, pad, vec2f(1.0) - pad);
+    let rUv = clamp(coord.reg.xy, pad, vec2f(1.0) - pad);
     let regState = textureSampleLevel(ucGlobalCloudTex, ucClampLinear, rUv, 2i, rLod);
-    rawState = mix(rawState, regState, reg.z);
+    rawState = mix(rawState, regState, coord.reg.z);
     if (uc.globalRegionMeta.y > 0.5) {
       let regHydro = textureSampleLevel(ucGlobalCloudTex, ucClampLinear, rUv, 3i, rLod);
-      hydro = select(regHydro, mix(hydro, regHydro, reg.z), hasGlobalL1);
-      hydroW = mix(hydroW, 1.0, reg.z);
+      hydro = select(regHydro, mix(hydro, regHydro, coord.reg.z), hasGlobalL1);
+      hydroW = mix(hydroW, 1.0, coord.reg.z);
     }
   }
   return UcGlobalSample(rawState, hydro, hydroW);
+}
+
+// Fetch raw (unmodulated) Layer 0 state and Layer 1 hydrology, compositing the active feathered region when inside bounds.
+fn ucSampleGlobalRawPair(unitN: vec3f, baseLod: f32) -> UcGlobalSample {
+  return ucSampleGlobalRawPairAtCoord(ucGlobalEqCoord(unitN), baseLod);
 }
 
 // Sample optional Layer 1 hydrology/wind slice (including active region slice 3); zero extra fetch when absent.
@@ -459,17 +475,23 @@ fn ucShellTargetCoverage(unitN: vec3f, userCov: f32, isIce: bool) -> f32 {
   return ucGlobalMapLayerCov(select(st.g, st.b, isIce), userCov);
 }
 
-// Per-band Layer 1 hydrology optical-depth scale for local CM/CH shells under globalClimateDrive (1.0 when absent).
-fn ucShellGlobalHydroOpt(unitN: vec3f, isIce: bool) -> f32 {
-  if (!ucHasGlobalHydro() || uc.globalCloud.z < 0.5) {
-    return 1.0;
+// Single-fetch combined CM/CH target coverage (x) and Layer 1 hydrology optical scale (y) at shared LOD 1.8.
+fn ucShellGlobalFetch(unitN: vec3f, userCov: f32, isIce: bool) -> vec2f {
+  if (uc.globalCloud.x < 0.5 || uc.globalCloud.z < 0.5 || userCov <= 0.001) {
+    return vec2f(userCov, 1.0);
   }
   let pair = ucSampleGlobalRawPair(unitN, ucGlobalLocalDriveLod(1.8));
-  if (pair.hydroWeight <= 0.001) {
-    return 1.0;
+  let hw = pair.hydroWeight;
+  let hasHydro = hw > 0.001;
+  var st = pair.state;
+  var hydroOpt = 1.0;
+  if (hasHydro) {
+    st = mix(pair.state, ucApplyGlobalHydroArea(pair.state, pair.hydro), hw);
+    let opt = ucGlobalHydroOpticalScale(pair.hydro, pair.state.a);
+    hydroOpt = mix(1.0, select(opt.y, opt.z, isIce), hw);
   }
-  let opt = ucGlobalHydroOpticalScale(pair.hydro, pair.state.a);
-  return mix(1.0, select(opt.y, opt.z, isIce), pair.hydroWeight);
+  let cov = ucGlobalMapLayerCov(select(st.g, st.b, isIce), userCov);
+  return vec2f(cov, hydroOpt);
 }
 
 // Compact per-ray cached global weather state shared across macro weather, shadow taps, lighting, and pannus.
@@ -483,6 +505,13 @@ struct UcGlobalLowCtx {
   fx: vec4f,
 };
 
+// 3-u32 packed representation of UcGlobalLowCtx kept live across the march loop (cuts 12 -> 3 live VGPRs).
+struct UcGlobalLowPacked {
+  p0: u32,
+  p1: u32,
+  p2: u32,
+};
+
 fn ucDefaultGlobalLowCtx() -> UcGlobalLowCtx {
   let baseCov = select(uc.cloudShape.x, uc.cloudExtra.z, uc.cloudExtra.z >= 0.0);
   return UcGlobalLowCtx(
@@ -492,8 +521,46 @@ fn ucDefaultGlobalLowCtx() -> UcGlobalLowCtx {
   );
 }
 
+fn ucPackGlobalLowCtx(c: UcGlobalLowCtx) -> UcGlobalLowPacked {
+  let convEnc = select(0.0, 0.25 + clamp(c.macroA.z, 0.0, 1.0) * 0.75, c.macroA.z >= 0.0);
+  let p0 = pack4x8unorm(vec4f(
+    clamp(c.macroA.x, 0.0, 1.0),
+    clamp(c.macroA.y, 0.0, 1.0),
+    convEnc,
+    clamp(c.macroA.w, 0.0, 1.0)
+  ));
+  let p1 = pack4x8unorm(vec4f(
+    clamp(c.hydroMod.x * 0.5, 0.0, 1.0),
+    clamp(c.hydroMod.y, 0.0, 1.0),
+    clamp(c.hydroMod.z, 0.0, 1.0),
+    clamp(c.hydroMod.w, 0.0, 1.0)
+  ));
+  let p2 = pack4x8unorm(vec4f(
+    clamp(c.fx.x, 0.0, 1.0),
+    clamp(c.fx.y * 0.5 + 0.5, 0.0, 1.0),
+    clamp(c.fx.z * 0.5 + 0.5, 0.0, 1.0),
+    clamp(c.fx.w, 0.0, 1.0)
+  ));
+  return UcGlobalLowPacked(p0, p1, p2);
+}
+
+fn ucUnpackGlobalLowCtx(pk: UcGlobalLowPacked) -> UcGlobalLowCtx {
+  if (!UC_ENABLE_GLOBAL_DRIVE) {
+    return ucDefaultGlobalLowCtx();
+  }
+  let v0 = unpack4x8unorm(pk.p0);
+  let v1 = unpack4x8unorm(pk.p1);
+  let v2 = unpack4x8unorm(pk.p2);
+  let conv = select(-1.0, clamp((v0.z - 0.25) / 0.75, 0.0, 1.0), v0.z > 0.125);
+  return UcGlobalLowCtx(
+    vec4f(v0.x, v0.y, conv, v0.w),
+    vec4f(v1.x * 2.0, v1.y, v1.z, v1.w),
+    vec4f(v2.x, v2.y * 2.0 - 1.0, v2.z * 2.0 - 1.0, v2.w)
+  );
+}
+
 fn ucFetchGlobalLowCtx(unitN: vec3f) -> UcGlobalLowCtx {
-  if (uc.globalCloud.x < 0.5 || (uc.globalCloud.y <= 0.005 && uc.globalCloud.z < 0.5)) {
+  if (!UC_ENABLE_GLOBAL_DRIVE || uc.globalCloud.x < 0.5 || (uc.globalCloud.y <= 0.005 && uc.globalCloud.z < 0.5)) {
     return ucDefaultGlobalLowCtx();
   }
   let baseCov = select(uc.cloudShape.x, uc.cloudExtra.z, uc.cloudExtra.z >= 0.0);
@@ -1343,7 +1410,8 @@ fn ucHighSunTransmittance(relPos: vec3f, hM: f32, up: vec3f, lightDir: vec3f) ->
     let tex = ucShellSampleTex(shell.scale.w, sUv, sUvP, shPoleW, 4.0);
     let mUv = ucShellEffectiveMacroUv(shSurfD, shell, shPoleW);
     let isIce = ucShellHasFlag(shell, UC_SHELL_FLAG_ICE_PHASE);
-    let effCov = ucShellTargetCoverage(shUp, shell.geom.y, isIce);
+    let gSh = ucShellGlobalFetch(shUp, shell.geom.y, isIce);
+    let effCov = gSh.x;
     let kernel = i32(shell.geom.w + 0.5);
     let gain = shell.geom.z * shell.optics.w;
 
@@ -1355,8 +1423,7 @@ fn ucHighSunTransmittance(relPos: vec3f, hM: f32, up: vec3f, lightDir: vec3f) ->
       let waveT = max(0.0, (tex.b * tex.b) * shell.optics.z - 0.045) * 0.28;
       var asBaseT = 0.0;
       if (uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5 && effCov > 0.42) {
-        let hydroSh = ucShellGlobalHydroOpt(shUp, false);
-        let hydroNorm = mix(0.28, 1.42, clamp(hydroSh, 0.0, 1.48) / 1.48);
+        let hydroNorm = mix(0.28, 1.42, clamp(gSh.y, 0.0, 1.48) / 1.48);
         asBaseT = pow(smoothstep(0.42, 0.94, effCov), 1.30) * 0.62 * hydroNorm;
       }
       layerTau = (seaT + bankT + waveT + asBaseT) * envMid * gain;

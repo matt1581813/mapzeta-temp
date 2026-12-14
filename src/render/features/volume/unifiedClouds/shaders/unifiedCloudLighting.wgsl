@@ -61,6 +61,7 @@ fn ucShadowConeDepth(
   hasNearWeather: bool,
   allowFarOcc: bool,
   tauEarlyBreak: f32,
+  curT: f32,
   convSupp: f32,
   gCtx: UcGlobalLowCtx
 ) -> vec2f {
@@ -76,6 +77,8 @@ fn ucShadowConeDepth(
   );
   let dists = array<f32, 6>(22.0, 62.0, 155.0, 380.0, 920.0, 2150.0);
   let widths = array<f32, 6>(34.0, 62.0, 145.0, 340.0, 740.0, 1300.0);
+  // On 2-tap low tier, span near relief (68 m) + full-deck body (360 m) so thick cloud bases preserve authentic grey relief.
+  let wideLowTaps = UC_LOW_TIER || tapCount <= 2u;
   let ang = jitter * 6.2831853;
   let ca = cos(ang);
   let sa = sin(ang);
@@ -86,8 +89,11 @@ fn ucShadowConeDepth(
   var tauNear = 0.0;
   var exitedTop = false;
   var lastH = uc.cameraUp.w + ucHeightDelta(relPos);
-  for (var i = 0u; i < tapCount; i++) {
-    let d = dists[i] * select(distJit, 0.94 + 0.12 * jitter, i >= 4u);
+  let loopTaps = select(tapCount, min(tapCount, 2u), UC_LOW_TIER);
+  for (var i = 0u; i < loopTaps; i++) {
+    let baseDist = select(dists[i], select(360.0, 68.0, i == 0u), wideLowTaps);
+    let baseWidth = select(widths[i], select(660.0, 145.0, i == 0u), wideLowTaps);
+    let d = baseDist * select(distJit, 0.94 + 0.12 * jitter, i >= 4u);
     let o = coneOffsets[i];
     let rotO = vec2f(o.x * ca - o.y * sa, o.x * sa + o.y * ca);
     let spread = d * select(0.068, 0.056, i <= 2u);
@@ -102,19 +108,20 @@ fn ucShadowConeDepth(
     if (h < uc.shell.x - 260.0) {
       continue;
     }
-    let useFine = i < fineTaps && footprintM < 26.0;
-    let sampleCurl = i <= 1u;
-    let sample3d = i < 5u;
+    let useFine = !UC_LOW_TIER && i < fineTaps && footprintM < 26.0;
+    let isLowShadow = UC_LOW_TIER || uc.marchB.w < 16.0;
+    let sampleCurl = !isLowShadow && i == 0u;
+    let sample3d = i < 4u;
     let probeFp = max(footprintM, select(24.0 + d * 0.04, footprintM, useFine));
-    let reuseW = hasNearWeather && i <= 2u;
+    let reuseW = hasNearWeather && i <= 3u;
     let s = ucEvaluateShadowSigma(q, h, dh, probeFp, length(q), useFine, sampleCurl, sample3d, nearWeather, reuseW, convSupp, gCtx);
-    let contrib = s * widths[i];
+    let contrib = s * baseWidth;
     tauTotal += contrib;
-    if (i < 3u) {
+    if (i < 3u && (!wideLowTaps || i == 0u)) {
       tauNear += contrib;
     }
     // Deep inside optically thick cumulus bellies, direct multi-scatter octaves are < 0.003 of sky ambient.
-    if (i >= 3u && tauTotal > tauEarlyBreak) {
+    if (!UC_LOW_TIER && i >= 3u && tauTotal > tauEarlyBreak) {
       break;
     }
   }
@@ -123,7 +130,7 @@ fn ucShadowConeDepth(
   // toward the low sun; upper slopes / cloud tops (above view) shoot cleanly out into unobstructed golden sunlight!
   let h0 = uc.cameraUp.w + ucHeightDelta(relPos);
   let midCloudH = mix(uc.shell.x, uc.shell.y, 0.50);
-  if (allowFarOcc && !exitedTop && tauTotal < 24.0 && h0 < midCloudH && lastH < uc.shell.y - 160.0) {
+  if (!UC_LOW_TIER && allowFarOcc && !exitedTop && tauTotal < 24.0 && h0 < midCloudH && lastH < uc.shell.y - 160.0) {
     let up0 = ucUnitUpAt(relPos);
     let muL = dot(up0, lightDir);
     if (muL > 0.015) {
@@ -207,6 +214,14 @@ fn ucAnalyticOneLight(
     // Above the shallow procedural deck (h > uc.shell.y) with light from above (muLight >= 0),
     // procedural deck density is identically 0 along the upward ray -> skip all procedural shadow taps!
     let hM = hKm * 1000.0;
+    let vdbLightMatch = (!isLunar && uc.sunDirLux.w > 0.0) || (isLunar && uc.sunDirLux.w <= 0.0);
+    let vdbTau = select(0.0, eval.vdbSunTau, UC_ENABLE_VDB && vdbLightMatch);
+    let subCloudMaskD = 1.0 - smoothstep(uc.shell.x - 220.0, uc.shell.x - 105.0, hM);
+    let macroThick = select(eval.baseRelief, clamp(nearWeather.coverage * 0.72 + eval.baseRelief * 0.28, 0.0, 1.0), hasNearWeather);
+    let colTau = mix(mix(10.0, 58.0, smoothstep(0.62, 0.96, macroThick)), 72.0, stormBase * subCloudMaskD);
+    let stormDepthFrac = pow(max(0.0, 1.0 - eval.heightFrac), 1.65);
+    let stormOverTau = storm * stormDepthFrac * colTau / max(0.28, max(0.0, muLight));
+
     let shallowFade = select(
       1.0,
       1.0 - smoothstep(uc.shell.y - 420.0, uc.shell.y - 20.0, hM),
@@ -214,21 +229,27 @@ fn ucAnalyticOneLight(
     );
     var depthPair = vec2f(0.0);
     if ((hM <= uc.shell.y - 20.0 && shallowFade > 0.01) || muLight < 0.0) {
-      let heroTrim = UC_ENABLE_VDB && eval.vdbWeight > 0.75 && hM > uc.shell.x + 350.0;
-      let effTaps = select(tapCount, min(tapCount, 4u), curT < 0.25 || heroTrim);
-      let tauBreak = select(42.0, 26.0, curT < 0.25);
-      depthPair = ucShadowConeDepth(
-        relPos, lightDir, footprintM, jitter, effTaps, fineTaps, nearWeather, hasNearWeather, !isLunar, tauBreak,
-        ucConvectiveSuppression(highSunTrans), gCtx
-      ) * shallowFade;
+      if (stormOverTau >= 26.0) {
+        // Under heavy nimbostratus/pannus where overhead storm column optical depth already exceeds 26 (exp(-26) < 5e-12),
+        // direct sunlight is completely extinguished; skip the 5-tap 3D shadow cone with a zero-cost deepSlab estimate.
+        depthPair = vec2f(eval.dimProfile * 12.0, eval.dimProfile * 4.0) * shallowFade;
+      } else {
+        let heroTrim = UC_ENABLE_VDB && eval.vdbWeight > 0.75 && hM > uc.shell.x + 350.0;
+        let inStormPannus = (hM < uc.shell.x - 140.0 && storm > 0.35) || stormOverTau >= 12.0;
+        let highAltOrbView = uc.cameraUp.w > 18000.0 && uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01;
+        var effTaps = select(
+          select(tapCount, min(tapCount, 4u), curT < 0.25 || heroTrim),
+          min(tapCount, 2u),
+          inStormPannus || highAltOrbView
+        );
+        let tauBreak = select(select(30.0, 20.0, curT < 0.25), 12.0, inStormPannus);
+        depthPair = ucShadowConeDepth(
+          relPos, lightDir, footprintM, jitter, effTaps, fineTaps, nearWeather, hasNearWeather,
+          !isLunar && !inStormPannus && !highAltOrbView, tauBreak,
+          curT, ucConvectiveSuppression(highSunTrans), gCtx
+        ) * shallowFade;
+      }
     }
-    let vdbLightMatch = (!isLunar && uc.sunDirLux.w > 0.0) || (isLunar && uc.sunDirLux.w <= 0.0);
-    let vdbTau = select(0.0, eval.vdbSunTau, UC_ENABLE_VDB && vdbLightMatch);
-    let subCloudMaskD = 1.0 - smoothstep(uc.shell.x - 220.0, uc.shell.x - 105.0, hKm * 1000.0);
-    let macroThick = select(eval.baseRelief, clamp(nearWeather.coverage * 0.72 + eval.baseRelief * 0.28, 0.0, 1.0), hasNearWeather);
-    let colTau = mix(mix(10.0, 58.0, smoothstep(0.62, 0.96, macroThick)), 72.0, stormBase * subCloudMaskD);
-    let stormDepthFrac = pow(max(0.0, 1.0 - eval.heightFrac), 1.65);
-    let stormOverTau = storm * stormDepthFrac * colTau / max(0.28, max(0.0, muLight));
     let tau = depthPair.x * mix(1.0, 0.55, eval.vdbWeight) + vdbTau + stormOverTau;
     let tauNear = max(depthPair.y * mix(1.0, 0.45, eval.vdbWeight), vdbTau * 0.58);
     let cosTheta = dot(viewDir, lightDir);
@@ -362,10 +383,11 @@ fn ucAnalyticOneLight(
   let skyAmbientScale = mix(0.68, 1.08, twilight);
   L += skyIrr * (UC_INV_PI * skyAmbientScale * uc.cloudDetail.w) * skyFactor * cavityTint;
 
-  // Earth ground albedo bounce gently lifts underside relief of thick cloud decks (reads tiny L1-hot LUTs -> 0 live VGPRs!).
-  if (uc.cloudExtra.x > 0.001) {
-    let gndSunT = ucSampleTransmittance(0.0, muLight);
-    let gndSky = ucSampleSkyIrradiance(0.0, muLight) * mix(1.0, 0.42, storm);
+  // Earth ground albedo bounce gently lifts underside relief of thick cloud decks:
+  // reuses directT / skyUnit already sampled for this step (0 extra LUT fetches, 0 extra VGPRs).
+  if (!UC_LOW_TIER && uc.cloudExtra.x > 0.001 && uc.marchB.w >= 16.0) {
+    let gndSunT = directT * 0.94;
+    let gndSky = skyUnit * (0.96 * mix(1.0, 0.42, storm));
     let baseShadowAtten = (1.0 - 0.42 * eval.macroCov) * select(highSunTrans, 1.0, isLunar);
     let cloudShadowAtten = mix(baseShadowAtten, 0.18, storm);
     let gndIrr = (gndSunT * max(0.0, muLight) * cloudShadowAtten + gndSky) * lightColor * lightLux;
@@ -396,37 +418,40 @@ fn ucEvaluateAnalyticLighting(
   let up = ucUnitUpAt(relPos);
   let hKm = max(0.01, h * 0.001);
   let tapCount = u32(uc.marchB.y);
-  let fineTaps = select(0u, u32(uc.marchB.z), curT >= 0.32);
+  let fineTaps = select(0u, u32(uc.marchB.z), !UC_LOW_TIER && curT >= 0.32);
 
-  // Shared upward sky visibility probe (reuses primary macro weather + 1-ch shape0 -> ZERO extra weather or curl fetch!).
+  // Shared upward sky visibility probe (kept active across all solar elevations for authentic overcast underside relief;
+  // skipped deep inside opaque interiors curT < 0.18, in high-altitude top-down views > 18 km, and under solid storm overcast pannus).
+  let highAltTopView = uc.cameraUp.w > 18000.0 && uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01;
+  let deepStormSub = gCtx.hydroMod.w > 0.65 && h < uc.shell.x - 110.0;
   var skyVis = 1.0;
-  if (uc.temporal.w > 0.5) {
+  if (!UC_LOW_TIER && !highAltTopView && !deepStormSub && uc.temporal.w > 0.5 && curT >= 0.18) {
     let qUp = relPos + up * 320.0;
     let dhUp = ucHeightDelta(qUp);
     let hUp = uc.cameraUp.w + dhUp;
-    let sUp = select(
-      0.0,
-      ucEvaluateShadowSigma(
+    var sUp = 0.0;
+    if (hUp <= uc.shell.y) {
+      sUp = ucEvaluateShadowSigma(
         qUp, hUp, dhUp, max(footprintM, 34.0), length(qUp), false, false, true, nearWeather, hasNearWeather,
         ucConvectiveSuppression(highSunTrans), gCtx
-      ),
-      hUp <= uc.shell.y
-    );
+      );
+    }
     skyVis = mix(0.66, 1.0, exp(-sUp * 145.0));
   } else {
-    skyVis = mix(0.66, 1.0, smoothstep(0.05, 0.85, eval.heightFrac));
+    skyVis = select(mix(0.66, 1.0, smoothstep(0.05, 0.85, eval.heightFrac)), 0.67, deepStormSub);
   }
 
+  // Compile-time specialized dual-light evaluation: daytime pipelines set UC_ENABLE_LUNAR=false and pure-night pipelines
+  // set UC_ENABLE_SUN=false so DXC/Tint strips dead light trees while constant-folding isLunar on the active path.
   var L = vec3f(0.0);
-  if (uc.sunDirLux.w > 0.0) {
+  if (UC_ENABLE_SUN && uc.sunDirLux.w > 0.0) {
     L += ucAnalyticOneLight(
       relPos, viewDir, up, hKm, dh, eval,
       uc.sunDirLux.xyz, uc.sunColor.rgb, uc.sunDirLux.w,
       false, footprintM, jitter, curT, skyVis, tapCount, fineTaps, highSunTrans, nearWeather, hasNearWeather, gCtx
     );
   }
-  // Secondary lunar light is pre-culled on CPU during sunlit daytime (moonDirLux.w == 0).
-  if (uc.moonDirLux.w > 0.0) {
+  if (UC_ENABLE_LUNAR && uc.moonDirLux.w > 0.0) {
     L += ucAnalyticOneLight(
       relPos, viewDir, up, hKm, dh, eval,
       uc.moonDirLux.xyz, uc.moonColor.rgb, uc.moonDirLux.w,

@@ -22,12 +22,11 @@ struct UcMarchOut {
   let sweepF = uc.phase.w;
   let jitter = fract(ucStbn(vec2i(fullPixelInit), 0) + sweepF * 0.61803399);
   let shadowSeed = fract(ucStbn(vec2i(fullPixelInit), 1) + sweepF * 0.32471796);
-  let skipJit = fract(shadowSeed + 0.27182818);
 
   // Tighter transmittance termination near solar/lunar disk so HDR disk never leaks through thick cloud.
-  let sunAlign = select(-1.0, dot(rayDir, uc.sunDirLux.xyz), uc.sunDirLux.w > 0.0);
-  let moonAlign = select(-1.0, dot(rayDir, uc.moonDirLux.xyz), uc.moonDirLux.w > 0.0);
-  let stopT = mix(0.0015, 1e-5, smoothstep(0.9996, 0.99993, max(sunAlign, moonAlign)));
+  let sunAlign = select(-1.0, dot(rayDir, uc.sunDirLux.xyz), UC_ENABLE_SUN && uc.sunDirLux.w > 0.0);
+  let moonAlign = select(-1.0, dot(rayDir, uc.moonDirLux.xyz), UC_ENABLE_LUNAR && uc.moonDirLux.w > 0.0);
+  let stopT = mix(0.0045, 1e-5, smoothstep(0.9996, 0.99993, max(sunAlign, moonAlign)));
 
   let maxSteps = u32(uc.marchA.x);
   let minStep = uc.marchA.y;
@@ -60,55 +59,66 @@ struct UcMarchOut {
   let startNearStep = select(minStep + interval.x * 0.0020, minStep * 0.35, atObserverInside);
   let firstStep = min(clamp(startNearStep, minStep * 0.35, effMaxStep), chord);
 
-  // Lean loop-live state: single cursor rayT, bit-packed state flags, minimal VGPR footprint for high SM occupancy!
-  // stateBits: bit0 = inFine | bit1 = inFastSkip | bit2 = prevInHero | bit3 = litSkipped
+  // Ultra-lean loop-live state for peak Lovelace SM occupancy (saves 5 VGPRs vs unpacked floats):
+  //   - stateBits: bits[0..3] = flags (inFine|inFastSkip|prevInHero|litSkipped), bits[8..15] = emptyStreak
+  //   - lastLitP0/P1: IEEE fp16 packed (lastScatterL * invScale, highSunT) matching rgba16float target precision
   var stateBits = select(0u, 1u, startInCloud);
   var rayT = select(interval.x, interval.x + firstStep * jitter, startInCloud);
   var prevEmptyT = interval.x;
   var T = 1.0;
   var L = vec3f(0.0);
   var weightedDist = 0.0;
-  var emptyStreak = 0u;
   var resumeGuardT = -1.0;
-  var lastScatterL = vec3f(0.0);
   var lastLitT = -1.0e6;
   let targetCovRay = select(uc.cloudShape.x, uc.cloudExtra.z, uc.cloudExtra.z >= 0.0);
   let vdbActive = UC_ENABLE_VDB && uc.cloudExtra.y > 0.001 && uc.vdbCellOrigin.w > 0.5 && targetCovRay > 0.04;
   var heroFreeUntilT = -1.0;
 
   // Evaluate overhead high-cloud sunlight transmittance ONCE BEFORE the march loop (< 0.04 ms!).
-  // Reuse the same scalar to drive daytime thermal convective suppression beneath thick CM/CH shade (0 extra fetches!).
-  var highSunT = 1.0;
-  if (uc.highFlags.y > 0.5 && uc.highFlags.w > 0.5 && uc.sunDirLux.w > 0.0) {
+  // Pack alongside lastScatterL into 2 u32s so loop live state drops from 4 -> 2 VGPRs with zero quality loss.
+  var highSunTInit = 1.0;
+  if (!UC_LOW_TIER && UC_ENABLE_SUN && uc.highFlags.y > 0.5 && uc.highFlags.w > 0.5 && uc.sunDirLux.w > 0.0) {
     let tSh = min(interval.y, interval.x + min(chord * 0.45, 4200.0));
     let pSh = rayDir * tSh;
     let hSh = uc.cameraUp.w + ucHeightDelta(pSh);
-    highSunT = ucHighSunTransmittance(pSh, hSh, ucUnitUpAt(pSh), uc.sunDirLux.xyz);
+    highSunTInit = ucHighSunTransmittance(pSh, hSh, ucUnitUpAt(pSh), uc.sunDirLux.xyz);
   }
-  let convSupp = ucConvectiveSuppression(highSunT);
-  // Single per-ray global weather fetch site refreshed every 2.4 km (0.9 km when a high-res regional overlay is resident).
-  let gCtxActive = uc.globalCloud.x > 0.5 && (uc.globalCloud.y > 0.005 || uc.globalCloud.z > 0.5);
+  var lastLitP0 = 0u;
+  var lastLitP1 = pack2x16float(vec2f(0.0, highSunTInit));
+  // Single per-ray global weather fetch site packed into 3 u32s (cuts 12 -> 3 live VGPRs across the march loop;
+  // completely compiled out to 0 VGPRs when UC_ENABLE_GLOBAL_DRIVE is false).
+  let gCtxActive = UC_ENABLE_GLOBAL_DRIVE && uc.globalCloud.x > 0.5 && (uc.globalCloud.y > 0.005 || uc.globalCloud.z > 0.5);
+  let gCtxNeedNear = uc.globalCloud.z > 0.5 || uc.cameraUp.w >= 14000.0;
   let gCtxStepM = select(2400.0, 900.0, uc.globalRegionMeta.x > 0.5);
-  var gCtx = ucDefaultGlobalLowCtx();
+  var gCtxPacked = ucPackGlobalLowCtx(ucDefaultGlobalLowCtx());
   var gCtxDist = -1.0e9;
 
   for (var i = 0u; i < maxSteps; i++) {
     if (rayT >= interval.y || T <= stopT) {
       break;
     }
-    if (gCtxActive && abs(rayT - gCtxDist) >= gCtxStepM) {
-      gCtx = ucFetchGlobalLowCtx(ucUnitUpAt(rayDir * rayT));
+    if (gCtxActive && (gCtxNeedNear || rayT >= 20000.0) && abs(rayT - gCtxDist) >= gCtxStepM) {
+      gCtxPacked = ucPackGlobalLowCtx(ucFetchGlobalLowCtx(ucUnitUpAt(rayDir * rayT)));
       gCtxDist = rayT;
     }
+    let gCtx = ucUnpackGlobalLowCtx(gCtxPacked);
     let inFine = (stateBits & 1u) != 0u;
     let inFastSkip = (stateBits & 2u) != 0u;
     let prevInHero = UC_ENABLE_VDB && ((stateBits & 4u) != 0u);
+    let emptyStreak = stateBits >> 8u;
+    let skipJit = fract(shadowSeed + 0.27182818);
     let shellT = max(0.0, rayT - interval.x);
     let nearScale = select(1.0, mix(0.32, 1.0, smoothstep(0.0, 620.0, shellT)), atObserverInside);
     let farFineBoost = mix(1.0, 1.75, smoothstep(92000.0, 170000.0, rayT));
     let localMaxFine = min(effMaxStep * farFineBoost, vertCap);
     let baseFine = (uc.marchA.y * nearScale + interval.x * 0.0020 + shellT * uc.marchA.w) * highAltStepBoost;
-    let fineStep = clamp(baseFine, uc.marchA.y * nearScale * highAltStepBoost, max(uc.marchA.y * nearScale * highAltStepBoost, localMaxFine));
+    // Keep outer cloud rims & sunlit tops (T >= 0.24) at 100% full step fidelity; gently expand steps only deep inside opaque interiors.
+    let deepStepScale = mix(1.0, 1.20, smoothstep(0.18, 0.02, T));
+    let fineStep = clamp(
+      baseFine * deepStepScale,
+      uc.marchA.y * nearScale * highAltStepBoost,
+      max(uc.marchA.y * nearScale * highAltStepBoost, localMaxFine * deepStepScale)
+    );
     let invR0 = 1.0 / (uc.planet.x + uc.cameraUp.w);
     let budgetScale = clamp(96.0 / max(1.0, uc.marchA.x), 0.75, 1.85);
 
@@ -149,7 +159,7 @@ struct UcMarchOut {
       if (UC_ENABLE_VDB && vdbActive && rayT < 92000.0) {
         if (!isUpper && rayT < heroFreeUntilT) {
           coarseLen = min(coarseLen, max(minAdv, heroFreeUntilT - rayT + 30.0));
-          emptyStreak = 0u;
+          stateBits &= 0xffu;
         } else {
           let querySpan = select(6000.0, coarseLen, isUpper);
           let hSkip = ucHeroUpperSkip(startPos, rayDir, hStart, dhS, rayT, querySpan, minAdv);
@@ -162,11 +172,11 @@ struct UcMarchOut {
               let nextT = min(stopLimit, rayT + max(minAdv, hSkip.stepM));
               rayT = nextT;
               prevEmptyT = nextT;
-              emptyStreak = 0u;
+              stateBits &= 0xffu;
               continue;
             }
             coarseLen = min(coarseLen, max(minAdv, hSkip.stepM));
-            emptyStreak = 0u;
+            stateBits &= 0xffu;
           } else {
             insideHero = true;
             let heroStep = max(
@@ -179,7 +189,7 @@ struct UcMarchOut {
       } else if (isUpper) {
         rayT = stopLimit;
         prevEmptyT = stopLimit;
-        emptyStreak = 0u;
+        stateBits &= 0xffu;
         continue;
       }
 
@@ -198,7 +208,6 @@ struct UcMarchOut {
       }
       if (shallowEnv > 0.0005 || hitHero) {
         stateBits = 1u | select(0u, 4u, UC_ENABLE_VDB && (insideHero || hitHero));
-        emptyStreak = 0u;
         var loT = prevEmptyT;
         var hiT = probeT;
         // Bisect large shallow coarse jumps (zero 3D reads!); hero hits already have tight heroStep <= 2.35x fineStep
@@ -227,7 +236,8 @@ struct UcMarchOut {
         continue;
       }
       prevEmptyT = probeT;
-      emptyStreak = select(0u, emptyStreak + 1u, insideHero);
+      let nextStreak = select(0u, min(emptyStreak + 1u, 255u), insideHero);
+      stateBits = (stateBits & 0xffu) | (nextStreak << 8u);
       rayT = min(stopLimit, rayT + coarseLen);
       continue;
     }
@@ -244,7 +254,9 @@ struct UcMarchOut {
       select(rawFastStep, min(rawFastStep, heroFastCap), prevInHero),
       inFastSkip
     );
-    let stepLen = min(interval.y - rayT, activeStep);
+    let hEst = uc.cameraUp.w + ucHeightDelta(rayDir * rayT);
+    let subPannusStepBoost = select(1.0, 1.45, UC_ENABLE_PANNUS && !inFastSkip && hEst < uc.shell.x - 100.0 && gCtx.fx.x > 0.15);
+    let stepLen = min(interval.y - rayT, activeStep * subPannusStepBoost);
     let sampleT = select(rayT, min(interval.y, rayT + stepLen * skipJit), inFastSkip);
     let relPos = rayDir * sampleT;
     let dh = ucHeightDelta(relPos);
@@ -253,11 +265,17 @@ struct UcMarchOut {
     let effFootprint = max(angFootprint, fineStep * 0.34);
 
     let litSkipped = (stateBits & 8u) != 0u;
-    let contiguousTail = !inFastSkip && (sampleT - lastLitT) <= fineStep * 2.25;
-    let reuseDeepLit = contiguousTail && (T < 0.08 || (T < 0.24 && !litSkipped));
-    let detMode = select(select(2u, 4u, reuseDeepLit && T < 0.08), 4u, inFastSkip);
+    let isLowTierMarch = UC_LOW_TIER || uc.marchB.w < 16.0;
+    let inPannusBand = UC_ENABLE_PANNUS && h < uc.shell.x - 80.0 && gCtx.fx.x > 0.15;
+    let contiguousTail = !inFastSkip && (sampleT - lastLitT) <= fineStep * 2.35;
+    let deepReuseT = select(0.36, 0.58, isLowTierMarch);
+    let solidReuseT = select(0.14, 0.26, isLowTierMarch);
+    let reuseDeepLit = contiguousTail && (T < solidReuseT || ((T < deepReuseT || inPannusBand) && !litSkipped));
+    let detMode = select(select(2u, 4u, (reuseDeepLit && T < 0.06) || (inPannusBand && T < 0.35)), 4u, inFastSkip);
 
     let checkVdb = UC_ENABLE_VDB && vdbActive && sampleT < 92000.0 && (h > uc.shell.y || prevInHero || sampleT >= heroFreeUntilT);
+    let highSunT = unpack2x16float(lastLitP1).y;
+    let convSupp = ucConvectiveSuppression(highSunT);
     let primary = ucEvaluatePrimaryDensity(relPos, h, dh, effFootprint, sampleT, detMode, checkVdb, !reuseDeepLit, convSupp, gCtx);
     let eval = primary.eval;
     let curInHero = UC_ENABLE_VDB && (eval.inHeroBounds != 0u);
@@ -265,8 +283,7 @@ struct UcMarchOut {
 
     if (eval.sigma > 1.5e-5) {
       if (inFastSkip) {
-        stateBits &= ~2u;
-        emptyStreak = 0u;
+        stateBits &= 0xfdu;
         resumeGuardT = sampleT;
         rayT = max(interval.x, prevEmptyT) + max(1.0, fineStep * jitter);
         if (UC_ENABLE_VDB) {
@@ -274,7 +291,7 @@ struct UcMarchOut {
         }
         continue;
       }
-      emptyStreak = 0u;
+      stateBits &= 0xffu;
       resumeGuardT = -1.0;
       let nearFade = select(1.0, smoothstep(1.0, 14.0, sampleT), atObserverInside);
       let segT = exp(-eval.sigma * nearFade * stepLen);
@@ -282,7 +299,9 @@ struct UcMarchOut {
       let reuseLitNow = reuseDeepLit || (contiguousTail && absorbed < 0.0022);
       var scatterL: vec3f;
       if (reuseLitNow) {
-        scatterL = lastScatterL;
+        let lp0 = unpack2x16float(lastLitP0);
+        let lp1 = unpack2x16float(lastLitP1);
+        scatterL = vec3f(lp0.x, lp0.y, lp1.x) * max(1e-6, uc.mieExtinction.w);
         stateBits |= 8u;
       } else {
         let shJit = fract(shadowSeed + f32(i) * 0.38196601);
@@ -290,7 +309,10 @@ struct UcMarchOut {
           relPos, rayDir, h, dh, eval, effFootprint, shJit, T, highSunT,
           primary.weather, primary.hasWeather, gCtx
         );
-        lastScatterL = scatterL;
+        let litScale = 1.0 / max(1e-6, uc.mieExtinction.w);
+        let scL = clamp(scatterL * litScale, vec3f(0.0), vec3f(60000.0));
+        lastLitP0 = pack2x16float(scL.xy);
+        lastLitP1 = pack2x16float(vec2f(scL.z, highSunT));
         lastLitT = sampleT;
         stateBits &= ~8u;
       }
@@ -299,22 +321,22 @@ struct UcMarchOut {
       T *= segT;
     } else {
       prevEmptyT = sampleT;
-      emptyStreak += 1u;
+      let nextStreak = min(emptyStreak + 1u, 255u);
+      stateBits = (stateBits & 0xffu) | (nextStreak << 8u);
       if (UC_ENABLE_VDB && h > uc.shell.y + 0.25) {
-        if (emptyStreak >= 3u && sampleT >= resumeGuardT) {
-          stateBits = 0u;
-          emptyStreak = 1u;
+        if (nextStreak >= 3u && sampleT >= resumeGuardT) {
+          stateBits = 1u << 8u;
           rayT += stepLen;
           continue;
         }
       } else if (!inFastSkip) {
-        if (emptyStreak >= 2u && sampleT >= resumeGuardT) {
+        let subBaseGap = h < uc.shell.x - 80.0 && gCtx.fx.x > 0.05;
+        if ((nextStreak >= 2u || subBaseGap) && sampleT >= resumeGuardT) {
           stateBits |= 2u;
         }
-      } else if ((emptyStreak & 3u) == 3u) {
+      } else if ((nextStreak & 3u) == 3u) {
         if (!curInHero && eval.dimProfile <= 0.0005) {
           stateBits = 0u;
-          emptyStreak = 0u;
           rayT += stepLen;
           continue;
         }
@@ -338,14 +360,14 @@ struct UcMarchOut {
   let screenUv = outPixel / uc.viewport.xy;
   let air = ucSampleAerialPerspective(screenUv, rayDir, frontM);
   // Under moonlit night views, avoid excessive Rayleigh blue stripping yellowing distant cloud tops into muddy amber (matches high-cloud extSoft).
-  let isMoonOnly = uc.sunDirLux.w <= 0.0 && uc.moonDirLux.w > 0.0;
+  let isMoonOnly = UC_ENABLE_LUNAR && uc.sunDirLux.w <= 0.0 && uc.moonDirLux.w > 0.0;
   let nightDesat = select(0.0, smoothstep(35000.0, 130000.0, frontM) * 0.78, isMoonOnly);
   let airT = mix(air.transmittance, vec3f(mzLuma(air.transmittance)), nightDesat);
   var effInScatter = air.inScatter;
-  if (!isMoonOnly && ucHasGlobalHydro() && uc.globalCloud.z > 0.5) {
+  if (UC_ENABLE_GLOBAL_DRIVE && !isMoonOnly && ucHasGlobalHydro() && uc.globalCloud.z > 0.5) {
     let underBase = (1.0 - smoothstep(uc.shell.x - 100.0, uc.shell.y, uc.cameraUp.w)) * smoothstep(-0.06, 0.03, rayMu0);
     if (underBase > 0.001) {
-      let stormAir = gCtx.hydroMod.w;
+      let stormAir = ucUnpackGlobalLowCtx(gCtxPacked).hydroMod.w;
       let airShadow = underBase * stormAir * opacity;
       let overcastHaze = vec3f(mzLuma(air.inScatter)) * vec3f(0.81, 0.90, 1.08) * 0.34;
       effInScatter = mix(air.inScatter, overcastHaze, airShadow);

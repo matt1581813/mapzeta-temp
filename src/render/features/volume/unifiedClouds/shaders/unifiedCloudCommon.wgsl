@@ -14,6 +14,11 @@ const UC_PEAK_SIGMA_BASE: f32 = 0.048;
 override UC_ENABLE_VDB: bool = true;
 override UC_ENABLE_HIGH: bool = true;
 override UC_ENABLE_HIGH_NEAR_SLAB: bool = true;
+override UC_ENABLE_SUN: bool = true;
+override UC_ENABLE_LUNAR: bool = true;
+override UC_ENABLE_GLOBAL_DRIVE: bool = true;
+override UC_ENABLE_PANNUS: bool = true;
+override UC_LOW_TIER: bool = false;
 
 const UC_SHELL_COUNT: u32 = 2u;
 const UC_SHELL_KERNEL_NONE: i32 = 0;
@@ -247,7 +252,7 @@ fn ucCloudTopAlt() -> f32 {
 // Lower ray-shell margin below uc.shell.x: extend only when Layer 1 global hydrology drives sub-cloud pannus/scud
 // beneath lowered nimbostratus bases, leaving single-map and analytic ray start offsets bit-identical.
 fn ucSubCloudPadM() -> f32 {
-  let hasHydroDrive = uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5 &&
+  let hasHydroDrive = UC_ENABLE_PANNUS && uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5 &&
     (uc.moonOpticsB.w > 0.5 || uc.globalRegionMeta.y > 0.5);
   return select(240.0, 480.0, hasHydroDrive);
 }
