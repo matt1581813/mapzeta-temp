@@ -14,6 +14,7 @@ import { ModelCollection } from '../features/model/ModelCollection.js';
 import type { ModelSnapshot } from '../../shared/protocol/ModelProtocol.js';
 import { GlobeSurface } from '../features/globe/GlobeSurface.js';
 import { CameraController } from '../scene/CameraController.js';
+import { SceneDepthPicker } from '../scene/SceneDepthPicker.js';
 import { Ellipsoid } from '@cesium/core';
 import type { CameraControllerConfiguration } from '../../shared/protocol/CameraInputProtocol.js';
 import { ImageryLayerCollection } from '../features/imagery/ImageryLayerCollection.js';
@@ -51,6 +52,7 @@ export class SceneWorkerRuntime {
   private _surfaceColors: SurfaceColorState | undefined;
   private _pipeline: FramePipeline | undefined;
   private _cameraController: CameraController | undefined;
+  private _depthPicker: SceneDepthPicker | undefined;
   private _environment: NaturalEnvironment | undefined;
   private _earthOrientation: SceneEarthOrientation | undefined;
   private _initializing = false;
@@ -162,10 +164,17 @@ export class SceneWorkerRuntime {
           scene.setSurface(this._globe);
         }
         this._surfaceColors = new SurfaceColorState(this._models, this._globe);
+        const depthPicker = (this._depthPicker = new SceneDepthPicker(
+          backend,
+          scene.camera,
+          () => (this._models?.depthContentRevision ?? 0) + (this._globe?.heightRevision ?? 0)
+        ));
+        backend.setDepthObserver(depthPicker);
         const controller = (this._cameraController = new CameraController(scene.camera, {
           ellipsoid: scene.camera.ellipsoid,
           surface: this._globe,
           ground: scene.ground,
+          depthPicker,
           onCursorInterest: this._onCursorInterest,
           ...(command.cameraController === undefined ? {} : { configuration: command.cameraController }),
         }));
@@ -512,6 +521,9 @@ export class SceneWorkerRuntime {
     this._tasks!.destroy();
     this._scene!.destroy();
     this._cameraController!.destroy();
+    this._backend?.setDepthObserver(undefined);
+    this._depthPicker?.destroy();
+    this._depthPicker = undefined;
     this._environment?.destroy();
     this._scene!.setEarthOrientation(undefined);
     this._earthOrientation?.destroy();

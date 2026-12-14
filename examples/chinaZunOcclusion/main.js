@@ -23,14 +23,20 @@ async function main() {
     );
     return { destination, orientation: { direction, up } };
   }
+  const params = new URLSearchParams(location.search);
+  const showGlobe = params.get('globe') !== '0';
   const viewer = await Viewer.create('stage', {
     width: innerWidth,
     height: innerHeight,
     pixelRatio: devicePixelRatio,
-    globe: false,
+    globe: showGlobe ? { show: true, baseColor: [0.14, 0.19, 0.25, 1] } : false,
     camera: { view: pose(1200, Math.PI / 4) },
     rendering: { targetFrameRate: 240, naniteIndicesPerVertex: 2 },
-    hdrConfiguration: { enabled: true, pipeline: 'unreal' },
+    hdrConfiguration: {
+      enabled: true,
+      pipeline: 'unreal',
+      unreal: { exposure: { physicalCamera: false, compensation: 0 } },
+    },
     antiAliasingConfiguration: { mode: 'taa' },
   });
   const hud = attachDrawHud(viewer, document.body);
@@ -126,6 +132,22 @@ async function main() {
     void move(start);
   }
   for (const button of buttons) button.addEventListener('click', () => setMode(button));
+  const globeBtn = document.querySelector('#toggle-globe');
+  if (globeBtn) {
+    let globeVisible = showGlobe;
+    globeBtn.setAttribute('aria-pressed', String(globeVisible));
+    if (!showGlobe) {
+      globeBtn.hidden = true;
+    } else {
+      globeBtn.addEventListener('click', () => {
+        globeVisible = !globeVisible;
+        globeBtn.setAttribute('aria-pressed', String(globeVisible));
+        void viewer.scene.globe.configure({ show: globeVisible }).catch((error) => {
+          status.textContent = String(error);
+        });
+      });
+    }
+  }
   await viewer.camera.setView(pose(distance, Math.PI / 4));
   hud.setLabel('静止');
   window.addEventListener(

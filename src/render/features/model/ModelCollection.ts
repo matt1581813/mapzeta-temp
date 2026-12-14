@@ -619,6 +619,9 @@ export class ModelCollection implements SceneGeometryWork {
   get clusterOcclusionRevision(): number | undefined {
     return this._unifiedActive ? this._unified!.clusterOcclusionRevision : undefined;
   }
+  get depthContentRevision(): number {
+    return this._drawsRevision + (this.clusterOcclusionRevision ?? 0);
+  }
   prepareClusterVisibility(
     encoder: GPUCommandEncoder,
     depth: SceneDepthSnapshot,

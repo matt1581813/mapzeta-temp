@@ -69,6 +69,7 @@
       "tests/render/CameraDrag.test.ts",
       "tests/render/CameraMouse.test.ts",
       "tests/render/CameraTilt.test.ts",
+      "tests/render/SceneDepthPicker.test.ts",
       "tests/render/CameraTouch.test.ts",
       "tests/render/CameraGestureState.test.ts",
       "tests/shared/CameraInputProtocol.test.ts",

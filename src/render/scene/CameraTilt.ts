@@ -25,6 +25,7 @@ export class CameraTilt {
   private readonly _ray = new Ray();
   private readonly _picked = new Cartesian3();
   private readonly _verticalCenter = new Cartesian3();
+  private readonly _pickedOffset = new Cartesian3();
   private readonly _originalPosition = new Cartesian3();
   private readonly _cartographic = new Cartographic();
   private readonly _lookUp = new Cartesian3();
@@ -185,16 +186,25 @@ export class CameraTilt {
     Cartesian3.fromElements(magnitude, magnitude, magnitude, this._radii);
     Ellipsoid.fromCartesian3(this._radii, this._sphere);
     const hit = IntersectionTests.rayEllipsoid(ray, this._sphere);
-    if (hit === undefined) {
-      return;
+    const pickDistance = Cartesian3.distance(ray.origin, this._picked);
+    const hitDistance =
+      hit === undefined ? -1 : Cartesian3.magnitude(ray.origin) > magnitude ? hit.start : hit.stop;
+    // When looking horizontally/upward at tall structures (skyscrapers/cliffs), the concentric sphere
+    // intersection either misses or exits kilometers away; fall back to the picked depth along the center ray.
+    if (hit !== undefined && hitDistance > 0 && hitDistance <= Math.max(pickDistance * 2.5, pickDistance + 1000)) {
+      Ray.getPoint(ray, hitDistance, this._verticalCenter);
+      FixedFrameTransforms.eastNorthUpToFixedFrame(this._verticalCenter, this._sphere, this._verticalTransform);
+    } else {
+      Cartesian3.subtract(this._picked, ray.origin, this._pickedOffset);
+      const along = Cartesian3.dot(this._pickedOffset, ray.direction);
+      if (along > 0) {
+        Ray.getPoint(ray, along, this._verticalCenter);
+      } else {
+        Cartesian3.clone(this._picked, this._verticalCenter);
+      }
+      FixedFrameTransforms.eastNorthUpToFixedFrame(this._verticalCenter, this.ellipsoid, this._verticalTransform);
     }
-    Ray.getPoint(
-      ray,
-      Cartesian3.magnitude(ray.origin) > magnitude ? hit.start : hit.stop,
-      this._verticalCenter
-    );
     FixedFrameTransforms.eastNorthUpToFixedFrame(this._picked, this.ellipsoid, this._transform);
-    FixedFrameTransforms.eastNorthUpToFixedFrame(this._verticalCenter, this._sphere, this._verticalTransform);
     Cartesian3.cross(this._verticalCenter, this.camera.positionWC, this._tangent);
     const dot = Cartesian3.dot(this.camera.rightWC, this._tangent);
     const delta = from.y - to.y;

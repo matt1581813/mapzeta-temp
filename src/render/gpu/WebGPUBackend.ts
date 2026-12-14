@@ -28,6 +28,7 @@ import type { SceneDepthSnapshot } from '../pipeline/contracts/SceneDepth.js';
 import type { SceneFrameEffect, SceneFrameInspection } from '../pipeline/contracts/SceneFrameEffect.js';
 import type { TemporalGeometry } from '../features/temporalReconstruction/TemporalGeometry.js';
 import type { SceneGeometryWork } from '../pipeline/contracts/SceneGeometryWork.js';
+import type { SceneDepthObserver } from '../scene/SceneDepthPicker.js';
 const noDraws: readonly IndexedDraw[] = [];
 /** One real unpublished surface/depth replacement. Dependent effects may prepare against its exact depth identity. */
 export interface PreparedSurfaceResize {
@@ -156,6 +157,7 @@ export class WebGPUBackend implements UniformPageOwner {
   private readonly _effectClearFrame: FrameGraphExecutor<SceneFrameInputs>;
   private readonly _effectSurfaceFrame: FrameGraphExecutor<SceneFrameInputs>;
   private _indexedDepthSnapshot: SceneDepthSnapshot | undefined;
+  private _depthObserver: SceneDepthObserver | undefined;
   private _depthAttachmentGeneration = 0;
   private _frameInputsActive = false;
   private _effect: SceneFrameEffect | undefined;
@@ -325,6 +327,11 @@ export class WebGPUBackend implements UniformPageOwner {
   setGeometryWork(work: SceneGeometryWork): void {
     this._geometryWork = work;
     this._naniteVisibility.reset();
+  }
+
+  /** Register or clear a non-blocking depth observer (e.g. SceneDepthPicker). */
+  setDepthObserver(observer: SceneDepthObserver | undefined): void {
+    this._depthObserver = observer;
   }
 
   /** A retiring collection cannot revoke a newer geometry producer. */
@@ -936,6 +943,7 @@ export class WebGPUBackend implements UniformPageOwner {
     if (!this._deviceValid) {
       return;
     }
+    this._depthObserver?.reset();
     for (const job of this._pendingPicks.splice(0)) job.reject(new Error('Scene GPU device invalidated.'));
     this._bufferManager?.invalidateDevice();
     this.renderBundles.clear();
@@ -1091,6 +1099,11 @@ export class WebGPUBackend implements UniformPageOwner {
         effect?.encode(encoder, this._frameInputs, view);
         if (this._indexedDepthSnapshot !== undefined) {
           geometryWork?.encodeOverlay?.(encoder, view, this.format, this._indexedDepthSnapshot);
+          if (baseView !== undefined) {
+            this._depthObserver?.encode(encoder, this._indexedDepthSnapshot, baseView);
+          }
+        } else {
+          this._depthObserver?.releaseGpu();
         }
         inspection?.encode(encoder, this._frameInputs, view);
       } catch (error) {
@@ -1127,6 +1140,7 @@ export class WebGPUBackend implements UniformPageOwner {
               hasOcclusionCandidates: Boolean(geometryWork?.hasOcclusionCandidates),
             });
             geometryWork?.settle(submitted);
+            this._depthObserver?.settle(submitted);
           }
         }
       }
@@ -1392,6 +1406,7 @@ export class WebGPUBackend implements UniformPageOwner {
       return;
     }
     this._occlusion?.releaseScreen();
+    this._depthObserver?.releaseGpu();
     this.releaseTextureResource(this._indexedDepth);
     this._indexedDepth = undefined;
     this._indexedDepthSnapshot = undefined;
