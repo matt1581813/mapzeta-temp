@@ -761,6 +761,7 @@ const LOW_MORPH_SLIDERS: readonly SliderDef[] = [
     fmt: (v) => `${Math.round(v)} m`,
   },
   { key: 'curlWispiness', label: '边缘拉丝 Wisp', min: 0, max: 1, step: 0.02, fmt: (v) => v.toFixed(2) },
+  { key: 'detailCrispness', label: '细节锐度 Crisp', min: 0, max: 1, step: 0.02, fmt: (v) => v.toFixed(2) },
   { key: 'powderStrength', label: '糖粉明暗 Powder', min: 0, max: 1, step: 0.02, fmt: (v) => v.toFixed(2) },
 ];
 

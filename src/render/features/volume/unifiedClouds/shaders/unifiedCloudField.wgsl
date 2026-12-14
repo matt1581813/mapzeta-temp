@@ -504,12 +504,14 @@ fn ucEvaluateShallowEnvelope(relPos: vec3f, h: f32, dh: f32, footprintM: f32, di
   if (h < uc.shell.x - 240.0) {
     return pannusEnv;
   }
-  var weather = ucSampleShadowWeather(surfDelta, n, footprintM, distM, gCtx);
-  if (weather.coverage > 0.002) {
-    weather.coverage = min(1.0, weather.coverage + 0.018);
+  // Use the exact same turbulence-warped macro weather as ucEvaluateDensityCore (plus conservative pad)
+  // so coarse-skip NEVER slices off turbulence-displaced cumulus rims or creates binary jitter cliffs!
+  var weather = ucSampleMacroWeatherWithCtx(surfDelta, n, footprintM, distM, gCtx);
+  if (weather.coverage > 0.001) {
+    weather.coverage = min(1.0, weather.coverage + 0.024);
   }
-  if (weather.subCov > 0.002) {
-    weather.subCov = min(1.0, weather.subCov + 0.018);
+  if (weather.subCov > 0.001) {
+    weather.subCov = min(1.0, weather.subCov + 0.024);
   }
   return max(ucDimensionalProfile(h, weather).x, pannusEnv);
 }
@@ -724,6 +726,13 @@ fn ucEvaluateDensityCore(
         let knuckle = shape1 * 0.64 + wn.g * 0.26 + wn.b * 0.10;
         let knuckleMix = mix(0.48, 0.38, deckPillowW);
         billowMacro = mix(billowMacro, billowMacro * (1.0 - knuckleMix) + knuckle * knuckleMix, midWeight);
+      } else if (!UC_LOW_TIER && detailMode == 4u && !isLowTierField && footprintM < 175.0) {
+        // Zero-fetch conservative upper bound for the skipped secondary knuckle octave during inFastSkip probes
+        // (since knuckle <= 1.0, fine billowMacro <= billowMacro + (1 - billowMacro) * knuckleMix * skipW).
+        // Prevents binary STBN stipple / crawling edge speckles from leaping blindly through protruding cauliflower rims!
+        let skipMidW = (1.0 - smoothstep(42.0, 175.0, footprintM)) * mix(1.0, 0.34, underZone) * (1.0 - orbHandoff * 0.90);
+        let knuckleMix = mix(0.48, 0.38, deckPillowW);
+        billowMacro = min(1.0, billowMacro + (1.0 - billowMacro) * (knuckleMix * skipMidW));
       }
       if (orbHandoff > 0.005) {
         billowMacro = mix(billowMacro, macroLobe, orbHandoff * 0.85);
@@ -748,35 +757,65 @@ fn ucEvaluateDensityCore(
       // shred into flat irregular Cu fractus rather than fading into smooth translucent spheres post-shaping.
       let suppCarveLift = convSupp * mix(0.34, 0.20, smoothstep(0.35, 0.85, billowMacro));
       let carveFloor = (1.0 - billowMacro) * shapeAmt * 0.82 + suppCarveLift;
-      var pDen = mzRemap(sculptedProfile, carveFloor, 1.0);
+      // Conservative margin pad on inFastSkip probes so outward rim protrusion cannot be skipped blindly.
+      let skipProtrudePad = select(
+        0.0,
+        0.058 * uc.lowDetailCtrl.x * uc.cloudShape.w * (1.0 - smoothstep(5.0, 22.0, footprintM)) * orbDetailMask * (1.0 - orbHandoff),
+        !UC_LOW_TIER && detailMode == 4u && uc.lowDetailCtrl.x > 0.001 && footprintM < 22.0 && sculptedProfile > 0.05
+      );
+      var pDen = mzRemap(sculptedProfile + skipProtrudePad, carveFloor, 1.0);
 
-      if (!UC_LOW_TIER && pDen > 0.001 && wantFineDetail && detailFade > 0.01 && uc.cloudShape.w > 0.001) {
-        let edgeLo = clamp(mix(0.42, 0.52, underZone) + convSupp * 0.14, 0.36, 0.74);
-        let edgeBand = 1.0 - smoothstep(edgeLo, 0.96, pDen);
-        if (edgeBand > 0.01) {
+      // Narrow-band continuous bidirectional close-up surface sculpting:
+      //   - Skips deep solid cores (pDen >= 0.78) and keeps ALL protrusion temps inside the branch (zero outer VGPR pressure!)
+      if (
+        !UC_LOW_TIER &&
+        wantFineDetail &&
+        detailFade > 0.01 &&
+        uc.cloudShape.w > 0.001 &&
+        pDen < 0.78 &&
+        (pDen > 0.001 || (uc.lowDetailCtrl.x > 0.001 && footprintM < 22.0 && sculptedProfile > 0.05 && sculptedProfile > carveFloor - 0.058 * uc.lowDetailCtrl.x))
+      ) {
+        let edgeLo = clamp(mix(0.38, 0.48, underZone) + convSupp * 0.14, 0.34, 0.66);
+        let protrudeBand =
+          0.058 *
+          uc.lowDetailCtrl.x *
+          uc.cloudShape.w *
+          (1.0 - smoothstep(5.0, 22.0, footprintM)) *
+          orbDetailMask *
+          (1.0 - orbHandoff) *
+          (1.0 - underZone * 0.88) *
+          (1.0 - deckPillowW * 0.55) *
+          (1.0 - gCtx.hydroMod.w * 0.85) *
+          smoothstep(0.05, 0.24, sculptedProfile);
+        if (pDen > 0.001 || sculptedProfile > carveFloor - protrudeBand) {
           let detPos = ucLowDetailWarpPos(relPos, warped);
           let dCoord0 = uc.detailPhase.xyz + detPos * uc.detailPhase.w;
-          let det0 = mzRemap(textureSampleLevel(ucDetailTex, ucRepeatLinear, dCoord0, 0.0).r, 0.44, 0.90);
-          var detFbm = det0 * 0.78 + wn.b * 0.22;
-          let microFade = 1.0 - smoothstep(4.0, 19.0, footprintM);
-          if (microFade > 0.01) {
-            let dCoord1 = uc.microPhase.xyz + detPos * uc.microPhase.w;
-            let det1 = textureSampleLevel(ucCurlTex, ucRepeatLinear, dCoord1, 0.0).b;
-            detFbm = mix(detFbm, detFbm * 0.78 + det1 * 0.22, microFade);
-          }
+          let detPair = ucSampleDetailPair(dCoord0, footprintM, (1.0 - smoothstep(4.0, 18.0, footprintM)) * orbDetailMask);
+          let detFbm = detPair.x * 0.78 + wn.b * 0.22;
           detFbmCached = detFbm;
-          // Large decks stay silky on hanging undersides; small cumulus & dry-entrained suppressed puffs tear crisply.
-          let wispMod = mix(
-            pow(clamp(1.0 - detFbm, 0.0, 1.0), 1.55),
-            pow(clamp(detFbm, 0.0, 1.0), 2.10),
-            0.20
-          );
-          let billowMod = pow(clamp(1.0 - detFbm, 0.0, 1.0), 1.32);
-          let wispBias = mix(mix(0.75, 1.0, smoothstep(0.05, 0.28, hfLocal)), 0.18, convSupp * 0.78);
-          let modifier = mix(wispMod, billowMod, wispBias);
-          let detBaseGain = mix(0.78, 0.62, deckPillowW) * (1.0 + convSupp * 0.88);
-          let cut = modifier * uc.cloudShape.w * detailFade * edgeBand * (detBaseGain * mix(1.0, 0.28, underZone));
-          pDen = mzRemap(pDen, cut, 1.0);
+          // Continuous outward cauliflower puff push (only positive lobe domes push outward, smoothly bridging carveFloor).
+          var effDen = pDen;
+          if (protrudeBand > 1e-4) {
+            let puffDome = smoothstep(0.52, 0.88, detFbm * 0.52 + detPair.y * 0.48);
+            effDen = mzRemap(sculptedProfile + puffDome * protrudeBand, carveFloor, 1.0);
+          }
+          if (effDen > 0.001) {
+            let effEdgeBand = 1.0 - smoothstep(edgeLo, 0.78, effDen);
+            // Large decks stay silky on hanging undersides; small cumulus & dry-entrained suppressed puffs tear crisply.
+            let wispMod = mix(
+              pow(clamp(1.0 - detFbm, 0.0, 1.0), 1.55),
+              pow(clamp(detFbm, 0.0, 1.0), 2.10),
+              0.20
+            );
+            let billowMod = pow(clamp(1.0 - detFbm, 0.0, 1.0), 1.32);
+            let wispBias = mix(mix(0.75, 1.0, smoothstep(0.05, 0.28, hfLocal)), 0.18, convSupp * 0.78);
+            let modifier = mix(wispMod, billowMod, wispBias);
+            let detBaseGain = mix(0.82, 0.62, deckPillowW) * uc.lowDetailCtrl.y * (1.0 + convSupp * 0.88);
+            let cut = modifier * uc.cloudShape.w * detailFade * effEdgeBand * (detBaseGain * mix(1.0, 0.28, underZone));
+            pDen = mzRemap(effDen, cut, 1.0);
+          } else {
+            pDen = 0.0;
+          }
         }
       }
 
@@ -785,7 +824,10 @@ fn ucEvaluateDensityCore(
         // so every vaulted canyon & protruding pillow ramps smoothly over 3-4 steps -> ZERO jitter stipple!
         let solidBody = smoothstep(0.18, 0.66, activeCov) * smoothstep(0.06, 0.36, hfLocal);
         let baseRampHi = mix(mix(0.67, 0.74, deckPillowW), 0.44, solidBody * farSoft);
-        let rampHi = mix(baseRampHi, 0.96, orbHandoff * (1.0 - solidBody * 0.30));
+        let cw = uc.lowDetailCtrl.w;
+        let rampCrisp = select(mix(1.26, 1.0, cw), mix(1.0, 0.68, clamp((cw - 1.0) * 1.333333, 0.0, 1.0)), cw > 1.0);
+        let crispWeight = (1.0 - orbHandoff) * (1.0 - gCtx.hydroMod.w * 0.70);
+        let rampHi = clamp(mix(baseRampHi, 0.96, orbHandoff * (1.0 - solidBody * 0.30)) * mix(1.0, rampCrisp, crispWeight), 0.24, 0.96);
         let crisp = mzRemap(pDen, 0.0, rampHi);
         // Peak remains strictly 1.22 so 1.22 * 1.24 = 1.5128 < 1.60 Teacher majorant stays exact.
         let heightDensity = mix(0.46, 1.22, smoothstep(0.0, 0.36, hfLocal)) * (1.0 - 0.12 * smoothstep(0.84, 1.0, hf));
@@ -808,7 +850,9 @@ fn ucEvaluateDensityCore(
         var detFbm = detFbmCached;
         if (detFbm < 0.0) {
           let vdbDetPos = ucLowDetailWarpPos(relPos, warped);
-          let d0 = mzRemap(textureSampleLevel(ucDetailTex, ucRepeatLinear, uc.detailPhase.xyz + vdbDetPos * uc.detailPhase.w, 0.0).r, 0.44, 0.90);
+          let vdbDetLod = clamp(log2(max(1.0, footprintM * 0.24)), 0.0, 2.0);
+          let d4 = textureSampleLevel(ucDetailTex, ucRepeatLinear, uc.detailPhase.xyz + vdbDetPos * uc.detailPhase.w, vdbDetLod);
+          let d0 = mzRemap(d4.r, 0.44, 0.90);
           detFbm = d0 * 0.78 + wn.b * 0.22;
         }
         let billowMod = pow(clamp(1.0 - detFbm, 0.0, 1.0), 1.38);
@@ -871,6 +915,24 @@ fn ucEvaluateDensityCore(
     weather,
     weatherValid
   );
+}
+
+// Lean 64^3 4-channel detail sampler returning only (det0, wispFbm) so callers never hold multiple vec4f live across fetches.
+fn ucSampleDetailPair(dCoord0: vec3f, footprintM: f32, microFade: f32) -> vec2f {
+  let detLod = clamp(log2(max(1.0, footprintM * 0.30)), 0.0, 2.0);
+  let d4 = textureSampleLevel(ucDetailTex, ucRepeatLinear, dCoord0, detLod);
+  var rVal = mzRemap(d4.r, 0.44, 0.90);
+  var gVal = d4.g;
+  if (microFade > 0.01) {
+    // Integer 2x harmonic (115 m period) stays phase-continuous across wind wrap and inside fineStep Nyquist limits.
+    let hiCoord = dCoord0 * 2.0 + vec3f(0.37, 0.71, 0.19) + (d4.bga - vec3f(0.5)) * 0.065;
+    let hiLod = clamp(log2(max(1.0, footprintM * 0.55)), 0.0, 2.0);
+    let dHi = textureSampleLevel(ucDetailTex, ucRepeatLinear, hiCoord, hiLod);
+    let hiW = clamp(microFade * uc.lowDetailCtrl.y, 0.0, 1.0);
+    rVal = mix(rVal, rVal * 0.64 + dHi.r * 0.22 + dHi.a * 0.14, hiW);
+    gVal = mix(gVal, gVal * 0.58 + dHi.g * 0.28 + dHi.a * 0.14, hiW);
+  }
+  return vec2f(rVal, gVal);
 }
 
 // Primary ray density + cached macro weather pass-through (avoids redundant 2nd triplanar weather fetch in lighting!).
@@ -987,14 +1049,15 @@ fn ucEvaluateShadowSigma(
     return 0.0;
   }
 
-  if (!UC_LOW_TIER && sample3d && useFine && uc.cloudShape.w > 0.001) {
+  if (!UC_LOW_TIER && sample3d && useFine && uc.cloudShape.w > 0.001 && pDen < 0.78) {
     let detailFade = 1.0 - smoothstep(uc.marchB.w * 0.22, uc.marchB.w * 0.90, footprintM);
-    let edgeLo = clamp(mix(0.42, 0.52, underZone) + convSupp * 0.14, 0.36, 0.74);
-    let edgeBand = 1.0 - smoothstep(edgeLo, 0.96, pDen);
+    let edgeLo = clamp(mix(0.38, 0.48, underZone) + convSupp * 0.14, 0.34, 0.66);
+    let edgeBand = 1.0 - smoothstep(edgeLo, 0.78, pDen);
     if (detailFade > 0.01 && edgeBand > 0.01) {
       let detPos = ucLowDetailWarpPos(relPos, warped);
       let dCoord0 = uc.detailPhase.xyz + detPos * uc.detailPhase.w;
-      let det0 = mzRemap(textureSampleLevel(ucDetailTex, ucRepeatLinear, dCoord0, 0.0).r, 0.44, 0.90);
+      let detLod = clamp(log2(max(1.0, footprintM * 0.24)), 0.0, 2.0);
+      let det0 = mzRemap(textureSampleLevel(ucDetailTex, ucRepeatLinear, dCoord0, detLod).r, 0.44, 0.90);
       let detFbm = det0 * 0.78 + wn.b * 0.22;
       let wispMod = mix(
         pow(clamp(1.0 - detFbm, 0.0, 1.0), 1.55),

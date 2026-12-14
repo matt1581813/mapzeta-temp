@@ -19,9 +19,21 @@ struct UcMarchOut {
   }
 
   // Per-pixel STBN-seeded R1/R2 golden-ratio QMC sequence (uc.phase.w is the per-pixel Bayer sweep index).
+  // During motion on temporal tiers (stride > 1):
+  //   - skipJit is strictly deterministic (0.5) so binary empty-space probes NEVER randomly leap over
+  //     150-200 m cumulus turrets and explode them into blue/white salt-and-pepper shimmer.
+  //   - Primary ray jitter is distance-adaptive at cloud entry (0.24x on close overhead undersides < 1.6 km
+  //     to break wood-grain slicing, 0.05x on mid/far rims > 1.8 km to eliminate edge scintillation).
+  // Stationary frames keep full unbiased [0, 1) QMC convergence across all 64 Bayer sweeps.
   let sweepF = uc.phase.w;
-  let jitter = fract(ucStbn(vec2i(fullPixelInit), 0) + sweepF * 0.61803399);
+  let rawJitter = fract(ucStbn(vec2i(fullPixelInit), 0) + sweepF * 0.61803399);
+  let movingTemporal = uc.cameraDeltaLow.w > 0.5 && uc.phase.z > 1.5;
+  let initJitAmp = mix(0.24, 0.05, smoothstep(1100.0, 2200.0, interval.x));
+  let jitter = select(rawJitter, mix(0.5, rawJitter, initJitAmp), movingTemporal);
   let shadowSeed = fract(ucStbn(vec2i(fullPixelInit), 1) + sweepF * 0.32471796);
+  // Keep binary empty-space probes deterministic (0.5) on all temporal tiers (stride > 1) so pausing
+  // 1 frame between mouse drags never re-introduces binary skip-flicker on 150-200 m cumulus turrets.
+  let skipJit = select(fract(shadowSeed + 0.27182818), 0.5, uc.phase.z > 1.5);
 
   // Tighter transmittance termination near solar/lunar disk so HDR disk never leaks through thick cloud.
   let sunAlign = select(-1.0, dot(rayDir, uc.sunDirLux.xyz), UC_ENABLE_SUN && uc.sunDirLux.w > 0.0);
@@ -59,8 +71,9 @@ struct UcMarchOut {
   let startNearStep = select(minStep + interval.x * 0.0020, minStep * 0.35, atObserverInside);
   let firstStep = min(clamp(startNearStep, minStep * 0.35, effMaxStep), chord);
 
-  // Ultra-lean loop-live state for peak Lovelace SM occupancy (saves 5 VGPRs vs unpacked floats):
-  //   - stateBits: bits[0..3] = flags (inFine|inFastSkip|prevInHero|litSkipped), bits[8..15] = emptyStreak
+  // Ultra-lean loop-live state for peak Lovelace SM occupancy (saves 6 VGPRs vs unpacked floats):
+  //   - stateBits: bits[0..5] = flags (inFine|inFastSkip|prevInHero|litSkipped|prevHitCloud|entryRefined),
+  //                bits[8..15] = emptyStreak, bits[16..31] = quantized prevSigma (0..65535 -> 0..0.327675 m^-1)
   //   - lastLitP0/P1: IEEE fp16 packed (lastScatterL * invScale, highSunT) matching rgba16float target precision
   var stateBits = select(0u, 1u, startInCloud);
   var rayT = select(interval.x, interval.x + firstStep * jitter, startInCloud);
@@ -105,18 +118,23 @@ struct UcMarchOut {
     let inFine = (stateBits & 1u) != 0u;
     let inFastSkip = (stateBits & 2u) != 0u;
     let prevInHero = UC_ENABLE_VDB && ((stateBits & 4u) != 0u);
-    let emptyStreak = stateBits >> 8u;
-    let skipJit = fract(shadowSeed + 0.27182818);
+    let emptyStreak = (stateBits >> 8u) & 0xffu;
     let shellT = max(0.0, rayT - interval.x);
     let nearScale = select(1.0, mix(0.32, 1.0, smoothstep(0.0, 620.0, shellT)), atObserverInside);
     let farFineBoost = mix(1.0, 1.75, smoothstep(92000.0, 170000.0, rayT));
     let localMaxFine = min(effMaxStep * farFineBoost, vertCap);
     let baseFine = (uc.marchA.y * nearScale + interval.x * 0.0020 + shellT * uc.marchA.w) * highAltStepBoost;
-    // Keep outer cloud rims & sunlit tops (T >= 0.24) at 100% full step fidelity; gently expand steps only deep inside opaque interiors.
+    // Refine ONLY inside translucent outer cloud shells & floating thin wisps during camera/wind motion
+    // (0.42 < T < 0.995, rayT < 4.2 km); stationary frames converge unbiased via 64-sweep QMC at full stride.
+    let nearRimRefine = select(
+      1.0,
+      mix(0.68, 0.94, smoothstep(800.0, 4200.0, rayT)),
+      !UC_LOW_TIER && movingTemporal && inFine && !inFastSkip && T > 0.42 && T < 0.995 && rayT < 4200.0
+    );
     let deepStepScale = mix(1.0, 1.20, smoothstep(0.18, 0.02, T));
     let fineStep = clamp(
-      baseFine * deepStepScale,
-      uc.marchA.y * nearScale * highAltStepBoost,
+      baseFine * nearRimRefine * deepStepScale,
+      uc.marchA.y * min(nearScale, nearRimRefine) * highAltStepBoost,
       max(uc.marchA.y * nearScale * highAltStepBoost, localMaxFine * deepStepScale)
     );
     let invR0 = 1.0 / (uc.planet.x + uc.cameraUp.w);
@@ -144,7 +162,14 @@ struct UcMarchOut {
         let farBlend = smoothstep(1200.0, 9000.0, shellT);
         let localMu = rayMu0 + rayT * invR0;
         let vertCoarse = max(uc.marchA.y * 2.5, 280.0 / max(0.015, abs(localMu)));
-        let desiredCoarse = min(4200.0, min(vertCoarse, mix(tightLen, geoLen, farBlend)));
+        // Cap mid-range coarse skip (<= 135..260 m inside shellT < 7.5 km on non-low tiers) so deterministic
+        // probes never leap cleanly over 150-200 m cumulus turrets, while far open sky still skips up to 4.2 km.
+        let nearCoarseCap = select(
+          4200.0,
+          mix(135.0, 4200.0, smoothstep(3200.0, 11000.0, shellT)),
+          !UC_LOW_TIER && rayT < 11000.0
+        );
+        let desiredCoarse = min(min(4200.0, nearCoarseCap), min(vertCoarse, mix(tightLen, geoLen, farBlend)));
         var upperExit = interval.y;
         if (UC_ENABLE_VDB && shallowRoots.y > rayT - 0.5 && localMu >= -0.002) {
           let exitMu = max(0.005, abs(rayMu0 + shallowRoots.y * invR0));
@@ -229,7 +254,9 @@ struct UcMarchOut {
           }
         }
         resumeGuardT = hiT;
-        rayT = max(interval.x, loT) + max(1.0, fineStep * jitter);
+        let entryBaseT = max(interval.x, loT);
+        let entryJit = select(rawJitter, mix(0.5, rawJitter, mix(0.24, 0.05, smoothstep(1300.0, 2200.0, entryBaseT))), movingTemporal);
+        rayT = entryBaseT + max(1.0, fineStep * entryJit);
         if (UC_ENABLE_VDB) {
           heroFreeUntilT = -1.0;
         }
@@ -243,10 +270,15 @@ struct UcMarchOut {
     }
 
     let localMuF = rayMu0 + rayT * invR0;
-    let fastMult = select(2.3, 3.2, emptyStreak >= 7u && shellT > 1800.0);
-    let nearFastCap = select(fastMult, mix(1.4, fastMult, smoothstep(200.0, 1200.0, shellT)), atObserverInside);
+    let fastMult = select(1.45, 2.35, emptyStreak >= 6u && shellT > 2800.0);
+    let nearFastCap = select(fastMult, mix(1.3, fastMult, smoothstep(200.0, 1200.0, shellT)), atObserverInside);
     let vertFastCap = max(fineStep * 1.5, 240.0 / max(0.02, abs(localMuF)));
-    let rawFastStep = min(vertFastCap, min(920.0, fineStep * nearFastCap));
+    let nearFastDistCap = select(
+      920.0,
+      mix(140.0, 920.0, smoothstep(3200.0, 11000.0, shellT)),
+      !UC_LOW_TIER && rayT < 11000.0
+    );
+    let rawFastStep = min(vertFastCap, min(nearFastDistCap, fineStep * nearFastCap));
     let heroFastLimit = mix(300.0, 560.0, smoothstep(12000.0, 44000.0, rayT)) * mix(1.0, budgetScale, 0.45);
     let heroFastCap = max(uc.marchA.y * 0.90, min(fineStep * 2.15, heroFastLimit));
     let activeStep = select(
@@ -283,18 +315,27 @@ struct UcMarchOut {
 
     if (eval.sigma > 1.5e-5) {
       if (inFastSkip) {
-        stateBits &= 0xfdu;
+        stateBits = stateBits & 0x000000cdu;
         resumeGuardT = sampleT;
-        rayT = max(interval.x, prevEmptyT) + max(1.0, fineStep * jitter);
+        let reBaseT = max(interval.x, prevEmptyT);
+        let reJit = select(rawJitter, mix(0.5, rawJitter, mix(0.24, 0.05, smoothstep(1300.0, 2200.0, reBaseT))), movingTemporal);
+        rayT = reBaseT + max(1.0, fineStep * reJit);
         if (UC_ENABLE_VDB) {
           heroFreeUntilT = -1.0;
         }
         continue;
       }
-      stateBits &= 0xffu;
+      // Unpack prevSigma strictly AFTER ucEvaluatePrimaryDensity so it adds 0 live VGPRs across the density tree!
+      let prevSigma = f32(stateBits >> 16u) * 5.0e-6;
+      let sigmaQ = u32(clamp(eval.sigma * 200000.0 + 0.5, 0.0, 65535.0));
+      stateBits = (stateBits & 0x000000cfu) | 16u | (sigmaQ << 16u);
       resumeGuardT = -1.0;
       let nearFade = select(1.0, smoothstep(1.0, 14.0, sampleT), atObserverInside);
-      let segT = exp(-eval.sigma * nearFade * stepLen);
+      // Zero-fetch, zero-VGPR trapezoidal optical-depth smoothing on translucent outer rims & thin wisps (T > 0.35),
+      // reverting cleanly to full eval.sigma inside opaque cores (T <= 0.35) with zero extra branches or register spill.
+      let trapW = select(0.0, smoothstep(0.32, 0.85, T), !UC_LOW_TIER && sampleT < 16000.0);
+      let effSigma = mix(eval.sigma, 0.5 * (prevSigma + eval.sigma), trapW);
+      let segT = exp(-effSigma * nearFade * stepLen);
       let absorbed = T * (1.0 - segT);
       let reuseLitNow = reuseDeepLit || (contiguousTail && absorbed < 0.0022);
       var scatterL: vec3f;
@@ -322,7 +363,7 @@ struct UcMarchOut {
     } else {
       prevEmptyT = sampleT;
       let nextStreak = min(emptyStreak + 1u, 255u);
-      stateBits = (stateBits & 0xffu) | (nextStreak << 8u);
+      stateBits = ((stateBits & 0x000000cfu) & ~48u) | (nextStreak << 8u);
       if (UC_ENABLE_VDB && h > uc.shell.y + 0.25) {
         if (nextStreak >= 3u && sampleT >= resumeGuardT) {
           stateBits = 1u << 8u;
@@ -331,7 +372,7 @@ struct UcMarchOut {
         }
       } else if (!inFastSkip) {
         let subBaseGap = h < uc.shell.x - 80.0 && gCtx.fx.x > 0.05;
-        if ((nextStreak >= 2u || subBaseGap) && sampleT >= resumeGuardT) {
+        if ((nextStreak >= 3u || subBaseGap) && sampleT >= resumeGuardT) {
           stateBits |= 2u;
         }
       } else if ((nextStreak & 3u) == 3u) {

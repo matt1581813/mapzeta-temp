@@ -15,6 +15,7 @@ test('clouds.unified defaults to undefined, normalizes and freezes valid input, 
       coverage: 0.62,
       globalCloudEnabled: true,
       globalClimateDrive: true,
+      detailCrispness: 0.82,
       groundAlbedo: albedo,
     },
   });
@@ -23,7 +24,20 @@ test('clouds.unified defaults to undefined, normalizes and freezes valid input, 
   assert.equal(first.unified.coverage, 0.62);
   assert.equal(first.unified.globalCloudEnabled, true);
   assert.equal(first.unified.globalClimateDrive, true);
+  assert.equal(first.unified.detailCrispness, 0.82);
   assert.deepEqual(first.unified.groundAlbedo, [0.22, 0.28, 0.34]);
+  const crispDefault = readCloudConfiguration({ enabled: true, unified: {} });
+  assert.equal(crispDefault.unified?.detailCrispness, 0.5);
+  const crispClamped = readCloudConfiguration({
+    enabled: true,
+    unified: { detailCrispness: 2.5 },
+  });
+  assert.equal(crispClamped.unified?.detailCrispness, 1.0);
+  const crispFloor = readCloudConfiguration({
+    enabled: true,
+    unified: { detailCrispness: -0.4 },
+  });
+  assert.equal(crispFloor.unified?.detailCrispness, 0.0);
   assert.ok(Object.isFrozen(first.unified));
   assert.ok(Object.isFrozen(first.unified.groundAlbedo));
 

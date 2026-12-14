@@ -148,8 +148,9 @@ struct UnifiedCloudUniforms {
   weatherRotZ: vec4f,
   // Exact Float64-wrapped phase for orthonormal-rotated secondary cauliflower octave.
   shape2Phase: vec4f,
-  // Exact Float64-wrapped phase for close-up micro detail octave.
-  microPhase: vec4f,
+  // Pre-mapped close-up low-cloud crispness multipliers from detailCrispness in [0, 1] (identity 1,1,1,1 at 0.5):
+  //   x = outward lobe protrusion scale, y = 2x harmonic micro-lobe mix, z = sunlit micro-relief & sky coupling, w = CAS micro-contrast.
+  lowDetailCtrl: vec4f,
   // Exact Float64-split world-locked VDB hero cell coordinates (xyz=frac [0,1), w=1/cellMetres).
   vdbCellFrac: vec4f,
   // Exact integer cell origin modulo 1024 (xyz) and atlas ready flag (w: 1 when loaded).

@@ -26,17 +26,56 @@ fn ucLoadSceneDenoisedCloud(px: vec2i) -> vec4f {
   let rimW = smoothstep(0.002, 0.14, maxA) * smoothstep(0.996, 0.70, minA);
   let expGain = max(1e-4, uc.mieExtinction.w * uc.ozoneExtinction.w);
   let c0P = mzToPerceptual(c0, expGain);
-  let crossMeanP = (
-    mzToPerceptual(cL, expGain) +
-    mzToPerceptual(cR, expGain) +
-    mzToPerceptual(cU, expGain) +
-    mzToPerceptual(cD, expGain)
-  ) * 0.25;
-  let delta = length(crossMeanP.rgb - c0P.rgb) + abs(crossMeanP.a - c0P.a) * 1.15;
-  let edgeSim = exp(-delta * delta * 5.5);
+  var sumP = mzToPerceptual(cL, expGain);
+  var minN4 = sumP;
+  var maxN4 = sumP;
+  var lCur = mzLuma(sumP.rgb);
+  var lMinN = lCur;
+  var lMaxN = lCur;
+  var lSum = lCur;
+  var nP = mzToPerceptual(cR, expGain);
+  sumP += nP;
+  minN4 = min(minN4, nP);
+  maxN4 = max(maxN4, nP);
+  lCur = mzLuma(nP.rgb);
+  lMinN = min(lMinN, lCur);
+  lMaxN = max(lMaxN, lCur);
+  lSum += lCur;
+  nP = mzToPerceptual(cU, expGain);
+  sumP += nP;
+  minN4 = min(minN4, nP);
+  maxN4 = max(maxN4, nP);
+  lCur = mzLuma(nP.rgb);
+  lMinN = min(lMinN, lCur);
+  lMaxN = max(lMaxN, lCur);
+  lSum += lCur;
+  nP = mzToPerceptual(cD, expGain);
+  sumP += nP;
+  minN4 = min(minN4, nP);
+  maxN4 = max(maxN4, nP);
+  lCur = mzLuma(nP.rgb);
+  lMinN = min(lMinN, lCur);
+  lMaxN = max(lMaxN, lCur);
+  lSum += lCur;
+  let crossMeanP = sumP * 0.25;
   let moved = uc.cameraDeltaLow.w > 0.5;
-  let blend = clamp(rimW * edgeSim * select(0.45, 0.62, moved), 0.0, 0.68);
-  let outP = mix(c0P, crossMeanP, blend);
+  // Suppress 2x2 Bayer checkerboard & 1-px shimmering speckles on translucent rims before bilateral blend.
+  var baseP = c0P;
+  if (rimW > 0.01) {
+    let rimPad = vec4f(select(0.010, 0.002, moved));
+    let clampedRimP = clamp(c0P, max(vec4f(0.0), minN4 - rimPad), maxN4 + rimPad);
+    baseP = mix(c0P, clampedRimP, rimW * select(0.68, 0.96, moved));
+  }
+  let delta = length(crossMeanP.rgb - baseP.rgb) + abs(crossMeanP.a - baseP.a) * 1.15;
+  let edgeSim = exp(-delta * delta * 5.5);
+  let thinRimMove = select(0.0, rimW * (1.0 - smoothstep(0.48, 0.88, c0P.a)), moved);
+  let blend = clamp(max(rimW * edgeSim * select(0.45, 0.72, moved), thinRimMove * 0.68), 0.0, 0.84);
+  var outP = mix(baseP, crossMeanP, blend);
+  let isLowDenoise = uc.phase.z > 2.5 && uc.marchA.x < 70.0;
+  if (!moved && !isLowDenoise && uc.cameraUp.w < 22000.0) {
+    let sharpStrength = (1.0 - blend * 0.90) * select(1.0, 0.65, uc.phase.z > 2.5);
+    outP = ucApplyCloudMicroContrast(outP, lSum * 0.25, lMinN, lMaxN, minA, maxA, sharpStrength);
+  }
   return mzFromPerceptual(outP, 1.0 / expGain);
 }
 

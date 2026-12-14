@@ -202,10 +202,14 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
 
   // Newly uncovered sky pixel adjacent to a moving cloud MUST reproject as far background (150 km),
   // NOT borrow the foreground cloud's depth (which otherwise drags stale cloud comb-teeth into empty sky!).
-  let isSkyBorder = (isFresh && centerFront < 0.0 && bilinEst.a < 0.16) || (!isFresh && bilinEst.a < 0.04);
+  // Keep threshold strictly in pure-sky alpha (< 0.020) so faint translucent floating wisps (alpha ~ 0.02..0.25)
+  // NEVER ping-pong between 2 km cloud depth and 150 km sky depth or wipe history during camera pans!
+  let isSkyBorder =
+    (isFresh && centerFront < 0.0 && bilinEst.a < 0.015 && spatialEst.a < 0.022) ||
+    (!isFresh && bilinEst.a < 0.012 && spatialEst.a < 0.018);
   let cloudFront = select(guideFront, selfFront, selfFront >= 0.0);
   let reprojFront = select(cloudFront, 150000.0, isSkyBorder);
-  let storeFront = select(cloudFront, -1.0, isSkyBorder && spatialEst.a < 0.015);
+  let storeFront = select(cloudFront, -1.0, isSkyBorder && spatialEst.a < 0.008);
 
   // Firefly-clamp single-ray fresh samples softly toward the local 3x3 perceptual distribution under motion so
   // isolated jittered 1-SPP spikes never punch salt-and-pepper dots into a 2x2 or 4x4 Bayer grid.
@@ -258,6 +262,9 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
   var directW = 0.0;
   var wSum = 0.0;
 
+  // Translucent wisps AND wispy rims attached to solid cloud lobes (gated by center spatialEst.a, NOT maxC.a,
+  // so fringes touching an opaque lobe stay stabilized instead of falling back to 2.8-frame noisy AABB clamping!).
+  let thinWispEarly = smoothstep(0.008, 0.06, maxC.a) * (1.0 - smoothstep(0.45, 0.84, spatialEst.a)) * (1.0 - smoothstep(0.25, 0.65, minC.a));
   // Translate previous-frame camera-space cloud front distance into the current camera frame before
   // compatibility testing and blending so descending zooms cannot lag cldFront behind the Earth surface depth.
   let camAlongRay = dot(uc.cameraDeltaHigh.xyz, ray.dirMapped) + dot(uc.cameraDeltaLow.xyz, ray.dirMapped);
@@ -286,15 +293,15 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
         depthCompat = mix(slowKeep, 0.0, depthRejectW);
       } else {
         // Strict depth check under fast pan/zoom/slider morph rejects foreground ghosting over disoccluded far towers.
-        // Under sub-pixel wind drift (depthRejectW -> 0), if the foreground cloud (guideFront) is still present in the
-        // local 3x3 neighborhood, a single ray jumping 3 km -> 40 km is a grazing QMC rim miss: keep history intact so
-        // it averages smoothly into a translucent rim instead of punching dark peppercorn dots into bright hero crowns!
+        // Under sub-pixel wind drift OR floating thin wisps (where a single 1-SPP ray can slip past a thin puff
+        // to a background cloud), preserve history whenever guideFront confirms the foreground wisp is still there!
         let relDiff = abs(hf - reprojFront) / max(520.0, reprojFront * 0.32);
         let strictCompat = 1.0 - smoothstep(0.85, 2.5, relDiff);
         let relGuide = abs(hf - guideFront) / max(520.0, min(hf, guideFront) * 0.38);
         let fgStillNear = 1.0 - smoothstep(1.0, 2.8, relGuide);
         let slowCompat = max(strictCompat, mix(0.18, 0.94, fgStillNear));
-        depthCompat = mix(slowCompat, strictCompat, depthRejectW);
+        let effReject = depthRejectW * (1.0 - thinWispEarly * 0.65);
+        depthCompat = mix(slowCompat, strictCompat, effReject);
       }
       let qualityW = select(0.65, 1.0, hState.r > 0.75);
       let tw = bw * depthCompat * qualityW;
@@ -324,13 +331,18 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
   // relaxed smoothly to a wide 3.2-sigma outlier guard under sub-pixel wind drift so jittering
   // 1/4-res Bayer neighborhoods never strobe distant small puffs at 60-240 Hz while pure empty sky
   // (mean=0, sigma=0) still clears trailing edges cleanly with zero ghosting.
+  // Translucent floating wisps AND wispy borders attached to solid cloud lobes:
+  // exact camera-motion reprojection lets them accumulate deeper history without ghosting, instead of
+  // clamping history back to noisy 1-SPP low-res AABBs every frame.
+  let thinWisp = thinWispEarly;
   let lowStride = uc.phase.z > 2.5;
-  let gammaRgb = mix(select(1.65, 1.95, lowStride), select(1.12, 1.32, lowStride), edgeNoise * (0.45 + 0.55 * effSpeedW));
-  let gammaAlpha = mix(select(1.60, 1.95, lowStride), select(1.05, 1.28, lowStride), edgeNoise * (0.45 + 0.55 * effSpeedW));
-  let loRgb = max(vec3f(0.0), max(minC.rgb, mean.rgb - sigma.rgb * gammaRgb));
-  let hiRgb = min(maxC.rgb, mean.rgb + sigma.rgb * gammaRgb);
-  let loA = clamp(max(minC.a, mean.a - sigma.a * gammaAlpha), 0.0, 1.0);
-  let hiA = clamp(min(maxC.a, mean.a + sigma.a * gammaAlpha), 0.0, 1.0);
+  let wispGammaAdd = thinWisp * 0.95;
+  let gammaRgb = mix(select(1.65, 1.95, lowStride), select(1.12, 1.32, lowStride), edgeNoise * (0.45 + 0.55 * effSpeedW)) + wispGammaAdd;
+  let gammaAlpha = mix(select(1.60, 1.95, lowStride), select(1.05, 1.28, lowStride), edgeNoise * (0.45 + 0.55 * effSpeedW)) + wispGammaAdd;
+  let loRgb = max(vec3f(0.0), max(minC.rgb * (1.0 - thinWisp * 0.35), mean.rgb - sigma.rgb * gammaRgb));
+  let hiRgb = min(maxC.rgb * (1.0 + thinWisp * 0.15) + vec3f(thinWisp * 0.03), mean.rgb + sigma.rgb * gammaRgb);
+  let loA = clamp(max(minC.a * (1.0 - thinWisp * 0.35), mean.a - sigma.a * gammaAlpha), 0.0, 1.0);
+  let hiA = clamp(min(maxC.a + thinWisp * 0.08, mean.a + sigma.a * gammaAlpha), 0.0, 1.0);
   let tightHist = vec4f(
     clamp(histColor.rgb, min(loRgb, hiRgb), max(loRgb, hiRgb)),
     clamp(histColor.a, min(loA, hiA), max(loA, hiA))
@@ -346,32 +358,50 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
   let estDeltaA = abs(clampedHist.a - spatialEst.a);
   let estDeltaL = length(clampedHist.rgb - spatialEst.rgb);
   let slowAccum = select(42.0, 46.0, lowStride);
-  let fastAccum = select(12.0, 15.0, lowStride);
+  let fastAccum = select(12.0, 15.0, lowStride) + thinWisp * 6.0;
   let moveAccum = mix(slowAccum, fastAccum, effVelW);
-  // Deep history (up to 48 samples) for exact sub-pixel wind drift; moderate 2.8..5.5 for fast motion/wheel zoom.
-  let fastMaxCount = mix(5.5, 2.8, edgeNoise * 0.65);
+  // Deep history (up to 48 samples) for exact sub-pixel wind drift; moderate 2.8..5.5 for fast motion/wheel zoom,
+  // extended to ~11 frames on faint translucent wisps where reprojection is exact and 1-SPP variance is highest.
+  let fastMaxCount = mix(5.5, 2.8, edgeNoise * 0.65) + thinWisp * 7.5;
   let maxStoredCount = mix(48.0, fastMaxCount, effVelW);
 
+  let movingRim = smoothstep(0.008, 0.12, maxC.a) * smoothstep(0.992, 0.52, minC.a);
   if (isFresh) {
     let lowHistW = 1.0 - smoothstep(1.0, 4.5, histCount);
     let strideBoost = select(0.0, 0.20, lowStride);
+    // Tighten 1-SPP firefly clamp strictly on moving translucent rims (solid interiors keep full detail).
+    let rimSigmaMult = mix(1.20, 0.62, max(movingRim, thinWisp));
+    let rimClamped = clamp(
+      centerP,
+      max(vec4f(0.0), mean - sigma * rimSigmaMult),
+      mean + sigma * rimSigmaMult
+    );
     let spatialMix = clamp(
       edgeNoise * (0.62 + 0.18 * effSpeedW) + lowHistW * 0.48 + jumpW * 0.22 + strideBoost + select(0.0, 0.12, paramMorph),
       0.0,
       0.90
     );
-    let freshRaw = mix(centerP, centerClamped, clamp(effVelW + lowHistW * 0.60, 0.25, 1.0));
-    let denoiseW = spatialMix * mix(0.28 + lowHistW * 0.72, 1.0, effVelW);
+    let freshRaw = mix(centerP, rimClamped, clamp(max(effVelW + lowHistW * 0.60, max(movingRim, thinWisp) * 0.90), 0.25, 1.0));
+    let denoiseW = clamp(
+      max(spatialMix * mix(0.28 + lowHistW * 0.72, 1.0, effVelW), max(movingRim, thinWisp) * mix(0.66, 0.88, effVelW)),
+      0.0,
+      0.92
+    );
     let cleanFresh = mix(freshRaw, spatialEst, denoiseW);
     let lumCatchup = select(0.0, max(0.0, estDeltaL - 0.035) * 0.52, paramMorph);
-    let retain = clamp(1.0 - alphaDelta * 1.8 - estDeltaA * 0.65 * effSpeedW - lumCatchup * 0.7 - jumpW * 0.45, 0.18, 1.0);
-    let edgeCatchup = clamp(max((estDeltaA - 0.06) * 0.62 * effSpeedW, lumCatchup) + jumpW * 0.30 * edgeNoise, 0.0, 0.52);
+    let retain = clamp(1.0 - alphaDelta * mix(1.8, 0.9, thinWisp) - estDeltaA * mix(0.65, 0.35, thinWisp) * effSpeedW - lumCatchup * 0.7 - jumpW * 0.45, 0.22, 1.0);
+    let edgeCatchup = clamp(max((estDeltaA - 0.06) * mix(0.62, 0.32, thinWisp) * effSpeedW, lumCatchup) + jumpW * 0.30 * edgeNoise, 0.0, 0.52);
     let effAccum = min(max(histCount * retain, 1.0), moveAccum);
     let slowBlend = 1.0 / (effAccum + 1.0);
     let fastBlend = mix(1.0 / (fastAccum * retain + 1.0), 0.46, lowHistW * smoothstep(0.06, 0.30, max(alphaDelta, estDeltaA)));
     let baseBlend = mix(slowBlend, fastBlend, effVelW);
     let minBlend = mix(1.0 / 48.0, 0.06, effVelW);
-    let effBlend = clamp(max(baseBlend, edgeCatchup), minBlend, 0.62);
+    let rimBlendCap = select(
+      0.62,
+      mix(mix(0.32, 0.20, thinWisp), mix(0.58, 0.36, thinWisp), smoothstep(0.10, 0.35, max(alphaDelta, estDeltaA))),
+      movingRim > 0.25 || thinWisp > 0.25
+    );
+    let effBlend = clamp(max(baseBlend, edgeCatchup), minBlend, rimBlendCap);
     var merged = mix(clampedHist, cleanFresh, effBlend);
     if (merged.a > 0.9985 && cleanFresh.a >= 0.9995) {
       merged.a = 1.0;
@@ -388,12 +418,13 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
   }
 
   // Non-fresh pixels glide along exact reprojected history during sub-pixel wind drift (zero 1/4-res Bayer pull!),
-  // and track moving/zooming/morphing silhouettes in lockstep under fast motion via clampW / effSpeedW.
-  let nonFreshEst = mix(bilinEst, spatialEst, clamp(0.18 + edgeNoise * 0.72 + select(0.0, 0.20, lowStride), 0.0, 0.94));
+  // and stay phase-synchronized with fresh pixels on moving translucent rims to prevent 2x2 checkerboard crawling.
+  let nonFreshEst = mix(bilinEst, spatialEst, clamp(0.18 + edgeNoise * 0.72 + movingRim * 0.35 + select(0.0, 0.20, lowStride), 0.0, 0.94));
   let clampPull = max(0.0, alphaDelta - 0.03) * 1.45 * mix(0.35, 1.0, clampW);
   let contourPull = (max(0.0, estDeltaA - 0.05) * 0.72 + max(0.0, estDeltaL - 0.06) * 0.48) * (0.35 + 0.65 * effSpeedW) * clampW;
   let zoomPull = jumpW * (0.18 + 0.36 * edgeNoise);
-  let pull = clamp(max(clampPull, max(contourPull, zoomPull)) + edgeNoise * 0.14 * effSpeedW, 0.0, 0.68);
+  let rimSyncPull = movingRim * mix(0.08, 0.26, effVelW) * (1.0 - thinWisp * 0.50);
+  let pull = clamp(max(max(clampPull, max(contourPull, zoomPull)), rimSyncPull) + edgeNoise * 0.14 * effSpeedW * (1.0 - thinWisp * 0.55), 0.0, mix(0.68, 0.36, thinWisp));
   var outColor = mix(clampedHist, nonFreshEst, pull);
   if (outColor.a > 0.9985 && spatialEst.a >= 0.9995) {
     outColor.a = 1.0;

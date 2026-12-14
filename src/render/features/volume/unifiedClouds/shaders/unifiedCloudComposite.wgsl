@@ -136,6 +136,42 @@ fn ucEvalSkyShellPrepass(
   return ucEvalSkyShellPrepass(uv, dir, hitsGround, groundT, lowEnabled, lowOpaque, cldFront, isLowTier, skyL);
 }
 
+// Zero-extra-fetch CAS-style perceptual luminance micro-contrast recovery for converged low-altitude clouds.
+// Takes only 3 pre-reduced scalar neighbor luminance stats (lMean, lMinN, lMaxN) so callers never hold 4x vec4f live.
+fn ucApplyCloudMicroContrast(
+  baseP: vec4f,
+  lMean: f32,
+  lMinN: f32,
+  lMaxN: f32,
+  minA: f32,
+  maxA: f32,
+  strength: f32
+) -> vec4f {
+  let altMask = 1.0 - smoothstep(10000.0, 22000.0, uc.cameraUp.w);
+  // Restrict micro-contrast strictly to opaque cloud faces (never touch translucent sky silhouettes where 2x2 Bayer grain lives).
+  let aMask = smoothstep(0.55, 0.88, minA) * (1.0 - smoothstep(0.08, 0.22, maxA - minA));
+  let effStrength = strength * uc.lowDetailCtrl.w * altMask * aMask;
+  if (effStrength <= 0.005) {
+    return baseP;
+  }
+  let l0 = mzLuma(baseP.rgb);
+  // Bright sunlit white cumulus crowns sit around perceptual 0.68..0.90; only roll off in true solar glare (>0.94)
+  // and deep storm/night shadows (<0.18).
+  let toneMask = smoothstep(0.08, 0.24, l0) * (1.0 - smoothstep(0.93, 0.992, l0));
+  if (toneMask <= 0.005) {
+    return baseP;
+  }
+  let lSpanN = lMaxN - lMinN;
+  // Reject isolated 1-px noise spikes whose overshoot exceeds neighbor gradient span.
+  let excess = max(0.0, max(lMinN - l0, l0 - lMaxN));
+  let noiseReject = 1.0 - smoothstep(0.010, 0.038, excess / (lSpanN + 0.018));
+  let sharpDelta = clamp((l0 - lMean) * (0.76 * effStrength * toneMask * noiseReject), -0.12, 0.12);
+  let envPad = 0.024 * clamp(uc.lowDetailCtrl.w, 0.0, 1.75);
+  let lNew = clamp(l0 + sharpDelta, max(0.0, lMinN - envPad), min(0.996, lMaxN + envPad));
+  let scale = lNew / max(1e-4, l0);
+  return vec4f(baseP.rgb * scale, baseP.a);
+}
+
 // Non-feedback, depth- & alpha-aware perceptual cross-bilateral outer-rim denoiser.
 // Never mutates temporal history (zero blur accumulation across frames), strictly bypasses
 // unbiased Teacher MC (uc.localEast.w > 0.5) and 1x1 reference (uc.phase.z <= 1.5), early-outs
@@ -175,10 +211,13 @@ fn ucLoadDenoisedCloud(px: vec2i) -> vec4f {
   let crossMeanP = (cLP + cRP + cUP + cDP) * 0.25;
   let crossDev = length(c0P - crossMeanP);
   if (isLowDenoise) {
-    let deltaL = length(crossMeanP.rgb - c0P.rgb) + abs(crossMeanP.a - c0P.a) * 0.95;
+    let minNL = min(min(cLP, cRP), min(cUP, cDP));
+    let maxNL = max(max(cLP, cRP), max(cUP, cDP));
+    let baseLP = mix(c0P, clamp(c0P, minNL, maxNL), rimW * select(0.55, 0.92, moved));
+    let deltaL = length(crossMeanP.rgb - baseLP.rgb) + abs(crossMeanP.a - baseLP.a) * 0.95;
     let simL = exp(-deltaL * deltaL * 3.2);
     let blendL = clamp(max(rimW * 0.84, smoothstep(0.012, 0.062, crossDev) * 0.56) * simL, 0.0, 0.82);
-    var outL = mzFromPerceptual(mix(c0P, crossMeanP, blendL), invExpGain);
+    var outL = mzFromPerceptual(mix(baseLP, crossMeanP, blendL), invExpGain);
     if (c0.a >= 0.9995 && minA >= 0.999) {
       outL.a = 1.0;
     }
@@ -192,8 +231,21 @@ fn ucLoadDenoisedCloud(px: vec2i) -> vec4f {
   let gCrossMean = sqrt(max(crossMeanP.rgb, vec3f(0.0)));
   let gammaCrossDev = length(g0 - gCrossMean);
   if (moveUnc < 0.05 && hasDirect && sampleCount >= 24.0 && rimW < 0.015 && crossDev < 0.055) {
+    let sharpStrength = smoothstep(20.0, 36.0, sampleCount) * (1.0 - moveUnc) * select(1.0, 0.65, lowStride);
+    let lL = mzLuma(cLP.rgb);
+    let lR = mzLuma(cRP.rgb);
+    let lU = mzLuma(cUP.rgb);
+    let lD = mzLuma(cDP.rgb);
+    let lMean = (lL + lR + lU + lD) * 0.25;
+    let lMinN = min(min(lL, lR), min(lU, lD));
+    let lMaxN = max(max(lL, lR), max(lU, lD));
     if (gammaCrossDev <= 0.014) {
-      return c0;
+      let sharpP = ucApplyCloudMicroContrast(c0P, lMean, lMinN, lMaxN, minA, maxA, sharpStrength);
+      var sOut = mzFromPerceptual(sharpP, invExpGain);
+      if (c0.a >= 0.9995 && minA >= 0.999) {
+        sOut.a = 1.0;
+      }
+      return sOut;
     }
     // Zero-extra-fetch 5-tap gamma-aware cross-bilateral smoothing for faint residual shadow-cone grain on dark backlit bellies.
     let inv2Micro = 0.5 / (0.068 * 0.068);
@@ -207,13 +259,20 @@ fn ucLoadDenoisedCloud(px: vec2i) -> vec4f {
     let wD = exp(-dot(dD, dD) * inv2Micro);
     let wSum = wL + wR + wU + wD;
     if (wSum < 1.2) {
-      return c0;
+      let sharpP = ucApplyCloudMicroContrast(c0P, lMean, lMinN, lMaxN, minA, maxA, sharpStrength);
+      var sOut = mzFromPerceptual(sharpP, invExpGain);
+      if (c0.a >= 0.9995 && minA >= 0.999) {
+        sOut.a = 1.0;
+      }
+      return sOut;
     }
     let microMean = (cLP * wL + cRP * wR + cUP * wU + cDP * wD) / wSum;
     let peakG = max(g0.r, max(g0.g, g0.b));
     let darkGain = mix(0.66, 0.06, smoothstep(0.70, 0.94, peakG));
     let mBlend = smoothstep(0.014, 0.052, gammaCrossDev) * darkGain * smoothstep(1.2, 3.0, wSum);
-    var mOut = mzFromPerceptual(mix(c0P, microMean, mBlend), invExpGain);
+    let mBaseP = mix(c0P, microMean, mBlend);
+    let mSharpP = ucApplyCloudMicroContrast(mBaseP, lMean, lMinN, lMaxN, minA, maxA, sharpStrength * (1.0 - mBlend * 0.85));
+    var mOut = mzFromPerceptual(mSharpP, invExpGain);
     if (c0.a >= 0.9995 && minA >= 0.999) {
       mOut.a = 1.0;
     }
@@ -305,7 +364,8 @@ fn ucLoadDenoisedCloud(px: vec2i) -> vec4f {
   let filtP = (c0P * cWeight + nbEst * effW8) / max(1e-4, cWeight + effW8);
 
   let nearRimLift = select(0.0, 0.28 * rimW * (1.0 - smoothstep(250.0, 1800.0, cf)), cf > 0.0);
-  let rimBlend = rimW * mix(0.46, 0.94, clamp(uncertainty + nearRimLift, 0.0, 1.0));
+  let rimMoveFloor = select(0.0, 0.34, moved);
+  let rimBlend = rimW * mix(0.46, 0.94, clamp(max(uncertainty, rimMoveFloor) + nearRimLift, 0.0, 1.0));
   let spikeBlend = spike * mix(0.55, 0.92, clamp(lowSpp * 0.62 + rimW * 0.48 + moveUnc * 0.55 + pinholeW * 0.8, 0.0, 1.0));
   // Suppress low-to-medium amplitude backlit shadow-cone sand grain inside solid cloud interiors during low-SPP / motion.
   // Measure Laplacian in gamma-lifted sqrt space (sensitive to dark linear ~0.05 sunset bellies!), gated strictly by
@@ -321,7 +381,41 @@ fn ucLoadDenoisedCloud(px: vec2i) -> vec4f {
     blend = min(blend, mix(0.58, 0.22, smoothstep(0.58, 0.88, peakG)));
   }
   let targetP = select(filtP, mix(bilatEst, filtP, max(rimW, spike)), grainBlend > max(rimBlend, spikeBlend));
-  var outCld = mzFromPerceptual(mix(c0P, targetP, blend), invExpGain);
+  var finalP = mix(c0P, targetP, blend);
+  // 4-orthogonal-neighbor envelope clamp strictly on translucent rims: eliminates 2x2 Bayer checkerboard
+  // and 1-px shimmering sparkles that bilateral range weights otherwise preserve as "edges", while leaving
+  // real continuous cloud edges (which share >=2 neighbors on the same side) and solid interiors untouched.
+  if (rimW > 0.01) {
+    let minN4 = min(min(cLP, cRP), min(cUP, cDP));
+    let maxN4 = max(max(cLP, cRP), max(cUP, cDP));
+    let rimPad = vec4f(select(0.010, 0.002, moved));
+    let clampedRimP = clamp(finalP, max(vec4f(0.0), minN4 - rimPad), maxN4 + rimPad);
+    let rimClampW = rimW * select(0.72, 0.96, moved || !hasDirect || sampleCount < 28.0);
+    finalP = mix(finalP, clampedRimP, rimClampW);
+    // Moving translucent rims & floating thin wisps: gate by center alpha c0P.a (NOT maxA) so wispy fringes
+    // attached to opaque cloud lobes also dissolve 2x2 Bayer pinholes via already-computed geoMean8 (0 extra fetches).
+    if (moved) {
+      let thinRimMove = rimW * (1.0 - smoothstep(0.48, 0.88, c0P.a));
+      finalP = mix(finalP, geoMean8, thinRimMove * 0.60);
+    }
+  }
+  if (moveUnc < 0.05 && sampleCount >= 24.0 && pinholeW < 0.1 && blend < 0.65) {
+    let lL = mzLuma(cLP.rgb);
+    let lR = mzLuma(cRP.rgb);
+    let lU = mzLuma(cUP.rgb);
+    let lD = mzLuma(cDP.rgb);
+    let ridgeSharp = smoothstep(20.0, 36.0, sampleCount) * (1.0 - blend * 0.85) * (1.0 - rimW) * select(1.0, 0.65, lowStride);
+    finalP = ucApplyCloudMicroContrast(
+      finalP,
+      (lL + lR + lU + lD) * 0.25,
+      min(min(lL, lR), min(lU, lD)),
+      max(max(lL, lR), max(lU, lD)),
+      minA,
+      maxA,
+      ridgeSharp
+    );
+  }
+  var outCld = mzFromPerceptual(finalP, invExpGain);
   if (c0.a >= 0.9995 && minA >= 0.999) {
     outCld.a = 1.0;
   }

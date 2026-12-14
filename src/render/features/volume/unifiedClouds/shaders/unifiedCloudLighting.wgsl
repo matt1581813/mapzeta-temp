@@ -209,6 +209,7 @@ fn ucAnalyticOneLight(
   }
 
   var L = vec3f(0.0);
+  var sunOpen = 0.0;
   let hasDirect = (directRad.x + directRad.y + directRad.z) > 1e-6;
   if (hasDirect) {
     // Above the shallow procedural deck (h > uc.shell.y) with light from above (muLight >= 0),
@@ -251,6 +252,7 @@ fn ucAnalyticOneLight(
       }
     }
     let tau = depthPair.x * mix(1.0, 0.55, eval.vdbWeight) + vdbTau + stormOverTau;
+    sunOpen = exp(-tau * 0.14);
     let tauNear = max(depthPair.y * mix(1.0, 0.45, eval.vdbWeight), vdbTau * 0.58);
     let cosTheta = dot(viewDir, lightDir);
 
@@ -271,6 +273,11 @@ fn ucAnalyticOneLight(
     let powder = mix(powderRaw, 1.0, fwdRelease);
     let powderWeight = smoothstep(0.004, 0.028, eval.sigma);
     scatter *= mix(1.0, powder, powderWeight);
+    // Subtle sunlit cauliflower micro-relief from 64^3 detail lobes (0 extra fetches; neutral on storms, bases & VDB).
+    let lobeReliefMask = smoothstep(0.16, 0.56, eval.heightFrac) * (1.0 - stormBase) * (1.0 - eval.vdbWeight) * (1.0 - smoothstep(10.0, 32.0, footprintM));
+    let lobeAmp = 0.09 * uc.lowDetailCtrl.z;
+    let lobeMicroShade = mix(1.0 - lobeAmp, 1.0 + lobeAmp, smoothstep(0.24, 0.82, eval.baseRelief));
+    scatter *= mix(1.0, lobeMicroShade, lobeReliefMask * (0.55 + 0.45 * sunOpen));
 
     // Zero-extra-fetch top-down crown volumetric dome sculpting (strictly 1.0 for all ground/upward views!):
     // when looking steeply down on sunlit cumulus at noon (e.g. -89 deg nadir), keep high central turrets bright white
@@ -332,6 +339,12 @@ fn ucAnalyticOneLight(
     skyFactor *= mix(1.0, mix(0.62, 1.04, smoothstep(0.22, 0.80, topSkyDome)), smoothstep(0.25, 0.82, viewDownSky) * smoothstep(0.20, 0.56, eval.heightFrac));
   }
   let highDay = select(0.0, smoothstep(0.14, 0.52, muLight), !isLunar);
+  // Couple upper-lobe sky hemisphere fill gently with solar openness (sunlit cauliflower rims read airier,
+  // deep shadowed creases stay cooler & sculpted); strictly neutral at cloud bases, twilight, night, and storms.
+  let sunSkyMask = highDay * (1.0 - stormBase) * smoothstep(0.08, 0.45, eval.heightFrac);
+  let sunSkyLo = clamp(1.0 - 0.18 * uc.lowDetailCtrl.z, 0.72, 1.0);
+  let sunSkyHi = 1.0 + 0.16 * uc.lowDetailCtrl.z;
+  skyFactor *= mix(1.0, mix(sunSkyLo, sunSkyHi, sunOpen), sunSkyMask);
   let twilight = select(0.0, smoothstep(-0.08, 0.08, muLight) * (1.0 - smoothstep(0.08, 0.28, muLight)), !isLunar);
   let duskWrap = select(
     0.0,

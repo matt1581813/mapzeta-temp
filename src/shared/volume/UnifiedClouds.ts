@@ -52,18 +52,9 @@ export type UnifiedCloudLowRegime =
   | 'cumulusRadiatus'
   | 'stratusOvercast';
 export type UnifiedCloudSunPreset =
-  | 'harborMarine'
-  | 'alpineClear'
-  | 'humidHaze'
-  | 'telephotoHero'
-  | 'crimsonDusk'
-  | 'nordicCrisp';
+  'harborMarine' | 'alpineClear' | 'humidHaze' | 'telephotoHero' | 'crimsonDusk' | 'nordicCrisp';
 export type UnifiedCloudMoonPreset =
-  | 'clearFullMoon'
-  | 'harvestHorizon'
-  | 'superMoonHero'
-  | 'bloodEclipseMoon'
-  | 'crescentSilver';
+  'clearFullMoon' | 'harvestHorizon' | 'superMoonHero' | 'bloodEclipseMoon' | 'crescentSilver';
 
 export interface UnifiedCloudMoonPresetSpec {
   readonly id: UnifiedCloudMoonPreset;
@@ -168,11 +159,7 @@ export interface UnifiedCloudSunPresetSpec {
 }
 
 export type UnifiedCloudWeatherPreset =
-  | 'fairWeatherHigh'
-  | 'warmFrontApproach'
-  | 'postColdFront'
-  | 'sunsetAfterglow'
-  | 'marineOvercast';
+  'fairWeatherHigh' | 'warmFrontApproach' | 'postColdFront' | 'sunsetAfterglow' | 'marineOvercast';
 
 export interface UnifiedCloudWeatherPresetSpec {
   readonly id: UnifiedCloudWeatherPreset;
@@ -229,7 +216,7 @@ export const unifiedCloudWeatherPresets: Readonly<
       enabled: true,
       lowCloudEnabled: true,
       lowCloudRegime: 'stratocumulus',
-      coverage: 0.60,
+      coverage: 0.6,
       densityScale: 0.88,
       baseAltitudeMetres: 950,
       topAltitudeMetres: 2400,
@@ -248,7 +235,7 @@ export const unifiedCloudWeatherPresets: Readonly<
       highCirrusDensity: 1.0,
       highCirrusPeriodMetres: 38000,
       highCurlStrengthMetres: 65,
-      highDetailErosion: 0.60,
+      highDetailErosion: 0.6,
       windSpeedMetresPerSecond: 8.0,
       highWindSpeedMetresPerSecond: 40.0,
       windHeadingDeg: 95.0,
@@ -419,7 +406,8 @@ export const unifiedCloudSunPresets: Readonly<Record<UnifiedCloudSunPreset, Unif
       id: 'telephotoHero',
       category: 'stylized',
       label: '长焦大落日 · 广角电影感',
-      description: '补偿常规 45–54° 广角视口的地平线太阳错觉（类似 UE SourceAngle），无需切长焦即可呈现硕大落日。',
+      description:
+        '补偿常规 45–54° 广角视口的地平线太阳错觉（类似 UE SourceAngle），无需切长焦即可呈现硕大落日。',
       sunAngularScale: 1.85,
       sunCoronaScale: 1.25,
       sunCoronaIntensity: 1.15,
@@ -578,6 +566,8 @@ export interface UnifiedCloudSettings {
   readonly curlStrengthMetres: number;
   /** Low-cloud edge curl wispiness in [0, 1] (0 = isotropic billowing cumulus, 0.5 = soft silky wisps, 1 = stylized strong streaking). */
   readonly curlWispiness: number;
+  /** Low-cloud close-up cauliflower crispness & micro-contrast in [0, 1] (0 = soft, 0.5 = balanced default, 1 = bold sculpted lobes). */
+  readonly detailCrispness: number;
   /** Schneider Beer-Powder relief weight in [0, 1]. */
   readonly powderStrength: number;
   /** Multi-scattering floor/bounce gain in [0.2, 2.0]. */
@@ -710,6 +700,7 @@ export const defaultUnifiedCloudSettings: UnifiedCloudSettings = Object.freeze({
   detailErosion: 0.54,
   curlStrengthMetres: 76,
   curlWispiness: 0.5,
+  detailCrispness: 0.5,
   powderStrength: 0.64,
   multiScatterGain: 1.0,
   skyAmbientGain: 1.02,
@@ -930,6 +921,7 @@ export function normalizeUnifiedCloudSettings(
     detailErosion: clampNumber(input.detailErosion, base.detailErosion, 0.0, 1.0),
     curlStrengthMetres: clampNumber(input.curlStrengthMetres, base.curlStrengthMetres, 0.0, 450.0),
     curlWispiness: clampNumber(input.curlWispiness, base.curlWispiness, 0.0, 1.0),
+    detailCrispness: clampNumber(input.detailCrispness, base.detailCrispness, 0.0, 1.0),
     powderStrength: clampNumber(input.powderStrength, base.powderStrength, 0.0, 1.0),
     multiScatterGain: clampNumber(input.multiScatterGain, base.multiScatterGain, 0.2, 2.0),
     skyAmbientGain: clampNumber(input.skyAmbientGain, base.skyAmbientGain, 0.2, 2.5),
