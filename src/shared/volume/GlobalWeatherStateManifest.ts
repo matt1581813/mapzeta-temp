@@ -1,6 +1,7 @@
 import { captureResourceFields } from '../data/ResourceRequest.js';
 
 export const GLOBAL_WEATHER_STATE_SCHEMA = 'mapzeta.globalWeatherState.v1';
+export const GLOBAL_WEATHER_STATE_SCHEMA_V2 = 'mapzeta.globalWeatherState.v2';
 
 export type GlobalWeatherSourceKind = 'real-nwp' | 'satellite-derived' | 'procedural';
 
@@ -20,20 +21,32 @@ export interface GlobalWeatherRegionEntry {
   readonly priority: number;
   readonly width: number;
   readonly height: number;
-  readonly layer0: string;
+  readonly layer0: string | undefined;
   readonly layer1: string | undefined;
+  /** Optional compact single-request `.mzwx` network package URL (preferred over separate PNG/WebP images when present). */
+  readonly packageUrl: string | undefined;
+  /** Optional keyframe index in `frames[]` supplying the delta base for a P-frame `.mzwx` region package. */
+  readonly deltaBase: number | undefined;
+  /** Optional nominal horizontal grid spacing in kilometres for honest source metadata. */
+  readonly resolutionKm: number | undefined;
 }
 
 export interface GlobalWeatherFrameEntry {
   readonly timeIso: string;
   readonly preview: string | undefined;
-  readonly layer0: string;
+  readonly layer0: string | undefined;
   readonly layer1: string | undefined;
+  /** Optional compact single-request `.mzwx` network package URL containing L0 (and optionally L1). */
+  readonly packageUrl: string | undefined;
+  /** Optional keyframe index in `frames[]` supplying the delta base for a P-frame `.mzwx` global package. */
+  readonly deltaBase: number | undefined;
+  /** Optional nominal horizontal grid spacing in kilometres for honest source metadata. */
+  readonly resolutionKm: number | undefined;
   readonly regions: readonly GlobalWeatherRegionEntry[];
 }
 
 export interface GlobalWeatherStateManifest {
-  readonly schema: typeof GLOBAL_WEATHER_STATE_SCHEMA;
+  readonly schema: typeof GLOBAL_WEATHER_STATE_SCHEMA | typeof GLOBAL_WEATHER_STATE_SCHEMA_V2;
   readonly sourceKind: GlobalWeatherSourceKind;
   readonly sourceLabel: string;
   readonly seed: number | null;
@@ -50,7 +63,8 @@ export interface RegionSelectionThresholds {
   readonly exitMarginDeg?: number;
 }
 
-const DEFAULT_ENTER_ALTITUDE_M = 2_800_000;
+export const DEFAULT_REGION_ENTER_ALTITUDE_METRES = 2_800_000;
+const DEFAULT_ENTER_ALTITUDE_M = DEFAULT_REGION_ENTER_ALTITUDE_METRES;
 const DEFAULT_EXIT_ALTITUDE_M = 3_200_000;
 const DEFAULT_ENTER_MARGIN_DEG = 6.0;
 const DEFAULT_EXIT_MARGIN_DEG = 9.0;
@@ -75,8 +89,29 @@ const scaleFields = new Set([
   'windAbsMaxMps',
   'windEncoding',
 ]);
-const frameFields = new Set(['timeIso', 'preview', 'layer0', 'layer1', 'regions']);
-const regionFields = new Set(['id', 'boundsDeg', 'featherDeg', 'priority', 'width', 'height', 'layer0', 'layer1']);
+const frameFields = new Set([
+  'timeIso',
+  'preview',
+  'layer0',
+  'layer1',
+  'package',
+  'deltaBase',
+  'resolutionKm',
+  'regions',
+]);
+const regionFields = new Set([
+  'id',
+  'boundsDeg',
+  'featherDeg',
+  'priority',
+  'width',
+  'height',
+  'layer0',
+  'layer1',
+  'package',
+  'deltaBase',
+  'resolutionKm',
+]);
 const emptyRegions: readonly GlobalWeatherRegionEntry[] = Object.freeze([]);
 
 function readDataArrayEntry(array: readonly unknown[], index: number, label: string): unknown {
@@ -166,7 +201,9 @@ function parseRegion(raw: unknown, baseUrl: string): GlobalWeatherRegionEntry {
     north > 90 ||
     south >= north
   ) {
-    throw new TypeError(`region "${r.id}" boundsDeg must satisfy -180 <= west < east <= 180 and -90 <= south < north <= 90.`);
+    throw new TypeError(
+      `region "${r.id}" boundsDeg must satisfy -180 <= west < east <= 180 and -90 <= south < north <= 90.`
+    );
   }
   const featherDeg = r.featherDeg === undefined ? 0 : r.featherDeg;
   if (typeof featherDeg !== 'number' || !Number.isFinite(featherDeg) || featherDeg < 0) {
@@ -178,8 +215,29 @@ function parseRegion(raw: unknown, baseUrl: string): GlobalWeatherRegionEntry {
   }
   const width = readPositiveInt(r.width, 2, `region "${r.id}" width`);
   const height = readPositiveInt(r.height, 2, `region "${r.id}" height`);
-  const layer0 = resolveAssetUrl(r.layer0, baseUrl, `region "${r.id}" layer0`);
-  const layer1 = r.layer1 === undefined || r.layer1 === null ? undefined : resolveAssetUrl(r.layer1, baseUrl, `region "${r.id}" layer1`);
+  const packageUrl =
+    r.package === undefined || r.package === null
+      ? undefined
+      : resolveAssetUrl(r.package, baseUrl, `region "${r.id}" package`);
+  const layer0 =
+    r.layer0 === undefined || r.layer0 === null
+      ? undefined
+      : resolveAssetUrl(r.layer0, baseUrl, `region "${r.id}" layer0`);
+  if (packageUrl === undefined && layer0 === undefined) {
+    throw new TypeError(`region "${r.id}" requires either "package" (.mzwx) or "layer0" image URL.`);
+  }
+  const layer1 =
+    r.layer1 === undefined || r.layer1 === null
+      ? undefined
+      : resolveAssetUrl(r.layer1, baseUrl, `region "${r.id}" layer1`);
+  const deltaBase =
+    r.deltaBase === undefined || r.deltaBase === null
+      ? undefined
+      : readPositiveInt(r.deltaBase, 0, `region "${r.id}" deltaBase`);
+  const resolutionKm =
+    r.resolutionKm === undefined || r.resolutionKm === null
+      ? undefined
+      : readPositiveFinite(r.resolutionKm, `region "${r.id}" resolutionKm`);
   return Object.freeze({
     id: r.id,
     boundsDeg: Object.freeze([west, south, east, north] as const),
@@ -189,17 +247,23 @@ function parseRegion(raw: unknown, baseUrl: string): GlobalWeatherRegionEntry {
     height,
     layer0,
     layer1,
+    packageUrl,
+    deltaBase,
+    resolutionKm,
   });
 }
 
 /**
- * Validate and resolve an untrusted JSON payload conforming to `mapzeta.globalWeatherState.v1`.
+ * Validate and resolve an untrusted JSON payload conforming to `mapzeta.globalWeatherState.v1` / `v2`.
  * Relative asset references are resolved strictly against `manifestUrl`.
  */
-export function parseGlobalWeatherStateManifest(raw: unknown, manifestUrl: string): GlobalWeatherStateManifest {
+export function parseGlobalWeatherStateManifest(
+  raw: unknown,
+  manifestUrl: string
+): GlobalWeatherStateManifest {
   const baseUrl = new URL(manifestUrl, 'https://weather-manifest.invalid/').href;
   const root = captureResourceFields(raw, rootFields, 'weather manifest');
-  if (root.schema !== GLOBAL_WEATHER_STATE_SCHEMA) {
+  if (root.schema !== GLOBAL_WEATHER_STATE_SCHEMA && root.schema !== GLOBAL_WEATHER_STATE_SCHEMA_V2) {
     throw new TypeError(`Unsupported weather manifest schema: ${String(root.schema)}.`);
   }
   if (!allowedSourceKinds.has(root.sourceKind)) {
@@ -226,11 +290,35 @@ export function parseGlobalWeatherStateManifest(raw: unknown, manifestUrl: strin
     if (typeof f.timeIso !== 'string' || f.timeIso.trim().length === 0) {
       throw new TypeError(`weather manifest frame[${i}].timeIso must be a nonempty string.`);
     }
-    const layer0 = resolveAssetUrl(f.layer0, baseUrl, `frame[${i}].layer0`);
+    const packageUrl =
+      f.package === undefined || f.package === null
+        ? undefined
+        : resolveAssetUrl(f.package, baseUrl, `frame[${i}].package`);
+    const layer0 =
+      f.layer0 === undefined || f.layer0 === null
+        ? undefined
+        : resolveAssetUrl(f.layer0, baseUrl, `frame[${i}].layer0`);
+    if (packageUrl === undefined && layer0 === undefined) {
+      throw new TypeError(
+        `weather manifest frame[${i}] requires either "package" (.mzwx) or "layer0" image URL.`
+      );
+    }
     const preview =
-      f.preview === undefined || f.preview === null ? undefined : resolveAssetUrl(f.preview, baseUrl, `frame[${i}].preview`);
+      f.preview === undefined || f.preview === null
+        ? undefined
+        : resolveAssetUrl(f.preview, baseUrl, `frame[${i}].preview`);
     const layer1 =
-      f.layer1 === undefined || f.layer1 === null ? undefined : resolveAssetUrl(f.layer1, baseUrl, `frame[${i}].layer1`);
+      f.layer1 === undefined || f.layer1 === null
+        ? undefined
+        : resolveAssetUrl(f.layer1, baseUrl, `frame[${i}].layer1`);
+    const deltaBase =
+      f.deltaBase === undefined || f.deltaBase === null
+        ? undefined
+        : readPositiveInt(f.deltaBase, 0, `frame[${i}].deltaBase`);
+    const resolutionKm =
+      f.resolutionKm === undefined || f.resolutionKm === null
+        ? undefined
+        : readPositiveFinite(f.resolutionKm, `frame[${i}].resolutionKm`);
     let regions: readonly GlobalWeatherRegionEntry[] = emptyRegions;
     if (f.regions !== undefined) {
       if (!Array.isArray(f.regions)) {
@@ -248,10 +336,68 @@ export function parseGlobalWeatherStateManifest(raw: unknown, manifestUrl: strin
       }
       regions = parsedRegions.length === 0 ? emptyRegions : Object.freeze(parsedRegions);
     }
-    frames.push(Object.freeze({ timeIso: f.timeIso, preview, layer0, layer1, regions }));
+    frames.push(
+      Object.freeze({
+        timeIso: f.timeIso,
+        preview,
+        layer0,
+        layer1,
+        packageUrl,
+        deltaBase,
+        resolutionKm,
+        regions,
+      })
+    );
   }
+
+  // Validate one-hop keyframe references for P-frame delta packages (no forward refs, no chained deltas).
+  for (let i = 0; i < frames.length; i++) {
+    const frame = frames[i]!;
+    if (frame.deltaBase !== undefined) {
+      if (frame.packageUrl === undefined) {
+        throw new TypeError(`weather manifest frame[${i}].deltaBase requires frame[${i}].package (.mzwx).`);
+      }
+      if (frame.deltaBase >= i) {
+        throw new TypeError(
+          `weather manifest frame[${i}].deltaBase (${frame.deltaBase}) must reference an earlier frame.`
+        );
+      }
+      const baseFrame = frames[frame.deltaBase]!;
+      if (baseFrame.packageUrl === undefined || baseFrame.deltaBase !== undefined) {
+        throw new TypeError(
+          `weather manifest frame[${i}].deltaBase (${frame.deltaBase}) must reference a non-delta keyframe package.`
+        );
+      }
+    }
+    for (const reg of frame.regions) {
+      if (reg.deltaBase === undefined) {
+        continue;
+      }
+      if (reg.packageUrl === undefined) {
+        throw new TypeError(`region "${reg.id}" in frame[${i}] specifies deltaBase without a .mzwx package.`);
+      }
+      if (reg.deltaBase >= i) {
+        throw new TypeError(
+          `region "${reg.id}" in frame[${i}].deltaBase (${reg.deltaBase}) must reference an earlier frame.`
+        );
+      }
+      const baseReg = frames[reg.deltaBase]!.regions.find((candidate) => candidate.id === reg.id);
+      if (
+        baseReg === undefined ||
+        baseReg.packageUrl === undefined ||
+        baseReg.deltaBase !== undefined ||
+        baseReg.width !== reg.width ||
+        baseReg.height !== reg.height
+      ) {
+        throw new TypeError(
+          `region "${reg.id}" in frame[${i}].deltaBase (${reg.deltaBase}) must match an earlier keyframe region with identical dimensions.`
+        );
+      }
+    }
+  }
+
   return Object.freeze({
-    schema: GLOBAL_WEATHER_STATE_SCHEMA,
+    schema: root.schema as typeof GLOBAL_WEATHER_STATE_SCHEMA | typeof GLOBAL_WEATHER_STATE_SCHEMA_V2,
     sourceKind: root.sourceKind as GlobalWeatherSourceKind,
     sourceLabel,
     seed,
@@ -267,8 +413,8 @@ function longitudeDistanceToIntervalDeg(lonDeg: number, westDeg: number, eastDeg
   if (wrapped >= westDeg && wrapped <= eastDeg) {
     return 0;
   }
-  const dWest = Math.abs((((wrapped - westDeg + 180) % 360) + 360) % 360 - 180);
-  const dEast = Math.abs((((wrapped - eastDeg + 180) % 360) + 360) % 360 - 180);
+  const dWest = Math.abs(((((wrapped - westDeg + 180) % 360) + 360) % 360) - 180);
+  const dEast = Math.abs(((((wrapped - eastDeg + 180) % 360) + 360) % 360) - 180);
   return Math.min(dWest, dEast);
 }
 

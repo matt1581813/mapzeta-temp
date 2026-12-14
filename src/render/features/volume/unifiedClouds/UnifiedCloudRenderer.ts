@@ -21,6 +21,7 @@ import {
   type UnifiedCloudSettings,
   type UnifiedCloudTimingSnapshot,
 } from '../../../../shared/volume/UnifiedClouds.js';
+import type { WeatherStateRaster } from '../../../../shared/volume/WeatherExchangeFormat.js';
 import { packCloudShellUniform, type CloudShellAtlasMeta } from './packCloudShellUniforms.js';
 
 import fullscreenTriangleUvVertexCode from '../../../gpu/shaderLibrary/fullscreenTriangleUvVertex.wgsl';
@@ -68,6 +69,9 @@ export interface UnifiedCloudHighPackAsset {
   readonly albedoMid?: number;
 }
 
+/** Accepted non-premultiplied RGBA8 weather grid source (decoded MZWX raster or browser ImageBitmap). */
+export type UnifiedCloudWeatherSource = ImageBitmap | WeatherStateRaster;
+
 export interface UnifiedCloudAssetBundle {
   readonly weather: ImageBitmap;
   readonly turbulence: ImageBitmap;
@@ -86,17 +90,21 @@ export interface UnifiedCloudAssetBundle {
   /** Physical 2048^2 torus-periodic high-altitude cloud packs keyed by WMO cloud system ID. */
   readonly highCloudPacks?: Partial<Record<UnifiedCloudHighPackId, UnifiedCloudHighPackAsset>>;
   /** Optional 2:1 equirectangular non-premultiplied RGBA8 global cloud state map (R=CL, G=CM, B=CH, A=convIndex). */
-  readonly globalCloudMap?: ImageBitmap;
+  readonly globalCloudMap?: UnifiedCloudWeatherSource;
   /** Optional Layer 1 hydrology/wind map matching `globalCloudMap` size (R=precipNorm, G=lwpNorm, B=windUNorm, A=windVNorm). */
-  readonly globalWeatherLayer1?: ImageBitmap;
+  readonly globalWeatherLayer1?: UnifiedCloudWeatherSource;
 }
 
 /** Optional high-resolution nested regional weather domain composited into slices 2/3 of `ucGlobalCloudTex`. */
 export interface UnifiedCloudRegionOverlay {
   readonly boundsDeg: readonly [number, number, number, number];
   readonly featherDeg: number;
-  readonly layer0: ImageBitmap;
-  readonly layer1?: ImageBitmap | undefined;
+  readonly layer0: UnifiedCloudWeatherSource;
+  readonly layer1?: UnifiedCloudWeatherSource | undefined;
+  /** Optional upper altitude (metres) where regional visibility smoothly fades from 0 -> 1 as camera descends. */
+  readonly maxAltitudeMetres?: number | undefined;
+  /** Preserve existing fade progress when replacing the same resident region during multi-timestep hot-switching. */
+  readonly preserveFade?: boolean | undefined;
 }
 
 /** Optional startup hints used to specialize the initial pipelines while warming generic variants asynchronously. */
@@ -142,6 +150,7 @@ interface PendingFrameState {
   prevSoftParamKey: string;
   prevTeacherKey: string;
   prevLightSig: string;
+  prevRegionFadeProgress: number;
 }
 
 interface PreparedFrameEncode {
@@ -358,8 +367,12 @@ export class UnifiedCloudRenderer {
   private _defaultHighView!: GPUTextureView;
   private _hasGlobalCloudMap = false;
   private _hasGlobalWeatherLayer1 = false;
+  private _globalBaseWidth = 1;
+  private _globalBaseHeight = 1;
   private _globalRegionBounds: [number, number, number, number] = [0, 0, 0, 0];
   private _globalRegionMeta: [number, number, number, number] = [0, 0, 0, 0];
+  private _regionMaxAltMetres = 2_800_000;
+  private _regionFadeProgress = 1;
 
   private _sharedGroup!: GPUBindGroup;
   private _emptyGroup!: GPUBindGroup;
@@ -523,6 +536,7 @@ export class UnifiedCloudRenderer {
     prevSoftParamKey: '',
     prevTeacherKey: '',
     prevLightSig: '',
+    prevRegionFadeProgress: 1,
   };
 
   private constructor(
@@ -605,22 +619,23 @@ export class UnifiedCloudRenderer {
       return;
     }
     const prev = this._globalCloudTex;
-    const w = prev.width;
-    const h = prev.height;
-    const mipLevelCount = prev.mipLevelCount;
+    const baseW = Math.max(2, this._globalBaseWidth);
+    const baseH = Math.max(2, this._globalBaseHeight);
     const copyGlobalLayers = this._hasGlobalWeatherLayer1 ? 2 : 1;
 
     if (region === undefined) {
       this._globalRegionMeta[0] = 0;
       this._globalRegionMeta[1] = 0;
-      if (prev.depthOrArrayLayers <= 2) {
+      this._regionFadeProgress = 0;
+      if (prev.depthOrArrayLayers <= 2 && prev.width === baseW && prev.height === baseH) {
         return;
       }
+      const compactMips = 1 + Math.floor(Math.log2(Math.max(baseW, baseH)));
       const compact = this._trackTexture({
         label: 'ucGlobalCloud',
-        size: [w, h, 2],
+        size: [baseW, baseH, 2],
         format: 'rgba8unorm',
-        mipLevelCount,
+        mipLevelCount: compactMips,
         usage:
           GPUTextureUsage.COPY_SRC |
           GPUTextureUsage.COPY_DST |
@@ -628,7 +643,7 @@ export class UnifiedCloudRenderer {
           GPUTextureUsage.RENDER_ATTACHMENT,
       });
       const enc = this.device.createCommandEncoder({ label: 'ucGlobalRegionCompact' });
-      this._copyArrayMips(enc, prev, compact, copyGlobalLayers);
+      this._transferGlobalSlices(enc, prev, compact, copyGlobalLayers);
       this.device.queue.submit([enc.finish()]);
       this._globalCloudTex = compact;
       this._globalCloudView = compact.createView({
@@ -647,13 +662,17 @@ export class UnifiedCloudRenderer {
       throw new RangeError('Unified cloud region boundsDeg must satisfy west < east and south < north.');
     }
     if (region.layer0.width < 2 || region.layer0.height < 2) {
-      throw new RangeError('Unified cloud region layer0 bitmap must be at least 2x2.');
+      throw new RangeError('Unified cloud region layer0 source must be at least 2x2.');
     }
     const hasRegionL1 = region.layer1 !== undefined && region.layer1.width >= 2 && region.layer1.height >= 2;
     const totalLayers = hasRegionL1 ? 4 : 3;
+    // Preserve native sharpness of high-resolution regional nests (e.g. 2.5 km HRRR) up to 4096x2048.
+    const nextW = Math.min(4096, Math.max(baseW, region.layer0.width));
+    const nextH = Math.min(2048, Math.max(baseH, region.layer0.height));
+    const mipLevelCount = 1 + Math.floor(Math.log2(Math.max(nextW, nextH)));
     const next = this._trackTexture({
       label: 'ucGlobalCloudWithRegion',
-      size: [w, h, totalLayers],
+      size: [nextW, nextH, totalLayers],
       format: 'rgba8unorm',
       mipLevelCount,
       usage:
@@ -662,11 +681,13 @@ export class UnifiedCloudRenderer {
         GPUTextureUsage.TEXTURE_BINDING |
         GPUTextureUsage.RENDER_ATTACHMENT,
     });
-    const staging0 = this._uploadStagingBitmap2D(region.layer0, 'ucRegionL0Stage');
-    const staging1 = hasRegionL1 ? this._uploadStagingBitmap2D(region.layer1!, 'ucRegionL1Stage') : undefined;
+    const staging0 = this._uploadStagingWeather2D(region.layer0, 'ucRegionL0Stage');
+    const staging1 = hasRegionL1
+      ? this._uploadStagingWeather2D(region.layer1!, 'ucRegionL1Stage')
+      : undefined;
     try {
       const enc = this.device.createCommandEncoder({ label: 'ucGlobalRegionMount' });
-      this._copyArrayMips(enc, prev, next, copyGlobalLayers);
+      this._transferGlobalSlices(enc, prev, next, copyGlobalLayers);
       this._blitIntoArraySlice(enc, staging0.createView(), next, 2, this._clampSampler, 0, true);
       this._encodeSliceMips(enc, next, 2, this._clampSampler);
       if (staging1 !== undefined) {
@@ -689,12 +710,21 @@ export class UnifiedCloudRenderer {
       1 / (lonSpanDeg * degToRad),
       1 / (latSpanDeg * degToRad),
     ];
+    const wasMounted = this._globalRegionMeta[0] > 0.5;
     this._globalRegionMeta = [
       1,
       hasRegionL1 ? 1 : 0,
       Math.min(0.49, featherDeg / lonSpanDeg),
       Math.min(0.49, featherDeg / latSpanDeg),
     ];
+    this._regionMaxAltMetres =
+      region.maxAltitudeMetres !== undefined && region.maxAltitudeMetres > 0
+        ? region.maxAltitudeMetres
+        : 2_800_000;
+    // Start smoothly from 0 on fresh mount unless preserving fade across a same-region timestep hot-switch.
+    if (!region.preserveFade || !wasMounted) {
+      this._regionFadeProgress = 0;
+    }
     this._globalCloudTex = next;
     this._globalCloudView = next.createView({
       dimension: '2d-array',
@@ -703,21 +733,27 @@ export class UnifiedCloudRenderer {
     });
     this._clearMaterialPairGroups();
     this._releaseTexture(prev);
-    this._histValid = false;
+    // Only invalidate temporal history when directly replacing an already-visible region;
+    // fresh mounts fade continuously from visibility 0 -> 1 without a 1-frame flash.
+    if (wasMounted && region.preserveFade) {
+      this._histValid = false;
+    }
   }
 
   /** Upload or hot-swap a 2:1 equirectangular non-premultiplied RGBA8 global weather state pair (Layer 0 + optional Layer 1). */
-  registerGlobalCloudMap(bitmap: ImageBitmap, layer1Bitmap?: ImageBitmap): void {
-    if (this._destroyed || bitmap.width <= 1 || bitmap.height <= 1) {
+  registerGlobalCloudMap(layer0: UnifiedCloudWeatherSource, layer1?: UnifiedCloudWeatherSource): void {
+    if (this._destroyed || layer0.width <= 1 || layer0.height <= 1) {
       return;
     }
-    const { tex, hasLayer1 } = this._uploadGlobalCloudArray(bitmap, layer1Bitmap, 'ucGlobalCloud');
+    const { tex, hasLayer1 } = this._uploadGlobalCloudArray(layer0, layer1, 'ucGlobalCloud');
     this._generateMipmaps([tex], this._equirectSampler, hasLayer1 ? 2 : 1);
     const prev = this._globalCloudTex;
     this._globalCloudTex = tex;
     this._globalCloudView = tex.createView({ dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: 2 });
     this._hasGlobalCloudMap = true;
     this._hasGlobalWeatherLayer1 = hasLayer1;
+    this._globalBaseWidth = tex.width;
+    this._globalBaseHeight = tex.height;
     this._globalRegionMeta[0] = 0;
     this._globalRegionMeta[1] = 0;
     this._clearMaterialPairGroups();
@@ -1418,10 +1454,14 @@ export class UnifiedCloudRenderer {
         this._globalCloudTex = uploaded.tex;
         this._hasGlobalCloudMap = true;
         this._hasGlobalWeatherLayer1 = uploaded.hasLayer1;
+        this._globalBaseWidth = uploaded.tex.width;
+        this._globalBaseHeight = uploaded.tex.height;
       } else {
         this._globalCloudTex = this._uploadGlobalCloudFallback('ucGlobalCloudFallback');
         this._hasGlobalCloudMap = false;
         this._hasGlobalWeatherLayer1 = false;
+        this._globalBaseWidth = 1;
+        this._globalBaseHeight = 1;
       }
 
       this._generateMipmaps(mipTargets);
@@ -2328,31 +2368,71 @@ export class UnifiedCloudRenderer {
     }
   }
 
-  private _uploadStagingBitmap2D(bitmap: ImageBitmap, label: string): GPUTexture {
+  private _transferGlobalSlices(
+    enc: GPUCommandEncoder,
+    src: GPUTexture,
+    dst: GPUTexture,
+    layerCount: number
+  ): void {
+    if (src.width === dst.width && src.height === dst.height && src.mipLevelCount === dst.mipLevelCount) {
+      this._copyArrayMips(enc, src, dst, layerCount);
+      return;
+    }
+    for (let layer = 0; layer < layerCount; layer++) {
+      const srcView = src.createView({
+        dimension: '2d',
+        baseArrayLayer: layer,
+        arrayLayerCount: 1,
+        baseMipLevel: 0,
+        mipLevelCount: 1,
+      });
+      this._blitIntoArraySlice(enc, srcView, dst, layer, this._equirectSampler, 0, true);
+      this._encodeSliceMips(enc, dst, layer, this._equirectSampler);
+    }
+  }
+
+  private _writeWeatherSourceToTexture(
+    src: UnifiedCloudWeatherSource,
+    dst: GPUTexture,
+    originZ: number
+  ): void {
+    if ('data' in src) {
+      this.device.queue.writeTexture(
+        { texture: dst, origin: { x: 0, y: 0, z: originZ } },
+        src.data,
+        { bytesPerRow: src.width * 4, rowsPerImage: src.height },
+        [src.width, src.height, 1]
+      );
+      return;
+    }
+    this.device.queue.copyExternalImageToTexture(
+      { source: src },
+      { texture: dst, origin: { x: 0, y: 0, z: originZ }, premultipliedAlpha: false },
+      [src.width, src.height]
+    );
+  }
+
+  private _uploadStagingWeather2D(src: UnifiedCloudWeatherSource, label: string): GPUTexture {
     const tex = this.device.createTexture({
       label,
-      size: [bitmap.width, bitmap.height],
+      size: [src.width, src.height],
       format: 'rgba8unorm',
       mipLevelCount: 1,
       usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
     });
-    this.device.queue.copyExternalImageToTexture(
-      { source: bitmap },
-      { texture: tex, premultipliedAlpha: false },
-      [bitmap.width, bitmap.height]
-    );
+    this._writeWeatherSourceToTexture(src, tex, 0);
     return tex;
   }
 
   private _uploadGlobalCloudArray(
-    layer0: ImageBitmap,
-    layer1: ImageBitmap | undefined,
+    layer0: UnifiedCloudWeatherSource,
+    layer1: UnifiedCloudWeatherSource | undefined,
     label: string
   ): { readonly tex: GPUTexture; readonly hasLayer1: boolean } {
     const w = layer0.width;
     const h = layer0.height;
     if (w !== h * 2) {
-      throw new RangeError('Unified cloud global map must be a 2:1 equirectangular bitmap.');
+      throw new RangeError('Unified cloud global map must be a 2:1 equirectangular weather grid.');
     }
     const hasLayer1 = layer1 !== undefined && layer1.width > 1 && layer1.height > 1;
     if (hasLayer1 && (layer1.width !== w || layer1.height !== h)) {
@@ -2372,17 +2452,9 @@ export class UnifiedCloudRenderer {
         GPUTextureUsage.TEXTURE_BINDING |
         GPUTextureUsage.RENDER_ATTACHMENT,
     });
-    this.device.queue.copyExternalImageToTexture(
-      { source: layer0 },
-      { texture: tex, origin: { x: 0, y: 0, z: 0 }, premultipliedAlpha: false },
-      [w, h]
-    );
+    this._writeWeatherSourceToTexture(layer0, tex, 0);
     if (hasLayer1) {
-      this.device.queue.copyExternalImageToTexture(
-        { source: layer1 },
-        { texture: tex, origin: { x: 0, y: 0, z: 1 }, premultipliedAlpha: false },
-        [w, h]
-      );
+      this._writeWeatherSourceToTexture(layer1, tex, 1);
     }
     return { tex, hasLayer1 };
   }
@@ -3671,6 +3743,7 @@ export class UnifiedCloudRenderer {
     p.prevSoftParamKey = this._prevSoftParamKey;
     p.prevTeacherKey = this._prevTeacherKey;
     p.prevLightSig = this._prevLightSig;
+    p.prevRegionFadeProgress = this._regionFadeProgress;
 
     const spec = unifiedCloudQualitySpecs[settings.quality];
     const targets = this._ensureTargets(width, height, settings.quality);
@@ -4029,9 +4102,10 @@ export class UnifiedCloudRenderer {
     );
     d.set([camera.mapScale[0], camera.mapScale[1], camera.mapScale[2], camera.radiansPerPixel], 76);
     const paramMorph = this._paramMorphHold > 0;
-    const dynamicMotion = cameraMoved || windMoved || paramMorph || this._motionHoldFrames > 0;
+    const cameraOrParamMotion = cameraMoved || paramMorph || this._motionHoldFrames > 0;
+    const dynamicMotionLevel = cameraOrParamMotion ? 2 : windMoved ? 1 : 0;
     d.set([dxH, dyH, dzH, paramMorph ? 1 : 0], 80);
-    d.set([dxL, dyL, dzL, dynamicMotion ? 1 : 0], 84);
+    d.set([dxL, dyL, dzL, dynamicMotionLevel], 84);
     d.set(
       [
         light.sunDirectionMapped[0],
@@ -4184,10 +4258,10 @@ export class UnifiedCloudRenderer {
           : lowRegimeId === 2
             ? 1.08
             : lowRegimeId === 3
-              ? 1.48
+              ? 1.14
               : lowRegimeId === 4
-                ? 1.32
-                : 1.68;
+                ? 1.24
+                : 1.62;
     const lowMacroPeriodM =
       lowRegimeId === 3
         ? wp * 1.08
@@ -4470,10 +4544,30 @@ export class UnifiedCloudRenderer {
       248
     );
     const globalReady = settings.globalCloudEnabled && this._hasGlobalCloudMap;
+    let regionVisibility = 0.0;
+    if (globalReady && this._globalRegionMeta[0] > 0.5) {
+      // Advance ready-fade smoothly per committed frame (~0.32 s) while altitude factor blends across [0.68..1.0]*maxAlt
+      // (2,800 km -> 1,900 km) so descending dives NEVER pop a full-opacity regional nest onto the globe in 1 frame.
+      const fadeDt =
+        this._lastTimestampMs !== undefined
+          ? Math.max(0.016, Math.min(0.1, (timestampMs - this._lastTimestampMs) * 0.001))
+          : 0.033;
+      this._regionFadeProgress = Math.min(1.0, this._regionFadeProgress + fadeDt / 0.32);
+      const rf = this._regionFadeProgress;
+      const readySmooth = rf * rf * (3.0 - 2.0 * rf);
+      const maxAlt = this._regionMaxAltMetres;
+      const altLo = maxAlt * 0.68;
+      const altT = Math.max(
+        0.0,
+        Math.min(1.0, (camera.heightMetres - altLo) / Math.max(1.0, maxAlt - altLo))
+      );
+      const altSmooth = 1.0 - altT * altT * (3.0 - 2.0 * altT);
+      regionVisibility = readySmooth * altSmooth;
+    }
     d.set(
       [
         settings.moonCoronaIntensity,
-        0.0,
+        regionVisibility,
         settings.moonTintWarmth,
         globalReady && this._hasGlobalWeatherLayer1 ? 1.0 : 0.0,
       ],
@@ -4880,6 +4974,7 @@ export class UnifiedCloudRenderer {
     this._prevSoftParamKey = p.prevSoftParamKey;
     this._prevTeacherKey = p.prevTeacherKey;
     this._prevLightSig = p.prevLightSig;
+    this._regionFadeProgress = p.prevRegionFadeProgress;
   }
 
   destroy(): void {

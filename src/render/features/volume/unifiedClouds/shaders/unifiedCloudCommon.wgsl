@@ -94,7 +94,8 @@ struct UnifiedCloudUniforms {
   // mapScale: ellipsoid->sphere mapping scale (xyz), footprintPerMetre (w)
   mapScale: vec4f,
   // cameraDeltaHigh/Low: (currPos - prevPos + windDelta) split high/low in mapped metres;
-  //   high.w = paramMorphActive (1 when sliders/light morph continuously), low.w = dynamicMotionActive.
+  //   high.w = paramMorphActive (1 when sliders/light morph continuously),
+  //   low.w = motionLevel (0=still, 1=wind-drift only, 2=camera/param active motion).
   cameraDeltaHigh: vec4f,
   cameraDeltaLow: vec4f,
   // sunDirLux: mapped unit direction toward sun (xyz), lux (w)
@@ -172,7 +173,7 @@ struct UnifiedCloudUniforms {
   sunOpticsB: vec4f,
   // Lunar optics & style controls:
   //   moonOpticsA = (angularScale, phaseDeg (<0 auto), detailContrast, coronaScale)
-  //   moonOpticsB = (coronaIntensity, reserved, tintWarmth, hasGlobalWeatherLayer1)
+  //   moonOpticsB = (coronaIntensity, regionVisibility [0..1], tintWarmth, hasGlobalWeatherLayer1)
   moonOpticsA: vec4f,
   moonOpticsB: vec4f,
   // Phase-B global cloud map controls: (readyAndEnabled, globalBlend, climateDrive, lonOffsetRad).

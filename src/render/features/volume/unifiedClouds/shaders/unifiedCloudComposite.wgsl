@@ -555,13 +555,14 @@ fn ucGlobalMesoDetail(up: vec3f, foot: f32, viewMu: f32, constTileM: f32) -> f32
 // When Layer 1 global wind (windU, windV) is present, aligns the perturbation along the local synoptic flow vector.
 fn ucGlobalWarpUnitUp(up: vec3f, foot: f32, viewMu: f32, ampM: f32) -> vec4f {
   let hasHydro = ucHasGlobalHydro();
-  let inHighResRegion = ucGlobalRegionUvWeight(up).z > 0.35;
-  let inRegF = select(0.0, 1.0, inHighResRegion);
-  let coarseNwp = hasHydro && !inHighResRegion && f32(textureDimensions(ucGlobalCloudTex, 0).x) <= 2048.0;
-  let footMax = select(22000.0, 56000.0, coarseNwp);
+  // Continuous regional weight [0..1] eliminates discrete pop-in boundaries when mounting/fading regional HRRR nests.
+  let regW = clamp(ucGlobalRegionUvWeight(up).z, 0.0, 1.0);
+  let coarseGlobalNwp = hasHydro && f32(textureDimensions(ucGlobalCloudTex, 0).x) <= 2048.0;
+  let coarseW = select(0.0, 1.0 - regW, coarseGlobalNwp);
+  let footMax = mix(22000.0, 56000.0, coarseW);
   let gate = (1.0 - smoothstep(1600.0, footMax, foot)) * smoothstep(0.10, 0.34, viewMu);
   if (gate <= 0.01) {
-    return vec4f(up, inRegF);
+    return vec4f(up, regW);
   }
   let rotCos = cos(uc.globalCloud.w);
   let rotSin = sin(uc.globalCloud.w);
@@ -586,7 +587,7 @@ fn ucGlobalWarpUnitUp(up: vec3f, foot: f32, viewMu: f32, ampM: f32) -> vec4f {
   let t2 = cross(up, t1);
   var offset = t1 * wRg.x + t2 * wRg.y;
   let handoffAlign = smoothstep(32000.0, 125000.0, max(0.0, uc.cameraUp.w));
-  var effAmp = select(ampM, ampM * mix(0.65, 2.1, handoffAlign), coarseNwp);
+  var effAmp = ampM * mix(1.0, mix(0.65, 2.1, handoffAlign), coarseW);
   if (hasHydro && abs(up.z) < 0.96) {
     let hydro = ucSampleGlobalHydro(up, 1.0);
     let east = normalize(vec3f(-up.y, up.x, 0.0));
@@ -603,7 +604,7 @@ fn ucGlobalWarpUnitUp(up: vec3f, foot: f32, viewMu: f32, ampM: f32) -> vec4f {
     }
   }
   let ang = (effAmp * gate) / uc.planet.x;
-  return vec4f(normalize(up + offset * (ang * 2.0)), inRegF);
+  return vec4f(normalize(up + offset * (ang * 2.0)), regW);
 }
 
 // Altitude-aware orbital shell lighting shared by the 2.0 km liquid deck and 8.6 km mid/high ice deck so terminator
@@ -749,13 +750,14 @@ fn ucEvalGlobalPlanetCloud(
         let convL = stL.a;
         var clRaw = stL.r;
         const MESO_TILE_L: f32 = 148000.0;
-        let inRegL = warpL.w > 0.5;
-        let detFootMaxL = select(38000.0, 72000.0, hasHydroL && !inRegL);
+        let regWL = clamp(warpL.w, 0.0, 1.0);
+        let coarseHydroL = select(0.0, 1.0 - regWL, hasHydroL);
+        let detFootMaxL = mix(38000.0, 72000.0, coarseHydroL);
         let detGateL = (1.0 - smoothstep(2200.0, detFootMaxL, footL)) * smoothstep(0.12, 0.40, viewMuL);
-        let nearOrbNwp = select(0.0, 1.0 - smoothstep(90000.0, 320000.0, camH), hasHydroL && !inRegL);
+        let nearOrbNwp = coarseHydroL * (1.0 - smoothstep(90000.0, 320000.0, camH));
         let brokenLowMask = 1.0 - smoothstep(0.66, 0.90, clRaw);
         let thinHandoffScale = mix(1.0, mix(0.60, 1.0, smoothstep(0.12, 0.34, hydroL.g)), nearOrbNwp * brokenLowMask);
-        let detWL = detGateL * mix(0.32, 0.44, convL) * select(1.0, mix(1.28, 1.56, nearOrbNwp), hasHydroL && !inRegL);
+        let detWL = detGateL * mix(0.32, 0.44, convL) * mix(1.0, mix(1.28, 1.56, nearOrbNwp), coarseHydroL);
         var detCellL = 0.5;
         var detLC = 0.5;
         if (detWL > 0.005 && clRaw > 0.015) {
@@ -795,16 +797,17 @@ fn ucEvalGlobalPlanetCloud(
               if (pairShL.hydroWeight > 0.001) {
                 stSh = mix(pairShL.state, ucApplyGlobalHydroArea(pairShL.state, pairShL.hydro), pairShL.hydroWeight);
               }
-              let hCur = stBaseL.r * mix(mix(0.75, 1.25, stBaseL.a), mix(0.22, 1.42, pairBaseL.hydro.g + pairBaseL.hydro.r * 0.45), pairBaseL.hydroWeight);
-              let hNbr = stSh.r * mix(mix(0.75, 1.25, stSh.a), mix(0.22, 1.42, pairShL.hydro.g + pairShL.hydro.r * 0.45), pairShL.hydroWeight);
-              let rGain = mix(2.1, 0.62, smoothstep(0.05, 0.55, max(0.0, muSL)));
-              reliefL = clamp(1.0 - max(0.0, hNbr - hCur) * rGain, 0.44, 1.0);
+              let hCur = stBaseL.r * mix(mix(0.75, 1.25, stBaseL.a), mix(0.22, 1.48, pairBaseL.hydro.g + pairBaseL.hydro.r * 0.45), pairBaseL.hydroWeight) + stBaseL.a * 0.18;
+              let hNbr = stSh.r * mix(mix(0.75, 1.25, stSh.a), mix(0.22, 1.48, pairShL.hydro.g + pairShL.hydro.r * 0.45), pairShL.hydroWeight) + stSh.a * 0.18;
+              let rGain = mix(2.35, 0.92, smoothstep(0.05, 0.58, max(0.0, muSL)));
+              let slopeH = hNbr - hCur;
+              reliefL = clamp(1.0 - max(0.0, slopeH) * rGain + max(0.0, -slopeH) * (rGain * 0.28), 0.42, 1.12);
               if (!isLowOrb && detWL > 0.02) {
                 let mesoStepAng = clamp(max(footL * 3.2, 8500.0), 4200.0, 16000.0) / uc.planet.x;
                 let detLSun = ucGlobalMesoDetail(normalize(upL + sunHoriz * mesoStepAng), footL, viewMuL, MESO_TILE_L);
-                let slopeL = (detLSun - detCellL) * 1.15;
-                let topReliefGain = mix(0.95, 0.38, smoothstep(0.05, 0.60, max(0.0, muSL)));
-                reliefL *= clamp(1.0 - slopeL * detWL * topReliefGain, 0.84, 1.10);
+                let slopeL = (detLSun - detCellL) * 1.25;
+                let topReliefGain = mix(1.05, 0.48, smoothstep(0.05, 0.60, max(0.0, muSL)));
+                reliefL *= clamp(1.0 - slopeL * detWL * topReliefGain, 0.80, 1.14);
               }
               if (upperCovUser > 0.005 && muSL > -0.015) {
                 let dCast = min((hHighM - hLowM) / max(0.085, muSL), 96000.0);
@@ -870,10 +873,11 @@ fn ucEvalGlobalPlanetCloud(
           var cmMod = cmIn;
           var chMod = chIn;
           const MESO_TILE_H: f32 = 196000.0;
-          let inRegH = warpH.w > 0.5;
-          let detFootMaxH = select(40000.0, 76000.0, hasHydroH && !inRegH);
+          let regWH = clamp(warpH.w, 0.0, 1.0);
+          let coarseHydroH = select(0.0, 1.0 - regWH, hasHydroH);
+          let detFootMaxH = mix(40000.0, 76000.0, coarseHydroH);
           let detGateH = (1.0 - smoothstep(2200.0, detFootMaxH, footH)) * smoothstep(0.12, 0.40, viewMuH);
-          let detWH = detGateH * select(0.34, 0.44, hasHydroH && !inRegH);
+          let detWH = detGateH * mix(0.34, 0.44, coarseHydroH);
           var detFineH = 0.5;
           var detHC = 0.5;
           if (detWH > 0.005) {
@@ -887,8 +891,8 @@ fn ucEvalGlobalPlanetCloud(
           let chCov = ucGlobalMapLayerCov(chMod, highCovUser);
           let denH = clamp(shellDen, 0.30, 1.8);
           let airH = min(1.0 / sqrt(viewMuH * viewMuH + 0.08), 2.80);
-          let nearOrbH = select(0.0, 1.0 - smoothstep(90000.0, 320000.0, camH), hasHydroH && !inRegH);
-          let upperTexMod = mix(1.0, mix(0.68, 1.24, detHC), detGateH * mix(0.35, 0.90, nearOrbH) * select(0.0, 1.0, hasHydroH && !inRegH));
+          let nearOrbH = coarseHydroH * (1.0 - smoothstep(90000.0, 320000.0, camH));
+          let upperTexMod = mix(1.0, mix(0.68, 1.24, detHC), detGateH * mix(0.35, 0.90, nearOrbH) * coarseHydroH);
           let upperThinBase = mix(0.68, 0.80, iceFrac);
           let upperThinScale = mix(1.0, mix(upperThinBase, 0.96, smoothstep(0.18, 0.58, pairH.hydro.g + pairH.hydro.r * 0.45)), nearOrbH);
           let tauM = pow(cmCov, 1.22) * smoothstep(0.025, 0.18, cmCov) * 2.20 * hydroOptH.y;

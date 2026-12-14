@@ -1,11 +1,17 @@
 import type { Cartesian3 } from '@cesium/core';
 import type { CloudConfiguration } from '../../../../shared/volume/Clouds.js';
 import {
+  DEFAULT_REGION_ENTER_ALTITUDE_METRES,
   parseGlobalWeatherStateManifest,
   selectActiveWeatherRegion,
   type GlobalWeatherFrameEntry,
   type GlobalWeatherRegionEntry,
+  type GlobalWeatherStateManifest,
 } from '../../../../shared/volume/GlobalWeatherStateManifest.js';
+import {
+  decodeWeatherExchangePackage,
+  type DecodedWeatherExchangePackage,
+} from '../../../../shared/volume/WeatherExchangeFormat.js';
 import {
   highCloudSpecies,
   midCloudSpecies,
@@ -23,6 +29,7 @@ import {
   type UnifiedCloudFrameCamera,
   type UnifiedCloudFrameLight,
   type UnifiedCloudHighPackAsset,
+  type UnifiedCloudWeatherSource,
 } from './UnifiedCloudRenderer.js';
 
 const SHAPE_BYTES = 128 * 128 * 128;
@@ -261,6 +268,8 @@ interface MutableLightWorkspace {
 export interface UnifiedCloudScenePass {
   setPreparedColorScale(multiplier: number): void;
   setSettings(settings: UnifiedCloudSettings, globalLongitudeOffsetDeg: number): void;
+  /** Hot-switch the active time step in a multi-frame weather manifest without rebuilding GPU pipelines. */
+  setWeatherFrame?(frameIndex: number): void;
   invalidateHistory(): void;
   beginFrame(
     view: FrameView,
@@ -326,59 +335,111 @@ function resolveEffectiveSettings(
   return Object.freeze({ ...settings, globalCloudLongitudeOffsetDeg: clamped });
 }
 
-class WeatherRegionResidencyController {
-  private _desiredRegionId: string | undefined;
-  private _mountedRegionId: string | undefined;
-  private _inFlightController: AbortController | undefined;
-  private _inFlightOps: ResourceOperation<unknown>[] = [];
-  private _disposed = false;
+function isMzwxUrl(url: string): boolean {
+  const pathPart = url.split(/[?#]/, 1)[0] ?? url;
+  return pathPart.toLowerCase().endsWith('.mzwx');
+}
 
-  constructor(
-    private readonly _resources: ResourceClient,
-    private readonly _renderer: UnifiedCloudRenderer,
-    private readonly _regions: readonly GlobalWeatherRegionEntry[]
-  ) {}
+interface LoadedWeatherSources {
+  readonly layer0: UnifiedCloudWeatherSource;
+  readonly layer1: UnifiedCloudWeatherSource | undefined;
+  readonly bitmaps: readonly ImageBitmap[];
+}
 
-  /** Reset mounted tracking after the backing global array texture is replaced (e.g. preview -> full promotion). */
-  invalidateMounted(): void {
-    this._mountedRegionId = undefined;
-    this._desiredRegionId = undefined;
-    this._cancelInFlight();
+/**
+ * Shared loader for `.mzwx` compact binary weather packages (with bounded keyframe cache for P-frame deltas)
+ * and standard lossless `.webp` / `.png` weather images via {@link ResourceClient}.
+ */
+class WeatherSourceLoader {
+  private readonly _keyframeCache = new Map<string, DecodedWeatherExchangePackage>();
+  private readonly _maxCachedKeyframes = 4;
+
+  constructor(private readonly _resources: ResourceClient) {}
+
+  clear(): void {
+    this._keyframeCache.clear();
   }
 
-  /** Pure arithmetic check invoked once per frame in Scene Worker `beginFrame`; zero allocation when steady. */
-  updateObserver(lonDeg: number, latDeg: number, heightMetres: number): void {
-    if (this._disposed || this._regions.length === 0) {
+  private _cacheKeyframe(url: string, decoded: DecodedWeatherExchangePackage): void {
+    if (decoded.header.isDelta) {
       return;
     }
-    const target = selectActiveWeatherRegion(
-      this._regions,
-      lonDeg,
-      latDeg,
-      heightMetres,
-      this._desiredRegionId ?? this._mountedRegionId
-    );
-    const nextId = target?.id;
-    if (nextId === this._desiredRegionId) {
-      return;
-    }
-    this._desiredRegionId = nextId;
-    this._cancelInFlight();
-    if (target === undefined) {
-      if (this._mountedRegionId !== undefined) {
-        this._mountedRegionId = undefined;
-        this._renderer.setGlobalWeatherRegion(undefined);
+    this._keyframeCache.delete(url);
+    this._keyframeCache.set(url, decoded);
+    while (this._keyframeCache.size > this._maxCachedKeyframes) {
+      const oldest = this._keyframeCache.keys().next().value;
+      if (oldest === undefined) {
+        break;
       }
-      return;
+      this._keyframeCache.delete(oldest);
     }
-    if (target.id === this._mountedRegionId) {
-      return;
+  }
+
+  async loadMzwx(
+    url: string,
+    deltaBaseUrl: string | undefined,
+    signal: AbortSignal,
+    ops: ResourceOperation<unknown>[]
+  ): Promise<DecodedWeatherExchangePackage> {
+    const fetchBuf = (targetUrl: string): Promise<ArrayBuffer> => {
+      const op = this._resources.fetch({ url: targetUrl, responseType: 'arraybuffer', signal });
+      ops.push(op);
+      return op.promise.then((buf) => {
+        if (!(buf instanceof ArrayBuffer)) {
+          throw new TypeError(`MZWX weather package "${targetUrl}" must resolve to an ArrayBuffer.`);
+        }
+        return buf;
+      });
+    };
+
+    if (deltaBaseUrl === undefined) {
+      const cached = this._keyframeCache.get(url);
+      if (cached !== undefined) {
+        return cached;
+      }
+      const buf = await fetchBuf(url);
+      const decoded = await decodeWeatherExchangePackage(buf);
+      this._cacheKeyframe(url, decoded);
+      return decoded;
     }
-    const controller = new AbortController();
-    const signal = controller.signal;
-    const ops: ResourceOperation<unknown>[] = [];
-    this._inFlightController = controller;
-    this._inFlightOps = ops;
+
+    const cachedBase = this._keyframeCache.get(deltaBaseUrl);
+    const [deltaBuf, basePkg] = await Promise.all([
+      fetchBuf(url),
+      cachedBase !== undefined
+        ? Promise.resolve(cachedBase)
+        : fetchBuf(deltaBaseUrl).then(async (baseBuf) => {
+            const decodedBase = await decodeWeatherExchangePackage(baseBuf);
+            this._cacheKeyframe(deltaBaseUrl, decodedBase);
+            return decodedBase;
+          }),
+    ]);
+    return decodeWeatherExchangePackage(deltaBuf, basePkg);
+  }
+
+  async loadPair(
+    spec: {
+      readonly packageUrl?: string | undefined;
+      readonly deltaBaseUrl?: string | undefined;
+      readonly layer0Url?: string | undefined;
+      readonly layer1Url?: string | undefined;
+    },
+    signal: AbortSignal,
+    ops: ResourceOperation<unknown>[]
+  ): Promise<LoadedWeatherSources> {
+    const mzwxUrl =
+      spec.packageUrl !== undefined
+        ? spec.packageUrl
+        : spec.layer0Url !== undefined && isMzwxUrl(spec.layer0Url)
+          ? spec.layer0Url
+          : undefined;
+    if (mzwxUrl !== undefined) {
+      const pkg = await this.loadMzwx(mzwxUrl, spec.deltaBaseUrl, signal, ops);
+      return { layer0: pkg.layer0, layer1: pkg.layer1, bitmaps: [] };
+    }
+    if (spec.layer0Url === undefined) {
+      throw new TypeError('Weather source requires either a .mzwx package URL or a layer0 image URL.');
+    }
     const bitmaps: ImageBitmap[] = [];
     const loadImg = (url: string): Promise<ImageBitmap> => {
       const op = this._resources.image({
@@ -394,28 +455,247 @@ class WeatherRegionResidencyController {
         return bmp;
       });
     };
-    void Promise.all([loadImg(target.layer0), target.layer1 ? loadImg(target.layer1) : Promise.resolve(undefined)])
-      .then(([layer0, layer1]) => {
-        if (this._disposed || signal.aborted || this._desiredRegionId !== target.id) {
-          return;
+    try {
+      const [layer0, layer1] = await Promise.all([
+        loadImg(spec.layer0Url),
+        spec.layer1Url !== undefined ? loadImg(spec.layer1Url) : Promise.resolve(undefined),
+      ]);
+      return { layer0, layer1, bitmaps };
+    } catch (error) {
+      for (const bmp of bitmaps) {
+        bmp.close();
+      }
+      throw error;
+    }
+  }
+}
+
+class WeatherRegionResidencyController {
+  private _frameIndex: number;
+  private _regions: readonly GlobalWeatherRegionEntry[];
+  private _desiredKey: string | undefined;
+  private _mountedKey: string | undefined;
+  private _activeRegionId: string | undefined;
+  private _hasObserver = false;
+  private _lastLonDeg = 0;
+  private _lastLatDeg = 0;
+  private _lastHeightMetres = 0;
+  private _inFlightController: AbortController | undefined;
+  private _inFlightOps: ResourceOperation<unknown>[] = [];
+  private _disposed = false;
+
+  constructor(
+    private readonly _loader: WeatherSourceLoader,
+    private readonly _renderer: UnifiedCloudRenderer,
+    private readonly _manifest: GlobalWeatherStateManifest,
+    initialFrameIndex: number,
+    initialRegions: readonly GlobalWeatherRegionEntry[]
+  ) {
+    this._frameIndex = initialFrameIndex;
+    this._regions = initialRegions;
+  }
+
+  /** Reset mounted tracking after the backing global array texture is replaced (e.g. preview -> full or frame switch). */
+  invalidateMounted(): void {
+    this._mountedKey = undefined;
+    this._desiredKey = undefined;
+    this._activeRegionId = undefined;
+    this._cancelInFlight();
+    if (this._hasObserver) {
+      this.updateObserver(this._lastLonDeg, this._lastLatDeg, this._lastHeightMetres);
+    }
+  }
+
+  /** Switch the candidate region list when the manifest hot-switches to another forecast time step. */
+  setFrameRegions(frameIndex: number, regions: readonly GlobalWeatherRegionEntry[]): void {
+    this._frameIndex = frameIndex;
+    this._regions = regions;
+    this.invalidateMounted();
+  }
+
+  /** Pure arithmetic check invoked once per frame in Scene Worker `beginFrame`; zero allocation when steady. */
+  updateObserver(lonDeg: number, latDeg: number, heightMetres: number): void {
+    this._hasObserver = true;
+    this._lastLonDeg = lonDeg;
+    this._lastLatDeg = latDeg;
+    this._lastHeightMetres = heightMetres;
+    if (this._disposed) {
+      return;
+    }
+    if (this._regions.length === 0) {
+      if (this._mountedKey !== undefined || this._desiredKey !== undefined) {
+        this._desiredKey = undefined;
+        this._mountedKey = undefined;
+        this._activeRegionId = undefined;
+        this._cancelInFlight();
+        this._renderer.setGlobalWeatherRegion(undefined);
+      }
+      return;
+    }
+    const target = selectActiveWeatherRegion(
+      this._regions,
+      lonDeg,
+      latDeg,
+      heightMetres,
+      this._activeRegionId
+    );
+    const nextKey = target !== undefined ? `${this._frameIndex}:${target.id}` : undefined;
+    if (nextKey === this._desiredKey) {
+      return;
+    }
+    this._desiredKey = nextKey;
+    this._activeRegionId = target?.id;
+    this._cancelInFlight();
+    if (target === undefined) {
+      if (this._mountedKey !== undefined) {
+        this._mountedKey = undefined;
+        this._renderer.setGlobalWeatherRegion(undefined);
+      }
+      return;
+    }
+    if (nextKey === this._mountedKey) {
+      return;
+    }
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const ops: ResourceOperation<unknown>[] = [];
+    this._inFlightController = controller;
+    this._inFlightOps = ops;
+    const deltaBaseUrl =
+      target.deltaBase !== undefined
+        ? this._manifest.frames[target.deltaBase]?.regions.find((r) => r.id === target.id)?.packageUrl
+        : undefined;
+    void this._loader
+      .loadPair(
+        {
+          packageUrl: target.packageUrl,
+          deltaBaseUrl,
+          layer0Url: target.layer0,
+          layer1Url: target.layer1,
+        },
+        signal,
+        ops
+      )
+      .then((loaded) => {
+        try {
+          if (this._disposed || signal.aborted || this._desiredKey !== nextKey) {
+            return;
+          }
+          this._renderer.setGlobalWeatherRegion({
+            boundsDeg: target.boundsDeg,
+            featherDeg: target.featherDeg,
+            layer0: loaded.layer0,
+            layer1: loaded.layer1,
+            maxAltitudeMetres: DEFAULT_REGION_ENTER_ALTITUDE_METRES,
+            preserveFade: this._mountedKey !== undefined && this._mountedKey.endsWith(`:${target.id}`),
+          });
+          this._mountedKey = nextKey;
+        } finally {
+          for (const bmp of loaded.bitmaps) {
+            bmp.close();
+          }
         }
-        this._renderer.setGlobalWeatherRegion({
-          boundsDeg: target.boundsDeg,
-          featherDeg: target.featherDeg,
-          layer0,
-          layer1,
-        });
-        this._mountedRegionId = target.id;
       })
       .catch(() => {
         if (this._inFlightController === controller) {
-          this._desiredRegionId = this._mountedRegionId;
+          this._desiredKey = this._mountedKey;
         }
       })
       .finally(() => {
-        for (const bmp of bitmaps) {
-          bmp.close();
+        if (this._inFlightController === controller) {
+          this._inFlightController = undefined;
+          this._inFlightOps = [];
         }
+      });
+  }
+
+  dispose(): void {
+    this._disposed = true;
+    this._cancelInFlight();
+  }
+
+  private _cancelInFlight(): void {
+    this._inFlightController?.abort();
+    this._inFlightController = undefined;
+    for (const op of this._inFlightOps) {
+      op.cancel();
+    }
+    this._inFlightOps = [];
+  }
+}
+
+/**
+ * Hot-switches global weather time steps (`frameIndex`) inside one {@link GlobalWeatherStateManifest}
+ * without rebuilding GPU pipelines or reloading 3D cloud noise volumes.
+ */
+class WeatherFrameController {
+  private _desiredFrameIndex: number;
+  private _inFlightController: AbortController | undefined;
+  private _inFlightOps: ResourceOperation<unknown>[] = [];
+  private _disposed = false;
+
+  constructor(
+    private readonly _manifest: GlobalWeatherStateManifest,
+    private readonly _loader: WeatherSourceLoader,
+    private readonly _renderer: UnifiedCloudRenderer,
+    private readonly _regionResidency: WeatherRegionResidencyController | undefined,
+    initialFrameIndex: number
+  ) {
+    this._desiredFrameIndex = initialFrameIndex;
+  }
+
+  get desiredFrameIndex(): number {
+    return this._desiredFrameIndex;
+  }
+
+  setFrameIndex(frameIndex: number): void {
+    if (this._disposed) {
+      return;
+    }
+    if (frameIndex < 0 || frameIndex >= this._manifest.frames.length) {
+      throw new RangeError(
+        `Cloud global map frameIndex ${frameIndex} out of range [0, ${this._manifest.frames.length - 1}].`
+      );
+    }
+    if (frameIndex === this._desiredFrameIndex) {
+      return;
+    }
+    this._desiredFrameIndex = frameIndex;
+    this._cancelInFlight();
+    const frame = this._manifest.frames[frameIndex]!;
+    const deltaBaseUrl =
+      frame.deltaBase !== undefined ? this._manifest.frames[frame.deltaBase]?.packageUrl : undefined;
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const ops: ResourceOperation<unknown>[] = [];
+    this._inFlightController = controller;
+    this._inFlightOps = ops;
+    void this._loader
+      .loadPair(
+        {
+          packageUrl: frame.packageUrl,
+          deltaBaseUrl,
+          layer0Url: frame.layer0,
+          layer1Url: frame.layer1,
+        },
+        signal,
+        ops
+      )
+      .then((loaded) => {
+        try {
+          if (this._disposed || signal.aborted || this._desiredFrameIndex !== frameIndex) {
+            return;
+          }
+          this._renderer.registerGlobalCloudMap(loaded.layer0, loaded.layer1);
+          this._regionResidency?.setFrameRegions(frameIndex, frame.regions);
+        } finally {
+          for (const bmp of loaded.bitmaps) {
+            bmp.close();
+          }
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
         if (this._inFlightController === controller) {
           this._inFlightController = undefined;
           this._inFlightOps = [];
@@ -466,7 +746,8 @@ class UnifiedCloudPassAdapter implements UnifiedCloudScenePass {
     initialSettings: UnifiedCloudSettings,
     globalLongitudeOffsetDeg: number,
     private readonly _regionResidency?: WeatherRegionResidencyController,
-    private readonly _highPackResidency?: HighCloudPackResidencyController
+    private readonly _highPackResidency?: HighCloudPackResidencyController,
+    private readonly _frameController?: WeatherFrameController
   ) {
     const bottom = _renderer.bottomRadiusMetres;
     this._camera = {
@@ -503,6 +784,10 @@ class UnifiedCloudPassAdapter implements UnifiedCloudScenePass {
     this._rawLongitudeOffsetDeg = globalLongitudeOffsetDeg;
     this._effectiveSettings = resolveEffectiveSettings(settings, globalLongitudeOffsetDeg);
     this._highPackResidency?.ensureForSettings(this._effectiveSettings);
+  }
+
+  setWeatherFrame(frameIndex: number): void {
+    this._frameController?.setFrameIndex(frameIndex);
   }
 
   invalidateHistory(): void {
@@ -584,14 +869,16 @@ class UnifiedCloudPassAdapter implements UnifiedCloudScenePass {
     cam.cameraCut = this._pendingCut;
 
     const dstLight = this._light;
-    const hasSun = light.illuminanceLux > 0 && mapUnitDirection(light.direction, scale, dstLight.sunDirectionMapped);
+    const hasSun =
+      light.illuminanceLux > 0 && mapUnitDirection(light.direction, scale, dstLight.sunDirectionMapped);
     dstLight.sunColor[0] = light.color[0] ?? 1;
     dstLight.sunColor[1] = light.color[1] ?? 1;
     dstLight.sunColor[2] = light.color[2] ?? 1;
     dstLight.sunLux = hasSun ? light.illuminanceLux : 0;
 
     const hasMoon =
-      light.moonIlluminanceLux > 0 && mapUnitDirection(light.moonDirection, scale, dstLight.moonDirectionMapped);
+      light.moonIlluminanceLux > 0 &&
+      mapUnitDirection(light.moonDirection, scale, dstLight.moonDirectionMapped);
     dstLight.moonColor[0] = light.moonColor[0] ?? 1;
     dstLight.moonColor[1] = light.moonColor[1] ?? 1;
     dstLight.moonColor[2] = light.moonColor[2] ?? 1;
@@ -606,7 +893,11 @@ class UnifiedCloudPassAdapter implements UnifiedCloudScenePass {
     if (this._regionResidency !== undefined && this._effectiveSettings.globalCloudEnabled) {
       const radToDeg = 180 / Math.PI;
       const lonDeg = Math.atan2(uy, ux) * radToDeg + this._effectiveSettings.globalCloudLongitudeOffsetDeg;
-      const latDeg = Math.asin(Math.max(-1, Math.min(1, uz))) * radToDeg;
+      // Recover geodetic latitude from mapped radial unit vector via zRatio = mapScale.z / mapScale.x = a / b.
+      const zRatio = scale[0] > 1e-6 ? scale[2] / scale[0] : 1;
+      const geoZ = uz * zRatio;
+      const geoLen = Math.hypot(ux, uy, geoZ);
+      const latDeg = Math.asin(Math.max(-1, Math.min(1, geoLen > 1e-6 ? geoZ / geoLen : uz))) * radToDeg;
       this._regionResidency.updateObserver(lonDeg, latDeg, cam.heightMetres);
     }
   }
@@ -675,7 +966,18 @@ export class UnifiedCloudSceneOwner {
   /** Compute the stable material/asset identity requiring a new renderer generation when changed. */
   materialKey(configuration: CloudConfiguration): string {
     const urls = this._resolveUrls(configuration);
-    return JSON.stringify(urls);
+    return JSON.stringify({
+      weather: urls.weather,
+      turbulence: urls.turbulence,
+      shape: urls.shape,
+      detail: urls.detail,
+      curl: urls.curl,
+      stbn: urls.stbn,
+      highCloudManifestUrl: urls.highCloudManifestUrl,
+      manifestUrl: urls.manifestUrl,
+      globalCloudMap: urls.globalCloudMap,
+      globalWeatherLayer1: urls.globalWeatherLayer1,
+    });
   }
 
   /** Whether an existing generation already serves the material URLs requested by `configuration`. */
@@ -700,9 +1002,10 @@ export class UnifiedCloudSceneOwner {
       throw new TypeError('Unified cloud preparation requires clouds.unified settings.');
     }
     const urls = this._resolveUrls(configuration);
-    const key = JSON.stringify(urls);
+    const key = this.materialKey(configuration);
     if (this._current !== undefined && this._current.materialKey === key) {
       this._current.pass.setSettings(unified, configuration.globalMap.longitudeOffsetDegrees);
+      this._current.pass.setWeatherFrame?.(configuration.globalMap.frameIndex);
       return this._current;
     }
     if (this._pending !== undefined && this._pending.materialKey !== key) {
@@ -750,6 +1053,7 @@ export class UnifiedCloudSceneOwner {
       throw createAbortError();
     }
     generation.pass.setSettings(unified, configuration.globalMap.longitudeOffsetDegrees);
+    generation.pass.setWeatherFrame?.(configuration.globalMap.frameIndex);
     return generation;
   }
 
@@ -820,7 +1124,8 @@ export class UnifiedCloudSceneOwner {
     const frameIndex = configuration.globalMap.frameIndex;
     const globalCloudMap =
       configuration.globalMap.enabled && manifestUrl === undefined
-        ? (configuration.globalMap.url ?? (base !== undefined ? new URL('global_clouds_4k.jpg', base).href : undefined))
+        ? (configuration.globalMap.url ??
+          (base !== undefined ? new URL('global_clouds_4k.jpg', base).href : undefined))
         : undefined;
     const globalWeatherLayer1 =
       configuration.globalMap.enabled && manifestUrl === undefined && globalCloudMap !== undefined
@@ -878,7 +1183,11 @@ export class UnifiedCloudSceneOwner {
       operations.push(op);
       return op.promise.then(trackBitmap);
     };
-    const fetchBytes = (url: string, expectedBytes: number, label: string): Promise<Uint8Array<ArrayBuffer>> => {
+    const fetchBytes = (
+      url: string,
+      expectedBytes: number,
+      label: string
+    ): Promise<Uint8Array<ArrayBuffer>> => {
       const op = this._resources.fetch({ url, responseType: 'arraybuffer', signal });
       operations.push(op);
       return op.promise.then((buffer) => {
@@ -901,37 +1210,73 @@ export class UnifiedCloudSceneOwner {
     };
 
     try {
+      const weatherLoader = new WeatherSourceLoader(this._resources);
+      let weatherManifest: GlobalWeatherStateManifest | undefined;
       let manifestFrame: GlobalWeatherFrameEntry | undefined;
-      let initialL0Url = urls.globalCloudMap;
-      let initialL1Url = urls.globalWeatherLayer1;
-      let deferredFullUrls: { readonly layer0: string; readonly layer1: string | undefined } | undefined;
+      let initialGlobalSpec:
+        | {
+            readonly packageUrl?: string | undefined;
+            readonly deltaBaseUrl?: string | undefined;
+            readonly layer0Url?: string | undefined;
+            readonly layer1Url?: string | undefined;
+          }
+        | undefined =
+        urls.globalCloudMap !== undefined
+          ? { layer0Url: urls.globalCloudMap, layer1Url: urls.globalWeatherLayer1 }
+          : undefined;
+      let deferredFullSpec:
+        | {
+            readonly packageUrl?: string | undefined;
+            readonly deltaBaseUrl?: string | undefined;
+            readonly layer0Url?: string | undefined;
+            readonly layer1Url?: string | undefined;
+          }
+        | undefined;
 
       let highPackEntries: Partial<Record<CloudShellAtlasId, ParsedHighPackEntry>> | undefined;
       const [rawWeatherManifest, rawHighManifest] = await Promise.all([
         urls.manifestUrl !== undefined ? fetchText(urls.manifestUrl) : Promise.resolve(undefined),
-        urls.highCloudManifestUrl !== undefined ? fetchText(urls.highCloudManifestUrl) : Promise.resolve(undefined),
+        urls.highCloudManifestUrl !== undefined
+          ? fetchText(urls.highCloudManifestUrl)
+          : Promise.resolve(undefined),
       ]);
       if (this._destroyed || signal.aborted) {
         throw createAbortError();
       }
       if (rawHighManifest !== undefined && urls.highCloudManifestUrl !== undefined) {
-        highPackEntries = parseHighCloudPackManifest(JSON.parse(rawHighManifest) as unknown, urls.highCloudManifestUrl);
+        highPackEntries = parseHighCloudPackManifest(
+          JSON.parse(rawHighManifest) as unknown,
+          urls.highCloudManifestUrl
+        );
       }
       if (rawWeatherManifest !== undefined && urls.manifestUrl !== undefined) {
-        const manifest = parseGlobalWeatherStateManifest(JSON.parse(rawWeatherManifest) as unknown, urls.manifestUrl);
-        if (urls.frameIndex < 0 || urls.frameIndex >= manifest.frames.length) {
+        weatherManifest = parseGlobalWeatherStateManifest(
+          JSON.parse(rawWeatherManifest) as unknown,
+          urls.manifestUrl
+        );
+        if (urls.frameIndex < 0 || urls.frameIndex >= weatherManifest.frames.length) {
           throw new RangeError(
-            `Cloud global map frameIndex ${urls.frameIndex} out of range [0, ${manifest.frames.length - 1}].`
+            `Cloud global map frameIndex ${urls.frameIndex} out of range [0, ${weatherManifest.frames.length - 1}].`
           );
         }
-        manifestFrame = manifest.frames[urls.frameIndex]!;
+        manifestFrame = weatherManifest.frames[urls.frameIndex]!;
+        const frameDeltaBaseUrl =
+          manifestFrame.deltaBase !== undefined
+            ? weatherManifest.frames[manifestFrame.deltaBase]?.packageUrl
+            : undefined;
+        const fullSpec = {
+          packageUrl: manifestFrame.packageUrl,
+          deltaBaseUrl: frameDeltaBaseUrl,
+          layer0Url: manifestFrame.layer0,
+          layer1Url: manifestFrame.layer1,
+        };
         if (manifestFrame.preview !== undefined) {
-          initialL0Url = manifestFrame.preview;
-          initialL1Url = undefined;
-          deferredFullUrls = { layer0: manifestFrame.layer0, layer1: manifestFrame.layer1 };
+          initialGlobalSpec = isMzwxUrl(manifestFrame.preview)
+            ? { packageUrl: manifestFrame.preview }
+            : { layer0Url: manifestFrame.preview };
+          deferredFullSpec = fullSpec;
         } else {
-          initialL0Url = manifestFrame.layer0;
-          initialL1Url = manifestFrame.layer1;
+          initialGlobalSpec = fullSpec;
         }
       }
 
@@ -939,7 +1284,7 @@ export class UnifiedCloudSceneOwner {
         highPackEntries !== undefined
           ? collectRequiredHighAtlasIds(initialSettings).filter((id) => highPackEntries![id] !== undefined)
           : [];
-      const [weather, turbulence, shape, detail, curl, stbn, globalCloudMap, globalWeatherLayer1, initialHighBitmaps] =
+      const [weather, turbulence, shape, detail, curl, stbn, initialWeather, initialHighBitmaps] =
         await Promise.all([
           fetchImage(urls.weather, true),
           fetchImage(urls.turbulence, true),
@@ -947,10 +1292,16 @@ export class UnifiedCloudSceneOwner {
           fetchBytes(urls.detail, DETAIL_BYTES, 'detail'),
           fetchBytes(urls.curl, CURL_BYTES, 'curl'),
           fetchBytes(urls.stbn, STBN_BYTES, 'stbn'),
-          initialL0Url !== undefined ? fetchImage(initialL0Url, false) : Promise.resolve(undefined),
-          initialL1Url !== undefined ? fetchImage(initialL1Url, false) : Promise.resolve(undefined),
+          initialGlobalSpec !== undefined
+            ? weatherLoader.loadPair(initialGlobalSpec, signal, operations)
+            : Promise.resolve(undefined),
           Promise.all(initialHighIds.map((id) => fetchImage(highPackEntries![id]!.url, false))),
         ]);
+      if (initialWeather !== undefined) {
+        for (const bmp of initialWeather.bitmaps) {
+          bitmaps.push(bmp);
+        }
+      }
       if (this._destroyed || signal.aborted) {
         throw createAbortError();
       }
@@ -967,8 +1318,8 @@ export class UnifiedCloudSceneOwner {
         curl,
         stbn,
         ...(initialHighIds.length > 0 ? { highCloudPacks } : {}),
-        ...(globalCloudMap !== undefined ? { globalCloudMap } : {}),
-        ...(globalWeatherLayer1 !== undefined ? { globalWeatherLayer1 } : {}),
+        ...(initialWeather !== undefined ? { globalCloudMap: initialWeather.layer0 } : {}),
+        ...(initialWeather?.layer1 !== undefined ? { globalWeatherLayer1: initialWeather.layer1 } : {}),
       };
       const effective = resolveEffectiveSettings(initialSettings, globalLongitudeOffsetDeg);
       const renderer = await UnifiedCloudRenderer.create(this._backend.device, this._backend.format, bundle, {
@@ -980,9 +1331,27 @@ export class UnifiedCloudSceneOwner {
         renderer.destroy();
         throw createAbortError();
       }
+      const hasAnyRegions =
+        weatherManifest !== undefined && weatherManifest.frames.some((frame) => frame.regions.length > 0);
       const regionResidency =
-        manifestFrame !== undefined && manifestFrame.regions.length > 0
-          ? new WeatherRegionResidencyController(this._resources, renderer, manifestFrame.regions)
+        weatherManifest !== undefined && manifestFrame !== undefined && hasAnyRegions
+          ? new WeatherRegionResidencyController(
+              weatherLoader,
+              renderer,
+              weatherManifest,
+              urls.frameIndex,
+              manifestFrame.regions
+            )
+          : undefined;
+      const frameController =
+        weatherManifest !== undefined && weatherManifest.frames.length > 1
+          ? new WeatherFrameController(
+              weatherManifest,
+              weatherLoader,
+              renderer,
+              regionResidency,
+              urls.frameIndex
+            )
           : undefined;
       const highPackResidency =
         highPackEntries !== undefined
@@ -991,40 +1360,29 @@ export class UnifiedCloudSceneOwner {
       const streamController = new AbortController();
       const streamOps: ResourceOperation<unknown>[] = [];
       let streamDisposed = false;
-      if (deferredFullUrls !== undefined) {
+      if (deferredFullSpec !== undefined) {
         const promoSignal = streamController.signal;
-        const promoBitmaps: ImageBitmap[] = [];
-        const loadPromo = (url: string): Promise<ImageBitmap> => {
-          const op = this._resources.image({
-            url,
-            flipY: false,
-            premultiplyAlpha: false,
-            skipColorSpaceConversion: true,
-            signal: promoSignal,
-          });
-          streamOps.push(op);
-          return op.promise.then((bmp) => {
-            promoBitmaps.push(bmp);
-            return bmp;
-          });
-        };
-        void Promise.all([
-          loadPromo(deferredFullUrls.layer0),
-          deferredFullUrls.layer1 !== undefined ? loadPromo(deferredFullUrls.layer1) : Promise.resolve(undefined),
-        ])
-          .then(([fullL0, fullL1]) => {
-            if (this._destroyed || streamDisposed || promoSignal.aborted) {
-              return;
+        void weatherLoader
+          .loadPair(deferredFullSpec, promoSignal, streamOps)
+          .then((loaded) => {
+            try {
+              if (
+                this._destroyed ||
+                streamDisposed ||
+                promoSignal.aborted ||
+                (frameController !== undefined && frameController.desiredFrameIndex !== urls.frameIndex)
+              ) {
+                return;
+              }
+              renderer.registerGlobalCloudMap(loaded.layer0, loaded.layer1);
+              regionResidency?.invalidateMounted();
+            } finally {
+              for (const bmp of loaded.bitmaps) {
+                bmp.close();
+              }
             }
-            renderer.registerGlobalCloudMap(fullL0, fullL1);
-            regionResidency?.invalidateMounted();
           })
-          .catch(() => undefined)
-          .finally(() => {
-            for (const bmp of promoBitmaps) {
-              bmp.close();
-            }
-          });
+          .catch(() => undefined);
       }
       const disposeStreams = (): void => {
         streamDisposed = true;
@@ -1033,8 +1391,10 @@ export class UnifiedCloudSceneOwner {
           op.cancel();
         }
         streamOps.length = 0;
+        frameController?.dispose();
         regionResidency?.dispose();
         highPackResidency?.dispose();
+        weatherLoader.clear();
       };
       return {
         materialKey,
@@ -1045,7 +1405,8 @@ export class UnifiedCloudSceneOwner {
           initialSettings,
           globalLongitudeOffsetDeg,
           regionResidency,
-          highPackResidency
+          highPackResidency,
+          frameController
         ),
         disposeStreams,
         references: 1,

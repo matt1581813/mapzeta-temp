@@ -219,7 +219,7 @@ fn ucAnalyticOneLight(
     let vdbTau = select(0.0, eval.vdbSunTau, UC_ENABLE_VDB && vdbLightMatch);
     let subCloudMaskD = 1.0 - smoothstep(uc.shell.x - 220.0, uc.shell.x - 105.0, hM);
     let macroThick = select(eval.baseRelief, clamp(nearWeather.coverage * 0.72 + eval.baseRelief * 0.28, 0.0, 1.0), hasNearWeather);
-    let colTau = mix(mix(10.0, 58.0, smoothstep(0.62, 0.96, macroThick)), 72.0, stormBase * subCloudMaskD);
+    let colTau = mix(mix(12.0, 56.0, smoothstep(0.38, 0.96, macroThick)), 68.0, stormBase * subCloudMaskD);
     let stormDepthFrac = pow(max(0.0, 1.0 - eval.heightFrac), 1.65);
     let stormOverTau = storm * stormDepthFrac * colTau / max(0.28, max(0.0, muLight));
 

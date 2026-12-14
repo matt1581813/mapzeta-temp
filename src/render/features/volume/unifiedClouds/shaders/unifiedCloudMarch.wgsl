@@ -19,21 +19,26 @@ struct UcMarchOut {
   }
 
   // Per-pixel STBN-seeded R1/R2 golden-ratio QMC sequence (uc.phase.w is the per-pixel Bayer sweep index).
-  // During motion on temporal tiers (stride > 1):
-  //   - skipJit is strictly deterministic (0.5) so binary empty-space probes NEVER randomly leap over
-  //     150-200 m cumulus turrets and explode them into blue/white salt-and-pepper shimmer.
-  //   - Primary ray jitter is distance-adaptive at cloud entry (0.24x on close overhead undersides < 1.6 km
-  //     to break wood-grain slicing, 0.05x on mid/far rims > 1.8 km to eliminate edge scintillation).
-  // Stationary frames keep full unbiased [0, 1) QMC convergence across all 64 Bayer sweeps.
+  //   - Stationary or wind-drift-only frames (cameraDeltaLow.w <= 1.5) keep full unbiased [0, 1) temporal R1-QMC
+  //     convergence across all 64 Bayer sweeps so distant cloud towers never lock onto discrete march slices.
+  //   - During active camera/parameter motion on temporal tiers (cameraDeltaLow.w > 1.5 && stride > 1):
+  //       * skipJit stays deterministic (0.5) so binary empty-space probes never leap randomly over cumulus turrets.
+  //       * Primary ray entry jitter smoothly transitions by entry distance:
+  //           - Near (< 2.2 km, fineStep ~34-60 m): temporally frozen 0.36x blue noise -> zero near-rim shimmer or stipple.
+  //           - Mid/far (2.2 -> 5.8 km+, fineStep ~110-344 m): continuous phase ramp to full 1.0x temporal R1-QMC
+  //             so large distant march steps NEVER form horizontal pancake slices AND converge silkily via reprojection.
   let sweepF = uc.phase.w;
-  let rawJitter = fract(ucStbn(vec2i(fullPixelInit), 0) + sweepF * 0.61803399);
-  let movingTemporal = uc.cameraDeltaLow.w > 0.5 && uc.phase.z > 1.5;
-  let initJitAmp = mix(0.24, 0.05, smoothstep(1100.0, 2200.0, interval.x));
-  let jitter = select(rawJitter, mix(0.5, rawJitter, initJitAmp), movingTemporal);
+  let stbn0 = ucStbn(vec2i(fullPixelInit), 0);
+  let rawJitter = fract(stbn0 + sweepF * 0.61803399);
+  let camMovingTemporal = uc.cameraDeltaLow.w > 1.5 && uc.phase.z > 1.5;
+  let initFarT = smoothstep(2200.0, 5800.0, interval.x);
+  let initMovPhase = fract(stbn0 + sweepF * 0.61803399 * initFarT);
+  let jitter = select(rawJitter, mix(0.5, initMovPhase, mix(0.36, 1.0, initFarT)), camMovingTemporal);
   let shadowSeed = fract(ucStbn(vec2i(fullPixelInit), 1) + sweepF * 0.32471796);
-  // Keep binary empty-space probes deterministic (0.5) on all temporal tiers (stride > 1) so pausing
-  // 1 frame between mouse drags never re-introduces binary skip-flicker on 150-200 m cumulus turrets.
-  let skipJit = select(fract(shadowSeed + 0.27182818), 0.5, uc.phase.z > 1.5);
+  // Keep near/mid binary empty-space probes (< 6.5 km, tight nearCoarseCap) deterministic (0.5) on temporal tiers
+  // so moving/pausing never introduces rim skip-flicker, while restoring full QMC skip jitter across 6.5-12 km
+  // so 400-1000 m far coarse jumps never slice deterministic horizontal notches/floating caps across distant towers.
+  let rawSkipJit = fract(shadowSeed + 0.27182818);
 
   // Tighter transmittance termination near solar/lunar disk so HDR disk never leaks through thick cloud.
   let sunAlign = select(-1.0, dot(rayDir, uc.sunDirLux.xyz), UC_ENABLE_SUN && uc.sunDirLux.w > 0.0);
@@ -124,12 +129,12 @@ struct UcMarchOut {
     let farFineBoost = mix(1.0, 1.75, smoothstep(92000.0, 170000.0, rayT));
     let localMaxFine = min(effMaxStep * farFineBoost, vertCap);
     let baseFine = (uc.marchA.y * nearScale + interval.x * 0.0020 + shellT * uc.marchA.w) * highAltStepBoost;
-    // Refine ONLY inside translucent outer cloud shells & floating thin wisps during camera/wind motion
-    // (0.42 < T < 0.995, rayT < 4.2 km); stationary frames converge unbiased via 64-sweep QMC at full stride.
+    // Refine ONLY inside translucent outer cloud shells & floating thin wisps during active camera motion
+    // (0.42 < T < 0.995, rayT < 4.2 km); stationary/wind-drift frames converge unbiased via 64-sweep QMC.
     let nearRimRefine = select(
       1.0,
       mix(0.68, 0.94, smoothstep(800.0, 4200.0, rayT)),
-      !UC_LOW_TIER && movingTemporal && inFine && !inFastSkip && T > 0.42 && T < 0.995 && rayT < 4200.0
+      !UC_LOW_TIER && camMovingTemporal && inFine && !inFastSkip && T > 0.42 && T < 0.995 && rayT < 4200.0
     );
     let deepStepScale = mix(1.0, 1.20, smoothstep(0.18, 0.02, T));
     let fineStep = clamp(
@@ -158,7 +163,7 @@ struct UcMarchOut {
       } else {
         let localMult = select(uc.marchB.x, mix(1.5, uc.marchB.x, smoothstep(120.0, 480.0, shellT)), atObserverInside);
         let tightLen = fineStep * localMult;
-        let geoLen = 160.0 + shellT * (0.060 * budgetScale) + interval.x * 0.0032;
+        let geoLen = 160.0 + shellT * (0.044 * budgetScale) + interval.x * 0.0028;
         let farBlend = smoothstep(1200.0, 9000.0, shellT);
         let localMu = rayMu0 + rayT * invR0;
         let vertCoarse = max(uc.marchA.y * 2.5, 280.0 / max(0.015, abs(localMu)));
@@ -218,7 +223,8 @@ struct UcMarchOut {
         continue;
       }
 
-      let probeT = min(stopLimit, rayT + coarseLen * skipJit);
+      let coarseSkipJit = select(rawSkipJit, mix(0.5, rawSkipJit, smoothstep(6500.0, 12000.0, rayT)), uc.phase.z > 1.5);
+      let probeT = min(stopLimit, rayT + coarseLen * coarseSkipJit);
       let probePos = rayDir * probeT;
       let dhP = ucHeightDelta(probePos);
       let hP = uc.cameraUp.w + dhP;
@@ -255,7 +261,9 @@ struct UcMarchOut {
         }
         resumeGuardT = hiT;
         let entryBaseT = max(interval.x, loT);
-        let entryJit = select(rawJitter, mix(0.5, rawJitter, mix(0.24, 0.05, smoothstep(1300.0, 2200.0, entryBaseT))), movingTemporal);
+        let entryFarT = smoothstep(2200.0, 5800.0, entryBaseT);
+        let entryMovJit = mix(0.5, fract(stbn0 + sweepF * 0.61803399 * entryFarT), mix(0.36, 1.0, entryFarT));
+        let entryJit = select(rawJitter, entryMovJit, camMovingTemporal);
         rayT = entryBaseT + max(1.0, fineStep * entryJit);
         if (UC_ENABLE_VDB) {
           heroFreeUntilT = -1.0;
@@ -287,9 +295,10 @@ struct UcMarchOut {
       inFastSkip
     );
     let hEst = uc.cameraUp.w + ucHeightDelta(rayDir * rayT);
-    let subPannusStepBoost = select(1.0, 1.45, UC_ENABLE_PANNUS && !inFastSkip && hEst < uc.shell.x - 100.0 && gCtx.fx.x > 0.15);
+    let subPannusStepBoost = select(1.0, 1.08, UC_ENABLE_PANNUS && !inFastSkip && hEst < uc.shell.x - 100.0 && gCtx.fx.x > 0.15);
     let stepLen = min(interval.y - rayT, activeStep * subPannusStepBoost);
-    let sampleT = select(rayT, min(interval.y, rayT + stepLen * skipJit), inFastSkip);
+    let fastSkipJit = select(rawSkipJit, mix(0.5, rawSkipJit, smoothstep(6500.0, 12000.0, rayT)), uc.phase.z > 1.5);
+    let sampleT = select(rayT, min(interval.y, rayT + stepLen * fastSkipJit), inFastSkip);
     let relPos = rayDir * sampleT;
     let dh = ucHeightDelta(relPos);
     let h = uc.cameraUp.w + dh;
@@ -303,7 +312,7 @@ struct UcMarchOut {
     let deepReuseT = select(0.36, 0.58, isLowTierMarch);
     let solidReuseT = select(0.14, 0.26, isLowTierMarch);
     let reuseDeepLit = contiguousTail && (T < solidReuseT || ((T < deepReuseT || inPannusBand) && !litSkipped));
-    let detMode = select(select(2u, 4u, (reuseDeepLit && T < 0.06) || (inPannusBand && T < 0.35)), 4u, inFastSkip);
+    let detMode = select(select(2u, 4u, reuseDeepLit && T < 0.06), 4u, inFastSkip);
 
     let checkVdb = UC_ENABLE_VDB && vdbActive && sampleT < 92000.0 && (h > uc.shell.y || prevInHero || sampleT >= heroFreeUntilT);
     let highSunT = unpack2x16float(lastLitP1).y;
@@ -318,7 +327,9 @@ struct UcMarchOut {
         stateBits = stateBits & 0x000000cdu;
         resumeGuardT = sampleT;
         let reBaseT = max(interval.x, prevEmptyT);
-        let reJit = select(rawJitter, mix(0.5, rawJitter, mix(0.24, 0.05, smoothstep(1300.0, 2200.0, reBaseT))), movingTemporal);
+        let reFarT = smoothstep(2200.0, 5800.0, reBaseT);
+        let reMovJit = mix(0.5, fract(stbn0 + sweepF * 0.61803399 * reFarT), mix(0.36, 1.0, reFarT));
+        let reJit = select(rawJitter, reMovJit, camMovingTemporal);
         rayT = reBaseT + max(1.0, fineStep * reJit);
         if (UC_ENABLE_VDB) {
           heroFreeUntilT = -1.0;

@@ -41,30 +41,64 @@
     3. **（仅极端扩展）**：若未来接入全球 `≥ 8K–16K` 实时静止卫星拼接流，再在同一 `manifest` 下扩展 `4–5` 级粗金字塔 `tiled` 模式。
   - **Binding 预算演进（暂不提前加空纹理或空占位）**：启用 `layer1` 时将 `@group(1) @binding(13)` 升级为 2-layer `texture_2d_array<f32>`；未来同步挂载局部 `region` 嵌套纹理时，通过合并静态采样器腾出槽位或放入独立 bind group，继续守住 WebGPU 默认绑定上限。
   - **`.nc` 转码归一化要点**：经度 `0°..360°` 滚动半宽对齐至 `[-180°, +180°)` 并规整偶尺寸 `2:1`（如 `721 → 720`）；`NaN` / `_FillValue` 必须在入图前清洗（禁止污染 GPU mipmap）；3D 气压层云场先按低/中/高气压段做最大-随机重叠合成至 2D-Array（仅局部台风/强风暴特写再考虑独立局地 3D 体栅格）。若后续需支持网页直拖本地单个 `.nc`，仅在 **Resource Worker** 挂薄解码适配器（NetCDF-3 轻解析 / NetCDF-4 懒加载 `h5wasm`）转出同一内存栅格缓冲。
-  - **最小 `manifest.json` 形态（未实现加载器，仅冻结目标契约）**：
+  - **网络传输二进制容器 `MZWX v1`（`.mzwx`，2026-12-14 正式冻结）**：
+    - 面向公网多时次与 1–3 km 高分辨区域嵌套传输，前端首选单文件紧凑二进制包 `.mzwx`（完全兼容既有无损 `.webp` / `.png`）：
+      1. **固定 40 字节 Little-Endian 头部**：魔数 `"MZWX"`、版本 `1`、`flags`（`bit0=HAS_LAYER1`, `bit1=IS_DELTA`, `bit2=PLANAR_PREDICTOR`, `bit3=DEFLATE_RAW`）、`predictor`（`0=None`, `1=Sub`, `2=Avg`, `3=Paeth`）、`channelCount`（`4 | 8`）、`width`、`height`、`quantBits[8]`（每通道 `0..8` bit，`0` 表示常量平面仅占头部 `constValues[c]` 零负载）、`constValues[8]`、`payloadBytes`、`reserved`。
+      2. **无串色通道分离压缩**：离线编码将 L0（`CL, CM, CH, conv`）与 L1（`precip, LWP, windU, windV`）按通道拆分为独立平面，分别做物理无感知位深量化（默认 `balanced`: L0 `6/6/6/5`、L1 `6/8/6/6`，其中 `LWP` 保持 8-bit 避免轨道薄云灰阶断层；可选 `lossless` 全 `8-bit`）+ 2D 空间预测（默认 `Avg`）+ `deflate-raw` 压缩。全零通道（如晴空/无雨平面）0 字节跳过。
+      3. **多时次 P-frame 增量**：同一 `manifest.json` 的多时次预报支持 GOP 关键帧 + P-frame（`IS_DELTA=1`，由 `deltaBase` 指向参考关键帧索引），直接在量化整数空间编码时间残差，零累积舍入误差。
+      4. **前端零依赖解码与零拷贝 GPU 上传**：通过 **Resource Worker** 拉取紧凑 `.mzwx` `ArrayBuffer`，采用浏览器原生 `DecompressionStream('deflate-raw')` 解压并查表还原为紧凑 `Uint8Array`（L0/L1），直接 `queue.writeTexture` 写入 `ucGlobalCloudTex`（避开 `ImageBitmap` / `premultiplyAlpha` 色彩空间陷阱），单帧一次 HTTP 请求拿齐 L0+L1。
+  - **统一 `manifest.json` 形态（`mapzeta.globalWeatherState.v1` / `v2` 兼容）**：
+    - `frame` 与 `region` 均支持优先使用单文件 `"package": "*.mzwx"`（并支持 `"deltaBase"` 关键帧索引与 `"resolutionKm"` 元数据），同时 100% 兼容原有的 `"layer0"` / `"layer1"`（`.webp` / `.png`）写法；`preview` 亦支持极轻 `.mzwx` 或 `.webp` / `.png` 秒开预览。
     ```json
     {
       "schema": "mapzeta.globalWeatherState.v1",
       "sourceKind": "real-nwp",
-      "sourceLabel": "ECMWF 0.1deg + Regional 1-3km",
+      "sourceLabel": "NOAA GFS 0.25deg + HRRR 2.5km CONUS",
       "seed": null,
-      "width": 3600,
-      "height": 1800,
-      "layer1Scale": null,
+      "width": 1440,
+      "height": 720,
+      "layer1Scale": {
+        "precipMaxMmHr": 64.0,
+        "precipEncoding": "log1p",
+        "lwpMaxKgM2": 2.5,
+        "lwpEncoding": "sqrt",
+        "windAbsMaxMps": 60.0,
+        "windEncoding": "linear"
+      },
       "frames": [
         {
-          "timeIso": "2026-06-21T12:00:00Z",
-          "preview": "20260621T1200Z_p.png",
-          "layer0": "20260621T1200Z_l0.png",
+          "timeIso": "2026-12-14T06:00:00Z",
+          "preview": "gfs_preview.mzwx",
+          "package": "gfs_t0000.mzwx",
+          "resolutionKm": 25,
           "regions": [
             {
-              "id": "east-asia-3km",
-              "boundsDeg": [72, 14, 138, 56],
+              "id": "hrrr-conus-2p5km",
+              "boundsDeg": [-121.0, 23.0, -71.0, 49.0],
               "featherDeg": 1.2,
               "priority": 10,
-              "width": 2200,
-              "height": 1400,
-              "layer0": "20260621T1200Z_ea3km_l0.png"
+              "resolutionKm": 2.5,
+              "width": 1600,
+              "height": 832,
+              "package": "hrrr_conus_t0000.mzwx"
+            }
+          ]
+        },
+        {
+          "timeIso": "2026-12-14T09:00:00Z",
+          "package": "gfs_t0001.mzwx",
+          "deltaBase": 0,
+          "regions": [
+            {
+              "id": "hrrr-conus-2p5km",
+              "boundsDeg": [-121.0, 23.0, -71.0, 49.0],
+              "featherDeg": 1.2,
+              "priority": 10,
+              "resolutionKm": 2.5,
+              "width": 1600,
+              "height": 832,
+              "package": "hrrr_conus_t0001.mzwx",
+              "deltaBase": 0
             }
           ]
         }
@@ -72,7 +106,7 @@
     }
     ```
   - **来源诚实标识**：`sourceKind`（`"real-nwp" | "satellite-derived" | "procedural"`）**不改变渲染分支**，仅用于 UI 与文档明确标注来源，缺乏真实气象水文数据时不得宣称为实时实况降水。
-  - **多时次演进**：预报/历史回放采用双缓冲整球（及激活 `region`）帧权值插值或沿 `windU/windV` 半拉格朗日平流过渡。
+  - **多时次热切换**：切换 `clouds.globalMap.frameIndex` 时不销毁或重建 `UnifiedCloudRenderer` 与 GPU 管线，仅异步拉取目标帧 `.mzwx` / 图片并热更新全球切片与区域驻留表。
 
 ## 3. 交互与覆写优先级（兼顾全球漫游与局地预设）
 

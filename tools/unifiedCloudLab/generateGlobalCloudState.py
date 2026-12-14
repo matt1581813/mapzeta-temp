@@ -22,12 +22,289 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
+import struct
 import time
 from typing import Any
+import zlib
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 SCHEMA_VERSION = 'mapzeta.globalWeatherState.v1'
+SCHEMA_VERSION_V2 = 'mapzeta.globalWeatherState.v2'
+
+MZWX_MAGIC = 0x58575A4D  # ASCII "MZWX" little-endian
+MZWX_VERSION = 1
+MZWX_HEADER_BYTES = 40
+MZWX_FLAG_HAS_LAYER1 = 1 << 0
+MZWX_FLAG_IS_DELTA = 1 << 1
+MZWX_FLAG_PLANAR_PREDICTOR = 1 << 2
+MZWX_FLAG_DEFLATE_RAW = 1 << 3
+
+MZWX_PREDICTOR_NONE = 0
+MZWX_PREDICTOR_SUB = 1
+MZWX_PREDICTOR_AVG = 2
+MZWX_PREDICTOR_PAETH = 3
+
+MZWX_QUANT_PRESETS: dict[str, tuple[int, ...]] = {
+    'lossless': (8, 8, 8, 8, 8, 8, 8, 8),
+    # Keep L1 G (sqrt-encoded LWP, index 5) at full 8-bit so thin-cloud ghostGate transitions stay contour-free.
+    'balanced': (6, 6, 6, 5, 6, 8, 6, 6),
+    'compact': (5, 5, 5, 5, 5, 5, 5, 5),
+}
+
+
+def _round_half_up_u8(val: np.ndarray) -> np.ndarray:
+    """Match JS Math.round(x) for non-negative values (half-up rather than IEEE round-to-even)."""
+    return np.floor(val + 0.5).astype(np.uint8)
+
+
+def _apply_planar_predictor(plane: np.ndarray, predictor: int) -> np.ndarray:
+    """Apply 2D spatial predictor matching src/shared/volume/WeatherExchangeFormat.ts byte-for-byte."""
+    if predictor == MZWX_PREDICTOR_NONE:
+        return np.ascontiguousarray(plane, dtype=np.uint8)
+    h, w = plane.shape
+    p16 = plane.astype(np.int16)
+    out = np.empty((h, w), dtype=np.uint8)
+    if predictor == MZWX_PREDICTOR_SUB:
+        out[:, 0] = plane[:, 0]
+        if w > 1:
+            out[:, 1:] = ((p16[:, 1:] - p16[:, :-1]) & 0xFF).astype(np.uint8)
+        return out
+    if predictor == MZWX_PREDICTOR_AVG:
+        out[0, 0] = plane[0, 0]
+        if w > 1:
+            out[0, 1:] = ((p16[0, 1:] - p16[0, :-1]) & 0xFF).astype(np.uint8)
+        if h > 1:
+            out[1:, 0] = ((p16[1:, 0] - p16[:-1, 0]) & 0xFF).astype(np.uint8)
+            if w > 1:
+                pred = (p16[1:, :-1] + p16[:-1, 1:]) >> 1
+                out[1:, 1:] = ((p16[1:, 1:] - pred) & 0xFF).astype(np.uint8)
+        return out
+    if predictor == MZWX_PREDICTOR_PAETH:
+        out[0, 0] = plane[0, 0]
+        if w > 1:
+            out[0, 1:] = ((p16[0, 1:] - p16[0, :-1]) & 0xFF).astype(np.uint8)
+        if h > 1:
+            out[1:, 0] = ((p16[1:, 0] - p16[:-1, 0]) & 0xFF).astype(np.uint8)
+            if w > 1:
+                a = p16[1:, :-1]
+                b = p16[:-1, 1:]
+                c = p16[:-1, :-1]
+                p = a + b - c
+                pa = np.abs(p - a)
+                pb = np.abs(p - b)
+                pc = np.abs(p - c)
+                pred = np.where((pa <= pb) & (pa <= pc), a, np.where(pb <= pc, b, c))
+                out[1:, 1:] = ((p16[1:, 1:] - pred) & 0xFF).astype(np.uint8)
+        return out
+    raise ValueError(f'Unsupported MZWX predictor {predictor}.')
+
+
+def _unfilter_planar_predictor(plane: np.ndarray, predictor: int) -> np.ndarray:
+    """Inverse 2D spatial predictor for reading back MZWX files (e.g. --global-fill)."""
+    h, w = plane.shape
+    out = plane.astype(np.int16, copy=True)
+    if predictor == MZWX_PREDICTOR_NONE:
+        return out.astype(np.uint8)
+    if predictor == MZWX_PREDICTOR_SUB:
+        for x in range(1, w):
+            out[:, x] = (out[:, x] + out[:, x - 1]) & 0xFF
+        return out.astype(np.uint8)
+    if predictor == MZWX_PREDICTOR_AVG:
+        for x in range(1, w):
+            out[0, x] = (out[0, x] + out[0, x - 1]) & 0xFF
+        for y in range(1, h):
+            out[y, 0] = (out[y, 0] + out[y - 1, 0]) & 0xFF
+            for x in range(1, w):
+                out[y, x] = (out[y, x] + ((out[y, x - 1] + out[y - 1, x]) >> 1)) & 0xFF
+        return out.astype(np.uint8)
+    if predictor == MZWX_PREDICTOR_PAETH:
+        for x in range(1, w):
+            out[0, x] = (out[0, x] + out[0, x - 1]) & 0xFF
+        for y in range(1, h):
+            out[y, 0] = (out[y, 0] + out[y - 1, 0]) & 0xFF
+            for x in range(1, w):
+                a = int(out[y, x - 1])
+                b = int(out[y - 1, x])
+                c = int(out[y - 1, x - 1])
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pred = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                out[y, x] = (int(out[y, x]) + pred) & 0xFF
+        return out.astype(np.uint8)
+    raise ValueError(f'Unsupported MZWX predictor {predictor}.')
+
+
+def _deflate_raw(raw_bytes: bytes, level: int = 9) -> bytes:
+    comp = zlib.compressobj(level, zlib.DEFLATED, -15)
+    return comp.compress(raw_bytes) + comp.flush()
+
+
+def encode_mzwx_v1(
+    l0_u8: np.ndarray,
+    l1_u8: np.ndarray | None = None,
+    quant_bits: tuple[int, ...] = MZWX_QUANT_PRESETS['balanced'],
+    predictor: str | int = 'auto',
+    deflate: bool = True,
+    delta_base: dict[str, Any] | None = None,
+    compress_level: int = 9,
+) -> tuple[bytes, dict[str, Any]]:
+    """Encode RGBA8 weather state (L0 + optional L1) into compact MZWX v1 binary container.
+
+    Returns (encoded_bytes, state_dict) where state_dict holds quantized planes for downstream P-frame deltas.
+    """
+    if l0_u8.ndim != 3 or l0_u8.shape[2] != 4 or l0_u8.dtype != np.uint8:
+        raise ValueError(f'l0_u8 must be HxWx4 uint8, got {l0_u8.shape} {l0_u8.dtype}')
+    h, w, _ = l0_u8.shape
+    has_l1 = l1_u8 is not None
+    if has_l1:
+        assert l1_u8 is not None
+        if l1_u8.shape != (h, w, 4) or l1_u8.dtype != np.uint8:
+            raise ValueError(f'l1_u8 must match l0_u8 shape {(h, w, 4)} uint8, got {l1_u8.shape} {l1_u8.dtype}')
+    channel_count = 8 if has_l1 else 4
+    is_delta = delta_base is not None
+
+    final_bits = [0] * 8
+    const_vals = [0] * 8
+    quantized_planes: list[np.ndarray | None] = []
+    pre_filter_planes: list[np.ndarray] = []
+
+    for c in range(channel_count):
+        src = l0_u8[..., c] if c < 4 else l1_u8[..., c - 4]  # type: ignore[index]
+        first = int(src.flat[0])
+        if bool(np.all(src == first)):
+            final_bits[c] = 0
+            const_vals[c] = first
+            quantized_planes.append(None)
+            continue
+        bits = int(quant_bits[c]) if c < len(quant_bits) else 8
+        if bits < 1 or bits > 8:
+            raise ValueError(f'Invalid quant_bits[{c}]={bits}')
+        final_bits[c] = bits
+        levels = (1 << bits) - 1
+        if bits == 8:
+            q_plane = np.ascontiguousarray(src, dtype=np.uint8)
+        else:
+            q_plane = _round_half_up_u8(src.astype(np.float64) * (levels / 255.0))
+        quantized_planes.append(q_plane)
+
+        if is_delta:
+            assert delta_base is not None
+            base_bits = int(delta_base['quant_bits'][c])
+            if base_bits == bits:
+                base_q = delta_base['quantized_planes'][c]
+                work_plane = ((q_plane.astype(np.int16) - base_q.astype(np.int16)) & 0xFF).astype(np.uint8)
+            elif base_bits == 0:
+                base_const = int(delta_base['const_vals'][c])
+                base_q_scalar = int(np.floor((base_const * levels) / 255.0 + 0.5))
+                work_plane = ((q_plane.astype(np.int16) - base_q_scalar) & 0xFF).astype(np.uint8)
+            else:
+                raise ValueError(f'MZWX delta channel {c} quantBits={bits} mismatches base quantBits={base_bits}.')
+        else:
+            work_plane = q_plane
+        pre_filter_planes.append(work_plane)
+
+    pred_name_map = {
+        'none': MZWX_PREDICTOR_NONE,
+        'sub': MZWX_PREDICTOR_SUB,
+        'avg': MZWX_PREDICTOR_AVG,
+        'paeth': MZWX_PREDICTOR_PAETH,
+    }
+    if isinstance(predictor, int):
+        cand_preds = [predictor]
+    elif predictor == 'auto':
+        # P-frame signed residuals wrap mod 256 (-1 -> 255), where Avg averages 255 & 0 into 127;
+        # testing None vs Sub on P-frames avoids wrap-midpoint noise while I-frames use fast Avg.
+        cand_preds = [MZWX_PREDICTOR_NONE, MZWX_PREDICTOR_SUB] if is_delta else [MZWX_PREDICTOR_AVG]
+    else:
+        cand_preds = [pred_name_map[predictor.lower()]]
+
+    best_pred = cand_preds[0]
+    best_payload: bytes | None = None
+    for cand in cand_preds:
+        if pre_filter_planes:
+            raw_concat = b''.join(_apply_planar_predictor(pl, cand).tobytes() for pl in pre_filter_planes)
+            cand_payload = _deflate_raw(raw_concat, compress_level) if deflate else raw_concat
+        else:
+            cand_payload = b''
+        if best_payload is None or len(cand_payload) < len(best_payload):
+            best_payload = cand_payload
+            best_pred = cand
+
+    assert best_payload is not None
+    flags = 0
+    if has_l1:
+        flags |= MZWX_FLAG_HAS_LAYER1
+    if is_delta:
+        flags |= MZWX_FLAG_IS_DELTA
+    if best_pred != MZWX_PREDICTOR_NONE:
+        flags |= MZWX_FLAG_PLANAR_PREDICTOR
+    if deflate and len(pre_filter_planes) > 0:
+        flags |= MZWX_FLAG_DEFLATE_RAW
+
+    header = struct.pack(
+        '<IBBBBII8B8BII',
+        MZWX_MAGIC,
+        MZWX_VERSION,
+        flags,
+        best_pred,
+        channel_count,
+        w,
+        h,
+        *final_bits,
+        *const_vals,
+        len(best_payload),
+        0,
+    )
+    assert len(header) == MZWX_HEADER_BYTES
+    state = {
+        'width': w,
+        'height': h,
+        'channel_count': channel_count,
+        'quant_bits': tuple(final_bits),
+        'const_vals': tuple(const_vals),
+        'quantized_planes': quantized_planes,
+    }
+    return header + best_payload, state
+
+
+def decode_mzwx_v1(raw: bytes) -> tuple[np.ndarray, np.ndarray | None]:
+    """Decode a keyframe MZWX v1 binary buffer into (l0_u8, l1_u8) for offline tooling (e.g. --global-fill)."""
+    if len(raw) < MZWX_HEADER_BYTES:
+        raise ValueError(f'MZWX buffer too small ({len(raw)} bytes).')
+    unpacked = struct.unpack('<IBBBBII8B8BII', raw[:MZWX_HEADER_BYTES])
+    magic, version, flags, predictor, ch_count, w, h = unpacked[:7]
+    quant_bits = unpacked[7:15]
+    const_vals = unpacked[15:23]
+    payload_bytes, reserved = unpacked[23], unpacked[24]
+    if magic != MZWX_MAGIC or version != MZWX_VERSION or reserved != 0:
+        raise ValueError('Invalid MZWX v1 header.')
+    if (flags & MZWX_FLAG_IS_DELTA) != 0:
+        raise ValueError('decode_mzwx_v1 helper only reads keyframe MZWX files.')
+    payload = raw[MZWX_HEADER_BYTES : MZWX_HEADER_BYTES + payload_bytes]
+    raw_planes = zlib.decompress(payload, -15) if (flags & MZWX_FLAG_DEFLATE_RAW) else payload
+    px = w * h
+    l0 = np.zeros((h, w, 4), dtype=np.uint8)
+    l1 = np.zeros((h, w, 4), dtype=np.uint8) if (flags & MZWX_FLAG_HAS_LAYER1) else None
+    offset = 0
+    for c in range(ch_count):
+        target = l0 if c < 4 else l1
+        assert target is not None
+        lane = c & 3
+        bits = quant_bits[c]
+        if bits == 0:
+            target[..., lane] = const_vals[c]
+            continue
+        pl = np.frombuffer(raw_planes, dtype=np.uint8, count=px, offset=offset).reshape((h, w))
+        offset += px
+        if (flags & MZWX_FLAG_PLANAR_PREDICTOR) and predictor != MZWX_PREDICTOR_NONE:
+            pl = _unfilter_planar_predictor(pl, predictor)
+        if bits == 8:
+            target[..., lane] = pl
+        else:
+            levels = (1 << bits) - 1
+            target[..., lane] = _round_half_up_u8(pl.astype(np.float64) * (255.0 / levels))
+    return l0, l1
 
 
 def smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
@@ -777,6 +1054,488 @@ def _resample_f32(arr: np.ndarray, out_w: int, out_h: int) -> np.ndarray:
     )
 
 
+def _sanitize_cf_attrs(attrs: dict[str, Any]) -> dict[str, Any]:
+    clean: dict[str, Any] = {}
+    for k, v in attrs.items():
+        if isinstance(v, bytes):
+            clean[k] = v.decode('utf-8', errors='replace').strip()
+        elif isinstance(v, np.ndarray):
+            if v.size == 1:
+                item = v.reshape(-1)[0]
+                clean[k] = item.item() if hasattr(item, 'item') else item
+            else:
+                clean[k] = [x.item() if hasattr(x, 'item') else x for x in v.reshape(-1)]
+        elif hasattr(v, 'item'):
+            clean[k] = v.item()
+        else:
+            clean[k] = v
+    return clean
+
+
+def _coord_scale_to_meters(attrs: dict[str, Any]) -> float:
+    units = _decode_attr_str(attrs.get('units', '')).lower().strip()
+    if units in ('km', 'kilometer', 'kilometers', 'kilometre', 'kilometres'):
+        return 1000.0
+    return 1.0
+
+
+def _fill_nan_nearest(arr: np.ndarray) -> tuple[np.ndarray, float]:
+    invalid = ~np.isfinite(arr)
+    if not np.any(invalid):
+        return arr.astype(np.float32, copy=False), 0.0
+    frac = float(np.mean(invalid))
+    if np.all(invalid):
+        return np.zeros_like(arr, dtype=np.float32), 1.0
+    from scipy.ndimage import distance_transform_edt  # type: ignore[import-untyped]
+
+    _, indices = distance_transform_edt(invalid, return_indices=True)
+    filled = arr[tuple(indices)].astype(np.float32, copy=False)
+    return filled, frac
+
+
+def _max_valid_inscribed_box(
+    valid_2d: np.ndarray, lons_1d: np.ndarray, lats_1d: np.ndarray
+) -> tuple[float, float, float, float]:
+    """Find largest-area 100%-valid axis-aligned lat/lon rectangle inside a projected grid mask."""
+    h, w = valid_2d.shape
+    heights = np.zeros(w, dtype=np.int32)
+    best_area = -1.0
+    best_rect = (0, 0, h - 1, w - 1)
+    for r in range(h):
+        row = valid_2d[r]
+        heights = np.where(row, heights + 1, 0)
+        stack: list[tuple[int, int]] = []
+        for c in range(w + 1):
+            cur_h = int(heights[c]) if c < w else 0
+            start = c
+            while stack and stack[-1][1] > cur_h:
+                idx, prev_h = stack.pop()
+                r0 = r - prev_h + 1
+                c1 = c - 1
+                if c1 > idx and r > r0:
+                    lon_span = abs(float(lons_1d[c1] - lons_1d[idx]))
+                    lat_span = abs(float(lats_1d[r0] - lats_1d[r]))
+                    area = lon_span * lat_span
+                    if area > best_area:
+                        best_area = area
+                        best_rect = (r0, idx, r, c1)
+                start = idx
+            stack.append((start, cur_h))
+    r0, c0, r1, c1 = best_rect
+    # Snap inward to 0.25-deg grid with small safety margin so 100% of pixels stay inside domain.
+    west = float(np.ceil((float(lons_1d[c0]) + 0.15) * 4.0) / 4.0)
+    east = float(np.floor((float(lons_1d[c1]) - 0.15) * 4.0) / 4.0)
+    north = float(np.floor((float(lats_1d[r0]) - 0.15) * 4.0) / 4.0)
+    south = float(np.ceil((float(lats_1d[r1]) + 0.15) * 4.0) / 4.0)
+    if not (west < east and south < north):
+        west, east = float(lons_1d[c0]), float(lons_1d[c1])
+        north, south = float(lats_1d[r0]), float(lats_1d[r1])
+    return (west, south, east, north)
+
+
+class _SpatialReprojector:
+    """Reusable spatial sampler mapping 1D rectilinear, CF-projected (e.g. HRRR LCC), or 2D curvilinear grids."""
+
+    def __init__(
+        self,
+        kind: str,
+        y_dim: str,
+        x_dim: str,
+        out_w: int,
+        out_h: int,
+        region: tuple[float, float, float, float] | None,
+        *,
+        lat_1d: np.ndarray | None = None,
+        lon_1d: np.ndarray | None = None,
+        row_coords: np.ndarray | None = None,
+        col_coords: np.ndarray | None = None,
+        kdtree_idx: np.ndarray | None = None,
+        valid_mask: np.ndarray | None = None,
+        wind_rot: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
+        src_shape: tuple[int, int] = (0, 0),
+    ) -> None:
+        self.kind = kind
+        self.y_dim = y_dim
+        self.x_dim = x_dim
+        self.out_w = out_w
+        self.out_h = out_h
+        self.region = region
+        self._lat_1d = lat_1d
+        self._lon_1d = lon_1d
+        self._row_coords = row_coords
+        self._col_coords = col_coords
+        self._kdtree_idx = kdtree_idx
+        self._valid_mask = valid_mask
+        self._wind_rot = wind_rot
+        self.src_shape = src_shape
+        self.last_extrap_frac = 0.0
+
+    def sample(self, field: np.ndarray, fill_field: np.ndarray | None = None) -> np.ndarray:
+        if self.kind == 'rectilinear':
+            assert self._lat_1d is not None and self._lon_1d is not None
+            return _reorient_grid(field, self._lat_1d, self._lon_1d, self.region, (self.out_w, self.out_h))
+        if self.kind == 'projected':
+            from scipy.ndimage import map_coordinates  # type: ignore[import-untyped]
+
+            assert self._row_coords is not None and self._col_coords is not None and self._valid_mask is not None
+            src = field.astype(np.float32, copy=False)
+            # Replace isolated internal NaNs before bilinear map_coordinates so valid footprints don't bleed NaN.
+            if not np.all(np.isfinite(src)):
+                src, _ = _fill_nan_nearest(src)
+            sampled = map_coordinates(
+                src,
+                [self._row_coords, self._col_coords],
+                order=1,
+                mode='constant',
+                cval=np.nan,
+                prefilter=False,
+            ).astype(np.float32)
+            sampled = np.where(self._valid_mask, sampled, np.nan)
+        elif self.kind == 'curvilinear':
+            assert self._kdtree_idx is not None and self._valid_mask is not None
+            flat = field.astype(np.float32, copy=False).reshape(-1)
+            sampled = flat[self._kdtree_idx].reshape((self.out_h, self.out_w))
+            sampled = np.where(self._valid_mask, sampled, np.nan)
+        else:
+            raise ValueError(f'Unknown spatial reprojector kind: {self.kind}')
+
+        invalid = ~np.isfinite(sampled)
+        if np.any(invalid):
+            if fill_field is not None:
+                sampled = np.where(invalid, fill_field, sampled).astype(np.float32)
+                self.last_extrap_frac = float(np.mean(invalid))
+            else:
+                sampled, self.last_extrap_frac = _fill_nan_nearest(sampled)
+        else:
+            self.last_extrap_frac = 0.0
+        return sampled
+
+    def rotate_wind_to_earth(self, u_grid: np.ndarray, v_grid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if self._wind_rot is None:
+            return u_grid, v_grid
+        e_ex, e_ey, e_nx, e_ny = self._wind_rot
+        u_east = (u_grid * e_ex + v_grid * e_ey).astype(np.float32)
+        v_north = (u_grid * e_nx + v_grid * e_ny).astype(np.float32)
+        return u_east, v_north
+
+
+def _build_spatial_reprojector(
+    ds: _NetCdfDatasetAdapter,
+    available: list[str],
+    var_overrides: dict[str, str],
+    sample_var: str,
+    region: tuple[float, float, float, float] | None,
+    auto_inscribed: bool,
+    target_size: tuple[int, int] | None,
+) -> _SpatialReprojector:
+    sample_dims = ds.get_dims(sample_var)
+    if len(sample_dims) < 2:
+        raise ValueError(f'Sample variable "{sample_var}" must have at least 2 spatial dims, got {sample_dims}.')
+    y_dim, x_dim = sample_dims[-2], sample_dims[-1]
+
+    # 1) Check if 1D rectilinear lat/lon axes match the variable's spatial dims.
+    lat_1d_name = _pick_var(available, var_overrides.get('lat'), ('lat', 'latitude'))
+    lon_1d_name = _pick_var(available, var_overrides.get('lon'), ('lon', 'longitude'))
+    if (
+        lat_1d_name is not None
+        and lon_1d_name is not None
+        and len(ds.get_dims(lat_1d_name)) == 1
+        and len(ds.get_dims(lon_1d_name)) == 1
+    ):
+        ld = ds.get_dims(lat_1d_name)[0]
+        od = ds.get_dims(lon_1d_name)[0]
+        if ld in sample_dims and od in sample_dims:
+            lat_arr = ds.read_array(lat_1d_name)
+            lon_arr = ds.read_array(lon_1d_name)
+            if region is None:
+                if target_size is not None:
+                    out_w, out_h = target_size
+                else:
+                    out_h = _even_at_least_two(int(lat_arr.size))
+                    out_w = out_h * 2
+            else:
+                west, south, east, north = region
+                lon_v = lon_arr.astype(np.float64)
+                if west < 0.0 and float(np.max(lon_v)) > 180.5:
+                    lon_v = ((lon_v + 180.0) % 360.0) - 180.0
+                lat_n = int(np.sum((lat_arr >= south - 1e-6) & (lat_arr <= north + 1e-6)))
+                lon_n = int(np.sum((lon_v >= west - 1e-6) & (lon_v <= east + 1e-6)))
+                out_w, out_h = target_size if target_size is not None else (max(2, lon_n), max(2, lat_n))
+            return _SpatialReprojector(
+                'rectilinear',
+                ld,
+                od,
+                out_w,
+                out_h,
+                region,
+                lat_1d=lat_arr,
+                lon_1d=lon_arr,
+                src_shape=(int(lat_arr.size), int(lon_arr.size)),
+            )
+
+    # 2) Check CF grid_mapping projected coordinate system (e.g. HRRR Lambert Conformal, NAM, RAP).
+    gm_name = _decode_attr_str(ds.get_attrs(sample_var).get('grid_mapping', ''))
+    if not gm_name or gm_name not in available:
+        gm_name = ''
+        for cand in available:
+            if 'grid_mapping_name' in ds.get_attrs(cand):
+                gm_name = cand
+                break
+
+    if gm_name and y_dim in available and x_dim in available:
+        import pyproj  # type: ignore[import-untyped]
+
+        y_vals = ds.read_array(y_dim).astype(np.float64)
+        x_vals = ds.read_array(x_dim).astype(np.float64)
+        y_scale = _coord_scale_to_meters(ds.get_attrs(y_dim))
+        x_scale = _coord_scale_to_meters(ds.get_attrs(x_dim))
+        y_m = y_vals * y_scale
+        x_m = x_vals * x_scale
+        cf_attrs = _sanitize_cf_attrs(ds.get_attrs(gm_name))
+        src_crs = pyproj.CRS.from_cf(cf_attrs)
+        wgs84 = pyproj.CRS.from_epsg(4326)
+        to_wgs = pyproj.Transformer.from_crs(src_crs, wgs84, always_xy=True)
+        to_proj = pyproj.Transformer.from_crs(wgs84, src_crs, always_xy=True)
+
+        # Compute outer geographic bounds from the 4 perimeter edges of the projected domain.
+        bx = np.concatenate([x_m, x_m, np.full(y_m.size, x_m[0]), np.full(y_m.size, x_m[-1])])
+        by = np.concatenate([np.full(x_m.size, y_m[0]), np.full(x_m.size, y_m[-1]), y_m, y_m])
+        blon, blat = to_wgs.transform(bx, by)
+        outer_west, outer_east = float(np.nanmin(blon)), float(np.nanmax(blon))
+        outer_south, outer_north = float(np.nanmin(blat)), float(np.nanmax(blat))
+
+        x_min, x_max = float(min(x_m[0], x_m[-1])), float(max(x_m[0], x_m[-1]))
+        y_min, y_max = float(min(y_m[0], y_m[-1])), float(max(y_m[0], y_m[-1]))
+
+        if region is None:
+            if auto_inscribed:
+                probe_lons = np.linspace(outer_west, outer_east, 220, dtype=np.float64)
+                probe_lats = np.linspace(outer_north, outer_south, 140, dtype=np.float64)
+                plon2, plat2 = np.meshgrid(probe_lons, probe_lats)
+                px_p, py_p = to_proj.transform(plon2, plat2)
+                pvalid = (px_p >= x_min) & (px_p <= x_max) & (py_p >= y_min) & (py_p <= y_max)
+                region = _max_valid_inscribed_box(pvalid, probe_lons, probe_lats)
+            else:
+                region = (
+                    round(outer_west, 4),
+                    round(outer_south, 4),
+                    round(outer_east, 4),
+                    round(outer_north, 4),
+                )
+
+        west, south, east, north = region
+        if target_size is not None:
+            out_w, out_h = max(2, target_size[0]), max(2, target_size[1])
+        else:
+            # Estimate native pixel density across the selected geographic region.
+            mid_lat_rad = np.deg2rad(0.5 * (south + north))
+            dx_m = abs(float(x_m[-1] - x_m[0])) / max(1, x_m.size - 1)
+            dy_m = abs(float(y_m[-1] - y_m[0])) / max(1, y_m.size - 1)
+            span_x_m = (east - west) * 111320.0 * max(0.2, float(np.cos(mid_lat_rad)))
+            span_y_m = (north - south) * 111320.0
+            out_w = _even_at_least_two(min(4096, max(64, int(round(span_x_m / max(100.0, dx_m))))))
+            out_h = _even_at_least_two(min(2048, max(64, int(round(span_y_m / max(100.0, dy_m))))))
+
+        # Pixel-center geographic coordinates (north at row 0, matching MapZeta equirectangular convention).
+        tgt_lons = west + (np.arange(out_w, dtype=np.float64) + 0.5) * ((east - west) / out_w)
+        tgt_lats = north - (np.arange(out_h, dtype=np.float64) + 0.5) * ((north - south) / out_h)
+        lon2d, lat2d = np.meshgrid(tgt_lons, tgt_lats)
+        px, py = to_proj.transform(lon2d, lat2d)
+
+        # Map projected coordinates (meters) to fractional array indices.
+        if x_m[0] < x_m[-1]:
+            col_idx = np.interp(px, x_m, np.arange(x_m.size, dtype=np.float64), left=-1.0, right=-1.0)
+        else:
+            col_idx = np.interp(px, x_m[::-1], np.arange(x_m.size - 1, -1, -1, dtype=np.float64), left=-1.0, right=-1.0)
+        if y_m[0] < y_m[-1]:
+            row_idx = np.interp(py, y_m, np.arange(y_m.size, dtype=np.float64), left=-1.0, right=-1.0)
+        else:
+            row_idx = np.interp(py, y_m[::-1], np.arange(y_m.size - 1, -1, -1, dtype=np.float64), left=-1.0, right=-1.0)
+
+        valid_mask = (
+            np.isfinite(px)
+            & np.isfinite(py)
+            & (col_idx >= 0.0)
+            & (col_idx <= x_m.size - 1.0)
+            & (row_idx >= 0.0)
+            & (row_idx <= y_m.size - 1.0)
+        )
+
+        # Local orthonormal basis for rotating grid-relative (u_grid, v_grid) to earth-relative (east, north).
+        eps = 1e-4
+        px_e, py_e = to_proj.transform(lon2d + eps, lat2d)
+        px_n, py_n = to_proj.transform(lon2d, np.clip(lat2d + eps, -89.99, 89.99))
+        dex, dey = px_e - px, py_e - py
+        dnx, dny = px_n - px, py_n - py
+        # Sign flip if stored array axis runs opposite to +x / +y coordinate direction.
+        x_sign = 1.0 if x_m[-1] >= x_m[0] else -1.0
+        y_sign = 1.0 if y_m[-1] >= y_m[0] else -1.0
+        dex *= x_sign
+        dey *= y_sign
+        dnx *= x_sign
+        dny *= y_sign
+        enorm = np.maximum(1e-9, np.hypot(dex, dey))
+        nnorm = np.maximum(1e-9, np.hypot(dnx, dny))
+        wind_rot = (
+            (dex / enorm).astype(np.float32),
+            (dey / enorm).astype(np.float32),
+            (dnx / nnorm).astype(np.float32),
+            (dny / nnorm).astype(np.float32),
+        )
+        return _SpatialReprojector(
+            'projected',
+            y_dim,
+            x_dim,
+            out_w,
+            out_h,
+            region,
+            row_coords=row_idx.astype(np.float64),
+            col_coords=col_idx.astype(np.float64),
+            valid_mask=valid_mask,
+            wind_rot=wind_rot,
+            src_shape=(int(y_m.size), int(x_m.size)),
+        )
+
+    # 3) Fallback: 2D curvilinear lat/lon arrays (e.g. WRF XLAT/XLONG).
+    lat2_name = _pick_var(available, var_overrides.get('lat'), ('xlat', 'lat', 'latitude', 'nav_lat'))
+    lon2_name = _pick_var(available, var_overrides.get('lon'), ('xlong', 'xlat_u', 'lon', 'longitude', 'nav_lon'))
+    if lat2_name is not None and lon2_name is not None:
+        from scipy.spatial import cKDTree  # type: ignore[import-untyped]
+
+        lat2 = ds.read_array(lat2_name)
+        lon2 = ds.read_array(lon2_name)
+        if lat2.ndim == 3:
+            lat2 = lat2[0]
+        if lon2.ndim == 3:
+            lon2 = lon2[0]
+        if lat2.ndim == 2 and lon2.ndim == 2:
+            lon2 = ((lon2 + 180.0) % 360.0) - 180.0
+            if region is None:
+                region = (
+                    float(np.nanmin(lon2)),
+                    float(np.nanmin(lat2)),
+                    float(np.nanmax(lon2)),
+                    float(np.nanmax(lat2)),
+                )
+            west, south, east, north = region
+            out_w, out_h = target_size if target_size is not None else (_even_at_least_two(lat2.shape[1]), _even_at_least_two(lat2.shape[0]))
+            tgt_lons = west + (np.arange(out_w, dtype=np.float64) + 0.5) * ((east - west) / out_w)
+            tgt_lats = north - (np.arange(out_h, dtype=np.float64) + 0.5) * ((north - south) / out_h)
+            lon2d, lat2d = np.meshgrid(tgt_lons, tgt_lats)
+            pts = np.column_stack([lon2.ravel(), lat2.ravel()])
+            tree = cKDTree(pts)
+            dists, idx = tree.query(np.column_stack([lon2d.ravel(), lat2d.ravel()]), workers=-1)
+            step = max(
+                float(np.nanmedian(np.abs(np.diff(lat2, axis=0)))),
+                float(np.nanmedian(np.abs(np.diff(lon2, axis=1)))),
+            )
+            valid = dists.reshape((out_h, out_w)) <= max(0.05, step * 2.5)
+            return _SpatialReprojector(
+                'curvilinear',
+                y_dim,
+                x_dim,
+                out_w,
+                out_h,
+                region,
+                kdtree_idx=idx.astype(np.int64),
+                valid_mask=valid,
+                src_shape=(int(lat2.shape[0]), int(lat2.shape[1])),
+            )
+
+    raise KeyError(
+        f'Unable to resolve rectilinear, CF-projected, or 2D curvilinear spatial grid for "{sample_var}" '
+        f'(dims={sample_dims}); available variables: {available}'
+    )
+
+
+def _load_global_fill_for_region(
+    global_fill_path: Path, region: tuple[float, float, float, float], out_w: int, out_h: int
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Sample a global 2:1 MZWX or PNG state map onto a regional equirectangular grid as NaN fallback."""
+    if global_fill_path.suffix.lower() == '.mzwx':
+        g_l0, g_l1 = decode_mzwx_v1(global_fill_path.read_bytes())
+    else:
+        g_l0 = np.asarray(Image.open(global_fill_path).convert('RGBA'), dtype=np.uint8)
+        l1_cand = global_fill_path.with_name(f'{global_fill_path.stem}_l1{global_fill_path.suffix}')
+        g_l1 = np.asarray(Image.open(l1_cand).convert('RGBA'), dtype=np.uint8) if l1_cand.is_file() else None
+
+    west, south, east, north = region
+    tgt_lons = np.deg2rad(west + (np.arange(out_w, dtype=np.float32) + 0.5) * ((east - west) / out_w))
+    tgt_lats = np.deg2rad(north - (np.arange(out_h, dtype=np.float32) + 0.5) * ((north - south) / out_h))
+    lon2d, lat2d = np.meshgrid(tgt_lons, tgt_lats)
+
+    def sample_rgba(img_u8: np.ndarray) -> np.ndarray:
+        out = np.empty((out_h, out_w, 4), dtype=np.float32)
+        for c in range(4):
+            plane = img_u8[..., c].astype(np.float32) * (1.0 / 255.0)
+            out[..., c] = _bilinear_sample_equirect(plane, lon2d, lat2d)
+        return out
+
+    return sample_rgba(g_l0), (sample_rgba(g_l1) if g_l1 is not None else None)
+
+
+def _parse_cf_time_dt(value: float, units: str) -> datetime | None:
+    m = re.match(
+        r'^(seconds?|minutes?|hours?|days?)\s+since\s+(\d{4}-\d{1,2}-\d{1,2})(?:[T\s](\d{1,2}:\d{2}(?::\d{2})?))?(?:\s*Z)?',
+        units,
+        flags=re.IGNORECASE,
+    )
+    if not m or not np.isfinite(value):
+        return None
+    unit = m.group(1).lower()
+    date_part = m.group(2)
+    time_part = m.group(3) or '00:00:00'
+    if len(time_part.split(':')) == 2:
+        time_part += ':00'
+    base = datetime.strptime(f'{date_part} {time_part}', '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc)
+    if unit.startswith('second'):
+        return base + timedelta(seconds=float(value))
+    if unit.startswith('minute'):
+        return base + timedelta(minutes=float(value))
+    if unit.startswith('hour'):
+        return base + timedelta(hours=float(value))
+    return base + timedelta(days=float(value))
+
+
+def _collect_time_axes(ds: _NetCdfDatasetAdapter, available: list[str]) -> dict[str, list[datetime | None]]:
+    axes: dict[str, list[datetime | None]] = {}
+    for name in available:
+        dims = ds.get_dims(name)
+        if len(dims) != 1:
+            continue
+        units = _decode_attr_str(ds.get_attrs(name).get('units', ''))
+        if ' since ' in units.lower():
+            vals = ds.read_array(name).ravel()
+            axes[dims[0]] = [_parse_cf_time_dt(float(v), units) for v in vals]
+    return axes
+
+
+def _match_time_index(
+    dim: str,
+    primary_time_dim: str | None,
+    primary_index: int,
+    target_dt: datetime | None,
+    time_axes: dict[str, list[datetime | None]],
+) -> int:
+    if dim == primary_time_dim:
+        return primary_index
+    axis = time_axes.get(dim)
+    if not axis:
+        return 0
+    if target_dt is None:
+        return min(primary_index, len(axis) - 1)
+    best_i = 0
+    best_diff = float('inf')
+    for i, dt in enumerate(axis):
+        if dt is None:
+            continue
+        diff = abs((dt - target_dt).total_seconds())
+        if diff < best_diff:
+            best_diff = diff
+            best_i = i
+    return best_i
+
+
 def _reorient_grid(
     field: np.ndarray,
     lat: np.ndarray,
@@ -841,6 +1600,9 @@ def _extract_2d_slice(
     lat_dim: str,
     lon_dim: str,
     time_dim: str | None,
+    *,
+    target_dt: datetime | None = None,
+    time_axes: dict[str, list[datetime | None]] | None = None,
 ) -> np.ndarray:
     dims = ds.get_dims(var_name)
     slices: list[slice | int] = []
@@ -848,6 +1610,8 @@ def _extract_2d_slice(
     for d in dims:
         if time_dim is not None and d == time_dim:
             slices.append(time_index)
+        elif time_axes is not None and d in time_axes:
+            slices.append(_match_time_index(d, time_dim, time_index, target_dt, time_axes))
         elif d in (lat_dim, lon_dim):
             slices.append(slice(None))
             kept.append(d)
@@ -922,20 +1686,93 @@ def convert_netcdf_frames(
     precip_max_mm_hr: float,
     lwp_max_kg_m2: float,
     wind_abs_max_mps: float,
-) -> tuple[list[tuple[str, np.ndarray, np.ndarray | None, np.ndarray]], dict[str, Any] | None]:
-    """Transcode one or all time steps of a NetCDF-3/4 file into mapzeta.globalWeatherState.v1 RGBA8 arrays."""
+    *,
+    auto_inscribed_region: bool = False,
+    global_fill_path: Path | None = None,
+) -> tuple[
+    list[tuple[str, np.ndarray, np.ndarray | None, np.ndarray]],
+    dict[str, Any] | None,
+    tuple[float, float, float, float] | None,
+]:
+    """Transcode one or all time steps of a NetCDF-3/4 file (rectilinear, CF-projected, or 2D curvilinear) into RGBA8."""
     with _NetCdfDatasetAdapter(src_path) as ds:
         available = ds.variable_names()
-        lat_name = _pick_var(available, var_overrides.get('lat'), ('lat', 'latitude', 'y'))
-        lon_name = _pick_var(available, var_overrides.get('lon'), ('lon', 'longitude', 'x'))
-        if lat_name is None or lon_name is None:
-            raise KeyError(f'NetCDF input requires 1D lat/lon coordinate variables; available: {available}')
-        lat = ds.read_array(lat_name)
-        lon = ds.read_array(lon_name)
-        lat_dim = ds.get_dims(lat_name)[0]
-        lon_dim = ds.get_dims(lon_name)[0]
+        cl_var = _pick_var(available, var_overrides.get('cl'), ('lcc', 'cll', 'low_cloud_cover', 'low_cloud_cover_low_cloud', 'cl_cov', 'clcov'))
+        cm_var = _pick_var(available, var_overrides.get('cm'), ('mcc', 'clm', 'medium_cloud_cover', 'medium_cloud_cover_middle_cloud', 'mid_cloud_cover', 'cm_cov', 'cmcov'))
+        ch_var = _pick_var(available, var_overrides.get('ch'), ('hcc', 'clh', 'high_cloud_cover', 'high_cloud_cover_high_cloud', 'ch_cov', 'chcov'))
+        cc_var = _pick_var(available, var_overrides.get('cc'), ('cc', 'cl', 'cloud_fraction', 'total_cloud_cover_isobaric', 'tcdc'))
+        conv_var = _pick_var(available, var_overrides.get('conv'), ('conv', 'conv_index', 'convindex', 'cape', 'convective_available_potential_energy_surface'))
+        refc_var = _pick_var(
+            available,
+            var_overrides.get('refc'),
+            ('composite_reflectivity_entire_atmosphere', 'refc', 'reflectivity', 'max_reflectivity', 'dbz'),
+        )
+        precip_var = (
+            _pick_var(
+                available,
+                var_overrides.get('precip'),
+                (
+                    'precip',
+                    'precip_rate',
+                    'precipitation_rate_surface',
+                    'total_precipitation_surface_1_hour_accumulation',
+                    'total_precipitation_surface_mixed_intervals_accumulation',
+                    'tp',
+                    'prate',
+                ),
+            )
+            if include_layer1
+            else None
+        )
+        lwp_var = (
+            _pick_var(
+                available,
+                var_overrides.get('lwp'),
+                (
+                    'lwp',
+                    'tclw',
+                    'cwp',
+                    'clwvi',
+                    'cloud_water_entire_atmosphere_single_layer',
+                    'vertically_integrated_liquid_water_vil_entire_atmosphere',
+                    'vil',
+                    'vertically_integrated_liquid',
+                ),
+            )
+            if include_layer1
+            else None
+        )
+        u_var = _pick_var(available, var_overrides.get('u'), ('u', 'u10', 'u850', 'u_wind', 'wind_u', 'u-component_of_wind_height_above_ground')) if include_layer1 else None
+        v_var = _pick_var(available, var_overrides.get('v'), ('v', 'v10', 'v850', 'v_wind', 'wind_v', 'v-component_of_wind_height_above_ground')) if include_layer1 else None
 
-        time_name = _pick_var(available, var_overrides.get('time'), ('time', 'valid_time', 't'))
+        if cl_var is None and cm_var is None and ch_var is None and cc_var is None:
+            raise KeyError(
+                f'No cloud cover variables found (expected lcc/mcc/hcc or 3D cc; use --vars to map explicitly). Available: {available}'
+            )
+
+        sample_var = cl_var or cm_var or ch_var or cc_var
+        assert sample_var is not None
+        reproj = _build_spatial_reprojector(
+            ds,
+            available,
+            var_overrides,
+            sample_var,
+            region,
+            auto_inscribed_region,
+            target_size,
+        )
+        lat_dim = reproj.y_dim
+        lon_dim = reproj.x_dim
+        resolved_region = reproj.region
+
+        time_axes = _collect_time_axes(ds, available)
+        sample_dims = ds.get_dims(sample_var)
+        time_name = _pick_var(available, var_overrides.get('time'), ('time', 'valid_time', 'time1', 'time2', 't'))
+        # Prefer the time coordinate axis actually attached to the primary cloud variable.
+        for d in sample_dims:
+            if d in time_axes and d in available:
+                time_name = d
+                break
         time_dim = ds.get_dims(time_name)[0] if time_name is not None and ds.get_dims(time_name) else None
         if time_name is not None:
             t_vals = ds.read_array(time_name)
@@ -950,20 +1787,10 @@ def convert_netcdf_frames(
             t_units = ''
             indices = [0]
 
-        cl_var = _pick_var(available, var_overrides.get('cl'), ('lcc', 'cll', 'low_cloud_cover', 'low_cloud_cover_low_cloud', 'cl_cov', 'clcov'))
-        cm_var = _pick_var(available, var_overrides.get('cm'), ('mcc', 'clm', 'medium_cloud_cover', 'medium_cloud_cover_middle_cloud', 'mid_cloud_cover', 'cm_cov', 'cmcov'))
-        ch_var = _pick_var(available, var_overrides.get('ch'), ('hcc', 'clh', 'high_cloud_cover', 'high_cloud_cover_high_cloud', 'ch_cov', 'chcov'))
-        cc_var = _pick_var(available, var_overrides.get('cc'), ('cc', 'cl', 'cloud_fraction', 'total_cloud_cover_isobaric', 'tcdc'))
-        conv_var = _pick_var(available, var_overrides.get('conv'), ('conv', 'conv_index', 'convindex', 'cape', 'convective_available_potential_energy_surface'))
-        precip_var = _pick_var(available, var_overrides.get('precip'), ('precip', 'precip_rate', 'precipitation_rate_surface', 'tp', 'prate')) if include_layer1 else None
-        lwp_var = _pick_var(available, var_overrides.get('lwp'), ('lwp', 'tclw', 'cwp', 'clwvi', 'cloud_water_entire_atmosphere_single_layer')) if include_layer1 else None
-        u_var = _pick_var(available, var_overrides.get('u'), ('u', 'u10', 'u850', 'u_wind', 'wind_u', 'u-component_of_wind_height_above_ground')) if include_layer1 else None
-        v_var = _pick_var(available, var_overrides.get('v'), ('v', 'v10', 'v850', 'v_wind', 'wind_v', 'v-component_of_wind_height_above_ground')) if include_layer1 else None
-
-        if cl_var is None and cm_var is None and ch_var is None and cc_var is None:
-            raise KeyError(
-                f'No cloud cover variables found (expected lcc/mcc/hcc or 3D cc; use --vars to map explicitly). Available: {available}'
-            )
+        fill_l0: np.ndarray | None = None
+        fill_l1: np.ndarray | None = None
+        if global_fill_path is not None and resolved_region is not None:
+            fill_l0, fill_l1 = _load_global_fill_for_region(global_fill_path, resolved_region, reproj.out_w, reproj.out_h)
 
         layer1_scale = (
             {
@@ -979,21 +1806,54 @@ def convert_netcdf_frames(
         )
 
         frames: list[tuple[str, np.ndarray, np.ndarray | None, np.ndarray]] = []
+        reported_extrap = False
         for idx in indices:
-            time_iso = _parse_cf_time_iso(float(t_vals.ravel()[idx]), t_units) if t_units else '1970-01-01T00:00:00Z'
+            t_val = float(t_vals.ravel()[idx])
+            time_iso = _parse_cf_time_iso(t_val, t_units) if t_units else '1970-01-01T00:00:00Z'
+            target_dt = _parse_cf_time_dt(t_val, t_units) if t_units else None
             b_cl = b_cm = b_ch = None
             if (cl_var is None or cm_var is None or ch_var is None) and cc_var is not None:
                 cc_dims = ds.get_dims(cc_var)
                 extra_dims = [d for d in cc_dims if d not in (lat_dim, lon_dim, time_dim)]
                 if extra_dims:
                     b_cl, b_cm, b_ch = _extract_3d_cloud_bands(ds, cc_var, idx, lat_dim, lon_dim, time_dim, available)
-            zeros = np.zeros((lat.size, lon.size), dtype=np.float32)
-            cl = _normalize_fraction(_extract_2d_slice(ds, cl_var, idx, lat_dim, lon_dim, time_dim), ds.get_attrs(cl_var)) if cl_var else (b_cl if b_cl is not None else zeros)
-            cm = _normalize_fraction(_extract_2d_slice(ds, cm_var, idx, lat_dim, lon_dim, time_dim), ds.get_attrs(cm_var)) if cm_var else (b_cm if b_cm is not None else zeros)
-            ch = _normalize_fraction(_extract_2d_slice(ds, ch_var, idx, lat_dim, lon_dim, time_dim), ds.get_attrs(ch_var)) if ch_var else (b_ch if b_ch is not None else zeros)
+            zeros = np.zeros(reproj.src_shape, dtype=np.float32)
+            cl = (
+                _normalize_fraction(
+                    _extract_2d_slice(ds, cl_var, idx, lat_dim, lon_dim, time_dim, target_dt=target_dt, time_axes=time_axes),
+                    ds.get_attrs(cl_var),
+                )
+                if cl_var
+                else (b_cl if b_cl is not None else zeros)
+            )
+            cm = (
+                _normalize_fraction(
+                    _extract_2d_slice(ds, cm_var, idx, lat_dim, lon_dim, time_dim, target_dt=target_dt, time_axes=time_axes),
+                    ds.get_attrs(cm_var),
+                )
+                if cm_var
+                else (b_cm if b_cm is not None else zeros)
+            )
+            ch = (
+                _normalize_fraction(
+                    _extract_2d_slice(ds, ch_var, idx, lat_dim, lon_dim, time_dim, target_dt=target_dt, time_axes=time_axes),
+                    ds.get_attrs(ch_var),
+                )
+                if ch_var
+                else (b_ch if b_ch is not None else zeros)
+            )
+
+            refc_dbz: np.ndarray | None = None
+            if refc_var is not None:
+                raw_refc = _extract_2d_slice(
+                    ds, refc_var, idx, lat_dim, lon_dim, time_dim, target_dt=target_dt, time_axes=time_axes
+                )
+                refc_dbz = np.where(np.isfinite(raw_refc), raw_refc, -30.0).astype(np.float32)
 
             if conv_var is not None:
-                raw_conv = _extract_2d_slice(ds, conv_var, idx, lat_dim, lon_dim, time_dim)
+                raw_conv = _extract_2d_slice(
+                    ds, conv_var, idx, lat_dim, lon_dim, time_dim, target_dt=target_dt, time_axes=time_axes
+                )
                 conv_attrs = ds.get_attrs(conv_var)
                 conv_units = _decode_attr_str(conv_attrs.get('units', '')).lower()
                 if 'cape' in conv_var.lower() or 'j kg' in conv_units or 'j/kg' in conv_units:
@@ -1004,42 +1864,115 @@ def convert_netcdf_frames(
             else:
                 conv = np.clip(0.22 + 0.52 * cl * ch + 0.20 * cm, 0.0, 1.0).astype(np.float32)
 
-            cl_g = _reorient_grid(cl, lat, lon, region, target_size)
-            cm_g = _reorient_grid(cm, lat, lon, region, target_size)
-            ch_g = _reorient_grid(ch, lat, lon, region, target_size)
-            cv_g = _reorient_grid(conv, lat, lon, region, target_size)
-            l0_u8 = np.clip(np.rint(np.stack([cl_g, cm_g, ch_g, cv_g], axis=-1) * 255.0), 0.0, 255.0).astype(np.uint8)
+            # High-resolution radar reflectivity cores identify active frontal/squall convection even in low-CAPE winter storms.
+            if refc_dbz is not None:
+                radar_conv = smoothstep(26.0, 50.0, refc_dbz) * 0.92
+                conv = np.maximum(conv, radar_conv).astype(np.float32)
+
+            cl_g = np.clip(reproj.sample(cl, fill_l0[..., 0] if fill_l0 is not None else None), 0.0, 1.0)
+            if not reported_extrap and reproj.kind != 'rectilinear':
+                print(
+                    f'Reprojected {reproj.kind} grid {reproj.src_shape[1]}x{reproj.src_shape[0]} -> '
+                    f'{reproj.out_w}x{reproj.out_h} region={resolved_region} '
+                    f'(out-of-domain fill: {reproj.last_extrap_frac * 100.0:.2f}%)'
+                )
+                reported_extrap = True
+            cm_g = np.clip(reproj.sample(cm, fill_l0[..., 1] if fill_l0 is not None else None), 0.0, 1.0)
+            ch_g = np.clip(reproj.sample(ch, fill_l0[..., 2] if fill_l0 is not None else None), 0.0, 1.0)
+            cv_g = np.clip(reproj.sample(conv, fill_l0[..., 3] if fill_l0 is not None else None), 0.0, 1.0)
+            l0_u8 = np.clip(_round_half_up_u8(np.stack([cl_g, cm_g, ch_g, cv_g], axis=-1) * 255.0), 0, 255)
 
             l1_u8: np.ndarray | None = None
             if include_layer1:
+                pr_fill = (
+                    (np.expm1(fill_l1[..., 0] * np.log1p(max(1e-3, precip_max_mm_hr))) if fill_l1 is not None else None)
+                )
                 pr = np.zeros_like(cl_g)
                 if precip_var is not None:
-                    raw_pr = np.nan_to_num(_extract_2d_slice(ds, precip_var, idx, lat_dim, lon_dim, time_dim), nan=0.0, posinf=precip_max_mm_hr, neginf=0.0)
+                    raw_pr = np.nan_to_num(
+                        _extract_2d_slice(
+                            ds, precip_var, idx, lat_dim, lon_dim, time_dim, target_dt=target_dt, time_axes=time_axes
+                        ),
+                        nan=0.0,
+                        posinf=precip_max_mm_hr,
+                        neginf=0.0,
+                    )
                     pr_units = _decode_attr_str(ds.get_attrs(precip_var).get('units', '')).lower().replace(' ', '')
                     if ('s-1' in pr_units or '/s' in pr_units) and ('kg' in pr_units or 'mm' in pr_units):
                         raw_pr = raw_pr * 3600.0
                     elif pr_units in ('m', 'meter', 'meters', 'metre', 'metres'):
                         raw_pr = raw_pr * 1000.0
-                    pr_g = np.maximum(0.0, _reorient_grid(raw_pr, lat, lon, region, target_size))
+                    pr_g = np.maximum(0.0, reproj.sample(raw_pr, pr_fill))
                     pr = np.clip(np.log1p(pr_g) / np.log1p(max(1e-3, precip_max_mm_hr)), 0.0, 1.0)
+                elif refc_dbz is not None:
+                    # Marshall-Palmer Z-R fallback: Z = 200 * R^1.6 => R = (10^(dBZ/10) / 200)^(1/1.6) [mm/hr].
+                    z_lin = np.where(refc_dbz >= 5.0, np.power(10.0, np.clip(refc_dbz, -10.0, 75.0) * 0.1), 0.0)
+                    raw_pr = np.where(z_lin > 0.0, np.power(z_lin / 200.0, 1.0 / 1.6), 0.0).astype(np.float32)
+                    pr_g = np.clip(reproj.sample(raw_pr, pr_fill), 0.0, precip_max_mm_hr)
+                    pr = np.clip(np.log1p(pr_g) / np.log1p(max(1e-3, precip_max_mm_hr)), 0.0, 1.0)
+
+                lw_fill = (
+                    ((fill_l1[..., 1] ** 2) * max(1e-4, lwp_max_kg_m2)) if fill_l1 is not None else None
+                )
                 lw = np.zeros_like(cl_g)
                 if lwp_var is not None:
-                    raw_lw = np.nan_to_num(_extract_2d_slice(ds, lwp_var, idx, lat_dim, lon_dim, time_dim), nan=0.0, posinf=lwp_max_kg_m2, neginf=0.0)
-                    lw_g = np.maximum(0.0, _reorient_grid(raw_lw, lat, lon, region, target_size))
+                    raw_lw = np.nan_to_num(
+                        _extract_2d_slice(
+                            ds, lwp_var, idx, lat_dim, lon_dim, time_dim, target_dt=target_dt, time_axes=time_axes
+                        ),
+                        nan=0.0,
+                        posinf=lwp_max_kg_m2,
+                        neginf=0.0,
+                    )
+                    lw_g = np.maximum(0.0, reproj.sample(raw_lw, lw_fill))
                     lw = np.clip(np.sqrt(lw_g / max(1e-4, lwp_max_kg_m2)), 0.0, 1.0)
+
+                u_fill = (
+                    ((fill_l1[..., 2] - 0.5) * (2.0 * max(1e-3, wind_abs_max_mps))) if fill_l1 is not None else None
+                )
+                v_fill = (
+                    ((fill_l1[..., 3] - 0.5) * (2.0 * max(1e-3, wind_abs_max_mps))) if fill_l1 is not None else None
+                )
                 wu = np.full_like(cl_g, 0.5)
-                if u_var is not None:
-                    raw_u = np.nan_to_num(_extract_2d_slice(ds, u_var, idx, lat_dim, lon_dim, time_dim), nan=0.0, posinf=wind_abs_max_mps, neginf=-wind_abs_max_mps)
-                    wu = np.clip(_reorient_grid(raw_u, lat, lon, region, target_size) / (2.0 * max(1e-3, wind_abs_max_mps)) + 0.5, 0.0, 1.0)
                 wv = np.full_like(cl_g, 0.5)
-                if v_var is not None:
-                    raw_v = np.nan_to_num(_extract_2d_slice(ds, v_var, idx, lat_dim, lon_dim, time_dim), nan=0.0, posinf=wind_abs_max_mps, neginf=-wind_abs_max_mps)
-                    wv = np.clip(_reorient_grid(raw_v, lat, lon, region, target_size) / (2.0 * max(1e-3, wind_abs_max_mps)) + 0.5, 0.0, 1.0)
-                l1_u8 = np.clip(np.rint(np.stack([pr, lw, wu, wv], axis=-1) * 255.0), 0.0, 255.0).astype(np.uint8)
+                if u_var is not None or v_var is not None:
+                    raw_u = (
+                        np.nan_to_num(
+                            _extract_2d_slice(
+                                ds, u_var, idx, lat_dim, lon_dim, time_dim, target_dt=target_dt, time_axes=time_axes
+                            ),
+                            nan=0.0,
+                            posinf=wind_abs_max_mps,
+                            neginf=-wind_abs_max_mps,
+                        )
+                        if u_var is not None
+                        else zeros
+                    )
+                    raw_v = (
+                        np.nan_to_num(
+                            _extract_2d_slice(
+                                ds, v_var, idx, lat_dim, lon_dim, time_dim, target_dt=target_dt, time_axes=time_axes
+                            ),
+                            nan=0.0,
+                            posinf=wind_abs_max_mps,
+                            neginf=-wind_abs_max_mps,
+                        )
+                        if v_var is not None
+                        else zeros
+                    )
+                    u_g = reproj.sample(raw_u, u_fill)
+                    v_g = reproj.sample(raw_v, v_fill)
+                    if reproj.kind == 'projected':
+                        u_std = _decode_attr_str(ds.get_attrs(u_var).get('standard_name', '')).lower() if u_var else ''
+                        if 'eastward' not in u_std:
+                            u_g, v_g = reproj.rotate_wind_to_earth(u_g, v_g)
+                    wu = np.clip(u_g / (2.0 * max(1e-3, wind_abs_max_mps)) + 0.5, 0.0, 1.0)
+                    wv = np.clip(v_g / (2.0 * max(1e-3, wind_abs_max_mps)) + 0.5, 0.0, 1.0)
+                l1_u8 = np.clip(_round_half_up_u8(np.stack([pr, lw, wu, wv], axis=-1) * 255.0), 0, 255)
 
             recon = (1.0 - (1.0 - cl_g) * (1.0 - cm_g * 0.80) * (1.0 - ch_g * 0.66)).astype(np.float32)
             frames.append((time_iso, l0_u8, l1_u8, recon))
-        return frames, layer1_scale
+        return frames, layer1_scale, resolved_region
 
 
 def _parse_grid(spec: str | None) -> tuple[int, int] | None:
@@ -1058,6 +1991,16 @@ def _relative_ref(target: Path, manifest_dir: Path) -> str:
         return target.name
 
 
+def _manifest_needs_v2(frames: list[dict[str, Any]]) -> bool:
+    for f in frames:
+        if 'package' in f or 'deltaBase' in f or 'resolutionKm' in f:
+            return True
+        for r in f.get('regions', ()):
+            if 'package' in r or 'deltaBase' in r or 'resolutionKm' in r:
+                return True
+    return False
+
+
 def write_manifest(
     manifest_path: Path,
     source_kind: str,
@@ -1067,9 +2010,11 @@ def write_manifest(
     height: int,
     layer1_scale: dict[str, Any] | None,
     frames: list[dict[str, Any]],
-) -> None:
+    schema_version: str | None = None,
+) -> str:
+    resolved_schema = schema_version or (SCHEMA_VERSION_V2 if _manifest_needs_v2(frames) else SCHEMA_VERSION)
     payload = {
-        'schema': SCHEMA_VERSION,
+        'schema': resolved_schema,
         'sourceKind': source_kind,
         'sourceLabel': source_label,
         'seed': seed,
@@ -1080,12 +2025,13 @@ def write_manifest(
     }
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+    return resolved_schema
 
 
 def _attach_region_to_manifest(manifest_path: Path, frame_index: int, region_entry: dict[str, Any]) -> None:
     data = json.loads(manifest_path.read_text(encoding='utf-8'))
-    if data.get('schema') != SCHEMA_VERSION:
-        raise ValueError(f'Expected manifest schema {SCHEMA_VERSION}, got {data.get("schema")}.')
+    if data.get('schema') not in (SCHEMA_VERSION, SCHEMA_VERSION_V2):
+        raise ValueError(f'Expected manifest schema {SCHEMA_VERSION} or {SCHEMA_VERSION_V2}, got {data.get("schema")}.')
     frames = data.get('frames', [])
     if frame_index < 0 or frame_index >= len(frames):
         raise IndexError(f'Frame index {frame_index} out of range for manifest with {len(frames)} frame(s).')
@@ -1094,7 +2040,16 @@ def _attach_region_to_manifest(manifest_path: Path, frame_index: int, region_ent
     regions.append(region_entry)
     regions.sort(key=lambda r: float(r.get('priority', 0)))
     frames[frame_index]['regions'] = regions
+    if _manifest_needs_v2(frames):
+        data['schema'] = SCHEMA_VERSION_V2
     manifest_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+
+
+def _save_rgba_image(arr_u8: np.ndarray, out_file: Path, fmt: str) -> None:
+    if fmt == 'webp':
+        Image.fromarray(arr_u8, mode='RGBA').save(out_file, format='WEBP', lossless=True, quality=100, method=6, exact=True)
+    else:
+        Image.fromarray(arr_u8, mode='RGBA').save(out_file, format='PNG', compress_level=4)
 
 
 def write_preview(sat: np.ndarray, rgba_u8: np.ndarray, preview_path: Path, title_src: str) -> None:
@@ -1138,7 +2093,7 @@ def write_preview(sat: np.ndarray, rgba_u8: np.ndarray, preview_path: Path, titl
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description='Generate lossless RGBA8 weather state PNGs + mapzeta.globalWeatherState.v1 manifest.json.'
+        description='Generate MapZeta stratified weather states (PNG / lossless WebP / compact MZWX v1) + manifest.json.'
     )
     parser.add_argument('--mode', choices=['nasa', 'procedural', 'nc'], default='nasa')
     parser.add_argument('--seed', type=int, default=42)
@@ -1149,20 +2104,27 @@ def main() -> None:
     )
     parser.add_argument('--output', type=Path, default=None)
     parser.add_argument('--manifest', type=Path, default=None, help='Explicit manifest output path (default: <output>.manifest.json).')
-    parser.add_argument('--no-manifest', action='store_true', help='Skip emitting mapzeta.globalWeatherState.v1 manifest.json.')
+    parser.add_argument('--no-manifest', action='store_true', help='Skip emitting globalWeatherState manifest.json.')
+    parser.add_argument('--format', choices=['png', 'webp', 'mzwx'], default='png', help='Output raster container format.')
+    parser.add_argument('--quant', choices=['lossless', 'balanced', 'compact'], default='balanced', help='MZWX per-channel bit-depth preset.')
+    parser.add_argument('--predictor', choices=['auto', 'none', 'sub', 'avg', 'paeth'], default='auto', help='MZWX 2D spatial predictor.')
+    parser.add_argument('--delta-gop', type=int, default=1, help='MZWX keyframe interval (e.g. 4 encodes frames 1..3 as P-frame deltas).')
+    parser.add_argument('--resolution-km', type=float, default=None, help='Optional nominal grid spacing metadata in km.')
     parser.add_argument('--preview', type=Path, default=None, help='Optional 2x2 diagnostic RGB overview PNG.')
-    parser.add_argument('--preview-grid', type=str, default=None, help='Optional fast-boot lossless RGBA8 preview size, e.g. 900x450.')
-    parser.add_argument('--grid', type=str, default=None, help='Optional explicit output size WxH (procedural default 4096x2048; nc defaults to native even 2:1).')
+    parser.add_argument('--preview-grid', type=str, default=None, help='Optional fast-boot preview size, e.g. 512x256.')
+    parser.add_argument('--grid', type=str, default=None, help='Optional explicit output size WxH (procedural default 4096x2048; nc defaults to native).')
     parser.add_argument('--source-label', type=str, default=None)
     parser.add_argument('--time-iso', type=str, default='2026-06-21T12:00:00Z')
     parser.add_argument('--time-index', type=int, default=0)
     parser.add_argument('--all-times', action='store_true')
     parser.add_argument('--vars', type=str, default=None, help='Comma-separated NetCDF variable mapping, e.g. cl=lcc,cm=mcc,ch=hcc,conv=cape.')
-    parser.add_argument('--layer1', action='store_true', help='Also emit Layer 1 hydrological/wind RGBA8 PNG in --mode nc.')
+    parser.add_argument('--layer1', action='store_true', help='Also emit Layer 1 hydrological/wind channels in --mode nc.')
     parser.add_argument('--precip-max-mm-hr', type=float, default=64.0)
     parser.add_argument('--lwp-max-kg-m2', type=float, default=2.5)
     parser.add_argument('--wind-abs-max-mps', type=float, default=60.0)
     parser.add_argument('--region', type=float, nargs=4, metavar=('WEST', 'SOUTH', 'EAST', 'NORTH'), default=None)
+    parser.add_argument('--auto-inscribed-region', action='store_true', help='Auto-compute largest 100%-valid inscribed lat/lon box for projected NetCDF domains.')
+    parser.add_argument('--global-fill', type=Path, default=None, help='Optional global 2:1 MZWX/PNG file used to fill out-of-domain corners of projected regions.')
     parser.add_argument('--region-id', type=str, default='regional-nest')
     parser.add_argument('--feather-deg', type=float, default=1.2)
     parser.add_argument('--priority', type=int, default=10)
@@ -1170,29 +2132,41 @@ def main() -> None:
     parser.add_argument('--attach-frame-index', type=int, default=0)
     args = parser.parse_args()
 
+    ext = '.mzwx' if args.format == 'mzwx' else ('.webp' if args.format == 'webp' else '.png')
     out_path = args.output or (
-        Path('.tmp/.assets/unifiedCloudLab/global_weather_state_nasa_4k.png')
+        Path(f'.tmp/.assets/unifiedCloudLab/global_weather_state_nasa_4k{ext}')
         if args.mode == 'nasa'
-        else Path('.tmp/.assets/unifiedCloudLab/global_weather_state_proc_4k.png')
+        else Path(f'.tmp/.assets/unifiedCloudLab/global_weather_state_proc_4k{ext}')
         if args.mode == 'procedural'
-        else Path('.tmp/.assets/unifiedCloudLab/global_weather_state_nc.png')
+        else Path(f'.tmp/.assets/unifiedCloudLab/global_weather_state_nc{ext}')
     )
     manifest_path = args.manifest or out_path.with_suffix('.manifest.json')
     target_size = _parse_grid(args.grid)
     preview_grid = _parse_grid(args.preview_grid)
+    quant_bits = MZWX_QUANT_PRESETS[args.quant]
+    delta_gop = max(1, int(args.delta_gop))
     t0 = time.perf_counter()
 
-    def save_preview_rgba(rgba_u8: np.ndarray, base_file: Path) -> str | None:
+    def save_preview_rgba(rgba_u8: np.ndarray, base_file: Path, ref_dir: Path) -> str | None:
         if preview_grid is None:
             return None
         pw, ph = preview_grid
-        p_path = base_file.with_name(f'{base_file.stem}_preview{base_file.suffix}')
-        Image.fromarray(rgba_u8, mode='RGBA').resize((pw, ph), Image.Resampling.BOX).save(
-            p_path, format='PNG', compress_level=4
+        p_path = base_file.with_name(f'{base_file.stem}_preview{ext}')
+        resized = np.asarray(
+            Image.fromarray(rgba_u8, mode='RGBA').resize((pw, ph), Image.Resampling.BOX),
+            dtype=np.uint8,
         )
-        return _relative_ref(p_path, manifest_path.parent)
+        if args.format == 'mzwx':
+            p_bytes, _ = encode_mzwx_v1(resized, None, quant_bits=quant_bits, predictor=args.predictor, deflate=True)
+            p_path.write_bytes(p_bytes)
+        else:
+            _save_rgba_image(resized, p_path, args.format)
+        return _relative_ref(p_path, ref_dir)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    written_files: list[Path] = []
+    written_schema = SCHEMA_VERSION
+
     if args.mode in ('nasa', 'procedural'):
         if args.mode == 'nasa':
             sat, rgba_u8 = decompose_nasa_mask(args.input)
@@ -1207,18 +2181,26 @@ def main() -> None:
             source_kind = 'procedural'
             source_label = args.source_label or f'MapZeta Procedural 3D Spherical Circulation (seed={args.seed})'
             seed_val = int(args.seed)
-        Image.fromarray(rgba_u8, mode='RGBA').save(out_path, format='PNG', compress_level=4)
+        if args.format == 'mzwx':
+            pkg_bytes, _ = encode_mzwx_v1(rgba_u8, None, quant_bits=quant_bits, predictor=args.predictor, deflate=True)
+            out_path.write_bytes(pkg_bytes)
+        else:
+            _save_rgba_image(rgba_u8, out_path, args.format)
+        written_files.append(out_path)
         if args.preview is not None:
             write_preview(sat, rgba_u8, args.preview, title_src)
-        preview_ref = save_preview_rgba(rgba_u8, out_path)
-        frame_entry: dict[str, Any] = {
-            'timeIso': args.time_iso,
-            'layer0': _relative_ref(out_path, manifest_path.parent),
-        }
+        preview_ref = save_preview_rgba(rgba_u8, out_path, manifest_path.parent)
+        frame_entry: dict[str, Any] = {'timeIso': args.time_iso}
+        if args.format == 'mzwx':
+            frame_entry['package'] = _relative_ref(out_path, manifest_path.parent)
+        else:
+            frame_entry['layer0'] = _relative_ref(out_path, manifest_path.parent)
         if preview_ref is not None:
             frame_entry['preview'] = preview_ref
+        if args.resolution_km is not None:
+            frame_entry['resolutionKm'] = float(args.resolution_km)
         if not args.no_manifest:
-            write_manifest(
+            written_schema = write_manifest(
                 manifest_path=manifest_path,
                 source_kind=source_kind,
                 source_label=source_label,
@@ -1231,7 +2213,7 @@ def main() -> None:
         last_u8 = rgba_u8
     else:
         region_tuple = tuple(float(v) for v in args.region) if args.region is not None else None
-        frames_data, layer1_scale = convert_netcdf_frames(
+        frames_data, layer1_scale, resolved_region = convert_netcdf_frames(
             src_path=args.input,
             time_index=args.time_index,
             all_times=args.all_times,
@@ -1242,55 +2224,93 @@ def main() -> None:
             precip_max_mm_hr=args.precip_max_mm_hr,
             lwp_max_kg_m2=args.lwp_max_kg_m2,
             wind_abs_max_mps=args.wind_abs_max_mps,
+            auto_inscribed_region=args.auto_inscribed_region,
+            global_fill_path=args.global_fill,
         )
         manifest_frames: list[dict[str, Any]] = []
         multi = len(frames_data) > 1
         sat = frames_data[0][3]
         last_u8 = frames_data[0][1]
+        ref_dir = (args.attach_manifest or manifest_path).parent
+        keyframe_state: dict[str, Any] | None = None
+        keyframe_idx: int | None = None
+
         for i, (time_iso, l0_u8, l1_u8, recon) in enumerate(frames_data):
-            frame_file = (
-                out_path.with_name(f'{out_path.stem}_t{i:04d}{out_path.suffix}') if multi else out_path
-            )
-            Image.fromarray(l0_u8, mode='RGBA').save(frame_file, format='PNG', compress_level=4)
+            frame_file = out_path.with_name(f'{out_path.stem}_t{i:04d}{out_path.suffix}') if multi else out_path
+            delta_base_idx: int | None = None
             l1_ref: str | None = None
-            if l1_u8 is not None:
-                l1_file = frame_file.with_name(f'{frame_file.stem}_l1{frame_file.suffix}')
-                Image.fromarray(l1_u8, mode='RGBA').save(l1_file, format='PNG', compress_level=4)
-                l1_ref = _relative_ref(l1_file, (args.attach_manifest or manifest_path).parent)
-            if region_tuple is not None:
-                ref_dir = (args.attach_manifest or manifest_path).parent
+            if args.format == 'mzwx':
+                use_delta = delta_gop > 1 and (i % delta_gop) != 0 and keyframe_state is not None
+                pkg_bytes, enc_state = encode_mzwx_v1(
+                    l0_u8,
+                    l1_u8,
+                    quant_bits=quant_bits,
+                    predictor=args.predictor,
+                    deflate=True,
+                    delta_base=keyframe_state if use_delta else None,
+                )
+                frame_file.write_bytes(pkg_bytes)
+                written_files.append(frame_file)
+                abs_frame_idx = (args.attach_frame_index + i) if args.attach_manifest is not None else i
+                if not use_delta:
+                    keyframe_state = enc_state
+                    keyframe_idx = abs_frame_idx
+                else:
+                    delta_base_idx = keyframe_idx
+            else:
+                _save_rgba_image(l0_u8, frame_file, args.format)
+                written_files.append(frame_file)
+                if l1_u8 is not None:
+                    l1_file = frame_file.with_name(f'{frame_file.stem}_l1{frame_file.suffix}')
+                    _save_rgba_image(l1_u8, l1_file, args.format)
+                    written_files.append(l1_file)
+                    l1_ref = _relative_ref(l1_file, ref_dir)
+
+            if resolved_region is not None:
                 reg_entry: dict[str, Any] = {
                     'id': args.region_id,
-                    'boundsDeg': list(region_tuple),
+                    'boundsDeg': list(resolved_region),
                     'featherDeg': float(args.feather_deg),
                     'priority': int(args.priority),
                     'width': int(l0_u8.shape[1]),
                     'height': int(l0_u8.shape[0]),
-                    'layer0': _relative_ref(frame_file, ref_dir),
                 }
-                if l1_ref is not None:
-                    reg_entry['layer1'] = l1_ref
+                if args.format == 'mzwx':
+                    reg_entry['package'] = _relative_ref(frame_file, ref_dir)
+                    if delta_base_idx is not None:
+                        reg_entry['deltaBase'] = delta_base_idx
+                else:
+                    reg_entry['layer0'] = _relative_ref(frame_file, ref_dir)
+                    if l1_ref is not None:
+                        reg_entry['layer1'] = l1_ref
+                if args.resolution_km is not None:
+                    reg_entry['resolutionKm'] = float(args.resolution_km)
                 if args.attach_manifest is not None:
                     _attach_region_to_manifest(args.attach_manifest, args.attach_frame_index + i, reg_entry)
                 else:
                     manifest_frames.append({'timeIso': time_iso, 'regions': [reg_entry]})
             else:
-                preview_ref = save_preview_rgba(l0_u8, frame_file)
-                f_entry: dict[str, Any] = {
-                    'timeIso': time_iso,
-                    'layer0': _relative_ref(frame_file, manifest_path.parent),
-                }
+                preview_ref = save_preview_rgba(l0_u8, frame_file, manifest_path.parent)
+                f_entry: dict[str, Any] = {'timeIso': time_iso}
+                if args.format == 'mzwx':
+                    f_entry['package'] = _relative_ref(frame_file, manifest_path.parent)
+                    if delta_base_idx is not None:
+                        f_entry['deltaBase'] = delta_base_idx
+                else:
+                    f_entry['layer0'] = _relative_ref(frame_file, manifest_path.parent)
+                    if l1_ref is not None:
+                        f_entry['layer1'] = l1_ref
                 if preview_ref is not None:
                     f_entry['preview'] = preview_ref
-                if l1_ref is not None:
-                    f_entry['layer1'] = l1_ref
+                if args.resolution_km is not None:
+                    f_entry['resolutionKm'] = float(args.resolution_km)
                 manifest_frames.append(f_entry)
             sat = recon
             last_u8 = l0_u8
         if args.preview is not None:
             write_preview(sat, last_u8, args.preview, f'Source: NetCDF {args.input.name}')
         if not args.no_manifest and args.attach_manifest is None:
-            write_manifest(
+            written_schema = write_manifest(
                 manifest_path=manifest_path,
                 source_kind='real-nwp',
                 source_label=args.source_label or f'NetCDF ({args.input.name})',
@@ -1304,10 +2324,14 @@ def main() -> None:
     elapsed = time.perf_counter() - t0
     f = last_u8.astype(np.float32) * (1.0 / 255.0)
     recon = 1.0 - (1.0 - f[..., 0]) * (1.0 - f[..., 1] * 0.80) * (1.0 - f[..., 2] * 0.66)
-    size_mb = out_path.stat().st_size / (1024.0 * 1024.0) if out_path.exists() else 0.0
-    print(f'Wrote {out_path} ({last_u8.shape[1]}x{last_u8.shape[0]} RGBA8, {size_mb:.2f} MB) in {elapsed:.2f}s')
+    total_bytes = sum(p.stat().st_size for p in written_files if p.exists())
+    size_mb = total_bytes / (1024.0 * 1024.0)
+    print(
+        f'Wrote {len(written_files)} file(s) [{args.format}] ({last_u8.shape[1]}x{last_u8.shape[0]} RGBA8, '
+        f'{size_mb:.2f} MB total) in {elapsed:.2f}s'
+    )
     if not args.no_manifest and args.attach_manifest is None:
-        print(f'Wrote manifest {manifest_path} ({SCHEMA_VERSION})')
+        print(f'Wrote manifest {manifest_path} ({written_schema})')
     elif args.attach_manifest is not None:
         print(f'Attached region "{args.region_id}" to {args.attach_manifest}')
     for i, name in enumerate(['CL(R)', 'CM(G)', 'CH(B)', 'CONV(A)']):

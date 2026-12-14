@@ -617,11 +617,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
     if (!configuration.clouds.enabled || cloudMaterialChanged || previous.mediumKey !== resolved.mediumKey) {
       this._clouds.cancelPending();
     }
-    if (
-      !configuration.clouds.enabled ||
-      configuration.clouds.unified === undefined ||
-      cloudMaterialChanged
-    ) {
+    if (!configuration.clouds.enabled || configuration.clouds.unified === undefined || cloudMaterialChanged) {
       this._unifiedClouds.cancelPending();
     }
     if (structural) {
@@ -1671,6 +1667,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
           configuration.unified,
           configuration.globalMap.longitudeOffsetDegrees
         );
+        record.unifiedClouds.pass.setWeatherFrame?.(configuration.globalMap.frameIndex);
       }
       return;
     }
