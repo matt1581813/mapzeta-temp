@@ -226,6 +226,12 @@ export class NativePageStore {
     }
     if (request.action === 'pickFeature')
       return { kind: 'feature', identity: await this._features.read(request, signal) };
+    if (request.action === 'resolveFeatureTargets') {
+      return { kind: 'featureTargets', results: await this._features.resolveTargets(request, signal) };
+    }
+    if (request.action === 'readFeaturePages') {
+      return { kind: 'featurePages', pages: await this._features.readPages(request, signal) };
+    }
     if (request.action === 'readPreparedBlock') {
       return { kind: 'preparedBlock', bytes: await loadNativePreparedBlock(request.block, signal) };
     }

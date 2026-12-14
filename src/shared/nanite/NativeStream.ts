@@ -29,18 +29,63 @@ export interface NativeStreamPageRequest {
 }
 
 /** Direct Scene/Resource operations. Page keys retain the original sidecar SHA across both startup formats. */
-export interface FeatureLookup {
-  readonly action: 'pickFeature';
+export interface FeatureDescriptor {
   readonly token: string;
   readonly url: string;
   readonly total: number;
   readonly length: number;
+}
+export interface FeatureLookup extends FeatureDescriptor {
+  readonly action: 'pickFeature';
   readonly geometry: number;
   readonly component: number;
   readonly page: number;
   readonly cluster: number;
   readonly triangle: number;
   readonly vertex: number;
+}
+export type FeatureTargetQuery =
+  | { readonly kind: 'feature'; readonly featureId: number | bigint }
+  | {
+      readonly kind: 'primitive';
+      readonly sourcePrimitive: number;
+      readonly sourceMesh?: number | undefined;
+    };
+export interface FeatureResolveTargetsRequest extends FeatureDescriptor {
+  readonly action: 'resolveFeatureTargets';
+  readonly queries: readonly FeatureTargetQuery[];
+}
+export interface FeatureTargetMatch {
+  readonly set: number;
+  readonly setKind: 0 | 1;
+  readonly localId: number;
+  readonly localCount: number;
+  readonly constantComponents: readonly number[];
+  readonly constantGeometries: readonly number[];
+  readonly pagedGeometries: readonly number[];
+}
+export interface FeatureTargetResolution {
+  readonly matches: readonly FeatureTargetMatch[];
+}
+export interface FeaturePageSelector {
+  readonly geometry: number;
+  readonly page: number;
+  readonly set: number;
+}
+export interface FeatureReadPagesRequest extends FeatureDescriptor {
+  readonly action: 'readFeaturePages';
+  readonly pages: readonly FeaturePageSelector[];
+}
+export interface DecodedFeaturePage {
+  readonly geometry: number;
+  readonly page: number;
+  readonly set: number;
+  readonly version: 1 | 2;
+  readonly localCount: number;
+  /** Decoded 4-byte aligned MZFT page bytes, or undefined when this (geometry, page, set) has no page record. */
+  readonly bytes: ArrayBuffer | undefined;
+  /** Optional geometry-level constant localId when the page has no explicit per-cluster table. */
+  readonly constantLocalId: number | undefined;
 }
 export interface FeatureIdentity {
   readonly featureId?: number | bigint;
@@ -50,6 +95,8 @@ export interface FeatureIdentity {
 }
 export type NativeStreamRequest =
   | FeatureLookup
+  | FeatureResolveTargetsRequest
+  | FeatureReadPagesRequest
   | NativeStreamOpen
   | NativeStreamPageRequest
   | { readonly action: 'preparePages'; readonly pages: readonly NativeStreamPageRequest[] }
@@ -104,6 +151,8 @@ type NativeStreamSingleResult =
   | NativeStreamPageResult
   | PreparedPages
   | { readonly kind: 'feature'; readonly identity: FeatureIdentity }
+  | { readonly kind: 'featureTargets'; readonly results: readonly FeatureTargetResolution[] }
+  | { readonly kind: 'featurePages'; readonly pages: readonly DecodedFeaturePage[] }
   | { readonly kind: 'preparedBlock'; readonly bytes: ArrayBuffer }
   | { readonly kind: 'closed'; readonly key: string }
   | { readonly kind: 'preparedCatalog'; readonly key: string; readonly count: number };
@@ -157,6 +206,7 @@ export function readNativeStreamRequest(value: unknown): NativeStreamRequest {
       'withRouting',
       'keep',
       'pages',
+      'queries',
       'block',
     ]),
     'native stream'
@@ -190,6 +240,72 @@ export function readNativeStreamRequest(value: unknown): NativeStreamRequest {
       cluster: numeric('cluster'),
       triangle: numeric('triangle'),
       vertex: numeric('vertex'),
+    };
+  }
+  if (d.action === 'resolveFeatureTargets') {
+    const total = _integer(d.total, 0xffffffff),
+      length = _integer(d.length, 0xffffffff);
+    if (length < 56 || length > total) throw new RangeError('Invalid MZFT directory length.');
+    if (!Array.isArray(d.queries) || d.queries.length === 0 || d.queries.length > 65_536) {
+      throw new RangeError('Invalid MZFT target query batch.');
+    }
+    const queries: FeatureTargetQuery[] = d.queries.map((item) => {
+      const q = captureResourceFields(
+        item,
+        new Set(['kind', 'featureId', 'sourcePrimitive', 'sourceMesh']),
+        'MZFT target query'
+      );
+      if (q.kind === 'feature') {
+        const fid = q.featureId;
+        if (
+          (typeof fid === 'number' && (!Number.isSafeInteger(fid) || fid < 0)) ||
+          (typeof fid === 'bigint' && (fid < 0n || fid > 0xffffffffffffffffn)) ||
+          (typeof fid !== 'number' && typeof fid !== 'bigint')
+        ) {
+          throw new RangeError('Invalid MZFT featureId query.');
+        }
+        return { kind: 'feature' as const, featureId: fid };
+      }
+      if (q.kind === 'primitive') {
+        return {
+          kind: 'primitive' as const,
+          sourcePrimitive: _integer(q.sourcePrimitive, 0xffffffff),
+          ...(q.sourceMesh === undefined ? {} : { sourceMesh: _integer(q.sourceMesh, 0xffffffff) }),
+        };
+      }
+      throw new TypeError('Invalid MZFT target query kind.');
+    });
+    return {
+      action: 'resolveFeatureTargets',
+      token: _key(d.token),
+      url: new URL(_key(d.url)).href,
+      total,
+      length,
+      queries,
+    };
+  }
+  if (d.action === 'readFeaturePages') {
+    const total = _integer(d.total, 0xffffffff),
+      length = _integer(d.length, 0xffffffff);
+    if (length < 56 || length > total) throw new RangeError('Invalid MZFT directory length.');
+    if (!Array.isArray(d.pages) || d.pages.length === 0 || d.pages.length > 4096) {
+      throw new RangeError('Invalid MZFT feature page batch.');
+    }
+    const pages: FeaturePageSelector[] = d.pages.map((item) => {
+      const p = captureResourceFields(item, new Set(['geometry', 'page', 'set']), 'MZFT page selector');
+      return {
+        geometry: _integer(p.geometry, 0xffffffff),
+        page: _integer(p.page, 0xffffffff),
+        set: _integer(p.set, 0xffffffff),
+      };
+    });
+    return {
+      action: 'readFeaturePages',
+      token: _key(d.token),
+      url: new URL(_key(d.url)).href,
+      total,
+      length,
+      pages,
     };
   }
   if (d.action === 'mountPreparedRoots') {
@@ -273,12 +389,31 @@ export function readNativeStreamResult(value: unknown): NativeStreamResult {
       'data',
       'count',
       'rows',
+      'results',
+      'pages',
       'bytes',
     ]),
     'native stream result'
   );
   if (d.kind === 'feature' && d.identity !== null && typeof d.identity === 'object') {
     return { kind: 'feature', identity: d.identity as FeatureIdentity };
+  }
+  if (d.kind === 'featureTargets' && Array.isArray(d.results)) {
+    return { kind: 'featureTargets', results: d.results as readonly FeatureTargetResolution[] };
+  }
+  if (d.kind === 'featurePages' && Array.isArray(d.pages)) {
+    for (const item of d.pages) {
+      const p = item as Partial<DecodedFeaturePage>;
+      if (
+        p === null ||
+        typeof p !== 'object' ||
+        (p.bytes !== undefined && !(p.bytes instanceof ArrayBuffer)) ||
+        (p.version !== 1 && p.version !== 2)
+      ) {
+        throw new TypeError('Invalid transferred MZFT feature page.');
+      }
+    }
+    return { kind: 'featurePages', pages: d.pages as readonly DecodedFeaturePage[] };
   }
   if (d.kind === 'preparedBlock' && d.bytes instanceof ArrayBuffer) {
     return { kind: 'preparedBlock', bytes: d.bytes };

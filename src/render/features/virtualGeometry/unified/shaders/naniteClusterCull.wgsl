@@ -18,6 +18,8 @@ struct CullFrame {
   arenaOffsets: vec4u,
   arenaOffsets2: vec4u,
   hzbDims: array<vec4u, 4>,
+  // x: outlineRefsWord, y: maxOutlineClusters, z: reserved, w: reserved
+  outlineInfo: vec4u,
 }
 
 struct ClusterRecord {
@@ -55,9 +57,11 @@ var<workgroup> wgTriTotals: array<atomic<u32>, 5>;
 var<workgroup> wgAccMask: array<atomic<u32>, 2>;
 var<workgroup> wgPostMask: array<atomic<u32>, 2>;
 var<workgroup> wgGlassMask: array<atomic<u32>, 2>;
+var<workgroup> wgOutlineMask: array<atomic<u32>, 2>;
 var<workgroup> wgAccBase: u32;
 var<workgroup> wgPostBase: u32;
 var<workgroup> wgGlassBase: u32;
+var<workgroup> wgOutlineBase: u32;
 
 fn sFloat(wordIdx: u32) -> f32 {
   return bitcast<f32>(staticScene[wordIdx]);
@@ -80,6 +84,7 @@ fn initWgStats(lane: u32) {
     atomicStore(&wgAccMask[lane], 0u);
     atomicStore(&wgPostMask[lane], 0u);
     atomicStore(&wgGlassMask[lane], 0u);
+    atomicStore(&wgOutlineMask[lane], 0u);
   }
   workgroupBarrier();
 }
@@ -203,10 +208,16 @@ fn cullClustersMain(
   var acceptOpaque = false;
   var acceptPost = false;
   var acceptGlass = false;
+  var acceptOutline = false;
   var packedX = 0u;
   var packedY = 0u;
+  var glassPackedX = 0u;
+  var glassPackedY = 0u;
+  var outlinePackedX = 0u;
+  var outlinePackedY = 0u;
   var acceptBin = 0u;
   var acceptTri = 0u;
+  var glassTri = 0u;
   var candVisInst = 0u;
   var candLocalCluster = 0u;
   var candInstBase = 0u;
@@ -223,21 +234,18 @@ fn cullClustersMain(
       let instFlags = visibleInstances.data[instBase + 50u];
       let cullMode = instFlags & 3u;
       let isBlend = (instFlags & 4u) != 0u;
+      let isAlphaZero = (instFlags & 8u) != 0u;
+      let isMixed = (instFlags & 16u) != 0u;
+      let hasOutline = (instFlags & 32u) != 0u;
       let rec = clusterDirectory[clusterSlot];
       let triCount = (rec.packedBankCounts >> 8u) & 0xffu;
 
-      if (isBlend) {
-        if ((cf.sceneBases.w & 4u) != 0u && (instFlags & 8u) == 0u) {
-          acceptGlass = true;
-          packedX = clusterSlot;
-          packedY = visInstIdx;
-          candInstBase = instBase;
-          candPg = pg;
-          acceptTri = triCount;
-          atomicOr(&wgGlassMask[lane >> 5u], 1u << (lane & 31u));
-        }
-      } else {
-        atomicAdd(&wgTriTotals[0u], triCount);
+      let wantsGlass = (isBlend || isMixed) && (cf.sceneBases.w & 4u) != 0u && (!isAlphaZero || isMixed);
+      let wantsOpaque = (!isBlend || isMixed) && (!isAlphaZero || isMixed);
+      let wantsOutline = (cf.sceneBases.w & 128u) != 0u && hasOutline;
+
+      var frustumVisible = true;
+      if (wantsOpaque || wantsOutline) {
         let currOrigin = vVec4(instBase);
         let currCol0 = vVec4(instBase + 4u);
         let currCol1 = vVec4(instBase + 8u);
@@ -252,7 +260,30 @@ fn cullClustersMain(
           false,
           true
         );
-        if (frustumBox.x == 0u) {
+        frustumVisible = frustumBox.x == 0u;
+      }
+
+      if (wantsOutline && frustumVisible) {
+        let instanceId = bitcast<u32>(vVec4(instBase + 40u).w);
+        acceptOutline = true;
+        outlinePackedX = clusterSlot;
+        outlinePackedY = instanceId;
+        atomicOr(&wgOutlineMask[lane >> 5u], 1u << (lane & 31u));
+      }
+
+      if (wantsGlass && frustumVisible) {
+        acceptGlass = true;
+        glassPackedX = clusterSlot;
+        glassPackedY = visInstIdx;
+        candInstBase = instBase;
+        candPg = pg;
+        glassTri = triCount;
+        atomicOr(&wgGlassMask[lane >> 5u], 1u << (lane & 31u));
+      }
+
+      if (wantsOpaque) {
+        atomicAdd(&wgTriTotals[0u], triCount);
+        if (frustumVisible) {
           var occluded = false;
           if ((cf.sceneBases.w & 2u) != 0u) {
             let hzbOrigin = vVec4(instBase + 16u);
@@ -302,6 +333,8 @@ fn cullClustersMain(
   let p1 = atomicLoad(&wgPostMask[1u]);
   let g0 = atomicLoad(&wgGlassMask[0u]);
   let g1 = atomicLoad(&wgGlassMask[1u]);
+  let o0 = atomicLoad(&wgOutlineMask[0u]);
+  let o1 = atomicLoad(&wgOutlineMask[1u]);
 
   if (lane == 0u) {
     var selUsed = 0u;
@@ -335,6 +368,10 @@ fn cullClustersMain(
       selUsed += writtenGlass;
       selOverflow += glassTotal - writtenGlass;
     }
+    let outlineTotal = countOneBits(o0) + countOneBits(o1);
+    if (outlineTotal > 0u) {
+      wgOutlineBase = atomicAdd(&hzbState[6u], outlineTotal);
+    }
     if (selUsed > 0u) {
       atomicAdd(&selectionState[0u], selUsed);
     }
@@ -360,17 +397,26 @@ fn cullClustersMain(
       workArena.data[pWord] = candVisInst;
       workArena.data[pWord + 1u] = candLocalCluster | 0x80000000u;
     }
-  } else if (acceptGlass) {
+  }
+  if (acceptGlass) {
     let gSlot = wgGlassBase + ballotPrefix64(g0, g1, lane);
     if (gSlot < cf.counts0.w) {
       let gWord = cf.arenaOffsets2.y + gSlot * 2u;
-      workArena.data[gWord] = packedX;
-      workArena.data[gWord + 1u] = packedY;
+      workArena.data[gWord] = glassPackedX;
+      workArena.data[gWord + 1u] = glassPackedY;
       if ((cf.sceneBases.w & 64u) != 0u) {
         let reqAbsBase = cf.stateBases.x + visibleInstances.data[candInstBase + 48u];
         atomicOr(&selectionState[reqAbsBase + (candPg >> 4u)], 2u << ((candPg & 15u) * 2u));
       }
-      atomicAdd(&wgTriTotals[3u], acceptTri);
+      atomicAdd(&wgTriTotals[3u], glassTri);
+    }
+  }
+  if (acceptOutline) {
+    let oSlot = wgOutlineBase + ballotPrefix64(o0, o1, lane);
+    if (oSlot < cf.outlineInfo.y) {
+      let oWord = cf.outlineInfo.x + oSlot * 2u;
+      workArena.data[oWord] = outlinePackedX;
+      workArena.data[oWord + 1u] = outlinePackedY;
     }
   }
 
@@ -414,7 +460,7 @@ fn cullPostAndGlass(
     if (valid) {
       let instBase = visInstIdx * 52u;
       let instFlags = visibleInstances.data[instBase + 50u];
-      if ((instFlags & 4u) == 0u) {
+      if ((instFlags & 4u) == 0u || (instFlags & 16u) != 0u) {
         let rec = clusterDirectory[clusterSlot];
         let currOrigin = vVec4(instBase);
         let currCol0 = vVec4(instBase + 4u);

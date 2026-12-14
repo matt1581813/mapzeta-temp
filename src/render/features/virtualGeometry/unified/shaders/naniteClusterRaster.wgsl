@@ -1,5 +1,5 @@
 // Unified Nanite cluster vertex puller for compact bit-packed/f32 + UE5.9 native strip chunks.
-// Prepended with translateHighLowRelativeToEye.wgsl.
+// Prepended with translateHighLowRelativeToEye.wgsl and naniteFeatureStyle.wgsl.
 struct ClusterRecord {
   aabbMin: vec3f,
   chunkWordOffset: u32,
@@ -7,8 +7,8 @@ struct ClusterRecord {
   packedBankCounts: u32,
   ownerPageSlot: u32,
   pageLocalCluster: u32,
-  reserved0: u32,
-  reserved1: u32,
+  featureMeta: u32,
+  featureDataByteOffset: u32,
 }
 
 struct InstanceRecord {
@@ -30,7 +30,7 @@ struct RasterFrame {
   previousCameraLow: vec4f,
   // XY: current raster jitter, Z: HDR scale, W: 0/1/2 for invalid/stable/rebuilt.
   options: vec4f,
-  // X: transformStride (previous transforms live at [X, 2*X)), Y: totalBins per phase.
+  // X: transformStride (previous transforms live at [X, 2*X)), Y: totalBins per phase, Z: frameSerial.
   frameInfo: vec4u,
 }
 
@@ -42,6 +42,7 @@ struct RasterFrame {
 @group(0) @binding(5) var<storage, read> transforms: array<mat4x4f>;
 @group(1) @binding(0) var<uniform> modelView: ModelView;
 @group(2) @binding(0) var<uniform> rasterFrame: RasterFrame;
+@group(2) @binding(1) var<storage, read> featureStyleArena: array<u32>;
 
 struct RasterVertex {
   @builtin(position) position: vec4f,
@@ -217,9 +218,35 @@ fn drawCluster(@builtin(instance_index) instance: u32, @builtin(vertex_index) ve
   let stripWordOffset = chunkBank[rec.chunkWordOffset + 7u];
   let triIdx = corner / 3u;
   let tri = decodeStripTriangle(rec.chunkWordOffset + stripWordOffset, triCount, triIdx);
+  let isGlassBin = (vertex >> 9u) >= rasterFrame.frameInfo.y * 2u;
+  var styleOff = 0u;
+  if (
+    (inst.info.z & (NANITE_INST_FLAG_INSTANCE_STYLE | NANITE_INST_FLAG_FEATURE_STYLE | NANITE_INST_FLAG_MIXED_TRANSLUCENT)) != 0u
+  ) {
+    styleOff = resolveNaniteStyleOffset(
+      inst.info.y,
+      inst.info.z,
+      inst.info.w,
+      rec.featureMeta,
+      rec.featureDataByteOffset,
+      triIdx,
+      tri.x
+    );
+    let keep = select(
+      isNaniteStyleOpaqueDrawable(inst.info.z, styleOff),
+      isNaniteStyleGlassDrawable(inst.info.z, inst.color.a, styleOff),
+      isGlassBin
+    );
+    if (!keep) {
+      return RasterVertex(vec4f(2.0, 0.0, 0.0, 1.0), vec4f(0.0));
+    }
+  }
   let localV = tri[corner - triIdx * 3u];
   let localPos = readLocalPosition(rec.chunkWordOffset, hdr0, localV);
-  return RasterVertex(clusterClip(inst, localPos), clusterColor(inst));
+  return RasterVertex(
+    clusterClip(inst, localPos),
+    evaluateNaniteStyleColor(inst.color, styleOff, rasterFrame.options.z)
+  );
 }
 
 @fragment
@@ -246,11 +273,32 @@ fn drawTemporalCluster(
   let stripWordOffset = chunkBank[rec.chunkWordOffset + 7u];
   let triIdx = corner / 3u;
   let tri = decodeStripTriangle(rec.chunkWordOffset + stripWordOffset, triCount, triIdx);
+  var styleOff = 0u;
+  var styleDirty = false;
+  if (
+    (inst.info.z & (NANITE_INST_FLAG_INSTANCE_STYLE | NANITE_INST_FLAG_FEATURE_STYLE | NANITE_INST_FLAG_MIXED_TRANSLUCENT)) != 0u
+  ) {
+    styleOff = resolveNaniteStyleOffset(
+      inst.info.y,
+      inst.info.z,
+      inst.info.w,
+      rec.featureMeta,
+      rec.featureDataByteOffset,
+      triIdx,
+      tri.x
+    );
+    if (!isNaniteStyleOpaqueDrawable(inst.info.z, styleOff)) {
+      return TemporalRasterVertex(vec4f(2.0, 0.0, 0.0, 1.0), vec4f(0.0), vec4f(0.0), vec4f(0.0));
+    }
+    if (styleOff != 0u && rasterFrame.frameInfo.z != 0u) {
+      styleDirty = featureStyleArena[styleOff + 10u] == rasterFrame.frameInfo.z;
+    }
+  }
   let localV = tri[corner - triIdx * 3u];
   let localPos = readLocalPosition(rec.chunkWordOffset, hdr0, localV);
   let clip = clusterClip(inst, localPos);
   var prior = vec4f(0.0);
-  if (rasterFrame.options.w > 0.0 && (rasterFrame.options.w == 1.0 || !newlySelected)) {
+  if (!styleDirty && rasterFrame.options.w > 0.0 && (rasterFrame.options.w == 1.0 || !newlySelected)) {
     let relativeOrigin = translateHighLowRelativeToEye(
       inst.anchorHigh.xyz,
       inst.anchorLow.xyz,
@@ -260,7 +308,12 @@ fn drawTemporalCluster(
     prior = transforms[rasterFrame.frameInfo.x + inst.info.x] * vec4f(localPos, 0.0) +
       rasterFrame.previousRelativeViewProjection * vec4f(relativeOrigin, 1.0);
   }
-  return TemporalRasterVertex(clip, clusterColor(inst), clip, prior);
+  return TemporalRasterVertex(
+    clip,
+    evaluateNaniteStyleColor(inst.color, styleOff, rasterFrame.options.z),
+    clip,
+    prior
+  );
 }
 
 @fragment

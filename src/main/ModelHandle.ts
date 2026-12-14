@@ -1,5 +1,11 @@
 import { readModelTransformPatch } from '../shared/protocol/ModelProtocol.js';
 import type { ModelSnapshot } from '../shared/protocol/ModelProtocol.js';
+import {
+  readModelFeatureStyleEntries,
+  readModelStyleTargets,
+  type ModelFeatureStyleEntry,
+  type ModelStyleTarget,
+} from '../shared/protocol/ModelStyleProtocol.js';
 import type { Matrix4 } from '@cesium/core';
 import type { SceneWorkerClient } from './bridge/SceneWorkerClient.js';
 
@@ -67,6 +73,31 @@ export class ModelHandle {
     });
     this.adopt(result);
     return this._snapshot;
+  }
+  /**
+   * Apply incremental style patches (show, color, alpha, highlight, outline) to targets within this model.
+   * Accepts direct ScenePickResult hits as well as explicit feature, primitive, component, or model targets.
+   * @param entries Non-empty array of target + patch (or null to clear that target).
+   * @throws TypeError/RangeError for malformed entries or mismatched modelId, or Worker/channel failure.
+   */
+  async setFeatureStyles(entries: readonly ModelFeatureStyleEntry[]): Promise<void> {
+    this._bridge.requireLive();
+    const normalized = readModelFeatureStyleEntries(entries, this.id);
+    await this._bridge.request({ type: 'setModelFeatureStyles', entries: normalized });
+  }
+  /**
+   * Clear style overrides on specific targets within this model, or clear all overrides on this model when omitted.
+   * @param targets Optional targets to clear; omit to clear all styles belonging to this model.
+   * @throws TypeError/RangeError for malformed targets or Worker/channel failure.
+   */
+  async clearFeatureStyles(targets?: readonly ModelStyleTarget[]): Promise<void> {
+    this._bridge.requireLive();
+    const normalized = targets === undefined ? undefined : readModelStyleTargets(targets, this.id);
+    await this._bridge.request({
+      type: 'clearModelFeatureStyles',
+      modelId: this.id,
+      ...(normalized === undefined ? {} : { targets: normalized }),
+    });
   }
   /**
    * @returns Explicit Worker model state.

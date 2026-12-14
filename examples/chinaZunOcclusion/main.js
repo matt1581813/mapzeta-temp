@@ -1,5 +1,6 @@
 import { Cartesian3, Matrix4, Transforms, Viewer } from '/mapzeta.js';
 import { attachDrawHud } from './hud.js';
+import { attachStylePanel } from './stylePanel.js';
 
 const status = document.querySelector('#status');
 async function main() {
@@ -33,6 +34,9 @@ async function main() {
     antiAliasingConfiguration: { mode: 'taa' },
   });
   const hud = attachDrawHud(viewer, document.body);
+  const stylePanel = attachStylePanel(viewer, document.body, (message) => {
+    status.textContent = message;
+  });
   const response = await fetch('/manifest.json');
   if (!response.ok) throw Error('模型清单读取失败 ' + response.status);
   const { models } = await response.json();
@@ -43,15 +47,24 @@ async function main() {
   }
   status.textContent = '点击构件查看来源';
   let selection = 0;
+  let pointerDown;
+  viewer.canvas.addEventListener('pointerdown', (event) => {
+    pointerDown = { x: event.clientX, y: event.clientY };
+  });
   viewer.canvas.addEventListener('click', async (event) => {
+    if (pointerDown && Math.hypot(event.clientX - pointerDown.x, event.clientY - pointerDown.y) > 5) {
+      return;
+    }
     const current = ++selection;
     const rect = viewer.canvas.getBoundingClientRect();
     try {
       const hit = await viewer.scene.pick({ x: event.clientX - rect.left, y: event.clientY - rect.top });
       if (current !== selection) return;
+      stylePanel.setPickedHit(hit);
       status.textContent = hit
         ? [
             '模型 ' + hit.modelId,
+            hit.component === undefined ? undefined : '构件 ' + hit.component,
             hit.featureId === undefined ? undefined : 'Feature ID ' + hit.featureId,
             hit.sourceMesh === undefined ? undefined : 'Mesh ' + hit.sourceMesh,
             hit.sourcePrimitive === undefined ? '几何 ' + hit.geometry : 'primitive ' + hit.sourcePrimitive,
@@ -122,6 +135,7 @@ async function main() {
       clearTimeout(timer);
       motionRevision++;
       hud.destroy();
+      stylePanel.destroy();
       void viewer.destroy();
     },
     { once: true }

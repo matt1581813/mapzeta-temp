@@ -23,13 +23,19 @@ import {
 } from '../../../../shared/nanite/MzttTile.js';
 import type { NativePreparedBlock } from '../../../../shared/nanite/NativePreparedRoots.js';
 import type {
+  FeatureDescriptor,
   NativePreparedPageRoutes,
   NativeStreamPageRequest,
   NativeStreamPageResult,
   NativeStreamResult,
 } from '../../../../shared/nanite/NativeStream.js';
+import type {
+  NormalizedModelFeatureStyleEntry,
+  NormalizedModelStyleTarget,
+} from '../../../../shared/protocol/ModelStyleProtocol.js';
 import type { NaniteDrawSample } from '../../../../shared/protocol/SceneProtocol.js';
 import { ModelViewUniforms } from '../../model/ModelViewUniforms.js';
+import type { OutlineGroupRegistry } from '../../model/OutlineGroupRegistry.js';
 import { StaticModelProgram } from '../../model/StaticModelProgram.js';
 import type { PickDraws } from '../../picking/PickPass.js';
 import type { TemporalGeometry } from '../../temporalReconstruction/TemporalGeometry.js';
@@ -39,8 +45,10 @@ import type { ResolveMztt } from '../mztt/MzttPick.js';
 import type { MzttDetailCandidate, TileComponent } from '../mztt/readTilePlacement.js';
 import type { ResidentTile } from '../mztt/TileGpuResidency.js';
 import { NaniteCullPipeline, type NaniteCullViewInput } from './NaniteCullPipeline.js';
+import { NaniteFeatureStylePool } from './NaniteFeatureStylePool.js';
 import { NaniteFeedback, type NaniteFeedbackCallbacks } from './NaniteFeedback.js';
 import { NaniteHzbPyramid } from './NaniteHzbPyramid.js';
+import { NaniteStyleController, type StyleMutationOutcome, type StyleResidentPageInfo } from './NaniteStyleController.js';
 import {
   NANITE_BINS_PER_BANK,
   NANITE_DEFAULT_MAX_BYTES,
@@ -115,6 +123,7 @@ interface ResidentDetailPage {
 interface UnifiedFineEntry {
   readonly tile: MountedTile;
   readonly row: number;
+  readonly geometry: number;
   readonly placements: UnifiedPlacement[];
   readonly pageOwner: NanitePoolPageOwner;
   score: number;
@@ -135,16 +144,21 @@ interface UnifiedFineEntry {
 }
 
 interface MountedTile {
+  readonly modelId: number | undefined;
   readonly request: MzttReadRequest;
   readonly catalog: NativePreparedBlock | undefined;
   readonly pickResolve: ResolveMztt;
   readonly loader: NaniteLoaderGroup;
   readonly bootResources: NaniteResourceHandle[];
   readonly bootPages: ResidentPageHandle[];
+  readonly bootPageByGeom: Map<number, ResidentPageHandle>;
   readonly bootInstances: {
+    readonly component: number;
+    readonly geometry: number;
     readonly handle: NaniteInstanceHandle;
     readonly blend: boolean;
-    readonly fineEntry?: UnifiedFineEntry | undefined;
+    readonly alpha: number;
+    fineEntry?: UnifiedFineEntry | undefined;
   }[];
   readonly fineEntries: UnifiedFineEntry[];
   readonly fineByRow: Map<number, UnifiedFineEntry>;
@@ -162,6 +176,8 @@ interface ReadyDetailItem {
 }
 
 export interface UnifiedMountTileOptions {
+  readonly modelId?: number;
+  readonly featureDescriptor?: FeatureDescriptor | undefined;
   readonly prepared: PreparedMzttTile;
   readonly request: MzttReadRequest;
   readonly catalog: NativePreparedBlock | undefined;
@@ -236,6 +252,7 @@ export class NaniteUnifiedRuntime {
   private _lastActiveRev = -1;
   private _lastCapRev = -1;
   private _lastBankRev = -1;
+  private _lastStyleRev = -1;
   private _baseView: FrameView | undefined;
   private _rasterView: FrameView | undefined;
 
@@ -303,25 +320,42 @@ export class NaniteUnifiedRuntime {
     },
   };
 
+  private readonly _styles: NaniteStyleController;
+
   private constructor(
     private readonly _backend: WebGPUBackend,
     private readonly _resources: ResourceClient,
     private readonly _pool: NanitePagePool,
     private readonly _scene: NaniteSceneTable,
+    private readonly _stylePool: NaniteFeatureStylePool,
     private readonly _cull: NaniteCullPipeline,
     private readonly _raster: NaniteRasterPass,
     private readonly _vis: NaniteVisibilityPass,
     private readonly _hzb: NaniteHzbPyramid,
     private readonly _feedback: NaniteFeedback,
     private readonly _viewUniforms: ModelViewUniforms
-  ) {}
+  ) {
+    this._styles = new NaniteStyleController(
+      _stylePool,
+      _pool,
+      _scene,
+      _resources,
+      () => _backend.frameSubmissionSerial + 1,
+      (outcome) => this._applyStyleMutationOutcome(outcome)
+    );
+  }
 
-  static async create(backend: WebGPUBackend, resources: ResourceClient): Promise<NaniteUnifiedRuntime> {
+  static async create(
+    backend: WebGPUBackend,
+    resources: ResourceClient,
+    outlines?: OutlineGroupRegistry
+  ): Promise<NaniteUnifiedRuntime> {
     if (backend.buffers === undefined) {
       backend.initializeBufferManager(nativeModelBufferManagerOptions);
     }
     const pool = await NanitePagePool.create(backend, { maxBytes: NANITE_DEFAULT_MAX_BYTES });
     let scene: NaniteSceneTable | undefined;
+    let stylePool: NaniteFeatureStylePool | undefined;
     let cull: NaniteCullPipeline | undefined;
     let raster: NaniteRasterPass | undefined;
     let vis: NaniteVisibilityPass | undefined;
@@ -330,6 +364,7 @@ export class NaniteUnifiedRuntime {
     let viewUniforms: ModelViewUniforms | undefined;
     try {
       scene = NaniteSceneTable.create(backend, { maxBanks: pool.geometry.maxBanks });
+      stylePool = new NaniteFeatureStylePool(backend, outlines);
       cull = await NaniteCullPipeline.create(backend, { maxBanks: pool.geometry.maxBanks });
       raster = await NaniteRasterPass.create(backend, pool);
       vis = await NaniteVisibilityPass.create(backend, pool);
@@ -341,6 +376,7 @@ export class NaniteUnifiedRuntime {
         resources,
         pool,
         scene,
+        stylePool,
         cull,
         raster,
         vis,
@@ -357,6 +393,7 @@ export class NaniteUnifiedRuntime {
       vis?.destroy();
       raster?.destroy();
       cull?.destroy();
+      stylePool?.destroy();
       scene?.destroy();
       pool.destroy();
       throw error;
@@ -374,7 +411,72 @@ export class NaniteUnifiedRuntime {
   }
 
   get hasGlass(): boolean {
-    return this._visibleGlassCount > 0;
+    return this._visibleGlassCount > 0 || this._styles.dynamicGlassCount > 0;
+  }
+
+  get hasActiveOutlines(): boolean {
+    return this._styles.hasActiveOutlines;
+  }
+
+  get stylePool(): NaniteFeatureStylePool {
+    return this._stylePool;
+  }
+
+  get pagePool(): NanitePagePool {
+    return this._pool;
+  }
+
+  get sceneTable(): NaniteSceneTable {
+    return this._scene;
+  }
+
+  get cullPipeline(): NaniteCullPipeline {
+    return this._cull;
+  }
+
+  get viewUniforms(): ModelViewUniforms {
+    return this._viewUniforms;
+  }
+
+  hasStyledModel(modelId: number): boolean {
+    return this._styles.hasModel(modelId);
+  }
+
+  async applyModelFeatureStyles(
+    modelId: number,
+    entries: readonly NormalizedModelFeatureStyleEntry[]
+  ): Promise<boolean> {
+    if (this._closed || !this._styles.hasModel(modelId)) {
+      return false;
+    }
+    const outcome = await this._styles.applyEntries(modelId, entries);
+    this._applyStyleMutationOutcome(outcome);
+    return true;
+  }
+
+  async clearModelFeatureStyles(
+    modelId: number,
+    targets?: readonly NormalizedModelStyleTarget[]
+  ): Promise<boolean> {
+    if (this._closed || !this._styles.hasModel(modelId)) {
+      return false;
+    }
+    const outcome = await this._styles.clearModel(modelId, targets);
+    this._applyStyleMutationOutcome(outcome);
+    return true;
+  }
+
+  private _applyStyleMutationOutcome(outcome: StyleMutationOutcome): void {
+    if (outcome.occlusionDirty) {
+      this._hasHzbHistory = false;
+      this._cull.invalidateCommittedHistory();
+      this._forceReselect = true;
+      this.clusterOcclusionRevision++;
+      this._feedback.markDirty();
+    } else if (outcome.outlineDirty) {
+      this._forceReselect = true;
+      this.clusterOcclusionRevision++;
+    }
   }
 
   get totalBins(): number {
@@ -434,6 +536,8 @@ export class NaniteUnifiedRuntime {
       throw new Error('NaniteUnifiedRuntime is destroyed.');
     }
     const {
+      modelId,
+      featureDescriptor,
       prepared,
       request,
       catalog,
@@ -448,9 +552,13 @@ export class NaniteUnifiedRuntime {
 
     const bootResources: NaniteResourceHandle[] = [];
     const bootPages: ResidentPageHandle[] = [];
+    const bootPageByGeom = new Map<number, ResidentPageHandle>();
     const bootInstances: {
+      readonly component: number;
+      readonly geometry: number;
       readonly handle: NaniteInstanceHandle;
       readonly blend: boolean;
+      readonly alpha: number;
       fineEntry?: UnifiedFineEntry | undefined;
     }[] = [];
     const indexedGlass: NativeRootPrimitive[] = [];
@@ -633,6 +741,7 @@ export class NaniteUnifiedRuntime {
               bootResources.push(res);
               this._scene.setPageResidency(res, 0, handle.clusterSlots);
               this._recordPickSlots(0, handle.clusterSlots);
+              bootPageByGeom.set(item.geomIndex, handle);
               geomResource.set(item.geomIndex, res);
             }
           }
@@ -687,12 +796,14 @@ export class NaniteUnifiedRuntime {
       const fineByRow = new Map<number, UnifiedFineEntry>();
       const fineEntries: UnifiedFineEntry[] = [];
       const mounted: MountedTile = {
+        modelId,
         request,
         catalog,
         pickResolve,
         loader,
         bootResources,
         bootPages,
+        bootPageByGeom,
         bootInstances,
         fineEntries,
         fineByRow,
@@ -702,12 +813,13 @@ export class NaniteUnifiedRuntime {
         destroyed: false,
       };
 
-      const ensureFineEntry = (row: number): UnifiedFineEntry => {
+      const ensureFineEntry = (row: number, geometry: number): UnifiedFineEntry => {
         let existing = fineByRow.get(row);
         if (existing === undefined) {
           existing = {
             tile: mounted,
             row,
+            geometry,
             placements: [],
             pageOwner: {
               onPageEvicted: (pageIndex) => this._handleDetailPageEvicted(existing!, pageIndex),
@@ -795,7 +907,7 @@ export class NaniteUnifiedRuntime {
         const detailCand = compToDetail.get(compIdx);
         let fineEntry: UnifiedFineEntry | undefined;
         if (detailCand !== undefined && catalog !== undefined) {
-          fineEntry = ensureFineEntry(detailCand.row);
+          fineEntry = ensureFineEntry(detailCand.row, comp.geometry);
           fineEntry.placements.push({
             component: compIdx,
             bootInst: inst,
@@ -807,11 +919,57 @@ export class NaniteUnifiedRuntime {
             error: detailCand.error,
           });
         }
-        bootInstances.push({ handle: inst, blend: comp.blend, fineEntry });
+        bootInstances.push({
+          component: compIdx,
+          geometry: comp.geometry,
+          handle: inst,
+          blend: comp.blend,
+          alpha: color[3],
+          fineEntry,
+        });
       }
 
       signal.throwIfAborted();
       this._tiles.add(mounted);
+      if (modelId !== undefined) {
+        this._styles.registerTile({
+          modelId,
+          featureDescriptor,
+          components: bootInstances.map((item) => ({
+            component: item.component,
+            geometry: item.geometry,
+            baseBlend: item.blend,
+            baseAlpha: item.alpha,
+            getActiveInstance: () =>
+              item.fineEntry?.placements.find((p) => p.bootInst === item.handle)?.fineInst ?? item.handle,
+          })),
+          isVisible: () => mounted.visible,
+          getResidentPagesForGeometry: (geom: number) => {
+            const pages: StyleResidentPageInfo[] = [];
+            const boot = mounted.bootPageByGeom.get(geom);
+            if (boot !== undefined) {
+              pages.push({ isFine: false, geometry: geom, pageIndex: 0, clusterSlots: boot.clusterSlots });
+            }
+            for (const fe of mounted.fineEntries) {
+              if (fe.geometry !== geom || fe.retired) {
+                continue;
+              }
+              for (let p = 0; p < fe.pages.length; p++) {
+                const resPage = fe.pages[p];
+                if (resPage !== undefined) {
+                  pages.push({
+                    isFine: true,
+                    geometry: geom,
+                    pageIndex: p,
+                    clusterSlots: resPage.handle.clusterSlots,
+                  });
+                }
+              }
+            }
+            return pages;
+          },
+        });
+      }
       this._burstUntilMs = Math.max(this._burstUntilMs, performance.now() + BURST_RECOVERY_WINDOW_MS);
       this._forceReselect = true;
       this._feedback.markDirty();
@@ -837,6 +995,9 @@ export class NaniteUnifiedRuntime {
             if (item.blend) {
               this._visibleGlassCount += visible ? 1 : -1;
             }
+          }
+          if (mounted.modelId !== undefined) {
+            this._styles.syncTileVisibility(mounted.modelId);
           }
           this._forceReselect = true;
           this._feedback.markDirty();
@@ -917,6 +1078,7 @@ export class NaniteUnifiedRuntime {
     const height = this._backend.height;
     this._scene.updateCurrentViewTransform(this._rasterView.relativeViewProjection);
     this._flushTx = this._scene.flush(encoder);
+    this._stylePool.flush();
 
     const viewRev = base.viewRevision;
     const projRev = base.projectionRevision;
@@ -924,6 +1086,7 @@ export class NaniteUnifiedRuntime {
     const activeRev = this._scene.activeInstanceRevision;
     const capRev = this._cull.bindingRevision;
     const bankRev = this._pool.bankRevision;
+    const styleRev = this._stylePool.bindingRevision;
 
     if (this._cull.consumeTraversalRetryNeeded()) {
       this._forceReselect = true;
@@ -937,7 +1100,8 @@ export class NaniteUnifiedRuntime {
       this._lastResidencyRev !== residencyRev ||
       this._lastActiveRev !== activeRev ||
       this._lastCapRev !== capRev ||
-      this._lastBankRev !== bankRev;
+      this._lastBankRev !== bankRev ||
+      this._lastStyleRev !== styleRev;
 
     if (needsSelect) {
       this._latestCullInput = {
@@ -965,6 +1129,7 @@ export class NaniteUnifiedRuntime {
       this._lastActiveRev = activeRev;
       this._lastCapRev = capRev;
       this._lastBankRev = bankRev;
+      this._lastStyleRev = styleRev;
     } else {
       this._cutRebuiltThisFrame = false;
       if (this._hasHzbHistory || this._hadSubmittedFrame) {
@@ -973,7 +1138,9 @@ export class NaniteUnifiedRuntime {
     }
 
     this._viewUniforms.writeUniforms();
-    this._raster.bindScene(this._cull.getRasterBindings(this._pool, this._scene, this._viewUniforms));
+    this._raster.bindScene(
+      this._cull.getRasterBindings(this._pool, this._scene, this._viewUniforms, this._stylePool.buffer)
+    );
   }
 
   prepareClusterVisibility(
@@ -1019,7 +1186,8 @@ export class NaniteUnifiedRuntime {
         historyValid,
       },
       this.hasGlass,
-      this._frameCommitHistory
+      this._frameCommitHistory,
+      this.hasActiveOutlines
     );
     return historyValid;
   }
@@ -1075,13 +1243,15 @@ export class NaniteUnifiedRuntime {
       depth,
       this._cull,
       this._scene,
+      this._stylePool,
       this._viewUniforms,
       rasterView,
       temporal,
       reusingVisibility,
       this._colorScale,
       this._cutRebuiltThisFrame,
-      this._hadSubmittedFrame
+      this._hadSubmittedFrame,
+      this._backend.frameSubmissionSerial + 1
     );
   }
 
@@ -1220,6 +1390,7 @@ export class NaniteUnifiedRuntime {
   settle(submitted: boolean): void {
     this._flushTx?.settle(submitted);
     this._flushTx = undefined;
+    this._stylePool.settle();
     this._surfaceUniformWritten = false;
     this._cull.settleHistoryCommit(submitted && this._frameCommitHistory);
     this._cull.settleDepthReadback(submitted);
@@ -1335,6 +1506,7 @@ export class NaniteUnifiedRuntime {
     this._cull.destroy();
     this._hzb.destroy();
     this._feedback.destroy();
+    this._stylePool.destroy();
     this._scene.destroy();
     for (let i = 0; i < this._sourceStagingRing.length; i++) {
       const slot = this._sourceStagingRing[i];
@@ -1368,7 +1540,8 @@ export class NaniteUnifiedRuntime {
       this._cutRebuiltThisFrame,
       this._hadSubmittedFrame,
       this._scene.transformStride,
-      this.totalBins
+      this.totalBins,
+      this._backend.frameSubmissionSerial + 1
     );
   }
 
@@ -1379,6 +1552,9 @@ export class NaniteUnifiedRuntime {
   ): Promise<void> {
     tile.destroyed = true;
     this._tiles.delete(tile);
+    if (tile.modelId !== undefined) {
+      this._styles.unregisterTile(tile.modelId);
+    }
     for (const controller of tile.openGroups.keys()) {
       controller.abort();
     }
@@ -2014,6 +2190,12 @@ export class NaniteUnifiedRuntime {
       p.fineInst = fineInst;
       this._instanceToFine.set(fineInst.instanceId, entry);
       this._instanceMeta.set(fineInst.instanceId, { component: p.component, resolve: tile.pickResolve });
+      if (tile.modelId !== undefined) {
+        this._styles.syncComponentInstance(tile.modelId, p.component, fineInst);
+      }
+    }
+    if (tile.modelId !== undefined) {
+      this._styles.onPageResident(tile.modelId, true, entry.geometry, 0, rootHandle.clusterSlots);
     }
 
     this._activeFineEntries.add(entry);
@@ -2057,12 +2239,18 @@ export class NaniteUnifiedRuntime {
       }
       if (restoreBoot && !entry.tile.destroyed) {
         this._scene.setInstanceVisible(p.bootInst, entry.tile.visible);
+        if (entry.tile.modelId !== undefined) {
+          this._styles.syncComponentInstance(entry.tile.modelId, p.component, p.bootInst);
+        }
       }
     }
 
     for (let p = 0; p < entry.pages.length; p++) {
       const page = entry.pages[p];
       if (page !== undefined) {
+        if (entry.tile.modelId !== undefined) {
+          this._styles.onPageEvicted(entry.tile.modelId, true, entry.geometry, p);
+        }
         this._clearPickSlots(page.handle.clusterSlots);
         this._pool.releasePage(page.handle, true);
         entry.pages[p] = undefined;
@@ -2159,6 +2347,9 @@ export class NaniteUnifiedRuntime {
   private _handleDetailPageEvicted(entry: UnifiedFineEntry, pageIndex: number): void {
     const page = entry.pages[pageIndex];
     if (page !== undefined) {
+      if (entry.tile.modelId !== undefined) {
+        this._styles.onPageEvicted(entry.tile.modelId, true, entry.geometry, pageIndex);
+      }
       this._clearPickSlots(page.handle.clusterSlots);
       for (let i = 0; i < page.pinnedDeps.length; i++) {
         const dep = page.pinnedDeps[i]!;
@@ -2629,6 +2820,15 @@ export class NaniteUnifiedRuntime {
             };
             this._recordPickSlots(item.pageIndex, handle.clusterSlots);
             this._scene.setPageResidency(item.entry.resource, item.pageIndex, handle.clusterSlots);
+            if (item.entry.tile.modelId !== undefined) {
+              this._styles.onPageResident(
+                item.entry.tile.modelId,
+                true,
+                item.entry.geometry,
+                item.pageIndex,
+                handle.clusterSlots
+              );
+            }
             this._forceReselect = true;
             this._feedback.markDirty();
           }

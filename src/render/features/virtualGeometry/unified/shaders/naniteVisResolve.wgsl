@@ -1,5 +1,5 @@
 // Deferred 8x8 tile resolve from r32uint VisBuffer directly backed by binnedRefs + 3 banks per batch.
-// Prepended with translateHighLowRelativeToEye.wgsl and naniteVisDecode.wgsl (banks 0..2 at @group(1) bindings 0..2).
+// Prepended with translateHighLowRelativeToEye.wgsl, naniteVisDecode.wgsl, and naniteFeatureStyle.wgsl.
 struct VisResolveFrame {
   currRelativeVP: mat4x4f,
   currCamHigh: vec4f,
@@ -9,7 +9,7 @@ struct VisResolveFrame {
   prevCamLow: vec4f,
   // xy: current TAA jitter in UV, z: hdrScale, w: 0/1/2 invalid/stable/rebuilt
   options: vec4f,
-  // xy: (1/width, 1/height), zw: reserved
+  // xy: (1/width, 1/height), z: bitcast<f32>(frameSerial), w: reserved
   viewport: vec4f,
   // x: batchGroup, y: transformStride, z: maxTilesPerBatch, w: widthPx | (heightPx << 16)
   info: vec4u,
@@ -22,8 +22,8 @@ struct ResolveClusterRecord {
   packedBankCounts: u32,
   ownerPageSlot: u32,
   pageLocalCluster: u32,
-  reserved0: u32,
-  reserved1: u32,
+  featureMeta: u32,
+  featureDataByteOffset: u32,
 }
 
 struct ResolveInstanceRecord {
@@ -40,6 +40,7 @@ struct ResolveInstanceRecord {
 @group(0) @binding(4) var<storage, read> clusterDirectory: array<ResolveClusterRecord>;
 @group(0) @binding(5) var<storage, read> instances: array<ResolveInstanceRecord>;
 @group(0) @binding(6) var<storage, read> transforms: array<mat4x4f>;
+@group(2) @binding(0) var<storage, read> featureStyleArena: array<u32>;
 
 struct ResolveTemporalOutput {
   @location(0) color: vec4f,
@@ -73,12 +74,41 @@ fn drawVisTile(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4f {
 @fragment
 fn resolveVisColor(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let visId = textureLoad(visBuffer, vec2i(pos.xy), 0).x;
-  if (visId == 0u || ((visId >> 28u) & 7u) != vf.info.x) {
+  let bg = vf.info.x;
+  if (visId == 0u || ((visId >> 28u) & 7u) != bg) {
     discard;
   }
   let refIdx = (visId >> 7u) & 0x1fffffu;
-  let inst = instances[binnedRefs[refIdx].y];
-  return vec4f(inst.color.rgb * vf.options.z, inst.color.a);
+  let item = binnedRefs[refIdx];
+  let inst = instances[item.y];
+  if ((inst.info.z & (NANITE_INST_FLAG_INSTANCE_STYLE | NANITE_INST_FLAG_FEATURE_STYLE)) == 0u) {
+    return vec4f(inst.color.rgb * vf.options.z, inst.color.a);
+  }
+  let triIdx = visId & 0x7fu;
+  let rec = clusterDirectory[item.x & 0x7fffffffu];
+  var triV0 = 0u;
+  if (
+    (inst.info.z & NANITE_INST_FLAG_FEATURE_STYLE) != 0u &&
+    (rec.featureMeta & 0x80000000u) != 0u &&
+    ((rec.featureMeta >> 29u) & 3u) == 2u
+  ) {
+    let bank = rec.packedBankCounts & 0xffu;
+    let localBank = bank - bg * 3u;
+    let hdr0 = readBankWord3(localBank, rec.chunkWordOffset);
+    let triCount = (hdr0 >> 9u) & 0xffu;
+    let stripWordOffset = readBankWord3(localBank, rec.chunkWordOffset + 7u);
+    triV0 = decodeStripTriangle3(localBank, rec.chunkWordOffset + stripWordOffset, triCount, triIdx).x;
+  }
+  let styleOff = resolveNaniteStyleOffset(
+    inst.info.y,
+    inst.info.z,
+    inst.info.w,
+    rec.featureMeta,
+    rec.featureDataByteOffset,
+    triIdx,
+    triV0
+  );
+  return evaluateNaniteStyleColor(inst.color, styleOff, vf.options.z);
 }
 
 @fragment
@@ -128,10 +158,27 @@ fn resolveVisTemporal(@builtin(position) pos: vec4f) -> ResolveTemporalOutput {
 
   let currClip = c0 * b.x + c1 * b.y + c2 * b.z;
   let depth = select(0.0, currClip.z / currClip.w, currClip.w != 0.0);
-  let outColor = vec4f(inst.color.rgb * vf.options.z, inst.color.a);
+  var outColor = vec4f(inst.color.rgb * vf.options.z, inst.color.a);
+  var styleDirty = false;
+  if ((inst.info.z & (NANITE_INST_FLAG_INSTANCE_STYLE | NANITE_INST_FLAG_FEATURE_STYLE)) != 0u) {
+    let styleOff = resolveNaniteStyleOffset(
+      inst.info.y,
+      inst.info.z,
+      inst.info.w,
+      rec.featureMeta,
+      rec.featureDataByteOffset,
+      triIdx,
+      tri.x
+    );
+    if (styleOff != 0u) {
+      outColor = evaluateNaniteStyleColor(inst.color, styleOff, vf.options.z);
+      let frameSerial = bitcast<u32>(vf.viewport.z);
+      styleDirty = frameSerial != 0u && featureStyleArena[styleOff + 10u] == frameSerial;
+    }
+  }
   var output = ResolveTemporalOutput(outColor, vec2f(0.0), vec2f(depth, -1.0));
 
-  if (vf.options.w > 0.0 && (vf.options.w == 1.0 || !newlySelected)) {
+  if (!styleDirty && vf.options.w > 0.0 && (vf.options.w == 1.0 || !newlySelected)) {
     let localP = p0 * b.x + p1 * b.y + p2 * b.z;
     let prevRelOrigin = translateHighLowRelativeToEye(
       inst.anchorHigh.xyz,

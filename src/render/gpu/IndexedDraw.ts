@@ -10,8 +10,8 @@ export interface IndexedDraw {
   readonly indices: GPUBuffer;
   readonly indexFormat: GPUIndexFormat;
   readonly indexCount: number;
-  /** Source winding for scene OIT collection (CCW, CW, or two-sided). */
-  readonly glassWinding?: number;
+  /** Source winding for scene OIT collection (CCW, CW, or two-sided); mutable for dynamic opacity styling. */
+  glassWinding?: number | undefined;
   /** Prepared index offset for a contiguous geometry range; omitted means the original zero offset. */
   readonly firstIndex?: number;
   /** GPU-written indexed arguments. The feature retains this registered INDIRECT buffer for the draw lifetime. */

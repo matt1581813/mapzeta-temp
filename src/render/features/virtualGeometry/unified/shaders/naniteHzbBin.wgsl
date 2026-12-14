@@ -109,6 +109,9 @@ fn allocatePhaseBins(
       let mainCount = min(atomicLoad(&phaseHzbState[0u]), maxVisible);
       atomicStore(&phaseHzbState[0u], mainCount);
       writeDispatchSlot(1u, dispatchDims(mainCount, maxWgDim));
+      let outlineCount = min(atomicLoad(&phaseHzbState[6u]), 8192u);
+      atomicStore(&phaseHzbState[6u], outlineCount);
+      writeDispatchSlot(12u, vec4u(384u, outlineCount, 0u, 0u));
     } else if (phase == 1u) {
       let postCount = min(atomicLoad(&phaseHzbState[3u]), maxVisible);
       atomicStore(&phaseHzbState[3u], postCount);

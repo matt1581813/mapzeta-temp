@@ -10,6 +10,7 @@ import type { PickDraws, ResolvePick } from '../../picking/PickPass.js';
 import type { TemporalGeometry } from '../../temporalReconstruction/TemporalGeometry.js';
 import highLowCode from '../../../gpu/shaderLibrary/translateHighLowRelativeToEye.wgsl';
 import glassCollectCode from '../shaders/nativeGlassCollect.wgsl';
+import featureStyleCode from './shaders/naniteFeatureStyle.wgsl';
 import pickCode from './shaders/naniteClusterPick.wgsl';
 import rasterCode from './shaders/naniteClusterRaster.wgsl';
 import type { NanitePagePool } from './NanitePagePool.js';
@@ -27,6 +28,7 @@ export interface NaniteRasterSceneBindings {
   readonly indirectArgs: GPUBuffer;
   readonly instances: GPUBuffer;
   readonly transforms: GPUBuffer;
+  readonly featureStyleArena: GPUBuffer;
   readonly view: ModelViewUniforms;
   readonly totalBins: number;
   readonly transformStride: number;
@@ -54,6 +56,8 @@ export class NaniteRasterPass {
   private _boundKey: NaniteRasterSceneBindings | undefined;
   private _boundViewGroup: GPUBindGroup | undefined;
   private _boundCollectGroup: GPUBindGroup | undefined;
+  private _rasterFrameGroup: GPUBindGroup | undefined;
+  private _boundStyleBuffer: GPUBuffer | undefined;
   private _bankGroups: GPUBindGroup[] = [];
   private _mainBundles: GPURenderBundle[] = [];
   private _postBundles: GPURenderBundle[] = [];
@@ -73,7 +77,6 @@ export class NaniteRasterPass {
     private readonly _rasterFrameLayoutRecord: BindGroupLayoutRecord,
     private readonly _vertexModule: ShaderModuleHandle,
     private readonly _rasterUniformBacking: ManagedBufferBacking,
-    private readonly _rasterFrameGroup: GPUBindGroup,
     private readonly _modules: readonly ShaderModuleHandle[],
     private readonly _pipelines: readonly PipelineHandle<GPURenderPipeline>[]
   ) {
@@ -114,6 +117,11 @@ export class NaniteRasterPass {
             visibility: 1 | 2,
             buffer: { type: 'uniform', minBindingSize: 128 },
           },
+          {
+            binding: 1,
+            visibility: 1,
+            buffer: { type: 'read-only-storage' as const },
+          },
         ],
       });
       const empty = await backend.bindGroupLayouts.getOrCreate({ entries: [] });
@@ -129,7 +137,7 @@ export class NaniteRasterPass {
           id: 'naniteUnified.raster.vertex',
           stage: 'vertex',
           entryPoints: ['drawCluster', 'drawTemporalCluster'],
-          code: highLowCode + rasterCode,
+          code: highLowCode + featureStyleCode + rasterCode,
         }),
       });
       modules.push(vertex);
@@ -139,7 +147,7 @@ export class NaniteRasterPass {
           id: 'naniteUnified.raster.fragment',
           stage: 'fragment',
           entryPoints: ['shadeCluster', 'shadeTemporalCluster'],
-          code: highLowCode + rasterCode,
+          code: highLowCode + featureStyleCode + rasterCode,
         }),
       });
       modules.push(fragment);
@@ -184,11 +192,6 @@ export class NaniteRasterPass {
         throw new RangeError('Raster frame uniform rejected: ' + uniformRes.reason, { cause: uniformRes });
       }
       rasterUniformBacking = uniformRes;
-      const rasterFrameGroup = await backend.createBindGroup({
-        label: 'nanite unified raster frame',
-        layout: rasterFrameLayout.layout,
-        entries: [{ binding: 0, resource: { buffer: uniformRes.resource.resource! } }],
-      });
 
       return new NaniteRasterPass(
         backend,
@@ -199,7 +202,6 @@ export class NaniteRasterPass {
         rasterFrameLayout,
         vertex,
         uniformRes,
-        rasterFrameGroup,
         modules,
         pipelines
       );
@@ -234,9 +236,11 @@ export class NaniteRasterPass {
       prev.indirectArgs === bindings.indirectArgs &&
       prev.instances === bindings.instances &&
       prev.transforms === bindings.transforms &&
+      prev.featureStyleArena === bindings.featureStyleArena &&
       prev.view === bindings.view &&
       prev.totalBins === bindings.totalBins &&
-      this._boundViewGroup === viewGroup;
+      this._boundViewGroup === viewGroup &&
+      this._boundStyleBuffer === bindings.featureStyleArena;
     if (
       sameBuffers &&
       this._boundBankRevision === this._pool.bankRevision &&
@@ -246,6 +250,17 @@ export class NaniteRasterPass {
     }
 
     const device = this._backend.device;
+    if (this._rasterFrameGroup === undefined || this._boundStyleBuffer !== bindings.featureStyleArena) {
+      this._rasterFrameGroup = device.createBindGroup({
+        label: 'nanite unified raster frame',
+        layout: this._rasterFrameLayoutRecord.layout,
+        entries: [
+          { binding: 0, resource: { buffer: this._rasterUniformBacking.resource.resource! } },
+          { binding: 1, resource: { buffer: bindings.featureStyleArena } },
+        ],
+      });
+      this._boundStyleBuffer = bindings.featureStyleArena;
+    }
     const banks = this._pool.banks;
     const directoryBuffer = this._pool.clusterDirectoryBuffer;
     const groups: GPUBindGroup[] = [];
@@ -277,7 +292,7 @@ export class NaniteRasterPass {
           depthStencilFormat: 'depth32float',
         });
         encoder.setBindGroup(1, viewGroup!);
-        encoder.setBindGroup(2, this._rasterFrameGroup);
+        encoder.setBindGroup(2, this._rasterFrameGroup!);
         for (let b = 0; b < groups.length; b++) {
           encoder.setBindGroup(0, groups[b]!);
           for (let mode = 0; mode < NANITE_MODES_PER_BANK; mode++) {
@@ -395,14 +410,21 @@ export class NaniteRasterPass {
     cutRebuilt: boolean,
     historyValid: boolean,
     transformStride: number,
-    totalBins: number
+    totalBins: number,
+    frameSerial = 0
   ): void {
     const f = this._rasterFloats;
     const w = this._rasterWords;
-    if (f[26] !== colorScale || w[28] !== transformStride || w[29] !== totalBins) {
+    if (
+      f[26] !== colorScale ||
+      w[28] !== transformStride ||
+      w[29] !== totalBins ||
+      w[30] !== frameSerial >>> 0
+    ) {
       f[26] = colorScale;
       w[28] = transformStride;
       w[29] = totalBins;
+      w[30] = frameSerial >>> 0;
       this._rasterDirty = true;
     }
     if (temporal !== undefined) {
@@ -466,7 +488,7 @@ export class NaniteRasterPass {
           colorFormats: [formats[variant]!],
         });
         encoder.setBindGroup(1, this._boundViewGroup!);
-        encoder.setBindGroup(2, this._rasterFrameGroup);
+        encoder.setBindGroup(2, this._rasterFrameGroup!);
         encoder.setBindGroup(3, collectGroup);
         for (let b = 0; b < this._bankGroups.length; b++) {
           encoder.setBindGroup(0, this._bankGroups[b]!);
@@ -502,7 +524,7 @@ export class NaniteRasterPass {
     pick.clusterToken(resolve);
     const pass = pick.pass;
     pass.setBindGroup(1, this._boundViewGroup!);
-    pass.setBindGroup(2, this._rasterFrameGroup);
+    pass.setBindGroup(2, this._rasterFrameGroup!);
     for (let b = 0; b < this._bankGroups.length; b++) {
       pass.setBindGroup(0, this._bankGroups[b]!);
       for (let mode = 0; mode < NANITE_MODES_PER_BANK; mode++) {
@@ -532,6 +554,8 @@ export class NaniteRasterPass {
     this._boundKey = undefined;
     this._boundViewGroup = undefined;
     this._boundCollectGroup = undefined;
+    this._rasterFrameGroup = undefined;
+    this._boundStyleBuffer = undefined;
     this._backend.buffers!.releaseBacking(this._rasterUniformBacking);
     for (const pipeline of this._pipelines) {
       this._backend.pipelineCompiler.release(pipeline);
@@ -559,7 +583,7 @@ export class NaniteRasterPass {
     });
     const module = device.createShaderModule({
       label: 'nanite unified cluster pick',
-      code: highLowCode + rasterCode + pickCode,
+      code: highLowCode + featureStyleCode + rasterCode + pickCode,
     });
     for (const primitive of SURFACE_MODES) {
       this._pickGpuPipelines.push(

@@ -18,8 +18,10 @@ import {
   NANITE_MODES_PER_BANK,
 } from './NaniteLimits.js';
 import type { NaniteCullPipeline } from './NaniteCullPipeline.js';
+import type { NaniteFeatureStylePool } from './NaniteFeatureStylePool.js';
 import type { NanitePagePool } from './NanitePagePool.js';
 import type { NaniteSceneTable } from './NaniteSceneTable.js';
+import featureStyleCode from './shaders/naniteFeatureStyle.wgsl';
 import visDecodeCode from './shaders/naniteVisDecode.wgsl';
 import visRasterCode from './shaders/naniteVisRaster.wgsl';
 import visClassifyCode from './shaders/naniteVisClassify.wgsl';
@@ -54,6 +56,7 @@ interface BoundSceneKey {
   readonly totalBins: number;
   readonly bankRevision: number;
   readonly dirRevision: number;
+  readonly styleBuffer: GPUBuffer;
 }
 
 /**
@@ -69,6 +72,7 @@ export class NaniteVisibilityPass {
   readonly classifyLayout: BindGroupLayoutRecord;
   readonly visResolveLayout: BindGroupLayoutRecord;
   readonly visPickDataLayout: BindGroupLayoutRecord;
+  readonly featureStyleLayout: BindGroupLayoutRecord;
 
   private readonly _modules: readonly ShaderModuleHandle[];
   private readonly _resetTileIndirectPipeline: PipelineHandle<GPUComputePipeline>;
@@ -89,6 +93,8 @@ export class NaniteVisibilityPass {
   private _classifyGroup: GPUBindGroup | undefined;
   private _visResolveGroup: GPUBindGroup | undefined;
   private _visPickGroup: GPUBindGroup | undefined;
+  private _featureStyleGroup: GPUBindGroup | undefined;
+  private _cachedStyleBuffer: GPUBuffer | undefined;
 
   private _visMainBundle: GPURenderBundle | undefined;
   private _visPostBundle: GPURenderBundle | undefined;
@@ -129,6 +135,7 @@ export class NaniteVisibilityPass {
     classifyLayout: BindGroupLayoutRecord,
     visResolveLayout: BindGroupLayoutRecord,
     visPickDataLayout: BindGroupLayoutRecord,
+    featureStyleLayout: BindGroupLayoutRecord,
     modules: readonly ShaderModuleHandle[],
     resetTileIndirectPipeline: PipelineHandle<GPUComputePipeline>,
     classifyTilesPipeline: PipelineHandle<GPUComputePipeline>,
@@ -147,6 +154,7 @@ export class NaniteVisibilityPass {
     this.classifyLayout = classifyLayout;
     this.visResolveLayout = visResolveLayout;
     this.visPickDataLayout = visPickDataLayout;
+    this.featureStyleLayout = featureStyleLayout;
     this._modules = modules;
     this._resetTileIndirectPipeline = resetTileIndirectPipeline;
     this._classifyTilesPipeline = classifyTilesPipeline;
@@ -238,6 +246,9 @@ export class NaniteVisibilityPass {
           storageEntry(2, STAGE_FRAGMENT),
         ],
       });
+      const featureStyleLayout = await backend.bindGroupLayouts.getOrCreate({
+        entries: [storageEntry(0, STAGE_VERTEX | STAGE_FRAGMENT)],
+      });
 
       const classifyMod = await backend.shaderCompiler.acquireModule({
         source: await createShaderSource({
@@ -254,7 +265,7 @@ export class NaniteVisibilityPass {
           id: 'naniteUnified.visRaster.vertex',
           stage: 'vertex',
           entryPoints: ['drawVisCluster'],
-          code: highLowCode + visRasterCode,
+          code: highLowCode + featureStyleCode + visRasterCode,
         }),
       });
       modules.push(visRasterVertMod);
@@ -264,7 +275,7 @@ export class NaniteVisibilityPass {
           id: 'naniteUnified.visRaster.fragment',
           stage: 'fragment',
           entryPoints: ['writeVisId'],
-          code: highLowCode + visRasterCode,
+          code: highLowCode + featureStyleCode + visRasterCode,
         }),
       });
       modules.push(visRasterFragMod);
@@ -274,7 +285,7 @@ export class NaniteVisibilityPass {
           id: 'naniteUnified.visResolve.vertex',
           stage: 'vertex',
           entryPoints: ['drawVisTile'],
-          code: highLowCode + visDecodeCode + visResolveCode,
+          code: highLowCode + visDecodeCode + featureStyleCode + visResolveCode,
         }),
       });
       modules.push(visResolveVertMod);
@@ -284,7 +295,7 @@ export class NaniteVisibilityPass {
           id: 'naniteUnified.visResolve.fragment',
           stage: 'fragment',
           entryPoints: ['resolveVisColor', 'resolveVisTemporal'],
-          code: highLowCode + visDecodeCode + visResolveCode,
+          code: highLowCode + visDecodeCode + featureStyleCode + visResolveCode,
         }),
       });
       modules.push(visResolveFragMod);
@@ -298,13 +309,13 @@ export class NaniteVisibilityPass {
       const visRasterPl = await backend.pipelineLayouts.getOrCreate([
         rasterBankLayout,
         viewLayout,
-        emptyLayout,
+        featureStyleLayout,
         emptyLayout,
       ]);
       const visResolvePl = await backend.pipelineLayouts.getOrCreate([
         visResolveLayout,
         resolveBankLayout,
-        emptyLayout,
+        featureStyleLayout,
         emptyLayout,
       ]);
 
@@ -395,6 +406,7 @@ export class NaniteVisibilityPass {
         classifyLayout,
         visResolveLayout,
         visPickDataLayout,
+        featureStyleLayout,
         modules,
         resetTileIndirectPipeline,
         classifyTilesPipeline,
@@ -485,22 +497,25 @@ export class NaniteVisibilityPass {
     depth: SceneDepthSnapshot,
     cull: NaniteCullPipeline,
     scene: NaniteSceneTable,
+    stylePool: NaniteFeatureStylePool,
     view: ModelViewUniforms,
     rasterView: FrameView,
     temporal: TemporalGeometry | undefined,
     reusingVisibility: boolean,
     colorScale: number,
     cutRebuilt: boolean,
-    historyValid: boolean
+    historyValid: boolean,
+    frameSerial = 0
   ): void {
     this._requireAlive();
     this.ensureForDepth(depth);
     const hasGeo = scene.activeInstanceCount > 0 && this._pool.banks.length > 0;
     this._visRasterHasGeometry = hasGeo;
     if (hasGeo) {
-      this._ensureBundles(cull, scene, view);
+      this._ensureFeatureStyleGroup(stylePool.buffer);
+      this._ensureBundles(cull, scene, view, stylePool.buffer);
       this._refreshResolveBindGroups(cull, scene);
-      this._writeResolveUniform(scene, rasterView, temporal, colorScale, cutRebuilt, historyValid);
+      this._writeResolveUniform(scene, rasterView, temporal, colorScale, cutRebuilt, historyValid, frameSerial);
     }
 
     const pass = encoder.beginRenderPass({
@@ -600,6 +615,7 @@ export class NaniteVisibilityPass {
     const variant = temporal ? 2 : colorFormat === 'rgba16float' ? 1 : 0;
     const tileBuf = this._tileIndirectBacking.resource.resource!;
     pass.setPipeline(this._visResolvePipelines[variant]!.pipeline!);
+    pass.setBindGroup(2, this._featureStyleGroup!);
     for (let bg = 0; bg < this._activeBatchCount; bg++) {
       pass.setBindGroup(0, this._visResolveGroup, [bg * VIS_RESOLVE_UNIFORM_STRIDE]);
       pass.setBindGroup(1, this._resolveBankGroups[bg]!);
@@ -650,6 +666,8 @@ export class NaniteVisibilityPass {
     this._classifyGroup = undefined;
     this._visResolveGroup = undefined;
     this._visPickGroup = undefined;
+    this._featureStyleGroup = undefined;
+    this._cachedStyleBuffer = undefined;
     this._pickGpuPipeline = undefined;
 
     const manager = this._backend.buffers!;
@@ -699,7 +717,24 @@ export class NaniteVisibilityPass {
     this._maxTilesPerBatch = maxTilesPerBatch;
   }
 
-  private _ensureBundles(cull: NaniteCullPipeline, scene: NaniteSceneTable, view: ModelViewUniforms): void {
+  private _ensureFeatureStyleGroup(styleBuffer: GPUBuffer): void {
+    if (this._featureStyleGroup !== undefined && this._cachedStyleBuffer === styleBuffer) {
+      return;
+    }
+    this._featureStyleGroup = this._backend.device.createBindGroup({
+      label: 'nanite vis feature style arena',
+      layout: this.featureStyleLayout.layout,
+      entries: [{ binding: 0, resource: { buffer: styleBuffer } }],
+    });
+    this._cachedStyleBuffer = styleBuffer;
+  }
+
+  private _ensureBundles(
+    cull: NaniteCullPipeline,
+    scene: NaniteSceneTable,
+    view: ModelViewUniforms,
+    styleBuffer: GPUBuffer
+  ): void {
     const prev = this._boundKey;
     const viewGroup = view.command.record.bindGroup;
     const bankRev = this._pool.bankRevision;
@@ -717,7 +752,8 @@ export class NaniteVisibilityPass {
       prev.viewGroup === viewGroup &&
       prev.totalBins === totalBins &&
       prev.bankRevision === bankRev &&
-      prev.dirRevision === dirRev
+      prev.dirRevision === dirRev &&
+      prev.styleBuffer === styleBuffer
     ) {
       return;
     }
@@ -751,6 +787,7 @@ export class NaniteVisibilityPass {
         depthStencilFormat: 'depth32float',
       });
       enc.setBindGroup(1, viewGroup!);
+      enc.setBindGroup(2, this._featureStyleGroup!);
       for (let b = 0; b < groups.length; b++) {
         enc.setBindGroup(0, groups[b]!);
         for (let mode = 0; mode < NANITE_MODES_PER_BANK; mode++) {
@@ -779,6 +816,7 @@ export class NaniteVisibilityPass {
       totalBins,
       bankRevision: bankRev,
       dirRevision: dirRev,
+      styleBuffer,
     };
   }
 
@@ -898,7 +936,8 @@ export class NaniteVisibilityPass {
     temporal: TemporalGeometry | undefined,
     colorScale: number,
     cutRebuilt: boolean,
-    historyValid: boolean
+    historyValid: boolean,
+    frameSerial: number
   ): void {
     const validPrev = temporal !== undefined && historyValid && temporal.history.valid;
     const prevView = validPrev
@@ -949,8 +988,8 @@ export class NaniteVisibilityPass {
     rf[51] = validPrev ? (cutRebuilt ? 2 : 1) : 0;
     rf[52] = 1 / this._visWidth;
     rf[53] = 1 / this._visHeight;
-    rf[54] = 0;
-    rf[55] = 0;
+    rw[54] = frameSerial >>> 0;
+    rw[55] = 0;
     rw[57] = scene.transformStride;
     rw[58] = this._maxTilesPerBatch;
     rw[59] = (this._visWidth & 0xffff) | ((this._visHeight & 0xffff) << 16);

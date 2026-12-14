@@ -586,7 +586,10 @@ export class ResourceClient {
     const url =
       input.action === 'open'
         ? input.directory.url
-        : input.action === 'page' || input.action === 'pickFeature'
+        : input.action === 'page' ||
+            input.action === 'pickFeature' ||
+            input.action === 'resolveFeatureTargets' ||
+            input.action === 'readFeaturePages'
           ? input.url
           : input.action === 'mountPreparedRoots'
             ? input.catalog.url

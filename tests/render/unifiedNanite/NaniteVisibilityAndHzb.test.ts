@@ -11,6 +11,7 @@ import {
 import { NaniteVisibilityState } from '../../../src/render/features/virtualGeometry/unified/NaniteVisibilityState.js';
 import { NanitePagePool } from '../../../src/render/features/virtualGeometry/unified/NanitePagePool.js';
 import { NaniteCullPipeline } from '../../../src/render/features/virtualGeometry/unified/NaniteCullPipeline.js';
+import { NaniteFeatureStylePool } from '../../../src/render/features/virtualGeometry/unified/NaniteFeatureStylePool.js';
 import { NaniteVisibilityPass } from '../../../src/render/features/virtualGeometry/unified/NaniteVisibilityPass.js';
 import {
   computeHzbPyramidPlan,
@@ -657,7 +658,8 @@ test('NaniteVisibilityPass tracks depth resizes, RenderBundles, 3-bank batching,
   const frameView = camera.frameView;
   viewUniforms.prepareFrame(frameView);
 
-  vis.encodeVisMain(enc, d1080, cull, scene, viewUniforms, frameView, undefined, false, 1, true, false);
+  const stylePool = new NaniteFeatureStylePool(n.backend);
+  vis.encodeVisMain(enc, d1080, cull, scene, stylePool, viewUniforms, frameView, undefined, false, 1, true, false);
   vis.encodeVisPost(enc, d1080);
   vis.encodeVisClassify(enc, d1080);
   const resolvePass = enc.beginRenderPass({ colorAttachments: [] });
@@ -669,11 +671,12 @@ test('NaniteVisibilityPass tracks depth resizes, RenderBundles, 3-bank batching,
   assert.equal(indirectDraws, 1);
 
   executedBundles = 0;
-  vis.encodeVisMain(enc, d1080, cull, scene, viewUniforms, frameView, undefined, true, 1, false, true);
+  vis.encodeVisMain(enc, d1080, cull, scene, stylePool, viewUniforms, frameView, undefined, true, 1, false, true);
   assert.equal(recordedBundles, 2);
   assert.equal(executedBundles, 2);
 
   vis.destroy();
+  stylePool.destroy();
   viewUniforms.destroy();
   cull.destroy();
   scene.destroy();

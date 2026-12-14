@@ -21,12 +21,28 @@ fn pickUnifiedCluster(
     return PickVertex(vec4f(2.0, 0.0, 0.0, 1.0), vec4u(0u));
   }
   let inst = instances[item.y];
-  if ((inst.info.z & 1u) != 0u && inst.color.a <= 0.0) {
-    return PickVertex(vec4f(2.0, 0.0, 0.0, 1.0), vec4u(0u));
-  }
   let stripWordOffset = chunkBank[rec.chunkWordOffset + 7u];
   let triIdx = corner / 3u;
   let tri = decodeStripTriangle(rec.chunkWordOffset + stripWordOffset, triCount, triIdx);
+  let isGlassBin = (vertex >> 9u) >= rasterFrame.frameInfo.y * 2u;
+  if (
+    (inst.info.z & (NANITE_INST_FLAG_INSTANCE_STYLE | NANITE_INST_FLAG_FEATURE_STYLE | NANITE_INST_FLAG_MIXED_TRANSLUCENT)) != 0u
+  ) {
+    let styleOff = resolveNaniteStyleOffset(
+      inst.info.y,
+      inst.info.z,
+      inst.info.w,
+      rec.featureMeta,
+      rec.featureDataByteOffset,
+      triIdx,
+      tri.x
+    );
+    if (!isNaniteStylePickable(inst.info.z, inst.color.a, styleOff, isGlassBin)) {
+      return PickVertex(vec4f(2.0, 0.0, 0.0, 1.0), vec4u(0u));
+    }
+  } else if ((inst.info.z & 1u) != 0u && inst.color.a <= 0.0) {
+    return PickVertex(vec4f(2.0, 0.0, 0.0, 1.0), vec4u(0u));
+  }
   let localV = tri[corner - triIdx * 3u];
   let localPos = readLocalPosition(rec.chunkWordOffset, hdr0, localV);
   return PickVertex(

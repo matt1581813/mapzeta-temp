@@ -85,7 +85,7 @@ it('lunar disk visibility and moonlight remain distinct explicit settings', () =
   assert.equal(value.naturalLighting.moonEnabled, false);
 });
 it('ordinary celestial endpoints require matching Scene30 while Resource protocol remains independent', () => {
-  assert.equal(SCENE_PROTOCOL_VERSION, 32);
+  assert.equal(SCENE_PROTOCOL_VERSION, 33);
   const command = {
     version: SCENE_PROTOCOL_VERSION,
     requestId: 1,

@@ -24,6 +24,8 @@ struct CullFrame {
   // x: acceptedWord, y: glassCandWord (0-based in WorkArena.data), z: maxVisInstances, w: hzbMaxMip
   arenaOffsets2: vec4u,
   hzbDims: array<vec4u, 4>,
+  // x: outlineRefsWord, y: maxOutlineClusters, z: reserved, w: reserved
+  outlineInfo: vec4u,
 }
 
 struct VisibleInstances {
@@ -222,8 +224,11 @@ fn cullInstancesMain(
     iBase = activeIdx * 24u;
     let flags = instanceCulls[iBase + 22u];
     let isBlend = (flags & 4u) != 0u;
-    let skipBlend = isBlend && ((cf.sceneBases.w & 4u) == 0u || (flags & 8u) != 0u);
-    if (!skipBlend) {
+    let isAlphaZero = (flags & 8u) != 0u;
+    let isMixed = (flags & 16u) != 0u;
+    let hasOutline = (flags & 32u) != 0u;
+    let skipInst = (!isMixed && !hasOutline) && (isAlphaZero || (isBlend && (cf.sceneBases.w & 4u) == 0u));
+    if (!skipInst) {
       let resSlot = instanceCulls[iBase + 11u];
       rBase = resSlot * 24u;
       let bMin = vec3f(sFloat(rBase + 16u), sFloat(rBase + 17u), sFloat(rBase + 18u));
@@ -241,7 +246,7 @@ fn cullInstancesMain(
       if (frustumRes.x == 0u) {
         let historyValid = (cf.sceneBases.w & 2u) != 0u;
         var occluded = false;
-        if (historyValid && !isBlend) {
+        if (historyValid && !isBlend && !isMixed && !hasOutline) {
           hzbOrigin = cf.hzbRelativeVP * vec4f(
             translateHighLowRelativeToEye(anchorHigh, anchorLow, cf.hzbCamHigh.xyz, cf.hzbCamLow.xyz),
             1.0

@@ -1,6 +1,12 @@
 import { defaultAssetLoaderGroup, type AssetLoaderGroup } from '../shared/assets/AssetLoaderOptions.js';
 import { readModelOptions } from '../shared/protocol/ModelProtocol.js';
 import type { ModelOptions, ModelSnapshot } from '../shared/protocol/ModelProtocol.js';
+import {
+  readModelFeatureStyleEntries,
+  readModelStyleTargets,
+  type ModelFeatureStyleEntry,
+  type ModelStyleTarget,
+} from '../shared/protocol/ModelStyleProtocol.js';
 import { ModelHandle } from './ModelHandle.js';
 import type { SceneWorkerClient } from './bridge/SceneWorkerClient.js';
 import type { ResourceCacheHandle } from './ResourceCacheHandle.js';
@@ -77,6 +83,26 @@ export class ModelCollectionHandle {
       await handle.destroy();
       throw error;
     }
+  }
+  /**
+   * Batch-apply incremental feature/primitive/component/model styles across one or more models in a single RPC.
+   * Accepts ScenePickResult directly as target.
+   */
+  async setFeatureStyles(entries: readonly ModelFeatureStyleEntry[]): Promise<void> {
+    this._bridge.requireLive();
+    const normalized = readModelFeatureStyleEntries(entries);
+    await this._bridge.request({ type: 'setModelFeatureStyles', entries: normalized });
+  }
+  /**
+   * Clear style overrides for specific targets across models, or clear all model style overrides when omitted.
+   */
+  async clearFeatureStyles(targets?: readonly ModelStyleTarget[]): Promise<void> {
+    this._bridge.requireLive();
+    const normalized = targets === undefined ? undefined : readModelStyleTargets(targets);
+    await this._bridge.request({
+      type: 'clearModelFeatureStyles',
+      ...(normalized === undefined ? {} : { targets: normalized }),
+    });
   }
   /**
    * @internal

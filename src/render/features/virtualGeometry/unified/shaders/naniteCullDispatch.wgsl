@@ -4,7 +4,7 @@ struct DispatchFrame {
   counts0: vec4u,
   counts1: vec4u,
   sceneBases: vec4u,
-  pad1: array<vec4u, 7>,
+  pad1: array<vec4u, 8>,
 }
 
 @group(0) @binding(0) var<uniform> df: DispatchFrame;

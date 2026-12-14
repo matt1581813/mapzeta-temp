@@ -1,0 +1,162 @@
+// Shared per-instance / per-feature style decoding and evaluation for unified Nanite passes.
+// Expects `featureStyleArena: array<u32>` to be declared by the including shader.
+const NANITE_STYLE_FLAG_HIDDEN: u32 = 1u;
+const NANITE_STYLE_FLAG_HAS_COLOR: u32 = 2u;
+const NANITE_STYLE_FLAG_COLOR_TINT: u32 = 4u;
+const NANITE_STYLE_FLAG_HAS_ALPHA: u32 = 8u;
+const NANITE_STYLE_FLAG_HAS_HIGHLIGHT: u32 = 16u;
+const NANITE_STYLE_FLAG_ALPHA_ZERO: u32 = 32u;
+const NANITE_STYLE_FLAG_TRANSLUCENT: u32 = 64u;
+const NANITE_STYLE_FLAG_OUTLINE: u32 = 128u;
+const NANITE_STYLE_FLAG_OUTLINE_XRAY: u32 = 256u;
+
+const NANITE_INST_FLAG_BLEND: u32 = 1u;
+const NANITE_INST_FLAG_INSTANCE_STYLE: u32 = 2u;
+const NANITE_INST_FLAG_FEATURE_STYLE: u32 = 4u;
+const NANITE_INST_FLAG_MIXED_TRANSLUCENT: u32 = 8u;
+const NANITE_INST_FLAG_OUTLINE: u32 = 16u;
+const NANITE_INST_FLAG_OUTLINE_XRAY: u32 = 32u;
+
+const NANITE_FEATURE_NONE: u32 = 0xffffffffu;
+
+fn decodeClusterFeatureId(
+  featureMeta: u32,
+  featureDataByteOffset: u32,
+  triIdx: u32,
+  triVertex0: u32
+) -> u32 {
+  if ((featureMeta & 0x80000000u) == 0u) {
+    return NANITE_FEATURE_NONE;
+  }
+  let mode = (featureMeta >> 29u) & 3u;
+  if (mode == 0u) {
+    let constantId = featureMeta & 0x1fffffffu;
+    return select(constantId, NANITE_FEATURE_NONE, constantId == 0x1fffffffu);
+  }
+  let elemIndex = select(triIdx, triVertex0, mode == 2u);
+  let widthShift = (featureMeta >> 27u) & 3u;
+  if (widthShift == 0u) {
+    let bytePos = featureDataByteOffset + elemIndex;
+    let word = featureStyleArena[bytePos >> 2u];
+    let v = (word >> ((bytePos & 3u) * 8u)) & 0xffu;
+    return select(v, NANITE_FEATURE_NONE, v == 0xffu);
+  }
+  if (widthShift == 1u) {
+    let bytePos = featureDataByteOffset + (elemIndex << 1u);
+    let word = featureStyleArena[bytePos >> 2u];
+    let v = (word >> ((bytePos & 2u) * 8u)) & 0xffffu;
+    return select(v, NANITE_FEATURE_NONE, v == 0xffffu);
+  }
+  return featureStyleArena[(featureDataByteOffset >> 2u) + elemIndex];
+}
+
+fn resolveNaniteStyleOffset(
+  instInfoY: u32,
+  instInfoZ: u32,
+  instInfoW: u32,
+  featureMeta: u32,
+  featureDataByteOffset: u32,
+  triIdx: u32,
+  triVertex0: u32
+) -> u32 {
+  if ((instInfoZ & NANITE_INST_FLAG_FEATURE_STYLE) != 0u && instInfoW != 0u && (featureMeta & 0x80000000u) != 0u) {
+    let localId = decodeClusterFeatureId(featureMeta, featureDataByteOffset, triIdx, triVertex0);
+    if (localId != NANITE_FEATURE_NONE) {
+      let featureStyleOff = featureStyleArena[instInfoW + localId];
+      if (featureStyleOff != 0u) {
+        return featureStyleOff;
+      }
+    }
+  }
+  if ((instInfoZ & NANITE_INST_FLAG_INSTANCE_STYLE) != 0u) {
+    return instInfoY >> 2u;
+  }
+  return 0u;
+}
+
+fn evaluateNaniteStyleColor(baseColor: vec4f, styleOff: u32, hdrScale: f32) -> vec4f {
+  if (styleOff == 0u) {
+    return vec4f(baseColor.rgb * hdrScale, baseColor.a);
+  }
+  let flags = featureStyleArena[styleOff + 8u];
+  var rgb = baseColor.rgb;
+  var alpha = baseColor.a;
+  if ((flags & NANITE_STYLE_FLAG_HAS_COLOR) != 0u) {
+    let styleRgb = vec3f(
+      bitcast<f32>(featureStyleArena[styleOff]),
+      bitcast<f32>(featureStyleArena[styleOff + 1u]),
+      bitcast<f32>(featureStyleArena[styleOff + 2u])
+    );
+    if ((flags & NANITE_STYLE_FLAG_COLOR_TINT) != 0u) {
+      rgb = rgb * styleRgb;
+    } else {
+      rgb = styleRgb;
+    }
+  }
+  if ((flags & NANITE_STYLE_FLAG_HAS_ALPHA) != 0u) {
+    alpha = bitcast<f32>(featureStyleArena[styleOff + 3u]);
+  }
+  if ((flags & NANITE_STYLE_FLAG_HAS_HIGHLIGHT) != 0u) {
+    let hlRgb = vec3f(
+      bitcast<f32>(featureStyleArena[styleOff + 4u]),
+      bitcast<f32>(featureStyleArena[styleOff + 5u]),
+      bitcast<f32>(featureStyleArena[styleOff + 6u])
+    );
+    let hlBlend = bitcast<f32>(featureStyleArena[styleOff + 7u]);
+    rgb = mix(rgb, hlRgb, hlBlend);
+  }
+  return vec4f(rgb * hdrScale, alpha);
+}
+
+fn isNaniteStyleOpaqueDrawable(instInfoZ: u32, styleOff: u32) -> bool {
+  if (styleOff == 0u) {
+    return (instInfoZ & NANITE_INST_FLAG_BLEND) == 0u;
+  }
+  let flags = featureStyleArena[styleOff + 8u];
+  if ((flags & (NANITE_STYLE_FLAG_HIDDEN | NANITE_STYLE_FLAG_ALPHA_ZERO | NANITE_STYLE_FLAG_TRANSLUCENT)) != 0u) {
+    return false;
+  }
+  if ((flags & NANITE_STYLE_FLAG_HAS_ALPHA) != 0u) {
+    return true;
+  }
+  return (instInfoZ & NANITE_INST_FLAG_BLEND) == 0u;
+}
+
+fn isNaniteStyleGlassDrawable(instInfoZ: u32, baseAlpha: f32, styleOff: u32) -> bool {
+  if (styleOff == 0u) {
+    return (instInfoZ & NANITE_INST_FLAG_BLEND) != 0u && baseAlpha > 0.0;
+  }
+  let flags = featureStyleArena[styleOff + 8u];
+  if ((flags & (NANITE_STYLE_FLAG_HIDDEN | NANITE_STYLE_FLAG_ALPHA_ZERO)) != 0u) {
+    return false;
+  }
+  if ((flags & NANITE_STYLE_FLAG_TRANSLUCENT) != 0u) {
+    return true;
+  }
+  if ((flags & NANITE_STYLE_FLAG_HAS_ALPHA) != 0u) {
+    return false;
+  }
+  return (instInfoZ & NANITE_INST_FLAG_BLEND) != 0u && baseAlpha > 0.0;
+}
+
+fn isNaniteStylePickable(instInfoZ: u32, baseAlpha: f32, styleOff: u32, glassOnly: bool) -> bool {
+  if (glassOnly) {
+    return isNaniteStyleGlassDrawable(instInfoZ, baseAlpha, styleOff);
+  }
+  if (styleOff == 0u) {
+    return baseAlpha > 0.0;
+  }
+  let flags = featureStyleArena[styleOff + 8u];
+  return (flags & (NANITE_STYLE_FLAG_HIDDEN | NANITE_STYLE_FLAG_ALPHA_ZERO)) == 0u;
+}
+
+fn getNaniteStyleOutlineGroup(styleOff: u32) -> u32 {
+  if (styleOff == 0u) {
+    return 0u;
+  }
+  let flags = featureStyleArena[styleOff + 8u];
+  if ((flags & NANITE_STYLE_FLAG_HIDDEN) != 0u || (flags & NANITE_STYLE_FLAG_OUTLINE) == 0u) {
+    return 0u;
+  }
+  return featureStyleArena[styleOff + 9u] & 0xffu;
+}

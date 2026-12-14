@@ -1,5 +1,5 @@
 // Direct hardware Visibility Buffer rasterizer from binnedRefs (writes r32uint visId + Reverse-Z depth).
-// Prepended with translateHighLowRelativeToEye.wgsl.
+// Prepended with translateHighLowRelativeToEye.wgsl and naniteFeatureStyle.wgsl.
 struct VisClusterRecord {
   aabbMin: vec3f,
   chunkWordOffset: u32,
@@ -7,8 +7,8 @@ struct VisClusterRecord {
   packedBankCounts: u32,
   ownerPageSlot: u32,
   pageLocalCluster: u32,
-  reserved0: u32,
-  reserved1: u32,
+  featureMeta: u32,
+  featureDataByteOffset: u32,
 }
 
 struct VisInstanceRecord {
@@ -31,6 +31,7 @@ struct VisModelView {
 @group(0) @binding(4) var<storage, read> instances: array<VisInstanceRecord>;
 @group(0) @binding(5) var<storage, read> transforms: array<mat4x4f>;
 @group(1) @binding(0) var<uniform> modelView: VisModelView;
+@group(2) @binding(0) var<storage, read> featureStyleArena: array<u32>;
 
 struct VisRasterVertex {
   @builtin(position) position: vec4f,
@@ -175,6 +176,22 @@ fn drawVisCluster(
   let stripWordOffset = chunkBank[rec.chunkWordOffset + 7u];
   let triIdx = corner / 3u;
   let tri = decodeVisStripTriangle(rec.chunkWordOffset + stripWordOffset, triCount, triIdx);
+  if (
+    (inst.info.z & (NANITE_INST_FLAG_INSTANCE_STYLE | NANITE_INST_FLAG_FEATURE_STYLE | NANITE_INST_FLAG_MIXED_TRANSLUCENT)) != 0u
+  ) {
+    let styleOff = resolveNaniteStyleOffset(
+      inst.info.y,
+      inst.info.z,
+      inst.info.w,
+      rec.featureMeta,
+      rec.featureDataByteOffset,
+      triIdx,
+      tri.x
+    );
+    if (!isNaniteStyleOpaqueDrawable(inst.info.z, styleOff)) {
+      return VisRasterVertex(vec4f(2.0, 0.0, 0.0, 1.0), 0u);
+    }
+  }
   let localV = tri[corner - triIdx * 3u];
   let localPos = readVisLocalPosition(rec.chunkWordOffset, hdr0, localV);
 

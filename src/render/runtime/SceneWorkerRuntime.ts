@@ -328,6 +328,12 @@ export class SceneWorkerRuntime {
           model = await this._models!.remove(command.id);
           this._environment?.setModelPresence(this._models!.hasModels);
         }
+        if (command.type === 'setModelFeatureStyles') {
+          await this._models!.setFeatureStyles(command.entries);
+        }
+        if (command.type === 'clearModelFeatureStyles') {
+          await this._models!.clearFeatureStyles(command.modelId, command.targets);
+        }
         if (command.type === 'configureGlobe') {
           if (this._globe === undefined) {
             throw new Error('This Viewer has no globe surface.');

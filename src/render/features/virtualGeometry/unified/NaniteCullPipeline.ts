@@ -73,10 +73,11 @@ export interface NaniteHzbViewParams {
 }
 
 const CULL_UNIFORM_STRIDE = 512;
-const CULL_UNIFORM_SLICE_BYTES = 496;
+const CULL_UNIFORM_SLICE_BYTES = 512;
 const HZB_BIN_UNIFORM_STRIDE = 256;
 const HZB_BIN_UNIFORM_SLICE_BYTES = 96;
 const WORK_ARENA_HEADER_WORDS = 32;
+export const NANITE_MAX_OUTLINE_CLUSTERS = 8192;
 const INITIAL_VISIBLE_INSTANCE_CAPACITY = 4096;
 const DEPTH_READ_SLOT_COUNT = 3;
 const DEPTH_SHRINK_INITIAL_FRAMES = 8;
@@ -145,6 +146,7 @@ export class NaniteCullPipeline {
   private _acceptedWord = 0;
   private _glassCandWord = 0;
   private _glassAcceptedWord = 0;
+  private _outlineRefsWord = 0;
 
   private readonly _depthReadRing: DepthReadSlot[];
   private _mainStepBudget = NANITE_MAX_TRAVERSAL_DISPATCHES;
@@ -737,6 +739,21 @@ export class NaniteCullPipeline {
     return (this.maxBins * NANITE_PHASE_COUNT + 6) * NANITE_INDIRECT_RECORD_BYTES;
   }
 
+  /** Indirect draw args slot (vertexCount=384, instanceCount=outlineClusters, 0, 0) written by allocatePhaseBins(0). */
+  get outlineDrawIndirectOffsetBytes(): number {
+    return (this.maxBins * NANITE_PHASE_COUNT + 12) * NANITE_INDIRECT_RECORD_BYTES;
+  }
+
+  /** 0-based word offset in workArena.data holding packed (clusterSlot, instanceId) pairs for outlined clusters. */
+  get outlineRefsDataWordOffset(): number {
+    return this._outlineRefsWord;
+  }
+
+  /** Absolute word offset from start of workArenaBuffer (including 32-word header). */
+  get outlineRefsBufferWordOffset(): number {
+    return WORK_ARENA_HEADER_WORDS + this._outlineRefsWord;
+  }
+
   get mainStepBudget(): number {
     return this._mainStepBudget;
   }
@@ -945,7 +962,8 @@ export class NaniteCullPipeline {
     view: NaniteCullViewInput,
     hzbParams: NaniteHzbViewParams,
     hasGlass: boolean,
-    commitHistory = true
+    commitHistory = true,
+    hasOutlines = false
   ): void {
     this._requireAlive();
     if (scene.maxBins !== this.maxBins) {
@@ -988,7 +1006,9 @@ export class NaniteCullPipeline {
       scene,
       hasGlass,
       commitHistory,
-      queue
+      queue,
+      undefined,
+      hasOutlines
     );
     this._writeHzbBinUniformSlice(0, 0, totalBins, queue);
 
@@ -1185,7 +1205,8 @@ export class NaniteCullPipeline {
   getRasterBindings(
     pool: NanitePagePool,
     scene: NaniteSceneTable,
-    view: ModelViewUniforms
+    view: ModelViewUniforms,
+    featureStyleArena: GPUBuffer
   ): NaniteRasterSceneBindings {
     this._requireAlive();
     return {
@@ -1194,6 +1215,7 @@ export class NaniteCullPipeline {
       indirectArgs: this.indirectArgsBuffer,
       instances: scene.instancesBuffer,
       transforms: scene.transformsBuffer,
+      featureStyleArena,
       view,
       totalBins: Math.min(this.maxBins, pool.banks.length * NANITE_BINS_PER_BANK),
       transformStride: scene.transformStride,
@@ -1247,6 +1269,7 @@ export class NaniteCullPipeline {
     this._acceptedWord = this._postCandWord + this._candidateCapacity * 2;
     this._glassCandWord = this._acceptedWord + this._visibleCapacity * 2;
     this._glassAcceptedWord = this._glassCandWord + this._visibleCapacity * 2;
+    this._outlineRefsWord = this._glassAcceptedWord + this._visibleCapacity * 2;
   }
 
   private _ensureVisibleInstanceCapacity(requiredInstances: number): void {
@@ -1315,7 +1338,8 @@ export class NaniteCullPipeline {
     hasGlass: boolean,
     commitHistory: boolean,
     queue: GPUQueue,
-    hzb?: NaniteHzbPyramid
+    hzb?: NaniteHzbPyramid,
+    hasOutlines = false
   ): void {
     const cam = view.cameraPositionWC;
     encodePositionHighLow(cam.x, cam.y, cam.z, this._camHigh, this._camLow);
@@ -1393,7 +1417,8 @@ export class NaniteCullPipeline {
       (this._hasCommittedHistory ? 8 : 0) |
       (commitHistory ? 16 : 0) |
       (isPost ? 32 : 0) |
-      (view.includeResidentDemand !== false ? 64 : 0);
+      (view.includeResidentDemand !== false ? 64 : 0) |
+      (hasOutlines ? 128 : 0);
 
     cw[92] = scene.hierarchyBaseWord;
     cw[93] = scene.transformStride;
@@ -1422,6 +1447,10 @@ export class NaniteCullPipeline {
     } else {
       cw.fill(0, 108, 124);
     }
+    cw[124] = this._outlineRefsWord;
+    cw[125] = NANITE_MAX_OUTLINE_CLUSTERS;
+    cw[126] = 0;
+    cw[127] = 0;
 
     queue.writeBuffer(this._cullUniformBacking.resource.resource!, bufferOffset, this._cullBytes);
   }
@@ -1594,5 +1623,12 @@ export class NaniteCullPipeline {
 }
 
 function _computeArenaWords(occInstCap: number, nodeCap: number, candCap: number, visCap: number): number {
-  return WORK_ARENA_HEADER_WORDS + occInstCap + nodeCap * 2 + candCap * 4 + visCap * 6;
+  return (
+    WORK_ARENA_HEADER_WORDS +
+    occInstCap +
+    nodeCap * 2 +
+    candCap * 4 +
+    visCap * 6 +
+    NANITE_MAX_OUTLINE_CLUSTERS * 2
+  );
 }

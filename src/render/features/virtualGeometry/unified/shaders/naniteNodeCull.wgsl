@@ -20,6 +20,7 @@ struct CullFrame {
   arenaOffsets: vec4u,
   arenaOffsets2: vec4u,
   hzbDims: array<vec4u, 4>,
+  outlineInfo: vec4u,
 }
 
 struct NodeQueueIn {
@@ -271,7 +272,7 @@ fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
           let lo = vec3f(bx - ex, by - ey, bz - ez);
           let hi = vec3f(bx + ex, by + ey, bz + ez);
           let instFlags = visibleInstances.data[instBase + 50u];
-          let isBlend = (instFlags & 4u) != 0u;
+          let skipNodeHzb = (instFlags & (4u | 16u | 32u)) != 0u;
           let currOrigin = vVec4(instBase);
           let currCol0 = vVec4(instBase + 4u);
           let currCol1 = vVec4(instBase + 8u);
@@ -279,7 +280,7 @@ fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
           let frustumBox = testBoxClipAndHzb(lo, hi, currOrigin, currCol0, currCol1, currCol2, false, true);
           if (frustumBox.x != 0u) {
             visible = false;
-          } else if (!isBlend) {
+          } else if (!skipNodeHzb) {
             if (!isPostPass) {
               let historyValid = (cf.sceneBases.w & 2u) != 0u;
               if (historyValid) {

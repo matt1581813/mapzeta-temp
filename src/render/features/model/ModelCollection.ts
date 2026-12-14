@@ -1,5 +1,16 @@
-import { tilePickResolver } from '../virtualGeometry/mztt/MzttPick.js';
+import { readTileFeatureDescriptor, tilePickResolver } from '../virtualGeometry/mztt/MzttPick.js';
 import { propertyRow } from '../../../shared/data/GltfProperties.js';
+import type {
+  NormalizedModelFeatureStyleEntry,
+  NormalizedModelStyleTarget,
+} from '../../../shared/protocol/ModelStyleProtocol.js';
+import {
+  GltfStyleController,
+  type GltfOutlineDrawItem,
+  type GltfStyledSubDraw,
+} from './GltfStyleController.js';
+import { OutlineGroupRegistry } from './OutlineGroupRegistry.js';
+import { SelectionOutlinePass } from '../postProcess/SelectionOutlinePass.js';
 import type { NaniteSurfacePhase, SceneGeometryWork } from '../../pipeline/contracts/SceneGeometryWork.js';
 import type { OcclusionPass, OcclusionBatch } from '../occlusion/OcclusionPass.js';
 import { NativeGlassOit } from '../virtualGeometry/NativeGlassOit.js';
@@ -42,6 +53,7 @@ import type { NativeRootPrimitive } from '../virtualGeometry/NativeRootPrimitive
 interface Geometry {
   readonly propertyTable?: ModelGeometryData['propertyTable'];
   readonly featureIds?: Uint32Array<ArrayBuffer> | undefined;
+  readonly cpuIndices?: Uint16Array<ArrayBuffer> | Uint32Array<ArrayBuffer> | undefined;
   readonly positions: GPUBuffer;
   readonly indices: GPUBuffer;
   readonly indexFormat: GPUIndexFormat;
@@ -75,7 +87,15 @@ interface Draw {
     readonly anchorHigh: number[];
     readonly anchorLow: number[];
   };
+  styleHidden?: boolean;
+  styleTranslucent?: boolean;
+  styleOutlineGroupId?: number;
+  styledBaseRgba?: readonly [number, number, number, number] | undefined;
+  styledSubDraws?: GltfStyledSubDraw[] | undefined;
 }
+type PendingStyleOp =
+  | { readonly kind: 'set'; readonly entries: readonly NormalizedModelFeatureStyleEntry[] }
+  | { readonly kind: 'clear'; readonly targets?: readonly NormalizedModelStyleTarget[] | undefined };
 interface Instance {
   readonly loaderId: number;
   readonly id: number;
@@ -93,6 +113,7 @@ interface Instance {
   bounds: BoundingSphere | undefined;
   primitiveBatch?: OcclusionBatch & { rows: Float32Array<ArrayBuffer> };
   readonly mztt: MzttInstance | undefined;
+  pendingStyleOps?: PendingStyleOp[] | undefined;
 }
 interface MzttInstance {
   pick?: import('../virtualGeometry/mztt/MzttPick.js').ResolveMztt;
@@ -117,6 +138,11 @@ export class ModelCollection implements SceneGeometryWork {
   private _unified: NaniteUnifiedRuntime | undefined;
   private _unifiedPreparing: Promise<NaniteUnifiedRuntime> | undefined;
   private _unifiedActive = false;
+  private readonly _outlineGroups = new OutlineGroupRegistry();
+  private readonly _gltfStyles: GltfStyleController;
+  private readonly _gltfOutlineDraws: GltfOutlineDrawItem[] = [];
+  private _outlinePass: SelectionOutlinePass | undefined;
+  private _outlinePreparing: Promise<SelectionOutlinePass> | undefined;
   hasOcclusionCandidates = false;
   primitiveOccluder: IndexedDraw | undefined;
   private readonly _primitiveFrame: Instance[] = [];
@@ -164,6 +190,7 @@ export class ModelCollection implements SceneGeometryWork {
     this._sources = new ModelSourceLoader(resources);
     this._notify = notify;
     this._cache = cache;
+    this._gltfStyles = new GltfStyleController(backend, this._outlineGroups);
   }
 
   /**
@@ -215,6 +242,9 @@ export class ModelCollection implements SceneGeometryWork {
           draw.values.color[channel] = draw.data.color[channel]! * scale;
         }
         draw.uniformRevision.value++;
+      }
+      if (this._program !== undefined && entry.draws.length > 0) {
+        this._gltfStyles.adoptColorFormat(entry.draws, this._program, format, scale);
       }
     }
   }
@@ -433,8 +463,10 @@ export class ModelCollection implements SceneGeometryWork {
     this._viewUniforms?.prepareFrame(view);
     this._commands.length = 0;
     this._mzttGlassFrame.length = 0;
+    this._gltfOutlineDraws.length = 0;
     this._oitActive = false;
     this._oitDraws.length = 0;
+    let hasGltfOit = false;
     for (const entry of this._instances.values()) {
       if (entry.status !== 'ready' || !entry.configuration.show) {
         continue;
@@ -452,6 +484,9 @@ export class ModelCollection implements SceneGeometryWork {
       if (entry.primitiveBatch) {
         this._primitiveFrame.push(entry);
       }
+      if (this._outlineGroups.hasActiveOutlines && entry.draws.length > 0) {
+        this._gltfStyles.collectOutlineDraws(entry.draws, this._gltfOutlineDraws);
+      }
       for (const draw of entry.draws) {
         if (draw.viewRevision !== this._viewUniforms!.revision) {
           // Keep the original Float64 View*linear product; narrowing occurs only in the existing packer.
@@ -463,6 +498,21 @@ export class ModelCollection implements SceneGeometryWork {
           draw.projectionRevision.value++;
           draw.viewRevision = this._viewUniforms!.revision;
         }
+        if (draw.styledSubDraws !== undefined) {
+          for (const sub of draw.styledSubDraws) {
+            if (sub.translucent) {
+              hasGltfOit = true;
+            }
+            this._commands.push(sub.command);
+          }
+          continue;
+        }
+        if (draw.styleHidden) {
+          continue;
+        }
+        if (draw.styleTranslucent) {
+          hasGltfOit = true;
+        }
         const sphere = draw.command.primitiveOcclusion!.sphere;
         const distanceSquared = Cartesian3.distanceSquared(sphere.center, view.positionWC);
         const coverage = (sphere.radius * sphere.radius) / Math.max(distanceSquared, 1e-20);
@@ -473,6 +523,9 @@ export class ModelCollection implements SceneGeometryWork {
         primitiveCount++;
         this._commands.push(draw.command);
       }
+    }
+    if (hasGltfOit && this._oitStage !== undefined) {
+      this._oitActive = true;
     }
     if (this._unified !== undefined && this._unified.hasMountedTiles) {
       this._unifiedActive ||= this._tilesVisibleUnified();
@@ -521,30 +574,36 @@ export class ModelCollection implements SceneGeometryWork {
         tile.pickIndexed?.(pick, submitted, entry.mztt!.pick!);
       }
       for (const draw of entry.draws) {
+        const data = draw.data;
+        const mode = data.doubleSided ? 2 : draw.mirrored ? 1 : 0;
+        const resolveGltf = (_placement: number, _index: number, vertex: number) => {
+          const id = draw.geometry.featureIds?.[vertex];
+          const metadata =
+            id !== undefined && id !== data.nullFeatureId && draw.geometry.propertyTable
+              ? propertyRow(draw.geometry.propertyTable, id)
+              : data.metadata;
+          return {
+            kind: 'gltf' as const,
+            modelId: entry.id,
+            ...(data.sourceNode === undefined ? {} : { sourceNode: data.sourceNode }),
+            ...(data.sourceMesh === undefined ? {} : { sourceMesh: data.sourceMesh }),
+            sourcePrimitive: data.sourcePrimitive ?? data.geometry,
+            ...(id === undefined || id === data.nullFeatureId ? {} : { featureId: id }),
+            ...(metadata === undefined ? {} : { metadata }),
+          };
+        };
+        if (draw.styledSubDraws !== undefined) {
+          for (const sub of draw.styledSubDraws) {
+            if (submitted.has(sub.command)) {
+              pick.model(sub.command, mode, resolveGltf);
+            }
+          }
+          continue;
+        }
         if (!submitted.has(draw.command)) {
           continue;
         }
-        const data = draw.data;
-        pick.model(
-          draw.command,
-          data.doubleSided ? 2 : draw.mirrored ? 1 : 0,
-          (_placement, _index, vertex) => {
-            const id = draw.geometry.featureIds?.[vertex];
-            const metadata =
-              id !== undefined && id !== data.nullFeatureId && draw.geometry.propertyTable
-                ? propertyRow(draw.geometry.propertyTable, id)
-                : data.metadata;
-            return {
-              kind: 'gltf',
-              modelId: entry.id,
-              ...(data.sourceNode === undefined ? {} : { sourceNode: data.sourceNode }),
-              ...(data.sourceMesh === undefined ? {} : { sourceMesh: data.sourceMesh }),
-              sourcePrimitive: data.sourcePrimitive ?? data.geometry,
-              ...(id === undefined || id === data.nullFeatureId ? {} : { featureId: id }),
-              ...(metadata === undefined ? {} : { metadata }),
-            };
-          }
-        );
+        pick.model(draw.command, mode, resolveGltf);
       }
     }
   }
@@ -642,6 +701,26 @@ export class ModelCollection implements SceneGeometryWork {
     stage.resolve(encoder, temporal?.history);
   }
 
+  encodeOverlay(
+    encoder: GPUCommandEncoder,
+    view: GPURenderPassColorAttachment['view'],
+    _format: GPUTextureFormat,
+    depth: SceneDepthSnapshot
+  ): void {
+    if (!this._outlineGroups.hasActiveOutlines) {
+      this._outlinePass?.releaseScreen();
+      return;
+    }
+    this._outlinePass?.encode(
+      encoder,
+      view,
+      depth,
+      this._outlineGroups,
+      this._unifiedActive ? this._unified : undefined,
+      this._gltfOutlineDraws
+    );
+  }
+
   /** Visible Native owners encode their selection before the original shared surface pass. */
   encode(encoder: GPUCommandEncoder): void {
     if (this._unifiedActive) {
@@ -672,6 +751,194 @@ export class ModelCollection implements SceneGeometryWork {
     this._mzttGlassFrame.length = 0;
   }
   /** Registered models share one scene-linear SDR surface. */
+  /**
+   * Apply incremental feature/primitive/component/model style patches across one or more models.
+   * Works seamlessly for both unified MZTT Nanite models and static glTF models (and queues if still loading).
+   */
+  async setFeatureStyles(entries: readonly NormalizedModelFeatureStyleEntry[]): Promise<void> {
+    if (this._closed) {
+      throw new Error('Model collection is destroyed.');
+    }
+    const byModel = new Map<number, NormalizedModelFeatureStyleEntry[]>();
+    for (const item of entries) {
+      const id = item.target.modelId;
+      this._get(id);
+      let list = byModel.get(id);
+      if (list === undefined) {
+        list = [];
+        byModel.set(id, list);
+      }
+      list.push(item);
+    }
+    for (const [modelId, list] of byModel) {
+      const entry = this._instances.get(modelId);
+      if (entry === undefined || entry.status === 'destroyed' || entry.status === 'failed') {
+        continue;
+      }
+      if (entry.mztt !== undefined) {
+        if (this._unified?.hasStyledModel(modelId)) {
+          await this._unified.applyModelFeatureStyles(modelId, list);
+          if (this._unified.hasGlass) {
+            await this._ensureGlassOit(true);
+          }
+          if (this._outlineGroups.hasActiveOutlines) {
+            await this._ensureOutlinePass();
+          }
+        } else {
+          (entry.pendingStyleOps ??= []).push({ kind: 'set', entries: list });
+        }
+      } else {
+        this._gltfStyles.applyLogicalEntries(modelId, list);
+        if (entry.status === 'ready') {
+          await this._syncGltfStyles(entry);
+        } else {
+          (entry.pendingStyleOps ??= []).push({ kind: 'set', entries: list });
+        }
+      }
+    }
+  }
+
+  /**
+   * Clear style overrides on specific targets, on one model, or across all models.
+   */
+  async clearFeatureStyles(
+    modelId?: number,
+    targets?: readonly NormalizedModelStyleTarget[]
+  ): Promise<void> {
+    if (this._closed) {
+      throw new Error('Model collection is destroyed.');
+    }
+    if (targets !== undefined && targets.length > 0) {
+      const byModel = new Map<number, NormalizedModelStyleTarget[]>();
+      for (const t of targets) {
+        this._get(t.modelId);
+        let list = byModel.get(t.modelId);
+        if (list === undefined) {
+          list = [];
+          byModel.set(t.modelId, list);
+        }
+        list.push(t);
+      }
+      for (const [id, list] of byModel) {
+        await this._clearOneModelStyles(id, list);
+      }
+      return;
+    }
+    if (modelId !== undefined) {
+      this._get(modelId);
+      await this._clearOneModelStyles(modelId, undefined);
+      return;
+    }
+    for (const id of Array.from(this._instances.keys())) {
+      await this._clearOneModelStyles(id, undefined);
+    }
+  }
+
+  private async _clearOneModelStyles(
+    modelId: number,
+    targets: readonly NormalizedModelStyleTarget[] | undefined
+  ): Promise<void> {
+    const entry = this._instances.get(modelId);
+    if (entry === undefined || entry.status === 'destroyed' || entry.status === 'failed') {
+      return;
+    }
+    if (entry.mztt !== undefined) {
+      if (this._unified?.hasStyledModel(modelId)) {
+        await this._unified.clearModelFeatureStyles(modelId, targets);
+      } else if (targets === undefined) {
+        entry.pendingStyleOps = undefined;
+      } else {
+        (entry.pendingStyleOps ??= []).push({ kind: 'clear', targets });
+      }
+    } else {
+      this._gltfStyles.clearLogical(modelId, targets);
+      if (entry.status === 'ready') {
+        await this._syncGltfStyles(entry);
+      } else if (targets === undefined) {
+        entry.pendingStyleOps = undefined;
+      }
+    }
+  }
+
+  private async _syncGltfStyles(entry: Instance): Promise<void> {
+    const { needsOit } = await this._gltfStyles.syncModelDraws(
+      entry.id,
+      entry.draws,
+      entry.pages,
+      this._program,
+      this._viewUniforms,
+      this._colorFormat,
+      this._colorScale
+    );
+    if (needsOit) {
+      await this._ensureGlassOit(false);
+      this._backend.setGeometryWork(this);
+    }
+    if (this._outlineGroups.hasActiveOutlines) {
+      await this._ensureOutlinePass();
+      this._backend.setGeometryWork(this);
+    }
+  }
+
+  private async _ensureOutlinePass(): Promise<void> {
+    if (this._outlinePass !== undefined || this._closed) {
+      return;
+    }
+    this._outlinePreparing ??= SelectionOutlinePass.create(this._backend).catch((error) => {
+      this._outlinePreparing = undefined;
+      throw error;
+    });
+    this._outlinePass = await this._outlinePreparing;
+  }
+
+  private async _ensureGlassOit(withUnifiedGlass: boolean): Promise<void> {
+    if (this._oitStage === undefined) {
+      this._oitPreparing ??= NativeGlassOit.create(this._backend).catch((error) => {
+        this._oitPreparing = undefined;
+        throw error;
+      });
+      this._oitStage = await this._oitPreparing;
+    }
+    if (withUnifiedGlass && this._unified !== undefined) {
+      await this._unified.prepareGlass();
+    }
+  }
+
+  private async _replayPendingStyleOps(entry: Instance): Promise<void> {
+    const ops = entry.pendingStyleOps;
+    if (ops === undefined || ops.length === 0) {
+      return;
+    }
+    entry.pendingStyleOps = undefined;
+    for (const op of ops) {
+      if (this._instances.get(entry.id) !== entry || this._closed) {
+        return;
+      }
+      if (entry.mztt !== undefined) {
+        if (this._unified?.hasStyledModel(entry.id)) {
+          if (op.kind === 'set') {
+            await this._unified.applyModelFeatureStyles(entry.id, op.entries);
+            if (this._unified.hasGlass) {
+              await this._ensureGlassOit(true);
+            }
+            if (this._outlineGroups.hasActiveOutlines) {
+              await this._ensureOutlinePass();
+            }
+          } else {
+            await this._unified.clearModelFeatureStyles(entry.id, op.targets);
+          }
+        }
+      } else {
+        if (op.kind === 'set') {
+          this._gltfStyles.applyLogicalEntries(entry.id, op.entries);
+        } else {
+          this._gltfStyles.clearLogical(entry.id, op.targets);
+        }
+        await this._syncGltfStyles(entry);
+      }
+    }
+  }
+
   get hasModels(): boolean {
     return this._instances.size !== 0;
   }
@@ -763,6 +1030,10 @@ export class ModelCollection implements SceneGeometryWork {
     await this._unified?.destroy();
     this._unified = undefined;
     this._oitStage?.destroy();
+    this._outlinePass?.destroy();
+    this._outlinePass = undefined;
+    this._gltfStyles.destroy();
+    this._outlineGroups.clear();
     for (const result of results) {
       if (result.status === 'rejected') {
         throw result.reason;
@@ -811,7 +1082,15 @@ export class ModelCollection implements SceneGeometryWork {
       );
       signal.throwIfAborted();
       const { sphere, components, detail } = readTilePlacement(first, entry.configuration);
-      owner.pick = tilePickResolver(entry.id, url, first.metadata, components, this._resources);
+      const featureDescriptor = readTileFeatureDescriptor(url, first.metadata);
+      owner.pick = tilePickResolver(
+        entry.id,
+        url,
+        first.metadata,
+        components,
+        this._resources,
+        featureDescriptor
+      );
       const catalog = mztt!.detailCatalog;
       const clusteredGlass = components.some(
         (row) => row.blend && first.geometries[row.geometry]!.kind === 'native'
@@ -827,7 +1106,8 @@ export class ModelCollection implements SceneGeometryWork {
           installSignal.throwIfAborted();
           const runtime = (this._unified ??= await (this._unifiedPreparing ??= NaniteUnifiedRuntime.create(
             this._backend,
-            this._resources
+            this._resources,
+            this._outlineGroups
           ).catch((error) => {
             this._unifiedPreparing = undefined;
             throw error;
@@ -835,14 +1115,11 @@ export class ModelCollection implements SceneGeometryWork {
           installSignal.throwIfAborted();
           runtime.setColorScale(this._colorScale);
           if (clusteredGlass) {
-            this._oitPreparing ??= NativeGlassOit.create(this._backend).catch((error) => {
-              this._oitPreparing = undefined;
-              throw error;
-            });
-            this._oitStage = await this._oitPreparing;
-            await runtime.prepareGlass();
+            await this._ensureGlassOit(true);
           }
           const tile = await runtime.mountTile({
+            modelId: entry.id,
+            featureDescriptor,
             prepared,
             request,
             catalog,
@@ -855,6 +1132,7 @@ export class ModelCollection implements SceneGeometryWork {
           });
           this._backend.setGeometryWork(this);
           this._drawsRevision++;
+          await this._replayPendingStyleOps(entry);
           return { ...tile, glassBounds: sphere, clusteredGlass };
         },
         (error) => {
@@ -1008,6 +1286,10 @@ export class ModelCollection implements SceneGeometryWork {
       }
       entry.current = undefined;
       entry.status = 'ready';
+      await this._replayPendingStyleOps(entry);
+      if (this._instances.get(entry.id) !== entry) {
+        return;
+      }
       entry.revision++;
       this._notify(this._snapshot(entry));
     } catch (error) {
@@ -1113,6 +1395,7 @@ export class ModelCollection implements SceneGeometryWork {
     entry.geometry.push({
       propertyTable: data.propertyTable,
       featureIds: data.featureIds,
+      cpuIndices: data.featureIds === undefined ? undefined : data.indices,
       positions,
       indices,
       indexFormat: data.indices instanceof Uint16Array ? 'uint16' : 'uint32',
@@ -1295,6 +1578,7 @@ export class ModelCollection implements SceneGeometryWork {
       );
       draw.mirrored = placement.mirrored;
       draw.uniformRevision.value++;
+      this._gltfStyles.syncDrawAnchors(draw);
       draw.command.pipeline = this._program!.pipeline(
         draw.data.doubleSided,
         placement.mirrored,
@@ -1317,8 +1601,10 @@ export class ModelCollection implements SceneGeometryWork {
    */
   private _release(entry: Instance): void {
     this._commands.length = 0;
+    this._gltfStyles.removeModel(entry.id);
     for (const draw of entry.draws) {
       draw.retired = true;
+      this._gltfStyles.releaseDrawResources(draw, entry.pages, this._program);
       for (const [owner, pending] of draw.temporals) {
         if (pending.record !== undefined) {
           owner.releaseDraw(pending.record);

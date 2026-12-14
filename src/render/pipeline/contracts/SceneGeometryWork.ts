@@ -56,6 +56,13 @@ export interface SceneGeometryWork {
     depth: SceneDepthSnapshot,
     temporal: TemporalGeometry | undefined
   ): void;
+  /** Optional post-tonemap / post-TAA overlay (such as selection outlines) composited onto presentation view. */
+  encodeOverlay?(
+    encoder: GPUCommandEncoder,
+    view: GPURenderPassColorAttachment['view'],
+    format: GPUTextureFormat,
+    depth: SceneDepthSnapshot
+  ): void;
   /** Start asynchronous feedback only after the original submit was accepted; discard leaves it retryable. */
   settle(submitted: boolean): void;
 }

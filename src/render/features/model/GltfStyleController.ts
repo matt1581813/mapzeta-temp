@@ -1,0 +1,529 @@
+import type { ModelDrawData } from '../../../shared/data/ModelAsset.js';
+import type {
+  ModelColorMode,
+  NormalizedModelFeatureStyleEntry,
+  NormalizedModelFeatureStylePatch,
+  NormalizedModelHighlightStyle,
+  NormalizedModelOutlineStyle,
+  NormalizedModelStyleTarget,
+} from '../../../shared/protocol/ModelStyleProtocol.js';
+import type { IndexedDraw } from '../../gpu/IndexedDraw.js';
+import type { PreparedDrawBindings } from '../../gpu/shaders/DrawBindingCompiler.js';
+import type { UniformPageSet, UniformPageSlot } from '../../gpu/UniformPageSet.js';
+import type { WebGPUBackend } from '../../gpu/WebGPUBackend.js';
+import type { SurfaceColorFormat } from '../../pipeline/contracts/SurfaceColor.js';
+import type { ModelViewUniforms } from './ModelViewUniforms.js';
+import type { OutlineGroupRegistry } from './OutlineGroupRegistry.js';
+import type { StaticModelProgram } from './StaticModelProgram.js';
+
+export interface GltfStyleLayer {
+  show?: boolean | undefined;
+  color?: readonly [number, number, number] | undefined;
+  colorMode?: ModelColorMode | undefined;
+  alpha?: number | undefined;
+  highlight?: NormalizedModelHighlightStyle | undefined;
+  outline?: NormalizedModelOutlineStyle | undefined;
+}
+
+export interface GltfOutlineDrawItem {
+  readonly draw: IndexedDraw;
+  readonly cullMode: 0 | 1 | 2;
+  readonly outlineGroupId: number;
+}
+
+export interface GltfStyledSubDraw {
+  readonly indices: GPUBuffer;
+  readonly slot: UniformPageSlot;
+  readonly instanceBindings: PreparedDrawBindings;
+  readonly values: {
+    readonly color: number[];
+    readonly anchorHigh: number[];
+    readonly anchorLow: number[];
+  };
+  readonly uniformRevision: { value: number };
+  readonly baseRgba: readonly [number, number, number, number];
+  readonly translucent: boolean;
+  readonly outlineGroupId: number;
+  readonly command: IndexedDraw;
+}
+
+export interface GltfStyledDrawHost {
+  readonly data: ModelDrawData;
+  readonly geometry: {
+    readonly positions: GPUBuffer;
+    readonly indexFormat: GPUIndexFormat;
+    readonly featureIds?: Uint32Array<ArrayBuffer> | undefined;
+    readonly cpuIndices?: Uint16Array<ArrayBuffer> | Uint32Array<ArrayBuffer> | undefined;
+  };
+  readonly projectionSlot: UniformPageSlot;
+  readonly projectionValues: { readonly mvp: Float64Array<ArrayBuffer> };
+  readonly projectionRevision: { value: number };
+  readonly command: IndexedDraw;
+  readonly values: {
+    readonly color: number[];
+    readonly anchorHigh: number[];
+    readonly anchorLow: number[];
+  };
+  readonly uniformRevision: { value: number };
+  readonly mirrored: boolean;
+  materialToken: object;
+  styleHidden?: boolean;
+  styleTranslucent?: boolean;
+  styleOutlineGroupId?: number;
+  styledBaseRgba?: readonly [number, number, number, number] | undefined;
+  styledSubDraws?: GltfStyledSubDraw[] | undefined;
+}
+
+export interface GltfModelStyleState {
+  modelPatch?: GltfStyleLayer | undefined;
+  readonly primitivePatches: Map<string, GltfStyleLayer>;
+  readonly featurePatches: Map<string, GltfStyleLayer>;
+}
+
+function isEmpty(l: GltfStyleLayer): boolean {
+  return (
+    l.show === undefined &&
+    l.color === undefined &&
+    l.colorMode === undefined &&
+    l.alpha === undefined &&
+    l.highlight === undefined &&
+    l.outline === undefined
+  );
+}
+
+function patchLayer(
+  existing: GltfStyleLayer | undefined,
+  patch: NormalizedModelFeatureStylePatch | null
+): GltfStyleLayer | undefined {
+  if (patch === null) {
+    return undefined;
+  }
+  const next: GltfStyleLayer = existing === undefined ? {} : { ...existing };
+  if (patch.show !== undefined) next.show = patch.show === null ? undefined : patch.show;
+  if (patch.color !== undefined) next.color = patch.color === null ? undefined : patch.color;
+  if (patch.colorMode !== undefined) next.colorMode = patch.colorMode === null ? undefined : patch.colorMode;
+  if (patch.alpha !== undefined) next.alpha = patch.alpha === null ? undefined : patch.alpha;
+  if (patch.highlight !== undefined) next.highlight = patch.highlight === null ? undefined : patch.highlight;
+  if (patch.outline !== undefined) next.outline = patch.outline === null ? undefined : patch.outline;
+  return isEmpty(next) ? undefined : next;
+}
+
+function mergeLayers(a?: GltfStyleLayer, b?: GltfStyleLayer, c?: GltfStyleLayer): GltfStyleLayer {
+  return {
+    show: c?.show ?? b?.show ?? a?.show,
+    color: c?.color ?? b?.color ?? a?.color,
+    colorMode: c?.colorMode ?? b?.colorMode ?? a?.colorMode,
+    alpha: c?.alpha ?? b?.alpha ?? a?.alpha,
+    highlight: c?.highlight ?? b?.highlight ?? a?.highlight,
+    outline: c?.outline ?? b?.outline ?? a?.outline,
+  };
+}
+
+function evaluateLinearRgba(
+  assetColor: readonly [number, number, number, number],
+  layer: GltfStyleLayer
+): readonly [number, number, number, number] {
+  let r = assetColor[0];
+  let g = assetColor[1];
+  let b = assetColor[2];
+  let a = assetColor[3];
+  if (layer.color !== undefined) {
+    if (layer.colorMode === 'tint') {
+      r *= layer.color[0];
+      g *= layer.color[1];
+      b *= layer.color[2];
+    } else {
+      r = layer.color[0];
+      g = layer.color[1];
+      b = layer.color[2];
+    }
+  }
+  if (layer.alpha !== undefined) {
+    a = layer.alpha;
+  }
+  if (layer.highlight !== undefined) {
+    const hl = layer.highlight;
+    const hr = hl.color[0] * hl.intensity;
+    const hg = hl.color[1] * hl.intensity;
+    const hb = hl.color[2] * hl.intensity;
+    const t = hl.blend;
+    r = r + (hr - r) * t;
+    g = g + (hg - g) * t;
+    b = b + (hb - b) * t;
+  }
+  return [r, g, b, a];
+}
+
+function primitiveKey(node: number | undefined, mesh: number | undefined, prim: number): string {
+  return `${node ?? '*'}:${mesh ?? '*'}:${prim}`;
+}
+
+function featureKey(prim: number | undefined, featureId: number | bigint): string {
+  return `${prim ?? '*'}:${featureId.toString()}`;
+}
+
+function resolvePrimitiveLayer(state: GltfModelStyleState, data: ModelDrawData): GltfStyleLayer | undefined {
+  const prim = data.sourcePrimitive ?? data.geometry;
+  const k1 = primitiveKey(data.sourceNode, data.sourceMesh, prim);
+  const k2 = primitiveKey(undefined, data.sourceMesh, prim);
+  const k3 = primitiveKey(undefined, undefined, prim);
+  return mergeLayers(
+    state.primitivePatches.get(k3),
+    state.primitivePatches.get(k2),
+    state.primitivePatches.get(k1)
+  );
+}
+
+/**
+ * Manages 3-tier (model -> primitive -> EXT_mesh_features featureId) styling for static glTF models,
+ * sharing OutlineGroupRegistry with unified Nanite and using on-demand sub-index splits for mixed-feature draws.
+ */
+export class GltfStyleController {
+  private readonly _models = new Map<number, GltfModelStyleState>();
+
+  constructor(
+    private readonly _backend: WebGPUBackend,
+    private readonly _outlines: OutlineGroupRegistry
+  ) {}
+
+  /** Apply incremental patches to a glTF model's logical style table. */
+  applyLogicalEntries(modelId: number, entries: readonly NormalizedModelFeatureStyleEntry[]): boolean {
+    let state = this._models.get(modelId);
+    if (state === undefined) {
+      state = { primitivePatches: new Map(), featurePatches: new Map() };
+      this._models.set(modelId, state);
+    }
+    let changed = false;
+    for (const { target, style } of entries) {
+      if (target.kind === 'model' || target.kind === 'component') {
+        state.modelPatch = patchLayer(state.modelPatch, style);
+        changed = true;
+      } else if (target.kind === 'primitive') {
+        const key = primitiveKey(target.sourceNode, target.sourceMesh, target.sourcePrimitive);
+        const next = patchLayer(state.primitivePatches.get(key), style);
+        if (next === undefined) {
+          state.primitivePatches.delete(key);
+        } else {
+          state.primitivePatches.set(key, next);
+        }
+        changed = true;
+      } else if (target.kind === 'feature') {
+        const key = featureKey(target.sourcePrimitive, target.featureId);
+        const next = patchLayer(state.featurePatches.get(key), style);
+        if (next === undefined) {
+          state.featurePatches.delete(key);
+        } else {
+          state.featurePatches.set(key, next);
+        }
+        changed = true;
+      }
+    }
+    if (
+      state.modelPatch === undefined &&
+      state.primitivePatches.size === 0 &&
+      state.featurePatches.size === 0
+    ) {
+      this._models.delete(modelId);
+    }
+    return changed;
+  }
+
+  /** Clear logical style overrides for a glTF model (entirely or specific targets). */
+  clearLogical(modelId: number, targets?: readonly NormalizedModelStyleTarget[]): boolean {
+    const state = this._models.get(modelId);
+    if (state === undefined) {
+      return false;
+    }
+    if (targets !== undefined && targets.length > 0) {
+      return this.applyLogicalEntries(
+        modelId,
+        targets.map((target) => ({ target, style: null }))
+      );
+    }
+    this._models.delete(modelId);
+    return true;
+  }
+
+  /** Release all sub-draw GPU resources and outline group refs owned by one glTF draw. */
+  releaseDrawResources(
+    draw: GltfStyledDrawHost,
+    pages: UniformPageSet | undefined,
+    program: StaticModelProgram | undefined
+  ): void {
+    if (draw.styleOutlineGroupId !== undefined && draw.styleOutlineGroupId > 0) {
+      this._outlines.release(draw.styleOutlineGroupId);
+      draw.styleOutlineGroupId = 0;
+    }
+    if (draw.styledSubDraws !== undefined) {
+      for (const sub of draw.styledSubDraws) {
+        if (sub.outlineGroupId > 0) {
+          this._outlines.release(sub.outlineGroupId);
+        }
+        this._backend.releaseBufferResource(sub.indices);
+        program?.bindings.release(sub.instanceBindings);
+        pages?.release(sub.slot);
+      }
+      draw.styledSubDraws = undefined;
+    }
+  }
+
+  /** Synchronize GPU uniforms, OIT routing, outline refs, and optional sub-index splits for one glTF model. */
+  async syncModelDraws(
+    modelId: number,
+    draws: readonly GltfStyledDrawHost[],
+    pages: UniformPageSet | undefined,
+    program: StaticModelProgram | undefined,
+    view: ModelViewUniforms | undefined,
+    colorFormat: SurfaceColorFormat,
+    colorScale: number
+  ): Promise<{ needsOit: boolean }> {
+    const state = this._models.get(modelId);
+    let needsOit = false;
+
+    for (const draw of draws) {
+      this.releaseDrawResources(draw, pages, program);
+      const assetColor = draw.data.color;
+      const winding: 0 | 1 | 2 = draw.data.doubleSided ? 2 : draw.mirrored ? 1 : 0;
+
+      if (state === undefined) {
+        draw.styleHidden = false;
+        draw.styleTranslucent = false;
+        draw.styledBaseRgba = undefined;
+        draw.command.glassWinding = undefined;
+        for (let c = 0; c < 3; c++) {
+          draw.values.color[c] = assetColor[c]! * colorScale;
+        }
+        draw.values.color[3] = assetColor[3]!;
+        draw.uniformRevision.value++;
+        draw.materialToken = {};
+        continue;
+      }
+
+      const primLayer = resolvePrimitiveLayer(state, draw.data);
+      const baseLayer = mergeLayers(state.modelPatch, primLayer);
+      const primId = draw.data.sourcePrimitive ?? draw.data.geometry;
+
+      // Check whether any per-vertex EXT_mesh_features overrides apply to this draw.
+      const featureIds = draw.geometry.featureIds;
+      const cpuIndices = draw.geometry.cpuIndices;
+      const relevantFeatureOverrides = new Map<number, GltfStyleLayer>();
+      if (featureIds !== undefined && state.featurePatches.size > 0) {
+        for (const [k, layer] of state.featurePatches) {
+          const sep = k.indexOf(':');
+          const scope = k.slice(0, sep);
+          if (scope !== '*' && Number(scope) !== primId) {
+            continue;
+          }
+          const fidNum = Number(k.slice(sep + 1));
+          if (Number.isSafeInteger(fidNum) && fidNum >= 0 && fidNum <= 0xffffffff) {
+            const existing = relevantFeatureOverrides.get(fidNum);
+            relevantFeatureOverrides.set(
+              fidNum,
+              scope === '*' ? mergeLayers(layer, existing) : mergeLayers(existing, layer)
+            );
+          }
+        }
+      }
+
+      if (relevantFeatureOverrides.size > 0 && featureIds !== undefined && cpuIndices !== undefined && pages !== undefined && program !== undefined && view !== undefined) {
+        // Group triangles by resolved style bucket so hidden/alpha==0 triangles are dropped completely (click-through!).
+        const buckets = new Map<
+          string,
+          { layer: GltfStyleLayer; rgba: readonly [number, number, number, number]; tris: number[] }
+        >();
+        const nullId = draw.data.nullFeatureId;
+        const triCount = Math.floor(cpuIndices.length / 3);
+        for (let t = 0; t < triCount; t++) {
+          const i0 = cpuIndices[t * 3]!;
+          const i1 = cpuIndices[t * 3 + 1]!;
+          const i2 = cpuIndices[t * 3 + 2]!;
+          const fid = featureIds[i0];
+          const fLayer =
+            fid !== undefined && fid !== nullId ? relevantFeatureOverrides.get(fid) : undefined;
+          const resolved = mergeLayers(baseLayer, fLayer);
+          const rgba = evaluateLinearRgba(assetColor, resolved);
+          if (resolved.show === false || rgba[3] <= 0) {
+            continue;
+          }
+          const outlineKey = resolved.outline
+            ? `${resolved.outline.color.join(',')}|${resolved.outline.width}|${resolved.outline.xray ? 1 : 0}|${resolved.outline.occludedColor.join(',')}|${resolved.outline.xrayDash ? 1 : 0}|${resolved.outline.xrayFillAlpha}`
+            : '';
+          const bKey = `${rgba[0].toFixed(4)}:${rgba[1].toFixed(4)}:${rgba[2].toFixed(4)}:${rgba[3].toFixed(4)}:${outlineKey}`;
+          let bucket = buckets.get(bKey);
+          if (bucket === undefined) {
+            bucket = { layer: resolved, rgba, tris: [] };
+            buckets.set(bKey, bucket);
+          }
+          bucket.tris.push(i0, i1, i2);
+        }
+
+        draw.styleHidden = true; // Superseded by styledSubDraws
+        draw.styleTranslucent = false;
+        draw.command.glassWinding = undefined;
+        const subDraws: GltfStyledSubDraw[] = [];
+        const use32 = draw.geometry.indexFormat === 'uint32';
+
+        for (const bucket of buckets.values()) {
+          if (bucket.tris.length === 0) {
+            continue;
+          }
+          const typed = use32 ? new Uint32Array(bucket.tris) : new Uint16Array(bucket.tris);
+          const byteLength = Math.max(4, Math.ceil(typed.byteLength / 4) * 4);
+          const idxBuf = this._backend.createBufferResource({
+            label: 'gltf styled feature sub-indices',
+            size: byteLength,
+            usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
+          });
+          this._backend.device.queue.writeBuffer(idxBuf, 0, typed);
+          const slot = pages.allocate();
+          const values = {
+            anchorHigh: [...draw.values.anchorHigh],
+            anchorLow: [...draw.values.anchorLow],
+            color: [
+              bucket.rgba[0] * colorScale,
+              bucket.rgba[1] * colorScale,
+              bucket.rgba[2] * colorScale,
+              bucket.rgba[3],
+            ],
+          };
+          const uniformRevision = { value: 1 };
+          const instanceBindings = await program.bindings.prepare({
+            uniforms: {
+              model: { pages, slot, values, revision: uniformRevision },
+              modelProjection: {
+                pages: view.modelPages,
+                slot: draw.projectionSlot,
+                values: draw.projectionValues,
+                revision: draw.projectionRevision,
+              },
+            },
+          });
+          const translucent = bucket.rgba[3] < 1;
+          if (translucent) {
+            needsOit = true;
+          }
+          const outlineGroupId =
+            bucket.layer.outline !== undefined ? this._outlines.acquire(bucket.layer.outline) : 0;
+          const command: IndexedDraw = {
+            pipeline: program.pipeline(draw.data.doubleSided, draw.mirrored, colorFormat),
+            bindings: view.combine(instanceBindings),
+            positions: draw.geometry.positions,
+            indices: idxBuf,
+            indexFormat: draw.geometry.indexFormat,
+            indexCount: bucket.tris.length,
+            ...(translucent ? { glassWinding: winding } : {}),
+          };
+          subDraws.push({
+            indices: idxBuf,
+            slot,
+            instanceBindings,
+            values,
+            uniformRevision,
+            baseRgba: bucket.rgba,
+            translucent,
+            outlineGroupId,
+            command,
+          });
+        }
+        draw.styledSubDraws = subDraws;
+        draw.materialToken = {};
+        continue;
+      }
+
+      // Fast primitive-level styling path (0 buffer allocations).
+      const rgba = evaluateLinearRgba(assetColor, baseLayer);
+      const hidden = baseLayer.show === false || rgba[3] <= 0;
+      const translucent = !hidden && rgba[3] < 1;
+      draw.styleHidden = hidden;
+      draw.styleTranslucent = translucent;
+      draw.styledBaseRgba = rgba;
+      draw.command.glassWinding = translucent ? winding : undefined;
+      if (translucent) {
+        needsOit = true;
+      }
+      draw.styleOutlineGroupId =
+        !hidden && baseLayer.outline !== undefined ? this._outlines.acquire(baseLayer.outline) : 0;
+      draw.values.color[0] = rgba[0] * colorScale;
+      draw.values.color[1] = rgba[1] * colorScale;
+      draw.values.color[2] = rgba[2] * colorScale;
+      draw.values.color[3] = rgba[3];
+      draw.uniformRevision.value++;
+      draw.materialToken = {};
+    }
+
+    return { needsOit };
+  }
+
+  /** Refresh HDR scale / pipeline format on styled draws & sub-draws when colorFormat changes. */
+  adoptColorFormat(
+    draws: readonly GltfStyledDrawHost[],
+    program: StaticModelProgram,
+    format: SurfaceColorFormat,
+    scale: number
+  ): void {
+    for (const draw of draws) {
+      if (draw.styledBaseRgba !== undefined) {
+        draw.values.color[0] = draw.styledBaseRgba[0] * scale;
+        draw.values.color[1] = draw.styledBaseRgba[1] * scale;
+        draw.values.color[2] = draw.styledBaseRgba[2] * scale;
+        draw.values.color[3] = draw.styledBaseRgba[3];
+        draw.uniformRevision.value++;
+      }
+      if (draw.styledSubDraws !== undefined) {
+        const pipeline = program.pipeline(draw.data.doubleSided, draw.mirrored, format);
+        for (const sub of draw.styledSubDraws) {
+          sub.command.pipeline = pipeline;
+          sub.values.color[0] = sub.baseRgba[0] * scale;
+          sub.values.color[1] = sub.baseRgba[1] * scale;
+          sub.values.color[2] = sub.baseRgba[2] * scale;
+          sub.values.color[3] = sub.baseRgba[3];
+          sub.uniformRevision.value++;
+        }
+      }
+    }
+  }
+
+  /** Sync updated anchorHigh/anchorLow to styled sub-draws when a glTF model moves via configure({ modelMatrix }). */
+  syncDrawAnchors(draw: GltfStyledDrawHost): void {
+    if (draw.styledSubDraws === undefined) {
+      return;
+    }
+    for (const sub of draw.styledSubDraws) {
+      sub.values.anchorHigh[0] = draw.values.anchorHigh[0]!;
+      sub.values.anchorHigh[1] = draw.values.anchorHigh[1]!;
+      sub.values.anchorHigh[2] = draw.values.anchorHigh[2]!;
+      sub.values.anchorHigh[3] = draw.values.anchorHigh[3]!;
+      sub.values.anchorLow[0] = draw.values.anchorLow[0]!;
+      sub.values.anchorLow[1] = draw.values.anchorLow[1]!;
+      sub.values.anchorLow[2] = draw.values.anchorLow[2]!;
+      sub.values.anchorLow[3] = draw.values.anchorLow[3]!;
+      sub.uniformRevision.value++;
+    }
+  }
+
+  /** Collect all currently visible glTF draws/sub-draws that have an active outline group for SelectionOutlinePass. */
+  collectOutlineDraws(draws: readonly GltfStyledDrawHost[], out: GltfOutlineDrawItem[]): void {
+    for (const draw of draws) {
+      const cullMode: 0 | 1 | 2 = draw.data.doubleSided ? 2 : draw.mirrored ? 1 : 0;
+      if (draw.styledSubDraws !== undefined) {
+        for (const sub of draw.styledSubDraws) {
+          if (sub.outlineGroupId > 0) {
+            out.push({ draw: sub.command, cullMode, outlineGroupId: sub.outlineGroupId });
+          }
+        }
+        continue;
+      }
+      if (!draw.styleHidden && draw.styleOutlineGroupId !== undefined && draw.styleOutlineGroupId > 0) {
+        out.push({ draw: draw.command, cullMode, outlineGroupId: draw.styleOutlineGroupId });
+      }
+    }
+  }
+
+  removeModel(modelId: number): void {
+    this._models.delete(modelId);
+  }
+
+  destroy(): void {
+    this._models.clear();
+  }
+}

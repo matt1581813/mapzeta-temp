@@ -157,6 +157,7 @@ export class NanitePagePool {
   private _residentPageCount = 0;
   private _evictions = 0;
   private _reclaimedBanks = 0;
+  private readonly _featurePairScratch = new Uint32Array(2);
   private _destroyed = false;
 
   private _clusterDirectoryBacking: ManagedBufferBacking;
@@ -1243,6 +1244,35 @@ export class NanitePagePool {
       return new Uint32Array(readBuf.getMappedRange(0, 4))[0]!;
     } finally {
       readBuf.unmap();
+    }
+  }
+
+  /**
+   * Update per-cluster on-demand MZFT feature binding metadata (reserved0/reserved1 at offset 40..48 B)
+   * directly in the live clusterDirectory GPU buffer.
+   */
+  writeClusterFeatureBindings(
+    entries: readonly {
+      readonly slot: number;
+      readonly featureMeta: number;
+      readonly featureDataByteOffset: number;
+    }[]
+  ): void {
+    if (this._destroyed || entries.length === 0) {
+      return;
+    }
+    const queue = this.backend.device.queue;
+    const buf = this._clusterDirectoryBuffer;
+    const cap = this._clusterFreelist.capacity;
+    const pair = this._featurePairScratch;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]!;
+      if (entry.slot < 0 || entry.slot >= cap) {
+        continue;
+      }
+      pair[0] = entry.featureMeta >>> 0;
+      pair[1] = entry.featureDataByteOffset >>> 0;
+      queue.writeBuffer(buf, entry.slot * NANITE_CLUSTER_RECORD_WORDS * 4 + 40, pair);
     }
   }
 

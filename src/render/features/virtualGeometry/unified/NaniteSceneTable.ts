@@ -50,6 +50,18 @@ export interface NaniteInstanceHandle {
   readonly cullMode: 0 | 1 | 2;
 }
 
+export interface NaniteInstanceStyleState {
+  readonly blend?: boolean;
+  readonly alphaZero?: boolean;
+  readonly mixedTranslucent?: boolean;
+  readonly hasInstanceStyle?: boolean;
+  readonly instStyleWordOffset?: number;
+  readonly hasFeatureStyle?: boolean;
+  readonly featureMapWordOffset?: number;
+  readonly hasOutline?: boolean;
+  readonly hasOutlineXray?: boolean;
+}
+
 export interface NaniteInstanceCreateOptions {
   readonly modelMatrix: ArrayLike<number>;
   readonly color?: readonly [number, number, number, number];
@@ -124,8 +136,15 @@ interface InternalInstance extends NaniteInstanceHandle {
   readonly historyRelWord: number;
   readonly historySpanWords: number;
   readonly requestSpanWords: number;
-  readonly blend: boolean;
+  blend: boolean;
   alphaZero: boolean;
+  mixedTranslucent: boolean;
+  hasInstanceStyle: boolean;
+  instStyleWordOffset: number;
+  hasFeatureStyle: boolean;
+  featureMapWordOffset: number;
+  hasOutline: boolean;
+  hasOutlineXray: boolean;
   activeIndex: number;
   visible: boolean;
   alive: boolean;
@@ -1349,6 +1368,13 @@ export class NaniteSceneTable {
       cullMode,
       blend: options.blend === true,
       alphaZero: !(color[3]! > 0),
+      mixedTranslucent: false,
+      hasInstanceStyle: false,
+      instStyleWordOffset: 0,
+      hasFeatureStyle: false,
+      featureMapWordOffset: 0,
+      hasOutline: false,
+      hasOutlineXray: false,
       anchorHigh,
       anchorLow,
       rotCols: [m[0]!, m[1]!, m[2]!, m[4]!, m[5]!, m[6]!, m[8]!, m[9]!, m[10]!],
@@ -1411,6 +1437,85 @@ export class NaniteSceneTable {
       if (inst.activeIndex !== -1) {
         this._writeInstanceCullAt(inst.activeIndex, inst);
       }
+    }
+  }
+
+  /**
+   * Atomically update per-instance style routing flags and arena offsets (blend, mixed OIT,
+   * instance/feature style offsets, and outline/X-Ray flags) without recreating the instance.
+   */
+  setInstanceStyleState(instance: NaniteInstanceHandle, state: NaniteInstanceStyleState): void {
+    const inst = this._requireLiveInstance(instance);
+    let cullChanged = false;
+    let recordChanged = false;
+    let routeChanged = false;
+
+    if (state.blend !== undefined && inst.blend !== state.blend) {
+      inst.blend = state.blend;
+      cullChanged = true;
+      recordChanged = true;
+      routeChanged = true;
+    }
+    if (state.alphaZero !== undefined && inst.alphaZero !== state.alphaZero) {
+      inst.alphaZero = state.alphaZero;
+      cullChanged = true;
+      routeChanged = true;
+    }
+    if (state.mixedTranslucent !== undefined && inst.mixedTranslucent !== state.mixedTranslucent) {
+      inst.mixedTranslucent = state.mixedTranslucent;
+      cullChanged = true;
+      recordChanged = true;
+      routeChanged = true;
+    }
+    if (state.hasInstanceStyle !== undefined && inst.hasInstanceStyle !== state.hasInstanceStyle) {
+      inst.hasInstanceStyle = state.hasInstanceStyle;
+      recordChanged = true;
+    }
+    if (state.instStyleWordOffset !== undefined && inst.instStyleWordOffset !== state.instStyleWordOffset) {
+      inst.instStyleWordOffset = state.instStyleWordOffset >>> 0;
+      recordChanged = true;
+    }
+    if (state.hasFeatureStyle !== undefined && inst.hasFeatureStyle !== state.hasFeatureStyle) {
+      inst.hasFeatureStyle = state.hasFeatureStyle;
+      recordChanged = true;
+    }
+    if (state.featureMapWordOffset !== undefined && inst.featureMapWordOffset !== state.featureMapWordOffset) {
+      inst.featureMapWordOffset = state.featureMapWordOffset >>> 0;
+      recordChanged = true;
+    }
+    if (state.hasOutline !== undefined && inst.hasOutline !== state.hasOutline) {
+      inst.hasOutline = state.hasOutline;
+      cullChanged = true;
+      recordChanged = true;
+      routeChanged = true;
+    }
+    if (state.hasOutlineXray !== undefined && inst.hasOutlineXray !== state.hasOutlineXray) {
+      inst.hasOutlineXray = state.hasOutlineXray;
+      cullChanged = true;
+      recordChanged = true;
+      routeChanged = true;
+    }
+
+    if (recordChanged) {
+      const base = inst.instanceId * NANITE_INSTANCE_RECORD_WORDS;
+      const w = this._instancesBuf.words;
+      w[base + 13] = ((inst.cullMode & 0x3) | ((inst.instStyleWordOffset << 2) >>> 0)) >>> 0;
+      w[base + 14] = (
+        (inst.blend ? 1 : 0) |
+        (inst.hasInstanceStyle ? 2 : 0) |
+        (inst.hasFeatureStyle ? 4 : 0) |
+        (inst.mixedTranslucent ? 8 : 0) |
+        (inst.hasOutline ? 16 : 0) |
+        (inst.hasOutlineXray ? 32 : 0)
+      ) >>> 0;
+      w[base + 15] = inst.featureMapWordOffset >>> 0;
+      this._instancesBuf.markDirty(base + 13, base + 16);
+    }
+    if (cullChanged && inst.activeIndex !== -1) {
+      this._writeInstanceCullAt(inst.activeIndex, inst);
+    }
+    if (routeChanged) {
+      this.activeInstanceRevision++;
     }
   }
 
@@ -1755,7 +1860,14 @@ export class NaniteSceneTable {
     w[base + 19] = inst.historyRelWord >>> 0;
     w[base + 20] = inst.instanceId >>> 0;
     w[base + 21] = inst.transform.slot >>> 0;
-    w[base + 22] = ((inst.cullMode & 0x3) | (inst.blend ? 4 : 0) | (inst.alphaZero ? 8 : 0)) >>> 0;
+    w[base + 22] = (
+      (inst.cullMode & 0x3) |
+      (inst.blend ? 4 : 0) |
+      (inst.alphaZero ? 8 : 0) |
+      (inst.mixedTranslucent ? 16 : 0) |
+      (inst.hasOutline ? 32 : 0) |
+      (inst.hasOutlineXray ? 64 : 0)
+    ) >>> 0;
     w[base + 23] = 0;
     this._instanceCullsBuf.markDirty(base, base + NANITE_INSTANCE_CULL_WORDS);
   }

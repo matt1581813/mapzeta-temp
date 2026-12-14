@@ -1089,6 +1089,9 @@ export class WebGPUBackend implements UniformPageOwner {
         if (this._pendingPicks.length) this._encodePicks(encoder);
         geometryWork?.encodeDrawStatistics?.(encoder);
         effect?.encode(encoder, this._frameInputs, view);
+        if (this._indexedDepthSnapshot !== undefined) {
+          geometryWork?.encodeOverlay?.(encoder, view, this.format, this._indexedDepthSnapshot);
+        }
         inspection?.encode(encoder, this._frameInputs, view);
       } catch (error) {
         this.abortFrame();

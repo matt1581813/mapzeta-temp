@@ -8,7 +8,7 @@ import { SCENE_PROTOCOL_VERSION } from '../../src/shared/protocol/SceneProtocol.
 test('cloud capture is closed, immutable, disabled by default and retains unchanged dependencies', () => {
   const owner = new EnvironmentConfiguration();
   assert.equal(owner.getSnapshot().clouds.enabled, false);
-  assert.equal(SCENE_PROTOCOL_VERSION, 32);
+  assert.equal(SCENE_PROTOCOL_VERSION, 33);
   const assets = { weather: 'w.png', turbulence: 't.png', shape: 's.bin', detail: 'd.bin', stbn: 'n.bin' },
     layers = [{ channel: 'r', altitude: 750, height: 500, densityProfile: { linearTerm: 0.7 } }];
   owner.update({ atmosphere: { enabled: true }, clouds: { enabled: true, assets, layers } });

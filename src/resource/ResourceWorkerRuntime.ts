@@ -522,7 +522,9 @@ export class ResourceWorkerRuntime {
       const transfer: Transferable[] =
         stream?.kind === 'preparedBlock'
           ? [stream.bytes]
-          : stream?.kind === 'preparedRoots'
+          : stream?.kind === 'featurePages'
+            ? stream.pages.flatMap((page) => (page.bytes === undefined ? [] : [page.bytes]))
+            : stream?.kind === 'preparedRoots'
             ? stream.rows.flatMap(({ directory, root, topology, routing }) => {
                 const buffers = [directory, root.data.source, root.data.parameters.buffer];
                 if (topology !== undefined) {

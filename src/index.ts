@@ -80,6 +80,15 @@ export type { AssetLoaderOptions } from './shared/assets/AssetLoaderOptions.js';
 export type { ModelHandle } from './main/ModelHandle.js';
 export type { ModelCollectionHandle } from './main/ModelCollectionHandle.js';
 export type { ModelOptions, ModelSnapshot, ModelTransformPatch } from './shared/protocol/ModelProtocol.js';
+export type {
+  ModelColorMode,
+  ModelHighlightOptions,
+  ModelOutlineOptions,
+  ModelFeatureStylePatch,
+  ExplicitModelStyleTarget,
+  ModelStyleTarget,
+  ModelFeatureStyleEntry,
+} from './shared/protocol/ModelStyleProtocol.js';
 export type { GlobeOptions, GlobePatch, GlobeSnapshot } from './shared/protocol/GlobeProtocol.js';
 export type { GlobeHandle } from './main/GlobeHandle.js';
 export type { ImageryLayerHandle, ImageryTileErrorDetail } from './main/ImageryLayerHandle.js';

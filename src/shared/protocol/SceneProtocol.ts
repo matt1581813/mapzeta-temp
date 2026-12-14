@@ -25,6 +25,12 @@ import type {
 import type { ResourceEnvironmentOptions } from '../data/ResourceAddress.js';
 import { readModelCreateConfiguration, readModelTransformPatch, readModelSnapshot } from './ModelProtocol.js';
 import type { ModelCreateConfiguration, ModelTransformPatch, ModelSnapshot } from './ModelProtocol.js';
+import {
+  readModelFeatureStyleEntries,
+  readModelStyleTargets,
+  type NormalizedModelFeatureStyleEntry,
+  type NormalizedModelStyleTarget,
+} from './ModelStyleProtocol.js';
 import { readGlobeConfiguration, readGlobePatch, readGlobeSnapshot } from './GlobeProtocol.js';
 import type { GlobeConfiguration, GlobePatch, GlobeSnapshot } from './GlobeProtocol.js';
 import { readCameraControllerConfiguration, readCameraInput } from './CameraInputProtocol.js';
@@ -74,7 +80,8 @@ import type { AntiAliasingSnapshot } from '../postProcess/AntiAliasingConfigurat
 
 /** Version23 confirms the actual loading-window ratio;Resource protocol remains independent. */
 /** Version29 adds bounded non-temporal clouds to environment configuration. */
-export const SCENE_PROTOCOL_VERSION = 32;
+/** Version33 adds incremental per-model/component/primitive/feature style and outline commands. */
+export const SCENE_PROTOCOL_VERSION = 33;
 
 /** Normalized drawing-buffer dimensions and linear RGBA clear color. */
 export interface SurfaceConfiguration {
@@ -140,6 +147,15 @@ export type SceneOperation =
     }
   | { readonly type: 'configureModel'; readonly id: number; readonly patch: ModelTransformPatch }
   | { readonly type: 'inspectModel' | 'destroyModel'; readonly id: number }
+  | {
+      readonly type: 'setModelFeatureStyles';
+      readonly entries: readonly NormalizedModelFeatureStyleEntry[];
+    }
+  | {
+      readonly type: 'clearModelFeatureStyles';
+      readonly targets?: readonly NormalizedModelStyleTarget[] | undefined;
+      readonly modelId?: number | undefined;
+    }
   | { readonly type: 'configureGlobe'; readonly patch: GlobePatch }
   | { readonly type: 'removeGlobe' }
   | {
@@ -388,6 +404,25 @@ export function readSceneMessage(value: unknown): SceneMessage {
     case 'destroyModel':
       _readPositiveInteger(record.id, 'model id');
       break;
+    case 'setModelFeatureStyles':
+      return {
+        ...(value as SceneCommand),
+        entries: readModelFeatureStyleEntries(record.entries),
+      } as SceneCommand;
+    case 'clearModelFeatureStyles': {
+      let modelId: number | undefined;
+      if (record.modelId !== undefined) {
+        _readPositiveInteger(record.modelId, 'model id');
+        modelId = record.modelId as number;
+      }
+      const targets =
+        record.targets === undefined ? undefined : readModelStyleTargets(record.targets, modelId);
+      return {
+        ...(value as SceneCommand),
+        ...(modelId === undefined ? {} : { modelId }),
+        ...(targets === undefined ? {} : { targets }),
+      } as SceneCommand;
+    }
     case 'configureGlobe':
       return { ...(value as SceneCommand), patch: readGlobePatch(record.patch) } as SceneCommand;
     case 'removeGlobe':
