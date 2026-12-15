@@ -279,7 +279,7 @@ fn ucSampleGlobalRawPair(unitN: vec3f, baseLod: f32) -> UcGlobalSample {
 
 fn ucSampleGlobalRawPairLocalLow(unitN: vec3f, baseLod: f32) -> UcGlobalSample {
   // Fade soft regional boundary mip back to 0 above 12 km so stratospheric hand-off matches orbital shells crisply.
-  let nearGroundW = select(1.0 - smoothstep(6000.0, 18000.0, max(0.0, uc.cameraUp.w)), 1.0, UC_DRIVEN_DECK_LOW);
+  let nearGroundW = select(1.0 - smoothstep(6000.0, 18000.0, max(0.0, uc.cameraUp.w)), 1.0, UC_LOW_ALT_MARCH);
   return ucSampleGlobalRawPairAtCoordMinLod(ucGlobalEqCoord(unitN), baseLod, 1.15 * nearGroundW);
 }
 
@@ -911,10 +911,10 @@ fn ucBuildMacroWeather(
   let sizeDropM = -(towerSignal - 0.42) * 180.0;
   let tierStepM = uc.lowRegime.w;
 
-  if (UC_DRIVEN_DECK_LOW || isLargeDeck) {
+  if (!UC_HUMILIS_ONLY && (UC_DRIVEN_DECK || isLargeDeck)) {
     var sheetCov = 1.0;
     if (effCov < 0.96) {
-      let globalDriven = UC_DRIVEN_DECK_LOW || (uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5);
+      let globalDriven = UC_DRIVEN_DECK || (uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5);
       if (globalDriven) {
         // Shared probability-conserving column cover locked to ucSharedGeoMeso (passed via macroPot.x in [-1, 1]):
         // 3D cloud patches and ocean bays match 2D orbital silhouettes 1:1 in both area fraction and geographic phase,
@@ -1009,15 +1009,16 @@ fn ucBuildMacroWeather(
     0.0,
     1.0
   );
-  let clusterCenter = select(0.49, 0.56, regime == 2);
-  let clusterBias = select(select(0.33, 0.38, regime == 1), 0.46, regime == 2) * (1.0 - lowCovLift * 0.36);
+  let isHumilis = UC_HUMILIS_ONLY || (regime == 0);
+  let clusterCenter = select(select(0.49, 0.56, regime == 2), 0.49, UC_HUMILIS_ONLY);
+  let clusterBias = select(select(select(0.33, 0.38, regime == 1), 0.46, regime == 2), 0.33, UC_HUMILIS_ONLY) * (1.0 - lowCovLift * 0.36);
   let clusteredDeck = clamp(multiScaleDeck + (macroPot.x - clusterCenter) * clusterBias, 0.0, 1.0);
   let effConvCov = select(
     effCov,
     mix(effCov * 0.78, effCov, smoothstep(0.82, 1.0, effCov)),
-    regime == 0
+    isHumilis
   );
-  let filterW = select(0.46, 0.38, regime == 0);
+  let filterW = select(0.46, 0.38, isHumilis);
   let convCurve = mix(effConvCov, sqrt(effConvCov), 0.24);
   let threshold = 1.0 - mix(0.0, 0.94, convCurve);
   let cov = mzRemap(mix(clusteredDeck, 1.0, filterW), threshold, threshold + filterW);
@@ -1027,25 +1028,25 @@ fn ucBuildMacroWeather(
   var cloudType = select(
     select(rawType * mix(0.68, 1.16, broadPatch), clamp(rawType * 1.18 + macroPot.x * 0.22, 0.0, 1.0), regime == 2),
     humilisType,
-    regime == 0
+    isHumilis
   );
   var densityBias = mix(0.74, 1.24, smoothstep(0.14, 0.82, max(clusteredDeck, towerSignal)));
-  if (globalConv >= 0.0) {
+  if (UC_ENABLE_GLOBAL_DRIVE && globalConv >= 0.0) {
     cloudType = mix(cloudType, mix(cloudType * 0.62, clamp(cloudType * 1.32 + 0.16, 0.0, 1.0), globalConv), 0.62);
     densityBias = clamp(densityBias * mix(0.84, 1.18, globalConv), 0.64, 1.24);
   }
   // Physically staggered LCL base: fair-weather Cu humilis share a noticeably steadier mixed-layer LCL plane,
   // while taller mediocris/congestus retain deeper moist-core base drops.
-  let baseSpread = select(320.0, 155.0, regime == 0);
-  let baseSizeDrop = select(sizeDropM, sizeDropM * 0.52, regime == 0);
-  let thinLiftM = select(140.0, 82.0, regime == 0);
+  let baseSpread = select(320.0, 155.0, isHumilis);
+  let baseSizeDrop = select(sizeDropM, sizeDropM * 0.52, isHumilis);
+  let thinLiftM = select(140.0, 82.0, isHumilis);
   let mainBaseM = (lclTerrace - 0.38) * baseSpread + baseSizeDrop + (1.0 - smoothstep(0.15, 0.70, cov)) * thinLiftM;
   // Secondary higher-altitude detrained puffs / WMO CL=8 upper shelf biased near larger convective clusters
   // so small isolated humilis do not sprout floating equal-sized satellite beads.
   let subSig = clamp(macroRaw.y * 0.58 + macroRaw.x * 0.42 + (macroPot.y - 0.48) * 0.26, 0.0, 1.0);
   let subThresh = 1.0 - mix(0.0, 0.72, mix(effConvCov, sqrt(effConvCov), 0.16));
   let subClusterMask = mix(0.32, 1.0, broadPatch);
-  let subCov = mzRemap(subSig, subThresh, subThresh + 0.32) * select(0.76, 0.38, regime == 0) * subClusterMask;
+  let subCov = mzRemap(subSig, subThresh, subThresh + 0.32) * select(0.76, 0.38, isHumilis) * subClusterMask;
   let subBaseM = tierStepM + (macroPot.y - 0.45) * 180.0;
   return UcMacroWeather(cov, cloudType, densityBias, mainBaseM, subCov, subBaseM);
 }
@@ -1106,14 +1107,14 @@ fn ucSampleMacroWeatherWithCtx(
   }
   let _unusedDist = distM * 0.0;
 
-  let regime = i32(uc.lowRegime.x + 0.5);
-  let isLargeDeck = UC_DRIVEN_DECK_LOW || (regime >= 3);
-  let globalDriven = UC_DRIVEN_DECK_LOW || (uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5);
+  let regime = select(i32(uc.lowRegime.x + 0.5), 0, UC_HUMILIS_ONLY);
+  let isLargeDeck = !UC_HUMILIS_ONLY && (UC_DRIVEN_DECK || (regime >= 3));
+  let globalDriven = !UC_HUMILIS_ONLY && (UC_DRIVEN_DECK || (uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5));
   var macroPot: vec2f;
   var crit = 0.0;
   var rampW = 0.28;
   var ruffleSpan = 0.28;
-  if (UC_DRIVEN_DECK_LOW || (isLargeDeck && globalDriven)) {
+  if (!UC_HUMILIS_ONLY && (UC_DRIVEN_DECK || (isLargeDeck && globalDriven))) {
     // Provable early cull BEFORE triplanar/lattice fetches (Optimization A):
     // Since geoMesoSigned <= 1.0, if effCov + 0.40 * edgeBreak <= 0.26, ucSharedColumnSheetCov is identically 0!
     if (effCov < 0.26) {
@@ -1131,7 +1132,7 @@ fn ucSampleMacroWeatherWithCtx(
   } else {
     macroPot = ucLowMacroPotential(surfDelta, n, gCtx.macroA.y, gCtx.macroA.w);
     // Conservative clear-sky early-out for large mesoscale decks BEFORE touching triplanar weather textures!
-    if (isLargeDeck && effCov < 0.96) {
+    if (!UC_HUMILIS_ONLY && isLargeDeck && effCov < 0.96) {
       let gate = ucLargeDeckGateParams(effCov, regime, gCtx.macroA.w);
       crit = gate.x;
       rampW = gate.y;
@@ -1150,17 +1151,17 @@ fn ucSampleMacroWeatherWithCtx(
   let orbLodBias = select(
     0.0,
     smoothstep(10000.0, 42000.0, max(0.0, uc.cameraUp.w)) * 1.15,
-    !UC_DRIVEN_DECK_LOW && uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01
+    !UC_LOW_ALT_MARCH && uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01
   );
   let lod = clamp(log2(max(1.25, footprintM * texDims * invPeriod * 1.15)) + orbLodBias, 0.25, 6.0);
   let macroLod = clamp(lod + 1.8, 1.8, 7.0);
   var raw = vec2f(0.0);
   var macroRaw = vec2f(0.0);
-  if (UC_DRIVEN_DECK_LOW || (isLargeDeck && globalDriven)) {
+  if (!UC_HUMILIS_ONLY && (UC_DRIVEN_DECK || (isLargeDeck && globalDriven))) {
     // Lean dominant-face detail lookup for global-driven decks (ucSharedGeoMeso already owns seamless macro boundaries):
     // cuts per-step texture reads from 15 down to 2..4 (zero turbulence warp, zero 3-axis triplanar loop),
     // and at high altitude (> 14 km) derives smooth wave signals directly from macroPot with 0 extra fetches!
-    if (!UC_DRIVEN_DECK_LOW && uc.cameraUp.w > 14000.0) {
+    if (UC_HIGH_ALT_MARCH || (!UC_LOW_ALT_MARCH && uc.cameraUp.w > 14000.0)) {
       let gp = macroPot.x;
       raw = vec2f(gp * 0.55, gp * 0.36);
       macroRaw = vec2f(gp * 0.58, macroPot.y * 0.48);
@@ -1220,7 +1221,6 @@ fn ucSampleShadowWeather(
   surfDelta: vec3f,
   n: vec3f,
   footprintM: f32,
-  distM: f32,
   gCtx: UcGlobalLowCtx
 ) -> UcMacroWeather {
   let targetCov = gCtx.macroA.x;
@@ -1229,15 +1229,14 @@ fn ucSampleShadowWeather(
   if (effCov <= 0.002) {
     return UcMacroWeather(0.0, 0.0, 1.0, 0.0, 0.0, 0.0);
   }
-  let _unusedDist = distM * 0.0;
-  let regime = i32(uc.lowRegime.x + 0.5);
-  let isLargeDeck = UC_DRIVEN_DECK_LOW || (regime >= 3);
-  let globalDriven = UC_DRIVEN_DECK_LOW || (uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5);
+  let regime = select(i32(uc.lowRegime.x + 0.5), 0, UC_HUMILIS_ONLY);
+  let isLargeDeck = !UC_HUMILIS_ONLY && (UC_DRIVEN_DECK || (regime >= 3));
+  let globalDriven = !UC_HUMILIS_ONLY && (UC_DRIVEN_DECK || (uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5));
   var macroPot: vec2f;
   var crit = 0.0;
   var rampW = 0.28;
   var ruffleSpan = 0.28;
-  if (UC_DRIVEN_DECK_LOW || (isLargeDeck && globalDriven)) {
+  if (!UC_HUMILIS_ONLY && (UC_DRIVEN_DECK || (isLargeDeck && globalDriven))) {
     if (effCov < 0.26) {
       let edgeBreakMax = smoothstep(0.02, 0.16, effCov);
       if (effCov + 0.40 * edgeBreakMax <= 0.262) {
@@ -1252,7 +1251,7 @@ fn ucSampleShadowWeather(
     macroPot = vec2f(geo01, mix(geo01, gCtx.macroA.y, 0.45));
   } else {
     macroPot = ucLowMacroPotential(surfDelta, n, gCtx.macroA.y, gCtx.macroA.w);
-    if (isLargeDeck && effCov < 0.96) {
+    if (!UC_HUMILIS_ONLY && isLargeDeck && effCov < 0.96) {
       let gate = ucLargeDeckGateParams(effCov, regime, gCtx.macroA.w);
       crit = gate.x;
       rampW = gate.y;
@@ -1269,7 +1268,7 @@ fn ucSampleShadowWeather(
   let orbLodBias = select(
     0.0,
     smoothstep(10000.0, 42000.0, max(0.0, uc.cameraUp.w)) * 1.15,
-    !UC_DRIVEN_DECK_LOW && uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01
+    !UC_LOW_ALT_MARCH && uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01
   );
   let lod = clamp(log2(max(1.25, footprintM * texDimsS * invPeriod * 1.15)) + orbLodBias, 1.0, 6.0);
   let macroLod = clamp(lod + 1.8, 2.8, 7.0);
@@ -1720,13 +1719,14 @@ fn ucFarDeckCoverage(qFar: vec3f, dhFar: f32, gCtx: UcGlobalLowCtx) -> f32 {
     delta2 = surfD.zx;
   }
   let deck = ucSampleFaceDeckAt(delta2, faceAxis);
-  let regime = i32(uc.lowRegime.x + 0.5);
-  let macroPot = ucLowMacroPotential(surfD, n, gCtx.macroA.y, gCtx.macroA.w).x;
-  if (regime >= 3) {
+  let regime = select(i32(uc.lowRegime.x + 0.5), 0, UC_HUMILIS_ONLY);
+  if (!UC_HUMILIS_ONLY && (UC_DRIVEN_DECK || regime >= 3)) {
     let closedCov = mix(0.62, 1.0, deck);
     if (effCov >= 0.96) {
       return closedCov;
     }
+    // Defer ucLowMacroPotential (weather texture fetch + lattice) until strictly needed (effCov < 0.96).
+    let macroPot = ucLowMacroPotential(surfD, n, gCtx.macroA.y, gCtx.macroA.w).x;
     let cNorm = clamp(effCov / 0.96, 0.0, 1.0);
     let cCurve = mix(cNorm, sqrt(cNorm), 0.16);
     let critLo = select(select(0.76, 0.78, regime == 4), 0.84, regime == 5);
@@ -1736,6 +1736,7 @@ fn ucFarDeckCoverage(qFar: vec3f, dhFar: f32, gCtx: UcGlobalLowCtx) -> f32 {
     let rawFar = smoothstep(crit, crit + rampW, macroPot + (deck - 0.45) * ruffleSpan);
     return mix(rawFar, closedCov, smoothstep(0.84, 0.96, effCov));
   }
+  let macroPot = ucLowMacroPotential(surfD, n, gCtx.macroA.y, gCtx.macroA.w).x;
   let clustered = clamp(deck + (macroPot - 0.50) * 0.30, 0.0, 1.0);
   let convCurve = mix(effCov, sqrt(effCov), 0.24);
   let thresh = 1.0 - mix(0.0, 0.94, convCurve);

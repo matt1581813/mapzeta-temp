@@ -14,19 +14,19 @@ fn ucCloudPhase(cosTheta: f32, orderAtten: f32) -> f32 {
   return mix(basePhase, backLobe, 0.18);
 }
 
-// Physically calibrated multi-scattering sun response (5 octaves + high-order diffuse similarity escape).
+// Physically calibrated multi-scattering sun response (analytic order 0 + FP32 LUT orders 1..4 + similarity escape).
 fn ucMultiScatterDirect(tau: f32, cosTheta: f32, msGain: f32, heightFrac: f32, muLight: f32) -> f32 {
-  var sum = 0.0;
-  var amp = 1.0;
-  var extScale = 1.0;
-  var phaseScale = 1.0;
+  let u = clamp(cosTheta * 0.5 + 0.5, 0.0, 1.0) * 512.0;
+  let i0 = min(u32(u), 511u);
+  let p14 = mix(ucPhaseLut.entries[i0], ucPhaseLut.entries[i0 + 1u], u - f32(i0));
   let a = 0.64 * clamp(msGain, 0.55, 1.35);
-  for (var oct = 0u; oct < 5u; oct++) {
-    sum += amp * exp(-tau * extScale) * ucCloudPhase(cosTheta, phaseScale);
-    amp *= a;
-    extScale *= 0.44;
-    phaseScale *= 0.48;
-  }
+  let a2 = a * a;
+  let sum =
+    exp(-tau) * ucCloudPhase(cosTheta, 1.0) +
+    a * exp(-tau * 0.44) * p14.x +
+    a2 * exp(-tau * 0.1936) * p14.y +
+    (a2 * a) * exp(-tau * 0.085184) * p14.z +
+    (a2 * a2) * exp(-tau * 0.03748096) * p14.w;
   let sunlitCheek = exp(-tau * 0.22);
   let baseFace = mix(0.42, 1.0, pow(max(0.0, muLight), 0.36));
   let sunLitFace = mix(baseFace, 1.0, sunlitCheek * 0.78);
@@ -67,7 +67,7 @@ fn ucShadowConeAndSkyProbe(
   let wideLowTaps = UC_LOW_TIER || UC_HIGH_ALT_MARCH || tapCount <= 2u;
   let kmOrbShadow =
     !UC_LOW_TIER &&
-    !UC_DRIVEN_DECK_LOW &&
+    !UC_LOW_ALT_MARCH &&
     (UC_HIGH_ALT_MARCH || (tapCount <= 2u && uc.cameraUp.w > 18000.0 && uc.globalCloud.x > 0.5));
   let ang = jitter * 6.2831853;
   let ca = cos(ang);
@@ -165,7 +165,7 @@ fn ucShadowConeAndSkyProbe(
         exitedTop = true;
         break;
       }
-      if (h < uc.shell.x - 260.0) {
+      if (h < uc.shell.x + ucBaseFloorOffsetM() - 40.0) {
         continue;
       }
       useFine = UC_ENABLE_FINE_SHADOW && !UC_LOW_TIER && !UC_HIGH_ALT_MARCH && i < fineTaps && footprintM < 26.0;
@@ -177,7 +177,7 @@ fn ucShadowConeAndSkyProbe(
     }
 
     let s = ucEvaluateShadowSigma(
-      q, h, dh, probeFp, length(q), useFine, sampleCurl, sample3d,
+      q, h, dh, probeFp, useFine, sampleCurl, sample3d,
       nearWeather, reuseW, convSupp, gCtx
     );
     if (isSkyTap) {
@@ -201,8 +201,7 @@ fn ucShadowConeAndSkyProbe(
     let h0 = uc.cameraUp.w + ucHeightDelta(relPos);
     let midCloudH = mix(uc.shell.x, uc.shell.y, 0.50);
     if (h0 < midCloudH && lastH < uc.shell.y - 160.0) {
-      let up0 = ucUnitUpAt(relPos);
-      let muL = dot(up0, lightDir);
+      let muL = dot(up, lightDir);
       if (muL > 0.015) {
         let targetH = mix(uc.shell.x, uc.shell.y, 0.54);
         let dFar = clamp((targetH - h0) / max(0.05, muL), 3600.0, 12500.0);
@@ -296,7 +295,7 @@ fn ucAnalyticOneLight(
     let heroTrim = UC_ENABLE_VDB && eval.vdbWeight > 0.75 && hM > uc.shell.x + 350.0;
     let inStormPannus = (hM < uc.shell.x - 140.0 && storm > 0.35) || stormOverTau >= 12.0;
     let highAltOrbView =
-      !UC_DRIVEN_DECK_LOW &&
+      !UC_LOW_ALT_MARCH &&
       (UC_HIGH_ALT_MARCH || (uc.cameraUp.w > 18000.0 && uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01));
     let effTaps = select(
       select(tapCount, min(tapCount, 4u), curT < 0.25 || heroTrim),
@@ -321,7 +320,7 @@ fn ucAnalyticOneLight(
   var skyVis = preSkyVis;
   if (wantSkyNow) {
     let probedSkyVis = mix(0.66, 1.0, exp(-sUp * 145.0));
-    let blendOut = select(0.0, smoothstep(14000.0, 22000.0, uc.cameraUp.w), !UC_DRIVEN_DECK_LOW && uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01);
+    let blendOut = select(0.0, smoothstep(14000.0, 22000.0, uc.cameraUp.w), !UC_LOW_ALT_MARCH && uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01);
     skyVis = mix(probedSkyVis, mix(0.66, 1.0, smoothstep(0.05, 0.85, eval.heightFrac)), blendOut);
   } else if (skyVis < 0.0) {
     skyVis = select(mix(0.66, 1.0, smoothstep(0.05, 0.85, eval.heightFrac)), 0.67, deepStormSub);
@@ -387,7 +386,7 @@ fn ucAnalyticOneLight(
     // gentle enough across side-lit/cross-lit curved bolsters (cosTheta ~ 0..0.5) as well as backlit rims.
     let lowSun = smoothstep(-0.015, 0.06, muLight) * (1.0 - smoothstep(0.14, 0.34, muLight));
     let rimLobe = pow(max(0.0, cosTheta * 0.5 + 0.5), 2.4);
-    let rimGlow = lowSun * exp(-tau * 0.24) * (1.0 - exp(-tauNear * 2.0)) * rimLobe * 0.22;
+    let rimGlow = lowSun * directFrac * (1.0 - exp(-tauNear * 2.0)) * rimLobe * 0.22;
 
     L += effColor * (scatter + rimGlow);
   }
@@ -535,7 +534,7 @@ fn ucEvaluateAnalyticLighting(
   let wantSkyProbe =
     !UC_LOW_TIER &&
     !UC_HIGH_ALT_MARCH &&
-    !(!UC_DRIVEN_DECK_LOW && uc.cameraUp.w > 22000.0 && uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01) &&
+    !(!UC_LOW_ALT_MARCH && uc.cameraUp.w > 22000.0 && uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01) &&
     !deepStormSub &&
     uc.temporal.w > 0.5 &&
     curT >= 0.18;

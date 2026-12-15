@@ -393,6 +393,47 @@ function quantScale(value: number, scale: number): number {
   return Math.round(value * scale);
 }
 
+const PHASE_LUT_ENTRIES = 513;
+const PHASE_LUT_BYTES = PHASE_LUT_ENTRIES * 16;
+
+function buildCloudPhaseLutData(): Float32Array<ArrayBuffer> {
+  const inv4Pi = 1.0 / (4.0 * Math.PI);
+  const hg = (g: number, cosT: number): number => {
+    const gg = g * g;
+    const denom = Math.max(1e-6, 1.0 + gg - 2.0 * g * cosT);
+    return (inv4Pi * (1.0 - gg)) / (denom * Math.sqrt(denom));
+  };
+  const draine = (cosT: number, g: number, alpha: number): number => {
+    const gg = g * g;
+    const denom = Math.max(1e-6, 1.0 + gg - 2.0 * g * cosT);
+    return (
+      ((1.0 - gg) * (1.0 + alpha * cosT * cosT)) /
+      (4.0 * (1.0 + (alpha * (2.0 * gg + 1.0)) / 3.0) * Math.PI * denom * Math.sqrt(denom))
+    );
+  };
+  const cloudPhase = (cosT: number, atten: number): number => {
+    const fwd = hg(0.92 * atten, cosT);
+    const dr = draine(cosT, 0.55567 * atten, 21.9955);
+    const base = fwd + (dr - fwd) * 0.52;
+    const back = hg(-0.34 * atten, cosT);
+    return base + (back - base) * 0.18;
+  };
+  const data = new Float32Array(PHASE_LUT_ENTRIES * 4);
+  const a1 = 0.48;
+  const a2 = a1 * 0.48;
+  const a3 = a2 * 0.48;
+  const a4 = a3 * 0.48;
+  for (let i = 0; i < PHASE_LUT_ENTRIES; i++) {
+    const cosT = -1.0 + (2.0 * i) / (PHASE_LUT_ENTRIES - 1);
+    const base = i * 4;
+    data[base] = cloudPhase(cosT, a1);
+    data[base + 1] = cloudPhase(cosT, a2);
+    data[base + 2] = cloudPhase(cosT, a3);
+    data[base + 3] = cloudPhase(cosT, a4);
+  }
+  return data;
+}
+
 /**
  * Isolated Phase-A unified single-layer volumetric cloud & standard atmosphere renderer.
  * Runs exclusively inside a Scene Worker with a single GPUCommandEncoder and queue.submit per frame.
@@ -411,6 +452,7 @@ export class UnifiedCloudRenderer {
   private _tsCursor = 0;
 
   private _uniformBuffer!: GPUBuffer;
+  private _phaseLutBuffer!: GPUBuffer;
   private _repeatSampler!: GPUSampler;
   private _clampSampler!: GPUSampler;
   private _equirectSampler!: GPUSampler;
@@ -482,13 +524,21 @@ export class UnifiedCloudRenderer {
   private _marchDayGlobalNoPannusPipeline: GPURenderPipeline | undefined;
   private _marchDayDrivenDeckPipeline: GPURenderPipeline | undefined;
   private _marchDayDrivenDeckNoPannusPipeline: GPURenderPipeline | undefined;
+  private _marchDayDrivenDeckNoHighPipeline: GPURenderPipeline | undefined;
+  private _marchDayDrivenDeckNoPannusNoHighPipeline: GPURenderPipeline | undefined;
   private _marchDayHighAltGlobalPipeline: GPURenderPipeline | undefined;
+  private _marchDayHighAltDrivenDeckPipeline: GPURenderPipeline | undefined;
+  private _marchDayHumilisGlobalPipeline: GPURenderPipeline | undefined;
+  private _marchDayHumilisAnalyticNoHighPipeline: GPURenderPipeline | undefined;
   private _marchLowAnalyticPipeline: GPURenderPipeline | undefined;
   private _marchLowGlobalPipeline: GPURenderPipeline | undefined;
+  private _marchLowDrivenDeckPipeline: GPURenderPipeline | undefined;
   private _marchNightPipeline: GPURenderPipeline | undefined;
   private _marchLowNightPipeline: GPURenderPipeline | undefined;
   private _marchWarmupPromise: Promise<void> | undefined;
   private _resolvePipeline!: GPURenderPipeline;
+  private _resolveStationaryPipeline: GPURenderPipeline | undefined;
+  private _resolveMovingPipeline: GPURenderPipeline | undefined;
   private _teacherPipeline: GPURenderPipeline | undefined;
   private _teacherCompilePromise: Promise<void> | undefined;
   private _compositeSpec: CompositeSpecialization = { enableHigh: true, enableNearSlab: true };
@@ -505,6 +555,7 @@ export class UnifiedCloudRenderer {
   private _sceneSkyShellDayNoSlabPipeline: GPURenderPipeline | undefined;
   private _sceneCompositePrepassPipeline: GPURenderPipeline | undefined;
   private _sceneCompositePrepassLowAltPipeline: GPURenderPipeline | undefined;
+  private _sceneCompositePrepassOrbitOnlyPipeline: GPURenderPipeline | undefined;
   private _sceneOverPipeline: GPURenderPipeline | undefined;
   private _sceneCompositeDepthView: GPUTextureView | undefined;
   private _sceneCompositeRealtimeGroups: [GPUBindGroup | undefined, GPUBindGroup | undefined] = [
@@ -978,6 +1029,12 @@ export class UnifiedCloudRenderer {
       size: UNIFORM_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    this._phaseLutBuffer = this._trackBuffer({
+      label: 'UnifiedCloudPhaseLut',
+      size: PHASE_LUT_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    dev.queue.writeBuffer(this._phaseLutBuffer, 0, buildCloudPhaseLutData());
 
     this._repeatSampler = dev.createSampler({
       label: 'UnifiedCloudRepeatLinear',
@@ -1139,6 +1196,11 @@ export class UnifiedCloudRenderer {
           binding: 2,
           visibility: GPUShaderStage.FRAGMENT | GPUShaderStage.COMPUTE,
           sampler: { type: 'filtering' },
+        },
+        {
+          binding: 3,
+          visibility: GPUShaderStage.FRAGMENT | GPUShaderStage.COMPUTE,
+          buffer: { type: 'uniform', minBindingSize: PHASE_LUT_BYTES },
         },
       ],
     });
@@ -1635,6 +1697,7 @@ export class UnifiedCloudRenderer {
     let sceneSkyShellDayNoSlabPipePromise: Promise<GPURenderPipeline> | undefined;
     let sceneCompositePrepassPipePromise: Promise<GPURenderPipeline> | undefined;
     let sceneCompositePrepassLowAltPipePromise: Promise<GPURenderPipeline> | undefined;
+    let sceneCompositePrepassOrbitOnlyPipePromise: Promise<GPURenderPipeline> | undefined;
     let sceneOverPipePromise: Promise<GPURenderPipeline> | undefined;
     if (enableSceneIntegration) {
       this._sceneCompositeLayout = dev.createBindGroupLayout({
@@ -1809,6 +1872,18 @@ export class UnifiedCloudRenderer {
         },
         primitive: { topology: 'triangle-list' },
       });
+      sceneCompositePrepassOrbitOnlyPipePromise = dev.createRenderPipelineAsync({
+        label: 'ucSceneCompositeOverPrepassOrbitOnlyPipeline',
+        layout: sceneCompositePrepassPipeLayout,
+        vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
+        fragment: {
+          module: sceneCompositeMod,
+          entryPoint: 'ucSceneCompositeOverPrepassMain',
+          constants: { UC_ENABLE_HIGH: 0, UC_ENABLE_ORBITAL_COMPOSITE: 1, UC_ORBIT_ONLY_COMPOSITE: 1 },
+          targets: [{ format: 'rgba32float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      });
       sceneOverPipePromise = dev.createRenderPipelineAsync({
         label: 'ucSceneOverPipeline',
         layout: sceneOverPipeLayout,
@@ -1831,12 +1906,20 @@ export class UnifiedCloudRenderer {
       marchDayGlobalNoPannusP,
       marchDayDrivenDeckP,
       marchDayDrivenDeckNoPannusP,
+      marchDayDrivenDeckNoHighP,
+      marchDayDrivenDeckNoPannusNoHighP,
       marchDayHighAltGlobalP,
+      marchDayHighAltDrivenDeckP,
+      marchDayHumilisGlobalP,
+      marchDayHumilisAnalyticNoHighP,
       marchLowAnalyticP,
       marchLowGlobalP,
+      marchLowDrivenDeckP,
       marchNightP,
       marchLowNightP,
       resolveP,
+      resolveStationaryP,
+      resolveMovingP,
       startupCompP,
       skyShellP,
       skyShellNoSlabP,
@@ -1852,6 +1935,7 @@ export class UnifiedCloudRenderer {
       sceneSkyShellDayNoSlabP,
       sceneCompPrepassP,
       sceneCompPrepassLowAltP,
+      sceneCompPrepassOrbitOnlyP,
       sceneOverP,
     ] = await Promise.all([
       dev.createComputePipelineAsync({
@@ -1942,7 +2026,8 @@ export class UnifiedCloudRenderer {
             UC_ENABLE_LUNAR: 0,
             UC_ENABLE_PANNUS: 1,
             UC_ENABLE_FINE_SHADOW: 0,
-            UC_DRIVEN_DECK_LOW: 1,
+            UC_DRIVEN_DECK: 1,
+            UC_LOW_ALT_MARCH: 1,
           },
           targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
         },
@@ -1961,7 +2046,50 @@ export class UnifiedCloudRenderer {
             UC_ENABLE_LUNAR: 0,
             UC_ENABLE_PANNUS: 0,
             UC_ENABLE_FINE_SHADOW: 0,
-            UC_DRIVEN_DECK_LOW: 1,
+            UC_DRIVEN_DECK: 1,
+            UC_LOW_ALT_MARCH: 1,
+          },
+          targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      }),
+      dev.createRenderPipelineAsync({
+        label: 'ucMarchDayDrivenDeckNoHighPipeline',
+        layout: marchPipeLayout,
+        vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
+        fragment: {
+          module: marchMod,
+          entryPoint: 'ucMarchFragmentMain',
+          constants: {
+            UC_ENABLE_VDB: 0,
+            UC_ENABLE_HIGH: 0,
+            UC_ENABLE_GLOBAL_DRIVE: 1,
+            UC_ENABLE_LUNAR: 0,
+            UC_ENABLE_PANNUS: 1,
+            UC_ENABLE_FINE_SHADOW: 0,
+            UC_DRIVEN_DECK: 1,
+            UC_LOW_ALT_MARCH: 1,
+          },
+          targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      }),
+      dev.createRenderPipelineAsync({
+        label: 'ucMarchDayDrivenDeckNoPannusNoHighPipeline',
+        layout: marchPipeLayout,
+        vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
+        fragment: {
+          module: marchMod,
+          entryPoint: 'ucMarchFragmentMain',
+          constants: {
+            UC_ENABLE_VDB: 0,
+            UC_ENABLE_HIGH: 0,
+            UC_ENABLE_GLOBAL_DRIVE: 1,
+            UC_ENABLE_LUNAR: 0,
+            UC_ENABLE_PANNUS: 0,
+            UC_ENABLE_FINE_SHADOW: 0,
+            UC_DRIVEN_DECK: 1,
+            UC_LOW_ALT_MARCH: 1,
           },
           targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
         },
@@ -1987,6 +2115,67 @@ export class UnifiedCloudRenderer {
         primitive: { topology: 'triangle-list' },
       }),
       dev.createRenderPipelineAsync({
+        label: 'ucMarchDayHighAltDrivenDeckPipeline',
+        layout: marchPipeLayout,
+        vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
+        fragment: {
+          module: marchMod,
+          entryPoint: 'ucMarchFragmentMain',
+          constants: {
+            UC_ENABLE_VDB: 0,
+            UC_ENABLE_GLOBAL_DRIVE: 1,
+            UC_ENABLE_LUNAR: 0,
+            UC_ENABLE_PANNUS: 0,
+            UC_ENABLE_FINE_SHADOW: 0,
+            UC_DRIVEN_DECK: 1,
+            UC_HIGH_ALT_MARCH: 1,
+          },
+          targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      }),
+      dev.createRenderPipelineAsync({
+        label: 'ucMarchDayHumilisGlobalPipeline',
+        layout: marchPipeLayout,
+        vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
+        fragment: {
+          module: marchMod,
+          entryPoint: 'ucMarchFragmentMain',
+          constants: {
+            UC_ENABLE_VDB: 0,
+            UC_ENABLE_GLOBAL_DRIVE: 1,
+            UC_ENABLE_LUNAR: 0,
+            UC_ENABLE_PANNUS: 0,
+            UC_ENABLE_FINE_SHADOW: 0,
+            UC_LOW_ALT_MARCH: 1,
+            UC_HUMILIS_ONLY: 1,
+          },
+          targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      }),
+      dev.createRenderPipelineAsync({
+        label: 'ucMarchDayHumilisAnalyticNoHighPipeline',
+        layout: marchPipeLayout,
+        vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
+        fragment: {
+          module: marchMod,
+          entryPoint: 'ucMarchFragmentMain',
+          constants: {
+            UC_ENABLE_VDB: 0,
+            UC_ENABLE_HIGH: 0,
+            UC_ENABLE_GLOBAL_DRIVE: 0,
+            UC_ENABLE_LUNAR: 0,
+            UC_ENABLE_PANNUS: 0,
+            UC_ENABLE_FINE_SHADOW: 0,
+            UC_LOW_ALT_MARCH: 1,
+            UC_HUMILIS_ONLY: 1,
+          },
+          targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      }),
+      dev.createRenderPipelineAsync({
         label: 'ucMarchLowAnalyticPipeline',
         layout: marchPipeLayout,
         vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
@@ -1995,6 +2184,7 @@ export class UnifiedCloudRenderer {
           entryPoint: 'ucMarchFragmentMain',
           constants: {
             UC_ENABLE_VDB: 0,
+            UC_ENABLE_HIGH: 0,
             UC_ENABLE_GLOBAL_DRIVE: 0,
             UC_ENABLE_LUNAR: 0,
             UC_LOW_TIER: 1,
@@ -2013,10 +2203,32 @@ export class UnifiedCloudRenderer {
           entryPoint: 'ucMarchFragmentMain',
           constants: {
             UC_ENABLE_VDB: 0,
+            UC_ENABLE_HIGH: 0,
             UC_ENABLE_GLOBAL_DRIVE: 1,
             UC_ENABLE_LUNAR: 0,
             UC_LOW_TIER: 1,
             UC_ENABLE_FINE_SHADOW: 0,
+          },
+          targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      }),
+      dev.createRenderPipelineAsync({
+        label: 'ucMarchLowDrivenDeckPipeline',
+        layout: marchPipeLayout,
+        vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
+        fragment: {
+          module: marchMod,
+          entryPoint: 'ucMarchFragmentMain',
+          constants: {
+            UC_ENABLE_VDB: 0,
+            UC_ENABLE_HIGH: 0,
+            UC_ENABLE_GLOBAL_DRIVE: 1,
+            UC_ENABLE_LUNAR: 0,
+            UC_LOW_TIER: 1,
+            UC_ENABLE_FINE_SHADOW: 0,
+            UC_DRIVEN_DECK: 1,
+            UC_LOW_ALT_MARCH: 1,
           },
           targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
         },
@@ -2059,6 +2271,30 @@ export class UnifiedCloudRenderer {
         fragment: {
           module: resolveMod,
           entryPoint: 'ucResolveFragmentMain',
+          targets: [{ format: 'rgba16float' }, { format: 'r32float' }, { format: 'rg8unorm' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      }),
+      dev.createRenderPipelineAsync({
+        label: 'ucResolveStationaryPipeline',
+        layout: resolvePipeLayout,
+        vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
+        fragment: {
+          module: resolveMod,
+          entryPoint: 'ucResolveFragmentMain',
+          constants: { UC_RESOLVE_STATIONARY_ONLY: 1 },
+          targets: [{ format: 'rgba16float' }, { format: 'r32float' }, { format: 'rg8unorm' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      }),
+      dev.createRenderPipelineAsync({
+        label: 'ucResolveMovingPipeline',
+        layout: resolvePipeLayout,
+        vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
+        fragment: {
+          module: resolveMod,
+          entryPoint: 'ucResolveFragmentMain',
+          constants: { UC_RESOLVE_MOVING_ONLY: 1 },
           targets: [{ format: 'rgba16float' }, { format: 'r32float' }, { format: 'rg8unorm' }],
         },
         primitive: { topology: 'triangle-list' },
@@ -2199,6 +2435,7 @@ export class UnifiedCloudRenderer {
       sceneSkyShellDayNoSlabPipePromise ?? Promise.resolve(undefined),
       sceneCompositePrepassPipePromise ?? Promise.resolve(undefined),
       sceneCompositePrepassLowAltPipePromise ?? Promise.resolve(undefined),
+      sceneCompositePrepassOrbitOnlyPipePromise ?? Promise.resolve(undefined),
       sceneOverPipePromise ?? Promise.resolve(undefined),
       atmoBakePromise,
       uploadAndMipPromise,
@@ -2210,6 +2447,7 @@ export class UnifiedCloudRenderer {
     this._sceneSkyShellDayNoSlabPipeline = sceneSkyShellDayNoSlabP;
     this._sceneCompositePrepassPipeline = sceneCompPrepassP;
     this._sceneCompositePrepassLowAltPipeline = sceneCompPrepassLowAltP;
+    this._sceneCompositePrepassOrbitOnlyPipeline = sceneCompPrepassOrbitOnlyP;
     this._sceneOverPipeline = sceneOverP;
 
     this._skyViewPipeline = skyP;
@@ -2224,12 +2462,20 @@ export class UnifiedCloudRenderer {
     this._marchDayGlobalNoPannusPipeline = marchDayGlobalNoPannusP;
     this._marchDayDrivenDeckPipeline = marchDayDrivenDeckP;
     this._marchDayDrivenDeckNoPannusPipeline = marchDayDrivenDeckNoPannusP;
+    this._marchDayDrivenDeckNoHighPipeline = marchDayDrivenDeckNoHighP;
+    this._marchDayDrivenDeckNoPannusNoHighPipeline = marchDayDrivenDeckNoPannusNoHighP;
     this._marchDayHighAltGlobalPipeline = marchDayHighAltGlobalP;
+    this._marchDayHighAltDrivenDeckPipeline = marchDayHighAltDrivenDeckP;
+    this._marchDayHumilisGlobalPipeline = marchDayHumilisGlobalP;
+    this._marchDayHumilisAnalyticNoHighPipeline = marchDayHumilisAnalyticNoHighP;
     this._marchLowAnalyticPipeline = marchLowAnalyticP;
     this._marchLowGlobalPipeline = marchLowGlobalP;
+    this._marchLowDrivenDeckPipeline = marchLowDrivenDeckP;
     this._marchNightPipeline = marchNightP;
     this._marchLowNightPipeline = marchLowNightP;
     this._resolvePipeline = resolveP;
+    this._resolveStationaryPipeline = resolveStationaryP;
+    this._resolveMovingPipeline = resolveMovingP;
     this._compositeStartupPipeline = startupCompP;
     if (isStartupCompFull) {
       this._compositeFullPipeline = startupCompP;
@@ -2253,6 +2499,7 @@ export class UnifiedCloudRenderer {
         { binding: 0, resource: { buffer: this._uniformBuffer } },
         { binding: 1, resource: this._repeatSampler },
         { binding: 2, resource: this._clampSampler },
+        { binding: 3, resource: { buffer: this._phaseLutBuffer } },
       ],
     });
     this._emptyGroup = dev.createBindGroup({ layout: emptyGroupLayout, entries: [] });
@@ -3813,8 +4060,11 @@ export class UnifiedCloudRenderer {
         sourceColorView,
         prepared.writeHist
       );
-      const fusedPipeline =
-        camera.heightMetres < 14000.0
+      const orbitOnlyComposite =
+        camera.heightMetres >= 66500.0 && this._uniformData[256]! > 0.5 && this._uniformData[257]! > 0.01;
+      const fusedPipeline = orbitOnlyComposite
+        ? (this._sceneCompositePrepassOrbitOnlyPipeline ?? this._sceneCompositePrepassPipeline)
+        : camera.heightMetres < 14000.0
           ? (this._sceneCompositePrepassLowAltPipeline ?? this._sceneCompositePrepassPipeline)
           : this._sceneCompositePrepassPipeline;
       const pass = encoder.beginRenderPass({
@@ -4580,70 +4830,73 @@ export class UnifiedCloudRenderer {
     d.set(this._histValid ? this._prevViewRot : camera.viewRotation, 32);
     d.set(this._histValid ? this._prevProj : camera.projection, 48);
 
-    d.set([width, height, targets.lowWidth, targets.lowHeight], 64);
-    d.set([camera.unitUp[0], camera.unitUp[1], camera.unitUp[2], camera.heightMetres], 68);
-    d.set(
-      [
-        this.bottomRadiusMetres,
-        this.bottomRadiusMetres + this.atmosphereHeightMetres,
-        this._resolvedAtmo.parameters.rayleighScaleHeight,
-        this._resolvedAtmo.parameters.mieScaleHeight,
-      ],
-      72
+    setVec4(d, 64, width, height, targets.lowWidth, targets.lowHeight);
+    setVec4(d, 68, camera.unitUp[0], camera.unitUp[1], camera.unitUp[2], camera.heightMetres);
+    setVec4(
+      d,
+      72,
+      this.bottomRadiusMetres,
+      this.bottomRadiusMetres + this.atmosphereHeightMetres,
+      this._resolvedAtmo.parameters.rayleighScaleHeight,
+      this._resolvedAtmo.parameters.mieScaleHeight
     );
-    d.set([camera.mapScale[0], camera.mapScale[1], camera.mapScale[2], camera.radiansPerPixel], 76);
+    setVec4(d, 76, camera.mapScale[0], camera.mapScale[1], camera.mapScale[2], camera.radiansPerPixel);
     const paramMorph = this._paramMorphHold > 0;
     const cameraOrParamMotion = cameraMoved || paramMorph || this._motionHoldFrames > 0;
     const dynamicMotionLevel = cameraOrParamMotion ? 2 : windMoved ? 1 : 0;
-    d.set([dxH, dyH, dzH, paramMorph ? 1 : 0], 80);
-    d.set([dxL, dyL, dzL, dynamicMotionLevel], 84);
-    d.set(
-      [
-        light.sunDirectionMapped[0],
-        light.sunDirectionMapped[1],
-        light.sunDirectionMapped[2],
-        effectiveSunLux,
-      ],
-      88
+    setVec4(d, 80, dxH, dyH, dzH, paramMorph ? 1 : 0);
+    setVec4(d, 84, dxL, dyL, dzL, dynamicMotionLevel);
+    setVec4(
+      d,
+      88,
+      light.sunDirectionMapped[0],
+      light.sunDirectionMapped[1],
+      light.sunDirectionMapped[2],
+      effectiveSunLux
     );
-    d.set([light.sunColor[0], light.sunColor[1], light.sunColor[2], horizonSunElevDeg > 0 ? 1 : 0], 92);
-    d.set(
-      [
-        light.moonDirectionMapped[0],
-        light.moonDirectionMapped[1],
-        light.moonDirectionMapped[2],
-        effectiveMoonLux,
-      ],
-      96
+    setVec4(d, 92, light.sunColor[0], light.sunColor[1], light.sunColor[2], horizonSunElevDeg > 0 ? 1 : 0);
+    setVec4(
+      d,
+      96,
+      light.moonDirectionMapped[0],
+      light.moonDirectionMapped[1],
+      light.moonDirectionMapped[2],
+      effectiveMoonLux
     );
-    d.set(
-      [
-        light.moonColor[0],
-        light.moonColor[1],
-        light.moonColor[2],
-        (effectiveSunLux > 0 ? 1 : 0) | (effectiveMoonLux > 0 ? 2 : 0),
-      ],
-      100
+    setVec4(
+      d,
+      100,
+      light.moonColor[0],
+      light.moonColor[1],
+      light.moonColor[2],
+      (effectiveSunLux > 0 ? 1 : 0) | (effectiveMoonLux > 0 ? 2 : 0)
     );
-    d.set(
-      [km.rayleighScattering[0], km.rayleighScattering[1], km.rayleighScattering[2], km.mieAnisotropy],
-      104
+    setVec4(
+      d,
+      104,
+      km.rayleighScattering[0],
+      km.rayleighScattering[1],
+      km.rayleighScattering[2],
+      km.mieAnisotropy
     );
-    d.set([km.mieScattering[0], km.mieScattering[1], km.mieScattering[2], AP_MAX_DIST_KM], 108);
-    d.set([km.mieExtinction[0], km.mieExtinction[1], km.mieExtinction[2], radScale], 112);
-    d.set(
-      [km.absorptionExtinction[0], km.absorptionExtinction[1], km.absorptionExtinction[2], exposureScale],
-      116
+    setVec4(d, 108, km.mieScattering[0], km.mieScattering[1], km.mieScattering[2], AP_MAX_DIST_KM);
+    setVec4(d, 112, km.mieExtinction[0], km.mieExtinction[1], km.mieExtinction[2], radScale);
+    setVec4(
+      d,
+      116,
+      km.absorptionExtinction[0],
+      km.absorptionExtinction[1],
+      km.absorptionExtinction[2],
+      exposureScale
     );
-    d.set([km.ozoneLowerHeight, km.ozonePeakHeight, km.ozoneUpperHeight, tmIdx], 120);
-    d.set(
-      [
-        settings.groundAlbedo[0],
-        settings.groundAlbedo[1],
-        settings.groundAlbedo[2],
-        settings.enabled ? 1 : 0,
-      ],
-      124
+    setVec4(d, 120, km.ozoneLowerHeight, km.ozonePeakHeight, km.ozoneUpperHeight, tmIdx);
+    setVec4(
+      d,
+      124,
+      settings.groundAlbedo[0],
+      settings.groundAlbedo[1],
+      settings.groundAlbedo[2],
+      settings.enabled ? 1 : 0
     );
     const camHorizM = Math.sqrt(
       Math.max(0.0, 2.0 * this.bottomRadiusMetres * Math.max(0.0, camera.heightMetres))
@@ -4656,54 +4909,57 @@ export class UnifiedCloudRenderer {
       camera.heightMetres <= 10000.0
         ? lowMaxRayDistM
         : Math.min(1400000.0, Math.max(lowMaxRayDistM, camera.heightMetres * 2.5 + camHorizM * 0.65));
-    d.set(
-      [
-        settings.baseAltitudeMetres,
-        settings.topAltitudeMetres,
-        settings.weatherPeriodMetres,
-        dynamicMaxRayDistM,
-      ],
-      128
+    setVec4(
+      d,
+      128,
+      settings.baseAltitudeMetres,
+      settings.topAltitudeMetres,
+      settings.weatherPeriodMetres,
+      dynamicMaxRayDistM
     );
-    d.set([settings.coverage, settings.densityScale, settings.shapeErosion, settings.detailErosion], 132);
-    d.set(
-      [
-        settings.curlStrengthMetres,
-        settings.powderStrength,
-        settings.multiScatterGain,
-        settings.skyAmbientGain,
-      ],
-      136
+    setVec4(d, 132, settings.coverage, settings.densityScale, settings.shapeErosion, settings.detailErosion);
+    setVec4(
+      d,
+      136,
+      settings.curlStrengthMetres,
+      settings.powderStrength,
+      settings.multiScatterGain,
+      settings.skyAmbientGain
     );
     const effectiveVdbBlendWeight =
       settings.lightingMode !== 'teacher' && (settings.quality === 'low' || camera.heightMetres > 16000)
         ? 0.0
         : settings.vdbBlendWeight;
-    d.set(
-      [
-        settings.groundBounceGain,
-        effectiveVdbBlendWeight,
-        settings.macroProbabilityOverride,
-        settings.teacherMaxBounces,
-      ],
-      140
+    setVec4(
+      d,
+      140,
+      settings.groundBounceGain,
+      effectiveVdbBlendWeight,
+      settings.macroProbabilityOverride,
+      settings.teacherMaxBounces
     );
     // Advance noise sweep once per full Bayer cycle (stride^2 frames) so every pixel visits all 64
     // consecutive R1/R2 QMC samples instead of aliasing modulo gcd(stride^2, 64) (16 on 2x2, 4 on 4x4!).
     const sweepShift = spec.bayerStride === 4 ? 4 : spec.bayerStride === 2 ? 2 : 0;
     const sampleSweep = (this._phase >> sweepShift) & 63;
-    d.set([bayer[0], bayer[1], spec.bayerStride, sampleSweep], 144);
-    d.set(
-      [
-        this._histValid && spec.usesTemporalHistory ? 1 : 0,
-        this._frameIndex,
-        this._teacherSamples,
-        spec.skyProbeEnabled ? 1 : 0,
-      ],
-      148
+    setVec4(d, 144, bayer[0], bayer[1], spec.bayerStride, sampleSweep);
+    setVec4(
+      d,
+      148,
+      this._histValid && spec.usesTemporalHistory ? 1 : 0,
+      this._frameIndex,
+      this._teacherSamples,
+      spec.skyProbeEnabled ? 1 : 0
     );
-    d.set([spec.maxMarchSteps, spec.minStepMetres, spec.maxStepMetres, spec.stepGrowth], 152);
-    d.set([spec.coarseMultiplier, spec.shadowTaps, spec.fineShadowTaps, spec.detailMaxFootprintMetres], 156);
+    setVec4(d, 152, spec.maxMarchSteps, spec.minStepMetres, spec.maxStepMetres, spec.stepGrowth);
+    setVec4(
+      d,
+      156,
+      spec.coarseMultiplier,
+      spec.shadowTaps,
+      spec.fineShadowTaps,
+      spec.detailMaxFootprintMetres
+    );
     const wp = settings.weatherPeriodMetres;
     const lowRegimeId =
       settings.lowCloudRegime === 'cumulusHumilis'
@@ -4762,15 +5018,14 @@ export class UnifiedCloudRenderer {
             ? wp * 1.25
             : wp * 1.15;
     const shapePeriodM = SHAPE_PERIOD_M * lowShapeScale;
-    d.set([posFract64(sx / wp), posFract64(sy / wp), posFract64(sz / wp), 1.0 / wp], 160);
-    d.set(
-      [
-        posFract64(sx / WARP_PERIOD_M),
-        posFract64(sy / WARP_PERIOD_M),
-        posFract64(sz / WARP_PERIOD_M),
-        1.0 / WARP_PERIOD_M,
-      ],
-      164
+    setVec4(d, 160, posFract64(sx / wp), posFract64(sy / wp), posFract64(sz / wp), 1.0 / wp);
+    setVec4(
+      d,
+      164,
+      posFract64(sx / WARP_PERIOD_M),
+      posFract64(sy / WARP_PERIOD_M),
+      posFract64(sz / WARP_PERIOD_M),
+      1.0 / WARP_PERIOD_M
     );
     // Subtract local radial updraft from 3D volume phases so convective cauliflower turrets boil upward
     // while 2D macro weather positions (sx, sy, sz) remain anchored to horizontal synoptic advection.
@@ -4780,32 +5035,29 @@ export class UnifiedCloudRenderer {
     const detX = wx - this._updraftMetresX * 1.35;
     const detY = wy - this._updraftMetresY * 1.35;
     const detZ = wz - this._updraftMetresZ * 1.35;
-    d.set(
-      [
-        posFract64(bx / shapePeriodM),
-        posFract64(by / shapePeriodM),
-        posFract64(bz / shapePeriodM),
-        1.0 / shapePeriodM,
-      ],
-      168
+    setVec4(
+      d,
+      168,
+      posFract64(bx / shapePeriodM),
+      posFract64(by / shapePeriodM),
+      posFract64(bz / shapePeriodM),
+      1.0 / shapePeriodM
     );
-    d.set(
-      [
-        posFract64(bx / CURL_PERIOD_M),
-        posFract64(by / CURL_PERIOD_M),
-        posFract64(bz / CURL_PERIOD_M),
-        1.0 / CURL_PERIOD_M,
-      ],
-      172
+    setVec4(
+      d,
+      172,
+      posFract64(bx / CURL_PERIOD_M),
+      posFract64(by / CURL_PERIOD_M),
+      posFract64(bz / CURL_PERIOD_M),
+      1.0 / CURL_PERIOD_M
     );
-    d.set(
-      [
-        posFract64(detX / DETAIL_PERIOD_M),
-        posFract64(detY / DETAIL_PERIOD_M),
-        posFract64(detZ / DETAIL_PERIOD_M),
-        1.0 / DETAIL_PERIOD_M,
-      ],
-      176
+    setVec4(
+      d,
+      176,
+      posFract64(detX / DETAIL_PERIOD_M),
+      posFract64(detY / DETAIL_PERIOD_M),
+      posFract64(detZ / DETAIL_PERIOD_M),
+      1.0 / DETAIL_PERIOD_M
     );
     const obsR = Math.hypot(obs[0], obs[1], obs[2]);
     const obsSinLat = Math.max(-0.999999, Math.min(0.999999, obs[2] / Math.max(1.0, obsR)));
@@ -4816,8 +5068,8 @@ export class UnifiedCloudRenderer {
     const obsTanLatOverR = clampedTanLat / Math.max(1.0, this.bottomRadiusMetres);
     const teacherPipeline = settings.lightingMode === 'teacher' ? this._ensureTeacherPipeline() : undefined;
     const isTeacher = teacherPipeline !== undefined;
-    d.set([camera.east[0], camera.east[1], camera.east[2], isTeacher ? 1 : 0], 180);
-    d.set([camera.north[0], camera.north[1], camera.north[2], obsTanLatOverR], 184);
+    setVec4(d, 180, camera.east[0], camera.east[1], camera.east[2], isTeacher ? 1 : 0);
+    setVec4(d, 184, camera.north[0], camera.north[1], camera.north[2], obsTanLatOverR);
 
     // Exact Float64-wrapped phases for rotated & scaled octaves so world-space noise never swims or jumps on wrap.
     const invWp = 1.0 / wp;
@@ -4849,14 +5101,13 @@ export class UnifiedCloudRenderer {
 
     // Exact Pythagorean orthonormal 3D rotation for secondary cauliflower octave (2.08 / shapePeriodM).
     const s2Scale = 2.08 / shapePeriodM;
-    d.set(
-      [
-        posFract64((bx * 0.8 - bz * 0.6) * s2Scale + 0.19),
-        posFract64((bx * 0.36 + by * 0.8 + bz * 0.48) * s2Scale + 0.47),
-        posFract64((bx * 0.48 - by * 0.6 + bz * 0.64) * s2Scale + 0.63),
-        s2Scale,
-      ],
-      200
+    setVec4(
+      d,
+      200,
+      posFract64((bx * 0.8 - bz * 0.6) * s2Scale + 0.19),
+      posFract64((bx * 0.36 + by * 0.8 + bz * 0.48) * s2Scale + 0.47),
+      posFract64((bx * 0.48 - by * 0.6 + bz * 0.64) * s2Scale + 0.63),
+      s2Scale
     );
     // Pre-mapped single-knob detailCrispness in [0, 1] with exact identity (1, 1, 1, 1) at default 0.5:
     //   x = outward lobe protrusion scale (0 -> 1 -> 2.10)
@@ -4866,14 +5117,13 @@ export class UnifiedCloudRenderer {
     const crisp = settings.detailCrispness;
     const crispLo = Math.min(1.0, crisp * 2.0);
     const crispHi = Math.max(0.0, crisp * 2.0 - 1.0);
-    d.set(
-      [
-        crispLo + 1.1 * crispHi,
-        0.58 + 0.42 * crispLo + 0.32 * crispHi,
-        crispLo + 0.85 * crispHi,
-        crispLo + 0.75 * crispHi,
-      ],
-      204
+    setVec4(
+      d,
+      204,
+      crispLo + 1.1 * crispHi,
+      0.58 + 0.42 * crispLo + 0.32 * crispHi,
+      crispLo + 0.85 * crispHi,
+      crispLo + 0.75 * crispHi
     );
 
     // Exact Float64-split world-locked cell origin for M2 hero VDB atlas (zero swim on camera translation/wrap).
@@ -4884,15 +5134,14 @@ export class UnifiedCloudRenderer {
     const vix = Math.floor(vcx);
     const viy = Math.floor(vcy);
     const viz = Math.floor(vcz);
-    d.set([vcx - vix, vcy - viy, vcz - viz, invVdbCell], 208);
-    d.set(
-      [
-        ((vix % VDB_WRAP_CELLS) + VDB_WRAP_CELLS) % VDB_WRAP_CELLS,
-        ((viy % VDB_WRAP_CELLS) + VDB_WRAP_CELLS) % VDB_WRAP_CELLS,
-        ((viz % VDB_WRAP_CELLS) + VDB_WRAP_CELLS) % VDB_WRAP_CELLS,
-        this._hasVdbAtlas ? 1.0 : 0.0,
-      ],
-      212
+    setVec4(d, 208, vcx - vix, vcy - viy, vcz - viz, invVdbCell);
+    setVec4(
+      d,
+      212,
+      ((vix % VDB_WRAP_CELLS) + VDB_WRAP_CELLS) % VDB_WRAP_CELLS,
+      ((viy % VDB_WRAP_CELLS) + VDB_WRAP_CELLS) % VDB_WRAP_CELLS,
+      ((viz % VDB_WRAP_CELLS) + VDB_WRAP_CELLS) % VDB_WRAP_CELLS,
+      this._hasVdbAtlas ? 1.0 : 0.0
     );
 
     // Extensible stratified curved-shell layers: slot 0 = mid (CM, binding 12), slot 1 = high (CH, binding 14).
@@ -4938,15 +5187,23 @@ export class UnifiedCloudRenderer {
     const highMeta =
       highEnabled && pipelineReadyForShells && highAtlasId ? this._highPackMeta.get(highAtlasId) : undefined;
     const anyShellReady = midMeta !== undefined || highMeta !== undefined;
-    const runSkyShell = !isTeacher && anyShellReady && camera.heightMetres < 76000;
+    const runSkyShell =
+      !isTeacher &&
+      anyShellReady &&
+      camera.heightMetres < 76000 &&
+      !(globalCloudActiveNow && settings.globalCloudBlend > 0.01 && camera.heightMetres >= 66500);
     const nearSlabActive =
       (midMeta !== undefined &&
         Math.abs(camera.heightMetres - settings.midCloudAltitudeMetres) < HIGH_SLAB_FADE_METRES) ||
       (highMeta !== undefined &&
         Math.abs(camera.heightMetres - settings.highCirrusAltitudeMetres) < HIGH_SLAB_FADE_METRES);
-    d.set(
-      [lowFlagOn ? 1.0 : 0.0, wantAnyShell ? 1.0 : 0.0, CLOUD_SHELL_SLOT_COUNT, anyShellReady ? 1.0 : 0.0],
-      216
+    setVec4(
+      d,
+      216,
+      lowFlagOn ? 1.0 : 0.0,
+      wantAnyShell ? 1.0 : 0.0,
+      CLOUD_SHELL_SLOT_COUNT,
+      anyShellReady ? 1.0 : 0.0
     );
 
     const obsLon = Math.atan2(obs[1], obs[0]);
@@ -4980,34 +5237,6 @@ export class UnifiedCloudRenderer {
               : lowRegimeId === 4
                 ? -310
                 : -380;
-    // Integer lattice wave parameters per regime:
-    //   lowWaveA = (k0x, k0y, k1x, k1y)
-    //   lowWaveB = (k2x, k2y, phase0, phase1)
-    //   lowWaveC = (w0/slabFlag<0, w1/streetFlag<0, w2, warpAmp)
-    const lowWaveA: readonly [number, number, number, number] =
-      lowRegimeId === 3
-        ? [1, 0, 0, 1]
-        : lowRegimeId === 4
-          ? [-1, 2, 0, 1]
-          : lowRegimeId === 5
-            ? [0, 1, 1, 0]
-            : [2, 0, 0, 2];
-    const lowWaveB: readonly [number, number, number, number] =
-      lowRegimeId === 3
-        ? [1, 1, 0.28, 0.22]
-        : lowRegimeId === 4
-          ? [2, 1, 0.2, 0.31]
-          : lowRegimeId === 5
-            ? [2, -1, 0.82, 0.19]
-            : [1, -1, 0.14, 0.63];
-    const lowWaveC: readonly [number, number, number, number] =
-      lowRegimeId === 3
-        ? [-0.52, 0.28, 0.2, 0.11]
-        : lowRegimeId === 4
-          ? [0.64, -0.22, 0.14, 0.0]
-          : lowRegimeId === 5
-            ? [0.68, 0.24, 0.08, 0.09]
-            : [0.4, 0.36, 0.24, 0.11];
     // Relative pattern rotation anchored at default (67.4 deg heading, 36 deg shear) so baseline framing stays unchanged.
     const lowYawRad = -(settings.windHeadingDeg - 67.4) * degToRad;
     const cosLowYaw = Math.cos(lowYawRad);
@@ -5019,37 +5248,50 @@ export class UnifiedCloudRenderer {
     const rawLowMercS = mercS + lowDriftS * obsSecLat;
     const rotLowMercU = rawLowMercE * cosLowYaw - rawLowMercS * sinLowYaw;
     const rotLowMercV = rawLowMercE * sinLowYaw + rawLowMercS * cosLowYaw;
-    d.set([lowRegimeId, lowMacroCoherence, lowSolidCore, lowTierStepM], 220);
-    d.set(
-      [
-        posFract64(rotLowMercU / lowMacroPeriodM),
-        posFract64(rotLowMercV / lowMacroPeriodM),
-        obsSecLat,
-        1.0 / lowMacroPeriodM,
-      ],
-      224
+    setVec4(d, 220, lowRegimeId, lowMacroCoherence, lowSolidCore, lowTierStepM);
+    setVec4(
+      d,
+      224,
+      posFract64(rotLowMercU / lowMacroPeriodM),
+      posFract64(rotLowMercV / lowMacroPeriodM),
+      obsSecLat,
+      1.0 / lowMacroPeriodM
     );
-    d.set(lowWaveA, 228);
-    d.set(lowWaveB, 232);
-    d.set(lowWaveC, 236);
-    d.set(
-      [
-        settings.sunAngularScale,
-        settings.sunCoronaScale,
-        settings.sunCoronaIntensity,
-        settings.sunBloomIntensity,
-      ],
-      240
+    // Integer lattice wave parameters per regime (zero temporary array allocation):
+    //   lowWaveA = (k0x, k0y, k1x, k1y), lowWaveB = (k2x, k2y, phase0, phase1), lowWaveC = (w0/slab, w1/street, w2, warp)
+    if (lowRegimeId === 3) {
+      setVec4(d, 228, 1, 0, 0, 1);
+      setVec4(d, 232, 1, 1, 0.28, 0.22);
+      setVec4(d, 236, -0.52, 0.28, 0.2, 0.11);
+    } else if (lowRegimeId === 4) {
+      setVec4(d, 228, -1, 2, 0, 1);
+      setVec4(d, 232, 2, 1, 0.2, 0.31);
+      setVec4(d, 236, 0.64, -0.22, 0.14, 0.0);
+    } else if (lowRegimeId === 5) {
+      setVec4(d, 228, 0, 1, 1, 0);
+      setVec4(d, 232, 2, -1, 0.82, 0.19);
+      setVec4(d, 236, 0.68, 0.24, 0.08, 0.09);
+    } else {
+      setVec4(d, 228, 2, 0, 0, 2);
+      setVec4(d, 232, 1, -1, 0.14, 0.63);
+      setVec4(d, 236, 0.4, 0.36, 0.24, 0.11);
+    }
+    setVec4(
+      d,
+      240,
+      settings.sunAngularScale,
+      settings.sunCoronaScale,
+      settings.sunCoronaIntensity,
+      settings.sunBloomIntensity
     );
-    d.set([settings.sunHazeBias, settings.sunWarmth, cosLowYaw, sinLowYaw], 244);
-    d.set(
-      [
-        settings.moonAngularScale,
-        settings.moonPhaseDeg,
-        settings.moonDetailContrast,
-        settings.moonCoronaScale,
-      ],
-      248
+    setVec4(d, 244, settings.sunHazeBias, settings.sunWarmth, cosLowYaw, sinLowYaw);
+    setVec4(
+      d,
+      248,
+      settings.moonAngularScale,
+      settings.moonPhaseDeg,
+      settings.moonDetailContrast,
+      settings.moonCoronaScale
     );
     const globalReady = settings.globalCloudEnabled && this._hasGlobalCloudMap;
     let regionVisibility = 0.0;
@@ -5071,24 +5313,22 @@ export class UnifiedCloudRenderer {
       const altSmooth = 1.0 - altT * altT * (3.0 - 2.0 * altT);
       regionVisibility = readySmooth * altSmooth;
     }
-    d.set(
-      [
-        settings.moonCoronaIntensity,
-        regionVisibility,
-        settings.moonTintWarmth,
-        globalReady && this._hasGlobalWeatherLayer1 ? 1.0 : 0.0,
-      ],
-      252
+    setVec4(
+      d,
+      252,
+      settings.moonCoronaIntensity,
+      regionVisibility,
+      settings.moonTintWarmth,
+      globalReady && this._hasGlobalWeatherLayer1 ? 1.0 : 0.0
     );
     const lonOffsetRad = (settings.globalCloudLongitudeOffsetDeg * Math.PI) / 180.0;
-    d.set(
-      [
-        globalReady ? 1.0 : 0.0,
-        settings.globalCloudBlend,
-        settings.globalClimateDrive ? 1.0 : 0.0,
-        lonOffsetRad,
-      ],
-      256
+    setVec4(
+      d,
+      256,
+      globalReady ? 1.0 : 0.0,
+      settings.globalCloudBlend,
+      settings.globalClimateDrive ? 1.0 : 0.0,
+      lonOffsetRad
     );
     // Daytime thermal convective suppression strength (applies solely to convective cumulus regimes 0..2).
     const daySuppT = Math.max(0.0, Math.min(1.0, (sunElevDeg - 4.0) / 14.0));
@@ -5101,14 +5341,13 @@ export class UnifiedCloudRenderer {
     const rotLowPolarU = sx * cosLowYaw - sy * sinLowYaw;
     const rotLowPolarV = sx * sinLowYaw + sy * cosLowYaw;
     // Exact Float64-wrapped isometric polar-cap macro phase for low clouds (xy), convective suppression (z), and curl wispiness (w).
-    d.set(
-      [
-        posFract64(rotLowPolarU / lowMacroPeriodM),
-        posFract64(rotLowPolarV / lowMacroPeriodM),
-        convSuppStrength,
-        settings.curlWispiness,
-      ],
-      260
+    setVec4(
+      d,
+      260,
+      posFract64(rotLowPolarU / lowMacroPeriodM),
+      posFract64(rotLowPolarV / lowMacroPeriodM),
+      convSuppStrength,
+      settings.curlWispiness
     );
 
     // Pack independent mid-level (CM, slot 0) and high-level (CH, slot 1) curved-shell descriptors (264..423).
@@ -5188,7 +5427,11 @@ export class UnifiedCloudRenderer {
     });
 
     d.set(this._globalRegionBounds, UNIFORM_REGION_OFFSET);
-    d.set(globalReady ? this._globalRegionMeta : [0, 0, 0, 0], UNIFORM_REGION_OFFSET + 4);
+    if (globalReady) {
+      d.set(this._globalRegionMeta, UNIFORM_REGION_OFFSET + 4);
+    } else {
+      setVec4(d, UNIFORM_REGION_OFFSET + 4, 0, 0, 0, 0);
+    }
     this.device.queue.writeBuffer(this._uniformBuffer, 0, d);
 
     const writeHist: 0 | 1 = this._histIndex === 0 ? 1 : 0;
@@ -5426,53 +5669,94 @@ export class UnifiedCloudRenderer {
         const lunarActive = this._uniformData[99]! > 0.0;
         const isLowTier = this._uniformData[159]! < 16.0;
         const fineShadowActive = this._uniformData[158]! > 0.5;
+        const anyHighSunShell = this._uniformData[217]! > 0.5 && this._uniformData[219]! > 0.5;
         const globalDriveActive =
           this._uniformData[256]! > 0.5 && (this._uniformData[257]! > 0.005 || this._uniformData[258]! > 0.5);
-        const drivenDeckLow =
-          this._uniformData[256]! > 0.5 &&
-          this._uniformData[258]! > 0.5 &&
-          this._uniformData[220]! >= 2.5 &&
-          this._uniformData[71]! < 6000.0;
+        const drivenDeck =
+          this._uniformData[256]! > 0.5 && this._uniformData[258]! > 0.5 && this._uniformData[220]! >= 2.5;
+        const lowAltMarch = this._uniformData[71]! < 6000.0;
+        const drivenDeckLow = drivenDeck && lowAltMarch;
         const highAltGlobalMarch =
           this._uniformData[256]! > 0.5 &&
           this._uniformData[257]! > 0.01 &&
           this._uniformData[71]! >= 24000.0 &&
           this._uniformData[71]! > this._uniformData[129]! + 200.0;
         const pannusPossible = prepared.localPannusPossible;
+        const humilisLow = this._uniformData[220]! < 0.5 && lowAltMarch && !pannusPossible;
         let marchPipeline: GPURenderPipeline;
         if (useVdbPipeline) {
           marchPipeline = this._marchPipeline ?? this._marchPipelineNoVdb!;
         } else if (fineShadowActive) {
           marchPipeline = this._marchPipelineNoVdb ?? this._marchPipeline!;
         } else if (!lunarActive && isLowTier) {
-          marchPipeline = globalDriveActive
-            ? (this._marchLowGlobalPipeline ??
+          marchPipeline = drivenDeckLow
+            ? (this._marchLowDrivenDeckPipeline ??
+              this._marchLowGlobalPipeline ??
               this._marchDayGlobalNoPannusPipeline ??
               this._marchPipelineNoVdb ??
               this._marchPipeline!)
-            : (this._marchLowAnalyticPipeline ??
-              this._marchDayAnalyticPipeline ??
-              this._marchPipelineNoVdb ??
-              this._marchPipeline!);
+            : globalDriveActive
+              ? (this._marchLowGlobalPipeline ??
+                this._marchDayGlobalNoPannusPipeline ??
+                this._marchPipelineNoVdb ??
+                this._marchPipeline!)
+              : (this._marchLowAnalyticPipeline ??
+                this._marchDayAnalyticPipeline ??
+                this._marchPipelineNoVdb ??
+                this._marchPipeline!);
         } else if (!lunarActive) {
           if (drivenDeckLow) {
-            marchPipeline = pannusPossible
-              ? (this._marchDayDrivenDeckPipeline ??
+            if (pannusPossible) {
+              marchPipeline = anyHighSunShell
+                ? (this._marchDayDrivenDeckPipeline ??
+                  this._marchDayGlobalPipeline ??
+                  this._marchPipelineNoVdb ??
+                  this._marchPipeline!)
+                : (this._marchDayDrivenDeckNoHighPipeline ??
+                  this._marchDayDrivenDeckPipeline ??
+                  this._marchDayGlobalPipeline ??
+                  this._marchPipelineNoVdb ??
+                  this._marchPipeline!);
+            } else {
+              marchPipeline = anyHighSunShell
+                ? (this._marchDayDrivenDeckNoPannusPipeline ??
+                  this._marchDayGlobalNoPannusPipeline ??
+                  this._marchDayGlobalPipeline ??
+                  this._marchPipelineNoVdb ??
+                  this._marchPipeline!)
+                : (this._marchDayDrivenDeckNoPannusNoHighPipeline ??
+                  this._marchDayDrivenDeckNoPannusPipeline ??
+                  this._marchDayGlobalNoPannusPipeline ??
+                  this._marchDayGlobalPipeline ??
+                  this._marchPipelineNoVdb ??
+                  this._marchPipeline!);
+            }
+          } else if (highAltGlobalMarch && globalDriveActive) {
+            marchPipeline = drivenDeck
+              ? (this._marchDayHighAltDrivenDeckPipeline ??
+                this._marchDayHighAltGlobalPipeline ??
+                this._marchDayGlobalNoPannusPipeline ??
                 this._marchDayGlobalPipeline ??
                 this._marchPipelineNoVdb ??
                 this._marchPipeline!)
-              : (this._marchDayDrivenDeckNoPannusPipeline ??
+              : (this._marchDayHighAltGlobalPipeline ??
                 this._marchDayGlobalNoPannusPipeline ??
                 this._marchDayGlobalPipeline ??
                 this._marchPipelineNoVdb ??
                 this._marchPipeline!);
-          } else if (highAltGlobalMarch && globalDriveActive) {
-            marchPipeline =
-              this._marchDayHighAltGlobalPipeline ??
-              this._marchDayGlobalNoPannusPipeline ??
-              this._marchDayGlobalPipeline ??
-              this._marchPipelineNoVdb ??
-              this._marchPipeline!;
+          } else if (humilisLow) {
+            marchPipeline = globalDriveActive
+              ? (this._marchDayHumilisGlobalPipeline ??
+                this._marchDayGlobalNoPannusPipeline ??
+                this._marchDayGlobalPipeline ??
+                this._marchPipelineNoVdb ??
+                this._marchPipeline!)
+              : !anyHighSunShell
+                ? (this._marchDayHumilisAnalyticNoHighPipeline ??
+                  this._marchDayAnalyticPipeline ??
+                  this._marchPipelineNoVdb ??
+                  this._marchPipeline!)
+                : (this._marchDayAnalyticPipeline ?? this._marchPipelineNoVdb ?? this._marchPipeline!);
           } else {
             marchPipeline = globalDriveActive
               ? pannusPossible
@@ -5538,7 +5822,16 @@ export class UnifiedCloudRenderer {
               }
             : {}),
         });
-        pass.setPipeline(this._resolvePipeline);
+        const resolveStride = Math.round(this._uniformData[146]!);
+        const resolveHistValid = this._uniformData[148]! > 0.5;
+        const resolveMoved = this._uniformData[87]! > 0.5;
+        const resolvePipe =
+          resolveStride === 1
+            ? this._resolvePipeline
+            : resolveHistValid && !resolveMoved
+              ? (this._resolveStationaryPipeline ?? this._resolvePipeline)
+              : (this._resolveMovingPipeline ?? this._resolvePipeline);
+        pass.setPipeline(resolvePipe);
         pass.setBindGroup(0, this._sharedGroup);
         pass.setBindGroup(1, this._emptyGroup);
         pass.setBindGroup(2, targets.resolveGroups[this._histIndex]);
@@ -5638,6 +5931,7 @@ export class UnifiedCloudRenderer {
     this._sceneSkyShellDayNoSlabPipeline = undefined;
     this._sceneCompositePrepassPipeline = undefined;
     this._sceneCompositePrepassLowAltPipeline = undefined;
+    this._sceneCompositePrepassOrbitOnlyPipeline = undefined;
     this._sceneOverPipeline = undefined;
     this._marchPipeline = undefined;
     this._marchPipelineNoVdb = undefined;
@@ -5646,14 +5940,22 @@ export class UnifiedCloudRenderer {
     this._marchDayGlobalNoPannusPipeline = undefined;
     this._marchDayDrivenDeckPipeline = undefined;
     this._marchDayDrivenDeckNoPannusPipeline = undefined;
+    this._marchDayDrivenDeckNoHighPipeline = undefined;
+    this._marchDayDrivenDeckNoPannusNoHighPipeline = undefined;
     this._marchDayHighAltGlobalPipeline = undefined;
+    this._marchDayHighAltDrivenDeckPipeline = undefined;
+    this._marchDayHumilisGlobalPipeline = undefined;
+    this._marchDayHumilisAnalyticNoHighPipeline = undefined;
     this._marchLowAnalyticPipeline = undefined;
     this._globalPannusMask = undefined;
     this._regionPannusMask = undefined;
     this._regionPannusBoundsDeg = undefined;
     this._marchLowGlobalPipeline = undefined;
+    this._marchLowDrivenDeckPipeline = undefined;
     this._marchNightPipeline = undefined;
     this._marchLowNightPipeline = undefined;
+    this._resolveStationaryPipeline = undefined;
+    this._resolveMovingPipeline = undefined;
     this._marchWarmupPromise = undefined;
     this._compositeFullWarmupPromise = undefined;
     this._teacherPipeline = undefined;

@@ -92,10 +92,10 @@ struct UcMarchOut {
   let vdbActive = UC_ENABLE_VDB && uc.cloudExtra.y > 0.001 && uc.vdbCellOrigin.w > 0.5 && targetCovRay > 0.04;
   var heroFreeUntilT = -1.0;
 
-  // Evaluate overhead high-cloud sunlight transmittance ONCE BEFORE the march loop (< 0.04 ms!).
-  // Pack alongside lastScatterL into 2 u32s so loop live state drops from 4 -> 2 VGPRs with zero quality loss.
+  // Evaluate overhead high-cloud sunlight transmittance ONCE BEFORE the march loop (< 0.04 ms!);
+  // compiled completely out when UC_ENABLE_HIGH == false (eliminates 2-shell + 2x2 Voronoi code size).
   var highSunTInit = 1.0;
-  if (!UC_LOW_TIER && UC_ENABLE_SUN && uc.highFlags.y > 0.5 && uc.highFlags.w > 0.5 && uc.sunDirLux.w > 0.0) {
+  if (UC_ENABLE_HIGH && !UC_LOW_TIER && UC_ENABLE_SUN && uc.highFlags.y > 0.5 && uc.highFlags.w > 0.5 && uc.sunDirLux.w > 0.0) {
     let tSh = min(interval.y, interval.x + min(chord * 0.45, 4200.0));
     let pSh = rayDir * tSh;
     let hSh = uc.cameraUp.w + ucHeightDelta(pSh);
@@ -321,7 +321,7 @@ struct UcMarchOut {
     let detMode = select(select(2u, 4u, reuseDeepLit && T < 0.06), 4u, inFastSkip);
 
     let checkVdb = UC_ENABLE_VDB && vdbActive && sampleT < 92000.0 && (h > uc.shell.y || prevInHero || sampleT >= heroFreeUntilT);
-    let highSunT = unpack2x16float(lastLitP1).y;
+    let highSunT = select(1.0, unpack2x16float(lastLitP1).y, UC_ENABLE_HIGH);
     let convSupp = ucConvectiveSuppression(highSunT);
     let primary = ucEvaluatePrimaryDensity(relPos, h, dh, effFootprint, sampleT, detMode, checkVdb, !reuseDeepLit, convSupp, gCtx);
     let eval = primary.eval;

@@ -4,6 +4,9 @@
 //   3. Per-tap depth-compatible bilinear history weighting under motion (no all-or-nothing 2x2 sky-edge drop)
 //   4. Explicit state channel: r = 0.0 (invalid) | 0.5 (spatial fill) | 1.0 (has direct ray), g = count / 32.
 
+override UC_RESOLVE_STATIONARY_ONLY: bool = false;
+override UC_RESOLVE_MOVING_ONLY: bool = false;
+
 @group(2) @binding(0) var ucCurrColorTex: texture_2d<f32>;
 @group(2) @binding(1) var ucCurrFrontTex: texture_2d<f32>;
 @group(2) @binding(2) var ucHistColorTex: texture_2d<f32>;
@@ -61,12 +64,9 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
   let sampledPx = min(lowCoord * strideI + vec2i(uc.phase.xy), fullDims - vec2i(1));
   let isFresh = all(sampledPx == pixel);
 
-  let centerColor = ucLoadCurr(lowCoord);
-  let centerFront = ucLoadCurrFront(lowCoord);
-
   // Full-resolution 1x1 reference bypasses all temporal blending.
-  if (strideI == 1) {
-    return UcResolveOut(centerColor, centerFront, vec2f(1.0, 1.0));
+  if (!UC_RESOLVE_STATIONARY_ONLY && !UC_RESOLVE_MOVING_ONLY && strideI == 1) {
+    return UcResolveOut(ucLoadCurr(lowCoord), ucLoadCurrFront(lowCoord), vec2f(1.0, 1.0));
   }
 
   let histValid = uc.temporal.x > 0.5;
@@ -74,12 +74,15 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
   let moved = uc.cameraDeltaLow.w > 0.5;
 
   // --- STATIONARY PATH: exact pixel-locked progressive convergence (zero 240 Hz edge fizz, zero smear) ---
-  if (histValid && !moved) {
+  // Defer ucCurrColorTex/ucCurrFrontTex reads strictly to fresh pixels (skips 75% on 2x2 high, 93.75% on 4x4 low!).
+  if (UC_RESOLVE_STATIONARY_ONLY || (!UC_RESOLVE_MOVING_ONLY && histValid && !moved)) {
     let hState = textureLoad(ucHistMetaTex, pixel, 0).rg;
     let hasDirect = hState.r > 0.75;
     let hColor = textureLoad(ucHistColorTex, pixel, 0);
     let hFront = textureLoad(ucHistFrontTex, pixel, 0).r;
     if (isFresh) {
+      let centerFront = ucLoadCurrFront(lowCoord);
+      let centerColor = ucLoadCurr(lowCoord);
       if (!hasDirect) {
         // Blend smoothly from a valid spatial fill (e.g. right after a wheel-zoom disocclusion) so the very first
         // 1-SPP Bayer sweep never flashes raw salt-and-pepper grain between discrete scroll ticks, while empty pixels snap directly.
@@ -108,13 +111,15 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
     }
     // Still filling initial Bayer sweep right after a camera cut: smoothly display current bilinear estimate.
     let initEst = ucLowBilinear(pos.xy);
-    return UcResolveOut(initEst, centerFront, vec2f(0.5, 0.0));
+    return UcResolveOut(initEst, ucLoadCurrFront(lowCoord), vec2f(0.5, 0.0));
   }
 
   // --- FIRST FRAME AFTER CUT OR MOVING / ZOOMING CAMERA PATH ---
   // Run variance statistics, spatial filtering, firefly clamping, and Salvi AABB clamping in exposure-normalized
   // Karis/Reinhard perceptual space so 200:1 low-sun backlit rims (sunset 6 / sunrise 1.2 / dusk -2) never explode
   // sigma.rgb or leave ringing/speckle burrs along high-contrast silhouettes.
+  let centerColor = ucLoadCurr(lowCoord);
+  let centerFront = ucLoadCurrFront(lowCoord);
   let expGain = max(1e-4, uc.mieExtinction.w * uc.ozoneExtinction.w);
   let invExpGain = 1.0 / expGain;
   let centerP = mzToPerceptual(centerColor, expGain);
@@ -138,9 +143,15 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
         continue;
       }
       let nc = bBase + vec2i(bx, by);
-      let isCenterTap = all(nc == lowCoord);
-      let bf = select(ucLoadCurrFront(nc), centerFront, isCenterTap);
-      let bc = select(mzToPerceptual(ucLoadCurr(nc), expGain), centerP, isCenterTap);
+      var bf: f32;
+      var bc: vec4f;
+      if (all(nc == lowCoord)) {
+        bf = centerFront;
+        bc = centerP;
+      } else {
+        bf = ucLoadCurrFront(nc);
+        bc = mzToPerceptual(ucLoadCurr(nc), expGain);
+      }
       bilinEst += bc * bw;
       if (bf >= 0.0) {
         let ba = max(0.05, bc.a);
@@ -161,8 +172,7 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
     for (var dy = -1; dy <= 1; dy++) {
       for (var dx = -1; dx <= 1; dx++) {
         let nc = centerLow + vec2i(dx, dy);
-        let f = select(ucLoadCurrFront(nc), centerFront, all(nc == lowCoord));
-        if (f >= 0.0) {
+        if (ucLoadCurrFront(nc) >= 0.0) {
           anyFront = true;
           break;
         }
@@ -201,9 +211,8 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
     let kWy = select(select(ky2, ky1, dy == 0), ky0, dy == -1);
     for (var dx = -1; dx <= 1; dx++) {
       let nc = centerLow + vec2i(dx, dy);
-      let isCenterTap = all(nc == lowCoord);
-      let f = select(ucLoadCurrFront(nc), centerFront, isCenterTap);
-      let c = select(mzToPerceptual(ucLoadCurr(nc), expGain), centerP, isCenterTap);
+      let f = ucLoadCurrFront(nc);
+      let c = mzToPerceptual(ucLoadCurr(nc), expGain);
       let kWx = select(select(kx2, kx1, dx == 0), kx0, dx == -1);
       let kW = kWx * kWy;
       m1 += c * kW;
@@ -274,7 +283,10 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
   let rawPrevPx = ucReprojectToPrevPixel(ray, max(10.0, reprojFront));
   let fgFront = min(reprojFront, guideFront);
   let hasCloserFg = fgFront < reprojFront * 0.99;
-  let fgPrevPx = select(rawPrevPx, ucReprojectToPrevPixel(ray, max(10.0, fgFront)), hasCloserFg);
+  var fgPrevPx = rawPrevPx;
+  if (hasCloserFg) {
+    fgPrevPx = ucReprojectToPrevPixel(ray, max(10.0, fgFront));
+  }
   let fgMotion = length(pos.xy - fgPrevPx);
   // When a single fresh grazing ray misses a foreground crown (hitting far background while 2x2 nearFront
   // stays near) under slow wind drift, keep sub-pixel transport locked to the foreground rim velocity.
@@ -286,13 +298,20 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
   }
   let pxMotion = length(pos.xy - prevPx);
   // Measure true depth-induced parallax between cloud depth and infinity (150 km):
-  // under pure camera rotation (yaw/pitch drag), parallaxPx ~ 0 even at 10-15 px/frame pan speed so
-  // cloud-vs-sky reprojection is mathematically exact with zero parallax disocclusion.
-  // Translation, zoom, dive, or parameter morph immediately drop pureRotW -> 0 to keep strict ghost rejection.
-  let infPrevPx = ucReprojectToPrevPixel(ray, 150000.0);
-  let validInf = all(infPrevPx >= vec2f(0.5)) && all(infPrevPx <= uc.viewport.xy - vec2f(0.5));
-  let parallaxPx = select(pxMotion, length(rawPrevPx - infPrevPx), validInf);
-  let pureRotW = select(1.0 - smoothstep(0.18, 0.75, parallaxPx), 0.0, paramMorph || !validInf);
+  // skip redundant infinity reprojection during paramMorph (pureRotW == 0) and reuse rawPrevPx on sky borders (already 150 km).
+  var parallaxPx = pxMotion;
+  var pureRotW = 0.0;
+  if (!paramMorph) {
+    var infPrevPx = rawPrevPx;
+    if (!isSkyBorder) {
+      infPrevPx = ucReprojectToPrevPixel(ray, 150000.0);
+    }
+    let validInf = all(infPrevPx >= vec2f(0.5)) && all(infPrevPx <= uc.viewport.xy - vec2f(0.5));
+    if (validInf) {
+      parallaxPx = length(rawPrevPx - infPrevPx);
+      pureRotW = 1.0 - smoothstep(0.18, 0.75, parallaxPx);
+    }
+  }
 
   let speedW = smoothstep(0.45, 5.5, pxMotion);
   let jumpW = smoothstep(4.0, 14.0, pxMotion);
@@ -325,8 +344,12 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
   // compatibility testing and blending so descending zooms cannot lag cldFront behind the Earth surface depth.
   let camAlongRay = dot(uc.cameraDeltaHigh.xyz, ray.dirMapped) + dot(uc.cameraDeltaLow.xyz, ray.dirMapped);
   for (var y = 0; y < 2; y++) {
+    let byw = select(1.0 - frac.y, frac.y, y == 1);
+    if (byw <= 1e-4) {
+      continue;
+    }
     for (var x = 0; x < 2; x++) {
-      let bw = select(1.0 - frac.x, frac.x, x == 1) * select(1.0 - frac.y, frac.y, y == 1);
+      let bw = select(1.0 - frac.x, frac.x, x == 1) * byw;
       if (bw <= 1e-4) {
         continue;
       }
@@ -399,24 +422,27 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
   let rimSmoothRotW = pureRotW * max(movingRim, thinWisp);
   let rimRotW = pureRotW * noisyRim;
   let lowStride = uc.phase.z > 2.5;
-  let wispGammaAdd = thinWisp * 0.95 + rimSmoothRotW * 0.55 + rimRotW * 0.95;
-  let gammaRgb = mix(select(1.65, 1.95, lowStride), select(1.12, 1.32, lowStride), edgeNoise * (0.45 + 0.55 * effRotSpeedW)) + wispGammaAdd;
-  let gammaAlpha = mix(select(1.60, 1.95, lowStride), select(1.05, 1.28, lowStride), edgeNoise * (0.45 + 0.55 * effRotSpeedW)) + wispGammaAdd;
-  let rimBoxW = max(thinWisp, rimRotW);
-  let loRgb = max(vec3f(0.0), max(minC.rgb * (1.0 - rimBoxW * 0.35), mean.rgb - sigma.rgb * gammaRgb));
-  let hiRgb = min(maxC.rgb * (1.0 + rimBoxW * 0.15) + vec3f(rimBoxW * 0.03), mean.rgb + sigma.rgb * gammaRgb);
-  let loA = clamp(max(minC.a * (1.0 - rimBoxW * 0.35), mean.a - sigma.a * gammaAlpha), 0.0, 1.0);
-  let hiA = clamp(min(maxC.a + rimBoxW * 0.08, mean.a + sigma.a * gammaAlpha), 0.0, 1.0);
-  let tightHist = vec4f(
-    clamp(histColor.rgb, min(loRgb, hiRgb), max(loRgb, hiRgb)),
-    clamp(histColor.a, min(loA, hiA), max(loA, hiA))
-  );
   let wideHist = vec4f(
     clamp(histColor.rgb, max(vec3f(0.0), mean.rgb - sigma.rgb * 3.2), mean.rgb + sigma.rgb * 3.2),
     clamp(histColor.a, clamp(mean.a - sigma.a * 3.2, 0.0, 1.0), clamp(mean.a + sigma.a * 3.2, 0.0, 1.0))
   );
   let clampW = smoothstep(0.05, 0.60, effVelW) * (1.0 - rimSmoothRotW * 0.32 - rimRotW * 0.42);
-  let clampedHist = mix(wideHist, tightHist, clampW);
+  var clampedHist = wideHist;
+  if (clampW > 1e-4) {
+    let wispGammaAdd = thinWisp * 0.95 + rimSmoothRotW * 0.55 + rimRotW * 0.95;
+    let gammaRgb = mix(select(1.65, 1.95, lowStride), select(1.12, 1.32, lowStride), edgeNoise * (0.45 + 0.55 * effRotSpeedW)) + wispGammaAdd;
+    let gammaAlpha = mix(select(1.60, 1.95, lowStride), select(1.05, 1.28, lowStride), edgeNoise * (0.45 + 0.55 * effRotSpeedW)) + wispGammaAdd;
+    let rimBoxW = max(thinWisp, rimRotW);
+    let loRgb = max(vec3f(0.0), max(minC.rgb * (1.0 - rimBoxW * 0.35), mean.rgb - sigma.rgb * gammaRgb));
+    let hiRgb = min(maxC.rgb * (1.0 + rimBoxW * 0.15) + vec3f(rimBoxW * 0.03), mean.rgb + sigma.rgb * gammaRgb);
+    let loA = clamp(max(minC.a * (1.0 - rimBoxW * 0.35), mean.a - sigma.a * gammaAlpha), 0.0, 1.0);
+    let hiA = clamp(min(maxC.a + rimBoxW * 0.08, mean.a + sigma.a * gammaAlpha), 0.0, 1.0);
+    let tightHist = vec4f(
+      clamp(histColor.rgb, min(loRgb, hiRgb), max(loRgb, hiRgb)),
+      clamp(histColor.a, min(loA, hiA), max(loA, hiA))
+    );
+    clampedHist = mix(wideHist, tightHist, clampW);
+  }
 
   let alphaDelta = abs(histColor.a - clampedHist.a);
   let estDeltaA = abs(clampedHist.a - spatialEst.a);

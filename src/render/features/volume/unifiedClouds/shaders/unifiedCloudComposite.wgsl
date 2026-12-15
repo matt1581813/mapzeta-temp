@@ -587,14 +587,19 @@ fn ucGlobalMesoDetail(up: vec3f, foot: f32, viewMu: f32, constTileM: f32) -> f32
   return acc;
 }
 
-// Lightweight sub-texel tangential domain warp applied strictly at LEO footprints using a single constant-scale
-// texture tap to soften magnified equirectangular texel edges without per-pixel 3D fBm overhead.
-// Smoothly decays to 0 below 145 km altitude (and stays gentle inside fine regional nests) so 2D orbital shells
-// and 3D volumetric clouds align to the exact same geographic cloud boundaries across the 64 -> 22 km hand-off.
-fn ucGlobalWarpUnitUp(up: vec3f, foot: f32, viewMu: f32, ampM: f32) -> vec4f {
+struct UcGlobalWarpEq {
+  up: vec3f,
+  eq: UcGlobalEqCoord,
+  regW: f32,
+};
+
+// Lightweight sub-texel tangential domain warp returning both warped unit normal and precomputed equirect+region coords
+// so unwarped paths (< 55 km handoff, far orbit, grazing angles) compute atan2/asin/region weight ONLY ONCE!
+fn ucGlobalWarpAndEq(up: vec3f, foot: f32, viewMu: f32, ampM: f32) -> UcGlobalWarpEq {
   let hasHydro = ucHasGlobalHydro();
+  let baseEq = ucGlobalEqCoord(up);
   // Continuous regional weight [0..1] eliminates discrete pop-in boundaries when mounting/fading regional HRRR nests.
-  let regW = clamp(ucGlobalRegionUvWeight(up).z, 0.0, 1.0);
+  let regW = clamp(baseEq.reg.z, 0.0, 1.0);
   let coarseGlobalNwp = hasHydro && f32(textureDimensions(ucGlobalCloudTex, 0).x) <= 2048.0;
   let coarseW = select(0.0, 1.0 - regW, coarseGlobalNwp);
   let handoffZeroWarp = smoothstep(55000.0, 145000.0, max(0.0, uc.cameraUp.w));
@@ -602,7 +607,7 @@ fn ucGlobalWarpUnitUp(up: vec3f, foot: f32, viewMu: f32, ampM: f32) -> vec4f {
   let footMax = mix(22000.0, 56000.0, coarseW);
   let gate = (1.0 - smoothstep(1600.0, footMax, foot)) * smoothstep(0.10, 0.34, viewMu) * handoffZeroWarp * regAtten;
   if (gate <= 0.01) {
-    return vec4f(up, regW);
+    return UcGlobalWarpEq(up, baseEq, regW);
   }
   let rotCos = cos(uc.globalCloud.w);
   let rotSin = sin(uc.globalCloud.w);
@@ -648,7 +653,8 @@ fn ucGlobalWarpUnitUp(up: vec3f, foot: f32, viewMu: f32, ampM: f32) -> vec4f {
     }
   }
   let ang = (effAmp * gate) / uc.planet.x;
-  return vec4f(normalize(up + offset * (ang * 2.0)), regW);
+  let warpedUp = normalize(up + offset * (ang * 2.0));
+  return UcGlobalWarpEq(warpedUp, ucGlobalEqCoord(warpedUp), regW);
 }
 
 // Altitude-aware orbital shell lighting shared by the 2.0 km liquid deck and 8.6 km mid/high ice deck so terminator
@@ -801,18 +807,16 @@ fn ucEvalGlobalPlanetCloud(
         var footL = (hitL * uc.mapScale.w) / max(0.18, viewMuL);
         var gLodL = ucGlobalSatelliteLod(footL * 0.88);
         var rSatLodL = ucGlobalRegionSatLod(footL * 0.88);
-        var warpL = ucGlobalWarpUnitUp(upL, footL, viewMuL, 6200.0);
-        var upLW = warpL.xyz;
-        var eqLW = ucGlobalEqCoord(upLW);
+        var warpL = ucGlobalWarpAndEq(upL, footL, viewMuL, 6200.0);
+        var upLW = warpL.up;
+        var eqLW = warpL.eq;
         var pairL = ucSampleGlobalRawPairAtCoordMinLod(eqLW, gLodL, rSatLodL);
         var hydroL = pairL.hydro;
         var hwL = pairL.hydroWeight;
         var hasHydroL = hwL > 0.001;
         var stL = pairL.state;
-        var hydroOptL = vec3f(1.0);
         if (hasHydroL) {
           stL = mix(pairL.state, ucApplyGlobalHydroArea(pairL.state, hydroL), hwL);
-          hydroOptL = mix(vec3f(1.0), ucGlobalHydroOpticalScale(hydroL, stL.a), hwL);
         }
         // Single-iteration representative-height parallax correction across oblique approach angles (< 180 km):
         // aligns 2D orbital silhouette intersections with the actual 3D tau=1 cloud top height (~2 px accuracy).
@@ -832,71 +836,66 @@ fn ucEvalGlobalPlanetCloud(
               footL = (hitL * uc.mapScale.w) / max(0.18, viewMuL);
               gLodL = ucGlobalSatelliteLod(footL * 0.88);
               rSatLodL = ucGlobalRegionSatLod(footL * 0.88);
-              warpL = ucGlobalWarpUnitUp(upL, footL, viewMuL, 6200.0);
-              upLW = warpL.xyz;
-              eqLW = ucGlobalEqCoord(upLW);
+              warpL = ucGlobalWarpAndEq(upL, footL, viewMuL, 6200.0);
+              upLW = warpL.up;
+              eqLW = warpL.eq;
               pairL = ucSampleGlobalRawPairAtCoordMinLod(eqLW, gLodL, rSatLodL);
               hydroL = pairL.hydro;
               hwL = pairL.hydroWeight;
               hasHydroL = hwL > 0.001;
               stL = pairL.state;
-              hydroOptL = vec3f(1.0);
               if (hasHydroL) {
                 stL = mix(pairL.state, ucApplyGlobalHydroArea(pairL.state, hydroL), hwL);
-                hydroOptL = mix(vec3f(1.0), ucGlobalHydroOpticalScale(hydroL, stL.a), hwL);
               }
             }
           }
         }
-        let convL = stL.a;
         let clRaw = stL.r;
-        let regWL = clamp(warpL.w, 0.0, 1.0);
-        let coarseHydroL = select(0.0, 1.0 - regWL, hasHydroL);
-        let detFootMaxL = mix(38000.0, 72000.0, coarseHydroL);
-        let detGateL = (1.0 - smoothstep(2200.0, detFootMaxL, footL)) * smoothstep(0.12, 0.40, viewMuL);
-        let nearOrbNwp = coarseHydroL * (1.0 - smoothstep(90000.0, 320000.0, camH));
-        let nearSubKmL = (1.0 - smoothstep(180.0, 2200.0, footL)) * smoothstep(0.14, 0.42, viewMuL);
-        let detWL = detGateL * mix(0.32, 0.46, convL) * mix(mix(1.0, 1.32, nearSubKmL), mix(1.28, 1.56, nearOrbNwp), coarseHydroL);
-
-        // Evaluate the exact same zero-mean world-locked mesoscale field used by 3D volumetric clouds
-        // (eliminates the -0.266 negative bias from local_weather.png mean=0.2333 vs old neutral=0.5707!).
-        var detCellL = UC_SHARED_MESO_MEAN;
-        var geoMesoSigned = 0.0;
-        var detLC = 0.5;
-        if ((detWL > 0.005 || camH < 220000.0) && clRaw > 0.015) {
-          let sharedMeso = ucSharedGeoMeso(upL, footL, viewMuL, UC_SHARED_MESO_TILE_L);
-          detCellL = sharedMeso.x;
-          geoMesoSigned = sharedMeso.y;
-          detLC = geoMesoSigned * 0.5 + 0.5;
-          // Add sub-km surface granulation strictly to texture relief/albedo crest without shifting macro bay silhouettes.
-          if (nearSubKmL > 0.01) {
-            let subRaw = ucGlobalMesoDetail(upL, footL, viewMuL, UC_SHARED_MESO_TILE_L);
-            let subSigned = clamp((subRaw - UC_SHARED_MESO_MEAN) * UC_SHARED_MESO_INV_SPAN, -1.0, 1.0);
-            detLC = clamp(mix(geoMesoSigned, subSigned, nearSubKmL * 0.42) * 0.5 + 0.5, 0.0, 1.0);
-            detCellL = mix(sharedMeso.x, subRaw, nearSubKmL * 0.35);
-          }
-        }
         let clCov = ucGlobalMapLayerCov(clRaw, lowCov);
-        let denL = clamp(uc.cloudShape.y, 0.25, 1.8);
-        let airL = min(1.0 / sqrt(viewMuL * viewMuL + 0.095), 2.65);
-        let lowMoist = hydroL.g + hydroL.r * 0.55;
-        let closedDryW = nearOrbNwp * smoothstep(0.68, 0.92, clRaw) * smoothstep(0.048, 0.088, lowMoist) * (1.0 - smoothstep(0.18, 0.34, lowMoist));
-        let effOptL = mix(hydroOptL.x, max(hydroOptL.x, 0.82), closedDryW);
+        if (clCov > 0.015) {
+          let hydroOptL = select(vec3f(1.0), mix(vec3f(1.0), ucGlobalHydroOpticalScale(hydroL, stL.a), hwL), hasHydroL);
+          let convL = stL.a;
+          let regWL = warpL.regW;
+          let coarseHydroL = select(0.0, 1.0 - regWL, hasHydroL);
+          let detFootMaxL = mix(38000.0, 72000.0, coarseHydroL);
+          let detGateL = (1.0 - smoothstep(2200.0, detFootMaxL, footL)) * smoothstep(0.12, 0.40, viewMuL);
+          let nearOrbNwp = coarseHydroL * (1.0 - smoothstep(90000.0, 320000.0, camH));
+          let nearSubKmL = (1.0 - smoothstep(180.0, 2200.0, footL)) * smoothstep(0.14, 0.42, viewMuL);
+          let detWL = detGateL * mix(0.32, 0.46, convL) * mix(mix(1.0, 1.32, nearSubKmL), mix(1.28, 1.56, nearOrbNwp), coarseHydroL);
 
-        // Unified fractional column radiative transfer: alpha_col = effFrac * (1 - exp(-tauCloud))
-        //   - At high orbit (resolveW -> 0): effFrac equals true NWP grid fraction clCov (+ zero-mean edge texture),
-        //     keeping dry-thin veils translucent and thick fronts crisp.
-        //   - Across 180 -> 48 km approach (resolveW -> 1): effFrac resolves smoothly into the EXACT SAME
-        //     ucSharedColumnSheetCov(clCov, geoMesoSigned) patches & bays that the 3D volume raymarches!
-        let resolveW = smoothstep(280000.0, 58000.0, camH) * smoothstep(0.10, 0.36, viewMuL);
-        let resolvedFracL = ucSharedColumnSheetCov(clCov, geoMesoSigned);
-        let edgeSymL = 4.0 * clCov * (1.0 - clCov);
-        let farFracL = clamp(clCov + geoMesoSigned * (0.16 * detGateL * edgeSymL), 0.0, 1.0);
-        let effFracL = mix(farFracL, resolvedFracL, resolveW);
-        let tauCloudL = mix(2.45, 3.65, convL) * denL * airL * effOptL * mix(0.62, 1.0, smoothstep(0.06, 0.72, clCov));
-        let cloudOpacL = 1.0 - exp(-tauCloudL);
-        let alphaL = clamp(effFracL * cloudOpacL * smoothstep(0.015, 0.075, clCov), 0.0, 1.0);
-        if (alphaL > 0.001) {
+          // Evaluate the exact same zero-mean world-locked mesoscale field used by 3D volumetric clouds
+          // (sub-km granulation ucGlobalMesoDetail is deferred until alphaL > 0.001!).
+          var detCellL = UC_SHARED_MESO_MEAN;
+          var geoMesoSigned = 0.0;
+          var detLC = 0.5;
+          let runMesoL = (detWL > 0.005 || camH < 220000.0) && clRaw > 0.015;
+          if (runMesoL) {
+            let sharedMeso = ucSharedGeoMeso(upL, footL, viewMuL, UC_SHARED_MESO_TILE_L);
+            detCellL = sharedMeso.x;
+            geoMesoSigned = sharedMeso.y;
+            detLC = geoMesoSigned * 0.5 + 0.5;
+          }
+          let denL = clamp(uc.cloudShape.y, 0.25, 1.8);
+          let airL = min(1.0 / sqrt(viewMuL * viewMuL + 0.095), 2.65);
+          let lowMoist = hydroL.g + hydroL.r * 0.55;
+          let closedDryW = nearOrbNwp * smoothstep(0.68, 0.92, clRaw) * smoothstep(0.048, 0.088, lowMoist) * (1.0 - smoothstep(0.18, 0.34, lowMoist));
+          let effOptL = mix(hydroOptL.x, max(hydroOptL.x, 0.82), closedDryW);
+
+          let resolveW = smoothstep(280000.0, 58000.0, camH) * smoothstep(0.10, 0.36, viewMuL);
+          let resolvedFracL = ucSharedColumnSheetCov(clCov, geoMesoSigned);
+          let edgeSymL = 4.0 * clCov * (1.0 - clCov);
+          let farFracL = clamp(clCov + geoMesoSigned * (0.16 * detGateL * edgeSymL), 0.0, 1.0);
+          let effFracL = mix(farFracL, resolvedFracL, resolveW);
+          let tauCloudL = mix(2.45, 3.65, convL) * denL * airL * effOptL * mix(0.62, 1.0, smoothstep(0.06, 0.72, clCov));
+          let cloudOpacL = 1.0 - exp(-tauCloudL);
+          let alphaL = clamp(effFracL * cloudOpacL * smoothstep(0.015, 0.075, clCov), 0.0, 1.0);
+          if (alphaL > 0.001) {
+            if (runMesoL && nearSubKmL > 0.01) {
+              let subRaw = ucGlobalMesoDetail(upL, footL, viewMuL, UC_SHARED_MESO_TILE_L);
+              let subSigned = clamp((subRaw - UC_SHARED_MESO_MEAN) * UC_SHARED_MESO_INV_SPAN, -1.0, 1.0);
+              detLC = clamp(mix(geoMesoSigned, subSigned, nearSubKmL * 0.42) * 0.5 + 0.5, 0.0, 1.0);
+              detCellL = mix(detCellL, subRaw, nearSubKmL * 0.35);
+            }
           var reliefL = 1.0;
           var upperCastT = 1.0;
           if (hasSun) {
@@ -933,8 +932,8 @@ fn ucEvalGlobalPlanetCloud(
               }
               if (upperCovUser > 0.005 && muSL > -0.015) {
                 let dCast = min((hHighNominalM - hLowM) / max(0.085, muSL), 96000.0);
-                let upCast = ucGlobalWarpUnitUp(ucUnitUpAt(pL + sDir * dCast), footL, viewMuL, 6200.0).xyz;
-                let pairCast = ucSampleGlobalRawPair(upCast, max(gLodL, 0.8));
+                let warpCast = ucGlobalWarpAndEq(ucUnitUpAt(pL + sDir * dCast), footL, viewMuL, 6200.0);
+                let pairCast = ucSampleGlobalRawPairAtCoord(warpCast.eq, max(gLodL, 0.8));
                 var stCast = pairCast.state;
                 var castOpt = vec3f(1.0);
                 if (pairCast.hydroWeight > 0.001) {
@@ -960,6 +959,7 @@ fn ucEvalGlobalPlanetCloud(
           lowRgb = ucShadeGlobalShellLayer(upL, viewMuL, hLowM * 0.001, camH, albedoL, alphaL, reliefL, upperCastT, false, skyL);
           lowA = alphaL;
         }
+        }
       }
     }
   }
@@ -978,17 +978,15 @@ fn ucEvalGlobalPlanetCloud(
         var footH = (hitH * uc.mapScale.w) / max(0.18, viewMuH);
         var gLodH = ucGlobalSatelliteLod(footH * 0.88);
         var rSatLodH = ucGlobalRegionSatLod(footH * 0.88);
-        var warpH = ucGlobalWarpUnitUp(upH, footH, viewMuH, 7000.0);
-        var upHW = warpH.xyz;
-        var eqHW = ucGlobalEqCoord(upHW);
+        var warpH = ucGlobalWarpAndEq(upH, footH, viewMuH, 7000.0);
+        var upHW = warpH.up;
+        var eqHW = warpH.eq;
         var pairH = ucSampleGlobalRawPairAtCoordMinLod(eqHW, gLodH, rSatLodH);
         var hwH = pairH.hydroWeight;
         var hasHydroH = hwH > 0.001;
         var stH = pairH.state;
-        var hydroOptH = vec3f(1.0);
         if (hasHydroH) {
           stH = mix(pairH.state, ucApplyGlobalHydroArea(pairH.state, pairH.hydro), hwH);
-          hydroOptH = mix(vec3f(1.0), ucGlobalHydroOpticalScale(pairH.hydro, stH.a), hwH);
         }
         var cmIn = select(0.0, stH.g, midCovUser > 0.002);
         var chIn = select(0.0, stH.b, highCovUser > 0.002);
@@ -1007,17 +1005,15 @@ fn ucEvalGlobalPlanetCloud(
               footH = (hitH * uc.mapScale.w) / max(0.18, viewMuH);
               gLodH = ucGlobalSatelliteLod(footH * 0.88);
               rSatLodH = ucGlobalRegionSatLod(footH * 0.88);
-              warpH = ucGlobalWarpUnitUp(upH, footH, viewMuH, 7000.0);
-              upHW = warpH.xyz;
-              eqHW = ucGlobalEqCoord(upHW);
+              warpH = ucGlobalWarpAndEq(upH, footH, viewMuH, 7000.0);
+              upHW = warpH.up;
+              eqHW = warpH.eq;
               pairH = ucSampleGlobalRawPairAtCoordMinLod(eqHW, gLodH, rSatLodH);
               hwH = pairH.hydroWeight;
               hasHydroH = hwH > 0.001;
               stH = pairH.state;
-              hydroOptH = vec3f(1.0);
               if (hasHydroH) {
                 stH = mix(pairH.state, ucApplyGlobalHydroArea(pairH.state, pairH.hydro), hwH);
-                hydroOptH = mix(vec3f(1.0), ucGlobalHydroOpticalScale(pairH.hydro, stH.a), hwH);
               }
               cmIn = select(0.0, stH.g, midCovUser > 0.002);
               chIn = select(0.0, stH.b, highCovUser > 0.002);
@@ -1026,10 +1022,11 @@ fn ucEvalGlobalPlanetCloud(
             }
           }
           if (cmIn > 0.012 || chIn > 0.012) {
+            let hydroOptH = select(vec3f(1.0), mix(vec3f(1.0), ucGlobalHydroOpticalScale(pairH.hydro, stH.a), hwH), hasHydroH);
             var cmMod = cmIn;
             var chMod = chIn;
             const MESO_TILE_H: f32 = 196000.0;
-            let regWH = clamp(warpH.w, 0.0, 1.0);
+            let regWH = warpH.regW;
             let coarseHydroH = select(0.0, 1.0 - regWH, hasHydroH);
             let detFootMaxH = mix(40000.0, 76000.0, coarseHydroH);
             let detGateH = (1.0 - smoothstep(2200.0, detFootMaxH, footH)) * smoothstep(0.12, 0.40, viewMuH);

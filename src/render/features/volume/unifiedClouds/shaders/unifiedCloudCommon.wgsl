@@ -20,9 +20,12 @@ override UC_ENABLE_GLOBAL_DRIVE: bool = true;
 override UC_ENABLE_PANNUS: bool = true;
 override UC_LOW_TIER: bool = false;
 override UC_ENABLE_FINE_SHADOW: bool = true;
-override UC_DRIVEN_DECK_LOW: bool = false;
+override UC_DRIVEN_DECK: bool = false;
+override UC_LOW_ALT_MARCH: bool = false;
+override UC_HUMILIS_ONLY: bool = false;
 override UC_HIGH_ALT_MARCH: bool = false;
 override UC_ENABLE_ORBITAL_COMPOSITE: bool = true;
+override UC_ORBIT_ONLY_COMPOSITE: bool = false;
 
 const UC_SHELL_COUNT: u32 = 2u;
 const UC_SHELL_KERNEL_NONE: i32 = 0;
@@ -193,9 +196,14 @@ struct UnifiedCloudUniforms {
   globalRegionMeta: vec4f,
 };
 
+struct UcPhaseLut {
+  entries: array<vec4f, 513>,
+};
+
 @group(0) @binding(0) var<uniform> uc: UnifiedCloudUniforms;
 @group(0) @binding(1) var ucRepeatLinear: sampler;
 @group(0) @binding(2) var ucClampLinear: sampler;
+@group(0) @binding(3) var<uniform> ucPhaseLut: UcPhaseLut;
 
 // Precision-safe height delta along relPos from observer without collapsing Earth-scale f32.
 fn ucHeightDelta(relPos: vec3f) -> f32 {

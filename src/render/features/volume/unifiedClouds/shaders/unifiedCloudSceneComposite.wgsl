@@ -177,10 +177,10 @@ fn ucEvalScenePrepassLayer(pos: vec4f) -> vec4f {
   let opaqueDistM = select(1.0e9, max(0.0, dot(surface.positionEC, ray.dirEc)) * ray.mapFactor, hitsGround);
 
   let lowFlagOn = uc.highFlags.x > 0.5;
-  let lowVolW = select(1.0, ucLowOrbitalFade(), UC_ENABLE_ORBITAL_COMPOSITE);
-  let highVolW = select(1.0, ucHighOrbitalFade(), UC_ENABLE_ORBITAL_COMPOSITE);
-  let lowEnabled = lowFlagOn && lowVolW > 0.002;
-  let highActive = UC_ENABLE_HIGH && uc.highFlags.y > 0.5 && uc.highFlags.w > 0.5 && highVolW > 0.002;
+  let lowVolW = select(select(1.0, ucLowOrbitalFade(), UC_ENABLE_ORBITAL_COMPOSITE), 0.0, UC_ORBIT_ONLY_COMPOSITE);
+  let highVolW = select(select(1.0, ucHighOrbitalFade(), UC_ENABLE_ORBITAL_COMPOSITE), 0.0, UC_ORBIT_ONLY_COMPOSITE);
+  let lowEnabled = !UC_ORBIT_ONLY_COMPOSITE && lowFlagOn && lowVolW > 0.002;
+  let highActive = !UC_ORBIT_ONLY_COMPOSITE && UC_ENABLE_HIGH && uc.highFlags.y > 0.5 && uc.highFlags.w > 0.5 && highVolW > 0.002;
 
   var cldL = vec3f(0.0);
   var cldA = 0.0;

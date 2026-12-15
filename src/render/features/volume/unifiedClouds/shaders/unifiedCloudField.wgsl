@@ -182,32 +182,51 @@ fn ucEvalTierProfile(
   return vec2f(dimProfile, hf);
 }
 
+// Mathematically proven conservative lower base-offset floor per specialized cloud regime
+// (regime 3 >= -85.8 m, regime 4/5 >= -90.24 m -> -96 m; humilis >= -113.19 m -> -120 m; generic -180 m).
+fn ucBaseFloorOffsetM() -> f32 {
+  if (uc.shell.y - uc.shell.x < 380.0) {
+    return -180.0;
+  }
+  if (UC_DRIVEN_DECK) {
+    return -96.0;
+  }
+  if (UC_HUMILIS_ONLY) {
+    return -120.0;
+  }
+  return -180.0;
+}
+
 // Multi-tier analytic dimensional profile (zero 3D texture reads; drives conservative coarse skip).
 fn ucDimensionalProfile(h: f32, weather: UcMacroWeather) -> vec4f {
   if (weather.coverage <= 0.002 && weather.subCov <= 0.002) {
     return vec4f(0.0, 0.0, 0.0, 1.0);
   }
-  let regime = i32(uc.lowRegime.x + 0.5);
-  let solidCore = uc.lowRegime.z;
-  let hasLowerBolster = uc.lowRegime.w < 0.0;
+  let regime = select(i32(uc.lowRegime.x + 0.5), 0, UC_HUMILIS_ONLY);
+  let solidCore = select(uc.lowRegime.z, 0.0, UC_HUMILIS_ONLY);
+  let hasLowerBolster = !UC_HUMILIS_ONLY && (uc.lowRegime.w < 0.0);
   let fullSpan = max(350.0, uc.shell.y - uc.shell.x);
   let base0 = clamp(uc.shell.x + weather.baseOffsetM, uc.shell.x - 180.0, uc.shell.y - 380.0);
   let avail0 = max(340.0, uc.shell.y - base0);
-  let deckHeightW = smoothstep(0.08, 0.42, solidCore);
-  let minHeightFrac = mix(0.24, mix(0.32, 0.42, solidCore), deckHeightW);
+  let deckHeightW = select(smoothstep(0.08, 0.42, solidCore), 0.0, UC_HUMILIS_ONLY);
+  let minHeightFrac = select(mix(0.24, mix(0.32, 0.42, solidCore), deckHeightW), 0.24, UC_HUMILIS_ONLY);
   let scSpan = 0.58 + 0.14 * smoothstep(0.30, 0.94, weather.cloudType) + 0.12 * smoothstep(0.32, 0.96, weather.coverage);
-  let maxSpan0 = select(select(select(0.94, scSpan, regime == 3), 0.76, regime == 4), 0.94, regime == 5);
+  let maxSpan0 = select(select(select(select(0.94, scSpan, regime == 3), 0.76, regime == 4), 0.94, regime == 5), 0.94, UC_HUMILIS_ONLY);
   let covHeightLo = select(
-    mix(0.32, mix(0.40, 0.52, solidCore), deckHeightW),
-    0.66,
-    regime == 3
+    select(
+      mix(0.32, mix(0.40, 0.52, solidCore), deckHeightW),
+      0.66,
+      regime == 3
+    ),
+    0.32,
+    UC_HUMILIS_ONLY
   );
-  let covSpanHi = select(0.74, 0.84, regime == 3);
+  let covSpanHi = select(select(0.74, 0.84, regime == 3), 0.74, UC_HUMILIS_ONLY);
   let heightScale0 = mix(minHeightFrac, maxSpan0, smoothstep(0.05, 0.90, weather.cloudType)) *
     mix(covHeightLo, 1.0, smoothstep(0.08, covSpanHi, weather.coverage));
-  let minThick0 = mix(240.0, 290.0, deckHeightW);
+  let minThick0 = select(mix(240.0, 290.0, deckHeightW), 240.0, UC_HUMILIS_ONLY);
   let thick0 = max(minThick0, avail0 * heightScale0);
-  let p0 = ucEvalTierProfile(h, base0, thick0, weather.coverage, weather.cloudType, solidCore, regime == 0);
+  let p0 = ucEvalTierProfile(h, base0, thick0, weather.coverage, weather.cloudType, solidCore, UC_HUMILIS_ONLY || regime == 0);
   var p1 = vec2f(0.0, 0.0);
   if (weather.subCov > 0.004) {
     let base1 = clamp(uc.shell.x + weather.subBaseOffsetM, uc.shell.x - 120.0, uc.shell.y - 340.0);
@@ -218,7 +237,7 @@ fn ucDimensionalProfile(h: f32, weather: UcMacroWeather) -> vec4f {
     let thick1 = max(280.0, min(uc.shell.y - base1, desiredThick1));
     let subSolid = select(solidCore * 0.55, solidCore * 0.85, hasLowerBolster);
     let subType = select(0.42, clamp(0.38 + weather.subCov * 0.42, 0.0, 0.92), hasLowerBolster);
-    p1 = ucEvalTierProfile(h, base1, thick1, weather.subCov, subType, subSolid, regime == 0);
+    p1 = ucEvalTierProfile(h, base1, thick1, weather.subCov, subType, subSolid, UC_HUMILIS_ONLY || regime == 0);
   }
   let minP = min(p0.x, p1.x);
   let outProf = clamp(select(max(p0.x, p1.x), mzSmoothMax(p0.x, p1.x, 0.14), weather.subCov > 0.004 && minP > 0.0), 0.0, 0.96);
@@ -483,7 +502,8 @@ fn ucEvaluateShallowEnvelope(relPos: vec3f, h: f32, dh: f32, footprintM: f32, di
   let n = ucUnitUpAt(relPos);
   let surfDelta = ucSurfaceDelta(relPos, dh);
   let pannusEnv = ucEvaluatePannusEnvelope(surfDelta, n, h, distM, gCtx.fx.xyz);
-  if (h <= uc.shell.x - 180.0) {
+  // Early-out before main weather evaluation when sub-cloud pannus already exceeds the sole 0.0005 envelope threshold.
+  if (pannusEnv > 0.0005 || h <= uc.shell.x + ucBaseFloorOffsetM()) {
     return pannusEnv;
   }
   // Use the exact same turbulence-warped macro weather as ucEvaluateDensityCore (plus conservative pad)
@@ -598,11 +618,12 @@ fn ucEvaluateDensityCore(
   var hf = heroRes.vz;
   var subWeight = 0.0;
   var overlapDamp = 1.0;
-  if (h > uc.shell.x - 180.0 && !aboveShallow && !solidHeroCore) {
+  let primaryFloorOffset = select(ucBaseFloorOffsetM(), -180.0, UC_ENABLE_PANNUS);
+  if (h > uc.shell.x + primaryFloorOffset && !aboveShallow && !solidHeroCore) {
     if (hasWeatherIn) {
       weather = weatherIn;
     } else if (UC_LOW_TIER) {
-      weather = ucSampleShadowWeather(surfDelta, n, footprintM, distM, gCtx);
+      weather = ucSampleShadowWeather(surfDelta, n, footprintM, gCtx);
     } else {
       weather = ucSampleMacroWeatherWithCtx(surfDelta, n, footprintM, distM, gCtx);
     }
@@ -639,9 +660,9 @@ fn ucEvaluateDensityCore(
   var warped = relPos;
   let globalActive = uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01;
   let camH = max(0.0, uc.cameraUp.w);
-  let orbHandoff = select(select(0.0, smoothstep(10000.0, 38000.0, camH), globalActive), 0.0, UC_DRIVEN_DECK_LOW);
+  let orbHandoff = select(select(0.0, smoothstep(10000.0, 38000.0, camH), globalActive), 0.0, UC_LOW_ALT_MARCH);
   let orbDetailMask = select(
-    select(select(1.0, 1.0 - smoothstep(8000.0, 22000.0, camH), globalActive), 1.0, UC_DRIVEN_DECK_LOW),
+    select(select(1.0, 1.0 - smoothstep(8000.0, 22000.0, camH), globalActive), 1.0, UC_LOW_ALT_MARCH),
     0.0,
     UC_HIGH_ALT_MARCH
   );
@@ -739,7 +760,7 @@ fn ucEvaluateDensityCore(
       let crownPeak = mix(1.18, 1.08, deckPillowW);
       let crownCarve = mix(1.0, crownPeak, smoothstep(0.44, 0.92, effHf));
       let underSoftCarve = mix(1.0, 0.78, underZone) * mix(1.0, 0.46, stormSoft * underZone);
-      let rawCarveSoft = select(select(0.0, smoothstep(16000.0, 44000.0, camH), globalActive), 0.0, UC_DRIVEN_DECK_LOW);
+      let rawCarveSoft = select(select(0.0, smoothstep(16000.0, 44000.0, camH), globalActive), 0.0, UC_LOW_ALT_MARCH);
       let orbCarveSoft = rawCarveSoft * gCtx.macroA.w;
       let shapeAmt = clamp(
         uc.cloudShape.z * flankCarve * crownCarve * underSoftCarve * mix(1.0, 0.62, interiorCore) * mix(1.0, 0.92, orbCarveSoft),
@@ -967,7 +988,7 @@ fn ucEvaluatePrimaryDensity(
 }
 
 fn ucConvectiveSuppression(highSunTrans: f32) -> f32 {
-  if (UC_DRIVEN_DECK_LOW) {
+  if (UC_DRIVEN_DECK || !UC_ENABLE_HIGH) {
     return 0.0;
   }
   return smoothstep(0.97, 0.835, highSunTrans) * uc.lowPolarPhase.z;
@@ -982,7 +1003,6 @@ fn ucEvaluateShadowSigma(
   h: f32,
   dh: f32,
   footprintM: f32,
-  distM: f32,
   useFine: bool,
   sampleCurl: bool,
   sample3d: bool,
@@ -991,14 +1011,14 @@ fn ucEvaluateShadowSigma(
   convSupp: f32,
   gCtx: UcGlobalLowCtx
 ) -> f32 {
-  if (h <= uc.shell.x - 180.0 || h > uc.shell.y || uc.cloudShape.y <= 0.0) {
+  if (h <= uc.shell.x + ucBaseFloorOffsetM() || h > uc.shell.y || uc.cloudShape.y <= 0.0) {
     return 0.0;
   }
   var weather = weatherIn;
   if (!hasWeatherIn) {
     let n = ucUnitUpAt(relPos);
     let surfDelta = ucSurfaceDelta(relPos, dh);
-    weather = ucSampleShadowWeather(surfDelta, n, footprintM, distM, gCtx);
+    weather = ucSampleShadowWeather(surfDelta, n, footprintM, gCtx);
   }
   let prof = ucDimensionalProfile(h, weather);
   let dimProfile = prof.x;
@@ -1019,7 +1039,7 @@ fn ucEvaluateShadowSigma(
   let deckPillowW = smoothstep(0.08, 0.42, uc.lowRegime.z);
   let globalActiveS = uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01;
   let camHS = max(0.0, uc.cameraUp.w);
-  let orbHandoffS = select(select(0.0, smoothstep(10000.0, 38000.0, camHS), globalActiveS), 0.0, UC_DRIVEN_DECK_LOW);
+  let orbHandoffS = select(select(0.0, smoothstep(10000.0, 38000.0, camHS), globalActiveS), 0.0, UC_LOW_ALT_MARCH);
 
   let stormSoftS = gCtx.hydroMod.w;
   let convCalmS = select(1.0, 1.0 - smoothstep(0.28, 0.72, gCtx.macroA.z), gCtx.macroA.z >= 0.0);
@@ -1043,7 +1063,7 @@ fn ucEvaluateShadowSigma(
     }
     let sCoord0 = uc.shapePhase.xyz + warped * uc.shapePhase.w;
     let shLod = select(
-      select(1.0, 1.85, UC_HIGH_ALT_MARCH || (!UC_DRIVEN_DECK_LOW && camHS > 14000.0)),
+      select(1.0, 1.85, UC_HIGH_ALT_MARCH || (!UC_LOW_ALT_MARCH && camHS > 14000.0)),
       clamp(log2(max(1.0, footprintM / 15.0)), 0.0, 2.40),
       !UC_LOW_TIER && sampleCurl
     );
@@ -1069,7 +1089,7 @@ fn ucEvaluateShadowSigma(
   let crownPeak = mix(1.18, 1.08, deckPillowW);
   let crownCarve = mix(1.0, crownPeak, smoothstep(0.44, 0.92, effHf));
   let underSoftCarve = mix(1.0, 0.78, underZone) * mix(1.0, 0.46, stormSoftS * underZone);
-  let rawCarveSoftS = select(select(0.0, smoothstep(16000.0, 44000.0, camHS), globalActiveS), 0.0, UC_DRIVEN_DECK_LOW);
+  let rawCarveSoftS = select(select(0.0, smoothstep(16000.0, 44000.0, camHS), globalActiveS), 0.0, UC_LOW_ALT_MARCH);
   let orbCarveSoftS = rawCarveSoftS * gCtx.macroA.w;
   let shapeAmt = clamp(
     uc.cloudShape.z * flankCarve * crownCarve * underSoftCarve * mix(1.0, 0.62, interiorCore) * mix(1.0, 0.92, orbCarveSoftS),
