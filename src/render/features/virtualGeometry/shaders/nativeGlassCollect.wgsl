@@ -1,11 +1,13 @@
 struct GlassNode { next: u32, depth: f32, rg: u32, ba: u32 }
+// 8x4 tiled (128B / 32-lane warp cache-line aligned) per-pixel linked-list heads.
 @group(3) @binding(0) var<storage, read_write> heads: array<atomic<u32>>;
-@group(3) @binding(1) var<storage, read_write> nodes: array<GlassNode>;
-// counters[0] = allocated fragments; counters[1..4] = DrawIndirect [6, activeTileCount, 0, 0]
-@group(3) @binding(2) var<storage, read_write> counters: array<atomic<u32>>;
-@group(3) @binding(3) var<storage, read_write> tileSeen: array<atomic<u32>>;
-@group(3) @binding(4) var<storage, read_write> activeTiles: array<u32>;
-@group(3) @binding(5) var opaqueDepth: texture_depth_2d;
+// Dual-bank 16B AoS node storage: each bank stays <=128 MiB (8.39M nodes) for WebGPU Core compliance,
+// reaching up to 16.77M nodes while preserving hardware warp-aggregated atomics and 128-bit write coalescing.
+@group(3) @binding(1) var<storage, read_write> nodes0: array<GlassNode>;
+@group(3) @binding(2) var<storage, read_write> nodes1: array<GlassNode>;
+// counters[0] = allocated fragments
+@group(3) @binding(3) var<storage, read_write> counters: array<atomic<u32>>;
+@group(3) @binding(4) var opaqueDepth: texture_depth_2d;
 struct Material { color: vec4f, anchorHigh: vec4f, anchorLow: vec4f }
 @group(0) @binding(0) var<uniform> material: Material;
 
@@ -20,19 +22,24 @@ fn collectFragment(pixel: vec4f, color: vec4f) -> vec4f {
   ) {
     discard;
   }
+  let bank0Cap = arrayLength(&nodes0);
+  let bank1Len = arrayLength(&nodes1);
+  let totalCap = bank0Cap + select(0u, bank1Len, bank1Len > 1u);
   let slot = atomicAdd(&counters[0u], 1u);
-  if (slot >= arrayLength(&nodes)) { discard; }
-  let old = atomicExchange(&heads[xy.y * dims.x + xy.x], slot + 1u);
-  nodes[slot] = GlassNode(old, pixel.z, pack2x16float(color.rg), pack2x16float(color.ba));
-  if (old == 0u) {
-    let tilesX = (dims.x + 15u) >> 4u;
-    let tileId = (xy.y >> 4u) * tilesX + (xy.x >> 4u);
-    if (atomicLoad(&tileSeen[tileId]) == 0u && atomicExchange(&tileSeen[tileId], 1u) == 0u) {
-      let idx = atomicAdd(&counters[2u], 1u);
-      if (idx < arrayLength(&activeTiles)) {
-        activeTiles[idx] = tileId;
-      }
-    }
+  if (slot >= totalCap) {
+    discard;
+  }
+  let tilesX8 = (dims.x + 7u) >> 3u;
+  let headIdx = (((xy.y >> 2u) * tilesX8 + (xy.x >> 3u)) << 5u) | ((xy.y & 3u) << 3u) | (xy.x & 7u);
+  let old = atomicExchange(&heads[headIdx], slot + 1u);
+  // Clamp to finite f16 range so HDR highlights never pack Inf/NaN into OIT nodes and poison TAA history.
+  let safeRgb = clamp(color.rgb, vec3f(0.0), vec3f(65000.0));
+  let safeAlpha = clamp(color.a, 0.0, 1.0);
+  let node = GlassNode(old, pixel.z, pack2x16float(safeRgb.rg), pack2x16float(vec2f(safeRgb.b, safeAlpha)));
+  if (slot < bank0Cap) {
+    nodes0[slot] = node;
+  } else {
+    nodes1[slot - bank0Cap] = node;
   }
   return vec4f(0.0);
 }

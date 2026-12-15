@@ -242,7 +242,17 @@ fn drawCluster(@builtin(instance_index) instance: u32, @builtin(vertex_index) ve
     }
   }
   let localV = tri[corner - triIdx * 3u];
-  let localPos = readLocalPosition(rec.chunkWordOffset, hdr0, localV);
+  var localPos = readLocalPosition(rec.chunkWordOffset, hdr0, localV);
+  localPos = applyNaniteFeatureTransform(
+    inst.info.z,
+    inst.info.w,
+    rec.featureMeta,
+    rec.featureDataByteOffset,
+    triIdx,
+    tri.x,
+    localPos,
+    false
+  );
   return RasterVertex(
     clusterClip(inst, localPos),
     evaluateNaniteStyleColor(inst.color, styleOff, rasterFrame.options.z)
@@ -295,17 +305,37 @@ fn drawTemporalCluster(
     }
   }
   let localV = tri[corner - triIdx * 3u];
-  let localPos = readLocalPosition(rec.chunkWordOffset, hdr0, localV);
-  let clip = clusterClip(inst, localPos);
+  let rawLocalPos = readLocalPosition(rec.chunkWordOffset, hdr0, localV);
+  let currLocalPos = applyNaniteFeatureTransform(
+    inst.info.z,
+    inst.info.w,
+    rec.featureMeta,
+    rec.featureDataByteOffset,
+    triIdx,
+    tri.x,
+    rawLocalPos,
+    false
+  );
+  let clip = clusterClip(inst, currLocalPos);
   var prior = vec4f(0.0);
-  if (!styleDirty && rasterFrame.options.w > 0.0 && (rasterFrame.options.w == 1.0 || !newlySelected)) {
+  if (!styleDirty && rasterFrame.options.w > 0.0) {
+    let prevLocalPos = applyNaniteFeatureTransform(
+      inst.info.z,
+      inst.info.w,
+      rec.featureMeta,
+      rec.featureDataByteOffset,
+      triIdx,
+      tri.x,
+      rawLocalPos,
+      true
+    );
     let relativeOrigin = translateHighLowRelativeToEye(
       inst.anchorHigh.xyz,
       inst.anchorLow.xyz,
       rasterFrame.previousCameraHigh.xyz,
       rasterFrame.previousCameraLow.xyz
     );
-    prior = transforms[rasterFrame.frameInfo.x + inst.info.x] * vec4f(localPos, 0.0) +
+    prior = transforms[rasterFrame.frameInfo.x + inst.info.x] * vec4f(prevLocalPos, 0.0) +
       rasterFrame.previousRelativeViewProjection * vec4f(relativeOrigin, 1.0);
   }
   return TemporalRasterVertex(

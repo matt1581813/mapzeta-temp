@@ -183,4 +183,265 @@ describe('MzftReader target resolution and batch page decoding', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('coalesces nearby paged MZFT reads into a single Range fetch while isolating distant spans', async () => {
+    // 3 paged records: page 0 at dirLen, page 1 right after (+4KB gap), page 2 distant (+80KB gap).
+    const dirLen = 56 + 32 + 24 + 3 * 20;
+    const payloadAOff = dirLen;
+    const payloadLen = 4 + 16; // 1 constant cluster record
+    const payloadBOff = payloadAOff + payloadLen + 4096;
+    const payloadCOff = payloadBOff + payloadLen + 80 * 1024;
+    const total = payloadCOff + payloadLen;
+    const buf = new ArrayBuffer(total);
+    const dv = new DataView(buf);
+    const setU32 = (at: number, v: number) => dv.setUint32(at, v, true);
+
+    setU32(0, 0x54465a4d);
+    setU32(4, 1);
+    setU32(8, total);
+    setU32(12, dirLen);
+    setU32(16, 1);
+    setU32(20, 1);
+    setU32(32, 3);
+
+    let off = 56;
+    setU32(off + 16, 1);
+    off += 32;
+    dv.setBigUint64(off, 42n, true);
+    setU32(off + 8, 0xffffffff);
+    setU32(off + 12, 0xffffffff);
+    setU32(off + 16, 0xffffffff);
+    setU32(off + 20, 0xffffffff);
+    off += 24;
+
+    const records = [
+      [1, 0, payloadAOff, 11],
+      [1, 1, payloadBOff, 22],
+      [1, 2, payloadCOff, 33],
+    ] as const;
+    for (const [geom, pg, pOff] of records) {
+      setU32(off, geom);
+      setU32(off + 4, pg);
+      setU32(off + 8, 0);
+      setU32(off + 12, pOff);
+      setU32(off + 16, payloadLen);
+      off += 20;
+    }
+    assert.equal(off, dirLen);
+    for (const [, , pOff, tag] of records) {
+      setU32(pOff, 1);
+      setU32(pOff + 4, 0);
+      setU32(pOff + 8, 2);
+      setU32(pOff + 12, 0);
+      setU32(pOff + 16, tag);
+    }
+
+    const raw = new Uint8Array(buf);
+    const ranges: string[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      const rangeHeader = new Headers(init?.headers).get('Range') ?? '';
+      ranges.push(rangeHeader);
+      const m = /^bytes=(\d+)-(\d+)$/.exec(rangeHeader);
+      assert.ok(m);
+      const start = Number(m[1]);
+      const end = Number(m[2]);
+      return new Response(raw.slice(start, end + 1), {
+        status: 206,
+        headers: { 'content-range': `bytes ${start}-${end}/${raw.byteLength}` },
+      });
+    }) as typeof fetch;
+
+    try {
+      const reader = new MzftReader();
+      const desc = {
+        token: 'mzft-coalesce-1',
+        url: 'https://example.test/coalesce.mzft',
+        total,
+        length: dirLen,
+      };
+      const pages = await reader.readPages(
+        {
+          action: 'readFeaturePages',
+          ...desc,
+          // Deliberately pass out of file-offset order.
+          pages: [
+            { geometry: 1, page: 2, set: 0 },
+            { geometry: 1, page: 0, set: 0 },
+            { geometry: 1, page: 1, set: 0 },
+          ],
+        },
+        new AbortController().signal
+      );
+      // 1 fetch for directory + 1 coalesced fetch for (page 0 + page 1) + 1 fetch for distant page 2 = 3 total.
+      assert.equal(ranges.length, 3);
+      assert.equal(pages.length, 3);
+      assert.equal(new DataView(pages[0]!.bytes!).getUint32(16, true), 33);
+      assert.equal(new DataView(pages[1]!.bytes!).getUint32(16, true), 11);
+      assert.equal(new DataView(pages[2]!.bytes!).getUint32(16, true), 22);
+      assert.notEqual(pages[0]!.bytes, pages[1]!.bytes);
+      assert.notEqual(pages[1]!.bytes, pages[2]!.bytes);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('decodes MZFT v3 MZFB precomputed feature & node centroid bounds and degrades cleanly on v1', async () => {
+    // 1. v1 file returns hasFeatureBounds=false without issuing extra fetches.
+    const v1Raw = buildSyntheticMzftV1();
+    const v1DirLen = new DataView(v1Raw.buffer).getUint32(12, true);
+    const origFetch = globalThis.fetch;
+    const mockRangeFetch = (raw: Uint8Array, log?: string[]) =>
+      (async (_url: string | URL | Request, init?: RequestInit) => {
+        const rangeHeader = new Headers(init?.headers).get('Range') ?? '';
+        log?.push(rangeHeader);
+        const m = /^bytes=(\d+)-(\d+)$/.exec(rangeHeader);
+        assert.ok(m);
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        return new Response(raw.slice(start, end + 1), {
+          status: 206,
+          headers: { 'content-range': `bytes ${start}-${end}/${raw.byteLength}` },
+        });
+      }) as typeof fetch;
+
+    try {
+      const reader = new MzftReader();
+      const rangesV1: string[] = [];
+      globalThis.fetch = mockRangeFetch(v1Raw, rangesV1);
+      const b1 = await reader.readBounds(
+        {
+          action: 'readFeatureBounds',
+          token: 'mzft-v1-bounds',
+          url: 'https://example.test/v1.mzft',
+          total: v1Raw.byteLength,
+          length: v1DirLen,
+        },
+        new AbortController().signal
+      );
+      assert.equal(b1.version, 1);
+      assert.equal(b1.hasFeatureBounds, false);
+      assert.equal(b1.hasNodeBounds, false);
+      assert.equal(rangesV1.length, 1);
+
+      // 2. Construct valid MZFT v3 binary with Meshopt-compressed feature bounds (2 features) + 1 geomHalf + 1 nodeGeom (4 children).
+      const featEncoded = new Uint8Array([
+        161, 187, 187, 238, 187, 0, 1, 0, 1, 0, 1, 0, 2, 0, 255, 0, 127, 0, 7, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 255, 255, 0, 128, 0, 64, 3, 0, 0, 0, 1, 1, 0, 1,
+      ]);
+      const nodeEncoded = new Uint8Array([
+        161, 251, 255, 255, 0, 201, 0, 0, 0, 145, 0, 0, 0, 1, 0, 0, 0, 89, 0, 0, 0, 3, 0, 0, 0, 224, 0, 0,
+        0, 1, 0, 0, 0, 24, 0, 0, 0, 1, 0, 0, 0, 175, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0,
+        200, 0, 44, 1, 144, 1, 244, 1, 88, 2, 1, 0, 0,
+      ]);
+      const align4 = (n: number) => (n + 3) & ~3;
+      const featPadded = align4(featEncoded.byteLength);
+      const nodePadded = align4(nodeEncoded.byteLength);
+      const dirLen = 64 + 32 + 2 * 24; // 1 set + 2 dict entries
+      const boundsOffset = align4(dirLen);
+      const boundsBytes = 48 + 28 + featPadded + 16 + 12 + 24 + nodePadded;
+      const total = boundsOffset + boundsBytes;
+      const v3 = new Uint8Array(total);
+      const dv = new DataView(v3.buffer);
+      dv.setUint32(0, 0x54465a4d, true);
+      dv.setUint32(4, 3, true);
+      dv.setUint32(8, total, true);
+      dv.setUint32(12, dirLen, true);
+      dv.setUint32(16, 1, true); // 1 set
+      dv.setUint32(20, 2, true); // 2 dict
+      dv.setUint32(52, 3, true); // v3Flags: bit0=featureBounds, bit1=nodeBounds
+      dv.setUint32(56, boundsOffset, true);
+      dv.setUint32(60, boundsBytes, true);
+      // Table 0: 1 set (kind=0, globalStart=0, count=2)
+      dv.setUint32(64 + 16, 2, true);
+      // MZFB header
+      let at = boundsOffset;
+      dv.setUint32(at, 0x42465a4d, true);
+      dv.setUint32(at + 4, 1, true);
+      dv.setUint32(at + 8, 2, true); // featureCount
+      dv.setUint32(at + 12, featEncoded.byteLength, true);
+      dv.setUint32(at + 16, 1, true); // geomHalfCount
+      dv.setUint32(at + 20, 1, true); // nodeGeomCount
+      dv.setUint32(at + 24, 4, true); // totalNodeRecords
+      dv.setUint32(at + 28, nodeEncoded.byteLength, true);
+      // 28B feat quant header: orig=(-10,-20,-30), scale=(1/65535 * 100, 1/65535 * 200, 1/65535 * 400)
+      dv.setFloat32(at + 48, -10, true);
+      dv.setFloat32(at + 52, -20, true);
+      dv.setFloat32(at + 56, -30, true);
+      dv.setFloat32(at + 60, 100 / 65535, true);
+      dv.setFloat32(at + 64, 200 / 65535, true);
+      dv.setFloat32(at + 68, 400 / 65535, true);
+      v3.set(featEncoded, at + 76);
+      at += 76 + featPadded;
+      // geomHalf entry: geom=7, hx=1.5, hy=2.5, hz=3.5
+      dv.setUint32(at, 7, true);
+      dv.setFloat32(at + 4, 1.5, true);
+      dv.setFloat32(at + 8, 2.5, true);
+      dv.setFloat32(at + 12, 3.5, true);
+      at += 16;
+      // nodeGeomTable: geom=7, childCount=4, startRecord=0
+      dv.setUint32(at, 7, true);
+      dv.setUint32(at + 4, 4, true);
+      dv.setUint32(at + 8, 0, true);
+      at += 12;
+      // nodeQuantHeader: orig=(1,2,3), scale=(0.01,0.02,0.03)
+      dv.setFloat32(at, 1, true);
+      dv.setFloat32(at + 4, 2, true);
+      dv.setFloat32(at + 8, 3, true);
+      dv.setFloat32(at + 12, 0.01, true);
+      dv.setFloat32(at + 16, 0.02, true);
+      dv.setFloat32(at + 20, 0.03, true);
+      at += 24;
+      v3.set(nodeEncoded, at);
+
+      const rangesV3: string[] = [];
+      globalThis.fetch = mockRangeFetch(v3, rangesV3);
+      const b3 = await reader.readBounds(
+        {
+          action: 'readFeatureBounds',
+          token: 'mzft-v3-bounds',
+          url: 'https://example.test/v3.mzft',
+          total,
+          length: dirLen,
+        },
+        new AbortController().signal
+      );
+      assert.equal(rangesV3.length, 2); // 1 directory + 1 bounds block
+      assert.equal(b3.version, 3);
+      assert.equal(b3.hasFeatureBounds, true);
+      assert.equal(b3.hasNodeBounds, true);
+      assert.equal(b3.featureCount, 2);
+      assert.ok(b3.featureBoundsWords);
+      assert.equal(b3.featureBoundsWords[6], 3); // repComp
+      assert.equal(b3.featureBoundsWords[7], 2); // locked flag
+      assert.equal(b3.featureBoundsWords[15], 0); // feature 1 empty
+      // Decode orderedU32 back to float32 for feature 0
+      const orderedToFloat = (o: number) => {
+        const u = (o & 0x80000000) !== 0 ? o & 0x7fffffff : ~o >>> 0;
+        const tmp = new Uint32Array([u]);
+        return new Float32Array(tmp.buffer)[0]!;
+      };
+      assert.ok(Math.abs(orderedToFloat(b3.featureBoundsWords[0]!) - -10) < 1e-4);
+      assert.ok(Math.abs(orderedToFloat(b3.featureBoundsWords[3]!) - 90) < 1e-3);
+      assert.ok(Math.abs(orderedToFloat(b3.featureBoundsWords[4]!) - 80.0015) < 1e-2);
+      assert.ok(b3.geomMaxHalfWords && b3.geomMaxHalfWords[0] === 7);
+      const ghF = new Float32Array(b3.geomMaxHalfWords.buffer);
+      assert.equal(ghF[1], 1.5);
+      assert.equal(ghF[2], 2.5);
+      assert.equal(ghF[3], 3.5);
+      assert.equal(b3.nodeGeoms?.length, 1);
+      assert.equal(b3.nodeGeoms?.[0]?.geometry, 7);
+      assert.equal(b3.nodeGeoms?.[0]?.childCount, 4);
+      assert.ok(b3.nodeCentroidWords && b3.nodeCentroidWords.length === 12);
+      // Child 0 packed u16s: [100, 200, 300, 400, 500, 600]
+      assert.equal(b3.nodeCentroidWords[0]! & 0xffff, 100);
+      assert.equal(b3.nodeCentroidWords[0]! >>> 16, 200);
+      assert.equal(b3.nodeCentroidWords[1]! & 0xffff, 300);
+      assert.equal(b3.nodeCentroidWords[1]! >>> 16, 400);
+      assert.equal(b3.nodeCentroidWords[2]! & 0xffff, 500);
+      assert.equal(b3.nodeCentroidWords[2]! >>> 16, 600);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

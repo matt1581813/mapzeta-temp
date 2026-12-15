@@ -2,6 +2,63 @@ import type { ScenePickResult } from '../data/ScenePick.js';
 import { captureResourceFields } from '../data/ResourceRequest.js';
 
 export type ModelColorMode = 'replace' | 'tint';
+export type ModelExplodeMode = 'radial' | 'layered' | 'spiral';
+
+export interface ModelFeatureTransformOptions {
+  /** Explicit column-major 4x4 affine matrix (16 finite numbers) in model/component local space. */
+  readonly matrix?: readonly number[];
+  /** Local-space translation [tx, ty, tz] in meters applied after scale/rotation around pivot. */
+  readonly translation?: readonly [number, number, number];
+  /** Local-space Euler XYZ rotation [rx, ry, rz] in radians around the feature pivot. */
+  readonly rotation?: readonly [number, number, number];
+  /** Uniform scalar or per-axis [sx, sy, sz] scale around the feature pivot. */
+  readonly scale?: number | readonly [number, number, number];
+  /** Explicit local-space pivot [px, py, pz]; omitted uses the GPU-reduced feature centroid. */
+  readonly pivot?: readonly [number, number, number];
+}
+
+export type NormalizedModelFeatureTransform =
+  | {
+      readonly kind: 'matrix';
+      /** Row-major 3x4 affine matrix (12 finite numbers: row0, row1, row2). */
+      readonly rows: readonly number[];
+    }
+  | {
+      readonly kind: 'trs';
+      readonly translation: readonly [number, number, number];
+      readonly rotation: readonly [number, number, number];
+      readonly scale: readonly [number, number, number];
+      readonly pivot?: readonly [number, number, number] | undefined;
+    };
+
+export interface ModelExplodeOptions {
+  readonly enabled: boolean;
+  /** Explosion expansion progress in [0, 1]; defaults to 0. */
+  readonly progress?: number;
+  /** Maximum outward displacement in meters in [0, 10000]; defaults to 120. */
+  readonly radius?: number;
+  /** GPU explode trajectory pattern: 'radial', 'layered', or 'spiral'; defaults to 'radial'. */
+  readonly mode?: ModelExplodeMode;
+  /** Per-feature self-rotation amplitude around each feature's own GPU centroid, in radians [0, 32]. */
+  readonly spin?: number;
+  /** Target uniform scale at progress=1 in [0.05, 4]; defaults to 1. */
+  readonly scale?: number;
+  /** Optional world ECEF explosion center [x, y, z]; omitted uses participating models' centroid. */
+  readonly origin?: readonly [number, number, number];
+  /** Optional subset of modelIds to participate; omitted applies to all loaded models. */
+  readonly modelIds?: readonly number[];
+}
+
+export interface NormalizedModelExplodeOptions {
+  readonly enabled: boolean;
+  readonly progress: number;
+  readonly radius: number;
+  readonly mode: ModelExplodeMode;
+  readonly spin: number;
+  readonly scale: number;
+  readonly origin?: readonly [number, number, number] | undefined;
+  readonly modelIds?: readonly number[] | undefined;
+}
 
 export interface ModelHighlightOptions {
   /** Linear RGB highlight tint; defaults to warm gold [1, 0.85, 0.25]. */
@@ -55,6 +112,8 @@ export interface ModelFeatureStylePatch {
   readonly highlight?: boolean | ModelHighlightOptions | null;
   /** Screen-space outline toggle or configuration; false/null clears outline. */
   readonly outline?: boolean | ModelOutlineOptions | null;
+  /** Local-space per-feature 3D transform override (matrix or TRS around GPU centroid); null clears override. */
+  readonly transform?: ModelFeatureTransformOptions | null;
 }
 
 export interface NormalizedModelFeatureStylePatch {
@@ -64,6 +123,7 @@ export interface NormalizedModelFeatureStylePatch {
   readonly alpha?: number | null;
   readonly highlight?: NormalizedModelHighlightStyle | null;
   readonly outline?: NormalizedModelOutlineStyle | null;
+  readonly transform?: NormalizedModelFeatureTransform | null;
 }
 
 export type ExplicitModelStyleTarget =
@@ -176,9 +236,11 @@ const targetFields = new Set([
   'clusterVertex',
   'metadata',
 ]);
-const patchFields = new Set(['show', 'color', 'colorMode', 'alpha', 'highlight', 'outline']);
+const patchFields = new Set(['show', 'color', 'colorMode', 'alpha', 'highlight', 'outline', 'transform']);
 const highlightFields = new Set(['color', 'intensity', 'blend']);
 const outlineFields = new Set(['color', 'width', 'xray', 'occludedColor', 'xrayDash', 'xrayFillAlpha']);
+const transformFields = new Set(['kind', 'rows', 'matrix', 'translation', 'rotation', 'scale', 'pivot']);
+const explodeFields = new Set(['enabled', 'progress', 'radius', 'mode', 'spin', 'scale', 'origin', 'modelIds']);
 
 /**
  * Validate and normalize a batch of model/component/primitive/feature style updates at the API/protocol boundary.
@@ -342,6 +404,7 @@ export function readModelFeatureStylePatch(value: unknown): NormalizedModelFeatu
     alpha?: number | null;
     highlight?: NormalizedModelHighlightStyle | null;
     outline?: NormalizedModelOutlineStyle | null;
+    transform?: NormalizedModelFeatureTransform | null;
   } = {};
 
   if (raw.show !== undefined) {
@@ -375,6 +438,9 @@ export function readModelFeatureStylePatch(value: unknown): NormalizedModelFeatu
   }
   if (raw.outline !== undefined) {
     out.outline = _outline(raw.outline);
+  }
+  if (raw.transform !== undefined) {
+    out.transform = _transform(raw.transform);
   }
   if (Object.keys(out).length === 0) {
     throw new TypeError('Model feature style patch must supply at least one field.');
@@ -547,4 +613,170 @@ function _outline(value: unknown): NormalizedModelOutlineStyle | null {
           return v;
         })();
   return Object.freeze({ color, width, xray, occludedColor, xrayDash, xrayFillAlpha });
+}
+
+/**
+ * Validate and normalize GPU explode effect options at the API/protocol boundary.
+ */
+export function readModelExplodeOptions(
+  value: unknown,
+  defaultModelId?: number
+): NormalizedModelExplodeOptions | null {
+  if (value === null) {
+    return null;
+  }
+  const raw = captureResourceFields(value, explodeFields, 'model explode options');
+  if (typeof raw.enabled !== 'boolean') {
+    throw new TypeError('Model explode options enabled must be a boolean.');
+  }
+  const modeRaw = raw.mode ?? 'radial';
+  if (modeRaw !== 'radial' && modeRaw !== 'layered' && modeRaw !== 'spiral') {
+    throw new TypeError('Model explode mode must be "radial", "layered", or "spiral".');
+  }
+  const progress = raw.progress === undefined ? 0 : _unitFloat(raw.progress, 'explode.progress');
+  const radius =
+    raw.radius === undefined
+      ? 120
+      : (() => {
+          const v = _nonNegativeFinite(raw.radius, 'explode.radius');
+          if (v > 10_000) {
+            throw new RangeError('explode.radius must be <= 10000.');
+          }
+          return v;
+        })();
+  const defaultSpin = modeRaw === 'spiral' ? Math.PI * 2 : 0;
+  const spin =
+    raw.spin === undefined
+      ? defaultSpin
+      : (() => {
+          const v = _nonNegativeFinite(raw.spin, 'explode.spin');
+          if (v > 32) {
+            throw new RangeError('explode.spin must be <= 32 radians.');
+          }
+          return v;
+        })();
+  const scale =
+    raw.scale === undefined
+      ? 1
+      : (() => {
+          if (typeof raw.scale !== 'number' || !Number.isFinite(raw.scale) || raw.scale < 0.05 || raw.scale > 4) {
+            throw new RangeError('explode.scale must be in [0.05, 4].');
+          }
+          return raw.scale;
+        })();
+  const origin = raw.origin === undefined ? undefined : _vec3(raw.origin, 'explode.origin');
+  let modelIds: readonly number[] | undefined;
+  if (raw.modelIds !== undefined) {
+    if (!Array.isArray(raw.modelIds) || raw.modelIds.length === 0 || raw.modelIds.length > MAXIMUM_STYLE_BATCH_ENTRIES) {
+      throw new RangeError('explode.modelIds must be a non-empty array of model ids.');
+    }
+    const ids: number[] = new Array(raw.modelIds.length);
+    for (let i = 0; i < raw.modelIds.length; i++) {
+      ids[i] = _resolveModelId(raw.modelIds[i], defaultModelId);
+    }
+    modelIds = Object.freeze(ids);
+  } else if (defaultModelId !== undefined) {
+    modelIds = Object.freeze([defaultModelId]);
+  }
+  return Object.freeze({
+    enabled: raw.enabled,
+    progress,
+    radius,
+    mode: modeRaw,
+    spin,
+    scale,
+    ...(origin === undefined ? {} : { origin }),
+    ...(modelIds === undefined ? {} : { modelIds }),
+  });
+}
+
+function _vec3(value: unknown, label: string): readonly [number, number, number] {
+  if (!Array.isArray(value) || value.length !== 3) {
+    throw new TypeError(`Invalid ${label}: expected [x, y, z] array.`);
+  }
+  const x = value[0];
+  const y = value[1];
+  const z = value[2];
+  if (typeof x !== 'number' || !Number.isFinite(x) || typeof y !== 'number' || !Number.isFinite(y) || typeof z !== 'number' || !Number.isFinite(z)) {
+    throw new RangeError(`Invalid ${label}: expected finite numbers.`);
+  }
+  return Object.freeze([x, y, z] as const);
+}
+
+function _transform(value: unknown): NormalizedModelFeatureTransform | null {
+  if (value === null) {
+    return null;
+  }
+  const raw = captureResourceFields(value, transformFields, 'model feature transform');
+  if (raw.kind !== undefined && raw.kind !== 'matrix' && raw.kind !== 'trs') {
+    throw new TypeError('Model feature transform kind must be "matrix" or "trs".');
+  }
+  if (raw.kind === 'matrix') {
+    if (
+      raw.matrix !== undefined ||
+      raw.translation !== undefined ||
+      raw.rotation !== undefined ||
+      raw.scale !== undefined ||
+      raw.pivot !== undefined
+    ) {
+      throw new TypeError('Normalized matrix transform cannot combine matrix/TRS fields.');
+    }
+    if (!Array.isArray(raw.rows) || raw.rows.length !== 12) {
+      throw new TypeError('Normalized matrix transform rows must be a 12-element finite array.');
+    }
+    for (let i = 0; i < 12; i++) {
+      if (typeof raw.rows[i] !== 'number' || !Number.isFinite(raw.rows[i])) {
+        throw new RangeError(`Invalid transform rows[${i}]: expected finite number.`);
+      }
+    }
+    return Object.freeze({ kind: 'matrix', rows: Object.freeze([...(raw.rows as readonly number[])]) });
+  }
+  if (raw.rows !== undefined) {
+    throw new TypeError('Model feature transform rows requires kind="matrix".');
+  }
+  if (raw.matrix !== undefined) {
+    if (raw.kind !== undefined || raw.translation !== undefined || raw.rotation !== undefined || raw.scale !== undefined || raw.pivot !== undefined) {
+      throw new TypeError('Model feature transform cannot combine explicit matrix with translation/rotation/scale/pivot.');
+    }
+    if (!Array.isArray(raw.matrix) || raw.matrix.length !== 16) {
+      throw new TypeError('Model feature transform matrix must be a 16-element column-major array.');
+    }
+    for (let i = 0; i < 16; i++) {
+      if (typeof raw.matrix[i] !== 'number' || !Number.isFinite(raw.matrix[i])) {
+        throw new RangeError(`Invalid transform matrix[${i}]: expected finite number.`);
+      }
+    }
+    // Convert column-major 4x4 [c0..c3] into row-major 3x4 affine rows.
+    const m = raw.matrix as readonly number[];
+    const rows = Object.freeze([
+      m[0]!, m[4]!, m[8]!, m[12]!,
+      m[1]!, m[5]!, m[9]!, m[13]!,
+      m[2]!, m[6]!, m[10]!, m[14]!,
+    ]);
+    return Object.freeze({ kind: 'matrix', rows });
+  }
+  if (raw.translation === undefined && raw.rotation === undefined && raw.scale === undefined && raw.pivot === undefined) {
+    throw new TypeError('Model feature transform must specify matrix or at least one of translation/rotation/scale.');
+  }
+  const translation = raw.translation === undefined ? Object.freeze([0, 0, 0] as const) : _vec3(raw.translation, 'transform.translation');
+  const rotation = raw.rotation === undefined ? Object.freeze([0, 0, 0] as const) : _vec3(raw.rotation, 'transform.rotation');
+  let scale: readonly [number, number, number];
+  if (raw.scale === undefined) {
+    scale = Object.freeze([1, 1, 1] as const);
+  } else if (typeof raw.scale === 'number') {
+    if (!Number.isFinite(raw.scale) || raw.scale === 0) {
+      throw new RangeError('transform.scale must be a finite non-zero number.');
+    }
+    scale = Object.freeze([raw.scale, raw.scale, raw.scale] as const);
+  } else {
+    scale = _vec3(raw.scale, 'transform.scale');
+  }
+  const pivot = raw.pivot === undefined ? undefined : _vec3(raw.pivot, 'transform.pivot');
+  return Object.freeze({
+    kind: 'trs',
+    translation,
+    rotation,
+    scale,
+    ...(pivot === undefined ? {} : { pivot }),
+  });
 }

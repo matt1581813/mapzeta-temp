@@ -307,3 +307,230 @@ test('NanitePagePool.encodeInstallBatch coalesces compute passes, reuses 1->4 Mi
   pool.destroy();
   assert.equal(n.stats().backingCount, 0);
 });
+
+test('NanitePagePool protects active-epoch touched pages from thrash eviction until stale', async (t) => {
+  const dirBytes = NANITE_INITIAL_CLUSTER_CAPACITY * NANITE_CLUSTER_RECORD_WORDS * 4;
+  const n = await createNativeGeometryBackingFixture({
+    managerOptions: {
+      budgetBytes: dirBytes + 4 * 1024 * 1024,
+      maximumBackings: 32,
+    },
+    maxBufferSize: 32 * 1024 * 1024,
+  });
+  t.after(n.close);
+
+  // Single 2-chunk bank (max 2 chunks total) so installing a 2nd 2-chunk page requires evicting the 1st.
+  const pool = await NanitePagePool.create(n.backend, {
+    bankBytes: 2 * NANITE_CHUNK_BYTES,
+    maxBytes: 2 * NANITE_CHUNK_BYTES,
+    initialBanks: 1,
+  });
+  const evicted: number[] = [];
+  const owner = {
+    onPageEvicted(pageKey: number) {
+      evicted.push(pageKey);
+    },
+  };
+  const sourceBuf = n.backend.createBufferResource({ size: 64, usage: GPUBufferUsage.STORAGE });
+  const twoChunkDataA = makeSyntheticGeometry(
+    Array.from({ length: 18 }, () => ({ vertices: 256, triangles: 128 })),
+    0
+  );
+  const twoChunkDataB = makeSyntheticGeometry(
+    Array.from({ length: 18 }, () => ({ vertices: 256, triangles: 128 })),
+    5000
+  );
+
+  pool.advanceEpoch(); // epoch 1
+  const resA = pool.planAndReservePage(owner, 100, twoChunkDataA, 0)!;
+  assert.ok(resA !== undefined);
+  let enc = n.backend.device.createCommandEncoder();
+  const handleA = pool.encodeInstall(enc, resA, { buffer: sourceBuf }, twoChunkDataA.parameters).settle(true)!;
+  pool.unpinPage(handleA);
+  pool.touchPage(handleA); // touched in epoch 1
+
+  // Still in epoch 1 and epoch 2 (age <= 1): handleA is actively rendered and must NOT be evicted.
+  assert.equal(pool.planAndReservePage(owner, 200, twoChunkDataB, 5000), undefined);
+  assert.deepEqual(evicted, []);
+  pool.advanceEpoch(); // epoch 2 (age = 1)
+  assert.equal(pool.planAndReservePage(owner, 200, twoChunkDataB, 5000), undefined);
+  assert.deepEqual(evicted, []);
+
+  // Once camera moves away for 2 epochs without touching handleA (epoch 3, age = 2), eviction succeeds cleanly.
+  pool.advanceEpoch(); // epoch 3
+  const resB = pool.planAndReservePage(owner, 200, twoChunkDataB, 5000);
+  assert.ok(resB !== undefined);
+  assert.deepEqual(evicted, [100]);
+  enc = n.backend.device.createCommandEncoder();
+  const handleB = pool.encodeInstall(enc, resB, { buffer: sourceBuf }, twoChunkDataB.parameters).settle(true)!;
+
+  pool.releasePage(handleB, true);
+  n.backend.releaseBufferResource(sourceBuf);
+  pool.destroy();
+  assert.equal(n.stats().backingCount, 0);
+});
+
+test('NanitePagePool guards stale handle slot reuse (C1), idempotent rollback (M4), cold tail eviction behind active head (H12), and backing-only directoryBackingRevision (L2)', async (t) => {
+  const dirBytes = NANITE_INITIAL_CLUSTER_CAPACITY * NANITE_CLUSTER_RECORD_WORDS * 4;
+  const n = await createNativeGeometryBackingFixture({
+    managerOptions: {
+      budgetBytes: dirBytes + 4 * 1024 * 1024,
+      maximumBackings: 32,
+    },
+    maxBufferSize: 32 * 1024 * 1024,
+  });
+  t.after(n.close);
+
+  const dirWrites: number[] = [];
+  const origWrite = n.backend.device.queue.writeBuffer.bind(n.backend.device.queue);
+  n.backend.device.queue.writeBuffer = ((
+    buf: GPUBuffer,
+    offset: number,
+    data: BufferSource,
+    dataOffset?: number,
+    size?: number
+  ) => {
+    dirWrites.push(offset);
+    origWrite(buf, offset, data, dataOffset, size);
+  }) as GPUQueue['writeBuffer'];
+
+  // 2 chunks total across 1 bank; each 1-chunk page holds 1 cluster so 2 pages fill the pool completely.
+  const pool = await NanitePagePool.create(n.backend, {
+    bankBytes: 2 * NANITE_CHUNK_BYTES,
+    maxBytes: 2 * NANITE_CHUNK_BYTES,
+    initialBanks: 1,
+  });
+  const evicted: number[] = [];
+  const owner = {
+    onPageEvicted(pageKey: number) {
+      evicted.push(pageKey);
+    },
+  };
+  const sourceBuf = n.backend.createBufferResource({ size: 64, usage: GPUBufferUsage.STORAGE });
+  const oneChunkA = makeSyntheticGeometry([{ vertices: 4, triangles: 2 }], 0);
+  const oneChunkB = makeSyntheticGeometry([{ vertices: 4, triangles: 2 }], 100);
+  const oneChunkC = makeSyntheticGeometry([{ vertices: 4, triangles: 2 }], 200);
+
+  // M4: double releaseReservation must be idempotent and never corrupt freelist.
+  const resTmp = pool.planAndReservePage(owner, 1, oneChunkA, 0)!;
+  assert.ok(resTmp !== undefined);
+  pool.releaseReservation(resTmp);
+  pool.releaseReservation(resTmp);
+  assert.equal(pool.occupancyRatio, 0);
+
+  // C1 & L2: install page A (slot 0), confirm directoryBackingRevision stays 0 on normal install, then
+  // release A and reuse its clusterSlot for page B. Stale writeClusterFeatureBindings(handleA) must be rejected!
+  const backingRevBefore = pool.directoryBackingRevision;
+  const dirRevBefore = pool.directoryRevision;
+  const resA = pool.planAndReservePage(owner, 10, oneChunkA, 0)!;
+  const encA = n.backend.device.createCommandEncoder();
+  const handleA = pool.encodeInstall(encA, resA, { buffer: sourceBuf }, oneChunkA.parameters).settle(true)!;
+  assert.equal(pool.directoryRevision, dirRevBefore + 1);
+  assert.equal(pool.directoryBackingRevision, backingRevBefore, 'normal install must not bump directoryBackingRevision');
+  assert.equal(pool.isPageAlive(handleA), true);
+  const reusedSlot = handleA.clusterSlots[0]!;
+  pool.releasePage(handleA, true);
+  assert.equal(pool.isPageAlive(handleA), false);
+
+  const resB = pool.planAndReservePage(owner, 20, oneChunkB, 100)!;
+  const encB = n.backend.device.createCommandEncoder();
+  const handleB = pool.encodeInstall(encB, resB, { buffer: sourceBuf }, oneChunkB.parameters).settle(true)!;
+  assert.equal(handleB.clusterSlots[0], reusedSlot);
+
+  dirWrites.length = 0;
+  assert.equal(
+    pool.writeClusterFeatureBindings(
+      [{ slot: reusedSlot, featureMeta: 0x80000001, featureDataByteOffset: 0 }],
+      handleA
+    ),
+    false,
+    'retired handleA must never overwrite reused clusterSlot owned by handleB'
+  );
+  assert.equal(dirWrites.length, 0);
+  assert.equal(
+    pool.writeClusterFeatureBindings(
+      [{ slot: reusedSlot, featureMeta: 0x80000002, featureDataByteOffset: 0 }],
+      handleB
+    ),
+    true
+  );
+  assert.equal(dirWrites.length, 1);
+
+  // H12: page B is cold (lastTouchedEpoch=0) while pinned; page A2 is hot (touched in epoch 5) at LRU head.
+  // When page B is unpinned at epoch 5, it must be immediately evictable despite active page A2!
+  const resA2 = pool.planAndReservePage(owner, 30, oneChunkA, 0)!;
+  const encA2 = n.backend.device.createCommandEncoder();
+  const handleA2 = pool.encodeInstall(encA2, resA2, { buffer: sourceBuf }, oneChunkA.parameters).settle(true)!;
+  pool.unpinPage(handleA2);
+  for (let e = 0; e < 5; e++) {
+    pool.advanceEpoch();
+  }
+  pool.touchPage(handleA2); // active at epoch 5; handleB is still pinned with epoch 0
+  assert.equal(pool.hasEvictableColdPages(), false);
+  assert.equal(pool.planAndReservePage(owner, 40, oneChunkC, 200), undefined);
+
+  pool.unpinPage(handleB); // cold (epoch 0 < 5 - 1) unpinned behind/beside active handleA2
+  assert.equal(pool.hasEvictableColdPages(), true);
+  const resC = pool.planAndReservePage(owner, 40, oneChunkC, 200);
+  assert.ok(resC !== undefined, 'must evict cold handleB even when active handleA2 is in LRU');
+  assert.deepEqual(evicted, [20]);
+  assert.equal(pool.isPageAlive(handleA2), true);
+
+  const encC = n.backend.device.createCommandEncoder();
+  const handleC = pool.encodeInstall(encC, resC, { buffer: sourceBuf }, oneChunkC.parameters).settle(true)!;
+  pool.releasePage(handleA2, true);
+  pool.releasePage(handleC, true);
+  n.backend.releaseBufferResource(sourceBuf);
+  pool.destroy();
+  assert.equal(n.stats().backingCount, 0);
+});
+
+test('NanitePagePool respects configurable coldEpochAge and reports coldEvictableChunkCount accurately', async (t) => {
+  const dirBytes = NANITE_INITIAL_CLUSTER_CAPACITY * NANITE_CLUSTER_RECORD_WORDS * 4;
+  const n = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: dirBytes + 4 * 1024 * 1024, maximumBackings: 32 },
+    maxBufferSize: 32 * 1024 * 1024,
+  });
+  t.after(n.close);
+
+  const pool = await NanitePagePool.create(n.backend, {
+    bankBytes: 2 * NANITE_CHUNK_BYTES,
+    maxBytes: 2 * NANITE_CHUNK_BYTES,
+    initialBanks: 1,
+    coldEpochAge: 6,
+  });
+  const owner = { onPageEvicted() {} };
+  const sourceBuf = n.backend.createBufferResource({ size: 64, usage: GPUBufferUsage.STORAGE });
+  const twoChunkA = makeSyntheticGeometry(
+    Array.from({ length: 18 }, () => ({ vertices: 256, triangles: 128 })),
+    0
+  );
+  const twoChunkB = makeSyntheticGeometry(
+    Array.from({ length: 18 }, () => ({ vertices: 256, triangles: 128 })),
+    5000
+  );
+
+  pool.advanceEpoch(); // epoch 1
+  const resA = pool.planAndReservePage(owner, 1, twoChunkA, 0)!;
+  const encA = n.backend.device.createCommandEncoder();
+  const handleA = pool.encodeInstall(encA, resA, { buffer: sourceBuf }, twoChunkA.parameters).settle(true)!;
+  pool.unpinPage(handleA);
+  pool.touchPage(handleA); // lastTouched = 1
+
+  for (let i = 0; i < 5; i++) {
+    pool.advanceEpoch(); // epoch 2..6 (age 1..5 < 6)
+    assert.equal(pool.coldEvictableChunkCount(), 0);
+    assert.equal(pool.planAndReservePage(owner, 2, twoChunkB, 5000), undefined);
+  }
+  pool.advanceEpoch(); // epoch 7 (age = 6 >= coldEpochAge)
+  assert.equal(pool.coldEvictableChunkCount(), 2);
+  const resB = pool.planAndReservePage(owner, 2, twoChunkB, 5000);
+  assert.ok(resB !== undefined);
+  const encB = n.backend.device.createCommandEncoder();
+  const handleB = pool.encodeInstall(encB, resB, { buffer: sourceBuf }, twoChunkB.parameters).settle(true)!;
+
+  pool.releasePage(handleB, true);
+  n.backend.releaseBufferResource(sourceBuf);
+  pool.destroy();
+  assert.equal(n.stats().backingCount, 0);
+});

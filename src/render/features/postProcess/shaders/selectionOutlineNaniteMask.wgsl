@@ -199,7 +199,17 @@ fn drawOutlineNanite(
     return OutlineMaskVertex(vec4f(2.0, 0.0, 0.0, 1.0), 0.0);
   }
   let localV = tri[corner - triIdx * 3u];
-  let localPos = readOutlineLocalPosition(rec.chunkWordOffset, hdr0, localV);
+  var localPos = readOutlineLocalPosition(rec.chunkWordOffset, hdr0, localV);
+  localPos = applyNaniteFeatureTransform(
+    inst.info.z,
+    inst.info.w,
+    rec.featureMeta,
+    rec.featureDataByteOffset,
+    triIdx,
+    tri.x,
+    localPos,
+    false
+  );
   let relOrigin = translateHighLowRelativeToEye(
     inst.anchorHigh.xyz,
     inst.anchorLow.xyz,

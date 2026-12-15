@@ -82,6 +82,11 @@ export interface ResolvedVertexTarget {
   readonly localVertex: number;
 }
 
+export interface NanitePagePoolOptions extends NaniteBankGeometryOptions {
+  /** Minimum feedback epochs a page must remain untouched before LRU eviction (default 2). */
+  readonly coldEpochAge?: number;
+}
+
 export interface NanitePageInstallOptions {
   readonly forceF32?: boolean;
   readonly clusterBounds?: Float32Array;
@@ -137,6 +142,7 @@ interface PageEntry {
   lruPrev: number;
   lruNext: number;
   inLru: boolean;
+  lastTouchedEpoch: number;
 }
 
 /**
@@ -147,16 +153,21 @@ export class NanitePagePool {
   readonly geometry: NaniteBankGeometry;
   bankRevision = 0;
   directoryRevision = 0;
+  /** Monotonic revision bumped ONLY when clusterDirectoryBuffer GPUBuffer identity changes on growth. */
+  directoryBackingRevision = 0;
 
   private readonly _banks: ChunkBankRecord[] = [];
   private readonly _clusterFreelist: SlotFreelist;
   private readonly _pageSlotFreelist: SlotFreelist;
   private readonly _pages: (PageEntry | undefined)[] = [];
+  private readonly _activeReservations = new WeakSet<ReservedPage>();
   private _lruHead = -1;
   private _lruTail = -1;
   private _residentPageCount = 0;
   private _evictions = 0;
   private _reclaimedBanks = 0;
+  private _currentEpoch = 0;
+  private readonly _coldEpochAge: number;
   private readonly _featurePairScratch = new Uint32Array(2);
   private _destroyed = false;
 
@@ -185,6 +196,7 @@ export class NanitePagePool {
   private constructor(
     readonly backend: WebGPUBackend,
     geometry: NaniteBankGeometry,
+    coldEpochAge: number,
     clusterDirectoryBacking: ManagedBufferBacking,
     overflowBacking: ManagedBufferBacking,
     overflowReadBacking: ManagedBufferBacking,
@@ -197,6 +209,7 @@ export class NanitePagePool {
     crossPipeline: PipelineHandle<GPUComputePipeline>
   ) {
     this.geometry = geometry;
+    this._coldEpochAge = coldEpochAge;
     this._clusterFreelist = new SlotFreelist(NANITE_INITIAL_CLUSTER_CAPACITY);
     this._pageSlotFreelist = new SlotFreelist(4096);
     this._clusterDirectoryBacking = clusterDirectoryBacking;
@@ -218,13 +231,17 @@ export class NanitePagePool {
 
   static async create(
     backend: WebGPUBackend,
-    options: NaniteBankGeometryOptions = {}
+    options: NanitePagePoolOptions = {}
   ): Promise<NanitePagePool> {
     const manager = backend.buffers;
     if (manager === undefined) {
       throw new Error('NanitePagePool requires an initialized Backend buffer manager.');
     }
     const geometry = computeBankGeometry(backend.device.limits, options);
+    const coldEpochAge =
+      options.coldEpochAge !== undefined && Number.isInteger(options.coldEpochAge) && options.coldEpochAge >= 1
+        ? options.coldEpochAge
+        : 2;
 
     const modules: ShaderModuleHandle[] = [];
     const pipelines: PipelineHandle<GPUComputePipeline>[] = [];
@@ -324,6 +341,7 @@ export class NanitePagePool {
       return new NanitePagePool(
         backend,
         geometry,
+        coldEpochAge,
         clusterDirectoryBacking,
         overflowBacking,
         overflowReadBacking,
@@ -511,8 +529,13 @@ export class NanitePagePool {
     }
 
     // 3. Reserve cluster directory slots and page slot (growing metadata tables if needed).
-    while (this._clusterFreelist.freeCount < clusterCount) {
-      this._growClusterDirectory();
+    try {
+      while (this._clusterFreelist.freeCount < clusterCount) {
+        this._growClusterDirectory();
+      }
+    } catch (error) {
+      rollbackChunks();
+      throw error;
     }
     const clusterSlots = new Uint32Array(clusterCount);
     let allocatedClusters = 0;
@@ -561,7 +584,7 @@ export class NanitePagePool {
       }
     }
 
-    return {
+    const reserved: ReservedPage = {
       owner,
       pageKey,
       pageSlot,
@@ -576,6 +599,8 @@ export class NanitePagePool {
       cullMode: options.cullMode ?? 1,
       blend: options.blend ?? false,
     };
+    this._activeReservations.add(reserved);
+    return reserved;
   }
 
   /**
@@ -899,9 +924,20 @@ export class NanitePagePool {
       const mapped = stagingBuffer.getMappedRange();
       try {
         this._populateStagingBytes(mapped, dirChunks, bankParamSlices, sameSlices, crossSlices);
-      } finally {
+      } catch (error) {
         stagingBuffer.unmap();
+        for (const backing of temporaryBackings) {
+          manager.releaseBacking(backing);
+        }
+        if (oldPendingBackings.length > 0) {
+          this._pendingOldDirectoryBackings.unshift(...oldPendingBackings);
+        }
+        for (const item of items) {
+          this._rollbackReservation(item.reserved);
+        }
+        throw error;
       }
+      stagingBuffer.unmap();
     }
 
     const rowBytes = NANITE_CLUSTER_RECORD_WORDS * 4;
@@ -1028,6 +1064,7 @@ export class NanitePagePool {
         const handles: ResidentPageHandle[] = new Array(items.length);
         for (let i = 0; i < items.length; i++) {
           const { reserved } = items[i]!;
+          this._activeReservations.delete(reserved);
           const handle: ResidentPageHandle = {
             owner: reserved.owner,
             pageKey: reserved.pageKey,
@@ -1044,6 +1081,7 @@ export class NanitePagePool {
             lruPrev: -1,
             lruNext: -1,
             inLru: false,
+            lastTouchedEpoch: this._currentEpoch > 0 ? this._currentEpoch : -1,
           };
           this._residentPageCount++;
           handles[i] = handle;
@@ -1100,6 +1138,9 @@ export class NanitePagePool {
           0;
         dirWords[wBase + 8] = reserved.pageSlot;
         dirWords[wBase + 9] = item.localCluster;
+        // Explicitly zero featureMeta / featureDataByteOffset so reused staging bytes never leak stale feature bits.
+        dirWords[wBase + 10] = 0;
+        dirWords[wBase + 11] = 0;
       }
     }
 
@@ -1164,12 +1205,62 @@ export class NanitePagePool {
     }
     handle.pinCount--;
     if (handle.pinCount === 0) {
-      this._appendLruTail(handle.pageSlot, entry);
+      // If this page is already cold relative to the active epoch, prepend it to the LRU head so
+      // eviction finds it in O(1) without getting stuck behind newer active-epoch entries.
+      if (this._currentEpoch > 0 && entry.lastTouchedEpoch <= this._currentEpoch - this._coldEpochAge) {
+        this._prependLruHead(handle.pageSlot, entry);
+      } else {
+        this._appendLruTail(handle.pageSlot, entry);
+      }
     }
+  }
+
+  /** Return true iff at least one unpinned resident page is cold enough to be evicted under the current epoch. */
+  hasEvictableColdPages(): boolean {
+    if (this._destroyed) {
+      return false;
+    }
+    let cursor = this._lruHead;
+    const coldLimit = this._currentEpoch - this._coldEpochAge;
+    while (cursor !== -1) {
+      const entry = this._pages[cursor]!;
+      if (this._currentEpoch === 0 || entry.lastTouchedEpoch <= coldLimit) {
+        return true;
+      }
+      cursor = entry.lruNext;
+    }
+    return false;
+  }
+
+  /** Return total chunks held by unpinned cold pages currently eligible for LRU eviction. */
+  coldEvictableChunkCount(): number {
+    if (this._destroyed) {
+      return 0;
+    }
+    let chunks = 0;
+    let cursor = this._lruHead;
+    const coldLimit = this._currentEpoch - this._coldEpochAge;
+    while (cursor !== -1) {
+      const entry = this._pages[cursor]!;
+      if (this._currentEpoch === 0 || entry.lastTouchedEpoch <= coldLimit) {
+        chunks += entry.handle.chunkIds.length;
+      }
+      cursor = entry.lruNext;
+    }
+    return chunks;
+  }
+
+  /** Advance the streaming feedback epoch so active viewport pages are protected against thrash eviction. */
+  advanceEpoch(): number {
+    this._currentEpoch++;
+    return this._currentEpoch;
   }
 
   touchPage(handle: ResidentPageHandle): void {
     const entry = this._requireLiveEntry(handle);
+    if (this._currentEpoch > 0) {
+      entry.lastTouchedEpoch = this._currentEpoch;
+    }
     if (handle.pinCount === 0 && entry.inLru) {
       this._unlinkLru(handle.pageSlot, entry);
       this._appendLruTail(handle.pageSlot, entry);
@@ -1247,19 +1338,29 @@ export class NanitePagePool {
     }
   }
 
+  /** Return true iff this exact ResidentPageHandle is still live and owns its page/cluster slots. */
+  isPageAlive(handle: ResidentPageHandle): boolean {
+    return !this._destroyed && this._pages[handle.pageSlot]?.handle === handle;
+  }
+
   /**
    * Update per-cluster on-demand MZFT feature binding metadata (reserved0/reserved1 at offset 40..48 B)
-   * directly in the live clusterDirectory GPU buffer.
+   * directly in the live clusterDirectory GPU buffer. When `ownerHandle` is supplied, writes are skipped
+   * if that exact physical installation was already released/reused.
    */
   writeClusterFeatureBindings(
     entries: readonly {
       readonly slot: number;
       readonly featureMeta: number;
       readonly featureDataByteOffset: number;
-    }[]
-  ): void {
+    }[],
+    ownerHandle?: ResidentPageHandle
+  ): boolean {
     if (this._destroyed || entries.length === 0) {
-      return;
+      return false;
+    }
+    if (ownerHandle !== undefined && !this.isPageAlive(ownerHandle)) {
+      return false;
     }
     const queue = this.backend.device.queue;
     const buf = this._clusterDirectoryBuffer;
@@ -1274,6 +1375,7 @@ export class NanitePagePool {
       pair[1] = entry.featureDataByteOffset >>> 0;
       queue.writeBuffer(buf, entry.slot * NANITE_CLUSTER_RECORD_WORDS * 4 + 40, pair);
     }
+    return true;
   }
 
   destroy(): void {
@@ -1321,6 +1423,9 @@ export class NanitePagePool {
   }
 
   private _rollbackReservation(reserved: ReservedPage): void {
+    if (!this._activeReservations.delete(reserved)) {
+      return;
+    }
     this._pageSlotFreelist.free(reserved.pageSlot);
     for (let i = 0; i < reserved.clusterSlots.length; i++) {
       this._clusterFreelist.free(reserved.clusterSlots[i]!);
@@ -1347,10 +1452,18 @@ export class NanitePagePool {
         return bank.index * this.geometry.chunksPerBank + local;
       }
     }
-    // Evict oldest unpinned LRU page and retry lowest-bank-first.
-    while (this._lruHead !== -1) {
-      const victimSlot = this._lruHead;
+    // Scan past active-epoch head entries to evict any cold unpinned pages (e.g. cold pages recently
+    // unpinned or interleaved behind active pages), while protecting pages touched in the current or
+    // immediately preceding feedback epoch against infinite pool thrashing.
+    let cursor = this._lruHead;
+    const coldLimit = this._currentEpoch - this._coldEpochAge;
+    while (cursor !== -1) {
+      const victimSlot = cursor;
       const victimEntry = this._pages[victimSlot]!;
+      cursor = victimEntry.lruNext;
+      if (this._currentEpoch > 0 && victimEntry.lastTouchedEpoch > coldLimit) {
+        continue;
+      }
       const victimHandle = victimEntry.handle;
       this.releasePage(victimHandle);
       victimHandle.owner.onPageEvicted(victimHandle.pageKey);
@@ -1409,6 +1522,13 @@ export class NanitePagePool {
     const oldCap = this._clusterFreelist.capacity;
     const newCap = oldCap * 2;
     const newBytes = newCap * NANITE_CLUSTER_RECORD_WORDS * 4;
+    const limits = this.backend.device.limits;
+    const maxStorageBytes = Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize);
+    if (newBytes > maxStorageBytes) {
+      throw new RangeError(
+        `Cluster directory growth (${newBytes} B) exceeds device storage binding limit (${maxStorageBytes} B).`
+      );
+    }
     const manager = this.backend.buffers!;
     const nextBacking = manager.tryCreateBacking({
       label: 'nanite unified cluster directory',
@@ -1429,6 +1549,19 @@ export class NanitePagePool {
     this._clusterDirectoryBuffer = nextBacking.resource.resource!;
     this._clusterFreelist.grow(newCap);
     this.directoryRevision++;
+    this.directoryBackingRevision++;
+  }
+
+  private _prependLruHead(pageSlot: number, entry: PageEntry): void {
+    entry.lruPrev = -1;
+    entry.lruNext = this._lruHead;
+    entry.inLru = true;
+    if (this._lruHead !== -1) {
+      this._pages[this._lruHead]!.lruPrev = pageSlot;
+    } else {
+      this._lruTail = pageSlot;
+    }
+    this._lruHead = pageSlot;
   }
 
   private _appendLruTail(pageSlot: number, entry: PageEntry): void {

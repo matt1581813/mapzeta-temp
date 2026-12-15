@@ -72,14 +72,29 @@ export interface NaniteHzbViewParams {
   readonly historyValid: boolean;
 }
 
-const CULL_UNIFORM_STRIDE = 512;
-const CULL_UNIFORM_SLICE_BYTES = 512;
+export interface NaniteExplodeCullParams {
+  readonly enabled: boolean;
+  readonly mode: 0 | 1 | 2;
+  readonly progress: number;
+  readonly radius: number;
+  readonly spin: number;
+  readonly scale: number;
+  readonly originEcef: readonly [number, number, number];
+  readonly upEcef: readonly [number, number, number];
+  readonly layerHeightScale: number;
+  readonly manualExpandMeters: number;
+}
+
+const CULL_UNIFORM_STRIDE = 768;
+const CULL_UNIFORM_SLICE_BYTES = 576;
 const HZB_BIN_UNIFORM_STRIDE = 256;
 const HZB_BIN_UNIFORM_SLICE_BYTES = 96;
 const WORK_ARENA_HEADER_WORDS = 32;
 export const NANITE_MAX_OUTLINE_CLUSTERS = 8192;
 const INITIAL_VISIBLE_INSTANCE_CAPACITY = 4096;
 const DEPTH_READ_SLOT_COUNT = 3;
+const WORK_ARENA_READBACK_WORDS = 24;
+const WORK_ARENA_READBACK_BYTES = WORK_ARENA_READBACK_WORDS * 4;
 const DEPTH_SHRINK_INITIAL_FRAMES = 8;
 const DEPTH_SHRINK_STEADY_FRAMES = 120;
 
@@ -89,10 +104,13 @@ interface DepthReadSlot {
   busy: boolean;
   encodedMainSteps: number;
   encodedPostSteps: number;
+  encodedNodeQueueCapacity: number;
+  encodedCandidateCapacity: number;
   maxMainSteps: number;
   maxPostSteps: number;
   rawDepth: number;
   hasStopDescent: boolean;
+  dynamicTraversal: boolean;
 }
 
 function writeMat4(floats: Float32Array, wordOffset: number, m: ArrayLike<number>): void {
@@ -128,6 +146,7 @@ export class NaniteCullPipeline {
   private readonly _binWordsBacking: ManagedBufferBacking;
   private _binnedRefsBacking: ManagedBufferBacking;
   private readonly _indirectArgsBacking: ManagedBufferBacking;
+  private readonly _dummyStyleArenaBacking: ManagedBufferBacking;
 
   private readonly _cullBytes = new ArrayBuffer(CULL_UNIFORM_SLICE_BYTES);
   private readonly _cullFloats = new Float32Array(this._cullBytes);
@@ -162,6 +181,10 @@ export class NaniteCullPipeline {
   private _pendingRawDepth = 1;
   private _pendingHasStopDescent = false;
   private _pendingHistoryValid = false;
+  private _pendingDynamicTraversal = false;
+  private _lastActiveInstanceRev = -1;
+  private _lastResidencyRev = -1;
+  private _lastSpatialTransformRev = -1;
   private _traversalRetryNeeded = false;
   private _traversalTruncationCount = 0;
 
@@ -171,6 +194,7 @@ export class NaniteCullPipeline {
   private _cachedSceneRev = -1;
   private _cachedCapRev = -1;
   private _cachedPyramidView: GPUTextureView | undefined;
+  private _cachedStyleArena: GPUBuffer | undefined;
 
   private _resetMainGroup: GPUBindGroup | undefined;
   private _resetBothQueuesGroup: GPUBindGroup;
@@ -227,6 +251,7 @@ export class NaniteCullPipeline {
     binWordsBacking: ManagedBufferBacking,
     binnedRefsBacking: ManagedBufferBacking,
     indirectArgsBacking: ManagedBufferBacking,
+    dummyStyleArenaBacking: ManagedBufferBacking,
     depthReadBackings: readonly ManagedBufferBacking[]
   ) {
     this.maxBins = maxBanks * NANITE_BINS_PER_BANK;
@@ -246,16 +271,20 @@ export class NaniteCullPipeline {
     this._binWordsBacking = binWordsBacking;
     this._binnedRefsBacking = binnedRefsBacking;
     this._indirectArgsBacking = indirectArgsBacking;
+    this._dummyStyleArenaBacking = dummyStyleArenaBacking;
     this._depthReadRing = depthReadBackings.map((backing) => ({
       backing,
       encoded: false,
       busy: false,
       encodedMainSteps: 0,
       encodedPostSteps: 0,
+      encodedNodeQueueCapacity: initialNodeQueueCapacity,
+      encodedCandidateCapacity: initialCandidateCapacity,
       maxMainSteps: 1,
       maxPostSteps: 1,
       rawDepth: 1,
       hasStopDescent: false,
+      dynamicTraversal: false,
     }));
     this._recomputeArenaOffsets();
 
@@ -436,6 +465,7 @@ export class NaniteCullPipeline {
           bufEntry(6, 'storage'),
           bufEntry(7, 'storage'),
           { binding: 8, visibility: 4, texture: { sampleType: 'unfilterable-float' } },
+          bufEntry(9, 'read-only-storage'),
         ],
       });
       const hzbBinLayout = await backend.bindGroupLayouts.getOrCreate({
@@ -644,8 +674,17 @@ export class NaniteCullPipeline {
         (maxBins * NANITE_PHASE_COUNT + NANITE_DISPATCH_RECORD_COUNT) * NANITE_INDIRECT_RECORD_BYTES,
         GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
       );
+      const dummyStyleArenaBacking = alloc(
+        'nanite cull dummy style arena',
+        16,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      );
       const depthReadBackings = Array.from({ length: DEPTH_READ_SLOT_COUNT }, () =>
-        alloc('nanite depth readback', 8, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST)
+        alloc(
+          'nanite depth readback',
+          WORK_ARENA_READBACK_BYTES,
+          GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
+        )
       );
 
       return new NaniteCullPipeline(
@@ -691,6 +730,7 @@ export class NaniteCullPipeline {
         binWordsBacking,
         binnedRefsBacking,
         indirectArgsBacking,
+        dummyStyleArenaBacking,
         depthReadBackings
       );
     } catch (error) {
@@ -762,6 +802,14 @@ export class NaniteCullPipeline {
     return this._postStepBudget;
   }
 
+  get nodeQueueCapacity(): number {
+    return this._nodeQueueCapacity;
+  }
+
+  get candidateCapacity(): number {
+    return this._candidateCapacity;
+  }
+
   get traversalTruncationCount(): number {
     return this._traversalTruncationCount;
   }
@@ -792,18 +840,49 @@ export class NaniteCullPipeline {
         continue;
       }
       slot.busy = true;
-      buf.mapAsync(1, 0, 8).then(
+      buf.mapAsync(1, 0, WORK_ARENA_READBACK_BYTES).then(
         () => {
           try {
             if (this._destroyed) {
               return;
             }
+            const w = new Uint32Array(buf.getMappedRange(0, WORK_ARENA_READBACK_BYTES));
+            const mainCandCount = w[3]!;
+            const postCandCount = w[7]!;
+            const occNodeCount = w[15]!;
+            const candOverflow = w[17]!;
+            const nodeQueueOverflow = w[18]!;
+            const occNodeOverflow = w[19]!;
+            if (candOverflow > 0 || nodeQueueOverflow > 0 || occNodeOverflow > 0) {
+              const reqCands =
+                candOverflow > 0
+                  ? Math.max(
+                      slot.encodedCandidateCapacity + candOverflow,
+                      mainCandCount,
+                      postCandCount
+                    )
+                  : this._candidateCapacity;
+              const reqNodes =
+                nodeQueueOverflow > 0 || occNodeOverflow > 0
+                  ? Math.max(slot.encodedNodeQueueCapacity * 2, occNodeCount + occNodeOverflow)
+                  : this._nodeQueueCapacity;
+              try {
+                if (this.ensureVisibleCapacity(this._visibleCapacity, reqNodes, reqCands)) {
+                  this._traversalRetryNeeded = true;
+                  this._mainWindowMax = 0;
+                  this._postWindowMax = 0;
+                  this._depthWindowFrames = 0;
+                  this._shrinkThreshold = DEPTH_SHRINK_STEADY_FRAMES;
+                }
+              } catch {
+                // Bound growth gracefully if device storage buffer limits are reached.
+              }
+            }
             if (slot.rawDepth !== this._lastRawDepth || slot.hasStopDescent !== this._lastHasStopDescent) {
               return;
             }
-            const w = new Uint32Array(buf.getMappedRange(0, 8));
-            const mainOut = w[0]!;
-            const postOut = w[1]!;
+            const mainOut = w[20]!;
+            const postOut = w[21]!;
             const mainTrunc = mainOut >= slot.encodedMainSteps;
             const postTrunc = postOut >= slot.encodedPostSteps;
             if (mainTrunc || postTrunc) {
@@ -819,6 +898,9 @@ export class NaniteCullPipeline {
               this._postWindowMax = 0;
               this._depthWindowFrames = 0;
               this._shrinkThreshold = DEPTH_SHRINK_STEADY_FRAMES;
+              return;
+            }
+            if (slot.dynamicTraversal) {
               return;
             }
             this._mainWindowMax = Math.max(this._mainWindowMax, mainOut + 1);
@@ -886,7 +968,17 @@ export class NaniteCullPipeline {
     }
 
     const allocated: ManagedBufferBacking[] = [];
+    const limits = this.backend.device.limits;
+    const maxStorageBytes = Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize);
     const create = (label: string, size: number, usage: GPUBufferUsageFlags): ManagedBufferBacking => {
+      if (size > maxStorageBytes) {
+        for (const b of allocated) {
+          this._manager.releaseBacking(b);
+        }
+        throw new RangeError(
+          `NaniteCullPipeline growth (${label}, ${size} B) exceeds device storage binding limit (${maxStorageBytes} B).`
+        );
+      }
       const res = this._manager.tryCreateBacking({ label, size, usage });
       if ('reason' in res) {
         for (const b of allocated) {
@@ -963,7 +1055,11 @@ export class NaniteCullPipeline {
     hzbParams: NaniteHzbViewParams,
     hasGlass: boolean,
     commitHistory = true,
-    hasOutlines = false
+    hasOutlines = false,
+    featureBoundExpandMeters = 0,
+    featureStyleArena?: GPUBuffer,
+    explodeCull?: NaniteExplodeCullParams,
+    spatialTransformRevision = 0
   ): void {
     this._requireAlive();
     if (scene.maxBins !== this.maxBins) {
@@ -993,7 +1089,12 @@ export class NaniteCullPipeline {
 
     this._ensureVisibleInstanceCapacity(activeCount);
     encoder.clearBuffer(this.hzbStateBuffer);
-    this._refreshBindGroups(pool, scene, pyramidView);
+    this._refreshBindGroups(
+      pool,
+      scene,
+      pyramidView,
+      featureStyleArena ?? this._dummyStyleArenaBacking.resource.resource!
+    );
 
     const queue = this.backend.device.queue;
     this._writeCullUniformSlice(
@@ -1008,7 +1109,9 @@ export class NaniteCullPipeline {
       commitHistory,
       queue,
       undefined,
-      hasOutlines
+      hasOutlines,
+      featureBoundExpandMeters,
+      explodeCull
     );
     this._writeHzbBinUniformSlice(0, 0, totalBins, queue);
 
@@ -1038,12 +1141,44 @@ export class NaniteCullPipeline {
     this._lastRawDepth = rawDepth;
     this._lastHasStopDescent = scene.hasStopDescent;
 
-    const mainSteps = hzbParams.historyValid ? Math.min(maxMainSteps, this._mainStepBudget) : maxMainSteps;
+    let cameraChanged = false;
+    if (view.currentCameraWC !== undefined) {
+      const dx = view.currentCameraWC.x - hzbParams.cameraWC.x;
+      const dy = view.currentCameraWC.y - hzbParams.cameraWC.y;
+      const dz = view.currentCameraWC.z - hzbParams.cameraWC.z;
+      if (dx * dx + dy * dy + dz * dz > 1e-6) {
+        cameraChanged = true;
+      }
+    }
+    if (!cameraChanged && view.currentRelativeViewProjection !== undefined) {
+      const a = view.currentRelativeViewProjection;
+      const b = hzbParams.relativeViewProjection;
+      for (let i = 0; i < 16; i++) {
+        if (Math.abs(a[i]! - b[i]!) > 1e-6) {
+          cameraChanged = true;
+          break;
+        }
+      }
+    }
+    const topologyChanged =
+      this._lastActiveInstanceRev !== -1 &&
+      (scene.activeInstanceRevision !== this._lastActiveInstanceRev ||
+        scene.residencyRevision !== this._lastResidencyRev);
+    const spatialChanged =
+      this._lastSpatialTransformRev !== -1 && spatialTransformRevision !== this._lastSpatialTransformRev;
+    this._lastActiveInstanceRev = scene.activeInstanceRevision;
+    this._lastResidencyRev = scene.residencyRevision;
+    this._lastSpatialTransformRev = spatialTransformRevision;
+    const dynamicTraversal = cameraChanged || topologyChanged || spatialChanged;
+
+    const mainSteps =
+      hzbParams.historyValid && !dynamicTraversal ? Math.min(maxMainSteps, this._mainStepBudget) : maxMainSteps;
     this._pendingMainSteps = mainSteps;
     this._pendingMaxMainSteps = maxMainSteps;
     this._pendingRawDepth = rawDepth;
     this._pendingHasStopDescent = scene.hasStopDescent;
     this._pendingHistoryValid = hzbParams.historyValid;
+    this._pendingDynamicTraversal = dynamicTraversal;
 
     const pass = encoder.beginComputePass({ label: 'nanite.mainCull' });
     pass.setPipeline(this._resetMainPipeline.pipeline!);
@@ -1100,7 +1235,10 @@ export class NaniteCullPipeline {
     hzbParams: NaniteHzbViewParams,
     hasGlass: boolean,
     clearGlassArgs: boolean,
-    commitHistory = true
+    commitHistory = true,
+    featureBoundExpandMeters = 0,
+    featureStyleArena?: GPUBuffer,
+    explodeCull?: NaniteExplodeCullParams
   ): void {
     this._requireAlive();
     const totalBins = Math.min(this.maxBins, pool.banks.length * NANITE_BINS_PER_BANK);
@@ -1113,7 +1251,12 @@ export class NaniteCullPipeline {
     }
 
     this._validateCullView(view);
-    this._refreshBindGroups(pool, scene, pyramidView);
+    this._refreshBindGroups(
+      pool,
+      scene,
+      pyramidView,
+      featureStyleArena ?? this._dummyStyleArenaBacking.resource.resource!
+    );
     const queue = this.backend.device.queue;
     this._writeCullUniformSlice(
       CULL_UNIFORM_STRIDE,
@@ -1126,7 +1269,10 @@ export class NaniteCullPipeline {
       hasGlass,
       commitHistory,
       queue,
-      hzb
+      hzb,
+      false,
+      featureBoundExpandMeters,
+      explodeCull
     );
     this._writeHzbBinUniformSlice(HZB_BIN_UNIFORM_STRIDE, 1, totalBins, queue, hzb, hasGlass);
     if (!hasGlass && clearGlassArgs) {
@@ -1141,7 +1287,10 @@ export class NaniteCullPipeline {
     const binWg = Math.ceil(totalBins / 64);
     const rawDepth = Math.max(1, scene.maxHierarchyDepth);
     const maxPostSteps = Math.max(1, Math.min(NANITE_MAX_TRAVERSAL_DISPATCHES, rawDepth));
-    const postSteps = this._pendingHistoryValid ? Math.min(maxPostSteps, this._postStepBudget) : maxPostSteps;
+    const postSteps =
+      this._pendingHistoryValid && !this._pendingDynamicTraversal
+        ? Math.min(maxPostSteps, this._postStepBudget)
+        : maxPostSteps;
 
     const pass = encoder.beginComputePass({ label: 'nanite.postCullAndGlass' });
     hzb.encodeBuild(pass);
@@ -1188,14 +1337,23 @@ export class NaniteCullPipeline {
     if (this._pendingMainSteps > 0) {
       const slot = this._depthReadRing.find((entry) => !entry.encoded && !entry.busy);
       if (slot !== undefined) {
-        encoder.copyBufferToBuffer(this.workArenaBuffer, 20 * 4, slot.backing.resource.resource!, 0, 8);
+        encoder.copyBufferToBuffer(
+          this.workArenaBuffer,
+          0,
+          slot.backing.resource.resource!,
+          0,
+          WORK_ARENA_READBACK_BYTES
+        );
         slot.encoded = true;
         slot.encodedMainSteps = this._pendingMainSteps;
         slot.encodedPostSteps = postSteps;
+        slot.encodedNodeQueueCapacity = this._nodeQueueCapacity;
+        slot.encodedCandidateCapacity = this._candidateCapacity;
         slot.maxMainSteps = this._pendingMaxMainSteps;
         slot.maxPostSteps = maxPostSteps;
         slot.rawDepth = this._pendingRawDepth;
         slot.hasStopDescent = this._pendingHasStopDescent;
+        slot.dynamicTraversal = this._pendingDynamicTraversal;
       }
       this._pendingMainSteps = 0;
     }
@@ -1239,6 +1397,7 @@ export class NaniteCullPipeline {
     this._manager.releaseBacking(this._binWordsBacking);
     this._manager.releaseBacking(this._binnedRefsBacking);
     this._manager.releaseBacking(this._indirectArgsBacking);
+    this._manager.releaseBacking(this._dummyStyleArenaBacking);
     for (const slot of this._depthReadRing) {
       slot.encoded = false;
       this._manager.releaseBacking(slot.backing);
@@ -1280,9 +1439,17 @@ export class NaniteCullPipeline {
     while (nextCap < requiredInstances) {
       nextCap *= 2;
     }
+    const nextBytes = (16 + nextCap * NANITE_VISIBLE_INSTANCE_WORDS) * 4;
+    const limits = this.backend.device.limits;
+    const maxStorageBytes = Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize);
+    if (nextBytes > maxStorageBytes) {
+      throw new RangeError(
+        `Visible instances growth (${nextBytes} B) exceeds device storage binding limit (${maxStorageBytes} B).`
+      );
+    }
     const nextBacking = this._manager.tryCreateBacking({
       label: 'nanite visible instances',
-      size: (16 + nextCap * NANITE_VISIBLE_INSTANCE_WORDS) * 4,
+      size: nextBytes,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
     if ('reason' in nextBacking) {
@@ -1306,6 +1473,7 @@ export class NaniteCullPipeline {
     this._clusterCullGroup = undefined;
     this._hzbBinGroup = undefined;
     this._cachedPyramidView = undefined;
+    this._cachedStyleArena = undefined;
   }
 
   private _validateCullView(view: NaniteCullViewInput): void {
@@ -1339,7 +1507,9 @@ export class NaniteCullPipeline {
     commitHistory: boolean,
     queue: GPUQueue,
     hzb?: NaniteHzbPyramid,
-    hasOutlines = false
+    hasOutlines = false,
+    featureBoundExpandMeters = 0,
+    explodeCull?: NaniteExplodeCullParams
   ): void {
     const cam = view.cameraPositionWC;
     encodePositionHighLow(cam.x, cam.y, cam.z, this._camHigh, this._camLow);
@@ -1449,8 +1619,34 @@ export class NaniteCullPipeline {
     }
     cw[124] = this._outlineRefsWord;
     cw[125] = NANITE_MAX_OUTLINE_CLUSTERS;
-    cw[126] = 0;
+    cf[126] = featureBoundExpandMeters > 0 ? featureBoundExpandMeters : 0;
     cw[127] = 0;
+
+    if (explodeCull !== undefined && explodeCull.enabled && explodeCull.progress > 0) {
+      cf[128] = explodeCull.originEcef[0] - cam.x;
+      cf[129] = explodeCull.originEcef[1] - cam.y;
+      cf[130] = explodeCull.originEcef[2] - cam.z;
+      cf[131] = Math.max(explodeCull.layerHeightScale, 1.0);
+      cf[132] = explodeCull.upEcef[0];
+      cf[133] = explodeCull.upEcef[1];
+      cf[134] = explodeCull.upEcef[2];
+      cf[135] = explodeCull.progress;
+      cf[136] = Math.max(explodeCull.radius, 0);
+      cf[137] = explodeCull.spin;
+      cf[138] = explodeCull.scale;
+      cf[139] = Math.max(explodeCull.manualExpandMeters, 0);
+      cw[140] = 1;
+      cw[141] = explodeCull.mode >>> 0;
+      cw[142] = 0;
+      cw[143] = 0;
+    } else {
+      cf.fill(0, 128, 139);
+      cf[139] = explodeCull !== undefined ? Math.max(explodeCull.manualExpandMeters, 0) : 0;
+      cw[140] = 0;
+      cw[141] = 0;
+      cw[142] = 0;
+      cw[143] = 0;
+    }
 
     queue.writeBuffer(this._cullUniformBacking.resource.resource!, bufferOffset, this._cullBytes);
   }
@@ -1489,12 +1685,13 @@ export class NaniteCullPipeline {
   private _refreshBindGroups(
     pool: NanitePagePool,
     scene: NaniteSceneTable,
-    pyramidView: GPUTextureView
+    pyramidView: GPUTextureView,
+    styleArena: GPUBuffer
   ): void {
     const baseSame =
       this._cachedPool === pool &&
       this._cachedScene === scene &&
-      this._cachedPoolRev === pool.directoryRevision &&
+      this._cachedPoolRev === pool.directoryBackingRevision &&
       this._cachedSceneRev === scene.bindingRevision &&
       this._cachedCapRev === this._capacityRevision;
     const device = this.backend.device;
@@ -1549,9 +1746,10 @@ export class NaniteCullPipeline {
       this._nodeCullBAGroup = undefined;
       this._clusterCullGroup = undefined;
       this._cachedPyramidView = undefined;
+      this._cachedStyleArena = undefined;
       this._cachedPool = pool;
       this._cachedScene = scene;
-      this._cachedPoolRev = pool.directoryRevision;
+      this._cachedPoolRev = pool.directoryBackingRevision;
       this._cachedSceneRev = scene.bindingRevision;
       this._cachedCapRev = this._capacityRevision;
     }
@@ -1560,8 +1758,7 @@ export class NaniteCullPipeline {
       this._cachedPyramidView !== pyramidView ||
       this._instCullGroup === undefined ||
       this._nodeCullABGroup === undefined ||
-      this._nodeCullBAGroup === undefined ||
-      this._clusterCullGroup === undefined
+      this._nodeCullBAGroup === undefined
     ) {
       const visInstBuf = this._visibleInstancesBacking.resource.resource!;
       const qA = this._nodeQueueABacking.resource.resource!;
@@ -1601,7 +1798,12 @@ export class NaniteCullPipeline {
 
       this._nodeCullABGroup = makeNodeGroup(qA, qB, 'nanite node cull A->B');
       this._nodeCullBAGroup = makeNodeGroup(qB, qA, 'nanite node cull B->A');
+      this._clusterCullGroup = undefined;
+      this._cachedPyramidView = pyramidView;
+    }
 
+    if (this._clusterCullGroup === undefined || this._cachedStyleArena !== styleArena) {
+      const visInstBuf = this._visibleInstancesBacking.resource.resource!;
       this._clusterCullGroup = device.createBindGroup({
         label: 'nanite cluster cull group',
         layout: this._clusterCullLayout.layout,
@@ -1615,9 +1817,10 @@ export class NaniteCullPipeline {
           { binding: 6, resource: { buffer: this.hzbStateBuffer } },
           { binding: 7, resource: { buffer: scene.selectionStateBuffer } },
           { binding: 8, resource: pyramidView },
+          { binding: 9, resource: { buffer: styleArena } },
         ],
       });
-      this._cachedPyramidView = pyramidView;
+      this._cachedStyleArena = styleArena;
     }
   }
 }

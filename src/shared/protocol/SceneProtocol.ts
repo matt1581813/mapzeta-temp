@@ -26,8 +26,10 @@ import type { ResourceEnvironmentOptions } from '../data/ResourceAddress.js';
 import { readModelCreateConfiguration, readModelTransformPatch, readModelSnapshot } from './ModelProtocol.js';
 import type { ModelCreateConfiguration, ModelTransformPatch, ModelSnapshot } from './ModelProtocol.js';
 import {
+  readModelExplodeOptions,
   readModelFeatureStyleEntries,
   readModelStyleTargets,
+  type NormalizedModelExplodeOptions,
   type NormalizedModelFeatureStyleEntry,
   type NormalizedModelStyleTarget,
 } from './ModelStyleProtocol.js';
@@ -81,7 +83,8 @@ import type { AntiAliasingSnapshot } from '../postProcess/AntiAliasingConfigurat
 /** Version23 confirms the actual loading-window ratio;Resource protocol remains independent. */
 /** Version29 adds bounded non-temporal clouds to environment configuration. */
 /** Version33 adds incremental per-model/component/primitive/feature style and outline commands. */
-export const SCENE_PROTOCOL_VERSION = 33;
+/** Version34 adds per-feature local transforms and GPU explode effect commands. */
+export const SCENE_PROTOCOL_VERSION = 34;
 
 /** Normalized drawing-buffer dimensions and linear RGBA clear color. */
 export interface SurfaceConfiguration {
@@ -155,6 +158,10 @@ export type SceneOperation =
       readonly type: 'clearModelFeatureStyles';
       readonly targets?: readonly NormalizedModelStyleTarget[] | undefined;
       readonly modelId?: number | undefined;
+    }
+  | {
+      readonly type: 'setModelExplodeEffect';
+      readonly options: NormalizedModelExplodeOptions | null;
     }
   | { readonly type: 'configureGlobe'; readonly patch: GlobePatch }
   | { readonly type: 'removeGlobe' }
@@ -423,6 +430,11 @@ export function readSceneMessage(value: unknown): SceneMessage {
         ...(targets === undefined ? {} : { targets }),
       } as SceneCommand;
     }
+    case 'setModelExplodeEffect':
+      return {
+        ...(value as SceneCommand),
+        options: readModelExplodeOptions(record.options),
+      } as SceneCommand;
     case 'configureGlobe':
       return { ...(value as SceneCommand), patch: readGlobePatch(record.patch) } as SceneCommand;
     case 'removeGlobe':

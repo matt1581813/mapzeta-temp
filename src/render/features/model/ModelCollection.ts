@@ -1,9 +1,11 @@
 import { readTileFeatureDescriptor, tilePickResolver } from '../virtualGeometry/mztt/MzttPick.js';
 import { propertyRow } from '../../../shared/data/GltfProperties.js';
 import type {
+  NormalizedModelExplodeOptions,
   NormalizedModelFeatureStyleEntry,
   NormalizedModelStyleTarget,
 } from '../../../shared/protocol/ModelStyleProtocol.js';
+import { GltfFeatureTransformPass } from './GltfFeatureTransformPass.js';
 import {
   GltfStyleController,
   type GltfOutlineDrawItem,
@@ -16,7 +18,7 @@ import type { OcclusionPass, OcclusionBatch } from '../occlusion/OcclusionPass.j
 import { NativeGlassOit } from '../virtualGeometry/NativeGlassOit.js';
 import type { SceneDepthSnapshot } from '../../pipeline/contracts/SceneDepth.js';
 import { encodePositionHighLow } from '../../gpu/coordinates/encodePositionHighLow.js';
-import { BoundingSphere, Cartesian3, Matrix4 } from '@cesium/core';
+import { BoundingSphere, Cartesian3, Ellipsoid, Matrix4 } from '@cesium/core';
 import type {
   ModelCreateConfiguration,
   ModelSnapshot,
@@ -54,6 +56,7 @@ interface Geometry {
   readonly propertyTable?: ModelGeometryData['propertyTable'];
   readonly featureIds?: Uint32Array<ArrayBuffer> | undefined;
   readonly cpuIndices?: Uint16Array<ArrayBuffer> | Uint32Array<ArrayBuffer> | undefined;
+  readonly vertexCount: number;
   readonly positions: GPUBuffer;
   readonly indices: GPUBuffer;
   readonly indexFormat: GPUIndexFormat;
@@ -135,6 +138,7 @@ export class ModelCollection implements SceneGeometryWork {
   private _oitStage: NativeGlassOit | undefined;
   private _oitPreparing: Promise<NativeGlassOit> | undefined;
   private _oitActive = false;
+  private _oitIdleFrames = 0;
   private _unified: NaniteUnifiedRuntime | undefined;
   private _unifiedPreparing: Promise<NaniteUnifiedRuntime> | undefined;
   private _unifiedActive = false;
@@ -143,6 +147,14 @@ export class ModelCollection implements SceneGeometryWork {
   private readonly _gltfOutlineDraws: GltfOutlineDrawItem[] = [];
   private _outlinePass: SelectionOutlinePass | undefined;
   private _outlinePreparing: Promise<SelectionOutlinePass> | undefined;
+  private _explodeOptions: NormalizedModelExplodeOptions | undefined;
+  private _explodeOriginEcef: readonly [number, number, number] = [0, 0, 0];
+  private _explodeUpEcef: readonly [number, number, number] = [0, 0, 1];
+  private _explodeLayerScale = 180;
+  private _gltfTransformPass: GltfFeatureTransformPass | undefined;
+  private _gltfTransformPreparing: Promise<GltfFeatureTransformPass> | undefined;
+  private _gltfTransformMoved = false;
+  private _gltfStyleMutated = false;
   hasOcclusionCandidates = false;
   primitiveOccluder: IndexedDraw | undefined;
   private readonly _primitiveFrame: Instance[] = [];
@@ -402,6 +414,8 @@ export class ModelCollection implements SceneGeometryWork {
       return this._snapshot(entry);
     }
     this._place(entry, next);
+    this._gltfTransformPass?.invalidateModelPlacement(id);
+    this._refreshExplodeFrame();
     if (next.show !== entry.configuration.show) {
       for (const draw of entry.draws) {
         draw.materialToken = {};
@@ -481,13 +495,17 @@ export class ModelCollection implements SceneGeometryWork {
         }
         continue;
       }
-      if (entry.primitiveBatch) {
+      const gltfTransformed = this._gltfTransformPass?.hasModel(entry.id) === true;
+      if (entry.primitiveBatch && !gltfTransformed) {
         this._primitiveFrame.push(entry);
       }
       if (this._outlineGroups.hasActiveOutlines && entry.draws.length > 0) {
         this._gltfStyles.collectOutlineDraws(entry.draws, this._gltfOutlineDraws);
       }
       for (const draw of entry.draws) {
+        if (gltfTransformed) {
+          draw.command.indirect = undefined;
+        }
         if (draw.viewRevision !== this._viewUniforms!.revision) {
           // Keep the original Float64 View*linear product; narrowing occurs only in the existing packer.
           Matrix4.multiply(
@@ -513,14 +531,16 @@ export class ModelCollection implements SceneGeometryWork {
         if (draw.styleTranslucent) {
           hasGltfOit = true;
         }
-        const sphere = draw.command.primitiveOcclusion!.sphere;
-        const distanceSquared = Cartesian3.distanceSquared(sphere.center, view.positionWC);
-        const coverage = (sphere.radius * sphere.radius) / Math.max(distanceSquared, 1e-20);
-        if (coverage > largestCoverage) {
-          largestCoverage = coverage;
-          this.primitiveOccluder = draw.command;
+        if (!gltfTransformed) {
+          const sphere = draw.command.primitiveOcclusion!.sphere;
+          const distanceSquared = Cartesian3.distanceSquared(sphere.center, view.positionWC);
+          const coverage = (sphere.radius * sphere.radius) / Math.max(distanceSquared, 1e-20);
+          if (coverage > largestCoverage) {
+            largestCoverage = coverage;
+            this.primitiveOccluder = draw.command;
+          }
+          primitiveCount++;
         }
-        primitiveCount++;
         this._commands.push(draw.command);
       }
     }
@@ -545,6 +565,7 @@ export class ModelCollection implements SceneGeometryWork {
       this._commands.push(draw);
     }
     if (this._oitActive) {
+      this._oitIdleFrames = 0;
       let write = 0;
       for (const draw of this._commands) {
         if (draw.glassWinding === undefined) {
@@ -554,7 +575,9 @@ export class ModelCollection implements SceneGeometryWork {
         }
       }
       this._commands.length = write;
-    } else {
+    } else if (++this._oitIdleFrames >= 120) {
+      // Hysteresis grace window avoids thrashing ~132 MiB OIT screen buffers when glass briefly leaves the frustum.
+      this._oitIdleFrames = 0;
       this._oitStage?.releaseScreen();
     }
     return this._commands;
@@ -618,6 +641,13 @@ export class ModelCollection implements SceneGeometryWork {
   }
   get clusterOcclusionRevision(): number | undefined {
     return this._unifiedActive ? this._unified!.clusterOcclusionRevision : undefined;
+  }
+  get hasDynamicTransformMotion(): boolean {
+    return (
+      (this._unifiedActive && this._unified!.hasDynamicTransformMotion) ||
+      this._gltfTransformMoved ||
+      this._gltfStyleMutated
+    );
   }
   get depthContentRevision(): number {
     return this._drawsRevision + (this.clusterOcclusionRevision ?? 0);
@@ -701,7 +731,7 @@ export class ModelCollection implements SceneGeometryWork {
       this._unified!.encodeGlass(pass, format, this._oitStage.collectBindGroup, temporal);
     }
     pass.end();
-    stage.resolve(encoder, temporal?.history);
+    stage.resolve(encoder, temporal?.history, this.hasDynamicTransformMotion);
   }
 
   encodeOverlay(
@@ -724,10 +754,20 @@ export class ModelCollection implements SceneGeometryWork {
     );
   }
 
-  /** Visible Native owners encode their selection before the original shared surface pass. */
+  /** Visible Native owners encode their selection and GPU per-feature transforms before the shared surface pass. */
   encode(encoder: GPUCommandEncoder): void {
+    this._gltfTransformMoved = false;
     if (this._unifiedActive) {
       this._unified!.encode(encoder);
+    }
+    if (this._gltfTransformPass !== undefined && this._gltfTransformPass.activeModelCount > 0) {
+      this._gltfTransformMoved = this._gltfTransformPass.encode(
+        encoder,
+        this._explodeOptions,
+        this._explodeOriginEcef,
+        this._explodeUpEcef,
+        this._explodeLayerScale
+      );
     }
   }
 
@@ -743,15 +783,41 @@ export class ModelCollection implements SceneGeometryWork {
   }
 
   settle(submitted: boolean): void {
+    this._gltfStyleMutated = false;
     if (this._unifiedActive) {
       this._unified!.settle(submitted);
     }
+    this._oitStage?.settle(submitted);
+    this._gltfTransformPass?.settle();
     if (submitted) {
       for (const loader of this._loaders.values()) {
         loader.notifyFrameSubmitted();
       }
     }
     this._mzttGlassFrame.length = 0;
+  }
+
+  /** Configure scene-wide GPU explode effect across both unified Nanite tiles and ordinary static glTF models. */
+  async setExplodeEffect(options: NormalizedModelExplodeOptions | undefined): Promise<void> {
+    if (this._closed) {
+      throw new Error('Model collection is destroyed.');
+    }
+    this._explodeOptions = options;
+    this._computeExplodeFrame();
+    if (this._unified !== undefined) {
+      await this._unified.setExplodeEffect(
+        options,
+        this._explodeOriginEcef,
+        this._explodeUpEcef,
+        this._explodeLayerScale
+      );
+    }
+    for (const entry of Array.from(this._instances.values())) {
+      if (entry.mztt !== undefined || entry.status !== 'ready') {
+        continue;
+      }
+      await this._syncGltfTransforms(entry, false);
+    }
   }
   /** Registered models share one scene-linear SDR surface. */
   /**
@@ -881,6 +947,109 @@ export class ModelCollection implements SceneGeometryWork {
       await this._ensureOutlinePass();
       this._backend.setGeometryWork(this);
     }
+    this._gltfStyleMutated = true;
+    await this._syncGltfTransforms(entry);
+  }
+
+  private _computeExplodeFrame(): void {
+    const filterIds = this._explodeOptions?.modelIds;
+    let combined: BoundingSphere | undefined;
+    for (const entry of this._instances.values()) {
+      if (entry.bounds === undefined) {
+        continue;
+      }
+      if (filterIds !== undefined && !filterIds.includes(entry.id)) {
+        continue;
+      }
+      combined =
+        combined === undefined
+          ? BoundingSphere.clone(entry.bounds)
+          : BoundingSphere.union(combined, entry.bounds, combined);
+    }
+    if (combined === undefined) {
+      for (const entry of this._instances.values()) {
+        if (entry.bounds === undefined) {
+          continue;
+        }
+        combined =
+          combined === undefined
+            ? BoundingSphere.clone(entry.bounds)
+            : BoundingSphere.union(combined, entry.bounds, combined);
+      }
+    }
+    const originVec =
+      this._explodeOptions?.origin !== undefined
+        ? new Cartesian3(
+            this._explodeOptions.origin[0],
+            this._explodeOptions.origin[1],
+            this._explodeOptions.origin[2]
+          )
+        : combined !== undefined
+          ? combined.center
+          : Cartesian3.ZERO;
+    this._explodeOriginEcef = [originVec.x, originVec.y, originVec.z];
+    if (Cartesian3.magnitude(originVec) > 1000) {
+      const n = Ellipsoid.WGS84.geodeticSurfaceNormal(originVec, new Cartesian3());
+      this._explodeUpEcef = n !== undefined ? [n.x, n.y, n.z] : [0, 0, 1];
+    } else {
+      this._explodeUpEcef = [0, 0, 1];
+    }
+    this._explodeLayerScale = combined !== undefined ? Math.max(0.5, combined.radius * 0.65) : 180;
+  }
+
+  private _refreshExplodeFrame(): void {
+    this._computeExplodeFrame();
+    this._unified?.updateExplodeFrame(
+      this._explodeOriginEcef,
+      this._explodeUpEcef,
+      this._explodeLayerScale
+    );
+  }
+
+  private async _ensureGltfTransformPass(): Promise<GltfFeatureTransformPass> {
+    if (this._gltfTransformPass !== undefined) {
+      return this._gltfTransformPass;
+    }
+    this._gltfTransformPreparing ??= GltfFeatureTransformPass.create(this._backend).catch((error) => {
+      this._gltfTransformPreparing = undefined;
+      throw error;
+    });
+    const pass = await this._gltfTransformPreparing;
+    if (this._closed) {
+      pass.destroy();
+      throw new Error('Model collection is destroyed.');
+    }
+    this._gltfTransformPass = pass;
+    return pass;
+  }
+
+  private async _syncGltfTransforms(entry: Instance, updateManual = true): Promise<void> {
+    if (entry.mztt !== undefined || entry.draws.length === 0) {
+      return;
+    }
+    const wantsExplode =
+      this._explodeOptions?.enabled === true &&
+      (this._explodeOptions.modelIds === undefined || this._explodeOptions.modelIds.includes(entry.id));
+    const hasManual = this._gltfStyles.hasModelManualTransforms(entry.id);
+    if (!wantsExplode && !hasManual) {
+      this._gltfTransformPass?.removeModel(entry.id);
+      return;
+    }
+    const wasActive = this._gltfTransformPass?.hasModel(entry.id) === true;
+    if (wasActive && !updateManual) {
+      return;
+    }
+    const pass = await this._ensureGltfTransformPass();
+    if (this._instances.get(entry.id) !== entry || this._closed) {
+      return;
+    }
+    pass.ensureModel(entry.id, entry.draws);
+    if (!wasActive || updateManual) {
+      pass.setManualOverrides(entry.id, (_idx, draw, fid) =>
+        this._gltfStyles.resolveManualTransform(entry.id, draw.data as ModelDrawData, fid)
+      );
+    }
+    this._backend.setGeometryWork(this);
   }
 
   private async _ensureOutlinePass(): Promise<void> {
@@ -891,18 +1060,35 @@ export class ModelCollection implements SceneGeometryWork {
       this._outlinePreparing = undefined;
       throw error;
     });
-    this._outlinePass = await this._outlinePreparing;
+    const outline = await this._outlinePreparing;
+    if (this._closed) {
+      if (this._outlinePass !== outline) {
+        outline.destroy();
+      }
+      return;
+    }
+    this._outlinePass = outline;
   }
 
   private async _ensureGlassOit(withUnifiedGlass: boolean): Promise<void> {
+    if (this._closed) {
+      return;
+    }
     if (this._oitStage === undefined) {
       this._oitPreparing ??= NativeGlassOit.create(this._backend).catch((error) => {
         this._oitPreparing = undefined;
         throw error;
       });
-      this._oitStage = await this._oitPreparing;
+      const stage = await this._oitPreparing;
+      if (this._closed) {
+        if (this._oitStage !== stage) {
+          stage.destroy();
+        }
+        return;
+      }
+      this._oitStage = stage;
     }
-    if (withUnifiedGlass && this._unified !== undefined) {
+    if (withUnifiedGlass && this._unified !== undefined && !this._closed) {
       await this._unified.prepareGlass();
     }
   }
@@ -1032,7 +1218,27 @@ export class ModelCollection implements SceneGeometryWork {
     }
     await this._unified?.destroy();
     this._unified = undefined;
+    if (this._gltfTransformPreparing !== undefined) {
+      await this._gltfTransformPreparing.catch(() => undefined);
+    }
+    this._gltfTransformPass?.destroy();
+    this._gltfTransformPass = undefined;
+    if (this._oitPreparing !== undefined) {
+      const lateOit = await this._oitPreparing.catch(() => undefined);
+      if (lateOit !== undefined && lateOit !== this._oitStage) {
+        lateOit.destroy();
+      }
+      this._oitPreparing = undefined;
+    }
     this._oitStage?.destroy();
+    this._oitStage = undefined;
+    if (this._outlinePreparing !== undefined) {
+      const lateOutline = await this._outlinePreparing.catch(() => undefined);
+      if (lateOutline !== undefined && lateOutline !== this._outlinePass) {
+        lateOutline.destroy();
+      }
+      this._outlinePreparing = undefined;
+    }
     this._outlinePass?.destroy();
     this._outlinePass = undefined;
     this._gltfStyles.destroy();
@@ -1117,6 +1323,16 @@ export class ModelCollection implements SceneGeometryWork {
           })));
           installSignal.throwIfAborted();
           runtime.setColorScale(this._colorScale);
+          if (this._explodeOptions !== undefined) {
+            this._computeExplodeFrame();
+            await runtime.setExplodeEffect(
+              this._explodeOptions,
+              this._explodeOriginEcef,
+              this._explodeUpEcef,
+              this._explodeLayerScale
+            );
+            installSignal.throwIfAborted();
+          }
           if (clusteredGlass) {
             await this._ensureGlassOit(true);
           }
@@ -1133,9 +1349,16 @@ export class ModelCollection implements SceneGeometryWork {
             signal: installSignal,
             prepareIndexedGlass: this._prepareMzttDetailSurface,
           });
-          this._backend.setGeometryWork(this);
-          this._drawsRevision++;
-          await this._replayPendingStyleOps(entry);
+          try {
+            this._backend.setGeometryWork(this);
+            this._drawsRevision++;
+            this._refreshExplodeFrame();
+            await this._replayPendingStyleOps(entry);
+            installSignal.throwIfAborted();
+          } catch (error) {
+            await tile.destroy();
+            throw error;
+          }
           return { ...tile, glassBounds: sphere, clusteredGlass };
         },
         (error) => {
@@ -1289,9 +1512,17 @@ export class ModelCollection implements SceneGeometryWork {
       }
       entry.current = undefined;
       entry.status = 'ready';
+      this._refreshExplodeFrame();
       await this._replayPendingStyleOps(entry);
       if (this._instances.get(entry.id) !== entry) {
         return;
+      }
+      if (this._explodeOptions?.enabled) {
+        this._gltfStyleMutated = true;
+    await this._syncGltfTransforms(entry);
+        if (this._instances.get(entry.id) !== entry) {
+          return;
+        }
       }
       entry.revision++;
       this._notify(this._snapshot(entry));
@@ -1358,7 +1589,7 @@ export class ModelCollection implements SceneGeometryWork {
       execute: () => {
         positions = this._backend.createBufferResource({
           size: Math.ceil(data.positions.byteLength / 4) * 4,
-          usage: GPUBufferUsage.VERTEX,
+          usage: GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE,
           mappedAtCreation: true,
         });
         entry.buffers.push(positions);
@@ -1399,6 +1630,7 @@ export class ModelCollection implements SceneGeometryWork {
       propertyTable: data.propertyTable,
       featureIds: data.featureIds,
       cpuIndices: data.featureIds === undefined ? undefined : data.indices,
+      vertexCount: Math.floor(data.positions.length / 3),
       positions,
       indices,
       indexFormat: data.indices instanceof Uint16Array ? 'uint16' : 'uint32',
@@ -1604,6 +1836,7 @@ export class ModelCollection implements SceneGeometryWork {
    */
   private _release(entry: Instance): void {
     this._commands.length = 0;
+    this._gltfTransformPass?.removeModel(entry.id);
     this._gltfStyles.removeModel(entry.id);
     for (const draw of entry.draws) {
       draw.retired = true;

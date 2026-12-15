@@ -2,8 +2,10 @@ import { defaultAssetLoaderGroup, type AssetLoaderGroup } from '../shared/assets
 import { readModelOptions } from '../shared/protocol/ModelProtocol.js';
 import type { ModelOptions, ModelSnapshot } from '../shared/protocol/ModelProtocol.js';
 import {
+  readModelExplodeOptions,
   readModelFeatureStyleEntries,
   readModelStyleTargets,
+  type ModelExplodeOptions,
   type ModelFeatureStyleEntry,
   type ModelStyleTarget,
 } from '../shared/protocol/ModelStyleProtocol.js';
@@ -103,6 +105,14 @@ export class ModelCollectionHandle {
       type: 'clearModelFeatureStyles',
       ...(normalized === undefined ? {} : { targets: normalized }),
     });
+  }
+  /**
+   * Configure or disable the GPU-driven per-feature explode effect across models (Nanite MZTT and static glTF).
+   */
+  async setExplodeEffect(options: ModelExplodeOptions | null): Promise<void> {
+    this._bridge.requireLive();
+    const normalized = readModelExplodeOptions(options);
+    await this._bridge.request({ type: 'setModelExplodeEffect', options: normalized });
   }
   /**
    * @internal

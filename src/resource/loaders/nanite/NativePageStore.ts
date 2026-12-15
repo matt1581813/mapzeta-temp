@@ -232,6 +232,9 @@ export class NativePageStore {
     if (request.action === 'readFeaturePages') {
       return { kind: 'featurePages', pages: await this._features.readPages(request, signal) };
     }
+    if (request.action === 'readFeatureBounds') {
+      return { kind: 'featureBounds', bounds: await this._features.readBounds(request, signal) };
+    }
     if (request.action === 'readPreparedBlock') {
       return { kind: 'preparedBlock', bytes: await loadNativePreparedBlock(request.block, signal) };
     }

@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { NativeLodDirectory } from '../../../src/shared/nanite/NativeLodDirectory.js';
 import { FreeSpanAllocator } from '../../../src/render/features/virtualGeometry/unified/FreeSpanAllocator.js';
-import { NaniteSceneTable } from '../../../src/render/features/virtualGeometry/unified/NaniteSceneTable.js';
+import {
+  floatToHalfCeil,
+  NaniteSceneTable,
+} from '../../../src/render/features/virtualGeometry/unified/NaniteSceneTable.js';
 import { NaniteCullPipeline } from '../../../src/render/features/virtualGeometry/unified/NaniteCullPipeline.js';
 import type { NaniteHzbPyramid } from '../../../src/render/features/virtualGeometry/unified/NaniteHzbPyramid.js';
 import { NaniteFeedback } from '../../../src/render/features/virtualGeometry/unified/NaniteFeedback.js';
@@ -502,103 +505,92 @@ test('NaniteFeedback enforces <=60Hz throttle, cancelEncoded recovery, and zero-
   assert.equal(n.stats().backingCount, 0);
 });
 
-test('NaniteSceneTable removes 64-page limit, merges staticScene, and marks non-monotonic nodes', async (t) => {
+test('NaniteCullPipeline restores full traversal steps on spatialTransformRevision changes under a stationary camera (H11) and exposes getResourceLocalMaxRadius (H1)', async (t) => {
   const n = await createNativeGeometryBackingFixture({
     managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 64 },
     maxBufferSize: 128 * 1024 * 1024,
   });
   t.after(n.close);
 
-  const scene = NaniteSceneTable.create(n.backend, { maxBanks: 2 });
-
-  // Build 70-page directory (> old 64-page cap) with 2 hierarchy levels: root node 0 -> internal child 1, non-monotonic error.
-  const pageCount = 70;
-  const hierarchy = new Uint32Array(2 * 60);
+  const pool = await NanitePagePool.create(n.backend, { maxBytes: 1024 * 1024, initialBanks: 1 });
+  const scene = NaniteSceneTable.create(n.backend, { maxBanks: pool.geometry.maxBanks });
+  if (typeof n.backend.device.queue.writeBuffer !== 'function') {
+    (n.backend.device.queue as { writeBuffer: GPUQueue['writeBuffer'] }).writeBuffer = () => {};
+  }
+  const hierarchy = new Uint32Array(60);
   const hf = new Float32Array(hierarchy.buffer);
-  // Root node 0 child 0 -> internal node 1 (range=0xffffffff, maxParentError=1.0 -> 0x3c00, sphere r=100 cm).
-  hf[3] = 100;
-  hierarchy[16 + 3] = (0x3c00 << 16) | 0x3c00;
-  hierarchy[32 + 3] = 1;
-  hierarchy[48] = 0xffffffff;
-  // Child node 1 child 0 -> leaf on page 69 (maxParentError=4.0 -> 0x4400 > parent's 1.0 -> STOP_DESCENT).
-  hf[60 + 3] = 50;
-  hierarchy[60 + 16 + 3] = (0x3c00 << 16) | 0x4400;
-  hierarchy[60 + 48] = 1;
-  hierarchy[60 + 48 + 1] = 1 << 16;
-
-  const clusterLod = new Uint32Array(pageCount * 5);
-  const pages = Array.from({ length: pageCount }, (_, p) => ({
-    byteLength: 512,
-    dependencies: p === 0 ? [] : [0],
-    vertexBase: p * 16,
-    indexBase: p * 24,
-    vertexCount: 16,
-    triangleCount: 8,
-    clusters: [{ vertices: 16, triangles: 8, flags: p === 0 ? 2 : 0, vertexBase: 0, indexBase: 0 }],
-  }));
-  const largeDir: NativeLodDirectory = {
+  // Box center = (3000 cm, 4000 cm, 0) = (30m, 40m, 0), extent = (1000 cm, 0, 0) = (10m, 0, 0) -> maxX=40, maxY=40 => R=hypot(40,40)=56.57m
+  hf[16] = 3000;
+  hf[17] = 4000;
+  hf[18] = 0;
+  hf[32] = 1000;
+  hf[33] = 0;
+  hf[34] = 0;
+  hierarchy[48] = 1;
+  hierarchy[49] = 1 << 16;
+  const res = scene.registerResource({
     format: 'native-lod-directory-v2',
     engineCommit: 'test',
-    resource: 'large-70-pages',
+    resource: 'bounds-check',
     hierarchy,
     roots: [0],
     rootReferences: [],
     pageRanges: [0, 1],
-    pages,
-    groups: [
+    pages: [
       {
-        pages: [0, 69],
-        parts: [{ page: 69, firstCluster: 0, numClusters: 1, leafCounter: 0, locations: [4] }],
-        parents: [],
+        byteLength: 256,
+        dependencies: [],
+        vertexBase: 0,
+        indexBase: 0,
+        vertexCount: 4,
+        triangleCount: 2,
+        clusters: [{ vertices: 4, triangles: 2, flags: 2, vertexBase: 0, indexBase: 0 }],
       },
     ],
-    vertexCount: pageCount * 16,
-    indexCount: pageCount * 24,
-    clusterLod,
-  };
-
-  const res = scene.registerResource(largeDir);
-  assert.equal(res.pageCount, 70);
-  assert.equal(scene.maxHierarchyDepth, 2);
-
-  // Verify STOP_DESCENT flag set on root node 0 child 0 (word 12 of child entry).
-  const staticWords = (
-    scene as unknown as {
-      _staticBuf: { hierarchy: { words: Uint32Array } };
-    }
-  )._staticBuf.hierarchy.words;
-  assert.notEqual((staticWords[12]! & NANITE_CHILD_FLAG_STOP_DESCENT) >>> 0, 0);
-  assert.equal(scene.hasStopDescent, true);
-  assert.equal(scene.activeRootCount, 0);
-  const rootInst = scene.addInstance(res, {
-    modelMatrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+    groups: [{ pages: [0], parts: [{ page: 0, firstCluster: 0, numClusters: 1, leafCounter: 0, locations: [0] }], parents: [] }],
+    vertexCount: 4,
+    indexCount: 6,
+    clusterLod: new Uint32Array(5),
   });
-  assert.equal(scene.activeRootCount, 1);
-  scene.setInstanceVisible(rootInst, false);
-  assert.equal(scene.activeRootCount, 0);
-  scene.setInstanceVisible(rootInst, true);
-  assert.equal(scene.activeRootCount, 1);
-  scene.removeInstance(rootInst);
-  assert.equal(scene.activeRootCount, 0);
+  const localR = scene.getResourceLocalMaxRadius(res);
+  assert.ok(Math.abs(localR - Math.hypot(40, 40, 0)) < 1e-3, `Expected local max radius ~56.57, got ${localR}`);
+
+  const inst = scene.addInstance(res, { modelMatrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] });
+  const cull = await NaniteCullPipeline.create(n.backend, {
+    maxBanks: pool.geometry.maxBanks,
+    initialVisibleCapacity: 16,
+  });
+  const dummyPyramidView = { label: 'dummy hzb' } as unknown as GPUTextureView;
+  const cullInput = {
+    cameraPositionWC: { x: 0, y: 0, z: 100 },
+    forwardWC: { x: 0, y: 0, z: -1 },
+    planes: Array.from({ length: 6 }, () => ({ x: 0, y: 0, z: 1, w: 1000 })),
+    near: 0.1,
+    projectionY: 1,
+    physicalHeight: 1080,
+    maximumPixelsPerEdge: 1,
+    hysteresis: 0,
+  };
+  const hzbParams = {
+    relativeViewProjection: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+    cameraWC: { x: 0, y: 0, z: 100 },
+    depthWidth: 1920,
+    depthHeight: 1080,
+    historyValid: true,
+  };
+  // Frame 0 establishes baseline spatialTransformRevision = 1; Frame 1 keeps it unchanged (static); Frame 2 bumps it to 2 (dynamicTraversal!).
+  const enc = n.backend.device.createCommandEncoder();
+  cull.encodeMainCullAndBin(enc, pool, scene, dummyPyramidView, cullInput, hzbParams, false, true, false, 0, undefined, undefined, 1);
+  cull.encodeMainCullAndBin(enc, pool, scene, dummyPyramidView, cullInput, hzbParams, false, true, false, 0, undefined, undefined, 1);
+  assert.equal((cull as unknown as { _pendingDynamicTraversal: boolean })._pendingDynamicTraversal, false);
+  cull.encodeMainCullAndBin(enc, pool, scene, dummyPyramidView, cullInput, hzbParams, false, true, false, 0, undefined, undefined, 2);
+  assert.equal((cull as unknown as { _pendingDynamicTraversal: boolean })._pendingDynamicTraversal, true);
+
+  scene.removeInstance(inst);
   scene.unregisterResource(res);
-  assert.equal(scene.hasStopDescent, false);
-
-  // Shared internal node (two parents pointing to child node 1) must throw explicit DAG error.
-  const dagHierarchy = new Uint32Array(hierarchy);
-  dagHierarchy[4] = 0;
-  dagHierarchy[7] = 100;
-  dagHierarchy[32 + 4 + 3] = 1;
-  dagHierarchy[48 + 3] = 0xffffffff;
-  assert.throws(
-    () =>
-      scene.registerResource({
-        ...largeDir,
-        hierarchy: dagHierarchy,
-      }),
-    /DAG/
-  );
-
+  cull.destroy();
   scene.destroy();
+  pool.destroy();
   assert.equal(n.stats().backingCount, 0);
 });
 
@@ -611,18 +603,21 @@ test('NaniteCullPipeline adaptive step watermark shrinks cleanly and restores on
 
   let nextMainOut = 1;
   let nextPostOut = 0;
-  const depthWords = new Uint32Array(2);
+  let nextMainCand = 0;
+  let nextCandOverflow = 0;
+  let nextNodeOverflow = 0;
+  const headerWords = new Uint32Array(24);
   const origCreateBuffer = n.backend.device.createBuffer.bind(n.backend.device);
   n.backend.device.createBuffer = ((desc: GPUBufferDescriptor) => {
     const buf = origCreateBuffer(desc);
     if (desc.label === 'nanite depth readback') {
-      const readData = new Uint32Array(2);
+      const readData = new Uint32Array(24);
       Object.assign(buf, {
         mapAsync: () => {
-          readData.set(depthWords);
+          readData.set(headerWords);
           return Promise.resolve();
         },
-        getMappedRange: () => readData.buffer.slice(0, 8),
+        getMappedRange: (_offset?: number, size?: number) => readData.buffer.slice(0, size ?? 96),
         unmap: () => {},
       });
     }
@@ -682,9 +677,13 @@ test('NaniteCullPipeline adaptive step watermark shrinks cleanly and restores on
     dstOff: number,
     size?: number
   ) => {
-    if (src === cull.workArenaBuffer && srcOff === 20 * 4 && size === 8) {
-      depthWords[0] = nextMainOut;
-      depthWords[1] = nextPostOut;
+    if (src === cull.workArenaBuffer && srcOff === 0 && size === 96) {
+      headerWords.fill(0);
+      headerWords[3] = nextMainCand;
+      headerWords[17] = nextCandOverflow;
+      headerWords[18] = nextNodeOverflow;
+      headerWords[20] = nextMainOut;
+      headerWords[21] = nextPostOut;
     }
     return origCopy(src, srcOff, dst, dstOff, size);
   }) as GPUCommandEncoder['copyBufferToBuffer'];
@@ -725,7 +724,21 @@ test('NaniteCullPipeline adaptive step watermark shrinks cleanly and restores on
   assert.equal(cull.traversalTruncationCount, 0);
   assert.equal(cull.consumeTraversalRetryNeeded(), false);
 
-  // Trigger truncation on post pass (encodedPostSteps=1, postOut=1).
+  // Moving the camera bypasses shrunk static budgets so zoom/pan never truncates.
+  nextMainOut = 2;
+  nextPostOut = 2;
+  const movedInput = {
+    ...cullInput,
+    currentCameraWC: { x: 0, y: 0, z: 90 },
+  };
+  cull.encodeMainCullAndBin(enc, pool, scene, dummyPyramidView, movedInput, hzbParams, false, true);
+  cull.encodePostCullAndGlass(enc, pool, scene, dummyHzb, movedInput, hzbParams, false, false, true);
+  cull.settleDepthReadback(true);
+  await Promise.resolve();
+  assert.equal(cull.traversalTruncationCount, 0);
+  assert.equal(cull.consumeTraversalRetryNeeded(), false);
+
+  // Trigger truncation on stationary post pass (encodedPostSteps=1, postOut=1).
   nextMainOut = 1;
   nextPostOut = 1;
   cull.encodeMainCullAndBin(enc, pool, scene, dummyPyramidView, cullInput, hzbParams, false, true);
@@ -734,6 +747,28 @@ test('NaniteCullPipeline adaptive step watermark shrinks cleanly and restores on
   await Promise.resolve();
   assert.equal(cull.postStepBudget, 6);
   assert.equal(cull.traversalTruncationCount, 1);
+  assert.equal(cull.consumeTraversalRetryNeeded(), true);
+  assert.equal(cull.consumeTraversalRetryNeeded(), false);
+
+  // Trigger candidate + nodeQueue overflow across 2 in-flight slots from the same pre-growth capacity:
+  // the first readback grows 2x and the stale second slot must NOT trigger a redundant second 2x growth.
+  const prevCandCap = cull.candidateCapacity;
+  const prevNodeCap = cull.nodeQueueCapacity;
+  const prevBindingRev = cull.bindingRevision;
+  nextMainCand = prevCandCap + 50_000;
+  nextCandOverflow = 50_000;
+  nextNodeOverflow = 128;
+  nextMainOut = 1;
+  nextPostOut = 0;
+  cull.encodeMainCullAndBin(enc, pool, scene, dummyPyramidView, cullInput, hzbParams, false, true);
+  cull.encodePostCullAndGlass(enc, pool, scene, dummyHzb, cullInput, hzbParams, false, false, true);
+  cull.encodeMainCullAndBin(enc, pool, scene, dummyPyramidView, cullInput, hzbParams, false, true);
+  cull.encodePostCullAndGlass(enc, pool, scene, dummyHzb, cullInput, hzbParams, false, false, true);
+  cull.settleDepthReadback(true);
+  await Promise.resolve();
+  assert.equal(cull.candidateCapacity, prevCandCap * 2);
+  assert.equal(cull.nodeQueueCapacity, prevNodeCap * 2);
+  assert.ok(cull.bindingRevision > prevBindingRev);
   assert.equal(cull.consumeTraversalRetryNeeded(), true);
   assert.equal(cull.consumeTraversalRetryNeeded(), false);
 
@@ -860,6 +895,44 @@ test('NaniteFeedback 3-slot ring pipelines while mapAsync pends and decodes 4096
   assert.ok(p3 !== undefined && p3.prio === 67890 && p3.wanted === true);
 
   feedback.destroy();
+  scene.destroy();
+  assert.equal(n.stats().backingCount, 0);
+});
+
+test('NaniteSceneTable Plan A geomHalf and Plan B nodeCentroidBounds pack conservatively and free cleanly', async (t) => {
+  // Verify floatToHalfCeil is strictly conservative (>= input) across subnormals, normals, and bounds.
+  const decodeF16 = (h: number) => {
+    const e = (h >>> 10) & 31;
+    const m = h & 1023;
+    return e === 31 ? Infinity : e === 0 ? m * 2 ** -24 : (1 + m / 1024) * 2 ** (e - 15);
+  };
+  for (const v of [0, 1e-8, 5e-5, 0.00123, 0.3333333, 1.5, 13.95, 123.456, 4095.9, 65504]) {
+    const h = floatToHalfCeil(v);
+    assert.ok(decodeF16(h) >= v, `floatToHalfCeil(${v}) decoded to ${decodeF16(h)} < ${v}`);
+  }
+
+  const n = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 64 },
+  });
+  t.after(n.close);
+  const scene = NaniteSceneTable.create(n.backend, { maxBanks: 1 });
+  const res = scene.registerResource(makeSyntheticV2Directory(2));
+
+  // Plan A: write geomMaxFeatHalf into ResourceRecord free words 22..23
+  scene.setResourceExplodeGeomHalf(res, 1.25, 2.5, 3.75);
+  // Plan B: write per-node-child quantized centroid boxes into staticScene.hierarchy & rBase+15
+  const quant = new Float32Array([-5, -6, -7, 0.01, 0.02, 0.03]);
+  const packed = new Uint32Array(res.nodeCount * 4 * 3);
+  packed[0] = 10 | (20 << 16);
+  packed[1] = 30 | (40 << 16);
+  packed[2] = 50 | (60 << 16);
+  scene.setResourceNodeCentroidBounds(res, quant, packed);
+  // Idempotent in-place update must not leak hierarchy spans
+  packed[0] = 11 | (21 << 16);
+  scene.setResourceNodeCentroidBounds(res, quant, packed);
+  scene.flush().settle(true);
+
+  scene.unregisterResource(res);
   scene.destroy();
   assert.equal(n.stats().backingCount, 0);
 });

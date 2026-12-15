@@ -82,6 +82,9 @@ export type { ModelCollectionHandle } from './main/ModelCollectionHandle.js';
 export type { ModelOptions, ModelSnapshot, ModelTransformPatch } from './shared/protocol/ModelProtocol.js';
 export type {
   ModelColorMode,
+  ModelExplodeMode,
+  ModelExplodeOptions,
+  ModelFeatureTransformOptions,
   ModelHighlightOptions,
   ModelOutlineOptions,
   ModelFeatureStylePatch,

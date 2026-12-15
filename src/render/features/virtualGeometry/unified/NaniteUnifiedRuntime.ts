@@ -1,5 +1,5 @@
-import { Cartesian3, Matrix3, Matrix4 } from '@cesium/core';
-import type { BoundingSphere, CullingVolume } from '@cesium/core';
+import { BoundingSphere, Cartesian3, Matrix3, Matrix4 } from '@cesium/core';
+import type { CullingVolume } from '@cesium/core';
 import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
 import type { ManagedBufferBacking } from '../../../gpu/buffers/GpuBufferManager.js';
 import { MeshoptGpuDecoder, type MeshoptGpuInput } from '../../../gpu/codecs/MeshoptGpuDecoder.js';
@@ -23,6 +23,7 @@ import {
 } from '../../../../shared/nanite/MzttTile.js';
 import type { NativePreparedBlock } from '../../../../shared/nanite/NativePreparedRoots.js';
 import type {
+  DecodedFeatureBounds,
   FeatureDescriptor,
   NativePreparedPageRoutes,
   NativeStreamPageRequest,
@@ -30,6 +31,7 @@ import type {
   NativeStreamResult,
 } from '../../../../shared/nanite/NativeStream.js';
 import type {
+  NormalizedModelExplodeOptions,
   NormalizedModelFeatureStyleEntry,
   NormalizedModelStyleTarget,
 } from '../../../../shared/protocol/ModelStyleProtocol.js';
@@ -44,8 +46,13 @@ import { nativeModelBufferManagerOptions } from '../prepareNativeStorage.js';
 import type { ResolveMztt } from '../mztt/MzttPick.js';
 import type { MzttDetailCandidate, TileComponent } from '../mztt/readTilePlacement.js';
 import type { ResidentTile } from '../mztt/TileGpuResidency.js';
-import { NaniteCullPipeline, type NaniteCullViewInput } from './NaniteCullPipeline.js';
+import {
+  NaniteCullPipeline,
+  type NaniteCullViewInput,
+  type NaniteExplodeCullParams,
+} from './NaniteCullPipeline.js';
 import { NaniteFeatureStylePool } from './NaniteFeatureStylePool.js';
+import { NaniteFeatureTransformPass } from './NaniteFeatureTransformPass.js';
 import { NaniteFeedback, type NaniteFeedbackCallbacks } from './NaniteFeedback.js';
 import { NaniteHzbPyramid } from './NaniteHzbPyramid.js';
 import { NaniteStyleController, type StyleMutationOutcome, type StyleResidentPageInfo } from './NaniteStyleController.js';
@@ -86,16 +93,27 @@ const RELAXED_MAXIMUM_OUTSIDE_ENTRIES = 256;
 const MAX_ROOT_BATCH_PAGES = 32;
 const MAX_DETAIL_FETCH_PAGES = 12;
 const MAX_DETAIL_BATCH_BYTES = 8 * MIB;
-const MAX_DETAIL_INSTALLS_PER_FRAME = 8;
-const MAX_DETAIL_INSTALL_MS_PER_FRAME = 3;
-const STEADY_DETAIL_BYTES_PER_FRAME = 768 * 1024;
-const BURST_DETAIL_BYTES_PER_FRAME = 2 * MIB;
+const MAX_DETAIL_INSTALLS_PER_FRAME = 4;
+const BURST_DETAIL_INSTALLS_PER_FRAME = 6;
+const ACTIVE_STYLE_DETAIL_INSTALLS_PER_FRAME = 2;
+const MAX_DETAIL_INSTALL_MS_PER_FRAME = 1.2;
+const BURST_DETAIL_INSTALL_MS_PER_FRAME = 1.5;
+const ACTIVE_STYLE_DETAIL_INSTALL_MS_PER_FRAME = 1.0;
+const STEADY_DETAIL_BYTES_PER_FRAME = 512 * 1024;
+const BURST_DETAIL_BYTES_PER_FRAME = 1024 * 1024;
+const ACTIVE_STYLE_DETAIL_BYTES_PER_FRAME = 512 * 1024;
+const MAX_ACTIVE_STYLE_FINE_OPEN_GROUPS = 2;
+const MAX_ACTIVE_STYLE_FINE_OPEN_QUOTA = 4;
+const MAX_ACTIVE_STYLE_READY_DETAIL_BACKLOG = 16;
 const INITIAL_SOURCE_STAGING_BYTES = 1 * MIB;
 const MAX_SOURCE_STAGING_BYTES = 4 * MIB;
 const SOURCE_STAGING_RING_SLOTS = 3;
 const PRIORITY_KEY_DEP_STRIDE = 2251799813685248; // 2^51
 const PRIORITY_KEY_PRIO_STRIDE = 134217728; // 2^27
 const PRIORITY_KEY_SCORE_STRIDE = 4096; // 2^12
+const EVICTED_RELOAD_COOLDOWN_MS = 3500;
+const EVICTED_RESET_MOVE_DIST_SQ = 20 * 20;
+const EVICTED_RESET_FORWARD_DOT = 0.9;
 
 type PreparedRow = Extract<NativeStreamResult, { kind: 'preparedRoots' }>['rows'][number];
 
@@ -113,7 +131,7 @@ interface UnifiedPlacement {
 
 interface ResidentDetailPage {
   readonly handle: ResidentPageHandle;
-  readonly installedSerial: number;
+  installedSerial: number;
   initialPin: boolean;
   readonly pinnedDeps: ResidentDetailPage[];
   readonly vertexStart: number;
@@ -127,6 +145,7 @@ interface UnifiedFineEntry {
   readonly placements: UnifiedPlacement[];
   readonly pageOwner: NanitePoolPageOwner;
   score: number;
+  openPriority: number;
   singleOpen: boolean;
   opening?: AbortController | undefined;
   key?: string | undefined;
@@ -134,11 +153,12 @@ interface UnifiedFineEntry {
   routing?: NativePreparedPageRoutes | undefined;
   resource?: NaniteResourceHandle | undefined;
   pages: (ResidentDetailPage | undefined)[];
-  readonly wantedMask: Uint32Array;
-  readonly usedMask: Uint32Array;
+  wantedMask: Uint32Array;
+  usedMask: Uint32Array;
   pagePriority: Uint32Array;
   readonly queuedPages: Set<number>;
   readonly inflightPages: Set<number>;
+  readonly evictedUntilMs: Map<number, number>;
   error?: unknown;
   retired: boolean;
 }
@@ -150,11 +170,15 @@ interface MountedTile {
   readonly pickResolve: ResolveMztt;
   readonly loader: NaniteLoaderGroup;
   readonly bootResources: NaniteResourceHandle[];
+  readonly bootResByGeom: Map<number, NaniteResourceHandle>;
   readonly bootPages: ResidentPageHandle[];
   readonly bootPageByGeom: Map<number, ResidentPageHandle>;
+  geomMaxHalfByGeom?: Map<number, readonly [number, number, number]>;
+  nodeCentroidByGeom?: Map<number, { readonly quantHeader: Float32Array; readonly words: Uint32Array }>;
   readonly bootInstances: {
     readonly component: number;
     readonly geometry: number;
+    readonly modelMatrix: Matrix4;
     readonly handle: NaniteInstanceHandle;
     readonly blend: boolean;
     readonly alpha: number;
@@ -162,6 +186,7 @@ interface MountedTile {
   }[];
   readonly fineEntries: UnifiedFineEntry[];
   readonly fineByRow: Map<number, UnifiedFineEntry>;
+  readonly fineEntriesByGeom: Map<number, UnifiedFineEntry[]>;
   readonly openGroups: Map<AbortController, Promise<void>>;
   lastFineGroupMs: number | undefined;
   next?: UnifiedFineEntry | undefined;
@@ -216,6 +241,26 @@ export class NaniteUnifiedRuntime {
   private readonly _inflightBatchesByLoader = new Map<NaniteLoaderGroup, number>();
   private _detailFetchScheduled = false;
   private readonly _readyDetailPages: ReadyDetailItem[] = [];
+  private _decodedDetailReady:
+    | {
+        readonly picked: readonly ReadyDetailItem[];
+        readonly decodedBatch: Awaited<ReturnType<MeshoptGpuDecoder['decodeBlocks']>>;
+        readonly subBytes: number;
+      }
+    | undefined;
+  private _pendingFrameDetailInstall:
+    | {
+        readonly tx: NaniteBatchInstallTransaction;
+        readonly preparedItems: readonly {
+          readonly item: ReadyDetailItem;
+          readonly rangeIndex: number;
+          readonly reserved: ReservedPage;
+          readonly pinnedDeps: ResidentDetailPage[];
+        }[];
+        readonly decodedBatch: Awaited<ReturnType<MeshoptGpuDecoder['decodeBlocks']>> | undefined;
+        readonly stagingBacking: ManagedBufferBacking | undefined;
+      }
+    | undefined;
   private _detailDrainScheduled = false;
   private _detailDrainPromise: Promise<void> | undefined;
   private _detailInstallsThisFrame = 0;
@@ -244,6 +289,41 @@ export class NaniteUnifiedRuntime {
   private _hadGlassLastClassify = false;
   private _flushTx: NaniteSceneFlushTransaction | undefined;
   private _latestCullInput: NaniteCullViewInput | undefined;
+  private readonly _cullInputPlanesScratch: { x: number; y: number; z: number; w: number }[] = Array.from(
+    { length: 6 },
+    () => ({ x: 0, y: 0, z: 0, w: 0 })
+  );
+  private readonly _cullInputCamPosScratch = { x: 0, y: 0, z: 0 };
+  private readonly _cullInputCamFwdScratch = { x: 0, y: 0, z: -1 };
+  private readonly _cullInputScratch: {
+    cameraPositionWC: { x: number; y: number; z: number };
+    forwardWC: { x: number; y: number; z: number };
+    planes: { x: number; y: number; z: number; w: number }[];
+    near: number;
+    projectionY: number;
+    physicalHeight: number;
+    maximumPixelsPerEdge: number;
+    hysteresis: number;
+    orthographic: boolean;
+    includeResidentDemand: boolean;
+    commitHistory: boolean;
+    currentRelativeViewProjection?: Matrix4;
+    currentCameraWC?: Cartesian3;
+  } = {
+    cameraPositionWC: this._cullInputCamPosScratch,
+    forwardWC: this._cullInputCamFwdScratch,
+    planes: this._cullInputPlanesScratch,
+    near: 0.1,
+    projectionY: 1,
+    physicalHeight: 1,
+    maximumPixelsPerEdge: OPENING_PIXELS,
+    hysteresis: 0,
+    orthographic: false,
+    includeResidentDemand: true,
+    commitHistory: true,
+  };
+  private _spatialTransformRevision = 0;
+  private _lastFineSelectionSpatialRev = -1;
 
   private _lastBaseViewRev = -1;
   private _lastBaseProjRev = -1;
@@ -299,11 +379,13 @@ export class NaniteUnifiedRuntime {
       }
       const wIdx = pageIndex >>> 5;
       const bit = (1 << (pageIndex & 31)) >>> 0;
-      if (wanted) {
-        entry.wantedMask[wIdx] = (entry.wantedMask[wIdx]! | bit) >>> 0;
-      }
-      if (used) {
-        entry.usedMask[wIdx] = (entry.usedMask[wIdx]! | bit) >>> 0;
+      if (wIdx < entry.wantedMask.length) {
+        if (wanted) {
+          entry.wantedMask[wIdx] = (entry.wantedMask[wIdx]! | bit) >>> 0;
+        }
+        if (used) {
+          entry.usedMask[wIdx] = (entry.usedMask[wIdx]! | bit) >>> 0;
+        }
       }
       const prio = priority ?? 0;
       if (prio > 0 && pageIndex < entry.pagePriority.length) {
@@ -321,6 +403,44 @@ export class NaniteUnifiedRuntime {
   };
 
   private readonly _styles: NaniteStyleController;
+  private _transformPass: NaniteFeatureTransformPass | undefined;
+  private _transformPassPromise: Promise<NaniteFeatureTransformPass> | undefined;
+  private _explodeOptions: NormalizedModelExplodeOptions | undefined;
+  private _explodeOriginEcef: readonly [number, number, number] = [0, 0, 0];
+  private _explodeUpEcef: readonly [number, number, number] = [0, 0, 1];
+  private _explodeLayerScale = 180;
+  private _dynamicTransformMotion = false;
+  private _pendingDynamicMutation = false;
+  private _poolSaturated = false;
+  private _evictedSuppressionCount = 0;
+  private readonly _evictResetCamPos = new Cartesian3();
+  private readonly _evictResetCamForward = new Cartesian3(0, 0, -1);
+  private _evictResetCamValid = false;
+  private readonly _explodedFineSphere = new BoundingSphere();
+  private readonly _explodedLodSphere = new BoundingSphere();
+  private readonly _explodeCullScratch: {
+    enabled: boolean;
+    mode: 0 | 1 | 2;
+    progress: number;
+    radius: number;
+    spin: number;
+    scale: number;
+    originEcef: readonly [number, number, number];
+    upEcef: readonly [number, number, number];
+    layerHeightScale: number;
+    manualExpandMeters: number;
+  } = {
+    enabled: false,
+    mode: 0,
+    progress: 0,
+    radius: 0,
+    spin: 0,
+    scale: 1,
+    originEcef: [0, 0, 0],
+    upEcef: [0, 0, 1],
+    layerHeightScale: 180,
+    manualExpandMeters: 0,
+  };
 
   private constructor(
     private readonly _backend: WebGPUBackend,
@@ -341,7 +461,8 @@ export class NaniteUnifiedRuntime {
       _scene,
       _resources,
       () => _backend.frameSubmissionSerial + 1,
-      (outcome) => this._applyStyleMutationOutcome(outcome)
+      (outcome) => this._applyStyleMutationOutcome(outcome),
+      () => this._ensureTransformPass()
     );
   }
 
@@ -353,7 +474,10 @@ export class NaniteUnifiedRuntime {
     if (backend.buffers === undefined) {
       backend.initializeBufferManager(nativeModelBufferManagerOptions);
     }
-    const pool = await NanitePagePool.create(backend, { maxBytes: NANITE_DEFAULT_MAX_BYTES });
+    const pool = await NanitePagePool.create(backend, {
+      maxBytes: NANITE_DEFAULT_MAX_BYTES,
+      coldEpochAge: 48,
+    });
     let scene: NaniteSceneTable | undefined;
     let stylePool: NaniteFeatureStylePool | undefined;
     let cull: NaniteCullPipeline | undefined;
@@ -418,6 +542,10 @@ export class NaniteUnifiedRuntime {
     return this._styles.hasActiveOutlines;
   }
 
+  get hasDynamicTransformMotion(): boolean {
+    return this._dynamicTransformMotion;
+  }
+
   get stylePool(): NaniteFeatureStylePool {
     return this._stylePool;
   }
@@ -450,6 +578,9 @@ export class NaniteUnifiedRuntime {
       return false;
     }
     const outcome = await this._styles.applyEntries(modelId, entries);
+    if (outcome.occlusionDirty || outcome.styleDirty) {
+      this._spatialTransformRevision++;
+    }
     this._applyStyleMutationOutcome(outcome);
     return true;
   }
@@ -462,8 +593,70 @@ export class NaniteUnifiedRuntime {
       return false;
     }
     const outcome = await this._styles.clearModel(modelId, targets);
+    if (outcome.occlusionDirty || outcome.styleDirty) {
+      this._spatialTransformRevision++;
+    }
     this._applyStyleMutationOutcome(outcome);
     return true;
+  }
+
+  /** Configure scene-wide GPU explode effect across mounted Nanite tiles. */
+  async setExplodeEffect(
+    options: NormalizedModelExplodeOptions | undefined,
+    originEcef: readonly [number, number, number],
+    upEcef: readonly [number, number, number],
+    layerScale: number
+  ): Promise<void> {
+    if (this._closed) {
+      return;
+    }
+    this._explodeOptions = options;
+    this._explodeOriginEcef = originEcef;
+    this._explodeUpEcef = upEcef;
+    this._explodeLayerScale = Math.max(0.5, layerScale);
+    this._poolSaturated = false;
+    this._clearEvictedSuppression();
+    this._spatialTransformRevision++;
+    const outcome = await this._styles.setExplodeEffect(options);
+    this._applyStyleMutationOutcome(outcome);
+  }
+
+  /** Update shared explode origin/up/scale when models load or unload while transforms are active. */
+  updateExplodeFrame(
+    originEcef: readonly [number, number, number],
+    upEcef: readonly [number, number, number],
+    layerScale: number
+  ): void {
+    const safeScale = Math.max(0.5, layerScale);
+    if (
+      originEcef[0] !== this._explodeOriginEcef[0] ||
+      originEcef[1] !== this._explodeOriginEcef[1] ||
+      originEcef[2] !== this._explodeOriginEcef[2] ||
+      upEcef[0] !== this._explodeUpEcef[0] ||
+      upEcef[1] !== this._explodeUpEcef[1] ||
+      upEcef[2] !== this._explodeUpEcef[2] ||
+      safeScale !== this._explodeLayerScale
+    ) {
+      this._explodeOriginEcef = originEcef;
+      this._explodeUpEcef = upEcef;
+      this._explodeLayerScale = safeScale;
+      this._spatialTransformRevision++;
+    }
+  }
+
+  private async _ensureTransformPass(): Promise<NaniteFeatureTransformPass> {
+    if (this._transformPass !== undefined) {
+      return this._transformPass;
+    }
+    this._transformPassPromise ??= NaniteFeatureTransformPass.create(this._backend).then((pass) => {
+      if (this._closed) {
+        pass.destroy();
+        throw new Error('NaniteUnifiedRuntime is closed.');
+      }
+      this._transformPass = pass;
+      return pass;
+    });
+    return this._transformPassPromise;
   }
 
   private _applyStyleMutationOutcome(outcome: StyleMutationOutcome): void {
@@ -471,11 +664,17 @@ export class NaniteUnifiedRuntime {
       this._hasHzbHistory = false;
       this._cull.invalidateCommittedHistory();
       this._forceReselect = true;
+      this._pendingDynamicMutation = true;
       this.clusterOcclusionRevision++;
       this._feedback.markDirty();
-    } else if (outcome.outlineDirty) {
+    } else if (outcome.outlineDirty || outcome.styleDirty) {
+      this._pendingDynamicMutation = true;
+      if (outcome.outlineDirty) {
+        this._forceReselect = true;
+        this.clusterOcclusionRevision++;
+      }
+    } else if (outcome.reselectOnly) {
       this._forceReselect = true;
-      this.clusterOcclusionRevision++;
     }
   }
 
@@ -556,6 +755,7 @@ export class NaniteUnifiedRuntime {
     const bootInstances: {
       readonly component: number;
       readonly geometry: number;
+      readonly modelMatrix: Matrix4;
       readonly handle: NaniteInstanceHandle;
       readonly blend: boolean;
       readonly alpha: number;
@@ -795,6 +995,7 @@ export class NaniteUnifiedRuntime {
 
       const fineByRow = new Map<number, UnifiedFineEntry>();
       const fineEntries: UnifiedFineEntry[] = [];
+      const fineEntriesByGeom = new Map<number, UnifiedFineEntry[]>();
       const mounted: MountedTile = {
         modelId,
         request,
@@ -802,11 +1003,13 @@ export class NaniteUnifiedRuntime {
         pickResolve,
         loader,
         bootResources,
+        bootResByGeom: geomResource,
         bootPages,
         bootPageByGeom,
         bootInstances,
         fineEntries,
         fineByRow,
+        fineEntriesByGeom,
         openGroups: new Map(),
         lastFineGroupMs: undefined,
         visible: true,
@@ -825,6 +1028,7 @@ export class NaniteUnifiedRuntime {
               onPageEvicted: (pageIndex) => this._handleDetailPageEvicted(existing!, pageIndex),
             },
             score: 0,
+            openPriority: 0,
             singleOpen: false,
             pages: [],
             wantedMask: new Uint32Array(2),
@@ -832,10 +1036,17 @@ export class NaniteUnifiedRuntime {
             pagePriority: new Uint32Array(0),
             queuedPages: new Set(),
             inflightPages: new Set(),
+            evictedUntilMs: new Map(),
             retired: false,
           };
           fineByRow.set(row, existing);
           fineEntries.push(existing);
+          let geomList = fineEntriesByGeom.get(geometry);
+          if (geomList === undefined) {
+            geomList = [];
+            fineEntriesByGeom.set(geometry, geomList);
+          }
+          geomList.push(existing);
         }
         return existing;
       };
@@ -922,6 +1133,7 @@ export class NaniteUnifiedRuntime {
         bootInstances.push({
           component: compIdx,
           geometry: comp.geometry,
+          modelMatrix: comp.matrix,
           handle: inst,
           blend: comp.blend,
           alpha: color[3],
@@ -938,37 +1150,68 @@ export class NaniteUnifiedRuntime {
           components: bootInstances.map((item) => ({
             component: item.component,
             geometry: item.geometry,
+            modelMatrix: item.modelMatrix,
             baseBlend: item.blend,
             baseAlpha: item.alpha,
             getActiveInstance: () =>
               item.fineEntry?.placements.find((p) => p.bootInst === item.handle)?.fineInst ?? item.handle,
+            getLocalBoundRadius: () => {
+              const fineInst = item.fineEntry?.placements.find((p) => p.bootInst === item.handle)?.fineInst;
+              const bootR = this._scene.getResourceLocalMaxRadius(item.handle.resource);
+              const fineR = fineInst !== undefined ? this._scene.getResourceLocalMaxRadius(fineInst.resource) : 0;
+              return Math.max(bootR, fineR);
+            },
           })),
           isVisible: () => mounted.visible,
+          onPrecomputedBoundsReady: (bounds: DecodedFeatureBounds) => {
+            if (this._closed || mounted.destroyed) {
+              return;
+            }
+            this._applyPrecomputedBoundsToTile(mounted, bounds);
+          },
           getResidentPagesForGeometry: (geom: number) => {
             const pages: StyleResidentPageInfo[] = [];
             const boot = mounted.bootPageByGeom.get(geom);
             if (boot !== undefined) {
-              pages.push({ isFine: false, geometry: geom, pageIndex: 0, clusterSlots: boot.clusterSlots });
+              pages.push({
+                isFine: false,
+                geometry: geom,
+                pageIndex: 0,
+                clusterSlots: boot.clusterSlots,
+                handle: boot,
+              });
             }
-            for (const fe of mounted.fineEntries) {
-              if (fe.geometry !== geom || fe.retired) {
-                continue;
-              }
-              for (let p = 0; p < fe.pages.length; p++) {
-                const resPage = fe.pages[p];
-                if (resPage !== undefined) {
-                  pages.push({
-                    isFine: true,
-                    geometry: geom,
-                    pageIndex: p,
-                    clusterSlots: resPage.handle.clusterSlots,
-                  });
+            const geomFineEntries = mounted.fineEntriesByGeom.get(geom);
+            if (geomFineEntries !== undefined) {
+              for (let f = 0; f < geomFineEntries.length; f++) {
+                const fe = geomFineEntries[f]!;
+                if (fe.retired) {
+                  continue;
+                }
+                for (let p = 0; p < fe.pages.length; p++) {
+                  const resPage = fe.pages[p];
+                  if (resPage !== undefined) {
+                    pages.push({
+                      isFine: true,
+                      geometry: geom,
+                      pageIndex: p,
+                      clusterSlots: resPage.handle.clusterSlots,
+                      handle: resPage.handle,
+                    });
+                  }
                 }
               }
             }
             return pages;
           },
         });
+        if (this._explodeOptions?.enabled) {
+          void this._styles.reconcileTileExplode(modelId).then((out) => {
+            if (!this._closed && !mounted.destroyed) {
+              this._applyStyleMutationOutcome(out);
+            }
+          });
+        }
       }
       this._burstUntilMs = Math.max(this._burstUntilMs, performance.now() + BURST_RECOVERY_WINDOW_MS);
       this._forceReselect = true;
@@ -1026,35 +1269,63 @@ export class NaniteUnifiedRuntime {
       this._lastBaseProjRev !== base.projectionRevision ||
       this._lastPhysicalHeight !== height;
 
-    if (baseViewChanged) {
-      const dx = base.positionWC.x - this._camPos.x;
-      const dy = base.positionWC.y - this._camPos.y;
-      const dz = base.positionWC.z - this._camPos.z;
-      const dot =
-        camera.directionWC.x * this._camForward.x +
-        camera.directionWC.y * this._camForward.y +
-        camera.directionWC.z * this._camForward.z;
-      if (this._lastBaseViewRev === -1 || dx * dx + dy * dy + dz * dz > 10_000 || dot < 0.85) {
-        this._burstUntilMs = Math.max(this._burstUntilMs, performance.now() + BURST_RECOVERY_WINDOW_MS);
-      }
+    const spatialTransformChanged = this._lastFineSelectionSpatialRev !== this._spatialTransformRevision;
+    if (baseViewChanged || spatialTransformChanged) {
       const volume = camera.frustum.computeCullingVolume(camera.positionWC, camera.directionWC, camera.upWC);
-      for (let i = 0; i < 6; i++) {
-        const src = volume.planes[i]!;
-        const dst = this._planes[i]!;
-        dst.x = src.x;
-        dst.y = src.y;
-        dst.z = src.z;
-        dst.w = src.w;
+      if (baseViewChanged) {
+        const dx = base.positionWC.x - this._camPos.x;
+        const dy = base.positionWC.y - this._camPos.y;
+        const dz = base.positionWC.z - this._camPos.z;
+        const dot =
+          camera.directionWC.x * this._camForward.x +
+          camera.directionWC.y * this._camForward.y +
+          camera.directionWC.z * this._camForward.z;
+        if (this._lastBaseViewRev === -1 || dx * dx + dy * dy + dz * dz > 10_000 || dot < 0.85) {
+          this._burstUntilMs = Math.max(this._burstUntilMs, performance.now() + BURST_RECOVERY_WINDOW_MS);
+        }
+        for (let i = 0; i < 6; i++) {
+          const src = volume.planes[i]!;
+          const dst = this._planes[i]!;
+          dst.x = src.x;
+          dst.y = src.y;
+          dst.z = src.z;
+          dst.w = src.w;
+        }
+        this._camPos.x = base.positionWC.x;
+        this._camPos.y = base.positionWC.y;
+        this._camPos.z = base.positionWC.z;
+        this._camForward.x = camera.directionWC.x;
+        this._camForward.y = camera.directionWC.y;
+        this._camForward.z = camera.directionWC.z;
+        this._cullNear = camera.frustum.near;
+        this._cullProjY = base.projection[5]!;
+        this._cullOrtho = base.depthConvention === 'reverse-z-finite-orthographic';
+
+        let significantViewJump = !this._evictResetCamValid;
+        if (!significantViewJump) {
+          const ex = base.positionWC.x - this._evictResetCamPos.x;
+          const ey = base.positionWC.y - this._evictResetCamPos.y;
+          const ez = base.positionWC.z - this._evictResetCamPos.z;
+          const edot =
+            camera.directionWC.x * this._evictResetCamForward.x +
+            camera.directionWC.y * this._evictResetCamForward.y +
+            camera.directionWC.z * this._evictResetCamForward.z;
+          significantViewJump =
+            ex * ex + ey * ey + ez * ez > EVICTED_RESET_MOVE_DIST_SQ || edot < EVICTED_RESET_FORWARD_DOT;
+        }
+        if (significantViewJump) {
+          this._evictResetCamPos.x = base.positionWC.x;
+          this._evictResetCamPos.y = base.positionWC.y;
+          this._evictResetCamPos.z = base.positionWC.z;
+          this._evictResetCamForward.x = camera.directionWC.x;
+          this._evictResetCamForward.y = camera.directionWC.y;
+          this._evictResetCamForward.z = camera.directionWC.z;
+          this._evictResetCamValid = true;
+          this._poolSaturated = false;
+          this._clearEvictedSuppression();
+        }
       }
-      this._camPos.x = base.positionWC.x;
-      this._camPos.y = base.positionWC.y;
-      this._camPos.z = base.positionWC.z;
-      this._camForward.x = camera.directionWC.x;
-      this._camForward.y = camera.directionWC.y;
-      this._camForward.z = camera.directionWC.z;
-      this._cullNear = camera.frustum.near;
-      this._cullProjY = base.projection[5]!;
-      this._cullOrtho = base.depthConvention === 'reverse-z-finite-orthographic';
+      this._lastFineSelectionSpatialRev = this._spatialTransformRevision;
       this._updateFineSelection(camera, base, volume, height);
     } else if (this._recentlyOutside.size > this._maxOutsideEntries()) {
       // Defer bounded off-screen expiry sweeps until camera motion so settled frames stay locked.
@@ -1074,11 +1345,30 @@ export class NaniteUnifiedRuntime {
     if (this._closed || this._baseView === undefined || this._rasterView === undefined) {
       return;
     }
+    this._encodeFrameDetailInstall(encoder);
     const base = this._baseView;
     const height = this._backend.height;
     this._scene.updateCurrentViewTransform(this._rasterView.relativeViewProjection);
     this._flushTx = this._scene.flush(encoder);
     this._stylePool.flush();
+    this._dynamicTransformMotion = this._pendingDynamicMutation;
+    this._pendingDynamicMutation = false;
+    if (this._transformPass !== undefined && this._transformPass.activeTileCount > 0) {
+      const transformsChanged = this._transformPass.encode(
+        encoder,
+        this._stylePool,
+        this._pool,
+        this._explodeOptions,
+        this._explodeOriginEcef,
+        this._explodeUpEcef,
+        this._explodeLayerScale
+      );
+      if (transformsChanged) {
+        this._dynamicTransformMotion = true;
+        this._spatialTransformRevision++;
+        this._forceReselect = true;
+      }
+    }
 
     const viewRev = base.viewRevision;
     const projRev = base.projectionRevision;
@@ -1104,19 +1394,25 @@ export class NaniteUnifiedRuntime {
       this._lastStyleRev !== styleRev;
 
     if (needsSelect) {
-      this._latestCullInput = {
-        cameraPositionWC: { x: this._camPos.x, y: this._camPos.y, z: this._camPos.z },
-        forwardWC: { x: this._camForward.x, y: this._camForward.y, z: this._camForward.z },
-        planes: this._planes.map((p) => ({ x: p.x, y: p.y, z: p.z, w: p.w })),
-        near: this._cullNear,
-        projectionY: this._cullProjY,
-        physicalHeight: Math.max(1, height),
-        maximumPixelsPerEdge: OPENING_PIXELS,
-        hysteresis: 0,
-        orthographic: this._cullOrtho,
-        includeResidentDemand: true,
-        commitHistory: true,
-      };
+      this._cullInputCamPosScratch.x = this._camPos.x;
+      this._cullInputCamPosScratch.y = this._camPos.y;
+      this._cullInputCamPosScratch.z = this._camPos.z;
+      this._cullInputCamFwdScratch.x = this._camForward.x;
+      this._cullInputCamFwdScratch.y = this._camForward.y;
+      this._cullInputCamFwdScratch.z = this._camForward.z;
+      for (let i = 0; i < 6; i++) {
+        const src = this._planes[i]!;
+        const dst = this._cullInputPlanesScratch[i]!;
+        dst.x = src.x;
+        dst.y = src.y;
+        dst.z = src.z;
+        dst.w = src.w;
+      }
+      this._cullInputScratch.near = this._cullNear;
+      this._cullInputScratch.projectionY = this._cullProjY;
+      this._cullInputScratch.physicalHeight = Math.max(1, height);
+      this._cullInputScratch.orthographic = this._cullOrtho;
+      this._latestCullInput = this._cullInputScratch;
       this._cutRebuiltThisFrame = true;
       this._pendingHistoryCommit = true;
       this.clusterOcclusionRevision++;
@@ -1168,16 +1464,15 @@ export class NaniteUnifiedRuntime {
     }
     this._frameCommitHistory = true;
     this._pendingHistoryCommit = false;
+    const explodeCull = this._getExplodeCullParams();
+    this._cullInputScratch.currentRelativeViewProjection = frameView.relativeViewProjection;
+    this._cullInputScratch.currentCameraWC = frameView.positionWC;
     this._cull.encodeMainCullAndBin(
       encoder,
       this._pool,
       this._scene,
       pyramidView,
-      {
-        ...cullInput,
-        currentRelativeViewProjection: frameView.relativeViewProjection,
-        currentCameraWC: frameView.positionWC,
-      },
+      this._cullInputScratch,
       {
         relativeViewProjection: historyValid ? this._hzbViewProjection : frameView.relativeViewProjection,
         cameraWC: historyValid ? this._hzbEye : frameView.positionWC,
@@ -1187,7 +1482,11 @@ export class NaniteUnifiedRuntime {
       },
       this.hasGlass,
       this._frameCommitHistory,
-      this.hasActiveOutlines
+      this.hasActiveOutlines,
+      this._styles.maxFeatureBoundExpandMeters,
+      this._stylePool.buffer,
+      explodeCull,
+      this._spatialTransformRevision
     );
     return historyValid;
   }
@@ -1199,16 +1498,15 @@ export class NaniteUnifiedRuntime {
     if (cullInput === undefined) {
       return;
     }
+    const explodeCull = this._getExplodeCullParams();
+    this._cullInputScratch.currentRelativeViewProjection = frameView.relativeViewProjection;
+    this._cullInputScratch.currentCameraWC = frameView.positionWC;
     this._cull.encodePostCullAndGlass(
       encoder,
       this._pool,
       this._scene,
       this._hzb,
-      {
-        ...cullInput,
-        currentRelativeViewProjection: frameView.relativeViewProjection,
-        currentCameraWC: frameView.positionWC,
-      },
+      this._cullInputScratch,
       {
         relativeViewProjection: frameView.relativeViewProjection,
         cameraWC: frameView.positionWC,
@@ -1218,7 +1516,10 @@ export class NaniteUnifiedRuntime {
       },
       this.hasGlass,
       this._hadGlassLastClassify,
-      this._frameCommitHistory
+      this._frameCommitHistory,
+      this._styles.maxFeatureBoundExpandMeters,
+      this._stylePool.buffer,
+      explodeCull
     );
     this._hadGlassLastClassify = this.hasGlass;
     this._hzbBuiltThisFrame = true;
@@ -1388,9 +1689,11 @@ export class NaniteUnifiedRuntime {
   }
 
   settle(submitted: boolean): void {
+    this._settleFrameDetailInstall(submitted);
     this._flushTx?.settle(submitted);
     this._flushTx = undefined;
     this._stylePool.settle();
+    this._transformPass?.settle(submitted);
     this._surfaceUniformWritten = false;
     this._cull.settleHistoryCommit(submitted && this._frameCommitHistory);
     this._cull.settleDepthReadback(submitted);
@@ -1455,7 +1758,11 @@ export class NaniteUnifiedRuntime {
       this._detailInstallsThisFrame = 0;
       this._detailInstallMsThisFrame = 0;
       this._detailInstallBytesThisFrame = 0;
-      if (this._readyDetailPages.length > 0 && !this._detailDrainScheduled) {
+      if (
+        this._decodedDetailReady === undefined &&
+        this._readyDetailPages.length > 0 &&
+        !this._detailDrainScheduled
+      ) {
         this._scheduleDetailDrain();
       }
     } else {
@@ -1476,6 +1783,11 @@ export class NaniteUnifiedRuntime {
       return;
     }
     this._closed = true;
+    this._settleFrameDetailInstall(false);
+    if (this._decodedDetailReady !== undefined) {
+      this._decodedDetailReady.decodedBatch.release();
+      this._decodedDetailReady = undefined;
+    }
     for (const op of this._activeDetailReads) {
       op.cancel();
     }
@@ -1501,6 +1813,11 @@ export class NaniteUnifiedRuntime {
       }
       this._drawStatsBacking = undefined;
     }
+    if (this._transformPassPromise !== undefined) {
+      await this._transformPassPromise.catch(() => undefined);
+    }
+    this._transformPass?.destroy();
+    this._transformPass = undefined;
     this._vis.destroy();
     this._raster.destroy();
     this._cull.destroy();
@@ -1599,29 +1916,103 @@ export class NaniteUnifiedRuntime {
     }
   }
 
+  private _getExplodeCullParams(): NaniteExplodeCullParams {
+    const opt = this._explodeOptions;
+    const enabled = opt !== undefined && opt.enabled && opt.progress > 1e-5;
+    const s = this._explodeCullScratch;
+    s.enabled = enabled;
+    s.mode = enabled ? (opt.mode === 'layered' ? 1 : opt.mode === 'spiral' ? 2 : 0) : 0;
+    s.progress = enabled ? opt.progress : 0;
+    s.radius = enabled ? opt.radius : 0;
+    s.spin = enabled ? opt.spin : 0;
+    s.scale = enabled ? opt.scale : 1;
+    s.originEcef = this._explodeOriginEcef;
+    s.upEcef = this._explodeUpEcef;
+    s.layerHeightScale = this._explodeLayerScale;
+    s.manualExpandMeters = this._styles.maxManualBoundExpandMeters;
+    return s;
+  }
+
   private _updateFineSelection(camera: Camera, base: FrameView, volume: CullingVolume, height: number): void {
     const now = performance.now();
     const pixels = height * Math.abs(base.projection[5]!) * 0.5;
+    const explodeOpt = this._explodeOptions;
+    const explodeOn = explodeOpt !== undefined && explodeOpt.enabled && explodeOpt.progress > 1e-5;
+    const manualPad = this._styles.maxManualBoundExpandMeters;
+    const frustumSphere = this._explodedFineSphere;
+    const lodSphere = this._explodedLodSphere;
     for (const tile of this._tiles) {
       if (tile.destroyed || tile.catalog === undefined) {
         continue;
       }
+      const tileExplodes =
+        explodeOn &&
+        (explodeOpt.modelIds === undefined ||
+          (tile.modelId !== undefined && explodeOpt.modelIds.includes(tile.modelId)));
       for (const entry of tile.fineEntries) {
         let best = 0;
+        let bestPriority = 0;
+        const camX = camera.positionWC.x;
+        const camY = camera.positionWC.y;
+        const camZ = camera.positionWC.z;
+        const fwdX = camera.directionWC.x;
+        const fwdY = camera.directionWC.y;
+        const fwdZ = camera.directionWC.z;
         for (let i = 0; i < entry.placements.length; i++) {
           const p = entry.placements[i]!;
-          if (volume.computeVisibility(p.bounds) === -1) {
+          let testBounds = p.bounds;
+          let scoreBounds = p.bounds;
+          if (tileExplodes || manualPad > 0) {
+            _computeExplodedBoundingSpheres(
+              p.bounds,
+              tileExplodes ? explodeOpt : undefined,
+              this._explodeOriginEcef,
+              this._explodeUpEcef,
+              this._explodeLayerScale,
+              manualPad,
+              frustumSphere,
+              lodSphere
+            );
+            testBounds = frustumSphere;
+            scoreBounds = lodSphere;
+          }
+          if (volume.computeVisibility(testBounds) === -1) {
             continue;
           }
-          const d = Math.max(0.1, Cartesian3.distance(camera.positionWC, p.bounds.center) - p.bounds.radius);
+          const toX = scoreBounds.center.x - camX;
+          const toY = scoreBounds.center.y - camY;
+          const toZ = scoreBounds.center.z - camZ;
+          const distCenter = Math.hypot(toX, toY, toZ);
+          const d = Math.max(0.1, distCenter - scoreBounds.radius);
           const s = (p.error * pixels) / d;
           if (s > best) {
             best = s;
           }
+          const fwdProj = toX * fwdX + toY * fwdY + toZ * fwdZ;
+          let dirWeight: number;
+          let prioDist = d;
+          if (fwdProj >= 0) {
+            const cosVal = distCenter > 1e-3 ? fwdProj / distCenter : 1.0;
+            dirWeight = 0.4 + 0.6 * cosVal;
+          } else {
+            // Components behind the camera admitted only through conservative explode bounds
+            // remain eligible (never culled), but yield queue priority to forward-facing geometry.
+            dirWeight = 0.08;
+            prioDist = Math.max(1.0, distCenter - p.bounds.radius);
+          }
+          const prio = ((p.error * pixels) / prioDist) * dirWeight;
+          if (prio > bestPriority) {
+            bestPriority = prio;
+          }
         }
         entry.score = best;
+        entry.openPriority = bestPriority;
         if (best < CLOSING_PIXELS) {
           entry.opening?.abort();
+          if (entry.queuedPages.size > 0) {
+            entry.queuedPages.clear();
+            this._queuedDetailPages.delete(entry);
+          }
           if (entry.resource !== undefined) {
             if (best === 0 || this._pool.occupancyRatio < NANITE_POOL_HIGH_WATERMARK) {
               if (!this._recentlyOutside.has(entry)) {
@@ -1762,19 +2153,28 @@ export class NaniteUnifiedRuntime {
     if (tile.destroyed || this._closed || tile.catalog === undefined) {
       return;
     }
-    let bestScore = OPENING_PIXELS;
+    let bestPriority = -1;
     for (let i = 0; i < tile.fineEntries.length; i++) {
       const entry = tile.fineEntries[i]!;
       if (
         entry.resource === undefined &&
         entry.error === undefined &&
         entry.opening === undefined &&
-        entry.score >= bestScore
+        entry.score >= OPENING_PIXELS &&
+        entry.openPriority > bestPriority
       ) {
-        bestScore = entry.score;
+        bestPriority = entry.openPriority;
         tile.next = entry;
       }
     }
+  }
+
+  private _activeFineOpenGroups(): number {
+    let total = 0;
+    for (const tile of this._tiles) {
+      total += tile.openGroups.size;
+    }
+    return total;
   }
 
   private _startNextFineOpen(tile: MountedTile, afterRead = false): void {
@@ -1787,11 +2187,20 @@ export class NaniteUnifiedRuntime {
     ) {
       return;
     }
+    const activeStyleThrottle = this._hadSubmittedFrame && this._styles.hasActiveFeatureTransforms;
+    if (
+      activeStyleThrottle &&
+      (this._activeFineOpenGroups() >= MAX_ACTIVE_STYLE_FINE_OPEN_GROUPS ||
+        this._readyDetailPages.length >= MAX_ACTIVE_STYLE_READY_DETAIL_BACKLOG)
+    ) {
+      return;
+    }
     const now = performance.now();
-    const quota =
+    const rawQuota =
       tile.lastFineGroupMs !== undefined && now - tile.lastFineGroupMs <= BURST_RECOVERY_WINDOW_MS
         ? maximumMzttOpenGroup
         : INITIAL_OPEN_GROUP;
+    const quota = activeStyleThrottle ? Math.min(rawQuota, MAX_ACTIVE_STYLE_FINE_OPEN_QUOTA) : rawQuota;
     tile.lastFineGroupMs = now;
 
     const group: { entry: UnifiedFineEntry; key: string; controller: AbortController }[] = [];
@@ -1823,7 +2232,13 @@ export class NaniteUnifiedRuntime {
         }
         tile.openGroups.delete(groupController);
         this._selectNextFineEntry(tile);
-        if (!tile.destroyed && !this._closed && tile.visible && tile.next !== undefined) {
+        if (
+          !tile.destroyed &&
+          !this._closed &&
+          tile.visible &&
+          tile.next !== undefined &&
+          !(this._hadSubmittedFrame && this._styles.hasActiveFeatureTransforms)
+        ) {
           queueMicrotask(() => this._startNextFineOpen(tile));
         }
       });
@@ -2000,6 +2415,10 @@ export class NaniteUnifiedRuntime {
       }[] = [];
       let tx: NaniteBatchInstallTransaction | undefined;
       let accepted = false;
+      const rootsToBind: {
+        readonly item: (typeof sub)[number];
+        readonly handle: ResidentPageHandle;
+      }[] = [];
       try {
         for (let i = 0; i < sub.length; i++) {
           const item = sub[i]!;
@@ -2055,8 +2474,13 @@ export class NaniteUnifiedRuntime {
             if (this._closed || tile.destroyed || item.entry.opening?.signal.aborted) {
               this._pool.releasePage(handle, true);
               unpinnedCleanKeys.push(item.key);
+            } else if (
+              tile.modelId !== undefined &&
+              this._styles.needsFeatureBindingForGeometry(tile.modelId, item.entry.geometry)
+            ) {
+              rootsToBind.push({ item, handle });
             } else {
-              this._publishFineEntry(tile, item.entry, item.key, item.row, handle);
+              this._publishFineEntry(tile, item.entry, item.key, item.row, handle, false);
             }
           } else {
             unpinnedCleanKeys.push(item.key);
@@ -2070,6 +2494,41 @@ export class NaniteUnifiedRuntime {
         }
         if (stagingBacking !== undefined) {
           this._backend.buffers!.releaseBacking(stagingBacking);
+        }
+      }
+
+      if (rootsToBind.length > 0 && tile.modelId !== undefined) {
+        let boundOk = false;
+        try {
+          boundOk = await this._styles.bindPagesBeforePublish(
+            tile.modelId,
+            rootsToBind.map((r) => ({
+              isFine: true,
+              geometry: r.item.entry.geometry,
+              pageIndex: 0,
+              clusterSlots: r.handle.clusterSlots,
+              handle: r.handle,
+            }))
+          );
+        } catch {
+          boundOk = false;
+        }
+        for (const r of rootsToBind) {
+          if (
+            !boundOk ||
+            this._closed ||
+            tile.destroyed ||
+            r.item.entry.opening?.signal.aborted ||
+            !this._pool.isPageAlive(r.handle)
+          ) {
+            this._styles.onPageEvicted(tile.modelId, true, r.item.entry.geometry, 0, r.handle);
+            if (this._pool.isPageAlive(r.handle)) {
+              this._pool.releasePage(r.handle, true);
+            }
+            unpinnedCleanKeys.push(r.item.key);
+          } else {
+            this._publishFineEntry(tile, r.item.entry, r.item.key, r.item.row, r.handle, true);
+          }
         }
       }
 
@@ -2141,7 +2600,35 @@ export class NaniteUnifiedRuntime {
         }
         return;
       }
-      this._publishFineEntry(tile, entry, key, row, handle);
+      let prebound = false;
+      if (tile.modelId !== undefined && this._styles.needsFeatureBindingForGeometry(tile.modelId, entry.geometry)) {
+        let boundOk = false;
+        try {
+          boundOk = await this._styles.bindPagesBeforePublish(tile.modelId, [
+            {
+              isFine: true,
+              geometry: entry.geometry,
+              pageIndex: 0,
+              clusterSlots: handle.clusterSlots,
+              handle,
+            },
+          ]);
+        } catch {
+          boundOk = false;
+        }
+        prebound = boundOk;
+        if (!boundOk || this._closed || tile.destroyed || signal.aborted || !this._pool.isPageAlive(handle)) {
+          this._styles.onPageEvicted(tile.modelId, true, entry.geometry, 0, handle);
+          if (this._pool.isPageAlive(handle)) {
+            this._pool.releasePage(handle, true);
+          }
+          if (this._resources.active) {
+            await this._resources.requestNativeStream({ action: 'close', key }).promise.catch(() => {});
+          }
+          return;
+        }
+      }
+      this._publishFineEntry(tile, entry, key, row, handle, prebound);
     }
   }
 
@@ -2150,7 +2637,8 @@ export class NaniteUnifiedRuntime {
     entry: UnifiedFineEntry,
     key: string,
     row: PreparedRow,
-    rootHandle: ResidentPageHandle
+    rootHandle: ResidentPageHandle,
+    featurePrebound = false
   ): void {
     const { directory, routing } = row;
     entry.retired = false;
@@ -2159,18 +2647,29 @@ export class NaniteUnifiedRuntime {
     entry.routing = routing;
     entry.pages = new Array(directory.pages.length);
     entry.pagePriority = new Uint32Array(directory.pages.length);
-    entry.wantedMask.fill(0);
-    entry.usedMask.fill(0);
+    const maskWords = Math.max(2, Math.ceil(directory.pages.length / 32));
+    if (entry.wantedMask.length < maskWords) {
+      entry.wantedMask = new Uint32Array(maskWords);
+      entry.usedMask = new Uint32Array(maskWords);
+    } else {
+      entry.wantedMask.fill(0);
+      entry.usedMask.fill(0);
+    }
     entry.queuedPages.clear();
     entry.inflightPages.clear();
+    if (entry.evictedUntilMs.size > 0) {
+      this._evictedSuppressionCount = Math.max(0, this._evictedSuppressionCount - entry.evictedUntilMs.size);
+      entry.evictedUntilMs.clear();
+    }
 
     const resource = this._scene.registerResource(directory);
     entry.resource = resource;
+    this._applyPrecomputedBoundsToResource(tile, entry.geometry, resource, true);
     this._recordPickSlots(0, rootHandle.clusterSlots);
     this._scene.setPageResidency(resource, 0, rootHandle.clusterSlots);
     entry.pages[0] = {
       handle: rootHandle,
-      installedSerial: this._backend.frameSubmissionSerial,
+      installedSerial: this._backend.frameSubmissionSerial + 1,
       initialPin: false,
       pinnedDeps: [],
       vertexStart: directory.pages[0]!.vertexBase,
@@ -2194,11 +2693,71 @@ export class NaniteUnifiedRuntime {
         this._styles.syncComponentInstance(tile.modelId, p.component, fineInst);
       }
     }
-    if (tile.modelId !== undefined) {
-      this._styles.onPageResident(tile.modelId, true, entry.geometry, 0, rootHandle.clusterSlots);
+    if (tile.modelId !== undefined && !featurePrebound) {
+      this._styles.onPageResident(tile.modelId, true, entry.geometry, 0, rootHandle.clusterSlots, rootHandle);
     }
 
     this._activeFineEntries.add(entry);
+    this._forceReselect = true;
+    this._feedback.markDirty();
+  }
+
+  private _applyPrecomputedBoundsToResource(
+    tile: MountedTile,
+    geometry: number,
+    resource: NaniteResourceHandle,
+    isFine: boolean
+  ): void {
+    const gh = tile.geomMaxHalfByGeom?.get(geometry);
+    if (gh !== undefined) {
+      this._scene.setResourceExplodeGeomHalf(resource, gh[0], gh[1], gh[2]);
+    }
+    if (isFine) {
+      const nb = tile.nodeCentroidByGeom?.get(geometry);
+      if (nb !== undefined && nb.words.length === resource.nodeCount * 4 * 3) {
+        this._scene.setResourceNodeCentroidBounds(resource, nb.quantHeader, nb.words);
+      }
+    }
+  }
+
+  private _applyPrecomputedBoundsToTile(tile: MountedTile, bounds: DecodedFeatureBounds): void {
+    if (bounds.geomMaxHalfWords !== undefined && bounds.geomMaxHalfWords.length >= 4) {
+      const w = bounds.geomMaxHalfWords;
+      const f = new Float32Array(w.buffer, w.byteOffset, w.length);
+      const map = new Map<number, readonly [number, number, number]>();
+      for (let i = 0; i + 3 < w.length; i += 4) {
+        map.set(w[i]!, [f[i + 1]!, f[i + 2]!, f[i + 3]!]);
+      }
+      tile.geomMaxHalfByGeom = map;
+    }
+    if (
+      bounds.hasNodeBounds &&
+      bounds.nodeGeoms !== undefined &&
+      bounds.nodeQuantHeader !== undefined &&
+      bounds.nodeCentroidWords !== undefined
+    ) {
+      const map = new Map<number, { readonly quantHeader: Float32Array; readonly words: Uint32Array }>();
+      const quantHeader = bounds.nodeQuantHeader;
+      const allWords = bounds.nodeCentroidWords;
+      for (let i = 0; i < bounds.nodeGeoms.length; i++) {
+        const g = bounds.nodeGeoms[i]!;
+        const start = g.startRecord * 3;
+        const end = start + g.childCount * 3;
+        if (end <= allWords.length) {
+          map.set(g.geometry, { quantHeader, words: allWords.subarray(start, end) });
+        }
+      }
+      tile.nodeCentroidByGeom = map;
+    }
+    for (const [geom, res] of tile.bootResByGeom) {
+      this._applyPrecomputedBoundsToResource(tile, geom, res, false);
+    }
+    for (let i = 0; i < tile.fineEntries.length; i++) {
+      const fe = tile.fineEntries[i]!;
+      if (!fe.retired && fe.resource !== undefined) {
+        this._applyPrecomputedBoundsToResource(tile, fe.geometry, fe.resource, true);
+      }
+    }
     this._forceReselect = true;
     this._feedback.markDirty();
   }
@@ -2207,12 +2766,26 @@ export class NaniteUnifiedRuntime {
     this._recentlyOutside.delete(entry);
     const key = entry.key;
     this._releaseFineGpu(entry, true);
+    this._poolSaturated = false;
+    if (this._pool.occupancyRatio < 0.9) {
+      this._clearEvictedSuppression();
+    }
     if (key !== undefined && this._resources.active) {
       void this._resources.requestNativeStream({ action: 'close', key }).promise.catch(() => {});
     }
     this._selectNextFineEntry(entry.tile);
     this._forceReselect = true;
     this._feedback.markDirty();
+  }
+
+  private _clearEvictedSuppression(): void {
+    if (this._evictedSuppressionCount === 0) {
+      return;
+    }
+    for (const entry of this._activeFineEntries) {
+      entry.evictedUntilMs.clear();
+    }
+    this._evictedSuppressionCount = 0;
   }
 
   private _releaseFineGpu(entry: UnifiedFineEntry, restoreBoot: boolean): void {
@@ -2222,6 +2795,10 @@ export class NaniteUnifiedRuntime {
     this._queuedDetailPages.delete(entry);
     entry.queuedPages.clear();
     entry.inflightPages.clear();
+    if (entry.evictedUntilMs.size > 0) {
+      this._evictedSuppressionCount = Math.max(0, this._evictedSuppressionCount - entry.evictedUntilMs.size);
+      entry.evictedUntilMs.clear();
+    }
 
     for (let i = this._readyDetailPages.length - 1; i >= 0; i--) {
       if (this._readyDetailPages[i]!.entry === entry) {
@@ -2249,7 +2826,7 @@ export class NaniteUnifiedRuntime {
       const page = entry.pages[p];
       if (page !== undefined) {
         if (entry.tile.modelId !== undefined) {
-          this._styles.onPageEvicted(entry.tile.modelId, true, entry.geometry, p);
+          this._styles.onPageEvicted(entry.tile.modelId, true, entry.geometry, p, page.handle);
         }
         this._clearPickSlots(page.handle.clusterSlots);
         this._pool.releasePage(page.handle, true);
@@ -2268,6 +2845,15 @@ export class NaniteUnifiedRuntime {
   }
 
   private _applyFeedback(submissionSerial: number): void {
+    this._pool.advanceEpoch();
+    const now = performance.now();
+    const occupancy = this._pool.occupancyRatio;
+    if (occupancy < 0.85) {
+      this._clearEvictedSuppression();
+    }
+    if (this._poolSaturated && (occupancy < 0.9 || this._pool.coldEvictableChunkCount() >= 64)) {
+      this._poolSaturated = false;
+    }
     let hasQueued = false;
     for (const entry of this._activeFineEntries) {
       const dir = entry.directory;
@@ -2276,21 +2862,37 @@ export class NaniteUnifiedRuntime {
       }
       const pageCount = dir.pages.length;
 
-      // Transitively close wantedMask over DAG dependencies.
+      // Transitively close wantedMask and usedMask over DAG dependencies in linear O(P + E) time
+      // so every active page and its ancestor dependency chain is touched at most once per epoch.
       let changed = true;
       while (changed) {
         changed = false;
         for (let p = pageCount - 1; p >= 1; p--) {
-          if ((entry.wantedMask[p >>> 5]! & (1 << (p & 31))) === 0) {
+          const pWord = p >>> 5;
+          if (pWord >= entry.wantedMask.length) {
             continue;
           }
-          for (const dep of dir.pages[p]!.dependencies) {
+          const pBit = (1 << (p & 31)) >>> 0;
+          const isW = (entry.wantedMask[pWord]! & pBit) !== 0;
+          const isU = (entry.usedMask[pWord]! & pBit) !== 0;
+          if (!isW && !isU) {
+            continue;
+          }
+          const deps = dir.pages[p]!.dependencies;
+          for (let d = 0; d < deps.length; d++) {
+            const dep = deps[d]!;
             if (dep >= 1) {
               const dWord = dep >>> 5;
               const dBit = (1 << (dep & 31)) >>> 0;
-              if ((entry.wantedMask[dWord]! & dBit) === 0) {
-                entry.wantedMask[dWord] = (entry.wantedMask[dWord]! | dBit) >>> 0;
-                changed = true;
+              if (dWord < entry.wantedMask.length) {
+                if (isW && (entry.wantedMask[dWord]! & dBit) === 0) {
+                  entry.wantedMask[dWord] = (entry.wantedMask[dWord]! | dBit) >>> 0;
+                  changed = true;
+                }
+                if (isU && (entry.usedMask[dWord]! & dBit) === 0) {
+                  entry.usedMask[dWord] = (entry.usedMask[dWord]! | dBit) >>> 0;
+                  changed = true;
+                }
               }
             }
           }
@@ -2300,8 +2902,8 @@ export class NaniteUnifiedRuntime {
       for (let p = 1; p < pageCount; p++) {
         const bit = (1 << (p & 31)) >>> 0;
         const wIdx = p >>> 5;
-        const isWanted = (entry.wantedMask[wIdx]! & bit) !== 0;
-        const isUsed = (entry.usedMask[wIdx]! & bit) !== 0;
+        const isWanted = wIdx < entry.wantedMask.length && (entry.wantedMask[wIdx]! & bit) !== 0;
+        const isUsed = wIdx < entry.usedMask.length && (entry.usedMask[wIdx]! & bit) !== 0;
         const resPage = entry.pages[p];
         if (resPage !== undefined) {
           if (isWanted || isUsed) {
@@ -2313,8 +2915,20 @@ export class NaniteUnifiedRuntime {
           }
           entry.queuedPages.delete(p);
         } else if (isWanted) {
-          if (!entry.inflightPages.has(p)) {
+          const suppressedUntil = entry.evictedUntilMs.get(p);
+          let suppressed = false;
+          if (suppressedUntil !== undefined) {
+            if (now < suppressedUntil || occupancy >= 0.92) {
+              suppressed = true;
+            } else {
+              entry.evictedUntilMs.delete(p);
+              this._evictedSuppressionCount = Math.max(0, this._evictedSuppressionCount - 1);
+            }
+          }
+          if (!suppressed && !entry.inflightPages.has(p)) {
             entry.queuedPages.add(p);
+          } else if (suppressed) {
+            entry.queuedPages.delete(p);
           }
         } else {
           entry.queuedPages.delete(p);
@@ -2348,18 +2962,37 @@ export class NaniteUnifiedRuntime {
     const page = entry.pages[pageIndex];
     if (page !== undefined) {
       if (entry.tile.modelId !== undefined) {
-        this._styles.onPageEvicted(entry.tile.modelId, true, entry.geometry, pageIndex);
+        this._styles.onPageEvicted(entry.tile.modelId, true, entry.geometry, pageIndex, page.handle);
       }
       this._clearPickSlots(page.handle.clusterSlots);
       for (let i = 0; i < page.pinnedDeps.length; i++) {
         const dep = page.pinnedDeps[i]!;
-        if (dep.handle.pinCount > 0) {
-          this._pool.unpinPage(dep.handle);
+        if (this._pool.isPageAlive(dep.handle)) {
+          // Refresh newly unpinned parent dependency epoch so releasing a child never triggers
+          // an immediate cascading eviction of still-needed ancestor pages at the LRU head.
+          this._pool.touchPage(dep.handle);
+          if (dep.handle.pinCount > 0) {
+            this._pool.unpinPage(dep.handle);
+          }
         }
       }
       entry.pages[pageIndex] = undefined;
     }
     if (!entry.retired && entry.resource !== undefined) {
+      if (!entry.evictedUntilMs.has(pageIndex)) {
+        this._evictedSuppressionCount++;
+      }
+      entry.evictedUntilMs.set(pageIndex, performance.now() + EVICTED_RELOAD_COOLDOWN_MS);
+      if (!this._evictResetCamValid) {
+        this._evictResetCamPos.x = this._camPos.x;
+        this._evictResetCamPos.y = this._camPos.y;
+        this._evictResetCamPos.z = this._camPos.z;
+        this._evictResetCamForward.x = this._camForward.x;
+        this._evictResetCamForward.y = this._camForward.y;
+        this._evictResetCamForward.z = this._camForward.z;
+        this._evictResetCamValid = true;
+      }
+      entry.queuedPages.delete(pageIndex);
       this._scene.setPageResidency(entry.resource, pageIndex, undefined);
       this._forceReselect = true;
       this._feedback.markDirty();
@@ -2367,7 +3000,7 @@ export class NaniteUnifiedRuntime {
   }
 
   private _scheduleDetailFetches(): void {
-    if (this._closed || this._queuedDetailPages.size === 0) {
+    if (this._closed || this._poolSaturated || this._queuedDetailPages.size === 0) {
       return;
     }
 
@@ -2555,9 +3188,371 @@ export class NaniteUnifiedRuntime {
     }
   }
 
+  private _detailFrameBudget(): {
+    readonly maxInstalls: number;
+    readonly maxMs: number;
+    readonly maxBytes: number;
+  } {
+    if (this._hadSubmittedFrame && this._styles.hasActiveFeatureTransforms) {
+      return {
+        maxInstalls: ACTIVE_STYLE_DETAIL_INSTALLS_PER_FRAME,
+        maxMs: ACTIVE_STYLE_DETAIL_INSTALL_MS_PER_FRAME,
+        maxBytes: ACTIVE_STYLE_DETAIL_BYTES_PER_FRAME,
+      };
+    }
+    const burst = performance.now() < this._burstUntilMs;
+    return {
+      maxInstalls: burst ? BURST_DETAIL_INSTALLS_PER_FRAME : MAX_DETAIL_INSTALLS_PER_FRAME,
+      maxMs: burst ? BURST_DETAIL_INSTALL_MS_PER_FRAME : MAX_DETAIL_INSTALL_MS_PER_FRAME,
+      maxBytes: burst ? BURST_DETAIL_BYTES_PER_FRAME : STEADY_DETAIL_BYTES_PER_FRAME,
+    };
+  }
+
+  private _pickReadyDetailBatch(
+    wantEncoded: boolean,
+    budget: { readonly maxInstalls: number; readonly maxBytes: number }
+  ): { readonly picked: ReadyDetailItem[]; readonly subBytes: number } {
+    const picked: ReadyDetailItem[] = [];
+    const usedEntries = new Set<UnifiedFineEntry>();
+    const deferred: ReadyDetailItem[] = [];
+    let subBytes = 0;
+
+    const align = this._backend.device.limits.minStorageBufferOffsetAlignment;
+    const alignBytes = (bytes: number) => Math.ceil(bytes / align) * align;
+
+    for (let i = 0; i < this._readyDetailPages.length; i++) {
+      const item = this._readyDetailPages[i]!;
+      if (
+        item.entry.retired ||
+        item.entry.pages[item.pageIndex] !== undefined ||
+        item.entry.directory === undefined
+      ) {
+        continue;
+      }
+      const deps = item.entry.directory.pages[item.pageIndex]!.dependencies;
+      let depsReady = true;
+      for (let d = 0; d < deps.length; d++) {
+        if (item.entry.pages[deps[d]!] === undefined) {
+          depsReady = false;
+          break;
+        }
+      }
+      const sameEnc = (item.result.data.encoding !== undefined) === wantEncoded;
+      const stepBytes = alignBytes(Math.max(4, Math.ceil(item.result.data.source.byteLength / 4) * 4));
+      const isFirstOfFrame = this._detailInstallBytesThisFrame === 0 && picked.length === 0;
+      if (
+        depsReady &&
+        sameEnc &&
+        !usedEntries.has(item.entry) &&
+        this._detailInstallsThisFrame + picked.length < budget.maxInstalls &&
+        (isFirstOfFrame ||
+          (this._detailInstallBytesThisFrame + subBytes + stepBytes <= budget.maxBytes &&
+            subBytes + stepBytes <= MAX_DETAIL_BATCH_BYTES))
+      ) {
+        usedEntries.add(item.entry);
+        picked.push(item);
+        subBytes += stepBytes;
+      } else {
+        deferred.push(item);
+      }
+    }
+
+    this._readyDetailPages.length = 0;
+    this._readyDetailPages.push(...deferred);
+    return { picked, subBytes };
+  }
+
+  private _prepareAndEncodeDetailInstall(
+    encoder: GPUCommandEncoder,
+    picked: readonly ReadyDetailItem[],
+    sourceBuffer: GPUBuffer,
+    ranges: readonly { readonly offset: number; readonly size: number }[]
+  ): {
+    readonly tx: NaniteBatchInstallTransaction | undefined;
+    readonly preparedItems: {
+      readonly item: ReadyDetailItem;
+      readonly rangeIndex: number;
+      readonly reserved: ReservedPage;
+      readonly pinnedDeps: ResidentDetailPage[];
+    }[];
+  } {
+    const preparedItems: {
+      readonly item: ReadyDetailItem;
+      readonly rangeIndex: number;
+      readonly reserved: ReservedPage;
+      readonly pinnedDeps: ResidentDetailPage[];
+    }[] = [];
+    for (let i = 0; i < picked.length; i++) {
+      const item = picked[i]!;
+      if (
+        item.entry.retired ||
+        item.entry.directory === undefined ||
+        item.entry.pages[item.pageIndex] !== undefined
+      ) {
+        continue;
+      }
+      const dir = item.entry.directory;
+      const deps = dir.pages[item.pageIndex]!.dependencies;
+      const pinnedDeps: ResidentDetailPage[] = [];
+      let depsMissing = false;
+      for (let d = 0; d < deps.length; d++) {
+        const depPage = item.entry.pages[deps[d]!];
+        if (depPage === undefined) {
+          depsMissing = true;
+          break;
+        }
+        this._pool.pinPage(depPage.handle);
+        pinnedDeps.push(depPage);
+      }
+      if (depsMissing) {
+        for (const dep of pinnedDeps) {
+          this._pool.unpinPage(dep.handle);
+        }
+        continue;
+      }
+
+      const pageInfo = dir.pages[item.pageIndex]!;
+      const boxes = computeQuantizedClusterBoxes(item.result.data, dir, item.pageIndex);
+      let reserved = this._pool.planAndReservePage(
+        item.entry.pageOwner,
+        item.pageIndex,
+        item.result.data,
+        pageInfo.vertexBase,
+        { clusterBounds: boxes, cullMode: 0, blend: false }
+      );
+      if (reserved === undefined && this._evictOldestOutsideEntry()) {
+        reserved = this._pool.planAndReservePage(
+          item.entry.pageOwner,
+          item.pageIndex,
+          item.result.data,
+          pageInfo.vertexBase,
+          { clusterBounds: boxes, cullMode: 0, blend: false }
+        );
+      }
+      if (reserved === undefined) {
+        this._poolSaturated = true;
+        this._readyDetailPages.length = 0;
+        for (const qSet of this._queuedDetailPages.values()) {
+          qSet.clear();
+        }
+        this._queuedDetailPages.clear();
+        for (const dep of pinnedDeps) {
+          if (this._pool.isPageAlive(dep.handle) && dep.handle.pinCount > 0) {
+            this._pool.unpinPage(dep.handle);
+          }
+        }
+        break;
+      }
+      preparedItems.push({ item, rangeIndex: i, reserved, pinnedDeps });
+    }
+
+    if (preparedItems.length === 0) {
+      return { tx: undefined, preparedItems };
+    }
+
+    const installItems: NaniteBatchInstallItem[] = [];
+    for (const prep of preparedItems) {
+      const { item, rangeIndex, reserved } = prep;
+      const dir = item.entry.directory!;
+      const directDeps = dir.pages[item.pageIndex]!.dependencies;
+      const resolveRef = (logicalVertex: number): ResolvedVertexTarget | undefined => {
+        for (let d = 0; d < directDeps.length; d++) {
+          const depPage = item.entry.pages[directDeps[d]!];
+          if (depPage !== undefined) {
+            const target = _resolveInPage(depPage, dir.pages[directDeps[d]!]!, logicalVertex);
+            if (target !== undefined) {
+              return target;
+            }
+          }
+        }
+        for (let p = 0; p < item.entry.pages.length; p++) {
+          const depPage = item.entry.pages[p];
+          if (depPage !== undefined) {
+            const target = _resolveInPage(depPage, dir.pages[p]!, logicalVertex);
+            if (target !== undefined) {
+              return target;
+            }
+          }
+        }
+        return undefined;
+      };
+
+      installItems.push({
+        reserved,
+        sourceBinding: {
+          buffer: sourceBuffer,
+          offset: ranges[rangeIndex]!.offset,
+          size: ranges[rangeIndex]!.size,
+        },
+        rawParameters: item.result.data.parameters,
+        resolveExternalRef: resolveRef,
+      });
+    }
+
+    try {
+      const tx = this._pool.encodeInstallBatch(encoder, installItems);
+      return { tx, preparedItems };
+    } catch (error) {
+      for (const { reserved, pinnedDeps } of preparedItems) {
+        this._pool.releaseReservation(reserved);
+        for (const dep of pinnedDeps) {
+          if (dep.handle.pinCount > 0) {
+            this._pool.unpinPage(dep.handle);
+          }
+        }
+      }
+      throw error;
+    }
+  }
+
+  private _encodeFrameDetailInstall(encoder: GPUCommandEncoder): void {
+    if (this._closed || this._pendingFrameDetailInstall !== undefined) {
+      return;
+    }
+    const budget = this._detailFrameBudget();
+    if (
+      this._detailInstallsThisFrame >= budget.maxInstalls ||
+      this._detailInstallMsThisFrame >= budget.maxMs
+    ) {
+      return;
+    }
+    const t0 = performance.now();
+
+    // 1. Prefer an already GPU-decoded meshopt batch produced asynchronously, coalescing its install into the main frame encoder.
+    if (this._decodedDetailReady !== undefined) {
+      const ready = this._decodedDetailReady;
+      this._decodedDetailReady = undefined;
+      let tx: NaniteBatchInstallTransaction | undefined;
+      let preparedItems: {
+        readonly item: ReadyDetailItem;
+        readonly rangeIndex: number;
+        readonly reserved: ReservedPage;
+        readonly pinnedDeps: ResidentDetailPage[];
+      }[] = [];
+      try {
+        const res = this._prepareAndEncodeDetailInstall(
+          encoder,
+          ready.picked,
+          ready.decodedBatch.buffer,
+          ready.decodedBatch.ranges
+        );
+        tx = res.tx;
+        preparedItems = res.preparedItems;
+      } catch {
+        ready.decodedBatch.release();
+        return;
+      }
+      if (tx === undefined) {
+        ready.decodedBatch.release();
+      } else {
+        this._pendingFrameDetailInstall = {
+          tx,
+          preparedItems,
+          decodedBatch: ready.decodedBatch,
+          stagingBacking: undefined,
+        };
+        this._detailInstallsThisFrame += preparedItems.length;
+        this._detailInstallBytesThisFrame += ready.subBytes;
+        this._detailInstallMsThisFrame += performance.now() - t0;
+      }
+      return;
+    }
+
+    // 2. Otherwise pick raw (unencoded) ready detail pages within frame budget and install directly in the main frame encoder.
+    if (this._readyDetailPages.length === 0) {
+      return;
+    }
+    const { picked, subBytes } = this._pickReadyDetailBatch(false, budget);
+    if (picked.length === 0) {
+      return;
+    }
+    const align = this._backend.device.limits.minStorageBufferOffsetAlignment;
+    const alignBytes = (bytes: number) => Math.ceil(bytes / align) * align;
+    const ranges: { offset: number; size: number }[] = [];
+    let off = 0;
+    for (const p of picked) {
+      const padded = Math.max(4, Math.ceil(p.result.data.source.byteLength / 4) * 4);
+      const aligned = alignBytes(off);
+      ranges.push({ offset: aligned, size: padded });
+      off = aligned + padded;
+    }
+    const staged = this._stageSourceBytes(off, 'nanite unified detail staging', (dst) => {
+      for (let i = 0; i < picked.length; i++) {
+        dst.set(new Uint8Array(picked[i]!.result.data.source), ranges[i]!.offset);
+      }
+    });
+    if (staged === undefined) {
+      return;
+    }
+    let tx: NaniteBatchInstallTransaction | undefined;
+    let preparedItems: {
+      readonly item: ReadyDetailItem;
+      readonly rangeIndex: number;
+      readonly reserved: ReservedPage;
+      readonly pinnedDeps: ResidentDetailPage[];
+    }[] = [];
+    try {
+      const res = this._prepareAndEncodeDetailInstall(encoder, picked, staged.buffer, ranges);
+      tx = res.tx;
+      preparedItems = res.preparedItems;
+    } catch {
+      if (staged.transient !== undefined) {
+        this._backend.buffers!.releaseBacking(staged.transient);
+      }
+      return;
+    }
+    if (tx === undefined) {
+      if (staged.transient !== undefined) {
+        this._backend.buffers!.releaseBacking(staged.transient);
+      }
+    } else {
+      this._pendingFrameDetailInstall = {
+        tx,
+        preparedItems,
+        decodedBatch: undefined,
+        stagingBacking: staged.transient,
+      };
+      this._detailInstallsThisFrame += preparedItems.length;
+      this._detailInstallBytesThisFrame += subBytes;
+      this._detailInstallMsThisFrame += performance.now() - t0;
+    }
+  }
+
+  private _settleFrameDetailInstall(submitted: boolean): void {
+    const pending = this._pendingFrameDetailInstall;
+    if (pending === undefined) {
+      return;
+    }
+    this._pendingFrameDetailInstall = undefined;
+    this._finalizeDetailInstallBatch(
+      submitted,
+      pending.tx,
+      pending.preparedItems,
+      pending.decodedBatch,
+      pending.stagingBacking
+    );
+  }
+
   private _scheduleDetailDrain(): void {
     if (this._detailDrainScheduled || this._closed) {
       return;
+    }
+    // After the first rendered frame, raw pages are installed inline in encode(encoder) without extra queue.submit.
+    // Only schedule the async drain microtask when meshopt GPU decoding is needed (or before the first frame).
+    if (this._hadSubmittedFrame) {
+      if (this._decodedDetailReady !== undefined) {
+        return;
+      }
+      let hasEncoded = false;
+      for (let i = 0; i < this._readyDetailPages.length; i++) {
+        if (this._readyDetailPages[i]!.result.data.encoding !== undefined) {
+          hasEncoded = true;
+          break;
+        }
+      }
+      if (!hasEncoded) {
+        return;
+      }
     }
     this._detailDrainScheduled = true;
     queueMicrotask(() => {
@@ -2573,64 +3568,41 @@ export class NaniteUnifiedRuntime {
       return;
     }
     try {
-      const maxBytesPerFrame =
-        performance.now() < this._burstUntilMs ? BURST_DETAIL_BYTES_PER_FRAME : STEADY_DETAIL_BYTES_PER_FRAME;
+      const budget = this._detailFrameBudget();
       while (
         !this._closed &&
         this._readyDetailPages.length > 0 &&
-        this._detailInstallsThisFrame < MAX_DETAIL_INSTALLS_PER_FRAME &&
-        this._detailInstallMsThisFrame < MAX_DETAIL_INSTALL_MS_PER_FRAME &&
-        (this._detailInstallBytesThisFrame === 0 || this._detailInstallBytesThisFrame < maxBytesPerFrame)
+        this._detailInstallsThisFrame < budget.maxInstalls &&
+        this._detailInstallMsThisFrame < budget.maxMs &&
+        (this._detailInstallBytesThisFrame === 0 || this._detailInstallBytesThisFrame < budget.maxBytes)
       ) {
-        const picked: ReadyDetailItem[] = [];
-        const usedEntries = new Set<UnifiedFineEntry>();
-        const deferred: ReadyDetailItem[] = [];
-        const wantEncoded = this._readyDetailPages[0]!.result.data.encoding !== undefined;
-        let subBytes = 0;
-
-        const align = this._backend.device.limits.minStorageBufferOffsetAlignment;
-        const alignBytes = (bytes: number) => Math.ceil(bytes / align) * align;
-
-        for (let i = 0; i < this._readyDetailPages.length; i++) {
-          const item = this._readyDetailPages[i]!;
-          if (
-            item.entry.retired ||
-            item.entry.pages[item.pageIndex] !== undefined ||
-            item.entry.directory === undefined
-          ) {
-            continue;
+        if (this._hadSubmittedFrame) {
+          // Decode at most one encoded meshopt batch ahead for the next main frame's inline install.
+          if (this._decodedDetailReady !== undefined) {
+            break;
           }
-          const deps = item.entry.directory.pages[item.pageIndex]!.dependencies;
-          let depsReady = true;
-          for (let d = 0; d < deps.length; d++) {
-            if (item.entry.pages[deps[d]!] === undefined) {
-              depsReady = false;
-              break;
-            }
+          const { picked, subBytes } = this._pickReadyDetailBatch(true, budget);
+          if (picked.length === 0) {
+            break;
           }
-          const sameEnc = (item.result.data.encoding !== undefined) === wantEncoded;
-          const stepBytes = alignBytes(Math.max(4, Math.ceil(item.result.data.source.byteLength / 4) * 4));
-          const isFirstOfFrame = this._detailInstallBytesThisFrame === 0 && picked.length === 0;
-          if (
-            depsReady &&
-            sameEnc &&
-            !usedEntries.has(item.entry) &&
-            this._detailInstallsThisFrame + picked.length < MAX_DETAIL_INSTALLS_PER_FRAME &&
-            (isFirstOfFrame ||
-              (this._detailInstallBytesThisFrame + subBytes + stepBytes <= maxBytesPerFrame &&
-                subBytes + stepBytes <= MAX_DETAIL_BATCH_BYTES))
-          ) {
-            usedEntries.add(item.entry);
-            picked.push(item);
-            subBytes += stepBytes;
-          } else {
-            deferred.push(item);
+          const t0 = performance.now();
+          const decoder = await this._getDecoder();
+          if (this._closed) {
+            break;
           }
+          const decodedBatch = await decoder.decodeBlocks(picked.map((p) => _meshoptInputs(p.result.data)));
+          if (this._closed) {
+            decodedBatch.release();
+            break;
+          }
+          this._decodedDetailReady = { picked, decodedBatch, subBytes };
+          this._detailInstallMsThisFrame += performance.now() - t0;
+          // Stop after staging one decoded batch; encode(encoder) installs it in the main command buffer.
+          break;
         }
 
-        this._readyDetailPages.length = 0;
-        this._readyDetailPages.push(...deferred);
-
+        const wantEncoded = this._readyDetailPages[0]!.result.data.encoding !== undefined;
+        const { picked, subBytes } = this._pickReadyDetailBatch(wantEncoded, budget);
         if (picked.length === 0) {
           break;
         }
@@ -2653,7 +3625,7 @@ export class NaniteUnifiedRuntime {
     let stagingBacking: ManagedBufferBacking | undefined;
     let sourceBuffer: GPUBuffer;
     const ranges: { offset: number; size: number }[] = [];
-    const preparedItems: {
+    let preparedItems: {
       readonly item: ReadyDetailItem;
       readonly rangeIndex: number;
       readonly reserved: ReservedPage;
@@ -2697,163 +3669,171 @@ export class NaniteUnifiedRuntime {
         return;
       }
 
-      for (let i = 0; i < picked.length; i++) {
-        const item = picked[i]!;
-        if (item.entry.retired || item.entry.directory === undefined) {
-          continue;
-        }
-        const dir = item.entry.directory;
-        const deps = dir.pages[item.pageIndex]!.dependencies;
-        const pinnedDeps: ResidentDetailPage[] = [];
-        let depsMissing = false;
-        for (let d = 0; d < deps.length; d++) {
-          const depPage = item.entry.pages[deps[d]!];
-          if (depPage === undefined) {
-            depsMissing = true;
-            break;
-          }
-          this._pool.pinPage(depPage.handle);
-          pinnedDeps.push(depPage);
-        }
-        if (depsMissing) {
-          for (const dep of pinnedDeps) {
-            this._pool.unpinPage(dep.handle);
-          }
-          continue;
-        }
-
-        const pageInfo = dir.pages[item.pageIndex]!;
-        const boxes = computeQuantizedClusterBoxes(item.result.data, dir, item.pageIndex);
-        let reserved = this._pool.planAndReservePage(
-          item.entry.pageOwner,
-          item.pageIndex,
-          item.result.data,
-          pageInfo.vertexBase,
-          { clusterBounds: boxes, cullMode: 0, blend: false }
-        );
-        if (reserved === undefined && this._evictOldestOutsideEntry()) {
-          reserved = this._pool.planAndReservePage(
-            item.entry.pageOwner,
-            item.pageIndex,
-            item.result.data,
-            pageInfo.vertexBase,
-            { clusterBounds: boxes, cullMode: 0, blend: false }
-          );
-        }
-        if (reserved === undefined) {
-          for (const dep of pinnedDeps) {
-            this._pool.unpinPage(dep.handle);
-          }
-          continue;
-        }
-        preparedItems.push({ item, rangeIndex: i, reserved, pinnedDeps });
-      }
-
-      if (preparedItems.length === 0) {
+      const encoder = this._backend.createTextureWorkEncoder();
+      const res = this._prepareAndEncodeDetailInstall(encoder, picked, sourceBuffer, ranges);
+      tx = res.tx;
+      preparedItems = res.preparedItems;
+      if (tx === undefined) {
         return;
       }
-
-      const installItems: NaniteBatchInstallItem[] = [];
-      for (const prep of preparedItems) {
-        const { item, rangeIndex, reserved } = prep;
-        const dir = item.entry.directory!;
-        const directDeps = dir.pages[item.pageIndex]!.dependencies;
-        const resolveRef = (logicalVertex: number): ResolvedVertexTarget | undefined => {
-          for (let d = 0; d < directDeps.length; d++) {
-            const depPage = item.entry.pages[directDeps[d]!];
-            if (depPage !== undefined) {
-              const target = _resolveInPage(depPage, dir.pages[directDeps[d]!]!, logicalVertex);
-              if (target !== undefined) {
-                return target;
-              }
-            }
-          }
-          for (let p = 0; p < item.entry.pages.length; p++) {
-            const depPage = item.entry.pages[p];
-            if (depPage !== undefined) {
-              const target = _resolveInPage(depPage, dir.pages[p]!, logicalVertex);
-              if (target !== undefined) {
-                return target;
-              }
-            }
-          }
-          return undefined;
-        };
-
-        installItems.push({
-          reserved,
-          sourceBinding: {
-            buffer: sourceBuffer,
-            offset: ranges[rangeIndex]!.offset,
-            size: ranges[rangeIndex]!.size,
-          },
-          rawParameters: item.result.data.parameters,
-          resolveExternalRef: resolveRef,
-        });
-      }
-      const encoder = this._backend.createTextureWorkEncoder();
-      tx = this._pool.encodeInstallBatch(encoder, installItems);
       this._backend.submitTextureWork(encoder);
       accepted = true;
     } finally {
-      const handles = tx !== undefined ? tx.settle(accepted) : [];
-      for (let i = 0; i < handles.length; i++) {
-        const handle = handles[i];
-        const { item, pinnedDeps } = preparedItems[i]!;
-        if (handle !== undefined) {
-          if (this._closed || item.entry.retired || item.entry.resource === undefined) {
-            for (const dep of pinnedDeps) {
-              if (dep.handle.pinCount > 0) {
-                this._pool.unpinPage(dep.handle);
-              }
+      this._finalizeDetailInstallBatch(accepted, tx, preparedItems, decodedBatch, stagingBacking);
+    }
+  }
+
+  private _finalizeDetailInstallBatch(
+    accepted: boolean,
+    tx: NaniteBatchInstallTransaction | undefined,
+    preparedItems: readonly {
+      readonly item: ReadyDetailItem;
+      readonly rangeIndex: number;
+      readonly reserved: ReservedPage;
+      readonly pinnedDeps: ResidentDetailPage[];
+    }[],
+    decodedBatch: Awaited<ReturnType<MeshoptGpuDecoder['decodeBlocks']>> | undefined,
+    stagingBacking: ManagedBufferBacking | undefined
+  ): void {
+    const handles = tx !== undefined ? tx.settle(accepted) : [];
+    const deferredByModel = new Map<
+      number,
+      {
+        readonly entry: UnifiedFineEntry;
+        readonly pageIndex: number;
+        readonly handle: ResidentPageHandle;
+        readonly record: ResidentDetailPage;
+      }[]
+    >();
+    for (let i = 0; i < handles.length; i++) {
+      const handle = handles[i];
+      const { item, pinnedDeps } = preparedItems[i]!;
+      if (handle !== undefined) {
+        if (this._closed || item.entry.retired || item.entry.resource === undefined) {
+          for (const dep of pinnedDeps) {
+            if (dep.handle.pinCount > 0) {
+              this._pool.unpinPage(dep.handle);
             }
-            this._pool.releasePage(handle, true);
+          }
+          this._pool.releasePage(handle, true);
+        } else {
+          const pageInfo = item.entry.directory!.pages[item.pageIndex]!;
+          const modelId = item.entry.tile.modelId;
+          const needsPrebind =
+            modelId !== undefined &&
+            this._styles.needsFeatureBindingForGeometry(modelId, item.entry.geometry);
+          const record: ResidentDetailPage = {
+            handle,
+            installedSerial: needsPrebind
+              ? Number.MAX_SAFE_INTEGER
+              : this._backend.frameSubmissionSerial + 2,
+            initialPin: true,
+            pinnedDeps,
+            vertexStart: pageInfo.vertexBase,
+            clusterStarts: _extractPageClusterVertexStarts(pageInfo),
+          };
+          item.entry.pages[item.pageIndex] = record;
+          this._recordPickSlots(item.pageIndex, handle.clusterSlots);
+          if (needsPrebind) {
+            let list = deferredByModel.get(modelId!);
+            if (list === undefined) {
+              list = [];
+              deferredByModel.set(modelId!, list);
+            }
+            list.push({ entry: item.entry, pageIndex: item.pageIndex, handle, record });
           } else {
-            const pageInfo = item.entry.directory!.pages[item.pageIndex]!;
-            item.entry.pages[item.pageIndex] = {
-              handle,
-              installedSerial: this._backend.frameSubmissionSerial,
-              initialPin: true,
-              pinnedDeps,
-              vertexStart: pageInfo.vertexBase,
-              clusterStarts: _extractPageClusterVertexStarts(pageInfo),
-            };
-            this._recordPickSlots(item.pageIndex, handle.clusterSlots);
             this._scene.setPageResidency(item.entry.resource, item.pageIndex, handle.clusterSlots);
-            if (item.entry.tile.modelId !== undefined) {
+            if (modelId !== undefined) {
               this._styles.onPageResident(
-                item.entry.tile.modelId,
+                modelId,
                 true,
                 item.entry.geometry,
                 item.pageIndex,
-                handle.clusterSlots
+                handle.clusterSlots,
+                handle
               );
             }
             this._forceReselect = true;
             this._feedback.markDirty();
           }
-        } else {
-          for (const dep of pinnedDeps) {
-            if (dep.handle.pinCount > 0) {
-              this._pool.unpinPage(dep.handle);
-            }
+        }
+      } else {
+        for (const dep of pinnedDeps) {
+          if (dep.handle.pinCount > 0) {
+            this._pool.unpinPage(dep.handle);
           }
         }
       }
-      if (tx === undefined) {
-        for (const { reserved, pinnedDeps } of preparedItems) {
-          this._pool.releaseReservation(reserved);
-          for (const dep of pinnedDeps) {
-            if (dep.handle.pinCount > 0) {
-              this._pool.unpinPage(dep.handle);
-            }
+    }
+    if (tx === undefined) {
+      for (const { reserved, pinnedDeps } of preparedItems) {
+        this._pool.releaseReservation(reserved);
+        for (const dep of pinnedDeps) {
+          if (dep.handle.pinCount > 0) {
+            this._pool.unpinPage(dep.handle);
           }
         }
       }
-      decodedBatch?.release();
-      if (stagingBacking !== undefined) {
-        this._backend.buffers!.releaseBacking(stagingBacking);
-      }
+    }
+    decodedBatch?.release();
+    if (stagingBacking !== undefined) {
+      this._backend.buffers!.releaseBacking(stagingBacking);
+    }
+
+    for (const [modelId, list] of deferredByModel) {
+      void this._styles
+        .bindPagesBeforePublish(
+          modelId,
+          list.map((d) => ({
+            isFine: true,
+            geometry: d.entry.geometry,
+            pageIndex: d.pageIndex,
+            clusterSlots: d.handle.clusterSlots,
+            handle: d.handle,
+          }))
+        )
+        .then(
+          (boundOk) => boundOk,
+          () => false
+        )
+        .then((boundOk) => {
+          let publishedAny = false;
+          for (let i = 0; i < list.length; i++) {
+            const d = list[i]!;
+            const res = d.entry.resource;
+            const stillOwnsSlot =
+              !this._closed &&
+              !d.entry.retired &&
+              res !== undefined &&
+              d.entry.pages[d.pageIndex] === d.record &&
+              this._pool.isPageAlive(d.handle);
+            if (boundOk && stillOwnsSlot && res !== undefined) {
+              this._pool.touchPage(d.handle);
+              d.record.installedSerial = this._backend.frameSubmissionSerial + 2;
+              this._scene.setPageResidency(res, d.pageIndex, d.handle.clusterSlots);
+              publishedAny = true;
+            } else {
+              this._styles.onPageEvicted(modelId, true, d.entry.geometry, d.pageIndex, d.handle);
+              // If pre-binding failed while the entry still held this unpublished page, roll it back cleanly.
+              if (d.entry.pages[d.pageIndex] === d.record) {
+                d.entry.pages[d.pageIndex] = undefined;
+                this._clearPickSlots(d.handle.clusterSlots);
+                for (const dep of d.record.pinnedDeps) {
+                  if (dep.handle.pinCount > 0) {
+                    this._pool.unpinPage(dep.handle);
+                  }
+                }
+                if (this._pool.isPageAlive(d.handle)) {
+                  this._pool.releasePage(d.handle, true);
+                }
+              }
+            }
+          }
+          if (publishedAny) {
+            this._forceReselect = true;
+            this._feedback.markDirty();
+          }
+        });
     }
   }
 
@@ -2969,4 +3949,247 @@ function _resolveInPage(
     clusterWordOffset: placement.chunkWordOffset,
     localVertex: logicalVertex - starts[lo]!,
   };
+}
+
+function _computeExplodedBoundingSpheres(
+  bounds: BoundingSphere,
+  explode: NormalizedModelExplodeOptions | undefined,
+  originEcef: readonly [number, number, number],
+  upEcef: readonly [number, number, number],
+  layerHeightScale: number,
+  manualPad: number,
+  outFrustum: BoundingSphere,
+  outLod: BoundingSphere
+): void {
+  const cx = bounds.center.x;
+  const cy = bounds.center.y;
+  const cz = bounds.center.z;
+  const r = bounds.radius;
+  const safeManual = Math.max(0, manualPad);
+  if (explode === undefined || !explode.enabled || explode.progress <= 1e-5) {
+    outFrustum.center.x = cx;
+    outFrustum.center.y = cy;
+    outFrustum.center.z = cz;
+    outFrustum.radius = r + safeManual;
+    outLod.center.x = cx;
+    outLod.center.y = cy;
+    outLod.center.z = cz;
+    outLod.radius = r;
+    return;
+  }
+
+  const progress = explode.progress;
+  const radius = Math.max(0, explode.radius);
+  const spin = explode.spin;
+  const targetScale = explode.scale;
+  const layerScale = Math.max(layerHeightScale, 1.0);
+  const ux = upEcef[0];
+  const uy = upEcef[1];
+  const uz = upEcef[2];
+
+  const rx = cx - originEcef[0];
+  const ry = cy - originEcef[1];
+  const rz = cz - originEcef[2];
+  const relHeight = rx * ux + ry * uy + rz * uz;
+  const hx = rx - ux * relHeight;
+  const hy = ry - uy * relHeight;
+  const hz = rz - uz * relHeight;
+  const horizLen = Math.hypot(hx, hy, hz);
+  const relLen = Math.hypot(rx, ry, rz);
+
+  const scaleVal = Math.max(1 + (targetScale - 1) * progress, 0.25);
+  const effHoriz = Math.max(0, r);
+  const effVert = Math.max(0, r);
+  const effTotal = Math.max(0, r);
+  const hasSpin = Math.abs(spin) > 1e-4 || explode.mode === 'spiral';
+  const effSpinAngle =
+    Math.abs(spin) > 1e-4 ? Math.abs(progress * spin) : explode.mode === 'spiral' ? progress * 6.2831853 : 0;
+  // Exact uncapped ||s * R(theta) - I||_2 upper bound (matches GPU explodeScaleSpinFactor in naniteHzbSample.wgsl).
+  const rotDev = hasSpin
+    ? Math.sqrt(
+        Math.max(
+          0,
+          scaleVal * scaleVal - 2 * scaleVal * Math.cos(Math.min(effSpinAngle, Math.PI)) + 1
+        )
+      )
+    : 0;
+  const scaleSpinFactor = Math.max(Math.abs(scaleVal - 1), rotDev);
+  const localSlack = scaleSpinFactor * effTotal;
+
+  const smoothstep = (edge0: number, edge1: number, x: number): number => {
+    const t = Math.min(1, Math.max(0, (x - edge0) / (edge1 - edge0)));
+    return t * t * (3 - 2 * t);
+  };
+  const unitDirChordBound = (err: number, baseLen: number): number => {
+    if (baseLen <= 1e-6 || err >= baseLen) {
+      return 2.0;
+    }
+    return 2.0 * Math.sin(0.5 * Math.asin(Math.min(1.0, err / baseLen)));
+  };
+
+  let dx = 0;
+  let dy = 0;
+  let dz = 0;
+  let spread = 0;
+  let ldx = 0;
+  let ldy = 0;
+  let ldz = 0;
+  let hashJitter = 0;
+
+  if (explode.mode === 'radial') {
+    const rScale = progress * radius;
+    const sMin = Math.min(1, Math.max(0, relLen - effTotal) / (layerScale * 1.15));
+    const sMax = Math.min(1, (relLen + effTotal) / (layerScale * 1.15));
+    const wMin = 0.25 + 1.15 * sMin * sMin;
+    const wMax = 0.25 + 1.15 * sMax * sMax + 0.35;
+    const wMid = 0.5 * (wMin + wMax);
+    const dirNoise = layerScale * 0.095;
+    if (relLen > effTotal + dirNoise) {
+      const inv = (rScale * wMid) / relLen;
+      dx = rx * inv;
+      dy = ry * inv;
+      dz = rz * inv;
+      const angErr = rScale * wMax * unitDirChordBound(effTotal + dirNoise, relLen);
+      spread = rScale * 0.5 * (wMax - wMin) + angErr;
+    } else {
+      spread = rScale * wMax;
+    }
+    const shellNorm = Math.min(1, relLen / (layerScale * 1.15));
+    const lodW = 0.25 + 1.15 * shellNorm * shellNorm + 0.175;
+    const ramp = smoothstep(0, layerScale * 0.05, relLen);
+    if (relLen > 1e-4) {
+      const inv = (rScale * lodW * ramp) / relLen;
+      ldx = rx * inv;
+      ldy = ry * inv;
+      ldz = rz * inv;
+    }
+    hashJitter = Math.min(r * 0.5 + 3, rScale * 0.06);
+  } else if (explode.mode === 'layered') {
+    const vCoeff = (progress * radius * 1.1) / (layerScale * 0.75);
+    const vScalar = relHeight * vCoeff;
+    const vSpread = effVert * vCoeff;
+
+    const hScale = progress * radius * 0.95;
+    const rMin = Math.min(1, Math.max(0, horizLen - effHoriz) / (layerScale * 0.22));
+    const rMax = Math.min(1, (horizLen + effHoriz) / (layerScale * 0.22));
+    const wMin = 0.15 + 1.25 * rMin * rMin;
+    const wMax = 0.15 + 1.25 * rMax * rMax + 0.22;
+    const wMid = 0.5 * (wMin + wMax);
+    const dirNoise = layerScale * 0.0265;
+    let hdx = 0;
+    let hdy = 0;
+    let hdz = 0;
+    let hSpread = 0;
+    if (horizLen > effHoriz + dirNoise) {
+      const inv = (hScale * wMid) / horizLen;
+      hdx = hx * inv;
+      hdy = hy * inv;
+      hdz = hz * inv;
+      const angErr = hScale * wMax * unitDirChordBound(effHoriz + dirNoise, horizLen);
+      hSpread = hScale * 0.5 * (wMax - wMin) + angErr;
+    } else {
+      hSpread = hScale * wMax;
+    }
+    dx = hdx + ux * vScalar;
+    dy = hdy + uy * vScalar;
+    dz = hdz + uz * vScalar;
+    spread = Math.hypot(hSpread, vSpread);
+
+    const radialNorm = Math.min(1, horizLen / (layerScale * 0.22));
+    const lodW = 0.15 + 1.25 * radialNorm * radialNorm + 0.11;
+    const ramp = smoothstep(0, layerScale * 0.015, horizLen);
+    let lhdx = 0;
+    let lhdy = 0;
+    let lhdz = 0;
+    if (horizLen > 1e-4) {
+      const inv = (hScale * lodW * ramp) / horizLen;
+      lhdx = hx * inv;
+      lhdy = hy * inv;
+      lhdz = hz * inv;
+    }
+    ldx = lhdx + ux * vScalar;
+    ldy = lhdy + uy * vScalar;
+    ldz = lhdz + uz * vScalar;
+    hashJitter = Math.min(r * 0.5 + 3, progress * radius * 0.04);
+  } else {
+    const vCoeff = (progress * radius * 0.65) / layerScale;
+    const vScalar = relHeight * vCoeff;
+    const vSpread = effVert * vCoeff + progress * radius * 0.25;
+
+    const hScale = progress * radius * 1.05;
+    const rMin = Math.min(1, Math.max(0, horizLen - effHoriz) / (layerScale * 0.22));
+    const rMax = Math.min(1, (horizLen + effHoriz) / (layerScale * 0.22));
+    const wMin = 0.25 + 1.1 * rMin;
+    const wMax = 0.25 + 1.1 * rMax + 0.3;
+    const wMid = 0.5 * (wMin + wMax);
+    const dirNoise = layerScale * 0.0355;
+    const baseTwist = progress * (2.2 + (relHeight / layerScale) * 1.6);
+    const twistSpread = Math.abs(baseTwist) * 0.175 + progress * (effVert / layerScale) * 1.6;
+    let hdx = 0;
+    let hdy = 0;
+    let hdz = 0;
+    let hSpread = 0;
+    let lhdx = 0;
+    let lhdy = 0;
+    let lhdz = 0;
+    if (horizLen > 1e-4) {
+      const hDirX = hx / horizLen;
+      const hDirY = hy / horizLen;
+      const hDirZ = hz / horizLen;
+      const rawTx = uy * hDirZ - uz * hDirY + 1e-5;
+      const rawTy = uz * hDirX - ux * hDirZ;
+      const rawTz = ux * hDirY - uy * hDirX;
+      const tLen = Math.hypot(rawTx, rawTy, rawTz) || 1;
+      const tx = rawTx / tLen;
+      const ty = rawTy / tLen;
+      const tz = rawTz / tLen;
+      const twistMid = baseTwist * 0.825;
+      const ct = Math.cos(twistMid);
+      const st = Math.sin(twistMid);
+      const swX = hDirX * ct + tx * st;
+      const swY = hDirY * ct + ty * st;
+      const swZ = hDirZ * ct + tz * st;
+      const swLen = Math.hypot(swX, swY, swZ) || 1;
+      if (horizLen > effHoriz + dirNoise && twistSpread < 1.35) {
+        const inv = (hScale * wMid) / swLen;
+        hdx = swX * inv;
+        hdy = swY * inv;
+        hdz = swZ * inv;
+        const angTotal = Math.min(
+          twistSpread + Math.asin(Math.min(1.0, (effHoriz + dirNoise) / horizLen)),
+          Math.PI
+        );
+        hSpread = hScale * 0.5 * (wMax - wMin) + 2 * hScale * wMax * Math.sin(0.5 * angTotal);
+      } else {
+        hSpread = hScale * wMax;
+      }
+      const radialNorm = Math.min(1, horizLen / (layerScale * 0.22));
+      const lodW = 0.25 + 1.1 * radialNorm + 0.15;
+      const ramp = smoothstep(0, layerScale * 0.02, horizLen);
+      const lInv = (hScale * lodW * ramp) / swLen;
+      lhdx = swX * lInv;
+      lhdy = swY * lInv;
+      lhdz = swZ * lInv;
+    } else {
+      hSpread = hScale * wMax;
+    }
+    dx = hdx + ux * vScalar;
+    dy = hdy + uy * vScalar;
+    dz = hdz + uz * vScalar;
+    spread = Math.hypot(hSpread, vSpread);
+    ldx = lhdx + ux * vScalar;
+    ldy = lhdy + uy * vScalar;
+    ldz = lhdz + uz * vScalar;
+    hashJitter = Math.min(r * 0.5 + 3, progress * radius * 0.08);
+  }
+
+  outFrustum.center.x = cx + dx;
+  outFrustum.center.y = cy + dy;
+  outFrustum.center.z = cz + dz;
+  outFrustum.radius = r + spread + localSlack + safeManual;
+
+  outLod.center.x = cx + ldx;
+  outLod.center.y = cy + ldy;
+  outLod.center.z = cz + ldz;
+  outLod.radius = r * scaleVal + hashJitter;
 }

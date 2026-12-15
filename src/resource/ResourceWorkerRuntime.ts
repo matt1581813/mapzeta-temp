@@ -524,6 +524,21 @@ export class ResourceWorkerRuntime {
           ? [stream.bytes]
           : stream?.kind === 'featurePages'
             ? stream.pages.flatMap((page) => (page.bytes === undefined ? [] : [page.bytes]))
+            : stream?.kind === 'featureBounds'
+              ? [
+                  ...(stream.bounds.featureBoundsWords === undefined
+                    ? []
+                    : [stream.bounds.featureBoundsWords.buffer]),
+                  ...(stream.bounds.geomMaxHalfWords === undefined
+                    ? []
+                    : [stream.bounds.geomMaxHalfWords.buffer]),
+                  ...(stream.bounds.nodeQuantHeader === undefined
+                    ? []
+                    : [stream.bounds.nodeQuantHeader.buffer]),
+                  ...(stream.bounds.nodeCentroidWords === undefined
+                    ? []
+                    : [stream.bounds.nodeCentroidWords.buffer]),
+                ]
             : stream?.kind === 'preparedRoots'
             ? stream.rows.flatMap(({ directory, root, topology, routing }) => {
                 const buffers = [directory, root.data.source, root.data.parameters.buffer];

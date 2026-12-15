@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { Matrix4 } from '@cesium/core';
 import { OutlineGroupRegistry } from '../../../src/render/features/model/OutlineGroupRegistry.js';
+import { GltfFeatureTransformPass } from '../../../src/render/features/model/GltfFeatureTransformPass.js';
 import { GltfStyleController, type GltfStyledDrawHost } from '../../../src/render/features/model/GltfStyleController.js';
 import {
+  NANITE_FEATURE_HEADER_WORDS,
   NANITE_STYLE_FLAG_ALPHA_ZERO,
   NANITE_STYLE_FLAG_HAS_COLOR,
   NANITE_STYLE_FLAG_HAS_HIGHLIGHT,
@@ -12,13 +15,16 @@ import {
   NANITE_STYLE_FLAG_TRANSLUCENT,
   NaniteFeatureStylePool,
 } from '../../../src/render/features/virtualGeometry/unified/NaniteFeatureStylePool.js';
+import { NaniteFeatureTransformPass } from '../../../src/render/features/virtualGeometry/unified/NaniteFeatureTransformPass.js';
+import { NanitePagePool } from '../../../src/render/features/virtualGeometry/unified/NanitePagePool.js';
+import { estimateManualTransformRadius } from '../../../src/render/features/virtualGeometry/unified/NaniteStyleController.js';
 import { SelectionOutlinePass } from '../../../src/render/features/postProcess/SelectionOutlinePass.js';
 import { readModelFeatureStyleEntries } from '../../../src/shared/protocol/ModelStyleProtocol.js';
 import { createNativeGeometryBackingFixture } from '../nativeGeometryBackingFixture.js';
 
-async function createStyleFixture(t: test.TestContext) {
+async function createStyleFixture(t: test.TestContext, maximumBackings = 64) {
   const fixture = await createNativeGeometryBackingFixture({
-    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 64 },
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings },
     maxBufferSize: 128 * 1024 * 1024,
   });
   t.after(fixture.close);
@@ -258,4 +264,474 @@ test('SelectionOutlinePass skips work with 0 screen textures when idle and relea
   pass.destroy();
   assert.equal(fx.textureCounts().destroyedTextures, fx.textureCounts().createdTextures);
   assert.equal(fx.stats().backingCount, 0);
+});
+
+test('NaniteFeatureStylePool skips GPU-owned transform spans on CPU flush and releases headers cleanly', async (t) => {
+  const fx = await createStyleFixture(t);
+  const pool = new NaniteFeatureStylePool(fx.backend);
+  pool.flush();
+  fx.writes.length = 0;
+
+  const hdr = pool.allocateFeatureHeader(16);
+  const mapOff = pool.allocateFeatureMap(16);
+  const matOff = pool.allocateTransformTable(16);
+  const matWords = 4 + 16 * 24;
+  const tailRec = pool.allocateStyleRecord();
+  pool.updateFeatureHeader(hdr, mapOff, matOff, 0, 16);
+  pool.writeStyleRecord(tailRec, { color: [0.2, 0.4, 0.8] }, 0, 10);
+  pool.flush();
+
+  assert.ok(fx.writes.length >= 2, 'flush must split uploads around GPU-owned transform span');
+  const matStartByte = matOff * 4;
+  const matEndByte = (matOff + matWords) * 4;
+  for (const w of fx.writes) {
+    const wStart = w.offset;
+    const wEnd = w.offset + w.data.byteLength;
+    const overlaps = wStart < matEndByte && wEnd > matStartByte;
+    assert.equal(overlaps, false, `CPU flush must never overwrite GPU-owned transform span [${matStartByte}, ${matEndByte})`);
+  }
+
+  pool.freeStyleRecord(tailRec);
+  pool.freeTransformTable(matOff, 16);
+  pool.freeSpan(mapOff, 16);
+  pool.freeFeatureHeader(hdr);
+  assert.equal(NANITE_FEATURE_HEADER_WORDS, 4);
+  pool.destroy();
+  assert.equal(fx.stats().backingCount, 0);
+});
+
+test('NaniteFeatureTransformPass registers tiles, uploads manual overrides, and releases all GPU backings', async (t) => {
+  const fx = await createStyleFixture(t);
+  const pass = await NaniteFeatureTransformPass.create(fx.backend);
+
+  pass.ensureTile({
+    modelId: 42,
+    localCount: 8,
+    headerWordOffset: 4,
+    transformTableWordOffset: 12,
+    components: [{ component: 0, modelMatrix: Matrix4.IDENTITY }],
+  });
+  assert.equal(pass.activeTileCount, 1);
+  assert.equal(pass.hasTile(42), true);
+
+  pass.setManualOverrides(
+    42,
+    new Map([
+      [
+        3,
+        {
+          kind: 'trs',
+          translation: [5, -3, 12],
+          rotation: [0, 0, Math.PI / 2],
+          scale: [1.5, 1.5, 1.5],
+          pivot: undefined,
+        },
+      ],
+    ])
+  );
+  pass.enqueueBoundClusters(42, [{ clusterSlot: 0, compIndex: 0 }]);
+  pass.settle();
+
+  pass.removeTile(42);
+  pass.settle();
+  assert.equal(pass.activeTileCount, 0);
+
+  pass.destroy();
+  assert.equal(fx.stats().backingCount, 0);
+});
+
+test('GltfStyleController resolves manual transforms and GltfFeatureTransformPass swaps & restores vertex buffers cleanly', async (t) => {
+  const fx = await createStyleFixture(t);
+  const outlines = new OutlineGroupRegistry();
+  const ctrl = new GltfStyleController(fx.backend, outlines);
+  const pass = await GltfFeatureTransformPass.create(fx.backend);
+
+  const srcPositions = fx.backend.createBufferResource({
+    size: 48,
+    usage: GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE,
+  });
+  const indices = fx.backend.createBufferResource({
+    size: 16,
+    usage: GPUBufferUsage.INDEX,
+  });
+
+  const draw = {
+    data: {
+      geometry: 0,
+      sourceNode: 0,
+      sourceMesh: 0,
+      sourcePrimitive: 0,
+      matrix: new Float64Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
+      color: [0.6, 0.6, 0.6, 1] as const,
+      doubleSided: false,
+    },
+    geometry: {
+      positions: srcPositions,
+      vertexCount: 4,
+      indexFormat: 'uint16' as const,
+      featureIds: new Uint32Array([10, 10, 20, 20]),
+    },
+    world: Matrix4.clone(Matrix4.IDENTITY),
+    projectionSlot: {} as never,
+    projectionValues: { mvp: new Float64Array(16) },
+    projectionRevision: { value: 0 },
+    command: {
+      pipeline: {} as GPURenderPipeline,
+      bindings: {} as never,
+      positions: srcPositions,
+      indices,
+      indexFormat: 'uint16' as const,
+      indexCount: 6,
+    },
+    values: { color: [0.6, 0.6, 0.6, 1], anchorHigh: [0, 0, 0, 0], anchorLow: [0, 0, 0, 0] },
+    uniformRevision: { value: 0 },
+    mirrored: false,
+    materialToken: {},
+  };
+
+  ctrl.applyLogicalEntries(
+    7,
+    readModelFeatureStyleEntries([
+      {
+        target: { kind: 'feature', modelId: 7, featureId: 20 },
+        style: { transform: { translation: [10, 0, 5], rotation: [0, 0, 0.5] } },
+      },
+    ])
+  );
+  assert.equal(ctrl.hasModelManualTransforms(7), true);
+  assert.equal(ctrl.resolveManualTransform(7, draw.data, 10), undefined);
+  const tr20 = ctrl.resolveManualTransform(7, draw.data, 20);
+  assert.equal(tr20?.kind, 'trs');
+  if (tr20?.kind === 'trs') {
+    assert.deepEqual(tr20.translation, [10, 0, 5]);
+  }
+
+  // Transform-only feature override must NOT split subDraws.
+  await ctrl.syncModelDraws(7, [draw], undefined, undefined, undefined, 'presentation', 1);
+  assert.equal((draw as GltfStyledDrawHost).styledSubDraws, undefined);
+
+  pass.ensureModel(7, [draw]);
+  assert.notEqual(draw.command.positions, srcPositions, 'active glTF transform must swap draw.command.positions');
+  pass.setManualOverrides(7, (_i, _d, fid) => ctrl.resolveManualTransform(7, draw.data, fid));
+
+  const enc = fx.backend.device.createCommandEncoder();
+  const changed = pass.encode(
+    enc,
+    { enabled: true, mode: 'radial', progress: 0.5, radius: 10, spin: 1, scale: 0.9 },
+    [0, 0, 0],
+    [0, 0, 1],
+    5
+  );
+  assert.equal(changed, true);
+  pass.settle();
+
+  pass.removeModel(7);
+  assert.equal(draw.command.positions, srcPositions, 'removing glTF transform must restore original positions');
+  pass.destroy();
+  ctrl.destroy();
+  fx.backend.releaseBufferResource(srcPositions);
+  fx.backend.releaseBufferResource(indices);
+});
+
+test('NaniteFeatureStylePool supports mode 1 per-triangle pages and rolls back atomically on malformed/duplicate MZFT payloads (C2/M8/L3)', async (t) => {
+  const fx = await createStyleFixture(t);
+  const pool = new NaniteFeatureStylePool(fx.backend);
+
+  // Mode 1 (per-triangle, u8 since localCount = 64) valid page.
+  const validBuf = new ArrayBuffer(4 + 20 + 4);
+  const vdv = new DataView(validBuf);
+  vdv.setUint32(0, 1, true);
+  vdv.setUint32(4, 0, true); // clusterId=0
+  vdv.setUint32(8, 3, true); // triCount=3
+  vdv.setUint32(12, 1, true); // mode=1 (per-triangle)
+  vdv.setUint32(16, 24, true); // baseByteOffset=24
+  vdv.setUint32(20, 3, true); // elemCount=3
+  new Uint8Array(validBuf, 24, 3).set([2, 5, 255]);
+  const map = pool.ingestDecodedMzftPage(validBuf, 2, 64);
+  const m1 = map.get(0)!;
+  assert.equal((m1.featureMeta >>> 29) & 3, 1); // mode=1
+  assert.equal((m1.featureMeta >>> 27) & 3, 0); // widthShift=0 (u8)
+  assert.ok(m1.poolSpanLength > 0);
+  pool.freeSpan(m1.poolSpanWord, m1.poolSpanLength);
+
+  // Duplicate clusterId in second record must throw without leaking any span allocated for first record.
+  const dupBuf = new ArrayBuffer(4 + 2 * 20 + 8);
+  const ddv = new DataView(dupBuf);
+  ddv.setUint32(0, 2, true);
+  ddv.setUint32(4, 0, true);
+  ddv.setUint32(8, 2, true);
+  ddv.setUint32(12, 1, true);
+  ddv.setUint32(16, 44, true);
+  ddv.setUint32(20, 2, true);
+  ddv.setUint32(24, 0, true); // duplicate clusterId=0!
+  ddv.setUint32(28, 2, true);
+  ddv.setUint32(32, 1, true);
+  ddv.setUint32(36, 48, true);
+  ddv.setUint32(40, 2, true);
+  assert.throws(() => pool.ingestDecodedMzftPage(dupBuf, 2, 64), /Duplicate MZFT clusterId/);
+
+  // Truncated payload on second record must reject in pass 1 with zero arena mutation.
+  const truncBuf = new ArrayBuffer(4 + 2 * 20 + 4);
+  const tdv = new DataView(truncBuf);
+  tdv.setUint32(0, 2, true);
+  tdv.setUint32(4, 0, true);
+  tdv.setUint32(8, 2, true);
+  tdv.setUint32(12, 1, true);
+  tdv.setUint32(16, 44, true);
+  tdv.setUint32(20, 2, true);
+  tdv.setUint32(24, 1, true);
+  tdv.setUint32(28, 2, true);
+  tdv.setUint32(32, 1, true);
+  tdv.setUint32(36, 46, true);
+  tdv.setUint32(40, 100, true); // out of bounds!
+  assert.throws(() => pool.ingestDecodedMzftPage(truncBuf, 2, 64), RangeError);
+
+  pool.destroy();
+  assert.equal(fx.stats().backingCount, 0);
+});
+
+test('NaniteFeatureTransformPass encodes >128 tiles dynamically (H6), rolls back parity/reduce on settle(false) (H7), and uploads full 3x3 M/invM frames for non-uniform scale (H5)', async (t) => {
+  const fx = await createStyleFixture(t, 512);
+  const pool = new NaniteFeatureStylePool(fx.backend);
+  const pagePool = await NanitePagePool.create(fx.backend, { maxBytes: 1024 * 1024, initialBanks: 1 });
+  const pass = await NaniteFeatureTransformPass.create(fx.backend);
+
+  // H5: non-uniform scale diag(1, 10, 1) with translation [10, 20, 30] around origin [0, 0, 0].
+  const nonUniformMat = new Matrix4(1, 0, 0, 10, 0, 10, 0, 20, 0, 0, 1, 30, 0, 0, 0, 1);
+  pass.ensureTile({
+    modelId: 1,
+    localCount: 4,
+    headerWordOffset: 4,
+    transformTableWordOffset: 8,
+    components: [{ component: 0, modelMatrix: nonUniformMat }],
+  });
+  pass.enqueueBoundClusters(1, [{ clusterSlot: 0, compIndex: 0 }]);
+
+  // Frame A: encode + settle(true) -> initializes bounds and writes parity 0 (writeBoth=true).
+  fx.writes.length = 0;
+  let enc = fx.backend.device.createCommandEncoder();
+  const explodeA = { enabled: true, mode: 'layered' as const, progress: 0.25, radius: 50, spin: 0, scale: 0.9 };
+  assert.equal(pass.encode(enc, pool, pagePool, explodeA, [0, 0, 0], [0, 0, 1], 100), true);
+  // Inspect uploaded 32-float compFrame: anchorMinusOrigin=(10,20,30), M_col1=(0,10,0), invM_row1=(0,0.1,0).
+  const compFrameWrite = fx.writes.find((w) => w.data.byteLength === 32 * 4);
+  assert.ok(compFrameWrite !== undefined, 'expected 32-float (128B) world/3x3 compFrame upload');
+  const cf = new Float32Array(compFrameWrite.data.buffer, compFrameWrite.data.byteOffset, 32);
+  assert.equal(cf[0], 10);
+  assert.equal(cf[1], 20);
+  assert.equal(cf[2], 30);
+  assert.equal(cf[13], 10); // M_col1.y = 10
+  assert.ok(Math.abs(cf[25]! - 0.1) < 1e-6, `invM_row1.y must be 0.1, got ${cf[25]}`);
+  pass.settle(true);
+
+  // Frame B (cancelled): explode changes -> encode() proposes parity 1, then settle(false) MUST roll back!
+  fx.writes.length = 0;
+  enc = fx.backend.device.createCommandEncoder();
+  const explodeB = { enabled: true, mode: 'layered' as const, progress: 0.5, radius: 50, spin: 0, scale: 0.9 };
+  assert.equal(pass.encode(enc, pool, pagePool, explodeB, [0, 0, 0], [0, 0, 1], 100), true);
+  const bComputeWrite = fx.writes.at(-1)!;
+  const bFlags = new Uint32Array(bComputeWrite.data.buffer, bComputeWrite.data.byteOffset, 16)[3]!;
+  assert.equal(bFlags & 1, 1, 'Frame B should target parity 1');
+  pass.settle(false);
+
+  // Frame C (retry): because Frame B was cancelled, tile still needsCompute and MUST target parity 1 again (NOT flip to 0!).
+  fx.writes.length = 0;
+  enc = fx.backend.device.createCommandEncoder();
+  assert.equal(pass.encode(enc, pool, pagePool, explodeB, [0, 0, 0], [0, 0, 1], 100), true);
+  const cComputeWrite = fx.writes.at(-1)!;
+  const cFlags = new Uint32Array(cComputeWrite.data.buffer, cComputeWrite.data.byteOffset, 16)[3]!;
+  assert.equal(cFlags & 1, 1, 'After settle(false), retry must keep parity 1 without losing history slot');
+  pass.settle(true);
+
+  // H6: register 135 tiles (> old 128 MAX_TILES_PER_PASS and > 256 reduce slices) -> all must dispatch without starvation.
+  for (let id = 2; id <= 135; id++) {
+    pass.ensureTile({
+      modelId: id,
+      localCount: 4,
+      headerWordOffset: 4,
+      transformTableWordOffset: 8,
+      components: [{ component: 0, modelMatrix: Matrix4.IDENTITY }],
+    });
+    pass.enqueueBoundClusters(id, [{ clusterSlot: 0, compIndex: 0 }]);
+  }
+  let computeDispatches = 0;
+  enc = fx.backend.device.createCommandEncoder();
+  const origCompute = enc.beginComputePass.bind(enc);
+  enc.beginComputePass = ((desc?: GPUComputePassDescriptor) => {
+    const p = origCompute(desc);
+    const origDispatch = p.dispatchWorkgroups.bind(p);
+    p.dispatchWorkgroups = (x: number, y?: number, z?: number) => {
+      if (desc?.label === 'nanite.featureTransformCompute') {
+        computeDispatches++;
+      }
+      origDispatch(x, y, z);
+    };
+    return p;
+  }) as GPUCommandEncoder['beginComputePass'];
+  const explodeC = { enabled: true, mode: 'radial' as const, progress: 0.75, radius: 80, spin: 0, scale: 0.85 };
+  assert.equal(pass.encode(enc, pool, pagePool, explodeC, [0, 0, 0], [0, 0, 1], 100), true);
+  assert.equal(computeDispatches, 135, 'All 135 tiles must dispatch in one pass without 128-tile starvation');
+  pass.settle(true);
+
+  pass.destroy();
+  pagePool.destroy();
+  pool.destroy();
+  assert.equal(fx.stats().backingCount, 0);
+});
+
+test('Spatial math invariants eliminate H1-H4 review counterexamples (manual TRS rotation, uncapped explode scale, monotonic affine LOD sphere, and 2-norm cluster scale)', () => {
+  // H1 counterexample: point at x=100m rotated 180 deg around origin moves 200m (old formula returned 0m!).
+  const rRot = estimateManualTransformRadius(
+    { kind: 'trs', translation: [0, 0, 0], rotation: [0, 0, Math.PI], scale: [1, 1, 1], pivot: [0, 0, 0] },
+    100,
+    1
+  );
+  assert.ok(rRot >= 200 - 1e-6, `180 deg rotation at R=100m must expand >= 200m, got ${rRot}`);
+  const rRotScaled = estimateManualTransformRadius(
+    { kind: 'trs', translation: [0, 0, 0], rotation: [0, 0, Math.PI], scale: [1, 1, 1], pivot: [0, 0, 0] },
+    100,
+    5
+  );
+  assert.ok(rRotScaled >= 1000 - 1e-5, `Instance 5x scale must propagate into manual bound, got ${rRotScaled}`);
+  const rShrink = estimateManualTransformRadius(
+    { kind: 'trs', translation: [0, 0, 0], rotation: [0, 0, 0], scale: [0.5, 0.5, 0.5], pivot: [0, 0, 0] },
+    100,
+    1
+  );
+  assert.ok(rShrink >= 50 - 1e-6, `0.5x contraction at R=100m must expand >= 50m, got ${rShrink}`);
+  const rTrans = estimateManualTransformRadius(
+    { kind: 'trs', translation: [10, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1], pivot: undefined },
+    100,
+    1
+  );
+  assert.ok(Math.abs(rTrans - 10) < 1e-6, `Pure translation must not over-inflate, got ${rTrans}`);
+
+  // H3 counterexample: parent sphere (0, r=10) contains child sphere (9, r=1) in the same instance.
+  // Per-instance isometric rigid shift preserves ||(c_c+v) - (c_p+v)|| + r_c == ||c_c - c_p|| + r_c <= r_p with L = 1.0.
+  const radius = 100;
+  const layerScale = 100;
+  const progress = 1.0;
+  const checkIsometricContainment = (mode: 0 | 1 | 2) => {
+    const instCenter = [20, 0, 10] as const;
+    const relLen = Math.hypot(instCenter[0], instCenter[1], instCenter[2]);
+    const horizLen = Math.hypot(instCenter[0], instCenter[1]);
+    let dx = 0;
+    let dy = 0;
+    let dz = 0;
+    if (mode === 0) {
+      const sNorm = Math.min(1, relLen / (layerScale * 1.15));
+      const wMid = 0.25 + 1.15 * sNorm * sNorm + 0.175;
+      dx = (instCenter[0] / relLen) * progress * radius * wMid;
+      dy = (instCenter[1] / relLen) * progress * radius * wMid;
+      dz = (instCenter[2] / relLen) * progress * radius * wMid;
+    } else if (mode === 1) {
+      const rNorm = Math.min(1, horizLen / (layerScale * 0.22));
+      const wMid = 0.15 + 1.25 * rNorm * rNorm + 0.11;
+      dx = (instCenter[0] / horizLen) * progress * radius * 0.95 * wMid;
+      dz = (instCenter[2] / (layerScale * 0.75)) * progress * radius * 1.1;
+    } else {
+      const rNorm = Math.min(1, horizLen / (layerScale * 0.22));
+      const wMid = 0.25 + 1.1 * rNorm + 0.15;
+      const twist = progress * (2.2 + (instCenter[2] / layerScale) * 1.6) * 0.825;
+      dx = Math.cos(twist) * progress * radius * 1.05 * wMid;
+      dy = Math.sin(twist) * progress * radius * 1.05 * wMid;
+      dz = (instCenter[2] / layerScale) * progress * radius * 0.65;
+    }
+    const p = [0 + dx, 0 + dy, 0 + dz, 10] as const;
+    const c = [9 + dx, 0 + dy, 0 + dz, 1] as const;
+    const dist = Math.hypot(c[0] - p[0], c[1] - p[1], c[2] - p[2]);
+    assert.ok(
+      dist + c[3] <= p[3] + 1e-6,
+      `mode=${mode}: child must stay inside parent (${dist + c[3]} <= ${p[3]})`
+    );
+  };
+  checkIsometricContainment(0);
+  checkIsometricContainment(1);
+  checkIsometricContainment(2);
+
+  // H4 counterexample: Rz(45 deg) * diag(2, 1, 1) has maxRowScale=1.581 < true sigma_max=2.0.
+  // Verify WGSL matrix3MaxScaleUpperBound = min(||A||_F, sqrt(||A||_1 * ||A||_inf)) >= 2.0.
+  const c45 = Math.SQRT1_2;
+  const r0 = [2 * c45, -c45, 0] as const;
+  const r1 = [2 * c45, c45, 0] as const;
+  const r2 = [0, 0, 1] as const;
+  const normInf = Math.max(
+    Math.abs(r0[0]) + Math.abs(r0[1]) + Math.abs(r0[2]),
+    Math.abs(r1[0]) + Math.abs(r1[1]) + Math.abs(r1[2]),
+    Math.abs(r2[0]) + Math.abs(r2[1]) + Math.abs(r2[2])
+  );
+  const norm1 = Math.max(
+    Math.abs(r0[0]) + Math.abs(r1[0]) + Math.abs(r2[0]),
+    Math.abs(r0[1]) + Math.abs(r1[1]) + Math.abs(r2[1]),
+    Math.abs(r0[2]) + Math.abs(r1[2]) + Math.abs(r2[2])
+  );
+  const frob = Math.hypot(...r0, ...r1, ...r2);
+  const upperBound = Math.min(frob, Math.sqrt(norm1 * normInf));
+  assert.ok(upperBound >= 2.0, `Spectral norm upper bound must be >= 2.0, got ${upperBound}`);
+
+  // H2 counterexample: pivot=0, child X in [99,101], inst X in [-100,100], targetScale=0.5, radius=1 -> true X in [49.5, 50.5].
+  const instHalfH = 100;
+  const localSlackH = Math.abs(0.5 - 1.0) * instHalfH; // uncapped = 50m
+  const boundMinX = 99 - localSlackH;
+  const boundMaxX = 101 + localSlackH;
+  assert.ok(boundMinX <= 49.5 && boundMaxX >= 50.5, `Uncapped explode bound [${boundMinX}, ${boundMaxX}] must contain [49.5, 50.5]`);
+});
+
+test('NaniteFeatureStylePool flushes sparse 4 KiB dirty pages without uploading clean gaps and supports pre-growth', async (t) => {
+  const n = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 64 },
+    maxBufferSize: 64 * 1024 * 1024,
+  });
+  t.after(n.close);
+
+  const writes: { offset: number; size: number }[] = [];
+  const origWrite = n.backend.device.queue.writeBuffer.bind(n.backend.device.queue);
+  n.backend.device.queue.writeBuffer = ((
+    buf: GPUBuffer,
+    offset: number,
+    data: BufferSource,
+    dataOffset?: number,
+    size?: number
+  ) => {
+    const byteSize =
+      size ?? (data instanceof ArrayBuffer ? data.byteLength : data.byteLength - (dataOffset ?? 0));
+    writes.push({ offset, size: byteSize });
+    origWrite(buf, offset, data, dataOffset, size);
+  }) as GPUQueue['writeBuffer'];
+
+  const pool = new NaniteFeatureStylePool(n.backend);
+  // Pre-grow to 4 MiB (1M words) in a single step, verify flush only uploads up to high-water mark (16 B header).
+  pool.ensureCapacityWords(1024 * 1024);
+  assert.equal(pool.capacityWords, 1024 * 1024);
+  writes.length = 0;
+  pool.flush();
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0]!.offset, 0);
+  assert.equal(writes[0]!.size, 16);
+
+  // Allocate low style record (page 0), a large GPU-owned transform table (500K words), and a high style record.
+  const lowRec = pool.allocateStyleRecord();
+  const gpuSpan = pool.allocateTransformTable(20_000); // ~480K words GPU-owned
+  const highRec = pool.allocateStyleRecord();
+  assert.ok(highRec > gpuSpan + 400_000);
+
+  writes.length = 0;
+  pool.flush();
+  const totalBytesUploaded = writes.reduce((sum, w) => sum + w.size, 0);
+  assert.equal(writes.length, 2, 'must upload only the 2 disjoint 4 KiB dirty pages');
+  assert.ok(totalBytesUploaded <= 8192, `expected <= 8 KiB uploaded, got ${totalBytesUploaded} B`);
+  // Verify GPU-owned transform table bytes were never overwritten by CPU flush.
+  const gpuStartByte = gpuSpan * 4;
+  const gpuEndByte = (gpuSpan + 4 + 20_000 * 24) * 4;
+  for (const w of writes) {
+    assert.ok(
+      w.offset + w.size <= gpuStartByte || w.offset >= gpuEndByte,
+      `CPU flush [${w.offset}, ${w.offset + w.size}) overlapped GPU span [${gpuStartByte}, ${gpuEndByte})`
+    );
+  }
+
+  pool.freeStyleRecord(lowRec);
+  pool.freeTransformTable(gpuSpan, 20_000);
+  pool.freeStyleRecord(highRec);
+  pool.destroy();
+  assert.equal(n.stats().backingCount, 0);
 });

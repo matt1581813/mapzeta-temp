@@ -3,6 +3,7 @@ import type {
   ModelColorMode,
   NormalizedModelFeatureStyleEntry,
   NormalizedModelFeatureStylePatch,
+  NormalizedModelFeatureTransform,
   NormalizedModelHighlightStyle,
   NormalizedModelOutlineStyle,
   NormalizedModelStyleTarget,
@@ -23,6 +24,7 @@ export interface GltfStyleLayer {
   alpha?: number | undefined;
   highlight?: NormalizedModelHighlightStyle | undefined;
   outline?: NormalizedModelOutlineStyle | undefined;
+  transform?: NormalizedModelFeatureTransform | undefined;
 }
 
 export interface GltfOutlineDrawItem {
@@ -87,7 +89,19 @@ function isEmpty(l: GltfStyleLayer): boolean {
     l.colorMode === undefined &&
     l.alpha === undefined &&
     l.highlight === undefined &&
-    l.outline === undefined
+    l.outline === undefined &&
+    l.transform === undefined
+  );
+}
+
+function hasVisualOverride(l: GltfStyleLayer): boolean {
+  return (
+    l.show !== undefined ||
+    l.color !== undefined ||
+    l.colorMode !== undefined ||
+    l.alpha !== undefined ||
+    l.highlight !== undefined ||
+    l.outline !== undefined
   );
 }
 
@@ -105,6 +119,7 @@ function patchLayer(
   if (patch.alpha !== undefined) next.alpha = patch.alpha === null ? undefined : patch.alpha;
   if (patch.highlight !== undefined) next.highlight = patch.highlight === null ? undefined : patch.highlight;
   if (patch.outline !== undefined) next.outline = patch.outline === null ? undefined : patch.outline;
+  if (patch.transform !== undefined) next.transform = patch.transform === null ? undefined : patch.transform;
   return isEmpty(next) ? undefined : next;
 }
 
@@ -116,6 +131,7 @@ function mergeLayers(a?: GltfStyleLayer, b?: GltfStyleLayer, c?: GltfStyleLayer)
     alpha: c?.alpha ?? b?.alpha ?? a?.alpha,
     highlight: c?.highlight ?? b?.highlight ?? a?.highlight,
     outline: c?.outline ?? b?.outline ?? a?.outline,
+    transform: c?.transform ?? b?.transform ?? a?.transform,
   };
 }
 
@@ -244,6 +260,49 @@ export class GltfStyleController {
     return true;
   }
 
+  /** Whether the model currently has any explicit per-model, per-primitive, or per-feature manual transform. */
+  hasModelManualTransforms(modelId: number): boolean {
+    const state = this._models.get(modelId);
+    if (state === undefined) {
+      return false;
+    }
+    if (state.modelPatch?.transform !== undefined) {
+      return true;
+    }
+    for (const layer of state.primitivePatches.values()) {
+      if (layer.transform !== undefined) {
+        return true;
+      }
+    }
+    for (const layer of state.featurePatches.values()) {
+      if (layer.transform !== undefined) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Resolve the winning manual transform override (model -> primitive -> feature) for one glTF draw/feature. */
+  resolveManualTransform(
+    modelId: number,
+    data: ModelDrawData,
+    featureId: number | undefined
+  ): NormalizedModelFeatureTransform | undefined {
+    const state = this._models.get(modelId);
+    if (state === undefined) {
+      return undefined;
+    }
+    const primLayer = resolvePrimitiveLayer(state, data);
+    let result = primLayer?.transform ?? state.modelPatch?.transform;
+    if (featureId !== undefined && state.featurePatches.size > 0) {
+      const primId = data.sourcePrimitive ?? data.geometry;
+      const wild = state.featurePatches.get(featureKey(undefined, featureId));
+      const exact = state.featurePatches.get(featureKey(primId, featureId));
+      result = exact?.transform ?? wild?.transform ?? result;
+    }
+    return result;
+  }
+
   /** Release all sub-draw GPU resources and outline group refs owned by one glTF draw. */
   releaseDrawResources(
     draw: GltfStyledDrawHost,
@@ -309,6 +368,9 @@ export class GltfStyleController {
       const relevantFeatureOverrides = new Map<number, GltfStyleLayer>();
       if (featureIds !== undefined && state.featurePatches.size > 0) {
         for (const [k, layer] of state.featurePatches) {
+          if (!hasVisualOverride(layer)) {
+            continue;
+          }
           const sep = k.indexOf(':');
           const scope = k.slice(0, sep);
           if (scope !== '*' && Number(scope) !== primId) {

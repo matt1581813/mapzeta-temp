@@ -35,6 +35,48 @@ for (let i = 0; i < 65536; i++) {
     (e === 31 ? Infinity : e === 0 ? m * 2 ** -24 : (1 + m / 1024) * 2 ** (e - 15));
 }
 
+const _halfScratchF32 = new Float32Array(1);
+const _halfScratchU32 = new Uint32Array(_halfScratchF32.buffer);
+
+/** Conservative round-up conversion of a non-negative float32 to IEEE 754 binary16. */
+export function floatToHalfCeil(value: number): number {
+  if (!(value > 0)) {
+    return 0;
+  }
+  if (!Number.isFinite(value) || value >= 65504) {
+    return 0x7bff;
+  }
+  _halfScratchF32[0] = value;
+  const bits = _halfScratchU32[0]!;
+  const exp32 = (bits >>> 23) & 0xff;
+  const mant32 = bits & 0x7fffff;
+  let exp16 = exp32 - 127 + 15;
+  if (exp16 <= 0) {
+    if (exp16 < -10) {
+      return 1;
+    }
+    const fullMant = 0x800000 | mant32;
+    const shift = 14 - exp16;
+    const q = (fullMant + ((1 << shift) - 1)) >>> shift;
+    return q;
+  }
+  if (exp16 >= 31) {
+    return 0x7bff;
+  }
+  let mant16 = mant32 >>> 13;
+  if ((mant32 & 0x1fff) !== 0) {
+    mant16++;
+    if (mant16 === 1024) {
+      mant16 = 0;
+      exp16++;
+      if (exp16 >= 31) {
+        return 0x7bff;
+      }
+    }
+  }
+  return (exp16 << 10) | mant16;
+}
+
 export interface NaniteResourceHandle {
   readonly resourceSlot: number;
   readonly pageCount: number;
@@ -60,6 +102,8 @@ export interface NaniteInstanceStyleState {
   readonly featureMapWordOffset?: number;
   readonly hasOutline?: boolean;
   readonly hasOutlineXray?: boolean;
+  readonly hasFeatureTransform?: boolean;
+  readonly hasExplodeTransform?: boolean;
 }
 
 export interface NaniteInstanceCreateOptions {
@@ -96,6 +140,8 @@ interface InternalResource extends NaniteResourceHandle {
   readonly hasStopDescent: boolean;
   readonly hierarchyOffset: number;
   readonly hierarchyWords: number;
+  nodeCentroidOffset: number;
+  nodeCentroidWords: number;
   readonly residencyOffset: number;
   readonly residencyWords: number;
   readonly pageReadyWordRel: number;
@@ -145,6 +191,8 @@ interface InternalInstance extends NaniteInstanceHandle {
   featureMapWordOffset: number;
   hasOutline: boolean;
   hasOutlineXray: boolean;
+  hasFeatureTransform: boolean;
+  hasExplodeTransform: boolean;
   activeIndex: number;
   visible: boolean;
   alive: boolean;
@@ -229,6 +277,7 @@ class StaticSceneBuffer {
       nextHierCap *= 2;
     }
 
+    const nextBacking = this._createBacking((nextResCap + nextHierCap) * 4);
     if (nextResCap > oldResCap) {
       const nextAb = new ArrayBuffer(nextResCap * 4);
       const nextWords = new Uint32Array(nextAb);
@@ -244,7 +293,6 @@ class StaticSceneBuffer {
       this.hierarchy.floats = new Float32Array(nextAb);
     }
 
-    const nextBacking = this._createBacking((nextResCap + nextHierCap) * 4);
     if (this._pendingRelease !== undefined) {
       // Intermediate unsubmitted buffer has never been seen by GPU commands; safe to release immediately.
       this._manager.releaseBacking(this.backing);
@@ -359,13 +407,18 @@ function _markSectionDirty(sec: StaticSection, startWord: number, endWord: numbe
   }
 }
 
+const WORD_BUF_DIRTY_PAGE_SHIFT = 10; // 1024 u32 words = 4 KiB dirty page granularity
+
 class GrowableWordBuffer {
   backing: ManagedBufferBacking;
   buffer: GPUBuffer;
   words: Uint32Array<ArrayBuffer>;
   floats: Float32Array<ArrayBuffer>;
-  dirtyMin = Infinity;
-  dirtyMax = 0;
+  private _dirtyBitmap: Uint32Array;
+  private _dirtyPageMin = Infinity;
+  private _dirtyPageMax = -1;
+  private _needsFullUpload = false;
+  private _fullUploadEnd = 0;
   private _writtenExtent = 0;
 
   constructor(
@@ -379,6 +432,9 @@ class GrowableWordBuffer {
     const ab = new ArrayBuffer(cap * 4);
     this.words = new Uint32Array(ab);
     this.floats = new Float32Array(ab);
+    this._dirtyBitmap = new Uint32Array(
+      Math.max(1, Math.ceil(Math.ceil(cap / (1 << WORD_BUF_DIRTY_PAGE_SHIFT)) / 32))
+    );
     this.backing = this._createBacking(cap * 4);
     this.buffer = this.backing.resource.resource!;
   }
@@ -404,10 +460,21 @@ class GrowableWordBuffer {
     this.buffer = nextBacking.resource.resource!;
     this.words = nextWords;
     this.floats = new Float32Array(nextAb);
+    const nextBitmapWords = Math.max(
+      1,
+      Math.ceil(Math.ceil(nextCap / (1 << WORD_BUF_DIRTY_PAGE_SHIFT)) / 32)
+    );
+    if (nextBitmapWords > this._dirtyBitmap.length) {
+      this._dirtyBitmap = new Uint32Array(nextBitmapWords);
+    } else {
+      this._dirtyBitmap.fill(0);
+    }
+    this._dirtyPageMin = Infinity;
+    this._dirtyPageMax = -1;
     const markEnd = Math.max(liveExtentWords, Math.min(this._writtenExtent, nextCap));
     if (markEnd > 0) {
-      this.dirtyMin = 0;
-      this.dirtyMax = Math.max(this.dirtyMax, markEnd);
+      this._needsFullUpload = true;
+      this._fullUploadEnd = Math.max(this._fullUploadEnd, markEnd);
     }
     this._onGrow();
   }
@@ -416,29 +483,114 @@ class GrowableWordBuffer {
     if (endWord <= startWord) {
       return;
     }
-    if (startWord < this.dirtyMin) {
-      this.dirtyMin = startWord;
+    if (endWord > this._writtenExtent) {
+      this._writtenExtent = endWord;
     }
-    if (endWord > this.dirtyMax) {
-      this.dirtyMax = endWord;
+    if (this._needsFullUpload) {
+      if (endWord > this._fullUploadEnd) {
+        this._fullUploadEnd = endWord;
+      }
+      return;
     }
+    const firstPage = startWord >>> WORD_BUF_DIRTY_PAGE_SHIFT;
+    const lastPage = (endWord - 1) >>> WORD_BUF_DIRTY_PAGE_SHIFT;
+    if (firstPage < this._dirtyPageMin) {
+      this._dirtyPageMin = firstPage;
+    }
+    if (lastPage > this._dirtyPageMax) {
+      this._dirtyPageMax = lastPage;
+    }
+    const firstWord = firstPage >>> 5;
+    const lastWord = lastPage >>> 5;
+    if (firstWord === lastWord) {
+      const count = lastPage - firstPage + 1;
+      const mask = count === 32 ? 0xffffffff : (((1 << count) - 1) << (firstPage & 31)) >>> 0;
+      this._dirtyBitmap[firstWord] = (this._dirtyBitmap[firstWord]! | mask) >>> 0;
+      return;
+    }
+    const headMask = (0xffffffff << (firstPage & 31)) >>> 0;
+    this._dirtyBitmap[firstWord] = (this._dirtyBitmap[firstWord]! | headMask) >>> 0;
+    for (let w = firstWord + 1; w < lastWord; w++) {
+      this._dirtyBitmap[w] = 0xffffffff;
+    }
+    const tailShift = (lastPage & 31) + 1;
+    const tailMask = tailShift === 32 ? 0xffffffff : ((1 << tailShift) - 1) >>> 0;
+    this._dirtyBitmap[lastWord] = (this._dirtyBitmap[lastWord]! | tailMask) >>> 0;
   }
 
   flush(queue: GPUQueue): boolean {
-    if (this.dirtyMin >= this.dirtyMax) {
+    const totalWords = this.words.length;
+    if (this._needsFullUpload) {
+      this._needsFullUpload = false;
+      const end = Math.min(totalWords, this._fullUploadEnd);
+      this._fullUploadEnd = 0;
+      this._dirtyPageMin = Infinity;
+      this._dirtyPageMax = -1;
+      if (end > 0) {
+        queue.writeBuffer(this.buffer, 0, this.words.buffer, 0, end * 4);
+        if (end > this._writtenExtent) {
+          this._writtenExtent = end;
+        }
+        return true;
+      }
       return false;
     }
-    const start = Math.max(0, this.dirtyMin);
-    const end = Math.min(this.words.length, this.dirtyMax);
-    if (end > start) {
-      queue.writeBuffer(this.buffer, start * 4, this.words.buffer, start * 4, (end - start) * 4);
-      if (end > this._writtenExtent) {
-        this._writtenExtent = end;
+    if (this._dirtyPageMin > this._dirtyPageMax) {
+      return false;
+    }
+    const startPage = this._dirtyPageMin;
+    const endPage = this._dirtyPageMax;
+    this._dirtyPageMin = Infinity;
+    this._dirtyPageMax = -1;
+
+    const minWordIdx = startPage >>> 5;
+    const maxWordIdx = Math.min(this._dirtyBitmap.length - 1, endPage >>> 5);
+    let uploaded = false;
+    let runStart = -1;
+    let runEnd = -1;
+    const emitRun = (sPage: number, ePage: number) => {
+      const sWord = sPage << WORD_BUF_DIRTY_PAGE_SHIFT;
+      const eWord = Math.min(totalWords, (ePage + 1) << WORD_BUF_DIRTY_PAGE_SHIFT);
+      if (eWord > sWord) {
+        queue.writeBuffer(this.buffer, sWord * 4, this.words.buffer, sWord * 4, (eWord - sWord) * 4);
+        if (eWord > this._writtenExtent) {
+          this._writtenExtent = eWord;
+        }
+        uploaded = true;
+      }
+    };
+    for (let wIdx = minWordIdx; wIdx <= maxWordIdx; wIdx++) {
+      let bits = this._dirtyBitmap[wIdx]!;
+      if (bits === 0) {
+        if (runStart !== -1) {
+          emitRun(runStart, runEnd);
+          runStart = -1;
+        }
+        continue;
+      }
+      this._dirtyBitmap[wIdx] = 0;
+      const basePage = wIdx << 5;
+      while (bits !== 0) {
+        const lsb = bits & -bits;
+        const bit = 31 - Math.clz32(lsb);
+        bits ^= lsb;
+        const page = basePage + bit;
+        if (runStart === -1) {
+          runStart = page;
+          runEnd = page;
+        } else if (page === runEnd + 1) {
+          runEnd = page;
+        } else {
+          emitRun(runStart, runEnd);
+          runStart = page;
+          runEnd = page;
+        }
       }
     }
-    this.dirtyMin = Infinity;
-    this.dirtyMax = 0;
-    return end > start;
+    if (runStart !== -1) {
+      emitRun(runStart, runEnd);
+    }
+    return uploaded;
   }
 
   destroy(): void {
@@ -524,45 +676,64 @@ export class NaniteSceneTable {
       this.bindingRevision++;
     };
     const storageCopyDst = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
-    this._staticBuf = new StaticSceneBuffer(
-      _manager,
-      INITIAL_RESOURCE_SLOTS * NANITE_RESOURCE_RECORD_WORDS,
-      INITIAL_HIERARCHY_WORDS,
-      storageCopyDst,
-      bump
-    );
-    this._residencyBuf = new GrowableWordBuffer(
-      _manager,
-      'nanite scene residency',
-      INITIAL_RESIDENCY_WORDS,
-      storageCopyDst,
-      bump
-    );
-    this._instanceCullsBuf = new GrowableWordBuffer(
-      _manager,
-      'nanite scene instance culls',
-      INITIAL_INSTANCE_SLOTS * NANITE_INSTANCE_CULL_WORDS,
-      storageCopyDst,
-      bump
-    );
-    this._instancesBuf = new GrowableWordBuffer(
-      _manager,
-      'nanite scene instances',
-      INITIAL_INSTANCE_SLOTS * NANITE_INSTANCE_RECORD_WORDS,
-      storageCopyDst,
-      bump
-    );
-    this._transformsBuf = new GrowableWordBuffer(
-      _manager,
-      'nanite scene transforms',
-      INITIAL_TRANSFORM_SLOTS * 48,
-      storageCopyDst,
-      bump
-    );
-    this._selectionStateBacking = this._createSelectionStateBacking(
-      this.historyBank1BaseWord + this._historyAlloc.capacity
-    );
-    this._selectionStateBuffer = this._selectionStateBacking.resource.resource!;
+    let staticBuf: StaticSceneBuffer | undefined;
+    let residencyBuf: GrowableWordBuffer | undefined;
+    let instanceCullsBuf: GrowableWordBuffer | undefined;
+    let instancesBuf: GrowableWordBuffer | undefined;
+    let transformsBuf: GrowableWordBuffer | undefined;
+    try {
+      staticBuf = new StaticSceneBuffer(
+        _manager,
+        INITIAL_RESOURCE_SLOTS * NANITE_RESOURCE_RECORD_WORDS,
+        INITIAL_HIERARCHY_WORDS,
+        storageCopyDst,
+        bump
+      );
+      residencyBuf = new GrowableWordBuffer(
+        _manager,
+        'nanite scene residency',
+        INITIAL_RESIDENCY_WORDS,
+        storageCopyDst,
+        bump
+      );
+      instanceCullsBuf = new GrowableWordBuffer(
+        _manager,
+        'nanite scene instance culls',
+        INITIAL_INSTANCE_SLOTS * NANITE_INSTANCE_CULL_WORDS,
+        storageCopyDst,
+        bump
+      );
+      instancesBuf = new GrowableWordBuffer(
+        _manager,
+        'nanite scene instances',
+        INITIAL_INSTANCE_SLOTS * NANITE_INSTANCE_RECORD_WORDS,
+        storageCopyDst,
+        bump
+      );
+      transformsBuf = new GrowableWordBuffer(
+        _manager,
+        'nanite scene transforms',
+        INITIAL_TRANSFORM_SLOTS * 48,
+        storageCopyDst,
+        bump
+      );
+      this._selectionStateBacking = this._createSelectionStateBacking(
+        this.historyBank1BaseWord + this._historyAlloc.capacity
+      );
+      this._selectionStateBuffer = this._selectionStateBacking.resource.resource!;
+      this._staticBuf = staticBuf;
+      this._residencyBuf = residencyBuf;
+      this._instanceCullsBuf = instanceCullsBuf;
+      this._instancesBuf = instancesBuf;
+      this._transformsBuf = transformsBuf;
+    } catch (error) {
+      transformsBuf?.destroy();
+      instancesBuf?.destroy();
+      instanceCullsBuf?.destroy();
+      residencyBuf?.destroy();
+      staticBuf?.destroy();
+      throw error;
+    }
   }
 
   static create(backend: WebGPUBackend, options: { readonly maxBanks: number }): NaniteSceneTable {
@@ -618,6 +789,29 @@ export class NaniteSceneTable {
 
   get maxHierarchyDepth(): number {
     return this._maxHierarchyDepth;
+  }
+
+  /** Conservative local-space maximum distance from the origin across the resource's tight AABB (0 if unknown). */
+  getResourceLocalMaxRadius(handle: NaniteResourceHandle): number {
+    const res = this._resources[handle.resourceSlot];
+    if (res === undefined || !res.alive) {
+      return 0;
+    }
+    const rBase = res.resourceSlot * NANITE_RESOURCE_RECORD_WORDS;
+    const rf = this._staticBuf.resources.floats;
+    const minX = rf[rBase + 16]!;
+    const minY = rf[rBase + 17]!;
+    const minZ = rf[rBase + 18]!;
+    const maxX = rf[rBase + 19]!;
+    const maxY = rf[rBase + 20]!;
+    const maxZ = rf[rBase + 21]!;
+    if (!(minX <= maxX && minY <= maxY && minZ <= maxZ)) {
+      return 0;
+    }
+    const ax = Math.max(Math.abs(minX), Math.abs(maxX));
+    const ay = Math.max(Math.abs(minY), Math.abs(maxY));
+    const az = Math.max(Math.abs(minZ), Math.abs(maxZ));
+    return Math.hypot(ax, ay, az);
   }
 
   get residencyBuffer(): GPUBuffer {
@@ -1091,6 +1285,8 @@ export class NaniteSceneTable {
       hasStopDescent,
       hierarchyOffset,
       hierarchyWords,
+      nodeCentroidOffset: -1,
+      nodeCentroidWords: 0,
       residencyOffset,
       residencyWords,
       pageReadyWordRel: 0,
@@ -1231,6 +1427,11 @@ export class NaniteSceneTable {
     res.alive = false;
     this._resources[res.resourceSlot] = undefined;
     this._hierarchyAlloc.free(res.hierarchyOffset, res.hierarchyWords);
+    if (res.nodeCentroidOffset >= 0 && res.nodeCentroidWords > 0) {
+      this._hierarchyAlloc.free(res.nodeCentroidOffset, res.nodeCentroidWords);
+      res.nodeCentroidOffset = -1;
+      res.nodeCentroidWords = 0;
+    }
     this._residencyAlloc.free(res.residencyOffset, res.residencyWords);
     this._resourceFreelist.free(res.resourceSlot);
     if (res.hasStopDescent) {
@@ -1244,6 +1445,73 @@ export class NaniteSceneTable {
         }
       }
       this._maxHierarchyDepth = nextMax;
+    }
+  }
+
+  /**
+   * Attach Plan A per-geometry conservative max feature half-extents (local metres) into the
+   * ResourceRecord's free words (rBase+22, rBase+23) without adding any GPU storage buffers.
+   */
+  setResourceExplodeGeomHalf(resource: NaniteResourceHandle, hx: number, hy: number, hz: number): void {
+    const res = this._requireLiveResource(resource);
+    const rBase = res.resourceSlot * NANITE_RESOURCE_RECORD_WORDS;
+    const resW = this._staticBuf.resources.words;
+    const w22 = (floatToHalfCeil(hx) | (floatToHalfCeil(hy) << 16)) >>> 0;
+    const w23 = (floatToHalfCeil(hz) | 0x00010000) >>> 0;
+    if (resW[rBase + 22] === w22 && resW[rBase + 23] === w23) {
+      return;
+    }
+    resW[rBase + 22] = w22;
+    resW[rBase + 23] = w23;
+    this._staticBuf.markResourceDirty(rBase + 22, rBase + 24);
+  }
+
+  /**
+   * Attach Plan B per-node-child quantized centroid AABBs into staticScene.hierarchy and store
+   * its relative offset (+1) in ResourceRecord free slot rBase+15 (zero new storage bindings).
+   */
+  setResourceNodeCentroidBounds(
+    resource: NaniteResourceHandle,
+    quantHeader: Float32Array,
+    packedWords: Uint32Array
+  ): void {
+    const res = this._requireLiveResource(resource);
+    const expectedWords = res.nodeCount * 4 * 3;
+    if (quantHeader.length < 6 || packedWords.length < expectedWords) {
+      throw new RangeError('Node centroid bounds payload is shorter than resource hierarchy child count.');
+    }
+    const totalWords = 6 + expectedWords;
+    let offset = res.nodeCentroidOffset;
+    if (offset < 0 || res.nodeCentroidWords !== totalWords) {
+      if (offset >= 0 && res.nodeCentroidWords > 0) {
+        this._hierarchyAlloc.free(offset, res.nodeCentroidWords);
+      }
+      offset = this._hierarchyAlloc.allocate(totalWords);
+      while (offset === -1) {
+        this._hierarchyAlloc.grow(this._hierarchyAlloc.capacity * 2);
+        offset = this._hierarchyAlloc.allocate(totalWords);
+      }
+      this._staticBuf.ensureCapacity(
+        this._resourceFreelist.capacity * NANITE_RESOURCE_RECORD_WORDS,
+        Math.max(this._hierarchyAlloc.capacity, this._hierarchyAlloc.highWater),
+        this._hierarchyAlloc.highWater
+      );
+      res.nodeCentroidOffset = offset;
+      res.nodeCentroidWords = totalWords;
+    }
+    const hf = this._staticBuf.hierarchy.floats;
+    const hw = this._staticBuf.hierarchy.words;
+    for (let i = 0; i < 6; i++) {
+      hf[offset + i] = quantHeader[i]!;
+    }
+    hw.set(packedWords.subarray(0, expectedWords), offset + 6);
+    this._staticBuf.markHierarchyDirty(offset, offset + totalWords);
+    const rBase = res.resourceSlot * NANITE_RESOURCE_RECORD_WORDS;
+    const resW = this._staticBuf.resources.words;
+    const tag = (offset + 1) >>> 0;
+    if (resW[rBase + 15] !== tag) {
+      resW[rBase + 15] = tag;
+      this._staticBuf.markResourceDirty(rBase + 15, rBase + 16);
     }
   }
 
@@ -1375,6 +1643,8 @@ export class NaniteSceneTable {
       featureMapWordOffset: 0,
       hasOutline: false,
       hasOutlineXray: false,
+      hasFeatureTransform: false,
+      hasExplodeTransform: false,
       anchorHigh,
       anchorLow,
       rotCols: [m[0]!, m[1]!, m[2]!, m[4]!, m[5]!, m[6]!, m[8]!, m[9]!, m[10]!],
@@ -1481,6 +1751,7 @@ export class NaniteSceneTable {
     }
     if (state.featureMapWordOffset !== undefined && inst.featureMapWordOffset !== state.featureMapWordOffset) {
       inst.featureMapWordOffset = state.featureMapWordOffset >>> 0;
+      cullChanged = true;
       recordChanged = true;
     }
     if (state.hasOutline !== undefined && inst.hasOutline !== state.hasOutline) {
@@ -1495,6 +1766,17 @@ export class NaniteSceneTable {
       recordChanged = true;
       routeChanged = true;
     }
+    if (state.hasFeatureTransform !== undefined && inst.hasFeatureTransform !== state.hasFeatureTransform) {
+      inst.hasFeatureTransform = state.hasFeatureTransform;
+      cullChanged = true;
+      recordChanged = true;
+      routeChanged = true;
+    }
+    if (state.hasExplodeTransform !== undefined && inst.hasExplodeTransform !== state.hasExplodeTransform) {
+      inst.hasExplodeTransform = state.hasExplodeTransform;
+      cullChanged = true;
+      routeChanged = true;
+    }
 
     if (recordChanged) {
       const base = inst.instanceId * NANITE_INSTANCE_RECORD_WORDS;
@@ -1506,7 +1788,8 @@ export class NaniteSceneTable {
         (inst.hasFeatureStyle ? 4 : 0) |
         (inst.mixedTranslucent ? 8 : 0) |
         (inst.hasOutline ? 16 : 0) |
-        (inst.hasOutlineXray ? 32 : 0)
+        (inst.hasOutlineXray ? 32 : 0) |
+        (inst.hasFeatureTransform ? 64 : 0)
       ) >>> 0;
       w[base + 15] = inst.featureMapWordOffset >>> 0;
       this._instancesBuf.markDirty(base + 13, base + 16);
@@ -1866,9 +2149,11 @@ export class NaniteSceneTable {
       (inst.alphaZero ? 8 : 0) |
       (inst.mixedTranslucent ? 16 : 0) |
       (inst.hasOutline ? 32 : 0) |
-      (inst.hasOutlineXray ? 64 : 0)
+      (inst.hasOutlineXray ? 64 : 0) |
+      (inst.hasFeatureTransform ? 128 : 0) |
+      (inst.hasExplodeTransform ? 256 : 0)
     ) >>> 0;
-    w[base + 23] = 0;
+    w[base + 23] = inst.featureMapWordOffset >>> 0;
     this._instanceCullsBuf.markDirty(base, base + NANITE_INSTANCE_CULL_WORDS);
   }
 

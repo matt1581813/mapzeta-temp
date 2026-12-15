@@ -1035,6 +1035,9 @@ export class WebGPUBackend implements UniformPageOwner {
           delete this._pass.depthStencilAttachment;
         }
         temporal?.beginFrame(baseView!, draws);
+        if (temporal !== undefined && geometryWork?.hasDynamicTransformMotion) {
+          temporal.history.stationary = false;
+        }
         this._firstMaskedPrimitive = -1;
         let drawIndex = 0;
         let previousBindings: IndexedDraw['bindings'] | undefined;

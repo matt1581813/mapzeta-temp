@@ -44,7 +44,17 @@ fn pickUnifiedCluster(
     return PickVertex(vec4f(2.0, 0.0, 0.0, 1.0), vec4u(0u));
   }
   let localV = tri[corner - triIdx * 3u];
-  let localPos = readLocalPosition(rec.chunkWordOffset, hdr0, localV);
+  var localPos = readLocalPosition(rec.chunkWordOffset, hdr0, localV);
+  localPos = applyNaniteFeatureTransform(
+    inst.info.z,
+    inst.info.w,
+    rec.featureMeta,
+    rec.featureDataByteOffset,
+    triIdx,
+    tri.x,
+    localPos,
+    false
+  );
   return PickVertex(
     clusterClip(inst, localPos),
     vec4u(pickToken, item.y, clusterSlot, (triIdx & 0xffffu) | ((tri.x & 0xffffu) << 16u))

@@ -244,7 +244,7 @@ export class NaniteRasterPass {
     if (
       sameBuffers &&
       this._boundBankRevision === this._pool.bankRevision &&
-      this._boundDirRevision === this._pool.directoryRevision
+      this._boundDirRevision === this._pool.directoryBackingRevision
     ) {
       return;
     }
@@ -321,7 +321,7 @@ export class NaniteRasterPass {
     this._boundKey = bindings;
     this._boundViewGroup = viewGroup;
     this._boundBankRevision = this._pool.bankRevision;
-    this._boundDirRevision = this._pool.directoryRevision;
+    this._boundDirRevision = this._pool.directoryBackingRevision;
   }
 
   /** Lazily compile unified glass OIT fragment-collection pipelines matching NativeGlassOit layout. */
@@ -342,12 +342,12 @@ export class NaniteRasterPass {
     const b = this._backend;
     const collectLayout = await b.bindGroupLayouts.getOrCreate({
       entries: [
-        ...[0, 1, 2, 3, 4].map((binding) => ({
+        ...[0, 1, 2, 3].map((binding) => ({
           binding,
           visibility: 2,
           buffer: { type: 'storage' as const },
         })),
-        { binding: 5, visibility: 2, texture: { sampleType: 'depth' as const } },
+        { binding: 4, visibility: 2, texture: { sampleType: 'depth' as const } },
       ],
     });
     const pipelineLayout = await b.pipelineLayouts.getOrCreate([

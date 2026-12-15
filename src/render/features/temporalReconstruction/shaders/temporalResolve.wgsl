@@ -165,6 +165,10 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
   var valid=temporal.viewportWeight.w>.5 && !footprintInvalid && (!footprintGlass || stationary);
   var stationaryEdge=false;
   var stationaryGlassEdge=false;
+  var stationarySubpixel=false;
+  let pureStatic=stationary && temporal.viewportWeight.w>.5 && !footprintInvalid &&
+    (currentGlass==previousGlass) &&
+    (surface.y==temporalBackground || dot(motion*size,motion*size)<=.0625);
   // A single predecessor UV cannot represent two surfaces whose velocities
   // differ by more than half a history texel within this color footprint.
   if(surface.y!=temporalBackground && length((maximumMotion-minimumMotion)*size)>.5) { valid=false; }
@@ -225,6 +229,10 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
         stationaryEdge=nearStaticRigidSurface(q,hi,previousForeground,size);
         valid=stationaryEdge;
       }
+      if(!valid && pureStatic) {
+        stationarySubpixel=true;
+        valid=true;
+      }
     }
     else {
       let expected=previousDistance(expectedDepth);
@@ -264,14 +272,43 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
         matched=nearStaticRigidSurface(q,hi,oldDepth,size);
       }
       valid=expectedDepth>=0.0 && expectedDepth<=1.0 && (expectedDepth>0.0 || temporal.rejection.w>0.0) && matched && (centerMatches || stationaryGlassEdge);
+      if(!valid && pureStatic && expectedDepth>=0.0 && expectedDepth<=1.0 && (expectedDepth>0.0 || temporal.rejection.w>0.0)) {
+        let localGlassHist=hasGlassHistory(textureLoad(historyDepth,vec2i(pixel.xy),0).x);
+        let glassRemovedLocally=localGlassHist && !footprintGlass && !nearGlass(q,hi);
+        if(!glassRemovedLocally) {
+          var subpixelEdge=oldDepth<0.0 || footprintBackground;
+          if(!subpixelEdge) {
+            var curMinD=surface.x; var curMaxD=surface.x;
+            var histMinD=oldDepth; var histMaxD=oldDepth;
+            for(var ey=-1;ey<=1;ey++) { for(var ex=-1;ex<=1;ex++) {
+              let cq=clamp(q+vec2i(ex,ey),vec2i(0),hi);
+              let ns=textureLoad(surfaceData,cq,0).xy;
+              if(ns.y==temporalBackground) { subpixelEdge=true; }
+              else if(ns.y!=temporalInvalid) { curMinD=min(curMinD,ns.x); curMaxD=max(curMaxD,ns.x); }
+              let hq=clamp(oldCenter+vec2i(ex,ey),vec2i(0),hi);
+              let hd=readHistoryDepth(hq,previousGlass);
+              if(hd<0.0) { subpixelEdge=true; }
+              else { histMinD=min(histMinD,hd); histMaxD=max(histMaxD,hd); }
+            }}
+            subpixelEdge=subpixelEdge ||
+              ((curMaxD-curMinD)>curMaxD*0.005) ||
+              ((histMaxD-histMinD)>histMaxD*0.005);
+          }
+          if(subpixelEdge) {
+            stationarySubpixel=true;
+            valid=true;
+          }
+        }
+      }
     }
   }
   var result=current;
   var accumulatedGlass=footprintGlass;
   if(valid) {
     let oldSample=historyBilinear(previousUV,previousGlass);
-    // Also reject glass in the sampled history when motion reveals the opaque layer.
-    if(!oldSample.hasGlass || (stationary && currentGlass)) {
+    // Reject glass in sampled history when motion reveals an opaque layer; fixed-depth glass keeps its own history.
+    // Under a fully stationary camera, allow adjacent thin opaque/glass subpixel edges to blend smoothly across Halton phases.
+    if(!oldSample.hasGlass || (stationary && currentGlass) || surface.y==temporalStaticGlass || (pureStatic && stationarySubpixel && nearGlass(q,hi))) {
       let old=vec4f(oldSample.color.rgb*select(temporal.options.y,temporal.options.z,surface.y==temporalBackground),oldSample.color.a);
       var minimum=vec4f(1e30); var maximum=vec4f(-1e30); var mean=vec4f(0); var second=vec4f(0);
       for(var y=-1;y<=1;y++) { for(var x=-1;x<=1;x++) {
@@ -284,18 +321,71 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
       // clamp can otherwise force a converged silhouette back to each phase's covered area.
       let stableGlass=stationary && (footprintGlass || stationaryGlassEdge) && oldSample.hasGlass &&
         dot(motion*size,motion*size)<=.0625;
-      let useExtrema=stationaryEdge || stableGlass;
+      let stableStatic=pureStatic && (stationarySubpixel || stationaryEdge);
+      let useExtrema=stationaryEdge || stableGlass || stableStatic;
       let lower=min(currentValue,select(max(minimum,mean-temporal.options.x*deviation),minimum,useExtrema));
       let upper=max(currentValue,select(min(maximum,mean+temporal.options.x*deviation),maximum,useExtrema));
       let historyValue=vec4f(toYCoCg(old.rgb),old.a);
       let bounded=clamp(historyValue,lower,upper);
-      let clipped=select(bounded,historyValue,stableGlass);
-      // Coverage can miss a rail for one jitter phase. Fade mismatched color
-      // over successive samples instead of snapping to that phase's bound.
+      let clipped=select(bounded,historyValue,stableGlass || stableStatic);
+      // Coverage can miss a thin exploded part or rail for one jitter phase. Blend smoothly
+      // toward the 16-phase supersampled mean instead of snapping to a single jitter phase.
       let glassResponse=select(0.0,0.125,stableGlass && any(bounded!=historyValue));
-      let weight=max(max(temporal.viewportWeight.z,glassResponse),clamp(length(motion*size)*.02,0.,1.));
+      let staticResponse=select(0.0,0.0625,stableStatic && any(bounded!=historyValue));
+      let weight=max(max(temporal.viewportWeight.z,max(glassResponse,staticResponse)),clamp(length(motion*size)*.02,0.,1.));
       result=mix(vec4f(max(fromYCoCg(clipped.rgb),vec3f(0)),clipped.a),current,weight);
-      accumulatedGlass=accumulatedGlass || (oldSample.hasGlass && weight<1.0);
+      // Only carry glass history tag on pixels that are still covered by or adjacent to glass so
+      // pure opaque neighbors never inherit a stale glass tag that later triggers glassRemovedLocally.
+      accumulatedGlass=accumulatedGlass || (oldSample.hasGlass && weight<1.0 && (footprintGlass || nearGlass(q,hi)));
+    }
+  } else if(!stationary && temporal.viewportWeight.w>.5 && !footprintInvalid && !footprintGlass && (flags&15u)==0u) {
+    // Subpixel thin-edge anti-shimmer during real camera/object motion (> 0.25 px):
+    // dilate closest-depth foreground velocity across the 3x3 neighborhood and blend history
+    // clamped strictly to the current 3x3 YCoCg extrema so far dense silhouettes stop sparkling
+    // across Halton jitter phases without ghosting or altering stationary/disocclusion contracts.
+    var bestDepth=-1.0;
+    var minFgDepth=2.0;
+    var hasBg=false;
+    var hasFg=false;
+    var bestMotion=vec2f(0.0);
+    for(var dy=-1;dy<=1;dy++) { for(var dx=-1;dx<=1;dx++) {
+      let np=clamp(q+vec2i(dx,dy),vec2i(0),hi);
+      var ns=textureLoad(surfaceData,np,0).xy;
+      let enc=textureLoad(rawMotion,np,0).xy;
+      if(movingGlass) { ns=glassSurface(ns,enc); }
+      if(ns.y==temporalBackground) {
+        hasBg=true;
+      } else if(ns.y!=temporalInvalid) {
+        hasFg=true;
+        minFgDepth=min(minFgDepth,ns.x);
+        if(ns.x>bestDepth) {
+          bestDepth=ns.x;
+          if(ns.y==temporalStaticGlass) {
+            let pg=projectedGlass(np,size,ns.x);
+            if(pg.w>0.0) { bestMotion=glassMotion(pg,np,size); }
+          } else {
+            bestMotion=unpackMotion(enc);
+          }
+        }
+      }
+    }}
+    let depthSpanEdge=hasFg && (hasBg || (bestDepth-minFgDepth)>bestDepth*0.01);
+    let dilatedPx=bestMotion*size;
+    if(depthSpanEdge && dot(dilatedPx,dilatedPx)>.0625) {
+      let dilatedPrevUV=uv+bestMotion;
+      if(all(dilatedPrevUV>=vec2f(0)) && all(dilatedPrevUV<=vec2f(1))) {
+        let oldSample=historyBilinear(dilatedPrevUV,previousGlass);
+        let old=vec4f(oldSample.color.rgb*select(temporal.options.y,temporal.options.z,surface.y==temporalBackground),oldSample.color.a);
+        var minimum=vec4f(1e30); var maximum=vec4f(-1e30);
+        for(var y=-1;y<=1;y++) { for(var x=-1;x<=1;x++) {
+          let c=loadCurrent(q+vec2i(x,y)); let v=vec4f(toYCoCg(c.rgb),c.a);
+          minimum=min(minimum,v); maximum=max(maximum,v);
+        }}
+        let currentValue=vec4f(toYCoCg(current.rgb),current.a);
+        let clipped=clamp(vec4f(toYCoCg(old.rgb),old.a),min(currentValue,minimum),max(currentValue,maximum));
+        let softWeight=clamp(max(0.14,length(dilatedPx)*.025),0.14,0.45);
+        result=mix(vec4f(max(fromYCoCg(clipped.rgb),vec3f(0)),clipped.a),current,softWeight);
+      }
     }
   }
   var output:TemporalOutput;

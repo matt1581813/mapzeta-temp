@@ -16,8 +16,16 @@ const NANITE_INST_FLAG_FEATURE_STYLE: u32 = 4u;
 const NANITE_INST_FLAG_MIXED_TRANSLUCENT: u32 = 8u;
 const NANITE_INST_FLAG_OUTLINE: u32 = 16u;
 const NANITE_INST_FLAG_OUTLINE_XRAY: u32 = 32u;
+const NANITE_INST_FLAG_FEATURE_TRANSFORM: u32 = 64u;
 
 const NANITE_FEATURE_NONE: u32 = 0xffffffffu;
+
+struct NaniteFeatureMatrix {
+  r0: vec4f,
+  r1: vec4f,
+  r2: vec4f,
+  enabled: u32,
+}
 
 fn decodeClusterFeatureId(
   featureMeta: u32,
@@ -60,11 +68,15 @@ fn resolveNaniteStyleOffset(
   triVertex0: u32
 ) -> u32 {
   if ((instInfoZ & NANITE_INST_FLAG_FEATURE_STYLE) != 0u && instInfoW != 0u && (featureMeta & 0x80000000u) != 0u) {
-    let localId = decodeClusterFeatureId(featureMeta, featureDataByteOffset, triIdx, triVertex0);
-    if (localId != NANITE_FEATURE_NONE) {
-      let featureStyleOff = featureStyleArena[instInfoW + localId];
-      if (featureStyleOff != 0u) {
-        return featureStyleOff;
+    let styleMapBase = featureStyleArena[instInfoW];
+    let localCount = featureStyleArena[instInfoW + 3u];
+    if (styleMapBase != 0u) {
+      let localId = decodeClusterFeatureId(featureMeta, featureDataByteOffset, triIdx, triVertex0);
+      if (localId < localCount) {
+        let featureStyleOff = featureStyleArena[styleMapBase + localId];
+        if (featureStyleOff != 0u) {
+          return featureStyleOff;
+        }
       }
     }
   }
@@ -72,6 +84,76 @@ fn resolveNaniteStyleOffset(
     return instInfoY >> 2u;
   }
   return 0u;
+}
+
+fn loadNaniteFeatureMatrix(
+  instInfoZ: u32,
+  instInfoW: u32,
+  localId: u32,
+  usePrev: bool
+) -> NaniteFeatureMatrix {
+  if ((instInfoZ & NANITE_INST_FLAG_FEATURE_TRANSFORM) == 0u || instInfoW == 0u) {
+    return NaniteFeatureMatrix(vec4f(1.0, 0.0, 0.0, 0.0), vec4f(0.0, 1.0, 0.0, 0.0), vec4f(0.0, 0.0, 1.0, 0.0), 0u);
+  }
+  let matBase = featureStyleArena[instInfoW + 1u];
+  if (matBase == 0u) {
+    return NaniteFeatureMatrix(vec4f(1.0, 0.0, 0.0, 0.0), vec4f(0.0, 1.0, 0.0, 0.0), vec4f(0.0, 0.0, 1.0, 0.0), 0u);
+  }
+  let hdrFlags = featureStyleArena[matBase];
+  let matLocalCount = featureStyleArena[matBase + 1u];
+  if (localId >= matLocalCount) {
+    return NaniteFeatureMatrix(vec4f(1.0, 0.0, 0.0, 0.0), vec4f(0.0, 1.0, 0.0, 0.0), vec4f(0.0, 0.0, 1.0, 0.0), 0u);
+  }
+  let activeParity = hdrFlags & 1u;
+  let prevValid = (hdrFlags & 2u) != 0u;
+  let parity = select(activeParity, activeParity ^ 1u, usePrev && prevValid);
+  let mOff = matBase + 4u + localId * 24u + parity * 12u;
+  let r0 = vec4f(
+    bitcast<f32>(featureStyleArena[mOff]),
+    bitcast<f32>(featureStyleArena[mOff + 1u]),
+    bitcast<f32>(featureStyleArena[mOff + 2u]),
+    bitcast<f32>(featureStyleArena[mOff + 3u])
+  );
+  let r1 = vec4f(
+    bitcast<f32>(featureStyleArena[mOff + 4u]),
+    bitcast<f32>(featureStyleArena[mOff + 5u]),
+    bitcast<f32>(featureStyleArena[mOff + 6u]),
+    bitcast<f32>(featureStyleArena[mOff + 7u])
+  );
+  let r2 = vec4f(
+    bitcast<f32>(featureStyleArena[mOff + 8u]),
+    bitcast<f32>(featureStyleArena[mOff + 9u]),
+    bitcast<f32>(featureStyleArena[mOff + 10u]),
+    bitcast<f32>(featureStyleArena[mOff + 11u])
+  );
+  let prevSameAsCurr = (hdrFlags & 4u) != 0u;
+  return NaniteFeatureMatrix(r0, r1, r2, 1u | select(0u, 2u, prevSameAsCurr));
+}
+
+fn mulNaniteFeatureMatrix(m: NaniteFeatureMatrix, p: vec3f) -> vec3f {
+  if ((m.enabled & 1u) == 0u) {
+    return p;
+  }
+  let p4 = vec4f(p, 1.0);
+  return vec3f(dot(m.r0, p4), dot(m.r1, p4), dot(m.r2, p4));
+}
+
+fn applyNaniteFeatureTransform(
+  instInfoZ: u32,
+  instInfoW: u32,
+  featureMeta: u32,
+  featureDataByteOffset: u32,
+  triIdx: u32,
+  triVertex0: u32,
+  localPos: vec3f,
+  usePrev: bool
+) -> vec3f {
+  if ((instInfoZ & NANITE_INST_FLAG_FEATURE_TRANSFORM) == 0u || instInfoW == 0u || (featureMeta & 0x80000000u) == 0u) {
+    return localPos;
+  }
+  let localId = decodeClusterFeatureId(featureMeta, featureDataByteOffset, triIdx, triVertex0);
+  let mat = loadNaniteFeatureMatrix(instInfoZ, instInfoW, localId, usePrev);
+  return mulNaniteFeatureMatrix(mat, localPos);
 }
 
 fn evaluateNaniteStyleColor(baseColor: vec4f, styleOff: u32, hdrScale: f32) -> vec4f {

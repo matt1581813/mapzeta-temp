@@ -22,6 +22,8 @@ export interface SceneGeometryWork {
   readonly ownsClusterVisBuffer?: boolean;
   /** Identifies the same static cluster occluders and cuts. Other producers opt out by omitting it. */
   readonly clusterOcclusionRevision?: number | undefined;
+  /** True on frames where per-feature GPU transforms or visibility/style mutations moved geometry while the camera stayed still. */
+  readonly hasDynamicTransformMotion?: boolean;
   readonly interactiveClusterView?: boolean;
   prepareClusterVisibility?(
     encoder: GPUCommandEncoder,

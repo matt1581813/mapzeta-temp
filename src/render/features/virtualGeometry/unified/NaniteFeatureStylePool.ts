@@ -26,9 +26,16 @@ export const NANITE_INST_FLAG_FEATURE_STYLE = 4;
 export const NANITE_INST_FLAG_MIXED_TRANSLUCENT = 8;
 export const NANITE_INST_FLAG_OUTLINE = 16;
 export const NANITE_INST_FLAG_OUTLINE_XRAY = 32;
+export const NANITE_INST_FLAG_FEATURE_TRANSFORM = 64;
+
+export const NANITE_FEATURE_HEADER_WORDS = 4;
+export const NANITE_FEATURE_TRANSFORM_SLOT_WORDS = 12;
+export const NANITE_FEATURE_TRANSFORM_STRIDE_WORDS = 24;
 
 const INITIAL_ARENA_WORDS = 4096; // 16 KiB idle footprint
 const HEADER_WORDS = 4;
+const DIRTY_PAGE_SHIFT = 10; // 1024 u32 words = 4 KiB dirty granularity
+const DIRTY_PAGE_WORDS = 1 << DIRTY_PAGE_SHIFT;
 
 export type { OutlineGroupRecord };
 
@@ -61,11 +68,15 @@ export class NaniteFeatureStylePool {
   private _words: Uint32Array<ArrayBuffer>;
   private _floats: Float32Array<ArrayBuffer>;
   private readonly _alloc: FreeSpanAllocator;
-  private _dirtyMin = Infinity;
-  private _dirtyMax = 0;
+  private _dirtyBitmap: Uint32Array;
+  private _dirtyPageMin = Infinity;
+  private _dirtyPageMax = -1;
+  private _highWaterWord = HEADER_WORDS;
+  private readonly _gpuOwnedSpans = new Map<number, number>();
   private _pendingRelease: ManagedBufferBacking[] = [];
   private _needsFullUpload = true;
   private _bindingRevision = 0;
+  private _growRevision = 0;
   private _destroyed = false;
   private readonly _outlines: OutlineGroupRegistry;
 
@@ -83,6 +94,9 @@ export class NaniteFeatureStylePool {
     this._words = new Uint32Array(ab);
     this._floats = new Float32Array(ab);
     this._alloc = new FreeSpanAllocator(INITIAL_ARENA_WORDS);
+    this._dirtyBitmap = new Uint32Array(
+      Math.max(1, Math.ceil((INITIAL_ARENA_WORDS >>> DIRTY_PAGE_SHIFT) / 32))
+    );
     // Reserve word [0..HEADER_WORDS) as permanent 0-sentinel header.
     const hdr = this._alloc.allocate(HEADER_WORDS);
     if (hdr !== 0) {
@@ -98,6 +112,10 @@ export class NaniteFeatureStylePool {
 
   get bindingRevision(): number {
     return this._bindingRevision;
+  }
+
+  get growRevision(): number {
+    return this._growRevision;
   }
 
   get hasActiveOutlines(): boolean {
@@ -124,6 +142,23 @@ export class NaniteFeatureStylePool {
 
   releaseOutlineGroup(groupId: number): void {
     this._outlines.release(groupId);
+  }
+
+  get capacityWords(): number {
+    return this._words.length;
+  }
+
+  /** Pre-grow the arena in a single allocation before bulk multi-tile transform/MZFT activation. */
+  ensureCapacityWords(minTotalWords: number): void {
+    this._requireAlive();
+    if (minTotalWords <= this._words.length) {
+      return;
+    }
+    let nextCap = this._words.length;
+    while (nextCap < minTotalWords) {
+      nextCap *= 2;
+    }
+    this._grow(nextCap);
   }
 
   allocateSpan(wordCount: number): number {
@@ -228,6 +263,65 @@ export class NaniteFeatureStylePool {
     this._markDirty(wordOffset, wordOffset + NANITE_STYLE_RECORD_WORDS);
   }
 
+  /** Allocate a 4-word TileFeatureHeader: [styleMapWord, transformTableWord, transformFlags, localCount]. */
+  allocateFeatureHeader(localCount: number): number {
+    const off = this.allocateSpan(NANITE_FEATURE_HEADER_WORDS);
+    this._words[off] = 0;
+    this._words[off + 1] = 0;
+    this._words[off + 2] = 0;
+    this._words[off + 3] = localCount >>> 0;
+    this._markDirty(off, off + NANITE_FEATURE_HEADER_WORDS);
+    return off;
+  }
+
+  updateFeatureHeader(
+    headerWord: number,
+    styleMapWord: number,
+    transformTableWord: number,
+    transformFlags: number,
+    localCount: number
+  ): void {
+    this._requireAlive();
+    const w = this._words;
+    if (
+      w[headerWord] !== (styleMapWord >>> 0) ||
+      w[headerWord + 1] !== (transformTableWord >>> 0) ||
+      w[headerWord + 2] !== (transformFlags >>> 0) ||
+      w[headerWord + 3] !== (localCount >>> 0)
+    ) {
+      w[headerWord] = styleMapWord >>> 0;
+      w[headerWord + 1] = transformTableWord >>> 0;
+      w[headerWord + 2] = transformFlags >>> 0;
+      w[headerWord + 3] = localCount >>> 0;
+      this._markDirty(headerWord, headerWord + NANITE_FEATURE_HEADER_WORDS);
+    }
+  }
+
+  freeFeatureHeader(headerWord: number): void {
+    this.freeSpan(headerWord, NANITE_FEATURE_HEADER_WORDS);
+  }
+
+  /**
+   * Reserve a GPU-owned double-buffered 3x4 affine matrix table (4-word GPU header + localCount * 24 words).
+   * Header words at wordOffset: [activeParity | (prevValid << 1), localCount, 0, 0].
+   * CPU flush() skips GPU-owned spans so GPU compute outputs are never overwritten.
+   */
+  allocateTransformTable(localCount: number): number {
+    const words = 4 + Math.max(1, localCount) * NANITE_FEATURE_TRANSFORM_STRIDE_WORDS;
+    const off = this.allocateSpan(words);
+    this._gpuOwnedSpans.set(off, words);
+    return off;
+  }
+
+  freeTransformTable(wordOffset: number, localCount: number): void {
+    if (this._destroyed || wordOffset <= 0) {
+      return;
+    }
+    const words = 4 + Math.max(1, localCount) * NANITE_FEATURE_TRANSFORM_STRIDE_WORDS;
+    this._gpuOwnedSpans.delete(wordOffset);
+    this.freeSpan(wordOffset, words);
+  }
+
   /** Allocate a zero-initialized localId -> styleWordOffset table for one MZFT set/tile. */
   allocateFeatureMap(localCount: number): number {
     const words = Math.max(1, localCount);
@@ -252,61 +346,93 @@ export class NaniteFeatureStylePool {
    */
   ingestDecodedMzftPage(
     decodedBytes: ArrayBuffer,
-    version: 1 | 2,
+    version: 1 | 2 | 3,
     localCount: number
   ): Map<number, DecodedClusterFeatureBinding> {
     this._requireAlive();
+    const isV2Plus = version >= 2;
     const dv = new DataView(decodedBytes);
     const srcBytes = new Uint8Array(decodedBytes);
     const clusterCount = dv.getUint32(0, true);
-    const stride = version === 2 ? 20 : 16;
+    const stride = isV2Plus ? 20 : 16;
     if (4 + clusterCount * stride > decodedBytes.byteLength) {
       throw new RangeError('Truncated decoded MZFT page cluster header table.');
     }
     const widthBytes = version === 1 ? 4 : localCount <= 255 ? 1 : localCount <= 65535 ? 2 : 4;
     const widthShift = widthBytes === 1 ? 0 : widthBytes === 2 ? 1 : 2;
-    const out = new Map<number, DecodedClusterFeatureBinding>();
-
+    // Two-pass atomic ingestion: validate all headers/payloads first so any malformed record or
+    // allocation failure rolls back cleanly without leaking arena spans.
+    const parsed: {
+      readonly clusterId: number;
+      readonly mode: number;
+      readonly base: number;
+      readonly byteLength: number;
+      readonly wordLength: number;
+    }[] = new Array(clusterCount);
+    const seenClusterIds = new Set<number>();
     for (let i = 0; i < clusterCount; i++) {
       const at = 4 + i * stride;
       const clusterId = dv.getUint32(at, true);
       const triCount = dv.getUint32(at + 4, true);
       const mode = dv.getUint32(at + 8, true);
       const base = dv.getUint32(at + 12, true);
+      if (seenClusterIds.has(clusterId)) {
+        throw new RangeError(`Duplicate MZFT clusterId ${clusterId} in decoded page.`);
+      }
+      seenClusterIds.add(clusterId);
       if (mode === 0) {
-        const inlineId = base === 0xffffffff || base >= 0x1fffffff ? 0x1fffffff : base;
-        out.set(clusterId, {
-          clusterId,
-          featureMeta: (0x80000000 | inlineId) >>> 0,
-          featureDataByteOffset: 0,
-          poolSpanWord: 0,
-          poolSpanLength: 0,
-        });
+        parsed[i] = { clusterId, mode, base, byteLength: 0, wordLength: 0 };
         continue;
       }
-      if (mode !== 1 && !(version === 2 && mode === 2)) {
+      if (mode !== 1 && !(isV2Plus && mode === 2)) {
         throw new Error(`Unsupported MZFT cluster feature mode: ${mode}.`);
       }
-      const elemCount = version === 2 ? dv.getUint32(at + 16, true) : triCount;
+      const elemCount = isV2Plus ? dv.getUint32(at + 16, true) : triCount;
       const byteLength = elemCount * widthBytes;
       if (base + byteLength > decodedBytes.byteLength) {
         throw new RangeError('MZFT cluster feature payload exceeds decoded page bytes.');
       }
       const wordLength = Math.max(1, (byteLength + 3) >>> 2);
-      const spanWord = this.allocateSpan(wordLength);
-      const dstByteOffset = spanWord * 4;
-      const dstBytes = new Uint8Array(this._words.buffer, dstByteOffset, wordLength * 4);
-      dstBytes.fill(0);
-      dstBytes.set(srcBytes.subarray(base, base + byteLength), 0);
-      this._markDirty(spanWord, spanWord + wordLength);
-      const featureMeta = (0x80000000 | ((mode & 3) << 29) | ((widthShift & 3) << 27)) >>> 0;
-      out.set(clusterId, {
-        clusterId,
-        featureMeta,
-        featureDataByteOffset: dstByteOffset,
-        poolSpanWord: spanWord,
-        poolSpanLength: wordLength,
-      });
+      parsed[i] = { clusterId, mode, base, byteLength, wordLength };
+    }
+
+    const out = new Map<number, DecodedClusterFeatureBinding>();
+    const allocatedSpans: { word: number; length: number }[] = [];
+    try {
+      for (let i = 0; i < parsed.length; i++) {
+        const rec = parsed[i]!;
+        if (rec.mode === 0) {
+          const inlineId = rec.base === 0xffffffff || rec.base >= 0x1fffffff ? 0x1fffffff : rec.base;
+          out.set(rec.clusterId, {
+            clusterId: rec.clusterId,
+            featureMeta: (0x80000000 | inlineId) >>> 0,
+            featureDataByteOffset: 0,
+            poolSpanWord: 0,
+            poolSpanLength: 0,
+          });
+          continue;
+        }
+        const spanWord = this.allocateSpan(rec.wordLength);
+        allocatedSpans.push({ word: spanWord, length: rec.wordLength });
+        const dstByteOffset = spanWord * 4;
+        const dstBytes = new Uint8Array(this._words.buffer, dstByteOffset, rec.wordLength * 4);
+        dstBytes.fill(0);
+        dstBytes.set(srcBytes.subarray(rec.base, rec.base + rec.byteLength), 0);
+        this._markDirty(spanWord, spanWord + rec.wordLength);
+        const featureMeta = (0x80000000 | ((rec.mode & 3) << 29) | ((widthShift & 3) << 27)) >>> 0;
+        out.set(rec.clusterId, {
+          clusterId: rec.clusterId,
+          featureMeta,
+          featureDataByteOffset: dstByteOffset,
+          poolSpanWord: spanWord,
+          poolSpanLength: rec.wordLength,
+        });
+      }
+    } catch (error) {
+      for (const span of allocatedSpans) {
+        this.freeSpan(span.word, span.length);
+      }
+      throw error;
     }
     return out;
   }
@@ -319,22 +445,134 @@ export class NaniteFeatureStylePool {
     return (0x80000000 | localId) >>> 0;
   }
 
-  /** Flush dirty arena ranges once per frame (0 bytes copied on unchanged frames). */
+  /**
+   * Flush dirty CPU-owned 4 KiB arena pages once per frame without overwriting GPU-owned transform spans.
+   * Uses a page-level dirty bitmap so sparse streaming updates never upload multi-megabyte clean gaps.
+   */
   flush(): void {
     this._requireAlive();
+    const totalWords = this._words.length;
+    let skips: { start: number; end: number }[] | undefined;
+    if (this._gpuOwnedSpans.size > 0) {
+      skips = [];
+      for (const [start, len] of this._gpuOwnedSpans) {
+        skips.push({ start, end: start + len });
+      }
+      skips.sort((a, b) => a.start - b.start);
+    }
+
     if (this._needsFullUpload) {
-      this._backend.device.queue.writeBuffer(this._buffer, 0, this._words.buffer, 0, this._words.byteLength);
       this._needsFullUpload = false;
-      this._dirtyMin = Infinity;
-      this._dirtyMax = 0;
+      if (this._dirtyPageMin <= this._dirtyPageMax) {
+        const minWordIdx = this._dirtyPageMin >>> 5;
+        const maxWordIdx = Math.min(this._dirtyBitmap.length - 1, this._dirtyPageMax >>> 5);
+        this._dirtyBitmap.fill(0, minWordIdx, maxWordIdx + 1);
+      }
+      this._dirtyPageMin = Infinity;
+      this._dirtyPageMax = -1;
+      const uploadEnd = Math.min(totalWords, this._highWaterWord);
+      if (uploadEnd > 0) {
+        this._uploadRangeExcludingSkips(0, uploadEnd, skips);
+      }
       return;
     }
-    if (this._dirtyMin < this._dirtyMax) {
-      const startByte = this._dirtyMin * 4;
-      const byteLen = (this._dirtyMax - this._dirtyMin) * 4;
+
+    if (this._dirtyPageMin > this._dirtyPageMax) {
+      return;
+    }
+
+    const startPage = this._dirtyPageMin;
+    const endPage = this._dirtyPageMax;
+    this._dirtyPageMin = Infinity;
+    this._dirtyPageMax = -1;
+
+    const minWordIdx = startPage >>> 5;
+    const maxWordIdx = Math.min(this._dirtyBitmap.length - 1, endPage >>> 5);
+    let runStartPage = -1;
+    let runEndPage = -1;
+
+    for (let wIdx = minWordIdx; wIdx <= maxWordIdx; wIdx++) {
+      let bits = this._dirtyBitmap[wIdx]!;
+      if (bits === 0) {
+        if (runStartPage !== -1) {
+          this._uploadRangeExcludingSkips(
+            runStartPage << DIRTY_PAGE_SHIFT,
+            Math.min(totalWords, (runEndPage + 1) << DIRTY_PAGE_SHIFT),
+            skips
+          );
+          runStartPage = -1;
+        }
+        continue;
+      }
+      this._dirtyBitmap[wIdx] = 0;
+      const basePage = wIdx << 5;
+      while (bits !== 0) {
+        const lsb = bits & -bits;
+        const bit = 31 - Math.clz32(lsb);
+        bits ^= lsb;
+        const page = basePage + bit;
+        if (runStartPage === -1) {
+          runStartPage = page;
+          runEndPage = page;
+        } else if (page === runEndPage + 1) {
+          runEndPage = page;
+        } else {
+          this._uploadRangeExcludingSkips(
+            runStartPage << DIRTY_PAGE_SHIFT,
+            Math.min(totalWords, (runEndPage + 1) << DIRTY_PAGE_SHIFT),
+            skips
+          );
+          runStartPage = page;
+          runEndPage = page;
+        }
+      }
+    }
+
+    if (runStartPage !== -1) {
+      this._uploadRangeExcludingSkips(
+        runStartPage << DIRTY_PAGE_SHIFT,
+        Math.min(totalWords, (runEndPage + 1) << DIRTY_PAGE_SHIFT),
+        skips
+      );
+    }
+  }
+
+  private _uploadRangeExcludingSkips(
+    rangeStart: number,
+    rangeEnd: number,
+    skips: readonly { readonly start: number; readonly end: number }[] | undefined
+  ): void {
+    if (rangeStart >= rangeEnd) {
+      return;
+    }
+    if (skips === undefined || skips.length === 0) {
+      const startByte = rangeStart * 4;
+      const byteLen = (rangeEnd - rangeStart) * 4;
       this._backend.device.queue.writeBuffer(this._buffer, startByte, this._words.buffer, startByte, byteLen);
-      this._dirtyMin = Infinity;
-      this._dirtyMax = 0;
+      return;
+    }
+    let cursor = rangeStart;
+    for (let i = 0; i < skips.length; i++) {
+      const skip = skips[i]!;
+      if (skip.end <= cursor) {
+        continue;
+      }
+      if (skip.start >= rangeEnd) {
+        break;
+      }
+      if (skip.start > cursor) {
+        const startByte = cursor * 4;
+        const byteLen = (skip.start - cursor) * 4;
+        this._backend.device.queue.writeBuffer(this._buffer, startByte, this._words.buffer, startByte, byteLen);
+      }
+      if (skip.end > cursor) {
+        cursor = skip.end;
+      }
+    }
+    if (cursor < rangeEnd) {
+      const startByte = cursor * 4;
+      const byteLen = (rangeEnd - cursor) * 4;
+      this._backend.device.queue.writeBuffer(this._buffer, startByte, this._words.buffer, startByte, byteLen);
     }
   }
 
@@ -359,27 +597,69 @@ export class NaniteFeatureStylePool {
   }
 
   private _markDirty(startWord: number, endWord: number): void {
-    if (startWord < this._dirtyMin) {
-      this._dirtyMin = startWord;
+    if (endWord <= startWord) {
+      return;
     }
-    if (endWord > this._dirtyMax) {
-      this._dirtyMax = endWord;
+    if (endWord > this._highWaterWord) {
+      this._highWaterWord = endWord;
     }
+    const firstPage = startWord >>> DIRTY_PAGE_SHIFT;
+    const lastPage = (endWord - 1) >>> DIRTY_PAGE_SHIFT;
+    if (firstPage < this._dirtyPageMin) {
+      this._dirtyPageMin = firstPage;
+    }
+    if (lastPage > this._dirtyPageMax) {
+      this._dirtyPageMax = lastPage;
+    }
+    const firstWord = firstPage >>> 5;
+    const lastWord = lastPage >>> 5;
+    if (firstWord === lastWord) {
+      const count = lastPage - firstPage + 1;
+      const mask = count === 32 ? 0xffffffff : (((1 << count) - 1) << (firstPage & 31)) >>> 0;
+      this._dirtyBitmap[firstWord] = (this._dirtyBitmap[firstWord]! | mask) >>> 0;
+      return;
+    }
+    const headMask = (0xffffffff << (firstPage & 31)) >>> 0;
+    this._dirtyBitmap[firstWord] = (this._dirtyBitmap[firstWord]! | headMask) >>> 0;
+    for (let w = firstWord + 1; w < lastWord; w++) {
+      this._dirtyBitmap[w] = 0xffffffff;
+    }
+    const tailShift = (lastPage & 31) + 1;
+    const tailMask = tailShift === 32 ? 0xffffffff : ((1 << tailShift) - 1) >>> 0;
+    this._dirtyBitmap[lastWord] = (this._dirtyBitmap[lastWord]! | tailMask) >>> 0;
   }
 
   private _grow(nextWords: number): void {
-    const ab = new ArrayBuffer(nextWords * 4);
+    const byteSize = nextWords * 4;
+    const maxBinding = Math.min(
+      this._backend.device.limits.maxBufferSize,
+      this._backend.device.limits.maxStorageBufferBindingSize
+    );
+    if (byteSize > maxBinding) {
+      throw new RangeError(
+        `NaniteFeatureStylePool requested ${byteSize} bytes exceeding device storage binding limit ${maxBinding}.`
+      );
+    }
+    const nextBacking = this._createBacking(byteSize);
+    const ab = new ArrayBuffer(byteSize);
     const nextW = new Uint32Array(ab);
     nextW.set(this._words);
+    const oldBacking = this._backing;
     this._words = nextW;
     this._floats = new Float32Array(ab);
     this._alloc.grow(nextWords);
-    const oldBacking = this._backing;
-    this._backing = this._createBacking(nextWords * 4);
-    this._buffer = this._backing.resource.resource!;
+    const nextBitmapWords = Math.max(1, Math.ceil(Math.ceil(nextWords / DIRTY_PAGE_WORDS) / 32));
+    if (nextBitmapWords > this._dirtyBitmap.length) {
+      const nextBitmap = new Uint32Array(nextBitmapWords);
+      nextBitmap.set(this._dirtyBitmap);
+      this._dirtyBitmap = nextBitmap;
+    }
+    this._backing = nextBacking;
+    this._buffer = nextBacking.resource.resource!;
     this._pendingRelease.push(oldBacking);
     this._needsFullUpload = true;
     this._bindingRevision++;
+    this._growRevision++;
   }
 
   private _createBacking(byteSize: number): ManagedBufferBacking {

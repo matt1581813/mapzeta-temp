@@ -18,8 +18,16 @@ struct CullFrame {
   arenaOffsets: vec4u,
   arenaOffsets2: vec4u,
   hzbDims: array<vec4u, 4>,
-  // x: outlineRefsWord, y: maxOutlineClusters, z: reserved, w: reserved
+  // x: outlineRefsWord, y: maxOutlineClusters, z: fallbackExpandMeters (f32 bits), w: reserved
   outlineInfo: vec4u,
+  // xyz: explodeOrigin - baseCam (meters), w: layerHeightScale
+  explodeOrigin: vec4f,
+  // xyz: explodeUp (unit), w: progress [0..1]
+  explodeUp: vec4f,
+  // x: radiusMeters, y: spinRadians, z: targetScale, w: manualExpandMeters
+  explodeSpec: vec4f,
+  // x: flags (bit0=explodeEnabled), y: mode (0=radial,1=layered,2=spiral), z/w: reserved
+  explodeFlags: vec4u,
 }
 
 struct ClusterRecord {
@@ -52,6 +60,102 @@ struct WorkArena {
 @group(0) @binding(6) var<storage, read_write> hzbState: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> selectionState: array<atomic<u32>>;
 @group(0) @binding(8) var pyramid: texture_2d<f32>;
+@group(0) @binding(9) var<storage, read> featureStyleArena: array<u32>;
+
+struct ClusterFeatureMat {
+  r0: vec4f,
+  r1: vec4f,
+  r2: vec4f,
+  // bit0: valid, bit1: prevSameAsCurr
+  mask: u32,
+}
+
+fn tryLoadConstantClusterMatrix(
+  instFlags: u32,
+  headerWord: u32,
+  featureMeta: u32,
+  usePrev: bool
+) -> ClusterFeatureMat {
+  let emptyMat = ClusterFeatureMat(
+    vec4f(1.0, 0.0, 0.0, 0.0),
+    vec4f(0.0, 1.0, 0.0, 0.0),
+    vec4f(0.0, 0.0, 1.0, 0.0),
+    0u
+  );
+  // Only exact for mode 0 (single-feature constant clusters, bit31=1, bits30..29=0).
+  if ((instFlags & 128u) == 0u || headerWord == 0u || (featureMeta & 0xe0000000u) != 0x80000000u) {
+    return emptyMat;
+  }
+  let localId = featureMeta & 0x1fffffffu;
+  if (localId == 0x1fffffffu) {
+    return emptyMat;
+  }
+  let matBase = featureStyleArena[headerWord + 1u];
+  if (matBase == 0u) {
+    return emptyMat;
+  }
+  let hdrFlags = featureStyleArena[matBase];
+  let matLocalCount = featureStyleArena[matBase + 1u];
+  if (localId >= matLocalCount) {
+    return emptyMat;
+  }
+  let prevValid = (hdrFlags & 2u) != 0u;
+  if (usePrev && !prevValid) {
+    return emptyMat;
+  }
+  let currParity = hdrFlags & 1u;
+  let parity = select(currParity, currParity ^ 1u, usePrev);
+  let mOff = matBase + 4u + localId * 24u + parity * 12u;
+  let r0 = vec4f(
+    bitcast<f32>(featureStyleArena[mOff]),
+    bitcast<f32>(featureStyleArena[mOff + 1u]),
+    bitcast<f32>(featureStyleArena[mOff + 2u]),
+    bitcast<f32>(featureStyleArena[mOff + 3u])
+  );
+  let r1 = vec4f(
+    bitcast<f32>(featureStyleArena[mOff + 4u]),
+    bitcast<f32>(featureStyleArena[mOff + 5u]),
+    bitcast<f32>(featureStyleArena[mOff + 6u]),
+    bitcast<f32>(featureStyleArena[mOff + 7u])
+  );
+  let r2 = vec4f(
+    bitcast<f32>(featureStyleArena[mOff + 8u]),
+    bitcast<f32>(featureStyleArena[mOff + 9u]),
+    bitcast<f32>(featureStyleArena[mOff + 10u]),
+    bitcast<f32>(featureStyleArena[mOff + 11u])
+  );
+  let prevSame = (hdrFlags & 4u) != 0u;
+  return ClusterFeatureMat(r0, r1, r2, 1u | select(0u, 2u, prevSame));
+}
+
+// Strict upper bound on the spectral norm (largest singular value) of a 3x3 linear matrix:
+// sigma_max(A) <= min(||A||_F, sqrt(||A||_1 * ||A||_inf)).
+fn matrix3MaxScaleUpperBound(r0: vec3f, r1: vec3f, r2: vec3f) -> f32 {
+  let a0 = abs(r0);
+  let a1 = abs(r1);
+  let a2 = abs(r2);
+  let normInf = max(a0.x + a0.y + a0.z, max(a1.x + a1.y + a1.z, a2.x + a2.y + a2.z));
+  let cSums = a0 + a1 + a2;
+  let norm1 = max(cSums.x, max(cSums.y, cSums.z));
+  let frob = sqrt(dot(r0, r0) + dot(r1, r1) + dot(r2, r2));
+  return min(frob, sqrt(norm1 * normInf));
+}
+
+fn transformClusterAabb(
+  m: ClusterFeatureMat,
+  lo: vec3f,
+  hi: vec3f,
+  outLo: ptr<function, vec3f>,
+  outHi: ptr<function, vec3f>
+) {
+  let c = 0.5 * (lo + hi);
+  let e = 0.5 * (hi - lo);
+  let c4 = vec4f(c, 1.0);
+  let tc = vec3f(dot(m.r0, c4), dot(m.r1, c4), dot(m.r2, c4));
+  let te = vec3f(dot(abs(m.r0.xyz), e), dot(abs(m.r1.xyz), e), dot(abs(m.r2.xyz), e));
+  *outLo = tc - te;
+  *outHi = tc + te;
+}
 
 var<workgroup> wgTriTotals: array<atomic<u32>, 5>;
 var<workgroup> wgAccMask: array<atomic<u32>, 2>;
@@ -134,21 +238,96 @@ fn evalClusterLodVisible(
   let rotCol1 = vVec4(instBase + 40u);
   let rotCol2 = vVec4(instBase + 44u);
   let cBase = cf.sceneBases.x + staticScene[rBase + 6u] + localCluster * 8u;
-  let cs = vec4f(
+  let instFlagsLod = visibleInstances.data[instBase + 50u];
+  let hasTransformLod = (instFlagsLod & 128u) != 0u;
+  let hasExplodeLod = (instFlagsLod & 256u) != 0u && (cf.explodeFlags.x & 1u) != 0u && cf.explodeUp.w > 1e-5;
+  let localSphereC = vec3f(sFloat(cBase), sFloat(cBase + 1u), sFloat(cBase + 2u));
+  let localSphereR = sFloat(cBase + 3u);
+  let rawCs = vec4f(
     relAnchor.xyz +
-      rotCol0.xyz * sFloat(cBase) +
-      rotCol1.xyz * sFloat(cBase + 1u) +
-      rotCol2.xyz * sFloat(cBase + 2u),
-    sFloat(cBase + 3u) * relAnchor.w
+      rotCol0.xyz * localSphereC.x +
+      rotCol1.xyz * localSphereC.y +
+      rotCol2.xyz * localSphereC.z,
+    localSphereR * relAnchor.w
   );
-  if (!isSphereVisiblePlanes(cf.planes, cs)) {
+  var cullSphere = rawCs;
+  var lodSphere = rawCs;
+  var skipSpherePlaneTest = false;
+  if (hasTransformLod) {
+    let headerWordLod = visibleInstances.data[instBase + 51u];
+    let recLod = clusterDirectory[slot];
+    let mExact = tryLoadConstantClusterMatrix(instFlagsLod, headerWordLod, recLod.reserved0, false);
+    if ((mExact.mask & 1u) != 0u) {
+      let c4 = vec4f(localSphereC, 1.0);
+      let tc = vec3f(dot(mExact.r0, c4), dot(mExact.r1, c4), dot(mExact.r2, c4));
+      let exactScaleUpper = matrix3MaxScaleUpperBound(mExact.r0.xyz, mExact.r1.xyz, mExact.r2.xyz);
+      cullSphere = vec4f(
+        relAnchor.xyz + rotCol0.xyz * tc.x + rotCol1.xyz * tc.y + rotCol2.xyz * tc.z,
+        localSphereR * max(exactScaleUpper, 1e-4) * relAnchor.w
+      );
+    } else if (hasExplodeLod) {
+      let instLoC = vec3f(sFloat(rBase + 16u), sFloat(rBase + 17u), sFloat(rBase + 18u));
+      let instHiC = vec3f(sFloat(rBase + 19u), sFloat(rBase + 20u), sFloat(rBase + 21u));
+      if (all(instLoC <= instHiC)) {
+        let geomHalfC = unpackGeomMaxHalf(staticScene[rBase + 22u], staticScene[rBase + 23u]);
+        let featHalfLocalC = select(
+          0.5 * (instHiC - instLoC),
+          min(0.5 * (instHiC - instLoC), geomHalfC.xyz),
+          geomHalfC.w > 0.5
+        );
+        let instHVC = computeBoxHorizVertSpan(
+          featHalfLocalC,
+          cf.explodeUp.xyz,
+          rotCol0.xyz,
+          rotCol1.xyz,
+          rotCol2.xyz
+        );
+        let envC = computeExplodeWorldEnvelope(
+          rawCs.xyz,
+          rawCs.w,
+          instHVC.x,
+          instHVC.y,
+          cf.explodeOrigin,
+          cf.explodeUp,
+          cf.explodeSpec,
+          cf.explodeFlags,
+          bitcast<f32>(cf.outlineInfo.z)
+        );
+        cullSphere = vec4f(rawCs.xyz + envC.xyz, rawCs.w + envC.w);
+      } else {
+        skipSpherePlaneTest = true;
+      }
+    } else {
+      let manualExpand = max(cf.explodeSpec.w, bitcast<f32>(cf.outlineInfo.z));
+      cullSphere = vec4f(rawCs.xyz, rawCs.w + manualExpand);
+    }
+    if (hasExplodeLod) {
+      let instLoL = vec3f(sFloat(rBase + 16u), sFloat(rBase + 17u), sFloat(rBase + 18u));
+      let instHiL = vec3f(sFloat(rBase + 19u), sFloat(rBase + 20u), sFloat(rBase + 21u));
+      let instLocalCenterL = select(vec3f(0.0), 0.5 * (instLoL + instHiL), all(instLoL <= instHiL));
+      let instCenterWorldL =
+        relAnchor.xyz +
+        rotCol0.xyz * instLocalCenterL.x +
+        rotCol1.xyz * instLocalCenterL.y +
+        rotCol2.xyz * instLocalCenterL.z;
+      lodSphere = computeExplodeLodSphere(
+        rawCs,
+        instCenterWorldL,
+        cf.explodeOrigin,
+        cf.explodeUp,
+        cf.explodeSpec,
+        cf.explodeFlags
+      );
+    }
+  }
+  if (!skipSpherePlaneTest && !isSphereVisiblePlanes(cf.planes, cullSphere)) {
     return false;
   }
   let streamingLeafBase = staticScene[rBase + 13u];
   let isLeaf = (residencyData[streamingLeafBase + (localCluster >> 5u)] & (1u << (localCluster & 31u))) != 0u;
   let ortho = (cf.sceneBases.w & 1u) != 0u;
   let effectiveScale = max(cf.baseCamLowScale.w * rotCol0.w, 1e-12);
-  if (!isLeaf && !(projectedEdgeScales(cs, cf.baseCamHighNear.w, cf.forwardBudget.xyz, ortho).x > effectiveScale * sFloat(cBase + 4u))) {
+  if (!isLeaf && !(projectedEdgeScales(lodSphere, cf.baseCamHighNear.w, cf.forwardBudget.xyz, ortho).x > effectiveScale * sFloat(cBase + 4u))) {
     return false;
   }
   *outPage = staticScene[cBase + 5u];
@@ -237,6 +416,9 @@ fn cullClustersMain(
       let isAlphaZero = (instFlags & 8u) != 0u;
       let isMixed = (instFlags & 16u) != 0u;
       let hasOutline = (instFlags & 32u) != 0u;
+      let hasFeatureTransform = (instFlags & 128u) != 0u;
+      let hasExplodeTransform = (instFlags & 256u) != 0u && (cf.explodeFlags.x & 1u) != 0u && cf.explodeUp.w > 1e-5;
+      let headerWord = visibleInstances.data[instBase + 51u];
       let rec = clusterDirectory[clusterSlot];
       let triCount = (rec.packedBankCounts >> 8u) & 0xffu;
 
@@ -244,23 +426,83 @@ fn cullClustersMain(
       let wantsOpaque = (!isBlend || isMixed) && (!isAlphaZero || isMixed);
       let wantsOutline = (cf.sceneBases.w & 128u) != 0u && hasOutline;
 
+      var cMin = rec.aabbMin;
+      var cMax = rec.aabbMax;
+      let currOrigin = vVec4(instBase);
+      let currCol0 = vVec4(instBase + 4u);
+      let currCol1 = vVec4(instBase + 8u);
+      let currCol2 = vVec4(instBase + 12u);
+      var exactMat = ClusterFeatureMat(
+        vec4f(1.0, 0.0, 0.0, 0.0),
+        vec4f(0.0, 1.0, 0.0, 0.0),
+        vec4f(0.0, 0.0, 1.0, 0.0),
+        0u
+      );
+      var useExplodedBox = false;
+      if (hasFeatureTransform) {
+        exactMat = tryLoadConstantClusterMatrix(instFlags, headerWord, rec.reserved0, false);
+        if ((exactMat.mask & 1u) != 0u) {
+          transformClusterAabb(exactMat, rec.aabbMin, rec.aabbMax, &cMin, &cMax);
+        } else if (hasExplodeTransform) {
+          useExplodedBox = true;
+        } else if (all(cMin <= cMax)) {
+          let rotCol0C = vVec4(instBase + 36u);
+          let safeMinScale = max(rotCol0C.w, 1e-6);
+          let manualPad = max(cf.explodeSpec.w, bitcast<f32>(cf.outlineInfo.z)) / safeMinScale;
+          cMin -= vec3f(manualPad);
+          cMax += vec3f(manualPad);
+        }
+      }
+
       var frustumVisible = true;
-      if (wantsOpaque || wantsOutline) {
-        let currOrigin = vVec4(instBase);
-        let currCol0 = vVec4(instBase + 4u);
-        let currCol1 = vVec4(instBase + 8u);
-        let currCol2 = vVec4(instBase + 12u);
-        let frustumBox = testBoxClipAndHzb(
-          rec.aabbMin,
-          rec.aabbMax,
-          currOrigin,
-          currCol0,
-          currCol1,
-          currCol2,
-          false,
-          true
-        );
-        frustumVisible = frustumBox.x == 0u;
+      if (wantsOpaque || wantsOutline || wantsGlass) {
+        if (useExplodedBox) {
+          let resSlotC = visibleInstances.data[instBase + 47u];
+          let rBaseC = resSlotC * 24u;
+          let instLoC = vec3f(sFloat(rBaseC + 16u), sFloat(rBaseC + 17u), sFloat(rBaseC + 18u));
+          let instHiC = vec3f(sFloat(rBaseC + 19u), sFloat(rBaseC + 20u), sFloat(rBaseC + 21u));
+          let geomHalfC = unpackGeomMaxHalf(staticScene[rBaseC + 22u], staticScene[rBaseC + 23u]);
+          let cLoOvC = select(vec3f(1.0), rec.aabbMin - geomHalfC.xyz, geomHalfC.w > 0.5);
+          let cHiOvC = select(vec3f(-1.0), rec.aabbMax + geomHalfC.xyz, geomHalfC.w > 0.5);
+          let relAnchorC = vVec4(instBase + 32u);
+          let rotCol0C = vVec4(instBase + 36u);
+          let rotCol1C = vVec4(instBase + 40u);
+          let rotCol2C = vVec4(instBase + 44u);
+          let currShiftC = (cf.baseCamHighNear.xyz - cf.currCamHigh.xyz) + (cf.baseCamLowScale.xyz - cf.currCamLow.xyz);
+          let frustumBox = testExplodedBoxClipAndHzbTight(
+            rec.aabbMin,
+            rec.aabbMax,
+            instLoC,
+            instHiC,
+            cLoOvC,
+            cHiOvC,
+            relAnchorC.xyz,
+            rotCol0C.xyz,
+            rotCol1C.xyz,
+            rotCol2C.xyz,
+            currShiftC,
+            cf.currRelativeVP,
+            cf.explodeOrigin,
+            cf.explodeUp,
+            cf.explodeSpec,
+            cf.explodeFlags,
+            false,
+            true
+          );
+          frustumVisible = frustumBox.x == 0u;
+        } else {
+          let frustumBox = testBoxClipAndHzb(
+            cMin,
+            cMax,
+            currOrigin,
+            currCol0,
+            currCol1,
+            currCol2,
+            false,
+            true
+          );
+          frustumVisible = frustumBox.x == 0u;
+        }
       }
 
       if (wantsOutline && frustumVisible) {
@@ -286,21 +528,51 @@ fn cullClustersMain(
         if (frustumVisible) {
           var occluded = false;
           if ((cf.sceneBases.w & 2u) != 0u) {
-            let hzbOrigin = vVec4(instBase + 16u);
-            let hzbCol0 = vVec4(instBase + 20u);
-            let hzbCol1 = vVec4(instBase + 24u);
-            let hzbCol2 = vVec4(instBase + 28u);
-            let hzbRes = testBoxClipAndHzb(
-              rec.aabbMin,
-              rec.aabbMax,
-              hzbOrigin,
-              hzbCol0,
-              hzbCol1,
-              hzbCol2,
-              true,
-              true
-            );
-            occluded = hzbRes.x != 0u || hzbRes.y != 0u;
+            if (!hasFeatureTransform) {
+              let hzbOrigin = vVec4(instBase + 16u);
+              let hzbCol0 = vVec4(instBase + 20u);
+              let hzbCol1 = vVec4(instBase + 24u);
+              let hzbCol2 = vVec4(instBase + 28u);
+              let hzbRes = testBoxClipAndHzb(
+                rec.aabbMin,
+                rec.aabbMax,
+                hzbOrigin,
+                hzbCol0,
+                hzbCol1,
+                hzbCol2,
+                true,
+                true
+              );
+              occluded = hzbRes.x != 0u || hzbRes.y != 0u;
+            } else if ((exactMat.mask & 1u) != 0u) {
+              var prevMin = cMin;
+              var prevMax = cMax;
+              var canHzb = (exactMat.mask & 2u) != 0u;
+              if (!canHzb) {
+                let prevMat = tryLoadConstantClusterMatrix(instFlags, headerWord, rec.reserved0, true);
+                if ((prevMat.mask & 1u) != 0u) {
+                  transformClusterAabb(prevMat, rec.aabbMin, rec.aabbMax, &prevMin, &prevMax);
+                  canHzb = true;
+                }
+              }
+              if (canHzb) {
+                let hzbOrigin = vVec4(instBase + 16u);
+                let hzbCol0 = vVec4(instBase + 20u);
+                let hzbCol1 = vVec4(instBase + 24u);
+                let hzbCol2 = vVec4(instBase + 28u);
+                let hzbRes = testBoxClipAndHzb(
+                  prevMin,
+                  prevMax,
+                  hzbOrigin,
+                  hzbCol0,
+                  hzbCol1,
+                  hzbCol2,
+                  true,
+                  true
+                );
+                occluded = hzbRes.x != 0u || hzbRes.y != 0u;
+              }
+            }
           }
           if (occluded) {
             acceptPost = true;
@@ -466,17 +738,33 @@ fn cullPostAndGlass(
         let currCol0 = vVec4(instBase + 4u);
         let currCol1 = vVec4(instBase + 8u);
         let currCol2 = vVec4(instBase + 12u);
-        let hzbRes = testBoxClipAndHzb(
-          rec.aabbMin,
-          rec.aabbMax,
-          currOrigin,
-          currCol0,
-          currCol1,
-          currCol2,
-          true,
-          false
-        );
-        if (hzbRes.y == 0u) {
+        var pMin = rec.aabbMin;
+        var pMax = rec.aabbMax;
+        var runPostHzb = true;
+        if ((instFlags & 128u) != 0u) {
+          let headerWordPost = visibleInstances.data[instBase + 51u];
+          let mPost = tryLoadConstantClusterMatrix(instFlags, headerWordPost, rec.reserved0, false);
+          if ((mPost.mask & 1u) != 0u) {
+            transformClusterAabb(mPost, rec.aabbMin, rec.aabbMax, &pMin, &pMax);
+          } else {
+            runPostHzb = false;
+          }
+        }
+        var postVisible = true;
+        if (runPostHzb) {
+          let hzbRes = testBoxClipAndHzb(
+            pMin,
+            pMax,
+            currOrigin,
+            currCol0,
+            currCol1,
+            currCol2,
+            true,
+            false
+          );
+          postVisible = hzbRes.y == 0u;
+        }
+        if (postVisible) {
           let bin = computeClusterBin(rec, instFlags & 3u);
           if (bin < cf.counts0.y) {
             let newlyBit = markResidentAndHistory(instBase, pg, localCluster);
@@ -502,18 +790,35 @@ fn cullPostAndGlass(
     let currCol0 = vVec4(instBase + 4u);
     let currCol1 = vVec4(instBase + 8u);
     let currCol2 = vVec4(instBase + 12u);
-    let hzbRes = testBoxClipAndHzb(
-      rec.aabbMin,
-      rec.aabbMax,
-      currOrigin,
-      currCol0,
-      currCol1,
-      currCol2,
-      true,
-      false
-    );
-    if (hzbRes.y == 0u) {
-      let cullMode = visibleInstances.data[instBase + 50u] & 3u;
+    let gInstFlags = visibleInstances.data[instBase + 50u];
+    let gHasTransform = (gInstFlags & 128u) != 0u;
+    var gMin = rec.aabbMin;
+    var gMax = rec.aabbMax;
+    var runGlassHzb = !gHasTransform;
+    if (gHasTransform) {
+      let gHeaderWord = visibleInstances.data[instBase + 51u];
+      let mGlass = tryLoadConstantClusterMatrix(gInstFlags, gHeaderWord, rec.reserved0, false);
+      if ((mGlass.mask & 1u) != 0u) {
+        transformClusterAabb(mGlass, rec.aabbMin, rec.aabbMax, &gMin, &gMax);
+        runGlassHzb = true;
+      }
+    }
+    var gVisible = true;
+    if (runGlassHzb) {
+      let hzbRes = testBoxClipAndHzb(
+        gMin,
+        gMax,
+        currOrigin,
+        currCol0,
+        currCol1,
+        currCol2,
+        true,
+        false
+      );
+      gVisible = hzbRes.y == 0u;
+    }
+    if (gVisible) {
+      let cullMode = gInstFlags & 3u;
       let bin = computeClusterBin(rec, cullMode);
       if (bin < cf.counts0.y) {
         acceptGlass = true;

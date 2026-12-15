@@ -9,7 +9,7 @@ struct VisResolveFrame {
   prevCamLow: vec4f,
   // xy: current TAA jitter in UV, z: hdrScale, w: 0/1/2 invalid/stable/rebuilt
   options: vec4f,
-  // xy: (1/width, 1/height), z: bitcast<f32>(frameSerial), w: reserved
+  // xy: (1/width, 1/height), z: bitcast<f32>(frameSerial), w: bitcast<f32>(flags: bit0=cameraStationary)
   viewport: vec4f,
   // x: batchGroup, y: transformStride, z: maxTilesPerBatch, w: widthPx | (heightPx << 16)
   info: vec4u,
@@ -135,6 +135,29 @@ fn resolveVisTemporal(@builtin(position) pos: vec4f) -> ResolveTemporalOutput {
   let p0 = readLocalPosition3(localBank, rec.chunkWordOffset, hdr0, tri.x);
   let p1 = readLocalPosition3(localBank, rec.chunkWordOffset, hdr0, tri.y);
   let p2 = readLocalPosition3(localBank, rec.chunkWordOffset, hdr0, tri.z);
+  var featLocalId = NANITE_FEATURE_NONE;
+  var currFeatMat = NaniteFeatureMatrix(
+    vec4f(1.0, 0.0, 0.0, 0.0),
+    vec4f(0.0, 1.0, 0.0, 0.0),
+    vec4f(0.0, 0.0, 1.0, 0.0),
+    0u
+  );
+  if (
+    (inst.info.z & NANITE_INST_FLAG_FEATURE_TRANSFORM) != 0u &&
+    inst.info.w != 0u &&
+    (rec.featureMeta & 0x80000000u) != 0u
+  ) {
+    featLocalId = decodeClusterFeatureId(rec.featureMeta, rec.featureDataByteOffset, triIdx, tri.x);
+    currFeatMat = loadNaniteFeatureMatrix(inst.info.z, inst.info.w, featLocalId, false);
+  }
+  var tp0 = p0;
+  var tp1 = p1;
+  var tp2 = p2;
+  if ((currFeatMat.enabled & 1u) != 0u) {
+    tp0 = mulNaniteFeatureMatrix(currFeatMat, p0);
+    tp1 = mulNaniteFeatureMatrix(currFeatMat, p1);
+    tp2 = mulNaniteFeatureMatrix(currFeatMat, p2);
+  }
 
   let currRelOrigin = translateHighLowRelativeToEye(
     inst.anchorHigh.xyz,
@@ -144,9 +167,9 @@ fn resolveVisTemporal(@builtin(position) pos: vec4f) -> ResolveTemporalOutput {
   );
   let currBaseClip = vf.currRelativeVP * vec4f(currRelOrigin, 1.0);
   let currMat = transforms[inst.info.x];
-  let c0 = currMat * vec4f(p0, 0.0) + currBaseClip;
-  let c1 = currMat * vec4f(p1, 0.0) + currBaseClip;
-  let c2 = currMat * vec4f(p2, 0.0) + currBaseClip;
+  let c0 = currMat[0] * tp0.x + currMat[1] * tp0.y + currMat[2] * tp0.z + currBaseClip;
+  let c1 = currMat[0] * tp1.x + currMat[1] * tp1.y + currMat[2] * tp1.z + currBaseClip;
+  let c2 = currMat[0] * tp2.x + currMat[1] * tp2.y + currMat[2] * tp2.z + currBaseClip;
 
   let ndc = vec2f(pos.x * vf.viewport.x * 2.0 - 1.0, 1.0 - pos.y * vf.viewport.y * 2.0);
   let e0 = c0.xy - ndc * c0.w;
@@ -178,28 +201,45 @@ fn resolveVisTemporal(@builtin(position) pos: vec4f) -> ResolveTemporalOutput {
   }
   var output = ResolveTemporalOutput(outColor, vec2f(0.0), vec2f(depth, -1.0));
 
-  if (!styleDirty && vf.options.w > 0.0 && (vf.options.w == 1.0 || !newlySelected)) {
-    let localP = p0 * b.x + p1 * b.y + p2 * b.z;
-    let prevRelOrigin = translateHighLowRelativeToEye(
-      inst.anchorHigh.xyz,
-      inst.anchorLow.xyz,
-      vf.prevCamHigh.xyz,
-      vf.prevCamLow.xyz
-    );
-    let prevClip = transforms[vf.info.y + inst.info.x] * vec4f(localP, 0.0) +
-      vf.prevRelativeVP * vec4f(prevRelOrigin, 1.0);
-    if (currClip.w > 0.0 && prevClip.w > 0.0) {
-      let currentUv = vec2f(pos.x * vf.viewport.x, pos.y * vf.viewport.y) - vf.options.xy;
-      let prevNdc = prevClip.xyz / prevClip.w;
-      let prevUv = vec2f(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
-      if (
-        all(prevUv >= vec2f(0.0)) &&
-        all(prevUv <= vec2f(1.0)) &&
-        prevNdc.z > 0.0 &&
-        prevNdc.z <= 1.0
-      ) {
-        output.motion = clamp(prevUv - currentUv, vec2f(-2.0), vec2f(2.0));
-        output.surface.y = prevNdc.z;
+  // Always emit exact reprojection motion/depth whenever previous view matrices are valid;
+  // temporalResolve depth validation distinguishes true disocclusions from continuous LOD cuts.
+  if (!styleDirty && vf.options.w > 0.0) {
+    let cameraStationary = (bitcast<u32>(vf.viewport.w) & 1u) != 0u;
+    let featMoving = (currFeatMat.enabled & 1u) != 0u && (currFeatMat.enabled & 2u) == 0u;
+    if (cameraStationary && !featMoving) {
+      // Stationary unjittered VP == previous VP: motion is identically 0 and previous Reverse-Z depth == depth.
+      if (currClip.w > 0.0 && depth > 0.0 && depth <= 1.0) {
+        output.motion = vec2f(0.0);
+        output.surface.y = depth;
+      }
+    } else {
+      var prevLocalP = tp0 * b.x + tp1 * b.y + tp2 * b.z;
+      if (featMoving) {
+        let prevFeatMat = loadNaniteFeatureMatrix(inst.info.z, inst.info.w, featLocalId, true);
+        prevLocalP = mulNaniteFeatureMatrix(prevFeatMat, p0 * b.x + p1 * b.y + p2 * b.z);
+      }
+      let prevRelOrigin = translateHighLowRelativeToEye(
+        inst.anchorHigh.xyz,
+        inst.anchorLow.xyz,
+        vf.prevCamHigh.xyz,
+        vf.prevCamLow.xyz
+      );
+      let prevMat = transforms[vf.info.y + inst.info.x];
+      let prevClip = prevMat[0] * prevLocalP.x + prevMat[1] * prevLocalP.y + prevMat[2] * prevLocalP.z +
+        vf.prevRelativeVP * vec4f(prevRelOrigin, 1.0);
+      if (currClip.w > 0.0 && prevClip.w > 0.0) {
+        let currentUv = vec2f(pos.x * vf.viewport.x, pos.y * vf.viewport.y) - vf.options.xy;
+        let prevNdc = prevClip.xyz / prevClip.w;
+        let prevUv = vec2f(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+        if (
+          all(prevUv >= vec2f(0.0)) &&
+          all(prevUv <= vec2f(1.0)) &&
+          prevNdc.z > 0.0 &&
+          prevNdc.z <= 1.0
+        ) {
+          output.motion = clamp(prevUv - currentUv, vec2f(-2.0), vec2f(2.0));
+          output.surface.y = prevNdc.z;
+        }
       }
     }
   }

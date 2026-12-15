@@ -1,5 +1,7 @@
+import type { Matrix4 } from '@cesium/core';
 import type { ResourceClient } from '../../../resources/ResourceClient.js';
 import type {
+  DecodedFeatureBounds,
   DecodedFeaturePage,
   FeatureDescriptor,
   FeaturePageSelector,
@@ -7,22 +9,27 @@ import type {
 } from '../../../../shared/nanite/NativeStream.js';
 import type {
   ModelColorMode,
+  NormalizedModelExplodeOptions,
   NormalizedModelFeatureStyleEntry,
   NormalizedModelFeatureStylePatch,
+  NormalizedModelFeatureTransform,
   NormalizedModelHighlightStyle,
   NormalizedModelOutlineStyle,
   NormalizedModelStyleTarget,
 } from '../../../../shared/protocol/ModelStyleProtocol.js';
-import type { NanitePagePool } from './NanitePagePool.js';
+import type { NanitePagePool, ResidentPageHandle } from './NanitePagePool.js';
 import type { NaniteInstanceHandle, NaniteSceneTable } from './NaniteSceneTable.js';
 import { NaniteFeatureStylePool, type ResolvedGpuStyle } from './NaniteFeatureStylePool.js';
+import type { NaniteFeatureTransformPass } from './NaniteFeatureTransformPass.js';
 
 export interface StyleComponentBinding {
   readonly component: number;
   readonly geometry: number;
+  readonly modelMatrix: Matrix4;
   readonly baseBlend: boolean;
   readonly baseAlpha: number;
   getActiveInstance(): NaniteInstanceHandle | undefined;
+  getLocalBoundRadius?(): number;
 }
 
 export interface StyleResidentPageInfo {
@@ -30,6 +37,7 @@ export interface StyleResidentPageInfo {
   readonly geometry: number;
   readonly pageIndex: number;
   readonly clusterSlots: Uint32Array;
+  readonly handle?: ResidentPageHandle | undefined;
 }
 
 export interface StyleTileRegistration {
@@ -38,6 +46,7 @@ export interface StyleTileRegistration {
   readonly components: readonly StyleComponentBinding[];
   isVisible(): boolean;
   getResidentPagesForGeometry(geometry: number): readonly StyleResidentPageInfo[];
+  onPrecomputedBoundsReady?(bounds: DecodedFeatureBounds): void;
 }
 
 interface StoredStyleLayer {
@@ -47,17 +56,28 @@ interface StoredStyleLayer {
   alpha?: number | undefined;
   highlight?: NormalizedModelHighlightStyle | undefined;
   outline?: NormalizedModelOutlineStyle | undefined;
+  transform?: NormalizedModelFeatureTransform | undefined;
 }
 
 interface BoundFeaturePage {
+  readonly geometry: number;
+  readonly set: number;
   readonly clusterSlots: Uint32Array;
+  readonly handle: ResidentPageHandle | undefined;
   readonly spans: readonly { readonly word: number; readonly length: number }[];
+}
+
+interface InflightFeaturePage {
+  readonly clusterSlots: Uint32Array;
+  readonly handle: ResidentPageHandle | undefined;
+  readonly promise: Promise<boolean>;
 }
 
 interface ComponentGpuState {
   instStyleWordOffset: number;
   instOutlineGroupId: number;
   ownMapWordOffset: number;
+  ownHeaderWordOffset: number;
   ownMapLocalCount: number;
   ownStyleEntries: Map<number, { wordOffset: number; outlineGroupId: number }>;
   effectiveVisible: boolean;
@@ -68,6 +88,8 @@ interface ComponentGpuState {
   lastMixed: boolean;
   lastHasInstStyle: boolean;
   lastHasFeatureStyle: boolean;
+  lastHasFeatureTransform: boolean;
+  lastHasExplodeTransform: boolean;
   lastMapWordOffset: number;
   lastHasOutline: boolean;
   lastHasOutlineXray: boolean;
@@ -84,6 +106,23 @@ interface FeaturePatchBucket {
   readonly scopedGeometry: number | undefined;
 }
 
+interface TileAllFeatureCatalog {
+  readonly set: number;
+  readonly localCount: number;
+  readonly constantComponents: readonly number[];
+  readonly constantGeometries: readonly number[];
+  readonly pagedGeometries: readonly number[];
+}
+
+interface ExtraPlacementTransformState {
+  readonly key: string;
+  readonly component: number;
+  readonly geometry: number;
+  transformTableWordOffset: number;
+  transformOnlyHeaderWordOffset: number;
+  lastManualSignature: string;
+}
+
 interface TileStyleRecord {
   readonly reg: StyleTileRegistration;
   readonly compByIndex: Map<number, StyleComponentBinding>;
@@ -93,20 +132,163 @@ interface TileStyleRecord {
   /** key = tile-wide `t:${set}:${localId}` or component-scoped `c:${comp}:${set}:${localId}`. */
   readonly featurePatches: Map<string, FeaturePatchBucket>;
   readonly compGpu: Map<number, ComponentGpuState>;
-  /** Shared tile-level feature map per set (set -> map metadata). */
+  /** Shared tile-level feature map per set (set -> map + 4-word TileFeatureHeader metadata). */
   readonly sharedMaps: Map<
     number,
     {
       wordOffset: number;
+      headerWordOffset: number;
       localCount: number;
       entries: Map<number, { wordOffset: number; outlineGroupId: number }>;
     }
   >;
   readonly styledGeometries: Map<number, Set<number>>; // geometry -> active MZFT sets
   readonly boundPages: Map<string, BoundFeaturePage>; // `${isFine?'f':'b'}:${geom}:${page}:${set}`
-  readonly inflightPages: Set<string>;
+  readonly reducedPages: Set<string>;
+  readonly inflightPages: Map<string, InflightFeaturePage>;
+  allCatalog: TileAllFeatureCatalog | null | undefined;
+  precomputedBounds: DecodedFeatureBounds | null | undefined;
+  precomputedBoundsNotified: boolean;
+  transformActive: boolean;
+  explodeActive: boolean;
+  transformSet: number;
+  transformLocalCount: number;
+  transformTableWordOffset: number;
+  transformOnlyHeaderWordOffset: number;
+  readonly extraPlacementTransforms: Map<number, ExtraPlacementTransformState>;
+  maxManualTranslate: number;
+  lastManualSignature: string;
   readonly abortController: AbortController;
   alive: boolean;
+}
+
+function matricesNearlyEqual(a: Matrix4, b: Matrix4): boolean {
+  for (let i = 0; i < 16; i++) {
+    if (Math.abs((a[i] ?? 0) - (b[i] ?? 0)) > 1e-6) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function linear3x3NormUpperBound(
+  r00: number,
+  r01: number,
+  r02: number,
+  r10: number,
+  r11: number,
+  r12: number,
+  r20: number,
+  r21: number,
+  r22: number
+): number {
+  const a00 = Math.abs(r00);
+  const a01 = Math.abs(r01);
+  const a02 = Math.abs(r02);
+  const a10 = Math.abs(r10);
+  const a11 = Math.abs(r11);
+  const a12 = Math.abs(r12);
+  const a20 = Math.abs(r20);
+  const a21 = Math.abs(r21);
+  const a22 = Math.abs(r22);
+  const normInf = Math.max(a00 + a01 + a02, a10 + a11 + a12, a20 + a21 + a22);
+  const norm1 = Math.max(a00 + a10 + a20, a01 + a11 + a21, a02 + a12 + a22);
+  const frob = Math.hypot(r00, r01, r02, r10, r11, r12, r20, r21, r22);
+  return Math.min(frob, Math.sqrt(norm1 * normInf));
+}
+
+function matrix4MaxLinearScale(m: Matrix4): number {
+  return linear3x3NormUpperBound(
+    m[0] ?? 1,
+    m[4] ?? 0,
+    m[8] ?? 0,
+    m[1] ?? 0,
+    m[5] ?? 1,
+    m[9] ?? 0,
+    m[2] ?? 0,
+    m[6] ?? 0,
+    m[10] ?? 1
+  );
+}
+
+/**
+ * Strictly conservative world-space maximum vertex displacement (in meters) induced by a manual
+ * per-feature transform over all local vertices with ||p|| <= localBoundRadius.
+ * Handles arbitrary 3D Euler rotations, non-uniform scaling/contraction, remote pivots, and instance scale.
+ */
+export function estimateManualTransformRadius(
+  tr: NormalizedModelFeatureTransform,
+  localBoundRadius = 0,
+  maxInstanceScale = 1
+): number {
+  const safeInstScale = Number.isFinite(maxInstanceScale) && maxInstanceScale > 0 ? maxInstanceScale : 1;
+  const effectiveLocalR =
+    Number.isFinite(localBoundRadius) && localBoundRadius > 0 ? localBoundRadius : 20;
+  if (tr.kind === 'trs') {
+    const t = Math.hypot(tr.translation[0], tr.translation[1], tr.translation[2]);
+    const cx = Math.cos(tr.rotation[0]);
+    const sx = Math.sin(tr.rotation[0]);
+    const cy = Math.cos(tr.rotation[1]);
+    const sy = Math.sin(tr.rotation[1]);
+    const cz = Math.cos(tr.rotation[2]);
+    const sz = Math.sin(tr.rotation[2]);
+    // Match WGSL eulerXyzMat3 = Rz * Ry * Rx followed by diag(scale).
+    const r00 = cz * cy * tr.scale[0];
+    const r01 = (cz * sy * sx - sz * cx) * tr.scale[1];
+    const r02 = (cz * sy * cx + sz * sx) * tr.scale[2];
+    const r10 = sz * cy * tr.scale[0];
+    const r11 = (sz * sy * sx + cz * cx) * tr.scale[1];
+    const r12 = (sz * sy * cx - cz * sx) * tr.scale[2];
+    const r20 = -sy * tr.scale[0];
+    const r21 = cy * sx * tr.scale[1];
+    const r22 = cy * cx * tr.scale[2];
+    const deltaNorm = linear3x3NormUpperBound(
+      r00 - 1,
+      r01,
+      r02,
+      r10,
+      r11 - 1,
+      r12,
+      r20,
+      r21,
+      r22 - 1
+    );
+    const lever =
+      tr.pivot !== undefined
+        ? effectiveLocalR + Math.hypot(tr.pivot[0], tr.pivot[1], tr.pivot[2])
+        : effectiveLocalR * 2;
+    return (t + deltaNorm * lever) * safeInstScale;
+  }
+  const t = Math.hypot(tr.rows[3]!, tr.rows[7]!, tr.rows[11]!);
+  const deltaNorm = linear3x3NormUpperBound(
+    tr.rows[0]! - 1,
+    tr.rows[1]!,
+    tr.rows[2]!,
+    tr.rows[4]!,
+    tr.rows[5]! - 1,
+    tr.rows[6]!,
+    tr.rows[8]!,
+    tr.rows[9]!,
+    tr.rows[10]! - 1
+  );
+  return (t + deltaNorm * effectiveLocalR) * safeInstScale;
+}
+
+function manualTransformSignature(map: ReadonlyMap<number, NormalizedModelFeatureTransform>): string {
+  if (map.size === 0) {
+    return '';
+  }
+  const parts: string[] = [];
+  for (const [id, tr] of map) {
+    if (tr.kind === 'matrix') {
+      parts.push(`${id}:m:${tr.rows.join(',')}`);
+    } else {
+      parts.push(
+        `${id}:t:${tr.translation.join(',')}:${tr.rotation.join(',')}:${tr.scale.join(',')}:${tr.pivot?.join(',') ?? ''}`
+      );
+    }
+  }
+  return parts.join('|');
 }
 
 function isLayerEmpty(layer: StoredStyleLayer): boolean {
@@ -116,7 +298,8 @@ function isLayerEmpty(layer: StoredStyleLayer): boolean {
     layer.colorMode === undefined &&
     layer.alpha === undefined &&
     layer.highlight === undefined &&
-    layer.outline === undefined
+    layer.outline === undefined &&
+    layer.transform === undefined
   );
 }
 
@@ -145,6 +328,9 @@ function applyPatchToLayer(
   }
   if (patch.outline !== undefined) {
     next.outline = patch.outline === null ? undefined : patch.outline;
+  }
+  if (patch.transform !== undefined) {
+    next.transform = patch.transform === null ? undefined : patch.transform;
   }
   return isLayerEmpty(next) ? undefined : next;
 }
@@ -183,6 +369,7 @@ export interface StyleMutationOutcome {
   readonly occlusionDirty: boolean;
   readonly outlineDirty: boolean;
   readonly styleDirty: boolean;
+  readonly reselectOnly?: boolean;
 }
 
 /**
@@ -192,6 +379,9 @@ export interface StyleMutationOutcome {
 export class NaniteStyleController {
   private readonly _tilesByModel = new Map<number, TileStyleRecord>();
   private _dynamicGlassCount = 0;
+  private _activeTransformTileCount = 0;
+  private _explode: NormalizedModelExplodeOptions | undefined;
+  private _transformPass: NaniteFeatureTransformPass | undefined;
 
   constructor(
     private readonly _pool: NaniteFeatureStylePool,
@@ -199,7 +389,8 @@ export class NaniteStyleController {
     private readonly _scene: NaniteSceneTable,
     private readonly _resources: ResourceClient,
     private readonly _getNextFrameSerial: () => number,
-    private readonly _onAsyncMutation: (outcome: StyleMutationOutcome) => void
+    private readonly _onAsyncMutation: (outcome: StyleMutationOutcome) => void,
+    private readonly _ensureTransformPass?: () => Promise<NaniteFeatureTransformPass>
   ) {}
 
   get stylePool(): NaniteFeatureStylePool {
@@ -215,8 +406,168 @@ export class NaniteStyleController {
     return this._pool.hasActiveOutlines;
   }
 
+  get hasActiveFeatureTransforms(): boolean {
+    return this._activeTransformTileCount > 0;
+  }
+
+  /** Maximum manual per-feature translation expansion in meters across active tiles (excludes procedural explode). */
+  get maxManualBoundExpandMeters(): number {
+    if (this._activeTransformTileCount === 0) {
+      return 0;
+    }
+    let maxManual = 0;
+    for (const tile of this._tilesByModel.values()) {
+      if (tile.transformActive && tile.maxManualTranslate > maxManual) {
+        maxManual = tile.maxManualTranslate;
+      }
+    }
+    return maxManual > 0 ? maxManual + 6 : 0;
+  }
+
+  /** Conservative meters to inflate frustum bounds when per-feature explode or manual transforms are active. */
+  get maxFeatureBoundExpandMeters(): number {
+    if (this._activeTransformTileCount === 0) {
+      return 0;
+    }
+    let explodeExpand = 0;
+    if (this._explode !== undefined && this._explode.enabled && this._explode.progress > 0) {
+      const modeMult =
+        this._explode.mode === 'layered' ? 1.35 : this._explode.mode === 'spiral' ? 1.65 : 1.55;
+      explodeExpand = this._explode.progress * Math.max(0, this._explode.radius) * modeMult;
+    }
+    let maxManual = 0;
+    for (const tile of this._tilesByModel.values()) {
+      if (tile.transformActive && tile.maxManualTranslate > maxManual) {
+        maxManual = tile.maxManualTranslate;
+      }
+    }
+    return explodeExpand + maxManual > 0 ? explodeExpand + maxManual + 6 : 0;
+  }
+
   hasModel(modelId: number): boolean {
     return this._tilesByModel.has(modelId);
+  }
+
+  /** Enable, update, or disable GPU explode effect across mounted Nanite tiles (O(1) fast path while animating). */
+  async setExplodeEffect(
+    options: NormalizedModelExplodeOptions | undefined
+  ): Promise<StyleMutationOutcome> {
+    this._explode = options;
+    let occlusionDirty = false;
+    let outlineDirty = false;
+    let styleDirty = false;
+
+    const tilesToCommit: TileStyleRecord[] = [];
+    const tilesNeedingWarmup: TileStyleRecord[] = [];
+    for (const tile of Array.from(this._tilesByModel.values())) {
+      if (!tile.alive) {
+        continue;
+      }
+      const wantsExplode = this._doesExplodeCoverModel(tile.reg.modelId);
+      const hasManual = this._hasTileManualTransforms(tile);
+      const nextActive = (wantsExplode || hasManual) && tile.reg.featureDescriptor !== undefined;
+      const nextExplodeActive = nextActive && wantsExplode;
+      if (nextActive === tile.transformActive && nextExplodeActive === tile.explodeActive) {
+        if (nextActive) {
+          styleDirty = true;
+        }
+        continue;
+      }
+      tilesToCommit.push(tile);
+      if (nextActive && !tile.transformActive) {
+        tilesNeedingWarmup.push(tile);
+      }
+    }
+
+    if (tilesToCommit.length === 0) {
+      return { occlusionDirty, outlineDirty, styleDirty };
+    }
+
+    // Phase 1: Parallel warmup of transform compute pipelines + all tile MZFT catalogs so tiles never stall serially.
+    if (tilesNeedingWarmup.length > 0) {
+      const warmupTasks: Promise<unknown>[] = [];
+      if (this._transformPass === undefined && this._ensureTransformPass !== undefined) {
+        warmupTasks.push(
+          this._ensureTransformPass().then((pass) => {
+            this._transformPass = pass;
+          })
+        );
+      }
+      for (const tile of tilesNeedingWarmup) {
+        if (tile.allCatalog === undefined) {
+          warmupTasks.push(this._ensureAllCatalog(tile));
+        }
+      }
+      if (warmupTasks.length > 0) {
+        await Promise.all(warmupTasks);
+      }
+
+      // Phase 2: Pre-grow NaniteFeatureStylePool once (eliminating 6x cascading full-buffer reallocations/uploads)
+      // and pre-fetch/bind all resident MZFT pages in parallel BEFORE toggling any instance transform flags.
+      let neededTransformWords = 0;
+      let totalResidentPages = 0;
+      const prefetchTiles: TileStyleRecord[] = [];
+      for (const tile of tilesNeedingWarmup) {
+        if (!tile.alive || !this._doesExplodeCoverModel(tile.reg.modelId)) {
+          continue;
+        }
+        const cat = tile.allCatalog;
+        if (cat === null || cat === undefined) {
+          continue;
+        }
+        if (tile.transformTableWordOffset === 0) {
+          neededTransformWords += 4 + Math.max(1, cat.localCount) * 24 + 4;
+        }
+        totalResidentPages += cat.constantGeometries.length + cat.pagedGeometries.length * 2;
+        prefetchTiles.push(tile);
+      }
+      if (neededTransformWords > 0) {
+        // Reserve transform tables + generous headroom for mode 1/2 MZFT spans in a single pool growth.
+        const estimatedTotalWords =
+          this._pool.capacityWords + neededTransformWords + totalResidentPages * 1024;
+        try {
+          this._pool.ensureCapacityWords(estimatedTotalWords);
+        } catch {
+          // If headroom estimate exceeds tight test/device budget, fall back to exact on-demand growth.
+        }
+      }
+      if (prefetchTiles.length > 0) {
+        await Promise.all(prefetchTiles.map((tile) => this._prefetchExplodeFeaturePages(tile)));
+      }
+    }
+
+    // Phase 3: Commit all tiles in parallel so any residual page fetch overlaps instead of stalling serially.
+    const outcomes = await Promise.all(
+      tilesToCommit.map((tile) => {
+        if (!tile.alive) {
+          return Promise.resolve<StyleMutationOutcome>({
+            occlusionDirty: false,
+            outlineDirty: false,
+            styleDirty: false,
+          });
+        }
+        const allComps = new Set<number>(tile.compByIndex.keys());
+        return this._commitTileChanges(tile, allComps);
+      })
+    );
+    for (let i = 0; i < outcomes.length; i++) {
+      const out = outcomes[i]!;
+      occlusionDirty ||= out.occlusionDirty;
+      outlineDirty ||= out.outlineDirty;
+      styleDirty ||= out.styleDirty;
+    }
+
+    return { occlusionDirty, outlineDirty, styleDirty };
+  }
+
+  /** Reconcile a newly mounted tile against an already-active global explode effect. */
+  async reconcileTileExplode(modelId: number): Promise<StyleMutationOutcome> {
+    const tile = this._tilesByModel.get(modelId);
+    if (tile === undefined || !tile.alive || !this._doesExplodeCoverModel(modelId)) {
+      return { occlusionDirty: false, outlineDirty: false, styleDirty: false };
+    }
+    const allComps = new Set<number>(tile.compByIndex.keys());
+    return this._commitTileChanges(tile, allComps);
   }
 
   registerTile(reg: StyleTileRegistration): void {
@@ -242,7 +593,20 @@ export class NaniteStyleController {
       sharedMaps: new Map(),
       styledGeometries: new Map(),
       boundPages: new Map(),
-      inflightPages: new Set(),
+      reducedPages: new Set(),
+      inflightPages: new Map(),
+      allCatalog: undefined,
+      precomputedBounds: undefined,
+      precomputedBoundsNotified: false,
+      transformActive: false,
+      explodeActive: false,
+      transformSet: 0,
+      transformLocalCount: 0,
+      transformTableWordOffset: 0,
+      transformOnlyHeaderWordOffset: 0,
+      extraPlacementTransforms: new Map(),
+      maxManualTranslate: 0,
+      lastManualSignature: '',
       abortController: new AbortController(),
       alive: true,
     });
@@ -257,6 +621,22 @@ export class NaniteStyleController {
     tile.abortController.abort();
     this._tilesByModel.delete(modelId);
 
+    if (tile.transformActive) {
+      tile.transformActive = false;
+      tile.explodeActive = false;
+      this._activeTransformTileCount = Math.max(0, this._activeTransformTileCount - 1);
+      this._transformPass?.removeTile(modelId);
+    }
+    this._releaseExtraPlacementTransforms(tile);
+    if (tile.transformTableWordOffset !== 0) {
+      this._pool.freeTransformTable(tile.transformTableWordOffset, tile.transformLocalCount);
+      tile.transformTableWordOffset = 0;
+    }
+    if (tile.transformOnlyHeaderWordOffset !== 0) {
+      this._pool.freeFeatureHeader(tile.transformOnlyHeaderWordOffset);
+      tile.transformOnlyHeaderWordOffset = 0;
+    }
+
     for (const state of tile.compGpu.values()) {
       if (state.needsGlass) {
         this._dynamicGlassCount = Math.max(0, this._dynamicGlassCount - 1);
@@ -270,6 +650,7 @@ export class NaniteStyleController {
         this._pool.releaseOutlineGroup(entry.outlineGroupId);
         this._pool.freeStyleRecord(entry.wordOffset);
       }
+      this._pool.freeFeatureHeader(shared.headerWordOffset);
       this._pool.freeSpan(shared.wordOffset, shared.localCount);
     }
     tile.sharedMaps.clear();
@@ -280,6 +661,7 @@ export class NaniteStyleController {
       }
     }
     tile.boundPages.clear();
+    tile.reducedPages.clear();
     tile.inflightPages.clear();
   }
 
@@ -496,7 +878,23 @@ export class NaniteStyleController {
     }
     const state = tile.compGpu.get(component);
     if (state === undefined) {
+      const comp = tile.compByIndex.get(component);
       this._scene.setInstanceVisible(handle, tile.reg.isVisible());
+      if (comp !== undefined) {
+        this._scene.setInstanceStyleState(handle, {
+          blend: comp.baseBlend,
+          alphaZero: comp.baseAlpha <= 0,
+          mixedTranslucent: false,
+          hasInstanceStyle: false,
+          instStyleWordOffset: 0,
+          hasFeatureStyle: false,
+          hasFeatureTransform: false,
+          hasExplodeTransform: false,
+          featureMapWordOffset: 0,
+          hasOutline: false,
+          hasOutlineXray: false,
+        });
+      }
       return;
     }
     this._scene.setInstanceVisible(handle, tile.reg.isVisible() && state.effectiveVisible);
@@ -507,6 +905,8 @@ export class NaniteStyleController {
       hasInstanceStyle: state.lastHasInstStyle,
       instStyleWordOffset: state.instStyleWordOffset,
       hasFeatureStyle: state.lastHasFeatureStyle,
+      hasFeatureTransform: state.lastHasFeatureTransform,
+      hasExplodeTransform: state.lastHasExplodeTransform,
       featureMapWordOffset: state.lastMapWordOffset,
       hasOutline: state.lastHasOutline,
       hasOutlineXray: state.lastHasOutlineXray,
@@ -538,49 +938,170 @@ export class NaniteStyleController {
     }
   }
 
+  /** Return true if a geometry currently requires MZFT feature binding (explode/transform/feature styles). */
+  needsFeatureBindingForGeometry(modelId: number, geometry: number): boolean {
+    const tile = this._tilesByModel.get(modelId);
+    if (tile === undefined || !tile.alive || tile.reg.featureDescriptor === undefined) {
+      return false;
+    }
+    const sets = tile.styledGeometries.get(geometry);
+    return sets !== undefined && sets.size > 0;
+  }
+
+  /**
+   * Pre-bind MZFT feature metadata for newly transcoded (still pinned, not yet published) pages
+   * so clusters never render unexploded/unstyled ghost frames before their featureMeta arrives.
+   * Returns true only when all required sets bound cleanly for the exact live page handles.
+   */
+  async bindPagesBeforePublish(
+    modelId: number,
+    pages: readonly {
+      readonly isFine: boolean;
+      readonly geometry: number;
+      readonly pageIndex: number;
+      readonly clusterSlots: Uint32Array;
+      readonly handle?: ResidentPageHandle | undefined;
+    }[]
+  ): Promise<boolean> {
+    const tile = this._tilesByModel.get(modelId);
+    if (tile === undefined || !tile.alive || tile.reg.featureDescriptor === undefined || pages.length === 0) {
+      return true;
+    }
+    const toFetch: {
+      sel: FeaturePageSelector;
+      isFine: boolean;
+      clusterSlots: Uint32Array;
+      handle: ResidentPageHandle | undefined;
+    }[] = [];
+    const sharedPromises: Promise<boolean>[] = [];
+    for (let i = 0; i < pages.length; i++) {
+      const p = pages[i]!;
+      if (p.handle !== undefined && !this._pagePool.isPageAlive(p.handle)) {
+        return false;
+      }
+      const sets = tile.styledGeometries.get(p.geometry);
+      if (sets === undefined || sets.size === 0) {
+        continue;
+      }
+      for (const set of sets) {
+        const key = pageBindingKey(p.isFine, p.geometry, p.pageIndex, set);
+        const existingBound = tile.boundPages.get(key);
+        if (
+          existingBound !== undefined &&
+          existingBound.clusterSlots === p.clusterSlots &&
+          existingBound.handle === p.handle
+        ) {
+          continue;
+        }
+        const existingInflight = tile.inflightPages.get(key);
+        if (
+          existingInflight !== undefined &&
+          existingInflight.clusterSlots === p.clusterSlots &&
+          existingInflight.handle === p.handle
+        ) {
+          sharedPromises.push(existingInflight.promise);
+          continue;
+        }
+        toFetch.push({
+          sel: { geometry: p.geometry, page: p.pageIndex, set },
+          isFine: p.isFine,
+          clusterSlots: p.clusterSlots,
+          handle: p.handle,
+        });
+      }
+    }
+    let allOk = true;
+    if (toFetch.length > 0) {
+      const res = await this._launchFeaturePageFetch(tile, toFetch, false, true);
+      if (res.failed) {
+        allOk = false;
+      }
+    }
+    if (sharedPromises.length > 0) {
+      const sharedResults = await Promise.all(sharedPromises);
+      if (sharedResults.some((ok) => !ok)) {
+        allOk = false;
+      }
+    }
+    return allOk && tile.alive;
+  }
+
   /** Called whenever a boot or fine detail page becomes resident in NanitePagePool. */
   onPageResident(
     modelId: number,
     isFine: boolean,
     geometry: number,
     pageIndex: number,
-    clusterSlots: Uint32Array
+    clusterSlots: Uint32Array,
+    handle?: ResidentPageHandle
   ): void {
     const tile = this._tilesByModel.get(modelId);
     if (tile === undefined || !tile.alive || tile.reg.featureDescriptor === undefined) {
+      return;
+    }
+    if (handle !== undefined && !this._pagePool.isPageAlive(handle)) {
       return;
     }
     const sets = tile.styledGeometries.get(geometry);
     if (sets === undefined || sets.size === 0) {
       return;
     }
-    const toFetch: { sel: FeaturePageSelector; isFine: boolean; clusterSlots: Uint32Array }[] = [];
+    const toFetch: {
+      sel: FeaturePageSelector;
+      isFine: boolean;
+      clusterSlots: Uint32Array;
+      handle: ResidentPageHandle | undefined;
+    }[] = [];
     for (const set of sets) {
       const key = pageBindingKey(isFine, geometry, pageIndex, set);
-      if (!tile.boundPages.has(key) && !tile.inflightPages.has(key)) {
-        tile.inflightPages.add(key);
-        toFetch.push({ sel: { geometry, page: pageIndex, set }, isFine, clusterSlots });
+      const existingBound = tile.boundPages.get(key);
+      if (
+        existingBound !== undefined &&
+        existingBound.clusterSlots === clusterSlots &&
+        existingBound.handle === handle
+      ) {
+        continue;
       }
+      const existingInflight = tile.inflightPages.get(key);
+      if (
+        existingInflight !== undefined &&
+        existingInflight.clusterSlots === clusterSlots &&
+        existingInflight.handle === handle
+      ) {
+        continue;
+      }
+      toFetch.push({ sel: { geometry, page: pageIndex, set }, isFine, clusterSlots, handle });
     }
     if (toFetch.length > 0) {
-      void this._fetchAndBindFeaturePages(tile, toFetch);
+      void this._launchFeaturePageFetch(tile, toFetch, true, false);
     }
   }
 
   /** Called whenever a resident fine page is evicted by LRU or retired so arena spans never leak. */
-  onPageEvicted(modelId: number, isFine: boolean, geometry: number, pageIndex: number): void {
+  onPageEvicted(
+    modelId: number,
+    isFine: boolean,
+    geometry: number,
+    pageIndex: number,
+    evictedHandle?: ResidentPageHandle
+  ): void {
     const tile = this._tilesByModel.get(modelId);
     if (tile === undefined) {
       return;
     }
     const prefix = `${isFine ? 'f' : 'b'}:${geometry}:${pageIndex}:`;
     for (const [key, bound] of tile.boundPages) {
-      if (key.startsWith(prefix)) {
-        for (const span of bound.spans) {
-          this._pool.freeSpan(span.word, span.length);
-        }
-        tile.boundPages.delete(key);
+      if (!key.startsWith(prefix)) {
+        continue;
       }
+      if (evictedHandle !== undefined && bound.handle !== undefined && bound.handle !== evictedHandle) {
+        continue;
+      }
+      for (const span of bound.spans) {
+        this._pool.freeSpan(span.word, span.length);
+      }
+      tile.boundPages.delete(key);
+      tile.reducedPages.delete(key);
     }
   }
 
@@ -593,21 +1114,328 @@ export class NaniteStyleController {
     let outlineDirty = false;
     let styleDirty = false;
 
-    // Rebuild styledGeometries index (which geometries require MZFT page IDs bound).
+    const effectiveDirty = new Set<number>(dirtyComponents);
+
+    // 0. Reconcile per-feature GPU transform table (explode + explicit per-feature manual overrides).
+    const wantsExplode = this._doesExplodeCoverModel(tile.reg.modelId);
+    const hasManual = this._hasTileManualTransforms(tile);
+    const wantsTransform = (wantsExplode || hasManual) && tile.reg.featureDescriptor !== undefined;
+
+    if (wantsTransform && tile.allCatalog === undefined) {
+      await this._ensureAllCatalog(tile);
+      if (!tile.alive) {
+        return { occlusionDirty: false, outlineDirty: false, styleDirty: false };
+      }
+    }
+    if (wantsTransform && tile.allCatalog !== null && tile.allCatalog !== undefined && this._transformPass === undefined) {
+      if (this._ensureTransformPass !== undefined) {
+        this._transformPass = await this._ensureTransformPass();
+        if (!tile.alive) {
+          return { occlusionDirty: false, outlineDirty: false, styleDirty: false };
+        }
+      }
+    }
+
+    // Re-evaluate live explode/manual demand after awaits so a concurrent disable/clear is never overwritten.
+    const liveWantsExplode = this._doesExplodeCoverModel(tile.reg.modelId);
+    const liveHasManual = this._hasTileManualTransforms(tile);
+    const liveWantsTransform = (liveWantsExplode || liveHasManual) && tile.reg.featureDescriptor !== undefined;
+    const nextTransformActive =
+      liveWantsTransform &&
+      tile.allCatalog !== null &&
+      tile.allCatalog !== undefined &&
+      this._transformPass !== undefined;
+
+    if (nextTransformActive) {
+      const cat = tile.allCatalog!;
+      const manualOverrides = this._collectManualTransforms(tile, cat.set, cat.localCount);
+      let tileMaxLocalR = 0;
+      let tileMaxInstScale = 1;
+      for (const comp of tile.compByIndex.values()) {
+        const lr = comp.getLocalBoundRadius?.() ?? 0;
+        if (lr > tileMaxLocalR) {
+          tileMaxLocalR = lr;
+        }
+        const sc = matrix4MaxLinearScale(comp.modelMatrix);
+        if (sc > tileMaxInstScale) {
+          tileMaxInstScale = sc;
+        }
+      }
+      let maxManual = 0;
+      for (const tr of manualOverrides.values()) {
+        const r = estimateManualTransformRadius(tr, tileMaxLocalR, tileMaxInstScale);
+        if (r > maxManual) {
+          maxManual = r;
+        }
+      }
+
+      // Identify components requiring a dedicated transform table:
+      // 1) Multi-placement geometry with distinct modelMatrix from representative component (H5)
+      // 2) Component-level manual transform patch or component-scoped feature transform (H9)
+      const neededExtraComps = new Set<number>();
+      for (const compIndices of tile.compsByGeom.values()) {
+        if (compIndices.length <= 1) {
+          continue;
+        }
+        const repBinding = tile.compByIndex.get(compIndices[0]!);
+        if (repBinding === undefined) {
+          continue;
+        }
+        for (let i = 1; i < compIndices.length; i++) {
+          const compIdx = compIndices[i]!;
+          const binding = tile.compByIndex.get(compIdx);
+          if (binding !== undefined && !matricesNearlyEqual(repBinding.modelMatrix, binding.modelMatrix)) {
+            neededExtraComps.add(compIdx);
+          }
+        }
+      }
+      for (const [compIdx, patch] of tile.componentPatches) {
+        if (patch.transform !== undefined && tile.compByIndex.has(compIdx)) {
+          neededExtraComps.add(compIdx);
+        }
+      }
+      for (const bucket of tile.featurePatches.values()) {
+        if (
+          bucket.scopedComponent !== undefined &&
+          bucket.set === cat.set &&
+          bucket.patch.transform !== undefined &&
+          tile.compByIndex.has(bucket.scopedComponent)
+        ) {
+          neededExtraComps.add(bucket.scopedComponent);
+        }
+      }
+
+      const wasActive = tile.transformActive;
+      const wasExplodeActive = tile.explodeActive;
+      let allocatedTable = 0;
+      let allocatedHeader = 0;
+      let tableWord = tile.transformTableWordOffset;
+      let headerWord = tile.transformOnlyHeaderWordOffset;
+      const newlyCreatedExtras: ExtraPlacementTransformState[] = [];
+      const extraManualMaps = new Map<number, Map<number, NormalizedModelFeatureTransform>>();
+      for (const compIdx of neededExtraComps) {
+        const compManual = this._collectManualTransforms(tile, cat.set, cat.localCount, compIdx);
+        extraManualMaps.set(compIdx, compManual);
+        const compBinding = tile.compByIndex.get(compIdx)!;
+        const compLocalR = compBinding.getLocalBoundRadius?.() ?? tileMaxLocalR;
+        const compScale = matrix4MaxLinearScale(compBinding.modelMatrix);
+        for (const tr of compManual.values()) {
+          const r = estimateManualTransformRadius(tr, compLocalR, compScale);
+          if (r > maxManual) {
+            maxManual = r;
+          }
+        }
+      }
+
+      try {
+        if (tableWord === 0) {
+          allocatedTable = this._pool.allocateTransformTable(cat.localCount);
+          allocatedHeader = this._pool.allocateFeatureHeader(cat.localCount);
+          tableWord = allocatedTable;
+          headerWord = allocatedHeader;
+          this._pool.updateFeatureHeader(headerWord, 0, tableWord, 0, cat.localCount);
+        }
+        this._transformPass!.ensureTile({
+          modelId: tile.reg.modelId,
+          localCount: cat.localCount,
+          headerWordOffset: headerWord,
+          transformTableWordOffset: tableWord,
+          components: tile.reg.components,
+        });
+        const preBounds = tile.precomputedBounds;
+        if (!wasActive && preBounds?.hasFeatureBounds && preBounds.featureBoundsWords !== undefined) {
+          this._transformPass!.setPrecomputedFeatureBounds(tile.reg.modelId, preBounds.featureBoundsWords);
+        }
+        if (!tile.precomputedBoundsNotified && preBounds?.hasFeatureBounds) {
+          tile.precomputedBoundsNotified = true;
+          tile.reg.onPrecomputedBoundsReady?.(preBounds);
+        }
+
+        for (const compIdx of neededExtraComps) {
+          const binding = tile.compByIndex.get(compIdx);
+          if (binding === undefined) {
+            continue;
+          }
+          let extra = tile.extraPlacementTransforms.get(compIdx);
+          if (extra === undefined) {
+            const exTable = this._pool.allocateTransformTable(cat.localCount);
+            let exHeader = 0;
+            try {
+              exHeader = this._pool.allocateFeatureHeader(cat.localCount);
+            } catch (err) {
+              this._pool.freeTransformTable(exTable, cat.localCount);
+              throw err;
+            }
+            this._pool.updateFeatureHeader(exHeader, 0, exTable, 0, cat.localCount);
+            extra = {
+              key: `${tile.reg.modelId}:c${compIdx}`,
+              component: compIdx,
+              geometry: binding.geometry,
+              transformTableWordOffset: exTable,
+              transformOnlyHeaderWordOffset: exHeader,
+              lastManualSignature: '',
+            };
+            newlyCreatedExtras.push(extra);
+          }
+          this._transformPass!.ensureTile({
+            key: extra.key,
+            modelId: tile.reg.modelId,
+            localCount: cat.localCount,
+            headerWordOffset: extra.transformOnlyHeaderWordOffset,
+            transformTableWordOffset: extra.transformTableWordOffset,
+            components: [binding],
+          });
+        }
+        for (const ex of newlyCreatedExtras) {
+          tile.extraPlacementTransforms.set(ex.component, ex);
+          effectiveDirty.add(ex.component);
+          if (preBounds?.hasFeatureBounds && preBounds.featureBoundsWords !== undefined) {
+            this._transformPass!.setPrecomputedFeatureBounds(
+              ex.key,
+              preBounds.featureBoundsWords,
+              ex.component
+            );
+          } else {
+            // Seed any already-bound pages for this geometry into the new dedicated placement pass.
+            for (const bound of tile.boundPages.values()) {
+              if (bound.geometry === ex.geometry && bound.set === cat.set && bound.clusterSlots.length > 0) {
+                const exBatch: {
+                  clusterSlot: number;
+                  compIndex: number;
+                  ownerHandle?: ResidentPageHandle | undefined;
+                }[] = new Array(bound.clusterSlots.length);
+                for (let k = 0; k < bound.clusterSlots.length; k++) {
+                  exBatch[k] = {
+                    clusterSlot: bound.clusterSlots[k]!,
+                    compIndex: ex.component,
+                    ownerHandle: bound.handle,
+                  };
+                }
+                this._transformPass!.enqueueBoundClusters(ex.key, exBatch);
+              }
+            }
+          }
+        }
+        // Release obsolete extra placement tables whose component-scoped transforms were cleared.
+        for (const [compIdx, extra] of Array.from(tile.extraPlacementTransforms.entries())) {
+          if (!neededExtraComps.has(compIdx)) {
+            this._transformPass?.removeTile(extra.key);
+            if (extra.transformOnlyHeaderWordOffset !== 0) {
+              this._pool.freeFeatureHeader(extra.transformOnlyHeaderWordOffset);
+            }
+            if (extra.transformTableWordOffset !== 0 && cat.localCount > 0) {
+              this._pool.freeTransformTable(extra.transformTableWordOffset, cat.localCount);
+            }
+            tile.extraPlacementTransforms.delete(compIdx);
+            effectiveDirty.add(compIdx);
+            occlusionDirty = true;
+          }
+        }
+
+        const sig = manualTransformSignature(manualOverrides);
+        if (!wasActive || sig !== tile.lastManualSignature) {
+          this._transformPass!.setManualOverrides(tile.reg.modelId, manualOverrides);
+          tile.lastManualSignature = sig;
+          occlusionDirty = true;
+        }
+        for (const [compIdx, extra] of tile.extraPlacementTransforms) {
+          const compManual = extraManualMaps.get(compIdx) ?? manualOverrides;
+          const compSig = manualTransformSignature(compManual);
+          const isNew = newlyCreatedExtras.includes(extra);
+          if (!wasActive || isNew || compSig !== extra.lastManualSignature) {
+            this._transformPass!.setManualOverrides(extra.key, compManual);
+            extra.lastManualSignature = compSig;
+            occlusionDirty = true;
+          }
+        }
+      } catch (error) {
+        for (const ex of newlyCreatedExtras) {
+          tile.extraPlacementTransforms.delete(ex.component);
+          this._transformPass?.removeTile(ex.key);
+          this._pool.freeFeatureHeader(ex.transformOnlyHeaderWordOffset);
+          this._pool.freeTransformTable(ex.transformTableWordOffset, cat.localCount);
+        }
+        if (!wasActive) {
+          this._transformPass?.removeTile(tile.reg.modelId);
+        }
+        if (allocatedHeader !== 0) {
+          this._pool.freeFeatureHeader(allocatedHeader);
+        }
+        if (allocatedTable !== 0) {
+          this._pool.freeTransformTable(allocatedTable, cat.localCount);
+        }
+        throw error;
+      }
+
+      tile.transformSet = cat.set;
+      tile.transformLocalCount = cat.localCount;
+      tile.transformTableWordOffset = tableWord;
+      tile.transformOnlyHeaderWordOffset = headerWord;
+      tile.maxManualTranslate = maxManual;
+      tile.explodeActive = liveWantsExplode;
+      if (!wasActive || wasExplodeActive !== liveWantsExplode) {
+        if (!wasActive) {
+          tile.transformActive = true;
+          this._activeTransformTileCount++;
+        }
+        for (const comp of tile.compByIndex.keys()) {
+          effectiveDirty.add(comp);
+        }
+        occlusionDirty = true;
+      }
+      styleDirty = true;
+    } else if (tile.transformActive) {
+      tile.transformActive = false;
+      tile.explodeActive = false;
+      this._activeTransformTileCount = Math.max(0, this._activeTransformTileCount - 1);
+      this._transformPass?.removeTile(tile.reg.modelId);
+      this._releaseExtraPlacementTransforms(tile);
+      if (tile.transformTableWordOffset !== 0) {
+        this._pool.freeTransformTable(tile.transformTableWordOffset, tile.transformLocalCount);
+        tile.transformTableWordOffset = 0;
+      }
+      if (tile.transformOnlyHeaderWordOffset !== 0) {
+        this._pool.freeFeatureHeader(tile.transformOnlyHeaderWordOffset);
+        tile.transformOnlyHeaderWordOffset = 0;
+      }
+      tile.transformLocalCount = 0;
+      tile.maxManualTranslate = 0;
+      tile.lastManualSignature = '';
+      tile.reducedPages.clear();
+      for (const comp of tile.compByIndex.keys()) {
+        effectiveDirty.add(comp);
+      }
+      occlusionDirty = true;
+      styleDirty = true;
+    }
+
+    // Rebuild styledGeometries index (each cluster carries one 64-bit feature binding slot in clusterDirectory,
+    // so each geometry deterministically binds to at most one primary MZFT set: transformSet first, else first styled set).
     tile.styledGeometries.clear();
     const addStyledGeom = (geom: number, set: number) => {
       let s = tile.styledGeometries.get(geom);
       if (s === undefined) {
-        s = new Set();
+        s = new Set([set]);
         tile.styledGeometries.set(geom, s);
       }
-      s.add(set);
     };
+
+    if (tile.transformActive && tile.allCatalog !== null && tile.allCatalog !== undefined) {
+      for (const g of tile.allCatalog.constantGeometries) {
+        addStyledGeom(g, tile.transformSet);
+      }
+      for (const g of tile.allCatalog.pagedGeometries) {
+        addStyledGeom(g, tile.transformSet);
+      }
+    }
 
     const tileWideBySet = new Map<number, Map<number, FeaturePatchBucket>>();
     const compScopedByComp = new Map<number, Map<string, FeaturePatchBucket>>();
 
     for (const [key, bucket] of tile.featurePatches.entries()) {
+      if (!hasAnyResolvedOverride(bucket.patch)) {
+        continue;
+      }
       const localId = Number(key.split(':').at(-1));
       if (bucket.scopedComponent !== undefined) {
         let map = compScopedByComp.get(bucket.scopedComponent);
@@ -642,6 +1470,7 @@ export class NaniteStyleController {
           this._pool.releaseOutlineGroup(entry.outlineGroupId);
           this._pool.freeStyleRecord(entry.wordOffset);
         }
+        this._pool.freeFeatureHeader(shared.headerWordOffset);
         this._pool.freeSpan(shared.wordOffset, shared.localCount);
         tile.sharedMaps.delete(set);
       }
@@ -651,9 +1480,17 @@ export class NaniteStyleController {
       let shared = tile.sharedMaps.get(set);
       if (shared === undefined) {
         const wordOffset = this._pool.allocateFeatureMap(sample.localCount);
-        shared = { wordOffset, localCount: sample.localCount, entries: new Map() };
+        const headerWordOffset = this._pool.allocateFeatureHeader(sample.localCount);
+        shared = { wordOffset, headerWordOffset, localCount: sample.localCount, entries: new Map() };
         tile.sharedMaps.set(set, shared);
       }
+      this._pool.updateFeatureHeader(
+        shared.headerWordOffset,
+        shared.wordOffset,
+        tile.transformTableWordOffset,
+        0,
+        shared.localCount
+      );
       // Remove stale localIds from shared map.
       for (const [localId, entry] of Array.from(shared.entries.entries())) {
         if (!localMap.has(localId)) {
@@ -689,7 +1526,8 @@ export class NaniteStyleController {
 
     // Reconcile each affected component's GPU instance state + optional own feature map.
     const tileVis = tile.reg.isVisible();
-    for (const compIdx of dirtyComponents) {
+    const hasTileTransform = tile.transformActive && tile.transformTableWordOffset !== 0;
+    for (const compIdx of effectiveDirty) {
       const binding = tile.compByIndex.get(compIdx);
       if (binding === undefined) {
         continue;
@@ -714,7 +1552,7 @@ export class NaniteStyleController {
         activeLocalCount = Math.max(activeLocalCount, first.localCount);
       }
 
-      // Collect all feature overrides effective on this component.
+      // Collect all visual feature overrides effective on this component.
       const effectiveFeatures = new Map<number, ResolvedGpuStyle>();
       if (activeSet !== undefined) {
         const tileSetMap = tileWideBySet.get(activeSet);
@@ -748,7 +1586,7 @@ export class NaniteStyleController {
       const hasFeatureOverride = effectiveFeatures.size > 0;
 
       let state = tile.compGpu.get(compIdx);
-      if (!hasInstOverride && !hasFeatureOverride) {
+      if (!hasInstOverride && !hasFeatureOverride && !hasTileTransform) {
         if (state !== undefined) {
           if (state.needsGlass) {
             this._dynamicGlassCount = Math.max(0, this._dynamicGlassCount - 1);
@@ -762,6 +1600,7 @@ export class NaniteStyleController {
             state.lastAlphaZero !== !(binding.baseAlpha > 0) ||
             state.lastMixed ||
             state.lastHasFeatureStyle ||
+            state.lastHasFeatureTransform ||
             state.lastHasInstStyle
           ) {
             occlusionDirty = true;
@@ -779,6 +1618,8 @@ export class NaniteStyleController {
               hasInstanceStyle: false,
               instStyleWordOffset: 0,
               hasFeatureStyle: false,
+              hasFeatureTransform: false,
+              hasExplodeTransform: false,
               featureMapWordOffset: 0,
               hasOutline: false,
               hasOutlineXray: false,
@@ -793,6 +1634,7 @@ export class NaniteStyleController {
           instStyleWordOffset: 0,
           instOutlineGroupId: 0,
           ownMapWordOffset: 0,
+          ownHeaderWordOffset: 0,
           ownMapLocalCount: 0,
           ownStyleEntries: new Map(),
           effectiveVisible: true,
@@ -803,6 +1645,8 @@ export class NaniteStyleController {
           lastMixed: false,
           lastHasInstStyle: false,
           lastHasFeatureStyle: false,
+          lastHasFeatureTransform: false,
+          lastHasExplodeTransform: false,
           lastMapWordOffset: 0,
           lastHasOutline: false,
           lastHasOutlineXray: false,
@@ -831,19 +1675,33 @@ export class NaniteStyleController {
         state.instStyleWordOffset = 0;
       }
 
-      // 2b. Decide shared vs component-owned featureMap.
+      // 2b. Decide shared vs component-owned featureMap & resolve 4-word TileFeatureHeader offset.
+      const extraPlacement = tile.extraPlacementTransforms.get(compIdx);
+      const compTransformTableWord =
+        extraPlacement !== undefined ? extraPlacement.transformTableWordOffset : tile.transformTableWordOffset;
       const needsOwnMap =
         hasFeatureOverride &&
-        (compPatch !== undefined || (scopedMap !== undefined && scopedMap.size > 0) || !tile.sharedMaps.has(activeSet!));
+        (compPatch !== undefined ||
+          (scopedMap !== undefined && scopedMap.size > 0) ||
+          extraPlacement !== undefined ||
+          !tile.sharedMaps.has(activeSet!));
 
-      let mapWordOffset = 0;
+      let headerWordOffset = 0;
       if (hasFeatureOverride) {
         if (needsOwnMap) {
           if (state.ownMapWordOffset === 0 || state.ownMapLocalCount < activeLocalCount) {
             this._releaseOwnFeatureMap(state);
             state.ownMapWordOffset = this._pool.allocateFeatureMap(activeLocalCount);
+            state.ownHeaderWordOffset = this._pool.allocateFeatureHeader(activeLocalCount);
             state.ownMapLocalCount = activeLocalCount;
           }
+          this._pool.updateFeatureHeader(
+            state.ownHeaderWordOffset,
+            state.ownMapWordOffset,
+            compTransformTableWord,
+            0,
+            state.ownMapLocalCount
+          );
           for (const [localId, entry] of Array.from(state.ownStyleEntries.entries())) {
             if (!effectiveFeatures.has(localId)) {
               this._pool.setFeatureMapEntry(state.ownMapWordOffset, localId, 0);
@@ -872,16 +1730,22 @@ export class NaniteStyleController {
             }
             this._pool.writeStyleRecord(entry.wordOffset, resolved, nextG, frameSerial);
           }
-          mapWordOffset = state.ownMapWordOffset;
+          headerWordOffset = state.ownHeaderWordOffset;
           state.usesOwnMap = true;
         } else {
           this._releaseOwnFeatureMap(state);
-          mapWordOffset = tile.sharedMaps.get(activeSet!)!.wordOffset;
+          headerWordOffset = tile.sharedMaps.get(activeSet!)!.headerWordOffset;
           state.usesOwnMap = false;
         }
       } else {
         this._releaseOwnFeatureMap(state);
         state.usesOwnMap = false;
+        if (hasTileTransform) {
+          headerWordOffset =
+            extraPlacement !== undefined
+              ? extraPlacement.transformOnlyHeaderWordOffset
+              : tile.transformOnlyHeaderWordOffset;
+        }
       }
 
       // 2c. Derive instance-level routing flags (blend, alphaZero, mixedTranslucent, visibility, outline/X-Ray).
@@ -927,7 +1791,8 @@ export class NaniteStyleController {
       const prevNeedsGlass = state.needsGlass;
       const nextNeedsGlass = tileVis && effectiveVisible && (instBlend || mixedTranslucent);
 
-      // Any feature-level show/alpha mutation or instance visibility/opacity boundary crossing invalidates HZB/Vis cache.
+      const hasTileExplode = hasTileTransform && liveWantsExplode;
+      // Any feature-level show/alpha/transform mutation or instance visibility/opacity boundary crossing invalidates HZB/Vis cache.
       if (
         prevEffectiveVis !== effectiveVisible ||
         state.lastBlend !== instBlend ||
@@ -935,6 +1800,8 @@ export class NaniteStyleController {
         state.lastMixed !== mixedTranslucent ||
         anyFeatureHiddenOrZero ||
         hasFeatureOverride !== state.lastHasFeatureStyle ||
+        hasTileTransform !== state.lastHasFeatureTransform ||
+        hasTileExplode !== state.lastHasExplodeTransform ||
         hasFeatureOverride
       ) {
         occlusionDirty = true;
@@ -950,7 +1817,9 @@ export class NaniteStyleController {
       state.lastMixed = mixedTranslucent;
       state.lastHasInstStyle = hasInstOverride;
       state.lastHasFeatureStyle = hasFeatureOverride;
-      state.lastMapWordOffset = mapWordOffset;
+      state.lastHasFeatureTransform = hasTileTransform;
+      state.lastHasExplodeTransform = hasTileExplode;
+      state.lastMapWordOffset = headerWordOffset;
       state.lastHasOutline = anyOutline;
       state.lastHasOutlineXray = anyOutlineXray;
 
@@ -969,128 +1838,304 @@ export class NaniteStyleController {
           hasInstanceStyle: hasInstOverride,
           instStyleWordOffset: state.instStyleWordOffset,
           hasFeatureStyle: hasFeatureOverride,
-          featureMapWordOffset: mapWordOffset,
+          hasFeatureTransform: hasTileTransform,
+          hasExplodeTransform: hasTileExplode,
+          featureMapWordOffset: headerWordOffset,
           hasOutline: anyOutline,
           hasOutlineXray: anyOutlineXray,
         });
       }
     }
 
-    // 3. Release bound MZFT pages for geometries that no longer have any feature-level styles.
+    // 3. Release bound MZFT pages for geometries that no longer have any feature-level styles or transforms.
     for (const [key, bound] of Array.from(tile.boundPages.entries())) {
-      const parts = key.split(':');
-      const geom = Number(parts[1]);
-      const set = Number(parts[3]);
-      if (!tile.styledGeometries.get(geom)?.has(set)) {
+      if (!tile.styledGeometries.get(bound.geometry)?.has(bound.set)) {
         const clears = Array.from(bound.clusterSlots, (slot) => ({
           slot,
           featureMeta: 0,
           featureDataByteOffset: 0,
         }));
-        this._pagePool.writeClusterFeatureBindings(clears);
+        this._pagePool.writeClusterFeatureBindings(clears, bound.handle);
         for (const span of bound.spans) {
           this._pool.freeSpan(span.word, span.length);
         }
         tile.boundPages.delete(key);
+        tile.reducedPages.delete(key);
+      }
+    }
+
+    // 3b. Enqueue any already-bound MZFT pages that haven't been reduced into featureBounds yet.
+    if (tile.transformActive && this._transformPass !== undefined) {
+      for (const [key, bound] of tile.boundPages) {
+        if (bound.set === tile.transformSet && !tile.reducedPages.has(key)) {
+          if (bound.handle === undefined || this._pagePool.isPageAlive(bound.handle)) {
+            this._enqueuePageForReduce(tile, key, bound.geometry, bound.clusterSlots, bound.handle);
+          }
+        }
       }
     }
 
     // 4. Fetch & bind MZFT page data for all currently resident pages of styled geometries (await so caller sees immediate visual effect!).
     if (tile.reg.featureDescriptor !== undefined && tile.styledGeometries.size > 0) {
-      const toFetch: { sel: FeaturePageSelector; isFine: boolean; clusterSlots: Uint32Array }[] = [];
+      const toFetch: {
+        sel: FeaturePageSelector;
+        isFine: boolean;
+        clusterSlots: Uint32Array;
+        handle: ResidentPageHandle | undefined;
+      }[] = [];
+      const waitInflight: Promise<boolean>[] = [];
       for (const [geom, sets] of tile.styledGeometries) {
         const residentPages = tile.reg.getResidentPagesForGeometry(geom);
         for (const page of residentPages) {
           for (const set of sets) {
             const key = pageBindingKey(page.isFine, geom, page.pageIndex, set);
-            if (!tile.boundPages.has(key) && !tile.inflightPages.has(key)) {
-              tile.inflightPages.add(key);
-              toFetch.push({
-                sel: { geometry: geom, page: page.pageIndex, set },
-                isFine: page.isFine,
-                clusterSlots: page.clusterSlots,
-              });
+            const existingBound = tile.boundPages.get(key);
+            if (
+              existingBound !== undefined &&
+              existingBound.clusterSlots === page.clusterSlots &&
+              existingBound.handle === page.handle
+            ) {
+              continue;
             }
+            const existingInflight = tile.inflightPages.get(key);
+            if (
+              existingInflight !== undefined &&
+              existingInflight.clusterSlots === page.clusterSlots &&
+              existingInflight.handle === page.handle
+            ) {
+              waitInflight.push(existingInflight.promise);
+              continue;
+            }
+            toFetch.push({
+              sel: { geometry: geom, page: page.pageIndex, set },
+              isFine: page.isFine,
+              clusterSlots: page.clusterSlots,
+              handle: page.handle,
+            });
           }
         }
       }
       if (toFetch.length > 0) {
-        const boundOutcome = await this._fetchAndBindFeaturePages(tile, toFetch, false);
+        const boundOutcome = await this._launchFeaturePageFetch(tile, toFetch, false, false);
         occlusionDirty ||= boundOutcome.occlusionDirty;
         outlineDirty ||= boundOutcome.outlineDirty;
         styleDirty ||= boundOutcome.styleDirty;
+      }
+      if (waitInflight.length > 0) {
+        await Promise.all(waitInflight);
       }
     }
 
     return { occlusionDirty, outlineDirty, styleDirty };
   }
 
+  private async _prefetchExplodeFeaturePages(tile: TileStyleRecord): Promise<void> {
+    const cat = tile.allCatalog;
+    if (
+      !tile.alive ||
+      tile.reg.featureDescriptor === undefined ||
+      cat === null ||
+      cat === undefined ||
+      !this._doesExplodeCoverModel(tile.reg.modelId)
+    ) {
+      return;
+    }
+    const geoms = new Set<number>();
+    for (const g of cat.constantGeometries) {
+      geoms.add(g);
+    }
+    for (const g of cat.pagedGeometries) {
+      geoms.add(g);
+    }
+    const set = cat.set;
+    const toFetch: {
+      sel: FeaturePageSelector;
+      isFine: boolean;
+      clusterSlots: Uint32Array;
+      handle: ResidentPageHandle | undefined;
+    }[] = [];
+    const waitInflight: Promise<boolean>[] = [];
+    for (const geom of geoms) {
+      const residentPages = tile.reg.getResidentPagesForGeometry(geom);
+      for (const page of residentPages) {
+        const key = pageBindingKey(page.isFine, geom, page.pageIndex, set);
+        const existingBound = tile.boundPages.get(key);
+        if (
+          existingBound !== undefined &&
+          existingBound.clusterSlots === page.clusterSlots &&
+          existingBound.handle === page.handle
+        ) {
+          continue;
+        }
+        const existingInflight = tile.inflightPages.get(key);
+        if (
+          existingInflight !== undefined &&
+          existingInflight.clusterSlots === page.clusterSlots &&
+          existingInflight.handle === page.handle
+        ) {
+          waitInflight.push(existingInflight.promise);
+          continue;
+        }
+        toFetch.push({
+          sel: { geometry: geom, page: page.pageIndex, set },
+          isFine: page.isFine,
+          clusterSlots: page.clusterSlots,
+          handle: page.handle,
+        });
+      }
+    }
+    if (toFetch.length > 0) {
+      await this._launchFeaturePageFetch(tile, toFetch, false, false, set);
+    }
+    if (waitInflight.length > 0) {
+      await Promise.all(waitInflight);
+    }
+  }
+
+  private _launchFeaturePageFetch(
+    tile: TileStyleRecord,
+    requests: readonly {
+      sel: FeaturePageSelector;
+      isFine: boolean;
+      clusterSlots: Uint32Array;
+      handle: ResidentPageHandle | undefined;
+    }[],
+    notifyAsync: boolean,
+    skipResidencyCheck: boolean,
+    allowedPrefetchSet?: number
+  ): Promise<StyleMutationOutcome & { readonly failed: boolean }> {
+    const entries: { key: string; entry: InflightFeaturePage }[] = [];
+    const fetchPromise = this._fetchAndBindFeaturePages(
+      tile,
+      requests,
+      notifyAsync,
+      skipResidencyCheck,
+      allowedPrefetchSet
+    );
+    const okPromise = fetchPromise.then(
+      (res) => !res.failed,
+      () => false
+    );
+    for (let i = 0; i < requests.length; i++) {
+      const r = requests[i]!;
+      const key = pageBindingKey(r.isFine, r.sel.geometry, r.sel.page, r.sel.set);
+      const entry: InflightFeaturePage = {
+        clusterSlots: r.clusterSlots,
+        handle: r.handle,
+        promise: okPromise,
+      };
+      tile.inflightPages.set(key, entry);
+      entries.push({ key, entry });
+    }
+    void okPromise.finally(() => {
+      for (const item of entries) {
+        if (tile.inflightPages.get(item.key) === item.entry) {
+          tile.inflightPages.delete(item.key);
+        }
+      }
+    });
+    return fetchPromise;
+  }
+
   private async _fetchAndBindFeaturePages(
     tile: TileStyleRecord,
-    requests: readonly { sel: FeaturePageSelector; isFine: boolean; clusterSlots: Uint32Array }[],
-    notifyAsync = true
-  ): Promise<StyleMutationOutcome> {
+    requests: readonly {
+      sel: FeaturePageSelector;
+      isFine: boolean;
+      clusterSlots: Uint32Array;
+      handle: ResidentPageHandle | undefined;
+    }[],
+    notifyAsync = true,
+    skipResidencyCheck = false,
+    allowedPrefetchSet?: number
+  ): Promise<StyleMutationOutcome & { readonly failed: boolean }> {
     const desc = tile.reg.featureDescriptor;
     if (desc === undefined || requests.length === 0) {
-      return { occlusionDirty: false, outlineDirty: false, styleDirty: false };
+      return { occlusionDirty: false, outlineDirty: false, styleDirty: false, failed: false };
     }
-    let decodedPages: readonly DecodedFeaturePage[];
-    const op = this._resources.requestNativeStream({
-      action: 'readFeaturePages',
-      ...desc,
-      pages: requests.map((r) => r.sel),
-    });
-    const onAbort = () => op.cancel();
-    tile.abortController.signal.addEventListener('abort', onAbort, { once: true });
-    try {
-      const reply = await op.promise;
-      if (reply.kind !== 'featurePages') {
-        throw new Error('Unexpected native stream reply for readFeaturePages.');
+    // Chunk readFeaturePages to respect the NativeStream protocol limit (<= 4096 selectors per request).
+    const MAX_SELECTORS_PER_REQ = 4096;
+    const decodedPages: DecodedFeaturePage[] = [];
+    for (let offset = 0; offset < requests.length; offset += MAX_SELECTORS_PER_REQ) {
+      const slice = requests.slice(offset, offset + MAX_SELECTORS_PER_REQ);
+      const op = this._resources.requestNativeStream({
+        action: 'readFeaturePages',
+        ...desc,
+        pages: slice.map((r) => r.sel),
+      });
+      const onAbort = () => op.cancel();
+      tile.abortController.signal.addEventListener('abort', onAbort, { once: true });
+      try {
+        const reply = await op.promise;
+        if (reply.kind !== 'featurePages') {
+          throw new Error('Unexpected native stream reply for readFeaturePages.');
+        }
+        for (let j = 0; j < reply.pages.length; j++) {
+          decodedPages.push(reply.pages[j]!);
+        }
+      } catch {
+        return { occlusionDirty: false, outlineDirty: false, styleDirty: false, failed: true };
+      } finally {
+        tile.abortController.signal.removeEventListener('abort', onAbort);
       }
-      decodedPages = reply.pages;
-    } catch {
-      for (const r of requests) {
-        tile.inflightPages.delete(pageBindingKey(r.isFine, r.sel.geometry, r.sel.page, r.sel.set));
-      }
-      return { occlusionDirty: false, outlineDirty: false, styleDirty: false };
-    } finally {
-      tile.abortController.signal.removeEventListener('abort', onAbort);
     }
 
     let boundAny = false;
+    let failedAny = false;
     for (let i = 0; i < requests.length; i++) {
       const req = requests[i]!;
       const key = pageBindingKey(req.isFine, req.sel.geometry, req.sel.page, req.sel.set);
-      tile.inflightPages.delete(key);
-      if (!tile.alive || !tile.styledGeometries.get(req.sel.geometry)?.has(req.sel.set)) {
+      const allowedByPrefetch =
+        allowedPrefetchSet !== undefined &&
+        req.sel.set === allowedPrefetchSet &&
+        this._doesExplodeCoverModel(tile.reg.modelId);
+      if (!tile.alive || (!allowedByPrefetch && !tile.styledGeometries.get(req.sel.geometry)?.has(req.sel.set))) {
         continue;
       }
-      // Verify the page is still resident with the exact same clusterSlots (not evicted while in flight).
-      const stillResident = tile.reg
-        .getResidentPagesForGeometry(req.sel.geometry)
-        .some(
-          (p) =>
-            p.isFine === req.isFine &&
-            p.pageIndex === req.sel.page &&
-            p.clusterSlots === req.clusterSlots
-        );
-      if (!stillResident) {
+      // Strictly verify exact physical page identity before writing GPU clusterDirectory or arena spans.
+      if (req.handle !== undefined && !this._pagePool.isPageAlive(req.handle)) {
         continue;
+      }
+      if (!skipResidencyCheck) {
+        const stillResident = tile.reg
+          .getResidentPagesForGeometry(req.sel.geometry)
+          .some(
+            (p) =>
+              p.isFine === req.isFine &&
+              p.pageIndex === req.sel.page &&
+              p.clusterSlots === req.clusterSlots &&
+              (req.handle === undefined || p.handle === undefined || p.handle === req.handle)
+          );
+        if (!stillResident) {
+          continue;
+        }
       }
 
-      const decoded = decodedPages[i]!;
+      const decoded = decodedPages[i];
+      if (decoded === undefined) {
+        failedAny = true;
+        continue;
+      }
       const updates: { slot: number; featureMeta: number; featureDataByteOffset: number }[] = [];
       const spans: { word: number; length: number }[] = [];
 
       if (decoded.bytes !== undefined) {
-        const clusterMap = this._pool.ingestDecodedMzftPage(
-          decoded.bytes,
-          decoded.version,
-          decoded.localCount
-        );
+        let clusterMap: Map<number, import('./NaniteFeatureStylePool.js').DecodedClusterFeatureBinding>;
+        try {
+          clusterMap = this._pool.ingestDecodedMzftPage(
+            decoded.bytes,
+            decoded.version,
+            decoded.localCount
+          );
+        } catch {
+          failedAny = true;
+          continue;
+        }
+        const usedClusterIds = new Set<number>();
         for (let localCluster = 0; localCluster < req.clusterSlots.length; localCluster++) {
           const binding = clusterMap.get(localCluster);
           if (binding !== undefined) {
+            usedClusterIds.add(localCluster);
             updates.push({
               slot: req.clusterSlots[localCluster]!,
               featureMeta: binding.featureMeta,
@@ -1108,6 +2153,11 @@ export class NaniteStyleController {
             });
           }
         }
+        for (const [cid, binding] of clusterMap) {
+          if (!usedClusterIds.has(cid) && binding.poolSpanLength > 0) {
+            this._pool.freeSpan(binding.poolSpanWord, binding.poolSpanLength);
+          }
+        }
       } else {
         const constantMeta = NaniteFeatureStylePool.encodeConstantMeta(decoded.constantLocalId);
         if (constantMeta !== 0) {
@@ -1121,22 +2171,266 @@ export class NaniteStyleController {
         }
       }
 
-      if (updates.length > 0) {
-        this._pagePool.writeClusterFeatureBindings(updates);
+      if (req.handle !== undefined && !this._pagePool.isPageAlive(req.handle)) {
+        for (const span of spans) {
+          this._pool.freeSpan(span.word, span.length);
+        }
+        continue;
       }
-      tile.boundPages.set(key, { clusterSlots: req.clusterSlots, spans });
+
+      if (updates.length > 0) {
+        const wrote = this._pagePool.writeClusterFeatureBindings(updates, req.handle);
+        if (!wrote) {
+          for (const span of spans) {
+            this._pool.freeSpan(span.word, span.length);
+          }
+          continue;
+        }
+      }
+      const prevBound = tile.boundPages.get(key);
+      if (prevBound !== undefined) {
+        for (const span of prevBound.spans) {
+          this._pool.freeSpan(span.word, span.length);
+        }
+      }
+      tile.boundPages.set(key, {
+        geometry: req.sel.geometry,
+        set: req.sel.set,
+        clusterSlots: req.clusterSlots,
+        handle: req.handle,
+        spans,
+      });
+      tile.reducedPages.delete(key);
+      if (tile.transformActive && req.sel.set === tile.transformSet && this._transformPass !== undefined) {
+        this._enqueuePageForReduce(tile, key, req.sel.geometry, req.clusterSlots, req.handle);
+      }
       boundAny = true;
     }
 
-    const outcome: StyleMutationOutcome = {
-      occlusionDirty: boundAny,
-      outlineDirty: boundAny && this._pool.hasActiveOutlines,
-      styleDirty: boundAny,
-    };
+    // For async streaming page MZFT binds, only clear HZB history if this tile has feature-level
+    // hide/transparency patches that can open new holes in existing occluders. Pure transform/explode
+    // page binds keep Two-Pass HZB history intact and only trigger a lightweight reselect so newly
+    // bound clusters adopt their exact feature matrices without stalling HZB or TAA convergence.
+    let tileHasHolePatches = false;
+    if (notifyAsync && boundAny) {
+      for (const bucket of tile.featurePatches.values()) {
+        if (bucket.patch.show === false || (bucket.patch.alpha !== undefined && bucket.patch.alpha < 1)) {
+          tileHasHolePatches = true;
+          break;
+        }
+      }
+    }
+    const outcome: StyleMutationOutcome =
+      notifyAsync && boundAny && !tileHasHolePatches
+        ? {
+            occlusionDirty: false,
+            outlineDirty: this._pool.hasActiveOutlines,
+            styleDirty: false,
+            reselectOnly: true,
+          }
+        : {
+            occlusionDirty: boundAny,
+            outlineDirty: boundAny && this._pool.hasActiveOutlines,
+            styleDirty: boundAny,
+          };
     if (notifyAsync && boundAny) {
       this._onAsyncMutation(outcome);
     }
-    return outcome;
+    return { ...outcome, failed: failedAny };
+  }
+
+  private _doesExplodeCoverModel(modelId: number): boolean {
+    if (this._explode === undefined || !this._explode.enabled) {
+      return false;
+    }
+    return this._explode.modelIds === undefined || this._explode.modelIds.includes(modelId);
+  }
+
+  private _hasTileManualTransforms(tile: TileStyleRecord): boolean {
+    if (tile.modelPatch?.transform !== undefined) {
+      return true;
+    }
+    for (const patch of tile.componentPatches.values()) {
+      if (patch.transform !== undefined) {
+        return true;
+      }
+    }
+    for (const bucket of tile.featurePatches.values()) {
+      if (bucket.patch.transform !== undefined) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private _collectManualTransforms(
+    tile: TileStyleRecord,
+    set: number,
+    localCount: number,
+    scopedComponent?: number
+  ): Map<number, NormalizedModelFeatureTransform> {
+    const out = new Map<number, NormalizedModelFeatureTransform>();
+    const baseTransform =
+      (scopedComponent !== undefined ? tile.componentPatches.get(scopedComponent)?.transform : undefined) ??
+      tile.modelPatch?.transform;
+    if (baseTransform !== undefined) {
+      for (let i = 0; i < localCount; i++) {
+        out.set(i, baseTransform);
+      }
+    }
+    // Apply tile-wide feature transforms first (never clobbered by unrelated component-scoped patches).
+    for (const [key, bucket] of tile.featurePatches) {
+      if (bucket.scopedComponent !== undefined) {
+        continue;
+      }
+      if (bucket.set === set && bucket.patch.transform !== undefined) {
+        const localId = Number(key.split(':').at(-1));
+        if (Number.isInteger(localId) && localId >= 0 && localId < localCount) {
+          out.set(localId, bucket.patch.transform);
+        }
+      }
+    }
+    // Apply component-scoped feature transforms on top for this specific component only.
+    if (scopedComponent !== undefined) {
+      for (const [key, bucket] of tile.featurePatches) {
+        if (bucket.scopedComponent !== scopedComponent) {
+          continue;
+        }
+        if (bucket.set === set && bucket.patch.transform !== undefined) {
+          const localId = Number(key.split(':').at(-1));
+          if (Number.isInteger(localId) && localId >= 0 && localId < localCount) {
+            out.set(localId, bucket.patch.transform);
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  private async _ensureAllCatalog(tile: TileStyleRecord): Promise<void> {
+    if (tile.allCatalog !== undefined && tile.precomputedBounds !== undefined) {
+      return;
+    }
+    const desc = tile.reg.featureDescriptor;
+    if (desc === undefined) {
+      tile.allCatalog = null;
+      tile.precomputedBounds = null;
+      return;
+    }
+    const needCatalog = tile.allCatalog === undefined;
+    const needBounds = tile.precomputedBounds === undefined;
+    const opCatalog = needCatalog
+      ? this._resources.requestNativeStream({
+          action: 'resolveFeatureTargets',
+          ...desc,
+          queries: [{ kind: 'all' }],
+        })
+      : undefined;
+    const opBounds = needBounds
+      ? this._resources.requestNativeStream({
+          action: 'readFeatureBounds',
+          ...desc,
+        })
+      : undefined;
+    const onAbort = () => {
+      opCatalog?.cancel();
+      opBounds?.cancel();
+    };
+    tile.abortController.signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      const [catReply, boundsReply] = await Promise.all([
+        opCatalog?.promise,
+        opBounds?.promise.catch(() => undefined),
+      ]);
+      if (!tile.alive) {
+        return;
+      }
+      if (catReply !== undefined) {
+        if (catReply.kind !== 'featureTargets') {
+          throw new Error('Unexpected native stream reply for resolveFeatureTargets(all).');
+        }
+        const matches = catReply.results[0]?.matches ?? [];
+        const primary = matches.find((m) => m.setKind === 0 && m.localCount > 0);
+        if (primary === undefined) {
+          tile.allCatalog = null;
+        } else {
+          tile.allCatalog = {
+            set: primary.set,
+            localCount: primary.localCount,
+            constantComponents: primary.constantComponents,
+            constantGeometries: primary.constantGeometries,
+            pagedGeometries: primary.pagedGeometries,
+          };
+        }
+      }
+      if (needBounds) {
+        if (boundsReply !== undefined && boundsReply.kind === 'featureBounds') {
+          tile.precomputedBounds = boundsReply.bounds;
+        } else {
+          tile.precomputedBounds = null;
+        }
+      }
+    } catch {
+      // Leave tile.allCatalog === undefined on transient network/abort errors so subsequent calls can retry.
+    } finally {
+      tile.abortController.signal.removeEventListener('abort', onAbort);
+    }
+  }
+
+  private _enqueuePageForReduce(
+    tile: TileStyleRecord,
+    key: string,
+    geometry: number,
+    clusterSlots: Uint32Array,
+    ownerHandle?: ResidentPageHandle
+  ): void {
+    if (tile.precomputedBounds?.hasFeatureBounds) {
+      tile.reducedPages.add(key);
+      return;
+    }
+    if (this._transformPass === undefined || clusterSlots.length === 0) {
+      return;
+    }
+    const repComp = tile.compsByGeom.get(geometry)?.[0] ?? 0;
+    const batch: { clusterSlot: number; compIndex: number; ownerHandle?: ResidentPageHandle | undefined }[] =
+      new Array(clusterSlots.length);
+    for (let i = 0; i < clusterSlots.length; i++) {
+      batch[i] = { clusterSlot: clusterSlots[i]!, compIndex: repComp, ownerHandle };
+    }
+    this._transformPass.enqueueBoundClusters(tile.reg.modelId, batch);
+    if (tile.extraPlacementTransforms.size > 0) {
+      for (const extra of tile.extraPlacementTransforms.values()) {
+        if (extra.geometry !== geometry) {
+          continue;
+        }
+        const exBatch: {
+          clusterSlot: number;
+          compIndex: number;
+          ownerHandle?: ResidentPageHandle | undefined;
+        }[] = new Array(clusterSlots.length);
+        for (let i = 0; i < clusterSlots.length; i++) {
+          exBatch[i] = { clusterSlot: clusterSlots[i]!, compIndex: extra.component, ownerHandle };
+        }
+        this._transformPass.enqueueBoundClusters(extra.key, exBatch);
+      }
+    }
+    tile.reducedPages.add(key);
+  }
+
+  private _releaseExtraPlacementTransforms(tile: TileStyleRecord): void {
+    if (tile.extraPlacementTransforms.size === 0) {
+      return;
+    }
+    for (const extra of tile.extraPlacementTransforms.values()) {
+      this._transformPass?.removeTile(extra.key);
+      if (extra.transformOnlyHeaderWordOffset !== 0) {
+        this._pool.freeFeatureHeader(extra.transformOnlyHeaderWordOffset);
+      }
+      if (extra.transformTableWordOffset !== 0 && tile.transformLocalCount > 0) {
+        this._pool.freeTransformTable(extra.transformTableWordOffset, tile.transformLocalCount);
+      }
+    }
+    tile.extraPlacementTransforms.clear();
   }
 
   private _releaseOwnFeatureMap(state: ComponentGpuState): void {
@@ -1145,6 +2439,10 @@ export class NaniteStyleController {
       this._pool.freeStyleRecord(entry.wordOffset);
     }
     state.ownStyleEntries.clear();
+    if (state.ownHeaderWordOffset !== 0) {
+      this._pool.freeFeatureHeader(state.ownHeaderWordOffset);
+      state.ownHeaderWordOffset = 0;
+    }
     if (state.ownMapWordOffset !== 0) {
       this._pool.freeSpan(state.ownMapWordOffset, state.ownMapLocalCount);
       state.ownMapWordOffset = 0;

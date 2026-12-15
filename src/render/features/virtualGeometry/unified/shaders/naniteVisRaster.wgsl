@@ -193,7 +193,17 @@ fn drawVisCluster(
     }
   }
   let localV = tri[corner - triIdx * 3u];
-  let localPos = readVisLocalPosition(rec.chunkWordOffset, hdr0, localV);
+  var localPos = readVisLocalPosition(rec.chunkWordOffset, hdr0, localV);
+  localPos = applyNaniteFeatureTransform(
+    inst.info.z,
+    inst.info.w,
+    rec.featureMeta,
+    rec.featureDataByteOffset,
+    triIdx,
+    tri.x,
+    localPos,
+    false
+  );
 
   let relOrigin = translateHighLowRelativeToEye(
     inst.anchorHigh.xyz,

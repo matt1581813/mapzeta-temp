@@ -45,6 +45,7 @@ export interface FeatureLookup extends FeatureDescriptor {
   readonly vertex: number;
 }
 export type FeatureTargetQuery =
+  | { readonly kind: 'all' }
   | { readonly kind: 'feature'; readonly featureId: number | bigint }
   | {
       readonly kind: 'primitive';
@@ -80,12 +81,36 @@ export interface DecodedFeaturePage {
   readonly geometry: number;
   readonly page: number;
   readonly set: number;
-  readonly version: 1 | 2;
+  readonly version: 1 | 2 | 3;
   readonly localCount: number;
   /** Decoded 4-byte aligned MZFT page bytes, or undefined when this (geometry, page, set) has no page record. */
   readonly bytes: ArrayBuffer | undefined;
   /** Optional geometry-level constant localId when the page has no explicit per-cluster table. */
   readonly constantLocalId: number | undefined;
+}
+export interface FeatureReadBoundsRequest extends FeatureDescriptor {
+  readonly action: 'readFeatureBounds';
+}
+export interface DecodedFeatureNodeGeomEntry {
+  readonly geometry: number;
+  readonly childCount: number;
+  readonly startRecord: number;
+}
+export interface DecodedFeatureBounds {
+  readonly version: 1 | 2 | 3;
+  readonly hasFeatureBounds: boolean;
+  readonly hasNodeBounds: boolean;
+  readonly featureCount: number;
+  /** GPU-ready featureBounds words (featureCount * 8 u32: orderedU32 min/max + repComp + validFlag=2). */
+  readonly featureBoundsWords?: Uint32Array<ArrayBuffer>;
+  /** Per-geometry conservative max feature half-extents (geomHalfCount * 4 u32: [geom: u32, hx/hy/hz: f32]). */
+  readonly geomMaxHalfWords?: Uint32Array<ArrayBuffer>;
+  /** Plan B: 6 f32 quant header [origX, origY, origZ, scaleX, scaleY, scaleZ]. */
+  readonly nodeQuantHeader?: Float32Array<ArrayBuffer>;
+  /** Plan B: sorted per-geometry node-child table. */
+  readonly nodeGeoms?: readonly DecodedFeatureNodeGeomEntry[];
+  /** Plan B: packed quantized node-child centroid boxes (totalNodeRecords * 3 u32 = 6 x u16 per child). */
+  readonly nodeCentroidWords?: Uint32Array<ArrayBuffer>;
 }
 export interface FeatureIdentity {
   readonly featureId?: number | bigint;
@@ -97,6 +122,7 @@ export type NativeStreamRequest =
   | FeatureLookup
   | FeatureResolveTargetsRequest
   | FeatureReadPagesRequest
+  | FeatureReadBoundsRequest
   | NativeStreamOpen
   | NativeStreamPageRequest
   | { readonly action: 'preparePages'; readonly pages: readonly NativeStreamPageRequest[] }
@@ -153,6 +179,7 @@ type NativeStreamSingleResult =
   | { readonly kind: 'feature'; readonly identity: FeatureIdentity }
   | { readonly kind: 'featureTargets'; readonly results: readonly FeatureTargetResolution[] }
   | { readonly kind: 'featurePages'; readonly pages: readonly DecodedFeaturePage[] }
+  | { readonly kind: 'featureBounds'; readonly bounds: DecodedFeatureBounds }
   | { readonly kind: 'preparedBlock'; readonly bytes: ArrayBuffer }
   | { readonly kind: 'closed'; readonly key: string }
   | { readonly kind: 'preparedCatalog'; readonly key: string; readonly count: number };
@@ -242,6 +269,18 @@ export function readNativeStreamRequest(value: unknown): NativeStreamRequest {
       vertex: numeric('vertex'),
     };
   }
+  if (d.action === 'readFeatureBounds') {
+    const total = _integer(d.total, 0xffffffff),
+      length = _integer(d.length, 0xffffffff);
+    if (length < 56 || length > total) throw new RangeError('Invalid MZFT directory length.');
+    return {
+      action: 'readFeatureBounds',
+      token: _key(d.token),
+      url: new URL(_key(d.url)).href,
+      total,
+      length,
+    };
+  }
   if (d.action === 'resolveFeatureTargets') {
     const total = _integer(d.total, 0xffffffff),
       length = _integer(d.length, 0xffffffff);
@@ -255,6 +294,9 @@ export function readNativeStreamRequest(value: unknown): NativeStreamRequest {
         new Set(['kind', 'featureId', 'sourcePrimitive', 'sourceMesh']),
         'MZFT target query'
       );
+      if (q.kind === 'all') {
+        return { kind: 'all' as const };
+      }
       if (q.kind === 'feature') {
         const fid = q.featureId;
         if (
@@ -391,6 +433,7 @@ export function readNativeStreamResult(value: unknown): NativeStreamResult {
       'rows',
       'results',
       'pages',
+      'bounds',
       'bytes',
     ]),
     'native stream result'
@@ -401,6 +444,27 @@ export function readNativeStreamResult(value: unknown): NativeStreamResult {
   if (d.kind === 'featureTargets' && Array.isArray(d.results)) {
     return { kind: 'featureTargets', results: d.results as readonly FeatureTargetResolution[] };
   }
+  if (d.kind === 'featureBounds' && d.bounds !== null && typeof d.bounds === 'object') {
+    const b = d.bounds as Partial<DecodedFeatureBounds>;
+    if (
+      (b.version !== 1 && b.version !== 2 && b.version !== 3) ||
+      typeof b.hasFeatureBounds !== 'boolean' ||
+      typeof b.hasNodeBounds !== 'boolean' ||
+      typeof b.featureCount !== 'number' ||
+      (b.featureBoundsWords !== undefined &&
+        !(b.featureBoundsWords instanceof Uint32Array && b.featureBoundsWords.buffer instanceof ArrayBuffer)) ||
+      (b.geomMaxHalfWords !== undefined &&
+        !(b.geomMaxHalfWords instanceof Uint32Array && b.geomMaxHalfWords.buffer instanceof ArrayBuffer)) ||
+      (b.nodeQuantHeader !== undefined &&
+        !(b.nodeQuantHeader instanceof Float32Array && b.nodeQuantHeader.buffer instanceof ArrayBuffer)) ||
+      (b.nodeCentroidWords !== undefined &&
+        !(b.nodeCentroidWords instanceof Uint32Array && b.nodeCentroidWords.buffer instanceof ArrayBuffer)) ||
+      (b.nodeGeoms !== undefined && !Array.isArray(b.nodeGeoms))
+    ) {
+      throw new TypeError('Invalid transferred MZFT feature bounds.');
+    }
+    return { kind: 'featureBounds', bounds: b as DecodedFeatureBounds };
+  }
   if (d.kind === 'featurePages' && Array.isArray(d.pages)) {
     for (const item of d.pages) {
       const p = item as Partial<DecodedFeaturePage>;
@@ -408,7 +472,7 @@ export function readNativeStreamResult(value: unknown): NativeStreamResult {
         p === null ||
         typeof p !== 'object' ||
         (p.bytes !== undefined && !(p.bytes instanceof ArrayBuffer)) ||
-        (p.version !== 1 && p.version !== 2)
+        (p.version !== 1 && p.version !== 2 && p.version !== 3)
       ) {
         throw new TypeError('Invalid transferred MZFT feature page.');
       }

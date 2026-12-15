@@ -6,7 +6,8 @@ import type { TemporalIndexedDraw } from '../features/temporalReconstruction/Tem
 export interface IndexedDraw {
   pipeline: GPURenderPipeline;
   readonly bindings: PreparedDrawBindings;
-  readonly positions: GPUBuffer;
+  /** Vertex position buffer; mutable so GPU feature-transform passes can swap in transformed positions without changing draw shaders. */
+  positions: GPUBuffer;
   readonly indices: GPUBuffer;
   readonly indexFormat: GPUIndexFormat;
   readonly indexCount: number;

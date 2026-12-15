@@ -24,8 +24,16 @@ struct CullFrame {
   // x: acceptedWord, y: glassCandWord (0-based in WorkArena.data), z: maxVisInstances, w: hzbMaxMip
   arenaOffsets2: vec4u,
   hzbDims: array<vec4u, 4>,
-  // x: outlineRefsWord, y: maxOutlineClusters, z: reserved, w: reserved
+  // x: outlineRefsWord, y: maxOutlineClusters, z: fallbackExpandMeters (f32 bits), w: reserved
   outlineInfo: vec4u,
+  // xyz: explodeOrigin - baseCam (meters), w: layerHeightScale
+  explodeOrigin: vec4f,
+  // xyz: explodeUp (unit), w: progress [0..1]
+  explodeUp: vec4f,
+  // x: radiusMeters, y: spinRadians, z: targetScale, w: manualExpandMeters
+  explodeSpec: vec4f,
+  // x: flags (bit0=explodeEnabled), y: mode (0=radial,1=layered,2=spiral), z/w: reserved
+  explodeFlags: vec4u,
 }
 
 struct VisibleInstances {
@@ -227,12 +235,14 @@ fn cullInstancesMain(
     let isAlphaZero = (flags & 8u) != 0u;
     let isMixed = (flags & 16u) != 0u;
     let hasOutline = (flags & 32u) != 0u;
+    let hasFeatureTransform = (flags & 128u) != 0u;
+    let hasExplodeTransform = (flags & 256u) != 0u;
     let skipInst = (!isMixed && !hasOutline) && (isAlphaZero || (isBlend && (cf.sceneBases.w & 4u) == 0u));
     if (!skipInst) {
       let resSlot = instanceCulls[iBase + 11u];
       rBase = resSlot * 24u;
-      let bMin = vec3f(sFloat(rBase + 16u), sFloat(rBase + 17u), sFloat(rBase + 18u));
-      let bMax = vec3f(sFloat(rBase + 19u), sFloat(rBase + 20u), sFloat(rBase + 21u));
+      var bMin = vec3f(sFloat(rBase + 16u), sFloat(rBase + 17u), sFloat(rBase + 18u));
+      var bMax = vec3f(sFloat(rBase + 19u), sFloat(rBase + 20u), sFloat(rBase + 21u));
       anchorHigh = vec3f(cFloat(iBase), cFloat(iBase + 1u), cFloat(iBase + 2u));
       anchorLow = vec3f(cFloat(iBase + 4u), cFloat(iBase + 5u), cFloat(iBase + 6u));
       tSlot = instanceCulls[iBase + 21u];
@@ -242,19 +252,90 @@ fn cullInstancesMain(
         1.0
       );
       currMat = transforms[tSlot];
-      let frustumRes = testBoxClipAndHzb(bMin, bMax, currOrigin, currMat[0], currMat[1], currMat[2], false, true);
+      let explodeOn = hasFeatureTransform && hasExplodeTransform && (cf.explodeFlags.x & 1u) != 0u && cf.explodeUp.w > 1e-5;
+      var frustumRes = vec2u(0u, 0u);
+      var relAnchorInst = vec3f(0.0);
+      var rotCol0Inst = vec3f(0.0);
+      var rotCol1Inst = vec3f(0.0);
+      var rotCol2Inst = vec3f(0.0);
+      if (explodeOn) {
+        relAnchorInst = (anchorHigh - cf.baseCamHighNear.xyz) + (anchorLow - cf.baseCamLowScale.xyz);
+        rotCol0Inst = vec3f(cFloat(iBase + 8u), cFloat(iBase + 9u), cFloat(iBase + 10u));
+        rotCol1Inst = vec3f(cFloat(iBase + 12u), cFloat(iBase + 13u), cFloat(iBase + 14u));
+        rotCol2Inst = vec3f(cFloat(iBase + 16u), cFloat(iBase + 17u), cFloat(iBase + 18u));
+        let currShift = translateHighLowRelativeToEye(
+          cf.baseCamHighNear.xyz,
+          cf.baseCamLowScale.xyz,
+          cf.currCamHigh.xyz,
+          cf.currCamLow.xyz
+        );
+        frustumRes = testExplodedBoxClipAndHzb(
+          bMin,
+          bMax,
+          bMin,
+          bMax,
+          relAnchorInst,
+          rotCol0Inst,
+          rotCol1Inst,
+          rotCol2Inst,
+          currShift,
+          cf.currRelativeVP,
+          cf.explodeOrigin,
+          cf.explodeUp,
+          cf.explodeSpec,
+          cf.explodeFlags,
+          false,
+          true
+        );
+      } else {
+        if (hasFeatureTransform && all(bMin <= bMax)) {
+          let minScale = max(cFloat(iBase + 7u), 1e-6);
+          let manualExpand = max(cf.explodeSpec.w, bitcast<f32>(cf.outlineInfo.z)) / minScale;
+          bMin -= vec3f(manualExpand);
+          bMax += vec3f(manualExpand);
+        }
+        frustumRes = testBoxClipAndHzb(bMin, bMax, currOrigin, currMat[0], currMat[1], currMat[2], false, true);
+      }
       if (frustumRes.x == 0u) {
         let historyValid = (cf.sceneBases.w & 2u) != 0u;
         var occluded = false;
         if (historyValid && !isBlend && !isMixed && !hasOutline) {
-          hzbOrigin = cf.hzbRelativeVP * vec4f(
-            translateHighLowRelativeToEye(anchorHigh, anchorLow, cf.hzbCamHigh.xyz, cf.hzbCamLow.xyz),
-            1.0
-          );
-          hzbMat = transforms[cf.sceneBases.z + tSlot];
-          hzbComputed = true;
-          let hzbRes = testBoxClipAndHzb(bMin, bMax, hzbOrigin, hzbMat[0], hzbMat[1], hzbMat[2], true, true);
-          occluded = hzbRes.x != 0u || hzbRes.y != 0u;
+          if (!hasFeatureTransform) {
+            hzbOrigin = cf.hzbRelativeVP * vec4f(
+              translateHighLowRelativeToEye(anchorHigh, anchorLow, cf.hzbCamHigh.xyz, cf.hzbCamLow.xyz),
+              1.0
+            );
+            hzbMat = transforms[cf.sceneBases.z + tSlot];
+            hzbComputed = true;
+            let hzbRes = testBoxClipAndHzb(bMin, bMax, hzbOrigin, hzbMat[0], hzbMat[1], hzbMat[2], true, true);
+            occluded = hzbRes.x != 0u || hzbRes.y != 0u;
+          } else if (explodeOn) {
+            let hzbShift = translateHighLowRelativeToEye(
+              cf.baseCamHighNear.xyz,
+              cf.baseCamLowScale.xyz,
+              cf.hzbCamHigh.xyz,
+              cf.hzbCamLow.xyz
+            );
+            let hzbRes = testExplodedBoxClipAndHzb(
+              bMin,
+              bMax,
+              bMin,
+              bMax,
+              relAnchorInst,
+              rotCol0Inst,
+              rotCol1Inst,
+              rotCol2Inst,
+              hzbShift,
+              cf.hzbRelativeVP,
+              cf.explodeOrigin,
+              cf.explodeUp,
+              cf.explodeSpec,
+              cf.explodeFlags,
+              true,
+              true
+            );
+            occluded = hzbRes.x != 0u || hzbRes.y != 0u;
+          }
         }
         if (occluded) {
           emitOcc = true;
@@ -376,8 +457,8 @@ fn seedPostTraversal(
     iBase = activeIdx * 24u;
     let resSlot = instanceCulls[iBase + 11u];
     rBase = resSlot * 24u;
-    let bMin = vec3f(sFloat(rBase + 16u), sFloat(rBase + 17u), sFloat(rBase + 18u));
-    let bMax = vec3f(sFloat(rBase + 19u), sFloat(rBase + 20u), sFloat(rBase + 21u));
+    var bMin = vec3f(sFloat(rBase + 16u), sFloat(rBase + 17u), sFloat(rBase + 18u));
+    var bMax = vec3f(sFloat(rBase + 19u), sFloat(rBase + 20u), sFloat(rBase + 21u));
     anchorHigh = vec3f(cFloat(iBase), cFloat(iBase + 1u), cFloat(iBase + 2u));
     anchorLow = vec3f(cFloat(iBase + 4u), cFloat(iBase + 5u), cFloat(iBase + 6u));
     tSlot = instanceCulls[iBase + 21u];
@@ -386,7 +467,48 @@ fn seedPostTraversal(
       1.0
     );
     currMat = transforms[tSlot];
-    let hzbRes = testBoxClipAndHzb(bMin, bMax, currOrigin, currMat[0], currMat[1], currMat[2], true, false);
+    let pFlags = instanceCulls[iBase + 22u];
+    let pHasTransform = (pFlags & 128u) != 0u;
+    let pExplode = pHasTransform && (pFlags & 256u) != 0u && (cf.explodeFlags.x & 1u) != 0u && cf.explodeUp.w > 1e-5;
+    var hzbRes = vec2u(0u, 0u);
+    if (pExplode) {
+      let relAnchorP = (anchorHigh - cf.baseCamHighNear.xyz) + (anchorLow - cf.baseCamLowScale.xyz);
+      let rotCol0P = vec3f(cFloat(iBase + 8u), cFloat(iBase + 9u), cFloat(iBase + 10u));
+      let rotCol1P = vec3f(cFloat(iBase + 12u), cFloat(iBase + 13u), cFloat(iBase + 14u));
+      let rotCol2P = vec3f(cFloat(iBase + 16u), cFloat(iBase + 17u), cFloat(iBase + 18u));
+      let currShiftP = translateHighLowRelativeToEye(
+        cf.baseCamHighNear.xyz,
+        cf.baseCamLowScale.xyz,
+        cf.currCamHigh.xyz,
+        cf.currCamLow.xyz
+      );
+      hzbRes = testExplodedBoxClipAndHzb(
+        bMin,
+        bMax,
+        bMin,
+        bMax,
+        relAnchorP,
+        rotCol0P,
+        rotCol1P,
+        rotCol2P,
+        currShiftP,
+        cf.currRelativeVP,
+        cf.explodeOrigin,
+        cf.explodeUp,
+        cf.explodeSpec,
+        cf.explodeFlags,
+        true,
+        false
+      );
+    } else {
+      if (pHasTransform && all(bMin <= bMax)) {
+        let minScaleP = max(cFloat(iBase + 7u), 1e-6);
+        let manualExpandP = max(cf.explodeSpec.w, bitcast<f32>(cf.outlineInfo.z)) / minScaleP;
+        bMin -= vec3f(manualExpandP);
+        bMax += vec3f(manualExpandP);
+      }
+      hzbRes = testBoxClipAndHzb(bMin, bMax, currOrigin, currMat[0], currMat[1], currMat[2], true, false);
+    }
     if (hzbRes.y == 0u) {
       emitVis = true;
       atomicOr(&wgVisMask[lane >> 5u], 1u << (lane & 31u));

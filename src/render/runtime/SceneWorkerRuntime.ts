@@ -343,6 +343,9 @@ export class SceneWorkerRuntime {
         if (command.type === 'clearModelFeatureStyles') {
           await this._models!.clearFeatureStyles(command.modelId, command.targets);
         }
+        if (command.type === 'setModelExplodeEffect') {
+          await this._models!.setExplodeEffect(command.options ?? undefined);
+        }
         if (command.type === 'configureGlobe') {
           if (this._globe === undefined) {
             throw new Error('This Viewer has no globe surface.');

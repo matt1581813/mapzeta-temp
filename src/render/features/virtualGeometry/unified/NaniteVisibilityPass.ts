@@ -738,7 +738,7 @@ export class NaniteVisibilityPass {
     const prev = this._boundKey;
     const viewGroup = view.command.record.bindGroup;
     const bankRev = this._pool.bankRevision;
-    const dirRev = this._pool.directoryRevision;
+    const dirRev = this._pool.directoryBackingRevision;
     const totalBins = Math.min(cull.maxBins, this._pool.banks.length * NANITE_BINS_PER_BANK);
     if (
       prev !== undefined &&
@@ -852,7 +852,7 @@ export class NaniteVisibilityPass {
     const baseChanged =
       this._cachedCull !== cull ||
       this._cachedScene !== scene ||
-      this._cachedDirRev !== this._pool.directoryRevision ||
+      this._cachedDirRev !== this._pool.directoryBackingRevision ||
       this._cachedSceneRev !== scene.bindingRevision ||
       this._cachedCullRev !== cull.bindingRevision;
 
@@ -861,7 +861,7 @@ export class NaniteVisibilityPass {
       this._visPickGroup = undefined;
       this._cachedCull = cull;
       this._cachedScene = scene;
-      this._cachedDirRev = this._pool.directoryRevision;
+      this._cachedDirRev = this._pool.directoryBackingRevision;
       this._cachedSceneRev = scene.bindingRevision;
       this._cachedCullRev = cull.bindingRevision;
     }
@@ -989,7 +989,7 @@ export class NaniteVisibilityPass {
     rf[52] = 1 / this._visWidth;
     rf[53] = 1 / this._visHeight;
     rw[54] = frameSerial >>> 0;
-    rw[55] = 0;
+    rw[55] = validPrev && temporal.history.stationary ? 1 : 0;
     rw[57] = scene.transformStride;
     rw[58] = this._maxTilesPerBatch;
     rw[59] = (this._visWidth & 0xffff) | ((this._visHeight & 0xffff) << 16);

@@ -1,8 +1,10 @@
 import { readModelTransformPatch } from '../shared/protocol/ModelProtocol.js';
 import type { ModelSnapshot } from '../shared/protocol/ModelProtocol.js';
 import {
+  readModelExplodeOptions,
   readModelFeatureStyleEntries,
   readModelStyleTargets,
+  type ModelExplodeOptions,
   type ModelFeatureStyleEntry,
   type ModelStyleTarget,
 } from '../shared/protocol/ModelStyleProtocol.js';
@@ -97,6 +99,17 @@ export class ModelHandle {
       type: 'clearModelFeatureStyles',
       modelId: this.id,
       ...(normalized === undefined ? {} : { targets: normalized }),
+    });
+  }
+  /**
+   * Configure or disable the GPU-driven per-feature explode effect scoped to this model.
+   */
+  async setExplodeEffect(options: Omit<ModelExplodeOptions, 'modelIds'> | null): Promise<void> {
+    this._bridge.requireLive();
+    const normalized = options === null ? null : readModelExplodeOptions(options, this.id);
+    await this._bridge.request({
+      type: 'setModelExplodeEffect',
+      options: normalized === null ? readModelExplodeOptions({ enabled: false }, this.id) : normalized,
     });
   }
   /**

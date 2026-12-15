@@ -21,6 +21,10 @@ struct CullFrame {
   arenaOffsets2: vec4u,
   hzbDims: array<vec4u, 4>,
   outlineInfo: vec4u,
+  explodeOrigin: vec4f,
+  explodeUp: vec4f,
+  explodeSpec: vec4f,
+  explodeFlags: vec4u,
 }
 
 struct NodeQueueIn {
@@ -236,13 +240,139 @@ fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
       let ly = sFloat(cOff + 1u);
       let lz = sFloat(cOff + 2u);
       let lr = sFloat(cOff + 3u);
-      let sphere = vec4f(
+      let instFlagsNode = visibleInstances.data[instBase + 50u];
+      let hasNodeTransform = (instFlagsNode & 128u) != 0u;
+      let hasNodeExplode = (instFlagsNode & 256u) != 0u;
+      let explodeOn = hasNodeExplode && (cf.explodeFlags.x & 1u) != 0u && cf.explodeUp.w > 1e-5;
+      let instLo = vec3f(sFloat(rBase + 16u), sFloat(rBase + 17u), sFloat(rBase + 18u));
+      let instHi = vec3f(sFloat(rBase + 19u), sFloat(rBase + 20u), sFloat(rBase + 21u));
+      let instBoundsValid = all(instLo <= instHi);
+      let geomHalfInfo = select(
+        vec4f(0.0),
+        unpackGeomMaxHalf(staticScene[rBase + 22u], staticScene[rBase + 23u]),
+        explodeOn
+      );
+      let hasGeomHalf = geomHalfInfo.w > 0.5;
+      var hasNodeCentroid = false;
+      var nodeCLo = vec3f(1.0);
+      var nodeCHi = vec3f(-1.0);
+      if (explodeOn) {
+        let ncBaseTag = staticScene[rBase + 15u];
+        if (ncBaseTag != 0u) {
+          let ncBase = cf.sceneBases.x + (ncBaseTag - 1u);
+          let recWord = ncBase + 6u + (parentRef * 4u + childIndex) * 3u;
+          let w0 = staticScene[recWord];
+          let w1 = staticScene[recWord + 1u];
+          let w2 = staticScene[recWord + 2u];
+          let qx0 = w0 & 0xffffu;
+          let qy0 = w0 >> 16u;
+          let qz0 = w1 & 0xffffu;
+          let qx1 = w1 >> 16u;
+          let qy1 = w2 & 0xffffu;
+          let qz1 = w2 >> 16u;
+          if (qx0 <= qx1 && qy0 <= qy1 && qz0 <= qz1) {
+            let cOrig = vec3f(sFloat(ncBase), sFloat(ncBase + 1u), sFloat(ncBase + 2u));
+            let cScale = vec3f(sFloat(ncBase + 3u), sFloat(ncBase + 4u), sFloat(ncBase + 5u));
+            nodeCLo = cOrig + vec3f(f32(qx0), f32(qy0), f32(qz0)) * cScale;
+            nodeCHi = cOrig + vec3f(f32(qx1), f32(qy1), f32(qz1)) * cScale;
+            hasNodeCentroid = true;
+          }
+        }
+      }
+      let rawSphere = vec4f(
         relAnchor.xyz + rotCol0.xyz * lx + rotCol1.xyz * ly + rotCol2.xyz * lz,
         lr * maxScale
       );
-      var visible = isSphereVisiblePlanes(cf.planes, sphere);
+      var sphere = rawSphere;
+      var lodSphere = rawSphere;
+      var skipSpherePlaneTest = false;
+      if (hasNodeTransform) {
+        if (explodeOn) {
+          if (hasNodeCentroid) {
+            let cLocalCenter = 0.5 * (nodeCLo + nodeCHi);
+            let cLocalHalf = max(0.5 * (nodeCHi - nodeCLo), vec3f(0.0));
+            let cWorldCenter =
+              relAnchor.xyz +
+              rotCol0.xyz * cLocalCenter.x +
+              rotCol1.xyz * cLocalCenter.y +
+              rotCol2.xyz * cLocalCenter.z;
+            let cHV = computeBoxHorizVertSpan(
+              cLocalHalf,
+              cf.explodeUp.xyz,
+              rotCol0.xyz,
+              rotCol1.xyz,
+              rotCol2.xyz
+            );
+            let dispEnv = computeExplodeDispEnvelope(
+              cWorldCenter,
+              cHV.x,
+              cHV.y,
+              cf.explodeOrigin,
+              cf.explodeUp,
+              cf.explodeSpec,
+              cf.explodeFlags
+            );
+            let progress = cf.explodeUp.w;
+            let scaleVal = mix(1.0, cf.explodeSpec.z, progress);
+            let ss = explodeScaleSpinFactor(scaleVal, cf.explodeSpec.y, progress, cf.explodeFlags.y);
+            let maxVertToCentroid =
+              length(rawSphere.xyz - cWorldCenter) + hypot2(cHV.x, cHV.y) + rawSphere.w;
+            let localSlack = ss.x * maxVertToCentroid;
+            let manualPad = max(cf.explodeSpec.w, bitcast<f32>(cf.outlineInfo.z));
+            sphere = vec4f(
+              rawSphere.xyz + dispEnv.disp,
+              rawSphere.w + hypot2(dispEnv.hSpread, dispEnv.vSpread) + localSlack + manualPad
+            );
+          } else if (instBoundsValid) {
+            let featHalfLocal = select(
+              0.5 * (instHi - instLo),
+              min(0.5 * (instHi - instLo), geomHalfInfo.xyz),
+              hasGeomHalf
+            );
+            let instHV = computeBoxHorizVertSpan(
+              featHalfLocal,
+              cf.explodeUp.xyz,
+              rotCol0.xyz,
+              rotCol1.xyz,
+              rotCol2.xyz
+            );
+            let envS = computeExplodeWorldEnvelope(
+              rawSphere.xyz,
+              rawSphere.w,
+              instHV.x,
+              instHV.y,
+              cf.explodeOrigin,
+              cf.explodeUp,
+              cf.explodeSpec,
+              cf.explodeFlags,
+              bitcast<f32>(cf.outlineInfo.z)
+            );
+            sphere = vec4f(rawSphere.xyz + envS.xyz, rawSphere.w + envS.w);
+          } else {
+            skipSpherePlaneTest = true;
+          }
+          let instLocalCenter = select(vec3f(0.0), 0.5 * (instLo + instHi), instBoundsValid);
+          let instCenterWorld =
+            relAnchor.xyz +
+            rotCol0.xyz * instLocalCenter.x +
+            rotCol1.xyz * instLocalCenter.y +
+            rotCol2.xyz * instLocalCenter.z;
+          lodSphere = computeExplodeLodSphere(
+            rawSphere,
+            instCenterWorld,
+            cf.explodeOrigin,
+            cf.explodeUp,
+            cf.explodeSpec,
+            cf.explodeFlags
+          );
+        } else {
+          let manualExpand = max(cf.explodeSpec.w, bitcast<f32>(cf.outlineInfo.z));
+          sphere = vec4f(rawSphere.xyz, rawSphere.w + manualExpand);
+        }
+      }
+      var visible = skipSpherePlaneTest || isSphereVisiblePlanes(cf.planes, sphere);
       if (visible) {
-        let edge = projectedEdgeScales(sphere, cf.baseCamHighNear.w, cf.forwardBudget.xyz, ortho);
+        let edge = projectedEdgeScales(lodSphere, cf.baseCamHighNear.w, cf.forwardBudget.xyz, ortho);
         let maxParentErr = sFloat(cOff + 11u);
         if (edge.x > effectiveScale * maxParentErr) {
           visible = false;
@@ -269,35 +399,141 @@ fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
         let ey = sFloat(cOff + 9u);
         let ez = sFloat(cOff + 10u);
         if (ex >= 0.0) {
-          let lo = vec3f(bx - ex, by - ey, bz - ez);
-          let hi = vec3f(bx + ex, by + ey, bz + ez);
           let instFlags = visibleInstances.data[instBase + 50u];
-          let skipNodeHzb = (instFlags & (4u | 16u | 32u)) != 0u;
+          let skipNodeHzb = (instFlags & (4u | 16u | 32u)) != 0u || (hasNodeTransform && !explodeOn);
           let currOrigin = vVec4(instBase);
           let currCol0 = vVec4(instBase + 4u);
           let currCol1 = vVec4(instBase + 8u);
           let currCol2 = vVec4(instBase + 12u);
-          let frustumBox = testBoxClipAndHzb(lo, hi, currOrigin, currCol0, currCol1, currCol2, false, true);
-          if (frustumBox.x != 0u) {
-            visible = false;
-          } else if (!skipNodeHzb) {
-            if (!isPostPass) {
-              let historyValid = (cf.sceneBases.w & 2u) != 0u;
-              if (historyValid) {
-                let hzbOrigin = vVec4(instBase + 16u);
-                let hzbCol0 = vVec4(instBase + 20u);
-                let hzbCol1 = vVec4(instBase + 24u);
-                let hzbCol2 = vVec4(instBase + 28u);
-                let hzbRes = testBoxClipAndHzb(lo, hi, hzbOrigin, hzbCol0, hzbCol1, hzbCol2, true, true);
-                if (hzbRes.x != 0u || hzbRes.y != 0u) {
+          var lo = vec3f(bx - ex, by - ey, bz - ez);
+          var hi = vec3f(bx + ex, by + ey, bz + ez);
+          if (explodeOn) {
+            var cLoOv = vec3f(1.0);
+            var cHiOv = vec3f(-1.0);
+            if (hasGeomHalf) {
+              cLoOv = lo - geomHalfInfo.xyz;
+              cHiOv = hi + geomHalfInfo.xyz;
+            }
+            if (hasNodeCentroid) {
+              if (all(cLoOv <= cHiOv)) {
+                cLoOv = max(cLoOv, nodeCLo);
+                cHiOv = min(cHiOv, nodeCHi);
+                let midOv = 0.5 * (cLoOv + cHiOv);
+                cLoOv = min(cLoOv, midOv);
+                cHiOv = max(cHiOv, midOv);
+              } else {
+                cLoOv = nodeCLo;
+                cHiOv = nodeCHi;
+              }
+            }
+            let currShift = (cf.baseCamHighNear.xyz - cf.currCamHigh.xyz) + (cf.baseCamLowScale.xyz - cf.currCamLow.xyz);
+            let frustumBox = testExplodedBoxClipAndHzbTight(
+              lo,
+              hi,
+              instLo,
+              instHi,
+              cLoOv,
+              cHiOv,
+              relAnchor.xyz,
+              rotCol0.xyz,
+              rotCol1.xyz,
+              rotCol2.xyz,
+              currShift,
+              cf.currRelativeVP,
+              cf.explodeOrigin,
+              cf.explodeUp,
+              cf.explodeSpec,
+              cf.explodeFlags,
+              false,
+              true
+            );
+            if (frustumBox.x != 0u) {
+              visible = false;
+            } else if (!skipNodeHzb) {
+              if (!isPostPass) {
+                let historyValid = (cf.sceneBases.w & 2u) != 0u;
+                if (historyValid) {
+                  let hzbShift = (cf.baseCamHighNear.xyz - cf.hzbCamHigh.xyz) + (cf.baseCamLowScale.xyz - cf.hzbCamLow.xyz);
+                  let hzbRes = testExplodedBoxClipAndHzbTight(
+                    lo,
+                    hi,
+                    instLo,
+                    instHi,
+                    cLoOv,
+                    cHiOv,
+                    relAnchor.xyz,
+                    rotCol0.xyz,
+                    rotCol1.xyz,
+                    rotCol2.xyz,
+                    hzbShift,
+                    cf.hzbRelativeVP,
+                    cf.explodeOrigin,
+                    cf.explodeUp,
+                    cf.explodeSpec,
+                    cf.explodeFlags,
+                    true,
+                    true
+                  );
+                  if (hzbRes.x != 0u || hzbRes.y != 0u) {
+                    visible = false;
+                    laneOccluded = true;
+                  }
+                }
+              } else {
+                let hzbRes = testExplodedBoxClipAndHzbTight(
+                  lo,
+                  hi,
+                  instLo,
+                  instHi,
+                  cLoOv,
+                  cHiOv,
+                  relAnchor.xyz,
+                  rotCol0.xyz,
+                  rotCol1.xyz,
+                  rotCol2.xyz,
+                  currShift,
+                  cf.currRelativeVP,
+                  cf.explodeOrigin,
+                  cf.explodeUp,
+                  cf.explodeSpec,
+                  cf.explodeFlags,
+                  true,
+                  false
+                );
+                if (hzbRes.y != 0u) {
                   visible = false;
-                  laneOccluded = true;
                 }
               }
-            } else {
-              let hzbRes = testBoxClipAndHzb(lo, hi, currOrigin, currCol0, currCol1, currCol2, true, false);
-              if (hzbRes.y != 0u) {
-                visible = false;
+            }
+          } else {
+            if (hasNodeTransform && all(lo <= hi)) {
+              let safeMinScale = max(minScale, 1e-6);
+              let manualPad = max(cf.explodeSpec.w, bitcast<f32>(cf.outlineInfo.z)) / safeMinScale;
+              lo -= vec3f(manualPad);
+              hi += vec3f(manualPad);
+            }
+            let frustumBox = testBoxClipAndHzb(lo, hi, currOrigin, currCol0, currCol1, currCol2, false, true);
+            if (frustumBox.x != 0u) {
+              visible = false;
+            } else if (!skipNodeHzb) {
+              if (!isPostPass) {
+                let historyValid = (cf.sceneBases.w & 2u) != 0u;
+                if (historyValid) {
+                  let hzbOrigin = vVec4(instBase + 16u);
+                  let hzbCol0 = vVec4(instBase + 20u);
+                  let hzbCol1 = vVec4(instBase + 24u);
+                  let hzbCol2 = vVec4(instBase + 28u);
+                  let hzbRes = testBoxClipAndHzb(lo, hi, hzbOrigin, hzbCol0, hzbCol1, hzbCol2, true, true);
+                  if (hzbRes.x != 0u || hzbRes.y != 0u) {
+                    visible = false;
+                    laneOccluded = true;
+                  }
+                }
+              } else {
+                let hzbRes = testBoxClipAndHzb(lo, hi, currOrigin, currCol0, currCol1, currCol2, true, false);
+                if (hzbRes.y != 0u) {
+                  visible = false;
+                }
               }
             }
           }

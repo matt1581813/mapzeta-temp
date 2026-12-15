@@ -34,6 +34,11 @@ function createDefaultState() {
     xray: false,
     xrayDash: true,
     xrayFillAlpha: 0.0,
+    tx: 0,
+    ty: 0,
+    tz: 0,
+    rotZDeg: 0,
+    scale: 1.0,
   };
 }
 
@@ -88,8 +93,19 @@ function targetShortLabel(target) {
   return `M${target.modelId} C${target.component ?? '-'} F${String(target.featureId)}`;
 }
 
+function hasManualTransform(state) {
+  return (
+    Math.abs(state.tx) > 1e-4 ||
+    Math.abs(state.ty) > 1e-4 ||
+    Math.abs(state.tz) > 1e-4 ||
+    Math.abs(state.rotZDeg) > 1e-3 ||
+    Math.abs(state.scale - 1.0) > 1e-3
+  );
+}
+
 function stateToPatch(state) {
   const outlineRgba = hexToSrgbRgba(state.outlineHex, 1.0);
+  const manual = hasManualTransform(state);
   return {
     show: state.show ? null : false,
     color: state.useColor ? hexToLinearRgb(state.colorHex) : null,
@@ -108,6 +124,13 @@ function stateToPatch(state) {
           xrayFillAlpha: Number(state.xrayFillAlpha.toFixed(2)),
         }
       : null,
+    transform: manual
+      ? {
+          translation: [state.tx, state.ty, state.tz],
+          rotation: [0, 0, (state.rotZDeg * Math.PI) / 180],
+          scale: [state.scale, state.scale, state.scale],
+        }
+      : null,
   };
 }
 
@@ -117,7 +140,8 @@ function isDefaultState(state) {
     !state.useColor &&
     state.alpha >= 0.999 &&
     !state.highlight &&
-    !state.outline
+    !state.outline &&
+    !hasManualTransform(state)
   );
 }
 
@@ -140,7 +164,7 @@ export function attachStylePanel(viewer, parent, onStatus) {
   const toggleBtn = document.createElement('button');
   toggleBtn.type = 'button';
   toggleBtn.dataset.testid = 'style-panel-toggle';
-  toggleBtn.textContent = '样式调试 ▸';
+  toggleBtn.textContent = '样式与炸开 ▸';
   toggleBtn.setAttribute('aria-expanded', 'false');
   toggleBtn.style.cssText =
     'pointer-events:auto;background:#101820eb;color:#f0f6fa;border:1px solid #4c6478;border-radius:5px;padding:6px 12px;cursor:pointer;font:13px system-ui';
@@ -157,8 +181,47 @@ export function attachStylePanel(viewer, parent, onStatus) {
   }
 
   panel.innerHTML = `
+    <div style="background:#152230;border:1px solid #2b4459;border-radius:5px;padding:8px 9px;margin-bottom:10px;display:flex;flex-direction:column;gap:6px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+        <label style="display:inline-flex;align-items:center;gap:5px;font-weight:600;cursor:pointer">
+          <input type="checkbox" data-role="explodeEnabled" />GPU 炸开特效
+        </label>
+        <div style="display:inline-flex;gap:4px">
+          <button type="button" data-action="explodePlay" style="padding:2px 7px;font-size:11px">自动播放</button>
+          <button type="button" data-action="explodeReset" style="padding:2px 7px;font-size:11px">复位</button>
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;font-size:12px">
+        <span style="color:#9eb3c4;width:36px;flex:none">模式</span>
+        <select data-role="explodeMode" style="flex:1;background:#101a24;color:#f0f6fa;border:1px solid #42596d;border-radius:4px;padding:2px 6px;font:inherit">
+          <option value="layered">建筑分层 (Layered)</option>
+          <option value="radial">球形径向 (Radial)</option>
+          <option value="spiral">螺旋自转 (Spiral)</option>
+        </select>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;font-size:12px">
+        <span style="color:#9eb3c4;width:36px;flex:none">进度</span>
+        <input type="range" data-role="explodeProgress" min="0" max="1" step="0.01" value="0" style="flex:1" />
+        <span data-role="explodeProgressValue" style="width:34px;text-align:right">0.00</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;font-size:12px">
+        <span style="color:#9eb3c4;width:36px;flex:none">半径</span>
+        <input type="range" data-role="explodeRadius" min="20" max="360" step="5" value="150" style="flex:1" />
+        <span data-role="explodeRadiusValue" style="width:38px;text-align:right">150m</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;font-size:12px">
+        <span style="color:#9eb3c4;width:36px;flex:none">自转</span>
+        <input type="range" data-role="explodeSpin" min="0" max="360" step="10" value="0" style="flex:1" />
+        <span data-role="explodeSpinValue" style="width:38px;text-align:right">0°</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;font-size:12px">
+        <span style="color:#9eb3c4;width:36px;flex:none">缩放</span>
+        <input type="range" data-role="explodeScale" min="0.3" max="1" step="0.05" value="0.90" style="flex:1" />
+        <span data-role="explodeScaleValue" style="width:38px;text-align:right">0.90</span>
+      </div>
+    </div>
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;border-bottom:1px solid #263645;padding-bottom:6px">
-      <strong style="font-size:13px">构件样式调试</strong>
+      <strong style="font-size:13px">构件样式与独立矩阵</strong>
       <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;color:#b8cbd9;cursor:pointer">
         <input type="checkbox" data-role="autoPreview" checked />点选自动描边
       </label>
@@ -246,6 +309,37 @@ export function attachStylePanel(viewer, parent, onStatus) {
           <span data-role="xrayFillValue" style="width:32px;text-align:right">0.00</span>
         </div>
       </div>
+      <div style="border-top:1px solid #22313f;padding-top:7px;display:flex;flex-direction:column;gap:4px;font-size:12px">
+        <div style="display:flex;align-items:center;justify-content:space-between">
+          <span style="color:#b8cbd9;font-weight:600">单构件独立矩阵 (叠加)</span>
+          <button type="button" data-action="resetTransform" style="padding:2px 6px;font-size:11px">复位矩阵</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:5px">
+          <span style="color:#9eb3c4;width:28px">ΔX</span>
+          <input type="range" data-role="tx" min="-60" max="60" step="1" value="0" style="flex:1" />
+          <span data-role="txValue" style="width:36px;text-align:right">0m</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:5px">
+          <span style="color:#9eb3c4;width:28px">ΔY</span>
+          <input type="range" data-role="ty" min="-60" max="60" step="1" value="0" style="flex:1" />
+          <span data-role="tyValue" style="width:36px;text-align:right">0m</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:5px">
+          <span style="color:#9eb3c4;width:28px">ΔZ</span>
+          <input type="range" data-role="tz" min="-60" max="60" step="1" value="0" style="flex:1" />
+          <span data-role="tzValue" style="width:36px;text-align:right">0m</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:5px">
+          <span style="color:#9eb3c4;width:28px">自转</span>
+          <input type="range" data-role="rotZDeg" min="-180" max="180" step="5" value="0" style="flex:1" />
+          <span data-role="rotZValue" style="width:36px;text-align:right">0°</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:5px">
+          <span style="color:#9eb3c4;width:28px">缩放</span>
+          <input type="range" data-role="scale" min="0.3" max="2" step="0.05" value="1" style="flex:1" />
+          <span data-role="scaleValue" style="width:36px;text-align:right">1.00</span>
+        </div>
+      </div>
     </fieldset>
     <div style="border-top:1px solid #263645;margin-top:10px;padding-top:8px">
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
@@ -261,6 +355,16 @@ export function attachStylePanel(viewer, parent, onStatus) {
 
   const $ = (role) => panel.querySelector(`[data-role="${role}"]`);
   const els = {
+    explodeEnabled: $('explodeEnabled'),
+    explodeMode: $('explodeMode'),
+    explodeProgress: $('explodeProgress'),
+    explodeProgressValue: $('explodeProgressValue'),
+    explodeRadius: $('explodeRadius'),
+    explodeRadiusValue: $('explodeRadiusValue'),
+    explodeSpin: $('explodeSpin'),
+    explodeSpinValue: $('explodeSpinValue'),
+    explodeScale: $('explodeScale'),
+    explodeScaleValue: $('explodeScaleValue'),
     autoPreview: $('autoPreview'),
     hitInfo: $('hitInfo'),
     scope: $('scope'),
@@ -282,11 +386,30 @@ export function attachStylePanel(viewer, parent, onStatus) {
     xrayDash: $('xrayDash'),
     xrayFillAlpha: $('xrayFillAlpha'),
     xrayFillValue: $('xrayFillValue'),
+    tx: $('tx'),
+    txValue: $('txValue'),
+    ty: $('ty'),
+    tyValue: $('tyValue'),
+    tz: $('tz'),
+    tzValue: $('tzValue'),
+    rotZDeg: $('rotZDeg'),
+    rotZValue: $('rotZValue'),
+    scale: $('scale'),
+    scaleValue: $('scaleValue'),
     savedTitle: $('savedTitle'),
     savedList: $('savedList'),
   };
+  const explodePlayBtn = panel.querySelector('[data-action="explodePlay"]');
 
   let expanded = false;
+  let explodePlaying = false;
+  let explodePlaySession = 0;
+  let explodeRaf = 0;
+  let explodePlayStart = 0;
+  let explodeInflight = false;
+  let explodeFlushPromise = Promise.resolve();
+  let explodePending = undefined;
+  let hasExplodePending = false;
   let activeHit;
   let activeTarget;
   let activeKey;
@@ -294,6 +417,71 @@ export function attachStylePanel(viewer, parent, onStatus) {
   let previewKey;
   const saved = new Map();
   let applyChain = Promise.resolve();
+
+  function readExplodeOptions() {
+    const enabled = els.explodeEnabled.checked;
+    const progress = Number(els.explodeProgress.value);
+    const radius = Number(els.explodeRadius.value);
+    const spinDeg = Number(els.explodeSpin.value);
+    const scale = Number(els.explodeScale.value);
+    els.explodeProgressValue.textContent = progress.toFixed(2);
+    els.explodeRadiusValue.textContent = Math.round(radius) + 'm';
+    els.explodeSpinValue.textContent = Math.round(spinDeg) + '°';
+    els.explodeScaleValue.textContent = scale.toFixed(2);
+    if (!enabled) {
+      return null;
+    }
+    return {
+      enabled: true,
+      mode: els.explodeMode.value,
+      progress,
+      radius,
+      spin: (spinDeg * Math.PI) / 180,
+      scale,
+    };
+  }
+
+  function pushExplodeOptions(opts) {
+    explodePending = opts;
+    hasExplodePending = true;
+    if (explodeInflight) {
+      return explodeFlushPromise;
+    }
+    const flush = async () => {
+      explodeInflight = true;
+      try {
+        while (hasExplodePending) {
+          const next = explodePending;
+          hasExplodePending = false;
+          await viewer.scene.models.setExplodeEffect(next);
+        }
+      } catch (error) {
+        if (onStatus) onStatus('炸开特效失败: ' + String(error));
+      } finally {
+        explodeInflight = false;
+      }
+    };
+    explodeFlushPromise = flush();
+    return explodeFlushPromise;
+  }
+
+  function stopExplodePlayback() {
+    explodePlaying = false;
+    explodePlaySession++;
+    cancelAnimationFrame(explodeRaf);
+    explodeRaf = 0;
+    if (explodePlayBtn) explodePlayBtn.textContent = '自动播放';
+  }
+
+  function stepExplodePlayback(now) {
+    if (!explodePlaying) return;
+    const elapsedSec = (now - explodePlayStart) / 1000;
+    // Smooth 7-second ping-pong 0 -> 1 -> 0
+    const p = 0.5 - 0.5 * Math.cos((elapsedSec * 2 * Math.PI) / 7);
+    els.explodeProgress.value = p.toFixed(3);
+    pushExplodeOptions(readExplodeOptions());
+    explodeRaf = requestAnimationFrame(stepExplodePlayback);
+  }
 
   function enqueue(work) {
     applyChain = applyChain.then(work, work).catch((error) => {
@@ -313,6 +501,7 @@ export function attachStylePanel(viewer, parent, onStatus) {
       else if (item.state.alpha <= 0.001) tags.push('α0');
       else if (item.state.alpha < 0.999) tags.push(`α${item.state.alpha.toFixed(1)}`);
       if (item.state.outline) tags.push(item.state.xray ? 'X线' : '边');
+      if (hasManualTransform(item.state)) tags.push('矩阵');
       chip.textContent = tags.length ? `${item.label} [${tags.join('/')}]` : item.label;
       const isCurrent = key === activeKey;
       chip.style.cssText =
@@ -365,6 +554,16 @@ export function attachStylePanel(viewer, parent, onStatus) {
     els.xrayDash.checked = state.xrayDash;
     els.xrayFillAlpha.value = String(state.xrayFillAlpha);
     els.xrayFillValue.textContent = state.xrayFillAlpha.toFixed(2);
+    els.tx.value = String(state.tx);
+    els.txValue.textContent = Math.round(state.tx) + 'm';
+    els.ty.value = String(state.ty);
+    els.tyValue.textContent = Math.round(state.ty) + 'm';
+    els.tz.value = String(state.tz);
+    els.tzValue.textContent = Math.round(state.tz) + 'm';
+    els.rotZDeg.value = String(state.rotZDeg);
+    els.rotZValue.textContent = Math.round(state.rotZDeg) + '°';
+    els.scale.value = String(state.scale);
+    els.scaleValue.textContent = state.scale.toFixed(2);
   }
 
   function readControls() {
@@ -382,6 +581,11 @@ export function attachStylePanel(viewer, parent, onStatus) {
       xray: els.xray.checked,
       xrayDash: els.xrayDash.checked,
       xrayFillAlpha: Number(els.xrayFillAlpha.value),
+      tx: Number(els.tx.value),
+      ty: Number(els.ty.value),
+      tz: Number(els.tz.value),
+      rotZDeg: Number(els.rotZDeg.value),
+      scale: Number(els.scale.value),
     };
   }
 
@@ -403,6 +607,11 @@ export function attachStylePanel(viewer, parent, onStatus) {
     els.highlightValue.textContent = state.highlightIntensity.toFixed(1);
     els.outlineWidthValue.textContent = state.outlineWidth.toFixed(1) + 'px';
     els.xrayFillValue.textContent = state.xrayFillAlpha.toFixed(2);
+    els.txValue.textContent = Math.round(state.tx) + 'm';
+    els.tyValue.textContent = Math.round(state.ty) + 'm';
+    els.tzValue.textContent = Math.round(state.tz) + 'm';
+    els.rotZValue.textContent = Math.round(state.rotZDeg) + '°';
+    els.scaleValue.textContent = state.scale.toFixed(2);
 
     const target = activeTarget;
     const key = activeKey;
@@ -461,7 +670,7 @@ export function attachStylePanel(viewer, parent, onStatus) {
     expanded = !expanded;
     panel.hidden = !expanded;
     toggleBtn.setAttribute('aria-expanded', String(expanded));
-    toggleBtn.textContent = expanded ? '样式调试 ▾' : '样式调试 ▸';
+    toggleBtn.textContent = expanded ? '样式与炸开 ▾' : '样式与炸开 ▸';
     if (!expanded) {
       clearPreviewIfUnmodified();
     } else if (activeHit && !activeTarget) {
@@ -473,7 +682,82 @@ export function attachStylePanel(viewer, parent, onStatus) {
     if (activeHit) selectTargetFromHit(activeHit, false);
   });
 
-  for (const role of ['alpha', 'highlightIntensity', 'outlineWidth', 'xrayFillAlpha', 'colorHex', 'outlineHex']) {
+  els.explodeEnabled.addEventListener('change', () => {
+    if (!els.explodeEnabled.checked) {
+      stopExplodePlayback();
+    } else if (Number(els.explodeProgress.value) <= 0.001) {
+      els.explodeProgress.value = '0.50';
+    }
+    pushExplodeOptions(readExplodeOptions());
+  });
+  els.explodeMode.addEventListener('change', () => {
+    const mode = els.explodeMode.value;
+    els.explodeSpin.value = mode === 'layered' ? '0' : mode === 'radial' ? '90' : '270';
+    if (els.explodeEnabled.checked) {
+      pushExplodeOptions(readExplodeOptions());
+    } else {
+      readExplodeOptions();
+    }
+  });
+  for (const role of ['explodeProgress', 'explodeRadius', 'explodeSpin', 'explodeScale']) {
+    els[role].addEventListener('input', () => {
+      if (role === 'explodeProgress') {
+        stopExplodePlayback();
+        if (Number(els.explodeProgress.value) > 0.001 && !els.explodeEnabled.checked) {
+          els.explodeEnabled.checked = true;
+        }
+      }
+      pushExplodeOptions(readExplodeOptions());
+    });
+  }
+  explodePlayBtn.addEventListener('click', () => {
+    if (explodePlaying) {
+      stopExplodePlayback();
+      return;
+    }
+    els.explodeEnabled.checked = true;
+    explodePlaying = true;
+    const session = ++explodePlaySession;
+    explodePlayBtn.textContent = '暂停';
+    const curP = Math.min(1, Math.max(0, Number(els.explodeProgress.value)));
+    const phase = Math.acos(1 - 2 * curP);
+    void pushExplodeOptions(readExplodeOptions()).then(() => {
+      if (!explodePlaying || session !== explodePlaySession) {
+        return;
+      }
+      explodePlayStart = performance.now() - (phase * 7000) / (2 * Math.PI);
+      explodeRaf = requestAnimationFrame(stepExplodePlayback);
+    });
+  });
+  panel.querySelector('[data-action="explodeReset"]').addEventListener('click', () => {
+    stopExplodePlayback();
+    els.explodeEnabled.checked = false;
+    els.explodeProgress.value = '0';
+    pushExplodeOptions(readExplodeOptions());
+  });
+
+  panel.querySelector('[data-action="resetTransform"]').addEventListener('click', () => {
+    els.tx.value = '0';
+    els.ty.value = '0';
+    els.tz.value = '0';
+    els.rotZDeg.value = '0';
+    els.scale.value = '1';
+    commitCurrentControls();
+  });
+
+  for (const role of [
+    'alpha',
+    'highlightIntensity',
+    'outlineWidth',
+    'xrayFillAlpha',
+    'colorHex',
+    'outlineHex',
+    'tx',
+    'ty',
+    'tz',
+    'rotZDeg',
+    'scale',
+  ]) {
     els[role].addEventListener('input', commitCurrentControls);
   }
   for (const role of ['show', 'useColor', 'colorMode', 'highlight', 'outline', 'xray', 'xrayDash']) {
@@ -552,6 +836,7 @@ export function attachStylePanel(viewer, parent, onStatus) {
       selectTargetFromHit(hit, true);
     },
     destroy() {
+      stopExplodePlayback();
       root.remove();
     },
   };
