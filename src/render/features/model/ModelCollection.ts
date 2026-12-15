@@ -788,7 +788,7 @@ export class ModelCollection implements SceneGeometryWork {
       this._unified!.settle(submitted);
     }
     this._oitStage?.settle(submitted);
-    this._gltfTransformPass?.settle();
+    this._gltfTransformPass?.settle(submitted);
     if (submitted) {
       for (const loader of this._loaders.values()) {
         loader.notifyFrameSubmitted();

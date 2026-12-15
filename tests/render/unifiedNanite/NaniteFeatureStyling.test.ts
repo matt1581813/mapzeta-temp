@@ -895,6 +895,43 @@ test('NaniteFeatureTransformPass refits leaf & internal dynamic node bounds on t
   assert.equal(dispatchCount, 0, 'stationary frame after refit must execute 0 compute dispatches');
   pass.settle(true);
 
+  // Frame 4: consecutive explode update triggers refit again with 0 new GPUBindGroup allocations.
+  let bindGroupCreates = 0;
+  const origCreateBG = fx.backend.device.createBindGroup.bind(fx.backend.device);
+  fx.backend.device.createBindGroup = ((desc: GPUBindGroupDescriptor) => {
+    bindGroupCreates++;
+    return origCreateBG(desc);
+  }) as GPUDevice['createBindGroup'];
+
+  dispatchCount = 0;
+  const enc4 = makeInstrumentedEncoder();
+  const explode2 = { ...explode, progress: 0.9 };
+  const changed4 = pass.encode(enc4, pool, pagePool, explode2, [0, 0, 0], [0, 0, 1], 180, scene);
+  assert.equal(changed4, true);
+  assert.equal(dispatchCount, 3, '1 transform compute + 1 leaf refit + 1 internal refit dispatch');
+  assert.equal(bindGroupCreates, 0, 'steady refit animation must reuse cached compute & refit GPUBindGroups');
+  pass.settle(true);
+
+  // Frame 4b: settle stalePrev parity (1 compute settle dispatch, 0 refit dispatches, 0 bind group creates).
+  bindGroupCreates = 0;
+  dispatchCount = 0;
+  const enc4b = makeInstrumentedEncoder();
+  const changed4b = pass.encode(enc4b, pool, pagePool, explode2, [0, 0, 0], [0, 0, 1], 180, scene);
+  assert.equal(changed4b, false);
+  assert.equal(dispatchCount, 1, 'stationary settle frame must run only 1 parity-settle compute dispatch');
+  assert.equal(bindGroupCreates, 0, 'parity-settle frame must reuse cached compute GPUBindGroup');
+  pass.settle(true);
+
+  // Replacing refit edges buffer invalidates only the refit bind groups cleanly.
+  pass.setTileRefitEdges(9, new Uint32Array([(0 | (1 << 16)) >>> 0, 2]), 2);
+  bindGroupCreates = 0;
+  dispatchCount = 0;
+  const enc5 = makeInstrumentedEncoder();
+  pass.encode(enc5, pool, pagePool, explode2, [0, 0, 0], [0, 0, 1], 180, scene);
+  assert.equal(dispatchCount, 2, 'replacing refit edges must re-run leaf + internal refit');
+  assert.equal(bindGroupCreates, 2, 'replacing edges buffer must rebuild leaf + internal refit bind groups');
+  pass.settle(true);
+
   pass.unregisterTileRefitResource(9, res.resourceSlot);
   pass.removeTile(9);
   pass.settle(true);
@@ -904,4 +941,153 @@ test('NaniteFeatureTransformPass refits leaf & internal dynamic node bounds on t
   pagePool.destroy();
   pool.destroy();
   assert.equal(fx.stats().backingCount, 0, 'all GPU backings must be released with zero leaks');
+});
+
+test('NaniteFeatureStylePool.flush early-returns cleanly and caches sorted GPU skips across frames', async (t) => {
+  const n = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 64 },
+    maxBufferSize: 64 * 1024 * 1024,
+  });
+  t.after(n.close);
+
+  const pool = new NaniteFeatureStylePool(n.backend);
+  const t1 = pool.allocateTransformTable(128);
+  const t2 = pool.allocateTransformTable(128);
+  const rec = pool.allocateStyleRecord();
+  pool.flush();
+
+  // Spy on _gpuOwnedSpans iteration to prove clean and repeated dirty flushes never rebuild/sort skips.
+  const gpuOwned = (pool as unknown as { _gpuOwnedSpans: Map<number, number> })._gpuOwnedSpans;
+  let spanIterations = 0;
+  const origIter = gpuOwned[Symbol.iterator].bind(gpuOwned);
+  gpuOwned[Symbol.iterator] = () => {
+    spanIterations++;
+    return origIter();
+  };
+
+  // Clean flush must return immediately with 0 skip rebuilds.
+  pool.flush();
+  assert.equal(spanIterations, 0);
+
+  // Dirty style write without transform table changes must reuse cached skips.
+  pool.writeStyleRecord(rec, { show: true, alpha: 0.5 }, 0, 1);
+  pool.flush();
+  assert.equal(spanIterations, 0);
+
+  // Freeing a transform table invalidates the skip cache once on the next dirty flush.
+  pool.freeTransformTable(t1, 128);
+  pool.writeStyleRecord(rec, { show: true, alpha: 0.75 }, 0, 2);
+  pool.flush();
+  assert.equal(spanIterations, 1);
+
+  pool.freeTransformTable(t2, 128);
+  pool.freeStyleRecord(rec);
+  pool.destroy();
+  assert.equal(n.stats().backingCount, 0);
+});
+
+test('GltfFeatureTransformPass supports transactional settle(false) rollback, >64 models / >256 draws growth, and bind-group reuse', async (t) => {
+  const fx = await createStyleFixture(t, 512);
+  const pass = await GltfFeatureTransformPass.create(fx.backend);
+
+  const makeMockModel = (modelId: number, drawCount: number) => {
+    const draws = Array.from({ length: drawCount }, (_, d) => {
+      const posBuf = fx.backend.createBufferResource({
+        label: `mock gltf pos m${modelId} d${d}`,
+        size: 36,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+      return {
+        data: { geometry: d },
+        geometry: { positions: posBuf, vertexCount: 3 },
+        world: Matrix4.clone(Matrix4.IDENTITY),
+        command: {
+          positions: posBuf,
+          indexCount: 3,
+          indirect: undefined,
+        } as unknown as import('../../../src/render/gpu/IndexedDraw.js').IndexedDraw,
+      };
+    });
+    return draws;
+  };
+
+  // 70 models * 4 draws = 280 draws (exceeds old MAX_MODELS_PER_PASS=64 and MAX_DRAWS_PER_PASS=256).
+  const modelCount = 70;
+  const drawsPerModel = 4;
+  const allPosBuffers: GPUBuffer[] = [];
+  for (let m = 0; m < modelCount; m++) {
+    const draws = makeMockModel(m + 1, drawsPerModel);
+    for (const d of draws) {
+      allPosBuffers.push(d.geometry.positions);
+    }
+    pass.ensureModel(m + 1, draws);
+  }
+
+  const passCounts = new Map<string, number>();
+  const makeTrackedEncoder = () => {
+    passCounts.clear();
+    const enc = fx.backend.device.createCommandEncoder();
+    const origBegin = enc.beginComputePass.bind(enc);
+    enc.beginComputePass = ((desc?: GPUComputePassDescriptor) => {
+      const cp = origBegin(desc);
+      const label = desc?.label ?? 'unknown';
+      const origDisp = cp.dispatchWorkgroups.bind(cp);
+      cp.dispatchWorkgroups = ((x: number, y?: number, z?: number) => {
+        passCounts.set(label, (passCounts.get(label) ?? 0) + 1);
+        origDisp(x, y, z);
+      }) as GPUComputePassEncoder['dispatchWorkgroups'];
+      return cp;
+    }) as GPUCommandEncoder['beginComputePass'];
+    return enc;
+  };
+
+  const explode1 = { enabled: true, mode: 'radial' as const, progress: 0.5, radius: 50, spin: 0, scale: 1 };
+
+  // Frame 1 encodes reduce (70 init + 280 draws = 350), compute (70 models), vertex (280 draws), then rolls back.
+  const changed1 = pass.encode(makeTrackedEncoder(), explode1, [0, 0, 0], [0, 0, 1], 180);
+  assert.equal(changed1, true);
+  assert.equal(passCounts.get('gltf.featureBoundsReduce'), modelCount * (1 + drawsPerModel));
+  assert.equal(passCounts.get('gltf.featureTransformCompute'), modelCount);
+  assert.equal(passCounts.get('gltf.featureVertexTransform'), modelCount * drawsPerModel);
+  pass.settle(false);
+
+  // Frame 2 after rollback MUST re-run bounds reduction, matrix compute, and vertex transform for all models/draws.
+  const changed2 = pass.encode(makeTrackedEncoder(), explode1, [0, 0, 0], [0, 0, 1], 180);
+  assert.equal(changed2, true);
+  assert.equal(
+    passCounts.get('gltf.featureBoundsReduce'),
+    modelCount * (1 + drawsPerModel),
+    'settle(false) rollback must preserve boundsReduced=false for retry'
+  );
+  assert.equal(passCounts.get('gltf.featureTransformCompute'), modelCount);
+  assert.equal(passCounts.get('gltf.featureVertexTransform'), modelCount * drawsPerModel);
+  pass.settle(true);
+
+  // Frame 3 stationary after commit must do zero work.
+  const changed3 = pass.encode(makeTrackedEncoder(), explode1, [0, 0, 0], [0, 0, 1], 180);
+  assert.equal(changed3, false);
+  assert.equal(passCounts.size, 0);
+  pass.settle(true);
+
+  // Frame 4 explode animation update reuses cached compute & vertex GPUBindGroups (0 new bind groups).
+  let bindGroupCreates = 0;
+  const origCreateBG = fx.backend.device.createBindGroup.bind(fx.backend.device);
+  fx.backend.device.createBindGroup = ((desc: GPUBindGroupDescriptor) => {
+    bindGroupCreates++;
+    return origCreateBG(desc);
+  }) as GPUDevice['createBindGroup'];
+
+  const explode2 = { ...explode1, progress: 0.8 };
+  const changed4 = pass.encode(makeTrackedEncoder(), explode2, [0, 0, 0], [0, 0, 1], 180);
+  assert.equal(changed4, true);
+  assert.equal(passCounts.get('gltf.featureBoundsReduce'), undefined);
+  assert.equal(passCounts.get('gltf.featureTransformCompute'), modelCount);
+  assert.equal(passCounts.get('gltf.featureVertexTransform'), modelCount * drawsPerModel);
+  assert.equal(bindGroupCreates, 0, 'steady glTF explode animation must reuse cached bind groups');
+  pass.settle(true);
+
+  pass.destroy();
+  for (const buf of allPosBuffers) {
+    fx.backend.releaseBufferResource(buf);
+  }
 });

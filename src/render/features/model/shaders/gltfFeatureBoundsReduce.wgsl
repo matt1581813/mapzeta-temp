@@ -41,7 +41,10 @@ fn reduceGltfFeatureBounds(@builtin(global_invocation_id) gid: vec3u) {
     return;
   }
   let hasVertIds = (brp.info.w & 1u) != 0u;
-  let localId = select(brp.extra.x, vertexLocalIds[vid], hasVertIds);
+  var localId = brp.extra.x;
+  if (hasVertIds) {
+    localId = vertexLocalIds[vid];
+  }
   if (localId >= brp.info.y) {
     return;
   }

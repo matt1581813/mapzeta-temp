@@ -57,11 +57,30 @@ fn writeDispatchSlot(slotOffset: u32, dims: vec4u) {
   indirectArgs[word + 3u] = dims.w;
 }
 
-fn emitBinIndirect(phase: u32, bin: u32, totalBins: u32, maxBins: u32) {
-  let count = atomicLoad(&phaseHzbState[16u + phase * 2u * maxBins + bin]);
-  var first = 0u;
+fn emitBinIndirect(phase: u32, bin: u32, totalBins: u32, maxBins: u32, maxVisible: u32) {
+  let countWord = 16u + phase * 2u * maxBins + bin;
+  let count = atomicLoad(&phaseHzbState[countWord]);
+  let isGlass = phase == 2u;
+  // Opaque Main (0) + Post (1) share [0, 2 * maxVisible) via phaseHzbState[5u] (fits 21-bit VisBuffer refIdx).
+  // Glass (2) uses [2 * maxVisible, 3 * maxVisible) via phaseHzbState[7u] so cross-phase totals never overflow.
+  let regionBase = select(0u, 2u * maxVisible, isGlass);
+  let regionLimit = select(2u * maxVisible, maxVisible, isGlass);
+  var first = regionBase;
+  var safeCount = 0u;
   if (count != 0u) {
-    first = atomicAdd(&phaseHzbState[5u], count);
+    var relFirst = 0u;
+    if (isGlass) {
+      relFirst = atomicAdd(&phaseHzbState[7u], count);
+    } else {
+      relFirst = atomicAdd(&phaseHzbState[5u], count);
+    }
+    if (relFirst < regionLimit) {
+      safeCount = min(count, regionLimit - relFirst);
+      first = regionBase + relFirst;
+    }
+  }
+  if (safeCount != count) {
+    atomicStore(&phaseHzbState[countWord], safeCount);
   }
   let phaseBin = phase * totalBins + bin;
   binWords[phaseBin] = first;
@@ -69,7 +88,7 @@ fn emitBinIndirect(phase: u32, bin: u32, totalBins: u32, maxBins: u32) {
   let triCap = select(select(32u, 64u, band == 1u), 128u, band == 2u);
   let argWord = phaseBin * 4u;
   indirectArgs[argWord] = triCap * 3u;
-  indirectArgs[argWord + 1u] = count;
+  indirectArgs[argWord + 1u] = safeCount;
   indirectArgs[argWord + 2u] = phaseBin << 9u;
   indirectArgs[argWord + 3u] = 0u;
 }
@@ -85,10 +104,18 @@ fn scatterItem(phase: u32, aWord: u32) {
   if (bin >= hzbParams.info0.x) {
     return;
   }
-  let cursor = atomicAdd(&phaseHzbState[16u + (phase * 2u + 1u) * hzbParams.info0.y + bin], 1u);
+  let maxBins = hzbParams.info0.y;
+  let maxCount = atomicLoad(&phaseHzbState[16u + phase * 2u * maxBins + bin]);
+  let cursor = atomicAdd(&phaseHzbState[16u + (phase * 2u + 1u) * maxBins + bin], 1u);
+  if (cursor >= maxCount) {
+    return;
+  }
   let phaseBin = phase * hzbParams.info0.x + bin;
   let dst = binWords[phaseBin] + cursor;
-  binnedRefs[dst] = item;
+  let totalCap = hzbParams.info0.z * 3u;
+  if (dst < totalCap) {
+    binnedRefs[dst] = item;
+  }
 }
 
 @compute @workgroup_size(64)
@@ -133,7 +160,7 @@ fn allocatePhaseBins(
     return;
   }
 
-  emitBinIndirect(phase, bin, totalBins, maxBins);
+  emitBinIndirect(phase, bin, totalBins, maxBins, maxVisible);
 }
 
 @compute @workgroup_size(64)
@@ -184,9 +211,9 @@ fn allocatePostAndGlassBins(
     return;
   }
 
-  emitBinIndirect(1u, bin, totalBins, maxBins);
+  emitBinIndirect(1u, bin, totalBins, maxBins, maxVisible);
   if (hasGlass) {
-    emitBinIndirect(2u, bin, totalBins, maxBins);
+    emitBinIndirect(2u, bin, totalBins, maxBins, maxVisible);
   }
 }
 

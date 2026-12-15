@@ -16,8 +16,8 @@ import vertexTransformCode from './shaders/gltfFeatureVertexTransform.wgsl';
 
 const STAGE_COMPUTE = 4;
 const UNIFORM_STRIDE = 256;
-const MAX_MODELS_PER_PASS = 64;
-const MAX_DRAWS_PER_PASS = 256;
+const INITIAL_MODELS_CAPACITY = 64;
+const INITIAL_DRAWS_CAPACITY = 256;
 const BOUNDS_WORDS_PER_FEATURE = 8;
 const COMP_FRAME_FLOATS = 32;
 const MANUAL_RECORD_WORDS = 16;
@@ -50,6 +50,8 @@ interface DrawGpuBinding {
   readonly dstPositions: GPUBuffer;
   /** FeatureId -> localId mapping for EXT_mesh_features draws. */
   readonly featureIdToLocal: Map<number, number> | undefined;
+  vertexBindGroup?: GPUBindGroup | undefined;
+  cachedVertexUniformBuffer?: GPUBuffer | undefined;
 }
 
 interface ModelGpuTransformState {
@@ -65,7 +67,24 @@ interface ModelGpuTransformState {
   writeParity: 0 | 1;
   hasWrittenOnce: boolean;
   needsCompute: boolean;
-  compFramesKey: string;
+  compFramesUploaded: boolean;
+  lastOriginX: number;
+  lastOriginY: number;
+  lastOriginZ: number;
+  lastUpX: number;
+  lastUpY: number;
+  lastUpZ: number;
+  computeBindGroup?: GPUBindGroup | undefined;
+  cachedManualBuffer?: GPUBuffer | undefined;
+  cachedComputeUniformBuffer?: GPUBuffer | undefined;
+}
+
+interface PendingGltfTransformCommit {
+  readonly reduceCommits: readonly ModelGpuTransformState[];
+  readonly computeCommits: readonly {
+    readonly state: ModelGpuTransformState;
+    readonly nextWriteParity: 0 | 1;
+  }[];
 }
 
 function explodeModeIndex(mode: ModelExplodeMode): number {
@@ -94,15 +113,39 @@ export class GltfFeatureTransformPass {
   private _vertexUniformBuffer!: GPUBuffer;
   private _dummyU32Buffer!: GPUBuffer;
 
-  private readonly _reduceUniformWords = new Uint32Array((MAX_DRAWS_PER_PASS * UNIFORM_STRIDE) / 4);
-  private readonly _computeUniformWords = new Uint32Array((MAX_MODELS_PER_PASS * UNIFORM_STRIDE) / 4);
-  private readonly _computeUniformFloats = new Float32Array(this._computeUniformWords.buffer);
-  private readonly _vertexUniformWords = new Uint32Array((MAX_DRAWS_PER_PASS * UNIFORM_STRIDE) / 4);
+  private _reduceUniformCapacity = INITIAL_DRAWS_CAPACITY;
+  private _computeUniformCapacity = INITIAL_MODELS_CAPACITY;
+  private _vertexUniformCapacity = INITIAL_DRAWS_CAPACITY;
+  private _reduceUniformWords = new Uint32Array((INITIAL_DRAWS_CAPACITY * UNIFORM_STRIDE) / 4);
+  private _computeUniformWords = new Uint32Array((INITIAL_MODELS_CAPACITY * UNIFORM_STRIDE) / 4);
+  private _computeUniformFloats = new Float32Array(this._computeUniformWords.buffer);
+  private _vertexUniformWords = new Uint32Array((INITIAL_DRAWS_CAPACITY * UNIFORM_STRIDE) / 4);
 
   private readonly _models = new Map<number, ModelGpuTransformState>();
   private readonly _pendingRelease: GPUBuffer[] = [];
-  private _lastExplodeKey = '';
+  private _pendingCommit: PendingGltfTransformCommit | undefined;
+  private _hasExplodeSnapshot = false;
+  private _lastExplodeEnabled = false;
+  private _lastExplodeMode = '';
+  private _lastExplodeProgress = 0;
+  private _lastExplodeRadius = 0;
+  private _lastExplodeSpin = 0;
+  private _lastExplodeScale = 1;
+  private _lastLayerScale = 0;
+  private _lastExplodeOriginX = 0;
+  private _lastExplodeOriginY = 0;
+  private _lastExplodeOriginZ = 0;
+  private _lastExplodeModelIds: readonly number[] | undefined;
   private _destroyed = false;
+
+  private readonly _scratchToReduce: ModelGpuTransformState[] = [];
+  private readonly _scratchToCompute: ModelGpuTransformState[] = [];
+  private readonly _scratchReduceDispatches: {
+    state: ModelGpuTransformState;
+    isInit: boolean;
+    db?: DrawGpuBinding | undefined;
+  }[] = [];
+  private readonly _scratchDrawJobs: { state: ModelGpuTransformState; db: DrawGpuBinding }[] = [];
 
   private readonly _tmpMat3 = new Matrix3();
   private readonly _tmpInvMat3 = new Matrix3();
@@ -231,17 +274,17 @@ export class GltfFeatureTransformPass {
 
     this._reduceUniformBuffer = b.createBufferResource({
       label: 'gltf feature bounds reduce uniforms',
-      size: MAX_DRAWS_PER_PASS * UNIFORM_STRIDE,
+      size: this._reduceUniformCapacity * UNIFORM_STRIDE,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this._computeUniformBuffer = b.createBufferResource({
       label: 'gltf feature transform compute uniforms',
-      size: MAX_MODELS_PER_PASS * UNIFORM_STRIDE,
+      size: this._computeUniformCapacity * UNIFORM_STRIDE,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this._vertexUniformBuffer = b.createBufferResource({
       label: 'gltf feature vertex transform uniforms',
-      size: MAX_DRAWS_PER_PASS * UNIFORM_STRIDE,
+      size: this._vertexUniformCapacity * UNIFORM_STRIDE,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this._dummyU32Buffer = b.createBufferResource({
@@ -368,7 +411,13 @@ export class GltfFeatureTransformPass {
       writeParity: 0,
       hasWrittenOnce: false,
       needsCompute: true,
-      compFramesKey: '',
+      compFramesUploaded: false,
+      lastOriginX: 0,
+      lastOriginY: 0,
+      lastOriginZ: 0,
+      lastUpX: 0,
+      lastUpY: 0,
+      lastUpZ: 1,
     };
     this._models.set(modelId, state);
     this.syncDrawPositions(modelId);
@@ -508,7 +557,7 @@ export class GltfFeatureTransformPass {
   invalidateModelPlacement(modelId: number): void {
     const state = this._models.get(modelId);
     if (state !== undefined) {
-      state.compFramesKey = '';
+      state.compFramesUploaded = false;
       state.needsCompute = true;
     }
   }
@@ -526,53 +575,110 @@ export class GltfFeatureTransformPass {
     }
     const device = this._backend.device;
     const safeLayerScale = Math.max(0.5, layerHeightScale);
-    const explodeKey =
-      explode === undefined || !explode.enabled
-        ? 'off'
-        : `${explode.mode}:${explode.progress}:${explode.radius}:${explode.spin}:${explode.scale}:${safeLayerScale.toFixed(2)}:${originEcef[0].toFixed(2)},${originEcef[1].toFixed(2)},${originEcef[2].toFixed(2)}:${explode.modelIds?.join(',') ?? '*'}`;
-    if (explodeKey !== this._lastExplodeKey) {
-      this._lastExplodeKey = explodeKey;
+    const explodeEnabled = explode !== undefined && explode.enabled;
+    const explodeMode = explodeEnabled ? explode.mode : '';
+    const explodeProgress = explodeEnabled ? explode.progress : 0;
+    const explodeRadius = explodeEnabled ? explode.radius : 0;
+    const explodeSpin = explodeEnabled ? explode.spin : 0;
+    const explodeScale = explodeEnabled ? explode.scale : 1;
+    const explodeIds = explodeEnabled ? explode.modelIds : undefined;
+    let explodeChanged =
+      !this._hasExplodeSnapshot ||
+      explodeEnabled !== this._lastExplodeEnabled ||
+      explodeMode !== this._lastExplodeMode ||
+      explodeProgress !== this._lastExplodeProgress ||
+      explodeRadius !== this._lastExplodeRadius ||
+      explodeSpin !== this._lastExplodeSpin ||
+      explodeScale !== this._lastExplodeScale ||
+      safeLayerScale !== this._lastLayerScale ||
+      originEcef[0] !== this._lastExplodeOriginX ||
+      originEcef[1] !== this._lastExplodeOriginY ||
+      originEcef[2] !== this._lastExplodeOriginZ;
+    if (!explodeChanged && explodeIds !== this._lastExplodeModelIds) {
+      if (
+        explodeIds === undefined ||
+        this._lastExplodeModelIds === undefined ||
+        explodeIds.length !== this._lastExplodeModelIds.length
+      ) {
+        explodeChanged = true;
+      } else {
+        for (let i = 0; i < explodeIds.length; i++) {
+          if (explodeIds[i] !== this._lastExplodeModelIds[i]) {
+            explodeChanged = true;
+            break;
+          }
+        }
+      }
+    }
+    if (explodeChanged) {
+      this._hasExplodeSnapshot = true;
+      this._lastExplodeEnabled = explodeEnabled;
+      this._lastExplodeMode = explodeMode;
+      this._lastExplodeProgress = explodeProgress;
+      this._lastExplodeRadius = explodeRadius;
+      this._lastExplodeSpin = explodeSpin;
+      this._lastExplodeScale = explodeScale;
+      this._lastLayerScale = safeLayerScale;
+      this._lastExplodeOriginX = originEcef[0];
+      this._lastExplodeOriginY = originEcef[1];
+      this._lastExplodeOriginZ = originEcef[2];
+      this._lastExplodeModelIds = explodeIds === undefined ? undefined : explodeIds.slice();
       for (const state of this._models.values()) {
         state.needsCompute = true;
       }
     }
 
-    const originKey = `${originEcef[0].toFixed(2)},${originEcef[1].toFixed(2)},${originEcef[2].toFixed(2)}|${upEcef[0].toFixed(4)},${upEcef[1].toFixed(4)},${upEcef[2].toFixed(4)}`;
-    const toReduce: ModelGpuTransformState[] = [];
-    const toCompute: ModelGpuTransformState[] = [];
+    const toReduce = this._scratchToReduce;
+    const toCompute = this._scratchToCompute;
+    toReduce.length = 0;
+    toCompute.length = 0;
 
     for (const state of this._models.values()) {
-      if (state.compFramesKey !== originKey) {
+      if (
+        !state.compFramesUploaded ||
+        state.lastOriginX !== originEcef[0] ||
+        state.lastOriginY !== originEcef[1] ||
+        state.lastOriginZ !== originEcef[2] ||
+        state.lastUpX !== upEcef[0] ||
+        state.lastUpY !== upEcef[1] ||
+        state.lastUpZ !== upEcef[2]
+      ) {
         this._uploadDrawFrames(state, originEcef, upEcef);
-        state.compFramesKey = originKey;
+        state.compFramesUploaded = true;
+        state.lastOriginX = originEcef[0];
+        state.lastOriginY = originEcef[1];
+        state.lastOriginZ = originEcef[2];
+        state.lastUpX = upEcef[0];
+        state.lastUpY = upEcef[1];
+        state.lastUpZ = upEcef[2];
         state.needsCompute = true;
       }
       if (!state.boundsReduced) {
         toReduce.push(state);
-        state.needsCompute = true;
       }
-      if (state.needsCompute) {
+      if (!state.boundsReduced || state.needsCompute) {
         toCompute.push(state);
       }
     }
 
-    // 1. One-time GPU per-feature bounds/centroid reduction per newly active glTF model.
+    const reduceCommits: ModelGpuTransformState[] = [];
+    const computeCommits: { state: ModelGpuTransformState; nextWriteParity: 0 | 1 }[] = [];
+
+    // 1. One-time GPU per-feature bounds/centroid reduction per newly active glTF model (unbounded, transactional).
     if (toReduce.length > 0) {
       const strideWords = UNIFORM_STRIDE / 4;
-      const dispatches: {
-        state: ModelGpuTransformState;
-        isInit: boolean;
-        db?: DrawGpuBinding;
-      }[] = [];
-      for (const state of toReduce) {
+      const dispatches = this._scratchReduceDispatches;
+      dispatches.length = 0;
+      for (let i = 0; i < toReduce.length; i++) {
+        const state = toReduce[i]!;
         dispatches.push({ state, isInit: true });
-        for (const db of state.draws) {
-          dispatches.push({ state, isInit: false, db });
+        for (let d = 0; d < state.draws.length; d++) {
+          dispatches.push({ state, isInit: false, db: state.draws[d]! });
         }
-        state.boundsReduced = true;
+        reduceCommits.push(state);
       }
-      const limit = Math.min(MAX_DRAWS_PER_PASS, dispatches.length);
-      for (let i = 0; i < limit; i++) {
+      this._ensureReduceUniformCapacity(dispatches.length);
+      for (let i = 0; i < dispatches.length; i++) {
         const d = dispatches[i]!;
         const w = i * strideWords;
         if (d.isInit) {
@@ -590,9 +696,15 @@ export class GltfFeatureTransformPass {
           this._reduceUniformWords[w + 4] = db.constLocalId >>> 0;
         }
       }
-      device.queue.writeBuffer(this._reduceUniformBuffer, 0, this._reduceUniformWords, 0, limit * strideWords);
+      device.queue.writeBuffer(
+        this._reduceUniformBuffer,
+        0,
+        this._reduceUniformWords,
+        0,
+        dispatches.length * strideWords
+      );
       const pass = encoder.beginComputePass({ label: 'gltf.featureBoundsReduce' });
-      for (let i = 0; i < limit; i++) {
+      for (let i = 0; i < dispatches.length; i++) {
         const d = dispatches[i]!;
         const srcPos = d.isInit ? d.state.draws[0]!.draw.geometry.positions : d.db!.draw.geometry.positions;
         const vertIds = d.isInit
@@ -619,15 +731,19 @@ export class GltfFeatureTransformPass {
         }
       }
       pass.end();
+      dispatches.length = 0;
     }
 
     if (toCompute.length === 0) {
+      this._pendingCommit =
+        reduceCommits.length > 0 ? { reduceCommits, computeCommits } : undefined;
+      toReduce.length = 0;
       return false;
     }
 
-    // 2. Compute per-feature 3x4 affine matrices on GPU (same compute shader as Unified Nanite!).
+    // 2. Compute per-feature 3x4 affine matrices on GPU (unbounded, transactional; reuses Nanite compute kernel).
     const strideWords = UNIFORM_STRIDE / 4;
-    const modelLimit = Math.min(MAX_MODELS_PER_PASS, toCompute.length);
+    this._ensureComputeUniformCapacity(toCompute.length);
     const explodeActive = explode !== undefined && explode.enabled;
     const modeIdx = explodeActive ? explodeModeIndex(explode.mode) : 0;
     const progress = explodeActive ? explode.progress : 0;
@@ -635,7 +751,7 @@ export class GltfFeatureTransformPass {
     const spin = explodeActive ? explode.spin : 0;
     const targetScale = explodeActive ? explode.scale : 1;
 
-    for (let i = 0; i < modelLimit; i++) {
+    for (let i = 0; i < toCompute.length; i++) {
       const state = toCompute[i]!;
       const modelExplodes =
         explodeActive && (explode.modelIds === undefined || explode.modelIds.includes(state.modelId));
@@ -666,47 +782,54 @@ export class GltfFeatureTransformPass {
       this._computeUniformFloats[w + 14] = 0;
       this._computeUniformFloats[w + 15] = safeLayerScale;
 
-      state.writeParity = writeParity;
-      state.hasWrittenOnce = true;
-      state.needsCompute = false;
+      computeCommits.push({ state, nextWriteParity: writeParity });
     }
     device.queue.writeBuffer(
       this._computeUniformBuffer,
       0,
       this._computeUniformWords,
       0,
-      modelLimit * strideWords
+      toCompute.length * strideWords
     );
 
     const matPass = encoder.beginComputePass({ label: 'gltf.featureTransformCompute' });
     matPass.setPipeline(this._computeTransformsPipeline.pipeline!);
-    for (let i = 0; i < modelLimit; i++) {
+    for (let i = 0; i < toCompute.length; i++) {
       const state = toCompute[i]!;
-      const bg = device.createBindGroup({
-        layout: this._computeLayout.layout,
-        entries: [
-          { binding: 0, resource: { buffer: this._computeUniformBuffer, offset: 0, size: 64 } },
-          { binding: 1, resource: { buffer: state.boundsBuffer } },
-          { binding: 2, resource: { buffer: state.compFramesBuffer } },
-          { binding: 3, resource: { buffer: state.manualBuffer } },
-          { binding: 4, resource: { buffer: state.transformTableBuffer } },
-        ],
-      });
-      matPass.setBindGroup(0, bg, [i * UNIFORM_STRIDE]);
+      if (
+        state.computeBindGroup === undefined ||
+        state.cachedManualBuffer !== state.manualBuffer ||
+        state.cachedComputeUniformBuffer !== this._computeUniformBuffer
+      ) {
+        state.computeBindGroup = device.createBindGroup({
+          layout: this._computeLayout.layout,
+          entries: [
+            { binding: 0, resource: { buffer: this._computeUniformBuffer, offset: 0, size: 64 } },
+            { binding: 1, resource: { buffer: state.boundsBuffer } },
+            { binding: 2, resource: { buffer: state.compFramesBuffer } },
+            { binding: 3, resource: { buffer: state.manualBuffer } },
+            { binding: 4, resource: { buffer: state.transformTableBuffer } },
+          ],
+        });
+        state.cachedManualBuffer = state.manualBuffer;
+        state.cachedComputeUniformBuffer = this._computeUniformBuffer;
+      }
+      matPass.setBindGroup(0, state.computeBindGroup, [i * UNIFORM_STRIDE]);
       matPass.dispatchWorkgroups(Math.ceil(state.localCount / 64), 1, 1);
     }
     matPass.end();
 
-    // 3. Transform glTF vertex positions on GPU into per-draw storage+vertex buffers.
-    const drawJobs: { state: ModelGpuTransformState; db: DrawGpuBinding }[] = [];
-    for (let i = 0; i < modelLimit; i++) {
+    // 3. Transform glTF vertex positions on GPU into per-draw storage+vertex buffers (unbounded).
+    const drawJobs = this._scratchDrawJobs;
+    drawJobs.length = 0;
+    for (let i = 0; i < toCompute.length; i++) {
       const state = toCompute[i]!;
-      for (const db of state.draws) {
-        drawJobs.push({ state, db });
+      for (let d = 0; d < state.draws.length; d++) {
+        drawJobs.push({ state, db: state.draws[d]! });
       }
     }
-    const drawLimit = Math.min(MAX_DRAWS_PER_PASS, drawJobs.length);
-    for (let i = 0; i < drawLimit; i++) {
+    this._ensureVertexUniformCapacity(drawJobs.length);
+    for (let i = 0; i < drawJobs.length; i++) {
       const { state, db } = drawJobs[i]!;
       const w = i * strideWords;
       this._vertexUniformWords[w] = db.draw.geometry.vertexCount >>> 0;
@@ -723,41 +846,123 @@ export class GltfFeatureTransformPass {
       0,
       this._vertexUniformWords,
       0,
-      drawLimit * strideWords
+      drawJobs.length * strideWords
     );
 
     const vtxPass = encoder.beginComputePass({ label: 'gltf.featureVertexTransform' });
     vtxPass.setPipeline(this._transformVerticesPipeline.pipeline!);
-    for (let i = 0; i < drawLimit; i++) {
+    for (let i = 0; i < drawJobs.length; i++) {
       const { state, db } = drawJobs[i]!;
-      const bg = device.createBindGroup({
-        layout: this._vertexLayout.layout,
-        entries: [
-          { binding: 0, resource: { buffer: this._vertexUniformBuffer, offset: 0, size: 32 } },
-          { binding: 1, resource: { buffer: db.draw.geometry.positions } },
-          { binding: 2, resource: { buffer: db.vertexLocalIdsBuffer ?? this._dummyU32Buffer } },
-          { binding: 3, resource: { buffer: state.transformTableBuffer } },
-          { binding: 4, resource: { buffer: db.dstPositions } },
-        ],
-      });
-      vtxPass.setBindGroup(0, bg, [i * UNIFORM_STRIDE]);
+      if (
+        db.vertexBindGroup === undefined ||
+        db.cachedVertexUniformBuffer !== this._vertexUniformBuffer
+      ) {
+        db.vertexBindGroup = device.createBindGroup({
+          layout: this._vertexLayout.layout,
+          entries: [
+            { binding: 0, resource: { buffer: this._vertexUniformBuffer, offset: 0, size: 32 } },
+            { binding: 1, resource: { buffer: db.draw.geometry.positions } },
+            { binding: 2, resource: { buffer: db.vertexLocalIdsBuffer ?? this._dummyU32Buffer } },
+            { binding: 3, resource: { buffer: state.transformTableBuffer } },
+            { binding: 4, resource: { buffer: db.dstPositions } },
+          ],
+        });
+        db.cachedVertexUniformBuffer = this._vertexUniformBuffer;
+      }
+      vtxPass.setBindGroup(0, db.vertexBindGroup, [i * UNIFORM_STRIDE]);
       const vc = db.draw.geometry.vertexCount;
       if (vc > 0) {
         vtxPass.dispatchWorkgroups(Math.ceil(vc / 64), 1, 1);
       }
     }
     vtxPass.end();
+
+    this._pendingCommit = { reduceCommits, computeCommits };
+    drawJobs.length = 0;
+    toReduce.length = 0;
+    toCompute.length = 0;
     return true;
   }
 
-  settle(): void {
-    if (this._pendingRelease.length === 0) {
+  /** Commit or roll back encoded glTF reduction/parity state once frame submission settles. */
+  settle(submitted = true): void {
+    const commit = this._pendingCommit;
+    this._pendingCommit = undefined;
+    if (submitted && commit !== undefined) {
+      for (let i = 0; i < commit.reduceCommits.length; i++) {
+        commit.reduceCommits[i]!.boundsReduced = true;
+      }
+      for (let i = 0; i < commit.computeCommits.length; i++) {
+        const c = commit.computeCommits[i]!;
+        c.state.writeParity = c.nextWriteParity;
+        c.state.hasWrittenOnce = true;
+        c.state.needsCompute = false;
+      }
+    }
+    if ((submitted || this._destroyed) && this._pendingRelease.length > 0) {
+      for (const buf of this._pendingRelease) {
+        this._backend.releaseBufferResource(buf);
+      }
+      this._pendingRelease.length = 0;
+    }
+  }
+
+  private _ensureReduceUniformCapacity(required: number): void {
+    if (required <= this._reduceUniformCapacity) {
       return;
     }
-    for (const buf of this._pendingRelease) {
-      this._backend.releaseBufferResource(buf);
+    let nextCap = this._reduceUniformCapacity;
+    while (nextCap < required) {
+      nextCap *= 2;
     }
-    this._pendingRelease.length = 0;
+    const nextBuf = this._backend.createBufferResource({
+      label: 'gltf feature bounds reduce uniforms',
+      size: nextCap * UNIFORM_STRIDE,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this._pendingRelease.push(this._reduceUniformBuffer);
+    this._reduceUniformBuffer = nextBuf;
+    this._reduceUniformCapacity = nextCap;
+    this._reduceUniformWords = new Uint32Array((nextCap * UNIFORM_STRIDE) / 4);
+  }
+
+  private _ensureComputeUniformCapacity(required: number): void {
+    if (required <= this._computeUniformCapacity) {
+      return;
+    }
+    let nextCap = this._computeUniformCapacity;
+    while (nextCap < required) {
+      nextCap *= 2;
+    }
+    const nextBuf = this._backend.createBufferResource({
+      label: 'gltf feature transform compute uniforms',
+      size: nextCap * UNIFORM_STRIDE,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this._pendingRelease.push(this._computeUniformBuffer);
+    this._computeUniformBuffer = nextBuf;
+    this._computeUniformCapacity = nextCap;
+    this._computeUniformWords = new Uint32Array((nextCap * UNIFORM_STRIDE) / 4);
+    this._computeUniformFloats = new Float32Array(this._computeUniformWords.buffer);
+  }
+
+  private _ensureVertexUniformCapacity(required: number): void {
+    if (required <= this._vertexUniformCapacity) {
+      return;
+    }
+    let nextCap = this._vertexUniformCapacity;
+    while (nextCap < required) {
+      nextCap *= 2;
+    }
+    const nextBuf = this._backend.createBufferResource({
+      label: 'gltf feature vertex transform uniforms',
+      size: nextCap * UNIFORM_STRIDE,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this._pendingRelease.push(this._vertexUniformBuffer);
+    this._vertexUniformBuffer = nextBuf;
+    this._vertexUniformCapacity = nextCap;
+    this._vertexUniformWords = new Uint32Array((nextCap * UNIFORM_STRIDE) / 4);
   }
 
   destroy(): void {

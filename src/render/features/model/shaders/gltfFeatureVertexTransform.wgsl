@@ -21,7 +21,10 @@ fn transformGltfVertices(@builtin(global_invocation_id) gid: vec3u) {
   let pBase = vid * 3u;
   let pos = vec3f(srcPositions[pBase], srcPositions[pBase + 1u], srcPositions[pBase + 2u]);
   let hasVertIds = (vp.info.w & 1u) != 0u;
-  let localId = select(vp.extra.x, vertexLocalIds[vid], hasVertIds);
+  var localId = vp.extra.x;
+  if (hasVertIds) {
+    localId = vertexLocalIds[vid];
+  }
   let matBase = vp.extra.y;
   let hdrFlags = transformTable[matBase];
   let matLocalCount = transformTable[matBase + 1u];

@@ -51,22 +51,20 @@ interface PendingReduceEntry {
   readonly ownerHandle?: ResidentPageHandle | undefined;
 }
 
-interface PendingTransformCommit {
-  readonly reduceCommits: {
-    readonly tile: TileGpuTransformState;
-    readonly didInit: boolean;
-    readonly consumedCount: number;
-  }[];
-  readonly computeCommits: {
-    readonly tile: TileGpuTransformState;
-    readonly nextWriteParity: 0 | 1;
-    readonly nextHasWrittenOnce: boolean;
-    readonly nextForceBothParities: boolean;
-    readonly nextNeedsStreamingRefresh: boolean;
-    readonly nextNeedsCompute: boolean;
-    readonly nextStalePrev: boolean;
-  }[];
-  readonly refitCommits: readonly TileGpuTransformState[];
+interface PendingReduceCommit {
+  readonly tile: TileGpuTransformState;
+  readonly didInit: boolean;
+  readonly consumedCount: number;
+}
+
+interface PendingComputeCommit {
+  readonly tile: TileGpuTransformState;
+  readonly nextWriteParity: 0 | 1;
+  readonly nextHasWrittenOnce: boolean;
+  readonly nextForceBothParities: boolean;
+  readonly nextNeedsStreamingRefresh: boolean;
+  readonly nextNeedsCompute: boolean;
+  readonly nextStalePrev: boolean;
 }
 
 export interface NaniteComponentFrameInput {
@@ -127,6 +125,20 @@ interface TileGpuTransformState {
   refitInternalHeightSpans: { readonly start: number; readonly count: number }[];
   refitTopologyDirty: boolean;
   needsRefit: boolean;
+  refitLeafBindGroup?: GPUBindGroup | undefined;
+  cachedRefitLeafUniformBuf?: GPUBuffer | undefined;
+  cachedRefitLeafStaticBuf?: GPUBuffer | undefined;
+  cachedRefitLeafPoolBuf?: GPUBuffer | undefined;
+  cachedRefitLeafJobsBuf?: GPUBuffer | undefined;
+  cachedRefitLeafEdgesBuf?: GPUBuffer | undefined;
+  cachedRefitLeafDynBuf?: GPUBuffer | undefined;
+  refitInternalBindGroup?: GPUBindGroup | undefined;
+  cachedRefitIntUniformBuf?: GPUBuffer | undefined;
+  cachedRefitIntStaticBuf?: GPUBuffer | undefined;
+  cachedRefitIntPoolBuf?: GPUBuffer | undefined;
+  cachedRefitIntJobsBuf?: GPUBuffer | undefined;
+  cachedRefitIntEdgesBuf?: GPUBuffer | undefined;
+  cachedRefitIntDynBuf?: GPUBuffer | undefined;
 }
 
 function _buildRefitResourceTopology(reg: NaniteRefitResourceRegistration): StoredRefitResource {
@@ -280,7 +292,25 @@ export class NaniteFeatureTransformPass {
   private _computeUniformFloats = new Float32Array(this._computeUniformWords.buffer);
   private _refitUniformWords = new Uint32Array((INITIAL_REFIT_SLICE_CAPACITY * UNIFORM_STRIDE) / 4);
   private readonly _pendingRelease: ManagedBufferBacking[] = [];
-  private _pendingCommit: PendingTransformCommit | undefined;
+  private readonly _pendingReduceCommits: PendingReduceCommit[] = [];
+  private readonly _pendingComputeCommits: PendingComputeCommit[] = [];
+  private readonly _pendingRefitCommits: TileGpuTransformState[] = [];
+  private readonly _scratchReduceJobs: {
+    tile: TileGpuTransformState;
+    didInit: boolean;
+    rawCount: number;
+    clusters: PendingReduceEntry[];
+  }[] = [];
+  private readonly _scratchComputeTiles: {
+    tile: TileGpuTransformState;
+    kind: 'change' | 'stream' | 'settle';
+  }[] = [];
+  private _scratchLeafSliceIdx = new Uint32Array(16);
+  private readonly _scratchInternalDispatches: {
+    tile: TileGpuTransformState;
+    slice: number;
+    count: number;
+  }[] = [];
 
   private readonly _tiles = new Map<string, TileGpuTransformState>();
   private _lastPoolGrowRev = -1;
@@ -896,16 +926,13 @@ export class NaniteFeatureTransformPass {
       }
     }
 
-    const reduceCommits: PendingTransformCommit['reduceCommits'] = [];
-    const computeCommits: PendingTransformCommit['computeCommits'] = [];
+    this._pendingReduceCommits.length = 0;
+    this._pendingComputeCommits.length = 0;
+    this._pendingRefitCommits.length = 0;
 
     // 2. On-demand GPU bounds init & reduction for newly bound live MZFT clusters (transactional, unbounded slices).
-    const reduceJobs: {
-      tile: TileGpuTransformState;
-      didInit: boolean;
-      rawCount: number;
-      clusters: PendingReduceEntry[];
-    }[] = [];
+    const reduceJobs = this._scratchReduceJobs;
+    reduceJobs.length = 0;
     let totalClusters = 0;
     for (const tile of this._tiles.values()) {
       if (!tile.boundsInitialized || tile.pendingReduce.length > 0) {
@@ -1013,7 +1040,7 @@ export class NaniteFeatureTransformPass {
             itemCount: 0,
           });
         }
-        reduceCommits.push({
+        this._pendingReduceCommits.push({
           tile: job.tile,
           didInit: job.didInit,
           consumedCount: job.rawCount,
@@ -1090,10 +1117,12 @@ export class NaniteFeatureTransformPass {
         }
         pass.end();
       }
+      reduceJobs.length = 0;
     }
 
     // 3. Encode GPU per-feature matrix compute pass for ALL dirty/streaming/settling tiles (unbounded, transactional).
-    const computeTiles: { tile: TileGpuTransformState; kind: 'change' | 'stream' | 'settle' }[] = [];
+    const computeTiles = this._scratchComputeTiles;
+    computeTiles.length = 0;
     for (const tile of this._tiles.values()) {
       if (tile.needsCompute) {
         computeTiles.push({ tile, kind: 'change' });
@@ -1104,11 +1133,7 @@ export class NaniteFeatureTransformPass {
       }
     }
     if (computeTiles.length === 0) {
-      const refitCommits = this._encodeNodeBoundsRefit(encoder, pool, scene, computeTiles);
-      this._pendingCommit =
-        reduceCommits.length > 0 || refitCommits.length > 0
-          ? { reduceCommits, computeCommits, refitCommits }
-          : undefined;
+      this._encodeNodeBoundsRefit(encoder, pool, scene, computeTiles);
       return false;
     }
 
@@ -1145,7 +1170,16 @@ export class NaniteFeatureTransformPass {
       const writeBoth = tile.forceBothParities || !tile.hasWrittenOnce || kind !== 'change';
       const writeParity: 0 | 1 = writeBoth ? 0 : tile.writeParity === 0 ? 1 : 0;
       const prevValid = writeBoth ? 1 : tile.hasWrittenOnce ? 1 : 0;
-      const boundsReady = tile.boundsInitialized || reduceCommits.some((r) => r.tile === tile && r.didInit);
+      let boundsReady = tile.boundsInitialized;
+      if (!boundsReady) {
+        for (let r = 0; r < this._pendingReduceCommits.length; r++) {
+          const rc = this._pendingReduceCommits[r]!;
+          if (rc.tile === tile && rc.didInit) {
+            boundsReady = true;
+            break;
+          }
+        }
+      }
 
       const flags =
         (writeParity & 1) |
@@ -1175,7 +1209,7 @@ export class NaniteFeatureTransformPass {
       if (kind === 'change') {
         anyVisualChange = true;
       }
-      computeCommits.push({
+      this._pendingComputeCommits.push({
         tile,
         nextWriteParity: writeParity,
         nextHasWrittenOnce: true,
@@ -1229,8 +1263,8 @@ export class NaniteFeatureTransformPass {
     }
     pass.end();
 
-    const refitCommits = this._encodeNodeBoundsRefit(encoder, pool, scene, computeTiles);
-    this._pendingCommit = { reduceCommits, computeCommits, refitCommits };
+    this._encodeNodeBoundsRefit(encoder, pool, scene, computeTiles);
+    computeTiles.length = 0;
     return anyVisualChange;
   }
 
@@ -1239,9 +1273,9 @@ export class NaniteFeatureTransformPass {
     pool: NaniteFeatureStylePool,
     scene: NaniteSceneTable | undefined,
     computeTiles: readonly { readonly tile: TileGpuTransformState; readonly kind: 'change' | 'stream' | 'settle' }[]
-  ): TileGpuTransformState[] {
+  ): void {
     if (scene === undefined) {
-      return [];
+      return;
     }
     if (scene.dynNodeBoundsRevision !== this._lastDynBoundsRev) {
       this._lastDynBoundsRev = scene.dynNodeBoundsRevision;
@@ -1258,7 +1292,7 @@ export class NaniteFeatureTransformPass {
       }
     }
 
-    const refitTiles: TileGpuTransformState[] = [];
+    const refitTiles = this._pendingRefitCommits;
     for (const tile of this._tiles.values()) {
       if (tile.needsRefit && tile.refitResources.size > 0 && tile.refitEdgesBacking !== undefined) {
         if (tile.refitTopologyDirty) {
@@ -1271,7 +1305,7 @@ export class NaniteFeatureTransformPass {
       }
     }
     if (refitTiles.length === 0) {
-      return [];
+      return;
     }
 
     let maxHeightPasses = 0;
@@ -1308,13 +1342,16 @@ export class NaniteFeatureTransformPass {
     const strideWords = UNIFORM_STRIDE / 4;
     const hierarchyBase = scene.hierarchyBaseWord >>> 0;
     let sliceIdx = 0;
-    const leafSliceIdx = new Uint32Array(refitTiles.length);
-    const internalDispatches: {
-      readonly height: number;
-      readonly tile: TileGpuTransformState;
-      readonly slice: number;
-      readonly count: number;
-    }[] = [];
+    if (this._scratchLeafSliceIdx.length < refitTiles.length) {
+      let nextLen = this._scratchLeafSliceIdx.length;
+      while (nextLen < refitTiles.length) {
+        nextLen *= 2;
+      }
+      this._scratchLeafSliceIdx = new Uint32Array(nextLen);
+    }
+    const leafSliceIdx = this._scratchLeafSliceIdx;
+    const internalDispatches = this._scratchInternalDispatches;
+    internalDispatches.length = 0;
 
     for (let i = 0; i < refitTiles.length; i++) {
       const tile = refitTiles[i]!;
@@ -1345,7 +1382,7 @@ export class NaniteFeatureTransformPass {
         this._refitUniformWords[w + 5] = tile.localCount >>> 0;
         this._refitUniformWords[w + 6] = 0;
         this._refitUniformWords[w + 7] = 0;
-        internalDispatches.push({ height: h, tile, slice: sliceIdx++, count: span.count });
+        internalDispatches.push({ tile, slice: sliceIdx++, count: span.count });
       }
     }
 
@@ -1360,49 +1397,81 @@ export class NaniteFeatureTransformPass {
     pass.setPipeline(this._refitLeafPipeline.pipeline!);
     for (let i = 0; i < refitTiles.length; i++) {
       const tile = refitTiles[i]!;
-      const bg = device.createBindGroup({
-        layout: this._refitLayout.layout,
-        entries: [
-          { binding: 0, resource: { buffer: refitUniformBuf, offset: 0, size: 32 } },
-          { binding: 1, resource: { buffer: staticBuf } },
-          { binding: 2, resource: { buffer: tile.boundsBacking.resource.resource! } },
-          { binding: 3, resource: { buffer: poolBuf } },
-          { binding: 4, resource: { buffer: tile.refitLeafJobsBacking!.resource.resource! } },
-          { binding: 5, resource: { buffer: tile.refitEdgesBacking!.resource.resource! } },
-          { binding: 6, resource: { buffer: dynBuf } },
-        ],
-      });
-      pass.setBindGroup(0, bg, [leafSliceIdx[i]! * UNIFORM_STRIDE]);
+      const leafJobsBuf = tile.refitLeafJobsBacking!.resource.resource!;
+      const edgesBuf = tile.refitEdgesBacking!.resource.resource!;
+      if (
+        tile.refitLeafBindGroup === undefined ||
+        tile.cachedRefitLeafUniformBuf !== refitUniformBuf ||
+        tile.cachedRefitLeafStaticBuf !== staticBuf ||
+        tile.cachedRefitLeafPoolBuf !== poolBuf ||
+        tile.cachedRefitLeafJobsBuf !== leafJobsBuf ||
+        tile.cachedRefitLeafEdgesBuf !== edgesBuf ||
+        tile.cachedRefitLeafDynBuf !== dynBuf
+      ) {
+        tile.refitLeafBindGroup = device.createBindGroup({
+          layout: this._refitLayout.layout,
+          entries: [
+            { binding: 0, resource: { buffer: refitUniformBuf, offset: 0, size: 32 } },
+            { binding: 1, resource: { buffer: staticBuf } },
+            { binding: 2, resource: { buffer: tile.boundsBacking.resource.resource! } },
+            { binding: 3, resource: { buffer: poolBuf } },
+            { binding: 4, resource: { buffer: leafJobsBuf } },
+            { binding: 5, resource: { buffer: edgesBuf } },
+            { binding: 6, resource: { buffer: dynBuf } },
+          ],
+        });
+        tile.cachedRefitLeafUniformBuf = refitUniformBuf;
+        tile.cachedRefitLeafStaticBuf = staticBuf;
+        tile.cachedRefitLeafPoolBuf = poolBuf;
+        tile.cachedRefitLeafJobsBuf = leafJobsBuf;
+        tile.cachedRefitLeafEdgesBuf = edgesBuf;
+        tile.cachedRefitLeafDynBuf = dynBuf;
+      }
+      pass.setBindGroup(0, tile.refitLeafBindGroup, [leafSliceIdx[i]! * UNIFORM_STRIDE]);
       pass.dispatchWorkgroups(Math.ceil(tile.refitLeafJobCount / 64), 1, 1);
     }
 
     if (internalDispatches.length > 0) {
       pass.setPipeline(this._refitInternalPipeline.pipeline!);
-      const intGroups = new Map<TileGpuTransformState, GPUBindGroup>();
       for (let i = 0; i < internalDispatches.length; i++) {
         const d = internalDispatches[i]!;
-        let bg = intGroups.get(d.tile);
-        if (bg === undefined) {
-          bg = device.createBindGroup({
+        const tile = d.tile;
+        const intJobsBuf = tile.refitInternalJobsBacking!.resource.resource!;
+        const edgesBuf = tile.refitEdgesBacking!.resource.resource!;
+        if (
+          tile.refitInternalBindGroup === undefined ||
+          tile.cachedRefitIntUniformBuf !== refitUniformBuf ||
+          tile.cachedRefitIntStaticBuf !== staticBuf ||
+          tile.cachedRefitIntPoolBuf !== poolBuf ||
+          tile.cachedRefitIntJobsBuf !== intJobsBuf ||
+          tile.cachedRefitIntEdgesBuf !== edgesBuf ||
+          tile.cachedRefitIntDynBuf !== dynBuf
+        ) {
+          tile.refitInternalBindGroup = device.createBindGroup({
             layout: this._refitLayout.layout,
             entries: [
               { binding: 0, resource: { buffer: refitUniformBuf, offset: 0, size: 32 } },
               { binding: 1, resource: { buffer: staticBuf } },
-              { binding: 2, resource: { buffer: d.tile.boundsBacking.resource.resource! } },
+              { binding: 2, resource: { buffer: tile.boundsBacking.resource.resource! } },
               { binding: 3, resource: { buffer: poolBuf } },
-              { binding: 4, resource: { buffer: d.tile.refitInternalJobsBacking!.resource.resource! } },
-              { binding: 5, resource: { buffer: d.tile.refitEdgesBacking!.resource.resource! } },
+              { binding: 4, resource: { buffer: intJobsBuf } },
+              { binding: 5, resource: { buffer: edgesBuf } },
               { binding: 6, resource: { buffer: dynBuf } },
             ],
           });
-          intGroups.set(d.tile, bg);
+          tile.cachedRefitIntUniformBuf = refitUniformBuf;
+          tile.cachedRefitIntStaticBuf = staticBuf;
+          tile.cachedRefitIntPoolBuf = poolBuf;
+          tile.cachedRefitIntJobsBuf = intJobsBuf;
+          tile.cachedRefitIntEdgesBuf = edgesBuf;
+          tile.cachedRefitIntDynBuf = dynBuf;
         }
-        pass.setBindGroup(0, bg, [d.slice * UNIFORM_STRIDE]);
+        pass.setBindGroup(0, tile.refitInternalBindGroup, [d.slice * UNIFORM_STRIDE]);
         pass.dispatchWorkgroups(Math.ceil(d.count / 64), 1, 1);
       }
+      internalDispatches.length = 0;
     }
     pass.end();
-    return refitTiles;
   }
 
   private _rebuildTileRefitBuffers(tile: TileGpuTransformState): void {
@@ -1494,10 +1563,9 @@ export class NaniteFeatureTransformPass {
 
   /** Commit or roll back encoded parity/reduction state once frame submission settles. */
   settle(submitted = true): void {
-    const commit = this._pendingCommit;
-    this._pendingCommit = undefined;
-    if (submitted && commit !== undefined) {
-      for (const r of commit.reduceCommits) {
+    if (submitted) {
+      for (let i = 0; i < this._pendingReduceCommits.length; i++) {
+        const r = this._pendingReduceCommits[i]!;
         if (r.didInit) {
           r.tile.boundsInitialized = true;
         }
@@ -1505,7 +1573,8 @@ export class NaniteFeatureTransformPass {
           r.tile.pendingReduce.splice(0, Math.min(r.consumedCount, r.tile.pendingReduce.length));
         }
       }
-      for (const c of commit.computeCommits) {
+      for (let i = 0; i < this._pendingComputeCommits.length; i++) {
+        const c = this._pendingComputeCommits[i]!;
         c.tile.writeParity = c.nextWriteParity;
         c.tile.hasWrittenOnce = c.nextHasWrittenOnce;
         c.tile.forceBothParities = c.nextForceBothParities;
@@ -1513,10 +1582,13 @@ export class NaniteFeatureTransformPass {
         c.tile.needsCompute = c.nextNeedsCompute;
         c.tile.stalePrev = c.nextStalePrev;
       }
-      for (const rt of commit.refitCommits) {
-        rt.needsRefit = false;
+      for (let i = 0; i < this._pendingRefitCommits.length; i++) {
+        this._pendingRefitCommits[i]!.needsRefit = false;
       }
     }
+    this._pendingReduceCommits.length = 0;
+    this._pendingComputeCommits.length = 0;
+    this._pendingRefitCommits.length = 0;
     if ((submitted || this._destroyed) && this._pendingRelease.length > 0) {
       for (const backing of this._pendingRelease) {
         this._manager.releaseBacking(backing);

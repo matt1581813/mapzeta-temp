@@ -21,6 +21,7 @@ import {
   NANITE_HZB_STATE_HEADER_WORDS,
   NANITE_INDIRECT_RECORD_BYTES,
   NANITE_MAX_TRAVERSAL_DISPATCHES,
+  NANITE_MAX_VISIBLE_CAPACITY_PER_PHASE,
   NANITE_NODE_CULL_DEFAULT_GROUP_BUDGET,
   NANITE_NODE_QUEUE_PAYLOAD_WORDS,
   NANITE_PHASE_COUNT,
@@ -347,6 +348,11 @@ export class NaniteCullPipeline {
     ) {
       throw new RangeError('NaniteCullPipeline capacities and groupBudget must be positive integers.');
     }
+    if (visibleCap > NANITE_MAX_VISIBLE_CAPACITY_PER_PHASE) {
+      throw new RangeError(
+        `NaniteCullPipeline initialVisibleCapacity (${visibleCap}) exceeds 21-bit VisBuffer per-phase limit (${NANITE_MAX_VISIBLE_CAPACITY_PER_PHASE}).`
+      );
+    }
 
     const maxBins = options.maxBanks * NANITE_BINS_PER_BANK;
     const modules: ShaderModuleHandle[] = [];
@@ -671,7 +677,11 @@ export class NaniteCullPipeline {
         maxBins * NANITE_PHASE_COUNT * 4,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
       );
-      const binnedRefsBacking = alloc('nanite binned refs', visibleCap * 8, GPUBufferUsage.STORAGE);
+      const binnedRefsBacking = alloc(
+        'nanite binned refs',
+        visibleCap * NANITE_PHASE_COUNT * 8,
+        GPUBufferUsage.STORAGE
+      );
       const indirectArgsBacking = alloc(
         'nanite indirect args',
         (maxBins * NANITE_PHASE_COUNT + NANITE_DISPATCH_RECORD_COUNT) * NANITE_INDIRECT_RECORD_BYTES,
@@ -957,9 +967,15 @@ export class NaniteCullPipeline {
       return false;
     }
 
+    if (requiredVisible > NANITE_MAX_VISIBLE_CAPACITY_PER_PHASE) {
+      throw new RangeError(
+        `NaniteCullPipeline visibleCapacity (${requiredVisible}) exceeds 21-bit VisBuffer per-phase limit (${NANITE_MAX_VISIBLE_CAPACITY_PER_PHASE}).`
+      );
+    }
+
     let nextVisible = this._visibleCapacity;
     while (nextVisible < requiredVisible) {
-      nextVisible *= 2;
+      nextVisible = Math.min(nextVisible * 2, NANITE_MAX_VISIBLE_CAPACITY_PER_PHASE);
     }
     let nextNodes = this._nodeQueueCapacity;
     while (nextNodes < requiredNodes) {
@@ -994,7 +1010,7 @@ export class NaniteCullPipeline {
     };
 
     const nextBinned = growVisible
-      ? create('nanite binned refs', nextVisible * 8, GPUBufferUsage.STORAGE)
+      ? create('nanite binned refs', nextVisible * NANITE_PHASE_COUNT * 8, GPUBufferUsage.STORAGE)
       : undefined;
     const nextArena = create(
       'nanite work arena',

@@ -73,6 +73,8 @@ export class NaniteFeatureStylePool {
   private _dirtyPageMax = -1;
   private _highWaterWord = HEADER_WORDS;
   private readonly _gpuOwnedSpans = new Map<number, number>();
+  private readonly _cachedGpuSkips: { start: number; end: number }[] = [];
+  private _gpuSkipsDirty = false;
   private _pendingRelease: ManagedBufferBacking[] = [];
   private _needsFullUpload = true;
   private _bindingRevision = 0;
@@ -310,6 +312,7 @@ export class NaniteFeatureStylePool {
     const words = 4 + Math.max(1, localCount) * NANITE_FEATURE_TRANSFORM_STRIDE_WORDS;
     const off = this.allocateSpan(words);
     this._gpuOwnedSpans.set(off, words);
+    this._gpuSkipsDirty = true;
     return off;
   }
 
@@ -318,7 +321,9 @@ export class NaniteFeatureStylePool {
       return;
     }
     const words = 4 + Math.max(1, localCount) * NANITE_FEATURE_TRANSFORM_STRIDE_WORDS;
-    this._gpuOwnedSpans.delete(wordOffset);
+    if (this._gpuOwnedSpans.delete(wordOffset)) {
+      this._gpuSkipsDirty = true;
+    }
     this.freeSpan(wordOffset, words);
   }
 
@@ -451,15 +456,21 @@ export class NaniteFeatureStylePool {
    */
   flush(): void {
     this._requireAlive();
-    const totalWords = this._words.length;
-    let skips: { start: number; end: number }[] | undefined;
-    if (this._gpuOwnedSpans.size > 0) {
-      skips = [];
-      for (const [start, len] of this._gpuOwnedSpans) {
-        skips.push({ start, end: start + len });
-      }
-      skips.sort((a, b) => a.start - b.start);
+    if (!this._needsFullUpload && this._dirtyPageMin > this._dirtyPageMax) {
+      return;
     }
+    const totalWords = this._words.length;
+    if (this._gpuSkipsDirty) {
+      this._cachedGpuSkips.length = 0;
+      for (const [start, len] of this._gpuOwnedSpans) {
+        this._cachedGpuSkips.push({ start, end: start + len });
+      }
+      if (this._cachedGpuSkips.length > 1) {
+        this._cachedGpuSkips.sort((a, b) => a.start - b.start);
+      }
+      this._gpuSkipsDirty = false;
+    }
+    const skips = this._cachedGpuSkips.length > 0 ? this._cachedGpuSkips : undefined;
 
     if (this._needsFullUpload) {
       this._needsFullUpload = false;
@@ -474,10 +485,6 @@ export class NaniteFeatureStylePool {
       if (uploadEnd > 0) {
         this._uploadRangeExcludingSkips(0, uploadEnd, skips);
       }
-      return;
-    }
-
-    if (this._dirtyPageMin > this._dirtyPageMax) {
       return;
     }
 
@@ -592,6 +599,9 @@ export class NaniteFeatureStylePool {
       return;
     }
     this._destroyed = true;
+    this._gpuOwnedSpans.clear();
+    this._cachedGpuSkips.length = 0;
+    this._gpuSkipsDirty = false;
     this.settle();
     this._manager.releaseBacking(this._backing);
   }

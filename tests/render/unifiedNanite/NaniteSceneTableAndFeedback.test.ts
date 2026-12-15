@@ -13,6 +13,8 @@ import { NanitePagePool } from '../../../src/render/features/virtualGeometry/uni
 import {
   NANITE_CHILD_FLAG_STOP_DESCENT,
   NANITE_HZB_STATE_HEADER_WORDS,
+  NANITE_MAX_VISIBLE_CAPACITY_PER_PHASE,
+  NANITE_PHASE_COUNT,
 } from '../../../src/render/features/virtualGeometry/unified/NaniteLimits.js';
 import { createNativeGeometryBackingFixture } from '../nativeGeometryBackingFixture.js';
 
@@ -982,5 +984,43 @@ test('NaniteSceneTable dynamic node bounds allocates, grows transactionally, act
     scene.unregisterResource(r);
   }
   scene.destroy();
+  assert.equal(n.stats().backingCount, 0);
+});
+
+test('NaniteCullPipeline allocates 3-phase binnedRefs capacity and enforces 21-bit VisBuffer per-phase ceiling', async (t) => {
+  const n = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 64 },
+    maxBufferSize: 128 * 1024 * 1024,
+  });
+  t.after(n.close);
+
+  const pool = await NanitePagePool.create(n.backend, { maxBytes: 1024 * 1024, initialBanks: 1 });
+  if (typeof n.backend.device.queue.writeBuffer !== 'function') {
+    (n.backend.device.queue as { writeBuffer: GPUQueue['writeBuffer'] }).writeBuffer = () => {};
+  }
+
+  await assert.rejects(
+    () =>
+      NaniteCullPipeline.create(n.backend, {
+        maxBanks: pool.geometry.maxBanks,
+        initialVisibleCapacity: NANITE_MAX_VISIBLE_CAPACITY_PER_PHASE + 1,
+      }),
+    RangeError
+  );
+
+  const cull = await NaniteCullPipeline.create(n.backend, {
+    maxBanks: pool.geometry.maxBanks,
+    initialVisibleCapacity: 16,
+  });
+  assert.equal(cull.binnedRefsBuffer.size, 16 * NANITE_PHASE_COUNT * 8);
+
+  assert.equal(cull.ensureVisibleCapacity(30), true);
+  assert.equal(cull.maxVisibleClusters, 32);
+  assert.equal(cull.binnedRefsBuffer.size, 32 * NANITE_PHASE_COUNT * 8);
+
+  assert.throws(() => cull.ensureVisibleCapacity(NANITE_MAX_VISIBLE_CAPACITY_PER_PHASE + 1), RangeError);
+
+  cull.destroy();
+  pool.destroy();
   assert.equal(n.stats().backingCount, 0);
 });

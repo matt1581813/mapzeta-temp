@@ -46,6 +46,8 @@ export const NANITE_PRIORITY_HASH_WORDS = NANITE_PRIORITY_HASH_SLOTS * 2;
 export const NANITE_REQUEST_WANTED_BIT = 1;
 export const NANITE_REQUEST_USED_BIT = 2;
 export const NANITE_DEFAULT_VISIBLE_CLUSTER_CAPACITY = 65_536;
+// Opaque phases 0+1 share [0, 2 * visibleCap) in binnedRefs and encode refIdx in 21 VisBuffer bits (max 0x1fffff).
+export const NANITE_MAX_VISIBLE_CAPACITY_PER_PHASE = 0x100000;
 export const NANITE_DEFAULT_FEEDBACK_INTERVAL_MS = 1000 / 60;
 
 export const NANITE_PHASE_COUNT = 3;
