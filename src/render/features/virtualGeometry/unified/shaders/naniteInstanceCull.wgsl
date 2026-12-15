@@ -59,6 +59,7 @@ struct WorkArena {
 @group(0) @binding(5) var<storage, read_write> outNodeQueue: NodeQueueOut;
 @group(0) @binding(6) var<storage, read_write> workArena: WorkArena;
 @group(0) @binding(7) var pyramid: texture_2d<f32>;
+@group(0) @binding(8) var<storage, read> dynNodeBounds: array<f32>;
 
 var<workgroup> wgVisMask: array<atomic<u32>, 2>;
 var<workgroup> wgOccMask: array<atomic<u32>, 2>;
@@ -243,6 +244,20 @@ fn cullInstancesMain(
       rBase = resSlot * 24u;
       var bMin = vec3f(sFloat(rBase + 16u), sFloat(rBase + 17u), sFloat(rBase + 18u));
       var bMax = vec3f(sFloat(rBase + 19u), sFloat(rBase + 20u), sFloat(rBase + 21u));
+      let allowDynRoot = hasFeatureTransform && (flags & 512u) != 0u;
+      let r15Tag = staticScene[rBase + 15u];
+      var hasDynRootBox = false;
+      if (allowDynRoot && (r15Tag & 0x80000000u) != 0u) {
+        let rootDynSlot = (r15Tag & 0x7fffffffu) + staticScene[rBase] * 4u;
+        let dBase = rootDynSlot * 6u;
+        let dl = vec3f(dynNodeBounds[dBase], dynNodeBounds[dBase + 1u], dynNodeBounds[dBase + 2u]);
+        let dh = vec3f(dynNodeBounds[dBase + 3u], dynNodeBounds[dBase + 4u], dynNodeBounds[dBase + 5u]);
+        if (dl.x <= dh.x && dl.y <= dh.y && dl.z <= dh.z) {
+          bMin = dl;
+          bMax = dh;
+          hasDynRootBox = true;
+        }
+      }
       anchorHigh = vec3f(cFloat(iBase), cFloat(iBase + 1u), cFloat(iBase + 2u));
       anchorLow = vec3f(cFloat(iBase + 4u), cFloat(iBase + 5u), cFloat(iBase + 6u));
       tSlot = instanceCulls[iBase + 21u];
@@ -253,12 +268,16 @@ fn cullInstancesMain(
       );
       currMat = transforms[tSlot];
       let explodeOn = hasFeatureTransform && hasExplodeTransform && (cf.explodeFlags.x & 1u) != 0u && cf.explodeUp.w > 1e-5;
+      let dynBoundsPrevSame = (cf.explodeFlags.x & 2u) != 0u;
+      let customUnboundedFallback = hasFeatureTransform && !explodeOn && (cf.explodeFlags.x & 4u) != 0u;
       var frustumRes = vec2u(0u, 0u);
       var relAnchorInst = vec3f(0.0);
       var rotCol0Inst = vec3f(0.0);
       var rotCol1Inst = vec3f(0.0);
       var rotCol2Inst = vec3f(0.0);
-      if (explodeOn) {
+      if (hasDynRootBox) {
+        frustumRes = testBoxClipAndHzb(bMin, bMax, currOrigin, currMat[0], currMat[1], currMat[2], false, true);
+      } else if (explodeOn) {
         relAnchorInst = (anchorHigh - cf.baseCamHighNear.xyz) + (anchorLow - cf.baseCamLowScale.xyz);
         rotCol0Inst = vec3f(cFloat(iBase + 8u), cFloat(iBase + 9u), cFloat(iBase + 10u));
         rotCol1Inst = vec3f(cFloat(iBase + 12u), cFloat(iBase + 13u), cFloat(iBase + 14u));
@@ -287,7 +306,7 @@ fn cullInstancesMain(
           false,
           true
         );
-      } else {
+      } else if (!customUnboundedFallback) {
         if (hasFeatureTransform && all(bMin <= bMax)) {
           let minScale = max(cFloat(iBase + 7u), 1e-6);
           let manualExpand = max(cf.explodeSpec.w, bitcast<f32>(cf.outlineInfo.z)) / minScale;
@@ -300,7 +319,7 @@ fn cullInstancesMain(
         let historyValid = (cf.sceneBases.w & 2u) != 0u;
         var occluded = false;
         if (historyValid && !isBlend && !isMixed && !hasOutline) {
-          if (!hasFeatureTransform) {
+          if (!hasFeatureTransform || (hasDynRootBox && dynBoundsPrevSame)) {
             hzbOrigin = cf.hzbRelativeVP * vec4f(
               translateHighLowRelativeToEye(anchorHigh, anchorLow, cf.hzbCamHigh.xyz, cf.hzbCamLow.xyz),
               1.0
@@ -309,7 +328,7 @@ fn cullInstancesMain(
             hzbComputed = true;
             let hzbRes = testBoxClipAndHzb(bMin, bMax, hzbOrigin, hzbMat[0], hzbMat[1], hzbMat[2], true, true);
             occluded = hzbRes.x != 0u || hzbRes.y != 0u;
-          } else if (explodeOn) {
+          } else if (!hasDynRootBox && explodeOn) {
             let hzbShift = translateHighLowRelativeToEye(
               cf.baseCamHighNear.xyz,
               cf.baseCamLowScale.xyz,
@@ -470,8 +489,25 @@ fn seedPostTraversal(
     let pFlags = instanceCulls[iBase + 22u];
     let pHasTransform = (pFlags & 128u) != 0u;
     let pExplode = pHasTransform && (pFlags & 256u) != 0u && (cf.explodeFlags.x & 1u) != 0u && cf.explodeUp.w > 1e-5;
+    let pAllowDynRoot = pHasTransform && (pFlags & 512u) != 0u;
+    let pR15Tag = staticScene[rBase + 15u];
+    var pHasDynRootBox = false;
+    if (pAllowDynRoot && (pR15Tag & 0x80000000u) != 0u) {
+      let rootDynSlotP = (pR15Tag & 0x7fffffffu) + staticScene[rBase] * 4u;
+      let dBaseP = rootDynSlotP * 6u;
+      let dlP = vec3f(dynNodeBounds[dBaseP], dynNodeBounds[dBaseP + 1u], dynNodeBounds[dBaseP + 2u]);
+      let dhP = vec3f(dynNodeBounds[dBaseP + 3u], dynNodeBounds[dBaseP + 4u], dynNodeBounds[dBaseP + 5u]);
+      if (dlP.x <= dhP.x && dlP.y <= dhP.y && dlP.z <= dhP.z) {
+        bMin = dlP;
+        bMax = dhP;
+        pHasDynRootBox = true;
+      }
+    }
+    let pCustomUnbounded = pHasTransform && !pExplode && (cf.explodeFlags.x & 4u) != 0u;
     var hzbRes = vec2u(0u, 0u);
-    if (pExplode) {
+    if (pHasDynRootBox) {
+      hzbRes = testBoxClipAndHzb(bMin, bMax, currOrigin, currMat[0], currMat[1], currMat[2], true, false);
+    } else if (pExplode) {
       let relAnchorP = (anchorHigh - cf.baseCamHighNear.xyz) + (anchorLow - cf.baseCamLowScale.xyz);
       let rotCol0P = vec3f(cFloat(iBase + 8u), cFloat(iBase + 9u), cFloat(iBase + 10u));
       let rotCol1P = vec3f(cFloat(iBase + 12u), cFloat(iBase + 13u), cFloat(iBase + 14u));
@@ -500,7 +536,7 @@ fn seedPostTraversal(
         true,
         false
       );
-    } else {
+    } else if (!pCustomUnbounded) {
       if (pHasTransform && all(bMin <= bMax)) {
         let minScaleP = max(cFloat(iBase + 7u), 1e-6);
         let manualExpandP = max(cf.explodeSpec.w, bitcast<f32>(cf.outlineInfo.z)) / minScaleP;

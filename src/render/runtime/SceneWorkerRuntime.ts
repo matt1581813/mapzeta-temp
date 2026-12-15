@@ -217,7 +217,9 @@ export class SceneWorkerRuntime {
         }
         if (command.type === 'pick') {
           const hit = this._backend.pick(command.u, command.v, (draws) => this._models!.encodePick(draws));
-          if (!this._scheduler!.running) this._backend.flushPausedPicks();
+          if (!this._scheduler!.running) {
+            this._backend.flushPausedPicks();
+          }
           pick = await hit;
         }
         if (command.type === 'resize') {
@@ -345,6 +347,15 @@ export class SceneWorkerRuntime {
         }
         if (command.type === 'setModelExplodeEffect') {
           await this._models!.setExplodeEffect(command.options ?? undefined);
+        }
+        if (command.type === 'createModelFeatureTransformProgram') {
+          await this._models!.createFeatureTransformProgram(command.id, command.options);
+        }
+        if (command.type === 'updateModelFeatureTransformProgram') {
+          await this._models!.updateFeatureTransformProgram(command.id, command.patch);
+        }
+        if (command.type === 'destroyModelFeatureTransformProgram') {
+          await this._models!.destroyFeatureTransformProgram(command.id);
         }
         if (command.type === 'configureGlobe') {
           if (this._globe === undefined) {

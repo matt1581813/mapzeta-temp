@@ -86,6 +86,8 @@ export interface NaniteExplodeCullParams {
   readonly manualExpandMeters: number;
   /** True when GPU dynamic node bounds did not move since the previous frame (safe for Main-Pass HZB). */
   readonly dynNodeBoundsPrevSame?: boolean;
+  /** True when a custom transform program uses 'refit' or 'unbounded' fallback for non-refit / mixed clusters. */
+  readonly customUnboundedFallback?: boolean;
 }
 
 const CULL_UNIFORM_STRIDE = 768;
@@ -431,6 +433,7 @@ export class NaniteCullPipeline {
           bufEntry(5, 'storage'),
           bufEntry(6, 'storage'),
           { binding: 7, visibility: 4, texture: { sampleType: 'unfilterable-float' } },
+          bufEntry(8, 'read-only-storage'),
         ],
       });
       const nodeCullLayout = await backend.bindGroupLayouts.getOrCreate({
@@ -1642,6 +1645,7 @@ export class NaniteCullPipeline {
     cw[127] = 0;
 
     const dynPrevSameBit = explodeCull?.dynNodeBoundsPrevSame ? 2 : 0;
+    const customFallbackBit = explodeCull?.customUnboundedFallback ? 4 : 0;
     if (explodeCull !== undefined && explodeCull.enabled && explodeCull.progress > 0) {
       cf[128] = explodeCull.originEcef[0] - cam.x;
       cf[129] = explodeCull.originEcef[1] - cam.y;
@@ -1655,14 +1659,14 @@ export class NaniteCullPipeline {
       cf[137] = explodeCull.spin;
       cf[138] = explodeCull.scale;
       cf[139] = Math.max(explodeCull.manualExpandMeters, 0);
-      cw[140] = 1 | dynPrevSameBit;
+      cw[140] = 1 | dynPrevSameBit | customFallbackBit;
       cw[141] = explodeCull.mode >>> 0;
       cw[142] = 0;
       cw[143] = 0;
     } else {
       cf.fill(0, 128, 139);
       cf[139] = explodeCull !== undefined ? Math.max(explodeCull.manualExpandMeters, 0) : 0;
-      cw[140] = dynPrevSameBit;
+      cw[140] = dynPrevSameBit | customFallbackBit;
       cw[141] = 0;
       cw[142] = 0;
       cw[143] = 0;
@@ -1796,6 +1800,7 @@ export class NaniteCullPipeline {
           { binding: 5, resource: { buffer: qA } },
           { binding: 6, resource: { buffer: this.workArenaBuffer } },
           { binding: 7, resource: pyramidView },
+          { binding: 8, resource: { buffer: scene.dynNodeBoundsBuffer } },
         ],
       });
 

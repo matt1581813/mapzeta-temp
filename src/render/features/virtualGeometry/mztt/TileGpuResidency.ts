@@ -1,4 +1,4 @@
-import type { BoundingSphere } from '@cesium/core';
+import { BoundingSphere, Cartesian3 } from '@cesium/core';
 import type { IndexedDraw } from '../../../gpu/IndexedDraw.js';
 import type { Camera } from '../../../scene/Camera.js';
 import type { FrameView } from '../../../pipeline/contracts/FrameView.js';
@@ -38,6 +38,9 @@ export class TileGpuResidency {
   private _retirements = 0;
   private _canceled = 0;
   private _outsideSinceMs = -1;
+  private _dynamicExpandMeters = 0;
+  private _dynamicUnbounded = false;
+  private readonly _expandedSphere = new BoundingSphere();
 
   constructor(
     private readonly _bounds: readonly BoundingSphere[],
@@ -70,6 +73,20 @@ export class TileGpuResidency {
     return this._draws.length + this._glassCount;
   }
 
+  /**
+   * Expand or disable static CPU frustum/retirement culling while GPU feature transforms displace geometry
+   * outside the original asset bounding sphere (zero per-frame heap allocations).
+   */
+  setDynamicBoundsPolicy(expandMeters: number, unbounded: boolean): void {
+    const safeExpand = Number.isFinite(expandMeters) && expandMeters > 0 ? expandMeters : 0;
+    if (safeExpand === this._dynamicExpandMeters && unbounded === this._dynamicUnbounded) {
+      return;
+    }
+    this._dynamicExpandMeters = safeExpand;
+    this._dynamicUnbounded = unbounded;
+    this._view = -1;
+  }
+
   hide(): void {
     this._view = -1;
     this._visible.length = 0;
@@ -93,7 +110,18 @@ export class TileGpuResidency {
       this._visible.length = 0;
       const volume = camera.frustum.computeCullingVolume(camera.positionWC, camera.directionWC, camera.upWC);
       for (let index = 0; index < this._bounds.length; index++) {
-        if (volume.computeVisibility(this._bounds[index]!) !== -1) {
+        if (this._dynamicUnbounded) {
+          this._visible.push(index);
+          continue;
+        }
+        const b = this._bounds[index]!;
+        let testBounds = b;
+        if (this._dynamicExpandMeters > 0) {
+          Cartesian3.clone(b.center, this._expandedSphere.center);
+          this._expandedSphere.radius = b.radius + this._dynamicExpandMeters;
+          testBounds = this._expandedSphere;
+        }
+        if (volume.computeVisibility(testBounds) !== -1) {
           this._visible.push(index);
         }
       }

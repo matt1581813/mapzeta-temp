@@ -1,5 +1,11 @@
 import { Cartesian3, Matrix3, Matrix4 } from '@cesium/core';
 import type {
+  FeatureTransformProgramPatch,
+  NormalizedFeatureBoundsPolicy,
+  NormalizedFeatureTransformProgramOptions,
+  NormalizedFeatureUniformLayout,
+} from '../../../../shared/protocol/FeatureTransformProgramProtocol.js';
+import type {
   ModelExplodeMode,
   NormalizedModelExplodeOptions,
   NormalizedModelFeatureTransform,
@@ -11,6 +17,10 @@ import type { BindGroupLayoutRecord } from '../../../gpu/shaders/BindGroupLayout
 import type { PipelineHandle } from '../../../gpu/shaders/PipelineHandle.js';
 import type { ShaderModuleHandle } from '../../../gpu/shaders/ShaderModuleHandle.js';
 import { createShaderSource } from '../../../gpu/shaders/ShaderSource.js';
+import {
+  compileFeatureTransformProgram,
+  type CompiledFeatureTransformProgram,
+} from './FeatureTransformShaderCompiler.js';
 import type { NaniteFeatureStylePool } from './NaniteFeatureStylePool.js';
 import { NANITE_NODE_CHILD_WORDS } from './NaniteLimits.js';
 import type { NanitePagePool, ResidentPageHandle } from './NanitePagePool.js';
@@ -36,6 +46,8 @@ export interface NaniteRefitResourceRegistration {
   readonly leafMetaWords: Uint32Array;
   readonly firstEdge: number;
   readonly directory: NativeLodDirectory;
+  readonly rootsWordRel?: number | undefined;
+  readonly rootCount?: number | undefined;
 }
 
 interface StoredRefitResource {
@@ -43,6 +55,21 @@ interface StoredRefitResource {
   readonly dynSlotBase: number;
   readonly leafJobs: Uint32Array;
   readonly internalByHeight: readonly Uint32Array[];
+  readonly rootJob?: readonly [number, number, number, number] | undefined;
+}
+
+interface ActiveCustomTransformProgram {
+  readonly id: string;
+  readonly compiled: CompiledFeatureTransformProgram;
+  readonly uniformBacking: ManagedBufferBacking;
+  readonly uniformLayout: NormalizedFeatureUniformLayout;
+  uniformBytes: Uint8Array;
+  uniformDirty: boolean;
+  enabled: boolean;
+  originEcef: readonly [number, number, number] | undefined;
+  boundsPolicy: NormalizedFeatureBoundsPolicy;
+  readonly modelIds: readonly number[] | undefined;
+  timeSeconds: number;
 }
 
 interface PendingReduceEntry {
@@ -113,6 +140,12 @@ interface TileGpuTransformState {
   cachedPoolBuffer?: GPUBuffer | undefined;
   cachedManualBuffer?: GPUBuffer | undefined;
   cachedUniformBuffer?: GPUBuffer | undefined;
+  customComputeBindGroup?: GPUBindGroup | undefined;
+  cachedCustomPoolBuffer?: GPUBuffer | undefined;
+  cachedCustomManualBuffer?: GPUBuffer | undefined;
+  cachedCustomUniformBuffer?: GPUBuffer | undefined;
+  cachedCustomUserUniformBuffer?: GPUBuffer | undefined;
+  cachedCustomPipeline?: GPUComputePipeline | undefined;
   // Optional GPU dynamic node bounds refit state (allocated only for MZFT v3 refit tiles)
   refitEdgeWidthBytes: 2 | 4;
   refitEdgesBacking?: ManagedBufferBacking | undefined;
@@ -123,6 +156,9 @@ interface TileGpuTransformState {
   refitInternalJobsBacking?: ManagedBufferBacking | undefined;
   refitInternalJobsCapWords: number;
   refitInternalHeightSpans: { readonly start: number; readonly count: number }[];
+  refitRootJobsBacking?: ManagedBufferBacking | undefined;
+  refitRootJobsCapWords: number;
+  refitRootJobCount: number;
   refitTopologyDirty: boolean;
   needsRefit: boolean;
   refitLeafBindGroup?: GPUBindGroup | undefined;
@@ -139,6 +175,13 @@ interface TileGpuTransformState {
   cachedRefitIntJobsBuf?: GPUBuffer | undefined;
   cachedRefitIntEdgesBuf?: GPUBuffer | undefined;
   cachedRefitIntDynBuf?: GPUBuffer | undefined;
+  refitRootBindGroup?: GPUBindGroup | undefined;
+  cachedRefitRootUniformBuf?: GPUBuffer | undefined;
+  cachedRefitRootStaticBuf?: GPUBuffer | undefined;
+  cachedRefitRootPoolBuf?: GPUBuffer | undefined;
+  cachedRefitRootJobsBuf?: GPUBuffer | undefined;
+  cachedRefitRootEdgesBuf?: GPUBuffer | undefined;
+  cachedRefitRootDynBuf?: GPUBuffer | undefined;
 }
 
 function _buildRefitResourceTopology(reg: NaniteRefitResourceRegistration): StoredRefitResource {
@@ -248,11 +291,22 @@ function _buildRefitResourceTopology(reg: NaniteRefitResourceRegistration): Stor
     }
   }
   const internalByHeight = buckets.map((b) => Uint32Array.from(b));
+  const rootCount = reg.rootCount ?? 0;
+  const rootJob: readonly [number, number, number, number] | undefined =
+    rootCount > 0 && reg.rootsWordRel !== undefined
+      ? [
+          (reg.dynSlotBase + nodeCount * 4) >>> 0,
+          reg.dynSlotBase >>> 0,
+          reg.rootsWordRel >>> 0,
+          rootCount >>> 0,
+        ]
+      : undefined;
   return {
     resourceSlot: reg.resourceSlot,
     dynSlotBase: reg.dynSlotBase,
     leafJobs,
     internalByHeight,
+    rootJob,
   };
 }
 
@@ -270,6 +324,7 @@ export class NaniteFeatureTransformPass {
   private readonly _pipelines: PipelineHandle<GPUComputePipeline>[] = [];
   private _reduceLayout!: BindGroupLayoutRecord;
   private _computeLayout!: BindGroupLayoutRecord;
+  private _customComputeLayout!: BindGroupLayoutRecord;
   private _refitLayout!: BindGroupLayoutRecord;
   private _initBoundsPipeline!: PipelineHandle<GPUComputePipeline>;
   private _reduceBoundsPipeline!: PipelineHandle<GPUComputePipeline>;
@@ -277,6 +332,8 @@ export class NaniteFeatureTransformPass {
   private _computeTransformsPipeline!: PipelineHandle<GPUComputePipeline>;
   private _refitLeafPipeline!: PipelineHandle<GPUComputePipeline>;
   private _refitInternalPipeline!: PipelineHandle<GPUComputePipeline>;
+  private _refitRootPipeline!: PipelineHandle<GPUComputePipeline>;
+  private _customProgram: ActiveCustomTransformProgram | undefined;
 
   private _reduceUniformBacking!: ManagedBufferBacking;
   private _computeUniformBacking!: ManagedBufferBacking;
@@ -306,6 +363,7 @@ export class NaniteFeatureTransformPass {
     kind: 'change' | 'stream' | 'settle';
   }[] = [];
   private _scratchLeafSliceIdx = new Uint32Array(16);
+  private _scratchRootSliceIdx = new Uint32Array(16);
   private readonly _scratchInternalDispatches: {
     tile: TileGpuTransformState;
     slice: number;
@@ -362,6 +420,145 @@ export class NaniteFeatureTransformPass {
     return this._tiles.has(String(tileKey));
   }
 
+  get hasActiveCustomProgram(): boolean {
+    return this._customProgram !== undefined && this._customProgram.enabled;
+  }
+
+  get customProgramBoundsPolicy(): NormalizedFeatureBoundsPolicy | undefined {
+    return this._customProgram !== undefined && this._customProgram.enabled
+      ? this._customProgram.boundsPolicy
+      : undefined;
+  }
+
+  get customProgramOriginEcef(): readonly [number, number, number] | undefined {
+    return this._customProgram !== undefined && this._customProgram.enabled
+      ? this._customProgram.originEcef
+      : undefined;
+  }
+
+  doesCustomProgramCoverModel(modelId: number): boolean {
+    const p = this._customProgram;
+    if (p === undefined || !p.enabled) {
+      return false;
+    }
+    return p.modelIds === undefined || p.modelIds.includes(modelId);
+  }
+
+  /**
+   * Compile and activate a stateless custom WGSL FeatureTransformProgram atomically.
+   * On validation or WGSL compilation error, throws FeatureTransformCompilationError while keeping any prior program intact.
+   */
+  async setCustomProgram(options: NormalizedFeatureTransformProgramOptions): Promise<void> {
+    if (this._destroyed) {
+      throw new Error('NaniteFeatureTransformPass is destroyed.');
+    }
+    const compiled = await compileFeatureTransformProgram(
+      this._backend,
+      this._customComputeLayout,
+      options
+    );
+    if (this._destroyed) {
+      return;
+    }
+    const uniformBacking = this._alloc(
+      `nanite custom feature uniforms ${options.id}`,
+      options.uniformLayout.byteLength,
+      GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    );
+    const uniformBytes = new Uint8Array(options.initialUniformBytes);
+    this._backend.device.queue.writeBuffer(
+      uniformBacking.resource.resource!,
+      0,
+      uniformBytes.buffer,
+      uniformBytes.byteOffset,
+      uniformBytes.byteLength
+    );
+    if (this._customProgram !== undefined) {
+      this._pendingRelease.push(this._customProgram.uniformBacking);
+    }
+    this._customProgram = {
+      id: options.id,
+      compiled,
+      uniformBacking,
+      uniformLayout: options.uniformLayout,
+      uniformBytes,
+      uniformDirty: false,
+      enabled: options.enabled,
+      originEcef: options.originEcef,
+      boundsPolicy: options.boundsPolicy,
+      modelIds: options.modelIds,
+      timeSeconds: 0,
+    };
+    for (const tile of this._tiles.values()) {
+      tile.customComputeBindGroup = undefined;
+      tile.needsCompute = true;
+    }
+  }
+
+  /** Patch active custom program uniforms, Float64 origin anchor, boundsPolicy, or enabled flag without recompiling WGSL. */
+  updateCustomProgram(patch: FeatureTransformProgramPatch): boolean {
+    const p = this._customProgram;
+    if (this._destroyed || p === undefined) {
+      return false;
+    }
+    let changed = false;
+    if (patch.uniformBytes !== undefined) {
+      if (patch.uniformBytes.byteLength !== p.uniformLayout.byteLength) {
+        throw new RangeError(
+          `Custom program "${p.id}" uniform buffer byteLength mismatch (${patch.uniformBytes.byteLength} !== ${p.uniformLayout.byteLength}).`
+        );
+      }
+      p.uniformBytes.set(patch.uniformBytes);
+      p.uniformDirty = true;
+      changed = true;
+    }
+    if (patch.enabled !== undefined && patch.enabled !== p.enabled) {
+      p.enabled = patch.enabled;
+      changed = true;
+    }
+    if (patch.originEcef !== undefined) {
+      const nextOrigin = patch.originEcef === null ? undefined : patch.originEcef;
+      const sameOrigin =
+        nextOrigin === p.originEcef ||
+        (nextOrigin !== undefined &&
+          p.originEcef !== undefined &&
+          nextOrigin[0] === p.originEcef[0] &&
+          nextOrigin[1] === p.originEcef[1] &&
+          nextOrigin[2] === p.originEcef[2]);
+      if (!sameOrigin) {
+        p.originEcef = nextOrigin;
+        changed = true;
+      }
+    }
+    if (patch.boundsPolicy !== undefined) {
+      p.boundsPolicy = patch.boundsPolicy;
+      changed = true;
+    }
+    if (changed) {
+      for (const tile of this._tiles.values()) {
+        if (p.modelIds === undefined || p.modelIds.includes(tile.modelId)) {
+          tile.needsCompute = true;
+        }
+      }
+    }
+    return changed;
+  }
+
+  /** Clear any active custom FeatureTransformProgram and restore identity / explode / manual matrices. */
+  clearCustomProgram(): boolean {
+    if (this._customProgram === undefined) {
+      return false;
+    }
+    this._pendingRelease.push(this._customProgram.uniformBacking);
+    this._customProgram = undefined;
+    for (const tile of this._tiles.values()) {
+      tile.customComputeBindGroup = undefined;
+      tile.needsCompute = true;
+      tile.forceBothParities = true;
+    }
+    return true;
+  }
+
   private async _prepare(): Promise<void> {
     const b = this._backend;
     const layout = (entries: GPUBindGroupLayoutEntry[]) => b.bindGroupLayouts.getOrCreate({ entries });
@@ -390,6 +587,19 @@ export class NaniteFeatureTransformPass {
       { binding: 2, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
       { binding: 3, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
       { binding: 4, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
+    ]);
+
+    this._customComputeLayout = await layout([
+      {
+        binding: 0,
+        visibility: STAGE_COMPUTE,
+        buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 64 },
+      },
+      { binding: 1, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
+      { binding: 2, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
+      { binding: 3, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
+      { binding: 4, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
+      { binding: 5, visibility: STAGE_COMPUTE, buffer: { type: 'uniform' } },
     ]);
 
     this._refitLayout = await layout([
@@ -434,7 +644,7 @@ export class NaniteFeatureTransformPass {
       source: await createShaderSource({
         id: 'naniteFeatureTransform.nodeBoundsRefit',
         stage: 'compute',
-        entryPoints: ['refitLeafNodeBounds', 'refitInternalNodeBounds'],
+        entryPoints: ['refitLeafNodeBounds', 'refitInternalNodeBounds', 'refitResourceRootBounds'],
         code: nodeBoundsRefitCode,
       }),
     });
@@ -475,6 +685,12 @@ export class NaniteFeatureTransformPass {
       compute: { module: refitMod, entryPoint: 'refitInternalNodeBounds' },
     });
     this._pipelines.push(this._refitInternalPipeline);
+
+    this._refitRootPipeline = await b.pipelineCompiler.acquireCompute({
+      layout: refitPl,
+      compute: { module: refitMod, entryPoint: 'refitResourceRootBounds' },
+    });
+    this._pipelines.push(this._refitRootPipeline);
 
     this._reduceUniformBacking = this._alloc(
       'nanite feature reduce uniforms',
@@ -585,6 +801,8 @@ export class NaniteFeatureTransformPass {
       refitLeafJobCount: 0,
       refitInternalJobsCapWords: 0,
       refitInternalHeightSpans: [],
+      refitRootJobsCapWords: 0,
+      refitRootJobCount: 0,
       refitTopologyDirty: false,
       needsRefit: false,
     });
@@ -606,6 +824,9 @@ export class NaniteFeatureTransformPass {
     }
     if (tile.refitInternalJobsBacking !== undefined) {
       this._pendingRelease.push(tile.refitInternalJobsBacking);
+    }
+    if (tile.refitRootJobsBacking !== undefined) {
+      this._pendingRelease.push(tile.refitRootJobsBacking);
     }
     tile.refitResources.clear();
   }
@@ -903,22 +1124,24 @@ export class NaniteFeatureTransformPass {
       }
     }
 
-    // 1. Update component frames if explode origin or up vector changed (exact numeric check, zero strings).
+    // 1. Update component frames if active world origin or up vector changed (Float64 difference on CPU, zero strings).
+    const activeCustom = this._customProgram !== undefined && this._customProgram.enabled ? this._customProgram : undefined;
+    const effectiveOriginEcef = activeCustom?.originEcef ?? explodeOriginEcef;
     for (const tile of this._tiles.values()) {
       if (
         !tile.compFramesUploaded ||
-        tile.lastOriginX !== explodeOriginEcef[0] ||
-        tile.lastOriginY !== explodeOriginEcef[1] ||
-        tile.lastOriginZ !== explodeOriginEcef[2] ||
+        tile.lastOriginX !== effectiveOriginEcef[0] ||
+        tile.lastOriginY !== effectiveOriginEcef[1] ||
+        tile.lastOriginZ !== effectiveOriginEcef[2] ||
         tile.lastUpX !== explodeUpEcef[0] ||
         tile.lastUpY !== explodeUpEcef[1] ||
         tile.lastUpZ !== explodeUpEcef[2]
       ) {
-        this._uploadComponentFrames(tile, explodeOriginEcef, explodeUpEcef);
+        this._uploadComponentFrames(tile, effectiveOriginEcef, explodeUpEcef);
         tile.compFramesUploaded = true;
-        tile.lastOriginX = explodeOriginEcef[0];
-        tile.lastOriginY = explodeOriginEcef[1];
-        tile.lastOriginZ = explodeOriginEcef[2];
+        tile.lastOriginX = effectiveOriginEcef[0];
+        tile.lastOriginY = effectiveOriginEcef[1];
+        tile.lastOriginZ = effectiveOriginEcef[2];
         tile.lastUpX = explodeUpEcef[0];
         tile.lastUpY = explodeUpEcef[1];
         tile.lastUpZ = explodeUpEcef[2];
@@ -1165,8 +1388,13 @@ export class NaniteFeatureTransformPass {
     let anyVisualChange = poolGrew;
     for (let i = 0; i < computeTiles.length; i++) {
       const { tile, kind } = computeTiles[i]!;
+      const tileCustom =
+        activeCustom !== undefined &&
+        (activeCustom.modelIds === undefined || activeCustom.modelIds.includes(tile.modelId));
       const tileExplodes =
-        explodeActive && (explode.modelIds === undefined || explode.modelIds.includes(tile.modelId));
+        !tileCustom &&
+        explodeActive &&
+        (explode.modelIds === undefined || explode.modelIds.includes(tile.modelId));
       const writeBoth = tile.forceBothParities || !tile.hasWrittenOnce || kind !== 'change';
       const writeParity: 0 | 1 = writeBoth ? 0 : tile.writeParity === 0 ? 1 : 0;
       const prevValid = writeBoth ? 1 : tile.hasWrittenOnce ? 1 : 0;
@@ -1181,30 +1409,47 @@ export class NaniteFeatureTransformPass {
         }
       }
 
-      const flags =
-        (writeParity & 1) |
-        ((prevValid & 1) << 1) |
-        (writeBoth ? 4 : 0) |
-        (tileExplodes ? 8 : 0) |
-        ((modeIdx & 3) << 4);
-
       const w = i * strideWords;
       this._computeUniformWords[w] = tile.localCount >>> 0;
       this._computeUniformWords[w + 1] = tile.headerWordOffset >>> 0;
       this._computeUniformWords[w + 2] = tile.transformTableWordOffset >>> 0;
-      this._computeUniformWords[w + 3] = flags >>> 0;
-      this._computeUniformFloats[w + 4] = tileExplodes ? progress : 0;
-      this._computeUniformFloats[w + 5] = tileExplodes ? radius : 0;
-      this._computeUniformFloats[w + 6] = tileExplodes ? spin : 0;
-      this._computeUniformFloats[w + 7] = tileExplodes ? targetScale : 1;
-      this._computeUniformWords[w + 8] = tile.modelId >>> 0;
-      this._computeUniformWords[w + 9] = tile.hasManualOverrides ? 1 : 0;
-      this._computeUniformWords[w + 10] = (tile.maxComponentIndex + 1) >>> 0;
-      this._computeUniformWords[w + 11] = boundsReady ? 1 : 0;
-      this._computeUniformFloats[w + 12] = 0;
-      this._computeUniformFloats[w + 13] = 0;
-      this._computeUniformFloats[w + 14] = 0;
-      this._computeUniformFloats[w + 15] = safeLayerScale;
+      if (tileCustom) {
+        const flags =
+          (writeParity & 1) | ((prevValid & 1) << 1) | (writeBoth ? 4 : 0) | 8;
+        this._computeUniformWords[w + 3] = flags >>> 0;
+        this._computeUniformFloats[w + 4] = activeCustom!.timeSeconds;
+        this._computeUniformFloats[w + 5] = 0;
+        this._computeUniformFloats[w + 6] = safeLayerScale;
+        this._computeUniformFloats[w + 7] = 0;
+        this._computeUniformWords[w + 8] = tile.modelId >>> 0;
+        this._computeUniformWords[w + 9] = tile.hasManualOverrides ? 1 : 0;
+        this._computeUniformWords[w + 10] = (tile.maxComponentIndex + 1) >>> 0;
+        this._computeUniformWords[w + 11] = boundsReady ? 1 : 0;
+        this._computeUniformFloats[w + 12] = 0;
+        this._computeUniformFloats[w + 13] = 0;
+        this._computeUniformFloats[w + 14] = 0;
+        this._computeUniformWords[w + 15] = 0; // materialClass Unknown in S2
+      } else {
+        const flags =
+          (writeParity & 1) |
+          ((prevValid & 1) << 1) |
+          (writeBoth ? 4 : 0) |
+          (tileExplodes ? 8 : 0) |
+          ((modeIdx & 3) << 4);
+        this._computeUniformWords[w + 3] = flags >>> 0;
+        this._computeUniformFloats[w + 4] = tileExplodes ? progress : 0;
+        this._computeUniformFloats[w + 5] = tileExplodes ? radius : 0;
+        this._computeUniformFloats[w + 6] = tileExplodes ? spin : 0;
+        this._computeUniformFloats[w + 7] = tileExplodes ? targetScale : 1;
+        this._computeUniformWords[w + 8] = tile.modelId >>> 0;
+        this._computeUniformWords[w + 9] = tile.hasManualOverrides ? 1 : 0;
+        this._computeUniformWords[w + 10] = (tile.maxComponentIndex + 1) >>> 0;
+        this._computeUniformWords[w + 11] = boundsReady ? 1 : 0;
+        this._computeUniformFloats[w + 12] = 0;
+        this._computeUniformFloats[w + 13] = 0;
+        this._computeUniformFloats[w + 14] = 0;
+        this._computeUniformFloats[w + 15] = safeLayerScale;
+      }
 
       if (kind === 'change') {
         anyVisualChange = true;
@@ -1220,6 +1465,17 @@ export class NaniteFeatureTransformPass {
       });
     }
 
+    if (activeCustom !== undefined && activeCustom.uniformDirty) {
+      device.queue.writeBuffer(
+        activeCustom.uniformBacking.resource.resource!,
+        0,
+        activeCustom.uniformBytes.buffer,
+        activeCustom.uniformBytes.byteOffset,
+        activeCustom.uniformBytes.byteLength
+      );
+      activeCustom.uniformDirty = false;
+    }
+
     const computeUniformBuf = this._computeUniformBacking.resource.resource!;
     device.queue.writeBuffer(
       computeUniformBuf,
@@ -1230,36 +1486,90 @@ export class NaniteFeatureTransformPass {
     );
 
     const pass = encoder.beginComputePass({ label: 'nanite.featureTransformCompute' });
-    pass.setPipeline(this._computeTransformsPipeline.pipeline!);
     const poolBuf = pool.buffer;
+    let boundPipeline: GPUComputePipeline | undefined;
     for (let i = 0; i < computeTiles.length; i++) {
       const { tile } = computeTiles[i]!;
       const manualBuf = tile.manualBacking.resource.resource!;
-      if (
-        tile.computeBindGroup === undefined ||
-        tile.cachedPoolBuffer !== poolBuf ||
-        tile.cachedManualBuffer !== manualBuf ||
-        tile.cachedUniformBuffer !== computeUniformBuf
-      ) {
-        tile.computeBindGroup = device.createBindGroup({
-          layout: this._computeLayout.layout,
-          entries: [
-            {
-              binding: 0,
-              resource: { buffer: computeUniformBuf, offset: 0, size: 64 },
-            },
-            { binding: 1, resource: { buffer: tile.boundsBacking.resource.resource! } },
-            { binding: 2, resource: { buffer: tile.compFramesBacking.resource.resource! } },
-            { binding: 3, resource: { buffer: manualBuf } },
-            { binding: 4, resource: { buffer: poolBuf } },
-          ],
-        });
-        tile.cachedPoolBuffer = poolBuf;
-        tile.cachedManualBuffer = manualBuf;
-        tile.cachedUniformBuffer = computeUniformBuf;
+      const tileCustom =
+        activeCustom !== undefined &&
+        (activeCustom.modelIds === undefined || activeCustom.modelIds.includes(tile.modelId));
+      if (tileCustom) {
+        const customPipe = activeCustom!.compiled.pipeline;
+        if (boundPipeline !== customPipe) {
+          pass.setPipeline(customPipe);
+          boundPipeline = customPipe;
+        }
+        const customUserBuf = activeCustom!.uniformBacking.resource.resource!;
+        if (
+          tile.customComputeBindGroup === undefined ||
+          tile.cachedCustomPoolBuffer !== poolBuf ||
+          tile.cachedCustomManualBuffer !== manualBuf ||
+          tile.cachedCustomUniformBuffer !== computeUniformBuf ||
+          tile.cachedCustomUserUniformBuffer !== customUserBuf ||
+          tile.cachedCustomPipeline !== customPipe
+        ) {
+          tile.customComputeBindGroup = device.createBindGroup({
+            layout: this._customComputeLayout.layout,
+            entries: [
+              {
+                binding: 0,
+                resource: { buffer: computeUniformBuf, offset: 0, size: 64 },
+              },
+              { binding: 1, resource: { buffer: tile.boundsBacking.resource.resource! } },
+              { binding: 2, resource: { buffer: tile.compFramesBacking.resource.resource! } },
+              { binding: 3, resource: { buffer: manualBuf } },
+              { binding: 4, resource: { buffer: poolBuf } },
+              {
+                binding: 5,
+                resource: {
+                  buffer: customUserBuf,
+                  offset: 0,
+                  size: activeCustom!.uniformLayout.byteLength,
+                },
+              },
+            ],
+          });
+          tile.cachedCustomPoolBuffer = poolBuf;
+          tile.cachedCustomManualBuffer = manualBuf;
+          tile.cachedCustomUniformBuffer = computeUniformBuf;
+          tile.cachedCustomUserUniformBuffer = customUserBuf;
+          tile.cachedCustomPipeline = customPipe;
+        }
+        pass.setBindGroup(0, tile.customComputeBindGroup, [i * UNIFORM_STRIDE]);
+        pass.dispatchWorkgroups(Math.ceil(tile.localCount / 64), 1, 1);
+      } else {
+        const builtinPipe = this._computeTransformsPipeline.pipeline!;
+        if (boundPipeline !== builtinPipe) {
+          pass.setPipeline(builtinPipe);
+          boundPipeline = builtinPipe;
+        }
+        if (
+          tile.computeBindGroup === undefined ||
+          tile.cachedPoolBuffer !== poolBuf ||
+          tile.cachedManualBuffer !== manualBuf ||
+          tile.cachedUniformBuffer !== computeUniformBuf
+        ) {
+          tile.computeBindGroup = device.createBindGroup({
+            layout: this._computeLayout.layout,
+            entries: [
+              {
+                binding: 0,
+                resource: { buffer: computeUniformBuf, offset: 0, size: 64 },
+              },
+              { binding: 1, resource: { buffer: tile.boundsBacking.resource.resource! } },
+              { binding: 2, resource: { buffer: tile.compFramesBacking.resource.resource! } },
+              { binding: 3, resource: { buffer: manualBuf } },
+              { binding: 4, resource: { buffer: poolBuf } },
+            ],
+          });
+          tile.cachedPoolBuffer = poolBuf;
+          tile.cachedManualBuffer = manualBuf;
+          tile.cachedUniformBuffer = computeUniformBuf;
+        }
+        pass.setBindGroup(0, tile.computeBindGroup, [i * UNIFORM_STRIDE]);
+        pass.dispatchWorkgroups(Math.ceil(tile.localCount / 64), 1, 1);
       }
-      pass.setBindGroup(0, tile.computeBindGroup, [i * UNIFORM_STRIDE]);
-      pass.dispatchWorkgroups(Math.ceil(tile.localCount / 64), 1, 1);
     }
     pass.end();
 
@@ -1310,6 +1620,7 @@ export class NaniteFeatureTransformPass {
 
     let maxHeightPasses = 0;
     let totalSlices = 0;
+    let anyRootJobs = false;
     for (let i = 0; i < refitTiles.length; i++) {
       const t = refitTiles[i]!;
       totalSlices += 1; // leaf pass
@@ -1320,6 +1631,10 @@ export class NaniteFeatureTransformPass {
         if (t.refitInternalHeightSpans[h]!.count > 0) {
           totalSlices++;
         }
+      }
+      if (t.refitRootJobCount > 0 && t.refitRootJobsBacking !== undefined) {
+        totalSlices++;
+        anyRootJobs = true;
       }
     }
     if (totalSlices > this._refitUniformCapacity) {
@@ -1348,8 +1663,10 @@ export class NaniteFeatureTransformPass {
         nextLen *= 2;
       }
       this._scratchLeafSliceIdx = new Uint32Array(nextLen);
+      this._scratchRootSliceIdx = new Uint32Array(nextLen);
     }
     const leafSliceIdx = this._scratchLeafSliceIdx;
+    const rootSliceIdx = this._scratchRootSliceIdx;
     const internalDispatches = this._scratchInternalDispatches;
     internalDispatches.length = 0;
 
@@ -1383,6 +1700,25 @@ export class NaniteFeatureTransformPass {
         this._refitUniformWords[w + 6] = 0;
         this._refitUniformWords[w + 7] = 0;
         internalDispatches.push({ tile, slice: sliceIdx++, count: span.count });
+      }
+    }
+    if (anyRootJobs) {
+      for (let i = 0; i < refitTiles.length; i++) {
+        const tile = refitTiles[i]!;
+        if (tile.refitRootJobCount > 0 && tile.refitRootJobsBacking !== undefined) {
+          const w = sliceIdx * strideWords;
+          this._refitUniformWords[w] = tile.refitRootJobCount >>> 0;
+          this._refitUniformWords[w + 1] = 0;
+          this._refitUniformWords[w + 2] = tile.transformTableWordOffset >>> 0;
+          this._refitUniformWords[w + 3] = 0;
+          this._refitUniformWords[w + 4] = hierarchyBase;
+          this._refitUniformWords[w + 5] = tile.localCount >>> 0;
+          this._refitUniformWords[w + 6] = 0;
+          this._refitUniformWords[w + 7] = 0;
+          rootSliceIdx[i] = sliceIdx++;
+        } else {
+          rootSliceIdx[i] = 0xffffffff;
+        }
       }
     }
 
@@ -1470,6 +1806,49 @@ export class NaniteFeatureTransformPass {
         pass.dispatchWorkgroups(Math.ceil(d.count / 64), 1, 1);
       }
       internalDispatches.length = 0;
+    }
+
+    if (anyRootJobs) {
+      pass.setPipeline(this._refitRootPipeline.pipeline!);
+      for (let i = 0; i < refitTiles.length; i++) {
+        const slice = rootSliceIdx[i]!;
+        if (slice === 0xffffffff) {
+          continue;
+        }
+        const tile = refitTiles[i]!;
+        const rootJobsBuf = tile.refitRootJobsBacking!.resource.resource!;
+        const edgesBuf = tile.refitEdgesBacking!.resource.resource!;
+        if (
+          tile.refitRootBindGroup === undefined ||
+          tile.cachedRefitRootUniformBuf !== refitUniformBuf ||
+          tile.cachedRefitRootStaticBuf !== staticBuf ||
+          tile.cachedRefitRootPoolBuf !== poolBuf ||
+          tile.cachedRefitRootJobsBuf !== rootJobsBuf ||
+          tile.cachedRefitRootEdgesBuf !== edgesBuf ||
+          tile.cachedRefitRootDynBuf !== dynBuf
+        ) {
+          tile.refitRootBindGroup = device.createBindGroup({
+            layout: this._refitLayout.layout,
+            entries: [
+              { binding: 0, resource: { buffer: refitUniformBuf, offset: 0, size: 32 } },
+              { binding: 1, resource: { buffer: staticBuf } },
+              { binding: 2, resource: { buffer: tile.boundsBacking.resource.resource! } },
+              { binding: 3, resource: { buffer: poolBuf } },
+              { binding: 4, resource: { buffer: rootJobsBuf } },
+              { binding: 5, resource: { buffer: edgesBuf } },
+              { binding: 6, resource: { buffer: dynBuf } },
+            ],
+          });
+          tile.cachedRefitRootUniformBuf = refitUniformBuf;
+          tile.cachedRefitRootStaticBuf = staticBuf;
+          tile.cachedRefitRootPoolBuf = poolBuf;
+          tile.cachedRefitRootJobsBuf = rootJobsBuf;
+          tile.cachedRefitRootEdgesBuf = edgesBuf;
+          tile.cachedRefitRootDynBuf = dynBuf;
+        }
+        pass.setBindGroup(0, tile.refitRootBindGroup, [slice * UNIFORM_STRIDE]);
+        pass.dispatchWorkgroups(Math.ceil(tile.refitRootJobCount / 64), 1, 1);
+      }
     }
     pass.end();
   }
@@ -1559,6 +1938,48 @@ export class NaniteFeatureTransformPass {
       );
     }
     tile.refitInternalHeightSpans = spans;
+
+    let rootJobCount = 0;
+    for (const res of tile.refitResources.values()) {
+      if (res.rootJob !== undefined) {
+        rootJobCount++;
+      }
+    }
+    tile.refitRootJobCount = rootJobCount;
+    if (rootJobCount > 0) {
+      const totalRootWords = rootJobCount * 4;
+      const mergedRoot = new Uint32Array(totalRootWords);
+      let rCursor = 0;
+      for (const res of tile.refitResources.values()) {
+        const rj = res.rootJob;
+        if (rj !== undefined) {
+          mergedRoot[rCursor++] = rj[0];
+          mergedRoot[rCursor++] = rj[1];
+          mergedRoot[rCursor++] = rj[2];
+          mergedRoot[rCursor++] = rj[3];
+        }
+      }
+      if (tile.refitRootJobsBacking === undefined || totalRootWords > tile.refitRootJobsCapWords) {
+        let cap = Math.max(64, tile.refitRootJobsCapWords);
+        while (cap < totalRootWords) {
+          cap *= 2;
+        }
+        if (tile.refitRootJobsBacking !== undefined) {
+          this._pendingRelease.push(tile.refitRootJobsBacking);
+        }
+        tile.refitRootJobsBacking = this._alloc(
+          `nanite refit rootJobs m${tile.key}`,
+          cap * 4,
+          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+        );
+        tile.refitRootJobsCapWords = cap;
+      }
+      this._backend.device.queue.writeBuffer(
+        tile.refitRootJobsBacking.resource.resource!,
+        0,
+        mergedRoot
+      );
+    }
   }
 
   /** Commit or roll back encoded parity/reduction state once frame submission settles. */
@@ -1613,8 +2034,15 @@ export class NaniteFeatureTransformPass {
       if (tile.refitInternalJobsBacking !== undefined) {
         this._pendingRelease.push(tile.refitInternalJobsBacking);
       }
+      if (tile.refitRootJobsBacking !== undefined) {
+        this._pendingRelease.push(tile.refitRootJobsBacking);
+      }
     }
     this._tiles.clear();
+    if (this._customProgram !== undefined) {
+      this._pendingRelease.push(this._customProgram.uniformBacking);
+      this._customProgram = undefined;
+    }
     if (this._reduceUniformBacking !== undefined) {
       this._pendingRelease.push(this._reduceUniformBacking);
     }

@@ -154,6 +154,18 @@ fn projectedEdgeScales(s: vec4f, nearPlane: f32, forwardVec: vec3f, ortho: bool)
   );
 }
 
+// Full-sphere monotonic distance range [minDist, maxDist] in camera-relative metres.
+// Used when custom feature transform programs may displace fragments into view even while the static origin is behind the camera.
+fn projectedEdgeScalesIsotropic(s: vec4f, nearPlane: f32, ortho: bool) -> vec2f {
+  if (ortho) {
+    return vec2f(1.0);
+  }
+  let dist = length(s.xyz);
+  let r = max(s.w, 0.0);
+  let safeNear = max(nearPlane, 1e-4);
+  return vec2f(max(dist - r, safeNear), max(dist + r, safeNear));
+}
+
 // Anisotropic world-space (camera-relative meters) translation + horizontal/vertical spread
 // for procedural explode modes. Matches naniteFeatureTransformCompute.wgsl analytically while
 // keeping vertical floor separation tight instead of inflating vertically by horizontal scatter.

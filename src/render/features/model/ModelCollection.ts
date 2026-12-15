@@ -1,6 +1,10 @@
 import { readTileFeatureDescriptor, tilePickResolver } from '../virtualGeometry/mztt/MzttPick.js';
 import { propertyRow } from '../../../shared/data/GltfProperties.js';
 import type {
+  FeatureTransformProgramPatch,
+  NormalizedFeatureTransformProgramOptions,
+} from '../../../shared/protocol/FeatureTransformProgramProtocol.js';
+import type {
   NormalizedModelExplodeOptions,
   NormalizedModelFeatureStyleEntry,
   NormalizedModelStyleTarget,
@@ -148,6 +152,8 @@ export class ModelCollection implements SceneGeometryWork {
   private _outlinePass: SelectionOutlinePass | undefined;
   private _outlinePreparing: Promise<SelectionOutlinePass> | undefined;
   private _explodeOptions: NormalizedModelExplodeOptions | undefined;
+  private _customProgramId = 0;
+  private _customProgramOptions: NormalizedFeatureTransformProgramOptions | undefined;
   private _explodeOriginEcef: readonly [number, number, number] = [0, 0, 0];
   private _explodeUpEcef: readonly [number, number, number] = [0, 0, 1];
   private _explodeLayerScale = 180;
@@ -585,7 +591,7 @@ export class ModelCollection implements SceneGeometryWork {
 
   encodePick(pick: import('../picking/PickPass.js').PickDraws): void {
     const submitted = new Set([...this._commands, ...this._oitDraws]);
-    if (this._unified !== undefined && this._unified.hasMountedTiles) {
+    if (this._unifiedActive && this._unified !== undefined && this._unified.hasMountedTiles) {
       this._unified.encodePick(pick);
     }
     for (const entry of this._instances.values()) {
@@ -804,6 +810,7 @@ export class ModelCollection implements SceneGeometryWork {
     }
     this._explodeOptions = options;
     this._computeExplodeFrame();
+    this._syncResidencyDynamicBounds();
     if (this._unified !== undefined) {
       await this._unified.setExplodeEffect(
         options,
@@ -811,6 +818,129 @@ export class ModelCollection implements SceneGeometryWork {
         this._explodeUpEcef,
         this._explodeLayerScale
       );
+    }
+    for (const entry of Array.from(this._instances.values())) {
+      if (entry.mztt !== undefined || entry.status !== 'ready') {
+        continue;
+      }
+      await this._syncGltfTransforms(entry, false);
+    }
+  }
+
+  /**
+   * Compile and activate a custom stateless FeatureTransformProgram across Nanite MZTT and static glTF models.
+   * Rejects atomically with user-mapped WGSL compilation diagnostics without disrupting any currently active program.
+   */
+  async createFeatureTransformProgram(
+    programId: number,
+    options: NormalizedFeatureTransformProgramOptions
+  ): Promise<void> {
+    if (this._closed) {
+      throw new Error('Model collection is destroyed.');
+    }
+    const prevOptions = this._customProgramOptions;
+    this._computeExplodeFrame(options);
+    let compiledAny = false;
+    let gltfPass: GltfFeatureTransformPass | undefined;
+    const hasReadyGltf = Array.from(this._instances.values()).some(
+      (e) => e.mztt === undefined && e.status === 'ready'
+    );
+    try {
+      if (this._unified !== undefined) {
+        await this._unified.setFeatureTransformProgram(
+          options,
+          this._explodeOriginEcef,
+          this._explodeUpEcef,
+          this._explodeLayerScale
+        );
+        compiledAny = true;
+      }
+      if (hasReadyGltf || !compiledAny) {
+        gltfPass = await this._ensureGltfTransformPass();
+        await gltfPass.setCustomProgram(options);
+        compiledAny = true;
+      }
+    } catch (error) {
+      // Restore compute frame for the preserved previous program before propagating compilation diagnostics.
+      this._computeExplodeFrame(prevOptions);
+      throw error;
+    }
+    this._customProgramId = programId;
+    this._customProgramOptions = options;
+    this._syncResidencyDynamicBounds();
+    for (const entry of Array.from(this._instances.values())) {
+      if (entry.mztt !== undefined || entry.status !== 'ready') {
+        continue;
+      }
+      this._gltfStyleMutated = true;
+      await this._syncGltfTransforms(entry, false);
+    }
+  }
+
+  /** Patch uniforms, Float64 origin anchor, boundsPolicy, or enabled flag on the currently active custom program. */
+  async updateFeatureTransformProgram(
+    programId: number,
+    patch: FeatureTransformProgramPatch
+  ): Promise<void> {
+    if (this._closed) {
+      throw new Error('Model collection is destroyed.');
+    }
+    if (this._customProgramOptions === undefined || this._customProgramId !== programId) {
+      return;
+    }
+    const cur = this._customProgramOptions;
+    const nextOrigin =
+      patch.originEcef === undefined ? cur.originEcef : patch.originEcef === null ? undefined : patch.originEcef;
+    const nextOptions: NormalizedFeatureTransformProgramOptions = Object.freeze({
+      ...cur,
+      ...(patch.enabled === undefined ? {} : { enabled: patch.enabled }),
+      ...(patch.uniformBytes === undefined ? {} : { initialUniformBytes: new Uint8Array(patch.uniformBytes) }),
+      ...(nextOrigin === undefined ? { originEcef: undefined } : { originEcef: nextOrigin }),
+      ...(patch.boundsPolicy === undefined ? {} : { boundsPolicy: patch.boundsPolicy }),
+    });
+    this._customProgramOptions = nextOptions;
+    this._computeExplodeFrame(nextOptions);
+    this._syncResidencyDynamicBounds();
+    if (this._unified !== undefined) {
+      await this._unified.updateFeatureTransformProgram(patch);
+      this._unified.updateExplodeFrame(
+        this._explodeOriginEcef,
+        this._explodeUpEcef,
+        this._explodeLayerScale
+      );
+    }
+    if (this._gltfTransformPass !== undefined) {
+      const changed = this._gltfTransformPass.updateCustomProgram(patch);
+      if (changed) {
+        this._gltfStyleMutated = true;
+      }
+    }
+    if (patch.enabled !== undefined) {
+      for (const entry of Array.from(this._instances.values())) {
+        if (entry.mztt !== undefined || entry.status !== 'ready') {
+          continue;
+        }
+        await this._syncGltfTransforms(entry, false);
+      }
+    }
+  }
+
+  /** Destroy a custom FeatureTransformProgram; only clears GPU state if this program is the currently active owner. */
+  async destroyFeatureTransformProgram(programId: number): Promise<void> {
+    if (this._closed || this._customProgramId !== programId) {
+      return;
+    }
+    this._customProgramId = 0;
+    this._customProgramOptions = undefined;
+    this._computeExplodeFrame();
+    this._syncResidencyDynamicBounds();
+    if (this._unified !== undefined) {
+      await this._unified.clearFeatureTransformProgram();
+    }
+    if (this._gltfTransformPass !== undefined) {
+      if (this._gltfTransformPass.clearCustomProgram()) {
+        this._gltfStyleMutated = true;
+      }
     }
     for (const entry of Array.from(this._instances.values())) {
       if (entry.mztt !== undefined || entry.status !== 'ready') {
@@ -951,8 +1081,11 @@ export class ModelCollection implements SceneGeometryWork {
     await this._syncGltfTransforms(entry);
   }
 
-  private _computeExplodeFrame(): void {
-    const filterIds = this._explodeOptions?.modelIds;
+  private _computeExplodeFrame(
+    customOverride: NormalizedFeatureTransformProgramOptions | undefined = this._customProgramOptions
+  ): void {
+    const customActive = customOverride !== undefined && customOverride.enabled;
+    const filterIds = customActive ? customOverride.modelIds : this._explodeOptions?.modelIds;
     let combined: BoundingSphere | undefined;
     for (const entry of this._instances.values()) {
       if (entry.bounds === undefined) {
@@ -977,13 +1110,10 @@ export class ModelCollection implements SceneGeometryWork {
             : BoundingSphere.union(combined, entry.bounds, combined);
       }
     }
+    const explicitOrigin = customActive ? customOverride.originEcef : this._explodeOptions?.origin;
     const originVec =
-      this._explodeOptions?.origin !== undefined
-        ? new Cartesian3(
-            this._explodeOptions.origin[0],
-            this._explodeOptions.origin[1],
-            this._explodeOptions.origin[2]
-          )
+      explicitOrigin !== undefined
+        ? new Cartesian3(explicitOrigin[0], explicitOrigin[1], explicitOrigin[2])
         : combined !== undefined
           ? combined.center
           : Cartesian3.ZERO;
@@ -995,6 +1125,43 @@ export class ModelCollection implements SceneGeometryWork {
       this._explodeUpEcef = [0, 0, 1];
     }
     this._explodeLayerScale = combined !== undefined ? Math.max(0.5, combined.radius * 0.65) : 180;
+  }
+
+  private _syncResidencyDynamicBounds(): void {
+    const custom = this._customProgramOptions;
+    const customEnabled = custom !== undefined && custom.enabled;
+    const explode = this._explodeOptions;
+    const explodeEnabled = explode !== undefined && explode.enabled && explode.progress > 0;
+    let explodeExpand = 0;
+    if (explodeEnabled) {
+      const modeMult =
+        explode.mode === 'layered' ? 1.35 : explode.mode === 'spiral' ? 1.65 : 1.55;
+      explodeExpand = explode.progress * Math.max(0, explode.radius) * modeMult + 6;
+    }
+    for (const entry of this._instances.values()) {
+      const residency = entry.mztt?.residency;
+      if (residency === undefined) {
+        continue;
+      }
+      const coversCustom =
+        customEnabled && (custom.modelIds === undefined || custom.modelIds.includes(entry.id));
+      if (coversCustom) {
+        if (custom.boundsPolicy.mode === 'bounded') {
+          residency.setDynamicBoundsPolicy(custom.boundsPolicy.maxDisplacementMeters + 6, false);
+        } else {
+          // Both 'refit' and 'unbounded' keep the tile resident on CPU and delegate exact frustum culling to GPU dynRootBox.
+          residency.setDynamicBoundsPolicy(0, true);
+        }
+        continue;
+      }
+      const coversExplode =
+        explodeEnabled && (explode.modelIds === undefined || explode.modelIds.includes(entry.id));
+      if (coversExplode) {
+        residency.setDynamicBoundsPolicy(explodeExpand, false);
+      } else {
+        residency.setDynamicBoundsPolicy(0, false);
+      }
+    }
   }
 
   private _refreshExplodeFrame(): void {
@@ -1027,20 +1194,31 @@ export class ModelCollection implements SceneGeometryWork {
     if (entry.mztt !== undefined || entry.draws.length === 0) {
       return;
     }
+    const wantsCustom =
+      this._customProgramOptions?.enabled === true &&
+      (this._customProgramOptions.modelIds === undefined ||
+        this._customProgramOptions.modelIds.includes(entry.id));
     const wantsExplode =
+      !wantsCustom &&
       this._explodeOptions?.enabled === true &&
       (this._explodeOptions.modelIds === undefined || this._explodeOptions.modelIds.includes(entry.id));
     const hasManual = this._gltfStyles.hasModelManualTransforms(entry.id);
-    if (!wantsExplode && !hasManual) {
+    if (!wantsCustom && !wantsExplode && !hasManual) {
       this._gltfTransformPass?.removeModel(entry.id);
       return;
     }
     const wasActive = this._gltfTransformPass?.hasModel(entry.id) === true;
-    if (wasActive && !updateManual) {
-      return;
-    }
     const pass = await this._ensureGltfTransformPass();
     if (this._instances.get(entry.id) !== entry || this._closed) {
+      return;
+    }
+    if (wantsCustom && !pass.hasActiveCustomProgram && this._customProgramOptions !== undefined) {
+      await pass.setCustomProgram(this._customProgramOptions);
+      if (this._instances.get(entry.id) !== entry || this._closed) {
+        return;
+      }
+    }
+    if (wasActive && !updateManual) {
       return;
     }
     pass.ensureModel(entry.id, entry.draws);
@@ -1323,7 +1501,16 @@ export class ModelCollection implements SceneGeometryWork {
           })));
           installSignal.throwIfAborted();
           runtime.setColorScale(this._colorScale);
-          if (this._explodeOptions !== undefined) {
+          if (this._customProgramOptions !== undefined) {
+            this._computeExplodeFrame();
+            await runtime.setFeatureTransformProgram(
+              this._customProgramOptions,
+              this._explodeOriginEcef,
+              this._explodeUpEcef,
+              this._explodeLayerScale
+            );
+            installSignal.throwIfAborted();
+          } else if (this._explodeOptions !== undefined) {
             this._computeExplodeFrame();
             await runtime.setExplodeEffect(
               this._explodeOptions,
@@ -1371,6 +1558,7 @@ export class ModelCollection implements SceneGeometryWork {
             ? NANITE_RELAXED_TILE_RETIRE_DELAY_MS
             : NANITE_DEFAULT_TILE_RETIRE_DELAY_MS
       );
+      this._syncResidencyDynamicBounds();
       entry.status = 'ready';
       entry.revision++;
       this._notify(this._snapshot(entry));
@@ -1517,9 +1705,9 @@ export class ModelCollection implements SceneGeometryWork {
       if (this._instances.get(entry.id) !== entry) {
         return;
       }
-      if (this._explodeOptions?.enabled) {
+      if (this._explodeOptions?.enabled || this._customProgramOptions?.enabled) {
         this._gltfStyleMutated = true;
-    await this._syncGltfTransforms(entry);
+        await this._syncGltfTransforms(entry);
         if (this._instances.get(entry.id) !== entry) {
           return;
         }

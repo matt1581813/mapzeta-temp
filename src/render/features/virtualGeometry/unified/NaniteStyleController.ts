@@ -7,6 +7,7 @@ import type {
   FeaturePageSelector,
   FeatureTargetQuery,
 } from '../../../../shared/nanite/NativeStream.js';
+import type { NormalizedFeatureBoundsPolicy } from '../../../../shared/protocol/FeatureTransformProgramProtocol.js';
 import type {
   ModelColorMode,
   NormalizedModelExplodeOptions,
@@ -383,6 +384,13 @@ export class NaniteStyleController {
   private _dynamicGlassCount = 0;
   private _activeTransformTileCount = 0;
   private _explode: NormalizedModelExplodeOptions | undefined;
+  private _customProgram:
+    | {
+        readonly enabled: boolean;
+        readonly modelIds?: readonly number[] | undefined;
+        readonly boundsPolicy: NormalizedFeatureBoundsPolicy;
+      }
+    | undefined;
   private _transformPass: NaniteFeatureTransformPass | undefined;
 
   constructor(
@@ -423,7 +431,16 @@ export class NaniteStyleController {
         maxManual = tile.maxManualTranslate;
       }
     }
-    return maxManual > 0 ? maxManual + 6 : 0;
+    let boundedCustom = 0;
+    if (
+      this._customProgram !== undefined &&
+      this._customProgram.enabled &&
+      this._customProgram.boundsPolicy.mode === 'bounded'
+    ) {
+      boundedCustom = this._customProgram.boundsPolicy.maxDisplacementMeters;
+    }
+    const base = Math.max(maxManual, boundedCustom);
+    return base > 0 ? base + 6 : 0;
   }
 
   /** Conservative meters to inflate frustum bounds when per-feature explode or manual transforms are active. */
@@ -443,7 +460,16 @@ export class NaniteStyleController {
         maxManual = tile.maxManualTranslate;
       }
     }
-    return explodeExpand + maxManual > 0 ? explodeExpand + maxManual + 6 : 0;
+    let boundedCustom = 0;
+    if (
+      this._customProgram !== undefined &&
+      this._customProgram.enabled &&
+      this._customProgram.boundsPolicy.mode === 'bounded'
+    ) {
+      boundedCustom = this._customProgram.boundsPolicy.maxDisplacementMeters;
+    }
+    const total = Math.max(explodeExpand + maxManual, boundedCustom + maxManual);
+    return total > 0 ? total + 6 : 0;
   }
 
   hasModel(modelId: number): boolean {
@@ -455,6 +481,24 @@ export class NaniteStyleController {
     options: NormalizedModelExplodeOptions | undefined
   ): Promise<StyleMutationOutcome> {
     this._explode = options;
+    return this._reconcileGlobalTransformState();
+  }
+
+  /** Enable, update, or clear a custom stateless FeatureTransformProgram across mounted Nanite tiles. */
+  async setCustomProgramState(
+    state:
+      | {
+          readonly enabled: boolean;
+          readonly modelIds?: readonly number[] | undefined;
+          readonly boundsPolicy: NormalizedFeatureBoundsPolicy;
+        }
+      | undefined
+  ): Promise<StyleMutationOutcome> {
+    this._customProgram = state;
+    return this._reconcileGlobalTransformState();
+  }
+
+  private async _reconcileGlobalTransformState(): Promise<StyleMutationOutcome> {
     let occlusionDirty = false;
     let outlineDirty = false;
     let styleDirty = false;
@@ -465,9 +509,10 @@ export class NaniteStyleController {
       if (!tile.alive) {
         continue;
       }
-      const wantsExplode = this._doesExplodeCoverModel(tile.reg.modelId);
+      const wantsCustom = this._doesCustomProgramCoverModel(tile.reg.modelId);
+      const wantsExplode = !wantsCustom && this._doesExplodeCoverModel(tile.reg.modelId);
       const hasManual = this._hasTileManualTransforms(tile);
-      const nextActive = (wantsExplode || hasManual) && tile.reg.featureDescriptor !== undefined;
+      const nextActive = (wantsCustom || wantsExplode || hasManual) && tile.reg.featureDescriptor !== undefined;
       const nextExplodeActive = nextActive && wantsExplode;
       if (nextActive === tile.transformActive && nextExplodeActive === tile.explodeActive) {
         if (nextActive) {
@@ -510,7 +555,7 @@ export class NaniteStyleController {
       let totalResidentPages = 0;
       const prefetchTiles: TileStyleRecord[] = [];
       for (const tile of tilesNeedingWarmup) {
-        if (!tile.alive || !this._doesExplodeCoverModel(tile.reg.modelId)) {
+        if (!tile.alive || !this._doesGlobalTransformCoverModel(tile.reg.modelId)) {
           continue;
         }
         const cat = tile.allCatalog;
@@ -562,10 +607,10 @@ export class NaniteStyleController {
     return { occlusionDirty, outlineDirty, styleDirty };
   }
 
-  /** Reconcile a newly mounted tile against an already-active global explode effect. */
+  /** Reconcile a newly mounted tile against an already-active global explode or custom transform program. */
   async reconcileTileExplode(modelId: number): Promise<StyleMutationOutcome> {
     const tile = this._tilesByModel.get(modelId);
-    if (tile === undefined || !tile.alive || !this._doesExplodeCoverModel(modelId)) {
+    if (tile === undefined || !tile.alive || !this._doesGlobalTransformCoverModel(modelId)) {
       return { occlusionDirty: false, outlineDirty: false, styleDirty: false };
     }
     const allComps = new Set<number>(tile.compByIndex.keys());
@@ -1119,10 +1164,11 @@ export class NaniteStyleController {
 
     const effectiveDirty = new Set<number>(dirtyComponents);
 
-    // 0. Reconcile per-feature GPU transform table (explode + explicit per-feature manual overrides).
-    const wantsExplode = this._doesExplodeCoverModel(tile.reg.modelId);
+    // 0. Reconcile per-feature GPU transform table (custom program, explode, and explicit per-feature manual overrides).
+    const wantsCustom = this._doesCustomProgramCoverModel(tile.reg.modelId);
+    const wantsExplode = !wantsCustom && this._doesExplodeCoverModel(tile.reg.modelId);
     const hasManual = this._hasTileManualTransforms(tile);
-    const wantsTransform = (wantsExplode || hasManual) && tile.reg.featureDescriptor !== undefined;
+    const wantsTransform = (wantsCustom || wantsExplode || hasManual) && tile.reg.featureDescriptor !== undefined;
 
     if (wantsTransform && tile.allCatalog === undefined) {
       await this._ensureAllCatalog(tile);
@@ -1139,10 +1185,12 @@ export class NaniteStyleController {
       }
     }
 
-    // Re-evaluate live explode/manual demand after awaits so a concurrent disable/clear is never overwritten.
-    const liveWantsExplode = this._doesExplodeCoverModel(tile.reg.modelId);
+    // Re-evaluate live custom/explode/manual demand after awaits so a concurrent disable/clear is never overwritten.
+    const liveWantsCustom = this._doesCustomProgramCoverModel(tile.reg.modelId);
+    const liveWantsExplode = !liveWantsCustom && this._doesExplodeCoverModel(tile.reg.modelId);
     const liveHasManual = this._hasTileManualTransforms(tile);
-    const liveWantsTransform = (liveWantsExplode || liveHasManual) && tile.reg.featureDescriptor !== undefined;
+    const liveWantsTransform =
+      (liveWantsCustom || liveWantsExplode || liveHasManual) && tile.reg.featureDescriptor !== undefined;
     const nextTransformActive =
       liveWantsTransform &&
       tile.allCatalog !== null &&
@@ -1947,7 +1995,7 @@ export class NaniteStyleController {
       tile.reg.featureDescriptor === undefined ||
       cat === null ||
       cat === undefined ||
-      !this._doesExplodeCoverModel(tile.reg.modelId)
+      !this._doesGlobalTransformCoverModel(tile.reg.modelId)
     ) {
       return;
     }
@@ -2099,7 +2147,7 @@ export class NaniteStyleController {
       const allowedByPrefetch =
         allowedPrefetchSet !== undefined &&
         req.sel.set === allowedPrefetchSet &&
-        this._doesExplodeCoverModel(tile.reg.modelId);
+        this._doesGlobalTransformCoverModel(tile.reg.modelId);
       if (!tile.alive || (!allowedByPrefetch && !tile.styledGeometries.get(req.sel.geometry)?.has(req.sel.set))) {
         continue;
       }
@@ -2255,6 +2303,17 @@ export class NaniteStyleController {
       return false;
     }
     return this._explode.modelIds === undefined || this._explode.modelIds.includes(modelId);
+  }
+
+  private _doesCustomProgramCoverModel(modelId: number): boolean {
+    if (this._customProgram === undefined || !this._customProgram.enabled) {
+      return false;
+    }
+    return this._customProgram.modelIds === undefined || this._customProgram.modelIds.includes(modelId);
+  }
+
+  private _doesGlobalTransformCoverModel(modelId: number): boolean {
+    return this._doesCustomProgramCoverModel(modelId) || this._doesExplodeCoverModel(modelId);
   }
 
   private _hasTileManualTransforms(tile: TileStyleRecord): boolean {

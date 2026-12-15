@@ -1,5 +1,11 @@
 import { Cartesian3, Matrix3, Matrix4 } from '@cesium/core';
 import type {
+  FeatureTransformProgramPatch,
+  NormalizedFeatureBoundsPolicy,
+  NormalizedFeatureTransformProgramOptions,
+  NormalizedFeatureUniformLayout,
+} from '../../../shared/protocol/FeatureTransformProgramProtocol.js';
+import type {
   ModelExplodeMode,
   NormalizedModelExplodeOptions,
   NormalizedModelFeatureTransform,
@@ -10,6 +16,10 @@ import type { BindGroupLayoutRecord } from '../../gpu/shaders/BindGroupLayoutCac
 import type { PipelineHandle } from '../../gpu/shaders/PipelineHandle.js';
 import type { ShaderModuleHandle } from '../../gpu/shaders/ShaderModuleHandle.js';
 import { createShaderSource } from '../../gpu/shaders/ShaderSource.js';
+import {
+  compileFeatureTransformProgram,
+  type CompiledFeatureTransformProgram,
+} from '../virtualGeometry/unified/FeatureTransformShaderCompiler.js';
 import transformComputeCode from '../virtualGeometry/unified/shaders/naniteFeatureTransformCompute.wgsl';
 import boundsReduceCode from './shaders/gltfFeatureBoundsReduce.wgsl';
 import vertexTransformCode from './shaders/gltfFeatureVertexTransform.wgsl';
@@ -77,6 +87,25 @@ interface ModelGpuTransformState {
   computeBindGroup?: GPUBindGroup | undefined;
   cachedManualBuffer?: GPUBuffer | undefined;
   cachedComputeUniformBuffer?: GPUBuffer | undefined;
+  customComputeBindGroup?: GPUBindGroup | undefined;
+  cachedCustomManualBuffer?: GPUBuffer | undefined;
+  cachedCustomUniformBuffer?: GPUBuffer | undefined;
+  cachedCustomUserUniformBuffer?: GPUBuffer | undefined;
+  cachedCustomPipeline?: GPUComputePipeline | undefined;
+}
+
+interface ActiveGltfCustomProgram {
+  readonly id: string;
+  readonly compiled: CompiledFeatureTransformProgram;
+  readonly uniformBuffer: GPUBuffer;
+  readonly uniformLayout: NormalizedFeatureUniformLayout;
+  uniformBytes: Uint8Array;
+  uniformDirty: boolean;
+  enabled: boolean;
+  originEcef: readonly [number, number, number] | undefined;
+  boundsPolicy: NormalizedFeatureBoundsPolicy;
+  readonly modelIds: readonly number[] | undefined;
+  timeSeconds: number;
 }
 
 interface PendingGltfTransformCommit {
@@ -102,11 +131,13 @@ export class GltfFeatureTransformPass {
   private readonly _pipelines: PipelineHandle<GPUComputePipeline>[] = [];
   private _reduceLayout!: BindGroupLayoutRecord;
   private _computeLayout!: BindGroupLayoutRecord;
+  private _customComputeLayout!: BindGroupLayoutRecord;
   private _vertexLayout!: BindGroupLayoutRecord;
   private _initBoundsPipeline!: PipelineHandle<GPUComputePipeline>;
   private _reduceBoundsPipeline!: PipelineHandle<GPUComputePipeline>;
   private _computeTransformsPipeline!: PipelineHandle<GPUComputePipeline>;
   private _transformVerticesPipeline!: PipelineHandle<GPUComputePipeline>;
+  private _customProgram: ActiveGltfCustomProgram | undefined;
 
   private _reduceUniformBuffer!: GPUBuffer;
   private _computeUniformBuffer!: GPUBuffer;
@@ -174,6 +205,128 @@ export class GltfFeatureTransformPass {
     return this._models.has(modelId);
   }
 
+  get hasActiveCustomProgram(): boolean {
+    return this._customProgram !== undefined && this._customProgram.enabled;
+  }
+
+  doesCustomProgramCoverModel(modelId: number): boolean {
+    const p = this._customProgram;
+    if (p === undefined || !p.enabled) {
+      return false;
+    }
+    return p.modelIds === undefined || p.modelIds.includes(modelId);
+  }
+
+  /** Compile and activate a stateless custom WGSL FeatureTransformProgram for glTF models atomically. */
+  async setCustomProgram(options: NormalizedFeatureTransformProgramOptions): Promise<void> {
+    if (this._destroyed) {
+      throw new Error('GltfFeatureTransformPass is destroyed.');
+    }
+    const compiled = await compileFeatureTransformProgram(
+      this._backend,
+      this._customComputeLayout,
+      options
+    );
+    if (this._destroyed) {
+      return;
+    }
+    const uniformBuffer = this._backend.createBufferResource({
+      label: `gltf custom feature uniforms ${options.id}`,
+      size: options.uniformLayout.byteLength,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    const uniformBytes = new Uint8Array(options.initialUniformBytes);
+    this._backend.device.queue.writeBuffer(
+      uniformBuffer,
+      0,
+      uniformBytes.buffer,
+      uniformBytes.byteOffset,
+      uniformBytes.byteLength
+    );
+    if (this._customProgram !== undefined) {
+      this._pendingRelease.push(this._customProgram.uniformBuffer);
+    }
+    this._customProgram = {
+      id: options.id,
+      compiled,
+      uniformBuffer,
+      uniformLayout: options.uniformLayout,
+      uniformBytes,
+      uniformDirty: false,
+      enabled: options.enabled,
+      originEcef: options.originEcef,
+      boundsPolicy: options.boundsPolicy,
+      modelIds: options.modelIds,
+      timeSeconds: 0,
+    };
+    for (const state of this._models.values()) {
+      state.customComputeBindGroup = undefined;
+      state.needsCompute = true;
+    }
+  }
+
+  /** Update active custom program uniforms, origin anchor, boundsPolicy, or enabled flag without WGSL recompilation. */
+  updateCustomProgram(patch: FeatureTransformProgramPatch): boolean {
+    const p = this._customProgram;
+    if (this._destroyed || p === undefined) {
+      return false;
+    }
+    let changed = false;
+    if (patch.uniformBytes !== undefined) {
+      if (patch.uniformBytes.byteLength !== p.uniformLayout.byteLength) {
+        throw new RangeError(
+          `Custom glTF program "${p.id}" uniform byteLength mismatch (${patch.uniformBytes.byteLength} !== ${p.uniformLayout.byteLength}).`
+        );
+      }
+      p.uniformBytes.set(patch.uniformBytes);
+      p.uniformDirty = true;
+      changed = true;
+    }
+    if (patch.enabled !== undefined && patch.enabled !== p.enabled) {
+      p.enabled = patch.enabled;
+      changed = true;
+    }
+    if (patch.originEcef !== undefined) {
+      const nextOrigin = patch.originEcef === null ? undefined : patch.originEcef;
+      const sameOrigin =
+        nextOrigin === p.originEcef ||
+        (nextOrigin !== undefined &&
+          p.originEcef !== undefined &&
+          nextOrigin[0] === p.originEcef[0] &&
+          nextOrigin[1] === p.originEcef[1] &&
+          nextOrigin[2] === p.originEcef[2]);
+      if (!sameOrigin) {
+        p.originEcef = nextOrigin;
+        changed = true;
+      }
+    }
+    if (patch.boundsPolicy !== undefined) {
+      p.boundsPolicy = patch.boundsPolicy;
+      changed = true;
+    }
+    if (changed) {
+      for (const state of this._models.values()) {
+        if (p.modelIds === undefined || p.modelIds.includes(state.modelId)) {
+          state.needsCompute = true;
+        }
+      }
+    }
+    return changed;
+  }
+
+  clearCustomProgram(): boolean {
+    if (this._customProgram === undefined) {
+      return false;
+    }
+    this._pendingRelease.push(this._customProgram.uniformBuffer);
+    this._customProgram = undefined;
+    for (const state of this._models.values()) {
+      state.customComputeBindGroup = undefined;
+      state.needsCompute = true;
+    }
+    return true;
+  }
+
   private async _prepare(): Promise<void> {
     const b = this._backend;
     const layout = (entries: GPUBindGroupLayoutEntry[]) => b.bindGroupLayouts.getOrCreate({ entries });
@@ -200,6 +353,19 @@ export class GltfFeatureTransformPass {
       { binding: 2, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
       { binding: 3, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
       { binding: 4, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
+    ]);
+
+    this._customComputeLayout = await layout([
+      {
+        binding: 0,
+        visibility: STAGE_COMPUTE,
+        buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 64 },
+      },
+      { binding: 1, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
+      { binding: 2, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
+      { binding: 3, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
+      { binding: 4, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
+      { binding: 5, visibility: STAGE_COMPUTE, buffer: { type: 'uniform' } },
     ]);
 
     this._vertexLayout = await layout([
@@ -628,6 +794,10 @@ export class GltfFeatureTransformPass {
       }
     }
 
+    const activeCustom =
+      this._customProgram !== undefined && this._customProgram.enabled ? this._customProgram : undefined;
+    const effectiveOriginEcef = activeCustom?.originEcef ?? originEcef;
+
     const toReduce = this._scratchToReduce;
     const toCompute = this._scratchToCompute;
     toReduce.length = 0;
@@ -636,18 +806,18 @@ export class GltfFeatureTransformPass {
     for (const state of this._models.values()) {
       if (
         !state.compFramesUploaded ||
-        state.lastOriginX !== originEcef[0] ||
-        state.lastOriginY !== originEcef[1] ||
-        state.lastOriginZ !== originEcef[2] ||
+        state.lastOriginX !== effectiveOriginEcef[0] ||
+        state.lastOriginY !== effectiveOriginEcef[1] ||
+        state.lastOriginZ !== effectiveOriginEcef[2] ||
         state.lastUpX !== upEcef[0] ||
         state.lastUpY !== upEcef[1] ||
         state.lastUpZ !== upEcef[2]
       ) {
-        this._uploadDrawFrames(state, originEcef, upEcef);
+        this._uploadDrawFrames(state, effectiveOriginEcef, upEcef);
         state.compFramesUploaded = true;
-        state.lastOriginX = originEcef[0];
-        state.lastOriginY = originEcef[1];
-        state.lastOriginZ = originEcef[2];
+        state.lastOriginX = effectiveOriginEcef[0];
+        state.lastOriginY = effectiveOriginEcef[1];
+        state.lastOriginZ = effectiveOriginEcef[2];
         state.lastUpX = upEcef[0];
         state.lastUpY = upEcef[1];
         state.lastUpZ = upEcef[2];
@@ -753,36 +923,68 @@ export class GltfFeatureTransformPass {
 
     for (let i = 0; i < toCompute.length; i++) {
       const state = toCompute[i]!;
+      const modelCustom =
+        activeCustom !== undefined &&
+        (activeCustom.modelIds === undefined || activeCustom.modelIds.includes(state.modelId));
       const modelExplodes =
-        explodeActive && (explode.modelIds === undefined || explode.modelIds.includes(state.modelId));
+        !modelCustom &&
+        explodeActive &&
+        (explode.modelIds === undefined || explode.modelIds.includes(state.modelId));
       const writeBoth = !state.hasWrittenOnce;
       const writeParity: 0 | 1 = writeBoth ? 0 : state.writeParity === 0 ? 1 : 0;
-      const flags =
-        (writeParity & 1) |
-        (1 << 1) |
-        (writeBoth ? 4 : 0) |
-        (modelExplodes ? 8 : 0) |
-        ((modeIdx & 3) << 4);
 
       const w = i * strideWords;
       this._computeUniformWords[w] = state.localCount >>> 0;
       this._computeUniformWords[w + 1] = 0;
       this._computeUniformWords[w + 2] = 0; // transformTableBuffer starts at word 0
-      this._computeUniformWords[w + 3] = flags >>> 0;
-      this._computeUniformFloats[w + 4] = modelExplodes ? progress : 0;
-      this._computeUniformFloats[w + 5] = modelExplodes ? radius : 0;
-      this._computeUniformFloats[w + 6] = modelExplodes ? spin : 0;
-      this._computeUniformFloats[w + 7] = modelExplodes ? targetScale : 1;
-      this._computeUniformWords[w + 8] = state.modelId >>> 0;
-      this._computeUniformWords[w + 9] = state.hasManualOverrides ? 1 : 0;
-      this._computeUniformWords[w + 10] = state.draws.length >>> 0;
-      this._computeUniformWords[w + 11] = 1; // hasBounds
-      this._computeUniformFloats[w + 12] = 0;
-      this._computeUniformFloats[w + 13] = 0;
-      this._computeUniformFloats[w + 14] = 0;
-      this._computeUniformFloats[w + 15] = safeLayerScale;
+      if (modelCustom) {
+        const flags = (writeParity & 1) | (1 << 1) | (writeBoth ? 4 : 0) | 8;
+        this._computeUniformWords[w + 3] = flags >>> 0;
+        this._computeUniformFloats[w + 4] = activeCustom!.timeSeconds;
+        this._computeUniformFloats[w + 5] = 0;
+        this._computeUniformFloats[w + 6] = safeLayerScale;
+        this._computeUniformFloats[w + 7] = 0;
+        this._computeUniformWords[w + 8] = state.modelId >>> 0;
+        this._computeUniformWords[w + 9] = state.hasManualOverrides ? 1 : 0;
+        this._computeUniformWords[w + 10] = state.draws.length >>> 0;
+        this._computeUniformWords[w + 11] = 1; // hasBounds
+        this._computeUniformFloats[w + 12] = 0;
+        this._computeUniformFloats[w + 13] = 0;
+        this._computeUniformFloats[w + 14] = 0;
+        this._computeUniformWords[w + 15] = 0;
+      } else {
+        const flags =
+          (writeParity & 1) |
+          (1 << 1) |
+          (writeBoth ? 4 : 0) |
+          (modelExplodes ? 8 : 0) |
+          ((modeIdx & 3) << 4);
+        this._computeUniformWords[w + 3] = flags >>> 0;
+        this._computeUniformFloats[w + 4] = modelExplodes ? progress : 0;
+        this._computeUniformFloats[w + 5] = modelExplodes ? radius : 0;
+        this._computeUniformFloats[w + 6] = modelExplodes ? spin : 0;
+        this._computeUniformFloats[w + 7] = modelExplodes ? targetScale : 1;
+        this._computeUniformWords[w + 8] = state.modelId >>> 0;
+        this._computeUniformWords[w + 9] = state.hasManualOverrides ? 1 : 0;
+        this._computeUniformWords[w + 10] = state.draws.length >>> 0;
+        this._computeUniformWords[w + 11] = 1; // hasBounds
+        this._computeUniformFloats[w + 12] = 0;
+        this._computeUniformFloats[w + 13] = 0;
+        this._computeUniformFloats[w + 14] = 0;
+        this._computeUniformFloats[w + 15] = safeLayerScale;
+      }
 
       computeCommits.push({ state, nextWriteParity: writeParity });
+    }
+    if (activeCustom !== undefined && activeCustom.uniformDirty) {
+      device.queue.writeBuffer(
+        activeCustom.uniformBuffer,
+        0,
+        activeCustom.uniformBytes.buffer,
+        activeCustom.uniformBytes.byteOffset,
+        activeCustom.uniformBytes.byteLength
+      );
+      activeCustom.uniformDirty = false;
     }
     device.queue.writeBuffer(
       this._computeUniformBuffer,
@@ -793,29 +995,77 @@ export class GltfFeatureTransformPass {
     );
 
     const matPass = encoder.beginComputePass({ label: 'gltf.featureTransformCompute' });
-    matPass.setPipeline(this._computeTransformsPipeline.pipeline!);
+    let boundMatPipe: GPUComputePipeline | undefined;
     for (let i = 0; i < toCompute.length; i++) {
       const state = toCompute[i]!;
-      if (
-        state.computeBindGroup === undefined ||
-        state.cachedManualBuffer !== state.manualBuffer ||
-        state.cachedComputeUniformBuffer !== this._computeUniformBuffer
-      ) {
-        state.computeBindGroup = device.createBindGroup({
-          layout: this._computeLayout.layout,
-          entries: [
-            { binding: 0, resource: { buffer: this._computeUniformBuffer, offset: 0, size: 64 } },
-            { binding: 1, resource: { buffer: state.boundsBuffer } },
-            { binding: 2, resource: { buffer: state.compFramesBuffer } },
-            { binding: 3, resource: { buffer: state.manualBuffer } },
-            { binding: 4, resource: { buffer: state.transformTableBuffer } },
-          ],
-        });
-        state.cachedManualBuffer = state.manualBuffer;
-        state.cachedComputeUniformBuffer = this._computeUniformBuffer;
+      const modelCustom =
+        activeCustom !== undefined &&
+        (activeCustom.modelIds === undefined || activeCustom.modelIds.includes(state.modelId));
+      if (modelCustom) {
+        const customPipe = activeCustom!.compiled.pipeline;
+        if (boundMatPipe !== customPipe) {
+          matPass.setPipeline(customPipe);
+          boundMatPipe = customPipe;
+        }
+        if (
+          state.customComputeBindGroup === undefined ||
+          state.cachedCustomManualBuffer !== state.manualBuffer ||
+          state.cachedCustomUniformBuffer !== this._computeUniformBuffer ||
+          state.cachedCustomUserUniformBuffer !== activeCustom!.uniformBuffer ||
+          state.cachedCustomPipeline !== customPipe
+        ) {
+          state.customComputeBindGroup = device.createBindGroup({
+            layout: this._customComputeLayout.layout,
+            entries: [
+              { binding: 0, resource: { buffer: this._computeUniformBuffer, offset: 0, size: 64 } },
+              { binding: 1, resource: { buffer: state.boundsBuffer } },
+              { binding: 2, resource: { buffer: state.compFramesBuffer } },
+              { binding: 3, resource: { buffer: state.manualBuffer } },
+              { binding: 4, resource: { buffer: state.transformTableBuffer } },
+              {
+                binding: 5,
+                resource: {
+                  buffer: activeCustom!.uniformBuffer,
+                  offset: 0,
+                  size: activeCustom!.uniformLayout.byteLength,
+                },
+              },
+            ],
+          });
+          state.cachedCustomManualBuffer = state.manualBuffer;
+          state.cachedCustomUniformBuffer = this._computeUniformBuffer;
+          state.cachedCustomUserUniformBuffer = activeCustom!.uniformBuffer;
+          state.cachedCustomPipeline = customPipe;
+        }
+        matPass.setBindGroup(0, state.customComputeBindGroup, [i * UNIFORM_STRIDE]);
+        matPass.dispatchWorkgroups(Math.ceil(state.localCount / 64), 1, 1);
+      } else {
+        const builtinPipe = this._computeTransformsPipeline.pipeline!;
+        if (boundMatPipe !== builtinPipe) {
+          matPass.setPipeline(builtinPipe);
+          boundMatPipe = builtinPipe;
+        }
+        if (
+          state.computeBindGroup === undefined ||
+          state.cachedManualBuffer !== state.manualBuffer ||
+          state.cachedComputeUniformBuffer !== this._computeUniformBuffer
+        ) {
+          state.computeBindGroup = device.createBindGroup({
+            layout: this._computeLayout.layout,
+            entries: [
+              { binding: 0, resource: { buffer: this._computeUniformBuffer, offset: 0, size: 64 } },
+              { binding: 1, resource: { buffer: state.boundsBuffer } },
+              { binding: 2, resource: { buffer: state.compFramesBuffer } },
+              { binding: 3, resource: { buffer: state.manualBuffer } },
+              { binding: 4, resource: { buffer: state.transformTableBuffer } },
+            ],
+          });
+          state.cachedManualBuffer = state.manualBuffer;
+          state.cachedComputeUniformBuffer = this._computeUniformBuffer;
+        }
+        matPass.setBindGroup(0, state.computeBindGroup, [i * UNIFORM_STRIDE]);
+        matPass.dispatchWorkgroups(Math.ceil(state.localCount / 64), 1, 1);
       }
-      matPass.setBindGroup(0, state.computeBindGroup, [i * UNIFORM_STRIDE]);
-      matPass.dispatchWorkgroups(Math.ceil(state.localCount / 64), 1, 1);
     }
     matPass.end();
 
@@ -972,6 +1222,10 @@ export class GltfFeatureTransformPass {
     this._destroyed = true;
     for (const id of Array.from(this._models.keys())) {
       this.removeModel(id);
+    }
+    if (this._customProgram !== undefined) {
+      this._pendingRelease.push(this._customProgram.uniformBuffer);
+      this._customProgram = undefined;
     }
     this.settle();
     if (this._reduceUniformBuffer !== undefined) {

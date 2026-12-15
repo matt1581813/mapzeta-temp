@@ -381,6 +381,8 @@ fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
           } else {
             skipSpherePlaneTest = true;
           }
+        } else if ((cf.explodeFlags.x & 4u) != 0u) {
+          skipSpherePlaneTest = true;
         } else {
           let manualExpand = max(cf.explodeSpec.w, bitcast<f32>(cf.outlineInfo.z));
           sphere = vec4f(rawSphere.xyz, rawSphere.w + manualExpand);
@@ -408,14 +410,23 @@ fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
       }
       var visible = skipSpherePlaneTest || isSphereVisiblePlanes(cf.planes, sphere);
       if (visible) {
-        let edge = projectedEdgeScales(lodSphere, cf.baseCamHighNear.w, cf.forwardBudget.xyz, ortho);
+        let useIsotropicLod = hasNodeTransform && !explodeOn;
+        let edge = select(
+          projectedEdgeScales(lodSphere, cf.baseCamHighNear.w, cf.forwardBudget.xyz, ortho),
+          projectedEdgeScalesIsotropic(lodSphere, cf.baseCamHighNear.w, ortho),
+          useIsotropicLod
+        );
         let maxParentErr = sFloat(cOff + 11u);
         if (edge.x > effectiveScale * maxParentErr) {
           visible = false;
         } else {
           let prioEdge = select(
             edge.x,
-            projectedEdgeScales(prioSphere, cf.baseCamHighNear.w, cf.forwardBudget.xyz, ortho).x,
+            select(
+              projectedEdgeScales(prioSphere, cf.baseCamHighNear.w, cf.forwardBudget.xyz, ortho).x,
+              projectedEdgeScalesIsotropic(prioSphere, cf.baseCamHighNear.w, ortho).x,
+              useIsotropicLod
+            ),
             hasNodeTransform && (hasDynNodeBox || explodeOn)
           );
           let projRatio = (effectiveScale * max(maxParentErr, 1e-4)) / max(prioEdge, 1e-6);
@@ -572,7 +583,7 @@ fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
                 }
               }
             }
-          } else {
+          } else if (!(hasNodeTransform && !explodeOn && (cf.explodeFlags.x & 4u) != 0u)) {
             if (hasNodeTransform && all(lo <= hi)) {
               let safeMinScale = max(minScale, 1e-6);
               let manualPad = max(cf.explodeSpec.w, bitcast<f32>(cf.outlineInfo.z)) / safeMinScale;

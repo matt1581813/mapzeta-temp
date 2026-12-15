@@ -31,6 +31,11 @@ import type {
   NativeStreamResult,
 } from '../../../../shared/nanite/NativeStream.js';
 import type {
+  FeatureTransformProgramPatch,
+  NormalizedFeatureBoundsPolicy,
+  NormalizedFeatureTransformProgramOptions,
+} from '../../../../shared/protocol/FeatureTransformProgramProtocol.js';
+import type {
   NormalizedModelExplodeOptions,
   NormalizedModelFeatureStyleEntry,
   NormalizedModelStyleTarget,
@@ -441,6 +446,7 @@ export class NaniteUnifiedRuntime {
     layerHeightScale: number;
     manualExpandMeters: number;
     dynNodeBoundsPrevSame: boolean;
+    customUnboundedFallback: boolean;
   } = {
     enabled: false,
     mode: 0,
@@ -453,7 +459,14 @@ export class NaniteUnifiedRuntime {
     layerHeightScale: 180,
     manualExpandMeters: 0,
     dynNodeBoundsPrevSame: true,
+    customUnboundedFallback: false,
   };
+  private _customProgramActive = false;
+  private _customProgramPolicy: NormalizedFeatureBoundsPolicy | undefined;
+  private _customProgramModelIds: readonly number[] | undefined;
+  private _hzbTransformRevision = -1;
+  private _hzbResidencyRevision = -1;
+  private _hzbActiveInstanceRevision = -1;
 
   private constructor(
     private readonly _backend: WebGPUBackend,
@@ -631,6 +644,97 @@ export class NaniteUnifiedRuntime {
     this._clearEvictedSuppression();
     this._spatialTransformRevision++;
     const outcome = await this._styles.setExplodeEffect(options);
+    this._applyStyleMutationOutcome(outcome);
+  }
+
+  /**
+   * Compile and activate a custom stateless FeatureTransformProgram across mounted Nanite tiles.
+   * Compilation errors reject cleanly before mutating any active transform/cull state.
+   */
+  async setFeatureTransformProgram(
+    options: NormalizedFeatureTransformProgramOptions,
+    originEcef: readonly [number, number, number],
+    upEcef: readonly [number, number, number],
+    layerScale: number
+  ): Promise<void> {
+    if (this._closed) {
+      return;
+    }
+    const pass = await this._ensureTransformPass();
+    await pass.setCustomProgram(options);
+    if (this._closed) {
+      return;
+    }
+    this._customProgramActive = options.enabled;
+    this._customProgramPolicy = options.boundsPolicy;
+    this._customProgramModelIds = options.modelIds;
+    this._explodeOriginEcef = originEcef;
+    this._explodeUpEcef = upEcef;
+    this._explodeLayerScale = Math.max(0.5, layerScale);
+    this._poolSaturated = false;
+    this._clearEvictedSuppression();
+    this._spatialTransformRevision++;
+    this._pendingDynamicMutation = true;
+    this._forceReselect = true;
+    const outcome = await this._styles.setCustomProgramState({
+      enabled: options.enabled,
+      modelIds: options.modelIds,
+      boundsPolicy: options.boundsPolicy,
+    });
+    this._applyStyleMutationOutcome(outcome);
+  }
+
+  /** Update uniforms, Float64 origin anchor, boundsPolicy, or enabled flag of the active custom program. */
+  async updateFeatureTransformProgram(patch: FeatureTransformProgramPatch): Promise<void> {
+    if (this._closed || this._transformPass === undefined) {
+      return;
+    }
+    const changed = this._transformPass.updateCustomProgram(patch);
+    if (!changed) {
+      return;
+    }
+    const prevActive = this._customProgramActive;
+    const prevPolicy = this._customProgramPolicy;
+    if (patch.enabled !== undefined) {
+      this._customProgramActive = patch.enabled;
+    }
+    if (patch.boundsPolicy !== undefined) {
+      this._customProgramPolicy = patch.boundsPolicy;
+    }
+    this._spatialTransformRevision++;
+    this._pendingDynamicMutation = true;
+    this._forceReselect = true;
+    if (prevActive !== this._customProgramActive || prevPolicy !== this._customProgramPolicy) {
+      const outcome = await this._styles.setCustomProgramState(
+        this._customProgramPolicy === undefined
+          ? undefined
+          : {
+              enabled: this._customProgramActive,
+              modelIds: this._customProgramModelIds,
+              boundsPolicy: this._customProgramPolicy,
+            }
+      );
+      this._applyStyleMutationOutcome(outcome);
+    }
+  }
+
+  /** Clear the active custom FeatureTransformProgram and restore explode / manual / identity state. */
+  async clearFeatureTransformProgram(): Promise<void> {
+    if (this._closed) {
+      return;
+    }
+    const cleared = this._transformPass?.clearCustomProgram() ?? false;
+    const wasActive = this._customProgramActive || this._customProgramPolicy !== undefined;
+    this._customProgramActive = false;
+    this._customProgramPolicy = undefined;
+    this._customProgramModelIds = undefined;
+    if (!cleared && !wasActive) {
+      return;
+    }
+    this._spatialTransformRevision++;
+    this._pendingDynamicMutation = true;
+    this._forceReselect = true;
+    const outcome = await this._styles.setCustomProgramState(undefined);
     this._applyStyleMutationOutcome(outcome);
   }
 
@@ -1252,7 +1356,7 @@ export class NaniteUnifiedRuntime {
             return pages;
           },
         });
-        if (this._explodeOptions?.enabled) {
+        if (this._explodeOptions?.enabled || this._customProgramActive) {
           void this._styles.reconcileTileExplode(modelId).then((out) => {
             if (!this._closed && !mounted.destroyed) {
               this._applyStyleMutationOutcome(out);
@@ -1757,6 +1861,9 @@ export class NaniteUnifiedRuntime {
         Matrix4.clone(this._pendingHzbViewMatrix, this._hzbViewMatrix);
         Cartesian3.clone(this._pendingHzbEye, this._hzbEye);
         this._hasHzbHistory = true;
+        this._hzbTransformRevision = this._spatialTransformRevision;
+        this._hzbResidencyRevision = this._scene.residencyRevision;
+        this._hzbActiveInstanceRevision = this._scene.activeInstanceRevision;
         this._scene.commitHzbView(this._hzbViewProjection);
       }
       this._feedback.onSubmitted(
@@ -1978,7 +2085,17 @@ export class NaniteUnifiedRuntime {
     s.upEcef = this._explodeUpEcef;
     s.layerHeightScale = this._explodeLayerScale;
     s.manualExpandMeters = this._styles.maxManualBoundExpandMeters;
-    s.dynNodeBoundsPrevSame = !this._dynamicTransformMotion;
+    s.dynNodeBoundsPrevSame =
+      !this._dynamicTransformMotion &&
+      this._hasHzbHistory &&
+      this._hzbTransformRevision === this._spatialTransformRevision &&
+      this._hzbResidencyRevision === this._scene.residencyRevision &&
+      this._hzbActiveInstanceRevision === this._scene.activeInstanceRevision;
+    s.customUnboundedFallback =
+      this._customProgramActive &&
+      (this._customProgramPolicy === undefined ||
+        this._customProgramPolicy.mode === 'refit' ||
+        this._customProgramPolicy.mode === 'unbounded');
     return s;
   }
 
@@ -1988,16 +2105,28 @@ export class NaniteUnifiedRuntime {
     const explodeOpt = this._explodeOptions;
     const explodeOn = explodeOpt !== undefined && explodeOpt.enabled && explodeOpt.progress > 1e-5;
     const manualPad = this._styles.maxManualBoundExpandMeters;
+    const customActive = this._customProgramActive;
+    const customPolicy = this._customProgramPolicy;
+    const customIds = this._customProgramModelIds;
     const frustumSphere = this._explodedFineSphere;
     const lodSphere = this._explodedLodSphere;
     for (const tile of this._tiles) {
       if (tile.destroyed || tile.catalog === undefined) {
         continue;
       }
+      const tileCustom =
+        customActive &&
+        (customIds === undefined || (tile.modelId !== undefined && customIds.includes(tile.modelId)));
+      const tileCustomUnbounded =
+        tileCustom && (customPolicy === undefined || customPolicy.mode === 'refit' || customPolicy.mode === 'unbounded');
+      const tileCustomBoundedMeters =
+        tileCustom && customPolicy?.mode === 'bounded' ? customPolicy.maxDisplacementMeters : 0;
       const tileExplodes =
+        !tileCustom &&
         explodeOn &&
         (explodeOpt.modelIds === undefined ||
           (tile.modelId !== undefined && explodeOpt.modelIds.includes(tile.modelId)));
+      const effectivePad = Math.max(manualPad, tileCustomBoundedMeters);
       for (const entry of tile.fineEntries) {
         let best = 0;
         let bestPriority = 0;
@@ -2011,21 +2140,21 @@ export class NaniteUnifiedRuntime {
           const p = entry.placements[i]!;
           let testBounds = p.bounds;
           let scoreBounds = p.bounds;
-          if (tileExplodes || manualPad > 0) {
+          if (!tileCustomUnbounded && (tileExplodes || effectivePad > 0)) {
             _computeExplodedBoundingSpheres(
               p.bounds,
               tileExplodes ? explodeOpt : undefined,
               this._explodeOriginEcef,
               this._explodeUpEcef,
               this._explodeLayerScale,
-              manualPad,
+              effectivePad,
               frustumSphere,
               lodSphere
             );
             testBounds = frustumSphere;
             scoreBounds = lodSphere;
           }
-          if (volume.computeVisibility(testBounds) === -1) {
+          if (!tileCustomUnbounded && volume.computeVisibility(testBounds) === -1) {
             continue;
           }
           const toX = scoreBounds.center.x - camX;
@@ -2036,6 +2165,9 @@ export class NaniteUnifiedRuntime {
           const s = (p.error * pixels) / d;
           if (s > best) {
             best = s;
+          }
+          if (tileCustomUnbounded && entry.resource !== undefined && best < CLOSING_PIXELS) {
+            best = CLOSING_PIXELS;
           }
           const fwdProj = toX * fwdX + toY * fwdY + toZ * fwdZ;
           let dirWeight: number;
@@ -2778,6 +2910,7 @@ export class NaniteUnifiedRuntime {
         if (refit !== undefined && refit.childCount === resource.nodeCount * 4) {
           const dynSlotBase = this._scene.allocateResourceDynNodeBounds(resource);
           this._scene.activateResourceDynNodeBounds(resource);
+          const rootsInfo = this._scene.getResourceRootsInfo(resource);
           this._transformPass.registerTileRefitResource(tile.modelId, {
             resourceSlot: resource.resourceSlot,
             dynSlotBase,
@@ -2785,6 +2918,8 @@ export class NaniteUnifiedRuntime {
             leafMetaWords: refit.leafMetaWords,
             firstEdge: refit.firstEdge,
             directory,
+            rootsWordRel: rootsInfo.rootsWordRel,
+            rootCount: rootsInfo.rootCount,
           });
         }
       }
@@ -2813,6 +2948,7 @@ export class NaniteUnifiedRuntime {
           if (refit !== undefined && refit.childCount === fe.resource.nodeCount * 4) {
             const dynSlotBase = this._scene.allocateResourceDynNodeBounds(fe.resource);
             this._scene.activateResourceDynNodeBounds(fe.resource);
+            const rootsInfo = this._scene.getResourceRootsInfo(fe.resource);
             this._transformPass.registerTileRefitResource(tile.modelId, {
               resourceSlot: fe.resource.resourceSlot,
               dynSlotBase,
@@ -2820,6 +2956,8 @@ export class NaniteUnifiedRuntime {
               leafMetaWords: refit.leafMetaWords,
               firstEdge: refit.firstEdge,
               directory: fe.directory,
+              rootsWordRel: rootsInfo.rootsWordRel,
+              rootCount: rootsInfo.rootCount,
             });
           }
         }

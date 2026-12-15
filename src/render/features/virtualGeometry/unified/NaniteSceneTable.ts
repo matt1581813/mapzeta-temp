@@ -237,6 +237,7 @@ class StaticSceneBuffer {
     initialResourceWords: number,
     initialHierarchyWords: number,
     private readonly _usage: GPUBufferUsageFlags,
+    private readonly _maxBindingBytes: number,
     private readonly _onGrow: () => void
   ) {
     const resCap = Math.max(NANITE_RESOURCE_RECORD_WORDS, initialResourceWords);
@@ -279,6 +280,19 @@ class StaticSceneBuffer {
     let nextHierCap = oldHierCap;
     while (nextHierCap < neededHierWords) {
       nextHierCap *= 2;
+    }
+
+    const maxTotalWords = Math.floor(this._maxBindingBytes / 4);
+    if (neededResWords + neededHierWords > maxTotalWords) {
+      throw new RangeError(
+        `StaticSceneBuffer required ${(neededResWords + neededHierWords) * 4} bytes exceeding storage binding limit ${this._maxBindingBytes}.`
+      );
+    }
+    if (nextResCap + nextHierCap > maxTotalWords) {
+      // Clamp power-of-2 over-allocation so resources + hierarchy stays strictly within maxStorageBufferBindingSize.
+      const maxRes = Math.max(neededResWords, Math.min(nextResCap, maxTotalWords - neededHierWords));
+      nextResCap = Math.min(nextResCap, maxRes);
+      nextHierCap = Math.max(neededHierWords, (maxTotalWords - nextResCap) & ~3);
     }
 
     const nextBacking = this._createBacking((nextResCap + nextHierCap) * 4);
@@ -691,12 +705,15 @@ export class NaniteSceneTable {
     let instanceCullsBuf: GrowableWordBuffer | undefined;
     let instancesBuf: GrowableWordBuffer | undefined;
     let transformsBuf: GrowableWordBuffer | undefined;
+    const limits = backend.device.limits;
+    const maxStaticBindingBytes = Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize);
     try {
       staticBuf = new StaticSceneBuffer(
         _manager,
         INITIAL_RESOURCE_SLOTS * NANITE_RESOURCE_RECORD_WORDS,
         INITIAL_HIERARCHY_WORDS,
         storageCopyDst,
+        maxStaticBindingBytes,
         bump
       );
       residencyBuf = new GrowableWordBuffer(
@@ -856,10 +873,27 @@ export class NaniteSceneTable {
     return res.hierarchyOffset;
   }
 
-  /** Allocate (or reuse) a GPU dynamic node-bounds span (6 f32 per child slot) for a resource. */
+  /** Relative hierarchy word offset and count of a resource's real root node list (for GPU root bounds refit). */
+  getResourceRootsInfo(resource: NaniteResourceHandle): {
+    readonly rootsWordRel: number;
+    readonly rootCount: number;
+  } {
+    const res = this._requireLiveResource(resource);
+    const rBase = res.resourceSlot * NANITE_RESOURCE_RECORD_WORDS;
+    const resW = this._staticBuf.resources.words;
+    return {
+      rootsWordRel: resW[rBase + 7]!,
+      rootCount: resW[rBase + 4]!,
+    };
+  }
+
+  /**
+   * Allocate (or reuse) a GPU dynamic node-bounds span (6 f32 per child slot + 1 trailing root slot)
+   * for a resource. Slot `dynSlotBase + nodeCount * 4` stores the resource's refitted dynamic root AABB.
+   */
   allocateResourceDynNodeBounds(resource: NaniteResourceHandle): number {
     const res = this._requireLiveResource(resource);
-    const neededSlots = res.nodeCount * 4;
+    const neededSlots = res.nodeCount * 4 + 1;
     if (res.dynBoundsSlotOffset >= 0 && res.dynBoundsSlotCount === neededSlots) {
       return res.dynBoundsSlotOffset;
     }

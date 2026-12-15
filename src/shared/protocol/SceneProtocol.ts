@@ -26,6 +26,13 @@ import type { ResourceEnvironmentOptions } from '../data/ResourceAddress.js';
 import { readModelCreateConfiguration, readModelTransformPatch, readModelSnapshot } from './ModelProtocol.js';
 import type { ModelCreateConfiguration, ModelTransformPatch, ModelSnapshot } from './ModelProtocol.js';
 import {
+  readFeatureBoundsPolicy,
+  readNormalizedFeatureTransformProgramOptions,
+  readOriginEcef,
+  type FeatureTransformProgramPatch,
+  type NormalizedFeatureTransformProgramOptions,
+} from './FeatureTransformProgramProtocol.js';
+import {
   readModelExplodeOptions,
   readModelFeatureStyleEntries,
   readModelStyleTargets,
@@ -162,6 +169,20 @@ export type SceneOperation =
   | {
       readonly type: 'setModelExplodeEffect';
       readonly options: NormalizedModelExplodeOptions | null;
+    }
+  | {
+      readonly type: 'createModelFeatureTransformProgram';
+      readonly id: number;
+      readonly options: NormalizedFeatureTransformProgramOptions;
+    }
+  | {
+      readonly type: 'updateModelFeatureTransformProgram';
+      readonly id: number;
+      readonly patch: FeatureTransformProgramPatch;
+    }
+  | {
+      readonly type: 'destroyModelFeatureTransformProgram';
+      readonly id: number;
     }
   | { readonly type: 'configureGlobe'; readonly patch: GlobePatch }
   | { readonly type: 'removeGlobe' }
@@ -435,6 +456,59 @@ export function readSceneMessage(value: unknown): SceneMessage {
         ...(value as SceneCommand),
         options: readModelExplodeOptions(record.options),
       } as SceneCommand;
+    case 'createModelFeatureTransformProgram':
+      _readPositiveInteger(record.id, 'feature transform program id');
+      return {
+        ...(value as SceneCommand),
+        options: readNormalizedFeatureTransformProgramOptions(record.options),
+      } as SceneCommand;
+    case 'updateModelFeatureTransformProgram': {
+      _readPositiveInteger(record.id, 'feature transform program id');
+      const rawPatch = record.patch;
+      if (typeof rawPatch !== 'object' || rawPatch === null || Array.isArray(rawPatch)) {
+        throw new TypeError('Feature transform program patch must be an object.');
+      }
+      const p = rawPatch as Record<string, unknown>;
+      const patch: FeatureTransformProgramPatch = {
+        ...(p.enabled === undefined
+          ? {}
+          : typeof p.enabled === 'boolean'
+            ? { enabled: p.enabled }
+            : (() => {
+                throw new TypeError('Feature transform program patch enabled must be a boolean.');
+              })()),
+        ...(p.uniformBytes === undefined
+          ? {}
+          : p.uniformBytes instanceof Uint8Array
+            ? { uniformBytes: new Uint8Array(p.uniformBytes) }
+            : (() => {
+                throw new TypeError('Feature transform program patch uniformBytes must be a Uint8Array.');
+              })()),
+        ...(p.originEcef === undefined
+          ? {}
+          : p.originEcef === null
+            ? { originEcef: null }
+            : { originEcef: readOriginEcef(p.originEcef, 'originEcef')! }),
+        ...(p.boundsPolicy === undefined
+          ? {}
+          : {
+              boundsPolicy: readFeatureBoundsPolicy(
+                typeof p.boundsPolicy === 'object' &&
+                  p.boundsPolicy !== null &&
+                  (p.boundsPolicy as { mode?: unknown }).mode !== 'bounded'
+                  ? (p.boundsPolicy as { mode?: unknown }).mode
+                  : p.boundsPolicy
+              ),
+            }),
+      };
+      return {
+        ...(value as SceneCommand),
+        patch,
+      } as SceneCommand;
+    }
+    case 'destroyModelFeatureTransformProgram':
+      _readPositiveInteger(record.id, 'feature transform program id');
+      break;
     case 'configureGlobe':
       return { ...(value as SceneCommand), patch: readGlobePatch(record.patch) } as SceneCommand;
     case 'removeGlobe':
@@ -640,7 +714,9 @@ export function readSceneReply(value: unknown): SceneReply {
 function readPick(value: unknown): import('../data/ScenePick.js').ScenePickResult {
   const hit = _readRecord(value);
   _readPositiveInteger(hit.modelId, 'modelId');
-  if (hit.kind !== 'gltf' && hit.kind !== 'mztt') throw new TypeError('Invalid model pick result.');
+  if (hit.kind !== 'gltf' && hit.kind !== 'mztt') {
+    throw new TypeError('Invalid model pick result.');
+  }
   return value as import('../data/ScenePick.js').ScenePickResult;
 }
 function _readSnapshot(value: unknown): SceneSnapshot {

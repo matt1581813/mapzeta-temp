@@ -79,7 +79,16 @@ export type { TilesetAssetOptions } from './shared/assets/TilesetAsset.js';
 export type { AssetLoaderOptions } from './shared/assets/AssetLoaderOptions.js';
 export type { ModelHandle } from './main/ModelHandle.js';
 export type { ModelCollectionHandle } from './main/ModelCollectionHandle.js';
+export type { FeatureTransformProgramHandle } from './main/FeatureTransformProgramHandle.js';
 export type { ModelOptions, ModelSnapshot, ModelTransformPatch } from './shared/protocol/ModelProtocol.js';
+export type {
+  FeatureTransformProgramMode,
+  FeatureTransformUniformType,
+  FeatureTransformUniformValue,
+  FeatureBoundsPolicy,
+  NormalizedFeatureBoundsPolicy,
+  FeatureTransformProgramOptions,
+} from './shared/protocol/FeatureTransformProgramProtocol.js';
 export type {
   ModelColorMode,
   ModelExplodeMode,

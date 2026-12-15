@@ -297,6 +297,8 @@ fn evalClusterLodVisible(
       } else {
         skipSpherePlaneTest = true;
       }
+    } else if ((cf.explodeFlags.x & 4u) != 0u) {
+      skipSpherePlaneTest = true;
     } else {
       let manualExpand = max(cf.explodeSpec.w, bitcast<f32>(cf.outlineInfo.z));
       cullSphere = vec4f(rawCs.xyz, rawCs.w + manualExpand);
@@ -327,7 +329,13 @@ fn evalClusterLodVisible(
   let isLeaf = (residencyData[streamingLeafBase + (localCluster >> 5u)] & (1u << (localCluster & 31u))) != 0u;
   let ortho = (cf.sceneBases.w & 1u) != 0u;
   let effectiveScale = max(cf.baseCamLowScale.w * rotCol0.w, 1e-12);
-  if (!isLeaf && !(projectedEdgeScales(lodSphere, cf.baseCamHighNear.w, cf.forwardBudget.xyz, ortho).x > effectiveScale * sFloat(cBase + 4u))) {
+  let useIsotropicLod = hasTransformLod && !hasExplodeLod;
+  let edgeX = select(
+    projectedEdgeScales(lodSphere, cf.baseCamHighNear.w, cf.forwardBudget.xyz, ortho).x,
+    projectedEdgeScalesIsotropic(lodSphere, cf.baseCamHighNear.w, ortho).x,
+    useIsotropicLod
+  );
+  if (!isLeaf && !(edgeX > effectiveScale * sFloat(cBase + 4u))) {
     return false;
   }
   *outPage = staticScene[cBase + 5u];
@@ -439,12 +447,15 @@ fn cullClustersMain(
         0u
       );
       var useExplodedBox = false;
+      var skipMixedClusterFrustum = false;
       if (hasFeatureTransform) {
         exactMat = tryLoadConstantClusterMatrix(instFlags, headerWord, rec.reserved0, false);
         if ((exactMat.mask & 1u) != 0u) {
           transformClusterAabb(exactMat, rec.aabbMin, rec.aabbMax, &cMin, &cMax);
         } else if (hasExplodeTransform) {
           useExplodedBox = true;
+        } else if ((cf.explodeFlags.x & 4u) != 0u) {
+          skipMixedClusterFrustum = true;
         } else if (all(cMin <= cMax)) {
           let rotCol0C = vVec4(instBase + 36u);
           let safeMinScale = max(rotCol0C.w, 1e-6);
@@ -455,7 +466,7 @@ fn cullClustersMain(
       }
 
       var frustumVisible = true;
-      if (wantsOpaque || wantsOutline || wantsGlass) {
+      if ((wantsOpaque || wantsOutline || wantsGlass) && !skipMixedClusterFrustum) {
         if (useExplodedBox) {
           let resSlotC = visibleInstances.data[instBase + 47u];
           let rBaseC = resSlotC * 24u;

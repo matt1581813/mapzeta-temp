@@ -196,3 +196,54 @@ fn refitInternalNodeBounds(@builtin(global_invocation_id) gid: vec3u) {
     dynNodeBounds[dst + 5u] = -1.0;
   }
 }
+
+// Resource-level dynamic root AABB refit: each job is 4 u32 [dstRootSlot, dynSlotBase, rootsWordRel, rootCount].
+// Unions all valid refitted child slots across the resource's actual rootsBase list into its trailing root slot
+// (dynSlotBase + nodeCount * 4) so naniteInstanceCull can cull displaced instances without assuming root == 0.
+@compute @workgroup_size(64)
+fn refitResourceRootBounds(@builtin(global_invocation_id) gid: vec3u) {
+  let idx = gid.x;
+  if (idx >= rp.info.x) {
+    return;
+  }
+  let jBase = (rp.info.y + idx) * 4u;
+  let dstRootSlot = jobs[jBase];
+  let dynSlotBase = jobs[jBase + 1u];
+  let rootsWordAbs = rp.extra.x + jobs[jBase + 2u];
+  let rootCount = jobs[jBase + 3u];
+
+  var accLo = vec3f(1e30);
+  var accHi = vec3f(-1e30);
+  var anyValid = false;
+  for (var r = 0u; r < rootCount; r++) {
+    let rootNode = staticScene[rootsWordAbs + r] & 0x0fffffffu;
+    let nodeSlotBase = dynSlotBase + rootNode * 4u;
+    for (var ch = 0u; ch < 4u; ch++) {
+      let cBase = (nodeSlotBase + ch) * 6u;
+      let cLo = vec3f(dynNodeBounds[cBase], dynNodeBounds[cBase + 1u], dynNodeBounds[cBase + 2u]);
+      let cHi = vec3f(dynNodeBounds[cBase + 3u], dynNodeBounds[cBase + 4u], dynNodeBounds[cBase + 5u]);
+      if (cLo.x <= cHi.x && cLo.y <= cHi.y && cLo.z <= cHi.z) {
+        accLo = min(accLo, cLo);
+        accHi = max(accHi, cHi);
+        anyValid = true;
+      }
+    }
+  }
+
+  let dst = dstRootSlot * 6u;
+  if (anyValid) {
+    dynNodeBounds[dst] = accLo.x;
+    dynNodeBounds[dst + 1u] = accLo.y;
+    dynNodeBounds[dst + 2u] = accLo.z;
+    dynNodeBounds[dst + 3u] = accHi.x;
+    dynNodeBounds[dst + 4u] = accHi.y;
+    dynNodeBounds[dst + 5u] = accHi.z;
+  } else {
+    dynNodeBounds[dst] = 1.0;
+    dynNodeBounds[dst + 1u] = 1.0;
+    dynNodeBounds[dst + 2u] = 1.0;
+    dynNodeBounds[dst + 3u] = -1.0;
+    dynNodeBounds[dst + 4u] = -1.0;
+    dynNodeBounds[dst + 5u] = -1.0;
+  }
+}

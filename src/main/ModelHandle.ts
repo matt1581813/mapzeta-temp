@@ -1,5 +1,6 @@
 import { readModelTransformPatch } from '../shared/protocol/ModelProtocol.js';
 import type { ModelSnapshot } from '../shared/protocol/ModelProtocol.js';
+import type { FeatureTransformProgramOptions } from '../shared/protocol/FeatureTransformProgramProtocol.js';
 import {
   readModelExplodeOptions,
   readModelFeatureStyleEntries,
@@ -9,6 +10,7 @@ import {
   type ModelStyleTarget,
 } from '../shared/protocol/ModelStyleProtocol.js';
 import type { Matrix4 } from '@cesium/core';
+import type { FeatureTransformProgramHandle } from './FeatureTransformProgramHandle.js';
 import type { SceneWorkerClient } from './bridge/SceneWorkerClient.js';
 
 /** Stable main-thread model identity; all authoritative geometry/GPU state remains in Scene Worker. */
@@ -18,6 +20,9 @@ export class ModelHandle {
   private readonly _bridge: SceneWorkerClient;
   private readonly _signal: AbortSignal | undefined;
   private readonly _removed: (id: number) => void;
+  private readonly _createProgram:
+    | ((options: Omit<FeatureTransformProgramOptions, 'modelIds'>) => Promise<FeatureTransformProgramHandle>)
+    | undefined;
   private _snapshot: ModelSnapshot;
   private _resolveReady: ((handle: ModelHandle) => void) | undefined;
   private _rejectReady: ((error: unknown) => void) | undefined;
@@ -34,13 +39,17 @@ export class ModelHandle {
     bridge: SceneWorkerClient,
     initial: ModelSnapshot,
     signal: AbortSignal | undefined,
-    removed: (id: number) => void
+    removed: (id: number) => void,
+    createProgram?: (
+      options: Omit<FeatureTransformProgramOptions, 'modelIds'>
+    ) => Promise<FeatureTransformProgramHandle>
   ) {
     this._bridge = bridge;
     this.id = initial.id;
     this._snapshot = initial;
     this._signal = signal;
     this._removed = removed;
+    this._createProgram = createProgram;
     this.readyPromise = new Promise((resolve, reject) => {
       this._resolveReady = resolve;
       this._rejectReady = reject;
@@ -111,6 +120,18 @@ export class ModelHandle {
       type: 'setModelExplodeEffect',
       options: normalized === null ? readModelExplodeOptions({ enabled: false }, this.id) : normalized,
     });
+  }
+  /**
+   * Compile and activate a custom stateless GPU FeatureTransformProgram scoped to this model.
+   */
+  async createFeatureTransformProgram(
+    options: Omit<FeatureTransformProgramOptions, 'modelIds'>
+  ): Promise<FeatureTransformProgramHandle> {
+    this._bridge.requireLive();
+    if (this._createProgram === undefined) {
+      throw new Error('ModelHandle is not attached to a ModelCollectionHandle.');
+    }
+    return this._createProgram(options);
   }
   /**
    * @returns Explicit Worker model state.

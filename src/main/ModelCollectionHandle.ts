@@ -2,6 +2,10 @@ import { defaultAssetLoaderGroup, type AssetLoaderGroup } from '../shared/assets
 import { readModelOptions } from '../shared/protocol/ModelProtocol.js';
 import type { ModelOptions, ModelSnapshot } from '../shared/protocol/ModelProtocol.js';
 import {
+  readFeatureTransformProgramOptions,
+  type FeatureTransformProgramOptions,
+} from '../shared/protocol/FeatureTransformProgramProtocol.js';
+import {
   readModelExplodeOptions,
   readModelFeatureStyleEntries,
   readModelStyleTargets,
@@ -9,6 +13,7 @@ import {
   type ModelFeatureStyleEntry,
   type ModelStyleTarget,
 } from '../shared/protocol/ModelStyleProtocol.js';
+import { FeatureTransformProgramHandle } from './FeatureTransformProgramHandle.js';
 import { ModelHandle } from './ModelHandle.js';
 import type { SceneWorkerClient } from './bridge/SceneWorkerClient.js';
 import type { ResourceCacheHandle } from './ResourceCacheHandle.js';
@@ -17,7 +22,9 @@ import type { ResourceCacheHandle } from './ResourceCacheHandle.js';
 export class ModelCollectionHandle {
   private readonly _bridge: SceneWorkerClient;
   private readonly _models = new Map<number, ModelHandle>();
+  private readonly _programs = new Map<number, FeatureTransformProgramHandle>();
   private _nextId = 1;
+  private _nextProgramId = 1;
   /**
    * @internal
    * @param bridge The existing Viewer Scene channel, with terminal model events.
@@ -54,7 +61,8 @@ export class ModelCollectionHandle {
       this._bridge,
       { id, status: 'loading', revision: 0, ...configuration },
       signal,
-      this._remove
+      this._remove,
+      (opts) => this.createFeatureTransformProgram({ ...opts, modelIds: [id] })
     );
     this._models.set(id, handle);
     try {
@@ -115,6 +123,35 @@ export class ModelCollectionHandle {
     await this._bridge.request({ type: 'setModelExplodeEffect', options: normalized });
   }
   /**
+   * Compile and activate a custom stateless WGSL FeatureTransformProgram on GPU (Nanite MZTT and static glTF).
+   * Rejects with user-mapped WGSL line numbers if validation or native GPU compilation fails, leaving any prior program intact.
+   */
+  async createFeatureTransformProgram(
+    options: FeatureTransformProgramOptions
+  ): Promise<FeatureTransformProgramHandle> {
+    this._bridge.requireLive();
+    const normalized = readFeatureTransformProgramOptions(options);
+    const id = this._nextProgramId++;
+    await this._bridge.request({
+      type: 'createModelFeatureTransformProgram',
+      id,
+      options: normalized,
+    });
+    const handle = new FeatureTransformProgramHandle(
+      this._bridge,
+      id,
+      normalized.id,
+      normalized.uniformLayout,
+      normalized.initialUniformBytes,
+      normalized.originEcef,
+      normalized.boundsPolicy,
+      normalized.enabled,
+      this._removeProgram
+    );
+    this._programs.set(id, handle);
+    return handle;
+  }
+  /**
    * @internal
    * @returns No value; Viewer teardown releases all local listeners without a model-by-model RPC storm.
    */
@@ -125,6 +162,10 @@ export class ModelCollectionHandle {
       handle.close(new Error('Viewer was destroyed.'));
     }
     this._models.clear();
+    for (const program of this._programs.values()) {
+      program.close();
+    }
+    this._programs.clear();
   }
   /**
    * @private Only current handles consume asynchronous state; a removed model cannot be resurrected by a late event.
@@ -147,5 +188,8 @@ export class ModelCollectionHandle {
    */
   private readonly _remove = (id: number): void => {
     this._models.delete(id);
+  };
+  private readonly _removeProgram = (id: number): void => {
+    this._programs.delete(id);
   };
 }
