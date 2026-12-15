@@ -538,6 +538,12 @@ export class ResourceWorkerRuntime {
                   ...(stream.bounds.nodeCentroidWords === undefined
                     ? []
                     : [stream.bounds.nodeCentroidWords.buffer]),
+                  ...(stream.bounds.refitLeafMetaWords === undefined
+                    ? []
+                    : [stream.bounds.refitLeafMetaWords.buffer]),
+                  ...(stream.bounds.refitEdgeWords === undefined
+                    ? []
+                    : [stream.bounds.refitEdgeWords.buffer]),
                 ]
             : stream?.kind === 'preparedRoots'
             ? stream.rows.flatMap(({ directory, root, topology, routing }) => {

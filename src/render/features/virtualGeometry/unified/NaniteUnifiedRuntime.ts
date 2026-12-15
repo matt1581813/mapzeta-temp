@@ -175,6 +175,17 @@ interface MountedTile {
   readonly bootPageByGeom: Map<number, ResidentPageHandle>;
   geomMaxHalfByGeom?: Map<number, readonly [number, number, number]>;
   nodeCentroidByGeom?: Map<number, { readonly quantHeader: Float32Array; readonly words: Uint32Array }>;
+  refitEdgeWidthBytes?: 2 | 4;
+  refitEdgeWords?: Uint32Array;
+  refitByGeom?: Map<
+    number,
+    {
+      readonly childCount: number;
+      readonly leafMetaWords: Uint32Array;
+      readonly firstEdge: number;
+    }
+  >;
+  transformActive: boolean;
   readonly bootInstances: {
     readonly component: number;
     readonly geometry: number;
@@ -429,6 +440,7 @@ export class NaniteUnifiedRuntime {
     upEcef: readonly [number, number, number];
     layerHeightScale: number;
     manualExpandMeters: number;
+    dynNodeBoundsPrevSame: boolean;
   } = {
     enabled: false,
     mode: 0,
@@ -440,6 +452,7 @@ export class NaniteUnifiedRuntime {
     upEcef: [0, 0, 1],
     layerHeightScale: 180,
     manualExpandMeters: 0,
+    dynNodeBoundsPrevSame: true,
   };
 
   private constructor(
@@ -1014,6 +1027,7 @@ export class NaniteUnifiedRuntime {
         lastFineGroupMs: undefined,
         visible: true,
         destroyed: false,
+        transformActive: false,
       };
 
       const ensureFineEntry = (row: number, geometry: number): UnifiedFineEntry => {
@@ -1169,9 +1183,43 @@ export class NaniteUnifiedRuntime {
             }
             this._applyPrecomputedBoundsToTile(mounted, bounds);
           },
+          onTransformActivationChanged: (active: boolean, bounds: DecodedFeatureBounds | undefined) => {
+            if (this._closed || mounted.destroyed) {
+              return;
+            }
+            mounted.transformActive = active;
+            if (active) {
+              if (bounds !== undefined && mounted.refitByGeom === undefined && bounds.hasNodeRefit) {
+                this._applyPrecomputedBoundsToTile(mounted, bounds);
+              }
+              this._syncTileRefitRegistration(mounted, true);
+            } else {
+              this._syncTileRefitRegistration(mounted, false);
+            }
+          },
           getResidentPagesForGeometry: (geom: number) => {
             const pages: StyleResidentPageInfo[] = [];
-            const boot = mounted.bootPageByGeom.get(geom);
+            const geomFineEntries = mounted.fineEntriesByGeom.get(geom);
+            // Optimization 3: skip hidden boot page once all placements of this geometry have switched to fine instances.
+            let anyBootPlacementActive = false;
+            if (geomFineEntries === undefined || geomFineEntries.length === 0) {
+              anyBootPlacementActive = true;
+            } else {
+              for (let f = 0; f < geomFineEntries.length && !anyBootPlacementActive; f++) {
+                const fe = geomFineEntries[f]!;
+                if (fe.retired || fe.resource === undefined) {
+                  anyBootPlacementActive = true;
+                  break;
+                }
+                for (let p = 0; p < fe.placements.length; p++) {
+                  if (fe.placements[p]!.fineInst === undefined) {
+                    anyBootPlacementActive = true;
+                    break;
+                  }
+                }
+              }
+            }
+            const boot = anyBootPlacementActive ? mounted.bootPageByGeom.get(geom) : undefined;
             if (boot !== undefined) {
               pages.push({
                 isFine: false,
@@ -1181,7 +1229,6 @@ export class NaniteUnifiedRuntime {
                 handle: boot,
               });
             }
-            const geomFineEntries = mounted.fineEntriesByGeom.get(geom);
             if (geomFineEntries !== undefined) {
               for (let f = 0; f < geomFineEntries.length; f++) {
                 const fe = geomFineEntries[f]!;
@@ -1361,7 +1408,8 @@ export class NaniteUnifiedRuntime {
         this._explodeOptions,
         this._explodeOriginEcef,
         this._explodeUpEcef,
-        this._explodeLayerScale
+        this._explodeLayerScale,
+        this._scene
       );
       if (transformsChanged) {
         this._dynamicTransformMotion = true;
@@ -1930,6 +1978,7 @@ export class NaniteUnifiedRuntime {
     s.upEcef = this._explodeUpEcef;
     s.layerHeightScale = this._explodeLayerScale;
     s.manualExpandMeters = this._styles.maxManualBoundExpandMeters;
+    s.dynNodeBoundsPrevSame = !this._dynamicTransformMotion;
     return s;
   }
 
@@ -2664,7 +2713,7 @@ export class NaniteUnifiedRuntime {
 
     const resource = this._scene.registerResource(directory);
     entry.resource = resource;
-    this._applyPrecomputedBoundsToResource(tile, entry.geometry, resource, true);
+    this._applyPrecomputedBoundsToResource(tile, entry.geometry, resource, true, directory);
     this._recordPickSlots(0, rootHandle.clusterSlots);
     this._scene.setPageResidency(resource, 0, rootHandle.clusterSlots);
     entry.pages[0] = {
@@ -2706,7 +2755,8 @@ export class NaniteUnifiedRuntime {
     tile: MountedTile,
     geometry: number,
     resource: NaniteResourceHandle,
-    isFine: boolean
+    isFine: boolean,
+    directory?: NativeLodDirectory
   ): void {
     const gh = tile.geomMaxHalfByGeom?.get(geometry);
     if (gh !== undefined) {
@@ -2716,6 +2766,72 @@ export class NaniteUnifiedRuntime {
       const nb = tile.nodeCentroidByGeom?.get(geometry);
       if (nb !== undefined && nb.words.length === resource.nodeCount * 4 * 3) {
         this._scene.setResourceNodeCentroidBounds(resource, nb.quantHeader, nb.words);
+      }
+      if (
+        tile.transformActive &&
+        tile.modelId !== undefined &&
+        directory !== undefined &&
+        this._transformPass !== undefined &&
+        this._transformPass.hasTile(tile.modelId)
+      ) {
+        const refit = tile.refitByGeom?.get(geometry);
+        if (refit !== undefined && refit.childCount === resource.nodeCount * 4) {
+          const dynSlotBase = this._scene.allocateResourceDynNodeBounds(resource);
+          this._scene.activateResourceDynNodeBounds(resource);
+          this._transformPass.registerTileRefitResource(tile.modelId, {
+            resourceSlot: resource.resourceSlot,
+            dynSlotBase,
+            nodeBaseWord: this._scene.getResourceNodeBase(resource),
+            leafMetaWords: refit.leafMetaWords,
+            firstEdge: refit.firstEdge,
+            directory,
+          });
+        }
+      }
+    }
+  }
+
+  private _syncTileRefitRegistration(tile: MountedTile, active: boolean): void {
+    if (tile.modelId === undefined) {
+      return;
+    }
+    if (active) {
+      if (
+        tile.refitByGeom === undefined ||
+        tile.refitEdgeWords === undefined ||
+        tile.refitEdgeWidthBytes === undefined ||
+        this._transformPass === undefined ||
+        !this._transformPass.hasTile(tile.modelId)
+      ) {
+        return;
+      }
+      this._transformPass.setTileRefitEdges(tile.modelId, tile.refitEdgeWords, tile.refitEdgeWidthBytes);
+      for (let i = 0; i < tile.fineEntries.length; i++) {
+        const fe = tile.fineEntries[i]!;
+        if (!fe.retired && fe.resource !== undefined && fe.directory !== undefined) {
+          const refit = tile.refitByGeom.get(fe.geometry);
+          if (refit !== undefined && refit.childCount === fe.resource.nodeCount * 4) {
+            const dynSlotBase = this._scene.allocateResourceDynNodeBounds(fe.resource);
+            this._scene.activateResourceDynNodeBounds(fe.resource);
+            this._transformPass.registerTileRefitResource(tile.modelId, {
+              resourceSlot: fe.resource.resourceSlot,
+              dynSlotBase,
+              nodeBaseWord: this._scene.getResourceNodeBase(fe.resource),
+              leafMetaWords: refit.leafMetaWords,
+              firstEdge: refit.firstEdge,
+              directory: fe.directory,
+            });
+          }
+        }
+      }
+      this._forceReselect = true;
+      this._feedback.markDirty();
+    } else {
+      for (let i = 0; i < tile.fineEntries.length; i++) {
+        const fe = tile.fineEntries[i]!;
+        if (!fe.retired && fe.resource !== undefined) {
+          this._scene.deactivateResourceDynNodeBounds(fe.resource);
+        }
       }
     }
   }
@@ -2749,14 +2865,44 @@ export class NaniteUnifiedRuntime {
       }
       tile.nodeCentroidByGeom = map;
     }
+    if (
+      bounds.hasNodeRefit &&
+      bounds.refitGeoms !== undefined &&
+      bounds.refitLeafMetaWords !== undefined &&
+      bounds.refitEdgeWords !== undefined &&
+      bounds.refitEdgeWidthBytes !== undefined
+    ) {
+      const map = new Map<
+        number,
+        { readonly childCount: number; readonly leafMetaWords: Uint32Array; readonly firstEdge: number }
+      >();
+      const allMeta = bounds.refitLeafMetaWords;
+      for (let i = 0; i < bounds.refitGeoms.length; i++) {
+        const g = bounds.refitGeoms[i]!;
+        const end = g.firstLeaf + g.leafCount;
+        if (end <= allMeta.length) {
+          map.set(g.geometry, {
+            childCount: g.childCount,
+            leafMetaWords: allMeta.subarray(g.firstLeaf, end),
+            firstEdge: g.firstEdge,
+          });
+        }
+      }
+      tile.refitByGeom = map;
+      tile.refitEdgeWords = bounds.refitEdgeWords;
+      tile.refitEdgeWidthBytes = bounds.refitEdgeWidthBytes;
+    }
     for (const [geom, res] of tile.bootResByGeom) {
       this._applyPrecomputedBoundsToResource(tile, geom, res, false);
     }
     for (let i = 0; i < tile.fineEntries.length; i++) {
       const fe = tile.fineEntries[i]!;
       if (!fe.retired && fe.resource !== undefined) {
-        this._applyPrecomputedBoundsToResource(tile, fe.geometry, fe.resource, true);
+        this._applyPrecomputedBoundsToResource(tile, fe.geometry, fe.resource, true, fe.directory);
       }
+    }
+    if (tile.transformActive) {
+      this._syncTileRefitRegistration(tile, true);
     }
     this._forceReselect = true;
     this._feedback.markDirty();
@@ -2821,6 +2967,19 @@ export class NaniteUnifiedRuntime {
         }
       }
     }
+    if (restoreBoot && !entry.tile.destroyed && entry.tile.modelId !== undefined) {
+      const bootHandle = entry.tile.bootPageByGeom.get(entry.geometry);
+      if (bootHandle !== undefined) {
+        this._styles.onPageResident(
+          entry.tile.modelId,
+          false,
+          entry.geometry,
+          0,
+          bootHandle.clusterSlots,
+          bootHandle
+        );
+      }
+    }
 
     for (let p = 0; p < entry.pages.length; p++) {
       const page = entry.pages[p];
@@ -2835,6 +2994,9 @@ export class NaniteUnifiedRuntime {
     }
 
     if (entry.resource !== undefined) {
+      if (entry.tile.modelId !== undefined) {
+        this._transformPass?.unregisterTileRefitResource(entry.tile.modelId, entry.resource.resourceSlot);
+      }
       this._scene.unregisterResource(entry.resource);
       entry.resource = undefined;
     }

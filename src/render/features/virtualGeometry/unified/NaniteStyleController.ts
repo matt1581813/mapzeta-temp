@@ -47,6 +47,7 @@ export interface StyleTileRegistration {
   isVisible(): boolean;
   getResidentPagesForGeometry(geometry: number): readonly StyleResidentPageInfo[];
   onPrecomputedBoundsReady?(bounds: DecodedFeatureBounds): void;
+  onTransformActivationChanged?(active: boolean, bounds: DecodedFeatureBounds | undefined): void;
 }
 
 interface StoredStyleLayer {
@@ -90,6 +91,7 @@ interface ComponentGpuState {
   lastHasFeatureStyle: boolean;
   lastHasFeatureTransform: boolean;
   lastHasExplodeTransform: boolean;
+  lastHasDynNodeBounds: boolean;
   lastMapWordOffset: number;
   lastHasOutline: boolean;
   lastHasOutlineXray: boolean;
@@ -907,6 +909,7 @@ export class NaniteStyleController {
       hasFeatureStyle: state.lastHasFeatureStyle,
       hasFeatureTransform: state.lastHasFeatureTransform,
       hasExplodeTransform: state.lastHasExplodeTransform,
+      hasDynNodeBounds: state.lastHasDynNodeBounds,
       featureMapWordOffset: state.lastMapWordOffset,
       hasOutline: state.lastHasOutline,
       hasOutlineXray: state.lastHasOutlineXray,
@@ -1377,6 +1380,7 @@ export class NaniteStyleController {
         if (!wasActive) {
           tile.transformActive = true;
           this._activeTransformTileCount++;
+          tile.reg.onTransformActivationChanged?.(true, tile.precomputedBounds ?? undefined);
         }
         for (const comp of tile.compByIndex.keys()) {
           effectiveDirty.add(comp);
@@ -1388,6 +1392,7 @@ export class NaniteStyleController {
       tile.transformActive = false;
       tile.explodeActive = false;
       this._activeTransformTileCount = Math.max(0, this._activeTransformTileCount - 1);
+      tile.reg.onTransformActivationChanged?.(false, undefined);
       this._transformPass?.removeTile(tile.reg.modelId);
       this._releaseExtraPlacementTransforms(tile);
       if (tile.transformTableWordOffset !== 0) {
@@ -1647,6 +1652,7 @@ export class NaniteStyleController {
           lastHasFeatureStyle: false,
           lastHasFeatureTransform: false,
           lastHasExplodeTransform: false,
+          lastHasDynNodeBounds: false,
           lastMapWordOffset: 0,
           lastHasOutline: false,
           lastHasOutlineXray: false,
@@ -1792,6 +1798,8 @@ export class NaniteStyleController {
       const nextNeedsGlass = tileVis && effectiveVisible && (instBlend || mixedTranslucent);
 
       const hasTileExplode = hasTileTransform && liveWantsExplode;
+      const hasTileDynNodeBounds =
+        hasTileTransform && extraPlacement === undefined && tile.precomputedBounds?.hasNodeRefit === true;
       // Any feature-level show/alpha/transform mutation or instance visibility/opacity boundary crossing invalidates HZB/Vis cache.
       if (
         prevEffectiveVis !== effectiveVisible ||
@@ -1802,6 +1810,7 @@ export class NaniteStyleController {
         hasFeatureOverride !== state.lastHasFeatureStyle ||
         hasTileTransform !== state.lastHasFeatureTransform ||
         hasTileExplode !== state.lastHasExplodeTransform ||
+        hasTileDynNodeBounds !== state.lastHasDynNodeBounds ||
         hasFeatureOverride
       ) {
         occlusionDirty = true;
@@ -1819,6 +1828,7 @@ export class NaniteStyleController {
       state.lastHasFeatureStyle = hasFeatureOverride;
       state.lastHasFeatureTransform = hasTileTransform;
       state.lastHasExplodeTransform = hasTileExplode;
+      state.lastHasDynNodeBounds = hasTileDynNodeBounds;
       state.lastMapWordOffset = headerWordOffset;
       state.lastHasOutline = anyOutline;
       state.lastHasOutlineXray = anyOutlineXray;
@@ -1840,6 +1850,7 @@ export class NaniteStyleController {
           hasFeatureStyle: hasFeatureOverride,
           hasFeatureTransform: hasTileTransform,
           hasExplodeTransform: hasTileExplode,
+          hasDynNodeBounds: hasTileDynNodeBounds,
           featureMapWordOffset: headerWordOffset,
           hasOutline: anyOutline,
           hasOutlineXray: anyOutlineXray,

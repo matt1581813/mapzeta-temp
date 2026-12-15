@@ -83,6 +83,8 @@ export interface NaniteExplodeCullParams {
   readonly upEcef: readonly [number, number, number];
   readonly layerHeightScale: number;
   readonly manualExpandMeters: number;
+  /** True when GPU dynamic node bounds did not move since the previous frame (safe for Main-Pass HZB). */
+  readonly dynNodeBoundsPrevSame?: boolean;
 }
 
 const CULL_UNIFORM_STRIDE = 768;
@@ -444,6 +446,7 @@ export class NaniteCullPipeline {
           bufEntry(6, 'storage'),
           bufEntry(7, 'storage'),
           { binding: 8, visibility: 4, texture: { sampleType: 'unfilterable-float' } },
+          bufEntry(9, 'read-only-storage'),
         ],
       });
       const clusterCullLayout = await backend.bindGroupLayouts.getOrCreate({
@@ -1622,6 +1625,7 @@ export class NaniteCullPipeline {
     cf[126] = featureBoundExpandMeters > 0 ? featureBoundExpandMeters : 0;
     cw[127] = 0;
 
+    const dynPrevSameBit = explodeCull?.dynNodeBoundsPrevSame ? 2 : 0;
     if (explodeCull !== undefined && explodeCull.enabled && explodeCull.progress > 0) {
       cf[128] = explodeCull.originEcef[0] - cam.x;
       cf[129] = explodeCull.originEcef[1] - cam.y;
@@ -1635,14 +1639,14 @@ export class NaniteCullPipeline {
       cf[137] = explodeCull.spin;
       cf[138] = explodeCull.scale;
       cf[139] = Math.max(explodeCull.manualExpandMeters, 0);
-      cw[140] = 1;
+      cw[140] = 1 | dynPrevSameBit;
       cw[141] = explodeCull.mode >>> 0;
       cw[142] = 0;
       cw[143] = 0;
     } else {
       cf.fill(0, 128, 139);
       cf[139] = explodeCull !== undefined ? Math.max(explodeCull.manualExpandMeters, 0) : 0;
-      cw[140] = 0;
+      cw[140] = dynPrevSameBit;
       cw[141] = 0;
       cw[142] = 0;
       cw[143] = 0;
@@ -1793,6 +1797,7 @@ export class NaniteCullPipeline {
             { binding: 6, resource: { buffer: this.workArenaBuffer } },
             { binding: 7, resource: { buffer: scene.selectionStateBuffer } },
             { binding: 8, resource: pyramidView },
+            { binding: 9, resource: { buffer: scene.dynNodeBoundsBuffer } },
           ],
         });
 

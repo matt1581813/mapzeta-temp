@@ -153,7 +153,7 @@ test('NaniteSceneTable manages resources, DAG residency, instances, transforms, 
   t.after(n.close);
 
   const scene = NaniteSceneTable.create(n.backend, { maxBanks: 2 });
-  assert.equal(n.stats().backingCount, 6);
+  assert.equal(n.stats().backingCount, 7);
   assert.ok(scene.requestBaseWord < scene.historyBank0BaseWord);
   assert.ok(scene.historyBank0BaseWord < scene.historyBank1BaseWord);
 
@@ -933,6 +933,54 @@ test('NaniteSceneTable Plan A geomHalf and Plan B nodeCentroidBounds pack conser
   scene.flush().settle(true);
 
   scene.unregisterResource(res);
+  scene.destroy();
+  assert.equal(n.stats().backingCount, 0);
+});
+
+test('NaniteSceneTable dynamic node bounds allocates, grows transactionally, activates r15 tag, and frees cleanly', async (t) => {
+  const n = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 64 },
+    maxBufferSize: 128 * 1024 * 1024,
+  });
+  t.after(n.close);
+
+  const scene = NaniteSceneTable.create(n.backend, { maxBanks: 1 });
+  const initialBuf = scene.dynNodeBoundsBuffer;
+  const initialRev = scene.dynNodeBoundsRevision;
+  const initialBindRev = scene.bindingRevision;
+
+  // Register 20 resources so total child slots exceed the initial 64-slot dynNodeBounds capacity.
+  const resources = Array.from({ length: 20 }, () => scene.registerResource(makeSyntheticV2Directory(2)));
+  const slots = resources.map((r) => scene.allocateResourceDynNodeBounds(r));
+  assert.equal(slots[0], 0);
+  // Idempotent reallocation returns the exact same slot offset.
+  assert.equal(scene.allocateResourceDynNodeBounds(resources[0]!), slots[0]);
+  assert.ok(scene.dynNodeBoundsRevision > initialRev, 'growth must bump dynNodeBoundsRevision');
+  assert.ok(scene.bindingRevision > initialBindRev, 'growth must bump bindingRevision');
+  assert.notEqual(scene.dynNodeBoundsBuffer, initialBuf, 'growth must replace GPU buffer');
+
+  // Activate & deactivate bit 31 tag in ResourceRecord[15].
+  scene.activateResourceDynNodeBounds(resources[0]!);
+  const resW = (
+    scene as unknown as { _staticBuf: { resources: { words: Uint32Array } } }
+  )._staticBuf.resources.words;
+  assert.equal(resW[resources[0]!.resourceSlot * 24 + 15], (0x80000000 | slots[0]!) >>> 0);
+  scene.deactivateResourceDynNodeBounds(resources[0]!);
+  assert.equal(resW[resources[0]!.resourceSlot * 24 + 15], 0);
+
+  // Flush rollback must keep old dynNodeBounds backing alive until settle(true).
+  const backingsBeforeFail = n.stats().backingCount;
+  const encFail = n.backend.device.createCommandEncoder();
+  scene.flush(encFail).settle(false);
+  assert.equal(n.stats().backingCount, backingsBeforeFail);
+
+  const encOk = n.backend.device.createCommandEncoder();
+  scene.flush(encOk).settle(true);
+  assert.ok(n.stats().backingCount < backingsBeforeFail, 'settle(true) must release superseded dynNodeBounds backings');
+
+  for (const r of resources) {
+    scene.unregisterResource(r);
+  }
   scene.destroy();
   assert.equal(n.stats().backingCount, 0);
 });

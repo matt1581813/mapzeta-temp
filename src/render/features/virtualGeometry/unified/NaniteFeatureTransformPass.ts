@@ -4,6 +4,7 @@ import type {
   NormalizedModelExplodeOptions,
   NormalizedModelFeatureTransform,
 } from '../../../../shared/protocol/ModelStyleProtocol.js';
+import type { NativeLodDirectory } from '../../../../shared/nanite/NativeLodDirectory.js';
 import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
 import type { GpuBufferManager, ManagedBufferBacking } from '../../../gpu/buffers/GpuBufferManager.js';
 import type { BindGroupLayoutRecord } from '../../../gpu/shaders/BindGroupLayoutCache.js';
@@ -11,18 +12,38 @@ import type { PipelineHandle } from '../../../gpu/shaders/PipelineHandle.js';
 import type { ShaderModuleHandle } from '../../../gpu/shaders/ShaderModuleHandle.js';
 import { createShaderSource } from '../../../gpu/shaders/ShaderSource.js';
 import type { NaniteFeatureStylePool } from './NaniteFeatureStylePool.js';
+import { NANITE_NODE_CHILD_WORDS } from './NaniteLimits.js';
 import type { NanitePagePool, ResidentPageHandle } from './NanitePagePool.js';
+import type { NaniteSceneTable } from './NaniteSceneTable.js';
 import boundsReduceCode from './shaders/naniteFeatureBoundsReduce.wgsl';
 import featureStyleCode from './shaders/naniteFeatureStyle.wgsl';
 import transformComputeCode from './shaders/naniteFeatureTransformCompute.wgsl';
+import nodeBoundsRefitCode from './shaders/naniteNodeBoundsRefit.wgsl';
 
 const STAGE_COMPUTE = 4;
 const UNIFORM_STRIDE = 256;
 const INITIAL_COMPUTE_SLICE_CAPACITY = 128;
 const INITIAL_REDUCE_SLICE_CAPACITY = 256;
+const INITIAL_REFIT_SLICE_CAPACITY = 128;
 const BOUNDS_WORDS_PER_FEATURE = 8;
 const COMP_FRAME_FLOATS = 32;
 const MANUAL_RECORD_WORDS = 16;
+
+export interface NaniteRefitResourceRegistration {
+  readonly resourceSlot: number;
+  readonly dynSlotBase: number;
+  readonly nodeBaseWord: number;
+  readonly leafMetaWords: Uint32Array;
+  readonly firstEdge: number;
+  readonly directory: NativeLodDirectory;
+}
+
+interface StoredRefitResource {
+  readonly resourceSlot: number;
+  readonly dynSlotBase: number;
+  readonly leafJobs: Uint32Array;
+  readonly internalByHeight: readonly Uint32Array[];
+}
 
 interface PendingReduceEntry {
   readonly clusterSlot: number;
@@ -45,6 +66,7 @@ interface PendingTransformCommit {
     readonly nextNeedsCompute: boolean;
     readonly nextStalePrev: boolean;
   }[];
+  readonly refitCommits: readonly TileGpuTransformState[];
 }
 
 export interface NaniteComponentFrameInput {
@@ -93,6 +115,133 @@ interface TileGpuTransformState {
   cachedPoolBuffer?: GPUBuffer | undefined;
   cachedManualBuffer?: GPUBuffer | undefined;
   cachedUniformBuffer?: GPUBuffer | undefined;
+  // Optional GPU dynamic node bounds refit state (allocated only for MZFT v3 refit tiles)
+  refitEdgeWidthBytes: 2 | 4;
+  refitEdgesBacking?: ManagedBufferBacking | undefined;
+  readonly refitResources: Map<number, StoredRefitResource>;
+  refitLeafJobsBacking?: ManagedBufferBacking | undefined;
+  refitLeafJobsCapWords: number;
+  refitLeafJobCount: number;
+  refitInternalJobsBacking?: ManagedBufferBacking | undefined;
+  refitInternalJobsCapWords: number;
+  refitInternalHeightSpans: { readonly start: number; readonly count: number }[];
+  refitTopologyDirty: boolean;
+  needsRefit: boolean;
+}
+
+function _buildRefitResourceTopology(reg: NaniteRefitResourceRegistration): StoredRefitResource {
+  const hWords =
+    reg.directory.hierarchy instanceof Uint32Array
+      ? reg.directory.hierarchy
+      : new Uint32Array(reg.directory.hierarchy);
+  const nodeCount = Math.floor(hWords.length / 60);
+  const childCount = nodeCount * 4;
+  const coveredLeaves = new Uint8Array(childCount);
+
+  const metaCount = reg.leafMetaWords.length;
+  const extraFallbackSlots: number[] = [];
+  for (let i = 0; i < metaCount; i++) {
+    const slot = reg.leafMetaWords[i]! & 0xfffff;
+    if (slot < childCount) {
+      coveredLeaves[slot] = 1;
+    }
+  }
+  for (let n = 0; n < nodeCount; n++) {
+    const base = n * 60;
+    for (let ch = 0; ch < 4; ch++) {
+      const rangeVal = hWords[base + 48 + ch * 3]!;
+      if (rangeVal === 0xffffffff) {
+        continue;
+      }
+      const countVal = (hWords[base + 48 + ch * 3 + 1]! >>> 16) & 0x1ff;
+      if (rangeVal !== 0 || countVal !== 0) {
+        const slot = n * 4 + ch;
+        if (coveredLeaves[slot] === 0) {
+          extraFallbackSlots.push(slot);
+        }
+      }
+    }
+  }
+
+  const leafJobs = new Uint32Array((metaCount + extraFallbackSlots.length) * 4);
+  let edgeCursor = reg.firstEdge;
+  for (let i = 0; i < metaCount; i++) {
+    const packed = reg.leafMetaWords[i]!;
+    const slot = packed & 0xfffff;
+    const edgeCount = (packed >>> 20) & 0xfff;
+    const base = i * 4;
+    leafJobs[base] = (reg.dynSlotBase + slot) >>> 0;
+    leafJobs[base + 1] = (reg.nodeBaseWord + slot * NANITE_NODE_CHILD_WORDS) >>> 0;
+    leafJobs[base + 2] = edgeCursor >>> 0;
+    leafJobs[base + 3] = edgeCount >>> 0;
+    edgeCursor += edgeCount;
+  }
+  for (let i = 0; i < extraFallbackSlots.length; i++) {
+    const slot = extraFallbackSlots[i]!;
+    const base = (metaCount + i) * 4;
+    leafJobs[base] = (reg.dynSlotBase + slot) >>> 0;
+    leafJobs[base + 1] = (reg.nodeBaseWord + slot * NANITE_NODE_CHILD_WORDS) >>> 0;
+    leafJobs[base + 2] = 0;
+    leafJobs[base + 3] = 0;
+  }
+
+  // Compute strict bottom-up topological height per internal node so parents always run after children.
+  const nodeHeight = new Int16Array(nodeCount).fill(-1);
+  const slotHeight = (nodeId: number): number => {
+    if (nodeId >= nodeCount) {
+      return 0;
+    }
+    if (nodeHeight[nodeId]! >= 0) {
+      return nodeHeight[nodeId]!;
+    }
+    nodeHeight[nodeId] = 0; // cycle guard
+    let maxH = 0;
+    const base = nodeId * 60;
+    for (let ch = 0; ch < 4; ch++) {
+      if (hWords[base + 48 + ch * 3] === 0xffffffff) {
+        const childNode = hWords[base + 35 + ch * 4]!;
+        const chH = 1 + slotHeight(childNode);
+        if (chH > maxH) {
+          maxH = chH;
+        }
+      }
+    }
+    nodeHeight[nodeId] = maxH;
+    return maxH;
+  };
+  const buckets: number[][] = [];
+  for (let n = 0; n < nodeCount; n++) {
+    const base = n * 60;
+    for (let ch = 0; ch < 4; ch++) {
+      if (hWords[base + 48 + ch * 3] === 0xffffffff) {
+        const childNode = hWords[base + 35 + ch * 4]!;
+        if (childNode < nodeCount) {
+          const cBase = childNode * 60;
+          let validMask = 0;
+          for (let gch = 0; gch < 4; gch++) {
+            const cRange = hWords[cBase + 48 + gch * 3]!;
+            const cCount = (hWords[cBase + 48 + gch * 3 + 1]! >>> 16) & 0x1ff;
+            if (cRange === 0xffffffff || cRange !== 0 || cCount !== 0) {
+              validMask |= 1 << gch;
+            }
+          }
+          const h = slotHeight(childNode); // 0 = child has only leaves -> run in height pass 0
+          while (buckets.length <= h) {
+            buckets.push([]);
+          }
+          const packedChildBase = (((reg.dynSlotBase + childNode * 4) & 0x0fffffff) | ((validMask & 0xf) << 28)) >>> 0;
+          buckets[h]!.push((reg.dynSlotBase + n * 4 + ch) >>> 0, packedChildBase);
+        }
+      }
+    }
+  }
+  const internalByHeight = buckets.map((b) => Uint32Array.from(b));
+  return {
+    resourceSlot: reg.resourceSlot,
+    dynSlotBase: reg.dynSlotBase,
+    leafJobs,
+    internalByHeight,
+  };
 }
 
 function explodeModeIndex(mode: ModelExplodeMode): number {
@@ -109,26 +258,33 @@ export class NaniteFeatureTransformPass {
   private readonly _pipelines: PipelineHandle<GPUComputePipeline>[] = [];
   private _reduceLayout!: BindGroupLayoutRecord;
   private _computeLayout!: BindGroupLayoutRecord;
+  private _refitLayout!: BindGroupLayoutRecord;
   private _initBoundsPipeline!: PipelineHandle<GPUComputePipeline>;
   private _reduceBoundsPipeline!: PipelineHandle<GPUComputePipeline>;
   private _lockBoundsPipeline!: PipelineHandle<GPUComputePipeline>;
   private _computeTransformsPipeline!: PipelineHandle<GPUComputePipeline>;
+  private _refitLeafPipeline!: PipelineHandle<GPUComputePipeline>;
+  private _refitInternalPipeline!: PipelineHandle<GPUComputePipeline>;
 
   private _reduceUniformBacking!: ManagedBufferBacking;
   private _computeUniformBacking!: ManagedBufferBacking;
+  private _refitUniformBacking!: ManagedBufferBacking;
   private _clusterListBacking!: ManagedBufferBacking;
   private _reduceUniformCapacity = INITIAL_REDUCE_SLICE_CAPACITY;
   private _computeUniformCapacity = INITIAL_COMPUTE_SLICE_CAPACITY;
+  private _refitUniformCapacity = INITIAL_REFIT_SLICE_CAPACITY;
   private _clusterListCapacity = 4096;
 
   private _reduceUniformWords = new Uint32Array((INITIAL_REDUCE_SLICE_CAPACITY * UNIFORM_STRIDE) / 4);
   private _computeUniformWords = new Uint32Array((INITIAL_COMPUTE_SLICE_CAPACITY * UNIFORM_STRIDE) / 4);
   private _computeUniformFloats = new Float32Array(this._computeUniformWords.buffer);
+  private _refitUniformWords = new Uint32Array((INITIAL_REFIT_SLICE_CAPACITY * UNIFORM_STRIDE) / 4);
   private readonly _pendingRelease: ManagedBufferBacking[] = [];
   private _pendingCommit: PendingTransformCommit | undefined;
 
   private readonly _tiles = new Map<string, TileGpuTransformState>();
   private _lastPoolGrowRev = -1;
+  private _lastDynBoundsRev = -1;
   private _hasExplodeSnapshot = false;
   private _lastExplodeEnabled = false;
   private _lastExplodeMode = '';
@@ -206,8 +362,23 @@ export class NaniteFeatureTransformPass {
       { binding: 4, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
     ]);
 
+    this._refitLayout = await layout([
+      {
+        binding: 0,
+        visibility: STAGE_COMPUTE,
+        buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 32 },
+      },
+      { binding: 1, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
+      { binding: 2, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
+      { binding: 3, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
+      { binding: 4, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
+      { binding: 5, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
+      { binding: 6, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
+    ]);
+
     const reducePl = await b.pipelineLayouts.getOrCreate([this._reduceLayout, empty, empty, empty]);
     const computePl = await b.pipelineLayouts.getOrCreate([this._computeLayout, empty, empty, empty]);
+    const refitPl = await b.pipelineLayouts.getOrCreate([this._refitLayout, empty, empty, empty]);
 
     const reduceMod = await b.shaderCompiler.acquireModule({
       source: await createShaderSource({
@@ -228,6 +399,16 @@ export class NaniteFeatureTransformPass {
       }),
     });
     this._modules.push(computeMod);
+
+    const refitMod = await b.shaderCompiler.acquireModule({
+      source: await createShaderSource({
+        id: 'naniteFeatureTransform.nodeBoundsRefit',
+        stage: 'compute',
+        entryPoints: ['refitLeafNodeBounds', 'refitInternalNodeBounds'],
+        code: nodeBoundsRefitCode,
+      }),
+    });
+    this._modules.push(refitMod);
 
     this._initBoundsPipeline = await b.pipelineCompiler.acquireCompute({
       layout: reducePl,
@@ -253,6 +434,18 @@ export class NaniteFeatureTransformPass {
     });
     this._pipelines.push(this._computeTransformsPipeline);
 
+    this._refitLeafPipeline = await b.pipelineCompiler.acquireCompute({
+      layout: refitPl,
+      compute: { module: refitMod, entryPoint: 'refitLeafNodeBounds' },
+    });
+    this._pipelines.push(this._refitLeafPipeline);
+
+    this._refitInternalPipeline = await b.pipelineCompiler.acquireCompute({
+      layout: refitPl,
+      compute: { module: refitMod, entryPoint: 'refitInternalNodeBounds' },
+    });
+    this._pipelines.push(this._refitInternalPipeline);
+
     this._reduceUniformBacking = this._alloc(
       'nanite feature reduce uniforms',
       this._reduceUniformCapacity * UNIFORM_STRIDE,
@@ -261,6 +454,11 @@ export class NaniteFeatureTransformPass {
     this._computeUniformBacking = this._alloc(
       'nanite feature transform uniforms',
       this._computeUniformCapacity * UNIFORM_STRIDE,
+      GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    );
+    this._refitUniformBacking = this._alloc(
+      'nanite feature refit uniforms',
+      this._refitUniformCapacity * UNIFORM_STRIDE,
       GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     );
     this._clusterListBacking = this._alloc(
@@ -351,6 +549,14 @@ export class NaniteFeatureTransformPass {
       lastUpX: 0,
       lastUpY: 0,
       lastUpZ: 1,
+      refitEdgeWidthBytes: 2,
+      refitResources: new Map(),
+      refitLeafJobsCapWords: 0,
+      refitLeafJobCount: 0,
+      refitInternalJobsCapWords: 0,
+      refitInternalHeightSpans: [],
+      refitTopologyDirty: false,
+      needsRefit: false,
     });
   }
 
@@ -362,6 +568,67 @@ export class NaniteFeatureTransformPass {
     }
     this._tiles.delete(k);
     this._pendingRelease.push(tile.boundsBacking, tile.compFramesBacking, tile.manualBacking);
+    if (tile.refitEdgesBacking !== undefined) {
+      this._pendingRelease.push(tile.refitEdgesBacking);
+    }
+    if (tile.refitLeafJobsBacking !== undefined) {
+      this._pendingRelease.push(tile.refitLeafJobsBacking);
+    }
+    if (tile.refitInternalJobsBacking !== undefined) {
+      this._pendingRelease.push(tile.refitInternalJobsBacking);
+    }
+    tile.refitResources.clear();
+  }
+
+  /** Upload a tile's packed leaf->feature refit edge table once (zero per-frame uploads). */
+  setTileRefitEdges(tileKey: number | string, edgeWords: Uint32Array, edgeWidthBytes: 2 | 4): void {
+    const k = String(tileKey);
+    const tile = this._tiles.get(k);
+    if (tile === undefined || this._destroyed || edgeWords.length === 0) {
+      return;
+    }
+    if (tile.refitEdgesBacking !== undefined) {
+      this._pendingRelease.push(tile.refitEdgesBacking);
+    }
+    const backing = this._alloc(
+      `nanite refit edges m${k}`,
+      edgeWords.byteLength,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+    );
+    this._backend.device.queue.writeBuffer(
+      backing.resource.resource!,
+      0,
+      edgeWords.buffer,
+      edgeWords.byteOffset,
+      edgeWords.byteLength
+    );
+    tile.refitEdgesBacking = backing;
+    tile.refitEdgeWidthBytes = edgeWidthBytes;
+    if (tile.refitResources.size > 0) {
+      tile.needsRefit = true;
+    }
+  }
+
+  /** Register a fine resource for GPU bottom-up dynamic node AABB refit. */
+  registerTileRefitResource(tileKey: number | string, reg: NaniteRefitResourceRegistration): void {
+    const tile = this._tiles.get(String(tileKey));
+    if (tile === undefined || this._destroyed) {
+      return;
+    }
+    tile.refitResources.set(reg.resourceSlot, _buildRefitResourceTopology(reg));
+    tile.refitTopologyDirty = true;
+    tile.needsRefit = true;
+  }
+
+  /** Remove a retired fine resource from a tile's GPU dynamic node AABB refit set. */
+  unregisterTileRefitResource(tileKey: number | string, resourceSlot: number): void {
+    const tile = this._tiles.get(String(tileKey));
+    if (tile === undefined) {
+      return;
+    }
+    if (tile.refitResources.delete(resourceSlot)) {
+      tile.refitTopologyDirty = true;
+    }
   }
 
   /**
@@ -531,7 +798,8 @@ export class NaniteFeatureTransformPass {
     explode: NormalizedModelExplodeOptions | undefined,
     explodeOriginEcef: readonly [number, number, number],
     explodeUpEcef: readonly [number, number, number],
-    layerHeightScale = 180.0
+    layerHeightScale = 180.0,
+    scene?: NaniteSceneTable
   ): boolean {
     if (this._destroyed || this._tiles.size === 0) {
       return false;
@@ -836,7 +1104,11 @@ export class NaniteFeatureTransformPass {
       }
     }
     if (computeTiles.length === 0) {
-      this._pendingCommit = reduceCommits.length > 0 ? { reduceCommits, computeCommits } : undefined;
+      const refitCommits = this._encodeNodeBoundsRefit(encoder, pool, scene, computeTiles);
+      this._pendingCommit =
+        reduceCommits.length > 0 || refitCommits.length > 0
+          ? { reduceCommits, computeCommits, refitCommits }
+          : undefined;
       return false;
     }
 
@@ -956,8 +1228,268 @@ export class NaniteFeatureTransformPass {
       pass.dispatchWorkgroups(Math.ceil(tile.localCount / 64), 1, 1);
     }
     pass.end();
-    this._pendingCommit = { reduceCommits, computeCommits };
+
+    const refitCommits = this._encodeNodeBoundsRefit(encoder, pool, scene, computeTiles);
+    this._pendingCommit = { reduceCommits, computeCommits, refitCommits };
     return anyVisualChange;
+  }
+
+  private _encodeNodeBoundsRefit(
+    encoder: GPUCommandEncoder,
+    pool: NaniteFeatureStylePool,
+    scene: NaniteSceneTable | undefined,
+    computeTiles: readonly { readonly tile: TileGpuTransformState; readonly kind: 'change' | 'stream' | 'settle' }[]
+  ): TileGpuTransformState[] {
+    if (scene === undefined) {
+      return [];
+    }
+    if (scene.dynNodeBoundsRevision !== this._lastDynBoundsRev) {
+      this._lastDynBoundsRev = scene.dynNodeBoundsRevision;
+      for (const tile of this._tiles.values()) {
+        if (tile.refitResources.size > 0) {
+          tile.needsRefit = true;
+        }
+      }
+    }
+    for (let i = 0; i < computeTiles.length; i++) {
+      const ct = computeTiles[i]!;
+      if ((ct.kind === 'change' || ct.kind === 'stream') && ct.tile.refitResources.size > 0) {
+        ct.tile.needsRefit = true;
+      }
+    }
+
+    const refitTiles: TileGpuTransformState[] = [];
+    for (const tile of this._tiles.values()) {
+      if (tile.needsRefit && tile.refitResources.size > 0 && tile.refitEdgesBacking !== undefined) {
+        if (tile.refitTopologyDirty) {
+          this._rebuildTileRefitBuffers(tile);
+          tile.refitTopologyDirty = false;
+        }
+        if (tile.refitLeafJobCount > 0 && tile.refitLeafJobsBacking !== undefined) {
+          refitTiles.push(tile);
+        }
+      }
+    }
+    if (refitTiles.length === 0) {
+      return [];
+    }
+
+    let maxHeightPasses = 0;
+    let totalSlices = 0;
+    for (let i = 0; i < refitTiles.length; i++) {
+      const t = refitTiles[i]!;
+      totalSlices += 1; // leaf pass
+      if (t.refitInternalHeightSpans.length > maxHeightPasses) {
+        maxHeightPasses = t.refitInternalHeightSpans.length;
+      }
+      for (let h = 0; h < t.refitInternalHeightSpans.length; h++) {
+        if (t.refitInternalHeightSpans[h]!.count > 0) {
+          totalSlices++;
+        }
+      }
+    }
+    if (totalSlices > this._refitUniformCapacity) {
+      let nextCap = this._refitUniformCapacity;
+      while (nextCap < totalSlices) {
+        nextCap *= 2;
+      }
+      const nextU = this._alloc(
+        'nanite feature refit uniforms',
+        nextCap * UNIFORM_STRIDE,
+        GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      );
+      this._pendingRelease.push(this._refitUniformBacking);
+      this._refitUniformBacking = nextU;
+      this._refitUniformCapacity = nextCap;
+      this._refitUniformWords = new Uint32Array((nextCap * UNIFORM_STRIDE) / 4);
+    }
+
+    const device = this._backend.device;
+    const strideWords = UNIFORM_STRIDE / 4;
+    const hierarchyBase = scene.hierarchyBaseWord >>> 0;
+    let sliceIdx = 0;
+    const leafSliceIdx = new Uint32Array(refitTiles.length);
+    const internalDispatches: {
+      readonly height: number;
+      readonly tile: TileGpuTransformState;
+      readonly slice: number;
+      readonly count: number;
+    }[] = [];
+
+    for (let i = 0; i < refitTiles.length; i++) {
+      const tile = refitTiles[i]!;
+      const w = sliceIdx * strideWords;
+      this._refitUniformWords[w] = tile.refitLeafJobCount >>> 0;
+      this._refitUniformWords[w + 1] = 0;
+      this._refitUniformWords[w + 2] = tile.transformTableWordOffset >>> 0;
+      this._refitUniformWords[w + 3] = tile.refitEdgeWidthBytes === 2 ? 1 : 0;
+      this._refitUniformWords[w + 4] = hierarchyBase;
+      this._refitUniformWords[w + 5] = tile.localCount >>> 0;
+      this._refitUniformWords[w + 6] = 0;
+      this._refitUniformWords[w + 7] = 0;
+      leafSliceIdx[i] = sliceIdx++;
+    }
+    for (let h = 0; h < maxHeightPasses; h++) {
+      for (let i = 0; i < refitTiles.length; i++) {
+        const tile = refitTiles[i]!;
+        const span = tile.refitInternalHeightSpans[h];
+        if (span === undefined || span.count === 0) {
+          continue;
+        }
+        const w = sliceIdx * strideWords;
+        this._refitUniformWords[w] = span.count >>> 0;
+        this._refitUniformWords[w + 1] = span.start >>> 0;
+        this._refitUniformWords[w + 2] = tile.transformTableWordOffset >>> 0;
+        this._refitUniformWords[w + 3] = 0;
+        this._refitUniformWords[w + 4] = hierarchyBase;
+        this._refitUniformWords[w + 5] = tile.localCount >>> 0;
+        this._refitUniformWords[w + 6] = 0;
+        this._refitUniformWords[w + 7] = 0;
+        internalDispatches.push({ height: h, tile, slice: sliceIdx++, count: span.count });
+      }
+    }
+
+    const refitUniformBuf = this._refitUniformBacking.resource.resource!;
+    device.queue.writeBuffer(refitUniformBuf, 0, this._refitUniformWords, 0, sliceIdx * strideWords);
+
+    const staticBuf = scene.staticSceneBuffer;
+    const poolBuf = pool.buffer;
+    const dynBuf = scene.dynNodeBoundsBuffer;
+
+    const pass = encoder.beginComputePass({ label: 'nanite.nodeBoundsRefit' });
+    pass.setPipeline(this._refitLeafPipeline.pipeline!);
+    for (let i = 0; i < refitTiles.length; i++) {
+      const tile = refitTiles[i]!;
+      const bg = device.createBindGroup({
+        layout: this._refitLayout.layout,
+        entries: [
+          { binding: 0, resource: { buffer: refitUniformBuf, offset: 0, size: 32 } },
+          { binding: 1, resource: { buffer: staticBuf } },
+          { binding: 2, resource: { buffer: tile.boundsBacking.resource.resource! } },
+          { binding: 3, resource: { buffer: poolBuf } },
+          { binding: 4, resource: { buffer: tile.refitLeafJobsBacking!.resource.resource! } },
+          { binding: 5, resource: { buffer: tile.refitEdgesBacking!.resource.resource! } },
+          { binding: 6, resource: { buffer: dynBuf } },
+        ],
+      });
+      pass.setBindGroup(0, bg, [leafSliceIdx[i]! * UNIFORM_STRIDE]);
+      pass.dispatchWorkgroups(Math.ceil(tile.refitLeafJobCount / 64), 1, 1);
+    }
+
+    if (internalDispatches.length > 0) {
+      pass.setPipeline(this._refitInternalPipeline.pipeline!);
+      const intGroups = new Map<TileGpuTransformState, GPUBindGroup>();
+      for (let i = 0; i < internalDispatches.length; i++) {
+        const d = internalDispatches[i]!;
+        let bg = intGroups.get(d.tile);
+        if (bg === undefined) {
+          bg = device.createBindGroup({
+            layout: this._refitLayout.layout,
+            entries: [
+              { binding: 0, resource: { buffer: refitUniformBuf, offset: 0, size: 32 } },
+              { binding: 1, resource: { buffer: staticBuf } },
+              { binding: 2, resource: { buffer: d.tile.boundsBacking.resource.resource! } },
+              { binding: 3, resource: { buffer: poolBuf } },
+              { binding: 4, resource: { buffer: d.tile.refitInternalJobsBacking!.resource.resource! } },
+              { binding: 5, resource: { buffer: d.tile.refitEdgesBacking!.resource.resource! } },
+              { binding: 6, resource: { buffer: dynBuf } },
+            ],
+          });
+          intGroups.set(d.tile, bg);
+        }
+        pass.setBindGroup(0, bg, [d.slice * UNIFORM_STRIDE]);
+        pass.dispatchWorkgroups(Math.ceil(d.count / 64), 1, 1);
+      }
+    }
+    pass.end();
+    return refitTiles;
+  }
+
+  private _rebuildTileRefitBuffers(tile: TileGpuTransformState): void {
+    let totalLeafWords = 0;
+    let maxHeights = 0;
+    for (const res of tile.refitResources.values()) {
+      totalLeafWords += res.leafJobs.length;
+      if (res.internalByHeight.length > maxHeights) {
+        maxHeights = res.internalByHeight.length;
+      }
+    }
+    tile.refitLeafJobCount = totalLeafWords >>> 2;
+    if (totalLeafWords > 0) {
+      const mergedLeaf = new Uint32Array(totalLeafWords);
+      let cursor = 0;
+      for (const res of tile.refitResources.values()) {
+        mergedLeaf.set(res.leafJobs, cursor);
+        cursor += res.leafJobs.length;
+      }
+      if (tile.refitLeafJobsBacking === undefined || totalLeafWords > tile.refitLeafJobsCapWords) {
+        let cap = Math.max(256, tile.refitLeafJobsCapWords);
+        while (cap < totalLeafWords) {
+          cap *= 2;
+        }
+        if (tile.refitLeafJobsBacking !== undefined) {
+          this._pendingRelease.push(tile.refitLeafJobsBacking);
+        }
+        tile.refitLeafJobsBacking = this._alloc(
+          `nanite refit leafJobs m${tile.key}`,
+          cap * 4,
+          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+        );
+        tile.refitLeafJobsCapWords = cap;
+      }
+      this._backend.device.queue.writeBuffer(
+        tile.refitLeafJobsBacking.resource.resource!,
+        0,
+        mergedLeaf
+      );
+    }
+
+    const heightWordCounts = new Uint32Array(maxHeights);
+    let totalInternalWords = 0;
+    for (const res of tile.refitResources.values()) {
+      for (let h = 0; h < res.internalByHeight.length; h++) {
+        const len = res.internalByHeight[h]!.length;
+        heightWordCounts[h] = heightWordCounts[h]! + len;
+        totalInternalWords += len;
+      }
+    }
+    const spans: { readonly start: number; readonly count: number }[] = [];
+    if (totalInternalWords > 0) {
+      const mergedInt = new Uint32Array(totalInternalWords);
+      let cursor = 0;
+      for (let h = 0; h < maxHeights; h++) {
+        const startJob = cursor >>> 1;
+        for (const res of tile.refitResources.values()) {
+          const arr = res.internalByHeight[h];
+          if (arr !== undefined && arr.length > 0) {
+            mergedInt.set(arr, cursor);
+            cursor += arr.length;
+          }
+        }
+        spans.push({ start: startJob, count: (cursor >>> 1) - startJob });
+      }
+      if (tile.refitInternalJobsBacking === undefined || totalInternalWords > tile.refitInternalJobsCapWords) {
+        let cap = Math.max(128, tile.refitInternalJobsCapWords);
+        while (cap < totalInternalWords) {
+          cap *= 2;
+        }
+        if (tile.refitInternalJobsBacking !== undefined) {
+          this._pendingRelease.push(tile.refitInternalJobsBacking);
+        }
+        tile.refitInternalJobsBacking = this._alloc(
+          `nanite refit intJobs m${tile.key}`,
+          cap * 4,
+          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+        );
+        tile.refitInternalJobsCapWords = cap;
+      }
+      this._backend.device.queue.writeBuffer(
+        tile.refitInternalJobsBacking.resource.resource!,
+        0,
+        mergedInt
+      );
+    }
+    tile.refitInternalHeightSpans = spans;
   }
 
   /** Commit or roll back encoded parity/reduction state once frame submission settles. */
@@ -981,6 +1513,9 @@ export class NaniteFeatureTransformPass {
         c.tile.needsCompute = c.nextNeedsCompute;
         c.tile.stalePrev = c.nextStalePrev;
       }
+      for (const rt of commit.refitCommits) {
+        rt.needsRefit = false;
+      }
     }
     if ((submitted || this._destroyed) && this._pendingRelease.length > 0) {
       for (const backing of this._pendingRelease) {
@@ -997,6 +1532,15 @@ export class NaniteFeatureTransformPass {
     this._destroyed = true;
     for (const tile of this._tiles.values()) {
       this._pendingRelease.push(tile.boundsBacking, tile.compFramesBacking, tile.manualBacking);
+      if (tile.refitEdgesBacking !== undefined) {
+        this._pendingRelease.push(tile.refitEdgesBacking);
+      }
+      if (tile.refitLeafJobsBacking !== undefined) {
+        this._pendingRelease.push(tile.refitLeafJobsBacking);
+      }
+      if (tile.refitInternalJobsBacking !== undefined) {
+        this._pendingRelease.push(tile.refitInternalJobsBacking);
+      }
     }
     this._tiles.clear();
     if (this._reduceUniformBacking !== undefined) {
@@ -1004,6 +1548,9 @@ export class NaniteFeatureTransformPass {
     }
     if (this._computeUniformBacking !== undefined) {
       this._pendingRelease.push(this._computeUniformBacking);
+    }
+    if (this._refitUniformBacking !== undefined) {
+      this._pendingRelease.push(this._refitUniformBacking);
     }
     if (this._clusterListBacking !== undefined) {
       this._pendingRelease.push(this._clusterListBacking);

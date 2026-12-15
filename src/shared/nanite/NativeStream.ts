@@ -96,10 +96,18 @@ export interface DecodedFeatureNodeGeomEntry {
   readonly childCount: number;
   readonly startRecord: number;
 }
+export interface DecodedFeatureRefitGeomEntry {
+  readonly geometry: number;
+  readonly childCount: number;
+  readonly leafCount: number;
+  readonly firstLeaf: number;
+  readonly firstEdge: number;
+}
 export interface DecodedFeatureBounds {
   readonly version: 1 | 2 | 3;
   readonly hasFeatureBounds: boolean;
   readonly hasNodeBounds: boolean;
+  readonly hasNodeRefit?: boolean;
   readonly featureCount: number;
   /** GPU-ready featureBounds words (featureCount * 8 u32: orderedU32 min/max + repComp + validFlag=2). */
   readonly featureBoundsWords?: Uint32Array<ArrayBuffer>;
@@ -111,6 +119,14 @@ export interface DecodedFeatureBounds {
   readonly nodeGeoms?: readonly DecodedFeatureNodeGeomEntry[];
   /** Plan B: packed quantized node-child centroid boxes (totalNodeRecords * 3 u32 = 6 x u16 per child). */
   readonly nodeCentroidWords?: Uint32Array<ArrayBuffer>;
+  /** Refit (v3Flags bit2): edge localId byte width (2 = packed dual u16 per u32, 4 = u32). */
+  readonly refitEdgeWidthBytes?: 2 | 4;
+  /** Refit (v3Flags bit2): sorted per-geometry leaf-edge index table. */
+  readonly refitGeoms?: readonly DecodedFeatureRefitGeomEntry[];
+  /** Refit (v3Flags bit2): packed per-leaf-slot metadata ((slot & 0xfffff) | ((edgeCount & 0xfff) << 20)). */
+  readonly refitLeafMetaWords?: Uint32Array<ArrayBuffer>;
+  /** Refit (v3Flags bit2): packed leaf->feature localId edges ready for direct GPU upload. */
+  readonly refitEdgeWords?: Uint32Array<ArrayBuffer>;
 }
 export interface FeatureIdentity {
   readonly featureId?: number | bigint;
@@ -459,7 +475,12 @@ export function readNativeStreamResult(value: unknown): NativeStreamResult {
         !(b.nodeQuantHeader instanceof Float32Array && b.nodeQuantHeader.buffer instanceof ArrayBuffer)) ||
       (b.nodeCentroidWords !== undefined &&
         !(b.nodeCentroidWords instanceof Uint32Array && b.nodeCentroidWords.buffer instanceof ArrayBuffer)) ||
-      (b.nodeGeoms !== undefined && !Array.isArray(b.nodeGeoms))
+      (b.nodeGeoms !== undefined && !Array.isArray(b.nodeGeoms)) ||
+      (b.refitGeoms !== undefined && !Array.isArray(b.refitGeoms)) ||
+      (b.refitLeafMetaWords !== undefined &&
+        !(b.refitLeafMetaWords instanceof Uint32Array && b.refitLeafMetaWords.buffer instanceof ArrayBuffer)) ||
+      (b.refitEdgeWords !== undefined &&
+        !(b.refitEdgeWords instanceof Uint32Array && b.refitEdgeWords.buffer instanceof ArrayBuffer))
     ) {
       throw new TypeError('Invalid transferred MZFT feature bounds.');
     }

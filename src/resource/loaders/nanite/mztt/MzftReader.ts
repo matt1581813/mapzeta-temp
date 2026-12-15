@@ -3,6 +3,7 @@ import type {
   DecodedFeatureBounds,
   DecodedFeatureNodeGeomEntry,
   DecodedFeaturePage,
+  DecodedFeatureRefitGeomEntry,
   FeatureDescriptor,
   FeatureIdentity,
   FeatureLookup,
@@ -17,7 +18,7 @@ const none = 0xffffffff;
 const MZFB_MAGIC = 0x42465a4d;
 const strides = [32, 24, 12, 12, 20, 28, 1];
 const MAX_CACHED_DIRECTORIES = 16;
-const PAGE_READ_CONCURRENCY = 8;
+const PAGE_READ_CONCURRENCY = 12;
 const COALESCE_GAP_BYTES = 64 * 1024;
 const COALESCE_MAX_SPAN_BYTES = 4 * 1024 * 1024;
 const _f32Scratch = new Float32Array(1);
@@ -329,12 +330,15 @@ function localId(p: DataView, version: number, q: FeatureLookup, count: number):
 /** Retains a bounded LRU of MZFT directories and supports click lookup plus on-demand style page reads. */
 export class MzftReader {
   private readonly _files = new Map<string, CachedFile>();
+  private readonly _inflightDirs = new Map<string, Promise<CachedFile>>();
 
   clear(): void {
     this._files.clear();
+    this._inflightDirs.clear();
   }
 
   private async _getFile(q: FeatureDescriptor, signal: AbortSignal): Promise<CachedFile> {
+    signal.throwIfAborted();
     const existing = this._files.get(q.token);
     if (
       existing !== undefined &&
@@ -347,24 +351,40 @@ export class MzftReader {
       this._files.set(q.token, existing);
       return existing;
     }
-    const dir = directory(await range(q, 0, q.length, signal), q);
-    const created: CachedFile = {
-      token: q.token,
-      url: q.url,
-      total: q.total,
-      length: q.length,
-      dir,
-    };
-    if (this._files.has(q.token)) {
-      this._files.delete(q.token);
-    } else if (this._files.size >= MAX_CACHED_DIRECTORIES) {
-      const oldest = this._files.keys().next().value;
-      if (oldest !== undefined) {
-        this._files.delete(oldest);
-      }
+    const flightKey = `${q.token}\0${q.url}\0${q.total}\0${q.length}`;
+    let pending = this._inflightDirs.get(flightKey);
+    if (pending === undefined) {
+      // Deduplicate concurrent directory fetches (e.g. parallel resolveTargets + readBounds on first explode).
+      const internalAc = new AbortController();
+      pending = (async () => {
+        const dir = directory(await range(q, 0, q.length, internalAc.signal), q);
+        const created: CachedFile = {
+          token: q.token,
+          url: q.url,
+          total: q.total,
+          length: q.length,
+          dir,
+        };
+        if (this._files.has(q.token)) {
+          this._files.delete(q.token);
+        } else if (this._files.size >= MAX_CACHED_DIRECTORIES) {
+          const oldest = this._files.keys().next().value;
+          if (oldest !== undefined) {
+            this._files.delete(oldest);
+          }
+        }
+        this._files.set(q.token, created);
+        return created;
+      })().finally(() => {
+        if (this._inflightDirs.get(flightKey) === pending) {
+          this._inflightDirs.delete(flightKey);
+        }
+      });
+      this._inflightDirs.set(flightKey, pending);
     }
-    this._files.set(q.token, created);
-    return created;
+    const file = await pending;
+    signal.throwIfAborted();
+    return file;
   }
 
   async read(q: FeatureLookup, signal: AbortSignal): Promise<FeatureIdentity> {
@@ -705,7 +725,18 @@ export class MzftReader {
     const nodeGeomCount = bw(20);
     const totalNodeRecords = bw(24);
     const nodeEncodedBytes = bw(28);
-    if (featureCount > 4 * 1024 * 1024 || geomHalfCount > 1024 * 1024 || totalNodeRecords > 16 * 1024 * 1024) {
+    const refitGeomCount = bw(32);
+    const totalLeafSlots = bw(36);
+    const totalLeafEdges = bw(40);
+    const refitMetaEncodedBytes = bw(44);
+    if (
+      featureCount > 4 * 1024 * 1024 ||
+      geomHalfCount > 1024 * 1024 ||
+      totalNodeRecords > 16 * 1024 * 1024 ||
+      refitGeomCount > 1024 * 1024 ||
+      totalLeafSlots > 16 * 1024 * 1024 ||
+      totalLeafEdges > 64 * 1024 * 1024
+    ) {
       throw new RangeError('MZFB bounds block dimensions exceed safety limits.');
     }
 
@@ -814,18 +845,84 @@ export class MzftReader {
         new Uint8Array(blockView.buffer, blockView.byteOffset + cursor, nodeEncodedBytes)
       );
       nodeCentroidWords = new Uint32Array(nodeRaw.buffer);
+      cursor += nodePayloadPadded;
+    }
+
+    const hasNodeRefit =
+      (v3Flags & 4) !== 0 && refitGeomCount > 0 && totalLeafSlots > 0 && totalLeafEdges > 0;
+    let refitEdgeWidthBytes: 2 | 4 | undefined;
+    let refitGeoms: DecodedFeatureRefitGeomEntry[] | undefined;
+    let refitLeafMetaWords: Uint32Array<ArrayBuffer> | undefined;
+    let refitEdgeWords: Uint32Array<ArrayBuffer> | undefined;
+    if (hasNodeRefit) {
+      const rgBytes = refitGeomCount * 20;
+      if (cursor + rgBytes + 8 > blockView.byteLength) {
+        throw new RangeError('MZFB refit geometry table truncated.');
+      }
+      refitGeoms = new Array<DecodedFeatureRefitGeomEntry>(refitGeomCount);
+      for (let i = 0; i < refitGeomCount; i++) {
+        const at = cursor + i * 20;
+        const geometry = blockView.getUint32(at, true);
+        const childCount = blockView.getUint32(at + 4, true);
+        const leafCount = blockView.getUint32(at + 8, true);
+        const firstLeaf = blockView.getUint32(at + 12, true);
+        const firstEdge = blockView.getUint32(at + 16, true);
+        if (firstLeaf + leafCount > totalLeafSlots || firstEdge > totalLeafEdges) {
+          throw new RangeError('MZFB refit geometry span out of bounds.');
+        }
+        refitGeoms[i] = { geometry, childCount, leafCount, firstLeaf, firstEdge };
+      }
+      cursor += rgBytes;
+
+      const widthVal = blockView.getUint32(cursor, true);
+      const refitEdgesEncodedBytes = blockView.getUint32(cursor + 4, true);
+      if (widthVal !== 2 && widthVal !== 4) {
+        throw new RangeError('Unsupported MZFB refit edge width.');
+      }
+      refitEdgeWidthBytes = widthVal;
+      cursor += 8;
+
+      const metaPadded = align4(refitMetaEncodedBytes);
+      const edgePadded = align4(refitEdgesEncodedBytes);
+      if (cursor + metaPadded + edgePadded > blockView.byteLength) {
+        throw new RangeError('MZFB refit payload truncated.');
+      }
+      const metaRaw = new Uint8Array(totalLeafSlots * 4);
+      MeshoptDecoder.decodeVertexBuffer(
+        metaRaw,
+        totalLeafSlots,
+        4,
+        new Uint8Array(blockView.buffer, blockView.byteOffset + cursor, refitMetaEncodedBytes)
+      );
+      refitLeafMetaWords = new Uint32Array(metaRaw.buffer);
+      cursor += metaPadded;
+
+      const edgeWordCount = widthVal === 2 ? Math.ceil(totalLeafEdges / 2) : totalLeafEdges;
+      const edgeRaw = new Uint8Array(edgeWordCount * 4);
+      MeshoptDecoder.decodeVertexBuffer(
+        edgeRaw,
+        edgeWordCount,
+        4,
+        new Uint8Array(blockView.buffer, blockView.byteOffset + cursor, refitEdgesEncodedBytes)
+      );
+      refitEdgeWords = new Uint32Array(edgeRaw.buffer);
     }
 
     return {
       version,
       hasFeatureBounds: true,
       hasNodeBounds,
+      hasNodeRefit,
       featureCount,
       featureBoundsWords,
       ...(geomMaxHalfWords === undefined ? {} : { geomMaxHalfWords }),
       ...(nodeQuantHeader === undefined ? {} : { nodeQuantHeader }),
       ...(nodeGeoms === undefined ? {} : { nodeGeoms }),
       ...(nodeCentroidWords === undefined ? {} : { nodeCentroidWords }),
+      ...(refitEdgeWidthBytes === undefined ? {} : { refitEdgeWidthBytes }),
+      ...(refitGeoms === undefined ? {} : { refitGeoms }),
+      ...(refitLeafMetaWords === undefined ? {} : { refitLeafMetaWords }),
+      ...(refitEdgeWords === undefined ? {} : { refitEdgeWords }),
     };
   }
 }

@@ -440,6 +440,103 @@ describe('MzftReader target resolution and batch page decoding', () => {
       assert.equal(b3.nodeCentroidWords[1]! >>> 16, 400);
       assert.equal(b3.nodeCentroidWords[2]! & 0xffff, 500);
       assert.equal(b3.nodeCentroidWords[2]! >>> 16, 600);
+
+      // 3. Concurrent directory fetch deduplication + MZFT v3Flags=5 (Plan A + GPU Refit leafMeta & dual-u16 edges).
+      const metaEncoded = new Uint8Array([
+        161, 235, 0, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0,
+      ]);
+      const edgeEncoded = new Uint8Array([
+        161, 187, 0, 4, 0, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 7, 0, 0,
+      ]);
+      const metaPadded = align4(metaEncoded.byteLength);
+      const edgePadded = align4(edgeEncoded.byteLength);
+      const rBoundsBytes = 48 + 28 + featPadded + 16 + 20 + 8 + metaPadded + edgePadded;
+      const rTotal = boundsOffset + rBoundsBytes;
+      const v3Refit = new Uint8Array(rTotal);
+      const rdv = new DataView(v3Refit.buffer);
+      rdv.setUint32(0, 0x54465a4d, true);
+      rdv.setUint32(4, 3, true);
+      rdv.setUint32(8, rTotal, true);
+      rdv.setUint32(12, dirLen, true);
+      rdv.setUint32(16, 1, true);
+      rdv.setUint32(20, 2, true);
+      rdv.setUint32(52, 5, true); // v3Flags: bit0=featureBounds, bit2=nodeRefit
+      rdv.setUint32(56, boundsOffset, true);
+      rdv.setUint32(60, rBoundsBytes, true);
+      rdv.setUint32(64 + 16, 2, true);
+      let rat = boundsOffset;
+      rdv.setUint32(rat, 0x42465a4d, true);
+      rdv.setUint32(rat + 4, 1, true);
+      rdv.setUint32(rat + 8, 2, true); // featureCount
+      rdv.setUint32(rat + 12, featEncoded.byteLength, true);
+      rdv.setUint32(rat + 16, 1, true); // geomHalfCount
+      rdv.setUint32(rat + 32, 1, true); // refitGeomCount
+      rdv.setUint32(rat + 36, 2, true); // totalLeafSlots
+      rdv.setUint32(rat + 40, 3, true); // totalLeafEdges
+      rdv.setUint32(rat + 44, metaEncoded.byteLength, true);
+      rdv.setFloat32(rat + 48, -10, true);
+      rdv.setFloat32(rat + 52, -20, true);
+      rdv.setFloat32(rat + 56, -30, true);
+      rdv.setFloat32(rat + 60, 100 / 65535, true);
+      rdv.setFloat32(rat + 64, 200 / 65535, true);
+      rdv.setFloat32(rat + 68, 400 / 65535, true);
+      v3Refit.set(featEncoded, rat + 76);
+      rat += 76 + featPadded;
+      rdv.setUint32(rat, 7, true);
+      rdv.setFloat32(rat + 4, 1.5, true);
+      rdv.setFloat32(rat + 8, 2.5, true);
+      rdv.setFloat32(rat + 12, 3.5, true);
+      rat += 16;
+      // refitGeomTable (20 B): geom=7, childCount=4, leafCount=2, firstLeaf=0, firstEdge=0
+      rdv.setUint32(rat, 7, true);
+      rdv.setUint32(rat + 4, 4, true);
+      rdv.setUint32(rat + 8, 2, true);
+      rdv.setUint32(rat + 12, 0, true);
+      rdv.setUint32(rat + 16, 0, true);
+      rat += 20;
+      // refitEdgeHdr (8 B): width=2, edgeEncodedBytes
+      rdv.setUint32(rat, 2, true);
+      rdv.setUint32(rat + 4, edgeEncoded.byteLength, true);
+      rat += 8;
+      v3Refit.set(metaEncoded, rat);
+      rat += metaPadded;
+      v3Refit.set(edgeEncoded, rat);
+
+      const rangesRefit: string[] = [];
+      globalThis.fetch = mockRangeFetch(v3Refit, rangesRefit);
+      const refitDesc = {
+        token: 'mzft-v3-refit-dedup',
+        url: 'https://example.test/v3-refit.mzft',
+        total: rTotal,
+        length: dirLen,
+      };
+      const [targets, bRefit] = await Promise.all([
+        reader.resolveTargets(
+          { action: 'resolveFeatureTargets', ...refitDesc, queries: [{ kind: 'all' }] },
+          new AbortController().signal
+        ),
+        reader.readBounds(
+          { action: 'readFeatureBounds', ...refitDesc },
+          new AbortController().signal
+        ),
+      ]);
+      // Concurrent directory fetch must be deduplicated into 1 directory fetch + 1 MZFB fetch = 2 total!
+      assert.equal(rangesRefit.length, 2, `expected 2 Range fetches (deduped dir + MZFB), got ${rangesRefit.length}`);
+      assert.equal(targets.length, 1);
+      assert.equal(bRefit.hasFeatureBounds, true);
+      assert.equal(bRefit.hasNodeBounds, false);
+      assert.equal(bRefit.hasNodeRefit, true);
+      assert.equal(bRefit.refitEdgeWidthBytes, 2);
+      assert.equal(bRefit.refitGeoms?.length, 1);
+      assert.deepEqual(bRefit.refitGeoms?.[0], {
+        geometry: 7,
+        childCount: 4,
+        leafCount: 2,
+        firstLeaf: 0,
+        firstEdge: 0,
+      });
+      assert.deepEqual(Array.from(bRefit.refitLeafMetaWords ?? []), [(0 | (2 << 24)) >>> 0, (2 | (1 << 24)) >>> 0]);
+      assert.deepEqual(Array.from(bRefit.refitEdgeWords ?? []), [(3 | (7 << 16)) >>> 0, 5]);
     } finally {
       globalThis.fetch = origFetch;
     }

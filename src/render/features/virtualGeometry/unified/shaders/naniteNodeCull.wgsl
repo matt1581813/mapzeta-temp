@@ -56,6 +56,7 @@ struct WorkArena {
 @group(0) @binding(6) var<storage, read_write> workArena: WorkArena;
 @group(0) @binding(7) var<storage, read_write> selectionState: array<atomic<u32>>;
 @group(0) @binding(8) var pyramid: texture_2d<f32>;
+@group(0) @binding(9) var<storage, read> dynNodeBounds: array<f32>;
 @group(1) @binding(0) var<uniform> stepInfo: vec4u;
 
 var<workgroup> wgNodeMask: array<atomic<u32>, 2>;
@@ -243,40 +244,54 @@ fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
       let instFlagsNode = visibleInstances.data[instBase + 50u];
       let hasNodeTransform = (instFlagsNode & 128u) != 0u;
       let hasNodeExplode = (instFlagsNode & 256u) != 0u;
+      let allowDynNodeBox = hasNodeTransform && (instFlagsNode & 512u) != 0u;
       let explodeOn = hasNodeExplode && (cf.explodeFlags.x & 1u) != 0u && cf.explodeUp.w > 1e-5;
+      let dynBoundsPrevSame = (cf.explodeFlags.x & 2u) != 0u;
       let instLo = vec3f(sFloat(rBase + 16u), sFloat(rBase + 17u), sFloat(rBase + 18u));
       let instHi = vec3f(sFloat(rBase + 19u), sFloat(rBase + 20u), sFloat(rBase + 21u));
       let instBoundsValid = all(instLo <= instHi);
+      let r15Tag = staticScene[rBase + 15u];
+      var hasDynNodeBox = false;
+      var dynLo = vec3f(1.0);
+      var dynHi = vec3f(-1.0);
+      if (allowDynNodeBox && (r15Tag & 0x80000000u) != 0u) {
+        let dynSlot = (r15Tag & 0x7fffffffu) + parentRef * 4u + childIndex;
+        let dBase = dynSlot * 6u;
+        let dl = vec3f(dynNodeBounds[dBase], dynNodeBounds[dBase + 1u], dynNodeBounds[dBase + 2u]);
+        let dh = vec3f(dynNodeBounds[dBase + 3u], dynNodeBounds[dBase + 4u], dynNodeBounds[dBase + 5u]);
+        if (dl.x <= dh.x && dl.y <= dh.y && dl.z <= dh.z) {
+          dynLo = dl;
+          dynHi = dh;
+          hasDynNodeBox = true;
+        }
+      }
       let geomHalfInfo = select(
         vec4f(0.0),
         unpackGeomMaxHalf(staticScene[rBase + 22u], staticScene[rBase + 23u]),
-        explodeOn
+        explodeOn && !hasDynNodeBox
       );
       let hasGeomHalf = geomHalfInfo.w > 0.5;
       var hasNodeCentroid = false;
       var nodeCLo = vec3f(1.0);
       var nodeCHi = vec3f(-1.0);
-      if (explodeOn) {
-        let ncBaseTag = staticScene[rBase + 15u];
-        if (ncBaseTag != 0u) {
-          let ncBase = cf.sceneBases.x + (ncBaseTag - 1u);
-          let recWord = ncBase + 6u + (parentRef * 4u + childIndex) * 3u;
-          let w0 = staticScene[recWord];
-          let w1 = staticScene[recWord + 1u];
-          let w2 = staticScene[recWord + 2u];
-          let qx0 = w0 & 0xffffu;
-          let qy0 = w0 >> 16u;
-          let qz0 = w1 & 0xffffu;
-          let qx1 = w1 >> 16u;
-          let qy1 = w2 & 0xffffu;
-          let qz1 = w2 >> 16u;
-          if (qx0 <= qx1 && qy0 <= qy1 && qz0 <= qz1) {
-            let cOrig = vec3f(sFloat(ncBase), sFloat(ncBase + 1u), sFloat(ncBase + 2u));
-            let cScale = vec3f(sFloat(ncBase + 3u), sFloat(ncBase + 4u), sFloat(ncBase + 5u));
-            nodeCLo = cOrig + vec3f(f32(qx0), f32(qy0), f32(qz0)) * cScale;
-            nodeCHi = cOrig + vec3f(f32(qx1), f32(qy1), f32(qz1)) * cScale;
-            hasNodeCentroid = true;
-          }
+      if (explodeOn && !hasDynNodeBox && r15Tag != 0u && (r15Tag & 0x80000000u) == 0u) {
+        let ncBase = cf.sceneBases.x + (r15Tag - 1u);
+        let recWord = ncBase + 6u + (parentRef * 4u + childIndex) * 3u;
+        let w0 = staticScene[recWord];
+        let w1 = staticScene[recWord + 1u];
+        let w2 = staticScene[recWord + 2u];
+        let qx0 = w0 & 0xffffu;
+        let qy0 = w0 >> 16u;
+        let qz0 = w1 & 0xffffu;
+        let qx1 = w1 >> 16u;
+        let qy1 = w2 & 0xffffu;
+        let qz1 = w2 >> 16u;
+        if (qx0 <= qx1 && qy0 <= qy1 && qz0 <= qz1) {
+          let cOrig = vec3f(sFloat(ncBase), sFloat(ncBase + 1u), sFloat(ncBase + 2u));
+          let cScale = vec3f(sFloat(ncBase + 3u), sFloat(ncBase + 4u), sFloat(ncBase + 5u));
+          nodeCLo = cOrig + vec3f(f32(qx0), f32(qy0), f32(qz0)) * cScale;
+          nodeCHi = cOrig + vec3f(f32(qx1), f32(qy1), f32(qz1)) * cScale;
+          hasNodeCentroid = true;
         }
       }
       let rawSphere = vec4f(
@@ -285,9 +300,22 @@ fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
       );
       var sphere = rawSphere;
       var lodSphere = rawSphere;
+      var prioSphere = rawSphere;
       var skipSpherePlaneTest = false;
       if (hasNodeTransform) {
-        if (explodeOn) {
+        if (hasDynNodeBox) {
+          // Exact GPU-refitted dynamic local AABB (handles both explode AND arbitrary manual transforms).
+          let dCenter = 0.5 * (dynLo + dynHi);
+          let dHalf = max(0.5 * (dynHi - dynLo), vec3f(0.0));
+          let dWorldC =
+            relAnchor.xyz +
+            rotCol0.xyz * dCenter.x +
+            rotCol1.xyz * dCenter.y +
+            rotCol2.xyz * dCenter.z;
+          let dWorldR = length(dHalf) * maxScale;
+          sphere = vec4f(dWorldC, dWorldR);
+          prioSphere = vec4f(dWorldC, dWorldR);
+        } else if (explodeOn) {
           if (hasNodeCentroid) {
             let cLocalCenter = 0.5 * (nodeCLo + nodeCHi);
             let cLocalHalf = max(0.5 * (nodeCHi - nodeCLo), vec3f(0.0));
@@ -318,11 +346,12 @@ fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
             let maxVertToCentroid =
               length(rawSphere.xyz - cWorldCenter) + hypot2(cHV.x, cHV.y) + rawSphere.w;
             let localSlack = ss.x * maxVertToCentroid;
-            let manualPad = max(cf.explodeSpec.w, bitcast<f32>(cf.outlineInfo.z));
+            let manualPad = max(cf.explodeSpec.w, 0.0);
             sphere = vec4f(
               rawSphere.xyz + dispEnv.disp,
               rawSphere.w + hypot2(dispEnv.hSpread, dispEnv.vSpread) + localSlack + manualPad
             );
+            prioSphere = vec4f(cWorldCenter + dispEnv.disp, rawSphere.w);
           } else if (instBoundsValid) {
             let featHalfLocal = select(
               0.5 * (instHi - instLo),
@@ -348,9 +377,16 @@ fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
               bitcast<f32>(cf.outlineInfo.z)
             );
             sphere = vec4f(rawSphere.xyz + envS.xyz, rawSphere.w + envS.w);
+            prioSphere = vec4f(rawSphere.xyz + envS.xyz, rawSphere.w);
           } else {
             skipSpherePlaneTest = true;
           }
+        } else {
+          let manualExpand = max(cf.explodeSpec.w, bitcast<f32>(cf.outlineInfo.z));
+          sphere = vec4f(rawSphere.xyz, rawSphere.w + manualExpand);
+        }
+        // Keep lodSphere strictly isometric per instance (matching clusterCull verbatim for crack-free LOD cuts).
+        if (explodeOn) {
           let instLocalCenter = select(vec3f(0.0), 0.5 * (instLo + instHi), instBoundsValid);
           let instCenterWorld =
             relAnchor.xyz +
@@ -365,9 +401,9 @@ fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
             cf.explodeSpec,
             cf.explodeFlags
           );
-        } else {
-          let manualExpand = max(cf.explodeSpec.w, bitcast<f32>(cf.outlineInfo.z));
-          sphere = vec4f(rawSphere.xyz, rawSphere.w + manualExpand);
+          if (!hasDynNodeBox && !hasNodeCentroid && !instBoundsValid) {
+            prioSphere = lodSphere;
+          }
         }
       }
       var visible = skipSpherePlaneTest || isSphereVisiblePlanes(cf.planes, sphere);
@@ -377,7 +413,12 @@ fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
         if (edge.x > effectiveScale * maxParentErr) {
           visible = false;
         } else {
-          let projRatio = (effectiveScale * max(maxParentErr, 1e-4)) / max(edge.x, 1e-6);
+          let prioEdge = select(
+            edge.x,
+            projectedEdgeScales(prioSphere, cf.baseCamHighNear.w, cf.forwardBudget.xyz, ortho).x,
+            hasNodeTransform && (hasDynNodeBox || explodeOn)
+          );
+          let projRatio = (effectiveScale * max(maxParentErr, 1e-4)) / max(prioEdge, 1e-6);
           leafPrio = clamp(u32(projRatio * 256.0), 1u, 0x00ffffffu);
           if (kind == 2u) {
             let partCounterBase = staticScene[rBase + 12u];
@@ -400,14 +441,40 @@ fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
         let ez = sFloat(cOff + 10u);
         if (ex >= 0.0) {
           let instFlags = visibleInstances.data[instBase + 50u];
-          let skipNodeHzb = (instFlags & (4u | 16u | 32u)) != 0u || (hasNodeTransform && !explodeOn);
+          let skipNodeHzb = (instFlags & (4u | 16u | 32u)) != 0u || (hasNodeTransform && !explodeOn && !hasDynNodeBox);
           let currOrigin = vVec4(instBase);
           let currCol0 = vVec4(instBase + 4u);
           let currCol1 = vVec4(instBase + 8u);
           let currCol2 = vVec4(instBase + 12u);
           var lo = vec3f(bx - ex, by - ey, bz - ez);
           var hi = vec3f(bx + ex, by + ey, bz + ez);
-          if (explodeOn) {
+          if (hasDynNodeBox) {
+            // Exact GPU-refitted transformed local AABB (already includes explode + manual overrides) -> zero-inflation frustum & Two-Pass Reverse-Z HZB!
+            let frustumBox = testBoxClipAndHzb(dynLo, dynHi, currOrigin, currCol0, currCol1, currCol2, false, true);
+            if (frustumBox.x != 0u) {
+              visible = false;
+            } else if (!skipNodeHzb) {
+              if (!isPostPass) {
+                let historyValid = (cf.sceneBases.w & 2u) != 0u && dynBoundsPrevSame;
+                if (historyValid) {
+                  let hzbOrigin = vVec4(instBase + 16u);
+                  let hzbCol0 = vVec4(instBase + 20u);
+                  let hzbCol1 = vVec4(instBase + 24u);
+                  let hzbCol2 = vVec4(instBase + 28u);
+                  let hzbRes = testBoxClipAndHzb(dynLo, dynHi, hzbOrigin, hzbCol0, hzbCol1, hzbCol2, true, true);
+                  if (hzbRes.x != 0u || hzbRes.y != 0u) {
+                    visible = false;
+                    laneOccluded = true;
+                  }
+                }
+              } else {
+                let hzbRes = testBoxClipAndHzb(dynLo, dynHi, currOrigin, currCol0, currCol1, currCol2, true, false);
+                if (hzbRes.y != 0u) {
+                  visible = false;
+                }
+              }
+            }
+          } else if (explodeOn) {
             var cLoOv = vec3f(1.0);
             var cHiOv = vec3f(-1.0);
             if (hasGeomHalf) {

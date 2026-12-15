@@ -17,8 +17,10 @@ import {
 } from '../../../src/render/features/virtualGeometry/unified/NaniteFeatureStylePool.js';
 import { NaniteFeatureTransformPass } from '../../../src/render/features/virtualGeometry/unified/NaniteFeatureTransformPass.js';
 import { NanitePagePool } from '../../../src/render/features/virtualGeometry/unified/NanitePagePool.js';
+import { NaniteSceneTable } from '../../../src/render/features/virtualGeometry/unified/NaniteSceneTable.js';
 import { estimateManualTransformRadius } from '../../../src/render/features/virtualGeometry/unified/NaniteStyleController.js';
 import { SelectionOutlinePass } from '../../../src/render/features/postProcess/SelectionOutlinePass.js';
+import type { NativeLodDirectory } from '../../../src/shared/nanite/NativeLodDirectory.js';
 import { readModelFeatureStyleEntries } from '../../../src/shared/protocol/ModelStyleProtocol.js';
 import { createNativeGeometryBackingFixture } from '../nativeGeometryBackingFixture.js';
 
@@ -734,4 +736,172 @@ test('NaniteFeatureStylePool flushes sparse 4 KiB dirty pages without uploading 
   pool.freeStyleRecord(highRec);
   pool.destroy();
   assert.equal(n.stats().backingCount, 0);
+});
+
+test('NaniteFeatureTransformPass refits leaf & internal dynamic node bounds on transform change, stationary mount, and rollback', async (t) => {
+  const fx = await createStyleFixture(t, 128);
+  const scene = NaniteSceneTable.create(fx.backend, { maxBanks: 1 });
+  const pool = new NaniteFeatureStylePool(fx.backend);
+  const pagePool = await NanitePagePool.create(fx.backend, { maxBytes: 1024 * 1024, initialBanks: 1 });
+  const pass = await NaniteFeatureTransformPass.create(fx.backend);
+
+  // Build a 2-level hierarchy: node 0 child 0 -> internal node 1; node 1 child 0 & child 1 -> leaves.
+  const hierarchy = new Uint32Array(2 * 60);
+  const hf = new Float32Array(hierarchy.buffer);
+  hf[3] = 100;
+  hierarchy[16 + 3] = (0x3c00 << 16) | 0x3c00;
+  hierarchy[32 + 3] = 1; // internal child node 1
+  hierarchy[48] = 0xffffffff;
+  // Node 1 child 0 -> leaf on page 0
+  hf[60 + 3] = 40;
+  hierarchy[60 + 16 + 3] = (0x3c00 << 16) | 0x3c00;
+  hierarchy[60 + 48] = 1; // numClusters=1
+  // Node 1 child 1 -> leaf on page 0
+  hf[60 + 4 + 3] = 40;
+  hierarchy[60 + 16 + 4 + 3] = (0x3c00 << 16) | 0x3c00;
+  hierarchy[60 + 48 + 3] = 1; // numClusters=1
+
+  const clusterLod = new Uint32Array(2 * 5);
+  const clf = new Float32Array(clusterLod.buffer);
+  for (let c = 0; c < 2; c++) {
+    clf[c * 5 + 3] = 40;
+    clusterLod[c * 5 + 4] = 0x3c00;
+  }
+
+  const dir: NativeLodDirectory = {
+    format: 'native-lod-directory-v2',
+    engineCommit: 'test',
+    resource: 'refit-test-mesh',
+    hierarchy,
+    clusterLod,
+    roots: [0],
+    rootReferences: [],
+    pageRanges: [0, 1],
+    groups: [
+      {
+        pages: [0],
+        parts: [
+          { page: 0, firstCluster: 0, numClusters: 1, leafCounter: 0, locations: [4] },
+          { page: 0, firstCluster: 1, numClusters: 1, leafCounter: 0, locations: [5] },
+        ],
+        parents: [],
+      },
+    ],
+    pages: [
+      {
+        byteLength: 512,
+        dependencies: [],
+        vertexBase: 0,
+        indexBase: 0,
+        vertexCount: 64,
+        triangleCount: 32,
+        clusters: [
+          { vertices: 32, triangles: 16, flags: 2, vertexBase: 0, indexBase: 0 },
+          { vertices: 32, triangles: 16, flags: 2, vertexBase: 32, indexBase: 48 },
+        ],
+      },
+    ],
+  };
+
+  const res = scene.registerResource(dir);
+  const dynSlotBase = scene.allocateResourceDynNodeBounds(res);
+  scene.activateResourceDynNodeBounds(res);
+
+  const hdr = pool.allocateFeatureHeader(4);
+  const mapOff = pool.allocateFeatureMap(4);
+  const matOff = pool.allocateTransformTable(4);
+  pool.updateFeatureHeader(hdr, mapOff, matOff, 0, 4);
+  pool.flush();
+
+  pass.ensureTile({
+    modelId: 9,
+    localCount: 4,
+    headerWordOffset: hdr,
+    transformTableWordOffset: matOff,
+    components: [{ component: 0, modelMatrix: Matrix4.IDENTITY }],
+  });
+  // Upload precomputed locked feature bounds so reduce passes are skipped.
+  const featWords = new Uint32Array(4 * 8);
+  for (let i = 0; i < 4; i++) {
+    featWords[i * 8 + 0] = 0x80000000;
+    featWords[i * 8 + 1] = 0x80000000;
+    featWords[i * 8 + 2] = 0x80000000;
+    featWords[i * 8 + 3] = 0xbf800000;
+    featWords[i * 8 + 4] = 0xbf800000;
+    featWords[i * 8 + 5] = 0xbf800000;
+    featWords[i * 8 + 6] = 0;
+    featWords[i * 8 + 7] = 2;
+  }
+  pass.setPrecomputedFeatureBounds(9, featWords);
+  pass.setTileRefitEdges(9, new Uint32Array([(0 | (1 << 16)) >>> 0, 2]), 2);
+
+  // Count compute dispatches across frames.
+  let dispatchCount = 0;
+  const makeInstrumentedEncoder = () => {
+    const enc = fx.backend.device.createCommandEncoder();
+    const origBegin = enc.beginComputePass.bind(enc);
+    enc.beginComputePass = ((desc?: GPUComputePassDescriptor) => {
+      const cp = origBegin(desc);
+      const origDisp = cp.dispatchWorkgroups.bind(cp);
+      cp.dispatchWorkgroups = ((x: number, y?: number, z?: number) => {
+        dispatchCount++;
+        origDisp(x, y, z);
+      }) as GPUComputePassEncoder['dispatchWorkgroups'];
+      return cp;
+    }) as GPUCommandEncoder['beginComputePass'];
+    return enc;
+  };
+
+  const explode = { enabled: true, mode: 'layered' as const, progress: 0.75, radius: 100, spin: 0, scale: 0.9 };
+  // Frame 1: transform compute runs with NO refit resource yet -> only compute dispatch fires.
+  dispatchCount = 0;
+  const enc1 = makeInstrumentedEncoder();
+  scene.flush(enc1).settle(true);
+  const changed1 = pass.encode(enc1, pool, pagePool, explode, [0, 0, 0], [0, 0, 1], 180, scene);
+  assert.equal(changed1, true);
+  assert.ok(dispatchCount >= 1);
+  pass.settle(true);
+
+  // Frame 2: stationary frame, register fine resource -> refit MUST still run even though computeTiles is empty!
+  pass.registerTileRefitResource(9, {
+    resourceSlot: res.resourceSlot,
+    dynSlotBase,
+    nodeBaseWord: scene.getResourceNodeBase(res),
+    leafMetaWords: new Uint32Array([(0 | (2 << 24)) >>> 0, (2 | (1 << 24)) >>> 0]),
+    firstEdge: 0,
+    directory: dir,
+  });
+
+  // Rollback via settle(false) must keep needsRefit=true so next frame retries refit!
+  dispatchCount = 0;
+  const enc2Fail = makeInstrumentedEncoder();
+  const changed2Fail = pass.encode(enc2Fail, pool, pagePool, explode, [0, 0, 0], [0, 0, 1], 180, scene);
+  assert.equal(changed2Fail, false);
+  assert.equal(dispatchCount, 2, 'leaf + height-0 internal refit must emit 2 dispatches on stationary mount');
+  pass.settle(false);
+
+  // Retry after rollback must emit the same 2 refit dispatches, then settle(true) clears needsRefit.
+  dispatchCount = 0;
+  const enc2Ok = makeInstrumentedEncoder();
+  pass.encode(enc2Ok, pool, pagePool, explode, [0, 0, 0], [0, 0, 1], 180, scene);
+  assert.equal(dispatchCount, 2, 'rollback must preserve needsRefit for retry');
+  pass.settle(true);
+
+  // Frame 3: completely stationary -> 0 dispatches!
+  dispatchCount = 0;
+  const enc3 = makeInstrumentedEncoder();
+  const changed3 = pass.encode(enc3, pool, pagePool, explode, [0, 0, 0], [0, 0, 1], 180, scene);
+  assert.equal(changed3, false);
+  assert.equal(dispatchCount, 0, 'stationary frame after refit must execute 0 compute dispatches');
+  pass.settle(true);
+
+  pass.unregisterTileRefitResource(9, res.resourceSlot);
+  pass.removeTile(9);
+  pass.settle(true);
+  pass.destroy();
+  scene.unregisterResource(res);
+  scene.destroy();
+  pagePool.destroy();
+  pool.destroy();
+  assert.equal(fx.stats().backingCount, 0, 'all GPU backings must be released with zero leaks');
 });

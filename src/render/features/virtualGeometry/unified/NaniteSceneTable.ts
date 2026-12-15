@@ -104,6 +104,7 @@ export interface NaniteInstanceStyleState {
   readonly hasOutlineXray?: boolean;
   readonly hasFeatureTransform?: boolean;
   readonly hasExplodeTransform?: boolean;
+  readonly hasDynNodeBounds?: boolean;
 }
 
 export interface NaniteInstanceCreateOptions {
@@ -142,6 +143,8 @@ interface InternalResource extends NaniteResourceHandle {
   readonly hierarchyWords: number;
   nodeCentroidOffset: number;
   nodeCentroidWords: number;
+  dynBoundsSlotOffset: number;
+  dynBoundsSlotCount: number;
   readonly residencyOffset: number;
   readonly residencyWords: number;
   readonly pageReadyWordRel: number;
@@ -193,6 +196,7 @@ interface InternalInstance extends NaniteInstanceHandle {
   hasOutlineXray: boolean;
   hasFeatureTransform: boolean;
   hasExplodeTransform: boolean;
+  hasDynNodeBounds: boolean;
   activeIndex: number;
   visible: boolean;
   alive: boolean;
@@ -632,9 +636,15 @@ export class NaniteSceneTable {
   private readonly _transformsBuf: GrowableWordBuffer;
   private _selectionStateBacking: ManagedBufferBacking;
   private _selectionStateBuffer: GPUBuffer;
+  private _dynNodeBoundsBacking: ManagedBufferBacking;
+  private _dynNodeBoundsBuffer: GPUBuffer;
+  private _dynNodeBoundsCapacitySlots = 2;
+  private readonly _pendingDynBoundsRelease: ManagedBufferBacking[] = [];
+  public dynNodeBoundsRevision = 0;
 
   private readonly _resourceFreelist = new SlotFreelist(INITIAL_RESOURCE_SLOTS);
   private readonly _hierarchyAlloc = new FreeSpanAllocator(INITIAL_HIERARCHY_WORDS);
+  private readonly _dynNodeBoundsAlloc = new FreeSpanAllocator(64);
   private readonly _residencyAlloc = new FreeSpanAllocator(INITIAL_RESIDENCY_WORDS);
   private readonly _instanceFreelist = new SlotFreelist(INITIAL_INSTANCE_SLOTS);
   private readonly _transformFreelist = new SlotFreelist(INITIAL_TRANSFORM_SLOTS);
@@ -721,6 +731,8 @@ export class NaniteSceneTable {
         this.historyBank1BaseWord + this._historyAlloc.capacity
       );
       this._selectionStateBuffer = this._selectionStateBacking.resource.resource!;
+      this._dynNodeBoundsBacking = this._createDynNodeBoundsBacking(this._dynNodeBoundsCapacitySlots);
+      this._dynNodeBoundsBuffer = this._dynNodeBoundsBacking.resource.resource!;
       this._staticBuf = staticBuf;
       this._residencyBuf = residencyBuf;
       this._instanceCullsBuf = instanceCullsBuf;
@@ -832,6 +844,80 @@ export class NaniteSceneTable {
 
   get selectionStateBuffer(): GPUBuffer {
     return this._selectionStateBuffer;
+  }
+
+  get dynNodeBoundsBuffer(): GPUBuffer {
+    return this._dynNodeBoundsBuffer;
+  }
+
+  /** Relative hierarchy word offset of a resource's node-child table (for GPU dynamic bounds refit). */
+  getResourceNodeBase(resource: NaniteResourceHandle): number {
+    const res = this._requireLiveResource(resource);
+    return res.hierarchyOffset;
+  }
+
+  /** Allocate (or reuse) a GPU dynamic node-bounds span (6 f32 per child slot) for a resource. */
+  allocateResourceDynNodeBounds(resource: NaniteResourceHandle): number {
+    const res = this._requireLiveResource(resource);
+    const neededSlots = res.nodeCount * 4;
+    if (res.dynBoundsSlotOffset >= 0 && res.dynBoundsSlotCount === neededSlots) {
+      return res.dynBoundsSlotOffset;
+    }
+    if (res.dynBoundsSlotOffset >= 0 && res.dynBoundsSlotCount > 0) {
+      this._dynNodeBoundsAlloc.free(res.dynBoundsSlotOffset, res.dynBoundsSlotCount);
+    }
+    let slotOffset = this._dynNodeBoundsAlloc.allocate(neededSlots);
+    while (slotOffset === -1) {
+      this._dynNodeBoundsAlloc.grow(this._dynNodeBoundsAlloc.capacity * 2);
+      slotOffset = this._dynNodeBoundsAlloc.allocate(neededSlots);
+    }
+    const requiredCap = Math.max(this._dynNodeBoundsAlloc.highWater, slotOffset + neededSlots);
+    if (requiredCap > this._dynNodeBoundsCapacitySlots) {
+      let nextCap = Math.max(64, this._dynNodeBoundsCapacitySlots);
+      while (nextCap < requiredCap) {
+        nextCap *= 2;
+      }
+      const nextBacking = this._createDynNodeBoundsBacking(nextCap);
+      this._pendingDynBoundsRelease.push(this._dynNodeBoundsBacking);
+      this._dynNodeBoundsBacking = nextBacking;
+      this._dynNodeBoundsBuffer = nextBacking.resource.resource!;
+      this._dynNodeBoundsCapacitySlots = nextCap;
+      this.dynNodeBoundsRevision++;
+      this.bindingRevision++;
+    }
+    res.dynBoundsSlotOffset = slotOffset;
+    res.dynBoundsSlotCount = neededSlots;
+    return slotOffset;
+  }
+
+  /** Point ResourceRecord[15] (bit 31 set) to this resource's GPU-refitted dynamic node bounds span. */
+  activateResourceDynNodeBounds(resource: NaniteResourceHandle): void {
+    const res = this._requireLiveResource(resource);
+    if (res.dynBoundsSlotOffset < 0) {
+      throw new Error('Must call allocateResourceDynNodeBounds before activating dynamic node bounds.');
+    }
+    const rBase = res.resourceSlot * NANITE_RESOURCE_RECORD_WORDS;
+    const resW = this._staticBuf.resources.words;
+    const tag = (res.dynBoundsSlotOffset | 0x80000000) >>> 0;
+    if (resW[rBase + 15] !== tag) {
+      resW[rBase + 15] = tag;
+      this._staticBuf.markResourceDirty(rBase + 15, rBase + 16);
+    }
+  }
+
+  /** Deactivate GPU dynamic node bounds on a resource, restoring Plan B static centroid tag (or 0). */
+  deactivateResourceDynNodeBounds(resource: NaniteResourceHandle): void {
+    const res = this._resources[resource.resourceSlot];
+    if (res === undefined || !res.alive) {
+      return;
+    }
+    const rBase = res.resourceSlot * NANITE_RESOURCE_RECORD_WORDS;
+    const resW = this._staticBuf.resources.words;
+    const fallbackTag = res.nodeCentroidOffset >= 0 ? (res.nodeCentroidOffset + 1) >>> 0 : 0;
+    if (resW[rBase + 15] !== fallbackTag) {
+      resW[rBase + 15] = fallbackTag;
+      this._staticBuf.markResourceDirty(rBase + 15, rBase + 16);
+    }
   }
 
   get diagnostics(): NaniteSceneTableDiagnostics {
@@ -1287,6 +1373,8 @@ export class NaniteSceneTable {
       hierarchyWords,
       nodeCentroidOffset: -1,
       nodeCentroidWords: 0,
+      dynBoundsSlotOffset: -1,
+      dynBoundsSlotCount: 0,
       residencyOffset,
       residencyWords,
       pageReadyWordRel: 0,
@@ -1431,6 +1519,11 @@ export class NaniteSceneTable {
       this._hierarchyAlloc.free(res.nodeCentroidOffset, res.nodeCentroidWords);
       res.nodeCentroidOffset = -1;
       res.nodeCentroidWords = 0;
+    }
+    if (res.dynBoundsSlotOffset >= 0 && res.dynBoundsSlotCount > 0) {
+      this._dynNodeBoundsAlloc.free(res.dynBoundsSlotOffset, res.dynBoundsSlotCount);
+      res.dynBoundsSlotOffset = -1;
+      res.dynBoundsSlotCount = 0;
     }
     this._residencyAlloc.free(res.residencyOffset, res.residencyWords);
     this._resourceFreelist.free(res.resourceSlot);
@@ -1645,6 +1738,7 @@ export class NaniteSceneTable {
       hasOutlineXray: false,
       hasFeatureTransform: false,
       hasExplodeTransform: false,
+      hasDynNodeBounds: false,
       anchorHigh,
       anchorLow,
       rotCols: [m[0]!, m[1]!, m[2]!, m[4]!, m[5]!, m[6]!, m[8]!, m[9]!, m[10]!],
@@ -1774,6 +1868,11 @@ export class NaniteSceneTable {
     }
     if (state.hasExplodeTransform !== undefined && inst.hasExplodeTransform !== state.hasExplodeTransform) {
       inst.hasExplodeTransform = state.hasExplodeTransform;
+      cullChanged = true;
+      routeChanged = true;
+    }
+    if (state.hasDynNodeBounds !== undefined && inst.hasDynNodeBounds !== state.hasDynNodeBounds) {
+      inst.hasDynNodeBounds = state.hasDynNodeBounds;
       cullChanged = true;
       routeChanged = true;
     }
@@ -2034,6 +2133,7 @@ export class NaniteSceneTable {
 
     const staticRelease = this._pendingStaticRelease;
     this._pendingStaticRelease = undefined;
+    const dynReleases = this._pendingDynBoundsRelease.splice(0);
     let settled = false;
     return {
       settle: (submitted: boolean): void => {
@@ -2052,6 +2152,9 @@ export class NaniteSceneTable {
               this._staticBuf.restorePendingRelease(staticRelease);
             }
           }
+          for (const b of dynReleases) {
+            this._pendingDynBoundsRelease.push(b);
+          }
           if (clears.length > 0) {
             this._pendingStateClears = clears.concat(this._pendingStateClears);
           }
@@ -2062,6 +2165,9 @@ export class NaniteSceneTable {
         }
         if (staticRelease !== undefined) {
           this._manager.releaseBacking(staticRelease);
+        }
+        for (const b of dynReleases) {
+          this._manager.releaseBacking(b);
         }
       },
     };
@@ -2078,6 +2184,11 @@ export class NaniteSceneTable {
     this._instancesBuf.destroy();
     this._transformsBuf.destroy();
     this._manager.releaseBacking(this._selectionStateBacking);
+    this._manager.releaseBacking(this._dynNodeBoundsBacking);
+    for (const b of this._pendingDynBoundsRelease) {
+      this._manager.releaseBacking(b);
+    }
+    this._pendingDynBoundsRelease.length = 0;
     if (this._pendingMigration !== undefined) {
       this._manager.releaseBacking(this._pendingMigration.oldBacking);
       this._pendingMigration = undefined;
@@ -2151,7 +2262,8 @@ export class NaniteSceneTable {
       (inst.hasOutline ? 32 : 0) |
       (inst.hasOutlineXray ? 64 : 0) |
       (inst.hasFeatureTransform ? 128 : 0) |
-      (inst.hasExplodeTransform ? 256 : 0)
+      (inst.hasExplodeTransform ? 256 : 0) |
+      (inst.hasDynNodeBounds ? 512 : 0)
     ) >>> 0;
     w[base + 23] = inst.featureMapWordOffset >>> 0;
     this._instanceCullsBuf.markDirty(base, base + NANITE_INSTANCE_CULL_WORDS);
@@ -2301,6 +2413,19 @@ export class NaniteSceneTable {
     });
     if ('reason' in res) {
       throw new RangeError(`NaniteSceneTable selectionState rejected: ${res.reason}`, { cause: res });
+    }
+    return res;
+  }
+
+  private _createDynNodeBoundsBacking(slotCapacity: number): ManagedBufferBacking {
+    const bytes = Math.max(64, slotCapacity * 6 * 4);
+    const res = this._manager.tryCreateBacking({
+      label: 'nanite scene dyn node bounds',
+      size: bytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    if ('reason' in res) {
+      throw new RangeError(`NaniteSceneTable dynNodeBounds rejected: ${res.reason}`, { cause: res });
     }
     return res;
   }
