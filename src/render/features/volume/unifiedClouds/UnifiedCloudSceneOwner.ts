@@ -1284,49 +1284,55 @@ export class UnifiedCloudSceneOwner {
         highPackEntries !== undefined
           ? collectRequiredHighAtlasIds(initialSettings).filter((id) => highPackEntries![id] !== undefined)
           : [];
-      const [weather, turbulence, shape, detail, curl, stbn, initialWeather, initialHighBitmaps] =
-        await Promise.all([
-          fetchImage(urls.weather, true),
-          fetchImage(urls.turbulence, true),
-          fetchBytes(urls.shape, SHAPE_BYTES, 'shape'),
-          fetchBytes(urls.detail, DETAIL_BYTES, 'detail'),
-          fetchBytes(urls.curl, CURL_BYTES, 'curl'),
-          fetchBytes(urls.stbn, STBN_BYTES, 'stbn'),
-          initialGlobalSpec !== undefined
-            ? weatherLoader.loadPair(initialGlobalSpec, signal, operations)
-            : Promise.resolve(undefined),
-          Promise.all(initialHighIds.map((id) => fetchImage(highPackEntries![id]!.url, false))),
-        ]);
-      if (initialWeather !== undefined) {
-        for (const bmp of initialWeather.bitmaps) {
-          bitmaps.push(bmp);
+      // Overlap asset fetching/decoding with shader compilation and atmosphere LUT baking via renderer.create().
+      const bundlePromise: Promise<UnifiedCloudAssetBundle> = Promise.all([
+        fetchImage(urls.weather, true),
+        fetchImage(urls.turbulence, true),
+        fetchBytes(urls.shape, SHAPE_BYTES, 'shape'),
+        fetchBytes(urls.detail, DETAIL_BYTES, 'detail'),
+        fetchBytes(urls.curl, CURL_BYTES, 'curl'),
+        fetchBytes(urls.stbn, STBN_BYTES, 'stbn'),
+        initialGlobalSpec !== undefined
+          ? weatherLoader.loadPair(initialGlobalSpec, signal, operations)
+          : Promise.resolve(undefined),
+        Promise.all(initialHighIds.map((id) => fetchImage(highPackEntries![id]!.url, false))),
+      ]).then(([weather, turbulence, shape, detail, curl, stbn, initialWeather, initialHighBitmaps]) => {
+        if (initialWeather !== undefined) {
+          for (const bmp of initialWeather.bitmaps) {
+            bitmaps.push(bmp);
+          }
         }
-      }
-      if (this._destroyed || signal.aborted) {
-        throw createAbortError();
-      }
-      const highCloudPacks: Partial<Record<CloudShellAtlasId, UnifiedCloudHighPackAsset>> = {};
-      for (let i = 0; i < initialHighIds.length; i++) {
-        const id = initialHighIds[i]!;
-        highCloudPacks[id] = toHighCloudPackAsset(highPackEntries![id]!, initialHighBitmaps[i]!);
-      }
-      const bundle: UnifiedCloudAssetBundle = {
-        weather,
-        turbulence,
-        shape,
-        detail,
-        curl,
-        stbn,
-        ...(initialHighIds.length > 0 ? { highCloudPacks } : {}),
-        ...(initialWeather !== undefined ? { globalCloudMap: initialWeather.layer0 } : {}),
-        ...(initialWeather?.layer1 !== undefined ? { globalWeatherLayer1: initialWeather.layer1 } : {}),
-      };
-      const effective = resolveEffectiveSettings(initialSettings, globalLongitudeOffsetDeg);
-      const renderer = await UnifiedCloudRenderer.create(this._backend.device, this._backend.format, bundle, {
-        initialSettings: effective,
-        ...(initialCameraHeightMetres !== undefined ? { initialCameraHeightMetres } : {}),
-        enableSceneIntegration: true,
+        if (this._destroyed || signal.aborted) {
+          throw createAbortError();
+        }
+        const highCloudPacks: Partial<Record<CloudShellAtlasId, UnifiedCloudHighPackAsset>> = {};
+        for (let i = 0; i < initialHighIds.length; i++) {
+          const id = initialHighIds[i]!;
+          highCloudPacks[id] = toHighCloudPackAsset(highPackEntries![id]!, initialHighBitmaps[i]!);
+        }
+        return {
+          weather,
+          turbulence,
+          shape,
+          detail,
+          curl,
+          stbn,
+          ...(initialHighIds.length > 0 ? { highCloudPacks } : {}),
+          ...(initialWeather !== undefined ? { globalCloudMap: initialWeather.layer0 } : {}),
+          ...(initialWeather?.layer1 !== undefined ? { globalWeatherLayer1: initialWeather.layer1 } : {}),
+        };
       });
+      const effective = resolveEffectiveSettings(initialSettings, globalLongitudeOffsetDeg);
+      const renderer = await UnifiedCloudRenderer.create(
+        this._backend.device,
+        this._backend.format,
+        bundlePromise,
+        {
+          initialSettings: effective,
+          ...(initialCameraHeightMetres !== undefined ? { initialCameraHeightMetres } : {}),
+          enableSceneIntegration: true,
+        }
+      );
       if (this._destroyed || signal.aborted) {
         renderer.destroy();
         throw createAbortError();

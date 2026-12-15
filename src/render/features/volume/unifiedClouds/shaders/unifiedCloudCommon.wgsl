@@ -19,6 +19,10 @@ override UC_ENABLE_LUNAR: bool = true;
 override UC_ENABLE_GLOBAL_DRIVE: bool = true;
 override UC_ENABLE_PANNUS: bool = true;
 override UC_LOW_TIER: bool = false;
+override UC_ENABLE_FINE_SHADOW: bool = true;
+override UC_DRIVEN_DECK_LOW: bool = false;
+override UC_HIGH_ALT_MARCH: bool = false;
+override UC_ENABLE_ORBITAL_COMPOSITE: bool = true;
 
 const UC_SHELL_COUNT: u32 = 2u;
 const UC_SHELL_KERNEL_NONE: i32 = 0;

@@ -184,6 +184,38 @@ fn ucGlobalRegionLod(baseLod: f32) -> f32 {
   return clamp(baseLod - zoomShift, 0.0, maxLod);
 }
 
+// Compute footprint-accurate regional mip LOD directly from the region's own texel size,
+// adding a trilinear focus-blur offset (3.2 -> 0.0) while regVis ramps 0 -> 1 so mounting high-res nests
+// introduces coarse structure first and smoothly resolves fine 2.5 km detail with zero integer mip snaps.
+fn ucGlobalRegionSatLod(footprintM: f32) -> f32 {
+  if (uc.globalRegionMeta.x < 0.5) {
+    return 0.0;
+  }
+  let dims = vec2f(textureDimensions(ucGlobalCloudTex, 0));
+  let maxLod = max(0.0, log2(max(dims.x, dims.y)) - 1.0);
+  let latMpt = (uc.planet.x / max(1e-4, uc.globalRegionBounds.w)) / max(1.0, dims.y);
+  let midLat = uc.globalRegionBounds.y + 0.5 / max(1e-4, uc.globalRegionBounds.w);
+  let lonMpt = (uc.planet.x * max(0.25, cos(midLat)) / max(1e-4, uc.globalRegionBounds.z)) / max(1.0, dims.x);
+  let regionMetresPerTexel = 0.5 * (latMpt + lonMpt);
+  let nativeLod = max(0.0, log2(max(1.0, footprintM / max(1.0, regionMetresPerTexel))));
+  let regVis = clamp(uc.moonOpticsB.y, 0.0, 1.0);
+  let focusOffset = (1.0 - regVis) * 3.2;
+  return clamp(nativeLod + focusOffset, 0.0, maxLod);
+}
+
+// Physical-space blend for encoded Layer 1 hydrology (R = log65(1 + rain_mmh), G = sqrt(LWP / 2.5), BA = wind):
+// avoids systematically underestimating LWP (-8%) and precipitation (-63%) across regional mount & feather bands.
+fn ucBlendGlobalHydroPhysical(globalH: vec4f, regH: vec4f, w: f32) -> vec4f {
+  const LOG2_65: f32 = 6.022367813;
+  const INV_LOG2_65: f32 = 0.166047646;
+  let rG = exp2(clamp(globalH.r, 0.0, 1.0) * LOG2_65) - 1.0;
+  let rR = exp2(clamp(regH.r, 0.0, 1.0) * LOG2_65) - 1.0;
+  let rainEnc = log2(1.0 + max(0.0, mix(rG, rR, w))) * INV_LOG2_65;
+  let lwpEnc = sqrt(max(0.0, mix(globalH.g * globalH.g, regH.g * regH.g, w)));
+  let windBa = mix(globalH.ba, regH.ba, w);
+  return vec4f(clamp(rainEnc, 0.0, 1.0), clamp(lwpEnc, 0.0, 1.0), windBa.x, windBa.y);
+}
+
 struct UcGlobalEqCoord {
   u: f32,
   vBase: f32,
@@ -200,31 +232,37 @@ fn ucGlobalEqCoord(unitN: vec3f) -> UcGlobalEqCoord {
 }
 
 // Fetch raw Layer 0 state and Layer 1 hydrology from precomputed equirectangular + regional coordinates (zero atan2/asin).
-// Optional `regionMinLod` softens steep 2.5 km regional cell boundaries on near-ground 3D volumetric cloud decks
-// without blunting crisp 2.5 km orbital/high-altitude satellite views (`regionMinLod = 0.0`).
+// Optimization D (single-copy IR): skips the 2 global fetches whenever reg.z >= 0.999 with regional L1 present,
+// while sharing a single regional texture fetch block to keep ucMarch static code size & VGPR pressure minimal.
 fn ucSampleGlobalRawPairAtCoordMinLod(coord: UcGlobalEqCoord, baseLod: f32, regionMinLod: f32) -> UcGlobalSample {
   let dims = vec2f(textureDimensions(ucGlobalCloudTex, 0));
   let maxLod = max(0.0, log2(max(dims.x, dims.y)) - 1.0);
-  let lod = clamp(baseLod, 0.0, maxLod);
-  let padV = min(0.45, (0.5 * exp2(lod)) / max(1.0, dims.y));
-  let v = clamp(coord.vBase, padV, 1.0 - padV);
-  var rawState = textureSampleLevel(ucGlobalCloudTex, ucRepeatLinear, vec2f(coord.u, v), 0i, lod);
+  let hasRegL1 = uc.globalRegionMeta.y > 0.5;
+  let fullReg = coord.reg.z >= 0.999 && hasRegL1;
   let hasGlobalL1 = uc.moonOpticsB.w > 0.5;
+  var rawState = vec4f(0.0);
   var hydro = vec4f(0.0, 0.5, 0.5, 0.5);
-  var hydroW = select(0.0, 1.0, hasGlobalL1);
-  if (hasGlobalL1) {
-    hydro = textureSampleLevel(ucGlobalCloudTex, ucRepeatLinear, vec2f(coord.u, v), 1i, lod);
+  var hydroW = 0.0;
+  if (!fullReg) {
+    let lod = clamp(baseLod, 0.0, maxLod);
+    let padV = min(0.45, (0.5 * exp2(lod)) / max(1.0, dims.y));
+    let v = clamp(coord.vBase, padV, 1.0 - padV);
+    rawState = textureSampleLevel(ucGlobalCloudTex, ucRepeatLinear, vec2f(coord.u, v), 0i, lod);
+    if (hasGlobalL1) {
+      hydro = textureSampleLevel(ucGlobalCloudTex, ucRepeatLinear, vec2f(coord.u, v), 1i, lod);
+      hydroW = 1.0;
+    }
   }
   if (coord.reg.z > 0.001) {
     let rLod = clamp(max(ucGlobalRegionLod(baseLod), regionMinLod), 0.0, maxLod);
     let pad = min(vec2f(0.45), vec2f(0.5 * exp2(rLod)) / max(vec2f(1.0), dims));
     let rUv = clamp(coord.reg.xy, pad, vec2f(1.0) - pad);
     let regState = textureSampleLevel(ucGlobalCloudTex, ucClampLinear, rUv, 2i, rLod);
-    rawState = mix(rawState, regState, coord.reg.z);
-    if (uc.globalRegionMeta.y > 0.5) {
+    rawState = select(mix(rawState, regState, coord.reg.z), regState, fullReg);
+    if (hasRegL1) {
       let regHydro = textureSampleLevel(ucGlobalCloudTex, ucClampLinear, rUv, 3i, rLod);
-      hydro = select(regHydro, mix(hydro, regHydro, coord.reg.z), hasGlobalL1);
-      hydroW = mix(hydroW, 1.0, coord.reg.z);
+      hydro = select(ucBlendGlobalHydroPhysical(hydro, regHydro, coord.reg.z), regHydro, fullReg || !hasGlobalL1);
+      hydroW = select(mix(hydroW, 1.0, coord.reg.z), 1.0, fullReg);
     }
   }
   return UcGlobalSample(rawState, hydro, hydroW);
@@ -241,7 +279,7 @@ fn ucSampleGlobalRawPair(unitN: vec3f, baseLod: f32) -> UcGlobalSample {
 
 fn ucSampleGlobalRawPairLocalLow(unitN: vec3f, baseLod: f32) -> UcGlobalSample {
   // Fade soft regional boundary mip back to 0 above 12 km so stratospheric hand-off matches orbital shells crisply.
-  let nearGroundW = 1.0 - smoothstep(6000.0, 18000.0, max(0.0, uc.cameraUp.w));
+  let nearGroundW = select(1.0 - smoothstep(6000.0, 18000.0, max(0.0, uc.cameraUp.w)), 1.0, UC_DRIVEN_DECK_LOW);
   return ucSampleGlobalRawPairAtCoordMinLod(ucGlobalEqCoord(unitN), baseLod, 1.15 * nearGroundW);
 }
 
@@ -416,9 +454,16 @@ fn ucApplyGlobalHydroToMacro(mwIn: UcMacroWeather, hydroMod: vec4f) -> UcMacroWe
   }
   let deckClose = storm * smoothstep(0.35, 0.78, mw.coverage);
   if (deckClose > 0.001) {
-    mw.coverage = mix(mw.coverage, mix(0.80, 1.0, smoothstep(0.38, 0.96, mw.coverage)), deckClose);
-    mw.cloudType = mix(mw.cloudType, 0.96, deckClose);
-    mw.densityBias = min(mw.densityBias, mix(mw.densityBias, 1.22, deckClose));
+    let highAltSmooth = select(
+      0.0,
+      smoothstep(14000.0, 32000.0, max(0.0, uc.cameraUp.w)),
+      uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01
+    );
+    // Above 14 km keep storm-core cloud-top rise gradual instead of stamping a 1.2 km vertical cliff along effCov ~0.84.
+    let effClose = mix(deckClose, deckClose * 0.45, highAltSmooth);
+    mw.coverage = mix(mw.coverage, mix(0.80, 1.0, smoothstep(0.38, 0.96, mw.coverage)), effClose);
+    mw.cloudType = mix(mw.cloudType, mix(0.96, 0.78, highAltSmooth), effClose);
+    mw.densityBias = min(mw.densityBias, mix(mw.densityBias, 1.22, effClose));
   }
   return mw;
 }
@@ -617,7 +662,8 @@ fn ucFetchGlobalLowCtx(unitN: vec3f) -> UcGlobalLowCtx {
   var targetCov = baseCov;
   if (driveOn && uc.cloudExtra.z < 0.0 && baseCov > 0.001) {
     let mappedCov = ucGlobalMapLayerCov(st.r, baseCov);
-    let closeW = storm * smoothstep(0.75, 0.96, st.r) * smoothstep(0.18, 0.45, baseCov);
+    let highAltSmooth = smoothstep(14000.0, 34000.0, max(0.0, uc.cameraUp.w));
+    let closeW = storm * smoothstep(0.75, 0.96, st.r) * smoothstep(0.18, 0.45, baseCov) * (1.0 - highAltSmooth * 0.72);
     targetCov = select(mappedCov, mix(mappedCov, max(mappedCov, 0.985), closeW), hasHydro);
   }
   let globalConv = select(-1.0, st.a, driveOn);
@@ -670,6 +716,68 @@ fn ucGlobalDryHandoffScale(unitN: vec3f) -> f32 {
   return mix(0.24, 1.0, smoothstep(0.08, 0.28, moisture));
 }
 
+// Fast single-axis zero-mean world-locked spherical mesoscale field (0.5..3 km cumulus cluster scale):
+// shared identically by 3D globalClimateDrive volumetric decks (zero 3-axis inline VGPR bloat in ucMarch)
+// and matching the dominant face of 2D orbital ucSharedGeoMeso across 85%+ of the globe (0.54 seam threshold).
+const UC_SHARED_MESO_TILE_L: f32 = 148000.0;
+const UC_SHARED_MESO_MEAN: f32 = 0.229;
+const UC_SHARED_MESO_INV_SPAN: f32 = 4.6;
+
+fn ucSharedMesoSamplePlane(uv: vec2f, dLod: f32, fineW: f32) -> f32 {
+  let rg0 = textureSampleLevel(ucWeatherTex, ucRepeatLinear, uv, dLod).rg;
+  var det = rg0.x * 0.62 + rg0.y * 0.38;
+  if (fineW > 0.01) {
+    let uv1 = mzRotate2(uv, vec2f(0.7986355, 0.6018150)) * 2.37 + vec2f(0.41, 0.23);
+    let rg1 = textureSampleLevel(ucWeatherTex, ucRepeatLinear, uv1, min(6.4, dLod + 0.85)).rg;
+    det = mix(det, rg1.x * 0.58 + rg1.y * 0.42, fineW);
+  }
+  return det;
+}
+
+fn ucSharedGeoMesoFast(up: vec3f, footM: f32, tileM: f32) -> f32 {
+  let rotCos = cos(uc.globalCloud.w);
+  let rotSin = sin(uc.globalCloud.w);
+  let uRot = vec3f(up.x * rotCos - up.y * rotSin, up.x * rotSin + up.y * rotCos, up.z);
+  let tileScale = uc.planet.x / tileM;
+  let dLod = clamp(log2(max(1.0, (footM * 512.0) / tileM)) + 0.55, 0.35, 6.4);
+  let fineW = (1.0 - smoothstep(1400.0, 12000.0, footM)) * 0.34;
+  let au = abs(uRot);
+  var uv: vec2f;
+  if (au.x >= au.y && au.x >= au.z) {
+    uv = uRot.yz * tileScale;
+  } else if (au.y >= au.x && au.y >= au.z) {
+    uv = uRot.zx * tileScale + vec2f(0.31, 0.57);
+  } else {
+    uv = uRot.xy * tileScale + vec2f(0.67, 0.19);
+  }
+  let rawVal = ucSharedMesoSamplePlane(uv, dLod, fineW);
+  return clamp((rawVal - UC_SHARED_MESO_MEAN) * UC_SHARED_MESO_INV_SPAN, -1.0, 1.0);
+}
+
+// Shared probability-conserving column cover fraction evaluated identically by 2D orbital and 3D volumetric clouds:
+//   - Soft broad ramp [0.26..0.82] with 0.40 mesoscale amplitude preserves organic wispy cloud margins and dome
+//     tapering (no hard-edged foam islands) while culling near-zero sub-carveFloor fluff before 3D stepping.
+//   - Thick overcast/storm cores (effCov >= 0.84) smoothly close to 1.0 with zero blue pinholes.
+fn ucSharedColumnSheetCov(effCov: f32, geoMesoSigned: f32) -> f32 {
+  if (effCov >= 0.96) {
+    return 1.0;
+  }
+  let edgeBreak = smoothstep(0.02, 0.16, effCov) * (1.0 - smoothstep(0.72, 0.90, effCov));
+  let fieldVal = effCov + 0.40 * geoMesoSigned * edgeBreak;
+  let rawCov = smoothstep(0.26, 0.82, fieldVal);
+  return mix(rawCov, 1.0, smoothstep(0.74, 0.90, effCov));
+}
+
+// Shared representative visible extinction altitude for the low cloud column (matches 3D shell.x..shell.y profile
+// so oblique orbital intersections at 45 km / -50 deg align with 3D cloud silhouettes within ~2 px).
+fn ucLowColumnVisibleHeightM(clCov: f32, conv: f32, lwpN: f32) -> f32 {
+  let baseM = uc.shell.x;
+  let spanM = max(400.0, uc.shell.y - baseM);
+  let thickFrac = clamp(clCov * 0.55 + conv * 0.25 + lwpN * 0.20, 0.0, 1.0);
+  let repFrac = mix(0.36, 0.74, smoothstep(0.08, 0.90, thickFrac));
+  return baseM + spanM * repFrac;
+}
+
 fn ucGlobalOrbitalMacroWeight(surfDist: f32) -> f32 {
   if (uc.globalCloud.x < 0.5 || uc.globalCloud.y <= 0.01) {
     return 0.0;
@@ -684,14 +792,14 @@ fn ucLowOrbitalFade() -> f32 {
   if (uc.globalCloud.x < 0.5 || uc.globalCloud.y <= 0.01) {
     return 1.0;
   }
-  return 1.0 - smoothstep(30000.0, 66000.0, max(0.0, uc.cameraUp.w));
+  return 1.0 - smoothstep(28000.0, 64000.0, max(0.0, uc.cameraUp.w));
 }
 
 fn ucHighOrbitalFade() -> f32 {
   if (uc.globalCloud.x < 0.5 || uc.globalCloud.y <= 0.01) {
     return 1.0;
   }
-  return 1.0 - smoothstep(34000.0, 74000.0, max(0.0, uc.cameraUp.w));
+  return 1.0 - smoothstep(30000.0, 66000.0, max(0.0, uc.cameraUp.w));
 }
 
 // Single-fetch dominant-face synoptic warp (~5.9x weather period) with variance contrast restored across low mips.
@@ -757,6 +865,13 @@ fn ucLowMacroPotential(surfD: vec3f, n: vec3f, clRaw: f32, dryScale: f32) -> vec
     let pPole = ucEvalLowLattice(ucLowPolarUv(surfD, uc.lowPolarPhase.xy, uc.lowMacroPhase.w), synRg);
     latPot = mix(pMerc, pPole, poleW);
   }
+  // When globalClimateDrive is enabled, real satellite/NWP effCov already owns the 20-60 km macro distribution.
+  // Keep the 60 km random procedural wave latPot centered at ALL altitudes (0 m -> 64 km) BEFORE any orbW early-out
+  // so descending through 72 -> 29 -> 16 -> 4 km NEVER unleashes a synthetic 30 km clear-sky trough.
+  if (uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5) {
+    let centeredPot = 0.50 + (latPot.x - 0.50) * 0.28;
+    return vec2f(centeredPot, mix(latPot.y, clRaw, 0.45));
+  }
   if (uc.globalCloud.x < 0.5 || uc.globalCloud.y <= 0.005) {
     return latPot;
   }
@@ -767,16 +882,6 @@ fn ucLowMacroPotential(surfD: vec3f, n: vec3f, clRaw: f32, dryScale: f32) -> vec
   }
   let isStreet = uc.lowWaveC.y < 0.0;
   let satDetail = mix(synRg.x * 0.65 + synRg.y * 0.35, latPot.x, select(0.18, 0.32, isStreet));
-  // When globalClimateDrive is enabled, ucLowTargetCoverage() already gates coverage directly from st.r;
-  // replacing the unit-centered weather potential with satPot would double-threshold and evaporate fringe decks (0.18..0.48).
-  if (uc.globalCloud.z > 0.5) {
-    let baseOrbPot = mix(latPot.x, satDetail, orbW * 0.65);
-    let rawAltCenter = smoothstep(10000.0, 34000.0, max(0.0, uc.cameraUp.w));
-    let altCenterW = rawAltCenter * dryScale;
-    // Re-center extreme random mesoscale troughs during high-altitude hand-off so regional areal fraction matches the orbital shell.
-    let drivenPot = mix(baseOrbPot, 0.48 + (baseOrbPot - 0.50) * 0.52, altCenterW);
-    return vec2f(drivenPot, mix(latPot.y, clRaw, orbW * 0.5));
-  }
   let userLowCov = select(uc.cloudShape.x, uc.cloudExtra.z, uc.cloudExtra.z >= 0.0);
   let satPot = ucGlobalMapLayerCov(clRaw, userLowCov);
   let orbPot = clamp(satPot * 0.86 + satDetail * 0.18 - 0.02, 0.0, 1.0);
@@ -806,13 +911,22 @@ fn ucBuildMacroWeather(
   let sizeDropM = -(towerSignal - 0.42) * 180.0;
   let tierStepM = uc.lowRegime.w;
 
-  if (isLargeDeck) {
+  if (UC_DRIVEN_DECK_LOW || isLargeDeck) {
     var sheetCov = 1.0;
     if (effCov < 0.96) {
-      let organicPot = macroPot.x + (deckSignal - 0.45) * ruffleSpan;
-      let rawSheet = smoothstep(crit, crit + rampW, organicPot);
-      // Blend smoothly to solid overcast across [0.84, 0.96] so spatially varying global maps never stamp a step seam at 0.96.
-      sheetCov = mix(rawSheet, 1.0, smoothstep(0.84, 0.96, effCov));
+      let globalDriven = UC_DRIVEN_DECK_LOW || (uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5);
+      if (globalDriven) {
+        // Shared probability-conserving column cover locked to ucSharedGeoMeso (passed via macroPot.x in [-1, 1]):
+        // 3D cloud patches and ocean bays match 2D orbital silhouettes 1:1 in both area fraction and geographic phase,
+        // while thick overcast/storm interiors (effCov >= 0.86) close solidly to 1.0 with zero blue pinholes.
+        let geoMesoSigned = macroPot.x * 2.0 - 1.0;
+        sheetCov = ucSharedColumnSheetCov(effCov, geoMesoSigned);
+      } else {
+        let organicPot = macroPot.x + (deckSignal - 0.45) * ruffleSpan;
+        let rawSheet = smoothstep(crit, crit + rampW, organicPot);
+        // Blend smoothly to solid overcast across [0.84, 0.96] so spatially varying global maps never stamp a step seam at 0.96.
+        sheetCov = mix(rawSheet, 1.0, smoothstep(0.84, 0.96, effCov));
+      }
       if (sheetCov <= 0.001) {
         return UcMacroWeather(0.0, 0.0, 1.0, 0.0, 0.0, 0.0);
       }
@@ -967,10 +1081,12 @@ fn ucLargeDeckGateParams(effCov: f32, regime: i32, orbDryScale: f32) -> vec3f {
   var rampW = select(select(0.38, 0.42, regime == 4), 0.24, regime == 5);
   var ruffleSpan = select(select(0.20, 0.40, regime == 4), 0.20, regime == 5);
   if (uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01) {
-    let orbSoft = smoothstep(10000.0, 34000.0, max(0.0, uc.cameraUp.w)) * orbDryScale;
-    rampW += 0.36 * orbSoft;
-    crit -= 0.08 * orbSoft;
-    ruffleSpan *= mix(1.0, 0.68, orbSoft);
+    let camAlt = max(0.0, uc.cameraUp.w);
+    let orbSoft = smoothstep(10000.0, 34000.0, camAlt) * orbDryScale;
+    let handoffSoft = smoothstep(22000.0, 52000.0, camAlt);
+    rampW += 0.36 * orbSoft + 0.24 * handoffSoft;
+    crit -= 0.08 * orbSoft + 0.04 * handoffSoft;
+    ruffleSpan *= mix(1.0, 0.68, orbSoft) * mix(1.0, 0.52, handoffSoft);
   }
   return vec3f(crit, rampW, ruffleSpan);
 }
@@ -991,60 +1107,104 @@ fn ucSampleMacroWeatherWithCtx(
   let _unusedDist = distM * 0.0;
 
   let regime = i32(uc.lowRegime.x + 0.5);
-  let isLargeDeck = regime >= 3;
-  let macroPot = ucLowMacroPotential(surfDelta, n, gCtx.macroA.y, gCtx.macroA.w);
-
-  // Conservative clear-sky early-out for large mesoscale decks BEFORE touching triplanar weather textures!
+  let isLargeDeck = UC_DRIVEN_DECK_LOW || (regime >= 3);
+  let globalDriven = UC_DRIVEN_DECK_LOW || (uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5);
+  var macroPot: vec2f;
   var crit = 0.0;
   var rampW = 0.28;
   var ruffleSpan = 0.28;
-  if (isLargeDeck && effCov < 0.96) {
-    let gate = ucLargeDeckGateParams(effCov, regime, gCtx.macroA.w);
-    crit = gate.x;
-    rampW = gate.y;
-    ruffleSpan = gate.z;
-    if (effCov <= 0.84 && macroPot.x + 0.56 * ruffleSpan <= crit) {
+  if (UC_DRIVEN_DECK_LOW || (isLargeDeck && globalDriven)) {
+    // Provable early cull BEFORE triplanar/lattice fetches (Optimization A):
+    // Since geoMesoSigned <= 1.0, if effCov + 0.40 * edgeBreak <= 0.26, ucSharedColumnSheetCov is identically 0!
+    if (effCov < 0.26) {
+      let edgeBreakMax = smoothstep(0.02, 0.16, effCov);
+      if (effCov + 0.40 * edgeBreakMax <= 0.262) {
+        return UcMacroWeather(0.0, 0.0, 1.0, 0.0, 0.0, 0.0);
+      }
+    }
+    let geoSigned = ucSharedGeoMesoFast(n, footprintM, UC_SHARED_MESO_TILE_L);
+    if (effCov < 0.90 && ucSharedColumnSheetCov(effCov, geoSigned) <= 0.018) {
       return UcMacroWeather(0.0, 0.0, 1.0, 0.0, 0.0, 0.0);
+    }
+    let geo01 = geoSigned * 0.5 + 0.5;
+    macroPot = vec2f(geo01, mix(geo01, gCtx.macroA.y, 0.45));
+  } else {
+    macroPot = ucLowMacroPotential(surfDelta, n, gCtx.macroA.y, gCtx.macroA.w);
+    // Conservative clear-sky early-out for large mesoscale decks BEFORE touching triplanar weather textures!
+    if (isLargeDeck && effCov < 0.96) {
+      let gate = ucLargeDeckGateParams(effCov, regime, gCtx.macroA.w);
+      crit = gate.x;
+      rampW = gate.y;
+      ruffleSpan = gate.z;
+      if (effCov <= 0.84 && macroPot.x + 0.56 * ruffleSpan <= crit) {
+        return UcMacroWeather(0.0, 0.0, 1.0, 0.0, 0.0, 0.0);
+      }
     }
   }
 
   let period = uc.shell.z;
   let invPeriod = 1.0 / period;
-  let w = mzTriplanarWeights(n);
-
-  let warpUvBase = uc.warpPhase.xyz + surfDelta * uc.warpPhase.w;
   let dScaled = surfDelta * invPeriod;
   let dMacro = dScaled * 0.43;
   let texDims = f32(textureDimensions(ucWeatherTex, 0).x);
   let orbLodBias = select(
     0.0,
     smoothstep(10000.0, 42000.0, max(0.0, uc.cameraUp.w)) * 1.15,
-    uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01
+    !UC_DRIVEN_DECK_LOW && uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01
   );
   let lod = clamp(log2(max(1.25, footprintM * texDims * invPeriod * 1.15)) + orbLodBias, 0.25, 6.0);
   let macroLod = clamp(lod + 1.8, 1.8, 7.0);
   var raw = vec2f(0.0);
   var macroRaw = vec2f(0.0);
-  if (w.x > 0.0) {
-    let ws = (textureSampleLevel(ucTurbulenceTex, ucRepeatLinear, warpUvBase.yz, 4.0).rg * 2.0 - 1.0) * 0.008;
-    let u = uc.weatherRotX.xy + mzRotate2(dScaled.yz, vec2f(0.92387953, 0.38268343)) + ws;
-    let u2 = uc.weatherRotX.zw + mzRotate2(dMacro.yz, vec2f(0.8, -0.6));
-    raw += w.x * textureSampleLevel(ucWeatherTex, ucRepeatLinear, u, lod).rg;
-    macroRaw += w.x * textureSampleLevel(ucWeatherTex, ucRepeatLinear, u2, macroLod).rg;
-  }
-  if (w.y > 0.0) {
-    let ws = (textureSampleLevel(ucTurbulenceTex, ucRepeatLinear, warpUvBase.zx, 4.0).rg * 2.0 - 1.0) * 0.008;
-    let u = uc.weatherRotY.xy + mzRotate2(dScaled.zx, vec2f(0.70710678, -0.70710678)) + ws;
-    let u2 = uc.weatherRotY.zw + mzRotate2(dMacro.zx, vec2f(-0.6, 0.8));
-    raw += w.y * textureSampleLevel(ucWeatherTex, ucRepeatLinear, u, lod).rg;
-    macroRaw += w.y * textureSampleLevel(ucWeatherTex, ucRepeatLinear, u2, macroLod).rg;
-  }
-  if (w.z > 0.0) {
-    let ws = (textureSampleLevel(ucTurbulenceTex, ucRepeatLinear, warpUvBase.xy, 4.0).rg * 2.0 - 1.0) * 0.008;
-    let u = uc.weatherRotZ.xy + mzRotate2(dScaled.xy, vec2f(0.38268343, 0.92387953)) + ws;
-    let u2 = uc.weatherRotZ.zw + mzRotate2(dMacro.xy, vec2f(0.6, 0.8));
-    raw += w.z * textureSampleLevel(ucWeatherTex, ucRepeatLinear, u, lod).rg;
-    macroRaw += w.z * textureSampleLevel(ucWeatherTex, ucRepeatLinear, u2, macroLod).rg;
+  if (UC_DRIVEN_DECK_LOW || (isLargeDeck && globalDriven)) {
+    // Lean dominant-face detail lookup for global-driven decks (ucSharedGeoMeso already owns seamless macro boundaries):
+    // cuts per-step texture reads from 15 down to 2..4 (zero turbulence warp, zero 3-axis triplanar loop),
+    // and at high altitude (> 14 km) derives smooth wave signals directly from macroPot with 0 extra fetches!
+    if (!UC_DRIVEN_DECK_LOW && uc.cameraUp.w > 14000.0) {
+      let gp = macroPot.x;
+      raw = vec2f(gp * 0.55, gp * 0.36);
+      macroRaw = vec2f(gp * 0.58, macroPot.y * 0.48);
+    } else {
+      let an = abs(n);
+      var u: vec2f;
+      var u2: vec2f;
+      if (an.x >= an.y && an.x >= an.z) {
+        u = uc.weatherRotX.xy + mzRotate2(dScaled.yz, vec2f(0.92387953, 0.38268343));
+        u2 = uc.weatherRotX.zw + mzRotate2(dMacro.yz, vec2f(0.8, -0.6));
+      } else if (an.y >= an.x && an.y >= an.z) {
+        u = uc.weatherRotY.xy + mzRotate2(dScaled.zx, vec2f(0.70710678, -0.70710678));
+        u2 = uc.weatherRotY.zw + mzRotate2(dMacro.zx, vec2f(-0.6, 0.8));
+      } else {
+        u = uc.weatherRotZ.xy + mzRotate2(dScaled.xy, vec2f(0.38268343, 0.92387953));
+        u2 = uc.weatherRotZ.zw + mzRotate2(dMacro.xy, vec2f(0.6, 0.8));
+      }
+      raw = textureSampleLevel(ucWeatherTex, ucRepeatLinear, u, lod).rg;
+      macroRaw = textureSampleLevel(ucWeatherTex, ucRepeatLinear, u2, macroLod).rg;
+    }
+  } else {
+    let w = mzTriplanarWeights(n);
+    let warpUvBase = uc.warpPhase.xyz + surfDelta * uc.warpPhase.w;
+    if (w.x > 0.0) {
+      let ws = (textureSampleLevel(ucTurbulenceTex, ucRepeatLinear, warpUvBase.yz, 4.0).rg * 2.0 - 1.0) * 0.008;
+      let u = uc.weatherRotX.xy + mzRotate2(dScaled.yz, vec2f(0.92387953, 0.38268343)) + ws;
+      let u2 = uc.weatherRotX.zw + mzRotate2(dMacro.yz, vec2f(0.8, -0.6));
+      raw += w.x * textureSampleLevel(ucWeatherTex, ucRepeatLinear, u, lod).rg;
+      macroRaw += w.x * textureSampleLevel(ucWeatherTex, ucRepeatLinear, u2, macroLod).rg;
+    }
+    if (w.y > 0.0) {
+      let ws = (textureSampleLevel(ucTurbulenceTex, ucRepeatLinear, warpUvBase.zx, 4.0).rg * 2.0 - 1.0) * 0.008;
+      let u = uc.weatherRotY.xy + mzRotate2(dScaled.zx, vec2f(0.70710678, -0.70710678)) + ws;
+      let u2 = uc.weatherRotY.zw + mzRotate2(dMacro.zx, vec2f(-0.6, 0.8));
+      raw += w.y * textureSampleLevel(ucWeatherTex, ucRepeatLinear, u, lod).rg;
+      macroRaw += w.y * textureSampleLevel(ucWeatherTex, ucRepeatLinear, u2, macroLod).rg;
+    }
+    if (w.z > 0.0) {
+      let ws = (textureSampleLevel(ucTurbulenceTex, ucRepeatLinear, warpUvBase.xy, 4.0).rg * 2.0 - 1.0) * 0.008;
+      let u = uc.weatherRotZ.xy + mzRotate2(dScaled.xy, vec2f(0.38268343, 0.92387953)) + ws;
+      let u2 = uc.weatherRotZ.zw + mzRotate2(dMacro.xy, vec2f(0.6, 0.8));
+      raw += w.z * textureSampleLevel(ucWeatherTex, ucRepeatLinear, u, lod).rg;
+      macroRaw += w.z * textureSampleLevel(ucWeatherTex, ucRepeatLinear, u2, macroLod).rg;
+    }
   }
   let mw = ucBuildMacroWeather(effCov, regime, isLargeDeck, crit, rampW, ruffleSpan, macroPot, raw, macroRaw, gCtx.macroA.z);
   return ucApplyGlobalHydroToMacro(mw, gCtx.hydroMod);
@@ -1071,29 +1231,47 @@ fn ucSampleShadowWeather(
   }
   let _unusedDist = distM * 0.0;
   let regime = i32(uc.lowRegime.x + 0.5);
-  let isLargeDeck = regime >= 3;
-  let macroPot = ucLowMacroPotential(surfDelta, n, gCtx.macroA.y, gCtx.macroA.w);
+  let isLargeDeck = UC_DRIVEN_DECK_LOW || (regime >= 3);
+  let globalDriven = UC_DRIVEN_DECK_LOW || (uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5);
+  var macroPot: vec2f;
   var crit = 0.0;
   var rampW = 0.28;
   var ruffleSpan = 0.28;
-  if (isLargeDeck && effCov < 0.96) {
-    let gate = ucLargeDeckGateParams(effCov, regime, gCtx.macroA.w);
-    crit = gate.x;
-    rampW = gate.y;
-    ruffleSpan = gate.z;
-    if (effCov <= 0.84 && macroPot.x + 0.56 * ruffleSpan <= crit) {
+  if (UC_DRIVEN_DECK_LOW || (isLargeDeck && globalDriven)) {
+    if (effCov < 0.26) {
+      let edgeBreakMax = smoothstep(0.02, 0.16, effCov);
+      if (effCov + 0.40 * edgeBreakMax <= 0.262) {
+        return UcMacroWeather(0.0, 0.0, 1.0, 0.0, 0.0, 0.0);
+      }
+    }
+    let geoSigned = ucSharedGeoMesoFast(n, footprintM, UC_SHARED_MESO_TILE_L);
+    if (effCov < 0.90 && ucSharedColumnSheetCov(effCov, geoSigned) <= 0.018) {
       return UcMacroWeather(0.0, 0.0, 1.0, 0.0, 0.0, 0.0);
+    }
+    let geo01 = geoSigned * 0.5 + 0.5;
+    macroPot = vec2f(geo01, mix(geo01, gCtx.macroA.y, 0.45));
+  } else {
+    macroPot = ucLowMacroPotential(surfDelta, n, gCtx.macroA.y, gCtx.macroA.w);
+    if (isLargeDeck && effCov < 0.96) {
+      let gate = ucLargeDeckGateParams(effCov, regime, gCtx.macroA.w);
+      crit = gate.x;
+      rampW = gate.y;
+      ruffleSpan = gate.z;
+      if (effCov <= 0.84 && macroPot.x + 0.56 * ruffleSpan <= crit) {
+        return UcMacroWeather(0.0, 0.0, 1.0, 0.0, 0.0, 0.0);
+      }
     }
   }
   let invPeriod = 1.0 / uc.shell.z;
   let dScaled = surfDelta * invPeriod;
   let dMacro = dScaled * 0.43;
+  let texDimsS = f32(textureDimensions(ucWeatherTex, 0).x);
   let orbLodBias = select(
     0.0,
     smoothstep(10000.0, 42000.0, max(0.0, uc.cameraUp.w)) * 1.15,
-    uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01
+    !UC_DRIVEN_DECK_LOW && uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01
   );
-  let lod = clamp(log2(max(1.25, footprintM * 1024.0 * invPeriod * 1.15)) + orbLodBias, 1.0, 6.0);
+  let lod = clamp(log2(max(1.25, footprintM * texDimsS * invPeriod * 1.15)) + orbLodBias, 1.0, 6.0);
   let macroLod = clamp(lod + 1.8, 2.8, 7.0);
   let an = abs(n);
   var u: vec2f;

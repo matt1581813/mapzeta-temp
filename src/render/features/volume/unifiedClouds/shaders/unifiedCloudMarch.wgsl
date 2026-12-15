@@ -22,22 +22,22 @@ struct UcMarchOut {
   //   - Stationary or wind-drift-only frames (cameraDeltaLow.w <= 1.5) keep full unbiased [0, 1) temporal R1-QMC
   //     convergence across all 64 Bayer sweeps so distant cloud towers never lock onto discrete march slices.
   //   - During active camera/parameter motion on temporal tiers (cameraDeltaLow.w > 1.5 && stride > 1):
-  //       * skipJit stays deterministic (0.5) so binary empty-space probes never leap randomly over cumulus turrets.
-  //       * Primary ray entry jitter smoothly transitions by entry distance:
-  //           - Near (< 2.2 km, fineStep ~34-60 m): temporally frozen 0.36x blue noise -> zero near-rim shimmer or stipple.
-  //           - Mid/far (2.2 -> 5.8 km+, fineStep ~110-344 m): continuous phase ramp to full 1.0x temporal R1-QMC
-  //             so large distant march steps NEVER form horizontal pancake slices AND converge silkily via reprojection.
+  //       * Empty-space skip probes stay deterministic (0.5) through 6.5 km and transition to full unbiased [0, 1)
+  //         QMC across 6.5-12 km so coarse leaps never create permanent spatial blind zones over thin cloud tips.
+  //       * Primary ray fine-march entry jitter smoothly transitions by entry distance:
+  //           - Near (< 2.8 km, fineStep ~34-60 m): temporally frozen 0.36x blue noise -> zero near-rim shimmer.
+  //           - Mid/far (2.8 -> 9.5 km+): continuous ramp to centered 0.68x temporal R1-QMC (~[0.16, 0.84]),
+  //             lowering single-ray fine-march variance without blind zones while breaking distant pancake slicing.
   let sweepF = uc.phase.w;
   let stbn0 = ucStbn(vec2i(fullPixelInit), 0);
   let rawJitter = fract(stbn0 + sweepF * 0.61803399);
   let camMovingTemporal = uc.cameraDeltaLow.w > 1.5 && uc.phase.z > 1.5;
-  let initFarT = smoothstep(2200.0, 5800.0, interval.x);
+  let initFarT = smoothstep(2800.0, 9500.0, interval.x);
   let initMovPhase = fract(stbn0 + sweepF * 0.61803399 * initFarT);
-  let jitter = select(rawJitter, mix(0.5, initMovPhase, mix(0.36, 1.0, initFarT)), camMovingTemporal);
+  let jitter = select(rawJitter, mix(0.5, initMovPhase, mix(0.36, 0.72, initFarT)), camMovingTemporal);
   let shadowSeed = fract(ucStbn(vec2i(fullPixelInit), 1) + sweepF * 0.32471796);
   // Keep near/mid binary empty-space probes (< 6.5 km, tight nearCoarseCap) deterministic (0.5) on temporal tiers
-  // so moving/pausing never introduces rim skip-flicker, while restoring full QMC skip jitter across 6.5-12 km
-  // so 400-1000 m far coarse jumps never slice deterministic horizontal notches/floating caps across distant towers.
+  // while restoring full unbiased [0, 1) QMC across 6.5-12 km so thin wispy peaks never fall into skip blind zones.
   let rawSkipJit = fract(shadowSeed + 0.27182818);
 
   // Tighter transmittance termination near solar/lunar disk so HDR disk never leaks through thick cloud.
@@ -49,14 +49,14 @@ struct UcMarchOut {
   let minStep = uc.marchA.y;
   let maxStep = uc.marchA.z;
   let chord = interval.y - interval.x;
-  let outsideShell = interval.x > 100.0 || uc.cameraUp.w > uc.shell.y + 100.0;
+  let outsideShell = UC_HIGH_ALT_MARCH || interval.x > 100.0 || uc.cameraUp.w > uc.shell.y + 100.0;
   let chordCap = select(
     maxStep,
     max(minStep, min(maxStep, chord / max(24.0, f32(maxSteps) * 0.42))),
     outsideShell
   );
   let rayMu0 = dot(rayDir, uc.cameraUp.xyz);
-  let globalReady = uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01;
+  let globalReady = UC_HIGH_ALT_MARCH || (uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01);
   let highAltT = select(0.0, smoothstep(22000.0, 58000.0, uc.cameraUp.w), globalReady);
   let highAltStepBoost = mix(1.0, 2.75, highAltT);
   let highAltFootBoost = mix(1.0, 2.55, smoothstep(24000.0, 60000.0, uc.cameraUp.w) * select(0.0, 1.0, globalReady));
@@ -71,7 +71,7 @@ struct UcMarchOut {
 
   // Start directly in fine mode only when camera already resides inside the cloud band (exits to skip after 2 empty steps),
   // avoiding a duplicate ucEvaluateShallowEnvelope inline tree ahead of the primary ray loop.
-  let atObserverInside = interval.x <= 0.01 && !outsideShell;
+  let atObserverInside = !UC_HIGH_ALT_MARCH && interval.x <= 0.01 && !outsideShell;
   let startInCloud = atObserverInside;
   let startNearStep = select(minStep + interval.x * 0.0020, minStep * 0.35, atObserverInside);
   let firstStep = min(clamp(startNearStep, minStep * 0.35, effMaxStep), chord);
@@ -106,7 +106,7 @@ struct UcMarchOut {
   // Single per-ray global weather fetch site packed into 3 u32s (cuts 12 -> 3 live VGPRs across the march loop;
   // completely compiled out to 0 VGPRs when UC_ENABLE_GLOBAL_DRIVE is false).
   let gCtxActive = UC_ENABLE_GLOBAL_DRIVE && uc.globalCloud.x > 0.5 && (uc.globalCloud.y > 0.005 || uc.globalCloud.z > 0.5);
-  let gCtxNeedNear = uc.globalCloud.z > 0.5 || uc.cameraUp.w >= 14000.0;
+  let gCtxNeedNear = UC_HIGH_ALT_MARCH || uc.globalCloud.z > 0.5 || uc.cameraUp.w >= 14000.0;
   let gCtxStepM = select(2400.0, 900.0, uc.globalRegionMeta.x > 0.5);
   var gCtxPacked = ucPackGlobalLowCtx(ucDefaultGlobalLowCtx());
   var gCtxDist = -1.0e9;
@@ -225,44 +225,47 @@ struct UcMarchOut {
 
       let coarseSkipJit = select(rawSkipJit, mix(0.5, rawSkipJit, smoothstep(6500.0, 12000.0, rayT)), uc.phase.z > 1.5);
       let probeT = min(stopLimit, rayT + coarseLen * coarseSkipJit);
-      let probePos = rayDir * probeT;
-      let dhP = ucHeightDelta(probePos);
-      let hP = uc.cameraUp.w + dhP;
-      var shallowEnv = 0.0;
+      // Consolidate initial coarse probe + up to 3 bisection steps into ONE static ucEvaluateShallowEnvelope call site
+      // (eliminates a duplicated macro-weather inline tree from ucMarch while keeping every probe coordinate identical).
+      var hitShallow = false;
+      var loT = prevEmptyT;
+      var hiT = probeT;
       if (!isUpper) {
-        shallowEnv = ucEvaluateShallowEnvelope(probePos, hP, dhP, probeT * uc.mapScale.w, probeT, gCtx);
+        for (var bIter = 0u; bIter < 4u; bIter++) {
+          let evalT = select(0.5 * (loT + hiT), probeT, bIter == 0u);
+          let evalPos = rayDir * evalT;
+          let dhE = ucHeightDelta(evalPos);
+          let hE = uc.cameraUp.w + dhE;
+          let envVal = ucEvaluateShallowEnvelope(evalPos, hE, dhE, evalT * uc.mapScale.w, evalT, gCtx);
+          if (bIter == 0u) {
+            if (envVal <= 0.0005) {
+              break;
+            }
+            hitShallow = true;
+          } else if (envVal > 0.0005) {
+            hiT = evalT;
+          } else {
+            loT = evalT;
+          }
+          if (hiT - loT <= fineStep * 2.4) {
+            break;
+          }
+        }
       }
       var hitHero = false;
-      if (UC_ENABLE_VDB && vdbActive && insideHero && shallowEnv <= 0.0005 && probeT < 92000.0) {
+      if (UC_ENABLE_VDB && vdbActive && insideHero && !hitShallow && probeT < 92000.0) {
+        let probePos = rayDir * probeT;
+        let dhP = ucHeightDelta(probePos);
+        let hP = uc.cameraUp.w + dhP;
         let hProbe = ucSampleVdbHero(ucSurfaceDelta(probePos, dhP), ucUnitUpAt(probePos), hP, probeT, vec3f(0.0, 1.0, 0.0), false);
         hitHero = hProbe.density > 0.024 && hProbe.presence > 0.002;
       }
-      if (shallowEnv > 0.0005 || hitHero) {
+      if (hitShallow || hitHero) {
         stateBits = 1u | select(0u, 4u, UC_ENABLE_VDB && (insideHero || hitHero));
-        var loT = prevEmptyT;
-        var hiT = probeT;
-        // Bisect large shallow coarse jumps (zero 3D reads!); hero hits already have tight heroStep <= 2.35x fineStep
-        // so starting directly from strict empty loT eliminates a second 100-line ucSampleVdbHero inline with ZERO edge loss!
-        if (shallowEnv > 0.0005) {
-          for (var bIter = 0u; bIter < 3u; bIter++) {
-            if (hiT - loT <= fineStep * 2.4) {
-              break;
-            }
-            let midT = 0.5 * (loT + hiT);
-            let midPos = rayDir * midT;
-            let dhM = ucHeightDelta(midPos);
-            let hM = uc.cameraUp.w + dhM;
-            if (ucEvaluateShallowEnvelope(midPos, hM, dhM, midT * uc.mapScale.w, midT, gCtx) > 0.0005) {
-              hiT = midT;
-            } else {
-              loT = midT;
-            }
-          }
-        }
         resumeGuardT = hiT;
         let entryBaseT = max(interval.x, loT);
-        let entryFarT = smoothstep(2200.0, 5800.0, entryBaseT);
-        let entryMovJit = mix(0.5, fract(stbn0 + sweepF * 0.61803399 * entryFarT), mix(0.36, 1.0, entryFarT));
+        let entryFarT = smoothstep(2800.0, 9500.0, entryBaseT);
+        let entryMovJit = mix(0.5, fract(stbn0 + sweepF * 0.61803399 * entryFarT), mix(0.36, 0.72, entryFarT));
         let entryJit = select(rawJitter, entryMovJit, camMovingTemporal);
         rayT = entryBaseT + max(1.0, fineStep * entryJit);
         if (UC_ENABLE_VDB) {
@@ -278,13 +281,16 @@ struct UcMarchOut {
     }
 
     let localMuF = rayMu0 + rayT * invR0;
-    let fastMult = select(1.45, 2.35, emptyStreak >= 6u && shellT > 2800.0);
-    let nearFastCap = select(fastMult, mix(1.3, fastMult, smoothstep(200.0, 1200.0, shellT)), atObserverInside);
-    let vertFastCap = max(fineStep * 1.5, 240.0 / max(0.02, abs(localMuF)));
+    let fastMult = select(1.38, 1.85, emptyStreak >= 6u && shellT > 4200.0);
+    let nearFastCap = select(fastMult, mix(1.25, fastMult, smoothstep(200.0, 1200.0, shellT)), atObserverInside);
+    let vertFastCap = max(fineStep * 1.4, 240.0 / max(0.02, abs(localMuF)));
+    // Keep in-envelope fastSkip bounded (<= 220 m inside 14 km, smoothly relaxing to 920 m by 22 km) so grazing rays
+    // never leap cleanly over 200-300 m wispy cloud peaks (pure open sky outside the envelope still skips up to 4.2 km).
+    let nearFastCapInner = mix(140.0, 220.0, smoothstep(3200.0, 14000.0, shellT));
     let nearFastDistCap = select(
       920.0,
-      mix(140.0, 920.0, smoothstep(3200.0, 11000.0, shellT)),
-      !UC_LOW_TIER && rayT < 11000.0
+      mix(nearFastCapInner, 920.0, smoothstep(14000.0, 22000.0, rayT)),
+      !UC_LOW_TIER
     );
     let rawFastStep = min(vertFastCap, min(nearFastDistCap, fineStep * nearFastCap));
     let heroFastLimit = mix(300.0, 560.0, smoothstep(12000.0, 44000.0, rayT)) * mix(1.0, budgetScale, 0.45);
@@ -327,8 +333,8 @@ struct UcMarchOut {
         stateBits = stateBits & 0x000000cdu;
         resumeGuardT = sampleT;
         let reBaseT = max(interval.x, prevEmptyT);
-        let reFarT = smoothstep(2200.0, 5800.0, reBaseT);
-        let reMovJit = mix(0.5, fract(stbn0 + sweepF * 0.61803399 * reFarT), mix(0.36, 1.0, reFarT));
+        let reFarT = smoothstep(2800.0, 9500.0, reBaseT);
+        let reMovJit = mix(0.5, fract(stbn0 + sweepF * 0.61803399 * reFarT), mix(0.36, 0.72, reFarT));
         let reJit = select(rawJitter, reMovJit, camMovingTemporal);
         rayT = reBaseT + max(1.0, fineStep * reJit);
         if (UC_ENABLE_VDB) {
@@ -341,7 +347,11 @@ struct UcMarchOut {
       let sigmaQ = u32(clamp(eval.sigma * 200000.0 + 0.5, 0.0, 65535.0));
       stateBits = (stateBits & 0x000000cfu) | 16u | (sigmaQ << 16u);
       resumeGuardT = -1.0;
-      let nearFade = select(1.0, smoothstep(1.0, 14.0, sampleT), atObserverInside);
+      let nearFade = select(
+        1.0,
+        smoothstep(3.0, 32.0, sampleT) * mix(0.20, 1.0, smoothstep(32.0, 175.0, sampleT)),
+        atObserverInside
+      );
       // Zero-fetch, zero-VGPR trapezoidal optical-depth smoothing on translucent outer rims & thin wisps (T > 0.35),
       // reverting cleanly to full eval.sigma inside opaque cores (T <= 0.35) with zero extra branches or register spill.
       let trapW = select(0.0, smoothstep(0.32, 0.85, T), !UC_LOW_TIER && sampleT < 16000.0);
@@ -361,6 +371,19 @@ struct UcMarchOut {
           relPos, rayDir, h, dh, eval, effFootprint, shJit, T, highSunT,
           primary.weather, primary.hasWeather, gCtx
         );
+        if (!UC_HIGH_ALT_MARCH && atObserverInside && sampleT < 260.0) {
+          // Gate in-cloud illumination modulation by actual accumulated optical depth (1 - T) rather than raw
+          // geometric shell entry, and keep contrast bounds gentle to eliminate feathery blotches on cloud-top entry (f431).
+          let optInsideW = smoothstep(0.06, 0.58, 1.0 - T);
+          let nearLitW = (1.0 - smoothstep(110.0, 260.0, sampleT)) * optInsideW;
+          let upBias = clamp(rayMu0 * 0.65 + 0.5, 0.0, 1.0);
+          let sunBias = select(0.0, pow(max(0.0, sunAlign), 2.2), UC_ENABLE_SUN && uc.sunDirLux.w > 0.0);
+          let camHf = clamp((uc.cameraUp.w - uc.shell.x) / max(300.0, uc.shell.y - uc.shell.x), 0.0, 1.0);
+          let topEntryLift = mix(1.0, 1.14, smoothstep(0.62, 0.96, camHf));
+          let pocketContrast = mix(1.16, 0.88, eval.baseRelief);
+          let inCloudGain = mix(0.92, 1.12, upBias) * (1.0 + sunBias * 0.18) * pocketContrast * topEntryLift;
+          scatterL *= mix(1.0, inCloudGain, nearLitW * 0.80);
+        }
         let litScale = 1.0 / max(1e-6, uc.mieExtinction.w);
         let scL = clamp(scatterL * litScale, vec3f(0.0), vec3f(60000.0));
         lastLitP0 = pack2x16float(scL.xy);

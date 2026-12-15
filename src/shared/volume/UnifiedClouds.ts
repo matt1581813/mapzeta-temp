@@ -1093,4 +1093,10 @@ export interface UnifiedCloudTimingSnapshot {
   readonly teacherSamples: number;
   readonly totalGpuSpanMs: number;
   readonly secondaryMoonSkipped: boolean;
+  /** Optional fine-grained pass breakdown when scene timing diagnostics are enabled. */
+  readonly skyShellMs?: number;
+  readonly sceneLayerMs?: number;
+  readonly sceneOverMs?: number;
+  readonly marchPipelineLabel?: string;
+  readonly atmoDirty?: boolean;
 }

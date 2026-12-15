@@ -463,6 +463,90 @@ def _compose_hrrr_from_split_ncs(
     return l0_u8, l1_u8
 
 
+def _box_downsample_float(arr: np.ndarray, out_w: int, out_h: int) -> np.ndarray:
+    """Area-preserving box downsample of a 2D float32 physical field onto (out_h, out_w)."""
+    return np.asarray(
+        Image.fromarray(arr.astype(np.float32), mode='F').resize((out_w, out_h), Image.Resampling.BOX),
+        dtype=np.float32,
+    )
+
+
+def _fuse_region_into_global_pyramid(
+    gfs_l0_u8: np.ndarray,
+    gfs_l1_u8: np.ndarray,
+    hrrr_l0_u8: np.ndarray,
+    hrrr_l1_u8: np.ndarray,
+    region: tuple[float, float, float, float],
+    feather_deg: float,
+    precip_max_mm_hr: float,
+    lwp_max_kg_m2: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build a LOD-consistent global parent tile by area/mass-conserving downsampling of the child region.
+
+    Guarantees that descending across the regional mount altitude (e.g. 2,800 -> 1,456 km) only sharpens
+    25 km -> 2.5 km detail without morphing or dissolving cloud structures, while preserving the raw
+    unfused global GFS files separately for pure GFS vs HRRR A/B comparisons.
+    """
+    west, south, east, north = region
+    gh, gw, _ = gfs_l0_u8.shape
+    out_l0 = gfs_l0_u8.astype(np.float32) * (1.0 / 255.0)
+    out_l1 = gfs_l1_u8.astype(np.float32) * (1.0 / 255.0)
+
+    # Exact global index span covered by the regional bounding box (equirectangular [-180..180] x [90..-90]).
+    x0 = max(0, int(np.floor((west + 180.0) / 360.0 * gw)))
+    x1 = min(gw, int(np.ceil((east + 180.0) / 360.0 * gw)))
+    y0 = max(0, int(np.floor((90.0 - north) / 180.0 * gh)))
+    y1 = min(gh, int(np.ceil((90.0 - south) / 180.0 * gh)))
+    sub_w = x1 - x0
+    sub_h = y1 - y0
+    if sub_w <= 0 or sub_h <= 0:
+        return gfs_l0_u8.copy(), gfs_l1_u8.copy()
+
+    # Decode child region to physical units before area-conserving box integration.
+    h0 = hrrr_l0_u8.astype(np.float32) * (1.0 / 255.0)
+    h1 = hrrr_l1_u8.astype(np.float32) * (1.0 / 255.0)
+    log_p_scale = float(np.log1p(max(1e-3, precip_max_mm_hr)))
+    h_rain_mmh = np.expm1(h1[..., 0] * log_p_scale)
+    h_lwp_kg = (h1[..., 1] * h1[..., 1]) * max(1e-4, lwp_max_kg_m2)
+
+    ds_l0 = np.stack([_box_downsample_float(h0[..., c], sub_w, sub_h) for c in range(4)], axis=-1)
+    ds_rain_mmh = np.maximum(0.0, _box_downsample_float(h_rain_mmh, sub_w, sub_h))
+    ds_lwp_kg = np.maximum(0.0, _box_downsample_float(h_lwp_kg, sub_w, sub_h))
+    ds_wind_u = _box_downsample_float(h1[..., 2], sub_w, sub_h)
+    ds_wind_v = _box_downsample_float(h1[..., 3], sub_w, sub_h)
+
+    # Exact runtime smoothstep feather weights matching unifiedCloudWeather.wgsl (1.5 deg border).
+    lon_centers = -180.0 + (np.arange(x0, x1, dtype=np.float32) + 0.5) * (360.0 / gw)
+    lat_centers = 90.0 - (np.arange(y0, y1, dtype=np.float32) + 0.5) * (180.0 / gh)
+    lon2d, lat2d = np.meshgrid(lon_centers, lat_centers)
+    u = (lon2d - west) / max(1e-5, east - west)
+    v = (north - lat2d) / max(1e-5, north - south)
+    fu = min(0.45, feather_deg / max(1e-5, east - west))
+    fv = min(0.45, feather_deg / max(1e-5, north - south))
+    in_bounds = (u >= 0.0) & (u <= 1.0) & (v >= 0.0) & (v <= 1.0)
+    edge_u = np.minimum(u, 1.0 - u)
+    edge_v = np.minimum(v, 1.0 - v)
+    w = np.where(in_bounds, ggcs.smoothstep(0.0, fu, edge_u) * ggcs.smoothstep(0.0, fv, edge_v), 0.0).astype(np.float32)
+
+    # Blend L0 fractions & wind linearly; blend LWP mass and rain rate in physical space before re-encoding.
+    sub_g0 = out_l0[y0:y1, x0:x1, :]
+    out_l0[y0:y1, x0:x1, :] = sub_g0 * (1.0 - w[..., None]) + ds_l0 * w[..., None]
+
+    sub_g1 = out_l1[y0:y1, x0:x1, :]
+    g_rain_mmh = np.expm1(sub_g1[..., 0] * log_p_scale)
+    g_lwp_kg = (sub_g1[..., 1] * sub_g1[..., 1]) * max(1e-4, lwp_max_kg_m2)
+    mix_rain_mmh = np.maximum(0.0, g_rain_mmh * (1.0 - w) + ds_rain_mmh * w)
+    mix_lwp_kg = np.maximum(0.0, g_lwp_kg * (1.0 - w) + ds_lwp_kg * w)
+    out_l1[y0:y1, x0:x1, 0] = np.clip(np.log1p(mix_rain_mmh) / log_p_scale, 0.0, 1.0)
+    out_l1[y0:y1, x0:x1, 1] = np.clip(np.sqrt(mix_lwp_kg / max(1e-4, lwp_max_kg_m2)), 0.0, 1.0)
+    out_l1[y0:y1, x0:x1, 2] = sub_g1[..., 2] * (1.0 - w) + ds_wind_u * w
+    out_l1[y0:y1, x0:x1, 3] = sub_g1[..., 3] * (1.0 - w) + ds_wind_v * w
+
+    fused_l0 = np.clip(ggcs._round_half_up_u8(out_l0 * 255.0), 0, 255)
+    fused_l1 = np.clip(ggcs._round_half_up_u8(out_l1 * 255.0), 0, 255)
+    return fused_l0, fused_l1
+
+
 def _measure_encoded_bytes(l0_u8: np.ndarray, l1_u8: np.ndarray) -> tuple[int, int]:
     png_bytes = 0
     webp_bytes = 0
@@ -649,10 +733,13 @@ def main() -> None:
 
     gfs_key_state: dict[str, object] | None = None
     gfs_key_idx: int | None = None
+    pyr_key_state: dict[str, object] | None = None
+    pyr_key_idx: int | None = None
     hrrr_key_state: dict[str, object] | None = None
     hrrr_key_idx: int | None = None
 
     manifest_frames: list[dict[str, object]] = []
+    gfs_only_frames: list[dict[str, object]] = []
     bench_rows: list[dict[str, object]] = []
     hrrr_frame0_l0: np.ndarray | None = None
     hrrr_frame0_l1: np.ndarray | None = None
@@ -661,7 +748,7 @@ def main() -> None:
         fp = frame_paths[idx]
         print(f'\n[{idx + 1}/{len(iso_list)}] Packing {time_iso} ...', flush=True)
 
-        # --- 1) Global GFS 0.25 deg ---
+        # --- 1) Raw Global GFS 0.25 deg (retained separately for pure GFS vs HRRR A/B comparison) ---
         if fp.get('gfs_s') is not None:
             gfs_frames, _, _ = ggcs.convert_netcdf_frames(
                 src_path=fp['gfs_s'],
@@ -709,7 +796,7 @@ def main() -> None:
             gfs_key_state = gfs_enc_state
             gfs_key_idx = idx
 
-        preview_name: str | None = None
+        raw_preview_name: str | None = None
         if preview_size is not None and idx == 0:
             pw, ph = preview_size
             prev_u8 = np.asarray(
@@ -719,7 +806,7 @@ def main() -> None:
             prev_bytes, _ = ggcs.encode_mzwx_v1(prev_u8, None, quant_bits=quant_bits, predictor='avg', deflate=True)
             prev_file = out_dir / f'gfs_global_t{idx:02d}_preview.mzwx'
             prev_file.write_bytes(prev_bytes)
-            preview_name = prev_file.name
+            raw_preview_name = prev_file.name
 
         # --- 2) Regional HRRR 2.5 km ---
         hrrr_l0, hrrr_l1 = _compose_hrrr_from_split_ncs(
@@ -760,6 +847,52 @@ def main() -> None:
             hrrr_key_state = hrrr_enc_state
             hrrr_key_idx = idx
 
+        # --- 3) LOD-Consistent Global Pyramid Parent (HRRR physically downsampled & feathered into global 0.25 deg) ---
+        pyr_l0, pyr_l1 = _fuse_region_into_global_pyramid(
+            gfs_l0,
+            gfs_l1,
+            hrrr_l0,
+            hrrr_l1,
+            hrrr_region,  # type: ignore[arg-type]
+            feather_deg=1.5,
+            precip_max_mm_hr=precip_max,
+            lwp_max_kg_m2=lwp_max,
+        )
+        pyr_i_bytes, pyr_enc_state = ggcs.encode_mzwx_v1(
+            pyr_l0, pyr_l1, quant_bits=quant_bits, predictor='auto', deflate=True, delta_base=None
+        )
+        pyr_use_delta = False
+        pyr_pkg_bytes = pyr_i_bytes
+        if delta_gop > 1 and (idx % delta_gop) != 0 and pyr_key_state is not None:
+            pyr_p_bytes, _ = ggcs.encode_mzwx_v1(
+                pyr_l0,
+                pyr_l1,
+                quant_bits=quant_bits,
+                predictor='auto',
+                deflate=True,
+                delta_base=pyr_key_state,  # type: ignore[arg-type]
+            )
+            if len(pyr_p_bytes) <= int(len(pyr_i_bytes) * 0.95):
+                pyr_use_delta = True
+                pyr_pkg_bytes = pyr_p_bytes
+        pyr_pkg_file = out_dir / f'gfs_pyramid_t{idx:02d}.mzwx'
+        pyr_pkg_file.write_bytes(pyr_pkg_bytes)
+        if not pyr_use_delta:
+            pyr_key_state = pyr_enc_state
+            pyr_key_idx = idx
+
+        pyr_preview_name: str | None = None
+        if preview_size is not None and idx == 0:
+            pw, ph = preview_size
+            pprev_u8 = np.asarray(
+                Image.fromarray(pyr_l0, mode='RGBA').resize((pw, ph), Image.Resampling.BOX),
+                dtype=np.uint8,
+            )
+            pprev_bytes, _ = ggcs.encode_mzwx_v1(pprev_u8, None, quant_bits=quant_bits, predictor='avg', deflate=True)
+            pprev_file = out_dir / f'gfs_pyramid_t{idx:02d}_preview.mzwx'
+            pprev_file.write_bytes(pprev_bytes)
+            pyr_preview_name = pprev_file.name
+
         reg_entry: dict[str, object] = {
             'id': 'noaa-hrrr-conus-2p5km',
             'boundsDeg': [float(x) for x in hrrr_region],
@@ -776,28 +909,39 @@ def main() -> None:
         frame_entry: dict[str, object] = {
             'timeIso': time_iso,
             'resolutionKm': 25.0,
-            'package': gfs_pkg_file.name,
+            'package': pyr_pkg_file.name,
             'regions': [reg_entry],
         }
-        if gfs_use_delta and gfs_key_idx is not None:
-            frame_entry['deltaBase'] = gfs_key_idx
-        if preview_name is not None:
-            frame_entry['preview'] = preview_name
+        if pyr_use_delta and pyr_key_idx is not None:
+            frame_entry['deltaBase'] = pyr_key_idx
+        if pyr_preview_name is not None:
+            frame_entry['preview'] = pyr_preview_name
         manifest_frames.append(frame_entry)
 
+        gfs_only_entry: dict[str, object] = {
+            'timeIso': time_iso,
+            'resolutionKm': 25.0,
+            'package': gfs_pkg_file.name,
+        }
+        if gfs_use_delta and gfs_key_idx is not None:
+            gfs_only_entry['deltaBase'] = gfs_key_idx
+        if raw_preview_name is not None:
+            gfs_only_entry['preview'] = raw_preview_name
+        gfs_only_frames.append(gfs_only_entry)
+
         if not args.skip_benchmark:
-            gfs_png, gfs_webp = _measure_encoded_bytes(gfs_l0, gfs_l1)
+            gfs_png, gfs_webp = _measure_encoded_bytes(pyr_l0, pyr_l1)
             hrrr_png, hrrr_webp = _measure_encoded_bytes(hrrr_l0, hrrr_l1)
             bench_rows.append(
                 {
                     'frame': idx,
                     'timeIso': time_iso,
                     'kind': 'GFS_0p25',
-                    'frameType': 'P-delta' if gfs_use_delta else 'I-key',
-                    'rawBytes': gfs_l0.nbytes + gfs_l1.nbytes,
+                    'frameType': 'P-delta' if pyr_use_delta else 'I-key',
+                    'rawBytes': pyr_l0.nbytes + pyr_l1.nbytes,
                     'pngBytes': gfs_png,
                     'webpBytes': gfs_webp,
-                    'mzwxBytes': len(gfs_pkg_bytes),
+                    'mzwxBytes': len(pyr_pkg_bytes),
                 }
             )
             bench_rows.append(
@@ -814,7 +958,6 @@ def main() -> None:
             )
 
     manifest_path = out_dir / 'manifest.json'
-    gfs_only_frames = [{k: v for k, v in f.items() if k != 'regions'} for f in manifest_frames]
     gfs_only_manifest = out_dir / 'manifest_gfs_only.json'
     source_label = f'NOAA GFS 0.25 deg + HRRR 2.5 km CONUS ({iso_list[0]} .. {iso_list[-1]})'
     ggcs.write_manifest(

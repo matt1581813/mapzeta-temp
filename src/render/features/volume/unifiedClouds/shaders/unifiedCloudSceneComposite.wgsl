@@ -6,6 +6,7 @@
 //   - ucSceneCompositePrepassMain: group(1) compositePrepassMaterialLayout(8) + group(2) scenePrepassLayout(5) = 13.
 
 @group(2) @binding(3) var ucSceneDepthTex: texture_depth_2d;
+@group(2) @binding(6) var ucSceneBgColorTex: texture_2d<f32>;
 
 // Meta-free perceptual cross-bilateral outer-rim filter (reads only ucCloudLayerTex to stay within 16 sampled textures).
 fn ucLoadSceneDenoisedCloud(px: vec2i) -> vec4f {
@@ -23,6 +24,13 @@ fn ucLoadSceneDenoisedCloud(px: vec2i) -> vec4f {
     return c0;
   }
   let minA = min(c0.a, min(min(cL.a, cR.a), min(cU.a, cD.a)));
+  let moved = uc.cameraDeltaLow.w > 0.5;
+  let isLowDenoise = uc.phase.z > 2.5 && uc.marchA.x < 70.0;
+  let needMicroContrast = !moved && !isLowDenoise && uc.cameraUp.w < 22000.0;
+  // Exact zero-ALU bypass inside opaque cloud interiors whenever micro-contrast is inactive (rimW == 0 -> outP == c0P).
+  if (minA >= 0.996 && !needMicroContrast) {
+    return c0;
+  }
   let rimW = smoothstep(0.002, 0.14, maxA) * smoothstep(0.996, 0.70, minA);
   let expGain = max(1e-4, uc.mieExtinction.w * uc.ozoneExtinction.w);
   let c0P = mzToPerceptual(c0, expGain);
@@ -58,7 +66,6 @@ fn ucLoadSceneDenoisedCloud(px: vec2i) -> vec4f {
   lMaxN = max(lMaxN, lCur);
   lSum += lCur;
   let crossMeanP = sumP * 0.25;
-  let moved = uc.cameraDeltaLow.w > 0.5;
   // Suppress 2x2 Bayer checkerboard & 1-px shimmering speckles on translucent rims before bilateral blend.
   var baseP = c0P;
   if (rimW > 0.01) {
@@ -71,8 +78,7 @@ fn ucLoadSceneDenoisedCloud(px: vec2i) -> vec4f {
   let thinRimMove = select(0.0, rimW * (1.0 - smoothstep(0.48, 0.88, c0P.a)), moved);
   let blend = clamp(max(rimW * edgeSim * select(0.45, 0.72, moved), thinRimMove * 0.68), 0.0, 0.84);
   var outP = mix(baseP, crossMeanP, blend);
-  let isLowDenoise = uc.phase.z > 2.5 && uc.marchA.x < 70.0;
-  if (!moved && !isLowDenoise && uc.cameraUp.w < 22000.0) {
+  if (needMicroContrast) {
     let sharpStrength = (1.0 - blend * 0.90) * select(1.0, 0.65, uc.phase.z > 2.5);
     outP = ucApplyCloudMicroContrast(outP, lSum * 0.25, lMinN, lMaxN, minA, maxA, sharpStrength);
   }
@@ -149,8 +155,8 @@ fn ucLoadSceneDenoisedCloud(px: vec2i) -> vec4f {
   return ucEvalSkyShellPrepass(uv, dir, hitsGround, opaqueDistM, lowEnabled, lowOpaque, cldFront, isLowTier, skyL);
 }
 
-// Fast full-resolution scene composite consuming the offscreen back/front sky-shell MRT (static call graph omits ucShellEval).
-@fragment fn ucSceneCompositePrepassMain(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+// Shared core for full-res scene prepass cloud layer evaluation (supports compile-time orbital pruning via UC_ENABLE_ORBITAL_COMPOSITE).
+fn ucEvalScenePrepassLayer(pos: vec4f) -> vec4f {
   if (uc.groundAlbedo.w < 0.5) {
     return vec4f(0.0, 0.0, 0.0, 1.0);
   }
@@ -171,16 +177,17 @@ fn ucLoadSceneDenoisedCloud(px: vec2i) -> vec4f {
   let opaqueDistM = select(1.0e9, max(0.0, dot(surface.positionEC, ray.dirEc)) * ray.mapFactor, hitsGround);
 
   let lowFlagOn = uc.highFlags.x > 0.5;
-  let lowOrbFade = ucLowOrbitalFade();
-  let lowEnabled = lowFlagOn && lowOrbFade > 0.002;
-  let highActive = UC_ENABLE_HIGH && uc.highFlags.y > 0.5 && uc.highFlags.w > 0.5 && ucHighOrbitalFade() > 0.002;
+  let lowVolW = select(1.0, ucLowOrbitalFade(), UC_ENABLE_ORBITAL_COMPOSITE);
+  let highVolW = select(1.0, ucHighOrbitalFade(), UC_ENABLE_ORBITAL_COMPOSITE);
+  let lowEnabled = lowFlagOn && lowVolW > 0.002;
+  let highActive = UC_ENABLE_HIGH && uc.highFlags.y > 0.5 && uc.highFlags.w > 0.5 && highVolW > 0.002;
 
   var cldL = vec3f(0.0);
   var cldA = 0.0;
   if (lowEnabled) {
     let cld = ucLoadSceneDenoisedCloud(px);
-    cldL = cld.rgb * (uc.mieExtinction.w * lowOrbFade);
-    cldA = clamp(cld.a, 0.0, 1.0) * lowOrbFade;
+    cldL = cld.rgb * uc.mieExtinction.w;
+    cldA = clamp(cld.a, 0.0, 1.0);
     if (cldA > 0.002 && hitsGround) {
       let cldFront = textureLoad(ucCloudFrontTex, px, 0).r;
       if (cldFront >= 0.0) {
@@ -193,7 +200,7 @@ fn ucLoadSceneDenoisedCloud(px: vec2i) -> vec4f {
 
   let lowTrans = (1.0 - cldA) * smoothstep(0.9992, 0.993, cldA);
   let lowFullyOpaque = lowEnabled && lowTrans <= 0.0002;
-  let useSkyShell = highActive && !(lowFullyOpaque && uc.cameraUp.w < uc.shell.y);
+  let useSkyShell = highActive && !(lowFullyOpaque && lowVolW >= 0.998 && uc.cameraUp.w < uc.shell.y);
 
   var shBack = vec4f(0.0, 0.0, 0.0, 1.0);
   var shFront = vec4f(0.0, 0.0, 0.0, 1.0);
@@ -201,48 +208,87 @@ fn ucLoadSceneDenoisedCloud(px: vec2i) -> vec4f {
   var frontT = 1.0;
   if (useSkyShell) {
     shBack = textureSampleLevel(ucSkyShellBackTex, ucClampLinear, uv, 0.0);
-    shFront = textureSampleLevel(ucSkyShellFrontTex, ucClampLinear, uv, 0.0);
     backT = clamp(shBack.a, 0.0, 1.0);
-    frontT = clamp(shFront.a, 0.0, 1.0);
+    // Below low-cloud top (camH < shell.y), splitDist == -1 so shFront is identically (0, 0, 0, 1).
+    if (uc.cameraUp.w >= uc.shell.y) {
+      shFront = textureSampleLevel(ucSkyShellFrontTex, ucClampLinear, uv, 0.0);
+      frontT = clamp(shFront.a, 0.0, 1.0);
+    }
   }
 
-  // Skip the full-resolution dual-layer orbital planet shell whenever upper sky-shells + lower volumetric clouds
-  // already jointly occlude >= 99.6% of the ray (mathematically < 0.5/255 luma contribution; eliminates 4-layer 36 km overlap).
-  var cloudRgb = vec3f(0.0);
-  var cloudTrans = 1.0;
-  if (!lowFullyOpaque && (lowTrans * backT * frontT) > 0.004) {
+  let needLowOrb = UC_ENABLE_ORBITAL_COMPOSITE && (lowVolW < 0.998 || (!lowFullyOpaque && uc.cameraUp.w >= 14000.0));
+  let needHighOrb = UC_ENABLE_ORBITAL_COMPOSITE && (highVolW < 0.998 || (!lowFullyOpaque && uc.cameraUp.w >= 16000.0));
+  var orb = ucEmptyGlobalPlanetLayers();
+  if (UC_ENABLE_ORBITAL_COMPOSITE && (needLowOrb || needHighOrb)) {
     let skyL = ucSampleSkyView(dir).rgb;
-    let globalCloud = ucEvalGlobalPlanetCloud(
+    orb = ucEvalGlobalPlanetCloud(
       dir,
       hitsGround,
       opaqueDistM,
       skyL,
       lowFlagOn,
-      uc.highFlags.y > 0.5
+      uc.highFlags.y > 0.5,
+      needLowOrb,
+      needHighOrb
     );
-    if (globalCloud.a > 0.001) {
-      let ga = clamp(globalCloud.a, 0.0, 1.0);
-      cloudRgb = globalCloud.rgb;
-      cloudTrans = 1.0 - ga;
-    }
   }
 
+  // Same-medium complementary premultiplied interpolation for the lower cloud deck (F(X, X, w) == X).
+  let volLowRgb = select(vec3f(0.0), cldL, lowEnabled);
+  let volLowT = select(1.0, lowTrans, lowEnabled);
+  let lowBlendW = clamp(lowVolW * (1.0 - orb.lowFarW), 0.0, 1.0);
+  let lowLayer = select(
+    vec4f(volLowRgb, volLowT),
+    ucMixPremulLayer(orb.lowRgb, orb.lowA, volLowRgb, volLowT, lowBlendW),
+    UC_ENABLE_ORBITAL_COMPOSITE && needLowOrb && (lowBlendW < 0.998)
+  );
+
+  var cloudRgb = vec3f(0.0);
+  var cloudTrans = 1.0;
   if (useSkyShell) {
-    cloudRgb = shBack.rgb + cloudRgb * backT;
-    cloudTrans *= backT;
-    if (lowEnabled && cldA > 0.0005) {
-      cloudRgb = cldL + cloudRgb * lowTrans;
-      cloudTrans *= lowTrans;
+    let highBlendW = clamp(highVolW * (1.0 - orb.highFarW), 0.0, 1.0);
+    let hiFrontLayer = select(
+      vec4f(shFront.rgb, frontT),
+      ucMixPremulLayer(orb.highRgb, orb.highA, shFront.rgb, frontT, highBlendW),
+      UC_ENABLE_ORBITAL_COMPOSITE && needHighOrb && (highBlendW < 0.998)
+    );
+    cloudRgb = shBack.rgb;
+    cloudTrans = backT;
+    cloudRgb = lowLayer.rgb + cloudRgb * lowLayer.a;
+    cloudTrans *= lowLayer.a;
+    cloudRgb = hiFrontLayer.rgb + cloudRgb * hiFrontLayer.a;
+    cloudTrans *= hiFrontLayer.a;
+  } else {
+    cloudRgb = lowLayer.rgb;
+    cloudTrans = lowLayer.a;
+    if (UC_ENABLE_ORBITAL_COMPOSITE && orb.highA > 0.001) {
+      let orbHiT = clamp(1.0 - orb.highA, 0.0, 1.0);
+      cloudRgb = orb.highRgb + cloudRgb * orbHiT;
+      cloudTrans *= orbHiT;
     }
-    cloudRgb = shFront.rgb + cloudRgb * frontT;
-    cloudTrans *= frontT;
-  } else if (lowEnabled && cldA > 0.0005) {
-    cloudRgb = cldL + cloudRgb * lowTrans;
-    cloudTrans *= lowTrans;
   }
 
   let scaledRgb = clamp(max(vec3f(0.0), cloudRgb) * uc.ozoneExtinction.w, vec3f(0.0), vec3f(60000.0));
   return vec4f(scaledRgb, clamp(cloudTrans, 0.0, 1.0));
+}
+
+// Fast full-resolution scene composite consuming the offscreen back/front sky-shell MRT (static call graph omits ucShellEval).
+@fragment fn ucSceneCompositePrepassMain(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  return ucEvalScenePrepassLayer(pos);
+}
+
+// Fused full-res prepass composite + premultiplied over onto rgba32float commonHdr (10+6=16 sampled textures, eliminates full-screen hdrScene write+read + SceneOver pass).
+@fragment fn ucSceneCompositeOverPrepassMain(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  let px = vec2i(pos.xy);
+  let bg = textureLoad(ucSceneBgColorTex, px, 0);
+  if (uc.groundAlbedo.w < 0.5) {
+    return vec4f(max(vec3f(0.0), bg.rgb), clamp(bg.a, 0.0, 1.0));
+  }
+  let layer = ucEvalScenePrepassLayer(pos);
+  let trans = clamp(layer.a, 0.0, 1.0);
+  let rgb = max(vec3f(0.0), layer.rgb + bg.rgb * trans);
+  let alpha = clamp((1.0 - trans) + bg.a * trans, 0.0, 1.0);
+  return vec4f(rgb, alpha);
 }
 
 @fragment fn ucSceneCompositeFragmentMain(@builtin(position) pos: vec4f) -> @location(0) vec4f {
@@ -267,17 +313,18 @@ fn ucLoadSceneDenoisedCloud(px: vec2i) -> vec4f {
   let opaqueDistM = select(1.0e9, max(0.0, dot(surface.positionEC, ray.dirEc)) * ray.mapFactor, hitsGround);
 
   let lowFlagOn = uc.highFlags.x > 0.5;
-  let lowOrbFade = ucLowOrbitalFade();
-  let lowEnabled = lowFlagOn && lowOrbFade > 0.002;
-  let highActive = UC_ENABLE_HIGH && uc.highFlags.y > 0.5 && uc.highFlags.w > 0.5 && ucHighOrbitalFade() > 0.002;
+  let lowVolW = ucLowOrbitalFade();
+  let highVolW = ucHighOrbitalFade();
+  let lowEnabled = lowFlagOn && lowVolW > 0.002;
+  let highActive = UC_ENABLE_HIGH && uc.highFlags.y > 0.5 && uc.highFlags.w > 0.5 && highVolW > 0.002;
 
   var cldL = vec3f(0.0);
   var cldA = 0.0;
   var cldFront = -1.0;
   if (lowEnabled) {
     let cld = ucLoadSceneDenoisedCloud(px);
-    cldL = cld.rgb * (uc.mieExtinction.w * lowOrbFade);
-    cldA = clamp(cld.a, 0.0, 1.0) * lowOrbFade;
+    cldL = cld.rgb * uc.mieExtinction.w;
+    cldA = clamp(cld.a, 0.0, 1.0);
     if (cldA > 0.002) {
       cldFront = textureLoad(ucCloudFrontTex, px, 0).r;
       if (hitsGround && cldFront >= 0.0) {
@@ -290,34 +337,43 @@ fn ucLoadSceneDenoisedCloud(px: vec2i) -> vec4f {
 
   let lowTrans = (1.0 - cldA) * smoothstep(0.9992, 0.993, cldA);
   let lowFullyOpaque = lowEnabled && lowTrans <= 0.0002;
-  let needHigh = highActive && !(lowFullyOpaque && uc.cameraUp.w < uc.shell.y);
+  let needHigh = highActive && !(lowFullyOpaque && lowVolW >= 0.998 && uc.cameraUp.w < uc.shell.y);
+  let needLowOrb = lowVolW < 0.998 || (!lowFullyOpaque && uc.cameraUp.w >= 14000.0);
+  let needHighOrb = highVolW < 0.998 || (!lowFullyOpaque && uc.cameraUp.w >= 16000.0);
 
-  var cloudRgb = vec3f(0.0);
-  var cloudTrans = 1.0;
-  // Sample sky-view radiance and orbital cloud shells only when not completely occluded by the lower volumetric deck.
   var skyL = vec3f(0.0);
-  if (!lowFullyOpaque || needHigh) {
+  if (needLowOrb || needHighOrb || needHigh) {
     skyL = ucSampleSkyView(dir).rgb;
   }
-  if (!lowFullyOpaque) {
-    let globalCloud = ucEvalGlobalPlanetCloud(
+  var orb = ucEmptyGlobalPlanetLayers();
+  if (needLowOrb || needHighOrb) {
+    orb = ucEvalGlobalPlanetCloud(
       dir,
       hitsGround,
       opaqueDistM,
       skyL,
       lowFlagOn,
-      uc.highFlags.y > 0.5
+      uc.highFlags.y > 0.5,
+      needLowOrb,
+      needHighOrb
     );
-    if (globalCloud.a > 0.001) {
-      let ga = clamp(globalCloud.a, 0.0, 1.0);
-      cloudRgb = globalCloud.rgb;
-      cloudTrans = 1.0 - ga;
-    }
   }
 
+  let volLowRgb = select(vec3f(0.0), cldL, lowEnabled);
+  let volLowT = select(1.0, lowTrans, lowEnabled);
+  let lowBlendW = clamp(lowVolW * (1.0 - orb.lowFarW), 0.0, 1.0);
+  let lowLayer = select(
+    vec4f(volLowRgb, volLowT),
+    ucMixPremulLayer(orb.lowRgb, orb.lowA, volLowRgb, volLowT, lowBlendW),
+    needLowOrb && (lowBlendW < 0.998)
+  );
+  let lowHasSignal = (1.0 - lowLayer.a) > 0.0005 || any(lowLayer.rgb > vec3f(1e-5));
+
+  var cloudRgb = vec3f(0.0);
+  var cloudTrans = 1.0;
   if (needHigh) {
     let isLowTier = uc.phase.z > 2.5 && uc.marchA.x < 70.0;
-    let lowOpaque = lowEnabled && lowTrans <= 0.002;
+    let lowOpaque = lowEnabled && lowVolW >= 0.998 && lowTrans <= 0.002;
     let shellGroundT = select(2000000.0, opaqueDistM, hitsGround);
 
     let emptyHit = UcShellHit(vec3f(0.0), 0.0, -1.0);
@@ -340,27 +396,51 @@ fn ucLoadSceneDenoisedCloud(px: vec2i) -> vec4f {
     }
 
     let hasLowDepth = lowEnabled && cldA > 0.002 && cldFront >= 0.0;
-    var lowDone = !lowEnabled || cldA <= 0.0005;
-    for (var k = 0u; k < 4u; k++) {
-      let h = hits[k];
-      if (h.dist < 0.0 || h.alpha <= 0.000005) {
-        continue;
+    var lowDone = !lowHasSignal;
+    let highBlendW = clamp(highVolW * (1.0 - orb.highFarW), 0.0, 1.0);
+    if (highBlendW < 0.998 && uc.cameraUp.w > 24000.0) {
+      var hiRgb = vec3f(0.0);
+      var hiT = 1.0;
+      for (var k = 0u; k < 4u; k++) {
+        let h = hits[k];
+        if (h.dist < 0.0 || h.alpha <= 0.000005) {
+          continue;
+        }
+        hiRgb = ucShellBlendOver(hiRgb, h);
+        hiT *= clamp(1.0 - h.alpha, 0.0, 1.0);
       }
-      if (!lowDone && hasLowDepth && h.dist < cldFront) {
-        cloudRgb = cldL + cloudRgb * lowTrans;
-        cloudTrans *= lowTrans;
-        lowDone = true;
+      let hiMixed = ucMixPremulLayer(orb.highRgb, orb.highA, hiRgb, hiT, highBlendW);
+      cloudRgb = lowLayer.rgb;
+      cloudTrans = lowLayer.a;
+      cloudRgb = hiMixed.rgb + cloudRgb * hiMixed.a;
+      cloudTrans *= hiMixed.a;
+    } else {
+      for (var k = 0u; k < 4u; k++) {
+        let h = hits[k];
+        if (h.dist < 0.0 || h.alpha <= 0.000005) {
+          continue;
+        }
+        if (!lowDone && hasLowDepth && h.dist < cldFront) {
+          cloudRgb = lowLayer.rgb + cloudRgb * lowLayer.a;
+          cloudTrans *= lowLayer.a;
+          lowDone = true;
+        }
+        cloudRgb = ucShellBlendOver(cloudRgb, h);
+        cloudTrans *= clamp(1.0 - h.alpha, 0.0, 1.0);
       }
-      cloudRgb = ucShellBlendOver(cloudRgb, h);
-      cloudTrans *= clamp(1.0 - h.alpha, 0.0, 1.0);
+      if (!lowDone) {
+        cloudRgb = lowLayer.rgb + cloudRgb * lowLayer.a;
+        cloudTrans *= lowLayer.a;
+      }
     }
-    if (!lowDone) {
-      cloudRgb = cldL + cloudRgb * lowTrans;
-      cloudTrans *= lowTrans;
+  } else {
+    cloudRgb = lowLayer.rgb;
+    cloudTrans = lowLayer.a;
+    if (orb.highA > 0.001) {
+      let orbHiT = clamp(1.0 - orb.highA, 0.0, 1.0);
+      cloudRgb = orb.highRgb + cloudRgb * orbHiT;
+      cloudTrans *= orbHiT;
     }
-  } else if (lowEnabled && cldA > 0.0005) {
-    cloudRgb = cldL + cloudRgb * lowTrans;
-    cloudTrans *= lowTrans;
   }
 
   let scaledRgb = clamp(max(vec3f(0.0), cloudRgb) * uc.ozoneExtinction.w, vec3f(0.0), vec3f(60000.0));

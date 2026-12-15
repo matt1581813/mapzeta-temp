@@ -1042,7 +1042,7 @@ fn ucShellMarchVolume(
   let invW = 1.0 / wSum;
   let repDist = wDist * invW;
   let linFade = 1.0 - smoothstep(fadeR.x, fadeR.y, repDist);
-  let alpha = (1.0 - trans) * linFade * sqrt(linFade) * ucHighOrbitalFade();
+  let alpha = (1.0 - trans) * linFade * sqrt(linFade);
   if (alpha <= 0.001) {
     return emptyReq;
   }
@@ -1079,7 +1079,7 @@ fn ucShellEvalSingleCrossing(
     return empty;
   }
   let linFade = 1.0 - smoothstep(fadeR.x, fadeR.y, hitDist);
-  let horizFade = linFade * sqrt(linFade) * orbFade;
+  let horizFade = linFade * sqrt(linFade);
   if (horizFade <= 0.002) {
     return empty;
   }

@@ -125,11 +125,22 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
   var bilFrontNum = 0.0;
   var bilFrontDen = 0.0;
   var bilinEst = vec4f(0.0);
+  // Phase-aware bilinear gather: skips exact zero-weight taps (2.25 avg taps on 2x2 high, 3.06 on 4x4) and reuses centerP/centerFront.
   for (var by = 0; by < 2; by++) {
+    let wy = select(1.0 - bFrac.y, bFrac.y, by == 1);
+    if (wy <= 1e-6) {
+      continue;
+    }
     for (var bx = 0; bx < 2; bx++) {
-      let bw = select(1.0 - bFrac.x, bFrac.x, bx == 1) * select(1.0 - bFrac.y, bFrac.y, by == 1);
-      let bc = mzToPerceptual(ucLoadCurr(bBase + vec2i(bx, by)), expGain);
-      let bf = ucLoadCurrFront(bBase + vec2i(bx, by));
+      let wx = select(1.0 - bFrac.x, bFrac.x, bx == 1);
+      let bw = wx * wy;
+      if (bw <= 1e-6) {
+        continue;
+      }
+      let nc = bBase + vec2i(bx, by);
+      let isCenterTap = all(nc == lowCoord);
+      let bf = select(ucLoadCurrFront(nc), centerFront, isCenterTap);
+      let bc = select(mzToPerceptual(ucLoadCurr(nc), expGain), centerP, isCenterTap);
       bilinEst += bc * bw;
       if (bf >= 0.0) {
         let ba = max(0.05, bc.a);
@@ -141,9 +152,42 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
   let nearFront = select(-1.0, bilFrontNum / bilFrontDen, bilFrontDen > 1e-4);
   let selfFront = select(nearFront, select(nearFront, centerFront, centerFront >= 0.0), isFresh);
 
+  let freshState = vec2f(select(0.5, 1.0, isFresh), select(0.0, 1.0 / UC_COUNT_NORM, isFresh));
+  let centerLow = vec2i(round(lowPosF));
+
+  // Pure empty-sky front-only early-out: skips 9x rgba16f loads, perceptual transforms, and Gaussian/bilateral exp() when entire 3x3 is clear sky.
+  if (selfFront < 0.0) {
+    var anyFront = false;
+    for (var dy = -1; dy <= 1; dy++) {
+      for (var dx = -1; dx <= 1; dx++) {
+        let nc = centerLow + vec2i(dx, dy);
+        let f = select(ucLoadCurrFront(nc), centerFront, all(nc == lowCoord));
+        if (f >= 0.0) {
+          anyFront = true;
+          break;
+        }
+      }
+      if (anyFront) {
+        break;
+      }
+    }
+    if (!anyFront) {
+      return UcResolveOut(vec4f(0.0), -1.0, freshState);
+    }
+  }
+
   // Sub-pixel continuous 3x3 bilateral Gaussian centered on lowPosF (NOT quantized lowCoord!)
   // so 2x2 (high) and 4x4 (low) blocks NEVER stamp staircase boundaries or comb-tooth burrs during move/zoom.
-  let centerLow = vec2i(round(lowPosF));
+  // Factorize 2D isotropic Gaussian kW = exp(-dx^2*0.90) * exp(-dy^2*0.90) (6 exp() instead of 9).
+  let d0 = vec2f(centerLow) - lowPosF;
+  let kx0 = exp(-(d0.x - 1.0) * (d0.x - 1.0) * 0.90);
+  let kx1 = exp(-d0.x * d0.x * 0.90);
+  let kx2 = exp(-(d0.x + 1.0) * (d0.x + 1.0) * 0.90);
+  let ky0 = exp(-(d0.y - 1.0) * (d0.y - 1.0) * 0.90);
+  let ky1 = exp(-d0.y * d0.y * 0.90);
+  let ky2 = exp(-(d0.y + 1.0) * (d0.y + 1.0) * 0.90);
+  let invSelfScale = select(0.0, 1.0 / max(650.0, selfFront * 0.28), selfFront >= 0.0);
+
   var m1 = vec4f(0.0);
   var m2 = vec4f(0.0);
   var mW = 0.0;
@@ -154,12 +198,14 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
   var spatW = 0.0;
   var nbSpatW = 0.0;
   for (var dy = -1; dy <= 1; dy++) {
+    let kWy = select(select(ky2, ky1, dy == 0), ky0, dy == -1);
     for (var dx = -1; dx <= 1; dx++) {
       let nc = centerLow + vec2i(dx, dy);
-      let c = mzToPerceptual(ucLoadCurr(nc), expGain);
-      let f = ucLoadCurrFront(nc);
-      let off = vec2f(nc) - lowPosF;
-      let kW = exp(-dot(off, off) * 0.90);
+      let isCenterTap = all(nc == lowCoord);
+      let f = select(ucLoadCurrFront(nc), centerFront, isCenterTap);
+      let c = select(mzToPerceptual(ucLoadCurr(nc), expGain), centerP, isCenterTap);
+      let kWx = select(select(kx2, kx1, dx == 0), kx0, dx == -1);
+      let kW = kWx * kWy;
       m1 += c * kW;
       m2 += c * c * kW;
       mW += kW;
@@ -170,7 +216,7 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
       }
       var dw = 1.0;
       if (selfFront >= 0.0 && f >= 0.0) {
-        let df = abs(f - selfFront) / max(650.0, selfFront * 0.28);
+        let df = abs(f - selfFront) * invSelfScale;
         dw = exp(-df * df * 1.4);
       } else if ((selfFront >= 0.0) != (f >= 0.0)) {
         dw = 0.68;
@@ -193,8 +239,6 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
   let isolatedDepthW = 1.0 - smoothstep(0.08, 0.42, nbSpatW);
   let spatialEst = mix(rawSpatial, mean, isolatedDepthW * 0.78);
   let edgeNoise = smoothstep(0.04, 0.20, sigma.a);
-
-  let freshState = vec2f(select(0.5, 1.0, isFresh), select(0.0, 1.0 / UC_COUNT_NORM, isFresh));
 
   if (guideFront < 0.0) {
     return UcResolveOut(vec4f(0.0), -1.0, freshState);
@@ -241,6 +285,15 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
     return UcResolveOut(mzFromPerceptual(disoccEst, invExpGain), storeFront, freshState);
   }
   let pxMotion = length(pos.xy - prevPx);
+  // Measure true depth-induced parallax between cloud depth and infinity (150 km):
+  // under pure camera rotation (yaw/pitch drag), parallaxPx ~ 0 even at 10-15 px/frame pan speed so
+  // cloud-vs-sky reprojection is mathematically exact with zero parallax disocclusion.
+  // Translation, zoom, dive, or parameter morph immediately drop pureRotW -> 0 to keep strict ghost rejection.
+  let infPrevPx = ucReprojectToPrevPixel(ray, 150000.0);
+  let validInf = all(infPrevPx >= vec2f(0.5)) && all(infPrevPx <= uc.viewport.xy - vec2f(0.5));
+  let parallaxPx = select(pxMotion, length(rawPrevPx - infPrevPx), validInf);
+  let pureRotW = select(1.0 - smoothstep(0.18, 0.75, parallaxPx), 0.0, paramMorph || !validInf);
+
   let speedW = smoothstep(0.45, 5.5, pxMotion);
   let jumpW = smoothstep(4.0, 14.0, pxMotion);
   // Continuous velocity weight: 0 during sub-pixel wind/slow drift (preserves deep 42-48 sample QMC history
@@ -248,7 +301,10 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
   let velW = smoothstep(0.12, 2.2, pxMotion);
   let effVelW = max(velW, select(0.0, 0.72, paramMorph));
   let effSpeedW = max(speedW, select(0.0, 0.58, paramMorph));
-  let depthRejectW = select(smoothstep(0.18, 1.15, fgMotion), 1.0, paramMorph);
+  let effJumpW = jumpW * (1.0 - pureRotW);
+  let effRotSpeedW = effSpeedW * (1.0 - pureRotW * 0.78);
+  let depthMotion = mix(fgMotion, parallaxPx, pureRotW);
+  let depthRejectW = select(smoothstep(0.18, 1.15, depthMotion), 1.0, paramMorph);
 
   // Per-tap depth-compatible bilinear history gather (does NOT abort the whole 2x2 when 1 tap is sky!).
   // Compare strictly against reprojFront (NEVER 3x3 min guideFront!) so disoccluded far towers/sky reject foreground history.
@@ -335,14 +391,22 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
   // exact camera-motion reprojection lets them accumulate deeper history without ghosting, instead of
   // clamping history back to noisy 1-SPP low-res AABBs every frame.
   let thinWisp = thinWispEarly;
+  let movingRim = smoothstep(0.008, 0.12, maxC.a) * smoothstep(0.992, 0.48, minC.a);
+  // Variance-aware pure-rotation rim stabilization:
+  //   - Crisp low-noise silhouettes get moderate stabilization (rimSmoothRotW) to avoid bilinear softening;
+  //   - Translucent wispy crests & noisy rims get deeper exact-reprojection integration (rimNoisyRotW).
+  let noisyRim = max(thinWisp, movingRim * smoothstep(0.10, 0.52, edgeNoise));
+  let rimSmoothRotW = pureRotW * max(movingRim, thinWisp);
+  let rimRotW = pureRotW * noisyRim;
   let lowStride = uc.phase.z > 2.5;
-  let wispGammaAdd = thinWisp * 0.95;
-  let gammaRgb = mix(select(1.65, 1.95, lowStride), select(1.12, 1.32, lowStride), edgeNoise * (0.45 + 0.55 * effSpeedW)) + wispGammaAdd;
-  let gammaAlpha = mix(select(1.60, 1.95, lowStride), select(1.05, 1.28, lowStride), edgeNoise * (0.45 + 0.55 * effSpeedW)) + wispGammaAdd;
-  let loRgb = max(vec3f(0.0), max(minC.rgb * (1.0 - thinWisp * 0.35), mean.rgb - sigma.rgb * gammaRgb));
-  let hiRgb = min(maxC.rgb * (1.0 + thinWisp * 0.15) + vec3f(thinWisp * 0.03), mean.rgb + sigma.rgb * gammaRgb);
-  let loA = clamp(max(minC.a * (1.0 - thinWisp * 0.35), mean.a - sigma.a * gammaAlpha), 0.0, 1.0);
-  let hiA = clamp(min(maxC.a + thinWisp * 0.08, mean.a + sigma.a * gammaAlpha), 0.0, 1.0);
+  let wispGammaAdd = thinWisp * 0.95 + rimSmoothRotW * 0.55 + rimRotW * 0.95;
+  let gammaRgb = mix(select(1.65, 1.95, lowStride), select(1.12, 1.32, lowStride), edgeNoise * (0.45 + 0.55 * effRotSpeedW)) + wispGammaAdd;
+  let gammaAlpha = mix(select(1.60, 1.95, lowStride), select(1.05, 1.28, lowStride), edgeNoise * (0.45 + 0.55 * effRotSpeedW)) + wispGammaAdd;
+  let rimBoxW = max(thinWisp, rimRotW);
+  let loRgb = max(vec3f(0.0), max(minC.rgb * (1.0 - rimBoxW * 0.35), mean.rgb - sigma.rgb * gammaRgb));
+  let hiRgb = min(maxC.rgb * (1.0 + rimBoxW * 0.15) + vec3f(rimBoxW * 0.03), mean.rgb + sigma.rgb * gammaRgb);
+  let loA = clamp(max(minC.a * (1.0 - rimBoxW * 0.35), mean.a - sigma.a * gammaAlpha), 0.0, 1.0);
+  let hiA = clamp(min(maxC.a + rimBoxW * 0.08, mean.a + sigma.a * gammaAlpha), 0.0, 1.0);
   let tightHist = vec4f(
     clamp(histColor.rgb, min(loRgb, hiRgb), max(loRgb, hiRgb)),
     clamp(histColor.a, min(loA, hiA), max(loA, hiA))
@@ -351,21 +415,20 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
     clamp(histColor.rgb, max(vec3f(0.0), mean.rgb - sigma.rgb * 3.2), mean.rgb + sigma.rgb * 3.2),
     clamp(histColor.a, clamp(mean.a - sigma.a * 3.2, 0.0, 1.0), clamp(mean.a + sigma.a * 3.2, 0.0, 1.0))
   );
-  let clampW = smoothstep(0.05, 0.60, effVelW);
+  let clampW = smoothstep(0.05, 0.60, effVelW) * (1.0 - rimSmoothRotW * 0.32 - rimRotW * 0.42);
   let clampedHist = mix(wideHist, tightHist, clampW);
 
   let alphaDelta = abs(histColor.a - clampedHist.a);
   let estDeltaA = abs(clampedHist.a - spatialEst.a);
   let estDeltaL = length(clampedHist.rgb - spatialEst.rgb);
   let slowAccum = select(42.0, 46.0, lowStride);
-  let fastAccum = select(12.0, 15.0, lowStride) + thinWisp * 6.0;
+  let fastAccum = select(12.0, 15.0, lowStride) + thinWisp * 6.0 + rimSmoothRotW * 3.5 + rimRotW * 5.5;
   let moveAccum = mix(slowAccum, fastAccum, effVelW);
-  // Deep history (up to 48 samples) for exact sub-pixel wind drift; moderate 2.8..5.5 for fast motion/wheel zoom,
-  // extended to ~11 frames on faint translucent wisps where reprojection is exact and 1-SPP variance is highest.
-  let fastMaxCount = mix(5.5, 2.8, edgeNoise * 0.65) + thinWisp * 7.5;
+  // Deep history (up to 48 samples) for exact sub-pixel wind drift; moderate 2.8..5.5 for parallax motion/zoom,
+  // extended moderately (~7-9f) on crisp rotating rims and deeply (~13-15f) on noisy/wispy pure-rotation crests.
+  let fastMaxCount = mix(5.5, 2.8, edgeNoise * 0.65) + thinWisp * 7.5 + rimSmoothRotW * 4.0 + rimRotW * 7.5;
   let maxStoredCount = mix(48.0, fastMaxCount, effVelW);
 
-  let movingRim = smoothstep(0.008, 0.12, maxC.a) * smoothstep(0.992, 0.52, minC.a);
   if (isFresh) {
     let lowHistW = 1.0 - smoothstep(1.0, 4.5, histCount);
     let strideBoost = select(0.0, 0.20, lowStride);
@@ -377,7 +440,7 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
       mean + sigma * rimSigmaMult
     );
     let spatialMix = clamp(
-      edgeNoise * (0.62 + 0.18 * effSpeedW) + lowHistW * 0.48 + jumpW * 0.22 + strideBoost + select(0.0, 0.12, paramMorph),
+      edgeNoise * (0.62 + 0.18 * effRotSpeedW) + lowHistW * 0.48 + effJumpW * 0.22 + strideBoost + select(0.0, 0.12, paramMorph),
       0.0,
       0.90
     );
@@ -389,18 +452,30 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
     );
     let cleanFresh = mix(freshRaw, spatialEst, denoiseW);
     let lumCatchup = select(0.0, max(0.0, estDeltaL - 0.035) * 0.52, paramMorph);
-    let retain = clamp(1.0 - alphaDelta * mix(1.8, 0.9, thinWisp) - estDeltaA * mix(0.65, 0.35, thinWisp) * effSpeedW - lumCatchup * 0.7 - jumpW * 0.45, 0.22, 1.0);
-    let edgeCatchup = clamp(max((estDeltaA - 0.06) * mix(0.62, 0.32, thinWisp) * effSpeedW, lumCatchup) + jumpW * 0.30 * edgeNoise, 0.0, 0.52);
+    let retain = clamp(
+      1.0 - alphaDelta * mix(1.8, 0.85, max(thinWisp, rimRotW)) - estDeltaA * mix(0.65, 0.28, max(thinWisp, rimRotW)) * effRotSpeedW - lumCatchup * 0.7 - effJumpW * 0.45,
+      0.22,
+      1.0
+    );
+    let edgeCatchup = clamp(
+      max((estDeltaA - 0.06) * mix(0.62, 0.24, max(thinWisp, rimRotW)) * effRotSpeedW, lumCatchup) + effJumpW * 0.30 * edgeNoise,
+      0.0,
+      0.52
+    );
     let effAccum = min(max(histCount * retain, 1.0), moveAccum);
     let slowBlend = 1.0 / (effAccum + 1.0);
     let fastBlend = mix(1.0 / (fastAccum * retain + 1.0), 0.46, lowHistW * smoothstep(0.06, 0.30, max(alphaDelta, estDeltaA)));
     let baseBlend = mix(slowBlend, fastBlend, effVelW);
-    let minBlend = mix(1.0 / 48.0, 0.06, effVelW);
-    let rimBlendCap = select(
+    let minBlend = mix(1.0 / 48.0, mix(0.06, 0.045, rimRotW), effVelW);
+    let baseRimCap = select(
       0.62,
       mix(mix(0.32, 0.20, thinWisp), mix(0.58, 0.36, thinWisp), smoothstep(0.10, 0.35, max(alphaDelta, estDeltaA))),
       movingRim > 0.25 || thinWisp > 0.25
     );
+    let smoothRotCap = mix(0.24, 0.40, smoothstep(0.12, 0.38, max(alphaDelta, estDeltaA)));
+    let noisyRotCap = mix(0.15, 0.26, smoothstep(0.14, 0.42, max(alphaDelta, estDeltaA)));
+    let rotRimCap = mix(smoothRotCap, noisyRotCap, rimRotW);
+    let rimBlendCap = mix(baseRimCap, min(baseRimCap, rotRimCap), rimSmoothRotW);
     let effBlend = clamp(max(baseBlend, edgeCatchup), minBlend, rimBlendCap);
     var merged = mix(clampedHist, cleanFresh, effBlend);
     if (merged.a > 0.9985 && cleanFresh.a >= 0.9995) {
@@ -417,14 +492,20 @@ fn ucReprojectToPrevPixel(ray: UcViewRay, frontM: f32) -> vec2f {
     return UcResolveOut(mzFromPerceptual(merged, invExpGain), mergedFront, vec2f(1.0, newCount / UC_COUNT_NORM));
   }
 
-  // Non-fresh pixels glide along exact reprojected history during sub-pixel wind drift (zero 1/4-res Bayer pull!),
-  // and stay phase-synchronized with fresh pixels on moving translucent rims to prevent 2x2 checkerboard crawling.
+  // Non-fresh pixels glide along exact reprojected history during sub-pixel wind drift and zero-parallax rotation
+  // (up to ~91% history retention on pure-rotation rims, preventing 2x2 low-res pull shimmer without ghosting).
   let nonFreshEst = mix(bilinEst, spatialEst, clamp(0.18 + edgeNoise * 0.72 + movingRim * 0.35 + select(0.0, 0.20, lowStride), 0.0, 0.94));
   let clampPull = max(0.0, alphaDelta - 0.03) * 1.45 * mix(0.35, 1.0, clampW);
-  let contourPull = (max(0.0, estDeltaA - 0.05) * 0.72 + max(0.0, estDeltaL - 0.06) * 0.48) * (0.35 + 0.65 * effSpeedW) * clampW;
-  let zoomPull = jumpW * (0.18 + 0.36 * edgeNoise);
-  let rimSyncPull = movingRim * mix(0.08, 0.26, effVelW) * (1.0 - thinWisp * 0.50);
-  let pull = clamp(max(max(clampPull, max(contourPull, zoomPull)), rimSyncPull) + edgeNoise * 0.14 * effSpeedW * (1.0 - thinWisp * 0.55), 0.0, mix(0.68, 0.36, thinWisp));
+  let contourPull = (max(0.0, estDeltaA - 0.05) * 0.72 + max(0.0, estDeltaL - 0.06) * 0.48) * (0.35 + 0.65 * effRotSpeedW) * clampW;
+  let zoomPull = effJumpW * (0.18 + 0.36 * edgeNoise);
+  let rimSyncPull = movingRim * mix(0.08, 0.26, effVelW) * (1.0 - max(thinWisp * 0.50, rimRotW * 0.76 + rimSmoothRotW * 0.35));
+  let rotPullCap = mix(0.24, 0.13, rimRotW);
+  let maxPullCap = mix(mix(0.68, 0.36, thinWisp), rotPullCap, rimSmoothRotW);
+  let pull = clamp(
+    max(max(clampPull, max(contourPull, zoomPull)), rimSyncPull) + edgeNoise * 0.14 * effRotSpeedW * (1.0 - max(thinWisp * 0.55, pureRotW * 0.70)),
+    0.0,
+    maxPullCap
+  );
   var outColor = mix(clampedHist, nonFreshEst, pull);
   if (outColor.a > 0.9985 && spatialEst.a >= 0.9995) {
     outColor.a = 1.0;
