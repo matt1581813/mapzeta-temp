@@ -9,6 +9,7 @@ coverage/
 
 # Local verification artifacts, AI archives & CodeGraph index
 artifacts/
+demo/
 .ai/
 .codegraph/
 

@@ -48,6 +48,58 @@ struct ResolveTemporalOutput {
   @location(2) surface: vec2f,
 }
 
+fn shadeNaniteArchitectural(
+  litBase: vec4f,
+  rawNormal: vec3f,
+  localPos: vec3f,
+  hdrScale: f32
+) -> vec4f {
+  let nLen = length(rawNormal);
+  let n = select(vec3f(0.0, 0.0, 1.0), rawNormal / nLen, nLen > 1e-5);
+
+  // Cohesive architectural daylight rig (local +Z = architectural Up): warm afternoon sun + cool sky hemisphere + fill.
+  let sunDir = normalize(vec3f(0.56, 0.38, 0.73));
+  let fillDir = normalize(vec3f(-0.62, -0.45, 0.38));
+  let viewProxy = normalize(vec3f(0.42, 0.42, 0.32));
+  let ndl = max(dot(n, sunDir), 0.0);
+  let ndf = max(dot(n, fillDir), 0.0);
+  let hemi = 0.5 + 0.5 * clamp(n.z, -1.0, 1.0);
+  let rim = pow(1.0 - abs(clamp(dot(n, viewProxy), -1.0, 1.0)), 2.2);
+
+  // Classify architectural finish from linear albedo (metallic silver mullions vs matte stone/concrete).
+  let unitRgb = litBase.rgb / max(hdrScale, 1e-4);
+  let maxC = max(unitRgb.r, max(unitRgb.g, unitRgb.b));
+  let minC = min(unitRgb.r, min(unitRgb.g, unitRgb.b));
+  let chroma = maxC - minC;
+  let luma = dot(unitRgb, vec3f(0.2126, 0.7152, 0.0722));
+  let isMetallic = luma > 0.54 && luma < 1.15 && chroma < 0.14;
+
+  // Smooth procedural architectural micro-texture (zero texture fetches, TAA-stable without high-freq sparkle).
+  let brushed = 0.97 + 0.03 * sin(localPos.z * 2.6 + sin((localPos.x + localPos.y) * 0.45) * 1.4);
+  let stoneGrain =
+    0.96 +
+    0.025 * sin(localPos.x * 1.9 + localPos.y * 1.7) * cos(localPos.z * 2.1) +
+    0.015 * sin((localPos.x - localPos.y) * 5.3 + localPos.z * 4.7);
+  let microTex = select(stoneGrain, brushed, isMetallic);
+
+  // Warm sun + cool sky ambient tinting for crisp, bright architectural readability across all 9 sections.
+  let sunTint = vec3f(1.12, 1.08, 1.00);
+  let skyTint = vec3f(0.84, 0.92, 1.04);
+  let groundTint = vec3f(0.66, 0.68, 0.72);
+  let hemiLight = mix(groundTint, skyTint, hemi);
+  let diffuseLight = (hemiLight * 0.58 + sunTint * (ndl * 0.62) + skyTint * (ndf * 0.22)) * microTex;
+
+  // Subtle architectural metallic sheen & grazing sky reflection on aluminum/steel ribs.
+  let halfVec = normalize(sunDir + viewProxy);
+  let specPow = select(18.0, 40.0, isMetallic);
+  let specStrength = select(0.04, 0.22, isMetallic);
+  let spec = pow(max(dot(n, halfVec), 0.0), specPow) * specStrength;
+  let skySheen = select(0.015, 0.08, isMetallic) * rim * (0.45 + 0.55 * hemi);
+  let additive = (sunTint * spec + skyTint * skySheen) * hdrScale;
+
+  return vec4f(litBase.rgb * diffuseLight + additive, litBase.a);
+}
+
 @vertex
 fn drawVisTile(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4f {
   let tileOffset = vid / 6u;
@@ -78,37 +130,45 @@ fn resolveVisColor(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   if (visId == 0u || ((visId >> 28u) & 7u) != bg) {
     discard;
   }
+  let triIdx = visId & 0x7fu;
   let refIdx = (visId >> 7u) & 0x1fffffu;
   let item = binnedRefs[refIdx];
-  let inst = instances[item.y];
-  if ((inst.info.z & (NANITE_INST_FLAG_INSTANCE_STYLE | NANITE_INST_FLAG_FEATURE_STYLE)) == 0u) {
-    return vec4f(inst.color.rgb * vf.options.z, inst.color.a);
-  }
-  let triIdx = visId & 0x7fu;
   let rec = clusterDirectory[item.x & 0x7fffffffu];
-  var triV0 = 0u;
-  if (
-    (inst.info.z & NANITE_INST_FLAG_FEATURE_STYLE) != 0u &&
-    (rec.featureMeta & 0x80000000u) != 0u &&
-    ((rec.featureMeta >> 29u) & 3u) == 2u
-  ) {
-    let bank = rec.packedBankCounts & 0xffu;
-    let localBank = bank - bg * 3u;
-    let hdr0 = readBankWord3(localBank, rec.chunkWordOffset);
-    let triCount = (hdr0 >> 9u) & 0xffu;
-    let stripWordOffset = readBankWord3(localBank, rec.chunkWordOffset + 7u);
-    triV0 = decodeStripTriangle3(localBank, rec.chunkWordOffset + stripWordOffset, triCount, triIdx).x;
+  let inst = instances[item.y];
+
+  let bank = rec.packedBankCounts & 0xffu;
+  let localBank = bank - bg * 3u;
+  let hdr0 = readBankWord3(localBank, rec.chunkWordOffset);
+  let triCount = (hdr0 >> 9u) & 0xffu;
+  let stripWordOffset = readBankWord3(localBank, rec.chunkWordOffset + 7u);
+  let tri = decodeStripTriangle3(localBank, rec.chunkWordOffset + stripWordOffset, triCount, triIdx);
+
+  let p0 = readLocalPosition3(localBank, rec.chunkWordOffset, hdr0, tri.x);
+  let p1 = readLocalPosition3(localBank, rec.chunkWordOffset, hdr0, tri.y);
+  let p2 = readLocalPosition3(localBank, rec.chunkWordOffset, hdr0, tri.z);
+  var n0 = readLocalNormal3(localBank, rec.chunkWordOffset, hdr0, tri.x);
+  let n1 = readLocalNormal3(localBank, rec.chunkWordOffset, hdr0, tri.y);
+  let n2 = readLocalNormal3(localBank, rec.chunkWordOffset, hdr0, tri.z);
+  var surfNorm = n0 + n1 + n2;
+  if (length(surfNorm) <= 1e-5) {
+    surfNorm = cross(p1 - p0, p2 - p0);
   }
-  let styleOff = resolveNaniteStyleOffset(
-    inst.info.y,
-    inst.info.z,
-    inst.info.w,
-    rec.featureMeta,
-    rec.featureDataByteOffset,
-    triIdx,
-    triV0
-  );
-  return evaluateNaniteStyleColor(inst.color, styleOff, vf.options.z);
+  let localCenter = (p0 + p1 + p2) * (1.0 / 3.0);
+
+  var baseColor = vec4f(inst.color.rgb * vf.options.z, inst.color.a);
+  if ((inst.info.z & (NANITE_INST_FLAG_INSTANCE_STYLE | NANITE_INST_FLAG_FEATURE_STYLE)) != 0u) {
+    let styleOff = resolveNaniteStyleOffset(
+      inst.info.y,
+      inst.info.z,
+      inst.info.w,
+      rec.featureMeta,
+      rec.featureDataByteOffset,
+      triIdx,
+      tri.x
+    );
+    baseColor = evaluateNaniteStyleColor(inst.color, styleOff, vf.options.z);
+  }
+  return shadeNaniteArchitectural(baseColor, surfNorm, localCenter, vf.options.z);
 }
 
 @fragment
@@ -181,6 +241,30 @@ fn resolveVisTemporal(@builtin(position) pos: vec4f) -> ResolveTemporalOutput {
 
   let currClip = c0 * b.x + c1 * b.y + c2 * b.z;
   let depth = select(0.0, currClip.z / currClip.w, currClip.w != 0.0);
+
+  let n0 = readLocalNormal3(localBank, rec.chunkWordOffset, hdr0, tri.x);
+  let n1 = readLocalNormal3(localBank, rec.chunkWordOffset, hdr0, tri.y);
+  let n2 = readLocalNormal3(localBank, rec.chunkWordOffset, hdr0, tri.z);
+  let faceSign = select(1.0, -1.0, sumB < 0.0);
+  let orientedFaceN = cross(tp1 - tp0, tp2 - tp0) * faceSign;
+  var interpNorm = n0 * b.x + n1 * b.y + n2 * b.z;
+  if (length(interpNorm) <= 1e-5) {
+    interpNorm = orientedFaceN;
+  } else {
+    if ((currFeatMat.enabled & 1u) != 0u) {
+      interpNorm = vec3f(
+        dot(currFeatMat.r0.xyz, interpNorm),
+        dot(currFeatMat.r1.xyz, interpNorm),
+        dot(currFeatMat.r2.xyz, interpNorm)
+      );
+    }
+    // Flip double-sided / inconsistent-winding BIM normals consistently toward the camera-facing hemisphere.
+    if (dot(interpNorm, orientedFaceN) < 0.0) {
+      interpNorm = -interpNorm;
+    }
+  }
+  let localHitPos = tp0 * b.x + tp1 * b.y + tp2 * b.z;
+
   var outColor = vec4f(inst.color.rgb * vf.options.z, inst.color.a);
   var styleDirty = false;
   if ((inst.info.z & (NANITE_INST_FLAG_INSTANCE_STYLE | NANITE_INST_FLAG_FEATURE_STYLE)) != 0u) {
@@ -199,6 +283,7 @@ fn resolveVisTemporal(@builtin(position) pos: vec4f) -> ResolveTemporalOutput {
       styleDirty = frameSerial != 0u && featureStyleArena[styleOff + 10u] == frameSerial;
     }
   }
+  outColor = shadeNaniteArchitectural(outColor, interpNorm, localHitPos, vf.options.z);
   var output = ResolveTemporalOutput(outColor, vec2f(0.0), vec2f(depth, -1.0));
 
   // Always emit exact reprojection motion/depth whenever previous view matrices are valid;

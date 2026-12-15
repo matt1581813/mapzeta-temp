@@ -1,9 +1,14 @@
 import { Cartesian3, Matrix3, Matrix4 } from '@cesium/core';
-import type {
-  FeatureTransformProgramPatch,
-  NormalizedFeatureBoundsPolicy,
-  NormalizedFeatureTransformProgramOptions,
-  NormalizedFeatureUniformLayout,
+import {
+  FEATURE_MATERIAL_OPAQUE,
+  FEATURE_MATERIAL_TRANSLUCENT,
+  type FeatureTransformProgramMode,
+  type FeatureTransformProgramPatch,
+  type FeatureTransformProgramRuntimeSnapshot,
+  type FeatureTransformSleepState,
+  type NormalizedFeatureBoundsPolicy,
+  type NormalizedFeatureTransformProgramOptions,
+  type NormalizedFeatureUniformLayout,
 } from '../../../shared/protocol/FeatureTransformProgramProtocol.js';
 import type {
   ModelExplodeMode,
@@ -40,6 +45,7 @@ export interface GltfTransformDrawHost {
     readonly sourceMesh?: number | undefined;
     readonly sourcePrimitive?: number | undefined;
     readonly nullFeatureId?: number | undefined;
+    readonly color?: readonly [number, number, number, number] | undefined;
   };
   readonly geometry: {
     readonly positions: GPUBuffer;
@@ -48,6 +54,7 @@ export interface GltfTransformDrawHost {
   };
   readonly world: Matrix4;
   readonly command: IndexedDraw;
+  readonly styleTranslucent?: boolean | undefined;
   readonly styledSubDraws?: readonly { readonly command: IndexedDraw }[] | undefined;
 }
 
@@ -92,20 +99,73 @@ interface ModelGpuTransformState {
   cachedCustomUniformBuffer?: GPUBuffer | undefined;
   cachedCustomUserUniformBuffer?: GPUBuffer | undefined;
   cachedCustomPipeline?: GPUComputePipeline | undefined;
+  stateBuffer?: GPUBuffer | undefined;
+  stateVec4s: number;
+  stateInitialized: boolean;
+  stateReadSlot: 0 | 1;
+  stalePrev: boolean;
+  needsStatefulRepair: boolean;
+  cachedCustomStateBuffer?: GPUBuffer | undefined;
 }
 
 interface ActiveGltfCustomProgram {
   readonly id: string;
+  readonly mode: FeatureTransformProgramMode;
   readonly compiled: CompiledFeatureTransformProgram;
   readonly uniformBuffer: GPUBuffer;
   readonly uniformLayout: NormalizedFeatureUniformLayout;
+  readonly stateVec4s: number;
+  readonly fixedStepSeconds: number;
+  readonly maxSubSteps: number;
+  readonly maxDeltaSeconds: number;
+  readonly autoSleep: boolean;
+  readonly wakeOnUniformChange: boolean;
   uniformBytes: Uint8Array;
   uniformDirty: boolean;
   enabled: boolean;
+  paused: boolean;
   originEcef: readonly [number, number, number] | undefined;
   boundsPolicy: NormalizedFeatureBoundsPolicy;
   readonly modelIds: readonly number[] | undefined;
   timeSeconds: number;
+  accumulatorSeconds: number;
+  lastEncodeTimeMs: number;
+  simulationTick: number;
+  wakeRevision: number;
+  sleepState: FeatureTransformSleepState;
+  activeCount: number;
+  dispatchCount: number;
+  framesSinceReadback: number;
+}
+
+interface GltfSleepReadbackSlot {
+  buffer: GPUBuffer | undefined;
+  capacityModels: number;
+  state: 'idle' | 'encoded' | 'mapping';
+  modelCount: number;
+  pendingWakeRevision: number;
+  programRef: ActiveGltfCustomProgram | undefined;
+  deferredRelease: boolean;
+}
+
+interface PendingGltfStatefulModelCommit {
+  readonly state: ModelGpuTransformState;
+  readonly nextStateInitialized: boolean;
+  readonly nextStateReadSlot: 0 | 1;
+  readonly nextWriteParity: 0 | 1;
+  readonly nextStalePrev: boolean;
+  readonly nextNeedsStatefulRepair: boolean;
+}
+
+interface PendingGltfStatefulProgramCommit {
+  readonly program: ActiveGltfCustomProgram;
+  readonly nextAccumulatorSeconds: number;
+  readonly nextLastEncodeTimeMs: number;
+  readonly nextTimeSeconds: number;
+  readonly nextSimulationTick: number;
+  readonly nextSleepState: FeatureTransformSleepState;
+  readonly nextFramesSinceReadback: number;
+  readonly dispatchDelta: number;
 }
 
 interface PendingGltfTransformCommit {
@@ -114,6 +174,9 @@ interface PendingGltfTransformCommit {
     readonly state: ModelGpuTransformState;
     readonly nextWriteParity: 0 | 1;
   }[];
+  readonly statelessDispatchDelta: number;
+  readonly statefulModelCommits: readonly PendingGltfStatefulModelCommit[];
+  readonly statefulProgramCommit?: PendingGltfStatefulProgramCommit | undefined;
 }
 
 function explodeModeIndex(mode: ModelExplodeMode): number {
@@ -132,6 +195,7 @@ export class GltfFeatureTransformPass {
   private _reduceLayout!: BindGroupLayoutRecord;
   private _computeLayout!: BindGroupLayoutRecord;
   private _customComputeLayout!: BindGroupLayoutRecord;
+  private _customStatefulLayout!: BindGroupLayoutRecord;
   private _vertexLayout!: BindGroupLayoutRecord;
   private _initBoundsPipeline!: PipelineHandle<GPUComputePipeline>;
   private _reduceBoundsPipeline!: PipelineHandle<GPUComputePipeline>;
@@ -171,6 +235,28 @@ export class GltfFeatureTransformPass {
 
   private readonly _scratchToReduce: ModelGpuTransformState[] = [];
   private readonly _scratchToCompute: ModelGpuTransformState[] = [];
+  private readonly _scratchStatefulJobs: { state: ModelGpuTransformState; op: 'init' | 'step' | 'repair' }[] = [];
+  private readonly _scratchStatefulStepModels: ModelGpuTransformState[] = [];
+  private readonly _readbackSlots: [GltfSleepReadbackSlot, GltfSleepReadbackSlot] = [
+    {
+      buffer: undefined,
+      capacityModels: 0,
+      state: 'idle',
+      modelCount: 0,
+      pendingWakeRevision: 0,
+      programRef: undefined,
+      deferredRelease: false,
+    },
+    {
+      buffer: undefined,
+      capacityModels: 0,
+      state: 'idle',
+      modelCount: 0,
+      pendingWakeRevision: 0,
+      programRef: undefined,
+      deferredRelease: false,
+    },
+  ];
   private readonly _scratchReduceDispatches: {
     state: ModelGpuTransformState;
     isInit: boolean;
@@ -217,16 +303,34 @@ export class GltfFeatureTransformPass {
     return p.modelIds === undefined || p.modelIds.includes(modelId);
   }
 
-  /** Compile and activate a stateless custom WGSL FeatureTransformProgram for glTF models atomically. */
+  inspectCustomProgram(programId = 0): FeatureTransformProgramRuntimeSnapshot | null {
+    const p = this._customProgram;
+    if (this._destroyed || p === undefined) {
+      return null;
+    }
+    return Object.freeze({
+      id: programId,
+      label: p.id,
+      mode: p.mode,
+      enabled: p.enabled,
+      paused: p.paused,
+      sleepState: p.sleepState,
+      simulationTick: p.simulationTick,
+      wakeRevision: p.wakeRevision,
+      activeCount: p.activeCount,
+      dispatchCount: p.dispatchCount,
+      refitCount: 0,
+    });
+  }
+
+  /** Compile and activate a stateless or stateful custom WGSL FeatureTransformProgram for glTF models atomically. */
   async setCustomProgram(options: NormalizedFeatureTransformProgramOptions): Promise<void> {
     if (this._destroyed) {
       throw new Error('GltfFeatureTransformPass is destroyed.');
     }
-    const compiled = await compileFeatureTransformProgram(
-      this._backend,
-      this._customComputeLayout,
-      options
-    );
+    const targetLayout =
+      options.mode === 'stateful' ? this._customStatefulLayout : this._customComputeLayout;
+    const compiled = await compileFeatureTransformProgram(this._backend, targetLayout, options);
     if (this._destroyed) {
       return;
     }
@@ -248,30 +352,57 @@ export class GltfFeatureTransformPass {
     }
     this._customProgram = {
       id: options.id,
+      mode: options.mode,
       compiled,
       uniformBuffer,
       uniformLayout: options.uniformLayout,
+      stateVec4s: options.stateVec4s,
+      fixedStepSeconds: options.fixedStepSeconds,
+      maxSubSteps: options.maxSubSteps,
+      maxDeltaSeconds: options.maxDeltaSeconds,
+      autoSleep: options.autoSleep,
+      wakeOnUniformChange: options.wakeOnUniformChange,
       uniformBytes,
       uniformDirty: false,
       enabled: options.enabled,
+      paused: options.paused,
       originEcef: options.originEcef,
       boundsPolicy: options.boundsPolicy,
       modelIds: options.modelIds,
       timeSeconds: 0,
+      accumulatorSeconds: 0,
+      lastEncodeTimeMs: -1,
+      simulationTick: 0,
+      wakeRevision: 1,
+      sleepState: options.mode === 'stateful' ? 'preparing' : 'active',
+      activeCount: 0,
+      dispatchCount: 0,
+      framesSinceReadback: 0,
     };
     for (const state of this._models.values()) {
+      if (options.mode !== 'stateful' && state.stateBuffer !== undefined) {
+        this._pendingRelease.push(state.stateBuffer);
+        state.stateBuffer = undefined;
+        state.stateVec4s = 0;
+      }
+      state.stateInitialized = false;
+      state.stateReadSlot = 0;
+      state.stalePrev = false;
+      state.needsStatefulRepair = false;
       state.customComputeBindGroup = undefined;
+      state.cachedCustomStateBuffer = undefined;
       state.needsCompute = true;
     }
   }
 
-  /** Update active custom program uniforms, origin anchor, boundsPolicy, or enabled flag without WGSL recompilation. */
+  /** Update active custom program uniforms, origin anchor, boundsPolicy, or stateful controls without WGSL recompilation. */
   updateCustomProgram(patch: FeatureTransformProgramPatch): boolean {
     const p = this._customProgram;
     if (this._destroyed || p === undefined) {
       return false;
     }
     let changed = false;
+    let shouldWake = false;
     if (patch.uniformBytes !== undefined) {
       if (patch.uniformBytes.byteLength !== p.uniformLayout.byteLength) {
         throw new RangeError(
@@ -281,10 +412,22 @@ export class GltfFeatureTransformPass {
       p.uniformBytes.set(patch.uniformBytes);
       p.uniformDirty = true;
       changed = true;
+      if (p.mode === 'stateful' && p.wakeOnUniformChange) {
+        shouldWake = true;
+      }
     }
     if (patch.enabled !== undefined && patch.enabled !== p.enabled) {
       p.enabled = patch.enabled;
       changed = true;
+      if (p.mode === 'stateful') {
+        if (p.enabled) {
+          shouldWake = true;
+        } else {
+          for (const state of this._models.values()) {
+            state.needsCompute = true;
+          }
+        }
+      }
     }
     if (patch.originEcef !== undefined) {
       const nextOrigin = patch.originEcef === null ? undefined : patch.originEcef;
@@ -298,13 +441,64 @@ export class GltfFeatureTransformPass {
       if (!sameOrigin) {
         p.originEcef = nextOrigin;
         changed = true;
+        if (p.mode === 'stateful' && p.wakeOnUniformChange) {
+          shouldWake = true;
+        }
       }
     }
     if (patch.boundsPolicy !== undefined) {
       p.boundsPolicy = patch.boundsPolicy;
       changed = true;
     }
-    if (changed) {
+    if (patch.paused !== undefined && patch.paused !== p.paused) {
+      p.paused = patch.paused;
+      changed = true;
+      if (p.mode === 'stateful') {
+        if (p.paused) {
+          for (const state of this._models.values()) {
+            if ((p.modelIds === undefined || p.modelIds.includes(state.modelId)) && state.stalePrev) {
+              state.needsStatefulRepair = true;
+            }
+          }
+        } else {
+          p.lastEncodeTimeMs = -1;
+        }
+      }
+    }
+    if (patch.wake === true && p.mode === 'stateful') {
+      shouldWake = true;
+      changed = true;
+    }
+    if (patch.resetState === true && p.mode === 'stateful') {
+      p.wakeRevision++;
+      p.simulationTick = 0;
+      p.timeSeconds = 0;
+      p.accumulatorSeconds = 0;
+      p.lastEncodeTimeMs = -1;
+      p.sleepState = 'preparing';
+      p.activeCount = 0;
+      p.framesSinceReadback = 0;
+      for (const state of this._models.values()) {
+        if (p.modelIds === undefined || p.modelIds.includes(state.modelId)) {
+          state.stateInitialized = false;
+          state.stateReadSlot = 0;
+          state.stalePrev = false;
+          state.needsStatefulRepair = false;
+          state.needsCompute = true;
+        }
+      }
+      changed = true;
+      shouldWake = false;
+    }
+    if (shouldWake && p.mode === 'stateful') {
+      p.wakeRevision++;
+      if (p.sleepState === 'sleeping' || p.sleepState === 'sleepPending') {
+        p.sleepState = 'active';
+      }
+      p.framesSinceReadback = 0;
+      p.lastEncodeTimeMs = -1;
+    }
+    if (changed && p.mode === 'stateless') {
       for (const state of this._models.values()) {
         if (p.modelIds === undefined || p.modelIds.includes(state.modelId)) {
           state.needsCompute = true;
@@ -321,7 +515,17 @@ export class GltfFeatureTransformPass {
     this._pendingRelease.push(this._customProgram.uniformBuffer);
     this._customProgram = undefined;
     for (const state of this._models.values()) {
+      if (state.stateBuffer !== undefined) {
+        this._pendingRelease.push(state.stateBuffer);
+        state.stateBuffer = undefined;
+        state.stateVec4s = 0;
+      }
+      state.stateInitialized = false;
+      state.stateReadSlot = 0;
+      state.stalePrev = false;
+      state.needsStatefulRepair = false;
       state.customComputeBindGroup = undefined;
+      state.cachedCustomStateBuffer = undefined;
       state.needsCompute = true;
     }
     return true;
@@ -359,13 +563,27 @@ export class GltfFeatureTransformPass {
       {
         binding: 0,
         visibility: STAGE_COMPUTE,
-        buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 64 },
+        buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 80 },
       },
       { binding: 1, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
       { binding: 2, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
       { binding: 3, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
       { binding: 4, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
       { binding: 5, visibility: STAGE_COMPUTE, buffer: { type: 'uniform' } },
+    ]);
+
+    this._customStatefulLayout = await layout([
+      {
+        binding: 0,
+        visibility: STAGE_COMPUTE,
+        buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 80 },
+      },
+      { binding: 1, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
+      { binding: 2, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
+      { binding: 3, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
+      { binding: 4, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
+      { binding: 5, visibility: STAGE_COMPUTE, buffer: { type: 'uniform' } },
+      { binding: 6, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
     ]);
 
     this._vertexLayout = await layout([
@@ -584,6 +802,11 @@ export class GltfFeatureTransformPass {
       lastUpX: 0,
       lastUpY: 0,
       lastUpZ: 1,
+      stateVec4s: 0,
+      stateInitialized: false,
+      stateReadSlot: 0,
+      stalePrev: false,
+      needsStatefulRepair: false,
     };
     this._models.set(modelId, state);
     this.syncDrawPositions(modelId);
@@ -717,6 +940,9 @@ export class GltfFeatureTransformPass {
     this._backend.releaseBufferResource(state.compFramesBuffer);
     this._backend.releaseBufferResource(state.transformTableBuffer);
     this._backend.releaseBufferResource(state.manualBuffer);
+    if (state.stateBuffer !== undefined) {
+      this._backend.releaseBufferResource(state.stateBuffer);
+    }
   }
 
   /** Invalidate model placement frames when configure({ modelMatrix, scale }) updates a glTF model. */
@@ -734,13 +960,21 @@ export class GltfFeatureTransformPass {
     explode: NormalizedModelExplodeOptions | undefined,
     originEcef: readonly [number, number, number],
     upEcef: readonly [number, number, number],
-    layerHeightScale: number
+    layerHeightScale: number,
+    nowMs = performance.now()
   ): boolean {
     if (this._destroyed || this._models.size === 0) {
       return false;
     }
     const device = this._backend.device;
     const safeLayerScale = Math.max(0.5, layerHeightScale);
+    const activeCustom =
+      this._customProgram !== undefined && this._customProgram.enabled ? this._customProgram : undefined;
+    const activeStateful = activeCustom !== undefined && activeCustom.mode === 'stateful' ? activeCustom : undefined;
+    const isModelStateful = (state: ModelGpuTransformState): boolean =>
+      activeStateful !== undefined &&
+      (activeStateful.modelIds === undefined || activeStateful.modelIds.includes(state.modelId));
+
     const explodeEnabled = explode !== undefined && explode.enabled;
     const explodeMode = explodeEnabled ? explode.mode : '';
     const explodeProgress = explodeEnabled ? explode.progress : 0;
@@ -790,18 +1024,82 @@ export class GltfFeatureTransformPass {
       this._lastExplodeOriginZ = originEcef[2];
       this._lastExplodeModelIds = explodeIds === undefined ? undefined : explodeIds.slice();
       for (const state of this._models.values()) {
-        state.needsCompute = true;
+        if (!isModelStateful(state)) {
+          state.needsCompute = true;
+        }
       }
     }
 
-    const activeCustom =
-      this._customProgram !== undefined && this._customProgram.enabled ? this._customProgram : undefined;
     const effectiveOriginEcef = activeCustom?.originEcef ?? originEcef;
 
     const toReduce = this._scratchToReduce;
     const toCompute = this._scratchToCompute;
+    const statefulJobs = this._scratchStatefulJobs;
+    const statefulStepModels = this._scratchStatefulStepModels;
     toReduce.length = 0;
     toCompute.length = 0;
+    statefulJobs.length = 0;
+    statefulStepModels.length = 0;
+
+    let statefulSubSteps = 0;
+    let nextStatefulAccum = 0;
+    let nextStatefulTime = 0;
+    let nextStatefulTick = 0;
+    let nextStatefulLastMs = -1;
+    let nextStatefulSleep: FeatureTransformSleepState = 'active';
+    let nextStatefulFramesSinceRb = 0;
+    let anyStatefulUninit = false;
+    let hasInitializedStatefulModel = false;
+    let hasAnyStatefulModel = false;
+
+    if (activeStateful !== undefined) {
+      nextStatefulAccum = activeStateful.accumulatorSeconds;
+      nextStatefulTime = activeStateful.timeSeconds;
+      nextStatefulTick = activeStateful.simulationTick;
+      nextStatefulLastMs = activeStateful.lastEncodeTimeMs;
+      nextStatefulSleep = activeStateful.sleepState;
+      nextStatefulFramesSinceRb = activeStateful.framesSinceReadback;
+      for (const state of this._models.values()) {
+        if (!isModelStateful(state)) {
+          continue;
+        }
+        hasAnyStatefulModel = true;
+        const requiredBytes = 16 + 2 * state.localCount * activeStateful.stateVec4s * 16;
+        if (state.stateBuffer === undefined || state.stateVec4s !== activeStateful.stateVec4s) {
+          if (state.stateBuffer !== undefined) {
+            this._pendingRelease.push(state.stateBuffer);
+          }
+          state.stateBuffer = this._backend.createBufferResource({
+            label: `gltf stateful feature state m${state.modelId}`,
+            size: requiredBytes,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+          });
+          state.stateVec4s = activeStateful.stateVec4s;
+          state.stateInitialized = false;
+          state.stateReadSlot = 0;
+          state.customComputeBindGroup = undefined;
+          state.cachedCustomStateBuffer = undefined;
+        }
+        if (!state.stateInitialized) {
+          anyStatefulUninit = true;
+        } else {
+          hasInitializedStatefulModel = true;
+        }
+      }
+      if (hasInitializedStatefulModel && !activeStateful.paused && activeStateful.sleepState !== 'sleeping') {
+        const rawDt =
+          activeStateful.lastEncodeTimeMs < 0
+            ? activeStateful.fixedStepSeconds
+            : Math.min(
+                activeStateful.maxDeltaSeconds,
+                Math.max(0, (nowMs - activeStateful.lastEncodeTimeMs) / 1000)
+              );
+        nextStatefulAccum = activeStateful.accumulatorSeconds + rawDt;
+        const rawSteps = Math.floor(nextStatefulAccum / activeStateful.fixedStepSeconds);
+        statefulSubSteps = Math.min(activeStateful.maxSubSteps, Math.max(0, rawSteps));
+        nextStatefulLastMs = nowMs;
+      }
+    }
 
     for (const state of this._models.values()) {
       if (
@@ -821,18 +1119,33 @@ export class GltfFeatureTransformPass {
         state.lastUpX = upEcef[0];
         state.lastUpY = upEcef[1];
         state.lastUpZ = upEcef[2];
-        state.needsCompute = true;
+        if (!isModelStateful(state)) {
+          state.needsCompute = true;
+        }
       }
       if (!state.boundsReduced) {
         toReduce.push(state);
       }
-      if (!state.boundsReduced || state.needsCompute) {
+      if (isModelStateful(state)) {
+        const p = activeStateful!;
+        if (!state.stateInitialized) {
+          statefulJobs.push({ state, op: 'init' });
+        } else if (!p.paused && p.sleepState !== 'sleeping' && statefulSubSteps > 0) {
+          statefulJobs.push({ state, op: 'step' });
+          statefulStepModels.push(state);
+        } else if (state.stalePrev || state.needsStatefulRepair) {
+          statefulJobs.push({ state, op: 'repair' });
+        }
+      } else if (!state.boundsReduced || state.needsCompute) {
         toCompute.push(state);
       }
     }
 
     const reduceCommits: ModelGpuTransformState[] = [];
     const computeCommits: { state: ModelGpuTransformState; nextWriteParity: 0 | 1 }[] = [];
+    const statefulModelCommits: PendingGltfStatefulModelCommit[] = [];
+    let statefulProgramCommit: PendingGltfStatefulProgramCommit | undefined;
+    let statelessDispatchDelta = 0;
 
     // 1. One-time GPU per-feature bounds/centroid reduction per newly active glTF model (unbounded, transactional).
     if (toReduce.length > 0) {
@@ -904,16 +1217,42 @@ export class GltfFeatureTransformPass {
       dispatches.length = 0;
     }
 
-    if (toCompute.length === 0) {
+    const totalComputeSlices = toCompute.length + statefulJobs.length;
+    if (totalComputeSlices === 0) {
+      if (
+        activeStateful !== undefined &&
+        hasAnyStatefulModel &&
+        !activeStateful.paused &&
+        activeStateful.sleepState !== 'sleeping'
+      ) {
+        statefulProgramCommit = {
+          program: activeStateful,
+          nextAccumulatorSeconds: nextStatefulAccum,
+          nextLastEncodeTimeMs: nextStatefulLastMs,
+          nextTimeSeconds: nextStatefulTime,
+          nextSimulationTick: nextStatefulTick,
+          nextSleepState: nextStatefulSleep,
+          nextFramesSinceReadback: nextStatefulFramesSinceRb,
+          dispatchDelta: 0,
+        };
+      }
       this._pendingCommit =
-        reduceCommits.length > 0 ? { reduceCommits, computeCommits } : undefined;
+        reduceCommits.length > 0 || statefulProgramCommit !== undefined
+          ? {
+              reduceCommits,
+              computeCommits,
+              statelessDispatchDelta: 0,
+              statefulModelCommits,
+              statefulProgramCommit,
+            }
+          : undefined;
       toReduce.length = 0;
       return false;
     }
 
     // 2. Compute per-feature 3x4 affine matrices on GPU (unbounded, transactional; reuses Nanite compute kernel).
     const strideWords = UNIFORM_STRIDE / 4;
-    this._ensureComputeUniformCapacity(toCompute.length);
+    this._ensureComputeUniformCapacity(totalComputeSlices);
     const explodeActive = explode !== undefined && explode.enabled;
     const modeIdx = explodeActive ? explodeModeIndex(explode.mode) : 0;
     const progress = explodeActive ? explode.progress : 0;
@@ -925,6 +1264,7 @@ export class GltfFeatureTransformPass {
       const state = toCompute[i]!;
       const modelCustom =
         activeCustom !== undefined &&
+        activeCustom.mode === 'stateless' &&
         (activeCustom.modelIds === undefined || activeCustom.modelIds.includes(state.modelId));
       const modelExplodes =
         !modelCustom &&
@@ -952,6 +1292,11 @@ export class GltfFeatureTransformPass {
         this._computeUniformFloats[w + 13] = 0;
         this._computeUniformFloats[w + 14] = 0;
         this._computeUniformWords[w + 15] = 0;
+        this._computeUniformWords[w + 16] = 0;
+        this._computeUniformWords[w + 17] = 0;
+        this._computeUniformWords[w + 18] = 0;
+        this._computeUniformWords[w + 19] = 0;
+        statelessDispatchDelta++;
       } else {
         const flags =
           (writeParity & 1) |
@@ -976,6 +1321,95 @@ export class GltfFeatureTransformPass {
 
       computeCommits.push({ state, nextWriteParity: writeParity });
     }
+
+    let didStatefulInit = false;
+    let didStatefulStep = false;
+    let statefulStepTargetTick = activeStateful !== undefined ? activeStateful.simulationTick : 0;
+    if (activeStateful !== undefined && statefulStepModels.length > 0 && statefulSubSteps > 0) {
+      didStatefulStep = true;
+      statefulStepTargetTick = activeStateful.simulationTick + statefulSubSteps;
+    }
+
+    for (let j = 0; j < statefulJobs.length; j++) {
+      const job = statefulJobs[j]!;
+      const state = job.state;
+      const p = activeStateful!;
+      const w = (toCompute.length + j) * strideWords;
+      this._computeUniformWords[w] = state.localCount >>> 0;
+      this._computeUniformWords[w + 1] = 0;
+      this._computeUniformWords[w + 2] = 0;
+      this._computeUniformWords[w + 8] = state.modelId >>> 0;
+      this._computeUniformWords[w + 9] = state.hasManualOverrides ? 1 : 0;
+      this._computeUniformWords[w + 10] = state.draws.length >>> 0;
+      this._computeUniformWords[w + 11] = 1;
+      this._computeUniformFloats[w + 12] = 0;
+      this._computeUniformFloats[w + 13] = 0;
+      this._computeUniformFloats[w + 14] = 0;
+      this._computeUniformWords[w + 15] = 0;
+
+      if (job.op === 'init') {
+        didStatefulInit = true;
+        this._computeUniformWords[w + 3] = (0 | 2 | 4 | 8) >>> 0;
+        this._computeUniformFloats[w + 4] = 0;
+        this._computeUniformFloats[w + 5] = 0;
+        this._computeUniformFloats[w + 6] = safeLayerScale;
+        this._computeUniformFloats[w + 7] = 0;
+        this._computeUniformWords[w + 16] = 0;
+        this._computeUniformWords[w + 17] = 0;
+        this._computeUniformWords[w + 18] = p.wakeRevision >>> 0;
+        this._computeUniformWords[w + 19] = 0;
+        statefulModelCommits.push({
+          state,
+          nextStateInitialized: true,
+          nextStateReadSlot: 0,
+          nextWriteParity: 0,
+          nextStalePrev: false,
+          nextNeedsStatefulRepair: false,
+        });
+      } else if (job.op === 'step') {
+        const writeBoth = !state.hasWrittenOnce;
+        const writeParity: 0 | 1 = writeBoth ? 0 : state.writeParity === 0 ? 1 : 0;
+        const readSlot = state.stateReadSlot;
+        const nextReadSlot: 0 | 1 = readSlot === 0 ? 1 : 0;
+        this._computeUniformWords[w + 3] = ((writeParity & 1) | 2 | (writeBoth ? 4 : 0) | 8) >>> 0;
+        this._computeUniformFloats[w + 4] = p.timeSeconds;
+        this._computeUniformFloats[w + 5] = p.fixedStepSeconds;
+        this._computeUniformFloats[w + 6] = safeLayerScale;
+        this._computeUniformFloats[w + 7] = 0;
+        this._computeUniformWords[w + 16] = readSlot >>> 0;
+        this._computeUniformWords[w + 17] = statefulSubSteps >>> 0;
+        this._computeUniformWords[w + 18] = p.wakeRevision >>> 0;
+        this._computeUniformWords[w + 19] = statefulStepTargetTick >>> 0;
+        statefulModelCommits.push({
+          state,
+          nextStateInitialized: true,
+          nextStateReadSlot: nextReadSlot,
+          nextWriteParity: writeParity,
+          nextStalePrev: !writeBoth,
+          nextNeedsStatefulRepair: false,
+        });
+      } else {
+        const activeParity = state.writeParity;
+        this._computeUniformWords[w + 3] = (activeParity | 2 | 4) >>> 0;
+        this._computeUniformFloats[w + 4] = p.timeSeconds;
+        this._computeUniformFloats[w + 5] = 0;
+        this._computeUniformFloats[w + 6] = safeLayerScale;
+        this._computeUniformFloats[w + 7] = 0;
+        this._computeUniformWords[w + 16] = state.stateReadSlot >>> 0;
+        this._computeUniformWords[w + 17] = 0;
+        this._computeUniformWords[w + 18] = p.wakeRevision >>> 0;
+        this._computeUniformWords[w + 19] = p.simulationTick >>> 0;
+        statefulModelCommits.push({
+          state,
+          nextStateInitialized: true,
+          nextStateReadSlot: state.stateReadSlot,
+          nextWriteParity: activeParity,
+          nextStalePrev: false,
+          nextNeedsStatefulRepair: false,
+        });
+      }
+    }
+
     if (activeCustom !== undefined && activeCustom.uniformDirty) {
       device.queue.writeBuffer(
         activeCustom.uniformBuffer,
@@ -991,85 +1425,229 @@ export class GltfFeatureTransformPass {
       0,
       this._computeUniformWords,
       0,
-      toCompute.length * strideWords
+      totalComputeSlices * strideWords
     );
 
-    const matPass = encoder.beginComputePass({ label: 'gltf.featureTransformCompute' });
-    let boundMatPipe: GPUComputePipeline | undefined;
-    for (let i = 0; i < toCompute.length; i++) {
-      const state = toCompute[i]!;
-      const modelCustom =
-        activeCustom !== undefined &&
-        (activeCustom.modelIds === undefined || activeCustom.modelIds.includes(state.modelId));
-      if (modelCustom) {
-        const customPipe = activeCustom!.compiled.pipeline;
-        if (boundMatPipe !== customPipe) {
-          matPass.setPipeline(customPipe);
-          boundMatPipe = customPipe;
+    if (toCompute.length > 0) {
+      const matPass = encoder.beginComputePass({ label: 'gltf.featureTransformCompute' });
+      let boundMatPipe: GPUComputePipeline | undefined;
+      for (let i = 0; i < toCompute.length; i++) {
+        const state = toCompute[i]!;
+        const modelCustom =
+          activeCustom !== undefined &&
+          activeCustom.mode === 'stateless' &&
+          (activeCustom.modelIds === undefined || activeCustom.modelIds.includes(state.modelId));
+        if (modelCustom) {
+          const customPipe = activeCustom!.compiled.pipeline;
+          if (boundMatPipe !== customPipe) {
+            matPass.setPipeline(customPipe);
+            boundMatPipe = customPipe;
+          }
+          if (
+            state.customComputeBindGroup === undefined ||
+            state.cachedCustomManualBuffer !== state.manualBuffer ||
+            state.cachedCustomUniformBuffer !== this._computeUniformBuffer ||
+            state.cachedCustomUserUniformBuffer !== activeCustom!.uniformBuffer ||
+            state.cachedCustomPipeline !== customPipe
+          ) {
+            state.customComputeBindGroup = device.createBindGroup({
+              layout: this._customComputeLayout.layout,
+              entries: [
+                { binding: 0, resource: { buffer: this._computeUniformBuffer, offset: 0, size: 80 } },
+                { binding: 1, resource: { buffer: state.boundsBuffer } },
+                { binding: 2, resource: { buffer: state.compFramesBuffer } },
+                { binding: 3, resource: { buffer: state.manualBuffer } },
+                { binding: 4, resource: { buffer: state.transformTableBuffer } },
+                {
+                  binding: 5,
+                  resource: {
+                    buffer: activeCustom!.uniformBuffer,
+                    offset: 0,
+                    size: activeCustom!.uniformLayout.byteLength,
+                  },
+                },
+              ],
+            });
+            state.cachedCustomManualBuffer = state.manualBuffer;
+            state.cachedCustomUniformBuffer = this._computeUniformBuffer;
+            state.cachedCustomUserUniformBuffer = activeCustom!.uniformBuffer;
+            state.cachedCustomPipeline = customPipe;
+          }
+          matPass.setBindGroup(0, state.customComputeBindGroup, [i * UNIFORM_STRIDE]);
+          matPass.dispatchWorkgroups(Math.ceil(state.localCount / 64), 1, 1);
+        } else {
+          const builtinPipe = this._computeTransformsPipeline.pipeline!;
+          if (boundMatPipe !== builtinPipe) {
+            matPass.setPipeline(builtinPipe);
+            boundMatPipe = builtinPipe;
+          }
+          if (
+            state.computeBindGroup === undefined ||
+            state.cachedManualBuffer !== state.manualBuffer ||
+            state.cachedComputeUniformBuffer !== this._computeUniformBuffer
+          ) {
+            state.computeBindGroup = device.createBindGroup({
+              layout: this._computeLayout.layout,
+              entries: [
+                { binding: 0, resource: { buffer: this._computeUniformBuffer, offset: 0, size: 64 } },
+                { binding: 1, resource: { buffer: state.boundsBuffer } },
+                { binding: 2, resource: { buffer: state.compFramesBuffer } },
+                { binding: 3, resource: { buffer: state.manualBuffer } },
+                { binding: 4, resource: { buffer: state.transformTableBuffer } },
+              ],
+            });
+            state.cachedManualBuffer = state.manualBuffer;
+            state.cachedComputeUniformBuffer = this._computeUniformBuffer;
+          }
+          matPass.setBindGroup(0, state.computeBindGroup, [i * UNIFORM_STRIDE]);
+          matPass.dispatchWorkgroups(Math.ceil(state.localCount / 64), 1, 1);
         }
+      }
+      matPass.end();
+    }
+
+    if (activeStateful !== undefined && statefulJobs.length > 0) {
+      const p = activeStateful;
+      const getStatefulBindGroup = (state: ModelGpuTransformState): GPUBindGroup => {
+        const stateBuf = state.stateBuffer!;
         if (
           state.customComputeBindGroup === undefined ||
           state.cachedCustomManualBuffer !== state.manualBuffer ||
           state.cachedCustomUniformBuffer !== this._computeUniformBuffer ||
-          state.cachedCustomUserUniformBuffer !== activeCustom!.uniformBuffer ||
-          state.cachedCustomPipeline !== customPipe
+          state.cachedCustomUserUniformBuffer !== p.uniformBuffer ||
+          state.cachedCustomStateBuffer !== stateBuf ||
+          state.cachedCustomPipeline !== p.compiled.pipeline
         ) {
           state.customComputeBindGroup = device.createBindGroup({
-            layout: this._customComputeLayout.layout,
+            layout: this._customStatefulLayout.layout,
             entries: [
-              { binding: 0, resource: { buffer: this._computeUniformBuffer, offset: 0, size: 64 } },
+              { binding: 0, resource: { buffer: this._computeUniformBuffer, offset: 0, size: 80 } },
               { binding: 1, resource: { buffer: state.boundsBuffer } },
               { binding: 2, resource: { buffer: state.compFramesBuffer } },
               { binding: 3, resource: { buffer: state.manualBuffer } },
               { binding: 4, resource: { buffer: state.transformTableBuffer } },
               {
                 binding: 5,
-                resource: {
-                  buffer: activeCustom!.uniformBuffer,
-                  offset: 0,
-                  size: activeCustom!.uniformLayout.byteLength,
-                },
+                resource: { buffer: p.uniformBuffer, offset: 0, size: p.uniformLayout.byteLength },
               },
+              { binding: 6, resource: { buffer: stateBuf } },
             ],
           });
           state.cachedCustomManualBuffer = state.manualBuffer;
           state.cachedCustomUniformBuffer = this._computeUniformBuffer;
-          state.cachedCustomUserUniformBuffer = activeCustom!.uniformBuffer;
-          state.cachedCustomPipeline = customPipe;
+          state.cachedCustomUserUniformBuffer = p.uniformBuffer;
+          state.cachedCustomStateBuffer = stateBuf;
+          state.cachedCustomPipeline = p.compiled.pipeline;
         }
-        matPass.setBindGroup(0, state.customComputeBindGroup, [i * UNIFORM_STRIDE]);
-        matPass.dispatchWorkgroups(Math.ceil(state.localCount / 64), 1, 1);
-      } else {
-        const builtinPipe = this._computeTransformsPipeline.pipeline!;
-        if (boundMatPipe !== builtinPipe) {
-          matPass.setPipeline(builtinPipe);
-          boundMatPipe = builtinPipe;
-        }
-        if (
-          state.computeBindGroup === undefined ||
-          state.cachedManualBuffer !== state.manualBuffer ||
-          state.cachedComputeUniformBuffer !== this._computeUniformBuffer
-        ) {
-          state.computeBindGroup = device.createBindGroup({
-            layout: this._computeLayout.layout,
-            entries: [
-              { binding: 0, resource: { buffer: this._computeUniformBuffer, offset: 0, size: 64 } },
-              { binding: 1, resource: { buffer: state.boundsBuffer } },
-              { binding: 2, resource: { buffer: state.compFramesBuffer } },
-              { binding: 3, resource: { buffer: state.manualBuffer } },
-              { binding: 4, resource: { buffer: state.transformTableBuffer } },
-            ],
-          });
-          state.cachedManualBuffer = state.manualBuffer;
-          state.cachedComputeUniformBuffer = this._computeUniformBuffer;
-        }
-        matPass.setBindGroup(0, state.computeBindGroup, [i * UNIFORM_STRIDE]);
-        matPass.dispatchWorkgroups(Math.ceil(state.localCount / 64), 1, 1);
-      }
-    }
-    matPass.end();
+        return state.customComputeBindGroup;
+      };
 
-    // 3. Transform glTF vertex positions on GPU into per-draw storage+vertex buffers (unbounded).
+      for (let j = 0; j < statefulStepModels.length; j++) {
+        encoder.clearBuffer(statefulStepModels[j]!.stateBuffer!, 0, 4);
+      }
+
+      if (didStatefulInit) {
+        const initPass = encoder.beginComputePass({ label: 'gltf.statefulFeatureInit' });
+        initPass.setPipeline(p.compiled.initPipeline!);
+        for (let j = 0; j < statefulJobs.length; j++) {
+          const job = statefulJobs[j]!;
+          if (job.op !== 'init') {
+            continue;
+          }
+          initPass.setBindGroup(0, getStatefulBindGroup(job.state), [(toCompute.length + j) * UNIFORM_STRIDE]);
+          initPass.dispatchWorkgroups(Math.ceil(job.state.localCount / 64), 1, 1);
+        }
+        initPass.end();
+      }
+
+      if (didStatefulStep) {
+        const stepPass = encoder.beginComputePass({ label: 'gltf.statefulFeatureStep' });
+        stepPass.setPipeline(p.compiled.pipeline);
+        for (let j = 0; j < statefulJobs.length; j++) {
+          const job = statefulJobs[j]!;
+          if (job.op !== 'step') {
+            continue;
+          }
+          stepPass.setBindGroup(0, getStatefulBindGroup(job.state), [(toCompute.length + j) * UNIFORM_STRIDE]);
+          stepPass.dispatchWorkgroups(Math.ceil(job.state.localCount / 64), 1, 1);
+        }
+        stepPass.end();
+      }
+
+      let hasRepair = false;
+      for (let j = 0; j < statefulJobs.length; j++) {
+        if (statefulJobs[j]!.op === 'repair') {
+          hasRepair = true;
+          break;
+        }
+      }
+      if (hasRepair) {
+        const repairPass = encoder.beginComputePass({ label: 'gltf.statefulFeatureRepair' });
+        repairPass.setPipeline(p.compiled.repairPipeline!);
+        for (let j = 0; j < statefulJobs.length; j++) {
+          const job = statefulJobs[j]!;
+          if (job.op !== 'repair') {
+            continue;
+          }
+          repairPass.setBindGroup(0, getStatefulBindGroup(job.state), [(toCompute.length + j) * UNIFORM_STRIDE]);
+          repairPass.dispatchWorkgroups(Math.ceil(job.state.localCount / 64), 1, 1);
+        }
+        repairPass.end();
+      }
+
+      let encodedReadback = false;
+      if (
+        didStatefulStep &&
+        p.autoSleep &&
+        !anyStatefulUninit &&
+        (p.framesSinceReadback >= 1 || p.sleepState === 'sleepPending')
+      ) {
+        const slot = this._readbackSlots.find((s) => s.state === 'idle');
+        if (slot !== undefined) {
+          const modelCount = statefulStepModels.length;
+          if (slot.buffer === undefined || slot.capacityModels < modelCount) {
+            if (slot.buffer !== undefined) {
+              this._pendingRelease.push(slot.buffer);
+            }
+            const nextCap = Math.max(4, modelCount);
+            slot.buffer = this._backend.createBufferResource({
+              label: 'gltf stateful activeCount readback',
+              size: nextCap * 16,
+              usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+            });
+            slot.capacityModels = nextCap;
+          }
+          for (let k = 0; k < modelCount; k++) {
+            encoder.copyBufferToBuffer(statefulStepModels[k]!.stateBuffer!, 0, slot.buffer, k * 16, 16);
+          }
+          slot.state = 'encoded';
+          slot.modelCount = modelCount;
+          slot.pendingWakeRevision = p.wakeRevision;
+          slot.programRef = p;
+          encodedReadback = true;
+        }
+      }
+
+      const nextSleep: FeatureTransformSleepState =
+        p.sleepState === 'preparing' && (didStatefulInit || didStatefulStep) ? 'active' : p.sleepState;
+      statefulProgramCommit = {
+        program: p,
+        nextAccumulatorSeconds: didStatefulStep
+          ? Math.max(0, nextStatefulAccum - statefulSubSteps * p.fixedStepSeconds)
+          : nextStatefulAccum,
+        nextLastEncodeTimeMs:
+          !p.paused && p.sleepState !== 'sleeping' ? nextStatefulLastMs : p.lastEncodeTimeMs,
+        nextTimeSeconds: didStatefulStep
+          ? p.timeSeconds + statefulSubSteps * p.fixedStepSeconds
+          : p.timeSeconds,
+        nextSimulationTick: didStatefulStep ? statefulStepTargetTick : p.simulationTick,
+        nextSleepState: nextSleep,
+        nextFramesSinceReadback: encodedReadback ? 0 : didStatefulStep ? p.framesSinceReadback + 1 : p.framesSinceReadback,
+        dispatchDelta: statefulJobs.length,
+      };
+    }
+
+    // 3. Transform glTF vertex positions on GPU only for models whose current matrix updated (skip pure 'repair').
     const drawJobs = this._scratchDrawJobs;
     drawJobs.length = 0;
     for (let i = 0; i < toCompute.length; i++) {
@@ -1078,63 +1656,82 @@ export class GltfFeatureTransformPass {
         drawJobs.push({ state, db: state.draws[d]! });
       }
     }
-    this._ensureVertexUniformCapacity(drawJobs.length);
-    for (let i = 0; i < drawJobs.length; i++) {
-      const { state, db } = drawJobs[i]!;
-      const w = i * strideWords;
-      this._vertexUniformWords[w] = db.draw.geometry.vertexCount >>> 0;
-      this._vertexUniformWords[w + 1] = state.localCount >>> 0;
-      this._vertexUniformWords[w + 2] = db.drawIndex >>> 0;
-      this._vertexUniformWords[w + 3] = db.hasVertexLocalIds ? 1 : 0;
-      this._vertexUniformWords[w + 4] = db.constLocalId >>> 0;
-      this._vertexUniformWords[w + 5] = 0; // matBase = 0 in transformTableBuffer
-      this._vertexUniformWords[w + 6] = 0;
-      this._vertexUniformWords[w + 7] = 0;
-    }
-    device.queue.writeBuffer(
-      this._vertexUniformBuffer,
-      0,
-      this._vertexUniformWords,
-      0,
-      drawJobs.length * strideWords
-    );
-
-    const vtxPass = encoder.beginComputePass({ label: 'gltf.featureVertexTransform' });
-    vtxPass.setPipeline(this._transformVerticesPipeline.pipeline!);
-    for (let i = 0; i < drawJobs.length; i++) {
-      const { state, db } = drawJobs[i]!;
-      if (
-        db.vertexBindGroup === undefined ||
-        db.cachedVertexUniformBuffer !== this._vertexUniformBuffer
-      ) {
-        db.vertexBindGroup = device.createBindGroup({
-          layout: this._vertexLayout.layout,
-          entries: [
-            { binding: 0, resource: { buffer: this._vertexUniformBuffer, offset: 0, size: 32 } },
-            { binding: 1, resource: { buffer: db.draw.geometry.positions } },
-            { binding: 2, resource: { buffer: db.vertexLocalIdsBuffer ?? this._dummyU32Buffer } },
-            { binding: 3, resource: { buffer: state.transformTableBuffer } },
-            { binding: 4, resource: { buffer: db.dstPositions } },
-          ],
-        });
-        db.cachedVertexUniformBuffer = this._vertexUniformBuffer;
-      }
-      vtxPass.setBindGroup(0, db.vertexBindGroup, [i * UNIFORM_STRIDE]);
-      const vc = db.draw.geometry.vertexCount;
-      if (vc > 0) {
-        vtxPass.dispatchWorkgroups(Math.ceil(vc / 64), 1, 1);
+    for (let j = 0; j < statefulJobs.length; j++) {
+      const job = statefulJobs[j]!;
+      if (job.op === 'init' || job.op === 'step') {
+        for (let d = 0; d < job.state.draws.length; d++) {
+          drawJobs.push({ state: job.state, db: job.state.draws[d]! });
+        }
       }
     }
-    vtxPass.end();
+    if (drawJobs.length > 0) {
+      this._ensureVertexUniformCapacity(drawJobs.length);
+      for (let i = 0; i < drawJobs.length; i++) {
+        const { state, db } = drawJobs[i]!;
+        const w = i * strideWords;
+        this._vertexUniformWords[w] = db.draw.geometry.vertexCount >>> 0;
+        this._vertexUniformWords[w + 1] = state.localCount >>> 0;
+        this._vertexUniformWords[w + 2] = db.drawIndex >>> 0;
+        this._vertexUniformWords[w + 3] = db.hasVertexLocalIds ? 1 : 0;
+        this._vertexUniformWords[w + 4] = db.constLocalId >>> 0;
+        this._vertexUniformWords[w + 5] = 0; // matBase = 0 in transformTableBuffer
+        this._vertexUniformWords[w + 6] = 0;
+        this._vertexUniformWords[w + 7] = 0;
+      }
+      device.queue.writeBuffer(
+        this._vertexUniformBuffer,
+        0,
+        this._vertexUniformWords,
+        0,
+        drawJobs.length * strideWords
+      );
 
-    this._pendingCommit = { reduceCommits, computeCommits };
+      const vtxPass = encoder.beginComputePass({ label: 'gltf.featureVertexTransform' });
+      vtxPass.setPipeline(this._transformVerticesPipeline.pipeline!);
+      for (let i = 0; i < drawJobs.length; i++) {
+        const { state, db } = drawJobs[i]!;
+        if (
+          db.vertexBindGroup === undefined ||
+          db.cachedVertexUniformBuffer !== this._vertexUniformBuffer
+        ) {
+          db.vertexBindGroup = device.createBindGroup({
+            layout: this._vertexLayout.layout,
+            entries: [
+              { binding: 0, resource: { buffer: this._vertexUniformBuffer, offset: 0, size: 32 } },
+              { binding: 1, resource: { buffer: db.draw.geometry.positions } },
+              { binding: 2, resource: { buffer: db.vertexLocalIdsBuffer ?? this._dummyU32Buffer } },
+              { binding: 3, resource: { buffer: state.transformTableBuffer } },
+              { binding: 4, resource: { buffer: db.dstPositions } },
+            ],
+          });
+          db.cachedVertexUniformBuffer = this._vertexUniformBuffer;
+        }
+        vtxPass.setBindGroup(0, db.vertexBindGroup, [i * UNIFORM_STRIDE]);
+        const vc = db.draw.geometry.vertexCount;
+        if (vc > 0) {
+          vtxPass.dispatchWorkgroups(Math.ceil(vc / 64), 1, 1);
+        }
+      }
+      vtxPass.end();
+    }
+
+    const anyMoved = drawJobs.length > 0;
+    this._pendingCommit = {
+      reduceCommits,
+      computeCommits,
+      statelessDispatchDelta,
+      statefulModelCommits,
+      statefulProgramCommit,
+    };
     drawJobs.length = 0;
     toReduce.length = 0;
     toCompute.length = 0;
-    return true;
+    statefulJobs.length = 0;
+    statefulStepModels.length = 0;
+    return anyMoved;
   }
 
-  /** Commit or roll back encoded glTF reduction/parity state once frame submission settles. */
+  /** Commit or roll back encoded glTF reduction/parity/stateful simulation state once frame submission settles. */
   settle(submitted = true): void {
     const commit = this._pendingCommit;
     this._pendingCommit = undefined;
@@ -1148,6 +1745,43 @@ export class GltfFeatureTransformPass {
         c.state.hasWrittenOnce = true;
         c.state.needsCompute = false;
       }
+      for (let i = 0; i < commit.statefulModelCommits.length; i++) {
+        const s = commit.statefulModelCommits[i]!;
+        s.state.stateInitialized = s.nextStateInitialized;
+        s.state.stateReadSlot = s.nextStateReadSlot;
+        s.state.writeParity = s.nextWriteParity;
+        s.state.hasWrittenOnce = true;
+        s.state.stalePrev = s.nextStalePrev;
+        s.state.needsStatefulRepair = s.nextNeedsStatefulRepair;
+        s.state.needsCompute = false;
+      }
+      if (this._customProgram !== undefined && commit.statelessDispatchDelta > 0) {
+        this._customProgram.dispatchCount += commit.statelessDispatchDelta;
+      }
+      const sp = commit.statefulProgramCommit;
+      if (sp !== undefined && this._customProgram === sp.program) {
+        sp.program.accumulatorSeconds = sp.nextAccumulatorSeconds;
+        sp.program.lastEncodeTimeMs = sp.nextLastEncodeTimeMs;
+        sp.program.timeSeconds = sp.nextTimeSeconds;
+        sp.program.simulationTick = sp.nextSimulationTick;
+        sp.program.sleepState = sp.nextSleepState;
+        sp.program.framesSinceReadback = sp.nextFramesSinceReadback;
+        sp.program.dispatchCount += sp.dispatchDelta;
+      }
+      for (let i = 0; i < this._readbackSlots.length; i++) {
+        const slot = this._readbackSlots[i]!;
+        if (slot.state === 'encoded' && slot.buffer !== undefined) {
+          this._startSleepReadback(slot);
+        }
+      }
+    } else if (!submitted) {
+      for (let i = 0; i < this._readbackSlots.length; i++) {
+        const slot = this._readbackSlots[i]!;
+        if (slot.state === 'encoded') {
+          slot.state = 'idle';
+          slot.programRef = undefined;
+        }
+      }
     }
     if ((submitted || this._destroyed) && this._pendingRelease.length > 0) {
       for (const buf of this._pendingRelease) {
@@ -1155,6 +1789,85 @@ export class GltfFeatureTransformPass {
       }
       this._pendingRelease.length = 0;
     }
+  }
+
+  private _startSleepReadback(slot: GltfSleepReadbackSlot): void {
+    const buffer = slot.buffer!;
+    const modelCount = slot.modelCount;
+    const expectedWakeRev = slot.pendingWakeRevision;
+    const progRef = slot.programRef;
+    slot.state = 'mapping';
+    const byteLen = modelCount * 16;
+    void buffer
+      .mapAsync(1 /* GPUMapMode.READ */, 0, byteLen)
+      .then(
+        () => {
+          let totalActive = 0;
+          try {
+            const words = new Uint32Array(buffer.getMappedRange(0, byteLen));
+            for (let k = 0; k < modelCount; k++) {
+              totalActive += words[k * 4]!;
+            }
+          } finally {
+            buffer.unmap();
+          }
+          if (
+            this._destroyed ||
+            progRef === undefined ||
+            this._customProgram !== progRef ||
+            progRef.mode !== 'stateful' ||
+            !progRef.enabled ||
+            progRef.paused ||
+            !progRef.autoSleep
+          ) {
+            return;
+          }
+          if (expectedWakeRev !== progRef.wakeRevision) {
+            return;
+          }
+          progRef.activeCount = totalActive;
+          let anyUninit = false;
+          for (const state of this._models.values()) {
+            if (
+              (progRef.modelIds === undefined || progRef.modelIds.includes(state.modelId)) &&
+              !state.stateInitialized
+            ) {
+              anyUninit = true;
+              break;
+            }
+          }
+          if (totalActive === 0 && !anyUninit) {
+            if (progRef.sleepState === 'active') {
+              progRef.sleepState = 'sleepPending';
+            } else if (progRef.sleepState === 'sleepPending') {
+              progRef.sleepState = 'sleeping';
+              for (const state of this._models.values()) {
+                if (
+                  (progRef.modelIds === undefined || progRef.modelIds.includes(state.modelId)) &&
+                  state.stalePrev
+                ) {
+                  state.needsStatefulRepair = true;
+                }
+              }
+            }
+          } else if (progRef.sleepState === 'sleepPending') {
+            progRef.sleepState = 'active';
+          }
+        },
+        () => {}
+      )
+      .finally(() => {
+        slot.state = 'idle';
+        slot.programRef = undefined;
+        if (slot.deferredRelease) {
+          slot.deferredRelease = false;
+          if (slot.buffer === buffer) {
+            slot.buffer = undefined;
+            slot.capacityModels = 0;
+          }
+          this._backend.releaseBufferResource(buffer);
+        }
+      });
   }
 
   private _ensureReduceUniformCapacity(required: number): void {
@@ -1223,6 +1936,19 @@ export class GltfFeatureTransformPass {
     for (const id of Array.from(this._models.keys())) {
       this.removeModel(id);
     }
+    for (let i = 0; i < this._readbackSlots.length; i++) {
+      const slot = this._readbackSlots[i]!;
+      if (slot.buffer !== undefined) {
+        if (slot.state === 'mapping') {
+          slot.deferredRelease = true;
+        } else {
+          this._pendingRelease.push(slot.buffer);
+          slot.buffer = undefined;
+          slot.capacityModels = 0;
+        }
+      }
+      slot.programRef = undefined;
+    }
     if (this._customProgram !== undefined) {
       this._pendingRelease.push(this._customProgram.uniformBuffer);
       this._customProgram = undefined;
@@ -1257,6 +1983,7 @@ export class GltfFeatureTransformPass {
   ): void {
     const slots = Math.max(1, state.draws.length);
     const data = new Float32Array(slots * COMP_FRAME_FLOATS);
+    const dataU32 = new Uint32Array(data.buffer);
     const origin = Cartesian3.fromElements(originEcef[0], originEcef[1], originEcef[2], this._tmpOrigin);
     const upLenRaw = Math.hypot(upEcef[0], upEcef[1], upEcef[2]);
     const ux = upLenRaw > 1e-9 ? upEcef[0] / upLenRaw : 0;
@@ -1277,7 +2004,8 @@ export class GltfFeatureTransformPass {
     }
 
     for (let i = 0; i < state.draws.length; i++) {
-      const m = state.draws[i]!.draw.world;
+      const drawHost = state.draws[i]!.draw;
+      const m = drawHost.world;
       Matrix4.getTranslation(m, this._tmpAnchor);
       Matrix4.getMatrix3(m, this._tmpMat3);
       Cartesian3.subtract(this._tmpAnchor, origin, this._tmpDelta);
@@ -1287,11 +2015,14 @@ export class GltfFeatureTransformPass {
       } catch {
         invOk = false;
       }
+      const isTranslucent =
+        drawHost.styleTranslucent === true ||
+        (drawHost.data.color !== undefined && drawHost.data.color[3] < 0.999);
       const base = i * COMP_FRAME_FLOATS;
       data[base] = this._tmpDelta.x;
       data[base + 1] = this._tmpDelta.y;
       data[base + 2] = this._tmpDelta.z;
-      data[base + 3] = 0;
+      dataU32[base + 3] = (isTranslucent ? FEATURE_MATERIAL_TRANSLUCENT : FEATURE_MATERIAL_OPAQUE) >>> 0;
       data[base + 4] = ux;
       data[base + 5] = uy;
       data[base + 6] = uz;

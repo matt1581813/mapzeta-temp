@@ -6,6 +6,12 @@ import {
   type FeatureTransformProgramOptions,
 } from '../shared/protocol/FeatureTransformProgramProtocol.js';
 import {
+  readFeatureFractureOptions,
+  type FeatureFractureOptions,
+  type FeatureFractureResult,
+  type FeatureFractureRuntimeSnapshot,
+} from '../shared/protocol/FeatureFractureProtocol.js';
+import {
   readModelExplodeOptions,
   readModelFeatureStyleEntries,
   readModelStyleTargets,
@@ -141,15 +147,74 @@ export class ModelCollectionHandle {
       this._bridge,
       id,
       normalized.id,
+      normalized.mode,
       normalized.uniformLayout,
       normalized.initialUniformBytes,
       normalized.originEcef,
       normalized.boundsPolicy,
       normalized.enabled,
+      normalized.paused,
       this._removeProgram
     );
     this._programs.set(id, handle);
     return handle;
+  }
+  /**
+   * Fracture a specific model feature, primitive, or component target in real time (Resource Worker slicing + GPU rigid-body physics).
+   */
+  async fractureFeature(
+    target: ModelStyleTarget,
+    options?: FeatureFractureOptions
+  ): Promise<FeatureFractureResult | null> {
+    this._bridge.requireLive();
+    const normalizedTargets = readModelStyleTargets([target]);
+    const normalizedOptions = readFeatureFractureOptions(options);
+    return await this._bridge.fractureModelFeature(normalizedTargets[0]!, normalizedOptions);
+  }
+  /**
+   * Pick at normalized canvas coordinates (u, v) in [0, 1] and immediately fracture the hit primitive or shard
+   * around the exact ray intersection point (supports secondary fracture on live shards).
+   */
+  async fractureAt(
+    u: number,
+    v: number,
+    options?: FeatureFractureOptions
+  ): Promise<FeatureFractureResult | null> {
+    this._bridge.requireLive();
+    if (
+      typeof u !== 'number' ||
+      !Number.isFinite(u) ||
+      u < 0 ||
+      u > 1 ||
+      typeof v !== 'number' ||
+      !Number.isFinite(v) ||
+      v < 0 ||
+      v > 1
+    ) {
+      throw new RangeError('fractureAt coordinates u/v must be finite numbers in [0, 1].');
+    }
+    const normalizedOptions = readFeatureFractureOptions(options);
+    return await this._bridge.fractureModelAt(u, v, normalizedOptions);
+  }
+  /**
+   * Clear all active fractures (or those belonging to one modelId) and restore hidden parent primitives.
+   */
+  async clearFractures(modelId?: number): Promise<void> {
+    this._bridge.requireLive();
+    if (modelId !== undefined && (!Number.isSafeInteger(modelId) || modelId < 1)) {
+      throw new RangeError('modelId must be a positive safe integer.');
+    }
+    await this._bridge.request({
+      type: 'clearModelFractures',
+      ...(modelId === undefined ? {} : { modelId }),
+    });
+  }
+  /**
+   * Inspect live Scene Worker fracture pool counts, active shards, and auto-sleep status.
+   */
+  async inspectFractures(): Promise<FeatureFractureRuntimeSnapshot> {
+    this._bridge.requireLive();
+    return await this._bridge.inspectModelFractures();
   }
   /**
    * @internal

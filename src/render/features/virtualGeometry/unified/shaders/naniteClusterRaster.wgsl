@@ -46,12 +46,12 @@ struct RasterFrame {
 
 struct RasterVertex {
   @builtin(position) position: vec4f,
-  @location(0) @interpolate(flat) color: vec4f,
+  @location(0) color: vec4f,
 }
 
 struct TemporalRasterVertex {
   @builtin(position) position: vec4f,
-  @location(0) @interpolate(flat) color: vec4f,
+  @location(0) color: vec4f,
   @location(1) currentClip: vec4f,
   @location(2) previousClip: vec4f,
 }
@@ -183,6 +183,68 @@ fn readLocalPosition(clusterWord: u32, hdr0: u32, localVertex: u32) -> vec3f {
   return vec3f(vec3i(ox + qx, oy + qy, oz + qz)) * scale;
 }
 
+fn readLocalNormal(clusterWord: u32, hdr0: u32, localVertex: u32) -> vec3f {
+  let normBits = (hdr0 >> 20u) & 0x1fu;
+  if (normBits == 0u) {
+    return vec3f(0.0, 0.0, 1.0);
+  }
+  let normalWordOffset = chunkBank[clusterWord + 6u];
+  let bitBase = localVertex * normBits * 2u;
+  let qx = readBits(clusterWord + normalWordOffset, bitBase, normBits);
+  let qy = readBits(clusterWord + normalWordOffset, bitBase + normBits, normBits);
+  let mask = (1u << normBits) - 1u;
+  let scale = 2.0 / f32(mask);
+  var x = f32(qx & mask) * scale - 1.0;
+  var y = f32(qy & mask) * scale - 1.0;
+  let z = 1.0 - abs(x) - abs(y);
+  let fold = clamp(-z, 0.0, 1.0);
+  x += select(fold, -fold, x >= 0.0);
+  y += select(fold, -fold, y >= 0.0);
+  let v = vec3f(x, y, z);
+  let len = length(v);
+  return select(vec3f(0.0, 0.0, 1.0), v / len, len > 1e-6);
+}
+
+fn shadeClusterArchitectural(
+  litBase: vec4f,
+  rawNormal: vec3f,
+  localPos: vec3f,
+  hdrScale: f32,
+  isGlass: bool
+) -> vec4f {
+  let nLen = length(rawNormal);
+  let n = select(vec3f(0.0, 0.0, 1.0), rawNormal / nLen, nLen > 1e-5);
+  let sunDir = normalize(vec3f(0.56, 0.38, 0.73));
+  let fillDir = normalize(vec3f(-0.62, -0.45, 0.38));
+  let viewProxy = normalize(vec3f(0.42, 0.42, 0.32));
+  let ndl = max(dot(n, sunDir), 0.0);
+  let ndf = max(dot(n, fillDir), 0.0);
+  let hemi = 0.5 + 0.5 * clamp(n.z, -1.0, 1.0);
+
+  if (isGlass) {
+    // Low-E coated curtain-wall glass: double-sided symmetric daylight & sky-gradient reflection + crisp sun specular.
+    let absNdl = abs(dot(n, sunDir));
+    let absNdf = abs(dot(n, fillDir));
+    let absNz = abs(n.z);
+    let skyT = clamp(0.42 + 0.36 * absNz + 0.10 * sin(localPos.z * 0.22), 0.0, 1.0);
+    let skyGrad = mix(vec3f(0.16, 0.32, 0.48), vec3f(0.46, 0.68, 0.88), skyT);
+    let fresnel = 0.22 + 0.52 * pow(1.0 - abs(clamp(dot(n, viewProxy), -1.0, 1.0)), 2.4);
+    let halfVec = normalize(sunDir + viewProxy);
+    let sunSpec = pow(max(abs(dot(n, halfVec)), 0.0), 48.0) * 0.48;
+    let glassLit = litBase.rgb * (0.72 + 0.34 * absNdl + 0.14 * absNdf) + (skyGrad * (fresnel * 0.50) + vec3f(1.0, 0.98, 0.94) * sunSpec) * hdrScale;
+    let outAlpha = clamp(litBase.a + fresnel * 0.14, 0.0, 0.90);
+    return vec4f(glassLit, outAlpha);
+  }
+
+  let sunTint = vec3f(1.06, 1.01, 0.94);
+  let skyTint = vec3f(0.76, 0.85, 0.98);
+  let groundTint = vec3f(0.58, 0.59, 0.62);
+  let diffuseLight = mix(groundTint, skyTint, hemi) * 0.52 + sunTint * (ndl * 0.58) + skyTint * (ndf * 0.18);
+  let halfVec = normalize(sunDir + viewProxy);
+  let spec = pow(max(dot(n, halfVec), 0.0), 28.0) * 0.09;
+  return vec4f(litBase.rgb * diffuseLight + sunTint * (spec * hdrScale), litBase.a);
+}
+
 fn clusterClip(instance: InstanceRecord, localPos: vec3f) -> vec4f {
   let relativeOrigin = translateHighLowRelativeToEye(
     instance.anchorHigh.xyz,
@@ -243,6 +305,7 @@ fn drawCluster(@builtin(instance_index) instance: u32, @builtin(vertex_index) ve
   }
   let localV = tri[corner - triIdx * 3u];
   var localPos = readLocalPosition(rec.chunkWordOffset, hdr0, localV);
+  let localNorm = readLocalNormal(rec.chunkWordOffset, hdr0, localV);
   localPos = applyNaniteFeatureTransform(
     inst.info.z,
     inst.info.w,
@@ -253,9 +316,10 @@ fn drawCluster(@builtin(instance_index) instance: u32, @builtin(vertex_index) ve
     localPos,
     false
   );
+  let styledColor = evaluateNaniteStyleColor(inst.color, styleOff, rasterFrame.options.z);
   return RasterVertex(
     clusterClip(inst, localPos),
-    evaluateNaniteStyleColor(inst.color, styleOff, rasterFrame.options.z)
+    shadeClusterArchitectural(styledColor, localNorm, localPos, rasterFrame.options.z, isGlassBin)
   );
 }
 
@@ -306,6 +370,7 @@ fn drawTemporalCluster(
   }
   let localV = tri[corner - triIdx * 3u];
   let rawLocalPos = readLocalPosition(rec.chunkWordOffset, hdr0, localV);
+  let localNorm = readLocalNormal(rec.chunkWordOffset, hdr0, localV);
   let currLocalPos = applyNaniteFeatureTransform(
     inst.info.z,
     inst.info.w,
@@ -338,9 +403,10 @@ fn drawTemporalCluster(
     prior = transforms[rasterFrame.frameInfo.x + inst.info.x] * vec4f(prevLocalPos, 0.0) +
       rasterFrame.previousRelativeViewProjection * vec4f(relativeOrigin, 1.0);
   }
+  let styledColor = evaluateNaniteStyleColor(inst.color, styleOff, rasterFrame.options.z);
   return TemporalRasterVertex(
     clip,
-    evaluateNaniteStyleColor(inst.color, styleOff, rasterFrame.options.z),
+    shadeClusterArchitectural(styledColor, localNorm, currLocalPos, rasterFrame.options.z, false),
     clip,
     prior
   );

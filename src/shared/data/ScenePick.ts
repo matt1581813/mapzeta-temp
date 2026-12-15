@@ -1,6 +1,6 @@
 export interface ScenePickResult {
   readonly modelId: number;
-  readonly kind: 'gltf' | 'mztt';
+  readonly kind: 'gltf' | 'mztt' | 'fracture';
   readonly sourceNode?: number;
   readonly sourceMesh?: number;
   readonly sourcePrimitive?: number;
@@ -12,4 +12,8 @@ export interface ScenePickResult {
   readonly cluster?: number;
   readonly triangle?: number;
   readonly clusterVertex?: number;
+  readonly fractureId?: number;
+  readonly pieceId?: number;
+  readonly fractureLevel?: number;
+  readonly surfaceKind?: 'exterior' | 'interior';
 }

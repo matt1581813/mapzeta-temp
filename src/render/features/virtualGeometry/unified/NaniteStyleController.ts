@@ -7,7 +7,11 @@ import type {
   FeaturePageSelector,
   FeatureTargetQuery,
 } from '../../../../shared/nanite/NativeStream.js';
-import type { NormalizedFeatureBoundsPolicy } from '../../../../shared/protocol/FeatureTransformProgramProtocol.js';
+import {
+  FEATURE_MATERIAL_OPAQUE,
+  FEATURE_MATERIAL_TRANSLUCENT,
+  type NormalizedFeatureBoundsPolicy,
+} from '../../../../shared/protocol/FeatureTransformProgramProtocol.js';
 import type {
   ModelColorMode,
   NormalizedModelExplodeOptions,
@@ -114,6 +118,7 @@ interface TileAllFeatureCatalog {
   readonly localCount: number;
   readonly constantComponents: readonly number[];
   readonly constantGeometries: readonly number[];
+  readonly constantGeometryLocalIds?: ReadonlyMap<number, number> | undefined;
   readonly pagedGeometries: readonly number[];
 }
 
@@ -124,6 +129,14 @@ interface ExtraPlacementTransformState {
   transformTableWordOffset: number;
   transformOnlyHeaderWordOffset: number;
   lastManualSignature: string;
+}
+
+interface VirtualPlacementTransformState {
+  readonly component: number;
+  readonly geometry: number;
+  readonly sourceLocalId: number;
+  readonly virtualLocalId: number;
+  headerWordOffset: number;
 }
 
 interface TileStyleRecord {
@@ -156,9 +169,11 @@ interface TileStyleRecord {
   explodeActive: boolean;
   transformSet: number;
   transformLocalCount: number;
+  transformBaseLocalCount: number;
   transformTableWordOffset: number;
   transformOnlyHeaderWordOffset: number;
   readonly extraPlacementTransforms: Map<number, ExtraPlacementTransformState>;
+  readonly virtualPlacementTransforms: Map<number, VirtualPlacementTransformState>;
   maxManualTranslate: number;
   lastManualSignature: string;
   readonly abortController: AbortController;
@@ -563,7 +578,17 @@ export class NaniteStyleController {
           continue;
         }
         if (tile.transformTableWordOffset === 0) {
-          neededTransformWords += 4 + Math.max(1, cat.localCount) * 24 + 4;
+          let extraVirtualSlots = 0;
+          const constIds = cat.constantGeometryLocalIds;
+          if (constIds !== undefined && tile.precomputedBounds?.hasFeatureBounds) {
+            for (const [geom, compIndices] of tile.compsByGeom) {
+              if (compIndices.length > 1 && constIds.has(geom)) {
+                extraVirtualSlots += compIndices.length - 1;
+              }
+            }
+          }
+          neededTransformWords +=
+            4 + Math.max(1, cat.localCount + extraVirtualSlots) * 24 + 4 + extraVirtualSlots * 4;
         }
         totalResidentPages += cat.constantGeometries.length + cat.pagedGeometries.length * 2;
         prefetchTiles.push(tile);
@@ -649,9 +674,11 @@ export class NaniteStyleController {
       explodeActive: false,
       transformSet: 0,
       transformLocalCount: 0,
+      transformBaseLocalCount: 0,
       transformTableWordOffset: 0,
       transformOnlyHeaderWordOffset: 0,
       extraPlacementTransforms: new Map(),
+      virtualPlacementTransforms: new Map(),
       maxManualTranslate: 0,
       lastManualSignature: '',
       abortController: new AbortController(),
@@ -675,6 +702,7 @@ export class NaniteStyleController {
       this._transformPass?.removeTile(modelId);
     }
     this._releaseExtraPlacementTransforms(tile);
+    this._releaseVirtualPlacementTransforms(tile);
     if (tile.transformTableWordOffset !== 0) {
       this._pool.freeTransformTable(tile.transformTableWordOffset, tile.transformLocalCount);
       tile.transformTableWordOffset = 0;
@@ -1220,9 +1248,60 @@ export class NaniteStyleController {
         }
       }
 
-      // Identify components requiring a dedicated transform table:
-      // 1) Multi-placement geometry with distinct modelMatrix from representative component (H5)
-      // 2) Component-level manual transform patch or component-scoped feature transform (H9)
+      // Identify components requiring independent transform slots:
+      // - Constant-feature multi-placement shared instances with precomputed bounds pack into compact virtual slots
+      //   appended to the tile's single transform table (0 extra GPUBuffers, 24 words/placement instead of full table).
+      // - Multi-feature shared instances or component-scoped overrides without virtual slots fall back to extra tables.
+      const preBounds = tile.precomputedBounds;
+      const constLocalByGeom = cat.constantGeometryLocalIds;
+      const canUseVirtualSlots =
+        preBounds?.hasFeatureBounds === true &&
+        preBounds.featureBoundsWords !== undefined &&
+        constLocalByGeom !== undefined &&
+        constLocalByGeom.size > 0;
+      const plannedVirtuals: {
+        readonly component: number;
+        readonly geometry: number;
+        readonly sourceLocalId: number;
+        readonly virtualLocalId: number;
+      }[] = [];
+      const virtualCompSet = new Set<number>();
+      if (tile.transformTableWordOffset === 0) {
+        if (canUseVirtualSlots) {
+          let nextVirtualSlot = cat.localCount;
+          for (const [geom, compIndices] of tile.compsByGeom) {
+            if (compIndices.length <= 1) {
+              continue;
+            }
+            const sourceLocalId = constLocalByGeom.get(geom);
+            if (sourceLocalId === undefined || sourceLocalId >= cat.localCount) {
+              continue;
+            }
+            const repBinding = tile.compByIndex.get(compIndices[0]!);
+            if (repBinding === undefined) {
+              continue;
+            }
+            for (let i = 1; i < compIndices.length; i++) {
+              const compIdx = compIndices[i]!;
+              const binding = tile.compByIndex.get(compIdx);
+              if (binding !== undefined && !matricesNearlyEqual(repBinding.modelMatrix, binding.modelMatrix)) {
+                plannedVirtuals.push({
+                  component: compIdx,
+                  geometry: geom,
+                  sourceLocalId,
+                  virtualLocalId: nextVirtualSlot++,
+                });
+                virtualCompSet.add(compIdx);
+              }
+            }
+          }
+        }
+      } else {
+        for (const compIdx of tile.virtualPlacementTransforms.keys()) {
+          virtualCompSet.add(compIdx);
+        }
+      }
+
       const neededExtraComps = new Set<number>();
       for (const compIndices of tile.compsByGeom.values()) {
         if (compIndices.length <= 1) {
@@ -1234,6 +1313,9 @@ export class NaniteStyleController {
         }
         for (let i = 1; i < compIndices.length; i++) {
           const compIdx = compIndices[i]!;
+          if (virtualCompSet.has(compIdx)) {
+            continue;
+          }
           const binding = tile.compByIndex.get(compIdx);
           if (binding !== undefined && !matricesNearlyEqual(repBinding.modelMatrix, binding.modelMatrix)) {
             neededExtraComps.add(compIdx);
@@ -1241,7 +1323,7 @@ export class NaniteStyleController {
         }
       }
       for (const [compIdx, patch] of tile.componentPatches) {
-        if (patch.transform !== undefined && tile.compByIndex.has(compIdx)) {
+        if (patch.transform !== undefined && tile.compByIndex.has(compIdx) && !virtualCompSet.has(compIdx)) {
           neededExtraComps.add(compIdx);
         }
       }
@@ -1250,7 +1332,8 @@ export class NaniteStyleController {
           bucket.scopedComponent !== undefined &&
           bucket.set === cat.set &&
           bucket.patch.transform !== undefined &&
-          tile.compByIndex.has(bucket.scopedComponent)
+          tile.compByIndex.has(bucket.scopedComponent) &&
+          !virtualCompSet.has(bucket.scopedComponent)
         ) {
           neededExtraComps.add(bucket.scopedComponent);
         }
@@ -1258,11 +1341,16 @@ export class NaniteStyleController {
 
       const wasActive = tile.transformActive;
       const wasExplodeActive = tile.explodeActive;
+      const totalTransformSlots =
+        tile.transformTableWordOffset === 0
+          ? cat.localCount + plannedVirtuals.length
+          : tile.transformLocalCount;
       let allocatedTable = 0;
       let allocatedHeader = 0;
       let tableWord = tile.transformTableWordOffset;
       let headerWord = tile.transformOnlyHeaderWordOffset;
       const newlyCreatedExtras: ExtraPlacementTransformState[] = [];
+      const newlyCreatedVirtuals: VirtualPlacementTransformState[] = [];
       const extraManualMaps = new Map<number, Map<number, NormalizedModelFeatureTransform>>();
       for (const compIdx of neededExtraComps) {
         const compManual = this._collectManualTransforms(tile, cat.set, cat.localCount, compIdx);
@@ -1280,26 +1368,85 @@ export class NaniteStyleController {
 
       try {
         if (tableWord === 0) {
-          allocatedTable = this._pool.allocateTransformTable(cat.localCount);
+          allocatedTable = this._pool.allocateTransformTable(totalTransformSlots);
           allocatedHeader = this._pool.allocateFeatureHeader(cat.localCount);
           tableWord = allocatedTable;
           headerWord = allocatedHeader;
           this._pool.updateFeatureHeader(headerWord, 0, tableWord, 0, cat.localCount);
+          for (let v = 0; v < plannedVirtuals.length; v++) {
+            const pv = plannedVirtuals[v]!;
+            const vh = this._pool.allocateFeatureHeader(cat.localCount);
+            const redirectFlag = (0x80000000 | (pv.virtualLocalId & 0x7fffffff)) >>> 0;
+            this._pool.updateFeatureHeader(vh, 0, tableWord, redirectFlag, cat.localCount);
+            newlyCreatedVirtuals.push({
+              component: pv.component,
+              geometry: pv.geometry,
+              sourceLocalId: pv.sourceLocalId,
+              virtualLocalId: pv.virtualLocalId,
+              headerWordOffset: vh,
+            });
+          }
         }
         this._transformPass!.ensureTile({
           modelId: tile.reg.modelId,
-          localCount: cat.localCount,
+          localCount: totalTransformSlots,
           headerWordOffset: headerWord,
           transformTableWordOffset: tableWord,
-          components: tile.reg.components,
+          components: tile.reg.components.map((c) => ({
+            component: c.component,
+            modelMatrix: c.modelMatrix,
+            materialClass: c.baseBlend ? FEATURE_MATERIAL_TRANSLUCENT : FEATURE_MATERIAL_OPAQUE,
+          })),
         });
-        const preBounds = tile.precomputedBounds;
+        for (let v = 0; v < newlyCreatedVirtuals.length; v++) {
+          const vp = newlyCreatedVirtuals[v]!;
+          tile.virtualPlacementTransforms.set(vp.component, vp);
+        }
         if (!wasActive && preBounds?.hasFeatureBounds && preBounds.featureBoundsWords !== undefined) {
-          this._transformPass!.setPrecomputedFeatureBounds(tile.reg.modelId, preBounds.featureBoundsWords);
+          const aliases =
+            tile.virtualPlacementTransforms.size > 0
+              ? Array.from(tile.virtualPlacementTransforms.values(), (vp) => ({
+                  sourceLocalId: vp.sourceLocalId,
+                  virtualLocalId: vp.virtualLocalId,
+                  compIndex: vp.component,
+                }))
+              : undefined;
+          this._transformPass!.setPrecomputedFeatureBounds(
+            tile.reg.modelId,
+            preBounds.featureBoundsWords,
+            undefined,
+            aliases
+          );
         }
         if (!tile.precomputedBoundsNotified && preBounds?.hasFeatureBounds) {
           tile.precomputedBoundsNotified = true;
           tile.reg.onPrecomputedBoundsReady?.(preBounds);
+        }
+
+        // Propagate tile-wide and component-scoped manual transforms onto virtual placement slots.
+        if (tile.virtualPlacementTransforms.size > 0) {
+          const hasAnyManual =
+            manualOverrides.size > 0 || tile.componentPatches.size > 0 || tile.featurePatches.size > 0;
+          if (hasAnyManual) {
+            for (const vp of tile.virtualPlacementTransforms.values()) {
+              const vpManual = this._collectManualTransforms(tile, cat.set, cat.localCount, vp.component);
+              const tr = vpManual.get(vp.sourceLocalId);
+              if (tr !== undefined) {
+                manualOverrides.set(vp.virtualLocalId, tr);
+                const compBinding = tile.compByIndex.get(vp.component);
+                if (compBinding !== undefined) {
+                  const r = estimateManualTransformRadius(
+                    tr,
+                    compBinding.getLocalBoundRadius?.() ?? tileMaxLocalR,
+                    matrix4MaxLinearScale(compBinding.modelMatrix)
+                  );
+                  if (r > maxManual) {
+                    maxManual = r;
+                  }
+                }
+              }
+            }
+          }
         }
 
         for (const compIdx of neededExtraComps) {
@@ -1334,7 +1481,13 @@ export class NaniteStyleController {
             localCount: cat.localCount,
             headerWordOffset: extra.transformOnlyHeaderWordOffset,
             transformTableWordOffset: extra.transformTableWordOffset,
-            components: [binding],
+            components: [
+              {
+                component: binding.component,
+                modelMatrix: binding.modelMatrix,
+                materialClass: binding.baseBlend ? FEATURE_MATERIAL_TRANSLUCENT : FEATURE_MATERIAL_OPAQUE,
+              },
+            ],
           });
         }
         for (const ex of newlyCreatedExtras) {
@@ -1400,6 +1553,10 @@ export class NaniteStyleController {
           }
         }
       } catch (error) {
+        for (const vp of newlyCreatedVirtuals) {
+          tile.virtualPlacementTransforms.delete(vp.component);
+          this._pool.freeFeatureHeader(vp.headerWordOffset);
+        }
         for (const ex of newlyCreatedExtras) {
           tile.extraPlacementTransforms.delete(ex.component);
           this._transformPass?.removeTile(ex.key);
@@ -1413,13 +1570,14 @@ export class NaniteStyleController {
           this._pool.freeFeatureHeader(allocatedHeader);
         }
         if (allocatedTable !== 0) {
-          this._pool.freeTransformTable(allocatedTable, cat.localCount);
+          this._pool.freeTransformTable(allocatedTable, totalTransformSlots);
         }
         throw error;
       }
 
       tile.transformSet = cat.set;
-      tile.transformLocalCount = cat.localCount;
+      tile.transformLocalCount = totalTransformSlots;
+      tile.transformBaseLocalCount = cat.localCount;
       tile.transformTableWordOffset = tableWord;
       tile.transformOnlyHeaderWordOffset = headerWord;
       tile.maxManualTranslate = maxManual;
@@ -1443,6 +1601,7 @@ export class NaniteStyleController {
       tile.reg.onTransformActivationChanged?.(false, undefined);
       this._transformPass?.removeTile(tile.reg.modelId);
       this._releaseExtraPlacementTransforms(tile);
+      this._releaseVirtualPlacementTransforms(tile);
       if (tile.transformTableWordOffset !== 0) {
         this._pool.freeTransformTable(tile.transformTableWordOffset, tile.transformLocalCount);
         tile.transformTableWordOffset = 0;
@@ -1452,6 +1611,7 @@ export class NaniteStyleController {
         tile.transformOnlyHeaderWordOffset = 0;
       }
       tile.transformLocalCount = 0;
+      tile.transformBaseLocalCount = 0;
       tile.maxManualTranslate = 0;
       tile.lastManualSignature = '';
       tile.reducedPages.clear();
@@ -1731,8 +1891,13 @@ export class NaniteStyleController {
 
       // 2b. Decide shared vs component-owned featureMap & resolve 4-word TileFeatureHeader offset.
       const extraPlacement = tile.extraPlacementTransforms.get(compIdx);
+      const virtualPlacement = tile.virtualPlacementTransforms.get(compIdx);
       const compTransformTableWord =
         extraPlacement !== undefined ? extraPlacement.transformTableWordOffset : tile.transformTableWordOffset;
+      const compTransformFlags =
+        virtualPlacement !== undefined
+          ? (0x80000000 | (virtualPlacement.virtualLocalId & 0x7fffffff)) >>> 0
+          : 0;
       const needsOwnMap =
         hasFeatureOverride &&
         (compPatch !== undefined ||
@@ -1753,7 +1918,7 @@ export class NaniteStyleController {
             state.ownHeaderWordOffset,
             state.ownMapWordOffset,
             compTransformTableWord,
-            0,
+            compTransformFlags,
             state.ownMapLocalCount
           );
           for (const [localId, entry] of Array.from(state.ownStyleEntries.entries())) {
@@ -1788,17 +1953,40 @@ export class NaniteStyleController {
           state.usesOwnMap = true;
         } else {
           this._releaseOwnFeatureMap(state);
-          headerWordOffset = tile.sharedMaps.get(activeSet!)!.headerWordOffset;
+          const shared = tile.sharedMaps.get(activeSet!)!;
+          if (virtualPlacement !== undefined) {
+            this._pool.updateFeatureHeader(
+              virtualPlacement.headerWordOffset,
+              shared.wordOffset,
+              compTransformTableWord,
+              compTransformFlags,
+              shared.localCount
+            );
+            headerWordOffset = virtualPlacement.headerWordOffset;
+          } else {
+            headerWordOffset = shared.headerWordOffset;
+          }
           state.usesOwnMap = false;
         }
       } else {
         this._releaseOwnFeatureMap(state);
         state.usesOwnMap = false;
         if (hasTileTransform) {
-          headerWordOffset =
-            extraPlacement !== undefined
-              ? extraPlacement.transformOnlyHeaderWordOffset
-              : tile.transformOnlyHeaderWordOffset;
+          if (virtualPlacement !== undefined) {
+            this._pool.updateFeatureHeader(
+              virtualPlacement.headerWordOffset,
+              0,
+              compTransformTableWord,
+              compTransformFlags,
+              tile.transformBaseLocalCount || tile.transformLocalCount
+            );
+            headerWordOffset = virtualPlacement.headerWordOffset;
+          } else {
+            headerWordOffset =
+              extraPlacement !== undefined
+                ? extraPlacement.transformOnlyHeaderWordOffset
+                : tile.transformOnlyHeaderWordOffset;
+          }
         }
       }
 
@@ -2424,11 +2612,22 @@ export class NaniteStyleController {
         if (primary === undefined) {
           tile.allCatalog = null;
         } else {
+          let constantGeometryLocalIds: Map<number, number> | undefined;
+          if (
+            primary.constantGeometryLocalIds !== undefined &&
+            primary.constantGeometryLocalIds.length === primary.constantGeometries.length
+          ) {
+            constantGeometryLocalIds = new Map<number, number>();
+            for (let i = 0; i < primary.constantGeometries.length; i++) {
+              constantGeometryLocalIds.set(primary.constantGeometries[i]!, primary.constantGeometryLocalIds[i]!);
+            }
+          }
           tile.allCatalog = {
             set: primary.set,
             localCount: primary.localCount,
             constantComponents: primary.constantComponents,
             constantGeometries: primary.constantGeometries,
+            constantGeometryLocalIds,
             pagedGeometries: primary.pagedGeometries,
           };
         }
@@ -2491,16 +2690,29 @@ export class NaniteStyleController {
     if (tile.extraPlacementTransforms.size === 0) {
       return;
     }
+    const baseLocalCount = tile.transformBaseLocalCount || tile.transformLocalCount;
     for (const extra of tile.extraPlacementTransforms.values()) {
       this._transformPass?.removeTile(extra.key);
       if (extra.transformOnlyHeaderWordOffset !== 0) {
         this._pool.freeFeatureHeader(extra.transformOnlyHeaderWordOffset);
       }
-      if (extra.transformTableWordOffset !== 0 && tile.transformLocalCount > 0) {
-        this._pool.freeTransformTable(extra.transformTableWordOffset, tile.transformLocalCount);
+      if (extra.transformTableWordOffset !== 0 && baseLocalCount > 0) {
+        this._pool.freeTransformTable(extra.transformTableWordOffset, baseLocalCount);
       }
     }
     tile.extraPlacementTransforms.clear();
+  }
+
+  private _releaseVirtualPlacementTransforms(tile: TileStyleRecord): void {
+    if (tile.virtualPlacementTransforms.size === 0) {
+      return;
+    }
+    for (const vp of tile.virtualPlacementTransforms.values()) {
+      if (vp.headerWordOffset !== 0) {
+        this._pool.freeFeatureHeader(vp.headerWordOffset);
+      }
+    }
+    tile.virtualPlacementTransforms.clear();
   }
 
   private _releaseOwnFeatureMap(state: ComponentGpuState): void {

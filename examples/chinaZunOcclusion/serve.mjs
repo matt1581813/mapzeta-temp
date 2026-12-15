@@ -57,6 +57,7 @@ async function main() {
     ['/example/main.js', resolve(example, 'main.js')],
     ['/example/hud.js', resolve(example, 'hud.js')],
     ['/example/stylePanel.js', resolve(example, 'stylePanel.js')],
+    ['/example/physicsDemos.js', resolve(example, 'physicsDemos.js')],
     ['/decoder.mjs', resolve(project, 'src/resource/codecs/meshopt/meshopt_decoder.mjs')],
   ]);
   const server = createServer(async (request, response) => {

@@ -1024,3 +1024,30 @@ test('NaniteCullPipeline allocates 3-phase binnedRefs capacity and enforces 21-b
   pool.destroy();
   assert.equal(n.stats().backingCount, 0);
 });
+
+test('NaniteSceneTable tolerates float32 rotation rounding while still rejecting genuinely sheared transforms', async (t) => {
+  const n = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 64 },
+    maxBufferSize: 128 * 1024 * 1024,
+  });
+  t.after(n.close);
+
+  const scene = NaniteSceneTable.create(n.backend, { maxBanks: 1 });
+  const res = scene.registerResource(makeSyntheticV2Directory(1));
+
+  // Simulate float32-serialized 37-degree rotation matrix (orthogonality dot ~5e-7, as found in glTF/MZTT tiles).
+  const c = Math.fround(Math.cos(0.64577));
+  const s = Math.fround(Math.sin(0.64577));
+  const float32Rot = [c, s, 0, 0, -s + 5e-7, c, 0, 0, 0, 0, 1, 0, 10, 20, 30, 1];
+  const okInst = scene.addInstance(res, { modelMatrix: float32Rot });
+  assert.equal(okInst.alive, true);
+
+  // Genuine shear (>1e-4) must still be rejected.
+  const sheared = [1, 0.05, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  assert.throws(() => scene.addInstance(res, { modelMatrix: sheared }), /sheared model transforms/);
+
+  scene.removeInstance(okInst);
+  scene.unregisterResource(res);
+  scene.destroy();
+  assert.equal(n.stats().backingCount, 0);
+});

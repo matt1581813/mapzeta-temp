@@ -1,4 +1,5 @@
-/** Collapsible interactive styling toolbar for testing per-feature / component / model styling. */
+/** Collapsible interactive styling toolbar for testing per-feature / component / model styling and S3 stateful GPU physics. */
+import { createGlassTornadoProgramOptions, createShellImpactProgramOptions } from './physicsDemos.js';
 
 function srgbByteToLinear(byte) {
   const c = byte / 255;
@@ -153,7 +154,7 @@ const PREVIEW_PATCH = {
   },
 };
 
-export function attachStylePanel(viewer, parent, onStatus) {
+export function attachStylePanel(viewer, parent, onStatus, geoContext) {
   const root = document.createElement('aside');
   root.dataset.testid = 'style-panel-root';
   root.style.cssText =
@@ -218,6 +219,73 @@ export function attachStylePanel(viewer, parent, onStatus) {
         <span style="color:#9eb3c4;width:36px;flex:none">缩放</span>
         <input type="range" data-role="explodeScale" min="0.3" max="1" step="0.05" value="0.90" style="flex:1" />
         <span data-role="explodeScaleValue" style="width:38px;text-align:right">0.90</span>
+      </div>
+    </div>
+    <div style="background:#1a1e2e;border:1px solid #403766;border-radius:5px;padding:8px 9px;margin-bottom:10px;display:flex;flex-direction:column;gap:6px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+        <strong style="font-size:12px;color:#ffd08a">GPU 物理破坏 (S3 Stateful)</strong>
+        <div style="display:inline-flex;gap:4px">
+          <button type="button" data-action="s3Pause" disabled style="padding:2px 6px;font-size:11px">暂停</button>
+          <button type="button" data-action="s3Reset" disabled style="padding:2px 6px;font-size:11px">复原</button>
+          <button type="button" data-action="s3Stop" disabled style="padding:2px 6px;font-size:11px">关闭</button>
+        </div>
+      </div>
+      <div style="display:flex;gap:5px">
+        <button type="button" data-action="s3ShellFire" style="flex:1;padding:4px 6px;font-size:11px;background:#402124;border-color:#a84d57">炮弹击毁 · 开炮</button>
+        <button type="button" data-action="s3TornadoToggle" style="flex:1;padding:4px 6px;font-size:11px;background:#1a3642;border-color:#4ba1bf">龙卷风卷玻璃</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;font-size:11px">
+        <span style="color:#9eb3c4;width:48px;flex:none">炮击高度</span>
+        <input type="range" data-role="s3BlastHeight" min="45" max="440" step="15" value="230" style="flex:1" />
+        <span data-role="s3BlastHeightValue" style="width:38px;text-align:right">230m</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;font-size:11px">
+        <span style="color:#9eb3c4;width:48px;flex:none">风力开关</span>
+        <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer">
+          <input type="checkbox" data-role="s3WindOn" checked />刮风
+        </label>
+        <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;margin-left:8px">
+          <input type="checkbox" data-role="s3TornadoOrbit" checked />风眼环绕
+        </label>
+      </div>
+      <div data-role="s3Status" style="background:#121726;border:1px solid #2b334f;border-radius:4px;padding:4px 6px;font-size:11px;color:#b8cbe0">
+        待命 · 仅需点击“炮弹击毁”或“龙卷风卷玻璃”启动
+      </div>
+    </div>
+    <div style="background:#1e1924;border:1px solid #593b6b;border-radius:5px;padding:8px 9px;margin-bottom:10px;display:flex;flex-direction:column;gap:6px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+        <label style="display:inline-flex;align-items:center;gap:5px;font-weight:600;font-size:12px;color:#f3b5ff;cursor:pointer">
+          <input type="checkbox" data-role="fractureClickMode" />点击即碎 (Primitive 损毁)
+        </label>
+        <button type="button" data-action="fractureClear" style="padding:2px 7px;font-size:11px">一键复原</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;font-size:11px">
+        <span style="color:#9eb3c4;width:44px;flex:none">切分</span>
+        <select data-role="fracturePattern" style="flex:1;background:#14101a;color:#f0f6fa;border:1px solid #523b63;border-radius:4px;padding:2px 6px;font:inherit">
+          <option value="auto">自动（玻璃放射 / 实心3D切）</option>
+          <option value="radialGlass">放射蜘蛛网玻璃切</option>
+          <option value="voronoiSolid">实心 3D Voronoi + 闭口断面</option>
+          <option value="clusterSplit">快速空间聚类拆块</option>
+        </select>
+      </div>
+      <div style="display:flex;align-items:center;gap:4px;font-size:11px">
+        <span style="color:#9eb3c4;width:44px;flex:none">烈度</span>
+        <button type="button" data-frac-preset="crisp" style="flex:1;padding:2px 4px;font-size:11px">清脆 24</button>
+        <button type="button" data-frac-preset="heavy" style="flex:1;padding:2px 4px;font-size:11px;background:#3a2248;border-color:#9e62c7">重击 48</button>
+        <button type="button" data-frac-preset="obliterate" style="flex:1;padding:2px 4px;font-size:11px;background:#4c1d2b;border-color:#c95674">粉碎 84</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;font-size:11px">
+        <span style="color:#9eb3c4;width:44px;flex:none">碎块数</span>
+        <input type="range" data-role="fracturePieces" min="6" max="96" step="2" value="36" style="flex:1" />
+        <span data-role="fracturePiecesValue" style="width:32px;text-align:right">36</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;font-size:11px">
+        <span style="color:#9eb3c4;width:44px;flex:none">冲量</span>
+        <input type="range" data-role="fractureImpulse" min="2" max="60" step="1" value="18" style="flex:1" />
+        <span data-role="fractureImpulseValue" style="width:42px;text-align:right">18.0m/s</span>
+      </div>
+      <div data-role="fractureStatus" style="background:#14101a;border:1px solid #3a2a47;border-radius:4px;padding:4px 6px;font-size:11px;color:#d6c2e3">
+        勾选“点击即碎”后，直接点击玻璃或混凝土构件即可实时切碎（点击碎片支持二次碎裂）
       </div>
     </div>
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;border-bottom:1px solid #263645;padding-bottom:6px">
@@ -685,8 +753,11 @@ export function attachStylePanel(viewer, parent, onStatus) {
   els.explodeEnabled.addEventListener('change', () => {
     if (!els.explodeEnabled.checked) {
       stopExplodePlayback();
-    } else if (Number(els.explodeProgress.value) <= 0.001) {
-      els.explodeProgress.value = '0.50';
+    } else {
+      void stopS3Program(false);
+      if (Number(els.explodeProgress.value) <= 0.001) {
+        els.explodeProgress.value = '0.50';
+      }
     }
     pushExplodeOptions(readExplodeOptions());
   });
@@ -831,12 +902,376 @@ export function attachStylePanel(viewer, parent, onStatus) {
     enqueue(() => viewer.scene.models.clearFeatureStyles());
   });
 
+  // --- S3 Stateful GPU Physics Demos (Shell Impact + Moving Glass Tornado) ---
+  const s3StatusEl = panel.querySelector('[data-role="s3Status"]');
+  const s3BlastHeightEl = panel.querySelector('[data-role="s3BlastHeight"]');
+  const s3BlastHeightValEl = panel.querySelector('[data-role="s3BlastHeightValue"]');
+  const s3WindOnEl = panel.querySelector('[data-role="s3WindOn"]');
+  const s3TornadoOrbitEl = panel.querySelector('[data-role="s3TornadoOrbit"]');
+  const s3PauseBtn = panel.querySelector('[data-action="s3Pause"]');
+  const s3ResetBtn = panel.querySelector('[data-action="s3Reset"]');
+  const s3StopBtn = panel.querySelector('[data-action="s3Stop"]');
+  const s3ShellBtn = panel.querySelector('[data-action="s3ShellFire"]');
+  const s3TornadoBtn = panel.querySelector('[data-action="s3TornadoToggle"]');
+
+  let s3Program = null;
+  let s3Kind = 'none'; // 'none' | 'shell' | 'tornado'
+  let s3BlastSeq = 0;
+  let s3InspectTimer = 0;
+  let s3OrbitTimer = 0;
+  let s3OrbitAngle = 0;
+  let s3Busy = false;
+
+  function computeLocalOriginAndGround(localX, localY, localZ) {
+    if (!geoContext || !geoContext.enu || !geoContext.Cartesian3 || !geoContext.Matrix4) {
+      return { originEcef: [localX, localY, localZ], groundOffset: -localZ };
+    }
+    const { enu, up, Cartesian3, Matrix4 } = geoContext;
+    const pt = Matrix4.multiplyByPoint(enu, new Cartesian3(localX, localY, localZ), new Cartesian3());
+    const groundPt = Matrix4.multiplyByPoint(enu, new Cartesian3(0, 0, 0), new Cartesian3());
+    const delta = Cartesian3.subtract(groundPt, pt, new Cartesian3());
+    const groundOffset = Cartesian3.dot(delta, up);
+    return { originEcef: [pt.x, pt.y, pt.z], groundOffset };
+  }
+
+  function updateS3Buttons() {
+    const active = s3Program !== null;
+    s3PauseBtn.disabled = !active;
+    s3ResetBtn.disabled = !active;
+    s3StopBtn.disabled = !active;
+    s3PauseBtn.textContent = active && s3Program.paused ? '继续' : '暂停';
+    s3TornadoBtn.textContent = s3Kind === 'tornado' ? '龙卷风运行中' : '龙卷风卷玻璃';
+  }
+
+  function stopS3Timers() {
+    if (s3InspectTimer) {
+      clearInterval(s3InspectTimer);
+      s3InspectTimer = 0;
+    }
+    if (s3OrbitTimer) {
+      clearInterval(s3OrbitTimer);
+      s3OrbitTimer = 0;
+    }
+  }
+
+  async function stopS3Program(updateText = true) {
+    stopS3Timers();
+    const prog = s3Program;
+    s3Program = null;
+    s3Kind = 'none';
+    s3BlastSeq = 0;
+    updateS3Buttons();
+    if (prog) {
+      try {
+        await prog.destroy();
+      } catch {
+        // Ignore teardown race.
+      }
+    }
+    if (updateText && s3StatusEl) {
+      s3StatusEl.textContent = '待命 · 仅需点击“炮弹击毁”或“龙卷风卷玻璃”启动';
+    }
+  }
+
+  function startS3Telemetry() {
+    if (s3InspectTimer) clearInterval(s3InspectTimer);
+    s3InspectTimer = setInterval(async () => {
+      if (!s3Program || s3Program.destroyed) return;
+      try {
+        const snap = await s3Program.inspect();
+        if (!snap || !s3Program) return;
+        const label =
+          snap.sleepState === 'sleeping'
+            ? '已休眠 (0 GPU 开销)'
+            : snap.paused
+              ? '已暂停'
+              : snap.sleepState === 'sleepPending'
+                ? '待休眠确认'
+                : '模拟活跃';
+        s3StatusEl.textContent =
+          `${s3Kind === 'shell' ? '炮弹' : '龙卷风'} · ${label} · Tick ${snap.simulationTick} · 活跃 ${snap.activeCount} · Disp ${snap.dispatchCount} · Refit ${snap.refitCount}`;
+      } catch {
+        // Ignore transient inspect errors during destroy.
+      }
+    }, 350);
+  }
+
+  s3BlastHeightEl.addEventListener('input', () => {
+    s3BlastHeightValEl.textContent = `${s3BlastHeightEl.value}m`;
+  });
+
+  s3ShellBtn.addEventListener('click', async () => {
+    if (s3Busy) return;
+    s3Busy = true;
+    try {
+      stopExplodePlayback();
+      if (els.explodeEnabled.checked) {
+        els.explodeEnabled.checked = false;
+        els.explodeProgress.value = '0';
+        await pushExplodeOptions(readExplodeOptions());
+      }
+      const height = Number(s3BlastHeightEl.value);
+      const angle = (s3BlastSeq * 2.15) % (Math.PI * 2);
+      const radiusOff = 26;
+      const { originEcef, groundOffset } = computeLocalOriginAndGround(
+        Math.cos(angle) * radiusOff,
+        Math.sin(angle) * radiusOff,
+        height
+      );
+      if (s3Kind !== 'shell' || !s3Program) {
+        await stopS3Program(false);
+        s3BlastSeq = 1;
+        s3Program = await viewer.scene.models.createFeatureTransformProgram(
+          createShellImpactProgramOptions({
+            originEcef,
+            groundOffset,
+            blastSeq: s3BlastSeq,
+          })
+        );
+        s3Kind = 'shell';
+        startS3Telemetry();
+      } else {
+        s3BlastSeq++;
+        await s3Program.setUniforms(
+          { blastSeq: s3BlastSeq, groundOffset },
+          { originEcef }
+        );
+      }
+      updateS3Buttons();
+      if (onStatus) onStatus(`S3 炮弹第 ${s3BlastSeq} 发命中高度 ${height}m（落地停稳后自动 0 开销休眠）`);
+    } catch (error) {
+      if (onStatus) onStatus('S3 炮弹启动失败: ' + String(error));
+    } finally {
+      s3Busy = false;
+    }
+  });
+
+  s3TornadoBtn.addEventListener('click', async () => {
+    if (s3Busy) return;
+    s3Busy = true;
+    try {
+      stopExplodePlayback();
+      if (els.explodeEnabled.checked) {
+        els.explodeEnabled.checked = false;
+        els.explodeProgress.value = '0';
+        await pushExplodeOptions(readExplodeOptions());
+      }
+      await stopS3Program(false);
+      s3OrbitAngle = 0;
+      const { originEcef, groundOffset } = computeLocalOriginAndGround(55, 0, 140);
+      s3Program = await viewer.scene.models.createFeatureTransformProgram(
+        createGlassTornadoProgramOptions({
+          originEcef,
+          groundOffset,
+          windStrength: s3WindOnEl.checked ? 1.0 : 0.0,
+        })
+      );
+      s3Kind = 'tornado';
+      startS3Telemetry();
+      s3OrbitTimer = setInterval(async () => {
+        if (s3Kind !== 'tornado' || !s3Program || s3Program.destroyed || s3Program.paused) return;
+        if (!s3TornadoOrbitEl.checked || !s3WindOnEl.checked) return;
+        s3OrbitAngle += 0.06;
+        const nx = Math.cos(s3OrbitAngle) * 72;
+        const ny = Math.sin(s3OrbitAngle) * 72;
+        const nextGeo = computeLocalOriginAndGround(nx, ny, 140);
+        try {
+          await s3Program.setUniforms(
+            { windStrength: 1.0, groundOffset: nextGeo.groundOffset },
+            { originEcef: nextGeo.originEcef }
+          );
+        } catch {
+          // Ignore teardown race.
+        }
+      }, 60);
+      updateS3Buttons();
+      if (onStatus) onStatus('S3 龙卷风已激活：仅卷起幕墙玻璃 (FEATURE_MATERIAL_TRANSLUCENT)，取消“刮风”后自动落地休眠');
+    } catch (error) {
+      if (onStatus) onStatus('S3 龙卷风启动失败: ' + String(error));
+    } finally {
+      s3Busy = false;
+    }
+  });
+
+  s3WindOnEl.addEventListener('change', async () => {
+    if (s3Kind !== 'tornado' || !s3Program || s3Program.destroyed) return;
+    try {
+      await s3Program.setUniforms({ windStrength: s3WindOnEl.checked ? 1.0 : 0.0 });
+      if (onStatus) {
+        onStatus(
+          s3WindOnEl.checked
+            ? 'S3 龙卷风风力已恢复，重新卷起幕墙玻璃'
+            : 'S3 龙卷风已停风：玻璃自然飘落，停稳后将自动进入 0 GPU 休眠'
+        );
+      }
+    } catch (error) {
+      if (onStatus) onStatus('更新风力失败: ' + String(error));
+    }
+  });
+
+  s3PauseBtn.addEventListener('click', async () => {
+    if (!s3Program || s3Program.destroyed) return;
+    try {
+      await s3Program.setPaused(!s3Program.paused);
+      updateS3Buttons();
+    } catch (error) {
+      if (onStatus) onStatus('暂停切换失败: ' + String(error));
+    }
+  });
+
+  s3ResetBtn.addEventListener('click', async () => {
+    if (!s3Program || s3Program.destroyed) return;
+    try {
+      s3BlastSeq = 0;
+      if (s3Kind === 'shell') {
+        await s3Program.setUniforms({ blastSeq: 0 });
+      }
+      await s3Program.resetState();
+      if (onStatus) onStatus('S3 建筑状态已一键复原');
+    } catch (error) {
+      if (onStatus) onStatus('复位失败: ' + String(error));
+    }
+  });
+
+  s3StopBtn.addEventListener('click', () => {
+    void stopS3Program(true);
+  });
+
+  // --- Primitive Click-to-Fracture Controls ---
+  const fracModeEl = panel.querySelector('[data-role="fractureClickMode"]');
+  const fracPatternEl = panel.querySelector('[data-role="fracturePattern"]');
+  const fracPiecesEl = panel.querySelector('[data-role="fracturePieces"]');
+  const fracPiecesValEl = panel.querySelector('[data-role="fracturePiecesValue"]');
+  const fracImpulseEl = panel.querySelector('[data-role="fractureImpulse"]');
+  const fracImpulseValEl = panel.querySelector('[data-role="fractureImpulseValue"]');
+  const fracClearBtn = panel.querySelector('[data-action="fractureClear"]');
+  const fracStatusEl = panel.querySelector('[data-role="fractureStatus"]');
+  let fracTelemetryTimer = 0;
+
+  const stopFractureTelemetry = () => {
+    if (fracTelemetryTimer) {
+      clearInterval(fracTelemetryTimer);
+      fracTelemetryTimer = 0;
+    }
+  };
+  const refreshFractureTelemetry = async () => {
+    try {
+      const snap = await viewer.scene.models.inspectFractures();
+      if (snap.activeFractures === 0) {
+        stopFractureTelemetry();
+        fracStatusEl.textContent = fracModeEl.checked
+          ? '点击即碎已开启 · 点击任意幕墙玻璃或混凝土构件（落地碎片可再点二次碎裂）'
+          : '待命 · 勾选“点击即碎”后点击建筑构件实时损毁';
+        return;
+      }
+      fracStatusEl.textContent =
+        `碎裂 ${snap.activeFractures} 处 · 碎片 ${snap.totalPieces} (不透明 ${snap.opaquePieces} / 玻璃 ${snap.glassPieces}) · ` +
+        `状态 ${snap.sleepState} · tick ${snap.simulationTick} · dispatch ${snap.dispatchCount}`;
+    } catch {
+      // Ignore teardown races.
+    }
+  };
+  const startFractureTelemetry = () => {
+    if (fracTelemetryTimer) return;
+    fracTelemetryTimer = setInterval(() => {
+      void refreshFractureTelemetry();
+    }, 350);
+  };
+
+  fracModeEl.addEventListener('change', () => {
+    viewer.canvas.style.cursor = fracModeEl.checked ? 'crosshair' : '';
+    void refreshFractureTelemetry();
+    if (onStatus) {
+      onStatus(
+        fracModeEl.checked
+          ? '点击即碎模式已开启：左键点击任意玻璃/墙体即刻实时切碎（点击碎片支持二次碎裂）'
+          : '已切换回普通点选模式'
+      );
+    }
+  });
+  fracPiecesEl.addEventListener('input', () => {
+    fracPiecesValEl.textContent = String(fracPiecesEl.value);
+  });
+  fracImpulseEl.addEventListener('input', () => {
+    fracImpulseValEl.textContent = Number(fracImpulseEl.value).toFixed(1) + 'm/s';
+  });
+  const fracPresets = {
+    crisp: { pieces: 24, impulse: 13 },
+    heavy: { pieces: 48, impulse: 24 },
+    obliterate: { pieces: 84, impulse: 38 },
+  };
+  for (const btn of panel.querySelectorAll('[data-frac-preset]')) {
+    btn.addEventListener('click', () => {
+      const cfg = fracPresets[btn.dataset.fracPreset];
+      if (!cfg) return;
+      fracPiecesEl.value = String(cfg.pieces);
+      fracPiecesValEl.textContent = String(cfg.pieces);
+      fracImpulseEl.value = String(cfg.impulse);
+      fracImpulseValEl.textContent = cfg.impulse.toFixed(1) + 'm/s';
+      if (!fracModeEl.checked) {
+        fracModeEl.checked = true;
+        viewer.canvas.style.cursor = 'crosshair';
+        void refreshFractureTelemetry();
+      }
+      if (onStatus) {
+        onStatus(`已切换碎裂烈度：${btn.textContent} · 冲量 ${cfg.impulse.toFixed(1)}m/s（大构件自动按尺度再加细）`);
+      }
+    });
+  }
+  fracClearBtn.addEventListener('click', async () => {
+    try {
+      await viewer.scene.models.clearFractures();
+      stopFractureTelemetry();
+      await refreshFractureTelemetry();
+      if (onStatus) onStatus('已清空全部碎片并复原所有原构件');
+    } catch (error) {
+      if (onStatus) onStatus('复原失败: ' + String(error));
+    }
+  });
+
   return {
+    isFractureMode() {
+      return Boolean(fracModeEl.checked);
+    },
+    async handleFractureClick(u, v) {
+      const impulse = Number(fracImpulseEl.value);
+      const opts = {
+        pattern: fracPatternEl.value,
+        pieceCount: Number(fracPiecesEl.value),
+        impulse,
+        angularImpulse: Math.min(35, Math.max(4, impulse * 0.52)),
+        allowSecondaryFracture: true,
+        maxFractureLevel: 3,
+      };
+      const result = await viewer.scene.models.fractureAt(u, v, opts);
+      if (!result) {
+        if (onStatus) onStatus('未击中可碎裂构件（或已达最大二次碎裂层级）');
+        return null;
+      }
+      startFractureTelemetry();
+      void refreshFractureTelemetry();
+      const label =
+        result.hitKind === 'fracture'
+          ? `二次碎裂 (Lv.${result.fractureLevel})`
+          : result.translucent
+            ? '玻璃放射碎裂'
+            : '实心3D块切';
+      if (onStatus) {
+        onStatus(
+          `${label} [${result.pattern}] · 生成 ${result.pieceCount} 块 (${result.triangleCount} 三角) · ` +
+            `抽 ${result.extractMs.toFixed(1)}ms / 切 ${result.fractureMs.toFixed(1)}ms`
+        );
+      }
+      return result;
+    },
     setPickedHit(hit) {
       selectTargetFromHit(hit, true);
     },
     destroy() {
       stopExplodePlayback();
+      stopFractureTelemetry();
+      viewer.canvas.style.cursor = '';
+      void stopS3Program(false);
       root.remove();
     },
   };

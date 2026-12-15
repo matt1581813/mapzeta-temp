@@ -14,6 +14,7 @@ import { readMeshoptGpuGeometryRequest } from '../shared/data/MeshoptGpuGeometry
 import type { MeshoptGpuGeometryRequest, MeshoptGpuGeometryData } from '../shared/data/MeshoptGpuGeometry.js';
 import { readNativeStreamRequest } from '../shared/nanite/NativeStream.js';
 import type { NativeStreamRequest, NativeStreamReply } from '../shared/nanite/NativeStream.js';
+import { collectFracturePackageTransferables } from '../shared/protocol/FeatureFractureProtocol.js';
 import { loadNativeGeometry } from './loaders/nanite/loadNativeGeometry.js';
 import { readNativeGeometryRequest } from '../shared/nanite/NativeGeometry.js';
 import type { NativeGeometryRequest, NativeGeometryData } from '../shared/nanite/NativeGeometry.js';
@@ -522,7 +523,9 @@ export class ResourceWorkerRuntime {
       const transfer: Transferable[] =
         stream?.kind === 'preparedBlock'
           ? [stream.bytes]
-          : stream?.kind === 'featurePages'
+          : stream?.kind === 'fracturePackage'
+            ? collectFracturePackageTransferables(stream.package)
+            : stream?.kind === 'featurePages'
             ? stream.pages.flatMap((page) => (page.bytes === undefined ? [] : [page.bytes]))
             : stream?.kind === 'featureBounds'
               ? [

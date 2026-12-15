@@ -21,6 +21,17 @@ interface OperationResult {
   readonly cameraController?: CameraControllerConfiguration | undefined;
   readonly imageryLayer?: ImageryLayerSnapshot | undefined;
   readonly resourceCache?: SceneCacheResult | undefined;
+  readonly featureTransformProgram?:
+    | import('../../shared/protocol/FeatureTransformProgramProtocol.js').FeatureTransformProgramRuntimeSnapshot
+    | null
+    | undefined;
+  readonly fracture?:
+    | import('../../shared/protocol/FeatureFractureProtocol.js').FeatureFractureResult
+    | null
+    | undefined;
+  readonly fractures?:
+    | import('../../shared/protocol/FeatureFractureProtocol.js').FeatureFractureRuntimeSnapshot
+    | undefined;
 }
 
 /** One explicit API operation awaiting its Worker response. */
@@ -76,6 +87,46 @@ export class SceneWorkerClient extends EventTarget {
   /** Forward one normalized canvas point to the owning Scene Worker. */
   async pick(u: number, v: number) {
     return (await this._request({ type: 'pick', u, v }, [])).pick;
+  }
+
+  /** Inspect live Scene Worker runtime diagnostics for an active FeatureTransformProgram. */
+  async inspectFeatureTransformProgram(
+    id: number
+  ): Promise<
+    import('../../shared/protocol/FeatureTransformProgramProtocol.js').FeatureTransformProgramRuntimeSnapshot | null
+  > {
+    const result = await this._request({ type: 'inspectModelFeatureTransformProgram', id }, []);
+    return result.featureTransformProgram ?? null;
+  }
+
+  /** Fracture a feature/primitive target on GPU via Resource Worker real-time slicing. */
+  async fractureModelFeature(
+    target: import('../../shared/protocol/ModelStyleProtocol.js').NormalizedModelStyleTarget,
+    options: import('../../shared/protocol/FeatureFractureProtocol.js').NormalizedFeatureFractureOptions
+  ): Promise<import('../../shared/protocol/FeatureFractureProtocol.js').FeatureFractureResult | null> {
+    const result = await this._request({ type: 'fractureModelFeature', target, options }, []);
+    return result.fracture ?? null;
+  }
+
+  /** Pick and fracture the primitive or shard at normalized canvas coordinates (u, v). */
+  async fractureModelAt(
+    u: number,
+    v: number,
+    options: import('../../shared/protocol/FeatureFractureProtocol.js').NormalizedFeatureFractureOptions
+  ): Promise<import('../../shared/protocol/FeatureFractureProtocol.js').FeatureFractureResult | null> {
+    const result = await this._request({ type: 'fractureModelAt', u, v, options }, []);
+    return result.fracture ?? null;
+  }
+
+  /** Inspect live Scene Worker fracture pool diagnostics and auto-sleep status. */
+  async inspectModelFractures(): Promise<
+    import('../../shared/protocol/FeatureFractureProtocol.js').FeatureFractureRuntimeSnapshot
+  > {
+    const result = await this._request({ type: 'inspectModelFractures' }, []);
+    if (result.fractures === undefined) {
+      throw new Error('Worker fracture snapshot is missing.');
+    }
+    return result.fractures;
   }
 
   requestModel(
@@ -350,6 +401,9 @@ export class SceneWorkerClient extends EventTarget {
           cameraController: reply.cameraController,
           imageryLayer: reply.imageryLayer,
           resourceCache: reply.resourceCache,
+          featureTransformProgram: reply.featureTransformProgram,
+          fracture: reply.fracture,
+          fractures: reply.fractures,
         });
       }
     } catch (error) {

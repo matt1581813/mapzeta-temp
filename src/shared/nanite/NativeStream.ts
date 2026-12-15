@@ -14,6 +14,12 @@ import type { NativePreparedBlock, NativePreparedRootBatch } from './NativePrepa
 import type { NativeRootRequest } from './NativeRoot.js';
 import type { NativeGeometryRequest, NativeGeometryData } from './NativeGeometry.js';
 import type { NativeLodCluster, NativeLodDirectory } from './NativeLodDirectory.js';
+import {
+  readFeatureFractureOptions,
+  readFracturePackagePayload,
+  type FracturePackagePayload,
+  type NormalizedFeatureFractureOptions,
+} from '../protocol/FeatureFractureProtocol.js';
 
 export interface NativeStreamOpen {
   readonly action: 'open';
@@ -63,6 +69,8 @@ export interface FeatureTargetMatch {
   readonly localCount: number;
   readonly constantComponents: readonly number[];
   readonly constantGeometries: readonly number[];
+  /** Parallel to constantGeometries when query.kind === 'all': exact constant localId per geometry. */
+  readonly constantGeometryLocalIds?: readonly number[] | undefined;
   readonly pagedGeometries: readonly number[];
 }
 export interface FeatureTargetResolution {
@@ -134,11 +142,43 @@ export interface FeatureIdentity {
   readonly sourcePrimitive?: number;
   readonly metadata?: { readonly propertyTable: number; readonly row: number };
 }
+/** Resource Worker request: extract one MZTT feature's leaf triangles and fracture into closed pieces. */
+export interface FractureMzttFeatureRequest {
+  readonly action: 'fractureMzttFeature';
+  readonly tileUrl: string;
+  readonly feature?: FeatureDescriptor | undefined;
+  readonly catalog?: NativePreparedBlock | undefined;
+  readonly geometry: number;
+  readonly set: number;
+  readonly localId: number;
+  readonly hintPage?: number | undefined;
+  readonly hintCluster?: number | undefined;
+  readonly translucent: boolean;
+  readonly rayOriginLocal?: readonly [number, number, number] | undefined;
+  readonly rayDirLocal?: readonly [number, number, number] | undefined;
+  readonly impactLocal?: readonly [number, number, number] | undefined;
+  readonly impactNormalLocal?: readonly [number, number, number] | undefined;
+  readonly options: NormalizedFeatureFractureOptions;
+}
+/** Resource Worker request: fracture an arbitrary local triangle mesh (glTF primitive or secondary piece). */
+export interface FractureRawMeshRequest {
+  readonly action: 'fractureRawMesh';
+  readonly positions: Float32Array<ArrayBuffer>;
+  readonly indices: Uint32Array<ArrayBuffer>;
+  readonly translucent: boolean;
+  readonly rayOriginLocal?: readonly [number, number, number] | undefined;
+  readonly rayDirLocal?: readonly [number, number, number] | undefined;
+  readonly impactLocal?: readonly [number, number, number] | undefined;
+  readonly impactNormalLocal?: readonly [number, number, number] | undefined;
+  readonly options: NormalizedFeatureFractureOptions;
+}
 export type NativeStreamRequest =
   | FeatureLookup
   | FeatureResolveTargetsRequest
   | FeatureReadPagesRequest
   | FeatureReadBoundsRequest
+  | FractureMzttFeatureRequest
+  | FractureRawMeshRequest
   | NativeStreamOpen
   | NativeStreamPageRequest
   | { readonly action: 'preparePages'; readonly pages: readonly NativeStreamPageRequest[] }
@@ -196,6 +236,7 @@ type NativeStreamSingleResult =
   | { readonly kind: 'featureTargets'; readonly results: readonly FeatureTargetResolution[] }
   | { readonly kind: 'featurePages'; readonly pages: readonly DecodedFeaturePage[] }
   | { readonly kind: 'featureBounds'; readonly bounds: DecodedFeatureBounds }
+  | { readonly kind: 'fracturePackage'; readonly package: FracturePackagePayload }
   | { readonly kind: 'preparedBlock'; readonly bytes: ArrayBuffer }
   | { readonly kind: 'closed'; readonly key: string }
   | { readonly kind: 'preparedCatalog'; readonly key: string; readonly count: number };
@@ -251,9 +292,103 @@ export function readNativeStreamRequest(value: unknown): NativeStreamRequest {
       'pages',
       'queries',
       'block',
+      'tileUrl',
+      'feature',
+      'set',
+      'localId',
+      'hintPage',
+      'hintCluster',
+      'translucent',
+      'rayOriginLocal',
+      'rayDirLocal',
+      'impactLocal',
+      'impactNormalLocal',
+      'options',
+      'positions',
+      'indices',
     ]),
     'native stream'
   );
+  if (d.action === 'fractureMzttFeature') {
+    const tileUrl = new URL(_key(d.tileUrl)).href;
+    let feature: FeatureDescriptor | undefined;
+    if (d.feature !== undefined) {
+      const f = captureResourceFields(
+        d.feature,
+        new Set(['token', 'url', 'total', 'length']),
+        'fracture MZFT descriptor'
+      );
+      const total = _integer(f.total, 0xffffffff);
+      const length = _integer(f.length, 0xffffffff);
+      if (length < 56 || length > total) {
+        throw new RangeError('Invalid MZFT directory length.');
+      }
+      feature = { token: _key(f.token), url: new URL(_key(f.url)).href, total, length };
+    }
+    const catalog = d.catalog === undefined ? undefined : readNativeRootCatalogBlock(d.catalog);
+    const geometry = _integer(d.geometry, 0xffffffff);
+    const set = _integer(d.set, 0xffff);
+    const localId = _integer(d.localId, 0xffffffff);
+    const hintPage = d.hintPage === undefined ? undefined : _integer(d.hintPage, 0xffffffff);
+    const hintCluster = d.hintCluster === undefined ? undefined : _integer(d.hintCluster, 0xffffffff);
+    const translucent = Boolean(d.translucent);
+    const readOptVec3 = (v: unknown): readonly [number, number, number] | undefined => {
+      if (v === undefined) {
+        return undefined;
+      }
+      if (!Array.isArray(v) || v.length !== 3 || !v.every((n) => typeof n === 'number' && Number.isFinite(n))) {
+        throw new TypeError('Invalid fracture vector.');
+      }
+      return [v[0] as number, v[1] as number, v[2] as number];
+    };
+    return {
+      action: 'fractureMzttFeature',
+      tileUrl,
+      ...(feature === undefined ? {} : { feature }),
+      ...(catalog === undefined ? {} : { catalog }),
+      geometry,
+      set,
+      localId,
+      ...(hintPage === undefined ? {} : { hintPage }),
+      ...(hintCluster === undefined ? {} : { hintCluster }),
+      translucent,
+      ...(d.rayOriginLocal === undefined ? {} : { rayOriginLocal: readOptVec3(d.rayOriginLocal) }),
+      ...(d.rayDirLocal === undefined ? {} : { rayDirLocal: readOptVec3(d.rayDirLocal) }),
+      ...(d.impactLocal === undefined ? {} : { impactLocal: readOptVec3(d.impactLocal) }),
+      ...(d.impactNormalLocal === undefined ? {} : { impactNormalLocal: readOptVec3(d.impactNormalLocal) }),
+      options: readFeatureFractureOptions(d.options),
+    };
+  }
+  if (d.action === 'fractureRawMesh') {
+    if (
+      !(d.positions instanceof Float32Array && d.positions.buffer instanceof ArrayBuffer) ||
+      d.positions.length % 3 !== 0 ||
+      !(d.indices instanceof Uint32Array && d.indices.buffer instanceof ArrayBuffer) ||
+      d.indices.length % 3 !== 0
+    ) {
+      throw new TypeError('Invalid raw mesh fracture buffers.');
+    }
+    const readOptVec3 = (v: unknown): readonly [number, number, number] | undefined => {
+      if (v === undefined) {
+        return undefined;
+      }
+      if (!Array.isArray(v) || v.length !== 3 || !v.every((n) => typeof n === 'number' && Number.isFinite(n))) {
+        throw new TypeError('Invalid fracture vector.');
+      }
+      return [v[0] as number, v[1] as number, v[2] as number];
+    };
+    return {
+      action: 'fractureRawMesh',
+      positions: d.positions as Float32Array<ArrayBuffer>,
+      indices: d.indices as Uint32Array<ArrayBuffer>,
+      translucent: Boolean(d.translucent),
+      ...(d.rayOriginLocal === undefined ? {} : { rayOriginLocal: readOptVec3(d.rayOriginLocal) }),
+      ...(d.rayDirLocal === undefined ? {} : { rayDirLocal: readOptVec3(d.rayDirLocal) }),
+      ...(d.impactLocal === undefined ? {} : { impactLocal: readOptVec3(d.impactLocal) }),
+      ...(d.impactNormalLocal === undefined ? {} : { impactNormalLocal: readOptVec3(d.impactNormalLocal) }),
+      options: readFeatureFractureOptions(d.options),
+    };
+  }
   if (d.action === 'open') {
     const directory = readNativeRootRequest(d.directory);
     const geometry = readNativeGeometryCatalog(d.geometry);
@@ -451,9 +586,13 @@ export function readNativeStreamResult(value: unknown): NativeStreamResult {
       'pages',
       'bounds',
       'bytes',
+      'package',
     ]),
     'native stream result'
   );
+  if (d.kind === 'fracturePackage') {
+    return { kind: 'fracturePackage', package: readFracturePackagePayload(d.package) };
+  }
   if (d.kind === 'feature' && d.identity !== null && typeof d.identity === 'object') {
     return { kind: 'feature', identity: d.identity as FeatureIdentity };
   }

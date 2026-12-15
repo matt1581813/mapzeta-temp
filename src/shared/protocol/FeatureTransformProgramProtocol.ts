@@ -1,6 +1,35 @@
 import { captureResourceFields } from '../data/ResourceRequest.js';
 
-export type FeatureTransformProgramMode = 'stateless';
+export type FeatureTransformProgramMode = 'stateless' | 'stateful';
+
+export const FEATURE_MATERIAL_UNKNOWN = 0;
+export const FEATURE_MATERIAL_OPAQUE = 1;
+export const FEATURE_MATERIAL_MASKED = 2;
+export const FEATURE_MATERIAL_TRANSLUCENT = 3;
+export const FEATURE_MATERIAL_MIXED = 4;
+
+export type FeatureMaterialClass =
+  | typeof FEATURE_MATERIAL_UNKNOWN
+  | typeof FEATURE_MATERIAL_OPAQUE
+  | typeof FEATURE_MATERIAL_MASKED
+  | typeof FEATURE_MATERIAL_TRANSLUCENT
+  | typeof FEATURE_MATERIAL_MIXED;
+
+export type FeatureTransformSleepState = 'preparing' | 'active' | 'sleepPending' | 'sleeping';
+
+export interface FeatureTransformProgramRuntimeSnapshot {
+  readonly id: number;
+  readonly label: string;
+  readonly mode: FeatureTransformProgramMode;
+  readonly enabled: boolean;
+  readonly paused: boolean;
+  readonly sleepState: FeatureTransformSleepState;
+  readonly simulationTick: number;
+  readonly wakeRevision: number;
+  readonly activeCount: number;
+  readonly dispatchCount: number;
+  readonly refitCount: number;
+}
 
 export type FeatureTransformUniformType =
   | 'f32'
@@ -34,15 +63,35 @@ export type NormalizedFeatureBoundsPolicy =
 export interface FeatureTransformProgramOptions {
   /** Optional diagnostic label shown in GPU shader labels and compilation errors. */
   readonly id?: string;
-  /** Execution mode; S2 supports stateless pure-function evaluation (S3 extends stateful). */
+  /** Execution mode: 'stateless' pure evaluation or 'stateful' double-buffered fixed-step GPU simulation. */
   readonly mode?: FeatureTransformProgramMode;
-  /** Optional pure WGSL helper functions placed above computeFeature. */
+  /** Optional pure WGSL helper functions placed above initFeatureState / computeFeature / stepFeature. */
   readonly helpersWgsl?: string;
   /**
-   * Body (or full declaration) of `fn computeFeature(ctx: FeatureContext, u: UserUniforms) -> FeatureOutput`.
-   * If `fn computeFeature` is omitted, the string is treated as the body of `computeFeature`.
+   * Optional stateful initializer (`fn initFeatureState(ctx: FeatureContext, u: UserUniforms) -> FeatureState`
+   * or its function body operating on pre-declared `var state = zeroFeatureState()`). Ignored in stateless mode.
+   */
+  readonly initWgsl?: string;
+  /**
+   * Stateless: body or full declaration of `fn computeFeature(ctx: FeatureContext, u: UserUniforms) -> FeatureOutput`.
+   * Stateful: body (mutating `state` and `out`) or full declaration of
+   * `fn stepFeature(ctx: FeatureContext, u: UserUniforms, stateIn: FeatureState) -> FeatureStepResult`.
    */
   readonly wgsl: string;
+  /** Stateful only: persistent vec4f state slots per feature in [1..8] (16B..128B per feature); defaults to 2. */
+  readonly stateVec4s?: number;
+  /** Stateful only: fixed simulation sub-step in seconds within [1/240..1/15]; defaults to 1/60. */
+  readonly fixedStepSeconds?: number;
+  /** Stateful only: maximum sub-steps executed per rendered frame within [1..8]; defaults to 4. */
+  readonly maxSubSteps?: number;
+  /** Stateful only: frame deltaTime clamp in seconds within [0.005..0.25]; defaults to 0.05. */
+  readonly maxDeltaSeconds?: number;
+  /** Stateful only: automatically transition to Sleeping (0 GPU dispatch) once all features report canSleep != 0; defaults to true. */
+  readonly autoSleep?: boolean;
+  /** Stateful only: automatically bump wakeRevision and wake sleeping simulation on setUniforms / setOriginEcef; defaults to true. */
+  readonly wakeOnUniformChange?: boolean;
+  /** Stateful only: start paused without advancing simulation ticks; defaults to false. */
+  readonly paused?: boolean;
   /** Named std140 uniform schema accessible through `u.<name>` in WGSL. */
   readonly uniforms?: Readonly<Record<string, FeatureTransformUniformType>>;
   /** Optional initial values for declared uniforms; unspecified fields default to zero. */
@@ -77,7 +126,15 @@ export interface NormalizedFeatureTransformProgramOptions {
   readonly id: string;
   readonly mode: FeatureTransformProgramMode;
   readonly helpersWgsl: string;
+  readonly initWgsl: string;
   readonly wgsl: string;
+  readonly stateVec4s: number;
+  readonly fixedStepSeconds: number;
+  readonly maxSubSteps: number;
+  readonly maxDeltaSeconds: number;
+  readonly autoSleep: boolean;
+  readonly wakeOnUniformChange: boolean;
+  readonly paused: boolean;
   readonly uniformLayout: NormalizedFeatureUniformLayout;
   readonly initialUniformBytes: Uint8Array;
   readonly originEcef?: readonly [number, number, number] | undefined;
@@ -88,6 +145,9 @@ export interface NormalizedFeatureTransformProgramOptions {
 
 export interface FeatureTransformProgramPatch {
   readonly enabled?: boolean;
+  readonly paused?: boolean;
+  readonly wake?: boolean;
+  readonly resetState?: boolean;
   readonly uniformBytes?: Uint8Array;
   readonly originEcef?: readonly [number, number, number] | null;
   readonly boundsPolicy?: NormalizedFeatureBoundsPolicy;
@@ -96,6 +156,11 @@ export interface FeatureTransformProgramPatch {
 export const MAXIMUM_FEATURE_PROGRAM_WGSL_CHARS = 32_768;
 export const MAXIMUM_FEATURE_PROGRAM_UNIFORM_BYTES = 4096;
 export const MAXIMUM_FEATURE_PROGRAM_UNIFORM_FIELDS = 64;
+export const MAXIMUM_FEATURE_PROGRAM_STATE_VEC4S = 8;
+export const DEFAULT_FEATURE_PROGRAM_STATE_VEC4S = 2;
+export const DEFAULT_FEATURE_PROGRAM_FIXED_STEP_SECONDS = 1 / 60;
+export const DEFAULT_FEATURE_PROGRAM_MAX_SUB_STEPS = 4;
+export const DEFAULT_FEATURE_PROGRAM_MAX_DELTA_SECONDS = 0.05;
 
 const IDENT_RE = /^[A-Za-z][A-Za-z0-9_]*$/;
 const VALID_UNIFORM_TYPES = new Set<FeatureTransformUniformType>([
@@ -141,7 +206,15 @@ const programFields = new Set([
   'id',
   'mode',
   'helpersWgsl',
+  'initWgsl',
   'wgsl',
+  'stateVec4s',
+  'fixedStepSeconds',
+  'maxSubSteps',
+  'maxDeltaSeconds',
+  'autoSleep',
+  'wakeOnUniformChange',
+  'paused',
   'uniforms',
   'initialUniforms',
   'originEcef',
@@ -349,7 +422,7 @@ export function readOriginEcef(
   return Object.freeze([x, y, z] as const);
 }
 
-/** Validate and normalize a stateless FeatureTransformProgramOptions object at the public API / RPC boundary. */
+/** Validate and normalize a FeatureTransformProgramOptions object at the public API / RPC boundary. */
 export function readFeatureTransformProgramOptions(
   value: unknown,
   defaultModelId?: number
@@ -360,8 +433,10 @@ export function readFeatureTransformProgramOptions(
     throw new TypeError('FeatureTransformProgram id must be a non-empty string (max 128 chars).');
   }
   const mode = raw.mode ?? 'stateless';
-  if (mode !== 'stateless') {
-    throw new TypeError(`Unsupported FeatureTransformProgram mode "${String(mode)}"; S2 supports 'stateless'.`);
+  if (mode !== 'stateless' && mode !== 'stateful') {
+    throw new TypeError(
+      `Unsupported FeatureTransformProgram mode "${String(mode)}"; supported modes are 'stateless' and 'stateful'.`
+    );
   }
   const helpersWgsl = raw.helpersWgsl ?? '';
   if (typeof helpersWgsl !== 'string' || helpersWgsl.length > MAXIMUM_FEATURE_PROGRAM_WGSL_CHARS) {
@@ -369,11 +444,62 @@ export function readFeatureTransformProgramOptions(
       `FeatureTransformProgram helpersWgsl must be a string (max ${MAXIMUM_FEATURE_PROGRAM_WGSL_CHARS} chars).`
     );
   }
+  const initWgsl = raw.initWgsl ?? '';
+  if (typeof initWgsl !== 'string' || initWgsl.length > MAXIMUM_FEATURE_PROGRAM_WGSL_CHARS) {
+    throw new TypeError(
+      `FeatureTransformProgram initWgsl must be a string (max ${MAXIMUM_FEATURE_PROGRAM_WGSL_CHARS} chars).`
+    );
+  }
   const wgsl = raw.wgsl;
   if (typeof wgsl !== 'string' || wgsl.trim().length === 0 || wgsl.length > MAXIMUM_FEATURE_PROGRAM_WGSL_CHARS) {
     throw new TypeError(
       `FeatureTransformProgram wgsl must be a non-empty string (max ${MAXIMUM_FEATURE_PROGRAM_WGSL_CHARS} chars).`
     );
+  }
+  const stateVec4s = raw.stateVec4s ?? DEFAULT_FEATURE_PROGRAM_STATE_VEC4S;
+  if (
+    typeof stateVec4s !== 'number' ||
+    !Number.isInteger(stateVec4s) ||
+    stateVec4s < 1 ||
+    stateVec4s > MAXIMUM_FEATURE_PROGRAM_STATE_VEC4S
+  ) {
+    throw new RangeError(
+      `FeatureTransformProgram stateVec4s must be an integer in [1, ${MAXIMUM_FEATURE_PROGRAM_STATE_VEC4S}].`
+    );
+  }
+  const fixedStepSeconds = raw.fixedStepSeconds ?? DEFAULT_FEATURE_PROGRAM_FIXED_STEP_SECONDS;
+  if (
+    typeof fixedStepSeconds !== 'number' ||
+    !Number.isFinite(fixedStepSeconds) ||
+    fixedStepSeconds < 1 / 240 - 1e-6 ||
+    fixedStepSeconds > 1 / 15 + 1e-6
+  ) {
+    throw new RangeError('FeatureTransformProgram fixedStepSeconds must be finite in [1/240, 1/15].');
+  }
+  const maxSubSteps = raw.maxSubSteps ?? DEFAULT_FEATURE_PROGRAM_MAX_SUB_STEPS;
+  if (typeof maxSubSteps !== 'number' || !Number.isInteger(maxSubSteps) || maxSubSteps < 1 || maxSubSteps > 8) {
+    throw new RangeError('FeatureTransformProgram maxSubSteps must be an integer in [1, 8].');
+  }
+  const maxDeltaSeconds = raw.maxDeltaSeconds ?? DEFAULT_FEATURE_PROGRAM_MAX_DELTA_SECONDS;
+  if (
+    typeof maxDeltaSeconds !== 'number' ||
+    !Number.isFinite(maxDeltaSeconds) ||
+    maxDeltaSeconds < 0.005 ||
+    maxDeltaSeconds > 0.25
+  ) {
+    throw new RangeError('FeatureTransformProgram maxDeltaSeconds must be finite in [0.005, 0.25].');
+  }
+  const autoSleep = raw.autoSleep ?? true;
+  if (typeof autoSleep !== 'boolean') {
+    throw new TypeError('FeatureTransformProgram autoSleep must be a boolean.');
+  }
+  const wakeOnUniformChange = raw.wakeOnUniformChange ?? true;
+  if (typeof wakeOnUniformChange !== 'boolean') {
+    throw new TypeError('FeatureTransformProgram wakeOnUniformChange must be a boolean.');
+  }
+  const paused = raw.paused ?? false;
+  if (typeof paused !== 'boolean') {
+    throw new TypeError('FeatureTransformProgram paused must be a boolean.');
   }
   const uniformLayout = buildFeatureUniformLayout(raw.uniforms);
   const initialUniformBytes = packFeatureTransformUniforms(uniformLayout, raw.initialUniforms);
@@ -410,13 +536,77 @@ export function readFeatureTransformProgramOptions(
     id,
     mode,
     helpersWgsl,
+    initWgsl,
     wgsl,
+    stateVec4s,
+    fixedStepSeconds,
+    maxSubSteps,
+    maxDeltaSeconds,
+    autoSleep,
+    wakeOnUniformChange,
+    paused,
     uniformLayout,
     initialUniformBytes,
     ...(originEcef === undefined ? {} : { originEcef }),
     boundsPolicy,
     ...(modelIds === undefined ? {} : { modelIds }),
     enabled,
+  });
+}
+
+/** Validate a runtime snapshot received from Scene Worker via inspectModelFeatureTransformProgram. */
+export function readFeatureTransformProgramRuntimeSnapshot(
+  value: unknown
+): FeatureTransformProgramRuntimeSnapshot | null {
+  if (value === null) {
+    return null;
+  }
+  if (typeof value !== 'object' || value === undefined || Array.isArray(value)) {
+    throw new TypeError('FeatureTransformProgram runtime snapshot must be an object or null.');
+  }
+  const r = value as Record<string, unknown>;
+  if (
+    typeof r.id !== 'number' ||
+    !Number.isSafeInteger(r.id) ||
+    r.id < 0 ||
+    typeof r.label !== 'string' ||
+    (r.mode !== 'stateless' && r.mode !== 'stateful') ||
+    typeof r.enabled !== 'boolean' ||
+    typeof r.paused !== 'boolean' ||
+    (r.sleepState !== 'preparing' &&
+      r.sleepState !== 'active' &&
+      r.sleepState !== 'sleepPending' &&
+      r.sleepState !== 'sleeping') ||
+    typeof r.simulationTick !== 'number' ||
+    !Number.isSafeInteger(r.simulationTick) ||
+    r.simulationTick < 0 ||
+    typeof r.wakeRevision !== 'number' ||
+    !Number.isSafeInteger(r.wakeRevision) ||
+    r.wakeRevision < 0 ||
+    typeof r.activeCount !== 'number' ||
+    !Number.isSafeInteger(r.activeCount) ||
+    r.activeCount < 0 ||
+    typeof r.dispatchCount !== 'number' ||
+    !Number.isSafeInteger(r.dispatchCount) ||
+    r.dispatchCount < 0 ||
+    typeof r.refitCount !== 'number' ||
+    !Number.isSafeInteger(r.refitCount) ||
+    r.refitCount < 0
+  ) {
+    throw new TypeError('Malformed FeatureTransformProgram runtime snapshot.');
+  }
+  return Object.freeze({
+    id: r.id,
+    label: r.label,
+    mode: r.mode,
+    enabled: r.enabled,
+    paused: r.paused,
+    sleepState: r.sleepState,
+    simulationTick: r.simulationTick,
+    wakeRevision: r.wakeRevision,
+    activeCount: r.activeCount,
+    dispatchCount: r.dispatchCount,
+    refitCount: r.refitCount,
   });
 }
 
@@ -449,7 +639,15 @@ export function readNormalizedFeatureTransformProgramOptions(
     id: obj.id,
     mode: obj.mode,
     helpersWgsl: obj.helpersWgsl,
+    initWgsl: obj.initWgsl,
     wgsl: obj.wgsl,
+    stateVec4s: obj.stateVec4s,
+    fixedStepSeconds: obj.fixedStepSeconds,
+    maxSubSteps: obj.maxSubSteps,
+    maxDeltaSeconds: obj.maxDeltaSeconds,
+    autoSleep: obj.autoSleep,
+    wakeOnUniformChange: obj.wakeOnUniformChange,
+    paused: obj.paused,
     uniforms: Object.keys(schema).length > 0 ? schema : undefined,
     originEcef: obj.originEcef,
     boundsPolicy: boundsPolicyInput,

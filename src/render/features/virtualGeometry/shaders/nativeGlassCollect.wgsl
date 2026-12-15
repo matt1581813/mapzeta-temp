@@ -46,6 +46,6 @@ fn collectFragment(pixel: vec4f, color: vec4f) -> vec4f {
 @fragment fn collectIndexed(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
   return collectFragment(pixel, material.color);
 }
-@fragment fn collectCluster(@builtin(position) pixel: vec4f, @location(0) @interpolate(flat) color: vec4f) -> @location(0) vec4f {
+@fragment fn collectCluster(@builtin(position) pixel: vec4f, @location(0) color: vec4f) -> @location(0) vec4f {
   return collectFragment(pixel, color);
 }

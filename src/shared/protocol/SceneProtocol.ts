@@ -27,11 +27,21 @@ import { readModelCreateConfiguration, readModelTransformPatch, readModelSnapsho
 import type { ModelCreateConfiguration, ModelTransformPatch, ModelSnapshot } from './ModelProtocol.js';
 import {
   readFeatureBoundsPolicy,
+  readFeatureTransformProgramRuntimeSnapshot,
   readNormalizedFeatureTransformProgramOptions,
   readOriginEcef,
   type FeatureTransformProgramPatch,
+  type FeatureTransformProgramRuntimeSnapshot,
   type NormalizedFeatureTransformProgramOptions,
 } from './FeatureTransformProgramProtocol.js';
+import {
+  readFeatureFractureOptions,
+  readFeatureFractureResult,
+  readFeatureFractureRuntimeSnapshot,
+  type FeatureFractureResult,
+  type FeatureFractureRuntimeSnapshot,
+  type NormalizedFeatureFractureOptions,
+} from './FeatureFractureProtocol.js';
 import {
   readModelExplodeOptions,
   readModelFeatureStyleEntries,
@@ -184,6 +194,28 @@ export type SceneOperation =
       readonly type: 'destroyModelFeatureTransformProgram';
       readonly id: number;
     }
+  | {
+      readonly type: 'inspectModelFeatureTransformProgram';
+      readonly id: number;
+    }
+  | {
+      readonly type: 'fractureModelFeature';
+      readonly target: NormalizedModelStyleTarget;
+      readonly options: NormalizedFeatureFractureOptions;
+    }
+  | {
+      readonly type: 'fractureModelAt';
+      readonly u: number;
+      readonly v: number;
+      readonly options: NormalizedFeatureFractureOptions;
+    }
+  | {
+      readonly type: 'clearModelFractures';
+      readonly modelId?: number | undefined;
+    }
+  | {
+      readonly type: 'inspectModelFractures';
+    }
   | { readonly type: 'configureGlobe'; readonly patch: GlobePatch }
   | { readonly type: 'removeGlobe' }
   | {
@@ -307,6 +339,9 @@ export type SceneReply =
       readonly cameraController?: CameraControllerConfiguration | undefined;
       readonly imageryLayer?: ImageryLayerSnapshot | undefined;
       readonly resourceCache?: SceneCacheResult | undefined;
+      readonly featureTransformProgram?: FeatureTransformProgramRuntimeSnapshot | null | undefined;
+      readonly fracture?: FeatureFractureResult | null | undefined;
+      readonly fractures?: FeatureFractureRuntimeSnapshot | undefined;
     }
   | { readonly type: 'lightning'; readonly lightning: WeatherLightningEventDetail }
   | { readonly type: 'weatherState'; readonly weather: WeatherSnapshot }
@@ -477,6 +512,27 @@ export function readSceneMessage(value: unknown): SceneMessage {
             : (() => {
                 throw new TypeError('Feature transform program patch enabled must be a boolean.');
               })()),
+        ...(p.paused === undefined
+          ? {}
+          : typeof p.paused === 'boolean'
+            ? { paused: p.paused }
+            : (() => {
+                throw new TypeError('Feature transform program patch paused must be a boolean.');
+              })()),
+        ...(p.wake === undefined
+          ? {}
+          : typeof p.wake === 'boolean'
+            ? { wake: p.wake }
+            : (() => {
+                throw new TypeError('Feature transform program patch wake must be a boolean.');
+              })()),
+        ...(p.resetState === undefined
+          ? {}
+          : typeof p.resetState === 'boolean'
+            ? { resetState: p.resetState }
+            : (() => {
+                throw new TypeError('Feature transform program patch resetState must be a boolean.');
+              })()),
         ...(p.uniformBytes === undefined
           ? {}
           : p.uniformBytes instanceof Uint8Array
@@ -507,7 +563,45 @@ export function readSceneMessage(value: unknown): SceneMessage {
       } as SceneCommand;
     }
     case 'destroyModelFeatureTransformProgram':
+    case 'inspectModelFeatureTransformProgram':
       _readPositiveInteger(record.id, 'feature transform program id');
+      break;
+    case 'fractureModelFeature': {
+      const targets = readModelStyleTargets([record.target]);
+      return {
+        ...(value as SceneCommand),
+        target: targets[0]!,
+        options: readFeatureFractureOptions(record.options),
+      } as SceneCommand;
+    }
+    case 'fractureModelAt': {
+      const u = record.u;
+      const v = record.v;
+      if (
+        typeof u !== 'number' ||
+        !Number.isFinite(u) ||
+        u < 0 ||
+        u > 1 ||
+        typeof v !== 'number' ||
+        !Number.isFinite(v) ||
+        v < 0 ||
+        v > 1
+      ) {
+        throw new RangeError('fractureModelAt coordinates u/v must be finite numbers in [0, 1].');
+      }
+      return {
+        ...(value as SceneCommand),
+        u,
+        v,
+        options: readFeatureFractureOptions(record.options),
+      } as SceneCommand;
+    }
+    case 'clearModelFractures':
+      if (record.modelId !== undefined) {
+        _readPositiveInteger(record.modelId, 'model id');
+      }
+      break;
+    case 'inspectModelFractures':
       break;
     case 'configureGlobe':
       return { ...(value as SceneCommand), patch: readGlobePatch(record.patch) } as SceneCommand;
@@ -701,6 +795,23 @@ export function readSceneReply(value: unknown): SceneReply {
       ...(record.resourceCache === undefined
         ? {}
         : { resourceCache: readSceneCacheResult(record.resourceCache) }),
+      ...(record.featureTransformProgram === undefined
+        ? {}
+        : {
+            featureTransformProgram: readFeatureTransformProgramRuntimeSnapshot(
+              record.featureTransformProgram
+            ),
+          }),
+      ...(record.fracture === undefined
+        ? {}
+        : {
+            fracture: record.fracture === null ? null : readFeatureFractureResult(record.fracture),
+          }),
+      ...(record.fractures === undefined
+        ? {}
+        : {
+            fractures: readFeatureFractureRuntimeSnapshot(record.fractures),
+          }),
     };
   } else {
     throw new TypeError('Unsupported Scene reply');
@@ -714,7 +825,7 @@ export function readSceneReply(value: unknown): SceneReply {
 function readPick(value: unknown): import('../data/ScenePick.js').ScenePickResult {
   const hit = _readRecord(value);
   _readPositiveInteger(hit.modelId, 'modelId');
-  if (hit.kind !== 'gltf' && hit.kind !== 'mztt') {
+  if (hit.kind !== 'gltf' && hit.kind !== 'mztt' && hit.kind !== 'fracture') {
     throw new TypeError('Invalid model pick result.');
   }
   return value as import('../data/ScenePick.js').ScenePickResult;

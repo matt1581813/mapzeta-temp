@@ -99,15 +99,18 @@ fn loadNaniteFeatureMatrix(
   if (matBase == 0u) {
     return NaniteFeatureMatrix(vec4f(1.0, 0.0, 0.0, 0.0), vec4f(0.0, 1.0, 0.0, 0.0), vec4f(0.0, 0.0, 1.0, 0.0), 0u);
   }
+  // Bit 31 of header[2] redirects shared constant-feature GPU placements to a compact virtual transform slot.
+  let xformHint = featureStyleArena[instInfoW + 2u];
+  let effectiveLocalId = select(localId, xformHint & 0x7fffffffu, (xformHint & 0x80000000u) != 0u);
   let hdrFlags = featureStyleArena[matBase];
   let matLocalCount = featureStyleArena[matBase + 1u];
-  if (localId >= matLocalCount) {
+  if (effectiveLocalId >= matLocalCount) {
     return NaniteFeatureMatrix(vec4f(1.0, 0.0, 0.0, 0.0), vec4f(0.0, 1.0, 0.0, 0.0), vec4f(0.0, 0.0, 1.0, 0.0), 0u);
   }
   let activeParity = hdrFlags & 1u;
   let prevValid = (hdrFlags & 2u) != 0u;
   let parity = select(activeParity, activeParity ^ 1u, usePrev && prevValid);
-  let mOff = matBase + 4u + localId * 24u + parity * 12u;
+  let mOff = matBase + 4u + effectiveLocalId * 24u + parity * 12u;
   let r0 = vec4f(
     bitcast<f32>(featureStyleArena[mOff]),
     bitcast<f32>(featureStyleArena[mOff + 1u]),

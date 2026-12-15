@@ -1,4 +1,5 @@
 import type {
+  FeatureTransformProgramMode,
   NormalizedFeatureTransformProgramOptions,
   NormalizedFeatureUniformLayout,
 } from '../../../../shared/protocol/FeatureTransformProgramProtocol.js';
@@ -6,7 +7,7 @@ import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
 import type { BindGroupLayoutRecord } from '../../../gpu/shaders/BindGroupLayoutCache.js';
 
 export interface FeatureTransformWgslDiagnostic {
-  readonly section: 'helpers' | 'wgsl' | 'template';
+  readonly section: 'helpers' | 'init' | 'wgsl' | 'template';
   readonly line: number;
   readonly column: number;
   readonly message: string;
@@ -30,9 +31,12 @@ export class FeatureTransformCompilationError extends Error {
 }
 
 export interface AssembledFeatureTransformShader {
+  readonly mode: FeatureTransformProgramMode;
   readonly code: string;
   readonly helpersStartLine: number;
   readonly helpersLineCount: number;
+  readonly initStartLine: number;
+  readonly initLineCount: number;
   readonly bodyStartLine: number;
   readonly bodyLineCount: number;
   readonly wrappedBody: boolean;
@@ -40,8 +44,11 @@ export interface AssembledFeatureTransformShader {
 
 export interface CompiledFeatureTransformProgram {
   readonly id: string;
+  readonly mode: FeatureTransformProgramMode;
   readonly module: GPUShaderModule;
   readonly pipeline: GPUComputePipeline;
+  readonly initPipeline?: GPUComputePipeline | undefined;
+  readonly repairPipeline?: GPUComputePipeline | undefined;
   readonly assembled: AssembledFeatureTransformShader;
 }
 
@@ -177,7 +184,7 @@ function _scanWgslTokens(source: string): ScannedToken[] {
  */
 export function validateUserFeatureWgsl(
   source: string,
-  section: 'helpers' | 'wgsl'
+  section: 'helpers' | 'init' | 'wgsl'
 ): FeatureTransformWgslDiagnostic[] {
   const diags: FeatureTransformWgslDiagnostic[] = [];
   if (source.trim().length === 0) {
@@ -289,7 +296,13 @@ function _countLines(text: string): number {
   return count;
 }
 
-const TEMPLATE_HEADER = `// Auto-assembled MapZeta FeatureTransformProgram (S2 stateless ABI, WebGPU 1.0 Core).
+const TEMPLATE_HEADER = `// Auto-assembled MapZeta FeatureTransformProgram (S2/S3 ABI, WebGPU 1.0 Core).
+const FEATURE_MATERIAL_UNKNOWN: u32 = 0u;
+const FEATURE_MATERIAL_OPAQUE: u32 = 1u;
+const FEATURE_MATERIAL_MASKED: u32 = 2u;
+const FEATURE_MATERIAL_TRANSLUCENT: u32 = 3u;
+const FEATURE_MATERIAL_MIXED: u32 = 4u;
+
 struct _mz_FeatureTransformParams {
   // x: localCount, y: headerWordOffset, z: transformTableWordOffset,
   // w: flags (bit0: writeParity, bit1: prevValid, bit2: writeBothParities, bit3: enabled)
@@ -300,6 +313,8 @@ struct _mz_FeatureTransformParams {
   counts: vec4u,
   // xyz: fallbackOriginOffset, w: defaultMaterialClass (f32 bitcast u32)
   fallbackOrigin: vec4f,
+  // x: stateReadSlot (0/1), y: subSteps (1..8), z: wakeRevision, w: simulationTick
+  stateMeta: vec4u,
 }
 
 struct FeatureContext {
@@ -438,9 +453,67 @@ fn _mz_mulAffine(a: _mz_Affine3x4, b: _mz_Affine3x4) -> _mz_Affine3x4 {
     vec4f(dot(a1, bc0), dot(a1, bc1), dot(a1, bc2), dot(a1, bt) + a.r1.w),
     vec4f(dot(a2, bc0), dot(a2, bc1), dot(a2, bc2), dot(a2, bt) + a.r2.w)
   );
+}
+
+struct _mz_LoadedFrame {
+  pivotLocal: vec3f,
+  halfLocal: vec3f,
+  anchorMinusOrigin: vec3f,
+  upWorld: vec3f,
+  mMat: mat3x3f,
+  invM: mat3x3f,
+  repComp: u32,
+  hasBoundsFlag: u32,
+  materialClass: u32,
+}
+
+fn _mz_outputToAffine(featOut: FeatureOutput, frame: _mz_LoadedFrame) -> _mz_Affine3x4 {
+  let rotWorld = axisAngleMat3(featOut.rotationAxisWorld, featOut.rotationAngle);
+  let sVec = max(featOut.scale, vec3f(1e-4));
+  let dispLocal = frame.invM * featOut.translationWorld + featOut.translationLocal;
+  let linearWorldConj = frame.invM * rotWorld * frame.mMat;
+  let c0 = linearWorldConj[0] * sVec.x;
+  let c1 = linearWorldConj[1] * sVec.y;
+  let c2 = linearWorldConj[2] * sVec.z;
+  let r0 = vec3f(c0.x, c1.x, c2.x);
+  let r1 = vec3f(c0.y, c1.y, c2.y);
+  let r2 = vec3f(c0.z, c1.z, c2.z);
+  let tLocal = dispLocal + frame.pivotLocal - vec3f(
+    dot(r0, frame.pivotLocal),
+    dot(r1, frame.pivotLocal),
+    dot(r2, frame.pivotLocal)
+  );
+  return _mz_Affine3x4(vec4f(r0, tLocal.x), vec4f(r1, tLocal.y), vec4f(r2, tLocal.z));
 }`;
 
-const TEMPLATE_FOOTER = `
+function _buildFeatureStateStruct(stateVec4s: number): string {
+  const fields: string[] = [];
+  const zeros: string[] = [];
+  for (let i = 0; i < stateVec4s; i++) {
+    fields.push(`  s${i}: vec4f,`);
+    zeros.push('vec4f(0.0)');
+  }
+  return [
+    'struct FeatureState {',
+    ...fields,
+    '}',
+    '',
+    'fn zeroFeatureState() -> FeatureState {',
+    `  return FeatureState(${zeros.join(', ')});`,
+    '}',
+    '',
+    'struct FeatureStepResult {',
+    '  output: FeatureOutput,',
+    '  state: FeatureState,',
+    '}',
+    '',
+    'fn makeStepResult(output: FeatureOutput, state: FeatureState) -> FeatureStepResult {',
+    '  return FeatureStepResult(output, state);',
+    '}',
+  ].join('\n');
+}
+
+const SHARED_BINDINGS_AND_HELPERS = `
 @group(0) @binding(0) var<uniform> _mz_tp: _mz_FeatureTransformParams;
 @group(0) @binding(1) var<storage, read> _mz_bounds: array<u32>;
 @group(0) @binding(2) var<storage, read> _mz_compFrames: array<vec4f>;
@@ -463,24 +536,7 @@ fn _mz_writeAffineSlot(wordOffset: u32, m: _mz_Affine3x4) {
   _mz_arena[wordOffset + 11u] = bitcast<u32>(m.r2.w);
 }
 
-@compute @workgroup_size(64)
-fn computeCustomFeatureTransforms(@builtin(global_invocation_id) gid: vec3u) {
-  let localId = gid.x;
-  let localCount = _mz_tp.info.x;
-  if (localId >= localCount) {
-    return;
-  }
-  let flags = _mz_tp.info.w;
-  let writeParity = flags & 1u;
-  let prevValid = (flags >> 1u) & 1u;
-  let writeBoth = (flags & 4u) != 0u;
-  let programEnabled = (flags & 8u) != 0u;
-
-  if (localId == 0u) {
-    _mz_arena[_mz_tp.info.z] = writeParity | (prevValid << 1u) | select(0u, 4u, writeBoth);
-    _mz_arena[_mz_tp.info.z + 1u] = localCount;
-  }
-
+fn _mz_loadFeatureFrame(localId: u32) -> _mz_LoadedFrame {
   var pivotLocal = vec3f(0.0);
   var halfLocal = vec3f(0.0);
   var anchorMinusOrigin = _mz_tp.fallbackOrigin.xyz;
@@ -489,6 +545,7 @@ fn computeCustomFeatureTransforms(@builtin(global_invocation_id) gid: vec3u) {
   var invM = mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));
   var repComp = 0u;
   var hasBoundsFlag = 0u;
+  var materialClass = bitcast<u32>(_mz_tp.fallbackOrigin.w);
   if (_mz_tp.counts.w != 0u) {
     let bBase = localId * 8u;
     if (_mz_bounds[bBase + 7u] != 0u) {
@@ -514,6 +571,10 @@ fn computeCustomFeatureTransforms(@builtin(global_invocation_id) gid: vec3u) {
   if (_mz_tp.counts.z > 0u) {
     let fBase = repComp * 8u;
     anchorMinusOrigin = _mz_compFrames[fBase].xyz;
+    let rawMat = bitcast<u32>(_mz_compFrames[fBase].w);
+    if (rawMat != 0u) {
+      materialClass = rawMat;
+    }
     upWorld = _mz_compFrames[fBase + 1u].xyz;
     mMat = mat3x3f(_mz_compFrames[fBase + 2u].xyz, _mz_compFrames[fBase + 3u].xyz, _mz_compFrames[fBase + 4u].xyz);
     let ir0 = _mz_compFrames[fBase + 5u].xyz;
@@ -525,106 +586,145 @@ fn computeCustomFeatureTransforms(@builtin(global_invocation_id) gid: vec3u) {
       vec3f(ir0.z, ir1.z, ir2.z)
     );
   }
+  return _mz_LoadedFrame(
+    pivotLocal,
+    halfLocal,
+    anchorMinusOrigin,
+    upWorld,
+    mMat,
+    invM,
+    repComp,
+    hasBoundsFlag,
+    materialClass
+  );
+}
 
+fn _mz_buildFeatureContext(
+  localId: u32,
+  localCount: u32,
+  frame: _mz_LoadedFrame,
+  simTime: f32,
+  dt: f32
+) -> FeatureContext {
+  let worldPos = frame.anchorMinusOrigin + frame.mMat * frame.pivotLocal;
+  let worldExt =
+    abs(frame.mMat[0]) * frame.halfLocal.x +
+    abs(frame.mMat[1]) * frame.halfLocal.y +
+    abs(frame.mMat[2]) * frame.halfLocal.z;
+  return FeatureContext(
+    localId,
+    localCount,
+    _mz_tp.counts.x,
+    frame.repComp,
+    vec2u(localId, 0u),
+    localId,
+    0xffffffffu,
+    0u,
+    0u,
+    frame.pivotLocal,
+    frame.halfLocal,
+    worldPos,
+    frame.upWorld,
+    length(worldExt),
+    max(_mz_tp.timing.z, 1.0),
+    (localId + 1u) ^ (_mz_tp.counts.x * 2654435761u),
+    simTime,
+    dt,
+    frame.materialClass,
+    frame.hasBoundsFlag
+  );
+}
+
+fn _mz_applyManualOverride(localId: u32, pivotLocal: vec3f, mBase: _mz_Affine3x4) -> _mz_Affine3x4 {
+  if (_mz_tp.counts.y == 0u) {
+    return mBase;
+  }
+  let recOff = _mz_manual[localId];
+  if (recOff == 0u) {
+    return mBase;
+  }
+  let kind = _mz_manual[recOff];
+  var mManual = _mz_identityAffine();
+  if (kind == 0u) {
+    mManual = _mz_Affine3x4(
+      vec4f(
+        bitcast<f32>(_mz_manual[recOff + 4u]),
+        bitcast<f32>(_mz_manual[recOff + 5u]),
+        bitcast<f32>(_mz_manual[recOff + 6u]),
+        bitcast<f32>(_mz_manual[recOff + 7u])
+      ),
+      vec4f(
+        bitcast<f32>(_mz_manual[recOff + 8u]),
+        bitcast<f32>(_mz_manual[recOff + 9u]),
+        bitcast<f32>(_mz_manual[recOff + 10u]),
+        bitcast<f32>(_mz_manual[recOff + 11u])
+      ),
+      vec4f(
+        bitcast<f32>(_mz_manual[recOff + 12u]),
+        bitcast<f32>(_mz_manual[recOff + 13u]),
+        bitcast<f32>(_mz_manual[recOff + 14u]),
+        bitcast<f32>(_mz_manual[recOff + 15u])
+      )
+    );
+  } else {
+    let hasPivot = (_mz_manual[recOff + 1u] & 1u) != 0u;
+    let trans = vec3f(
+      bitcast<f32>(_mz_manual[recOff + 4u]),
+      bitcast<f32>(_mz_manual[recOff + 5u]),
+      bitcast<f32>(_mz_manual[recOff + 6u])
+    );
+    let rot = vec3f(
+      bitcast<f32>(_mz_manual[recOff + 7u]),
+      bitcast<f32>(_mz_manual[recOff + 8u]),
+      bitcast<f32>(_mz_manual[recOff + 9u])
+    );
+    let scl = vec3f(
+      bitcast<f32>(_mz_manual[recOff + 10u]),
+      bitcast<f32>(_mz_manual[recOff + 11u]),
+      bitcast<f32>(_mz_manual[recOff + 12u])
+    );
+    let manPivot = select(
+      pivotLocal,
+      vec3f(
+        bitcast<f32>(_mz_manual[recOff + 13u]),
+        bitcast<f32>(_mz_manual[recOff + 14u]),
+        bitcast<f32>(_mz_manual[recOff + 15u])
+      ),
+      hasPivot
+    );
+    mManual = _mz_buildPivotAffine(eulerXyzMat3(rot), scl, trans, manPivot);
+  }
+  return _mz_mulAffine(mManual, mBase);
+}`;
+
+const STATELESS_FOOTER = `${SHARED_BINDINGS_AND_HELPERS}
+
+@compute @workgroup_size(64)
+fn computeCustomFeatureTransforms(@builtin(global_invocation_id) gid: vec3u) {
+  let localId = gid.x;
+  let localCount = _mz_tp.info.x;
+  if (localId >= localCount) {
+    return;
+  }
+  let flags = _mz_tp.info.w;
+  let writeParity = flags & 1u;
+  let prevValid = (flags >> 1u) & 1u;
+  let writeBoth = (flags & 4u) != 0u;
+  let programEnabled = (flags & 8u) != 0u;
+
+  if (localId == 0u) {
+    _mz_arena[_mz_tp.info.z] = writeParity | (prevValid << 1u) | select(0u, 4u, writeBoth);
+    _mz_arena[_mz_tp.info.z + 1u] = localCount;
+  }
+
+  let frame = _mz_loadFeatureFrame(localId);
   var mFinal = _mz_identityAffine();
   if (programEnabled) {
-    let worldPos = anchorMinusOrigin + mMat * pivotLocal;
-    let worldExt = abs(mMat[0]) * halfLocal.x + abs(mMat[1]) * halfLocal.y + abs(mMat[2]) * halfLocal.z;
-    let ctx = FeatureContext(
-      localId,
-      localCount,
-      _mz_tp.counts.x,
-      repComp,
-      vec2u(localId, 0u),
-      localId,
-      0xffffffffu,
-      0u,
-      0u,
-      pivotLocal,
-      halfLocal,
-      worldPos,
-      upWorld,
-      length(worldExt),
-      max(_mz_tp.timing.z, 1.0),
-      (localId + 1u) ^ (_mz_tp.counts.x * 2654435761u),
-      _mz_tp.timing.x,
-      _mz_tp.timing.y,
-      bitcast<u32>(_mz_tp.fallbackOrigin.w),
-      hasBoundsFlag
-    );
+    let ctx = _mz_buildFeatureContext(localId, localCount, frame, _mz_tp.timing.x, _mz_tp.timing.y);
     let featOut = computeFeature(ctx, _mz_userUniforms);
-    let rotWorld = axisAngleMat3(featOut.rotationAxisWorld, featOut.rotationAngle);
-    let sVec = max(featOut.scale, vec3f(1e-4));
-    let dispLocal = invM * featOut.translationWorld + featOut.translationLocal;
-    let linearWorldConj = invM * rotWorld * mMat;
-    let c0 = linearWorldConj[0] * sVec.x;
-    let c1 = linearWorldConj[1] * sVec.y;
-    let c2 = linearWorldConj[2] * sVec.z;
-    let r0 = vec3f(c0.x, c1.x, c2.x);
-    let r1 = vec3f(c0.y, c1.y, c2.y);
-    let r2 = vec3f(c0.z, c1.z, c2.z);
-    let tLocal = dispLocal + pivotLocal - vec3f(dot(r0, pivotLocal), dot(r1, pivotLocal), dot(r2, pivotLocal));
-    mFinal = _mz_Affine3x4(vec4f(r0, tLocal.x), vec4f(r1, tLocal.y), vec4f(r2, tLocal.z));
+    mFinal = _mz_outputToAffine(featOut, frame);
   }
-
-  // Optional per-feature manual override composed on top of the custom program output.
-  if (_mz_tp.counts.y != 0u) {
-    let recOff = _mz_manual[localId];
-    if (recOff != 0u) {
-      let kind = _mz_manual[recOff];
-      var mManual = _mz_identityAffine();
-      if (kind == 0u) {
-        mManual = _mz_Affine3x4(
-          vec4f(
-            bitcast<f32>(_mz_manual[recOff + 4u]),
-            bitcast<f32>(_mz_manual[recOff + 5u]),
-            bitcast<f32>(_mz_manual[recOff + 6u]),
-            bitcast<f32>(_mz_manual[recOff + 7u])
-          ),
-          vec4f(
-            bitcast<f32>(_mz_manual[recOff + 8u]),
-            bitcast<f32>(_mz_manual[recOff + 9u]),
-            bitcast<f32>(_mz_manual[recOff + 10u]),
-            bitcast<f32>(_mz_manual[recOff + 11u])
-          ),
-          vec4f(
-            bitcast<f32>(_mz_manual[recOff + 12u]),
-            bitcast<f32>(_mz_manual[recOff + 13u]),
-            bitcast<f32>(_mz_manual[recOff + 14u]),
-            bitcast<f32>(_mz_manual[recOff + 15u])
-          )
-        );
-      } else {
-        let hasPivot = (_mz_manual[recOff + 1u] & 1u) != 0u;
-        let trans = vec3f(
-          bitcast<f32>(_mz_manual[recOff + 4u]),
-          bitcast<f32>(_mz_manual[recOff + 5u]),
-          bitcast<f32>(_mz_manual[recOff + 6u])
-        );
-        let rot = vec3f(
-          bitcast<f32>(_mz_manual[recOff + 7u]),
-          bitcast<f32>(_mz_manual[recOff + 8u]),
-          bitcast<f32>(_mz_manual[recOff + 9u])
-        );
-        let scl = vec3f(
-          bitcast<f32>(_mz_manual[recOff + 10u]),
-          bitcast<f32>(_mz_manual[recOff + 11u]),
-          bitcast<f32>(_mz_manual[recOff + 12u])
-        );
-        let manPivot = select(
-          pivotLocal,
-          vec3f(
-            bitcast<f32>(_mz_manual[recOff + 13u]),
-            bitcast<f32>(_mz_manual[recOff + 14u]),
-            bitcast<f32>(_mz_manual[recOff + 15u])
-          ),
-          hasPivot
-        );
-        mManual = _mz_buildPivotAffine(eulerXyzMat3(rot), scl, trans, manPivot);
-      }
-      mFinal = _mz_mulAffine(mManual, mFinal);
-    }
-  }
+  mFinal = _mz_applyManualOverride(localId, frame.pivotLocal, mFinal);
 
   let baseWord = _mz_tp.info.z + 4u + localId * 24u;
   if (writeBoth) {
@@ -636,14 +736,176 @@ fn computeCustomFeatureTransforms(@builtin(global_invocation_id) gid: vec3u) {
 }
 `;
 
-/** Assemble full WGSL module from validated user helpers + computeFeature source and record exact line offsets. */
+function _buildStatefulFooter(stateVec4s: number): string {
+  const readArgs: string[] = [];
+  const writeLines: string[] = [];
+  for (let i = 0; i < stateVec4s; i++) {
+    readArgs.push(`_mz_stateBuf.slots[baseIdx + ${i}u]`);
+    writeLines.push(`  _mz_stateBuf.slots[baseIdx + ${i}u] = st.s${i};`);
+  }
+  return `${SHARED_BINDINGS_AND_HELPERS}
+
+struct _mz_StateHeader {
+  activeCount: atomic<u32>,
+  wakeRevision: u32,
+  simulationTick: u32,
+  flags: u32,
+}
+
+struct _mz_StateStorage {
+  header: _mz_StateHeader,
+  slots: array<vec4f>,
+}
+
+@group(0) @binding(6) var<storage, read_write> _mz_stateBuf: _mz_StateStorage;
+var<workgroup> _mz_wgActive: atomic<u32>;
+
+fn _mz_readStateSlot(baseIdx: u32) -> FeatureState {
+  return FeatureState(${readArgs.join(', ')});
+}
+
+fn _mz_writeStateSlot(baseIdx: u32, st: FeatureState) {
+${writeLines.join('\n')}
+}
+
+@compute @workgroup_size(64)
+fn initStatefulFeatures(@builtin(global_invocation_id) gid: vec3u) {
+  let localId = gid.x;
+  let localCount = _mz_tp.info.x;
+  if (localId >= localCount) {
+    return;
+  }
+  if (localId == 0u) {
+    _mz_arena[_mz_tp.info.z] = 2u | 4u;
+    _mz_arena[_mz_tp.info.z + 1u] = localCount;
+    _mz_stateBuf.header.wakeRevision = _mz_tp.stateMeta.z;
+    _mz_stateBuf.header.simulationTick = 0u;
+    _mz_stateBuf.header.flags = 0u;
+  }
+  let frame = _mz_loadFeatureFrame(localId);
+  let ctx = _mz_buildFeatureContext(localId, localCount, frame, 0.0, 0.0);
+  let initSt = initFeatureState(ctx, _mz_userUniforms);
+  let stride = localCount * ${stateVec4s}u;
+  let slot0Base = localId * ${stateVec4s}u;
+  let slot1Base = stride + slot0Base;
+  _mz_writeStateSlot(slot0Base, initSt);
+  _mz_writeStateSlot(slot1Base, initSt);
+
+  let mFinal = _mz_applyManualOverride(localId, frame.pivotLocal, _mz_identityAffine());
+  let baseWord = _mz_tp.info.z + 4u + localId * 24u;
+  _mz_writeAffineSlot(baseWord, mFinal);
+  _mz_writeAffineSlot(baseWord + 12u, mFinal);
+}
+
+@compute @workgroup_size(64)
+fn stepStatefulFeatures(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(local_invocation_id) lid: vec3u
+) {
+  if (lid.x == 0u) {
+    atomicStore(&_mz_wgActive, 0u);
+  }
+  workgroupBarrier();
+
+  let localId = gid.x;
+  let localCount = _mz_tp.info.x;
+  var isFeatureActive = 0u;
+
+  if (localId < localCount) {
+    let flags = _mz_tp.info.w;
+    let writeParity = flags & 1u;
+    let prevValid = (flags >> 1u) & 1u;
+    let writeBoth = (flags & 4u) != 0u;
+    let readSlot = _mz_tp.stateMeta.x & 1u;
+    let writeSlot = 1u - readSlot;
+    let subSteps = max(1u, min(_mz_tp.stateMeta.y, 8u));
+
+    if (localId == 0u) {
+      _mz_arena[_mz_tp.info.z] = writeParity | (prevValid << 1u) | select(0u, 4u, writeBoth);
+      _mz_arena[_mz_tp.info.z + 1u] = localCount;
+      _mz_stateBuf.header.wakeRevision = _mz_tp.stateMeta.z;
+      _mz_stateBuf.header.simulationTick = _mz_tp.stateMeta.w;
+    }
+
+    let frame = _mz_loadFeatureFrame(localId);
+    let stride = localCount * ${stateVec4s}u;
+    let readBase = readSlot * stride + localId * ${stateVec4s}u;
+    let writeBase = writeSlot * stride + localId * ${stateVec4s}u;
+
+    var curState = _mz_readStateSlot(readBase);
+    var lastOut = defaultFeatureOutput();
+    let baseTime = _mz_tp.timing.x;
+    let fixedDt = _mz_tp.timing.y;
+    for (var s = 0u; s < subSteps; s = s + 1u) {
+      let simTime = baseTime + f32(s) * fixedDt;
+      let ctx = _mz_buildFeatureContext(localId, localCount, frame, simTime, fixedDt);
+      let stepRes = stepFeature(ctx, _mz_userUniforms, curState);
+      curState = stepRes.state;
+      lastOut = stepRes.output;
+    }
+
+    _mz_writeStateSlot(writeBase, curState);
+    if (lastOut.canSleep == 0u) {
+      isFeatureActive = 1u;
+    }
+
+    var mFinal = _mz_outputToAffine(lastOut, frame);
+    mFinal = _mz_applyManualOverride(localId, frame.pivotLocal, mFinal);
+    let baseWord = _mz_tp.info.z + 4u + localId * 24u;
+    if (writeBoth) {
+      _mz_writeAffineSlot(baseWord, mFinal);
+      _mz_writeAffineSlot(baseWord + 12u, mFinal);
+    } else {
+      _mz_writeAffineSlot(baseWord + writeParity * 12u, mFinal);
+    }
+  }
+
+  if (isFeatureActive != 0u) {
+    atomicAdd(&_mz_wgActive, 1u);
+  }
+  workgroupBarrier();
+  if (lid.x == 0u) {
+    let wgSum = atomicLoad(&_mz_wgActive);
+    if (wgSum > 0u) {
+      atomicAdd(&_mz_stateBuf.header.activeCount, wgSum);
+    }
+  }
+}
+
+@compute @workgroup_size(64)
+fn repairStatefulMatrices(@builtin(global_invocation_id) gid: vec3u) {
+  let localId = gid.x;
+  let localCount = _mz_tp.info.x;
+  if (localId >= localCount) {
+    return;
+  }
+  let activeParity = _mz_tp.info.w & 1u;
+  let dstParity = 1u - activeParity;
+  if (localId == 0u) {
+    _mz_arena[_mz_tp.info.z] = activeParity | 2u | 4u;
+    _mz_arena[_mz_tp.info.z + 1u] = localCount;
+  }
+  let baseWord = _mz_tp.info.z + 4u + localId * 24u;
+  let srcOff = baseWord + activeParity * 12u;
+  let dstOff = baseWord + dstParity * 12u;
+  for (var i = 0u; i < 12u; i = i + 1u) {
+    _mz_arena[dstOff + i] = _mz_arena[srcOff + i];
+  }
+}
+`;
+}
+
+/** Assemble full WGSL module from validated user helpers + optional initWgsl + compute/step source with exact line offsets. */
 export function assembleFeatureTransformShader(
   options: NormalizedFeatureTransformProgramOptions
 ): AssembledFeatureTransformShader {
   const uniformStruct = _buildUserUniformStruct(options.uniformLayout);
   const prefixParts = [TEMPLATE_HEADER, uniformStruct];
+  if (options.mode === 'stateful') {
+    prefixParts.push(_buildFeatureStateStruct(options.stateVec4s));
+  }
   const prefix = prefixParts.join('\n\n') + '\n';
-  let currentLine = _countLines(prefix); // 1-based line number of the trailing empty line after '\n'
+  let currentLine = _countLines(prefix);
 
   let helpersStartLine = currentLine;
   let helpersLineCount = 0;
@@ -655,31 +917,77 @@ export function assembleFeatureTransformShader(
     currentLine += helpersLineCount;
   }
 
-  const hasExplicitFn = /\bfn\s+computeFeature\b/.test(options.wgsl);
-  let bodyStartLine: number;
-  let bodyLineCount = _countLines(options.wgsl);
-  let bodyBlock: string;
-  if (hasExplicitFn) {
-    bodyStartLine = currentLine;
-    bodyBlock = options.wgsl + '\n';
-  } else {
-    const wrapperHeader = 'fn computeFeature(ctx: FeatureContext, u: UserUniforms) -> FeatureOutput {\n';
-    bodyStartLine = currentLine + 1;
-    bodyBlock = wrapperHeader + options.wgsl + '\n}\n';
+  let initStartLine = currentLine;
+  let initLineCount = 0;
+  let initBlock = '';
+  if (options.mode === 'stateful') {
+    if (options.initWgsl.trim().length === 0) {
+      initBlock =
+        'fn initFeatureState(ctx: FeatureContext, u: UserUniforms) -> FeatureState {\n  return zeroFeatureState();\n}\n';
+      currentLine += 3;
+    } else {
+      const hasExplicitInit = /\bfn\s+initFeatureState\b/.test(options.initWgsl);
+      initLineCount = _countLines(options.initWgsl);
+      if (hasExplicitInit) {
+        initStartLine = currentLine;
+        initBlock = options.initWgsl + '\n';
+        currentLine += initLineCount;
+      } else {
+        const initHeader =
+          'fn initFeatureState(ctx: FeatureContext, u: UserUniforms) -> FeatureState {\n  var state = zeroFeatureState();\n';
+        initStartLine = currentLine + 2;
+        initBlock = initHeader + options.initWgsl + '\n  return state;\n}\n';
+        currentLine += 2 + initLineCount + 2;
+      }
+    }
   }
 
-  const code = prefix + helpersBlock + bodyBlock + TEMPLATE_FOOTER;
+  let bodyStartLine: number;
+  const bodyLineCount = _countLines(options.wgsl);
+  let bodyBlock: string;
+  let wrappedBody = false;
+  if (options.mode === 'stateful') {
+    const hasExplicitStep = /\bfn\s+stepFeature\b/.test(options.wgsl);
+    if (hasExplicitStep) {
+      bodyStartLine = currentLine;
+      bodyBlock = options.wgsl + '\n';
+    } else {
+      wrappedBody = true;
+      const stepHeader =
+        'fn stepFeature(ctx: FeatureContext, u: UserUniforms, stateIn: FeatureState) -> FeatureStepResult {\n  var state = stateIn;\n  var out = defaultFeatureOutput();\n';
+      bodyStartLine = currentLine + 3;
+      bodyBlock = stepHeader + options.wgsl + '\n  return FeatureStepResult(out, state);\n}\n';
+    }
+  } else {
+    const hasExplicitFn = /\bfn\s+computeFeature\b/.test(options.wgsl);
+    if (hasExplicitFn) {
+      bodyStartLine = currentLine;
+      bodyBlock = options.wgsl + '\n';
+    } else {
+      wrappedBody = true;
+      const wrapperHeader = 'fn computeFeature(ctx: FeatureContext, u: UserUniforms) -> FeatureOutput {\n';
+      bodyStartLine = currentLine + 1;
+      bodyBlock = wrapperHeader + options.wgsl + '\n}\n';
+    }
+  }
+
+  const footer =
+    options.mode === 'stateful' ? _buildStatefulFooter(options.stateVec4s) : STATELESS_FOOTER;
+  const code = prefix + helpersBlock + initBlock + bodyBlock + footer;
   return {
+    mode: options.mode,
     code,
     helpersStartLine,
     helpersLineCount,
+    initStartLine,
+    initLineCount,
     bodyStartLine,
     bodyLineCount,
-    wrappedBody: !hasExplicitFn,
+    wrappedBody,
   };
 }
 
-/** Map a generated template 1-based line number back to the user's `helpersWgsl` or `wgsl` section. */
+/** Map a generated template 1-based line number back to the user's `helpersWgsl`, `initWgsl`, or `wgsl` section. */
 export function mapTemplateLineToUserDiagnostic(
   assembled: AssembledFeatureTransformShader,
   templateLine: number,
@@ -694,6 +1002,18 @@ export function mapTemplateLineToUserDiagnostic(
     return {
       section: 'helpers',
       line: templateLine - assembled.helpersStartLine + 1,
+      column,
+      message,
+    };
+  }
+  if (
+    assembled.initLineCount > 0 &&
+    templateLine >= assembled.initStartLine &&
+    templateLine < assembled.initStartLine + assembled.initLineCount
+  ) {
+    return {
+      section: 'init',
+      line: templateLine - assembled.initStartLine + 1,
       column,
       message,
     };
@@ -718,8 +1038,51 @@ export function mapTemplateLineToUserDiagnostic(
   };
 }
 
+async function _createIsolatedComputePipeline(
+  device: GPUDevice,
+  programId: string,
+  desc: GPUComputePipelineDescriptor,
+  hasErrorScope: boolean
+): Promise<GPUComputePipeline> {
+  let pipeline: GPUComputePipeline;
+  if (hasErrorScope) {
+    device.pushErrorScope('validation');
+  }
+  try {
+    if (typeof device.createComputePipelineAsync === 'function') {
+      pipeline = await device.createComputePipelineAsync(desc);
+    } else {
+      pipeline = device.createComputePipeline(desc);
+    }
+  } catch (error) {
+    if (hasErrorScope) {
+      await device.popErrorScope().catch(() => null);
+    }
+    throw new FeatureTransformCompilationError(programId, [
+      {
+        section: 'wgsl',
+        line: 1,
+        column: 1,
+        message: error instanceof Error ? error.message : String(error),
+      },
+    ]);
+  }
+  const pipelineScopeError = hasErrorScope ? await device.popErrorScope() : null;
+  if (pipelineScopeError !== null) {
+    throw new FeatureTransformCompilationError(programId, [
+      {
+        section: 'wgsl',
+        line: 1,
+        column: 1,
+        message: pipelineScopeError.message,
+      },
+    ]);
+  }
+  return pipeline;
+}
+
 /**
- * Validate, assemble, and natively compile a stateless FeatureTransformProgram compute pipeline.
+ * Validate, assemble, and natively compile a stateless or stateful FeatureTransformProgram compute pipeline set.
  * Fails atomically with user-mapped line numbers before touching any active pipeline.
  */
 export async function compileFeatureTransformProgram(
@@ -729,6 +1092,7 @@ export async function compileFeatureTransformProgram(
 ): Promise<CompiledFeatureTransformProgram> {
   const staticDiags = [
     ...validateUserFeatureWgsl(options.helpersWgsl, 'helpers'),
+    ...(options.mode === 'stateful' ? validateUserFeatureWgsl(options.initWgsl, 'init') : []),
     ...validateUserFeatureWgsl(options.wgsl, 'wgsl'),
   ];
   if (staticDiags.length > 0) {
@@ -777,51 +1141,68 @@ export async function compileFeatureTransformProgram(
 
   const empty = await backend.bindGroupLayouts.getOrCreate({ entries: [] });
   const pipelineLayout = await backend.pipelineLayouts.getOrCreate([customLayout, empty, empty, empty]);
-  const desc: GPUComputePipelineDescriptor = {
-    label: `featureTransformProgram.${options.id}`,
-    layout: pipelineLayout.layout,
-    compute: {
+
+  if (options.mode === 'stateful') {
+    const [initPipeline, pipeline, repairPipeline] = await Promise.all([
+      _createIsolatedComputePipeline(
+        device,
+        options.id,
+        {
+          label: `featureTransformProgram.${options.id}.init`,
+          layout: pipelineLayout.layout,
+          compute: { module, entryPoint: 'initStatefulFeatures' },
+        },
+        hasErrorScope
+      ),
+      _createIsolatedComputePipeline(
+        device,
+        options.id,
+        {
+          label: `featureTransformProgram.${options.id}.step`,
+          layout: pipelineLayout.layout,
+          compute: { module, entryPoint: 'stepStatefulFeatures' },
+        },
+        hasErrorScope
+      ),
+      _createIsolatedComputePipeline(
+        device,
+        options.id,
+        {
+          label: `featureTransformProgram.${options.id}.repair`,
+          layout: pipelineLayout.layout,
+          compute: { module, entryPoint: 'repairStatefulMatrices' },
+        },
+        hasErrorScope
+      ),
+    ]);
+    return {
+      id: options.id,
+      mode: 'stateful',
       module,
-      entryPoint: 'computeCustomFeatureTransforms',
+      pipeline,
+      initPipeline,
+      repairPipeline,
+      assembled,
+    };
+  }
+
+  const pipeline = await _createIsolatedComputePipeline(
+    device,
+    options.id,
+    {
+      label: `featureTransformProgram.${options.id}`,
+      layout: pipelineLayout.layout,
+      compute: {
+        module,
+        entryPoint: 'computeCustomFeatureTransforms',
+      },
     },
-  };
-  let pipeline: GPUComputePipeline;
-  if (hasErrorScope) {
-    device.pushErrorScope('validation');
-  }
-  try {
-    if (typeof device.createComputePipelineAsync === 'function') {
-      pipeline = await device.createComputePipelineAsync(desc);
-    } else {
-      pipeline = device.createComputePipeline(desc);
-    }
-  } catch (error) {
-    if (hasErrorScope) {
-      await device.popErrorScope().catch(() => null);
-    }
-    throw new FeatureTransformCompilationError(options.id, [
-      {
-        section: 'wgsl',
-        line: 1,
-        column: 1,
-        message: error instanceof Error ? error.message : String(error),
-      },
-    ]);
-  }
-  const pipelineScopeError = hasErrorScope ? await device.popErrorScope() : null;
-  if (pipelineScopeError !== null) {
-    throw new FeatureTransformCompilationError(options.id, [
-      {
-        section: 'wgsl',
-        line: 1,
-        column: 1,
-        message: pipelineScopeError.message,
-      },
-    ]);
-  }
+    hasErrorScope
+  );
 
   return {
     id: options.id,
+    mode: 'stateless',
     module,
     pipeline,
     assembled,

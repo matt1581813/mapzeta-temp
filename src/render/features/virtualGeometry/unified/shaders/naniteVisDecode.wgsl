@@ -129,3 +129,25 @@ fn readLocalPosition3(localBank: u32, chunkWord: u32, hdr0: u32, localVertex: u3
   let scale = bitcast<f32>(readBankWord3(localBank, chunkWord + 4u));
   return vec3f(vec3i(ox + qx, oy + qy, oz + qz)) * scale;
 }
+
+fn readLocalNormal3(localBank: u32, chunkWord: u32, hdr0: u32, localVertex: u32) -> vec3f {
+  let normBits = (hdr0 >> 20u) & 0x1fu;
+  if (normBits == 0u) {
+    return vec3f(0.0);
+  }
+  let normalWordOffset = readBankWord3(localBank, chunkWord + 6u);
+  let bitBase = localVertex * normBits * 2u;
+  let qx = readBits3(localBank, chunkWord + normalWordOffset, bitBase, normBits);
+  let qy = readBits3(localBank, chunkWord + normalWordOffset, bitBase + normBits, normBits);
+  let mask = (1u << normBits) - 1u;
+  let scale = 2.0 / f32(mask);
+  var x = f32(qx & mask) * scale - 1.0;
+  var y = f32(qy & mask) * scale - 1.0;
+  let z = 1.0 - abs(x) - abs(y);
+  let fold = clamp(-z, 0.0, 1.0);
+  x += select(fold, -fold, x >= 0.0);
+  y += select(fold, -fold, y >= 0.0);
+  let v = vec3f(x, y, z);
+  let len = length(v);
+  return select(vec3f(0.0), v / len, len > 1e-6);
+}

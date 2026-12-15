@@ -92,6 +92,17 @@ export class SceneWorkerRuntime {
       let imageryLayer: ImageryLayerSnapshot | undefined;
       let resourceCache: SceneCacheResult | undefined;
       let cameraController: CameraControllerConfiguration | undefined;
+      let fracture:
+        | import('../../shared/protocol/FeatureFractureProtocol.js').FeatureFractureResult
+        | null
+        | undefined;
+      let fractures:
+        | import('../../shared/protocol/FeatureFractureProtocol.js').FeatureFractureRuntimeSnapshot
+        | undefined;
+      let featureTransformProgram:
+        | import('../../shared/protocol/FeatureTransformProgramProtocol.js').FeatureTransformProgramRuntimeSnapshot
+        | null
+        | undefined;
       if (command.type === 'initialize') {
         if (this._initializing || this._backend !== undefined || this._destroyed) {
           throw new Error('Scene Worker has already been initialized');
@@ -357,6 +368,37 @@ export class SceneWorkerRuntime {
         if (command.type === 'destroyModelFeatureTransformProgram') {
           await this._models!.destroyFeatureTransformProgram(command.id);
         }
+        if (command.type === 'inspectModelFeatureTransformProgram') {
+          featureTransformProgram = this._models!.inspectFeatureTransformProgram(command.id);
+        }
+        if (command.type === 'fractureModelFeature') {
+          fracture = await this._models!.fractureFeature(command.target, command.options);
+        }
+        if (command.type === 'fractureModelAt') {
+          const camera = this._scene!.camera;
+          const ray = camera.getPickRay({
+            x: command.u * camera.cssWidth,
+            y: command.v * camera.cssHeight,
+          });
+          const pickPromise = this._backend.pick(command.u, command.v, (draws) =>
+            this._models!.encodePick(draws)
+          );
+          if (!this._scheduler!.running) {
+            this._backend.flushPausedPicks();
+          }
+          const hit = await pickPromise;
+          if (hit === undefined) {
+            fracture = null;
+          } else {
+            fracture = await this._models!.fractureFromPick(hit, ray, command.options);
+          }
+        }
+        if (command.type === 'clearModelFractures') {
+          await this._models!.clearFractures(command.modelId);
+        }
+        if (command.type === 'inspectModelFractures') {
+          fractures = this._models!.inspectFractures();
+        }
         if (command.type === 'configureGlobe') {
           if (this._globe === undefined) {
             throw new Error('This Viewer has no globe surface.');
@@ -447,6 +489,9 @@ export class SceneWorkerRuntime {
         resourceCache,
         weatherQuery,
         lightning,
+        ...(featureTransformProgram === undefined ? {} : { featureTransformProgram }),
+        ...(fracture === undefined ? {} : { fracture }),
+        ...(fractures === undefined ? {} : { fractures }),
       });
       if (command.type === 'destroy') {
         this._scope.close();

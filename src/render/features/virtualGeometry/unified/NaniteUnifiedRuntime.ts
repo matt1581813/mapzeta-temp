@@ -32,6 +32,7 @@ import type {
 } from '../../../../shared/nanite/NativeStream.js';
 import type {
   FeatureTransformProgramPatch,
+  FeatureTransformProgramRuntimeSnapshot,
   NormalizedFeatureBoundsPolicy,
   NormalizedFeatureTransformProgramOptions,
 } from '../../../../shared/protocol/FeatureTransformProgramProtocol.js';
@@ -172,6 +173,8 @@ interface MountedTile {
   readonly modelId: number | undefined;
   readonly request: MzttReadRequest;
   readonly catalog: NativePreparedBlock | undefined;
+  readonly featureDescriptor: FeatureDescriptor | undefined;
+  readonly components: readonly TileComponent[];
   readonly pickResolve: ResolveMztt;
   readonly loader: NaniteLoaderGroup;
   readonly bootResources: NaniteResourceHandle[];
@@ -718,6 +721,28 @@ export class NaniteUnifiedRuntime {
     }
   }
 
+  /** Read-only mounted tile metadata for on-demand Resource Worker primitive fracturing. */
+  getFractureTileContext(modelId: number):
+    | {
+        readonly tileUrl: string;
+        readonly catalog: NativePreparedBlock | undefined;
+        readonly featureDescriptor: FeatureDescriptor | undefined;
+        readonly components: readonly TileComponent[];
+      }
+    | undefined {
+    for (const tile of this._tiles) {
+      if (!tile.destroyed && tile.modelId === modelId) {
+        return {
+          tileUrl: tile.request.url,
+          catalog: tile.catalog,
+          featureDescriptor: tile.featureDescriptor,
+          components: tile.components,
+        };
+      }
+    }
+    return undefined;
+  }
+
   /** Clear the active custom FeatureTransformProgram and restore explode / manual / identity state. */
   async clearFeatureTransformProgram(): Promise<void> {
     if (this._closed) {
@@ -736,6 +761,14 @@ export class NaniteUnifiedRuntime {
     this._forceReselect = true;
     const outcome = await this._styles.setCustomProgramState(undefined);
     this._applyStyleMutationOutcome(outcome);
+  }
+
+  /** Return live runtime diagnostics for the currently active Nanite FeatureTransformProgram, if any. */
+  inspectFeatureTransformProgram(programId: number): FeatureTransformProgramRuntimeSnapshot | null {
+    if (this._closed || this._transformPass === undefined) {
+      return null;
+    }
+    return this._transformPass.inspectCustomProgram(programId);
   }
 
   /** Update shared explode origin/up/scale when models load or unload while transforms are active. */
@@ -1117,6 +1150,8 @@ export class NaniteUnifiedRuntime {
         modelId,
         request,
         catalog,
+        featureDescriptor,
+        components,
         pickResolve,
         loader,
         bootResources,
@@ -1501,7 +1536,7 @@ export class NaniteUnifiedRuntime {
     const height = this._backend.height;
     this._scene.updateCurrentViewTransform(this._rasterView.relativeViewProjection);
     this._flushTx = this._scene.flush(encoder);
-    this._stylePool.flush();
+    this._stylePool.flush(encoder);
     this._dynamicTransformMotion = this._pendingDynamicMutation;
     this._pendingDynamicMutation = false;
     if (this._transformPass !== undefined && this._transformPass.activeTileCount > 0) {
@@ -1513,7 +1548,8 @@ export class NaniteUnifiedRuntime {
         this._explodeOriginEcef,
         this._explodeUpEcef,
         this._explodeLayerScale,
-        this._scene
+        this._scene,
+        performance.now()
       );
       if (transformsChanged) {
         this._dynamicTransformMotion = true;
@@ -1844,7 +1880,7 @@ export class NaniteUnifiedRuntime {
     this._settleFrameDetailInstall(submitted);
     this._flushTx?.settle(submitted);
     this._flushTx = undefined;
-    this._stylePool.settle();
+    this._stylePool.settle(submitted);
     this._transformPass?.settle(submitted);
     this._surfaceUniformWritten = false;
     this._cull.settleHistoryCommit(submitted && this._frameCommitHistory);
@@ -2907,7 +2943,12 @@ export class NaniteUnifiedRuntime {
         this._transformPass.hasTile(tile.modelId)
       ) {
         const refit = tile.refitByGeom?.get(geometry);
-        if (refit !== undefined && refit.childCount === resource.nodeCount * 4) {
+        const fineEntriesForGeom = tile.fineEntriesByGeom.get(geometry);
+        const isSinglePlacement =
+          fineEntriesForGeom !== undefined &&
+          fineEntriesForGeom.length === 1 &&
+          fineEntriesForGeom[0]!.placements.length <= 1;
+        if (isSinglePlacement && refit !== undefined && refit.childCount === resource.nodeCount * 4) {
           const dynSlotBase = this._scene.allocateResourceDynNodeBounds(resource);
           this._scene.activateResourceDynNodeBounds(resource);
           const rootsInfo = this._scene.getResourceRootsInfo(resource);
@@ -2943,7 +2984,7 @@ export class NaniteUnifiedRuntime {
       this._transformPass.setTileRefitEdges(tile.modelId, tile.refitEdgeWords, tile.refitEdgeWidthBytes);
       for (let i = 0; i < tile.fineEntries.length; i++) {
         const fe = tile.fineEntries[i]!;
-        if (!fe.retired && fe.resource !== undefined && fe.directory !== undefined) {
+        if (!fe.retired && fe.placements.length <= 1 && fe.resource !== undefined && fe.directory !== undefined) {
           const refit = tile.refitByGeom.get(fe.geometry);
           if (refit !== undefined && refit.childCount === fe.resource.nodeCount * 4) {
             const dynSlotBase = this._scene.allocateResourceDynNodeBounds(fe.resource);

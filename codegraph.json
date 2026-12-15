@@ -4,6 +4,7 @@
     ".skill/",
     ".tmp/",
     "artifacts/",
+    "demo/",
     "dist/",
     "**/node_modules/",
     "packages/cesiumCore/lib/",

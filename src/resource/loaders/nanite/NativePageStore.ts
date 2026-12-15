@@ -1,4 +1,6 @@
 import { MzftReader } from './mztt/MzftReader.js';
+import { MzttFeatureExtractor } from '../../features/fracture/MzttFeatureExtractor.js';
+import { fractureTriangleMesh } from '../../features/fracture/PrimitiveFracturer.js';
 import { NativeRootCatalog } from './NativeRootCatalog.js';
 import { NATIVE_DETAIL_READ_LANES } from '../../../shared/nanite/NativeProfileLimits.js';
 import { loadNativePreparedBlock, loadPreparedRootBatch } from './loadPreparedRootBatch.js';
@@ -93,6 +95,7 @@ export interface NativePageStoreOptions {
 /** Resource-only bounded address metadata. It never owns GPU state or interprets prepared as GPU-resident. */
 export class NativePageStore {
   private readonly _features = new MzftReader();
+  private readonly _fractureExtractor = new MzttFeatureExtractor();
   private readonly _entries = new Map<string, Entry>();
   private readonly _preparedCatalogs = new Map<string, PreparedCatalog>();
   private readonly _gpuCache = new Map<MeshoptGpuMetadata, { entry: Entry; page: number; bytes: number }>();
@@ -234,6 +237,45 @@ export class NativePageStore {
     }
     if (request.action === 'readFeatureBounds') {
       return { kind: 'featureBounds', bounds: await this._features.readBounds(request, signal) };
+    }
+    if (request.action === 'fractureMzttFeature') {
+      const mountedCatalog =
+        request.catalog === undefined
+          ? undefined
+          : this._preparedCatalogs.get(request.catalog.url)?.catalog;
+      const extracted = await this._fractureExtractor.extract(request, this._features, mountedCatalog, signal);
+      const pkg = await runWorkerCpu(() => {
+        signal.throwIfAborted();
+        return fractureTriangleMesh({
+          positions: extracted.positions,
+          indices: extracted.indices,
+          translucent: request.translucent,
+          rayOriginLocal: request.rayOriginLocal,
+          rayDirLocal: request.rayDirLocal,
+          impactLocal: request.impactLocal,
+          impactNormalLocal: request.impactNormalLocal,
+          options: request.options,
+          extractMs: extracted.extractMs,
+        });
+      }, 1);
+      return { kind: 'fracturePackage', package: pkg };
+    }
+    if (request.action === 'fractureRawMesh') {
+      const pkg = await runWorkerCpu(() => {
+        signal.throwIfAborted();
+        return fractureTriangleMesh({
+          positions: request.positions,
+          indices: request.indices,
+          translucent: request.translucent,
+          rayOriginLocal: request.rayOriginLocal,
+          rayDirLocal: request.rayDirLocal,
+          impactLocal: request.impactLocal,
+          impactNormalLocal: request.impactNormalLocal,
+          options: request.options,
+          extractMs: 0,
+        });
+      }, 1);
+      return { kind: 'fracturePackage', package: pkg };
     }
     if (request.action === 'readPreparedBlock') {
       return { kind: 'preparedBlock', bytes: await loadNativePreparedBlock(request.block, signal) };
@@ -447,6 +489,7 @@ export class NativePageStore {
    */
   destroy(): void {
     this._features.clear();
+    this._fractureExtractor.clear();
     for (const key of this._preparedCatalogs.keys()) {
       this._releasePreparedRoots(key, false);
     }

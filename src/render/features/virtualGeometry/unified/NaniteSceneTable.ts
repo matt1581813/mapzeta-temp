@@ -1662,6 +1662,8 @@ export class NaniteSceneTable {
     if (!(minScale > 0) || !Number.isFinite(maxScale)) {
       throw new RangeError('Native instance requires nondegenerate finite model scale.');
     }
+    // Tolerate float32 rotation serialization rounding (~1e-7..1e-6 in glTF/MZTT) while still rejecting genuine shear.
+    const ORTHOGONALITY_TOLERANCE = 1e-4;
     for (const [a, b, scaleProd] of [
       [0, 4, sx * sy],
       [0, 8, sx * sz],
@@ -1669,7 +1671,7 @@ export class NaniteSceneTable {
     ] as const) {
       if (
         Math.abs(m[a]! * m[b]! + m[a + 1]! * m[b + 1]! + m[a + 2]! * m[b + 2]!) >
-        64 * Number.EPSILON * scaleProd
+        ORTHOGONALITY_TOLERANCE * scaleProd
       ) {
         throw new Error('Native static LOD does not support sheared model transforms.');
       }

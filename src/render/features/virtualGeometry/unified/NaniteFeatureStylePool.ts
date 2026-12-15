@@ -76,6 +76,14 @@ export class NaniteFeatureStylePool {
   private readonly _cachedGpuSkips: { start: number; end: number }[] = [];
   private _gpuSkipsDirty = false;
   private _pendingRelease: ManagedBufferBacking[] = [];
+  private _pendingGpuMigration:
+    | {
+        readonly oldBacking: ManagedBufferBacking;
+        readonly oldWords: number;
+        readonly spans: readonly { readonly start: number; readonly length: number }[];
+      }
+    | undefined;
+  private _gpuMigrationEncoded = false;
   private _needsFullUpload = true;
   private _bindingRevision = 0;
   private _growRevision = 0;
@@ -120,6 +128,10 @@ export class NaniteFeatureStylePool {
     return this._growRevision;
   }
 
+  get hasPendingGpuMigration(): boolean {
+    return this._pendingGpuMigration !== undefined;
+  }
+
   get hasActiveOutlines(): boolean {
     return this._outlines.hasActiveOutlines;
   }
@@ -156,9 +168,18 @@ export class NaniteFeatureStylePool {
     if (minTotalWords <= this._words.length) {
       return;
     }
+    const maxWords = Math.floor(
+      Math.min(
+        this._backend.device.limits.maxBufferSize,
+        this._backend.device.limits.maxStorageBufferBindingSize
+      ) / 4
+    );
     let nextCap = this._words.length;
     while (nextCap < minTotalWords) {
       nextCap *= 2;
+    }
+    if (nextCap > maxWords && minTotalWords <= maxWords) {
+      nextCap = maxWords;
     }
     this._grow(nextCap);
   }
@@ -170,9 +191,19 @@ export class NaniteFeatureStylePool {
     }
     let offset = this._alloc.allocate(wordCount);
     if (offset === -1) {
+      const maxWords = Math.floor(
+        Math.min(
+          this._backend.device.limits.maxBufferSize,
+          this._backend.device.limits.maxStorageBufferBindingSize
+        ) / 4
+      );
+      const minRequired = this._words.length + wordCount;
       let nextCap = this._words.length;
       while (nextCap - this._words.length < wordCount || nextCap < this._words.length * 2) {
         nextCap *= 2;
+      }
+      if (nextCap > maxWords && minRequired <= maxWords) {
+        nextCap = maxWords;
       }
       this._grow(nextCap);
       offset = this._alloc.allocate(wordCount);
@@ -452,10 +483,27 @@ export class NaniteFeatureStylePool {
 
   /**
    * Flush dirty CPU-owned 4 KiB arena pages once per frame without overwriting GPU-owned transform spans.
-   * Uses a page-level dirty bitmap so sparse streaming updates never upload multi-megabyte clean gaps.
+   * When an arena growth occurred and an encoder is provided, preserves GPU-owned spans via GPU-to-GPU copy
+   * so stateful transform tables never re-integrate or lose previous-frame matrices.
    */
-  flush(): void {
+  flush(encoder?: GPUCommandEncoder): void {
     this._requireAlive();
+    if (this._pendingGpuMigration !== undefined && encoder !== undefined) {
+      const mig = this._pendingGpuMigration;
+      const oldBuf = mig.oldBacking.resource.resource!;
+      for (let i = 0; i < mig.spans.length; i++) {
+        const span = mig.spans[i]!;
+        const liveLen = this._gpuOwnedSpans.get(span.start);
+        if (liveLen === undefined || liveLen <= 0) {
+          continue;
+        }
+        const copyWords = Math.min(span.length, liveLen, mig.oldWords - span.start);
+        if (copyWords > 0) {
+          encoder.copyBufferToBuffer(oldBuf, span.start * 4, this._buffer, span.start * 4, copyWords * 4);
+        }
+      }
+      this._gpuMigrationEncoded = true;
+    }
     if (!this._needsFullUpload && this._dirtyPageMin > this._dirtyPageMax) {
       return;
     }
@@ -584,7 +632,16 @@ export class NaniteFeatureStylePool {
   }
 
   /** Release any superseded backing buffers safely after frame submission settles. */
-  settle(): void {
+  settle(submitted = true): void {
+    if (!submitted && !this._destroyed) {
+      this._gpuMigrationEncoded = false;
+      return;
+    }
+    if (this._pendingGpuMigration !== undefined && (this._gpuMigrationEncoded || this._destroyed)) {
+      this._manager.releaseBacking(this._pendingGpuMigration.oldBacking);
+      this._pendingGpuMigration = undefined;
+      this._gpuMigrationEncoded = false;
+    }
     if (this._pendingRelease.length === 0) {
       return;
     }
@@ -655,6 +712,7 @@ export class NaniteFeatureStylePool {
     const nextW = new Uint32Array(ab);
     nextW.set(this._words);
     const oldBacking = this._backing;
+    const oldWords = this._words.length;
     this._words = nextW;
     this._floats = new Float32Array(ab);
     this._alloc.grow(nextWords);
@@ -666,7 +724,22 @@ export class NaniteFeatureStylePool {
     }
     this._backing = nextBacking;
     this._buffer = nextBacking.resource.resource!;
-    this._pendingRelease.push(oldBacking);
+    if (this._pendingGpuMigration === undefined && this._gpuOwnedSpans.size > 0) {
+      const spans: { readonly start: number; readonly length: number }[] = [];
+      for (const [start, length] of this._gpuOwnedSpans) {
+        if (start + length <= oldWords) {
+          spans.push({ start, length });
+        }
+      }
+      if (spans.length > 0) {
+        this._pendingGpuMigration = { oldBacking, oldWords, spans };
+        this._gpuMigrationEncoded = false;
+      } else {
+        this._pendingRelease.push(oldBacking);
+      }
+    } else {
+      this._pendingRelease.push(oldBacking);
+    }
     this._needsFullUpload = true;
     this._bindingRevision++;
     this._growRevision++;

@@ -3,6 +3,8 @@ import {
   readFeatureBoundsPolicy,
   readOriginEcef,
   type FeatureBoundsPolicy,
+  type FeatureTransformProgramMode,
+  type FeatureTransformProgramRuntimeSnapshot,
   type FeatureTransformUniformValue,
   type NormalizedFeatureBoundsPolicy,
   type NormalizedFeatureUniformLayout,
@@ -10,18 +12,20 @@ import {
 import type { SceneWorkerClient } from './bridge/SceneWorkerClient.js';
 
 /**
- * Main-thread handle for a compiled stateless GPU FeatureTransformProgram running inside Scene Worker.
+ * Main-thread handle for a compiled stateless or stateful GPU FeatureTransformProgram running inside Scene Worker.
  * Packs uniform updates into std140 bytes locally and transmits only lightweight typed patches over RPC.
  */
 export class FeatureTransformProgramHandle {
   readonly id: number;
   readonly label: string;
+  readonly mode: FeatureTransformProgramMode;
   private readonly _bridge: SceneWorkerClient;
   private readonly _uniformLayout: NormalizedFeatureUniformLayout;
   private _uniformBytes: Uint8Array;
   private _originEcef: readonly [number, number, number] | undefined;
   private _boundsPolicy: NormalizedFeatureBoundsPolicy;
   private _enabled: boolean;
+  private _paused: boolean;
   private _destroyed = false;
   private readonly _onDestroy: (id: number) => void;
 
@@ -32,26 +36,34 @@ export class FeatureTransformProgramHandle {
     bridge: SceneWorkerClient,
     id: number,
     label: string,
+    mode: FeatureTransformProgramMode,
     uniformLayout: NormalizedFeatureUniformLayout,
     initialUniformBytes: Uint8Array,
     originEcef: readonly [number, number, number] | undefined,
     boundsPolicy: NormalizedFeatureBoundsPolicy,
     enabled: boolean,
+    paused: boolean,
     onDestroy: (id: number) => void
   ) {
     this._bridge = bridge;
     this.id = id;
     this.label = label;
+    this.mode = mode;
     this._uniformLayout = uniformLayout;
     this._uniformBytes = new Uint8Array(initialUniformBytes);
     this._originEcef = originEcef;
     this._boundsPolicy = boundsPolicy;
     this._enabled = enabled;
+    this._paused = paused;
     this._onDestroy = onDestroy;
   }
 
   get enabled(): boolean {
     return this._enabled;
+  }
+
+  get paused(): boolean {
+    return this._paused;
   }
 
   get destroyed(): boolean {
@@ -132,6 +144,46 @@ export class FeatureTransformProgramHandle {
       id: this.id,
       patch: { enabled },
     });
+  }
+
+  /** Pause or resume stateful fixed-step physics integration while retaining current transforms and state buffers. */
+  async setPaused(paused: boolean): Promise<void> {
+    this._requireLive();
+    if (typeof paused !== 'boolean') {
+      throw new TypeError('FeatureTransformProgram paused must be a boolean.');
+    }
+    this._paused = paused;
+    await this._bridge.request({
+      type: 'updateModelFeatureTransformProgram',
+      id: this.id,
+      patch: { paused },
+    });
+  }
+
+  /** Explicitly bump wakeRevision and wake a sleeping stateful simulation without altering uniform values. */
+  async wake(): Promise<void> {
+    this._requireLive();
+    await this._bridge.request({
+      type: 'updateModelFeatureTransformProgram',
+      id: this.id,
+      patch: { wake: true },
+    });
+  }
+
+  /** Reset all per-feature stateful buffers via initFeatureState and restore initial poses atomically. */
+  async resetState(): Promise<void> {
+    this._requireLive();
+    await this._bridge.request({
+      type: 'updateModelFeatureTransformProgram',
+      id: this.id,
+      patch: { resetState: true },
+    });
+  }
+
+  /** Inspect live Scene Worker simulation diagnostics (sleep state, ticks, wakeRevision, active count, dispatches). */
+  async inspect(): Promise<FeatureTransformProgramRuntimeSnapshot | null> {
+    this._requireLive();
+    return this._bridge.inspectFeatureTransformProgram(this.id);
   }
 
   /** Destroy the remote GPU program and release its uniform/pipeline resources. */

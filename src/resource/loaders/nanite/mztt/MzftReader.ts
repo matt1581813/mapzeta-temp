@@ -463,6 +463,7 @@ export class MzftReader {
         }
       }
       const geomBySet = new Map<number, number[]>();
+      const geomLocalIdBySet = new Map<number, number[]>();
       for (let i = 0; i < tables[3]!.count; i++) {
         const at = tables[3]!.start + i * 12;
         const geom = word(at);
@@ -470,11 +471,15 @@ export class MzftReader {
         const localId = word(at + 8);
         if (localId !== none) {
           let list = geomBySet.get(set);
-          if (list === undefined) {
+          let idList = geomLocalIdBySet.get(set);
+          if (list === undefined || idList === undefined) {
             list = [];
+            idList = [];
             geomBySet.set(set, list);
+            geomLocalIdBySet.set(set, idList);
           }
           list.push(geom);
+          idList.push(localId);
         }
       }
       const pagedBySet = new Map<number, Set<number>>();
@@ -496,6 +501,7 @@ export class MzftReader {
         localCount: s.count,
         constantComponents: s.kind === 1 ? (compBySet.get(s.set) ?? empty) : empty,
         constantGeometries: s.kind === 0 ? (geomBySet.get(s.set) ?? empty) : empty,
+        constantGeometryLocalIds: s.kind === 0 ? (geomLocalIdBySet.get(s.set) ?? empty) : empty,
         pagedGeometries: s.kind === 0 ? Object.freeze([...(pagedBySet.get(s.set) ?? [])]) : empty,
       }));
       return request.queries.map(() => ({ matches }));
@@ -507,6 +513,7 @@ export class MzftReader {
           const prefix = `${s.set}:`;
           const constantComponents: number[] = [];
           const constantGeometries: number[] = [];
+          const constantGeometryLocalIds: number[] = [];
           if (s.kind === 1) {
             for (const [key, list] of index.instBindings) {
               if (key.startsWith(prefix)) {
@@ -516,7 +523,11 @@ export class MzftReader {
           } else {
             for (const [key, list] of index.geomBindings) {
               if (key.startsWith(prefix)) {
-                for (const g of list) constantGeometries.push(g);
+                const localId = Number(key.slice(prefix.length));
+                for (const g of list) {
+                  constantGeometries.push(g);
+                  constantGeometryLocalIds.push(localId);
+                }
               }
             }
           }
@@ -527,6 +538,7 @@ export class MzftReader {
             localCount: s.count,
             constantComponents,
             constantGeometries,
+            constantGeometryLocalIds,
             pagedGeometries: s.kind === 0 ? (index.pagedGeometriesBySet.get(s.set) ?? empty) : empty,
           };
         });

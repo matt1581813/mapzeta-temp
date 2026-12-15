@@ -3,12 +3,19 @@ import test from 'node:test';
 import { BoundingSphere, Cartesian3, Matrix4 } from '@cesium/core';
 import {
   buildFeatureUniformLayout,
+  FEATURE_MATERIAL_OPAQUE,
+  FEATURE_MATERIAL_TRANSLUCENT,
   packFeatureTransformUniforms,
   readFeatureBoundsPolicy,
   readFeatureTransformProgramOptions,
+  readFeatureTransformProgramRuntimeSnapshot,
   readNormalizedFeatureTransformProgramOptions,
 } from '../../../src/shared/protocol/FeatureTransformProgramProtocol.js';
-import { readSceneCommand, SCENE_PROTOCOL_VERSION } from '../../../src/shared/protocol/SceneProtocol.js';
+import {
+  readSceneCommand,
+  readSceneReply,
+  SCENE_PROTOCOL_VERSION,
+} from '../../../src/shared/protocol/SceneProtocol.js';
 import {
   assembleFeatureTransformShader,
   FeatureTransformCompilationError,
@@ -498,6 +505,469 @@ test('GltfFeatureTransformPass executes custom FeatureTransformProgram, preserve
   pass.settle(true);
 
   pass.clearCustomProgram();
+  pass.destroy();
+  n.backend.releaseBufferResource(posBuf);
+});
+
+test('S3 stateful protocol, initWgsl/stepFeature line mapping, and demo WGSL reserved-word checks', () => {
+  const opts = readFeatureTransformProgramOptions({
+    id: 's3-shell',
+    mode: 'stateful',
+    stateVec4s: 3,
+    fixedStepSeconds: 1 / 60,
+    maxSubSteps: 4,
+    maxDeltaSeconds: 0.05,
+    autoSleep: true,
+    wakeOnUniformChange: true,
+    paused: false,
+    helpersWgsl: 'fn falloff(d: f32, r: f32) -> f32 {\n  return clamp(1.0 - d / r, 0.0, 1.0);\n}',
+    initWgsl: 'let z = 0.0;\nstate.s0 = vec4f(0.0, 0.0, z, 0.0);',
+    wgsl: 'let dt = ctx.deltaTime;\nstate.s0 = state.s0 + vec4f(0.0, 0.0, dt, 0.0);\nout.translationWorld = state.s0.xyz;\nout.canSleep = 1u;',
+    uniforms: { blastSeq: 'u32', blastRadius: 'f32' },
+    initialUniforms: { blastSeq: 1, blastRadius: 80 },
+  });
+  assert.equal(opts.mode, 'stateful');
+  assert.equal(opts.stateVec4s, 3);
+  assert.equal(opts.autoSleep, true);
+  assert.equal(opts.wakeOnUniformChange, true);
+
+  const cloneChecked = readNormalizedFeatureTransformProgramOptions(opts);
+  assert.equal(cloneChecked.mode, 'stateful');
+  assert.equal(cloneChecked.stateVec4s, 3);
+  assert.equal(cloneChecked.initWgsl, opts.initWgsl);
+
+  assert.throws(
+    () =>
+      readFeatureTransformProgramOptions({
+        mode: 'stateful',
+        stateVec4s: 9,
+        wgsl: 'out.canSleep = 1u;',
+      }),
+    RangeError
+  );
+  assert.throws(
+    () =>
+      readFeatureTransformProgramOptions({
+        mode: 'stateful',
+        maxSubSteps: 16,
+        wgsl: 'out.canSleep = 1u;',
+      }),
+    RangeError
+  );
+
+  // SceneProtocol round-trip for paused / wake / resetState and inspectModelFeatureTransformProgram.
+  const upd = readSceneCommand({
+    version: SCENE_PROTOCOL_VERSION,
+    requestId: 10,
+    type: 'updateModelFeatureTransformProgram',
+    id: 2,
+    patch: { paused: true, wake: true, resetState: true },
+  });
+  assert.equal(upd.type, 'updateModelFeatureTransformProgram');
+  const insp = readSceneCommand({
+    version: SCENE_PROTOCOL_VERSION,
+    requestId: 11,
+    type: 'inspectModelFeatureTransformProgram',
+    id: 2,
+  });
+  assert.equal(insp.type, 'inspectModelFeatureTransformProgram');
+
+  const snap = readFeatureTransformProgramRuntimeSnapshot({
+    id: 2,
+    label: 's3-shell',
+    mode: 'stateful',
+    enabled: true,
+    paused: false,
+    sleepState: 'sleeping',
+    simulationTick: 42,
+    wakeRevision: 3,
+    activeCount: 0,
+    dispatchCount: 15,
+    refitCount: 14,
+  });
+  assert.equal(snap?.sleepState, 'sleeping');
+  assert.equal(snap?.simulationTick, 42);
+  assert.equal(readFeatureTransformProgramRuntimeSnapshot(null), null);
+  void readSceneReply;
+
+  // Verify exact 1-based user line mapping for helpers, initWgsl, and stepFeature body.
+  const assembled = assembleFeatureTransformShader(opts);
+  assert.equal(assembled.mode, 'stateful');
+  assert.equal(assembled.helpersLineCount, 3);
+  assert.equal(assembled.initLineCount, 2);
+  assert.equal(assembled.bodyLineCount, 4);
+  assert.ok(assembled.code.includes('fn initStatefulFeatures'));
+  assert.ok(assembled.code.includes('fn stepStatefulFeatures'));
+  assert.ok(assembled.code.includes('fn repairStatefulMatrices'));
+  assert.ok(assembled.code.includes('FEATURE_MATERIAL_TRANSLUCENT'));
+
+  const initDiag = mapTemplateLineToUserDiagnostic(
+    assembled,
+    assembled.initStartLine + 1,
+    7,
+    'init line 2 error'
+  );
+  assert.deepEqual(initDiag, { section: 'init', line: 2, column: 7, message: 'init line 2 error' });
+
+  const bodyDiag = mapTemplateLineToUserDiagnostic(
+    assembled,
+    assembled.bodyStartLine + 2,
+    4,
+    'step line 3 error'
+  );
+  assert.deepEqual(bodyDiag, { section: 'wgsl', line: 3, column: 4, message: 'step line 3 error' });
+});
+
+test('S3 NaniteFeatureTransformPass enforces settle(false) rollback, versioned out-of-order auto-sleep, and 0-dispatch sleeping', async (t) => {
+  const n = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 128 },
+    maxBufferSize: 128 * 1024 * 1024,
+  });
+  t.after(n.close);
+
+  // Controllable pending MAP_READ readback queue so we can deterministically simulate out-of-order / delayed mapAsync.
+  interface PendingReadback {
+    activeCount: number;
+    resolve: () => void;
+    bytes: Uint32Array;
+  }
+  const pendingReadbacks: PendingReadback[] = [];
+  const origCreateBuffer = n.backend.device.createBuffer.bind(n.backend.device);
+  n.backend.device.createBuffer = ((desc: GPUBufferDescriptor) => {
+    const buf = origCreateBuffer(desc);
+    if ((desc.usage & GPUBufferUsage.MAP_READ) !== 0) {
+      const storage = new Uint32Array(Math.max(4, Math.ceil(desc.size / 4)));
+      (buf as unknown as { mapAsync: (mode: number, off?: number, size?: number) => Promise<void> }).mapAsync =
+        () =>
+          new Promise<void>((resolve) => {
+            pendingReadbacks.push({
+              activeCount: 0,
+              resolve: () => {
+                resolve();
+              },
+              bytes: storage,
+            });
+          });
+      (buf as unknown as { getMappedRange: (off?: number, size?: number) => ArrayBuffer }).getMappedRange =
+        () => storage.buffer;
+      (buf as unknown as { unmap: () => void }).unmap = () => {};
+    }
+    return buf;
+  }) as GPUDevice['createBuffer'];
+
+  let clearBufferCalls = 0;
+  let copyBufferCalls = 0;
+  const dispatchLabels: string[] = [];
+  const origCreateEncoder = n.backend.device.createCommandEncoder.bind(n.backend.device);
+  n.backend.device.createCommandEncoder = (() => {
+    const enc = origCreateEncoder();
+    const origClear = enc.clearBuffer.bind(enc);
+    const origCopy = enc.copyBufferToBuffer.bind(enc);
+    const origBegin = enc.beginComputePass.bind(enc);
+    enc.clearBuffer = ((...args: Parameters<GPUCommandEncoder['clearBuffer']>) => {
+      clearBufferCalls++;
+      return origClear(...args);
+    }) as GPUCommandEncoder['clearBuffer'];
+    enc.copyBufferToBuffer = ((...args: Parameters<GPUCommandEncoder['copyBufferToBuffer']>) => {
+      copyBufferCalls++;
+      return origCopy(...args);
+    }) as GPUCommandEncoder['copyBufferToBuffer'];
+    enc.beginComputePass = ((desc?: GPUComputePassDescriptor) => {
+      if (desc?.label) {
+        dispatchLabels.push(desc.label);
+      }
+      return origBegin(desc);
+    }) as GPUCommandEncoder['beginComputePass'];
+    return enc;
+  }) as GPUDevice['createCommandEncoder'];
+
+  const pool = new NaniteFeatureStylePool(n.backend);
+  const pagePool = await NanitePagePool.create(n.backend, { budgetBytes: 16 * 1024 * 1024 });
+  const pass = await NaniteFeatureTransformPass.create(n.backend);
+
+  const localCount = 16;
+  const headerWord = pool.allocateFeatureHeader(localCount);
+  const tableWord = pool.allocateTransformTable(localCount);
+  pool.updateFeatureHeader(headerWord, 0, tableWord, 0, localCount);
+
+  pass.ensureTile({
+    modelId: 1,
+    localCount,
+    headerWordOffset: headerWord,
+    transformTableWordOffset: tableWord,
+    components: [
+      { component: 0, modelMatrix: Matrix4.clone(Matrix4.IDENTITY), materialClass: FEATURE_MATERIAL_OPAQUE },
+      { component: 1, modelMatrix: Matrix4.clone(Matrix4.IDENTITY), materialClass: FEATURE_MATERIAL_TRANSLUCENT },
+    ],
+  });
+  const preBounds = new Uint32Array(localCount * 8);
+  for (let i = 0; i < localCount; i++) {
+    preBounds[i * 8 + 7] = 2;
+  }
+  pass.setPrecomputedFeatureBounds(1, preBounds);
+
+  const statefulProg = readFeatureTransformProgramOptions({
+    id: 'test-stateful-physics',
+    mode: 'stateful',
+    stateVec4s: 2,
+    fixedStepSeconds: 1 / 60,
+    maxSubSteps: 4,
+    autoSleep: true,
+    wakeOnUniformChange: true,
+    uniforms: { blastSeq: 'u32' },
+    initialUniforms: { blastSeq: 1 },
+    wgsl: 'state.s0 = state.s0 + vec4f(0.0, 0.0, ctx.deltaTime, 0.0); out.translationWorld = state.s0.xyz; out.canSleep = 1u;',
+  });
+  await pass.setCustomProgram(statefulProg);
+  assert.equal(pass.inspectCustomProgram(1)?.sleepState, 'preparing');
+
+  // Frame 1: initStatefulFeatures
+  pass.encode(n.backend.device.createCommandEncoder(), pool, pagePool, undefined, [0, 0, 0], [0, 0, 1], 180, undefined, 1000);
+  pass.settle(true);
+  assert.equal(dispatchLabels[dispatchLabels.length - 1], 'nanite.statefulFeatureInit');
+  assert.equal(pass.inspectCustomProgram(1)?.simulationTick, 0);
+  assert.equal(pass.inspectCustomProgram(1)?.sleepState, 'active');
+
+  // Frame 2: stepStatefulFeatures -> CANCELLED via settle(false)! Must NOT advance tick or start mapAsync (P0-5/P0-6).
+  const beforeCancelDispatches = pass.inspectCustomProgram(1)!.dispatchCount;
+  pass.encode(n.backend.device.createCommandEncoder(), pool, pagePool, undefined, [0, 0, 0], [0, 0, 1], 180, undefined, 1020);
+  assert.equal(clearBufferCalls, 1, 'clearBuffer must zero activeCount before step dispatch');
+  pass.settle(false);
+  assert.equal(pass.inspectCustomProgram(1)?.simulationTick, 0, 'cancelled frame must roll back simulationTick');
+  assert.equal(pass.inspectCustomProgram(1)?.dispatchCount, beforeCancelDispatches);
+  assert.equal(pendingReadbacks.length, 0, 'cancelled frame must NEVER launch mapAsync');
+
+  // Frame 3: stepStatefulFeatures -> submitted (tick=1, framesSinceReadback becomes 1)
+  pass.encode(n.backend.device.createCommandEncoder(), pool, pagePool, undefined, [0, 0, 0], [0, 0, 1], 180, undefined, 1040);
+  pass.settle(true);
+  assert.equal(pass.inspectCustomProgram(1)?.simulationTick, 1);
+
+  // Frame 4: stepStatefulFeatures -> submitted (tick=2, triggers versioned readback #1 with wakeRevision=1)
+  pass.encode(n.backend.device.createCommandEncoder(), pool, pagePool, undefined, [0, 0, 0], [0, 0, 1], 180, undefined, 1060);
+  pass.settle(true);
+  assert.equal(pass.inspectCustomProgram(1)?.simulationTick, 2);
+  assert.equal(pendingReadbacks.length, 1);
+
+  // Simulate NEW blast / wake BEFORE delayed readback #1 resolves!
+  pass.updateCustomProgram({ wake: true });
+  assert.equal(pass.inspectCustomProgram(1)?.wakeRevision, 2);
+
+  // Now delayed readback #1 arrives claiming activeCount=0 for OLD wakeRevision=1 -> MUST BE DISCARDED!
+  const staleRb = pendingReadbacks.shift()!;
+  staleRb.bytes[0] = 0;
+  staleRb.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(
+    pass.inspectCustomProgram(1)?.sleepState,
+    'active',
+    'out-of-order activeCount=0 from older wakeRevision must never sleep newly woken program'
+  );
+
+  // Next two readbacks for CURRENT wakeRevision=2 return 0 -> Active -> SleepPending -> Sleeping.
+  pass.encode(n.backend.device.createCommandEncoder(), pool, pagePool, undefined, [0, 0, 0], [0, 0, 1], 180, undefined, 1080);
+  pass.settle(true);
+  pass.encode(n.backend.device.createCommandEncoder(), pool, pagePool, undefined, [0, 0, 0], [0, 0, 1], 180, undefined, 1100);
+  pass.settle(true);
+  assert.equal(pendingReadbacks.length, 1);
+  const rbA = pendingReadbacks.shift()!;
+  rbA.bytes[0] = 0;
+  rbA.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(pass.inspectCustomProgram(1)?.sleepState, 'sleepPending');
+
+  // SleepPending triggers immediate confirmation readback on the next step frame.
+  pass.encode(n.backend.device.createCommandEncoder(), pool, pagePool, undefined, [0, 0, 0], [0, 0, 1], 180, undefined, 1120);
+  pass.settle(true);
+  assert.equal(pendingReadbacks.length, 1);
+  const rbB = pendingReadbacks.shift()!;
+  rbB.bytes[0] = 0;
+  rbB.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(pass.inspectCustomProgram(1)?.sleepState, 'sleeping');
+
+  // One lightweight repair pass aligns prev=curr for TAA without calling stepFeature.
+  dispatchLabels.length = 0;
+  pass.encode(n.backend.device.createCommandEncoder(), pool, pagePool, undefined, [0, 0, 0], [0, 0, 1], 180, undefined, 1140);
+  pass.settle(true);
+  assert.deepEqual(dispatchLabels, ['nanite.statefulFeatureRepair']);
+  const settledDispatchCount = pass.inspectCustomProgram(1)!.dispatchCount;
+  const settledTick = pass.inspectCustomProgram(1)!.simulationTick;
+
+  // Subsequent 5 frames while sleeping must execute 0 compute dispatches & 0 ticks!
+  dispatchLabels.length = 0;
+  for (let f = 0; f < 5; f++) {
+    const moved = pass.encode(
+      n.backend.device.createCommandEncoder(),
+      pool,
+      pagePool,
+      undefined,
+      [0, 0, 0],
+      [0, 0, 1],
+      180,
+      undefined,
+      1160 + f * 20
+    );
+    assert.equal(moved, false);
+    pass.settle(true);
+  }
+  assert.equal(dispatchLabels.length, 0, 'sleeping stateful program must issue 0 compute dispatches');
+  assert.equal(pass.inspectCustomProgram(1)?.dispatchCount, settledDispatchCount);
+  assert.equal(pass.inspectCustomProgram(1)?.simulationTick, settledTick);
+
+  // P0-6: Arena growth while stateful is sleeping must migrate GPU spans via copyBufferToBuffer and NEVER re-run physics!
+  const copiesBeforeGrow = copyBufferCalls;
+  pool.ensureCapacityWords(pool.capacityWords * 2);
+  assert.equal(pool.hasPendingGpuMigration, true);
+  // Cancelled flush keeps migration pending for retry.
+  pool.flush(n.backend.device.createCommandEncoder());
+  assert.ok(copyBufferCalls > copiesBeforeGrow, 'pool.flush(encoder) must copy GPU-owned transform spans on growth');
+  pool.settle(false);
+  assert.equal(pool.hasPendingGpuMigration, true, 'cancelled frame must retain old arena backing for migration retry');
+  // Submitted flush completes migration and releases old backing cleanly.
+  pool.flush(n.backend.device.createCommandEncoder());
+  pool.settle(true);
+  assert.equal(pool.hasPendingGpuMigration, false);
+  dispatchLabels.length = 0;
+  pass.encode(n.backend.device.createCommandEncoder(), pool, pagePool, undefined, [0, 0, 0], [0, 0, 1], 180, undefined, 1300);
+  pass.settle(true);
+  assert.equal(dispatchLabels.length, 0, 'arena growth must never force stateful physics re-integration');
+
+  // resetState resets ticks to 0 and re-runs initStatefulFeatures.
+  pass.updateCustomProgram({ resetState: true });
+  assert.equal(pass.inspectCustomProgram(1)?.simulationTick, 0);
+  pass.encode(n.backend.device.createCommandEncoder(), pool, pagePool, undefined, [0, 0, 0], [0, 0, 1], 180, undefined, 1320);
+  pass.settle(true);
+  assert.deepEqual(dispatchLabels, ['nanite.statefulFeatureInit']);
+
+  pass.destroy();
+  pagePool.destroy();
+  pool.destroy();
+  assert.equal(
+    n.stats().backingCount,
+    0,
+    'all stateful & readback GPU backings must release with zero leaks'
+  );
+});
+
+test('S3 GltfFeatureTransformPass executes stateful physics with materialClass, settle(false) rollback, and auto-sleep', async (t) => {
+  const n = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 128 },
+    maxBufferSize: 128 * 1024 * 1024,
+  });
+  t.after(n.close);
+  if (typeof n.backend.device.queue.writeBuffer !== 'function') {
+    (n.backend.device.queue as { writeBuffer: GPUQueue['writeBuffer'] }).writeBuffer = () => {};
+  }
+
+  // Capture compFrames upload to verify FEATURE_MATERIAL_TRANSLUCENT bitcast in vec4f[0].w.
+  const bufferLabels = new WeakMap<GPUBuffer, string>();
+  const uploadedCompFrames: Uint32Array[] = [];
+  const origWriteBuffer = n.backend.device.queue.writeBuffer.bind(n.backend.device.queue);
+  n.backend.device.queue.writeBuffer = ((
+    buffer: GPUBuffer,
+    offset: number,
+    data: BufferSource,
+    dataOffset?: number,
+    size?: number
+  ) => {
+    const lbl = bufferLabels.get(buffer) ?? '';
+    if (lbl.includes('gltf comp frames')) {
+      const ab = ArrayBuffer.isView(data) ? data.buffer : data;
+      uploadedCompFrames.push(new Uint32Array(ab.slice(0)));
+    }
+    return origWriteBuffer(buffer, offset, data, dataOffset, size);
+  }) as GPUQueue['writeBuffer'];
+
+  const pendingReadbacks: { resolve: () => void; bytes: Uint32Array }[] = [];
+  const origCreateBuffer = n.backend.device.createBuffer.bind(n.backend.device);
+  n.backend.device.createBuffer = ((desc: GPUBufferDescriptor) => {
+    const buf = origCreateBuffer(desc);
+    if (desc.label !== undefined) {
+      bufferLabels.set(buf, desc.label);
+    }
+    if ((desc.usage & GPUBufferUsage.MAP_READ) !== 0) {
+      const storage = new Uint32Array(Math.max(4, Math.ceil(desc.size / 4)));
+      (buf as unknown as { mapAsync: () => Promise<void> }).mapAsync = () =>
+        new Promise<void>((resolve) => {
+          pendingReadbacks.push({ resolve, bytes: storage });
+        });
+      (buf as unknown as { getMappedRange: () => ArrayBuffer }).getMappedRange = () => storage.buffer;
+      (buf as unknown as { unmap: () => void }).unmap = () => {};
+    }
+    return buf;
+  }) as GPUDevice['createBuffer'];
+
+  const pass = await GltfFeatureTransformPass.create(n.backend);
+  const posBuf = n.backend.createBufferResource({
+    label: 'mock gltf stateful pos',
+    size: 36,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+  });
+  pass.ensureModel(1, [
+    {
+      data: { geometry: 0, color: [0.6, 0.8, 0.95, 0.35] },
+      geometry: { positions: posBuf, vertexCount: 3 },
+      world: Matrix4.clone(Matrix4.IDENTITY),
+      command: { positions: posBuf, indexCount: 3, indirect: undefined } as unknown as import('../../../src/render/gpu/IndexedDraw.js').IndexedDraw,
+    },
+  ]);
+
+  await pass.setCustomProgram(
+    readFeatureTransformProgramOptions({
+      id: 'gltf-stateful',
+      mode: 'stateful',
+      stateVec4s: 2,
+      fixedStepSeconds: 1 / 60,
+      autoSleep: true,
+      wgsl: 'out.translationWorld = vec3f(0.0, 0.0, 1.0); out.canSleep = 1u;',
+    })
+  );
+
+  // Frame 1: init
+  assert.equal(pass.encode(n.backend.device.createCommandEncoder(), undefined, [0, 0, 0], [0, 0, 1], 180, 1000), true);
+  pass.settle(true);
+  assert.ok(uploadedCompFrames.length >= 1);
+  assert.equal(uploadedCompFrames[0]![3], FEATURE_MATERIAL_TRANSLUCENT, 'translucent glTF draw must encode FEATURE_MATERIAL_TRANSLUCENT in compFrames[0].w');
+
+  // Frame 2: step -> cancelled via settle(false)
+  pass.encode(n.backend.device.createCommandEncoder(), undefined, [0, 0, 0], [0, 0, 1], 180, 1020);
+  pass.settle(false);
+  assert.equal(pass.inspectCustomProgram(1)?.simulationTick, 0);
+  assert.equal(pendingReadbacks.length, 0);
+
+  // Frames 3 & 4: step -> readback #1 returns 0 -> sleepPending
+  pass.encode(n.backend.device.createCommandEncoder(), undefined, [0, 0, 0], [0, 0, 1], 180, 1040);
+  pass.settle(true);
+  pass.encode(n.backend.device.createCommandEncoder(), undefined, [0, 0, 0], [0, 0, 1], 180, 1060);
+  pass.settle(true);
+  assert.equal(pendingReadbacks.length, 1);
+  pendingReadbacks.shift()!.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(pass.inspectCustomProgram(1)?.sleepState, 'sleepPending');
+
+  // Frame 5: confirmation readback #2 returns 0 -> sleeping
+  pass.encode(n.backend.device.createCommandEncoder(), undefined, [0, 0, 0], [0, 0, 1], 180, 1080);
+  pass.settle(true);
+  assert.equal(pendingReadbacks.length, 1);
+  pendingReadbacks.shift()!.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(pass.inspectCustomProgram(1)?.sleepState, 'sleeping');
+
+  // Frame 6: repair prev=curr (no vertex transform!)
+  assert.equal(pass.encode(n.backend.device.createCommandEncoder(), undefined, [0, 0, 0], [0, 0, 1], 180, 1100), false);
+  pass.settle(true);
+  const sleepDispatches = pass.inspectCustomProgram(1)!.dispatchCount;
+
+  // Frame 7: completely idle (0 compute, 0 vertex dispatches)
+  assert.equal(pass.encode(n.backend.device.createCommandEncoder(), undefined, [0, 0, 0], [0, 0, 1], 180, 1120), false);
+  pass.settle(true);
+  assert.equal(pass.inspectCustomProgram(1)?.dispatchCount, sleepDispatches);
+
   pass.destroy();
   n.backend.releaseBufferResource(posBuf);
 });

@@ -29,7 +29,8 @@ async function main() {
     width: innerWidth,
     height: innerHeight,
     pixelRatio: devicePixelRatio,
-    globe: showGlobe ? { show: true, baseColor: [0.14, 0.19, 0.25, 1] } : false,
+    clearColor: [0.09, 0.16, 0.28, 1],
+    globe: showGlobe ? { show: true, baseColor: [0.12, 0.15, 0.2, 1] } : false,
     camera: { view: pose(1200, Math.PI / 4) },
     rendering: { targetFrameRate: 240, naniteIndicesPerVertex: 2 },
     hdrConfiguration: {
@@ -40,9 +41,14 @@ async function main() {
     antiAliasingConfiguration: { mode: 'taa' },
   });
   const hud = attachDrawHud(viewer, document.body);
-  const stylePanel = attachStylePanel(viewer, document.body, (message) => {
-    status.textContent = message;
-  });
+  const stylePanel = attachStylePanel(
+    viewer,
+    document.body,
+    (message) => {
+      status.textContent = message;
+    },
+    { enu, up, Cartesian3, Matrix4 }
+  );
   const response = await fetch('/manifest.json');
   if (!response.ok) throw Error('模型清单读取失败 ' + response.status);
   const { models } = await response.json();
@@ -64,8 +70,26 @@ async function main() {
     const current = ++selection;
     const rect = viewer.canvas.getBoundingClientRect();
     try {
+      if (stylePanel.isFractureMode()) {
+        const u = (event.clientX - rect.left) / Math.max(1, rect.width);
+        const v = (event.clientY - rect.top) / Math.max(1, rect.height);
+        await stylePanel.handleFractureClick(u, v);
+        return;
+      }
       const hit = await viewer.scene.pick({ x: event.clientX - rect.left, y: event.clientY - rect.top });
       if (current !== selection) return;
+      if (hit && hit.kind === 'fracture') {
+        status.textContent = [
+          '碎片 #' + hit.pieceId,
+          'Lv.' + hit.fractureLevel,
+          hit.surfaceKind === 'interior' ? '内断面' : '外表面',
+          '模型 ' + hit.modelId,
+          hit.featureId === undefined ? undefined : '原 Feature ' + hit.featureId,
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        return;
+      }
       stylePanel.setPickedHit(hit);
       status.textContent = hit
         ? [

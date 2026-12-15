@@ -81,14 +81,33 @@ export type { ModelHandle } from './main/ModelHandle.js';
 export type { ModelCollectionHandle } from './main/ModelCollectionHandle.js';
 export type { FeatureTransformProgramHandle } from './main/FeatureTransformProgramHandle.js';
 export type { ModelOptions, ModelSnapshot, ModelTransformPatch } from './shared/protocol/ModelProtocol.js';
+export {
+  FEATURE_MATERIAL_UNKNOWN,
+  FEATURE_MATERIAL_OPAQUE,
+  FEATURE_MATERIAL_MASKED,
+  FEATURE_MATERIAL_TRANSLUCENT,
+  FEATURE_MATERIAL_MIXED,
+} from './shared/protocol/FeatureTransformProgramProtocol.js';
 export type {
+  FeatureMaterialClass,
   FeatureTransformProgramMode,
+  FeatureTransformSleepState,
+  FeatureTransformProgramRuntimeSnapshot,
   FeatureTransformUniformType,
   FeatureTransformUniformValue,
   FeatureBoundsPolicy,
   NormalizedFeatureBoundsPolicy,
   FeatureTransformProgramOptions,
 } from './shared/protocol/FeatureTransformProgramProtocol.js';
+export type {
+  FracturePattern,
+  ResolvedFracturePattern,
+  FractureSurfaceKind,
+  FractureSleepState,
+  FeatureFractureOptions,
+  FeatureFractureResult,
+  FeatureFractureRuntimeSnapshot,
+} from './shared/protocol/FeatureFractureProtocol.js';
 export type {
   ModelColorMode,
   ModelExplodeMode,
