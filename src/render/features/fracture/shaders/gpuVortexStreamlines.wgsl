@@ -55,15 +55,7 @@ struct StreamlineVertOut {
   @location(1) ribbonUv: vec2f,
 }
 
-fn slHash(v: u32) -> u32 {
-  let state = v * 747796405u + 2891336453u;
-  let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-  return (word >> 22u) ^ word;
-}
-
-fn slHash01(v: u32) -> f32 {
-  return f32(slHash(v) & 0xffffffu) / 16777215.0;
-}
+// pcgHash/hash01 and mzOitTileHeadIndex/mzOitDynamicDepth/mzOitPack* are prepended from render/gpu/shaderLibrary/.
 
 // Crisp saturated CFD speed color ramp (balanced so HDR tone mapping keeps reds scarlet & greens emerald without washing white).
 fn slSpeedPalette(tIn: f32) -> vec3f {
@@ -101,13 +93,13 @@ fn slEvalPoint(inst: u32, s: f32, simTime: f32) -> StreamlineSample {
   let bSeed = (bundleId * 2654435761u) ^ 0x517cc1b7u;
   let sSeed = ((inst * 2246822519u) ^ (strandInBundle * 3266489917u)) ^ 0x9e3779b9u;
 
-  let bRand0 = slHash01(bSeed);
-  let bRand1 = slHash01(bSeed ^ 0x6c8e9cf5u);
-  let bRand2 = slHash01(bSeed ^ 0x27d4eb2du);
-  let sRand0 = slHash01(sSeed);
-  let sRand1 = slHash01(sSeed ^ 0x85ebca6bu);
-  let sRand2 = slHash01(sSeed ^ 0xc2b2ae35u);
-  let sRand3 = slHash01(sSeed ^ 0x165667b1u);
+  let bRand0 = hash01(bSeed);
+  let bRand1 = hash01(bSeed ^ 0x6c8e9cf5u);
+  let bRand2 = hash01(bSeed ^ 0x27d4eb2du);
+  let sRand0 = hash01(sSeed);
+  let sRand1 = hash01(sSeed ^ 0x85ebca6bu);
+  let sRand2 = hash01(sSeed ^ 0xc2b2ae35u);
+  let sRand3 = hash01(sSeed ^ 0x165667b1u);
 
   let elapsed = max(0.0, simTime - slU.metaSeed.y);
   let orbitTheta = 0.45 + elapsed * slU.vortexGeom.y;
@@ -329,19 +321,16 @@ fn fsVortexStreamline(
   }
 
   let coreFilament = 0.92 + 0.28 * pow(edgeSoft, 2.2) * (0.45 + 0.55 * ribbonUv.x);
-  let safeRgb = clamp(color.rgb * coreFilament, vec3f(0.0), vec3f(65000.0));
-  let safeAlpha = clamp(alpha, 0.0, 1.0);
+  let filamentColor = vec4f(color.rgb * coreFilament, alpha);
   // Negative Reverse-Z depth bit marks flowing streamlines as dynamic translucent coverage (zero TAA ghosting, 0% static facade flicker).
-  let storedDepth = -max(pixel.z, 1e-7);
-
-  let tilesX8 = (dims.x + 7u) >> 3u;
-  let headIdx = (((xy.y >> 2u) * tilesX8 + (xy.x >> 3u)) << 5u) | ((xy.y & 3u) << 3u) | (xy.x & 7u);
+  let storedDepth = mzOitDynamicDepth(pixel.z);
+  let headIdx = mzOitTileHeadIndex(xy, dims.x);
   let old = atomicExchange(&slHeads[headIdx], slot + 1u);
   let node = StreamlineGlassNode(
     old,
     storedDepth,
-    pack2x16float(safeRgb.rg),
-    pack2x16float(vec2f(safeRgb.b, safeAlpha))
+    mzOitPackRg(filamentColor),
+    mzOitPackBa(filamentColor)
   );
   if (slot < bank0Cap) {
     slNodes0[slot] = node;

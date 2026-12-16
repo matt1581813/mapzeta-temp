@@ -1,12 +1,16 @@
-import { Cartesian3, FixedFrameTransforms, Matrix4 } from '@cesium/core';
+import { Cartesian3, Matrix4 } from '@cesium/core';
 import {
   DestructionMaterialStore,
   GPU_DESTRUCTION_MATERIAL_TABLE_BYTES,
 } from '../../../shared/destruction/DestructionMaterialProtocol.js';
+import { extractOrthonormalEnuBasis } from '../../../shared/rigidBody/RigidBodyFrame.js';
 import type { WebGPUBackend } from '../../gpu/WebGPUBackend.js';
 import type { GpuBufferManager, ManagedBufferBacking } from '../../gpu/buffers/GpuBufferManager.js';
 import { encodePositionHighLow } from '../../gpu/coordinates/encodePositionHighLow.js';
 import type { FrameView } from '../../pipeline/contracts/FrameView.js';
+import nativeGlassOitInsertCode from '../../gpu/shaderLibrary/nativeGlassOitInsert.wgsl';
+import pcgHashCode from '../../gpu/shaderLibrary/pcgHash.wgsl';
+import quaternionCode from '../../gpu/shaderLibrary/quaternion.wgsl';
 import highLowCode from '../../gpu/shaderLibrary/translateHighLowRelativeToEye.wgsl';
 import glassCollectCode from '../virtualGeometry/shaders/nativeGlassCollect.wgsl';
 import computeCode from './shaders/gpuShatterCompute.wgsl';
@@ -420,45 +424,25 @@ export class GpuShatterPass {
     f[30] = this._tmpAnchorLow[2]!;
     f[31] = 0;
 
-    let ex = 1;
-    let ey = 0;
-    let ez = 0;
-    let nx = 0;
-    let ny = 1;
-    let nz = 0;
-    let ux = 0;
-    let uy = 0;
-    let uz = 1;
-    Cartesian3.fromElements(originEcef[0], originEcef[1], originEcef[2], this._tmpOrigin);
-    if (Cartesian3.magnitude(this._tmpOrigin) > 1000) {
-      FixedFrameTransforms.eastNorthUpToFixedFrame(this._tmpOrigin, undefined, this._tmpEnu);
-      Matrix4.multiplyByPointAsVector(this._tmpEnu, Cartesian3.UNIT_X, this._tmpEast);
-      Matrix4.multiplyByPointAsVector(this._tmpEnu, Cartesian3.UNIT_Y, this._tmpNorth);
-      Matrix4.multiplyByPointAsVector(this._tmpEnu, Cartesian3.UNIT_Z, this._tmpUp);
-      Cartesian3.normalize(this._tmpEast, this._tmpEast);
-      Cartesian3.normalize(this._tmpNorth, this._tmpNorth);
-      Cartesian3.normalize(this._tmpUp, this._tmpUp);
-      ex = this._tmpEast.x;
-      ey = this._tmpEast.y;
-      ez = this._tmpEast.z;
-      nx = this._tmpNorth.x;
-      ny = this._tmpNorth.y;
-      nz = this._tmpNorth.z;
-      ux = this._tmpUp.x;
-      uy = this._tmpUp.y;
-      uz = this._tmpUp.z;
-    }
-    f[32] = ex;
-    f[33] = ey;
-    f[34] = ez;
+    extractOrthonormalEnuBasis(
+      originEcef,
+      this._tmpEast,
+      this._tmpNorth,
+      this._tmpUp,
+      this._tmpOrigin,
+      this._tmpEnu
+    );
+    f[32] = this._tmpEast.x;
+    f[33] = this._tmpEast.y;
+    f[34] = this._tmpEast.z;
     f[35] = hdrScale;
-    f[36] = nx;
-    f[37] = ny;
-    f[38] = nz;
+    f[36] = this._tmpNorth.x;
+    f[37] = this._tmpNorth.y;
+    f[38] = this._tmpNorth.z;
     f[39] = simTimeSeconds;
-    f[40] = ux;
-    f[41] = uy;
-    f[42] = uz;
+    f[40] = this._tmpUp.x;
+    f[41] = this._tmpUp.y;
+    f[42] = this._tmpUp.z;
     f[43] = 0;
 
     gpu.device.queue.writeBuffer(gpu.renderFrame.resource.resource!, 0, f);
@@ -786,7 +770,7 @@ export class GpuShatterPass {
     });
     const computeModule = device.createShaderModule({
       label: 'gpuShatter.compute',
-      code: computeCode,
+      code: `${pcgHashCode}\n${quaternionCode}\n${computeCode}`,
     });
     const spawnPipeline = device.createComputePipeline({
       label: 'gpuShatter.spawnPipeline',
@@ -800,15 +784,15 @@ export class GpuShatterPass {
     });
     const renderVertModule = device.createShaderModule({
       label: 'gpuShatter.renderVert',
-      code: `${highLowCode}\n${renderCode}`,
+      code: `${highLowCode}\n${quaternionCode}\n${renderCode}`,
     });
     const glassCollectModule = device.createShaderModule({
       label: 'gpuShatter.glassCollect',
-      code: glassCollectCode,
+      code: `${nativeGlassOitInsertCode}\n${glassCollectCode}`,
     });
     const streamlineModule = device.createShaderModule({
       label: 'gpuShatter.vortexStreamlines',
-      code: `${highLowCode}\n${streamlineCode}`,
+      code: `${highLowCode}\n${pcgHashCode}\n${nativeGlassOitInsertCode}\n${streamlineCode}`,
     });
 
     const spawnQueue = alloc(

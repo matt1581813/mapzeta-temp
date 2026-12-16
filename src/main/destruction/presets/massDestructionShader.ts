@@ -1,9 +1,10 @@
-import { Cartesian3, FixedFrameTransforms, Matrix4 } from '@cesium/core';
+import { Cartesian3 } from '@cesium/core';
 import type {
   MassDestructionRuntimePatch,
   NormalizedMassDestructionOptions,
 } from '../../../shared/destruction/MassDestructionProtocol.js';
 import type { FeatureTransformUniformType } from '../../../shared/protocol/FeatureTransformProgramProtocol.js';
+import { extractOrthonormalEnuBasis } from '../../../shared/rigidBody/RigidBodyFrame.js';
 
 const EARTH_GRAVITY = 9.81;
 
@@ -57,32 +58,7 @@ fn mdEnuToWorld(v: vec3f, basis: EnuFrame) -> vec3f {
   return basis.east * v.x + basis.north * v.y + basis.up * v.z;
 }
 
-fn mdQuatMul(a: vec4f, b: vec4f) -> vec4f {
-  return vec4f(
-    a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
-    a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
-    a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
-    a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
-  );
-}
-
-fn mdIntegrateQuat(qIn: vec4f, angVel: vec3f, dt: f32) -> vec4f {
-  let wLen = length(angVel);
-  if (wLen < 1e-5) {
-    return qIn;
-  }
-  let dq = mdQuatMul(vec4f(angVel * (0.5 * dt), 0.0), qIn);
-  var q = qIn + dq;
-  let qLen = length(q);
-  if (qLen < 1e-6) {
-    return vec4f(0.0, 0.0, 0.0, 1.0);
-  }
-  q = q / qLen;
-  if (q.w < 0.0) {
-    q = -q;
-  }
-  return q;
-}
+// mzQuatMul / mzIntegrateQuat are provided by FeatureTransformShaderCompiler (render/gpu/shaderLibrary/quaternion.wgsl).
 
 fn mdMatchMaterial(materialClass: u32, matCode: f32) -> bool {
   if (matCode < 1.5) {
@@ -428,7 +404,7 @@ fn stepFeature(ctx: FeatureContext, u: UserUniforms, stateIn: FeatureState) -> F
     if (wMag > 9.5) {
       angVel = angVel * (9.5 / wMag);
     }
-    quat = mdIntegrateQuat(quat, angVel, dt);
+    quat = mzIntegrateQuat(quat, angVel, dt);
     disp = pos - p0;
 
     if (!isTornadoOn && onGround && length(vel) < 0.45 && length(angVel) < 0.35) {
@@ -504,22 +480,14 @@ export function buildMassDestructionUniforms(
   let hasBasis = 0;
 
   if (options.originEcef !== undefined) {
-    const origin = new Cartesian3(options.originEcef[0], options.originEcef[1], options.originEcef[2]);
-    if (Cartesian3.magnitude(origin) > 1000) {
-      const enu = FixedFrameTransforms.eastNorthUpToFixedFrame(origin);
-      const e = Matrix4.multiplyByPointAsVector(enu, Cartesian3.UNIT_X, new Cartesian3());
-      const n = Matrix4.multiplyByPointAsVector(enu, Cartesian3.UNIT_Y, new Cartesian3());
-      const u = Matrix4.multiplyByPointAsVector(enu, Cartesian3.UNIT_Z, new Cartesian3());
-      Cartesian3.normalize(e, e);
-      Cartesian3.normalize(n, n);
-      Cartesian3.normalize(u, u);
-      east = [e.x, e.y, e.z];
-      north = [n.x, n.y, n.z];
-      up = [u.x, u.y, u.z];
-      hasBasis = 1;
-    } else {
-      hasBasis = 1;
-    }
+    const e = new Cartesian3();
+    const n = new Cartesian3();
+    const u = new Cartesian3();
+    extractOrthonormalEnuBasis(options.originEcef, e, n, u);
+    east = [e.x, e.y, e.z];
+    north = [n.x, n.y, n.z];
+    up = [u.x, u.y, u.z];
+    hasBasis = 1;
   }
 
   const windMode = !windEnabled ? 0 : options.effect === 'blast' ? 2 : 1;

@@ -29,13 +29,10 @@ fn collectFragmentWithDepth(pixel: vec4f, color: vec4f, storedDepth: f32) -> vec
   if (slot >= totalCap) {
     discard;
   }
-  let tilesX8 = (dims.x + 7u) >> 3u;
-  let headIdx = (((xy.y >> 2u) * tilesX8 + (xy.x >> 3u)) << 5u) | ((xy.y & 3u) << 3u) | (xy.x & 7u);
+  let headIdx = mzOitTileHeadIndex(xy, dims.x);
   let old = atomicExchange(&heads[headIdx], slot + 1u);
   // Clamp to finite f16 range so HDR highlights never pack Inf/NaN into OIT nodes and poison TAA history.
-  let safeRgb = clamp(color.rgb, vec3f(0.0), vec3f(65000.0));
-  let safeAlpha = clamp(color.a, 0.0, 1.0);
-  let node = GlassNode(old, storedDepth, pack2x16float(safeRgb.rg), pack2x16float(vec2f(safeRgb.b, safeAlpha)));
+  let node = GlassNode(old, storedDepth, mzOitPackRg(color), mzOitPackBa(color));
   if (slot < bank0Cap) {
     nodes0[slot] = node;
   } else {
@@ -59,12 +56,12 @@ fn collectFragment(pixel: vec4f, color: vec4f) -> vec4f {
   @location(0) color: vec4f,
   @location(1) dynamicFlag: f32
 ) -> @location(0) vec4f {
-  let storedDepth = select(pixel.z, -max(pixel.z, 1e-7), dynamicFlag > 0.5);
+  let storedDepth = select(pixel.z, mzOitDynamicDepth(pixel.z), dynamicFlag > 0.5);
   return collectFragmentWithDepth(pixel, color, storedDepth);
 }
 // Dynamic moving glass shards encode a negative Reverse-Z depth sign bit so OIT resolve keeps
 // full static-glass TAA anti-aliasing on intact building facades while marking only shard-covered
 // pixels as dynamic translucent coverage (zero flicker on intact facades, zero ghosting on shards).
 @fragment fn collectDynamicCluster(@builtin(position) pixel: vec4f, @location(0) color: vec4f) -> @location(0) vec4f {
-  return collectFragmentWithDepth(pixel, color, -max(pixel.z, 1e-7));
+  return collectFragmentWithDepth(pixel, color, mzOitDynamicDepth(pixel.z));
 }

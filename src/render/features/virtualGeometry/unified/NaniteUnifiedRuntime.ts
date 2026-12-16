@@ -48,7 +48,6 @@ import { StaticModelProgram } from '../../model/StaticModelProgram.js';
 import type { PickDraws } from '../../picking/PickPass.js';
 import type { TemporalGeometry } from '../../temporalReconstruction/TemporalGeometry.js';
 import { NativeRootPrimitive } from '../NativeRootPrimitive.js';
-import { nativeModelBufferManagerOptions } from '../prepareNativeStorage.js';
 import type { ResolveMztt } from '../mztt/MzttPick.js';
 import type { MzttDetailCandidate, TileComponent } from '../mztt/readTilePlacement.js';
 import type { ResidentTile } from '../mztt/TileGpuResidency.js';
@@ -72,6 +71,7 @@ import {
   NANITE_DEFAULT_MAX_BYTES,
   NANITE_POOL_HIGH_WATERMARK,
   NANITE_RELAXED_TILE_RETIRE_DELAY_MS,
+  nativeModelBufferManagerOptions,
 } from './NaniteLimits.js';
 import {
   NanitePagePool,

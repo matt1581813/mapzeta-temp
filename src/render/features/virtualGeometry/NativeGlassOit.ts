@@ -5,6 +5,7 @@ import { createShaderSource } from '../../gpu/shaders/ShaderSource.js';
 import type { ShaderModuleHandle } from '../../gpu/shaders/ShaderModuleHandle.js';
 import type { PipelineHandle } from '../../gpu/shaders/PipelineHandle.js';
 import highLow from '../../gpu/shaderLibrary/translateHighLowRelativeToEye.wgsl';
+import nativeGlassOitInsertCode from '../../gpu/shaderLibrary/nativeGlassOitInsert.wgsl';
 import indexedVertex from '../model/shaders/staticModelVertex.wgsl';
 import collectSource from './shaders/nativeGlassCollect.wgsl';
 import resolveSource from './shaders/nativeGlassResolve.wgsl';
@@ -134,7 +135,12 @@ export class NativeGlassOit {
       return handle;
     };
     const iv = await acquire('glassOit.indexed', 'vertex', ['main'], highLow + indexedVertex);
-    const fc = await acquire('glassOit.collect', 'fragment', ['collectIndexed'], collectSource);
+    const fc = await acquire(
+      'glassOit.collect',
+      'fragment',
+      ['collectIndexed'],
+      `${nativeGlassOitInsertCode}\n${collectSource}`
+    );
     const fv = await acquire('glassOit.fullscreenTri', 'vertex', ['fullscreenTri'], resolveSource);
     const fr = await acquire('glassOit.resolve', 'fragment', ['resolveGlass'], resolveSource);
     const coverage = await acquire(

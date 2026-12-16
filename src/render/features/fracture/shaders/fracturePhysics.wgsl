@@ -106,14 +106,7 @@ struct FractureSpatialGrid {
 
 var<workgroup> wgAwakeCount: atomic<u32>;
 
-fn quatMul(a: vec4f, b: vec4f) -> vec4f {
-  return vec4f(
-    a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
-    a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
-    a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
-    a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
-  );
-}
+// mzQuatMul is prepended from render/gpu/shaderLibrary/quaternion.wgsl.
 
 fn writeRigidMatrix(matSlot: u32, pieceIdx: u32, q: vec4f, pos: vec3f) {
   let maxPieces = simParams.layoutInfo.y;
@@ -542,7 +535,7 @@ fn stepFracturePhysics(
 
         // Quaternion integration: q' = normalize(q + 0.5 * dt * (w, 0) * q).
         let omegaQ = vec4f(angVel, 0.0);
-        let dq = quatMul(omegaQ, quat) * (0.5 * dt);
+        let dq = mzQuatMul(omegaQ, quat) * (0.5 * dt);
         let nextQ = quat + dq;
         let qLen = length(nextQ);
         quat = select(vec4f(0.0, 0.0, 0.0, 1.0), nextQ / qLen, qLen > 1e-6);

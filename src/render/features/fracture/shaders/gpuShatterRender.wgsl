@@ -1,5 +1,5 @@
 // Single-drawIndirect GPU instanced sharp glass shard rasterizer feeding NativeGlassOit.
-// Prepended with translateHighLowRelativeToEye.wgsl. Fragment entry reuses nativeGlassCollect.wgsl (collectNaniteCluster).
+// Prepended with translateHighLowRelativeToEye.wgsl and quaternion.wgsl. Fragment entry reuses nativeGlassCollect.wgsl (collectNaniteCluster).
 
 struct GpuShatterRenderFrame {
   relativeVP: mat4x4f,
@@ -41,10 +41,7 @@ struct GpuShatterVertOut {
   @location(1) dynamicFlag: f32,
 }
 
-fn gsRotateByQuat(q: vec4f, v: vec3f) -> vec3f {
-  let t = 2.0 * cross(q.xyz, v);
-  return v + q.w * t + cross(q.xyz, t);
-}
+// mzRotateByQuat is prepended from render/gpu/shaderLibrary/quaternion.wgsl.
 
 @vertex
 fn vsGpuShatterGlass(
@@ -72,9 +69,9 @@ fn vsGpuShatterGlass(
   }
 
   let scaledLocal = tv.posKind.xyz * shard.scaleTint.xyz;
-  let rotatedEnu = gsRotateByQuat(shard.quat, scaledLocal);
+  let rotatedEnu = mzRotateByQuat(shard.quat, scaledLocal);
   let posEnu = shard.posState.xyz + rotatedEnu;
-  let normEnu = gsRotateByQuat(shard.quat, tv.normDegenerate.xyz);
+  let normEnu = mzRotateByQuat(shard.quat, tv.normDegenerate.xyz);
 
   let east = gsFrame.basisEastHdr.xyz;
   let north = gsFrame.basisNorthPad.xyz;

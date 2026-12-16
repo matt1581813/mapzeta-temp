@@ -51,6 +51,8 @@ import type { ResolvedSliceMaterialParams } from '../../../shared/destruction/De
 import type { RigidBodySimulationClient } from '../rigidBody/RigidBodySimulationClient.js';
 import type { StaticProxyAabb } from '../rigidBody/StaticColliderSync.js';
 import highLowCode from '../../gpu/shaderLibrary/translateHighLowRelativeToEye.wgsl';
+import nativeGlassOitInsertCode from '../../gpu/shaderLibrary/nativeGlassOitInsert.wgsl';
+import quaternionCode from '../../gpu/shaderLibrary/quaternion.wgsl';
 import glassCollectCode from '../virtualGeometry/shaders/nativeGlassCollect.wgsl';
 import physicsCode from './shaders/fracturePhysics.wgsl';
 import poseInterpCode from './shaders/fracturePoseInterp.wgsl';
@@ -1230,7 +1232,7 @@ export class FeatureFractureRuntime {
       });
       const physicsModule = device.createShaderModule({
         label: 'fracture physics shader',
-        code: physicsCode,
+        code: `${quaternionCode}\n${physicsCode}`,
       });
       const physicsPipeline = device.createComputePipeline({
         label: 'fracture physics pipeline',
@@ -1261,7 +1263,7 @@ export class FeatureFractureRuntime {
       });
       const interpModule = device.createShaderModule({
         label: 'fracture pose interp shader',
-        code: poseInterpCode,
+        code: `${quaternionCode}\n${poseInterpCode}`,
       });
       const interpPipeline = device.createComputePipeline({
         label: 'fracture pose interp pipeline',
@@ -1318,7 +1320,7 @@ export class FeatureFractureRuntime {
       });
       const glassCollectModule = device.createShaderModule({
         label: 'fracture glass collect shader',
-        code: glassCollectCode,
+        code: `${nativeGlassOitInsertCode}\n${glassCollectCode}`,
       });
       const pickModule = device.createShaderModule({
         label: 'fracture pick shader',

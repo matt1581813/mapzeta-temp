@@ -36,18 +36,7 @@ fn orderedU32ToFloat(u: u32) -> f32 {
   return bitcast<f32>(raw);
 }
 
-fn pcgHash(v: u32) -> u32 {
-  var state = v * 747796405u + 2891336453u;
-  let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-  return (word >> 22u) ^ word;
-}
-
-fn hashVec3Signed(seed: u32) -> vec3f {
-  let h0 = f32(pcgHash(seed) & 0xffffffu) / 16777215.0;
-  let h1 = f32(pcgHash(seed ^ 0x9e3779b9u) & 0xffffffu) / 16777215.0;
-  let h2 = f32(pcgHash(seed ^ 0x85ebca6bu) & 0xffffffu) / 16777215.0;
-  return vec3f(h0, h1, h2) * 2.0 - vec3f(1.0);
-}
+// pcgHash / hash01 / hashVec3Signed are prepended from render/gpu/shaderLibrary/pcgHash.wgsl.
 
 fn identityAffine() -> Affine3x4 {
   return Affine3x4(

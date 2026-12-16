@@ -5,6 +5,8 @@ import type {
 } from '../../../../shared/protocol/FeatureTransformProgramProtocol.js';
 import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
 import type { BindGroupLayoutRecord } from '../../../gpu/shaders/BindGroupLayoutCache.js';
+import pcgHashCode from '../../../gpu/shaderLibrary/pcgHash.wgsl';
+import quaternionCode from '../../../gpu/shaderLibrary/quaternion.wgsl';
 
 export interface FeatureTransformWgslDiagnostic {
   readonly section: 'helpers' | 'init' | 'wgsl' | 'template';
@@ -352,22 +354,8 @@ fn defaultFeatureOutput() -> FeatureOutput {
   );
 }
 
-fn pcgHash(v: u32) -> u32 {
-  var state = v * 747796405u + 2891336453u;
-  let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-  return (word >> 22u) ^ word;
-}
-
-fn hash01(seed: u32) -> f32 {
-  return f32(pcgHash(seed) & 0xffffffu) / 16777215.0;
-}
-
-fn hashVec3Signed(seed: u32) -> vec3f {
-  let h0 = hash01(seed);
-  let h1 = hash01(seed ^ 0x9e3779b9u);
-  let h2 = hash01(seed ^ 0x85ebca6bu);
-  return vec3f(h0, h1, h2) * 2.0 - vec3f(1.0);
-}
+${pcgHashCode}
+${quaternionCode}
 
 fn axisAngleMat3(axisIn: vec3f, angle: f32) -> mat3x3f {
   let len = length(axisIn);

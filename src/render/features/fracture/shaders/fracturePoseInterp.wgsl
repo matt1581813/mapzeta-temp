@@ -39,14 +39,7 @@ struct FracturePieceInit {
 @group(0) @binding(2) var<storage, read> pieceInit: array<FracturePieceInit>;
 @group(0) @binding(3) var<storage, read_write> pieceMats: array<vec4f>;
 
-fn interpQuatMul(a: vec4f, b: vec4f) -> vec4f {
-  return vec4f(
-    a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
-    a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
-    a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
-    a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
-  );
-}
+// mzQuatMul is prepended from render/gpu/shaderLibrary/quaternion.wgsl.
 
 fn nlerpShortest(qa: vec4f, qb: vec4f, alpha: f32) -> vec4f {
   let signFlip = select(1.0, -1.0, dot(qa, qb) < 0.0);
@@ -123,7 +116,7 @@ fn interpolateFracturePoses(@builtin(global_invocation_id) gid: vec3u) {
         pos = pos + upDir * (minHalf - heightAbove);
       }
 
-      let dq = interpQuatMul(vec4f(anchor.angVelPad.xyz, 0.0), goalQuat) * (0.5 * extraDt);
+      let dq = mzQuatMul(vec4f(anchor.angVelPad.xyz, 0.0), goalQuat) * (0.5 * extraDt);
       let nextQ = goalQuat + dq;
       let qLen = length(nextQ);
       quat = select(goalQuat, nextQ / qLen, qLen > 1e-6);

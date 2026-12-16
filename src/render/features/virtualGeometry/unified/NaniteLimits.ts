@@ -5,6 +5,8 @@ export const NANITE_CLUSTER_RECORD_WORDS = 12;
 export const NANITE_INSTANCE_RECORD_WORDS = 16;
 
 export const NANITE_DEFAULT_MAX_BYTES = 512 * 1024 * 1024;
+/** Root and detail rasters coexist with Meshopt staging in the same Scene manager. Keep the byte cap. */
+export const nativeModelBufferManagerOptions = { budgetBytes: 1536 * 1024 * 1024, maximumBackings: 512 };
 export const NANITE_SMALL_BANK_BYTES = 32 * 1024 * 1024;
 export const NANITE_LARGE_BANK_BYTES = 128 * 1024 * 1024;
 export const NANITE_DEFAULT_IDLE_RECLAIM_MS = 10_000;

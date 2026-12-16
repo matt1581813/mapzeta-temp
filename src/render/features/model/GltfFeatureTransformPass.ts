@@ -25,6 +25,7 @@ import {
   compileFeatureTransformProgram,
   type CompiledFeatureTransformProgram,
 } from '../virtualGeometry/unified/FeatureTransformShaderCompiler.js';
+import pcgHashCode from '../../gpu/shaderLibrary/pcgHash.wgsl';
 import transformComputeCode from '../virtualGeometry/unified/shaders/naniteFeatureTransformCompute.wgsl';
 import boundsReduceCode from './shaders/gltfFeatureBoundsReduce.wgsl';
 import vertexTransformCode from './shaders/gltfFeatureVertexTransform.wgsl';
@@ -609,7 +610,7 @@ export class GltfFeatureTransformPass {
         id: 'gltfFeatureTransform.compute',
         stage: 'compute',
         entryPoints: ['computeFeatureTransforms'],
-        code: transformComputeCode,
+        code: `${pcgHashCode}\n${transformComputeCode}`,
       }),
     });
     this._modules.push(computeMod);

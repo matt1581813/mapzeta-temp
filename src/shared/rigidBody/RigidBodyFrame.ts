@@ -244,6 +244,41 @@ export function createRigidBodyWorldFrame(
   };
 }
 
+/**
+ * Extract an orthonormal double-precision WGS84 ENU basis (`east`, `north`, `up`) at `originEcef`.
+ * Returns `false` and writes identity `(X, Y, Z)` axes when `|originEcef| <= 1000` (non-geographic local frame).
+ * Caller supplies scratch `Cartesian3` / `Matrix4` objects so per-frame render paths stay zero-allocation.
+ */
+export function extractOrthonormalEnuBasis(
+  originEcef: readonly [number, number, number],
+  outEast: Cartesian3,
+  outNorth: Cartesian3,
+  outUp: Cartesian3,
+  scratchOrigin?: Cartesian3,
+  scratchEnu?: Matrix4
+): boolean {
+  const origin = Cartesian3.fromElements(
+    originEcef[0],
+    originEcef[1],
+    originEcef[2],
+    scratchOrigin ?? new Cartesian3()
+  );
+  if (Cartesian3.magnitude(origin) <= 1000) {
+    Cartesian3.fromElements(1, 0, 0, outEast);
+    Cartesian3.fromElements(0, 1, 0, outNorth);
+    Cartesian3.fromElements(0, 0, 1, outUp);
+    return false;
+  }
+  const enu = FixedFrameTransforms.eastNorthUpToFixedFrame(origin, undefined, scratchEnu ?? new Matrix4());
+  Matrix4.multiplyByPointAsVector(enu, Cartesian3.UNIT_X, outEast);
+  Matrix4.multiplyByPointAsVector(enu, Cartesian3.UNIT_Y, outNorth);
+  Matrix4.multiplyByPointAsVector(enu, Cartesian3.UNIT_Z, outUp);
+  Cartesian3.normalize(outEast, outEast);
+  Cartesian3.normalize(outNorth, outNorth);
+  Cartesian3.normalize(outUp, outUp);
+  return true;
+}
+
 /** Rotate vector v by unit quaternion q (xyzw) without allocating. */
 export function rotateVecByQuatInto(q: RbQuat, v: RbVec3, out: RbMutableVec3): RbMutableVec3 {
   const qx = q[0];

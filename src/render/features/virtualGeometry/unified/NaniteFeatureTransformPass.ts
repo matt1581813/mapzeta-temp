@@ -28,6 +28,7 @@ import type { NaniteFeatureStylePool } from './NaniteFeatureStylePool.js';
 import { NANITE_NODE_CHILD_WORDS } from './NaniteLimits.js';
 import type { NanitePagePool, ResidentPageHandle } from './NanitePagePool.js';
 import type { NaniteSceneTable } from './NaniteSceneTable.js';
+import pcgHashCode from '../../../gpu/shaderLibrary/pcgHash.wgsl';
 import boundsReduceCode from './shaders/naniteFeatureBoundsReduce.wgsl';
 import featureStyleCode from './shaders/naniteFeatureStyle.wgsl';
 import transformComputeCode from './shaders/naniteFeatureTransformCompute.wgsl';
@@ -870,7 +871,7 @@ export class NaniteFeatureTransformPass {
         id: 'naniteFeatureTransform.compute',
         stage: 'compute',
         entryPoints: ['computeFeatureTransforms'],
-        code: transformComputeCode,
+        code: `${pcgHashCode}\n${transformComputeCode}`,
       }),
     });
     this._modules.push(computeMod);

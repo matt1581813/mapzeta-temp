@@ -9,6 +9,7 @@ import type { ModelViewUniforms } from '../../model/ModelViewUniforms.js';
 import type { PickDraws, ResolvePick } from '../../picking/PickPass.js';
 import type { TemporalGeometry } from '../../temporalReconstruction/TemporalGeometry.js';
 import highLowCode from '../../../gpu/shaderLibrary/translateHighLowRelativeToEye.wgsl';
+import nativeGlassOitInsertCode from '../../../gpu/shaderLibrary/nativeGlassOitInsert.wgsl';
 import glassCollectCode from '../shaders/nativeGlassCollect.wgsl';
 import featureStyleCode from './shaders/naniteFeatureStyle.wgsl';
 import pickCode from './shaders/naniteClusterPick.wgsl';
@@ -361,7 +362,7 @@ export class NaniteRasterPass {
         id: 'naniteUnified.glassCollect',
         stage: 'fragment',
         entryPoints: ['collectNaniteCluster'],
-        code: glassCollectCode,
+        code: `${nativeGlassOitInsertCode}\n${glassCollectCode}`,
       }),
     });
     const pipelines: PipelineHandle<GPURenderPipeline>[] = [];

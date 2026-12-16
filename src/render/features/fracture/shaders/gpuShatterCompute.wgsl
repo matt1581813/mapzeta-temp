@@ -89,22 +89,7 @@ struct EnuBasis {
   groundZ: f32,
 }
 
-fn gsPcgHash(v: u32) -> u32 {
-  let state = v * 747796405u + 2891336453u;
-  let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-  return (word >> 22u) ^ word;
-}
-
-fn gsHash01(seed: u32) -> f32 {
-  return f32(gsPcgHash(seed) & 0xffffffu) / 16777215.0;
-}
-
-fn gsHashVec3Signed(seed: u32) -> vec3f {
-  let h0 = gsHash01(seed);
-  let h1 = gsHash01(seed ^ 0x9e3779b9u);
-  let h2 = gsHash01(seed ^ 0x85ebca6bu);
-  return vec3f(h0, h1, h2) * 2.0 - vec3f(1.0);
-}
+// pcgHash/hash01/hashVec3Signed and mzQuatMul/mzIntegrateQuat are prepended from render/gpu/shaderLibrary/.
 
 fn gsBuildBasis() -> EnuBasis {
   if (u.basisEast.w > 0.5) {
@@ -120,33 +105,6 @@ fn gsBuildBasis() -> EnuBasis {
 
 fn gsWorldToEnu(v: vec3f, basis: EnuBasis) -> vec3f {
   return vec3f(dot(v, basis.east), dot(v, basis.north), dot(v, basis.up));
-}
-
-fn gsQuatMul(a: vec4f, b: vec4f) -> vec4f {
-  return vec4f(
-    a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
-    a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
-    a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
-    a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
-  );
-}
-
-fn gsIntegrateQuat(qIn: vec4f, angVel: vec3f, dt: f32) -> vec4f {
-  let wLen = length(angVel);
-  if (wLen < 1e-5) {
-    return qIn;
-  }
-  let dq = gsQuatMul(vec4f(angVel * (0.5 * dt), 0.0), qIn);
-  var q = qIn + dq;
-  let qLen = length(q);
-  if (qLen < 1e-6) {
-    return vec4f(0.0, 0.0, 0.0, 1.0);
-  }
-  q = q / qLen;
-  if (q.w < 0.0) {
-    q = -q;
-  }
-  return q;
 }
 
 fn gsTornadoContact(simTime: f32) -> vec3f {
@@ -208,15 +166,15 @@ fn spawnShatterShards(@builtin(global_invocation_id) gid: vec3u) {
 
   for (var k = 0u; k < shardCount; k = k + 1u) {
     let kSeed = baseSeed ^ ((k + 1u) * 2654435761u);
-    let rVec = gsHashVec3Signed(kSeed);
-    let rSize0 = gsHash01(kSeed ^ 0x1b873593u);
-    let rSize1 = gsHash01(kSeed ^ 0x85ebca6bu);
-    let rSize2 = gsHash01(kSeed ^ 0xc2b2ae35u);
-    let rTint = gsHash01(kSeed ^ 0x27d4eb2du);
+    let rVec = hashVec3Signed(kSeed);
+    let rSize0 = hash01(kSeed ^ 0x1b873593u);
+    let rSize1 = hash01(kSeed ^ 0x85ebca6bu);
+    let rSize2 = hash01(kSeed ^ 0xc2b2ae35u);
+    let rTint = hash01(kSeed ^ 0x27d4eb2du);
 
     // Distribute fractured shards across the parent pane's 2D face so each panel visibly splits into distinct sharp pieces.
     let angle = (f32(k) + 0.5 + 0.4 * rVec.x) * (6.2831853 / f32(shardCount));
-    let radialFrac = 0.22 + 0.52 * gsHash01(kSeed ^ 0x165667b1u);
+    let radialFrac = 0.22 + 0.52 * hash01(kSeed ^ 0x165667b1u);
     let localU = cos(angle) * radialFrac * max(horizSpan, 0.55);
     let localV = sin(angle) * radialFrac * max(vertSpan, 0.55);
     let localOut = (0.12 + 0.25 * abs(rVec.z)) * burstScale;
@@ -261,7 +219,7 @@ fn spawnShatterShards(@builtin(global_invocation_id) gid: vec3u) {
     let shardW = clamp(paneSpanA * invSqrtK * (0.58 + 0.68 * rSize0), 0.42, 2.55);
     let shardH = clamp(paneSpanB * invSqrtK * (0.52 + 0.72 * rSize1), 0.36, 2.25);
     let shardT = clamp(0.032 + 0.042 * rSize2, 0.03, 0.075);
-    let tmplId = gsPcgHash(kSeed ^ 0x517cc1b7u) % 10u;
+    let tmplId = pcgHash(kSeed ^ 0x517cc1b7u) % 10u;
     let shardMeta = (tmplId & 0xffu) | ((matClass & 0xffu) << 8u) | ((matSlot & 0xffu) << 24u);
 
     let slot = atomicAdd(&poolHeader.writeCursor, 1u) & sp.flags.y;
@@ -327,7 +285,7 @@ fn stepShatterShards(@builtin(global_invocation_id) gid: vec3u) {
   let matFric = clamp(matEntry.m1.y, 0.05, 2.0);
   let matDrag = clamp(matEntry.m1.z, 0.2, 4.0);
   let dragScale = clamp(u.simControl.y * matDrag, 0.1, 6.0);
-  let hRand = gsHashVec3Signed((idx * 2654435761u) ^ 0x94d049bbu);
+  let hRand = hashVec3Signed((idx * 2654435761u) ^ 0x94d049bbu);
 
   if (state > 1.5 && isTornadoOn) {
     state = 1.0;
@@ -468,7 +426,7 @@ fn stepShatterShards(@builtin(global_invocation_id) gid: vec3u) {
       if (wMag > 11.5) {
         angVel = angVel * (11.5 / wMag);
       }
-      quat = gsIntegrateQuat(quat, angVel, fixedDt);
+      quat = mzIntegrateQuat(quat, angVel, fixedDt);
 
       if (!isTornadoOn && onGround && length(vel) < 0.45 && length(angVel) < 0.4) {
         sleepTimer = sleepTimer + fixedDt;
