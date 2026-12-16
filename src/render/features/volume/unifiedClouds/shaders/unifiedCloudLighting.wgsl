@@ -339,7 +339,7 @@ fn ucAnalyticOneLight(
     let solarEdgeCap = mix(2.2, 3.25, smoothstep(0.96, 0.9985, cosTheta) * exp(-tau * 0.85));
     scatter = min(scatter, solarEdgeCap);
     // Pre-baked VDB internal multi-directional AO enhances crisp concave cauliflower crevices for free (1.0 when procedural).
-    scatter *= mix(0.72, 1.06, eval.vdbAo);
+    scatter *= mix(0.58, 1.08, eval.vdbAo);
 
     // Schneider Beer-Powder + Nubis billow edge contrast:
     //   - Convex sunlit cauliflower tips glow bright creamy white
@@ -350,10 +350,10 @@ fn ucAnalyticOneLight(
     let powder = mix(powderRaw, 1.0, fwdRelease);
     let powderWeight = smoothstep(0.004, 0.028, eval.sigma);
     scatter *= mix(1.0, powder, powderWeight);
-    // Subtle sunlit cauliflower micro-relief from 64^3 detail lobes (0 extra fetches; neutral on storms, bases & VDB).
-    let lobeReliefMask = smoothstep(0.16, 0.56, eval.heightFrac) * (1.0 - stormBase) * (1.0 - eval.vdbWeight) * (1.0 - smoothstep(10.0, 32.0, footprintM));
-    let lobeAmp = 0.09 * uc.lowDetailCtrl.z;
-    let lobeMicroShade = mix(1.0 - lobeAmp, 1.0 + lobeAmp, smoothstep(0.24, 0.82, eval.baseRelief));
+    // Sunlit cauliflower micro-relief from 64^3 detail florets & hero billow sculpting (0 extra fetches; neutral on storms & bases).
+    let lobeReliefMask = smoothstep(0.14, 0.52, eval.heightFrac) * (1.0 - stormBase) * (1.0 - smoothstep(18.0, 76.0, footprintM));
+    let lobeAmp = mix(0.11, 0.22, eval.vdbWeight) * uc.lowDetailCtrl.z;
+    let lobeMicroShade = mix(1.0 - lobeAmp, 1.0 + lobeAmp, smoothstep(0.18, 0.84, eval.baseRelief));
     scatter *= mix(1.0, lobeMicroShade, lobeReliefMask * (0.55 + 0.45 * sunOpen));
 
     // Zero-extra-fetch top-down crown volumetric dome & mesoscale crest sculpting (strictly 1.0 for ground/upward views!):
@@ -427,8 +427,11 @@ fn ucAnalyticOneLight(
   ) * thinVeilLift;
   let heightAo = mix(0.76, 1.0, smoothstep(0.02, 0.58, eval.heightFrac));
   let cavityAo = mix(0.84, 1.0, 1.0 - eval.dimProfile * 0.28 * (1.0 - eval.heightFrac)) *
-    mix(0.72, 1.0, eval.vdbAo);
-  var skyFactor = heightAo * cavityAo * skyVis * underSculpt;
+    mix(0.58, 1.0, eval.vdbAo);
+  // Couple real-time 80-230 m cauliflower florets into Hero shadowed-face sky fill (0 extra fetches; 1.0 on procedural clouds).
+  let heroSkyReliefW = eval.vdbWeight * (1.0 - smoothstep(22.0, 82.0, footprintM));
+  let heroSkyRelief = mix(1.0, mix(0.76, 1.18, smoothstep(0.16, 0.84, eval.baseRelief)), heroSkyReliefW);
+  var skyFactor = heightAo * cavityAo * skyVis * underSculpt * heroSkyRelief;
   let viewDownSky = clamp(-dot(viewDir, up), 0.0, 1.0);
   if (viewDownSky > 0.25 && eval.heightFrac > 0.20) {
     let topSkyDome = clamp(eval.baseRelief * 0.56 + eval.heightFrac * 0.24 + smoothstep(0.14, 0.84, eval.dimProfile) * 0.20, 0.0, 1.0);

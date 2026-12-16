@@ -35,7 +35,7 @@ struct UcVdbHeroSample {
   inBounds: u32,
 };
 
-// World-locked, non-repeating 1-CELL cinema hero cumulus lookup into 256x256x96 RG8 atlas (12.0 MB).
+// World-locked, non-repeating 1-CELL cinema hero cumulus lookup into 2x2 3D hero atlas (procedural 256x256x64 RGBA8 or VDB 256x256x96 RG8).
 // Keeping optional 3-tap L1 intra-tile sun shadow inside ucSampleVdbHero (gated strictly by withSunShadow && rawD > 0.025)
 // eliminates the duplicate 90-line ucEvaluateVdbSunTau from the lighting-stage VGPR peak!
 fn ucSampleVdbHero(
@@ -44,13 +44,14 @@ fn ucSampleVdbHero(
   h: f32,
   distM: f32,
   lightDir: vec3f,
-  withSunShadow: bool
+  withSunShadow: bool,
+  gCtx: UcGlobalLowCtx
 ) -> UcVdbHeroSample {
   let vdbW = uc.cloudExtra.y * uc.vdbCellOrigin.w;
   if (vdbW <= 0.001 || distM >= 92000.0 || h < uc.shell.x - 80.0 || h > ucCloudTopAlt()) {
     return UcVdbHeroSample(0.0, 1.0, 0.0, 0.0, 0.0, 0u);
   }
-  let targetCov = select(uc.cloudShape.x, uc.cloudExtra.z, uc.cloudExtra.z >= 0.0);
+  let targetCov = gCtx.macroA.x;
   if (targetCov <= 0.04) {
     return UcVdbHeroSample(0.0, 1.0, 0.0, 0.0, 0.0, 0u);
   }
@@ -76,7 +77,11 @@ fn ucSampleVdbHero(
     return UcVdbHeroSample(0.0, 1.0, 0.0, 0.0, 0.0, 0u);
   }
 
-  let tIdx = u32(min(3.0, floor(fract(hA.w * 17.31 + hB.z * 5.71) * 4.0)));
+  let tIdx = ucHeroSelectTile(hA.w, hB.z);
+  let weatherConvW = ucHeroConvectiveGate(tIdx, gCtx);
+  if (weatherConvW <= 0.004) {
+    return UcVdbHeroSample(0.0, 1.0, 0.0, 0.0, 0.0, 0u);
+  }
   let heroBase = uc.shell.x + mix(-40.0, 220.0, hB.z);
   let heroTop = uc.shell.y + mix(0.24, 0.98, hB.w) * ucHeroTileHeightScale(tIdx) * (1450.0 * vdbW);
   let heroH = max(700.0, heroTop - heroBase);
@@ -107,20 +112,22 @@ fn ucSampleVdbHero(
     return UcVdbHeroSample(0.0, 1.0, 0.0, 0.0, 0.0, 1u);
   }
 
-  let padU = 0.5 / 128.0;
-  let padW = 0.5 / 96.0;
+  let atlasPad = vec3f(1.0, 1.0, 0.5) / max(vec3f(1.0), vec3f(textureDimensions(ucVdbAtlasTex, 0)));
+  let padU = atlasPad.x;
+  let padV = atlasPad.y;
+  let padW = atlasPad.z;
   let invGrid = 0.5;
   let tCol = f32(tIdx & 1u);
   let tRow = f32(tIdx >> 1u);
   let uLoc = clamp(lu + 0.5, padU, 1.0 - padU);
-  let vLoc = clamp(lv + 0.5, padU, 1.0 - padU);
+  let vLoc = clamp(lv + 0.5, padV, 1.0 - padV);
   let wLoc = clamp(vz, padW, 1.0 - padW);
   let uvw = vec3f((tCol + uLoc) * invGrid, (tRow + vLoc) * invGrid, wLoc);
   let rg = textureSampleLevel(ucVdbAtlasTex, ucClampLinear, uvw, 0.0).rg;
 
   let surfDist = length(surfDelta);
   let distFade = 1.0 - smoothstep(68000.0, 92000.0, surfDist);
-  let pres = smoothstep(0.0, 0.25, vdbW) * distFade * f.domW * deckGate;
+  let pres = smoothstep(0.0, 0.25, vdbW) * distFade * f.domW * deckGate * weatherConvW;
   let rawD = rg.r;
   if (rawD <= 0.004 || pres <= 0.002) {
     return UcVdbHeroSample(0.0, 1.0, vz, 0.0, 0.0, 1u);
@@ -141,7 +148,7 @@ fn ucSampleVdbHero(
       let sWidth = select(select(160.0, 380.0, k == 1u), 860.0, k == 2u);
       let qLoc = baseLoc + stepUvw * sDist;
       if (qLoc.x > padU && qLoc.x < 1.0 - padU &&
-          qLoc.y > padU && qLoc.y < 1.0 - padU &&
+          qLoc.y > padV && qLoc.y < 1.0 - padV &&
           qLoc.z > padW && qLoc.z < 1.0 - padW) {
         let qUvw = vec3f((tCol + qLoc.x) * invGrid, (tRow + qLoc.y) * invGrid, qLoc.z);
         let qd = mzRemap(textureSampleLevel(ucVdbAtlasTex, ucClampLinear, qUvw, 0.0).r, 0.04, 0.86);
@@ -267,13 +274,14 @@ fn ucHeroUpperSkip(
   dh: f32,
   distM: f32,
   maxSkipM: f32,
-  minAdvanceM: f32
+  minAdvanceM: f32,
+  gCtx: UcGlobalLowCtx
 ) -> UcHeroSkip {
   if (maxSkipM <= 0.0) {
     return UcHeroSkip(0.0, 0u);
   }
   let vdbW = uc.cloudExtra.y * uc.vdbCellOrigin.w;
-  let targetCov = select(uc.cloudShape.x, uc.cloudExtra.z, uc.cloudExtra.z >= 0.0);
+  let targetCov = gCtx.macroA.x;
   if (vdbW <= 0.001 || targetCov <= 0.04 || distM >= 92000.0) {
     return UcHeroSkip(maxSkipM, 0u);
   }
@@ -342,7 +350,10 @@ fn ucHeroUpperSkip(
     sExit = (-b + sq) / a;
   }
 
-  let tIdx = u32(min(3.0, floor(fract(hA.w * 17.31 + hB.z * 5.71) * 4.0)));
+  let tIdx = ucHeroSelectTile(hA.w, hB.z);
+  if (ucHeroConvectiveGate(tIdx, gCtx) <= 0.004) {
+    return UcHeroSkip(cellExit, 0u);
+  }
   let heroBase = uc.shell.x + mix(-40.0, 220.0, hB.z);
   let heroTop = uc.shell.y + mix(0.24, 0.98, hB.w) * ucHeroTileHeightScale(tIdx) * (1450.0 * vdbW);
   // Spherical height along a straight ray is convex: above heroTop and climbing can never re-enter heroTop.
@@ -530,7 +541,7 @@ fn ucEvaluateMacroEnvelope(relPos: vec3f, h: f32, dh: f32, footprintM: f32, dist
     return select(vec4f(0.0), vec4f(pannusEnv, 0.0, 0.85, 0.5), pannusEnv > 0.0005);
   }
   if (h > uc.shell.y) {
-    let heroEnv = ucHeroEnvelopeActive(surfDelta, n, h, distM);
+    let heroEnv = ucHeroEnvelopeActiveWithCtx(surfDelta, n, h, distM, gCtx);
     // Keep coarse-skip envelope strictly conservative out to r = maxR (ucHeroEnvelopeActive squares radialSoft for ground shadows).
     let heroSkip = select(0.0, max(heroEnv, 0.02), heroEnv > 0.0);
     return vec4f(heroSkip, 0.85, heroEnv * 0.75, 1.0);
@@ -542,7 +553,7 @@ fn ucEvaluateMacroEnvelope(relPos: vec3f, h: f32, dh: f32, footprintM: f32, dist
   if (max(prof.x, pannusEnv) > 0.0005) {
     return vec4f(max(prof.x, pannusEnv), prof.y, max(effCov, select(0.0, 0.85, pannusEnv > 0.0005)), weather.cloudType);
   }
-  let heroEnv = ucHeroEnvelopeActive(surfDelta, n, h, distM);
+  let heroEnv = ucHeroEnvelopeActiveWithCtx(surfDelta, n, h, distM, gCtx);
   let heroSkip = select(0.0, max(heroEnv, 0.02), heroEnv > 0.0);
   return vec4f(heroSkip, prof.y, max(effCov, heroEnv * 0.65), max(weather.cloudType, heroEnv));
 }
@@ -605,7 +616,7 @@ fn ucEvaluateDensityCore(
   if (UC_ENABLE_VDB && checkVdb && detailMode >= 2u && uc.cloudExtra.y > 0.001 && uc.vdbCellOrigin.w > 0.5) {
     let activeLight = select(uc.moonDirLux.xyz, uc.sunDirLux.xyz, uc.sunDirLux.w > 0.0);
     let hasLight = (uc.sunDirLux.w + uc.moonDirLux.w) > 0.0;
-    heroRes = ucSampleVdbHero(surfDelta, n, h, distM, activeLight, withVdbShadow && detailMode == 2u && hasLight);
+    heroRes = ucSampleVdbHero(surfDelta, n, h, distM, activeLight, withVdbShadow && detailMode == 2u && hasLight, gCtx);
   }
 
   let hasHero = UC_ENABLE_VDB && heroRes.density > 0.004 && heroRes.presence > 0.002;
@@ -673,13 +684,13 @@ fn ucEvaluateDensityCore(
     UC_HIGH_ALT_MARCH
   );
   let isLowTierVol = UC_LOW_TIER || uc.marchB.w < 16.0;
-  let heroNeedsDetail = UC_ENABLE_VDB && hasHero && wantFineDetail && footprintM < 38.0 && heroRes.density < 0.84;
-  // Full-range voxel-matched 3D mip selection driven by effFootprint:
-  // allows shape0/shape1/curl to filter properly up to mip 2.4/2.6/2.0 across 30..80 m high-altitude footprints
-  // instead of clamping at mip 1.45 (which caused 2.3x under-filtered sandpaper grain across f380..f408!).
-  let shapeLod0 = clamp(log2(max(1.0, footprintM / 15.0)), 0.0, 2.40);
-  let shapeLod1 = clamp(log2(max(1.0, footprintM / 8.5)), 0.0, 2.60);
-  let curlLod = clamp(log2(max(1.0, footprintM / 20.0)), 0.0, 2.00);
+  let heroNeedsDetail = UC_ENABLE_VDB && hasHero && wantFineDetail && footprintM < 92.0;
+  // Low-altitude views (orbHandoff == 0) restore strict Mip 0 sharpness (footprintM <= 28 m, max 0.85) from 3ff3cad,
+  // blending smoothly into full voxel-matched high-altitude mips across 10..38 km to keep orbital handoff grain-free.
+  let lowFarLod = clamp((footprintM - 28.0) * 0.0065, 0.0, 0.85);
+  let shapeLod0 = mix(lowFarLod, clamp(log2(max(1.0, footprintM / 15.0)), 0.0, 2.40), orbHandoff);
+  let shapeLod1 = mix(lowFarLod, clamp(log2(max(1.0, footprintM / 8.5)), 0.0, 2.60), orbHandoff);
+  let curlLod = mix(lowFarLod, clamp(log2(max(1.0, footprintM / 20.0)), 0.0, 2.00), orbHandoff);
   if ((!UC_LOW_TIER && hasShallow && !isLowTierVol) || heroNeedsDetail) {
     let worleyCoord = uc.curlPhase.xyz + relPos * uc.curlPhase.w;
     wn = textureSampleLevel(ucCurlTex, ucRepeatLinear, worleyCoord, curlLod);
@@ -726,6 +737,11 @@ fn ucEvaluateDensityCore(
 
       // Secondary cauliflower knuckle: controlled primarily by resolvable footprint ratio (no double orbHandoff kill
       // that previously crushed 250 m billows to 1.5% across 15..55 km and collapsed tops into a flat sandpaper carpet).
+      let convSculptW = select(
+        (1.0 - deckPillowW) * (1.0 - stormSoft) * (1.0 - orbHandoff),
+        0.0,
+        UC_DRIVEN_DECK || UC_HIGH_ALT_MARCH
+      );
       let isLowTierField = UC_LOW_TIER || uc.marchB.w < 16.0;
       let midWeight = select(
         1.0 - smoothstep(65.0, 210.0, footprintM),
@@ -738,7 +754,10 @@ fn ucEvaluateDensityCore(
           warped.x * 0.36 + warped.y * 0.80 + warped.z * 0.48,
           warped.x * 0.48 - warped.y * 0.60 + warped.z * 0.64
         );
-        let sCoord1 = uc.shape2Phase.xyz + sPerm * uc.shape2Phase.w;
+        // Zero-extra-fetch stage-2 cascaded domain warp (shape0 + swizzled wn advect knuckle UV like cloud-lab m->a->b).
+        let cascW = mix(0.35, 1.0, convSculptW) * (1.0 - stormSoft * 0.85) * (1.0 - orbHandoff * 0.70) * smoothstep(0.08, 0.42, hfLocal);
+        let cascOff1 = vec3f(shape0 - 0.5, wn.b - 0.5, wn.r - 0.5) * (0.072 * cascW);
+        let sCoord1 = uc.shape2Phase.xyz + sPerm * uc.shape2Phase.w + cascOff1;
         let shape1 = mzRemap(textureSampleLevel(ucShapeTex, ucRepeatLinear, sCoord1, shapeLod1).r, 0.54, 0.93);
         let knuckle = shape1 * 0.64 + wn.g * 0.26 + wn.b * 0.10;
         let knuckleMix = mix(0.48, 0.42, deckPillowW);
@@ -770,29 +789,51 @@ fn ucEvaluateDensityCore(
       // Daytime convective suppression beneath thick CM/CH shade raises the macro carve floor outer-first so puffs
       // shred into flat irregular Cu fractus rather than fading into smooth translucent spheres post-shaping.
       let suppCarveLift = convSupp * mix(0.34, 0.20, smoothstep(0.35, 0.85, billowMacro));
-      let carveFloor = (1.0 - billowMacro) * shapeAmt * 0.82 + suppCarveLift;
+      // Signed outward convective crown billow push (strictly bounded inside sculptedProfile > 0.04 & above LCL base):
+      // lets buoyant cumulus turrets dome outward into crisp cauliflower crowns while keeping flat LCL undersides intact.
+      let crownPop =
+        smoothstep(0.54, 0.92, billowMacro) *
+        0.135 *
+        convSculptW *
+        smoothstep(0.22, 0.60, hfLocal) *
+        (1.0 - smoothstep(0.88, 1.0, hf)) *
+        smoothstep(0.04, 0.22, sculptedProfile);
+      // Dry-air entrainment clefts between rising convective thermals (0 extra fetches, disabled on fast-skip probes):
+      // carves subtle irregular sunlit pockets inside thick cumulus bellies without punching holes in flat bases or stratiform decks.
+      var entrainmentCut = 0.0;
+      if (!UC_DRIVEN_DECK && !UC_HIGH_ALT_MARCH && detailMode != 4u && convSculptW > 0.01) {
+        let cleftRegimeW = convSculptW * smoothstep(0.30, 0.72, weather.cloudType + activeCov * 0.35);
+        let cleftVert = smoothstep(0.20, 0.46, hfLocal) * (1.0 - smoothstep(0.76, 0.96, hfLocal));
+        let seamBand = 1.0 - smoothstep(0.0, 0.22, abs(shape0 - 0.43 + (wn.r - 0.5) * 0.14));
+        let pocketMask = smoothstep(0.56, 0.18, wn.g) * seamBand;
+        entrainmentCut = pocketMask * cleftRegimeW * cleftVert * 0.14;
+      }
+      let carveFloor = (1.0 - billowMacro) * shapeAmt * 0.82 + suppCarveLift + entrainmentCut;
+      let protrudeGain = mix(0.058, 0.074, convSculptW);
       // Conservative margin pad on inFastSkip probes so outward rim protrusion cannot be skipped blindly.
       let skipProtrudePad = select(
         0.0,
-        0.058 * uc.lowDetailCtrl.x * uc.cloudShape.w * (1.0 - smoothstep(5.0, 22.0, footprintM)) * orbDetailMask * (1.0 - orbHandoff),
+        protrudeGain * uc.lowDetailCtrl.x * uc.cloudShape.w * (1.0 - smoothstep(5.0, 22.0, footprintM)) * orbDetailMask * (1.0 - orbHandoff),
         !UC_LOW_TIER && !UC_HIGH_ALT_MARCH && detailMode == 4u && uc.lowDetailCtrl.x > 0.001 && footprintM < 22.0 && sculptedProfile > 0.05
       );
-      var pDen = mzRemap(sculptedProfile + skipProtrudePad, carveFloor, 1.0);
+      let baseSculpted = sculptedProfile + crownPop;
+      var pDen = mzRemap(baseSculpted + skipProtrudePad, carveFloor, 1.0);
 
       // Narrow-band continuous bidirectional close-up surface sculpting:
-      //   - Skips deep solid cores (pDen >= 0.78) and keeps ALL protrusion temps inside the branch (zero outer VGPR pressure!)
+      //   - On convective cumulus (convSculptW > 0.01), widen detail band to 0.86 so crownPop never washes out fine wisps.
+      let detTopCap = select(0.78, mix(0.78, 0.86, convSculptW), !UC_DRIVEN_DECK && !UC_HIGH_ALT_MARCH);
       if (
         !UC_LOW_TIER &&
         !UC_HIGH_ALT_MARCH &&
         wantFineDetail &&
         detailFade > 0.01 &&
         uc.cloudShape.w > 0.001 &&
-        pDen < 0.78 &&
-        (pDen > 0.001 || (uc.lowDetailCtrl.x > 0.001 && footprintM < 22.0 && sculptedProfile > 0.05 && sculptedProfile > carveFloor - 0.058 * uc.lowDetailCtrl.x))
+        pDen < detTopCap &&
+        (pDen > 0.001 || (uc.lowDetailCtrl.x > 0.001 && footprintM < 22.0 && sculptedProfile > 0.05 && baseSculpted > carveFloor - protrudeGain * uc.lowDetailCtrl.x))
       ) {
         let edgeLo = clamp(mix(0.38, 0.48, underZone) + convSupp * 0.14, 0.34, 0.66);
         let protrudeBand =
-          0.058 *
+          protrudeGain *
           uc.lowDetailCtrl.x *
           uc.cloudShape.w *
           (1.0 - smoothstep(5.0, 22.0, footprintM)) *
@@ -802,9 +843,10 @@ fn ucEvaluateDensityCore(
           (1.0 - deckPillowW * 0.55) *
           (1.0 - gCtx.hydroMod.w * 0.85) *
           smoothstep(0.05, 0.24, sculptedProfile);
-        if (pDen > 0.001 || sculptedProfile > carveFloor - protrudeBand) {
+        if (pDen > 0.001 || baseSculpted > carveFloor - protrudeBand) {
           let detPos = ucLowDetailWarpPos(relPos, warped);
-          let dCoord0 = uc.detailPhase.xyz + detPos * uc.detailPhase.w;
+          let detCascW = mix(0.45, 1.0, convSculptW) * (1.0 - stormSoft * 0.85) * (1.0 - orbHandoff * 0.85) * smoothstep(0.06, 0.34, hfLocal);
+          let dCoord0 = uc.detailPhase.xyz + detPos * uc.detailPhase.w + vec3f(billowMacro - 0.5, wn.g - 0.5, wn.b - 0.5) * (0.058 * detCascW);
           let detPair = ucSampleDetailPair(dCoord0, footprintM, (1.0 - smoothstep(4.0, 18.0, footprintM)) * orbDetailMask);
           let detFbm = detPair.x * 0.78 + wn.b * 0.22;
           detFbmCached = detFbm;
@@ -812,10 +854,10 @@ fn ucEvaluateDensityCore(
           var effDen = pDen;
           if (protrudeBand > 1e-4) {
             let puffDome = smoothstep(0.52, 0.88, detFbm * 0.52 + detPair.y * 0.48);
-            effDen = mzRemap(sculptedProfile + puffDome * protrudeBand, carveFloor, 1.0);
+            effDen = mzRemap(baseSculpted + puffDome * protrudeBand, carveFloor, 1.0);
           }
           if (effDen > 0.001) {
-            let effEdgeBand = 1.0 - smoothstep(edgeLo, 0.78, effDen);
+            let effEdgeBand = 1.0 - smoothstep(edgeLo, detTopCap, effDen);
             // Large decks stay silky on hanging undersides; small cumulus & dry-entrained suppressed puffs tear crisply.
             let wispMod = mix(
               pow(clamp(1.0 - detFbm, 0.0, 1.0), 1.55),
@@ -857,34 +899,73 @@ fn ucEvaluateDensityCore(
     }
   }
 
-  // --- 2) Towering M2 EmberGen VDB Hero Cumulus Congestus (native fluid skeleton + lean 9 m edge carving) ---
+  // --- 2) Towering M2 Hero Cumulus Congestus / Anvil Cb (baked fluid skeleton + true 3D multi-scale cauliflower sculpting) ---
   var heroSigma = 0.0;
+  var heroMesoRelief = 0.5;
+  var heroBumpSunTau = 0.0;
   if (UC_ENABLE_VDB && hasHero) {
-    var hDen = mzRemap(heroRes.density, 0.035, 0.86);
-    if (hDen > 0.001 && heroNeedsDetail && detailFade > 0.01 && uc.cloudShape.w > 0.001) {
-      let edgeBand = 1.0 - smoothstep(0.28, 0.86, hDen);
-      if (edgeBand > 0.01) {
-        var detFbm = detFbmCached;
-        if (detFbm < 0.0) {
+    // Keep base hDen strictly <= 0.92 (never clamping at 1.0!) so mzRemap genuinely carves 3D cauliflower turrets
+    // & deep sunlit/shadowed crevices across the entire Hero surface, matching the crispness of shallow clouds.
+    var hDen = clamp(mzRemap(heroRes.density, 0.02, 0.96) * 0.92, 0.0, 0.92);
+    if (hDen > 0.001 && heroNeedsDetail) {
+      let mesoEdge = 1.0 - smoothstep(0.68, 0.95, hDen) * 0.35;
+      let edgeBand = 1.0 - smoothstep(0.28, 0.94, hDen) * 0.45;
+      // Mid-scale cauliflower turrets (~200-400 m) visible out to 35+ km at crisp low-alt Mip 0.
+      let hMesoW = (1.0 - smoothstep(26.0, 92.0, footprintM)) * mesoEdge;
+      let hsScale = uc.shape2Phase.w * 1.15;
+      var hShape = 0.5;
+      var hBillow = 0.5;
+      if (hMesoW > 0.01) {
+        let hsCasc = (wn.rgb - vec3f(0.5)) * 0.075;
+        let hsCoord = uc.shape2Phase.xyz + warped * hsScale + hsCasc;
+        hShape = mzRemap(textureSampleLevel(ucShapeTex, ucRepeatLinear, hsCoord, shapeLod1).r, 0.48, 0.92);
+        hBillow = clamp(hShape * 0.62 + wn.g * 0.24 + wn.b * 0.14, 0.0, 1.0);
+        heroMesoRelief = hBillow;
+        // Signed sculpting: bold convex turrets pop outward, concave seams carve deeply into real 3D canyons.
+        let billowCarve = (1.0 - hBillow) * 0.64 * hMesoW;
+        let billowPop = smoothstep(0.50, 0.90, hBillow) * 0.09 * hMesoW * smoothstep(0.08, 0.34, hDen);
+        hDen = mzRemap(min(0.95, hDen + billowPop), billowCarve, 1.0);
+      }
+      var hDetFbm = detFbmCached;
+      var hDetVal = 0.5;
+      let hDetailFade = (1.0 - smoothstep(uc.marchB.w * 0.28, uc.marchB.w * 1.15, footprintM)) * orbDetailMask;
+      if (hDen > 0.001 && hDetailFade > 0.01 && uc.cloudShape.w > 0.001 && edgeBand > 0.01) {
+        if (hDetFbm < 0.0) {
           let vdbDetPos = ucLowDetailWarpPos(relPos, warped);
-          let vdbDetLod = clamp(log2(max(1.0, footprintM * 0.24)), 0.0, 2.0);
-          let d4 = textureSampleLevel(ucDetailTex, ucRepeatLinear, uc.detailPhase.xyz + vdbDetPos * uc.detailPhase.w, vdbDetLod);
-          let d0 = mzRemap(d4.r, 0.44, 0.90);
-          detFbm = d0 * 0.78 + wn.b * 0.22;
+          let hMicroFade = (1.0 - smoothstep(5.0, 26.0, footprintM)) * orbDetailMask;
+          let hDetCoord = uc.detailPhase.xyz + vdbDetPos * uc.detailPhase.w + vec3f(hBillow - 0.5, wn.g - 0.5, wn.b - 0.5) * 0.055;
+          let hDetPair = ucSampleDetailPair(hDetCoord, footprintM, hMicroFade);
+          hDetFbm = hDetPair.x * 0.78 + wn.b * 0.22;
+          hDetVal = hDetPair.y;
+          detFbmCached = hDetFbm;
         }
-        let billowMod = pow(clamp(1.0 - detFbm, 0.0, 1.0), 1.38);
-        let fineCut = billowMod * uc.cloudShape.w * detailFade * 0.54 * edgeBand;
-        hDen = mzRemap(hDen, fineCut, 1.0);
+        // Bidirectional close-up cauliflower florets (~80-230 m): pops tiny sunlit buds & carves crisp dark crevices!
+        let hBudPop = smoothstep(0.52, 0.88, hDetFbm * 0.55 + hDetVal * 0.45) * 0.095 * hDetailFade * edgeBand * uc.lowDetailCtrl.x;
+        let billowMod = pow(clamp(1.0 - hDetFbm, 0.0, 1.0), 1.20);
+        let fineCut = billowMod * uc.cloudShape.w * hDetailFade * (0.94 * uc.lowDetailCtrl.y) * edgeBand;
+        hDen = mzRemap(min(0.96, hDen + hBudPop), fineCut, 1.0);
+        heroMesoRelief = mix(heroMesoRelief, hDetFbm, 0.58 * hDetailFade);
+      }
+      // 1-tap directional sun-derivative self-shadow on real-time hero cauliflower bumps (only on lit primary steps):
+      // casts crisp short-range shadows on the leeward side of 80-350 m turrets where 120 m baked atlas taps are too coarse!
+      if (hDen > 0.001 && withVdbShadow && detailMode == 2u && hMesoW > 0.04) {
+        let activeL = select(uc.moonDirLux.xyz, uc.sunDirLux.xyz, uc.sunDirLux.w > 0.0);
+        let gradStepM = clamp(footprintM * 4.0, 36.0, 115.0);
+        let hsSunCoord = uc.shape2Phase.xyz + (warped + activeL * gradStepM) * hsScale;
+        let hShapeSun = mzRemap(textureSampleLevel(ucShapeTex, ucRepeatLinear, hsSunCoord, shapeLod1).r, 0.48, 0.92);
+        let sunSlope = max(0.0, hShapeSun - hShape);
+        let fineCrevice = select(0.0, max(0.0, 0.64 - hDetFbm) * hDetailFade, hDetFbm >= 0.0);
+        heroBumpSunTau = (sunSlope * 4.4 + max(0.0, 0.58 - hBillow) * 1.30 + fineCrevice * 2.4) * hMesoW * heroRes.presence;
       }
     }
 
     if (hDen > 0.001) {
-      // Crisp, opaque cumulus congestus density ramp — keeps deep EmberGen turbulent crevices carved!
+      // Crisp, opaque cumulus congestus density ramp — keeps deep turbulent crevices carved!
       // Strict upper bound: 1.24 * 1.18 * 1.0 = 1.463 < 1.513 < 1.60 Teacher majorant.
-      let heroRampHi = mix(0.74, 0.48, smoothstep(0.06, 0.42, heroRes.vz) * farSoft);
+      let heroRampHi = mix(0.62, 0.42, smoothstep(0.06, 0.42, heroRes.vz) * farSoft);
       let hCrisp = mzRemap(hDen, 0.0, heroRampHi);
-      let hVert = mix(0.62, 1.24, smoothstep(0.0, 0.28, heroRes.vz)) * (1.0 - 0.10 * smoothstep(0.88, 1.0, heroRes.vz));
-      heroSigma = pow(hCrisp, 0.98) * hVert * 1.18 * farSoft * peakBase * heroRes.presence;
+      let hVert = mix(0.64, 1.24, smoothstep(0.0, 0.28, heroRes.vz)) * (1.0 - 0.10 * smoothstep(0.88, 1.0, heroRes.vz));
+      heroSigma = pow(hCrisp, 0.96) * hVert * 1.18 * farSoft * peakBase * heroRes.presence;
     }
   }
 
@@ -932,9 +1013,9 @@ fn ucEvaluateDensityCore(
   let outCov = max(weather.coverage, heroDominance * 0.72);
   let outType = max(weather.cloudType, heroDominance);
   let outAo = mix(1.0, heroRes.ao, heroDominance);
-  let outSunTau = heroRes.sunTau * heroDominance;
-  let heroFine = select(wn.g, detFbmCached, detFbmCached >= 0.0);
-  let heroRelief = clamp((1.0 - heroRes.ao) * 0.62 + heroFine * 0.38, 0.0, 1.0);
+  let outSunTau = (heroRes.sunTau + heroBumpSunTau) * heroDominance;
+  let heroFine = select(heroMesoRelief, mix(heroMesoRelief, detFbmCached, 0.50), detFbmCached >= 0.0);
+  let heroRelief = clamp(heroRes.ao * 0.42 + heroFine * 0.58, 0.0, 1.0);
   var outRelief = mix(procRelief, heroRelief, heroDominance);
   // Mean-preserving near-camera volumetric vapor modulation (~115 m period inside near-field Nyquist limit):
   // avoids 14.6x density swings (0.12..1.75) that previously caused feathery white blotches during cloud-top entry (f431).
@@ -954,14 +1035,14 @@ fn ucEvaluateDensityCore(
 
 // Lean 64^3 4-channel detail sampler returning only (det0, wispFbm) so callers never hold multiple vec4f live across fetches.
 fn ucSampleDetailPair(dCoord0: vec3f, footprintM: f32, microFade: f32) -> vec2f {
-  let detLod = clamp(log2(max(1.0, footprintM * 0.30)), 0.0, 2.0);
+  let detLod = clamp(log2(max(1.0, footprintM * 0.16)), 0.0, 1.8);
   let d4 = textureSampleLevel(ucDetailTex, ucRepeatLinear, dCoord0, detLod);
   var rVal = mzRemap(d4.r, 0.44, 0.90);
   var gVal = d4.g;
   if (microFade > 0.01) {
     // Integer 2x harmonic (115 m period) stays phase-continuous across wind wrap and inside fineStep Nyquist limits.
     let hiCoord = dCoord0 * 2.0 + vec3f(0.37, 0.71, 0.19) + (d4.bga - vec3f(0.5)) * 0.065;
-    let hiLod = clamp(log2(max(1.0, footprintM * 0.55)), 0.0, 2.0);
+    let hiLod = clamp(log2(max(1.0, footprintM * 0.30)), 0.0, 1.8);
     let dHi = textureSampleLevel(ucDetailTex, ucRepeatLinear, hiCoord, hiLod);
     let hiW = clamp(microFade * uc.lowDetailCtrl.y, 0.0, 1.0);
     rVal = mix(rVal, rVal * 0.64 + dHi.r * 0.22 + dHi.a * 0.14, hiW);
@@ -1047,6 +1128,7 @@ fn ucEvaluateShadowSigma(
 
   var wn = vec4f(0.5);
   var warped = relPos;
+  var shape0S = 0.52;
   var macroLobe = 0.52;
   var billowMacro = 0.52;
   var hfLocal = hf;
@@ -1055,19 +1137,21 @@ fn ucEvaluateShadowSigma(
   if (sample3d) {
     if (!UC_LOW_TIER && sampleCurl) {
       let worleyCoord = uc.curlPhase.xyz + relPos * uc.curlPhase.w;
-      let curlLodS = clamp(log2(max(1.0, footprintM / 20.0)), 0.0, 2.00);
+      let curlLodS = mix(clamp((footprintM - 28.0) * 0.008, 0.0, 0.85), clamp(log2(max(1.0, footprintM / 20.0)), 0.0, 2.00), orbHandoffS);
       wn = textureSampleLevel(ucCurlTex, ucRepeatLinear, worleyCoord, curlLodS);
       let baseCalm = mix(mix(0.60, 0.34, deckPillowW), 0.94, smoothstep(0.14, 0.74, hf));
       let curlAmp = uc.cloudDetail.x * baseCalm * (1.0 - smoothstep(65.0, 240.0, footprintM)) * (1.0 - orbHandoffS * 0.35);
       warped = relPos + ucLowWarpOffset(wn.rgb, curlAmp);
     }
     let sCoord0 = uc.shapePhase.xyz + warped * uc.shapePhase.w;
+    let lowShLod = clamp((footprintM - 28.0) * 0.008, 0.0, 0.85);
     let shLod = select(
       select(1.0, 1.85, UC_HIGH_ALT_MARCH || (!UC_LOW_ALT_MARCH && camHS > 14000.0)),
-      clamp(log2(max(1.0, footprintM / 15.0)), 0.0, 2.40),
+      mix(lowShLod, clamp(log2(max(1.0, footprintM / 15.0)), 0.0, 2.40), orbHandoffS),
       !UC_LOW_TIER && sampleCurl
     );
     let shape0 = mzRemap(textureSampleLevel(ucShapeTex, ucRepeatLinear, sCoord0, shLod).r, 0.54, 0.93);
+    shape0S = shape0;
     macroLobe = select(clamp(shape0 * 0.76 + wn.r * 0.24, 0.0, 1.0), shape0, UC_LOW_TIER);
     billowMacro = select(clamp(shape0 * 0.66 + wn.r * 0.24 + wn.g * 0.10, 0.0, 1.0), shape0, UC_LOW_TIER);
     let lobe01 = smoothstep(0.22, 0.78, macroLobe);
@@ -1097,8 +1181,27 @@ fn ucEvaluateShadowSigma(
     1.08
   );
   let suppCarveLift = convSupp * mix(0.34, 0.20, smoothstep(0.35, 0.85, billowMacro));
-  let carveFloor = (1.0 - billowMacro) * shapeAmt * 0.82 + suppCarveLift;
-  var pDen = mzRemap(sculptedProfile, carveFloor, 1.0);
+  let convSculptWS = select(
+    (1.0 - deckPillowW) * (1.0 - stormSoftS) * (1.0 - orbHandoffS),
+    0.0,
+    UC_DRIVEN_DECK || UC_HIGH_ALT_MARCH
+  );
+  let crownPopS =
+    smoothstep(0.54, 0.92, billowMacro) *
+    0.135 *
+    convSculptWS *
+    smoothstep(0.22, 0.60, hfLocal) *
+    (1.0 - smoothstep(0.88, 1.0, hf)) *
+    smoothstep(0.04, 0.22, sculptedProfile);
+  var entrainmentCutS = 0.0;
+  if (!UC_DRIVEN_DECK && !UC_HIGH_ALT_MARCH && sample3d && convSculptWS > 0.01) {
+    let cleftRegimeWS = convSculptWS * smoothstep(0.30, 0.72, weather.cloudType + activeCov * 0.35);
+    let cleftVertS = smoothstep(0.20, 0.46, hfLocal) * (1.0 - smoothstep(0.76, 0.96, hfLocal));
+    let seamBandS = 1.0 - smoothstep(0.0, 0.22, abs(shape0S - 0.43 + (wn.r - 0.5) * 0.14));
+    entrainmentCutS = smoothstep(0.56, 0.18, wn.g) * seamBandS * cleftRegimeWS * cleftVertS * 0.14;
+  }
+  let carveFloor = (1.0 - billowMacro) * shapeAmt * 0.82 + suppCarveLift + entrainmentCutS;
+  var pDen = mzRemap(sculptedProfile + crownPopS, carveFloor, 1.0);
   if (pDen <= 0.001) {
     return 0.0;
   }

@@ -22,6 +22,15 @@ import {
   type UnifiedCloudTimingSnapshot,
 } from '../../../../shared/volume/UnifiedClouds.js';
 import type { WeatherStateRaster } from '../../../../shared/volume/WeatherExchangeFormat.js';
+import {
+  buildProceduralHeroScaffold,
+  HERO_ATLAS_DEPTH,
+  HERO_ATLAS_HEIGHT,
+  HERO_ATLAS_WIDTH,
+  HERO_SCAFFOLD_DEPTH,
+  HERO_SCAFFOLD_HEIGHT,
+  HERO_SCAFFOLD_WIDTH,
+} from './buildProceduralHeroScaffold.js';
 import { packCloudShellUniform, type CloudShellAtlasMeta } from './packCloudShellUniforms.js';
 
 import fullscreenTriangleUvVertexCode from '../../../gpu/shaderLibrary/fullscreenTriangleUvVertex.wgsl';
@@ -32,6 +41,7 @@ import sceneDepthReconstructionCode from '../../../gpu/shaderLibrary/sceneDepthR
 import vertexCode from './shaders/unifiedCloudVertex.wgsl';
 import mipBlitCode from './shaders/unifiedCloudMipBlit.wgsl';
 import detailBakeCode from './shaders/unifiedCloudDetailBake.wgsl';
+import heroBakeCode from './shaders/unifiedCloudHeroBake.wgsl';
 import commonCode from './shaders/unifiedCloudCommon.wgsl';
 import atmoLutCode from './shaders/unifiedCloudAtmoLut.wgsl';
 import weatherCode from './shaders/unifiedCloudWeather.wgsl';
@@ -519,6 +529,8 @@ export class UnifiedCloudRenderer {
   private _aerialPipeline!: GPUComputePipeline;
   private _marchPipeline: GPURenderPipeline | undefined;
   private _marchPipelineNoVdb: GPURenderPipeline | undefined;
+  private _marchDayVdbPipeline: GPURenderPipeline | undefined;
+  private _marchDayVdbNoHighPipeline: GPURenderPipeline | undefined;
   private _marchDayAnalyticPipeline: GPURenderPipeline | undefined;
   private _marchDayGlobalPipeline: GPURenderPipeline | undefined;
   private _marchDayGlobalNoPannusPipeline: GPURenderPipeline | undefined;
@@ -1074,6 +1086,7 @@ export class UnifiedCloudRenderer {
     });
     const mipModule = dev.createShaderModule({ label: 'ucMipBlit', code: mipBlitCode });
     const detailBakeModule = dev.createShaderModule({ label: 'ucDetailBake', code: detailBakeCode });
+    const heroBakeModule = dev.createShaderModule({ label: 'ucHeroBake', code: heroBakeCode });
 
     const stdQuality = atmosphereQualities.standard;
     this._transmittanceTex = this._trackTexture({
@@ -1176,6 +1189,59 @@ export class UnifiedCloudRenderer {
       label: 'ucDetailMipPipeline',
       layout: dev.createPipelineLayout({ bindGroupLayouts: [detailMipLayout] }),
       compute: { module: detailBakeModule, entryPoint: 'ucDetailMipDownsampleMain' },
+    });
+    const heroBakeDensityLayout = dev.createBindGroupLayout({
+      label: 'ucHeroBakeDensityLayout',
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.COMPUTE,
+          texture: { sampleType: 'float', viewDimension: '3d' },
+        },
+        {
+          binding: 1,
+          visibility: GPUShaderStage.COMPUTE,
+          texture: { sampleType: 'float', viewDimension: '3d' },
+        },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          texture: { sampleType: 'float', viewDimension: '3d' },
+        },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+        {
+          binding: 5,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '3d' },
+        },
+      ],
+    });
+    const heroBakeAoLayout = dev.createBindGroupLayout({
+      label: 'ucHeroBakeAoLayout',
+      entries: [
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+        {
+          binding: 6,
+          visibility: GPUShaderStage.COMPUTE,
+          texture: { sampleType: 'float', viewDimension: '3d' },
+        },
+        {
+          binding: 7,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '3d' },
+        },
+      ],
+    });
+    const heroBakeDensityPipePromise = dev.createComputePipelineAsync({
+      label: 'ucHeroBakeDensityPipeline',
+      layout: dev.createPipelineLayout({ bindGroupLayouts: [heroBakeDensityLayout] }),
+      compute: { module: heroBakeModule, entryPoint: 'ucHeroBakeDensityMain' },
+    });
+    const heroBakeAoPipePromise = dev.createComputePipelineAsync({
+      label: 'ucHeroBakeAoPipeline',
+      layout: dev.createPipelineLayout({ bindGroupLayouts: [heroBakeAoLayout] }),
+      compute: { module: heroBakeModule, entryPoint: 'ucHeroBakeAoMain' },
     });
 
     // Compile all shader modules and create startup-critical pipelines in parallel with asset decode & LUT bake.
@@ -1573,123 +1639,144 @@ export class UnifiedCloudRenderer {
       stretchBlitPipePromise,
       detailBakePipePromise,
       detailMipPipePromise,
-    ]).then(([assets, mipPipe, stretchBlitPipe, detailBakePipe, detailMipPipe]) => {
-      this._mipPipeline = mipPipe;
-      this._stretchBlitPipeline = stretchBlitPipe;
-      if (this._destroyed) {
-        return;
-      }
-      const weatherTex = this._uploadBitmap2D(assets.weather, 'ucWeather');
-      const turbulenceTex = this._uploadBitmap2D(assets.turbulence, 'ucTurbulence');
-      const shapeTex = this._uploadVolume3D(assets.shape, 128, 128, 128, 'r8unorm', 'ucShape', true);
-      const detailTex = this._bakeDetailVolume64(
-        assets.detail,
-        detailBakeLayout,
+      heroBakeDensityPipePromise,
+      heroBakeAoPipePromise,
+    ]).then(
+      ([
+        assets,
+        mipPipe,
+        stretchBlitPipe,
         detailBakePipe,
-        detailMipLayout,
-        detailMipPipe
-      );
-      const curlTex = this._uploadVolume3D(assets.curl, 64, 64, 64, 'rgba8unorm', 'ucCurl', true);
-      const stbnTex = this._uploadVolume3D(assets.stbn, 128, 128, 64, 'r8unorm', 'ucStbn');
-      const vdbData = assets.vdbAtlas ?? {
-        data: new Uint8Array(2) as Uint8Array<ArrayBuffer>,
-        width: 1,
-        height: 1,
-        depth: 1,
-        format: 'rg8unorm' as const,
-      };
-      this._hasVdbAtlas = vdbData.width > 1 && vdbData.height > 1 && vdbData.depth > 1;
-      const vdbTex = this._uploadVolume3D(
-        vdbData.data,
-        vdbData.width,
-        vdbData.height,
-        vdbData.depth,
-        vdbData.format ?? 'rgba8unorm',
-        'ucVdbAtlas'
-      );
+        detailMipPipe,
+        heroBakeDensityPipe,
+        heroBakeAoPipe,
+      ]) => {
+        this._mipPipeline = mipPipe;
+        this._stretchBlitPipeline = stretchBlitPipe;
+        if (this._destroyed) {
+          return;
+        }
+        const weatherTex = this._uploadBitmap2D(assets.weather, 'ucWeather');
+        const turbulenceTex = this._uploadBitmap2D(assets.turbulence, 'ucTurbulence');
+        const shapeTex = this._uploadVolume3D(assets.shape, 128, 128, 128, 'r8unorm', 'ucShape', true);
+        const detailTex = this._bakeDetailVolume64(
+          assets.detail,
+          detailBakeLayout,
+          detailBakePipe,
+          detailMipLayout,
+          detailMipPipe
+        );
+        const curlTex = this._uploadVolume3D(assets.curl, 64, 64, 64, 'rgba8unorm', 'ucCurl', true);
+        const stbnTex = this._uploadVolume3D(assets.stbn, 128, 128, 64, 'r8unorm', 'ucStbn');
+        const externalVdb =
+          assets.vdbAtlas &&
+          assets.vdbAtlas.width > 1 &&
+          assets.vdbAtlas.height > 1 &&
+          assets.vdbAtlas.depth > 1
+            ? assets.vdbAtlas
+            : undefined;
+        this._hasVdbAtlas = true;
+        const vdbTex = externalVdb
+          ? this._uploadVolume3D(
+              externalVdb.data,
+              externalVdb.width,
+              externalVdb.height,
+              externalVdb.depth,
+              externalVdb.format ?? 'rgba8unorm',
+              'ucVdbAtlas'
+            )
+          : this._bakeProceduralHeroAtlas(
+              shapeTex,
+              curlTex,
+              heroBakeDensityLayout,
+              heroBakeDensityPipe,
+              heroBakeAoLayout,
+              heroBakeAoPipe
+            );
 
-      const mipTargets: GPUTexture[] = [weatherTex, turbulenceTex];
-      if (assets.highCloudPacks) {
-        const ids: readonly UnifiedCloudHighPackId[] = [
-          'synoptic',
-          'altocumulusRadiatus',
-          'altocumulusFrontal',
-          'altocumulusUndulatus',
-          'cirrostratusFibratus',
-          'cirrusVertebratus',
-        ];
-        for (const id of ids) {
-          const pack = assets.highCloudPacks[id];
-          if (pack && pack.bitmap.width > 1 && pack.bitmap.height > 1) {
-            mipTargets.push(this._setHighCloudPackTexture(id, pack));
+        const mipTargets: GPUTexture[] = [weatherTex, turbulenceTex];
+        if (assets.highCloudPacks) {
+          const ids: readonly UnifiedCloudHighPackId[] = [
+            'synoptic',
+            'altocumulusRadiatus',
+            'altocumulusFrontal',
+            'altocumulusUndulatus',
+            'cirrostratusFibratus',
+            'cirrusVertebratus',
+          ];
+          for (const id of ids) {
+            const pack = assets.highCloudPacks[id];
+            if (pack && pack.bitmap.width > 1 && pack.bitmap.height > 1) {
+              mipTargets.push(this._setHighCloudPackTexture(id, pack));
+            }
           }
         }
-      }
-      const defaultHighTex =
-        this._highPackTextures.get('synoptic') ??
-        this._highPackTextures.values().next().value ??
-        this._uploadRaw2D(new Uint8Array(4) as Uint8Array<ArrayBuffer>, 1, 1, 'ucHighCloudFallback');
-      this._defaultHighTex = defaultHighTex;
-      this._defaultHighView = defaultHighTex.createView();
+        const defaultHighTex =
+          this._highPackTextures.get('synoptic') ??
+          this._highPackTextures.values().next().value ??
+          this._uploadRaw2D(new Uint8Array(4) as Uint8Array<ArrayBuffer>, 1, 1, 'ucHighCloudFallback');
+        this._defaultHighTex = defaultHighTex;
+        this._defaultHighView = defaultHighTex.createView();
 
-      if (assets.globalCloudMap && assets.globalCloudMap.width > 1 && assets.globalCloudMap.height > 1) {
-        const uploaded = this._uploadGlobalCloudArray(
-          assets.globalCloudMap,
-          assets.globalWeatherLayer1,
-          'ucGlobalCloud'
-        );
-        this._globalCloudTex = uploaded.tex;
-        this._hasGlobalCloudMap = true;
-        this._hasGlobalWeatherLayer1 = uploaded.hasLayer1;
-        this._globalPannusMask = uploaded.hasLayer1
-          ? buildPannusCoarseMask(assets.globalWeatherLayer1, PANNUS_GLOBAL_GRID_W, PANNUS_GLOBAL_GRID_H)
-          : undefined;
-        this._globalBaseWidth = uploaded.tex.width;
-        this._globalBaseHeight = uploaded.tex.height;
-      } else {
-        this._globalCloudTex = this._uploadGlobalCloudFallback('ucGlobalCloudFallback');
-        this._hasGlobalCloudMap = false;
-        this._hasGlobalWeatherLayer1 = false;
-        this._globalPannusMask = undefined;
-        this._globalBaseWidth = 1;
-        this._globalBaseHeight = 1;
-      }
+        if (assets.globalCloudMap && assets.globalCloudMap.width > 1 && assets.globalCloudMap.height > 1) {
+          const uploaded = this._uploadGlobalCloudArray(
+            assets.globalCloudMap,
+            assets.globalWeatherLayer1,
+            'ucGlobalCloud'
+          );
+          this._globalCloudTex = uploaded.tex;
+          this._hasGlobalCloudMap = true;
+          this._hasGlobalWeatherLayer1 = uploaded.hasLayer1;
+          this._globalPannusMask = uploaded.hasLayer1
+            ? buildPannusCoarseMask(assets.globalWeatherLayer1, PANNUS_GLOBAL_GRID_W, PANNUS_GLOBAL_GRID_H)
+            : undefined;
+          this._globalBaseWidth = uploaded.tex.width;
+          this._globalBaseHeight = uploaded.tex.height;
+        } else {
+          this._globalCloudTex = this._uploadGlobalCloudFallback('ucGlobalCloudFallback');
+          this._hasGlobalCloudMap = false;
+          this._hasGlobalWeatherLayer1 = false;
+          this._globalPannusMask = undefined;
+          this._globalBaseWidth = 1;
+          this._globalBaseHeight = 1;
+        }
 
-      this._generateMipmaps(mipTargets);
-      if (this._hasGlobalCloudMap) {
-        this._generateMipmaps(
-          [this._globalCloudTex],
-          this._equirectSampler,
-          this._hasGlobalWeatherLayer1 ? 2 : 1
+        this._generateMipmaps(mipTargets);
+        if (this._hasGlobalCloudMap) {
+          this._generateMipmaps(
+            [this._globalCloudTex],
+            this._equirectSampler,
+            this._hasGlobalWeatherLayer1 ? 2 : 1
+          );
+        }
+        this._globalCloudView = this._globalCloudTex.createView({
+          dimension: '2d-array',
+          baseArrayLayer: 0,
+          arrayLayerCount: 2,
+        });
+        this._baseMaterialEntries = [
+          { binding: 0, resource: weatherTex.createView() },
+          { binding: 1, resource: turbulenceTex.createView() },
+          { binding: 2, resource: shapeTex.createView({ dimension: '3d' }) },
+          { binding: 3, resource: detailTex.createView({ dimension: '3d' }) },
+          { binding: 4, resource: curlTex.createView({ dimension: '3d' }) },
+          { binding: 5, resource: stbnTex.createView({ dimension: '3d' }) },
+          { binding: 6, resource: vdbTex.createView({ dimension: '3d' }) },
+          { binding: 7, resource: tView },
+          { binding: 8, resource: msView },
+          { binding: 9, resource: skyIrrView },
+          { binding: 10, resource: skyViewV },
+          { binding: 11, resource: aerialV },
+        ];
+        this._compositeBaseMaterialEntries = this._baseMaterialEntries.filter(
+          (e) => e.binding !== 3 && e.binding !== 6
         );
+        this._compositePrepassBaseMaterialEntries = this._baseMaterialEntries.filter((e) =>
+          prepassMatBindings.has(e.binding)
+        );
+        this._clearMaterialPairGroups();
       }
-      this._globalCloudView = this._globalCloudTex.createView({
-        dimension: '2d-array',
-        baseArrayLayer: 0,
-        arrayLayerCount: 2,
-      });
-      this._baseMaterialEntries = [
-        { binding: 0, resource: weatherTex.createView() },
-        { binding: 1, resource: turbulenceTex.createView() },
-        { binding: 2, resource: shapeTex.createView({ dimension: '3d' }) },
-        { binding: 3, resource: detailTex.createView({ dimension: '3d' }) },
-        { binding: 4, resource: curlTex.createView({ dimension: '3d' }) },
-        { binding: 5, resource: stbnTex.createView({ dimension: '3d' }) },
-        { binding: 6, resource: vdbTex.createView({ dimension: '3d' }) },
-        { binding: 7, resource: tView },
-        { binding: 8, resource: msView },
-        { binding: 9, resource: skyIrrView },
-        { binding: 10, resource: skyViewV },
-        { binding: 11, resource: aerialV },
-      ];
-      this._compositeBaseMaterialEntries = this._baseMaterialEntries.filter(
-        (e) => e.binding !== 3 && e.binding !== 6
-      );
-      this._compositePrepassBaseMaterialEntries = this._baseMaterialEntries.filter((e) =>
-        prepassMatBindings.has(e.binding)
-      );
-      this._clearMaterialPairGroups();
-    });
+    );
 
     let sceneCompositePipePromise: Promise<GPURenderPipeline> | undefined;
     let sceneSkyShellPipePromise: Promise<GPURenderPipeline> | undefined;
@@ -1901,6 +1988,8 @@ export class UnifiedCloudRenderer {
       skyP,
       airP,
       startupMarchP,
+      marchDayVdbP,
+      marchDayVdbNoHighP,
       marchDayAnalyticP,
       marchDayGlobalP,
       marchDayGlobalNoPannusP,
@@ -1956,6 +2045,43 @@ export class UnifiedCloudRenderer {
           module: marchMod,
           entryPoint: 'ucMarchFragmentMain',
           constants: { UC_ENABLE_VDB: preferVdb ? 1 : 0 },
+          targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      }),
+      dev.createRenderPipelineAsync({
+        label: 'ucMarchDayVdbPipeline',
+        layout: marchPipeLayout,
+        vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
+        fragment: {
+          module: marchMod,
+          entryPoint: 'ucMarchFragmentMain',
+          constants: {
+            UC_ENABLE_VDB: 1,
+            UC_ENABLE_LUNAR: 0,
+            UC_ENABLE_PANNUS: 0,
+            UC_ENABLE_FINE_SHADOW: 0,
+            UC_LOW_ALT_MARCH: 1,
+          },
+          targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      }),
+      dev.createRenderPipelineAsync({
+        label: 'ucMarchDayVdbNoHighPipeline',
+        layout: marchPipeLayout,
+        vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
+        fragment: {
+          module: marchMod,
+          entryPoint: 'ucMarchFragmentMain',
+          constants: {
+            UC_ENABLE_VDB: 1,
+            UC_ENABLE_HIGH: 0,
+            UC_ENABLE_LUNAR: 0,
+            UC_ENABLE_PANNUS: 0,
+            UC_ENABLE_FINE_SHADOW: 0,
+            UC_LOW_ALT_MARCH: 1,
+          },
           targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
         },
         primitive: { topology: 'triangle-list' },
@@ -2457,6 +2583,8 @@ export class UnifiedCloudRenderer {
     } else {
       this._marchPipelineNoVdb = startupMarchP;
     }
+    this._marchDayVdbPipeline = marchDayVdbP;
+    this._marchDayVdbNoHighPipeline = marchDayVdbNoHighP;
     this._marchDayAnalyticPipeline = marchDayAnalyticP;
     this._marchDayGlobalPipeline = marchDayGlobalP;
     this._marchDayGlobalNoPannusPipeline = marchDayGlobalNoPannusP;
@@ -3108,6 +3236,88 @@ export class UnifiedCloudRenderer {
       srcTex.destroy();
     });
     return dstTex;
+  }
+
+  private _bakeProceduralHeroAtlas(
+    shapeTex: GPUTexture,
+    curlTex: GPUTexture,
+    densityLayout: GPUBindGroupLayout,
+    densityPipe: GPUComputePipeline,
+    aoLayout: GPUBindGroupLayout,
+    aoPipe: GPUComputePipeline
+  ): GPUTexture {
+    const dev = this.device;
+    const scaffoldData = buildProceduralHeroScaffold();
+    const scaffoldTex = dev.createTexture({
+      label: 'ucHeroScaffoldTmp',
+      size: [HERO_SCAFFOLD_WIDTH, HERO_SCAFFOLD_HEIGHT, HERO_SCAFFOLD_DEPTH],
+      dimension: '3d',
+      format: 'r8unorm',
+      usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    dev.queue.writeTexture(
+      { texture: scaffoldTex, mipLevel: 0 },
+      scaffoldData,
+      { bytesPerRow: HERO_SCAFFOLD_WIDTH, rowsPerImage: HERO_SCAFFOLD_HEIGHT },
+      [HERO_SCAFFOLD_WIDTH, HERO_SCAFFOLD_HEIGHT, HERO_SCAFFOLD_DEPTH]
+    );
+
+    const densityTmpTex = dev.createTexture({
+      label: 'ucHeroDensityTmp',
+      size: [HERO_ATLAS_WIDTH, HERO_ATLAS_HEIGHT, HERO_ATLAS_DEPTH],
+      dimension: '3d',
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+    });
+    const atlasTex = this._trackTexture({
+      label: 'ucVdbAtlas',
+      size: [HERO_ATLAS_WIDTH, HERO_ATLAS_HEIGHT, HERO_ATLAS_DEPTH],
+      dimension: '3d',
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+    });
+
+    const densityTmpView = densityTmpTex.createView({ dimension: '3d' });
+    const densityGroup = dev.createBindGroup({
+      layout: densityLayout,
+      entries: [
+        { binding: 0, resource: scaffoldTex.createView({ dimension: '3d' }) },
+        { binding: 1, resource: curlTex.createView({ dimension: '3d' }) },
+        { binding: 2, resource: shapeTex.createView({ dimension: '3d' }) },
+        { binding: 3, resource: this._repeatSampler },
+        { binding: 4, resource: this._clampSampler },
+        { binding: 5, resource: densityTmpView },
+      ],
+    });
+    const aoGroup = dev.createBindGroup({
+      layout: aoLayout,
+      entries: [
+        { binding: 4, resource: this._clampSampler },
+        { binding: 6, resource: densityTmpView },
+        { binding: 7, resource: atlasTex.createView({ dimension: '3d' }) },
+      ],
+    });
+
+    const wgX = Math.ceil(HERO_ATLAS_WIDTH / 4);
+    const wgY = Math.ceil(HERO_ATLAS_HEIGHT / 4);
+    const wgZ = Math.ceil(HERO_ATLAS_DEPTH / 4);
+    const enc = dev.createCommandEncoder({ label: 'ucBakeProceduralHeroAtlas' });
+    const pass0 = enc.beginComputePass({ label: 'ucHeroBakeDensityPass' });
+    pass0.setPipeline(densityPipe);
+    pass0.setBindGroup(0, densityGroup);
+    pass0.dispatchWorkgroups(wgX, wgY, wgZ);
+    pass0.end();
+    const pass1 = enc.beginComputePass({ label: 'ucHeroBakeAoPass' });
+    pass1.setPipeline(aoPipe);
+    pass1.setBindGroup(0, aoGroup);
+    pass1.dispatchWorkgroups(wgX, wgY, wgZ);
+    pass1.end();
+    dev.queue.submit([enc.finish()]);
+    void dev.queue.onSubmittedWorkDone().then(() => {
+      scaffoldTex.destroy();
+      densityTmpTex.destroy();
+    });
+    return atlasTex;
   }
 
   private _uploadVolume3D(
@@ -5685,7 +5895,15 @@ export class UnifiedCloudRenderer {
         const humilisLow = this._uniformData[220]! < 0.5 && lowAltMarch && !pannusPossible;
         let marchPipeline: GPURenderPipeline;
         if (useVdbPipeline) {
-          marchPipeline = this._marchPipeline ?? this._marchPipelineNoVdb!;
+          marchPipeline =
+            !lunarActive && !fineShadowActive && !pannusPossible && lowAltMarch
+              ? !anyHighSunShell
+                ? (this._marchDayVdbNoHighPipeline ??
+                  this._marchDayVdbPipeline ??
+                  this._marchPipeline ??
+                  this._marchPipelineNoVdb!)
+                : (this._marchDayVdbPipeline ?? this._marchPipeline ?? this._marchPipelineNoVdb!)
+              : (this._marchPipeline ?? this._marchPipelineNoVdb!);
         } else if (fineShadowActive) {
           marchPipeline = this._marchPipelineNoVdb ?? this._marchPipeline!;
         } else if (!lunarActive && isLowTier) {
@@ -5935,6 +6153,8 @@ export class UnifiedCloudRenderer {
     this._sceneOverPipeline = undefined;
     this._marchPipeline = undefined;
     this._marchPipelineNoVdb = undefined;
+    this._marchDayVdbPipeline = undefined;
+    this._marchDayVdbNoHighPipeline = undefined;
     this._marchDayAnalyticPipeline = undefined;
     this._marchDayGlobalPipeline = undefined;
     this._marchDayGlobalNoPannusPipeline = undefined;

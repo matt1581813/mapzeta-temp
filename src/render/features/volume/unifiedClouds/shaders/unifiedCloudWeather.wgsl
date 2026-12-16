@@ -1359,19 +1359,53 @@ fn ucResolveHeroFace(surfDelta: vec3f, n: vec3f, lightDir: vec3f) -> UcHeroFace 
 }
 
 fn ucHeroTileHeightScale(tIdx: u32) -> f32 {
-  // Matches exact native horizontal:vertical simulation proportions of the 4 cinema hero tiles:
-  //   0: Disney WDAS Cloud (aspect 1.82) | 1: Phoenix Cumulus_A (aspect 1.57)
-  //   2: Phoenix Cumulus_B (aspect 2.13) | 3: Phoenix Cumulus_C (aspect 1.54)
+  // Strictly <= 1.0 so heroTop <= ucCloudTopAlt() (uc.shell.y + 1450 * vdbW) across all 4 procedural & VDB hero tiles:
+  //   0: Classic Cumulus (0.80)        | 1: Towering Cumulus Congestus (0.95)
+  //   2: Anvil Cumulonimbus (1.00)     | 3: Twin-Tower Cumulus (0.86)
   if (tIdx == 0u) {
-    return 0.84;
+    return 0.80;
+  }
+  if (tIdx == 1u) {
+    return 0.95;
   }
   if (tIdx == 2u) {
-    return 0.72;
-  }
-  if (tIdx == 3u) {
     return 1.00;
   }
-  return 0.94;
+  return 0.86;
+}
+
+// Per-cell deterministic tile selector (constant within each cell so no hero tower ever splits across weather isolines).
+// In analytic cumulusMediocris mode, restrict to moderate Cumulus / Twin-Tower (tiles 0 & 3);
+// in cumulusCongestus or globalClimateDrive, expose all 4 archetypes and let ucHeroConvectiveGate filter by convIndex.
+fn ucHeroSelectTile(hA_w: f32, hB_z: f32) -> u32 {
+  let r = fract(hA_w * 17.31 + hB_z * 5.71);
+  let globalDriven = UC_ENABLE_GLOBAL_DRIVE && uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5;
+  if (!globalDriven) {
+    let regime = i32(uc.lowRegime.x + 0.5);
+    if (regime == 1) {
+      return select(0u, 3u, r >= 0.50);
+    }
+  }
+  return u32(min(3.0, floor(r * 4.0)));
+}
+
+// Real-weather convective archetype gate in [0, 1] (zero extra texture fetches, reuses ray-cached UcGlobalLowCtx):
+//   - Tiles 0 & 3 (Classic / Twin-Tower Cumulus) appear in moderate convection (convIndex >= 0.16)
+//   - Tile 1 (Towering Congestus) emerges in active convection (convIndex >= 0.34)
+//   - Tile 2 (Anvil Cumulonimbus) rises only inside deep convective storm cores (convIndex >= 0.52)
+// Returns 1.0 identically in analytic mode.
+fn ucHeroConvectiveGate(tIdx: u32, gCtx: UcGlobalLowCtx) -> f32 {
+  if (!UC_ENABLE_GLOBAL_DRIVE || uc.globalCloud.x < 0.5 || uc.globalCloud.z < 0.5) {
+    return 1.0;
+  }
+  let covW = smoothstep(0.14, 0.42, gCtx.macroA.x);
+  if (covW <= 0.004) {
+    return 0.0;
+  }
+  let conv = max(0.0, gCtx.macroA.z);
+  let lo = select(select(0.16, 0.34, tIdx == 1u), 0.52, tIdx == 2u);
+  let hi = select(select(0.44, 0.64, tIdx == 1u), 0.80, tIdx == 2u);
+  return covW * smoothstep(lo, hi, conv);
 }
 
 // Fast SFU-free approximation of mix(0.62, 0.04, pow(clamp(cov, 0, 1), 0.72)) (max error < 0.01).
@@ -1382,12 +1416,12 @@ fn ucHeroSpawnThresh(targetCov: f32) -> f32 {
 
 // Fast 1-cell non-overlapping analytic bounding check (ZERO 2x2 loop, ZERO 3D texture reads!).
 // Returns smooth radial falloff [0, 1] so BOTH ray coarse-skip AND soft ground shadows are free of hard discs.
-fn ucHeroEnvelopeActive(surfDelta: vec3f, n: vec3f, h: f32, distM: f32) -> f32 {
+fn ucHeroEnvelopeActiveWithCtx(surfDelta: vec3f, n: vec3f, h: f32, distM: f32, gCtx: UcGlobalLowCtx) -> f32 {
   let vdbW = uc.cloudExtra.y * uc.vdbCellOrigin.w;
   if (vdbW <= 0.001 || distM >= 92000.0 || h < uc.shell.x - 80.0 || h > ucCloudTopAlt()) {
     return 0.0;
   }
-  let targetCov = select(uc.cloudShape.x, uc.cloudExtra.z, uc.cloudExtra.z >= 0.0);
+  let targetCov = gCtx.macroA.x;
   if (targetCov <= 0.04) {
     return 0.0;
   }
@@ -1412,7 +1446,11 @@ fn ucHeroEnvelopeActive(surfDelta: vec3f, n: vec3f, h: f32, distM: f32) -> f32 {
   if (d2 >= maxR * maxR) {
     return 0.0;
   }
-  let tIdx = u32(min(3.0, floor(fract(hA.w * 17.31 + hB.z * 5.71) * 4.0)));
+  let tIdx = ucHeroSelectTile(hA.w, hB.z);
+  let weatherConvW = ucHeroConvectiveGate(tIdx, gCtx);
+  if (weatherConvW <= 0.004) {
+    return 0.0;
+  }
   let heroBase = uc.shell.x + mix(-40.0, 220.0, hB.z);
   let heroTop = uc.shell.y + mix(0.24, 0.98, hB.w) * ucHeroTileHeightScale(tIdx) * (1450.0 * vdbW);
   if (h <= heroBase || h >= heroTop) {
@@ -1427,7 +1465,15 @@ fn ucHeroEnvelopeActive(surfDelta: vec3f, n: vec3f, h: f32, distM: f32) -> f32 {
   }
   let radialSoft = smoothstep(maxR, maxR * 0.18, sqrt(d2));
   let surfDist = length(surfDelta);
-  return radialSoft * radialSoft * deckGate * f.domW * (1.0 - smoothstep(68000.0, 92000.0, surfDist));
+  return radialSoft * radialSoft * deckGate * weatherConvW * f.domW * (1.0 - smoothstep(68000.0, 92000.0, surfDist));
+}
+
+fn ucHeroEnvelopeActive(surfDelta: vec3f, n: vec3f, h: f32, distM: f32) -> f32 {
+  var gCtx = ucDefaultGlobalLowCtx();
+  if (UC_ENABLE_GLOBAL_DRIVE && uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5) {
+    gCtx = ucFetchGlobalLowCtx(n);
+  }
+  return ucHeroEnvelopeActiveWithCtx(surfDelta, n, h, distM, gCtx);
 }
 
 // --- High-altitude conformal Mercator UV, Rossby flow, ISSR patch field & shadow transmittance ---
