@@ -932,7 +932,7 @@ test('NaniteSceneTable Plan A geomHalf and Plan B nodeCentroidBounds pack conser
   // Idempotent in-place update must not leak hierarchy spans
   packed[0] = 11 | (21 << 16);
   scene.setResourceNodeCentroidBounds(res, quant, packed);
-  scene.flush().settle(true);
+  scene.flush(n.backend.device.createCommandEncoder()).settle(true);
 
   scene.unregisterResource(res);
   scene.destroy();
@@ -1040,7 +1040,8 @@ test('NaniteSceneTable tolerates float32 rotation rounding while still rejecting
   const s = Math.fround(Math.sin(0.64577));
   const float32Rot = [c, s, 0, 0, -s + 5e-7, c, 0, 0, 0, 0, 1, 0, 10, 20, 30, 1];
   const okInst = scene.addInstance(res, { modelMatrix: float32Rot });
-  assert.equal(okInst.alive, true);
+  assert.ok(okInst.instanceId >= 0);
+  assert.equal(scene.instanceCount, 1);
 
   // Genuine shear (>1e-4) must still be rejected.
   const sheared = [1, 0.05, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];

@@ -772,6 +772,8 @@ test('NaniteFeatureTransformPass refits leaf & internal dynamic node bounds on t
     format: 'native-lod-directory-v2',
     engineCommit: 'test',
     resource: 'refit-test-mesh',
+    vertexCount: 0,
+    indexCount: 0,
     hierarchy,
     clusterLod,
     roots: [0],

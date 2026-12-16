@@ -174,4 +174,11 @@ test('Mass destruction WGSL passes safe-subset validation and stateful shader as
   assert.match(assembled.code, /fn repairStatefulMatrices\(/);
   assert.match(assembled.code, /struct UserUniforms \{/);
   assert.match(assembled.code, /basisEast: vec4f,/);
+  assert.match(assembled.code, /materialPhys: vec4f,/);
+  // Bug #2 regression guard: verify 0-capacity and queue-overflow rollback + matSlot packing without struct select().
+  assert.match(assembled.code, /_mz_spawnQueue\.capacity > 0u/);
+  assert.match(assembled.code, /evSlot < _mz_spawnQueue\.capacity/);
+  assert.match(assembled.code, /curState = prevState;/);
+  assert.match(assembled.code, /\(\(spawnMatSlot & 0xffu\) << 24u\)/);
+  assert.doesNotMatch(assembled.code, /select\(defaultFeatureOutput\(\)/);
 });

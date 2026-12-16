@@ -32,6 +32,7 @@
     "style:scope": "node --max-old-space-size=2000 --max-semi-space-size=16 tools/typescriptStyle/runTypescriptStyle.mjs tools/typescriptStyle/scopeConfig.json scope",
     "build": "node tools/build.mjs tools/projectConfig.json",
     "test": "node tools/runUnitTests.mjs tools/projectConfig.json",
+    "test:nanite": "node tools/runNaniteUnitTests.mjs tools/projectConfig.json",
     "test:distribution": "node tools/runDistributionAcceptance.mjs tools/distributionAcceptanceConfig.json",
     "test:terrainFillResource": "node tools/runTerrainFillResourceAcceptance.mjs tools/projectConfig.json",
     "test:terrainFillGlobe": "node tools/runTerrainFillGlobeAcceptance.mjs tools/projectConfig.json",

@@ -187,7 +187,9 @@ test('NativeGlassOit executes textureLoad(opaqueDepth) 8x4 tiled-heads dual-bank
   assert.equal(stage.nodeCapacity, capBeforeGrow * 2);
 
   // Hysteresis shrink: mid-band usage (25%-75%) does not shrink; 8 consecutive low-water samples (<=25%) step down by 1 layer.
-  const grownReadbackEntry = createdBuffers.findLast((b) => b.label === 'Scene glass OIT watermark readback')!;
+  const grownReadbackEntry = [...createdBuffers]
+    .reverse()
+    .find((b) => b.label === 'Scene glass OIT watermark readback')!;
   const grownUsedWord = new Uint32Array(grownReadbackEntry.bytes, 0, 1);
   const grownReadbackBuf = Array.from(labelOf.entries())
     .reverse()

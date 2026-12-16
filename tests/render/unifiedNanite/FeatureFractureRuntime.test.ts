@@ -22,7 +22,7 @@ interface MockReadbackHandle {
   readonly label: string;
   readonly data: Uint32Array;
   mapCalls: number;
-  resolveNext?: () => void;
+  resolveNext?: (() => void) | undefined;
 }
 
 interface MockBufferObject {

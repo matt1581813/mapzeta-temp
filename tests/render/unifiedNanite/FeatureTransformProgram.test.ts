@@ -192,9 +192,9 @@ test('NaniteFeatureTransformPass preserves previous custom program on compilatio
                 length: failOnToken.length,
               },
             ],
-          } as GPUCompilationInfo;
+          } as unknown as GPUCompilationInfo;
         }
-        return { messages: [] } as GPUCompilationInfo;
+        return { messages: [] } as unknown as GPUCompilationInfo;
       };
     return mod;
   }) as GPUDevice['createShaderModule'];
@@ -224,6 +224,8 @@ test('NaniteFeatureTransformPass preserves previous custom program on compilatio
     format: 'native-lod-directory-v2',
     engineCommit: 'test',
     resource: 's2-root-refit',
+    vertexCount: 0,
+    indexCount: 0,
     hierarchy,
     clusterLod,
     roots: [0],
@@ -682,7 +684,7 @@ test('S3 NaniteFeatureTransformPass enforces settle(false) rollback, versioned o
   }) as GPUDevice['createCommandEncoder'];
 
   const pool = new NaniteFeatureStylePool(n.backend);
-  const pagePool = await NanitePagePool.create(n.backend, { budgetBytes: 16 * 1024 * 1024 });
+  const pagePool = await NanitePagePool.create(n.backend, { maxBytes: 16 * 1024 * 1024, initialBanks: 1 });
   const pass = await NaniteFeatureTransformPass.create(n.backend);
 
   const localCount = 16;
