@@ -139,6 +139,23 @@ interface VirtualPlacementTransformState {
   headerWordOffset: number;
 }
 
+type DestructionFeatureBucket = Omit<FeaturePatchBucket, 'patch'>;
+
+export interface PreparedNaniteDestructionMask {
+  readonly modelId: number;
+  readonly registration: StyleTileRegistration;
+  readonly components: ReadonlySet<number>;
+  readonly features: ReadonlyMap<string, DestructionFeatureBucket>;
+  readonly dirtyComponents: ReadonlySet<number>;
+  readonly bindings: ReadonlyMap<number, number>;
+}
+
+const EMPTY_DESTRUCTION_OUTCOME: StyleMutationOutcome = {
+  occlusionDirty: false,
+  outlineDirty: false,
+  styleDirty: false,
+};
+
 interface TileStyleRecord {
   readonly reg: StyleTileRegistration;
   readonly compByIndex: Map<number, StyleComponentBinding>;
@@ -147,6 +164,10 @@ interface TileStyleRecord {
   readonly componentPatches: Map<number, StoredStyleLayer>;
   /** key = tile-wide `t:${set}:${localId}` or component-scoped `c:${comp}:${set}:${localId}`. */
   readonly featurePatches: Map<string, FeaturePatchBucket>;
+  readonly destroyedComponents: Set<number>;
+  readonly destroyedFeatures: Map<string, DestructionFeatureBucket>;
+  readonly preparedMasks: Set<PreparedNaniteDestructionMask>;
+  readonly destructionBindings: Map<number, Set<number>>;
   readonly compGpu: Map<number, ComponentGpuState>;
   /** Shared tile-level feature map per set (set -> map + 4-word TileFeatureHeader metadata). */
   readonly sharedMaps: Map<
@@ -240,8 +261,7 @@ export function estimateManualTransformRadius(
   maxInstanceScale = 1
 ): number {
   const safeInstScale = Number.isFinite(maxInstanceScale) && maxInstanceScale > 0 ? maxInstanceScale : 1;
-  const effectiveLocalR =
-    Number.isFinite(localBoundRadius) && localBoundRadius > 0 ? localBoundRadius : 20;
+  const effectiveLocalR = Number.isFinite(localBoundRadius) && localBoundRadius > 0 ? localBoundRadius : 20;
   if (tr.kind === 'trs') {
     const t = Math.hypot(tr.translation[0], tr.translation[1], tr.translation[2]);
     const cx = Math.cos(tr.rotation[0]);
@@ -260,17 +280,7 @@ export function estimateManualTransformRadius(
     const r20 = -sy * tr.scale[0];
     const r21 = cy * sx * tr.scale[1];
     const r22 = cy * cx * tr.scale[2];
-    const deltaNorm = linear3x3NormUpperBound(
-      r00 - 1,
-      r01,
-      r02,
-      r10,
-      r11 - 1,
-      r12,
-      r20,
-      r21,
-      r22 - 1
-    );
+    const deltaNorm = linear3x3NormUpperBound(r00 - 1, r01, r02, r10, r11 - 1, r12, r20, r21, r22 - 1);
     const lever =
       tr.pivot !== undefined
         ? effectiveLocalR + Math.hypot(tr.pivot[0], tr.pivot[1], tr.pivot[2])
@@ -371,6 +381,7 @@ function mergeLayers(
 
 function hasAnyResolvedOverride(s: ResolvedGpuStyle): boolean {
   return (
+    s.destroyed === true ||
     s.show !== undefined ||
     s.color !== undefined ||
     s.alpha !== undefined ||
@@ -388,6 +399,8 @@ export interface StyleMutationOutcome {
   readonly outlineDirty: boolean;
   readonly styleDirty: boolean;
   readonly reselectOnly?: boolean;
+  /** True when a destruction mask only hid/updated pure translucent glass (never touches opaque HZB or static facade motion). */
+  readonly glassOnlyDestruction?: boolean;
 }
 
 /**
@@ -487,14 +500,321 @@ export class NaniteStyleController {
     return total > 0 ? total + 6 : 0;
   }
 
+  /**
+   * Resolve destruction ownership without publishing visibility changes.
+   * Binding reservations keep resident page metadata available across a
+   * rejected frame and its subsequent retry.
+   */
+  async prepareDestructionMasks(
+    modelId: number,
+    targets: readonly NormalizedModelStyleTarget[]
+  ): Promise<PreparedNaniteDestructionMask | undefined> {
+    const tile = this._tilesByModel.get(modelId);
+    if (tile === undefined || !tile.alive || targets.length === 0) {
+      return undefined;
+    }
+
+    const components = new Set<number>();
+    const features = new Map<string, DestructionFeatureBucket>();
+    const dirtyComponents = new Set<number>();
+    const bindings = new Map<number, number>();
+    const descriptor = tile.reg.featureDescriptor;
+
+    const addComponent = (component: number): void => {
+      if (tile.compByIndex.has(component)) {
+        components.add(component);
+        dirtyComponents.add(component);
+      }
+    };
+
+    for (const target of targets) {
+      if (target.modelId !== modelId) {
+        return undefined;
+      }
+
+      if (target.kind === 'model') {
+        for (const component of tile.compByIndex.keys()) {
+          addComponent(component);
+        }
+        continue;
+      }
+
+      if (target.kind === 'component') {
+        addComponent(target.component);
+        continue;
+      }
+
+      if (descriptor === undefined) {
+        return undefined;
+      }
+
+      const query: FeatureTargetQuery =
+        target.kind === 'feature'
+          ? { kind: 'feature', featureId: target.featureId }
+          : {
+              kind: 'primitive',
+              sourcePrimitive: target.sourcePrimitive,
+              ...(target.sourceMesh === undefined ? {} : { sourceMesh: target.sourceMesh }),
+            };
+
+      const operation = this._resources.requestNativeStream({
+        action: 'resolveFeatureTargets',
+        ...descriptor,
+        queries: [query],
+      });
+
+      const abort = () => operation.cancel();
+      tile.abortController.signal.addEventListener('abort', abort, { once: true });
+
+      const reply = await operation.promise.finally(() => {
+        tile.abortController.signal.removeEventListener('abort', abort);
+      });
+
+      if (!tile.alive || reply.kind !== 'featureTargets') {
+        return undefined;
+      }
+
+      const matches = reply.results[0]?.matches;
+      if (matches === undefined || matches.length === 0) {
+        return undefined;
+      }
+
+      const scopedComponent = target.component;
+      if (scopedComponent !== undefined && !tile.compByIndex.has(scopedComponent)) {
+        return undefined;
+      }
+
+      const scopedGeometry =
+        scopedComponent === undefined ? target.geometry : tile.compByIndex.get(scopedComponent)!.geometry;
+
+      for (const match of matches) {
+        if (match.setKind === 1) {
+          if (scopedComponent !== undefined) {
+            addComponent(scopedComponent);
+          } else {
+            for (const component of match.constantComponents) {
+              addComponent(component);
+            }
+          }
+          continue;
+        }
+
+        const key =
+          scopedComponent === undefined
+            ? `t:${match.set}:${match.localId}`
+            : `c:${scopedComponent}:${match.set}:${match.localId}`;
+
+        features.set(key, {
+          set: match.set,
+          localCount: match.localCount,
+          constantComponents: match.constantComponents,
+          constantGeometries: match.constantGeometries,
+          pagedGeometries: match.pagedGeometries,
+          scopedComponent,
+          scopedGeometry,
+        });
+
+        const geometries =
+          scopedGeometry === undefined
+            ? [...match.constantGeometries, ...match.pagedGeometries]
+            : [scopedGeometry];
+
+        for (const geometry of geometries) {
+          const existing = bindings.get(geometry);
+          const styled = tile.styledGeometries.get(geometry);
+          const reserved = tile.destructionBindings.get(geometry);
+
+          // A cluster directory has one feature-binding slot. Publishing a
+          // conflicting set would reinterpret the existing style or transform.
+          if (
+            (existing !== undefined && existing !== match.set) ||
+            (styled !== undefined && !styled.has(match.set)) ||
+            (reserved !== undefined && !reserved.has(match.set))
+          ) {
+            throw new Error(`Conflicting MZFT set for geometry ${geometry}.`);
+          }
+
+          bindings.set(geometry, match.set);
+
+          if (scopedComponent !== undefined) {
+            dirtyComponents.add(scopedComponent);
+          } else {
+            for (const component of tile.compsByGeom.get(geometry) ?? []) {
+              dirtyComponents.add(component);
+            }
+          }
+        }
+      }
+    }
+
+    if (dirtyComponents.size === 0) {
+      return undefined;
+    }
+
+    const prepared: PreparedNaniteDestructionMask = {
+      modelId,
+      registration: tile.reg,
+      components,
+      features,
+      dirtyComponents,
+      bindings,
+    };
+
+    tile.preparedMasks.add(prepared);
+    for (const [geometry, set] of bindings) {
+      tile.destructionBindings.set(geometry, new Set([set]));
+    }
+
+    try {
+      const pages: StyleResidentPageInfo[] = [];
+      for (const geometry of bindings.keys()) {
+        for (const page of tile.reg.getResidentPagesForGeometry(geometry)) {
+          pages.push(page);
+        }
+      }
+
+      if (pages.length !== 0 && !(await this.bindPagesBeforePublish(modelId, pages))) {
+        this.releasePreparedDestructionMasks(prepared);
+        return undefined;
+      }
+
+      if (!tile.alive || !this._areDestructionPagesBound(tile, prepared)) {
+        this.releasePreparedDestructionMasks(prepared);
+        return undefined;
+      }
+
+      return prepared;
+    } catch (error) {
+      this.releasePreparedDestructionMasks(prepared);
+      throw error;
+    }
+  }
+
+  private _areDestructionPagesBound(tile: TileStyleRecord, prepared: PreparedNaniteDestructionMask): boolean {
+    for (const [geometry, set] of prepared.bindings) {
+      const styled = tile.styledGeometries.get(geometry);
+      if (styled !== undefined && !styled.has(set)) {
+        return false;
+      }
+
+      for (const page of tile.reg.getResidentPagesForGeometry(geometry)) {
+        const key = pageBindingKey(page.isFine, geometry, page.pageIndex, set);
+        const bound = tile.boundPages.get(key);
+        if (bound === undefined || bound.clusterSlots !== page.clusterSlots || bound.handle !== page.handle) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  applyPreparedDestructionMasks(
+    prepared: PreparedNaniteDestructionMask,
+    masked: boolean
+  ): StyleMutationOutcome {
+    const tile = this._tilesByModel.get(prepared.modelId);
+    if (tile === undefined || !tile.alive || tile.reg !== prepared.registration) {
+      if (masked) {
+        throw new Error('Destruction tile was retired before frame commit.');
+      }
+      return EMPTY_DESTRUCTION_OUTCOME;
+    }
+
+    if (masked && !this._areDestructionPagesBound(tile, prepared)) {
+      throw new Error('Destruction feature bindings changed before frame commit.');
+    }
+
+    for (const component of prepared.components) {
+      if (masked) {
+        tile.destroyedComponents.add(component);
+      } else {
+        tile.destroyedComponents.delete(component);
+      }
+    }
+
+    for (const [key, bucket] of prepared.features) {
+      if (masked) {
+        tile.destroyedFeatures.set(key, bucket);
+      } else {
+        tile.destroyedFeatures.delete(key);
+      }
+    }
+
+    const outcome = this._commitTileChangesSync(tile, prepared.dirtyComponents);
+    if (masked && !outcome.occlusionDirty && !outcome.outlineDirty && outcome.styleDirty) {
+      return { ...outcome, glassOnlyDestruction: true };
+    }
+    return outcome;
+  }
+
+  applyDestructionMasksDirect(
+    prepared: PreparedNaniteDestructionMask,
+    masked: boolean
+  ): StyleMutationOutcome {
+    return this.applyPreparedDestructionMasks(prepared, masked);
+  }
+
+  async setDestructionMasks(
+    modelId: number,
+    targets: readonly NormalizedModelStyleTarget[],
+    masked: boolean
+  ): Promise<StyleMutationOutcome> {
+    const prepared = await this.prepareDestructionMasks(modelId, targets);
+    if (prepared === undefined) {
+      return EMPTY_DESTRUCTION_OUTCOME;
+    }
+
+    try {
+      return this.applyPreparedDestructionMasks(prepared, masked);
+    } finally {
+      this.releasePreparedDestructionMasks(prepared);
+    }
+  }
+
+  clearDestructionMasks(modelId: number): StyleMutationOutcome {
+    const tile = this._tilesByModel.get(modelId);
+    if (
+      tile === undefined ||
+      !tile.alive ||
+      (tile.destroyedComponents.size === 0 && tile.destroyedFeatures.size === 0)
+    ) {
+      return EMPTY_DESTRUCTION_OUTCOME;
+    }
+
+    tile.destroyedComponents.clear();
+    tile.destroyedFeatures.clear();
+
+    return this._commitTileChangesSync(tile, new Set(tile.compByIndex.keys()));
+  }
+
+  releasePreparedDestructionMasks(prepared: PreparedNaniteDestructionMask): void {
+    const tile = this._tilesByModel.get(prepared.modelId);
+    if (tile === undefined || tile.reg !== prepared.registration || !tile.preparedMasks.delete(prepared)) {
+      return;
+    }
+
+    for (const geometry of prepared.bindings.keys()) {
+      let retained = false;
+      for (const other of tile.preparedMasks) {
+        if (other.bindings.has(geometry)) {
+          retained = true;
+          break;
+        }
+      }
+      if (!retained) {
+        tile.destructionBindings.delete(geometry);
+      }
+    }
+
+    this._releaseUnusedFeatureBindings(tile);
+  }
+
   hasModel(modelId: number): boolean {
     return this._tilesByModel.has(modelId);
   }
 
   /** Enable, update, or disable GPU explode effect across mounted Nanite tiles (O(1) fast path while animating). */
-  async setExplodeEffect(
-    options: NormalizedModelExplodeOptions | undefined
-  ): Promise<StyleMutationOutcome> {
+  async setExplodeEffect(options: NormalizedModelExplodeOptions | undefined): Promise<StyleMutationOutcome> {
     this._explode = options;
     return this._reconcileGlobalTransformState();
   }
@@ -517,6 +837,7 @@ export class NaniteStyleController {
     let occlusionDirty = false;
     let outlineDirty = false;
     let styleDirty = false;
+    let reselectOnly = false;
 
     const tilesToCommit: TileStyleRecord[] = [];
     const tilesNeedingWarmup: TileStyleRecord[] = [];
@@ -527,7 +848,8 @@ export class NaniteStyleController {
       const wantsCustom = this._doesCustomProgramCoverModel(tile.reg.modelId);
       const wantsExplode = !wantsCustom && this._doesExplodeCoverModel(tile.reg.modelId);
       const hasManual = this._hasTileManualTransforms(tile);
-      const nextActive = (wantsCustom || wantsExplode || hasManual) && tile.reg.featureDescriptor !== undefined;
+      const nextActive =
+        (wantsCustom || wantsExplode || hasManual) && tile.reg.featureDescriptor !== undefined;
       const nextExplodeActive = nextActive && wantsExplode;
       if (nextActive === tile.transformActive && nextExplodeActive === tile.explodeActive) {
         if (nextActive) {
@@ -661,6 +983,10 @@ export class NaniteStyleController {
       modelPatch: undefined,
       componentPatches: new Map(),
       featurePatches: new Map(),
+      destroyedComponents: new Set(),
+      destroyedFeatures: new Map(),
+      preparedMasks: new Set(),
+      destructionBindings: new Map(),
       compGpu: new Map(),
       sharedMaps: new Map(),
       styledGeometries: new Map(),
@@ -844,11 +1170,11 @@ export class NaniteStyleController {
       }
 
       const scopedComp =
-        target.component !== undefined && tile.compByIndex.has(target.component) ? target.component : undefined;
+        target.component !== undefined && tile.compByIndex.has(target.component)
+          ? target.component
+          : undefined;
       const scopedGeom =
-        scopedComp !== undefined
-          ? tile.compByIndex.get(scopedComp)!.geometry
-          : target.geometry;
+        scopedComp !== undefined ? tile.compByIndex.get(scopedComp)!.geometry : target.geometry;
 
       for (const m of matches) {
         if (m.setKind === 1) {
@@ -870,9 +1196,7 @@ export class NaniteStyleController {
         }
 
         const key =
-          scopedComp !== undefined
-            ? `c:${scopedComp}:${m.set}:${m.localId}`
-            : `t:${m.set}:${m.localId}`;
+          scopedComp !== undefined ? `c:${scopedComp}:${m.set}:${m.localId}` : `t:${m.set}:${m.localId}`;
         const existing = tile.featurePatches.get(key);
         const nextLayer = applyPatchToLayer(existing?.patch, style);
         if (nextLayer === undefined) {
@@ -931,11 +1255,7 @@ export class NaniteStyleController {
         targets.map((target) => ({ target, style: null }))
       );
     }
-    if (
-      tile.modelPatch === undefined &&
-      tile.componentPatches.size === 0 &&
-      tile.featurePatches.size === 0
-    ) {
+    if (tile.modelPatch === undefined && tile.componentPatches.size === 0 && tile.featurePatches.size === 0) {
       return { occlusionDirty: false, outlineDirty: false, styleDirty: false };
     }
     tile.modelPatch = undefined;
@@ -1020,7 +1340,7 @@ export class NaniteStyleController {
     if (tile === undefined || !tile.alive || tile.reg.featureDescriptor === undefined) {
       return false;
     }
-    const sets = tile.styledGeometries.get(geometry);
+    const sets = tile.styledGeometries.get(geometry) ?? tile.destructionBindings.get(geometry);
     return sets !== undefined && sets.size > 0;
   }
 
@@ -1055,7 +1375,7 @@ export class NaniteStyleController {
       if (p.handle !== undefined && !this._pagePool.isPageAlive(p.handle)) {
         return false;
       }
-      const sets = tile.styledGeometries.get(p.geometry);
+      const sets = tile.styledGeometries.get(p.geometry) ?? tile.destructionBindings.get(p.geometry);
       if (sets === undefined || sets.size === 0) {
         continue;
       }
@@ -1118,7 +1438,7 @@ export class NaniteStyleController {
     if (handle !== undefined && !this._pagePool.isPageAlive(handle)) {
       return;
     }
-    const sets = tile.styledGeometries.get(geometry);
+    const sets = tile.styledGeometries.get(geometry) ?? tile.destructionBindings.get(geometry);
     if (sets === undefined || sets.size === 0) {
       return;
     }
@@ -1185,18 +1505,12 @@ export class NaniteStyleController {
     tile: TileStyleRecord,
     dirtyComponents: ReadonlySet<number>
   ): Promise<StyleMutationOutcome> {
-    const frameSerial = this._getNextFrameSerial();
-    let occlusionDirty = false;
-    let outlineDirty = false;
-    let styleDirty = false;
-
-    const effectiveDirty = new Set<number>(dirtyComponents);
-
     // 0. Reconcile per-feature GPU transform table (custom program, explode, and explicit per-feature manual overrides).
     const wantsCustom = this._doesCustomProgramCoverModel(tile.reg.modelId);
     const wantsExplode = !wantsCustom && this._doesExplodeCoverModel(tile.reg.modelId);
     const hasManual = this._hasTileManualTransforms(tile);
-    const wantsTransform = (wantsCustom || wantsExplode || hasManual) && tile.reg.featureDescriptor !== undefined;
+    const wantsTransform =
+      (wantsCustom || wantsExplode || hasManual) && tile.reg.featureDescriptor !== undefined;
 
     if (wantsTransform && tile.allCatalog === undefined) {
       await this._ensureAllCatalog(tile);
@@ -1204,7 +1518,12 @@ export class NaniteStyleController {
         return { occlusionDirty: false, outlineDirty: false, styleDirty: false };
       }
     }
-    if (wantsTransform && tile.allCatalog !== null && tile.allCatalog !== undefined && this._transformPass === undefined) {
+    if (
+      wantsTransform &&
+      tile.allCatalog !== null &&
+      tile.allCatalog !== undefined &&
+      this._transformPass === undefined
+    ) {
       if (this._ensureTransformPass !== undefined) {
         this._transformPass = await this._ensureTransformPass();
         if (!tile.alive) {
@@ -1212,6 +1531,25 @@ export class NaniteStyleController {
         }
       }
     }
+
+    const outcome = this._commitTileChangesSync(tile, dirtyComponents);
+    return this._bindStyledResidentPages(tile, outcome);
+  }
+
+  /**
+   * Publish already-prepared style state. Destruction transactions enter here
+   * directly, before the Scene and style pools flush into the frame encoder.
+   */
+  private _commitTileChangesSync(
+    tile: TileStyleRecord,
+    dirtyComponents: ReadonlySet<number>
+  ): StyleMutationOutcome {
+    const frameSerial = this._getNextFrameSerial();
+    let occlusionDirty = false;
+    let outlineDirty = false;
+    let styleDirty = false;
+    let reselectOnly = false;
+    const effectiveDirty = new Set<number>(dirtyComponents);
 
     // Re-evaluate live custom/explode/manual demand after awaits so a concurrent disable/clear is never overwritten.
     const liveWantsCustom = this._doesCustomProgramCoverModel(tile.reg.modelId);
@@ -1284,7 +1622,10 @@ export class NaniteStyleController {
             for (let i = 1; i < compIndices.length; i++) {
               const compIdx = compIndices[i]!;
               const binding = tile.compByIndex.get(compIdx);
-              if (binding !== undefined && !matricesNearlyEqual(repBinding.modelMatrix, binding.modelMatrix)) {
+              if (
+                binding !== undefined &&
+                !matricesNearlyEqual(repBinding.modelMatrix, binding.modelMatrix)
+              ) {
                 plannedVirtuals.push({
                   component: compIdx,
                   geometry: geom,
@@ -1645,8 +1986,17 @@ export class NaniteStyleController {
     const tileWideBySet = new Map<number, Map<number, FeaturePatchBucket>>();
     const compScopedByComp = new Map<number, Map<string, FeaturePatchBucket>>();
 
-    for (const [key, bucket] of tile.featurePatches.entries()) {
-      if (!hasAnyResolvedOverride(bucket.patch)) {
+    const visualBuckets =
+      tile.destroyedFeatures.size === 0 ? tile.featurePatches : new Map(tile.featurePatches);
+
+    for (const [key, mask] of tile.destroyedFeatures) {
+      if (!visualBuckets.has(key)) {
+        visualBuckets.set(key, { ...mask, patch: {} });
+      }
+    }
+
+    for (const [key, bucket] of visualBuckets) {
+      if (!tile.destroyedFeatures.has(key) && !hasAnyResolvedOverride(bucket.patch)) {
         continue;
       }
       const localId = Number(key.split(':').at(-1));
@@ -1715,11 +2065,14 @@ export class NaniteStyleController {
       }
       // Write / update active localIds (merged with modelPatch).
       for (const [localId, bucket] of localMap) {
-        const merged = mergeLayers(tile.modelPatch, undefined, bucket.patch);
+        const merged: ResolvedGpuStyle = {
+          ...mergeLayers(tile.modelPatch, undefined, bucket.patch),
+          destroyed: tile.destroyedFeatures.has(`t:${set}:${localId}`),
+        };
         let entry = shared.entries.get(localId);
         const prevOutline = entry?.outlineGroupId ?? 0;
         const nextOutline =
-          merged.outline !== undefined && merged.show !== false
+          merged.outline !== undefined && merged.show !== false && !merged.destroyed
             ? this._pool.acquireOutlineGroup(merged.outline)
             : 0;
         if (prevOutline > 0) {
@@ -1794,7 +2147,23 @@ export class NaniteStyleController {
         }
       }
 
-      const instStyle = mergeLayers(tile.modelPatch, compPatch);
+      const componentDestroyed = tile.destroyedComponents.has(compIdx);
+
+      if (activeSet !== undefined && tile.destroyedFeatures.size !== 0) {
+        for (const [localId, resolved] of effectiveFeatures) {
+          if (
+            tile.destroyedFeatures.has(`t:${activeSet}:${localId}`) ||
+            tile.destroyedFeatures.has(`c:${compIdx}:${activeSet}:${localId}`)
+          ) {
+            effectiveFeatures.set(localId, { ...resolved, destroyed: true });
+          }
+        }
+      }
+
+      const instStyle: ResolvedGpuStyle = {
+        ...mergeLayers(tile.modelPatch, compPatch),
+        destroyed: componentDestroyed,
+      };
       const hasInstOverride = hasAnyResolvedOverride(instStyle);
       const hasFeatureOverride = effectiveFeatures.size > 0;
 
@@ -1871,7 +2240,7 @@ export class NaniteStyleController {
       // 2a. Update instance-level StyleRecord.
       const prevInstOutline = state.instOutlineGroupId;
       const nextInstOutline =
-        instStyle.outline !== undefined && instStyle.show !== false
+        instStyle.outline !== undefined && instStyle.show !== false && !instStyle.destroyed
           ? this._pool.acquireOutlineGroup(instStyle.outline)
           : 0;
       if (prevInstOutline > 0) {
@@ -1893,7 +2262,9 @@ export class NaniteStyleController {
       const extraPlacement = tile.extraPlacementTransforms.get(compIdx);
       const virtualPlacement = tile.virtualPlacementTransforms.get(compIdx);
       const compTransformTableWord =
-        extraPlacement !== undefined ? extraPlacement.transformTableWordOffset : tile.transformTableWordOffset;
+        extraPlacement !== undefined
+          ? extraPlacement.transformTableWordOffset
+          : tile.transformTableWordOffset;
       const compTransformFlags =
         virtualPlacement !== undefined
           ? (0x80000000 | (virtualPlacement.virtualLocalId & 0x7fffffff)) >>> 0
@@ -1933,7 +2304,7 @@ export class NaniteStyleController {
             let entry = state.ownStyleEntries.get(localId);
             const prevG = entry?.outlineGroupId ?? 0;
             const nextG =
-              resolved.outline !== undefined && resolved.show !== false
+              resolved.outline !== undefined && resolved.show !== false && !resolved.destroyed
                 ? this._pool.acquireOutlineGroup(resolved.outline)
                 : 0;
             if (prevG > 0) {
@@ -1992,7 +2363,8 @@ export class NaniteStyleController {
 
       // 2c. Derive instance-level routing flags (blend, alphaZero, mixedTranslucent, visibility, outline/X-Ray).
       const baseEffAlpha = instStyle.alpha ?? (binding.baseBlend ? binding.baseAlpha : 1.0);
-      const instBlend = instStyle.alpha !== undefined ? baseEffAlpha > 0 && baseEffAlpha < 1 : binding.baseBlend;
+      const instBlend =
+        instStyle.alpha !== undefined ? baseEffAlpha > 0 && baseEffAlpha < 1 : binding.baseBlend;
       const instAlphaZero = baseEffAlpha <= 0;
       let anyFeatureVisible = false;
       let anyFeatureOpaque = false;
@@ -2002,7 +2374,7 @@ export class NaniteStyleController {
       let anyOutlineXray = nextInstOutline > 0 && instStyle.outline?.xray === true;
 
       for (const resolved of effectiveFeatures.values()) {
-        const fShow = resolved.show !== false;
+        const fShow = resolved.show !== false && !resolved.destroyed;
         const fAlpha = resolved.alpha ?? baseEffAlpha;
         if (!fShow || fAlpha <= 0) {
           anyFeatureHiddenOrZero = true;
@@ -2022,7 +2394,7 @@ export class NaniteStyleController {
         }
       }
 
-      const effectiveVisible = instStyle.show !== false || anyFeatureVisible;
+      const effectiveVisible = !componentDestroyed && (instStyle.show !== false || anyFeatureVisible);
       const mixedTranslucent =
         hasFeatureOverride &&
         ((!instBlend && anyFeatureGlass) ||
@@ -2036,8 +2408,26 @@ export class NaniteStyleController {
       const hasTileExplode = hasTileTransform && liveWantsExplode;
       const hasTileDynNodeBounds =
         hasTileTransform && extraPlacement === undefined && tile.precomputedBounds?.hasNodeRefit === true;
-      // Any feature-level show/alpha/transform mutation or instance visibility/opacity boundary crossing invalidates HZB/Vis cache.
-      if (
+      // Pure translucent glass components never write to opaqueDepth or the opaque HZB pyramid,
+      // so masking individual torn glass panes does not invalidate opaque cluster occlusion.
+      const isPureGlassOnlyChange =
+        binding.baseBlend &&
+        instBlend &&
+        state.lastBlend &&
+        !mixedTranslucent &&
+        !state.lastMixed &&
+        state.lastAlphaZero === instAlphaZero &&
+        !hasTileTransform &&
+        !state.lastHasFeatureTransform &&
+        !hasTileExplode &&
+        !state.lastHasExplodeTransform &&
+        !hasTileDynNodeBounds &&
+        !state.lastHasDynNodeBounds;
+      if (isPureGlassOnlyChange) {
+        if (prevEffectiveVis !== effectiveVisible) {
+          reselectOnly = true;
+        }
+      } else if (
         prevEffectiveVis !== effectiveVisible ||
         state.lastBlend !== instBlend ||
         state.lastAlphaZero !== instAlphaZero ||
@@ -2094,22 +2484,8 @@ export class NaniteStyleController {
       }
     }
 
-    // 3. Release bound MZFT pages for geometries that no longer have any feature-level styles or transforms.
-    for (const [key, bound] of Array.from(tile.boundPages.entries())) {
-      if (!tile.styledGeometries.get(bound.geometry)?.has(bound.set)) {
-        const clears = Array.from(bound.clusterSlots, (slot) => ({
-          slot,
-          featureMeta: 0,
-          featureDataByteOffset: 0,
-        }));
-        this._pagePool.writeClusterFeatureBindings(clears, bound.handle);
-        for (const span of bound.spans) {
-          this._pool.freeSpan(span.word, span.length);
-        }
-        tile.boundPages.delete(key);
-        tile.reducedPages.delete(key);
-      }
-    }
+    // 3. Release bound MZFT pages for geometries that no longer have any feature-level styles, transforms, or destruction reservations.
+    this._releaseUnusedFeatureBindings(tile);
 
     // 3b. Enqueue any already-bound MZFT pages that haven't been reduced into featureBounds yet.
     if (tile.transformActive && this._transformPass !== undefined) {
@@ -2121,6 +2497,41 @@ export class NaniteStyleController {
         }
       }
     }
+
+    return { occlusionDirty, outlineDirty, styleDirty, ...(reselectOnly ? { reselectOnly: true } : {}) };
+  }
+
+  private _releaseUnusedFeatureBindings(tile: TileStyleRecord): void {
+    for (const [key, bound] of tile.boundPages) {
+      if (
+        tile.styledGeometries.get(bound.geometry)?.has(bound.set) ||
+        tile.destructionBindings.get(bound.geometry)?.has(bound.set)
+      ) {
+        continue;
+      }
+
+      const clears = Array.from(bound.clusterSlots, (slot) => ({
+        slot,
+        featureMeta: 0,
+        featureDataByteOffset: 0,
+      }));
+
+      this._pagePool.writeClusterFeatureBindings(clears, bound.handle);
+
+      for (const span of bound.spans) {
+        this._pool.freeSpan(span.word, span.length);
+      }
+
+      tile.boundPages.delete(key);
+      tile.reducedPages.delete(key);
+    }
+  }
+
+  private async _bindStyledResidentPages(
+    tile: TileStyleRecord,
+    outcome: StyleMutationOutcome
+  ): Promise<StyleMutationOutcome> {
+    let { occlusionDirty, outlineDirty, styleDirty } = outcome;
 
     // 4. Fetch & bind MZFT page data for all currently resident pages of styled geometries (await so caller sees immediate visual effect!).
     if (tile.reg.featureDescriptor !== undefined && tile.styledGeometries.size > 0) {
@@ -2173,7 +2584,12 @@ export class NaniteStyleController {
       }
     }
 
-    return { occlusionDirty, outlineDirty, styleDirty };
+    return {
+      occlusionDirty,
+      outlineDirty,
+      styleDirty,
+      ...(outcome.reselectOnly ? { reselectOnly: true } : {}),
+    };
   }
 
   private async _prefetchExplodeFeaturePages(tile: TileStyleRecord): Promise<void> {
@@ -2336,7 +2752,12 @@ export class NaniteStyleController {
         allowedPrefetchSet !== undefined &&
         req.sel.set === allowedPrefetchSet &&
         this._doesGlobalTransformCoverModel(tile.reg.modelId);
-      if (!tile.alive || (!allowedByPrefetch && !tile.styledGeometries.get(req.sel.geometry)?.has(req.sel.set))) {
+      if (
+        !tile.alive ||
+        (!allowedByPrefetch &&
+          !tile.styledGeometries.get(req.sel.geometry)?.has(req.sel.set) &&
+          !tile.destructionBindings.get(req.sel.geometry)?.has(req.sel.set))
+      ) {
         continue;
       }
       // Strictly verify exact physical page identity before writing GPU clusterDirectory or arena spans.
@@ -2369,11 +2790,7 @@ export class NaniteStyleController {
       if (decoded.bytes !== undefined) {
         let clusterMap: Map<number, import('./NaniteFeatureStylePool.js').DecodedClusterFeatureBinding>;
         try {
-          clusterMap = this._pool.ingestDecodedMzftPage(
-            decoded.bytes,
-            decoded.version,
-            decoded.localCount
-          );
+          clusterMap = this._pool.ingestDecodedMzftPage(decoded.bytes, decoded.version, decoded.localCount);
         } catch {
           failedAny = true;
           continue;
@@ -2458,7 +2875,7 @@ export class NaniteStyleController {
     // hide/transparency patches that can open new holes in existing occluders. Pure transform/explode
     // page binds keep Two-Pass HZB history intact and only trigger a lightweight reselect so newly
     // bound clusters adopt their exact feature matrices without stalling HZB or TAA convergence.
-    let tileHasHolePatches = false;
+    let tileHasHolePatches = tile.destroyedFeatures.size !== 0;
     if (notifyAsync && boundAny) {
       for (const bucket of tile.featurePatches.values()) {
         if (bucket.patch.show === false || (bucket.patch.alpha !== undefined && bucket.patch.alpha < 1)) {
@@ -2619,7 +3036,10 @@ export class NaniteStyleController {
           ) {
             constantGeometryLocalIds = new Map<number, number>();
             for (let i = 0; i < primary.constantGeometries.length; i++) {
-              constantGeometryLocalIds.set(primary.constantGeometries[i]!, primary.constantGeometryLocalIds[i]!);
+              constantGeometryLocalIds.set(
+                primary.constantGeometries[i]!,
+                primary.constantGeometryLocalIds[i]!
+              );
             }
           }
           tile.allCatalog = {

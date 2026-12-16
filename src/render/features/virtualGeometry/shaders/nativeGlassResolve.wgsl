@@ -42,7 +42,8 @@ fn unpackPremul(rg: u32, ba: u32) -> vec4f {
   let bank0Cap = arrayLength(&nodes0);
   let n0 = loadNode(link - 1u, bank0Cap);
   link = n0.next;
-  var nearestDepth = n0.depth;
+  var hasDynamic = n0.depth < 0.0;
+  var nearestDepth = abs(n0.depth);
   var result = vec4f(0.0);
 
   if (link == 0u) {
@@ -50,44 +51,49 @@ fn unpackPremul(rg: u32, ba: u32) -> vec4f {
   } else {
     let n1 = loadNode(link - 1u, bank0Cap);
     link = n1.next;
+    hasDynamic = hasDynamic || (n1.depth < 0.0);
+    let d0 = abs(n0.depth);
+    let d1 = abs(n1.depth);
     if (link == 0u) {
       let c0 = unpackPremul(n0.rg, n0.ba);
       let c1 = unpackPremul(n1.rg, n1.ba);
-      if (n0.depth >= n1.depth) {
+      if (d0 >= d1) {
         result = over(c0, c1);
-        nearestDepth = n0.depth;
+        nearestDepth = d0;
       } else {
         result = over(c1, c0);
-        nearestDepth = n1.depth;
+        nearestDepth = d1;
       }
     } else {
       let n2 = loadNode(link - 1u, bank0Cap);
       link = n2.next;
+      hasDynamic = hasDynamic || (n2.depth < 0.0);
       if (link == 0u) {
         // 3-layer register-only sorting network (nearest = largest Reverse-Z depth).
         var a = n0;
         var b = n1;
         var c = n2;
-        if (b.depth > a.depth) { let t = a; a = b; b = t; }
-        if (c.depth > b.depth) { let t = b; b = c; c = t; }
-        if (b.depth > a.depth) { let t = a; a = b; b = t; }
-        nearestDepth = a.depth;
+        if (abs(b.depth) > abs(a.depth)) { let t = a; a = b; b = t; }
+        if (abs(c.depth) > abs(b.depth)) { let t = b; b = c; c = t; }
+        if (abs(b.depth) > abs(a.depth)) { let t = a; a = b; b = t; }
+        nearestDepth = abs(a.depth);
         result = over(unpackPremul(a.rg, a.ba), over(unpackPremul(b.rg, b.ba), unpackPremul(c.rg, c.ba)));
       } else {
         let n3 = loadNode(link - 1u, bank0Cap);
         link = n3.next;
+        hasDynamic = hasDynamic || (n3.depth < 0.0);
         // 4-layer register-only sorting network (5 compare-swaps).
         var a = n0;
         var b = n1;
         var c = n2;
         var d = n3;
-        if (b.depth > a.depth) { let t = a; a = b; b = t; }
-        if (d.depth > c.depth) { let t = c; c = d; d = t; }
-        if (c.depth > a.depth) { let t = a; a = c; c = t; }
-        if (d.depth > b.depth) { let t = b; b = d; d = t; }
-        if (c.depth > b.depth) { let t = b; b = c; c = t; }
+        if (abs(b.depth) > abs(a.depth)) { let t = a; a = b; b = t; }
+        if (abs(d.depth) > abs(c.depth)) { let t = c; c = d; d = t; }
+        if (abs(c.depth) > abs(a.depth)) { let t = a; a = c; c = t; }
+        if (abs(d.depth) > abs(b.depth)) { let t = b; b = d; d = t; }
+        if (abs(c.depth) > abs(b.depth)) { let t = b; b = c; c = t; }
         if (link == 0u) {
-          nearestDepth = a.depth;
+          nearestDepth = abs(a.depth);
           let back2 = over(unpackPremul(c.rg, c.ba), unpackPremul(d.rg, d.ba));
           result = over(unpackPremul(a.rg, a.ba), over(unpackPremul(b.rg, b.ba), back2));
         } else {
@@ -96,10 +102,10 @@ fn unpackPremul(rg: u32, ba: u32) -> vec4f {
           var depths: array<f32, 8>;
           var packedRg: array<u32, 8>;
           var packedBa: array<u32, 8>;
-          depths[0] = a.depth; packedRg[0] = a.rg; packedBa[0] = a.ba;
-          depths[1] = b.depth; packedRg[1] = b.rg; packedBa[1] = b.ba;
-          depths[2] = c.depth; packedRg[2] = c.rg; packedBa[2] = c.ba;
-          depths[3] = d.depth; packedRg[3] = d.rg; packedBa[3] = d.ba;
+          depths[0] = abs(a.depth); packedRg[0] = a.rg; packedBa[0] = a.ba;
+          depths[1] = abs(b.depth); packedRg[1] = b.rg; packedBa[1] = b.ba;
+          depths[2] = abs(c.depth); packedRg[2] = c.rg; packedBa[2] = c.ba;
+          depths[3] = abs(d.depth); packedRg[3] = d.rg; packedBa[3] = d.ba;
           var count = 4u;
           var tailColorSum = vec3f(0.0);
           var tailAlphaSum = 0.0;
@@ -108,8 +114,10 @@ fn unpackPremul(rg: u32, ba: u32) -> vec4f {
           while (link != 0u) {
             let node = loadNode(link - 1u, bank0Cap);
             link = node.next;
+            hasDynamic = hasDynamic || (node.depth < 0.0);
+            let nd = abs(node.depth);
             var insert = count;
-            while (insert > 0u && node.depth > depths[insert - 1u]) {
+            while (insert > 0u && nd > depths[insert - 1u]) {
               insert--;
             }
             if (count == 8u && insert == 8u) {
@@ -132,7 +140,7 @@ fn unpackPremul(rg: u32, ba: u32) -> vec4f {
               packedBa[j] = packedBa[j - 1u];
               j--;
             }
-            depths[insert] = node.depth;
+            depths[insert] = nd;
             packedRg[insert] = node.rg;
             packedBa[insert] = node.ba;
             if (count < 8u) {
@@ -153,6 +161,9 @@ fn unpackPremul(rg: u32, ba: u32) -> vec4f {
         }
       }
     }
+  }
+  if (hasDynamic) {
+    nearestDepth = -nearestDepth;
   }
   return /*TEMPORAL_RETURN_BEGIN*/result/*TEMPORAL_RETURN_END*/;
 }

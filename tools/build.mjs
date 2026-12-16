@@ -3,6 +3,7 @@ import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { projectRoot, readProjectConfig, runNode } from './projectTools.mjs';
+import { ensureRigidBodyWasm } from './buildWasm.mjs';
 
 /**
  * Build the public module and both real Worker entry graphs, then verify their boundaries.
@@ -147,6 +148,7 @@ export async function main(configPath) {
   }
   const metadataPath = resolve(projectRoot, config.build.metadataPath);
   outputs.push(...(await copyCloudAssets(config.build.outputDirectory)));
+  outputs.push(await ensureRigidBodyWasm(config.build.outputDirectory));
   await mkdir(dirname(metadataPath), { recursive: true });
   await writeFile(
     metadataPath,

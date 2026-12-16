@@ -10,7 +10,14 @@ import {
   type FeatureFractureOptions,
   type FeatureFractureResult,
   type FeatureFractureRuntimeSnapshot,
+  type FracturePhysicsBackendMode,
 } from '../shared/protocol/FeatureFractureProtocol.js';
+import {
+  readImpactFractureConfig,
+  readPhysicsFieldDesc,
+  type ImpactFractureOptions,
+  type PhysicsFieldOptions,
+} from '../shared/fields/FieldTypes.js';
 import {
   readModelExplodeOptions,
   readModelFeatureStyleEntries,
@@ -23,6 +30,7 @@ import { FeatureTransformProgramHandle } from './FeatureTransformProgramHandle.j
 import { ModelHandle } from './ModelHandle.js';
 import type { SceneWorkerClient } from './bridge/SceneWorkerClient.js';
 import type { ResourceCacheHandle } from './ResourceCacheHandle.js';
+import type { MaterialPhysicsRegistryHandle } from './physics/MaterialPhysicsRegistryHandle.js';
 
 /** Main-side object identities and local loading signals; model bytes, preparation and GPU owners are remote. */
 export class ModelCollectionHandle {
@@ -38,11 +46,20 @@ export class ModelCollectionHandle {
    */
   constructor(
     bridge: SceneWorkerClient,
-    private readonly _cache: ResourceCacheHandle
+    private readonly _cache: ResourceCacheHandle,
+    private readonly _materialPhysics?: MaterialPhysicsRegistryHandle
   ) {
     this._bridge = bridge;
+    if (_materialPhysics !== undefined) {
+      this._knownDestructionMaterials = _materialPhysics;
+    }
     bridge.addEventListener('modelState', this._onState);
     bridge.addEventListener('error', this._onError);
+  }
+  /** Synchronously return all currently registered `ModelHandle` instances in this scene. */
+  list(): readonly ModelHandle[] {
+    this._bridge.requireLive();
+    return Object.freeze(Array.from(this._models.values()));
   }
   /**
    * @param options Cesium-shaped URL/affine matrix/scale/show and optional main-local signal.
@@ -56,9 +73,12 @@ export class ModelCollectionHandle {
   /** @internal All asset groups use this collection for model identities and events. */
   async addToGroup(options: ModelOptions, group: AssetLoaderGroup): Promise<ModelHandle> {
     this._bridge.requireLive();
-    const { configuration, signal } = readModelOptions(
+    const { configuration, signal, materialPhysics } = readModelOptions(
       options?.cache === undefined ? options : { ...options, cache: this._cache.policyId(options.cache) }
     );
+    if (materialPhysics !== undefined && this._materialPhysics !== undefined) {
+      this._materialPhysics.assertModelAssignmentValid(materialPhysics);
+    }
     if (signal?.aborted) {
       throw new DOMException('Model loading was aborted.', 'AbortError');
     }
@@ -68,7 +88,8 @@ export class ModelCollectionHandle {
       { id, status: 'loading', revision: 0, ...configuration },
       signal,
       this._remove,
-      (opts) => this.createFeatureTransformProgram({ ...opts, modelIds: [id] })
+      (opts) => this.createFeatureTransformProgram({ ...opts, modelIds: [id] }),
+      this._materialPhysics
     );
     this._models.set(id, handle);
     try {
@@ -79,6 +100,9 @@ export class ModelCollectionHandle {
         ...(group.id === 0 ? {} : { group }),
       });
       handle.adopt(snapshot);
+      if (materialPhysics !== undefined && this._materialPhysics !== undefined) {
+        await this._materialPhysics.setModelMaterialPhysics(id, materialPhysics);
+      }
       return handle;
     } catch (error) {
       this._models.delete(id);
@@ -159,6 +183,13 @@ export class ModelCollectionHandle {
     this._programs.set(id, handle);
     return handle;
   }
+  private _knownDestructionMaterials: { has(id: string): boolean } | undefined;
+
+  /** @internal Connect destruction material registry so `fractureAt` / `fractureFeature` validate custom material IDs. */
+  setKnownDestructionMaterials(registry: { has(id: string): boolean } | undefined): void {
+    this._knownDestructionMaterials = registry;
+  }
+
   /**
    * Fracture a specific model feature, primitive, or component target in real time (Resource Worker slicing + GPU rigid-body physics).
    */
@@ -168,7 +199,9 @@ export class ModelCollectionHandle {
   ): Promise<FeatureFractureResult | null> {
     this._bridge.requireLive();
     const normalizedTargets = readModelStyleTargets([target]);
-    const normalizedOptions = readFeatureFractureOptions(options);
+    const normalizedOptions = readFeatureFractureOptions(options, {
+      knownMaterials: this._knownDestructionMaterials,
+    });
     return await this._bridge.fractureModelFeature(normalizedTargets[0]!, normalizedOptions);
   }
   /**
@@ -193,7 +226,9 @@ export class ModelCollectionHandle {
     ) {
       throw new RangeError('fractureAt coordinates u/v must be finite numbers in [0, 1].');
     }
-    const normalizedOptions = readFeatureFractureOptions(options);
+    const normalizedOptions = readFeatureFractureOptions(options, {
+      knownMaterials: this._knownDestructionMaterials,
+    });
     return await this._bridge.fractureModelAt(u, v, normalizedOptions);
   }
   /**
@@ -215,6 +250,52 @@ export class ModelCollectionHandle {
   async inspectFractures(): Promise<FeatureFractureRuntimeSnapshot> {
     this._bridge.requireLive();
     return await this._bridge.inspectModelFractures();
+  }
+  /**
+   * Upsert a live physics field (radial blast, vortex, directional wind, or gravity well)
+   * evaluated directly inside the Resource Worker Rapier3D WASM rigid-body world.
+   */
+  async setPhysicsField(options: PhysicsFieldOptions): Promise<void> {
+    this._bridge.requireLive();
+    const field = readPhysicsFieldDesc(options);
+    await this._bridge.request({ type: 'setPhysicsField', field });
+  }
+  /** Remove one active physics field by id. */
+  async removePhysicsField(fieldId: number): Promise<void> {
+    this._bridge.requireLive();
+    if (!Number.isSafeInteger(fieldId) || fieldId < 1) {
+      throw new RangeError('fieldId must be a positive safe integer.');
+    }
+    await this._bridge.request({ type: 'removePhysicsField', fieldId });
+  }
+  /** Remove all active physics fields. */
+  async clearPhysicsFields(): Promise<void> {
+    this._bridge.requireLive();
+    await this._bridge.request({ type: 'clearPhysicsFields' });
+  }
+  /** Configure impact-driven automatic secondary fracturing thresholds and concurrency budgets. */
+  async setImpactFractureConfig(options?: ImpactFractureOptions): Promise<void> {
+    this._bridge.requireLive();
+    const config = readImpactFractureConfig(options);
+    await this._bridge.request({ type: 'setImpactFractureConfig', config });
+  }
+  /** Set world downward gravity magnitude in m/s² for rigid-body destruction (engine default 9.81). */
+  async setPhysicsGravity(gravity: number): Promise<void> {
+    this._bridge.requireLive();
+    if (typeof gravity !== 'number' || !Number.isFinite(gravity) || gravity < 0 || gravity > 100) {
+      throw new RangeError('gravity must be a finite number in [0, 100] m/s².');
+    }
+    await this._bridge.request({ type: 'setPhysicsGravity', gravity });
+  }
+  /** Switch active destruction physics backend between `'gpu'` (GPU Compute default) and `'wasm-rapier'`. */
+  async setPhysicsBackend(backend: FracturePhysicsBackendMode): Promise<void> {
+    this._bridge.requireLive();
+    if (backend !== 'gpu' && backend !== 'wasm-rapier') {
+      throw new TypeError(
+        `Unsupported physics backend: ${String(backend)}. Expected 'gpu' or 'wasm-rapier'.`
+      );
+    }
+    await this._bridge.request({ type: 'setPhysicsBackend', backend });
   }
   /**
    * @internal
@@ -253,6 +334,7 @@ export class ModelCollectionHandle {
    */
   private readonly _remove = (id: number): void => {
     this._models.delete(id);
+    this._materialPhysics?.onModelDestroyed(id);
   };
   private readonly _removeProgram = (id: number): void => {
     this._programs.delete(id);

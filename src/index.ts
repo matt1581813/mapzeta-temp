@@ -104,10 +104,144 @@ export type {
   ResolvedFracturePattern,
   FractureSurfaceKind,
   FractureSleepState,
+  FracturePhysicsBackendMode,
   FeatureFractureOptions,
   FeatureFractureResult,
   FeatureFractureRuntimeSnapshot,
 } from './shared/protocol/FeatureFractureProtocol.js';
+export {
+  DESTRUCTION_MATERIAL_KINDS,
+  RESOLVED_DESTRUCTION_MATERIALS,
+  DESTRUCTION_MATERIAL_PRESETS,
+  getDestructionMaterialPreset,
+  resolveDestructionMaterial,
+} from './shared/destruction/DestructionMaterialPresets.js';
+export type {
+  DestructionMaterialKind,
+  ResolvedDestructionMaterial,
+  DestructionMaterialPreset,
+} from './shared/destruction/DestructionMaterialPresets.js';
+export { MaterialPhysicsRegistryHandle } from './main/physics/MaterialPhysicsRegistryHandle.js';
+export type { MaterialPhysicsChangeListener } from './main/physics/MaterialPhysicsRegistryHandle.js';
+export {
+  RIGID_BODY_PHYSICS_DOMAIN,
+  isValidMaterialPhysicsDomain,
+  readMaterialPhysicsRef,
+  readModelMaterialPhysicsAssignment,
+  readModelFeatureMaterialPhysicsEntries,
+} from './shared/physics/MaterialPhysicsProtocol.js';
+export type {
+  MaterialPhysicsDomain,
+  RigidBodyMaterialPhysicsProperties,
+  RigidBodyMaterialPhysicsOverrides,
+  RigidBodyMaterialPhysicsDefinition,
+  RigidBodyMaterialPhysicsPatch,
+  RigidBodyMaterialPhysicsSnapshot,
+  MaterialPhysicsDefinition,
+  MaterialPhysicsPatch,
+  MaterialPhysicsSnapshot,
+  MaterialPhysicsDomainPreset,
+  MaterialPhysicsDomainSyncState,
+  MaterialPhysicsDomainRegistration,
+  MaterialPhysicsDomainInfo,
+  MaterialPhysicsDomainHandle,
+  MaterialPhysicsListFilter,
+  InlineMaterialPhysics,
+  MaterialPhysicsRef,
+  ModelMaterialPhysicsAssignment,
+  ModelFeatureMaterialPhysicsEntry,
+  ModelMaterialPhysicsSnapshot,
+  NormalizedMaterialPhysicsRef,
+  NormalizedModelMaterialPhysicsAssignment,
+  NormalizedModelFeatureMaterialPhysicsEntry,
+} from './shared/physics/MaterialPhysicsProtocol.js';
+export {
+  BUILTIN_DESTRUCTION_MATERIAL_IDS,
+  BUILTIN_DESTRUCTION_MATERIALS,
+  GPU_DESTRUCTION_MATERIAL_MAX_SLOTS,
+  deriveDestructionPhysics,
+  isBuiltinDestructionMaterialId,
+  isValidDestructionMaterialId,
+  isValidDestructionMaterialSelector,
+  readDestructionMaterialDefinition,
+  readDestructionMaterialPatch,
+  readDestructionMaterialBindingRule,
+  readDestructionMaterialProfile,
+} from './shared/destruction/DestructionMaterialProtocol.js';
+export type {
+  BuiltinDestructionMaterialId,
+  DestructionMaterialId,
+  DestructionMaterialSelector,
+  DestructionFractureType,
+  DestructionMaterialProperties,
+  DestructionMaterialOverrides,
+  DestructionMaterialDefinition,
+  DestructionMaterialPatch,
+  DestructionMaterialSnapshot,
+  DestructionMaterialBindingTarget,
+  DestructionMaterialBindingRule,
+  SerializedDestructionMaterialBindingRule,
+  DestructionMaterialProfileJson,
+  DestructionMaterialChangeEvent,
+  DestructionGeometryMetrics,
+  DestructionEnvironmentMetrics,
+  DerivedDestructionPhysics,
+} from './shared/destruction/DestructionMaterialProtocol.js';
+export type {
+  DestructionMaterialRegistryHandle,
+  DestructionMaterialChangeListener,
+} from './main/destruction/DestructionMaterialRegistryHandle.js';
+export type {
+  PhysicsFieldKind,
+  PhysicsFieldFalloff,
+  PhysicsFieldCenterSpace,
+  PhysicsFieldOptions,
+  ImpactFractureOptions,
+} from './shared/fields/FieldTypes.js';
+export type {
+  DestructionVolumeShape,
+  DestructionMaterialFilter,
+  DestructionCenterSpace,
+  DestructionVolumeQueryOptions,
+  SpatialFeatureCandidate,
+  BatchFractureVolumeOptions,
+  BatchFractureVolumeResult,
+} from './shared/destruction/DestructionVolumeProtocol.js';
+export {
+  getTornadoEfRating,
+  deriveTornadoPhysicsFromWindSpeed,
+  readMassDestructionOptions,
+  readMassDestructionRuntimePatch,
+} from './shared/destruction/MassDestructionProtocol.js';
+export type {
+  TornadoEfRating,
+  DerivedTornadoPhysics,
+  DestructionGranularity,
+  MassDestructionMaterialFilter,
+  MassDestructionScope,
+  MassDetachmentMode,
+  MassDestructionEffectKind,
+  MassDestructionTargetOptions,
+  MassDestructionDetachmentOptions,
+  MassDestructionPhysicsOptions,
+  MassDestructionShatterOptions,
+  MassDestructionStreamlineOptions,
+  MassDestructionOptions,
+  NormalizedMassDestructionStreamlines,
+  NormalizedMassDestructionOptions,
+  MassDestructionRuntimePatch,
+} from './shared/destruction/MassDestructionProtocol.js';
+export type {
+  ActiveDestructionPreset,
+  DestructionWorldHandle,
+} from './main/destruction/DestructionWorldHandle.js';
+export type {
+  MassDestructionSession,
+  MassDestructionSessionSnapshot,
+} from './main/destruction/presets/MassDestructionPreset.js';
+export type { ArtilleryStrikeOptions } from './main/destruction/presets/ArtilleryStrikePreset.js';
+export type { TornadoStripOptions } from './main/destruction/presets/TornadoStripPreset.js';
+export type { StructuralCollapseOptions } from './main/destruction/presets/StructuralCollapsePreset.js';
 export type {
   ModelColorMode,
   ModelExplodeMode,

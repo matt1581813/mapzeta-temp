@@ -6,19 +6,66 @@ import type {
   FeatureTransformSleepState,
   NormalizedFeatureTransformProgramOptions,
 } from '../../../shared/protocol/FeatureTransformProgramProtocol.js';
-import {
-  readModelFeatureStyleEntries,
-  type NormalizedModelExplodeOptions,
-  type NormalizedModelFeatureStyleEntry,
-  type NormalizedModelStyleTarget,
+import type {
+  NormalizedModelExplodeOptions,
+  NormalizedModelFeatureStyleEntry,
+  NormalizedModelStyleTarget,
 } from '../../../shared/protocol/ModelStyleProtocol.js';
 import type {
   FeatureFractureResult,
   FeatureFractureRuntimeSnapshot,
+  FracturePhysicsBackendMode,
   NormalizedFeatureFractureOptions,
 } from '../../../shared/protocol/FeatureFractureProtocol.js';
+import {
+  getDestructionMaterialPreset,
+  type ResolvedDestructionMaterial,
+} from '../../../shared/destruction/DestructionMaterialPresets.js';
+import {
+  buildResolvedSliceMaterialParams,
+  deriveDestructionPhysics,
+  DestructionMaterialStore,
+  type DestructionMaterialSnapshot,
+  type DestructionMaterialSyncPayload,
+  type ResolvedSliceMaterialParams,
+} from '../../../shared/destruction/DestructionMaterialProtocol.js';
 import type { ScenePickResult } from '../../../shared/data/ScenePick.js';
-import { FeatureFractureRuntime } from '../fracture/FeatureFractureRuntime.js';
+import {
+  FeatureFractureRuntime,
+  type FractureMountDescriptor,
+  type MountedFracture,
+} from '../fracture/FeatureFractureRuntime.js';
+import { RigidBodySimulationClient } from '../rigidBody/RigidBodySimulationClient.js';
+import {
+  computeInsetCoreProxyAabb,
+  StaticColliderSync,
+  type StaticProxyAabb,
+  type StaticProxyModelInput,
+} from '../rigidBody/StaticColliderSync.js';
+import {
+  createSceneAnchorFrame,
+  decodeModelSpatialFeatures,
+  SpatialFeatureIndex,
+  spatialFeatureKey,
+} from '../rigidBody/SpatialFeatureIndex.js';
+import type {
+  BatchFractureVolumeResult,
+  NormalizedBatchFractureVolumeOptions,
+  NormalizedDestructionVolumeQuery,
+  SpatialFeatureCandidate,
+} from '../../../shared/destruction/DestructionVolumeProtocol.js';
+import type {
+  NormalizedImpactFractureConfig,
+  NormalizedPhysicsFieldDesc,
+} from '../../../shared/fields/FieldTypes.js';
+import { ImpactAutoFractureScheduler } from '../../../shared/rigidBody/ImpactDamageRules.js';
+import type { RbImpactOut } from '../../../shared/protocol/RigidBodyProtocol.js';
+import type { RigidBodyWorldFrame } from '../../../shared/rigidBody/RigidBodyFrame.js';
+import {
+  DestructionCommitController,
+  type DestructionCommitToken,
+} from '../../pipeline/DestructionCommit.js';
+import type { PreparedNaniteDestructionMask } from '../virtualGeometry/unified/NaniteStyleController.js';
 import { GltfFeatureTransformPass } from './GltfFeatureTransformPass.js';
 import {
   GltfStyleController,
@@ -30,6 +77,7 @@ import { SelectionOutlinePass } from '../postProcess/SelectionOutlinePass.js';
 import type { NaniteSurfacePhase, SceneGeometryWork } from '../../pipeline/contracts/SceneGeometryWork.js';
 import type { OcclusionPass, OcclusionBatch } from '../occlusion/OcclusionPass.js';
 import { NativeGlassOit } from '../virtualGeometry/NativeGlassOit.js';
+import { GpuShatterPass, MASS_DESTRUCTION_UNIFORM_BYTES } from '../fracture/GpuShatterPass.js';
 import type { SceneDepthSnapshot } from '../../pipeline/contracts/SceneDepth.js';
 import { encodePositionHighLow } from '../../gpu/coordinates/encodePositionHighLow.js';
 import { BoundingSphere, Cartesian3, Ellipsoid, Matrix4 } from '@cesium/core';
@@ -106,11 +154,18 @@ interface Draw {
     readonly anchorLow: number[];
   };
   styleHidden?: boolean;
+  userStyleHidden?: boolean;
+  destructionIndices?: GPUBuffer | undefined;
   styleTranslucent?: boolean;
   styleOutlineGroupId?: number;
   styledBaseRgba?: readonly [number, number, number, number] | undefined;
   styledSubDraws?: GltfStyledSubDraw[] | undefined;
 }
+interface DestructionMaskOwner {
+  readonly target: NormalizedModelStyleTarget;
+  readonly nanite: PreparedNaniteDestructionMask | undefined;
+}
+
 type PendingStyleOp =
   | { readonly kind: 'set'; readonly entries: readonly NormalizedModelFeatureStyleEntry[] }
   | { readonly kind: 'clear'; readonly targets?: readonly NormalizedModelStyleTarget[] | undefined };
@@ -172,13 +227,29 @@ export class ModelCollection implements SceneGeometryWork {
   private _gltfTransformPreparing: Promise<GltfFeatureTransformPass> | undefined;
   private _gltfTransformMoved = false;
   private _gltfStyleMutated = false;
+  private readonly _rigidBodyClient: RigidBodySimulationClient;
+  private readonly _staticColliders = new StaticColliderSync();
+  private readonly _spatialIndex = new SpatialFeatureIndex();
+  private readonly _spatialIndexLoading = new Map<number, Promise<void>>();
+  private readonly _destroyedSpatialKeys = new Set<string>();
+  private readonly _collapseTimers = new Set<ReturnType<typeof setTimeout>>();
+  private _collapseEpoch = 0;
+  private readonly _impactScheduler = new ImpactAutoFractureScheduler();
+  private readonly _materialStore = new DestructionMaterialStore();
+  private _autoSecondaryFractures = 0;
   private readonly _fractureRuntime: FeatureFractureRuntime;
-  private readonly _fracturingKeys = new Set<string>();
+  private _gpuShatterPass: GpuShatterPass | undefined;
+  private readonly _destructionCommit = new DestructionCommitController();
+  private readonly _destructionOwners = new Map<NormalizedModelStyleTarget, DestructionMaskOwner>();
+  private _geometryWorkRegistered = false;
+  private _pendingMaskTouchedOpaque = false;
+  private _pendingMaskTouchedGltf = false;
+  private _destructionFrameView: FrameView | undefined;
   hasOcclusionCandidates = false;
   primitiveOccluder: IndexedDraw | undefined;
   private readonly _primitiveFrame: Instance[] = [];
   get hasNativeSurface(): boolean {
-    return this._unifiedActive;
+    return this._unifiedActive || this._fractureRuntime.hasOpaquePieces;
   }
   private readonly _oitDraws: IndexedDraw[] = [];
   private readonly _loaders = new Map<number, NaniteLoaderGroup>();
@@ -222,7 +293,10 @@ export class ModelCollection implements SceneGeometryWork {
     this._notify = notify;
     this._cache = cache;
     this._gltfStyles = new GltfStyleController(backend, this._outlineGroups);
-    this._fractureRuntime = new FeatureFractureRuntime(backend);
+    this._rigidBodyClient = new RigidBodySimulationClient(resources);
+    this._fractureRuntime = new FeatureFractureRuntime(backend, this._rigidBodyClient, 'gpu');
+    this._fractureRuntime.setWorldFrameReadyListener((frame) => this._syncStaticColliders(frame));
+    this._fractureRuntime.setImpactListener((impacts) => this._handleRigidBodyImpacts(impacts));
   }
 
   /**
@@ -465,7 +539,12 @@ export class ModelCollection implements SceneGeometryWork {
    */
   async remove(id: number): Promise<ModelSnapshot> {
     const entry = this._get(id);
+    this._destructionCommit.invalidate(id);
     this._fractureRuntime.clear(id);
+    this._staticColliders.removeModel(this._rigidBodyClient, id);
+    this._spatialIndex.removeModel(id);
+    this._spatialIndexLoading.delete(id);
+    this._clearDestructionOwners(id);
     entry.status = 'destroyed';
     entry.revision++;
     entry.current?.cancel();
@@ -487,6 +566,7 @@ export class ModelCollection implements SceneGeometryWork {
    * @returns Same mutable internal command array each frame; consumed synchronously by the Backend.
    */
   prepareFrame(camera: Camera, view: FrameView = camera.frameView): readonly IndexedDraw[] {
+    this._destructionFrameView = view;
     this.interactiveClusterView = camera.isNavigationView;
     this.hasOcclusionCandidates = false;
     this.hasClusterOcclusion = false;
@@ -546,7 +626,9 @@ export class ModelCollection implements SceneGeometryWork {
           }
           continue;
         }
-        if (draw.styleHidden) {
+        // Destruction uses private degenerate indices. Keep the command in
+        // the frame list so FIFO recycling can restore it during encode.
+        if (draw.userStyleHidden ?? draw.styleHidden) {
           continue;
         }
         if (draw.styleTranslucent) {
@@ -571,6 +653,17 @@ export class ModelCollection implements SceneGeometryWork {
     if (this._fractureRuntime.hasActiveFractures) {
       this._fractureRuntime.prepareFrame(view, this._colorScale, this._temporal);
       if (this._fractureRuntime.hasGlassPieces && this._oitStage !== undefined) {
+        this._oitActive = true;
+      }
+    }
+    if (this._gpuShatterPass !== undefined && this._gpuShatterPass.hasActiveSession) {
+      this._gpuShatterPass.prepareFrame(
+        view,
+        this._colorScale,
+        this._explodeOriginEcef,
+        this._unified?.getStatefulSimulationFrame()?.timeSeconds ?? 0
+      );
+      if (this._oitStage !== undefined) {
         this._oitActive = true;
       }
     }
@@ -675,12 +768,10 @@ export class ModelCollection implements SceneGeometryWork {
     return this._unifiedActive ? this._unified!.clusterOcclusionRevision : undefined;
   }
   get hasDynamicTransformMotion(): boolean {
-    return (
-      (this._unifiedActive && this._unified!.hasDynamicTransformMotion) ||
-      this._gltfTransformMoved ||
-      this._gltfStyleMutated ||
-      this._fractureRuntime.hasDynamicMotion
-    );
+    // Unified Nanite encodes exact per-pixel motion vectors for opaque transforms (drawTemporalCluster)
+    // and per-feature negative Reverse-Z depth flags for moving glass (collectNaniteCluster), so only
+    // non-Nanite glTF dynamic transforms need to force whole-screen non-stationary TAA.
+    return this._gltfTransformMoved || this._gltfStyleMutated;
   }
   get depthContentRevision(): number {
     return this._drawsRevision + (this.clusterOcclusionRevision ?? 0);
@@ -766,8 +857,18 @@ export class ModelCollection implements SceneGeometryWork {
     if (this._fractureRuntime.hasGlassPieces && this._oitStage?.collectBindGroup !== undefined) {
       this._fractureRuntime.encodeGlass(pass, format, this._oitStage.collectBindGroup);
     }
+    if (
+      this._gpuShatterPass !== undefined &&
+      this._gpuShatterPass.hasActiveSession &&
+      this._oitStage?.collectBindGroup !== undefined
+    ) {
+      this._gpuShatterPass.encodeGlass(pass, format, this._oitStage.collectBindGroup);
+    }
     pass.end();
-    stage.resolve(encoder, temporal?.history, this.hasDynamicTransformMotion);
+    // Unified Nanite moving glass and fracture glass shards both tag their own negative Reverse-Z depth sign bit
+    // so intact 528m building curtain walls retain full static-glass TAA without flickering; only glTF needs full-screen fallback.
+    const fullScreenDynamicGlass = this._gltfTransformMoved || this._gltfStyleMutated;
+    stage.resolve(encoder, temporal?.history, fullScreenDynamicGlass);
   }
 
   encodeOverlay(
@@ -792,9 +893,37 @@ export class ModelCollection implements SceneGeometryWork {
 
   /** Visible Native owners encode their selection and GPU per-feature transforms before the shared surface pass. */
   encode(encoder: GPUCommandEncoder): void {
+    const applied = this._destructionCommit.applyPendingForFrame();
+
+    if (applied) {
+      if (this._pendingMaskTouchedOpaque) {
+        this._drawsRevision++;
+        this._pendingMaskTouchedOpaque = false;
+      }
+      if (this._pendingMaskTouchedGltf) {
+        this._gltfStyleMutated = true;
+        this._pendingMaskTouchedGltf = false;
+      }
+
+      if (this._fractureRuntime.hasActiveFractures && this._destructionFrameView !== undefined) {
+        this._fractureRuntime.prepareFrame(this._destructionFrameView, this._colorScale, this._temporal);
+      }
+
+      if (
+        this._oitStage !== undefined &&
+        (this._fractureRuntime.hasGlassPieces || this._unified?.hasGlass === true)
+      ) {
+        this._oitActive = true;
+        this._oitIdleFrames = 0;
+      }
+    }
+
     this._gltfTransformMoved = false;
     if (this._unifiedActive) {
       this._unified!.encode(encoder);
+    }
+    if (this._gpuShatterPass !== undefined) {
+      this._gpuShatterPass.encodeCompute(encoder, this._unified?.getStatefulSimulationFrame());
     }
     if (this._gltfTransformPass !== undefined && this._gltfTransformPass.activeModelCount > 0) {
       this._gltfTransformMoved = this._gltfTransformPass.encode(
@@ -836,6 +965,9 @@ export class ModelCollection implements SceneGeometryWork {
     this._oitStage?.settle(submitted);
     this._gltfTransformPass?.settle(submitted);
     this._fractureRuntime.settle(submitted);
+    this._gpuShatterPass?.settle(submitted);
+    this._destructionCommit.settle(submitted);
+    this._destructionFrameView = undefined;
     if (submitted) {
       for (const loader of this._loaders.values()) {
         loader.notifyFrameSubmitted();
@@ -909,6 +1041,20 @@ export class ModelCollection implements SceneGeometryWork {
     this._customProgramId = programId;
     this._customProgramOptions = options;
     this._syncResidencyDynamicBounds();
+    const wantsGpuShatter =
+      options.mode === 'stateful' &&
+      options.uniformLayout.byteLength >= MASS_DESTRUCTION_UNIFORM_BYTES &&
+      options.id.startsWith('mass-destruction:');
+    if (wantsGpuShatter) {
+      this._gpuShatterPass ??= new GpuShatterPass(this._backend);
+      this._gpuShatterPass.clear();
+      const spawnBuf = this._gpuShatterPass.ensureReady();
+      this._syncGpuShatterMaterialTable();
+      this._unified?.setShatterSpawnBuffer(spawnBuf);
+    } else {
+      this._unified?.setShatterSpawnBuffer(undefined);
+      this._gpuShatterPass?.clear();
+    }
     for (const entry of Array.from(this._instances.values())) {
       if (entry.mztt !== undefined || entry.status !== 'ready') {
         continue;
@@ -973,6 +1119,8 @@ export class ModelCollection implements SceneGeometryWork {
     }
     this._customProgramId = 0;
     this._customProgramOptions = undefined;
+    this._unified?.setShatterSpawnBuffer(undefined);
+    this._gpuShatterPass?.clear();
     this._computeExplodeFrame();
     this._syncResidencyDynamicBounds();
     if (this._unified !== undefined) {
@@ -1001,6 +1149,20 @@ export class ModelCollection implements SceneGeometryWork {
       this._gltfTransformPass !== undefined && this._gltfTransformPass.activeModelCount > 0
         ? this._gltfTransformPass.inspectCustomProgram(programId)
         : null;
+    const shatterStats =
+      this._gpuShatterPass !== undefined && this._gpuShatterPass.hasActiveSession
+        ? this._gpuShatterPass.getStats()
+        : undefined;
+    const withShatter = (
+      base: FeatureTransformProgramRuntimeSnapshot
+    ): FeatureTransformProgramRuntimeSnapshot =>
+      shatterStats === undefined
+        ? base
+        : Object.freeze({
+            ...base,
+            gpuShatteredPanels: shatterStats.spawnedPanels,
+            gpuActiveShards: shatterStats.activeShards,
+          });
     if (naniteSnap !== null && gltfSnap !== null) {
       const rank = (s: FeatureTransformSleepState): number =>
         s === 'active' ? 3 : s === 'sleepPending' ? 2 : s === 'preparing' ? 1 : 0;
@@ -1008,22 +1170,24 @@ export class ModelCollection implements SceneGeometryWork {
         rank(naniteSnap.sleepState) >= rank(gltfSnap.sleepState)
           ? naniteSnap.sleepState
           : gltfSnap.sleepState;
-      return Object.freeze({
-        id: programId,
-        label: naniteSnap.label,
-        mode: naniteSnap.mode,
-        enabled: naniteSnap.enabled,
-        paused: naniteSnap.paused,
-        sleepState: mergedSleep,
-        simulationTick: Math.max(naniteSnap.simulationTick, gltfSnap.simulationTick),
-        wakeRevision: Math.max(naniteSnap.wakeRevision, gltfSnap.wakeRevision),
-        activeCount: naniteSnap.activeCount + gltfSnap.activeCount,
-        dispatchCount: naniteSnap.dispatchCount + gltfSnap.dispatchCount,
-        refitCount: naniteSnap.refitCount + gltfSnap.refitCount,
-      });
+      return withShatter(
+        Object.freeze({
+          id: programId,
+          label: naniteSnap.label,
+          mode: naniteSnap.mode,
+          enabled: naniteSnap.enabled,
+          paused: naniteSnap.paused,
+          sleepState: mergedSleep,
+          simulationTick: Math.max(naniteSnap.simulationTick, gltfSnap.simulationTick),
+          wakeRevision: Math.max(naniteSnap.wakeRevision, gltfSnap.wakeRevision),
+          activeCount: naniteSnap.activeCount + gltfSnap.activeCount,
+          dispatchCount: naniteSnap.dispatchCount + gltfSnap.dispatchCount,
+          refitCount: naniteSnap.refitCount + gltfSnap.refitCount,
+        })
+      );
     }
     if (naniteSnap !== null) {
-      return naniteSnap;
+      return withShatter(naniteSnap);
     }
     if (gltfSnap !== null) {
       return gltfSnap;
@@ -1049,21 +1213,683 @@ export class ModelCollection implements SceneGeometryWork {
 
   /** Inspect live Scene Worker fracture pool, active shards, and auto-sleep status. */
   inspectFractures(): FeatureFractureRuntimeSnapshot {
-    return this._fractureRuntime.inspect();
+    const snap = this._fractureRuntime.inspect();
+    return {
+      ...snap,
+      autoSecondaryFractures: this._autoSecondaryFractures,
+      staticProxyCount: snap.staticProxyCount ?? this._staticColliders.count,
+    };
   }
 
-  /** Clear all active fractures (or one model's fractures) and restore hidden parent primitives. */
+  /** Upsert a live physics field (radial blast, vortex, wind, gravity well) acting on rigid-body shards. */
+  setPhysicsField(field: NormalizedPhysicsFieldDesc): void {
+    if (this._closed) {
+      throw new Error('Model collection is destroyed.');
+    }
+    this._fractureRuntime.upsertPhysicsField(field);
+  }
+
+  /** Remove one active physics field by id. */
+  removePhysicsField(fieldId: number): void {
+    if (this._closed) {
+      return;
+    }
+    this._fractureRuntime.removePhysicsField(fieldId);
+  }
+
+  /** Remove all active physics fields. */
+  clearPhysicsFields(): void {
+    if (this._closed) {
+      return;
+    }
+    this._fractureRuntime.clearPhysicsFields();
+  }
+
+  /** Configure impact-driven automatic secondary fracturing thresholds and rate limits. */
+  setImpactFractureConfig(config: NormalizedImpactFractureConfig): void {
+    if (this._closed) {
+      throw new Error('Model collection is destroyed.');
+    }
+    this._impactScheduler.setConfig(config);
+    this._syncImpactPreFilter();
+  }
+
+  /** Apply authoritative main-thread destruction material registry & binding sync (zero per-frame IPC). */
+  syncDestructionMaterials(payload: DestructionMaterialSyncPayload): void {
+    if (this._closed) {
+      return;
+    }
+    if (!this._materialStore.applySyncPayload(payload)) {
+      return;
+    }
+    this._syncImpactPreFilter();
+    this._syncGpuShatterMaterialTable();
+    const frame = this._fractureRuntime.worldFrame;
+    if (frame !== undefined) {
+      this._syncStaticColliders(frame);
+    }
+  }
+
+  private _syncImpactPreFilter(): void {
+    const cfg = this._impactScheduler.config;
+    const matMin = this._materialStore.computeMinSecondaryImpulse();
+    const minImp = Math.min(cfg.glassMinImpulse, cfg.solidMinImpulse, matMin);
+    this._fractureRuntime.setImpactPreFilter(minImp, cfg.minClosingSpeed);
+  }
+
+  private _syncGpuShatterMaterialTable(): void {
+    if (this._gpuShatterPass === undefined) {
+      return;
+    }
+    this._gpuShatterPass.uploadMaterialTable(this._materialStore.packGpuTable());
+  }
+
+  /** Set world downward gravity magnitude in m/s² for rigid-body fracture simulation (default 9.81). */
+  setPhysicsGravity(gravity: number): void {
+    if (this._closed) {
+      throw new Error('Model collection is destroyed.');
+    }
+    this._fractureRuntime.setGravity(gravity);
+  }
+
+  /**
+   * Switch active destruction physics backend between `'gpu'` (full-featured native refresh-rate GPU
+   * Compute solver, default) and `'wasm-rapier'` (Resource Worker Rapier3D WASM rigid-body solver).
+   * Clears any in-flight fractures cleanly before switching so state never mixes across backends.
+   */
+  async setPhysicsBackend(backend: FracturePhysicsBackendMode): Promise<void> {
+    if (this._closed) {
+      throw new Error('Model collection is destroyed.');
+    }
+    if (this._fractureRuntime.physicsMode === backend) {
+      return;
+    }
+    await this.clearFractures();
+    this._fractureRuntime.setPhysicsBackend(backend);
+  }
+
+  /** Lazily ensure MZFT v3 spatial feature bounds are indexed for all matching ready models. */
+  private async _ensureSpatialIndex(modelIds?: readonly number[]): Promise<void> {
+    const filter = modelIds !== undefined ? new Set(modelIds) : undefined;
+    const tasks: Promise<void>[] = [];
+    for (const entry of this._instances.values()) {
+      if (entry.status !== 'ready' || entry.mztt === undefined) {
+        continue;
+      }
+      if (filter !== undefined && !filter.has(entry.id)) {
+        continue;
+      }
+      if (this._spatialIndex.hasModel(entry.id)) {
+        continue;
+      }
+      let loading = this._spatialIndexLoading.get(entry.id);
+      if (loading === undefined) {
+        const ctx = this._unified?.getFractureTileContext(entry.id);
+        if (ctx === undefined) {
+          // Tile GPU residency is still mounting asynchronously; retry on the next query without
+          // poisoning the spatial index with an empty entry.
+          continue;
+        }
+        if (ctx.featureDescriptor === undefined) {
+          this._spatialIndex.setModelFeatures(entry.id, []);
+          continue;
+        }
+        const desc = ctx.featureDescriptor;
+        const comps = ctx.components.map((c, idx) => ({
+          component: idx,
+          geometry: c.geometry,
+          blend: c.blend,
+          matrix: c.matrix,
+        }));
+        const modelId = entry.id;
+        loading = this._resources
+          .requestNativeStream({ action: 'readFeatureBounds', ...desc })
+          .promise.then((reply) => {
+            if (this._closed || !this._instances.has(modelId)) {
+              return;
+            }
+            if (reply.kind === 'featureBounds' && reply.bounds.hasFeatureBounds) {
+              this._spatialIndex.setModelFeatures(
+                modelId,
+                decodeModelSpatialFeatures(modelId, reply.bounds, comps)
+              );
+            } else {
+              this._spatialIndex.setModelFeatures(modelId, []);
+            }
+          })
+          .catch(() => {
+            // Do not permanently poison the spatial index on transient read errors.
+          })
+          .finally(() => {
+            this._spatialIndexLoading.delete(modelId);
+          });
+        this._spatialIndexLoading.set(modelId, loading);
+      }
+      tasks.push(loading);
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+  }
+
+  private _getSceneAnchorFrame(): RigidBodyWorldFrame {
+    const centers: Cartesian3[] = [];
+    for (const entry of this._instances.values()) {
+      if (entry.status === 'ready' && entry.bounds !== undefined) {
+        centers.push(entry.bounds.center);
+      }
+    }
+    return createSceneAnchorFrame(centers, this._fractureRuntime.worldFrame);
+  }
+
+  /** Query intact building features inside a 3D sphere, cylinder, or horizontal slab volume. */
+  async queryFeaturesInVolume(
+    query: NormalizedDestructionVolumeQuery
+  ): Promise<readonly SpatialFeatureCandidate[]> {
+    if (this._closed) {
+      throw new Error('Model collection is destroyed.');
+    }
+    await this._ensureSpatialIndex(query.modelIds);
+    if (this._closed) {
+      return [];
+    }
+    const frame = this._getSceneAnchorFrame();
+    return this._spatialIndex.queryVolume(query, frame, this._destroyedSpatialKeys);
+  }
+
+  /**
+   * Batch-fracture architectural features inside a 3D volume, optionally triggering a physics field
+   * (e.g. artillery blast) and evaluating local structural support collapse.
+   */
+  async fractureInVolume(options: NormalizedBatchFractureVolumeOptions): Promise<BatchFractureVolumeResult> {
+    if (this._closed) {
+      throw new Error('Model collection is destroyed.');
+    }
+    await this._ensureSpatialIndex(options.query.modelIds);
+    if (this._closed) {
+      return { matched: 0, fractured: 0, totalPieces: 0, collapseScheduled: 0, results: [] };
+    }
+    const frame = this._getSceneAnchorFrame();
+    const detail = this._spatialIndex.queryVolumeDetailed(
+      options.query,
+      frame,
+      this._destroyedSpatialKeys,
+      2
+    );
+    // Opt-in physical interaction: geometry without any assigned physical material does not fracture.
+    const candidates = detail.candidates.filter(
+      (cand) =>
+        this._materialStore.resolve({
+          explicitMaterial: options.fracture.material,
+          modelId: cand.modelId,
+          component: cand.component,
+          ...(cand.featureId === undefined ? {} : { featureId: cand.featureId }),
+          translucent: cand.translucent,
+        }) !== undefined
+    );
+    const targetLimit = Math.min(detail.selectedCount, candidates.length);
+    const matchedPhysicsCount = candidates.length === detail.candidates.length ? detail.totalMatched : candidates.length;
+    if (candidates.length === 0 || targetLimit === 0 || this._closed) {
+      if (options.field !== undefined && !this._closed) {
+        this.setPhysicsField(options.field);
+      }
+      return {
+        matched: matchedPhysicsCount,
+        fractured: 0,
+        totalPieces: 0,
+        collapseScheduled: 0,
+        results: [],
+      };
+    }
+
+    const epoch = this._collapseEpoch;
+    const results: FeatureFractureResult[] = [];
+    const fracturedCandidates: SpatialFeatureCandidate[] = [];
+    let totalPieces = 0;
+
+    // Limit parallel Resource Worker slicing batches to keep UI/frame latency crisp.
+    const concurrency = 4;
+    let cursor = 0;
+    const worker = async (): Promise<void> => {
+      while (
+        cursor < candidates.length &&
+        results.length < targetLimit &&
+        !this._closed &&
+        this._collapseEpoch === epoch
+      ) {
+        const cand = candidates[cursor++]!;
+        const sKey = spatialFeatureKey(cand.modelId, cand.set, cand.localId, cand.featureId);
+        if (this._destroyedSpatialKeys.has(sKey)) {
+          continue;
+        }
+        this._destroyedSpatialKeys.add(sKey);
+        try {
+          const res = await this.fractureFromPick(
+            {
+              kind: 'mztt',
+              modelId: cand.modelId,
+              component: cand.component,
+              geometry: cand.geometry,
+              ...(cand.featureId === undefined ? {} : { featureId: cand.featureId }),
+            },
+            undefined,
+            options.fracture,
+            { set: cand.set, localId: cand.localId }
+          );
+          if (res !== null) {
+            results.push(res);
+            fracturedCandidates.push(cand);
+            totalPieces += res.pieceCount;
+          } else {
+            this._destroyedSpatialKeys.delete(sKey);
+          }
+        } catch (error: unknown) {
+          this._destroyedSpatialKeys.delete(sKey);
+          if (!this._closed) {
+            console.warn('[MapZeta ModelCollection] fractureInVolume candidate failed:', error);
+          }
+        }
+      }
+    };
+
+    const workers: Promise<void>[] = [];
+    const laneCount = Math.min(concurrency, candidates.length);
+    for (let i = 0; i < laneCount; i++) {
+      workers.push(worker());
+    }
+    await Promise.all(workers);
+
+    if (this._closed || this._collapseEpoch !== epoch) {
+      return {
+        matched: matchedPhysicsCount,
+        fractured: results.length,
+        totalPieces,
+        collapseScheduled: 0,
+        results,
+      };
+    }
+
+    if (options.field !== undefined) {
+      this.setPhysicsField(options.field);
+    }
+
+    // Optional local structural support collapse (Chaos strain / anchor loss cascade).
+    // Filter fractured seeds by resolved material `loadBearing` so non-structural curtain glass never collapses core columns.
+    let collapseScheduled = 0;
+    if (options.triggerSupportCollapse && fracturedCandidates.length > 0) {
+      const loadBearingSeeds = fracturedCandidates.filter((cand) => {
+        const snap = this._materialStore.resolve({
+          explicitMaterial: options.fracture.material,
+          modelId: cand.modelId,
+          component: cand.component,
+          ...(cand.featureId === undefined ? {} : { featureId: cand.featureId }),
+          translucent: cand.translucent,
+        });
+        return snap !== undefined && deriveDestructionPhysics(snap).loadBearing;
+      });
+      const collapsePlan =
+        loadBearingSeeds.length > 0
+          ? this._spatialIndex.computeSupportCollapse(
+              loadBearingSeeds,
+              frame,
+              this._destroyedSpatialKeys,
+              options.maxCollapseTargets
+            )
+          : [];
+      collapseScheduled = collapsePlan.length;
+      for (let i = 0; i < collapsePlan.length; i++) {
+        const { candidate, schedule } = collapsePlan[i]!;
+        const cKey = spatialFeatureKey(
+          candidate.modelId,
+          candidate.set,
+          candidate.localId,
+          candidate.featureId
+        );
+        const timer = setTimeout(() => {
+          this._collapseTimers.delete(timer);
+          if (this._closed || this._collapseEpoch !== epoch || this._destroyedSpatialKeys.has(cKey)) {
+            return;
+          }
+          this._destroyedSpatialKeys.add(cKey);
+          const collapseOpts: NormalizedFeatureFractureOptions = {
+            ...options.fracture,
+            pieceCount: Math.max(4, Math.min(12, Math.round(options.fracture.pieceCount * 0.5))),
+            ...(options.fracture.fractureDensity === undefined
+              ? {}
+              : { fractureDensity: Math.max(0.08, Math.min(0.45, options.fracture.fractureDensity * 0.5)) }),
+            impulse: Math.min(4.5, options.fracture.impulse * 0.25),
+            angularImpulse: Math.min(5, options.fracture.angularImpulse * 0.35),
+          };
+          void this.fractureFromPick(
+            {
+              kind: 'mztt',
+              modelId: candidate.modelId,
+              component: candidate.component,
+              geometry: candidate.geometry,
+              ...(candidate.featureId === undefined ? {} : { featureId: candidate.featureId }),
+            },
+            undefined,
+            collapseOpts,
+            { set: candidate.set, localId: candidate.localId }
+          ).then((res) => {
+            if (res === null) {
+              this._destroyedSpatialKeys.delete(cKey);
+            }
+          });
+        }, schedule.cascadeDelayMs);
+        this._collapseTimers.add(timer);
+      }
+    }
+
+    return {
+      matched: matchedPhysicsCount,
+      fractured: results.length,
+      totalPieces,
+      collapseScheduled,
+      results,
+    };
+  }
+
+  private _syncStaticColliders(frame: RigidBodyWorldFrame): void {
+    const models: StaticProxyModelInput[] = [];
+    const gpuBoxes: StaticProxyAabb[] = [];
+    for (const entry of this._instances.values()) {
+      if (
+        entry.status !== 'ready' ||
+        entry.bounds === undefined ||
+        !this._materialStore.hasModelPhysics(entry.id, 'all')
+      ) {
+        continue;
+      }
+      models.push({
+        modelId: entry.id,
+        boundsCenterEcef: entry.bounds.center,
+        boundsRadius: entry.bounds.radius,
+      });
+      const box = computeInsetCoreProxyAabb(frame, entry.bounds.center, entry.bounds.radius, entry.id);
+      if (box !== undefined) {
+        gpuBoxes.push(box);
+      }
+    }
+    this._fractureRuntime.setGpuStaticBoxes(gpuBoxes);
+    if (this._fractureRuntime.physicsMode === 'wasm-rapier') {
+      this._staticColliders.syncModels(this._rigidBodyClient, frame, models);
+    }
+  }
+
+  private _handleRigidBodyImpacts(impacts: readonly RbImpactOut[]): void {
+    if (this._closed || !this._fractureRuntime.hasActiveFractures) {
+      return;
+    }
+    const snap = this._fractureRuntime.inspect();
+    const candidates = this._impactScheduler.selectCandidates(
+      impacts,
+      (slot) => this._fractureRuntime.getPieceImpactMetadata(slot),
+      snap.totalPieces,
+      performance.now()
+    );
+    if (candidates.length === 0) {
+      return;
+    }
+    const frame = this._fractureRuntime.worldFrame;
+    const maxLevel = this._impactScheduler.config.maxAutoFractureLevel;
+
+    for (let i = 0; i < candidates.length; i++) {
+      const cand = candidates[i]!;
+      const slot = cand.piece.globalPieceIndex;
+      let impactPointEcef: readonly [number, number, number] | undefined;
+      if (frame !== undefined) {
+        const pt = Matrix4.multiplyByPoint(
+          frame.enuToEcef,
+          new Cartesian3(cand.impactPointSim[0], cand.impactPointSim[1], cand.impactPointSim[2]),
+          new Cartesian3()
+        );
+        impactPointEcef = [pt.x, pt.y, pt.z];
+      }
+      const autoAllowSecondary =
+        cand.piece.resolvedMaterial?.allowSecondaryFracture ?? cand.piece.allowSecondaryFracture ?? true;
+      const autoOptions: NormalizedFeatureFractureOptions = {
+        pattern: 'auto',
+        material: cand.piece.material ?? (cand.piece.translucent ? 'glass' : 'concrete'),
+        pieceCount:
+          cand.piece.resolvedMaterial?.fractureType === 'radial' || cand.piece.translucent ? 6 : 5,
+        impulse: Math.min(10, Math.max(2.5, cand.closingSpeed * 0.35)),
+        angularImpulse: Math.min(14, Math.max(3, cand.closingSpeed * 0.45)),
+        gravity: this._fractureRuntime.gravity,
+        ...(impactPointEcef === undefined ? {} : { impactPoint: impactPointEcef }),
+        allowSecondaryFracture: autoAllowSecondary,
+        maxFractureLevel: maxLevel,
+        ...(cand.piece.resolvedMaterial === undefined
+          ? {}
+          : { resolvedMaterial: cand.piece.resolvedMaterial }),
+      };
+      void this.fractureFromPick(
+        {
+          kind: 'fracture',
+          modelId: cand.piece.modelId,
+          fractureId: cand.piece.fractureId,
+          pieceId: slot,
+        },
+        undefined,
+        autoOptions
+      )
+        .then((res) => {
+          if (res !== null) {
+            this._autoSecondaryFractures++;
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          this._impactScheduler.completeJob(slot);
+        });
+    }
+  }
+
+  /** Revoke outstanding fracture requests and clear only runtime-owned masks. */
   async clearFractures(modelId?: number): Promise<void> {
     if (this._closed) {
       return;
     }
-    const restored = this._fractureRuntime.clear(modelId);
-    if (restored.length > 0) {
-      const liveTargets = restored.filter((t) => this._instances.has(t.modelId));
-      if (liveTargets.length > 0) {
-        await this.clearFeatureStyles(undefined, liveTargets);
+
+    this._destructionCommit.invalidate(modelId);
+    this._fractureRuntime.clear(modelId);
+    this._impactScheduler.reset();
+    if (modelId === undefined) {
+      this._collapseEpoch++;
+      for (const t of this._collapseTimers) {
+        clearTimeout(t);
+      }
+      this._collapseTimers.clear();
+      this._destroyedSpatialKeys.clear();
+      this._staticColliders.reset();
+      this._autoSecondaryFractures = 0;
+      this._materialStore.reclaimRetiredSlots();
+    } else {
+      this._staticColliders.removeModel(this._rigidBodyClient, modelId);
+      const prefixF = `f:${modelId}:`;
+      const prefixL = `l:${modelId}:`;
+      for (const k of Array.from(this._destroyedSpatialKeys)) {
+        if (k.startsWith(prefixF) || k.startsWith(prefixL)) {
+          this._destroyedSpatialKeys.delete(k);
+        }
       }
     }
+    this._clearDestructionOwners(modelId);
+    this._drawsRevision++;
+    this._gltfStyleMutated = true;
+  }
+
+  private _clearDestructionOwners(modelId?: number): void {
+    for (const [target, owner] of this._destructionOwners) {
+      if (modelId !== undefined && target.modelId !== modelId) {
+        continue;
+      }
+
+      this._destructionOwners.delete(target);
+
+      if (owner.nanite !== undefined) {
+        this._unified?.releasePreparedDestructionMasks(owner.nanite);
+      }
+    }
+
+    if (modelId !== undefined) {
+      this._unified?.clearDestructionMasks(modelId);
+      this._gltfStyles.clearDestructionMasks(modelId);
+      return;
+    }
+
+    for (const id of this._instances.keys()) {
+      this._unified?.clearDestructionMasks(id);
+      this._gltfStyles.clearDestructionMasks(id);
+    }
+  }
+
+  private _publishDestructionOwner(owner: DestructionMaskOwner, masked: boolean): void {
+    if (owner.nanite !== undefined) {
+      const runtime = this._unified;
+      if (runtime === undefined) {
+        throw new Error('Unified runtime was retired before destruction commit.');
+      }
+      runtime.applyPreparedDestructionMasks(owner.nanite, masked);
+    } else {
+      this._gltfStyles.setDestructionMasks(owner.target.modelId, [owner.target], masked);
+    }
+  }
+
+  /**
+   * Multiple logical targets can resolve to the same local feature. Reapply
+   * remaining owners after removing one so FIFO cannot expose a live group.
+   * This runs only at a mask mutation boundary.
+   */
+  private _removeDestructionOwner(owner: DestructionMaskOwner): void {
+    this._destructionOwners.delete(owner.target);
+    this._publishDestructionOwner(owner, false);
+
+    for (const other of this._destructionOwners.values()) {
+      if (other.target.modelId === owner.target.modelId) {
+        this._publishDestructionOwner(other, true);
+      }
+    }
+  }
+
+  private _enqueueFracture(
+    token: DestructionCommitToken,
+    desc: FractureMountDescriptor,
+    prepared?: PreparedNaniteDestructionMask,
+    expectedParentFractureId?: number
+  ): Promise<MountedFracture | null> {
+    const owner: DestructionMaskOwner | undefined =
+      desc.hiddenTarget === undefined ? undefined : { target: desc.hiddenTarget, nanite: prepared };
+
+    const recycled: DestructionMaskOwner[] = [];
+    let appliedOwner = false;
+
+    if (!this._geometryWorkRegistered) {
+      this._geometryWorkRegistered = true;
+      this._backend.setGeometryWork(this);
+    }
+
+    const pending = this._destructionCommit.enqueue<MountedFracture>({
+      token,
+
+      mount: () => {
+        if (desc.parentPieceGlobalIndex !== undefined) {
+          const current = this._fractureRuntime.getPieceSecondarySource(desc.parentPieceGlobalIndex);
+
+          // A FIFO recycle can hand the same piece slot to a different group
+          // between the GPU pose readback and this synchronous mount.
+          if (
+            current === undefined ||
+            current.fractureId !== expectedParentFractureId ||
+            current.modelId !== desc.modelId
+          ) {
+            throw new Error('Secondary fracture parent was retired.');
+          }
+        }
+
+        return this._fractureRuntime.mountFracture(desc, true);
+      },
+
+      applyMask: (mounted) => {
+        recycled.length = 0;
+        appliedOwner = false;
+
+        for (const target of mounted.recycledHiddenTargets) {
+          const previous = this._destructionOwners.get(target);
+          if (previous === undefined) {
+            continue;
+          }
+
+          recycled.push(previous);
+          this._removeDestructionOwner(previous);
+          this._pendingMaskTouchedOpaque = true;
+          if (previous.nanite === undefined) {
+            this._pendingMaskTouchedGltf = true;
+          }
+        }
+
+        if (owner !== undefined) {
+          appliedOwner = true;
+          this._destructionOwners.set(owner.target, owner);
+          this._publishDestructionOwner(owner, true);
+          if (!desc.translucent) {
+            this._pendingMaskTouchedOpaque = true;
+          }
+          if (owner.nanite === undefined) {
+            this._pendingMaskTouchedGltf = true;
+          }
+        }
+      },
+
+      rollbackMask: () => {
+        try {
+          if (owner !== undefined && appliedOwner) {
+            this._removeDestructionOwner(owner);
+            appliedOwner = false;
+          }
+        } finally {
+          for (let i = recycled.length - 1; i >= 0; i--) {
+            const previous = recycled[i]!;
+            this._destructionOwners.set(previous.target, previous);
+            this._publishDestructionOwner(previous, true);
+          }
+          recycled.length = 0;
+        }
+
+        if (!desc.translucent || recycled.length > 0) {
+          this._drawsRevision++;
+        }
+        if (owner !== undefined && owner.nanite === undefined) {
+          this._gltfStyleMutated = true;
+        }
+        this._pendingMaskTouchedOpaque = false;
+        this._pendingMaskTouchedGltf = false;
+      },
+
+      rollbackMount: (mounted) => {
+        this._fractureRuntime.rollbackMountedFracture(mounted.rollbackHandle!);
+      },
+
+      commitMount: (mounted) => {
+        this._fractureRuntime.commitMountedFracture(mounted.rollbackHandle!);
+
+        for (const previous of recycled) {
+          if (previous.nanite !== undefined) {
+            this._unified?.releasePreparedDestructionMasks(previous.nanite);
+          }
+        }
+        recycled.length = 0;
+      },
+    });
+
+    return pending.finally(() => {
+      if (
+        prepared !== undefined &&
+        (owner === undefined || this._destructionOwners.get(owner.target) !== owner)
+      ) {
+        this._unified?.releasePreparedDestructionMasks(prepared);
+      }
+    });
   }
 
   /** Programmatically fracture a feature, primitive, or component target without screen picking. */
@@ -1111,24 +1937,57 @@ export class ModelCollection implements SceneGeometryWork {
                 sourcePrimitive: target.sourcePrimitive,
                 ...(target.sourceMesh === undefined ? {} : { sourceMesh: target.sourceMesh }),
               };
-        const res = await this._resources.requestNativeStream({
+        const queryKey =
+          target.kind === 'feature'
+            ? `resolve-feature:${target.featureId}`
+            : `resolve-primitive:${target.sourceMesh ?? '*'}:${target.sourcePrimitive}`;
+
+        const queryToken = this._destructionCommit.beginToken(entry.id, queryKey);
+        if (queryToken === undefined) {
+          return null;
+        }
+
+        const operation = this._resources.requestNativeStream({
           action: 'resolveFeatureTargets',
           ...ctx.featureDescriptor,
           queries: [query],
-        }).promise;
-        if (res.kind !== 'featureTargets') {
+        });
+
+        const res = await operation.promise.catch((error: unknown) => {
+          const valid = this._destructionCommit.isTokenValid(queryToken);
+          this._destructionCommit.releaseToken(queryToken);
+          if (!valid) {
+            return undefined;
+          }
+          throw error;
+        });
+
+        const valid = this._destructionCommit.isTokenValid(queryToken);
+        this._destructionCommit.releaseToken(queryToken);
+
+        if (!valid || res === undefined || res.kind !== 'featureTargets') {
           return null;
         }
         const match = res.results[0]?.matches[0];
         if (match === undefined) {
           return null;
         }
+        const indexed =
+          target.kind === 'feature'
+            ? this._spatialIndex.findFeatureById(entry.id, target.featureId)
+            : undefined;
         const geom =
-          match.constantGeometries[0] ?? match.pagedGeometries[0] ?? ctx.components[0]?.geometry ?? 0;
-        const compIdx = Math.max(
-          0,
-          ctx.components.findIndex((c) => c.geometry === geom)
-        );
+          indexed?.geometry ??
+          match.constantGeometries[0] ??
+          match.pagedGeometries[0] ??
+          ctx.components[0]?.geometry ??
+          0;
+        const compIdx =
+          indexed?.component ??
+          Math.max(
+            0,
+            ctx.components.findIndex((c) => c.geometry === geom)
+          );
         return await this.fractureFromPick(
           {
             kind: 'mztt',
@@ -1187,17 +2046,25 @@ export class ModelCollection implements SceneGeometryWork {
         return null;
       }
       const key = `fracture:${pieceId}`;
-      if (this._fracturingKeys.has(key)) {
-        return null;
-      }
       const source = this._fractureRuntime.getPieceSecondarySource(pieceId);
       if (source === undefined || source.fractureLevel >= options.maxFractureLevel) {
         return null;
       }
-      this._fracturingKeys.add(key);
+      if (
+        source.modelId !== hit.modelId ||
+        (hit.fractureId !== undefined && source.fractureId !== hit.fractureId)
+      ) {
+        return null;
+      }
+
+      const token = this._destructionCommit.beginToken(hit.modelId, key);
+      if (token === undefined) {
+        return null;
+      }
+
       try {
         const parentPose = await this._fractureRuntime.readPieceGpuPose(pieceId);
-        if (this._closed) {
+        if (!this._destructionCommit.isTokenValid(token)) {
           return null;
         }
 
@@ -1238,9 +2105,33 @@ export class ModelCollection implements SceneGeometryWork {
           rayDirLocal = rotByInvQ([dParent.x, dParent.y, dParent.z]);
         }
 
+        let subResolvedParams: ResolvedSliceMaterialParams;
+        let subSnap: DestructionMaterialSnapshot | undefined;
+        if (options.material === 'auto' && source.resolvedMaterial !== undefined) {
+          subResolvedParams = { ...source.resolvedMaterial, parentMassTons: source.mass };
+        } else {
+          subSnap = this._materialStore.resolve({
+            explicitMaterial: options.material === 'auto' ? source.material : options.material,
+            modelId: source.modelId,
+            ...(source.component === undefined ? {} : { component: source.component }),
+            ...(source.featureId === undefined ? {} : { featureId: source.featureId }),
+            translucent: source.translucent,
+            exteriorColor: source.exteriorColor,
+          });
+          if (subSnap === undefined) {
+            return null;
+          }
+          subResolvedParams = buildResolvedSliceMaterialParams(subSnap, source.mass);
+        }
+        const resolvedSubMaterial = subResolvedParams.id;
         const subOptions: NormalizedFeatureFractureOptions = {
           ...options,
+          material: resolvedSubMaterial,
+          resolvedMaterial: subResolvedParams,
           pieceCount: Math.max(4, Math.min(16, Math.round(options.pieceCount * 0.5))),
+          ...(options.fractureDensity === undefined
+            ? {}
+            : { fractureDensity: Math.max(0.08, Math.min(0.55, options.fractureDensity * 0.55)) }),
         };
         const streamRes = await this._resources.requestNativeStream({
           action: 'fractureRawMesh',
@@ -1251,45 +2142,71 @@ export class ModelCollection implements SceneGeometryWork {
           ...(rayDirLocal === undefined ? {} : { rayDirLocal }),
           options: subOptions,
         }).promise;
-        if (this._closed || streamRes.kind !== 'fracturePackage' || streamRes.package.pieceCount === 0) {
+        if (
+          !this._destructionCommit.isTokenValid(token) ||
+          streamRes.kind !== 'fracturePackage' ||
+          streamRes.package.pieceCount === 0
+        ) {
           return null;
         }
         const pkg = streamRes.package;
         if (source.translucent) {
           await this._ensureGlassOit(false);
+          if (!this._destructionCommit.isTokenValid(token)) {
+            return null;
+          }
         }
-        const mounted = this._fractureRuntime.mountFracture({
-          modelId: source.modelId,
-          hitKind: 'fracture',
-          featureId: source.featureId,
-          sourceMesh: source.sourceMesh,
-          sourcePrimitive: source.sourcePrimitive,
-          component: source.component,
-          geometry: source.geometry,
-          fractureLevel: source.fractureLevel + 1,
-          parentPieceGlobalIndex: pieceId,
-          translucent: source.translucent,
-          exteriorColor: source.exteriorColor,
-          interiorColor: source.interiorColor,
-          worldMatrix: source.worldMatrix,
-          upLocal: source.upLocal,
-          groundLevelLocal: source.groundLevelLocal,
-          gravity: options.gravity,
-          parentPose,
-          pkg,
-        });
-        if (mounted.recycledHiddenTargets.length > 0) {
-          await this.clearFeatureStyles(
-            undefined,
-            mounted.recycledHiddenTargets.filter((t) => this._instances.has(t.modelId))
-          );
+
+        const mounted = await this._enqueueFracture(
+          token,
+          {
+            modelId: source.modelId,
+            hitKind: 'fracture',
+            featureId: source.featureId,
+            sourceMesh: source.sourceMesh,
+            sourcePrimitive: source.sourcePrimitive,
+            component: source.component,
+            geometry: source.geometry,
+            fractureLevel: source.fractureLevel + 1,
+            parentPieceGlobalIndex: pieceId,
+            translucent: source.translucent,
+            material: resolvedSubMaterial,
+            resolvedMaterial: subResolvedParams,
+            allowSecondaryFracture:
+              options.allowSecondaryFracture && subResolvedParams.allowSecondaryFracture,
+            exteriorColor: source.exteriorColor,
+            interiorColor:
+              resolvedSubMaterial === source.material
+                ? source.interiorColor
+                : this._deriveInteriorColor(
+                    source.exteriorColor,
+                    source.translucent,
+                    resolvedSubMaterial,
+                    options.interiorColor,
+                    subResolvedParams.fallbackInteriorRgba
+                  ),
+            worldMatrix: source.worldMatrix,
+            upLocal: source.upLocal,
+            groundLevelLocal: source.groundLevelLocal,
+            gravity: options.gravity,
+            parentPose,
+            pkg,
+          },
+          undefined,
+          source.fractureId
+        );
+
+        if (mounted === null || !this._destructionCommit.isTokenValid(token)) {
+          return null;
         }
+
         return {
           fractureId: mounted.fractureId,
           modelId: source.modelId,
           pieceCount: mounted.pieceCount,
           triangleCount: mounted.triangleCount,
           pattern: pkg.pattern,
+          material: resolvedSubMaterial,
           fractureLevel: source.fractureLevel + 1,
           translucent: source.translucent,
           hitKind: 'fracture',
@@ -1300,8 +2217,13 @@ export class ModelCollection implements SceneGeometryWork {
           extractMs: pkg.extractMs,
           fractureMs: pkg.fractureMs,
         };
+      } catch (error) {
+        if (!this._destructionCommit.isTokenValid(token)) {
+          return null;
+        }
+        throw error;
       } finally {
-        this._fracturingKeys.delete(key);
+        this._destructionCommit.releaseToken(token);
       }
     }
 
@@ -1317,10 +2239,11 @@ export class ModelCollection implements SceneGeometryWork {
         return null;
       }
       const key = `mztt:${hit.modelId}:${hit.featureId !== undefined ? String(hit.featureId) : `c${compIdx}`}`;
-      if (this._fracturingKeys.has(key)) {
+      const token = this._destructionCommit.beginToken(hit.modelId, key);
+      if (token === undefined) {
         return null;
       }
-      this._fracturingKeys.add(key);
+
       try {
         let mzftSet = resolvedMzft?.set ?? 0;
         let mzftLocalId = resolvedMzft?.localId ?? 0;
@@ -1333,13 +2256,18 @@ export class ModelCollection implements SceneGeometryWork {
               ...ctx.featureDescriptor,
               queries: [{ kind: 'feature', featureId: hit.featureId }],
             }).promise;
-            if (targetRes.kind === 'featureTargets') {
-              const m = targetRes.results[0]?.matches[0];
-              if (m !== undefined) {
-                mzftSet = m.set;
-                mzftLocalId = m.localId;
-              }
+
+            if (!this._destructionCommit.isTokenValid(token) || targetRes.kind !== 'featureTargets') {
+              return null;
             }
+
+            const m = targetRes.results[0]?.matches[0];
+            if (m === undefined) {
+              return null;
+            }
+
+            mzftSet = m.set;
+            mzftLocalId = m.localId;
           }
           hiddenTarget = { kind: 'feature', modelId: hit.modelId, featureId: hit.featureId };
         } else if (ctx.featureDescriptor !== undefined && hit.sourcePrimitive !== undefined) {
@@ -1355,13 +2283,18 @@ export class ModelCollection implements SceneGeometryWork {
                 },
               ],
             }).promise;
-            if (targetRes.kind === 'featureTargets') {
-              const m = targetRes.results[0]?.matches[0];
-              if (m !== undefined) {
-                mzftSet = m.set;
-                mzftLocalId = m.localId;
-              }
+
+            if (!this._destructionCommit.isTokenValid(token) || targetRes.kind !== 'featureTargets') {
+              return null;
             }
+
+            const m = targetRes.results[0]?.matches[0];
+            if (m === undefined) {
+              return null;
+            }
+
+            mzftSet = m.set;
+            mzftLocalId = m.localId;
           }
           hiddenTarget = {
             kind: 'primitive',
@@ -1378,6 +2311,31 @@ export class ModelCollection implements SceneGeometryWork {
           this._transformRayAndImpactToLocal(worldMatrix, ray, options);
         const { upLocal, groundLevelLocal } = this._computeFractureGroundFrame(worldMatrix, hit.modelId);
 
+        const extColor: readonly [number, number, number, number] = [
+          comp.color[0] ?? 0.78,
+          comp.color[1] ?? 0.78,
+          comp.color[2] ?? 0.8,
+          comp.color[3] ?? 1.0,
+        ];
+        const matSnap = this._materialStore.resolve({
+          explicitMaterial: options.material,
+          modelId: hit.modelId,
+          component: compIdx,
+          ...(hit.featureId === undefined ? {} : { featureId: hit.featureId }),
+          translucent: comp.blend,
+          exteriorColor: extColor,
+        });
+        if (matSnap === undefined) {
+          return null;
+        }
+        const resolvedMaterial = matSnap.id;
+        const resolvedSliceMat = buildResolvedSliceMaterialParams(matSnap);
+        const mzttOptions: NormalizedFeatureFractureOptions = {
+          ...options,
+          material: resolvedMaterial,
+          resolvedMaterial: resolvedSliceMat,
+        };
+
         const streamRes = await this._resources.requestNativeStream({
           action: 'fractureMzttFeature',
           tileUrl: ctx.tileUrl,
@@ -1393,57 +2351,78 @@ export class ModelCollection implements SceneGeometryWork {
           ...(rayDirLocal === undefined ? {} : { rayDirLocal }),
           ...(impactLocal === undefined ? {} : { impactLocal }),
           ...(impactNormalLocal === undefined ? {} : { impactNormalLocal }),
-          options,
+          options: mzttOptions,
         }).promise;
 
-        if (this._closed || streamRes.kind !== 'fracturePackage' || streamRes.package.pieceCount === 0) {
+        if (
+          !this._destructionCommit.isTokenValid(token) ||
+          streamRes.kind !== 'fracturePackage' ||
+          streamRes.package.pieceCount === 0
+        ) {
           return null;
         }
         const pkg = streamRes.package;
-        const extColor: readonly [number, number, number, number] = [
-          comp.color[0] ?? 0.78,
-          comp.color[1] ?? 0.78,
-          comp.color[2] ?? 0.8,
-          comp.color[3] ?? 1.0,
-        ];
-        const intColor = this._deriveInteriorColor(extColor, comp.blend, options.interiorColor);
+        const intColor = this._deriveInteriorColor(
+          extColor,
+          comp.blend,
+          resolvedMaterial,
+          options.interiorColor,
+          resolvedSliceMat.fallbackInteriorRgba
+        );
 
         if (comp.blend) {
           await this._ensureGlassOit(false);
+          if (!this._destructionCommit.isTokenValid(token)) {
+            return null;
+          }
         }
-        // Atomically hide parent feature via existing style bit before mounting shards.
-        await this.setFeatureStyles(
-          readModelFeatureStyleEntries([{ target: hiddenTarget, style: { show: false } }])
-        );
-        if (this._closed) {
+
+        const runtime = this._unified;
+        if (runtime === undefined) {
           return null;
         }
 
-        const mounted = this._fractureRuntime.mountFracture({
-          modelId: hit.modelId,
-          hitKind: 'mztt',
-          hiddenTarget,
-          featureId: hit.featureId,
-          sourceMesh: hit.sourceMesh,
-          sourcePrimitive: hit.sourcePrimitive,
-          component: compIdx,
-          geometry: hit.geometry ?? comp.geometry,
-          fractureLevel: 1,
-          translucent: comp.blend,
-          exteriorColor: extColor,
-          interiorColor: intColor,
-          worldMatrix,
-          upLocal,
-          groundLevelLocal,
-          gravity: options.gravity,
-          pkg,
-        });
-        if (mounted.recycledHiddenTargets.length > 0) {
-          await this.clearFeatureStyles(
-            undefined,
-            mounted.recycledHiddenTargets.filter((t) => this._instances.has(t.modelId))
-          );
+        const prepared = await runtime.prepareDestructionMasks(hit.modelId, [hiddenTarget]);
+
+        if (!this._destructionCommit.isTokenValid(token) || prepared === undefined) {
+          if (prepared !== undefined) {
+            runtime.releasePreparedDestructionMasks(prepared);
+          }
+          return null;
         }
+
+        const mounted = await this._enqueueFracture(
+          token,
+          {
+            modelId: hit.modelId,
+            hitKind: 'mztt',
+            hiddenTarget,
+            featureId: hit.featureId,
+            sourceMesh: hit.sourceMesh,
+            sourcePrimitive: hit.sourcePrimitive,
+            component: compIdx,
+            geometry: hit.geometry ?? comp.geometry,
+            fractureLevel: 1,
+            translucent: comp.blend,
+            material: resolvedMaterial,
+            resolvedMaterial: resolvedSliceMat,
+            allowSecondaryFracture:
+              options.allowSecondaryFracture && resolvedSliceMat.allowSecondaryFracture,
+            exteriorColor: extColor,
+            interiorColor: intColor,
+            worldMatrix,
+            upLocal,
+            groundLevelLocal,
+            gravity: options.gravity,
+            pkg,
+          },
+          prepared
+        );
+
+        if (mounted === null || !this._destructionCommit.isTokenValid(token)) {
+          return null;
+        }
+
         const impactEcef = Matrix4.multiplyByPoint(
           worldMatrix,
           new Cartesian3(pkg.impactLocal[0], pkg.impactLocal[1], pkg.impactLocal[2]),
@@ -1455,6 +2434,7 @@ export class ModelCollection implements SceneGeometryWork {
           pieceCount: mounted.pieceCount,
           triangleCount: mounted.triangleCount,
           pattern: pkg.pattern,
+          material: resolvedMaterial,
           fractureLevel: 1,
           translucent: comp.blend,
           hitKind: 'mztt',
@@ -1465,8 +2445,13 @@ export class ModelCollection implements SceneGeometryWork {
           extractMs: pkg.extractMs,
           fractureMs: pkg.fractureMs,
         };
+      } catch (error) {
+        if (!this._destructionCommit.isTokenValid(token)) {
+          return null;
+        }
+        throw error;
       } finally {
-        this._fracturingKeys.delete(key);
+        this._destructionCommit.releaseToken(token);
       }
     }
 
@@ -1486,11 +2471,17 @@ export class ModelCollection implements SceneGeometryWork {
       return null;
     }
     const key = `gltf:${hit.modelId}:${hit.featureId !== undefined ? String(hit.featureId) : `p${draw.data.sourcePrimitive ?? draw.data.geometry}`}`;
-    if (this._fracturingKeys.has(key)) {
+    const token = this._destructionCommit.beginToken(hit.modelId, key);
+
+    if (token === undefined) {
       return null;
     }
-    this._fracturingKeys.add(key);
+
     try {
+      if (hit.featureId !== undefined && draw.geometry.featureIds === undefined) {
+        return null;
+      }
+
       const extracted = this._extractGltfDrawFeatureMesh(draw, hit.featureId);
       if (extracted.indices.length === 0) {
         return null;
@@ -1502,7 +2493,30 @@ export class ModelCollection implements SceneGeometryWork {
         draw.values.color[3] ?? 1.0,
       ];
       const translucent = Boolean(draw.styleTranslucent || extColor[3] < 0.99);
-      const intColor = this._deriveInteriorColor(extColor, translucent, options.interiorColor);
+      const gltfMatSnap = this._materialStore.resolve({
+        explicitMaterial: options.material,
+        modelId: hit.modelId,
+        ...(hit.featureId === undefined ? {} : { featureId: hit.featureId }),
+        translucent,
+        exteriorColor: extColor,
+      });
+      if (gltfMatSnap === undefined) {
+        return null;
+      }
+      const resolvedMaterial = gltfMatSnap.id;
+      const gltfSliceMat = buildResolvedSliceMaterialParams(gltfMatSnap);
+      const gltfOptions: NormalizedFeatureFractureOptions = {
+        ...options,
+        material: resolvedMaterial,
+        resolvedMaterial: gltfSliceMat,
+      };
+      const intColor = this._deriveInteriorColor(
+        extColor,
+        translucent,
+        resolvedMaterial,
+        options.interiorColor,
+        gltfSliceMat.fallbackInteriorRgba
+      );
 
       const { rayOriginLocal, rayDirLocal, impactLocal, impactNormalLocal } =
         this._transformRayAndImpactToLocal(draw.world, ray, options);
@@ -1517,34 +2531,43 @@ export class ModelCollection implements SceneGeometryWork {
         ...(rayDirLocal === undefined ? {} : { rayDirLocal }),
         ...(impactLocal === undefined ? {} : { impactLocal }),
         ...(impactNormalLocal === undefined ? {} : { impactNormalLocal }),
-        options,
+        options: gltfOptions,
       }).promise;
 
-      if (this._closed || streamRes.kind !== 'fracturePackage' || streamRes.package.pieceCount === 0) {
+      if (
+        !this._destructionCommit.isTokenValid(token) ||
+        streamRes.kind !== 'fracturePackage' ||
+        streamRes.package.pieceCount === 0
+      ) {
         return null;
       }
       const pkg = streamRes.package;
       const hiddenTarget: NormalizedModelStyleTarget =
         hit.featureId !== undefined
-          ? { kind: 'feature', modelId: hit.modelId, featureId: hit.featureId }
+          ? {
+              kind: 'feature',
+              modelId: hit.modelId,
+              featureId: hit.featureId,
+              sourcePrimitive: draw.data.sourcePrimitive ?? draw.data.geometry,
+            }
           : {
               kind: 'primitive',
               modelId: hit.modelId,
               sourcePrimitive: draw.data.sourcePrimitive ?? draw.data.geometry,
               ...(draw.data.sourceMesh === undefined ? {} : { sourceMesh: draw.data.sourceMesh }),
+              ...(draw.data.sourceNode === undefined ? {} : { sourceNode: draw.data.sourceNode }),
             };
 
       if (translucent) {
         await this._ensureGlassOit(false);
-      }
-      await this.setFeatureStyles(
-        readModelFeatureStyleEntries([{ target: hiddenTarget, style: { show: false } }])
-      );
-      if (this._closed) {
-        return null;
+        if (!this._destructionCommit.isTokenValid(token)) {
+          return null;
+        }
       }
 
-      const mounted = this._fractureRuntime.mountFracture({
+      this._gltfStyles.prepareDestructionDraws(hit.modelId, entry.draws);
+
+      const mounted = await this._enqueueFracture(token, {
         modelId: hit.modelId,
         hitKind: 'gltf',
         hiddenTarget,
@@ -1553,6 +2576,9 @@ export class ModelCollection implements SceneGeometryWork {
         sourcePrimitive: draw.data.sourcePrimitive ?? draw.data.geometry,
         fractureLevel: 1,
         translucent,
+        material: resolvedMaterial,
+        resolvedMaterial: gltfSliceMat,
+        allowSecondaryFracture: options.allowSecondaryFracture && gltfSliceMat.allowSecondaryFracture,
         exteriorColor: extColor,
         interiorColor: intColor,
         worldMatrix: draw.world,
@@ -1561,12 +2587,11 @@ export class ModelCollection implements SceneGeometryWork {
         gravity: options.gravity,
         pkg,
       });
-      if (mounted.recycledHiddenTargets.length > 0) {
-        await this.clearFeatureStyles(
-          undefined,
-          mounted.recycledHiddenTargets.filter((t) => this._instances.has(t.modelId))
-        );
+
+      if (mounted === null || !this._destructionCommit.isTokenValid(token)) {
+        return null;
       }
+
       const impactEcef = Matrix4.multiplyByPoint(
         draw.world,
         new Cartesian3(pkg.impactLocal[0], pkg.impactLocal[1], pkg.impactLocal[2]),
@@ -1578,6 +2603,7 @@ export class ModelCollection implements SceneGeometryWork {
         pieceCount: mounted.pieceCount,
         triangleCount: mounted.triangleCount,
         pattern: pkg.pattern,
+        material: resolvedMaterial,
         fractureLevel: 1,
         translucent,
         hitKind: 'gltf',
@@ -1588,20 +2614,27 @@ export class ModelCollection implements SceneGeometryWork {
         extractMs: pkg.extractMs,
         fractureMs: pkg.fractureMs,
       };
+    } catch (error) {
+      if (!this._destructionCommit.isTokenValid(token)) {
+        return null;
+      }
+      throw error;
     } finally {
-      this._fracturingKeys.delete(key);
+      this._destructionCommit.releaseToken(token);
     }
   }
 
   private _deriveInteriorColor(
     exterior: readonly [number, number, number, number],
     translucent: boolean,
-    override?: readonly [number, number, number, number]
+    material: ResolvedDestructionMaterial,
+    override?: readonly [number, number, number, number],
+    fallbackBase?: readonly [number, number, number, number]
   ): readonly [number, number, number, number] {
     if (override !== undefined) {
       return override;
     }
-    if (translucent) {
+    if (translucent || material === 'glass' || material === 'temperedGlass' || material === 'laminatedGlass') {
       // Crisp light frosted glass edge.
       return [
         Math.min(1, exterior[0] * 1.12 + 0.24),
@@ -1610,11 +2643,13 @@ export class ModelCollection implements SceneGeometryWork {
         Math.min(0.84, Math.max(0.56, exterior[3] + 0.24)),
       ];
     }
-    // Darker mineral concrete/masonry cut face contrasting clearly against exterior facade.
+    const base = fallbackBase ?? getDestructionMaterialPreset(material).defaultInteriorColor;
+    // Blend the material preset's authentic cross-section tone (concrete grey, bright brushed steel,
+    // warm masonry stone, or timber grain) with a subtle exterior tint so cuts stay legible.
     return [
-      Math.max(0.08, exterior[0] * 0.56 + 0.09),
-      Math.max(0.08, exterior[1] * 0.54 + 0.08),
-      Math.max(0.07, exterior[2] * 0.5 + 0.07),
+      Math.max(0.06, base[0] * 0.72 + exterior[0] * 0.28),
+      Math.max(0.06, base[1] * 0.72 + exterior[1] * 0.28),
+      Math.max(0.06, base[2] * 0.72 + exterior[2] * 0.28),
       1.0,
     ];
   }
@@ -2169,6 +3204,10 @@ export class ModelCollection implements SceneGeometryWork {
       return;
     }
     this._closed = true;
+    this._destructionCommit.destroy();
+    this._clearDestructionOwners();
+    this._destructionFrameView = undefined;
+    this._geometryWorkRegistered = false;
     this._backend.clearGeometryWork(this);
     this._oitDraws.length = 0;
     this._mzttGlassFrame.length = 0;
@@ -2202,6 +3241,18 @@ export class ModelCollection implements SceneGeometryWork {
     this._gltfTransformPass?.destroy();
     this._gltfTransformPass = undefined;
     this._fractureRuntime.destroy();
+    this._gpuShatterPass?.destroy();
+    this._gpuShatterPass = undefined;
+    this._collapseEpoch++;
+    for (const t of this._collapseTimers) {
+      clearTimeout(t);
+    }
+    this._collapseTimers.clear();
+    this._destroyedSpatialKeys.clear();
+    this._spatialIndex.clear();
+    this._spatialIndexLoading.clear();
+    this._impactScheduler.reset();
+    this._staticColliders.reset();
     if (this._oitPreparing !== undefined) {
       const lateOit = await this._oitPreparing.catch(() => undefined);
       if (lateOit !== undefined && lateOit !== this._oitStage) {
@@ -2338,6 +3389,7 @@ export class ModelCollection implements SceneGeometryWork {
             prepareIndexedGlass: this._prepareMzttDetailSurface,
           });
           try {
+            this._geometryWorkRegistered = true;
             this._backend.setGeometryWork(this);
             this._drawsRevision++;
             this._refreshExplodeFrame();
@@ -2488,6 +3540,7 @@ export class ModelCollection implements SceneGeometryWork {
           };
           words[i * 8 + 5] = cmd.indexCount;
         }
+        this._geometryWorkRegistered = true;
         this._backend.setGeometryWork(this);
       }
       this._place(entry, entry.configuration);
@@ -2726,7 +3779,9 @@ export class ModelCollection implements SceneGeometryWork {
           pipeline: program.pipeline(data.doubleSided, false, this._colorFormat),
           bindings: view.combine(bindings),
           positions: geometry.positions,
-          indices: geometry.indices,
+          get indices(): GPUBuffer {
+            return draw.destructionIndices ?? geometry.indices;
+          },
           indexFormat: geometry.indexFormat,
           indexCount: geometry.indexCount,
         },

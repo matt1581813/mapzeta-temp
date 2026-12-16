@@ -209,6 +209,7 @@ interface TileGpuTransformState {
   stateReadSlot: 0 | 1;
   needsStatefulRepair: boolean;
   cachedCustomStateBuffer?: GPUBuffer | undefined;
+  cachedCustomSpawnBuffer?: GPUBuffer | undefined;
   // Optional GPU dynamic node bounds refit state (allocated only for MZFT v3 refit tiles)
   refitEdgeWidthBytes: 2 | 4;
   refitEdgesBacking?: ManagedBufferBacking | undefined;
@@ -347,7 +348,8 @@ function _buildRefitResourceTopology(reg: NaniteRefitResourceRegistration): Stor
           while (buckets.length <= h) {
             buckets.push([]);
           }
-          const packedChildBase = (((reg.dynSlotBase + childNode * 4) & 0x0fffffff) | ((validMask & 0xf) << 28)) >>> 0;
+          const packedChildBase =
+            (((reg.dynSlotBase + childNode * 4) & 0x0fffffff) | ((validMask & 0xf) << 28)) >>> 0;
           buckets[h]!.push((reg.dynSlotBase + n * 4 + ch) >>> 0, packedChildBase);
         }
       }
@@ -403,6 +405,11 @@ export class NaniteFeatureTransformPass {
   private _computeUniformBacking!: ManagedBufferBacking;
   private _refitUniformBacking!: ManagedBufferBacking;
   private _clusterListBacking!: ManagedBufferBacking;
+  private _dummySpawnBacking!: ManagedBufferBacking;
+  private _shatterSpawnBuffer: GPUBuffer | undefined;
+  private _lastStatefulSubSteps = 0;
+  private _lastStatefulStepTime = 0;
+  private _lastStatefulDidStep = false;
   private _reduceUniformCapacity = INITIAL_REDUCE_SLICE_CAPACITY;
   private _computeUniformCapacity = INITIAL_COMPUTE_SLICE_CAPACITY;
   private _refitUniformCapacity = INITIAL_REFIT_SLICE_CAPACITY;
@@ -568,8 +575,7 @@ export class NaniteFeatureTransformPass {
     if (this._destroyed) {
       throw new Error('NaniteFeatureTransformPass is destroyed.');
     }
-    const targetLayout =
-      options.mode === 'stateful' ? this._customStatefulLayout : this._customComputeLayout;
+    const targetLayout = options.mode === 'stateful' ? this._customStatefulLayout : this._customComputeLayout;
     const compiled = await compileFeatureTransformProgram(this._backend, targetLayout, options);
     if (this._destroyed) {
       return;
@@ -828,6 +834,7 @@ export class NaniteFeatureTransformPass {
       { binding: 4, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
       { binding: 5, visibility: STAGE_COMPUTE, buffer: { type: 'uniform' } },
       { binding: 6, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
+      { binding: 7, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
     ]);
 
     this._refitLayout = await layout([
@@ -940,6 +947,55 @@ export class NaniteFeatureTransformPass {
       this._clusterListCapacity * 16,
       GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
     );
+    // 80B zero-capacity dummy shatter spawn queue (16B header + 64B slot) used when no GpuShatterPass is bound.
+    this._dummySpawnBacking = this._alloc(
+      'nanite feature shatter spawn dummy',
+      80,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+    );
+    this._backend.device.queue.writeBuffer(
+      this._dummySpawnBacking.resource.resource!,
+      0,
+      new Uint32Array(20)
+    );
+  }
+
+  /** Attach or detach an external GPU shatter spawn queue buffer written by stateful FeatureTransformPrograms. */
+  setShatterSpawnBuffer(buffer: GPUBuffer | undefined): void {
+    this._shatterSpawnBuffer = buffer;
+  }
+
+  /** Return live stateful GPU uniform buffer & stepping metadata for zero-copy GpuShatterPass synchronization. */
+  getStatefulSimulationFrame():
+    | {
+        readonly programLabel: string;
+        readonly uniformBuffer: GPUBuffer;
+        readonly uniformByteLength: number;
+        readonly timeSeconds: number;
+        readonly fixedStepSeconds: number;
+        readonly lastSubSteps: number;
+        readonly didStepThisFrame: boolean;
+        readonly originEcef: readonly [number, number, number] | undefined;
+        readonly paused: boolean;
+        readonly sleeping: boolean;
+      }
+    | undefined {
+    const p = this._customProgram;
+    if (p === undefined || p.mode !== 'stateful' || !p.enabled) {
+      return undefined;
+    }
+    return {
+      programLabel: p.id,
+      uniformBuffer: p.uniformBacking.resource.resource!,
+      uniformByteLength: p.uniformLayout.byteLength,
+      timeSeconds: this._lastStatefulStepTime,
+      fixedStepSeconds: p.fixedStepSeconds,
+      lastSubSteps: this._lastStatefulSubSteps,
+      didStepThisFrame: this._lastStatefulDidStep,
+      originEcef: p.originEcef,
+      paused: p.paused,
+      sleeping: p.sleepState === 'sleeping',
+    };
   }
 
   /** Register or update a tile's GPU bounds/frame/manual state when feature transforms activate on it. */
@@ -1172,7 +1228,10 @@ export class NaniteFeatureTransformPass {
           const alias = virtualAliases[a]!;
           const src = alias.sourceLocalId * BOUNDS_WORDS_PER_FEATURE;
           const dst = alias.virtualLocalId * BOUNDS_WORDS_PER_FEATURE;
-          if (src + BOUNDS_WORDS_PER_FEATURE <= boundsWords.length && dst + BOUNDS_WORDS_PER_FEATURE <= targetWords) {
+          if (
+            src + BOUNDS_WORDS_PER_FEATURE <= boundsWords.length &&
+            dst + BOUNDS_WORDS_PER_FEATURE <= targetWords
+          ) {
             upload[dst] = boundsWords[src]!;
             upload[dst + 1] = boundsWords[src + 1]!;
             upload[dst + 2] = boundsWords[src + 2]!;
@@ -1323,7 +1382,8 @@ export class NaniteFeatureTransformPass {
 
     const activeCustom =
       this._customProgram !== undefined && this._customProgram.enabled ? this._customProgram : undefined;
-    const activeStateful = activeCustom !== undefined && activeCustom.mode === 'stateful' ? activeCustom : undefined;
+    const activeStateful =
+      activeCustom !== undefined && activeCustom.mode === 'stateful' ? activeCustom : undefined;
     const isTileStateful = (tile: TileGpuTransformState): boolean =>
       activeStateful !== undefined &&
       (activeStateful.modelIds === undefined || activeStateful.modelIds.includes(tile.modelId));
@@ -1430,6 +1490,9 @@ export class NaniteFeatureTransformPass {
     this._pendingStatelessDispatchCount = 0;
     this._pendingRefitDispatchCount = 0;
     this._pendingRefitCommits.length = 0;
+    this._lastStatefulDidStep = false;
+    this._lastStatefulSubSteps = 0;
+    this._lastStatefulStepTime = activeStateful !== undefined ? activeStateful.timeSeconds : 0;
 
     // 2. On-demand GPU bounds init & reduction for newly bound live MZFT clusters (transactional, unbounded slices).
     const reduceJobs = this._scratchReduceJobs;
@@ -1565,7 +1628,13 @@ export class NaniteFeatureTransformPass {
       }
 
       if (totalClusters > 0) {
-        device.queue.writeBuffer(this._clusterListBacking.resource.resource!, 0, listWords, 0, listCursor * 4);
+        device.queue.writeBuffer(
+          this._clusterListBacking.resource.resource!,
+          0,
+          listWords,
+          0,
+          listCursor * 4
+        );
       }
 
       const strideWords = UNIFORM_STRIDE / 4;
@@ -1730,7 +1799,12 @@ export class NaniteFeatureTransformPass {
 
     const totalDispatchSlices = computeTiles.length + statefulJobs.length;
     if (totalDispatchSlices === 0) {
-      if (activeStateful !== undefined && hasAnyStatefulTile && !activeStateful.paused && activeStateful.sleepState !== 'sleeping') {
+      if (
+        activeStateful !== undefined &&
+        hasAnyStatefulTile &&
+        !activeStateful.paused &&
+        activeStateful.sleepState !== 'sleeping'
+      ) {
         // Persist fractional fixed-step accumulator even on subSteps === 0 frames so high-Hz displays accumulate cleanly.
         this._pendingStatefulProgramCommit = {
           program: activeStateful,
@@ -1793,8 +1867,7 @@ export class NaniteFeatureTransformPass {
       this._computeUniformWords[w + 1] = tile.headerWordOffset >>> 0;
       this._computeUniformWords[w + 2] = tile.transformTableWordOffset >>> 0;
       if (tileCustom) {
-        const flags =
-          (writeParity & 1) | ((prevValid & 1) << 1) | (writeBoth ? 4 : 0) | 8;
+        const flags = (writeParity & 1) | ((prevValid & 1) << 1) | (writeBoth ? 4 : 0) | 8;
         this._computeUniformWords[w + 3] = flags >>> 0;
         this._computeUniformFloats[w + 4] = activeCustom!.timeSeconds;
         this._computeUniformFloats[w + 5] = 0;
@@ -2071,6 +2144,7 @@ export class NaniteFeatureTransformPass {
     if (activeStateful !== undefined && statefulJobs.length > 0) {
       const p = activeStateful;
       const customUserBuf = p.uniformBacking.resource.resource!;
+      const activeSpawnBuf = this._shatterSpawnBuffer ?? this._dummySpawnBacking.resource.resource!;
       const getStatefulBindGroup = (tile: TileGpuTransformState): GPUBindGroup => {
         const manualBuf = tile.manualBacking.resource.resource!;
         const stateBuf = tile.stateBacking!.resource.resource!;
@@ -2081,6 +2155,7 @@ export class NaniteFeatureTransformPass {
           tile.cachedCustomUniformBuffer !== computeUniformBuf ||
           tile.cachedCustomUserUniformBuffer !== customUserBuf ||
           tile.cachedCustomStateBuffer !== stateBuf ||
+          tile.cachedCustomSpawnBuffer !== activeSpawnBuf ||
           tile.cachedCustomPipeline !== p.compiled.pipeline
         ) {
           tile.customComputeBindGroup = device.createBindGroup({
@@ -2096,6 +2171,7 @@ export class NaniteFeatureTransformPass {
                 resource: { buffer: customUserBuf, offset: 0, size: p.uniformLayout.byteLength },
               },
               { binding: 6, resource: { buffer: stateBuf } },
+              { binding: 7, resource: { buffer: activeSpawnBuf } },
             ],
           });
           tile.cachedCustomPoolBuffer = poolBuf;
@@ -2103,6 +2179,7 @@ export class NaniteFeatureTransformPass {
           tile.cachedCustomUniformBuffer = computeUniformBuf;
           tile.cachedCustomUserUniformBuffer = customUserBuf;
           tile.cachedCustomStateBuffer = stateBuf;
+          tile.cachedCustomSpawnBuffer = activeSpawnBuf;
           tile.cachedCustomPipeline = p.compiled.pipeline;
         }
         return tile.customComputeBindGroup;
@@ -2112,6 +2189,12 @@ export class NaniteFeatureTransformPass {
       for (let j = 0; j < statefulStepTiles.length; j++) {
         encoder.clearBuffer(statefulStepTiles[j]!.stateBacking!.resource.resource!, 0, 4);
       }
+      if (didStatefulStep && this._shatterSpawnBuffer !== undefined) {
+        encoder.clearBuffer(this._shatterSpawnBuffer, 0, 4);
+      }
+      this._lastStatefulDidStep = didStatefulStep;
+      this._lastStatefulSubSteps = didStatefulStep ? statefulSubSteps : 0;
+      this._lastStatefulStepTime = p.timeSeconds;
 
       if (didStatefulInit) {
         const initPass = encoder.beginComputePass({ label: 'nanite.statefulFeatureInit' });
@@ -2121,7 +2204,9 @@ export class NaniteFeatureTransformPass {
           if (job.op !== 'init') {
             continue;
           }
-          initPass.setBindGroup(0, getStatefulBindGroup(job.tile), [(computeTiles.length + j) * UNIFORM_STRIDE]);
+          initPass.setBindGroup(0, getStatefulBindGroup(job.tile), [
+            (computeTiles.length + j) * UNIFORM_STRIDE,
+          ]);
           initPass.dispatchWorkgroups(Math.ceil(job.tile.localCount / 64), 1, 1);
         }
         initPass.end();
@@ -2135,7 +2220,9 @@ export class NaniteFeatureTransformPass {
           if (job.op !== 'step') {
             continue;
           }
-          stepPass.setBindGroup(0, getStatefulBindGroup(job.tile), [(computeTiles.length + j) * UNIFORM_STRIDE]);
+          stepPass.setBindGroup(0, getStatefulBindGroup(job.tile), [
+            (computeTiles.length + j) * UNIFORM_STRIDE,
+          ]);
           stepPass.dispatchWorkgroups(Math.ceil(job.tile.localCount / 64), 1, 1);
         }
         stepPass.end();
@@ -2156,7 +2243,9 @@ export class NaniteFeatureTransformPass {
           if (job.op !== 'repair') {
             continue;
           }
-          repairPass.setBindGroup(0, getStatefulBindGroup(job.tile), [(computeTiles.length + j) * UNIFORM_STRIDE]);
+          repairPass.setBindGroup(0, getStatefulBindGroup(job.tile), [
+            (computeTiles.length + j) * UNIFORM_STRIDE,
+          ]);
           repairPass.dispatchWorkgroups(Math.ceil(job.tile.localCount / 64), 1, 1);
         }
         repairPass.end();
@@ -2187,7 +2276,13 @@ export class NaniteFeatureTransformPass {
           }
           const dstBuf = slot.backing.resource.resource!;
           for (let k = 0; k < tileCount; k++) {
-            encoder.copyBufferToBuffer(statefulStepTiles[k]!.stateBacking!.resource.resource!, 0, dstBuf, k * 16, 16);
+            encoder.copyBufferToBuffer(
+              statefulStepTiles[k]!.stateBacking!.resource.resource!,
+              0,
+              dstBuf,
+              k * 16,
+              16
+            );
           }
           slot.state = 'encoded';
           slot.tileCount = tileCount;
@@ -2212,7 +2307,11 @@ export class NaniteFeatureTransformPass {
           : p.timeSeconds,
         nextSimulationTick: didStatefulStep ? statefulStepTargetTick : p.simulationTick,
         nextSleepState: nextSleep,
-        nextFramesSinceReadback: encodedReadback ? 0 : didStatefulStep ? p.framesSinceReadback + 1 : p.framesSinceReadback,
+        nextFramesSinceReadback: encodedReadback
+          ? 0
+          : didStatefulStep
+            ? p.framesSinceReadback + 1
+            : p.framesSinceReadback,
         dispatchDelta: statefulJobs.length,
       };
     }
@@ -2228,7 +2327,10 @@ export class NaniteFeatureTransformPass {
     encoder: GPUCommandEncoder,
     pool: NaniteFeatureStylePool,
     scene: NaniteSceneTable | undefined,
-    computeTiles: readonly { readonly tile: TileGpuTransformState; readonly kind: 'change' | 'stream' | 'settle' }[],
+    computeTiles: readonly {
+      readonly tile: TileGpuTransformState;
+      readonly kind: 'change' | 'stream' | 'settle';
+    }[],
     statefulJobs: readonly { readonly tile: TileGpuTransformState; readonly op: 'init' | 'step' | 'repair' }[]
   ): void {
     if (scene === undefined) {
@@ -2539,11 +2641,7 @@ export class NaniteFeatureTransformPass {
         );
         tile.refitLeafJobsCapWords = cap;
       }
-      this._backend.device.queue.writeBuffer(
-        tile.refitLeafJobsBacking.resource.resource!,
-        0,
-        mergedLeaf
-      );
+      this._backend.device.queue.writeBuffer(tile.refitLeafJobsBacking.resource.resource!, 0, mergedLeaf);
     }
 
     const heightWordCounts = new Uint32Array(maxHeights);
@@ -2570,7 +2668,10 @@ export class NaniteFeatureTransformPass {
         }
         spans.push({ start: startJob, count: (cursor >>> 1) - startJob });
       }
-      if (tile.refitInternalJobsBacking === undefined || totalInternalWords > tile.refitInternalJobsCapWords) {
+      if (
+        tile.refitInternalJobsBacking === undefined ||
+        totalInternalWords > tile.refitInternalJobsCapWords
+      ) {
         let cap = Math.max(128, tile.refitInternalJobsCapWords);
         while (cap < totalInternalWords) {
           cap *= 2;
@@ -2585,11 +2686,7 @@ export class NaniteFeatureTransformPass {
         );
         tile.refitInternalJobsCapWords = cap;
       }
-      this._backend.device.queue.writeBuffer(
-        tile.refitInternalJobsBacking.resource.resource!,
-        0,
-        mergedInt
-      );
+      this._backend.device.queue.writeBuffer(tile.refitInternalJobsBacking.resource.resource!, 0, mergedInt);
     }
     tile.refitInternalHeightSpans = spans;
 
@@ -2628,11 +2725,7 @@ export class NaniteFeatureTransformPass {
         );
         tile.refitRootJobsCapWords = cap;
       }
-      this._backend.device.queue.writeBuffer(
-        tile.refitRootJobsBacking.resource.resource!,
-        0,
-        mergedRoot
-      );
+      this._backend.device.queue.writeBuffer(tile.refitRootJobsBacking.resource.resource!, 0, mergedRoot);
     }
   }
 
@@ -2712,6 +2805,9 @@ export class NaniteFeatureTransformPass {
     this._pendingStatelessDispatchCount = 0;
     this._pendingRefitDispatchCount = 0;
     this._pendingRefitCommits.length = 0;
+    this._lastStatefulDidStep = false;
+    this._lastStatefulSubSteps = 0;
+    this._lastStatefulStepTime = this._customProgram?.timeSeconds ?? 0;
     if ((submitted || this._destroyed) && this._pendingRelease.length > 0) {
       for (const backing of this._pendingRelease) {
         this._manager.releaseBacking(backing);
@@ -2854,6 +2950,10 @@ export class NaniteFeatureTransformPass {
     if (this._clusterListBacking !== undefined) {
       this._pendingRelease.push(this._clusterListBacking);
     }
+    if (this._dummySpawnBacking !== undefined) {
+      this._pendingRelease.push(this._dummySpawnBacking);
+    }
+    this._shatterSpawnBuffer = undefined;
     this.settle();
     for (const p of this._pipelines) {
       this._backend.pipelineCompiler.release(p);

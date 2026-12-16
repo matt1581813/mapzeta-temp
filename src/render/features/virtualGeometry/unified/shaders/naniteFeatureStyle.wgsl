@@ -9,6 +9,7 @@ const NANITE_STYLE_FLAG_ALPHA_ZERO: u32 = 32u;
 const NANITE_STYLE_FLAG_TRANSLUCENT: u32 = 64u;
 const NANITE_STYLE_FLAG_OUTLINE: u32 = 128u;
 const NANITE_STYLE_FLAG_OUTLINE_XRAY: u32 = 256u;
+const NANITE_STYLE_FLAG_DESTROYED: u32 = 512u;
 
 const NANITE_INST_FLAG_BLEND: u32 = 1u;
 const NANITE_INST_FLAG_INSTANCE_STYLE: u32 = 2u;
@@ -198,7 +199,8 @@ fn isNaniteStyleOpaqueDrawable(instInfoZ: u32, styleOff: u32) -> bool {
     return (instInfoZ & NANITE_INST_FLAG_BLEND) == 0u;
   }
   let flags = featureStyleArena[styleOff + 8u];
-  if ((flags & (NANITE_STYLE_FLAG_HIDDEN | NANITE_STYLE_FLAG_ALPHA_ZERO | NANITE_STYLE_FLAG_TRANSLUCENT)) != 0u) {
+  if ((flags & (NANITE_STYLE_FLAG_HIDDEN | NANITE_STYLE_FLAG_DESTROYED |
+      NANITE_STYLE_FLAG_ALPHA_ZERO | NANITE_STYLE_FLAG_TRANSLUCENT)) != 0u) {
     return false;
   }
   if ((flags & NANITE_STYLE_FLAG_HAS_ALPHA) != 0u) {
@@ -212,7 +214,8 @@ fn isNaniteStyleGlassDrawable(instInfoZ: u32, baseAlpha: f32, styleOff: u32) -> 
     return (instInfoZ & NANITE_INST_FLAG_BLEND) != 0u && baseAlpha > 0.0;
   }
   let flags = featureStyleArena[styleOff + 8u];
-  if ((flags & (NANITE_STYLE_FLAG_HIDDEN | NANITE_STYLE_FLAG_ALPHA_ZERO)) != 0u) {
+  if ((flags & (NANITE_STYLE_FLAG_HIDDEN | NANITE_STYLE_FLAG_DESTROYED |
+      NANITE_STYLE_FLAG_ALPHA_ZERO)) != 0u) {
     return false;
   }
   if ((flags & NANITE_STYLE_FLAG_TRANSLUCENT) != 0u) {
@@ -232,7 +235,8 @@ fn isNaniteStylePickable(instInfoZ: u32, baseAlpha: f32, styleOff: u32, glassOnl
     return baseAlpha > 0.0;
   }
   let flags = featureStyleArena[styleOff + 8u];
-  return (flags & (NANITE_STYLE_FLAG_HIDDEN | NANITE_STYLE_FLAG_ALPHA_ZERO)) == 0u;
+  return (flags & (NANITE_STYLE_FLAG_HIDDEN | NANITE_STYLE_FLAG_DESTROYED |
+      NANITE_STYLE_FLAG_ALPHA_ZERO)) == 0u;
 }
 
 fn getNaniteStyleOutlineGroup(styleOff: u32) -> u32 {
@@ -240,7 +244,8 @@ fn getNaniteStyleOutlineGroup(styleOff: u32) -> u32 {
     return 0u;
   }
   let flags = featureStyleArena[styleOff + 8u];
-  if ((flags & NANITE_STYLE_FLAG_HIDDEN) != 0u || (flags & NANITE_STYLE_FLAG_OUTLINE) == 0u) {
+  if ((flags & (NANITE_STYLE_FLAG_HIDDEN | NANITE_STYLE_FLAG_DESTROYED)) != 0u ||
+      (flags & NANITE_STYLE_FLAG_OUTLINE) == 0u) {
     return 0u;
   }
   return featureStyleArena[styleOff + 9u] & 0xffu;

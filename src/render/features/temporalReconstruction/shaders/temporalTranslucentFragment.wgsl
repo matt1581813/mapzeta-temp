@@ -4,6 +4,12 @@ struct TemporalTranslucentOutput {
 }
 
 fn temporalStaticGlassOutput(color:vec4f, depth:f32)->TemporalTranslucentOutput {
+  if (depth < 0.0) {
+    if (color.a <= 0.0) {
+      discard;
+    }
+    return TemporalTranslucentOutput(color, vec2f(temporalTranslucentCoverage, 1.0));
+  }
   let parts=frexp(depth);
   return TemporalTranslucentOutput(color,vec2f(f32(parts.exp-temporalGlassExponentBias),parts.fract));
 }

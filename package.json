@@ -22,6 +22,7 @@
   "scripts": {
     "test:occlusion": "node tools/runOcclusionAcceptance.mjs",
     "build:core": "node packages/cesiumCore/tools/build.mjs buildConfig.json",
+    "build:wasm": "node tools/buildWasm.mjs --rebuild",
     "check:wgsl": "node --max-old-space-size=2000 --max-semi-space-size=16 tools/shaders/checkWgsl.mjs tools/shaders/wgslConfig.json",
     "test:wgsl": "node --max-old-space-size=2000 --max-semi-space-size=16 --test --test-concurrency=1 tests/tools/checkWgsl.test.mjs",
     "typecheck": "node tools/typecheck.mjs tools/projectConfig.json",

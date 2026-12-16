@@ -27,9 +27,11 @@ fn currentBilinear(uv:vec2f)->vec4f {
 // on the color-history grid, so both histories can keep their original targets.
 // Glass over depth (0,1] maps to [-.5,0); -.75 encodes orthographic depth0.
 // Untagged and tagged background have distinct sentinels, -1 and -2.
-fn hasGlassHistory(value:f32)->bool { return value < 0.0 && value != -1.0; }
+fn hasDynamicGlassHistory(value:f32)->bool { return value < -2.5; }
+fn hasGlassHistory(value:f32)->bool { return value < 0.0 && value != -1.0 && value >= -2.5; }
 fn readHistoryDepth(q:vec2i, hasGlass:bool)->f32 {
   let value=textureLoad(historyDepth,q,0).x;
+  if(hasDynamicGlassHistory(value)) { return -1.0; }
   if(!hasGlass || !hasGlassHistory(value)) { return value; }
   if(value==-2.0) { return -1.0; }
   return select(-2.0*value,0.0,value==-.75);
@@ -39,6 +41,7 @@ fn tagHistoryDepth(depth:f32)->f32 {
   return select(-.5*depth,-.75,depth==0.0);
 }
 fn isGlassMotion(motion:vec2f)->bool { return motion.x==temporalTranslucentCoverage; }
+fn isDynamicGlassMotion(motion:vec2f)->bool { return motion.x==temporalTranslucentCoverage && motion.y>0.5; }
 // Static Nanite glass is fixed in world space; its front surface can be reprojected using camera transforms.
 fn glassSurface(backing:vec2f, encoded:vec2f)->vec2f {
   if(isStaticGlassSample(encoded) && backing.y!=temporalInvalid) {
@@ -136,6 +139,7 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
   var footprintInvalid=false;
   var footprintBackground=false;
   var footprintGlass=false;
+  var footprintDynamicGlass=false;
   var minimumMotion=vec2f(1e30); var maximumMotion=vec2f(-1e30);
   for(var y=0;y<2;y++) { for(var x=0;x<2;x++) {
     let candidatePixel=clamp(footprint+vec2i(x,y),vec2i(0),hi);
@@ -145,6 +149,8 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
     // different surface is closer. Zero-weight neighbors contribute nothing.
     if(weight>0.0 && (currentGlass || candidate.y!=temporalBackground)) {
       let encodedMotion=textureLoad(rawMotion,candidatePixel,0).xy;
+      let isDynGlass=isDynamicGlassMotion(encodedMotion);
+      footprintDynamicGlass=footprintDynamicGlass || isDynGlass;
       footprintGlass=footprintGlass || isGlassMotion(encodedMotion) || (stationary && isStaticGlassSample(encodedMotion));
       if(movingGlass){candidate=glassSurface(candidate,encodedMotion);}
       if(candidate.y!=temporalBackground) {
@@ -159,14 +165,16 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
     footprintBackground=footprintBackground || (weight>0.0 && candidate.y==temporalBackground);
     if(weight>0.0 && candidate.y!=temporalBackground && (surface.y==temporalBackground || candidate.x>surface.x)) { surface=candidate; surfacePixel=candidatePixel; }
   }}
+  let prevDynamicGlass=hasDynamicGlassHistory(textureLoad(historyDepth,clamp(vec2i(pixel.xy),vec2i(0),hi),0).x);
   var motion=unpackMotion(textureLoad(rawMotion,surfacePixel,0).xy);
   var expectedDepth=surface.y;
   // A mixed glass/background color has no single predecessor during movement.
-  var valid=temporal.viewportWeight.w>.5 && !footprintInvalid && (!footprintGlass || stationary);
+  // Dynamic moving glass shards bypass TAA history on entry and cleanly flush on exit without disturbing intact static facades.
+  var valid=temporal.viewportWeight.w>.5 && !footprintInvalid && !footprintDynamicGlass && !prevDynamicGlass && (!footprintGlass || stationary);
   var stationaryEdge=false;
   var stationaryGlassEdge=false;
   var stationarySubpixel=false;
-  let pureStatic=stationary && temporal.viewportWeight.w>.5 && !footprintInvalid &&
+  let pureStatic=stationary && temporal.viewportWeight.w>.5 && !footprintInvalid && !footprintDynamicGlass && !prevDynamicGlass &&
     (currentGlass==previousGlass) &&
     (surface.y==temporalBackground || dot(motion*size,motion*size)<=.0625);
   // A single predecessor UV cannot represent two surfaces whose velocities
@@ -395,6 +403,7 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
   var rasterSurface=textureLoad(surfaceData,vec2i(pixel.xy),0).xy;
   if(movingGlass){rasterSurface=glassSurface(rasterSurface,textureLoad(rawMotion,vec2i(pixel.xy),0).xy);}
   output.rawDepth=select(rasterSurface.x,-1.0,rasterSurface.y==temporalBackground);
-  if(accumulatedGlass) { output.rawDepth=tagHistoryDepth(output.rawDepth); }
+  if(footprintDynamicGlass) { output.rawDepth=-4.0; }
+  else if(accumulatedGlass) { output.rawDepth=tagHistoryDepth(output.rawDepth); }
   return output;
 }

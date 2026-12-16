@@ -72,22 +72,9 @@ const FORBIDDEN_ATTRIBUTES = new Set([
   '@invariant',
 ]);
 
-const FORBIDDEN_KEYWORDS = new Set([
-  'enable',
-  'diagnostic',
-  'requires',
-  'override',
-  'loop',
-  'atomic',
-]);
+const FORBIDDEN_KEYWORDS = new Set(['enable', 'diagnostic', 'requires', 'override', 'loop', 'atomic']);
 
-const FORBIDDEN_ADDRESS_SPACES = new Set([
-  'storage',
-  'uniform',
-  'workgroup',
-  'private',
-  'handle',
-]);
+const FORBIDDEN_ADDRESS_SPACES = new Set(['storage', 'uniform', 'workgroup', 'private', 'handle']);
 
 /** Tokenize WGSL while stripping comments (including nested block comments) and tracking exact 1-based line/column. */
 function _scanWgslTokens(source: string): ScannedToken[] {
@@ -245,7 +232,8 @@ export function validateUserFeatureWgsl(
             section,
             line: tok.line,
             column: tok.column,
-            message: 'Unbounded "while (true)" loop is forbidden in FeatureTransformProgram; use a bounded for-loop.',
+            message:
+              'Unbounded "while (true)" loop is forbidden in FeatureTransformProgram; use a bounded for-loop.',
           });
         }
       }
@@ -468,6 +456,9 @@ struct _mz_LoadedFrame {
 }
 
 fn _mz_outputToAffine(featOut: FeatureOutput, frame: _mz_LoadedFrame) -> _mz_Affine3x4 {
+  if (featOut.scale.x <= 0.0 || featOut.scale.y <= 0.0 || featOut.scale.z <= 0.0) {
+    return _mz_Affine3x4(vec4f(0.0), vec4f(0.0), vec4f(0.0));
+  }
   let rotWorld = axisAngleMat3(featOut.rotationAxisWorld, featOut.rotationAngle);
   let sVec = max(featOut.scale, vec3f(1e-4));
   let dispLocal = frame.invM * featOut.translationWorld + featOut.translationLocal;
@@ -757,7 +748,23 @@ struct _mz_StateStorage {
   slots: array<vec4f>,
 }
 
+struct _mz_ShatterSpawnEvent {
+  posAndMeta: vec4f,
+  extAndSeed: vec4f,
+  velAndBurst: vec4f,
+  axisAndRadius: vec4f,
+}
+
+struct _mz_ShatterSpawnQueue {
+  count: atomic<u32>,
+  capacity: u32,
+  _pad0: u32,
+  _pad1: u32,
+  events: array<_mz_ShatterSpawnEvent>,
+}
+
 @group(0) @binding(6) var<storage, read_write> _mz_stateBuf: _mz_StateStorage;
+@group(0) @binding(7) var<storage, read_write> _mz_spawnQueue: _mz_ShatterSpawnQueue;
 var<workgroup> _mz_wgActive: atomic<u32>;
 
 fn _mz_readStateSlot(baseIdx: u32) -> FeatureState {
@@ -834,19 +841,79 @@ fn stepStatefulFeatures(
 
     var curState = _mz_readStateSlot(readBase);
     var lastOut = defaultFeatureOutput();
+    var spawnShardCount = 0u;
+    var spawnMatSlot = 0u;
+    var spawnEvSlot = 0u;
+    var spawnEnqueued = false;
+    var spawnBurst = 1.0;
+    var spawnVelWorld = vec3f(0.0);
     let baseTime = _mz_tp.timing.x;
     let fixedDt = _mz_tp.timing.y;
     for (var s = 0u; s < subSteps; s = s + 1u) {
+      let prevState = curState;
+      let prevOut = lastOut;
       let simTime = baseTime + f32(s) * fixedDt;
       let ctx = _mz_buildFeatureContext(localId, localCount, frame, simTime, fixedDt);
       let stepRes = stepFeature(ctx, _mz_userUniforms, curState);
       curState = stepRes.state;
       lastOut = stepRes.output;
+      let reqShards = lastOut.fractureRequest & 0xffu;
+      if (reqShards > 0u && !spawnEnqueued) {
+        if (_mz_spawnQueue.capacity > 0u) {
+          let evSlot = atomicAdd(&_mz_spawnQueue.count, 1u);
+          if (evSlot < _mz_spawnQueue.capacity) {
+            spawnEnqueued = true;
+            spawnEvSlot = evSlot;
+            spawnShardCount = min(reqShards, 16u);
+            spawnMatSlot = (lastOut.fractureRequest >> 8u) & 0xffu;
+            spawnBurst = lastOut.damage;
+            spawnVelWorld = lastOut.translationLocal;
+          } else {
+            // Queue overflow for this frame: roll back so the intact panel stays visible & retries next frame.
+            curState = prevState;
+            if (s > 0u) {
+              lastOut = prevOut;
+            } else {
+              lastOut = defaultFeatureOutput();
+            }
+            lastOut.canSleep = 0u;
+            break;
+          }
+        } else {
+          // Zero-capacity dummy queue (no GpuShatterPass bound): do not hide the original panel without spawning shards.
+          curState = prevState;
+          if (s > 0u) {
+            lastOut = prevOut;
+          } else {
+            lastOut = defaultFeatureOutput();
+          }
+          break;
+        }
+      }
     }
 
     _mz_writeStateSlot(writeBase, curState);
     if (lastOut.canSleep == 0u) {
       isFeatureActive = 1u;
+    }
+
+    if (spawnEnqueued && spawnShardCount > 0u) {
+      let spawnWorldPos = frame.anchorMinusOrigin + frame.mMat * frame.pivotLocal;
+      let spawnWorldExt =
+        abs(frame.mMat[0]) * frame.halfLocal.x +
+        abs(frame.mMat[1]) * frame.halfLocal.y +
+        abs(frame.mMat[2]) * frame.halfLocal.z;
+      let packedMeta =
+        (spawnShardCount & 0xffu) |
+        ((frame.materialClass & 0xffu) << 8u) |
+        ((spawnMatSlot & 0xffu) << 24u);
+      let spawnSeed = (localId + 1u) ^ (_mz_tp.counts.x * 2654435761u) ^ (_mz_tp.stateMeta.w * 2246822519u);
+      _mz_spawnQueue.events[spawnEvSlot] = _mz_ShatterSpawnEvent(
+        vec4f(spawnWorldPos, bitcast<f32>(packedMeta)),
+        vec4f(spawnWorldExt, bitcast<f32>(spawnSeed)),
+        vec4f(spawnVelWorld, spawnBurst),
+        vec4f(frame.upWorld, length(spawnWorldExt))
+      );
     }
 
     var mFinal = _mz_outputToAffine(lastOut, frame);
@@ -971,8 +1038,7 @@ export function assembleFeatureTransformShader(
     }
   }
 
-  const footer =
-    options.mode === 'stateful' ? _buildStatefulFooter(options.stateVec4s) : STATELESS_FOOTER;
+  const footer = options.mode === 'stateful' ? _buildStatefulFooter(options.stateVec4s) : STATELESS_FOOTER;
   const code = prefix + helpersBlock + initBlock + bodyBlock + footer;
   return {
     mode: options.mode,
@@ -1118,12 +1184,7 @@ export async function compileFeatureTransformProgram(
     const errors = info.messages.filter((m) => m.type === 'error');
     if (errors.length > 0) {
       const mapped = errors.map((e) =>
-        mapTemplateLineToUserDiagnostic(
-          assembled,
-          Math.max(1, e.lineNum),
-          Math.max(1, e.linePos),
-          e.message
-        )
+        mapTemplateLineToUserDiagnostic(assembled, Math.max(1, e.lineNum), Math.max(1, e.linePos), e.message)
       );
       throw new FeatureTransformCompilationError(options.id, mapped);
     }

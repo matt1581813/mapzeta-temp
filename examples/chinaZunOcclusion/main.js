@@ -4,7 +4,8 @@ import { attachStylePanel } from './stylePanel.js';
 
 const status = document.querySelector('#status');
 async function main() {
-  const enu = Transforms.eastNorthUpToFixedFrame(Cartesian3.fromDegrees(116.459, 39.912, 0));
+  const buildingOrigin = Cartesian3.fromDegrees(116.459, 39.912, 0);
+  const enu = Transforms.eastNorthUpToFixedFrame(buildingOrigin);
   const center = new Cartesian3(0, 0, 263.7249688720703);
   const target = Matrix4.multiplyByPoint(enu, center, new Cartesian3());
   const lowerCenter = new Cartesian3(0, 0, 117);
@@ -47,14 +48,20 @@ async function main() {
     (message) => {
       status.textContent = message;
     },
-    { enu, up, Cartesian3, Matrix4 }
+    { originEcef: [buildingOrigin.x, buildingOrigin.y, buildingOrigin.z] }
   );
   const response = await fetch('/manifest.json');
   if (!response.ok) throw Error('模型清单读取失败 ' + response.status);
   const { models } = await response.json();
   for (const { modelOptions, section } of models) {
     status.textContent = '加载 ' + section;
-    const model = await viewer.scene.models.add(modelOptions);
+    const model = await viewer.scene.models.add({
+      ...modelOptions,
+      materialPhysics: {
+        translucent: 'glass',
+        opaque: 'reinforcedConcrete',
+      },
+    });
     await model.readyPromise;
   }
   status.textContent = '点击构件查看来源';

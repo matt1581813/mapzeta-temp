@@ -5,6 +5,7 @@ import {
   type ClipTriangle,
   fractureTriangleMesh,
   intersectRayMesh,
+  resolveTargetPieceCount,
   splitMeshByPlane,
 } from '../../src/resource/features/fracture/PrimitiveFracturer.js';
 import {
@@ -12,6 +13,10 @@ import {
   readFeatureFractureOptions,
   readFracturePackagePayload,
 } from '../../src/shared/protocol/FeatureFractureProtocol.js';
+import {
+  DESTRUCTION_MATERIAL_PRESETS,
+  resolveDestructionMaterial,
+} from '../../src/shared/destruction/DestructionMaterialPresets.js';
 import { readNativeStreamRequest, readNativeStreamResult } from '../../src/shared/nanite/NativeStream.js';
 import {
   readSceneCommand,
@@ -718,4 +723,83 @@ test('PrimitiveFracturer caps twin side-by-side equal-height holes cleanly witho
   assert.equal(intersectRayMesh(posMesh.positions, posMesh.indices, [-1.5, 0, 10], [0, 0, -1]), undefined);
   assert.equal(intersectRayMesh(posMesh.positions, posMesh.indices, [1.5, 0, 10], [0, 0, -1]), undefined);
   assert.ok(intersectRayMesh(posMesh.positions, posMesh.indices, [0, 0, 10], [0, 0, -1]) !== undefined);
+});
+
+test('resolveTargetPieceCount maps percentage fractureDensity monotonically by density and physical mesh scale', () => {
+  const d25 = readFeatureFractureOptions({ fractureDensity: 0.25 });
+  const d55 = readFeatureFractureOptions({ fractureDensity: 0.55 });
+  const d90 = readFeatureFractureOptions({ fractureDensity: 0.9 });
+  assert.equal(d25.fractureDensity, 0.25);
+
+  const small25 = resolveTargetPieceCount(d25, 1.0, true);
+  const std25 = resolveTargetPieceCount(d25, 4.0, true);
+  const slab25 = resolveTargetPieceCount(d25, 25.0, false);
+  const std55 = resolveTargetPieceCount(d55, 4.0, true);
+  const std90 = resolveTargetPieceCount(d90, 4.0, true);
+
+  assert.ok(small25 < std25 && std25 < slab25, `expected scale growth: ${small25} < ${std25} < ${slab25}`);
+  assert.ok(std25 < std55 && std55 < std90, `expected density growth: ${std25} < ${std55} < ${std90}`);
+  assert.throws(() => readFeatureFractureOptions({ fractureDensity: 0.01 }), RangeError);
+  assert.throws(() => readFeatureFractureOptions({ fractureDensity: 1.2 }), RangeError);
+});
+
+test('Destruction material presets differentiate woodSplinter, ductile metal caps/density, and auto inference', () => {
+  // Auto inference across architectural palette.
+  assert.equal(resolveDestructionMaterial('auto', true, [0.09, 0.23, 0.36, 0.32]), 'glass');
+  assert.equal(resolveDestructionMaterial('auto', false, [0.68, 0.72, 0.77, 1.0]), 'metal');
+  assert.equal(resolveDestructionMaterial('auto', false, [0.4, 0.42, 0.45, 1.0]), 'concrete');
+  assert.equal(resolveDestructionMaterial('auto', false, [0.75, 0.77, 0.8, 1.0]), 'masonry');
+  assert.equal(resolveDestructionMaterial('auto', false, [0.55, 0.38, 0.22, 1.0]), 'wood');
+  assert.equal(resolveDestructionMaterial('metal', true), 'metal');
+  assert.throws(() => readFeatureFractureOptions({ material: 'rubber' as never }), TypeError);
+
+  // Beam mesh (6m x 0.6m x 0.4m): wood -> woodSplinter light long strips; metal -> few heavy segments (<= 10).
+  const beam = makeBoxMesh(6.0, 0.6, 0.4);
+  const woodPkg = fractureTriangleMesh({
+    positions: beam.positions,
+    indices: beam.indices,
+    translucent: false,
+    options: readFeatureFractureOptions({
+      pattern: 'auto',
+      material: 'wood',
+      fractureDensity: 0.5,
+      seed: 13,
+    }),
+  });
+  assert.equal(woodPkg.pattern, 'woodSplinter');
+  assert.ok(
+    woodPkg.pieceCount >= 6,
+    `woodSplinter should split beam into multiple slats, got ${woodPkg.pieceCount}`
+  );
+
+  const metalPkg = fractureTriangleMesh({
+    positions: beam.positions,
+    indices: beam.indices,
+    translucent: false,
+    options: readFeatureFractureOptions({
+      pattern: 'auto',
+      material: 'metal',
+      fractureDensity: 0.9,
+      seed: 13,
+    }),
+  });
+  assert.equal(metalPkg.pattern, 'voronoiSolid');
+  assert.ok(
+    metalPkg.pieceCount <= DESTRUCTION_MATERIAL_PRESETS.metal.maxPiecesCap,
+    `ductile metal must cap into few large segments (<=10), got ${metalPkg.pieceCount}`
+  );
+
+  // Total mass reflects real material density ratio (metal 4.2 vs wood 0.75).
+  let woodMass = 0;
+  for (let i = 0; i < woodPkg.pieceCount; i++) {
+    woodMass += woodPkg.pieceVelocities[i * 4 + 3]!;
+  }
+  let metalMass = 0;
+  for (let i = 0; i < metalPkg.pieceCount; i++) {
+    metalMass += metalPkg.pieceVelocities[i * 4 + 3]!;
+  }
+  assert.ok(
+    metalMass > woodMass * 3.5,
+    `metal beam mass (${metalMass.toFixed(2)}) must greatly exceed wood (${woodMass.toFixed(2)})`
+  );
 });

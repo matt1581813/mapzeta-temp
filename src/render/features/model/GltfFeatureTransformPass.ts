@@ -207,6 +207,7 @@ export class GltfFeatureTransformPass {
   private _computeUniformBuffer!: GPUBuffer;
   private _vertexUniformBuffer!: GPUBuffer;
   private _dummyU32Buffer!: GPUBuffer;
+  private _dummySpawnBuffer!: GPUBuffer;
 
   private _reduceUniformCapacity = INITIAL_DRAWS_CAPACITY;
   private _computeUniformCapacity = INITIAL_MODELS_CAPACITY;
@@ -235,7 +236,8 @@ export class GltfFeatureTransformPass {
 
   private readonly _scratchToReduce: ModelGpuTransformState[] = [];
   private readonly _scratchToCompute: ModelGpuTransformState[] = [];
-  private readonly _scratchStatefulJobs: { state: ModelGpuTransformState; op: 'init' | 'step' | 'repair' }[] = [];
+  private readonly _scratchStatefulJobs: { state: ModelGpuTransformState; op: 'init' | 'step' | 'repair' }[] =
+    [];
   private readonly _scratchStatefulStepModels: ModelGpuTransformState[] = [];
   private readonly _readbackSlots: [GltfSleepReadbackSlot, GltfSleepReadbackSlot] = [
     {
@@ -328,8 +330,7 @@ export class GltfFeatureTransformPass {
     if (this._destroyed) {
       throw new Error('GltfFeatureTransformPass is destroyed.');
     }
-    const targetLayout =
-      options.mode === 'stateful' ? this._customStatefulLayout : this._customComputeLayout;
+    const targetLayout = options.mode === 'stateful' ? this._customStatefulLayout : this._customComputeLayout;
     const compiled = await compileFeatureTransformProgram(this._backend, targetLayout, options);
     if (this._destroyed) {
       return;
@@ -584,6 +585,7 @@ export class GltfFeatureTransformPass {
       { binding: 4, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
       { binding: 5, visibility: STAGE_COMPUTE, buffer: { type: 'uniform' } },
       { binding: 6, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
+      { binding: 7, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
     ]);
 
     this._vertexLayout = await layout([
@@ -671,6 +673,12 @@ export class GltfFeatureTransformPass {
       size: this._vertexUniformCapacity * UNIFORM_STRIDE,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    this._dummySpawnBuffer = b.createBufferResource({
+      label: 'gltf feature shatter spawn dummy',
+      size: 80,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    b.device.queue.writeBuffer(this._dummySpawnBuffer, 0, new Uint32Array(20));
     this._dummyU32Buffer = b.createBufferResource({
       label: 'gltf feature transform dummy u32',
       size: 16,
@@ -970,7 +978,8 @@ export class GltfFeatureTransformPass {
     const safeLayerScale = Math.max(0.5, layerHeightScale);
     const activeCustom =
       this._customProgram !== undefined && this._customProgram.enabled ? this._customProgram : undefined;
-    const activeStateful = activeCustom !== undefined && activeCustom.mode === 'stateful' ? activeCustom : undefined;
+    const activeStateful =
+      activeCustom !== undefined && activeCustom.mode === 'stateful' ? activeCustom : undefined;
     const isModelStateful = (state: ModelGpuTransformState): boolean =>
       activeStateful !== undefined &&
       (activeStateful.modelIds === undefined || activeStateful.modelIds.includes(state.modelId));
@@ -1202,7 +1211,9 @@ export class GltfFeatureTransformPass {
             { binding: 3, resource: { buffer: d.state.boundsBuffer } },
           ],
         });
-        pass.setPipeline(d.isInit ? this._initBoundsPipeline.pipeline! : this._reduceBoundsPipeline.pipeline!);
+        pass.setPipeline(
+          d.isInit ? this._initBoundsPipeline.pipeline! : this._reduceBoundsPipeline.pipeline!
+        );
         pass.setBindGroup(0, bg, [i * UNIFORM_STRIDE]);
         if (d.isInit) {
           pass.dispatchWorkgroups(Math.ceil(d.state.localCount / 64), 1, 1);
@@ -1299,11 +1310,7 @@ export class GltfFeatureTransformPass {
         statelessDispatchDelta++;
       } else {
         const flags =
-          (writeParity & 1) |
-          (1 << 1) |
-          (writeBoth ? 4 : 0) |
-          (modelExplodes ? 8 : 0) |
-          ((modeIdx & 3) << 4);
+          (writeParity & 1) | (1 << 1) | (writeBoth ? 4 : 0) | (modelExplodes ? 8 : 0) | ((modeIdx & 3) << 4);
         this._computeUniformWords[w + 3] = flags >>> 0;
         this._computeUniformFloats[w + 4] = modelExplodes ? progress : 0;
         this._computeUniformFloats[w + 5] = modelExplodes ? radius : 0;
@@ -1531,6 +1538,7 @@ export class GltfFeatureTransformPass {
                 resource: { buffer: p.uniformBuffer, offset: 0, size: p.uniformLayout.byteLength },
               },
               { binding: 6, resource: { buffer: stateBuf } },
+              { binding: 7, resource: { buffer: this._dummySpawnBuffer } },
             ],
           });
           state.cachedCustomManualBuffer = state.manualBuffer;
@@ -1554,7 +1562,9 @@ export class GltfFeatureTransformPass {
           if (job.op !== 'init') {
             continue;
           }
-          initPass.setBindGroup(0, getStatefulBindGroup(job.state), [(toCompute.length + j) * UNIFORM_STRIDE]);
+          initPass.setBindGroup(0, getStatefulBindGroup(job.state), [
+            (toCompute.length + j) * UNIFORM_STRIDE,
+          ]);
           initPass.dispatchWorkgroups(Math.ceil(job.state.localCount / 64), 1, 1);
         }
         initPass.end();
@@ -1568,7 +1578,9 @@ export class GltfFeatureTransformPass {
           if (job.op !== 'step') {
             continue;
           }
-          stepPass.setBindGroup(0, getStatefulBindGroup(job.state), [(toCompute.length + j) * UNIFORM_STRIDE]);
+          stepPass.setBindGroup(0, getStatefulBindGroup(job.state), [
+            (toCompute.length + j) * UNIFORM_STRIDE,
+          ]);
           stepPass.dispatchWorkgroups(Math.ceil(job.state.localCount / 64), 1, 1);
         }
         stepPass.end();
@@ -1589,7 +1601,9 @@ export class GltfFeatureTransformPass {
           if (job.op !== 'repair') {
             continue;
           }
-          repairPass.setBindGroup(0, getStatefulBindGroup(job.state), [(toCompute.length + j) * UNIFORM_STRIDE]);
+          repairPass.setBindGroup(0, getStatefulBindGroup(job.state), [
+            (toCompute.length + j) * UNIFORM_STRIDE,
+          ]);
           repairPass.dispatchWorkgroups(Math.ceil(job.state.localCount / 64), 1, 1);
         }
         repairPass.end();
@@ -1642,7 +1656,11 @@ export class GltfFeatureTransformPass {
           : p.timeSeconds,
         nextSimulationTick: didStatefulStep ? statefulStepTargetTick : p.simulationTick,
         nextSleepState: nextSleep,
-        nextFramesSinceReadback: encodedReadback ? 0 : didStatefulStep ? p.framesSinceReadback + 1 : p.framesSinceReadback,
+        nextFramesSinceReadback: encodedReadback
+          ? 0
+          : didStatefulStep
+            ? p.framesSinceReadback + 1
+            : p.framesSinceReadback,
         dispatchDelta: statefulJobs.length,
       };
     }
@@ -1690,10 +1708,7 @@ export class GltfFeatureTransformPass {
       vtxPass.setPipeline(this._transformVerticesPipeline.pipeline!);
       for (let i = 0; i < drawJobs.length; i++) {
         const { state, db } = drawJobs[i]!;
-        if (
-          db.vertexBindGroup === undefined ||
-          db.cachedVertexUniformBuffer !== this._vertexUniformBuffer
-        ) {
+        if (db.vertexBindGroup === undefined || db.cachedVertexUniformBuffer !== this._vertexUniformBuffer) {
           db.vertexBindGroup = device.createBindGroup({
             layout: this._vertexLayout.layout,
             entries: [
@@ -1965,6 +1980,9 @@ export class GltfFeatureTransformPass {
     }
     if (this._dummyU32Buffer !== undefined) {
       this._backend.releaseBufferResource(this._dummyU32Buffer);
+    }
+    if (this._dummySpawnBuffer !== undefined) {
+      this._backend.releaseBufferResource(this._dummySpawnBuffer);
     }
     for (const p of this._pipelines) {
       this._backend.pipelineCompiler.release(p);

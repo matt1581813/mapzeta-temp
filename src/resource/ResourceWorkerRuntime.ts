@@ -43,6 +43,9 @@ import { executeFetchRequest } from './transport/FetchTransport.js';
 import { CacheService } from './cache/CacheService.js';
 import { readCacheCommand } from '../shared/protocol/CacheProtocol.js';
 import type { CacheCommand, CacheNotification } from '../shared/protocol/CacheProtocol.js';
+import { collectRigidBodyEventTransferables } from '../shared/protocol/RigidBodyProtocol.js';
+import type { RigidBodyEvent } from '../shared/protocol/RigidBodyProtocol.js';
+import { RigidBodySessionManager } from './rigidBody/RigidBodyWorld.js';
 import { GltfAsset } from './loaders/GltfAsset.js';
 import { readModelPreparationRequest } from '../shared/data/ModelPreparation.js';
 import type {
@@ -178,6 +181,7 @@ export class ResourceWorkerRuntime {
   private readonly _mzttRoutes = new WeakMap<ArrayBuffer, NativeRootCatalog>();
   private readonly _terrainRgb = new TerrainRgbMeshLoader();
   private readonly _nativePages: NativePageStore;
+  private readonly _rigidBody: RigidBodySessionManager;
 
   /**
    * @param scope Actual Resource Worker close/reportError capability, fixed once at startup.
@@ -185,6 +189,7 @@ export class ResourceWorkerRuntime {
   constructor(scope: ResourceWorkerHost, nativeMetadata: NativePageStoreOptions = {}) {
     this._nativePages = new NativePageStore(nativeMetadata);
     this._scope = scope;
+    this._rigidBody = new RigidBodySessionManager((event) => this.sendRigidBodyEvent(event));
   }
 
   /**
@@ -234,6 +239,7 @@ export class ResourceWorkerRuntime {
     this._tiles.destroy();
     this._terrainRgb.destroy();
     this._nativePages.destroy();
+    this._rigidBody.destroy();
     if (this._port !== undefined) {
       this._port.onmessage = null;
       this._port.onmessageerror = null;
@@ -262,6 +268,21 @@ export class ResourceWorkerRuntime {
   }
 
   /**
+   * @internal Transfer zero-copy rigid-body simulation results directly to Scene Worker.
+   */
+  sendRigidBodyEvent(event: RigidBodyEvent): void {
+    if (this._destroyed || this._port === undefined) {
+      return;
+    }
+    try {
+      const transfer = collectRigidBodyEventTransferables(event);
+      this._port.postMessage({ ...event, version: RESOURCE_PROTOCOL_VERSION }, transfer);
+    } catch (error) {
+      this._fail(error);
+    }
+  }
+
+  /**
    * @private Admit only the fixed protocol and actual request fields at the receiving port boundary.
    */
   private readonly _onMessage = (event: MessageEvent<unknown>): void => {
@@ -278,6 +299,10 @@ export class ResourceWorkerRuntime {
         if (this._cache?.id === command.cacheId) {
           this._cache.notify(command);
         }
+        return;
+      }
+      if (command.type === 'rigidBodyCommand') {
+        this._rigidBody.handleCommand(command);
         return;
       }
       if (command.type === 'cancel') {
@@ -526,70 +551,77 @@ export class ResourceWorkerRuntime {
           : stream?.kind === 'fracturePackage'
             ? collectFracturePackageTransferables(stream.package)
             : stream?.kind === 'featurePages'
-            ? stream.pages.flatMap((page) => (page.bytes === undefined ? [] : [page.bytes]))
-            : stream?.kind === 'featureBounds'
-              ? [
-                  ...(stream.bounds.featureBoundsWords === undefined
-                    ? []
-                    : [stream.bounds.featureBoundsWords.buffer]),
-                  ...(stream.bounds.geomMaxHalfWords === undefined
-                    ? []
-                    : [stream.bounds.geomMaxHalfWords.buffer]),
-                  ...(stream.bounds.nodeQuantHeader === undefined
-                    ? []
-                    : [stream.bounds.nodeQuantHeader.buffer]),
-                  ...(stream.bounds.nodeCentroidWords === undefined
-                    ? []
-                    : [stream.bounds.nodeCentroidWords.buffer]),
-                  ...(stream.bounds.refitLeafMetaWords === undefined
-                    ? []
-                    : [stream.bounds.refitLeafMetaWords.buffer]),
-                  ...(stream.bounds.refitEdgeWords === undefined
-                    ? []
-                    : [stream.bounds.refitEdgeWords.buffer]),
-                ]
-            : stream?.kind === 'preparedRoots'
-            ? stream.rows.flatMap(({ directory, root, topology, routing }) => {
-                const buffers = [directory, root.data.source, root.data.parameters.buffer];
-                if (topology !== undefined) {
-                  buffers.push(topology.buffer);
-                }
-                if (routing !== undefined) {
-                  buffers.push(routing.bytes.buffer);
-                }
-                return buffers;
-              })
-            : stream?.kind === 'preparedPages'
-              ? stream.rows.flatMap((row) =>
-                  row.kind === 'page' ? [row.data.source, row.data.parameters.buffer] : []
-                )
-              : job.operation === 'meshoptGpuGeometry'
-                ? [(value as MeshoptGpuGeometryData).positions, (value as MeshoptGpuGeometryData).indices]
-                : job.operation === 'meshoptGeometry'
-                  ? [
-                      (value as ModelGeometryData).positions.buffer,
-                      (value as ModelGeometryData).indices.buffer,
-                    ]
-                  : stream?.kind === 'page'
-                    ? [stream.data.source, stream.data.parameters.buffer]
-                    : job.operation === 'nativeGeometry'
+              ? stream.pages.flatMap((page) => (page.bytes === undefined ? [] : [page.bytes]))
+              : stream?.kind === 'featureBounds'
+                ? [
+                    ...(stream.bounds.featureBoundsWords === undefined
+                      ? []
+                      : [stream.bounds.featureBoundsWords.buffer]),
+                    ...(stream.bounds.featureIds === undefined ? [] : [stream.bounds.featureIds.buffer]),
+                    ...(stream.bounds.geomMaxHalfWords === undefined
+                      ? []
+                      : [stream.bounds.geomMaxHalfWords.buffer]),
+                    ...(stream.bounds.nodeQuantHeader === undefined
+                      ? []
+                      : [stream.bounds.nodeQuantHeader.buffer]),
+                    ...(stream.bounds.nodeCentroidWords === undefined
+                      ? []
+                      : [stream.bounds.nodeCentroidWords.buffer]),
+                    ...(stream.bounds.refitLeafMetaWords === undefined
+                      ? []
+                      : [stream.bounds.refitLeafMetaWords.buffer]),
+                    ...(stream.bounds.refitEdgeWords === undefined
+                      ? []
+                      : [stream.bounds.refitEdgeWords.buffer]),
+                  ]
+                : stream?.kind === 'preparedRoots'
+                  ? stream.rows.flatMap(({ directory, root, topology, routing }) => {
+                      const buffers = [directory, root.data.source, root.data.parameters.buffer];
+                      if (topology !== undefined) {
+                        buffers.push(topology.buffer);
+                      }
+                      if (routing !== undefined) {
+                        buffers.push(routing.bytes.buffer);
+                      }
+                      return buffers;
+                    })
+                  : stream?.kind === 'preparedPages'
+                    ? stream.rows.flatMap((row) =>
+                        row.kind === 'page' ? [row.data.source, row.data.parameters.buffer] : []
+                      )
+                    : job.operation === 'meshoptGpuGeometry'
                       ? [
-                          (value as NativeGeometryData).source,
-                          (value as NativeGeometryData).parameters.buffer,
+                          (value as MeshoptGpuGeometryData).positions,
+                          (value as MeshoptGpuGeometryData).indices,
                         ]
-                      : job.operation === 'nativeRoot'
-                        ? [(value as NativeRootData).source, (value as NativeRootData).parameters.buffer]
-                        : job.operation === 'model'
-                          ? _modelTransfers(value as ModelPreparationResult)
-                          : job.operation === 'ellipsoid'
-                            ? _ellipsoidTransfers(value as EllipsoidTileData)
-                            : job.operation === 'terrainFill' || job.operation === 'terrainRgb'
-                              ? _fillTransfers(value as TerrainMeshData)
-                              : job.operation === 'image'
-                                ? [value as ImageBitmap]
-                                : body instanceof ArrayBuffer
-                                  ? [body]
-                                  : [];
+                      : job.operation === 'meshoptGeometry'
+                        ? [
+                            (value as ModelGeometryData).positions.buffer,
+                            (value as ModelGeometryData).indices.buffer,
+                          ]
+                        : stream?.kind === 'page'
+                          ? [stream.data.source, stream.data.parameters.buffer]
+                          : job.operation === 'nativeGeometry'
+                            ? [
+                                (value as NativeGeometryData).source,
+                                (value as NativeGeometryData).parameters.buffer,
+                              ]
+                            : job.operation === 'nativeRoot'
+                              ? [
+                                  (value as NativeRootData).source,
+                                  (value as NativeRootData).parameters.buffer,
+                                ]
+                              : job.operation === 'model'
+                                ? _modelTransfers(value as ModelPreparationResult)
+                                : job.operation === 'ellipsoid'
+                                  ? _ellipsoidTransfers(value as EllipsoidTileData)
+                                  : job.operation === 'terrainFill' || job.operation === 'terrainRgb'
+                                    ? _fillTransfers(value as TerrainMeshData)
+                                    : job.operation === 'image'
+                                      ? [value as ImageBitmap]
+                                      : body instanceof ArrayBuffer
+                                        ? [body]
+                                        : [];
       try {
         this._port!.postMessage(
           job.operation === 'image'
@@ -823,10 +855,14 @@ function _modelTransfers(result: ModelPreparationResult): ArrayBuffer[] {
   for (const geometry of result.asset.geometries) {
     buffers.add(geometry.positions.buffer);
     buffers.add(geometry.indices.buffer);
-    if (geometry.featureIds) buffers.add(geometry.featureIds.buffer);
+    if (geometry.featureIds) {
+      buffers.add(geometry.featureIds.buffer);
+    }
     for (const column of geometry.propertyTable?.columns ?? []) {
       buffers.add(column.values.buffer);
-      if (column.offsets) buffers.add(column.offsets.buffer);
+      if (column.offsets) {
+        buffers.add(column.offsets.buffer);
+      }
     }
   }
   for (const draw of result.asset.draws) {

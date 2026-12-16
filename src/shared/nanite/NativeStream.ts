@@ -119,6 +119,10 @@ export interface DecodedFeatureBounds {
   readonly featureCount: number;
   /** GPU-ready featureBounds words (featureCount * 8 u32: orderedU32 min/max + repComp + validFlag=2). */
   readonly featureBoundsWords?: Uint32Array<ArrayBuffer>;
+  /** Optional featureId lookup table indexed by localId (length = featureCount) for spatial destruction queries. */
+  readonly featureIds?: Float64Array<ArrayBuffer>;
+  /** MZFT feature set index corresponding to `featureBoundsWords` / `featureIds` (default 0). */
+  readonly featureSet?: number;
   /** Per-geometry conservative max feature half-extents (geomHalfCount * 4 u32: [geom: u32, hx/hy/hz: f32]). */
   readonly geomMaxHalfWords?: Uint32Array<ArrayBuffer>;
   /** Plan B: 6 f32 quant header [origX, origY, origZ, scaleX, scaleY, scaleZ]. */
@@ -336,7 +340,11 @@ export function readNativeStreamRequest(value: unknown): NativeStreamRequest {
       if (v === undefined) {
         return undefined;
       }
-      if (!Array.isArray(v) || v.length !== 3 || !v.every((n) => typeof n === 'number' && Number.isFinite(n))) {
+      if (
+        !Array.isArray(v) ||
+        v.length !== 3 ||
+        !v.every((n) => typeof n === 'number' && Number.isFinite(n))
+      ) {
         throw new TypeError('Invalid fracture vector.');
       }
       return [v[0] as number, v[1] as number, v[2] as number];
@@ -372,7 +380,11 @@ export function readNativeStreamRequest(value: unknown): NativeStreamRequest {
       if (v === undefined) {
         return undefined;
       }
-      if (!Array.isArray(v) || v.length !== 3 || !v.every((n) => typeof n === 'number' && Number.isFinite(n))) {
+      if (
+        !Array.isArray(v) ||
+        v.length !== 3 ||
+        !v.every((n) => typeof n === 'number' && Number.isFinite(n))
+      ) {
         throw new TypeError('Invalid fracture vector.');
       }
       return [v[0] as number, v[1] as number, v[2] as number];
@@ -607,7 +619,12 @@ export function readNativeStreamResult(value: unknown): NativeStreamResult {
       typeof b.hasNodeBounds !== 'boolean' ||
       typeof b.featureCount !== 'number' ||
       (b.featureBoundsWords !== undefined &&
-        !(b.featureBoundsWords instanceof Uint32Array && b.featureBoundsWords.buffer instanceof ArrayBuffer)) ||
+        !(
+          b.featureBoundsWords instanceof Uint32Array && b.featureBoundsWords.buffer instanceof ArrayBuffer
+        )) ||
+      (b.featureIds !== undefined &&
+        !(b.featureIds instanceof Float64Array && b.featureIds.buffer instanceof ArrayBuffer)) ||
+      (b.featureSet !== undefined && typeof b.featureSet !== 'number') ||
       (b.geomMaxHalfWords !== undefined &&
         !(b.geomMaxHalfWords instanceof Uint32Array && b.geomMaxHalfWords.buffer instanceof ArrayBuffer)) ||
       (b.nodeQuantHeader !== undefined &&
@@ -617,7 +634,9 @@ export function readNativeStreamResult(value: unknown): NativeStreamResult {
       (b.nodeGeoms !== undefined && !Array.isArray(b.nodeGeoms)) ||
       (b.refitGeoms !== undefined && !Array.isArray(b.refitGeoms)) ||
       (b.refitLeafMetaWords !== undefined &&
-        !(b.refitLeafMetaWords instanceof Uint32Array && b.refitLeafMetaWords.buffer instanceof ArrayBuffer)) ||
+        !(
+          b.refitLeafMetaWords instanceof Uint32Array && b.refitLeafMetaWords.buffer instanceof ArrayBuffer
+        )) ||
       (b.refitEdgeWords !== undefined &&
         !(b.refitEdgeWords instanceof Uint32Array && b.refitEdgeWords.buffer instanceof ArrayBuffer))
     ) {

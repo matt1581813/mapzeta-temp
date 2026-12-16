@@ -26,12 +26,14 @@ interface OperationResult {
     | null
     | undefined;
   readonly fracture?:
-    | import('../../shared/protocol/FeatureFractureProtocol.js').FeatureFractureResult
-    | null
-    | undefined;
+    import('../../shared/protocol/FeatureFractureProtocol.js').FeatureFractureResult | null | undefined;
   readonly fractures?:
-    | import('../../shared/protocol/FeatureFractureProtocol.js').FeatureFractureRuntimeSnapshot
+    import('../../shared/protocol/FeatureFractureProtocol.js').FeatureFractureRuntimeSnapshot | undefined;
+  readonly spatialFeatures?:
+    | readonly import('../../shared/destruction/DestructionVolumeProtocol.js').SpatialFeatureCandidate[]
     | undefined;
+  readonly batchFracture?:
+    import('../../shared/destruction/DestructionVolumeProtocol.js').BatchFractureVolumeResult | undefined;
 }
 
 /** One explicit API operation awaiting its Worker response. */
@@ -93,7 +95,8 @@ export class SceneWorkerClient extends EventTarget {
   async inspectFeatureTransformProgram(
     id: number
   ): Promise<
-    import('../../shared/protocol/FeatureTransformProgramProtocol.js').FeatureTransformProgramRuntimeSnapshot | null
+    | import('../../shared/protocol/FeatureTransformProgramProtocol.js').FeatureTransformProgramRuntimeSnapshot
+    | null
   > {
     const result = await this._request({ type: 'inspectModelFeatureTransformProgram', id }, []);
     return result.featureTransformProgram ?? null;
@@ -127,6 +130,27 @@ export class SceneWorkerClient extends EventTarget {
       throw new Error('Worker fracture snapshot is missing.');
     }
     return result.fractures;
+  }
+
+  /** Query intact architectural features inside a 3D volume. */
+  async queryFeaturesInVolume(
+    query: import('../../shared/destruction/DestructionVolumeProtocol.js').NormalizedDestructionVolumeQuery
+  ): Promise<
+    readonly import('../../shared/destruction/DestructionVolumeProtocol.js').SpatialFeatureCandidate[]
+  > {
+    const result = await this._request({ type: 'queryFeaturesInVolume', query }, []);
+    return result.spatialFeatures ?? [];
+  }
+
+  /** Batch-fracture architectural features inside a 3D volume with optional blast field and support collapse. */
+  async fractureInVolume(
+    options: import('../../shared/destruction/DestructionVolumeProtocol.js').NormalizedBatchFractureVolumeOptions
+  ): Promise<import('../../shared/destruction/DestructionVolumeProtocol.js').BatchFractureVolumeResult> {
+    const result = await this._request({ type: 'fractureInVolume', options }, []);
+    if (result.batchFracture === undefined) {
+      throw new Error('Worker batch fracture response is missing.');
+    }
+    return result.batchFracture;
   }
 
   requestModel(
@@ -404,6 +428,8 @@ export class SceneWorkerClient extends EventTarget {
           featureTransformProgram: reply.featureTransformProgram,
           fracture: reply.fracture,
           fractures: reply.fractures,
+          spatialFeatures: reply.spatialFeatures,
+          batchFracture: reply.batchFracture,
         });
       }
     } catch (error) {

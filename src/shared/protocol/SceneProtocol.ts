@@ -40,8 +40,28 @@ import {
   readFeatureFractureRuntimeSnapshot,
   type FeatureFractureResult,
   type FeatureFractureRuntimeSnapshot,
+  type FracturePhysicsBackendMode,
   type NormalizedFeatureFractureOptions,
 } from './FeatureFractureProtocol.js';
+import {
+  readImpactFractureConfig,
+  readPhysicsFieldDesc,
+  type NormalizedImpactFractureConfig,
+  type NormalizedPhysicsFieldDesc,
+} from '../fields/FieldTypes.js';
+import {
+  readBatchFractureVolumeOptions,
+  readBatchFractureVolumeResult,
+  readDestructionVolumeQuery,
+  type BatchFractureVolumeResult,
+  type NormalizedBatchFractureVolumeOptions,
+  type NormalizedDestructionVolumeQuery,
+  type SpatialFeatureCandidate,
+} from '../destruction/DestructionVolumeProtocol.js';
+import {
+  readDestructionMaterialSyncPayload,
+  type DestructionMaterialSyncPayload,
+} from '../destruction/DestructionMaterialProtocol.js';
 import {
   readModelExplodeOptions,
   readModelFeatureStyleEntries,
@@ -101,7 +121,7 @@ import type { AntiAliasingSnapshot } from '../postProcess/AntiAliasingConfigurat
 /** Version29 adds bounded non-temporal clouds to environment configuration. */
 /** Version33 adds incremental per-model/component/primitive/feature style and outline commands. */
 /** Version34 adds per-feature local transforms and GPU explode effect commands. */
-export const SCENE_PROTOCOL_VERSION = 34;
+export const SCENE_PROTOCOL_VERSION = 36;
 
 /** Normalized drawing-buffer dimensions and linear RGBA clear color. */
 export interface SurfaceConfiguration {
@@ -215,6 +235,41 @@ export type SceneOperation =
     }
   | {
       readonly type: 'inspectModelFractures';
+    }
+  | {
+      readonly type: 'setPhysicsField';
+      readonly field: NormalizedPhysicsFieldDesc;
+    }
+  | {
+      readonly type: 'removePhysicsField';
+      readonly fieldId: number;
+    }
+  | {
+      readonly type: 'clearPhysicsFields';
+    }
+  | {
+      readonly type: 'setImpactFractureConfig';
+      readonly config: NormalizedImpactFractureConfig;
+    }
+  | {
+      readonly type: 'setPhysicsGravity';
+      readonly gravity: number;
+    }
+  | {
+      readonly type: 'setPhysicsBackend';
+      readonly backend: FracturePhysicsBackendMode;
+    }
+  | {
+      readonly type: 'queryFeaturesInVolume';
+      readonly query: NormalizedDestructionVolumeQuery;
+    }
+  | {
+      readonly type: 'fractureInVolume';
+      readonly options: NormalizedBatchFractureVolumeOptions;
+    }
+  | {
+      readonly type: 'syncDestructionMaterials';
+      readonly payload: DestructionMaterialSyncPayload;
     }
   | { readonly type: 'configureGlobe'; readonly patch: GlobePatch }
   | { readonly type: 'removeGlobe' }
@@ -342,6 +397,8 @@ export type SceneReply =
       readonly featureTransformProgram?: FeatureTransformProgramRuntimeSnapshot | null | undefined;
       readonly fracture?: FeatureFractureResult | null | undefined;
       readonly fractures?: FeatureFractureRuntimeSnapshot | undefined;
+      readonly spatialFeatures?: readonly SpatialFeatureCandidate[] | undefined;
+      readonly batchFracture?: BatchFractureVolumeResult | undefined;
     }
   | { readonly type: 'lightning'; readonly lightning: WeatherLightningEventDetail }
   | { readonly type: 'weatherState'; readonly weather: WeatherSnapshot }
@@ -571,7 +628,7 @@ export function readSceneMessage(value: unknown): SceneMessage {
       return {
         ...(value as SceneCommand),
         target: targets[0]!,
-        options: readFeatureFractureOptions(record.options),
+        options: readFeatureFractureOptions(record.options, { allowCustomIds: true }),
       } as SceneCommand;
     }
     case 'fractureModelAt': {
@@ -593,7 +650,7 @@ export function readSceneMessage(value: unknown): SceneMessage {
         ...(value as SceneCommand),
         u,
         v,
-        options: readFeatureFractureOptions(record.options),
+        options: readFeatureFractureOptions(record.options, { allowCustomIds: true }),
       } as SceneCommand;
     }
     case 'clearModelFractures':
@@ -603,6 +660,52 @@ export function readSceneMessage(value: unknown): SceneMessage {
       break;
     case 'inspectModelFractures':
       break;
+    case 'setPhysicsField':
+      return {
+        ...(value as SceneCommand),
+        field: readPhysicsFieldDesc(record.field),
+      } as SceneCommand;
+    case 'removePhysicsField':
+      _readPositiveInteger(record.fieldId, 'field id');
+      break;
+    case 'clearPhysicsFields':
+      break;
+    case 'setImpactFractureConfig':
+      return {
+        ...(value as SceneCommand),
+        config: readImpactFractureConfig(record.config),
+      } as SceneCommand;
+    case 'setPhysicsGravity': {
+      const gravity = record.gravity;
+      if (typeof gravity !== 'number' || !Number.isFinite(gravity) || gravity < 0 || gravity > 100) {
+        throw new RangeError('Physics gravity must be a finite number in [0, 100] m/s².');
+      }
+      break;
+    }
+    case 'setPhysicsBackend': {
+      const backend = record.backend;
+      if (backend !== 'gpu' && backend !== 'wasm-rapier') {
+        throw new TypeError(
+          `Unsupported physics backend: ${String(backend)}. Expected 'gpu' or 'wasm-rapier'.`
+        );
+      }
+      break;
+    }
+    case 'queryFeaturesInVolume':
+      return {
+        ...(value as SceneCommand),
+        query: readDestructionVolumeQuery(record.query),
+      } as SceneCommand;
+    case 'fractureInVolume':
+      return {
+        ...(value as SceneCommand),
+        options: readBatchFractureVolumeOptions(record.options, { allowCustomIds: true }),
+      } as SceneCommand;
+    case 'syncDestructionMaterials':
+      return {
+        ...(value as SceneCommand),
+        payload: readDestructionMaterialSyncPayload(record.payload),
+      } as SceneCommand;
     case 'configureGlobe':
       return { ...(value as SceneCommand), patch: readGlobePatch(record.patch) } as SceneCommand;
     case 'removeGlobe':
@@ -811,6 +914,20 @@ export function readSceneReply(value: unknown): SceneReply {
         ? {}
         : {
             fractures: readFeatureFractureRuntimeSnapshot(record.fractures),
+          }),
+      ...(record.spatialFeatures === undefined
+        ? {}
+        : {
+            spatialFeatures: Array.isArray(record.spatialFeatures)
+              ? (record.spatialFeatures as readonly SpatialFeatureCandidate[])
+              : (() => {
+                  throw new TypeError('Invalid spatialFeatures reply.');
+                })(),
+          }),
+      ...(record.batchFracture === undefined
+        ? {}
+        : {
+            batchFracture: readBatchFractureVolumeResult(record.batchFracture),
           }),
     };
   } else {

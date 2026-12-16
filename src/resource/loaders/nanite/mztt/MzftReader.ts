@@ -704,10 +704,7 @@ export class MzftReader {
    * Read and decode the optional MZFT v3 trailing `MZFB` precomputed bounds block in a single
    * Range fetch. Returns `hasFeatureBounds: false` for v1/v2 files so callers fall back cleanly.
    */
-  async readBounds(
-    request: FeatureReadBoundsRequest,
-    signal: AbortSignal
-  ): Promise<DecodedFeatureBounds> {
+  async readBounds(request: FeatureReadBoundsRequest, signal: AbortSignal): Promise<DecodedFeatureBounds> {
     const file = await this._getFile(request, signal);
     const { version, v3Flags, boundsBlockOffset, boundsBlockBytes, tables } = file.dir;
     const dirFeatureCount = tables[1]!.count;
@@ -920,6 +917,34 @@ export class MzftReader {
       refitEdgeWords = new Uint32Array(edgeRaw.buffer);
     }
 
+    // Extract localId -> featureId dictionary directly from cached tables[0]/tables[1] (zero extra I/O).
+    let featureSet = 0;
+    let featureIds: Float64Array<ArrayBuffer> | undefined;
+    if (featureCount > 0 && tables[0]!.count > 0 && tables[1]!.count > 0) {
+      let globalStart = 0;
+      let setCountLocal = tables[1]!.count;
+      for (let s = 0; s < tables[0]!.count; s++) {
+        const row = tables[0]!.start + s * 32;
+        if (file.dir.word(row) === 0) {
+          featureSet = s;
+          globalStart = file.dir.word(row + 12);
+          setCountLocal = file.dir.word(row + 16);
+          break;
+        }
+      }
+      featureIds = new Float64Array(new ArrayBuffer(featureCount * 8));
+      const limit = Math.min(featureCount, setCountLocal, Math.max(0, tables[1]!.count - globalStart));
+      for (let i = 0; i < featureCount; i++) {
+        if (i < limit) {
+          const at = tables[1]!.start + (globalStart + i) * 24;
+          const idBig = file.dir.data.getBigUint64(at, true);
+          featureIds[i] = idBig <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(idBig) : Number.NaN;
+        } else {
+          featureIds[i] = Number.NaN;
+        }
+      }
+    }
+
     return {
       version,
       hasFeatureBounds: true,
@@ -927,6 +952,7 @@ export class MzftReader {
       hasNodeRefit,
       featureCount,
       featureBoundsWords,
+      ...(featureIds === undefined ? {} : { featureIds, featureSet }),
       ...(geomMaxHalfWords === undefined ? {} : { geomMaxHalfWords }),
       ...(nodeQuantHeader === undefined ? {} : { nodeQuantHeader }),
       ...(nodeGeoms === undefined ? {} : { nodeGeoms }),

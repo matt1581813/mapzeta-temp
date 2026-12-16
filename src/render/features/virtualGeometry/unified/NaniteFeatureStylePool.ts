@@ -19,6 +19,7 @@ export const NANITE_STYLE_FLAG_ALPHA_ZERO = 32;
 export const NANITE_STYLE_FLAG_TRANSLUCENT = 64;
 export const NANITE_STYLE_FLAG_OUTLINE = 128;
 export const NANITE_STYLE_FLAG_OUTLINE_XRAY = 256;
+export const NANITE_STYLE_FLAG_DESTROYED = 512;
 
 export const NANITE_INST_FLAG_BLEND = 1;
 export const NANITE_INST_FLAG_INSTANCE_STYLE = 2;
@@ -40,6 +41,8 @@ const DIRTY_PAGE_WORDS = 1 << DIRTY_PAGE_SHIFT;
 export type { OutlineGroupRecord };
 
 export interface ResolvedGpuStyle {
+  /** Runtime-owned visibility overlay, independent of all user style layers. */
+  readonly destroyed?: boolean | undefined;
   readonly show?: boolean | undefined;
   readonly color?: readonly [number, number, number] | undefined;
   readonly colorMode?: ModelColorMode | undefined;
@@ -246,6 +249,9 @@ export class NaniteFeatureStylePool {
     if (style.show === false) {
       flags |= NANITE_STYLE_FLAG_HIDDEN;
     }
+    if (style.destroyed === true) {
+      flags |= NANITE_STYLE_FLAG_DESTROYED;
+    }
     if (style.color !== undefined) {
       flags |= NANITE_STYLE_FLAG_HAS_COLOR;
       if (style.colorMode === 'tint') {
@@ -283,7 +289,7 @@ export class NaniteFeatureStylePool {
       f[wordOffset + 6] = 0;
       f[wordOffset + 7] = 0;
     }
-    if (outlineGroupId > 0 && style.show !== false) {
+    if (outlineGroupId > 0 && style.show !== false && !style.destroyed) {
       flags |= NANITE_STYLE_FLAG_OUTLINE;
       if (style.outline?.xray) {
         flags |= NANITE_STYLE_FLAG_OUTLINE_XRAY;
@@ -317,10 +323,10 @@ export class NaniteFeatureStylePool {
     this._requireAlive();
     const w = this._words;
     if (
-      w[headerWord] !== (styleMapWord >>> 0) ||
-      w[headerWord + 1] !== (transformTableWord >>> 0) ||
-      w[headerWord + 2] !== (transformFlags >>> 0) ||
-      w[headerWord + 3] !== (localCount >>> 0)
+      w[headerWord] !== styleMapWord >>> 0 ||
+      w[headerWord + 1] !== transformTableWord >>> 0 ||
+      w[headerWord + 2] !== transformFlags >>> 0 ||
+      w[headerWord + 3] !== localCount >>> 0
     ) {
       w[headerWord] = styleMapWord >>> 0;
       w[headerWord + 1] = transformTableWord >>> 0;
@@ -618,7 +624,13 @@ export class NaniteFeatureStylePool {
       if (skip.start > cursor) {
         const startByte = cursor * 4;
         const byteLen = (skip.start - cursor) * 4;
-        this._backend.device.queue.writeBuffer(this._buffer, startByte, this._words.buffer, startByte, byteLen);
+        this._backend.device.queue.writeBuffer(
+          this._buffer,
+          startByte,
+          this._words.buffer,
+          startByte,
+          byteLen
+        );
       }
       if (skip.end > cursor) {
         cursor = skip.end;

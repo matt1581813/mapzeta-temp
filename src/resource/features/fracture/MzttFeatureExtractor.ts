@@ -851,6 +851,58 @@ export class MzttFeatureExtractor {
         }
       }
 
+      // Some converted tiles (e.g. RVT bottom sections) only emit MZFT cluster labels on root +
+      // early detail pages rather than deep FULL_LEAF pages. When programmatic/volume fracture has
+      // no hintPage, scan remaining pages and pick the finest labeled page tier without cross-LOD
+      // duplication (preferring detail pages > 0 over root page 0).
+      if (neededPages.size === 0 && request.feature !== undefined) {
+        const remainingPages: number[] = [];
+        for (let pageIdx = 0; pageIdx < directory.pages.length; pageIdx++) {
+          if (!leafClustersByPage.has(pageIdx) && pageIdx !== request.hintPage) {
+            remainingPages.push(pageIdx);
+          }
+        }
+        if (remainingPages.length > 0) {
+          const decodedRem = await mzft.readPages(
+            {
+              action: 'readFeaturePages',
+              ...request.feature,
+              pages: remainingPages.map((page) => ({ geometry: geom, page, set: request.set })),
+            },
+            signal
+          );
+          let bestDetailPage = -1;
+          const detailMatches = new Map<number, Map<number, ClusterFeatureFilter>>();
+          let rootMatches: Map<number, ClusterFeatureFilter> | undefined;
+          for (const dp of decodedRem) {
+            const matched = findMatchingClustersInMzftPage(dp, request.localId);
+            if (matched.size === 0) {
+              continue;
+            }
+            if (dp.page === 0) {
+              rootMatches = matched;
+            } else {
+              detailMatches.set(dp.page, matched);
+              if (dp.page > bestDetailPage) {
+                bestDetailPage = dp.page;
+              }
+            }
+          }
+          if (bestDetailPage > 0) {
+            const picked = detailMatches.get(bestDetailPage)!;
+            for (const [cid, filter] of picked) {
+              targetsByPageCluster.set(`${bestDetailPage}:${cid}`, filter);
+              neededPages.add(bestDetailPage);
+            }
+          } else if (rootMatches !== undefined) {
+            for (const [cid, filter] of rootMatches) {
+              targetsByPageCluster.set(`0:${cid}`, filter);
+              neededPages.add(0);
+            }
+          }
+        }
+      }
+
       if (neededPages.size === 0) {
         return {
           positions: new Float32Array(new ArrayBuffer(0)),

@@ -29,23 +29,16 @@ export interface FeatureTransformProgramRuntimeSnapshot {
   readonly activeCount: number;
   readonly dispatchCount: number;
   readonly refitCount: number;
+  /** Number of parent facade panels shattered into the GPU instanced shard pool (when active). */
+  readonly gpuShatteredPanels?: number | undefined;
+  /** Number of live sharp GPU glass shards currently simulated in the 65k shard pool. */
+  readonly gpuActiveShards?: number | undefined;
 }
 
-export type FeatureTransformUniformType =
-  | 'f32'
-  | 'i32'
-  | 'u32'
-  | 'vec2f'
-  | 'vec3f'
-  | 'vec4f'
-  | 'mat4x4f';
+export type FeatureTransformUniformType = 'f32' | 'i32' | 'u32' | 'vec2f' | 'vec3f' | 'vec4f' | 'mat4x4f';
 
 export type FeatureTransformUniformValue =
-  | number
-  | readonly number[]
-  | Float32Array
-  | Int32Array
-  | Uint32Array;
+  number | readonly number[] | Float32Array | Int32Array | Uint32Array;
 
 export type FeatureBoundsPolicy =
   | 'refit'
@@ -260,15 +253,15 @@ export function readFeatureBoundsPolicy(value: unknown): NormalizedFeatureBounds
   }
   const d = raw.maxDisplacementMeters;
   if (typeof d !== 'number' || !Number.isFinite(d) || d < 0 || d > 1_000_000) {
-    throw new RangeError('Feature boundsPolicy.maxDisplacementMeters must be a finite number in [0, 1000000].');
+    throw new RangeError(
+      'Feature boundsPolicy.maxDisplacementMeters must be a finite number in [0, 1000000].'
+    );
   }
   return Object.freeze({ mode: 'bounded' as const, maxDisplacementMeters: d });
 }
 
 /** Build a std140-aligned uniform layout from a user schema record (always >= 16 bytes for WebGPU minBindingSize). */
-export function buildFeatureUniformLayout(
-  schema: unknown
-): NormalizedFeatureUniformLayout {
+export function buildFeatureUniformLayout(schema: unknown): NormalizedFeatureUniformLayout {
   if (schema === undefined) {
     return Object.freeze({ fields: Object.freeze([]), byteLength: 16 });
   }
@@ -380,9 +373,7 @@ export function packFeatureTransformUniforms(
       rawVal instanceof Int32Array ||
       rawVal instanceof Uint32Array;
     if (!isArr || rawVal.length !== field.components) {
-      throw new RangeError(
-        `Uniform "${name}" (${field.type}) requires ${field.components} finite numbers.`
-      );
+      throw new RangeError(`Uniform "${name}" (${field.type}) requires ${field.components} finite numbers.`);
     }
     for (let c = 0; c < field.components; c++) {
       const n = Number(rawVal[c]);
@@ -451,7 +442,11 @@ export function readFeatureTransformProgramOptions(
     );
   }
   const wgsl = raw.wgsl;
-  if (typeof wgsl !== 'string' || wgsl.trim().length === 0 || wgsl.length > MAXIMUM_FEATURE_PROGRAM_WGSL_CHARS) {
+  if (
+    typeof wgsl !== 'string' ||
+    wgsl.trim().length === 0 ||
+    wgsl.length > MAXIMUM_FEATURE_PROGRAM_WGSL_CHARS
+  ) {
     throw new TypeError(
       `FeatureTransformProgram wgsl must be a non-empty string (max ${MAXIMUM_FEATURE_PROGRAM_WGSL_CHARS} chars).`
     );
@@ -477,7 +472,12 @@ export function readFeatureTransformProgramOptions(
     throw new RangeError('FeatureTransformProgram fixedStepSeconds must be finite in [1/240, 1/15].');
   }
   const maxSubSteps = raw.maxSubSteps ?? DEFAULT_FEATURE_PROGRAM_MAX_SUB_STEPS;
-  if (typeof maxSubSteps !== 'number' || !Number.isInteger(maxSubSteps) || maxSubSteps < 1 || maxSubSteps > 8) {
+  if (
+    typeof maxSubSteps !== 'number' ||
+    !Number.isInteger(maxSubSteps) ||
+    maxSubSteps < 1 ||
+    maxSubSteps > 8
+  ) {
     throw new RangeError('FeatureTransformProgram maxSubSteps must be an integer in [1, 8].');
   }
   const maxDeltaSeconds = raw.maxDeltaSeconds ?? DEFAULT_FEATURE_PROGRAM_MAX_DELTA_SECONDS;
@@ -595,6 +595,22 @@ export function readFeatureTransformProgramRuntimeSnapshot(
   ) {
     throw new TypeError('Malformed FeatureTransformProgram runtime snapshot.');
   }
+  const gpuShatteredPanels =
+    r.gpuShatteredPanels === undefined
+      ? undefined
+      : typeof r.gpuShatteredPanels === 'number' &&
+          Number.isSafeInteger(r.gpuShatteredPanels) &&
+          r.gpuShatteredPanels >= 0
+        ? r.gpuShatteredPanels
+        : undefined;
+  const gpuActiveShards =
+    r.gpuActiveShards === undefined
+      ? undefined
+      : typeof r.gpuActiveShards === 'number' &&
+          Number.isSafeInteger(r.gpuActiveShards) &&
+          r.gpuActiveShards >= 0
+        ? r.gpuActiveShards
+        : undefined;
   return Object.freeze({
     id: r.id,
     label: r.label,
@@ -607,6 +623,8 @@ export function readFeatureTransformProgramRuntimeSnapshot(
     activeCount: r.activeCount,
     dispatchCount: r.dispatchCount,
     refitCount: r.refitCount,
+    ...(gpuShatteredPanels === undefined ? {} : { gpuShatteredPanels }),
+    ...(gpuActiveShards === undefined ? {} : { gpuActiveShards }),
   });
 }
 
@@ -656,7 +674,9 @@ export function readNormalizedFeatureTransformProgramOptions(
   });
   const rawBytes = obj.initialUniformBytes;
   if (!(rawBytes instanceof Uint8Array) || rawBytes.byteLength !== base.uniformLayout.byteLength) {
-    throw new RangeError('Normalized feature transform initialUniformBytes does not match uniformLayout byteLength.');
+    throw new RangeError(
+      'Normalized feature transform initialUniformBytes does not match uniformLayout byteLength.'
+    );
   }
   return Object.freeze({
     ...base,

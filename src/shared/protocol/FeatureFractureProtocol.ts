@@ -3,10 +3,24 @@
  * (Resource Worker real-time slicing and future offline MZFR package consumption).
  */
 
-export type FracturePattern = 'auto' | 'radialGlass' | 'voronoiSolid' | 'clusterSplit';
+import {
+  isDestructionMaterialKind,
+  isResolvedDestructionMaterial,
+  type DestructionMaterialKind,
+  type ResolvedDestructionMaterial,
+} from '../destruction/DestructionMaterialPresets.js';
+import {
+  isBuiltinDestructionMaterialId,
+  isValidDestructionMaterialId,
+  readResolvedSliceMaterialParams,
+  type ResolvedSliceMaterialParams,
+} from '../destruction/DestructionMaterialProtocol.js';
+
+export type FracturePattern = 'auto' | 'radialGlass' | 'voronoiSolid' | 'woodSplinter' | 'clusterSplit';
 export type ResolvedFracturePattern = Exclude<FracturePattern, 'auto'>;
 export type FractureSurfaceKind = 'exterior' | 'interior';
 export type FractureSleepState = 'idle' | 'active' | 'sleepPending' | 'sleeping';
+export type FracturePhysicsBackendMode = 'gpu' | 'wasm-rapier';
 
 export const FRACTURE_MIN_PIECES = 2;
 export const FRACTURE_MAX_PIECES = 128;
@@ -18,7 +32,11 @@ export const FRACTURE_MAX_LEVEL = 4;
 
 export interface FeatureFractureOptions {
   readonly pattern?: FracturePattern | undefined;
+  /** Physical material preset driving fracture cleavage, mass, bounce, friction, and impact toughness (default `'auto'`). */
+  readonly material?: DestructionMaterialKind | undefined;
   readonly pieceCount?: number | undefined;
+  /** Scale-adaptive fracture density percentage in [0.05, 1.0] (overrides fixed pieceCount when set). */
+  readonly fractureDensity?: number | undefined;
   readonly impulse?: number | undefined;
   readonly angularImpulse?: number | undefined;
   readonly gravity?: number | undefined;
@@ -28,11 +46,15 @@ export interface FeatureFractureOptions {
   readonly seed?: number | undefined;
   readonly allowSecondaryFracture?: boolean | undefined;
   readonly maxFractureLevel?: number | undefined;
+  /** Internal inline material snapshot forwarded from Scene Worker to Resource Worker to eliminate cross-worker races. */
+  readonly resolvedMaterial?: ResolvedSliceMaterialParams | undefined;
 }
 
 export interface NormalizedFeatureFractureOptions {
   readonly pattern: FracturePattern;
+  readonly material: DestructionMaterialKind;
   readonly pieceCount: number;
+  readonly fractureDensity?: number | undefined;
   readonly impulse: number;
   readonly angularImpulse: number;
   readonly gravity: number;
@@ -42,6 +64,7 @@ export interface NormalizedFeatureFractureOptions {
   readonly seed?: number | undefined;
   readonly allowSecondaryFracture: boolean;
   readonly maxFractureLevel: number;
+  readonly resolvedMaterial?: ResolvedSliceMaterialParams | undefined;
 }
 
 export interface FeatureFractureResult {
@@ -50,6 +73,7 @@ export interface FeatureFractureResult {
   readonly pieceCount: number;
   readonly triangleCount: number;
   readonly pattern: ResolvedFracturePattern;
+  readonly material?: ResolvedDestructionMaterial | undefined;
   readonly fractureLevel: number;
   readonly translucent: boolean;
   readonly hitKind: 'mztt' | 'gltf' | 'fracture';
@@ -75,6 +99,12 @@ export interface FeatureFractureRuntimeSnapshot {
   readonly vertexCount: number;
   readonly indexCount: number;
   readonly recycledFractures: number;
+  readonly physicsBackend?: 'gpu-compute' | 'wasm-rapier' | 'gpu-analytic' | undefined;
+  readonly rigidBodyImpacts?: number | undefined;
+  readonly rigidBodyStepMs?: number | undefined;
+  readonly activeFields?: number | undefined;
+  readonly autoSecondaryFractures?: number | undefined;
+  readonly staticProxyCount?: number | undefined;
 }
 
 /**
@@ -107,10 +137,17 @@ export interface FracturePackagePayload {
   readonly pieceAngularVelocities: Float32Array<ArrayBuffer>;
 }
 
-const VALID_PATTERNS = new Set<FracturePattern>(['auto', 'radialGlass', 'voronoiSolid', 'clusterSplit']);
+const VALID_PATTERNS = new Set<FracturePattern>([
+  'auto',
+  'radialGlass',
+  'voronoiSolid',
+  'woodSplinter',
+  'clusterSplit',
+]);
 const VALID_RESOLVED_PATTERNS = new Set<ResolvedFracturePattern>([
   'radialGlass',
   'voronoiSolid',
+  'woodSplinter',
   'clusterSplit',
 ]);
 const VALID_SLEEP_STATES = new Set<FractureSleepState>(['idle', 'active', 'sleepPending', 'sleeping']);
@@ -157,11 +194,21 @@ function _readFiniteNumber(value: unknown, min: number, max: number, label: stri
   return value;
 }
 
+export interface ReadFeatureFractureOptionsContext {
+  readonly knownMaterials?: { has(id: string): boolean } | undefined;
+  /** Internal wire ingress flag: validates material syntax while deferring existence checks to the Worker store. */
+  readonly allowCustomIds?: boolean | undefined;
+}
+
 /** Validate and normalize user-supplied fracture options at API/protocol ingress. */
-export function readFeatureFractureOptions(value: unknown): NormalizedFeatureFractureOptions {
+export function readFeatureFractureOptions(
+  value: unknown,
+  context?: ReadFeatureFractureOptionsContext
+): NormalizedFeatureFractureOptions {
   if (value === undefined || value === null) {
     return {
       pattern: 'auto',
+      material: 'auto',
       pieceCount: FRACTURE_DEFAULT_PIECES,
       impulse: FRACTURE_DEFAULT_IMPULSE,
       angularImpulse: FRACTURE_DEFAULT_ANGULAR_IMPULSE,
@@ -178,6 +225,20 @@ export function readFeatureFractureOptions(value: unknown): NormalizedFeatureFra
   if (typeof pattern !== 'string' || !VALID_PATTERNS.has(pattern)) {
     throw new TypeError(`Unsupported fracture pattern: ${String(raw.pattern)}.`);
   }
+  const resolvedMaterial =
+    raw.resolvedMaterial === undefined ? undefined : readResolvedSliceMaterialParams(raw.resolvedMaterial);
+  const material: DestructionMaterialKind =
+    raw.material === undefined ? 'auto' : (raw.material as DestructionMaterialKind);
+  const materialAllowed =
+    material === 'auto' ||
+    isBuiltinDestructionMaterialId(material) ||
+    (isValidDestructionMaterialId(material) &&
+      (context?.allowCustomIds === true ||
+        context?.knownMaterials?.has(material) === true ||
+        resolvedMaterial?.id === material));
+  if (!materialAllowed) {
+    throw new TypeError(`Unsupported fracture material preset: ${String(raw.material)}.`);
+  }
   const pieceCount =
     raw.pieceCount === undefined
       ? FRACTURE_DEFAULT_PIECES
@@ -185,6 +246,10 @@ export function readFeatureFractureOptions(value: unknown): NormalizedFeatureFra
   if (!Number.isInteger(pieceCount)) {
     throw new RangeError('pieceCount must be an integer.');
   }
+  const fractureDensity =
+    raw.fractureDensity === undefined
+      ? undefined
+      : _readFiniteNumber(raw.fractureDensity, 0.05, 1.0, 'fractureDensity');
   const impulse =
     raw.impulse === undefined ? FRACTURE_DEFAULT_IMPULSE : _readFiniteNumber(raw.impulse, 0, 120, 'impulse');
   const angularImpulse =
@@ -216,7 +281,9 @@ export function readFeatureFractureOptions(value: unknown): NormalizedFeatureFra
   }
   return {
     pattern,
+    material,
     pieceCount,
+    ...(fractureDensity === undefined ? {} : { fractureDensity }),
     impulse,
     angularImpulse,
     gravity,
@@ -226,6 +293,7 @@ export function readFeatureFractureOptions(value: unknown): NormalizedFeatureFra
     ...(seed === undefined ? {} : { seed }),
     allowSecondaryFracture,
     maxFractureLevel,
+    ...(resolvedMaterial === undefined ? {} : { resolvedMaterial }),
   };
 }
 
@@ -249,6 +317,9 @@ export function readFeatureFractureResult(value: unknown): FeatureFractureResult
     typeof raw.fractureMs !== 'number'
   ) {
     throw new TypeError('Malformed FeatureFractureResult.');
+  }
+  if (raw.material !== undefined && !isResolvedDestructionMaterial(raw.material)) {
+    throw new TypeError(`Malformed fracture result material: ${String(raw.material)}.`);
   }
   return raw as unknown as FeatureFractureResult;
 }

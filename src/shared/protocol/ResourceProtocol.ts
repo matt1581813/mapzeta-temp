@@ -5,6 +5,8 @@ import { readNativeRootData } from '../nanite/NativeRoot.js';
 import { captureResourceFields } from '../data/ResourceRequest.js';
 import { readCacheNotification, readCacheNotice } from './CacheProtocol.js';
 import type { CacheNotification, CacheNotice } from './CacheProtocol.js';
+import { readRigidBodyCommand, readRigidBodyEvent } from './RigidBodyProtocol.js';
+import type { RigidBodyCommand, RigidBodyEvent } from './RigidBodyProtocol.js';
 import { readModelPreparationResult } from '../data/ModelPreparation.js';
 import { readEllipsoidTileData } from '../data/EllipsoidTile.js';
 import { readTerrainRgbMesh } from '../terrain/TerrainRgb.js';
@@ -12,8 +14,8 @@ import { readTerrainFillResult } from '../data/TerrainFillRequest.js';
 import { readMeshoptGeometryResult } from '../data/MeshoptGeometry.js';
 import { readMeshoptGpuGeometryData } from '../data/MeshoptGpuGeometry.js';
 
-/** Version 20 transfers prepared startup blocks, topology and native detail batches. */
-export const RESOURCE_PROTOCOL_VERSION = 23;
+/** Version 24 adds direct-port rigid-body simulation commands and zero-copy step results. */
+export const RESOURCE_PROTOCOL_VERSION = 24;
 /** Original RequestScheduler global default; per-server priorities/throttling remain a separate scheduling owner. */
 export const DEFAULT_RESOURCE_MAXIMUM_IN_FLIGHT = 50;
 
@@ -92,6 +94,7 @@ export type ResourceOperationKind =
   | 'meshoptGpuGeometry';
 export type ResourceCommand =
   | (CacheNotice & { readonly version: typeof RESOURCE_PROTOCOL_VERSION })
+  | (RigidBodyCommand & { readonly version: typeof RESOURCE_PROTOCOL_VERSION })
   | {
       readonly type: 'request';
       readonly version: typeof RESOURCE_PROTOCOL_VERSION;
@@ -114,6 +117,7 @@ export interface ResourceFailure {
 export type ResourceReply =
   | ResourceReady
   | (CacheNotification & { readonly version: typeof RESOURCE_PROTOCOL_VERSION })
+  | (RigidBodyEvent & { readonly version: typeof RESOURCE_PROTOCOL_VERSION })
   | {
       readonly type: 'result';
       readonly version: typeof RESOURCE_PROTOCOL_VERSION;
@@ -172,6 +176,16 @@ const failureFields = new Set(['name', 'message', 'stack', 'statusCode', 'respon
  * @throws TypeError for unsupported wire versions/operations/IDs.
  */
 export function readResourceCommand(value: unknown): ResourceCommand {
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as Record<string, unknown>).type === 'rigidBodyCommand'
+  ) {
+    if ((value as Record<string, unknown>).version !== RESOURCE_PROTOCOL_VERSION) {
+      throw new TypeError('Unsupported resource protocol version.');
+    }
+    return { ...readRigidBodyCommand(value), version: RESOURCE_PROTOCOL_VERSION };
+  }
   const raw = captureResourceFields(value, commandFields, 'resource command');
   if (raw.version !== RESOURCE_PROTOCOL_VERSION) {
     throw new TypeError('Unsupported resource protocol version.');
@@ -213,6 +227,16 @@ export function readResourceCommand(value: unknown): ResourceCommand {
  * @throws TypeError for malformed result ownership/fields.
  */
 export function readResourceReply(value: unknown): ResourceReply {
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as Record<string, unknown>).type === 'rigidBodyEvent'
+  ) {
+    if ((value as Record<string, unknown>).version !== RESOURCE_PROTOCOL_VERSION) {
+      throw new TypeError('Unsupported resource protocol version.');
+    }
+    return { ...readRigidBodyEvent(value), version: RESOURCE_PROTOCOL_VERSION };
+  }
   const raw = captureResourceFields(value, replyFields, 'resource reply');
   if (raw.version !== RESOURCE_PROTOCOL_VERSION) {
     throw new TypeError('Unsupported resource protocol version.');

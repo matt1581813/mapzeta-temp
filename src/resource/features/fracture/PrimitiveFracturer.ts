@@ -1,9 +1,74 @@
 import {
   FRACTURE_MAX_PIECES,
+  FRACTURE_MIN_PIECES,
   type FracturePackagePayload,
   type NormalizedFeatureFractureOptions,
   type ResolvedFracturePattern,
 } from '../../../shared/protocol/FeatureFractureProtocol.js';
+import {
+  getDestructionMaterialPreset,
+  resolveDestructionMaterial,
+} from '../../../shared/destruction/DestructionMaterialPresets.js';
+
+/**
+ * Resolve the effective target shard count for a mesh from either scale-adaptive percentage
+ * `fractureDensity` ([0.05, 1.0]) or legacy absolute `pieceCount`, honoring material preset limits
+ * (e.g. ductile metal tears into fewer large segments instead of pulverizing into gravel).
+ */
+export function resolveTargetPieceCount(
+  options: Pick<NormalizedFeatureFractureOptions, 'pattern' | 'pieceCount' | 'fractureDensity' | 'resolvedMaterial'> & {
+    readonly material?: NormalizedFeatureFractureOptions['material'] | undefined;
+  },
+  maxDim: number,
+  translucent: boolean
+): number {
+  const inlineMat = options.resolvedMaterial;
+  let maxPiecesCap: number;
+  let pieceCountMultiplier: number;
+  let isThinPlate: boolean;
+  if (inlineMat !== undefined) {
+    maxPiecesCap = inlineMat.maxPiecesCap;
+    pieceCountMultiplier = inlineMat.pieceCountMultiplier;
+    isThinPlate = inlineMat.fractureType === 'radial' || inlineMat.fractureType === 'sheet';
+  } else {
+    const mat = resolveDestructionMaterial(options.material, translucent);
+    const preset = getDestructionMaterialPreset(mat);
+    maxPiecesCap = preset.maxPiecesCap;
+    pieceCountMultiplier = preset.pieceCountMultiplier;
+    isThinPlate = translucent;
+  }
+  const maxCap = Math.min(FRACTURE_MAX_PIECES, maxPiecesCap);
+  if (options.fractureDensity !== undefined) {
+    const clampedDim = Math.max(0.2, maxDim);
+    const sizeFactor =
+      clampedDim <= 1.2
+        ? 0.55
+        : clampedDim <= 4.0
+          ? 0.55 + ((clampedDim - 1.2) / 2.8) * 0.45
+          : Math.min(2.6, 1.0 + 0.52 * Math.log2(clampedDim / 4.0));
+    const baseCap = isThinPlate ? 52 : 44;
+    const capForSize = Math.min(
+      maxCap,
+      Math.max(4, Math.round(baseCap * sizeFactor * pieceCountMultiplier))
+    );
+    const minForSize = Math.min(capForSize, Math.max(FRACTURE_MIN_PIECES + 1, Math.round(capForSize * 0.16)));
+    const t = Math.max(0, Math.min(1, (options.fractureDensity - 0.05) / 0.95));
+    return Math.min(
+      maxCap,
+      Math.max(FRACTURE_MIN_PIECES, Math.round(minForSize + (capForSize - minForSize) * t))
+    );
+  }
+  const sizePieceMul =
+    options.pattern === 'auto' && maxDim > 5.0 ? Math.min(2.25, 1 + 0.45 * Math.log2(maxDim / 4.0)) : 1.0;
+  const matScaled =
+    inlineMat !== undefined || (options.material !== undefined && options.material !== 'auto')
+      ? Math.round(options.pieceCount * pieceCountMultiplier)
+      : options.pieceCount;
+  return Math.min(
+    maxCap,
+    Math.max(FRACTURE_MIN_PIECES, Math.max(matScaled, Math.round(matScaled * sizePieceMul)))
+  );
+}
 
 const EPS = 1e-6;
 const PLANE_EPS = 1e-5;
@@ -1870,6 +1935,110 @@ function buildVoronoiSolidPieces(
   );
 }
 
+/**
+ * Anisotropic grain-aligned timber splinter slicer: splits the mesh predominantly along its
+ * longest structural axis into jagged long wooden slats/splinters with occasional oblique cross-breaks.
+ */
+function buildWoodSplinterPieces(
+  sourceTris: readonly ClipTriangle[],
+  impact: Vec3,
+  minBound: Vec3,
+  maxBound: Vec3,
+  targetPieces: number,
+  rng: () => number
+): PieceBuilder[] {
+  const dx = Math.max(maxBound.x - minBound.x, 1e-3);
+  const dy = Math.max(maxBound.y - minBound.y, 1e-3);
+  const dz = Math.max(maxBound.z - minBound.z, 1e-3);
+  const scaleRef = Math.hypot(dx, dy, dz);
+
+  // Pick longest dimension as the wood grain axis and the remaining two as cross-grain axes.
+  const axes: [number, number, number][] = [
+    [1, 0, 0],
+    [0, 1, 0],
+    [0, 0, 1],
+  ];
+  const dims = [dx, dy, dz];
+  const order = [0, 1, 2].sort((a, b) => dims[b]! - dims[a]!);
+  const grainAxis = axes[order[0]!]!;
+  const wideCross = axes[order[1]!]!;
+  const thinCross = axes[order[2]!]!;
+
+  const root = finalizePieceBuilder(sourceTris.slice());
+  if (root === undefined) {
+    return [];
+  }
+  const pieces: PieceBuilder[] = [root];
+  const maxIter = Math.max(targetPieces * 3, 24);
+
+  for (let iter = 0; iter < maxIter && pieces.length < targetPieces; iter++) {
+    // Pick the piece with the largest cross-grain width (or overall volume) to cleave next.
+    let bestIdx = -1;
+    let bestScore = -1;
+    for (let i = 0; i < pieces.length; i++) {
+      const p = pieces[i]!;
+      if (p.unsplittable || p.tris.length < 4) {
+        continue;
+      }
+      const dist = Math.hypot(p.cx - impact.x, p.cy - impact.y, p.cz - impact.z);
+      const score = p.volumeEst / (0.35 + dist / Math.max(scaleRef, 1e-3));
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx < 0) {
+      break;
+    }
+
+    const target = pieces[bestIdx]!;
+    // 78% longitudinal grain-splitting cuts (plane normal perpendicular to grain), 22% jagged cross-grain snaps.
+    const isCrossBreak = rng() < 0.22;
+    let nx: number;
+    let ny: number;
+    let nz: number;
+    if (isCrossBreak) {
+      const tiltA = (rng() - 0.5) * 0.65;
+      const tiltB = (rng() - 0.5) * 0.45;
+      nx = grainAxis[0] + wideCross[0] * tiltA + thinCross[0] * tiltB;
+      ny = grainAxis[1] + wideCross[1] * tiltA + thinCross[1] * tiltB;
+      nz = grainAxis[2] + wideCross[2] * tiltA + thinCross[2] * tiltB;
+    } else {
+      const useThin = rng() < 0.25 && dims[order[2]!]! > dims[order[1]!]! * 0.35;
+      const primary = useThin ? thinCross : wideCross;
+      const secondary = useThin ? wideCross : thinCross;
+      const tiltGrain = (rng() - 0.5) * 0.16;
+      const tiltSec = (rng() - 0.5) * 0.28;
+      nx = primary[0] + grainAxis[0] * tiltGrain + secondary[0] * tiltSec;
+      ny = primary[1] + grainAxis[1] * tiltGrain + secondary[1] * tiltSec;
+      nz = primary[2] + grainAxis[2] * tiltGrain + secondary[2] * tiltSec;
+    }
+    const len = Math.hypot(nx, ny, nz) || 1;
+    nx /= len;
+    ny /= len;
+    nz /= len;
+
+    const span = Math.max(
+      1e-3,
+      Math.abs(nx) * (target.maxX - target.minX) +
+        Math.abs(ny) * (target.maxY - target.minY) +
+        Math.abs(nz) * (target.maxZ - target.minZ)
+    );
+    const jitter = (rng() - 0.5) * 0.34 * span;
+    const d = target.cx * nx + target.cy * ny + target.cz * nz + jitter;
+    const { pos, neg } = splitMeshByPlane(target.tris, { nx, ny, nz, d }, scaleRef);
+    const pA = finalizePieceBuilder(pos);
+    const pB = finalizePieceBuilder(neg);
+    if (pA !== undefined && pB !== undefined) {
+      pieces[bestIdx] = pA;
+      pieces.push(pB);
+    } else {
+      target.unsplittable = true;
+    }
+  }
+  return pieces;
+}
+
 /** Fast O(T * K) surface-sampled spatial Voronoi triangle clustering fallback for extreme high-poly meshes. */
 function buildClusterSplitPieces(
   sourceTris: readonly ClipTriangle[],
@@ -2179,29 +2348,34 @@ export function fractureTriangleMesh(input: FractureMeshInput): FracturePackageP
     }
   }
 
-  // Resolve final fracture pattern: opaque slabs/walls always get irregular solid/BSP cleavage rather than uniform glass wedges.
+  const inlineMat = options.resolvedMaterial;
+  const resolvedMaterial =
+    inlineMat?.id ?? resolveDestructionMaterial(options.material, translucent);
+  const materialPreset = inlineMat === undefined ? getDestructionMaterialPreset(resolvedMaterial) : undefined;
+  const defaultPattern = inlineMat?.defaultPattern ?? materialPreset!.defaultPattern;
+  const densityTons = inlineMat?.densityTons ?? materialPreset!.density;
+  const isThinPlatePhys =
+    inlineMat !== undefined
+      ? inlineMat.fractureType === 'radial' || inlineMat.fractureType === 'sheet'
+      : translucent;
+  const shatterBurstMul =
+    inlineMat !== undefined ? Math.max(0.45, Math.min(1.85, inlineMat.shatterBurstScale)) : 1.0;
+
+  // Resolve final fracture pattern from explicit override or material preset default.
   let resolvedPattern: ResolvedFracturePattern;
   if (sourceTris.length > MAX_BSP_TRIANGLES && options.pattern !== 'radialGlass') {
     resolvedPattern = 'clusterSplit';
   } else if (options.pattern === 'auto') {
     if (sourceTris.length > MAX_BSP_TRIANGLES) {
       resolvedPattern = 'clusterSplit';
-    } else if (translucent) {
-      resolvedPattern = 'radialGlass';
     } else {
-      resolvedPattern = 'voronoiSolid';
+      resolvedPattern = defaultPattern;
     }
   } else {
     resolvedPattern = options.pattern;
   }
 
-  // Scale-aware shatter density: oversized architectural walls/slabs (>5m) automatically shatter into richer chunks.
-  const sizePieceMul =
-    options.pattern === 'auto' && maxDim > 5.0 ? Math.min(2.25, 1 + 0.45 * Math.log2(maxDim / 4.0)) : 1.0;
-  const effectiveTargetPieces = Math.min(
-    FRACTURE_MAX_PIECES,
-    Math.max(options.pieceCount, Math.round(options.pieceCount * sizePieceMul))
-  );
+  const effectiveTargetPieces = resolveTargetPieceCount(options, maxDim, translucent);
 
   const seedHash =
     options.seed ??
@@ -2235,6 +2409,8 @@ export function fractureTriangleMesh(input: FractureMeshInput): FracturePackageP
       effectiveTargetPieces,
       rng
     );
+  } else if (resolvedPattern === 'woodSplinter') {
+    pieces = buildWoodSplinterPieces(sourceTris, impact, minBound, maxBound, effectiveTargetPieces, rng);
   } else {
     pieces = buildClusterSplitPieces(sourceTris, impact, minBound, maxBound, effectiveTargetPieces, rng);
   }
@@ -2255,11 +2431,13 @@ export function fractureTriangleMesh(input: FractureMeshInput): FracturePackageP
   let totalVerts = 0;
   let totalIndices = 0;
   let sumPieceRadius = 0;
+  let totalVolumeEst = 0;
   const pieceRadii = new Float32Array(pieces.length);
   for (let pIdx = 0; pIdx < pieces.length; pIdx++) {
     const p = pieces[pIdx]!;
     totalVerts += p.tris.length * 3;
     totalIndices += p.tris.length * 3;
+    totalVolumeEst += Math.max(0.0001, p.volumeEst);
     const rad = Math.hypot(
       Math.max(0.01, 0.5 * (p.maxX - p.minX)),
       Math.max(0.01, 0.5 * (p.maxY - p.minY)),
@@ -2269,6 +2447,7 @@ export function fractureTriangleMesh(input: FractureMeshInput): FracturePackageP
     sumPieceRadius += rad;
   }
   const avgPieceRadius = Math.max(0.05, sumPieceRadius / Math.max(1, pieces.length));
+  const parentMassTons = inlineMat?.parentMassTons;
 
   const outPositions = new Float32Array(new ArrayBuffer(totalVerts * 3 * 4));
   const outNormals = new Float32Array(new ArrayBuffer(totalVerts * 3 * 4));
@@ -2280,8 +2459,9 @@ export function fractureTriangleMesh(input: FractureMeshInput): FracturePackageP
   const outAngVels = new Float32Array(new ArrayBuffer(pieces.length * 3 * 4));
 
   const maxRadius = Math.max(0.1, Math.hypot(dx, dy, dz) * 0.55);
-  // Large-scale architectural chunks receive gentle log-scale velocity scaling so bursts read crisply from afar.
-  const sizeVelScale = maxDim > 3.5 ? 1 + 0.45 * Math.log2(maxDim / 3.5) : 1.0;
+  // Cap physical launch speed cleanly relative to requested impulse so large architectural elements
+  // and small edge crumbs never multiply into supersonic sky-high trajectories.
+  const maxLaunchSpeed = Math.min(34, Math.max(6, options.impulse * 1.3));
   let vCursor = 0;
   let iCursor = 0;
 
@@ -2296,28 +2476,43 @@ export function fractureTriangleMesh(input: FractureMeshInput): FracturePackageP
     outExtents[pIdx * 4 + 2] = hz;
     outExtents[pIdx * 4 + 3] = rad;
 
-    // Impulse profile: small core shrapnel rockets & spins violently while heavy perimeter slabs tear apart forcefully.
+    // Physically bounded spall velocity: smaller impact crumbs move moderately faster than heavy
+    // perimeter slabs, dominated by outward surface normal rather than uncontrolled vertical launch.
     const rx = p.cx - impact.x;
     const ry = p.cy - impact.y;
     const rz = p.cz - impact.z;
     const dist = Math.hypot(rx, ry, rz);
     const radialDir = dist > 1e-4 ? { x: rx / dist, y: ry / dist, z: rz / dist } : { x: 0, y: 0, z: 0 };
     const falloff = 1 / (1 + (dist / maxRadius) * 0.95);
-    const massBoost = Math.max(0.65, Math.min(2.35, Math.pow(avgPieceRadius / Math.max(rad, 0.01), 0.6)));
-    const burst = options.impulse * sizeVelScale * massBoost * (0.55 + 1.05 * falloff) * (0.8 + rng() * 0.45);
-    const spallWeight = translucent ? 0.68 : 0.55;
-    const vx = (radialDir.x * 0.88 + impactNormal.x * spallWeight + (rng() - 0.5) * 0.38) * burst;
-    const vy = (radialDir.y * 0.88 + impactNormal.y * spallWeight + (rng() - 0.5) * 0.38) * burst;
-    const vz = (radialDir.z * 0.88 + impactNormal.z * spallWeight + (rng() - 0.5) * 0.38) * burst;
-    const density = translucent ? 1.2 : 2.4;
-    const mass = Math.max(0.05, p.volumeEst * density);
+    const massBoost = Math.max(0.75, Math.min(1.35, Math.pow(avgPieceRadius / Math.max(rad, 0.01), 0.35)));
+    const burst =
+      options.impulse * shatterBurstMul * massBoost * (0.45 + 0.55 * falloff) * (0.82 + rng() * 0.36);
+    const spallWeight = isThinPlatePhys ? 0.78 : 0.62;
+    let vx = (radialDir.x * 0.62 + impactNormal.x * spallWeight + (rng() - 0.5) * 0.24) * burst;
+    let vy = (radialDir.y * 0.62 + impactNormal.y * spallWeight + (rng() - 0.5) * 0.24) * burst;
+    let vz = (radialDir.z * 0.62 + impactNormal.z * spallWeight + (rng() - 0.5) * 0.24) * burst;
+    const speed = Math.hypot(vx, vy, vz);
+    if (speed > maxLaunchSpeed && speed > 1e-5) {
+      const clampScale = maxLaunchSpeed / speed;
+      vx *= clampScale;
+      vy *= clampScale;
+      vz *= clampScale;
+    }
+    // Conserve parent mass proportionally by child volume during secondary fracture instead of inflating mass.
+    const rawMass =
+      parentMassTons !== undefined && totalVolumeEst > 1e-6
+        ? parentMassTons * (Math.max(0.0001, p.volumeEst) / totalVolumeEst)
+        : p.volumeEst * densityTons;
+    const mass = Math.max(0.05, rawMass);
     outVelocities[pIdx * 4] = vx;
     outVelocities[pIdx * 4 + 1] = vy;
     outVelocities[pIdx * 4 + 2] = vz;
     outVelocities[pIdx * 4 + 3] = mass;
 
-    // Immediate subtle seam pre-separation opens visible fracture lines on frame 0 without altering closed piece volume.
-    const crackGap = options.impulse > 0 ? Math.min(0.06, rad * 0.045) : 0;
+    // Immediate subtle seam pre-separation opens visible fracture lines on frame 0 and gives
+    // radial glass wedges clean initial clearance so newborn rigid-body boxes do not self-brake.
+    const crackGap =
+      options.impulse > 0 ? (isThinPlatePhys ? Math.min(0.11, rad * 0.08) : Math.min(0.06, rad * 0.045)) : 0;
     outCentroids[pIdx * 3] = p.cx + radialDir.x * crackGap;
     outCentroids[pIdx * 3 + 1] = p.cy + radialDir.y * crackGap;
     outCentroids[pIdx * 3 + 2] = p.cz + radialDir.z * crackGap;
@@ -2332,7 +2527,7 @@ export function fractureTriangleMesh(input: FractureMeshInput): FracturePackageP
       impactNormal.z
     );
     const spinScale =
-      options.angularImpulse * (translucent ? 1.55 : 1.15) * massBoost * (0.65 + 0.85 * falloff);
+      options.angularImpulse * (isThinPlatePhys ? 1.55 : 1.15) * massBoost * (0.65 + 0.85 * falloff);
     outAngVels[pIdx * 3] = (torque.x * 0.9 + (rng() - 0.5) * 2.0) * spinScale;
     outAngVels[pIdx * 3 + 1] = (torque.y * 0.9 + (rng() - 0.5) * 2.0) * spinScale;
     outAngVels[pIdx * 3 + 2] = (torque.z * 0.9 + (rng() - 0.5) * 2.0) * spinScale;

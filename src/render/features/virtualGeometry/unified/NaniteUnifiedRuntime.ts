@@ -61,7 +61,12 @@ import { NaniteFeatureStylePool } from './NaniteFeatureStylePool.js';
 import { NaniteFeatureTransformPass } from './NaniteFeatureTransformPass.js';
 import { NaniteFeedback, type NaniteFeedbackCallbacks } from './NaniteFeedback.js';
 import { NaniteHzbPyramid } from './NaniteHzbPyramid.js';
-import { NaniteStyleController, type StyleMutationOutcome, type StyleResidentPageInfo } from './NaniteStyleController.js';
+import {
+  NaniteStyleController,
+  type PreparedNaniteDestructionMask,
+  type StyleMutationOutcome,
+  type StyleResidentPageInfo,
+} from './NaniteStyleController.js';
 import {
   NANITE_BINS_PER_BANK,
   NANITE_DEFAULT_MAX_BYTES,
@@ -424,6 +429,7 @@ export class NaniteUnifiedRuntime {
   private readonly _styles: NaniteStyleController;
   private _transformPass: NaniteFeatureTransformPass | undefined;
   private _transformPassPromise: Promise<NaniteFeatureTransformPass> | undefined;
+  private _shatterSpawnBuffer: GPUBuffer | undefined;
   private _explodeOptions: NormalizedModelExplodeOptions | undefined;
   private _explodeOriginEcef: readonly [number, number, number] = [0, 0, 0];
   private _explodeUpEcef: readonly [number, number, number] = [0, 0, 1];
@@ -593,6 +599,52 @@ export class NaniteUnifiedRuntime {
 
   get viewUniforms(): ModelViewUniforms {
     return this._viewUniforms;
+  }
+
+  prepareDestructionMasks(
+    modelId: number,
+    targets: readonly NormalizedModelStyleTarget[]
+  ): Promise<PreparedNaniteDestructionMask | undefined> {
+    if (this._closed) {
+      return Promise.resolve(undefined);
+    }
+    return this._styles.prepareDestructionMasks(modelId, targets);
+  }
+
+  applyPreparedDestructionMasks(
+    prepared: PreparedNaniteDestructionMask,
+    masked: boolean
+  ): StyleMutationOutcome {
+    const outcome = this._styles.applyPreparedDestructionMasks(prepared, masked);
+    this._applyDestructionMaskOutcome(outcome);
+    return outcome;
+  }
+
+  applyDestructionMasksDirect(
+    prepared: PreparedNaniteDestructionMask,
+    masked: boolean
+  ): StyleMutationOutcome {
+    return this.applyPreparedDestructionMasks(prepared, masked);
+  }
+
+  async setDestructionMasks(
+    modelId: number,
+    targets: readonly NormalizedModelStyleTarget[],
+    masked: boolean
+  ): Promise<StyleMutationOutcome> {
+    const outcome = await this._styles.setDestructionMasks(modelId, targets, masked);
+    this._applyStyleMutationOutcome(outcome);
+    return outcome;
+  }
+
+  clearDestructionMasks(modelId: number): StyleMutationOutcome {
+    const outcome = this._styles.clearDestructionMasks(modelId);
+    this._applyStyleMutationOutcome(outcome);
+    return outcome;
+  }
+
+  releasePreparedDestructionMasks(prepared: PreparedNaniteDestructionMask): void {
+    this._styles.releasePreparedDestructionMasks(prepared);
   }
 
   hasStyledModel(modelId: number): boolean {
@@ -771,6 +823,20 @@ export class NaniteUnifiedRuntime {
     return this._transformPass.inspectCustomProgram(programId);
   }
 
+  /** Bind an external GPU shatter spawn queue buffer into NaniteFeatureTransformPass. */
+  setShatterSpawnBuffer(buffer: GPUBuffer | undefined): void {
+    this._shatterSpawnBuffer = buffer;
+    this._transformPass?.setShatterSpawnBuffer(buffer);
+  }
+
+  /** Expose active stateful FeatureTransformProgram uniform buffer & stepping state for GpuShatterPass. */
+  getStatefulSimulationFrame(): ReturnType<NaniteFeatureTransformPass['getStatefulSimulationFrame']> {
+    if (this._closed || this._transformPass === undefined) {
+      return undefined;
+    }
+    return this._transformPass.getStatefulSimulationFrame();
+  }
+
   /** Update shared explode origin/up/scale when models load or unload while transforms are active. */
   updateExplodeFrame(
     originEcef: readonly [number, number, number],
@@ -804,9 +870,33 @@ export class NaniteUnifiedRuntime {
         throw new Error('NaniteUnifiedRuntime is closed.');
       }
       this._transformPass = pass;
+      if (this._shatterSpawnBuffer !== undefined) {
+        pass.setShatterSpawnBuffer(this._shatterSpawnBuffer);
+      }
       return pass;
     });
     return this._transformPassPromise;
+  }
+
+  /**
+   * Local feature destruction only masks individual torn parts (the intact 528m building does not move),
+   * while newly spawned dynamic shards carry their own per-pixel motion/depth-sign TAA tags.
+   * Refresh opaque HZB/cluster selection when opaque occluders are opened without setting
+   * `_pendingDynamicMutation`, so intact static curtain-wall glass retains full stationary TAA.
+   */
+  private _applyDestructionMaskOutcome(outcome: StyleMutationOutcome): void {
+    if (outcome.occlusionDirty) {
+      this._hasHzbHistory = false;
+      this._cull.invalidateCommittedHistory();
+      this._forceReselect = true;
+      this.clusterOcclusionRevision++;
+      this._feedback.markDirty();
+    } else if (outcome.outlineDirty) {
+      this._forceReselect = true;
+      this.clusterOcclusionRevision++;
+    } else if (outcome.reselectOnly) {
+      this._forceReselect = true;
+    }
   }
 
   private _applyStyleMutationOutcome(outcome: StyleMutationOutcome): void {
@@ -817,7 +907,7 @@ export class NaniteUnifiedRuntime {
       this._pendingDynamicMutation = true;
       this.clusterOcclusionRevision++;
       this._feedback.markDirty();
-    } else if (outcome.outlineDirty || outcome.styleDirty) {
+    } else if (outcome.outlineDirty || (outcome.styleDirty && !outcome.glassOnlyDestruction)) {
       this._pendingDynamicMutation = true;
       if (outcome.outlineDirty) {
         this._forceReselect = true;
@@ -1311,7 +1401,8 @@ export class NaniteUnifiedRuntime {
             getLocalBoundRadius: () => {
               const fineInst = item.fineEntry?.placements.find((p) => p.bootInst === item.handle)?.fineInst;
               const bootR = this._scene.getResourceLocalMaxRadius(item.handle.resource);
-              const fineR = fineInst !== undefined ? this._scene.getResourceLocalMaxRadius(fineInst.resource) : 0;
+              const fineR =
+                fineInst !== undefined ? this._scene.getResourceLocalMaxRadius(fineInst.resource) : 0;
               return Math.max(bootR, fineR);
             },
           })),
@@ -2154,7 +2245,8 @@ export class NaniteUnifiedRuntime {
         customActive &&
         (customIds === undefined || (tile.modelId !== undefined && customIds.includes(tile.modelId)));
       const tileCustomUnbounded =
-        tileCustom && (customPolicy === undefined || customPolicy.mode === 'refit' || customPolicy.mode === 'unbounded');
+        tileCustom &&
+        (customPolicy === undefined || customPolicy.mode === 'refit' || customPolicy.mode === 'unbounded');
       const tileCustomBoundedMeters =
         tileCustom && customPolicy?.mode === 'bounded' ? customPolicy.maxDisplacementMeters : 0;
       const tileExplodes =
@@ -2818,7 +2910,10 @@ export class NaniteUnifiedRuntime {
         return;
       }
       let prebound = false;
-      if (tile.modelId !== undefined && this._styles.needsFeatureBindingForGeometry(tile.modelId, entry.geometry)) {
+      if (
+        tile.modelId !== undefined &&
+        this._styles.needsFeatureBindingForGeometry(tile.modelId, entry.geometry)
+      ) {
         let boundOk = false;
         try {
           boundOk = await this._styles.bindPagesBeforePublish(tile.modelId, [
@@ -2984,7 +3079,12 @@ export class NaniteUnifiedRuntime {
       this._transformPass.setTileRefitEdges(tile.modelId, tile.refitEdgeWords, tile.refitEdgeWidthBytes);
       for (let i = 0; i < tile.fineEntries.length; i++) {
         const fe = tile.fineEntries[i]!;
-        if (!fe.retired && fe.placements.length <= 1 && fe.resource !== undefined && fe.directory !== undefined) {
+        if (
+          !fe.retired &&
+          fe.placements.length <= 1 &&
+          fe.resource !== undefined &&
+          fe.directory !== undefined
+        ) {
           const refit = tile.refitByGeom.get(fe.geometry);
           if (refit !== undefined && refit.childCount === fe.resource.nodeCount * 4) {
             const dynSlotBase = this._scene.allocateResourceDynNodeBounds(fe.resource);
@@ -4065,9 +4165,7 @@ export class NaniteUnifiedRuntime {
             this._styles.needsFeatureBindingForGeometry(modelId, item.entry.geometry);
           const record: ResidentDetailPage = {
             handle,
-            installedSerial: needsPrebind
-              ? Number.MAX_SAFE_INTEGER
-              : this._backend.frameSubmissionSerial + 2,
+            installedSerial: needsPrebind ? Number.MAX_SAFE_INTEGER : this._backend.frameSubmissionSerial + 2,
             initialPin: true,
             pinnedDeps,
             vertexStart: pageInfo.vertexBase,
@@ -4348,10 +4446,7 @@ function _computeExplodedBoundingSpheres(
   // Exact uncapped ||s * R(theta) - I||_2 upper bound (matches GPU explodeScaleSpinFactor in naniteHzbSample.wgsl).
   const rotDev = hasSpin
     ? Math.sqrt(
-        Math.max(
-          0,
-          scaleVal * scaleVal - 2 * scaleVal * Math.cos(Math.min(effSpinAngle, Math.PI)) + 1
-        )
+        Math.max(0, scaleVal * scaleVal - 2 * scaleVal * Math.cos(Math.min(effSpinAngle, Math.PI)) + 1)
       )
     : 0;
   const scaleSpinFactor = Math.max(Math.abs(scaleVal - 1), rotDev);

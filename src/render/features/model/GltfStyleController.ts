@@ -33,7 +33,16 @@ export interface GltfOutlineDrawItem {
   readonly outlineGroupId: number;
 }
 
+type GltfCpuIndices = Uint16Array<ArrayBuffer> | Uint32Array<ArrayBuffer>;
+
+interface GltfDestructionDraw {
+  readonly draw: GltfStyledDrawHost;
+  readonly buffer: GPUBuffer;
+  readonly scratch: GltfCpuIndices;
+}
+
 export interface GltfStyledSubDraw {
+  readonly sourceIndices?: GltfCpuIndices;
   readonly indices: GPUBuffer;
   readonly slot: UniformPageSlot;
   readonly instanceBindings: PreparedDrawBindings;
@@ -70,6 +79,8 @@ export interface GltfStyledDrawHost {
   readonly mirrored: boolean;
   materialToken: object;
   styleHidden?: boolean;
+  userStyleHidden?: boolean;
+  destructionIndices?: GPUBuffer | undefined;
   styleTranslucent?: boolean;
   styleOutlineGroupId?: number;
   styledBaseRgba?: readonly [number, number, number, number] | undefined;
@@ -80,6 +91,9 @@ export interface GltfModelStyleState {
   modelPatch?: GltfStyleLayer | undefined;
   readonly primitivePatches: Map<string, GltfStyleLayer>;
   readonly featurePatches: Map<string, GltfStyleLayer>;
+  destroyedModel: boolean;
+  readonly destroyedPrimitives: Set<string>;
+  readonly destroyedFeatures: Set<string>;
 }
 
 function isEmpty(l: GltfStyleLayer): boolean {
@@ -113,13 +127,27 @@ function patchLayer(
     return undefined;
   }
   const next: GltfStyleLayer = existing === undefined ? {} : { ...existing };
-  if (patch.show !== undefined) next.show = patch.show === null ? undefined : patch.show;
-  if (patch.color !== undefined) next.color = patch.color === null ? undefined : patch.color;
-  if (patch.colorMode !== undefined) next.colorMode = patch.colorMode === null ? undefined : patch.colorMode;
-  if (patch.alpha !== undefined) next.alpha = patch.alpha === null ? undefined : patch.alpha;
-  if (patch.highlight !== undefined) next.highlight = patch.highlight === null ? undefined : patch.highlight;
-  if (patch.outline !== undefined) next.outline = patch.outline === null ? undefined : patch.outline;
-  if (patch.transform !== undefined) next.transform = patch.transform === null ? undefined : patch.transform;
+  if (patch.show !== undefined) {
+    next.show = patch.show === null ? undefined : patch.show;
+  }
+  if (patch.color !== undefined) {
+    next.color = patch.color === null ? undefined : patch.color;
+  }
+  if (patch.colorMode !== undefined) {
+    next.colorMode = patch.colorMode === null ? undefined : patch.colorMode;
+  }
+  if (patch.alpha !== undefined) {
+    next.alpha = patch.alpha === null ? undefined : patch.alpha;
+  }
+  if (patch.highlight !== undefined) {
+    next.highlight = patch.highlight === null ? undefined : patch.highlight;
+  }
+  if (patch.outline !== undefined) {
+    next.outline = patch.outline === null ? undefined : patch.outline;
+  }
+  if (patch.transform !== undefined) {
+    next.transform = patch.transform === null ? undefined : patch.transform;
+  }
   return isEmpty(next) ? undefined : next;
 }
 
@@ -196,6 +224,251 @@ function resolvePrimitiveLayer(state: GltfModelStyleState, data: ModelDrawData):
  */
 export class GltfStyleController {
   private readonly _models = new Map<number, GltfModelStyleState>();
+  private readonly _destructionDraws = new Map<number, GltfDestructionDraw[]>();
+
+  private _getOrCreateState(modelId: number): GltfModelStyleState {
+    let state = this._models.get(modelId);
+    if (state === undefined) {
+      state = {
+        primitivePatches: new Map(),
+        featurePatches: new Map(),
+        destroyedModel: false,
+        destroyedPrimitives: new Set(),
+        destroyedFeatures: new Set(),
+      };
+      this._models.set(modelId, state);
+    }
+    return state;
+  }
+
+  private _hasMasks(state: GltfModelStyleState): boolean {
+    return state.destroyedModel || state.destroyedPrimitives.size !== 0 || state.destroyedFeatures.size !== 0;
+  }
+
+  private _primitiveDestroyed(state: GltfModelStyleState, data: ModelDrawData): boolean {
+    const prim = data.sourcePrimitive ?? data.geometry;
+    return (
+      state.destroyedModel ||
+      state.destroyedPrimitives.has(primitiveKey(undefined, undefined, prim)) ||
+      state.destroyedPrimitives.has(primitiveKey(undefined, data.sourceMesh, prim)) ||
+      state.destroyedPrimitives.has(primitiveKey(data.sourceNode, undefined, prim)) ||
+      state.destroyedPrimitives.has(primitiveKey(data.sourceNode, data.sourceMesh, prim))
+    );
+  }
+
+  /**
+   * Allocate private index storage before the frame transaction. Do not
+   * replace the current draw's index buffer during preparation.
+   */
+  prepareDestructionDraws(modelId: number, draws: readonly GltfStyledDrawHost[]): void {
+    if (this._destructionDraws.has(modelId)) {
+      return;
+    }
+
+    const prepared: GltfDestructionDraw[] = [];
+
+    try {
+      for (const draw of draws) {
+        const source = draw.geometry.cpuIndices;
+        if (source === undefined) {
+          throw new Error('Static glTF destruction requires retained CPU indices.');
+        }
+
+        const byteLength = Math.max(4, Math.ceil(source.byteLength / 4) * 4);
+        const buffer = this._backend.createBufferResource({
+          label: 'glTF private destruction indices',
+          size: byteLength,
+          usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
+        });
+
+        const scratch =
+          source instanceof Uint32Array ? new Uint32Array(byteLength / 4) : new Uint16Array(byteLength / 2);
+
+        prepared.push({ draw, buffer, scratch });
+        draw.userStyleHidden ??= draw.styleHidden ?? false;
+      }
+    } catch (error) {
+      for (const entry of prepared) {
+        this._backend.releaseBufferResource(entry.buffer);
+      }
+      throw error;
+    }
+
+    this._destructionDraws.set(modelId, prepared);
+  }
+
+  setDestructionMasks(
+    modelId: number,
+    targets: readonly NormalizedModelStyleTarget[],
+    masked: boolean
+  ): boolean {
+    const state = masked ? this._getOrCreateState(modelId) : this._models.get(modelId);
+    if (state === undefined) {
+      return false;
+    }
+
+    let changed = false;
+
+    for (const target of targets) {
+      if (target.modelId !== modelId) {
+        continue;
+      }
+
+      if (target.kind === 'model' || target.kind === 'component') {
+        if (state.destroyedModel !== masked) {
+          state.destroyedModel = masked;
+          changed = true;
+        }
+        continue;
+      }
+
+      const entries = target.kind === 'primitive' ? state.destroyedPrimitives : state.destroyedFeatures;
+
+      const key =
+        target.kind === 'primitive'
+          ? primitiveKey(target.sourceNode, target.sourceMesh, target.sourcePrimitive)
+          : featureKey(target.sourcePrimitive, target.featureId);
+
+      if (masked) {
+        if (!entries.has(key)) {
+          entries.add(key);
+          changed = true;
+        }
+      } else if (entries.delete(key)) {
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this._refreshDestructionDraws(modelId);
+    }
+
+    return changed;
+  }
+
+  clearDestructionMasks(modelId: number): boolean {
+    const state = this._models.get(modelId);
+
+    if (state === undefined || !this._hasMasks(state)) {
+      return false;
+    }
+
+    state.destroyedModel = false;
+    state.destroyedPrimitives.clear();
+    state.destroyedFeatures.clear();
+
+    this._refreshDestructionDraws(modelId);
+    return true;
+  }
+
+  /**
+   * A private buffer preserves the geometry shared by other placements.
+   * Degenerate masked triangles keep indirect index counts and prepared
+   * surface commands valid across commit and rollback.
+   */
+  private _writeMaskedIndices(
+    state: GltfModelStyleState,
+    draw: GltfStyledDrawHost,
+    source: GltfCpuIndices,
+    destination: GPUBuffer,
+    scratch: GltfCpuIndices,
+    primitiveDestroyed: boolean
+  ): void {
+    const featureIds = draw.geometry.featureIds;
+    const prim = draw.data.sourcePrimitive ?? draw.data.geometry;
+    const nullId = draw.data.nullFeatureId;
+
+    scratch.set(source);
+
+    if (primitiveDestroyed) {
+      scratch.fill(0, 0, source.length);
+    } else if (featureIds !== undefined && state.destroyedFeatures.size !== 0) {
+      for (let i = 0; i + 2 < source.length; i += 3) {
+        const fid = featureIds[source[i]!];
+        if (
+          fid !== undefined &&
+          fid !== nullId &&
+          (state.destroyedFeatures.has(featureKey(undefined, fid)) ||
+            state.destroyedFeatures.has(featureKey(prim, fid)))
+        ) {
+          scratch[i] = 0;
+          scratch[i + 1] = 0;
+          scratch[i + 2] = 0;
+        }
+      }
+    }
+
+    // WebGPU requires a multiple of four bytes, including odd uint16 counts.
+    const byteLength = Math.ceil(source.byteLength / 4) * 4;
+    this._backend.device.queue.writeBuffer(destination, 0, scratch.buffer, 0, byteLength);
+  }
+
+  private _refreshDestructionDraws(modelId: number): void {
+    const prepared = this._destructionDraws.get(modelId);
+    if (prepared === undefined) {
+      return;
+    }
+
+    const state = this._models.get(modelId);
+    const hasMasks = state !== undefined && this._hasMasks(state);
+
+    for (const entry of prepared) {
+      const draw = entry.draw;
+      const primitiveDestroyed = state !== undefined && this._primitiveDestroyed(state, draw.data);
+
+      draw.styleHidden = Boolean(draw.userStyleHidden) || primitiveDestroyed;
+
+      if (state !== undefined && hasMasks) {
+        this._writeMaskedIndices(
+          state,
+          draw,
+          draw.geometry.cpuIndices!,
+          entry.buffer,
+          entry.scratch,
+          primitiveDestroyed
+        );
+        draw.destructionIndices = entry.buffer;
+      } else {
+        draw.destructionIndices = undefined;
+      }
+
+      if (draw.styledSubDraws !== undefined) {
+        for (const sub of draw.styledSubDraws) {
+          const source = sub.sourceIndices;
+          if (source === undefined) {
+            continue;
+          }
+
+          if (state !== undefined && hasMasks) {
+            this._writeMaskedIndices(state, draw, source, sub.indices, entry.scratch, primitiveDestroyed);
+          } else {
+            entry.scratch.set(source);
+            this._backend.device.queue.writeBuffer(
+              sub.indices,
+              0,
+              entry.scratch.buffer,
+              0,
+              Math.ceil(source.byteLength / 4) * 4
+            );
+          }
+        }
+      }
+    }
+  }
+
+  private _releaseDestructionDraws(modelId: number): void {
+    const prepared = this._destructionDraws.get(modelId);
+    if (prepared === undefined) {
+      return;
+    }
+
+    for (const entry of prepared) {
+      entry.draw.destructionIndices = undefined;
+      this._backend.releaseBufferResource(entry.buffer);
+    }
+
+    this._destructionDraws.delete(modelId);
+  }
 
   constructor(
     private readonly _backend: WebGPUBackend,
@@ -204,11 +477,7 @@ export class GltfStyleController {
 
   /** Apply incremental patches to a glTF model's logical style table. */
   applyLogicalEntries(modelId: number, entries: readonly NormalizedModelFeatureStyleEntry[]): boolean {
-    let state = this._models.get(modelId);
-    if (state === undefined) {
-      state = { primitivePatches: new Map(), featurePatches: new Map() };
-      this._models.set(modelId, state);
-    }
+    const state = this._getOrCreateState(modelId);
     let changed = false;
     for (const { target, style } of entries) {
       if (target.kind === 'model' || target.kind === 'component') {
@@ -237,7 +506,8 @@ export class GltfStyleController {
     if (
       state.modelPatch === undefined &&
       state.primitivePatches.size === 0 &&
-      state.featurePatches.size === 0
+      state.featurePatches.size === 0 &&
+      !this._hasMasks(state)
     ) {
       this._models.delete(modelId);
     }
@@ -256,7 +526,14 @@ export class GltfStyleController {
         targets.map((target) => ({ target, style: null }))
       );
     }
-    this._models.delete(modelId);
+    state.modelPatch = undefined;
+    state.primitivePatches.clear();
+    state.featurePatches.clear();
+
+    if (!this._hasMasks(state)) {
+      this._models.delete(modelId);
+    }
+
     return true;
   }
 
@@ -339,12 +616,17 @@ export class GltfStyleController {
     const state = this._models.get(modelId);
     let needsOit = false;
 
+    if (state !== undefined && this._hasMasks(state)) {
+      this.prepareDestructionDraws(modelId, draws);
+    }
+
     for (const draw of draws) {
       this.releaseDrawResources(draw, pages, program);
       const assetColor = draw.data.color;
       const winding: 0 | 1 | 2 = draw.data.doubleSided ? 2 : draw.mirrored ? 1 : 0;
 
       if (state === undefined) {
+        draw.userStyleHidden = false;
         draw.styleHidden = false;
         draw.styleTranslucent = false;
         draw.styledBaseRgba = undefined;
@@ -387,7 +669,14 @@ export class GltfStyleController {
         }
       }
 
-      if (relevantFeatureOverrides.size > 0 && featureIds !== undefined && cpuIndices !== undefined && pages !== undefined && program !== undefined && view !== undefined) {
+      if (
+        relevantFeatureOverrides.size > 0 &&
+        featureIds !== undefined &&
+        cpuIndices !== undefined &&
+        pages !== undefined &&
+        program !== undefined &&
+        view !== undefined
+      ) {
         // Group triangles by resolved style bucket so hidden/alpha==0 triangles are dropped completely (click-through!).
         const buckets = new Map<
           string,
@@ -400,8 +689,7 @@ export class GltfStyleController {
           const i1 = cpuIndices[t * 3 + 1]!;
           const i2 = cpuIndices[t * 3 + 2]!;
           const fid = featureIds[i0];
-          const fLayer =
-            fid !== undefined && fid !== nullId ? relevantFeatureOverrides.get(fid) : undefined;
+          const fLayer = fid !== undefined && fid !== nullId ? relevantFeatureOverrides.get(fid) : undefined;
           const resolved = mergeLayers(baseLayer, fLayer);
           const rgba = evaluateLinearRgba(assetColor, resolved);
           if (resolved.show === false || rgba[3] <= 0) {
@@ -419,7 +707,8 @@ export class GltfStyleController {
           bucket.tris.push(i0, i1, i2);
         }
 
-        draw.styleHidden = true; // Superseded by styledSubDraws
+        draw.userStyleHidden = true;
+        draw.styleHidden = true;
         draw.styleTranslucent = false;
         draw.command.glassWinding = undefined;
         const subDraws: GltfStyledSubDraw[] = [];
@@ -436,7 +725,13 @@ export class GltfStyleController {
             size: byteLength,
             usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
           });
-          this._backend.device.queue.writeBuffer(idxBuf, 0, typed);
+          if (typed.byteLength === byteLength) {
+            this._backend.device.queue.writeBuffer(idxBuf, 0, typed);
+          } else {
+            const aligned = new Uint16Array(byteLength / 2);
+            aligned.set(typed);
+            this._backend.device.queue.writeBuffer(idxBuf, 0, aligned);
+          }
           const slot = pages.allocate();
           const values = {
             anchorHigh: [...draw.values.anchorHigh],
@@ -476,6 +771,7 @@ export class GltfStyleController {
             ...(translucent ? { glassWinding: winding } : {}),
           };
           subDraws.push({
+            sourceIndices: typed,
             indices: idxBuf,
             slot,
             instanceBindings,
@@ -496,7 +792,8 @@ export class GltfStyleController {
       const rgba = evaluateLinearRgba(assetColor, baseLayer);
       const hidden = baseLayer.show === false || rgba[3] <= 0;
       const translucent = !hidden && rgba[3] < 1;
-      draw.styleHidden = hidden;
+      draw.userStyleHidden = hidden;
+      draw.styleHidden = hidden || this._primitiveDestroyed(state, draw.data);
       draw.styleTranslucent = translucent;
       draw.styledBaseRgba = rgba;
       draw.command.glassWinding = translucent ? winding : undefined;
@@ -513,6 +810,7 @@ export class GltfStyleController {
       draw.materialToken = {};
     }
 
+    this._refreshDestructionDraws(modelId);
     return { needsOit };
   }
 
@@ -575,17 +873,25 @@ export class GltfStyleController {
         }
         continue;
       }
-      if (!draw.styleHidden && draw.styleOutlineGroupId !== undefined && draw.styleOutlineGroupId > 0) {
+      if (
+        !(draw.userStyleHidden ?? draw.styleHidden) &&
+        draw.styleOutlineGroupId !== undefined &&
+        draw.styleOutlineGroupId > 0
+      ) {
         out.push({ draw: draw.command, cullMode, outlineGroupId: draw.styleOutlineGroupId });
       }
     }
   }
 
   removeModel(modelId: number): void {
+    this._releaseDestructionDraws(modelId);
     this._models.delete(modelId);
   }
 
   destroy(): void {
+    for (const modelId of this._destructionDraws.keys()) {
+      this._releaseDestructionDraws(modelId);
+    }
     this._models.clear();
   }
 }

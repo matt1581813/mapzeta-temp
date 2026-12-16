@@ -6,6 +6,7 @@ node_modules/
 dist/
 coverage/
 *.tsbuildinfo
+packages/*/target/
 
 # Local verification artifacts, AI archives & CodeGraph index
 artifacts/

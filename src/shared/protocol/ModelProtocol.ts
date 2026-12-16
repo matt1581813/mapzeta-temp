@@ -5,6 +5,10 @@ import type { CachePolicyReference } from '../data/CacheData.js';
 import { readMzttByteLength } from '../nanite/MzttTile.js';
 import { readNativeRootCatalogBlock } from '../nanite/NativePreparedRoots.js';
 import type { NativePreparedBlock } from '../nanite/NativePreparedRoots.js';
+import {
+  readModelMaterialPhysicsAssignment,
+  type ModelMaterialPhysicsAssignment,
+} from '../physics/MaterialPhysicsProtocol.js';
 
 /** Static model source; transport is a body-free GET and no executable policy crosses the Scene channel. */
 export interface ModelSourceConfiguration {
@@ -51,6 +55,12 @@ export interface ModelOptions extends Omit<ModelSourceConfiguration, 'cache'> {
   readonly show?: boolean;
   readonly heightReference?: 0;
   readonly signal?: AbortSignal;
+  /**
+   * Optional physical stress/interaction material assigned to this model (strictly separated from PBR rendering materials).
+   * Accepts a registered/built-in material ID (e.g. `'glass'`, `'reinforcedConcrete'`), inline parameters,
+   * or a class map (`{ translucent: 'temperedGlass', opaque: 'reinforcedConcrete' }`).
+   */
+  readonly materialPhysics?: ModelMaterialPhysicsAssignment | undefined;
 }
 /** A partial configuration command never resets omitted pose fields. */
 export interface ModelTransformPatch {
@@ -90,6 +100,7 @@ const optionsFields = new Set([
   'show',
   'heightReference',
   'signal',
+  'materialPhysics',
 ]);
 const configurationFields = new Set([
   'type',
@@ -125,6 +136,7 @@ const errorFields = new Set(['name', 'message']);
 export function readModelOptions(value: unknown): {
   readonly configuration: ModelCreateConfiguration;
   readonly signal: AbortSignal | undefined;
+  readonly materialPhysics: ModelMaterialPhysicsAssignment | undefined;
 } {
   const raw = captureResourceFields(value, optionsFields, 'model');
   const source: Record<string, unknown> = {};
@@ -136,9 +148,15 @@ export function readModelOptions(value: unknown): {
   if (raw.signal !== undefined && !(raw.signal instanceof AbortSignal)) {
     throw new TypeError('Model signal must be a local AbortSignal.');
   }
+  const materialPhysics =
+    raw.materialPhysics === undefined
+      ? undefined
+      : (readModelMaterialPhysicsAssignment(raw.materialPhysics, 'model.materialPhysics'),
+        raw.materialPhysics as ModelMaterialPhysicsAssignment);
   return {
     configuration: _configuration(raw, _source(source)),
     signal: raw.signal as AbortSignal | undefined,
+    materialPhysics,
   };
 }
 

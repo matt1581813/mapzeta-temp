@@ -11,7 +11,7 @@ struct GlassNode { next: u32, depth: f32, rg: u32, ba: u32 }
 struct Material { color: vec4f, anchorHigh: vec4f, anchorLow: vec4f }
 @group(0) @binding(0) var<uniform> material: Material;
 
-fn collectFragment(pixel: vec4f, color: vec4f) -> vec4f {
+fn collectFragmentWithDepth(pixel: vec4f, color: vec4f, storedDepth: f32) -> vec4f {
   let xy = vec2u(pixel.xy);
   let dims = textureDimensions(opaqueDepth);
   if (
@@ -35,7 +35,7 @@ fn collectFragment(pixel: vec4f, color: vec4f) -> vec4f {
   // Clamp to finite f16 range so HDR highlights never pack Inf/NaN into OIT nodes and poison TAA history.
   let safeRgb = clamp(color.rgb, vec3f(0.0), vec3f(65000.0));
   let safeAlpha = clamp(color.a, 0.0, 1.0);
-  let node = GlassNode(old, pixel.z, pack2x16float(safeRgb.rg), pack2x16float(vec2f(safeRgb.b, safeAlpha)));
+  let node = GlassNode(old, storedDepth, pack2x16float(safeRgb.rg), pack2x16float(vec2f(safeRgb.b, safeAlpha)));
   if (slot < bank0Cap) {
     nodes0[slot] = node;
   } else {
@@ -43,9 +43,28 @@ fn collectFragment(pixel: vec4f, color: vec4f) -> vec4f {
   }
   return vec4f(0.0);
 }
+fn collectFragment(pixel: vec4f, color: vec4f) -> vec4f {
+  return collectFragmentWithDepth(pixel, color, pixel.z);
+}
 @fragment fn collectIndexed(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
   return collectFragment(pixel, material.color);
 }
 @fragment fn collectCluster(@builtin(position) pixel: vec4f, @location(0) color: vec4f) -> @location(0) vec4f {
   return collectFragment(pixel, color);
+}
+// Unified Nanite glass passes a per-feature motion flag so detached/moving glass writes negative Reverse-Z
+// depth (zero TAA ghosting) while intact stationary curtain-wall glass keeps full stationary TAA (zero flicker).
+@fragment fn collectNaniteCluster(
+  @builtin(position) pixel: vec4f,
+  @location(0) color: vec4f,
+  @location(1) dynamicFlag: f32
+) -> @location(0) vec4f {
+  let storedDepth = select(pixel.z, -max(pixel.z, 1e-7), dynamicFlag > 0.5);
+  return collectFragmentWithDepth(pixel, color, storedDepth);
+}
+// Dynamic moving glass shards encode a negative Reverse-Z depth sign bit so OIT resolve keeps
+// full static-glass TAA anti-aliasing on intact building facades while marking only shard-covered
+// pixels as dynamic translucent coverage (zero flicker on intact facades, zero ghosting on shards).
+@fragment fn collectDynamicCluster(@builtin(position) pixel: vec4f, @location(0) color: vec4f) -> @location(0) vec4f {
+  return collectFragmentWithDepth(pixel, color, -max(pixel.z, 1e-7));
 }

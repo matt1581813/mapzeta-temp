@@ -10,8 +10,15 @@ import {
   type ModelStyleTarget,
 } from '../shared/protocol/ModelStyleProtocol.js';
 import type { Matrix4 } from '@cesium/core';
+import type {
+  MaterialPhysicsDomain,
+  ModelFeatureMaterialPhysicsEntry,
+  ModelMaterialPhysicsAssignment,
+  ModelMaterialPhysicsSnapshot,
+} from '../shared/physics/MaterialPhysicsProtocol.js';
 import type { FeatureTransformProgramHandle } from './FeatureTransformProgramHandle.js';
 import type { SceneWorkerClient } from './bridge/SceneWorkerClient.js';
+import type { MaterialPhysicsRegistryHandle } from './physics/MaterialPhysicsRegistryHandle.js';
 
 /** Stable main-thread model identity; all authoritative geometry/GPU state remains in Scene Worker. */
 export class ModelHandle {
@@ -23,6 +30,7 @@ export class ModelHandle {
   private readonly _createProgram:
     | ((options: Omit<FeatureTransformProgramOptions, 'modelIds'>) => Promise<FeatureTransformProgramHandle>)
     | undefined;
+  private readonly _materialPhysics: MaterialPhysicsRegistryHandle | undefined;
   private _snapshot: ModelSnapshot;
   private _resolveReady: ((handle: ModelHandle) => void) | undefined;
   private _rejectReady: ((error: unknown) => void) | undefined;
@@ -42,7 +50,8 @@ export class ModelHandle {
     removed: (id: number) => void,
     createProgram?: (
       options: Omit<FeatureTransformProgramOptions, 'modelIds'>
-    ) => Promise<FeatureTransformProgramHandle>
+    ) => Promise<FeatureTransformProgramHandle>,
+    materialPhysics?: MaterialPhysicsRegistryHandle
   ) {
     this._bridge = bridge;
     this.id = initial.id;
@@ -50,6 +59,7 @@ export class ModelHandle {
     this._signal = signal;
     this._removed = removed;
     this._createProgram = createProgram;
+    this._materialPhysics = materialPhysics;
     this.readyPromise = new Promise((resolve, reject) => {
       this._resolveReady = resolve;
       this._rejectReady = reject;
@@ -109,6 +119,54 @@ export class ModelHandle {
       modelId: this.id,
       ...(normalized === undefined ? {} : { targets: normalized }),
     });
+  }
+  /**
+   * Assign physical stress/interaction material(s) to this model (strictly separate from PBR rendering styles).
+   * Accepts a registered/built-in preset ID (e.g. `'reinforcedConcrete'`, `'water'`), an inline domain-tagged parameter object
+   * (`{ domain: 'rigidBody', properties: { ... } }`), a class map (`{ translucent: 'temperedGlass', opaque: 'concrete' }`),
+   * or `null` to clear all model-level overrides. Assignments are isolated per physical domain.
+   */
+  async setMaterialPhysics(materialPhysics: ModelMaterialPhysicsAssignment | null): Promise<void> {
+    this._bridge.requireLive();
+    if (this._materialPhysics === undefined) {
+      throw new Error('ModelHandle is not attached to a Scene MaterialPhysicsRegistryHandle.');
+    }
+    await this._materialPhysics.setModelMaterialPhysics(this.id, materialPhysics);
+  }
+  /**
+   * Batch-assign or clear (`null`) component- or feature-level physical materials scoped to this model
+   * (no manual `modelId` required; ideal for BIM metadata plugins).
+   */
+  async setFeatureMaterialPhysics(entries: readonly ModelFeatureMaterialPhysicsEntry[]): Promise<void> {
+    this._bridge.requireLive();
+    if (this._materialPhysics === undefined) {
+      throw new Error('ModelHandle is not attached to a Scene MaterialPhysicsRegistryHandle.');
+    }
+    await this._materialPhysics.setModelFeatureMaterialPhysics(this.id, entries);
+  }
+  /** Synchronously inspect physical materials currently assigned to this model (defaults to `'rigidBody'` domain). */
+  getMaterialPhysics(domain: MaterialPhysicsDomain = 'rigidBody'): ModelMaterialPhysicsSnapshot {
+    this._bridge.requireLive();
+    if (this._materialPhysics === undefined) {
+      return Object.freeze({
+        modelId: this.id,
+        domain,
+        domains: Object.freeze([]),
+        defaultMaterial: undefined,
+        translucentMaterial: undefined,
+        opaqueMaterial: undefined,
+        featureRuleCount: 0,
+      });
+    }
+    return this._materialPhysics.getModelMaterialPhysics(this.id, domain);
+  }
+  /** Clear physical material overrides belonging to this model (optionally scoped to one `domain`; omit to clear all domains). */
+  async clearMaterialPhysics(domain?: MaterialPhysicsDomain): Promise<void> {
+    this._bridge.requireLive();
+    if (this._materialPhysics === undefined) {
+      return;
+    }
+    await this._materialPhysics.clearModelMaterialPhysics(this.id, domain);
   }
   /**
    * Configure or disable the GPU-driven per-feature explode effect scoped to this model.

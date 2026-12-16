@@ -47,6 +47,7 @@ struct RasterFrame {
 struct RasterVertex {
   @builtin(position) position: vec4f,
   @location(0) color: vec4f,
+  @location(1) dynamicFlag: f32,
 }
 
 struct TemporalRasterVertex {
@@ -274,7 +275,7 @@ fn drawCluster(@builtin(instance_index) instance: u32, @builtin(vertex_index) ve
   let hdr0 = chunkBank[rec.chunkWordOffset];
   let triCount = (hdr0 >> 9u) & 0xffu;
   if (corner >= triCount * 3u) {
-    return RasterVertex(vec4f(2.0, 0.0, 0.0, 1.0), vec4f(0.0));
+    return RasterVertex(vec4f(2.0, 0.0, 0.0, 1.0), vec4f(0.0), 0.0);
   }
   let inst = instances[item.y];
   let stripWordOffset = chunkBank[rec.chunkWordOffset + 7u];
@@ -300,26 +301,44 @@ fn drawCluster(@builtin(instance_index) instance: u32, @builtin(vertex_index) ve
       isGlassBin
     );
     if (!keep) {
-      return RasterVertex(vec4f(2.0, 0.0, 0.0, 1.0), vec4f(0.0));
+      return RasterVertex(vec4f(2.0, 0.0, 0.0, 1.0), vec4f(0.0), 0.0);
     }
   }
   let localV = tri[corner - triIdx * 3u];
-  var localPos = readLocalPosition(rec.chunkWordOffset, hdr0, localV);
+  let rawLocalPos = readLocalPosition(rec.chunkWordOffset, hdr0, localV);
   let localNorm = readLocalNormal(rec.chunkWordOffset, hdr0, localV);
-  localPos = applyNaniteFeatureTransform(
+  let localPos = applyNaniteFeatureTransform(
     inst.info.z,
     inst.info.w,
     rec.featureMeta,
     rec.featureDataByteOffset,
     triIdx,
     tri.x,
-    localPos,
+    rawLocalPos,
     false
   );
+  var dynamicFlag = 0.0;
+  if (isGlassBin && (inst.info.z & NANITE_INST_FLAG_FEATURE_TRANSFORM) != 0u) {
+    let prevLocalPos = applyNaniteFeatureTransform(
+      inst.info.z,
+      inst.info.w,
+      rec.featureMeta,
+      rec.featureDataByteOffset,
+      triIdx,
+      tri.x,
+      rawLocalPos,
+      true
+    );
+    let deltaPos = localPos - prevLocalPos;
+    if (dot(deltaPos, deltaPos) > 1e-6) {
+      dynamicFlag = 1.0;
+    }
+  }
   let styledColor = evaluateNaniteStyleColor(inst.color, styleOff, rasterFrame.options.z);
   return RasterVertex(
     clusterClip(inst, localPos),
-    shadeClusterArchitectural(styledColor, localNorm, localPos, rasterFrame.options.z, isGlassBin)
+    shadeClusterArchitectural(styledColor, localNorm, localPos, rasterFrame.options.z, isGlassBin),
+    dynamicFlag
   );
 }
 

@@ -30,6 +30,8 @@ import { parseXml } from '../../shared/data/parseXml.js';
 import { CacheClient } from './CacheClient.js';
 import { readCacheResult } from '../../shared/protocol/CacheProtocol.js';
 import type { CacheCommand, CacheNotice } from '../../shared/protocol/CacheProtocol.js';
+import { collectRigidBodyCommandTransferables } from '../../shared/protocol/RigidBodyProtocol.js';
+import type { RigidBodyCommand, RigidBodyEvent } from '../../shared/protocol/RigidBodyProtocol.js';
 import type { CacheBorrowedResult, CacheFetchRequest } from '../../shared/data/CacheData.js';
 import { readResourceEnvironment, resolveResourceUrl } from '../../shared/data/ResourceAddress.js';
 import type { ResourceEnvironment } from '../../shared/data/ResourceAddress.js';
@@ -198,6 +200,7 @@ export class ResourceClient {
   private _publicationTail: Pending | undefined;
   private _failure: string | undefined;
   private _cache: CacheClient | undefined;
+  private _rigidBodyListener: ((event: RigidBodyEvent) => void) | undefined;
 
   /**
    * @private Capture local queue configuration once; neither native capability nor callback shape is checked per frame.
@@ -425,6 +428,30 @@ export class ResourceClient {
       this._port.postMessage({ ...notice, version: RESOURCE_PROTOCOL_VERSION });
     } catch (error) {
       this._close(error, false);
+    }
+  }
+
+  /**
+   * @internal Register the single Scene Worker consumer for direct-port rigid-body step events.
+   */
+  setRigidBodyListener(listener: ((event: RigidBodyEvent) => void) | undefined): void {
+    this._rigidBodyListener = listener;
+  }
+
+  /**
+   * @internal Send a zero-copy rigid-body command directly to Resource Worker without consuming asset quotas.
+   */
+  sendRigidBodyCommand(command: RigidBodyCommand): boolean {
+    if (!this.active) {
+      return false;
+    }
+    try {
+      const transfer = collectRigidBodyCommandTransferables(command);
+      this._port.postMessage({ ...command, version: RESOURCE_PROTOCOL_VERSION }, transfer);
+      return true;
+    } catch (error) {
+      this._close(error, false);
+      return false;
     }
   }
 
@@ -1874,6 +1901,10 @@ export class ResourceClient {
         }
         return;
       }
+      if (reply.type === 'rigidBodyEvent') {
+        this._rigidBodyListener?.(reply);
+        return;
+      }
       this._receive(reply);
     } catch (error) {
       this._close(error);
@@ -1971,6 +2002,7 @@ export class ResourceClient {
     this._port.onmessageerror = null;
     this._port.close();
     this._cache?.close(reason);
+    this._rigidBodyListener = undefined;
     for (const group of this._sharedBlobs.values()) {
       for (const entry of group) {
         this._rejectSharedBlob(entry, reason);

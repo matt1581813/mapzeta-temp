@@ -6,6 +6,13 @@ import { ModelCollection } from '../../../src/render/features/model/ModelCollect
 import { encodePositionHighLow } from '../../../src/render/gpu/coordinates/encodePositionHighLow.js';
 import { fractureTriangleMesh } from '../../../src/resource/features/fracture/PrimitiveFracturer.js';
 import { readFeatureFractureOptions } from '../../../src/shared/protocol/FeatureFractureProtocol.js';
+import { readPhysicsFieldDesc } from '../../../src/shared/fields/FieldTypes.js';
+import {
+  RB_IMPACT_B_IS_STATIC,
+  RB_IMPACT_HAS_VALID_POINT,
+  RB_STATIC_SLOT,
+  type RbImpactOut,
+} from '../../../src/shared/protocol/RigidBodyProtocol.js';
 import type { WebGPUBackend } from '../../../src/render/gpu/WebGPUBackend.js';
 import type { FrameView } from '../../../src/render/pipeline/contracts/FrameView.js';
 import type { TemporalGeometry } from '../../../src/render/features/temporalReconstruction/TemporalGeometry.js';
@@ -608,4 +615,137 @@ test('FeatureFractureRuntime aligns TAA history/jitter/HighLow encoding and Mode
   );
 
   runtime.destroy();
+});
+
+test('FeatureFractureRuntime GPU Compute v2 runs 240Hz real-time adaptive steps, packs env fields/static boxes, drains 528B impacts, and switches backends cleanly', async () => {
+  const mock = createMockFractureBackend();
+  const runtime = new FeatureFractureRuntime(mock.backend);
+  const receivedImpacts: RbImpactOut[] = [];
+  runtime.setImpactListener((list) => {
+    receivedImpacts.push(...list);
+  });
+
+  // Register a persistent vortex field BEFORE first mount (must flush automatically once worldFrame initializes).
+  assert.equal(
+    runtime.upsertPhysicsField(
+      readPhysicsFieldDesc({
+        id: 7,
+        kind: 'vortex',
+        center: [0, 0, 10],
+        centerSpace: 'anchorRelative',
+        radius: 150,
+        height: 460,
+        strength: 54,
+        upwardLift: 32,
+        inwardPull: 24,
+        turbulence: 6,
+      })
+    ),
+    true
+  );
+
+  runtime.mountFracture({
+    modelId: 1,
+    hitKind: 'mztt',
+    fractureLevel: 1,
+    translucent: true,
+    material: 'glass',
+    exteriorColor: [0.5, 0.75, 0.9, 0.4],
+    interiorColor: [0.8, 0.9, 0.95, 0.7],
+    worldMatrix: Matrix4.IDENTITY,
+    upLocal: [0, 0, 1],
+    groundLevelLocal: -5,
+    gravity: 19.62,
+    pkg: makeCubePackage(true, 6, 707),
+  });
+
+  runtime.setGpuStaticBoxes([
+    {
+      modelId: 1,
+      min: [-10, -10, -5],
+      max: [10, 10, 80],
+      restitution: 0.22,
+      friction: 0.7,
+    },
+  ]);
+
+  const snap0 = runtime.inspect();
+  assert.equal(snap0.physicsBackend, 'gpu-compute');
+  assert.equal(snap0.activeFields, 1);
+  assert.equal(snap0.staticProxyCount, 1);
+
+  // Frame 1 at t=1000ms (initial 1/60s tick) uploads envData (vortex field + 1 static core box).
+  assert.equal(runtime.encodePhysics(mock.encoder, 1000), true);
+  runtime.settle(true);
+  const envF32 = new Float32Array(mock.buffersByLabel.get('fracture physics env data')!.raw);
+  assert.equal(envF32[0], 2, 'field[0].kind must encode vortex=2');
+  assert.equal(envF32[6], 5, 'anchorRelative z=10 + groundOffset=-5 must resolve to ENU z=5');
+  assert.equal(envF32[7], 150, 'field[0].radius must pack 150m');
+  assert.equal(envF32[11], 460, 'field[0].height must pack 460m ceiling');
+  assert.equal(envF32[256], -10, 'staticBoxes[0].min.x must be at float offset 256 (byte 1024)');
+  assert.equal(envF32[262], 80, 'staticBoxes[0].max.z must pack 80m');
+
+  // High-refresh 240Hz frames (4.167ms each): every frame dispatches 1 substep with exact 4.167ms dt,
+  // maintaining 1.00x real-time velocity and advancing simulationTick smoothly across 24 frames (0.1s -> +6 ticks).
+  const simParamsF32 = new Float32Array(mock.buffersByLabel.get('fracture sim params')!.raw);
+  const simParamsU32 = new Uint32Array(mock.buffersByLabel.get('fracture sim params')!.raw);
+  const tickBefore240 = runtime.inspect().simulationTick;
+  let nowMs = 1000;
+  for (let f = 0; f < 24; f++) {
+    nowMs += 1000 / 240;
+    assert.equal(runtime.encodePhysics(mock.encoder, nowMs), true);
+    assert.ok(
+      Math.abs(simParamsF32[0]! - 1 / 240) < 1e-4,
+      `240Hz frame must step exact 1/240s dt, got ${simParamsF32[0]}`
+    );
+    assert.equal((simParamsU32[11]! >>> 8) & 0xff, 1, '240Hz frame must use 1 substep');
+    assert.equal(simParamsU32[11]! & 4, 4, 'subsequent frames must enable spatial hash grid collision flag');
+    assert.equal(simParamsU32[20], 1, 'countsCfg.fieldCount must equal 1');
+    assert.equal(simParamsU32[21], 1, 'countsCfg.staticBoxCount must equal 1');
+    runtime.settle(true);
+  }
+  const deltaTicks = runtime.inspect().simulationTick - tickBefore240;
+  assert.equal(
+    deltaTicks,
+    6,
+    '24 frames at 240Hz (0.1s) must advance 6 standard 60Hz ticks (1.00x real-time)'
+  );
+
+  // Populate 1 synthetic static ground impact in the 528B readback slot and verify listener drains it,
+  // while active vortex field prevents sleeping even when activeCount=0.
+  const rbSlot = mock.readbacks.find((r) => r.resolveNext !== undefined)!;
+  const view = new DataView(rbSlot.data.buffer);
+  view.setUint32(0, 0, true); // activeCount = 0
+  view.setUint32(12, 1, true); // impactCount = 1
+  view.setUint32(16, 2, true); // slotA = 2
+  view.setUint32(20, RB_STATIC_SLOT, true); // slotB = static
+  view.setFloat32(24, 18.5, true); // impulse
+  view.setFloat32(28, 12.25, true); // closingSpeed
+  view.setFloat32(32, 3.5, true); // point.x
+  view.setFloat32(36, -2.0, true); // point.y
+  view.setFloat32(40, -5.0, true); // point.z
+  view.setUint32(44, RB_IMPACT_B_IS_STATIC | RB_IMPACT_HAS_VALID_POINT, true);
+  rbSlot.resolveNext!();
+  rbSlot.resolveNext = undefined;
+  await Promise.resolve();
+
+  assert.equal(receivedImpacts.length, 1, '528B GPU readback must forward high-energy impacts to listener');
+  assert.equal(receivedImpacts[0]!.slotA, 2);
+  assert.equal(receivedImpacts[0]!.slotB, RB_STATIC_SLOT);
+  assert.ok(Math.abs(receivedImpacts[0]!.impulse - 18.5) < 1e-4);
+  assert.equal(runtime.inspect().rigidBodyImpacts, 1);
+  assert.equal(
+    runtime.inspect().sleepState,
+    'active',
+    'active GPU vortex field must prevent sleeping even on zero activeCount readback'
+  );
+
+  // Switch backend preference cleanly and verify full resource release.
+  runtime.setPhysicsBackend('wasm-rapier');
+  assert.equal(runtime.physicsMode, 'wasm-rapier');
+  runtime.setPhysicsBackend('gpu');
+  assert.equal(runtime.physicsMode, 'gpu');
+
+  runtime.destroy();
+  assert.equal(mock.liveBackings.size, 0);
 });

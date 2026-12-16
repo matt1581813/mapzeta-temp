@@ -360,7 +360,7 @@ export class NaniteRasterPass {
       source: await createShaderSource({
         id: 'naniteUnified.glassCollect',
         stage: 'fragment',
-        entryPoints: ['collectCluster'],
+        entryPoints: ['collectNaniteCluster'],
         code: glassCollectCode,
       }),
     });
@@ -374,7 +374,7 @@ export class NaniteRasterPass {
               vertex: { module: this._vertexModule, entryPoint: 'drawCluster' },
               fragment: {
                 module: glassModule,
-                entryPoint: 'collectCluster',
+                entryPoint: 'collectNaniteCluster',
                 targets: [{ format, writeMask: 0 }],
               },
               primitive,

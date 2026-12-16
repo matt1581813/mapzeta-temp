@@ -93,12 +93,14 @@ export class SceneWorkerRuntime {
       let resourceCache: SceneCacheResult | undefined;
       let cameraController: CameraControllerConfiguration | undefined;
       let fracture:
-        | import('../../shared/protocol/FeatureFractureProtocol.js').FeatureFractureResult
-        | null
-        | undefined;
+        import('../../shared/protocol/FeatureFractureProtocol.js').FeatureFractureResult | null | undefined;
       let fractures:
-        | import('../../shared/protocol/FeatureFractureProtocol.js').FeatureFractureRuntimeSnapshot
+        import('../../shared/protocol/FeatureFractureProtocol.js').FeatureFractureRuntimeSnapshot | undefined;
+      let spatialFeatures:
+        | readonly import('../../shared/destruction/DestructionVolumeProtocol.js').SpatialFeatureCandidate[]
         | undefined;
+      let batchFracture:
+        import('../../shared/destruction/DestructionVolumeProtocol.js').BatchFractureVolumeResult | undefined;
       let featureTransformProgram:
         | import('../../shared/protocol/FeatureTransformProgramProtocol.js').FeatureTransformProgramRuntimeSnapshot
         | null
@@ -396,6 +398,33 @@ export class SceneWorkerRuntime {
         if (command.type === 'clearModelFractures') {
           await this._models!.clearFractures(command.modelId);
         }
+        if (command.type === 'setPhysicsField') {
+          this._models!.setPhysicsField(command.field);
+        }
+        if (command.type === 'removePhysicsField') {
+          this._models!.removePhysicsField(command.fieldId);
+        }
+        if (command.type === 'clearPhysicsFields') {
+          this._models!.clearPhysicsFields();
+        }
+        if (command.type === 'setImpactFractureConfig') {
+          this._models!.setImpactFractureConfig(command.config);
+        }
+        if (command.type === 'setPhysicsGravity') {
+          this._models!.setPhysicsGravity(command.gravity);
+        }
+        if (command.type === 'setPhysicsBackend') {
+          await this._models!.setPhysicsBackend(command.backend);
+        }
+        if (command.type === 'queryFeaturesInVolume') {
+          spatialFeatures = await this._models!.queryFeaturesInVolume(command.query);
+        }
+        if (command.type === 'fractureInVolume') {
+          batchFracture = await this._models!.fractureInVolume(command.options);
+        }
+        if (command.type === 'syncDestructionMaterials') {
+          this._models!.syncDestructionMaterials(command.payload);
+        }
         if (command.type === 'inspectModelFractures') {
           fractures = this._models!.inspectFractures();
         }
@@ -492,6 +521,8 @@ export class SceneWorkerRuntime {
         ...(featureTransformProgram === undefined ? {} : { featureTransformProgram }),
         ...(fracture === undefined ? {} : { fracture }),
         ...(fractures === undefined ? {} : { fractures }),
+        ...(spatialFeatures === undefined ? {} : { spatialFeatures }),
+        ...(batchFracture === undefined ? {} : { batchFracture }),
       });
       if (command.type === 'destroy') {
         this._scope.close();

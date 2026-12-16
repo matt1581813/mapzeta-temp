@@ -13,6 +13,8 @@ import {
   type AssetLoaderOptions,
 } from '../shared/assets/AssetLoaderOptions.js';
 import { ModelCollectionHandle } from './ModelCollectionHandle.js';
+import { DestructionWorldHandle } from './destruction/DestructionWorldHandle.js';
+import { MaterialPhysicsRegistryHandle } from './physics/MaterialPhysicsRegistryHandle.js';
 import { GlobeHandle } from './GlobeHandle.js';
 import { ImageryLayerCollectionHandle } from './ImageryLayerCollectionHandle.js';
 import { ResourceCacheHandle } from './ResourceCacheHandle.js';
@@ -53,7 +55,10 @@ export class SceneHandle {
     );
   }
   readonly frameTasks: FrameTaskBinding<SceneHandle>;
+  /** Global multi-domain physical material manager (presets, custom registration, and class defaults). */
+  readonly materialPhysics: MaterialPhysicsRegistryHandle;
   readonly models: ModelCollectionHandle;
+  readonly destruction: DestructionWorldHandle;
   readonly globe: GlobeHandle;
   readonly weather: WeatherHandle;
   readonly imageryLayers: ImageryLayerCollectionHandle;
@@ -81,7 +86,9 @@ export class SceneHandle {
     this._antiAliasing = new AntiAliasingBinding(bridge, bridge.snapshot.antiAliasing);
     bridge.addEventListener('antiAliasingState', this._onAntiAliasingState);
     this.resourceCache = new ResourceCacheHandle(bridge);
-    this.models = new ModelCollectionHandle(bridge, this.resourceCache);
+    this.materialPhysics = new MaterialPhysicsRegistryHandle(bridge);
+    this.models = new ModelCollectionHandle(bridge, this.resourceCache, this.materialPhysics);
+    this.destruction = new DestructionWorldHandle(bridge, this.models, this.materialPhysics);
     this.defaultLoader = new SceneAssetLoader(
       defaultAssetLoaderGroup,
       this.models.addToGroup.bind(this.models)
@@ -101,11 +108,13 @@ export class SceneHandle {
     readonly y: number;
   }): Promise<import('../shared/data/ScenePick.js').ScenePickResult | undefined> {
     this._bridge.requireLive();
-    if (!Number.isFinite(position.x) || !Number.isFinite(position.y))
+    if (!Number.isFinite(position.x) || !Number.isFinite(position.y)) {
       throw new TypeError('Expected finite canvas-local CSS coordinates.');
+    }
     const rect = this._canvas!.getBoundingClientRect();
-    if (position.x < 0 || position.y < 0 || position.x >= rect.width || position.y >= rect.height)
+    if (position.x < 0 || position.y < 0 || position.x >= rect.width || position.y >= rect.height) {
       return undefined;
+    }
     return this._bridge.pick(position.x / rect.width, position.y / rect.height);
   }
 
@@ -223,6 +232,8 @@ export class SceneHandle {
     this._bridge.removeEventListener('antiAliasingState', this._onAntiAliasingState);
     this.frameTasks.destroy();
     this.weather.destroy();
+    this.destruction.destroy();
+    this.materialPhysics.destroy();
     this.models.destroy();
     this.imageryLayers.destroy();
   }
