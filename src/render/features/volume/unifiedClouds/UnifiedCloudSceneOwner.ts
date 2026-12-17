@@ -8,10 +8,7 @@ import {
   type GlobalWeatherRegionEntry,
   type GlobalWeatherStateManifest,
 } from '../../../../shared/volume/GlobalWeatherStateManifest.js';
-import {
-  decodeWeatherExchangePackage,
-  type DecodedWeatherExchangePackage,
-} from '../../../../shared/volume/WeatherExchangeFormat.js';
+import type { WeatherStateRaster } from '../../../../shared/volume/WeatherExchangeFormat.js';
 import {
   highCloudSpecies,
   midCloudSpecies,
@@ -347,32 +344,16 @@ interface LoadedWeatherSources {
 }
 
 /**
- * Shared loader for `.mzwx` compact binary weather packages (with bounded keyframe cache for P-frame deltas)
+ * Shared loader for `.mzwx` compact binary weather packages (delegated to Resource Worker via
+ * {@link ResourceClient.decodeWeatherExchange} so I-frame delta caching is shared with `SceneWindHub`)
  * and standard lossless `.webp` / `.png` weather images via {@link ResourceClient}.
  */
-class WeatherSourceLoader {
-  private readonly _keyframeCache = new Map<string, DecodedWeatherExchangePackage>();
-  private readonly _maxCachedKeyframes = 4;
-
+export class WeatherSourceLoader {
   constructor(private readonly _resources: ResourceClient) {}
 
   clear(): void {
-    this._keyframeCache.clear();
-  }
-
-  private _cacheKeyframe(url: string, decoded: DecodedWeatherExchangePackage): void {
-    if (decoded.header.isDelta) {
-      return;
-    }
-    this._keyframeCache.delete(url);
-    this._keyframeCache.set(url, decoded);
-    while (this._keyframeCache.size > this._maxCachedKeyframes) {
-      const oldest = this._keyframeCache.keys().next().value;
-      if (oldest === undefined) {
-        break;
-      }
-      this._keyframeCache.delete(oldest);
-    }
+    // Resource Worker owns the shared MZWX I-frame LRU cache jointly with SceneWindHub;
+    // disposing a cloud stream must not evict shared keyframes.
   }
 
   async loadMzwx(
@@ -380,41 +361,21 @@ class WeatherSourceLoader {
     deltaBaseUrl: string | undefined,
     signal: AbortSignal,
     ops: ResourceOperation<unknown>[]
-  ): Promise<DecodedWeatherExchangePackage> {
-    const fetchBuf = (targetUrl: string): Promise<ArrayBuffer> => {
-      const op = this._resources.fetch({ url: targetUrl, responseType: 'arraybuffer', signal });
-      ops.push(op);
-      return op.promise.then((buf) => {
-        if (!(buf instanceof ArrayBuffer)) {
-          throw new TypeError(`MZWX weather package "${targetUrl}" must resolve to an ArrayBuffer.`);
-        }
-        return buf;
-      });
-    };
-
-    if (deltaBaseUrl === undefined) {
-      const cached = this._keyframeCache.get(url);
-      if (cached !== undefined) {
-        return cached;
-      }
-      const buf = await fetchBuf(url);
-      const decoded = await decodeWeatherExchangePackage(buf);
-      this._cacheKeyframe(url, decoded);
-      return decoded;
+  ): Promise<{ readonly layer0: WeatherStateRaster; readonly layer1: WeatherStateRaster | undefined }> {
+    const op = this._resources.decodeWeatherExchange(
+      {
+        action: 'decode',
+        url,
+        ...(deltaBaseUrl !== undefined ? { deltaBaseUrl } : {}),
+      },
+      signal
+    );
+    ops.push(op);
+    const endpoint = await op.promise;
+    if (endpoint.kind !== 'decoded' || endpoint.layer0 === undefined) {
+      throw new TypeError(`MZWX weather package "${url}" did not return a decoded layer0 raster.`);
     }
-
-    const cachedBase = this._keyframeCache.get(deltaBaseUrl);
-    const [deltaBuf, basePkg] = await Promise.all([
-      fetchBuf(url),
-      cachedBase !== undefined
-        ? Promise.resolve(cachedBase)
-        : fetchBuf(deltaBaseUrl).then(async (baseBuf) => {
-            const decodedBase = await decodeWeatherExchangePackage(baseBuf);
-            this._cacheKeyframe(deltaBaseUrl, decodedBase);
-            return decodedBase;
-          }),
-    ]);
-    return decodeWeatherExchangePackage(deltaBuf, basePkg);
+    return { layer0: endpoint.layer0, layer1: endpoint.layer1 };
   }
 
   async loadPair(

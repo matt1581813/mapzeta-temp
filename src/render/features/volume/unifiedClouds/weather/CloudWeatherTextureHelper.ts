@@ -89,7 +89,17 @@ export class CloudWeatherTextureHelper {
   }
 
   encodeSliceMips(enc: GPUCommandEncoder, tex: GPUTexture, layer: number, sampler: GPUSampler): void {
-    for (let level = 1; level < tex.mipLevelCount; level++) {
+    this.encodeSliceMipsFromLevel(enc, tex, layer, 0, sampler);
+  }
+
+  encodeSliceMipsFromLevel(
+    enc: GPUCommandEncoder,
+    tex: GPUTexture,
+    layer: number,
+    startLevel: number,
+    sampler: GPUSampler
+  ): void {
+    for (let level = startLevel + 1; level < tex.mipLevelCount; level++) {
       const srcView = tex.createView({
         dimension: '2d',
         baseArrayLayer: layer,
@@ -99,6 +109,116 @@ export class CloudWeatherTextureHelper {
       });
       this.blitIntoArraySlice(enc, srcView, tex, layer, sampler, level);
     }
+  }
+
+  /**
+   * Pack local weather (slice 0) and turbulence (slice 1) into a single `texture_2d_array<f32>`.
+   * When `turbulence` is 1/4 of `weather` (production 512x512 + 128x128), slice 1 writes native
+   * `turbulence` directly at mip 2 so sampling with `lod + 2.0` matches the legacy 128x128 mip chain
+   * bit-for-bit without resampling loss.
+   */
+  uploadLocalWeatherArray(weather: ImageBitmap, turbulence: ImageBitmap, label: string): GPUTexture {
+    const w = Math.max(1, weather.width);
+    const h = Math.max(1, weather.height);
+    const mipLevelCount = 1 + Math.floor(Math.log2(Math.max(w, h)));
+    const tex = this.config.trackTexture({
+      label,
+      size: [w, h, 2],
+      format: 'rgba8unorm',
+      mipLevelCount,
+      usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    this.device.queue.copyExternalImageToTexture(
+      { source: weather },
+      { texture: tex, mipLevel: 0, origin: { x: 0, y: 0, z: 0 }, premultipliedAlpha: false },
+      [w, h]
+    );
+
+    const turbBaseMip = Math.min(2, mipLevelCount - 1);
+    const turbMipW = Math.max(1, w >> turbBaseMip);
+    const turbMipH = Math.max(1, h >> turbBaseMip);
+    let stagingTex: GPUTexture | undefined;
+
+    if (turbulence.width === turbMipW && turbulence.height === turbMipH) {
+      this.device.queue.copyExternalImageToTexture(
+        { source: turbulence },
+        { texture: tex, mipLevel: turbBaseMip, origin: { x: 0, y: 0, z: 1 }, premultipliedAlpha: false },
+        [turbMipW, turbMipH]
+      );
+    } else {
+      stagingTex = this.uploadStagingWeather2D(turbulence, `${label}TurbStaging`);
+    }
+
+    const enc = this.device.createCommandEncoder({ label: `${label}InitMips` });
+    this.encodeSliceMipsFromLevel(enc, tex, 0, 0, this.config.repeatSampler);
+
+    if (stagingTex) {
+      this.blitIntoArraySlice(
+        enc,
+        stagingTex.createView({ dimension: '2d' }),
+        tex,
+        1,
+        this.config.repeatSampler,
+        turbBaseMip,
+        true
+      );
+    }
+    this.encodeSliceMipsFromLevel(enc, tex, 1, turbBaseMip, this.config.repeatSampler);
+    // Fill upper slice-1 mips (turbBaseMip-1..0) from turbBaseMip in case any caller queries negative lod.
+    for (let level = turbBaseMip - 1; level >= 0; level--) {
+      const srcView = tex.createView({
+        dimension: '2d',
+        baseArrayLayer: 1,
+        arrayLayerCount: 1,
+        baseMipLevel: level + 1,
+        mipLevelCount: 1,
+      });
+      this.blitIntoArraySlice(enc, srcView, tex, 1, this.config.repeatSampler, level, true);
+    }
+
+    this.device.queue.submit([enc.finish()]);
+    if (stagingTex) {
+      const toDestroy = stagingTex;
+      void this.device.queue.onSubmittedWorkDone().then(() => {
+        toDestroy.destroy();
+      });
+    }
+    return tex;
+  }
+
+  createShellCloudArray(width: number, height: number, label: string): GPUTexture {
+    const w = Math.max(1, width);
+    const h = Math.max(1, height);
+    const mipLevelCount = 1 + Math.floor(Math.log2(Math.max(w, h)));
+    return this.config.trackTexture({
+      label,
+      size: [w, h, 2],
+      format: 'rgba8unorm',
+      mipLevelCount,
+      usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+  }
+
+  syncShellCloudSlice(enc: GPUCommandEncoder, dstArray: GPUTexture, layer: number, src: GPUTexture): void {
+    if (
+      src.width === dstArray.width &&
+      src.height === dstArray.height &&
+      src.mipLevelCount === dstArray.mipLevelCount
+    ) {
+      for (let level = 0; level < src.mipLevelCount; level++) {
+        const mw = Math.max(1, src.width >> level);
+        const mh = Math.max(1, src.height >> level);
+        enc.copyTextureToTexture(
+          { texture: src, mipLevel: level, origin: { x: 0, y: 0, z: 0 } },
+          { texture: dstArray, mipLevel: level, origin: { x: 0, y: 0, z: layer } },
+          [mw, mh, 1]
+        );
+      }
+      return;
+    }
+    const srcView = src.createView({ dimension: '2d', baseMipLevel: 0, mipLevelCount: 1 });
+    this.blitIntoArraySlice(enc, srcView, dstArray, layer, this.config.repeatSampler, 0, true);
+    this.encodeSliceMips(enc, dstArray, layer, this.config.repeatSampler);
   }
 
   transferGlobalSlices(enc: GPUCommandEncoder, src: GPUTexture, dst: GPUTexture, layerCount: number): void {
@@ -204,7 +324,11 @@ export class CloudWeatherTextureHelper {
       size: [bitmap.width, bitmap.height],
       format: 'rgba8unorm',
       mipLevelCount,
-      usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+      usage:
+        GPUTextureUsage.COPY_SRC |
+        GPUTextureUsage.COPY_DST |
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.RENDER_ATTACHMENT,
     });
     this.device.queue.copyExternalImageToTexture(
       { source: bitmap },
@@ -223,8 +347,11 @@ export class CloudWeatherTextureHelper {
       mipLevelCount,
       usage:
         mipLevelCount > 1
-          ? GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT
-          : GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING,
+          ? GPUTextureUsage.COPY_SRC |
+            GPUTextureUsage.COPY_DST |
+            GPUTextureUsage.TEXTURE_BINDING |
+            GPUTextureUsage.RENDER_ATTACHMENT
+          : GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING,
     });
     this.device.queue.writeTexture({ texture: tex }, data, { bytesPerRow: width * 4, rowsPerImage: height }, [
       width,

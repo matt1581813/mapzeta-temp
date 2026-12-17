@@ -181,7 +181,7 @@ fn ucShellMacroCurlUv(curlMid: vec4f, invPeriod: f32, foot: f32, detVal: f32) ->
 
 // Smooth coarse perimeter noise fallback used beyond the 3D detail cutoff so distant patch edges never step hard.
 fn ucShellFarEdgeNoise(mUv: vec2f) -> f32 {
-  let rg = textureSampleLevel(ucWeatherTex, ucRepeatLinear, mUv * 3.85 + vec2f(0.19, 0.43), 2.4).rg;
+  let rg = ucSampleWeather(mUv * 3.85 + vec2f(0.19, 0.43), 2.4).rg;
   return clamp(rg.x * 0.65 + rg.y * 0.35, 0.0, 1.0);
 }
 
@@ -551,7 +551,7 @@ fn ucShellEvalDensity(
   }
 
   if (ucShellHasFlag(shell, UC_SHELL_FLAG_FAR_WEATHER_BREAK) && dist > 16000.0) {
-    let wSamp = textureSampleLevel(ucWeatherTex, ucRepeatLinear, mUv, clamp(lod * 0.4 + 2.4, 2.4, 5.8));
+    let wSamp = ucSampleWeather(mUv, clamp(lod * 0.4 + 2.4, 2.4, 5.8));
     let synVal = wSamp.r * 0.62 + wSamp.g * 0.38;
     let farW = smoothstep(16000.0, 52000.0, dist);
     tauBase *= mix(1.0, 0.78 + 0.44 * synVal, farW * 0.68);

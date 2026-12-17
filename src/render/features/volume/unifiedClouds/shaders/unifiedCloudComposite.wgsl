@@ -924,18 +924,18 @@ fn ucCompositeEvalBase(pos: vec4f) -> UcCompositeBase {
     let gBase = uc.weatherPhase.xyz + surfD * uc.weatherPhase.w;
     var landNoise = vec2f(0.0);
     if (gw.x > 0.0) {
-      let p0 = textureSampleLevel(ucTurbulenceTex, ucRepeatLinear, gBase.yz * 2.0, 1.0).r;
-      let p1 = textureSampleLevel(ucTurbulenceTex, ucRepeatLinear, gBase.yz * 9.0 + vec2f(0.31, 0.67), 1.0).g;
+      let p0 = ucSampleTurbulence(gBase.yz * 2.0, 1.0).r;
+      let p1 = ucSampleTurbulence(gBase.yz * 9.0 + vec2f(0.31, 0.67), 1.0).g;
       landNoise += gw.x * vec2f(p0, p1);
     }
     if (gw.y > 0.0) {
-      let p0 = textureSampleLevel(ucTurbulenceTex, ucRepeatLinear, gBase.zx * 2.0, 1.0).r;
-      let p1 = textureSampleLevel(ucTurbulenceTex, ucRepeatLinear, gBase.zx * 9.0 + vec2f(0.31, 0.67), 1.0).g;
+      let p0 = ucSampleTurbulence(gBase.zx * 2.0, 1.0).r;
+      let p1 = ucSampleTurbulence(gBase.zx * 9.0 + vec2f(0.31, 0.67), 1.0).g;
       landNoise += gw.y * vec2f(p0, p1);
     }
     if (gw.z > 0.0) {
-      let p0 = textureSampleLevel(ucTurbulenceTex, ucRepeatLinear, gBase.xy * 2.0, 1.0).r;
-      let p1 = textureSampleLevel(ucTurbulenceTex, ucRepeatLinear, gBase.xy * 9.0 + vec2f(0.31, 0.67), 1.0).g;
+      let p0 = ucSampleTurbulence(gBase.xy * 2.0, 1.0).r;
+      let p1 = ucSampleTurbulence(gBase.xy * 9.0 + vec2f(0.31, 0.67), 1.0).g;
       landNoise += gw.z * vec2f(p0, p1);
     }
     let landMix = clamp(landNoise.x * 0.62 + landNoise.y * 0.38, 0.0, 1.0);

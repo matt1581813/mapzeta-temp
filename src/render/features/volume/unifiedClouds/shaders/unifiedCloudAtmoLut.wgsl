@@ -2,25 +2,36 @@
 // standard atmosphere LUT lookups (exact half-texel inset).
 // Requires: scatteringUtils.wgsl, atmosphereSourceIntegral.wgsl, unifiedCloudCommon.wgsl.
 
-@group(1) @binding(0) var ucWeatherTex: texture_2d<f32>;
-@group(1) @binding(1) var ucTurbulenceTex: texture_2d<f32>;
+@group(1) @binding(0) var ucLocalWeatherArray: texture_2d_array<f32>;
 @group(1) @binding(2) var ucShapeTex: texture_3d<f32>;
 @group(1) @binding(3) var ucDetailTex: texture_3d<f32>;
 @group(1) @binding(4) var ucCurlTex: texture_3d<f32>;
-@group(1) @binding(5) var ucStbnTex: texture_3d<f32>;
+@group(1) @binding(5) var<storage, read> ucStbnBuf: array<u32>;
 @group(1) @binding(6) var ucVdbAtlasTex: texture_3d<f32>;
 @group(1) @binding(7) var ucTransmittanceTex: texture_2d<f32>;
-@group(1) @binding(8) var ucMultiScatterTex: texture_2d<f32>;
-@group(1) @binding(9) var ucSkyIrradianceTex: texture_2d<f32>;
+@group(1) @binding(8) var ucAtmoSmallLutArray: texture_2d_array<f32>;
 @group(1) @binding(10) var ucSkyViewTex: texture_2d<f32>;
 @group(1) @binding(11) var ucAerialTex: texture_3d<f32>;
-@group(1) @binding(12) var ucMidCloudTex: texture_2d<f32>;
+@group(1) @binding(12) var ucShellCloudArray: texture_2d_array<f32>;
 @group(1) @binding(13) var ucGlobalCloudTex: texture_2d_array<f32>;
-@group(1) @binding(14) var ucHighCloudTex: texture_2d<f32>;
+
+fn ucSampleWeather(uv: vec2f, lod: f32) -> vec4f {
+  return textureSampleLevel(ucLocalWeatherArray, ucRepeatLinear, uv, 0i, lod);
+}
+
+// Slice 1 stores native 128^2 turbulence at mip 2 (512^2 array); adding +2.0 preserves exact legacy mip levels.
+fn ucSampleTurbulence(uv: vec2f, lod: f32) -> vec4f {
+  return textureSampleLevel(ucLocalWeatherArray, ucRepeatLinear, uv, 1i, lod + 2.0);
+}
 
 fn ucStbn(pixel: vec2i, sliceIdx: i32) -> f32 {
-  let coord = vec3i(pixel.x & 127, pixel.y & 127, sliceIdx & 63);
-  return textureLoad(ucStbnTex, coord, 0).r;
+  let x = u32(pixel.x & 127);
+  let y = u32(pixel.y & 127);
+  let z = u32(sliceIdx & 63);
+  let byteIdx = (z << 14u) | (y << 7u) | x;
+  let word = ucStbnBuf[byteIdx >> 2u];
+  let shift = (byteIdx & 3u) << 3u;
+  return f32((word >> shift) & 255u) * (1.0 / 255.0);
 }
 
 fn ucAtmTopDistKm(hKm: f32, mu: f32) -> f32 {
@@ -59,8 +70,8 @@ fn ucSampleMultiScatter(hKm: f32, mu: f32) -> vec3f {
     (1.0 + sign(mu) * sqrt(abs(mu))) * 0.5,
     sqrt(max(0.0, hKm / max(1e-4, spanKm)))
   );
-  let dims = vec2f(textureDimensions(ucMultiScatterTex));
-  return textureSampleLevel(ucMultiScatterTex, ucClampLinear, mzHalfTexelUv2(uv, dims), 0.0).rgb;
+  let dims = vec2f(textureDimensions(ucAtmoSmallLutArray));
+  return textureSampleLevel(ucAtmoSmallLutArray, ucClampLinear, mzHalfTexelUv2(uv, dims), 0i, 0.0).rgb;
 }
 
 fn ucSampleSkyIrradiance(hKm: f32, mu: f32) -> vec3f {
@@ -69,8 +80,13 @@ fn ucSampleSkyIrradiance(hKm: f32, mu: f32) -> vec3f {
     mu * 0.5 + 0.5,
     sqrt(max(0.0, hKm / max(1e-4, spanKm)))
   );
-  let dims = vec2f(textureDimensions(ucSkyIrradianceTex));
-  return textureSampleLevel(ucSkyIrradianceTex, ucClampLinear, mzHalfTexelUv2(uv, dims), 0.0).rgb;
+  // Slice 1 stores the 32x16 sky-irradiance table in rows [0..15] of the 32x32 array slice (exact half-texel inset).
+  let dims = vec2f(textureDimensions(ucAtmoSmallLutArray));
+  let insetUv = vec2f(
+    (0.5 + clamp(uv.x, 0.0, 1.0) * (dims.x - 1.0)) / dims.x,
+    (0.5 + clamp(uv.y, 0.0, 1.0) * 15.0) / dims.y
+  );
+  return textureSampleLevel(ucAtmoSmallLutArray, ucClampLinear, insetUv, 1i, 0.0).rgb;
 }
 
 fn ucSampleSkyView(dir: vec3f) -> vec4f {

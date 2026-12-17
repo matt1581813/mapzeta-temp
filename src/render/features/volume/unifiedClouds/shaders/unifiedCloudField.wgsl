@@ -423,7 +423,7 @@ fn ucSamplePannusWeather(surfDelta: vec3f, n: vec3f, freqInt: f32) -> vec2f {
   } else {
     uv = uc.weatherRotZ.xy * freqInt + mzRotate2(d.xy, vec2f(0.38268343, 0.92387953));
   }
-  return textureSampleLevel(ucWeatherTex, ucRepeatLinear, uv, 0.6).rg;
+  return ucSampleWeather(uv, 0.6).rg;
 }
 
 fn ucEvaluatePannusEnvelope(surfDelta: vec3f, n: vec3f, h: f32, distM: f32, pState: vec3f) -> f32 {

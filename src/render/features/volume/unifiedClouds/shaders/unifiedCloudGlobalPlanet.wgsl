@@ -9,11 +9,11 @@
 // IMPORTANT: `constTileM` MUST stay spatially constant; passing per-pixel fields (convIndex / iceFrac) into UV scale
 // amplifies phase gradients by planetRadius / tileM (~70x) and creates concentric frequency-modulation fingerprint bands.
 fn ucGlobalSamplePlaneDetail(uv: vec2f, dLod: f32, fineW: f32, subW: f32) -> f32 {
-  let rg0 = textureSampleLevel(ucWeatherTex, ucRepeatLinear, uv, dLod).rg;
+  let rg0 = ucSampleWeather(uv, dLod).rg;
   var det = rg0.x * 0.62 + rg0.y * 0.38;
   if (fineW > 0.01) {
     let uv1 = mzRotate2(uv, vec2f(0.7986355, 0.6018150)) * 2.37 + vec2f(0.41, 0.23);
-    let rg1 = textureSampleLevel(ucWeatherTex, ucRepeatLinear, uv1, min(6.4, dLod + 0.85)).rg;
+    let rg1 = ucSampleWeather(uv1, min(6.4, dLod + 0.85)).rg;
     det = mix(det, rg1.x * 0.58 + rg1.y * 0.42, fineW);
   }
   if (subW > 0.01) {
@@ -21,7 +21,7 @@ fn ucGlobalSamplePlaneDetail(uv: vec2f, dLod: f32, fineW: f32, subW: f32) -> f32
     // so magnified 2.5 km NWP texels gain crisp cumulus billow texture before 3D volumetric hand-off.
     let uv2 = mzRotate2(uv, vec2f(-0.5446390, 0.8386706)) * 4.85 + vec2f(0.73, 0.19);
     let subLod = clamp(dLod + 0.35, 0.20, 5.2);
-    let rg2 = textureSampleLevel(ucWeatherTex, ucRepeatLinear, uv2, subLod).rg;
+    let rg2 = ucSampleWeather(uv2, subLod).rg;
     det = mix(det, rg2.x * 0.56 + rg2.y * 0.44, subW);
   }
   return det;
@@ -114,13 +114,13 @@ fn ucGlobalWarpAndEq(up: vec3f, foot: f32, viewMu: f32, ampM: f32) -> UcGlobalWa
   let wTri = wRaw / max(1e-5, wRaw.x + wRaw.y + wRaw.z);
   var wRg = vec2f(0.0);
   if (wTri.x > 0.01) {
-    wRg += wTri.x * textureSampleLevel(ucWeatherTex, ucRepeatLinear, uRot.yz * 18.0, 2.2).rg;
+    wRg += wTri.x * ucSampleWeather(uRot.yz * 18.0, 2.2).rg;
   }
   if (wTri.y > 0.01) {
-    wRg += wTri.y * textureSampleLevel(ucWeatherTex, ucRepeatLinear, uRot.zx * 18.0 + vec2f(0.39, 0.21), 2.2).rg;
+    wRg += wTri.y * ucSampleWeather(uRot.zx * 18.0 + vec2f(0.39, 0.21), 2.2).rg;
   }
   if (wTri.z > 0.01) {
-    wRg += wTri.z * textureSampleLevel(ucWeatherTex, ucRepeatLinear, uRot.xy * 18.0 + vec2f(0.17, 0.43), 2.2).rg;
+    wRg += wTri.z * ucSampleWeather(uRot.xy * 18.0 + vec2f(0.17, 0.43), 2.2).rg;
   }
   // Subtract measured per-channel means of local_weather.png (R=0.2783, G=0.1599) so global warp is zero-mean.
   wRg -= vec2f(0.2783, 0.1599);

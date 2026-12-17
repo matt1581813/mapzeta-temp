@@ -14,7 +14,7 @@ fn ucSampleFaceDeckAt(delta2: vec2f, faceAxis: u32) -> f32 {
   } else {
     uv = uc.weatherRotZ.xy + mzRotate2(d, vec2f(0.38268343, 0.92387953));
   }
-  let rg = textureSampleLevel(ucWeatherTex, ucRepeatLinear, uv, 3.2).rg;
+  let rg = ucSampleWeather(uv, 3.2).rg;
   return clamp(rg.x * 0.78 + rg.y * 0.42, 0.0, 1.0);
 }
 
@@ -49,18 +49,12 @@ fn ucShellPickChannel(tex: vec4f, chIdx: f32) -> f32 {
   return select(select(select(tex.r, tex.g, c == 1), tex.b, c == 2), tex.a, c >= 3);
 }
 
-fn ucShellTexDimsX(texSlot: f32) -> f32 {
-  if (texSlot < 0.5) {
-    return f32(textureDimensions(ucMidCloudTex, 0).x);
-  }
-  return f32(textureDimensions(ucHighCloudTex, 0).x);
+fn ucShellTexDimsX(_texSlot: f32) -> f32 {
+  return f32(textureDimensions(ucShellCloudArray, 0).x);
 }
 
 fn ucShellSampleSlot(texSlot: f32, uv: vec2f, lod: f32) -> vec4f {
-  if (texSlot < 0.5) {
-    return textureSampleLevel(ucMidCloudTex, ucRepeatLinear, uv, lod);
-  }
-  return textureSampleLevel(ucHighCloudTex, ucRepeatLinear, uv, lod);
+  return textureSampleLevel(ucShellCloudArray, ucRepeatLinear, uv, select(0i, 1i, texSlot >= 0.5), lod);
 }
 
 fn ucShellSampleTex(texSlot: f32, uvMerc: vec2f, uvPolar: vec2f, poleW: f32, lod: f32) -> vec4f {
@@ -112,7 +106,7 @@ fn ucSampleSynopticWarp(surfD: vec3f, n: vec3f) -> vec2f {
   } else {
     uv = uc.weatherRotZ.zw + mzRotate2(surfD.xy * invP, vec2f(0.6, 0.8)) + vec2f(0.37, 0.61);
   }
-  let raw = textureSampleLevel(ucWeatherTex, ucRepeatLinear, uv, 3.8).rg;
+  let raw = ucSampleWeather(uv, 3.8).rg;
   return clamp((raw - vec2f(0.28)) * 2.35, vec2f(0.0), vec2f(1.0));
 }
 
@@ -478,7 +472,7 @@ fn ucSampleMacroWeatherWithCtx(
   let invPeriod = 1.0 / period;
   let dScaled = surfDelta * invPeriod;
   let dMacro = dScaled * 0.43;
-  let texDims = f32(textureDimensions(ucWeatherTex, 0).x);
+  let texDims = f32(textureDimensions(ucLocalWeatherArray, 0).x);
   let orbLodBias = select(
     0.0,
     smoothstep(10000.0, 42000.0, max(0.0, uc.cameraUp.w)) * 1.15,
@@ -510,8 +504,8 @@ fn ucSampleMacroWeatherWithCtx(
         u = uc.weatherRotZ.xy + mzRotate2(dScaled.xy, vec2f(0.38268343, 0.92387953));
         u2 = uc.weatherRotZ.zw + mzRotate2(dMacro.xy, vec2f(0.6, 0.8));
       }
-      raw = textureSampleLevel(ucWeatherTex, ucRepeatLinear, u, lod).rg;
-      macroRaw = textureSampleLevel(ucWeatherTex, ucRepeatLinear, u2, macroLod).rg;
+      raw = ucSampleWeather(u, lod).rg;
+      macroRaw = ucSampleWeather(u2, macroLod).rg;
     }
   } else if (distM > 9500.0) {
     // Dominant-face 2-fetch macro weather for mid/far cloud sea (> 9.5 km) eliminates 3-axis triplanar divergence
@@ -529,8 +523,8 @@ fn ucSampleMacroWeatherWithCtx(
       u = uc.weatherRotZ.xy + mzRotate2(dScaled.xy, vec2f(0.38268343, 0.92387953));
       u2 = uc.weatherRotZ.zw + mzRotate2(dMacro.xy, vec2f(0.6, 0.8));
     }
-    raw = textureSampleLevel(ucWeatherTex, ucRepeatLinear, u, lod).rg;
-    macroRaw = textureSampleLevel(ucWeatherTex, ucRepeatLinear, u2, macroLod).rg;
+    raw = ucSampleWeather(u, lod).rg;
+    macroRaw = ucSampleWeather(u2, macroLod).rg;
   } else {
     // Smoothly converge triplanar weights to dominant face across 6.5..9.5 km alongside warpAmp -> 0
     // so mid-latitude views never exhibit a 9.5 km camera-locked triplanar-to-single-face seam ring.
@@ -549,25 +543,25 @@ fn ucSampleMacroWeatherWithCtx(
     let warpAmp = 0.008 * (1.0 - domFade);
     let useWarp = warpAmp > 1e-5;
     if (w.x > 0.0) {
-      let ws = select(vec2f(0.0), (textureSampleLevel(ucTurbulenceTex, ucRepeatLinear, warpUvBase.yz, 4.0).rg * 2.0 - 1.0) * warpAmp, useWarp);
+      let ws = select(vec2f(0.0), (ucSampleTurbulence(warpUvBase.yz, 4.0).rg * 2.0 - 1.0) * warpAmp, useWarp);
       let u = uc.weatherRotX.xy + mzRotate2(dScaled.yz, vec2f(0.92387953, 0.38268343)) + ws;
       let u2 = uc.weatherRotX.zw + mzRotate2(dMacro.yz, vec2f(0.8, -0.6));
-      raw += w.x * textureSampleLevel(ucWeatherTex, ucRepeatLinear, u, lod).rg;
-      macroRaw += w.x * textureSampleLevel(ucWeatherTex, ucRepeatLinear, u2, macroLod).rg;
+      raw += w.x * ucSampleWeather(u, lod).rg;
+      macroRaw += w.x * ucSampleWeather(u2, macroLod).rg;
     }
     if (w.y > 0.0) {
-      let ws = select(vec2f(0.0), (textureSampleLevel(ucTurbulenceTex, ucRepeatLinear, warpUvBase.zx, 4.0).rg * 2.0 - 1.0) * warpAmp, useWarp);
+      let ws = select(vec2f(0.0), (ucSampleTurbulence(warpUvBase.zx, 4.0).rg * 2.0 - 1.0) * warpAmp, useWarp);
       let u = uc.weatherRotY.xy + mzRotate2(dScaled.zx, vec2f(0.70710678, -0.70710678)) + ws;
       let u2 = uc.weatherRotY.zw + mzRotate2(dMacro.zx, vec2f(-0.6, 0.8));
-      raw += w.y * textureSampleLevel(ucWeatherTex, ucRepeatLinear, u, lod).rg;
-      macroRaw += w.y * textureSampleLevel(ucWeatherTex, ucRepeatLinear, u2, macroLod).rg;
+      raw += w.y * ucSampleWeather(u, lod).rg;
+      macroRaw += w.y * ucSampleWeather(u2, macroLod).rg;
     }
     if (w.z > 0.0) {
-      let ws = select(vec2f(0.0), (textureSampleLevel(ucTurbulenceTex, ucRepeatLinear, warpUvBase.xy, 4.0).rg * 2.0 - 1.0) * warpAmp, useWarp);
+      let ws = select(vec2f(0.0), (ucSampleTurbulence(warpUvBase.xy, 4.0).rg * 2.0 - 1.0) * warpAmp, useWarp);
       let u = uc.weatherRotZ.xy + mzRotate2(dScaled.xy, vec2f(0.38268343, 0.92387953)) + ws;
       let u2 = uc.weatherRotZ.zw + mzRotate2(dMacro.xy, vec2f(0.6, 0.8));
-      raw += w.z * textureSampleLevel(ucWeatherTex, ucRepeatLinear, u, lod).rg;
-      macroRaw += w.z * textureSampleLevel(ucWeatherTex, ucRepeatLinear, u2, macroLod).rg;
+      raw += w.z * ucSampleWeather(u, lod).rg;
+      macroRaw += w.z * ucSampleWeather(u2, macroLod).rg;
     }
   }
   let mw = ucBuildMacroWeather(effCov, regime, isLargeDeck, crit, rampW, ruffleSpan, macroPot, raw, macroRaw, gCtx.macroA.z);
@@ -628,7 +622,7 @@ fn ucSampleShadowWeather(
   let invPeriod = 1.0 / uc.shell.z;
   let dScaled = surfDelta * invPeriod;
   let dMacro = dScaled * 0.43;
-  let texDimsS = f32(textureDimensions(ucWeatherTex, 0).x);
+  let texDimsS = f32(textureDimensions(ucLocalWeatherArray, 0).x);
   let orbLodBias = select(
     0.0,
     smoothstep(10000.0, 42000.0, max(0.0, uc.cameraUp.w)) * 1.15,
@@ -649,8 +643,8 @@ fn ucSampleShadowWeather(
     u = uc.weatherRotZ.xy + mzRotate2(dScaled.xy, vec2f(0.38268343, 0.92387953));
     u2 = uc.weatherRotZ.zw + mzRotate2(dMacro.xy, vec2f(0.6, 0.8));
   }
-  let raw = textureSampleLevel(ucWeatherTex, ucRepeatLinear, u, lod).rg;
-  let macroRaw = textureSampleLevel(ucWeatherTex, ucRepeatLinear, u2, macroLod).rg;
+  let raw = ucSampleWeather(u, lod).rg;
+  let macroRaw = ucSampleWeather(u2, macroLod).rg;
   let mwS = ucBuildMacroWeather(effCov, regime, isLargeDeck, crit, rampW, ruffleSpan, macroPot, raw, macroRaw, gCtx.macroA.z);
   return ucApplyGlobalHydroToMacro(mwS, gCtx.hydroMod);
 }
@@ -895,8 +889,8 @@ fn ucHighCellHash3(cell: vec2i, period: vec2i, seed: f32) -> vec3f {
 // Two-octave diffeomorphic wind-flow warp for organic ISSR cloud-patch silhouettes.
 fn ucHighIssrWarp(mUv: vec2f, seed: f32, amp: f32) -> vec2f {
   let off = vec2f(seed * 0.13, seed * 0.29);
-  let w0 = textureSampleLevel(ucTurbulenceTex, ucRepeatLinear, mUv * 1.15 + off, 3.8).rg - vec2f(0.5);
-  let w1 = textureSampleLevel(ucTurbulenceTex, ucRepeatLinear, mUv * 3.25 - off * 1.7, 3.2).rg - vec2f(0.5);
+  let w0 = ucSampleTurbulence(mUv * 1.15 + off, 3.8).rg - vec2f(0.5);
+  let w1 = ucSampleTurbulence(mUv * 3.25 - off * 1.7, 3.2).rg - vec2f(0.5);
   return (w0 * 1.18 + w1 * 0.24) * amp;
 }
 
@@ -975,8 +969,8 @@ fn ucHighSynopticMidState(mUv: vec2f, covMid: f32) -> vec4f {
   if (envMid <= 0.002) {
     return vec4f(0.0);
   }
-  let sw = textureSampleLevel(ucWeatherTex, ucRepeatLinear, mUv * 0.72 + vec2f(0.17, 0.31), 4.6);
-  let sw2 = textureSampleLevel(ucTurbulenceTex, ucRepeatLinear, mUv * 0.55 - vec2f(0.23, 0.11), 4.2);
+  let sw = ucSampleWeather(mUv * 0.72 + vec2f(0.17, 0.31), 4.6);
+  let sw2 = ucSampleTurbulence(mUv * 0.55 - vec2f(0.23, 0.11), 4.2);
   let frontBand = 0.5 + 0.5 * sin(mUv.y * 6.2831853 + (sw2.r - 0.5) * 2.4);
   let rawBank = smoothstep(0.38, 0.82, frontBand * 0.62 + sw.r * 0.50);
   let rawWave = smoothstep(0.56, 0.88, sw.g * 0.72 + (1.0 - frontBand) * 0.36) * (1.0 - smoothstep(0.22, 0.64, rawBank));
@@ -994,7 +988,7 @@ fn ucHighShadowPatchEnv(mUv: vec2f, gridN: vec2f, seed: f32, cov: f32) -> f32 {
     return 1.0;
   }
   let period = vec2i(i32(gridN.x + 0.5), i32(gridN.y + 0.5));
-  let w0 = textureSampleLevel(ucTurbulenceTex, ucRepeatLinear, mUv * 1.15 + vec2f(seed * 0.13, seed * 0.29), 4.2).rg - vec2f(0.5);
+  let w0 = ucSampleTurbulence(mUv * 1.15 + vec2f(seed * 0.13, seed * 0.29), 4.2).rg - vec2f(0.5);
   let p = (mUv + w0 * 0.12) * gridN;
   let baseCell = vec2i(floor(p - vec2f(0.5)));
   let f = p - vec2f(baseCell);

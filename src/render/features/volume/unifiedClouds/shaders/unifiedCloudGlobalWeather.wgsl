@@ -189,7 +189,7 @@ fn ucApplySynopticCycloneOverlay(unitN: vec3f, baseSample: UcGlobalSample, baseL
   );
   // Smooth adaptive LOD keeps satellite bands creamy & fibrous instead of noisy grit at 1,300 km.
   let turbLod = clamp(max(2.35, baseLod + 1.45), 2.35, 5.2);
-  let flowSample = textureSampleLevel(ucWeatherTex, ucRepeatLinear, streamCoord, turbLod).rg;
+  let flowSample = ucSampleWeather(streamCoord, turbLod).rg;
   let flowNorm = clamp((flowSample.x * 0.65 + flowSample.y * 0.35 - 0.14) * 2.25, 0.0, 1.0);
   let orgSigned = (flowNorm - 0.5) * 2.0;
 
@@ -247,9 +247,7 @@ fn ucApplySynopticCycloneOverlay(unitN: vec3f, baseSample: UcGlobalSample, baseL
   var cirrusOutflow = 0.0;
   if (outRadial > 0.005 && outflowScale > 0.005) {
     let outBase = theta * (-spinSign) - 0.85 * logR + phaseRad * 0.32;
-    let outStream = textureSampleLevel(
-      ucWeatherTex,
-      ucRepeatLinear,
+    let outStream = ucSampleWeather(
       vec2f(outBase * 0.38 + 0.13, logR * 0.28 + 0.47),
       clamp(turbLod + 0.35, 2.6, 5.5)
     ).rg;
@@ -794,11 +792,11 @@ const UC_SHARED_MESO_MEAN: f32 = 0.229;
 const UC_SHARED_MESO_INV_SPAN: f32 = 4.6;
 
 fn ucSharedMesoSamplePlane(uv: vec2f, dLod: f32, fineW: f32) -> f32 {
-  let rg0 = textureSampleLevel(ucWeatherTex, ucRepeatLinear, uv, dLod).rg;
+  let rg0 = ucSampleWeather(uv, dLod).rg;
   var det = rg0.x * 0.62 + rg0.y * 0.38;
   if (fineW > 0.01) {
     let uv1 = mzRotate2(uv, vec2f(0.7986355, 0.6018150)) * 2.37 + vec2f(0.41, 0.23);
-    let rg1 = textureSampleLevel(ucWeatherTex, ucRepeatLinear, uv1, min(6.4, dLod + 0.85)).rg;
+    let rg1 = ucSampleWeather(uv1, min(6.4, dLod + 0.85)).rg;
     det = mix(det, rg1.x * 0.58 + rg1.y * 0.42, fineW);
   }
   return det;

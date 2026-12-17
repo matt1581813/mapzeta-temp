@@ -32,7 +32,24 @@ import {
   type CompositeSpecialization,
 } from './CloudFrameStatePacker.js';
 
-export const PREPASS_MAT_BINDINGS = new Set([0, 1, 7, 8, 9, 10, 11, 12, 13, 14]);
+export const MARCH_MAT_BINDINGS = new Set([0, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13]);
+export const LIGHT_GRID_MAT_BINDINGS = new Set([0, 2, 3, 4, 6, 7, 8, 12, 13]);
+export const TEACHER_MAT_BINDINGS = new Set([0, 2, 3, 4, 6, 7, 8, 10, 11, 12, 13]);
+export const COMPOSITE_MAT_BINDINGS = new Set([0, 2, 4, 7, 8, 10, 11, 12, 13]);
+export const PREPASS_MAT_BINDINGS = new Set([0, 7, 8, 10, 11, 12, 13]);
+
+/**
+ * Sampled-texture slot budget locked in Phase 1 (out of WebGPU default 16 per stage).
+ * Storage buffers (`ucStbnBuf` at @binding(5)) consume 0 sampled-texture slots.
+ */
+export const CLOUD_PHASE1_SLOT_BUDGET = {
+  atmoCompute: { group1Textures: 2, group2Textures: 0, totalSampledTextures: 2 },
+  lightGrid: { group1Textures: 9, group2Textures: 0, totalSampledTextures: 9 },
+  march: { group1Textures: 10, group2Textures: 1, totalSampledTextures: 11 },
+  teacher: { group1Textures: 11, group2Textures: 1, totalSampledTextures: 12 },
+  composite: { group1Textures: 9, group2Textures: 3, totalSampledTextures: 12 },
+  sceneCompositePrepass: { group1Textures: 7, group2Textures: 6, totalSampledTextures: 13 },
+} as const;
 
 type MarchVariantKey =
   | 'dayVdb'
@@ -324,27 +341,43 @@ const MARCH_VARIANT_SPECS: readonly MarchVariantSpec[] = [
   },
 ];
 
+function texEntry(
+  binding: number,
+  visibility: GPUShaderStageFlags,
+  sampleType: GPUTextureSampleType = 'float',
+  viewDimension: GPUTextureViewDimension = '2d'
+): GPUBindGroupLayoutEntry {
+  return {
+    binding,
+    visibility,
+    texture: { sampleType, viewDimension },
+  };
+}
+
 function fragTexEntry(
   binding: number,
   sampleType: GPUTextureSampleType = 'float',
   viewDimension: GPUTextureViewDimension = '2d'
 ): GPUBindGroupLayoutEntry {
-  return {
-    binding,
-    visibility: GPUShaderStage.FRAGMENT,
-    texture: { sampleType, viewDimension },
-  };
+  return texEntry(binding, GPUShaderStage.FRAGMENT, sampleType, viewDimension);
 }
 
-function fragComputeTexEntry(
+function computeTexEntry(
   binding: number,
   sampleType: GPUTextureSampleType = 'float',
   viewDimension: GPUTextureViewDimension = '2d'
 ): GPUBindGroupLayoutEntry {
+  return texEntry(binding, GPUShaderStage.COMPUTE, sampleType, viewDimension);
+}
+
+function fragReadOnlyStorageEntry(binding: number, minBindingSize?: number): GPUBindGroupLayoutEntry {
   return {
     binding,
-    visibility: GPUShaderStage.FRAGMENT | GPUShaderStage.COMPUTE,
-    texture: { sampleType, viewDimension },
+    visibility: GPUShaderStage.FRAGMENT,
+    buffer: {
+      type: 'read-only-storage',
+      ...(minBindingSize !== undefined ? { minBindingSize } : {}),
+    },
   };
 }
 
@@ -393,7 +426,9 @@ export class CloudPipelineLibrary {
   readonly sharedLayout: GPUBindGroupLayout;
   readonly emptyGroupLayout: GPUBindGroupLayout;
   readonly mipLayout: GPUBindGroupLayout;
-  readonly materialLayout: GPUBindGroupLayout;
+  readonly marchMaterialLayout: GPUBindGroupLayout;
+  readonly lightGridMaterialLayout: GPUBindGroupLayout;
+  readonly teacherMaterialLayout: GPUBindGroupLayout;
   readonly compositeMaterialLayout: GPUBindGroupLayout;
   readonly compositePrepassMaterialLayout: GPUBindGroupLayout;
   readonly atmoComputeMatLayout: GPUBindGroupLayout;
@@ -510,67 +545,55 @@ export class CloudPipelineLibrary {
     });
     this.emptyGroupLayout = dev.createBindGroupLayout({ label: 'ucEmptyLayout', entries: [] });
 
-    const materialLayoutEntries: GPUBindGroupLayoutEntry[] = [
-      fragComputeTexEntry(0),
-      fragComputeTexEntry(1),
-      fragComputeTexEntry(2, 'float', '3d'),
-      fragComputeTexEntry(3, 'float', '3d'),
-      fragComputeTexEntry(4, 'float', '3d'),
-      fragComputeTexEntry(5, 'float', '3d'),
-      fragComputeTexEntry(6, 'float', '3d'),
-      fragComputeTexEntry(7),
-      fragComputeTexEntry(8),
-      fragComputeTexEntry(9),
-      fragComputeTexEntry(10),
-      fragComputeTexEntry(11, 'float', '3d'),
-      fragComputeTexEntry(12),
-      fragComputeTexEntry(13, 'float', '2d-array'),
-      fragComputeTexEntry(14),
-    ];
-    const compositeMatEntries: GPUBindGroupLayoutEntry[] = [
-      fragTexEntry(0),
-      fragTexEntry(1),
+    const fragMaterialCatalog: readonly GPUBindGroupLayoutEntry[] = [
+      fragTexEntry(0, 'float', '2d-array'),
       fragTexEntry(2, 'float', '3d'),
       fragTexEntry(3, 'float', '3d'),
       fragTexEntry(4, 'float', '3d'),
-      fragTexEntry(5, 'float', '3d'),
+      fragReadOnlyStorageEntry(5),
       fragTexEntry(6, 'float', '3d'),
-      fragTexEntry(7),
-      fragTexEntry(8),
-      fragTexEntry(9),
-      fragTexEntry(10),
+      fragTexEntry(7, 'float', '2d'),
+      fragTexEntry(8, 'float', '2d-array'),
+      fragTexEntry(10, 'float', '2d'),
       fragTexEntry(11, 'float', '3d'),
-      fragTexEntry(12),
+      fragTexEntry(12, 'float', '2d-array'),
       fragTexEntry(13, 'float', '2d-array'),
-      fragTexEntry(14),
     ];
-    this.materialLayout = dev.createBindGroupLayout({
-      label: 'ucMaterialLayout',
-      entries: materialLayoutEntries,
+    const computeMaterialCatalog: readonly GPUBindGroupLayoutEntry[] = [
+      computeTexEntry(0, 'float', '2d-array'),
+      computeTexEntry(2, 'float', '3d'),
+      computeTexEntry(3, 'float', '3d'),
+      computeTexEntry(4, 'float', '3d'),
+      computeTexEntry(6, 'float', '3d'),
+      computeTexEntry(7, 'float', '2d'),
+      computeTexEntry(8, 'float', '2d-array'),
+      computeTexEntry(12, 'float', '2d-array'),
+      computeTexEntry(13, 'float', '2d-array'),
+    ];
+    this.marchMaterialLayout = dev.createBindGroupLayout({
+      label: 'ucMarchMaterialLayout',
+      entries: fragMaterialCatalog.filter((e) => MARCH_MAT_BINDINGS.has(e.binding)),
+    });
+    this.lightGridMaterialLayout = dev.createBindGroupLayout({
+      label: 'ucLightGridMaterialLayout',
+      entries: computeMaterialCatalog.filter((e) => LIGHT_GRID_MAT_BINDINGS.has(e.binding)),
+    });
+    this.teacherMaterialLayout = dev.createBindGroupLayout({
+      label: 'ucTeacherMaterialLayout',
+      entries: fragMaterialCatalog.filter((e) => TEACHER_MAT_BINDINGS.has(e.binding)),
     });
     this.compositeMaterialLayout = dev.createBindGroupLayout({
       label: 'ucCompositeMaterialLayout',
-      entries: compositeMatEntries.filter((e) => e.binding !== 3 && e.binding !== 6),
+      entries: fragMaterialCatalog.filter((e) => COMPOSITE_MAT_BINDINGS.has(e.binding)),
     });
     this.compositePrepassMaterialLayout = dev.createBindGroupLayout({
       label: 'ucCompositePrepassMaterialLayout',
-      entries: compositeMatEntries.filter((e) => PREPASS_MAT_BINDINGS.has(e.binding)),
+      entries: fragMaterialCatalog.filter((e) => PREPASS_MAT_BINDINGS.has(e.binding)),
     });
 
     this.atmoComputeMatLayout = dev.createBindGroupLayout({
       label: 'ucAtmoComputeMatLayout',
-      entries: [
-        {
-          binding: 7,
-          visibility: GPUShaderStage.COMPUTE,
-          texture: { sampleType: 'float', viewDimension: '2d' },
-        },
-        {
-          binding: 8,
-          visibility: GPUShaderStage.COMPUTE,
-          texture: { sampleType: 'float', viewDimension: '2d' },
-        },
-      ],
+      entries: [computeTexEntry(7, 'float', '2d'), computeTexEntry(8, 'float', '2d-array')],
     });
     this.atmoComputeOutLayout = dev.createBindGroupLayout({
       label: 'ucAtmoComputeOutLayout',
@@ -741,15 +764,15 @@ export class CloudPipelineLibrary {
     });
     this._lightGridPipeLayout = dev.createPipelineLayout({
       label: 'ucLightGridPipeLayout',
-      bindGroupLayouts: [this.sharedLayout, this.materialLayout, lightGridWriteLayout],
+      bindGroupLayouts: [this.sharedLayout, this.lightGridMaterialLayout, lightGridWriteLayout],
     });
     this._marchPipeLayout = dev.createPipelineLayout({
       label: 'ucMarchPipeLayout',
-      bindGroupLayouts: [this.sharedLayout, this.materialLayout, lightGridReadLayout],
+      bindGroupLayouts: [this.sharedLayout, this.marchMaterialLayout, lightGridReadLayout],
     });
     this._teacherPipeLayout = dev.createPipelineLayout({
       label: 'ucTeacherPipeLayout',
-      bindGroupLayouts: [this.sharedLayout, this.materialLayout, teacherLayout],
+      bindGroupLayouts: [this.sharedLayout, this.teacherMaterialLayout, teacherLayout],
     });
     this._resolvePipeLayout = dev.createPipelineLayout({
       label: 'ucResolvePipeLayout',

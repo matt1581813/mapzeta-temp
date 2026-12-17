@@ -435,16 +435,41 @@ export function uploadVolume3D(
   return tex;
 }
 
+export function uploadStbnStorageBuffer(
+  dev: GPUDevice,
+  trackBuffer: (desc: GPUBufferDescriptor) => GPUBuffer,
+  data: Uint8Array<ArrayBuffer>,
+  label = 'ucStbnBuffer'
+): GPUBuffer {
+  const alignedBytes = Math.max(4, (data.byteLength + 3) & ~3);
+  const buf = trackBuffer({
+    label,
+    size: alignedBytes,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  if (alignedBytes === data.byteLength) {
+    dev.queue.writeBuffer(buf, 0, data);
+  } else {
+    const padded = new Uint8Array(alignedBytes);
+    padded.set(data);
+    dev.queue.writeBuffer(buf, 0, padded);
+  }
+  return buf;
+}
+
 export async function bakeAtmosphereLuts(
   dev: GPUDevice,
   resolvedAtmo: ReturnType<typeof resolveAtmosphereParameters>,
   transmittanceTex: GPUTexture,
-  multiScatterTex: GPUTexture,
-  skyIrradianceTex: GPUTexture,
+  atmoSmallLutArrayTex: GPUTexture,
   isDestroyed: () => boolean
 ): Promise<void> {
   const km = resolvedAtmo.km;
   const std = atmosphereQualities.standard;
+  const msWidth = std.multipleScattering[0];
+  const msHeight = std.multipleScattering[1];
+  const skyIrrWidth = 32;
+  const skyIrrHeight = 16;
 
   const slotStride = 512;
   const bakeBytes = new Float32Array((18 * slotStride) / 4);
@@ -479,6 +504,20 @@ export async function bakeAtmosphereLuts(
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
   dev.queue.writeBuffer(bakeBuf, 0, bakeBytes);
+
+  const multiScatterTex = dev.createTexture({
+    label: 'ucAtmoMultiScatterTmp',
+    size: [msWidth, msHeight],
+    format: 'rgba16float',
+    usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+  });
+  const skyIrradianceTex = dev.createTexture({
+    label: 'ucAtmoSkyIrradianceTmp',
+    size: [skyIrrWidth, skyIrrHeight],
+    format: 'rgba16float',
+    usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
+  });
+  let submitted = false;
 
   try {
     const emptyLayout = dev.createBindGroupLayout({ entries: [] });
@@ -629,8 +668,36 @@ export async function bakeAtmosphereLuts(
       pass.end();
     }
 
+    enc.copyTextureToTexture(
+      { texture: multiScatterTex, origin: { x: 0, y: 0, z: 0 } },
+      { texture: atmoSmallLutArrayTex, origin: { x: 0, y: 0, z: 0 } },
+      [msWidth, msHeight, 1]
+    );
+    enc.copyTextureToTexture(
+      { texture: skyIrradianceTex, origin: { x: 0, y: 0, z: 0 } },
+      { texture: atmoSmallLutArrayTex, origin: { x: 0, y: 0, z: 1 } },
+      [skyIrrWidth, skyIrrHeight, 1]
+    );
+    // Duplicate top sky-irradiance row (15 -> 16) as a bilinear guard band inside the 32x32 slice.
+    if (atmoSmallLutArrayTex.height > skyIrrHeight) {
+      enc.copyTextureToTexture(
+        { texture: skyIrradianceTex, origin: { x: 0, y: skyIrrHeight - 1, z: 0 } },
+        { texture: atmoSmallLutArrayTex, origin: { x: 0, y: skyIrrHeight, z: 1 } },
+        [skyIrrWidth, 1, 1]
+      );
+    }
+
     dev.queue.submit([enc.finish()]);
+    submitted = true;
+    void dev.queue.onSubmittedWorkDone().then(() => {
+      multiScatterTex.destroy();
+      skyIrradianceTex.destroy();
+    });
   } finally {
     bakeBuf.destroy();
+    if (!submitted) {
+      multiScatterTex.destroy();
+      skyIrradianceTex.destroy();
+    }
   }
 }

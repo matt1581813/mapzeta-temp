@@ -3,6 +3,7 @@ import type { UnifiedCloudTimingSnapshot } from '../../../../../shared/volume/Un
 export const CLOUD_TIMESTAMP_SLOTS = 3;
 /** Pairs 0..6 retain the v1 pass order. Pair 7 measures the v2 cache update. */
 export const CLOUD_TIMESTAMP_QUERIES = 16;
+export const CLOUD_TIMESTAMP_WINDOW_CAPACITY = 128;
 
 export interface CloudTimestampSlot {
   readonly querySet: GPUQuerySet;
@@ -22,6 +23,53 @@ export interface CloudTimestampSlot {
 export interface CloudTimestampExtendedMetrics {
   readonly cacheUpdateMs: number;
   readonly minNonZeroDeltaUs: number;
+  /** Minimum non-zero pass delta observed since profiler start or last reset. */
+  readonly observedMinDeltaUs: number;
+  /** True once hardware timestamps demonstrate sub-100 us unquantized resolution. */
+  readonly quantizationLifted: boolean;
+  /** Number of readback frames currently in the rolling percentile window (0..128). */
+  readonly sampleCount: number;
+  readonly cloudTotalP50Ms: number;
+  readonly cloudTotalP95Ms: number;
+  readonly cloudTotalP99Ms: number;
+  readonly cacheUpdateP95Ms: number;
+}
+
+/**
+ * Determine whether an observed GPU timestamp delta (in nanoseconds) proves that
+ * WebGPU's default 100 us privacy quantization is lifted (`--disable-dawn-features=timestamp_quantization`).
+ */
+export function isTimestampDeltaUnquantizedNs(deltaNs: number): boolean {
+  if (!Number.isFinite(deltaNs) || deltaNs <= 0) {
+    return false;
+  }
+  return deltaNs < 99_000 || deltaNs % 100_000 !== 0;
+}
+
+/**
+ * Compute an interpolated percentile from the first `count` entries of `ring` using a caller-owned
+ * scratch buffer (zero per-call heap allocations).
+ */
+export function computeRollingPercentile(
+  ring: Float64Array,
+  count: number,
+  scratch: Float64Array,
+  quantile: number
+): number {
+  if (count <= 0) {
+    return 0;
+  }
+  for (let i = 0; i < count; i++) {
+    scratch[i] = ring[i]!;
+  }
+  const view = scratch.subarray(0, count);
+  view.sort();
+  const q = Math.max(0, Math.min(1, quantile));
+  const idx = q * (count - 1);
+  const lo = Math.floor(idx);
+  const hi = Math.min(count - 1, Math.ceil(idx));
+  const frac = idx - lo;
+  return view[lo]! + (view[hi]! - view[lo]!) * frac;
 }
 
 /** Release callbacks unregister and destroy the corresponding GPU object. */
@@ -44,6 +92,13 @@ export class CloudTimestampProfiler {
   private readonly _durations: [number, number, number, number, number, number, number, number] = [
     0, 0, 0, 0, 0, 0, 0, 0,
   ];
+  private readonly _cloudTotalWindow = new Float64Array(CLOUD_TIMESTAMP_WINDOW_CAPACITY);
+  private readonly _cacheUpdateWindow = new Float64Array(CLOUD_TIMESTAMP_WINDOW_CAPACITY);
+  private readonly _sortScratch = new Float64Array(CLOUD_TIMESTAMP_WINDOW_CAPACITY);
+  private _windowCursor = 0;
+  private _windowCount = 0;
+  private _observedMinDeltaNs = Infinity;
+  private _quantizationLifted = false;
   private _cursor = 0;
   private _destroyed = false;
   private _sceneTimingEnabled = false;
@@ -55,6 +110,13 @@ export class CloudTimestampProfiler {
   private _latestExtended: CloudTimestampExtendedMetrics = Object.freeze({
     cacheUpdateMs: 0,
     minNonZeroDeltaUs: 0,
+    observedMinDeltaUs: 0,
+    quantizationLifted: false,
+    sampleCount: 0,
+    cloudTotalP50Ms: 0,
+    cloudTotalP95Ms: 0,
+    cloudTotalP99Ms: 0,
+    cacheUpdateP95Ms: 0,
   });
 
   constructor(
@@ -131,6 +193,23 @@ export class CloudTimestampProfiler {
 
   setSceneTimingEnabled(enabled: boolean): void {
     this._sceneTimingEnabled = enabled;
+  }
+
+  /** Reset rolling percentile windows while preserving hardware timestamp resolution discovery. */
+  resetPercentileWindow(): void {
+    this._windowCursor = 0;
+    this._windowCount = 0;
+    this._latestExtended = Object.freeze({
+      cacheUpdateMs: 0,
+      minNonZeroDeltaUs: 0,
+      observedMinDeltaUs: this._observedMinDeltaNs === Infinity ? 0 : this._observedMinDeltaNs / 1000,
+      quantizationLifted: this._quantizationLifted,
+      sampleCount: 0,
+      cloudTotalP50Ms: 0,
+      cloudTotalP95Ms: 0,
+      cloudTotalP99Ms: 0,
+      cacheUpdateP95Ms: 0,
+    });
   }
 
   addTimingListener(listener: (snap: UnifiedCloudTimingSnapshot) => void): () => void {
@@ -236,8 +315,16 @@ export class CloudTimestampProfiler {
       }
       const ns = b >= a ? Number(b - a) : 0;
       ms[bit] = ns * 1e-6;
-      if (ns > 0 && ns < minNs) {
-        minNs = ns;
+      if (ns > 0) {
+        if (ns < minNs) {
+          minNs = ns;
+        }
+        if (ns < this._observedMinDeltaNs) {
+          this._observedMinDeltaNs = ns;
+        }
+        if (!this._quantizationLifted && isTimestampDeltaUnquantizedNs(ns)) {
+          this._quantizationLifted = true;
+        }
       }
     }
     const atmosphereViewMs = ms[0];
@@ -255,6 +342,14 @@ export class CloudTimestampProfiler {
     slot.readBuffer.unmap();
     slot.pending = false;
 
+    const cloudTotalMs = cloudMarchMs + cloudResolveMs + cacheUpdateMs;
+    this._cloudTotalWindow[this._windowCursor] = cloudTotalMs;
+    this._cacheUpdateWindow[this._windowCursor] = cacheUpdateMs;
+    this._windowCursor = (this._windowCursor + 1) % CLOUD_TIMESTAMP_WINDOW_CAPACITY;
+    if (this._windowCount < CLOUD_TIMESTAMP_WINDOW_CAPACITY) {
+      this._windowCount += 1;
+    }
+
     const snap: UnifiedCloudTimingSnapshot = Object.freeze({
       timestampsSupported: true,
       frameIndex: slot.frameIndex,
@@ -264,7 +359,7 @@ export class CloudTimestampProfiler {
       cloudMarchMs,
       cloudResolveMs,
       compositeMs,
-      cloudTotalMs: cloudMarchMs + cloudResolveMs + cacheUpdateMs,
+      cloudTotalMs,
       teacherPassMs,
       teacherSamples: slot.teacherSamples,
       totalGpuSpanMs,
@@ -283,6 +378,33 @@ export class CloudTimestampProfiler {
     this._latestExtended = Object.freeze({
       cacheUpdateMs,
       minNonZeroDeltaUs: minNs === Infinity ? 0 : minNs / 1000,
+      observedMinDeltaUs: this._observedMinDeltaNs === Infinity ? 0 : this._observedMinDeltaNs / 1000,
+      quantizationLifted: this._quantizationLifted,
+      sampleCount: this._windowCount,
+      cloudTotalP50Ms: computeRollingPercentile(
+        this._cloudTotalWindow,
+        this._windowCount,
+        this._sortScratch,
+        0.5
+      ),
+      cloudTotalP95Ms: computeRollingPercentile(
+        this._cloudTotalWindow,
+        this._windowCount,
+        this._sortScratch,
+        0.95
+      ),
+      cloudTotalP99Ms: computeRollingPercentile(
+        this._cloudTotalWindow,
+        this._windowCount,
+        this._sortScratch,
+        0.99
+      ),
+      cacheUpdateP95Ms: computeRollingPercentile(
+        this._cacheUpdateWindow,
+        this._windowCount,
+        this._sortScratch,
+        0.95
+      ),
     });
     if (slot.isScene && sceneLoggingEnabled()) {
       this._sceneTimingLogCount += 1;
