@@ -13,6 +13,8 @@ import pcgHashCode from '../../gpu/shaderLibrary/pcgHash.wgsl';
 import quaternionCode from '../../gpu/shaderLibrary/quaternion.wgsl';
 import highLowCode from '../../gpu/shaderLibrary/translateHighLowRelativeToEye.wgsl';
 import glassCollectCode from '../virtualGeometry/shaders/nativeGlassCollect.wgsl';
+import archLightingCode from '../virtualGeometry/unified/shaders/common/naniteArchLighting.wgsl';
+import gpuShatterCommonCode from './shaders/gpuShatterCommon.wgsl';
 import computeCode from './shaders/gpuShatterCompute.wgsl';
 import renderCode from './shaders/gpuShatterRender.wgsl';
 import streamlineCode from './shaders/gpuVortexStreamlines.wgsl';
@@ -770,7 +772,7 @@ export class GpuShatterPass {
     });
     const computeModule = device.createShaderModule({
       label: 'gpuShatter.compute',
-      code: `${pcgHashCode}\n${quaternionCode}\n${computeCode}`,
+      code: `${pcgHashCode}\n${quaternionCode}\n${gpuShatterCommonCode}\n${computeCode}`,
     });
     const spawnPipeline = device.createComputePipeline({
       label: 'gpuShatter.spawnPipeline',
@@ -784,7 +786,7 @@ export class GpuShatterPass {
     });
     const renderVertModule = device.createShaderModule({
       label: 'gpuShatter.renderVert',
-      code: `${highLowCode}\n${quaternionCode}\n${renderCode}`,
+      code: `${highLowCode}\n${quaternionCode}\n${archLightingCode}\n${gpuShatterCommonCode}\n${renderCode}`,
     });
     const glassCollectModule = device.createShaderModule({
       label: 'gpuShatter.glassCollect',
@@ -792,7 +794,7 @@ export class GpuShatterPass {
     });
     const streamlineModule = device.createShaderModule({
       label: 'gpuShatter.vortexStreamlines',
-      code: `${highLowCode}\n${pcgHashCode}\n${nativeGlassOitInsertCode}\n${streamlineCode}`,
+      code: `${highLowCode}\n${pcgHashCode}\n${nativeGlassOitInsertCode}\n${gpuShatterCommonCode}\n${streamlineCode}`,
     });
 
     const spawnQueue = alloc(

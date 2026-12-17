@@ -1,0 +1,769 @@
+import { BoundingSphere, Cartesian3, Matrix4 } from '@cesium/core';
+import { readTileFeatureDescriptor, tilePickResolver } from '../virtualGeometry/mztt/MzttPick.js';
+import type { NormalizedFeatureTransformProgramOptions } from '../../../shared/protocol/FeatureTransformProgramProtocol.js';
+import type { NormalizedModelExplodeOptions } from '../../../shared/protocol/ModelStyleProtocol.js';
+import type { ModelCreateConfiguration, ModelSnapshot } from '../../../shared/protocol/ModelProtocol.js';
+import type { ModelAssetData, ModelGeometryData } from '../../../shared/data/ModelAsset.js';
+import type { WebGPUBackend } from '../../gpu/WebGPUBackend.js';
+import type { UniformPageSlot } from '../../gpu/UniformPageSet.js';
+import type { ResourceClient } from '../../resources/ResourceClient.js';
+import type { ModelSourceLoader } from '../../resources/ModelSourceLoader.js';
+import type { SceneResourceCache } from '../../resources/SceneResourceCache.js';
+import { StaticModelProgram } from './StaticModelProgram.js';
+import { ModelViewUniforms } from './ModelViewUniforms.js';
+import type { SurfaceColorFormat } from '../../pipeline/contracts/SurfaceColor.js';
+import type { TemporalGeometry, TemporalIndexedDraw } from '../temporalReconstruction/TemporalGeometry.js';
+import { rigidTemporalMaterialPolicy } from '../../../shared/materials/TemporalMaterialPolicy.js';
+import { readFetchOperation } from '../../../shared/data/ResourceRequest.js';
+import { TileGpuResidency } from '../virtualGeometry/mztt/TileGpuResidency.js';
+import { readTilePlacement } from '../virtualGeometry/mztt/readTilePlacement.js';
+import type { NaniteLoaderGroup } from '../../resources/NaniteLoaderGroup.js';
+import {
+  NANITE_DEFAULT_TILE_RETIRE_DELAY_MS,
+  NANITE_POOL_HIGH_WATERMARK,
+  NANITE_RELAXED_TILE_RETIRE_DELAY_MS,
+} from '../virtualGeometry/unified/NaniteLimits.js';
+import { NaniteUnifiedRuntime } from '../virtualGeometry/unified/NaniteUnifiedRuntime.js';
+import type { NativeRootPrimitive } from '../virtualGeometry/NativeRootPrimitive.js';
+import { encodePositionHighLow } from '../../gpu/coordinates/encodePositionHighLow.js';
+import type { GltfStyleController } from './GltfStyleController.js';
+import type { GltfFeatureTransformPass } from './GltfFeatureTransformPass.js';
+import type { OutlineGroupRegistry } from './OutlineGroupRegistry.js';
+import {
+  GLTF_TO_LOCAL,
+  createModelSnapshot,
+  type ModelDraw,
+  type ModelInstance,
+  type ModelPlacement,
+  type MzttInstance,
+  type TemporalPreparation,
+} from './ModelCollectionTypes.js';
+
+/** Narrow host bridge from ModelCollection to ModelLoaderCoordinator (zero cycles). */
+export interface ModelLoaderHost {
+  readonly owner: object;
+  readonly closed: boolean;
+  readonly backend: WebGPUBackend;
+  readonly resources: ResourceClient;
+  readonly sources: ModelSourceLoader;
+  readonly cache: SceneResourceCache | undefined;
+  readonly instances: ReadonlyMap<number, ModelInstance>;
+  readonly loaders: Map<number, NaniteLoaderGroup>;
+  readonly gltfStyles: GltfStyleController;
+  readonly gltfTransformPass: GltfFeatureTransformPass | undefined;
+  readonly outlineGroups: OutlineGroupRegistry;
+  readonly temporalOwners: ReadonlySet<TemporalGeometry>;
+  readonly colorFormat: SurfaceColorFormat;
+  readonly colorScale: number;
+  readonly hdrRequested: boolean;
+  readonly temporal: TemporalGeometry | undefined;
+  readonly customProgramOptions: NormalizedFeatureTransformProgramOptions | undefined;
+  readonly explodeOptions: NormalizedModelExplodeOptions | undefined;
+  readonly explodeOriginEcef: readonly [number, number, number];
+  readonly explodeUpEcef: readonly [number, number, number];
+  readonly explodeLayerScale: number;
+  program: StaticModelProgram | undefined;
+  programPromise: Promise<StaticModelProgram> | undefined;
+  viewUniforms: ModelViewUniforms | undefined;
+  viewPromise: Promise<ModelViewUniforms> | undefined;
+  unified: NaniteUnifiedRuntime | undefined;
+  unifiedPreparing: Promise<NaniteUnifiedRuntime> | undefined;
+  notify(snapshot: ModelSnapshot): void;
+  ensureGlassOit(withUnifiedGlass: boolean): Promise<void>;
+  registerGeometryWork(): void;
+  bumpDrawsRevision(): void;
+  markGltfStyleMutated(): void;
+  clearCommands(): void;
+  computeExplodeFrame(): void;
+  refreshExplodeFrame(): void;
+  syncUnifiedCustomProgram(runtime: NaniteUnifiedRuntime): Promise<void>;
+  syncResidencyDynamicBounds(): void;
+  replayPendingStyleOps(entry: ModelInstance): Promise<void>;
+  syncGltfTransforms(entry: ModelInstance, updateManual?: boolean): Promise<void>;
+}
+
+/**
+ * Owns asynchronous glTF and unified MZTT Nanite loading, GPU buffer uploads, draw/temporal
+ * preparation, transform placement, MZTT residency refresh/retirement, and resource release.
+ */
+export class ModelLoaderCoordinator {
+  constructor(private readonly _host: ModelLoaderHost) {}
+
+  async releaseLoader(id: number): Promise<void> {
+    const group = this._host.loaders.get(id)!;
+    if (--group.members === 0) {
+      this._host.loaders.delete(id);
+      await group.close();
+    }
+  }
+
+  async loadMztt(
+    entry: ModelInstance,
+    owner: MzttInstance,
+    retirement?: Promise<unknown>
+  ): Promise<void> {
+    const host = this._host;
+    const { source, mztt } = entry.configuration;
+    const signal = owner.controller.signal;
+    try {
+      if (retirement !== undefined) {
+        await retirement;
+        signal.throwIfAborted();
+      }
+      if (host.cache !== undefined && source.cache !== undefined && owner.unsubscribe === undefined) {
+        host.cache.binding(source.cache);
+        owner.unsubscribe = host.cache.invalidated.addEventListener((id) => {
+          if (id === undefined || id === source.cache) {
+            this.refreshMztt(entry, owner);
+          }
+        });
+      }
+      const url = host.resources.resolveRequest(readFetchOperation({ url: source.url }).request).url;
+      const request = {
+        url,
+        byteLength: mztt!.byteLength,
+        ...(source.cache === undefined || host.cache === undefined ? {} : { policyId: source.cache }),
+      };
+      const loader = host.loaders.get(entry.loaderId)!;
+      const first = await loader.reads.run(
+        signal,
+        () => host.resources.requestMzttTile(request, signal).promise
+      );
+      signal.throwIfAborted();
+      const { sphere, components, detail } = readTilePlacement(first, entry.configuration);
+      const featureDescriptor = readTileFeatureDescriptor(url, first.metadata);
+      owner.pick = tilePickResolver(
+        entry.id,
+        url,
+        first.metadata,
+        components,
+        host.resources,
+        featureDescriptor
+      );
+      const catalog = mztt!.detailCatalog;
+      const clusteredGlass = components.some(
+        (row) => row.blend && first.geometries[row.geometry]!.kind === 'native'
+      );
+      entry.bounds = sphere;
+      owner.residency = new TileGpuResidency(
+        [sphere],
+        async (installSignal) => {
+          const prepared = await loader.reads.run(
+            installSignal,
+            () => host.resources.requestMzttTile(request, installSignal).promise
+          );
+          installSignal.throwIfAborted();
+          const runtime = (host.unified ??= await (host.unifiedPreparing ??= NaniteUnifiedRuntime.create(
+            host.backend,
+            host.resources,
+            host.outlineGroups
+          ).catch((error) => {
+            host.unifiedPreparing = undefined;
+            throw error;
+          })));
+          installSignal.throwIfAborted();
+          runtime.setColorScale(host.colorScale);
+          if (host.customProgramOptions !== undefined) {
+            await host.syncUnifiedCustomProgram(runtime);
+            installSignal.throwIfAborted();
+          } else if (host.explodeOptions !== undefined) {
+            host.computeExplodeFrame();
+            await runtime.setExplodeEffect(
+              host.explodeOptions,
+              host.explodeOriginEcef,
+              host.explodeUpEcef,
+              host.explodeLayerScale
+            );
+            installSignal.throwIfAborted();
+          }
+          if (clusteredGlass) {
+            await host.ensureGlassOit(true);
+          }
+          const tile = await runtime.mountTile({
+            modelId: entry.id,
+            featureDescriptor,
+            prepared,
+            request,
+            catalog,
+            components,
+            detailCandidates: detail,
+            pickResolve: owner.pick!,
+            loader,
+            signal: installSignal,
+            prepareIndexedGlass: this.prepareMzttDetailSurface,
+          });
+          try {
+            host.registerGeometryWork();
+            host.bumpDrawsRevision();
+            host.refreshExplodeFrame();
+            await host.replayPendingStyleOps(entry);
+            installSignal.throwIfAborted();
+          } catch (error) {
+            await tile.destroy();
+            throw error;
+          }
+          return { ...tile, glassBounds: sphere, clusteredGlass };
+        },
+        (error) => {
+          if (!signal.aborted) {
+            this.fail(entry, error);
+          }
+        },
+        () =>
+          host.unified !== undefined && host.unified.poolOccupancyRatio < NANITE_POOL_HIGH_WATERMARK
+            ? NANITE_RELAXED_TILE_RETIRE_DELAY_MS
+            : NANITE_DEFAULT_TILE_RETIRE_DELAY_MS
+      );
+      host.syncResidencyDynamicBounds();
+      entry.status = 'ready';
+      entry.revision++;
+      host.notify(createModelSnapshot(entry));
+    } catch (error) {
+      if (!signal.aborted) {
+        owner.unsubscribe?.();
+        this.fail(entry, error);
+      }
+    }
+  }
+
+  refreshMztt(entry: ModelInstance, owner: MzttInstance): void {
+    // A replacement root owns its bounds, placement matrices, materials and refinement rows together.
+    owner.controller.abort();
+    const retirement = Promise.all([owner.work, owner.residency?.destroy()]);
+    delete owner.residency;
+    owner.controller = new AbortController();
+    entry.bounds = undefined;
+    entry.status = 'loading';
+    entry.error = undefined;
+    entry.revision++;
+    this._host.notify(createModelSnapshot(entry));
+    owner.work = this.loadMztt(entry, owner, retirement);
+  }
+
+  async prepareMzttTemporal(
+    surfaces: readonly NativeRootPrimitive[],
+    geometry: TemporalGeometry
+  ): Promise<void> {
+    await Promise.all(surfaces.map((primitive) => primitive.prepareTemporal(geometry)));
+  }
+
+  readonly prepareMzttDetailSurface = async (primitive: NativeRootPrimitive, signal: AbortSignal) => {
+    const host = this._host;
+    await primitive.prepareColorFormat('hdr');
+    const prepared = new Set<TemporalGeometry>();
+    for (const geometry of host.temporalOwners) {
+      signal.throwIfAborted();
+      await primitive.prepareTemporal(geometry);
+      prepared.add(geometry);
+    }
+    signal.throwIfAborted();
+    for (const geometry of prepared) {
+      if (!host.temporalOwners.has(geometry)) {
+        primitive.releaseTemporal(geometry);
+      }
+    }
+    primitive.adoptColorFormat(host.colorFormat, host.colorScale);
+    primitive.adoptTemporal(host.temporal);
+    host.bumpDrawsRevision();
+  };
+
+  async retireMztt(owner: MzttInstance): Promise<void> {
+    owner.controller.abort();
+    owner.unsubscribe?.();
+    await owner.residency?.destroy();
+    await owner.work;
+  }
+
+  /** Fetch/CPU preparation are real resource jobs; each async return can cross explicit cancellation or Scene teardown. */
+  async loadGltf(entry: ModelInstance): Promise<void> {
+    const host = this._host;
+    try {
+      const { cache: policyId, cacheKey, httpCache, ...transport } = entry.configuration.source;
+      const cache =
+        policyId === undefined || host.cache === undefined
+          ? undefined
+          : { binding: host.cache.binding(policyId), cacheKey };
+      const operation = host.sources.load(
+        httpCache === undefined ? transport : { ...transport, cache: httpCache },
+        undefined,
+        cache
+      );
+      entry.current = operation;
+      const asset = await operation.promise;
+      if (host.instances.get(entry.id) !== entry) {
+        return;
+      }
+      const program = await this._getProgram();
+      if (host.instances.get(entry.id) !== entry) {
+        return;
+      }
+      for (const geometry of asset.geometries) {
+        await this._uploadGeometry(entry, geometry);
+        if (host.instances.get(entry.id) !== entry) {
+          return;
+        }
+      }
+      await this._prepareDraws(entry, asset, program);
+      if (host.instances.get(entry.id) !== entry) {
+        return;
+      }
+      await host.backend.prepareOcclusion();
+      if (host.instances.get(entry.id) !== entry) {
+        return;
+      }
+      const n = entry.draws.length;
+      if (n > 0) {
+        const rows = new Float32Array(n * 8);
+        const words = new Uint32Array(rows.buffer);
+        const bounds = host.backend.createBufferResource({
+          label: 'glTF primitive screen bounds',
+          size: rows.byteLength,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+        entry.buffers.push(bounds);
+        const args = host.backend.createBufferResource({
+          label: 'glTF primitive indirect',
+          size: n * 20,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC,
+        });
+        entry.buffers.push(args);
+        entry.primitiveBatch = { bounds, args, rows };
+        for (let i = 0; i < n; i++) {
+          const cmd = entry.draws[i]!.command;
+          cmd.primitiveOcclusion = {
+            sphere: new BoundingSphere(),
+            indirect: { buffer: args, offset: i * 20 },
+          };
+          words[i * 8 + 5] = cmd.indexCount;
+        }
+        host.registerGeometryWork();
+      }
+      this.placeGltf(entry, entry.configuration);
+      const depth = host.resources.schedulePreparation({
+        execute: () => host.backend.prepareIndexedDepth(host.owner),
+      });
+      entry.current = depth;
+      await depth.promise;
+      if (host.instances.get(entry.id) !== entry) {
+        return;
+      }
+      entry.current = undefined;
+      entry.status = 'ready';
+      host.refreshExplodeFrame();
+      await host.replayPendingStyleOps(entry);
+      if (host.instances.get(entry.id) !== entry) {
+        return;
+      }
+      if (host.explodeOptions?.enabled || host.customProgramOptions?.enabled) {
+        host.markGltfStyleMutated();
+        await host.syncGltfTransforms(entry);
+        if (host.instances.get(entry.id) !== entry) {
+          return;
+        }
+      }
+      entry.revision++;
+      host.notify(createModelSnapshot(entry));
+    } catch (error) {
+      if (host.instances.get(entry.id) !== entry) {
+        return;
+      }
+      entry.current = undefined;
+      this.releaseGltf(entry);
+      this.fail(entry, error);
+    }
+  }
+
+  fail(entry: ModelInstance, error: unknown): void {
+    entry.status = 'failed';
+    entry.revision++;
+    entry.error = Object.freeze({
+      name: error instanceof Error ? error.name : 'Error',
+      message: error instanceof Error ? error.message : String(error),
+    });
+    this._host.notify(createModelSnapshot(entry));
+  }
+
+  private async _getProgram(): Promise<StaticModelProgram> {
+    const host = this._host;
+    const loading = (host.viewPromise ??= ModelViewUniforms.create(host.backend));
+    const view = await loading;
+    // Last-model removal can revoke this pending View while its native preparation is still awaiting.
+    if (host.closed || host.viewPromise !== loading) {
+      view.destroy();
+      throw new Error('Model View retired during preparation.');
+    }
+    host.viewUniforms = view;
+    if (host.programPromise === undefined) {
+      host.programPromise = this._createProgram(view);
+    }
+    return host.programPromise;
+  }
+
+  private async _createProgram(view: ModelViewUniforms): Promise<StaticModelProgram> {
+    const host = this._host;
+    const program = await StaticModelProgram.create(host.backend, false, view.layout);
+    if (host.closed) {
+      program.destroy();
+      throw new Error('Model collection was destroyed during program preparation.');
+    }
+    host.program = program;
+    await program.prepareColorFormat(host.hdrRequested ? 'hdr' : host.colorFormat);
+    if (host.closed) {
+      throw new Error('Model collection was destroyed during color preparation.');
+    }
+    return program;
+  }
+
+  /** Native mapped storage is copied in bounded 256 KiB jobs; six-byte uint16 triangle indices get eight-byte native allocation. */
+  private async _uploadGeometry(entry: ModelInstance, data: ModelGeometryData): Promise<void> {
+    const host = this._host;
+    let positions!: GPUBuffer;
+    let indices!: GPUBuffer;
+    const allocation = host.resources.schedulePreparation({
+      execute: () => {
+        positions = host.backend.createBufferResource({
+          size: Math.ceil(data.positions.byteLength / 4) * 4,
+          usage: GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE,
+          mappedAtCreation: true,
+        });
+        entry.buffers.push(positions);
+        indices = host.backend.createBufferResource({
+          size: Math.ceil(data.indices.byteLength / 4) * 4,
+          usage: GPUBufferUsage.INDEX,
+          mappedAtCreation: true,
+        });
+        entry.buffers.push(indices);
+      },
+    });
+    entry.current = allocation;
+    await allocation.promise;
+    if (host.instances.get(entry.id) !== entry) {
+      return;
+    }
+    for (const [buffer, source] of [
+      [positions, data.positions],
+      [indices, data.indices],
+    ] as const) {
+      const destination = new Uint8Array(buffer.getMappedRange());
+      const bytes = new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+      for (let offset = 0; offset < bytes.length; offset += 256 * 1024) {
+        const start = offset;
+        const end = Math.min(offset + 256 * 1024, bytes.length);
+        const copy = host.resources.schedulePreparation({
+          execute: () => destination.set(bytes.subarray(start, end), start),
+        });
+        entry.current = copy;
+        await copy.promise;
+        if (host.instances.get(entry.id) !== entry) {
+          return;
+        }
+      }
+      buffer.unmap();
+    }
+    entry.geometry.push({
+      propertyTable: data.propertyTable,
+      featureIds: data.featureIds,
+      cpuPositions: data.positions,
+      cpuIndices: data.indices,
+      vertexCount: Math.floor(data.positions.length / 3),
+      positions,
+      indices,
+      indexFormat: data.indices instanceof Uint16Array ? 'uint16' : 'uint32',
+      indexCount: data.indices.length,
+      bounds: BoundingSphere.fromCornerPoints(
+        new Cartesian3(...data.minimum),
+        new Cartesian3(...data.maximum)
+      ),
+    });
+  }
+
+  /** Each draw acquires stable numeric storage once. A cancelled await releases its late binding instead of publishing it. */
+  private async _prepareDraws(
+    entry: ModelInstance,
+    asset: ModelAssetData,
+    program: StaticModelProgram
+  ): Promise<void> {
+    const host = this._host;
+    const view = host.viewUniforms!;
+    entry.viewUniforms = view;
+    const allocation = host.resources.schedulePreparation({
+      execute: () => {
+        entry.pages = host.backend.createUniformPageSet({
+          blockSize: 48,
+          pageSlots: Math.max(1, asset.draws.length),
+          label: 'static model uniforms',
+        });
+      },
+    });
+    entry.current = allocation;
+    await allocation.promise;
+    if (host.instances.get(entry.id) !== entry) {
+      return;
+    }
+    for (const data of asset.draws) {
+      let slot!: UniformPageSlot;
+      let projectionSlot!: UniformPageSlot;
+      const allocateSlot = host.resources.schedulePreparation({
+        execute: () => {
+          slot = entry.pages!.allocate();
+          projectionSlot = view.modelPages.allocate();
+          entry.viewSlots.push(projectionSlot);
+        },
+      });
+      entry.current = allocateSlot;
+      await allocateSlot.promise;
+      if (host.instances.get(entry.id) !== entry) {
+        return;
+      }
+      const values = {
+        anchorHigh: [0, 0, 0, 0],
+        anchorLow: [0, 0, 0, 0],
+        color: [
+          data.color[0] * host.colorScale,
+          data.color[1] * host.colorScale,
+          data.color[2] * host.colorScale,
+          data.color[3],
+        ],
+      };
+      const geometry = entry.geometry[data.geometry]!;
+      const uniformRevision = { value: 0 };
+      const projectionValues = { mvp: new Float64Array(16) };
+      const projectionRevision = { value: 0 };
+      const bindings = await program.bindings.prepare({
+        uniforms: {
+          model: { pages: entry.pages, slot, values, revision: uniformRevision },
+          modelProjection: {
+            pages: view.modelPages,
+            slot: projectionSlot,
+            values: projectionValues,
+            revision: projectionRevision,
+          },
+        },
+      });
+      if (host.instances.get(entry.id) !== entry) {
+        program.bindings.release(bindings);
+        return;
+      }
+      // Native material preparation may cross a real surface/storage adoption.
+      // Refresh the retained vector at publication without replacing its identity.
+      for (let channel = 0; channel < 3; channel++) {
+        values.color[channel] = data.color[channel]! * host.colorScale;
+      }
+      const draw: ModelDraw = {
+        data,
+        geometry,
+        slot,
+        projectionSlot,
+        projectionValues,
+        projectionRevision,
+        viewRevision: -1,
+        world: new Matrix4(),
+        linearWorld: new Matrix4(),
+        instanceBindings: bindings,
+        uniformRevision,
+        mirrored: false,
+        retired: false,
+        materialToken: {},
+        geometryToken: {},
+        temporals: new Map(),
+        values,
+        command: {
+          pipeline: program.pipeline(data.doubleSided, false, host.colorFormat),
+          bindings: view.combine(bindings),
+          positions: geometry.positions,
+          get indices(): GPUBuffer {
+            return draw.destructionIndices ?? geometry.indices;
+          },
+          indexFormat: geometry.indexFormat,
+          indexCount: geometry.indexCount,
+        },
+      };
+      entry.draws.push(draw);
+      host.bumpDrawsRevision();
+      for (const temporal of host.temporalOwners) {
+        await this.prepareTemporalDraw(draw, temporal);
+        if (host.instances.get(entry.id) !== entry) {
+          return;
+        }
+      }
+    }
+  }
+
+  /** Prepare complete worlds/bounds before publishing a changed external pose; all validation stays outside the frame. */
+  placeGltf(entry: ModelInstance, configuration: ModelCreateConfiguration): void {
+    const host = this._host;
+    const base = Matrix4.fromArray(Array.from(configuration.modelMatrix));
+    Matrix4.multiplyByUniformScale(base, configuration.scale, base);
+    Matrix4.multiply(base, GLTF_TO_LOCAL, base);
+    const placements: ModelPlacement[] = [];
+    let bounds: BoundingSphere | undefined;
+    for (const draw of entry.draws) {
+      const world = Matrix4.multiply(base, Matrix4.fromArray(Array.from(draw.data.matrix)), new Matrix4());
+      for (let i = 0; i < 16; i++) {
+        if (!Number.isFinite(world[i])) {
+          throw new RangeError('Model placement matrix overflowed.');
+        }
+      }
+      const sphere = BoundingSphere.transform(draw.geometry.bounds, world, new BoundingSphere());
+      // A node under a nonuniformly scaled parent can shear. Bound the largest singular value
+      // by the largest absolute row sum of A^T A; a longest-column scale alone can underbound it.
+      const dot = (i: number, j: number) =>
+        world[i]! * world[j]! + world[i + 1]! * world[j + 1]! + world[i + 2]! * world[j + 2]!;
+      const xy = Math.abs(dot(0, 4));
+      const xz = Math.abs(dot(0, 8));
+      const yz = Math.abs(dot(4, 8));
+      sphere.radius =
+        draw.geometry.bounds.radius *
+        Math.sqrt(Math.max(dot(0, 0) + xy + xz, dot(4, 4) + xy + yz, dot(8, 8) + xz + yz));
+      if (
+        !Number.isFinite(sphere.radius) ||
+        !Number.isFinite(sphere.center.x) ||
+        !Number.isFinite(sphere.center.y) ||
+        !Number.isFinite(sphere.center.z)
+      ) {
+        throw new RangeError('Model placement bounds overflowed.');
+      }
+      bounds =
+        bounds === undefined ? BoundingSphere.clone(sphere) : BoundingSphere.union(bounds, sphere, bounds);
+      const mirrored =
+        world[0]! * (world[5]! * world[10]! - world[9]! * world[6]!) -
+          world[4]! * (world[1]! * world[10]! - world[9]! * world[2]!) +
+          world[8]! * (world[1]! * world[6]! - world[5]! * world[2]!) <
+        0;
+      placements.push({ world, mirrored, sphere });
+    }
+    for (let i = 0; i < entry.draws.length; i++) {
+      const draw = entry.draws[i]!;
+      const placement = placements[i]!;
+      if (draw.command.primitiveOcclusion) {
+        BoundingSphere.clone(placement.sphere, draw.command.primitiveOcclusion.sphere);
+      }
+      Matrix4.clone(placement.world, draw.world);
+      Matrix4.setTranslation(placement.world, Cartesian3.ZERO, draw.linearWorld);
+      draw.viewRevision = -1;
+      encodePositionHighLow(
+        placement.world[12]!,
+        placement.world[13]!,
+        placement.world[14]!,
+        draw.values.anchorHigh,
+        draw.values.anchorLow
+      );
+      draw.mirrored = placement.mirrored;
+      draw.uniformRevision.value++;
+      host.gltfStyles.syncDrawAnchors(draw);
+      draw.command.pipeline = host.program!.pipeline(
+        draw.data.doubleSided,
+        placement.mirrored,
+        host.colorFormat
+      );
+      for (const temporal of draw.temporals.values()) {
+        if (temporal.record !== undefined) {
+          temporal.record.pipeline = host.program!.temporalPipeline(
+            draw.data.doubleSided,
+            draw.mirrored,
+            host.colorFormat
+          );
+        }
+      }
+    }
+    entry.bounds = bounds;
+  }
+
+  /** Remove actual binding/resource ownership; the Backend's existing transaction handles any encoded borrows. */
+  releaseGltf(entry: ModelInstance): void {
+    const host = this._host;
+    host.clearCommands();
+    host.gltfTransformPass?.removeModel(entry.id);
+    host.gltfStyles.removeModel(entry.id);
+    for (const draw of entry.draws) {
+      draw.retired = true;
+      host.gltfStyles.releaseDrawResources(draw, entry.pages, host.program);
+      for (const [owner, pending] of draw.temporals) {
+        if (pending.record !== undefined) {
+          owner.releaseDraw(pending.record);
+        }
+      }
+      draw.temporals.clear();
+      draw.command.temporal = undefined;
+      host.program!.bindings.release(draw.instanceBindings);
+    }
+    delete entry.primitiveBatch;
+    entry.draws.length = 0;
+    for (const slot of entry.viewSlots) {
+      entry.viewUniforms!.modelPages.release(slot);
+    }
+    entry.viewSlots.length = 0;
+    entry.viewUniforms = undefined;
+    host.bumpDrawsRevision();
+    if (entry.pages !== undefined) {
+      host.backend.releaseUniformPageSet(entry.pages);
+      entry.pages = undefined;
+    }
+    for (const buffer of entry.buffers) {
+      host.backend.releaseBufferResource(buffer);
+    }
+    entry.buffers.length = 0;
+    entry.geometry.length = 0;
+    for (const other of host.instances.values()) {
+      if (other !== entry && (other.draws.length !== 0 || other.status === 'loading')) {
+        return;
+      }
+    }
+    host.backend.releaseIndexedDepth(host.owner);
+    host.viewUniforms?.destroy();
+    host.viewUniforms = undefined;
+    host.viewPromise = undefined;
+  }
+
+  /** Share one actual native preparation per draw/extent, including the real model-load and pending-resize callers. */
+  prepareTemporalDraw(draw: ModelDraw, owner: TemporalGeometry): Promise<void> {
+    let pending = draw.temporals.get(owner);
+    if (pending === undefined) {
+      pending = { promise: undefined as unknown as Promise<void>, record: undefined };
+      draw.temporals.set(owner, pending);
+      pending.promise = this._createTemporalDraw(draw, owner, pending);
+    }
+    return pending.promise;
+  }
+
+  private async _createTemporalDraw(
+    draw: ModelDraw,
+    owner: TemporalGeometry,
+    pending: TemporalPreparation
+  ): Promise<void> {
+    const host = this._host;
+    let record: TemporalIndexedDraw;
+    try {
+      await host.program!.prepareTemporal(owner.uniforms.layout);
+      if (draw.retired || !host.temporalOwners.has(owner)) {
+        return;
+      }
+      record = await owner.prepareDraw({
+        pipeline: host.program!.temporalPipeline(draw.data.doubleSided, draw.mirrored, host.colorFormat),
+        world: draw.world,
+        policy: rigidTemporalMaterialPolicy,
+        geometryToken: draw.geometryToken,
+        materialToken: draw.materialToken,
+      });
+    } catch (error) {
+      if (draw.retired || !host.temporalOwners.has(owner) || draw.temporals.get(owner) !== pending) {
+        return;
+      }
+      throw error;
+    }
+    if (draw.retired || !host.temporalOwners.has(owner) || draw.temporals.get(owner) !== pending) {
+      owner.releaseDraw(record);
+      return;
+    }
+    record.pipeline = host.program!.temporalPipeline(
+      draw.data.doubleSided,
+      draw.mirrored,
+      host.colorFormat
+    );
+    record.materialToken = draw.materialToken;
+    pending.record = record;
+    if (host.temporal === owner) {
+      draw.command.temporal = record;
+    }
+  }
+}

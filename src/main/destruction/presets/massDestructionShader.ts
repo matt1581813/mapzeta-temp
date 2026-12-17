@@ -183,11 +183,15 @@ fn stepFeature(ctx: FeatureContext, u: UserUniforms, stateIn: FeatureState) -> F
     } else if (isTornadoOn) {
       if (instantMode) {
         let stagger = hBond * 0.16 * clamp(u.detachSpec.w, 0.0, 1.0);
-        if (sweepElapsed >= stagger && matBond <= 6.5) {
+        let windSpd = max(u.streamlineColor.z, 1.0);
+        let qPeakKpa = 0.00104125 * windSpd * windSpd * 1.16;
+        let strengthKpa = max(0.5, matBond * 5.0);
+        if (sweepElapsed >= stagger && qPeakKpa >= strengthKpa * 0.78) {
           shouldDetach = true;
         }
       } else {
-        // Strictly localized tornado column contact: only panels touched by the sweeping column accumulate wind fatigue.
+        // Strictly localized tornado eyewall contact driven by real dynamic wind pressure q = 0.5 * rho * Cp * V^2 (kPa)
+        // versus the glass material's physical detachment strength (strengthKpa = matBond * 5.0 kPa).
         let stripR = max(u.metaSeed.z, clamp(u.vortexShape.w * 0.95, 24.0, 96.0));
         let stripHalfH = max(u.metaSeed.w * 0.5, 18.0);
         let dXY = length(p0.xy - contact.xy);
@@ -197,13 +201,27 @@ fn stepFeature(ctx: FeatureContext, u: UserUniforms, stateIn: FeatureState) -> F
           let zNorm = 1.0 - dZ / stripHalfH;
           let rProfile = rNorm * rNorm * (3.0 - 2.0 * rNorm);
           let zProfile = zNorm * zNorm * (3.0 - 2.0 * zNorm);
-          let windLoad = rProfile * (0.35 + 0.65 * zProfile);
-          detachTime = detachTime + windLoad * dt * 2.4;
+          // Rankine eyewall keeps near-peak wind pressure across the active contact ring before rolling off at stripR.
+          let wallEnv = pow(max(rProfile, 1e-4), 0.35);
+          let zEnv = 0.78 + 0.22 * zProfile;
+          let windSpd = max(u.streamlineColor.z, 1.0);
+          let qBaseKpa = 0.00104125 * windSpd * windSpd;
+          let qLocalKpa = qBaseKpa * wallEnv * zEnv * 1.16;
+          let strengthKpa = max(0.5, matBond * 5.0);
           let jitter = clamp(u.detachSpec.w, 0.0, 1.0);
-          let bondStrength = max(0.06, u.detachSpec.y * matBond * (0.28 + 1.55 * jitter * hBond));
-          if (detachTime >= bondStrength) {
-            shouldDetach = true;
+          let yieldKpa = strengthKpa * (0.78 + 0.44 * jitter * hBond);
+          if (qLocalKpa > yieldKpa) {
+            let overload = (qLocalKpa - yieldKpa) / max(yieldKpa, 1.0);
+            detachTime = detachTime + (0.45 + overload * 2.6) * wallEnv * dt * 2.6;
+            let fatigueLimit = max(0.06, u.detachSpec.y * (0.28 + 1.25 * jitter * hBond));
+            if (detachTime >= fatigueLimit) {
+              shouldDetach = true;
+            }
+          } else {
+            detachTime = max(0.0, detachTime - dt * 0.45);
           }
+        } else {
+          detachTime = max(0.0, detachTime - dt * 0.25);
         }
       }
     }
@@ -232,10 +250,12 @@ fn stepFeature(ctx: FeatureContext, u: UserUniforms, stateIn: FeatureState) -> F
         let radF = select(outDirXY, relF / relFLen, relFLen > 0.5);
         let tangF = vec2f(-radF.y, radF.x);
         let peelDir = normalize(outDirXY * 0.65 - radF * 0.35);
+        let densityTons = select(u.shatterSpec.w, 2.5, u.shatterSpec.w <= 0.01);
+        let aeroMassFactor = clamp(pow(2.5 / max(densityTons, 0.1), 0.55), 0.28, 2.4);
         let outSpd =
-          select(7.5, max(u.simControl.z * 0.55, 10.0), instantMode) * (0.7 + 0.6 * hBond);
-        let swirlSpd = clamp(u.vortexCore.x * 0.3, 8.0, 22.0) * (0.75 + 0.5 * abs(hRand.x));
-        let liftSpd = clamp(u.vortexCore.y * 0.16, 3.0, 10.0) * (0.65 + 0.7 * abs(hRand.y));
+          select(7.5, max(u.simControl.z * 0.55, 10.0), instantMode) * (0.7 + 0.6 * hBond) * aeroMassFactor;
+        let swirlSpd = clamp(u.vortexCore.x * 0.3, 8.0, 22.0) * (0.75 + 0.5 * abs(hRand.x)) * aeroMassFactor;
+        let liftSpd = clamp(u.vortexCore.y * 0.16, 3.0, 10.0) * (0.65 + 0.7 * abs(hRand.y)) * aeroMassFactor;
         vel = vec3f(
           peelDir.x * outSpd + tangF.x * swirlSpd,
           peelDir.y * outSpd + tangF.y * swirlSpd,
@@ -275,7 +295,10 @@ fn stepFeature(ctx: FeatureContext, u: UserUniforms, stateIn: FeatureState) -> F
   if (phase > 0.5 && phase < 1.5) {
     var pos = p0 + disp;
     let gravity = max(u.simControl.x, 0.0);
-    let dragScale = clamp(u.simControl.y, 0.1, 5.0);
+    let densityTons = select(u.shatterSpec.w, 2.5, u.shatterSpec.w <= 0.01);
+    let aeroMassFactor = clamp(pow(2.5 / max(densityTons, 0.1), 0.55), 0.28, 2.4);
+    let matDrag = select(u.streamlineColor.w, 1.0, u.streamlineColor.w <= 0.01);
+    let dragScale = clamp(u.simControl.y * matDrag, 0.1, 6.0);
     var acc = vec3f(0.0, 0.0, -gravity);
 
     if (isTornadoOn) {
@@ -298,7 +321,7 @@ fn stepFeature(ctx: FeatureContext, u: UserUniforms, stateIn: FeatureState) -> F
         let tDist = clamp(r / vortexR, 0.0, 1.0);
         let falloff = 1.0 - tDist * tDist * (3.0 - 2.0 * tDist);
         let rankine = select(coreR / max(r, coreR), r / coreR, r < coreR);
-        let swirlAcc = u.vortexCore.x * falloff * (0.28 + 0.72 * rankine);
+        let swirlAcc = u.vortexCore.x * falloff * (0.28 + 0.72 * rankine) * aeroMassFactor;
         acc.x = acc.x + tang.x * swirlAcc;
         acc.y = acc.y + tang.y * swirlAcc;
 
@@ -306,13 +329,13 @@ fn stepFeature(ctx: FeatureContext, u: UserUniforms, stateIn: FeatureState) -> F
         let inflowH = 1.0 - smoothstep(0.14, 0.62, hNorm);
         let outflowH = smoothstep(0.3, 0.86, hNorm) * funnelSpread;
         if (r < eyeR) {
-          let pushOut = u.vortexCore.z * (0.95 + 0.45 * outflowH) * (1.0 - r / eyeR);
+          let pushOut = u.vortexCore.z * (0.95 + 0.45 * outflowH) * (1.0 - r / eyeR) * aeroMassFactor;
           acc.x = acc.x + rad.x * pushOut;
           acc.y = acc.y + rad.y * pushOut;
         } else {
           let pullIn = u.vortexCore.z * falloff * (0.14 + 0.76 * inflowH) * clamp((r - eyeR) / max(coreR, 20.0), 0.15, 0.95);
           let flingOut = u.vortexCore.x * 0.24 * falloff * outflowH * (0.55 + 0.65 * abs(hRand.x));
-          let radNet = flingOut - pullIn;
+          let radNet = (flingOut - pullIn) * aeroMassFactor;
           acc.x = acc.x + rad.x * radNet;
           acc.y = acc.y + rad.y * radNet;
         }
@@ -323,7 +346,7 @@ fn stepFeature(ctx: FeatureContext, u: UserUniforms, stateIn: FeatureState) -> F
           liftTaper = 1.0 - uCeil * uCeil * (3.0 - 2.0 * uCeil);
         }
         let ringBoost = 0.42 + 0.58 * clamp(1.0 - abs(r - coreR) / vortexR, 0.0, 1.0);
-        acc.z = acc.z + u.vortexCore.y * falloff * liftTaper * ringBoost;
+        acc.z = acc.z + u.vortexCore.y * falloff * liftTaper * ringBoost * aeroMassFactor;
         if (hNorm > 0.94) {
           acc.z = acc.z - gravity * 0.75 * (hNorm - 0.94) * 4.0;
         }
@@ -334,8 +357,8 @@ fn stepFeature(ctx: FeatureContext, u: UserUniforms, stateIn: FeatureState) -> F
           cos(ph.y + sin(ph.z * 1.1)),
           sin(ph.z * 0.9 + cos(ph.x * 1.2)) * 0.65
         );
-        acc = acc + turb * (u.vortexCore.w * falloff);
-        angVel = angVel + vec3f(turb.y, -turb.x, turb.z) * (1.8 * falloff * dt);
+        acc = acc + turb * (u.vortexCore.w * falloff * aeroMassFactor);
+        angVel = angVel + vec3f(turb.y, -turb.x, turb.z) * (1.8 * falloff * aeroMassFactor * dt);
       }
     }
 
@@ -472,7 +495,8 @@ function _materialFilterToCode(filter: NormalizedMassDestructionOptions['target'
 export function buildMassDestructionUniforms(
   options: NormalizedMassDestructionOptions,
   windEnabled = true,
-  materialPhys: readonly [number, number, number, number] = [1.0, 0.34, 0.45, 0]
+  materialPhys: readonly [number, number, number, number] = [1.0, 0.34, 0.45, 0],
+  materialAero: readonly [number, number] = [2.5, 1.0]
 ): MassDestructionUniformValues {
   let east: [number, number, number] = [1, 0, 0];
   let north: [number, number, number] = [0, 1, 0];
@@ -551,7 +575,7 @@ export function buildMassDestructionUniforms(
       options.shatter.gpuShardsPerPanel,
       options.shatter.shatterBurstScale,
       options.shatter.keepIntactPanelRatio,
-      0,
+      materialAero[0],
     ],
     vortexShape: [
       options.physics.centerOffset[0],
@@ -565,7 +589,7 @@ export function buildMassDestructionUniforms(
       options.streamlines.opacity,
       options.streamlines.swirlTurns,
     ],
-    streamlineColor: [resolvedSpeedMin, resolvedSpeedMax, options.physics.windSpeed, 0],
+    streamlineColor: [resolvedSpeedMin, resolvedSpeedMax, options.physics.windSpeed, materialAero[1]],
     materialPhys: [materialPhys[0], materialPhys[1], materialPhys[2], materialPhys[3]],
   };
 }
@@ -621,7 +645,7 @@ export function patchMassDestructionUniforms(
     patch.gpuShardsPerPanel ?? current.shatterSpec[0],
     patch.shatterBurstScale ?? current.shatterSpec[1],
     patch.keepIntactPanelRatio ?? current.shatterSpec[2],
-    current.shatterSpec[3],
+    patch.materialDensityTons ?? current.shatterSpec[3],
   ];
   const nextVortexShape: [number, number, number, number] = [
     patch.centerOffset ? patch.centerOffset[0] : current.vortexShape[0],
@@ -662,7 +686,7 @@ export function patchMassDestructionUniforms(
     nextSpeedMin,
     Math.max(nextSpeedMaxRaw, nextSpeedMin + 8),
     nextWindSpeed,
-    current.streamlineColor[3],
+    patch.materialDragScale ?? current.streamlineColor[3],
   ];
   const nextMaterialPhys: [number, number, number, number] = [
     patch.materialBondFactor ?? current.materialPhys[0],

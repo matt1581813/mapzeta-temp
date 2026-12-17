@@ -57,6 +57,9 @@ async function main() {
     ['/example/main.js', resolve(example, 'main.js')],
     ['/example/hud.js', resolve(example, 'hud.js')],
     ['/example/stylePanel.js', resolve(example, 'stylePanel.js')],
+    ['/glass-tornado', resolve(project, 'examples/glassTornadoDemo/index.html')],
+    ['/glass-tornado/', resolve(project, 'examples/glassTornadoDemo/index.html')],
+    ['/glass-tornado/main.js', resolve(project, 'examples/glassTornadoDemo/main.js')],
     ['/decoder.mjs', resolve(project, 'src/resource/codecs/meshopt/meshopt_decoder.mjs')],
   ]);
   const server = createServer(async (request, response) => {

@@ -21,7 +21,7 @@ import {
   FeatureTransformCompilationError,
   mapTemplateLineToUserDiagnostic,
   validateUserFeatureWgsl,
-} from '../../../src/render/features/virtualGeometry/unified/FeatureTransformShaderCompiler.js';
+} from '../../../src/render/features/featureTransform/FeatureTransformShaderCompiler.js';
 import { NaniteFeatureStylePool } from '../../../src/render/features/virtualGeometry/unified/NaniteFeatureStylePool.js';
 import { NaniteFeatureTransformPass } from '../../../src/render/features/virtualGeometry/unified/NaniteFeatureTransformPass.js';
 import { NanitePagePool } from '../../../src/render/features/virtualGeometry/unified/NanitePagePool.js';

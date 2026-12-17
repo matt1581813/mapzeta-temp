@@ -336,6 +336,8 @@ export interface MassDestructionRuntimePatch {
   readonly materialRestitution?: number | undefined;
   readonly materialFriction?: number | undefined;
   readonly materialSlot?: number | undefined;
+  readonly materialDensityTons?: number | undefined;
+  readonly materialDragScale?: number | undefined;
 }
 
 const TOP_FIELDS = new Set([
@@ -447,6 +449,8 @@ const PATCH_FIELDS = new Set([
   'materialRestitution',
   'materialFriction',
   'materialSlot',
+  'materialDensityTons',
+  'materialDragScale',
 ]);
 
 function _readFiniteInRange(
@@ -831,6 +835,8 @@ export function readMassDestructionRuntimePatch(value: unknown): MassDestruction
     materialRestitution?: number;
     materialFriction?: number;
     materialSlot?: number;
+    materialDensityTons?: number;
+    materialDragScale?: number;
   } = {};
   if (raw.windEnabled !== undefined) {
     if (typeof raw.windEnabled !== 'boolean') {
@@ -994,6 +1000,24 @@ export function readMassDestructionRuntimePatch(value: unknown): MassDestruction
   }
   if (raw.materialSlot !== undefined) {
     patch.materialSlot = _readIntInRange(raw.materialSlot, 0, 0, 255, 'patch.materialSlot');
+  }
+  if (raw.materialDensityTons !== undefined) {
+    patch.materialDensityTons = _readFiniteInRange(
+      raw.materialDensityTons,
+      2.5,
+      0.05,
+      22,
+      'patch.materialDensityTons'
+    );
+  }
+  if (raw.materialDragScale !== undefined) {
+    patch.materialDragScale = _readFiniteInRange(
+      raw.materialDragScale,
+      1.0,
+      0.2,
+      4.0,
+      'patch.materialDragScale'
+    );
   }
   return Object.freeze(patch);
 }

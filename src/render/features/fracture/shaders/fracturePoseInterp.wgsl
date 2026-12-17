@@ -25,15 +25,7 @@ struct FracturePoseAnchor {
   angVelPad: vec4f,
 }
 
-struct FracturePieceInit {
-  centroidMass: vec4f,
-  extentsRad: vec4f,
-  upGround: vec4f,
-  materialCfg: vec4f,
-  aeroCfg: vec4f,
-  ownerInfo: vec4u,
-}
-
+// FracturePieceInit and mzQuatPosToRigidRows are prepended from fractureCommon.wgsl.
 @group(0) @binding(0) var<uniform> interpParams: FractureInterpParams;
 @group(0) @binding(1) var<storage, read> poseAnchors: array<FracturePoseAnchor>;
 @group(0) @binding(2) var<storage, read> pieceInit: array<FracturePieceInit>;
@@ -51,19 +43,10 @@ fn nlerpShortest(qa: vec4f, qb: vec4f, alpha: f32) -> vec4f {
 fn writeInterpMatrix(matSlot: u32, pieceIdx: u32, q: vec4f, pos: vec3f) {
   let maxPieces = interpParams.layoutCfg.y;
   let base = (matSlot * maxPieces + pieceIdx) * 3u;
-  let xx = q.x * q.x;
-  let yy = q.y * q.y;
-  let zz = q.z * q.z;
-  let xy = q.x * q.y;
-  let xz = q.x * q.z;
-  let yz = q.y * q.z;
-  let wx = q.w * q.x;
-  let wy = q.w * q.y;
-  let wz = q.w * q.z;
-
-  pieceMats[base] = vec4f(1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy), pos.x);
-  pieceMats[base + 1u] = vec4f(2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx), pos.y);
-  pieceMats[base + 2u] = vec4f(2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy), pos.z);
+  let rows = mzQuatPosToRigidRows(q, pos);
+  pieceMats[base] = rows[0];
+  pieceMats[base + 1u] = rows[1];
+  pieceMats[base + 2u] = rows[2];
 }
 
 @compute @workgroup_size(64)

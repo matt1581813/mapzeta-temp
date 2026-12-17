@@ -18,16 +18,7 @@ struct DispatchFrame {
 @group(2) @binding(0) var<storage, read_write> workArenaClear: array<u32>;
 @group(2) @binding(1) var<storage, read_write> visInstancesClear: array<u32>;
 
-fn computeLinearDispatch(itemCount: u32, maxWgDim: u32) -> vec4u {
-  let groups = (itemCount + 63u) >> 6u;
-  if (groups == 0u) {
-    return vec4u(0u, 0u, 1u, 0u);
-  }
-  let wx = min(groups, maxWgDim);
-  let wy = (groups + wx - 1u) / wx;
-  return vec4u(wx, wy, 1u, 0u);
-}
-
+// computeLinearDispatch64 is prepended from common/naniteCullAbi.wgsl.
 fn writeDispatchRecord(slot: u32, dims: vec4u) {
   let base = df.counts0.z * 12u + slot * 4u;
   dstIndirect[base] = dims.x;
@@ -70,7 +61,7 @@ fn resetPostAndPrepare(@builtin(local_invocation_index) lane: u32) {
     let maxWgDim = df.counts1.w;
     let occInstCount = min(srcArena[11u], df.counts1.z);
     let occNodeCount = min(srcArena[15u], df.counts1.x);
-    writeDispatchRecord(2u, computeLinearDispatch(occInstCount + occNodeCount, maxWgDim));
+    writeDispatchRecord(2u, computeLinearDispatch64(occInstCount + occNodeCount, maxWgDim));
   }
 }
 
@@ -83,8 +74,8 @@ fn prepareStageDispatches() {
   let occInstCount = min(srcArena[11u], df.counts1.z);
   let occNodeCount = min(srcArena[15u], df.counts1.x);
 
-  writeDispatchRecord(0u, computeLinearDispatch(mainCandCount, maxWgDim));
-  writeDispatchRecord(2u, computeLinearDispatch(occInstCount + occNodeCount, maxWgDim));
-  writeDispatchRecord(3u, computeLinearDispatch(postCandCount + glassCandCount, maxWgDim));
-  writeDispatchRecord(11u, computeLinearDispatch(occNodeCount, maxWgDim));
+  writeDispatchRecord(0u, computeLinearDispatch64(mainCandCount, maxWgDim));
+  writeDispatchRecord(2u, computeLinearDispatch64(occInstCount + occNodeCount, maxWgDim));
+  writeDispatchRecord(3u, computeLinearDispatch64(postCandCount + glassCandCount, maxWgDim));
+  writeDispatchRecord(11u, computeLinearDispatch64(occNodeCount, maxWgDim));
 }

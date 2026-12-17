@@ -215,6 +215,10 @@ export async function startMassDestructionPreset(
     initialMatSnap.properties.friction,
     initialMatSnap.slot,
   ];
+  const initialMaterialAero: readonly [number, number] = [
+    initialMatDerived.densityTons,
+    initialMatDerived.dragScale,
+  ];
   const effectiveOptions: NormalizedMassDestructionOptions = {
     ...options,
     shatter: {
@@ -255,7 +259,7 @@ export async function startMassDestructionPreset(
   const startTimeMs = performance.now();
 
   if (usesGpuFeature) {
-    uniforms = buildMassDestructionUniforms(effectiveOptions, true, initialMaterialPhys);
+    uniforms = buildMassDestructionUniforms(effectiveOptions, true, initialMaterialPhys, initialMaterialAero);
     programHandle = await models.createFeatureTransformProgram({
       id: sessionId,
       mode: 'stateful',
@@ -462,6 +466,8 @@ export async function startMassDestructionPreset(
         materialRestitution: matSnap.properties.restitution,
         materialFriction: matSnap.properties.friction,
         materialSlot: matSnap.slot,
+        materialDensityTons: matDerived.densityTons,
+        materialDragScale: matDerived.dragScale,
         ...(explicitGpuShards ? {} : { gpuShardsPerPanel: matDerived.gpuShardsPerPanel }),
         ...(explicitBurstScale ? {} : { shatterBurstScale: matDerived.shatterBurstScale }),
         ...(explicitKeepIntact ? {} : { keepIntactPanelRatio: matDerived.intactRemnantRatio }),
@@ -519,6 +525,8 @@ export async function startMassDestructionPreset(
             materialRestitution: normalized.materialRestitution ?? matSnap.properties.restitution,
             materialFriction: normalized.materialFriction ?? matSnap.properties.friction,
             materialSlot: normalized.materialSlot ?? matSnap.slot,
+            materialDensityTons: normalized.materialDensityTons ?? matDerived.densityTons,
+            materialDragScale: normalized.materialDragScale ?? matDerived.dragScale,
             ...(normalized.gpuShardsPerPanel !== undefined || explicitGpuShards
               ? {}
               : { gpuShardsPerPanel: matDerived.gpuShardsPerPanel }),

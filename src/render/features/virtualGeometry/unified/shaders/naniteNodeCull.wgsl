@@ -1,49 +1,9 @@
 // Adaptive 1..3-level BVH node traversal with Two-Pass Reverse-Z HZB culling & streaming demand emission (WebGPU 1.0 Core).
-// Prepended with naniteHzbSample.wgsl (which uses binding 8 pyramid).
+// Prepended with common/naniteCullAbi.wgsl and naniteHzbSample.wgsl (which uses binding 8 pyramid).
 // Adaptive multi-level node split logic ported from UE5.9.0 NaniteHierarchyTraversal.ush / NaniteHierarchyTraversalCommon.ush
 // (commit 3eff67728f3af055923319b71972e86b39cc77bd). Copyright Epic Games, Inc. All Rights Reserved.
-struct CullFrame {
-  baseCamHighNear: vec4f,
-  baseCamLowScale: vec4f,
-  forwardBudget: vec4f,
-  planes: array<vec4f, 6>,
-  hzbRelativeVP: mat4x4f,
-  hzbCamHigh: vec4f,
-  hzbCamLow: vec4f,
-  currRelativeVP: mat4x4f,
-  currCamHigh: vec4f,
-  currCamLow: vec4f,
-  counts0: vec4u,
-  counts1: vec4u,
-  sceneBases: vec4u,
-  stateBases: vec4u,
-  arenaOffsets: vec4u,
-  arenaOffsets2: vec4u,
-  hzbDims: array<vec4u, 4>,
-  outlineInfo: vec4u,
-  explodeOrigin: vec4f,
-  explodeUp: vec4f,
-  explodeSpec: vec4f,
-  explodeFlags: vec4u,
-}
-
 struct NodeQueueIn {
   header: array<u32, 400>,
-  data: array<u32>,
-}
-
-struct NodeQueueOut {
-  header: array<atomic<u32>, 400>,
-  data: array<u32>,
-}
-
-struct VisibleInstancesRead {
-  header: array<u32, 16>,
-  data: array<u32>,
-}
-
-struct WorkArena {
-  header: array<atomic<u32>, 32>,
   data: array<u32>,
 }
 
@@ -119,15 +79,7 @@ fn recordPriorityDemand(instanceId: u32, pg: u32, prio: u32) {
   atomicAdd(&selectionState[2u], 1u);
 }
 
-fn ballotPrefix64(mask0: u32, mask1: u32, lane: u32) -> u32 {
-  let c0 = countOneBits(mask0);
-  let bit = lane & 31u;
-  let below = select(0u, (1u << bit) - 1u, bit != 0u);
-  if (lane < 32u) {
-    return countOneBits(mask0 & below);
-  }
-  return c0 + countOneBits(mask1 & below);
-}
+// ballotPrefix64 is prepended from common/naniteCullAbi.wgsl.
 
 fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
   let inHeader = stepInfo.x;

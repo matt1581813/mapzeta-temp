@@ -107,12 +107,11 @@ fn projectGroupPoint(
 }
 
 fn shadeShardColor(baseColor: vec4f, worldNorm: vec3f, localPos: vec3f, surfaceKind: u32) -> vec4f {
-  let nLen = length(worldNorm);
-  let n = select(vec3f(0.0, 0.0, 1.0), worldNorm / nLen, nLen > 1e-5);
-  // Match unified Nanite architectural daylight rig for seamless pre/post-fracture appearance.
-  let sunDir = normalize(vec3f(0.56, 0.38, 0.73));
-  let fillDir = normalize(vec3f(-0.62, -0.45, 0.38));
-  let viewProxy = normalize(vec3f(0.42, 0.42, 0.32));
+  let n = mzSafeNormal(worldNorm);
+  // Match unified Nanite architectural daylight rig from naniteArchLighting.wgsl.
+  let sunDir = mzArchSunDir();
+  let fillDir = mzArchFillDir();
+  let viewProxy = mzArchViewProxy();
   let ndl = max(dot(n, sunDir), 0.0);
   let ndf = max(dot(n, fillDir), 0.0);
   let hemi = 0.5 + 0.5 * clamp(n.z, -1.0, 1.0);
@@ -272,8 +271,8 @@ fn vsFractureGlass(v: ShardVertexIn) -> ShardGlassOut {
     fracFrame.currCamLow.xyz
   );
   let baseCol = select(pm.exteriorColor, pm.interiorColor, v.vertTag.y == 1u);
-  let sunDir = normalize(vec3f(0.56, 0.38, 0.73));
-  let viewProxy = normalize(vec3f(0.42, 0.42, 0.32));
+  let sunDir = mzArchSunDir();
+  let viewProxy = mzArchViewProxy();
   let halfVec = normalize(sunDir + viewProxy);
   let glint = pow(max(abs(dot(worldNorm, halfVec)), 0.0), 32.0);
   let fresnel = 0.22 + 0.55 * pow(1.0 - abs(clamp(dot(worldNorm, viewProxy), -1.0, 1.0)), 2.4);

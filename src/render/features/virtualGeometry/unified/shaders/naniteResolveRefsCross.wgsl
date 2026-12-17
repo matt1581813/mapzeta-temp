@@ -19,20 +19,7 @@ fn readBitsSrc(baseWord: u32, bitOffset: u32, bitWidth: u32) -> u32 {
   return val & mask;
 }
 
-fn writeBitsDst(baseWord: u32, bitOffset: u32, bitWidth: u32, rawValue: u32) {
-  if (bitWidth == 0u) {
-    return;
-  }
-  let mask = (1u << bitWidth) - 1u;
-  let value = rawValue & mask;
-  let wordIdx = baseWord + (bitOffset >> 5u);
-  let shift = bitOffset & 31u;
-  atomicOr(&dstBank[wordIdx], value << shift);
-  if (shift + bitWidth > 32u) {
-    atomicOr(&dstBank[wordIdx + 1u], value >> (32u - shift));
-  }
-}
-
+// writeBitsAtomic and writeQAtomic are prepended from common/nanitePageBitsAtomic.wgsl.
 fn unpackQSrc(baseWord: u32, localV: u32, posBitsPacked: u32) -> vec3i {
   let bx = posBitsPacked & 0x1fu;
   let by = (posBitsPacked >> 5u) & 0x1fu;
@@ -43,17 +30,6 @@ fn unpackQSrc(baseWord: u32, localV: u32, posBitsPacked: u32) -> vec3i {
   let qy = readBitsSrc(baseWord, bitBase + bx, by);
   let qz = readBitsSrc(baseWord, bitBase + bx + by, bz);
   return vec3i(i32(qx), i32(qy), i32(qz));
-}
-
-fn writeQDst(baseWord: u32, localV: u32, posBitsPacked: u32, q: vec3u) {
-  let bx = posBitsPacked & 0x1fu;
-  let by = (posBitsPacked >> 5u) & 0x1fu;
-  let bz = (posBitsPacked >> 10u) & 0x1fu;
-  let sumBits = (posBitsPacked >> 15u) & 0x3fu;
-  let bitBase = localV * sumBits;
-  writeBitsDst(baseWord, bitBase, bx, q.x);
-  writeBitsDst(baseWord, bitBase + bx, by, q.y);
-  writeBitsDst(baseWord, bitBase + bx + by, bz, q.z);
 }
 
 @compute @workgroup_size(64)
@@ -99,7 +75,7 @@ fn resolveCrossBank(
       atomicAdd(&overflowCounter[0], 1u);
       dstQ = clamp(dstQ, vec3i(0), vec3i(dstLimit) - vec3i(1));
     }
-    writeQDst(dstWord + 8u, dstV, dstPosBits, vec3u(dstQ));
+    writeQAtomic(dstWord + 8u, dstV, dstPosBits, vec3u(dstQ));
   } else {
     var worldPos = vec3f(0.0);
     if (!srcF32) {
@@ -137,7 +113,7 @@ fn resolveCrossBank(
         atomicAdd(&overflowCounter[0], 1u);
         dstQ = clamp(dstQ, vec3i(0), vec3i(dstLimit) - vec3i(1));
       }
-      writeQDst(dstWord + 8u, dstV, dstPosBits, vec3u(dstQ));
+      writeQAtomic(dstWord + 8u, dstV, dstPosBits, vec3u(dstQ));
     }
   }
 
@@ -157,7 +133,7 @@ fn resolveCrossBank(
       dstNy = min(u32(round(f32(dstNy) * remap)), dstMask);
     }
     let dstBitBase = dstV * dstNormBits * 2u;
-    writeBitsDst(dstWord + dstNormalOffset, dstBitBase, dstNormBits, dstNx);
-    writeBitsDst(dstWord + dstNormalOffset, dstBitBase + dstNormBits, dstNormBits, dstNy);
+    writeBitsAtomic(dstWord + dstNormalOffset, dstBitBase, dstNormBits, dstNx);
+    writeBitsAtomic(dstWord + dstNormalOffset, dstBitBase + dstNormBits, dstNormBits, dstNy);
   }
 }

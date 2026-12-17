@@ -2,35 +2,23 @@ import type {
   FeatureTransformProgramMode,
   NormalizedFeatureTransformProgramOptions,
   NormalizedFeatureUniformLayout,
-} from '../../../../shared/protocol/FeatureTransformProgramProtocol.js';
-import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
-import type { BindGroupLayoutRecord } from '../../../gpu/shaders/BindGroupLayoutCache.js';
-import pcgHashCode from '../../../gpu/shaderLibrary/pcgHash.wgsl';
-import quaternionCode from '../../../gpu/shaderLibrary/quaternion.wgsl';
+} from '../../../shared/protocol/FeatureTransformProgramProtocol.js';
+import type { WebGPUBackend } from '../../gpu/WebGPUBackend.js';
+import type { BindGroupLayoutRecord } from '../../gpu/shaders/BindGroupLayoutCache.js';
+import featureTransformMathCode from '../../gpu/shaderLibrary/featureTransformMath.wgsl';
+import pcgHashCode from '../../gpu/shaderLibrary/pcgHash.wgsl';
+import quaternionCode from '../../gpu/shaderLibrary/quaternion.wgsl';
+import {
+  FeatureTransformCompilationError,
+  type FeatureTransformWgslDiagnostic,
+  validateUserFeatureWgsl,
+} from './WgslSafeSubsetValidator.js';
 
-export interface FeatureTransformWgslDiagnostic {
-  readonly section: 'helpers' | 'init' | 'wgsl' | 'template';
-  readonly line: number;
-  readonly column: number;
-  readonly message: string;
-}
-
-export class FeatureTransformCompilationError extends Error {
-  readonly diagnostics: readonly FeatureTransformWgslDiagnostic[];
-
-  constructor(programId: string, diagnostics: readonly FeatureTransformWgslDiagnostic[]) {
-    const details = diagnostics
-      .map((d) =>
-        d.section === 'template'
-          ? `[template:${d.line}:${d.column}] ${d.message}`
-          : `[${d.section}:${d.line}:${d.column}] ${d.message}`
-      )
-      .join('\n');
-    super(`FeatureTransformProgram "${programId}" WGSL compilation failed:\n${details}`);
-    this.name = 'FeatureTransformCompilationError';
-    this.diagnostics = Object.freeze(diagnostics.slice());
-  }
-}
+export {
+  FeatureTransformCompilationError,
+  type FeatureTransformWgslDiagnostic,
+  validateUserFeatureWgsl,
+} from './WgslSafeSubsetValidator.js';
 
 export interface AssembledFeatureTransformShader {
   readonly mode: FeatureTransformProgramMode;
@@ -52,196 +40,6 @@ export interface CompiledFeatureTransformProgram {
   readonly initPipeline?: GPUComputePipeline | undefined;
   readonly repairPipeline?: GPUComputePipeline | undefined;
   readonly assembled: AssembledFeatureTransformShader;
-}
-
-interface ScannedToken {
-  readonly kind: 'ident' | 'attr' | 'symbol';
-  readonly text: string;
-  readonly line: number;
-  readonly column: number;
-}
-
-const FORBIDDEN_ATTRIBUTES = new Set([
-  '@group',
-  '@binding',
-  '@compute',
-  '@vertex',
-  '@fragment',
-  '@workgroup_size',
-  '@builtin',
-  '@location',
-  '@interpolate',
-  '@invariant',
-]);
-
-const FORBIDDEN_KEYWORDS = new Set(['enable', 'diagnostic', 'requires', 'override', 'loop', 'atomic']);
-
-const FORBIDDEN_ADDRESS_SPACES = new Set(['storage', 'uniform', 'workgroup', 'private', 'handle']);
-
-/** Tokenize WGSL while stripping comments (including nested block comments) and tracking exact 1-based line/column. */
-function _scanWgslTokens(source: string): ScannedToken[] {
-  const tokens: ScannedToken[] = [];
-  let line = 1;
-  let col = 1;
-  let i = 0;
-  const n = source.length;
-  while (i < n) {
-    const ch = source.charCodeAt(i);
-    if (ch === 10) {
-      line++;
-      col = 1;
-      i++;
-      continue;
-    }
-    if (ch === 13 || ch === 32 || ch === 9) {
-      col++;
-      i++;
-      continue;
-    }
-    // Line comment
-    if (ch === 47 && i + 1 < n && source.charCodeAt(i + 1) === 47) {
-      i += 2;
-      col += 2;
-      while (i < n && source.charCodeAt(i) !== 10) {
-        i++;
-        col++;
-      }
-      continue;
-    }
-    // Nested WGSL block comment /* ... */
-    if (ch === 47 && i + 1 < n && source.charCodeAt(i + 1) === 42) {
-      let depth = 1;
-      i += 2;
-      col += 2;
-      while (i < n && depth > 0) {
-        const c0 = source.charCodeAt(i);
-        const c1 = i + 1 < n ? source.charCodeAt(i + 1) : 0;
-        if (c0 === 10) {
-          line++;
-          col = 1;
-          i++;
-        } else if (c0 === 47 && c1 === 42) {
-          depth++;
-          i += 2;
-          col += 2;
-        } else if (c0 === 42 && c1 === 47) {
-          depth--;
-          i += 2;
-          col += 2;
-        } else {
-          i++;
-          col++;
-        }
-      }
-      continue;
-    }
-    // Attribute @name
-    if (ch === 64) {
-      const startCol = col;
-      let j = i + 1;
-      while (j < n && /[A-Za-z0-9_]/.test(source[j]!)) {
-        j++;
-      }
-      tokens.push({ kind: 'attr', text: source.slice(i, j), line, column: startCol });
-      col += j - i;
-      i = j;
-      continue;
-    }
-    // Identifier / keyword
-    if (/[A-Za-z_]/.test(source[i]!)) {
-      const startCol = col;
-      let j = i + 1;
-      while (j < n && /[A-Za-z0-9_]/.test(source[j]!)) {
-        j++;
-      }
-      tokens.push({ kind: 'ident', text: source.slice(i, j), line, column: startCol });
-      col += j - i;
-      i = j;
-      continue;
-    }
-    tokens.push({ kind: 'symbol', text: source[i]!, line, column: col });
-    i++;
-    col++;
-  }
-  return tokens;
-}
-
-/**
- * Validate user WGSL against the MapZeta restricted safe subset before module compilation:
- * blocks resource bindings, entry-point attributes, engine internal `_mz_` symbols,
- * module-scope mutable address spaces, and unbounded loops (`loop` / `while (true)`).
- */
-export function validateUserFeatureWgsl(
-  source: string,
-  section: 'helpers' | 'init' | 'wgsl'
-): FeatureTransformWgslDiagnostic[] {
-  const diags: FeatureTransformWgslDiagnostic[] = [];
-  if (source.trim().length === 0) {
-    return diags;
-  }
-  const tokens = _scanWgslTokens(source);
-  for (let i = 0; i < tokens.length; i++) {
-    const tok = tokens[i]!;
-    if (tok.kind === 'attr' && FORBIDDEN_ATTRIBUTES.has(tok.text)) {
-      diags.push({
-        section,
-        line: tok.line,
-        column: tok.column,
-        message: `Forbidden WGSL attribute "${tok.text}" in FeatureTransformProgram.`,
-      });
-      continue;
-    }
-    if (tok.kind === 'ident') {
-      if (tok.text.startsWith('_mz_')) {
-        diags.push({
-          section,
-          line: tok.line,
-          column: tok.column,
-          message: `Identifier "${tok.text}" uses reserved engine prefix "_mz_".`,
-        });
-        continue;
-      }
-      if (FORBIDDEN_KEYWORDS.has(tok.text)) {
-        diags.push({
-          section,
-          line: tok.line,
-          column: tok.column,
-          message: `Forbidden WGSL construct "${tok.text}" in FeatureTransformProgram.`,
-        });
-        continue;
-      }
-      // Block `var<storage|uniform|workgroup|private|handle>` declarations
-      if (tok.text === 'var' && tokens[i + 1]?.text === '<') {
-        const space = tokens[i + 2];
-        if (space !== undefined && FORBIDDEN_ADDRESS_SPACES.has(space.text)) {
-          diags.push({
-            section,
-            line: tok.line,
-            column: tok.column,
-            message: `Forbidden address space "var<${space.text}>" in FeatureTransformProgram (only function-local var is allowed).`,
-          });
-        }
-      }
-      // Block infinite `while (true)` or `while true`
-      if (tok.text === 'while') {
-        const next1 = tokens[i + 1];
-        const next2 = tokens[i + 2];
-        if (
-          next1?.text === 'true' ||
-          (next1?.text === '(' && next2?.text === 'true' && tokens[i + 3]?.text === ')')
-        ) {
-          diags.push({
-            section,
-            line: tok.line,
-            column: tok.column,
-            message:
-              'Unbounded "while (true)" loop is forbidden in FeatureTransformProgram; use a bounded for-loop.',
-          });
-        }
-      }
-    }
-  }
-  return diags;
 }
 
 function _buildUserUniformStruct(layout: NormalizedFeatureUniformLayout): string {
@@ -356,80 +154,7 @@ fn defaultFeatureOutput() -> FeatureOutput {
 
 ${pcgHashCode}
 ${quaternionCode}
-
-fn axisAngleMat3(axisIn: vec3f, angle: f32) -> mat3x3f {
-  let len = length(axisIn);
-  if (len < 1e-6 || abs(angle) < 1e-6) {
-    return mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));
-  }
-  let a = axisIn / len;
-  let s = sin(angle);
-  let c = cos(angle);
-  let t = 1.0 - c;
-  return mat3x3f(
-    vec3f(t * a.x * a.x + c, t * a.x * a.y + s * a.z, t * a.x * a.z - s * a.y),
-    vec3f(t * a.x * a.y - s * a.z, t * a.y * a.y + c, t * a.y * a.z + s * a.x),
-    vec3f(t * a.x * a.z + s * a.y, t * a.y * a.z - s * a.x, t * a.z * a.z + c)
-  );
-}
-
-fn eulerXyzMat3(rot: vec3f) -> mat3x3f {
-  let cx = cos(rot.x);
-  let sx = sin(rot.x);
-  let cy = cos(rot.y);
-  let sy = sin(rot.y);
-  let cz = cos(rot.z);
-  let sz = sin(rot.z);
-  let rx = mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, cx, sx), vec3f(0.0, -sx, cx));
-  let ry = mat3x3f(vec3f(cy, 0.0, -sy), vec3f(0.0, 1.0, 0.0), vec3f(sy, 0.0, cy));
-  let rz = mat3x3f(vec3f(cz, sz, 0.0), vec3f(-sz, cz, 0.0), vec3f(0.0, 0.0, 1.0));
-  return rz * ry * rx;
-}
-
-struct _mz_Affine3x4 {
-  r0: vec4f,
-  r1: vec4f,
-  r2: vec4f,
-}
-
-fn _mz_orderedU32ToFloat(u: u32) -> f32 {
-  let raw = select(~u, u & 0x7fffffffu, (u & 0x80000000u) != 0u);
-  return bitcast<f32>(raw);
-}
-
-fn _mz_identityAffine() -> _mz_Affine3x4 {
-  return _mz_Affine3x4(
-    vec4f(1.0, 0.0, 0.0, 0.0),
-    vec4f(0.0, 1.0, 0.0, 0.0),
-    vec4f(0.0, 0.0, 1.0, 0.0)
-  );
-}
-
-fn _mz_buildPivotAffine(rotMat: mat3x3f, scaleVec: vec3f, translation: vec3f, pivot: vec3f) -> _mz_Affine3x4 {
-  let c0 = rotMat[0] * scaleVec.x;
-  let c1 = rotMat[1] * scaleVec.y;
-  let c2 = rotMat[2] * scaleVec.z;
-  let r0 = vec3f(c0.x, c1.x, c2.x);
-  let r1 = vec3f(c0.y, c1.y, c2.y);
-  let r2 = vec3f(c0.z, c1.z, c2.z);
-  let t = translation + pivot - vec3f(dot(r0, pivot), dot(r1, pivot), dot(r2, pivot));
-  return _mz_Affine3x4(vec4f(r0, t.x), vec4f(r1, t.y), vec4f(r2, t.z));
-}
-
-fn _mz_mulAffine(a: _mz_Affine3x4, b: _mz_Affine3x4) -> _mz_Affine3x4 {
-  let bc0 = vec3f(b.r0.x, b.r1.x, b.r2.x);
-  let bc1 = vec3f(b.r0.y, b.r1.y, b.r2.y);
-  let bc2 = vec3f(b.r0.z, b.r1.z, b.r2.z);
-  let bt = vec3f(b.r0.w, b.r1.w, b.r2.w);
-  let a0 = a.r0.xyz;
-  let a1 = a.r1.xyz;
-  let a2 = a.r2.xyz;
-  return _mz_Affine3x4(
-    vec4f(dot(a0, bc0), dot(a0, bc1), dot(a0, bc2), dot(a0, bt) + a.r0.w),
-    vec4f(dot(a1, bc0), dot(a1, bc1), dot(a1, bc2), dot(a1, bt) + a.r1.w),
-    vec4f(dot(a2, bc0), dot(a2, bc1), dot(a2, bc2), dot(a2, bt) + a.r2.w)
-  );
-}
+${featureTransformMathCode}
 
 struct _mz_LoadedFrame {
   pivotLocal: vec3f,
@@ -529,14 +254,14 @@ fn _mz_loadFeatureFrame(localId: u32) -> _mz_LoadedFrame {
     let bBase = localId * 8u;
     if (_mz_bounds[bBase + 7u] != 0u) {
       let bMin = vec3f(
-        _mz_orderedU32ToFloat(_mz_bounds[bBase]),
-        _mz_orderedU32ToFloat(_mz_bounds[bBase + 1u]),
-        _mz_orderedU32ToFloat(_mz_bounds[bBase + 2u])
+        mzOrderedU32ToFloat(_mz_bounds[bBase]),
+        mzOrderedU32ToFloat(_mz_bounds[bBase + 1u]),
+        mzOrderedU32ToFloat(_mz_bounds[bBase + 2u])
       );
       let bMax = vec3f(
-        _mz_orderedU32ToFloat(_mz_bounds[bBase + 3u]),
-        _mz_orderedU32ToFloat(_mz_bounds[bBase + 4u]),
-        _mz_orderedU32ToFloat(_mz_bounds[bBase + 5u])
+        mzOrderedU32ToFloat(_mz_bounds[bBase + 3u]),
+        mzOrderedU32ToFloat(_mz_bounds[bBase + 4u]),
+        mzOrderedU32ToFloat(_mz_bounds[bBase + 5u])
       );
       pivotLocal = 0.5 * (bMin + bMax);
       halfLocal = max(0.5 * (bMax - bMin), vec3f(0.0));

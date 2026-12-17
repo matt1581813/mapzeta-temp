@@ -126,8 +126,10 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
   let previousGlass=(flags&temporalPreviousTranslucency)!=0u;
   let stationary=(flags&31u)==16u;
   var surface=textureLoad(surfaceData,q,0).xy;
-  let movingGlass=currentGlass && !stationary;
-  if(movingGlass){surface=glassSurface(surface,textureLoad(rawMotion,q,0).xy);}
+  // Unify fixed-world static glass onto its own front surface depth across both moving and stationary frames
+  // so 60Hz camera zoom steps interleaved with 240Hz frames never ping-pong between glass depth and backing opaque depth.
+  let staticGlassActive=currentGlass;
+  if(staticGlassActive){surface=glassSurface(surface,textureLoad(rawMotion,q,0).xy);}
   let centerCovered=surface.y!=temporalBackground;
   var surfacePixel=q;
   // Current color spans a bilinear footprint. At a subpixel silhouette its
@@ -139,6 +141,7 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
   var footprintInvalid=false;
   var footprintBackground=false;
   var footprintGlass=false;
+  var footprintUnprojectedGlass=false;
   var footprintDynamicGlass=false;
   var minimumMotion=vec2f(1e30); var maximumMotion=vec2f(-1e30);
   for(var y=0;y<2;y++) { for(var x=0;x<2;x++) {
@@ -150,13 +153,19 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
     if(weight>0.0 && (currentGlass || candidate.y!=temporalBackground)) {
       let encodedMotion=textureLoad(rawMotion,candidatePixel,0).xy;
       let isDynGlass=isDynamicGlassMotion(encodedMotion);
+      let isUnprojGlass=isGlassMotion(encodedMotion);
       footprintDynamicGlass=footprintDynamicGlass || isDynGlass;
-      footprintGlass=footprintGlass || isGlassMotion(encodedMotion) || (stationary && isStaticGlassSample(encodedMotion));
-      if(movingGlass){candidate=glassSurface(candidate,encodedMotion);}
+      footprintUnprojectedGlass=footprintUnprojectedGlass || isUnprojGlass;
+      footprintGlass=footprintGlass || isUnprojGlass || (stationary && isStaticGlassSample(encodedMotion));
+      if(staticGlassActive){candidate=glassSurface(candidate,encodedMotion);}
       if(candidate.y!=temporalBackground) {
         var candidateMotion=unpackMotion(encodedMotion);
         if(candidate.y==temporalStaticGlass){
-          candidateMotion=glassMotion(projectedGlass(candidatePixel,size,candidate.x),candidatePixel,size);
+          candidateMotion=select(
+            glassMotion(projectedGlass(candidatePixel,size,candidate.x),candidatePixel,size),
+            vec2f(0.0),
+            stationary
+          );
         }
         minimumMotion=min(minimumMotion,candidateMotion); maximumMotion=max(maximumMotion,candidateMotion);
       }
@@ -170,7 +179,7 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
   var expectedDepth=surface.y;
   // A mixed glass/background color has no single predecessor during movement.
   // Dynamic moving glass shards bypass TAA history on entry and cleanly flush on exit without disturbing intact static facades.
-  var valid=temporal.viewportWeight.w>.5 && !footprintInvalid && !footprintDynamicGlass && !prevDynamicGlass && (!footprintGlass || stationary);
+  var valid=temporal.viewportWeight.w>.5 && !footprintInvalid && !footprintDynamicGlass && !prevDynamicGlass && (!footprintUnprojectedGlass || stationary);
   var stationaryEdge=false;
   var stationaryGlassEdge=false;
   var stationarySubpixel=false;
@@ -207,10 +216,15 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
       valid=valid && previous.w>0.0;
       expectedDepth=previous.z/max(previous.w,1e-20);
     } else if(surface.y==temporalStaticGlass) {
-      let previous=projectedGlass(surfacePixel,size,surface.x);
-      valid=valid && previous.w>0.0;
-      expectedDepth=previous.z/max(previous.w,1e-20);
-      motion=glassMotion(previous,surfacePixel,size);
+      if(stationary) {
+        expectedDepth=surface.x;
+        motion=vec2f(0.0);
+      } else {
+        let previous=projectedGlass(surfacePixel,size,surface.x);
+        valid=valid && previous.w>0.0;
+        expectedDepth=previous.z/max(previous.w,1e-20);
+        motion=glassMotion(previous,surfacePixel,size);
+      }
     } else if((u32(temporal.options.w)&1u)!=0u) { valid=false; }
   }
   let previousUV=uv+motion;
@@ -314,9 +328,10 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
   var accumulatedGlass=footprintGlass;
   if(valid) {
     let oldSample=historyBilinear(previousUV,previousGlass);
-    // Reject glass in sampled history when motion reveals an opaque layer; fixed-depth glass keeps its own history.
-    // Under a fully stationary camera, allow adjacent thin opaque/glass subpixel edges to blend smoothly across Halton phases.
-    if(!oldSample.hasGlass || (stationary && currentGlass) || surface.y==temporalStaticGlass || (pureStatic && stationarySubpixel && nearGlass(q,hi))) {
+    // Reject glass in sampled history when motion reveals a pure opaque layer; fixed-depth glass keeps its own history.
+    // Opaque mullions sitting directly alongside static glass (nearGlass) already passed depth validation and are
+    // strictly clamped to current 3x3 YCoCg variance bounds, so allowing them prevents mullion TAA dropouts during zoom.
+    if(!oldSample.hasGlass || (stationary && currentGlass) || surface.y==temporalStaticGlass || (!stationary && currentGlass && nearGlass(q,hi)) || (pureStatic && stationarySubpixel && nearGlass(q,hi))) {
       let old=vec4f(oldSample.color.rgb*select(temporal.options.y,temporal.options.z,surface.y==temporalBackground),oldSample.color.a);
       var minimum=vec4f(1e30); var maximum=vec4f(-1e30); var mean=vec4f(0); var second=vec4f(0);
       for(var y=-1;y<=1;y++) { for(var x=-1;x<=1;x++) {
@@ -340,31 +355,35 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
       // toward the 16-phase supersampled mean instead of snapping to a single jitter phase.
       let glassResponse=select(0.0,0.125,stableGlass && any(bounded!=historyValue));
       let staticResponse=select(0.0,0.0625,stableStatic && any(bounded!=historyValue));
-      let weight=max(max(temporal.viewportWeight.z,max(glassResponse,staticResponse)),clamp(length(motion*size)*.02,0.,1.));
+      let weight=max(max(temporal.viewportWeight.z,max(glassResponse,staticResponse)),clamp(length(motion*size)*.01,0.,.28));
       result=mix(vec4f(max(fromYCoCg(clipped.rgb),vec3f(0)),clipped.a),current,weight);
       // Only carry glass history tag on pixels that are still covered by or adjacent to glass so
       // pure opaque neighbors never inherit a stale glass tag that later triggers glassRemovedLocally.
       accumulatedGlass=accumulatedGlass || (oldSample.hasGlass && weight<1.0 && (footprintGlass || nearGlass(q,hi)));
     }
-  } else if(!stationary && temporal.viewportWeight.w>.5 && !footprintInvalid && !footprintGlass && (flags&15u)==0u) {
+  } else if(!stationary && temporal.viewportWeight.w>.5 && !footprintInvalid && !footprintUnprojectedGlass && !footprintDynamicGlass && !prevDynamicGlass && (flags&15u)==0u) {
     // Subpixel thin-edge anti-shimmer during real camera/object motion (> 0.25 px):
     // dilate closest-depth foreground velocity across the 3x3 neighborhood and blend history
-    // clamped strictly to the current 3x3 YCoCg extrema so far dense silhouettes stop sparkling
-    // across Halton jitter phases without ghosting or altering stationary/disocclusion contracts.
+    // clamped strictly to the current 3x3 YCoCg extrema so dense mullions & glass facades stop
+    // sparkling across Halton jitter phases during zoom/orbit without ghosting or breaking disocclusion contracts.
     var bestDepth=-1.0;
     var minFgDepth=2.0;
     var hasBg=false;
     var hasFg=false;
+    var hasStaticGlassInNeighborhood=false;
+    var hasOpaqueInNeighborhood=false;
     var bestMotion=vec2f(0.0);
     for(var dy=-1;dy<=1;dy++) { for(var dx=-1;dx<=1;dx++) {
       let np=clamp(q+vec2i(dx,dy),vec2i(0),hi);
       var ns=textureLoad(surfaceData,np,0).xy;
       let enc=textureLoad(rawMotion,np,0).xy;
-      if(movingGlass) { ns=glassSurface(ns,enc); }
+      if(staticGlassActive) { ns=glassSurface(ns,enc); }
       if(ns.y==temporalBackground) {
         hasBg=true;
       } else if(ns.y!=temporalInvalid) {
         hasFg=true;
+        if(ns.y==temporalStaticGlass) { hasStaticGlassInNeighborhood=true; }
+        else { hasOpaqueInNeighborhood=true; }
         minFgDepth=min(minFgDepth,ns.x);
         if(ns.x>bestDepth) {
           bestDepth=ns.x;
@@ -377,7 +396,7 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
         }
       }
     }}
-    let depthSpanEdge=hasFg && (hasBg || (bestDepth-minFgDepth)>bestDepth*0.01);
+    let depthSpanEdge=hasFg && (hasBg || (bestDepth-minFgDepth)>bestDepth*0.0025 || (hasStaticGlassInNeighborhood && hasOpaqueInNeighborhood));
     let dilatedPx=bestMotion*size;
     if(depthSpanEdge && dot(dilatedPx,dilatedPx)>.0625) {
       let dilatedPrevUV=uv+bestMotion;
@@ -391,7 +410,7 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
         }}
         let currentValue=vec4f(toYCoCg(current.rgb),current.a);
         let clipped=clamp(vec4f(toYCoCg(old.rgb),old.a),min(currentValue,minimum),max(currentValue,maximum));
-        let softWeight=clamp(max(0.14,length(dilatedPx)*.025),0.14,0.45);
+        let softWeight=clamp(max(0.12,length(dilatedPx)*.012),0.12,0.28);
         result=mix(vec4f(max(fromYCoCg(clipped.rgb),vec3f(0)),clipped.a),current,softWeight);
       }
     }
@@ -401,7 +420,7 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
   // This second target preserves the raw jittered raster grid, independently
   // of the unjittered color history grid used by the output above.
   var rasterSurface=textureLoad(surfaceData,vec2i(pixel.xy),0).xy;
-  if(movingGlass){rasterSurface=glassSurface(rasterSurface,textureLoad(rawMotion,vec2i(pixel.xy),0).xy);}
+  if(staticGlassActive){rasterSurface=glassSurface(rasterSurface,textureLoad(rawMotion,vec2i(pixel.xy),0).xy);}
   output.rawDepth=select(rasterSurface.x,-1.0,rasterSurface.y==temporalBackground);
   if(footprintDynamicGlass) { output.rawDepth=-4.0; }
   else if(accumulatedGlass) { output.rawDepth=tagHistoryDepth(output.rawDepth); }

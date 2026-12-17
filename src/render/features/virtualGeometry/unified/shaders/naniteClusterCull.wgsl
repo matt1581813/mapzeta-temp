@@ -1,56 +1,5 @@
 // Cluster-level monotonic LOD + frustum + Two-Pass Reverse-Z HZB culling & bin counting (WebGPU 1.0 Core).
-// Prepended with naniteHzbSample.wgsl (which uses binding 8 pyramid).
-struct CullFrame {
-  baseCamHighNear: vec4f,
-  baseCamLowScale: vec4f,
-  forwardBudget: vec4f,
-  planes: array<vec4f, 6>,
-  hzbRelativeVP: mat4x4f,
-  hzbCamHigh: vec4f,
-  hzbCamLow: vec4f,
-  currRelativeVP: mat4x4f,
-  currCamHigh: vec4f,
-  currCamLow: vec4f,
-  counts0: vec4u,
-  counts1: vec4u,
-  sceneBases: vec4u,
-  stateBases: vec4u,
-  arenaOffsets: vec4u,
-  arenaOffsets2: vec4u,
-  hzbDims: array<vec4u, 4>,
-  // x: outlineRefsWord, y: maxOutlineClusters, z: fallbackExpandMeters (f32 bits), w: reserved
-  outlineInfo: vec4u,
-  // xyz: explodeOrigin - baseCam (meters), w: layerHeightScale
-  explodeOrigin: vec4f,
-  // xyz: explodeUp (unit), w: progress [0..1]
-  explodeUp: vec4f,
-  // x: radiusMeters, y: spinRadians, z: targetScale, w: manualExpandMeters
-  explodeSpec: vec4f,
-  // x: flags (bit0=explodeEnabled), y: mode (0=radial,1=layered,2=spiral), z/w: reserved
-  explodeFlags: vec4u,
-}
-
-struct ClusterRecord {
-  aabbMin: vec3f,
-  chunkWordOffset: u32,
-  aabbMax: vec3f,
-  packedBankCounts: u32,
-  ownerPageSlot: u32,
-  pageLocalCluster: u32,
-  reserved0: u32,
-  reserved1: u32,
-}
-
-struct VisibleInstancesRead {
-  header: array<u32, 16>,
-  data: array<u32>,
-}
-
-struct WorkArena {
-  header: array<atomic<u32>, 32>,
-  data: array<u32>,
-}
-
+// Prepended with common/naniteClusterAbi.wgsl, common/naniteCullAbi.wgsl, and naniteHzbSample.wgsl.
 @group(0) @binding(0) var<uniform> cf: CullFrame;
 @group(0) @binding(1) var<storage, read> visibleInstances: VisibleInstancesRead;
 @group(0) @binding(2) var<storage, read> staticScene: array<u32>;
@@ -202,15 +151,7 @@ fn flushWgTriTotals(lane: u32) {
   }
 }
 
-fn ballotPrefix64(mask0: u32, mask1: u32, lane: u32) -> u32 {
-  let c0 = countOneBits(mask0);
-  let bit = lane & 31u;
-  let below = select(0u, (1u << bit) - 1u, bit != 0u);
-  if (lane < 32u) {
-    return countOneBits(mask0 & below);
-  }
-  return c0 + countOneBits(mask1 & below);
-}
+// ballotPrefix64 is prepended from common/naniteCullAbi.wgsl.
 
 fn computeClusterBin(rec: ClusterRecord, cullMode: u32) -> u32 {
   let bank = rec.packedBankCounts & 0xffu;
@@ -256,7 +197,7 @@ fn evalClusterLodVisible(
   if (hasTransformLod) {
     let headerWordLod = visibleInstances.data[instBase + 51u];
     let recLod = clusterDirectory[slot];
-    let mExact = tryLoadConstantClusterMatrix(instFlagsLod, headerWordLod, recLod.reserved0, false);
+    let mExact = tryLoadConstantClusterMatrix(instFlagsLod, headerWordLod, recLod.featureMeta, false);
     if ((mExact.mask & 1u) != 0u) {
       let c4 = vec4f(localSphereC, 1.0);
       let tc = vec3f(dot(mExact.r0, c4), dot(mExact.r1, c4), dot(mExact.r2, c4));
@@ -449,7 +390,7 @@ fn cullClustersMain(
       var useExplodedBox = false;
       var skipMixedClusterFrustum = false;
       if (hasFeatureTransform) {
-        exactMat = tryLoadConstantClusterMatrix(instFlags, headerWord, rec.reserved0, false);
+        exactMat = tryLoadConstantClusterMatrix(instFlags, headerWord, rec.featureMeta, false);
         if ((exactMat.mask & 1u) != 0u) {
           transformClusterAabb(exactMat, rec.aabbMin, rec.aabbMax, &cMin, &cMax);
         } else if (hasExplodeTransform) {
@@ -560,7 +501,7 @@ fn cullClustersMain(
               var prevMax = cMax;
               var canHzb = (exactMat.mask & 2u) != 0u;
               if (!canHzb) {
-                let prevMat = tryLoadConstantClusterMatrix(instFlags, headerWord, rec.reserved0, true);
+                let prevMat = tryLoadConstantClusterMatrix(instFlags, headerWord, rec.featureMeta, true);
                 if ((prevMat.mask & 1u) != 0u) {
                   transformClusterAabb(prevMat, rec.aabbMin, rec.aabbMax, &prevMin, &prevMax);
                   canHzb = true;
@@ -754,7 +695,7 @@ fn cullPostAndGlass(
         var runPostHzb = true;
         if ((instFlags & 128u) != 0u) {
           let headerWordPost = visibleInstances.data[instBase + 51u];
-          let mPost = tryLoadConstantClusterMatrix(instFlags, headerWordPost, rec.reserved0, false);
+          let mPost = tryLoadConstantClusterMatrix(instFlags, headerWordPost, rec.featureMeta, false);
           if ((mPost.mask & 1u) != 0u) {
             transformClusterAabb(mPost, rec.aabbMin, rec.aabbMax, &pMin, &pMax);
           } else {
@@ -808,7 +749,7 @@ fn cullPostAndGlass(
     var runGlassHzb = !gHasTransform;
     if (gHasTransform) {
       let gHeaderWord = visibleInstances.data[instBase + 51u];
-      let mGlass = tryLoadConstantClusterMatrix(gInstFlags, gHeaderWord, rec.reserved0, false);
+      let mGlass = tryLoadConstantClusterMatrix(gInstFlags, gHeaderWord, rec.featureMeta, false);
       if ((mGlass.mask & 1u) != 0u) {
         transformClusterAabb(mGlass, rec.aabbMin, rec.aabbMax, &gMin, &gMax);
         runGlassHzb = true;

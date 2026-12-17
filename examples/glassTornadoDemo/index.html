@@ -1,0 +1,576 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>中国尊 528m · 玻璃物理参数龙卷风 DEMO</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body,
+      #stage {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #070d16;
+        color: #eaf3fb;
+        font: 13px/1.45 -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+      }
+      .glass-card {
+        background: rgba(10, 18, 30, 0.84);
+        border: 1px solid rgba(110, 168, 214, 0.28);
+        border-radius: 10px;
+        backdrop-filter: blur(12px);
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.42);
+      }
+      #hud {
+        position: fixed;
+        top: 14px;
+        left: 14px;
+        width: 382px;
+        padding: 12px 14px;
+        z-index: 20;
+        pointer-events: auto;
+      }
+      .hud-title {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 8px;
+      }
+      .hud-title h1 {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 600;
+        letter-spacing: 0.2px;
+        color: #f4f9ff;
+      }
+      .perf-badges {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        flex: none;
+      }
+      .fps-badge,
+      .gpu-badge {
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+      .fps-badge {
+        background: rgba(34, 96, 68, 0.55);
+        border: 1px solid rgba(94, 219, 158, 0.5);
+        color: #9bf5c7;
+      }
+      .fps-badge.warn {
+        background: rgba(112, 84, 22, 0.6);
+        border-color: rgba(244, 198, 88, 0.55);
+        color: #ffe094;
+      }
+      .fps-badge.low {
+        background: rgba(118, 32, 46, 0.62);
+        border-color: rgba(246, 118, 140, 0.58);
+        color: #ffb0be;
+      }
+      .gpu-badge {
+        background: rgba(26, 64, 102, 0.6);
+        border: 1px solid rgba(108, 184, 245, 0.45);
+        color: #a9dbff;
+      }
+      .draw-stats {
+        margin-top: 8px;
+        padding-top: 7px;
+        border-top: 1px solid rgba(110, 168, 214, 0.18);
+        font-size: 11px;
+        color: #9ab8d0;
+        font-variant-numeric: tabular-nums;
+      }
+      .draw-stats-head {
+        display: flex;
+        justify-content: space-between;
+        margin-bottom: 4px;
+        color: #bed7eb;
+      }
+      .draw-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 11px;
+      }
+      .draw-table th,
+      .draw-table td {
+        padding: 1px 4px 1px 0;
+        text-align: left;
+      }
+      .draw-table th {
+        font-weight: 500;
+        color: #7f9fb8;
+      }
+      .draw-table td:not(:first-child),
+      .draw-table th:not(:first-child) {
+        text-align: right;
+      }
+      .pressure-box {
+        background: rgba(17, 28, 44, 0.85);
+        border: 1px solid rgba(110, 168, 214, 0.2);
+        border-radius: 7px;
+        padding: 8px 10px;
+        margin-bottom: 8px;
+      }
+      .pressure-head {
+        display: flex;
+        justify-content: space-between;
+        font-size: 11px;
+        color: #a8c4db;
+        margin-bottom: 5px;
+      }
+      .pressure-bar-bg {
+        height: 7px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.08);
+        overflow: hidden;
+        margin-bottom: 5px;
+      }
+      .pressure-bar-fill {
+        height: 100%;
+        width: 0%;
+        border-radius: 999px;
+        transition: width 0.16s ease, background-color 0.16s ease;
+      }
+      .pressure-verdict {
+        font-size: 11px;
+        color: #d8e9f8;
+      }
+      .telemetry-grid {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 6px;
+      }
+      .metric {
+        background: rgba(17, 28, 44, 0.72);
+        border: 1px solid rgba(110, 168, 214, 0.16);
+        border-radius: 6px;
+        padding: 5px 7px;
+      }
+      .metric-k {
+        font-size: 10px;
+        color: #87a6bf;
+      }
+      .metric-v {
+        font-size: 13px;
+        font-weight: 600;
+        color: #eef7ff;
+        font-variant-numeric: tabular-nums;
+      }
+      #panel {
+        position: fixed;
+        top: 14px;
+        right: 14px;
+        bottom: 14px;
+        width: 364px;
+        padding: 12px 14px;
+        z-index: 20;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 11px;
+      }
+      .section {
+        border: 1px solid rgba(110, 168, 214, 0.2);
+        border-radius: 8px;
+        padding: 9px 10px;
+        background: rgba(14, 24, 38, 0.72);
+      }
+      .section-title {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        font-size: 12px;
+        font-weight: 600;
+        color: #a9d6fa;
+        margin-bottom: 8px;
+      }
+      .preset-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 6px;
+      }
+      button {
+        font: inherit;
+        cursor: pointer;
+        border-radius: 6px;
+        border: 1px solid rgba(130, 174, 210, 0.34);
+        background: rgba(24, 39, 58, 0.85);
+        color: #e4f1fb;
+        padding: 6px 8px;
+        transition: background 0.14s, border-color 0.14s, transform 0.08s;
+      }
+      button:hover {
+        background: rgba(36, 58, 86, 0.92);
+        border-color: rgba(148, 204, 248, 0.65);
+      }
+      button:active {
+        transform: translateY(1px);
+      }
+      button.preset-card {
+        text-align: left;
+        padding: 7px 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      button.preset-card .pc-name {
+        font-size: 12px;
+        font-weight: 600;
+      }
+      button.preset-card .pc-meta {
+        font-size: 10px;
+        color: #96b6d0;
+      }
+      button.active {
+        background: rgba(29, 77, 108, 0.92);
+        border-color: #6bc8f5;
+        color: #ffffff;
+        box-shadow: inset 0 0 0 1px rgba(107, 200, 245, 0.35);
+      }
+      button.active-ef5 {
+        background: rgba(104, 34, 48, 0.92);
+        border-color: #ff7e98;
+        color: #ffffff;
+      }
+      button.primary {
+        background: linear-gradient(135deg, #1b6b88, #194d72);
+        border-color: #66d0f2;
+        font-weight: 600;
+        padding: 9px 10px;
+      }
+      button.danger {
+        background: linear-gradient(135deg, #7c2d3e, #5a2030);
+        border-color: #f3889e;
+        font-weight: 600;
+        padding: 9px 10px;
+      }
+      button.mini {
+        font-size: 11px;
+        padding: 3px 7px;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        margin-bottom: 6px;
+      }
+      .row:last-child {
+        margin-bottom: 0;
+      }
+      .row label {
+        width: 78px;
+        flex: none;
+        font-size: 11px;
+        color: #a9c4da;
+      }
+      .row input[type='range'] {
+        flex: 1;
+        accent-color: #5bc5f2;
+      }
+      .row select {
+        flex: 1;
+        background: #142233;
+        color: #e9f3fb;
+        border: 1px solid rgba(130, 174, 210, 0.36);
+        border-radius: 5px;
+        padding: 4px 6px;
+        font: inherit;
+        font-size: 11px;
+      }
+      .val {
+        width: 72px;
+        flex: none;
+        text-align: right;
+        font-size: 11px;
+        color: #e4f2fd;
+        font-variant-numeric: tabular-nums;
+      }
+      .btn-strip {
+        display: flex;
+        gap: 5px;
+      }
+      .btn-strip button {
+        flex: 1;
+        padding: 4px 4px;
+        font-size: 11px;
+      }
+      .derived-chip {
+        margin-top: 6px;
+        padding: 6px 8px;
+        border-radius: 6px;
+        font-size: 11px;
+        background: rgba(11, 20, 32, 0.78);
+        border: 1px solid rgba(100, 165, 215, 0.2);
+        color: #b7d7ef;
+        line-height: 1.5;
+      }
+      .actions-bar {
+        display: grid;
+        grid-template-columns: 1.35fr 1fr;
+        gap: 6px;
+      }
+      footer {
+        position: fixed;
+        left: 14px;
+        bottom: 14px;
+        z-index: 20;
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+        max-width: 560px;
+      }
+      #status {
+        display: inline-block;
+        padding: 6px 10px;
+        border-radius: 7px;
+        font-size: 12px;
+        color: #d9ecfb;
+      }
+      .cam-nav {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .cam-nav button {
+        font-size: 11px;
+        padding: 5px 9px;
+      }
+      details summary {
+        cursor: pointer;
+        font-size: 11px;
+        color: #9ec5e4;
+        user-select: none;
+      }
+      details[open] summary {
+        margin-bottom: 7px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="stage"></div>
+
+    <aside id="hud" class="glass-card">
+      <div class="hud-title">
+        <h1 style="white-space: nowrap">中国尊 528m · 玻璃龙卷风</h1>
+        <div class="perf-badges">
+          <span class="fps-badge" id="fpsBadge">提交 FPS —</span>
+          <span class="gpu-badge" id="gpuBadge">GPU —</span>
+        </div>
+      </div>
+
+      <div class="pressure-box">
+        <div class="pressure-head">
+          <span id="activeMatLabel">玻璃材质：普通玻璃 (Glass)</span>
+          <span id="pressureRatio">0.0 / 5.0 kPa</span>
+        </div>
+        <div class="pressure-bar-bg">
+          <div class="pressure-bar-fill" id="pressureFill"></div>
+        </div>
+        <div class="pressure-verdict" id="pressureVerdict">加载 9 段中国尊幕墙中…</div>
+      </div>
+
+      <div class="telemetry-grid">
+        <div class="metric">
+          <div class="metric-k">已剥离幕墙</div>
+          <div class="metric-v" id="statPeeled">0</div>
+        </div>
+        <div class="metric">
+          <div class="metric-k">3D 碎玻璃</div>
+          <div class="metric-v" id="statShards">0</div>
+        </div>
+        <div class="metric">
+          <div class="metric-k">求解状态</div>
+          <div class="metric-v" id="statState">待命</div>
+        </div>
+      </div>
+
+      <div class="draw-stats">
+        <div class="draw-stats-head">
+          <span id="frameSerialLabel">等候 GPU 样本</span>
+          <span id="gpuDetailLabel">GPU 0 整卡 —</span>
+        </div>
+        <table class="draw-table">
+          <thead>
+            <tr>
+              <th>通道</th>
+              <th>实绘簇 / 候选簇</th>
+              <th>实绘三角 / 候选三角</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>不透明</td>
+              <td id="drawOpaqueClusters">—</td>
+              <td id="drawOpaqueTris">—</td>
+            </tr>
+            <tr>
+              <td>玻璃</td>
+              <td id="drawGlassClusters">—</td>
+              <td id="drawGlassTris">—</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </aside>
+
+    <aside id="panel" class="glass-card">
+      <div class="section">
+        <div class="section-title">
+          <span>1. 玻璃物理材质预设（Scheme B 绑定）</span>
+          <button type="button" class="mini" id="btnResetMat">恢复默认</button>
+        </div>
+        <div class="preset-grid">
+          <button type="button" class="preset-card active" data-glass-preset="glass">
+            <span class="pc-name">普通玻璃 (Glass)</span>
+            <span class="pc-meta">5.0 kPa · 脆 0.90 · 临界 69m/s</span>
+          </button>
+          <button type="button" class="preset-card" data-glass-preset="temperedGlass">
+            <span class="pc-name">钢化玻璃 (Tempered)</span>
+            <span class="pc-meta">9.0 kPa · 脆 0.98 · 临界 93m/s</span>
+          </button>
+          <button type="button" class="preset-card" data-glass-preset="laminatedGlass">
+            <span class="pc-name">夹胶安全玻璃 (Laminated)</span>
+            <span class="pc-meta">14.0 kPa · 脆 0.32 · 临界 116m/s</span>
+          </button>
+          <button type="button" class="preset-card" data-glass-preset="none">
+            <span class="pc-name">无物理材质 (Opt-in)</span>
+            <span class="pc-meta">未绑定材质 · 不参与物理</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-title">
+          <span>2. 玻璃 6 项通用物理参数（实时热同步 GPU）</span>
+        </div>
+        <div class="row">
+          <label for="pDensity" title="SI 密度 kg/m³：影响质量惯性、空气动力加速与飞升高度">密度 density</label>
+          <input id="pDensity" type="range" min="400" max="8000" step="50" value="2500" />
+          <span class="val" id="vDensity">2500 kg/m³</span>
+        </div>
+        <div class="row">
+          <label for="pStrength" title="等效抗风剥离强度 kPa：决定临界风速与动压门槛">强度 strength</label>
+          <input id="pStrength" type="range" min="1.5" max="30" step="0.5" value="5.0" />
+          <span class="val" id="vStrength">5.0 kPa</span>
+        </div>
+        <div class="row">
+          <label for="pBrittleness" title="脆性 0..1：决定单板碎块数、碎片尺寸与整板残留率">脆性 brittle</label>
+          <input id="pBrittleness" type="range" min="0.05" max="1" step="0.01" value="0.90" />
+          <span class="val" id="vBrittleness">0.90</span>
+        </div>
+        <div class="row">
+          <label for="pRestitution" title="弹性恢复系数 0..0.95：决定玻璃落地弹跳高度">弹性 restit.</label>
+          <input id="pRestitution" type="range" min="0" max="0.9" step="0.02" value="0.34" />
+          <span class="val" id="vRestitution">0.34</span>
+        </div>
+        <div class="row">
+          <label for="pFriction" title="滑行摩擦系数 0..2.0：决定落地刹停距离与休眠速度">摩擦 friction</label>
+          <input id="pFriction" type="range" min="0.05" max="1.8" step="0.02" value="0.45" />
+          <span class="val" id="vFriction">0.45</span>
+        </div>
+        <div class="row">
+          <label for="pFracType" title="断裂模式：radial 放射锐片 / sheet 大片撕裂 / chunk 厚块 / splinter 长条">断裂模式</label>
+          <select id="pFracType">
+            <option value="radial">radial · 放射锐片（普通/钢化玻璃）</option>
+            <option value="sheet">sheet · 大片撕裂（夹胶安全玻璃）</option>
+            <option value="chunk">chunk · 块状崩落</option>
+            <option value="splinter">splinter · 纤维长条</option>
+          </select>
+        </div>
+        <div class="derived-chip" id="derivedChip">派生参数计算中…</div>
+      </div>
+
+      <div class="section">
+        <div class="section-title">
+          <span>3. 龙卷风气象与重力控制</span>
+          <span id="windEfTag" style="color: #79d8ff; font-size: 11px">EF4 · 85 m/s</span>
+        </div>
+        <div class="btn-strip" style="margin-bottom: 8px">
+          <button type="button" data-ef="55">EF2 55</button>
+          <button type="button" data-ef="68">EF3 68</button>
+          <button type="button" data-ef="85" class="active">EF4 85</button>
+          <button type="button" data-ef="105">EF5 105</button>
+          <button type="button" data-ef="125">极强 125</button>
+        </div>
+        <div class="row">
+          <label for="pWindSpeed">切向风速 V</label>
+          <input id="pWindSpeed" type="range" min="45" max="135" step="1" value="85" />
+          <span class="val" id="vWindSpeed">85 m/s</span>
+        </div>
+        <div class="row">
+          <label for="pDetachRatio">总剥离上限</label>
+          <input id="pDetachRatio" type="range" min="10" max="100" step="5" value="90" />
+          <span class="val" id="vDetachRatio">90%</span>
+        </div>
+        <div class="row">
+          <label>重力倍率</label>
+          <div class="btn-strip" style="flex: 1">
+            <button type="button" data-gravity="1" class="active">1.0× 写实</button>
+            <button type="button" data-gravity="1.5">1.5×</button>
+            <button type="button" data-gravity="2">2.0×</button>
+          </div>
+        </div>
+        <details style="margin-top: 6px">
+          <summary>风柱形态、空间位置与 3D 流线调节</summary>
+          <div class="row">
+            <label for="pPosX">位置 X (东)</label>
+            <input id="pPosX" type="range" min="-220" max="220" step="5" value="0" />
+            <span class="val" id="vPosX">0m</span>
+          </div>
+          <div class="row">
+            <label for="pPosY">位置 Y (北)</label>
+            <input id="pPosY" type="range" min="-220" max="220" step="5" value="0" />
+            <span class="val" id="vPosY">0m</span>
+          </div>
+          <div class="row">
+            <label for="pSpread">漏斗扩散</label>
+            <input id="pSpread" type="range" min="0.6" max="2.6" step="0.1" value="1.5" />
+            <span class="val" id="vSpread">1.5×</span>
+          </div>
+          <div class="row">
+            <label for="pCoreR">风眼半径</label>
+            <input id="pCoreR" type="range" min="22" max="95" step="2" value="44" />
+            <span class="val" id="vCoreR">44m</span>
+          </div>
+          <div class="row">
+            <label for="pStreamOn">3D 漩涡流线</label>
+            <input id="pStreamOn" type="checkbox" checked />
+            <span style="font-size: 11px; color: #9ec5e4; flex: 1">绿→黄→红速度着色</span>
+            <button type="button" class="mini" id="btnResetVortex">归中</button>
+          </div>
+        </details>
+      </div>
+
+      <div class="actions-bar">
+        <button type="button" class="primary" id="btnTornado">启动龙卷风</button>
+        <button type="button" id="btnClear">一键复原</button>
+      </div>
+    </aside>
+
+    <footer>
+      <output id="status" class="glass-card">正在初始化 WebGPU 与 9 段中国尊模型…</output>
+      <nav class="cam-nav" aria-label="视角预设">
+        <button type="button" data-cam="overview" class="active">全景 528m</button>
+        <button type="button" data-cam="mid">中段风眼特写</button>
+        <button type="button" data-cam="ground">地面弹跳观察</button>
+        <button type="button" data-cam="orbit">缓慢环绕</button>
+        <button type="button" id="btnBackFull">原综合面板 ↗</button>
+      </nav>
+    </footer>
+
+    <script type="module" src="/glass-tornado/main.js"></script>
+  </body>
+</html>

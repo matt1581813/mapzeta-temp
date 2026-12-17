@@ -1,11 +1,6 @@
 import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
 import type { GpuBufferManager, ManagedBufferBacking } from '../../../gpu/buffers/GpuBufferManager.js';
 import { encodePositionHighLow } from '../../../gpu/coordinates/encodePositionHighLow.js';
-import type { BindGroupLayoutRecord } from '../../../gpu/shaders/BindGroupLayoutCache.js';
-import type { PipelineHandle } from '../../../gpu/shaders/PipelineHandle.js';
-import type { ShaderModuleHandle } from '../../../gpu/shaders/ShaderModuleHandle.js';
-import { createShaderSource } from '../../../gpu/shaders/ShaderSource.js';
-import highLowCode from '../../../gpu/shaderLibrary/translateHighLowRelativeToEye.wgsl';
 import type { ModelViewUniforms } from '../../model/ModelViewUniforms.js';
 import type { NaniteHzbPyramid } from './NaniteHzbPyramid.js';
 import type { NanitePagePool } from './NanitePagePool.js';
@@ -27,12 +22,16 @@ import {
   NANITE_PHASE_COUNT,
   NANITE_VISIBLE_INSTANCE_WORDS,
 } from './NaniteLimits.js';
-import hzbSampleCode from './shaders/naniteHzbSample.wgsl';
-import dispatchCode from './shaders/naniteCullDispatch.wgsl';
-import instanceCullCode from './shaders/naniteInstanceCull.wgsl';
-import nodeCullCode from './shaders/naniteNodeCull.wgsl';
-import clusterCullCode from './shaders/naniteClusterCull.wgsl';
-import hzbBinCode from './shaders/naniteHzbBin.wgsl';
+import {
+  CULL_UNIFORM_SLICE_BYTES,
+  HZB_BIN_UNIFORM_SLICE_BYTES,
+  buildNaniteCullPipelines,
+  createNaniteClusterCullBindGroup,
+  createNaniteCullBaseBindGroups,
+  createNaniteCullPyramidBindGroups,
+  releaseNaniteCullPipelines,
+  type NaniteCullCompiledPipelines,
+} from './NaniteCullPipelinesBuilder.js';
 
 export interface NaniteCullPlane {
   readonly x: number;
@@ -91,9 +90,7 @@ export interface NaniteExplodeCullParams {
 }
 
 const CULL_UNIFORM_STRIDE = 768;
-const CULL_UNIFORM_SLICE_BYTES = 576;
 const HZB_BIN_UNIFORM_STRIDE = 256;
-const HZB_BIN_UNIFORM_SLICE_BYTES = 96;
 const WORK_ARENA_HEADER_WORDS = 32;
 export const NANITE_MAX_OUTLINE_CLUSTERS = 8192;
 const INITIAL_VISIBLE_INSTANCE_CAPACITY = 4096;
@@ -222,29 +219,7 @@ export class NaniteCullPipeline {
     initialNodeQueueCapacity: number,
     initialCandidateCapacity: number,
     hzbStateWords: number,
-    private readonly _resetBothQueuesLayout: BindGroupLayoutRecord,
-    private readonly _resetMainLayout: BindGroupLayoutRecord,
-    private readonly _prepDispatchLayout: BindGroupLayoutRecord,
-    private readonly _instCullLayout: BindGroupLayoutRecord,
-    private readonly _nodeCullLayout: BindGroupLayoutRecord,
-    private readonly _clusterCullLayout: BindGroupLayoutRecord,
-    private readonly _hzbBinLayout: BindGroupLayoutRecord,
-    allocIndirectLayout: BindGroupLayoutRecord,
-    stepLayout: BindGroupLayoutRecord,
-    private readonly _modules: readonly ShaderModuleHandle[],
-    private readonly _resetPostAndPreparePipeline: PipelineHandle<GPUComputePipeline>,
-    private readonly _resetMainPipeline: PipelineHandle<GPUComputePipeline>,
-    private readonly _prepDispatchPipeline: PipelineHandle<GPUComputePipeline>,
-    private readonly _cullInstMainPipeline: PipelineHandle<GPUComputePipeline>,
-    private readonly _seedPostPipeline: PipelineHandle<GPUComputePipeline>,
-    private readonly _nodeCullMainPipeline: PipelineHandle<GPUComputePipeline>,
-    private readonly _nodeCullPostPipeline: PipelineHandle<GPUComputePipeline>,
-    private readonly _clusterCullMainPipeline: PipelineHandle<GPUComputePipeline>,
-    private readonly _postAndGlassCullPipeline: PipelineHandle<GPUComputePipeline>,
-    private readonly _allocPhasePipeline: PipelineHandle<GPUComputePipeline>,
-    private readonly _scatterPhasePipeline: PipelineHandle<GPUComputePipeline>,
-    private readonly _allocPostAndGlassPipeline: PipelineHandle<GPUComputePipeline>,
-    private readonly _scatterPostAndGlassPipeline: PipelineHandle<GPUComputePipeline>,
+    private readonly _compiled: NaniteCullCompiledPipelines,
     cullUniformBacking: ManagedBufferBacking,
     hzbBinUniformBacking: ManagedBufferBacking,
     stepUniformBacking: ManagedBufferBacking,
@@ -296,12 +271,12 @@ export class NaniteCullPipeline {
     const device = backend.device;
     this._allocIndirectBindGroup = device.createBindGroup({
       label: 'nanite bin indirect args group',
-      layout: allocIndirectLayout.layout,
+      layout: _compiled.allocIndirectLayout.layout,
       entries: [{ binding: 0, resource: { buffer: indirectArgsBacking.resource.resource! } }],
     });
     this._resetBothQueuesGroup = device.createBindGroup({
       label: 'nanite reset both node queues',
-      layout: _resetBothQueuesLayout.layout,
+      layout: _compiled.resetBothQueuesLayout.layout,
       entries: [
         { binding: 0, resource: { buffer: nodeQueueABacking.resource.resource! } },
         { binding: 1, resource: { buffer: nodeQueueBBacking.resource.resource! } },
@@ -309,7 +284,7 @@ export class NaniteCullPipeline {
     });
     this._stepUniformGroup = device.createBindGroup({
       label: 'nanite traversal step group',
-      layout: stepLayout.layout,
+      layout: _compiled.stepLayout.layout,
       entries: [
         {
           binding: 0,
@@ -357,8 +332,7 @@ export class NaniteCullPipeline {
     }
 
     const maxBins = options.maxBanks * NANITE_BINS_PER_BANK;
-    const modules: ShaderModuleHandle[] = [];
-    const pipelines: PipelineHandle<GPUComputePipeline>[] = [];
+    let compiled: NaniteCullCompiledPipelines | undefined;
     const backings: ManagedBufferBacking[] = [];
 
     const alloc = (label: string, size: number, usage: GPUBufferUsageFlags): ManagedBufferBacking => {
@@ -373,251 +347,7 @@ export class NaniteCullPipeline {
     };
 
     try {
-      const empty = await backend.bindGroupLayouts.getOrCreate({ entries: [] });
-      const bufEntry = (binding: number, type: GPUBufferBindingType): GPUBindGroupLayoutEntry => ({
-        binding,
-        visibility: 4,
-        buffer: { type },
-      });
-
-      const resetBothQueuesLayout = await backend.bindGroupLayouts.getOrCreate({
-        entries: [bufEntry(0, 'storage'), bufEntry(1, 'storage')],
-      });
-      const stepLayout = await backend.bindGroupLayouts.getOrCreate({
-        entries: [
-          {
-            binding: 0,
-            visibility: 4,
-            buffer: {
-              type: 'uniform',
-              hasDynamicOffset: true,
-              minBindingSize: 16,
-            },
-          },
-        ],
-      });
-      const resetMainGroup2Layout = await backend.bindGroupLayouts.getOrCreate({
-        entries: [bufEntry(0, 'storage'), bufEntry(1, 'storage')],
-      });
-      const prepDispatchLayout = await backend.bindGroupLayouts.getOrCreate({
-        entries: [
-          {
-            binding: 0,
-            visibility: 4,
-            buffer: {
-              type: 'uniform',
-              hasDynamicOffset: true,
-              minBindingSize: CULL_UNIFORM_SLICE_BYTES,
-            },
-          },
-          bufEntry(1, 'read-only-storage'),
-          bufEntry(2, 'storage'),
-          bufEntry(3, 'read-only-storage'),
-        ],
-      });
-      const instCullLayout = await backend.bindGroupLayouts.getOrCreate({
-        entries: [
-          {
-            binding: 0,
-            visibility: 4,
-            buffer: {
-              type: 'uniform',
-              hasDynamicOffset: true,
-              minBindingSize: CULL_UNIFORM_SLICE_BYTES,
-            },
-          },
-          bufEntry(1, 'read-only-storage'),
-          bufEntry(2, 'read-only-storage'),
-          bufEntry(3, 'read-only-storage'),
-          bufEntry(4, 'storage'),
-          bufEntry(5, 'storage'),
-          bufEntry(6, 'storage'),
-          { binding: 7, visibility: 4, texture: { sampleType: 'unfilterable-float' } },
-          bufEntry(8, 'read-only-storage'),
-        ],
-      });
-      const nodeCullLayout = await backend.bindGroupLayouts.getOrCreate({
-        entries: [
-          {
-            binding: 0,
-            visibility: 4,
-            buffer: {
-              type: 'uniform',
-              hasDynamicOffset: true,
-              minBindingSize: CULL_UNIFORM_SLICE_BYTES,
-            },
-          },
-          bufEntry(1, 'read-only-storage'),
-          bufEntry(2, 'storage'),
-          bufEntry(3, 'read-only-storage'),
-          bufEntry(4, 'read-only-storage'),
-          bufEntry(5, 'read-only-storage'),
-          bufEntry(6, 'storage'),
-          bufEntry(7, 'storage'),
-          { binding: 8, visibility: 4, texture: { sampleType: 'unfilterable-float' } },
-          bufEntry(9, 'read-only-storage'),
-        ],
-      });
-      const clusterCullLayout = await backend.bindGroupLayouts.getOrCreate({
-        entries: [
-          {
-            binding: 0,
-            visibility: 4,
-            buffer: {
-              type: 'uniform',
-              hasDynamicOffset: true,
-              minBindingSize: CULL_UNIFORM_SLICE_BYTES,
-            },
-          },
-          bufEntry(1, 'read-only-storage'),
-          bufEntry(2, 'read-only-storage'),
-          bufEntry(3, 'read-only-storage'),
-          bufEntry(4, 'read-only-storage'),
-          bufEntry(5, 'storage'),
-          bufEntry(6, 'storage'),
-          bufEntry(7, 'storage'),
-          { binding: 8, visibility: 4, texture: { sampleType: 'unfilterable-float' } },
-          bufEntry(9, 'read-only-storage'),
-        ],
-      });
-      const hzbBinLayout = await backend.bindGroupLayouts.getOrCreate({
-        entries: [
-          {
-            binding: 0,
-            visibility: 4,
-            buffer: {
-              type: 'uniform',
-              hasDynamicOffset: true,
-              minBindingSize: HZB_BIN_UNIFORM_SLICE_BYTES,
-            },
-          },
-          bufEntry(1, 'read-only-storage'),
-          bufEntry(2, 'read-only-storage'),
-          bufEntry(3, 'storage'),
-          bufEntry(4, 'read-only-storage'),
-          bufEntry(5, 'storage'),
-          bufEntry(6, 'storage'),
-        ],
-      });
-      const allocIndirectLayout = await backend.bindGroupLayouts.getOrCreate({
-        entries: [bufEntry(0, 'storage')],
-      });
-
-      const acquireMod = async (
-        id: string,
-        entryPoints: string[],
-        code: string
-      ): Promise<ShaderModuleHandle> => {
-        const mod = await backend.shaderCompiler.acquireModule({
-          source: await createShaderSource({ id, stage: 'compute', entryPoints, code }),
-        });
-        modules.push(mod);
-        return mod;
-      };
-
-      const dispatchMod = await acquireMod(
-        'naniteUnified.cullDispatch',
-        ['resetMainHeaders', 'resetPostAndPrepare', 'prepareStageDispatches'],
-        dispatchCode
-      );
-      const instCullMod = await acquireMod(
-        'naniteUnified.instanceCull',
-        ['cullInstancesMain', 'seedPostTraversal'],
-        highLowCode + hzbSampleCode + instanceCullCode
-      );
-      const nodeCullMod = await acquireMod(
-        'naniteUnified.nodeCull',
-        ['nodeCullMain', 'nodeCullPost'],
-        hzbSampleCode + nodeCullCode
-      );
-      const clusterCullMod = await acquireMod(
-        'naniteUnified.clusterCull',
-        ['cullClustersMain', 'cullPostAndGlass'],
-        hzbSampleCode + clusterCullCode
-      );
-      const hzbBinMod = await acquireMod(
-        'naniteUnified.hzbBin',
-        ['allocatePhaseBins', 'scatterPhaseBins', 'allocatePostAndGlassBins', 'scatterPostAndGlassBins'],
-        hzbBinCode
-      );
-
-      const acquireComp = async (
-        pl: Awaited<ReturnType<WebGPUBackend['pipelineLayouts']['getOrCreate']>>,
-        module: ShaderModuleHandle,
-        entryPoint: string
-      ): Promise<PipelineHandle<GPUComputePipeline>> => {
-        const p = await backend.pipelineCompiler.acquireCompute({
-          layout: pl,
-          compute: { module, entryPoint },
-        });
-        pipelines.push(p);
-        return p;
-      };
-
-      const resetPostAndPreparePl = await backend.pipelineLayouts.getOrCreate([
-        prepDispatchLayout,
-        resetBothQueuesLayout,
-        empty,
-        empty,
-      ]);
-      const resetMainPl = await backend.pipelineLayouts.getOrCreate([
-        empty,
-        resetBothQueuesLayout,
-        resetMainGroup2Layout,
-        empty,
-      ]);
-      const prepDispatchPl = await backend.pipelineLayouts.getOrCreate([
-        prepDispatchLayout,
-        empty,
-        empty,
-        empty,
-      ]);
-      const instCullPl = await backend.pipelineLayouts.getOrCreate([instCullLayout, empty, empty, empty]);
-      const nodeCullPl = await backend.pipelineLayouts.getOrCreate([
-        nodeCullLayout,
-        stepLayout,
-        empty,
-        empty,
-      ]);
-      const clusterCullPl = await backend.pipelineLayouts.getOrCreate([
-        clusterCullLayout,
-        empty,
-        empty,
-        empty,
-      ]);
-      const allocPhasePl = await backend.pipelineLayouts.getOrCreate([
-        hzbBinLayout,
-        allocIndirectLayout,
-        empty,
-        empty,
-      ]);
-      const scatterPhasePl = await backend.pipelineLayouts.getOrCreate([hzbBinLayout, empty, empty, empty]);
-
-      const resetPostAndPreparePipeline = await acquireComp(
-        resetPostAndPreparePl,
-        dispatchMod,
-        'resetPostAndPrepare'
-      );
-      const resetMainPipeline = await acquireComp(resetMainPl, dispatchMod, 'resetMainHeaders');
-      const prepDispatchPipeline = await acquireComp(prepDispatchPl, dispatchMod, 'prepareStageDispatches');
-      const cullInstMainPipeline = await acquireComp(instCullPl, instCullMod, 'cullInstancesMain');
-      const seedPostPipeline = await acquireComp(instCullPl, instCullMod, 'seedPostTraversal');
-      const nodeCullMainPipeline = await acquireComp(nodeCullPl, nodeCullMod, 'nodeCullMain');
-      const nodeCullPostPipeline = await acquireComp(nodeCullPl, nodeCullMod, 'nodeCullPost');
-      const clusterCullMainPipeline = await acquireComp(clusterCullPl, clusterCullMod, 'cullClustersMain');
-      const postAndGlassCullPipeline = await acquireComp(clusterCullPl, clusterCullMod, 'cullPostAndGlass');
-      const allocPhasePipeline = await acquireComp(allocPhasePl, hzbBinMod, 'allocatePhaseBins');
-      const scatterPhasePipeline = await acquireComp(scatterPhasePl, hzbBinMod, 'scatterPhaseBins');
-      const allocPostAndGlassPipeline = await acquireComp(
-        allocPhasePl,
-        hzbBinMod,
-        'allocatePostAndGlassBins'
-      );
-      const scatterPostAndGlassPipeline = await acquireComp(
-        scatterPhasePl,
-        hzbBinMod,
-        'scatterPostAndGlassBins'
-      );
+      compiled = await buildNaniteCullPipelines(backend);
 
       const hzbStateWords = NANITE_HZB_STATE_HEADER_WORDS + maxBins * NANITE_PHASE_COUNT * 2;
       const arenaWords = _computeArenaWords(
@@ -712,29 +442,7 @@ export class NaniteCullPipeline {
         nodeCap,
         candCap,
         hzbStateWords,
-        resetBothQueuesLayout,
-        resetMainGroup2Layout,
-        prepDispatchLayout,
-        instCullLayout,
-        nodeCullLayout,
-        clusterCullLayout,
-        hzbBinLayout,
-        allocIndirectLayout,
-        stepLayout,
-        modules,
-        resetPostAndPreparePipeline,
-        resetMainPipeline,
-        prepDispatchPipeline,
-        cullInstMainPipeline,
-        seedPostPipeline,
-        nodeCullMainPipeline,
-        nodeCullPostPipeline,
-        clusterCullMainPipeline,
-        postAndGlassCullPipeline,
-        allocPhasePipeline,
-        scatterPhasePipeline,
-        allocPostAndGlassPipeline,
-        scatterPostAndGlassPipeline,
+        compiled,
         cullUniformBacking,
         hzbBinUniformBacking,
         stepUniformBacking,
@@ -750,11 +458,8 @@ export class NaniteCullPipeline {
         depthReadBackings
       );
     } catch (error) {
-      for (const p of pipelines) {
-        backend.pipelineCompiler.release(p);
-      }
-      for (const m of modules) {
-        backend.shaderCompiler.release(m);
+      if (compiled !== undefined) {
+        releaseNaniteCullPipelines(backend, compiled);
       }
       for (const b of backings) {
         manager.releaseBacking(b);
@@ -1049,7 +754,7 @@ export class NaniteCullPipeline {
       this._nodeQueueCapacity = nextNodes;
       this._resetBothQueuesGroup = this.backend.device.createBindGroup({
         label: 'nanite reset both node queues',
-        layout: this._resetBothQueuesLayout.layout,
+        layout: this._compiled.resetBothQueuesLayout.layout,
         entries: [
           { binding: 0, resource: { buffer: nextQueueA.resource.resource! } },
           { binding: 1, resource: { buffer: nextQueueB.resource.resource! } },
@@ -1203,18 +908,18 @@ export class NaniteCullPipeline {
     this._pendingDynamicTraversal = dynamicTraversal;
 
     const pass = encoder.beginComputePass({ label: 'nanite.mainCull' });
-    pass.setPipeline(this._resetMainPipeline.pipeline!);
+    pass.setPipeline(this._compiled.resetMainPipeline.pipeline!);
     pass.setBindGroup(1, this._resetBothQueuesGroup);
     pass.setBindGroup(2, this._resetMainGroup!);
     pass.dispatchWorkgroups(1);
 
-    pass.setPipeline(this._cullInstMainPipeline.pipeline!);
+    pass.setPipeline(this._compiled.cullInstMainPipeline.pipeline!);
     pass.setBindGroup(0, this._instCullGroup!, [0]);
     const sx = Math.min(Math.ceil(activeCount / 64), maxWg);
     const sy = Math.ceil(Math.ceil(activeCount / 64) / sx);
     pass.dispatchWorkgroups(sx, sy);
 
-    pass.setPipeline(this._nodeCullMainPipeline.pipeline!);
+    pass.setPipeline(this._compiled.nodeCullMainPipeline.pipeline!);
     for (let level = 0; level < mainSteps; level++) {
       const aToB = (level & 1) === 0;
       const srcBuf = aToB
@@ -1226,20 +931,20 @@ export class NaniteCullPipeline {
       pass.dispatchWorkgroupsIndirect(srcBuf, level * 64);
     }
 
-    pass.setPipeline(this._prepDispatchPipeline.pipeline!);
+    pass.setPipeline(this._compiled.prepDispatchPipeline.pipeline!);
     pass.setBindGroup(0, this._prepDispatchMainGroup!, [0]);
     pass.dispatchWorkgroups(1);
 
-    pass.setPipeline(this._clusterCullMainPipeline.pipeline!);
+    pass.setPipeline(this._compiled.clusterCullMainPipeline.pipeline!);
     pass.setBindGroup(0, this._clusterCullGroup!, [0]);
     pass.dispatchWorkgroupsIndirect(this.indirectArgsBuffer, dispatchBase);
 
-    pass.setPipeline(this._allocPhasePipeline.pipeline!);
+    pass.setPipeline(this._compiled.allocPhasePipeline.pipeline!);
     pass.setBindGroup(0, this._hzbBinGroup!, [0]);
     pass.setBindGroup(1, this._allocIndirectBindGroup);
     pass.dispatchWorkgroups(Math.ceil(totalBins / 64));
 
-    pass.setPipeline(this._scatterPhasePipeline.pipeline!);
+    pass.setPipeline(this._compiled.scatterPhasePipeline.pipeline!);
     pass.setBindGroup(0, this._hzbBinGroup!, [0]);
     pass.dispatchWorkgroupsIndirect(this.indirectArgsBuffer, dispatchBase + NANITE_INDIRECT_RECORD_BYTES);
     pass.end();
@@ -1317,16 +1022,16 @@ export class NaniteCullPipeline {
     const pass = encoder.beginComputePass({ label: 'nanite.postCullAndGlass' });
     hzb.encodeBuild(pass);
 
-    pass.setPipeline(this._resetPostAndPreparePipeline.pipeline!);
+    pass.setPipeline(this._compiled.resetPostAndPreparePipeline.pipeline!);
     pass.setBindGroup(0, this._prepDispatchMainGroup!, [CULL_UNIFORM_STRIDE]);
     pass.setBindGroup(1, this._resetBothQueuesGroup);
     pass.dispatchWorkgroups(1);
 
-    pass.setPipeline(this._seedPostPipeline.pipeline!);
+    pass.setPipeline(this._compiled.seedPostPipeline.pipeline!);
     pass.setBindGroup(0, this._instCullGroup!, [CULL_UNIFORM_STRIDE]);
     pass.dispatchWorkgroupsIndirect(this.indirectArgsBuffer, dispatchBase + 2 * NANITE_INDIRECT_RECORD_BYTES);
 
-    pass.setPipeline(this._nodeCullPostPipeline.pipeline!);
+    pass.setPipeline(this._compiled.nodeCullPostPipeline.pipeline!);
     for (let level = 0; level < postSteps; level++) {
       const aToB = (level & 1) === 0;
       const srcBuf = aToB
@@ -1338,20 +1043,20 @@ export class NaniteCullPipeline {
       pass.dispatchWorkgroupsIndirect(srcBuf, level * 64);
     }
 
-    pass.setPipeline(this._prepDispatchPipeline.pipeline!);
+    pass.setPipeline(this._compiled.prepDispatchPipeline.pipeline!);
     pass.setBindGroup(0, this._prepDispatchMainGroup!, [CULL_UNIFORM_STRIDE]);
     pass.dispatchWorkgroups(1);
 
-    pass.setPipeline(this._postAndGlassCullPipeline.pipeline!);
+    pass.setPipeline(this._compiled.postAndGlassCullPipeline.pipeline!);
     pass.setBindGroup(0, this._clusterCullGroup!, [CULL_UNIFORM_STRIDE]);
     pass.dispatchWorkgroupsIndirect(this.indirectArgsBuffer, dispatchBase + 3 * NANITE_INDIRECT_RECORD_BYTES);
 
-    pass.setPipeline(this._allocPostAndGlassPipeline.pipeline!);
+    pass.setPipeline(this._compiled.allocPostAndGlassPipeline.pipeline!);
     pass.setBindGroup(0, this._hzbBinGroup!, [HZB_BIN_UNIFORM_STRIDE]);
     pass.setBindGroup(1, this._allocIndirectBindGroup);
     pass.dispatchWorkgroups(binWg);
 
-    pass.setPipeline(this._scatterPostAndGlassPipeline.pipeline!);
+    pass.setPipeline(this._compiled.scatterPostAndGlassPipeline.pipeline!);
     pass.setBindGroup(0, this._hzbBinGroup!, [HZB_BIN_UNIFORM_STRIDE]);
     pass.dispatchWorkgroupsIndirect(this.indirectArgsBuffer, dispatchBase + 5 * NANITE_INDIRECT_RECORD_BYTES);
     pass.end();
@@ -1424,22 +1129,7 @@ export class NaniteCullPipeline {
       slot.encoded = false;
       this._manager.releaseBacking(slot.backing);
     }
-    this.backend.pipelineCompiler.release(this._resetPostAndPreparePipeline);
-    this.backend.pipelineCompiler.release(this._resetMainPipeline);
-    this.backend.pipelineCompiler.release(this._prepDispatchPipeline);
-    this.backend.pipelineCompiler.release(this._cullInstMainPipeline);
-    this.backend.pipelineCompiler.release(this._seedPostPipeline);
-    this.backend.pipelineCompiler.release(this._nodeCullMainPipeline);
-    this.backend.pipelineCompiler.release(this._nodeCullPostPipeline);
-    this.backend.pipelineCompiler.release(this._clusterCullMainPipeline);
-    this.backend.pipelineCompiler.release(this._postAndGlassCullPipeline);
-    this.backend.pipelineCompiler.release(this._allocPhasePipeline);
-    this.backend.pipelineCompiler.release(this._scatterPhasePipeline);
-    this.backend.pipelineCompiler.release(this._allocPostAndGlassPipeline);
-    this.backend.pipelineCompiler.release(this._scatterPostAndGlassPipeline);
-    for (const m of this._modules) {
-      this.backend.shaderCompiler.release(m);
-    }
+    releaseNaniteCullPipelines(this.backend, this._compiled);
   }
 
   private _recomputeArenaOffsets(): void {
@@ -1726,44 +1416,23 @@ export class NaniteCullPipeline {
     };
 
     if (!baseSame || this._resetMainGroup === undefined || this._hzbBinGroup === undefined) {
-      this._resetMainGroup = device.createBindGroup({
-        label: 'nanite reset main headers',
-        layout: this._resetMainLayout.layout,
-        entries: [
-          { binding: 0, resource: { buffer: this.workArenaBuffer } },
-          { binding: 1, resource: { buffer: this._visibleInstancesBacking.resource.resource! } },
-        ],
-      });
-      this._prepDispatchMainGroup = device.createBindGroup({
-        label: 'nanite prep stage dispatch',
-        layout: this._prepDispatchLayout.layout,
-        entries: [
-          { binding: 0, resource: cullUniformEntry },
-          { binding: 1, resource: { buffer: this.workArenaBuffer } },
-          { binding: 2, resource: { buffer: this.indirectArgsBuffer } },
-          { binding: 3, resource: { buffer: this.hzbStateBuffer } },
-        ],
-      });
-      this._hzbBinGroup = device.createBindGroup({
-        label: 'nanite hzb bin scatter group',
-        layout: this._hzbBinLayout.layout,
-        entries: [
-          {
-            binding: 0,
-            resource: {
-              buffer: this._hzbBinUniformBacking.resource.resource!,
-              offset: 0,
-              size: HZB_BIN_UNIFORM_SLICE_BYTES,
-            },
-          },
-          { binding: 1, resource: { buffer: pool.clusterDirectoryBuffer } },
-          { binding: 2, resource: { buffer: scene.instancesBuffer } },
-          { binding: 3, resource: { buffer: this.hzbStateBuffer } },
-          { binding: 4, resource: { buffer: this.workArenaBuffer } },
-          { binding: 5, resource: { buffer: this.binWordsBuffer } },
-          { binding: 6, resource: { buffer: this.binnedRefsBuffer } },
-        ],
-      });
+      const baseGroups = createNaniteCullBaseBindGroups(
+        device,
+        this._compiled,
+        cullUniformEntry,
+        this._hzbBinUniformBacking.resource.resource!,
+        this.workArenaBuffer,
+        this._visibleInstancesBacking.resource.resource!,
+        this.indirectArgsBuffer,
+        this.hzbStateBuffer,
+        pool.clusterDirectoryBuffer,
+        scene.instancesBuffer,
+        this.binWordsBuffer,
+        this.binnedRefsBuffer
+      );
+      this._resetMainGroup = baseGroups.resetMainGroup;
+      this._prepDispatchMainGroup = baseGroups.prepDispatchMainGroup;
+      this._hzbBinGroup = baseGroups.hzbBinGroup;
 
       this._instCullGroup = undefined;
       this._nodeCullABGroup = undefined;
@@ -1784,68 +1453,44 @@ export class NaniteCullPipeline {
       this._nodeCullABGroup === undefined ||
       this._nodeCullBAGroup === undefined
     ) {
-      const visInstBuf = this._visibleInstancesBacking.resource.resource!;
-      const qA = this._nodeQueueABacking.resource.resource!;
-      const qB = this._nodeQueueBBacking.resource.resource!;
-
-      this._instCullGroup = device.createBindGroup({
-        label: 'nanite instance cull group',
-        layout: this._instCullLayout.layout,
-        entries: [
-          { binding: 0, resource: cullUniformEntry },
-          { binding: 1, resource: { buffer: scene.instanceCullsBuffer } },
-          { binding: 2, resource: { buffer: scene.staticSceneBuffer } },
-          { binding: 3, resource: { buffer: scene.transformsBuffer } },
-          { binding: 4, resource: { buffer: visInstBuf } },
-          { binding: 5, resource: { buffer: qA } },
-          { binding: 6, resource: { buffer: this.workArenaBuffer } },
-          { binding: 7, resource: pyramidView },
-          { binding: 8, resource: { buffer: scene.dynNodeBoundsBuffer } },
-        ],
-      });
-
-      const makeNodeGroup = (inQueue: GPUBuffer, outQueue: GPUBuffer, label: string) =>
-        device.createBindGroup({
-          label,
-          layout: this._nodeCullLayout.layout,
-          entries: [
-            { binding: 0, resource: cullUniformEntry },
-            { binding: 1, resource: { buffer: inQueue } },
-            { binding: 2, resource: { buffer: outQueue } },
-            { binding: 3, resource: { buffer: visInstBuf } },
-            { binding: 4, resource: { buffer: scene.staticSceneBuffer } },
-            { binding: 5, resource: { buffer: scene.residencyBuffer } },
-            { binding: 6, resource: { buffer: this.workArenaBuffer } },
-            { binding: 7, resource: { buffer: scene.selectionStateBuffer } },
-            { binding: 8, resource: pyramidView },
-            { binding: 9, resource: { buffer: scene.dynNodeBoundsBuffer } },
-          ],
-        });
-
-      this._nodeCullABGroup = makeNodeGroup(qA, qB, 'nanite node cull A->B');
-      this._nodeCullBAGroup = makeNodeGroup(qB, qA, 'nanite node cull B->A');
+      const pyrGroups = createNaniteCullPyramidBindGroups(
+        device,
+        this._compiled,
+        cullUniformEntry,
+        scene.instanceCullsBuffer,
+        scene.staticSceneBuffer,
+        scene.transformsBuffer,
+        scene.residencyBuffer,
+        scene.selectionStateBuffer,
+        scene.dynNodeBoundsBuffer,
+        this._visibleInstancesBacking.resource.resource!,
+        this._nodeQueueABacking.resource.resource!,
+        this._nodeQueueBBacking.resource.resource!,
+        this.workArenaBuffer,
+        pyramidView
+      );
+      this._instCullGroup = pyrGroups.instCullGroup;
+      this._nodeCullABGroup = pyrGroups.nodeCullABGroup;
+      this._nodeCullBAGroup = pyrGroups.nodeCullBAGroup;
       this._clusterCullGroup = undefined;
       this._cachedPyramidView = pyramidView;
     }
 
     if (this._clusterCullGroup === undefined || this._cachedStyleArena !== styleArena) {
-      const visInstBuf = this._visibleInstancesBacking.resource.resource!;
-      this._clusterCullGroup = device.createBindGroup({
-        label: 'nanite cluster cull group',
-        layout: this._clusterCullLayout.layout,
-        entries: [
-          { binding: 0, resource: cullUniformEntry },
-          { binding: 1, resource: { buffer: visInstBuf } },
-          { binding: 2, resource: { buffer: scene.staticSceneBuffer } },
-          { binding: 3, resource: { buffer: scene.residencyBuffer } },
-          { binding: 4, resource: { buffer: pool.clusterDirectoryBuffer } },
-          { binding: 5, resource: { buffer: this.workArenaBuffer } },
-          { binding: 6, resource: { buffer: this.hzbStateBuffer } },
-          { binding: 7, resource: { buffer: scene.selectionStateBuffer } },
-          { binding: 8, resource: pyramidView },
-          { binding: 9, resource: { buffer: styleArena } },
-        ],
-      });
+      this._clusterCullGroup = createNaniteClusterCullBindGroup(
+        device,
+        this._compiled,
+        cullUniformEntry,
+        this._visibleInstancesBacking.resource.resource!,
+        scene.staticSceneBuffer,
+        scene.residencyBuffer,
+        pool.clusterDirectoryBuffer,
+        this.workArenaBuffer,
+        this.hzbStateBuffer,
+        scene.selectionStateBuffer,
+        pyramidView,
+        styleArena
+      );
       this._cachedStyleArena = styleArena;
     }
   }

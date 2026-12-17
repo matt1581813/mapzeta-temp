@@ -12,6 +12,9 @@ import highLowCode from '../../../gpu/shaderLibrary/translateHighLowRelativeToEy
 import nativeGlassOitInsertCode from '../../../gpu/shaderLibrary/nativeGlassOitInsert.wgsl';
 import glassCollectCode from '../shaders/nativeGlassCollect.wgsl';
 import featureStyleCode from './shaders/naniteFeatureStyle.wgsl';
+import clusterAbiCode from './shaders/common/naniteClusterAbi.wgsl';
+import clusterDecodeCode from './shaders/common/naniteClusterDecode.wgsl';
+import archLightingCode from './shaders/common/naniteArchLighting.wgsl';
 import pickCode from './shaders/naniteClusterPick.wgsl';
 import rasterCode from './shaders/naniteClusterRaster.wgsl';
 import type { NanitePagePool } from './NanitePagePool.js';
@@ -133,12 +136,15 @@ export class NaniteRasterPass {
         empty,
       ]);
 
+      const assembledRasterCode =
+        `${highLowCode}\n${clusterAbiCode}\n${clusterDecodeCode}\n${archLightingCode}\n` +
+        `${featureStyleCode}\n${rasterCode}`;
       const vertex = await backend.shaderCompiler.acquireModule({
         source: await createShaderSource({
           id: 'naniteUnified.raster.vertex',
           stage: 'vertex',
           entryPoints: ['drawCluster', 'drawTemporalCluster'],
-          code: highLowCode + featureStyleCode + rasterCode,
+          code: assembledRasterCode,
         }),
       });
       modules.push(vertex);
@@ -148,7 +154,7 @@ export class NaniteRasterPass {
           id: 'naniteUnified.raster.fragment',
           stage: 'fragment',
           entryPoints: ['shadeCluster', 'shadeTemporalCluster'],
-          code: highLowCode + featureStyleCode + rasterCode,
+          code: assembledRasterCode,
         }),
       });
       modules.push(fragment);
@@ -584,7 +590,9 @@ export class NaniteRasterPass {
     });
     const module = device.createShaderModule({
       label: 'nanite unified cluster pick',
-      code: highLowCode + featureStyleCode + rasterCode + pickCode,
+      code:
+        `${highLowCode}\n${clusterAbiCode}\n${clusterDecodeCode}\n${archLightingCode}\n` +
+        `${featureStyleCode}\n${rasterCode}\n${pickCode}`,
     });
     for (const primitive of SURFACE_MODES) {
       this._pickGpuPipelines.push(

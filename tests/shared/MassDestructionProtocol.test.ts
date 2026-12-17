@@ -11,7 +11,7 @@ import { readFeatureTransformProgramOptions } from '../../src/shared/protocol/Fe
 import {
   assembleFeatureTransformShader,
   validateUserFeatureWgsl,
-} from '../../src/render/features/virtualGeometry/unified/FeatureTransformShaderCompiler.js';
+} from '../../src/render/features/featureTransform/FeatureTransformShaderCompiler.js';
 import {
   buildSharpGlassShardTemplates,
   GPU_SHATTER_MAX_SHARDS,
@@ -124,6 +124,8 @@ test('buildMassDestructionUniforms constructs an orthonormal ENU basis and patch
     materialRestitution: 0.38,
     materialFriction: 0.42,
     materialSlot: 1,
+    materialDensityTons: 2.5,
+    materialDragScale: 1.14,
   });
   const updated = patchMassDestructionUniforms(uniforms, opts.effect, patch);
   assert.equal(updated.simControl[3], 0);
@@ -135,6 +137,8 @@ test('buildMassDestructionUniforms constructs an orthonormal ENU basis and patch
   assert.equal(updated.vortexGeom[0], 0);
   assert.deepEqual(updated.streamlineSpec, [720, 2.1, 0.62, 1.6]);
   assert.equal(updated.streamlineColor[0], 35);
+  assert.equal(updated.streamlineColor[3], 1.14);
+  assert.equal(updated.shatterSpec[3], 2.5);
   assert.deepEqual(updated.materialPhys, [1.8, 0.38, 0.42, 1]);
 });
 

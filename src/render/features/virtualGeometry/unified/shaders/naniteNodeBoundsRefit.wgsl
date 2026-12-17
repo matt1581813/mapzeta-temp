@@ -17,10 +17,7 @@ struct RefitParams {
 @group(0) @binding(5) var<storage, read> leafEdges: array<u32>;
 @group(0) @binding(6) var<storage, read_write> dynNodeBounds: array<f32>;
 
-fn orderedU32ToFloat(o: u32) -> f32 {
-  let u = select(~o, o & 0x7fffffffu, (o & 0x80000000u) != 0u);
-  return bitcast<f32>(u);
-}
+// mzOrderedU32ToFloat is prepended from render/gpu/shaderLibrary/featureTransformMath.wgsl.
 
 fn sFloat(wordIdx: u32) -> f32 {
   return bitcast<f32>(staticScene[wordIdx]);
@@ -86,14 +83,14 @@ fn refitLeafNodeBounds(@builtin(global_invocation_id) gid: vec3u) {
     let bBase = localId * 8u;
     if (featureBounds[bBase + 7u] != 0u) {
       let fMin = vec3f(
-        orderedU32ToFloat(featureBounds[bBase]),
-        orderedU32ToFloat(featureBounds[bBase + 1u]),
-        orderedU32ToFloat(featureBounds[bBase + 2u])
+        mzOrderedU32ToFloat(featureBounds[bBase]),
+        mzOrderedU32ToFloat(featureBounds[bBase + 1u]),
+        mzOrderedU32ToFloat(featureBounds[bBase + 2u])
       );
       let fMax = vec3f(
-        orderedU32ToFloat(featureBounds[bBase + 3u]),
-        orderedU32ToFloat(featureBounds[bBase + 4u]),
-        orderedU32ToFloat(featureBounds[bBase + 5u])
+        mzOrderedU32ToFloat(featureBounds[bBase + 3u]),
+        mzOrderedU32ToFloat(featureBounds[bBase + 4u]),
+        mzOrderedU32ToFloat(featureBounds[bBase + 5u])
       );
       let clippedLo = max(lo, fMin);
       let clippedHi = min(hi, fMax);

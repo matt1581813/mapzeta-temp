@@ -24,21 +24,7 @@ struct FractureSimParams {
   countsCfg: vec4u,
 }
 
-struct FracturePieceInit {
-  // xyz: initial ENU centroid, w: mass
-  centroidMass: vec4f,
-  // xyz: half extents in ENU meters, w: collision radius
-  extentsRad: vec4f,
-  // xyz: ENU up direction (unit), w: ground plane offset dot(groundPt, up)
-  upGround: vec4f,
-  // x: restitution, y: friction, z: gravityScale, w: bitcast<f32>(aliveFlags: bit0=alive, bit1=glass)
-  materialCfg: vec4f,
-  // x: quadratic aeroDragK (1/m), y: linearDamping, z: angularDamping, w: bornSimSec
-  aeroCfg: vec4f,
-  // x: fractureId, y: materialCode, z: pad, w: pad
-  ownerInfo: vec4u,
-}
-
+// FracturePieceInit and mzQuatPosToRigidRows are prepended from fractureCommon.wgsl.
 struct GpuPhysicsField {
   // x: kind (1=radialBlast, 2=vortex, 3=wind, 4=gravityWell), y: falloff (0=none,1=lin,2=quad,3=smooth),
   // z: oneShot (0 or 1), w: angularStrength
@@ -111,19 +97,10 @@ var<workgroup> wgAwakeCount: atomic<u32>;
 fn writeRigidMatrix(matSlot: u32, pieceIdx: u32, q: vec4f, pos: vec3f) {
   let maxPieces = simParams.layoutInfo.y;
   let base = (matSlot * maxPieces + pieceIdx) * 3u;
-  let xx = q.x * q.x;
-  let yy = q.y * q.y;
-  let zz = q.z * q.z;
-  let xy = q.x * q.y;
-  let xz = q.x * q.z;
-  let yz = q.y * q.z;
-  let wx = q.w * q.x;
-  let wy = q.w * q.y;
-  let wz = q.w * q.z;
-
-  pieceMats[base] = vec4f(1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy), pos.x);
-  pieceMats[base + 1u] = vec4f(2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx), pos.y);
-  pieceMats[base + 2u] = vec4f(2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy), pos.z);
+  let rows = mzQuatPosToRigidRows(q, pos);
+  pieceMats[base] = rows[0];
+  pieceMats[base + 1u] = rows[1];
+  pieceMats[base + 2u] = rows[2];
 }
 
 fn copyRigidMatrix(srcSlot: u32, dstSlot: u32, pieceIdx: u32) {

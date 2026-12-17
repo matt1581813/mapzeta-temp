@@ -29,19 +29,7 @@ fn safeWordAt(address: u32) -> u32 {
   return result;
 }
 
-fn writeBitsAtomic(baseWord: u32, bitOffset: u32, bitWidth: u32, rawValue: u32) {
-  if (bitWidth == 0u) {
-    return;
-  }
-  let mask = (1u << bitWidth) - 1u;
-  let value = rawValue & mask;
-  let wordIdx = baseWord + (bitOffset >> 5u);
-  let shift = bitOffset & 31u;
-  atomicOr(&dstBank[wordIdx], value << shift);
-  if (shift + bitWidth > 32u) {
-    atomicOr(&dstBank[wordIdx + 1u], value >> (32u - shift));
-  }
-}
+// writeBitsAtomic is prepended from common/nanitePageBitsAtomic.wgsl.
 
 @compute @workgroup_size(256)
 fn transcodeIndependent(

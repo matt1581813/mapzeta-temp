@@ -25,84 +25,10 @@ struct FeatureTransformParams {
 @group(0) @binding(3) var<storage, read> manualOverrides: array<u32>;
 @group(0) @binding(4) var<storage, read_write> featureStyleArena: array<u32>;
 
-struct Affine3x4 {
-  r0: vec4f,
-  r1: vec4f,
-  r2: vec4f,
-}
+// pcgHash/hashVec3Signed and _mz_Affine3x4/mzOrderedU32ToFloat/axisAngleMat3/eulerXyzMat3/_mz_*Affine
+// are prepended from render/gpu/shaderLibrary/{pcgHash,featureTransformMath}.wgsl.
 
-fn orderedU32ToFloat(u: u32) -> f32 {
-  let raw = select(~u, u & 0x7fffffffu, (u & 0x80000000u) != 0u);
-  return bitcast<f32>(raw);
-}
-
-// pcgHash / hash01 / hashVec3Signed are prepended from render/gpu/shaderLibrary/pcgHash.wgsl.
-
-fn identityAffine() -> Affine3x4 {
-  return Affine3x4(
-    vec4f(1.0, 0.0, 0.0, 0.0),
-    vec4f(0.0, 1.0, 0.0, 0.0),
-    vec4f(0.0, 0.0, 1.0, 0.0)
-  );
-}
-
-fn axisAngleMat3(axisIn: vec3f, angle: f32) -> mat3x3f {
-  let len = length(axisIn);
-  if (len < 1e-6 || abs(angle) < 1e-6) {
-    return mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));
-  }
-  let a = axisIn / len;
-  let s = sin(angle);
-  let c = cos(angle);
-  let t = 1.0 - c;
-  // Column-major mat3x3f; rows are read via transpose or row vectors directly
-  return mat3x3f(
-    vec3f(t * a.x * a.x + c, t * a.x * a.y + s * a.z, t * a.x * a.z - s * a.y),
-    vec3f(t * a.x * a.y - s * a.z, t * a.y * a.y + c, t * a.y * a.z + s * a.x),
-    vec3f(t * a.x * a.z + s * a.y, t * a.y * a.z - s * a.x, t * a.z * a.z + c)
-  );
-}
-
-fn eulerXyzMat3(rot: vec3f) -> mat3x3f {
-  let cx = cos(rot.x);
-  let sx = sin(rot.x);
-  let cy = cos(rot.y);
-  let sy = sin(rot.y);
-  let cz = cos(rot.z);
-  let sz = sin(rot.z);
-  let rx = mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, cx, sx), vec3f(0.0, -sx, cx));
-  let ry = mat3x3f(vec3f(cy, 0.0, -sy), vec3f(0.0, 1.0, 0.0), vec3f(sy, 0.0, cy));
-  let rz = mat3x3f(vec3f(cz, sz, 0.0), vec3f(-sz, cz, 0.0), vec3f(0.0, 0.0, 1.0));
-  return rz * ry * rx;
-}
-
-fn buildPivotAffine(rotMat: mat3x3f, scaleVec: vec3f, translation: vec3f, pivot: vec3f) -> Affine3x4 {
-  let c0 = rotMat[0] * scaleVec.x;
-  let c1 = rotMat[1] * scaleVec.y;
-  let c2 = rotMat[2] * scaleVec.z;
-  let r0 = vec3f(c0.x, c1.x, c2.x);
-  let r1 = vec3f(c0.y, c1.y, c2.y);
-  let r2 = vec3f(c0.z, c1.z, c2.z);
-  let t = translation + pivot - vec3f(dot(r0, pivot), dot(r1, pivot), dot(r2, pivot));
-  return Affine3x4(vec4f(r0, t.x), vec4f(r1, t.y), vec4f(r2, t.z));
-}
-
-fn mulAffine(a: Affine3x4, b: Affine3x4) -> Affine3x4 {
-  let bc0 = vec3f(b.r0.x, b.r1.x, b.r2.x);
-  let bc1 = vec3f(b.r0.y, b.r1.y, b.r2.y);
-  let bc2 = vec3f(b.r0.z, b.r1.z, b.r2.z);
-  let bt = vec3f(b.r0.w, b.r1.w, b.r2.w);
-  let a0 = a.r0.xyz;
-  let a1 = a.r1.xyz;
-  let a2 = a.r2.xyz;
-  return Affine3x4(
-    vec4f(dot(a0, bc0), dot(a0, bc1), dot(a0, bc2), dot(a0, bt) + a.r0.w),
-    vec4f(dot(a1, bc0), dot(a1, bc1), dot(a1, bc2), dot(a1, bt) + a.r1.w),
-    vec4f(dot(a2, bc0), dot(a2, bc1), dot(a2, bc2), dot(a2, bt) + a.r2.w)
-  );
-}
-
-fn writeAffineSlot(wordOffset: u32, m: Affine3x4) {
+fn writeAffineSlot(wordOffset: u32, m: _mz_Affine3x4) {
   featureStyleArena[wordOffset] = bitcast<u32>(m.r0.x);
   featureStyleArena[wordOffset + 1u] = bitcast<u32>(m.r0.y);
   featureStyleArena[wordOffset + 2u] = bitcast<u32>(m.r0.z);
@@ -149,14 +75,14 @@ fn computeFeatureTransforms(@builtin(global_invocation_id) gid: vec3u) {
     let bBase = localId * 8u;
     if (featureBounds[bBase + 7u] != 0u) {
       let bMin = vec3f(
-        orderedU32ToFloat(featureBounds[bBase]),
-        orderedU32ToFloat(featureBounds[bBase + 1u]),
-        orderedU32ToFloat(featureBounds[bBase + 2u])
+        mzOrderedU32ToFloat(featureBounds[bBase]),
+        mzOrderedU32ToFloat(featureBounds[bBase + 1u]),
+        mzOrderedU32ToFloat(featureBounds[bBase + 2u])
       );
       let bMax = vec3f(
-        orderedU32ToFloat(featureBounds[bBase + 3u]),
-        orderedU32ToFloat(featureBounds[bBase + 4u]),
-        orderedU32ToFloat(featureBounds[bBase + 5u])
+        mzOrderedU32ToFloat(featureBounds[bBase + 3u]),
+        mzOrderedU32ToFloat(featureBounds[bBase + 4u]),
+        mzOrderedU32ToFloat(featureBounds[bBase + 5u])
       );
       pivotLocal = 0.5 * (bMin + bMax);
       let candidateComp = featureBounds[bBase + 6u];
@@ -181,7 +107,7 @@ fn computeFeatureTransforms(@builtin(global_invocation_id) gid: vec3u) {
   }
 
   // 2. Compute GPU explode affine matrix in world meters, then conjugate back to local space via invM.
-  var mFinal = identityAffine();
+  var mFinal = _mz_identityAffine();
   let progress = tp.explode0.x;
   let radius = tp.explode0.y;
   if (explodeEnabled && progress > 1e-5) {
@@ -240,7 +166,7 @@ fn computeFeatureTransforms(@builtin(global_invocation_id) gid: vec3u) {
     let r1 = vec3f(linearLocal[0].y, linearLocal[1].y, linearLocal[2].y);
     let r2 = vec3f(linearLocal[0].z, linearLocal[1].z, linearLocal[2].z);
     let tLocal = dispLocal + pivotLocal - vec3f(dot(r0, pivotLocal), dot(r1, pivotLocal), dot(r2, pivotLocal));
-    mFinal = Affine3x4(vec4f(r0, tLocal.x), vec4f(r1, tLocal.y), vec4f(r2, tLocal.z));
+    mFinal = _mz_Affine3x4(vec4f(r0, tLocal.x), vec4f(r1, tLocal.y), vec4f(r2, tLocal.z));
   }
 
   // 3. Optional per-feature explicit manual override (matrix or TRS around GPU centroid), composed on GPU.
@@ -249,9 +175,9 @@ fn computeFeatureTransforms(@builtin(global_invocation_id) gid: vec3u) {
     if (recOff != 0u) {
       let kind = manualOverrides[recOff];
       let mFlags = manualOverrides[recOff + 1u];
-      var mManual = identityAffine();
+      var mManual = _mz_identityAffine();
       if (kind == 0u) {
-        mManual = Affine3x4(
+        mManual = _mz_Affine3x4(
           vec4f(
             bitcast<f32>(manualOverrides[recOff + 4u]),
             bitcast<f32>(manualOverrides[recOff + 5u]),
@@ -295,9 +221,9 @@ fn computeFeatureTransforms(@builtin(global_invocation_id) gid: vec3u) {
             bitcast<f32>(manualOverrides[recOff + 15u])
           );
         }
-        mManual = buildPivotAffine(eulerXyzMat3(rot), sc, tr, mp);
+        mManual = _mz_buildPivotAffine(eulerXyzMat3(rot), sc, tr, mp);
       }
-      mFinal = mulAffine(mFinal, mManual);
+      mFinal = _mz_mulAffine(mFinal, mManual);
     }
   }
 

@@ -7,24 +7,7 @@ struct HzbParams {
   hzbDims: array<vec4u, 4>,
 }
 
-struct ClusterRecord {
-  aabbMin: vec3f,
-  chunkWordOffset: u32,
-  aabbMax: vec3f,
-  packedBankCounts: u32,
-  ownerPageSlot: u32,
-  pageLocalCluster: u32,
-  reserved0: u32,
-  reserved1: u32,
-}
-
-struct InstanceRecord {
-  color: vec4f,
-  anchorHigh: vec4f,
-  anchorLow: vec4f,
-  info: vec4u,
-}
-
+// ClusterRecord/InstanceRecord from naniteClusterAbi.wgsl; computeLinearDispatch64 from naniteCullAbi.wgsl.
 struct WorkArenaRead {
   header: array<u32, 32>,
   data: array<u32>,
@@ -38,16 +21,6 @@ struct WorkArenaRead {
 @group(0) @binding(5) var<storage, read_write> binWords: array<u32>;
 @group(0) @binding(6) var<storage, read_write> binnedRefs: array<vec2u>;
 @group(1) @binding(0) var<storage, read_write> indirectArgs: array<u32>;
-
-fn dispatchDims(count: u32, maxWgDim: u32) -> vec4u {
-  let groups = (count + 63u) >> 6u;
-  if (groups == 0u) {
-    return vec4u(0u, 0u, 1u, 0u);
-  }
-  let wx = min(groups, maxWgDim);
-  let wy = (groups + wx - 1u) / wx;
-  return vec4u(wx, wy, 1u, 0u);
-}
 
 fn writeDispatchSlot(slotOffset: u32, dims: vec4u) {
   let word = hzbParams.info0.y * 12u + slotOffset * 4u;
@@ -135,7 +108,7 @@ fn allocatePhaseBins(
     if (phase == 0u) {
       let mainCount = min(atomicLoad(&phaseHzbState[0u]), maxVisible);
       atomicStore(&phaseHzbState[0u], mainCount);
-      writeDispatchSlot(1u, dispatchDims(mainCount, maxWgDim));
+      writeDispatchSlot(1u, computeLinearDispatch64(mainCount, maxWgDim));
       let outlineCount = min(atomicLoad(&phaseHzbState[6u]), 8192u);
       atomicStore(&phaseHzbState[6u], outlineCount);
       writeDispatchSlot(12u, vec4u(384u, outlineCount, 0u, 0u));
@@ -143,8 +116,8 @@ fn allocatePhaseBins(
       let postCount = min(atomicLoad(&phaseHzbState[3u]), maxVisible);
       atomicStore(&phaseHzbState[3u], postCount);
       let glassCount = min(atomicLoad(&phaseHzbState[2u]), maxVisible);
-      writeDispatchSlot(4u, dispatchDims(glassCount, maxWgDim));
-      writeDispatchSlot(5u, dispatchDims(postCount, maxWgDim));
+      writeDispatchSlot(4u, computeLinearDispatch64(glassCount, maxWgDim));
+      writeDispatchSlot(5u, computeLinearDispatch64(postCount, maxWgDim));
       for (var d = 0u; d < 4u; d++) {
         let dims = select(vec4u(0u, 0u, 1u, 0u), hzbParams.hzbDims[d], postCount > 0u);
         writeDispatchSlot(6u + d, dims);
@@ -152,7 +125,7 @@ fn allocatePhaseBins(
     } else {
       let glassAccepted = min(atomicLoad(&phaseHzbState[4u]), maxVisible);
       atomicStore(&phaseHzbState[4u], glassAccepted);
-      writeDispatchSlot(10u, dispatchDims(glassAccepted, maxWgDim));
+      writeDispatchSlot(10u, computeLinearDispatch64(glassAccepted, maxWgDim));
     }
   }
 
@@ -200,7 +173,7 @@ fn allocatePostAndGlassBins(
       glassAccepted = min(atomicLoad(&phaseHzbState[4u]), maxVisible);
       atomicStore(&phaseHzbState[4u], glassAccepted);
     }
-    writeDispatchSlot(5u, dispatchDims(postCount + glassAccepted, maxWgDim));
+    writeDispatchSlot(5u, computeLinearDispatch64(postCount + glassAccepted, maxWgDim));
     for (var d = 0u; d < 4u; d++) {
       let dims = select(vec4u(0u, 0u, 1u, 0u), hzbParams.hzbDims[d], postCount > 0u);
       writeDispatchSlot(6u + d, dims);

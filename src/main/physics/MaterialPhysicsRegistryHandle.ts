@@ -2,7 +2,6 @@ import type { SceneWorkerClient } from '../bridge/SceneWorkerClient.js';
 import {
   DestructionMaterialStore,
   RIGID_BODY_PHYSICS_DOMAIN,
-  isValidDestructionMaterialId,
   readDestructionMaterialBindingTarget,
   type BuiltinDestructionMaterialId,
   type DestructionMaterialBindingRule,
@@ -25,7 +24,6 @@ import {
   type MaterialPhysicsDomainHandle,
   type MaterialPhysicsDomainInfo,
   type MaterialPhysicsDomainRegistration,
-  type MaterialPhysicsDomainSyncState,
   type MaterialPhysicsListFilter,
   type MaterialPhysicsPatch,
   type MaterialPhysicsRef,
@@ -35,64 +33,22 @@ import {
   type ModelMaterialPhysicsSnapshot,
   type NormalizedMaterialPhysicsRef,
 } from '../../shared/physics/MaterialPhysicsProtocol.js';
+import {
+  bindingKey,
+  clearCustomDomainBindings,
+  createCustomDomainRuntime,
+  makeClassInlineId,
+  makeModelInlineId,
+  registerInCustomDomain,
+  removeInCustomDomain,
+  resetCustomDomain,
+  syncCustomDomain,
+  updateInCustomDomain,
+  validateDomainRegistrationInput,
+  type CustomDomainRuntime,
+} from './CustomMaterialDomainRuntime.js';
 
 export type MaterialPhysicsChangeListener = (event: DestructionMaterialChangeEvent) => void;
-
-function _hashKeyHex(text: string): string {
-  let h = 2166136261 >>> 0;
-  for (let i = 0; i < text.length; i++) {
-    h ^= text.charCodeAt(i);
-    h = Math.imul(h, 16777619) >>> 0;
-  }
-  return h.toString(16).padStart(8, '0');
-}
-
-function _makeModelInlineId(domain: string, modelId: number, suffix: string): DestructionMaterialId {
-  const domPrefix = domain === RIGID_BODY_PHYSICS_DOMAIN ? 'rb' : _hashKeyHex(domain).slice(0, 6);
-  const raw = `mp_${domPrefix}_m${modelId}_${suffix}`;
-  if (raw.length <= 64) {
-    return raw;
-  }
-  return `mp_${domPrefix}_m${modelId}_h${_hashKeyHex(suffix)}`;
-}
-
-function _makeClassInlineId(domain: string, materialClass: 'translucent' | 'opaque'): DestructionMaterialId {
-  const domPrefix = domain === RIGID_BODY_PHYSICS_DOMAIN ? 'rb' : _hashKeyHex(domain).slice(0, 6);
-  return `mp_${domPrefix}_cls_${materialClass}`;
-}
-
-function _bindingKey(target: DestructionMaterialBindingTarget): string {
-  if (target.kind === 'feature') {
-    return `feature:${target.modelId}:${target.featureId.toString()}`;
-  }
-  if (target.kind === 'component') {
-    return `component:${target.modelId}:${target.component}`;
-  }
-  if (target.kind === 'model') {
-    return `model:${target.modelId}`;
-  }
-  return target.modelId === undefined
-    ? `class:*:${target.materialClass}`
-    : `class:${target.modelId}:${target.materialClass}`;
-}
-
-interface CustomDomainRuntime {
-  readonly domain: MaterialPhysicsDomain;
-  readonly label: string;
-  readonly validateProperties: (raw: unknown) => Readonly<Record<string, unknown>>;
-  readonly validatePropertiesPatch?:
-    | ((raw: unknown, current: Readonly<Record<string, unknown>>) => Readonly<Record<string, unknown>>)
-    | undefined;
-  readonly validateOverrides?: ((raw: unknown) => Readonly<Record<string, unknown>>) | undefined;
-  readonly onSync?:
-    | ((state: MaterialPhysicsDomainSyncState<Record<string, unknown>, Record<string, unknown>>) => Promise<void> | void)
-    | undefined;
-  readonly presets: Map<string, MaterialPhysicsSnapshot>;
-  readonly materials: Map<string, MaterialPhysicsSnapshot>;
-  readonly bindings: Map<string, DestructionMaterialBindingRule>;
-  revision: number;
-  nextSlot: number;
-}
 
 /**
  * Global pluggable multi-domain physical material manager (`viewer.scene.materialPhysics`).
@@ -138,104 +94,25 @@ export class MaterialPhysicsRegistryHandle {
     registration: MaterialPhysicsDomainRegistration<TProps, TOverrides>
   ): Promise<MaterialPhysicsDomainHandle<TProps, TOverrides>> {
     this._bridge.requireLive();
-    if (typeof registration !== 'object' || registration === null || Array.isArray(registration)) {
-      throw new TypeError('Domain registration must be an object.');
-    }
-    const domain = registration.domain;
-    if (!isValidMaterialPhysicsDomain(domain)) {
-      throw new TypeError(
-        `Invalid physical domain name: ${String(domain)}. Expected 1..48 alphanumeric/underscore/hyphen characters starting with a letter.`
-      );
-    }
-    if (domain === RIGID_BODY_PHYSICS_DOMAIN || this._customDomains.has(domain)) {
-      throw new Error(`Physical material domain '${domain}' is already registered.`);
-    }
-    if (typeof registration.validateProperties !== 'function') {
-      throw new TypeError(`Domain '${domain}' requires a validateProperties(raw) function.`);
-    }
-    if (
-      registration.validatePropertiesPatch !== undefined &&
-      typeof registration.validatePropertiesPatch !== 'function'
-    ) {
-      throw new TypeError(`Domain '${domain}' validatePropertiesPatch must be a function when provided.`);
-    }
-    if (registration.validateOverrides !== undefined && typeof registration.validateOverrides !== 'function') {
-      throw new TypeError(`Domain '${domain}' validateOverrides must be a function when provided.`);
-    }
-    if (registration.onSync !== undefined && typeof registration.onSync !== 'function') {
-      throw new TypeError(`Domain '${domain}' onSync must be a function when provided.`);
-    }
-
-    const label =
-      typeof registration.label === 'string' && registration.label.trim().length > 0
-        ? registration.label.trim()
-        : domain;
+    const { domain, label } = validateDomainRegistrationInput(registration, this._customDomains);
 
     await this._enqueueTask(async () => {
       if (domain === RIGID_BODY_PHYSICS_DOMAIN || this._customDomains.has(domain)) {
         throw new Error(`Physical material domain '${domain}' is already registered.`);
       }
-      const runtime: CustomDomainRuntime = {
+      const { runtime, stagedIds } = createCustomDomainRuntime(
+        registration,
         domain,
         label,
-        validateProperties: registration.validateProperties as (raw: unknown) => Readonly<Record<string, unknown>>,
-        validatePropertiesPatch: registration.validatePropertiesPatch as
-          | ((raw: unknown, current: Readonly<Record<string, unknown>>) => Readonly<Record<string, unknown>>)
-          | undefined,
-        validateOverrides: registration.validateOverrides as
-          | ((raw: unknown) => Readonly<Record<string, unknown>>)
-          | undefined,
-        onSync: registration.onSync as
-          | ((state: MaterialPhysicsDomainSyncState<Record<string, unknown>, Record<string, unknown>>) => Promise<void> | void)
-          | undefined,
-        presets: new Map(),
-        materials: new Map(),
-        bindings: new Map(),
-        revision: 1,
-        nextSlot: 0,
-      };
-
-      const stagedIds: string[] = [];
+        this._idToDomain
+      );
       try {
-        if (registration.presets !== undefined) {
-          if (!Array.isArray(registration.presets)) {
-            throw new TypeError(`Domain '${domain}' presets must be an array.`);
-          }
-          for (let i = 0; i < registration.presets.length; i++) {
-            const p = registration.presets[i]!;
-            if (!isValidDestructionMaterialId(p.id)) {
-              throw new TypeError(`Domain '${domain}' preset[${i}].id '${String(p.id)}' is invalid.`);
-            }
-            if (this._idToDomain.has(p.id) || runtime.materials.has(p.id)) {
-              throw new Error(`Preset material id '${p.id}' conflicts with an existing material.`);
-            }
-            const props = Object.freeze({ ...runtime.validateProperties(p.properties) });
-            const overrides = Object.freeze(
-              p.overrides !== undefined && runtime.validateOverrides !== undefined
-                ? { ...runtime.validateOverrides(p.overrides) }
-                : {}
-            );
-            const snap: MaterialPhysicsSnapshot = Object.freeze({
-              id: p.id,
-              domain,
-              label: typeof p.label === 'string' && p.label.trim().length > 0 ? p.label.trim() : p.id,
-              builtin: true,
-              revision: 1,
-              slot: runtime.nextSlot++,
-              properties: props,
-              overrides,
-            });
-            runtime.presets.set(snap.id, snap);
-            runtime.materials.set(snap.id, snap);
-            stagedIds.push(snap.id);
-          }
-        }
         this._customDomains.set(domain, runtime);
         for (const id of stagedIds) {
           this._idToDomain.set(id, domain);
         }
         const rev = ++this._globalRevision;
-        await this._syncCustomDomain(runtime);
+        await syncCustomDomain(runtime);
         this._emitChange({ kind: 'domainRegistered', domain, revision: rev });
       } catch (error) {
         this._customDomains.delete(domain);
@@ -285,7 +162,7 @@ export class MaterialPhysicsRegistryHandle {
       runtime.revision++;
       this._customDomains.delete(domain);
       const rev = ++this._globalRevision;
-      await this._syncCustomDomain(runtime);
+      await syncCustomDomain(runtime);
       this._emitChange({ kind: 'domainUnregistered', domain, revision: rev });
       return true;
     });
@@ -489,9 +366,9 @@ export class MaterialPhysicsRegistryHandle {
       if (rt === undefined) {
         throw new RangeError(`Physical domain '${domain}' is not registered.`);
       }
-      const snap = this._registerInCustomDomain(rt, definition, options);
+      const snap = registerInCustomDomain(rt, definition, this._idToDomain, options);
       const rev = ++this._globalRevision;
-      await this._syncCustomDomain(rt);
+      await syncCustomDomain(rt);
       this._emitChange({ kind: 'registered', domain, materialId: snap.id, revision: rev });
       return snap as MaterialPhysicsSnapshot<TProps, TOverrides>;
     });
@@ -518,49 +395,9 @@ export class MaterialPhysicsRegistryHandle {
       if (rt === undefined) {
         throw new RangeError(`Physical domain '${domain}' is not registered.`);
       }
-      const existing = rt.materials.get(id);
-      if (existing === undefined) {
-        throw new RangeError(`Physical material '${id}' is not registered in domain '${domain}'.`);
-      }
-      if (typeof patch !== 'object' || patch === null || Array.isArray(patch)) {
-        throw new TypeError('Physical material patch must be an object.');
-      }
-      const p = patch as MaterialPhysicsPatch;
-      const nextLabel =
-        p.label !== undefined
-          ? typeof p.label === 'string' && p.label.trim().length > 0 && p.label.length <= 96
-            ? p.label.trim()
-            : (() => {
-                throw new TypeError('patch.label must be a non-empty string up to 96 characters.');
-              })()
-          : existing.label;
-      let nextProps = existing.properties;
-      if (p.properties !== undefined) {
-        nextProps = Object.freeze(
-          rt.validatePropertiesPatch !== undefined
-            ? { ...rt.validatePropertiesPatch(p.properties, existing.properties) }
-            : { ...rt.validateProperties({ ...existing.properties, ...p.properties }) }
-        );
-      }
-      const nextOverrides =
-        p.overrides !== undefined
-          ? Object.freeze(
-              rt.validateOverrides !== undefined
-                ? { ...rt.validateOverrides(p.overrides) }
-                : { ...existing.overrides, ...p.overrides }
-            )
-          : existing.overrides;
-      const nextRev = ++rt.revision;
-      const snap: MaterialPhysicsSnapshot = Object.freeze({
-        ...existing,
-        label: nextLabel,
-        revision: nextRev,
-        properties: nextProps,
-        overrides: nextOverrides,
-      });
-      rt.materials.set(id, snap);
+      const snap = updateInCustomDomain(rt, id, patch);
       const rev = ++this._globalRevision;
-      await this._syncCustomDomain(rt);
+      await syncCustomDomain(rt);
       this._emitChange({ kind: 'updated', domain, materialId: snap.id, revision: rev });
       return snap;
     });
@@ -588,24 +425,12 @@ export class MaterialPhysicsRegistryHandle {
       if (rt === undefined) {
         return false;
       }
-      const existing = rt.materials.get(id);
-      if (existing === undefined) {
+      const removed = removeInCustomDomain(rt, id, this._idToDomain, this._inlineIds);
+      if (!removed) {
         return false;
       }
-      if (existing.builtin) {
-        throw new Error(`Built-in material '${id}' in domain '${domain}' cannot be removed; use reset('${id}') instead.`);
-      }
-      rt.materials.delete(id);
-      this._idToDomain.delete(id);
-      this._inlineIds.delete(id);
-      for (const [k, rule] of rt.bindings.entries()) {
-        if (rule.materialId === id) {
-          rt.bindings.delete(k);
-        }
-      }
-      rt.revision++;
       const rev = ++this._globalRevision;
-      await this._syncCustomDomain(rt);
+      await syncCustomDomain(rt);
       this._emitChange({ kind: 'removed', domain, materialId: id, revision: rev });
       return true;
     });
@@ -628,18 +453,12 @@ export class MaterialPhysicsRegistryHandle {
         this._idToDomain.set(m.id, RIGID_BODY_PHYSICS_DOMAIN);
       }
       for (const rt of this._customDomains.values()) {
-        rt.materials.clear();
-        rt.bindings.clear();
-        for (const preset of rt.presets.values()) {
-          rt.materials.set(preset.id, preset);
-          this._idToDomain.set(preset.id, rt.domain);
-        }
-        rt.revision++;
+        resetCustomDomain(rt, this._idToDomain);
       }
       const rev = ++this._globalRevision;
       await this._syncRigidBody({ kind: 'reset', domain: RIGID_BODY_PHYSICS_DOMAIN, revision: rev });
       for (const rt of this._customDomains.values()) {
-        await this._syncCustomDomain(rt);
+        await syncCustomDomain(rt);
         this._emitChange({ kind: 'reset', domain: rt.domain, revision: rev });
       }
     });
@@ -682,7 +501,7 @@ export class MaterialPhysicsRegistryHandle {
     await this._enqueueTask(async () => {
       if (normalized === null) {
         const targetDomain = domainHint ?? RIGID_BODY_PHYSICS_DOMAIN;
-        const inlineId = _makeClassInlineId(targetDomain, materialClass);
+        const inlineId = makeClassInlineId(targetDomain, materialClass);
         if (targetDomain === RIGID_BODY_PHYSICS_DOMAIN) {
           const removedRule = this._rigidStore.removeBinding(target);
           const removedInline = this._retireInlineId(inlineId, undefined);
@@ -696,19 +515,19 @@ export class MaterialPhysicsRegistryHandle {
         if (rt === undefined) {
           return;
         }
-        const removedRule = rt.bindings.delete(_bindingKey(target));
+        const removedRule = rt.bindings.delete(bindingKey(target));
         const removedInline = this._retireInlineId(inlineId, undefined);
         if (removedRule || removedInline) {
           rt.revision++;
           const rev = ++this._globalRevision;
-          await this._syncCustomDomain(rt);
+          await syncCustomDomain(rt);
           this._emitChange({ kind: 'bindingChanged', domain: targetDomain, revision: rev });
         }
         return;
       }
 
       const resolvedDomain = this._resolveRefDomain(normalized, domainHint);
-      const inlineId = _makeClassInlineId(resolvedDomain, materialClass);
+      const inlineId = makeClassInlineId(resolvedDomain, materialClass);
       const matId = this._upsertRefInDomain(normalized, resolvedDomain, inlineId, undefined);
       const rev = ++this._globalRevision;
       if (resolvedDomain === RIGID_BODY_PHYSICS_DOMAIN) {
@@ -716,9 +535,9 @@ export class MaterialPhysicsRegistryHandle {
         await this._syncRigidBody({ kind: 'bindingChanged', domain: resolvedDomain, revision: rev });
       } else {
         const rt = this._customDomains.get(resolvedDomain)!;
-        rt.bindings.set(_bindingKey(target), Object.freeze({ target, materialId: matId }));
+        rt.bindings.set(bindingKey(target), Object.freeze({ target, materialId: matId }));
         rt.revision++;
-        await this._syncCustomDomain(rt);
+        await syncCustomDomain(rt);
         this._emitChange({ kind: 'bindingChanged', domain: resolvedDomain, revision: rev });
       }
     });
@@ -761,10 +580,10 @@ export class MaterialPhysicsRegistryHandle {
         const rt = this._customDomains.get(domain)!;
         for (const rule of list) {
           const target = readDestructionMaterialBindingTarget(rule.target);
-          rt.bindings.set(_bindingKey(target), Object.freeze({ target, materialId: rule.materialId }));
+          rt.bindings.set(bindingKey(target), Object.freeze({ target, materialId: rule.materialId }));
         }
         rt.revision++;
-        await this._syncCustomDomain(rt);
+        await syncCustomDomain(rt);
         this._emitChange({ kind: 'bindingChanged', domain, revision: rev });
       }
     });
@@ -790,26 +609,13 @@ export class MaterialPhysicsRegistryHandle {
         if (domainFilter !== undefined && domainFilter !== rt.domain) {
           continue;
         }
-        let changed = false;
-        if (modelId === undefined) {
-          if (rt.bindings.size > 0) {
-            rt.bindings.clear();
-            changed = true;
-          }
-        } else {
-          for (const [k, rule] of rt.bindings.entries()) {
-            if (rule.target.modelId === modelId) {
-              rt.bindings.delete(k);
-              changed = true;
-            }
-          }
-        }
+        let changed = clearCustomDomainBindings(rt, modelId);
         if (this._retireInlineIdsForScope(modelId, rt.domain)) {
           changed = true;
         }
         if (changed) {
           rt.revision++;
-          await this._syncCustomDomain(rt);
+          await syncCustomDomain(rt);
           this._emitChange({ kind: 'bindingChanged', domain: rt.domain, revision: rev });
         }
       }
@@ -876,7 +682,6 @@ export class MaterialPhysicsRegistryHandle {
     }
     const normalized = readModelMaterialPhysicsAssignment(assignment, 'materialPhysics');
     await this._enqueueTask(async () => {
-      // Group references by target domain so assigning 'fluid' does not overwrite 'rigidBody' on the same model.
       const byDomain = new Map<
         MaterialPhysicsDomain,
         {
@@ -914,9 +719,9 @@ export class MaterialPhysicsRegistryHandle {
           materialClass: 'opaque',
           modelId,
         };
-        const defInline = _makeModelInlineId(domain, modelId, 'default');
-        const transInline = _makeModelInlineId(domain, modelId, 'translucent');
-        const opaqueInline = _makeModelInlineId(domain, modelId, 'opaque');
+        const defInline = makeModelInlineId(domain, modelId, 'default');
+        const transInline = makeModelInlineId(domain, modelId, 'translucent');
+        const opaqueInline = makeModelInlineId(domain, modelId, 'opaque');
 
         const rulesToBind: DestructionMaterialBindingRule[] = [];
         const targetsToRemove: DestructionMaterialBindingTarget[] = [];
@@ -964,13 +769,13 @@ export class MaterialPhysicsRegistryHandle {
         } else {
           const rt = this._customDomains.get(domain)!;
           for (const t of targetsToRemove) {
-            rt.bindings.delete(_bindingKey(t));
+            rt.bindings.delete(bindingKey(t));
           }
           for (const r of rulesToBind) {
-            rt.bindings.set(_bindingKey(r.target), Object.freeze(r));
+            rt.bindings.set(bindingKey(r.target), Object.freeze(r));
           }
           rt.revision++;
-          await this._syncCustomDomain(rt);
+          await syncCustomDomain(rt);
           this._emitChange({ kind: 'bindingChanged', domain, revision: rev });
         }
       }
@@ -1002,26 +807,26 @@ export class MaterialPhysicsRegistryHandle {
         const suffix = entry.kind === 'component' ? `c${entry.component}` : `f${String(entry.featureId)}`;
 
         if (entry.ref === null) {
-          const rbInline = _makeModelInlineId(RIGID_BODY_PHYSICS_DOMAIN, modelId, suffix);
+          const rbInline = makeModelInlineId(RIGID_BODY_PHYSICS_DOMAIN, modelId, suffix);
           if (this._rigidStore.removeBinding(target) || this._retireInlineId(rbInline, modelId)) {
             dirtyDomains.add(RIGID_BODY_PHYSICS_DOMAIN);
           }
           for (const rt of this._customDomains.values()) {
-            const cInline = _makeModelInlineId(rt.domain, modelId, suffix);
-            if (rt.bindings.delete(_bindingKey(target)) || this._retireInlineId(cInline, modelId)) {
+            const cInline = makeModelInlineId(rt.domain, modelId, suffix);
+            if (rt.bindings.delete(bindingKey(target)) || this._retireInlineId(cInline, modelId)) {
               dirtyDomains.add(rt.domain);
             }
           }
         } else {
           const domain = this._resolveRefDomain(entry.ref);
-          const inlineId = _makeModelInlineId(domain, modelId, suffix);
+          const inlineId = makeModelInlineId(domain, modelId, suffix);
           const matId = this._upsertRefInDomain(entry.ref, domain, inlineId, modelId);
           dirtyDomains.add(domain);
           if (domain === RIGID_BODY_PHYSICS_DOMAIN) {
             rigidBind.push({ target, materialId: matId });
           } else {
             const rt = this._customDomains.get(domain)!;
-            rt.bindings.set(_bindingKey(target), Object.freeze({ target, materialId: matId }));
+            rt.bindings.set(bindingKey(target), Object.freeze({ target, materialId: matId }));
           }
         }
       }
@@ -1047,7 +852,7 @@ export class MaterialPhysicsRegistryHandle {
         const rt = this._customDomains.get(dom);
         if (rt !== undefined) {
           rt.revision++;
-          await this._syncCustomDomain(rt);
+          await syncCustomDomain(rt);
           this._emitChange({ kind: 'bindingChanged', domain: dom, revision: rev });
         }
       }
@@ -1197,29 +1002,12 @@ export class MaterialPhysicsRegistryHandle {
       if (rt === undefined) {
         throw new RangeError(`Physical domain '${domain}' is not registered.`);
       }
-      if (id !== undefined) {
-        const preset = rt.presets.get(id);
-        if (preset === undefined) {
-          throw new RangeError(`Material '${id}' is not a built-in preset in domain '${domain}'.`);
-        }
-        rt.materials.set(id, Object.freeze({ ...preset, revision: ++rt.revision }));
-      } else {
+      if (id === undefined) {
         this._retireInlineIdsForScope(undefined, domain);
-        for (const matId of rt.materials.keys()) {
-          if (this._idToDomain.get(matId) === domain) {
-            this._idToDomain.delete(matId);
-          }
-        }
-        rt.materials.clear();
-        rt.bindings.clear();
-        for (const preset of rt.presets.values()) {
-          rt.materials.set(preset.id, preset);
-          this._idToDomain.set(preset.id, domain);
-        }
-        rt.revision++;
       }
+      resetCustomDomain(rt, this._idToDomain, id);
       const rev = ++this._globalRevision;
-      await this._syncCustomDomain(rt);
+      await syncCustomDomain(rt);
       this._emitChange({
         kind: 'reset',
         domain,
@@ -1227,65 +1015,6 @@ export class MaterialPhysicsRegistryHandle {
         revision: rev,
       });
     });
-  }
-
-  private _registerInCustomDomain(
-    rt: CustomDomainRuntime,
-    definition: MaterialPhysicsDefinition,
-    options?: { readonly overwrite?: boolean | undefined }
-  ): MaterialPhysicsSnapshot {
-    if (!isValidDestructionMaterialId(definition.id)) {
-      throw new TypeError(`Invalid material id: ${String(definition.id)}.`);
-    }
-    const existingOwner = this._idToDomain.get(definition.id);
-    if (existingOwner !== undefined && existingOwner !== rt.domain) {
-      throw new Error(
-        `Material id '${definition.id}' is already registered under domain '${existingOwner}'.`
-      );
-    }
-    const existing = rt.materials.get(definition.id);
-    if (existing !== undefined) {
-      if (existing.builtin) {
-        throw new Error(
-          `Cannot register over built-in preset '${definition.id}' in domain '${rt.domain}'; use update() instead.`
-        );
-      }
-      if (!options?.overwrite) {
-        throw new Error(
-          `Material '${definition.id}' is already registered in domain '${rt.domain}' (pass { overwrite: true } to replace).`
-        );
-      }
-    }
-    const props = Object.freeze({ ...rt.validateProperties(definition.properties) });
-    const overrides = Object.freeze(
-      definition.overrides !== undefined && rt.validateOverrides !== undefined
-        ? { ...rt.validateOverrides(definition.overrides) }
-        : {}
-    );
-    const label =
-      definition.label !== undefined
-        ? typeof definition.label === 'string' &&
-          definition.label.trim().length > 0 &&
-          definition.label.length <= 96
-          ? definition.label.trim()
-          : (() => {
-              throw new TypeError('definition.label must be a non-empty string up to 96 characters.');
-            })()
-        : definition.id;
-    const slot = existing !== undefined ? existing.slot : rt.nextSlot++;
-    const snap: MaterialPhysicsSnapshot = Object.freeze({
-      id: definition.id,
-      domain: rt.domain,
-      label,
-      builtin: false,
-      revision: ++rt.revision,
-      slot,
-      properties: props,
-      overrides,
-    });
-    rt.materials.set(snap.id, snap);
-    this._idToDomain.set(snap.id, rt.domain);
-    return snap;
   }
 
   private _assertRefValid(ref: NormalizedMaterialPhysicsRef): void {
@@ -1354,7 +1083,7 @@ export class MaterialPhysicsRegistryHandle {
       this._idToDomain.set(inlineId, RIGID_BODY_PHYSICS_DOMAIN);
     } else {
       const rt = this._customDomains.get(domain)!;
-      this._registerInCustomDomain(
+      registerInCustomDomain(
         rt,
         {
           id: inlineId,
@@ -1365,6 +1094,7 @@ export class MaterialPhysicsRegistryHandle {
             ? {}
             : { overrides: ref.rawOverrides as Record<string, unknown> }),
         },
+        this._idToDomain,
         { overwrite: true }
       );
     }
@@ -1449,19 +1179,6 @@ export class MaterialPhysicsRegistryHandle {
       await this._onRigidSyncHook(event);
     }
     this._emitChange(event);
-  }
-
-  private async _syncCustomDomain(rt: CustomDomainRuntime): Promise<void> {
-    if (rt.onSync === undefined) {
-      return;
-    }
-    const state: MaterialPhysicsDomainSyncState = Object.freeze({
-      domain: rt.domain,
-      revision: rt.revision,
-      materials: Object.freeze(Array.from(rt.materials.values())),
-      bindings: Object.freeze(Array.from(rt.bindings.values())),
-    });
-    await rt.onSync(state);
   }
 
   private _emitChange(event: DestructionMaterialChangeEvent): void {

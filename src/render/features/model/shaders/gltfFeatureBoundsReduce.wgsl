@@ -11,11 +11,7 @@ struct GltfBoundsReduceParams {
 @group(0) @binding(2) var<storage, read> vertexLocalIds: array<u32>;
 @group(0) @binding(3) var<storage, read_write> featureBounds: array<atomic<u32>>;
 
-fn floatToOrderedU32(f: f32) -> u32 {
-  let u = bitcast<u32>(f);
-  let mask = select(0x80000000u, 0xffffffffu, (u & 0x80000000u) != 0u);
-  return u ^ mask;
-}
+// mzFloatToOrderedU32 is prepended from render/gpu/shaderLibrary/featureTransformMath.wgsl.
 
 @compute @workgroup_size(64)
 fn initGltfFeatureBounds(@builtin(global_invocation_id) gid: vec3u) {
@@ -49,9 +45,9 @@ fn reduceGltfFeatureBounds(@builtin(global_invocation_id) gid: vec3u) {
     return;
   }
   let pBase = vid * 3u;
-  let ox = floatToOrderedU32(srcPositions[pBase]);
-  let oy = floatToOrderedU32(srcPositions[pBase + 1u]);
-  let oz = floatToOrderedU32(srcPositions[pBase + 2u]);
+  let ox = mzFloatToOrderedU32(srcPositions[pBase]);
+  let oy = mzFloatToOrderedU32(srcPositions[pBase + 1u]);
+  let oz = mzFloatToOrderedU32(srcPositions[pBase + 2u]);
   let bBase = localId * 8u;
   atomicMin(&featureBounds[bBase], ox);
   atomicMin(&featureBounds[bBase + 1u], oy);

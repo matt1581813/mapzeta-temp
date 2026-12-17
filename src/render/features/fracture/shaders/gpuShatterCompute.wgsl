@@ -8,25 +8,7 @@ struct ShatterStepParams {
   flags: vec4u,
 }
 
-// Mirrors MASS_DESTRUCTION_UNIFORM_SCHEMA (15 x vec4f = 240 bytes) for zero-copy uniform sharing.
-struct MassUniforms {
-  basisEast: vec4f,
-  basisNorth: vec4f,
-  basisUp: vec4f,
-  targetSpec: vec4f,
-  scopeVolume: vec4f,
-  detachSpec: vec4f,
-  vortexCore: vec4f,
-  vortexGeom: vec4f,
-  simControl: vec4f,
-  metaSeed: vec4f,
-  shatterSpec: vec4f,
-  vortexShape: vec4f,
-  streamlineSpec: vec4f,
-  streamlineColor: vec4f,
-  materialPhys: vec4f,
-}
-
+// MassUniforms and ShatterShard are prepended from gpuShatterCommon.wgsl.
 struct GpuDestructionMaterialEntry {
   // x: densityTons, y: windBondFactor, z: brittleness, w: fractureTypeCode
   m0: vec4f,
@@ -58,19 +40,6 @@ struct ShatterPoolHeader {
   spawnedPanels: atomic<u32>,
   activeShards: atomic<u32>,
   airborneShards: atomic<u32>,
-}
-
-struct ShatterShard {
-  // xyz: ENU position relative to originEcef (m), w: state (0=dead, 1=airborne, 2=settled)
-  posState: vec4f,
-  // xyz: ENU velocity (m/s), w: sleepTimer (s)
-  velSleep: vec4f,
-  // xyzw: unit ENU orientation quaternion
-  quat: vec4f,
-  // xyz: ENU angular velocity (rad/s), w: bitcast<f32>(templateId | (materialClass << 8u))
-  angVelMeta: vec4f,
-  // xyz: physical 3D scale (width, height, thickness in meters), w: colorSeed [0, 1]
-  scaleTint: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> sp: ShatterStepParams;
@@ -136,7 +105,13 @@ fn spawnShatterShards(@builtin(global_invocation_id) gid: vec3u) {
   let packedMeta = bitcast<u32>(ev.posAndMeta.w);
   let shardCount = clamp(packedMeta & 0xffu, 1u, 16u);
   let matClass = (packedMeta >> 8u) & 0xffu;
-  let matSlot = (packedMeta >> 24u) & 0xffu;
+  let matSlot = min((packedMeta >> 24u) & 0xffu, 255u);
+  let matEntry = materialTable[matSlot];
+  let matDensity = max(matEntry.m0.x, 0.1);
+  let matBrittleness = clamp(matEntry.m0.z, 0.0, 1.0);
+  let matFracType = u32(matEntry.m0.w + 0.5);
+  let matBurstScale = clamp(matEntry.m1.w, 0.25, 2.6);
+  let densityKick = clamp(pow(2.5 / matDensity, 0.35), 0.45, 1.85);
   let baseSeed = bitcast<u32>(ev.extAndSeed.w) ^ (sp.flags.z * 747796405u);
   let burstScale = clamp(ev.velAndBurst.w, 0.25, 3.0);
 
@@ -184,13 +159,14 @@ fn spawnShatterShards(@builtin(global_invocation_id) gid: vec3u) {
       localV
     );
 
-    // Radial micro-burst velocity separates the newly shattered shards immediately upon detachment.
+    // Radial micro-burst velocity separates newly shattered shards calibrated by material brittleness & density.
     let burstDir = normalize(vec3f(
       tanXY.x * cos(angle) * 0.8 + outN.x * (0.55 + 0.45 * abs(rVec.z)),
       tanXY.y * cos(angle) * 0.8 + outN.y * (0.55 + 0.45 * abs(rVec.z)),
       sin(angle) * 0.65 + 0.25 * rVec.y
     ));
-    let burstSpd = (3.8 + 6.2 * rSize0) * burstScale;
+    let effBurst = clamp(burstScale * (0.55 + 0.45 * matBurstScale) * densityKick, 0.25, 3.2);
+    let burstSpd = (3.4 + 5.8 * rSize0) * effBurst;
     let initVel = velBaseEnu + burstDir * burstSpd;
 
     // Initial orientation roughly aligned with the curtain wall plane plus sharp fracture kick.
@@ -215,10 +191,37 @@ fn spawnShatterShards(@builtin(global_invocation_id) gid: vec3u) {
       initQ = -initQ;
     }
 
-    let angVel = rVec * vec3f(8.5, 8.5, 10.5);
-    let shardW = clamp(paneSpanA * invSqrtK * (0.58 + 0.68 * rSize0), 0.42, 2.55);
-    let shardH = clamp(paneSpanB * invSqrtK * (0.52 + 0.72 * rSize1), 0.36, 2.25);
-    let shardT = clamp(0.032 + 0.042 * rSize2, 0.03, 0.075);
+    // Shape & dimension differentiation driven directly by material fractureType & brittleness:
+    // radial (glass/tempered) -> crisp sharp wedges; sheet (laminated) -> wide torn sheets;
+    // splinter -> elongated strips; chunk -> thick volumetric blocks.
+    var wScale = 1.08 - 0.36 * matBrittleness;
+    var hScale = 1.05 - 0.34 * matBrittleness;
+    var tMin = 0.024;
+    var tRange = 0.038;
+    var angScale = 0.78 + 0.62 * matBrittleness;
+    if (matFracType == 3u) {
+      wScale = 1.65 - 0.32 * matBrittleness;
+      hScale = 1.52 - 0.28 * matBrittleness;
+      tMin = 0.052;
+      tRange = 0.042;
+      angScale = 0.46 + 0.32 * matBrittleness;
+    } else if (matFracType == 2u) {
+      wScale = 1.52;
+      hScale = 0.44;
+      tMin = 0.048;
+      tRange = 0.045;
+      angScale = 0.72 + 0.38 * matBrittleness;
+    } else if (matFracType == 1u) {
+      wScale = 0.92 - 0.22 * matBrittleness;
+      hScale = 0.88 - 0.2 * matBrittleness;
+      tMin = 0.14;
+      tRange = 0.18;
+      angScale = 0.56 + 0.42 * matBrittleness;
+    }
+    let angVel = rVec * vec3f(8.2, 8.2, 10.2) * angScale;
+    let shardW = clamp(paneSpanA * invSqrtK * wScale * (0.58 + 0.68 * rSize0), 0.28, 3.6);
+    let shardH = clamp(paneSpanB * invSqrtK * hScale * (0.52 + 0.72 * rSize1), 0.24, 3.2);
+    let shardT = clamp(tMin + tRange * rSize2, 0.022, 0.36);
     let tmplId = pcgHash(kSeed ^ 0x517cc1b7u) % 10u;
     let shardMeta = (tmplId & 0xffu) | ((matClass & 0xffu) << 8u) | ((matSlot & 0xffu) << 24u);
 
@@ -281,10 +284,13 @@ fn stepShatterShards(@builtin(global_invocation_id) gid: vec3u) {
   let shardMetaU32 = bitcast<u32>(shard.angVelMeta.w);
   let matSlot = min((shardMetaU32 >> 24u) & 0xffu, 255u);
   let matEntry = materialTable[matSlot];
+  let matDensity = max(matEntry.m0.x, 0.1);
+  let aeroMassFactor = clamp(pow(2.5 / matDensity, 0.55), 0.28, 2.4);
   let matRest = clamp(matEntry.m1.x, 0.0, 0.95);
   let matFric = clamp(matEntry.m1.y, 0.05, 2.0);
   let matDrag = clamp(matEntry.m1.z, 0.2, 4.0);
-  let dragScale = clamp(u.simControl.y * matDrag, 0.1, 6.0);
+  let thinAeroFactor = clamp(0.048 / max(shard.scaleTint.z, 0.02), 0.45, 1.55);
+  let dragScale = clamp(u.simControl.y * matDrag * thinAeroFactor, 0.1, 6.0);
   let hRand = hashVec3Signed((idx * 2654435761u) ^ 0x94d049bbu);
 
   if (state > 1.5 && isTornadoOn) {
@@ -319,7 +325,7 @@ fn stepShatterShards(@builtin(global_invocation_id) gid: vec3u) {
           let tDist = clamp(r / vortexR, 0.0, 1.0);
           let falloff = 1.0 - tDist * tDist * (3.0 - 2.0 * tDist);
           let rankine = select(coreR / max(r, coreR), r / coreR, r < coreR);
-          let swirlAcc = u.vortexCore.x * falloff * (0.28 + 0.72 * rankine);
+          let swirlAcc = u.vortexCore.x * falloff * (0.28 + 0.72 * rankine) * aeroMassFactor;
           acc.x = acc.x + tang.x * swirlAcc;
           acc.y = acc.y + tang.y * swirlAcc;
 
@@ -330,13 +336,13 @@ fn stepShatterShards(@builtin(global_invocation_id) gid: vec3u) {
           let outflowH = smoothstep(0.28, 0.86, hNorm) * funnelSpread;
           let shardEscape = 0.55 + 0.85 * abs(hRand.x);
           if (r < eyeR) {
-            let pushOut = u.vortexCore.z * (0.95 + 0.5 * outflowH) * (1.0 - r / eyeR);
+            let pushOut = u.vortexCore.z * (0.95 + 0.5 * outflowH) * (1.0 - r / eyeR) * aeroMassFactor;
             acc.x = acc.x + rad.x * pushOut;
             acc.y = acc.y + rad.y * pushOut;
           } else {
             let pullIn = u.vortexCore.z * falloff * (0.12 + 0.78 * inflowH) * clamp((r - eyeR) / max(coreR, 20.0), 0.14, 0.92);
             let flingOut = u.vortexCore.x * 0.3 * falloff * outflowH * shardEscape;
-            let radNet = flingOut - pullIn;
+            let radNet = (flingOut - pullIn) * aeroMassFactor;
             acc.x = acc.x + rad.x * radNet;
             acc.y = acc.y + rad.y * radNet;
           }
@@ -347,7 +353,7 @@ fn stepShatterShards(@builtin(global_invocation_id) gid: vec3u) {
             liftTaper = 1.0 - uCeil * uCeil * (3.0 - 2.0 * uCeil);
           }
           let ringBoost = 0.4 + 0.6 * clamp(1.0 - abs(r - coreR) / vortexR, 0.0, 1.0);
-          acc.z = acc.z + u.vortexCore.y * falloff * liftTaper * ringBoost;
+          acc.z = acc.z + u.vortexCore.y * falloff * liftTaper * ringBoost * aeroMassFactor;
           if (hNorm > 0.94) {
             acc.z = acc.z - gravity * 0.75 * (hNorm - 0.94) * 4.0;
           }
@@ -358,8 +364,8 @@ fn stepShatterShards(@builtin(global_invocation_id) gid: vec3u) {
             cos(ph.y + sin(ph.z * 1.1)),
             sin(ph.z * 0.9 + cos(ph.x * 1.2)) * 0.68
           );
-          acc = acc + turb * (u.vortexCore.w * 1.15 * falloff);
-          angVel = angVel + vec3f(turb.y, -turb.x, turb.z) * (2.4 * falloff * fixedDt);
+          acc = acc + turb * (u.vortexCore.w * 1.15 * falloff * aeroMassFactor);
+          angVel = angVel + vec3f(turb.y, -turb.x, turb.z) * (2.4 * falloff * aeroMassFactor * fixedDt);
         }
       }
 

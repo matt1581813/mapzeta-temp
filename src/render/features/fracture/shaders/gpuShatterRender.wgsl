@@ -22,17 +22,10 @@ struct GpuShatterTemplateVert {
   normDegenerate: vec4f,
 }
 
-struct GpuShatterShardView {
-  posState: vec4f,
-  velSleep: vec4f,
-  quat: vec4f,
-  angVelMeta: vec4f,
-  scaleTint: vec4f,
-}
-
+// ShatterShard is prepended from gpuShatterCommon.wgsl; mzSafeNormal/mzArch* from naniteArchLighting.wgsl.
 @group(0) @binding(0) var<uniform> gsFrame: GpuShatterRenderFrame;
 @group(0) @binding(1) var<storage, read> gsTemplateVerts: array<GpuShatterTemplateVert>;
-@group(0) @binding(2) var<storage, read> gsShards: array<GpuShatterShardView>;
+@group(0) @binding(2) var<storage, read> gsShards: array<ShatterShard>;
 @group(0) @binding(3) var<storage, read> gsVisibleIds: array<u32>;
 
 struct GpuShatterVertOut {
@@ -77,9 +70,7 @@ fn vsGpuShatterGlass(
   let north = gsFrame.basisNorthPad.xyz;
   let up = gsFrame.basisUpPad.xyz;
   let worldOffset = east * posEnu.x + north * posEnu.y + up * posEnu.z;
-  let worldNormRaw = east * normEnu.x + north * normEnu.y + up * normEnu.z;
-  let nLen = length(worldNormRaw);
-  let worldNorm = select(vec3f(0.0, 0.0, 1.0), worldNormRaw / nLen, nLen > 1e-5);
+  let worldNorm = mzSafeNormal(east * normEnu.x + north * normEnu.y + up * normEnu.z);
 
   let relOrigin = translateHighLowRelativeToEye(
     gsFrame.anchorHigh.xyz,
@@ -93,8 +84,8 @@ fn vsGpuShatterGlass(
   let tintVar = 0.86 + 0.28 * shard.scaleTint.w;
   let baseRgb = vec3f(0.42, 0.66, 0.84) * tintVar;
   let baseAlpha = 0.44 + 0.14 * shard.scaleTint.w;
-  let sunDir = normalize(vec3f(0.56, 0.38, 0.73));
-  let viewProxy = normalize(vec3f(0.42, 0.42, 0.32));
+  let sunDir = mzArchSunDir();
+  let viewProxy = mzArchViewProxy();
   let halfVec = normalize(sunDir + viewProxy);
   let glint = pow(max(abs(dot(worldNorm, halfVec)), 0.0), 34.0);
   let fresnel = 0.24 + 0.54 * pow(1.0 - abs(clamp(dot(worldNorm, viewProxy), -1.0, 1.0)), 2.3);

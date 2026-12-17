@@ -22,6 +22,9 @@ import type { NaniteFeatureStylePool } from './NaniteFeatureStylePool.js';
 import type { NanitePagePool } from './NanitePagePool.js';
 import type { NaniteSceneTable } from './NaniteSceneTable.js';
 import featureStyleCode from './shaders/naniteFeatureStyle.wgsl';
+import clusterAbiCode from './shaders/common/naniteClusterAbi.wgsl';
+import clusterDecodeCode from './shaders/common/naniteClusterDecode.wgsl';
+import archLightingCode from './shaders/common/naniteArchLighting.wgsl';
 import visDecodeCode from './shaders/naniteVisDecode.wgsl';
 import visRasterCode from './shaders/naniteVisRaster.wgsl';
 import visClassifyCode from './shaders/naniteVisClassify.wgsl';
@@ -260,12 +263,14 @@ export class NaniteVisibilityPass {
       });
       modules.push(classifyMod);
 
+      const assembledVisRasterCode =
+        `${highLowCode}\n${clusterAbiCode}\n${clusterDecodeCode}\n${featureStyleCode}\n${visRasterCode}`;
       const visRasterVertMod = await backend.shaderCompiler.acquireModule({
         source: await createShaderSource({
           id: 'naniteUnified.visRaster.vertex',
           stage: 'vertex',
           entryPoints: ['drawVisCluster'],
-          code: highLowCode + featureStyleCode + visRasterCode,
+          code: assembledVisRasterCode,
         }),
       });
       modules.push(visRasterVertMod);
@@ -275,17 +280,20 @@ export class NaniteVisibilityPass {
           id: 'naniteUnified.visRaster.fragment',
           stage: 'fragment',
           entryPoints: ['writeVisId'],
-          code: highLowCode + featureStyleCode + visRasterCode,
+          code: assembledVisRasterCode,
         }),
       });
       modules.push(visRasterFragMod);
 
+      const assembledVisResolveCode =
+        `${highLowCode}\n${clusterAbiCode}\n${archLightingCode}\n${visDecodeCode}\n` +
+        `${featureStyleCode}\n${visResolveCode}`;
       const visResolveVertMod = await backend.shaderCompiler.acquireModule({
         source: await createShaderSource({
           id: 'naniteUnified.visResolve.vertex',
           stage: 'vertex',
           entryPoints: ['drawVisTile'],
-          code: highLowCode + visDecodeCode + featureStyleCode + visResolveCode,
+          code: assembledVisResolveCode,
         }),
       });
       modules.push(visResolveVertMod);
@@ -295,7 +303,7 @@ export class NaniteVisibilityPass {
           id: 'naniteUnified.visResolve.fragment',
           stage: 'fragment',
           entryPoints: ['resolveVisColor', 'resolveVisTemporal'],
-          code: highLowCode + visDecodeCode + featureStyleCode + visResolveCode,
+          code: assembledVisResolveCode,
         }),
       });
       modules.push(visResolveFragMod);

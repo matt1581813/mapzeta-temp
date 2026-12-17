@@ -1,17 +1,13 @@
-import { Cartesian3, Matrix3, Matrix4 } from '@cesium/core';
+import type { Matrix4 } from '@cesium/core';
 import {
   FEATURE_MATERIAL_OPAQUE,
   FEATURE_MATERIAL_TRANSLUCENT,
-  type FeatureTransformProgramMode,
   type FeatureTransformProgramPatch,
   type FeatureTransformProgramRuntimeSnapshot,
   type FeatureTransformSleepState,
-  type NormalizedFeatureBoundsPolicy,
   type NormalizedFeatureTransformProgramOptions,
-  type NormalizedFeatureUniformLayout,
 } from '../../../shared/protocol/FeatureTransformProgramProtocol.js';
 import type {
-  ModelExplodeMode,
   NormalizedModelExplodeOptions,
   NormalizedModelFeatureTransform,
 } from '../../../shared/protocol/ModelStyleProtocol.js';
@@ -22,9 +18,16 @@ import type { PipelineHandle } from '../../gpu/shaders/PipelineHandle.js';
 import type { ShaderModuleHandle } from '../../gpu/shaders/ShaderModuleHandle.js';
 import { createShaderSource } from '../../gpu/shaders/ShaderSource.js';
 import {
-  compileFeatureTransformProgram,
-  type CompiledFeatureTransformProgram,
-} from '../virtualGeometry/unified/FeatureTransformShaderCompiler.js';
+  ComponentFramePacker,
+  createCustomComputeBindGroupLayout,
+  createCustomStatefulBindGroupLayout,
+  CustomTransformProgramController,
+  explodeModeIndex,
+  ExplodeSnapshotTracker,
+  packManualFeatureOverrides,
+  type PendingStatefulProgramCommit,
+} from '../featureTransform/CustomTransformProgramController.js';
+import featureTransformMathCode from '../../gpu/shaderLibrary/featureTransformMath.wgsl';
 import pcgHashCode from '../../gpu/shaderLibrary/pcgHash.wgsl';
 import transformComputeCode from '../virtualGeometry/unified/shaders/naniteFeatureTransformCompute.wgsl';
 import boundsReduceCode from './shaders/gltfFeatureBoundsReduce.wgsl';
@@ -36,7 +39,6 @@ const INITIAL_MODELS_CAPACITY = 64;
 const INITIAL_DRAWS_CAPACITY = 256;
 const BOUNDS_WORDS_PER_FEATURE = 8;
 const COMP_FRAME_FLOATS = 32;
-const MANUAL_RECORD_WORDS = 16;
 const TRANSFORM_STRIDE_WORDS = 24;
 
 export interface GltfTransformDrawHost {
@@ -109,46 +111,6 @@ interface ModelGpuTransformState {
   cachedCustomStateBuffer?: GPUBuffer | undefined;
 }
 
-interface ActiveGltfCustomProgram {
-  readonly id: string;
-  readonly mode: FeatureTransformProgramMode;
-  readonly compiled: CompiledFeatureTransformProgram;
-  readonly uniformBuffer: GPUBuffer;
-  readonly uniformLayout: NormalizedFeatureUniformLayout;
-  readonly stateVec4s: number;
-  readonly fixedStepSeconds: number;
-  readonly maxSubSteps: number;
-  readonly maxDeltaSeconds: number;
-  readonly autoSleep: boolean;
-  readonly wakeOnUniformChange: boolean;
-  uniformBytes: Uint8Array;
-  uniformDirty: boolean;
-  enabled: boolean;
-  paused: boolean;
-  originEcef: readonly [number, number, number] | undefined;
-  boundsPolicy: NormalizedFeatureBoundsPolicy;
-  readonly modelIds: readonly number[] | undefined;
-  timeSeconds: number;
-  accumulatorSeconds: number;
-  lastEncodeTimeMs: number;
-  simulationTick: number;
-  wakeRevision: number;
-  sleepState: FeatureTransformSleepState;
-  activeCount: number;
-  dispatchCount: number;
-  framesSinceReadback: number;
-}
-
-interface GltfSleepReadbackSlot {
-  buffer: GPUBuffer | undefined;
-  capacityModels: number;
-  state: 'idle' | 'encoded' | 'mapping';
-  modelCount: number;
-  pendingWakeRevision: number;
-  programRef: ActiveGltfCustomProgram | undefined;
-  deferredRelease: boolean;
-}
-
 interface PendingGltfStatefulModelCommit {
   readonly state: ModelGpuTransformState;
   readonly nextStateInitialized: boolean;
@@ -156,17 +118,6 @@ interface PendingGltfStatefulModelCommit {
   readonly nextWriteParity: 0 | 1;
   readonly nextStalePrev: boolean;
   readonly nextNeedsStatefulRepair: boolean;
-}
-
-interface PendingGltfStatefulProgramCommit {
-  readonly program: ActiveGltfCustomProgram;
-  readonly nextAccumulatorSeconds: number;
-  readonly nextLastEncodeTimeMs: number;
-  readonly nextTimeSeconds: number;
-  readonly nextSimulationTick: number;
-  readonly nextSleepState: FeatureTransformSleepState;
-  readonly nextFramesSinceReadback: number;
-  readonly dispatchDelta: number;
 }
 
 interface PendingGltfTransformCommit {
@@ -177,11 +128,7 @@ interface PendingGltfTransformCommit {
   }[];
   readonly statelessDispatchDelta: number;
   readonly statefulModelCommits: readonly PendingGltfStatefulModelCommit[];
-  readonly statefulProgramCommit?: PendingGltfStatefulProgramCommit | undefined;
-}
-
-function explodeModeIndex(mode: ModelExplodeMode): number {
-  return mode === 'layered' ? 1 : mode === 'spiral' ? 2 : 0;
+  readonly statefulProgramCommit?: PendingStatefulProgramCommit<GPUBuffer> | undefined;
 }
 
 /**
@@ -202,7 +149,9 @@ export class GltfFeatureTransformPass {
   private _reduceBoundsPipeline!: PipelineHandle<GPUComputePipeline>;
   private _computeTransformsPipeline!: PipelineHandle<GPUComputePipeline>;
   private _transformVerticesPipeline!: PipelineHandle<GPUComputePipeline>;
-  private _customProgram: ActiveGltfCustomProgram | undefined;
+  private readonly _custom: CustomTransformProgramController<GPUBuffer, ModelGpuTransformState>;
+  private readonly _explodeTracker = new ExplodeSnapshotTracker();
+  private readonly _framePacker = new ComponentFramePacker();
 
   private _reduceUniformBuffer!: GPUBuffer;
   private _computeUniformBuffer!: GPUBuffer;
@@ -221,18 +170,6 @@ export class GltfFeatureTransformPass {
   private readonly _models = new Map<number, ModelGpuTransformState>();
   private readonly _pendingRelease: GPUBuffer[] = [];
   private _pendingCommit: PendingGltfTransformCommit | undefined;
-  private _hasExplodeSnapshot = false;
-  private _lastExplodeEnabled = false;
-  private _lastExplodeMode = '';
-  private _lastExplodeProgress = 0;
-  private _lastExplodeRadius = 0;
-  private _lastExplodeSpin = 0;
-  private _lastExplodeScale = 1;
-  private _lastLayerScale = 0;
-  private _lastExplodeOriginX = 0;
-  private _lastExplodeOriginY = 0;
-  private _lastExplodeOriginZ = 0;
-  private _lastExplodeModelIds: readonly number[] | undefined;
   private _destroyed = false;
 
   private readonly _scratchToReduce: ModelGpuTransformState[] = [];
@@ -240,26 +177,6 @@ export class GltfFeatureTransformPass {
   private readonly _scratchStatefulJobs: { state: ModelGpuTransformState; op: 'init' | 'step' | 'repair' }[] =
     [];
   private readonly _scratchStatefulStepModels: ModelGpuTransformState[] = [];
-  private readonly _readbackSlots: [GltfSleepReadbackSlot, GltfSleepReadbackSlot] = [
-    {
-      buffer: undefined,
-      capacityModels: 0,
-      state: 'idle',
-      modelCount: 0,
-      pendingWakeRevision: 0,
-      programRef: undefined,
-      deferredRelease: false,
-    },
-    {
-      buffer: undefined,
-      capacityModels: 0,
-      state: 'idle',
-      modelCount: 0,
-      pendingWakeRevision: 0,
-      programRef: undefined,
-      deferredRelease: false,
-    },
-  ];
   private readonly _scratchReduceDispatches: {
     state: ModelGpuTransformState;
     isInit: boolean;
@@ -267,13 +184,23 @@ export class GltfFeatureTransformPass {
   }[] = [];
   private readonly _scratchDrawJobs: { state: ModelGpuTransformState; db: DrawGpuBinding }[] = [];
 
-  private readonly _tmpMat3 = new Matrix3();
-  private readonly _tmpInvMat3 = new Matrix3();
-  private readonly _tmpDelta = new Cartesian3();
-  private readonly _tmpOrigin = new Cartesian3();
-  private readonly _tmpAnchor = new Cartesian3();
-
-  private constructor(private readonly _backend: WebGPUBackend) {}
+  private constructor(private readonly _backend: WebGPUBackend) {
+    this._custom = new CustomTransformProgramController(
+      _backend,
+      {
+        labelPrefix: 'gltf',
+        createBuffer: (label, size, usage) => _backend.createBufferResource({ label, size, usage }),
+        unwrapBuffer: (buf) => buf,
+        queueRelease: (buf) => {
+          this._pendingRelease.push(buf);
+        },
+        releaseImmediate: (buf) => {
+          _backend.releaseBufferResource(buf);
+        },
+      },
+      'GltfFeatureTransformPass'
+    );
+  }
 
   static async create(backend: WebGPUBackend): Promise<GltfFeatureTransformPass> {
     const pass = new GltfFeatureTransformPass(backend);
@@ -295,242 +222,53 @@ export class GltfFeatureTransformPass {
   }
 
   get hasActiveCustomProgram(): boolean {
-    return this._customProgram !== undefined && this._customProgram.enabled;
+    return this._custom.hasActiveProgram;
   }
 
   doesCustomProgramCoverModel(modelId: number): boolean {
-    const p = this._customProgram;
-    if (p === undefined || !p.enabled) {
-      return false;
-    }
-    return p.modelIds === undefined || p.modelIds.includes(modelId);
+    return this._custom.doesCoverModel(modelId);
   }
 
   inspectCustomProgram(programId = 0): FeatureTransformProgramRuntimeSnapshot | null {
-    const p = this._customProgram;
-    if (this._destroyed || p === undefined) {
-      return null;
-    }
-    return Object.freeze({
-      id: programId,
-      label: p.id,
-      mode: p.mode,
-      enabled: p.enabled,
-      paused: p.paused,
-      sleepState: p.sleepState,
-      simulationTick: p.simulationTick,
-      wakeRevision: p.wakeRevision,
-      activeCount: p.activeCount,
-      dispatchCount: p.dispatchCount,
-      refitCount: 0,
-    });
+    return this._custom.inspect(programId);
   }
 
   /** Compile and activate a stateless or stateful custom WGSL FeatureTransformProgram for glTF models atomically. */
   async setCustomProgram(options: NormalizedFeatureTransformProgramOptions): Promise<void> {
-    if (this._destroyed) {
-      throw new Error('GltfFeatureTransformPass is destroyed.');
-    }
-    const targetLayout = options.mode === 'stateful' ? this._customStatefulLayout : this._customComputeLayout;
-    const compiled = await compileFeatureTransformProgram(this._backend, targetLayout, options);
-    if (this._destroyed) {
-      return;
-    }
-    const uniformBuffer = this._backend.createBufferResource({
-      label: `gltf custom feature uniforms ${options.id}`,
-      size: options.uniformLayout.byteLength,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-    const uniformBytes = new Uint8Array(options.initialUniformBytes);
-    this._backend.device.queue.writeBuffer(
-      uniformBuffer,
-      0,
-      uniformBytes.buffer,
-      uniformBytes.byteOffset,
-      uniformBytes.byteLength
-    );
-    if (this._customProgram !== undefined) {
-      this._pendingRelease.push(this._customProgram.uniformBuffer);
-    }
-    this._customProgram = {
-      id: options.id,
-      mode: options.mode,
-      compiled,
-      uniformBuffer,
-      uniformLayout: options.uniformLayout,
-      stateVec4s: options.stateVec4s,
-      fixedStepSeconds: options.fixedStepSeconds,
-      maxSubSteps: options.maxSubSteps,
-      maxDeltaSeconds: options.maxDeltaSeconds,
-      autoSleep: options.autoSleep,
-      wakeOnUniformChange: options.wakeOnUniformChange,
-      uniformBytes,
-      uniformDirty: false,
-      enabled: options.enabled,
-      paused: options.paused,
-      originEcef: options.originEcef,
-      boundsPolicy: options.boundsPolicy,
-      modelIds: options.modelIds,
-      timeSeconds: 0,
-      accumulatorSeconds: 0,
-      lastEncodeTimeMs: -1,
-      simulationTick: 0,
-      wakeRevision: 1,
-      sleepState: options.mode === 'stateful' ? 'preparing' : 'active',
-      activeCount: 0,
-      dispatchCount: 0,
-      framesSinceReadback: 0,
-    };
-    for (const state of this._models.values()) {
-      if (options.mode !== 'stateful' && state.stateBuffer !== undefined) {
-        this._pendingRelease.push(state.stateBuffer);
-        state.stateBuffer = undefined;
-        state.stateVec4s = 0;
+    await this._custom.setProgram(
+      this._customComputeLayout,
+      this._customStatefulLayout,
+      options,
+      this._models,
+      (state, isStatefulMode) => {
+        if (!isStatefulMode && state.stateBuffer !== undefined) {
+          this._pendingRelease.push(state.stateBuffer);
+          state.stateBuffer = undefined;
+          state.stateVec4s = 0;
+        }
+        state.stalePrev = false;
       }
-      state.stateInitialized = false;
-      state.stateReadSlot = 0;
-      state.stalePrev = false;
-      state.needsStatefulRepair = false;
-      state.customComputeBindGroup = undefined;
-      state.cachedCustomStateBuffer = undefined;
-      state.needsCompute = true;
-    }
+    );
   }
 
   /** Update active custom program uniforms, origin anchor, boundsPolicy, or stateful controls without WGSL recompilation. */
   updateCustomProgram(patch: FeatureTransformProgramPatch): boolean {
-    const p = this._customProgram;
-    if (this._destroyed || p === undefined) {
-      return false;
-    }
-    let changed = false;
-    let shouldWake = false;
-    if (patch.uniformBytes !== undefined) {
-      if (patch.uniformBytes.byteLength !== p.uniformLayout.byteLength) {
-        throw new RangeError(
-          `Custom glTF program "${p.id}" uniform byteLength mismatch (${patch.uniformBytes.byteLength} !== ${p.uniformLayout.byteLength}).`
-        );
-      }
-      p.uniformBytes.set(patch.uniformBytes);
-      p.uniformDirty = true;
-      changed = true;
-      if (p.mode === 'stateful' && p.wakeOnUniformChange) {
-        shouldWake = true;
-      }
-    }
-    if (patch.enabled !== undefined && patch.enabled !== p.enabled) {
-      p.enabled = patch.enabled;
-      changed = true;
-      if (p.mode === 'stateful') {
-        if (p.enabled) {
-          shouldWake = true;
-        } else {
-          for (const state of this._models.values()) {
-            state.needsCompute = true;
-          }
-        }
-      }
-    }
-    if (patch.originEcef !== undefined) {
-      const nextOrigin = patch.originEcef === null ? undefined : patch.originEcef;
-      const sameOrigin =
-        nextOrigin === p.originEcef ||
-        (nextOrigin !== undefined &&
-          p.originEcef !== undefined &&
-          nextOrigin[0] === p.originEcef[0] &&
-          nextOrigin[1] === p.originEcef[1] &&
-          nextOrigin[2] === p.originEcef[2]);
-      if (!sameOrigin) {
-        p.originEcef = nextOrigin;
-        changed = true;
-        if (p.mode === 'stateful' && p.wakeOnUniformChange) {
-          shouldWake = true;
-        }
-      }
-    }
-    if (patch.boundsPolicy !== undefined) {
-      p.boundsPolicy = patch.boundsPolicy;
-      changed = true;
-    }
-    if (patch.paused !== undefined && patch.paused !== p.paused) {
-      p.paused = patch.paused;
-      changed = true;
-      if (p.mode === 'stateful') {
-        if (p.paused) {
-          for (const state of this._models.values()) {
-            if ((p.modelIds === undefined || p.modelIds.includes(state.modelId)) && state.stalePrev) {
-              state.needsStatefulRepair = true;
-            }
-          }
-        } else {
-          p.lastEncodeTimeMs = -1;
-        }
-      }
-    }
-    if (patch.wake === true && p.mode === 'stateful') {
-      shouldWake = true;
-      changed = true;
-    }
-    if (patch.resetState === true && p.mode === 'stateful') {
-      p.wakeRevision++;
-      p.simulationTick = 0;
-      p.timeSeconds = 0;
-      p.accumulatorSeconds = 0;
-      p.lastEncodeTimeMs = -1;
-      p.sleepState = 'preparing';
-      p.activeCount = 0;
-      p.framesSinceReadback = 0;
-      for (const state of this._models.values()) {
-        if (p.modelIds === undefined || p.modelIds.includes(state.modelId)) {
-          state.stateInitialized = false;
-          state.stateReadSlot = 0;
-          state.stalePrev = false;
-          state.needsStatefulRepair = false;
-          state.needsCompute = true;
-        }
-      }
-      changed = true;
-      shouldWake = false;
-    }
-    if (shouldWake && p.mode === 'stateful') {
-      p.wakeRevision++;
-      if (p.sleepState === 'sleeping' || p.sleepState === 'sleepPending') {
-        p.sleepState = 'active';
-      }
-      p.framesSinceReadback = 0;
-      p.lastEncodeTimeMs = -1;
-    }
-    if (changed && p.mode === 'stateless') {
-      for (const state of this._models.values()) {
-        if (p.modelIds === undefined || p.modelIds.includes(state.modelId)) {
-          state.needsCompute = true;
-        }
-      }
-    }
-    return changed;
+    return this._custom.updateProgram(patch, this._models, {
+      onResetStatefulUnit: (state) => {
+        state.stalePrev = false;
+      },
+    });
   }
 
   clearCustomProgram(): boolean {
-    if (this._customProgram === undefined) {
-      return false;
-    }
-    this._pendingRelease.push(this._customProgram.uniformBuffer);
-    this._customProgram = undefined;
-    for (const state of this._models.values()) {
+    return this._custom.clearProgram(this._models, (state) => {
       if (state.stateBuffer !== undefined) {
         this._pendingRelease.push(state.stateBuffer);
         state.stateBuffer = undefined;
         state.stateVec4s = 0;
       }
-      state.stateInitialized = false;
-      state.stateReadSlot = 0;
       state.stalePrev = false;
-      state.needsStatefulRepair = false;
-      state.customComputeBindGroup = undefined;
-      state.cachedCustomStateBuffer = undefined;
-      state.needsCompute = true;
-    }
-    return true;
+    });
   }
 
   private async _prepare(): Promise<void> {
@@ -561,33 +299,8 @@ export class GltfFeatureTransformPass {
       { binding: 4, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
     ]);
 
-    this._customComputeLayout = await layout([
-      {
-        binding: 0,
-        visibility: STAGE_COMPUTE,
-        buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 80 },
-      },
-      { binding: 1, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
-      { binding: 2, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
-      { binding: 3, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
-      { binding: 4, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
-      { binding: 5, visibility: STAGE_COMPUTE, buffer: { type: 'uniform' } },
-    ]);
-
-    this._customStatefulLayout = await layout([
-      {
-        binding: 0,
-        visibility: STAGE_COMPUTE,
-        buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 80 },
-      },
-      { binding: 1, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
-      { binding: 2, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
-      { binding: 3, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
-      { binding: 4, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
-      { binding: 5, visibility: STAGE_COMPUTE, buffer: { type: 'uniform' } },
-      { binding: 6, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
-      { binding: 7, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
-    ]);
+    this._customComputeLayout = await createCustomComputeBindGroupLayout(b);
+    this._customStatefulLayout = await createCustomStatefulBindGroupLayout(b);
 
     this._vertexLayout = await layout([
       {
@@ -610,7 +323,7 @@ export class GltfFeatureTransformPass {
         id: 'gltfFeatureTransform.compute',
         stage: 'compute',
         entryPoints: ['computeFeatureTransforms'],
-        code: `${pcgHashCode}\n${transformComputeCode}`,
+        code: `${pcgHashCode}\n${featureTransformMathCode}\n${transformComputeCode}`,
       }),
     });
     this._modules.push(computeMod);
@@ -620,7 +333,7 @@ export class GltfFeatureTransformPass {
         id: 'gltfFeatureTransform.boundsReduce',
         stage: 'compute',
         entryPoints: ['initGltfFeatureBounds', 'reduceGltfFeatureBounds'],
-        code: boundsReduceCode,
+        code: `${featureTransformMathCode}\n${boundsReduceCode}`,
       }),
     });
     this._modules.push(reduceMod);
@@ -883,42 +596,11 @@ export class GltfFeatureTransformPass {
       return;
     }
 
-    const totalWords = state.localCount + overrides.size * MANUAL_RECORD_WORDS;
-    const words = new Uint32Array(totalWords);
-    const floats = new Float32Array(words.buffer);
-    let cursor = state.localCount;
-    for (const [lid, tr] of overrides) {
-      words[lid] = cursor >>> 0;
-      if (tr.kind === 'matrix') {
-        words[cursor] = 0;
-        words[cursor + 1] = 0;
-        for (let k = 0; k < 12; k++) {
-          floats[cursor + 4 + k] = tr.rows[k]!;
-        }
-      } else {
-        words[cursor] = 1;
-        words[cursor + 1] = tr.pivot !== undefined ? 1 : 0;
-        floats[cursor + 4] = tr.translation[0];
-        floats[cursor + 5] = tr.translation[1];
-        floats[cursor + 6] = tr.translation[2];
-        floats[cursor + 7] = tr.rotation[0];
-        floats[cursor + 8] = tr.rotation[1];
-        floats[cursor + 9] = tr.rotation[2];
-        floats[cursor + 10] = tr.scale[0];
-        floats[cursor + 11] = tr.scale[1];
-        floats[cursor + 12] = tr.scale[2];
-        if (tr.pivot !== undefined) {
-          floats[cursor + 13] = tr.pivot[0];
-          floats[cursor + 14] = tr.pivot[1];
-          floats[cursor + 15] = tr.pivot[2];
-        }
-      }
-      cursor += MANUAL_RECORD_WORDS;
-    }
+    const words = packManualFeatureOverrides(state.localCount, overrides);
     this._pendingRelease.push(state.manualBuffer);
     state.manualBuffer = this._backend.createBufferResource({
       label: `gltf feature manual m${modelId}`,
-      size: totalWords * 4,
+      size: words.byteLength,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
     this._backend.device.queue.writeBuffer(state.manualBuffer, 0, words);
@@ -977,62 +659,15 @@ export class GltfFeatureTransformPass {
     }
     const device = this._backend.device;
     const safeLayerScale = Math.max(0.5, layerHeightScale);
-    const activeCustom =
-      this._customProgram !== undefined && this._customProgram.enabled ? this._customProgram : undefined;
+    const customProg = this._custom.program;
+    const activeCustom = customProg !== undefined && customProg.enabled ? customProg : undefined;
     const activeStateful =
       activeCustom !== undefined && activeCustom.mode === 'stateful' ? activeCustom : undefined;
     const isModelStateful = (state: ModelGpuTransformState): boolean =>
       activeStateful !== undefined &&
       (activeStateful.modelIds === undefined || activeStateful.modelIds.includes(state.modelId));
 
-    const explodeEnabled = explode !== undefined && explode.enabled;
-    const explodeMode = explodeEnabled ? explode.mode : '';
-    const explodeProgress = explodeEnabled ? explode.progress : 0;
-    const explodeRadius = explodeEnabled ? explode.radius : 0;
-    const explodeSpin = explodeEnabled ? explode.spin : 0;
-    const explodeScale = explodeEnabled ? explode.scale : 1;
-    const explodeIds = explodeEnabled ? explode.modelIds : undefined;
-    let explodeChanged =
-      !this._hasExplodeSnapshot ||
-      explodeEnabled !== this._lastExplodeEnabled ||
-      explodeMode !== this._lastExplodeMode ||
-      explodeProgress !== this._lastExplodeProgress ||
-      explodeRadius !== this._lastExplodeRadius ||
-      explodeSpin !== this._lastExplodeSpin ||
-      explodeScale !== this._lastExplodeScale ||
-      safeLayerScale !== this._lastLayerScale ||
-      originEcef[0] !== this._lastExplodeOriginX ||
-      originEcef[1] !== this._lastExplodeOriginY ||
-      originEcef[2] !== this._lastExplodeOriginZ;
-    if (!explodeChanged && explodeIds !== this._lastExplodeModelIds) {
-      if (
-        explodeIds === undefined ||
-        this._lastExplodeModelIds === undefined ||
-        explodeIds.length !== this._lastExplodeModelIds.length
-      ) {
-        explodeChanged = true;
-      } else {
-        for (let i = 0; i < explodeIds.length; i++) {
-          if (explodeIds[i] !== this._lastExplodeModelIds[i]) {
-            explodeChanged = true;
-            break;
-          }
-        }
-      }
-    }
-    if (explodeChanged) {
-      this._hasExplodeSnapshot = true;
-      this._lastExplodeEnabled = explodeEnabled;
-      this._lastExplodeMode = explodeMode;
-      this._lastExplodeProgress = explodeProgress;
-      this._lastExplodeRadius = explodeRadius;
-      this._lastExplodeSpin = explodeSpin;
-      this._lastExplodeScale = explodeScale;
-      this._lastLayerScale = safeLayerScale;
-      this._lastExplodeOriginX = originEcef[0];
-      this._lastExplodeOriginY = originEcef[1];
-      this._lastExplodeOriginZ = originEcef[2];
-      this._lastExplodeModelIds = explodeIds === undefined ? undefined : explodeIds.slice();
+    if (this._explodeTracker.update(explode, originEcef, safeLayerScale)) {
       for (const state of this._models.values()) {
         if (!isModelStateful(state)) {
           state.needsCompute = true;
@@ -1154,7 +789,7 @@ export class GltfFeatureTransformPass {
     const reduceCommits: ModelGpuTransformState[] = [];
     const computeCommits: { state: ModelGpuTransformState; nextWriteParity: 0 | 1 }[] = [];
     const statefulModelCommits: PendingGltfStatefulModelCommit[] = [];
-    let statefulProgramCommit: PendingGltfStatefulProgramCommit | undefined;
+    let statefulProgramCommit: PendingStatefulProgramCommit<GPUBuffer> | undefined;
     let statelessDispatchDelta = 0;
 
     // 1. One-time GPU per-feature bounds/centroid reduction per newly active glTF model (unbounded, transactional).
@@ -1418,16 +1053,7 @@ export class GltfFeatureTransformPass {
       }
     }
 
-    if (activeCustom !== undefined && activeCustom.uniformDirty) {
-      device.queue.writeBuffer(
-        activeCustom.uniformBuffer,
-        0,
-        activeCustom.uniformBytes.buffer,
-        activeCustom.uniformBytes.byteOffset,
-        activeCustom.uniformBytes.byteLength
-      );
-      activeCustom.uniformDirty = false;
-    }
+    this._custom.flushDirtyUniforms(device);
     device.queue.writeBuffer(
       this._computeUniformBuffer,
       0,
@@ -1617,30 +1243,13 @@ export class GltfFeatureTransformPass {
         !anyStatefulUninit &&
         (p.framesSinceReadback >= 1 || p.sleepState === 'sleepPending')
       ) {
-        const slot = this._readbackSlots.find((s) => s.state === 'idle');
-        if (slot !== undefined) {
-          const modelCount = statefulStepModels.length;
-          if (slot.buffer === undefined || slot.capacityModels < modelCount) {
-            if (slot.buffer !== undefined) {
-              this._pendingRelease.push(slot.buffer);
-            }
-            const nextCap = Math.max(4, modelCount);
-            slot.buffer = this._backend.createBufferResource({
-              label: 'gltf stateful activeCount readback',
-              size: nextCap * 16,
-              usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-            });
-            slot.capacityModels = nextCap;
-          }
-          for (let k = 0; k < modelCount; k++) {
-            encoder.copyBufferToBuffer(statefulStepModels[k]!.stateBuffer!, 0, slot.buffer, k * 16, 16);
-          }
-          slot.state = 'encoded';
-          slot.modelCount = modelCount;
-          slot.pendingWakeRevision = p.wakeRevision;
-          slot.programRef = p;
-          encodedReadback = true;
-        }
+        encodedReadback = this._custom.encodeSleepReadback(
+          encoder,
+          p,
+          statefulStepModels,
+          (s) => s.stateBuffer!,
+          statefulStepTargetTick
+        );
       }
 
       const nextSleep: FeatureTransformSleepState =
@@ -1771,119 +1380,19 @@ export class GltfFeatureTransformPass {
         s.state.needsStatefulRepair = s.nextNeedsStatefulRepair;
         s.state.needsCompute = false;
       }
-      if (this._customProgram !== undefined && commit.statelessDispatchDelta > 0) {
-        this._customProgram.dispatchCount += commit.statelessDispatchDelta;
-      }
-      const sp = commit.statefulProgramCommit;
-      if (sp !== undefined && this._customProgram === sp.program) {
-        sp.program.accumulatorSeconds = sp.nextAccumulatorSeconds;
-        sp.program.lastEncodeTimeMs = sp.nextLastEncodeTimeMs;
-        sp.program.timeSeconds = sp.nextTimeSeconds;
-        sp.program.simulationTick = sp.nextSimulationTick;
-        sp.program.sleepState = sp.nextSleepState;
-        sp.program.framesSinceReadback = sp.nextFramesSinceReadback;
-        sp.program.dispatchCount += sp.dispatchDelta;
-      }
-      for (let i = 0; i < this._readbackSlots.length; i++) {
-        const slot = this._readbackSlots[i]!;
-        if (slot.state === 'encoded' && slot.buffer !== undefined) {
-          this._startSleepReadback(slot);
-        }
-      }
-    } else if (!submitted) {
-      for (let i = 0; i < this._readbackSlots.length; i++) {
-        const slot = this._readbackSlots[i]!;
-        if (slot.state === 'encoded') {
-          slot.state = 'idle';
-          slot.programRef = undefined;
-        }
-      }
     }
+    this._custom.settle(
+      submitted,
+      this._models,
+      commit?.statefulProgramCommit,
+      commit?.statelessDispatchDelta ?? 0
+    );
     if ((submitted || this._destroyed) && this._pendingRelease.length > 0) {
       for (const buf of this._pendingRelease) {
         this._backend.releaseBufferResource(buf);
       }
       this._pendingRelease.length = 0;
     }
-  }
-
-  private _startSleepReadback(slot: GltfSleepReadbackSlot): void {
-    const buffer = slot.buffer!;
-    const modelCount = slot.modelCount;
-    const expectedWakeRev = slot.pendingWakeRevision;
-    const progRef = slot.programRef;
-    slot.state = 'mapping';
-    const byteLen = modelCount * 16;
-    void buffer
-      .mapAsync(1 /* GPUMapMode.READ */, 0, byteLen)
-      .then(
-        () => {
-          let totalActive = 0;
-          try {
-            const words = new Uint32Array(buffer.getMappedRange(0, byteLen));
-            for (let k = 0; k < modelCount; k++) {
-              totalActive += words[k * 4]!;
-            }
-          } finally {
-            buffer.unmap();
-          }
-          if (
-            this._destroyed ||
-            progRef === undefined ||
-            this._customProgram !== progRef ||
-            progRef.mode !== 'stateful' ||
-            !progRef.enabled ||
-            progRef.paused ||
-            !progRef.autoSleep
-          ) {
-            return;
-          }
-          if (expectedWakeRev !== progRef.wakeRevision) {
-            return;
-          }
-          progRef.activeCount = totalActive;
-          let anyUninit = false;
-          for (const state of this._models.values()) {
-            if (
-              (progRef.modelIds === undefined || progRef.modelIds.includes(state.modelId)) &&
-              !state.stateInitialized
-            ) {
-              anyUninit = true;
-              break;
-            }
-          }
-          if (totalActive === 0 && !anyUninit) {
-            if (progRef.sleepState === 'active') {
-              progRef.sleepState = 'sleepPending';
-            } else if (progRef.sleepState === 'sleepPending') {
-              progRef.sleepState = 'sleeping';
-              for (const state of this._models.values()) {
-                if (
-                  (progRef.modelIds === undefined || progRef.modelIds.includes(state.modelId)) &&
-                  state.stalePrev
-                ) {
-                  state.needsStatefulRepair = true;
-                }
-              }
-            }
-          } else if (progRef.sleepState === 'sleepPending') {
-            progRef.sleepState = 'active';
-          }
-        },
-        () => {}
-      )
-      .finally(() => {
-        slot.state = 'idle';
-        slot.programRef = undefined;
-        if (slot.deferredRelease) {
-          slot.deferredRelease = false;
-          if (slot.buffer === buffer) {
-            slot.buffer = undefined;
-            slot.capacityModels = 0;
-          }
-          this._backend.releaseBufferResource(buffer);
-        }
-      });
   }
 
   private _ensureReduceUniformCapacity(required: number): void {
@@ -1952,23 +1461,7 @@ export class GltfFeatureTransformPass {
     for (const id of Array.from(this._models.keys())) {
       this.removeModel(id);
     }
-    for (let i = 0; i < this._readbackSlots.length; i++) {
-      const slot = this._readbackSlots[i]!;
-      if (slot.buffer !== undefined) {
-        if (slot.state === 'mapping') {
-          slot.deferredRelease = true;
-        } else {
-          this._pendingRelease.push(slot.buffer);
-          slot.buffer = undefined;
-          slot.capacityModels = 0;
-        }
-      }
-      slot.programRef = undefined;
-    }
-    if (this._customProgram !== undefined) {
-      this._pendingRelease.push(this._customProgram.uniformBuffer);
-      this._customProgram = undefined;
-    }
+    this._custom.destroy();
     this.settle();
     if (this._reduceUniformBuffer !== undefined) {
       this._backend.releaseBufferResource(this._reduceUniformBuffer);
@@ -2000,78 +1493,27 @@ export class GltfFeatureTransformPass {
     originEcef: readonly [number, number, number],
     upEcef: readonly [number, number, number]
   ): void {
-    const slots = Math.max(1, state.draws.length);
-    const data = new Float32Array(slots * COMP_FRAME_FLOATS);
-    const dataU32 = new Uint32Array(data.buffer);
-    const origin = Cartesian3.fromElements(originEcef[0], originEcef[1], originEcef[2], this._tmpOrigin);
-    const upLenRaw = Math.hypot(upEcef[0], upEcef[1], upEcef[2]);
-    const ux = upLenRaw > 1e-9 ? upEcef[0] / upLenRaw : 0;
-    const uy = upLenRaw > 1e-9 ? upEcef[1] / upLenRaw : 0;
-    const uz = upLenRaw > 1e-9 ? upEcef[2] / upLenRaw : 1;
-
-    for (let i = 0; i < slots; i++) {
-      const b = i * COMP_FRAME_FLOATS;
-      data[b + 4] = ux;
-      data[b + 5] = uy;
-      data[b + 6] = uz;
-      data[b + 8] = 1;
-      data[b + 13] = 1;
-      data[b + 18] = 1;
-      data[b + 20] = 1;
-      data[b + 25] = 1;
-      data[b + 30] = 1;
-    }
-
+    const { data, dataU32, origin, ux, uy, uz } = this._framePacker.allocateDefaultBuffer(
+      state.draws.length,
+      originEcef,
+      upEcef
+    );
     for (let i = 0; i < state.draws.length; i++) {
       const drawHost = state.draws[i]!.draw;
-      const m = drawHost.world;
-      Matrix4.getTranslation(m, this._tmpAnchor);
-      Matrix4.getMatrix3(m, this._tmpMat3);
-      Cartesian3.subtract(this._tmpAnchor, origin, this._tmpDelta);
-      let invOk = true;
-      try {
-        Matrix3.inverse(this._tmpMat3, this._tmpInvMat3);
-      } catch {
-        invOk = false;
-      }
       const isTranslucent =
         drawHost.styleTranslucent === true ||
         (drawHost.data.color !== undefined && drawHost.data.color[3] < 0.999);
-      const base = i * COMP_FRAME_FLOATS;
-      data[base] = this._tmpDelta.x;
-      data[base + 1] = this._tmpDelta.y;
-      data[base + 2] = this._tmpDelta.z;
-      dataU32[base + 3] = (isTranslucent ? FEATURE_MATERIAL_TRANSLUCENT : FEATURE_MATERIAL_OPAQUE) >>> 0;
-      data[base + 4] = ux;
-      data[base + 5] = uy;
-      data[base + 6] = uz;
-      data[base + 7] = 0;
-      if (invOk) {
-        data[base + 8] = this._tmpMat3[0]!;
-        data[base + 9] = this._tmpMat3[1]!;
-        data[base + 10] = this._tmpMat3[2]!;
-        data[base + 11] = 0;
-        data[base + 12] = this._tmpMat3[3]!;
-        data[base + 13] = this._tmpMat3[4]!;
-        data[base + 14] = this._tmpMat3[5]!;
-        data[base + 15] = 0;
-        data[base + 16] = this._tmpMat3[6]!;
-        data[base + 17] = this._tmpMat3[7]!;
-        data[base + 18] = this._tmpMat3[8]!;
-        data[base + 19] = 0;
-        data[base + 20] = this._tmpInvMat3[0]!;
-        data[base + 21] = this._tmpInvMat3[3]!;
-        data[base + 22] = this._tmpInvMat3[6]!;
-        data[base + 23] = 0;
-        data[base + 24] = this._tmpInvMat3[1]!;
-        data[base + 25] = this._tmpInvMat3[4]!;
-        data[base + 26] = this._tmpInvMat3[7]!;
-        data[base + 27] = 0;
-        data[base + 28] = this._tmpInvMat3[2]!;
-        data[base + 29] = this._tmpInvMat3[5]!;
-        data[base + 30] = this._tmpInvMat3[8]!;
-        data[base + 31] = 0;
-      }
+      this._framePacker.writeSlot(
+        data,
+        dataU32,
+        i,
+        drawHost.world,
+        origin,
+        ux,
+        uy,
+        uz,
+        isTranslucent ? FEATURE_MATERIAL_TRANSLUCENT : FEATURE_MATERIAL_OPAQUE
+      );
     }
     this._backend.device.queue.writeBuffer(state.compFramesBuffer, 0, data);
   }

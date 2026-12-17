@@ -1,23 +1,26 @@
 import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
 import type { GpuBufferManager, ManagedBufferBacking } from '../../../gpu/buffers/GpuBufferManager.js';
 import { encodePositionHighLow } from '../../../gpu/coordinates/encodePositionHighLow.js';
-import type { NativeGeometryData } from '../../../../shared/nanite/NativeGeometry.js';
-import type { NativeLodDirectory, NativeLodGroup } from '../../../../shared/nanite/NativeLodDirectory.js';
-import { nativeLodClusterStride } from '../../../../shared/nanite/NativeLodDirectory.js';
+import type { NativeLodDirectory } from '../../../../shared/nanite/NativeLodDirectory.js';
 import { writeModelProjection } from '../../model/writeModelProjection.js';
-import { readPackedClusterBoxes } from '../readPackedClusterBoxes.js';
 import { FreeSpanAllocator, SlotFreelist } from './FreeSpanAllocator.js';
 import {
   NANITE_BINS_PER_BANK,
-  NANITE_CHILD_FLAG_STOP_DESCENT,
-  NANITE_CLUSTER_LOD_WORDS,
   NANITE_INSTANCE_CULL_WORDS,
   NANITE_INSTANCE_RECORD_WORDS,
-  NANITE_NODE_CHILD_WORDS,
   NANITE_PRIORITY_HASH_WORDS,
   NANITE_RESOURCE_RECORD_WORDS,
   NANITE_STATE_HEADER_WORDS,
 } from './NaniteLimits.js';
+import { GrowableWordBuffer, StaticSceneBuffer } from './NaniteSceneBuffers.js';
+import {
+  analyzeDirectoryForRegistration,
+  floatToHalfCeil,
+  packResourceTables,
+} from './NaniteHierarchyPacker.js';
+
+export { floatToHalfCeil } from './NaniteHierarchyPacker.js';
+export { buildBootstrapRootDirectory, computeQuantizedClusterBoxes } from './NaniteBootstrapBuilder.js';
 
 const INITIAL_RESOURCE_SLOTS = 256;
 const INITIAL_HIERARCHY_WORDS = 65_536;
@@ -25,57 +28,6 @@ const INITIAL_RESIDENCY_WORDS = 32_768;
 const INITIAL_INSTANCE_SLOTS = 256;
 const INITIAL_TRANSFORM_SLOTS = 64;
 const INITIAL_STATE_SECTION_WORDS = 4096;
-
-const binary16Table = new Float32Array(65536);
-for (let i = 0; i < 65536; i++) {
-  const e = (i >>> 10) & 31;
-  const m = i & 1023;
-  binary16Table[i] =
-    ((i & 0x8000) !== 0 ? -1 : 1) *
-    (e === 31 ? Infinity : e === 0 ? m * 2 ** -24 : (1 + m / 1024) * 2 ** (e - 15));
-}
-
-const _halfScratchF32 = new Float32Array(1);
-const _halfScratchU32 = new Uint32Array(_halfScratchF32.buffer);
-
-/** Conservative round-up conversion of a non-negative float32 to IEEE 754 binary16. */
-export function floatToHalfCeil(value: number): number {
-  if (!(value > 0)) {
-    return 0;
-  }
-  if (!Number.isFinite(value) || value >= 65504) {
-    return 0x7bff;
-  }
-  _halfScratchF32[0] = value;
-  const bits = _halfScratchU32[0]!;
-  const exp32 = (bits >>> 23) & 0xff;
-  const mant32 = bits & 0x7fffff;
-  let exp16 = exp32 - 127 + 15;
-  if (exp16 <= 0) {
-    if (exp16 < -10) {
-      return 1;
-    }
-    const fullMant = 0x800000 | mant32;
-    const shift = 14 - exp16;
-    const q = (fullMant + ((1 << shift) - 1)) >>> shift;
-    return q;
-  }
-  if (exp16 >= 31) {
-    return 0x7bff;
-  }
-  let mant16 = mant32 >>> 13;
-  if ((mant32 & 0x1fff) !== 0) {
-    mant16++;
-    if (mant16 === 1024) {
-      mant16 = 0;
-      exp16++;
-      if (exp16 >= 31) {
-        return 0x7bff;
-      }
-    }
-  }
-  return (exp16 << 10) | mant16;
-}
 
 export interface NaniteResourceHandle {
   readonly resourceSlot: number;
@@ -215,419 +167,6 @@ interface StateMigration {
   readonly oldHistoryBank0Base: number;
   readonly oldHistoryBank1Base: number;
   readonly oldHistoryWords: number;
-}
-
-interface StaticSection {
-  words: Uint32Array<ArrayBuffer>;
-  floats: Float32Array<ArrayBuffer>;
-  dirtyMin: number;
-  dirtyMax: number;
-  writtenExtent: number;
-}
-
-class StaticSceneBuffer {
-  backing: ManagedBufferBacking;
-  buffer: GPUBuffer;
-  readonly resources: StaticSection;
-  readonly hierarchy: StaticSection;
-  private _pendingRelease: ManagedBufferBacking | undefined;
-
-  constructor(
-    private readonly _manager: GpuBufferManager,
-    initialResourceWords: number,
-    initialHierarchyWords: number,
-    private readonly _usage: GPUBufferUsageFlags,
-    private readonly _maxBindingBytes: number,
-    private readonly _onGrow: () => void
-  ) {
-    const resCap = Math.max(NANITE_RESOURCE_RECORD_WORDS, initialResourceWords);
-    const hierCap = Math.max(64, initialHierarchyWords);
-    const resAb = new ArrayBuffer(resCap * 4);
-    const hierAb = new ArrayBuffer(hierCap * 4);
-    this.resources = {
-      words: new Uint32Array(resAb),
-      floats: new Float32Array(resAb),
-      dirtyMin: Infinity,
-      dirtyMax: 0,
-      writtenExtent: 0,
-    };
-    this.hierarchy = {
-      words: new Uint32Array(hierAb),
-      floats: new Float32Array(hierAb),
-      dirtyMin: Infinity,
-      dirtyMax: 0,
-      writtenExtent: 0,
-    };
-    this.backing = this._createBacking((resCap + hierCap) * 4);
-    this.buffer = this.backing.resource.resource!;
-  }
-
-  get hierarchyBaseWord(): number {
-    return this.resources.words.length;
-  }
-
-  ensureCapacity(neededResWords: number, neededHierWords: number, liveHierExtent: number): void {
-    const oldResCap = this.resources.words.length;
-    const oldHierCap = this.hierarchy.words.length;
-    if (neededResWords <= oldResCap && neededHierWords <= oldHierCap) {
-      return;
-    }
-
-    let nextResCap = oldResCap;
-    while (nextResCap < neededResWords) {
-      nextResCap *= 2;
-    }
-    let nextHierCap = oldHierCap;
-    while (nextHierCap < neededHierWords) {
-      nextHierCap *= 2;
-    }
-
-    const maxTotalWords = Math.floor(this._maxBindingBytes / 4);
-    if (neededResWords + neededHierWords > maxTotalWords) {
-      throw new RangeError(
-        `StaticSceneBuffer required ${(neededResWords + neededHierWords) * 4} bytes exceeding storage binding limit ${this._maxBindingBytes}.`
-      );
-    }
-    if (nextResCap + nextHierCap > maxTotalWords) {
-      // Clamp power-of-2 over-allocation so resources + hierarchy stays strictly within maxStorageBufferBindingSize.
-      const maxRes = Math.max(neededResWords, Math.min(nextResCap, maxTotalWords - neededHierWords));
-      nextResCap = Math.min(nextResCap, maxRes);
-      nextHierCap = Math.max(neededHierWords, (maxTotalWords - nextResCap) & ~3);
-    }
-
-    const nextBacking = this._createBacking((nextResCap + nextHierCap) * 4);
-    if (nextResCap > oldResCap) {
-      const nextAb = new ArrayBuffer(nextResCap * 4);
-      const nextWords = new Uint32Array(nextAb);
-      nextWords.set(this.resources.words);
-      this.resources.words = nextWords;
-      this.resources.floats = new Float32Array(nextAb);
-    }
-    if (nextHierCap > oldHierCap) {
-      const nextAb = new ArrayBuffer(nextHierCap * 4);
-      const nextWords = new Uint32Array(nextAb);
-      nextWords.set(this.hierarchy.words.subarray(0, Math.min(liveHierExtent, oldHierCap)));
-      this.hierarchy.words = nextWords;
-      this.hierarchy.floats = new Float32Array(nextAb);
-    }
-
-    if (this._pendingRelease !== undefined) {
-      // Intermediate unsubmitted buffer has never been seen by GPU commands; safe to release immediately.
-      this._manager.releaseBacking(this.backing);
-    } else {
-      this._pendingRelease = this.backing;
-    }
-    this.backing = nextBacking;
-    this.buffer = nextBacking.resource.resource!;
-
-    const resMark = Math.max(neededResWords, Math.min(this.resources.writtenExtent, nextResCap));
-    if (resMark > 0) {
-      this.resources.dirtyMin = 0;
-      this.resources.dirtyMax = Math.max(this.resources.dirtyMax, resMark);
-    }
-    const hierMark = Math.max(liveHierExtent, Math.min(this.hierarchy.writtenExtent, nextHierCap));
-    if (hierMark > 0) {
-      this.hierarchy.dirtyMin = 0;
-      this.hierarchy.dirtyMax = Math.max(this.hierarchy.dirtyMax, hierMark);
-    }
-    this._onGrow();
-  }
-
-  markResourceDirty(startWord: number, endWord: number): void {
-    _markSectionDirty(this.resources, startWord, endWord);
-  }
-
-  markHierarchyDirty(startWord: number, endWord: number): void {
-    _markSectionDirty(this.hierarchy, startWord, endWord);
-  }
-
-  flush(queue: GPUQueue): ManagedBufferBacking | undefined {
-    const resBase = 0;
-    if (this.resources.dirtyMin < this.resources.dirtyMax) {
-      const start = Math.max(0, this.resources.dirtyMin);
-      const end = Math.min(this.resources.words.length, this.resources.dirtyMax);
-      if (end > start) {
-        queue.writeBuffer(
-          this.buffer,
-          (resBase + start) * 4,
-          this.resources.words.buffer,
-          start * 4,
-          (end - start) * 4
-        );
-        if (end > this.resources.writtenExtent) {
-          this.resources.writtenExtent = end;
-        }
-      }
-      this.resources.dirtyMin = Infinity;
-      this.resources.dirtyMax = 0;
-    }
-    if (this.hierarchy.dirtyMin < this.hierarchy.dirtyMax) {
-      const start = Math.max(0, this.hierarchy.dirtyMin);
-      const end = Math.min(this.hierarchy.words.length, this.hierarchy.dirtyMax);
-      if (end > start) {
-        queue.writeBuffer(
-          this.buffer,
-          (this.hierarchyBaseWord + start) * 4,
-          this.hierarchy.words.buffer,
-          start * 4,
-          (end - start) * 4
-        );
-        if (end > this.hierarchy.writtenExtent) {
-          this.hierarchy.writtenExtent = end;
-        }
-      }
-      this.hierarchy.dirtyMin = Infinity;
-      this.hierarchy.dirtyMax = 0;
-    }
-    const releaseAfterSubmit = this._pendingRelease;
-    this._pendingRelease = undefined;
-    return releaseAfterSubmit;
-  }
-
-  restorePendingRelease(backing: ManagedBufferBacking): void {
-    if (this._pendingRelease === undefined) {
-      this._pendingRelease = backing;
-    } else {
-      this._manager.releaseBacking(backing);
-    }
-  }
-
-  destroy(): void {
-    this._manager.releaseBacking(this.backing);
-    if (this._pendingRelease !== undefined) {
-      this._manager.releaseBacking(this._pendingRelease);
-      this._pendingRelease = undefined;
-    }
-  }
-
-  private _createBacking(bytes: number): ManagedBufferBacking {
-    const res = this._manager.tryCreateBacking({
-      label: 'nanite scene static',
-      size: bytes,
-      usage: this._usage,
-    });
-    if ('reason' in res) {
-      throw new RangeError(`NaniteSceneTable backing rejected (static): ${res.reason}`, { cause: res });
-    }
-    return res;
-  }
-}
-
-function _markSectionDirty(sec: StaticSection, startWord: number, endWord: number): void {
-  if (endWord <= startWord) {
-    return;
-  }
-  if (startWord < sec.dirtyMin) {
-    sec.dirtyMin = startWord;
-  }
-  if (endWord > sec.dirtyMax) {
-    sec.dirtyMax = endWord;
-  }
-}
-
-const WORD_BUF_DIRTY_PAGE_SHIFT = 10; // 1024 u32 words = 4 KiB dirty page granularity
-
-class GrowableWordBuffer {
-  backing: ManagedBufferBacking;
-  buffer: GPUBuffer;
-  words: Uint32Array<ArrayBuffer>;
-  floats: Float32Array<ArrayBuffer>;
-  private _dirtyBitmap: Uint32Array;
-  private _dirtyPageMin = Infinity;
-  private _dirtyPageMax = -1;
-  private _needsFullUpload = false;
-  private _fullUploadEnd = 0;
-  private _writtenExtent = 0;
-
-  constructor(
-    private readonly _manager: GpuBufferManager,
-    private readonly _label: string,
-    initialWords: number,
-    private readonly _usage: GPUBufferUsageFlags,
-    private readonly _onGrow: () => void
-  ) {
-    const cap = Math.max(16, initialWords);
-    const ab = new ArrayBuffer(cap * 4);
-    this.words = new Uint32Array(ab);
-    this.floats = new Float32Array(ab);
-    this._dirtyBitmap = new Uint32Array(
-      Math.max(1, Math.ceil(Math.ceil(cap / (1 << WORD_BUF_DIRTY_PAGE_SHIFT)) / 32))
-    );
-    this.backing = this._createBacking(cap * 4);
-    this.buffer = this.backing.resource.resource!;
-  }
-
-  get wordCapacity(): number {
-    return this.words.length;
-  }
-
-  ensureWords(neededWords: number, liveExtentWords: number): void {
-    if (neededWords <= this.words.length) {
-      return;
-    }
-    let nextCap = this.words.length;
-    while (nextCap < neededWords) {
-      nextCap *= 2;
-    }
-    const nextAb = new ArrayBuffer(nextCap * 4);
-    const nextWords = new Uint32Array(nextAb);
-    nextWords.set(this.words.subarray(0, Math.min(liveExtentWords, this.words.length)));
-    const nextBacking = this._createBacking(nextCap * 4);
-    this._manager.releaseBacking(this.backing);
-    this.backing = nextBacking;
-    this.buffer = nextBacking.resource.resource!;
-    this.words = nextWords;
-    this.floats = new Float32Array(nextAb);
-    const nextBitmapWords = Math.max(
-      1,
-      Math.ceil(Math.ceil(nextCap / (1 << WORD_BUF_DIRTY_PAGE_SHIFT)) / 32)
-    );
-    if (nextBitmapWords > this._dirtyBitmap.length) {
-      this._dirtyBitmap = new Uint32Array(nextBitmapWords);
-    } else {
-      this._dirtyBitmap.fill(0);
-    }
-    this._dirtyPageMin = Infinity;
-    this._dirtyPageMax = -1;
-    const markEnd = Math.max(liveExtentWords, Math.min(this._writtenExtent, nextCap));
-    if (markEnd > 0) {
-      this._needsFullUpload = true;
-      this._fullUploadEnd = Math.max(this._fullUploadEnd, markEnd);
-    }
-    this._onGrow();
-  }
-
-  markDirty(startWord: number, endWord: number): void {
-    if (endWord <= startWord) {
-      return;
-    }
-    if (endWord > this._writtenExtent) {
-      this._writtenExtent = endWord;
-    }
-    if (this._needsFullUpload) {
-      if (endWord > this._fullUploadEnd) {
-        this._fullUploadEnd = endWord;
-      }
-      return;
-    }
-    const firstPage = startWord >>> WORD_BUF_DIRTY_PAGE_SHIFT;
-    const lastPage = (endWord - 1) >>> WORD_BUF_DIRTY_PAGE_SHIFT;
-    if (firstPage < this._dirtyPageMin) {
-      this._dirtyPageMin = firstPage;
-    }
-    if (lastPage > this._dirtyPageMax) {
-      this._dirtyPageMax = lastPage;
-    }
-    const firstWord = firstPage >>> 5;
-    const lastWord = lastPage >>> 5;
-    if (firstWord === lastWord) {
-      const count = lastPage - firstPage + 1;
-      const mask = count === 32 ? 0xffffffff : (((1 << count) - 1) << (firstPage & 31)) >>> 0;
-      this._dirtyBitmap[firstWord] = (this._dirtyBitmap[firstWord]! | mask) >>> 0;
-      return;
-    }
-    const headMask = (0xffffffff << (firstPage & 31)) >>> 0;
-    this._dirtyBitmap[firstWord] = (this._dirtyBitmap[firstWord]! | headMask) >>> 0;
-    for (let w = firstWord + 1; w < lastWord; w++) {
-      this._dirtyBitmap[w] = 0xffffffff;
-    }
-    const tailShift = (lastPage & 31) + 1;
-    const tailMask = tailShift === 32 ? 0xffffffff : ((1 << tailShift) - 1) >>> 0;
-    this._dirtyBitmap[lastWord] = (this._dirtyBitmap[lastWord]! | tailMask) >>> 0;
-  }
-
-  flush(queue: GPUQueue): boolean {
-    const totalWords = this.words.length;
-    if (this._needsFullUpload) {
-      this._needsFullUpload = false;
-      const end = Math.min(totalWords, this._fullUploadEnd);
-      this._fullUploadEnd = 0;
-      this._dirtyPageMin = Infinity;
-      this._dirtyPageMax = -1;
-      if (end > 0) {
-        queue.writeBuffer(this.buffer, 0, this.words.buffer, 0, end * 4);
-        if (end > this._writtenExtent) {
-          this._writtenExtent = end;
-        }
-        return true;
-      }
-      return false;
-    }
-    if (this._dirtyPageMin > this._dirtyPageMax) {
-      return false;
-    }
-    const startPage = this._dirtyPageMin;
-    const endPage = this._dirtyPageMax;
-    this._dirtyPageMin = Infinity;
-    this._dirtyPageMax = -1;
-
-    const minWordIdx = startPage >>> 5;
-    const maxWordIdx = Math.min(this._dirtyBitmap.length - 1, endPage >>> 5);
-    let uploaded = false;
-    let runStart = -1;
-    let runEnd = -1;
-    const emitRun = (sPage: number, ePage: number) => {
-      const sWord = sPage << WORD_BUF_DIRTY_PAGE_SHIFT;
-      const eWord = Math.min(totalWords, (ePage + 1) << WORD_BUF_DIRTY_PAGE_SHIFT);
-      if (eWord > sWord) {
-        queue.writeBuffer(this.buffer, sWord * 4, this.words.buffer, sWord * 4, (eWord - sWord) * 4);
-        if (eWord > this._writtenExtent) {
-          this._writtenExtent = eWord;
-        }
-        uploaded = true;
-      }
-    };
-    for (let wIdx = minWordIdx; wIdx <= maxWordIdx; wIdx++) {
-      let bits = this._dirtyBitmap[wIdx]!;
-      if (bits === 0) {
-        if (runStart !== -1) {
-          emitRun(runStart, runEnd);
-          runStart = -1;
-        }
-        continue;
-      }
-      this._dirtyBitmap[wIdx] = 0;
-      const basePage = wIdx << 5;
-      while (bits !== 0) {
-        const lsb = bits & -bits;
-        const bit = 31 - Math.clz32(lsb);
-        bits ^= lsb;
-        const page = basePage + bit;
-        if (runStart === -1) {
-          runStart = page;
-          runEnd = page;
-        } else if (page === runEnd + 1) {
-          runEnd = page;
-        } else {
-          emitRun(runStart, runEnd);
-          runStart = page;
-          runEnd = page;
-        }
-      }
-    }
-    if (runStart !== -1) {
-      emitRun(runStart, runEnd);
-    }
-    return uploaded;
-  }
-
-  destroy(): void {
-    this._manager.releaseBacking(this.backing);
-  }
-
-  private _createBacking(bytes: number): ManagedBufferBacking {
-    const res = this._manager.tryCreateBacking({
-      label: this._label,
-      size: bytes,
-      usage: this._usage,
-    });
-    if ('reason' in res) {
-      throw new RangeError(`NaniteSceneTable backing rejected (${this._label}): ${res.reason}`, {
-        cause: res,
-      });
-    }
-    return res;
-  }
 }
 
 /**
@@ -974,130 +513,7 @@ export class NaniteSceneTable {
    */
   registerResource(directory: NativeLodDirectory): NaniteResourceHandle {
     this._requireAlive();
-    if (directory.format !== 'native-lod-directory-v2' || directory.clusterLod === undefined) {
-      throw new Error('Dynamic native LOD requires v2 cluster error metadata.');
-    }
-    const nodeCount = directory.hierarchy.length / 60;
-    const clusterCount = directory.clusterLod.length / 5;
-    const pageCount = directory.pages.length;
-    if (
-      !Number.isInteger(nodeCount) ||
-      nodeCount < 1 ||
-      nodeCount >= 0x10000000 ||
-      !Number.isInteger(clusterCount) ||
-      clusterCount < 1 ||
-      clusterCount > 0xffffffff ||
-      !Number.isInteger(pageCount) ||
-      pageCount < 1 ||
-      pageCount > 0xffffffff
-    ) {
-      throw new RangeError('Native resource dimensions exceed 32-bit unified Nanite scene limits.');
-    }
-    if (directory.roots.length < 1) {
-      throw new RangeError('Native resource must define at least one root hierarchy node.');
-    }
-
-    // Longest-path tree layering and shared-internal-node guard.
-    const depths = new Int16Array(nodeCount).fill(-1);
-    const parentCount = new Uint32Array(nodeCount);
-    const visit = (node: number, depth: number): void => {
-      if (depth <= depths[node]!) {
-        return;
-      }
-      depths[node] = depth;
-      for (let child = 0; child < 4; child++) {
-        if (directory.hierarchy[node * 60 + 48 + child * 3] === 0xffffffff) {
-          const childNode = directory.hierarchy[node * 60 + 32 + child * 4 + 3]!;
-          parentCount[childNode] = parentCount[childNode]! + 1;
-          if (parentCount[childNode]! > 1) {
-            throw new Error(
-              `Unified hierarchy node DAG detected (resource=${directory.resource}, childNode=${childNode}, parents=${parentCount[childNode]}).`
-            );
-          }
-          visit(childNode, depth + 1);
-        }
-      }
-    };
-    for (const root of directory.roots) {
-      if (parentCount[root]! > 0) {
-        throw new Error(`Hierarchy root node ${root} also has an internal parent edge.`);
-      }
-      parentCount[root] = 1;
-      visit(root, 0);
-    }
-    let levelCount = 0;
-    for (const depth of depths) {
-      levelCount = Math.max(levelCount, depth + 1);
-    }
-
-    const groupCount = directory.groups.length;
-    const partBase = new Uint32Array(groupCount + 1);
-    let partCount = 0;
-    let groupPageListCount = 0;
-    for (let g = 0; g < groupCount; g++) {
-      const grp = directory.groups[g]!;
-      partBase[g] = partCount;
-      partCount += grp.parts.length;
-      groupPageListCount += grp.pages.length;
-    }
-    partBase[groupCount] = partCount;
-
-    const locations = nodeCount * 4;
-    const locationGroup = new Int16Array(locations).fill(-1);
-    const locationPart = new Int16Array(locations).fill(-1);
-    const partCounters = new Int32Array(partCount);
-    for (let g = 0; g < groupCount; g++) {
-      const parts = directory.groups[g]!.parts;
-      for (let p = 0; p < parts.length; p++) {
-        const part = parts[p]!;
-        if (part.numClusters > 0x3fff) {
-          throw new RangeError('Hierarchy leaf part cluster count exceeds 14-bit limit (16383).');
-        }
-        const idx = partBase[g]! + p;
-        const leaf = part.leafCounter;
-        partCounters[idx] = (leaf << 16) >> 16;
-        for (const loc of part.locations) {
-          locationGroup[loc] = g;
-          locationPart[loc] = idx;
-        }
-      }
-    }
-
-    const pageClusterBase = new Uint32Array(pageCount + 1);
-    const clusterPage = new Uint32Array(clusterCount);
-    const clusterTriCount = new Uint32Array(clusterCount);
-    const streamingLeaf = new Uint8Array(clusterCount);
-    let cCursor = 0;
-    for (let p = 0; p < pageCount; p++) {
-      pageClusterBase[p] = cCursor;
-      const rows = directory.pages[p]!.clusters;
-      if (rows instanceof Uint32Array) {
-        for (let i = 0; i < rows.length; i += nativeLodClusterStride) {
-          clusterPage[cCursor] = p;
-          clusterTriCount[cCursor] = rows[i + 1]!;
-          streamingLeaf[cCursor] = (rows[i + 2]! & 2) !== 0 ? 1 : 0;
-          cCursor++;
-        }
-      } else {
-        for (const row of rows) {
-          clusterPage[cCursor] = p;
-          clusterTriCount[cCursor] = row.triangles;
-          streamingLeaf[cCursor] = (row.flags & 2) !== 0 ? 1 : 0;
-          cCursor++;
-        }
-      }
-    }
-    pageClusterBase[pageCount] = cCursor;
-    if (cCursor !== clusterCount) {
-      throw new RangeError('Directory page cluster count disagrees with clusterLod length.');
-    }
-
-    const dependentGroups: number[][] = Array.from({ length: pageCount }, () => []);
-    for (let g = 0; g < groupCount; g++) {
-      for (const page of directory.groups[g]!.pages) {
-        dependentGroups[page]!.push(g);
-      }
-    }
+    const layout = analyzeDirectoryForRegistration(directory);
 
     // Allocate slots & spans before mutating buffers.
     let resourceSlot = this._resourceFreelist.allocateLowest();
@@ -1107,17 +523,10 @@ export class NaniteSceneTable {
       resourceSlot = this._resourceFreelist.allocateLowest();
     }
 
-    const nodeWords = nodeCount * 4 * NANITE_NODE_CHILD_WORDS;
-    const clusterLodWords = clusterCount * NANITE_CLUSTER_LOD_WORDS;
-    const rootsWords = directory.roots.length;
-    const groupPageRangesWords = groupCount * 2;
-    const groupPageListWords = groupPageListCount;
-    const hierarchyWords =
-      nodeWords + clusterLodWords + rootsWords + groupPageRangesWords + groupPageListWords;
-    let hierarchyOffset = this._hierarchyAlloc.allocate(hierarchyWords);
+    let hierarchyOffset = this._hierarchyAlloc.allocate(layout.hierarchyWords);
     while (hierarchyOffset === -1) {
       this._hierarchyAlloc.grow(this._hierarchyAlloc.capacity * 2);
-      hierarchyOffset = this._hierarchyAlloc.allocate(hierarchyWords);
+      hierarchyOffset = this._hierarchyAlloc.allocate(layout.hierarchyWords);
     }
     this._staticBuf.ensureCapacity(
       this._resourceFreelist.capacity * NANITE_RESOURCE_RECORD_WORDS,
@@ -1125,268 +534,35 @@ export class NaniteSceneTable {
       this._hierarchyAlloc.highWater
     );
 
-    const pageReadyWords = Math.ceil(pageCount / 32);
-    const groupReadyWords = Math.ceil(Math.max(1, groupCount) / 32);
-    const partCountersWords = partCount;
-    const streamingLeafWords = Math.ceil(clusterCount / 32);
-    const residencyWords =
-      pageReadyWords + groupReadyWords + partCountersWords + streamingLeafWords + clusterCount;
-    let residencyOffset = this._residencyAlloc.allocate(residencyWords);
+    let residencyOffset = this._residencyAlloc.allocate(layout.residencyWords);
     while (residencyOffset === -1) {
       const liveExtent = this._residencyAlloc.highWater;
       this._residencyAlloc.grow(this._residencyAlloc.capacity * 2);
       this._residencyBuf.ensureWords(this._residencyAlloc.capacity, liveExtent);
-      residencyOffset = this._residencyAlloc.allocate(residencyWords);
+      residencyOffset = this._residencyAlloc.allocate(layout.residencyWords);
     }
     this._residencyBuf.ensureWords(this._residencyAlloc.highWater, this._residencyAlloc.highWater);
 
-    // Populate staticScene hierarchy section in local metres.
-    const nodeBase = hierarchyOffset;
-    const clusterLodBase = nodeBase + nodeWords;
-    const rootsBase = clusterLodBase + clusterLodWords;
-    const groupPageRangesBase = rootsBase + rootsWords;
-    const groupPageListBase = groupPageRangesBase + groupPageRangesWords;
-
-    const hWordsSrc =
-      directory.hierarchy instanceof Uint32Array ? directory.hierarchy : new Uint32Array(directory.hierarchy);
-    const hFloatsSrc = new Float32Array(hWordsSrc.buffer, hWordsSrc.byteOffset, hWordsSrc.length);
-    const lodWordsSrc =
-      directory.clusterLod instanceof Uint32Array
-        ? directory.clusterLod
-        : new Uint32Array(directory.clusterLod);
-    const lodFloatsSrc = new Float32Array(lodWordsSrc.buffer, lodWordsSrc.byteOffset, lodWordsSrc.length);
-
-    const hw = this._staticBuf.hierarchy.words;
-    const hf = this._staticBuf.hierarchy.floats;
-    hw.fill(0, hierarchyOffset, hierarchyOffset + hierarchyWords);
-
-    for (let loc = 0; loc < locations; loc++) {
-      const node = loc >>> 2;
-      const child = loc & 3;
-      const sphereSrc = node * 60 + child * 4;
-      const misc0Src = node * 60 + 16 + child * 4;
-      const misc1Src = node * 60 + 32 + child * 4;
-      const out = nodeBase + loc * NANITE_NODE_CHILD_WORDS;
-
-      hf[out] = hFloatsSrc[sphereSrc]! * 0.01;
-      hf[out + 1] = hFloatsSrc[sphereSrc + 1]! * 0.01;
-      hf[out + 2] = hFloatsSrc[sphereSrc + 2]! * 0.01;
-      hf[out + 3] = hFloatsSrc[sphereSrc + 3]! * 0.01;
-
-      const bx = hFloatsSrc[misc0Src]! * 0.01;
-      const by = hFloatsSrc[misc0Src + 1]! * 0.01;
-      const bz = hFloatsSrc[misc0Src + 2]! * 0.01;
-      const ex = hFloatsSrc[misc1Src]! * 0.01;
-      const ey = hFloatsSrc[misc1Src + 1]! * 0.01;
-      const ez = hFloatsSrc[misc1Src + 2]! * 0.01;
-      hf[out + 4] = bx;
-      hf[out + 5] = by;
-      hf[out + 6] = bz;
-
-      const errors = hWordsSrc[misc0Src + 3]!;
-      hf[out + 7] = Math.abs(binary16Table[errors >>> 16]!) * 0.01;
-      if (
-        !Number.isFinite(bx) ||
-        !Number.isFinite(by) ||
-        !Number.isFinite(bz) ||
-        !Number.isFinite(ex) ||
-        !Number.isFinite(ey) ||
-        !Number.isFinite(ez) ||
-        ex < 0 ||
-        ey < 0 ||
-        ez < 0
-      ) {
-        hf[out + 8] = -1;
-        hf[out + 9] = -1;
-        hf[out + 10] = -1;
-      } else {
-        hf[out + 8] = ex;
-        hf[out + 9] = ey;
-        hf[out + 10] = ez;
-      }
-      hf[out + 11] = binary16Table[errors & 65535]! * 0.01;
-
-      const range = hWordsSrc[node * 60 + 48 + child * 3]!;
-      const count = (hWordsSrc[node * 60 + 48 + child * 3 + 1]! >>> 16) & 511;
-      if (range === 0xffffffff) {
-        hw[out + 12] = 1;
-        hw[out + 13] = hWordsSrc[misc1Src + 3]!;
-      } else if (range !== 0 || count !== 0) {
-        const group = locationGroup[loc]!;
-        const partIndex = locationPart[loc]!;
-        const part = directory.groups[group]!.parts[partIndex - partBase[group]!]!;
-        hw[out + 12] = 2 | ((part.numClusters & 0x3fff) << 2);
-        hw[out + 13] = pageClusterBase[part.page]! + part.firstCluster;
-        hw[out + 14] = group;
-        hw[out + 15] = partIndex;
-      }
-    }
-
-    // Mark internal links whose children violate monotonic LOD error or sphere containment.
-    let hasStopDescent = false;
-    for (let loc = 0; loc < locations; loc++) {
-      const out = nodeBase + loc * NANITE_NODE_CHILD_WORDS;
-      if ((hw[out + 12]! & 3) !== 1) {
-        continue;
-      }
-      const pMaxErr = hf[out + 11]!;
-      const pcx = hf[out]!;
-      const pcy = hf[out + 1]!;
-      const pcz = hf[out + 2]!;
-      const pr = hf[out + 3]!;
-      const childNode = hw[out + 13]!;
-      let stopDescent = false;
-      for (let ch = 0; ch < 4; ch++) {
-        const cOut = nodeBase + (childNode * 4 + ch) * NANITE_NODE_CHILD_WORDS;
-        if ((hw[cOut + 12]! & 3) === 0) {
-          continue;
-        }
-        const cMaxErr = hf[cOut + 11]!;
-        const ccx = hf[cOut]!;
-        const ccy = hf[cOut + 1]!;
-        const ccz = hf[cOut + 2]!;
-        const cr = hf[cOut + 3]!;
-        if (
-          cMaxErr > pMaxErr * (1 + 1e-4) ||
-          Math.hypot(ccx - pcx, ccy - pcy, ccz - pcz) + cr > pr * (1 + 1e-4) + 1e-4
-        ) {
-          stopDescent = true;
-          break;
-        }
-      }
-      if (stopDescent) {
-        hw[out + 12] = (hw[out + 12]! | NANITE_CHILD_FLAG_STOP_DESCENT) >>> 0;
-        hasStopDescent = true;
-      }
-    }
-
-    // Derive resource-wide tight local AABB across root node children.
-    let boundsMinX = Infinity;
-    let boundsMinY = Infinity;
-    let boundsMinZ = Infinity;
-    let boundsMaxX = -Infinity;
-    let boundsMaxY = -Infinity;
-    let boundsMaxZ = -Infinity;
-    let rootSentinel = false;
-    for (let r = 0; r < rootsWords; r++) {
-      const rootNode = directory.roots[r]!;
-      hw[rootsBase + r] = rootNode;
-      for (let ch = 0; ch < 4; ch++) {
-        const out = nodeBase + (rootNode * 4 + ch) * NANITE_NODE_CHILD_WORDS;
-        if ((hw[out + 12]! & 3) === 0) {
-          continue;
-        }
-        const ex = hf[out + 8]!;
-        if (ex < 0) {
-          rootSentinel = true;
-          break;
-        }
-        const bx = hf[out + 4]!;
-        const by = hf[out + 5]!;
-        const bz = hf[out + 6]!;
-        const ey = hf[out + 9]!;
-        const ez = hf[out + 10]!;
-        boundsMinX = Math.min(boundsMinX, bx - ex);
-        boundsMinY = Math.min(boundsMinY, by - ey);
-        boundsMinZ = Math.min(boundsMinZ, bz - ez);
-        boundsMaxX = Math.max(boundsMaxX, bx + ex);
-        boundsMaxY = Math.max(boundsMaxY, by + ey);
-        boundsMaxZ = Math.max(boundsMaxZ, bz + ez);
-      }
-      if (rootSentinel) {
-        break;
-      }
-    }
-    if (rootSentinel || !(boundsMinX <= boundsMaxX)) {
-      boundsMinX = 1;
-      boundsMinY = 1;
-      boundsMinZ = 1;
-      boundsMaxX = -1;
-      boundsMaxY = -1;
-      boundsMaxZ = -1;
-    }
-
-    for (let c = 0; c < clusterCount; c++) {
-      const src = c * 5;
-      const out = clusterLodBase + c * NANITE_CLUSTER_LOD_WORDS;
-      hf[out] = lodFloatsSrc[src]! * 0.01;
-      hf[out + 1] = lodFloatsSrc[src + 1]! * 0.01;
-      hf[out + 2] = lodFloatsSrc[src + 2]! * 0.01;
-      hf[out + 3] = lodFloatsSrc[src + 3]! * 0.01;
-      hf[out + 4] = binary16Table[lodWordsSrc[src + 4]! & 65535]! * 0.01;
-      hw[out + 5] = clusterPage[c]!;
-      hw[out + 6] = clusterTriCount[c]!;
-    }
-
-    let pgCursor = 0;
-    for (let g = 0; g < groupCount; g++) {
-      const pages = directory.groups[g]!.pages;
-      hw[groupPageRangesBase + g * 2] = pgCursor;
-      hw[groupPageRangesBase + g * 2 + 1] = pages.length;
-      for (let i = 0; i < pages.length; i++) {
-        hw[groupPageListBase + pgCursor++] = pages[i]!;
-      }
-    }
-    this._staticBuf.markHierarchyDirty(hierarchyOffset, hierarchyOffset + hierarchyWords);
-
-    // Populate initial residencyData.
-    const pageReadyWordBase = residencyOffset;
-    const groupReadyWordBase = pageReadyWordBase + pageReadyWords;
-    const partCounterBase = groupReadyWordBase + groupReadyWords;
-    const streamingLeafWordBase = partCounterBase + partCountersWords;
-    const clusterSlotBase = streamingLeafWordBase + streamingLeafWords;
-
-    const rw = this._residencyBuf.words;
-    rw.fill(0, residencyOffset, streamingLeafWordBase + streamingLeafWords);
-    for (let p = 0; p < partCount; p++) {
-      rw[partCounterBase + p] = partCounters[p]! >>> 0;
-    }
-    for (let c = 0; c < clusterCount; c++) {
-      if (streamingLeaf[c] !== 0) {
-        const w = streamingLeafWordBase + (c >>> 5);
-        rw[w] = (rw[w]! | (1 << (c & 31))) >>> 0;
-      }
-    }
-    rw.fill(0xffffffff, clusterSlotBase, clusterSlotBase + clusterCount);
-    this._residencyBuf.markDirty(residencyOffset, residencyOffset + residencyWords);
-
-    // Write 24-word ResourceRecord.
-    const rBase = resourceSlot * NANITE_RESOURCE_RECORD_WORDS;
-    const resW = this._staticBuf.resources.words;
-    const resF = this._staticBuf.resources.floats;
-    resW.set(
-      [
-        nodeCount,
-        clusterCount,
-        pageCount,
-        levelCount,
-        rootsWords,
-        nodeBase,
-        clusterLodBase,
-        rootsBase,
-        groupPageRangesBase,
-        groupPageListBase,
-        pageReadyWordBase,
-        groupReadyWordBase,
-        partCounterBase,
-        streamingLeafWordBase,
-        clusterSlotBase,
-        0,
-      ],
-      rBase
+    const { hasStopDescent } = packResourceTables(
+      directory,
+      layout,
+      resourceSlot,
+      hierarchyOffset,
+      residencyOffset,
+      this._staticBuf.hierarchy.words,
+      this._staticBuf.hierarchy.floats,
+      this._residencyBuf.words,
+      this._staticBuf.resources.words,
+      this._staticBuf.resources.floats
     );
-    resF[rBase + 16] = boundsMinX;
-    resF[rBase + 17] = boundsMinY;
-    resF[rBase + 18] = boundsMinZ;
-    resF[rBase + 19] = boundsMaxX;
-    resF[rBase + 20] = boundsMaxY;
-    resF[rBase + 21] = boundsMaxZ;
-    resW[rBase + 22] = 0;
-    resW[rBase + 23] = 0;
+
+    const rBase = resourceSlot * NANITE_RESOURCE_RECORD_WORDS;
+    this._staticBuf.markHierarchyDirty(hierarchyOffset, hierarchyOffset + layout.hierarchyWords);
+    this._residencyBuf.markDirty(residencyOffset, residencyOffset + layout.residencyWords);
     this._staticBuf.markResourceDirty(rBase, rBase + NANITE_RESOURCE_RECORD_WORDS);
 
-    if (levelCount > this._maxHierarchyDepth) {
-      this._maxHierarchyDepth = levelCount;
+    if (layout.levelCount > this._maxHierarchyDepth) {
+      this._maxHierarchyDepth = layout.levelCount;
     }
     if (hasStopDescent) {
       this._stopDescentResourceCount++;
@@ -1394,40 +570,44 @@ export class NaniteSceneTable {
 
     const record: InternalResource = {
       resourceSlot,
-      pageCount,
-      nodeCount,
-      clusterCount,
+      pageCount: layout.pageCount,
+      nodeCount: layout.nodeCount,
+      clusterCount: layout.clusterCount,
       directory,
-      groupCount,
-      partCount,
-      levelCount,
-      rootCount: rootsWords,
+      groupCount: layout.groupCount,
+      partCount: layout.partCount,
+      levelCount: layout.levelCount,
+      rootCount: layout.rootsWords,
       hasStopDescent,
       hierarchyOffset,
-      hierarchyWords,
+      hierarchyWords: layout.hierarchyWords,
       nodeCentroidOffset: -1,
       nodeCentroidWords: 0,
       dynBoundsSlotOffset: -1,
       dynBoundsSlotCount: 0,
       residencyOffset,
-      residencyWords,
+      residencyWords: layout.residencyWords,
       pageReadyWordRel: 0,
-      pageReadyWords,
-      groupReadyWordRel: pageReadyWords,
-      groupReadyWords,
-      partCounterRel: pageReadyWords + groupReadyWords,
-      streamingLeafWordRel: pageReadyWords + groupReadyWords + partCountersWords,
-      streamingLeafWords,
-      clusterSlotRel: pageReadyWords + groupReadyWords + partCountersWords + streamingLeafWords,
-      pageClusterBase,
-      dependentGroups,
-      partBase,
-      pageReady: new Uint8Array(pageCount),
+      pageReadyWords: layout.pageReadyWords,
+      groupReadyWordRel: layout.pageReadyWords,
+      groupReadyWords: layout.groupReadyWords,
+      partCounterRel: layout.pageReadyWords + layout.groupReadyWords,
+      streamingLeafWordRel: layout.pageReadyWords + layout.groupReadyWords + layout.partCountersWords,
+      streamingLeafWords: layout.streamingLeafWords,
+      clusterSlotRel:
+        layout.pageReadyWords +
+        layout.groupReadyWords +
+        layout.partCountersWords +
+        layout.streamingLeafWords,
+      pageClusterBase: layout.pageClusterBase,
+      dependentGroups: layout.dependentGroups,
+      partBase: layout.partBase,
+      pageReady: new Uint8Array(layout.pageCount),
       missingCounts: Uint16Array.from(directory.groups, (g) => g.pages.length),
-      groupsReady: new Uint8Array(groupCount),
-      partCounters,
-      streamingLeaf,
-      clusterSlots: new Uint32Array(clusterCount).fill(0xffffffff),
+      groupsReady: new Uint8Array(layout.groupCount),
+      partCounters: layout.partCounters,
+      streamingLeaf: layout.streamingLeaf,
+      clusterSlots: new Uint32Array(layout.clusterCount).fill(0xffffffff),
       instances: new Set(),
       alive: true,
     };
@@ -2474,257 +1654,4 @@ function _equalMat16(a: Float64Array, b: ArrayLike<number>): boolean {
     }
   }
   return true;
-}
-
-/**
- * Derive conservative cluster local-metre AABBs for unified HZB culling.
- * Uses packed FPackedCluster boxes when present, else quantized origin+bitrange, else clusterLod spheres, else sentinel.
- */
-export function computeQuantizedClusterBoxes(
-  data: NativeGeometryData,
-  directory?: NativeLodDirectory,
-  pageIndex?: number
-): Float32Array<ArrayBuffer> {
-  const packed = readPackedClusterBoxes(data);
-  if (packed !== undefined) {
-    return packed;
-  }
-  const count = data.clusterCount;
-  const params = data.parameters;
-  const out = new Float32Array(count * 8);
-  let pageClusterBase = 0;
-  if (directory !== undefined && pageIndex !== undefined) {
-    for (let p = 0; p < pageIndex; p++) {
-      pageClusterBase += Math.floor(
-        directory.pages[p]!.clusters instanceof Uint32Array
-          ? directory.pages[p]!.clusters.length / nativeLodClusterStride
-          : directory.pages[p]!.clusters.length
-      );
-    }
-  }
-  const lod = directory?.clusterLod;
-  const lodWords = lod === undefined ? undefined : lod instanceof Uint32Array ? lod : new Uint32Array(lod);
-  const lodFloats =
-    lodWords === undefined
-      ? undefined
-      : new Float32Array(lodWords.buffer, lodWords.byteOffset, lodWords.length);
-  for (let c = 0; c < count; c++) {
-    const pBase = c * 64;
-    const bx = params[pBase + 17]!;
-    const by = params[pBase + 18]!;
-    const bz = params[pBase + 19]!;
-    if (bx <= 21 && by <= 21 && bz <= 21) {
-      const scale = 2 ** -(params[pBase + 20]! | 0) * 0.01;
-      for (let axis = 0; axis < 3; axis++) {
-        const bits = params[pBase + 17 + axis]!;
-        const origin = params[pBase + 14 + axis]! | 0;
-        const span = bits === 0 ? 0 : (1 << bits) - 1;
-        const lo = origin * scale;
-        const hi = (origin + span) * scale;
-        const pad = 0.5 * scale + Math.max(Math.abs(lo), Math.abs(hi)) * 2 ** -22;
-        out[c * 8 + axis] = lo - pad;
-        out[c * 8 + 4 + axis] = hi + pad;
-      }
-      out[c * 8 + 3] = 1;
-      continue;
-    }
-    if (lodFloats !== undefined && pageIndex !== undefined) {
-      const idx = (pageClusterBase + c) * 5;
-      const r = lodFloats[idx + 3]! * 0.01;
-      const cx = lodFloats[idx]! * 0.01;
-      const cy = lodFloats[idx + 1]! * 0.01;
-      const cz = lodFloats[idx + 2]! * 0.01;
-      const pad = Math.max(Math.abs(cx), Math.abs(cy), Math.abs(cz), r) * 2 ** -21;
-      out[c * 8] = cx - r - pad;
-      out[c * 8 + 1] = cy - r - pad;
-      out[c * 8 + 2] = cz - r - pad;
-      out[c * 8 + 4] = cx + r + pad;
-      out[c * 8 + 5] = cy + r + pad;
-      out[c * 8 + 6] = cz + r + pad;
-      out[c * 8 + 3] = 1;
-      continue;
-    }
-    // Sentinel lo.x > hi.x skips HZB occlusion so fallback clusters remain conservatively visible.
-    out[c * 8] = 1;
-    out[c * 8 + 4] = -1;
-  }
-  return out;
-}
-
-/**
- * Synthesize a 1-page v2 directory for bootstrap root geometry so it runs directly through NaniteSceneTable.
- * Returns undefined if the geometry has no renderable clusters.
- */
-export function buildBootstrapRootDirectory(
-  data: NativeGeometryData,
-  key: string,
-  boxes: Float32Array
-): NativeLodDirectory<Uint32Array> | undefined {
-  const clusterCount = data.clusterCount;
-  const params = data.parameters;
-  const pageRows = new Uint32Array(clusterCount * nativeLodClusterStride);
-  const clusterLod = new Uint32Array(clusterCount * 5);
-  const lodFloats = new Float32Array(clusterLod.buffer);
-
-  const leafRuns: { firstCluster: number; numClusters: number }[] = [];
-  let runStart = -1;
-  let runCount = 0;
-
-  for (let c = 0; c < clusterCount; c++) {
-    const src = c * 64;
-    const dst = c * nativeLodClusterStride;
-    const vCount = params[src]!;
-    const tCount = params[src + 1]!;
-    const firstIndex = params[src + 24]!;
-    const renderable = firstIndex !== 0xffffffff && tCount > 0;
-    pageRows[dst] = vCount;
-    pageRows[dst + 1] = tCount;
-    pageRows[dst + 2] = (params[src + 29]! | (renderable ? 2 : 0)) >>> 0;
-    pageRows[dst + 3] = params[src + 23]!;
-    pageRows[dst + 4] = firstIndex;
-
-    const minX = boxes[c * 8]!;
-    const maxX = boxes[c * 8 + 4]!;
-    if (minX <= maxX) {
-      const minY = boxes[c * 8 + 1]!;
-      const minZ = boxes[c * 8 + 2]!;
-      const maxY = boxes[c * 8 + 5]!;
-      const maxZ = boxes[c * 8 + 6]!;
-      const cx = (minX + maxX) * 0.5;
-      const cy = (minY + maxY) * 0.5;
-      const cz = (minZ + maxZ) * 0.5;
-      const r = Math.hypot(maxX - cx, maxY - cy, maxZ - cz);
-      lodFloats[c * 5] = cx * 100;
-      lodFloats[c * 5 + 1] = cy * 100;
-      lodFloats[c * 5 + 2] = cz * 100;
-      lodFloats[c * 5 + 3] = r * 100;
-    } else {
-      lodFloats[c * 5 + 3] = 1e6;
-    }
-    clusterLod[c * 5 + 4] = 0;
-
-    if (renderable) {
-      if (runStart === -1) {
-        runStart = c;
-        runCount = 1;
-      } else if (runCount === 256) {
-        leafRuns.push({ firstCluster: runStart, numClusters: runCount });
-        runStart = c;
-        runCount = 1;
-      } else {
-        runCount++;
-      }
-    } else if (runStart !== -1) {
-      leafRuns.push({ firstCluster: runStart, numClusters: runCount });
-      runStart = -1;
-      runCount = 0;
-    }
-  }
-  if (runStart !== -1) {
-    leafRuns.push({ firstCluster: runStart, numClusters: runCount });
-  }
-  if (leafRuns.length === 0) {
-    return undefined;
-  }
-
-  const nodeCount = Math.ceil(leafRuns.length / 4);
-  const hierarchy = new Uint32Array(nodeCount * 60);
-  const hierarchyFloats = new Float32Array(hierarchy.buffer);
-  const roots: number[] = [];
-  const parts: NativeLodGroup['parts'][number][] = [];
-
-  for (let node = 0; node < nodeCount; node++) {
-    roots.push(node);
-    const nodeBase = node * 60;
-    for (let child = 0; child < 4; child++) {
-      const partIdx = node * 4 + child;
-      if (partIdx >= leafRuns.length) {
-        break;
-      }
-      const run = leafRuns[partIdx]!;
-      let minX = Infinity;
-      let minY = Infinity;
-      let minZ = Infinity;
-      let maxX = -Infinity;
-      let maxY = -Infinity;
-      let maxZ = -Infinity;
-      let sentinel = false;
-      for (let i = 0; i < run.numClusters; i++) {
-        const c = run.firstCluster + i;
-        const loX = boxes[c * 8]!;
-        const hiX = boxes[c * 8 + 4]!;
-        if (loX > hiX) {
-          sentinel = true;
-          break;
-        }
-        minX = Math.min(minX, loX);
-        minY = Math.min(minY, boxes[c * 8 + 1]!);
-        minZ = Math.min(minZ, boxes[c * 8 + 2]!);
-        maxX = Math.max(maxX, hiX);
-        maxY = Math.max(maxY, boxes[c * 8 + 5]!);
-        maxZ = Math.max(maxZ, boxes[c * 8 + 6]!);
-      }
-      const sphereOut = nodeBase + child * 4;
-      const misc0Out = nodeBase + 16 + child * 4;
-      const misc1Out = nodeBase + 32 + child * 4;
-      if (sentinel) {
-        hierarchyFloats[sphereOut + 3] = 1e6;
-        hierarchyFloats[misc1Out] = -1;
-      } else {
-        const cx = (minX + maxX) * 0.5;
-        const cy = (minY + maxY) * 0.5;
-        const cz = (minZ + maxZ) * 0.5;
-        const ex = maxX - cx;
-        const ey = maxY - cy;
-        const ez = maxZ - cz;
-        const r = Math.hypot(ex, ey, ez);
-        hierarchyFloats[sphereOut] = cx * 100;
-        hierarchyFloats[sphereOut + 1] = cy * 100;
-        hierarchyFloats[sphereOut + 2] = cz * 100;
-        hierarchyFloats[sphereOut + 3] = r * 100;
-        hierarchyFloats[misc0Out] = cx * 100;
-        hierarchyFloats[misc0Out + 1] = cy * 100;
-        hierarchyFloats[misc0Out + 2] = cz * 100;
-        hierarchyFloats[misc1Out] = ex * 100;
-        hierarchyFloats[misc1Out + 1] = ey * 100;
-        hierarchyFloats[misc1Out + 2] = ez * 100;
-      }
-      // Binary16 minError = 0 in upper 16 bits and +Infinity maxParentError (0x7c00) in lower 16 bits.
-      hierarchy[misc0Out + 3] = 0x00007c00;
-      hierarchy[nodeBase + 48 + child * 3] = 0;
-      hierarchy[nodeBase + 48 + child * 3 + 1] = (run.numClusters & 511) << 16;
-      parts.push({
-        page: 0,
-        firstCluster: run.firstCluster,
-        numClusters: run.numClusters,
-        leafCounter: 0,
-        locations: [node * 4 + child],
-      });
-    }
-  }
-
-  return {
-    format: 'native-lod-directory-v2',
-    engineCommit: '',
-    resource: key,
-    hierarchy,
-    roots,
-    rootReferences: [],
-    pageRanges: [0, clusterCount],
-    groups: [{ pages: [0], parts, parents: [] }],
-    vertexCount: data.vertexCount,
-    indexCount: data.triangleCount * 3,
-    clusterLod,
-    pages: [
-      {
-        byteLength: data.source.byteLength,
-        dependencies: [],
-        vertexBase: 0,
-        indexBase: 0,
-        vertexCount: data.vertexCount,
-        triangleCount: data.triangleCount,
-        clusters: pageRows,
-      },
-    ],
-  };
 }

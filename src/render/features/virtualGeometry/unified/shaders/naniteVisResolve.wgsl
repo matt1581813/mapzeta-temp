@@ -1,5 +1,6 @@
 // Deferred 8x8 tile resolve from r32uint VisBuffer directly backed by binnedRefs + 3 banks per batch.
-// Prepended with translateHighLowRelativeToEye.wgsl, naniteVisDecode.wgsl, and naniteFeatureStyle.wgsl.
+// Prepended with translateHighLowRelativeToEye.wgsl, common/naniteClusterAbi.wgsl, common/naniteArchLighting.wgsl,
+// naniteVisDecode.wgsl, and naniteFeatureStyle.wgsl.
 struct VisResolveFrame {
   currRelativeVP: mat4x4f,
   currCamHigh: vec4f,
@@ -15,30 +16,12 @@ struct VisResolveFrame {
   info: vec4u,
 }
 
-struct ResolveClusterRecord {
-  aabbMin: vec3f,
-  chunkWordOffset: u32,
-  aabbMax: vec3f,
-  packedBankCounts: u32,
-  ownerPageSlot: u32,
-  pageLocalCluster: u32,
-  featureMeta: u32,
-  featureDataByteOffset: u32,
-}
-
-struct ResolveInstanceRecord {
-  color: vec4f,
-  anchorHigh: vec4f,
-  anchorLow: vec4f,
-  info: vec4u,
-}
-
 @group(0) @binding(0) var<uniform> vf: VisResolveFrame;
 @group(0) @binding(1) var visBuffer: texture_2d<u32>;
 @group(0) @binding(2) var<storage, read> nonEmptyTiles: array<u32>;
 @group(0) @binding(3) var<storage, read> binnedRefs: array<vec2u>;
-@group(0) @binding(4) var<storage, read> clusterDirectory: array<ResolveClusterRecord>;
-@group(0) @binding(5) var<storage, read> instances: array<ResolveInstanceRecord>;
+@group(0) @binding(4) var<storage, read> clusterDirectory: array<ClusterRecord>;
+@group(0) @binding(5) var<storage, read> instances: array<InstanceRecord>;
 @group(0) @binding(6) var<storage, read> transforms: array<mat4x4f>;
 @group(2) @binding(0) var<storage, read> featureStyleArena: array<u32>;
 
@@ -54,13 +37,12 @@ fn shadeNaniteArchitectural(
   localPos: vec3f,
   hdrScale: f32
 ) -> vec4f {
-  let nLen = length(rawNormal);
-  let n = select(vec3f(0.0, 0.0, 1.0), rawNormal / nLen, nLen > 1e-5);
+  let n = mzSafeNormal(rawNormal);
 
   // Cohesive architectural daylight rig (local +Z = architectural Up): warm afternoon sun + cool sky hemisphere + fill.
-  let sunDir = normalize(vec3f(0.56, 0.38, 0.73));
-  let fillDir = normalize(vec3f(-0.62, -0.45, 0.38));
-  let viewProxy = normalize(vec3f(0.42, 0.42, 0.32));
+  let sunDir = mzArchSunDir();
+  let fillDir = mzArchFillDir();
+  let viewProxy = mzArchViewProxy();
   let ndl = max(dot(n, sunDir), 0.0);
   let ndf = max(dot(n, fillDir), 0.0);
   let hemi = 0.5 + 0.5 * clamp(n.z, -1.0, 1.0);
@@ -89,12 +71,13 @@ fn shadeNaniteArchitectural(
   let hemiLight = mix(groundTint, skyTint, hemi);
   let diffuseLight = (hemiLight * 0.58 + sunTint * (ndl * 0.62) + skyTint * (ndf * 0.22)) * microTex;
 
-  // Subtle architectural metallic sheen & grazing sky reflection on aluminum/steel ribs.
+  // Subtle architectural metallic sheen & grazing sky reflection on aluminum/steel ribs
+  // (broadened specular lobe avoids subpixel bevel fireflies that break TAA variance bounds during zoom).
   let halfVec = normalize(sunDir + viewProxy);
-  let specPow = select(18.0, 40.0, isMetallic);
-  let specStrength = select(0.04, 0.22, isMetallic);
+  let specPow = select(16.0, 22.0, isMetallic);
+  let specStrength = select(0.04, 0.13, isMetallic);
   let spec = pow(max(dot(n, halfVec), 0.0), specPow) * specStrength;
-  let skySheen = select(0.015, 0.08, isMetallic) * rim * (0.45 + 0.55 * hemi);
+  let skySheen = select(0.015, 0.06, isMetallic) * rim * (0.45 + 0.55 * hemi);
   let additive = (sunTint * spec + skyTint * skySheen) * hdrScale;
 
   return vec4f(litBase.rgb * diffuseLight + additive, litBase.a);

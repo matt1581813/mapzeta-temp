@@ -15,24 +15,7 @@ struct StreamlineRenderFrame {
   basisUpPad: vec4f,
 }
 
-struct StreamlineMassUniforms {
-  basisEast: vec4f,
-  basisNorth: vec4f,
-  basisUp: vec4f,
-  targetSpec: vec4f,
-  scopeVolume: vec4f,
-  detachSpec: vec4f,
-  vortexCore: vec4f,
-  vortexGeom: vec4f,
-  simControl: vec4f,
-  metaSeed: vec4f,
-  shatterSpec: vec4f,
-  vortexShape: vec4f,
-  streamlineSpec: vec4f,
-  streamlineColor: vec4f,
-  materialPhys: vec4f,
-}
-
+// MassUniforms is prepended from gpuShatterCommon.wgsl.
 struct StreamlineGlassNode {
   next: u32,
   depth: f32,
@@ -41,7 +24,7 @@ struct StreamlineGlassNode {
 }
 
 @group(0) @binding(0) var<uniform> slFrame: StreamlineRenderFrame;
-@group(0) @binding(1) var<uniform> slU: StreamlineMassUniforms;
+@group(0) @binding(1) var<uniform> slU: MassUniforms;
 
 @group(3) @binding(0) var<storage, read_write> slHeads: array<atomic<u32>>;
 @group(3) @binding(1) var<storage, read_write> slNodes0: array<StreamlineGlassNode>;
