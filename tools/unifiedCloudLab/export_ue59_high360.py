@@ -468,29 +468,34 @@ def build_cirrus_vertebratus_2048() -> tuple[np.ndarray, np.ndarray, np.ndarray,
         dp = d_perp + meander
         dp_plume = dp + (turb_med - 0.5) * 0.011
 
-        # Finite tapered plume segments with smooth wispy tips strictly inside |ds| <= 0.42 (ZERO +-0.50 branch-cut clip!)
+        # Finite tapered plume segments with downwind-sheared, wispy tapering tips (ZERO blunt cross-cut ends!).
         seg = np.zeros((n, n), dtype=np.float32)
+        seg_body = np.zeros((n, n), dtype=np.float32)
         for j, ctr in enumerate(seg_ctrs):
             ds = np.mod(s_along - ctr + 0.5, 1.0) - 0.5
             hw_loc = seg_hw * (1.0 - 0.08 * j)
-            cut_r = min(hw_loc * 2.0, 0.41)
-            # Dampen tip warp smoothly to 0 near |ds| = 0.46 so ds_w NEVER jumps across the +-0.50 periodic cut!
-            warp_damp = np.clip(1.0 - (np.abs(ds) / 0.46) ** 4, 0.0, 1.0)
-            ds_w = ds + ((turb_coarse - 0.5) * 0.036 + (turb_med - 0.5) * 0.012) * warp_damp
+            cut_r = min(hw_loc * 2.05, 0.40)
+            # Dampen tip warp smoothly to 0 well before |ds| = 0.44 so ds_w NEVER folds near the +-0.50 periodic cut!
+            warp_damp = np.clip(1.0 - (np.abs(ds) / 0.44) ** 4, 0.0, 1.0)
+            ds_w = ds + ((turb_coarse - 0.5) * 0.058 + (turb_med - 0.5) * 0.024) * warp_damp
             taper = np.clip(1.0 - (ds_w / cut_r) ** 2, 0.0, 1.0)
             g_seg = np.exp(-0.5 * (ds_w / hw_loc) ** 2) * (taper * taper)
             seg = np.maximum(seg, g_seg * (1.0 - 0.06 * j))
+            # C-infinity smooth axial width envelope using the SAME warped ds_w (ZERO kink line across barbs!).
+            seg_body = np.maximum(seg_body, np.exp(-0.5 * (ds_w / (hw_loc * 1.25)) ** 2) * taper)
 
         # Organic wave-packet bursts along the spine: alternates naturally between slender silky `fibratus`
         # sections and fuller tufted `vertebratus` rib clusters (just like Photo 1 & Photo 2!).
-        packet_wave = 0.42 + 0.58 * np.sin(2.0 * np.pi * (s_along * 3.0) + ph * 1.8 + (turb_coarse - 0.5) * 2.6) ** 2
-        seg = seg * (0.56 + 0.62 * turb_coarse) * (0.65 + 0.35 * packet_wave)
+        packet_wave = 0.46 + 0.54 * np.sin(2.0 * np.pi * (s_along * 3.0) + ph * 1.8 + (turb_coarse - 0.5) * 2.6) ** 2
+        seg = seg * (0.58 + 0.60 * turb_coarse) * (0.68 + 0.32 * packet_wave)
 
         half_band = 0.44 / path_len
-        compact = np.clip(1.0 - (np.abs(d_perp) / half_band) ** 4, 0.0, 1.0)
+        t_c = np.clip(np.abs(d_perp) / half_band, 0.0, 1.0)
+        compact = ((1.0 - t_c * t_c) ** 2).astype(np.float32)
 
         # Luminous core rachis (`Cirrus fibratus` supersaturated core — delicate & airy, never an opaque chalk rope!)
-        w_loc = cw * (0.68 + 0.85 * turb_coarse) * (0.78 + 0.44 * turb_med)
+        tip_width = 0.28 + 0.72 * np.clip(seg_body, 0.0, 1.0)
+        w_loc = cw * (0.68 + 0.85 * turb_coarse) * (0.78 + 0.44 * turb_med) * (0.45 + 0.55 * tip_width)
         core = (
             np.exp(-0.5 * (dp / np.maximum(1e-4, w_loc)) ** 2)
             * (0.52 + 0.48 * turb_fine)
@@ -498,11 +503,12 @@ def build_cirrus_vertebratus_2048() -> tuple[np.ndarray, np.ndarray, np.ndarray,
             * (0.76 + 0.24 * silk_streaks)
         )
 
-        # Asymmetric downwind `virga` envelope: generous curved feather span pulsing organically with generating cells!
-        cell_burst = (0.56 + 0.78 * packet_wave) * (0.60 + 0.80 * turb_coarse) * (0.72 + 0.56 * turb_med)
-        r_side = np.where(dp_plume >= 0.0, r_pos * cell_burst, r_neg * (0.62 + 0.70 * turb_coarse))
+        # Asymmetric downwind `virga` envelope tapering smoothly into fine feathered tips at both segment ends!
+        cell_burst = (0.56 + 0.78 * packet_wave) * (0.60 + 0.80 * turb_coarse) * (0.72 + 0.56 * turb_med) * tip_width
+        r_side = np.where(dp_plume >= 0.0, r_pos * cell_burst, r_neg * (0.62 + 0.70 * turb_coarse) * tip_width)
         u_side = np.abs(dp_plume) / np.maximum(1e-4, r_side)
-        plume_env = np.exp(-1.18 * (u_side ** 1.15)) * np.clip(1.0 - (u_side / 2.55) ** 2, 0.0, 1.0) * compact
+        u_taper = np.clip(1.0 - (u_side / 3.45) ** 2, 0.0, 1.0)
+        plume_env = np.exp(-1.18 * (u_side ** 1.15)) * (u_taper * u_taper) * compact
 
         # Irregular gravity-wave generating pockets + quadratic wind-shear fallstreak curvature:
         #   - Organic wave spacing (r_freq ~ 38-42) + coarse phase jitter breaks machine-comb uniformity!
@@ -538,10 +544,10 @@ def build_cirrus_vertebratus_2048() -> tuple[np.ndarray, np.ndarray, np.ndarray,
     # 1) TIER-1 (R channel): ONE solitary hero jet-aligned `Cirrus fibratus vertebratus` plume per 78 km tile
     #    (55.2 km clear lateral spacing before the next Tier-1 row!) + one delicate parallel tail offshoot (Photo 1!).
     t1_main, halo1 = _eval_plume(
-        1, 1, 0.08, 0.02, 0.0042, 0.068, 0.018, 38.0, 0.68, 1.00, [0.42], 0.195, 0.018, 0.6, 0
+        1, 1, 0.08, 0.02, 0.0042, 0.070, 0.018, 38.0, 0.68, 1.00, [0.46], 0.245, 0.018, 0.6, 0
     )
     t1_branch, halo1b = _eval_plume(
-        1, 1, 0.155, 0.01, 0.0026, 0.036, 0.010, 42.0, 0.64, 0.62, [0.64], 0.10, 0.012, 1.9, 1
+        1, 1, 0.16, 0.01, 0.0026, 0.038, 0.010, 42.0, 0.64, 0.64, [0.68], 0.145, 0.012, 1.9, 1
     )
     tier1_acc = np.maximum(t1_main, t1_branch) + np.minimum(t1_main, t1_branch) * 0.20
 
@@ -549,10 +555,10 @@ def build_cirrus_vertebratus_2048() -> tuple[np.ndarray, np.ndarray, np.ndarray,
     #    Tier-1 lanes (27.6 km clear lateral separation! SAME (1, 1) jet flow & SAME downwind shear side -> ZERO
     #    wild criss-crossing!), matching Photo 2's iconic broken twin-segment spine + one distant slender wisp!
     t2_twin, halo2 = _eval_plume(
-        1, 1, 0.58, 0.02, 0.0038, 0.056, 0.015, 42.0, 0.64, 0.94, [0.18, 0.72], 0.115, 0.021, 2.5, 2
+        1, 1, 0.58, 0.02, 0.0038, 0.056, 0.015, 42.0, 0.64, 0.94, [0.24, 0.72], 0.145, 0.021, 2.5, 2
     )
     t2_wisp, halo2b = _eval_plume(
-        1, 1, 0.33, 0.02, 0.0026, 0.034, 0.010, 44.0, 0.60, 0.64, [0.86], 0.085, 0.014, 4.1, 3
+        1, 1, 0.34, 0.02, 0.0028, 0.036, 0.010, 44.0, 0.60, 0.60, [0.84], 0.165, 0.014, 4.1, 3
     )
     tier2_acc = np.maximum(t2_twin, t2_wisp) + np.minimum(t2_twin, t2_wisp) * 0.18
 

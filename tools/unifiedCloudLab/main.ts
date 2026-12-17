@@ -1824,6 +1824,8 @@ const cloudLab = {
   },
   setTime: (preset: string) => applyTimePreset(preset),
   setGlobalCloudSource,
+  setGlobalSynopticCyclone: (config: Record<string, unknown> | undefined) =>
+    rpc({ type: 'setGlobalSynopticCyclone', config }),
   applyWeatherPreset,
   setMotion: async (mode: 'none' | 'lateral') => {
     activeMotion = mode;

@@ -89,13 +89,16 @@ fn ucEvalSkyShellPrepass(
   if (!highActive) {
     return empty;
   }
-  let fullDims = vec2i(textureDimensions(ucCloudLayerTex));
+  let fullDims = vec2i(uc.viewport.xy);
+  let cldDims = vec2i(textureDimensions(ucCloudLayerTex));
   let maxPx = fullDims - vec2i(1);
+  let maxCldPx = cldDims - vec2i(1);
   let fullPos = uv * uc.viewport.xy;
   let isLowTier = uc.phase.z > 2.5 && uc.marchA.x < 70.0;
   let stride = select(2i, 4i, isLowTier);
   let basePx = vec2i(floor(fullPos)) / stride * stride;
-  let pxCenter = clamp(vec2i(fullPos), vec2i(0), maxPx);
+  let cldScale = vec2f(cldDims) / max(vec2f(1.0), uc.viewport.xy);
+  let pxCenter = clamp(vec2i(fullPos * cldScale), vec2i(0), maxCldPx);
 
   let lowFlagOn = uc.highFlags.x > 0.5;
   let lowOrbFade = ucLowOrbitalFade();
@@ -104,10 +107,10 @@ fn ucEvalSkyShellPrepass(
   var minLowA = 0.0;
   var centerLowA = 0.0;
   if (lowEnabled) {
-    let p00 = clamp(basePx, vec2i(0), maxPx);
-    let p10 = clamp(basePx + vec2i(stride - 1, 0), vec2i(0), maxPx);
-    let p01 = clamp(basePx + vec2i(0, stride - 1), vec2i(0), maxPx);
-    let p11 = clamp(basePx + vec2i(stride - 1, stride - 1), vec2i(0), maxPx);
+    let p00 = clamp(vec2i(vec2f(basePx) * cldScale), vec2i(0), maxCldPx);
+    let p10 = clamp(vec2i(vec2f(basePx + vec2i(stride - 1, 0)) * cldScale), vec2i(0), maxCldPx);
+    let p01 = clamp(vec2i(vec2f(basePx + vec2i(0, stride - 1)) * cldScale), vec2i(0), maxCldPx);
+    let p11 = clamp(vec2i(vec2f(basePx + vec2i(stride - 1, stride - 1)) * cldScale), vec2i(0), maxCldPx);
     let a00 = clamp(textureLoad(ucCloudLayerTex, p00, 0).a, 0.0, 1.0) * lowOrbFade;
     let a10 = clamp(textureLoad(ucCloudLayerTex, p10, 0).a, 0.0, 1.0) * lowOrbFade;
     let a01 = clamp(textureLoad(ucCloudLayerTex, p01, 0).a, 0.0, 1.0) * lowOrbFade;
@@ -123,6 +126,17 @@ fn ucEvalSkyShellPrepass(
 
   let ray = ucPixelRay(fullPos);
   let dir = ray.dirMapped;
+  // Geometric early-out: downward-looking rays below all active mid/high curved cloud shells cannot intersect them.
+  let rayUpDot = dot(dir, uc.cameraUp.xyz);
+  if (rayUpDot < -0.025) {
+    let minShellAlt = min(
+      select(1.0e9, uc.shells[0].geom.x, uc.shells[0].geom.w > 0.5 && uc.shells[0].geom.y > 0.002),
+      select(1.0e9, uc.shells[1].geom.x, uc.shells[1].geom.w > 0.5 && uc.shells[1].geom.y > 0.002)
+    );
+    if (uc.cameraUp.w < minShellAlt - 550.0) {
+      return empty;
+    }
+  }
   let gnd = ucSphereRoots(dir, 0.0);
   let hitsGround = gnd.x > 0.0;
   let groundT = select(2000000.0, gnd.x, hitsGround);
@@ -170,6 +184,45 @@ fn ucApplyCloudMicroContrast(
   let lNew = clamp(l0 + sharpDelta, max(0.0, lMinN - envPad), min(0.996, lMaxN + envPad));
   let scale = lNew / max(1e-4, l0);
   return vec4f(baseP.rgb * scale, baseP.a);
+}
+
+// 4-tap depth-gated bilateral upsample for reduced-resolution L_A history (returns color + frontM).
+struct UcBilateralCloudSample {
+  color: vec4f,
+  frontM: f32,
+};
+
+fn ucSampleHalfResCloudBilateral(fullPos: vec2f, opaqueDistM: f32, hasOpaque: bool) -> UcBilateralCloudSample {
+  let cldDims = vec2i(textureDimensions(ucCloudLayerTex));
+  let maxPx = cldDims - vec2i(1);
+  let uv = fullPos / max(vec2f(1.0), uc.viewport.xy);
+  let xy = uv * vec2f(cldDims) - vec2f(0.5);
+  let base = vec2i(floor(xy));
+  let f = fract(xy);
+  var sumC = vec4f(0.0);
+  var totalW = 0.0;
+  var nearFront = 1.0e20;
+  for (var i = 0; i < 4; i++) {
+    let off = vec2i(i % 2, i / 2);
+    let tp = clamp(base + off, vec2i(0), maxPx);
+    let z = textureLoad(ucCloudFrontTex, tp, 0).r;
+    if (hasOpaque && z >= 0.0 && z >= opaqueDistM) {
+      continue;
+    }
+    let w2 = select(vec2f(1.0) - f, f, off != vec2i(0));
+    let w = w2.x * w2.y;
+    let c = textureLoad(ucCloudLayerTex, tp, 0);
+    sumC += c * w;
+    totalW += w;
+    if (z >= 0.0 && c.a > 0.002) {
+      nearFront = min(nearFront, z);
+    }
+  }
+  if (totalW <= 1e-6) {
+    return UcBilateralCloudSample(vec4f(0.0), -1.0);
+  }
+  let outFront = select(-1.0, nearFront, nearFront < 1.0e19);
+  return UcBilateralCloudSample(sumC / totalW, outFront);
 }
 
 // Non-feedback, depth- & alpha-aware perceptual cross-bilateral outer-rim denoiser.
@@ -367,9 +420,6 @@ fn ucLoadDenoisedCloud(px: vec2i) -> vec4f {
   let rimMoveFloor = select(0.0, 0.34, moved);
   let rimBlend = rimW * mix(0.46, 0.94, clamp(max(uncertainty, rimMoveFloor) + nearRimLift, 0.0, 1.0));
   let spikeBlend = spike * mix(0.55, 0.92, clamp(lowSpp * 0.62 + rimW * 0.48 + moveUnc * 0.55 + pinholeW * 0.8, 0.0, 1.0));
-  // Suppress low-to-medium amplitude backlit shadow-cone sand grain inside solid cloud interiors during low-SPP / motion.
-  // Measure Laplacian in gamma-lifted sqrt space (sensitive to dark linear ~0.05 sunset bellies!), gated strictly by
-  // bilateral neighbor support `w8` and dark-mid tone taper so bright crisp cauliflower ridges stay razor sharp.
   let peakG = max(g0.r, max(g0.g, g0.b));
   let gMean8 = sqrt(max(mean8.rgb, vec3f(0.0)));
   let grainLap = smoothstep(0.010, 0.048, length(g0 - gMean8));
@@ -382,9 +432,6 @@ fn ucLoadDenoisedCloud(px: vec2i) -> vec4f {
   }
   let targetP = select(filtP, mix(bilatEst, filtP, max(rimW, spike)), grainBlend > max(rimBlend, spikeBlend));
   var finalP = mix(c0P, targetP, blend);
-  // 4-orthogonal-neighbor envelope clamp strictly on translucent rims: eliminates 2x2 Bayer checkerboard
-  // and 1-px shimmering sparkles that bilateral range weights otherwise preserve as "edges", while leaving
-  // real continuous cloud edges (which share >=2 neighbors on the same side) and solid interiors untouched.
   if (rimW > 0.01) {
     let minN4 = min(min(cLP, cRP), min(cUP, cDP));
     let maxN4 = max(max(cLP, cRP), max(cUP, cDP));
@@ -392,8 +439,6 @@ fn ucLoadDenoisedCloud(px: vec2i) -> vec4f {
     let clampedRimP = clamp(finalP, max(vec4f(0.0), minN4 - rimPad), maxN4 + rimPad);
     let rimClampW = rimW * select(0.72, 0.96, moved || !hasDirect || sampleCount < 28.0);
     finalP = mix(finalP, clampedRimP, rimClampW);
-    // Moving translucent rims & floating thin wisps: gate by center alpha c0P.a (NOT maxA) so wispy fringes
-    // attached to opaque cloud lobes also dissolve 2x2 Bayer pinholes via already-computed geoMean8 (0 extra fetches).
     if (moved) {
       let thinRimMove = rimW * (1.0 - smoothstep(0.48, 0.88, c0P.a));
       finalP = mix(finalP, geoMean8, thinRimMove * 0.60);
@@ -507,603 +552,6 @@ fn ucGroundCloudShadow(gndPos: vec3f, gndUp: vec3f, lightDir: vec3f, viewDistM: 
   return mix(1.0, 1.0 - covShadow, fade * 0.72);
 }
 
-// Seamless planet-scale cloud shell evaluated inside the existing composite pass (zero cost below 16 km):
-// extends the same 4K equirectangular satellite cloud map beyond the local volume horizon out to the curved limb
-// and takes over smoothly across 145-340 km for LEO and full-globe orbital views.
-// Constant-frequency isotropic spherical triplanar mesoscale detail (zero extra bindings, zero face seams).
-// IMPORTANT: `constTileM` MUST stay spatially constant; passing per-pixel fields (convIndex / iceFrac) into UV scale
-// amplifies phase gradients by planetRadius / tileM (~70x) and creates concentric frequency-modulation fingerprint bands.
-fn ucGlobalSamplePlaneDetail(uv: vec2f, dLod: f32, fineW: f32, subW: f32) -> f32 {
-  let rg0 = textureSampleLevel(ucWeatherTex, ucRepeatLinear, uv, dLod).rg;
-  var det = rg0.x * 0.62 + rg0.y * 0.38;
-  if (fineW > 0.01) {
-    let uv1 = mzRotate2(uv, vec2f(0.7986355, 0.6018150)) * 2.37 + vec2f(0.41, 0.23);
-    let rg1 = textureSampleLevel(ucWeatherTex, ucRepeatLinear, uv1, min(6.4, dLod + 0.85)).rg;
-    det = mix(det, rg1.x * 0.58 + rg1.y * 0.42, fineW);
-  }
-  if (subW > 0.01) {
-    // Sub-kilometre cumulus granulation octave (~30 km period -> ~60 m/texel) bridging 160 -> 35 km
-    // so magnified 2.5 km NWP texels gain crisp cumulus billow texture before 3D volumetric hand-off.
-    let uv2 = mzRotate2(uv, vec2f(-0.5446390, 0.8386706)) * 4.85 + vec2f(0.73, 0.19);
-    let subLod = clamp(dLod + 0.35, 0.20, 5.2);
-    let rg2 = textureSampleLevel(ucWeatherTex, ucRepeatLinear, uv2, subLod).rg;
-    det = mix(det, rg2.x * 0.56 + rg2.y * 0.44, subW);
-  }
-  return det;
-}
-
-// Seamless triplanar orbital version of ucSharedGeoMeso (kept strictly inside Composite so ucMarch avoids
-// 3-axis inline VGPR/code expansion while staying bit-identical to ucSharedGeoMesoFast on 85%+ of the globe).
-fn ucSharedGeoMeso(up: vec3f, footM: f32, viewMu: f32, tileM: f32) -> vec2f {
-  let rotCos = cos(uc.globalCloud.w);
-  let rotSin = sin(uc.globalCloud.w);
-  let uRot = vec3f(up.x * rotCos - up.y * rotSin, up.x * rotSin + up.y * rotCos, up.z);
-  let tileScale = uc.planet.x / tileM;
-  let angleBias = 0.55 + (1.0 - viewMu) * 1.05;
-  let dLod = clamp(log2(max(1.0, (footM * 512.0) / tileM)) + angleBias, 0.35, 6.4);
-  let fineW = (1.0 - smoothstep(1400.0, 12000.0, footM)) * 0.34;
-  let dW = max(abs(uRot) - vec3f(0.54), vec3f(0.0));
-  let dW2 = dW * dW;
-  let wRaw = dW2 * dW2;
-  let w = wRaw / max(1e-5, wRaw.x + wRaw.y + wRaw.z);
-  var acc = 0.0;
-  if (w.x > 0.01) {
-    acc += w.x * ucSharedMesoSamplePlane(uRot.yz * tileScale, dLod, fineW);
-  }
-  if (w.y > 0.01) {
-    acc += w.y * ucSharedMesoSamplePlane(uRot.zx * tileScale + vec2f(0.31, 0.57), dLod, fineW);
-  }
-  if (w.z > 0.01) {
-    acc += w.z * ucSharedMesoSamplePlane(uRot.xy * tileScale + vec2f(0.67, 0.19), dLod, fineW);
-  }
-  let signedVal = clamp((acc - UC_SHARED_MESO_MEAN) * UC_SHARED_MESO_INV_SPAN, -1.0, 1.0);
-  return vec2f(acc, signedVal);
-}
-
-fn ucGlobalMesoDetail(up: vec3f, foot: f32, viewMu: f32, constTileM: f32) -> f32 {
-  let rotCos = cos(uc.globalCloud.w);
-  let rotSin = sin(uc.globalCloud.w);
-  let uRot = vec3f(up.x * rotCos - up.y * rotSin, up.x * rotSin + up.y * rotCos, up.z);
-  let tileScale = uc.planet.x / constTileM;
-  let angleBias = 0.65 + (1.0 - viewMu) * 1.15;
-  let dLod = clamp(log2(max(1.0, (foot * 512.0) / constTileM)) + angleBias, 0.25, 6.4);
-  let fineW = (1.0 - smoothstep(1200.0, 11000.0, foot)) * 0.34;
-  let subW = (1.0 - smoothstep(90.0, 2200.0, foot)) * smoothstep(0.14, 0.42, viewMu) * 0.44;
-  let dW = max(abs(uRot) - vec3f(0.32), vec3f(0.0));
-  let dW2 = dW * dW;
-  let wRaw = dW2 * dW2;
-  let wSum = max(1e-5, wRaw.x + wRaw.y + wRaw.z);
-  let w = wRaw / wSum;
-  var acc = 0.0;
-  if (w.x > 0.01) {
-    acc += w.x * ucGlobalSamplePlaneDetail(uRot.yz * tileScale, dLod, fineW, subW);
-  }
-  if (w.y > 0.01) {
-    acc += w.y * ucGlobalSamplePlaneDetail(uRot.zx * tileScale + vec2f(0.31, 0.57), dLod, fineW, subW);
-  }
-  if (w.z > 0.01) {
-    acc += w.z * ucGlobalSamplePlaneDetail(uRot.xy * tileScale + vec2f(0.67, 0.19), dLod, fineW, subW);
-  }
-  return acc;
-}
-
-struct UcGlobalWarpEq {
-  up: vec3f,
-  eq: UcGlobalEqCoord,
-  regW: f32,
-};
-
-// Lightweight sub-texel tangential domain warp returning both warped unit normal and precomputed equirect+region coords
-// so unwarped paths (< 55 km handoff, far orbit, grazing angles) compute atan2/asin/region weight ONLY ONCE!
-fn ucGlobalWarpAndEq(up: vec3f, foot: f32, viewMu: f32, ampM: f32) -> UcGlobalWarpEq {
-  let hasHydro = ucHasGlobalHydro();
-  let baseEq = ucGlobalEqCoord(up);
-  // Continuous regional weight [0..1] eliminates discrete pop-in boundaries when mounting/fading regional HRRR nests.
-  let regW = clamp(baseEq.reg.z, 0.0, 1.0);
-  let coarseGlobalNwp = hasHydro && f32(textureDimensions(ucGlobalCloudTex, 0).x) <= 2048.0;
-  let coarseW = select(0.0, 1.0 - regW, coarseGlobalNwp);
-  let handoffZeroWarp = smoothstep(55000.0, 145000.0, max(0.0, uc.cameraUp.w));
-  let regAtten = mix(1.0, 0.20, regW);
-  let footMax = mix(22000.0, 56000.0, coarseW);
-  let gate = (1.0 - smoothstep(1600.0, footMax, foot)) * smoothstep(0.10, 0.34, viewMu) * handoffZeroWarp * regAtten;
-  if (gate <= 0.01) {
-    return UcGlobalWarpEq(up, baseEq, regW);
-  }
-  let rotCos = cos(uc.globalCloud.w);
-  let rotSin = sin(uc.globalCloud.w);
-  let uRot = vec3f(up.x * rotCos - up.y * rotSin, up.x * rotSin + up.y * rotCos, up.z);
-  let dT = max(abs(uRot) - vec3f(0.32), vec3f(0.0));
-  let dT2 = dT * dT;
-  let wRaw = dT2 * dT2;
-  let wTri = wRaw / max(1e-5, wRaw.x + wRaw.y + wRaw.z);
-  var wRg = vec2f(0.0);
-  if (wTri.x > 0.01) {
-    wRg += wTri.x * textureSampleLevel(ucWeatherTex, ucRepeatLinear, uRot.yz * 18.0, 2.2).rg;
-  }
-  if (wTri.y > 0.01) {
-    wRg += wTri.y * textureSampleLevel(ucWeatherTex, ucRepeatLinear, uRot.zx * 18.0 + vec2f(0.39, 0.21), 2.2).rg;
-  }
-  if (wTri.z > 0.01) {
-    wRg += wTri.z * textureSampleLevel(ucWeatherTex, ucRepeatLinear, uRot.xy * 18.0 + vec2f(0.17, 0.43), 2.2).rg;
-  }
-  // Subtract measured per-channel means of local_weather.png (R=0.2783, G=0.1599) so global warp is zero-mean.
-  wRg -= vec2f(0.2783, 0.1599);
-  let refA = select(vec3f(0.0, 0.0, 1.0), vec3f(1.0, 0.0, 0.0), abs(up.z) > 0.92);
-  let t1 = normalize(cross(refA, up));
-  let t2 = cross(up, t1);
-  var offset = t1 * wRg.x + t2 * wRg.y;
-  // Keep high-orbit warp gentle on coarse global grids so mounting a LOD-consistent regional child tile
-  // across 2,800 -> 1,456 km sharpens detail purely in place without elastic boundary snap-back.
-  let handoffAlign = smoothstep(32000.0, 125000.0, max(0.0, uc.cameraUp.w));
-  let highOrbCalm = 1.0 - smoothstep(650000.0, 1800000.0, max(0.0, uc.cameraUp.w)) * 0.72;
-  var effAmp = ampM * mix(1.0, mix(0.65, 1.35 * highOrbCalm, handoffAlign), coarseW);
-  if (hasHydro && abs(up.z) < 0.96) {
-    let hydro = ucSampleGlobalHydro(up, 1.0);
-    let east = normalize(vec3f(-up.y, up.x, 0.0));
-    let north = cross(up, east);
-    let wind = east * (hydro.b * 2.0 - 1.0) + north * (hydro.a * 2.0 - 1.0);
-    let spd = length(wind);
-    if (spd > 0.04) {
-      let speedW = smoothstep(0.04, 0.42, spd);
-      let wAxis = wind / spd;
-      let wPerp = cross(up, wAxis);
-      offset = wAxis * (dot(offset, wAxis) * mix(1.0, 1.85, speedW)) +
-        wPerp * (dot(offset, wPerp) * mix(1.0, 0.60, speedW));
-      effAmp *= mix(1.0, 1.25, speedW);
-    }
-  }
-  let ang = (effAmp * gate) / uc.planet.x;
-  let warpedUp = normalize(up + offset * (ang * 2.0));
-  return UcGlobalWarpEq(warpedUp, ucGlobalEqCoord(warpedUp), regW);
-}
-
-// Altitude-aware orbital shell lighting shared by the 2.0 km liquid deck and 8.6 km mid/high ice deck so terminator
-// glow naturally lags upward (low decks enter cool slate dusk while upper cirrus shields stay warm rose-gold).
-fn ucShadeGlobalShellLayer(
-  up: vec3f,
-  viewMu: f32,
-  hKm: f32,
-  camH: f32,
-  albedo: vec3f,
-  alpha: f32,
-  reliefSh: f32,
-  upperCastT: f32,
-  isUpperIce: bool,
-  skyL: vec3f
-) -> vec3f {
-  let rBotKm = max(1.0, uc.planet.x * 0.001);
-  let dipMu = -sqrt(max(0.0, (2.0 * hKm) / rBotKm));
-  var cloudL = vec3f(0.0);
-  if (uc.sunDirLux.w > 0.0) {
-    let muS = dot(up, uc.sunDirLux.xyz);
-    let muAboveHoriz = muS - dipMu;
-    let sunVis = smoothstep(-0.014, 0.088, muAboveHoriz);
-    let lowSunBal = mix(0.45, 1.0, smoothstep(-0.015, 0.075, muS));
-    let tSun = ucSampleTransmittance(hKm, max(muS, dipMu + 0.002));
-    let skyIrr = ucSampleSkyIrradiance(hKm, muS);
-    let twiCenter = select(0.016, 0.004, isUpperIce);
-    let twiWidth = select(0.044, 0.052, isUpperIce);
-    let twiBand = exp(-pow((muAboveHoriz - twiCenter) / twiWidth, 2.0)) * smoothstep(-0.042, 0.004, muAboveHoriz);
-    // Match synthetic twilight fill to physical civil-twilight exposure scale (aligns 74-300 km shells with local clouds).
-    let twiTint = select(vec3f(0.014, 0.0048, 0.0020), vec3f(0.020, 0.0064, 0.0026), isUpperIce);
-    let directGain = select(1.30, 1.38, isUpperIce);
-    let ambientShadow = mix(0.76, 1.0, upperCastT);
-    let skyTwScale = mix(0.46, 1.0, smoothstep(-0.04, 0.14, muS));
-    let coolDuskFill = select(vec3f(0.0006, 0.0009, 0.0017), vec3f(0.0004, 0.0007, 0.0013), isUpperIce) *
-      smoothstep(-0.095, -0.015, muAboveHoriz) * (1.0 - sunVis);
-    let sunTerm = tSun * max(0.0, muAboveHoriz) * sunVis * lowSunBal * reliefSh * upperCastT * directGain +
-      skyIrr * (select(0.92, 0.98, isUpperIce) * ambientShadow * skyTwScale) +
-      twiTint * twiBand * mix(0.45, 1.0, upperCastT) +
-      coolDuskFill;
-    cloudL += (albedo * UC_INV_PI) * sunTerm * uc.sunColor.rgb * uc.sunDirLux.w;
-  }
-  if (uc.moonDirLux.w > 0.0) {
-    let muM = dot(up, uc.moonDirLux.xyz);
-    let moonTerm = ucSampleTransmittance(hKm, muM) * max(0.0, muM - dipMu) * upperCastT +
-      ucSampleSkyIrradiance(hKm, muM) * 0.85;
-    cloudL += (vec3f(0.68, 0.75, 0.88) * UC_INV_PI) * moonTerm * uc.moonColor.rgb * uc.moonDirLux.w;
-  }
-  let atmSpanM = uc.planet.y - uc.planet.x;
-  let tShellTop = ucSampleTransmittance(hKm, viewMu);
-  var tView = tShellTop;
-  if (camH < atmSpanM) {
-    tView = min(vec3f(1.0), tShellTop / max(vec3f(0.08), ucSampleTransmittance(camH * 0.001, viewMu)));
-  }
-  let upperAirFrac = mix(select(0.84, 0.64, isUpperIce), select(0.36, 0.24, isUpperIce), smoothstep(0.04, 0.56, viewMu));
-  let limbHazeFloor = select(0.11, 0.06, isUpperIce) * smoothstep(0.92, 0.22, viewMu);
-  let aboveInScat = skyL * upperAirFrac * clamp((1.0 - mzLuma(tView)) * select(1.92, 1.48, isUpperIce) + limbHazeFloor, 0.0, 0.88);
-  return max(vec3f(0.0), (cloudL * tView + aboveInScat) * alpha);
-}
-
-// Per-layer native (un-weighted) orbital cloud shells + horizon far-extension weights for strict same-medium handoff:
-//   - lowRgb/lowA: native premultiplied lower deck radiance & alpha (no handoff attenuation baked in)
-//   - lowFarW: far-horizon extension weight [0, 1] beyond local 3D volumetric reach (~105..185 km)
-//   - highRgb/highA/highFarW: native upper mid/high deck radiance, alpha & far-horizon extension weight
-struct UcGlobalPlanetLayers {
-  lowRgb: vec3f,
-  lowA: f32,
-  lowFarW: f32,
-  highRgb: vec3f,
-  highA: f32,
-  highFarW: f32,
-};
-
-fn ucEmptyGlobalPlanetLayers() -> UcGlobalPlanetLayers {
-  return UcGlobalPlanetLayers(vec3f(0.0), 0.0, 0.0, vec3f(0.0), 0.0, 0.0);
-}
-
-// Dual-altitude stratified orbital cloud shells backed by the 4-channel RGBA8 ucGlobalCloudTex:
-//   - Lower liquid shell uses representative visible column altitude (ucLowColumnVisibleHeightM) + shared zero-mean
-//     ucSharedGeoMeso + probability-conserving ucSharedColumnSheetCov so orbital & volumetric clouds match 1:1.
-//   - Upper mid/high ice shell uses effective altitude (5.4..9.4 km) and zero-mean mesoscale detail.
-fn ucEvalGlobalPlanetCloud(
-  dir: vec3f,
-  hitsGround: bool,
-  groundT: f32,
-  skyL: vec3f,
-  lowEnabled: bool,
-  highEnabled: bool,
-  needLowOrb: bool,
-  needHighOrb: bool
-) -> UcGlobalPlanetLayers {
-  let camH = max(0.0, uc.cameraUp.w);
-  if (
-    uc.groundAlbedo.w < 0.5 ||
-    uc.globalCloud.x < 0.5 ||
-    uc.globalCloud.y <= 0.01 ||
-    (!lowEnabled && !highEnabled) ||
-    (!needLowOrb && !needHighOrb) ||
-    camH < 14000.0
-  ) {
-    return ucEmptyGlobalPlanetLayers();
-  }
-  let lowCov = select(0.0, clamp(select(uc.cloudShape.x, uc.cloudExtra.z, uc.cloudExtra.z >= 0.0), 0.0, 1.0), lowEnabled && needLowOrb);
-  var midCovUser = 0.0;
-  var highCovUser = 0.0;
-  var shellDen = 0.0;
-  if (highEnabled && needHighOrb) {
-    let sMid = uc.shells[0];
-    if (ucShellIsActive(sMid)) {
-      midCovUser = clamp(sMid.geom.y, 0.0, 1.0);
-      shellDen = max(shellDen, sMid.geom.z);
-    }
-    let sHi = uc.shells[1];
-    if (ucShellIsActive(sHi)) {
-      highCovUser = clamp(sHi.geom.y, 0.0, 1.0);
-      shellDen = max(shellDen, sHi.geom.z);
-    }
-  }
-  let upperCovUser = max(midCovUser, highCovUser);
-  if (lowCov <= 0.002 && upperCovUser <= 0.002) {
-    return ucEmptyGlobalPlanetLayers();
-  }
-  let distGateL = smoothstep(14000.0, 28000.0, camH);
-  let distGateH = smoothstep(16000.0, 32000.0, camH);
-  let hasSun = uc.sunDirLux.w > 0.0;
-  let sDir = uc.sunDirLux.xyz;
-  let isLowOrb = uc.phase.z > 2.5 && uc.marchA.x < 70.0;
-
-  var lowRgb = vec3f(0.0);
-  var lowA = 0.0;
-  var lowFarW = 0.0;
-  var highRgb = vec3f(0.0);
-  var highA = 0.0;
-  var highFarW = 0.0;
-
-  // 1) Lower boundary-layer liquid deck (representative visible altitude aligned with 3D shell.x..shell.y)
-  let hNomLowM = mix(uc.shell.x, uc.shell.y, 0.56);
-  let hHighNominalM = 8600.0;
-  if (lowCov > 0.002) {
-    let rootsInit = ucSphereRoots(dir, hNomLowM);
-    var hitL = select(rootsInit.y, rootsInit.x, camH > hNomLowM && rootsInit.x > 0.0);
-    if (hitL > 0.0 && (!hitsGround || hitL < groundT)) {
-      lowFarW = smoothstep(105000.0, 185000.0, hitL) * distGateL;
-      let lowVolAltW = ucLowOrbitalFade();
-      if (lowVolAltW < 0.998 || lowFarW > 0.002) {
-        var hLowM = hNomLowM;
-        var pL = dir * hitL;
-        var upL = ucUnitUpAt(pL);
-        var viewMuL = abs(dot(upL, dir));
-        var footL = (hitL * uc.mapScale.w) / max(0.18, viewMuL);
-        var gLodL = ucGlobalSatelliteLod(footL * 0.88);
-        var rSatLodL = ucGlobalRegionSatLod(footL * 0.88);
-        var warpL = ucGlobalWarpAndEq(upL, footL, viewMuL, 6200.0);
-        var upLW = warpL.up;
-        var eqLW = warpL.eq;
-        var pairL = ucSampleGlobalRawPairAtCoordMinLod(eqLW, gLodL, rSatLodL);
-        var hydroL = pairL.hydro;
-        var hwL = pairL.hydroWeight;
-        var hasHydroL = hwL > 0.001;
-        var stL = pairL.state;
-        if (hasHydroL) {
-          stL = mix(pairL.state, ucApplyGlobalHydroArea(pairL.state, hydroL), hwL);
-        }
-        // Single-iteration representative-height parallax correction across oblique approach angles (< 180 km):
-        // aligns 2D orbital silhouette intersections with the actual 3D tau=1 cloud top height (~2 px accuracy).
-        if (camH < 180000.0 && viewMuL < 0.96) {
-          let initCovL = ucGlobalMapLayerCov(stL.r, lowCov);
-          let hRepM = ucLowColumnVisibleHeightM(initCovL, stL.a, hydroL.g);
-          if (abs(hRepM - hNomLowM) > 65.0) {
-            let rootsRep = ucSphereRoots(dir, hRepM);
-            let hitRep = select(rootsRep.y, rootsRep.x, camH > hRepM && rootsRep.x > 0.0);
-            if (hitRep > 0.0 && (!hitsGround || hitRep < groundT)) {
-              hLowM = hRepM;
-              hitL = hitRep;
-              lowFarW = smoothstep(105000.0, 185000.0, hitL) * distGateL;
-              pL = dir * hitL;
-              upL = ucUnitUpAt(pL);
-              viewMuL = abs(dot(upL, dir));
-              footL = (hitL * uc.mapScale.w) / max(0.18, viewMuL);
-              gLodL = ucGlobalSatelliteLod(footL * 0.88);
-              rSatLodL = ucGlobalRegionSatLod(footL * 0.88);
-              warpL = ucGlobalWarpAndEq(upL, footL, viewMuL, 6200.0);
-              upLW = warpL.up;
-              eqLW = warpL.eq;
-              pairL = ucSampleGlobalRawPairAtCoordMinLod(eqLW, gLodL, rSatLodL);
-              hydroL = pairL.hydro;
-              hwL = pairL.hydroWeight;
-              hasHydroL = hwL > 0.001;
-              stL = pairL.state;
-              if (hasHydroL) {
-                stL = mix(pairL.state, ucApplyGlobalHydroArea(pairL.state, hydroL), hwL);
-              }
-            }
-          }
-        }
-        let clRaw = stL.r;
-        let clCov = ucGlobalMapLayerCov(clRaw, lowCov);
-        if (clCov > 0.015) {
-          let hydroOptL = select(vec3f(1.0), mix(vec3f(1.0), ucGlobalHydroOpticalScale(hydroL, stL.a), hwL), hasHydroL);
-          let convL = stL.a;
-          let regWL = warpL.regW;
-          let coarseHydroL = select(0.0, 1.0 - regWL, hasHydroL);
-          let detFootMaxL = mix(38000.0, 72000.0, coarseHydroL);
-          let detGateL = (1.0 - smoothstep(2200.0, detFootMaxL, footL)) * smoothstep(0.12, 0.40, viewMuL);
-          let nearOrbNwp = coarseHydroL * (1.0 - smoothstep(90000.0, 320000.0, camH));
-          let nearSubKmL = (1.0 - smoothstep(180.0, 2200.0, footL)) * smoothstep(0.14, 0.42, viewMuL);
-          let detWL = detGateL * mix(0.32, 0.46, convL) * mix(mix(1.0, 1.32, nearSubKmL), mix(1.28, 1.56, nearOrbNwp), coarseHydroL);
-
-          // Evaluate the exact same zero-mean world-locked mesoscale field used by 3D volumetric clouds
-          // (sub-km granulation ucGlobalMesoDetail is deferred until alphaL > 0.001!).
-          var detCellL = UC_SHARED_MESO_MEAN;
-          var geoMesoSigned = 0.0;
-          var detLC = 0.5;
-          let runMesoL = (detWL > 0.005 || camH < 220000.0) && clRaw > 0.015;
-          if (runMesoL) {
-            let sharedMeso = ucSharedGeoMeso(upL, footL, viewMuL, UC_SHARED_MESO_TILE_L);
-            detCellL = sharedMeso.x;
-            geoMesoSigned = sharedMeso.y;
-            detLC = geoMesoSigned * 0.5 + 0.5;
-          }
-          let denL = clamp(uc.cloudShape.y, 0.25, 1.8);
-          let airL = min(1.0 / sqrt(viewMuL * viewMuL + 0.095), 2.65);
-          let lowMoist = hydroL.g + hydroL.r * 0.55;
-          let closedDryW = nearOrbNwp * smoothstep(0.68, 0.92, clRaw) * smoothstep(0.048, 0.088, lowMoist) * (1.0 - smoothstep(0.18, 0.34, lowMoist));
-          let effOptL = mix(hydroOptL.x, max(hydroOptL.x, 0.82), closedDryW);
-
-          let resolveW = smoothstep(280000.0, 58000.0, camH) * smoothstep(0.10, 0.36, viewMuL);
-          let resolvedFracL = ucSharedColumnSheetCov(clCov, geoMesoSigned);
-          let edgeSymL = 4.0 * clCov * (1.0 - clCov);
-          let farFracL = clamp(clCov + geoMesoSigned * (0.16 * detGateL * edgeSymL), 0.0, 1.0);
-          let effFracL = mix(farFracL, resolvedFracL, resolveW);
-          let tauCloudL = mix(2.45, 3.65, convL) * denL * airL * effOptL * mix(0.62, 1.0, smoothstep(0.06, 0.72, clCov));
-          let cloudOpacL = 1.0 - exp(-tauCloudL);
-          let alphaL = clamp(effFracL * cloudOpacL * smoothstep(0.015, 0.075, clCov), 0.0, 1.0);
-          if (alphaL > 0.001) {
-            if (runMesoL && nearSubKmL > 0.01) {
-              let subRaw = ucGlobalMesoDetail(upL, footL, viewMuL, UC_SHARED_MESO_TILE_L);
-              let subSigned = clamp((subRaw - UC_SHARED_MESO_MEAN) * UC_SHARED_MESO_INV_SPAN, -1.0, 1.0);
-              detLC = clamp(mix(geoMesoSigned, subSigned, nearSubKmL * 0.42) * 0.5 + 0.5, 0.0, 1.0);
-              detCellL = mix(detCellL, subRaw, nearSubKmL * 0.35);
-            }
-          var reliefL = 1.0;
-          var upperCastT = 1.0;
-          if (hasSun) {
-            let muSL = dot(upL, sDir);
-            let tanSunL = sDir - upL * muSL;
-            let tanLenL = length(tanSunL);
-            if (muSL > -0.06 && tanLenL > 1e-4) {
-              let sunHoriz = tanSunL / tanLenL;
-              let relLodL = max(gLodL + 1.0, 1.2);
-              let rRelLodL = rSatLodL + 0.8;
-              let stepAng = clamp(footL * 3.8, mix(13000.0, 3200.0, regWL), 42000.0) / uc.planet.x;
-              let pairBaseL = ucSampleGlobalRawPairAtCoordMinLod(eqLW, relLodL, rRelLodL);
-              let pairShL = ucSampleGlobalRawPairAtCoordMinLod(ucGlobalEqCoord(normalize(upLW + sunHoriz * stepAng)), relLodL, rRelLodL);
-              var stBaseL = pairBaseL.state;
-              if (pairBaseL.hydroWeight > 0.001) {
-                stBaseL = mix(pairBaseL.state, ucApplyGlobalHydroArea(pairBaseL.state, pairBaseL.hydro), pairBaseL.hydroWeight);
-              }
-              var stSh = pairShL.state;
-              if (pairShL.hydroWeight > 0.001) {
-                stSh = mix(pairShL.state, ucApplyGlobalHydroArea(pairShL.state, pairShL.hydro), pairShL.hydroWeight);
-              }
-              let hCur = stBaseL.r * mix(mix(0.75, 1.25, stBaseL.a), mix(0.22, 1.48, pairBaseL.hydro.g + pairBaseL.hydro.r * 0.45), pairBaseL.hydroWeight) + stBaseL.a * 0.18;
-              let hNbr = stSh.r * mix(mix(0.75, 1.25, stSh.a), mix(0.22, 1.48, pairShL.hydro.g + pairShL.hydro.r * 0.45), pairShL.hydroWeight) + stSh.a * 0.18;
-              let rGain = mix(2.35, 0.92, smoothstep(0.05, 0.58, max(0.0, muSL)));
-              let slopeH = hNbr - hCur;
-              reliefL = clamp(1.0 - max(0.0, slopeH) * rGain + max(0.0, -slopeH) * (rGain * 0.28), 0.42, 1.12);
-              if (!isLowOrb && detWL > 0.02) {
-                let mesoMinStep = mix(8500.0, 550.0, nearSubKmL);
-                let mesoStepAng = clamp(max(footL * 3.2, mesoMinStep), 550.0, 16000.0) / uc.planet.x;
-                let detLSun = ucSharedGeoMeso(normalize(upL + sunHoriz * mesoStepAng), footL, viewMuL, UC_SHARED_MESO_TILE_L).x;
-                let slopeL = (detLSun - detCellL) * mix(1.45, 2.25, nearSubKmL);
-                let topReliefGain = mix(1.05, 0.56, smoothstep(0.05, 0.60, max(0.0, muSL))) * mix(1.0, 1.38, nearSubKmL);
-                reliefL *= clamp(1.0 - slopeL * detWL * topReliefGain, mix(0.80, 0.68, nearSubKmL), mix(1.14, 1.16, nearSubKmL));
-              }
-              if (upperCovUser > 0.005 && muSL > -0.015) {
-                let dCast = min((hHighNominalM - hLowM) / max(0.085, muSL), 96000.0);
-                let warpCast = ucGlobalWarpAndEq(ucUnitUpAt(pL + sDir * dCast), footL, viewMuL, 6200.0);
-                let pairCast = ucSampleGlobalRawPairAtCoord(warpCast.eq, max(gLodL, 0.8));
-                var stCast = pairCast.state;
-                var castOpt = vec3f(1.0);
-                if (pairCast.hydroWeight > 0.001) {
-                  stCast = mix(pairCast.state, ucApplyGlobalHydroArea(pairCast.state, pairCast.hydro), pairCast.hydroWeight);
-                  castOpt = mix(vec3f(1.0), ucGlobalHydroOpticalScale(pairCast.hydro, stCast.a), pairCast.hydroWeight);
-                }
-                let castCovM = ucGlobalMapLayerCov(stCast.g, midCovUser);
-                let castCovH = ucGlobalMapLayerCov(stCast.b, highCovUser);
-                let tauCast = (castCovM * 1.42 * castOpt.y + castCovH * 0.96 * castOpt.z) * clamp(shellDen, 0.4, 1.6);
-                upperCastT = mix(0.28, 1.0, exp(-tauCast * 1.18));
-              }
-            }
-          }
-          var lowBaseTint = mix(vec3f(0.84, 0.86, 0.90), vec3f(0.95, 0.96, 0.98), convL);
-          if (hasHydroL) {
-            let stratRain = smoothstep(0.08, 0.42, hydroL.r) * (1.0 - smoothstep(0.55, 0.90, convL) * 0.72);
-            let convTower = smoothstep(0.44, 0.86, hydroL.g) * smoothstep(0.22, 0.68, hydroL.r);
-            lowBaseTint = mix(lowBaseTint, vec3f(0.78, 0.82, 0.89), stratRain * 0.52);
-            lowBaseTint = mix(lowBaseTint, vec3f(0.99, 1.00, 1.02), convTower * 0.42);
-          }
-          let topCrestL = mix(1.0, mix(mix(0.92, 0.86, nearSubKmL), mix(1.05, 1.08, nearSubKmL), detLC), detGateL * smoothstep(0.22, 0.78, clCov));
-          let albedoL = lowBaseTint * mix(0.82, 1.0, smoothstep(0.12, 0.76, clCov)) * topCrestL;
-          lowRgb = ucShadeGlobalShellLayer(upL, viewMuL, hLowM * 0.001, camH, albedoL, alphaL, reliefL, upperCastT, false, skyL);
-          lowA = alphaL;
-        }
-        }
-      }
-    }
-  }
-
-  // 2) Upper stratified mid/high ice deck (effective representative altitude 5.4..9.4 km + zero-mean mesoscale detail)
-  if (upperCovUser > 0.002) {
-    let rootsH = ucSphereRoots(dir, hHighNominalM);
-    var hitH = select(rootsH.y, rootsH.x, camH > hHighNominalM && rootsH.x > 0.0);
-    if (hitH > 0.0 && (!hitsGround || hitH < groundT)) {
-      highFarW = smoothstep(112000.0, 215000.0, hitH) * distGateH;
-      let highVolAltW = ucHighOrbitalFade();
-      if (highVolAltW < 0.998 || highFarW > 0.002) {
-        var pH = dir * hitH;
-        var upH = ucUnitUpAt(pH);
-        var viewMuH = abs(dot(upH, dir));
-        var footH = (hitH * uc.mapScale.w) / max(0.18, viewMuH);
-        var gLodH = ucGlobalSatelliteLod(footH * 0.88);
-        var rSatLodH = ucGlobalRegionSatLod(footH * 0.88);
-        var warpH = ucGlobalWarpAndEq(upH, footH, viewMuH, 7000.0);
-        var upHW = warpH.up;
-        var eqHW = warpH.eq;
-        var pairH = ucSampleGlobalRawPairAtCoordMinLod(eqHW, gLodH, rSatLodH);
-        var hwH = pairH.hydroWeight;
-        var hasHydroH = hwH > 0.001;
-        var stH = pairH.state;
-        if (hasHydroH) {
-          stH = mix(pairH.state, ucApplyGlobalHydroArea(pairH.state, pairH.hydro), hwH);
-        }
-        var cmIn = select(0.0, stH.g, midCovUser > 0.002);
-        var chIn = select(0.0, stH.b, highCovUser > 0.002);
-        if (cmIn > 0.012 || chIn > 0.012) {
-          var iceFrac = chIn / max(1e-4, cmIn + chIn);
-          var hEffM = mix(5400.0, 9400.0, iceFrac);
-          if (camH < 180000.0 && viewMuH < 0.96 && abs(hEffM - hHighNominalM) > 350.0) {
-            let rootsHRep = ucSphereRoots(dir, hEffM);
-            let hitHRep = select(rootsHRep.y, rootsHRep.x, camH > hEffM && rootsHRep.x > 0.0);
-            if (hitHRep > 0.0 && (!hitsGround || hitHRep < groundT)) {
-              hitH = hitHRep;
-              highFarW = smoothstep(112000.0, 215000.0, hitH) * distGateH;
-              pH = dir * hitH;
-              upH = ucUnitUpAt(pH);
-              viewMuH = abs(dot(upH, dir));
-              footH = (hitH * uc.mapScale.w) / max(0.18, viewMuH);
-              gLodH = ucGlobalSatelliteLod(footH * 0.88);
-              rSatLodH = ucGlobalRegionSatLod(footH * 0.88);
-              warpH = ucGlobalWarpAndEq(upH, footH, viewMuH, 7000.0);
-              upHW = warpH.up;
-              eqHW = warpH.eq;
-              pairH = ucSampleGlobalRawPairAtCoordMinLod(eqHW, gLodH, rSatLodH);
-              hwH = pairH.hydroWeight;
-              hasHydroH = hwH > 0.001;
-              stH = pairH.state;
-              if (hasHydroH) {
-                stH = mix(pairH.state, ucApplyGlobalHydroArea(pairH.state, pairH.hydro), hwH);
-              }
-              cmIn = select(0.0, stH.g, midCovUser > 0.002);
-              chIn = select(0.0, stH.b, highCovUser > 0.002);
-              iceFrac = chIn / max(1e-4, cmIn + chIn);
-              hEffM = mix(5400.0, 9400.0, iceFrac);
-            }
-          }
-          if (cmIn > 0.012 || chIn > 0.012) {
-            let hydroOptH = select(vec3f(1.0), mix(vec3f(1.0), ucGlobalHydroOpticalScale(pairH.hydro, stH.a), hwH), hasHydroH);
-            var cmMod = cmIn;
-            var chMod = chIn;
-            const MESO_TILE_H: f32 = 196000.0;
-            let regWH = warpH.regW;
-            let coarseHydroH = select(0.0, 1.0 - regWH, hasHydroH);
-            let detFootMaxH = mix(40000.0, 76000.0, coarseHydroH);
-            let detGateH = (1.0 - smoothstep(2200.0, detFootMaxH, footH)) * smoothstep(0.12, 0.40, viewMuH);
-            let detWH = detGateH * mix(0.28, 0.36, coarseHydroH);
-            var detFineH = UC_SHARED_MESO_MEAN;
-            var detHC = 0.5;
-            if (detWH > 0.005) {
-              let mesoH = ucSharedGeoMeso(upH, footH, viewMuH, MESO_TILE_H);
-              detFineH = mesoH.x;
-              let signedH = mesoH.y;
-              detHC = signedH * 0.5 + 0.5;
-              let delta = signedH * (0.5 * detWH);
-              cmMod = clamp(cmMod + delta * (4.0 * cmMod * (1.0 - cmMod)) * 0.65, 0.0, 1.0);
-              chMod = clamp(chMod + delta * (4.0 * chMod * (1.0 - chMod)) * 0.85, 0.0, 1.0);
-            }
-            let cmCov = ucGlobalMapLayerCov(cmMod, midCovUser);
-            let chCov = ucGlobalMapLayerCov(chMod, highCovUser);
-            let denH = clamp(shellDen, 0.30, 1.8);
-            let airH = min(1.0 / sqrt(viewMuH * viewMuH + 0.08), 2.80);
-            let nearOrbH = coarseHydroH * (1.0 - smoothstep(90000.0, 320000.0, camH));
-            let upperTexMod = mix(1.0, mix(0.76, 1.20, detHC), detGateH * mix(0.30, 0.75, nearOrbH) * coarseHydroH);
-            let upperThinBase = mix(0.68, 0.80, iceFrac);
-            let upperThinScale = mix(1.0, mix(upperThinBase, 0.96, smoothstep(0.18, 0.58, pairH.hydro.g + pairH.hydro.r * 0.45)), nearOrbH);
-            let tauM = pow(cmCov, 1.22) * smoothstep(0.025, 0.18, cmCov) * 2.20 * hydroOptH.y;
-            let tauI = mix(chCov * 0.36, pow(chCov, 1.26) * 1.44, smoothstep(0.10, 0.62, chCov)) * hydroOptH.z;
-            let tauH = (tauM + tauI) * denH * airH * upperThinScale * upperTexMod;
-            let covPeak = max(cmCov, chCov);
-            let alphaH = clamp((1.0 - exp(-tauH)) * smoothstep(0.006, 0.055, covPeak), 0.0, 1.0);
-            if (alphaH > 0.001) {
-              var reliefH = 1.0;
-              if (hasSun) {
-                let muSH = dot(upH, sDir);
-                let tanSunH = sDir - upH * muSH;
-                let tanLenH = length(tanSunH);
-                if (muSH > -0.08 && tanLenH > 1e-4) {
-                  let sunHorizH = tanSunH / tanLenH;
-                  let relLodH = max(gLodH + 1.0, 1.2);
-                  let rRelLodH = rSatLodH + 0.8;
-                  let stepAng = clamp(footH * 4.0, mix(14000.0, 4200.0, regWH), 46000.0) / uc.planet.x;
-                  let pairBaseH = ucSampleGlobalRawPairAtCoordMinLod(eqHW, relLodH, rRelLodH);
-                  var stBaseH = pairBaseH.state;
-                  if (pairBaseH.hydroWeight > 0.001) {
-                    stBaseH = mix(pairBaseH.state, ucApplyGlobalHydroArea(pairBaseH.state, pairBaseH.hydro), pairBaseH.hydroWeight);
-                  }
-                  let pairShH = ucSampleGlobalRawPairAtCoordMinLod(ucGlobalEqCoord(normalize(upHW + sunHorizH * stepAng)), relLodH, rRelLodH);
-                  var stSh = pairShH.state;
-                  if (pairShH.hydroWeight > 0.001) {
-                    stSh = mix(pairShH.state, ucApplyGlobalHydroArea(pairShH.state, pairShH.hydro), pairShH.hydroWeight);
-                  }
-                  let hCur = stBaseH.g * 0.68 + stBaseH.b;
-                  let hNbr = stSh.g * 0.68 + stSh.b;
-                  let rGain = mix(1.65, 0.50, smoothstep(0.04, 0.52, max(0.0, muSH)));
-                  reliefH = clamp(1.0 - max(0.0, hNbr - hCur) * rGain, 0.54, 1.0);
-                  if (!isLowOrb && detWH > 0.02) {
-                    let mesoStepAngH = clamp(max(footH * 3.4, 10500.0), 5000.0, 19000.0) / uc.planet.x;
-                    let detHSun = ucSharedGeoMeso(normalize(upH + sunHorizH * mesoStepAngH), footH, viewMuH, MESO_TILE_H).x;
-                    let slopeH = (detHSun - detFineH) * 0.92;
-                    let topRelGainH = mix(0.68, 0.26, smoothstep(0.04, 0.58, max(0.0, muSH)));
-                    reliefH *= clamp(1.0 - slopeH * detWH * topRelGainH, 0.88, 1.08);
-                  }
-                }
-              }
-              let hEffKm = hEffM * 0.001;
-              let upperTint = mix(vec3f(0.88, 0.90, 0.93), vec3f(0.96, 0.97, 0.99), iceFrac);
-              let topCrestH = mix(1.0, mix(0.94, 1.05, detHC), detGateH * smoothstep(0.20, 0.78, covPeak));
-              let albedoH = upperTint * mix(0.82, 1.0, smoothstep(0.12, 0.76, covPeak)) * topCrestH;
-              highRgb = ucShadeGlobalShellLayer(upH, viewMuH, hEffKm, camH, albedoH, alphaH, reliefH, 1.0, true, skyL);
-              highA = alphaH;
-            }
-          }
-        }
-      }
-    }
-  }
-  return UcGlobalPlanetLayers(lowRgb, lowA, lowFarW, highRgb, highA, highFarW);
-}
-
 struct UcCompositeBase {
   uv: vec2f,
   dir: vec3f,
@@ -1157,26 +605,37 @@ fn ucCompositeEvalBase(pos: vec4f) -> UcCompositeBase {
   let highVolW = ucHighOrbitalFade();
   let lowEnabled = lowFlagOn && lowVolW > 0.002;
   let highActive = UC_ENABLE_HIGH && uc.groundAlbedo.w > 0.5 && uc.highFlags.y > 0.5 && uc.highFlags.w > 0.5 && highVolW > 0.002;
+  let gnd = ucSphereRoots(dir, 0.0);
+  let hitsGround = gnd.y > 0.0 && gnd.x >= 0.0;
   var cldL = vec3f(0.0);
   var cldA = 0.0;
   var cldFront = -1.0;
   if (lowEnabled) {
-    let cld = ucLoadDenoisedCloud(px);
-    cldL = cld.rgb * uc.mieExtinction.w;
-    cldA = clamp(cld.a, 0.0, 1.0);
-    if (cldA > 0.002) {
-      cldFront = textureLoad(ucCloudFrontTex, px, 0).r;
+    let halfHist = i32(textureDimensions(ucCloudLayerTex).x) < i32(uc.viewport.x);
+    if (halfHist) {
+      let bi = ucSampleHalfResCloudBilateral(pos.xy, gnd.x, hitsGround);
+      cldL = bi.color.rgb * uc.mieExtinction.w;
+      cldA = clamp(bi.color.a, 0.0, 1.0);
+      if (cldA > 0.002) {
+        cldFront = bi.frontM;
+      }
+    } else {
+      let cld = ucLoadDenoisedCloud(px);
+      cldL = cld.rgb * uc.mieExtinction.w;
+      cldA = clamp(cld.a, 0.0, 1.0);
+      if (cldA > 0.002) {
+        cldFront = textureLoad(ucCloudFrontTex, px, 0).r;
+      }
     }
   }
   let diskSafety = smoothstep(0.9985, 0.985, cldA * lowVolW);
   let teacherMode = uc.localEast.w > 0.5;
+  let skyTrans = (1.0 - cldA) * smoothstep(0.9992, 0.993, cldA);
+  let lowFullyOpaque = lowEnabled && skyTrans <= 0.0002;
 
   // Background sky + physically coupled solar/lunar disks & atmospheric aureole.
   let skyTex = ucSampleSkyView(dir);
   var sceneL = skyTex.rgb;
-
-  let gnd = ucSphereRoots(dir, 0.0);
-  let hitsGround = gnd.y > 0.0 && gnd.x >= 0.0;
 
   let hasSun = uc.sunDirLux.w > 0.0;
   let sunDir = uc.sunDirLux.xyz;
@@ -1454,7 +913,7 @@ fn ucCompositeEvalBase(pos: vec4f) -> UcCompositeBase {
         sceneL += coronaExp / expGainM;
       }
     }
-  } else {
+  } else if (!(lowFullyOpaque && lowVolW >= 0.998)) {
     let gDist = gnd.x;
     let gPos = dir * gDist;
     let gUp = ucUnitUpAt(gPos);
@@ -1483,8 +942,8 @@ fn ucCompositeEvalBase(pos: vec4f) -> UcCompositeBase {
     let landTint = mix(vec3f(0.62, 0.78, 0.56), vec3f(1.18, 1.08, 0.82), landMix);
     var albedo = uc.groundAlbedo.rgb * landTint;
     var oceanMask = 0.0;
-    // Procedural orbital reference ocean/land/ice backdrop for the isolated lab ground sphere (> 4.5 km only; zero near-ground cost).
-    let orbGroundW = smoothstep(4500.0, 22000.0, max(0.0, uc.cameraUp.w));
+    // Procedural orbital reference ocean/land backdrop for the isolated lab ground sphere (> 12 km only; zero low/mid-cruise cost).
+    let orbGroundW = smoothstep(12000.0, 28000.0, max(0.0, uc.cameraUp.w));
     if (orbGroundW > 0.005) {
       let cWarp = vec3f(mzFbm3(gUp * 1.9 + vec3f(1.7, -2.3, 0.9)), mzFbm3(gUp * 1.9 + vec3f(-1.4, 2.8, -0.7)), 0.0) - vec3f(0.5, 0.5, 0.0);
       let cont = mzFbm3(gUp * 2.35 + cWarp * 0.58 + vec3f(0.6, 1.2, -0.8));
@@ -1608,11 +1067,8 @@ fn ucCompositeEvalBase(pos: vec4f) -> UcCompositeBase {
     }
   }
 
-  // Smoothly close the final ~1.5 FP16 ULPs below alpha=1.0 (tau >= 7) so a 200x brighter dusk/sunrise
-  // horizon sky cannot bleed a razor horizontal line through completely opaque shadowed thunderheads,
-  // while leaving all physical translucent cloud edges (cldA <= 0.993) 100% untouched.
-  let skyTrans = (1.0 - cldA) * smoothstep(0.9992, 0.993, cldA);
-  let lowFullyOpaque = lowEnabled && skyTrans <= 0.0002;
+  // Smoothly close the final ~1.5 FP16 ULPs below alpha=1.0 (tau >= 7) — skyTrans & lowFullyOpaque computed above
+  // so completely cloud-occluded pixels bypass ground triplanar/shadow/FBM work.
 
   return UcCompositeBase(
     uv,

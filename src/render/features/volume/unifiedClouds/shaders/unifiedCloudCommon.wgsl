@@ -194,6 +194,25 @@ struct UnifiedCloudUniforms {
   //   globalRegionMeta   = (hasRegionL0, hasRegionL1, featherU, featherV)
   globalRegionBounds: vec4f,
   globalRegionMeta: vec4f,
+  // Optional active global synoptic cyclone / circulation overlay (zero extra bindings, shared across
+  // orbital planet shells, mid/high curved shells, and local 3D volumetric clouds):
+  //   synopticA = (centerLonRad, centerLatRad, eyeRadiusRad, outerRadiusRad)
+  //   synopticB = (intensity [0..1], spinSign [+1 NH CCW / -1 SH CW], phaseRad, eyewallWidthRad)
+  //   synopticC = (spiralArms, spiralTightness, outflowScale, ambientBlend)
+  //   synopticD = (centerDirX, centerDirY, centerDirZ, activeFlag)
+  synopticA: vec4f,
+  synopticB: vec4f,
+  synopticC: vec4f,
+  synopticD: vec4f,
+  // World-grid-snapped 3D Cloud Light-Field Froxel (zero camera-motion swimming):
+  //   lightGridOrigin = (centerOffsetU, centerOffsetV, activeWeight [0..1], primaryIsSun [1=sun, 0=moon])
+  //   lightGridAxisX  = (lockedWorldTangentEast.xyz, invSpanX)
+  //   lightGridAxisY  = (lockedWorldTangentNorth.xyz, invSpanY)
+  //   lightGridMeta   = (gridBaseAltM, invHeightSpanM, cellSizeM, fadeStartNorm)
+  lightGridOrigin: vec4f,
+  lightGridAxisX: vec4f,
+  lightGridAxisY: vec4f,
+  lightGridMeta: vec4f,
 };
 
 struct UcPhaseLut {

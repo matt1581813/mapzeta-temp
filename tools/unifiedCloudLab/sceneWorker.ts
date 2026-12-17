@@ -18,6 +18,7 @@ import {
 } from '../../src/shared/volume/UnifiedClouds.js';
 import {
   UnifiedCloudRenderer,
+  type GlobalSynopticCycloneConfig,
   type UnifiedCloudFrameCamera,
   type UnifiedCloudFrameLight,
   type UnifiedCloudHighPackAsset,
@@ -694,10 +695,17 @@ let globalCloudSource: GlobalCloudSource = 'nasa';
 let globalSourceToken = 0;
 
 function needsGlobalCloudMapNow(): boolean {
-  return settings.enabled && settings.globalCloudEnabled && (cameraSpec.altitude >= 14000 || settings.globalClimateDrive);
+  return (
+    settings.enabled &&
+    settings.globalCloudEnabled &&
+    (cameraSpec.altitude >= 14000 || settings.globalClimateDrive)
+  );
 }
 
-async function fetchGlobalCloudStateBitmap(base: string, source: GlobalCloudSource): Promise<ImageBitmap | undefined> {
+async function fetchGlobalCloudStateBitmap(
+  base: string,
+  source: GlobalCloudSource
+): Promise<ImageBitmap | undefined> {
   if (source === 'procedural') {
     return fetchOptionalImage(base + 'global_weather_state_proc_4k.png', false);
   }
@@ -880,7 +888,13 @@ async function prefetchRemainingHighPacks(
   session: number,
   initialPacks: readonly CloudShellAtlasId[]
 ): Promise<void> {
-  if (session === initSession && running && renderer && settings.globalCloudEnabled && !renderer.hasGlobalCloudMap()) {
+  if (
+    session === initSession &&
+    running &&
+    renderer &&
+    settings.globalCloudEnabled &&
+    !renderer.hasGlobalCloudMap()
+  ) {
     await ensureGlobalCloudMapLoaded(session);
   }
   for (const [id] of HIGH_PACK_SPECS) {
@@ -909,7 +923,10 @@ function syncRuntimeForCurrentState(session: number): Promise<void> {
     tasks.push(ensureGlobalCloudMapLoaded(session));
   }
   const combined = Promise.all(tasks).then(() => undefined);
-  pendingRuntimeSync = pendingRuntimeSync.then(() => combined, () => combined);
+  pendingRuntimeSync = pendingRuntimeSync.then(
+    () => combined,
+    () => combined
+  );
   return combined;
 }
 
@@ -1013,34 +1030,47 @@ async function init(msg: {
     needsGlobalCloudMapNow()
       ? fetchGlobalCloudStateBitmap(base, globalCloudSource).then(trackBmp)
       : Promise.resolve(undefined),
-  ]).then(([weather, turbulence, shape, detail, curl, stbn, vdbRaw, highManifest, initialShellBmps, globalCloudMap]) => {
-    cachedHighManifest = highManifest?.packs;
-    const highCloudPacks: Partial<Record<UnifiedCloudHighPackId, UnifiedCloudHighPackAsset>> = {};
-    for (let i = 0; i < initialShellSpecs.length; i++) {
-      const bmp = initialShellBmps[i];
-      if (!bmp) {
-        continue;
-      }
-      const [id, manifestKey] = initialShellSpecs[i]!;
-      const asset = buildHighPackAsset(id, manifestKey, bmp, cachedHighManifest);
-      if (asset) {
-        highCloudPacks[id] = asset;
-      }
-    }
-    return {
+  ]).then(
+    ([
       weather,
       turbulence,
       shape,
       detail,
       curl,
       stbn,
-      ...(vdbRaw
-        ? { vdbAtlas: { data: vdbRaw, width: 256, height: 256, depth: 96, format: 'rg8unorm' as const } }
-        : {}),
-      ...(Object.keys(highCloudPacks).length > 0 ? { highCloudPacks } : {}),
-      ...(globalCloudMap ? { globalCloudMap } : {}),
-    };
-  });
+      vdbRaw,
+      highManifest,
+      initialShellBmps,
+      globalCloudMap,
+    ]) => {
+      cachedHighManifest = highManifest?.packs;
+      const highCloudPacks: Partial<Record<UnifiedCloudHighPackId, UnifiedCloudHighPackAsset>> = {};
+      for (let i = 0; i < initialShellSpecs.length; i++) {
+        const bmp = initialShellBmps[i];
+        if (!bmp) {
+          continue;
+        }
+        const [id, manifestKey] = initialShellSpecs[i]!;
+        const asset = buildHighPackAsset(id, manifestKey, bmp, cachedHighManifest);
+        if (asset) {
+          highCloudPacks[id] = asset;
+        }
+      }
+      return {
+        weather,
+        turbulence,
+        shape,
+        detail,
+        curl,
+        stbn,
+        ...(vdbRaw
+          ? { vdbAtlas: { data: vdbRaw, width: 256, height: 256, depth: 96, format: 'rg8unorm' as const } }
+          : {}),
+        ...(Object.keys(highCloudPacks).length > 0 ? { highCloudPacks } : {}),
+        ...(globalCloudMap ? { globalCloudMap } : {}),
+      };
+    }
+  );
 
   try {
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
@@ -1229,6 +1259,15 @@ self.addEventListener('message', (event: MessageEvent) => {
       }
       break;
     }
+    case 'setGlobalSynopticCyclone': {
+      renderer?.setGlobalSynopticCyclone(
+        (msg.config as GlobalSynopticCycloneConfig | undefined) ?? undefined
+      );
+      if (msg.id !== undefined) {
+        self.postMessage({ type: 'ack', id: msg.id });
+      }
+      break;
+    }
     case 'setMotion':
       motionMode = msg.mode === 'lateral' ? 'lateral' : 'none';
       motionStartMs = performance.now();
@@ -1249,7 +1288,11 @@ self.addEventListener('message', (event: MessageEvent) => {
           if (renderer.latestTiming.frameIndex >= start + target) {
             forceTelemetryPost = true;
             self.requestAnimationFrame(() => {
-              self.postMessage({ type: 'ack', id: ackId, frameIndex: renderer?.latestTiming.frameIndex ?? 0 });
+              self.postMessage({
+                type: 'ack',
+                id: ackId,
+                frameIndex: renderer?.latestTiming.frameIndex ?? 0,
+              });
             });
           } else {
             self.requestAnimationFrame(poll);

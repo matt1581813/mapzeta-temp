@@ -1,9 +1,48 @@
-// Unified atmosphere-coupled realtime analytic cloud lighting:
+// Unified atmosphere-coupled realtime cloud lighting:
 //   - Energy-conserving dual HG + Draine liquid-droplet phase (from shaderLibrary/scatteringUtils.wgsl)
-//   - Physically luminous 5-octave multi-scatter + similarity diffuse escape
-//   - Crisp near-to-far jittered cone shadow march + Schneider Beer-Powder relief
+//   - World-locked 3D Cloud Light-Field Froxel + 32-bounce Monte Carlo distilled Tiny MLP multi-scattering
+//   - Crisp near micro-shadow taps (0/1/2 taps inside Froxel) + Schneider Beer-Powder relief
 //   - Cool-blue shaded sky cavities + Lambertian Earth ground bounce
 // (Unbiased Monte Carlo Teacher backend lives in unifiedCloudTeacher.wgsl and compiles lazily on demand.)
+
+@group(2) @binding(0) var ucLightGridTex: texture_3d<f32>;
+
+struct UcLightGridSample {
+  tauMacro: f32,
+  msSunIso: f32,
+  msSunFwd: f32,
+  skyVis: f32,
+  weight: f32,
+};
+
+// World-grid-snapped 3D trilinear fetch into the precomputed Tiny-MLP Light-Field Froxel.
+// Returns weight=0 outside coverage, at orbital altitudes (> 20 km), or for secondary moonlight during daytime.
+fn ucSampleLightGrid(relPos: vec3f, hM: f32, isLunar: bool) -> UcLightGridSample {
+  let activeW = uc.lightGridOrigin.z;
+  let primaryIsLunar = uc.lightGridOrigin.w < 0.5;
+  if (activeW <= 0.001 || isLunar != primaryIsLunar) {
+    return UcLightGridSample(0.0, 0.0, 0.0, 1.0, 0.0);
+  }
+  let uFromC = dot(relPos, uc.lightGridAxisX.xyz) - uc.lightGridOrigin.x;
+  let vFromC = dot(relPos, uc.lightGridAxisY.xyz) - uc.lightGridOrigin.y;
+  let tx = uFromC * uc.lightGridAxisX.w + 0.5;
+  let ty = vFromC * uc.lightGridAxisY.w + 0.5;
+  let tz = (hM - uc.lightGridMeta.x) * uc.lightGridMeta.y;
+  let horizNorm = max(abs(tx - 0.5), abs(ty - 0.5)) * 2.0;
+  let vertNorm = abs(tz - 0.5) * 2.0;
+  if (horizNorm >= 1.0 || vertNorm >= 1.06) {
+    return UcLightGridSample(0.0, 0.0, 0.0, 1.0, 0.0);
+  }
+  let wHoriz = 1.0 - smoothstep(uc.lightGridMeta.w, 0.99, horizNorm);
+  let wVert = 1.0 - smoothstep(0.94, 1.06, vertNorm);
+  let w = activeW * wHoriz * wVert;
+  if (w <= 0.004) {
+    return UcLightGridSample(0.0, 0.0, 0.0, 1.0, 0.0);
+  }
+  let uvw = clamp(vec3f(tx, ty, tz), vec3f(0.005), vec3f(0.995));
+  let raw = textureSampleLevel(ucLightGridTex, ucClampLinear, uvw, 0.0);
+  return UcLightGridSample(max(0.0, raw.x), max(0.0, raw.y), max(0.0, raw.z), clamp(raw.w, 0.04, 1.0), w);
+}
 
 // Dual HG+Draine phase matching liquid cloud droplet Mie scattering (crisp silver lining + clean backscatter).
 fn ucCloudPhase(cosTheta: f32, orderAtten: f32) -> f32 {
@@ -14,26 +53,31 @@ fn ucCloudPhase(cosTheta: f32, orderAtten: f32) -> f32 {
   return mix(basePhase, backLobe, 0.18);
 }
 
-// Physically calibrated multi-scattering sun response (analytic order 0 + FP32 LUT orders 1..4 + similarity escape).
-fn ucMultiScatterDirect(tau: f32, cosTheta: f32, msGain: f32, heightFrac: f32, muLight: f32) -> f32 {
+// Physically decoupled multi-scattering sun response returning vec2f(lowOrder, highOrder):
+//   - x (lowOrder):  orders 0..1 direct directional sunlight + crisp Mie forward silver lining (Beer-Powder applies here!)
+//   - y (highOrder): orders 2..4 + similarity diffuse + deep subsurface internal glow (stays luminous & velvety inside thick clouds!)
+fn ucMultiScatterSplit(tau: f32, cosTheta: f32, msGain: f32, heightFrac: f32, muLight: f32) -> vec2f {
   let u = clamp(cosTheta * 0.5 + 0.5, 0.0, 1.0) * 512.0;
   let i0 = min(u32(u), 511u);
   let p14 = mix(ucPhaseLut.entries[i0], ucPhaseLut.entries[i0 + 1u], u - f32(i0));
-  let a = 0.64 * clamp(msGain, 0.55, 1.35);
+  let a = 0.68 * clamp(msGain, 0.55, 1.38);
   let a2 = a * a;
-  let sum =
+  let lowOrder =
     exp(-tau) * ucCloudPhase(cosTheta, 1.0) +
-    a * exp(-tau * 0.44) * p14.x +
+    a * exp(-tau * 0.44) * p14.x;
+  let midHighOrders =
     a2 * exp(-tau * 0.1936) * p14.y +
     (a2 * a) * exp(-tau * 0.085184) * p14.z +
     (a2 * a2) * exp(-tau * 0.03748096) * p14.w;
-  let sunlitCheek = exp(-tau * 0.22);
-  let baseFace = mix(0.42, 1.0, pow(max(0.0, muLight), 0.36));
-  let sunLitFace = mix(baseFace, 1.0, sunlitCheek * 0.78);
-  let crownLift = mix(mix(0.62, 1.16, sunlitCheek), 1.18, smoothstep(0.08, 0.78, heightFrac));
-  let highOrderDiffuse = 0.28 * msGain * sunLitFace * crownLift * exp(-tau * 0.175);
-  let deepSlab = 0.056 * msGain * (1.0 / (1.0 + 0.095 * tau));
-  return sum + highOrderDiffuse + deepSlab;
+  let sunlitCheek = exp(-tau * 0.20);
+  let baseFace = mix(0.46, 1.0, pow(max(0.0, muLight), 0.34));
+  let sunLitFace = mix(baseFace, 1.0, sunlitCheek * 0.80);
+  let crownLift = mix(mix(0.66, 1.22, sunlitCheek), 1.26, smoothstep(0.08, 0.78, heightFrac));
+  // Anisotropic forward subsurface penetration lets thick backlit cloud tops & crests glow richly from within.
+  let fwdSub = 1.0 + 0.42 * pow(max(0.0, cosTheta * 0.5 + 0.5), 2.2) * exp(-tau * 0.14);
+  let highOrderDiffuse = 0.34 * msGain * sunLitFace * crownLift * fwdSub * exp(-tau * 0.155);
+  let deepSlab = 0.072 * msGain * (1.0 / (1.0 + 0.085 * tau));
+  return vec2f(lowOrder, midHighOrders + highOrderDiffuse + deepSlab);
 }
 
 // Jittered exponential cone shadow march (starts tight at 20 m to carve crisp cauliflower & underside self-shadows,
@@ -61,31 +105,36 @@ fn ucShadowConeAndSkyProbe(
   convSupp: f32,
   gCtx: UcGlobalLowCtx,
   runShadow: bool,
-  doSkyProbe: bool
+  doSkyProbe: bool,
+  nearOnlyGrid: bool
 ) -> vec3f {
   // On 2-tap low tier or high-altitude orbital handoff (> 18 km), select uniform-driven km-scale taps inline.
-  let wideLowTaps = UC_LOW_TIER || UC_HIGH_ALT_MARCH || tapCount <= 2u;
+  // When nearOnlyGrid == true, the World-Locked 3D Light-Field Froxel owns >=120 m macro occlusion & skyVis,
+  // so primary ray only runs 1..2 ultra-lean near micro-shadow taps (0..115 m) reusing nearWeather!
+  let wideLowTaps = !nearOnlyGrid && (UC_LOW_TIER || UC_HIGH_ALT_MARCH || tapCount <= 2u);
   let kmOrbShadow =
+    !nearOnlyGrid &&
     !UC_LOW_TIER &&
     !UC_LOW_ALT_MARCH &&
     (UC_HIGH_ALT_MARCH || (tapCount <= 2u && uc.cameraUp.w > 18000.0 && uc.globalCloud.x > 0.5));
   let ang = jitter * 6.2831853;
   let ca = cos(ang);
   let sa = sin(ang);
-  // Tighter QMC radial jitter (±6%) & 3.7 deg cone spread eliminate far-tap underside straddle stipple while staying smooth.
-  let distJit = 0.94 + 0.12 * fract(jitter * 1.618034);
+  // Tighter QMC radial jitter (±4.5%) & compact 2.8 deg cone spread minimize per-sample shadow variance
+  // while remaining 100% unbiased across static and moving frames (zero directional shadow shift on pan).
+  let distJit = 0.955 + 0.09 * fract(jitter * 1.618034);
 
   var tauTotal = 0.0;
   var tauNear = 0.0;
   var sUp = 0.0;
   var exitedTop = false;
   var lastH = uc.cameraUp.w + ucHeightDelta(relPos);
-  let effLoopTaps = select(0u, select(tapCount, min(tapCount, 2u), UC_LOW_TIER || UC_HIGH_ALT_MARCH), runShadow);
-  let skyStart = select(0u, 1u, !UC_LOW_TIER && !UC_HIGH_ALT_MARCH && doSkyProbe);
+  let effLoopTaps = select(0u, select(tapCount, min(tapCount, 2u), UC_LOW_TIER || UC_HIGH_ALT_MARCH || nearOnlyGrid), runShadow);
+  let skyStart = select(0u, 1u, !UC_LOW_TIER && !UC_HIGH_ALT_MARCH && !nearOnlyGrid && doSkyProbe);
   let totalIter = skyStart + effLoopTaps;
 
   for (var iter = 0u; iter < totalIter; iter++) {
-    let isSkyTap = !UC_LOW_TIER && !UC_HIGH_ALT_MARCH && doSkyProbe && iter == 0u;
+    let isSkyTap = !UC_LOW_TIER && !UC_HIGH_ALT_MARCH && !nearOnlyGrid && doSkyProbe && iter == 0u;
     let i = iter - skyStart;
 
     var q = relPos;
@@ -108,7 +157,19 @@ fn ucShadowConeAndSkyProbe(
     } else {
       var baseDist = 22.0;
       var o = vec2f(0.18, 0.12);
-      if (wideLowTaps) {
+      if (nearOnlyGrid) {
+        if (effLoopTaps == 1u) {
+          // Medium tier: single crisp 42 m micro-self-shadow tap covering 0..115 m seamlessly into Froxel >=120 m.
+          baseDist = 42.0;
+          baseWidth = 112.0;
+          o = vec2f(0.16, 0.12);
+        } else {
+          // High tier: 2-tap cauliflower micro-carving (24 m + 72 m, total span 114 m -> seamless into Froxel >=120 m).
+          baseDist = select(72.0, 24.0, i == 0u);
+          baseWidth = select(76.0, 38.0, i == 0u);
+          o = select(vec2f(-0.24, 0.20), vec2f(0.18, 0.12), i == 0u);
+        }
+      } else if (wideLowTaps) {
         if (kmOrbShadow) {
           baseDist = select(1100.0, 260.0, i == 0u);
           baseWidth = select(920.0, 240.0, i == 0u);
@@ -151,9 +212,9 @@ fn ucShadowConeAndSkyProbe(
           }
         }
       }
-      let d = baseDist * select(distJit, 0.94 + 0.12 * jitter, !wideLowTaps && i >= 4u);
+      let d = baseDist * select(distJit, 0.955 + 0.09 * jitter, !wideLowTaps && i >= 4u);
       let rotO = vec2f(o.x * ca - o.y * sa, o.x * sa + o.y * ca);
-      let spread = d * select(0.068, 0.056, wideLowTaps || i <= 2u);
+      let spread = d * select(0.052, 0.044, wideLowTaps || i <= 2u);
       // Compute light tangent basis from uniform lightDir inside the tap so 6 VGPRs never remain live across ucEvaluateShadowSigma.
       let rAxis = mzBasisRight(lightDir);
       let uAxis = cross(lightDir, rAxis);
@@ -168,12 +229,13 @@ fn ucShadowConeAndSkyProbe(
       if (h < uc.shell.x + ucBaseFloorOffsetM() - 40.0) {
         continue;
       }
-      useFine = UC_ENABLE_FINE_SHADOW && !UC_LOW_TIER && !UC_HIGH_ALT_MARCH && i < fineTaps && footprintM < 26.0;
+      useFine = UC_ENABLE_FINE_SHADOW && !UC_LOW_TIER && !UC_HIGH_ALT_MARCH && i < fineTaps && footprintM < uc.marchB.w * 0.72;
       let isLowShadow = UC_LOW_TIER || uc.marchB.w < 16.0;
-      sampleCurl = !isLowShadow && i == 0u;
-      sample3d = wideLowTaps || i < 4u;
+      sampleCurl = !isLowShadow && i == 0u && !(nearOnlyGrid && effLoopTaps == 1u);
+      sample3d = nearOnlyGrid || wideLowTaps || i < 4u;
       probeFp = max(footprintM, select(24.0 + d * 0.04, footprintM, useFine));
-      reuseW = hasNearWeather && (wideLowTaps || i <= 3u) && !(kmOrbShadow && i == 1u);
+      let allowTap4Reuse = !UC_ENABLE_GLOBAL_DRIVE || uc.globalCloud.z < 0.5;
+      reuseW = hasNearWeather && (nearOnlyGrid || wideLowTaps || i <= 3u || (i == 4u && allowTap4Reuse)) && !(kmOrbShadow && i == 1u);
     }
 
     let s = ucEvaluateShadowSigma(
@@ -185,19 +247,17 @@ fn ucShadowConeAndSkyProbe(
     } else {
       let contrib = s * baseWidth;
       tauTotal += contrib;
-      if (i < 3u && (!wideLowTaps || i == 0u)) {
+      if (nearOnlyGrid || (i < 3u && (!wideLowTaps || i == 0u))) {
         tauNear += contrib;
       }
       // Deep inside optically thick cumulus bellies, direct multi-scatter octaves are < 0.003 of sky ambient.
-      if (!UC_LOW_TIER && !UC_HIGH_ALT_MARCH && i >= 3u && tauTotal > tauEarlyBreak) {
+      if (!nearOnlyGrid && !UC_LOW_TIER && !UC_HIGH_ALT_MARCH && i >= 3u && tauTotal > tauEarlyBreak) {
         break;
       }
     }
   }
-  // Long-range low-sun overcast ceiling occlusion (1-tap ucFarDeckCoverage, ZERO 3D fetches, 0 ms at noon & cloud tops!):
-  // Only points in the LOWER half of the deck (h0 < midCloudH) can sit underneath a closed overcast ceiling miles
-  // toward the low sun; upper slopes / cloud tops (above view) shoot cleanly out into unobstructed golden sunlight!
-  if (!UC_LOW_TIER && !UC_HIGH_ALT_MARCH && runShadow && allowFarOcc && !exitedTop && tauTotal < 24.0) {
+  // Long-range low-sun overcast ceiling occlusion (skipped when Froxel already provides full macro occlusion!).
+  if (!nearOnlyGrid && !UC_LOW_TIER && !UC_HIGH_ALT_MARCH && runShadow && allowFarOcc && !exitedTop && tauTotal < 24.0) {
     let h0 = uc.cameraUp.w + ucHeightDelta(relPos);
     let midCloudH = mix(uc.shell.x, uc.shell.y, 0.50);
     if (h0 < midCloudH && lastH < uc.shell.y - 160.0) {
@@ -281,6 +341,8 @@ fn ucAnalyticOneLight(
   let stormDepthFrac = pow(max(0.0, 1.0 - eval.heightFrac), 1.65);
   let stormOverTau = storm * stormDepthFrac * colTau / max(0.28, max(0.0, muLight));
 
+  let lg = ucSampleLightGrid(relPos, hM, isLunar);
+  let useGridShadow = lg.weight >= 0.98;
   let shallowFade = select(
     1.0,
     1.0 - smoothstep(uc.shell.y - 420.0, uc.shell.y - 20.0, hM),
@@ -288,37 +350,82 @@ fn ucAnalyticOneLight(
   );
   let inShadowBand = hasDirect && ((hM <= uc.shell.y - 20.0 && shallowFade > 0.01) || muLight < 0.0);
   let runShadow = inShadowBand && stormOverTau < 26.0;
-  let wantSkyNow = !UC_LOW_TIER && !UC_HIGH_ALT_MARCH && doSkyProbe;
+  let heroTrim = UC_ENABLE_VDB && eval.vdbWeight > 0.72 && hM > uc.shell.x + 350.0;
+  let farCloudTrim = footprintM > 36.0;
+  let wantSkyNow = !UC_LOW_TIER && !UC_HIGH_ALT_MARCH && !useGridShadow && doSkyProbe && !farCloudTrim && curT >= 0.25;
+  let inStormPannus = (hM < uc.shell.x - 140.0 && storm > 0.35) || stormOverTau >= 12.0;
+  let highAltOrbView =
+    !UC_LOW_ALT_MARCH &&
+    (UC_HIGH_ALT_MARCH || (uc.cameraUp.w > 18000.0 && uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01));
+  // Smoothly cross-fade near micro-shadow tap into zero-tap local relief across footprintM 22..32 m
+  // and curT 0.32..0.46 (inside Froxel interiors where 3D light grid owns multi-scatter, saving ~0.10 ms cleanly
+  // with zero camera-centered boolean brightness rings!).
+  let cheapNearW = select(
+    max(smoothstep(22.0, 32.0, footprintM), 1.0 - smoothstep(0.32, 0.46, curT)),
+    1.0,
+    UC_LOW_TIER
+  );
+  let gridCheapNear = useGridShadow && cheapNearW >= 0.995;
+  let needConeCall = select(runShadow || wantSkyNow, runShadow && !gridCheapNear, useGridShadow);
   var depthPair = vec2f(0.0);
   var sUp = 0.0;
-  if (runShadow || wantSkyNow) {
-    let heroTrim = UC_ENABLE_VDB && eval.vdbWeight > 0.75 && hM > uc.shell.x + 350.0;
-    let inStormPannus = (hM < uc.shell.x - 140.0 && storm > 0.35) || stormOverTau >= 12.0;
-    let highAltOrbView =
-      !UC_LOW_ALT_MARCH &&
-      (UC_HIGH_ALT_MARCH || (uc.cameraUp.w > 18000.0 && uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01));
-    let effTaps = select(
-      select(tapCount, min(tapCount, 4u), curT < 0.25 || heroTrim),
+  // Single static ucShadowConeAndSkyProbe call site keeps DXC/Tint from duplicating the shadow-density inline tree
+  // (preserves peak Lovelace SM occupancy while using 0/1 ultra-lean near micro-shadow tap inside the Light-Field Froxel).
+  if (needConeCall) {
+    let gridNearTaps = 1u;
+    let fallbackTaps = select(
+      select(
+        select(tapCount, min(tapCount, 4u), curT < 0.28 || heroTrim),
+        min(tapCount, 2u),
+        farCloudTrim
+      ),
       min(tapCount, 2u),
       inStormPannus || highAltOrbView
     );
-    let tauBreak = select(select(30.0, 20.0, curT < 0.25), 12.0, inStormPannus);
+    let effTaps = select(fallbackTaps, gridNearTaps, useGridShadow);
+    let tauBreak = select(select(30.0, 20.0, curT < 0.28), 12.0, inStormPannus);
     let coneRes = ucShadowConeAndSkyProbe(
       relPos, up, lightDir, footprintM, jitter, effTaps, fineTaps, nearWeather, hasNearWeather,
-      !isLunar && !inStormPannus && !highAltOrbView, tauBreak,
-      ucConvectiveSuppression(highSunTrans), gCtx, runShadow, wantSkyNow
+      !useGridShadow && !isLunar && !inStormPannus && !highAltOrbView && !farCloudTrim, tauBreak,
+      ucConvectiveSuppression(highSunTrans), gCtx, runShadow, wantSkyNow, useGridShadow
     );
-    depthPair = coneRes.xy * shallowFade;
-    sUp = coneRes.z;
-  }
-  if (inShadowBand && !runShadow) {
+    if (useGridShadow) {
+      let localNearEst = eval.sigma * 88.0 * mix(0.62, 1.38, eval.baseRelief);
+      let nearBlend = mix(coneRes.x, localNearEst, cheapNearW);
+      depthPair = vec2f(nearBlend + lg.tauMacro, nearBlend) * shallowFade;
+    } else {
+      let rawDepth = coneRes.xy * shallowFade;
+      let gridDepth = vec2f(rawDepth.y + lg.tauMacro * shallowFade, rawDepth.y);
+      depthPair = mix(rawDepth, gridDepth, lg.weight);
+      sUp = coneRes.z;
+    }
+  } else if (useGridShadow) {
+    let nearTau = select(
+      select(0.0, eval.dimProfile * 4.0, inShadowBand),
+      eval.sigma * 88.0 * mix(0.62, 1.38, eval.baseRelief),
+      runShadow
+    );
+    depthPair = vec2f(nearTau + lg.tauMacro, nearTau) * shallowFade;
+  } else if (inShadowBand && !runShadow) {
     // Under heavy nimbostratus/pannus where overhead storm column optical depth already exceeds 26 (exp(-26) < 5e-12),
-    // direct sunlight is completely extinguished; skip the 5-tap 3D shadow cone with a zero-cost deepSlab estimate.
+    // direct sunlight is completely extinguished; skip the shadow cone with a zero-cost deepSlab estimate.
     depthPair = vec2f(eval.dimProfile * 12.0, eval.dimProfile * 4.0) * shallowFade;
   }
 
   var skyVis = preSkyVis;
-  if (wantSkyNow) {
+  if (lg.weight > 0.004) {
+    let mlpSkyVis = mix(0.56, 1.02, lg.skyVis);
+    if (useGridShadow) {
+      skyVis = select(mlpSkyVis, mix(mlpSkyVis, 0.67, 0.55), deepStormSub);
+    } else {
+      let baseSky = select(
+        select(mix(0.66, 1.0, smoothstep(0.05, 0.85, eval.heightFrac)), 0.67, deepStormSub),
+        mix(0.66, 1.0, exp(-sUp * 145.0)),
+        wantSkyNow
+      );
+      skyVis = mix(baseSky, mlpSkyVis, lg.weight);
+    }
+  } else if (wantSkyNow) {
     let probedSkyVis = mix(0.66, 1.0, exp(-sUp * 145.0));
     let blendOut = select(0.0, smoothstep(14000.0, 22000.0, uc.cameraUp.w), !UC_LOW_ALT_MARCH && uc.globalCloud.x > 0.5 && uc.globalCloud.y > 0.01);
     skyVis = mix(probedSkyVis, mix(0.66, 1.0, smoothstep(0.05, 0.85, eval.heightFrac)), blendOut);
@@ -333,62 +440,83 @@ fn ucAnalyticOneLight(
     let tauNear = max(depthPair.y * mix(1.0, 0.45, eval.vdbWeight), vdbTau * 0.58);
     let cosTheta = dot(viewDir, lightDir);
 
-    // Clamp extreme forward peak only softly so sunset rims blaze gold without blowing entire cloud deck white,
-    // while letting translucent thin edges directly across the solar cone (0-14 deg) glow with authentic silver/golden lining.
-    var scatter = ucMultiScatterDirect(tau, cosTheta, uc.cloudDetail.z, eval.heightFrac, muLight);
-    let solarEdgeCap = mix(2.2, 3.25, smoothstep(0.96, 0.9985, cosTheta) * exp(-tau * 0.85));
-    scatter = min(scatter, solarEdgeCap);
-    // Pre-baked VDB internal multi-directional AO enhances crisp concave cauliflower crevices for free (1.0 when procedural).
-    scatter *= mix(0.58, 1.08, eval.vdbAo);
+    // Physically decoupled low-order direct vs high-order internal multi-scattering:
+    //   - Beer-Powder carves bold sunlit sculptural relief on low-order scatter (orders 0-1)
+    //   - High-order subsurface scatter (orders 2-4 + diffuse escape) stays luminous inside thick domes & glowing rims!
+    let msPair = ucMultiScatterSplit(tau, cosTheta, uc.cloudDetail.z, eval.heightFrac, muLight);
+    let solarEdgeCap = mix(2.6, 4.8, smoothstep(0.90, 0.996, cosTheta) * exp(-tau * 0.60));
+    var lowScat = min(msPair.x, solarEdgeCap);
+    var highScat = msPair.y;
+    if (lg.weight > 0.004) {
+      // Blend 32-bounce Monte Carlo distilled Tiny MLP 3D multi-scattering (captures lateral tower escape,
+      // sunlit valley bounce, and anisotropic forward subsurface penetration) with crisp local near-skin sculpting.
+      let fwdHem = pow(max(0.0, cosTheta * 0.5 + 0.5), 2.0);
+      let skinOpen = mix(0.72, 1.22, exp(-tauNear * 0.34));
+      let mlpHigh = (lg.msSunIso * 0.88 + lg.msSunFwd * (0.22 + 1.50 * fwdHem)) * UC_INV_PI * uc.cloudDetail.z * skinOpen;
+      let stormDamp = mix(1.0, exp(-stormOverTau * 0.14), storm);
+      highScat = mix(highScat, mix(highScat, mlpHigh * stormDamp, 0.62), lg.weight);
+    }
 
-    // Schneider Beer-Powder + Nubis billow edge contrast:
-    //   - Convex sunlit cauliflower tips glow bright creamy white
-    //   - Concave deep creases drop into crisp shadow relief
-    //   - Direct forward silver-lining cone releases powder smoothly
+    // Pre-baked VDB internal multi-directional AO enhances sculpted cauliflower crevices on direct light
+    // while keeping high-order internal scatter softly diffused inside thick cumulus towers.
+    lowScat *= mix(0.56, 1.08, eval.vdbAo);
+    highScat *= mix(0.74, 1.06, eval.vdbAo);
+
+    // Schneider Beer-Powder applied primarily to low-order scattering (only 18% to high-order internal glow!).
     let powderRaw = 1.0 - uc.cloudDetail.y * exp(-tauNear * 1.45 - eval.sigma * 14.0);
-    let fwdRelease = smoothstep(0.18, 0.86, cosTheta);
+    let fwdRelease = smoothstep(0.14, 0.82, cosTheta);
     let powder = mix(powderRaw, 1.0, fwdRelease);
     let powderWeight = smoothstep(0.004, 0.028, eval.sigma);
-    scatter *= mix(1.0, powder, powderWeight);
-    // Sunlit cauliflower micro-relief from 64^3 detail florets & hero billow sculpting (0 extra fetches; neutral on storms & bases).
-    let lobeReliefMask = smoothstep(0.14, 0.52, eval.heightFrac) * (1.0 - stormBase) * (1.0 - smoothstep(18.0, 76.0, footprintM));
-    let lobeAmp = mix(0.11, 0.22, eval.vdbWeight) * uc.lowDetailCtrl.z;
-    let lobeMicroShade = mix(1.0 - lobeAmp, 1.0 + lobeAmp, smoothstep(0.18, 0.84, eval.baseRelief));
-    scatter *= mix(1.0, lobeMicroShade, lobeReliefMask * (0.55 + 0.45 * sunOpen));
+    lowScat *= mix(1.0, powder, powderWeight);
+    highScat *= mix(1.0, mix(1.0, powder, 0.18), powderWeight);
 
-    // Zero-extra-fetch top-down crown volumetric dome & mesoscale crest sculpting (strictly 1.0 for ground/upward views!):
-    // reuses already-loaded nearWeather.coverage & cloudType + km-scale shadow tap 1 (0 extra texture fetches, 0 VGPR bloat!).
+    // Sculpted sunlit billow relief (crisp creamy lobes without sand grain).
+    let lobeReliefMask = smoothstep(0.12, 0.50, eval.heightFrac) * (1.0 - stormBase) * (1.0 - smoothstep(20.0, 74.0, footprintM));
+    let lobeAmp = mix(0.10, 0.16, eval.vdbWeight) * uc.lowDetailCtrl.z;
+    let lobeMicroShade = mix(1.0 - lobeAmp, 1.0 + lobeAmp, smoothstep(0.20, 0.84, eval.baseRelief));
+    lowScat *= mix(1.0, lobeMicroShade, lobeReliefMask * (0.55 + 0.45 * sunOpen));
+    highScat *= mix(1.0, mix(1.0, lobeMicroShade, 0.42), lobeReliefMask);
+
+    // Zero-extra-fetch top-down crown volumetric dome sculpting (strictly on steep downward gaze > 21 deg so oblique
+    // sunset/noon cloud-sea horizons never lose luminous golden ridge crests!).
     let viewDown = clamp(-dot(viewDir, up), 0.0, 1.0);
-    let topDownMask = smoothstep(0.22, 0.78, viewDown) * smoothstep(0.20, 0.56, eval.heightFrac);
+    let topDownMask = smoothstep(0.36, 0.84, viewDown) * smoothstep(0.22, 0.58, eval.heightFrac);
     if (topDownMask > 0.005) {
       let crownH = smoothstep(0.26, 0.88, eval.heightFrac);
       let macroCrest = select(0.5, clamp(nearWeather.coverage * 0.55 + nearWeather.cloudType * 0.45, 0.0, 1.0), hasNearWeather);
       let domeShape = clamp(eval.baseRelief * 0.44 + crownH * 0.22 + smoothstep(0.14, 0.84, eval.dimProfile) * 0.16 + macroCrest * 0.18, 0.0, 1.0);
-      let domeContrast = mix(mix(0.42, 0.76, storm), 1.08, smoothstep(0.22, 0.82, domeShape));
-      let noonTopDamp = mix(1.0, mix(0.76, 0.94, storm), smoothstep(0.35, 0.82, muLight) * smoothstep(0.52, 0.92, viewDown));
-      scatter *= mix(1.0, domeContrast * noonTopDamp, topDownMask * (1.0 - eval.vdbWeight * 0.45));
+      let domeContrast = mix(mix(0.48, 0.78, storm), 1.08, smoothstep(0.22, 0.82, domeShape));
+      let noonTopDamp = mix(1.0, mix(0.80, 0.95, storm), smoothstep(0.38, 0.82, muLight) * smoothstep(0.55, 0.92, viewDown));
+      let topMod = mix(1.0, domeContrast * noonTopDamp, topDownMask * (1.0 - eval.vdbWeight * 0.45));
+      lowScat *= topMod;
+      highScat *= mix(1.0, topMod, 0.55);
     }
 
-    // Keep sunlit & mid-scattered low-sun cheeks richly warm peach-gold while cooling deeply shadowed cores
-    // into clean neutral silver-slate so high-order diffuse deepSlab never turns muddy brown.
-    let lowSunDesat = 0.62 * (1.0 - smoothstep(0.06, 0.30, max(0.0, muLight)));
+    // Preserve rich golden-peach sunset subsurface warmth (avoid muddy 62% gray wash!) while letting deeply
+    // shadowed cloud bellies transition cleanly into luminous cool-slate / sky-blue ambient.
+    let lowSunW = 1.0 - smoothstep(0.05, 0.30, max(0.0, muLight));
     let directLuma = mzLuma(directRad);
-    let fillColor = mix(directRad, vec3f(directLuma), lowSunDesat);
+    let warmSubTint = mix(vec3f(1.0), vec3f(1.08, 0.94, 0.80), lowSunW * 0.65);
+    let fillColor = mix(directRad, vec3f(directLuma), lowSunW * 0.22) * warmSubTint;
     let directFrac = exp(-tau * 0.24);
-    var effColor = mix(fillColor, directRad, directFrac);
+    var lowColor = directRad;
+    var highColor = mix(fillColor, directRad, directFrac * 0.45);
     if (stormBase > 0.001) {
-      let stormLuma = mzLuma(effColor);
+      let stormLuma = mzLuma(highColor);
       // Deep multi-scattered light emerging beneath nimbostratus blends upper sky-hemisphere cool tint rather than warm direct beam.
-      effColor = mix(effColor, vec3f(stormLuma) * vec3f(0.82, 0.92, 1.10), stormBase * 0.62 * (1.0 - directFrac));
+      let stormCool = vec3f(stormLuma) * vec3f(0.82, 0.92, 1.10);
+      lowColor = mix(lowColor, stormCool, stormBase * 0.55 * (1.0 - directFrac));
+      highColor = mix(highColor, stormCool, stormBase * 0.68 * (1.0 - directFrac));
     }
 
-    // Warm golden-peach subsurface wrap at grazing sunset/sunrise elevation (~1..14 deg),
-    // gentle enough across side-lit/cross-lit curved bolsters (cosTheta ~ 0..0.5) as well as backlit rims.
-    let lowSun = smoothstep(-0.015, 0.06, muLight) * (1.0 - smoothstep(0.14, 0.34, muLight));
-    let rimLobe = pow(max(0.0, cosTheta * 0.5 + 0.5), 2.4);
-    let rimGlow = lowSun * directFrac * (1.0 - exp(-tauNear * 2.0)) * rimLobe * 0.22;
+    // Translucent forward silver/golden lining + grazing sunset subsurface wrap across sunlit cloud ridges & edges.
+    let lowSun = smoothstep(-0.015, 0.05, muLight) * (1.0 - smoothstep(0.14, 0.38, muLight));
+    let rimLobe = pow(max(0.0, cosTheta * 0.5 + 0.5), 2.2);
+    let transRim = exp(-tauNear * 0.72) * (1.0 - exp(-tau * 1.65)) * pow(max(0.0, cosTheta), 3.0);
+    let silverEdge = transRim * (0.28 + 0.36 * lowSun) * (1.0 - stormBase);
+    let rimGlow = lowSun * directFrac * (1.0 - exp(-tauNear * 1.8)) * rimLobe * 0.36;
 
-    L += effColor * (scatter + rimGlow);
+    L += lowColor * (lowScat + silverEdge) + highColor * (highScat + rimGlow);
   }
 
   // Evaluate ambient sky irradiance strictly AFTER ucShadowConeDepth & multi-scattering so skyIrr/canopyTint
@@ -425,12 +553,12 @@ fn ucAnalyticOneLight(
     mix(0.84, 1.34, smoothstep(0.16, 0.80, puffOpen)),
     baseZone * (1.0 - eval.vdbWeight * 0.50)
   ) * thinVeilLift;
-  let heightAo = mix(0.76, 1.0, smoothstep(0.02, 0.58, eval.heightFrac));
-  let cavityAo = mix(0.84, 1.0, 1.0 - eval.dimProfile * 0.28 * (1.0 - eval.heightFrac)) *
-    mix(0.58, 1.0, eval.vdbAo);
-  // Couple real-time 80-230 m cauliflower florets into Hero shadowed-face sky fill (0 extra fetches; 1.0 on procedural clouds).
-  let heroSkyReliefW = eval.vdbWeight * (1.0 - smoothstep(22.0, 82.0, footprintM));
-  let heroSkyRelief = mix(1.0, mix(0.76, 1.18, smoothstep(0.16, 0.84, eval.baseRelief)), heroSkyReliefW);
+  let heightAo = mix(0.74, 1.0, smoothstep(0.02, 0.58, eval.heightFrac));
+  let cavityAo = mix(0.82, 1.0, 1.0 - eval.dimProfile * 0.30 * (1.0 - eval.heightFrac)) *
+    mix(0.60, 1.0, eval.vdbAo);
+  // Crisp clean ambient relief on Hero shaded faces (velvety cerulean shadows like clouds.gonchar.ai).
+  let heroSkyReliefW = eval.vdbWeight * (1.0 - smoothstep(22.0, 76.0, footprintM));
+  let heroSkyRelief = mix(1.0, mix(0.80, 1.14, smoothstep(0.18, 0.84, eval.baseRelief)), heroSkyReliefW);
   var skyFactor = heightAo * cavityAo * skyVis * underSculpt * heroSkyRelief;
   let viewDownSky = clamp(-dot(viewDir, up), 0.0, 1.0);
   if (viewDownSky > 0.25 && eval.heightFrac > 0.20) {
@@ -472,8 +600,8 @@ fn ucAnalyticOneLight(
     }
   }
   let blueSkyWeight = clamp(1.0 - overDeck * 0.65 - stormBase * 0.34, 0.0, 1.0);
-  var cavityTint = mix(vec3f(1.0), vec3f(0.82, 0.90, 1.15), highDay * (1.0 - min(1.0, skyFactor)) * 0.68 * blueSkyWeight);
-  cavityTint = mix(cavityTint, vec3f(0.90, 0.92, 1.10), twilight * (1.0 - min(1.0, skyFactor)) * 0.48 * blueSkyWeight);
+  var cavityTint = mix(vec3f(1.0), vec3f(0.74, 0.87, 1.24), highDay * (1.0 - min(1.0, skyFactor)) * 0.82 * blueSkyWeight);
+  cavityTint = mix(cavityTint, vec3f(0.82, 0.88, 1.18), twilight * (1.0 - min(1.0, skyFactor)) * 0.62 * blueSkyWeight);
   if (duskWrap > 0.001) {
     cavityTint = mix(cavityTint, vec3f(0.74, 0.90, 1.26), duskWrap * (1.0 - min(1.0, skyFactor * 0.75)) * 0.55);
   }
@@ -503,8 +631,10 @@ fn ucAnalyticOneLight(
     let baseShadowAtten = (1.0 - 0.42 * eval.macroCov) * select(highSunTrans, 1.0, isLunar);
     let cloudShadowAtten = mix(baseShadowAtten, 0.18, storm);
     let gndIrr = (gndSunT * max(0.0, muLight) * cloudShadowAtten + gndSky) * lightColor * lightLux;
-    let baseVis = exp(-eval.heightFrac * 2.3) * mix(1.0, 0.56, eval.dimProfile * eval.heightFrac) *
+    let baseVisAnalytic = exp(-eval.heightFrac * 2.3) * mix(1.0, 0.56, eval.dimProfile * eval.heightFrac) *
       mix(1.0, mix(0.78, 1.24, puffOpen), baseZone);
+    let gndVisMlp = clamp(0.985 - lg.skyVis, 0.04, 0.94) * mix(1.0, mix(0.78, 1.24, puffOpen), baseZone);
+    let baseVis = mix(baseVisAnalytic, gndVisMlp, lg.weight * 0.68);
     let gLuma = mzLuma(uc.groundAlbedo.rgb);
     let softAlbedo = mix(uc.groundAlbedo.rgb, vec3f(gLuma), 0.72);
     L += gndIrr * softAlbedo * (UC_INV_PI * UC_INV_PI * 1.48 * uc.cloudExtra.x) * baseVis;

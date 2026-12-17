@@ -95,13 +95,16 @@ fn ucLoadSceneDenoisedCloud(px: vec2i) -> vec4f {
   if (!highActive) {
     return empty;
   }
-  let fullDims = vec2i(textureDimensions(ucCloudLayerTex));
+  let fullDims = vec2i(uc.viewport.xy);
+  let cldDims = vec2i(textureDimensions(ucCloudLayerTex));
   let maxPx = fullDims - vec2i(1);
+  let maxCldPx = cldDims - vec2i(1);
   let fullPos = uv * uc.viewport.xy;
   let isLowTier = uc.phase.z > 2.5 && uc.marchA.x < 70.0;
   let stride = select(2i, 4i, isLowTier);
   let basePx = vec2i(floor(fullPos)) / stride * stride;
-  let pxCenter = clamp(vec2i(fullPos), vec2i(0), maxPx);
+  let cldScale = vec2f(cldDims) / max(vec2f(1.0), uc.viewport.xy);
+  let pxCenter = clamp(vec2i(fullPos * cldScale), vec2i(0), maxCldPx);
 
   let lowFlagOn = uc.highFlags.x > 0.5;
   let lowOrbFade = ucLowOrbitalFade();
@@ -111,10 +114,10 @@ fn ucLoadSceneDenoisedCloud(px: vec2i) -> vec4f {
   var minLowA = 0.0;
   var centerLowA = 0.0;
   if (lowEnabled) {
-    let p00 = clamp(basePx, vec2i(0), maxPx);
-    let p10 = clamp(basePx + vec2i(stride - 1, 0), vec2i(0), maxPx);
-    let p01 = clamp(basePx + vec2i(0, stride - 1), vec2i(0), maxPx);
-    let p11 = clamp(basePx + vec2i(stride - 1, stride - 1), vec2i(0), maxPx);
+    let p00 = clamp(vec2i(vec2f(basePx) * cldScale), vec2i(0), maxCldPx);
+    let p10 = clamp(vec2i(vec2f(basePx + vec2i(stride - 1, 0)) * cldScale), vec2i(0), maxCldPx);
+    let p01 = clamp(vec2i(vec2f(basePx + vec2i(0, stride - 1)) * cldScale), vec2i(0), maxCldPx);
+    let p11 = clamp(vec2i(vec2f(basePx + vec2i(stride - 1, stride - 1)) * cldScale), vec2i(0), maxCldPx);
     let a00 = clamp(textureLoad(ucCloudLayerTex, p00, 0).a, 0.0, 1.0) * lowOrbFade;
     let a10 = clamp(textureLoad(ucCloudLayerTex, p10, 0).a, 0.0, 1.0) * lowOrbFade;
     let a01 = clamp(textureLoad(ucCloudLayerTex, p01, 0).a, 0.0, 1.0) * lowOrbFade;
@@ -155,6 +158,45 @@ fn ucLoadSceneDenoisedCloud(px: vec2i) -> vec4f {
   return ucEvalSkyShellPrepass(uv, dir, hitsGround, opaqueDistM, lowEnabled, lowOpaque, cldFront, isLowTier, skyL);
 }
 
+struct UcSceneLowSample {
+  rgb: vec3f,
+  alpha: f32,
+  frontM: f32,
+}
+
+fn ucSampleSceneLowCloud(posXY: vec2f, px: vec2i, opaqueDistM: f32, hitsGround: bool, needFront: bool) -> UcSceneLowSample {
+  var cldL = vec3f(0.0);
+  var cldA = 0.0;
+  var cldFront = -1.0;
+  let halfHist = i32(textureDimensions(ucCloudLayerTex).x) < i32(uc.viewport.x);
+  if (halfHist) {
+    let bi = ucSampleHalfResCloudBilateral(posXY, opaqueDistM, hitsGround);
+    cldL = bi.color.rgb * uc.mieExtinction.w;
+    cldA = clamp(bi.color.a, 0.0, 1.0);
+    if (cldA > 0.002) {
+      cldFront = bi.frontM;
+      if (hitsGround && cldFront >= 0.0) {
+        let depthVis = smoothstep(cldFront - 180.0, cldFront + 280.0, opaqueDistM);
+        cldL *= depthVis;
+        cldA *= depthVis;
+      }
+    }
+  } else {
+    let cld = ucLoadSceneDenoisedCloud(px);
+    cldL = cld.rgb * uc.mieExtinction.w;
+    cldA = clamp(cld.a, 0.0, 1.0);
+    if (cldA > 0.002 && (hitsGround || needFront)) {
+      cldFront = textureLoad(ucCloudFrontTex, px, 0).r;
+      if (hitsGround && cldFront >= 0.0) {
+        let depthVis = smoothstep(cldFront - 180.0, cldFront + 280.0, opaqueDistM);
+        cldL *= depthVis;
+        cldA *= depthVis;
+      }
+    }
+  }
+  return UcSceneLowSample(cldL, cldA, cldFront);
+}
+
 // Shared core for full-res scene prepass cloud layer evaluation (supports compile-time orbital pruning via UC_ENABLE_ORBITAL_COMPOSITE).
 fn ucEvalScenePrepassLayer(pos: vec4f) -> vec4f {
   if (uc.groundAlbedo.w < 0.5) {
@@ -185,17 +227,9 @@ fn ucEvalScenePrepassLayer(pos: vec4f) -> vec4f {
   var cldL = vec3f(0.0);
   var cldA = 0.0;
   if (lowEnabled) {
-    let cld = ucLoadSceneDenoisedCloud(px);
-    cldL = cld.rgb * uc.mieExtinction.w;
-    cldA = clamp(cld.a, 0.0, 1.0);
-    if (cldA > 0.002 && hitsGround) {
-      let cldFront = textureLoad(ucCloudFrontTex, px, 0).r;
-      if (cldFront >= 0.0) {
-        let depthVis = smoothstep(cldFront - 180.0, cldFront + 280.0, opaqueDistM);
-        cldL *= depthVis;
-        cldA *= depthVis;
-      }
-    }
+    let sampledLow = ucSampleSceneLowCloud(pos.xy, px, opaqueDistM, hitsGround, false);
+    cldL = sampledLow.rgb;
+    cldA = sampledLow.alpha;
   }
 
   let lowTrans = (1.0 - cldA) * smoothstep(0.9992, 0.993, cldA);
@@ -322,17 +356,10 @@ fn ucEvalScenePrepassLayer(pos: vec4f) -> vec4f {
   var cldA = 0.0;
   var cldFront = -1.0;
   if (lowEnabled) {
-    let cld = ucLoadSceneDenoisedCloud(px);
-    cldL = cld.rgb * uc.mieExtinction.w;
-    cldA = clamp(cld.a, 0.0, 1.0);
-    if (cldA > 0.002) {
-      cldFront = textureLoad(ucCloudFrontTex, px, 0).r;
-      if (hitsGround && cldFront >= 0.0) {
-        let depthVis = smoothstep(cldFront - 180.0, cldFront + 280.0, opaqueDistM);
-        cldL *= depthVis;
-        cldA *= depthVis;
-      }
-    }
+    let sampledLow = ucSampleSceneLowCloud(pos.xy, px, opaqueDistM, hitsGround, true);
+    cldL = sampledLow.rgb;
+    cldA = sampledLow.alpha;
+    cldFront = sampledLow.frontM;
   }
 
   let lowTrans = (1.0 - cldA) * smoothstep(0.9992, 0.993, cldA);
