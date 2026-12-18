@@ -13,9 +13,10 @@ import { readTerrainRgbMesh } from '../terrain/TerrainRgb.js';
 import { readTerrainFillResult } from '../data/TerrainFillRequest.js';
 import { readMeshoptGeometryResult } from '../data/MeshoptGeometry.js';
 import { readMeshoptGpuGeometryData } from '../data/MeshoptGpuGeometry.js';
+import { readWeatherExchangeEndpoint } from '../wind/WeatherExchangeProtocol.js';
 
-/** Version 24 adds direct-port rigid-body simulation commands and zero-copy step results. */
-export const RESOURCE_PROTOCOL_VERSION = 24;
+/** Version 25 adds shared Resource-Worker `MZWX v1` weather decoding (`weatherExchange`). */
+export const RESOURCE_PROTOCOL_VERSION = 25;
 /** Original RequestScheduler global default; per-server priorities/throttling remain a separate scheduling owner. */
 export const DEFAULT_RESOURCE_MAXIMUM_IN_FLIGHT = 50;
 
@@ -91,7 +92,8 @@ export type ResourceOperationKind =
   | 'mzttTile'
   | 'mzttFine'
   | 'meshoptGeometry'
-  | 'meshoptGpuGeometry';
+  | 'meshoptGpuGeometry'
+  | 'weatherExchange';
 export type ResourceCommand =
   | (CacheNotice & { readonly version: typeof RESOURCE_PROTOCOL_VERSION })
   | (RigidBodyCommand & { readonly version: typeof RESOURCE_PROTOCOL_VERSION })
@@ -215,7 +217,8 @@ export function readResourceCommand(value: unknown): ResourceCommand {
     raw.operation !== 'mzttTile' &&
     raw.operation !== 'mzttFine' &&
     raw.operation !== 'meshoptGeometry' &&
-    raw.operation !== 'meshoptGpuGeometry'
+    raw.operation !== 'meshoptGpuGeometry' &&
+    raw.operation !== 'weatherExchange'
   ) {
     throw new TypeError('Unsupported resource operation.');
   }
@@ -270,7 +273,8 @@ export function readResourceReply(value: unknown): ResourceReply {
       raw.operation !== 'mzttTile' &&
       raw.operation !== 'mzttFine' &&
       raw.operation !== 'meshoptGeometry' &&
-      raw.operation !== 'meshoptGpuGeometry') ||
+      raw.operation !== 'meshoptGpuGeometry' &&
+      raw.operation !== 'weatherExchange') ||
     typeof raw.success !== 'boolean'
   ) {
     throw new TypeError('Malformed resource result.');
@@ -315,7 +319,9 @@ export function readResourceReply(value: unknown): ResourceReply {
                         ? readEllipsoidTileData(raw.result)
                         : raw.operation === 'terrainFill'
                           ? readTerrainFillResult(raw.result)
-                          : raw.result;
+                          : raw.operation === 'weatherExchange'
+                            ? readWeatherExchangeEndpoint(raw.result)
+                            : raw.result;
     return {
       type: 'result',
       version: RESOURCE_PROTOCOL_VERSION,

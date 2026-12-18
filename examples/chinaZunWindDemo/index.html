@@ -1,0 +1,565 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>中国尊 528m · 双模 CFD 风场与幕墙破坏交互实验室</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body,
+      #stage {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #060b14;
+        color: #eaf3fb;
+        font: 12.5px/1.45 -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+      }
+      .glass-card {
+        background: rgba(9, 16, 28, 0.84);
+        border: 1px solid rgba(112, 174, 224, 0.28);
+        border-radius: 10px;
+        backdrop-filter: blur(12px);
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      }
+      #hud {
+        position: fixed;
+        top: 14px;
+        left: 14px;
+        width: 392px;
+        padding: 12px 14px;
+        z-index: 20;
+        pointer-events: auto;
+      }
+      .hud-title {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 8px;
+      }
+      .hud-title h1 {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 600;
+        color: #f4f9ff;
+      }
+      .perf-badges {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        flex: none;
+      }
+      .fps-badge,
+      .gpu-badge {
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+      .fps-badge {
+        background: rgba(30, 96, 68, 0.58);
+        border: 1px solid rgba(92, 220, 158, 0.52);
+        color: #9ef7ca;
+      }
+      .fps-badge.warn {
+        background: rgba(114, 84, 20, 0.62);
+        border-color: rgba(246, 198, 86, 0.56);
+        color: #ffe298;
+      }
+      .fps-badge.low {
+        background: rgba(120, 32, 46, 0.64);
+        border-color: rgba(246, 118, 140, 0.58);
+        color: #ffb2c0;
+      }
+      .gpu-badge {
+        background: rgba(24, 62, 102, 0.62);
+        border: 1px solid rgba(108, 184, 245, 0.48);
+        color: #addcff;
+      }
+      .mode-banner {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 7px 10px;
+        border-radius: 7px;
+        background: rgba(16, 28, 44, 0.86);
+        border: 1px solid rgba(110, 174, 224, 0.24);
+        margin-bottom: 8px;
+      }
+      .mode-pill {
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 600;
+        background: rgba(34, 88, 118, 0.72);
+        border: 1px solid rgba(104, 204, 246, 0.5);
+        color: #daf4ff;
+      }
+      .mode-pill.disaster {
+        background: rgba(118, 38, 52, 0.78);
+        border-color: rgba(255, 134, 152, 0.6);
+        color: #ffdce2;
+      }
+      .mode-pill.sleep {
+        background: rgba(28, 88, 62, 0.72);
+        border-color: rgba(96, 222, 162, 0.55);
+        color: #c2fbe0;
+      }
+      .mode-sub {
+        font-size: 11px;
+        color: #9ec0da;
+        font-variant-numeric: tabular-nums;
+      }
+      .telemetry-grid {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 6px;
+        margin-bottom: 8px;
+      }
+      .metric {
+        background: rgba(16, 27, 42, 0.76);
+        border: 1px solid rgba(112, 170, 218, 0.16);
+        border-radius: 6px;
+        padding: 5px 7px;
+      }
+      .metric-k {
+        font-size: 10px;
+        color: #84a5c0;
+      }
+      .metric-v {
+        font-size: 12.5px;
+        font-weight: 600;
+        color: #eff7ff;
+        font-variant-numeric: tabular-nums;
+      }
+      .legend-box {
+        background: rgba(15, 26, 40, 0.8);
+        border: 1px solid rgba(112, 170, 218, 0.18);
+        border-radius: 7px;
+        padding: 7px 9px;
+        margin-bottom: 8px;
+      }
+      .legend-bar {
+        height: 8px;
+        border-radius: 999px;
+        background: linear-gradient(90deg, #0f8f70 0%, #2ed65c 33%, #f5d129 68%, #f5331f 100%);
+        margin: 4px 0;
+      }
+      .legend-ticks {
+        display: flex;
+        justify-content: space-between;
+        font-size: 10.5px;
+        color: #a9c7df;
+        font-variant-numeric: tabular-nums;
+      }
+      #status {
+        font-size: 11.5px;
+        color: #c5def2;
+        line-height: 1.4;
+        padding-top: 6px;
+        border-top: 1px solid rgba(112, 170, 218, 0.18);
+      }
+      #panel {
+        position: fixed;
+        top: 14px;
+        right: 14px;
+        bottom: 14px;
+        width: 378px;
+        padding: 12px 14px;
+        z-index: 20;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .section {
+        border: 1px solid rgba(112, 170, 218, 0.22);
+        border-radius: 8px;
+        padding: 9px 10px;
+        background: rgba(13, 23, 37, 0.76);
+      }
+      .section-title {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        font-size: 12px;
+        font-weight: 600;
+        color: #a8d7fb;
+        margin-bottom: 7px;
+      }
+      .btn-row {
+        display: grid;
+        gap: 6px;
+      }
+      .btn-row.cols-3 {
+        grid-template-columns: repeat(3, 1fr);
+      }
+      .btn-row.cols-4 {
+        grid-template-columns: repeat(4, 1fr);
+      }
+      .btn-row.cols-2 {
+        grid-template-columns: repeat(2, 1fr);
+      }
+      button {
+        font: inherit;
+        cursor: pointer;
+        border-radius: 6px;
+        border: 1px solid rgba(128, 174, 212, 0.34);
+        background: rgba(24, 39, 59, 0.86);
+        color: #e4f1fb;
+        padding: 6px 7px;
+        transition: background 0.14s, border-color 0.14s, transform 0.08s;
+      }
+      button:hover {
+        background: rgba(36, 58, 86, 0.94);
+        border-color: rgba(148, 206, 250, 0.65);
+      }
+      button:active {
+        transform: translateY(1px);
+      }
+      button.active {
+        background: rgba(28, 78, 112, 0.94);
+        border-color: #6bc8f5;
+        color: #ffffff;
+        box-shadow: inset 0 0 0 1px rgba(107, 200, 245, 0.35);
+      }
+      button.active-disaster {
+        background: rgba(112, 34, 48, 0.94);
+        border-color: #ff829c;
+        color: #ffffff;
+      }
+      button.primary {
+        background: linear-gradient(135deg, #1b6b88, #194d72);
+        border-color: #66d0f2;
+        font-weight: 600;
+        padding: 8px 10px;
+      }
+      button.danger {
+        background: linear-gradient(135deg, #7c2d3e, #5a2030);
+        border-color: #f3889e;
+        font-weight: 600;
+        padding: 8px 10px;
+      }
+      button.mini {
+        font-size: 11px;
+        padding: 3px 7px;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        margin-bottom: 6px;
+      }
+      .row:last-child {
+        margin-bottom: 0;
+      }
+      .row label {
+        width: 82px;
+        flex: none;
+        font-size: 11px;
+        color: #a9c5dc;
+      }
+      .row input[type='range'] {
+        flex: 1;
+        accent-color: #5bc5f2;
+      }
+      .row select {
+        flex: 1;
+        background: #142233;
+        color: #e9f3fb;
+        border: 1px solid rgba(130, 174, 210, 0.36);
+        border-radius: 5px;
+        padding: 4px 6px;
+        font: inherit;
+        font-size: 11px;
+      }
+      .val {
+        width: 68px;
+        flex: none;
+        text-align: right;
+        font-size: 11px;
+        color: #e4f2fd;
+        font-variant-numeric: tabular-nums;
+      }
+      .check-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 6px;
+        font-size: 11.5px;
+        color: #cde3f5;
+      }
+      .check-row label {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        cursor: pointer;
+      }
+      .check-row input[type='checkbox'] {
+        accent-color: #5bc5f2;
+        width: 14px;
+        height: 14px;
+      }
+      .hint {
+        font-size: 10.5px;
+        color: #8cb0cc;
+        line-height: 1.4;
+        margin-top: 4px;
+      }
+      .nav-links {
+        display: flex;
+        gap: 6px;
+        margin-top: 6px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="stage"></div>
+
+    <div id="hud" class="glass-card">
+      <div class="hud-title">
+        <h1>中国尊 528m · 双模 CFD 风场</h1>
+        <div class="perf-badges">
+          <span id="fpsBadge" class="fps-badge">FPS --</span>
+          <span id="gpuBadge" class="gpu-badge">GPU --</span>
+        </div>
+      </div>
+
+      <div class="mode-banner">
+        <span id="windModePill" class="mode-pill">初始化中</span>
+        <span id="windStateSub" class="mode-sub">CFD 待机 · 0 dispatch</span>
+      </div>
+
+      <div class="telemetry-grid">
+        <div class="metric">
+          <div class="metric-k">CFD 切片 / 休眠</div>
+          <div id="statCfdSlice" class="metric-v">--</div>
+        </div>
+        <div class="metric">
+          <div class="metric-k">每帧 Dispatch</div>
+          <div id="statDispatches" class="metric-v">0</div>
+        </div>
+        <div class="metric">
+          <div class="metric-k">L0 焦点对齐 (16m)</div>
+          <div id="statInnerOrigin" class="metric-v">(-128, -128)</div>
+        </div>
+        <div class="metric">
+          <div class="metric-k">幕墙已剥离</div>
+          <div id="statPeeled" class="metric-v">0</div>
+        </div>
+        <div class="metric">
+          <div class="metric-k">碎裂玻璃片</div>
+          <div id="statShards" class="metric-v">0</div>
+        </div>
+        <div class="metric">
+          <div class="metric-k">破坏状态</div>
+          <div id="statDestructState" class="metric-v">待命</div>
+        </div>
+      </div>
+
+      <div class="legend-box">
+        <div class="legend-ticks">
+          <span>风速色阶（可调绿/红基准）</span>
+          <span id="legendRangeText">4 m/s → 65 m/s</span>
+        </div>
+        <div class="legend-bar"></div>
+        <div class="legend-ticks">
+          <span id="tickLow">低速 4 m/s (青绿)</span>
+          <span id="tickMid">中速 35 m/s (金黄)</span>
+          <span id="tickHigh">强风 65 m/s (炽红)</span>
+        </div>
+      </div>
+
+      <div id="status">正在启动 WebGPU Scene Worker 并加载 9 段中国尊 Nanite 资产…</div>
+      <div class="nav-links">
+        <button id="btnNavMain" class="mini">完整主控页 (/)</button>
+        <button id="btnNavTornado" class="mini">玻璃材质龙卷风页 (/glass-tornado)</button>
+      </div>
+    </div>
+
+    <aside id="panel" class="glass-card">
+      <!-- 1. 双模风场切换 -->
+      <div class="section">
+        <div class="section-title">
+          <span>1. SceneWindHub 双模求解器</span>
+          <span id="tierMeta" style="font-size: 10.5px; color: #8cb2cf">288B @group(1)</span>
+        </div>
+        <div class="btn-row cols-3" style="margin-bottom: 7px">
+          <button data-wind-mode="off">关闭 Off</button>
+          <button data-wind-mode="urban-2d">常态 2D 街区</button>
+          <button data-wind-mode="disaster-clipmap-3d" class="active-disaster">灾害 3D Clipmap</button>
+        </div>
+        <div class="check-row">
+          <label>
+            <input id="chkStreetObstacles" type="checkbox" checked />
+            <span>附加邻楼 (160m) 与低矮裙房 (15m)</span>
+          </label>
+        </div>
+        <div class="hint" id="modeHint">
+          disaster-clipmap-3d：L0 64×64×80 (4×4×8m, 640m高) + L1 64×64×48 (16m, 768m高)，8 帧时间切片；切回 2D 自动回收 ~45 MiB 3D 显存。
+        </div>
+      </div>
+
+      <!-- 2. 宏观风与局部涡旋 -->
+      <div class="section">
+        <div class="section-title">
+          <span>2. 宏观环境风 &amp; 龙卷风涡旋</span>
+          <button id="btnResetWindPos" class="mini">归中</button>
+        </div>
+        <div class="row">
+          <label>宏观风速</label>
+          <input id="rAmbientSpeed" type="range" min="0" max="75" step="1" value="28" />
+          <span id="vAmbientSpeed" class="val">28 m/s</span>
+        </div>
+        <div class="row">
+          <label>风向角 (吹向)</label>
+          <input id="rHeading" type="range" min="0" max="355" step="5" value="90" />
+          <span id="vHeading" class="val">90° (东)</span>
+        </div>
+        <div class="row">
+          <label>阵风扰动</label>
+          <input id="rGust" type="range" min="0" max="18" step="1" value="3" />
+          <span id="vGust" class="val">3 m/s</span>
+        </div>
+
+        <div class="check-row" style="margin-top: 7px; padding-top: 7px; border-top: 1px solid rgba(112, 170, 218, 0.16)">
+          <label>
+            <input id="chkVortex" type="checkbox" checked />
+            <span>叠加局部龙卷风涡旋</span>
+          </label>
+          <span id="vortexEfBadge" style="font-size: 11px; color: #ffadc0; font-weight: 600">EF4 · 85 m/s</span>
+        </div>
+        <div class="btn-row cols-3" style="margin-bottom: 7px">
+          <button data-vortex-ef="68">EF3 68</button>
+          <button data-vortex-ef="85" class="active">EF4 85</button>
+          <button data-vortex-ef="105">EF5 105</button>
+        </div>
+        <div class="row">
+          <label>切向风速</label>
+          <input id="rVortexSpeed" type="range" min="25" max="125" step="1" value="85" />
+          <span id="vVortexSpeed" class="val">85 m/s</span>
+        </div>
+        <div class="row">
+          <label>中心东移 X</label>
+          <input id="rCenterX" type="range" min="-220" max="220" step="8" value="0" />
+          <span id="vCenterX" class="val">0 m</span>
+        </div>
+        <div class="row">
+          <label>中心北移 Y</label>
+          <input id="rCenterY" type="range" min="-220" max="220" step="8" value="0" />
+          <span id="vCenterY" class="val">0 m</span>
+        </div>
+        <div class="row">
+          <label>眼壁半径</label>
+          <input id="rCoreRadius" type="range" min="24" max="90" step="2" value="44" />
+          <span id="vCoreRadius" class="val">44 m</span>
+        </div>
+      </div>
+
+      <!-- 3. 2D 诊断切片热力图 -->
+      <div class="section">
+        <div class="section-title">
+          <span>3. 2D 诊断切片热力图 (WindSlice2DPass)</span>
+          <label style="display: flex; align-items: center; gap: 5px; font-weight: 500; cursor: pointer">
+            <input id="chkSlice" type="checkbox" checked />
+            <span>开启</span>
+          </label>
+        </div>
+        <div class="btn-row cols-3" style="margin-bottom: 7px">
+          <button data-slice-axis="xy" class="active">XY 水平</button>
+          <button data-slice-axis="xz">XZ 东西纵剖</button>
+          <button data-slice-axis="yz">YZ 南北纵剖</button>
+        </div>
+        <div class="row">
+          <label id="lblSliceOffset">切片高度 Z</label>
+          <input id="rSliceOffset" type="range" min="2" max="580" step="2" value="22" />
+          <span id="vSliceOffset" class="val">22 m</span>
+        </div>
+        <div class="row">
+          <label>切片透明度</label>
+          <input id="rSliceOpacity" type="range" min="0.15" max="0.95" step="0.05" value="0.62" />
+          <span id="vSliceOpacity" class="val">62%</span>
+        </div>
+      </div>
+
+      <!-- 4. 3D 绿→红 RK2 流线 -->
+      <div class="section">
+        <div class="section-title">
+          <span>4. 3D 绿→红流线 (WindStreamlinePass)</span>
+          <div style="display: flex; align-items: center; gap: 8px">
+            <button id="btnResetTrails" class="mini">重播粒子</button>
+            <label style="display: flex; align-items: center; gap: 5px; font-weight: 500; cursor: pointer">
+              <input id="chkStreamlines" type="checkbox" checked />
+              <span>开启</span>
+            </label>
+          </div>
+        </div>
+        <div class="row">
+          <label>流线数量</label>
+          <input id="rStreamCount" type="range" min="512" max="4096" step="256" value="2048" />
+          <span id="vStreamCount" class="val">2048 条</span>
+        </div>
+        <div class="row">
+          <label>飘带线宽</label>
+          <input id="rStreamWidth" type="range" min="0.4" max="3.0" step="0.1" value="1.1" />
+          <span id="vStreamWidth" class="val">1.1 m</span>
+        </div>
+        <div class="row">
+          <label>绿速基准 (低)</label>
+          <input id="rMinSpeed" type="range" min="0" max="45" step="1" value="8" />
+          <span id="vMinSpeed" class="val">8 m/s</span>
+        </div>
+        <div class="row">
+          <label>红速封顶 (高)</label>
+          <input id="rMaxSpeed" type="range" min="20" max="130" step="2" value="88" />
+          <span id="vMaxSpeed" class="val">88 m/s</span>
+        </div>
+      </div>
+
+      <!-- 5. 幕墙玻璃破坏联动 -->
+      <div class="section">
+        <div class="section-title">
+          <span>5. 中国尊幕墙破坏联动 (@group(1) CFD 吹飞)</span>
+        </div>
+        <div class="row" style="margin-bottom: 8px">
+          <label>玻璃材质</label>
+          <select id="selGlassPreset">
+            <option value="glass" selected>普通浮法玻璃 (4.2 kPa)</option>
+            <option value="temperedGlass">钢化幕墙玻璃 (14.5 kPa)</option>
+            <option value="laminatedGlass">夹胶安全玻璃 (26.0 kPa)</option>
+          </select>
+        </div>
+        <div class="btn-row cols-2">
+          <button id="btnToggleDestruction" class="primary">联动启动幕墙破坏</button>
+          <button id="btnClearDestruction">复原整栋大楼</button>
+        </div>
+        <div class="hint">
+          碎裂玻璃片自动由 `GpuShatterPass` 通过 `@group(1)` 采样当前 CFD 绕流与背风尾流场，与上方风场模式与风速完全联动。
+        </div>
+      </div>
+
+      <!-- 6. 快捷机位 -->
+      <div class="section">
+        <div class="section-title"><span>6. 观测视角</span></div>
+        <div class="btn-row cols-4">
+          <button data-cam="overview" class="active">全景</button>
+          <button data-cam="topdown">高空俯瞰</button>
+          <button data-cam="side">528m 侧剖</button>
+          <button data-cam="ground">2m 近地</button>
+        </div>
+      </div>
+    </aside>
+
+    <script type="module" src="/wind-cfd/main.js"></script>
+  </body>
+</html>

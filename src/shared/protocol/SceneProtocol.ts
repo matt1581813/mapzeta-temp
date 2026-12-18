@@ -116,6 +116,12 @@ import type {
 import { readAntiAliasingState } from '../postProcess/AntiAliasingState.js';
 import type { AntiAliasingState } from '../postProcess/AntiAliasingState.js';
 import type { AntiAliasingSnapshot } from '../postProcess/AntiAliasingConfiguration.js';
+import {
+  normalizeWindFieldConfiguration,
+  readSceneWindRuntimeSnapshot,
+  type SceneWindRuntimeSnapshot,
+  type WindFieldConfiguration,
+} from '../wind/WindFieldProtocol.js';
 
 /** Version23 confirms the actual loading-window ratio;Resource protocol remains independent. */
 /** Version29 adds bounded non-temporal clouds to environment configuration. */
@@ -283,6 +289,9 @@ export type SceneOperation =
   | { readonly type: 'moveImageryLayer'; readonly id: number; readonly index: number }
   | { readonly type: 'inspectImageryLayer' | 'destroyImageryLayer'; readonly id: number }
   | { readonly type: 'resourceCache'; readonly command: SceneCacheCommand }
+  | { readonly type: 'configureWind'; readonly configuration: WindFieldConfiguration }
+  | { readonly type: 'inspectWind' }
+  | { readonly type: 'resetWindStreamlines' }
   | FrameTaskOperation;
 
 /** The request ID belongs to an explicit API operation, never to each rendered frame. */
@@ -399,6 +408,7 @@ export type SceneReply =
       readonly fractures?: FeatureFractureRuntimeSnapshot | undefined;
       readonly spatialFeatures?: readonly SpatialFeatureCandidate[] | undefined;
       readonly batchFracture?: BatchFractureVolumeResult | undefined;
+      readonly wind?: SceneWindRuntimeSnapshot | undefined;
     }
   | { readonly type: 'lightning'; readonly lightning: WeatherLightningEventDetail }
   | { readonly type: 'weatherState'; readonly weather: WeatherSnapshot }
@@ -734,6 +744,14 @@ export function readSceneMessage(value: unknown): SceneMessage {
     case 'destroyImageryLayer':
       _readPositiveInteger(record.id, 'imagery layer id');
       break;
+    case 'configureWind':
+      return {
+        ...(value as SceneCommand),
+        configuration: normalizeWindFieldConfiguration(record.configuration as WindFieldConfiguration),
+      } as SceneCommand;
+    case 'inspectWind':
+    case 'resetWindStreamlines':
+      break;
     default:
       throw new TypeError('Unsupported Scene operation');
   }
@@ -928,6 +946,11 @@ export function readSceneReply(value: unknown): SceneReply {
         ? {}
         : {
             batchFracture: readBatchFractureVolumeResult(record.batchFracture),
+          }),
+      ...(record.wind === undefined
+        ? {}
+        : {
+            wind: readSceneWindRuntimeSnapshot(record.wind),
           }),
     };
   } else {

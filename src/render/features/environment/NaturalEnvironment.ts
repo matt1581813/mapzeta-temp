@@ -14,6 +14,14 @@ import {
   UnifiedCloudSceneOwner,
   type UnifiedCloudGeneration,
 } from '../volume/unifiedClouds/UnifiedCloudSceneOwner.js';
+import type { SceneWindHub } from '../wind/SceneWindHub.js';
+import { buildHubEnuRelativeViewProjection, WindSlice2DPass } from '../wind/visualization/WindSlice2DPass.js';
+import { WindStreamlinePass } from '../wind/visualization/WindStreamlinePass.js';
+import {
+  buildBypassCloudConfiguration,
+  UnifiedCloudWeatherBridge,
+  type BridgeCameraGeography,
+} from '../wind/UnifiedCloudWeatherBridge.js';
 import { validateCloudPipeline, type CloudConfiguration } from '../../../shared/volume/Clouds.js';
 // Bounded ordinary environment ownership adapted from accepted Cesium (Apache-2.0).
 import { validateVolumePipeline } from '../../../shared/volume/HomogeneousVolume.js';
@@ -130,6 +138,7 @@ export interface NaturalEnvironmentOptions {
   readonly onState: (snapshot: EnvironmentSnapshot) => void;
   readonly onHdrState?: (snapshot: HdrState) => void;
   readonly onAntiAliasingState?: (snapshot: AntiAliasingState) => void;
+  readonly windHub?: SceneWindHub | undefined;
 }
 
 /** Actual same-frame environment with one current/pending transition, independent of frame admission and GPU submission. */
@@ -195,6 +204,13 @@ export class NaturalEnvironment implements SceneFrameEffect {
   private _bloomConfiguration = -1;
   private readonly _clouds: CloudEnvironment;
   private readonly _unifiedClouds: UnifiedCloudSceneOwner;
+  private readonly _windHub: SceneWindHub | undefined;
+  private readonly _cloudWeatherBridge: UnifiedCloudWeatherBridge | undefined;
+  private _windSlicePass: WindSlice2DPass | undefined;
+  private _windStreamlinePass: WindStreamlinePass | undefined;
+  private readonly _windViewProj = new Float32Array(16);
+  private readonly _windCamEnu: [number, number, number] = [0, 0, 0];
+  private _lastWindTimeSec: number | undefined;
   private _medium: AtmosphereMedium | undefined;
   private _current: Record | undefined;
   private _ready: Record | undefined;
@@ -263,6 +279,43 @@ export class NaturalEnvironment implements SceneFrameEffect {
       options.scene.camera.ellipsoid.radii,
       options.cloudAssetBase
     );
+    this._windHub = options.windHub;
+    this._cloudWeatherBridge =
+      options.windHub === undefined
+        ? undefined
+        : new UnifiedCloudWeatherBridge(options.resources, options.windHub);
+  }
+  /** Authoritative Scene-Worker wind hub attached to this environment, if provided. */
+  get windHub(): SceneWindHub | undefined {
+    return this._windHub;
+  }
+  /** Zero-edit cloud/wind weather bridge coordinating shared MZWX decoding, if attached. */
+  get cloudWeatherBridge(): UnifiedCloudWeatherBridge | undefined {
+    return this._cloudWeatherBridge;
+  }
+  /** Notify environment after `SceneWindHub.configure()` so solvers, visualization passes, and FrameEffect align cleanly. */
+  notifyWindChanged(): void {
+    if (this._destroyed || this._windHub === undefined) {
+      return;
+    }
+    const cfg = this._windHub.configuration;
+    if (cfg.enabled) {
+      void this._windHub.prepareActiveSolver();
+      const vis = cfg.visualization;
+      if (vis.sliceEnabled) {
+        this._windSlicePass ??= new WindSlice2DPass(this._backend, this._windHub);
+        void this._windSlicePass.prepare(this._backend.format, 'depth32float');
+      }
+      if (vis.streamlinesEnabled) {
+        this._windStreamlinePass ??= new WindStreamlinePass(this._backend, this._windHub);
+        void this._windStreamlinePass.prepare(this._backend.format, 'depth32float', vis.streamlineCount);
+      }
+    }
+    this._refreshEffect();
+  }
+  /** Force active 3D wind streamlines to re-seed cleanly without cross-domain streak artifacts. */
+  resetWindStreamlines(): void {
+    this._windStreamlinePass?.resetTrails();
   }
   /** Receive a complete already captured replacement at the Worker HDR boundary.
    * @param value Full requested Cesium/UE config data; unknown wire data is normalized once here.
@@ -619,6 +672,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
     }
     if (!configuration.clouds.enabled || configuration.clouds.unified === undefined || cloudMaterialChanged) {
       this._unifiedClouds.cancelPending();
+      this._cloudWeatherBridge?.cancelPending();
     }
     if (structural) {
       this._epoch++;
@@ -826,6 +880,20 @@ export class NaturalEnvironment implements SceneFrameEffect {
           this.weather.zones.length > 0);
     }
     this._frameStart = this._backend.frameSubmissionSerial;
+    const windTimeSec = this._scene.timestamp * 0.001;
+    this._windHub?.beginFrame(windTimeSec, encoder);
+    if (this._windHub !== undefined && this._windHub.configuration.enabled) {
+      const vis = this._windHub.configuration.visualization;
+      if (vis.streamlinesEnabled) {
+        this._windStreamlinePass ??= new WindStreamlinePass(this._backend, this._windHub);
+        const dtSec =
+          this._lastWindTimeSec === undefined
+            ? 1 / 60
+            : Math.min(0.05, Math.max(0.002, windTimeSec - this._lastWindTimeSec));
+        this._windStreamlinePass.encodeStep(encoder, dtSec, vis);
+      }
+    }
+    this._lastWindTimeSec = windTimeSec;
     this._frameRevision = this._configuration.revision;
     this._compositeEncoded = false;
     this._frameRecord = this._current;
@@ -948,6 +1016,82 @@ export class NaturalEnvironment implements SceneFrameEffect {
       }
       this._compositeEncoded = true;
     }
+    this._encodeWindVisualization(encoder, inputs, presentation);
+  }
+  /** Encode optional 2D diagnostic wind slice & 3D RK2 streamlines onto presentation after TAA/ToneMapping. */
+  private _encodeWindVisualization(
+    encoder: GPUCommandEncoder,
+    inputs: SceneFrameInputs,
+    presentation: GPURenderPassColorAttachment['view']
+  ): void {
+    if (this._windHub === undefined || !this._windHub.configuration.enabled) {
+      return;
+    }
+    const vis = this._windHub.configuration.visualization;
+    if (!vis.sliceEnabled && !vis.streamlinesEnabled) {
+      return;
+    }
+    // Use unjittered base camera view so post-TAA wind overlays remain rock-steady with exact Reverse-Z occlusion.
+    const camView = this._scene.camera.frameView;
+    const anchor = this._windHub.configuration.anchorEcef;
+    const basis = this._windHub.basis;
+    const camPos = camView.positionWC;
+    buildHubEnuRelativeViewProjection(
+      camView.relativeViewProjection as unknown as readonly number[],
+      camPos,
+      anchor,
+      basis,
+      this._windViewProj
+    );
+    const rx = camPos.x - anchor[0];
+    const ry = camPos.y - anchor[1];
+    const rz = camPos.z - anchor[2];
+    this._windCamEnu[0] = rx * basis.east[0] + ry * basis.east[1] + rz * basis.east[2];
+    this._windCamEnu[1] = rx * basis.north[0] + ry * basis.north[1] + rz * basis.north[2];
+    this._windCamEnu[2] = rx * basis.up[0] + ry * basis.up[1] + rz * basis.up[2];
+
+    const depthFormat: GPUTextureFormat | undefined = inputs.depth === undefined ? undefined : 'depth32float';
+    if (vis.sliceEnabled) {
+      this._windSlicePass ??= new WindSlice2DPass(this._backend, this._windHub);
+    }
+    if (vis.streamlinesEnabled) {
+      this._windStreamlinePass ??= new WindStreamlinePass(this._backend, this._windHub);
+    }
+
+    const pass = encoder.beginRenderPass({
+      label: 'SceneWindVisualization.overlay',
+      colorAttachments: [
+        {
+          view: presentation,
+          loadOp: 'load',
+          storeOp: 'store',
+        },
+      ],
+      ...(inputs.depth === undefined
+        ? {}
+        : {
+            depthStencilAttachment: {
+              view: inputs.depth.view,
+              depthReadOnly: true,
+            },
+          }),
+    });
+    if (vis.sliceEnabled) {
+      this._windSlicePass?.encodeIntoPass(pass, vis, {
+        viewProjEnuColMajor: this._windViewProj,
+        colorFormat: this._backend.format,
+        depthFormat,
+      });
+    }
+    if (vis.streamlinesEnabled) {
+      this._windStreamlinePass?.encodeRender(pass, vis, {
+        viewProjEnuColMajor: this._windViewProj,
+        cameraPosEnu: this._windCamEnu,
+        colorFormat: this._backend.format,
+        depthFormat,
+      });
+    }
+    pass.end();
   }
   /** Settle view/medium against native serial and request preparation only on real medium transitions.
    * Modification: Codex,2026-10-31 — an obsolete candidate completes without changing active generation; its accepted retirement must restart the latest desired quality.
@@ -958,6 +1102,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
       return;
     }
     const accepted = this._backend.frameSubmissionSerial !== this._frameStart;
+    this._windHub?.settle(accepted);
     const frame = this._frameRecord;
     this._frameStart = undefined;
     this._frameRecord = undefined;
@@ -1189,6 +1334,11 @@ export class NaturalEnvironment implements SceneFrameEffect {
     this._temporal?.destroy();
     this._bodies.destroy();
     this._clouds.destroy();
+    this._cloudWeatherBridge?.destroy();
+    this._windSlicePass?.destroy();
+    this._windSlicePass = undefined;
+    this._windStreamlinePass?.destroy();
+    this._windStreamlinePass = undefined;
     this._unifiedClouds.destroy();
     this._medium?.destroy();
     this._medium = undefined;
@@ -1300,7 +1450,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
         : undefined;
     const unifiedClouds = wantsUnifiedClouds
       ? await this._unifiedClouds.prepare(
-          requestedClouds,
+          this._effectiveUnifiedCloudConfig(requestedClouds),
           signal,
           this._scene.camera.frameView.positionWC
             ? Math.hypot(
@@ -1660,14 +1810,21 @@ export class NaturalEnvironment implements SceneFrameEffect {
       if (
         configuration.enabled &&
         configuration.unified !== undefined &&
-        this._unifiedClouds.matchesMaterial(record.unifiedClouds, configuration)
+        this._unifiedClouds.matchesMaterial(
+          record.unifiedClouds,
+          this._effectiveUnifiedCloudConfig(configuration)
+        )
       ) {
         record.cloudConfiguration = configuration;
         record.unifiedClouds.pass.setSettings(
           configuration.unified,
           configuration.globalMap.longitudeOffsetDegrees
         );
-        record.unifiedClouds.pass.setWeatherFrame?.(configuration.globalMap.frameIndex);
+        if (this._windHub?.configuration.bridgeCloudWeather === true) {
+          this._syncUnifiedCloudWeatherBridge(record, configuration);
+        } else {
+          record.unifiedClouds.pass.setWeatherFrame?.(configuration.globalMap.frameIndex);
+        }
       }
       return;
     }
@@ -1723,6 +1880,31 @@ export class NaturalEnvironment implements SceneFrameEffect {
       );
     }
     this._clouds.adopt(record.clouds);
+    this._syncUnifiedCloudWeatherBridge(record, record.cloudConfiguration);
+  }
+  private _effectiveUnifiedCloudConfig(clouds: CloudConfiguration): CloudConfiguration {
+    return buildBypassCloudConfiguration(clouds, this._windHub?.configuration.bridgeCloudWeather === true);
+  }
+  private _cameraBridgeGeography(): BridgeCameraGeography | undefined {
+    const geo = this._scene.camera.positionCartographic;
+    if (geo === undefined) {
+      return undefined;
+    }
+    return {
+      longitudeDeg: (geo.longitude * 180) / Math.PI,
+      latitudeDeg: (geo.latitude * 180) / Math.PI,
+      altitudeMetres: geo.height,
+    };
+  }
+  private _syncUnifiedCloudWeatherBridge(record: Record | undefined, clouds: CloudConfiguration): void {
+    if (this._cloudWeatherBridge === undefined) {
+      return;
+    }
+    void this._cloudWeatherBridge.sync(
+      record?.unifiedClouds?.renderer,
+      clouds,
+      this._cameraBridgeGeography()
+    );
   }
   /**
    * @private Only accepted completion of the final sky row wakes record preparation.
@@ -1745,7 +1927,8 @@ export class NaturalEnvironment implements SceneFrameEffect {
       this._hdrSettings.getSnapshot().configuration.enabled ||
       this._aaConfiguration.getSnapshot().mode === 'taa' ||
       this._imageryComposition ||
-      this._hasModels
+      this._hasModels ||
+      this._windHub?.configuration.enabled === true
     );
   }
   /**
@@ -2081,7 +2264,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
       this._aaConfiguration.getSnapshot().mode
     );
     if (snapshot.clouds.enabled && snapshot.clouds.unified !== undefined) {
-      this._unifiedClouds.materialKey(snapshot.clouds);
+      this._unifiedClouds.materialKey(this._effectiveUnifiedCloudConfig(snapshot.clouds));
     } else {
       this._clouds.admit(snapshot.clouds, snapshot.weather);
     }

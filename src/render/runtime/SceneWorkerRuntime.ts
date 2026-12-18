@@ -23,6 +23,7 @@ import { SceneResourceCache } from '../resources/SceneResourceCache.js';
 import type { SceneCacheCommand, SceneCacheResult } from '../../shared/protocol/SceneCacheProtocol.js';
 import { NaturalEnvironment } from '../features/environment/NaturalEnvironment.js';
 import type { PreparedEnvironmentResize } from '../features/environment/NaturalEnvironment.js';
+import { SceneWindHub } from '../features/wind/SceneWindHub.js';
 import type { EnvironmentSnapshot } from '../../shared/environment/EnvironmentConfiguration.js';
 import { SurfaceColorState } from '../pipeline/SurfaceColorState.js';
 import type { HdrState } from '../../shared/postProcess/HdrState.js';
@@ -54,6 +55,7 @@ export class SceneWorkerRuntime {
   private _cameraController: CameraController | undefined;
   private _depthPicker: SceneDepthPicker | undefined;
   private _environment: NaturalEnvironment | undefined;
+  private _windHub: SceneWindHub | undefined;
   private _earthOrientation: SceneEarthOrientation | undefined;
   private _initializing = false;
   private _destroyed = false;
@@ -105,6 +107,7 @@ export class SceneWorkerRuntime {
         | import('../../shared/protocol/FeatureTransformProgramProtocol.js').FeatureTransformProgramRuntimeSnapshot
         | null
         | undefined;
+      let wind: import('../../shared/wind/WindFieldProtocol.js').SceneWindRuntimeSnapshot | undefined;
       if (command.type === 'initialize') {
         if (this._initializing || this._backend !== undefined || this._destroyed) {
           throw new Error('Scene Worker has already been initialized');
@@ -497,6 +500,20 @@ export class SceneWorkerRuntime {
         if (command.type === 'resourceCache') {
           resourceCache = await this._executeResourceCache(command.command);
         }
+        if (command.type === 'configureWind') {
+          const hub = this._windHubOwner();
+          hub.configure(command.configuration);
+          const env = this._environmentOwner();
+          env.notifyWindChanged();
+          wind = hub.inspectSnapshot();
+        }
+        if (command.type === 'inspectWind') {
+          const hub = this._windHubOwner();
+          wind = hub.inspectSnapshot();
+        }
+        if (command.type === 'resetWindStreamlines') {
+          this._environment?.resetWindStreamlines();
+        }
         if (command.type === 'destroy') {
           await this._destroy();
         }
@@ -523,6 +540,7 @@ export class SceneWorkerRuntime {
         ...(fractures === undefined ? {} : { fractures }),
         ...(spatialFeatures === undefined ? {} : { spatialFeatures }),
         ...(batchFracture === undefined ? {} : { batchFracture }),
+        ...(wind === undefined ? {} : { wind }),
       });
       if (command.type === 'destroy') {
         this._scope.close();
@@ -615,6 +633,8 @@ export class SceneWorkerRuntime {
     this._depthPicker?.destroy();
     this._depthPicker = undefined;
     this._environment?.destroy();
+    this._windHub?.destroy();
+    this._windHub = undefined;
     this._scene!.setEarthOrientation(undefined);
     this._earthOrientation?.destroy();
     this._surfaceColors!.destroy();
@@ -727,11 +747,19 @@ export class SceneWorkerRuntime {
       ? undefined
       : new URL('../assets/clouds/', entry).href;
   }
+  private _windHubOwner(): SceneWindHub {
+    if (this._windHub === undefined) {
+      this._windHub = new SceneWindHub(this._backend!, undefined, { autoManageSolvers: true });
+      this._models?.setWindHub(this._windHub);
+    }
+    return this._windHub;
+  }
   /**
    * @private Lazy ordinary environment shares the already initialized Scene, GPU and frame budget.
    */
   private _environmentOwner(): NaturalEnvironment {
     if (this._environment === undefined) {
+      const hub = this._windHubOwner();
       this._environment = new NaturalEnvironment({
         cloudAssetBase: this._cloudAssetBase(),
         backend: this._backend!,
@@ -745,6 +773,7 @@ export class SceneWorkerRuntime {
         onWeatherState: (weather) => this._reply({ type: 'weatherState', weather }),
         onHdrState: this._onHdrState,
         onAntiAliasingState: this._onAntiAliasingState,
+        windHub: hub,
       });
       this._environment.setGlobe(this._globe);
     }

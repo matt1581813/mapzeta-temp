@@ -50,6 +50,11 @@ import {
   ENCODED_IMAGE_OPACITY_HEADER_BYTES,
   isEncodedImageOpaque,
 } from '../../shared/data/encodedImageOpacity.js';
+import { readWeatherExchangeRequest } from '../../shared/wind/WeatherExchangeProtocol.js';
+import type {
+  WeatherExchangeDecodeRequest,
+  WeatherExchangeEndpoint,
+} from '../../shared/wind/WeatherExchangeProtocol.js';
 
 /** Native direct-channel capability. Main-thread startup already validates/transfers the actual MessagePort. */
 export interface ResourcePort {
@@ -91,6 +96,7 @@ interface Pending {
     | 'mzttFine'
     | 'meshoptGeometry'
     | 'meshoptGpuGeometry'
+    | 'weatherExchange'
     | 'preparation';
   readonly options: unknown;
   readonly bitmap: BitmapOptions | undefined;
@@ -739,6 +745,41 @@ export class ResourceClient {
     ) as ResourceOperation<TerrainMeshData>;
   }
   /**
+   * Fetch and decode one `MZWX v1` global or regional weather package in Resource Worker,
+   * or clear Resource Worker's bounded I-frame delta cache.
+   */
+  decodeWeatherExchange(
+    options: WeatherExchangeDecodeRequest,
+    signal?: AbortSignal,
+    priority = 0
+  ): ResourceOperation<WeatherExchangeEndpoint> {
+    const validated = readWeatherExchangeRequest(options);
+    const resolvedUrl =
+      validated.url === undefined ? undefined : resolveResourceUrl(validated.url, this._environment);
+    const resolvedDeltaBaseUrl =
+      validated.deltaBaseUrl === undefined
+        ? undefined
+        : resolveResourceUrl(validated.deltaBaseUrl, this._environment);
+    const wireOptions: WeatherExchangeDecodeRequest = Object.freeze({
+      ...validated,
+      url: resolvedUrl,
+      deltaBaseUrl: resolvedDeltaBaseUrl,
+    });
+    const request =
+      resolvedUrl === undefined
+        ? undefined
+        : readFetchOperation({ url: resolvedUrl, responseType: 'arraybuffer' }).request;
+    return this._enqueue(
+      'weatherExchange',
+      wireOptions,
+      undefined,
+      undefined,
+      request,
+      signal,
+      readRequestPriority(priority)
+    ) as ResourceOperation<WeatherExchangeEndpoint>;
+  }
+  /**
    * Schedule one synchronous GPU preparation under the existing bounded result budget, outside active frames.
    * @param options Stable execute callback and optional finite nonnegative cost estimate in milliseconds.
    * @returns Cancellable local operation; cancellation retains its reserved slot until the real queue settles it.
@@ -996,7 +1037,8 @@ export class ResourceClient {
           : this._serverAdmission.reference(request?.url),
       control:
         (kind === 'cache' && (options as CacheCommand).action !== 'request') ||
-        (kind === 'nativeStream' && _nativeStreamControl(options as NativeStreamRequest)),
+        (kind === 'nativeStream' && _nativeStreamControl(options as NativeStreamRequest)) ||
+        (kind === 'weatherExchange' && (options as WeatherExchangeDecodeRequest).action === 'clearCache'),
       priority,
       admissionIndex: -1,
       worstIndex: -1,
@@ -1666,7 +1708,13 @@ export class ResourceClient {
       item.kind === 'nativeStream' &&
       ((item.options as NativeStreamRequest).action === 'preparePages' ||
         (item.options as NativeStreamRequest).action === 'pickFeature');
-    if (item.kind === 'fetch' || item.kind === 'cache' || isPreparedPages || item.kind === 'mzttFine') {
+    if (
+      item.kind === 'fetch' ||
+      item.kind === 'cache' ||
+      item.kind === 'weatherExchange' ||
+      isPreparedPages ||
+      item.kind === 'mzttFine'
+    ) {
       this._finish(item);
       return;
     }

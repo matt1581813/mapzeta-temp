@@ -63,6 +63,15 @@ import {
   ENCODED_IMAGE_OPACITY_HEADER_BYTES,
   isEncodedImageOpaque,
 } from '../shared/data/encodedImageOpacity.js';
+import {
+  collectWeatherExchangeTransferables,
+  readWeatherExchangeRequest,
+} from '../shared/wind/WeatherExchangeProtocol.js';
+import type {
+  WeatherExchangeDecodeRequest,
+  WeatherExchangeEndpoint,
+} from '../shared/wind/WeatherExchangeProtocol.js';
+import { WeatherExchangeLoader } from './loaders/wind/WeatherExchangeLoader.js';
 
 /** Native Worker lifetime/error boundary; no renderer or main-thread resource implementation is substituted. */
 export interface ResourceWorkerHost {
@@ -142,8 +151,15 @@ interface MzttJob {
   readonly options: MzttReadRequest;
   readonly controller: AbortController;
 }
+interface WeatherExchangeJob {
+  readonly id: number;
+  readonly operation: 'weatherExchange';
+  readonly options: WeatherExchangeDecodeRequest;
+  readonly controller: AbortController;
+}
 type Job =
   | MzttJob
+  | WeatherExchangeJob
   | {
       readonly id: number;
       readonly operation: 'mzttFine';
@@ -180,6 +196,7 @@ export class ResourceWorkerRuntime {
   });
   private readonly _mzttRoutes = new WeakMap<ArrayBuffer, NativeRootCatalog>();
   private readonly _terrainRgb = new TerrainRgbMeshLoader();
+  private readonly _weatherExchange = new WeatherExchangeLoader();
   private readonly _nativePages: NativePageStore;
   private readonly _rigidBody: RigidBodySessionManager;
 
@@ -238,6 +255,7 @@ export class ResourceWorkerRuntime {
     this._cache = undefined;
     this._tiles.destroy();
     this._terrainRgb.destroy();
+    this._weatherExchange.clear();
     this._nativePages.destroy();
     this._rigidBody.destroy();
     if (this._port !== undefined) {
@@ -406,6 +424,13 @@ export class ResourceWorkerRuntime {
             options: readTerrainFillRequest(command.options),
             controller,
           };
+        } else if (command.operation === 'weatherExchange') {
+          job = {
+            id: command.id,
+            operation: 'weatherExchange',
+            options: readWeatherExchangeRequest(command.options),
+            controller,
+          };
         } else {
           let request: FetchRequest;
           let bitmap: BitmapOptions | undefined;
@@ -495,6 +520,8 @@ export class ResourceWorkerRuntime {
           : mesh;
       } else if (job.operation === 'cache') {
         value = await this._executeCache(job);
+      } else if (job.operation === 'weatherExchange') {
+        value = await this._weatherExchange.execute(job.options, job.controller.signal);
       } else {
         value = await executeFetchRequest(job.request);
       }
@@ -617,11 +644,13 @@ export class ResourceWorkerRuntime {
                                   ? _ellipsoidTransfers(value as EllipsoidTileData)
                                   : job.operation === 'terrainFill' || job.operation === 'terrainRgb'
                                     ? _fillTransfers(value as TerrainMeshData)
-                                    : job.operation === 'image'
-                                      ? [value as ImageBitmap]
-                                      : body instanceof ArrayBuffer
-                                        ? [body]
-                                        : [];
+                                    : job.operation === 'weatherExchange'
+                                      ? collectWeatherExchangeTransferables(value as WeatherExchangeEndpoint)
+                                      : job.operation === 'image'
+                                        ? [value as ImageBitmap]
+                                        : body instanceof ArrayBuffer
+                                          ? [body]
+                                          : [];
       try {
         this._port!.postMessage(
           job.operation === 'image'

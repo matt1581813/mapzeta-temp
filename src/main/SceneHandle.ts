@@ -1,4 +1,5 @@
 import { WeatherHandle } from './WeatherHandle.js';
+import { WindHandle } from './WindHandle.js';
 import { validateCloudPipeline } from '../shared/volume/Clouds.js';
 import type { EnvironmentConfigurationSnapshot } from '../shared/environment/EnvironmentConfiguration.js';
 import type { SceneSnapshot } from '../shared/protocol/SceneProtocol.js';
@@ -61,6 +62,7 @@ export class SceneHandle {
   readonly destruction: DestructionWorldHandle;
   readonly globe: GlobeHandle;
   readonly weather: WeatherHandle;
+  readonly wind: WindHandle;
   readonly imageryLayers: ImageryLayerCollectionHandle;
   readonly resourceCache: ResourceCacheHandle;
   private readonly _bridge: SceneWorkerClient;
@@ -95,6 +97,7 @@ export class SceneHandle {
     );
     this.globe = new GlobeHandle(bridge);
     this.weather = new WeatherHandle(bridge);
+    this.wind = new WindHandle(bridge);
     this.imageryLayers = new ImageryLayerCollectionHandle(bridge, this.resourceCache);
     this.frameTasks = new FrameTaskBinding(new SceneTaskHost(this, bridge), clock);
   }
@@ -232,6 +235,7 @@ export class SceneHandle {
     this._bridge.removeEventListener('antiAliasingState', this._onAntiAliasingState);
     this.frameTasks.destroy();
     this.weather.destroy();
+    this.wind.destroy();
     this.destruction.destroy();
     this.materialPhysics.destroy();
     this.models.destroy();

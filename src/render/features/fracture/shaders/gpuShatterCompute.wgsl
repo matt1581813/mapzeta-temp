@@ -369,6 +369,16 @@ fn stepShatterShards(@builtin(global_invocation_id) gid: vec3u) {
         }
       }
 
+      // Optional SceneWindHub @group(1) aerodynamic coupling (0 storage buffers; no-op when unattached/off/solid).
+      let sceneWind = gsEvalSceneWindEnu(pos, basis);
+      if (sceneWind.w > 0.5) {
+        let relWind = sceneWind.xyz - vel;
+        let relSpd = length(relWind);
+        let windDragAcc = relWind * ((0.22 + 0.018 * relSpd) * dragScale * aeroMassFactor);
+        acc = acc + windDragAcc;
+        angVel = angVel + cross(relWind, vec3f(hRand.x, hRand.y, hRand.z)) * (0.045 * aeroMassFactor * fixedDt);
+      }
+
       vel = vel + acc * fixedDt;
 
       // Thin glass shards experience balanced aerodynamic drag so outer centrifugal plumes arc smoothly wide.

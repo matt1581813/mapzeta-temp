@@ -34,6 +34,7 @@ interface OperationResult {
     | undefined;
   readonly batchFracture?:
     import('../../shared/destruction/DestructionVolumeProtocol.js').BatchFractureVolumeResult | undefined;
+  readonly wind?: import('../../shared/wind/WindFieldProtocol.js').SceneWindRuntimeSnapshot | undefined;
 }
 
 /** One explicit API operation awaiting its Worker response. */
@@ -151,6 +152,31 @@ export class SceneWorkerClient extends EventTarget {
       throw new Error('Worker batch fracture response is missing.');
     }
     return result.batchFracture;
+  }
+
+  /** Configure SceneWindHub mode, obstacles, vortex, and visualization in Scene Worker. */
+  async configureWind(
+    configuration: import('../../shared/wind/WindFieldProtocol.js').WindFieldConfiguration
+  ): Promise<import('../../shared/wind/WindFieldProtocol.js').SceneWindRuntimeSnapshot> {
+    const result = await this._request({ type: 'configureWind', configuration }, []);
+    if (result.wind === undefined) {
+      throw new Error('Worker wind response is missing its state.');
+    }
+    return result.wind;
+  }
+
+  /** Inspect live SceneWindHub mode, solver readiness/sleep state, and dispatch counters. */
+  async inspectWind(): Promise<import('../../shared/wind/WindFieldProtocol.js').SceneWindRuntimeSnapshot> {
+    const result = await this._request({ type: 'inspectWind' }, []);
+    if (result.wind === undefined) {
+      throw new Error('Worker wind inspect response is missing its state.');
+    }
+    return result.wind;
+  }
+
+  /** Reset 3D wind streamline trail history cleanly in Scene Worker. */
+  async resetWindStreamlines(): Promise<void> {
+    await this._request({ type: 'resetWindStreamlines' }, []);
   }
 
   requestModel(
@@ -430,6 +456,7 @@ export class SceneWorkerClient extends EventTarget {
           fractures: reply.fractures,
           spatialFeatures: reply.spatialFeatures,
           batchFracture: reply.batchFracture,
+          wind: reply.wind,
         });
       }
     } catch (error) {

@@ -360,3 +360,17 @@ export type { AntiAliasingState } from './shared/postProcess/AntiAliasingState.j
 
 export { WeatherHandle } from './main/WeatherHandle.js';
 export type * from './shared/weather/WeatherTypes.js';
+export { WindHandle } from './main/WindHandle.js';
+export type {
+  WindPublicationMode,
+  WindQualityTier,
+  WindObstacleBox,
+  WindVisualizationConfig,
+  NormalizedWindVisualizationConfig,
+  CustomWindConfig,
+  CycloneSource,
+  LocalVortexSource,
+  WindFieldConfiguration,
+  NormalizedWindFieldConfiguration,
+  SceneWindRuntimeSnapshot,
+} from './shared/wind/WindFieldProtocol.js';

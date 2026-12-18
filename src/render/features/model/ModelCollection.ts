@@ -39,6 +39,7 @@ import type { NaniteSurfacePhase, SceneGeometryWork } from '../../pipeline/contr
 import type { OcclusionPass } from '../occlusion/OcclusionPass.js';
 import { NativeGlassOit } from '../virtualGeometry/NativeGlassOit.js';
 import { GpuShatterPass, MASS_DESTRUCTION_UNIFORM_BYTES } from '../fracture/GpuShatterPass.js';
+import type { SceneWindHub } from '../wind/SceneWindHub.js';
 import type { SceneDepthSnapshot } from '../../pipeline/contracts/SceneDepth.js';
 import { BoundingSphere, Cartesian3, Ellipsoid, Matrix4 } from '@cesium/core';
 import type {
@@ -61,11 +62,7 @@ import type { TemporalGeometry } from '../temporalReconstruction/TemporalGeometr
 import { NaniteLoaderGroup } from '../../resources/NaniteLoaderGroup.js';
 import { defaultAssetLoaderGroup, type AssetLoaderGroup } from '../../../shared/assets/AssetLoaderOptions.js';
 import type { NaniteUnifiedRuntime } from '../virtualGeometry/unified/NaniteUnifiedRuntime.js';
-import {
-  createModelSnapshot,
-  type ModelInstance,
-  type MzttInstance,
-} from './ModelCollectionTypes.js';
+import { createModelSnapshot, type ModelInstance, type MzttInstance } from './ModelCollectionTypes.js';
 import { ModelLoaderCoordinator } from './ModelLoaderCoordinator.js';
 
 /** Static glTF and streamed unified Nanite MZTT models share the Scene Worker and original surface submission. */
@@ -98,6 +95,7 @@ export class ModelCollection implements SceneGeometryWork {
   private readonly _rigidBodyClient: RigidBodySimulationClient;
   private readonly _fractureRuntime: FeatureFractureRuntime;
   private _gpuShatterPass: GpuShatterPass | undefined;
+  private _windHub: SceneWindHub | undefined;
   private readonly _destruction: ModelDestructionCoordinator;
   private readonly _loader: ModelLoaderCoordinator;
   private _geometryWorkRegistered = false;
@@ -1043,6 +1041,7 @@ export class ModelCollection implements SceneGeometryWork {
       options.id.startsWith('mass-destruction:');
     if (wantsGpuShatter) {
       this._gpuShatterPass ??= new GpuShatterPass(this._backend);
+      this._gpuShatterPass.setWindHub(this._windHub);
       this._gpuShatterPass.clear();
       const spawnBuf = this._gpuShatterPass.ensureReady();
       this._destruction.syncGpuShatterMaterialTable();
@@ -1217,6 +1216,12 @@ export class ModelCollection implements SceneGeometryWork {
       dispatchCount: 0,
       refitCount: 0,
     });
+  }
+
+  /** Bind or detach the authoritative SceneWindHub so GPU shatter shards sample `@group(1)` CFD wind. */
+  setWindHub(hub: SceneWindHub | undefined): void {
+    this._windHub = hub;
+    this._gpuShatterPass?.setWindHub(hub);
   }
 
   /** Inspect live Scene Worker fracture pool, active shards, and auto-sleep status. */
@@ -1800,10 +1805,7 @@ export class ModelCollection implements SceneGeometryWork {
     const spawnBuf = this._gpuShatterPass?.hasActiveSession
       ? this._gpuShatterPass.spawnQueueBuffer
       : undefined;
-    if (
-      this._unifiedAppliedRuntime === runtime &&
-      this._unifiedAppliedProgramId === this._customProgramId
-    ) {
+    if (this._unifiedAppliedRuntime === runtime && this._unifiedAppliedProgramId === this._customProgramId) {
       if (spawnBuf !== undefined) {
         runtime.setShatterSpawnBuffer(spawnBuf);
       }

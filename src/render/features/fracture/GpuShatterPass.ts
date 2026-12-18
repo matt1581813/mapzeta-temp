@@ -12,6 +12,8 @@ import nativeGlassOitInsertCode from '../../gpu/shaderLibrary/nativeGlassOitInse
 import pcgHashCode from '../../gpu/shaderLibrary/pcgHash.wgsl';
 import quaternionCode from '../../gpu/shaderLibrary/quaternion.wgsl';
 import highLowCode from '../../gpu/shaderLibrary/translateHighLowRelativeToEye.wgsl';
+import sceneWindSampleCode from '../../gpu/shaderLibrary/sceneWindSample.wgsl';
+import type { SceneWindHub } from '../wind/SceneWindHub.js';
 import glassCollectCode from '../virtualGeometry/shaders/nativeGlassCollect.wgsl';
 import archLightingCode from '../virtualGeometry/unified/shaders/common/naniteArchLighting.wgsl';
 import gpuShatterCommonCode from './shaders/gpuShatterCommon.wgsl';
@@ -66,6 +68,29 @@ interface GpuShatterReadbackSlot {
   deferredRelease: boolean;
 }
 
+const SHATTER_WIND_STUB_WGSL = /* wgsl */ `
+fn gsEvalSceneWindEnu(_posEnu: vec3f, _basis: EnuBasis) -> vec4f {
+  return vec4f(0.0, 0.0, 0.0, 0.0);
+}
+`;
+
+const SHATTER_WIND_HUB_ADAPTER_WGSL = /* wgsl */ `
+fn gsEvalSceneWindEnu(posEnu: vec3f, basis: EnuBasis) -> vec4f {
+  if (mzWind.windMeta.z == 0u && (mzWind.windMeta.x & 1u) == 0u) {
+    return vec4f(0.0, 0.0, 0.0, 0.0);
+  }
+  let wp = mzWindFromSourceLocal(posEnu);
+  let s = mzSampleSceneWind(wp);
+  let velEnu = vec3f(
+    dot(s.velocityEcefMps, basis.east),
+    dot(s.velocityEcefMps, basis.north),
+    dot(s.velocityEcefMps, basis.up)
+  );
+  return vec4f(velEnu, s.fluidWeight);
+}
+`;
+const SHATTER_WIND_CONSUMER_ID = 'GpuShatterPass';
+
 interface GpuShatterResources {
   readonly device: GPUDevice;
   readonly computeLayout: GPUBindGroupLayout;
@@ -76,6 +101,8 @@ interface GpuShatterResources {
   readonly emptyBindGroup: GPUBindGroup;
   readonly spawnPipeline: GPUComputePipeline;
   readonly stepPipeline: GPUComputePipeline;
+  windStepPipeline: GPUComputePipeline | undefined;
+  windStepLayout: GPUBindGroupLayout | undefined;
   readonly renderVertModule: GPUShaderModule;
   readonly glassCollectModule: GPUShaderModule;
   readonly streamlineModule: GPUShaderModule;
@@ -262,6 +289,7 @@ export function buildSharpGlassShardTemplates(): Float32Array {
 export class GpuShatterPass {
   private readonly _manager: GpuBufferManager;
   private _gpu: GpuShatterResources | undefined;
+  private _windHub: SceneWindHub | undefined;
   private _destroyed = false;
   private _hasSession = false;
   private _needsClear = false;
@@ -304,6 +332,19 @@ export class GpuShatterPass {
 
   get spawnQueueBuffer(): GPUBuffer | undefined {
     return this._gpu?.spawnQueue.resource.resource ?? undefined;
+  }
+
+  /** Attach or detach the Scene-Worker `SceneWindHub` for `@group(1)` aerodynamic shard coupling (0 extra storage buffers). */
+  setWindHub(windHub: SceneWindHub | undefined): void {
+    if (this._windHub === windHub) {
+      return;
+    }
+    this._windHub?.releaseConsumerBinding(SHATTER_WIND_CONSUMER_ID);
+    this._windHub = windHub;
+    if (this._gpu !== undefined) {
+      this._gpu.windStepPipeline = undefined;
+      this._gpu.windStepLayout = undefined;
+    }
   }
 
   getStats(): GpuShatterStats {
@@ -573,13 +614,48 @@ export class GpuShatterPass {
     encoder.clearBuffer(gpu.poolHeader.resource.resource!, 8, 8);
     encoder.clearBuffer(gpu.indirectArgs.resource.resource!, 4, 4);
 
+    const windHub = this._windHub;
+    const useSceneWind = windHub !== undefined && !windHub.destroyed && windHub.configuration.enabled;
+    let windBindGroup: GPUBindGroup | undefined;
+    let activeStepPipeline = gpu.stepPipeline;
+    if (useSceneWind) {
+      const originEcef = simFrame.originEcef ?? windHub.configuration.anchorEcef;
+      let axisX: readonly [number, number, number] = [1, 0, 0];
+      let axisY: readonly [number, number, number] = [0, 1, 0];
+      let axisZ: readonly [number, number, number] = [0, 0, 1];
+      if (simFrame.originEcef !== undefined) {
+        extractOrthonormalEnuBasis(
+          simFrame.originEcef,
+          this._tmpEast,
+          this._tmpNorth,
+          this._tmpUp,
+          this._tmpOrigin,
+          this._tmpEnu
+        );
+        axisX = [this._tmpEast.x, this._tmpEast.y, this._tmpEast.z];
+        axisY = [this._tmpNorth.x, this._tmpNorth.y, this._tmpNorth.z];
+        axisZ = [this._tmpUp.x, this._tmpUp.y, this._tmpUp.z];
+      }
+      const windBinding = windHub.writeConsumerUniform(SHATTER_WIND_CONSUMER_ID, 'compute', {
+        originEcef,
+        axisX,
+        axisY,
+        axisZ,
+      });
+      windBindGroup = windBinding.bindGroup;
+      activeStepPipeline = this._getWindStepPipeline(gpu, windBinding.bindGroupLayout);
+    }
+
     const pass = encoder.beginComputePass({ label: 'gpuShatter.spawnAndStep' });
     pass.setBindGroup(0, gpu.computeBindGroup);
     if (simFrame.didStepThisFrame) {
       pass.setPipeline(gpu.spawnPipeline);
       pass.dispatchWorkgroups(SPAWN_QUEUE_CAPACITY / 64, 1, 1);
     }
-    pass.setPipeline(gpu.stepPipeline);
+    if (windBindGroup !== undefined) {
+      pass.setBindGroup(1, windBindGroup);
+    }
+    pass.setPipeline(activeStepPipeline);
     pass.dispatchWorkgroups(GPU_SHATTER_MAX_SHARDS / 64, 1, 1);
     pass.end();
 
@@ -652,6 +728,8 @@ export class GpuShatterPass {
     }
     this._destroyed = true;
     this._hasSession = false;
+    this._windHub?.releaseConsumerBinding(SHATTER_WIND_CONSUMER_ID);
+    this._windHub = undefined;
     this._generation++;
     const gpu = this._gpu;
     this._gpu = undefined;
@@ -772,7 +850,7 @@ export class GpuShatterPass {
     });
     const computeModule = device.createShaderModule({
       label: 'gpuShatter.compute',
-      code: `${pcgHashCode}\n${quaternionCode}\n${gpuShatterCommonCode}\n${computeCode}`,
+      code: `${pcgHashCode}\n${quaternionCode}\n${gpuShatterCommonCode}\n${computeCode}\n${SHATTER_WIND_STUB_WGSL}`,
     });
     const spawnPipeline = device.createComputePipeline({
       label: 'gpuShatter.spawnPipeline',
@@ -906,6 +984,8 @@ export class GpuShatterPass {
       emptyBindGroup,
       spawnPipeline,
       stepPipeline,
+      windStepPipeline: undefined,
+      windStepLayout: undefined,
       renderVertModule,
       glassCollectModule,
       streamlineModule,
@@ -956,6 +1036,28 @@ export class GpuShatterPass {
       primitive: { topology: 'triangle-strip', cullMode: 'none' },
     });
     gpu.streamlinePipelines.set(colorFormat, pipeline);
+    return pipeline;
+  }
+
+  private _getWindStepPipeline(gpu: GpuShatterResources, windBgl: GPUBindGroupLayout): GPUComputePipeline {
+    if (gpu.windStepPipeline !== undefined && gpu.windStepLayout === windBgl) {
+      return gpu.windStepPipeline;
+    }
+    const windPipelineLayout = gpu.device.createPipelineLayout({
+      label: 'gpuShatter.windComputePipelineLayout',
+      bindGroupLayouts: [gpu.computeLayout, windBgl],
+    });
+    const windComputeModule = gpu.device.createShaderModule({
+      label: 'gpuShatter.windCompute',
+      code: `${pcgHashCode}\n${quaternionCode}\n${gpuShatterCommonCode}\n${sceneWindSampleCode}\n${computeCode}\n${SHATTER_WIND_HUB_ADAPTER_WGSL}`,
+    });
+    const pipeline = gpu.device.createComputePipeline({
+      label: 'gpuShatter.windStepPipeline',
+      layout: windPipelineLayout,
+      compute: { module: windComputeModule, entryPoint: 'stepShatterShards' },
+    });
+    gpu.windStepPipeline = pipeline;
+    gpu.windStepLayout = windBgl;
     return pipeline;
   }
 

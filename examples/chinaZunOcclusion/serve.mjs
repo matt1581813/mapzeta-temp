@@ -60,6 +60,9 @@ async function main() {
     ['/glass-tornado', resolve(project, 'examples/glassTornadoDemo/index.html')],
     ['/glass-tornado/', resolve(project, 'examples/glassTornadoDemo/index.html')],
     ['/glass-tornado/main.js', resolve(project, 'examples/glassTornadoDemo/main.js')],
+    ['/wind-cfd', resolve(project, 'examples/chinaZunWindDemo/index.html')],
+    ['/wind-cfd/', resolve(project, 'examples/chinaZunWindDemo/index.html')],
+    ['/wind-cfd/main.js', resolve(project, 'examples/chinaZunWindDemo/main.js')],
     ['/decoder.mjs', resolve(project, 'src/resource/codecs/meshopt/meshopt_decoder.mjs')],
   ]);
   const server = createServer(async (request, response) => {
