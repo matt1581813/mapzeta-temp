@@ -26,6 +26,7 @@ async function main() {
   }
   const params = new URLSearchParams(location.search);
   const showGlobe = params.get('globe') !== '0';
+  const enableCache = params.get('cache') !== '0';
   const viewer = await Viewer.create('stage', {
     width: innerWidth,
     height: innerHeight,
@@ -40,7 +41,28 @@ async function main() {
       unreal: { exposure: { physicalCamera: false, compensation: 0 } },
     },
     antiAliasingConfiguration: { mode: 'taa' },
+    ...(enableCache
+      ? {
+          resourceCache: {
+            applicationId: 'mapzeta-china-zun-demo',
+            partitionId: 'default',
+            enabled: true,
+            ttlMs: 86400000,
+            maxBytes: 1 << 30,
+            maxEntries: 65536,
+            maxEntryBytes: 32 << 20,
+          },
+        }
+      : {}),
   });
+  const modelCachePolicy = enableCache
+    ? await viewer.scene.resourceCache.createCachePolicy({
+        id: 'china-zun-9',
+        category: 'model',
+        authPartition: 'public',
+        contentRevision: 'v1',
+      })
+    : undefined;
   const hud = attachDrawHud(viewer, document.body);
   const stylePanel = attachStylePanel(
     viewer,
@@ -57,6 +79,7 @@ async function main() {
     status.textContent = '加载 ' + section;
     const model = await viewer.scene.models.add({
       ...modelOptions,
+      ...(modelCachePolicy === undefined ? {} : { cache: modelCachePolicy }),
       materialPhysics: {
         translucent: 'glass',
         opaque: 'reinforcedConcrete',
@@ -128,7 +151,10 @@ async function main() {
     hud.setLabel(selected.textContent + (baseline ? ' · 相机 20 Hz' : ''));
     for (const button of buttons) button.setAttribute('aria-pressed', String(button === selected));
     if (mode === 'still') {
-      if (lastPose) void viewer.camera.setView(lastPose).catch((error) => { status.textContent = String(error); });
+      if (lastPose)
+        void viewer.camera.setView(lastPose).catch((error) => {
+          status.textContent = String(error);
+        });
       lastPose = undefined;
       return;
     }
@@ -155,7 +181,10 @@ async function main() {
       if (motionRevision !== revision) return;
       if (baseline) {
         const next = Math.max(step + 1, Math.ceil((performance.now() - start) / 50));
-        timer = setTimeout(() => void move(start + next * 50), Math.max(0, start + next * 50 - performance.now()));
+        timer = setTimeout(
+          () => void move(start + next * 50),
+          Math.max(0, start + next * 50 - performance.now())
+        );
       } else {
         animation = requestAnimationFrame(move);
       }

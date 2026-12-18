@@ -76,7 +76,12 @@ describe('Resource/IndexedBlobStore transactional usage', function () {
       self.addEventListener('error', recordError);
       try {
         await store.configure({ enabled: true });
-        await store.register({ sourceId: 'source', authPartition: 'public', contentRevision: '1', enabled: true });
+        await store.register({
+          sourceId: 'source',
+          authPartition: 'public',
+          contentRevision: '1',
+          enabled: true,
+        });
         await write(store, 'root', 'old');
         const { ticket } = await store.read('source', 'root', 1000);
         if (phase === 'body written') {
@@ -386,6 +391,208 @@ describe('Resource/IndexedBlobStore transactional usage', function () {
     } finally {
       a.close();
       b.close();
+    }
+  });
+
+  it('falls back to lock-scoped exclusive OPFS when readwrite-unsafe is unavailable and stays multi-connection safe', async function () {
+    const proto = FileSystemFileHandle.prototype;
+    const originalCreate = proto.createSyncAccessHandle;
+    if (typeof originalCreate !== 'function') {
+      pending('OPFS sync access handles are unavailable in this runtime.');
+      return;
+    }
+    const name = 'mapzeta-exclusive-opfs-' + crypto.randomUUID();
+    // Emulate Safari 15.2+ / Firefox 111+ / Chromium 108-120 where mode: 'readwrite-unsafe' is rejected.
+    spyOn(proto, 'createSyncAccessHandle').and.callFake(function (options) {
+      if (options?.mode === 'readwrite-unsafe') {
+        return Promise.reject(new TypeError('Unsupported sync access handle mode.'));
+      }
+      return originalCreate.call(this);
+    });
+    const a = new IndexedBlobStore({ name });
+    const b = new IndexedBlobStore({ name });
+    try {
+      await a.configure({ enabled: true });
+      await a.register({
+        sourceId: 'source',
+        authPartition: 'public',
+        contentRevision: '1',
+        enabled: true,
+        category: 'model',
+      });
+      const [modelA, modelB] = await Promise.all([
+        a.registerModel('source', 'https://example.test/exclusive/tile.mztt', 'v1'),
+        b.registerModel('source', 'https://example.test/exclusive/tile.mztt', 'v1'),
+      ]);
+      const reads = await Promise.all(
+        Array.from({ length: 16 }, (_, i) => a.readModelBlock('source', modelA, `page/${i}`, '', 1000))
+      );
+      const written = await Promise.all(
+        reads.map((r, i) => a.put(r.ticket, payload(`exclusive-block-${i}`)))
+      );
+      expect(written.every(Boolean)).toBeTrue();
+      expect(a._opfsMode).toBe('exclusive-scoped');
+      expect(a._database.version).toBe(6);
+
+      // Peer connection reads all 16 blocks concurrently through exclusive-scoped OPFS without lock errors.
+      const peerHits = await Promise.all(
+        Array.from({ length: 16 }, (_, i) => b.readModelBlock('source', modelB, `page/${i}`, '', 1001, true))
+      );
+      expect(b._opfsMode).toBe('exclusive-scoped');
+      for (let i = 0; i < 16; i++) {
+        expect(peerHits[i].fresh).toBeTrue();
+        expect(peerHits[i].entry.packFile).toBe('partition.pack');
+        expect(new TextDecoder().decode(peerHits[i].entry.blob)).toBe(`exclusive-block-${i}`);
+      }
+
+      // Cross-connection write + invalidation stay coherent under exclusive-scoped handles.
+      const extra = await b.readModelBlock('source', modelB, 'page/extra', '', 1002);
+      expect(await b.put(extra.ticket, payload('from-peer'))).toBeTrue();
+      const seenByA = await a.readModelBlock('source', modelA, 'page/extra', '', 1003, true);
+      expect(seenByA.fresh).toBeTrue();
+      expect(new TextDecoder().decode(seenByA.entry.blob)).toBe('from-peer');
+    } finally {
+      a.close();
+      b.close();
+    }
+  });
+
+  it('coalesces concurrent model-block puts into one transaction with isolated per-item abort, fence and LRU eviction', async function () {
+    const name = 'mapzeta-batch-put-' + crypto.randomUUID();
+    const store = new IndexedBlobStore({ name });
+    try {
+      await store.configure({ enabled: true });
+      await store.register({
+        sourceId: 'source',
+        authPartition: 'public',
+        contentRevision: '1',
+        enabled: true,
+        category: 'model',
+      });
+      const model = await store.registerModel('source', 'https://example.test/batch/tile.mztt', 'v1');
+      const reads = await Promise.all(
+        Array.from({ length: 24 }, (_, i) => store.readModelBlock('source', model, `b/${i}`, '', 1000))
+      );
+
+      const rawTxSpy = spyOn(store, '_rawTransaction').and.callThrough();
+      const results = await store.putBatch(
+        reads.map((r, i) => ({ ticket: r.ticket, entry: payload(`chunk-${i.toString().padStart(2, '0')}`) }))
+      );
+      expect(results.every(Boolean)).toBeTrue();
+      const readwriteCalls = rawTxSpy.calls.allArgs().filter(([, mode]) => mode === 'readwrite');
+      expect(readwriteCalls.length).toBe(1);
+
+      const verify = await Promise.all(
+        Array.from({ length: 24 }, (_, i) => store.readModelBlock('source', model, `b/${i}`, '', 1001, true))
+      );
+      for (let i = 0; i < 24; i++) {
+        expect(verify[i].fresh).toBeTrue();
+        expect(new TextDecoder().decode(verify[i].entry.blob)).toBe(`chunk-${i.toString().padStart(2, '0')}`);
+      }
+
+      // Isolated per-item abort and stale ticket inside one batch must not poison valid siblings.
+      const mixedReads = await Promise.all(
+        Array.from({ length: 5 }, (_, i) => store.readModelBlock('source', model, `mix/${i}`, '', 1000))
+      );
+      await store.invalidate({ sourceId: 'source', keys: [mixedReads[1].ticket.key] });
+      const aborted = new AbortController();
+      aborted.abort();
+      const settled = await Promise.allSettled([
+        store.put(mixedReads[0].ticket, payload('ok-0')),
+        store.put(mixedReads[1].ticket, payload('stale-1')),
+        store.put(mixedReads[2].ticket, payload('abort-2'), aborted.signal),
+        store.put(mixedReads[3].ticket, payload('ok-3')),
+        store.put(mixedReads[4].ticket, payload('ok-4')),
+      ]);
+      expect(settled[0]).toEqual({ status: 'fulfilled', value: true });
+      expect(settled[1]).toEqual({ status: 'fulfilled', value: false });
+      expect(settled[2].status).toBe('rejected');
+      expect(settled[3]).toEqual({ status: 'fulfilled', value: true });
+      expect(settled[4]).toEqual({ status: 'fulfilled', value: true });
+
+      // Over-budget coalesced batch enforces exact expired-first LRU eviction across all items.
+      await store.invalidate({});
+      await store.configure({ enabled: true, maxBytes: 24, maxEntries: 10 });
+      const evictModel = await store.registerModel('source', 'https://example.test/evict/tile.mztt', 'v1');
+      const evictReads = await Promise.all(
+        Array.from({ length: 5 }, (_, i) => store.readModelBlock('source', evictModel, `e/${i}`, '', 1000))
+      );
+      const evictResults = await Promise.all(
+        evictReads.map((r, i) =>
+          store.put(r.ticket, {
+            blob: new Blob([`1234567${i}`]), // 8 bytes each; 5 * 8 = 40 > 24 -> keeps newest 3
+            validatedAt: 1000 + i,
+            expiresAt: 5000 + i,
+            lastAccessAt: 1000 + i,
+          })
+        )
+      );
+      expect(evictResults.every(Boolean)).toBeTrue();
+      expect(await store.stats()).toEqual({ entries: 3, bytes: 24 });
+      expect((await store.readModelBlock('source', evictModel, 'e/0', '', 1010)).entry).toBeUndefined();
+      expect((await store.readModelBlock('source', evictModel, 'e/1', '', 1010)).entry).toBeUndefined();
+      expect((await store.readModelBlock('source', evictModel, 'e/4', '', 1010)).fresh).toBeTrue();
+    } finally {
+      store.close();
+    }
+  });
+
+  it('keeps large 600-block models in the in-memory address snapshot with zero-IDB write-through OPFS reads', async function () {
+    const name = 'mapzeta-large-snapshot-' + crypto.randomUUID();
+    const store = new IndexedBlobStore({ name });
+    try {
+      await store.configure({ enabled: true });
+      await store.register({
+        sourceId: 'source',
+        authPartition: 'public',
+        contentRevision: '1',
+        enabled: true,
+        category: 'model',
+      });
+      const model = await store.registerModel('source', 'https://example.test/large/tile.mztt', 'v1');
+
+      // Populate 600 model blocks (exceeding the old 512-row overflow cliff) in coalesced batches.
+      for (let start = 0; start < 600; start += 32) {
+        const count = Math.min(32, 600 - start);
+        const reads = await Promise.all(
+          Array.from({ length: count }, (_, j) =>
+            store.readModelBlock('source', model, `g/${start + j}`, '', 1000)
+          )
+        );
+        const ok = await store.putBatch(
+          reads.map((r, j) => ({ ticket: r.ticket, entry: payload(`v-${start + j}`) }))
+        );
+        expect(ok.every(Boolean)).toBeTrue();
+      }
+
+      // Prime the revision address snapshot once, then verify subsequent reads hit OPFS with 0 IDB transactions!
+      const prime = await store.readModelBlock('source', model, 'g/0', '', 1001, true);
+      expect(prime.fresh).toBeTrue();
+      expect(store._addressSnapshot?.models.get(model.id)).not.toBe('overflow');
+
+      const txSpy = spyOn(store, '_transaction').and.callThrough();
+      const fastHits = await Promise.all([
+        store.readModelBlock('source', model, 'g/1', '', 1001, true),
+        store.readModelBlock('source', model, 'g/299', '', 1001, true),
+        store.readModelBlock('source', model, 'g/599', '', 1001, true),
+      ]);
+      expect(txSpy.calls.count()).toBe(0);
+      expect(new TextDecoder().decode(fastHits[0].entry.blob)).toBe('v-1');
+      expect(new TextDecoder().decode(fastHits[1].entry.blob)).toBe('v-299');
+      expect(new TextDecoder().decode(fastHits[2].entry.blob)).toBe('v-599');
+
+      // Append 16 more blocks and confirm write-through updates the live snapshot -> still 0 IDB read transactions!
+      const extraReads = await Promise.all(
+        Array.from({ length: 16 }, (_, j) => store.readModelBlock('source', model, `g/${600 + j}`, '', 1002))
+      );
+      await store.putBatch(extraReads.map((r, j) => ({ ticket: r.ticket, entry: payload(`v-${600 + j}`) })));
+      txSpy.calls.reset();
+      const wtHit = await store.readModelBlock('source', model, 'g/615', '', 1003, true);
+      expect(txSpy.calls.count()).toBe(0);
+      expect(wtHit.fresh).toBeTrue();
+      expect(new TextDecoder().decode(wtHit.entry.blob)).toBe('v-615');
+    } finally {
+      store.close();
     }
   });
 });

@@ -114,8 +114,29 @@ const IDB_ONLY_MODE_KEY = 'mztt-idb-only-mode';
 const PARTITION_PACK_FILE = 'partition.pack';
 const REVISION_FILE = 'revision.bin';
 const MAXIMUM_SNAPSHOT_MODELS = 16;
-const MAXIMUM_SNAPSHOT_ROWS_PER_MODEL = 512;
+const MAXIMUM_SNAPSHOT_ROWS_PER_MODEL = 8192;
+const MAXIMUM_SNAPSHOT_TOTAL_ROWS = 32768;
 const MODEL_READ_BATCH_LIMIT = 32;
+const MODEL_PUT_BATCH_LIMIT = 32;
+const MODEL_PUT_BATCH_MAX_BYTES = 8 * 1024 * 1024;
+const EXCLUSIVE_HANDLE_RETRY_COUNT = 6;
+const EXCLUSIVE_HANDLE_RETRY_DELAY_MS = 20;
+
+type OpfsAccessMode = 'unknown' | 'shared-unsafe' | 'exclusive-scoped' | 'unavailable';
+
+export interface BlobCacheBatchPutItem {
+  readonly ticket: StoreTicket;
+  readonly entry: BlobCacheWrite;
+  readonly signal?: AbortSignal;
+}
+
+interface PendingModelPut {
+  readonly ticket: StoreTicket;
+  readonly entry: BlobCacheWrite;
+  readonly signal: AbortSignal | undefined;
+  readonly resolve: (value: boolean) => void;
+  readonly reject: (reason: unknown) => void;
+}
 
 interface DeferredTouchBatch {
   readonly keys: Map<string, number>;
@@ -169,8 +190,9 @@ interface ModelAddressSnapshot {
 }
 
 interface RevisionAddressTable {
-  readonly revision: number;
+  revision: number;
   policy?: BlobCacheControl;
+  totalRows: number;
   readonly models: Map<string, ModelAddressSnapshot | 'overflow'>;
 }
 
@@ -186,6 +208,32 @@ interface PendingModelRead {
 interface PackWriteLocation {
   readonly file: string;
   readonly offset: number;
+}
+
+function isExclusiveFallbackError(error: unknown): boolean {
+  return error instanceof Error && (error.name === 'TypeError' || error.name === 'NotSupportedError');
+}
+
+function isTransientExclusiveLockError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'NoModificationAllowedError';
+}
+
+async function openExclusiveSyncHandleWithRetry(file: SyncCapableFileHandle): Promise<SyncPackHandle> {
+  for (let attempt = 0; attempt < EXCLUSIVE_HANDLE_RETRY_COUNT; attempt++) {
+    try {
+      return await file.createSyncAccessHandle!();
+    } catch (error: unknown) {
+      if (!isTransientExclusiveLockError(error) || attempt === EXCLUSIVE_HANDLE_RETRY_COUNT - 1) {
+        throw error;
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, EXCLUSIVE_HANDLE_RETRY_DELAY_MS));
+    }
+  }
+  throw new Error('Failed to open exclusive OPFS sync access handle.');
+}
+
+function createAbortError(message: string): Error {
+  return typeof DOMException === 'function' ? new DOMException(message, 'AbortError') : new Error(message);
 }
 
 function isOpfsIoUnavailable(error: unknown): boolean {
@@ -247,11 +295,15 @@ export class IndexedBlobStore {
   private _packClosed = false;
   private _packHasHoles = false;
   private _packReplaced = false;
+  private _opfsMode: OpfsAccessMode = 'unknown';
+  private _opfsProbe: Promise<Exclude<OpfsAccessMode, 'unknown'>> | undefined;
   private _revisionOpening: Promise<RevisionFileHandle | undefined> | undefined;
   private _revisionFile: RevisionFileHandle | undefined;
   private _addressSnapshot: RevisionAddressTable | undefined;
   private readonly _pendingModelReads: PendingModelRead[] = [];
   private _modelReadFlushQueued = false;
+  private readonly _pendingModelPuts: PendingModelPut[] = [];
+  private _modelPutDrainScheduled = false;
 
   /**
    * @param options Prepared hashed application/permission partition database name, never credentials or raw source URLs.
@@ -280,6 +332,10 @@ export class IndexedBlobStore {
     return stored === undefined ? IndexedBlobStore.defaults() : { ...IndexedBlobStore.defaults(), ...stored };
   }
 
+  private _isIdbOnly(): boolean {
+    return this._fenceSchema === IDB_ONLY_SCHEMA_VERSION;
+  }
+
   private get _lockName(): string {
     return `mztt-pack-allocator/${this._name}`;
   }
@@ -292,8 +348,195 @@ export class IndexedBlobStore {
       ));
   }
 
-  private _getPackSlot(fileName = PARTITION_PACK_FILE): PackHandleSlot | undefined {
+  /**
+   * @private Probe whether OPFS supports multi-connection readwrite-unsafe handles or standard exclusive sync handles.
+   */
+  private async _ensureOpfsMode(): Promise<Exclude<OpfsAccessMode, 'unknown'>> {
+    if (this._opfsMode !== 'unknown') {
+      return this._opfsMode;
+    }
     if (!opfsSupported() || this._packClosed || this._fenceSchema === IDB_ONLY_SCHEMA_VERSION) {
+      this._opfsMode = 'unavailable';
+      return 'unavailable';
+    }
+    if (this._opfsProbe !== undefined) {
+      return await this._opfsProbe;
+    }
+    const probe = (async (): Promise<Exclude<OpfsAccessMode, 'unknown'>> => {
+      try {
+        const dir = await this._packDirectory();
+        const file = (await dir.getFileHandle(REVISION_FILE, {
+          create: true,
+        })) as unknown as SyncCapableFileHandle;
+        if (typeof file.createSyncAccessHandle !== 'function') {
+          this._opfsMode = 'unavailable';
+          return 'unavailable';
+        }
+        try {
+          const handle = await file.createSyncAccessHandle({ mode: 'readwrite-unsafe' });
+          if (this._packClosed || this._fenceSchema === IDB_ONLY_SCHEMA_VERSION) {
+            handle.close();
+            this._opfsMode = 'unavailable';
+            return 'unavailable';
+          }
+          if (handle.mode === 'readwrite-unsafe') {
+            const bytes = new Uint8Array(8);
+            this._revisionFile = { handle, bytes, view: new DataView(bytes.buffer) };
+            this._revisionOpening = Promise.resolve(this._revisionFile);
+            this._opfsMode = 'shared-unsafe';
+            return 'shared-unsafe';
+          }
+          // Safari 15.2+, Firefox 111+, and Chromium 108-120 ignore the mode option and return an exclusive handle.
+          handle.close();
+          this._opfsMode = 'exclusive-scoped';
+          return 'exclusive-scoped';
+        } catch (error: unknown) {
+          if (isExclusiveFallbackError(error)) {
+            const tryExclusive = async (): Promise<Exclude<OpfsAccessMode, 'unknown'>> => {
+              const probeFile = (await dir.getFileHandle('mode-probe.bin', {
+                create: true,
+              })) as unknown as SyncCapableFileHandle;
+              const handle = await openExclusiveSyncHandleWithRetry(probeFile);
+              handle.close();
+              return this._packClosed || this._isIdbOnly() ? 'unavailable' : 'exclusive-scoped';
+            };
+            try {
+              // Dedicated probe lock + scratch file avoids AB-BA deadlock with callers already holding this._lockName.
+              this._opfsMode = await navigator.locks.request(
+                `${this._lockName}:probe`,
+                { mode: 'exclusive' },
+                tryExclusive
+              );
+              return this._opfsMode;
+            } catch (exclusiveError: unknown) {
+              if (isOpfsIoUnavailable(exclusiveError)) {
+                this._opfsMode = 'unavailable';
+                return 'unavailable';
+              }
+              throw exclusiveError;
+            }
+          }
+          if (isOpfsIoUnavailable(error)) {
+            this._opfsMode = 'unavailable';
+            return 'unavailable';
+          }
+          throw error;
+        }
+      } catch (error: unknown) {
+        if (isOpfsIoUnavailable(error)) {
+          this._opfsMode = 'unavailable';
+          return 'unavailable';
+        }
+        throw error;
+      }
+    })();
+    this._opfsProbe = probe;
+    try {
+      return await probe;
+    } finally {
+      if (this._opfsProbe === probe) {
+        this._opfsProbe = undefined;
+      }
+    }
+  }
+
+  /**
+   * @private Acquire either the persistent shared-unsafe revision handle or a lock-scoped exclusive handle.
+   */
+  private async _acquireRevisionAccess(): Promise<
+    { readonly file: RevisionFileHandle; readonly release: () => void } | undefined
+  > {
+    const mode = await this._ensureOpfsMode();
+    if (mode === 'unavailable' || this._packClosed || this._fenceSchema === IDB_ONLY_SCHEMA_VERSION) {
+      return undefined;
+    }
+    if (mode === 'shared-unsafe') {
+      const file = await this._revisionHandle();
+      return file === undefined ? undefined : { file, release: () => {} };
+    }
+    try {
+      const fileHandle = (await (
+        await this._packDirectory()
+      ).getFileHandle(REVISION_FILE, {
+        create: true,
+      })) as unknown as SyncCapableFileHandle;
+      const handle = await openExclusiveSyncHandleWithRetry(fileHandle);
+      if (this._packClosed || this._isIdbOnly()) {
+        handle.close();
+        return undefined;
+      }
+      const bytes = new Uint8Array(8);
+      const file: RevisionFileHandle = { handle, bytes, view: new DataView(bytes.buffer) };
+      let released = false;
+      return {
+        file,
+        release: () => {
+          if (!released) {
+            released = true;
+            handle.close();
+          }
+        },
+      };
+    } catch (error: unknown) {
+      if (isOpfsIoUnavailable(error)) {
+        return undefined;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * @private Acquire either a persistent shared-unsafe pack handle or a lock-scoped exclusive pack handle.
+   */
+  private async _acquirePackAccess(
+    fileName = PARTITION_PACK_FILE
+  ): Promise<{ readonly handle: SyncPackHandle; readonly release: () => void } | undefined> {
+    const mode = await this._ensureOpfsMode();
+    if (mode === 'unavailable' || this._packClosed || this._fenceSchema === IDB_ONLY_SCHEMA_VERSION) {
+      return undefined;
+    }
+    if (mode === 'shared-unsafe') {
+      const slot = this._getPackSlot(fileName);
+      const handle = slot === undefined ? undefined : await slot.ready;
+      return handle === undefined ? undefined : { handle, release: () => {} };
+    }
+    try {
+      const fileHandle = (await (
+        await this._packDirectory()
+      ).getFileHandle(fileName, {
+        create: true,
+      })) as unknown as SyncCapableFileHandle;
+      const handle = await openExclusiveSyncHandleWithRetry(fileHandle);
+      if (this._packClosed || this._isIdbOnly()) {
+        handle.close();
+        return undefined;
+      }
+      let released = false;
+      return {
+        handle,
+        release: () => {
+          if (!released) {
+            released = true;
+            handle.close();
+          }
+        },
+      };
+    } catch (error: unknown) {
+      if (isOpfsIoUnavailable(error)) {
+        return undefined;
+      }
+      throw error;
+    }
+  }
+
+  private _getPackSlot(fileName = PARTITION_PACK_FILE): PackHandleSlot | undefined {
+    if (
+      !opfsSupported() ||
+      this._packClosed ||
+      this._fenceSchema === IDB_ONLY_SCHEMA_VERSION ||
+      this._opfsMode === 'exclusive-scoped' ||
+      this._opfsMode === 'unavailable'
+    ) {
       return undefined;
     }
     const map = (this._packStreams ??= new Map());
@@ -308,17 +551,17 @@ export class IndexedBlobStore {
     };
     slot.ready = (async () => {
       try {
+        const mode = await this._ensureOpfsMode();
+        if (mode !== 'shared-unsafe' || this._packClosed || this._isIdbOnly()) {
+          return undefined;
+        }
         const file = (await (
           await this._packDirectory()
         ).getFileHandle(fileName, {
           create: true,
         })) as unknown as SyncCapableFileHandle;
         const handle = await file.createSyncAccessHandle!({ mode: 'readwrite-unsafe' });
-        if (
-          this._packClosed ||
-          this._fenceSchema === IDB_ONLY_SCHEMA_VERSION ||
-          handle.mode !== 'readwrite-unsafe'
-        ) {
+        if (this._packClosed || this._isIdbOnly() || handle.mode !== 'readwrite-unsafe') {
           handle.close();
           return undefined;
         }
@@ -337,11 +580,24 @@ export class IndexedBlobStore {
   }
 
   private _revisionHandle(): Promise<RevisionFileHandle | undefined> | undefined {
-    if (!opfsSupported() || this._packClosed || this._fenceSchema === IDB_ONLY_SCHEMA_VERSION) {
+    if (
+      !opfsSupported() ||
+      this._packClosed ||
+      this._fenceSchema === IDB_ONLY_SCHEMA_VERSION ||
+      this._opfsMode === 'exclusive-scoped' ||
+      this._opfsMode === 'unavailable'
+    ) {
       return undefined;
     }
     return (this._revisionOpening ??= (async () => {
       try {
+        const mode = await this._ensureOpfsMode();
+        if (mode !== 'shared-unsafe' || this._packClosed || this._isIdbOnly()) {
+          return undefined;
+        }
+        if (this._revisionFile !== undefined) {
+          return this._revisionFile;
+        }
         const file = (await (
           await this._packDirectory()
         ).getFileHandle(REVISION_FILE, {
@@ -351,11 +607,7 @@ export class IndexedBlobStore {
           return undefined;
         }
         const handle = await file.createSyncAccessHandle({ mode: 'readwrite-unsafe' });
-        if (
-          handle.mode !== 'readwrite-unsafe' ||
-          this._packClosed ||
-          this._fenceSchema === IDB_ONLY_SCHEMA_VERSION
-        ) {
+        if (handle.mode !== 'readwrite-unsafe' || this._packClosed || this._isIdbOnly()) {
           handle.close();
           return undefined;
         }
@@ -373,6 +625,7 @@ export class IndexedBlobStore {
   }
 
   private _closePackHandles(): void {
+    this._opfsProbe = undefined;
     if (this._revisionFile !== undefined) {
       this._revisionFile.handle.close();
       this._revisionFile = undefined;
@@ -474,6 +727,7 @@ export class IndexedBlobStore {
       throw originalError;
     }
     this._fenceSchema = IDB_ONLY_SCHEMA_VERSION;
+    this._opfsMode = 'unavailable';
     this._addressSnapshot = undefined;
     this._closePackHandles();
     this._database = candidate;
@@ -493,6 +747,7 @@ export class IndexedBlobStore {
     // An IDB version bump to v7 with an explicit marker fences every live v6 reader, even when
     // this writer has neither OPFS sync access handles nor Web Locks.
     this._fenceSchema = IDB_ONLY_SCHEMA_VERSION;
+    this._opfsMode = 'unavailable';
     this._addressSnapshot = undefined;
     this._closePackHandles();
     this._database?.close();
@@ -619,39 +874,56 @@ export class IndexedBlobStore {
     mode: IDBTransactionMode,
     action: (tx: IDBTransaction, done: (value: T) => void) => void,
     signal?: AbortSignal,
-    allowClosing = false
+    allowClosing = false,
+    existingRevision?: RevisionFileHandle,
+    onCommittedRevision?: (revision: number) => void
   ): Promise<T> {
     const db = await this._open(allowClosing);
     const hasNumericVersion = typeof db.version === 'number';
-    const file = db.version === FENCED_SCHEMA_VERSION ? await this._revisionHandle() : undefined;
-    if (file !== undefined) {
-      publishRevisionValue(file, 0);
-    } else if (db.version === FENCED_SCHEMA_VERSION) {
-      await this._useIdbOnly();
-    }
-    let revision = 0;
-    const scope = names.includes('control') ? names : [...names, 'control'];
-    const value = await this._rawTransaction<T>(
-      scope,
-      mode,
-      (tx, done) => {
-        if (hasNumericVersion) {
-          const control = tx.objectStore('control');
-          const request = control.get(REVISION_KEY) as IDBRequest<number | undefined>;
-          request.onsuccess = () => {
-            revision = (request.result ?? 0) + 1;
-            control.put(revision, REVISION_KEY);
-          };
+    let acquiredRevision: { readonly file: RevisionFileHandle; readonly release: () => void } | undefined;
+    const file =
+      existingRevision !== undefined
+        ? existingRevision
+        : db.version === FENCED_SCHEMA_VERSION
+          ? (acquiredRevision = await this._acquireRevisionAccess())?.file
+          : undefined;
+    try {
+      if (file !== undefined) {
+        if (existingRevision === undefined) {
+          publishRevisionValue(file, 0);
         }
-        action(tx, done);
-      },
-      signal,
-      allowClosing
-    );
-    if (file !== undefined && !this._packClosed) {
-      publishRevisionValue(file, revision);
+      } else if (db.version === FENCED_SCHEMA_VERSION) {
+        await this._useIdbOnly();
+      }
+      let revision = 0;
+      const scope = names.includes('control') ? names : [...names, 'control'];
+      const value = await this._rawTransaction<T>(
+        scope,
+        mode,
+        (tx, done) => {
+          if (hasNumericVersion) {
+            const control = tx.objectStore('control');
+            const request = control.get(REVISION_KEY) as IDBRequest<number | undefined>;
+            request.onsuccess = () => {
+              revision = (request.result ?? 0) + 1;
+              control.put(revision, REVISION_KEY);
+            };
+          }
+          action(tx, done);
+        },
+        signal,
+        allowClosing
+      );
+      if (file !== undefined && !this._packClosed) {
+        publishRevisionValue(file, revision);
+      }
+      if (revision > 0) {
+        onCommittedRevision?.(revision);
+      }
+      return value;
+    } finally {
+      acquiredRevision?.release();
     }
-    return value;
   }
 
   /**
@@ -1025,7 +1297,8 @@ export class IndexedBlobStore {
     definition: BlobCacheSource | undefined,
     epoch: KeyEpochs | undefined,
     row: Metadata | undefined,
-    bodies?: IDBObjectStore
+    bodies?: IDBObjectStore,
+    scopedPackHandles?: ReadonlyMap<string, SyncPackHandle>
   ): void {
     try {
       const first = waiting[0]!;
@@ -1082,7 +1355,7 @@ export class IndexedBlobStore {
           item.resolve(miss);
           continue;
         }
-        const handle = this._packStreams?.get(row.packFile)?.handle;
+        const handle = scopedPackHandles?.get(row.packFile) ?? this._packStreams?.get(row.packFile)?.handle;
         if (handle === undefined) {
           void this._readPackedWithoutSync(item, { ...miss, entry: row }).then(item.resolve, item.reject);
           continue;
@@ -1261,7 +1534,7 @@ export class IndexedBlobStore {
       const revision = revisionRequest.result ?? 0;
       let table = this._addressSnapshot;
       if (table === undefined || table.revision !== revision) {
-        table = { revision, models: new Map() };
+        table = { revision, totalRows: 0, models: new Map() };
         this._addressSnapshot = table;
       }
       table.policy = IndexedBlobStore._control(controlRequest.result);
@@ -1282,9 +1555,6 @@ export class IndexedBlobStore {
         const rows = meta.getAll(query, MAXIMUM_SNAPSHOT_ROWS_PER_MODEL + 1) as IDBRequest<Metadata[]>;
         rows.onsuccess = () => {
           try {
-            if (table.models.size >= MAXIMUM_SNAPSHOT_MODELS && !table.models.has(model)) {
-              table.models.delete(table.models.keys().next().value!);
-            }
             if (
               epochs.result.length > MAXIMUM_SNAPSHOT_ROWS_PER_MODEL ||
               rows.result.length > MAXIMUM_SNAPSHOT_ROWS_PER_MODEL
@@ -1293,12 +1563,33 @@ export class IndexedBlobStore {
               this._scheduleRangeReads(tx, list, resolveEntry, rejectEntry);
               return;
             }
+            const incomingRows = rows.result.length;
+            while (
+              table.models.size > 0 &&
+              (table.models.size >= MAXIMUM_SNAPSHOT_MODELS ||
+                table.totalRows + incomingRows > MAXIMUM_SNAPSHOT_TOTAL_ROWS)
+            ) {
+              const oldestKey = table.models.keys().next().value!;
+              if (oldestKey === model) {
+                break;
+              }
+              const oldest = table.models.get(oldestKey);
+              table.models.delete(oldestKey);
+              if (oldest !== undefined && oldest !== 'overflow') {
+                table.totalRows = Math.max(0, table.totalRows - oldest.rows.size);
+              }
+            }
             const snapshot: ModelAddressSnapshot = {
               source: source.result,
               epochs: new Map(epochs.result.map((record) => [record.primaryKey, record.value])),
               rows: new Map(rows.result.map((row) => [row.key, row])),
             };
+            const prior = table.models.get(model);
+            if (prior !== undefined && prior !== 'overflow') {
+              table.totalRows = Math.max(0, table.totalRows - prior.rows.size);
+            }
             table.models.set(model, snapshot);
+            table.totalRows += snapshot.rows.size;
             finish(list, snapshot);
           } catch (error: unknown) {
             rejectEntry(list, error);
@@ -1310,7 +1601,8 @@ export class IndexedBlobStore {
 
   private async _authoritativeModelReadBatch(
     batch: readonly PendingModelRead[],
-    metadataFirst = false
+    metadataFirst = false,
+    scopedPackHandles?: ReadonlyMap<string, SyncPackHandle>
   ): Promise<void> {
     const idbItems: PendingModelRead[] = [];
     try {
@@ -1340,7 +1632,8 @@ export class IndexedBlobStore {
               definition,
               epoch,
               row,
-              bodies
+              bodies,
+              scopedPackHandles
             );
           };
           const rejectEntry = (waiting: readonly PendingModelRead[], error: unknown) => {
@@ -1354,7 +1647,7 @@ export class IndexedBlobStore {
       );
       if (idbItems.length > 0) {
         // Re-enter the full transaction under the same allocator lease for mixed/migrated IDB rows.
-        await this._authoritativeModelReadBatch(idbItems);
+        await this._authoritativeModelReadBatch(idbItems, false, scopedPackHandles);
       }
     } catch (error: unknown) {
       for (const item of batch) {
@@ -1366,9 +1659,14 @@ export class IndexedBlobStore {
   private async _readRevisionBatch(batch: readonly PendingModelRead[]): Promise<void> {
     try {
       const db = await this._open();
-      const file = db.version === FENCED_SCHEMA_VERSION ? await this._revisionHandle() : undefined;
+      const opfsMode = db.version === FENCED_SCHEMA_VERSION ? await this._ensureOpfsMode() : 'unavailable';
+      const sharedFile = opfsMode === 'shared-unsafe' ? await this._revisionHandle() : undefined;
       let dirty = false;
-      const read = (): void | Promise<void> => {
+
+      const runRead = async (
+        file: RevisionFileHandle | undefined,
+        scopedPackHandles: ReadonlyMap<string, SyncPackHandle> | undefined
+      ): Promise<void> => {
         const table = this._addressSnapshot;
         if (
           file !== undefined &&
@@ -1386,10 +1684,14 @@ export class IndexedBlobStore {
                 break;
               }
               const row = model.rows.get(item.key);
+              const handle =
+                row?.packFile === undefined
+                  ? undefined
+                  : (scopedPackHandles?.get(row.packFile) ?? this._packStreams?.get(row.packFile)?.handle);
               if (
                 row?.packFile === undefined ||
                 model.source?.sourceId !== item.sourceId ||
-                this._packStreams?.get(row.packFile)?.handle === undefined
+                handle === undefined
               ) {
                 break;
               }
@@ -1397,15 +1699,23 @@ export class IndexedBlobStore {
             }
             if (matched.length === batch.length) {
               for (const [item, model, row] of matched) {
-                this._deliverModelEntry([item], table.policy, model.source, model.epochs.get(item.key), row);
+                this._deliverModelEntry(
+                  [item],
+                  table.policy,
+                  model.source,
+                  model.epochs.get(item.key),
+                  row,
+                  undefined,
+                  scopedPackHandles
+                );
               }
               return;
             }
           }
         }
-        // Hold the shared lease until every slow/fallback body in this batch is materialized.
+        // Hold the allocator lease until every slow/fallback body in this batch is materialized.
         let remaining = batch.length;
-        return new Promise<void>((resolve, reject) => {
+        await new Promise<void>((resolve, reject) => {
           const wrapped: PendingModelRead[] = batch.map((item) => ({
             ...item,
             resolve(value) {
@@ -1432,22 +1742,61 @@ export class IndexedBlobStore {
             file !== undefined &&
               this._fenceSchema !== IDB_ONLY_SCHEMA_VERSION &&
               typeof navigator !== 'undefined' &&
-              navigator.locks !== undefined
+              navigator.locks !== undefined,
+            scopedPackHandles
           ).catch(reject);
         });
       };
 
       if (typeof navigator !== 'undefined' && navigator.locks !== undefined) {
-        await navigator.locks.request(this._lockName, { mode: 'shared' }, read);
+        if (opfsMode === 'exclusive-scoped') {
+          // Exclusive-only OPFS (Safari/Firefox/Chromium 108-120): open one sync handle pair per batch inside the lock.
+          await navigator.locks.request(this._lockName, { mode: 'exclusive' }, async () => {
+            const revAccess = await this._acquireRevisionAccess();
+            const packAccess = await this._acquirePackAccess(PARTITION_PACK_FILE);
+            const scoped = new Map<string, SyncPackHandle>();
+            if (packAccess !== undefined) {
+              scoped.set(PARTITION_PACK_FILE, packAccess.handle);
+            }
+            try {
+              await runRead(revAccess?.file, scoped.size > 0 ? scoped : undefined);
+              if (
+                dirty &&
+                !this._packClosed &&
+                this._fenceSchema !== IDB_ONLY_SCHEMA_VERSION &&
+                revAccess !== undefined &&
+                readRevisionValue(revAccess.file) === 0
+              ) {
+                const revision = await this._rawTransaction<number>(['control'], 'readonly', (tx, done) => {
+                  const request = tx.objectStore('control').get(REVISION_KEY) as IDBRequest<
+                    number | undefined
+                  >;
+                  request.onsuccess = () => done(request.result ?? 0);
+                });
+                if (revision > 0 && !this._packClosed) {
+                  publishRevisionValue(revAccess.file, revision);
+                }
+                dirty = false;
+              }
+            } finally {
+              packAccess?.release();
+              revAccess?.release();
+            }
+          });
+        } else {
+          await navigator.locks.request(this._lockName, { mode: 'shared' }, () =>
+            runRead(sharedFile, undefined)
+          );
+        }
       } else {
-        await read();
+        await runRead(sharedFile, undefined);
       }
 
       if (
         dirty &&
         !this._packClosed &&
         this._fenceSchema !== IDB_ONLY_SCHEMA_VERSION &&
-        file !== undefined &&
+        sharedFile !== undefined &&
         typeof navigator !== 'undefined' &&
         navigator.locks !== undefined
       ) {
@@ -1455,7 +1804,7 @@ export class IndexedBlobStore {
           if (
             this._packClosed ||
             this._fenceSchema === IDB_ONLY_SCHEMA_VERSION ||
-            readRevisionValue(file) !== 0
+            readRevisionValue(sharedFile) !== 0
           ) {
             return;
           }
@@ -1464,7 +1813,7 @@ export class IndexedBlobStore {
             request.onsuccess = () => done(request.result ?? 0);
           });
           if (revision > 0 && !this._packClosed) {
-            publishRevisionValue(file, revision);
+            publishRevisionValue(sharedFile, revision);
           }
         });
       }
@@ -1683,7 +2032,9 @@ export class IndexedBlobStore {
   /**
    * @private Recompute live OPFS pack ranges under the allocator lock and truncate freed trailing space.
    */
-  private async _refreshFreeSpace(): Promise<Map<string, [number, number][]>> {
+  private async _refreshFreeSpace(
+    existingHandles?: ReadonlyMap<string, SyncPackHandle>
+  ): Promise<Map<string, [number, number][]>> {
     const rows = await this._rawTransaction<Metadata[]>(['metadata'], 'readonly', (tx, done) => {
       const request = tx.objectStore('metadata').getAll() as IDBRequest<Metadata[]>;
       request.onsuccess = () => done(request.result);
@@ -1699,32 +2050,90 @@ export class IndexedBlobStore {
         list.push([row.packOffset ?? 0, row.size]);
       }
     }
-    if (this._packStreams === undefined || this._packStreams.size === 0) {
-      await this._getPackSlot(PARTITION_PACK_FILE)?.ready;
+    const mode = await this._ensureOpfsMode();
+    if (mode === 'unavailable') {
+      return ranges;
     }
-    for (const [name, slot] of this._packStreams ?? []) {
-      const handle = await slot.ready;
-      if (handle === undefined) {
-        continue;
+    const fileNames = new Set<string>([PARTITION_PACK_FILE, ...ranges.keys()]);
+    if (this._packStreams !== undefined) {
+      for (const name of this._packStreams.keys()) {
+        fileNames.add(name);
       }
-      const list = (ranges.get(name) ?? []).sort((a, b) => a[0] - b[0]);
-      let end = 0;
-      let hasGap = false;
-      for (const [offset, size] of list) {
-        const aligned = Math.ceil(end / 64) * 64;
-        if (offset > aligned) {
-          hasGap = true;
+    }
+    for (const name of fileNames) {
+      const existing = existingHandles?.get(name);
+      const acquired = existing !== undefined ? undefined : await this._acquirePackAccess(name);
+      const handle = existing ?? acquired?.handle;
+      try {
+        if (handle === undefined) {
+          continue;
         }
-        end = offset + size;
-      }
-      if (handle.getSize() > end) {
-        handle.truncate(end);
-      }
-      if (hasGap) {
-        this._packHasHoles = true;
+        const list = (ranges.get(name) ?? []).sort((a, b) => a[0] - b[0]);
+        let end = 0;
+        let hasGap = false;
+        for (const [offset, size] of list) {
+          const aligned = Math.ceil(end / 64) * 64;
+          if (offset > aligned) {
+            hasGap = true;
+          }
+          end = offset + size;
+        }
+        if (handle.getSize() > end) {
+          handle.truncate(end);
+        }
+        if (hasGap) {
+          this._packHasHoles = true;
+        }
+      } finally {
+        acquired?.release();
       }
     }
     return ranges;
+  }
+
+  /**
+   * @private Write-through update for the in-memory address snapshot after a local commit advances revision by 1.
+   */
+  private _applySnapshotMutation(
+    committedRevision: number,
+    policy: BlobCacheControl | undefined,
+    storedRows: readonly Metadata[],
+    evictedRows: readonly Metadata[]
+  ): void {
+    const table = this._addressSnapshot;
+    if (table === undefined || table.revision !== committedRevision - 1) {
+      return;
+    }
+    if (policy !== undefined) {
+      table.policy = policy;
+    }
+    for (const victim of evictedRows) {
+      const slash = victim.key.indexOf('/');
+      const modelKey = slash >= 0 ? victim.key.slice(0, slash) : victim.key;
+      const snap = table.models.get(modelKey);
+      if (snap !== undefined && snap !== 'overflow' && snap.rows.delete(victim.key)) {
+        table.totalRows = Math.max(0, table.totalRows - 1);
+      }
+    }
+    for (const row of storedRows) {
+      const slash = row.key.indexOf('/');
+      const modelKey = slash >= 0 ? row.key.slice(0, slash) : row.key;
+      const snap = table.models.get(modelKey);
+      if (snap === undefined || snap === 'overflow') {
+        continue;
+      }
+      const had = snap.rows.has(row.key);
+      if (!had && snap.rows.size >= MAXIMUM_SNAPSHOT_ROWS_PER_MODEL) {
+        table.totalRows = Math.max(0, table.totalRows - snap.rows.size);
+        table.models.set(modelKey, 'overflow');
+        continue;
+      }
+      snap.rows.set(row.key, row);
+      if (!had) {
+        table.totalRows++;
+      }
+    }
+    table.revision = committedRevision;
   }
 
   /**
@@ -1735,6 +2144,9 @@ export class IndexedBlobStore {
    * @throws Native storage/abort failure.
    */
   async put(ticket: StoreTicket, entry: BlobCacheWrite, signal?: AbortSignal): Promise<boolean> {
+    if (ticket.key.startsWith('mz:')) {
+      return await this._enqueueModelPut(ticket, entry, signal);
+    }
     const operation = this._putAfter(this._putTail, ticket, entry, signal);
     this._putTail = operation;
     try {
@@ -1745,6 +2157,584 @@ export class IndexedBlobStore {
       }
     }
   }
+
+  /**
+   * Persist multiple entries in coalesced OPFS + IndexedDB batches (1 exclusive lock, 1 flush, 1 transaction per chunk).
+   * @param items Ordered tickets and immutable Blob/HTTP facts to persist.
+   * @returns Per-item admission booleans in input order; rejected/aborted items settle cleanly via individual errors.
+   */
+  async putBatch(items: readonly BlobCacheBatchPutItem[]): Promise<boolean[]> {
+    if (items.length === 0) {
+      return [];
+    }
+    return await Promise.all(items.map((item) => this.put(item.ticket, item.entry, item.signal)));
+  }
+
+  /**
+   * @private Queue concurrent model-block writes so bursts coalesce into 1 OPFS flush and 1 IDB transaction.
+   */
+  private _enqueueModelPut(
+    ticket: StoreTicket,
+    entry: BlobCacheWrite,
+    signal: AbortSignal | undefined
+  ): Promise<boolean> {
+    if (this._closed || this._closing) {
+      return Promise.reject(new Error('Persistent cache store is closed.'));
+    }
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason ?? createAbortError('Persistent cache write aborted.'));
+    }
+    return new Promise<boolean>((resolve, reject) => {
+      this._pendingModelPuts.push({ ticket, entry, signal, resolve, reject });
+      if (!this._modelPutDrainScheduled) {
+        this._modelPutDrainScheduled = true;
+        const previous = this._putTail;
+        const drain = this._drainModelPutsAfter(previous);
+        this._putTail = drain;
+        void drain.finally(() => {
+          if (this._putTail === drain) {
+            this._putTail = undefined;
+          }
+        });
+      }
+    });
+  }
+
+  private async _drainModelPutsAfter(previous: Promise<boolean | void> | undefined): Promise<void> {
+    // Yield one microtask so synchronous bursts of concurrent put() calls coalesce into the first batch.
+    await Promise.resolve();
+    if (previous !== undefined) {
+      try {
+        await previous;
+      } catch {
+        /* Independent failed writes must not poison later model batches. */
+      }
+    }
+    try {
+      while (this._pendingModelPuts.length > 0) {
+        const batch: PendingModelPut[] = [];
+        let bytes = 0;
+        while (this._pendingModelPuts.length > 0 && batch.length < MODEL_PUT_BATCH_LIMIT) {
+          const next = this._pendingModelPuts[0]!;
+          const nextBytes = next.entry.blob.size;
+          if (batch.length > 0 && bytes + nextBytes > MODEL_PUT_BATCH_MAX_BYTES) {
+            break;
+          }
+          batch.push(this._pendingModelPuts.shift()!);
+          bytes += nextBytes;
+        }
+        if (batch.length === 1) {
+          const single = batch[0]!;
+          try {
+            single.resolve(await this._putAfter(undefined, single.ticket, single.entry, single.signal));
+          } catch (error: unknown) {
+            single.reject(error);
+          }
+        } else if (batch.length > 1) {
+          await this._putModelBatch(batch);
+        }
+      }
+    } finally {
+      this._modelPutDrainScheduled = false;
+      if (this._pendingModelPuts.length > 0 && !this._closed && !this._closing) {
+        const followUp = this._drainModelPutsAfter(undefined);
+        this._putTail = followUp;
+        void followUp.finally(() => {
+          if (this._putTail === followUp) {
+            this._putTail = undefined;
+          }
+        });
+      }
+    }
+  }
+
+  /**
+   * @private Persist a coalesced batch of model blocks using a single allocator lock, single OPFS flush, and single IDB transaction.
+   */
+  private async _putModelBatch(batch: readonly PendingModelPut[]): Promise<void> {
+    interface PreparedItem {
+      readonly item: PendingModelPut;
+      readonly body: Uint8Array;
+      packLocation?: PackWriteLocation;
+    }
+
+    const prepared: PreparedItem[] = [];
+    await Promise.all(
+      batch.map(async (item) => {
+        if (this._closed || this._closing) {
+          item.reject(new Error('Persistent cache store is closed.'));
+          return;
+        }
+        if (item.signal?.aborted) {
+          item.reject(item.signal.reason ?? createAbortError('Persistent cache write aborted.'));
+          return;
+        }
+        try {
+          const body = new Uint8Array(await item.entry.blob.arrayBuffer());
+          if (item.signal?.aborted) {
+            item.reject(item.signal.reason ?? createAbortError('Persistent cache write aborted.'));
+            return;
+          }
+          prepared.push({ item, body });
+        } catch (error: unknown) {
+          item.reject(error);
+        }
+      })
+    );
+
+    if (prepared.length === 0) {
+      return;
+    }
+    // Preserve original caller ordering for deterministic replacement/eviction semantics.
+    const order = new Map<PendingModelPut, number>();
+    for (let i = 0; i < batch.length; i++) {
+      order.set(batch[i]!, i);
+    }
+    prepared.sort((a, b) => order.get(a.item)! - order.get(b.item)!);
+
+    if (prepared.length === 1) {
+      const only = prepared[0]!.item;
+      try {
+        only.resolve(await this._putAfter(undefined, only.ticket, only.entry, only.signal));
+      } catch (error: unknown) {
+        only.reject(error);
+      }
+      return;
+    }
+
+    const runBatch = async (ownsAllocator: boolean): Promise<void> => {
+      const active: PreparedItem[] = [];
+      for (const p of prepared) {
+        if (p.item.signal?.aborted) {
+          p.item.reject(p.item.signal.reason ?? createAbortError('Persistent cache write aborted.'));
+        } else {
+          active.push(p);
+        }
+      }
+      if (active.length === 0) {
+        return;
+      }
+
+      const db = await this._open();
+      const canUseOpfs =
+        ownsAllocator &&
+        !this._packClosed &&
+        this._fenceSchema !== IDB_ONLY_SCHEMA_VERSION &&
+        db.version === FENCED_SCHEMA_VERSION &&
+        (await this._ensureOpfsMode()) !== 'unavailable';
+
+      const packAccess = canUseOpfs ? await this._acquirePackAccess(PARTITION_PACK_FILE) : undefined;
+      const revAccess = packAccess !== undefined ? await this._acquireRevisionAccess() : undefined;
+      const packHandle = packAccess !== undefined && revAccess !== undefined ? packAccess.handle : undefined;
+      const priorSize = packHandle !== undefined ? packHandle.getSize() : 0;
+      let anyCommitted = false;
+      let wroteAnyPackBytes = false;
+      let wroteIntoHole = false;
+
+      try {
+        if (packHandle !== undefined && revAccess !== undefined) {
+          publishRevisionValue(revAccess.file, 0);
+          let regions: [number, number][] | undefined;
+          if (this._packHasHoles) {
+            this._packHasHoles = false;
+            const existingMap = new Map<string, SyncPackHandle>([[PARTITION_PACK_FILE, packHandle]]);
+            regions = (await this._refreshFreeSpace(existingMap)).get(PARTITION_PACK_FILE) ?? [];
+            regions.sort((a, b) => a[0] - b[0]);
+          }
+          let tailCursor = packHandle.getSize();
+          for (const p of active) {
+            let at = Math.ceil(tailCursor / 64) * 64;
+            if (regions !== undefined) {
+              let end = 0;
+              let placedInHole = false;
+              for (let idx = 0; idx < regions.length; idx++) {
+                const [start, size] = regions[idx]!;
+                const candidate = Math.ceil(end / 64) * 64;
+                if (candidate + p.body.length <= start) {
+                  at = candidate;
+                  regions.splice(idx, 0, [at, p.body.length]);
+                  placedInHole = true;
+                  wroteIntoHole = true;
+                  break;
+                }
+                end = start + size;
+              }
+              if (!placedInHole) {
+                at = Math.ceil(Math.max(tailCursor, end) / 64) * 64;
+                regions.push([at, p.body.length]);
+                tailCursor = at + p.body.length;
+              }
+            } else {
+              tailCursor = at + p.body.length;
+            }
+            if (packHandle.write(p.body, { at }) !== p.body.length) {
+              throw new Error('Incomplete OPFS batch body write.');
+            }
+            p.packLocation = { file: PARTITION_PACK_FILE, offset: at };
+            wroteAnyPackBytes = true;
+          }
+          // One single fsync for the entire coalesced batch!
+          packHandle.flush();
+        }
+
+        this._packReplaced = false;
+        const batchResult = await this._putBatchInternal(active, ownsAllocator, revAccess?.file);
+        anyCommitted = batchResult.committedCount > 0;
+
+        for (let i = 0; i < active.length; i++) {
+          const outcome = batchResult.outcomes[i]!;
+          if (outcome.aborted) {
+            active[i]!.item.reject(
+              active[i]!.item.signal?.reason ?? createAbortError('Persistent cache write aborted.')
+            );
+          } else {
+            active[i]!.item.resolve(outcome.stored);
+          }
+        }
+
+        const needsReclaim =
+          packHandle !== undefined &&
+          (this._packReplaced || (wroteAnyPackBytes && batchResult.committedCount < active.length));
+        if (needsReclaim) {
+          const existingMap = new Map<string, SyncPackHandle>([[PARTITION_PACK_FILE, packHandle]]);
+          await this._refreshFreeSpace(existingMap);
+        }
+      } catch (error: unknown) {
+        for (const p of active) {
+          p.item.reject(error);
+        }
+      } finally {
+        if (
+          !anyCommitted &&
+          wroteAnyPackBytes &&
+          !wroteIntoHole &&
+          packHandle !== undefined &&
+          !this._packClosed
+        ) {
+          try {
+            packHandle.truncate(priorSize);
+          } catch {
+            /* Best-effort trailing pack cleanup after rolled-back batch. */
+          }
+        }
+        packAccess?.release();
+        revAccess?.release();
+      }
+    };
+
+    if (typeof navigator !== 'undefined' && navigator.locks !== undefined) {
+      await navigator.locks.request(this._lockName, { mode: 'exclusive' }, () => runBatch(true));
+    } else {
+      await runBatch(false);
+    }
+  }
+
+  /**
+   * @private Commit a coalesced batch of entries inside ONE readwrite transaction with per-item epoch and budget checks.
+   */
+  private async _putBatchInternal(
+    items: readonly {
+      readonly item: PendingModelPut;
+      readonly packLocation?: PackWriteLocation;
+    }[],
+    ownsAllocator: boolean,
+    existingRevision: RevisionFileHandle | undefined
+  ): Promise<{
+    readonly outcomes: readonly { readonly stored: boolean; readonly aborted: boolean }[];
+    readonly committedCount: number;
+  }> {
+    let committedPolicy: BlobCacheControl | undefined;
+    let committedRows: Metadata[] = [];
+    let committedVictims: Metadata[] = [];
+
+    const execute = <T>(
+      names: string[],
+      mode: IDBTransactionMode,
+      action: (tx: IDBTransaction, done: (value: T) => void) => void
+    ) =>
+      ownsAllocator
+        ? this._writeUnderAllocator<T>(
+            names,
+            mode,
+            action,
+            undefined,
+            false,
+            existingRevision,
+            (revision) => {
+              this._applySnapshotMutation(revision, committedPolicy, committedRows, committedVictims);
+            }
+          )
+        : this._transaction<T>(names, mode, action);
+
+    return await execute(
+      ['control', 'sources', 'keys', 'metadata', 'bodies', 'usage'],
+      'readwrite',
+      (tx, done) => {
+        const controlReq = tx.objectStore('control').get('global') as IDBRequest<
+          BlobCacheControl | undefined
+        >;
+        const sourcesStore = tx.objectStore('sources');
+        const keysStore = tx.objectStore('keys');
+        const metadataStore = tx.objectStore('metadata');
+        const bodiesStore = tx.objectStore('bodies');
+        const totalsStore = tx.objectStore('usage');
+
+        const sourceReqs = new Map<string, IDBRequest<BlobCacheSource | undefined>>();
+        const keyReqs = new Map<string, IDBRequest<KeyEpochs | undefined>>();
+        const priorReqs = new Map<string, IDBRequest<Metadata | undefined>>();
+        const usageReq = totalsStore.get('global') as IDBRequest<StoredUsage | undefined>;
+
+        for (const entry of items) {
+          const { ticket } = entry.item;
+          if (!sourceReqs.has(ticket.sourceId)) {
+            sourceReqs.set(ticket.sourceId, sourcesStore.get(ticket.sourceId));
+          }
+          if (!keyReqs.has(ticket.key)) {
+            keyReqs.set(ticket.key, keysStore.get(ticket.key));
+          }
+          if (ticket.fallbackBlock !== undefined && !keyReqs.has(ticket.fallbackBlock)) {
+            keyReqs.set(ticket.fallbackBlock, keysStore.get(ticket.fallbackBlock));
+          }
+          if (!priorReqs.has(ticket.key)) {
+            priorReqs.set(ticket.key, metadataStore.get(ticket.key));
+          }
+        }
+
+        let remaining = 2 + sourceReqs.size + keyReqs.size + priorReqs.size;
+        const onAllFetched = (): void => {
+          if (--remaining !== 0) {
+            return;
+          }
+          const control = IndexedBlobStore._control(controlReq.result);
+          committedPolicy = control;
+
+          const outcomes: { stored: boolean; aborted: boolean }[] = new Array(items.length);
+          const acceptedIndices: number[] = [];
+          const acceptedMeta: Metadata[] = [];
+          const acceptedBlobs: Blob[] = [];
+
+          for (let i = 0; i < items.length; i++) {
+            const { item, packLocation } = items[i]!;
+            if (item.signal?.aborted) {
+              outcomes[i] = { stored: false, aborted: true };
+              continue;
+            }
+            const { ticket, entry } = item;
+            const source = sourceReqs.get(ticket.sourceId)!.result;
+            const valid = Boolean(
+              control.enabled &&
+              control.epoch === ticket.controlEpoch &&
+              source?.enabled &&
+              source.epoch === ticket.sourceEpoch &&
+              (source.policyEpoch ?? 0) === ticket.policyEpoch &&
+              keyEpoch(keyReqs.get(ticket.key)!.result, ticket.sourceId) === ticket.keyEpoch &&
+              (ticket.fallbackBlock === undefined ||
+                keyEpoch(keyReqs.get(ticket.fallbackBlock)!.result, ticket.sourceId) === 0)
+            );
+            const size = entry.blob.size;
+            const category = source?.category;
+            const categoryLimit = category === undefined ? undefined : control.categories[category]?.maxBytes;
+            if (
+              !valid ||
+              size > control.maxEntryBytes ||
+              size > control.maxBytes ||
+              control.maxEntries === 0 ||
+              (categoryLimit !== undefined && size > categoryLimit)
+            ) {
+              outcomes[i] = { stored: false, aborted: false };
+              continue;
+            }
+            const { blob, ...facts } = entry;
+            const stored: Metadata = {
+              ...facts,
+              key: ticket.key,
+              sourceId: ticket.sourceId,
+              sourceEpoch: ticket.sourceEpoch,
+              controlEpoch: ticket.controlEpoch,
+              keyEpoch: ticket.keyEpoch,
+              policyEpoch: ticket.policyEpoch,
+              size,
+              ...(category === undefined ? {} : { category }),
+              ...(packLocation === undefined
+                ? {}
+                : { packFile: packLocation.file, packOffset: packLocation.offset }),
+            };
+            outcomes[i] = { stored: true, aborted: false };
+            acceptedIndices.push(i);
+            acceptedMeta.push(stored);
+            acceptedBlobs.push(blob);
+          }
+
+          if (acceptedMeta.length === 0) {
+            done({ outcomes, committedCount: 0 });
+            return;
+          }
+
+          const finishCommit = (
+            finalUsage: StoredUsage,
+            finalRowsToWrite: ReadonlyMap<
+              string,
+              { meta: Metadata; blob: Blob; priorPack: string | undefined }
+            >,
+            victims: readonly Metadata[]
+          ): void => {
+            for (const victim of victims) {
+              if (victim.packFile !== undefined) {
+                this._packReplaced = true;
+              }
+              account(finalUsage, victim, -1);
+              metadataStore.delete(victim.key);
+              bodiesStore.delete(victim.key);
+            }
+            committedRows = [];
+            committedVictims = [...victims];
+            for (const { meta, blob, priorPack } of finalRowsToWrite.values()) {
+              metadataStore.put(meta);
+              committedRows.push(meta);
+              if (meta.packFile === undefined) {
+                bodiesStore.put(blob, meta.key);
+              } else if (priorPack === undefined) {
+                bodiesStore.delete(meta.key);
+              }
+            }
+            totalsStore.put(finalUsage, 'global');
+            done({ outcomes, committedCount: acceptedMeta.length });
+          };
+
+          // Fast path: usage counter is available and the entire accepted batch stays within all limits (0 getAll scans!).
+          const existingUsage = usageReq.result;
+          if (existingUsage !== undefined) {
+            const simulatedUsage: StoredUsage = {
+              entries: existingUsage.entries,
+              bytes: existingUsage.bytes,
+              categories: { ...existingUsage.categories },
+            };
+            const liveRows = new Map<string, { meta: Metadata; blob: Blob; priorPack: string | undefined }>();
+            let replacedPack = false;
+            for (let k = 0; k < acceptedMeta.length; k++) {
+              const stored = acceptedMeta[k]!;
+              const blob = acceptedBlobs[k]!;
+              const prevInBatch = liveRows.get(stored.key);
+              const prev = prevInBatch?.meta ?? priorReqs.get(stored.key)!.result;
+              if (prev !== undefined) {
+                if (prev.packFile !== undefined) {
+                  replacedPack = true;
+                }
+                account(simulatedUsage, prev, -1);
+              }
+              account(simulatedUsage, stored, 1);
+              liveRows.set(stored.key, { meta: stored, blob, priorPack: prev?.packFile });
+            }
+            let withinAllCategories = true;
+            for (const [cat, limit] of Object.entries(control.categories)) {
+              if (
+                limit !== undefined &&
+                (simulatedUsage.categories[cat as CacheCategory] ?? 0) > limit.maxBytes
+              ) {
+                withinAllCategories = false;
+                break;
+              }
+            }
+            if (
+              withinAllCategories &&
+              simulatedUsage.bytes <= control.maxBytes &&
+              simulatedUsage.entries <= control.maxEntries
+            ) {
+              if (replacedPack) {
+                this._packReplaced = true;
+              }
+              finishCommit(simulatedUsage, liveRows, []);
+              return;
+            }
+          }
+
+          // Slow path: over-budget or missing usage total -> load all metadata once and simulate exact per-item LRU eviction!
+          const allReq = metadataStore.getAll() as IDBRequest<Metadata[]>;
+          allReq.onsuccess = () => {
+            const tableByKey = new Map<string, Metadata>();
+            const actualUsage: StoredUsage = { entries: 0, bytes: 0, categories: {} };
+            for (const row of allReq.result) {
+              tableByKey.set(row.key, row);
+              account(actualUsage, row, 1);
+            }
+            const evictedMap = new Map<string, Metadata>();
+            const finalWrites = new Map<
+              string,
+              { meta: Metadata; blob: Blob; priorPack: string | undefined }
+            >();
+
+            for (let k = 0; k < acceptedMeta.length; k++) {
+              const stored = acceptedMeta[k]!;
+              const blob = acceptedBlobs[k]!;
+              const priorRow = tableByKey.get(stored.key);
+              if (priorRow !== undefined) {
+                if (priorRow.packFile !== undefined) {
+                  this._packReplaced = true;
+                }
+                account(actualUsage, priorRow, -1);
+              }
+              account(actualUsage, stored, 1);
+              const categoryLimit =
+                stored.category === undefined ? undefined : control.categories[stored.category]?.maxBytes;
+              const victims = this._selectEvictionVictims(
+                [...tableByKey.values()],
+                stored.key,
+                stored.size,
+                stored.category,
+                categoryLimit,
+                control,
+                stored.validatedAt
+              );
+              for (const victim of victims) {
+                if (victim.packFile !== undefined) {
+                  this._packReplaced = true;
+                }
+                tableByKey.delete(victim.key);
+                finalWrites.delete(victim.key);
+                evictedMap.set(victim.key, victim);
+                account(actualUsage, victim, -1);
+              }
+              evictedMap.delete(stored.key);
+              tableByKey.set(stored.key, stored);
+              finalWrites.set(stored.key, { meta: stored, blob, priorPack: priorRow?.packFile });
+            }
+
+            // Account already reflects victims; commit deletions & final writes without double-decrementing actualUsage.
+            for (const victim of evictedMap.values()) {
+              metadataStore.delete(victim.key);
+              bodiesStore.delete(victim.key);
+            }
+            committedRows = [];
+            committedVictims = [...evictedMap.values()];
+            for (const { meta, blob, priorPack } of finalWrites.values()) {
+              metadataStore.put(meta);
+              committedRows.push(meta);
+              if (meta.packFile === undefined) {
+                bodiesStore.put(blob, meta.key);
+              } else if (priorPack === undefined) {
+                bodiesStore.delete(meta.key);
+              }
+            }
+            totalsStore.put(actualUsage, 'global');
+            done({ outcomes, committedCount: acceptedIndices.length });
+          };
+        };
+
+        controlReq.onsuccess = onAllFetched;
+        usageReq.onsuccess = onAllFetched;
+        for (const req of sourceReqs.values()) {
+          req.onsuccess = onAllFetched;
+        }
+        for (const req of keyReqs.values()) {
+          req.onsuccess = onAllFetched;
+        }
+        for (const req of priorReqs.values()) {
+          req.onsuccess = onAllFetched;
+        }
+      }
+    );
+  }
+
   /**
    * @private Only a failed predecessor is recoverable here; the current write's own error still reaches its caller.
    */
@@ -1765,51 +2755,70 @@ export class IndexedBlobStore {
     if (!ticket.key.startsWith('mz:')) {
       return await this._putInternal(ticket, entry, signal, false);
     }
-    const slot = this._getPackSlot(PARTITION_PACK_FILE);
-    const handle = slot === undefined ? undefined : await slot.ready;
-    if (handle === undefined || this._fenceSchema === IDB_ONLY_SCHEMA_VERSION) {
+    const mode = await this._ensureOpfsMode();
+    if (mode === 'unavailable' || this._fenceSchema === IDB_ONLY_SCHEMA_VERSION) {
       return await this._putInternal(ticket, entry, signal, false);
     }
     const body = new Uint8Array(await entry.blob.arrayBuffer());
     return await navigator.locks.request(this._lockName, { mode: 'exclusive' }, async () => {
       signal?.throwIfAborted();
-      if (this._packClosed || this._fenceSchema === IDB_ONLY_SCHEMA_VERSION || slot?.handle === undefined) {
+      if (this._packClosed || this._fenceSchema === IDB_ONLY_SCHEMA_VERSION) {
         return await this._putInternal(ticket, entry, signal, true);
       }
+      const packAccess = await this._acquirePackAccess(PARTITION_PACK_FILE);
+      const revAccess = packAccess !== undefined ? await this._acquireRevisionAccess() : undefined;
+      if (packAccess === undefined || revAccess === undefined) {
+        packAccess?.release();
+        revAccess?.release();
+        return await this._putInternal(ticket, entry, signal, true);
+      }
+      const handle = packAccess.handle;
       const prior = handle.getSize();
       let at = Math.ceil(prior / 64) * 64;
-      if (this._packHasHoles) {
-        this._packHasHoles = false;
-        const regions = (await this._refreshFreeSpace()).get(PARTITION_PACK_FILE) ?? [];
-        let end = 0;
-        for (const [start, size] of regions) {
-          const candidate = Math.ceil(end / 64) * 64;
-          if (candidate + body.length <= start) {
-            at = candidate;
-            break;
-          }
-          end = start + size;
-        }
-      }
       let committed = false;
       try {
+        publishRevisionValue(revAccess.file, 0);
+        if (this._packHasHoles) {
+          this._packHasHoles = false;
+          const existingMap = new Map<string, SyncPackHandle>([[PARTITION_PACK_FILE, handle]]);
+          const regions = (await this._refreshFreeSpace(existingMap)).get(PARTITION_PACK_FILE) ?? [];
+          let end = 0;
+          for (const [start, size] of regions) {
+            const candidate = Math.ceil(end / 64) * 64;
+            if (candidate + body.length <= start) {
+              at = candidate;
+              break;
+            }
+            end = start + size;
+          }
+        }
         if (handle.write(body, { at }) !== body.length) {
           throw new Error('Incomplete OPFS body write.');
         }
         handle.flush();
         this._packReplaced = false;
-        committed = await this._putInternal(ticket, entry, signal, true, {
-          file: PARTITION_PACK_FILE,
-          offset: at,
-        });
+        committed = await this._putInternal(
+          ticket,
+          entry,
+          signal,
+          true,
+          {
+            file: PARTITION_PACK_FILE,
+            offset: at,
+          },
+          revAccess.file
+        );
         if (committed && this._packReplaced) {
-          await this._refreshFreeSpace();
+          const existingMap = new Map<string, SyncPackHandle>([[PARTITION_PACK_FILE, handle]]);
+          await this._refreshFreeSpace(existingMap);
         }
         return committed;
       } finally {
         if (!committed && at >= prior && !this._packClosed) {
           handle.truncate(prior);
         }
+        packAccess.release();
+        revAccess.release();
       }
     });
   }
@@ -1819,15 +2828,32 @@ export class IndexedBlobStore {
     entry: BlobCacheWrite,
     signal: AbortSignal | undefined,
     ownsAllocator: boolean,
-    packLocation?: PackWriteLocation
+    packLocation?: PackWriteLocation,
+    existingRevision?: RevisionFileHandle
   ): Promise<boolean> {
+    let committedPolicy: BlobCacheControl | undefined;
+    let committedRow: Metadata | undefined;
+    let committedVictims: readonly Metadata[] = [];
+
     const execute = (
       names: string[],
       mode: IDBTransactionMode,
       action: (tx: IDBTransaction, done: (value: boolean) => void) => void
     ) =>
       ownsAllocator
-        ? this._writeUnderAllocator<boolean>(names, mode, action, signal)
+        ? this._writeUnderAllocator<boolean>(
+            names,
+            mode,
+            action,
+            signal,
+            false,
+            existingRevision,
+            (revision) => {
+              if (committedRow !== undefined) {
+                this._applySnapshotMutation(revision, committedPolicy, [committedRow], committedVictims);
+              }
+            }
+          )
         : this._transaction<boolean>(names, mode, action, signal);
 
     return await execute(
@@ -1885,6 +2911,9 @@ export class IndexedBlobStore {
             } else if (prior.result !== undefined && prior.result.packFile === undefined) {
               bodies.delete(ticket.key);
             }
+            committedPolicy = control;
+            committedRow = stored;
+            committedVictims = victims;
             done(true);
           };
           const includeReplacement = (count: StoredUsage) => {
@@ -2384,8 +3413,16 @@ export class IndexedBlobStore {
       return;
     }
     this._packClosed = true;
+    this._opfsMode = 'unavailable';
     this._addressSnapshot = undefined;
     this._closePackHandles();
+    if (this._pendingModelPuts.length > 0) {
+      const dropped = this._pendingModelPuts.splice(0);
+      const closedError = new Error('Persistent cache store is closed.');
+      for (const item of dropped) {
+        item.reject(closedError);
+      }
+    }
     if (this._touchBatch === undefined) {
       this._closed = true;
       this._database?.close();
