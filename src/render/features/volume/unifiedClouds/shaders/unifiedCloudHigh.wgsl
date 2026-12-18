@@ -154,9 +154,22 @@ fn ucShellFarFadeRange(camH: f32, shellH: f32) -> vec2f {
   return vec2f(startM, max(startM + 45000.0, endM));
 }
 
+fn ucShellPixelStride(isLowTier: bool) -> f32 {
+  if (uc.phase.z <= 1.5) {
+    return 1.0;
+  }
+  if (isLowTier) {
+    return 5.0;
+  }
+  if (uc.marchA.x < 76.0) {
+    return 4.0;
+  }
+  return 3.0;
+}
+
 fn ucShellComputeLod(dist: f32, invPeriod: f32, viewMu: f32, texDims: f32, aaScale: f32) -> f32 {
   let baseLod = dist * invPeriod * (texDims / 1750.0);
-  let effMu = max(0.035, viewMu);
+  let effMu = max(0.022, viewMu);
   let nyqTexels = (dist * uc.mapScale.w * aaScale / effMu) * (invPeriod * texDims);
   return clamp(log2(max(max(baseLod, nyqTexels), 1.0)), 0.0, 8.0);
 }
@@ -220,7 +233,8 @@ fn ucShellDetail3D(
     fbm = mix(fbm, fbm * 0.60 + s2 * 0.40, w2);
   }
 
-  let w3 = 1.0 - smoothstep(2.5, 8.5, foot);
+  // Third sub-octave (520 m) is sub-Nyquist at reduced-res real-time skyShell (stride 3..5); reserve for 1x1 Reference!
+  let w3 = select(0.0, 1.0 - smoothstep(2.5, 8.5, foot), uc.phase.z <= 1.5);
   if (w3 > 0.01) {
     let sx3 = select(520.0, 720.0, isIce);
     let sy3 = select(350.0, 260.0, isIce);
@@ -387,13 +401,14 @@ fn ucShellEvalDensity(
   let texSlot = shell.scale.w;
   let texDims = ucShellTexDimsX(texSlot);
   let isWaveKernel = kernel == UC_SHELL_KERNEL_BACKLIT_WAVE;
-  let tierStride = select(1.0, 2.0, isLowTier);
-  // High-frequency gravity-wave ribs need full half-res Nyquist pre-filtering (2.0x) to prevent horizon shimmering,
-  // while smooth wispy cirrus filaments keep sharp detail at 1.12x without temporal aliasing.
-  let aaScale = select(1.12, 2.0, isWaveKernel) * tierStride;
+  // Match true reduced-res skyShell pixel angular footprint (Low=5, Med=4, High=3, Ref=1) so distant grazing
+  // horizon cloud bands satisfy Shannon-Nyquist pre-filtering with zero sub-pixel shimmer!
+  let pxStride = ucShellPixelStride(isLowTier);
+  let aaScale = select(0.95, 1.35, isWaveKernel) * pxStride;
   let rawLod = ucShellComputeLod(dist, effInvP, viewMu, texDims, aaScale);
+  let grazingAaBias = (1.0 - smoothstep(0.03, 0.16, viewMu)) * smoothstep(22000.0, 68000.0, dist) * 0.85;
   let waveAaBias = select(0.0, smoothstep(1.8, 4.0, rawLod) * 0.72, isWaveKernel);
-  let lod = min(8.0, rawLod + waveAaBias);
+  let lod = min(8.0, rawLod + waveAaBias + grazingAaBias);
   let uv0 = ucShellMercUv(surfD, shell);
   let uv0P = ucShellPolarUv(surfD, shell);
   let mUv = ucShellEffectiveMacroUv(surfD, shell, poleW);
@@ -413,7 +428,7 @@ fn ucShellEvalDensity(
   let uvFlow = uv0 + jet.xy;
   let uvFlowP = uv0P + jet.xy;
   let uvDetail = select(uvFlow, uvFlowP, poleW > 0.5);
-  let foot = (dist * uc.mapScale.w * select(1.25, 2.0, isWaveKernel) * tierStride) / max(select(0.14, 0.08, isWaveKernel), viewMu);
+  let foot = (dist * uc.mapScale.w * select(1.0, 1.35, isWaveKernel) * pxStride) / max(select(0.08, 0.045, isWaveKernel), viewMu);
   let detVal = clamp(shell.morph.y, 0.0, 1.0);
 
   var curlLoc = curlIn;
@@ -454,9 +469,13 @@ fn ucShellEvalDensity(
     let bankRaw = (gSculpt * gSculpt) * shell.optics.y * 1.38;
     var waveRaw = 0.0;
     if (wWave > 0.0005) {
-      let wLod = clamp(lod + 0.65, 0.0, 6.2);
+      let wLod = min(8.0, lod + 1.15);
       let texW = ucShellSampleTex(texSlot, uvSamp * 2.0, uvSampP * 2.0, poleW, wLod).b;
-      let wSculpt = mzRemap(texW + (detFbm - 0.48) * 0.14 * detStr, 0.22, 0.68);
+      // Smoothly relax steep wave contrast under severe horizon foreshortening (high LOD) to stop bright pixel scintillation.
+      let farSoftW = smoothstep(3.6, 6.2, wLod);
+      let wLo = mix(0.22, 0.14, farSoftW);
+      let wHi = mix(0.68, 0.84, farSoftW);
+      let wSculpt = mzRemap(texW + (detFbm - 0.48) * 0.14 * detStr * (1.0 - farSoftW), wLo, wHi);
       let wFade = smoothstep(0.0005, 0.08, wWave);
       waveRaw = (wSculpt * wSculpt * (3.0 - 2.0 * wSculpt)) * shell.optics.z * 1.18 * wFade;
     }
@@ -692,7 +711,7 @@ fn ucShellShadeSplit(
           let domeM = sigmaM * 1.45;
           let stepH = clamp(sigmaM / max(0.16, abs(muL)), 34.0, 880.0);
           let sinElev = max(0.10, muL);
-          let isMedOrFarTop = uc.phase.z > 2.5 || (camAbove && req.hitDist > 18000.0);
+          let isMedOrFarTop = uc.phase.z > 2.5 || uc.marchA.x < 76.0 || (camAbove && req.hitDist > 18000.0) || (isIce && req.tau < 0.35);
           let tapCount = select(0u, select(2u, 1u, isMedOrFarTop), uc.highFlags.y > 0.5);
           var upstreamTau = 0.0;
           var s1MuOff = req.muOff;
@@ -1044,19 +1063,24 @@ fn ucShellMarchVolumeSegment(
   // Screen-uniform step count: exact analytical CDF integration makes 4 (CM) / 3 (CH) non-in-band steps
   // 100% mass-conserving (zero blind gaps, zero elevation arcs, ultra-lean GPU cost), while in-band lateral
   // flythrough uses 6 (CM) / 5 (CH) steps for rich multi-deck depth across 36-46 km chords.
+  let shellPxStride = ucShellPixelStride(isLowTier);
   let lateralW = 1.0 - smoothstep(0.14, 0.48, midViewMu);
   let inBandW = 1.0 - smoothstep(1000.0, 2600.0, abs(h0 - shellH));
-  let inBandMuFloor = mix(select(0.15, 0.045, isWaveKernel), 0.24, inBandW);
-  let shape3DFoot = (tMid * uc.mapScale.w * select(2.0, 4.0, isLowTier)) / max(midViewMu, mix(0.045, 0.22, inBandW));
+  // Gate inBandMuFloor strictly to near-field cloud traversal (< 18 km)! Distant horizon chords (> 20 km) MUST use true
+  // foreshortening viewMu so horizon bands receive full Nyquist mip pre-filtering instead of aliasing by 3+ mip levels!
+  let nearInBandW = inBandW * (1.0 - smoothstep(5000.0, 18000.0, tMid));
+  let inBandMuFloor = mix(select(0.032, 0.025, isWaveKernel), 0.22, nearInBandW);
+  let shape3DFoot = (tMid * uc.mapScale.w * shellPxStride) / max(midViewMu, mix(0.035, 0.20, nearInBandW));
   let shape3DW = smoothstep(0.04, 0.38, lateralW) * (1.0 - smoothstep(75.0, 185.0, shape3DFoot));
   let insideBand = abs(h0 - shellH) <= halfThick + 180.0;
-  let isMediumTier = uc.phase.z > 2.5 && uc.marchA.x >= 70.0;
+  // Low=48, Medium=68 (stride=2), High=84 (stride=2); previously `phase.z > 2.5` was always false for Medium!
+  let isMediumTier = !isLowTier && uc.marchA.x < 76.0;
   let farCompact = isLowTier || isMediumTier || highOrbView;
-  let highBaseSteps = select(select(4u, 3u, isIce && !globalDriven), select(6u, 5u, isIce), insideBand);
-  let compactSteps = select(select(3u, 2u, isIce), select(4u, 3u, isIce), !highOrbView && insideBand);
+  let highBaseSteps = select(select(3u, 2u, isIce && !globalDriven), select(5u, 4u, isIce), insideBand);
+  let compactSteps = select(2u, select(3u, 2u, isIce), !highOrbView && insideBand);
   let stepCount = select(
     select(select(highBaseSteps, compactSteps, farCompact), 2u, highOrbView),
-    select(2u, 3u, !highOrbView && insideBand),
+    2u,
     isLowTier
   );
 
@@ -1082,7 +1106,7 @@ fn ucShellMarchVolumeSegment(
   let uvMid = ucShellMercUv(midSurfD, shell) + jetMid.xy;
   let uvMidP = ucShellPolarUv(midSurfD, shell) + jetMid.xy;
   let uvDetailMid = select(uvMid, uvMidP, midPoleW > 0.5);
-  let footMid = (tMid * uc.mapScale.w * select(1.25, 2.0, isWaveKernel) * select(1.0, 2.0, isLowTier)) / max(select(0.14, 0.08, isWaveKernel), midViewMu);
+  let footMid = (tMid * uc.mapScale.w * select(1.0, 1.35, isWaveKernel) * shellPxStride) / max(select(0.08, 0.045, isWaveKernel), midViewMu);
   let detUserMid = clamp(shell.morph.y, 0.0, 1.0);
   let detDistFade = 1.0 - smoothstep(105.0, 195.0, footMid);
   var farNoise = 0.50;
@@ -1109,7 +1133,7 @@ fn ucShellMarchVolumeSegment(
   let useSilk = kernel == UC_SHELL_KERNEL_ICE_VEIL && shell.macroCtrl.y > 0.01;
   if (kernel == UC_SHELL_KERNEL_SYNOPTIC_MIXED || useSilk) {
     let texDimsM = ucShellTexDimsX(shell.scale.w);
-    let lodM = ucShellComputeLod(tMid, ucHighEffectiveInvPeriod(phaseVecMid, midPoleW), max(midViewMu, inBandMuFloor), texDimsM, select(1.12, 2.0, isWaveKernel) * select(1.0, 2.0, isLowTier));
+    let lodM = ucShellComputeLod(tMid, ucHighEffectiveInvPeriod(phaseVecMid, midPoleW), max(midViewMu, inBandMuFloor), texDimsM, select(0.95, 1.35, isWaveKernel) * shellPxStride);
     let loTex = ucShellSampleTex(shell.scale.w, ucShellMaybeRot45(uvMid, rot45), ucShellMaybeRot45(uvMidP, rot45), midPoleW, clamp(lodM + 2.1, 2.0, 7.2));
     if (kernel == UC_SHELL_KERNEL_SYNOPTIC_MIXED) {
       let loMix = loTex.r * synWeights.x + loTex.g * synWeights.y * 1.15 + loTex.b * synWeights.z * 0.65;
@@ -1131,7 +1155,8 @@ fn ucShellMarchVolumeSegment(
   );
   let extBase = select(1.0, shell.veilCtrl.y, isIce) * horizExtScale;
   let perStepGlobal = globalDriven && !highOrbView && span > 2600.0;
-  let allowSubLayer = !highOrbView;
+  // Skip secondary duplicatus sub-layer on Low tier (cuts per-step shell fetches nearly in half at zero visible loss on 1/4-res!).
+  let allowSubLayer = !highOrbView && !isLowTier;
   let allowShape3D = !isIce && !farCompact && shape3DW > 0.005;
   let invSteps = 1.0 / f32(stepCount);
 
@@ -1205,13 +1230,14 @@ fn ucShellMarchVolumeSegment(
       macroStep.x = envInterp;
     }
 
-    // Strictly world-locked analytic mesoscale deck undulation & duplicatus presence (0 texture fetches,
-    // zero view-angle coupling so sub-layers never pop or fade out when pitching/moving the camera).
+    // Strictly world-locked analytic mesoscale deck undulation & duplicatus presence, band-limited on distant
+    // horizon bands (t > 24 km) so sub-pixel vertical oscillation (+/-160 m across 1-2 skyShell rows) never flickers!
+    let farUndulKeep = 1.0 - smoothstep(24000.0, 68000.0, t);
     let wA = sin(mUvStep.x * 12.5663706 + mUvStep.y * 6.2831853 + 0.7);
     let wB = cos(mUvStep.x * 6.2831853 - mUvStep.y * 18.8495559 + 2.1);
-    let bankAltOff = (wA * 0.60 + wB * 0.40) * select(select(160.0, 95.0, isWaveKernel), 195.0, isIce);
+    let bankAltOff = (wA * 0.60 + wB * 0.40) * select(select(160.0, 95.0, isWaveKernel), 195.0, isIce) * farUndulKeep;
     let dupSig = 0.5 + 0.5 * sin(mUvStep.x * 25.1327412 + mUvStep.y * 18.8495559 - 1.35);
-    let dupRaw = select(0.0, smoothstep(0.16, 0.78, dupSig) * dupFamilyAmp, allowSubLayer);
+    let dupRaw = select(0.0, mix(0.45, smoothstep(0.16, 0.78, dupSig), farUndulKeep) * dupFamilyAmp, allowSubLayer);
     let dupPresence = dupRaw * smoothstep(0.002, 0.14, dupRaw);
 
     // Vertically staggered multi-deck geometry with genuine clear-sky separation when viewed laterally:

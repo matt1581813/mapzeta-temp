@@ -22,6 +22,18 @@ import compositeCode from '../shaders/unifiedCloudComposite.wgsl';
 import sceneCompositeCode from '../shaders/unifiedCloudSceneComposite.wgsl';
 import sceneOverCode from '../shaders/unifiedCloudSceneOver.wgsl';
 import bloomCode from '../shaders/unifiedCloudBloom.wgsl';
+import v2CommonCode from '../shaders/unifiedCloudV2Common.wgsl';
+import v2FieldBakeCode from '../shaders/unifiedCloudV2FieldBake.wgsl';
+import v2BrickReduceCode from '../shaders/unifiedCloudV2BrickReduce.wgsl';
+import v2LightBakeCode from '../shaders/unifiedCloudV2LightBake.wgsl';
+import v2MarchDepthStubCode from '../shaders/unifiedCloudV2MarchDepthStub.wgsl';
+import v2MarchSceneDepthCode from '../shaders/unifiedCloudV2MarchSceneDepth.wgsl';
+import v2MarchCode from '../shaders/unifiedCloudV2March.wgsl';
+import {
+  V2_PARAMS_BYTES,
+  type CloudVolumeCacheLayouts,
+  type CloudVolumeCachePipelines,
+} from '../cache/CloudVolumeCache.js';
 import type { CloudTargetPoolLayouts } from '../targets/CloudRenderTargetPool.js';
 import {
   HIGH_SLAB_FADE_METRES,
@@ -50,6 +62,21 @@ export const CLOUD_PHASE1_SLOT_BUDGET = {
   composite: { group1Textures: 9, group2Textures: 3, totalSampledTextures: 12 },
   sceneCompositePrepass: { group1Textures: 7, group2Textures: 6, totalSampledTextures: 13 },
 } as const;
+
+/**
+ * Sampled-texture slot budget locked in Phase 2 (aligned with docs/sceneWindCloudAlignment.md):
+ *   - Standalone ucMarchV2: 8 (@group(1)) + 1 (@group(2) aerial) = 9 / 16 (7 free slots)
+ *   - Scene ucMarchV2:      8 (@group(1)) + 2 (@group(2) aerial + sceneDepth) = 10 / 16 (6 free slots)
+ *   - Static march pipeline variants: 3 per mode (<= 6 total, down from 20 in v1)
+ */
+export const CLOUD_PHASE2_SLOT_BUDGET = {
+  marchV2Standalone: { group1Textures: 8, group2Textures: 1, totalSampledTextures: 9 },
+  marchV2Scene: { group1Textures: 8, group2Textures: 2, totalSampledTextures: 10 },
+  v2StaticMarchVariantsPerMode: 3,
+  v2StaticMarchVariantsTotal: 6,
+} as const;
+
+export type CloudPipelineVersion = 'v1' | 'v2';
 
 type MarchVariantKey =
   | 'dayVdb'
@@ -412,6 +439,7 @@ export interface CloudPipelineCreateArgs {
   readonly enableSceneIntegration: boolean;
   readonly preferVdb: boolean;
   readonly startupCompSpec: CompositeSpecialization;
+  readonly pipelineVersion?: CloudPipelineVersion | undefined;
 }
 
 /**
@@ -420,6 +448,7 @@ export interface CloudPipelineCreateArgs {
  */
 export class CloudPipelineLibrary {
   readonly sceneIntegration: boolean;
+  readonly pipelineVersion: CloudPipelineVersion;
   readonly vertexModule: GPUShaderModule;
   readonly bloomVertexModule: GPUShaderModule;
 
@@ -433,11 +462,15 @@ export class CloudPipelineLibrary {
   readonly compositePrepassMaterialLayout: GPUBindGroupLayout;
   readonly atmoComputeMatLayout: GPUBindGroupLayout;
   readonly atmoComputeOutLayout: GPUBindGroupLayout;
+  readonly v2CacheLayouts: CloudVolumeCacheLayouts;
+  readonly v2MarchMaterialLayout: GPUBindGroupLayout;
+  readonly v2MarchPassLayout: GPUBindGroupLayout;
   readonly targetPoolLayouts: CloudTargetPoolLayouts;
 
   skyViewPipeline!: GPUComputePipeline;
   aerialPipeline!: GPUComputePipeline;
   lightGridPipeline!: GPUComputePipeline;
+  v2CachePipelines: CloudVolumeCachePipelines | undefined;
   bloomPrefilterPipeline: GPURenderPipeline | undefined;
   bloomDownPipeline: GPURenderPipeline | undefined;
   bloomUpPipeline: GPURenderPipeline | undefined;
@@ -449,11 +482,19 @@ export class CloudPipelineLibrary {
   private readonly _device: GPUDevice;
   private readonly _presentationFormat: GPUTextureFormat;
   private readonly _compositeSpec: CompositeSpecialization;
-  private readonly _marchModule: GPUShaderModule;
+  private readonly _marchModule: GPUShaderModule | undefined;
   private readonly _marchPipeLayout: GPUPipelineLayout;
-  private readonly _lightGridMod: GPUShaderModule;
+  private readonly _lightGridMod: GPUShaderModule | undefined;
   private readonly _lightGridPipeLayout: GPUPipelineLayout;
   private readonly _teacherPipeLayout: GPUPipelineLayout;
+  private readonly _v2FieldBakeMod: GPUShaderModule | undefined;
+  private readonly _v2FieldBakePipeLayout: GPUPipelineLayout;
+  private readonly _v2BrickMod: GPUShaderModule | undefined;
+  private readonly _v2BrickPipeLayout: GPUPipelineLayout;
+  private readonly _v2LightBakeMod: GPUShaderModule | undefined;
+  private readonly _v2LightBakePipeLayout: GPUPipelineLayout;
+  private readonly _v2MarchMod: GPUShaderModule | undefined;
+  private readonly _v2MarchPipeLayout: GPUPipelineLayout;
   private readonly _compositeModule: GPUShaderModule | undefined;
   private readonly _compositePipeLayout: GPUPipelineLayout | undefined;
   private readonly _compositePrepassPipeLayout: GPUPipelineLayout | undefined;
@@ -475,6 +516,10 @@ export class CloudPipelineLibrary {
   private readonly _marchVariants = new Map<MarchVariantKey, GPURenderPipeline>();
   private _marchWarmupPromise: Promise<void> | undefined;
   private _marchVariantsWarmupPromise: Promise<void> | undefined;
+
+  private _v2MarchHighDayPipeline: GPURenderPipeline | undefined;
+  private _v2MarchLowDayPipeline: GPURenderPipeline | undefined;
+  private _v2MarchNightPipeline: GPURenderPipeline | undefined;
 
   private _resolvePipeline!: GPURenderPipeline;
   private _resolveStationaryPipeline: GPURenderPipeline | undefined;
@@ -503,6 +548,7 @@ export class CloudPipelineLibrary {
     this._device = dev;
     this._presentationFormat = args.presentationFormat;
     this.sceneIntegration = args.enableSceneIntegration;
+    this.pipelineVersion = args.pipelineVersion ?? 'v2';
     this._compositeSpec = args.startupCompSpec;
 
     this.vertexModule = dev.createShaderModule({ label: 'ucVertex', code: vertexCode });
@@ -609,6 +655,92 @@ export class CloudPipelineLibrary {
           storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '3d' },
         },
       ],
+    });
+
+    const v2FieldBakeOutLayout = dev.createBindGroupLayout({
+      label: 'ucV2FieldBakeOutLayout',
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: V2_PARAMS_BYTES },
+        },
+        {
+          binding: 1,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d' },
+        },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '3d' },
+        },
+      ],
+    });
+    const v2BrickOutLayout = dev.createBindGroupLayout({
+      label: 'ucV2BrickOutLayout',
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: V2_PARAMS_BYTES },
+        },
+        computeTexEntry(1, 'float', '3d'),
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+      ],
+    });
+    const v2LightBakeOutLayout = dev.createBindGroupLayout({
+      label: 'ucV2LightBakeOutLayout',
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: V2_PARAMS_BYTES },
+        },
+        computeTexEntry(1, 'float', '3d'),
+        computeTexEntry(2, 'float', '3d'),
+        computeTexEntry(3, 'float', '3d'),
+        {
+          binding: 4,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '3d' },
+        },
+      ],
+    });
+    this.v2CacheLayouts = {
+      v2FieldBakeOutLayout,
+      v2BrickOutLayout,
+      v2LightBakeOutLayout,
+    };
+
+    // Cloud v2 March Group 1: EXACTLY 8 sampled textures + 2 read-only storage buffers + 1 UBO.
+    this.v2MarchMaterialLayout = dev.createBindGroupLayout({
+      label: 'ucV2MarchMaterialLayout',
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.FRAGMENT,
+          buffer: { type: 'uniform', minBindingSize: V2_PARAMS_BYTES },
+        },
+        fragReadOnlyStorageEntry(1),
+        fragReadOnlyStorageEntry(2),
+        fragTexEntry(3, 'float', '3d'),
+        fragTexEntry(4, 'float', '3d'),
+        fragTexEntry(5, 'float', '2d'),
+        fragTexEntry(6, 'float', '3d'),
+        fragTexEntry(7, 'float', '3d'),
+        fragTexEntry(8, 'float', '3d'),
+        fragTexEntry(9, 'float', '2d'),
+        fragTexEntry(10, 'float', '2d-array'),
+      ],
+    });
+    // Cloud v2 March Group 2: 1 sampled texture (standalone -> 9/16 total) or 2 (scene depth -> 10/16 total).
+    this.v2MarchPassLayout = dev.createBindGroupLayout({
+      label: this.sceneIntegration ? 'ucV2MarchScenePassLayout' : 'ucV2MarchPassLayout',
+      entries: this.sceneIntegration
+        ? [fragTexEntry(0, 'float', '3d'), fragTexEntry(1, 'depth', '2d')]
+        : [fragTexEntry(0, 'float', '3d')],
     });
 
     const lightGridReadLayout = dev.createBindGroupLayout({
@@ -725,34 +857,89 @@ export class CloudPipelineLibrary {
         atmosphereViewCode,
       ].join('\n'),
     });
-    this._marchModule = dev.createShaderModule({
-      label: 'ucMarch',
-      code: [
-        scatteringUtilsCode,
-        atmosphereSourceIntegralCode,
-        commonCode,
-        atmoLutCode,
-        globalWeatherCode,
-        weatherCode,
-        fieldCode,
-        lightingCode,
-        marchCode,
-      ].join('\n'),
-    });
-    this._lightGridMod = dev.createShaderModule({
-      label: 'ucLightGrid',
-      code: [
-        scatteringUtilsCode,
-        atmosphereSourceIntegralCode,
-        commonCode,
-        atmoLutCode,
-        globalWeatherCode,
-        weatherCode,
-        fieldCode,
-        msMlpCode,
-        lightGridCode,
-      ].join('\n'),
-    });
+    if (this.pipelineVersion === 'v1') {
+      this._marchModule = dev.createShaderModule({
+        label: 'ucMarch',
+        code: [
+          scatteringUtilsCode,
+          atmosphereSourceIntegralCode,
+          commonCode,
+          atmoLutCode,
+          globalWeatherCode,
+          weatherCode,
+          fieldCode,
+          lightingCode,
+          marchCode,
+        ].join('\n'),
+      });
+      this._lightGridMod = dev.createShaderModule({
+        label: 'ucLightGrid',
+        code: [
+          scatteringUtilsCode,
+          atmosphereSourceIntegralCode,
+          commonCode,
+          atmoLutCode,
+          globalWeatherCode,
+          weatherCode,
+          fieldCode,
+          msMlpCode,
+          lightGridCode,
+        ].join('\n'),
+      });
+    } else {
+      this._v2FieldBakeMod = dev.createShaderModule({
+        label: 'ucV2FieldBake',
+        code: [
+          scatteringUtilsCode,
+          atmosphereSourceIntegralCode,
+          commonCode,
+          atmoLutCode,
+          globalWeatherCode,
+          weatherCode,
+          fieldCode,
+          v2CommonCode,
+          v2FieldBakeCode,
+        ].join('\n'),
+      });
+      this._v2BrickMod = dev.createShaderModule({
+        label: 'ucV2BrickReduce',
+        code: [scatteringUtilsCode, commonCode, v2CommonCode, v2BrickReduceCode].join('\n'),
+      });
+      this._v2LightBakeMod = dev.createShaderModule({
+        label: 'ucV2LightBake',
+        code: [
+          scatteringUtilsCode,
+          atmosphereSourceIntegralCode,
+          commonCode,
+          atmoLutCode,
+          globalWeatherCode,
+          weatherCode,
+          v2CommonCode,
+          v2LightBakeCode,
+        ].join('\n'),
+      });
+      this._v2MarchMod = dev.createShaderModule({
+        label: this.sceneIntegration ? 'ucV2MarchScene' : 'ucV2March',
+        code: this.sceneIntegration
+          ? [
+              scatteringUtilsCode,
+              atmosphereSourceIntegralCode,
+              sceneDepthReconstructionCode,
+              commonCode,
+              v2CommonCode,
+              v2MarchSceneDepthCode,
+              v2MarchCode,
+            ].join('\n')
+          : [
+              scatteringUtilsCode,
+              atmosphereSourceIntegralCode,
+              commonCode,
+              v2CommonCode,
+              v2MarchDepthStubCode,
+              v2MarchCode,
+            ].join('\n'),
+      });
+    }
     this._resolveMod = dev.createShaderModule({
       label: 'ucResolve',
       code: [scatteringUtilsCode, commonCode, resolveCode].join('\n'),
@@ -773,6 +960,22 @@ export class CloudPipelineLibrary {
     this._teacherPipeLayout = dev.createPipelineLayout({
       label: 'ucTeacherPipeLayout',
       bindGroupLayouts: [this.sharedLayout, this.teacherMaterialLayout, teacherLayout],
+    });
+    this._v2FieldBakePipeLayout = dev.createPipelineLayout({
+      label: 'ucV2FieldBakePipeLayout',
+      bindGroupLayouts: [this.sharedLayout, this.lightGridMaterialLayout, v2FieldBakeOutLayout],
+    });
+    this._v2BrickPipeLayout = dev.createPipelineLayout({
+      label: 'ucV2BrickPipeLayout',
+      bindGroupLayouts: [this.sharedLayout, this.lightGridMaterialLayout, v2BrickOutLayout],
+    });
+    this._v2LightBakePipeLayout = dev.createPipelineLayout({
+      label: 'ucV2LightBakePipeLayout',
+      bindGroupLayouts: [this.sharedLayout, this.lightGridMaterialLayout, v2LightBakeOutLayout],
+    });
+    this._v2MarchPipeLayout = dev.createPipelineLayout({
+      label: 'ucV2MarchPipeLayout',
+      bindGroupLayouts: [this.sharedLayout, this.v2MarchMaterialLayout, this.v2MarchPassLayout],
     });
     this._resolvePipeLayout = dev.createPipelineLayout({
       label: 'ucResolvePipeLayout',
@@ -859,6 +1062,8 @@ export class CloudPipelineLibrary {
     const dev = this._device;
     const isStartupCompFull = this._compositeSpec.enableHigh && this._compositeSpec.enableNearSlab;
 
+    const isV2 = this.pipelineVersion === 'v2';
+
     const corePromise = Promise.all([
       dev.createComputePipelineAsync({
         label: 'ucSkyViewPipeline',
@@ -870,22 +1075,6 @@ export class CloudPipelineLibrary {
         layout: this._atmoPipeLayout,
         compute: { module: this._atmoViewMod, entryPoint: 'ucAerialPerspectiveMain' },
       }),
-      dev.createComputePipelineAsync({
-        label: 'ucLightGridPipeline',
-        layout: this._lightGridPipeLayout,
-        compute: { module: this._lightGridMod, entryPoint: 'ucLightGridMain' },
-      }),
-      createFsPipeline(
-        dev,
-        preferVdb ? 'ucMarchPipeline' : 'ucMarchPipelineNoVdb',
-        this._marchPipeLayout,
-        this.vertexModule,
-        'ucVertexMain',
-        this._marchModule,
-        'ucMarchFragmentMain',
-        MARCH_TARGETS,
-        { UC_ENABLE_VDB: preferVdb ? 1 : 0 }
-      ),
       createFsPipeline(
         dev,
         'ucResolvePipeline',
@@ -920,27 +1109,109 @@ export class CloudPipelineLibrary {
       ),
     ]);
 
-    // Compile only the startup-critical march variants synchronously so cold start stays fast (~5-7s);
-    // remaining specialized variants compile asynchronously in the background immediately after first frame.
     const startupVariantKeys: readonly MarchVariantKey[] = preferVdb
       ? ['dayVdb', 'dayVdbGlobal', 'dayAnalytic']
       : ['dayAnalytic', 'dayGlobalNoPannus', 'dayHumilisAnalyticNoHigh'];
-    const startupVariantSpecs = MARCH_VARIANT_SPECS.filter((s) => startupVariantKeys.includes(s.key));
-    const marchVariantsPromise = Promise.all(
-      startupVariantSpecs.map((spec) =>
-        createFsPipeline(
-          dev,
-          spec.label,
-          this._marchPipeLayout,
-          this.vertexModule,
-          'ucVertexMain',
-          this._marchModule,
-          'ucMarchFragmentMain',
-          MARCH_TARGETS,
-          spec.constants
-        )
-      )
-    );
+    const startupVariantSpecs = isV2
+      ? []
+      : MARCH_VARIANT_SPECS.filter((s) => startupVariantKeys.includes(s.key));
+
+    const v1MarchPromise = !isV2
+      ? Promise.all([
+          dev.createComputePipelineAsync({
+            label: 'ucLightGridPipeline',
+            layout: this._lightGridPipeLayout,
+            compute: { module: this._lightGridMod!, entryPoint: 'ucLightGridMain' },
+          }),
+          createFsPipeline(
+            dev,
+            preferVdb ? 'ucMarchPipeline' : 'ucMarchPipelineNoVdb',
+            this._marchPipeLayout,
+            this.vertexModule,
+            'ucVertexMain',
+            this._marchModule!,
+            'ucMarchFragmentMain',
+            MARCH_TARGETS,
+            { UC_ENABLE_VDB: preferVdb ? 1 : 0 }
+          ),
+          ...startupVariantSpecs.map((spec) =>
+            createFsPipeline(
+              dev,
+              spec.label,
+              this._marchPipeLayout,
+              this.vertexModule,
+              'ucVertexMain',
+              this._marchModule!,
+              'ucMarchFragmentMain',
+              MARCH_TARGETS,
+              spec.constants
+            )
+          ),
+        ])
+      : Promise.resolve(undefined);
+
+    const v2Promise = isV2
+      ? Promise.all([
+          dev.createComputePipelineAsync({
+            label: 'ucV2ColumnBakePipeline',
+            layout: this._v2FieldBakePipeLayout,
+            compute: { module: this._v2FieldBakeMod!, entryPoint: 'ucV2ColumnBakeMain' },
+          }),
+          dev.createComputePipelineAsync({
+            label: 'ucV2FieldBakePipeline',
+            layout: this._v2FieldBakePipeLayout,
+            compute: { module: this._v2FieldBakeMod!, entryPoint: 'ucV2FieldBakeMain' },
+          }),
+          dev.createComputePipelineAsync({
+            label: 'ucV2BrickReducePipeline',
+            layout: this._v2BrickPipeLayout,
+            compute: { module: this._v2BrickMod!, entryPoint: 'ucV2BrickReduceMain' },
+          }),
+          dev.createComputePipelineAsync({
+            label: 'ucV2BrickDilatePipeline',
+            layout: this._v2BrickPipeLayout,
+            compute: { module: this._v2BrickMod!, entryPoint: 'ucV2BrickDilateMain' },
+          }),
+          dev.createComputePipelineAsync({
+            label: 'ucV2LightBakePipeline',
+            layout: this._v2LightBakePipeLayout,
+            compute: { module: this._v2LightBakeMod!, entryPoint: 'ucV2LightBakeMain' },
+          }),
+          createFsPipeline(
+            dev,
+            'ucV2MarchHighDayPipeline',
+            this._v2MarchPipeLayout,
+            this.vertexModule,
+            'ucVertexMain',
+            this._v2MarchMod!,
+            'ucV2MarchFragmentMain',
+            MARCH_TARGETS,
+            { UC_V2_LOW_TIER: 0, UC_V2_ENABLE_LUNAR: 0 }
+          ),
+          createFsPipeline(
+            dev,
+            'ucV2MarchLowDayPipeline',
+            this._v2MarchPipeLayout,
+            this.vertexModule,
+            'ucVertexMain',
+            this._v2MarchMod!,
+            'ucV2MarchFragmentMain',
+            MARCH_TARGETS,
+            { UC_V2_LOW_TIER: 1, UC_V2_ENABLE_LUNAR: 0 }
+          ),
+          createFsPipeline(
+            dev,
+            'ucV2MarchNightPipeline',
+            this._v2MarchPipeLayout,
+            this.vertexModule,
+            'ucVertexMain',
+            this._v2MarchMod!,
+            'ucV2MarchFragmentMain',
+            MARCH_TARGETS,
+            { UC_V2_LOW_TIER: 0, UC_V2_ENABLE_LUNAR: 1 }
+          ),
+        ])
+      : Promise.resolve(undefined);
 
     const standalonePromise = !this.sceneIntegration
       ? Promise.all([
@@ -1142,9 +1413,10 @@ export class CloudPipelineLibrary {
         ])
       : Promise.resolve(undefined);
 
-    const [core, marchVariants, standalone, scene] = await Promise.all([
+    const [core, v1March, v2Bundle, standalone, scene] = await Promise.all([
       corePromise,
-      marchVariantsPromise,
+      v1MarchPromise,
+      v2Promise,
       standalonePromise,
       scenePromise,
     ]);
@@ -1152,21 +1424,39 @@ export class CloudPipelineLibrary {
       return;
     }
 
-    const [skyP, airP, lightGridP, startupMarchP, resolveP, resolveStationaryP, resolveMovingP] = core;
+    const [skyP, airP, resolveP, resolveStationaryP, resolveMovingP] = core;
     this.skyViewPipeline = skyP;
     this.aerialPipeline = airP;
-    this.lightGridPipeline = lightGridP;
-    if (preferVdb) {
-      this._marchPipeline = startupMarchP;
-    } else {
-      this._marchPipelineNoVdb = startupMarchP;
-    }
-    for (let i = 0; i < startupVariantSpecs.length; i++) {
-      this._marchVariants.set(startupVariantSpecs[i]!.key, marchVariants[i]!);
-    }
     this._resolvePipeline = resolveP;
     this._resolveStationaryPipeline = resolveStationaryP;
     this._resolveMovingPipeline = resolveMovingP;
+
+    if (v1March) {
+      const [lightGridP, startupMarchP, ...marchVariants] = v1March;
+      this.lightGridPipeline = lightGridP as GPUComputePipeline;
+      if (preferVdb) {
+        this._marchPipeline = startupMarchP as GPURenderPipeline;
+      } else {
+        this._marchPipelineNoVdb = startupMarchP as GPURenderPipeline;
+      }
+      for (let i = 0; i < startupVariantSpecs.length; i++) {
+        this._marchVariants.set(startupVariantSpecs[i]!.key, marchVariants[i] as GPURenderPipeline);
+      }
+    }
+
+    if (v2Bundle) {
+      const [colP, fldP, brkRedP, brkDilP, lgtP, mHiDayP, mLoDayP, mNightP] = v2Bundle;
+      this.v2CachePipelines = {
+        v2ColumnBakePipeline: colP,
+        v2FieldBakePipeline: fldP,
+        v2BrickReducePipeline: brkRedP,
+        v2BrickDilatePipeline: brkDilP,
+        v2LightBakePipeline: lgtP,
+      };
+      this._v2MarchHighDayPipeline = mHiDayP;
+      this._v2MarchLowDayPipeline = mLoDayP;
+      this._v2MarchNightPipeline = mNightP;
+    }
 
     if (standalone) {
       const [
@@ -1347,6 +1637,16 @@ export class CloudPipelineLibrary {
     return undefined;
   }
 
+  selectV2MarchPipeline(uniformData: Float32Array): GPURenderPipeline {
+    const sunActive = uniformData[91]! > 0.0;
+    const lunarActive = uniformData[99]! > 0.0;
+    const isLowTier = uniformData[159]! < 16.0;
+    if (!sunActive && lunarActive) {
+      return this._v2MarchNightPipeline!;
+    }
+    return isLowTier ? this._v2MarchLowDayPipeline! : this._v2MarchHighDayPipeline!;
+  }
+
   selectMarchPipeline(
     uniformData: Float32Array,
     hasVdbAtlas: boolean,
@@ -1489,6 +1789,10 @@ export class CloudPipelineLibrary {
     this._marchPipelineNoVdb = undefined;
     this._marchWarmupPromise = undefined;
     this._marchVariantsWarmupPromise = undefined;
+    this.v2CachePipelines = undefined;
+    this._v2MarchHighDayPipeline = undefined;
+    this._v2MarchLowDayPipeline = undefined;
+    this._v2MarchNightPipeline = undefined;
     this._resolveStationaryPipeline = undefined;
     this._resolveMovingPipeline = undefined;
     this._teacherPipeline = undefined;
@@ -1521,61 +1825,63 @@ export class CloudPipelineLibrary {
     if (this._destroyed) {
       return;
     }
-    const secondaryVdb = !startupUsedVdb;
-    this._marchWarmupPromise = createFsPipeline(
-      this._device,
-      secondaryVdb ? 'ucMarchPipeline' : 'ucMarchPipelineNoVdb',
-      this._marchPipeLayout,
-      this.vertexModule,
-      'ucVertexMain',
-      this._marchModule,
-      'ucMarchFragmentMain',
-      MARCH_TARGETS,
-      { UC_ENABLE_VDB: secondaryVdb ? 1 : 0 }
-    )
-      .then((pipeline) => {
-        if (!this._destroyed) {
-          if (secondaryVdb) {
-            this._marchPipeline = pipeline;
-          } else {
-            this._marchPipelineNoVdb = pipeline;
-          }
-        }
-        this._marchWarmupPromise = undefined;
-      })
-      .catch((error: unknown) => {
-        this._marchWarmupPromise = undefined;
-        console.error('Failed to warm secondary UnifiedCloud march pipeline:', error);
-      });
-
-    const deferredSpecs = MARCH_VARIANT_SPECS.filter((s) => !compiledVariantKeys.includes(s.key));
-    if (deferredSpecs.length > 0) {
-      this._marchVariantsWarmupPromise = Promise.all(
-        deferredSpecs.map((spec) =>
-          createFsPipeline(
-            this._device,
-            spec.label,
-            this._marchPipeLayout,
-            this.vertexModule,
-            'ucVertexMain',
-            this._marchModule,
-            'ucMarchFragmentMain',
-            MARCH_TARGETS,
-            spec.constants
-          ).then((pipeline) => {
-            if (!this._destroyed) {
-              this._marchVariants.set(spec.key, pipeline);
-            }
-          })
-        )
+    if (this.pipelineVersion === 'v1' && this._marchModule) {
+      const secondaryVdb = !startupUsedVdb;
+      this._marchWarmupPromise = createFsPipeline(
+        this._device,
+        secondaryVdb ? 'ucMarchPipeline' : 'ucMarchPipelineNoVdb',
+        this._marchPipeLayout,
+        this.vertexModule,
+        'ucVertexMain',
+        this._marchModule,
+        'ucMarchFragmentMain',
+        MARCH_TARGETS,
+        { UC_ENABLE_VDB: secondaryVdb ? 1 : 0 }
       )
-        .then(() => {
-          this._marchVariantsWarmupPromise = undefined;
+        .then((pipeline) => {
+          if (!this._destroyed) {
+            if (secondaryVdb) {
+              this._marchPipeline = pipeline;
+            } else {
+              this._marchPipelineNoVdb = pipeline;
+            }
+          }
+          this._marchWarmupPromise = undefined;
         })
         .catch((error: unknown) => {
-          this._marchVariantsWarmupPromise = undefined;
-          console.error('Failed to warm deferred UnifiedCloud march variants:', error);
+          this._marchWarmupPromise = undefined;
+          console.error('Failed to warm secondary UnifiedCloud march pipeline:', error);
         });
+
+      const deferredSpecs = MARCH_VARIANT_SPECS.filter((s) => !compiledVariantKeys.includes(s.key));
+      if (deferredSpecs.length > 0) {
+        this._marchVariantsWarmupPromise = Promise.all(
+          deferredSpecs.map((spec) =>
+            createFsPipeline(
+              this._device,
+              spec.label,
+              this._marchPipeLayout,
+              this.vertexModule,
+              'ucVertexMain',
+              this._marchModule!,
+              'ucMarchFragmentMain',
+              MARCH_TARGETS,
+              spec.constants
+            ).then((pipeline) => {
+              if (!this._destroyed) {
+                this._marchVariants.set(spec.key, pipeline);
+              }
+            })
+          )
+        )
+          .then(() => {
+            this._marchVariantsWarmupPromise = undefined;
+          })
+          .catch((error: unknown) => {
+            this._marchVariantsWarmupPromise = undefined;
+            console.error('Failed to warm deferred UnifiedCloud march variants:', error);
+          });
+      }
     }
 
     if (

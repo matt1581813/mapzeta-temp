@@ -332,11 +332,11 @@ export class CloudTimestampProfiler {
     const cloudResolveMs = ms[2];
     const teacherPassMs = ms[3];
     const slot4Ms = ms[4];
-    const sceneLayerMs = slot.isScene ? ms[5] : 0;
-    const sceneOverMs = slot.isScene ? ms[6] : 0;
+    const sceneLayerMs = ms[5];
+    const sceneOverMs = ms[6];
     const cacheUpdateMs = ms[7];
-    const skyShellMs = slot.isScene ? slot4Ms : 0;
-    const compositeMs = slot.isScene ? skyShellMs + sceneLayerMs + sceneOverMs : slot4Ms;
+    const skyShellMs = slot4Ms;
+    const compositeMs = skyShellMs + sceneLayerMs + sceneOverMs;
     const totalGpuSpanMs =
       minTs !== undefined && maxTs !== undefined && maxTs >= minTs ? Number(maxTs - minTs) * 1e-6 : 0;
     slot.readBuffer.unmap();
@@ -364,11 +364,11 @@ export class CloudTimestampProfiler {
       teacherSamples: slot.teacherSamples,
       totalGpuSpanMs,
       secondaryMoonSkipped: slot.secondaryMoonSkipped,
+      skyShellMs,
+      sceneLayerMs,
+      sceneOverMs,
       ...(slot.isScene
         ? {
-            skyShellMs,
-            sceneLayerMs,
-            sceneOverMs,
             marchPipelineLabel: slot.marchPipelineLabel,
             atmoDirty: slot.atmoDirty,
           }

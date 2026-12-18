@@ -18,6 +18,7 @@ import {
 } from '../buildProceduralHeroScaffold.js';
 import mipBlitCode from '../shaders/unifiedCloudMipBlit.wgsl';
 import detailBakeCode from '../shaders/unifiedCloudDetailBake.wgsl';
+import detailCurlBakeCode from '../shaders/unifiedCloudDetailCurlBake.wgsl';
 import heroBakeCode from '../shaders/unifiedCloudHeroBake.wgsl';
 
 export interface CloudBakePipelines {
@@ -25,6 +26,7 @@ export interface CloudBakePipelines {
   readonly stretchBlitPipe: GPURenderPipeline;
   readonly detailBakeLayout: GPUBindGroupLayout;
   readonly detailBakePipe: GPUComputePipeline;
+  readonly detailCurlBakePipe: GPUComputePipeline;
   readonly detailMipLayout: GPUBindGroupLayout;
   readonly detailMipPipe: GPUComputePipeline;
   readonly heroBakeDensityLayout: GPUBindGroupLayout;
@@ -44,6 +46,10 @@ export function createBakePipelineTasks(
 ): Promise<CloudBakePipelines> {
   const mipModule = dev.createShaderModule({ label: 'ucMipBlit', code: mipBlitCode });
   const detailBakeModule = dev.createShaderModule({ label: 'ucDetailBake', code: detailBakeCode });
+  const detailCurlBakeModule = dev.createShaderModule({
+    label: 'ucDetailCurlBake',
+    code: detailCurlBakeCode,
+  });
   const heroBakeModule = dev.createShaderModule({ label: 'ucHeroBake', code: heroBakeCode });
 
   const mipPipeLayout = dev.createPipelineLayout({ bindGroupLayouts: [mipLayout] });
@@ -93,10 +99,16 @@ export function createBakePipelineTasks(
       },
     ],
   });
+  const detailBakePipeLayout = dev.createPipelineLayout({ bindGroupLayouts: [detailBakeLayout] });
   const detailBakePipePromise = dev.createComputePipelineAsync({
     label: 'ucDetailBakePipeline',
-    layout: dev.createPipelineLayout({ bindGroupLayouts: [detailBakeLayout] }),
+    layout: detailBakePipeLayout,
     compute: { module: detailBakeModule, entryPoint: 'ucBakeDetailVolumeMain' },
+  });
+  const detailCurlBakePipePromise = dev.createComputePipelineAsync({
+    label: 'ucDetailCurlBakePipeline',
+    layout: detailBakePipeLayout,
+    compute: { module: detailCurlBakeModule, entryPoint: 'ucBakeDetailCurlVolumeMain' },
   });
   const detailMipPipePromise = dev.createComputePipelineAsync({
     label: 'ucDetailMipPipeline',
@@ -162,15 +174,25 @@ export function createBakePipelineTasks(
     mipPipePromise,
     stretchBlitPipePromise,
     detailBakePipePromise,
+    detailCurlBakePipePromise,
     detailMipPipePromise,
     heroBakeDensityPipePromise,
     heroBakeAoPipePromise,
   ]).then(
-    ([mipPipe, stretchBlitPipe, detailBakePipe, detailMipPipe, heroBakeDensityPipe, heroBakeAoPipe]) => ({
+    ([
+      mipPipe,
+      stretchBlitPipe,
+      detailBakePipe,
+      detailCurlBakePipe,
+      detailMipPipe,
+      heroBakeDensityPipe,
+      heroBakeAoPipe,
+    ]) => ({
       mipPipe,
       stretchBlitPipe,
       detailBakeLayout,
       detailBakePipe,
+      detailCurlBakePipe,
       detailMipLayout,
       detailMipPipe,
       heroBakeDensityLayout,
@@ -253,6 +275,86 @@ export function bakeDetailVolume64(
   pass2.setBindGroup(0, mip2Group);
   pass2.dispatchWorkgroups(4, 4, 4);
   pass2.end();
+  dev.queue.submit([enc.finish()]);
+  void dev.queue.onSubmittedWorkDone().then(() => {
+    srcTex.destroy();
+  });
+  return dstTex;
+}
+
+/**
+ * Bake the single-slot 64^3 rgba8unorm (4 mips, 1.14 MiB) Cloud v2 detail + divergence-free curl volume:
+ * R = cauliflower detail fused with shape_detail.bin; GBA = discrete nabla x Psi curl.
+ */
+export function bakeDetailCurlVolume64(
+  dev: GPUDevice,
+  trackTexture: (desc: GPUTextureDescriptor) => GPUTexture,
+  repeatSampler: GPUSampler,
+  rawDetail32: Uint8Array<ArrayBuffer>,
+  bakeLayout: GPUBindGroupLayout,
+  bakePipe: GPUComputePipeline,
+  mipLayout: GPUBindGroupLayout,
+  mipPipe: GPUComputePipeline
+): GPUTexture {
+  const srcTex = dev.createTexture({
+    label: 'ucDetailCurlSrc32Tmp',
+    size: [32, 32, 32],
+    dimension: '3d',
+    format: 'r8unorm',
+    usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING,
+  });
+  dev.queue.writeTexture(
+    { texture: srcTex, mipLevel: 0 },
+    rawDetail32,
+    { bytesPerRow: 32, rowsPerImage: 32 },
+    [32, 32, 32]
+  );
+  const dstTex = trackTexture({
+    label: 'ucDetailCurl',
+    size: [64, 64, 64],
+    mipLevelCount: 4,
+    dimension: '3d',
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+  });
+  const mip0View = dstTex.createView({ dimension: '3d', baseMipLevel: 0, mipLevelCount: 1 });
+  const mip1View = dstTex.createView({ dimension: '3d', baseMipLevel: 1, mipLevelCount: 1 });
+  const mip2View = dstTex.createView({ dimension: '3d', baseMipLevel: 2, mipLevelCount: 1 });
+  const mip3View = dstTex.createView({ dimension: '3d', baseMipLevel: 3, mipLevelCount: 1 });
+  const bakeGroup = dev.createBindGroup({
+    layout: bakeLayout,
+    entries: [
+      { binding: 0, resource: srcTex.createView({ dimension: '3d' }) },
+      { binding: 1, resource: repeatSampler },
+      { binding: 2, resource: mip0View },
+    ],
+  });
+  const makeMipGroup = (src: GPUTextureView, dst: GPUTextureView): GPUBindGroup =>
+    dev.createBindGroup({
+      layout: mipLayout,
+      entries: [
+        { binding: 3, resource: src },
+        { binding: 4, resource: dst },
+      ],
+    });
+  const enc = dev.createCommandEncoder({ label: 'ucBakeDetailCurlVolume64' });
+  const pass0 = enc.beginComputePass({ label: 'ucDetailCurlBakePass' });
+  pass0.setPipeline(bakePipe);
+  pass0.setBindGroup(0, bakeGroup);
+  pass0.dispatchWorkgroups(16, 16, 16);
+  pass0.end();
+  const mipPasses: readonly [GPUTextureView, GPUTextureView, number, string][] = [
+    [mip0View, mip1View, 8, 'ucDetailCurlMip1Pass'],
+    [mip1View, mip2View, 4, 'ucDetailCurlMip2Pass'],
+    [mip2View, mip3View, 2, 'ucDetailCurlMip3Pass'],
+  ];
+  for (const [src, dst, wg, label] of mipPasses) {
+    const pass = enc.beginComputePass({ label });
+    pass.setPipeline(mipPipe);
+    pass.setBindGroup(0, makeMipGroup(src, dst));
+    pass.dispatchWorkgroups(wg, wg, wg);
+    pass.end();
+  }
   dev.queue.submit([enc.finish()]);
   void dev.queue.onSubmittedWorkDone().then(() => {
     srcTex.destroy();

@@ -8,7 +8,7 @@ export interface CloudSizeTargets {
   readonly lowHeight: number;
   readonly historyWidth: number;
   readonly historyHeight: number;
-  readonly historyScale: 0.5 | 1;
+  readonly historyScale: 0.5 | 0.75 | 1;
   readonly shellWidth: number;
   readonly shellHeight: number;
   readonly quality: UnifiedCloudQuality;
@@ -53,7 +53,7 @@ export interface CloudSizeTargets {
 }
 
 export interface CloudTargetPoolOptions {
-  readonly historyScale?: 0.5 | 1 | undefined;
+  readonly historyScale?: 0.5 | 0.75 | 1 | undefined;
   readonly includeMarchMoments?: boolean | undefined;
 }
 
@@ -156,7 +156,7 @@ export class CloudRenderTargetPool {
     const stride = unifiedCloudQualitySpecs[quality].bayerStride;
     const lowWidth = Math.max(1, Math.ceil(width / stride));
     const lowHeight = Math.max(1, Math.ceil(height / stride));
-    const shellStride = quality === 'low' ? 4 : quality === 'medium' ? 3 : 2;
+    const shellStride = quality === 'low' ? 5 : quality === 'medium' ? 4 : 3;
     const shellWidth = Math.max(1, Math.ceil(width / shellStride));
     const shellHeight = Math.max(1, Math.ceil(height / shellStride));
     const historyScale = options?.historyScale ?? 1;

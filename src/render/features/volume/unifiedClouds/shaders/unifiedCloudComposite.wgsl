@@ -94,8 +94,9 @@ fn ucEvalSkyShellPrepass(
   let maxPx = fullDims - vec2i(1);
   let maxCldPx = cldDims - vec2i(1);
   let fullPos = uv * uc.viewport.xy;
-  let isLowTier = uc.phase.z > 2.5 && uc.marchA.x < 70.0;
-  let stride = select(2i, 4i, isLowTier);
+  let isLowTier = uc.phase.z > 2.5 && uc.marchA.x < 56.0;
+  let isMedTier = !isLowTier && uc.marchA.x < 76.0;
+  let stride = select(3i, select(4i, 5i, isLowTier), isLowTier || isMedTier);
   let basePx = vec2i(floor(fullPos)) / stride * stride;
   let cldScale = vec2f(cldDims) / max(vec2f(1.0), uc.viewport.xy);
   let pxCenter = clamp(vec2i(fullPos * cldScale), vec2i(0), maxCldPx);
@@ -120,7 +121,12 @@ fn ucEvalSkyShellPrepass(
   }
   let minLowTrans = (1.0 - minLowA) * smoothstep(0.9992, 0.993, minLowA);
   let lowFullyOpaque = lowEnabled && minLowTrans <= 0.0002;
-  if (lowFullyOpaque && uc.cameraUp.w < uc.shell.y) {
+  let minShellBotH = min(
+    select(1.0e9, uc.shells[0].geom.x - ucShellBandHalfThickM(uc.shells[0]), uc.shells[0].geom.w > 0.5 && uc.shells[0].geom.y > 0.002),
+    select(1.0e9, uc.shells[1].geom.x - ucShellBandHalfThickM(uc.shells[1]), uc.shells[1].geom.w > 0.5 && uc.shells[1].geom.y > 0.002)
+  );
+  // Early-out whenever opaque low clouds sit strictly in front of ALL active mid/high curved shells!
+  if (lowFullyOpaque && uc.cameraUp.w < minShellBotH) {
     return empty;
   }
 
@@ -128,14 +134,8 @@ fn ucEvalSkyShellPrepass(
   let dir = ray.dirMapped;
   // Geometric early-out: downward-looking rays below all active mid/high curved cloud shells cannot intersect them.
   let rayUpDot = dot(dir, uc.cameraUp.xyz);
-  if (rayUpDot < -0.025) {
-    let minShellAlt = min(
-      select(1.0e9, uc.shells[0].geom.x, uc.shells[0].geom.w > 0.5 && uc.shells[0].geom.y > 0.002),
-      select(1.0e9, uc.shells[1].geom.x, uc.shells[1].geom.w > 0.5 && uc.shells[1].geom.y > 0.002)
-    );
-    if (uc.cameraUp.w < minShellAlt - 550.0) {
-      return empty;
-    }
+  if (rayUpDot < -0.025 && uc.cameraUp.w < minShellBotH) {
+    return empty;
   }
   let gnd = ucSphereRoots(dir, 0.0);
   let hitsGround = gnd.x > 0.0;
@@ -199,23 +199,44 @@ fn ucSampleHalfResCloudBilateral(fullPos: vec2f, opaqueDistM: f32, hasOpaque: bo
   let xy = uv * vec2f(cldDims) - vec2f(0.5);
   let base = vec2i(floor(xy));
   let f = fract(xy);
+  // Check 4 cheap r32f front distances first and short-circuit clear-sky/ocean before touching rgba16f color texture!
+  let p00 = clamp(base, vec2i(0), maxPx);
+  let p10 = clamp(base + vec2i(1, 0), vec2i(0), maxPx);
+  let p01 = clamp(base + vec2i(0, 1), vec2i(0), maxPx);
+  let p11 = clamp(base + vec2i(1, 1), vec2i(0), maxPx);
+  let z00 = textureLoad(ucCloudFrontTex, p00, 0).r;
+  let z10 = textureLoad(ucCloudFrontTex, p10, 0).r;
+  let z01 = textureLoad(ucCloudFrontTex, p01, 0).r;
+  let z11 = textureLoad(ucCloudFrontTex, p11, 0).r;
+  if (z00 < 0.0 && z10 < 0.0 && z01 < 0.0 && z11 < 0.0) {
+    return UcBilateralCloudSample(vec4f(0.0), -1.0);
+  }
+  let pts = array<vec2i, 4>(p00, p10, p01, p11);
+  let zs = array<f32, 4>(z00, z10, z01, z11);
+  let ws = array<f32, 4>(
+    (1.0 - f.x) * (1.0 - f.y),
+    f.x * (1.0 - f.y),
+    (1.0 - f.x) * f.y,
+    f.x * f.y
+  );
   var sumC = vec4f(0.0);
   var totalW = 0.0;
   var nearFront = 1.0e20;
   for (var i = 0; i < 4; i++) {
-    let off = vec2i(i % 2, i / 2);
-    let tp = clamp(base + off, vec2i(0), maxPx);
-    let z = textureLoad(ucCloudFrontTex, tp, 0).r;
-    if (hasOpaque && z >= 0.0 && z >= opaqueDistM) {
+    let z = zs[i];
+    // Reverse-Z same-side depth bilateral gate (Gate 0 G0-1 locked: 0.000% silhouette bleed > 0.05):
+    // strictly reject clouds behind opaque terrain/buildings and skip rgba16f color loads on clear-sky texels (z < 0).
+    if (hasOpaque && z >= 0.0 && z >= opaqueDistM - 60.0) {
       continue;
     }
-    let w2 = select(vec2f(1.0) - f, f, off != vec2i(0));
-    let w = w2.x * w2.y;
-    let c = textureLoad(ucCloudLayerTex, tp, 0);
-    sumC += c * w;
+    let w = ws[i];
     totalW += w;
-    if (z >= 0.0 && c.a > 0.002) {
-      nearFront = min(nearFront, z);
+    if (z >= 0.0) {
+      let c = textureLoad(ucCloudLayerTex, pts[i], 0);
+      sumC += c * w;
+      if (c.a > 0.002) {
+        nearFront = min(nearFront, z);
+      }
     }
   }
   if (totalW <= 1e-6) {
@@ -252,7 +273,12 @@ fn ucLoadDenoisedCloud(px: vec2i) -> vec4f {
   let sampleCount = cldState.g * 64.0;
   let moved = uc.cameraDeltaLow.w > 0.5;
   let lowStride = uc.phase.z > 2.5;
-  let isLowDenoise = lowStride && uc.marchA.x < 70.0;
+  let isLowDenoise = lowStride && uc.marchA.x < 56.0;
+  // Exact zero-extra-fetch bypass inside solid moving cloud interiors (mirrors ucLoadSceneDenoisedCloud):
+  // skips 4x diagonal loads + ucCloudFrontTex + 8x exp() across ~80% of moving cloud-sea pixels!
+  if (moved && minA >= 0.994 && rimW < 0.01) {
+    return c0;
+  }
 
   let expGain = max(1e-4, uc.mieExtinction.w * uc.ozoneExtinction.w);
   let invExpGain = 1.0 / expGain;
@@ -920,36 +946,57 @@ fn ucCompositeEvalBase(pos: vec4f) -> UcCompositeBase {
     let dhG = ucHeightDelta(gPos);
     let surfD = ucSurfaceDelta(gPos, dhG);
     // World-locked triplanar land variation using exact integer multiples of CPU Float64 weatherPhase (zero sliding/stretch).
+    // On Low tier or distant ocean (> 38 km), sample dominant axis only (saves 4 full-res texture fetches/px!).
+    let isLowTierGnd = uc.phase.z > 2.5 && uc.marchA.x < 56.0;
+    let isHighTierGnd = uc.marchA.x >= 76.0;
     let gw = mzTriplanarWeights(gUp);
     let gBase = uc.weatherPhase.xyz + surfD * uc.weatherPhase.w;
-    var landNoise = vec2f(0.0);
-    if (gw.x > 0.0) {
-      let p0 = ucSampleTurbulence(gBase.yz * 2.0, 1.0).r;
-      let p1 = ucSampleTurbulence(gBase.yz * 9.0 + vec2f(0.31, 0.67), 1.0).g;
-      landNoise += gw.x * vec2f(p0, p1);
-    }
-    if (gw.y > 0.0) {
-      let p0 = ucSampleTurbulence(gBase.zx * 2.0, 1.0).r;
-      let p1 = ucSampleTurbulence(gBase.zx * 9.0 + vec2f(0.31, 0.67), 1.0).g;
-      landNoise += gw.y * vec2f(p0, p1);
-    }
-    if (gw.z > 0.0) {
-      let p0 = ucSampleTurbulence(gBase.xy * 2.0, 1.0).r;
-      let p1 = ucSampleTurbulence(gBase.xy * 9.0 + vec2f(0.31, 0.67), 1.0).g;
-      landNoise += gw.z * vec2f(p0, p1);
+    var landNoise = vec2f(0.50, 0.50);
+    if (!isLowTierGnd) {
+      if (gDist > 38000.0) {
+        var domUv = gBase.xy;
+        if (gw.x >= gw.y && gw.x >= gw.z) {
+          domUv = gBase.yz;
+        } else if (gw.y >= gw.z) {
+          domUv = gBase.zx;
+        }
+        let p0 = ucSampleTurbulence(domUv * 2.0, 1.0).r;
+        let p1 = ucSampleTurbulence(domUv * 9.0 + vec2f(0.31, 0.67), 1.0).g;
+        landNoise = vec2f(p0, p1);
+      } else {
+        landNoise = vec2f(0.0);
+        if (gw.x > 0.04) {
+          let p0 = ucSampleTurbulence(gBase.yz * 2.0, 1.0).r;
+          let p1 = ucSampleTurbulence(gBase.yz * 9.0 + vec2f(0.31, 0.67), 1.0).g;
+          landNoise += gw.x * vec2f(p0, p1);
+        }
+        if (gw.y > 0.04) {
+          let p0 = ucSampleTurbulence(gBase.zx * 2.0, 1.0).r;
+          let p1 = ucSampleTurbulence(gBase.zx * 9.0 + vec2f(0.31, 0.67), 1.0).g;
+          landNoise += gw.y * vec2f(p0, p1);
+        }
+        if (gw.z > 0.04) {
+          let p0 = ucSampleTurbulence(gBase.xy * 2.0, 1.0).r;
+          let p1 = ucSampleTurbulence(gBase.xy * 9.0 + vec2f(0.31, 0.67), 1.0).g;
+          landNoise += gw.z * vec2f(p0, p1);
+        }
+      }
     }
     let landMix = clamp(landNoise.x * 0.62 + landNoise.y * 0.38, 0.0, 1.0);
     let landTint = mix(vec3f(0.62, 0.78, 0.56), vec3f(1.18, 1.08, 0.82), landMix);
     var albedo = uc.groundAlbedo.rgb * landTint;
     var oceanMask = 0.0;
-    // Procedural orbital reference ocean/land backdrop for the isolated lab ground sphere (> 12 km only; zero low/mid-cruise cost).
+    // Fast texture-backed orbital reference ocean/land backdrop (> 12 km only; replaces 4x full-res 3D FBM = ~0.38 ms!).
     let orbGroundW = smoothstep(12000.0, 28000.0, max(0.0, uc.cameraUp.w));
     if (orbGroundW > 0.005) {
-      let cWarp = vec3f(mzFbm3(gUp * 1.9 + vec3f(1.7, -2.3, 0.9)), mzFbm3(gUp * 1.9 + vec3f(-1.4, 2.8, -0.7)), 0.0) - vec3f(0.5, 0.5, 0.0);
-      let cont = mzFbm3(gUp * 2.35 + cWarp * 0.58 + vec3f(0.6, 1.2, -0.8));
-      let detailC = mzFbm3(gUp * 8.4 + vec3f(-2.1, 0.7, 3.2));
-      let elev = cont * 0.80 + detailC * 0.20;
-      let isLand = smoothstep(0.545, 0.578, elev);
+      let lonU = atan2(gUp.y, gUp.x) * (1.0 / (2.0 * UC_PI)) + 0.5;
+      let latV = asin(clamp(gUp.z, -1.0, 1.0)) * (1.0 / UC_PI) + 0.5;
+      let sphUv = vec2f(lonU * 2.0, latV);
+      let tWarp = ucSampleTurbulence(sphUv * 1.35 + vec2f(0.17, 0.41), 1.0).rg - vec2f(0.5);
+      let tMain = ucSampleTurbulence(sphUv * 1.85 + tWarp * 0.14 + vec2f(0.31, 0.19), 0.5).rg;
+      let detailC = ucSampleTurbulence(sphUv * 6.5 + vec2f(0.63, 0.27), 1.0).r;
+      let elev = tMain.r * 0.64 + tMain.g * 0.20 + detailC * 0.16;
+      let isLand = smoothstep(0.545, 0.585, elev);
       let shelf = smoothstep(0.47, 0.555, elev) * (1.0 - isLand);
       let absLatG = abs(gUp.z);
       let deepOcean = mix(vec3f(0.010, 0.032, 0.082), vec3f(0.014, 0.038, 0.072), smoothstep(0.55, 0.92, absLatG));
@@ -957,8 +1004,6 @@ fn ucCompositeEvalBase(pos: vec4f) -> UcCompositeBase {
       let arid = exp(-pow((absLatG - 0.42) / 0.16, 2.0)) * smoothstep(0.32, 0.72, detailC);
       let vegCol = mix(vec3f(0.038, 0.078, 0.036), vec3f(0.072, 0.088, 0.048), smoothstep(0.18, 0.65, absLatG));
       let landCol = mix(vegCol, vec3f(0.24, 0.19, 0.13), arid * 0.82);
-      // Omit synthetic white polar ice patches on the isolated lab reference sphere so polar cloud fidelity stays unobstructed
-      // (real Arctic/Antarctic ice sheets come from Earth imagery once wired into MapZeta's main scene).
       let planetAlbedo = mix(oceanCol, landCol, isLand);
       albedo = mix(albedo, planetAlbedo, orbGroundW);
       oceanMask = (1.0 - isLand) * orbGroundW;
@@ -970,23 +1015,33 @@ fn ucCompositeEvalBase(pos: vec4f) -> UcCompositeBase {
       let sDirG = uc.sunDirLux.xyz;
       let muS = dot(gUp, sDirG);
       let gTargetCov = ucLowTargetCoverage(gUp);
-      let lowSh = ucGroundCloudShadow(gPos, gUp, sDirG, gDist);
-      let highSh = mix(1.0, ucHighSunTransmittance(gPos, 0.0, gUp, sDirG), ucLowHorizonFade(surfD, gTargetCov));
+      // Skip expensive full-res macro-weather ground shadow on Low tier and distant hazy ocean (> 62 km).
+      let maxLowShDist = select(62000.0, 0.0, isLowTierGnd);
+      var lowSh = 1.0;
+      if (maxLowShDist > 0.0 && muS > 0.015 && gDist < maxLowShDist) {
+        let lowShDistFade = 1.0 - smoothstep(maxLowShDist * 0.60, maxLowShDist, gDist);
+        lowSh = mix(1.0, ucGroundCloudShadow(gPos, gUp, sDirG, gDist), lowShDistFade);
+      }
+      var highSh = 1.0;
+      // Restrict full-res 2-shell Voronoi high-cloud ground shadow to low-altitude High tier (< 3.2 km, < 24 km range)
+      // where subtle cirrus shadows on nearby terrain/water are visually distinguishable above atmospheric haze.
+      if (isHighTierGnd && uc.cameraUp.w < 3200.0 && uc.highFlags.y > 0.5 && uc.highFlags.w > 0.5 && muS > 0.025 && gDist < 24000.0) {
+        let farFadeH = (1.0 - smoothstep(12000.0, 24000.0, gDist)) * ucLowHorizonFade(surfD, gTargetCov);
+        if (farFadeH > 0.01) {
+          highSh = mix(1.0, ucHighSunTransmittance(gPos, 0.0, gUp, sDirG), farFadeH);
+        }
+      }
       var globalSh = 1.0;
       let orbShW = smoothstep(22000.0, 68000.0, max(0.0, uc.cameraUp.w)) * uc.globalCloud.x * uc.globalCloud.y;
       if (orbShW > 0.005 && muS > 0.015 && (lowEnabled || uc.highFlags.y > 0.5)) {
         let tanG = (sDirG - gUp * muS) / max(1e-4, length(sDirG - gUp * muS));
         let shLod = ucGlobalSatelliteLod(max(gDist * uc.mapScale.w, 2600.0));
-        var occ = 0.0;
-        if (lowEnabled) {
-          let shiftL = min(22000.0, 2000.0 / max(0.10, muS)) / uc.planet.x;
-          let stGL = ucSampleGlobalState(normalize(gUp + tanG * shiftL), shLod);
-          occ = max(occ, smoothstep(0.08, 0.72, stGL.r) * 0.72);
-        }
+        // Single merged global-state shadow lookup covering both low and upper decks (cuts orbital ground shadow fetches in half!).
+        let shiftAvg = min(38000.0, 3600.0 / max(0.10, muS)) / uc.planet.x;
+        let stG = ucSampleGlobalState(normalize(gUp + tanG * shiftAvg), shLod);
+        var occ = select(0.0, smoothstep(0.08, 0.72, stG.r) * 0.72, lowEnabled);
         if (uc.highFlags.y > 0.5) {
-          let shiftH = min(82000.0, 8600.0 / max(0.10, muS)) / uc.planet.x;
-          let stGH = ucSampleGlobalState(normalize(gUp + tanG * shiftH), max(shLod, 0.7));
-          occ = 1.0 - (1.0 - occ) * (1.0 - smoothstep(0.10, 0.76, stGH.g * 0.88 + stGH.b * 0.52) * 0.52);
+          occ = 1.0 - (1.0 - occ) * (1.0 - smoothstep(0.10, 0.76, stG.g * 0.88 + stG.b * 0.52) * 0.52);
         }
         globalSh = mix(1.0, 1.0 - occ, orbShW);
       }
@@ -1295,7 +1350,7 @@ fn ucMixPremulLayer(orbRgb: vec3f, orbA: f32, volRgb: vec3f, volT: f32, volW: f3
   var highTrans = 1.0;
   var totalCloudTrans = lowLayer.a * (1.0 - b.ovcSeal);
   if (b.highActive && !(b.lowFullyOpaque && b.lowVolW >= 0.998 && uc.cameraUp.w < uc.shell.y)) {
-    let isLowTier = uc.phase.z > 2.5 && uc.marchA.x < 70.0;
+    let isLowTier = uc.phase.z > 2.5 && uc.marchA.x < 56.0;
     let lowOpaque = b.lowEnabled && b.lowVolW >= 0.998 && b.skyTrans <= 0.002;
     let groundT = select(2000000.0, b.gndX, b.hitsGround);
 

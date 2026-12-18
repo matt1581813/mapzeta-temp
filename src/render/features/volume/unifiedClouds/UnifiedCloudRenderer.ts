@@ -7,12 +7,14 @@ import type {
 } from '../../../../shared/volume/UnifiedClouds.js';
 import {
   bakeAtmosphereLuts,
+  bakeDetailCurlVolume64,
   bakeDetailVolume64,
   bakeProceduralHeroAtlas,
   createBakePipelineTasks,
   uploadStbnStorageBuffer,
   uploadVolume3D,
 } from './core/CloudAssetBaker.js';
+import { CloudVolumeCache } from './cache/CloudVolumeCache.js';
 import {
   AP_DEPTH,
   AP_HEIGHT,
@@ -35,6 +37,7 @@ import {
   MARCH_MAT_BINDINGS,
   PREPASS_MAT_BINDINGS,
   TEACHER_MAT_BINDINGS,
+  type CloudPipelineVersion,
 } from './core/CloudPipelineLibrary.js';
 import {
   CloudTimestampProfiler,
@@ -112,6 +115,8 @@ export interface UnifiedCloudCreateOptions {
   readonly initialCameraHeightMetres?: number;
   /** Compile premultiplied Reverse-Z main-scene composite & FP32 over pipelines during initialization. */
   readonly enableSceneIntegration?: boolean;
+  /** Select Cloud v2 (3D metric cache + <=10-slot unified march, default) or legacy v1 for A/B rollback. */
+  readonly pipelineVersion?: CloudPipelineVersion | undefined;
 }
 
 /**
@@ -132,6 +137,7 @@ export class UnifiedCloudRenderer {
   private readonly _globalWeather: GlobalWeatherSystem;
   private _pipelines!: CloudPipelineLibrary;
   private _weatherTextures!: CloudWeatherTextureHelper;
+  private _volumeCache: CloudVolumeCache | undefined;
   private readonly _onTargetsRecreated = (): void => {
     this._frameState.invalidateHistory();
   };
@@ -164,6 +170,18 @@ export class UnifiedCloudRenderer {
   private _teacherMaterialGroup: GPUBindGroup | undefined;
   private _compositeMaterialGroup: GPUBindGroup | undefined;
   private _compositePrepassMaterialGroup: GPUBindGroup | undefined;
+  private _v2StbnBuffer: GPUBuffer | undefined;
+  private _v2DetailCurlView: GPUTextureView | undefined;
+  private _v2TransmittanceView: GPUTextureView | undefined;
+  private _v2AtmoSmallLutView: GPUTextureView | undefined;
+  private _v2AerialView: GPUTextureView | undefined;
+  private _v2MarchMaterialGroups: [GPUBindGroup | undefined, GPUBindGroup | undefined] = [
+    undefined,
+    undefined,
+  ];
+  private _v2MarchStandalonePassGroup: GPUBindGroup | undefined;
+  private _v2MarchSceneDepthView: GPUTextureView | undefined;
+  private _v2MarchScenePassGroup: GPUBindGroup | undefined;
 
   private _hasVdbAtlas = false;
   private _destroyed = false;
@@ -281,6 +299,7 @@ export class UnifiedCloudRenderer {
   setGlobalSynopticCyclone(config: GlobalSynopticCycloneConfig | undefined): void {
     this._globalWeather.setSynopticCyclone(config);
     this._frameState.invalidateLightGrid();
+    this._volumeCache?.invalidateAll();
   }
 
   /** Read back the active planetary synoptic cyclone/typhoon configuration, if any. */
@@ -295,11 +314,13 @@ export class UnifiedCloudRenderer {
    */
   setGlobalWeatherRegion(region: UnifiedCloudRegionOverlay | undefined): void {
     this._globalWeather.setGlobalWeatherRegion(region);
+    this._volumeCache?.invalidateAll();
   }
 
   /** Upload or hot-swap a 2:1 equirectangular non-premultiplied RGBA8 global weather state pair (Layer 0 + optional Layer 1). */
   registerGlobalCloudMap(layer0: UnifiedCloudWeatherSource, layer1?: UnifiedCloudWeatherSource): void {
     this._globalWeather.registerGlobalCloudMap(layer0, layer1);
+    this._volumeCache?.invalidateAll();
   }
 
   /** Upload a 2048^2 high-altitude cloud pack lazily, generate its mip chain, and bind it without stalling startup. */
@@ -312,6 +333,7 @@ export class UnifiedCloudRenderer {
     this._ensureShellCloudArrayCapacity(tex.width, tex.height);
     this._boundShellMidTex = undefined;
     this._boundShellHighTex = undefined;
+    this._volumeCache?.invalidateLightOnly();
   }
 
   /** Wait for any in-flight background pipeline variant required by `settings` and `cameraHeightMetres`. */
@@ -348,6 +370,11 @@ export class UnifiedCloudRenderer {
 
   addTimingListener(listener: (snap: UnifiedCloudTimingSnapshot) => void): () => void {
     return this._profiler.addTimingListener(listener);
+  }
+
+  /** Active cloud pipeline version (`'v2'` 3D authoritative field or `'v1'` rollback path). */
+  get pipelineVersion(): CloudPipelineVersion {
+    return this._pipelines.pipelineVersion;
   }
 
   invalidateHistory(): void {
@@ -394,7 +421,16 @@ export class UnifiedCloudRenderer {
       colorScale
     );
     const tsSlot = this._profiler.acquireSlot(true, prepared.atmoDirty);
-    this._encodeCoreCloudPasses(encoder, prepared, tsSlot);
+    this._encodeCoreCloudPasses(
+      encoder,
+      prepared,
+      camera,
+      light,
+      settings,
+      timestampMs,
+      sceneDepthView,
+      tsSlot
+    );
 
     if (prepared.isTeacher || !this._pipelines.hasScenePrepass) {
       const hdrSceneView = this._targetPool.ensureSceneFallbackHdr(prepared.targets);
@@ -600,7 +636,7 @@ export class UnifiedCloudRenderer {
 
     const tsSlot = this._profiler.acquireSlot(false, prepared.atmoDirty);
     const enc = this.device.createCommandEncoder({ label: 'ucFrameEncoder' });
-    this._encodeCoreCloudPasses(enc, prepared, tsSlot);
+    this._encodeCoreCloudPasses(enc, prepared, camera, light, settings, timestampMs, undefined, tsSlot);
 
     if (!isTeacher && runSkyShell) {
       const pass = enc.beginRenderPass({
@@ -609,7 +645,15 @@ export class UnifiedCloudRenderer {
           { view: targets.skyShellBackView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
           { view: targets.skyShellFrontView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
         ],
-        ...(tsSlot ? { timestampWrites: { querySet: tsSlot.querySet, beginningOfPassWriteIndex: 8 } } : {}),
+        ...(tsSlot
+          ? {
+              timestampWrites: {
+                querySet: tsSlot.querySet,
+                beginningOfPassWriteIndex: 8,
+                endOfPassWriteIndex: 9,
+              },
+            }
+          : {}),
       });
       const activeCompositeMaterialGroup = this._getCompositeMaterialGroup();
       const lunarActive = this._frameState.uniformData[99]! > 0.0;
@@ -619,6 +663,9 @@ export class UnifiedCloudRenderer {
       pass.setBindGroup(2, targets.compositeRealtimeGroups![writeHist]);
       pass.draw(3);
       pass.end();
+      if (tsSlot) {
+        tsSlot.mask |= 1 << 4;
+      }
     }
     {
       const pass = enc.beginRenderPass({
@@ -626,8 +673,14 @@ export class UnifiedCloudRenderer {
         colorAttachments: [
           { view: targets.hdrSceneView!, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
         ],
-        ...(tsSlot && (isTeacher || !runSkyShell)
-          ? { timestampWrites: { querySet: tsSlot.querySet, beginningOfPassWriteIndex: 8 } }
+        ...(tsSlot
+          ? {
+              timestampWrites: {
+                querySet: tsSlot.querySet,
+                beginningOfPassWriteIndex: 10,
+                endOfPassWriteIndex: 11,
+              },
+            }
           : {}),
       });
       if (isTeacher) {
@@ -645,15 +698,22 @@ export class UnifiedCloudRenderer {
       }
       pass.draw(3);
       pass.end();
+      if (tsSlot) {
+        tsSlot.mask |= 1 << 5;
+      }
     }
 
     if (!isTeacher) {
-      for (let lvl = 0; lvl < 6; lvl++) {
+      const bloomLevels = settings.quality === 'low' ? 1 : 6;
+      for (let lvl = 0; lvl < bloomLevels; lvl++) {
         const pass = enc.beginRenderPass({
           label: `Unified cloud bloom down ${lvl}`,
           colorAttachments: [
             { view: targets.bloomViews[lvl]!, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
           ],
+          ...(tsSlot && lvl === 0
+            ? { timestampWrites: { querySet: tsSlot.querySet, beginningOfPassWriteIndex: 12 } }
+            : {}),
         });
         pass.setPipeline(
           lvl === 0 ? this._pipelines.bloomPrefilterPipeline! : this._pipelines.bloomDownPipeline!
@@ -664,8 +724,8 @@ export class UnifiedCloudRenderer {
         pass.draw(3);
         pass.end();
       }
-      for (let step = 0; step < 5; step++) {
-        const dstLvl = 4 - step;
+      for (let dstLvl = bloomLevels - 2; dstLvl >= 0; dstLvl--) {
+        const step = 4 - dstLvl;
         const pass = enc.beginRenderPass({
           label: `Unified cloud bloom up ${dstLvl}`,
           colorAttachments: [{ view: targets.bloomViews[dstLvl]!, loadOp: 'load', storeOp: 'store' }],
@@ -685,7 +745,20 @@ export class UnifiedCloudRenderer {
         colorAttachments: [
           { view: presentationView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] },
         ],
-        ...(tsSlot ? { timestampWrites: { querySet: tsSlot.querySet, endOfPassWriteIndex: 9 } } : {}),
+        ...(tsSlot
+          ? {
+              timestampWrites: isTeacher
+                ? {
+                    querySet: tsSlot.querySet,
+                    beginningOfPassWriteIndex: 12,
+                    endOfPassWriteIndex: 13,
+                  }
+                : {
+                    querySet: tsSlot.querySet,
+                    endOfPassWriteIndex: 13,
+                  },
+            }
+          : {}),
       });
       pass.setPipeline(this._pipelines.presentPipeline!);
       pass.setBindGroup(0, this._sharedGroup);
@@ -694,7 +767,7 @@ export class UnifiedCloudRenderer {
       pass.draw(3);
       pass.end();
       if (tsSlot) {
-        tsSlot.mask |= 1 << 4;
+        tsSlot.mask |= 1 << 6;
       }
     }
 
@@ -727,6 +800,12 @@ export class UnifiedCloudRenderer {
     this._destroyed = true;
     this._frameState.dispose();
     this._globalWeather.destroy();
+    this._volumeCache?.destroy();
+    this._volumeCache = undefined;
+    this._v2MarchMaterialGroups = [undefined, undefined];
+    this._v2MarchStandalonePassGroup = undefined;
+    this._v2MarchScenePassGroup = undefined;
+    this._v2MarchSceneDepthView = undefined;
     this._pipelines?.destroy();
     this._clearMaterialPairGroups();
     this._boundShellMidTex = undefined;
@@ -853,6 +932,7 @@ export class UnifiedCloudRenderer {
     });
 
     const enableSceneIntegration = options?.enableSceneIntegration === true;
+    const pipelineVersion: CloudPipelineVersion = options?.pipelineVersion ?? 'v2';
     const preferVdb = (options?.initialSettings?.vdbBlendWeight ?? 0.36) > 0.001;
     const startupCompSpec = resolveStartupCompositeSpec(
       options?.initialSettings,
@@ -865,8 +945,18 @@ export class UnifiedCloudRenderer {
       enableSceneIntegration,
       preferVdb,
       startupCompSpec,
+      pipelineVersion,
     });
     this._targetPool.configure(enableSceneIntegration, this._pipelines.targetPoolLayouts);
+    if (pipelineVersion === 'v2') {
+      this._volumeCache = new CloudVolumeCache(dev, {
+        trackTexture: (desc) => this._trackTexture(desc),
+        releaseTexture: (tex) => this._releaseTexture(tex),
+        trackBuffer: (desc) => this._trackBuffer(desc),
+        releaseBuffer: (buf) => this._releaseBuffer(buf),
+      });
+      this._volumeCache.configure(this._pipelines.v2CacheLayouts);
+    }
 
     this._weatherTextures = new CloudWeatherTextureHelper(dev, {
       trackTexture: (desc) => this._trackTexture(desc),
@@ -908,18 +998,35 @@ export class UnifiedCloudRenderer {
         'ucLocalWeatherArray'
       );
       const shapeTex = uploadVolume3D(dev, trackTex, assets.shape, 128, 128, 128, 'r8unorm', 'ucShape', true);
-      const detailTex = bakeDetailVolume64(
-        dev,
-        trackTex,
-        this._repeatSampler,
-        assets.detail,
-        bake.detailBakeLayout,
-        bake.detailBakePipe,
-        bake.detailMipLayout,
-        bake.detailMipPipe
-      );
+      const detailTex =
+        pipelineVersion === 'v2'
+          ? bakeDetailCurlVolume64(
+              dev,
+              trackTex,
+              this._repeatSampler,
+              assets.detail,
+              bake.detailBakeLayout,
+              bake.detailCurlBakePipe,
+              bake.detailMipLayout,
+              bake.detailMipPipe
+            )
+          : bakeDetailVolume64(
+              dev,
+              trackTex,
+              this._repeatSampler,
+              assets.detail,
+              bake.detailBakeLayout,
+              bake.detailBakePipe,
+              bake.detailMipLayout,
+              bake.detailMipPipe
+            );
       const curlTex = uploadVolume3D(dev, trackTex, assets.curl, 64, 64, 64, 'rgba8unorm', 'ucCurl', true);
       const stbnBuffer = uploadStbnStorageBuffer(dev, trackBuf, assets.stbn, 'ucStbnBuffer');
+      this._v2StbnBuffer = stbnBuffer;
+      this._v2DetailCurlView = detailTex.createView({ dimension: '3d' });
+      this._v2TransmittanceView = tView;
+      this._v2AtmoSmallLutView = atmoSmallLutView;
+      this._v2AerialView = aerialV;
       const externalVdb =
         assets.vdbAtlas &&
         assets.vdbAtlas.width > 1 &&
@@ -1062,7 +1169,21 @@ export class UnifiedCloudRenderer {
     timestampMs: number,
     overrideExposureScale: number | undefined
   ): PreparedFrameEncode {
-    const targets = this._targetPool.ensureTargets(width, height, settings.quality, this._onTargetsRecreated);
+    const historyScale: 0.5 | 0.75 | 1 =
+      this._pipelines.pipelineVersion === 'v2'
+        ? settings.quality === 'low'
+          ? 0.5
+          : settings.quality === 'medium'
+            ? 0.75
+            : 1
+        : 1;
+    const targets = this._targetPool.ensureTargets(
+      width,
+      height,
+      settings.quality,
+      this._onTargetsRecreated,
+      { historyScale }
+    );
     const prepared = this._frameState.prepareFrame({
       targets,
       width,
@@ -1094,6 +1215,11 @@ export class UnifiedCloudRenderer {
   private _encodeCoreCloudPasses(
     enc: GPUCommandEncoder,
     prepared: PreparedFrameEncode,
+    camera: UnifiedCloudFrameCamera,
+    light: UnifiedCloudFrameLight,
+    settings: UnifiedCloudSettings,
+    timestampMs: number,
+    sceneDepthView: GPUTextureView | undefined,
     tsSlot: CloudTimestampSlot | undefined
   ): void {
     const {
@@ -1168,64 +1294,117 @@ export class UnifiedCloudRenderer {
         tsSlot.mask |= 1 << 3;
       }
     } else if (lowActive) {
-      if (lightGridDirty && this._pipelines.lightGridPipeline) {
-        const pass = enc.beginComputePass({
-          label: 'Unified cloud light-field froxel',
-          ...(tsSlot
-            ? {
-                timestampWrites: {
-                  querySet: tsSlot.querySet,
-                  beginningOfPassWriteIndex: 14,
-                  endOfPassWriteIndex: 15,
-                },
-              }
-            : {}),
+      if (
+        this._pipelines.pipelineVersion === 'v2' &&
+        this._volumeCache !== undefined &&
+        this._pipelines.v2CachePipelines !== undefined
+      ) {
+        this._volumeCache.ensureAllocated(settings.quality, () => {
+          this._v2MarchMaterialGroups = [undefined, undefined];
         });
-        pass.setPipeline(this._pipelines.lightGridPipeline);
-        pass.setBindGroup(0, this._sharedGroup);
-        pass.setBindGroup(1, this._getLightGridMaterialGroup());
-        pass.setBindGroup(2, targets.lightGridWriteGroup);
-        pass.dispatchWorkgroups(
-          Math.ceil(targets.lightGridNx / 8),
-          Math.ceil(targets.lightGridNy / 8),
-          Math.ceil(targets.lightGridNz / 2)
-        );
-        pass.end();
-        if (tsSlot) {
-          tsSlot.mask |= 1 << 7;
-        }
-      }
-      {
-        const pass = enc.beginRenderPass({
-          label: 'Unified cloud march',
-          colorAttachments: [
-            { view: targets.marchColorView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] },
-            { view: targets.marchFrontView, loadOp: 'clear', storeOp: 'store', clearValue: [-1, 0, 0, 0] },
-          ],
-          ...(tsSlot
-            ? {
-                timestampWrites: {
-                  querySet: tsSlot.querySet,
-                  beginningOfPassWriteIndex: 2,
-                  endOfPassWriteIndex: 3,
-                },
-              }
-            : {}),
-        });
-        const marchPipeline = this._pipelines.selectMarchPipeline(
+        this._volumeCache.updateAndEncode(
+          enc,
+          this._sharedGroup,
+          this._getLightGridMaterialGroup(),
+          this._pipelines.v2CachePipelines,
+          camera,
+          light,
+          settings,
           this._frameState.uniformData,
-          this._hasVdbAtlas,
-          prepared.localPannusPossible
+          this.bottomRadiusMetres,
+          sceneDepthView !== undefined,
+          timestampMs,
+          tsSlot
         );
-        pass.setPipeline(marchPipeline);
-        pass.setBindGroup(0, this._sharedGroup);
-        pass.setBindGroup(1, this._getMarchMaterialGroup());
-        pass.setBindGroup(2, targets.lightGridReadGroup);
-        pass.draw(3);
-        pass.end();
-        if (tsSlot) {
-          tsSlot.mask |= 1 << 1;
-          tsSlot.marchPipelineLabel = marchPipeline.label;
+        {
+          const pass = enc.beginRenderPass({
+            label: 'Unified cloud v2 march',
+            colorAttachments: [
+              { view: targets.marchColorView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] },
+              { view: targets.marchFrontView, loadOp: 'clear', storeOp: 'store', clearValue: [-1, 0, 0, 0] },
+            ],
+            ...(tsSlot
+              ? {
+                  timestampWrites: {
+                    querySet: tsSlot.querySet,
+                    beginningOfPassWriteIndex: 2,
+                    endOfPassWriteIndex: 3,
+                  },
+                }
+              : {}),
+          });
+          const marchPipeline = this._pipelines.selectV2MarchPipeline(this._frameState.uniformData);
+          pass.setPipeline(marchPipeline);
+          pass.setBindGroup(0, this._sharedGroup);
+          pass.setBindGroup(1, this._getV2MarchMaterialGroup(this._volumeCache.activeGeneration));
+          pass.setBindGroup(2, this._getV2MarchPassGroup(sceneDepthView));
+          pass.draw(3);
+          pass.end();
+          if (tsSlot) {
+            tsSlot.mask |= 1 << 1;
+            tsSlot.marchPipelineLabel = marchPipeline.label;
+          }
+        }
+      } else {
+        if (lightGridDirty && this._pipelines.lightGridPipeline) {
+          const pass = enc.beginComputePass({
+            label: 'Unified cloud light-field froxel',
+            ...(tsSlot
+              ? {
+                  timestampWrites: {
+                    querySet: tsSlot.querySet,
+                    beginningOfPassWriteIndex: 14,
+                    endOfPassWriteIndex: 15,
+                  },
+                }
+              : {}),
+          });
+          pass.setPipeline(this._pipelines.lightGridPipeline);
+          pass.setBindGroup(0, this._sharedGroup);
+          pass.setBindGroup(1, this._getLightGridMaterialGroup());
+          pass.setBindGroup(2, targets.lightGridWriteGroup);
+          pass.dispatchWorkgroups(
+            Math.ceil(targets.lightGridNx / 8),
+            Math.ceil(targets.lightGridNy / 8),
+            Math.ceil(targets.lightGridNz / 2)
+          );
+          pass.end();
+          if (tsSlot) {
+            tsSlot.mask |= 1 << 7;
+          }
+        }
+        {
+          const pass = enc.beginRenderPass({
+            label: 'Unified cloud march',
+            colorAttachments: [
+              { view: targets.marchColorView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] },
+              { view: targets.marchFrontView, loadOp: 'clear', storeOp: 'store', clearValue: [-1, 0, 0, 0] },
+            ],
+            ...(tsSlot
+              ? {
+                  timestampWrites: {
+                    querySet: tsSlot.querySet,
+                    beginningOfPassWriteIndex: 2,
+                    endOfPassWriteIndex: 3,
+                  },
+                }
+              : {}),
+          });
+          const marchPipeline = this._pipelines.selectMarchPipeline(
+            this._frameState.uniformData,
+            this._hasVdbAtlas,
+            prepared.localPannusPossible
+          );
+          pass.setPipeline(marchPipeline);
+          pass.setBindGroup(0, this._sharedGroup);
+          pass.setBindGroup(1, this._getMarchMaterialGroup());
+          pass.setBindGroup(2, targets.lightGridReadGroup);
+          pass.draw(3);
+          pass.end();
+          if (tsSlot) {
+            tsSlot.mask |= 1 << 1;
+            tsSlot.marchPipelineLabel = marchPipeline.label;
+          }
         }
       }
       {
@@ -1400,5 +1579,52 @@ export class UnifiedCloudRenderer {
       PREPASS_MAT_BINDINGS
     );
     return this._compositePrepassMaterialGroup;
+  }
+
+  private _getV2MarchMaterialGroup(gen: 0 | 1): GPUBindGroup {
+    let group = this._v2MarchMaterialGroups[gen];
+    if (!group) {
+      const views = this._volumeCache!.getGenerationViews(gen);
+      group = this.device.createBindGroup({
+        layout: this._pipelines.v2MarchMaterialLayout,
+        entries: [
+          { binding: 0, resource: { buffer: views.activeParamsBuf } },
+          { binding: 1, resource: { buffer: views.brickOutBuf } },
+          { binding: 2, resource: { buffer: this._v2StbnBuffer! } },
+          { binding: 3, resource: views.nearMacroView },
+          { binding: 4, resource: views.farMacroView },
+          { binding: 5, resource: views.columnView },
+          { binding: 6, resource: views.nearLightView },
+          { binding: 7, resource: views.farLightView },
+          { binding: 8, resource: this._v2DetailCurlView! },
+          { binding: 9, resource: this._v2TransmittanceView! },
+          { binding: 10, resource: this._v2AtmoSmallLutView! },
+        ],
+      });
+      this._v2MarchMaterialGroups[gen] = group;
+    }
+    return group;
+  }
+
+  private _getV2MarchPassGroup(sceneDepthView: GPUTextureView | undefined): GPUBindGroup {
+    if (!this._pipelines.sceneIntegration) {
+      this._v2MarchStandalonePassGroup ??= this.device.createBindGroup({
+        layout: this._pipelines.v2MarchPassLayout,
+        entries: [{ binding: 0, resource: this._v2AerialView! }],
+      });
+      return this._v2MarchStandalonePassGroup;
+    }
+    if (this._v2MarchScenePassGroup && this._v2MarchSceneDepthView === sceneDepthView) {
+      return this._v2MarchScenePassGroup;
+    }
+    this._v2MarchSceneDepthView = sceneDepthView;
+    this._v2MarchScenePassGroup = this.device.createBindGroup({
+      layout: this._pipelines.v2MarchPassLayout,
+      entries: [
+        { binding: 0, resource: this._v2AerialView! },
+        { binding: 1, resource: sceneDepthView! },
+      ],
+    });
+    return this._v2MarchScenePassGroup;
   }
 }

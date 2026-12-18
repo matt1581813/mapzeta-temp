@@ -25,7 +25,7 @@ fn ucLoadSceneDenoisedCloud(px: vec2i) -> vec4f {
   }
   let minA = min(c0.a, min(min(cL.a, cR.a), min(cU.a, cD.a)));
   let moved = uc.cameraDeltaLow.w > 0.5;
-  let isLowDenoise = uc.phase.z > 2.5 && uc.marchA.x < 70.0;
+  let isLowDenoise = uc.phase.z > 2.5 && uc.marchA.x < 56.0;
   let needMicroContrast = !moved && !isLowDenoise && uc.cameraUp.w < 22000.0;
   // Exact zero-ALU bypass inside opaque cloud interiors whenever micro-contrast is inactive (rimW == 0 -> outP == c0P).
   if (minA >= 0.996 && !needMicroContrast) {
@@ -100,8 +100,9 @@ fn ucLoadSceneDenoisedCloud(px: vec2i) -> vec4f {
   let maxPx = fullDims - vec2i(1);
   let maxCldPx = cldDims - vec2i(1);
   let fullPos = uv * uc.viewport.xy;
-  let isLowTier = uc.phase.z > 2.5 && uc.marchA.x < 70.0;
-  let stride = select(2i, 4i, isLowTier);
+  let isLowTier = uc.phase.z > 2.5 && uc.marchA.x < 56.0;
+  let isMedTier = !isLowTier && uc.marchA.x < 76.0;
+  let stride = select(3i, select(4i, 5i, isLowTier), isLowTier || isMedTier);
   let basePx = vec2i(floor(fullPos)) / stride * stride;
   let cldScale = vec2f(cldDims) / max(vec2f(1.0), uc.viewport.xy);
   let pxCenter = clamp(vec2i(fullPos * cldScale), vec2i(0), maxCldPx);
@@ -127,7 +128,11 @@ fn ucLoadSceneDenoisedCloud(px: vec2i) -> vec4f {
   }
   let minLowTrans = (1.0 - minLowA) * smoothstep(0.9992, 0.993, minLowA);
   let lowFullyOpaque = lowEnabled && minLowTrans <= 0.0002;
-  if (lowFullyOpaque && uc.cameraUp.w < uc.shell.y) {
+  let minShellBotH = min(
+    select(1.0e9, uc.shells[0].geom.x - ucShellBandHalfThickM(uc.shells[0]), uc.shells[0].geom.w > 0.5 && uc.shells[0].geom.y > 0.002),
+    select(1.0e9, uc.shells[1].geom.x - ucShellBandHalfThickM(uc.shells[1]), uc.shells[1].geom.w > 0.5 && uc.shells[1].geom.y > 0.002)
+  );
+  if (lowFullyOpaque && uc.cameraUp.w < minShellBotH) {
     return empty;
   }
 
@@ -399,7 +404,7 @@ fn ucEvalScenePrepassLayer(pos: vec4f) -> vec4f {
   var cloudRgb = vec3f(0.0);
   var cloudTrans = 1.0;
   if (needHigh) {
-    let isLowTier = uc.phase.z > 2.5 && uc.marchA.x < 70.0;
+    let isLowTier = uc.phase.z > 2.5 && uc.marchA.x < 56.0;
     let lowOpaque = lowEnabled && lowVolW >= 0.998 && lowTrans <= 0.002;
     let shellGroundT = select(2000000.0, opaqueDistM, hitsGround);
 
