@@ -135,6 +135,27 @@ fn lcSkin(f: vec4f, footM: f32) -> f32 {
   return max(mix(20.0, 7.5, f.a * smoothstep(0.08, 0.45, f.b)), 1.05 * footM);
 }
 
+// V2': 1-tap directional wind-side projection in thin surface shell (negative = upwind condensing face, positive = downwind leeward wake).
+fn lcWindSide(g: vec3f, f: vec4f, footM: f32) -> f32 {
+  let crown = f.a * smoothstep(0.04, 0.36, f.b);
+  if (crown <= 0.10 || abs(f.r) >= 76.0 || footM >= 130.0) { return 0.0; }
+  let lvl = lcLevel(g.xy);
+  let eps = max(44.0, 0.70 * select(48.0, lcLevelGeom(lvl).y, lvl < 4u));
+  let wind = lc.windShear.xy;
+  let dFwd = lcField(vec3f(g.xy + wind * eps, g.z)).r;
+  let fade = (1.0 - smoothstep(85.0, 130.0, footM)) * (1.0 - smoothstep(42.0, 76.0, abs(f.r)));
+  return clamp((f.r - dFwd) / (0.85 * eps), -1.0, 1.0) * fade;
+}
+
+// V2': Asymmetric wind-shear skin — taut 6.5 m condensing cauliflower on upwind faces, soft 16-22 m wispy shear wake on downwind overhangs!
+fn lcSkinAniso(f: vec4f, footM: f32, windSide: f32) -> f32 {
+  let crown = f.a * smoothstep(0.08, 0.45, f.b);
+  let upwindW = smoothstep(0.10, -0.75, windSide) * crown;
+  let downwindW = smoothstep(-0.08, 0.78, windSide) * crown;
+  let crownSkin = mix(mix(7.5, 6.5, upwindW), 20.0, downwindW);
+  return max(mix(20.0, crownSkin, crown), 1.05 * footM);
+}
+
 // V1 Fast 2-stage domain-folded displacement for secondary near-shadow taps (aligns 1:1 with visible cauliflower lobes!).
 fn lcSculptFast(g: vec3f, f: vec4f, footM: f32) -> f32 {
   let strength = lc.optics.y * (1.0 - smoothstep(55.0, 260.0, footM));
@@ -158,12 +179,12 @@ fn lcSculptFast(g: vec3f, f: vec4f, footM: f32) -> f32 {
   return clamp(mix(wispDisp, billowDisp, crown) * shellFade * strength, -86.0, 86.0);
 }
 
-// V1: 3+1 cascaded UVW domain-folding shell sculpting (AllWeatherJS-style UVW folding ONLY — zero lcField world warp!).
-//   Stage 0 (560 m): primary cauliflower billows (48 m amplitude calibrated to euclidSlope-normalized fluid v2.2 walls)
+// V1 + V2': 3+1 cascaded UVW domain-folding shell sculpting + wind-shear anisotropy (upwind crisp billow vs downwind wispy fray):
+//   Stage 0 (560 m): primary cauliflower billows (48 m calibrated to euclidSlope-normalized fluid v2.2 walls)
 //   Stage 1 (210 m): secondary tumbling lobes UVW-folded by Stage 0
 //   Stage 2 (82 m):  tertiary curl ridges UVW-folded by Stage 1
 //   Stage 3 (34 m):  edge-only fringe hard-gated to `abs(f.r) < 20 m && footM < 24 m` (zero core holes, zero far cost!)
-fn lcSculpt(g: vec3f, f: vec4f, footM: f32) -> vec2f {
+fn lcSculpt(g: vec3f, f: vec4f, footM: f32, windSide: f32) -> vec2f {
   let strength = lc.optics.y * (1.0 - smoothstep(55.0, 260.0, footM));
   if (strength <= 0.001 || abs(f.r) >= 128.0) { return vec2f(0.0, 1.0); }
   let p = vec3f(g.xy + lc.airmassShift.xy, g.z);
@@ -172,8 +193,13 @@ fn lcSculpt(g: vec3f, f: vec4f, footM: f32) -> vec2f {
   let lod2 = clamp(log2(max(1.0, footM / 0.68)), 0.0, 4.0);
 
   let crown = f.a * smoothstep(0.04, 0.36, f.b);
+  let upwindW = smoothstep(0.10, -0.75, windSide) * crown;
+  let downwindW = smoothstep(-0.08, 0.78, windSide) * crown;
+  let wind = lc.windShear.xy;
   let curl = textureSampleLevel(ucLow3dCurlTex, ucRepeatLinear, p / 960.0, lod0).rgb * 2.0 - 1.0;
-  let pw = p + curl * mix(16.0, 22.0, crown);
+  // Slightly stronger turbulent curl stretching on downwind leeward wakes, tighter on upwind condensing walls!
+  let pwRaw = p + curl * (mix(16.0, 22.0, crown) * (1.0 - 0.20 * upwindW + 0.38 * downwindW));
+  let pw = vec3f(pwRaw.xy - wind * (dot(pwRaw.xy, wind) * 0.32 * downwindW), pwRaw.z);
 
   // Stage 0: 560 m primary billow
   let tex0 = textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, pw / 560.0, lod0);
@@ -199,23 +225,29 @@ fn lcSculpt(g: vec3f, f: vec4f, footM: f32) -> vec2f {
     let fold3 = vec3f(tex2.g - 0.5, tex2.a - 0.5, tex2.b - 0.5) * 7.5;
     let tex3 = textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, (pw + fold3) / 34.0, lod3);
     let fringeW = (1.0 - smoothstep(10.0, 20.0, abs(f.r))) * (1.0 - smoothstep(6.0, 24.0, footM));
-    fringeDisp = 5.5 * fringeW * (tex3.g * 2.0 - 1.0);
+    fringeDisp = 5.5 * fringeW * (mix(tex3.g, tex3.a, 0.55 * downwindW) * 2.0 - 1.0);
   }
 
   let fineShell = 1.0 - smoothstep(24.0, 58.0, abs(f.r));
-  let billowDisp =
+  let billowGain = 1.0 + 0.16 * upwindW - 0.26 * downwindW;
+  let crispBillow =
     48.0 * (tex0.r * 2.0 - 1.0) +
-    26.0 * midW * fineShell * (mix(tex1.r, tex1.g, 0.45) * 2.0 - 1.0) +
+    26.0 * midW * fineShell * (mix(tex1.r, tex1.g, 0.45 - 0.12 * upwindW) * 2.0 - 1.0) +
     12.5 * microW * fineShell * (tex2.g * 2.0 - 1.0) +
     fringeDisp;
+  // Leeward shear fray shreds downwind overhangs into wind-stretched vapor wisps instead of hard symmetrical domes!
+  let leeFray =
+    32.0 * (tex0.b - 0.52) +
+    16.0 * midW * fineShell * (tex1.b - 0.50) +
+    11.0 * microW * fineShell * (tex2.a - 0.50);
+  let billowDisp = crispBillow * billowGain + leeFray * (0.58 * downwindW);
 
   // Soft rolling cotton undersides & connected wispy skirts
   var wispVal = 0.60;
   var wispDisp = 0.0;
   if (crown < 0.85) {
-    let wind = lc.windShear.xy;
-    let wProj = dot(pw.xy, wind);
-    let wispPos = vec3f(pw.xy - wind * (wProj * 0.36), pw.z);
+    let wProj = dot(pwRaw.xy, wind);
+    let wispPos = vec3f(pwRaw.xy - wind * (wProj * 0.36), pwRaw.z);
     let wispTex = textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, wispPos / 520.0, lod0);
     let midWisp = mix(tex1.b, tex1.r, 0.32);
     let fineWisp = mix(tex2.b, tex2.a, 0.45);
@@ -230,8 +262,9 @@ fn lcSculpt(g: vec3f, f: vec4f, footM: f32) -> vec2f {
   let shellFade = 1.0 - smoothstep(76.0, 128.0, abs(f.r));
   let disp = clamp(mix(wispDisp, billowDisp, crown) * shellFade * strength, -86.0, 86.0);
   let baseZone = (1.0 - smoothstep(0.05, 0.34, f.b)) * (1.0 - crown * 0.55);
-  let densMod = mix(1.0, clamp(0.38 + 0.98 * wispVal, 0.32, 1.30), baseZone * strength);
-  return vec2f(disp, densMod);
+  let baseDens = mix(1.0, clamp(0.38 + 0.98 * wispVal, 0.32, 1.30), baseZone * strength);
+  let leeDens = mix(1.0, clamp(0.42 + 0.86 * mix(tex0.b, tex2.a, 0.35 * microW), 0.36, 1.18), 0.62 * downwindW * fineShell * strength);
+  return vec2f(disp, baseDens * leeDens);
 }
 
 // Returns vec2f(nearTau, microSunSlope): fast 2-oct sculpted shadow taps save ~5 fetches/step while preserving 3D relief!
@@ -498,8 +531,9 @@ fn ucLow3dMarchFragmentMain(@builtin(position) pos: vec4f) -> lcMarchResult {
       var densMod = 1.0;
       var skin = max(18.0, 1.2 * footM);
       if (mode == 0u) {
-        skin = lcSkin(f, footM);
-        let sc = lcSculpt(g, f, footM);
+        let windSide = select(0.0, lcWindSide(g, f, footM), lc.optics.y > 0.001);
+        skin = lcSkinAniso(f, footM, windSide);
+        let sc = lcSculpt(g, f, footM, windSide);
         d += sc.x;
         densMod = sc.y;
       }
