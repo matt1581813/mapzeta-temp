@@ -135,15 +135,15 @@ fn lcSkin(f: vec4f, footM: f32) -> f32 {
   return max(mix(20.0, 7.5, f.a * smoothstep(0.08, 0.45, f.b)), 1.05 * footM);
 }
 
-// V2': 1-tap directional wind-side projection in thin surface shell (negative = upwind condensing face, positive = downwind leeward wake).
-fn lcWindSide(g: vec3f, f: vec4f, footM: f32) -> f32 {
+// V2' + V5': 1-tap directional wind-side projection in thin surface shell (skipped deep inside opaque cores curTrans < 0.34).
+fn lcWindSide(g: vec3f, f: vec4f, footM: f32, curTrans: f32) -> f32 {
   let crown = f.a * smoothstep(0.04, 0.36, f.b);
-  if (crown <= 0.10 || abs(f.r) >= 76.0 || footM >= 130.0) { return 0.0; }
+  if (crown <= 0.10 || abs(f.r) >= 76.0 || footM >= 130.0 || curTrans < 0.34) { return 0.0; }
   let lvl = lcLevel(g.xy);
   let eps = max(44.0, 0.70 * select(48.0, lcLevelGeom(lvl).y, lvl < 4u));
   let wind = lc.windShear.xy;
   let dFwd = lcField(vec3f(g.xy + wind * eps, g.z)).r;
-  let fade = (1.0 - smoothstep(85.0, 130.0, footM)) * (1.0 - smoothstep(42.0, 76.0, abs(f.r)));
+  let fade = (1.0 - smoothstep(85.0, 130.0, footM)) * (1.0 - smoothstep(42.0, 76.0, abs(f.r))) * smoothstep(0.34, 0.52, curTrans);
   return clamp((f.r - dFwd) / (0.85 * eps), -1.0, 1.0) * fade;
 }
 
@@ -179,12 +179,8 @@ fn lcSculptFast(g: vec3f, f: vec4f, footM: f32) -> f32 {
   return clamp(mix(wispDisp, billowDisp, crown) * shellFade * strength, -86.0, 86.0);
 }
 
-// V1 + V2': 3+1 cascaded UVW domain-folding shell sculpting + wind-shear anisotropy (upwind crisp billow vs downwind wispy fray):
-//   Stage 0 (560 m): primary cauliflower billows (48 m calibrated to euclidSlope-normalized fluid v2.2 walls)
-//   Stage 1 (210 m): secondary tumbling lobes UVW-folded by Stage 0
-//   Stage 2 (82 m):  tertiary curl ridges UVW-folded by Stage 1
-//   Stage 3 (34 m):  edge-only fringe hard-gated to `abs(f.r) < 20 m && footM < 24 m` (zero core holes, zero far cost!)
-fn lcSculpt(g: vec3f, f: vec4f, footM: f32, windSide: f32) -> vec2f {
+// V1 + V2' + V3' + V5': 3+1 cascaded UVW domain folding + wind anisotropy + Pannus skirts + transmittance-adaptive micro gating:
+fn lcSculpt(g: vec3f, f: vec4f, footM: f32, windSide: f32, curTrans: f32) -> vec2f {
   let strength = lc.optics.y * (1.0 - smoothstep(55.0, 260.0, footM));
   if (strength <= 0.001 || abs(f.r) >= 128.0) { return vec2f(0.0, 1.0); }
   let p = vec3f(g.xy + lc.airmassShift.xy, g.z);
@@ -205,26 +201,26 @@ fn lcSculpt(g: vec3f, f: vec4f, footM: f32, windSide: f32) -> vec2f {
   let tex0 = textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, pw / 560.0, lod0);
 
   // Stage 1: 210 m secondary lobe UVW-folded by Stage 0
-  let midW = 1.0 - smoothstep(26.0, 110.0, footM);
+  let midW = (1.0 - smoothstep(26.0, 110.0, footM)) * smoothstep(0.10, 0.24, curTrans);
   let fold1 = vec3f(tex0.g - 0.5, tex0.b - 0.5, tex0.r - 0.5) * 46.0;
   let pf1 = pw + fold1;
   let rot1 = vec3f(pf1.x * 0.80 - pf1.z * 0.60, pf1.y * 0.80 + pf1.z * 0.60, pf1.x * 0.60 + pf1.z * 0.80);
   let tex1 = select(vec4f(0.5), textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, rot1 / 210.0, lod1), midW > 0.01);
 
-  // Stage 2: 82 m tertiary crease UVW-folded by Stage 1
-  let microW = 1.0 - smoothstep(8.0, 34.0, footM);
+  // Stage 2: 82 m tertiary crease UVW-folded by Stage 1 (skip behind 72% opacity where micro-detail is invisible!)
+  let microW = (1.0 - smoothstep(8.0, 34.0, footM)) * smoothstep(0.26, 0.44, curTrans);
   let fold2 = vec3f(tex1.b - 0.5, tex1.r - 0.5, tex1.g - 0.5) * 18.0;
   let pf2 = pw + fold2;
   let rot2 = vec3f(pf2.x * 0.60 + pf2.y * 0.80, -pf2.x * 0.80 + pf2.y * 0.60, pf2.z);
   let tex2 = select(vec4f(0.5), textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, rot2 / 82.0, lod2), microW > 0.01);
 
-  // Stage 3: 34 m edge-only near-surface fringe (STRICTLY gated to |d| < 20 m && footM < 24 m -> zero core holes!)
+  // Stage 3: 34 m edge-only near-surface fringe (STRICTLY gated to |d| < 20 m && footM < 24 m && curTrans > 0.34!)
   var fringeDisp = 0.0;
-  if (abs(f.r) < 20.0 && footM < 24.0) {
+  if (abs(f.r) < 20.0 && footM < 24.0 && curTrans > 0.34) {
     let lod3 = clamp(log2(max(1.0, footM / 0.28)), 0.0, 4.0);
     let fold3 = vec3f(tex2.g - 0.5, tex2.a - 0.5, tex2.b - 0.5) * 7.5;
     let tex3 = textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, (pw + fold3) / 34.0, lod3);
-    let fringeW = (1.0 - smoothstep(10.0, 20.0, abs(f.r))) * (1.0 - smoothstep(6.0, 24.0, footM));
+    let fringeW = (1.0 - smoothstep(10.0, 20.0, abs(f.r))) * (1.0 - smoothstep(6.0, 24.0, footM)) * smoothstep(0.34, 0.52, curTrans);
     fringeDisp = 5.5 * fringeW * (mix(tex3.g, tex3.a, 0.55 * downwindW) * 2.0 - 1.0);
   }
 
@@ -235,7 +231,6 @@ fn lcSculpt(g: vec3f, f: vec4f, footM: f32, windSide: f32) -> vec2f {
     26.0 * midW * fineShell * (mix(tex1.r, tex1.g, 0.45 - 0.12 * upwindW) * 2.0 - 1.0) +
     12.5 * microW * fineShell * (tex2.g * 2.0 - 1.0) +
     fringeDisp;
-  // Leeward shear fray shreds downwind overhangs into wind-stretched vapor wisps instead of hard symmetrical domes!
   let leeFray =
     32.0 * (tex0.b - 0.52) +
     16.0 * midW * fineShell * (tex1.b - 0.50) +
@@ -245,7 +240,7 @@ fn lcSculpt(g: vec3f, f: vec4f, footM: f32, windSide: f32) -> vec2f {
   // Soft rolling cotton undersides & connected wispy skirts
   var wispVal = 0.60;
   var wispDisp = 0.0;
-  if (crown < 0.85) {
+  if (crown < 0.74) {
     let wProj = dot(pwRaw.xy, wind);
     let wispPos = vec3f(pwRaw.xy - wind * (wProj * 0.36), pwRaw.z);
     let wispTex = textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, wispPos / 520.0, lod0);
@@ -260,7 +255,6 @@ fn lcSculpt(g: vec3f, f: vec4f, footM: f32, windSide: f32) -> vec2f {
   }
 
   let shellFade = 1.0 - smoothstep(76.0, 128.0, abs(f.r));
-  // V3': Ragged Pannus skirt breakup along low cloud undersides (f.b < 0.18) adds organic drooping tatters!
   let pannusZone = (1.0 - smoothstep(0.03, 0.18, f.b)) * (1.0 - crown * 0.70);
   let pannusCarve = (tex2.a - 0.52) * 18.0 * microW * fineShell * pannusZone;
   let disp = clamp((mix(wispDisp, billowDisp, crown) + pannusCarve) * shellFade * strength, -86.0, 86.0);
@@ -270,10 +264,9 @@ fn lcSculpt(g: vec3f, f: vec4f, footM: f32, windSide: f32) -> vec2f {
   return vec2f(disp, baseDens * leeDens);
 }
 
-// Returns vec2f(nearTau, microSunSlope): fast 2-oct sculpted shadow taps save ~5 fetches/step while preserving 3D relief!
+// V4 + V5': Adaptive near-shadow taps (transmittance-gated 3 -> 2 -> 0 taps conserving optical depth & saving bandwidth!).
 fn lcNearTauAndSlope(p: vec3f, gHere: vec3f, dHere: f32, dir: vec3f, footM: f32, curTrans: f32) -> vec2f {
-  // Deep inside opaque cloud cores (trans < 0.14), skip fine shadow taps to save texture bandwidth.
-  if (curTrans < 0.14) { return vec2f(0.0, 0.0); }
+  if (curTrans < 0.18) { return vec2f(0.0, 0.0); }
   let lvl = min(3u, lcLevel(gHere.xy));
   let baseNear = max(1.0, lc.airmassShift.w);
   var nearSpan = max(baseNear, 2.5 * lcLevelGeom(lvl).y);
@@ -288,12 +281,15 @@ fn lcNearTauAndSlope(p: vec3f, gHere: vec3f, dHere: f32, dir: vec3f, footM: f32,
   let nearScale = nearSpan / baseNear;
   var tau = 0.0;
   var slope = 0.0;
-  let useDetailTap0 = lc.optics.y > 0.001 && footM < 130.0 && curTrans > 0.24;
-  let useDetailTap1 = lc.optics.y > 0.001 && footM < 70.0 && curTrans > 0.46;
-  for (var j = 0u; j < 3u; j++) {
-    // V4: Calibrated 18 / 58 / 128 m near self-shadow taps carve deep 100-350 m cauliflower crevice relief!
+  let useDetailTap0 = lc.optics.y > 0.001 && footM < 110.0 && curTrans > 0.32;
+  let useDetailTap1 = lc.optics.y > 0.001 && footM < 52.0 && curTrans > 0.58;
+  let full3 = curTrans > 0.30;
+  let tapCount = select(2u, 3u, full3);
+  for (var j = 0u; j < tapCount; j++) {
     let distM = array(18.0f, 58.0f, 128.0f)[j] * nearScale;
-    let weightM = array(26.0f, 52.0f, 82.0f)[j] * nearScale;
+    let w3 = array(26.0f, 52.0f, 82.0f)[j];
+    let w2 = array(42.0f, 118.0f, 0.0f)[j];
+    let weightM = select(w2, w3, full3) * nearScale;
     let g = lcWorldToGnomonic(p + dir * distM);
     let f = lcField(g);
     let tapSkin = max(shSkin, lcSkin(f, footM));
@@ -310,8 +306,8 @@ fn lcNearTauAndSlope(p: vec3f, gHere: vec3f, dHere: f32, dir: vec3f, footM: f32,
 }
 
 fn lcNormal(p: vec3f, g: vec3f, d: f32, skin: f32, footM: f32, curTrans: f32, up: vec3f) -> vec3f {
-  // Skip 4x 3D fetches in far L2/L3 cascades & scale finite difference to actual voxel size (Carbon P2-1).
-  if (d >= 2.2 * skin || curTrans < 0.14 || footM > 160.0) { return up; }
+  // Skip 4x 3D fetches in far L2/L3 cascades & opaque cores (curTrans < 0.22 -> smooth blend to up).
+  if (d >= 2.2 * skin || curTrans < 0.22 || footM > 150.0) { return up; }
   let lvl = lcLevel(g.xy);
   let voxel = select(48.0, lcLevelGeom(lvl).y, lvl < 4u);
   let eps = max(0.60 * voxel, 0.55 * skin);
@@ -323,7 +319,7 @@ fn lcNormal(p: vec3f, g: vec3f, d: f32, skin: f32, footM: f32, curTrans: f32, up
   }
   let len = length(n);
   if (len < 0.001) { return up; }
-  let farFade = smoothstep(160.0, 90.0, footM) * smoothstep(0.14, 0.30, curTrans);
+  let farFade = smoothstep(150.0, 85.0, footM) * smoothstep(0.22, 0.36, curTrans);
   let blended = mix(up, mix(n / len, up, smoothstep(0.0, 2.2 * skin, d)), farFade);
   let bLen = length(blended);
   return select(up, blended / bLen, bLen > 1e-4);
@@ -375,42 +371,45 @@ fn lcSource(p: vec3f, g: vec3f, d: f32, hf: f32, skin: f32, footM: f32, curTrans
   // `light.g` integrates far-field zenith [80 m, 3400 m] C1-smoothly; 1-tap `p + 40 m * up` supplies exact near-ceiling [0, 80 m]
   // with reciprocal additivity 1 / (1 / light.g + 0.13 * tauCeil) — ZERO double darkening & ZERO cloud-top Z-slice kink!
   var tZen = light.g;
-  if (curTrans > 0.16 && footM < 220.0) {
+  if (curTrans > 0.24 && footM < 190.0) {
     let fCeil = lcField(lcWorldToGnomonic(p + up * 40.0));
     let tauCeil = fCeil.g * smoothstep(-22.0, 22.0, fCeil.r) * 80.0;
     tZen = 1.0 / (1.0 / max(0.08, light.g) + 0.13 * tauCeil);
   }
 
-  // V3': Physically grounded cool slate blue-grey water-vapor tint in thick occluded cloud bellies!
-  // Keeps sunlit tops 100% pure crisp white/gold while giving ground-view convective undersides rich depth & cool-warm contrast.
+  // V3' + V5': Cool slate water-vapor belly tint scaled by sun elevation (rich cool slate at noon, pure warm taupe at sunset -> zero magenta clash!).
+  let muSun = dot(up, dir);
+  let sunHighW = smoothstep(0.04, 0.26, muSun);
   let bellyOcc = (1.0 - tZen) * (0.45 + 0.55 * smoothstep(0.30, -0.55, vertical)) * (1.0 - smoothstep(0.08, 0.52, hf));
-  let bellyTint = mix(vec3f(1.0), vec3f(0.80, 0.89, 1.05), clamp(bellyOcc * 0.82, 0.0, 0.72));
+  let bellyTint = mix(vec3f(1.0), vec3f(0.80, 0.89, 1.05), clamp(bellyOcc * 0.82 * sunHighW, 0.0, 0.72));
 
   let ambient = (
     sky.lZen.rgb * tZen * (0.28 + 0.50 * max(0.0, vertical)) +
     hor * light.b * (0.58 * (1.0 - 0.44 * abs(vertical))) +
     sky.eGnd.rgb * light.a * (0.16 + 0.36 * max(0.0, -vertical))
   ) * bellyTint;
-  // The cache at p already integrates from p + 140 * dir. Shifting its lookup
-  // again would omit the shadow segment between 140 m and 280 m.
   let near = lcNearTauAndSlope(p, g, d, dir, footM, curTrans);
   let tau = light.r + near.x;
   let prob = sqrt(clamp(d / (0.65 * skin + 24.0), 0.0, 1.0));
-  // Balanced floor on high-order diffusion gives crisp 3D cumulus crest-vs-valley contrast without dark ink-pen outlines!
   let probSoft = mix(0.36, 1.0, prob);
-  // Gate intense 1st-order forward silver-lining lobe slightly inside dense cores to prevent sunset AgX magenta clipping (Carbon P1-2).
   let order0W = mix(1.0, 0.72, smoothstep(0.35, 0.92, prob));
   let orders = vec4f(order0W, probSoft * 0.68, probSoft * 0.68 * 0.68, probSoft * 0.68 * 0.68 * 0.68);
   let beer = exp(-tau * vec4f(1.0, 0.46, 0.46 * 0.46, 0.46 * 0.46 * 0.46));
-  let directMs = dot(phases, orders * beer);
-  // Blend macro normal with zero-cost micro-billow sunward slope so every 80-250 m cumulus puff pops in 3D relief!
+  let directLow = phases.x * orders.x * beer.x + phases.y * orders.y * beer.y;
+  let directHigh = phases.z * orders.z * beer.z + phases.w * orders.w * beer.w;
   let macroSun = dot(n, dir);
   let detailW = 0.68 * smoothstep(140.0, 18.0, footM);
   let sunDot = mix(macroSun, near.y, detailW);
   let sunFace = 0.28 + 0.72 * clamp(sunDot * 0.5 + 0.5, 0.0, 1.0);
-  // Proper solid-angle 1/(4*pi) normalized isotropic multiple-scatter fill (fixes 3.27x over-injection bug, Carbon P1-2).
   let isoDiff = (0.260 * MZ_INV_PI) * 0.36 * sunFace * probSoft * exp(-tau * 0.17);
-  return ambient * uc.cloudDetail.w + lcFlux() * lcTransmittance(g.z, dot(up, dir)) * (directMs + isoDiff) * uc.cloudDetail.z;
+  // V5': Spectral decoupling of deep multiple scattering — preserves pure golden 1st/2nd-order sunset rims while warming/neutralizing
+  // deep shadow paths so sunset dark cloud bellies transition cleanly from gold -> warm taupe -> slate with ZERO rose/magenta fringe!
+  let sunTrans = lcTransmittance(g.z, muSun);
+  let sunLuma = dot(sunTrans, vec3f(0.2126, 0.7152, 0.0722));
+  let deepNeu = clamp(0.34 + 0.46 * smoothstep(1.5, 9.0, tau), 0.0, 0.80);
+  let sunTransHigh = mix(sunTrans, vec3f(sunLuma) * vec3f(1.04, 1.01, 0.94), deepNeu);
+  let directRgb = sunTrans * directLow + sunTransHigh * (directHigh + isoDiff) * mix(vec3f(1.0), bellyTint, 0.45);
+  return ambient * uc.cloudDetail.w + lcFlux() * directRgb * uc.cloudDetail.z;
 }
 
 fn lcAirDensity(h: f32) -> vec3f {
@@ -486,22 +485,25 @@ fn ucLow3dMarchFragmentMain(@builtin(position) pos: vec4f) -> lcMarchResult {
   var air = lcAir(vec3f(0), vec3f(1));
   var stepBudget = 1536u;
 
-  for (var segIdx = 0u; segIdx < 2u && trans > 0.002 && stepBudget > 0u; segIdx++) {
+  for (var segIdx = 0u; segIdx < 2u && trans > 0.008 && stepBudget > 0u; segIdx++) {
     var curT = select(intervals.z, intervals.x, segIdx == 0u);
     let endM = min(select(intervals.w, intervals.y, segIdx == 0u), opaqueLimit);
     if (endM <= curT) { continue; }
 
-    for (; stepBudget > 0u && curT < endM && trans > 0.002; stepBudget--) {
+    var coarseAir = true;
+    for (; stepBudget > 0u && curT < endM && trans > 0.008; stepBudget--) {
       let start = lcWorldToGnomonic(ray * curT);
       let lvl = lcLevel(start.xy);
       if (lvl == 4u) {
         let dOuter = lcBoxBoundaryDist(start.xy, rd, ray, curT, lcLevelCenter(3u).xy, lcLevelGeom(3u).x * LC_CASCADE_SAFE_MAX);
         curT += max(1.0, min(endM - curT, dOuter + 0.25));
+        coarseAir = true;
         continue;
       }
       let skip = lcSkip(start, rd, ray, curT, lvl);
       if (skip > 0.1) {
         curT += skip + 0.0625;
+        coarseAir = true;
         continue;
       }
       let footM = max(1.0, curT * uc.mapScale.w);
@@ -519,12 +521,27 @@ fn ucLow3dMarchFragmentMain(@builtin(position) pos: vec4f) -> lcMarchResult {
           stride = mix(stride0, stride1, cw);
         }
       }
-      // Smoothly widen interior steps once the front 65% opacity shell is integrated (zero surface quality loss!).
-      let coreStepBoost = mix(1.0, 1.85, smoothstep(0.36, 0.06, trans));
+      // Smoothly widen interior steps once the front 54% opacity shell is integrated (zero surface quality loss!).
+      let coreStepBoost = mix(1.0, 2.35, smoothstep(0.46, 0.06, trans));
       let dt = min(
         endM - curT,
         max(16.0, min(0.68 * stride, 22.0 + 1.25 * footM)) * coreStepBoost * select(1.0, 1.4, UC_LOW3D_LOW_TIER)
       );
+      // V5' Unbiased deterministic clear-air coarse search (Carbon P0-1 compliant — evaluates deterministic `start` BEFORE jitter!).
+      // Latches `coarseAir = false` upon approaching cloud shell so zero extra `lcField(start)` taps are paid inside halo or cloud!
+      let maxSculptReach = 86.0 * lc.optics.y * (1.0 - smoothstep(55.0, 260.0, footM));
+      if (coarseAir) {
+        let fDet = lcField(start);
+        let safeMargin = 46.0 + maxSculptReach;
+        if (fDet.r < -(safeMargin + dt * 1.15)) {
+          let safeJump = (-fDet.r - safeMargin) * 0.65;
+          if (safeJump > dt * 0.6) {
+            curT += min(endM - curT, safeJump);
+            continue;
+          }
+        }
+        coarseAir = false;
+      }
       // Unbiased stratified Monte Carlo: NEVER mutate `curT` based on a post-jitter sample (Carbon P0-1)!
       let t = curT + dt * jitter;
       curT += dt;
@@ -532,16 +549,16 @@ fn ucLow3dMarchFragmentMain(@builtin(position) pos: vec4f) -> lcMarchResult {
       let g = lcWorldToGnomonic(p);
       if (lcSpanRatio(3u, g.xy) >= LC_CASCADE_SAFE_MAX) { continue; }
       let f = lcField(g);
-      // Keep white-clay haloCutoff (-44 m) strictly below -negSkin (-42 m) so L2/L3 edges never step-cut, while expanding to -148 m with detail!
-      let haloCutoff = -(44.0 + 104.0 * clamp(lc.optics.y, 0.0, 1.0));
+      // Exact zero-loss halo fast-reject tightly tracks effective sculpt reach by distance (`-44 m` far/white-clay, `-130 m` near).
+      let haloCutoff = -(44.0 + maxSculptReach);
       if (f.g <= 0.0 || f.r < haloCutoff) { continue; }
       var d = f.r;
       var densMod = 1.0;
       var skin = max(18.0, 1.2 * footM);
       if (mode == 0u) {
-        let windSide = select(0.0, lcWindSide(g, f, footM), lc.optics.y > 0.001);
+        let windSide = select(0.0, lcWindSide(g, f, footM, trans), lc.optics.y > 0.001);
         skin = lcSkinAniso(f, footM, windSide);
-        let sc = lcSculpt(g, f, footM, windSide);
+        let sc = lcSculpt(g, f, footM, windSide, trans);
         d += sc.x;
         densMod = sc.y;
       }
