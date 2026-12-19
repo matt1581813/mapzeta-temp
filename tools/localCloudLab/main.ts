@@ -180,8 +180,17 @@ declare global {
       setSettings: (patch: Partial<LocalCloudSettings>) => Promise<unknown>;
       setPreset: (preset: LocalCloudPresetId) => Promise<unknown>;
       setCamera: (camera: Partial<typeof curCamera>, cut?: boolean) => Promise<unknown>;
-      setSun: (sun: Partial<typeof curSun>) => Promise<unknown>;
-      setTimeSec: (timeSec: number, paused?: boolean) => Promise<unknown>;
+      setSun: (sun: Partial<typeof curSun>, cut?: boolean) => Promise<unknown>;
+      setTimeSec: (timeSec: number, paused?: boolean, cut?: boolean) => Promise<unknown>;
+      setManualStepMode: (enabled: boolean) => Promise<unknown>;
+      stepFrame: (opts: {
+        camera?: Partial<typeof curCamera>;
+        sun?: Partial<typeof curSun>;
+        timeSec?: number;
+        paused?: boolean;
+        cut?: boolean;
+        cutReason?: string;
+      }) => Promise<unknown>;
       waitFrames: (count?: number) => Promise<unknown>;
       inspect: () => Promise<unknown>;
     };
@@ -196,11 +205,17 @@ window.localCloudLab = {
     curCamera = { ...curCamera, ...camera };
     return callWorker({ type: 'setCamera', camera: curCamera, cut });
   },
-  setSun: (sun) => {
+  setSun: (sun, cut = true) => {
     curSun = { ...curSun, ...sun };
-    return callWorker({ type: 'setSun', sun: curSun });
+    return callWorker({ type: 'setSun', sun: curSun, cut });
   },
-  setTimeSec: (timeSec, paused = true) => callWorker({ type: 'setTimeSec', timeSec, paused }),
+  setTimeSec: (timeSec, paused = true, cut = false) => callWorker({ type: 'setTimeSec', timeSec, paused, cut }),
+  setManualStepMode: (enabled) => callWorker({ type: 'setManualStepMode', enabled }),
+  stepFrame: (opts) => {
+    if (opts.camera) curCamera = { ...curCamera, ...opts.camera };
+    if (opts.sun) curSun = { ...curSun, ...opts.sun };
+    return callWorker({ type: 'stepFrame', ...opts, camera: opts.camera ? curCamera : undefined, sun: opts.sun ? curSun : undefined });
+  },
   waitFrames: (count = 16) => callWorker({ type: 'waitFrames', count }),
   inspect: () => callWorker({ type: 'inspect' }),
 };

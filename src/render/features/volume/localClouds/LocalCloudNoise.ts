@@ -1,9 +1,12 @@
 /**
- * Exact procedural 2D weather coverage map and 3D noise volume builders ported from AllWeatherJS (MIT).
- * Zero external binary/image files required.
+ * Procedural 4-channel 2D synoptic weather map, 64x64 toroidal Void-and-Cluster Blue Noise,
+ * and mip-chain helpers for MapZeta clean-slate local volumetric clouds (zero external assets).
  */
 
-export const LOCAL_CLOUD_NOISE_SIZE = 96;
+export const LOCAL_CLOUD_NOISE_SIZE = 128;
+export const LOCAL_CLOUD_DETAIL_SIZE = 64;
+export const LOCAL_CLOUD_CURL_SIZE = 128;
+export const LOCAL_CLOUD_BLUE_NOISE_SIZE = 64;
 export const LOCAL_CLOUD_WEATHER_SIZE = 512;
 export const LOCAL_CLOUD_CELL_PERIOD = 52428.8;
 export const LOCAL_CLOUD_REF_DEPTH = 478.0;
@@ -28,11 +31,16 @@ function weatherPeriodicNoise(x: number, y: number, period: number): number {
   );
 }
 
+function clampByte(v: number): number {
+  return Math.max(0, Math.min(255, Math.round(v)));
+}
+
 /**
- * Exact AllWeatherJS 512x512 RGBA8 weather coverage map:
- *   - R: periodic two-octave cloud field (77 & 158 cycles across cellPeriod)
- *   - GB: finite-difference coverage slope (encoded around 128)
- *   - A: anisotropic 32-weight blurred rain-column field (`fillColumns`)
+ * 4-channel 512x512 RGBA8 Mesoscale Synoptic Weather Map (pure low-altitude cumulus):
+ *   - R: multi-scale cloud coverage blending mesoscale synoptic fronts (19 cycles) with cumulus field (77 & 158)
+ *   - G: continuous WMO low-cloud morph type (0 = flat wispy stratocumulus/humilis -> 0.5 = mediocris -> 1 = congestus)
+ *   - B: regional LCL condensation base undulation (centered at 128; organically shifts cloud base +/-10% across km)
+ *   - A: anisotropic 32-weight blurred moisture & precipitation-column field
  */
 export function buildLocalWeatherCoverageMap(): Uint8Array<ArrayBuffer> {
   const size = LOCAL_CLOUD_WEATHER_SIZE;
@@ -42,13 +50,33 @@ export function buildLocalWeatherCoverageMap(): Uint8Array<ArrayBuffer> {
       const px = (x + 0.5) * 32 - 8192;
       const pz = (z + 0.5) * 32 - 8192;
       const i = (z * size + x) * 4;
-      fieldData[i] = Math.round(
-        255 *
-          (weatherPeriodicNoise((px * 77) / 16384, (pz * 77) / 16384, 77) * 0.7 +
-            weatherPeriodicNoise((px * 158) / 16384 + 21, (pz * 158) / 16384 + 21, 158) * 0.3)
-      );
+
+      // R: AllWeatherJS two-octave cumulus clusters + sweeping mesoscale frontal modulation (period 19).
+      const frontSwell =
+        weatherPeriodicNoise((px * 19) / 16384 + 3.7, (pz * 19) / 16384 - 5.2, 19) * 0.65 +
+        weatherPeriodicNoise((px * 37) / 16384 - 9.1, (pz * 37) / 16384 + 4.3, 37) * 0.35;
+      const baseCov =
+        weatherPeriodicNoise((px * 77) / 16384, (pz * 77) / 16384, 77) * 0.70 +
+        weatherPeriodicNoise((px * 158) / 16384 + 21, (pz * 158) / 16384 + 21, 158) * 0.30;
+      const cov = baseCov * 0.78 + frontSwell * 0.22;
+      fieldData[i] = clampByte(255 * cov);
+
+      // G: Continuous WMO low-cloud morph type (flat stratocumulus/humilis -> cumulus mediocris -> towering congestus).
+      const typeMacro = weatherPeriodicNoise((px * 13) / 16384 + 11.4, (pz * 13) / 16384 + 6.8, 13);
+      const typeMeso = weatherPeriodicNoise((px * 29) / 16384 - 7.3, (pz * 29) / 16384 + 14.2, 29);
+      const typeFine = weatherPeriodicNoise((px * 61) / 16384 + 19.1, (pz * 61) / 16384 - 3.6, 61);
+      const rawType = typeMacro * 0.50 + typeMeso * 0.34 + typeFine * 0.16;
+      const stretchedType = Math.max(0, Math.min(1, (rawType - 0.18) / 0.64));
+      fieldData[i + 1] = clampByte(255 * stretchedType);
+
+      // B: Regional LCL condensation base undulation (centered at 0.5).
+      const lclMacro = weatherPeriodicNoise((px * 17) / 16384 - 15.2, (pz * 17) / 16384 + 9.4, 17);
+      const lclMeso = weatherPeriodicNoise((px * 41) / 16384 + 8.7, (pz * 41) / 16384 - 12.1, 41);
+      const lclVal = 0.5 + ((lclMacro * 0.68 + lclMeso * 0.32) - 0.5) * 1.45;
+      fieldData[i + 2] = clampByte(255 * lclVal);
     }
   }
+  // A: Anisotropic 32-weight blurred moisture / rain-column field (`fillColumns`).
   for (let z = 0; z < size; z++) {
     const row = z * size;
     const up = ((z + size - 1) % size) * size;
@@ -72,21 +100,166 @@ export function buildLocalWeatherCoverageMap(): Uint8Array<ArrayBuffer> {
       fieldData[4 * (row + x) + 3] = (sum + 16) >> 5;
     }
   }
-  for (let z = 0; z < size; z++) {
-    for (let x = 0; x < size; x++) {
-      const i = (z * size + x) * 4;
-      const dx =
-        fieldData[(z * size + ((x + 1) & 511)) * 4]! - fieldData[(z * size + ((x + 511) & 511)) * 4]!;
-      const dz =
-        fieldData[(((z + 1) & 511) * size + x) * 4]! - fieldData[(((z + 511) & 511) * size + x) * 4]!;
-      fieldData[i + 1] = Math.min(255, Math.max(0, 128 + dx));
-      fieldData[i + 2] = Math.min(255, Math.max(0, 128 + dz));
-    }
-  }
   return fieldData;
 }
 
-/** Compute exact AllWeatherJS 3D noise mip dimensions for a 96^3 cubic texture (96, 48, 24, 12, 6, 3, 1). */
+/**
+ * Deterministic 64x64 RGBA8 toroidal Ulichney Void-and-Cluster Blue Noise texture.
+ * Eliminates diagonal IGN ripples on cloud fringes and 8-bit sky dithering gradients.
+ */
+export function buildLocalBlueNoise64(): Uint8Array<ArrayBuffer> {
+  const N = LOCAL_CLOUD_BLUE_NOISE_SIZE;
+  const mask = N - 1;
+  const total = N * N;
+  const rad = 5;
+  const kSpan = rad * 2 + 1;
+  const invTwoSigma2 = 1.0 / (2.0 * 1.9 * 1.9);
+  const kernel = new Float32Array(kSpan * kSpan);
+  for (let dy = -rad; dy <= rad; dy++) {
+    for (let dx = -rad; dx <= rad; dx++) {
+      kernel[(dy + rad) * kSpan + (dx + rad)] = Math.exp(-(dx * dx + dy * dy) * invTwoSigma2);
+    }
+  }
+
+  const addKernel = (energy: Float32Array, px: number, py: number, sign: number): void => {
+    for (let dy = -rad; dy <= rad; dy++) {
+      const yy = ((py + dy) & mask) * N;
+      const kRow = (dy + rad) * kSpan;
+      for (let dx = -rad; dx <= rad; dx++) {
+        energy[yy + ((px + dx) & mask)]! += sign * kernel[kRow + (dx + rad)]!;
+      }
+    }
+  };
+
+  // Seed initial ~10% binary pattern using deterministic Mulberry32 PRNG.
+  let rng = 0x51a7c391 >>> 0;
+  const nextRand = (): number => {
+    rng = (rng + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(rng ^ (rng >>> 15), 1 | rng);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+
+  const initGrid = new Uint8Array(total);
+  const initEnergy = new Float32Array(total);
+  const kOnes = Math.floor(total * 0.1);
+  let placed = 0;
+  while (placed < kOnes) {
+    const idx = Math.floor(nextRand() * total);
+    if (initGrid[idx] === 0) {
+      initGrid[idx] = 1;
+      addKernel(initEnergy, idx & mask, idx >>> 6, 1);
+      placed += 1;
+    }
+  }
+
+  // Phase 0: Relax initial binary pattern by swapping tightest cluster with largest void.
+  for (let iter = 0; iter < 180; iter++) {
+    let maxE = -1;
+    let maxIdx = 0;
+    for (let i = 0; i < total; i++) {
+      if (initGrid[i] === 1 && initEnergy[i]! > maxE) {
+        maxE = initEnergy[i]!;
+        maxIdx = i;
+      }
+    }
+    initGrid[maxIdx] = 0;
+    addKernel(initEnergy, maxIdx & mask, maxIdx >>> 6, -1);
+
+    let minE = 1e9;
+    let minIdx = 0;
+    for (let i = 0; i < total; i++) {
+      if (initGrid[i] === 0 && initEnergy[i]! < minE) {
+        minE = initEnergy[i]!;
+        minIdx = i;
+      }
+    }
+    initGrid[minIdx] = 1;
+    addKernel(initEnergy, minIdx & mask, minIdx >>> 6, 1);
+    if (minIdx === maxIdx) {
+      break;
+    }
+  }
+
+  const ranks = new Uint16Array(total);
+
+  // Phase 1: Remove tightest clusters from initial pattern (ranks kOnes-1 .. 0).
+  const g1 = initGrid.slice();
+  const e1 = initEnergy.slice();
+  for (let r = kOnes - 1; r >= 0; r--) {
+    let maxE = -1;
+    let maxIdx = 0;
+    for (let i = 0; i < total; i++) {
+      if (g1[i] === 1 && e1[i]! > maxE) {
+        maxE = e1[i]!;
+        maxIdx = i;
+      }
+    }
+    g1[maxIdx] = 0;
+    addKernel(e1, maxIdx & mask, maxIdx >>> 6, -1);
+    ranks[maxIdx] = r;
+  }
+
+  // Phase 2: Fill largest voids up to 50% density (ranks kOnes .. total/2 - 1).
+  const g2 = initGrid.slice();
+  const e2 = initEnergy.slice();
+  const half = total >>> 1;
+  for (let r = kOnes; r < half; r++) {
+    let minE = 1e9;
+    let minIdx = 0;
+    for (let i = 0; i < total; i++) {
+      if (g2[i] === 0 && e2[i]! < minE) {
+        minE = e2[i]!;
+        minIdx = i;
+      }
+    }
+    g2[minIdx] = 1;
+    addKernel(e2, minIdx & mask, minIdx >>> 6, 1);
+    ranks[minIdx] = r;
+  }
+
+  // Phase 3: Fill remaining pixels by removing tightest 0-clusters from complement (ranks total/2 .. total-1).
+  const e3 = new Float32Array(total);
+  for (let i = 0; i < total; i++) {
+    if (g2[i] === 0) {
+      addKernel(e3, i & mask, i >>> 6, 1);
+    }
+  }
+  for (let r = half; r < total; r++) {
+    let maxE = -1;
+    let maxIdx = 0;
+    for (let i = 0; i < total; i++) {
+      if (g2[i] === 0 && e3[i]! > maxE) {
+        maxE = e3[i]!;
+        maxIdx = i;
+      }
+    }
+    g2[maxIdx] = 1;
+    addKernel(e3, maxIdx & mask, maxIdx >>> 6, -1);
+    ranks[maxIdx] = r;
+  }
+
+  const baseByte = new Uint8Array(total);
+  const scale = 256 / total;
+  for (let i = 0; i < total; i++) {
+    baseByte[i] = Math.min(255, Math.floor((ranks[i]! + 0.5) * scale));
+  }
+
+  // Pack 4 decorrelated isotropic blue-noise channels via exact toroidal dihedral transforms.
+  const out = new Uint8Array(new ArrayBuffer(total * 4));
+  for (let y = 0; y < N; y++) {
+    for (let x = 0; x < N; x++) {
+      const dst = (y * N + x) * 4;
+      out[dst] = baseByte[y * N + x]!;
+      out[dst + 1] = baseByte[((x + 19) & mask) * N + ((N - 1 - y + 37) & mask)]!;
+      out[dst + 2] = baseByte[((N - 1 - y + 29) & mask) * N + ((N - 1 - x + 11) & mask)]!;
+      out[dst + 3] = baseByte[((N - 1 - x + 43) & mask) * N + ((y + 23) & mask)]!;
+    }
+  }
+  return out;
+}
+
+/** Compute exact power-of-2 / integer-halving 3D noise mip dimensions down to 1^3. */
 export function localCloudNoiseMipDims(baseSize = LOCAL_CLOUD_NOISE_SIZE): readonly number[] {
   const dims: number[] = [];
   let n = baseSize;

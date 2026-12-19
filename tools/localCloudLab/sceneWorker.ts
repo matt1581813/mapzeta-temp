@@ -39,8 +39,20 @@ let frameSeq = 0;
 let simTimeSec = 0;
 let lastTickMs = 0;
 let windPaused = false;
+let manualStepMode = false;
 let adapterDesc = '';
 const errors: string[] = [];
+
+interface PendingStepFrame {
+  readonly id: number;
+  readonly camera?: Partial<LabCameraSpec>;
+  readonly sun?: Partial<LabSunSpec>;
+  readonly timeSec?: number;
+  readonly paused?: boolean;
+  readonly cut?: boolean;
+  readonly cutReason?: string;
+}
+let pendingStep: PendingStepFrame | undefined;
 
 let settings: LocalCloudSettings = defaultLocalCloudSettings;
 let camera: LabCameraSpec = {
@@ -109,9 +121,42 @@ function tick(nowMs: number): void {
   if (!running || !renderer || !ctx || !canvas) {
     return;
   }
+  const step = pendingStep;
+  pendingStep = undefined;
+  if (step) {
+    if (step.camera) {
+      camera = {
+        altitude: Number.isFinite(step.camera.altitude) ? step.camera.altitude! : camera.altitude,
+        headingDeg: Number.isFinite(step.camera.headingDeg) ? step.camera.headingDeg! : camera.headingDeg,
+        pitchDeg: Number.isFinite(step.camera.pitchDeg) ? step.camera.pitchDeg! : camera.pitchDeg,
+        fovDeg: Number.isFinite(step.camera.fovDeg) ? step.camera.fovDeg! : camera.fovDeg,
+        anchorEastMetres: Number.isFinite(step.camera.anchorEastMetres)
+          ? step.camera.anchorEastMetres!
+          : camera.anchorEastMetres,
+        anchorNorthMetres: Number.isFinite(step.camera.anchorNorthMetres)
+          ? step.camera.anchorNorthMetres!
+          : camera.anchorNorthMetres,
+      };
+    }
+    if (step.sun) {
+      sun = {
+        elevationDeg: Number.isFinite(step.sun.elevationDeg) ? step.sun.elevationDeg! : sun.elevationDeg,
+        azimuthDeg: Number.isFinite(step.sun.azimuthDeg) ? step.sun.azimuthDeg! : sun.azimuthDeg,
+      };
+    }
+    if (step.paused !== undefined) {
+      windPaused = Boolean(step.paused);
+    }
+    if (Number.isFinite(step.timeSec)) {
+      simTimeSec = step.timeSec!;
+    }
+    if (step.cut === true) {
+      renderer.invalidateHistory(step.cutReason ?? 'stepFrame');
+    }
+  }
   const dt = lastTickMs > 0 ? Math.min(0.1, (nowMs - lastTickMs) * 0.001) : 0;
   lastTickMs = nowMs;
-  if (!windPaused) {
+  if (!windPaused && !step) {
     simTimeSec += dt;
   }
   const view = ctx.getCurrentTexture().createView();
@@ -125,6 +170,17 @@ function tick(nowMs: number): void {
     simTimeSec
   );
   frameSeq += 1;
+  if (step) {
+    self.postMessage({
+      type: 'ack',
+      id: step.id,
+      meta: renderer.lastSubmitMeta,
+      timing: renderer.latestTiming,
+      camera,
+      sun,
+      simTimeSec,
+    });
+  }
   if ((frameSeq & 15) === 0) {
     self.postMessage({
       type: 'telemetry',
@@ -137,7 +193,11 @@ function tick(nowMs: number): void {
       height: canvas.height,
     });
   }
-  rafId = self.requestAnimationFrame(tick);
+  if (!manualStepMode) {
+    rafId = self.requestAnimationFrame(tick);
+  } else {
+    rafId = 0;
+  }
 }
 
 async function init(msg: { canvas: OffscreenCanvas; width: number; height: number }): Promise<void> {
@@ -244,7 +304,9 @@ self.addEventListener('message', (ev: MessageEvent) => {
         elevationDeg: Number.isFinite(msg.sun?.elevationDeg) ? msg.sun.elevationDeg : sun.elevationDeg,
         azimuthDeg: Number.isFinite(msg.sun?.azimuthDeg) ? msg.sun.azimuthDeg : sun.azimuthDeg,
       };
-      renderer?.invalidateHistory();
+      if (msg.cut !== false) {
+        renderer?.invalidateHistory();
+      }
       if (msg.id !== undefined) {
         self.postMessage({ type: 'ack', id: msg.id, sun });
       }
@@ -252,21 +314,53 @@ self.addEventListener('message', (ev: MessageEvent) => {
     case 'setTimeSec':
       simTimeSec = Number.isFinite(msg.timeSec) ? msg.timeSec : simTimeSec;
       windPaused = Boolean(msg.paused);
-      renderer?.invalidateHistory();
+      if (msg.cut === true) {
+        renderer?.invalidateHistory();
+      }
       if (msg.id !== undefined) {
         self.postMessage({ type: 'ack', id: msg.id });
       }
       break;
+    case 'setManualStepMode':
+      manualStepMode = Boolean(msg.enabled);
+      if (!manualStepMode && running && !rafId) {
+        rafId = self.requestAnimationFrame(tick);
+      }
+      if (msg.id !== undefined) {
+        self.postMessage({ type: 'ack', id: msg.id, manualStepMode });
+      }
+      break;
+    case 'stepFrame':
+      pendingStep = {
+        id: msg.id,
+        camera: msg.camera,
+        sun: msg.sun,
+        timeSec: msg.timeSec,
+        paused: msg.paused,
+        cut: msg.cut,
+        cutReason: msg.cutReason,
+      };
+      if (manualStepMode && running && !rafId) {
+        rafId = self.requestAnimationFrame(tick);
+      }
+      break;
     case 'waitFrames': {
-      const target = frameSeq + Math.max(1, Math.round(msg.count ?? 16));
+      const count = Math.max(1, Math.round(msg.count ?? 16));
+      const target = frameSeq + count;
       const ackId = msg.id;
       const poll = (): void => {
         if (!running || frameSeq >= target) {
           self.postMessage({ type: 'ack', id: ackId, frameIndex: frameSeq });
         } else {
+          if (manualStepMode && !rafId) {
+            rafId = self.requestAnimationFrame(tick);
+          }
           self.requestAnimationFrame(poll);
         }
       };
+      if (manualStepMode && !rafId) {
+        rafId = self.requestAnimationFrame(tick);
+      }
       self.requestAnimationFrame(poll);
       break;
     }
@@ -281,6 +375,7 @@ self.addEventListener('message', (ev: MessageEvent) => {
         sun,
         width: canvas?.width ?? 0,
         height: canvas?.height ?? 0,
+        meta: renderer?.lastSubmitMeta,
         timing: renderer?.latestTiming as LocalCloudTiming | undefined,
       });
       break;

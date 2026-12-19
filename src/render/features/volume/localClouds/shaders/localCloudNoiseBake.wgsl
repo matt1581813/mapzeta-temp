@@ -1,10 +1,13 @@
-// Exact GPU compute baker for AllWeatherJS 96^3 3D periodic cloud noise (MIT):
-//   - R: 3-octave linear inverted Worley (5, 11, 21) + mid-octave Perlin (rounded cumulus lobes)
-//   - G: 3-octave quintic 3D gradient Perlin (5, 11, 21) (coherent updrafts & curls)
-//   - Plus exact cubic box-filter mipmap chain (96 -> 48 -> 24 -> 12 -> 6 -> 3 -> 1).
+// GPU compute bakers for MapZeta clean-slate local volumetric clouds:
+//   1. lcBakeNoise128Main   (128^3 RGBA8): Perlin-Worley macro cloud shape + updraft + tower growth + internal billows
+//   2. lcBakeDetail64Main   (64^3  RGBA8): Dedicated high-frequency cauliflower Worley + ridged turbulent wisps + Nubis FBM
+//   3. lcBakeCurl128Main    (128^2 RGBA8): Seamless 2D divergence-free Curl-Noise velocity field (macro + wispy swirl)
+//   4. lcMipDownsample3dMain: Exact 2x2x2 cubic mipmap downsample for power-of-2 3D volumes.
 
 @group(0) @binding(0) var lcNoiseDst: texture_storage_3d<rgba8unorm, write>;
 @group(0) @binding(1) var lcNoiseSrc: texture_3d<f32>;
+@group(0) @binding(2) var lcCurlDst: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(3) var lcCurlSrc: texture_2d<f32>;
 
 fn lcNbWrap(cell: vec3i, period: i32) -> vec3u {
   let p = vec3i(period);
@@ -45,11 +48,16 @@ fn lcNbGrad3(cell: vec3i, period: i32, seed: u32) -> vec3f {
   return vec3f(cos(phi) * vr, sin(phi) * vr, vz);
 }
 
+fn lcNbGrad2(cell: vec2i, period: i32, seed: u32) -> vec2f {
+  let r = lcNbCellRand(vec3i(cell.x, cell.y, 0), period, seed ^ 0x3c91u);
+  let phi = r.x * 6.28318530718;
+  return vec2f(cos(phi), sin(phi));
+}
+
 fn lcNbQuintic(t: f32) -> f32 {
   return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
 }
 
-// Exact AllWeatherJS linear inverted Worley F1 (`1 - sqrt(minSq)`) with [0.08..0.92] cell jitter.
 fn lcNbCells3(uvw: vec3f, period: i32, seed: u32) -> f32 {
   let pos = fract(uvw) * f32(period);
   let base = vec3i(floor(pos));
@@ -68,7 +76,6 @@ fn lcNbCells3(uvw: vec3f, period: i32, seed: u32) -> f32 {
   return 1.0 - sqrt(max(0.0, minSq));
 }
 
-// Exact AllWeatherJS quintic 3D gradient Perlin noise.
 fn lcNbWaves3(uvw: vec3f, period: i32, seed: u32) -> f32 {
   let pos = fract(uvw) * f32(period);
   let base = vec3i(floor(pos));
@@ -89,8 +96,20 @@ fn lcNbWaves3(uvw: vec3f, period: i32, seed: u32) -> f32 {
   return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z);
 }
 
+fn lcNbWaves2(uv: vec2f, period: i32, seed: u32) -> f32 {
+  let pos = fract(uv) * f32(period);
+  let base = vec2i(floor(pos));
+  let f = fract(pos);
+  let u = vec2f(lcNbQuintic(f.x), lcNbQuintic(f.y));
+  let g00 = dot(lcNbGrad2(base + vec2i(0, 0), period, seed), f - vec2f(0.0, 0.0));
+  let g10 = dot(lcNbGrad2(base + vec2i(1, 0), period, seed), f - vec2f(1.0, 0.0));
+  let g01 = dot(lcNbGrad2(base + vec2i(0, 1), period, seed), f - vec2f(0.0, 1.0));
+  let g11 = dot(lcNbGrad2(base + vec2i(1, 1), period, seed), f - vec2f(1.0, 1.0));
+  return mix(mix(g00, g10, u.x), mix(g01, g11, u.x), u.y);
+}
+
 @compute @workgroup_size(4, 4, 4)
-fn lcBakeNoise96Main(@builtin(global_invocation_id) gid: vec3u) {
+fn lcBakeNoise128Main(@builtin(global_invocation_id) gid: vec3u) {
   let dims = textureDimensions(lcNoiseDst);
   if (any(gid >= dims)) {
     return;
@@ -106,13 +125,12 @@ fn lcBakeNoise96Main(@builtin(global_invocation_id) gid: vec3u) {
   let chR = clamp(0.48 + 1.30 * (lobes - 0.5) + 0.19 * medium, 0.0, 1.0);
   let chG = clamp(0.50 + 0.83 * low + 0.30 * medium + 0.15 * fineW, 0.0, 1.0);
 
-  // Unlock B & A channels (previously duplicated R/G):
-  //   - B: independent low-frequency convective tower growth & macro-cluster field (periods 3 & 7)
-  //   - A: decorrelated multi-scale turbulent erosion & wispy edge field (periods 7, 13, 23)
+  // Independent low-frequency convective tower growth & macro-cluster field (periods 3 & 7).
   let growCell = 0.64 * lcNbCells3(uvw, 3, 3137u) + 0.36 * lcNbCells3(uvw, 7, 4219u);
   let growWave = lcNbWaves3(uvw, 4, 2741u);
   let chB = clamp(0.49 + 1.18 * (growCell - 0.5) + 0.34 * growWave, 0.0, 1.0);
 
+  // Decorrelated internal billow-pocket field (periods 7, 13, 23).
   let erodeCell =
     0.50 * lcNbCells3(uvw, 7, 4993u) +
     0.34 * lcNbCells3(uvw, 13, 6131u) +
@@ -123,23 +141,72 @@ fn lcBakeNoise96Main(@builtin(global_invocation_id) gid: vec3u) {
   textureStore(lcNoiseDst, vec3i(gid), vec4f(chR, chG, chB, chA));
 }
 
+// Dedicated 64^3 high-frequency Horizon Nubis / MSFS-style detail erosion volume:
+//   - R: 3-octave crisp cauliflower inverted Worley (periods 4, 8, 16)
+//   - G: Ridged turbulent Perlin-Worley shredder (breaks smooth putty lobes into vapor wisps)
+//   - B: Fine boiling micro-tufts (periods 10, 20)
+//   - A: Pre-blended Nubis detail FBM (single-fetch edge erosion)
+@compute @workgroup_size(4, 4, 4)
+fn lcBakeDetail64Main(@builtin(global_invocation_id) gid: vec3u) {
+  let dims = textureDimensions(lcNoiseDst);
+  if (any(gid >= dims)) {
+    return;
+  }
+  let uvw = (vec3f(gid) + vec3f(0.5)) / vec3f(dims);
+  let w4 = lcNbCells3(uvw, 4, 9103u);
+  let w8 = lcNbCells3(uvw, 8, 11423u);
+  let w16 = lcNbCells3(uvw, 16, 14813u);
+  let chR = clamp(0.50 + 1.32 * (0.58 * w4 + 0.28 * w8 + 0.14 * w16 - 0.50), 0.0, 1.0);
+
+  // Ridged turbulence (`1 - 2*|perlin|`) mixed with high-freq Worley carves crisp fibrous cloud wisps!
+  let p6 = 1.0 - min(1.0, abs(lcNbWaves3(uvw, 6, 17291u)) * 2.35);
+  let p12 = 1.0 - min(1.0, abs(lcNbWaves3(uvw, 12, 20347u)) * 2.35);
+  let p24 = 1.0 - min(1.0, abs(lcNbWaves3(uvw, 24, 24109u)) * 2.35);
+  let ridged = 0.52 * p6 + 0.32 * p12 + 0.16 * p24;
+  let chG = clamp(0.50 + 1.25 * (ridged * 0.65 + w8 * 0.35 - 0.55), 0.0, 1.0);
+
+  let w10 = lcNbCells3(uvw, 10, 28657u);
+  let w20 = lcNbCells3(uvw, 20, 31991u);
+  let p16 = lcNbWaves3(uvw, 16, 35117u);
+  let chB = clamp(0.50 + 1.30 * (0.62 * w10 + 0.38 * w20 - 0.50) + 0.22 * p16, 0.0, 1.0);
+
+  let chA = clamp(0.52 * chR + 0.30 * chG + 0.18 * chB, 0.0, 1.0);
+  textureStore(lcNoiseDst, vec3i(gid), vec4f(chR, chG, chB, chA));
+}
+
+fn lcCurlPotentialMacro(uv: vec2f) -> f32 {
+  return 0.65 * lcNbWaves2(uv, 4, 41203u) + 0.35 * lcNbWaves2(uv, 8, 45673u);
+}
+
+fn lcCurlPotentialFine(uv: vec2f) -> f32 {
+  return 0.60 * lcNbWaves2(uv, 12, 51893u) + 0.40 * lcNbWaves2(uv, 24, 58321u);
+}
+
+// Seamless 128^2 2D Divergence-Free Curl-Noise velocity field (rg = macro swirl, ba = fine wispy fringe curl).
+@compute @workgroup_size(8, 8, 1)
+fn lcBakeCurl128Main(@builtin(global_invocation_id) gid: vec3u) {
+  let dims = textureDimensions(lcCurlDst);
+  if (any(gid.xy >= dims)) {
+    return;
+  }
+  let uv = (vec2f(gid.xy) + vec2f(0.5)) / vec2f(dims);
+  let epsM = 1.0 / 128.0;
+  let dMy = (lcCurlPotentialMacro(uv + vec2f(0.0, epsM)) - lcCurlPotentialMacro(uv - vec2f(0.0, epsM))) / (2.0 * epsM);
+  let dMx = (lcCurlPotentialMacro(uv + vec2f(epsM, 0.0)) - lcCurlPotentialMacro(uv - vec2f(epsM, 0.0))) / (2.0 * epsM);
+  let curlM = clamp(vec2f(dMy, -dMx) * 0.14 + vec2f(0.5), vec2f(0.0), vec2f(1.0));
+
+  let epsF = 0.5 / 128.0;
+  let dFy = (lcCurlPotentialFine(uv + vec2f(0.0, epsF)) - lcCurlPotentialFine(uv - vec2f(0.0, epsF))) / (2.0 * epsF);
+  let dFx = (lcCurlPotentialFine(uv + vec2f(epsF, 0.0)) - lcCurlPotentialFine(uv - vec2f(epsF, 0.0))) / (2.0 * epsF);
+  let curlF = clamp(vec2f(dFy, -dFx) * 0.045 + vec2f(0.5), vec2f(0.0), vec2f(1.0));
+
+  textureStore(lcCurlDst, vec2i(gid.xy), vec4f(curlM.x, curlM.y, curlF.x, curlF.y));
+}
+
 @compute @workgroup_size(4, 4, 4)
 fn lcMipDownsample3dMain(@builtin(global_invocation_id) gid: vec3u) {
   let dstDims = textureDimensions(lcNoiseDst);
   if (any(gid >= dstDims)) {
-    return;
-  }
-  let srcDims = textureDimensions(lcNoiseSrc);
-  if (all(dstDims == vec3u(1u)) && all(srcDims == vec3u(3u))) {
-    var acc = vec4f(0.0);
-    for (var z = 0; z < 3; z++) {
-      for (var y = 0; y < 3; y++) {
-        for (var x = 0; x < 3; x++) {
-          acc += textureLoad(lcNoiseSrc, vec3i(x, y, z), 0);
-        }
-      }
-    }
-    textureStore(lcNoiseDst, vec3i(0, 0, 0), acc * (1.0 / 27.0));
     return;
   }
   let base = vec3i(gid) * 2;
@@ -152,4 +219,19 @@ fn lcMipDownsample3dMain(@builtin(global_invocation_id) gid: vec3u) {
     }
   }
   textureStore(lcNoiseDst, vec3i(gid), acc * 0.125);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn lcMipDownsample2dMain(@builtin(global_invocation_id) gid: vec3u) {
+  let dstDims = textureDimensions(lcCurlDst);
+  if (any(gid.xy >= dstDims)) {
+    return;
+  }
+  let base = vec2i(gid.xy) * 2;
+  let acc =
+    textureLoad(lcCurlSrc, base + vec2i(0, 0), 0) +
+    textureLoad(lcCurlSrc, base + vec2i(1, 0), 0) +
+    textureLoad(lcCurlSrc, base + vec2i(0, 1), 0) +
+    textureLoad(lcCurlSrc, base + vec2i(1, 1), 0);
+  textureStore(lcCurlDst, vec2i(gid.xy), acc * 0.25);
 }

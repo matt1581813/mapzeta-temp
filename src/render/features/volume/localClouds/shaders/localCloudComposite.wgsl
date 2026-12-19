@@ -37,10 +37,10 @@ fn lcTonemapAgxPunchy(col: vec3f) -> vec3f {
   v = clamp((log2(v) - (-12.47393)) / (4.026069 - (-12.47393)), vec3f(0.0), vec3f(1.0));
   v = lcAgxDefaultContrastApprox(v);
   let luma = mzLuma(v);
-  v = pow(max(v, vec3f(0.0)), vec3f(1.16));
+  v = pow(max(v, vec3f(1e-6)), vec3f(1.16));
   v = vec3f(luma) + (v - vec3f(luma)) * 1.16;
   let srgbOut = clamp(agxMatInv * v, vec3f(0.0), vec3f(1.0));
-  let agxLin = pow(srgbOut, vec3f(2.2));
+  let agxLin = pow(max(srgbOut, vec3f(1e-6)), vec3f(2.2));
   let agxY = dot(agxLin, MZ_LUMA_WEIGHTS);
 
   let cPos = max(col, vec3f(0.0));
@@ -149,7 +149,7 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
         if (diskEdge > 0.001) {
           let dExp = diskRad * expGain;
           let dLuma = max(1e-5, mzLuma(dExp));
-          let targetPeak = mix(68.0, mix(14.0, 24.0, muLimb * muLimb), sunLowFactor);
+          let targetPeak = mix(54.0, mix(10.5, 16.5, muLimb * muLimb), sunLowFactor);
           let compLuma = (dLuma * targetPeak) / (dLuma + targetPeak);
           let rawChrom = dExp * (compLuma / dLuma);
           let limbWarm = mix(vec3f(1.18, 0.98, 0.010), vec3f(1.04, 1.06, 0.024), smoothstep(0.15, 0.90, muLimb));
@@ -160,7 +160,7 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
         let fbStrength = sunLowFactor * (0.22 + 0.42 * hazeNorm) * atmoScale;
         let fbRad = mix(0.0068, 0.0195, sunLowFactor * (0.40 + 0.60 * min(1.0, hazeNorm))) * mix(0.28, 1.0, atmoScale);
         let fbArg = angEff / max(1e-4, fbRad);
-        let fireballLobe = exp(-pow(fbArg, 2.55));
+        let fireballLobe = exp(-pow(max(1e-5, fbArg), 2.55));
         let fbWarm = mix(vec3f(1.06, 1.08, 0.014), vec3f(1.42, 0.78, 0.008), smoothstep(0.45, 1.15, fbArg));
         let fireballRad = (mix(vec3f(1.02, 0.96, 0.78), fbWarm, sunLowFactor) * (fireballLobe * 4.6 * fbStrength)) / expGain;
 
@@ -190,13 +190,17 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
     let hitPos = dir * gDist;
     let r0 = lc.planet.x + lc.camForward.w;
     let gndUp = normalize(camUp + hitPos * (1.0 / r0));
-    var gndIrr = vec3f(0.0);
+    var gndIrrSun = vec3f(0.0);
+    var gndIrrSky = vec3f(0.0);
+    var cloudShadow = 1.0;
+    var sunT = vec3f(0.0);
+    var muS = 0.0;
     if (hasSun) {
-      let muS = dot(gndUp, sunDir);
-      let sunT = lcSampleTransmittance(0.0, muS);
+      muS = dot(gndUp, sunDir);
+      sunT = lcSampleTransmittance(0.0, muS);
       let skyI = lcSampleSkyIrradiance(0.0, muS);
-      // P0-C fix: Exact curved-Earth shell intersection + IDENTICAL shared macro cloud field & extinction coeff
-      // from localCloudAtmo.wgsl -> 0.00 m alignment error between overhead clouds and ground shadows!
+      // Exact curved-Earth shell intersection + IDENTICAL shared macro cloud field & extinction coeff
+      // from localCloudAtmo.wgsl -> 0.00 m alignment error between overhead clouds and ocean shadows!
       let bS = lc.planet.x * max(0.0, muS);
       let baseAlt = lc.cloudGeom.x;
       let depthAlt = lc.cloudGeom.y;
@@ -220,18 +224,126 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
         }
       }
       let shFade = 1.0 - smoothstep(60000.0, 122000.0, gDist);
-      // Use multi-scatter effective shadow transmittance (exp(-tau*0.32)) matching overhead cloud optical depth.
-      let cloudShadow = mix(1.0, exp(-shTau * 0.30), shFade);
-      gndIrr += (sunT * max(0.0, muS) * cloudShadow + skyI * mix(0.68, 1.0, cloudShadow)) * lc.sunColor.rgb * lc.sunDirLux.w;
+      cloudShadow = mix(1.0, exp(-shTau * 0.30), shFade);
+      let sunColLux = lc.sunColor.rgb * lc.sunDirLux.w;
+      gndIrrSun = sunT * max(0.0, muS) * cloudShadow * sunColLux;
+      gndIrrSky = skyI * mix(0.62, 1.0, cloudShadow) * sunColLux;
     }
+    var gndIrrMoon = vec3f(0.0);
     if (lc.moonDirLux.w > 0.0) {
       let muM = dot(gndUp, lc.moonDirLux.xyz);
       let moonT = lcSampleTransmittance(0.0, muM);
       let skyI = lcSampleSkyIrradiance(0.0, muM);
-      gndIrr += (moonT * max(0.0, muM) + skyI) * lc.moonColor.rgb * lc.moonDirLux.w;
+      gndIrrMoon = (moonT * max(0.0, muM) + skyI) * lc.moonColor.rgb * lc.moonDirLux.w;
     }
-    let groundL = gndIrr * lc.groundAlbedo.rgb * MZ_INV_PI;
-    // Sample exact 24-step ground-ray in-scatter from the ground half of skyViewTex (eliminates coarse 64x64 horizon dark seam!).
+
+    // P1-3: Band-limited mipmapped ocean surface with huge-scale aperiodic domain warp + analytical Gerstner swells
+    // + unresolved-variance roughness transfer + low-frequency overhead cloud reflection!
+    let horizScale = max(0.5, lc.cloudGeom.z);
+    let worldE = lc.cloudAnchor.x * horizScale + dot(hitPos, lc.localEast.xyz);
+    let worldN = lc.cloudAnchor.y * horizScale + dot(hitPos, lc.localNorth.xyz);
+    let simT = lc.localEast.w;
+    let groundFootM = (gDist * pxRad) / max(0.025, abs(dot(gndUp, dir)));
+
+    // Macro aperiodic warp (3,600 m + 1,750 m non-periodic phase shift) breaks any fixed 430 m periodic correlation!
+    let macroWarp = textureSampleLevel(
+      lcWeatherMapTex,
+      lcRepeatLinear,
+      vec2f(worldE, worldN) * (1.0 / 9200.0) + vec2f(0.13, 0.37),
+      0.0
+    );
+    let wShift = (macroWarp.rg - vec2f(0.5)) * 185.0 + vec2f(
+      sin(worldN * 0.0017 + worldE * 0.0009) * 62.0,
+      cos(worldE * 0.0019 - worldN * 0.0008) * 62.0
+    );
+    let pW = vec2f(worldE, worldN) + wShift;
+
+    // Band-limited mip selection per octave from actual ground-projected pixel footprint (zero 0.0-mip aliasing!).
+    let lod0 = clamp(log2(max(1.0, groundFootM * (128.0 / 610.0) * 0.85)), 0.0, 6.5);
+    let lod1 = clamp(log2(max(1.0, groundFootM * (128.0 / 197.0) * 0.85)), 0.0, 6.5);
+    let lod2 = clamp(log2(max(1.0, groundFootM * (128.0 / 67.0) * 0.85)), 0.0, 6.5);
+    let aa0 = 1.0 - smoothstep(2.5, 6.0, lod0);
+    let aa1 = 1.0 - smoothstep(2.0, 5.5, lod1);
+    let aa2 = 1.0 - smoothstep(1.5, 4.8, lod2);
+
+    let wUv0 = vec2f(pW.x * 0.94 + pW.y * 0.34, -pW.x * 0.34 + pW.y * 0.94) * (1.0 / 610.0) + vec2f(simT * 0.009, -simT * 0.006);
+    let wUv1 = vec2f(pW.x * 0.59 - pW.y * 0.81, pW.x * 0.81 + pW.y * 0.59) * (1.0 / 197.0) + vec2f(-simT * 0.017, simT * 0.013);
+    let wUv2 = vec2f(pW.x * 0.24 + pW.y * 0.97, -pW.x * 0.97 + pW.y * 0.24) * (1.0 / 67.0) + vec2f(simT * 0.029, simT * 0.022);
+    let c0 = textureSampleLevel(lcCurlNoiseTex, lcRepeatLinear, wUv0, lod0);
+    let c1 = textureSampleLevel(lcCurlNoiseTex, lcRepeatLinear, wUv1, lod1);
+    let c2 = textureSampleLevel(lcCurlNoiseTex, lcRepeatLinear, wUv2, lod2);
+
+    // Add 2 incommensurate analytical swell trains so wave structure never shares one single Curl texture pattern.
+    let gPhA = worldE * 0.0137 + worldN * 0.0091 + simT * 0.55 + macroWarp.b * 3.1;
+    let gPhB = -worldE * 0.0193 + worldN * 0.0227 - simT * 0.72 + macroWarp.g * 2.7;
+    let gerstGrad =
+      vec2f(0.83, 0.55) * (cos(gPhA) * 0.014 * aa0) +
+      vec2f(-0.65, 0.76) * (cos(gPhB) * 0.012 * aa1);
+
+    let swellGrad =
+      gerstGrad +
+      (c0.xy - vec2f(0.5)) * (0.036 * aa0) +
+      (c1.zw - vec2f(0.5)) * (0.034 * aa1) +
+      (c2.zw - vec2f(0.5)) * (0.026 * aa2);
+    let aerialW = smoothstep(3200.0, 10500.0, lc.camForward.w);
+    let waveAmp = (1.0 - 0.88 * aerialW);
+    let waterNormal = normalize(
+      gndUp + (lc.localEast.xyz * swellGrad.x + lc.localNorth.xyz * swellGrad.y) * (2.2 * waveAmp)
+    );
+    let viewVec = -dir;
+    let nDotVMacro = max(0.02, dot(gndUp, viewVec));
+    let nDotVRipple = max(0.02, dot(waterNormal, viewVec));
+    let nDotV = mix(nDotVMacro, nDotVRipple, 0.26);
+    let fresnel = 0.02 + 0.98 * pow(max(1e-5, 1.0 - nDotV), 5.0);
+
+    // Deep marine subsurface scatter (rich dark oceanic navy-teal at ground level, crisp sunlit marine shelf at 12 km aerial views).
+    let macroBathy = clamp(0.92 + 0.14 * (macroWarp.b - 0.5) + 0.08 * (c0.z - 0.5), 0.82, 1.08);
+    let waterAlbedo = mix(vec3f(0.011, 0.036, 0.062), vec3f(0.042, 0.092, 0.126), aerialW) * macroBathy;
+    var waterL = (gndIrrSun + gndIrrSky + gndIrrMoon) * waterAlbedo * MZ_INV_PI * (1.0 - fresnel * 0.72);
+
+    // Physical Fresnel sky reflection + smooth low-frequency overhead cloud reflection (using macro mirror ray -> zero hard puddle cutouts!).
+    var reflDir = reflect(dir, waterNormal);
+    let reflMu = dot(camUp, reflDir);
+    if (reflMu < horizonMu + 0.015) {
+      reflDir = normalize(reflDir + camUp * (horizonMu + 0.015 - reflMu));
+    }
+    var skyRefl = lcSampleSkyView(reflDir).rgb * mix(0.32, 0.88, cloudShadow);
+    if (aerialW < 0.85 && fresnel > 0.05 && gDist < 42000.0 && lc.cloudWeather.x > 0.08) {
+      let macroRefl = reflect(dir, gndUp);
+      let reflUp = max(0.14, dot(gndUp, macroRefl));
+      let midAlt = lc.cloudGeom.x + lc.cloudGeom.y * 0.30;
+      let sRefl = min(midAlt / reflUp, 28000.0);
+      let reflPos = hitPos + macroRefl * sRefl;
+      let reflRef = lcToRefPos(reflPos, 0.30) + lc.cloudFlow.xyz + LC_FIELD_BIAS;
+      // Softly filtered weather coverage + macro cloud shimmer (never a binary silhouette cutout on grazing water!).
+      let wSample = textureSampleLevel(lcWeatherMapTex, lcRepeatLinear, lcWeatherUV(reflRef), 0.0);
+      let softCov = smoothstep(0.28, 0.78, wSample.r) * clamp(lc.cloudWeather.x * 1.25, 0.0, 1.0);
+      let rFade = (1.0 - smoothstep(10000.0, 38000.0, gDist)) * (1.0 - aerialW);
+      let rCov = softCov * rFade * 0.36;
+      if (rCov > 0.01) {
+        let skyI = lcSampleSkyIrradiance(midAlt * 0.001, max(0.0, muS));
+        let litCld = (skyI * 0.45 + sunT * max(0.04, muS) * mix(0.20, 0.65, cloudShadow)) * lc.sunColor.rgb * lc.sunDirLux.w * MZ_INV_PI;
+        skyRefl = mix(skyRefl, litCld * 0.68, rCov);
+      }
+    }
+    waterL += skyRefl * fresnel * (1.0 - 0.42 * aerialW);
+
+    // Physical GGX solar glitter with unresolved-wave slope-variance transfer into specular roughness (zero grazing shimmer!).
+    if (hasSun && muS > 0.005) {
+      let halfVec = normalize(sunDir + viewVec);
+      let nDotH = max(0.0, dot(waterNormal, halfVec));
+      let unresolvedVar = (1.0 - aa0) * 0.010 + (1.0 - aa1) * 0.018 + (1.0 - aa2) * 0.014;
+      let baseRough = mix(0.070, 0.175, aerialW);
+      let rough = clamp(sqrt(baseRough * baseRough + unresolvedVar), 0.065, 0.28);
+      let a2 = rough * rough * rough * rough;
+      let denom = nDotH * nDotH * (a2 - 1.0) + 1.0;
+      let ggxD = a2 / max(1e-5, MZ_PI * denom * denom);
+      let specGain = min(ggxD * fresnel * 0.25, 9.5);
+      waterL += gndIrrSun * specGain;
+    }
+
+    let groundL = waterL;
+    // Sample exact 24-step ground-ray in-scatter from the ground half of skyViewTex (eliminates coarse horizon dark seam!).
     let gndDir = select(
       dir,
       normalize(dir - camUp * max(0.0, dirMu - (horizonMu - 2e-5))),
@@ -256,7 +368,7 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
 
   // MapZeta physical backlit thin-cloud solar burn-through (glows softly along translucent cloud rims crossing the sun).
   if (nearSunCone && any(sunCenterT > vec3f(1e-5)) && cldAlpha > 0.01 && cldTrans > 0.005) {
-    let thinEnv = cldAlpha * pow(cldTrans, 1.02);
+    let thinEnv = cldAlpha * pow(max(1e-5, cldTrans), 1.02);
     let burnScale = mix(0.012, 0.034, sunLowFactor);
     let burnCore = 1.0 / pow(1.0 + sunAngOut / burnScale, 2.30);
     let haloArg = sunLimbAng / mix(0.048, 0.115, sunLowFactor);
@@ -274,9 +386,11 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
   let exposed = max(vec3f(0.0), hdr * expGain);
   let tonemapped = lcTonemapAgxPunchy(exposed);
   let srgb = mzLinearToSrgb(tonemapped);
-  // 1-LSB triangular dither prevents 8-bit banding in smooth MapZeta twilight sky gradients.
-  let d0 = fract(52.9829189 * fract(dot(pos.xy, vec2f(0.06711056, 0.00583715))));
-  let d1 = fract(52.9829189 * fract(dot(pos.xy + vec2f(17.0, 31.0), vec2f(0.06711056, 0.00583715))));
-  let dither = (d0 - d1) * (1.0 / 255.0);
+  // 1-LSB isotropic Void-and-Cluster blue-noise triangular dither with tile-breaking per-block offset (P2).
+  let pInt = vec2i(floor(pos.xy));
+  let blk = pInt >> vec2u(6u);
+  let tileShift = vec2i((blk.x * 23 + blk.y * 41) & 63, (blk.x * 37 + blk.y * 19) & 63);
+  let bnD = textureLoad(lcBlueNoiseTex, (pInt + tileShift) & vec2i(63), 0);
+  let dither = (bnD.g - bnD.b) * (1.0 / 255.0);
   return vec4f(clamp(srgb + vec3f(dither), vec3f(0.0), vec3f(1.0)), 1.0);
 }

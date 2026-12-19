@@ -1,4 +1,4 @@
-// Clean-slate MapZeta atmosphere view LUT compute passes (skyView 128x64 + aerialPerspective 64x64x64).
+// Clean-slate MapZeta atmosphere view LUT compute passes (skyView 128x64 + aerialPerspective 32x32x32).
 // Requires: scatteringUtils.wgsl, atmosphereSourceIntegral.wgsl, localCloudAtmo.wgsl.
 
 @group(2) @binding(0) var lcSkyOut: texture_storage_2d<rgba16float, write>;

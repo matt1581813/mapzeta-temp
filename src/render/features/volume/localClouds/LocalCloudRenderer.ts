@@ -22,9 +22,12 @@ import marchCode from './shaders/localCloudMarch.wgsl';
 import resolveCode from './shaders/localCloudResolve.wgsl';
 import compositeCode from './shaders/localCloudComposite.wgsl';
 import {
-  LOCAL_CLOUD_CELL_PERIOD,
+  LOCAL_CLOUD_BLUE_NOISE_SIZE,
+  LOCAL_CLOUD_CURL_SIZE,
+  LOCAL_CLOUD_DETAIL_SIZE,
   LOCAL_CLOUD_NOISE_SIZE,
   LOCAL_CLOUD_WEATHER_SIZE,
+  buildLocalBlueNoise64,
   buildLocalWeatherCoverageMap,
   localCloudNoiseMipDims,
 } from './LocalCloudNoise.js';
@@ -62,23 +65,16 @@ export interface LocalCloudTiming {
   readonly totalMs: number;
 }
 
+export interface LocalCloudSubmitMeta {
+  readonly frameIndex: number;
+  readonly submitSeq: number;
+  readonly checkerPhase: number;
+  readonly cutApplied: boolean;
+  readonly cutReason: string;
+}
+
 const UNIFORM_FLOATS = 108; // 27 x vec4f = 432 bytes
 const UNIFORM_BYTES = UNIFORM_FLOATS * 4;
-const BAYER_2X2: readonly (readonly [number, number])[] = [
-  [0, 0],
-  [1, 1],
-  [1, 0],
-  [0, 1],
-];
-
-function smoothstep(edge0: number, edge1: number, x: number): number {
-  const t = Math.max(0, Math.min(1, (x - edge0) / Math.max(1e-6, edge1 - edge0)));
-  return t * t * (3 - 2 * t);
-}
-
-function posMod(v: number, period: number): number {
-  return ((v % period) + period) % period;
-}
 
 export class LocalCloudRenderer {
   readonly timestampsSupported: boolean;
@@ -95,6 +91,9 @@ export class LocalCloudRenderer {
   private readonly _skyViewTex: GPUTexture;
   private readonly _aerialTex: GPUTexture;
   private readonly _cloudNoiseTex: GPUTexture;
+  private readonly _detailNoiseTex: GPUTexture;
+  private readonly _curlNoiseTex: GPUTexture;
+  private readonly _blueNoiseTex: GPUTexture;
   private readonly _weatherMapTex: GPUTexture;
 
   private readonly _sharedGroup: GPUBindGroup;
@@ -112,9 +111,14 @@ export class LocalCloudRenderer {
 
   private _width = 0;
   private _height = 0;
-  private _quarterColorTex: GPUTexture | undefined;
-  private _quarterDistTex: GPUTexture | undefined;
+  private _halfColorTex: GPUTexture | undefined;
+  private _halfDistTex: GPUTexture | undefined;
+  private _halfColorView: GPUTextureView | undefined;
+  private _halfDistView: GPUTextureView | undefined;
   private _historyTex: [GPUTexture, GPUTexture] | undefined;
+  private _historyDistTex: [GPUTexture, GPUTexture] | undefined;
+  private _historyViews: [GPUTextureView, GPUTextureView] | undefined;
+  private _historyDistViews: [GPUTextureView, GPUTextureView] | undefined;
   private _resolveGroups: [GPUBindGroup, GPUBindGroup] | undefined;
   private _compositeGroups: [GPUBindGroup, GPUBindGroup] | undefined;
 
@@ -132,8 +136,17 @@ export class LocalCloudRenderer {
   };
 
   private _frameIndex = 0;
+  private _submitSeq = 0;
   private _historyIdx = 0;
   private _cutPending = true;
+  private _cutReason = 'init';
+  private _lastSubmitMeta: LocalCloudSubmitMeta = {
+    frameIndex: 0,
+    submitSeq: 0,
+    checkerPhase: 0,
+    cutApplied: true,
+    cutReason: 'init',
+  };
   private _prevRight: [number, number, number, number] = [1, 0, 0, 1];
   private _prevUp: [number, number, number, number] = [0, 1, 0, 1];
   private _prevForward: [number, number, number] = [0, 0, -1];
@@ -156,6 +169,9 @@ export class LocalCloudRenderer {
       skyViewTex: GPUTexture;
       aerialTex: GPUTexture;
       cloudNoiseTex: GPUTexture;
+      detailNoiseTex: GPUTexture;
+      curlNoiseTex: GPUTexture;
+      blueNoiseTex: GPUTexture;
       weatherMapTex: GPUTexture;
       sharedGroup: GPUBindGroup;
       atmoReadGroup: GPUBindGroup;
@@ -181,6 +197,9 @@ export class LocalCloudRenderer {
     this._skyViewTex = resources.skyViewTex;
     this._aerialTex = resources.aerialTex;
     this._cloudNoiseTex = resources.cloudNoiseTex;
+    this._detailNoiseTex = resources.detailNoiseTex;
+    this._curlNoiseTex = resources.curlNoiseTex;
+    this._blueNoiseTex = resources.blueNoiseTex;
     this._weatherMapTex = resources.weatherMapTex;
     this._sharedGroup = resources.sharedGroup;
     this._atmoReadGroup = resources.atmoReadGroup;
@@ -211,8 +230,13 @@ export class LocalCloudRenderer {
     return this._latestTiming;
   }
 
-  invalidateHistory(): void {
+  get lastSubmitMeta(): LocalCloudSubmitMeta {
+    return this._lastSubmitMeta;
+  }
+
+  invalidateHistory(reason = 'manual'): void {
     this._cutPending = true;
+    this._cutReason = reason;
   }
 
   static async create(device: GPUDevice, format: GPUTextureFormat): Promise<LocalCloudRenderer> {
@@ -261,23 +285,53 @@ export class LocalCloudRenderer {
     });
     const aerialTex = device.createTexture({
       label: 'lcAerialPerspective',
-      size: [64, 64, 64],
+      size: [32, 32, 32],
       dimension: '3d',
       format: 'rgba16float',
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
     });
 
-    const mipDims = localCloudNoiseMipDims(LOCAL_CLOUD_NOISE_SIZE);
+    const macroMipDims = localCloudNoiseMipDims(LOCAL_CLOUD_NOISE_SIZE);
     const cloudNoiseTex = device.createTexture({
-      label: 'lcAllWeatherNoise96',
+      label: 'lcMacroNoise128',
       size: [LOCAL_CLOUD_NOISE_SIZE, LOCAL_CLOUD_NOISE_SIZE, LOCAL_CLOUD_NOISE_SIZE],
-      mipLevelCount: mipDims.length,
+      mipLevelCount: macroMipDims.length,
       dimension: '3d',
       format: 'rgba8unorm',
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
     });
+    const detailMipDims = localCloudNoiseMipDims(LOCAL_CLOUD_DETAIL_SIZE);
+    const detailNoiseTex = device.createTexture({
+      label: 'lcDetailNoise64',
+      size: [LOCAL_CLOUD_DETAIL_SIZE, LOCAL_CLOUD_DETAIL_SIZE, LOCAL_CLOUD_DETAIL_SIZE],
+      mipLevelCount: detailMipDims.length,
+      dimension: '3d',
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+    });
+    const curlMipDims = localCloudNoiseMipDims(LOCAL_CLOUD_CURL_SIZE);
+    const curlNoiseTex = device.createTexture({
+      label: 'lcCurlNoise128',
+      size: [LOCAL_CLOUD_CURL_SIZE, LOCAL_CLOUD_CURL_SIZE],
+      mipLevelCount: curlMipDims.length,
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+    });
+    const blueNoiseTex = device.createTexture({
+      label: 'lcBlueNoise64',
+      size: [LOCAL_CLOUD_BLUE_NOISE_SIZE, LOCAL_CLOUD_BLUE_NOISE_SIZE],
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    const blueNoiseBytes = buildLocalBlueNoise64();
+    device.queue.writeTexture(
+      { texture: blueNoiseTex },
+      blueNoiseBytes,
+      { bytesPerRow: LOCAL_CLOUD_BLUE_NOISE_SIZE * 4, rowsPerImage: LOCAL_CLOUD_BLUE_NOISE_SIZE },
+      [LOCAL_CLOUD_BLUE_NOISE_SIZE, LOCAL_CLOUD_BLUE_NOISE_SIZE]
+    );
     const weatherMapTex = device.createTexture({
-      label: 'lcAllWeatherCoverage512',
+      label: 'lcSynopticWeather512',
       size: [LOCAL_CLOUD_WEATHER_SIZE, LOCAL_CLOUD_WEATHER_SIZE],
       format: 'rgba8unorm',
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
@@ -290,10 +344,18 @@ export class LocalCloudRenderer {
       [LOCAL_CLOUD_WEATHER_SIZE, LOCAL_CLOUD_WEATHER_SIZE]
     );
 
-    // 1. Bake MapZeta's native Hillaire atmosphere LUTs (T, MS, SkyIrradiance) + AllWeatherJS 96^3 3D noise in parallel.
+    // 1. Bake MapZeta Hillaire atmosphere LUTs + dual 3D noise volumes (128^3 macro + 64^3 detail) + 128^2 2D curl noise.
     await Promise.all([
       bakeNativeAtmosphereLuts(device, resolvedAtmo, transmittanceTex, atmoSmallLutTex),
-      bakeAllWeatherNoise96(device, cloudNoiseTex, mipDims),
+      bakeCloudNoiseVolumes(
+        device,
+        cloudNoiseTex,
+        macroMipDims,
+        detailNoiseTex,
+        detailMipDims,
+        curlNoiseTex,
+        curlMipDims
+      ),
     ]);
 
     // 2. Build runtime pipelines.
@@ -365,6 +427,21 @@ export class LocalCloudRenderer {
           visibility: GPUShaderStage.FRAGMENT,
           texture: { sampleType: 'float', viewDimension: '2d' },
         },
+        {
+          binding: 6,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: 'float', viewDimension: '3d' },
+        },
+        {
+          binding: 7,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: 'float', viewDimension: '2d' },
+        },
+        {
+          binding: 8,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: 'float', viewDimension: '2d' },
+        },
       ],
     });
     const atmoOutLayout = device.createBindGroupLayout({
@@ -392,6 +469,11 @@ export class LocalCloudRenderer {
           texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
         },
         { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
+        {
+          binding: 3,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
       ],
     });
     const compositeGroupLayout = device.createBindGroupLayout({
@@ -462,7 +544,7 @@ export class LocalCloudRenderer {
         fragment: {
           module: resolveModule,
           entryPoint: 'lcResolveFragmentMain',
-          targets: [{ format: 'rgba16float' }],
+          targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
         },
         primitive: { topology: 'triangle-list' },
       }),
@@ -503,6 +585,9 @@ export class LocalCloudRenderer {
         { binding: 3, resource: aerialTex.createView({ dimension: '3d' }) },
         { binding: 4, resource: cloudNoiseTex.createView({ dimension: '3d' }) },
         { binding: 5, resource: weatherMapTex.createView() },
+        { binding: 6, resource: detailNoiseTex.createView({ dimension: '3d' }) },
+        { binding: 7, resource: curlNoiseTex.createView() },
+        { binding: 8, resource: blueNoiseTex.createView() },
       ],
     });
     const atmoOutGroup = device.createBindGroup({
@@ -522,6 +607,9 @@ export class LocalCloudRenderer {
       skyViewTex,
       aerialTex,
       cloudNoiseTex,
+      detailNoiseTex,
+      curlNoiseTex,
+      blueNoiseTex,
       weatherMapTex,
       sharedGroup,
       atmoReadGroup,
@@ -538,28 +626,31 @@ export class LocalCloudRenderer {
   }
 
   private _ensureTargets(width: number, height: number): void {
-    if (this._width === width && this._height === height && this._quarterColorTex) {
+    if (this._width === width && this._height === height && this._halfColorTex) {
       return;
     }
-    this._quarterColorTex?.destroy();
-    this._quarterDistTex?.destroy();
+    this._halfColorTex?.destroy();
+    this._halfDistTex?.destroy();
     this._historyTex?.[0].destroy();
     this._historyTex?.[1].destroy();
+    this._historyDistTex?.[0].destroy();
+    this._historyDistTex?.[1].destroy();
 
     this._width = width;
     this._height = height;
-    const qW = Math.max(1, Math.ceil(width / 2));
-    const qH = Math.max(1, Math.ceil(height / 2));
+    // 2x1 diagonal half-res checkerboard (50% pixels per frame, full spatial coverage every 2 frames).
+    const hW = Math.max(1, Math.ceil(width / 2));
+    const hH = Math.max(1, height);
 
-    this._quarterColorTex = this._device.createTexture({
-      label: 'lcQuarterColor',
-      size: [qW, qH],
+    this._halfColorTex = this._device.createTexture({
+      label: 'lcHalfColor',
+      size: [hW, hH],
       format: 'rgba16float',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
-    this._quarterDistTex = this._device.createTexture({
-      label: 'lcQuarterDist',
-      size: [qW, qH],
+    this._halfDistTex = this._device.createTexture({
+      label: 'lcHalfDist',
+      size: [hW, hH],
       format: 'r32float',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
@@ -575,28 +666,49 @@ export class LocalCloudRenderer {
       format: 'rgba16float',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
+    const hd0 = this._device.createTexture({
+      label: 'lcHistoryDist0',
+      size: [width, height],
+      format: 'r32float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    const hd1 = this._device.createTexture({
+      label: 'lcHistoryDist1',
+      size: [width, height],
+      format: 'r32float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
     this._historyTex = [h0, h1];
+    this._historyDistTex = [hd0, hd1];
 
-    const qColorView = this._quarterColorTex.createView();
-    const qDistView = this._quarterDistTex.createView();
+    const hColorView = this._halfColorTex.createView();
+    const hDistView = this._halfDistTex.createView();
     const h0View = h0.createView();
     const h1View = h1.createView();
+    const hd0View = hd0.createView();
+    const hd1View = hd1.createView();
+    this._halfColorView = hColorView;
+    this._halfDistView = hDistView;
+    this._historyViews = [h0View, h1View];
+    this._historyDistViews = [hd0View, hd1View];
 
     this._resolveGroups = [
       this._device.createBindGroup({
         layout: this._resolveGroupLayout,
         entries: [
-          { binding: 0, resource: qColorView },
-          { binding: 1, resource: qDistView },
+          { binding: 0, resource: hColorView },
+          { binding: 1, resource: hDistView },
           { binding: 2, resource: h1View },
+          { binding: 3, resource: hd1View },
         ],
       }),
       this._device.createBindGroup({
         layout: this._resolveGroupLayout,
         entries: [
-          { binding: 0, resource: qColorView },
-          { binding: 1, resource: qDistView },
+          { binding: 0, resource: hColorView },
+          { binding: 1, resource: hDistView },
           { binding: 2, resource: h0View },
+          { binding: 3, resource: hd0View },
         ],
       }),
     ];
@@ -611,6 +723,7 @@ export class LocalCloudRenderer {
       }),
     ];
     this._cutPending = true;
+    this._cutReason = 'resize';
   }
 
   render(
@@ -627,9 +740,8 @@ export class LocalCloudRenderer {
     }
     this._ensureTargets(width, height);
     const qW = Math.max(1, Math.ceil(width / 2));
-    const qH = Math.max(1, Math.ceil(height / 2));
-    const sweepIdx = this._frameIndex & 3;
-    const bayer = BAYER_2X2[sweepIdx]!;
+    const qH = Math.max(1, height);
+    const checkerPhase = this._frameIndex & 1;
 
     const aspect = width / Math.max(1, height);
     const tanHalfFovY = Math.tan(camera.fovYRad * 0.5);
@@ -686,15 +798,16 @@ export class LocalCloudRenderer {
     const exposureBiasScale = Math.pow(2.0, settings.exposureBiasEv);
     const apMaxDistKm = Math.min(240.0, Math.max(175.0, camera.altitudeMetres * 0.004 + 175.0));
 
-    // Wind advection in AllWeatherJS reference metres (wrapped mod cellPeriod to keep Float32 crisp forever).
+    // Continuous signed advection/anchor coordinates in AllWeatherJS reference metres (zero posMod wrap teleports;
+    // GPU repeat samplers wrap each texture at its own native period seamlessly across 0 and arbitrary distances).
     const windRad = (settings.windAzimuthDeg * Math.PI) / 180;
     const invScale = 1.0 / Math.max(0.5, settings.horizontalScale);
     const windWorldEastM = Math.sin(windRad) * settings.windSpeedMetresPerSecond * simTimeSec;
     const windWorldNorthM = Math.cos(windRad) * settings.windSpeedMetresPerSecond * simTimeSec;
     const driftE = windWorldEastM * invScale;
     const driftN = windWorldNorthM * invScale;
-    const anchorE = posMod(camera.anchorEastMetres * invScale, LOCAL_CLOUD_CELL_PERIOD);
-    const anchorN = posMod(camera.anchorNorthMetres * invScale, LOCAL_CLOUD_CELL_PERIOD);
+    const anchorE = camera.anchorEastMetres * invScale;
+    const anchorN = camera.anchorNorthMetres * invScale;
     const dEastM = this._cutPending
       ? 0
       : (camera.anchorEastMetres - this._prevAnchorEastM) + (windWorldEastM - this._prevWindWorldEastM);
@@ -712,9 +825,9 @@ export class LocalCloudRenderer {
     d.set([camera.forward[0], camera.forward[1], camera.forward[2], camera.altitudeMetres], 8);
     d.set([camera.localUp[0], camera.localUp[1], camera.localUp[2], this._frameIndex], 12);
     d.set([camera.localEast[0], camera.localEast[1], camera.localEast[2], simTimeSec], 16);
-    d.set([camera.localNorth[0], camera.localNorth[1], camera.localNorth[2], sweepIdx], 20);
+    d.set([camera.localNorth[0], camera.localNorth[1], camera.localNorth[2], checkerPhase], 20);
     d.set([width, height, 1 / width, 1 / height], 24);
-    d.set([qW, qH, bayer[0], bayer[1]], 28);
+    d.set([qW, qH, checkerPhase, 1], 28);
 
     d.set(this._prevRight, 32);
     d.set(this._prevUp, 36);
@@ -754,7 +867,7 @@ export class LocalCloudRenderer {
       88
     );
     d.set([settings.coverage, settings.rainfall, settings.snowfall, settings.detailStrength], 92);
-    d.set([posMod(driftE, LOCAL_CLOUD_CELL_PERIOD), 0, posMod(driftN, LOCAL_CLOUD_CELL_PERIOD), settings.marchSteps], 96);
+    d.set([driftE, 0, driftN, settings.marchSteps], 96);
     d.set([anchorE, anchorN, settings.lightSteps, settings.windSpeedMetresPerSecond], 100);
     d.set([motionX, motionY, motionZ, 0], 104);
 
@@ -775,23 +888,23 @@ export class LocalCloudRenderer {
       pass.setPipeline(this._skyViewPipe);
       pass.dispatchWorkgroups(Math.ceil(128 / 8), Math.ceil(64 / 8));
       pass.setPipeline(this._aerialPipe);
-      pass.dispatchWorkgroups(Math.ceil(64 / 8), Math.ceil(64 / 8));
+      pass.dispatchWorkgroups(Math.ceil(32 / 8), Math.ceil(32 / 8));
       pass.end();
     }
 
-    // 2. AllWeatherJS 2x2 Bayer quarter-res local volumetric cloud march
+    // 2. 2x1 diagonal half-res local volumetric cloud march
     {
       const pass = enc.beginRenderPass({
         label: 'lcCloudMarchPass',
         colorAttachments: [
           {
-            view: this._quarterColorTex!.createView(),
+            view: this._halfColorView!,
             loadOp: 'clear',
             storeOp: 'store',
             clearValue: { r: 0, g: 0, b: 0, a: 0 },
           },
           {
-            view: this._quarterDistTex!.createView(),
+            view: this._halfDistView!,
             loadOp: 'clear',
             storeOp: 'store',
             clearValue: { r: -1, g: 0, b: 0, a: 0 },
@@ -806,17 +919,23 @@ export class LocalCloudRenderer {
       pass.end();
     }
 
-    // 3. Full-res temporal resolve
+    // 3. Full-res 2x1 checkerboard temporal resolve + history depth ping-pong
     const dstIdx = this._historyIdx;
     {
       const pass = enc.beginRenderPass({
         label: 'lcResolvePass',
         colorAttachments: [
           {
-            view: this._historyTex![dstIdx]!.createView(),
+            view: this._historyViews![dstIdx]!,
             loadOp: 'clear',
             storeOp: 'store',
             clearValue: { r: 0, g: 0, b: 0, a: 0 },
+          },
+          {
+            view: this._historyDistViews![dstIdx]!,
+            loadOp: 'clear',
+            storeOp: 'store',
+            clearValue: { r: -1, g: 0, b: 0, a: 0 },
           },
         ],
         ...(recordTs ? { timestampWrites: { querySet: this._querySet!, beginningOfPassWriteIndex: 4, endOfPassWriteIndex: 5 } } : {}),
@@ -890,6 +1009,14 @@ export class LocalCloudRenderer {
         });
     }
 
+    this._submitSeq += 1;
+    this._lastSubmitMeta = {
+      frameIndex: this._frameIndex,
+      submitSeq: this._submitSeq,
+      checkerPhase,
+      cutApplied: this._cutPending,
+      cutReason: this._cutPending ? this._cutReason : 'none',
+    };
     this._prevRight = [camera.right[0], camera.right[1], camera.right[2], tanHalfFovX];
     this._prevUp = [camera.up[0], camera.up[1], camera.up[2], tanHalfFovY];
     this._prevForward = [camera.forward[0], camera.forward[1], camera.forward[2]];
@@ -899,6 +1026,7 @@ export class LocalCloudRenderer {
     this._prevWindWorldEastM = windWorldEastM;
     this._prevWindWorldNorthM = windWorldNorthM;
     this._cutPending = false;
+    this._cutReason = 'none';
     this._historyIdx ^= 1;
     this._frameIndex += 1;
   }
@@ -908,15 +1036,20 @@ export class LocalCloudRenderer {
       return;
     }
     this._destroyed = true;
-    this._quarterColorTex?.destroy();
-    this._quarterDistTex?.destroy();
+    this._halfColorTex?.destroy();
+    this._halfDistTex?.destroy();
     this._historyTex?.[0].destroy();
     this._historyTex?.[1].destroy();
+    this._historyDistTex?.[0].destroy();
+    this._historyDistTex?.[1].destroy();
     this._transmittanceTex.destroy();
     this._atmoSmallLutTex.destroy();
     this._skyViewTex.destroy();
     this._aerialTex.destroy();
     this._cloudNoiseTex.destroy();
+    this._detailNoiseTex.destroy();
+    this._curlNoiseTex.destroy();
+    this._blueNoiseTex.destroy();
     this._weatherMapTex.destroy();
     this._uniformBuf.destroy();
     this._querySet?.destroy();
@@ -925,18 +1058,45 @@ export class LocalCloudRenderer {
   }
 }
 
-async function bakeAllWeatherNoise96(
+async function bakeCloudNoiseVolumes(
   dev: GPUDevice,
-  dstTex: GPUTexture,
-  mipDims: readonly number[]
+  macroTex: GPUTexture,
+  macroMipDims: readonly number[],
+  detailTex: GPUTexture,
+  detailMipDims: readonly number[],
+  curlTex: GPUTexture,
+  curlMipDims: readonly number[]
 ): Promise<void> {
   const mod = dev.createShaderModule({ label: 'lcNoiseBakeMod', code: noiseBakeCode });
-  const bakeLayout = dev.createBindGroupLayout({
+  const bake3dLayout = dev.createBindGroupLayout({
     entries: [
       {
         binding: 0,
         visibility: GPUShaderStage.COMPUTE,
         storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '3d' },
+      },
+    ],
+  });
+  const bakeCurlLayout = dev.createBindGroupLayout({
+    entries: [
+      {
+        binding: 2,
+        visibility: GPUShaderStage.COMPUTE,
+        storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d' },
+      },
+    ],
+  });
+  const mip2dLayout = dev.createBindGroupLayout({
+    entries: [
+      {
+        binding: 2,
+        visibility: GPUShaderStage.COMPUTE,
+        storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d' },
+      },
+      {
+        binding: 3,
+        visibility: GPUShaderStage.COMPUTE,
+        texture: { sampleType: 'float', viewDimension: '2d' },
       },
     ],
   });
@@ -954,47 +1114,107 @@ async function bakeAllWeatherNoise96(
       },
     ],
   });
-  const [bakePipe, mipPipe] = await Promise.all([
+  const [macroPipe, detailPipe, curlPipe, mipPipe, mip2dPipe] = await Promise.all([
     dev.createComputePipelineAsync({
-      layout: dev.createPipelineLayout({ bindGroupLayouts: [bakeLayout] }),
-      compute: { module: mod, entryPoint: 'lcBakeNoise96Main' },
+      layout: dev.createPipelineLayout({ bindGroupLayouts: [bake3dLayout] }),
+      compute: { module: mod, entryPoint: 'lcBakeNoise128Main' },
+    }),
+    dev.createComputePipelineAsync({
+      layout: dev.createPipelineLayout({ bindGroupLayouts: [bake3dLayout] }),
+      compute: { module: mod, entryPoint: 'lcBakeDetail64Main' },
+    }),
+    dev.createComputePipelineAsync({
+      layout: dev.createPipelineLayout({ bindGroupLayouts: [bakeCurlLayout] }),
+      compute: { module: mod, entryPoint: 'lcBakeCurl128Main' },
     }),
     dev.createComputePipelineAsync({
       layout: dev.createPipelineLayout({ bindGroupLayouts: [mipLayout] }),
       compute: { module: mod, entryPoint: 'lcMipDownsample3dMain' },
     }),
+    dev.createComputePipelineAsync({
+      layout: dev.createPipelineLayout({ bindGroupLayouts: [mip2dLayout] }),
+      compute: { module: mod, entryPoint: 'lcMipDownsample2dMain' },
+    }),
   ]);
 
-  const views = mipDims.map((_, level) =>
-    dstTex.createView({ dimension: '3d', baseMipLevel: level, mipLevelCount: 1 })
+  const enc = dev.createCommandEncoder({ label: 'lcBakeCloudNoiseVolumes' });
+
+  const bake3dWithMips = (
+    tex: GPUTexture,
+    dims: readonly number[],
+    pipe: GPUComputePipeline,
+    tag: string
+  ): void => {
+    const views = dims.map((_, level) =>
+      tex.createView({ dimension: '3d', baseMipLevel: level, mipLevelCount: 1 })
+    );
+    {
+      const pass = enc.beginComputePass({ label: `lcBake${tag}Base` });
+      pass.setPipeline(pipe);
+      pass.setBindGroup(0, dev.createBindGroup({ layout: bake3dLayout, entries: [{ binding: 0, resource: views[0]! }] }));
+      const wg = Math.ceil(dims[0]! / 4);
+      pass.dispatchWorkgroups(wg, wg, wg);
+      pass.end();
+    }
+    for (let level = 1; level < dims.length; level++) {
+      const dim = dims[level]!;
+      const wg = Math.max(1, Math.ceil(dim / 4));
+      const pass = enc.beginComputePass({ label: `lcBake${tag}Mip${level}` });
+      pass.setPipeline(mipPipe);
+      pass.setBindGroup(
+        0,
+        dev.createBindGroup({
+          layout: mipLayout,
+          entries: [
+            { binding: 0, resource: views[level]! },
+            { binding: 1, resource: views[level - 1]! },
+          ],
+        })
+      );
+      pass.dispatchWorkgroups(wg, wg, wg);
+      pass.end();
+    }
+  };
+
+  bake3dWithMips(macroTex, macroMipDims, macroPipe, 'Macro128');
+  bake3dWithMips(detailTex, detailMipDims, detailPipe, 'Detail64');
+
+  const curlViews = curlMipDims.map((_, level) =>
+    curlTex.createView({ dimension: '2d', baseMipLevel: level, mipLevelCount: 1 })
   );
-  const enc = dev.createCommandEncoder({ label: 'lcBakeAllWeatherNoise96' });
   {
-    const pass = enc.beginComputePass({ label: 'lcBakeNoiseBase' });
-    pass.setPipeline(bakePipe);
-    pass.setBindGroup(0, dev.createBindGroup({ layout: bakeLayout, entries: [{ binding: 0, resource: views[0]! }] }));
-    const wg = Math.ceil(mipDims[0]! / 4);
-    pass.dispatchWorkgroups(wg, wg, wg);
-    pass.end();
-  }
-  for (let level = 1; level < mipDims.length; level++) {
-    const dim = mipDims[level]!;
-    const wg = Math.max(1, Math.ceil(dim / 4));
-    const pass = enc.beginComputePass({ label: `lcBakeNoiseMip${level}` });
-    pass.setPipeline(mipPipe);
+    const pass = enc.beginComputePass({ label: 'lcBakeCurl128' });
+    pass.setPipeline(curlPipe);
     pass.setBindGroup(
       0,
       dev.createBindGroup({
-        layout: mipLayout,
+        layout: bakeCurlLayout,
+        entries: [{ binding: 2, resource: curlViews[0]! }],
+      })
+    );
+    const wg = Math.ceil(LOCAL_CLOUD_CURL_SIZE / 8);
+    pass.dispatchWorkgroups(wg, wg, 1);
+    pass.end();
+  }
+  for (let level = 1; level < curlMipDims.length; level++) {
+    const dim = curlMipDims[level]!;
+    const wg = Math.max(1, Math.ceil(dim / 8));
+    const pass = enc.beginComputePass({ label: `lcBakeCurlMip${level}` });
+    pass.setPipeline(mip2dPipe);
+    pass.setBindGroup(
+      0,
+      dev.createBindGroup({
+        layout: mip2dLayout,
         entries: [
-          { binding: 0, resource: views[level]! },
-          { binding: 1, resource: views[level - 1]! },
+          { binding: 2, resource: curlViews[level]! },
+          { binding: 3, resource: curlViews[level - 1]! },
         ],
       })
     );
-    pass.dispatchWorkgroups(wg, wg, wg);
+    pass.dispatchWorkgroups(wg, wg, 1);
     pass.end();
   }
+
   dev.queue.submit([enc.finish()]);
 }
 
