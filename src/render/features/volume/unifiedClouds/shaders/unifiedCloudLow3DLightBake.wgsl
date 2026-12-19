@@ -79,11 +79,14 @@ fn ucLow3dSkyReduceMain(
   }
 }
 
+const LC_LIGHT_SUN_TAU_K: f32 = 0.35;
+
 fn lcShadowDensityAt(lvl: u32, g: vec3f) -> f32 {
   let uvw = lcFieldUvw(lvl, g.x, g.y, g.z);
   let v = textureSampleLevel(ucLow3dFieldTex, ucRepeatLinear, uvw, 0.0);
   let d = lcDecodeSignedD(v.r, lcBand(lvl));
-  return lcDecodeSigma(v.g) * smoothstep(-22.0, 22.0, d);
+  let shSkin = max(22.0, 0.45 * lcLevelGeom(lvl).y);
+  return lcDecodeSigma(v.g) * smoothstep(-shSkin, shSkin, d);
 }
 
 fn lcShadowDensity(p: vec3f) -> f32 {
@@ -97,7 +100,7 @@ fn lcShadowDensity(p: vec3f) -> f32 {
   return s0;
 }
 
-fn lcSunDepth(p: vec3f, up: vec3f, h: f32) -> f32 {
+fn lcSunDepth(lvl: u32, p: vec3f, up: vec3f, h: f32) -> f32 {
   let dir = lcPrimaryDir();
   let r = lc.anchorEast.w + h;
   let b = r * dot(up, dir);
@@ -110,7 +113,8 @@ fn lcSunDepth(p: vec3f, up: vec3f, h: f32) -> f32 {
   if (b < 0.0 && b * b >= groundC) {
     endM = min(endM, groundC / (-b + sqrt(b * b - groundC)));
   }
-  let startM = lc.airmassShift.w;
+  // Scale near/far shadow handoff above coarse LightTex cell width (140 m L0, 400 m L1, 1280 m L2) to kill steep-wall self-shadow ribs!
+  let startM = max(lc.airmassShift.w, 2.5 * lcLevelGeom(lvl).y);
   if (endM <= startM) { return 0.0; }
   let ratio = pow(endM / startM, 0.05);
   var s = startM;
@@ -152,19 +156,23 @@ fn ucLow3dLightBakeMain(@builtin(global_invocation_id) id: vec3u) {
   let north = cross(up, east);
   // Start zenith far-field integration at s0 = 80 m (Carbon P0-2 + P1-2): keeps 128^3 cache C1-smooth across cloud-top Z slices
   // and pairs orthogonally with the 1-tap near-ceiling Eddington lookup in March!
-  var zen = lcVisibility(p, up, 80.0, 3400.0, 6);
+  let ambStartM = max(64.0, 0.85 * lcLevelGeom(lvl).y);
+  let zenStartM = max(80.0, 0.85 * lcLevelGeom(lvl).y);
+  var zen = lcVisibility(p, up, zenStartM, 3400.0, 6);
   var lat = 0.0;
-  var gnd = lcVisibility(p, -up, 0.0, 2800.0, 5);
+  var gnd = lcVisibility(p, -up, ambStartM, 2800.0, 5);
   for (var j = 0u; j < 4u; j++) {
     let axis = array(east, -east, north, -north)[j];
-    zen += 0.70710678 * lcVisibility(p, (up + axis) * 0.70710678, 80.0, 3400.0, 6);
-    lat += lcVisibility(p, 0.98480775 * axis + 0.17364818 * up, 0.0, 3600.0, 5);
+    zen += 0.70710678 * lcVisibility(p, (up + axis) * 0.70710678, zenStartM, 3400.0, 6);
+    lat += lcVisibility(p, 0.98480775 * axis + 0.17364818 * up, ambStartM, 3600.0, 5);
     if (j < 2u) {
-      gnd += lcVisibility(p, 0.76604444 * axis - 0.64278761 * up, 0.0, 2800.0, 5);
+      gnd += lcVisibility(p, 0.76604444 * axis - 0.64278761 * up, ambStartM, 2800.0, 5);
     }
   }
   let dst = vec3i((ij + vec2i(center.zw) / 2) & vec2i(127), i32(lc.bakeCtrl.w + id.z));
+  // Store energy-linear compressed transmittance exp(-0.35 * tau) so trilinear filtering never creates Jensen dark shadow bands.
+  let sunTransEnc = exp(-LC_LIGHT_SUN_TAU_K * max(0.0, lcSunDepth(lvl, p, up, h)));
   textureStore(ucLow3dLightOut, dst, vec4f(
-    lcSunDepth(p, up, h), zen / (1.0 + 4.0 * 0.70710678), lat * 0.25, gnd / 3.0
+    sunTransEnc, zen / (1.0 + 4.0 * 0.70710678), lat * 0.25, gnd / 3.0
   ));
 }

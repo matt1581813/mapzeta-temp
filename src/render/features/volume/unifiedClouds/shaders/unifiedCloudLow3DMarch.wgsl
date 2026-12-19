@@ -34,16 +34,20 @@ fn lcField(g: vec3f) -> vec4f {
   return f;
 }
 
+const LC_LIGHT_SUN_TAU_K: f32 = 0.35;
+
 fn lcLight(g: vec3f) -> vec4f {
   let lvl = lcLevel(g.xy);
+  if (lvl == 4u) { return vec4f(0.0, 1.0, 1.0, 1.0); }
   let uv = lcLightUvw(lvl, g.x, g.y, g.z);
-  let v = textureSampleLevel(ucLow3dLightTex, ucRepeatLinear, uv, 0.0);
+  var v = textureSampleLevel(ucLow3dLightTex, ucRepeatLinear, uv, 0.0);
   let w = smoothstep(LC_CASCADE_BLEND_START, LC_CASCADE_SAFE_MAX, lcSpanRatio(lvl, g.xy));
   if (lvl < 3u && w > 0.0) {
     let nextUv = lcLightUvw(lvl + 1u, g.x, g.y, g.z);
-    return mix(v, textureSampleLevel(ucLow3dLightTex, ucRepeatLinear, nextUv, 0.0), w);
+    v = mix(v, textureSampleLevel(ucLow3dLightTex, ucRepeatLinear, nextUv, 0.0), w);
   }
-  return v;
+  let sunTau = -log(clamp(v.r, 1e-4, 1.0)) * (1.0 / LC_LIGHT_SUN_TAU_K);
+  return vec4f(sunTau, v.gba);
 }
 
 // Exact projective ray distance to a gnomonic Chebyshev box boundary `center +/- boxHalf` (Carbon P2-2).
@@ -209,33 +213,46 @@ fn lcSculpt(g: vec3f, f: vec4f, footM: f32) -> vec2f {
 }
 
 // Returns vec2f(nearTau, microSunSlope): fast 2-oct sculpted shadow taps save ~5 fetches/step while preserving 3D relief!
-fn lcNearTauAndSlope(p: vec3f, dHere: f32, dir: vec3f, footM: f32, curTrans: f32) -> vec2f {
+fn lcNearTauAndSlope(p: vec3f, gHere: vec3f, dHere: f32, dir: vec3f, footM: f32, curTrans: f32) -> vec2f {
   // Deep inside opaque cloud cores (trans < 0.14), skip fine shadow taps to save texture bandwidth.
   if (curTrans < 0.14) { return vec2f(0.0, 0.0); }
+  let lvl = min(3u, lcLevel(gHere.xy));
+  let baseNear = max(1.0, lc.airmassShift.w);
+  var nearSpan = max(baseNear, 2.5 * lcLevelGeom(lvl).y);
+  var shSkin = max(22.0, 0.45 * lcLevelGeom(lvl).y);
+  if (lvl < 3u) {
+    let cw = smoothstep(LC_CASCADE_BLEND_START, LC_CASCADE_SAFE_MAX, lcSpanRatio(lvl, gHere.xy));
+    if (cw > 0.0) {
+      nearSpan = mix(nearSpan, max(baseNear, 2.5 * lcLevelGeom(lvl + 1u).y), cw);
+      shSkin = mix(shSkin, max(22.0, 0.45 * lcLevelGeom(lvl + 1u).y), cw);
+    }
+  }
+  let nearScale = nearSpan / baseNear;
   var tau = 0.0;
   var slope = 0.0;
   let useDetailTap0 = lc.optics.y > 0.001 && footM < 130.0 && curTrans > 0.24;
   let useDetailTap1 = lc.optics.y > 0.001 && footM < 70.0 && curTrans > 0.46;
   for (var j = 0u; j < 3u; j++) {
-    let distM = array(24.0f, 70.0f, 136.0f)[j];
+    let distM = array(24.0f, 70.0f, 136.0f)[j] * nearScale;
+    let weightM = array(32.0f, 54.0f, 78.0f)[j] * nearScale;
     let g = lcWorldToGnomonic(p + dir * distM);
     let f = lcField(g);
-    let skin = lcSkin(f, footM);
+    let tapSkin = max(shSkin, lcSkin(f, footM));
     var d = f.r;
     if (j == 0u && useDetailTap0) {
       d += lcSculptFast(g, f, footM);
-      slope = clamp((dHere - d) / 28.0, -1.0, 1.0);
+      slope = clamp((dHere - d) / max(28.0, 1.15 * distM), -1.0, 1.0);
     } else if (j == 1u && useDetailTap1) {
       d += lcSculptFast(g, f, footM);
     }
-    tau += array(32.0f, 54.0f, 78.0f)[j] * f.g * smoothstep(-min(20.0, skin), skin, d);
+    tau += weightM * f.g * smoothstep(-min(shSkin, max(20.0, tapSkin * 0.65)), tapSkin, d);
   }
   return vec2f(tau, slope);
 }
 
 fn lcNormal(p: vec3f, g: vec3f, d: f32, skin: f32, footM: f32, curTrans: f32, up: vec3f) -> vec3f {
   // Skip 4x 3D fetches in far L2/L3 cascades & scale finite difference to actual voxel size (Carbon P2-1).
-  if (d >= 2.2 * skin || curTrans < 0.24 || footM > 160.0) { return up; }
+  if (d >= 2.2 * skin || curTrans < 0.14 || footM > 160.0) { return up; }
   let lvl = lcLevel(g.xy);
   let voxel = select(48.0, lcLevelGeom(lvl).y, lvl < 4u);
   let eps = max(0.60 * voxel, 0.55 * skin);
@@ -247,8 +264,10 @@ fn lcNormal(p: vec3f, g: vec3f, d: f32, skin: f32, footM: f32, curTrans: f32, up
   }
   let len = length(n);
   if (len < 0.001) { return up; }
-  let farFade = smoothstep(160.0, 90.0, footM);
-  return mix(up, mix(n / len, up, smoothstep(0.0, 2.2 * skin, d)), farFade);
+  let farFade = smoothstep(160.0, 90.0, footM) * smoothstep(0.14, 0.30, curTrans);
+  let blended = mix(up, mix(n / len, up, smoothstep(0.0, 2.2 * skin, d)), farFade);
+  let bLen = length(blended);
+  return select(up, blended / bLen, bLen > 1e-4);
 }
 
 // The shared table uses 0.48 eccentricity decay. Evaluate the low3d 0.56 series once per ray.
@@ -310,7 +329,7 @@ fn lcSource(p: vec3f, g: vec3f, d: f32, skin: f32, footM: f32, curTrans: f32, li
   );
   // The cache at p already integrates from p + 140 * dir. Shifting its lookup
   // again would omit the shadow segment between 140 m and 280 m.
-  let near = lcNearTauAndSlope(p, d, dir, footM, curTrans);
+  let near = lcNearTauAndSlope(p, g, d, dir, footM, curTrans);
   let tau = light.r + near.x;
   let prob = sqrt(clamp(d / (0.65 * skin + 24.0), 0.0, 1.0));
   // Balanced floor on high-order diffusion gives crisp 3D cumulus crest-vs-valley contrast without dark ink-pen outlines!
@@ -449,7 +468,9 @@ fn ucLow3dMarchFragmentMain(@builtin(position) pos: vec4f) -> lcMarchResult {
       let g = lcWorldToGnomonic(p);
       if (lcSpanRatio(3u, g.xy) >= LC_CASCADE_SAFE_MAX) { continue; }
       let f = lcField(g);
-      if (f.g <= 0.0 || f.r < -148.0) { continue; }
+      // Keep white-clay haloCutoff (-44 m) strictly below -negSkin (-42 m) so L2/L3 edges never step-cut, while expanding to -148 m with detail!
+      let haloCutoff = -(44.0 + 104.0 * clamp(lc.optics.y, 0.0, 1.0));
+      if (f.g <= 0.0 || f.r < haloCutoff) { continue; }
       var d = f.r;
       var densMod = 1.0;
       var skin = max(18.0, 1.2 * footM);
@@ -459,10 +480,11 @@ fn ucLow3dMarchFragmentMain(@builtin(position) pos: vec4f) -> lcMarchResult {
         d += sc.x;
         densMod = sc.y;
       }
-      // Grazing-angle vertical span smoothing (Solar-System #1 + Carbon Sec 3): eliminates flat-top subpixel slicing!
+      // Omnidirectional step-span smoothing covers BOTH flat cloud tops (spanZ) and vertical canyon cliffs (0.48 * dt)!
       let spanZ = length(vec2f(radial * dt, footM * sqrt(max(0.0, 1.0 - radial * radial))));
-      let effSkin = max(skin, 0.55 * spanZ);
-      let covProb = smoothstep(-min(20.0, effSkin), effSkin, d);
+      let effSkin = max(skin, max(0.55 * spanZ, 0.48 * dt));
+      let negSkin = min(max(20.0, 0.45 * effSkin), 42.0);
+      let covProb = smoothstep(-negSkin, effSkin, d);
       if (covProb <= 0.0) { continue; }
       var sigma = f.g * densMod * covProb;
       // 1-line Jensen clumping extinction on far L2/L3 cascades (Solar-System #2): keeps distant broken cumulus airy & luminous!
