@@ -135,58 +135,81 @@ fn lcSkin(f: vec4f, footM: f32) -> f32 {
   return max(mix(20.0, 7.5, f.a * smoothstep(0.08, 0.45, f.b)), 1.05 * footM);
 }
 
-// Fast 2-octave sculpted displacement for secondary near-shadow taps (casts crisp 150-400 m puff self-shadows!).
+// V1 Fast 2-stage domain-folded displacement for secondary near-shadow taps (aligns 1:1 with visible cauliflower lobes!).
 fn lcSculptFast(g: vec3f, f: vec4f, footM: f32) -> f32 {
   let strength = lc.optics.y * (1.0 - smoothstep(55.0, 260.0, footM));
-  if (strength <= 0.001 || abs(f.r) >= 132.0) { return 0.0; }
+  if (strength <= 0.001 || abs(f.r) >= 128.0) { return 0.0; }
   let p = vec3f(g.xy + lc.airmassShift.xy, g.z);
-  let lod0 = clamp(log2(max(1.0, footM / 4.5)), 0.0, 4.0);
-  let lod1 = clamp(log2(max(1.0, footM / 1.8)), 0.0, 4.0);
+  let lod0 = clamp(log2(max(1.0, footM / 4.4)), 0.0, 4.0);
+  let lod1 = clamp(log2(max(1.0, footM / 1.7)), 0.0, 4.0);
   let crown = f.a * smoothstep(0.04, 0.36, f.b);
-  let tex0 = textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, p / 580.0, lod0);
-  let rot1 = vec3f(p.x * 0.80 - p.z * 0.60, p.y * 0.80 + p.z * 0.60, p.x * 0.60 + p.z * 0.80);
-  let midW = 1.0 - smoothstep(28.0, 105.0, footM);
-  let tex1 = select(vec4f(0.5), textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, rot1 / 220.0, lod1), midW > 0.01);
+  let tex0 = textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, p / 560.0, lod0);
+  let midW = 1.0 - smoothstep(26.0, 110.0, footM);
+  let fold1 = vec3f(tex0.g - 0.5, tex0.b - 0.5, tex0.r - 0.5) * 46.0;
+  let pf1 = p + fold1;
+  let rot1 = vec3f(pf1.x * 0.80 - pf1.z * 0.60, pf1.y * 0.80 + pf1.z * 0.60, pf1.x * 0.60 + pf1.z * 0.80);
+  let tex1 = select(vec4f(0.5), textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, rot1 / 210.0, lod1), midW > 0.01);
+  let fineShell = 1.0 - smoothstep(24.0, 58.0, abs(f.r));
   let billowDisp =
-    54.0 * (tex0.r * 2.0 - 1.0) +
-    30.0 * midW * (mix(tex1.r, tex1.g, 0.48) * 2.0 - 1.0);
-  let wispDisp = (mix(tex0.b, tex1.b, 0.42 * midW) - 0.54) * 52.0;
-  let shellFade = 1.0 - smoothstep(82.0, 132.0, abs(f.r));
-  return clamp(mix(wispDisp, billowDisp, crown) * shellFade * strength, -82.0, 82.0);
+    48.0 * (tex0.r * 2.0 - 1.0) +
+    26.0 * midW * fineShell * (mix(tex1.r, tex1.g, 0.45) * 2.0 - 1.0);
+  let wispDisp = (mix(tex0.b, tex1.b, 0.40 * midW * fineShell) - 0.54) * 46.0;
+  let shellFade = 1.0 - smoothstep(76.0, 128.0, abs(f.r));
+  return clamp(mix(wispDisp, billowDisp, crown) * shellFade * strength, -86.0, 86.0);
 }
 
+// V1: 3+1 cascaded UVW domain-folding shell sculpting (AllWeatherJS-style UVW folding ONLY — zero lcField world warp!).
+//   Stage 0 (560 m): primary cauliflower billows (48 m amplitude calibrated to euclidSlope-normalized fluid v2.2 walls)
+//   Stage 1 (210 m): secondary tumbling lobes UVW-folded by Stage 0
+//   Stage 2 (82 m):  tertiary curl ridges UVW-folded by Stage 1
+//   Stage 3 (34 m):  edge-only fringe hard-gated to `abs(f.r) < 20 m && footM < 24 m` (zero core holes, zero far cost!)
 fn lcSculpt(g: vec3f, f: vec4f, footM: f32) -> vec2f {
-  // UNSHACKLED from `skin`: operates across full +/-132 m shell (safely inside 115 m brick halo) so crisp 7.5 m skins
-  // actually protrude bold 50-80 m cumulus puffs & carve deep shadowed gullies instead of clipping to smooth clay!
   let strength = lc.optics.y * (1.0 - smoothstep(55.0, 260.0, footM));
-  if (strength <= 0.001 || abs(f.r) >= 132.0) { return vec2f(0.0, 1.0); }
+  if (strength <= 0.001 || abs(f.r) >= 128.0) { return vec2f(0.0, 1.0); }
   let p = vec3f(g.xy + lc.airmassShift.xy, g.z);
-  let lod0 = clamp(log2(max(1.0, footM / 4.5)), 0.0, 4.0);
-  let lod1 = clamp(log2(max(1.0, footM / 1.8)), 0.0, 4.0);
-  let lod2 = clamp(log2(max(1.0, footM / 0.72)), 0.0, 4.0);
+  let lod0 = clamp(log2(max(1.0, footM / 4.4)), 0.0, 4.0);
+  let lod1 = clamp(log2(max(1.0, footM / 1.7)), 0.0, 4.0);
+  let lod2 = clamp(log2(max(1.0, footM / 0.68)), 0.0, 4.0);
 
   let crown = f.a * smoothstep(0.04, 0.36, f.b);
-  // Gentle single-pass curl warp (18-24 m) — eliminates oil-paint/fingerprint marbling on flat cloud undersides!
   let curl = textureSampleLevel(ucLow3dCurlTex, ucRepeatLinear, p / 960.0, lod0).rgb * 2.0 - 1.0;
-  let pw = p + curl * mix(20.0, 24.0, crown);
+  let pw = p + curl * mix(16.0, 22.0, crown);
 
-  let tex0 = textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, pw / 580.0, lod0);
-  let rot1 = vec3f(pw.x * 0.80 - pw.z * 0.60, pw.y * 0.80 + pw.z * 0.60, pw.x * 0.60 + pw.z * 0.80);
-  let midW = 1.0 - smoothstep(28.0, 105.0, footM);
-  let tex1 = select(vec4f(0.5), textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, rot1 / 220.0, lod1), midW > 0.01);
-  let microW = 1.0 - smoothstep(6.0, 28.0, footM);
-  let rot2 = vec3f(pw.x * 0.60 + pw.y * 0.80, -pw.x * 0.80 + pw.y * 0.60, pw.z);
-  let microTex = select(vec4f(0.5), textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, rot2 / 78.0, lod2), microW > 0.01);
+  // Stage 0: 560 m primary billow
+  let tex0 = textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, pw / 560.0, lod0);
 
-  // Keep high-frequency mid/micro sculpting tight to the real cloud shell so fine noise NEVER spawns detached
-  // confetti speckles in open blue sky, while coarse 580 m billows still protrude boldly!
-  let fineShell = 1.0 - smoothstep(26.0, 62.0, abs(f.r));
+  // Stage 1: 210 m secondary lobe UVW-folded by Stage 0
+  let midW = 1.0 - smoothstep(26.0, 110.0, footM);
+  let fold1 = vec3f(tex0.g - 0.5, tex0.b - 0.5, tex0.r - 0.5) * 46.0;
+  let pf1 = pw + fold1;
+  let rot1 = vec3f(pf1.x * 0.80 - pf1.z * 0.60, pf1.y * 0.80 + pf1.z * 0.60, pf1.x * 0.60 + pf1.z * 0.80);
+  let tex1 = select(vec4f(0.5), textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, rot1 / 210.0, lod1), midW > 0.01);
+
+  // Stage 2: 82 m tertiary crease UVW-folded by Stage 1
+  let microW = 1.0 - smoothstep(8.0, 34.0, footM);
+  let fold2 = vec3f(tex1.b - 0.5, tex1.r - 0.5, tex1.g - 0.5) * 18.0;
+  let pf2 = pw + fold2;
+  let rot2 = vec3f(pf2.x * 0.60 + pf2.y * 0.80, -pf2.x * 0.80 + pf2.y * 0.60, pf2.z);
+  let tex2 = select(vec4f(0.5), textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, rot2 / 82.0, lod2), microW > 0.01);
+
+  // Stage 3: 34 m edge-only near-surface fringe (STRICTLY gated to |d| < 20 m && footM < 24 m -> zero core holes!)
+  var fringeDisp = 0.0;
+  if (abs(f.r) < 20.0 && footM < 24.0) {
+    let lod3 = clamp(log2(max(1.0, footM / 0.28)), 0.0, 4.0);
+    let fold3 = vec3f(tex2.g - 0.5, tex2.a - 0.5, tex2.b - 0.5) * 7.5;
+    let tex3 = textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, (pw + fold3) / 34.0, lod3);
+    let fringeW = (1.0 - smoothstep(10.0, 20.0, abs(f.r))) * (1.0 - smoothstep(6.0, 24.0, footM));
+    fringeDisp = 5.5 * fringeW * (tex3.g * 2.0 - 1.0);
+  }
+
+  let fineShell = 1.0 - smoothstep(24.0, 58.0, abs(f.r));
   let billowDisp =
-    56.0 * (tex0.r * 2.0 - 1.0) +
-    32.0 * midW * fineShell * (mix(tex1.r, tex1.g, 0.48) * 2.0 - 1.0) +
-    15.0 * microW * fineShell * (microTex.g * 2.0 - 1.0);
+    48.0 * (tex0.r * 2.0 - 1.0) +
+    26.0 * midW * fineShell * (mix(tex1.r, tex1.g, 0.45) * 2.0 - 1.0) +
+    12.5 * microW * fineShell * (tex2.g * 2.0 - 1.0) +
+    fringeDisp;
 
-  // Soft rolling cotton undersides & connected wispy skirts (NO double-curled marbling, NO confetti speckles, NO uniform popcorn!).
+  // Soft rolling cotton undersides & connected wispy skirts
   var wispVal = 0.60;
   var wispDisp = 0.0;
   if (crown < 0.85) {
@@ -195,18 +218,17 @@ fn lcSculpt(g: vec3f, f: vec4f, footM: f32) -> vec2f {
     let wispPos = vec3f(pw.xy - wind * (wProj * 0.36), pw.z);
     let wispTex = textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, wispPos / 520.0, lod0);
     let midWisp = mix(tex1.b, tex1.r, 0.32);
-    let fineWisp = mix(microTex.b, microTex.a, 0.45);
+    let fineWisp = mix(tex2.b, tex2.a, 0.45);
     let baseWisp = mix(wispTex.b, wispTex.r, 0.25);
     wispVal = clamp(
       baseWisp * mix(1.0, 0.74 + 0.52 * midWisp, midW * fineShell) * mix(1.0, 0.84 + 0.32 * fineWisp, microW * fineShell),
       0.0, 1.0
     );
-    wispDisp = (baseWisp - 0.54) * 52.0 + (wispVal - 0.52) * 22.0 * fineShell + 10.0 * midW * fineShell * (tex1.r * 2.0 - 1.0);
+    wispDisp = (baseWisp - 0.54) * 46.0 + (wispVal - 0.52) * 20.0 * fineShell + 9.0 * midW * fineShell * (tex1.r * 2.0 - 1.0) + 0.45 * fringeDisp;
   }
 
-  let shellFade = 1.0 - smoothstep(82.0, 132.0, abs(f.r));
-  let disp = clamp(mix(wispDisp, billowDisp, crown) * shellFade * strength, -82.0, 82.0);
-  // Textured billowing underside extinction modulation so overhead ceilings read soft & layered instead of flat clay!
+  let shellFade = 1.0 - smoothstep(76.0, 128.0, abs(f.r));
+  let disp = clamp(mix(wispDisp, billowDisp, crown) * shellFade * strength, -86.0, 86.0);
   let baseZone = (1.0 - smoothstep(0.05, 0.34, f.b)) * (1.0 - crown * 0.55);
   let densMod = mix(1.0, clamp(0.38 + 0.98 * wispVal, 0.32, 1.30), baseZone * strength);
   return vec2f(disp, densMod);
