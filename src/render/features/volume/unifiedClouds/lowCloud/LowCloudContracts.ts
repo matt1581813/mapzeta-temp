@@ -247,7 +247,7 @@ const LOW3D_PHYSICAL_PRESETS: Readonly<Record<UnifiedCloudLowRegime, Low3DRegime
   },
   cumulusCongestus: {
     minDepthM: 1950,
-    maxDepthM: 2700,
+    maxDepthM: 3600,
     spread: 0.22,
     slabWeight: 0,
     wSmall: 0.74,
@@ -322,7 +322,7 @@ const LOW3D_CINEMATIC_PRESETS: Readonly<Record<UnifiedCloudLowRegime, Low3DRegim
   },
   cumulusCongestus: {
     minDepthM: 2050,
-    maxDepthM: 2800,
+    maxDepthM: 3600,
     spread: 0.3,
     slabWeight: 0.62,
     wSmall: 0.7,
@@ -417,6 +417,22 @@ export function resolveLow3DRegimeParams(
   });
 }
 
+/**
+ * Compute the tight dynamic active cloud Z-window `[hWinLoM, hWinHiM]` inside `[0, LOW3D_MAX_ALT_M]`.
+ *
+ * Concentrating all Z slices of `ucLow3dFieldTex` and `ucLow3dLightTex` into the active cloud band
+ * increases vertical voxel resolution by 2x-4.5x for shallow regimes (Humilis / Stratocumulus) at
+ * zero extra VRAM or texture bandwidth.
+ */
+export function computeLow3DActiveAltitudeWindow(
+  regime: Pick<Low3DRegimeParams, 'lclBaseM' | 'blDepthM'>
+): readonly [number, number] {
+  const lo = clamp(Math.floor((regime.lclBaseM - 300) / 32) * 32, 0, LOW3D_MAX_ALT_M - 1200);
+  const rawHi = regime.lclBaseM + regime.blDepthM + 420;
+  const hi = clamp(Math.ceil(Math.max(rawHi, lo + 1200) / 32) * 32, lo + 1200, LOW3D_MAX_ALT_M);
+  return Object.freeze([lo, hi] as const);
+}
+
 /** Per-level snapped placement of the toroidal clipmap ring. */
 export interface Low3DLevelPlacement {
   /** Snapped level center on the anchor gnomonic plane (metres). */
@@ -501,6 +517,9 @@ export interface Low3DParamsInput {
   readonly realismMode?: Low3DRealismMode;
   /** Optional macro generator packed into `reserved.y` (`0` plume, `1` fluid). */
   readonly macroModel?: Low3DMacroModel;
+  /** Optional dynamic active altitude window `[hWinLoM, hWinHiM]` packed into `reserved.zw`. */
+  readonly hWinLoM?: number;
+  readonly hWinHiM?: number;
 }
 
 /** Typed views over one CPU staging buffer holding `Low3DParams` records. */
@@ -577,7 +596,20 @@ export function packLow3DParams(views: Low3DParamsViews, byteOffset: number, inp
   put4(u32, o + 84, active.lightZCount, input.fullRebuild ? 1 : 0, input.seedSalt >>> 0, input.flags >>> 0);
   put4(f32, o + 88, input.airmassShiftX, input.airmassShiftY, input.elapsedSec, LOW3D_LIGHT_NEAR_OFFSET_M);
   const macroId = input.macroModel === 'fluid' ? 1.0 : 0.0;
-  put4(f32, o + 92, input.realismMode === 'cinematic' ? 1.0 : 0.0, macroId, 1.0, 1.0);
+  const hasWin =
+    typeof input.hWinLoM === 'number' &&
+    typeof input.hWinHiM === 'number' &&
+    Number.isFinite(input.hWinLoM) &&
+    Number.isFinite(input.hWinHiM) &&
+    input.hWinHiM > input.hWinLoM + 100;
+  put4(
+    f32,
+    o + 92,
+    input.realismMode === 'cinematic' ? 1.0 : 0.0,
+    macroId,
+    hasWin ? input.hWinLoM! : 1.0,
+    hasWin ? input.hWinHiM! : 1.0
+  );
 }
 
 function put4(

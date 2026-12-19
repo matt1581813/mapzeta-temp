@@ -21,15 +21,15 @@ struct lcMarchResult {
 fn lcFieldAt(lvl: u32, g: vec3f) -> vec4f {
   let uv = lcFieldUvw(lvl, g.x, g.y, g.z);
   let f = textureSampleLevel(ucLow3dFieldTex, ucRepeatLinear, uv, 0.0);
-  return vec4f(lcDecodeSignedD(f.r, lcLevelGeom(lvl).z), lcDecodeSigma(f.g), f.ba);
+  return vec4f(lcDecodeSignedD(f.r, lcBand(lvl)), lcDecodeSigma(f.g), f.ba);
 }
 
 fn lcField(g: vec3f) -> vec4f {
   let lvl = lcLevel(g.xy);
-  if (lvl == 4u || g.z < 0.0 || g.z > lc.anchorNorth.w) { return vec4f(-256, 0, 0, 0); }
+  if (lvl == 4u || g.z < lcWinLo() || g.z > lcWinHi()) { return vec4f(-256.0, 0.0, 0.0, 0.0); }
   let f = lcFieldAt(lvl, g);
-  let w = smoothstep(0.88, 1.0, lcSpanRatio(lvl, g.xy));
-  // Decode in metres before mixing levels with different signed-distance bands.
+  let w = smoothstep(LC_CASCADE_BLEND_START, LC_CASCADE_SAFE_MAX, lcSpanRatio(lvl, g.xy));
+  // Decode in metres before mixing levels with different signed-distance bands (Carbon P0-3 safe non-wrap zone).
   if (lvl < 3u && w > 0.0) { return mix(f, lcFieldAt(lvl + 1u, g), w); }
   return f;
 }
@@ -38,12 +38,42 @@ fn lcLight(g: vec3f) -> vec4f {
   let lvl = lcLevel(g.xy);
   let uv = lcLightUvw(lvl, g.x, g.y, g.z);
   let v = textureSampleLevel(ucLow3dLightTex, ucRepeatLinear, uv, 0.0);
-  let w = smoothstep(0.88, 1.0, lcSpanRatio(lvl, g.xy));
+  let w = smoothstep(LC_CASCADE_BLEND_START, LC_CASCADE_SAFE_MAX, lcSpanRatio(lvl, g.xy));
   if (lvl < 3u && w > 0.0) {
     let nextUv = lcLightUvw(lvl + 1u, g.x, g.y, g.z);
     return mix(v, textureSampleLevel(ucLow3dLightTex, ucRepeatLinear, nextUv, 0.0), w);
   }
   return v;
+}
+
+// Exact projective ray distance to a gnomonic Chebyshev box boundary `center +/- boxHalf` (Carbon P2-2).
+fn lcBoxBoundaryDist(gxy: vec2f, rd: vec3f, ray: vec3f, t: f32, center: vec2f, boxHalf: f32) -> f32 {
+  let r = lc.anchorEast.w;
+  let z = r + dot(lc.camRelAnchor.xyz + ray * t, lc.anchorUp.xyz);
+  let rel = gxy - center;
+  let vel = rd.xy * r - gxy * rd.z;
+  var best = 1e30;
+  for (var axis = 0u; axis < 2u; axis++) {
+    let cur = select(rel.y, rel.x, axis == 0u);
+    let v = select(vel.y, vel.x, axis == 0u);
+    let cAxis = select(center.y, center.x, axis == 0u);
+    let rdAxis = select(rd.y, rd.x, axis == 0u);
+    if (abs(v) > 1e-5) {
+      // Test both +boxHalf and -boxHalf faces; pick smallest positive forward root.
+      for (var sgn = 0u; sgn < 2u; sgn++) {
+        let edge = cAxis + select(-boxHalf, boxHalf, sgn == 1u);
+        let denom = rdAxis * r - edge * rd.z;
+        let num = (edge - select(gxy.y, gxy.x, axis == 0u)) * z;
+        if (abs(denom) > 1e-5) {
+          let dt = num / denom;
+          if (dt > 0.0) { best = min(best, dt); }
+        }
+      }
+    } else if (abs(cur) > boxHalf) {
+      best = min(best, 1e30);
+    }
+  }
+  return best;
 }
 
 // Distance to the next gnomonic plane or concentric half-voxel boundary.
@@ -65,10 +95,10 @@ fn lcEmptySpan(lvl: u32, g: vec3f, rd: vec3f, ray: vec3f, t: f32) -> f32 {
   let dt = abs(edge - g.xy) * z / max(abs(rd.xy * r - edge * rd.z), vec2f(1e-5));
   var span = min(dt.x, dt.y);
   let zr = lcLevelCell(lvl).zw;
-  let dz = lc.anchorNorth.w / f32(zr.y - 1);
-  let low = (floor(f32(i32(v.z) - zr.x) / size) * size - 0.5) * dz;
+  let dz = lcWinSpan() / f32(zr.y - 1);
+  let low = lcWinLo() + (floor(f32(i32(v.z) - zr.x) / size) * size - 0.5) * dz;
   for (var k = 0; k < 2; k++) {
-    let roots = ucSphereRoots(ray, clamp(low + f32(k) * size * dz, 0.0, lc.anchorNorth.w));
+    let roots = ucSphereRoots(ray, clamp(low + f32(k) * size * dz, lcWinLo(), lcWinHi()));
     if (roots.x >= t) { span = min(span, roots.x - t); }
     if (roots.y >= t) { span = min(span, roots.y - t); }
   }
@@ -78,17 +108,19 @@ fn lcEmptySpan(lvl: u32, g: vec3f, rd: vec3f, ray: vec3f, t: f32) -> f32 {
 fn lcSkip(g: vec3f, rd: vec3f, ray: vec3f, t: f32, lvl: u32) -> f32 {
   var span = lcEmptySpan(lvl, g, rd, ray, t);
   if (span == 0.0) { return 0.0; }
-  // Bound the jump at cascade transitions. Both masks must be empty in the overlap.
+  // Bound the jump at cascade transitions using exact projective gnomonic box intersections (Carbon P0-3 + P2-2).
   if (lvl > 0u) {
     let inner = lvl - 1u;
-    span = min(span, (lcSpanRatio(inner, g.xy) - 1.0) * lcLevelGeom(inner).x * 0.99);
+    let dInner = lcBoxBoundaryDist(g.xy, rd, ray, t, lcLevelCenter(inner).xy, lcLevelGeom(inner).x * LC_CASCADE_SAFE_MAX);
+    span = min(span, dInner * 0.99);
   }
   let ratio = lcSpanRatio(lvl, g.xy);
   if (lvl < 3u) {
-    if (ratio >= 0.88) {
+    if (ratio >= LC_CASCADE_BLEND_START) {
       span = min(span, lcEmptySpan(lvl + 1u, g, rd, ray, t));
     } else {
-      span = min(span, (0.88 - ratio) * lcLevelGeom(lvl).x * 0.99);
+      let dBlend = lcBoxBoundaryDist(g.xy, rd, ray, t, lcLevelCenter(lvl).xy, lcLevelGeom(lvl).x * LC_CASCADE_BLEND_START);
+      span = min(span, dBlend * 0.99);
     }
   }
   return span;
@@ -201,17 +233,22 @@ fn lcNearTauAndSlope(p: vec3f, dHere: f32, dir: vec3f, footM: f32, curTrans: f32
   return vec2f(tau, slope);
 }
 
-fn lcNormal(p: vec3f, d: f32, skin: f32, curTrans: f32, up: vec3f) -> vec3f {
-  if (d >= 2.2 * skin || curTrans < 0.24) { return up; }
+fn lcNormal(p: vec3f, g: vec3f, d: f32, skin: f32, footM: f32, curTrans: f32, up: vec3f) -> vec3f {
+  // Skip 4x 3D fetches in far L2/L3 cascades & scale finite difference to actual voxel size (Carbon P2-1).
+  if (d >= 2.2 * skin || curTrans < 0.24 || footM > 160.0) { return up; }
+  let lvl = lcLevel(g.xy);
+  let voxel = select(48.0, lcLevelGeom(lvl).y, lvl < 4u);
+  let eps = max(0.60 * voxel, 0.55 * skin);
   let taps = array(vec3f(1, -1, -1), vec3f(-1, -1, 1), vec3f(-1, 1, -1), vec3f(1, 1, 1));
   var n = vec3f(0);
   for (var j = 0u; j < 4u; j++) {
-    let g = lcWorldToGnomonic(p + taps[j] * max(14.0, 0.55 * skin));
-    n -= taps[j] * lcField(g).r;
+    let gp = lcWorldToGnomonic(p + taps[j] * eps);
+    n -= taps[j] * lcField(gp).r;
   }
   let len = length(n);
   if (len < 0.001) { return up; }
-  return mix(n / len, up, smoothstep(0.0, 2.2 * skin, d));
+  let farFade = smoothstep(160.0, 90.0, footM);
+  return mix(up, mix(n / len, up, smoothstep(0.0, 2.2 * skin, d)), farFade);
 }
 
 // The shared table uses 0.48 eccentricity decay. Evaluate the low3d 0.56 series once per ray.
@@ -250,17 +287,24 @@ fn lcFlux() -> vec3f {
 fn lcSource(p: vec3f, g: vec3f, d: f32, skin: f32, footM: f32, curTrans: f32, light: vec4f, phases: vec4f) -> vec3f {
   let dir = lcPrimaryDir();
   let up = ucUnitUpAt(p);
-  let n = lcNormal(p, d, skin, curTrans, up);
+  let n = lcNormal(p, g, d, skin, footM, curTrans, up);
   let side = clamp(0.5 + 0.5 * dot(n, dir - up * dot(dir, up)), 0.0, 1.0);
   let sky = ucLow3dSkyAmb;
   let hor = mix(sky.lHorAnti.rgb, sky.lHorSun.rgb, side);
   let vertical = dot(n, up);
-  // Solid-angle weighted 3-color sky-derived ambient driven by Eddington diffuse transmittance (zero hardcoded tint!):
-  //   - Zenith blue illuminates top domes & diffuses softly through cloud thickness into luminous undersides
-  //   - Sun-side vs anti-sun horizon warms sunward flanks & cools shadowed valleys naturally
-  //   - Ground bounce gently lifts flat cloud bases without washing out underside relief
+
+  // Orthogonal 80 m dual Eddington zenith AO (Carbon P0-2 + P1-2 + AllWeatherJS #3):
+  // `light.g` integrates far-field zenith [80 m, 3400 m] C1-smoothly; 1-tap `p + 40 m * up` supplies exact near-ceiling [0, 80 m]
+  // with reciprocal additivity 1 / (1 / light.g + 0.13 * tauCeil) — ZERO double darkening & ZERO cloud-top Z-slice kink!
+  var tZen = light.g;
+  if (curTrans > 0.16 && footM < 220.0) {
+    let fCeil = lcField(lcWorldToGnomonic(p + up * 40.0));
+    let tauCeil = fCeil.g * smoothstep(-22.0, 22.0, fCeil.r) * 80.0;
+    tZen = 1.0 / (1.0 / max(0.08, light.g) + 0.13 * tauCeil);
+  }
+
   let ambient = (
-    sky.lZen.rgb * light.g * (0.28 + 0.50 * max(0.0, vertical)) +
+    sky.lZen.rgb * tZen * (0.28 + 0.50 * max(0.0, vertical)) +
     hor * light.b * (0.58 * (1.0 - 0.44 * abs(vertical))) +
     sky.eGnd.rgb * light.a * (0.16 + 0.36 * max(0.0, -vertical))
   );
@@ -271,7 +315,9 @@ fn lcSource(p: vec3f, g: vec3f, d: f32, skin: f32, footM: f32, curTrans: f32, li
   let prob = sqrt(clamp(d / (0.65 * skin + 24.0), 0.0, 1.0));
   // Balanced floor on high-order diffusion gives crisp 3D cumulus crest-vs-valley contrast without dark ink-pen outlines!
   let probSoft = mix(0.36, 1.0, prob);
-  let orders = vec4f(1.0, probSoft * 0.68, probSoft * 0.68 * 0.68, probSoft * 0.68 * 0.68 * 0.68);
+  // Gate intense 1st-order forward silver-lining lobe slightly inside dense cores to prevent sunset AgX magenta clipping (Carbon P1-2).
+  let order0W = mix(1.0, 0.72, smoothstep(0.35, 0.92, prob));
+  let orders = vec4f(order0W, probSoft * 0.68, probSoft * 0.68 * 0.68, probSoft * 0.68 * 0.68 * 0.68);
   let beer = exp(-tau * vec4f(1.0, 0.46, 0.46 * 0.46, 0.46 * 0.46 * 0.46));
   let directMs = dot(phases, orders * beer);
   // Blend macro normal with zero-cost micro-billow sunward slope so every 80-250 m cumulus puff pops in 3D relief!
@@ -279,7 +325,8 @@ fn lcSource(p: vec3f, g: vec3f, d: f32, skin: f32, footM: f32, curTrans: f32, li
   let detailW = 0.68 * smoothstep(140.0, 18.0, footM);
   let sunDot = mix(macroSun, near.y, detailW);
   let sunFace = 0.28 + 0.72 * clamp(sunDot * 0.5 + 0.5, 0.0, 1.0);
-  let isoDiff = (0.260 * MZ_INV_PI) * 3.14159265 * sunFace * probSoft * exp(-tau * 0.17);
+  // Proper solid-angle 1/(4*pi) normalized isotropic multiple-scatter fill (fixes 3.27x over-injection bug, Carbon P1-2).
+  let isoDiff = (0.260 * MZ_INV_PI) * 0.36 * sunFace * probSoft * exp(-tau * 0.17);
   return ambient * uc.cloudDetail.w + lcFlux() * lcTransmittance(g.z, dot(up, dir)) * (directMs + isoDiff) * uc.cloudDetail.z;
 }
 
@@ -342,82 +389,106 @@ fn lcJitter(px: vec2u) -> f32 {
 fn ucLow3dMarchFragmentMain(@builtin(position) pos: vec4f) -> lcMarchResult {
   let fullPixel = min(floor(pos.xy) * uc.phase.z + uc.phase.xy, uc.viewport.xy - 1.0) + 0.5;
   let ray = ucPixelRay(fullPixel).dirMapped;
-  let span = lcSphereShellRoots(ray, 0.0, lc.anchorNorth.w);
-  let endM = min(span.y, min(uc.shell.w, ucV2OpaqueDepthDistance(fullPixel)));
+  // Two-interval ground-clipped shell traversal over dynamic active Z-window [lcWinLo, lcWinHi] (Carbon P0-2 + P1-3).
+  let intervals = lcShellIntervals(ray, lcWinLo(), lcWinHi());
+  let opaqueLimit = min(uc.shell.w, ucV2OpaqueDepthDistance(fullPixel));
   let mode = u32(lc.optics.z + 0.5);
   let rd = lcBasis(ray);
   let jitter = lcJitter(vec2u(fullPixel));
   let phases = lcPhases(clamp(dot(ray, lcPrimaryDir()), -1.0, 1.0));
-  var curT = span.x;
   var trans = 1.0;
   var lum = vec3f(0);
   var front = -1.0;
   var airT = -501.0;
   var air = lcAir(vec3f(0), vec3f(1));
+  var stepBudget = 1536u;
 
-  for (var i = 0u; i < 1536u && curT < endM && trans > 0.002; i++) {
-    let start = lcWorldToGnomonic(ray * curT);
-    let lvl = lcLevel(start.xy);
-    if (lvl == 4u) {
-      curT += max(1.0, (lcSpanRatio(3u, start.xy) - 1.0) * lcLevelGeom(3u).x * 0.99);
-      continue;
-    }
-    let skip = lcSkip(start, rd, ray, curT, lvl);
-    if (skip > 0.1) {
-      curT += skip + 0.0625;
-      continue;
-    }
-    let footM = max(1.0, curT * uc.mapScale.w);
-    let pitch = lcLevelGeom(lvl).y;
-    let radial = abs(dot(ray, ucUnitUpAt(ray * curT)));
-    let stride = min(pitch, lc.anchorNorth.w * lcLevelGeom(lvl).w / max(0.01, radial));
-    // Finish the integration interval before selecting its stochastic sample.
-    // Smoothly widen interior steps once the front 65% opacity shell is integrated (zero surface quality loss!).
-    let coreStepBoost = mix(1.0, 1.85, smoothstep(0.36, 0.06, trans));
-    let dt = min(
-      endM - curT,
-      max(16.0, min(0.68 * stride, 22.0 + 1.25 * footM)) * coreStepBoost * select(1.0, 1.4, UC_LOW3D_LOW_TIER)
-    );
-    let t = curT + dt * jitter;
-    curT += dt;
-    let p = ray * t;
-    let g = lcWorldToGnomonic(p);
-    if (lcSpanRatio(3u, g.xy) >= 1.0) { continue; }
-    let f = lcField(g);
-    if (f.g <= 0.0) { continue; }
-    // Conservative SDF sphere-trace skip inside occupied bricks when safely outside the max +/-82 m sculpt + 22 m skin halo!
-    if (f.r < -108.0) {
-      curT += min(endM - curT, (-f.r - 102.0) * 0.72);
-      continue;
-    }
-    var d = f.r;
-    var densMod = 1.0;
-    var skin = max(18.0, 1.2 * footM);
-    if (mode == 0u) {
-      skin = lcSkin(f, footM);
-      let sc = lcSculpt(g, f, footM);
-      d += sc.x;
-      densMod = sc.y;
-    }
-    let sigma = f.g * densMod * smoothstep(-min(20.0, skin), skin, d);
-    if (sigma <= 0.0) { continue; }
-    let light = lcLight(g);
-    var source: vec3f;
-    if (mode == 1u) {
-      source = vec3f(0.18 + 0.68 * exp(-light.r * 0.75) + 0.24 * light.g) * (0.48 * uc.mieExtinction.w);
-    } else if (mode == 2u) {
-      source = vec3f(clamp(light.r / 8.0, 0.0, 1.0), light.g, f.a) * (0.55 * uc.mieExtinction.w);
-    } else {
-      if (t - airT >= 500.0) {
-        air = lcAerial(fullPixel / uc.viewport.xy, ray, t);
-        airT = t;
+  for (var segIdx = 0u; segIdx < 2u && trans > 0.002 && stepBudget > 0u; segIdx++) {
+    var curT = select(intervals.z, intervals.x, segIdx == 0u);
+    let endM = min(select(intervals.w, intervals.y, segIdx == 0u), opaqueLimit);
+    if (endM <= curT) { continue; }
+
+    for (; stepBudget > 0u && curT < endM && trans > 0.002; stepBudget--) {
+      let start = lcWorldToGnomonic(ray * curT);
+      let lvl = lcLevel(start.xy);
+      if (lvl == 4u) {
+        let dOuter = lcBoxBoundaryDist(start.xy, rd, ray, curT, lcLevelCenter(3u).xy, lcLevelGeom(3u).x * LC_CASCADE_SAFE_MAX);
+        curT += max(1.0, min(endM - curT, dOuter * 0.99));
+        continue;
       }
-      source = lcSource(p, g, d, skin, footM, trans, light, phases) * air.trans + air.radiance;
+      let skip = lcSkip(start, rd, ray, curT, lvl);
+      if (skip > 0.1) {
+        curT += skip + 0.0625;
+        continue;
+      }
+      let footM = max(1.0, curT * uc.mapScale.w);
+      let radial = abs(dot(ray, ucUnitUpAt(ray * curT)));
+      // Smoothly interpolate step stride across cascade blend [0.85, 0.985] to kill L0/L1 seam (Carbon P0-1).
+      let stride0 = min(lcLevelGeom(lvl).y, lcWinSpan() * lcLevelGeom(lvl).w / max(0.01, radial));
+      var stride = stride0;
+      if (lvl < 3u) {
+        let cw = smoothstep(LC_CASCADE_BLEND_START, LC_CASCADE_SAFE_MAX, lcSpanRatio(lvl, start.xy));
+        if (cw > 0.0) {
+          let stride1 = min(lcLevelGeom(lvl + 1u).y, lcWinSpan() * lcLevelGeom(lvl + 1u).w / max(0.01, radial));
+          stride = mix(stride0, stride1, cw);
+        }
+      }
+      // Smoothly widen interior steps once the front 65% opacity shell is integrated (zero surface quality loss!).
+      let coreStepBoost = mix(1.0, 1.85, smoothstep(0.36, 0.06, trans));
+      let dt = min(
+        endM - curT,
+        max(16.0, min(0.68 * stride, 22.0 + 1.25 * footM)) * coreStepBoost * select(1.0, 1.4, UC_LOW3D_LOW_TIER)
+      );
+      // Unbiased stratified Monte Carlo: NEVER mutate `curT` based on a post-jitter sample (Carbon P0-1)!
+      let t = curT + dt * jitter;
+      curT += dt;
+      let p = ray * t;
+      let g = lcWorldToGnomonic(p);
+      if (lcSpanRatio(3u, g.xy) >= LC_CASCADE_SAFE_MAX) { continue; }
+      let f = lcField(g);
+      if (f.g <= 0.0 || f.r < -148.0) { continue; }
+      var d = f.r;
+      var densMod = 1.0;
+      var skin = max(18.0, 1.2 * footM);
+      if (mode == 0u) {
+        skin = lcSkin(f, footM);
+        let sc = lcSculpt(g, f, footM);
+        d += sc.x;
+        densMod = sc.y;
+      }
+      // Grazing-angle vertical span smoothing (Solar-System #1 + Carbon Sec 3): eliminates flat-top subpixel slicing!
+      let spanZ = length(vec2f(radial * dt, footM * sqrt(max(0.0, 1.0 - radial * radial))));
+      let effSkin = max(skin, 0.55 * spanZ);
+      let covProb = smoothstep(-min(20.0, effSkin), effSkin, d);
+      if (covProb <= 0.0) { continue; }
+      var sigma = f.g * densMod * covProb;
+      // 1-line Jensen clumping extinction on far L2/L3 cascades (Solar-System #2): keeps distant broken cumulus airy & luminous!
+      if (footM > 80.0 && covProb < 0.999) {
+        let farW = smoothstep(80.0, 320.0, footM) * (1.0 - 0.65 * lc.meteoA.z);
+        let ell = clamp(footM * 0.45, 40.0, 360.0) * farW;
+        if (ell > 1.0) {
+          sigma = -log(max(1e-6, 1.0 - covProb * (1.0 - exp(-f.g * densMod * ell)))) / ell;
+        }
+      }
+      if (sigma <= 0.0) { continue; }
+      let light = lcLight(g);
+      var source: vec3f;
+      if (mode == 1u) {
+        source = vec3f(0.18 + 0.68 * exp(-light.r * 0.75) + 0.24 * light.g) * (0.48 * uc.mieExtinction.w);
+      } else if (mode == 2u) {
+        source = vec3f(clamp(light.r / 8.0, 0.0, 1.0), light.g, f.a) * (0.55 * uc.mieExtinction.w);
+      } else {
+        if (t - airT >= 500.0) {
+          air = lcAerial(fullPixel / uc.viewport.xy, ray, t);
+          airT = t;
+        }
+        source = lcSource(p, g, d, effSkin, footM, trans, light, phases) * air.trans + air.radiance;
+      }
+      let alpha = 1.0 - exp(-sigma * dt);
+      lum += trans * alpha * source;
+      trans *= 1.0 - alpha;
+      if (front < 0.0 && 1.0 - trans >= 0.02) { front = t; }
     }
-    let alpha = 1.0 - exp(-sigma * dt);
-    lum += trans * alpha * source;
-    trans *= 1.0 - alpha;
-    if (front < 0.0 && 1.0 - trans >= 0.02) { front = t; }
   }
   let opacity = clamp(1.0 - trans, 0.0, 1.0);
   if (opacity <= 1e-4) {

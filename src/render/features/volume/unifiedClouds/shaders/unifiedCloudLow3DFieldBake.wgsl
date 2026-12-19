@@ -40,82 +40,106 @@ fn lcMacroBillow(p: vec3f) -> vec4f {
   return vec4f(val, (vec3f(vx, vy, vz) - vec3f(val)) / eps);
 }
 
-// Continuous 3D volumetric macro baker for `fluid` (`macroId == 1u`):
-// Tailfin + Gonchar synoptic frontal & maritime cloud-bank continuous 3D Perlin-Worley field (ZERO metaballs!).
+// Continuous dual-mode 3D volumetric macro baker for `fluid` (`macroId == 1u`, rebuilt per Carbon audit):
+//   - Stratiform / Closed-cell mode: smooth marine Stratocumulus convex pillows & continuous StratusOvercast
+//   - Convective Thermal-Tower mode: flat LCL pedestal + mid-level entrainment pinch + upper buoyant cap overhang
+//     + quadratic h^2 wind shear + exact C1-matched derivative at hfRaw = 1.0 + non-zero halo sigmaCap (P0-4)!
 fn lcBakeFluidField(dst: vec3i, env: vec4f, am: vec3f, h: f32, band: f32) {
   let cov = env.x;
   let lclM = env.y;
   let topM = env.z;
   let tower = env.w;
-  if (cov <= 0.015 || lc.anchorUp.w <= 0.0 || h < lclM - 180.0 || h > topM + 280.0) {
+  let spread = lc.meteoA.z;
+  let stratW = smoothstep(0.56, 0.86, spread);
+  // Continuous baseline sigma written even in the halo so trilinear interpolation NEVER clips protruding domes (Carbon P0-4).
+  let defaultSigma = clamp(lc.optics.x * 0.72, 0.004, 0.030);
+
+  if (cov <= 0.012 || lc.anchorUp.w <= 0.0 || h < lclM - 220.0 || h > topM + 320.0) {
     let outsideD = select(topM - h, h - lclM, h < 0.5 * (lclM + topM));
-    textureStore(ucLow3dFieldOut, dst, vec4f(lcEncodeSignedD(min(-140.0, outsideD), band), 0.0, 0.0, 0.0));
+    let dOut = clamp(min(-162.0, outsideD), -band, band);
+    let sigOut = select(0.0, defaultSigma, dOut > -185.0);
+    textureStore(ucLow3dFieldOut, dst, vec4f(lcEncodeSignedD(dOut, band), lcEncodeSigma(sigOut), 0.0, 0.0));
     return;
   }
 
-  let depthM = max(220.0, topM - lclM);
+  let depthM = max(180.0, topM - lclM);
   let hfRaw = (h - lclM) / depthM;
   let hf = clamp(hfRaw, 0.0, 1.0);
   let wind = lc.windShear.xy;
-  let spread = lc.meteoA.z;
 
-  // Altitude wind-shear + calm-base 3D fluid domain warp (base stays grounded on LCL, mid/upper clouds lean & overhang!)
-  let shearXY = wind * (lc.windShear.z * max(0.0, h - lclM));
+  // Quadratic h^2 wind-shear lean (AllWeatherJS #2 + Carbon Pit B):
+  // Zero slope at LCL keeps cloud bases rock-solid while towering upper crowns lean & overhang dynamically downwind!
+  let shearXY = wind * (lc.windShear.z * hf * hf * depthM * (0.75 + 0.85 * tower * (1.0 - stratW)));
   let pBase = vec3f(am.xy - shearXY, h);
-  let warpGate = smoothstep(0.04, 0.45, hf);
-  let warpScale = mix(2200.0, 3200.0, smoothstep(500.0, 2200.0, lc.meteoA.y));
+  let warpGate = smoothstep(0.06, 0.42, hf);
+  let scaleRegime = clamp(lc.meteoA.y, 350.0, 3400.0);
+  let warpScale = mix(1100.0, 2400.0, smoothstep(450.0, 2600.0, scaleRegime));
+  let warpAmp = mix(115.0, 290.0, smoothstep(450.0, 2600.0, scaleRegime)) * mix(1.0, 0.52, stratW);
   let w3 = vec3f(
     lcGrad3(pBase / warpScale),
     lcGrad3(pBase / warpScale + vec3f(7.3, -4.1, 2.9)),
     lcGrad3(pBase / warpScale + vec3f(-5.8, 6.2, -3.7))
-  ) * (mix(240.0, 380.0, smoothstep(500.0, 2200.0, lc.meteoA.y)) * warpGate);
+  ) * (warpAmp * warpGate);
   let p3 = pBase + vec3f(w3.x, w3.y, w3.z * 0.55);
 
-  // 2-scale continuous 3D Perlin-Worley continuum (creamy rounded convex domes, ZERO flat iceberg tabletops!)
-  let scale0 = mix(1350.0, 2750.0, smoothstep(420.0, 2200.0, lc.meteoA.y));
+  // Regime-scaled continuous 3D Perlin-Worley continuum (tight 600-1800 m convective domes, broader stratiform swells!)
+  let scale0 = mix(
+    mix(640.0, 1850.0, smoothstep(420.0, 2800.0, scaleRegime)),
+    1550.0,
+    stratW
+  );
   let w0 = lcDomeWorley3(p3 / scale0, lc.bakeMeta.z ^ 0x3111u);
-  let w1 = lcDomeWorley3(p3 / (scale0 * 0.46) + vec3f(3.7, -2.9, 5.1), lc.bakeMeta.z ^ 0x7333u);
+  let w1 = lcDomeWorley3(p3 / (scale0 * 0.48) + vec3f(3.7, -2.9, 5.1), lc.bakeMeta.z ^ 0x7333u);
   let pPerlin = clamp(
     0.50 + 0.56 * (
-      0.62 * lcGrad3(p3 / (scale0 * 0.86)) +
-      0.38 * lcGrad3(p3 / (scale0 * 0.42) + vec3f(-4.2, 3.1, -1.7))
+      0.62 * lcGrad3(p3 / (scale0 * 0.85)) +
+      0.38 * lcGrad3(p3 / (scale0 * 0.44) + vec3f(-4.2, 3.1, -1.7))
     ),
     0.0, 1.0
   );
   let worley = w0 * 0.62 + w1 * 0.38;
   let lowBound = (1.0 - worley) * 0.64;
   let perlinWorley = clamp((pPerlin - lowBound) / max(0.08, 1.0 - lowBound), 0.0, 1.0);
-  let shape3d = clamp(mix(perlinWorley, worley, 0.44), 0.0, 1.0);
+  let shape3d = clamp(mix(perlinWorley, worley, 0.46), 0.0, 1.0);
 
-  // C1-smooth finite-gradient vertical buoyancy profile (NO sqrt(1 - u^2) infinite-slope Z-slice contour banding!):
-  // Flat LCL deck + broad rounded shoulders + smoothly continuing negative distance above topM and below lclM.
-  let baseRamp = smoothstep(0.0, mix(0.12, 0.08, spread), hf);
-  let topStart = mix(0.20, 0.52, spread);
-  let uTop = clamp((hf - topStart) / max(0.24, 1.0 - topStart), 0.0, 1.0);
+  // Dual-mode vertical buoyancy profile (broad rounded cauliflower crowns — ZERO pointy meringue cones!):
+  //   - Stratiform: flat LCL deck + smooth rounded marine cloud swells
+  //   - Convective tower: solid LCL pedestal + subtle mid-level entrainment pinch (hf ~ 0.34)
+  //     + full-bodied upper buoyant crown expansion (hf ~ 0.64) + broad rounded dome cap (topStart = 0.48)!
+  let baseRamp = smoothstep(0.0, mix(0.11, 0.07, stratW), hf);
+  let topStart = mix(0.48, 0.56, stratW);
+  let invTopSpan = 1.0 / max(0.24, 1.0 - topStart);
+  let uTop = clamp((hf - topStart) * invTopSpan, 0.0, 1.0);
   let topCurve = 1.0 - uTop * uTop;
-  let vertEnv = baseRamp * topCurve;
+  let towerMode = (1.0 - stratW) * smoothstep(0.28, 0.76, tower) * smoothstep(750.0, 1800.0, depthM);
+  let zPinch = (hf - 0.34) / 0.13;
+  let zCap = (hf - 0.64) / 0.16;
+  let entPinch = -0.11 * towerMode * exp(-zPinch * zPinch);
+  let capBulge = 0.22 * towerMode * exp(-zCap * zCap) * smoothstep(0.96, 0.74, hf);
+  let vertEnv = clamp(baseRamp * topCurve + entPinch + capBulge, 0.0, 1.08);
 
-  let loRemap = (1.0 - vertEnv) * mix(0.56, 0.46, spread);
+  let loRemap = (1.0 - clamp(vertEnv, 0.0, 1.0)) * mix(0.50, 0.44, stratW);
   let covDrive = clamp((cov - loRemap) / max(0.08, 1.02 - loRemap), 0.0, 1.0);
-  let dimProf = clamp(covDrive * vertEnv, 0.0, mix(0.92, 0.96, spread));
+  let dimProf = clamp(covDrive * vertEnv, 0.0, mix(0.94, 0.96, stratW));
 
-  // Balanced 3D macro cumulus carving on upper convective bodies (carves rolling sunlit domes & valleys smoothly!)
-  let erodeStr = mix(0.62, 0.42, spread) * mix(0.60, 1.08, smoothstep(0.08, 0.60, hf));
-  // Smooth negative ramp outside [lclM, topM] prevents Z-clamping kinks across 138 m coarse-cascade voxel slices!
-  let overPen = max(0.0, hfRaw - 1.0) * 1.45 + max(0.0, -hfRaw) * 2.10;
+  // Balanced 3D macro cumulus carving (carves broad rounded domes & sunlit valleys cleanly!)
+  let erodeStr = mix(0.58, 0.36, stratW) * mix(0.54, 1.02, smoothstep(0.06, 0.54, hf));
+  // Exact C1-matched slope above hfRaw = 1.0 eliminates 2nd-derivative Z-slice contour kink at cloud tops (Carbon P0-2)!
+  let topSlope = 2.0 * invTopSpan * max(0.35, covDrive);
+  let overPen = max(0.0, hfRaw - 1.0) * topSlope + max(0.0, -hfRaw) * 2.4;
   let signedPot = dimProf - (1.0 - shape3d) * erodeStr - overPen;
 
-  let metricScale = clamp(depthM * 0.62, 240.0, 920.0);
-  let baseUndul = 22.0 * lcGrad2(am.xy / 1350.0 + vec2f(-2.1, 4.3));
+  let metricScale = clamp(depthM * 0.52, 200.0, 760.0);
+  let baseUndul = 20.0 * lcGrad2(am.xy / 1250.0 + vec2f(-2.1, 4.3));
   let dVol = clamp(signedPot * metricScale, -band, band);
   let dBase = h - (lclM + baseUndul);
-  let dFinal = lcSmin(dVol, dBase, 34.0);
+  let dFinal = lcSmin(dVol, dBase, 30.0);
 
   let sigmaCap = clamp(
-    lc.optics.x * mix(0.76, 1.08, tower) * (0.44 + 0.56 * smoothstep(0.0, 0.48, hf)),
+    lc.optics.x * mix(0.76, 1.08, tower) * (0.46 + 0.54 * smoothstep(0.0, 0.48, hf)),
     0.004, 0.030
   );
-  let billowW = mix(0.78, 0.34, spread) * smoothstep(0.06, 0.52, hf);
+  let billowW = mix(0.82, 0.34, stratW) * smoothstep(0.05, 0.50, hf);
   textureStore(ucLow3dFieldOut, dst, vec4f(lcEncodeSignedD(dFinal, band), lcEncodeSigma(sigmaCap), hf, billowW));
 }
 
@@ -128,8 +152,8 @@ fn ucLow3dFieldBakeMain(@builtin(global_invocation_id) id: vec3u) {
   let dst = vec3i(lcRing(lvl, vec2i(ij)), zr.x + i32(id.z));
   let env = textureLoad(ucLow3dEnvTex, dst.xy, i32(lvl), 0);
   let xy = lcGridXY(lvl, vec2i(ij));
-  let h = f32(id.z) / f32(zr.y - 1) * lc.anchorNorth.w;
-  let band = lcLevelGeom(lvl).z;
+  let h = lcWinLo() + f32(id.z) / f32(zr.y - 1) * lcWinSpan();
+  let band = lcBand(lvl);
   let am = vec3f(xy + lc.airmassShift.xy, h);
   if (lcMacroModel() == 1u) {
     lcBakeFluidField(dst, env, am, h, band);
@@ -280,7 +304,7 @@ fn ucLow3dFieldBakeMain(@builtin(global_invocation_id) id: vec3u) {
   }
   let weight = wet.x + slab.x;
   if (weight == 0.0 || lc.anchorUp.w <= 0.0) {
-    textureStore(ucLow3dFieldOut, dst, vec4f(lcEncodeSignedD(min(-116.0, h - env.y), band), 0, 0, 0));
+    textureStore(ucLow3dFieldOut, dst, vec4f(lcEncodeSignedD(min(-162.0, h - env.y), band), 0, 0, 0));
     return;
   }
   let bankHf = clamp((h - env.y) / max(120.0, bankThick), 0.0, 1.0);

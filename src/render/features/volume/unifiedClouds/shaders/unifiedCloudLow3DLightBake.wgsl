@@ -26,7 +26,8 @@ var<workgroup> lcSun: array<vec4f, 128>;
 var<workgroup> lcAnti: array<vec4f, 128>;
 
 fn lcSky(u: f32, mu: f32) -> vec3f {
-  let h = max(0.0, uc.cameraUp.w);
+  // Evaluate sky ambient at representative cloud altitude instead of camera height (Carbon P1-2: fixes grey 15 km aerial clouds).
+  let h = clamp(lc.meteoA.x + 0.5 * lc.meteoA.y, 200.0, 5500.0);
   let horizon = -sqrt(h * (2.0 * uc.planet.x + h)) / (uc.planet.x + h);
   let t = sqrt((mu - horizon) / (1.0 - horizon));
   let rows = f32(textureDimensions(ucLow3dSkyViewTex).y);
@@ -78,24 +79,33 @@ fn ucLow3dSkyReduceMain(
   }
 }
 
+fn lcShadowDensityAt(lvl: u32, g: vec3f) -> f32 {
+  let uvw = lcFieldUvw(lvl, g.x, g.y, g.z);
+  let v = textureSampleLevel(ucLow3dFieldTex, ucRepeatLinear, uvw, 0.0);
+  let d = lcDecodeSignedD(v.r, lcBand(lvl));
+  return lcDecodeSigma(v.g) * smoothstep(-22.0, 22.0, d);
+}
+
 fn lcShadowDensity(p: vec3f) -> f32 {
   let g = lcWorldToGnomonic(p);
   let lvl = lcLevel(g.xy);
-  if (lvl == 4u || g.z < 0.0 || g.z > lc.anchorNorth.w) { return 0.0; }
-  let uvw = lcFieldUvw(lvl, g.x, g.y, g.z);
-  let v = textureSampleLevel(ucLow3dFieldTex, ucRepeatLinear, uvw, 0.0);
-  let d = lcDecodeSignedD(v.r, lcLevelGeom(lvl).z);
-  return lcDecodeSigma(v.g) * smoothstep(-22.0, 22.0, d);
+  if (lvl == 4u || g.z < lcWinLo() || g.z > lcWinHi()) { return 0.0; }
+  let s0 = lcShadowDensityAt(lvl, g);
+  // Cascade crossfade strictly inside non-wrapping toroidal boundary [0.85, 0.985] (Carbon P0-3).
+  let w = smoothstep(LC_CASCADE_BLEND_START, LC_CASCADE_SAFE_MAX, lcSpanRatio(lvl, g.xy));
+  if (lvl < 3u && w > 0.0) { return mix(s0, lcShadowDensityAt(lvl + 1u, g), w); }
+  return s0;
 }
 
 fn lcSunDepth(p: vec3f, up: vec3f, h: f32) -> f32 {
   let dir = lcPrimaryDir();
   let r = lc.anchorEast.w + h;
   let b = r * dot(up, dir);
-  let c = (lc.anchorNorth.w - h) * (lc.anchorNorth.w + h + 2.0 * lc.anchorEast.w);
-  let root = sqrt(b * b + c);
+  let topH = lcWinHi();
+  let c = (topH - h) * (topH + h + 2.0 * lc.anchorEast.w);
+  let root = sqrt(max(0.0, b * b + c));
   var endM = min(90000.0, root - b);
-  if (b > 0.0) { endM = min(90000.0, c / (root + b)); }
+  if (b > 0.0) { endM = min(90000.0, c / max(1e-4, root + b)); }
   let groundC = h * (r + lc.anchorEast.w);
   if (b < 0.0 && b * b >= groundC) {
     endM = min(endM, groundC / (-b + sqrt(b * b - groundC)));
@@ -113,12 +123,13 @@ fn lcSunDepth(p: vec3f, up: vec3f, h: f32) -> f32 {
   return tau;
 }
 
-fn lcVisibility(p: vec3f, dir: vec3f, span: f32, steps: i32) -> f32 {
+fn lcVisibility(p: vec3f, dir: vec3f, startM: f32, span: f32, steps: i32) -> f32 {
   var tau = 0.0;
-  var s = 0.0;
+  var s = startM;
+  let rangeM = max(10.0, span - startM);
   for (var j = 1; j <= steps; j++) {
     let t = f32(j) / f32(steps);
-    let nextM = span * t * t;
+    let nextM = startM + rangeM * t * t;
     tau += (nextM - s) * lcShadowDensity(p + dir * (0.5 * (s + nextM)));
     s = nextM;
   }
@@ -134,20 +145,22 @@ fn ucLow3dLightBakeMain(@builtin(global_invocation_id) id: vec3u) {
   let ij = vec2i(id.xy + vec2u(0u, lc.bakeCtrl.y));
   let center = lcLevelCenter(lvl);
   let xy = center.xy + (vec2f(ij) - 63.5) * (2.0 * lcLevelGeom(lvl).y);
-  let h = f32(id.z) / f32(lc.bakeMeta.x - 1u) * lc.anchorNorth.w;
+  let h = lcWinLo() + f32(id.z) / f32(lc.bakeMeta.x - 1u) * lcWinSpan();
   let p = lcGnomonicToRelPos(xy.x, xy.y, h);
   let up = ucUnitUpAt(p);
   let east = normalize(cross(lc.anchorNorth.xyz, up));
   let north = cross(up, east);
-  var zen = lcVisibility(p, up, 3400.0, 6);
+  // Start zenith far-field integration at s0 = 80 m (Carbon P0-2 + P1-2): keeps 128^3 cache C1-smooth across cloud-top Z slices
+  // and pairs orthogonally with the 1-tap near-ceiling Eddington lookup in March!
+  var zen = lcVisibility(p, up, 80.0, 3400.0, 6);
   var lat = 0.0;
-  var gnd = lcVisibility(p, -up, 2800.0, 5);
+  var gnd = lcVisibility(p, -up, 0.0, 2800.0, 5);
   for (var j = 0u; j < 4u; j++) {
     let axis = array(east, -east, north, -north)[j];
-    zen += 0.70710678 * lcVisibility(p, (up + axis) * 0.70710678, 3400.0, 6);
-    lat += lcVisibility(p, 0.98480775 * axis + 0.17364818 * up, 3600.0, 5);
+    zen += 0.70710678 * lcVisibility(p, (up + axis) * 0.70710678, 80.0, 3400.0, 6);
+    lat += lcVisibility(p, 0.98480775 * axis + 0.17364818 * up, 0.0, 3600.0, 5);
     if (j < 2u) {
-      gnd += lcVisibility(p, 0.76604444 * axis - 0.64278761 * up, 2800.0, 5);
+      gnd += lcVisibility(p, 0.76604444 * axis - 0.64278761 * up, 0.0, 2800.0, 5);
     }
   }
   let dst = vec3i((ij + vec2i(center.zw) / 2) & vec2i(127), i32(lc.bakeCtrl.w + id.z));

@@ -7,7 +7,8 @@ fn ucLow3dBrickReduceMain(@builtin(global_invocation_id) id: vec3u) {
   // The four stacked ranges begin at brick Z = 0, 12, 20, 26.
   let lvl = u32(id.z >= 12u) + u32(id.z >= 20u) + u32(id.z >= 26u);
   let zr = lcLevelCell(lvl).zw;
-  let threshold = lcEncodeSignedD(-115.0, lcLevelGeom(lvl).z);
+  // Expanded -150 m conservative brick halo safely encloses +/-95 m sculpt + 22 m skin + 0.5*dz_L0 (Carbon P0-4).
+  let threshold = lcEncodeSignedD(-150.0, lcBand(lvl));
   var bits = vec2u(0u);
   for (var bit = 0u; bit < 64u; bit++) {
     let sub = vec3u(bit, bit >> 2u, bit >> 4u) & vec3u(3u);

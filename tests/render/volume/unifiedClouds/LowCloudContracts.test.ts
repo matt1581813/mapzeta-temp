@@ -21,6 +21,7 @@ import {
   LOW3D_PLUME_COUNTS_BYTES,
   LOW3D_SKY_AMB_BYTES,
   buildLow3DReferencePlume,
+  computeLow3DActiveAltitudeWindow,
   computeLow3DLevelPlacement,
   countLow3DVerticalInsideIntervals,
   createLow3DParamsViews,
@@ -480,6 +481,18 @@ test('resolveLow3DRegimeParams maps WMO regimes to continuous physically ordered
   for (const v of Object.values(fromDefaults)) {
     assert.ok(Number.isFinite(v));
   }
+
+  // Dynamic active Z-window concentrates all Z slices into the active cloud band (Carbon P0-2).
+  const [humLo, humHi] = computeLow3DActiveAltitudeWindow(hum);
+  const [scLo, scHi] = computeLow3DActiveAltitudeWindow(scLow);
+  const [conLo, conHi] = computeLow3DActiveAltitudeWindow(con);
+  assert.ok(humLo >= 0 && humHi - humLo >= 1200 && humHi - humLo <= 1600, 'Humilis window must stay tight');
+  assert.ok(scHi - scLo <= 1800 && scLo <= scLow.lclBaseM - 250 && scHi >= scLow.lclBaseM + scLow.blDepthM + 360);
+  assert.ok(conHi - conLo > humHi - humLo && conHi <= LOW3D_MAX_ALT_M);
+  const winViews = createLow3DParamsViews(1, LOW3D_PARAMS_BYTES);
+  packLow3DParams(winViews, 0, { ...sampleInput(), hWinLoM: humLo, hWinHiM: humHi });
+  assert.equal(winViews.f32[94], humLo);
+  assert.equal(winViews.f32[95], humHi);
 });
 
 test('Signed-profile encoding round-trips inside the narrow band and clamps outside it', () => {

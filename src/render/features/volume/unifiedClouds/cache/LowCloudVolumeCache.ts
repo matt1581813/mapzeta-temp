@@ -33,6 +33,7 @@ import {
   LOW3D_SIGMA_CAP_NORM,
   LOW3D_SIGMA_MAX,
   LOW3D_SKY_AMB_BYTES,
+  computeLow3DActiveAltitudeWindow,
   computeLow3DLevelPlacement,
   createLow3DParamsViews,
   packLow3DParams,
@@ -131,6 +132,8 @@ const ADVECTION_REBAKE_VOXELS = 8;
 const MAX_ADVECTION_DT_SEC = 0.25;
 /** Bound on consecutive re-anchor steps per frame (covers long teleports within the hemisphere). */
 const MAX_REANCHOR_ITERATIONS = 4;
+/** Incremental light-cache refresh stripe height in texels (128 / 32 = 4 frames per level). */
+const LIGHT_STRIPE_ROWS = 32;
 
 function quant(v: number, scale: number): number {
   return Math.round(v * scale);
@@ -178,6 +181,7 @@ export class LowCloudVolumeCache {
   ];
   private readonly _bakedShiftX = new Float64Array(LOW3D_LEVEL_COUNT);
   private readonly _bakedShiftY = new Float64Array(LOW3D_LEVEL_COUNT);
+  private readonly _lightStripeNext = new Int32Array(LOW3D_LEVEL_COUNT).fill(LOW3D_LIGHT_XY);
   private readonly _relativeLevels: Low3DLevelPlacement[] = [];
 
   private _groups: BakeGroups | undefined;
@@ -394,9 +398,18 @@ export class LowCloudVolumeCache {
     const lightDir = this._dominantLightDir(light, camera);
     const lightRotated =
       this._bakedLightDir === undefined || dot3(lightDir, this._bakedLightDir) < LIGHT_REBAKE_COS;
-    const bakeLight = bakeLevels.length > 0 || lightRotated || light.timeCut;
-    if (bakeLight) {
+    const syncLightAll = fullRebuild || light.timeCut || this._bakedLightDir === undefined;
+    if (syncLightAll) {
       this._bakedLightDir = lightDir;
+      this._lightStripeNext.fill(LOW3D_LIGHT_XY);
+    } else {
+      if (lightRotated) {
+        this._bakedLightDir = lightDir;
+        this._lightStripeNext.fill(0);
+      }
+      for (const level of bakeLevels) {
+        this._lightStripeNext[level] = 0;
+      }
     }
 
     const common: CommonPackState = {
@@ -413,7 +426,7 @@ export class LowCloudVolumeCache {
       elapsedSec: (args.timestampMs * 0.001) % 86400,
       fullRebuild,
     };
-    const passes = this._planPasses(groups, args.pipelines, common, bakeLevels, bakeLight);
+    const passes = this._planPasses(groups, args.pipelines, common, bakeLevels, syncLightAll);
     this._encodePasses(args.encoder, args.sharedGroup, passes, args.tsSlot);
 
     this._packSlot(this._marchViews, 0, common, 0, 0, 0, shiftX, shiftY);
@@ -594,6 +607,7 @@ export class LowCloudVolumeCache {
   ): void {
     const { frame, camera, settings } = common;
     const r = frame.radiusMetres;
+    const [hWinLoM, hWinHiM] = computeLow3DActiveAltitudeWindow(common.regime);
     const input: Low3DParamsInput = {
       anchorEast: frame.east,
       anchorNorth: frame.north,
@@ -628,6 +642,8 @@ export class LowCloudVolumeCache {
       elapsedSec: common.elapsedSec,
       realismMode: common.debug.realismMode ?? 'physical',
       macroModel: common.debug.macroModel ?? 'plume',
+      hWinLoM,
+      hWinHiM,
     };
     packLow3DParams(
       views,
@@ -642,18 +658,18 @@ export class LowCloudVolumeCache {
     pipelines: LowCloudVolumeCachePipelines,
     common: CommonPackState,
     bakeLevels: readonly number[],
-    bakeLight: boolean
+    syncLightAll: boolean
   ): BakePass[] {
     const passes: BakePass[] = [];
     let slot = 0;
-    const take = (level: number, stripeCountY: number): number => {
+    const take = (level: number, stripeStartY: number, stripeCountY: number): number => {
       const s = slot++;
       this._packSlot(
         this._bakeViews,
         s,
         common,
         level,
-        0,
+        stripeStartY,
         stripeCountY,
         this._bakedShiftX[level]!,
         this._bakedShiftY[level]!
@@ -669,7 +685,7 @@ export class LowCloudVolumeCache {
           {
             pipeline: pipelines.envBakePipeline,
             group: groups.env,
-            slot: take(level, LOW3D_ENV_XY),
+            slot: take(level, 0, LOW3D_ENV_XY),
             x: LOW3D_ENV_XY / 8,
             y: LOW3D_ENV_XY / 8,
             z: 1,
@@ -683,7 +699,7 @@ export class LowCloudVolumeCache {
           {
             pipeline: pipelines.plumeBakePipeline,
             group: groups.plume,
-            slot: take(level, LOW3D_PLUME_TILE_XY),
+            slot: take(level, 0, LOW3D_PLUME_TILE_XY),
             x: LOW3D_PLUME_TILE_XY / 8,
             y: LOW3D_PLUME_TILE_XY / 8,
             z: 1,
@@ -696,7 +712,7 @@ export class LowCloudVolumeCache {
           {
             pipeline: pipelines.fieldBakePipeline,
             group: groups.field,
-            slot: take(level, LOW3D_FIELD_XY),
+            slot: take(level, 0, LOW3D_FIELD_XY),
             x: LOW3D_FIELD_XY / 4,
             y: LOW3D_FIELD_XY / 4,
             z: Math.ceil(spec.fieldZCount / 4),
@@ -711,7 +727,7 @@ export class LowCloudVolumeCache {
           {
             pipeline: pipelines.brickReducePipeline,
             group: groups.brick,
-            slot: take(bakeLevels[bakeLevels.length - 1]!, LOW3D_FIELD_XY),
+            slot: take(bakeLevels[bakeLevels.length - 1]!, 0, LOW3D_FIELD_XY),
             x: LOW3D_BRICK_DIM / 4,
             y: LOW3D_BRICK_DIM / 4,
             z: LOW3D_BRICK_DIM / 4,
@@ -721,19 +737,33 @@ export class LowCloudVolumeCache {
     }
 
     const lightDispatches: BakeDispatch[] = [
-      { pipeline: pipelines.skyReducePipeline, group: groups.light, slot: take(0, 0), x: 1, y: 1, z: 1 },
+      { pipeline: pipelines.skyReducePipeline, group: groups.light, slot: take(0, 0, 0), x: 1, y: 1, z: 1 },
     ];
-    if (bakeLight) {
-      for (let level = LOW3D_LEVEL_COUNT - 1; level >= 0; level--) {
-        const spec = LOW3D_LEVELS[level]!;
+    for (let level = LOW3D_LEVEL_COUNT - 1; level >= 0; level--) {
+      const spec = LOW3D_LEVELS[level]!;
+      if (syncLightAll) {
         lightDispatches.push({
           pipeline: pipelines.lightBakePipeline,
           group: groups.light,
-          slot: take(level, LOW3D_LIGHT_XY),
+          slot: take(level, 0, LOW3D_LIGHT_XY),
           x: LOW3D_LIGHT_XY / 4,
           y: LOW3D_LIGHT_XY / 4,
           z: Math.ceil(spec.lightZCount / 4),
         });
+      } else {
+        const nextRow = this._lightStripeNext[level]!;
+        if (nextRow < LOW3D_LIGHT_XY) {
+          const rows = Math.min(LIGHT_STRIPE_ROWS, LOW3D_LIGHT_XY - nextRow);
+          this._lightStripeNext[level] = nextRow + rows;
+          lightDispatches.push({
+            pipeline: pipelines.lightBakePipeline,
+            group: groups.light,
+            slot: take(level, nextRow, rows),
+            x: LOW3D_LIGHT_XY / 4,
+            y: Math.ceil(rows / 4),
+            z: Math.ceil(spec.lightZCount / 4),
+          });
+        }
       }
     }
     passes.push({ label: 'ucLow3dSkyReduceAndLightBake', dispatches: lightDispatches });
