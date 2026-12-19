@@ -162,9 +162,17 @@ fn lcBakeFluidField(lvl: u32, ij: vec2i, dst: vec3i, env: vec4f, am: vec3f, h: f
   let euclidSlope = sqrt(1.0 + 0.85 * dot(gTop, gTop));
   let metricScale = clamp(depthM * 0.52, 200.0, 760.0);
   let baseUndul = 20.0 * lcGrad2(am.xy / 1250.0 + vec2f(-2.1, 4.3));
+  // V3' Dynamic LCL Cloud-Belly Physics:
+  //   - Strong buoyant updraft cores (`tower * shape3d > 0.36`) lift LCL by +28 m (dark concave intake belly)
+  //   - Cool moist perimeter outflow bands droop by -35 m into ragged Pannus skirts (safely inside lcWinLo = lcl - 300 m!)
+  let convBaseW = (1.0 - stratW) * smoothstep(480.0, 1450.0, depthM);
+  let intakeLift = 28.0 * convBaseW * smoothstep(0.36, 0.78, tower * shape3d);
+  let skirtBand = smoothstep(0.05, 0.30, cov) * (1.0 - smoothstep(0.34, 0.74, cov));
+  let pannusNoise = smoothstep(0.24, 0.78, 0.50 + 0.65 * lcGrad2(am.xy / 480.0 + vec2f(5.1, -3.4)));
+  let pannusDrop = -35.0 * convBaseW * skirtBand * pannusNoise;
   let dVol = clamp((signedPot * metricScale) / euclidSlope, -band, band);
-  let dBase = h - (lclM + baseUndul);
-  let dFinal = lcSmin(dVol, dBase, 30.0);
+  let dBase = h - (lclM + baseUndul + intakeLift + pannusDrop);
+  let dFinal = lcSmin(dVol, dBase, mix(26.0, 42.0, convBaseW * skirtBand));
 
   let sigmaCap = clamp(
     lc.optics.x * mix(0.76, 1.08, tower) * (0.46 + 0.54 * smoothstep(0.0, 0.48, hf)),

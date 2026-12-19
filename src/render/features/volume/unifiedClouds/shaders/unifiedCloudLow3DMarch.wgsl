@@ -260,9 +260,12 @@ fn lcSculpt(g: vec3f, f: vec4f, footM: f32, windSide: f32) -> vec2f {
   }
 
   let shellFade = 1.0 - smoothstep(76.0, 128.0, abs(f.r));
-  let disp = clamp(mix(wispDisp, billowDisp, crown) * shellFade * strength, -86.0, 86.0);
+  // V3': Ragged Pannus skirt breakup along low cloud undersides (f.b < 0.18) adds organic drooping tatters!
+  let pannusZone = (1.0 - smoothstep(0.03, 0.18, f.b)) * (1.0 - crown * 0.70);
+  let pannusCarve = (tex2.a - 0.52) * 18.0 * microW * fineShell * pannusZone;
+  let disp = clamp((mix(wispDisp, billowDisp, crown) + pannusCarve) * shellFade * strength, -86.0, 86.0);
   let baseZone = (1.0 - smoothstep(0.05, 0.34, f.b)) * (1.0 - crown * 0.55);
-  let baseDens = mix(1.0, clamp(0.38 + 0.98 * wispVal, 0.32, 1.30), baseZone * strength);
+  let baseDens = mix(1.0, clamp(0.32 + 1.04 * wispVal, 0.28, 1.32), baseZone * strength);
   let leeDens = mix(1.0, clamp(0.42 + 0.86 * mix(tex0.b, tex2.a, 0.35 * microW), 0.36, 1.18), 0.62 * downwindW * fineShell * strength);
   return vec2f(disp, baseDens * leeDens);
 }
@@ -359,7 +362,7 @@ fn lcFlux() -> vec3f {
   return vec3f(0);
 }
 
-fn lcSource(p: vec3f, g: vec3f, d: f32, skin: f32, footM: f32, curTrans: f32, light: vec4f, phases: vec4f) -> vec3f {
+fn lcSource(p: vec3f, g: vec3f, d: f32, hf: f32, skin: f32, footM: f32, curTrans: f32, light: vec4f, phases: vec4f) -> vec3f {
   let dir = lcPrimaryDir();
   let up = ucUnitUpAt(p);
   let n = lcNormal(p, g, d, skin, footM, curTrans, up);
@@ -378,11 +381,16 @@ fn lcSource(p: vec3f, g: vec3f, d: f32, skin: f32, footM: f32, curTrans: f32, li
     tZen = 1.0 / (1.0 / max(0.08, light.g) + 0.13 * tauCeil);
   }
 
+  // V3': Physically grounded cool slate blue-grey water-vapor tint in thick occluded cloud bellies!
+  // Keeps sunlit tops 100% pure crisp white/gold while giving ground-view convective undersides rich depth & cool-warm contrast.
+  let bellyOcc = (1.0 - tZen) * (0.45 + 0.55 * smoothstep(0.30, -0.55, vertical)) * (1.0 - smoothstep(0.08, 0.52, hf));
+  let bellyTint = mix(vec3f(1.0), vec3f(0.80, 0.89, 1.05), clamp(bellyOcc * 0.82, 0.0, 0.72));
+
   let ambient = (
     sky.lZen.rgb * tZen * (0.28 + 0.50 * max(0.0, vertical)) +
     hor * light.b * (0.58 * (1.0 - 0.44 * abs(vertical))) +
     sky.eGnd.rgb * light.a * (0.16 + 0.36 * max(0.0, -vertical))
-  );
+  ) * bellyTint;
   // The cache at p already integrates from p + 140 * dir. Shifting its lookup
   // again would omit the shadow segment between 140 m and 280 m.
   let near = lcNearTauAndSlope(p, g, d, dir, footM, curTrans);
@@ -564,7 +572,7 @@ fn ucLow3dMarchFragmentMain(@builtin(position) pos: vec4f) -> lcMarchResult {
           air = lcAerial(fullPixel / uc.viewport.xy, ray, t);
           airT = t;
         }
-        source = lcSource(p, g, d, effSkin, footM, trans, light, phases) * air.trans + air.radiance;
+        source = lcSource(p, g, d, f.b, effSkin, footM, trans, light, phases) * air.trans + air.radiance;
       }
       let alpha = 1.0 - exp(-sigma * dt);
       lum += trans * alpha * source;
