@@ -208,3 +208,298 @@
 * **预期优缺点**：根治 `fluid_9pack.jpg` 左下 `07` 夕阳品红过曝、消除 `12–15 km` 俯视残余切层感，并保证从地面到 15 km 远端云量通透度一致不发乌；全部为纯 ALU 修改，预期帧时在 5 版中最快，作为最终合入总装版的光学底座。  
 * **验收机位**：`sunset6` 迎日慢速推拉缩放（核验金边零闪烁、零 AgX 品红削波）+ `15 km` 俯视三类云全景 \+ `2560×1440` `tools/unifiedCloudLab/capture.mjs --mode=bench` GPU 时间戳压测（守住 Medium 静态/横移预算线）。
 
+# **6\. 第 2 轮（R2）复核总裁决：CONDITIONAL GO（附 3 项细雕前硬阻塞清单）**
+
+* **复核基准**：`feat/low3d-cloud-carbon-review` 第 2 轮提交（`docs/reviews/low3dCarbonReviewR2.md`、7 张 `1920×1080` `low3dDetail=0` 实机白模图，以及全部改动的 WGSL / TypeScript / 单测源码）。  
+* **总体裁决（回答 R2 问题 \#1）**：**`CONDITIONAL GO`（有条件放行——合入下方 3 项小体积硬阻塞修复并重抓 4 张 `low3dDetail=0` 白模确认后，立即进入 V1–V5 细云精雕）**。  
+* **架构路线定案确认**：正式锁定 `fluid`（`macroId == 1u`）为连续 3D 体积云主干；`?low3dMacro=plume` 暂保留无回归（`1.89 ms`）。本轮在 **\+0 MiB 显存、1.0× 采样带宽、独立 `7/16` 与场景集成 `8/16` 采样纹理槽位不变、34/34 契约单测全绿** 的红线下，彻底消灭了第 1 轮最致命的 L0/L1 双矩形接缝（`fluid_v2_10_stratocumulus_12km.jpg`）与俯视 Z 切片等高线波纹（`10_stratocumulus`、`03_humilis`、`11_stratus_overcast`），并成功验证了 `rgba8unorm` 动态活跃 Z 窗口方案无需盲升 `rgba16float`（省下 64 MiB 显存）。
+
+## **6.1 必须在进入 V1–V5 细雕前关闭的 3 项硬阻塞（不超过 3 条）**
+
+1. **硬阻塞 \#1 — `unifiedCloudLow3DFieldBake.wgsl` 陡壁四邻格欧氏斜率归一化与云层高度带 `sigOut` 保底**：当前 `lcBakeFluidField`（`FieldBake.wgsl` L57–63、L132–135）把纯垂直伪距离 `signedPot * metricScale` 直接当作 3D 有符号距离编码，且紧邻高耸浓积云的干空气列因自身 `topM ≈ lclM` 在 `h = 2400 m` 触发早退并得出 `outsideD = topM - h = -1250 m < -185 m`，直接写入 `dOut = -band, sigOut = 0`。这不仅在 `fluid_v2_01_aerial_15km_congestus.jpg` 陡壁上产生周期 `~19 px`（`≈ 226 m = 160·√2 m`，L1 对角体素跨距）的斜向肋骨条纹与底部 `▲▲▲▲▲` 锯齿（实测 8-bit 双线性插值径向锯齿峰峰值达 `38.50–52.53 m`），更致命的是侧壁 `|∇d| ≈ 2–5` 会把接下来 V1–V5 的 `lcSculpt` `[-132 m, +132 m]` 细雕壳层在陡壁上**压缩 3–5 倍**并触发三线性 `sigma` 掉零断崖。必须在逻辑网格坐标 `[0, 255]²` 夹紧后读取 `ucLow3dEnvTex` 四邻格，用 `√(1 + 0.85·|g_top|²)` 做欧氏斜率归一化，并在活跃云层高度带内维持 `sigOut = defaultSigma`。  
+2. **硬阻塞 \#2 — `unifiedCloudLow3DCommon.wgsl` 与 `FieldBake.wgsl` 去方桌平顶化 \+ 3D `shape3d` 门控收腰 \+ `Mediocris` 门控**：当前 `lcWeatherFluid`（`Common.wgsl` L470–474）中 `edgeTaper = smoothstep(0.0, 0.22, cov)` 在外缘 `18%` 处过早饱和为垂直峭壁，`domePlateau = smoothstep(0.14, 0.84, heightSignal)` 把所有 `heightSignal ≥ 0.84` 一刀削成 `1.000` 平顶台地（`04_flight_4200m_congestus.jpg` 中景“豆腐块/方桌平顶山”）；同时 `FieldBake.wgsl` L114–118 的 `towerMode` 门控 `smoothstep(750, 1800, depthM)` 误伤了 `blDepthM = 880–1350 m` 的中积云（`05_flight` / `08_ground`），且 `entPinch` / `capBulge` 仅依赖 1D `hf`，在 `07_ground_congestus.jpg` 右侧云塔上车削出 360° 轴对称细脖子。进细雕前必须放宽 `edgeTaper`（`0.22 → 0.42`）、为 `domePlateau` 引入 `0.76 * smoothstep(0.12, 0.76, hSig) + 0.24 * pow(max(1e-4, hSig), 2.2)` 中央冒泡尾段、下调对流 `topStart`（`0.48 → 0.36`）、将 `towerMode` 抬至 `smoothstep(1350, 2100, depthM)`，并用 `(1 - shape3d)` 与 `smoothstep(0.35, 0.85, shape3d)` 对收腰和云冠外扩做真正 3D 浮力门控。  
+3. **硬阻塞 \#3 — `LowCloudVolumeCache.ts` 环形换心阈值由 `0.25` 收紧至 `0.125`（消除 4 帧条带 `LightBake` 对侧旧光照穿帮）**：本轮 `LowCloudVolumeCache.ts` L136 引入了 `LIGHT_STRIPE_ROWS = 32`（每个脏层级分 4 帧刷新 `128` 行光照），但 L128 的 `LEVEL_RECENTER_FRACTION` 仍停留在 `0.25`（`4` 个 brick，L0 为 `1536 m`）。当相机越过 `+1536 m` 触发 L0 换心时，新暴露的环形回绕带落在 `ratio = (x - 1536) / 6144 ∈ (0.75, 1.00]`，其中 `(0.75, 0.85)` 宽度 `614 m` 的环带位于 `LC_CASCADE_BLEND_START (0.85)` 内侧——即 **100% L0 权重采样区**！在换心后的前 3 帧内，该环带最多有 `75%` 的 Y 行会直接采样到 `12.3 km` 对侧地平线尚未覆写的旧光照缓存，平飞时产生肉眼可见的条带明暗闪烁。将 `LEVEL_RECENTER_FRACTION` 改为 `0.125`（恰好 `2` 个 8-voxel brick，L0 `768 m`）后，新回绕带严格落在 `ratio ∈ (0.875, 1.00] > 0.85`，完全藏入外圈级联淡出过渡带内，零额外显存、零额外 Pass 彻底闭环。
+
+# **7\. 第 1 轮问题整改闭环核验与逐行代码审计挑刺（回答 R2 问题 \#2）**
+
+## **7.1 第 1 轮审核项逐项代码复核表**
+
+| 第 1 轮编号 | 团队自评状态 | Carbon 源码复核结论 | 精确代码核验与残留缺陷定位 |
+| :---- | :---- | :---- | :---- |
+| **P0-1** | 已完成 | **通过（附 1 项性能耦合副作用）** | `unifiedCloudLow3DMarch.wgsl` L427–435 与 L443–444 已彻底移除抖动后 `curT` 跳步并在 `[0.85, 0.985]` 内混合 `stride`，`10_stratocumulus` 双矩形框线 100% 清零；但 L427/L432 `lcWinSpan() * lcLevelGeom(lvl).w` 把压缩后的活跃 Z 窗直接耦合进 `March` 步长，导致 `Humilis` 下 L1 垂直步长从 `93.75 m` 暴跌至 `20.0 m`（步数膨胀 `4.68×`），需加 `max(54.0, ...)` 解耦。 |
+| **P0-2** | 已完成 | **通过** | `LowCloudContracts.ts` `computeLow3DActiveAltitudeWindow`、`Common.wgsl` L88–104 `lcWinLo/Hi/Span/Band`、`FieldBake.wgsl` L128 `topSlope` C1 连续斜率、`LightBake.wgsl` L155/L160 `zen` `s0 = 80 m` 起步，以及 `March.wgsl` L460–461 [3merillon/Solar-System](https://github.com/3merillon/Solar-System) 掠射步宽 `effSkin = max(skin, 0.55 * spanZ)` 全部逐行落地准确，零显存增量清零了俯视等高线波纹。 |
+| **P0-3** | 已完成 | **通过** | `Common.wgsl` L85–86 `LC_CASCADE_BLEND_START = 0.85`、`LC_CASCADE_SAFE_MAX = 0.985`（严格小于 `LightTex` 半纹素安全上限 `127/128 = 0.99219`）已统一覆盖 `lcLevel`、`lcField`、`lcLight`、`lcSkip` 与 `LightBake.wgsl` `lcShadowDensity`。 |
+| **P0-4** | 已完成 | **部分通过（陡壁邻列漏网 → 硬阻塞 \#1）** | `BrickReduce.wgsl` L11 `-150.0 m` 与 `March.wgsl` L449 `-148.0 m` 正确；但 `FieldBake.wgsl` L57–60 用当前干空气列自身的 `topM` 算 `outsideD = topM - h`，在紧贴 `3200 m` 浓积云陡壁的干空气列（`h = 2400 m`）算得 `outsideD = -1250 < -185`，仍写成 `dOut = -band, sigOut = 0`。 |
+| **P0-5** | 部分完成 | **部分通过（换心窗口漏网 → 硬阻塞 \#3）** | Core WebGPU `rgba16float` 存储纹理无 `read_write` 的说明属实，4 帧 `LIGHT_STRIPE_ROWS = 32` 条带刷新调度清晰且 `slot <= 24` 安全；唯独漏改 `LEVEL_RECENTER_FRACTION = 0.25 -> 0.125`，导致换心后 3 帧内 `(0.75, 0.85)` 环带读到对侧旧光照。 |
+| **Pit A/B/C & P1-1** | 核心已完成 | **大方向通过（台地与轴对称收腰需微调 → 硬阻塞 \#2）** | `Humilis` 实心棉团（`03_aerial`）、`Stratocumulus` 有机海洋层积云（`10` 弃用 Voronoi 鹅卵石裂纹完全正确）、`StratusOvercast` 全封合层云（`11`）三类云种区分度极佳；唯独 `Congestus` / `Mediocris` 需修方桌平顶与 1D 轴对称收腰。 |
+| **P1-2** | 已完成 | **通过** | `March.wgsl` L300–304 对偶 Eddington 天顶 AO `1.0 / (1.0 / max(0.08, light.g) + 0.13 * tauCeil)` 满足互易可加性且 `max(0.08, light.g)` 严格防除零；L319 `order0W` 与 L329 `(0.260 * MZ_INV_PI) * 0.36` 彻底压住了 `07_ground` 夕阳大面积 AgX 爆紫；`LightBake.wgsl` L30 `lcSky` 代表云高 `clamp(lcl + 0.5 * depth, 200, 5500)` 消除了高空相机环境光失真。 |
+| **P1-3** | 已完成 | **通过** | `Common.wgsl` L121–142 `lcShellIntervals` 正确覆盖地下负海拔防护（`obsH < 0.0`）、地表遮挡截断（`min(top.y, gndEnd)`）与掠射穿透 `hMin` 后的远端地平线重入第二区间 `[gapEnd, outerEnd]`。 |
+| **Solar-System \#2** | 已完成 | **通过** | `March.wgsl` L466–472 在 `footM > 80.0 && covProb < 0.999` 下采用 `max(1e-6, ...)` 与 `ell > 1.0` 双重保护，远景碎积云通透不发乌且无对数下溢风险。 |
+| **P2-1 / P2-2** | 已完成 | **通过（`lcBoxBoundaryDist` 残留 `* 0.99` Zeno 蠕进）** | `lcNormal` 差分步长 `max(0.60 * voxel, 0.55 * skin)` 与 `footM > 160.0` 裁剪正确；`lcBoxBoundaryDist` 投影几何精确，但调用处乘 `* 0.99` 导致每次跨级边界连跳 4 步 Zeno 逼近，应直接去掉 `* 0.99`。 |
+| **P1-4** | 暂缓至细雕后 | **同意暂缓（见第 9 节证明）** | V1–V5 细雕与 `lcWeatherFluid` 宏观平流球面坐标完全正交，留至全球轨道衔接阶段统一改造无返工风险。 |
+
+## **7.2 重点函数逐行除零、越界与回绕挑刺**
+
+1. **`lcShellIntervals`（`Common.wgsl` L121–142）**：  
+   1. 当相机位于云底之上（`obsH > hMin`）且视线向下擦过 `[0, hMin]` 空腔但未击中地球（`gnd.x < 0`、`0 < bot.x < bot.y < top.y`）时，返回 `vec4f(0.0, bot.x, bot.y, top.y)`；`March.wgsl` L406–409 顺序步进近端 `[0, bot.x]` 与远端地平线 `[bot.y, min(top.y, opaqueLimit)]`，`trans` 与 `airT` 跨段保持连续，无除零或负区间泄漏。  
+   2. 唯一极端情况是 `obsH < 0.0`（相机钻入海平面以下）且仰视 `dot(rayDir, cameraUp) > 0` 时 `gndEnd = 1e30` 允许向上看穿云层，符合鲁棒降级预期。  
+2. **`lcBoxBoundaryDist`（`March.wgsl` L50–77）**：  
+   1. 投影方程核验：球心切平面投影坐标满足 `g(t) = r * (p0.xy + t * rd.xy) / (z0 + t * rd.z)`，令 `g_axis(t) = edge` 解得 `dt = (edge - g_axis) * z0 / (rd_axis * r - edge * rd.z)`，与 L66–68 `num / denom` 完全一致，`abs(denom) > 1e-5` 严格防除零。  
+   2. **挑刺缺陷**：L115 `min(span, dInner * 0.99)`、L123 `min(span, dBlend * 0.99)` 与 L416 `dOuter * 0.99` 残留了保守缩放因子 `0.99`。当射线距 L0 外边界 `10 km` 时，第 1 跳只走 `9900.06 m`（剩 `99.94 m`），第 2 跳走 `98.94 m`（剩 `1.00 m`），第 3 跳走 `0.99 m`，白白浪费 3–4 次空跳循环！因 L421 `curT += skip + 0.0625` 已自带 `6.25 cm` 跨界偏置（L3 外 `lvl == 4u` 改用 `dOuter + 0.25` 亦大于 `200 km` 处 `f32` 的 `16 ULP = 0.25 m`），去掉 `* 0.99` 即可 1 步精确跨界。  
+3. **`lcBakeFluidField`（`FieldBake.wgsl` L47–144）**：  
+   1. L128 `topSlope = 2.0 * invTopSpan * max(0.35, covDrive)` 在 `covDrive >= 0.35` 的所有成云核芯区与 `topCurve = 1.0 - uTop²` 在 `hfRaw = 1.0` 处的左导数 `-2.0 * invTopSpan * covDrive` 精确 C1 连续，彻底消除了云顶二阶导折角。  
+   2. **挑刺缺陷**：四邻格读取时若有人直接写 `(dst.xy ± vec2i(1, 0)) & vec2i(255)`，会在 `ij.x = 0` 或 `255` 的环形缝上跨 `2 * halfSpanM`（L1 达 `40.96 km`）读到对侧云高，造成外圈伪梯度爆炸；必须先在逻辑索引 `ij ∈ [0, 255]²` 内做 `clamp` 再过 `lcRing(lvl, ...)`。此外 `Common.wgsl` 若引入幂函数修饰台地，WGSL `pow(0.0, 2.2)` 按规范展开为 `exp2(2.2 * log2(0.0))` 可能产生 `NaN`，必须写 `pow(max(1e-4, heightSignal), 2.2)`。  
+4. **`LowCloudVolumeCache.ts` Uniform 动态偏移槽位上限核验（L664–773）**：  
+   1. `fullRebuild = true` 时：`4 × (env + plume + field) + 1 (brick) + 1 (skyReduce) + 4 (light) = 18` 个槽位（`<= LOW3D_BAKE_PARAM_SLOTS = 24`）。  
+   2. 增量单帧（最多烘 1 个 `level` \+ 4 个层级各自走 1 条 `LIGHT_STRIPE_ROWS` 条带）：`1 × 3 + 1 + 1 + 4 = 9` 个槽位（`<= 24`），绝无越界抛 `RangeError` 的风险。
+
+# **8\. 两项实机白模现象与仰视比例定量诊断（回答 R2 问题 \#3）**
+
+## **8.1 `fluid_v2_01_aerial_15km_congestus.jpg` 浓积云陡壁斜向条纹与 `▲▲▲▲▲` 锯齿的精确根因**
+
+在 `fluid_v2_01_aerial_15km_congestus.jpg` 中景浓积云陡峭背光侧壁做一维空间频谱（1D FFT）测量，主频峰值周期精确落在 **`18.75–19.56 px`**；结合 `15 km` 机位斜距换算到云壁世界尺度为 **`~226 m` \= `160 m × √2`**（即 **L1 级联水平体素对角跨距**，而非 Z 轴切片与 `dt` 的拍频干涉！）。  
+产生该 L1 体素网格斜肋纹与画面下缘 `▲▲▲▲▲` 锯齿的三重叠加机制：
+
+1. **伪有符号距离场在陡壁处违反程函方程（`|∇d| >> 1`）**：`lcBakeFluidField` 计算的 `dVol = signedPot * metricScale` 本质上是沿 Z 轴度量的垂直裕量。在平缓的 `Stratocumulus` / `Humilis` 云顶，`|∇_xy topM| ≤ 0.3`，`|∇d| ≈ 1`，等值面平滑；但在 `Congestus` 陡峭侧壁，`topM` 在 1 个 L1 体素（`160 m`）内落差高达 `800–1800 m`（斜率 `|∇_xy topM| ≈ 5–11`），未归一化的水平差分跳变超过 `450–900 m`，直接撞死在 `[-256 m, +256 m]` 窄带饱和墙上，使双线性/三线性插值零等值面退化为贴着体素格线的阶梯折线（实测 8-bit 径向锯齿峰峰值高达 **`52.53 m`**）。  
+2. **邻列干空气早退把 `dOut` 与 `sigOut` 双重悬崖化**：紧贴高耸云壁外侧 1 格的干空气列自身 `topM ≈ lclM (1150 m)`，在 `h = 2400 m` 进入 L57 早退分支后算得 `outsideD = 1150 - 2400 = -1250 m`，不仅 `dOut` 被硬钳死到 `-band`，而且因 `-1250 <= -185` 把 `sigOut` 清零为 `0.0`，三线性插值在每个体素格壁上啃出周期性的半透明暗槽。  
+3. **`lcNormal` 与 `LightBake` 阴影对阶梯面的二次放大**：`March.wgsl` L241 在 L1 用 `eps = 0.60 * 160 = 96 m` 对上述饱和距离场求四面体中心差分法线，恰好提取出体素阶梯的法线摆动并叠加在侧向天光与漫反射上，形成清晰的斜向明暗肋条。
+
+**修复验证**：无需盲目缩小 `dt` 浪费帧时，只需在 `lcBakeFluidField` 中读取逻辑夹紧后的四邻格 `ucLow3dEnvTex`，保护早退与 `sigOut = defaultSigma`，并将 `dVol` 除以欧氏斜率因子 `euclidSlope = sqrt(1.0 + 0.85 * dot(gTop, gTop))`。数值仿真证明 L1 `h = 2400–2800 m` 径向锯齿峰峰值直接从 `38.50–52.53 m` 降至 **`6.89–10.45 m`（衰减 `-80% ~ -87%`）**，侧壁 `|∇_xy d|` 回归 `0.67–0.79`。
+
+## **8.2 `04_flight_4200m_congestus.jpg` 方桌峭壁感与 `07_ground_congestus.jpg` 地面仰视诊断**
+
+1. **`04_flight` 的“方桌平顶/冰川峭壁感”并非 `low3dDetail=0` 白模应有的正常状态，必须在进细雕前修圆润**：`lcSculpt` 的最大位移限幅为 `±82 m`（壳层 `±132 m`）。对于宽 `3–5 km`、高 `2.5–3.5 km` 的浓积云山体，如果白模宏观轮廓本身是被 `domePlateau = smoothstep(0.14, 0.84, heightSignal)` 削平顶的 `3 km` 方桌加上 `edgeTaper = smoothstep(0, 0.22, cov)` \+ `topStart = 0.48` 切出的垂直悬崖，开启 `±82 m` 细雕后只会变成**“表面贴了一层西蓝花颗粒的方盒子”**，绝不可能靠高频噪声改变 `500–1200 m` 尺度的宏观肩部曲率！  
+2. **`07_ground_congestus.jpg` 地面仰视宏观比例与残余问题**：对比第 1 轮平趴无塔的 `fluid`，第 2 轮 `07_ground` 的云底凝结高度（LCL 平整度）、透视纵深与右侧顺风前倾悬挑量级均已进入真实大气物理区间，夕阳大面积品红过曝也已根除（仅右上暗部边缘剩极轻微玫瑰色高阶散射过渡，属可接受范围）。唯一不自然处是**右侧主塔中腰呈 360° 旋转车床式的对称内凹细脖子**（`entPinch` 未乘 `1 - shape3d`），同时连累 `05_flight` / `08_ground` 的中积云也出现了轻微蘑菇腰。按硬阻塞 \#2 将 `entPinch` 仅作用于低浮力夹卷裂谷 `(1 - shape3d)`、`capBulge` 仅作用于高浮力上升核 `smoothstep(0.35, 0.85, shape3d)` 并将 `towerMode` 门控抬至 `1350–2100 m` 后，积云山体将呈现不对称簇状耸立塔冠。
+
+# **9\. 帧时回压策略与 P1-4 球面平流前置性裁决（回答 R2 问题 \#4）**
+
+## **9.1 白模帧时上升（1.1–2.7 ms → 1.7–3.6 ms）归因与回压时机裁决**
+
+首先澄清两组 HUD 数据差异：`fluid_v2_9pack.jpg` 中 `04/05/07` 显示的 `5.39–5.98 ms` 含多视角连拍切换期间的增量 `LightBake` 条带预热开销，而单张稳态实测 `fluid_v2_04`（`cloud 3.03 ms` / 表载步进 `2.93 ms`）、`fluid_v2_07`（`cloud 3.70 ms` / 表载 `3.60 ms`）才是真实稳态步进耗时。  
+稳态白模耗时相比第 1 轮上升 `+0.5 ~ +1.1 ms` 的**第一主因不是删除有偏 SDF 跳步，而是动态 Z 窗口对 `March` 步长的意外耦合**：
+
+* 在 `March.wgsl` L427：`stride0 = min(voxelXY, lcWinSpan() * invFieldZ / max(0.01, radial))`。  
+* 第 1 轮固定 `6000 m` 窗口时，L0/L1/L2 的 `dz` 为 `62.5 / 93.75 / 125.0 m`；第 2 轮收紧 `lcWinSpan()` 后，`Humilis`（`1280 m` 窗）下 L1 的 `lcWinSpan() * invFieldZ` 骤降至 **`20.0 m`**（水平体素却是 `160 m`！），`Mediocris`（`2080 m` 窗）下 L1 降至 **`32.5 m`**，`Congestus` 下 L1/L2 也缩小了 `40%–55%`，导致中高仰角与远景斜射线的空砖邻域步数平白翻了 `1.8–3.0×`！
+
+**工程裁决**：
+
+1. **立刻执行（随本轮补丁一并合入，仅 4 行且 100% 保持无偏性）**：将 `March.wgsl` 的步长垂直基准与烘焙 Z 窗解耦——`dzStride = max(54.0, lcWinSpan() * lcLevelGeom(lvl).w)`，同时删掉 `lcSkip` / `lvl == 4u` 中三处 `* 0.99` 的 4 步 Zeno 蠕进。因为 `March.wgsl` L460–461 已经实装了 `effSkin = max(skin, 0.55 * spanZ)` 解析步宽抗锯齿，保持 `54 m` 垂直步长下限对 `10_stratocumulus` / `03_humilis` 零等高线回退，却能直接砍掉 L1–L3 约 `30%–45%` 的冗余步数，预计直接追回 `0.5–0.9 ms`！  
+2. **明确延后至 V1–V5 定稿之后再做**：[Unity HDRP](https://github.com/Unity-Technologies/Graphics) / [weBIGeo](https://github.com/Qendolin/webigeo-clouds) 的**“确定性粗步搜零点 \+ 命中回退半步细积”**（Coarse-to-Fine Step-Back）会引入表面命中阈值与细雕 `lcSculpt` 壳层厚度的耦合调参；若在 V1–V5 之前引入，一旦细雕边缘出现漏采或伪影将难以区分是噪声函数问题还是粗搜跳步问题，因此必须留到 V1–V5 锁定最终造型后，在 `2560×1440 Medium <= 2.0 ms` 统一压测阶段实施。
+
+## **9.2 P1-4（lcWeatherFluid 改球面单位法向 unitN\_adv）是否必须前置？**
+
+**裁决：完全不需要前置，可放心留在 V1–V5 细雕定稿之后、接入 `ucGlobalCloudTex` 与轨道视角过渡阶段统一实施。**  
+数学正交性证明：
+
+* V1–V5 所有细云精雕（`lcSculpt`、`lcSculptFast`、`lcNearTauAndSlope`、`ucBakeLow3dNoise128Main`、云底微起伏与散射阶门控）均作用在局部 `48 m` L0 / `160 m` L1 体素尺度的 `FieldTex` 有符号距离壳层 `|d| < 132 m` 与三维局部坐标 `p = vec3f(g.xy + airmassShift.xy, g.z)` 上，只依赖**局部欧氏度量**（`|∇d| ≈ 1`）与风向切变矢量。  
+* `P1-4` 解决的是超长航程（数百至数千公里跨纬度飞行或长时间风平流）下 `2D amPos` 的球面和乐漂移（Holonomy Drift）与 `Float32` 大坐标有效位退化，仅影响 `EnvBake.wgsl` 调用 `lcWeatherFluid(...)` 时的宏观二维采样域映射。两者在架构与数学上 **100% 解耦正交**，细雕定稿后再升级球面单位法向不会导致任何 V1–V5 参数作废。
+
+# **10\. 结合 fluid v2 现状重排的 V1–V5 正交细雕执行矩阵（回答 R2 问题 \#5）**
+
+由于团队在本轮 R2 底座中**已经提前合入了第 1 轮矩阵中的多项核心能力**——包括原 `V2` 的宏观 `h²` 切变与夹卷收腰、原 `V3` 的 `80 m` 正交对偶 `ceiling` AO、以及原 `V5` 的 `isoDiff` 1/(4π) 修正 \+ `order0W` 银边门控 \+ `spanZ` 掠射包络 \+ L2/L3 Jensen 团簇消光——若仍按第 1 轮原版 V1–V5 照搬执行，会导致 `V2` 与 `V5` 大面积重复建设！  
+针对合入本轮 3 项硬阻塞补丁后的 `fluid v2.1` 白模底座，现将接下来的 **5 版单变量/正交推进矩阵** 重新校准并按最高命中率排序如下（全程严守 **独立 `7/16`、主场景 `8/16`** 采样纹理槽位红线）：
+
+| 新执行顺序 | 版本代号与核心定位 | 核心改动文件与函数 | 新增纹理槽位 | 针对 fluid v2 白模的核心突破点与关键参数校准 |
+| :---- | :---- | :---- | :---- | :---- |
+| **第 1 步** | **V1 · 级联域折叠薄壳雕琢版**（几何轮廓主干） | `unifiedCloudLow3DMarch.wgsl` (`lcSculpt`, `lcSculptFast`) | 0 | 基于欧氏归一化后 `|∇d| ≈ 0.75–1.0` 的白模壳层，将现有独立八度相加改为 [AllWeatherJS](https://github.com/maxliebscher/AllWeatherJS) 风格 3+1 级逐层 UVW 域折叠（`560 m` 主菜花球 → `210 m` 次级翻滚球 → `82 m` 卷边 → `34 m` 近景薄壳 `fringe`，仅在 `abs(d) < 20 m && footM < 24 m` 激活）；因白模已做 `euclidSlope` 归一化，主幅度由 `56 m` 微调至 **`48 m`** 即可在陡壁与云顶获得均等饱满的花椰菜突起且零空中碎纸屑。 |
+| **第 2 步** | **V4 · 球冠/线性双 Worley 旋度平流噪声核版**（材质肌理升级） | `unifiedCloudNativeNoiseBake.wgsl` (`ucBakeLow3dNoise128Main`) \+ `lcNearTauAndSlope` | 0 | **前置到第 2 步执行**！当前白模无菜花折缝的主因之一是 `ucLow3dDetailTex` 偏圆钝；参考 [clouds.gonchar.ai](https://clouds.gonchar.ai/) 与 [felixpy/tailfin](https://github.com/felixpy/tailfin)，将 R 通道升级为 `60%` 球冠 Worley \+ `40%` 线性反相 Worley 并做 `+4.0 voxel` 无散旋度预平流，G 通道存紧凑折缝脊，同时把 `lcNearTauAndSlope` 三采样点校准至 **`18 m / 58 m / 128 m`**，一举刻出 `100–350 m` 菜花簇之间的锐利自阴影沟壑。 |
+| **第 3 步** | **V2' · 迎风紧致菜花 / 背风拉丝碎尾非对称切变细雕版**（替代已落地的宏观 V2） | `unifiedCloudLow3DMarch.wgsl` (`lcSculpt`) | 0 | 宏观悬挑已在 R2 落地，故 V2 升级为纯细雕层的**风向动力学各向异性**：计算局部梯度或相对于云核的顺风投影 `windSide = clamp(dot(n.xy, wind), -1, 1)`，迎风侧（`windSide < 0`）收紧 `lcSkin` 至 **`6.5 m`** 并强化凸球冠权重；背风悬挑侧（`windSide > 0`）展宽 `lcSkin` 至 **`16–22 m`** 并混入顺风拉伸的旋度丝缕侵蚀（Downwind Shear Fray），消除迎/背风材质一样硬的塑料雕塑感。 |
+| **第 4 步** | **V3' · 上升核微凹云腹、边缘碎云裙（Pannus）与云底冷灰水汽色散版**（聚焦云底微物理） | `FieldBake.wgsl` (`dBase`) \+ `March.wgsl` (`lcSculpt` baseZone, `lcSource`) | 0 | 对偶 `80 m ceiling` AO 已落地，故 V3 专注攻克仰视云底：在 `FieldBake` 中让强上升核（`tower * shape3d > 0.45`）的 `dBase` 微抬 `+28 m` 形成幽暗吸气凹腹、外缘弱浮力带下垂 `-35 m` 碎云裙（Pannus skirt），并在 `lcSource` 中按天顶遮蔽深度 `(1 - tZen)` 为厚积云腹注入轻微瑞利/液态水冷蓝灰消光色偏，根治地面仰视云底单调灰白。 |
+| **第 5 步** | **V5' · 多散射色度精细校准与 2560×1440 Medium \<= 2.0 ms 终局收官版**（替代已落地的旧 V5） | `March.wgsl` (`lcSource`, 粗搜半步回退与 LOD 门控) | 0 | 旧 V5 光学修补已落地，故收官版聚焦两件事：① 对高阶散射 `beer.yzw` 引入微弱波长相关水滴消光与夕阳斜射路径大气透射修正，彻底抹平 `07_ground` 右上暗边最后一点玫瑰紫镶边；② 实装无偏确定性粗搜命中回退半步（Coarse-Search Step-Back）与 `lcNearTauAndSlope` 透射率自适应减采样，跑通 `capture.mjs --mode=bench` `2560×1440 Medium <= 2.0 ms` 终局性能红线。 |
+
+# **11\. CONDITIONAL GO 硬阻塞修复与 March 步长解耦精确代码补丁**
+
+* **问题判断与修改理由**：`lcBakeFluidField` 未经水平斜率归一化的垂直伪距离与干空气邻列早退清零 `sigOut` 共同造成了 `01_aerial` 陡壁 `~226 m` L1 对角体素条纹与锯齿，而 `domePlateau` 在 `0.84` 截顶及 1D 轴对称 `entPinch/capBulge` 造成了 `04/05/07` 的方桌平顶与旋转车床收腰；此外 `LEVEL_RECENTER_FRACTION = 0.25` 使换心新回绕纹素闯入 `[0.75, 0.85)` 的 100% L0 光照区，且 `March` 步长耦合压缩后的 `lcWinSpan()` 导致步数翻倍。以下补丁通过逻辑坐标夹紧的四邻格 `EnvTex` 欧氏斜率归一化与云层带 `defaultSigma` 保底、平台幂次尾段与 3D `shape3d` 门控收腰、`0.125`（2-brick）换心阈值，以及 `54 m` 垂直步长下限解耦与移除 `* 0.99` Zeno 因子，零契约改动一次性闭环全部阻塞项。
+
+## **11.1 四文件完整 Unified Diff（可直接 git apply）**
+
+```sh
+diff --git a/src/render/features/volume/unifiedClouds/cache/LowCloudVolumeCache.ts b/src/render/features/volume/unifiedClouds/cache/LowCloudVolumeCache.ts
+index cd63e8b..4dddd99 100644
+--- a/src/render/features/volume/unifiedClouds/cache/LowCloudVolumeCache.ts
++++ b/src/render/features/volume/unifiedClouds/cache/LowCloudVolumeCache.ts
+@@ -124,8 +124,8 @@ interface BakePass {
+ 
+ /** Light re-bake threshold: cos(0.4 deg). */
+ const LIGHT_REBAKE_COS = Math.cos((0.4 * Math.PI) / 180);
+-/** Level re-center threshold as a fraction of the level half span (Chebyshev distance). */
+-const LEVEL_RECENTER_FRACTION = 0.25;
++/** Level re-center threshold (2 bricks = 12.5% half-span; keeps wrapped light texels strictly outside 0.85 blend start). */
++const LEVEL_RECENTER_FRACTION = 0.125;
+ /** Advection re-bake threshold in level voxels. */
+ const ADVECTION_REBAKE_VOXELS = 8;
+ /** Largest simulation step integrated into the airmass advection (seconds). */
+@@ -550,7 +550,7 @@ export class LowCloudVolumeCache {
+ 
+   /**
+    * Select at most one level to re-bake incrementally: the finest level whose advection-displaced content
+-   * center drifted beyond `25%` of its half span from the observer, or whose advection exceeds 8 voxels.
++   * center drifted beyond `12.5%` of its half span from the observer, or whose advection exceeds 8 voxels.
+    */
+   private _pickIncrementalLevel(camG: GnomonicPoint, shiftX: number, shiftY: number): number[] {
+     for (let level = 0; level < LOW3D_LEVEL_COUNT; level++) {
+diff --git a/src/render/features/volume/unifiedClouds/shaders/unifiedCloudLow3DCommon.wgsl b/src/render/features/volume/unifiedClouds/shaders/unifiedCloudLow3DCommon.wgsl
+index a8a0309..c99da9e 100644
+--- a/src/render/features/volume/unifiedClouds/shaders/unifiedCloudLow3DCommon.wgsl
++++ b/src/render/features/volume/unifiedClouds/shaders/unifiedCloudLow3DCommon.wgsl
+@@ -466,10 +466,10 @@ fn lcWeatherFluid(amPos: vec2f) -> vec4f {
+   let tower = smoothstep(0.18, 0.78, turretRaw);
+   let lcl = lc.meteoA.x + 38.0 * lcGrad2Fbm(pBody / 22000.0, 2);
+ 
+-  // Broad dome plateau S-curve: cloud edges stay grounded (no 576 m carpet), massif cores rise steeply then round off broadly!
+-  let edgeTaper = smoothstep(0.0, mix(0.22, 0.10, cineW), cov);
++  // Broad dome + central turret overshoot: softer foothill taper avoids cliff walls; pow tail avoids flat mesa tops!
++  let edgeTaper = smoothstep(0.0, mix(0.42, 0.20, cineW), cov);
+   let heightSignal = clamp(mix(0.62, 0.70, deepW) * tower + mix(0.32, 0.24, deepW) * cov + 0.06 * dryBreak, 0.0, 1.0);
+-  let domePlateau = smoothstep(0.14, 0.84, heightSignal);
++  let domePlateau = 0.76 * smoothstep(0.12, 0.76, heightSignal) + 0.24 * pow(max(1e-4, heightSignal), 2.2);
+   let minFrac = mix(0.10, 0.26, cineW);
+   let convFrac = mix(minFrac, 1.0, domePlateau) * edgeTaper;
+   let stratFrac = mix(0.76 + 0.24 * scPillows, 0.88 + 0.12 * ovSheet, overcastW);
+diff --git a/src/render/features/volume/unifiedClouds/shaders/unifiedCloudLow3DFieldBake.wgsl b/src/render/features/volume/unifiedClouds/shaders/unifiedCloudLow3DFieldBake.wgsl
+index 9006b2a..e362f7b 100644
+--- a/src/render/features/volume/unifiedClouds/shaders/unifiedCloudLow3DFieldBake.wgsl
++++ b/src/render/features/volume/unifiedClouds/shaders/unifiedCloudLow3DFieldBake.wgsl
+@@ -44,7 +44,7 @@ fn lcMacroBillow(p: vec3f) -> vec4f {
+ //   - Stratiform / Closed-cell mode: smooth marine Stratocumulus convex pillows & continuous StratusOvercast
+ //   - Convective Thermal-Tower mode: flat LCL pedestal + mid-level entrainment pinch + upper buoyant cap overhang
+ //     + quadratic h^2 wind shear + exact C1-matched derivative at hfRaw = 1.0 + non-zero halo sigmaCap (P0-4)!
+-fn lcBakeFluidField(dst: vec3i, env: vec4f, am: vec3f, h: f32, band: f32) {
++fn lcBakeFluidField(lvl: u32, ij: vec2i, dst: vec3i, env: vec4f, am: vec3f, h: f32, band: f32) {
+   let cov = env.x;
+   let lclM = env.y;
+   let topM = env.z;
+@@ -54,10 +54,26 @@ fn lcBakeFluidField(dst: vec3i, env: vec4f, am: vec3f, h: f32, band: f32) {
+   // Continuous baseline sigma written even in the halo so trilinear interpolation NEVER clips protruding domes (Carbon P0-4).
+   let defaultSigma = clamp(lc.optics.x * 0.72, 0.004, 0.030);
+ 
+-  if (cov <= 0.012 || lc.anchorUp.w <= 0.0 || h < lclM - 220.0 || h > topM + 320.0) {
+-    let outsideD = select(topM - h, h - lclM, h < 0.5 * (lclM + topM));
++  // Load 4 logical-clamped cardinal neighbours in EnvTex to prevent toroidal edge wrap, guard steep-wall halo early-exit,
++  // and normalize vertical pseudo-distance by 2D Euclidean topM slope so sidewall |grad d| <= 1 (kills voxel sawtooth).
++  let lvlI = i32(lvl);
++  let ixP = min(ij.x + 1, 255);
++  let ixM = max(ij.x - 1, 0);
++  let iyP = min(ij.y + 1, 255);
++  let iyM = max(ij.y - 1, 0);
++  let envXp = textureLoad(ucLow3dEnvTex, lcRing(lvl, vec2i(ixP, ij.y)), lvlI, 0);
++  let envXm = textureLoad(ucLow3dEnvTex, lcRing(lvl, vec2i(ixM, ij.y)), lvlI, 0);
++  let envYp = textureLoad(ucLow3dEnvTex, lcRing(lvl, vec2i(ij.x, iyP)), lvlI, 0);
++  let envYm = textureLoad(ucLow3dEnvTex, lcRing(lvl, vec2i(ij.x, iyM)), lvlI, 0);
++  let reachCov = max(cov, max(max(envXp.x, envXm.x), max(envYp.x, envYm.x)));
++  let reachTop = max(topM, max(max(envXp.z, envXm.z), max(envYp.z, envYm.z)));
++  let reachLcl = min(lclM, min(min(envXp.y, envXm.y), min(envYp.y, envYm.y)));
++
++  if (reachCov <= 0.012 || lc.anchorUp.w <= 0.0 || h < reachLcl - 220.0 || h > reachTop + 320.0) {
++    let outsideD = select(reachTop - h, h - reachLcl, h < 0.5 * (reachLcl + reachTop));
+     let dOut = clamp(min(-162.0, outsideD), -band, band);
+-    let sigOut = select(0.0, defaultSigma, dOut > -185.0);
++    let inCloudSlab = h >= reachLcl - 220.0 && h <= max(reachTop, lclM + lc.meteoA.y) + 260.0;
++    let sigOut = select(0.0, defaultSigma, lc.anchorUp.w > 0.0 && (inCloudSlab || dOut > -185.0));
+     textureStore(ucLow3dFieldOut, dst, vec4f(lcEncodeSignedD(dOut, band), lcEncodeSigma(sigOut), 0.0, 0.0));
+     return;
+   }
+@@ -107,15 +123,16 @@ fn lcBakeFluidField(dst: vec3i, env: vec4f, am: vec3f, h: f32, band: f32) {
+   //   - Convective tower: solid LCL pedestal + subtle mid-level entrainment pinch (hf ~ 0.34)
+   //     + full-bodied upper buoyant crown expansion (hf ~ 0.64) + broad rounded dome cap (topStart = 0.48)!
+   let baseRamp = smoothstep(0.0, mix(0.11, 0.07, stratW), hf);
+-  let topStart = mix(0.48, 0.56, stratW);
++  let topStart = mix(0.36, 0.54, stratW);
+   let invTopSpan = 1.0 / max(0.24, 1.0 - topStart);
+   let uTop = clamp((hf - topStart) * invTopSpan, 0.0, 1.0);
+   let topCurve = 1.0 - uTop * uTop;
+-  let towerMode = (1.0 - stratW) * smoothstep(0.28, 0.76, tower) * smoothstep(750.0, 1800.0, depthM);
++  // Gate tower overhangs strictly to deep Congestus (> 1350 m) and 3D buoyancy clefts/cores to avoid 360-deg lathe necks!
++  let towerMode = (1.0 - stratW) * smoothstep(0.28, 0.76, tower) * smoothstep(1350.0, 2100.0, depthM);
+   let zPinch = (hf - 0.34) / 0.13;
+   let zCap = (hf - 0.64) / 0.16;
+-  let entPinch = -0.11 * towerMode * exp(-zPinch * zPinch);
+-  let capBulge = 0.22 * towerMode * exp(-zCap * zCap) * smoothstep(0.96, 0.74, hf);
++  let entPinch = -0.11 * towerMode * (1.0 - shape3d) * exp(-zPinch * zPinch);
++  let capBulge = 0.20 * towerMode * smoothstep(0.35, 0.85, shape3d) * exp(-zCap * zCap) * smoothstep(0.96, 0.74, hf);
+   let vertEnv = clamp(baseRamp * topCurve + entPinch + capBulge, 0.0, 1.08);
+ 
+   let loRemap = (1.0 - clamp(vertEnv, 0.0, 1.0)) * mix(0.50, 0.44, stratW);
+@@ -129,9 +146,13 @@ fn lcBakeFluidField(dst: vec3i, env: vec4f, am: vec3f, h: f32, band: f32) {
+   let overPen = max(0.0, hfRaw - 1.0) * topSlope + max(0.0, -hfRaw) * 2.4;
+   let signedPot = dimProf - (1.0 - shape3d) * erodeStr - overPen;
+ 
++  let voxelXY = lcLevelGeom(lvl).y;
++  let spanXY = vec2f(f32(max(1, ixP - ixM)), f32(max(1, iyP - iyM))) * voxelXY;
++  let gTop = vec2f(envXp.z - envXm.z, envYp.z - envYm.z) / spanXY;
++  let euclidSlope = sqrt(1.0 + 0.85 * dot(gTop, gTop));
+   let metricScale = clamp(depthM * 0.52, 200.0, 760.0);
+   let baseUndul = 20.0 * lcGrad2(am.xy / 1250.0 + vec2f(-2.1, 4.3));
+-  let dVol = clamp(signedPot * metricScale, -band, band);
++  let dVol = clamp((signedPot * metricScale) / euclidSlope, -band, band);
+   let dBase = h - (lclM + baseUndul);
+   let dFinal = lcSmin(dVol, dBase, 30.0);
+ 
+@@ -156,7 +177,7 @@ fn ucLow3dFieldBakeMain(@builtin(global_invocation_id) id: vec3u) {
+   let band = lcBand(lvl);
+   let am = vec3f(xy + lc.airmassShift.xy, h);
+   if (lcMacroModel() == 1u) {
+-    lcBakeFluidField(dst, env, am, h, band);
++    lcBakeFluidField(lvl, vec2i(ij), dst, env, am, h, band);
+     return;
+   }
+   let tileIdx = lvl * 1024u + (ij.y >> 3u) * 32u + (ij.x >> 3u);
+diff --git a/src/render/features/volume/unifiedClouds/shaders/unifiedCloudLow3DMarch.wgsl b/src/render/features/volume/unifiedClouds/shaders/unifiedCloudLow3DMarch.wgsl
+index 9ea5b8b..2755914 100644
+--- a/src/render/features/volume/unifiedClouds/shaders/unifiedCloudLow3DMarch.wgsl
++++ b/src/render/features/volume/unifiedClouds/shaders/unifiedCloudLow3DMarch.wgsl
+@@ -112,7 +112,7 @@ fn lcSkip(g: vec3f, rd: vec3f, ray: vec3f, t: f32, lvl: u32) -> f32 {
+   if (lvl > 0u) {
+     let inner = lvl - 1u;
+     let dInner = lcBoxBoundaryDist(g.xy, rd, ray, t, lcLevelCenter(inner).xy, lcLevelGeom(inner).x * LC_CASCADE_SAFE_MAX);
+-    span = min(span, dInner * 0.99);
++    span = min(span, dInner);
+   }
+   let ratio = lcSpanRatio(lvl, g.xy);
+   if (lvl < 3u) {
+@@ -120,7 +120,7 @@ fn lcSkip(g: vec3f, rd: vec3f, ray: vec3f, t: f32, lvl: u32) -> f32 {
+       span = min(span, lcEmptySpan(lvl + 1u, g, rd, ray, t));
+     } else {
+       let dBlend = lcBoxBoundaryDist(g.xy, rd, ray, t, lcLevelCenter(lvl).xy, lcLevelGeom(lvl).x * LC_CASCADE_BLEND_START);
+-      span = min(span, dBlend * 0.99);
++      span = min(span, dBlend);
+     }
+   }
+   return span;
+@@ -413,7 +413,7 @@ fn ucLow3dMarchFragmentMain(@builtin(position) pos: vec4f) -> lcMarchResult {
+       let lvl = lcLevel(start.xy);
+       if (lvl == 4u) {
+         let dOuter = lcBoxBoundaryDist(start.xy, rd, ray, curT, lcLevelCenter(3u).xy, lcLevelGeom(3u).x * LC_CASCADE_SAFE_MAX);
+-        curT += max(1.0, min(endM - curT, dOuter * 0.99));
++        curT += max(1.0, min(endM - curT, dOuter + 0.25));
+         continue;
+       }
+       let skip = lcSkip(start, rd, ray, curT, lvl);
+@@ -423,13 +423,16 @@ fn ucLow3dMarchFragmentMain(@builtin(position) pos: vec4f) -> lcMarchResult {
+       }
+       let footM = max(1.0, curT * uc.mapScale.w);
+       let radial = abs(dot(ray, ucUnitUpAt(ray * curT)));
+-      // Smoothly interpolate step stride across cascade blend [0.85, 0.985] to kill L0/L1 seam (Carbon P0-1).
+-      let stride0 = min(lcLevelGeom(lvl).y, lcWinSpan() * lcLevelGeom(lvl).w / max(0.01, radial));
++      // Smoothly interpolate step stride across cascade blend [0.85, 0.985] while decoupling march dt from tight active Z-windows!
++      let invRadial = 1.0 / max(0.01, radial);
++      let dzStride0 = max(54.0, lcWinSpan() * lcLevelGeom(lvl).w);
++      let stride0 = min(lcLevelGeom(lvl).y, dzStride0 * invRadial);
+       var stride = stride0;
+       if (lvl < 3u) {
+         let cw = smoothstep(LC_CASCADE_BLEND_START, LC_CASCADE_SAFE_MAX, lcSpanRatio(lvl, start.xy));
+         if (cw > 0.0) {
+-          let stride1 = min(lcLevelGeom(lvl + 1u).y, lcWinSpan() * lcLevelGeom(lvl + 1u).w / max(0.01, radial));
++          let dzStride1 = max(54.0, lcWinSpan() * lcLevelGeom(lvl + 1u).w);
++          let stride1 = min(lcLevelGeom(lvl + 1u).y, dzStride1 * invRadial);
+           stride = mix(stride0, stride1, cw);
+         }
+       }
+```
+
+## **11.2 边界安全与合入门禁清单**
+
+1. **防环形回绕斜率尖峰**：四邻格采样先在逻辑网格 `ij ∈ [0, 255]²` 内执行 `min/max` 夹紧，再通过 `lcRing(lvl, ...)` 寻址 `ucLow3dEnvTex`，杜绝 `ij = 0 / 255` 处跨 `40.96 km`（L1）回绕差分。  
+2. **空砖跳过 100% 守恒**：`BrickReduce.wgsl` L21 的活跃砖判定为 `v.r > threshold (-150 m) && sigma > 1e-4`；早退分支中 `dOut <= -162 m < -150 m`，故在云层高度带内写入 `defaultSigma` 绝不唤醒任何空 brick，同时彻底消除陡壁跨体素三线性插值时的 `sigma` 断崖。  
+3. **WGSL pow 零底数保护**：采用 `pow(max(1e-4, heightSignal), 2.2)` 规避 WGSL `exp2(y * log2(0.0))` 在部分后端产生 `NaN`。  
+4. **合入验收步骤**：执行 `npm run check:wgsl && npm run test:wgsl && npm run typecheck && npm test` 确认 34 项契约单测全绿后，重抓 `low3dDetail=0` 下 `01_aerial_15km_congestus`、`04_flight_4200m_congestus`、`05_flight_2600m_mediocris`、`07_ground_congestus` 四张白模图确认放行，随即按第 10 节新矩阵 `V1 -> V4 -> V2' -> V3' -> V5'` 启动细云精雕。

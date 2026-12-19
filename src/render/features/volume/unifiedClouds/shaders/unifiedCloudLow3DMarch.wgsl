@@ -112,7 +112,7 @@ fn lcSkip(g: vec3f, rd: vec3f, ray: vec3f, t: f32, lvl: u32) -> f32 {
   if (lvl > 0u) {
     let inner = lvl - 1u;
     let dInner = lcBoxBoundaryDist(g.xy, rd, ray, t, lcLevelCenter(inner).xy, lcLevelGeom(inner).x * LC_CASCADE_SAFE_MAX);
-    span = min(span, dInner * 0.99);
+    span = min(span, dInner);
   }
   let ratio = lcSpanRatio(lvl, g.xy);
   if (lvl < 3u) {
@@ -120,7 +120,7 @@ fn lcSkip(g: vec3f, rd: vec3f, ray: vec3f, t: f32, lvl: u32) -> f32 {
       span = min(span, lcEmptySpan(lvl + 1u, g, rd, ray, t));
     } else {
       let dBlend = lcBoxBoundaryDist(g.xy, rd, ray, t, lcLevelCenter(lvl).xy, lcLevelGeom(lvl).x * LC_CASCADE_BLEND_START);
-      span = min(span, dBlend * 0.99);
+      span = min(span, dBlend);
     }
   }
   return span;
@@ -413,7 +413,7 @@ fn ucLow3dMarchFragmentMain(@builtin(position) pos: vec4f) -> lcMarchResult {
       let lvl = lcLevel(start.xy);
       if (lvl == 4u) {
         let dOuter = lcBoxBoundaryDist(start.xy, rd, ray, curT, lcLevelCenter(3u).xy, lcLevelGeom(3u).x * LC_CASCADE_SAFE_MAX);
-        curT += max(1.0, min(endM - curT, dOuter * 0.99));
+        curT += max(1.0, min(endM - curT, dOuter + 0.25));
         continue;
       }
       let skip = lcSkip(start, rd, ray, curT, lvl);
@@ -423,13 +423,16 @@ fn ucLow3dMarchFragmentMain(@builtin(position) pos: vec4f) -> lcMarchResult {
       }
       let footM = max(1.0, curT * uc.mapScale.w);
       let radial = abs(dot(ray, ucUnitUpAt(ray * curT)));
-      // Smoothly interpolate step stride across cascade blend [0.85, 0.985] to kill L0/L1 seam (Carbon P0-1).
-      let stride0 = min(lcLevelGeom(lvl).y, lcWinSpan() * lcLevelGeom(lvl).w / max(0.01, radial));
+      // Smoothly interpolate step stride across cascade blend [0.85, 0.985] while decoupling march dt from tight active Z-windows!
+      let invRadial = 1.0 / max(0.01, radial);
+      let dzStride0 = max(54.0, lcWinSpan() * lcLevelGeom(lvl).w);
+      let stride0 = min(lcLevelGeom(lvl).y, dzStride0 * invRadial);
       var stride = stride0;
       if (lvl < 3u) {
         let cw = smoothstep(LC_CASCADE_BLEND_START, LC_CASCADE_SAFE_MAX, lcSpanRatio(lvl, start.xy));
         if (cw > 0.0) {
-          let stride1 = min(lcLevelGeom(lvl + 1u).y, lcWinSpan() * lcLevelGeom(lvl + 1u).w / max(0.01, radial));
+          let dzStride1 = max(54.0, lcWinSpan() * lcLevelGeom(lvl + 1u).w);
+          let stride1 = min(lcLevelGeom(lvl + 1u).y, dzStride1 * invRadial);
           stride = mix(stride0, stride1, cw);
         }
       }

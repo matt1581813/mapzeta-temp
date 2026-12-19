@@ -124,8 +124,8 @@ interface BakePass {
 
 /** Light re-bake threshold: cos(0.4 deg). */
 const LIGHT_REBAKE_COS = Math.cos((0.4 * Math.PI) / 180);
-/** Level re-center threshold as a fraction of the level half span (Chebyshev distance). */
-const LEVEL_RECENTER_FRACTION = 0.25;
+/** Level re-center threshold (2 bricks = 12.5% half-span; keeps wrapped light texels strictly outside 0.85 blend start). */
+const LEVEL_RECENTER_FRACTION = 0.125;
 /** Advection re-bake threshold in level voxels. */
 const ADVECTION_REBAKE_VOXELS = 8;
 /** Largest simulation step integrated into the airmass advection (seconds). */
@@ -550,7 +550,7 @@ export class LowCloudVolumeCache {
 
   /**
    * Select at most one level to re-bake incrementally: the finest level whose advection-displaced content
-   * center drifted beyond `25%` of its half span from the observer, or whose advection exceeds 8 voxels.
+   * center drifted beyond `12.5%` of its half span from the observer, or whose advection exceeds 8 voxels.
    */
   private _pickIncrementalLevel(camG: GnomonicPoint, shiftX: number, shiftY: number): number[] {
     for (let level = 0; level < LOW3D_LEVEL_COUNT; level++) {

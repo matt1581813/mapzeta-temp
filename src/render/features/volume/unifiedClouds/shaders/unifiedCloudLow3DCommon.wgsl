@@ -466,10 +466,10 @@ fn lcWeatherFluid(amPos: vec2f) -> vec4f {
   let tower = smoothstep(0.18, 0.78, turretRaw);
   let lcl = lc.meteoA.x + 38.0 * lcGrad2Fbm(pBody / 22000.0, 2);
 
-  // Broad dome plateau S-curve: cloud edges stay grounded (no 576 m carpet), massif cores rise steeply then round off broadly!
-  let edgeTaper = smoothstep(0.0, mix(0.22, 0.10, cineW), cov);
+  // Broad dome + central turret overshoot: softer foothill taper avoids cliff walls; pow tail avoids flat mesa tops!
+  let edgeTaper = smoothstep(0.0, mix(0.42, 0.20, cineW), cov);
   let heightSignal = clamp(mix(0.62, 0.70, deepW) * tower + mix(0.32, 0.24, deepW) * cov + 0.06 * dryBreak, 0.0, 1.0);
-  let domePlateau = smoothstep(0.14, 0.84, heightSignal);
+  let domePlateau = 0.76 * smoothstep(0.12, 0.76, heightSignal) + 0.24 * pow(max(1e-4, heightSignal), 2.2);
   let minFrac = mix(0.10, 0.26, cineW);
   let convFrac = mix(minFrac, 1.0, domePlateau) * edgeTaper;
   let stratFrac = mix(0.76 + 0.24 * scPillows, 0.88 + 0.12 * ovSheet, overcastW);

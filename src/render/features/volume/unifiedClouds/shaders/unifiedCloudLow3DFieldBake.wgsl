@@ -44,7 +44,7 @@ fn lcMacroBillow(p: vec3f) -> vec4f {
 //   - Stratiform / Closed-cell mode: smooth marine Stratocumulus convex pillows & continuous StratusOvercast
 //   - Convective Thermal-Tower mode: flat LCL pedestal + mid-level entrainment pinch + upper buoyant cap overhang
 //     + quadratic h^2 wind shear + exact C1-matched derivative at hfRaw = 1.0 + non-zero halo sigmaCap (P0-4)!
-fn lcBakeFluidField(dst: vec3i, env: vec4f, am: vec3f, h: f32, band: f32) {
+fn lcBakeFluidField(lvl: u32, ij: vec2i, dst: vec3i, env: vec4f, am: vec3f, h: f32, band: f32) {
   let cov = env.x;
   let lclM = env.y;
   let topM = env.z;
@@ -54,11 +54,38 @@ fn lcBakeFluidField(dst: vec3i, env: vec4f, am: vec3f, h: f32, band: f32) {
   // Continuous baseline sigma written even in the halo so trilinear interpolation NEVER clips protruding domes (Carbon P0-4).
   let defaultSigma = clamp(lc.optics.x * 0.72, 0.004, 0.030);
 
-  if (cov <= 0.012 || lc.anchorUp.w <= 0.0 || h < lclM - 220.0 || h > topM + 320.0) {
-    let outsideD = select(topM - h, h - lclM, h < 0.5 * (lclM + topM));
+  // Load 4 logical-clamped cardinal neighbours in EnvTex to prevent toroidal edge wrap, guard steep-wall halo early-exit,
+  // and normalize vertical pseudo-distance by 2D Euclidean topM slope so sidewall |grad d| <= 1 (Carbon R2 Blocker #1).
+  let lvlI = i32(lvl);
+  let ixP = min(ij.x + 1, 255);
+  let ixM = max(ij.x - 1, 0);
+  let iyP = min(ij.y + 1, 255);
+  let iyM = max(ij.y - 1, 0);
+  let envXp = textureLoad(ucLow3dEnvTex, lcRing(lvl, vec2i(ixP, ij.y)), lvlI, 0);
+  let envXm = textureLoad(ucLow3dEnvTex, lcRing(lvl, vec2i(ixM, ij.y)), lvlI, 0);
+  let envYp = textureLoad(ucLow3dEnvTex, lcRing(lvl, vec2i(ij.x, iyP)), lvlI, 0);
+  let envYm = textureLoad(ucLow3dEnvTex, lcRing(lvl, vec2i(ij.x, iyM)), lvlI, 0);
+  let reachCov = max(cov, max(max(envXp.x, envXm.x), max(envYp.x, envYm.x)));
+  let reachTop = max(topM, max(max(envXp.z, envXm.z), max(envYp.z, envYm.z)));
+  let reachLcl = min(lclM, min(min(envXp.y, envXm.y), min(envYp.y, envYm.y)));
+
+  if (reachCov <= 0.012 || lc.anchorUp.w <= 0.0 || h < reachLcl - 220.0 || h > reachTop + 320.0) {
+    let outsideD = select(reachTop - h, h - reachLcl, h < 0.5 * (reachLcl + reachTop));
     let dOut = clamp(min(-162.0, outsideD), -band, band);
-    let sigOut = select(0.0, defaultSigma, dOut > -185.0);
+    let inCloudSlab = h >= reachLcl - 220.0 && h <= max(reachTop, lclM + lc.meteoA.y) + 260.0;
+    let sigOut = select(0.0, defaultSigma, lc.anchorUp.w > 0.0 && (inCloudSlab || dOut > -185.0));
     textureStore(ucLow3dFieldOut, dst, vec4f(lcEncodeSignedD(dOut, band), lcEncodeSigma(sigOut), 0.0, 0.0));
+    return;
+  }
+
+  let voxelXY = lcLevelGeom(lvl).y;
+  if (cov <= 0.012) {
+    // 1-voxel outer skirt column directly touching a cloud wall:
+    // write true Euclidean outside distance (<= -45 m -> zero ghost blobs at cov==0) with continuous defaultSigma!
+    let horizOut = voxelXY * mix(0.95, 0.40, clamp(reachCov, 0.0, 1.0));
+    let vertOut = max(0.0, max(reachLcl - h, h - reachTop));
+    let dOut = clamp(-max(45.0, length(vec2f(horizOut, vertOut))), -band, -24.0);
+    textureStore(ucLow3dFieldOut, dst, vec4f(lcEncodeSignedD(dOut, band), lcEncodeSigma(defaultSigma), 0.0, 0.0));
     return;
   }
 
@@ -107,15 +134,16 @@ fn lcBakeFluidField(dst: vec3i, env: vec4f, am: vec3f, h: f32, band: f32) {
   //   - Convective tower: solid LCL pedestal + subtle mid-level entrainment pinch (hf ~ 0.34)
   //     + full-bodied upper buoyant crown expansion (hf ~ 0.64) + broad rounded dome cap (topStart = 0.48)!
   let baseRamp = smoothstep(0.0, mix(0.11, 0.07, stratW), hf);
-  let topStart = mix(0.48, 0.56, stratW);
+  let topStart = mix(0.36, 0.54, stratW);
   let invTopSpan = 1.0 / max(0.24, 1.0 - topStart);
   let uTop = clamp((hf - topStart) * invTopSpan, 0.0, 1.0);
   let topCurve = 1.0 - uTop * uTop;
-  let towerMode = (1.0 - stratW) * smoothstep(0.28, 0.76, tower) * smoothstep(750.0, 1800.0, depthM);
+  // Gate tower overhangs strictly to deep Congestus (> 1350 m) and 3D buoyancy clefts/cores to avoid 360-deg lathe necks!
+  let towerMode = (1.0 - stratW) * smoothstep(0.28, 0.76, tower) * smoothstep(1350.0, 2100.0, depthM);
   let zPinch = (hf - 0.34) / 0.13;
   let zCap = (hf - 0.64) / 0.16;
-  let entPinch = -0.11 * towerMode * exp(-zPinch * zPinch);
-  let capBulge = 0.22 * towerMode * exp(-zCap * zCap) * smoothstep(0.96, 0.74, hf);
+  let entPinch = -0.11 * towerMode * (1.0 - shape3d) * exp(-zPinch * zPinch);
+  let capBulge = 0.20 * towerMode * smoothstep(0.35, 0.85, shape3d) * exp(-zCap * zCap) * smoothstep(0.96, 0.74, hf);
   let vertEnv = clamp(baseRamp * topCurve + entPinch + capBulge, 0.0, 1.08);
 
   let loRemap = (1.0 - clamp(vertEnv, 0.0, 1.0)) * mix(0.50, 0.44, stratW);
@@ -129,9 +157,12 @@ fn lcBakeFluidField(dst: vec3i, env: vec4f, am: vec3f, h: f32, band: f32) {
   let overPen = max(0.0, hfRaw - 1.0) * topSlope + max(0.0, -hfRaw) * 2.4;
   let signedPot = dimProf - (1.0 - shape3d) * erodeStr - overPen;
 
+  let spanXY = vec2f(f32(max(1, ixP - ixM)), f32(max(1, iyP - iyM))) * voxelXY;
+  let gTop = vec2f(envXp.z - envXm.z, envYp.z - envYm.z) / spanXY;
+  let euclidSlope = sqrt(1.0 + 0.85 * dot(gTop, gTop));
   let metricScale = clamp(depthM * 0.52, 200.0, 760.0);
   let baseUndul = 20.0 * lcGrad2(am.xy / 1250.0 + vec2f(-2.1, 4.3));
-  let dVol = clamp(signedPot * metricScale, -band, band);
+  let dVol = clamp((signedPot * metricScale) / euclidSlope, -band, band);
   let dBase = h - (lclM + baseUndul);
   let dFinal = lcSmin(dVol, dBase, 30.0);
 
@@ -156,7 +187,7 @@ fn ucLow3dFieldBakeMain(@builtin(global_invocation_id) id: vec3u) {
   let band = lcBand(lvl);
   let am = vec3f(xy + lc.airmassShift.xy, h);
   if (lcMacroModel() == 1u) {
-    lcBakeFluidField(dst, env, am, h, band);
+    lcBakeFluidField(lvl, vec2i(ij), dst, env, am, h, band);
     return;
   }
   let tileIdx = lvl * 1024u + (ij.y >> 3u) * 32u + (ij.x >> 3u);
