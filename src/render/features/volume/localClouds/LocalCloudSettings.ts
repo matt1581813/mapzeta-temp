@@ -1,0 +1,161 @@
+/**
+ * Settings and weather presets for the clean-slate AllWeatherJS-ported local low-cloud system
+ * coupled directly to MapZeta's native physical atmosphere (zero legacy cloud layers).
+ */
+
+export type LocalCloudPresetId =
+  | 'fair'
+  | 'cloudBank'
+  | 'evening'
+  | 'weatherFront'
+  | 'congestus'
+  | 'overcast';
+
+export interface LocalCloudSettings {
+  /** AllWeatherJS master cloud cover control in [0, 1] (~0.42 fair, ~0.62 cloud bank, ~0.88 overcast). */
+  readonly coverage: number;
+  /** Physical lifting condensation level (cloud base altitude) in metres above WGS84 ellipsoid. */
+  readonly baseAltitudeMetres: number;
+  /** Physical cloud layer vertical thickness in metres. */
+  readonly layerDepthMetres: number;
+  /** Horizontal spatial scale multiplier relative to AllWeatherJS's native 478 m reference volume. */
+  readonly horizontalScale: number;
+  /** Extinction scale multiplier (1.0 matches exact AllWeatherJS optical depth scaled by layerDepth). */
+  readonly extinctionScale: number;
+  /** Horizontal advection speed in metres per second. */
+  readonly windSpeedMetresPerSecond: number;
+  /** Wind azimuth in degrees (clockwise from North). */
+  readonly windAzimuthDeg: number;
+  /** Precipitation darkening factor in [0, 1] (0 = dry fair/bank, >0 = rain cloud dampening). */
+  readonly rainfall: number;
+  /** Snowfall cooling factor in [0, 1]. */
+  readonly snowfall: number;
+  /** Fine detail erosion toggle/strength in [0, 1]. */
+  readonly detailStrength: number;
+  /** Number of fine ray-march steps across the cloud layer (48..128). */
+  readonly marchSteps: number;
+  /** Number of exponential sun-shadow taps (3..6). */
+  readonly lightSteps: number;
+  /** Manual exposure EV bias applied on top of MapZeta AgX auto-exposure. */
+  readonly exposureBiasEv: number;
+  /** Ground albedo RGB in linear sRGB for Earth surface & gentle ground bounce. */
+  readonly groundAlbedo: readonly [number, number, number];
+}
+
+export const defaultLocalCloudSettings: LocalCloudSettings = Object.freeze({
+  coverage: 0.62,
+  baseAltitudeMetres: 950,
+  layerDepthMetres: 1150,
+  horizontalScale: 2.4,
+  extinctionScale: 1.0,
+  windSpeedMetresPerSecond: 10,
+  windAzimuthDeg: 245,
+  rainfall: 0.0,
+  snowfall: 0.0,
+  detailStrength: 1.0,
+  marchSteps: 84,
+  lightSteps: 6,
+  exposureBiasEv: 0.0,
+  groundAlbedo: Object.freeze([0.095, 0.115, 0.092] as const),
+});
+
+export const localCloudPresets: Readonly<Record<LocalCloudPresetId, Partial<LocalCloudSettings>>> =
+  Object.freeze({
+    fair: Object.freeze({
+      coverage: 0.44,
+      baseAltitudeMetres: 1050,
+      layerDepthMetres: 1220,
+      horizontalScale: 2.2,
+      extinctionScale: 1.0,
+      rainfall: 0.0,
+    }),
+    cloudBank: Object.freeze({
+      coverage: 0.66,
+      baseAltitudeMetres: 950,
+      layerDepthMetres: 1320,
+      horizontalScale: 2.45,
+      extinctionScale: 1.0,
+      rainfall: 0.0,
+    }),
+    evening: Object.freeze({
+      coverage: 0.62,
+      baseAltitudeMetres: 1020,
+      layerDepthMetres: 1240,
+      horizontalScale: 2.3,
+      extinctionScale: 1.0,
+      rainfall: 0.0,
+    }),
+    weatherFront: Object.freeze({
+      coverage: 0.56,
+      baseAltitudeMetres: 920,
+      layerDepthMetres: 1480,
+      horizontalScale: 2.4,
+      extinctionScale: 1.05,
+      rainfall: 0.0,
+    }),
+    congestus: Object.freeze({
+      coverage: 0.54,
+      baseAltitudeMetres: 900,
+      layerDepthMetres: 3200,
+      horizontalScale: 3.15,
+      extinctionScale: 1.08,
+      rainfall: 0.0,
+    }),
+    overcast: Object.freeze({
+      coverage: 0.88,
+      baseAltitudeMetres: 850,
+      layerDepthMetres: 1280,
+      horizontalScale: 2.55,
+      extinctionScale: 1.0,
+      rainfall: 0.15,
+    }),
+  });
+
+function clampFinite(value: unknown, fallback: number, min: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.max(min, Math.min(max, value));
+}
+
+export function normalizeLocalCloudSettings(
+  patch: Partial<LocalCloudSettings> | undefined,
+  base: LocalCloudSettings = defaultLocalCloudSettings
+): LocalCloudSettings {
+  if (!patch) {
+    return base;
+  }
+  const groundAlbedo =
+    Array.isArray(patch.groundAlbedo) &&
+    patch.groundAlbedo.length === 3 &&
+    patch.groundAlbedo.every((v) => typeof v === 'number' && Number.isFinite(v))
+      ? Object.freeze([
+          Math.max(0.01, Math.min(1.0, patch.groundAlbedo[0]!)),
+          Math.max(0.01, Math.min(1.0, patch.groundAlbedo[1]!)),
+          Math.max(0.01, Math.min(1.0, patch.groundAlbedo[2]!)),
+        ] as const)
+      : base.groundAlbedo;
+
+  return Object.freeze({
+    coverage: clampFinite(patch.coverage, base.coverage, 0.0, 1.0),
+    baseAltitudeMetres: clampFinite(patch.baseAltitudeMetres, base.baseAltitudeMetres, 250, 4500),
+    layerDepthMetres: clampFinite(patch.layerDepthMetres, base.layerDepthMetres, 250, 4000),
+    horizontalScale: clampFinite(patch.horizontalScale, base.horizontalScale, 0.75, 6.0),
+    extinctionScale: clampFinite(patch.extinctionScale, base.extinctionScale, 0.2, 3.0),
+    windSpeedMetresPerSecond: clampFinite(
+      patch.windSpeedMetresPerSecond,
+      base.windSpeedMetresPerSecond,
+      0,
+      60
+    ),
+    windAzimuthDeg:
+      (((clampFinite(patch.windAzimuthDeg, base.windAzimuthDeg, -3600, 3600) % 360) + 360) % 360),
+    rainfall: clampFinite(patch.rainfall, base.rainfall, 0.0, 1.0),
+    snowfall: clampFinite(patch.snowfall, base.snowfall, 0.0, 1.0),
+    detailStrength: clampFinite(patch.detailStrength, base.detailStrength, 0.0, 1.0),
+    marchSteps: Math.round(clampFinite(patch.marchSteps, base.marchSteps, 32, 128)),
+    lightSteps: Math.round(clampFinite(patch.lightSteps, base.lightSteps, 2, 6)),
+    exposureBiasEv: clampFinite(patch.exposureBiasEv, base.exposureBiasEv, -4.0, 4.0),
+    groundAlbedo,
+  });
+}

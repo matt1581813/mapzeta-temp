@@ -1,0 +1,206 @@
+import {
+  defaultLocalCloudSettings,
+  type LocalCloudPresetId,
+  type LocalCloudSettings,
+} from '../../src/render/features/volume/localClouds/LocalCloudSettings.js';
+
+const stage = document.getElementById('stage') as HTMLCanvasElement;
+const hud = document.getElementById('hud') as HTMLDivElement;
+const panel = document.getElementById('panel') as HTMLDivElement;
+const params = new URLSearchParams(location.search);
+if (params.get('hud') === '0') {
+  panel.classList.add('hidden');
+}
+
+const dpr = Math.min(2, window.devicePixelRatio || 1);
+const initW = Math.max(1, Math.round(window.innerWidth * dpr));
+const initH = Math.max(1, Math.round(window.innerHeight * dpr));
+stage.width = initW;
+stage.height = initH;
+
+const worker = new Worker('/build/sceneWorker.js', { type: 'module' });
+const offscreen = stage.transferControlToOffscreen();
+
+let nextId = 1;
+const pending = new Map<number, (data: unknown) => void>();
+let resolveReady!: (data: unknown) => void;
+const readyPromise = new Promise<unknown>((r) => {
+  resolveReady = r;
+});
+
+function callWorker(msg: Record<string, unknown>): Promise<unknown> {
+  const id = nextId++;
+  return new Promise((resolve) => {
+    pending.set(id, resolve);
+    worker.postMessage({ ...msg, id });
+  });
+}
+
+let curCamera = { altitude: 80, headingDeg: 150, pitchDeg: 18, fovDeg: 54, anchorEastMetres: 0, anchorNorthMetres: 0 };
+let curSun = { elevationDeg: 36, azimuthDeg: 118 };
+let curSettings: LocalCloudSettings = defaultLocalCloudSettings;
+
+worker.addEventListener('message', (ev: MessageEvent) => {
+  const m = ev.data;
+  if (!m || typeof m !== 'object') {
+    return;
+  }
+  if (m.type === 'ready') {
+    resolveReady(m);
+    hud.textContent = `LocalCloud | Native Atmo + AllWeatherJS | ${m.adapter} | startup ${m.startupMs.toFixed(0)}ms`;
+  } else if (m.type === 'telemetry') {
+    const t = m.timing;
+    hud.textContent =
+      `LocalCloud | Native Atmo + AllWeatherJS | cov ${m.settings.coverage.toFixed(2)} | ` +
+      `sun ${m.sun.elevationDeg.toFixed(1)}° | ${m.width}×${m.height} | ` +
+      `march ${t.cloudMarchMs.toFixed(2)}ms · atmo ${t.atmoMs.toFixed(2)}ms · total ${t.totalMs.toFixed(2)}ms`;
+  } else if (m.type === 'gpuError' || m.type === 'fatal') {
+    console.error('[LocalCloudLab]', m.message);
+    hud.textContent = `ERROR: ${m.message}`;
+  } else if (m.id !== undefined && pending.has(m.id)) {
+    const fn = pending.get(m.id)!;
+    pending.delete(m.id);
+    fn(m);
+  }
+});
+
+worker.postMessage({ type: 'init', canvas: offscreen, width: initW, height: initH }, [offscreen]);
+
+window.addEventListener('resize', () => {
+  const w = Math.max(1, Math.round(window.innerWidth * dpr));
+  const h = Math.max(1, Math.round(window.innerHeight * dpr));
+  worker.postMessage({ type: 'resize', width: w, height: h });
+});
+
+// Drag to look around
+let dragging = false;
+let lastX = 0;
+let lastY = 0;
+stage.addEventListener('pointerdown', (e) => {
+  dragging = true;
+  lastX = e.clientX;
+  lastY = e.clientY;
+  stage.setPointerCapture(e.pointerId);
+});
+stage.addEventListener('pointermove', (e) => {
+  if (!dragging) {
+    return;
+  }
+  const dx = e.clientX - lastX;
+  const dy = e.clientY - lastY;
+  lastX = e.clientX;
+  lastY = e.clientY;
+  curCamera = {
+    ...curCamera,
+    headingDeg: (curCamera.headingDeg - dx * 0.22 + 360) % 360,
+    pitchDeg: Math.max(-85, Math.min(85, curCamera.pitchDeg + dy * 0.22)),
+  };
+  worker.postMessage({ type: 'setCamera', camera: curCamera, cut: false });
+});
+stage.addEventListener('pointerup', () => {
+  dragging = false;
+});
+
+// UI controls
+const presetsEl = document.getElementById('presets')!;
+(['fair', 'cloudBank', 'evening', 'weatherFront', 'congestus', 'overcast'] as LocalCloudPresetId[]).forEach((p) => {
+  const btn = document.createElement('button');
+  btn.textContent = p;
+  btn.onclick = () => void callWorker({ type: 'setPreset', preset: p });
+  presetsEl.appendChild(btn);
+});
+const timesEl = document.getElementById('times')!;
+[
+  { label: 'Noon 62°', elevationDeg: 62, azimuthDeg: 145 },
+  { label: 'Morning 32°', elevationDeg: 32, azimuthDeg: 112 },
+  { label: 'Golden 8°', elevationDeg: 8, azimuthDeg: 258 },
+  { label: 'Sunset 3°', elevationDeg: 3, azimuthDeg: 150 },
+].forEach((t) => {
+  const btn = document.createElement('button');
+  btn.textContent = t.label;
+  btn.onclick = () => {
+    curSun = { elevationDeg: t.elevationDeg, azimuthDeg: t.azimuthDeg };
+    void callWorker({ type: 'setSun', sun: curSun });
+  };
+  timesEl.appendChild(btn);
+});
+const camsEl = document.getElementById('cameras')!;
+[
+  { label: 'Ground Up', altitude: 80, headingDeg: 150, pitchDeg: 18, fovDeg: 54 },
+  { label: 'Flight 2.5km', altitude: 2500, headingDeg: 155, pitchDeg: -6, fovDeg: 54 },
+  { label: 'Aerial 12km', altitude: 12000, headingDeg: 148, pitchDeg: -42, fovDeg: 58 },
+].forEach((c) => {
+  const btn = document.createElement('button');
+  btn.textContent = c.label;
+  btn.onclick = () => {
+    curCamera = { ...curCamera, ...c };
+    void callWorker({ type: 'setCamera', camera: curCamera, cut: true });
+  };
+  camsEl.appendChild(btn);
+});
+
+const bindSlider = (id: string, valId: string, fmt: (v: number) => string, onChange: (v: number) => void) => {
+  const el = document.getElementById(id) as HTMLInputElement;
+  const valEl = document.getElementById(valId)!;
+  el.oninput = () => {
+    const v = Number(el.value);
+    valEl.textContent = fmt(v);
+    onChange(v);
+  };
+};
+bindSlider('sCov', 'vCov', (v) => v.toFixed(2), (v) => {
+  curSettings = { ...curSettings, coverage: v };
+  void callWorker({ type: 'setSettings', patch: { coverage: v } });
+});
+bindSlider('sBase', 'vBase', (v) => String(Math.round(v)), (v) => {
+  curSettings = { ...curSettings, baseAltitudeMetres: v };
+  void callWorker({ type: 'setSettings', patch: { baseAltitudeMetres: v } });
+});
+bindSlider('sDepth', 'vDepth', (v) => String(Math.round(v)), (v) => {
+  curSettings = { ...curSettings, layerDepthMetres: v };
+  void callWorker({ type: 'setSettings', patch: { layerDepthMetres: v } });
+});
+bindSlider('sScale', 'vScale', (v) => v.toFixed(1), (v) => {
+  curSettings = { ...curSettings, horizontalScale: v };
+  void callWorker({ type: 'setSettings', patch: { horizontalScale: v } });
+});
+bindSlider('sElev', 'vElev', (v) => `${Math.round(v)}°`, (v) => {
+  curSun = { ...curSun, elevationDeg: v };
+  void callWorker({ type: 'setSun', sun: curSun });
+});
+bindSlider('sEv', 'vEv', (v) => v.toFixed(1), (v) => {
+  curSettings = { ...curSettings, exposureBiasEv: v };
+  void callWorker({ type: 'setSettings', patch: { exposureBiasEv: v } });
+});
+
+declare global {
+  interface Window {
+    localCloudLab: {
+      ready: () => Promise<unknown>;
+      setSettings: (patch: Partial<LocalCloudSettings>) => Promise<unknown>;
+      setPreset: (preset: LocalCloudPresetId) => Promise<unknown>;
+      setCamera: (camera: Partial<typeof curCamera>, cut?: boolean) => Promise<unknown>;
+      setSun: (sun: Partial<typeof curSun>) => Promise<unknown>;
+      setTimeSec: (timeSec: number, paused?: boolean) => Promise<unknown>;
+      waitFrames: (count?: number) => Promise<unknown>;
+      inspect: () => Promise<unknown>;
+    };
+  }
+}
+
+window.localCloudLab = {
+  ready: () => readyPromise,
+  setSettings: (patch) => callWorker({ type: 'setSettings', patch }),
+  setPreset: (preset) => callWorker({ type: 'setPreset', preset }),
+  setCamera: (camera, cut = true) => {
+    curCamera = { ...curCamera, ...camera };
+    return callWorker({ type: 'setCamera', camera: curCamera, cut });
+  },
+  setSun: (sun) => {
+    curSun = { ...curSun, ...sun };
+    return callWorker({ type: 'setSun', sun: curSun });
+  },
+  setTimeSec: (timeSec, paused = true) => callWorker({ type: 'setTimeSec', timeSec, paused }),
+  waitFrames: (count = 16) => callWorker({ type: 'waitFrames', count }),
+  inspect: () => callWorker({ type: 'inspect' }),
+};
