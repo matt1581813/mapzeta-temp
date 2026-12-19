@@ -338,7 +338,10 @@ fn ucShellApplyGlobalOvercast(
   }
   let optRef = select(1.48, 1.32, isIce);
   let optFrac = clamp(globalHydroOpt / optRef, 0.0, 1.0);
-  var tau = tauIn * mix(select(0.68, 0.72, isIce), 1.28, optFrac);
+  // Smoothly attenuate 8-bit 1..3/255 satellite quantization noise so sub-pixel bilinear contours
+  // never snap into hard 90-degree rectilinear cutouts at 35..50 km orbital transition altitudes.
+  let covFade = smoothstep(0.002, 0.045, cov);
+  var tau = tauIn * mix(select(0.68, 0.72, isIce), 1.28, optFrac) * covFade;
   if (!allowSheetBase || macroEnv <= 0.002) {
     return tau;
   }
@@ -1004,7 +1007,8 @@ fn ucShellMarchVolumeSegment(
   let gMid = ucShellGlobalFetch(midUp, shell.geom.y, isIce);
   let globalDriven = uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5;
   let highOrbView = h0 > 22000.0;
-  let covMidEval = max(gMid.x, select(0.0, 0.35, globalDriven));
+  let perStepGlobal = globalDriven && !highOrbView && span > 2600.0;
+  let covMidEval = select(gMid.x, max(gMid.x, 0.35), perStepGlobal);
 
   // Lean 1-to-2-point same-source macro patch split (ZERO 3rd 3x3 lattice fetch!):
   //   - span <= 11 km (all upward/steep/nadir sky): strictly 1 macro fetch at tMid (zero extra GPU cost!).
@@ -1040,7 +1044,7 @@ fn ucShellMarchVolumeSegment(
     macroB = macroA;
   }
   let maxMacroEnv = max(macroA.x, macroB.x);
-  if (!globalDriven && (gMid.x <= 0.002 || maxMacroEnv <= 0.002)) {
+  if (!perStepGlobal && (gMid.x <= 0.002 || maxMacroEnv <= 0.002)) {
     return emptyReq;
   }
 
@@ -1154,7 +1158,6 @@ fn ucShellMarchVolumeSegment(
     lateralW * longChordT
   );
   let extBase = select(1.0, shell.veilCtrl.y, isIce) * horizExtScale;
-  let perStepGlobal = globalDriven && !highOrbView && span > 2600.0;
   // Skip secondary duplicatus sub-layer on Low tier (cuts per-step shell fetches nearly in half at zero visible loss on 1/4-res!).
   let allowSubLayer = !highOrbView && !isLowTier;
   let allowShape3D = !isIce && !farCompact && shape3DW > 0.005;
@@ -1213,8 +1216,9 @@ fn ucShellMarchVolumeSegment(
       }
       // Global weather texture already localizes cloud regions per step -> reuse hoisted macroA instead of
       // re-running the 9-cell ISSR Voronoi lattice every step (saves ~1.4 ms on global-driven lateral views!).
+      let covGate = smoothstep(0.002, 0.075, covStep);
       let driveFill = smoothstep(0.34, 0.76, covStep);
-      let gEnv = mix(max(macroA.x, smoothstep(0.04, 0.42, covStep)), 1.0, driveFill);
+      let gEnv = mix(max(macroA.x, smoothstep(0.04, 0.42, covStep)), 1.0, driveFill) * covGate;
       if (gEnv <= 0.002) {
         continue;
       }

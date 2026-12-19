@@ -20,102 +20,49 @@ import mipBlitCode from '../shaders/unifiedCloudMipBlit.wgsl';
 import detailBakeCode from '../shaders/unifiedCloudDetailBake.wgsl';
 import detailCurlBakeCode from '../shaders/unifiedCloudDetailCurlBake.wgsl';
 import heroBakeCode from '../shaders/unifiedCloudHeroBake.wgsl';
+import nativeNoiseBakeCode from '../shaders/unifiedCloudNativeNoiseBake.wgsl';
 
 export interface CloudBakePipelines {
   readonly mipPipe: GPURenderPipeline;
   readonly stretchBlitPipe: GPURenderPipeline;
   readonly detailBakeLayout: GPUBindGroupLayout;
-  readonly detailBakePipe: GPUComputePipeline;
-  readonly detailCurlBakePipe: GPUComputePipeline;
+  readonly detailBakePipe: GPUComputePipeline | undefined;
+  readonly detailCurlBakePipe: GPUComputePipeline | undefined;
   readonly detailMipLayout: GPUBindGroupLayout;
   readonly detailMipPipe: GPUComputePipeline;
+  readonly nativeBake3dLayout: GPUBindGroupLayout | undefined;
+  readonly nativeDetailCurlLayout: GPUBindGroupLayout | undefined;
+  readonly nativeDisp2dLayout: GPUBindGroupLayout | undefined;
+  readonly nativeWeatherArrayLayout: GPUBindGroupLayout | undefined;
+  readonly nativeGoncharShapePipe: GPUComputePipeline | undefined;
+  readonly nativeTailfinShapePipe: GPUComputePipeline | undefined;
+  readonly nativeDetailStage1Pipe: GPUComputePipeline | undefined;
+  readonly nativeDetailCurlPipe: GPUComputePipeline | undefined;
+  readonly nativeDisp2dPipe: GPUComputePipeline | undefined;
+  readonly nativeWeatherArrayPipe: GPUComputePipeline | undefined;
+  readonly low3dNoise128Pipe: GPUComputePipeline | undefined;
+  readonly heroBakeDensityLayout: GPUBindGroupLayout | undefined;
+  readonly heroBakeDensityPipe: GPUComputePipeline | undefined;
+  readonly heroBakeAoLayout: GPUBindGroupLayout | undefined;
+  readonly heroBakeAoPipe: GPUComputePipeline | undefined;
+}
+
+export interface CloudHeroBakePipelines {
   readonly heroBakeDensityLayout: GPUBindGroupLayout;
   readonly heroBakeDensityPipe: GPUComputePipeline;
   readonly heroBakeAoLayout: GPUBindGroupLayout;
   readonly heroBakeAoPipe: GPUComputePipeline;
 }
 
-/**
- * Compile one-shot startup mip-generation and 3D volume bake pipelines in parallel.
- */
-export function createBakePipelineTasks(
-  dev: GPUDevice,
-  vertexModule: GPUShaderModule,
-  bloomVertexModule: GPUShaderModule,
-  mipLayout: GPUBindGroupLayout
-): Promise<CloudBakePipelines> {
-  const mipModule = dev.createShaderModule({ label: 'ucMipBlit', code: mipBlitCode });
-  const detailBakeModule = dev.createShaderModule({ label: 'ucDetailBake', code: detailBakeCode });
-  const detailCurlBakeModule = dev.createShaderModule({
-    label: 'ucDetailCurlBake',
-    code: detailCurlBakeCode,
-  });
+export interface CloudBakePipelineOptions {
+  readonly needV1DetailBake?: boolean;
+  readonly needNativeBake?: boolean;
+  readonly needLow3dNoiseBake?: boolean;
+  readonly needHeroBake?: boolean;
+}
+
+export function createHeroBakePipelineTasks(dev: GPUDevice): Promise<CloudHeroBakePipelines> {
   const heroBakeModule = dev.createShaderModule({ label: 'ucHeroBake', code: heroBakeCode });
-
-  const mipPipeLayout = dev.createPipelineLayout({ bindGroupLayouts: [mipLayout] });
-  const mipPipePromise = dev.createRenderPipelineAsync({
-    label: 'ucMipBlitPipeline',
-    layout: mipPipeLayout,
-    vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
-    fragment: { module: mipModule, entryPoint: 'ucMipBlitMain', targets: [{ format: 'rgba8unorm' }] },
-    primitive: { topology: 'triangle-list' },
-  });
-  const stretchBlitPipePromise = dev.createRenderPipelineAsync({
-    label: 'ucStretchBlitPipeline',
-    layout: mipPipeLayout,
-    vertex: { module: bloomVertexModule, entryPoint: 'mzFullscreenUvVertexMain' },
-    fragment: { module: mipModule, entryPoint: 'ucStretchBlitMain', targets: [{ format: 'rgba8unorm' }] },
-    primitive: { topology: 'triangle-list' },
-  });
-
-  const detailBakeLayout = dev.createBindGroupLayout({
-    label: 'ucDetailBakeLayout',
-    entries: [
-      {
-        binding: 0,
-        visibility: GPUShaderStage.COMPUTE,
-        texture: { sampleType: 'float', viewDimension: '3d' },
-      },
-      { binding: 1, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
-      {
-        binding: 2,
-        visibility: GPUShaderStage.COMPUTE,
-        storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '3d' },
-      },
-    ],
-  });
-  const detailMipLayout = dev.createBindGroupLayout({
-    label: 'ucDetailMipLayout',
-    entries: [
-      {
-        binding: 3,
-        visibility: GPUShaderStage.COMPUTE,
-        texture: { sampleType: 'float', viewDimension: '3d' },
-      },
-      {
-        binding: 4,
-        visibility: GPUShaderStage.COMPUTE,
-        storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '3d' },
-      },
-    ],
-  });
-  const detailBakePipeLayout = dev.createPipelineLayout({ bindGroupLayouts: [detailBakeLayout] });
-  const detailBakePipePromise = dev.createComputePipelineAsync({
-    label: 'ucDetailBakePipeline',
-    layout: detailBakePipeLayout,
-    compute: { module: detailBakeModule, entryPoint: 'ucBakeDetailVolumeMain' },
-  });
-  const detailCurlBakePipePromise = dev.createComputePipelineAsync({
-    label: 'ucDetailCurlBakePipeline',
-    layout: detailBakePipeLayout,
-    compute: { module: detailCurlBakeModule, entryPoint: 'ucBakeDetailCurlVolumeMain' },
-  });
-  const detailMipPipePromise = dev.createComputePipelineAsync({
-    label: 'ucDetailMipPipeline',
-    layout: dev.createPipelineLayout({ bindGroupLayouts: [detailMipLayout] }),
-    compute: { module: detailBakeModule, entryPoint: 'ucDetailMipDownsampleMain' },
-  });
-
   const heroBakeDensityLayout = dev.createBindGroupLayout({
     label: 'ucHeroBakeDensityLayout',
     entries: [
@@ -169,6 +116,242 @@ export function createBakePipelineTasks(
     layout: dev.createPipelineLayout({ bindGroupLayouts: [heroBakeAoLayout] }),
     compute: { module: heroBakeModule, entryPoint: 'ucHeroBakeAoMain' },
   });
+  return Promise.all([heroBakeDensityPipePromise, heroBakeAoPipePromise]).then(
+    ([heroBakeDensityPipe, heroBakeAoPipe]) => ({
+      heroBakeDensityLayout,
+      heroBakeDensityPipe,
+      heroBakeAoLayout,
+      heroBakeAoPipe,
+    })
+  );
+}
+
+/**
+ * Compile one-shot startup mip-generation and 3D volume bake pipelines in parallel.
+ * Skips unused v1 detail-bake and procedural hero-bake shaders on v2 + external VDB startup.
+ */
+export function createBakePipelineTasks(
+  dev: GPUDevice,
+  vertexModule: GPUShaderModule,
+  bloomVertexModule: GPUShaderModule,
+  mipLayout: GPUBindGroupLayout,
+  options?: CloudBakePipelineOptions
+): Promise<CloudBakePipelines> {
+  const needV1DetailBake = options?.needV1DetailBake === true;
+  const needNativeBake = options?.needNativeBake !== false;
+  const needLow3dNoiseBake = options?.needLow3dNoiseBake === true;
+  const needHeroBake = options?.needHeroBake !== false;
+  const mipModule = dev.createShaderModule({ label: 'ucMipBlit', code: mipBlitCode });
+  const detailBakeModule = dev.createShaderModule({ label: 'ucDetailBake', code: detailBakeCode });
+  const detailCurlBakeModule = !needNativeBake
+    ? dev.createShaderModule({ label: 'ucDetailCurlBake', code: detailCurlBakeCode })
+    : undefined;
+  const nativeNoiseBakeModule =
+    needNativeBake || needLow3dNoiseBake
+      ? dev.createShaderModule({ label: 'ucNativeNoiseBake', code: nativeNoiseBakeCode })
+      : undefined;
+
+  const mipPipeLayout = dev.createPipelineLayout({ bindGroupLayouts: [mipLayout] });
+  const mipPipePromise = dev.createRenderPipelineAsync({
+    label: 'ucMipBlitPipeline',
+    layout: mipPipeLayout,
+    vertex: { module: vertexModule, entryPoint: 'ucVertexMain' },
+    fragment: { module: mipModule, entryPoint: 'ucMipBlitMain', targets: [{ format: 'rgba8unorm' }] },
+    primitive: { topology: 'triangle-list' },
+  });
+  const stretchBlitPipePromise = dev.createRenderPipelineAsync({
+    label: 'ucStretchBlitPipeline',
+    layout: mipPipeLayout,
+    vertex: { module: bloomVertexModule, entryPoint: 'mzFullscreenUvVertexMain' },
+    fragment: { module: mipModule, entryPoint: 'ucStretchBlitMain', targets: [{ format: 'rgba8unorm' }] },
+    primitive: { topology: 'triangle-list' },
+  });
+
+  const detailBakeLayout = dev.createBindGroupLayout({
+    label: 'ucDetailBakeLayout',
+    entries: [
+      {
+        binding: 0,
+        visibility: GPUShaderStage.COMPUTE,
+        texture: { sampleType: 'float', viewDimension: '3d' },
+      },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+      {
+        binding: 2,
+        visibility: GPUShaderStage.COMPUTE,
+        storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '3d' },
+      },
+    ],
+  });
+  const detailMipLayout = dev.createBindGroupLayout({
+    label: 'ucDetailMipLayout',
+    entries: [
+      {
+        binding: 3,
+        visibility: GPUShaderStage.COMPUTE,
+        texture: { sampleType: 'float', viewDimension: '3d' },
+      },
+      {
+        binding: 4,
+        visibility: GPUShaderStage.COMPUTE,
+        storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '3d' },
+      },
+    ],
+  });
+  const detailBakePipeLayout = dev.createPipelineLayout({ bindGroupLayouts: [detailBakeLayout] });
+  const detailBakePipePromise = needV1DetailBake
+    ? dev.createComputePipelineAsync({
+        label: 'ucDetailBakePipeline',
+        layout: detailBakePipeLayout,
+        compute: { module: detailBakeModule, entryPoint: 'ucBakeDetailVolumeMain' },
+      })
+    : Promise.resolve(undefined);
+  const detailCurlBakePipePromise =
+    detailCurlBakeModule !== undefined
+      ? dev.createComputePipelineAsync({
+          label: 'ucDetailCurlBakePipeline',
+          layout: detailBakePipeLayout,
+          compute: { module: detailCurlBakeModule, entryPoint: 'ucBakeDetailCurlVolumeMain' },
+        })
+      : Promise.resolve(undefined);
+  const detailMipPipePromise = dev.createComputePipelineAsync({
+    label: 'ucDetailMipPipeline',
+    layout: dev.createPipelineLayout({ bindGroupLayouts: [detailMipLayout] }),
+    compute: { module: detailBakeModule, entryPoint: 'ucDetailMipDownsampleMain' },
+  });
+
+  const nativeBake3dLayout =
+    needNativeBake || needLow3dNoiseBake
+      ? dev.createBindGroupLayout({
+          label: 'ucNativeBake3dLayout',
+          entries: [
+            {
+              binding: 0,
+              visibility: GPUShaderStage.COMPUTE,
+              storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '3d' },
+            },
+          ],
+        })
+      : undefined;
+  const nativeDetailCurlLayout = needNativeBake
+    ? dev.createBindGroupLayout({
+        label: 'ucNativeDetailCurlLayout',
+        entries: [
+          {
+            binding: 0,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '3d' },
+          },
+          {
+            binding: 2,
+            visibility: GPUShaderStage.COMPUTE,
+            texture: { sampleType: 'float', viewDimension: '3d' },
+          },
+          { binding: 4, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+        ],
+      })
+    : undefined;
+  const nativeDisp2dLayout = needNativeBake
+    ? dev.createBindGroupLayout({
+        label: 'ucNativeDisp2dLayout',
+        entries: [
+          {
+            binding: 5,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d' },
+          },
+        ],
+      })
+    : undefined;
+  const nativeWeatherArrayLayout = needNativeBake
+    ? dev.createBindGroupLayout({
+        label: 'ucNativeWeatherArrayLayout',
+        entries: [
+          {
+            binding: 1,
+            visibility: GPUShaderStage.COMPUTE,
+            storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d-array' },
+          },
+          {
+            binding: 3,
+            visibility: GPUShaderStage.COMPUTE,
+            texture: { sampleType: 'float', viewDimension: '2d' },
+          },
+          { binding: 4, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+        ],
+      })
+    : undefined;
+  const native3dPipeLayout = nativeBake3dLayout
+    ? dev.createPipelineLayout({ bindGroupLayouts: [nativeBake3dLayout] })
+    : undefined;
+  const nativeDetailCurlPipeLayout = nativeDetailCurlLayout
+    ? dev.createPipelineLayout({ bindGroupLayouts: [nativeDetailCurlLayout] })
+    : undefined;
+  const nativeDisp2dPipeLayout = nativeDisp2dLayout
+    ? dev.createPipelineLayout({ bindGroupLayouts: [nativeDisp2dLayout] })
+    : undefined;
+  const nativeWeatherArrayPipeLayout = nativeWeatherArrayLayout
+    ? dev.createPipelineLayout({ bindGroupLayouts: [nativeWeatherArrayLayout] })
+    : undefined;
+
+  const nativeGoncharShapePipePromise =
+    nativeNoiseBakeModule && native3dPipeLayout
+      ? dev.createComputePipelineAsync({
+          label: 'ucNativeGoncharShape96Pipeline',
+          layout: native3dPipeLayout,
+          compute: { module: nativeNoiseBakeModule, entryPoint: 'ucBakeNativeGoncharShape96Main' },
+        })
+      : Promise.resolve(undefined);
+  const nativeTailfinShapePipePromise =
+    nativeNoiseBakeModule && native3dPipeLayout
+      ? dev.createComputePipelineAsync({
+          label: 'ucNativeTailfinShape96Pipeline',
+          layout: native3dPipeLayout,
+          compute: { module: nativeNoiseBakeModule, entryPoint: 'ucBakeNativeTailfinShape96Main' },
+        })
+      : Promise.resolve(undefined);
+  const nativeDetailStage1PipePromise =
+    nativeNoiseBakeModule && native3dPipeLayout
+      ? dev.createComputePipelineAsync({
+          label: 'ucNativeDetailStage1Pipeline',
+          layout: native3dPipeLayout,
+          compute: { module: nativeNoiseBakeModule, entryPoint: 'ucBakeNativeDetailStage1Main' },
+        })
+      : Promise.resolve(undefined);
+  const nativeDetailCurlPipePromise =
+    nativeNoiseBakeModule && nativeDetailCurlPipeLayout
+      ? dev.createComputePipelineAsync({
+          label: 'ucNativeDetailCurl64Pipeline',
+          layout: nativeDetailCurlPipeLayout,
+          compute: { module: nativeNoiseBakeModule, entryPoint: 'ucBakeNativeDetailCurl64Main' },
+        })
+      : Promise.resolve(undefined);
+  const nativeDisp2dPipePromise =
+    nativeNoiseBakeModule && nativeDisp2dPipeLayout
+      ? dev.createComputePipelineAsync({
+          label: 'ucNativeDisp2dPipeline',
+          layout: nativeDisp2dPipeLayout,
+          compute: { module: nativeNoiseBakeModule, entryPoint: 'ucBakeNativeDisp2dMain' },
+        })
+      : Promise.resolve(undefined);
+  const nativeWeatherArrayPipePromise =
+    nativeNoiseBakeModule && nativeWeatherArrayPipeLayout
+      ? dev.createComputePipelineAsync({
+          label: 'ucNativeWeatherArrayPipeline',
+          layout: nativeWeatherArrayPipeLayout,
+          compute: { module: nativeNoiseBakeModule, entryPoint: 'ucBakeNativeWeatherArrayMain' },
+        })
+      : Promise.resolve(undefined);
+  const low3dNoise128PipePromise =
+    needLow3dNoiseBake && nativeNoiseBakeModule && native3dPipeLayout
+      ? dev.createComputePipelineAsync({
+          label: 'ucLow3dNoise128Pipeline',
+          layout: native3dPipeLayout,
+          compute: { module: nativeNoiseBakeModule, entryPoint: 'ucBakeLow3dNoise128Main' },
+        })
+      : Promise.resolve(undefined);
+
+  const heroBakePromise = needHeroBake ? createHeroBakePipelineTasks(dev) : Promise.resolve(undefined);
 
   return Promise.all([
     mipPipePromise,
@@ -176,8 +359,14 @@ export function createBakePipelineTasks(
     detailBakePipePromise,
     detailCurlBakePipePromise,
     detailMipPipePromise,
-    heroBakeDensityPipePromise,
-    heroBakeAoPipePromise,
+    nativeGoncharShapePipePromise,
+    nativeTailfinShapePipePromise,
+    nativeDetailStage1PipePromise,
+    nativeDetailCurlPipePromise,
+    nativeDisp2dPipePromise,
+    nativeWeatherArrayPipePromise,
+    low3dNoise128PipePromise,
+    heroBakePromise,
   ]).then(
     ([
       mipPipe,
@@ -185,8 +374,14 @@ export function createBakePipelineTasks(
       detailBakePipe,
       detailCurlBakePipe,
       detailMipPipe,
-      heroBakeDensityPipe,
-      heroBakeAoPipe,
+      nativeGoncharShapePipe,
+      nativeTailfinShapePipe,
+      nativeDetailStage1Pipe,
+      nativeDetailCurlPipe,
+      nativeDisp2dPipe,
+      nativeWeatherArrayPipe,
+      low3dNoise128Pipe,
+      heroBake,
     ]) => ({
       mipPipe,
       stretchBlitPipe,
@@ -195,12 +390,75 @@ export function createBakePipelineTasks(
       detailCurlBakePipe,
       detailMipLayout,
       detailMipPipe,
-      heroBakeDensityLayout,
-      heroBakeDensityPipe,
-      heroBakeAoLayout,
-      heroBakeAoPipe,
+      nativeBake3dLayout,
+      nativeDetailCurlLayout,
+      nativeDisp2dLayout,
+      nativeWeatherArrayLayout,
+      nativeGoncharShapePipe,
+      nativeTailfinShapePipe,
+      nativeDetailStage1Pipe,
+      nativeDetailCurlPipe,
+      nativeDisp2dPipe,
+      nativeWeatherArrayPipe,
+      low3dNoise128Pipe,
+      heroBakeDensityLayout: heroBake?.heroBakeDensityLayout,
+      heroBakeDensityPipe: heroBake?.heroBakeDensityPipe,
+      heroBakeAoLayout: heroBake?.heroBakeAoLayout,
+      heroBakeAoPipe: heroBake?.heroBakeAoPipe,
     })
   );
+}
+
+/**
+ * Bake the dedicated 128^3 RGBA8 tileable low3d volumetric detail texture on GPU
+ * (R = convex inverted Perlin-Worley billow, G = fine convex micro-billow,
+ *  B = curl-advected wispy Perlin fBm, A = fine wispy breakup) with 5 mip levels.
+ */
+export function bakeLow3dNoise128(
+  dev: GPUDevice,
+  trackTexture: (desc: GPUTextureDescriptor) => GPUTexture,
+  bake: CloudBakePipelines
+): GPUTexture {
+  const dstTex = trackTexture({
+    label: 'ucLow3dNoise128',
+    size: [128, 128, 128],
+    mipLevelCount: 5,
+    dimension: '3d',
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+  });
+  const mips = [0, 1, 2, 3, 4].map((level) =>
+    dstTex.createView({ dimension: '3d', baseMipLevel: level, mipLevelCount: 1 })
+  );
+  const enc = dev.createCommandEncoder({ label: 'ucBakeLow3dNoise128' });
+  const bakeGroup = dev.createBindGroup({
+    layout: bake.nativeBake3dLayout!,
+    entries: [{ binding: 0, resource: mips[0]! }],
+  });
+  const pass0 = enc.beginComputePass({ label: 'ucLow3dNoise128BakePass' });
+  pass0.setPipeline(bake.low3dNoise128Pipe!);
+  pass0.setBindGroup(0, bakeGroup);
+  pass0.dispatchWorkgroups(32, 32, 32);
+  pass0.end();
+
+  for (let level = 1; level <= 4; level++) {
+    const dim = 128 >> level;
+    const wg = Math.max(1, dim >> 2);
+    const mipGroup = dev.createBindGroup({
+      layout: bake.detailMipLayout,
+      entries: [
+        { binding: 3, resource: mips[level - 1]! },
+        { binding: 4, resource: mips[level]! },
+      ],
+    });
+    const mipPass = enc.beginComputePass({ label: `ucLow3dNoise128Mip${level}` });
+    mipPass.setPipeline(bake.detailMipPipe);
+    mipPass.setBindGroup(0, mipGroup);
+    mipPass.dispatchWorkgroups(wg, wg, wg);
+    mipPass.end();
+  }
+  dev.queue.submit([enc.finish()]);
+  return dstTex;
 }
 
 export function bakeDetailVolume64(
@@ -280,6 +538,210 @@ export function bakeDetailVolume64(
     srcTex.destroy();
   });
   return dstTex;
+}
+
+/**
+ * Bake all native MapZeta volumetric cloud noise & synoptic weather textures strictly on GPU
+ * (zero external three-geospatial noise/weather assets):
+ *   - goncharShapeTex: 96^3 rgba8unorm (4 mips) exact clouds.gonchar.ai Perlin + linear inverted Worley volume
+ *   - tailfinShapeTex: 96^3 rgba8unorm (4 mips) exact felixpy/tailfin Perlin-Worley macro volume
+ *   - detailTex: 64^3 rgba8unorm (3 mips) exact Tailfin curl-advected billows (R) + discrete 3D curl (GBA)
+ *   - localWeatherArrayTex: 512^2 x 3 rgba8unorm (10 mips: Slice 0 Tailfin weather, Slice 1 Gonchar 6-oct disp, Slice 2 Gonchar climate)
+ */
+export function bakeNativeCloudTextures(
+  dev: GPUDevice,
+  trackTexture: (desc: GPUTextureDescriptor) => GPUTexture,
+  repeatSampler: GPUSampler,
+  bake: CloudBakePipelines
+): {
+  readonly goncharShapeTex: GPUTexture;
+  readonly tailfinShapeTex: GPUTexture;
+  readonly detailTex: GPUTexture;
+  readonly localWeatherArrayTex: GPUTexture;
+} {
+  const goncharShapeTex = trackTexture({
+    label: 'ucNativeGoncharShape96',
+    size: [96, 96, 96],
+    mipLevelCount: 4,
+    dimension: '3d',
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+  });
+  const tailfinShapeTex = trackTexture({
+    label: 'ucNativeTailfinShape96',
+    size: [96, 96, 96],
+    mipLevelCount: 4,
+    dimension: '3d',
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+  });
+  const detailStage1Tmp = dev.createTexture({
+    label: 'ucNativeDetailStage1Tmp',
+    size: [64, 64, 64],
+    dimension: '3d',
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+  });
+  const detailTex = trackTexture({
+    label: 'ucNativeDetailCurl64',
+    size: [64, 64, 64],
+    mipLevelCount: 3,
+    dimension: '3d',
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+  });
+  const disp2dTmp = dev.createTexture({
+    label: 'ucNativeDisp2dTmp',
+    size: [512, 512, 1],
+    dimension: '2d',
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+  });
+  const localWeatherArrayTex = trackTexture({
+    label: 'ucNativeLocalWeatherArray',
+    size: [512, 512, 3],
+    mipLevelCount: 10,
+    dimension: '2d',
+    format: 'rgba8unorm',
+    usage:
+      GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+  });
+
+  const goncharMips = [0, 1, 2, 3].map((level) =>
+    goncharShapeTex.createView({ dimension: '3d', baseMipLevel: level, mipLevelCount: 1 })
+  );
+  const tailfinMips = [0, 1, 2, 3].map((level) =>
+    tailfinShapeTex.createView({ dimension: '3d', baseMipLevel: level, mipLevelCount: 1 })
+  );
+  const detailMips = [0, 1, 2].map((level) =>
+    detailTex.createView({ dimension: '3d', baseMipLevel: level, mipLevelCount: 1 })
+  );
+  const detailStage1View = detailStage1Tmp.createView({ dimension: '3d' });
+  const disp2dView = disp2dTmp.createView({ dimension: '2d' });
+  const weatherMip0View = localWeatherArrayTex.createView({
+    dimension: '2d-array',
+    baseArrayLayer: 0,
+    arrayLayerCount: 3,
+    baseMipLevel: 0,
+    mipLevelCount: 1,
+  });
+
+  const goncharGroup = dev.createBindGroup({
+    layout: bake.nativeBake3dLayout!,
+    entries: [{ binding: 0, resource: goncharMips[0]! }],
+  });
+  const tailfinGroup = dev.createBindGroup({
+    layout: bake.nativeBake3dLayout!,
+    entries: [{ binding: 0, resource: tailfinMips[0]! }],
+  });
+  const detailStage1Group = dev.createBindGroup({
+    layout: bake.nativeBake3dLayout!,
+    entries: [{ binding: 0, resource: detailStage1View }],
+  });
+  const detailCurlGroup = dev.createBindGroup({
+    layout: bake.nativeDetailCurlLayout!,
+    entries: [
+      { binding: 0, resource: detailMips[0]! },
+      { binding: 2, resource: detailStage1View },
+      { binding: 4, resource: repeatSampler },
+    ],
+  });
+  const disp2dGroup = dev.createBindGroup({
+    layout: bake.nativeDisp2dLayout!,
+    entries: [{ binding: 5, resource: disp2dView }],
+  });
+  const weatherArrayGroup = dev.createBindGroup({
+    layout: bake.nativeWeatherArrayLayout!,
+    entries: [
+      { binding: 1, resource: weatherMip0View },
+      { binding: 3, resource: disp2dView },
+      { binding: 4, resource: repeatSampler },
+    ],
+  });
+  const makeMipGroup = (src: GPUTextureView, dst: GPUTextureView): GPUBindGroup =>
+    dev.createBindGroup({
+      layout: bake.detailMipLayout,
+      entries: [
+        { binding: 3, resource: src },
+        { binding: 4, resource: dst },
+      ],
+    });
+
+  const enc = dev.createCommandEncoder({ label: 'ucBakeNativeCloudTextures' });
+
+  const passGonchar = enc.beginComputePass({ label: 'ucNativeGonchar96Pass' });
+  passGonchar.setPipeline(bake.nativeGoncharShapePipe!);
+  passGonchar.setBindGroup(0, goncharGroup);
+  passGonchar.dispatchWorkgroups(24, 24, 24);
+  passGonchar.end();
+  for (const [lvl, wg] of [
+    [1, 12],
+    [2, 6],
+    [3, 3],
+  ] as const) {
+    const p = enc.beginComputePass({ label: `ucNativeGoncharMip${lvl}Pass` });
+    p.setPipeline(bake.detailMipPipe);
+    p.setBindGroup(0, makeMipGroup(goncharMips[lvl - 1]!, goncharMips[lvl]!));
+    p.dispatchWorkgroups(wg, wg, wg);
+    p.end();
+  }
+
+  const passTailfin = enc.beginComputePass({ label: 'ucNativeTailfin96Pass' });
+  passTailfin.setPipeline(bake.nativeTailfinShapePipe!);
+  passTailfin.setBindGroup(0, tailfinGroup);
+  passTailfin.dispatchWorkgroups(24, 24, 24);
+  passTailfin.end();
+  for (const [lvl, wg] of [
+    [1, 12],
+    [2, 6],
+    [3, 3],
+  ] as const) {
+    const p = enc.beginComputePass({ label: `ucNativeTailfinMip${lvl}Pass` });
+    p.setPipeline(bake.detailMipPipe);
+    p.setBindGroup(0, makeMipGroup(tailfinMips[lvl - 1]!, tailfinMips[lvl]!));
+    p.dispatchWorkgroups(wg, wg, wg);
+    p.end();
+  }
+
+  const passDet1 = enc.beginComputePass({ label: 'ucNativeDetailStage1Pass' });
+  passDet1.setPipeline(bake.nativeDetailStage1Pipe!);
+  passDet1.setBindGroup(0, detailStage1Group);
+  passDet1.dispatchWorkgroups(16, 16, 16);
+  passDet1.end();
+  const passDet2 = enc.beginComputePass({ label: 'ucNativeDetailCurl64Pass' });
+  passDet2.setPipeline(bake.nativeDetailCurlPipe!);
+  passDet2.setBindGroup(0, detailCurlGroup);
+  passDet2.dispatchWorkgroups(16, 16, 16);
+  passDet2.end();
+  for (const [lvl, wg] of [
+    [1, 8],
+    [2, 4],
+  ] as const) {
+    const p = enc.beginComputePass({ label: `ucNativeDetailMip${lvl}Pass` });
+    p.setPipeline(bake.detailMipPipe);
+    p.setBindGroup(0, makeMipGroup(detailMips[lvl - 1]!, detailMips[lvl]!));
+    p.dispatchWorkgroups(wg, wg, wg);
+    p.end();
+  }
+
+  const passDisp = enc.beginComputePass({ label: 'ucNativeDisp2d512Pass' });
+  passDisp.setPipeline(bake.nativeDisp2dPipe!);
+  passDisp.setBindGroup(0, disp2dGroup);
+  passDisp.dispatchWorkgroups(64, 64, 1);
+  passDisp.end();
+
+  const passWeather = enc.beginComputePass({ label: 'ucNativeWeatherArray512Pass' });
+  passWeather.setPipeline(bake.nativeWeatherArrayPipe!);
+  passWeather.setBindGroup(0, weatherArrayGroup);
+  passWeather.dispatchWorkgroups(64, 64, 1);
+  passWeather.end();
+
+  dev.queue.submit([enc.finish()]);
+  void dev.queue.onSubmittedWorkDone().then(() => {
+    detailStage1Tmp.destroy();
+    disp2dTmp.destroy();
+  });
+  return { goncharShapeTex, tailfinShapeTex, detailTex, localWeatherArrayTex };
 }
 
 /**

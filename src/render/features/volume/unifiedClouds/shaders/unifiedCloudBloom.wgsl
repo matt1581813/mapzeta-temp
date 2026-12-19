@@ -243,9 +243,15 @@ fn ucPresentToneMapUeFilmic(col: vec3f) -> vec3f {
 @fragment fn ucPresentFragmentMain(in: UcBloomVertOut) -> @location(0) vec4f {
   let px = vec2i(in.pos.xy);
   var exposed = textureLoad(ucBloomSrcTex, px, 0).rgb;
+  let auditMode = uc.shells[0].reserved.z;
+  // Direct diagnostic heatmap output: bypass Bloom & AgX tone mapping so false-color ramps stay exact.
+  if (auditMode > 1.5) {
+    return vec4f(clamp(exposed, vec3f(0.0), vec3f(1.0)), 1.0);
+  }
 
-  // Add physical optical lens glare strictly outside unbiased Teacher MC mode.
-  if (uc.localEast.w <= 0.5) {
+  // Add physical optical lens glare strictly outside Low tier, unbiased Teacher MC, and Cloud-Only audit modes.
+  let isLowTierPresent = uc.phase.z > 2.5 && uc.marchA.x < 56.0;
+  if (!isLowTierPresent && uc.localEast.w <= 0.5 && auditMode < 0.5) {
     let glare = textureSampleLevel(ucBloomGlareTex, ucClampLinear, in.uv, 0.0).rgb;
     let hCamKm = max(0.0, uc.cameraUp.w * 0.001);
     let sunMu = dot(uc.cameraUp.xyz, uc.sunDirLux.xyz);

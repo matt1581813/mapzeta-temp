@@ -51,6 +51,8 @@ export type UnifiedCloudLowRegime =
   | 'stratocumulus'
   | 'cumulusRadiatus'
   | 'stratusOvercast';
+/** Low-cloud volumetric shaping aesthetic: smooth natural flight clouds (Tailfin+Gonchar) vs bold sculpted cauliflower (Tailfin+Cloud-Lab). */
+export type UnifiedCloudShapeStyle = 'natural' | 'sculpted';
 export type UnifiedCloudSunPreset =
   'harborMarine' | 'alpineClear' | 'humidHaze' | 'telephotoHero' | 'crimsonDusk' | 'nordicCrisp';
 export type UnifiedCloudMoonPreset =
@@ -330,11 +332,11 @@ export const unifiedCloudWeatherPresets: Readonly<
       enabled: true,
       lowCloudEnabled: true,
       lowCloudRegime: 'stratusOvercast',
-      coverage: 0.82,
-      densityScale: 0.74,
-      baseAltitudeMetres: 650,
-      topAltitudeMetres: 2350,
-      weatherPeriodMetres: 88000,
+      coverage: 0.84,
+      densityScale: 0.96,
+      baseAltitudeMetres: 720,
+      topAltitudeMetres: 2450,
+      weatherPeriodMetres: 56000,
       vdbBlendWeight: 0.0,
       midCloudEnabled: true,
       midCloudType: 'synopticMid',
@@ -475,50 +477,50 @@ export const unifiedCloudQualitySpecs: Readonly<Record<UnifiedCloudQuality, Unif
   Object.freeze({
     low: Object.freeze({
       id: 'low',
-      label: '低档 (≤1 ms · 4×4)',
+      label: '低档 (4×4)',
       budgetMs: 1.0,
       bayerStride: 4,
       usesTemporalHistory: true,
-      maxMarchSteps: 32,
-      minStepMetres: 96,
-      maxStepMetres: 720,
-      stepGrowth: 0.048,
-      coarseMultiplier: 4.0,
-      shadowTaps: 2,
+      maxMarchSteps: 60,
+      minStepMetres: 60,
+      maxStepMetres: 520,
+      stepGrowth: 0.024,
+      coarseMultiplier: 3.2,
+      shadowTaps: 4,
       fineShadowTaps: 0,
-      detailMaxFootprintMetres: 14,
+      detailMaxFootprintMetres: 22,
       skyProbeEnabled: false,
     }),
     medium: Object.freeze({
       id: 'medium',
-      label: '中档 (≤3 ms · 4×4)',
+      label: '中档 (4×4)',
       budgetMs: 3.0,
       bayerStride: 4,
       usesTemporalHistory: true,
-      maxMarchSteps: 80,
-      minStepMetres: 46,
-      maxStepMetres: 440,
-      stepGrowth: 0.021,
-      coarseMultiplier: 3.05,
-      shadowTaps: 4,
-      fineShadowTaps: 0,
-      detailMaxFootprintMetres: 46,
+      maxMarchSteps: 104,
+      minStepMetres: 36,
+      maxStepMetres: 380,
+      stepGrowth: 0.014,
+      coarseMultiplier: 2.75,
+      shadowTaps: 5,
+      fineShadowTaps: 1,
+      detailMaxFootprintMetres: 52,
       skyProbeEnabled: true,
     }),
     high: Object.freeze({
       id: 'high',
-      label: '高档 (≤5 ms · 2×2)',
+      label: '高档 (2×2 · 母本画质)',
       budgetMs: 5.0,
       bayerStride: 2,
       usesTemporalHistory: true,
-      maxMarchSteps: 76,
-      minStepMetres: 50,
-      maxStepMetres: 460,
-      stepGrowth: 0.026,
-      coarseMultiplier: 3.25,
-      shadowTaps: 5,
-      fineShadowTaps: 0,
-      detailMaxFootprintMetres: 52,
+      maxMarchSteps: 96,
+      minStepMetres: 40,
+      maxStepMetres: 410,
+      stepGrowth: 0.019,
+      coarseMultiplier: 2.9,
+      shadowTaps: 6,
+      fineShadowTaps: 1,
+      detailMaxFootprintMetres: 56,
       skyProbeEnabled: true,
     }),
     reference: Object.freeze({
@@ -590,6 +592,8 @@ export interface UnifiedCloudSettings {
   readonly lowCloudEnabled: boolean;
   /** WMO physical low-cloud organizational regime (small convective cumulus vs. large mesoscale sheets/streets). */
   readonly lowCloudRegime: UnifiedCloudLowRegime;
+  /** Low-cloud 3D signed-field sculpting style ('natural' = Tailfin+Gonchar creamy billows, 'sculpted' = Tailfin+Cloud-Lab bold cauliflower). */
+  readonly cloudShapeStyle: UnifiedCloudShapeStyle;
   /** Toggle for independent WMO mid-level curved-shell clouds (CM: altocumulus 3-7 km). */
   readonly midCloudEnabled: boolean;
   /** Active WMO mid-level (CM) cloud species identifier from `midCloudSpecies`. */
@@ -705,13 +709,14 @@ export const defaultUnifiedCloudSettings: UnifiedCloudSettings = Object.freeze({
   multiScatterGain: 1.0,
   skyAmbientGain: 1.02,
   groundBounceGain: 1.0,
-  vdbBlendWeight: 0.36,
+  vdbBlendWeight: 0.0,
   teacherMaxBounces: 32,
   windSpeedMetresPerSecond: 0.0,
   macroProbabilityOverride: -1.0,
   groundAlbedo: Object.freeze([0.085, 0.115, 0.072] as const),
   lowCloudEnabled: true,
   lowCloudRegime: 'cumulusMediocris',
+  cloudShapeStyle: 'natural',
   midCloudEnabled: true,
   midCloudType: 'synopticMid',
   midCloudAltitudeMetres: 5400,
@@ -802,6 +807,10 @@ export function normalizeUnifiedCloudSettings(
     rawLowRegime === 'stratusOvercast'
       ? rawLowRegime
       : base.lowCloudRegime;
+  const cloudShapeStyle: UnifiedCloudShapeStyle =
+    input.cloudShapeStyle === 'natural' || input.cloudShapeStyle === 'sculpted'
+      ? input.cloudShapeStyle
+      : base.cloudShapeStyle;
   const rawPack = input.highCloudPack as string | undefined;
   const explicitLegacyPack: UnifiedCloudHighPack | undefined =
     rawPack === 'synoptic'
@@ -900,11 +909,6 @@ export function normalizeUnifiedCloudSettings(
         ] as const)
       : base.groundAlbedo;
 
-  const regimeDefaultVdb =
-    lowCloudRegime === 'cumulusMediocris' || lowCloudRegime === 'cumulusCongestus'
-      ? base.vdbBlendWeight
-      : 0.0;
-
   return Object.freeze({
     enabled: typeof input.enabled === 'boolean' ? input.enabled : base.enabled,
     quality,
@@ -926,7 +930,7 @@ export function normalizeUnifiedCloudSettings(
     multiScatterGain: clampNumber(input.multiScatterGain, base.multiScatterGain, 0.2, 2.0),
     skyAmbientGain: clampNumber(input.skyAmbientGain, base.skyAmbientGain, 0.2, 2.5),
     groundBounceGain: clampNumber(input.groundBounceGain, base.groundBounceGain, 0.0, 2.5),
-    vdbBlendWeight: clampNumber(input.vdbBlendWeight, regimeDefaultVdb, 0.0, 1.0),
+    vdbBlendWeight: clampNumber(input.vdbBlendWeight, base.vdbBlendWeight, 0.0, 1.0),
     teacherMaxBounces: Math.round(clampNumber(input.teacherMaxBounces, base.teacherMaxBounces, 1, 64)),
     windSpeedMetresPerSecond: clampNumber(
       input.windSpeedMetresPerSecond,
@@ -944,6 +948,7 @@ export function normalizeUnifiedCloudSettings(
     lowCloudEnabled:
       typeof input.lowCloudEnabled === 'boolean' ? input.lowCloudEnabled : base.lowCloudEnabled,
     lowCloudRegime,
+    cloudShapeStyle,
     midCloudEnabled,
     midCloudType,
     midCloudAltitudeMetres,

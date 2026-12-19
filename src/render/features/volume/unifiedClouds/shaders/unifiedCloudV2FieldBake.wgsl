@@ -159,7 +159,7 @@ fn ucV2FieldBakeMain(@builtin(global_invocation_id) gid: vec3u) {
       // Gentle physical wind-shear tilt: base stays anchored in parent cloud deck while mid/upper turrets lean
       // smoothly ~160..240 m downwind along the world-locked anchor tangent plane without pinching narrow VDB necks.
       let hAboveBase = max(0.0, h - uc.shell.x);
-      let shearM = pow(clamp(hAboveBase / 3000.0, 0.0, 1.35), 1.45) * 210.0;
+      let shearM = pow(clamp(hAboveBase / 3000.0, 0.0, 1.35), 1.45) * 180.0;
       let shearGx = -shearM * 0.80;
       let shearGy = -shearM * 0.60;
       var bestHeroD = 0.0;

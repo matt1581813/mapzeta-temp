@@ -33,6 +33,7 @@ struct UcV2Params {
   lightMeta: vec4f,          // x = nearTapCount (2 or 3), y = detailStrength, z = hasSceneDepth, w = timeSec
   marchCtrl: vec4f,          // x = maxSteps, y = minStepM, z = maxStepM, w = lowTierFlag
   cloudRange: vec4f,         // x = minActiveAltM, y = maxActiveAltM, z = vdbBlend, w = highSunShadowEnable
+  windShift: vec4f,          // xy = continuous sub-voxel wind advection offset in anchor Gnomonic metres
 };
 
 fn ucV2WToHeightM(w: f32, maxAltM: f32) -> f32 {

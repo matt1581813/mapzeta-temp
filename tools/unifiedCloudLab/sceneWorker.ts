@@ -19,11 +19,19 @@ import {
 import {
   UnifiedCloudRenderer,
   type GlobalSynopticCycloneConfig,
+  type Low3DDebugOptions,
+  type UnifiedCloudAssetBundle,
+  type UnifiedCloudAuditViewMode,
   type UnifiedCloudFrameCamera,
   type UnifiedCloudFrameLight,
   type UnifiedCloudHighPackAsset,
   type UnifiedCloudHighPackId,
 } from '../../src/render/features/volume/unifiedClouds/UnifiedCloudRenderer.js';
+import {
+  AUDIT_MOUNTAIN_CAMERA,
+  AuditSceneGeometryRenderer,
+  computeAuditExposureScale,
+} from './auditSceneGeometry.js';
 
 export interface CameraSpec {
   longitude: number;
@@ -250,6 +258,30 @@ let canvas: OffscreenCanvas | undefined;
 let context: GPUCanvasContext | undefined;
 let device: GPUDevice | undefined;
 let renderer: UnifiedCloudRenderer | undefined;
+let sceneRenderer: UnifiedCloudRenderer | undefined;
+let sceneRendererPromise: Promise<void> | undefined;
+let ensureSceneRendererFn: (() => Promise<void>) | undefined;
+let auditSceneGeo: AuditSceneGeometryRenderer | undefined;
+let auditSavedBitmaps: ImageBitmap[] = [];
+let auditModeEnabled = false;
+let auditTemporalEnabled = true;
+let auditGroundShadowEnabled = true;
+let auditViewMode: UnifiedCloudAuditViewMode = 'final';
+/** low3d debug controls from `?low3dDebug=` / `?low3dDetail=` (or `setLow3DDebug`), applied to both renderers. */
+let low3dDebugOptions: Low3DDebugOptions = {};
+let auditGeometryEnabled = false;
+let auditWindMode: '0x' | '1x' | '10x' = '1x';
+let auditSimTimeMs = 0;
+let lastTickWallMs = 0;
+let workerRenderSeq = 0;
+let fpsEma = 60;
+type AuditTrackId = 'none' | 'verticalFlyThrough' | 'orbitAscent' | 'highSpeedYaw';
+let auditTrack: AuditTrackId = 'none';
+let auditTrackPaused = false;
+let auditTrackElapsedSec = 0;
+let auditTrackProgress = 0;
+let effectiveSettingsCache: UnifiedCloudSettings = defaultUnifiedCloudSettings;
+let effectiveSettingsDirty = true;
 let adapterMeta: { vendor: string; architecture: string; device: string; description: string } = {
   vendor: '',
   architecture: '',
@@ -576,6 +608,105 @@ function lateralCameraAt(seconds: number): CameraSpec {
   };
 }
 
+function getEffectiveRenderSettings(): UnifiedCloudSettings {
+  if (!auditModeEnabled) {
+    return settings;
+  }
+  if (!effectiveSettingsDirty) {
+    return effectiveSettingsCache;
+  }
+  effectiveSettingsDirty = false;
+  if (auditWindMode === '0x') {
+    effectiveSettingsCache = normalizeUnifiedCloudSettings(
+      { windSpeedMetresPerSecond: 0, highWindSpeedMetresPerSecond: 0 },
+      settings
+    );
+  } else if (auditWindMode === '10x') {
+    const baseLow = settings.windSpeedMetresPerSecond > 1 ? settings.windSpeedMetresPerSecond : 14;
+    const baseHigh = settings.highWindSpeedMetresPerSecond > 1 ? settings.highWindSpeedMetresPerSecond : 28;
+    effectiveSettingsCache = normalizeUnifiedCloudSettings(
+      {
+        windSpeedMetresPerSecond: Math.min(80, Math.max(45, baseLow * 2.5)),
+        highWindSpeedMetresPerSecond: Math.min(140, Math.max(85, baseHigh * 2.5)),
+      },
+      settings
+    );
+  } else {
+    const baseLow = settings.windSpeedMetresPerSecond > 1 ? settings.windSpeedMetresPerSecond : 14;
+    const baseHigh = settings.highWindSpeedMetresPerSecond > 1 ? settings.highWindSpeedMetresPerSecond : 28;
+    effectiveSettingsCache = normalizeUnifiedCloudSettings(
+      { windSpeedMetresPerSecond: baseLow, highWindSpeedMetresPerSecond: baseHigh },
+      settings
+    );
+  }
+  return effectiveSettingsCache;
+}
+
+function auditTrackCameraAt(track: AuditTrackId, elapsedSec: number): { cam: CameraSpec; progress: number } {
+  if (track === 'verticalFlyThrough') {
+    // 14s smooth ping-pong climb: base (580m) -> cloud core (2.2km) -> cloud top (4.85km)
+    const period = 14.0;
+    const phase = (elapsedSec % period) / period;
+    const tri = phase < 0.5 ? phase * 2.0 : (1.0 - phase) * 2.0;
+    const smooth = tri * tri * (3.0 - 2.0 * tri);
+    const alt = 580 + smooth * (4850 - 580);
+    const pitchDeg = 22 - smooth * 44;
+    const fwdM = Math.sin(phase * Math.PI * 2.0) * 900;
+    return {
+      progress: phase,
+      cam: {
+        longitude: 26.78 + (fwdM * 0.52) / 111170,
+        latitude: 2.915 - (fwdM * 0.85) / 110577,
+        altitude: alt,
+        headingDeg: 150 + Math.sin(phase * Math.PI * 2.0) * 8,
+        pitchDeg,
+        fovDeg: 54,
+      },
+    };
+  }
+  if (track === 'orbitAscent') {
+    // 18s continuous one-shot log ascent from 2 km -> 1,500 km, lingering smoothly across 28..64 km handoff
+    const duration = 18.0;
+    const raw = Math.min(1.0, elapsedSec / duration);
+    const s = raw * raw * (3.0 - 2.0 * raw);
+    const alt = 2000 * Math.pow(1500000 / 2000, s);
+    const pitchDeg = -6 - s * 56;
+    return {
+      progress: raw,
+      cam: {
+        longitude: 26.76326 - s * 6.0,
+        latitude: 2.93272 + s * 4.5,
+        altitude: alt,
+        headingDeg: 148 - s * 18,
+        pitchDeg,
+        fovDeg: 54 + s * 6,
+      },
+    };
+  }
+  // highSpeedYaw: ~360 m/s fast lateral strafe + aggressive +/-26 deg yaw right in front of the mountain ridge & towers
+  const period = 10.0;
+  const phase = (elapsedSec % period) / period;
+  const ang = phase * Math.PI * 2.0;
+  const strafeM = Math.sin(ang) * 1450;
+  const yawDeg = Math.sin(ang * 2.0) * 26.0;
+  const pitchDeg = -4.5 + Math.cos(ang * 2.0) * 4.5;
+  return {
+    progress: phase,
+    cam: {
+      longitude: AUDIT_MOUNTAIN_CAMERA.longitude + (strafeM * -0.52) / 111170,
+      latitude: AUDIT_MOUNTAIN_CAMERA.latitude + (strafeM * 0.85) / 110577,
+      altitude: AUDIT_MOUNTAIN_CAMERA.altitude + Math.sin(ang) * 160,
+      headingDeg: (AUDIT_MOUNTAIN_CAMERA.headingDeg + yawDeg + 360) % 360,
+      pitchDeg,
+      fovDeg: AUDIT_MOUNTAIN_CAMERA.fovDeg,
+    },
+  };
+}
+
+function activeTimingRenderer(): UnifiedCloudRenderer | undefined {
+  return auditGeometryEnabled && sceneRenderer ? sceneRenderer : renderer;
+}
+
 async function loadImage(url: string, flipY: boolean): Promise<ImageBitmap> {
   const resp = await fetch(url);
   if (!resp.ok) {
@@ -602,23 +733,99 @@ async function loadRaw(url: string, expectedBytes: number): Promise<Uint8Array<A
 }
 
 function tick(nowMs: number): void {
-  if (!running || !renderer || !context || !canvas) {
+  if (!running || !renderer || !context || !canvas || !device) {
     return;
   }
   rafHandle = self.requestAnimationFrame(tick);
+
+  const wallDtMs = lastTickWallMs > 0 ? Math.max(1.0, Math.min(200.0, nowMs - lastTickWallMs)) : 16.67;
+  lastTickWallMs = nowMs;
+  const instFps = 1000.0 / wallDtMs;
+  fpsEma = fpsEma * 0.88 + instFps * 0.12;
+
+  if (auditModeEnabled) {
+    const timeMult = auditWindMode === '0x' ? 0.0 : auditWindMode === '10x' ? 4.0 : 1.0;
+    auditSimTimeMs += wallDtMs * timeMult;
+  } else {
+    auditSimTimeMs = nowMs;
+  }
 
   let activeCam = cameraSpec;
   if (benchActive && benchActive.track === 'lateral') {
     activeCam = lateralCameraAt(benchActive.stepIdx / 60.0);
     benchActive.stepIdx += 1;
+  } else if (auditTrack !== 'none') {
+    if (!auditTrackPaused) {
+      auditTrackElapsedSec += wallDtMs * 0.001;
+    }
+    const tr = auditTrackCameraAt(auditTrack, auditTrackElapsedSec);
+    activeCam = tr.cam;
+    auditTrackProgress = tr.progress;
+    cameraSpec = activeCam;
   } else if (motionMode === 'lateral') {
     activeCam = lateralCameraAt((nowMs - motionStartMs) * 0.001);
   }
 
-  const cam = buildFrameCamera(activeCam, canvas.width, canvas.height, renderer.bottomRadiusMetres);
+  const renderSettings = getEffectiveRenderSettings();
+  const useSceneGeometry = auditModeEnabled && auditGeometryEnabled && sceneRenderer && auditSceneGeo;
+  const activeRend = useSceneGeometry ? sceneRenderer! : renderer;
+  const cam = buildFrameCamera(activeCam, canvas.width, canvas.height, activeRend.bottomRadiusMetres);
   const { light, sunElevDeg } = buildFrameLight(cam);
   const tex = context.getCurrentTexture();
-  renderer.renderFrame(tex.createView(), canvas.width, canvas.height, cam, light, settings, nowMs);
+  const presentView = tex.createView();
+
+  if (auditModeEnabled) {
+    activeRend.setAuditOptions({
+      viewMode: auditViewMode,
+      groundCloudShadowEnabled: auditGroundShadowEnabled,
+    });
+    if (!auditTemporalEnabled) {
+      activeRend.invalidateHistory();
+    }
+  }
+
+  if (useSceneGeometry) {
+    const encoder = device.createCommandEncoder({ label: 'auditSceneFrameEncoder' });
+    const views = auditSceneGeo!.encodeBackdropAndGeometry(
+      encoder,
+      canvas.width,
+      canvas.height,
+      cam,
+      scratchPos,
+      light,
+      auditViewMode,
+      auditGroundShadowEnabled,
+      activeRend.bottomRadiusMetres
+    );
+    const colorScale = computeAuditExposureScale(cam, light, renderSettings);
+    sceneRenderer!.encodeSceneClouds(
+      encoder,
+      views.targetHdrView,
+      views.sourceColorView,
+      views.depthView,
+      canvas.width,
+      canvas.height,
+      cam,
+      light,
+      renderSettings,
+      colorScale,
+      auditSimTimeMs
+    );
+    auditSceneGeo!.encodePresent(encoder, presentView);
+    device.queue.submit([encoder.finish()]);
+    sceneRenderer!.settleSceneFrame(true);
+  } else {
+    renderer.renderFrame(
+      presentView,
+      canvas.width,
+      canvas.height,
+      cam,
+      light,
+      renderSettings,
+      auditModeEnabled ? auditSimTimeMs : nowMs
+    );
+  }
+  workerRenderSeq += 1;
 
   if (teacherWait && renderer.teacherSampleCount >= teacherWait.targetSamples) {
     const done = teacherWait;
@@ -626,7 +833,7 @@ function tick(nowMs: number): void {
     lastStatusPostMs = nowMs;
     self.postMessage({
       type: 'telemetry',
-      timing: renderer.latestTiming,
+      timing: activeRend.latestTiming,
       teacherSamples: renderer.teacherSampleCount,
       sunElevDeg,
       camera: activeCam,
@@ -634,6 +841,19 @@ function tick(nowMs: number): void {
       height: canvas.height,
       liveResources: renderer.liveResourceCount(),
       errorCount: errors.length,
+      fps: fpsEma,
+      sceneRendererReady: sceneRenderer !== undefined,
+      auditState: {
+        temporalEnabled: auditTemporalEnabled,
+        groundCloudShadowEnabled: auditGroundShadowEnabled,
+        viewMode: auditViewMode,
+        geometryEnabled: auditGeometryEnabled,
+        windMode: auditWindMode,
+        track: auditTrack,
+        trackPaused: auditTrackPaused,
+        trackProgress: auditTrackProgress,
+        fixedMoon,
+      },
     });
     self.postMessage({ type: 'teacherDone', id: done.id, samples: renderer.teacherSampleCount });
   }
@@ -643,14 +863,27 @@ function tick(nowMs: number): void {
     lastStatusPostMs = nowMs;
     self.postMessage({
       type: 'telemetry',
-      timing: renderer.latestTiming,
+      timing: activeRend.latestTiming,
       teacherSamples: renderer.teacherSampleCount,
       sunElevDeg,
       camera: activeCam,
       width: canvas.width,
       height: canvas.height,
-      liveResources: renderer.liveResourceCount(),
+      liveResources: renderer.liveResourceCount() + (sceneRenderer?.liveResourceCount() ?? 0),
       errorCount: errors.length,
+      fps: fpsEma,
+      sceneRendererReady: sceneRenderer !== undefined,
+      auditState: {
+        temporalEnabled: auditTemporalEnabled,
+        groundCloudShadowEnabled: auditGroundShadowEnabled,
+        viewMode: auditViewMode,
+        geometryEnabled: auditGeometryEnabled,
+        windMode: auditWindMode,
+        track: auditTrack,
+        trackPaused: auditTrackPaused,
+        trackProgress: auditTrackProgress,
+        fixedMoon,
+      },
     });
   }
 }
@@ -717,7 +950,12 @@ async function fetchGlobalCloudStateBitmap(
 }
 
 function loadGlobalCloudMap(session: number, force: boolean): Promise<void> {
-  if (session !== initSession || !renderer || (!force && renderer.hasGlobalCloudMap())) {
+  if (session !== initSession || !renderer) {
+    return Promise.resolve();
+  }
+  const primaryMissing = !renderer.hasGlobalCloudMap();
+  const sceneMissing = sceneRenderer !== undefined && !sceneRenderer.hasGlobalCloudMap();
+  if (!force && !primaryMissing && !sceneMissing) {
     return Promise.resolve();
   }
   if (!force && globalCloudInflight) {
@@ -731,17 +969,17 @@ function loadGlobalCloudMap(session: number, force: boolean): Promise<void> {
         return;
       }
       try {
-        if (
-          session !== initSession ||
-          token !== globalSourceToken ||
-          !running ||
-          !renderer ||
-          (!force && renderer.hasGlobalCloudMap())
-        ) {
+        if (session !== initSession || token !== globalSourceToken || !running || !renderer) {
           return;
         }
-        renderer.registerGlobalCloudMap(bmp);
-        renderer.invalidateHistory();
+        if (force || !renderer.hasGlobalCloudMap()) {
+          renderer.registerGlobalCloudMap(bmp);
+          renderer.invalidateHistory();
+        }
+        if (sceneRenderer && (force || !sceneRenderer.hasGlobalCloudMap())) {
+          sceneRenderer.registerGlobalCloudMap(bmp);
+          sceneRenderer.invalidateHistory();
+        }
       } finally {
         bmp.close();
       }
@@ -822,7 +1060,12 @@ async function fetchOptionalImage(url: string, flipY: boolean): Promise<ImageBit
 }
 
 function ensureHighCloudPackLoaded(id: UnifiedCloudHighPackId, session: number): Promise<void> {
-  if (session !== initSession || !renderer || renderer.hasHighCloudPack(id)) {
+  if (session !== initSession || !renderer) {
+    return Promise.resolve();
+  }
+  const primaryMissing = !renderer.hasHighCloudPack(id);
+  const sceneMissing = sceneRenderer !== undefined && !sceneRenderer.hasHighCloudPack(id);
+  if (!primaryMissing && !sceneMissing) {
     return Promise.resolve();
   }
   const existing = highPackInflight.get(id);
@@ -840,12 +1083,17 @@ function ensureHighCloudPackLoaded(id: UnifiedCloudHighPackId, session: number):
         return;
       }
       try {
-        if (session !== initSession || !running || !renderer || renderer.hasHighCloudPack(id)) {
+        if (session !== initSession || !running || !renderer) {
           return;
         }
         const asset = buildHighPackAsset(id, manifestKey, bmp, cachedHighManifest);
         if (asset) {
-          renderer.registerHighCloudPack(id, asset);
+          if (!renderer.hasHighCloudPack(id)) {
+            renderer.registerHighCloudPack(id, asset);
+          }
+          if (sceneRenderer && !sceneRenderer.hasHighCloudPack(id)) {
+            sceneRenderer.registerHighCloudPack(id, asset);
+          }
         }
       } finally {
         bmp.close();
@@ -914,12 +1162,21 @@ function syncRuntimeForCurrentState(session: number): Promise<void> {
     return Promise.resolve();
   }
   const tasks: Promise<void>[] = [activeRenderer.ensureVariantsReady(settings, cameraSpec.altitude)];
+  if (sceneRenderer) {
+    tasks.push(sceneRenderer.ensureVariantsReady(settings, cameraSpec.altitude));
+  }
   for (const atlasId of collectRequiredShellAtlases(settings)) {
-    if (!activeRenderer.hasHighCloudPack(atlasId)) {
+    if (
+      !activeRenderer.hasHighCloudPack(atlasId) ||
+      (sceneRenderer && !sceneRenderer.hasHighCloudPack(atlasId))
+    ) {
       tasks.push(ensureHighCloudPackLoaded(atlasId, session));
     }
   }
-  if (needsGlobalCloudMapNow() && !activeRenderer.hasGlobalCloudMap()) {
+  if (
+    needsGlobalCloudMapNow() &&
+    (!activeRenderer.hasGlobalCloudMap() || (sceneRenderer && !sceneRenderer.hasGlobalCloudMap()))
+  ) {
     tasks.push(ensureGlobalCloudMapLoaded(session));
   }
   const combined = Promise.all(tasks).then(() => undefined);
@@ -930,17 +1187,72 @@ function syncRuntimeForCurrentState(session: number): Promise<void> {
   return combined;
 }
 
+type LabPipelineVersion = 'v1' | 'v2' | 'low3d';
+type LabLow3DDebugName = 'full' | 'silhouette' | 'slice';
+type LabLow3DRealismMode = 'physical' | 'cinematic';
+type LabLow3DMacroModel = 'plume' | 'fluid';
+
+function resolveLow3DDebugOptions(
+  debugName: unknown,
+  detail: unknown,
+  modeName?: unknown,
+  macroName?: unknown
+): Low3DDebugOptions {
+  const debugMode =
+    debugName === 'silhouette' ? 1 : debugName === 'slice' ? 2 : debugName === 'full' ? 0 : undefined;
+  const detailStrength =
+    typeof detail === 'number' && Number.isFinite(detail) ? Math.min(1, Math.max(0, detail)) : undefined;
+  const realismMode =
+    modeName === 'physical' || modeName === 'cinematic' ? modeName : undefined;
+  const macroModel =
+    macroName === 'plume' || macroName === 'fluid' ? macroName : undefined;
+  return {
+    ...(debugMode !== undefined ? { debugMode } : {}),
+    ...(detailStrength !== undefined ? { detailStrength } : {}),
+    ...(realismMode !== undefined ? { realismMode } : {}),
+    ...(macroModel !== undefined ? { macroModel } : {}),
+  };
+}
+
 async function init(msg: {
   canvas: OffscreenCanvas;
   width: number;
   height: number;
   origin: string;
+  auditMode?: boolean;
+  pipelineVersion?: LabPipelineVersion;
+  low3dDebug?: LabLow3DDebugName;
+  low3dDetail?: number;
+  low3dMode?: LabLow3DRealismMode;
+  low3dMacro?: LabLow3DMacroModel;
   initialSettings?: Partial<UnifiedCloudSettings>;
   initialCamera?: Partial<CameraSpec>;
   initialTimePreset?: string;
 }): Promise<void> {
   const t0 = performance.now();
   const session = ++initSession;
+  const pipelineVersion: LabPipelineVersion =
+    msg.pipelineVersion === 'v2' ? 'v2' : msg.pipelineVersion === 'low3d' ? 'low3d' : 'v1';
+  low3dDebugOptions = resolveLow3DDebugOptions(
+    msg.low3dDebug,
+    msg.low3dDetail,
+    msg.low3dMode,
+    msg.low3dMacro
+  );
+  auditModeEnabled = Boolean(msg.auditMode);
+  auditTemporalEnabled = true;
+  auditGroundShadowEnabled = true;
+  auditViewMode = 'final';
+  auditGeometryEnabled = false;
+  auditWindMode = '1x';
+  auditTrack = 'none';
+  auditTrackPaused = false;
+  auditTrackElapsedSec = 0;
+  auditTrackProgress = 0;
+  auditSimTimeMs = 0;
+  lastTickWallMs = 0;
+  fpsEma = 60;
+  effectiveSettingsDirty = true;
   highPackInflight.clear();
   globalCloudInflight = undefined;
   pendingRuntimeSync = Promise.resolve();
@@ -973,6 +1285,8 @@ async function init(msg: {
   const base = msg.origin + '/assets/clouds/';
   assetBaseUrl = base;
   const vdbAtlasBytes = 256 * 256 * 96 * 2;
+  const nubis16AtlasBytes = 384 * 384 * 64 * 4;
+  const nubisNoiseBytes = 128 * 128 * 128 * 4;
   const loadOptionalRaw = async (
     url: string,
     expectedBytes: number
@@ -1013,16 +1327,23 @@ async function init(msg: {
     return bmp;
   };
 
-  // Launch core asset fetches & ImageBitmap decoding immediately so they overlap with requestAdapter/requestDevice and pipeline compilation.
-  // Default mid (synopticMid) and high (cirrusJet) share the `synoptic` atlas, so startup still fetches only one 2048^2 shell PNG.
+  // Load real Nubis/9091d04 3D cauliflower & local weather assets in both V1 and V2 pipelines.
+  const needLegacyAssets = true;
   const assetsPromise = Promise.all([
-    loadImage(base + 'local_weather.png', true).then(trackBmp),
-    loadImage(base + 'turbulence.png', true).then(trackBmp),
-    loadRaw(base + 'shape.bin', 128 * 128 * 128),
-    loadRaw(base + 'shape_detail.bin', 32 * 32 * 32),
-    loadRaw(base + 'weather_noise_64.rgba8', 64 * 64 * 64 * 4),
+    needLegacyAssets ? loadImage(base + 'local_weather.png', true).then(trackBmp) : Promise.resolve(undefined),
+    needLegacyAssets ? loadImage(base + 'turbulence.png', true).then(trackBmp) : Promise.resolve(undefined),
+    needLegacyAssets ? loadRaw(base + 'shape.bin', 128 * 128 * 128) : Promise.resolve(undefined),
+    needLegacyAssets ? loadRaw(base + 'shape_detail.bin', 32 * 32 * 32) : Promise.resolve(undefined),
+    needLegacyAssets ? loadRaw(base + 'weather_noise_64.rgba8', 64 * 64 * 64 * 4) : Promise.resolve(undefined),
     loadRaw(base + 'stbn.bin', 128 * 128 * 64),
-    loadOptionalRaw(base + 'hero4_256x256x96.rg8', vdbAtlasBytes),
+    loadOptionalRaw(base + 'nubis16_384x384x64.rgba8', nubis16AtlasBytes).then((nubis16) =>
+      nubis16
+        ? { data: nubis16, width: 384, height: 384, depth: 64, format: 'rgba8unorm' as const }
+        : loadOptionalRaw(base + 'hero4_256x256x96.rg8', vdbAtlasBytes).then((hero4) =>
+            hero4 ? { data: hero4, width: 256, height: 256, depth: 96, format: 'rg8unorm' as const } : undefined
+          )
+    ),
+    Promise.resolve(undefined), // Use native GPU-baked Tailfin curl-advected 64^3 billows (zero Voronoi foam-dough craters!)
     loadOptionalJson<{ readonly packs: Partial<Record<string, HighCloudManifestPack>> }>(
       base + 'ue59_high360_manifest.json'
     ),
@@ -1030,6 +1351,7 @@ async function init(msg: {
     needsGlobalCloudMapNow()
       ? fetchGlobalCloudStateBitmap(base, globalCloudSource).then(trackBmp)
       : Promise.resolve(undefined),
+    fetchOptionalImage(base + 'esri_world_imagery_4k.png', false).then(trackBmp),
   ]).then(
     ([
       weather,
@@ -1038,10 +1360,12 @@ async function init(msg: {
       detail,
       curl,
       stbn,
-      vdbRaw,
+      vdbAtlas,
+      nubisNoise,
       highManifest,
       initialShellBmps,
       globalCloudMap,
+      earthBaseMap,
     ]) => {
       cachedHighManifest = highManifest?.packs;
       const highCloudPacks: Partial<Record<UnifiedCloudHighPackId, UnifiedCloudHighPackAsset>> = {};
@@ -1057,17 +1381,17 @@ async function init(msg: {
         }
       }
       return {
-        weather,
-        turbulence,
-        shape,
-        detail,
-        curl,
+        ...(weather ? { weather } : {}),
+        ...(turbulence ? { turbulence } : {}),
+        ...(shape ? { shape } : {}),
+        ...(detail ? { detail } : {}),
+        ...(nubisNoise ? { nubisNoise } : {}),
+        ...(curl ? { curl } : {}),
         stbn,
-        ...(vdbRaw
-          ? { vdbAtlas: { data: vdbRaw, width: 256, height: 256, depth: 96, format: 'rg8unorm' as const } }
-          : {}),
+        ...(vdbAtlas ? { vdbAtlas } : {}),
         ...(Object.keys(highCloudPacks).length > 0 ? { highCloudPacks } : {}),
         ...(globalCloudMap ? { globalCloudMap } : {}),
+        ...(earthBaseMap ? { earthBaseMap } : {}),
       };
     }
   );
@@ -1099,14 +1423,71 @@ async function init(msg: {
     context = canvas.getContext('webgpu') as GPUCanvasContext;
     context.configure({ device, format, alphaMode: 'opaque' });
 
-    renderer = await UnifiedCloudRenderer.create(device, format, assetsPromise, {
+    const resolvedAssets: UnifiedCloudAssetBundle = await assetsPromise;
+    renderer = await UnifiedCloudRenderer.create(device, format, resolvedAssets, {
+      pipelineVersion,
       initialSettings: settings,
       initialCameraHeightMetres: cameraSpec.altitude,
     });
+    renderer.setLow3DDebugOptions(low3dDebugOptions);
+    if (auditModeEnabled) {
+      auditSceneGeo = new AuditSceneGeometryRenderer(device, format);
+      auditSceneGeo.setEarthBaseMap(resolvedAssets.earthBaseMap);
+      auditSavedBitmaps = openedBitmaps.slice();
+      const activeDev = device;
+      // Lazily construct Reverse-Z sceneRenderer strictly on-demand when geometry occlusion mode is enabled
+      // so Standalone audit sessions never burn GPU compiler threads compiling a second full pipeline suite.
+      ensureSceneRendererFn = (): Promise<void> => {
+        if (sceneRenderer) {
+          return Promise.resolve();
+        }
+        if (sceneRendererPromise) {
+          return sceneRendererPromise;
+        }
+        sceneRendererPromise = UnifiedCloudRenderer.create(activeDev, format, resolvedAssets, {
+          enableSceneIntegration: true,
+          pipelineVersion,
+          initialSettings: settings,
+          initialCameraHeightMetres: cameraSpec.altitude,
+        })
+          .then((sr) => {
+            if (session !== initSession || !running) {
+              sr.destroy();
+              return;
+            }
+            sr.setSceneTimingEnabled(true);
+            sr.setLow3DDebugOptions(low3dDebugOptions);
+            sceneRenderer = sr;
+            forceTelemetryPost = true;
+            // Sync global NASA cloud map and any already-selected high cloud atlases into sceneRenderer immediately.
+            if (settings.globalCloudEnabled && !sr.hasGlobalCloudMap()) {
+              void ensureGlobalCloudMapLoaded(session);
+            }
+            void syncRuntimeForCurrentState(session);
+          })
+          .catch((err: unknown) => {
+            const text = err instanceof Error ? err.message : String(err);
+            errors.push(`sceneRenderer: ${text}`);
+            self.postMessage({ type: 'gpuError', message: `sceneRenderer: ${text}` });
+          })
+          .finally(() => {
+            for (const bmp of auditSavedBitmaps) {
+              bmp.close();
+            }
+            auditSavedBitmaps = [];
+          });
+        return sceneRendererPromise;
+      };
+      if (auditGeometryEnabled) {
+        void ensureSceneRendererFn();
+      }
+    }
   } finally {
     await assetsPromise.catch(() => undefined);
-    for (const bmp of openedBitmaps) {
-      bmp.close();
+    if (!auditModeEnabled) {
+      for (const bmp of openedBitmaps) {
+        bmp.close();
+      }
     }
   }
 
@@ -1143,8 +1524,11 @@ async function init(msg: {
     liveResources: renderer.liveResourceCount(),
   });
   rafHandle = self.requestAnimationFrame(tick);
-  // Lazily stream and register the remaining 2048^2 curved-shell cloud atlases one by one after first-frame readiness.
-  void prefetchRemainingHighPacks(session, initialAtlasIds);
+  // Lazily stream and register the remaining 2048^2 curved-shell cloud atlases after Stage-2A finishes.
+  void renderer
+    .waitFullRealtimeReady()
+    .catch(() => undefined)
+    .then(() => prefetchRemainingHighPacks(session, initialAtlasIds));
 }
 
 self.addEventListener('message', (event: MessageEvent) => {
@@ -1173,6 +1557,7 @@ self.addEventListener('message', (event: MessageEvent) => {
       break;
     case 'setSettings': {
       settings = normalizeUnifiedCloudSettings(msg.patch, settings);
+      effectiveSettingsDirty = true;
       const sync = syncRuntimeForCurrentState(initSession);
       if (msg.id !== undefined) {
         const ackId = msg.id;
@@ -1260,9 +1645,129 @@ self.addEventListener('message', (event: MessageEvent) => {
       break;
     }
     case 'setGlobalSynopticCyclone': {
-      renderer?.setGlobalSynopticCyclone(
-        (msg.config as GlobalSynopticCycloneConfig | undefined) ?? undefined
-      );
+      const cfg = (msg.config as GlobalSynopticCycloneConfig | undefined) ?? undefined;
+      renderer?.setGlobalSynopticCyclone(cfg);
+      sceneRenderer?.setGlobalSynopticCyclone(cfg);
+      if (msg.id !== undefined) {
+        self.postMessage({ type: 'ack', id: msg.id });
+      }
+      break;
+    }
+    case 'setSunElevation': {
+      const nextElev = Math.max(-15, Math.min(90, Number(msg.elevationDeg)));
+      const prevElev = solarElevOverrideDeg;
+      const wasMoon = fixedMoon;
+      fixedMoon = false;
+      solarElevOverrideDeg = Number.isFinite(nextElev) ? nextElev : 45;
+      if (typeof msg.azimuthDeg === 'number' && Number.isFinite(msg.azimuthDeg)) {
+        solarAzimuthDeg = msg.azimuthDeg;
+      } else if (solarAzimuthDeg === undefined) {
+        solarAzimuthDeg = 152;
+      }
+      if (wasMoon || prevElev === undefined || Math.abs(solarElevOverrideDeg - prevElev) > 12) {
+        timeCutPending = true;
+      }
+      forceTelemetryPost = true;
+      if (msg.id !== undefined) {
+        self.postMessage({ type: 'ack', id: msg.id, sunElevDeg: solarElevOverrideDeg });
+      }
+      break;
+    }
+    case 'setAuditState': {
+      const prevGeom = auditGeometryEnabled;
+      if (typeof msg.temporalEnabled === 'boolean') {
+        auditTemporalEnabled = msg.temporalEnabled;
+        if (auditTemporalEnabled) {
+          renderer?.invalidateHistory();
+          sceneRenderer?.invalidateHistory();
+        }
+      }
+      if (typeof msg.groundCloudShadowEnabled === 'boolean') {
+        auditGroundShadowEnabled = msg.groundCloudShadowEnabled;
+      }
+      if (
+        msg.viewMode === 'final' ||
+        msg.viewMode === 'cloudOnly' ||
+        msg.viewMode === 'historyRejection' ||
+        msg.viewMode === 'stepCost'
+      ) {
+        auditViewMode = msg.viewMode;
+      }
+      if (typeof msg.geometryEnabled === 'boolean') {
+        auditGeometryEnabled = msg.geometryEnabled;
+        if (auditGeometryEnabled && !sceneRenderer) {
+          void ensureSceneRendererFn?.();
+        }
+        if (auditGeometryEnabled !== prevGeom) {
+          cameraCutPending = true;
+          renderer?.invalidateHistory();
+          sceneRenderer?.invalidateHistory();
+        }
+      }
+      if (msg.windMode === '0x' || msg.windMode === '1x' || msg.windMode === '10x') {
+        auditWindMode = msg.windMode;
+        effectiveSettingsDirty = true;
+      }
+      forceTelemetryPost = true;
+      if (msg.id !== undefined) {
+        const ackId = msg.id;
+        const waitTask =
+          auditGeometryEnabled && !sceneRenderer && sceneRendererPromise
+            ? sceneRendererPromise
+            : Promise.resolve();
+        void waitTask.then(() => {
+          self.postMessage({
+            type: 'ack',
+            id: ackId,
+            sceneRendererReady: sceneRenderer !== undefined,
+          });
+        });
+      }
+      break;
+    }
+    case 'setAuditTrack': {
+      const nextTrack: AuditTrackId =
+        msg.track === 'verticalFlyThrough' || msg.track === 'orbitAscent' || msg.track === 'highSpeedYaw'
+          ? msg.track
+          : 'none';
+      const changed = nextTrack !== auditTrack;
+      auditTrack = nextTrack;
+      if (msg.reset || changed) {
+        auditTrackElapsedSec = 0;
+        auditTrackProgress = 0;
+        cameraCutPending = true;
+      }
+      if (typeof msg.paused === 'boolean') {
+        auditTrackPaused = msg.paused;
+      } else if (changed && nextTrack !== 'none') {
+        auditTrackPaused = false;
+      }
+      if (nextTrack === 'orbitAscent') {
+        settings = normalizeUnifiedCloudSettings(
+          { globalCloudEnabled: true, globalCloudBlend: 1.0 },
+          settings
+        );
+        effectiveSettingsDirty = true;
+        void syncRuntimeForCurrentState(initSession);
+      }
+      forceTelemetryPost = true;
+      if (msg.id !== undefined) {
+        self.postMessage({
+          type: 'ack',
+          id: msg.id,
+          track: auditTrack,
+          paused: auditTrackPaused,
+        });
+      }
+      break;
+    }
+    case 'setLow3DDebug': {
+      low3dDebugOptions = {
+        ...low3dDebugOptions,
+        ...resolveLow3DDebugOptions(msg.debug, msg.detail, msg.mode, msg.macroModel),
+      };
+      renderer?.setLow3DDebugOptions(low3dDebugOptions);
+      sceneRenderer?.setLow3DDebugOptions(low3dDebugOptions);
       if (msg.id !== undefined) {
         self.postMessage({ type: 'ack', id: msg.id });
       }
@@ -1275,23 +1780,36 @@ self.addEventListener('message', (event: MessageEvent) => {
         self.postMessage({ type: 'ack', id: msg.id });
       }
       break;
+    case 'waitFullReady': {
+      const ackId = msg.id;
+      const ar = renderer;
+      if (!ar) {
+        self.postMessage({ type: 'ack', id: ackId, fullRealtimeReady: false });
+      } else {
+        void ar.waitFullRealtimeReady().then(() => {
+          self.postMessage({ type: 'ack', id: ackId, fullRealtimeReady: ar.isFullRealtimeReady });
+        });
+      }
+      break;
+    }
     case 'waitFrames': {
       const target = Math.max(1, Math.round(msg.count ?? 20));
       const ackId = msg.id;
       const beginWait = (): void => {
-        const start = renderer?.latestTiming.frameIndex ?? 0;
+        const startSeq = workerRenderSeq;
         const poll = (): void => {
           if (!running || !renderer) {
             self.postMessage({ type: 'ack', id: ackId });
             return;
           }
-          if (renderer.latestTiming.frameIndex >= start + target) {
+          if (workerRenderSeq >= startSeq + target) {
             forceTelemetryPost = true;
             self.requestAnimationFrame(() => {
+              const latest = activeTimingRenderer();
               self.postMessage({
                 type: 'ack',
                 id: ackId,
-                frameIndex: renderer?.latestTiming.frameIndex ?? 0,
+                frameIndex: latest?.latestTiming.frameIndex ?? workerRenderSeq,
               });
             });
           } else {
@@ -1300,7 +1818,11 @@ self.addEventListener('message', (event: MessageEvent) => {
         };
         self.requestAnimationFrame(poll);
       };
-      void pendingRuntimeSync.then(beginWait, beginWait);
+      const waitDeps =
+        auditGeometryEnabled && !sceneRenderer && sceneRendererPromise
+          ? Promise.all([pendingRuntimeSync, sceneRendererPromise]).then(() => undefined)
+          : pendingRuntimeSync;
+      void waitDeps.then(beginWait, beginWait);
       break;
     }
     case 'waitTeacher':
@@ -1319,7 +1841,8 @@ self.addEventListener('message', (event: MessageEvent) => {
         stepIdx: 0,
       };
       break;
-    case 'inspect':
+    case 'inspect': {
+      const ar = activeTimingRenderer();
       self.postMessage({
         type: 'inspectResult',
         id: msg.id,
@@ -1329,11 +1852,26 @@ self.addEventListener('message', (event: MessageEvent) => {
         camera: cameraSpec,
         width: canvas?.width ?? 0,
         height: canvas?.height ?? 0,
-        liveResources: renderer?.liveResourceCount() ?? 0,
+        pipelineVersion: ar?.pipelineVersion ?? renderer?.pipelineVersion ?? 'v1',
+        liveResources: (renderer?.liveResourceCount() ?? 0) + (sceneRenderer?.liveResourceCount() ?? 0),
         globalCloudSource,
-        timing: renderer?.latestTiming,
+        timing: ar?.latestTiming,
+        fps: fpsEma,
+        sceneRendererReady: sceneRenderer !== undefined,
+        auditState: {
+          temporalEnabled: auditTemporalEnabled,
+          groundCloudShadowEnabled: auditGroundShadowEnabled,
+          viewMode: auditViewMode,
+          geometryEnabled: auditGeometryEnabled,
+          windMode: auditWindMode,
+          track: auditTrack,
+          trackPaused: auditTrackPaused,
+          trackProgress: auditTrackProgress,
+          fixedMoon,
+        },
       });
       break;
+    }
     case 'destroy':
       initSession += 1;
       globalSourceToken += 1;
@@ -1346,8 +1884,19 @@ self.addEventListener('message', (event: MessageEvent) => {
         self.cancelAnimationFrame(rafHandle);
         rafHandle = 0;
       }
+      for (const bmp of auditSavedBitmaps) {
+        bmp.close();
+      }
+      auditSavedBitmaps = [];
+      auditSceneGeo?.destroy();
+      auditSceneGeo = undefined;
+      sceneRenderer?.destroy();
+      const remainingScene = sceneRenderer?.liveResourceCount() ?? 0;
+      sceneRenderer = undefined;
+      sceneRendererPromise = undefined;
+      ensureSceneRendererFn = undefined;
       renderer?.destroy();
-      const remaining = renderer?.liveResourceCount() ?? 0;
+      const remaining = (renderer?.liveResourceCount() ?? 0) + remainingScene;
       renderer = undefined;
       device?.destroy();
       device = undefined;

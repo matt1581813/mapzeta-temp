@@ -145,6 +145,10 @@ export class CloudVolumeCache {
   private _lastFullSig = '';
   private _lastSoftSig = '';
   private _lastLightSig = '';
+  private readonly _genDrift: [[number, number, number], [number, number, number]] = [
+    [0, 0, 0],
+    [0, 0, 0],
+  ];
   private _destroyed = false;
 
   constructor(
@@ -242,6 +246,7 @@ export class CloudVolumeCache {
     bottomRadiusMetres: number,
     hasSceneDepth: boolean,
     timestampMs: number,
+    lowDriftMetres: readonly [number, number, number] = [0, 0, 0],
     tsSlot?: { querySet: GPUQuerySet; mask: number }
   ): boolean {
     if (this._destroyed || this._gens === undefined) {
@@ -296,13 +301,18 @@ export class CloudVolumeCache {
       quant(uniformData[syn + 3]!, 50), // synoptic cyclone intensity (synopticA.w)
     ].join('|');
 
-    // Track true wind advection drift (strictly decoupled from camera translation within the 48 km world-locked anchor!)
-    // so lateral flight inside the active Gnomonic clipmap NEVER churns the 3D cache unnecessarily.
-    const driftCellM = settings.quality === 'low' ? 240.0 : 96.0;
-    const windDriftStep = Math.floor(
-      (timestampMs * 0.001 * Math.max(0, settings.windSpeedMetresPerSecond)) / driftCellM
+    // Continuous GPU sub-voxel windShift smoothly advects active 3D macro/light/brick grids every frame in sync
+    // with fine detail phases & temporal wind reprojection, so background generational rebakes only need to refresh
+    // every ~384 m (4x fewer bakes, zero periodic snap, zero wind-drift ghosting!).
+    const driftCellM = 384.0;
+    const activeBakedDrift = this._genDrift[this._activeGeneration];
+    const windDeltaMag = Math.hypot(
+      lowDriftMetres[0] - activeBakedDrift[0],
+      lowDriftMetres[1] - activeBakedDrift[1],
+      lowDriftMetres[2] - activeBakedDrift[2]
     );
-    const softSig = `${windDriftStep}|${quant(settings.detailErosion, 20)}`;
+    const windNeedsRebake = windDeltaMag >= driftCellM;
+    const softSig = `${quant(settings.detailErosion, 20)}`;
 
     const lightSig = [
       useSun ? 1 : 0,
@@ -350,12 +360,18 @@ export class CloudVolumeCache {
       this._lastFullSig = fullSig;
       this._lastSoftSig = softSig;
       this._lastLightSig = lightSig;
+      this._genDrift[this._activeGeneration][0] = lowDriftMetres[0];
+      this._genDrift[this._activeGeneration][1] = lowDriftMetres[1];
+      this._genDrift[this._activeGeneration][2] = lowDriftMetres[2];
       encodedAny = true;
     } else {
       // Check whether to start a background staging job (48 km prewarm, wind drift, or light shift).
       if (this._staging === undefined) {
         const stagingGen: 0 | 1 = this._activeGeneration === 0 ? 1 : 0;
         if (anchorState.prewarmActive && anchorState.pendingFrame !== undefined) {
+          this._genDrift[stagingGen][0] = lowDriftMetres[0];
+          this._genDrift[stagingGen][1] = lowDriftMetres[1];
+          this._genDrift[stagingGen][2] = lowDriftMetres[2];
           this._staging = {
             generation: stagingGen,
             frame: anchorState.pendingFrame,
@@ -363,7 +379,10 @@ export class CloudVolumeCache {
             stage: 'column',
             cursorY: 0,
           };
-        } else if (softSig !== this._lastSoftSig) {
+        } else if (softSig !== this._lastSoftSig || windNeedsRebake) {
+          this._genDrift[stagingGen][0] = lowDriftMetres[0];
+          this._genDrift[stagingGen][1] = lowDriftMetres[1];
+          this._genDrift[stagingGen][2] = lowDriftMetres[2];
           this._staging = {
             generation: stagingGen,
             frame: activeFrame,
@@ -445,8 +464,16 @@ export class CloudVolumeCache {
       }
     }
 
-    // Always upload fresh UcV2ActiveParams for the current active generation (camera pose changes every frame).
+    // Always upload fresh UcV2ActiveParams for the current active generation (camera pose & sub-voxel windShift update every frame).
     const finalActiveFrame = this._anchorCtrl.state.activeFrame;
+    const curGenDrift = this._genDrift[this._activeGeneration];
+    const ddx = lowDriftMetres[0] - curGenDrift[0];
+    const ddy = lowDriftMetres[1] - curGenDrift[1];
+    const ddz = lowDriftMetres[2] - curGenDrift[2];
+    const windShiftGx =
+      ddx * finalActiveFrame.east[0] + ddy * finalActiveFrame.east[1] + ddz * finalActiveFrame.east[2];
+    const windShiftGy =
+      ddx * finalActiveFrame.north[0] + ddy * finalActiveFrame.north[1] + ddz * finalActiveFrame.north[2];
     this._packParamsInto(
       this._activeF32,
       this._activeU32,
@@ -460,7 +487,9 @@ export class CloudVolumeCache {
       timestampMs,
       0,
       V2_NEAR_XY,
-      0
+      0,
+      windShiftGx,
+      windShiftGy
     );
     this.device.queue.writeBuffer(this._activeParamsBuf, 0, this._activeBytes);
 
@@ -627,13 +656,55 @@ export class CloudVolumeCache {
     timestampMs: number,
     stripeOffsetY: number,
     stripeCountY: number,
-    isFar: 0 | 1
+    isFar: 0 | 1,
+    windShiftGx = 0,
+    windShiftGy = 0
   ): void {
     const o = (slotIndex * V2_PARAMS_BYTES) / 4;
     const r = frame.radiusMetres;
-    const camRelX = camera.mappedPosition[0] - r * frame.up[0];
-    const camRelY = camera.mappedPosition[1] - r * frame.up[1];
-    const camRelZ = camera.mappedPosition[2] - r * frame.up[2];
+    let effEastX = frame.east[0];
+    let effEastY = frame.east[1];
+    let effEastZ = frame.east[2];
+    let effNorthX = frame.north[0];
+    let effNorthY = frame.north[1];
+    let effNorthZ = frame.north[2];
+    let effUpX = frame.up[0];
+    let effUpY = frame.up[1];
+    let effUpZ = frame.up[2];
+    if (windShiftGx !== 0 || windShiftGy !== 0) {
+      // Shift virtual anchor strictly along Earth sphere surface by -(windShiftGx * east + windShiftGy * north)
+      // so the GPU raymarch samples sub-voxel wind-advected Macro/Light/Column/Brick caches with ZERO extra ALU/VGPRs!
+      const rawUpX = r * effUpX - windShiftGx * effEastX - windShiftGy * effNorthX;
+      const rawUpY = r * effUpY - windShiftGx * effEastY - windShiftGy * effNorthY;
+      const rawUpZ = r * effUpZ - windShiftGx * effEastZ - windShiftGy * effNorthZ;
+      const invUp = 1.0 / Math.max(1e-12, Math.hypot(rawUpX, rawUpY, rawUpZ));
+      effUpX = rawUpX * invUp;
+      effUpY = rawUpY * invUp;
+      effUpZ = rawUpZ * invUp;
+
+      const dEU = effEastX * effUpX + effEastY * effUpY + effEastZ * effUpZ;
+      effEastX -= dEU * effUpX;
+      effEastY -= dEU * effUpY;
+      effEastZ -= dEU * effUpZ;
+      const invE = 1.0 / Math.max(1e-12, Math.hypot(effEastX, effEastY, effEastZ));
+      effEastX *= invE;
+      effEastY *= invE;
+      effEastZ *= invE;
+
+      const dNU = effNorthX * effUpX + effNorthY * effUpY + effNorthZ * effUpZ;
+      const dNE = effNorthX * effEastX + effNorthY * effEastY + effNorthZ * effEastZ;
+      effNorthX -= dNU * effUpX + dNE * effEastX;
+      effNorthY -= dNU * effUpY + dNE * effEastY;
+      effNorthZ -= dNU * effUpZ + dNE * effEastZ;
+      const invN = 1.0 / Math.max(1e-12, Math.hypot(effNorthX, effNorthY, effNorthZ));
+      effNorthX *= invN;
+      effNorthY *= invN;
+      effNorthZ *= invN;
+    }
+
+    const camRelX = camera.mappedPosition[0] - r * effUpX;
+    const camRelY = camera.mappedPosition[1] - r * effUpY;
+    const camRelZ = camera.mappedPosition[2] - r * effUpZ;
     const camGn = spherePositionToGnomonic(
       [camera.mappedPosition[0], camera.mappedPosition[1], camera.mappedPosition[2]],
       frame
@@ -651,19 +722,19 @@ export class CloudVolumeCache {
     const maxStepM = isLow ? 520.0 : isMed ? 340.0 : isRef ? 190.0 : 285.0;
 
     // 0: anchorEast (xyz, nearHalfM)
-    f32[o + 0] = frame.east[0];
-    f32[o + 1] = frame.east[1];
-    f32[o + 2] = frame.east[2];
+    f32[o + 0] = effEastX;
+    f32[o + 1] = effEastY;
+    f32[o + 2] = effEastZ;
     f32[o + 3] = CLOUD_V2_NEAR_HALF_SPAN_METRES;
     // 4: anchorNorth (xyz, farHalfM)
-    f32[o + 4] = frame.north[0];
-    f32[o + 5] = frame.north[1];
-    f32[o + 6] = frame.north[2];
+    f32[o + 4] = effNorthX;
+    f32[o + 5] = effNorthY;
+    f32[o + 6] = effNorthZ;
     f32[o + 7] = CLOUD_V2_FAR_HALF_SPAN_METRES;
     // 8: anchorUp (xyz, maxAltM)
-    f32[o + 8] = frame.up[0];
-    f32[o + 9] = frame.up[1];
-    f32[o + 10] = frame.up[2];
+    f32[o + 8] = effUpX;
+    f32[o + 9] = effUpY;
+    f32[o + 10] = effUpZ;
     f32[o + 11] = CLOUD_V2_MAX_ALTITUDE_METRES;
     // 12: camRelAnchorWorld (xyz, planetRadiusM)
     f32[o + 12] = camRelX;
@@ -671,8 +742,8 @@ export class CloudVolumeCache {
     f32[o + 14] = camRelZ;
     f32[o + 15] = r;
     // 16: camGnomonic (x, y, altM, nearLightCellM)
-    f32[o + 16] = camGn.x;
-    f32[o + 17] = camGn.y;
+    f32[o + 16] = camGn.x + windShiftGx;
+    f32[o + 17] = camGn.y + windShiftGy;
     f32[o + 18] = camera.heightMetres;
     f32[o + 19] = nearLightCellM;
     // 20: gridDims (nearXY, nearZ, farXY, farZ)
@@ -714,6 +785,11 @@ export class CloudVolumeCache {
     );
     f32[o + 46] = settings.vdbBlendWeight;
     f32[o + 47] = highSunShadowEnable;
+    // 48: windShift (sub-voxel tangent-plane advection offset since active gen bake, 208 B <= 256 B UBO)
+    f32[o + 48] = windShiftGx;
+    f32[o + 49] = windShiftGy;
+    f32[o + 50] = 0.0;
+    f32[o + 51] = 0.0;
   }
 
   private _encodeFullGenerationBake(

@@ -3,11 +3,14 @@
 //   - Curved WGS84 Earth surface with subtle topographic variation, live cloud ground shadow & sub-pixel horizon AA
 //   - Distance-sorted high-altitude analytic cloud shells + premultiplied lower volumetric clouds + thin-cloud solar burn-through.
 
+override UC_COMPOSITE_FAST_STARTUP: bool = false;
+
 @group(2) @binding(0) var ucCloudLayerTex: texture_2d<f32>;
 @group(2) @binding(1) var ucCloudFrontTex: texture_2d<f32>;
 @group(2) @binding(2) var ucCloudMetaTex: texture_2d<f32>;
 @group(2) @binding(4) var ucSkyShellBackTex: texture_2d<f32>;
 @group(2) @binding(5) var ucSkyShellFrontTex: texture_2d<f32>;
+@group(2) @binding(7) var ucEarthBaseMapTex: texture_2d<f32>;
 
 struct UcSkyShellOut {
   @location(0) back: vec4f,
@@ -30,8 +33,11 @@ fn ucEvalSkyShellPrepass(
 ) -> UcSkyShellOut {
   let emptyHit = UcShellHit(vec3f(0.0), 0.0, -1.0);
   var hits = array<UcShellHit, 4>(emptyHit, emptyHit, emptyHit, emptyHit);
-  let shellCount = min(UC_SHELL_COUNT, u32(uc.highFlags.z + 0.5));
-  for (var sh = 0u; sh < shellCount; sh++) {
+  let rawShellCount = u32(uc.highFlags.z + 0.5);
+  for (var sh = 0u; sh < rawShellCount; sh++) {
+    if (sh >= UC_SHELL_COUNT) {
+      break;
+    }
     let pair = ucShellEval(uc.shells[sh], uv, dir, hitsGround, groundT, lowOpaque, isLowTier, skyL);
     hits[sh * 2u] = pair.h0;
     hits[sh * 2u + 1u] = pair.h1;
@@ -48,8 +54,8 @@ fn ucEvalSkyShellPrepass(
   }
 
   var splitDist = -1.0;
-  if (lowEnabled && uc.cameraUp.w >= uc.shell.y) {
-    if (cldFront >= 0.0) {
+  if (uc.cameraUp.w >= uc.shell.y) {
+    if (lowEnabled && cldFront >= 0.0) {
       splitDist = cldFront;
     } else {
       let midLowH = 0.5 * (uc.shell.x + uc.shell.y);
@@ -213,37 +219,41 @@ fn ucSampleHalfResCloudBilateral(fullPos: vec2f, opaqueDistM: f32, hasOpaque: bo
   }
   let pts = array<vec2i, 4>(p00, p10, p01, p11);
   let zs = array<f32, 4>(z00, z10, z01, z11);
+  // Gentle edge-preserving S-curve on 0.5x Low-tier silhouettes tightens blurry "melted droplet" puffs with 0 extra fetches!
+  let isHalfResEdge = (cldDims.x * 2 <= i32(uc.viewport.x) + 2) &&
+    ((z00 < 0.0) || (z10 < 0.0) || (z01 < 0.0) || (z11 < 0.0));
+  let sf = select(f, mix(f, smoothstep(vec2f(0.14), vec2f(0.86), f), 0.38), isHalfResEdge);
   let ws = array<f32, 4>(
-    (1.0 - f.x) * (1.0 - f.y),
-    f.x * (1.0 - f.y),
-    (1.0 - f.x) * f.y,
-    f.x * f.y
+    (1.0 - sf.x) * (1.0 - sf.y),
+    sf.x * (1.0 - sf.y),
+    (1.0 - sf.x) * sf.y,
+    sf.x * sf.y
   );
   var sumC = vec4f(0.0);
-  var totalW = 0.0;
-  var nearFront = 1.0e20;
+  var sumFrontW = 0.0;
+  var sumFrontZ = 0.0;
+  let contactFeatherM = clamp(opaqueDistM * 0.065, 55.0, 220.0);
+  let contactBackM = contactFeatherM * 0.35;
   for (var i = 0; i < 4; i++) {
     let z = zs[i];
-    // Reverse-Z same-side depth bilateral gate (Gate 0 G0-1 locked: 0.000% silhouette bleed > 0.05):
-    // strictly reject clouds behind opaque terrain/buildings and skip rgba16f color loads on clear-sky texels (z < 0).
-    if (hasOpaque && z >= 0.0 && z >= opaqueDistM - 60.0) {
-      continue;
-    }
     let w = ws[i];
-    totalW += w;
     if (z >= 0.0) {
-      let c = textureLoad(ucCloudLayerTex, pts[i], 0);
-      sumC += c * w;
-      if (c.a > 0.002) {
-        nearFront = min(nearFront, z);
+      // Continuous per-tap Reverse-Z contact weight inside the 2x2 bilinear blend:
+      // strictly 0.000% bleed when cloud lies behind skyscrapers (z > opaqueDistM + contactBackM),
+      // while cloud-mountain/tower wrapping glides smoothly at sub-pixel resolution with zero 2x2 staircase teeth.
+      let tapVis = select(1.0, smoothstep(z - contactBackM, z + contactFeatherM, opaqueDistM), hasOpaque);
+      if (tapVis > 0.001) {
+        let c = textureLoad(ucCloudLayerTex, pts[i], 0);
+        let effW = w * tapVis;
+        sumC += c * effW;
+        let fW = effW * clamp(c.a, 0.0, 1.0);
+        sumFrontZ += z * fW;
+        sumFrontW += fW;
       }
     }
   }
-  if (totalW <= 1e-6) {
-    return UcBilateralCloudSample(vec4f(0.0), -1.0);
-  }
-  let outFront = select(-1.0, nearFront, nearFront < 1.0e19);
-  return UcBilateralCloudSample(sumC / totalW, outFront);
+  let outFront = select(-1.0, sumFrontZ / max(1e-6, sumFrontW), sumFrontW > 1e-5);
+  return UcBilateralCloudSample(sumC, outFront);
 }
 
 // Non-feedback, depth- & alpha-aware perceptual cross-bilateral outer-rim denoiser.
@@ -252,7 +262,7 @@ fn ucSampleHalfResCloudBilateral(fullPos: vec2f, opaqueDistM: f32, hasOpaque: bo
 // on clear sky & converged solid cloud interiors so crisp Nubis cauliflower relief stays intact.
 fn ucLoadDenoisedCloud(px: vec2i) -> vec4f {
   let c0 = textureLoad(ucCloudLayerTex, px, 0);
-  if (uc.localEast.w > 0.5 || uc.phase.z <= 1.5 || uc.groundAlbedo.w < 0.5) {
+  if (uc.localEast.w > 0.5 || uc.phase.z <= 1.5 || uc.groundAlbedo.w < 0.5 || uc.shells[0].reserved.z > 2.5) {
     return c0;
   }
   let maxPx = vec2i(textureDimensions(ucCloudLayerTex)) - vec2i(1);
@@ -570,7 +580,7 @@ fn ucGroundCloudShadow(gndPos: vec3f, gndUp: vec3f, lightDir: vec3f, viewDistM: 
   let w0 = ucSampleMacroWeather(sDelta0, n0, fp, p0Dist);
   // Smooth organic ground shadow under soaring hero VDB towers (zero hard circular disc!).
   let heroSoft = ucHeroEnvelopeActive(sDelta0, n0, h0, p0Dist);
-  let effCov = clamp(max(max(w0.coverage, w0.subCov * 0.72), heroSoft * 0.72), 0.0, 1.0);
+  let effCov = clamp(max(w0.coverage, max(w0.subCov * 0.72, heroSoft * 0.72)), 0.0, 1.0);
   let effType = max(w0.cloudType, heroSoft * 0.85);
   let targetCov0 = ucLowTargetCoverage(n0);
   let fade = ucLowHorizonFade(sDelta0, targetCov0);
@@ -781,11 +791,11 @@ fn ucCompositeEvalBase(pos: vec4f) -> UcCompositeBase {
 
         // 1) Coarse-droplet / marine-aerosol intermediate diffraction aureole (1.0-3.2 deg):
         //    bridges the crisp golden fireball smoothly into fiery amber-tangerine corona!
-        let coreScale = mix(0.0024, 0.025, sunLowFactor * (0.35 + 0.65 * min(1.0, hazeNorm))) *
-          mix(0.24, 1.0, atmoScale) * coronaScale * mix(1.0, sunAngScale, 0.35);
-        let corePow = mix(2.90, 2.32, sunLowFactor * (0.35 + 0.65 * min(1.0, hazeNorm)));
+        let coreScale = mix(0.0038, 0.025, sunLowFactor * (0.35 + 0.65 * min(1.0, hazeNorm))) *
+          mix(0.32, 1.0, atmoScale) * coronaScale * mix(1.0, sunAngScale, 0.35);
+        let corePow = mix(2.55, 2.32, sunLowFactor * (0.35 + 0.65 * min(1.0, hazeNorm)));
         let corePsf = 1.0 / pow(1.0 + sunAngOut / max(1e-4, coreScale), corePow);
-        let coreAmp = mix(0.16, 4.80, sunLowFactor) * (0.06 + 0.94 * atmoScale) * (0.45 + 0.85 * hazeNorm) * coronaInt;
+        let coreAmp = mix(0.30, 4.80, sunLowFactor) * (0.10 + 0.90 * atmoScale) * (0.45 + 0.85 * hazeNorm) * coronaInt;
         let yellowToAmber = mix(vec3f(1.22, 1.06, 0.012), vec3f(1.52, 0.48, 0.025), smoothstep(0.008, 0.036, sunAngOut)) *
           vec3f(1.0 + 0.16 * crimsonBoost, 1.0 - 0.34 * crimsonBoost, 1.0);
         let coreTint = mix(vec3f(1.0), yellowToAmber, warmEff);
@@ -949,64 +959,116 @@ fn ucCompositeEvalBase(pos: vec4f) -> UcCompositeBase {
     // On Low tier or distant ocean (> 38 km), sample dominant axis only (saves 4 full-res texture fetches/px!).
     let isLowTierGnd = uc.phase.z > 2.5 && uc.marchA.x < 56.0;
     let isHighTierGnd = uc.marchA.x >= 76.0;
-    let gw = mzTriplanarWeights(gUp);
-    let gBase = uc.weatherPhase.xyz + surfD * uc.weatherPhase.w;
-    var landNoise = vec2f(0.50, 0.50);
-    if (!isLowTierGnd) {
-      if (gDist > 38000.0) {
+    let earthDims = textureDimensions(ucEarthBaseMapTex, 0);
+    let hasEarthMap = earthDims.x > 2u;
+    var albedo = uc.groundAlbedo.rgb;
+    var oceanMask = 0.0;
+    var oceanMicroRough = 0.5;
+
+    if (hasEarthMap) {
+      // Real Esri World_Imagery WGS84 equirectangular basemap (RGB = sRGB imagery, A = exact ocean mask)
+      // aligned to ucGlobalCloudTex geodetic latitude across all altitudes (0 m -> 9,999 km, zero scale switch!).
+      let latE = ucGlobalGeodeticLat(gUp);
+      let lonE = atan2(gUp.y, gUp.x);
+      let uE = fract(lonE * (0.5 * UC_INV_PI) + 0.5);
+      let vEBase = 0.5 - latE * UC_INV_PI;
+      let gViewMuE = max(0.16, abs(dot(gUp, dir)));
+      let gFootE = (gDist * uc.mapScale.w) / gViewMuE;
+      let eMpt = (2.0 * UC_PI * uc.planet.x) / f32(earthDims.x);
+      let eMaxLod = max(0.0, log2(f32(earthDims.x)) - 1.0);
+      let eLod = clamp(log2(max(1.0, gFootE / max(1.0, eMpt))), 0.0, eMaxLod);
+      let ePadV = min(0.45, (0.5 * exp2(eLod)) / max(1.0, f32(earthDims.y)));
+      let earthSamp = textureSampleLevel(
+        ucEarthBaseMapTex,
+        ucRepeatLinear,
+        vec2f(uE, clamp(vEBase, ePadV, 1.0 - ePadV)),
+        eLod
+      );
+      oceanMask = clamp(earthSamp.a, 0.0, 1.0);
+      // Convert Esri sRGB -> physical linear albedo with crisp deep-ocean sapphire clarity and vibrant land balance.
+      let esriLin = pow(max(earthSamp.rgb, vec3f(0.0)), vec3f(2.2));
+      let landBoost = esriLin * vec3f(1.12, 1.08, 1.02);
+      let oceanBoost = max(esriLin * vec3f(0.72, 1.04, 1.38), vec3f(0.008, 0.026, 0.068));
+      albedo = mix(landBoost, oceanBoost, oceanMask);
+      if (!isLowTierGnd && gDist < 65000.0) {
+        let gBase = uc.weatherPhase.xyz + surfD * uc.weatherPhase.w;
+        let anG = abs(gUp);
         var domUv = gBase.xy;
-        if (gw.x >= gw.y && gw.x >= gw.z) {
+        if (anG.x >= anG.y && anG.x >= anG.z) {
           domUv = gBase.yz;
-        } else if (gw.y >= gw.z) {
+        } else if (anG.y >= anG.z) {
           domUv = gBase.zx;
         }
-        let p0 = ucSampleTurbulence(domUv * 2.0, 1.0).r;
-        let p1 = ucSampleTurbulence(domUv * 9.0 + vec2f(0.31, 0.67), 1.0).g;
-        landNoise = vec2f(p0, p1);
-      } else {
-        landNoise = vec2f(0.0);
-        if (gw.x > 0.04) {
-          let p0 = ucSampleTurbulence(gBase.yz * 2.0, 1.0).r;
-          let p1 = ucSampleTurbulence(gBase.yz * 9.0 + vec2f(0.31, 0.67), 1.0).g;
-          landNoise += gw.x * vec2f(p0, p1);
-        }
-        if (gw.y > 0.04) {
-          let p0 = ucSampleTurbulence(gBase.zx * 2.0, 1.0).r;
-          let p1 = ucSampleTurbulence(gBase.zx * 9.0 + vec2f(0.31, 0.67), 1.0).g;
-          landNoise += gw.y * vec2f(p0, p1);
-        }
-        if (gw.z > 0.04) {
-          let p0 = ucSampleTurbulence(gBase.xy * 2.0, 1.0).r;
-          let p1 = ucSampleTurbulence(gBase.xy * 9.0 + vec2f(0.31, 0.67), 1.0).g;
-          landNoise += gw.z * vec2f(p0, p1);
+        let microN = ucSampleTurbulence(domUv * 6.0, 1.0).rg;
+        let closeFade = 1.0 - smoothstep(18000.0, 65000.0, gDist);
+        let microMod = mix(1.0, mix(0.84, 1.16, microN.x * 0.62 + microN.y * 0.38), closeFade * mix(0.68, 0.45, oceanMask));
+        albedo *= microMod;
+        oceanMicroRough = mix(0.5, microN.x * 0.55 + microN.y * 0.45, closeFade);
+      } else if (!isLowTierGnd && oceanMask > 0.02) {
+        let waveUv = vec2f(uE * 64.0, vEBase * 32.0);
+        oceanMicroRough = ucSampleTurbulence(waveUv, 1.5).r;
+      }
+    } else {
+      let gw = mzTriplanarWeights(gUp);
+      let gBase = uc.weatherPhase.xyz + surfD * uc.weatherPhase.w;
+      var landNoise = vec2f(0.50, 0.50);
+      if (!isLowTierGnd) {
+        if (gDist > 38000.0) {
+          var domUv = gBase.xy;
+          if (gw.x >= gw.y && gw.x >= gw.z) {
+            domUv = gBase.yz;
+          } else if (gw.y >= gw.z) {
+            domUv = gBase.zx;
+          }
+          let p0 = ucSampleTurbulence(domUv * 2.0, 1.0).r;
+          let p1 = ucSampleTurbulence(domUv * 9.0 + vec2f(0.31, 0.67), 1.0).g;
+          landNoise = vec2f(p0, p1);
+        } else {
+          landNoise = vec2f(0.0);
+          if (gw.x > 0.04) {
+            let p0 = ucSampleTurbulence(gBase.yz * 2.0, 1.0).r;
+            let p1 = ucSampleTurbulence(gBase.yz * 9.0 + vec2f(0.31, 0.67), 1.0).g;
+            landNoise += gw.x * vec2f(p0, p1);
+          }
+          if (gw.y > 0.04) {
+            let p0 = ucSampleTurbulence(gBase.zx * 2.0, 1.0).r;
+            let p1 = ucSampleTurbulence(gBase.zx * 9.0 + vec2f(0.31, 0.67), 1.0).g;
+            landNoise += gw.y * vec2f(p0, p1);
+          }
+          if (gw.z > 0.04) {
+            let p0 = ucSampleTurbulence(gBase.xy * 2.0, 1.0).r;
+            let p1 = ucSampleTurbulence(gBase.xy * 9.0 + vec2f(0.31, 0.67), 1.0).g;
+            landNoise += gw.z * vec2f(p0, p1);
+          }
         }
       }
-    }
-    let landMix = clamp(landNoise.x * 0.62 + landNoise.y * 0.38, 0.0, 1.0);
-    let landTint = mix(vec3f(0.62, 0.78, 0.56), vec3f(1.18, 1.08, 0.82), landMix);
-    var albedo = uc.groundAlbedo.rgb * landTint;
-    var oceanMask = 0.0;
-    // Fast texture-backed orbital reference ocean/land backdrop (> 12 km only; replaces 4x full-res 3D FBM = ~0.38 ms!).
-    let orbGroundW = smoothstep(12000.0, 28000.0, max(0.0, uc.cameraUp.w));
-    if (orbGroundW > 0.005) {
-      let lonU = atan2(gUp.y, gUp.x) * (1.0 / (2.0 * UC_PI)) + 0.5;
-      let latV = asin(clamp(gUp.z, -1.0, 1.0)) * (1.0 / UC_PI) + 0.5;
-      let sphUv = vec2f(lonU * 2.0, latV);
-      let tWarp = ucSampleTurbulence(sphUv * 1.35 + vec2f(0.17, 0.41), 1.0).rg - vec2f(0.5);
-      let tMain = ucSampleTurbulence(sphUv * 1.85 + tWarp * 0.14 + vec2f(0.31, 0.19), 0.5).rg;
-      let detailC = ucSampleTurbulence(sphUv * 6.5 + vec2f(0.63, 0.27), 1.0).r;
-      let elev = tMain.r * 0.64 + tMain.g * 0.20 + detailC * 0.16;
-      let isLand = smoothstep(0.545, 0.585, elev);
-      let shelf = smoothstep(0.47, 0.555, elev) * (1.0 - isLand);
-      let absLatG = abs(gUp.z);
-      let deepOcean = mix(vec3f(0.010, 0.032, 0.082), vec3f(0.014, 0.038, 0.072), smoothstep(0.55, 0.92, absLatG));
-      let oceanCol = mix(deepOcean, vec3f(0.024, 0.095, 0.145), shelf * 0.72);
-      let arid = exp(-pow((absLatG - 0.42) / 0.16, 2.0)) * smoothstep(0.32, 0.72, detailC);
-      let vegCol = mix(vec3f(0.038, 0.078, 0.036), vec3f(0.072, 0.088, 0.048), smoothstep(0.18, 0.65, absLatG));
-      let landCol = mix(vegCol, vec3f(0.24, 0.19, 0.13), arid * 0.82);
-      let planetAlbedo = mix(oceanCol, landCol, isLand);
-      albedo = mix(albedo, planetAlbedo, orbGroundW);
-      oceanMask = (1.0 - isLand) * orbGroundW;
+      let landMix = clamp(landNoise.x * 0.62 + landNoise.y * 0.38, 0.0, 1.0);
+      let landTint = mix(vec3f(0.62, 0.78, 0.56), vec3f(1.18, 1.08, 0.82), landMix);
+      albedo = uc.groundAlbedo.rgb * landTint;
+      let orbGroundW = smoothstep(12000.0, 28000.0, max(0.0, uc.cameraUp.w));
+      if (orbGroundW > 0.005) {
+        let lonU = atan2(gUp.y, gUp.x) * (1.0 / (2.0 * UC_PI)) + 0.5;
+        let latV = asin(clamp(gUp.z, -1.0, 1.0)) * (1.0 / UC_PI) + 0.5;
+        let sphUv = vec2f(lonU * 2.0, latV);
+        let tWarp = ucSampleTurbulence(sphUv * 1.35 + vec2f(0.17, 0.41), 1.0).rg - vec2f(0.5);
+        let tMain = ucSampleTurbulence(sphUv * 1.85 + tWarp * 0.14 + vec2f(0.31, 0.19), 0.5).rg;
+        let detailC = ucSampleTurbulence(sphUv * 6.5 + vec2f(0.63, 0.27), 0.5).r;
+        let fineC = ucSampleTurbulence(sphUv * 24.0 + vec2f(0.11, 0.73), 0.5).r;
+        let elev = tMain.r * 0.60 + tMain.g * 0.18 + detailC * 0.14 + fineC * 0.08;
+        let isLand = smoothstep(0.545, 0.578, elev);
+        let shelf = smoothstep(0.475, 0.555, elev) * (1.0 - isLand);
+        let absLatG = abs(gUp.z);
+        let deepOcean = mix(vec3f(0.010, 0.032, 0.082), vec3f(0.014, 0.038, 0.072), smoothstep(0.55, 0.92, absLatG));
+        let oceanCol = mix(deepOcean, vec3f(0.024, 0.095, 0.145), shelf * 0.72);
+        let arid = exp(-pow((absLatG - 0.42) / 0.16, 2.0)) * smoothstep(0.30, 0.72, detailC * 0.7 + fineC * 0.3);
+        let vegCol = mix(vec3f(0.034, 0.076, 0.034), vec3f(0.072, 0.088, 0.048), smoothstep(0.18, 0.65, absLatG)) *
+          mix(0.84, 1.16, fineC);
+        let landCol = mix(vegCol, vec3f(0.24, 0.19, 0.13) * mix(0.88, 1.12, fineC), arid * 0.82);
+        let planetAlbedo = mix(oceanCol, landCol, isLand);
+        albedo = mix(albedo, planetAlbedo, orbGroundW);
+        oceanMask = (1.0 - isLand) * orbGroundW;
+        oceanMicroRough = detailC * 0.55 + fineC * 0.45;
+      }
     }
 
     var gndIrr = vec3f(0.0);
@@ -1014,44 +1076,55 @@ fn ucCompositeEvalBase(pos: vec4f) -> UcCompositeBase {
     if (uc.sunDirLux.w > 0.0) {
       let sDirG = uc.sunDirLux.xyz;
       let muS = dot(gUp, sDirG);
-      let gTargetCov = ucLowTargetCoverage(gUp);
-      // Skip expensive full-res macro-weather ground shadow on Low tier and distant hazy ocean (> 62 km).
-      let maxLowShDist = select(62000.0, 0.0, isLowTierGnd);
+      let gTargetCov = select(ucLowTargetCoverage(gUp), uc.cloudShape.x, UC_COMPOSITE_FAST_STARTUP);
+      // Skip expensive full-res macro-weather ground shadow on Low tier, fast startup prepass, distant hazy ocean (> 62 km), or when toggled off in audit mode.
+      let groundShadowOn = !UC_COMPOSITE_FAST_STARTUP && uc.shells[0].reserved.w < 0.5;
+      let maxLowShDist = select(62000.0, 0.0, isLowTierGnd || !groundShadowOn);
       var lowSh = 1.0;
-      if (maxLowShDist > 0.0 && muS > 0.015 && gDist < maxLowShDist) {
+      if (!UC_COMPOSITE_FAST_STARTUP && maxLowShDist > 0.0 && muS > 0.015 && gDist < maxLowShDist) {
         let lowShDistFade = 1.0 - smoothstep(maxLowShDist * 0.60, maxLowShDist, gDist);
         lowSh = mix(1.0, ucGroundCloudShadow(gPos, gUp, sDirG, gDist), lowShDistFade);
       }
       var highSh = 1.0;
       // Restrict full-res 2-shell Voronoi high-cloud ground shadow to low-altitude High tier (< 3.2 km, < 24 km range)
       // where subtle cirrus shadows on nearby terrain/water are visually distinguishable above atmospheric haze.
-      if (isHighTierGnd && uc.cameraUp.w < 3200.0 && uc.highFlags.y > 0.5 && uc.highFlags.w > 0.5 && muS > 0.025 && gDist < 24000.0) {
+      if (!UC_COMPOSITE_FAST_STARTUP && groundShadowOn && isHighTierGnd && uc.cameraUp.w < 3200.0 && uc.highFlags.y > 0.5 && uc.highFlags.w > 0.5 && muS > 0.025 && gDist < 24000.0) {
         let farFadeH = (1.0 - smoothstep(12000.0, 24000.0, gDist)) * ucLowHorizonFade(surfD, gTargetCov);
         if (farFadeH > 0.01) {
           highSh = mix(1.0, ucHighSunTransmittance(gPos, 0.0, gUp, sDirG), farFadeH);
         }
       }
       var globalSh = 1.0;
-      let orbShW = smoothstep(22000.0, 68000.0, max(0.0, uc.cameraUp.w)) * uc.globalCloud.x * uc.globalCloud.y;
-      if (orbShW > 0.005 && muS > 0.015 && (lowEnabled || uc.highFlags.y > 0.5)) {
+      let orbShW = select(smoothstep(22000.0, 68000.0, max(0.0, uc.cameraUp.w)) * uc.globalCloud.x * uc.globalCloud.y, 0.0, UC_COMPOSITE_FAST_STARTUP);
+      if (!UC_COMPOSITE_FAST_STARTUP && groundShadowOn && orbShW > 0.005 && muS > 0.015 && (lowEnabled || uc.highFlags.y > 0.5)) {
         let tanG = (sDirG - gUp * muS) / max(1e-4, length(sDirG - gUp * muS));
-        let shLod = ucGlobalSatelliteLod(max(gDist * uc.mapScale.w, 2600.0));
-        // Single merged global-state shadow lookup covering both low and upper decks (cuts orbital ground shadow fetches in half!).
-        let shiftAvg = min(38000.0, 3600.0 / max(0.10, muS)) / uc.planet.x;
+        let shLod = max(0.0, ucGlobalSatelliteLod(max(gDist * uc.mapScale.w, 1600.0)) - 1.05);
+        // Single merged global-state shadow lookup covering both low and upper decks (crisp 450 km stereo float!).
+        let shiftAvg = min(56000.0, 6800.0 / max(0.16, muS)) / uc.planet.x;
         let stG = ucSampleGlobalState(normalize(gUp + tanG * shiftAvg), shLod);
-        var occ = select(0.0, smoothstep(0.08, 0.72, stG.r) * 0.72, lowEnabled);
+        var occ = select(0.0, smoothstep(0.06, 0.56, stG.r) * 0.90, lowEnabled);
         if (uc.highFlags.y > 0.5) {
-          occ = 1.0 - (1.0 - occ) * (1.0 - smoothstep(0.10, 0.76, stG.g * 0.88 + stG.b * 0.52) * 0.52);
+          occ = 1.0 - (1.0 - occ) * (1.0 - smoothstep(0.08, 0.66, stG.g * 0.90 + stG.b * 0.56) * 0.62);
         }
         globalSh = mix(1.0, 1.0 - occ, orbShW);
       }
       let sh = lowSh * highSh * globalSh;
       let gSunT = ucSampleTransmittance(0.0, muS) * max(0.0, muS) * sh;
-      gndIrr += (gSunT + ucSampleSkyIrradiance(0.0, muS) * mix(0.62, 1.0, sh)) * uc.sunColor.rgb * uc.sunDirLux.w;
+      let skyShFloor = mix(0.62, 0.22, orbShW);
+      gndIrr += (gSunT + ucSampleSkyIrradiance(0.0, muS) * mix(skyShFloor, 1.0, sh)) * uc.sunColor.rgb * uc.sunDirLux.w;
       if (oceanMask > 0.01 && muS > 0.02) {
         let halfV = normalize(sDirG - dir);
-        let spec = pow(max(0.0, dot(gUp, halfV)), 42.0) * 0.16 * oceanMask;
-        sunSpecL = gSunT * uc.sunColor.rgb * uc.sunDirLux.w * spec * UC_INV_PI;
+        let ndh = max(0.0, dot(gUp, halfV));
+        let ndv = max(0.0, dot(gUp, -dir));
+        let fresnel = 0.16 + 0.84 * pow(1.0 - ndv, 4.2);
+        // Tight high-order Cox-Munk ocean sun glint (eliminates fuzzy grey orbital disc; stays strictly on Esri oceans).
+        let orbTight = smoothstep(32000.0, 220000.0, max(0.0, uc.cameraUp.w));
+        let waveMod = 0.55 + 0.90 * oceanMicroRough;
+        let specNear = pow(ndh, 1600.0) * 0.82 + pow(ndh, 520.0) * 0.015;
+        let specOrb = pow(ndh, 3600.0) * 0.68 + pow(ndh, 1100.0) * 0.006;
+        let spec = mix(specNear, specOrb, orbTight) * waveMod * fresnel * (sh * sh) * oceanMask;
+        let sunTGlint = mix(gSunT, vec3f(dot(gSunT, vec3f(0.2126, 0.7152, 0.0722))) * vec3f(0.99, 1.0, 1.04), 0.48);
+        sunSpecL = sunTGlint * uc.sunColor.rgb * uc.sunDirLux.w * spec;
       }
     }
     if (uc.moonDirLux.w > 0.0) {
@@ -1166,8 +1239,26 @@ fn ucCompositeEvalBase(pos: vec4f) -> UcCompositeBase {
   );
 }
 
+fn ucAuditHeatRamp(vIn: f32) -> vec3f {
+  let v = clamp(vIn, 0.0, 1.0);
+  if (v < 0.25) {
+    return mix(vec3f(0.03, 0.07, 0.24), vec3f(0.0, 0.58, 0.92), v * 4.0);
+  }
+  if (v < 0.50) {
+    return mix(vec3f(0.0, 0.58, 0.92), vec3f(0.10, 0.86, 0.36), (v - 0.25) * 4.0);
+  }
+  if (v < 0.75) {
+    return mix(vec3f(0.10, 0.86, 0.36), vec3f(0.98, 0.86, 0.08), (v - 0.50) * 4.0);
+  }
+  return mix(vec3f(0.98, 0.86, 0.08), vec3f(0.96, 0.12, 0.06), (v - 0.75) * 4.0);
+}
+
 fn ucCompositeFinish(b: UcCompositeBase, hdrIn: vec3f, totalCloudTrans: f32) -> vec4f {
   var hdr = hdrIn;
+  if (uc.shells[0].reserved.z > 0.5) {
+    let exposedAudit = clamp(hdr * uc.ozoneExtinction.w, vec3f(0.0), vec3f(60000.0));
+    return vec4f(exposedAudit, 1.0);
+  }
   // Physical forward Mie burn-through & golden/silver lining when translucent low/high cloud veils cross in front of the sun:
   // peaks on thin-to-mid translucent wisps (tau ~ 0.4-1.5) and drops sharply to 0 on both clear sky & opaque cloud cores!
   if (b.nearSunCone && !b.teacherMode && any(b.sunCenterT > vec3f(1e-5))) {
@@ -1254,6 +1345,40 @@ fn ucMixPremulLayer(orbRgb: vec3f, orbA: f32, volRgb: vec3f, volT: f32, volW: f3
 // Fast full-resolution composite consuming the offscreen back/front sky-shell MRT (static call graph omits ucShellEval).
 @fragment fn ucCompositePrepassMain(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let b = ucCompositeEvalBase(pos);
+  let auditMode = uc.shells[0].reserved.z;
+  if (auditMode > 2.5) {
+    let hmRgb = select(
+      vec3f(0.03, 0.05, 0.14),
+      clamp(b.cldL * uc.ozoneExtinction.w, vec3f(0.0), vec3f(1.0)),
+      b.lowEnabled && b.cldA > 0.002
+    );
+    return vec4f(hmRgb, 1.0);
+  }
+  if (auditMode > 1.5) {
+    let metaDims = vec2i(textureDimensions(ucCloudMetaTex));
+    let metaPx = clamp(
+      vec2i(pos.xy * (vec2f(metaDims) / max(vec2f(1.0), uc.viewport.xy))),
+      vec2i(0),
+      metaDims - vec2i(1)
+    );
+    let metaVal = textureLoad(ucCloudMetaTex, metaPx, 0).rg;
+    let hasLowSig = b.lowEnabled && (b.cldA > 0.002 || b.cldFront >= 0.0);
+    if (!hasLowSig) {
+      return vec4f(vec3f(0.04, 0.05, 0.09), 1.0);
+    }
+    let sampleCnt = metaVal.g * 64.0;
+    let directOk = metaVal.r > 0.75;
+    // Calibrate against both stationary (up to 48f) and live-wind/moving convergence (~10-20f):
+    // blue = well-accumulated (>=16f), cyan/green = normal live update (6-14f), yellow/red = rejected or temporal OFF.
+    var rej = 1.0 - smoothstep(1.5, 16.0, sampleCnt);
+    if (!directOk && sampleCnt < 10.0) {
+      rej = max(rej, 0.65);
+    }
+    if (uc.temporal.x < 0.5) {
+      rej = 1.0;
+    }
+    return vec4f(ucAuditHeatRamp(rej), 1.0);
+  }
   let useSkyShell = b.highActive && !(b.lowFullyOpaque && b.lowVolW >= 0.998 && uc.cameraUp.w < uc.shell.y);
   var shBack = vec4f(0.0, 0.0, 0.0, 1.0);
   var shFront = vec4f(0.0, 0.0, 0.0, 1.0);
@@ -1267,10 +1392,10 @@ fn ucMixPremulLayer(orbRgb: vec3f, orbA: f32, volRgb: vec3f, volT: f32, volW: f3
       frontT = clamp(shFront.a, 0.0, 1.0);
     }
   }
-  let needLowOrb = b.lowVolW < 0.998 || (!b.lowFullyOpaque && uc.cameraUp.w >= 14000.0);
-  let needHighOrb = b.highVolW < 0.998 || (!b.lowFullyOpaque && uc.cameraUp.w >= 16000.0);
+  let needLowOrb = !UC_COMPOSITE_FAST_STARTUP && (b.lowVolW < 0.998 || (!b.lowFullyOpaque && uc.cameraUp.w >= 14000.0));
+  let needHighOrb = !UC_COMPOSITE_FAST_STARTUP && (b.highVolW < 0.998 || (!b.lowFullyOpaque && uc.cameraUp.w >= 16000.0));
   var orb = ucEmptyGlobalPlanetLayers();
-  if (needLowOrb || needHighOrb) {
+  if (!UC_COMPOSITE_FAST_STARTUP && (needLowOrb || needHighOrb)) {
     let globalGroundT = select(1.0e9, b.gndX, b.hitsGround);
     orb = ucEvalGlobalPlanetCloud(
       b.dir,
@@ -1293,7 +1418,7 @@ fn ucMixPremulLayer(orbRgb: vec3f, orbA: f32, volRgb: vec3f, volT: f32, volW: f3
     needLowOrb && (lowBlendW < 0.998)
   );
   // High/mid cloud deck: complementary same-medium blend when viewing from above (> 24 km), else physical front/back shells.
-  var col = b.sceneL;
+  var col = select(b.sceneL, vec3f(0.0), auditMode > 0.5);
   var totalCloudTrans = lowLayer.a * (1.0 - b.ovcSeal);
   if (useSkyShell) {
     let highBlendW = clamp(b.highVolW * (1.0 - orb.highFarW), 0.0, 1.0);
@@ -1321,10 +1446,45 @@ fn ucMixPremulLayer(orbRgb: vec3f, orbA: f32, volRgb: vec3f, volT: f32, volW: f3
 // Full-resolution inline curved-shell composite (used for unbiased Teacher MC reference & fallback).
 @fragment fn ucCompositeFragmentMain(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let b = ucCompositeEvalBase(pos);
-  let needLowOrb = b.lowVolW < 0.998 || (!b.lowFullyOpaque && uc.cameraUp.w >= 14000.0);
-  let needHighOrb = b.highVolW < 0.998 || (!b.lowFullyOpaque && uc.cameraUp.w >= 16000.0);
+  let auditMode = uc.shells[0].reserved.z;
+  if (auditMode > 2.5) {
+    let hmRgb = select(
+      vec3f(0.03, 0.05, 0.14),
+      clamp(b.cldL * uc.ozoneExtinction.w, vec3f(0.0), vec3f(1.0)),
+      b.lowEnabled && b.cldA > 0.002
+    );
+    return vec4f(hmRgb, 1.0);
+  }
+  if (auditMode > 1.5) {
+    let metaDims = vec2i(textureDimensions(ucCloudMetaTex));
+    let metaPx = clamp(
+      vec2i(pos.xy * (vec2f(metaDims) / max(vec2f(1.0), uc.viewport.xy))),
+      vec2i(0),
+      metaDims - vec2i(1)
+    );
+    let metaVal = textureLoad(ucCloudMetaTex, metaPx, 0).rg;
+    let hasLowSig = b.lowEnabled && (b.cldA > 0.002 || b.cldFront >= 0.0);
+    if (!hasLowSig) {
+      return vec4f(vec3f(0.04, 0.05, 0.09), 1.0);
+    }
+    let sampleCnt = metaVal.g * 64.0;
+    let directOk = metaVal.r > 0.75;
+    // Calibrate against both stationary (up to 48f) and live-wind/moving convergence (~10-20f):
+    // blue = well-accumulated (>=16f), cyan/green = normal live update (6-14f), yellow/red = rejected or temporal OFF.
+    var rej = 1.0 - smoothstep(1.5, 16.0, sampleCnt);
+    if (!directOk && sampleCnt < 10.0) {
+      rej = max(rej, 0.65);
+    }
+    if (uc.temporal.x < 0.5) {
+      rej = 1.0;
+    }
+    return vec4f(ucAuditHeatRamp(rej), 1.0);
+  }
+  let baseSceneCol = select(b.sceneL, vec3f(0.0), auditMode > 0.5);
+  let needLowOrb = !UC_COMPOSITE_FAST_STARTUP && (b.lowVolW < 0.998 || (!b.lowFullyOpaque && uc.cameraUp.w >= 14000.0));
+  let needHighOrb = !UC_COMPOSITE_FAST_STARTUP && (b.highVolW < 0.998 || (!b.lowFullyOpaque && uc.cameraUp.w >= 16000.0));
   var orb = ucEmptyGlobalPlanetLayers();
-  if (needLowOrb || needHighOrb) {
+  if (!UC_COMPOSITE_FAST_STARTUP && (needLowOrb || needHighOrb)) {
     let globalGroundT = select(1.0e9, b.gndX, b.hitsGround);
     orb = ucEvalGlobalPlanetCloud(
       b.dir,
@@ -1379,7 +1539,7 @@ fn ucMixPremulLayer(orbRgb: vec3f, orbA: f32, volRgb: vec3f, volT: f32, volW: f3
       b.teacherMode
     );
     let hasLowDepth = b.lowEnabled && b.cldA > 0.002 && effLowFront >= 0.0;
-    var col = b.sceneL;
+    var col = baseSceneCol;
     var lowDone = !lowHasSignal;
     let highBlendW = clamp(b.highVolW * (1.0 - orb.highFarW), 0.0, 1.0);
     if (highBlendW < 0.998 && uc.cameraUp.w > 24000.0) {
@@ -1419,7 +1579,7 @@ fn ucMixPremulLayer(orbRgb: vec3f, orbA: f32, volRgb: vec3f, volT: f32, volW: f3
     totalCloudTrans = lowLayer.a * highTrans * (1.0 - b.ovcSeal);
     hdr = max(vec3f(0.0), col);
   } else {
-    var col = lowLayer.rgb + b.sceneL * lowLayer.a;
+    var col = lowLayer.rgb + baseSceneCol * lowLayer.a;
     if (orb.highA > 0.001) {
       let orbHiT = clamp(1.0 - orb.highA, 0.0, 1.0);
       col = orb.highRgb + col * orbHiT;

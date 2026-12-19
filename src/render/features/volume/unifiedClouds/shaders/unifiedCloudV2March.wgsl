@@ -105,8 +105,8 @@ fn ucV2CloudPhase(cosT: f32, iceFrac: f32) -> f32 {
   return mix(basePhase, backLobe, 0.18);
 }
 
-// Smooth Near (41 km) -> Far (320 km) 3D bandwidth-matched macro field lookup with wide 70%..98% handoff band.
-// Channels: R = smoothMacroEnv [0..0.96], G = peakSigma (m^-1), B = heroDensity [0..1], A = heightFrac [0..1].
+// Smooth circular Near (41 km) -> Far (320 km) 3D macro field lookup + radial Far perimeter feather.
+// Eliminates L-infinity square corner seams at 32 km orbital altitude and hard 160 km circular cliffs.
 fn ucV2SampleMacroField(gn: vec3f) -> vec4f {
   let maxAlt = ucV2.anchorUp.w;
   if (gn.z < 0.0 || gn.z > maxAlt) {
@@ -114,28 +114,30 @@ fn ucV2SampleMacroField(gn: vec3f) -> vec4f {
   }
   let nearHalf = ucV2.anchorEast.w;
   let farHalf = ucV2.anchorNorth.w;
-  let absMax = max(abs(gn.x), abs(gn.y));
-  if (absMax >= farHalf) {
+  let rad = length(gn.xy);
+  if (rad >= farHalf) {
     return vec4f(0.0, 0.0, 0.0, 0.0);
   }
   let w = ucV2HeightMToW(gn.z, maxAlt);
-  let nearFrac = absMax / nearHalf;
-  if (nearFrac <= 0.70) {
+  let nearFrac = rad / nearHalf;
+  if (nearFrac <= 0.56) {
     let nUvw = vec3f(gn.x / (2.0 * nearHalf) + 0.5, gn.y / (2.0 * nearHalf) + 0.5, w);
     return textureSampleLevel(ucV2NearMacroTex, ucClampLinear, nUvw, 0.0);
   }
   let fUvw = vec3f(gn.x / (2.0 * farHalf) + 0.5, gn.y / (2.0 * farHalf) + 0.5, w);
-  let farVal = textureSampleLevel(ucV2FarMacroTex, ucClampLinear, fUvw, 0.0);
-  if (nearFrac >= 0.98) {
+  var farVal = textureSampleLevel(ucV2FarMacroTex, ucClampLinear, fUvw, 0.0);
+  let farEdge = 1.0 - smoothstep(farHalf * 0.84, farHalf * 0.995, rad);
+  farVal.y *= farEdge;
+  if (nearFrac >= 0.95) {
     return farVal;
   }
   let nUvw = vec3f(gn.x / (2.0 * nearHalf) + 0.5, gn.y / (2.0 * nearHalf) + 0.5, w);
   let nearVal = textureSampleLevel(ucV2NearMacroTex, ucClampLinear, nUvw, 0.0);
-  let blend = smoothstep(0.70, 0.98, nearFrac);
+  let blend = smoothstep(0.56, 0.95, nearFrac);
   return mix(nearVal, farVal, blend);
 }
 
-// Smooth Near -> Far T-space light cache lookup: R=T1, G=Tms, B=skyVis, A=gndVis.
+// Smooth circular Near -> Far T-space light cache lookup: R=T1, G=Tms, B=skyVis, A=gndVis.
 fn ucV2SampleLightCache(gn: vec3f) -> vec4f {
   let maxAlt = ucV2.anchorUp.w;
   if (gn.z >= maxAlt) {
@@ -143,24 +145,24 @@ fn ucV2SampleLightCache(gn: vec3f) -> vec4f {
   }
   let nearHalf = ucV2.anchorEast.w;
   let farHalf = ucV2.anchorNorth.w;
-  let absMax = max(abs(gn.x), abs(gn.y));
-  if (absMax >= farHalf) {
+  let rad = length(gn.xy);
+  if (rad >= farHalf) {
     return vec4f(1.0, 1.0, 0.96, 0.72);
   }
   let w = ucV2HeightMToW(max(0.0, gn.z), maxAlt);
-  let nearFrac = absMax / nearHalf;
-  if (nearFrac <= 0.72) {
+  let nearFrac = rad / nearHalf;
+  if (nearFrac <= 0.58) {
     let nUvw = clamp(vec3f(gn.x / (2.0 * nearHalf) + 0.5, gn.y / (2.0 * nearHalf) + 0.5, w), vec3f(0.003), vec3f(0.997));
     return textureSampleLevel(ucV2NearLightTex, ucClampLinear, nUvw, 0.0);
   }
   let fUvw = clamp(vec3f(gn.x / (2.0 * farHalf) + 0.5, gn.y / (2.0 * farHalf) + 0.5, w), vec3f(0.003), vec3f(0.997));
   let farVal = textureSampleLevel(ucV2FarLightTex, ucClampLinear, fUvw, 0.0);
-  if (nearFrac >= 0.96) {
+  if (nearFrac >= 0.94) {
     return farVal;
   }
   let nUvw = clamp(vec3f(gn.x / (2.0 * nearHalf) + 0.5, gn.y / (2.0 * nearHalf) + 0.5, w), vec3f(0.003), vec3f(0.997));
   let nearVal = textureSampleLevel(ucV2NearLightTex, ucClampLinear, nUvw, 0.0);
-  return mix(nearVal, farVal, smoothstep(0.72, 0.96, nearFrac));
+  return mix(nearVal, farVal, smoothstep(0.58, 0.94, nearFrac));
 }
 
 struct UcV2MediumEval {
@@ -196,23 +198,12 @@ fn ucV2EvalDetailedSigmaFromMacro(m: vec4f, gn: vec3f, relPos: vec3f, distM: f32
   let wantMid = !UC_V2_LOW_TIER && detailLevel >= 1u;
   let wantFine = !UC_V2_LOW_TIER && detailLevel >= 2u;
 
-  // Sub-voxel LCL flat cloud-base crispness inside Near domain using P2 2D physical column summary
-  // (primary visible skin only: skip redundant 2D column fetches inside shadow taps & deep interior steps!).
-  var lclMask = 1.0;
-  let nearHalf = ucV2.anchorEast.w;
-  if (detailLevel >= 1u && abs(gn.x) < nearHalf * 0.95 && abs(gn.y) < nearHalf * 0.95 && gn.z < uc.shell.x + 260.0) {
-    let colUv = vec2f(gn.x / (2.0 * nearHalf) + 0.5, gn.y / (2.0 * nearHalf) + 0.5);
-    let col = textureSampleLevel(ucV2ColumnTex, ucClampLinear, colUv, 0.0);
-    let softSpan = mix(95.0, 26.0, clamp(col.a, 0.0, 1.0));
-    lclMask = smoothstep(col.x - softSpan, col.x + softSpan * 0.45, gn.z);
-  }
-
   // Octave 1: World-locked Meso billow (`uc.shapePhase` = 1600 m period -> 25 m/texel at Mip 0).
   let mesoLod = clamp(log2(max(1.0, footPerp / 25.0)) + select(0.0, 0.45, UC_V2_LOW_TIER), 0.0, 3.0);
   let mesoUvw = uc.shapePhase.xyz + relPos * uc.shapePhase.w;
   let dcMeso = textureSampleLevel(ucV2DetailCurlTex, ucRepeatLinear, mesoUvw, mesoLod);
   let curlVec = (dcMeso.gba - vec3f(0.5)) * 2.0;
-  let baseCalm = mix(0.40, 0.94, smoothstep(0.12, 0.68, hf));
+  let baseCalm = mix(0.55, 0.94, smoothstep(0.10, 0.65, hf));
   let curlAmpM = select(
     uc.cloudDetail.x * baseCalm * (1.0 - smoothstep(60.0, 180.0, footPerp)) * 0.72,
     0.0,
@@ -220,18 +211,33 @@ fn ucV2EvalDetailedSigmaFromMacro(m: vec4f, gn: vec3f, relPos: vec3f, distM: f32
   );
   let warpedPos = relPos + curlVec * curlAmpM;
 
+  // Sub-voxel sculpted LCL base mask strictly inside circular Near domain at low altitudes (< 10 km):
+  // modulated softly by meso billow height so looking up from 450 m shows organic stratocumulus rolls, not a flat slab!
+  var lclMask = 1.0;
+  let nearHalf = ucV2.anchorEast.w;
+  let gnRad2 = dot(gn.xy, gn.xy);
+  if (detailLevel >= 1u && uc.cameraUp.w < 10000.0 && gnRad2 < (nearHalf * 0.92) * (nearHalf * 0.92) && gn.z < uc.shell.x + 360.0) {
+    let colUv = vec2f(gn.x / (2.0 * nearHalf) + 0.5, gn.y / (2.0 * nearHalf) + 0.5);
+    let col = textureSampleLevel(ucV2ColumnTex, ucClampLinear, colUv, 0.0);
+    let softSpan = mix(135.0, 62.0, clamp(col.a, 0.0, 1.0));
+    let baseUndul = (dcMeso.r - 0.50) * 185.0;
+    let rawLcl = smoothstep(col.x + baseUndul - softSpan, col.x + baseUndul + softSpan * 0.55, gn.z);
+    let lclEdgeW = 1.0 - smoothstep((nearHalf * 0.72) * (nearHalf * 0.72), (nearHalf * 0.92) * (nearHalf * 0.92), gnRad2);
+    lclMask = mix(1.0, rawLcl, lclEdgeW * (1.0 - smoothstep(5500.0, 10000.0, uc.cameraUp.w)));
+  }
+
   // --- 1) Shallow connected cumulus sea & 18 km synoptic typhoon eyewall ---
   var procSigma = 0.0;
   var procRelief = dcMeso.r;
   let sculptedProfile = macroEnv * lclMask;
   if (sculptedProfile > 0.002 && heroDen < 0.74) {
-    let underZone = 1.0 - smoothstep(0.0, 0.24, hf);
+    let underZone = 1.0 - smoothstep(0.0, 0.28, hf);
     var billowMacro = dcMeso.r;
     var knuckleVal = dcMeso.r;
 
     // Octave 2: Rotated Secondary Knuckle (`uc.shape2Phase` = 640 m period -> Nyquist-matched <= 88 m footprint!).
     let midWeight = select(
-      (1.0 - smoothstep(28.0, 88.0, footPerp)) * mix(1.0, 0.55, underZone),
+      (1.0 - smoothstep(28.0, 88.0, footPerp)) * mix(1.0, 0.82, underZone),
       0.0,
       !wantMid
     );
@@ -250,9 +256,9 @@ fn ucV2EvalDetailedSigmaFromMacro(m: vec4f, gn: vec3f, relPos: vec3f, distM: f32
       billowMacro = mix(0.52, dcMeso.r, 0.72);
     }
 
-    let crownCarve = mix(0.84, 1.12, smoothstep(0.22, 0.90, hf));
+    let crownCarve = mix(0.88, 1.12, smoothstep(0.22, 0.90, hf));
     let shapeAmt = clamp(
-      uc.cloudShape.z * crownCarve * mix(1.0, 0.76, underZone),
+      uc.cloudShape.z * crownCarve * mix(1.0, 0.90, underZone),
       0.0,
       1.14
     );
@@ -262,8 +268,10 @@ fn ucV2EvalDetailedSigmaFromMacro(m: vec4f, gn: vec3f, relPos: vec3f, distM: f32
       smoothstep(0.16, 0.50, hf) *
       (1.0 - smoothstep(0.82, 0.99, hf)) *
       smoothstep(0.05, 0.22, sculptedProfile);
+    // Natural stratocumulus underside cellular modulation breaks uniform concrete ceiling under overcast/ground450!
+    let underCellBreak = (billowMacro - 0.52) * 0.24 * underZone * smoothstep(0.18, 0.65, sculptedProfile);
     let carveFloor = (1.0 - billowMacro) * shapeAmt * 0.76;
-    let baseSculpted = sculptedProfile + seaSwell;
+    let baseSculpted = clamp(sculptedProfile + seaSwell + underCellBreak, 0.0, 1.0);
     var pDen = mzRemap(baseSculpted, carveFloor, 1.0);
     procRelief = clamp(dcMeso.r * 0.42 + knuckleVal * 0.58, 0.0, 1.0);
 
@@ -271,28 +279,32 @@ fn ucV2EvalDetailedSigmaFromMacro(m: vec4f, gn: vec3f, relPos: vec3f, distM: f32
     let detTopCap = 0.95;
     let protrudeBand = select(
       0.0,
-      0.062 * uc.lowDetailCtrl.x * uc.cloudShape.w * (1.0 - smoothstep(5.0, 22.0, footPerp)) * (1.0 - underZone * 0.85) * smoothstep(0.08, 0.28, sculptedProfile),
+      0.062 * uc.lowDetailCtrl.x * uc.cloudShape.w * (1.0 - smoothstep(5.0, 22.0, footPerp)) * (1.0 - underZone * 0.65) * smoothstep(0.08, 0.28, sculptedProfile),
       wantFine && footPerp < 22.0
     );
+    let needUnderFine = underZone > 0.05 && uc.cameraUp.w < uc.shell.x + 200.0;
     if (
       wantFine &&
       uc.cloudShape.w > 0.001 &&
       footPerp < 56.0 &&
-      pDen < detTopCap &&
+      (pDen < detTopCap || needUnderFine) &&
       (pDen > 0.001 || (protrudeBand > 1e-4 && baseSculpted > carveFloor - protrudeBand))
     ) {
-      let detailFade = 1.0 - smoothstep(16.0, 56.0, footPerp);
+      let solidDetailGate = smoothstep(0.08, 0.28, sculptedProfile);
+      let detailFade = (1.0 - smoothstep(16.0, 56.0, footPerp)) * mix(0.25, 1.0, solidDetailGate);
       if (detailFade > 0.01) {
         let detLod = clamp(log2(max(1.0, footPerp / 3.59375)), 0.0, 3.0);
         let fineUvw = uc.detailPhase.xyz + warpedPos * uc.detailPhase.w;
         let dcFine = textureSampleLevel(ucV2DetailCurlTex, ucRepeatLinear, fineUvw, detLod);
         let fineLobe = mix(0.50, dcFine.r, detailFade);
+        // Inject 230 m cellular roll texture into underside relief so 450 m upward views see rich stratocumulus billows.
+        procRelief = mix(procRelief, procRelief * 0.50 + fineLobe * 0.50, underZone * detailFade * 0.85);
         if (protrudeBand > 1e-4) {
           let puffDome = smoothstep(0.46, 0.88, fineLobe);
           pDen = mzRemap(baseSculpted + puffDome * protrudeBand, carveFloor, 1.0);
         }
         if (pDen > 0.001) {
-          let edgeLo = mix(0.22, 0.40, underZone);
+          let edgeLo = mix(0.22, 0.36, underZone);
           let edgeBand = mix(0.38, 1.0, 1.0 - smoothstep(edgeLo, detTopCap, pDen));
           let billowMod = pow(clamp(1.0 - fineLobe, 0.0, 1.0), 1.18);
           let cut =
@@ -300,27 +312,26 @@ fn ucV2EvalDetailedSigmaFromMacro(m: vec4f, gn: vec3f, relPos: vec3f, distM: f32
             uc.cloudShape.w *
             detailFade *
             edgeBand *
-            (0.62 * uc.lowDetailCtrl.y * mix(1.0, 0.34, underZone));
+            (0.62 * uc.lowDetailCtrl.y * mix(1.0, 0.56, underZone));
           pDen = mzRemap(pDen, cut, 1.0);
           procRelief = clamp(dcMeso.r * 0.24 + knuckleVal * 0.34 + fineLobe * 0.42, 0.0, 1.0);
         }
       }
     } else if (UC_V2_LOW_TIER && uc.cloudShape.w > 0.001 && footPerp < 56.0 && pDen > 0.001 && pDen < detTopCap) {
-      // Zero-fetch analytic mean detail erosion (fineLobe = 0.50 -> 0.5^1.18 = 0.44135) matching High tier's
-      // bay-edge trim so Low tier keeps clean open-ocean bays with zero sparkling debris dots!
       let detailFade = 1.0 - smoothstep(16.0, 56.0, footPerp);
-      let edgeLo = mix(0.22, 0.40, underZone);
+      let edgeLo = mix(0.22, 0.36, underZone);
       let edgeBand = mix(0.38, 1.0, 1.0 - smoothstep(edgeLo, detTopCap, pDen));
       let cut =
         0.44135 *
         uc.cloudShape.w *
         detailFade *
         edgeBand *
-        (0.62 * uc.lowDetailCtrl.y * mix(1.0, 0.34, underZone));
+        (0.62 * uc.lowDetailCtrl.y * mix(1.0, 0.56, underZone));
       pDen = mzRemap(pDen, cut, 1.0);
     }
 
-    let pinFloor = mix(0.014, 0.044, smoothstep(4.0, 24.0, footPerp));
+    // Smooth gentle pinprick cleanup (no harsh hard-cut rim chopping that creates sharp aliased 4-8 px dots).
+    let pinFloor = mix(0.016, 0.048, smoothstep(4.0, 24.0, footPerp));
     if (pDen > pinFloor) {
       // Match v1 crisp skin optical thickness (`lowDetailCtrl.w` crispness) while cleanly trimming sub-pixel 1-px
       // pinprick remnants (`pinFloor`) in mid/far open-ocean bays during rapid pan/yaw!
@@ -426,15 +437,15 @@ fn ucV2QueryBrick(gn: vec3f) -> UcV2BrickHit {
   let fbz = min(UC_V2_FAR_BZ - 1u, u32(clamp(w, 0.0, 0.99999) * f32(UC_V2_FAR_BZ)));
   let farOcc = ucV2Bricks[UC_V2_NEAR_BRICK_COUNT + (fbz * UC_V2_FAR_BY + fby) * UC_V2_FAR_BX + fbx].x != 0u;
 
-  if (nearFrac < 0.98) {
+  if (nearFrac < 0.998) {
     let nux = clamp(gn.x / (2.0 * nearHalf) + 0.5, 0.0, 0.99999);
     let nuy = clamp(gn.y / (2.0 * nearHalf) + 0.5, 0.0, 0.99999);
     let nbx = min(UC_V2_NEAR_BX - 1u, u32(nux * f32(UC_V2_NEAR_BX)));
     let nby = min(UC_V2_NEAR_BY - 1u, u32(nuy * f32(UC_V2_NEAR_BY)));
     let nbz = min(UC_V2_NEAR_BZ - 1u, u32(clamp(w, 0.0, 0.99999) * f32(UC_V2_NEAR_BZ)));
     let nearOcc = ucV2Bricks[(nbz * UC_V2_NEAR_BY + nby) * UC_V2_NEAR_BX + nbx].x != 0u;
-    // Inside [0.70, 0.98] blend zone, require BOTH Near and Far bricks empty before skipping (strictly 0 false skips!).
-    let occ = select(nearOcc, nearOcc || farOcc, nearFrac >= 0.70);
+    // Across the circular Near->Far [0.55, 1.0] transition, require BOTH Near and Far bricks empty before skipping.
+    let occ = select(nearOcc, nearOcc || farOcc, length(gn.xy) >= nearHalf * 0.54);
     let cellM = (2.0 * nearHalf) / f32(UC_V2_NEAR_BX);
     let xLo = -nearHalf + f32(nbx) * cellM;
     let yLo = -nearHalf + f32(nby) * cellM;
@@ -483,9 +494,13 @@ fn ucV2EvalLighting(
   // while collapsing deep-interior & far-field near shadows to 1 lean tap (deep cores are dominated by lc.g multi-scatter!).
   let nearTaps = select(1u, baseTaps, curT > 0.44 && footPerp < 20.0 && med.sigma > 0.0008);
   let skinDetLvl = select(1u, 2u, curT > 0.48 && footPerp < 20.0);
+  let cosLight = select(-1.0, dot(rayDir, lightDir), hasLight);
+  let closeBacklit = (1.0 - smoothstep(1200.0, 5200.0, distM)) * smoothstep(0.52, 0.88, cosLight);
   var tauNear = 0.0;
   if (hasLight) {
-    let jitter = 0.85 + 0.30 * shadowSeed;
+    // Calm near-shadow tap jitter on close backlit crowns so high-g forward phase never amplifies blue-noise frost!
+    let jitAmp = mix(0.24, 0.05, closeBacklit);
+    let jitter = (1.0 - 0.5 * jitAmp) + jitAmp * shadowSeed;
     let highSunTight = mix(1.0, 0.70, smoothstep(0.30, 0.85, muLight));
     let d0 = select(
       select(dc * 0.14, clamp(dc * 0.095 * highSunTight, 18.0, 34.0), nearTaps == 2u),
@@ -533,7 +548,13 @@ fn ucV2EvalLighting(
   let atmT = ucV2SampleTransmittance(hKm, muLight);
   var scatter = vec3f(0.0);
   if (hasLight) {
-    let directRad = lightRad * atmT;
+    var directRad = lightRad * atmT;
+    if (UC_V2_ENABLE_LUNAR && isLunar) {
+      let lumaDir = mzLuma(directRad);
+      let lowMoonDir = 1.0 - smoothstep(0.06, 0.34, max(0.0, muLight));
+      let coolLunarDir = mix(vec3f(0.84, 0.93, 1.15), vec3f(0.76, 0.89, 1.18), lowMoonDir);
+      directRad = mix(directRad, vec3f(lumaDir) * coolLunarDir, 0.78) * mix(1.0, 1.48, lowMoonDir);
+    }
     let cosT = dot(rayDir, lightDir);
     let msGain = clamp(uc.cloudDetail.z, 0.55, 1.42);
     let uLut = clamp(cosT * 0.5 + 0.5, 0.0, 1.0) * 512.0;
@@ -547,7 +568,8 @@ fn ucV2EvalLighting(
 
     // 4-order decoupled liquid-droplet scattering driven purely by T-space (t1, tMs): zero self-shadowing!
     let rawLow = t1 * ucV2CloudPhase(cosT, med.iceFrac) + a * pow(t1Safe, 0.44) * p14.x;
-    let solarEdgeCap = mix(2.6, 4.8, smoothstep(0.90, 0.996, cosT) * pow(t1Safe, 0.60));
+    // Soft-shoulder close backlit forward scatter so foreground crowns retain sculpted cauliflower relief instead of butter-white clip.
+    let solarEdgeCap = mix(2.15, mix(3.35, 2.55, closeBacklit), smoothstep(0.90, 0.996, cosT) * pow(t1Safe, 0.62));
     var lowScat = min(rawLow, solarEdgeCap);
 
     let midHighOrders =
@@ -558,38 +580,42 @@ fn ucV2EvalLighting(
     let baseFace = mix(0.46, 1.0, pow(max(0.0, muLight), 0.34));
     let sunLitFace = mix(baseFace, 1.0, sunlitCheek * 0.80);
     let crownLift = mix(mix(0.66, 1.22, sunlitCheek), 1.26, smoothstep(0.08, 0.78, med.heightFrac));
-    let fwdSub = 1.0 + 0.42 * pow(max(0.0, cosT * 0.5 + 0.5), 2.2) * pow(tMsSafe, 0.54);
+    let fwdSub = 1.0 + mix(0.42, 0.22, closeBacklit) * pow(max(0.0, cosT * 0.5 + 0.5), 2.2) * pow(tMsSafe, 0.54);
     let highSunCalm = mix(1.0, 0.76, smoothstep(0.32, 0.82, max(0.0, muLight)));
     let highOrderDiffuse = 0.27 * highSunCalm * msGain * sunLitFace * crownLift * fwdSub * pow(tMsSafe, 0.60);
     let deepSlab = 0.052 * highSunCalm * msGain * (1.0 / (1.0 + 0.085 * tauEff));
-    var highScat = midHighOrders + highOrderDiffuse + deepSlab;
+    var highScat = (midHighOrders + highOrderDiffuse + deepSlab) * mix(1.0, 0.84, closeBacklit * (1.0 - sunlitCheek * 0.55));
 
     // Schneider Beer-Powder applied primarily to low-order scatter (18% to high-order keeps crowns bright white!).
     let powderRaw = 1.0 - uc.cloudDetail.y * exp(-tauNear * 1.45 - med.sigma * 14.0);
     let fwdRelease = smoothstep(0.14, 0.82, cosT);
     let powder = mix(powderRaw, 1.0, fwdRelease);
-    let powderW = smoothstep(0.004, 0.028, med.sigma);
+    let powderW = smoothstep(0.008, 0.036, med.sigma);
     lowScat *= mix(1.0, powder, powderW);
     highScat *= mix(1.0, mix(1.0, powder, 0.18), powderW);
 
-    // Sculpted sunlit cauliflower lobe & inter-turret valley relief (gives noon cloud seas tactile 3D depth!).
-    let lobeMask = smoothstep(0.06, 0.40, med.heightFrac) * (1.0 - smoothstep(32.0, 125.0, footPerp));
-    let lobeAmp = mix(0.24, 0.28, med.heroWeight) * uc.lowDetailCtrl.z;
-    let lobeShade = mix(1.0 - lobeAmp, 1.0 + lobeAmp * 0.85, smoothstep(0.18, 0.82, med.relief));
-    lowScat *= mix(1.0, lobeShade, lobeMask * (0.65 + 0.35 * sunOpen));
-    highScat *= mix(1.0, mix(1.0, lobeShade, 0.58), lobeMask);
+    // Sculpted sunlit cauliflower lobe & inter-turret valley relief:
+    // flips smoothly to transmission-aligned shading on upward underside views (thick cloud bellies darker, thin gaps brighter!).
+    let viewUpDir = clamp(dot(rayDir, wpUp), 0.0, 1.0);
+    let underFlip = viewUpDir * (1.0 - smoothstep(0.04, 0.45, med.heightFrac));
+    let lobeMask = max(smoothstep(0.06, 0.40, med.heightFrac), underFlip * 0.92) * (1.0 - smoothstep(38.0, 145.0, footPerp));
+    let lobeAmp = mix(mix(0.31, 0.37, med.heroWeight), 0.42, underFlip) * uc.lowDetailCtrl.z;
+    let lobeSignal = mix(med.relief, 1.0 - med.relief, underFlip);
+    let lobeShade = mix(1.0 - lobeAmp, 1.0 + lobeAmp * 0.90, smoothstep(0.16, 0.84, lobeSignal));
+    lowScat *= mix(1.0, lobeShade, lobeMask * (0.72 + 0.28 * sunOpen));
+    highScat *= mix(1.0, mix(1.0, lobeShade, mix(0.70, 0.88, underFlip)), lobeMask);
 
-    // Top-down & oblique crown volumetric dome contrast (carves shaded troughs between rolling cumulus swells!).
+    // Top-down & oblique crown volumetric dome contrast (carves deep velvety troughs between rolling cumulus swells!).
     let viewDown = clamp(-dot(rayDir, wpUp), 0.0, 1.0);
-    let crownDepthMask = smoothstep(0.08, 0.56, viewDown) * smoothstep(0.14, 0.50, med.heightFrac);
+    let crownDepthMask = smoothstep(0.06, 0.52, viewDown) * smoothstep(0.12, 0.48, med.heightFrac);
     if (crownDepthMask > 0.005) {
-      let crownH = smoothstep(0.18, 0.88, med.heightFrac);
+      let crownH = smoothstep(0.16, 0.88, med.heightFrac);
       let domeShape = clamp(med.relief * 0.58 + crownH * 0.28 + smoothstep(0.14, 0.84, med.macroEnv) * 0.14, 0.0, 1.0);
-      let domeContrast = mix(0.42, 1.08, smoothstep(0.18, 0.80, domeShape));
-      let noonTopDamp = mix(1.0, 0.80, smoothstep(0.35, 0.82, muLight) * smoothstep(0.32, 0.85, viewDown));
-      let topMod = mix(1.0, domeContrast * noonTopDamp, crownDepthMask * (1.0 - med.heroWeight * 0.45));
+      let domeContrast = mix(0.34, 1.14, smoothstep(0.18, 0.80, domeShape));
+      let noonTopDamp = mix(1.0, 0.84, smoothstep(0.35, 0.82, muLight) * smoothstep(0.32, 0.85, viewDown));
+      let topMod = mix(1.0, domeContrast * noonTopDamp, crownDepthMask * (1.0 - med.heroWeight * 0.35));
       lowScat *= topMod;
-      highScat *= mix(1.0, topMod, 0.62);
+      highScat *= mix(1.0, topMod, 0.72);
     }
 
     // Golden-hour peach-amber subsurface warmth + crisp forward silver lining.
@@ -605,8 +631,8 @@ fn ucV2EvalLighting(
     let directFrac = pow(tMsSafe, 0.92);
     let highColor = mix(fillColor, directRad, directFrac * 0.45);
     let rimLobe = pow(max(0.0, cosT * 0.5 + 0.5), 2.2);
-    let silverEdge = exp(-tauNear * 0.72) * (1.0 - pow(t1Safe, 1.65)) * pow(max(0.0, cosT), 3.0) * (0.28 + 0.36 * lowSun);
-    let rimGlow = lowSun * directFrac * (1.0 - exp(-tauNear * 1.8)) * rimLobe * 0.36;
+    let silverEdge = exp(-tauNear * 0.72) * (1.0 - pow(t1Safe, 1.65)) * pow(max(0.0, cosT), 3.0) * (0.30 + 0.38 * lowSun) * mix(1.0, 0.86, closeBacklit);
+    let rimGlow = lowSun * directFrac * (1.0 - exp(-tauNear * 1.8)) * rimLobe * mix(0.38, 0.28, closeBacklit);
     scatter += directRad * (lowScat + silverEdge) + highColor * (highScat + rimGlow);
   }
 
@@ -617,13 +643,19 @@ fn ucV2EvalLighting(
   let twilight = select(0.0, smoothstep(-0.08, 0.08, muLight) * (1.0 - smoothstep(0.08, 0.28, muLight)), !isLunar);
   let duskWrap = select(0.0, smoothstep(0.06, -0.04, muLight) * smoothstep(-0.14, -0.05, muLight), !isLunar);
   let lowMoon = select(0.0, 1.0 - smoothstep(0.06, 0.34, max(0.0, muLight)), isLunar);
-  let skyVis = mix(0.58, 1.02, lc.b);
+  let skyVis = mix(0.46, 1.06, lc.b);
   let densityRatio = clamp(med.sigma / max(1e-4, UC_PEAK_SIGMA_BASE * max(0.05, uc.cloudShape.y)), 0.0, 1.25);
-  let puffOpen = clamp(1.0 - (densityRatio * 0.44 + med.relief * 0.56), 0.0, 1.0);
-  let underSculpt = mix(1.0, mix(0.84, 1.32, smoothstep(0.16, 0.80, puffOpen)), baseZone * (1.0 - med.heroWeight * 0.50));
-  let heightAo = mix(0.70, 1.0, smoothstep(0.02, 0.62, med.heightFrac));
-  let cavityAo = mix(0.74, 1.0, 1.0 - med.macroEnv * 0.32 * (1.0 - med.heightFrac)) *
-    mix(0.76, 1.08, smoothstep(0.18, 0.84, med.relief));
+  let puffOpen = clamp(1.0 - (densityRatio * 0.42 + med.relief * 0.58), 0.0, 1.0);
+  let viewUpSky = clamp(dot(rayDir, wpUp), 0.0, 1.0);
+  let underViewW = viewUpSky * baseZone;
+  // Sculpted stratocumulus underside cell contrast (aligns cavityAo with transmission so thick cloud bellies stay moody & thin gaps glow!).
+  let underRangeLo = mix(0.80, 0.44, viewUpSky);
+  let underRangeHi = mix(1.30, 1.62, viewUpSky);
+  let underSculpt = mix(1.0, mix(underRangeLo, underRangeHi, smoothstep(0.14, 0.82, puffOpen)), baseZone * (1.0 - med.heroWeight * 0.45));
+  let heightAo = mix(0.66, 1.0, smoothstep(0.02, 0.62, med.heightFrac));
+  let cavitySignal = mix(med.relief, 1.0 - med.relief, underViewW);
+  let cavityAo = mix(0.68, 1.0, 1.0 - med.macroEnv * 0.38 * (1.0 - med.heightFrac)) *
+    mix(0.66, 1.16, smoothstep(0.16, 0.84, cavitySignal));
   var skyFactor = heightAo * cavityAo * skyVis * underSculpt;
 
   let viewDownSky = clamp(-dot(rayDir, wpUp), 0.0, 1.0);
@@ -637,10 +669,10 @@ fn ucV2EvalLighting(
 
   if (isLunar) {
     let rawLuma = mzLuma(skyIrr);
-    let lunarLuma = max(rawLuma, lightLux * (0.042 + 0.175 * lowMoon));
-    let coolNightSky = mix(vec3f(0.84, 0.93, 1.16), vec3f(0.74, 0.86, 1.14), lowMoon);
-    skyIrr = mix(skyIrr, vec3f(lunarLuma) * coolNightSky, mix(0.45, 0.72, lowMoon));
-    skyFactor = max(skyFactor, mix(0.44, 0.78, lowMoon) * mix(baseZone, 1.0, lowMoon * 0.72) * underSculpt);
+    let lunarLuma = max(rawLuma, lightLux * (0.055 + 0.245 * lowMoon));
+    let coolNightSky = mix(vec3f(0.82, 0.92, 1.18), vec3f(0.72, 0.86, 1.18), lowMoon);
+    skyIrr = mix(skyIrr, vec3f(lunarLuma) * coolNightSky, mix(0.58, 0.82, lowMoon));
+    skyFactor = max(skyFactor, mix(0.48, 0.84, lowMoon) * mix(baseZone, 1.0, lowMoon * 0.76) * underSculpt);
   } else {
     if (twilight > 0.001) {
       skyFactor = max(skyFactor, twilight * 0.44 * baseZone * cavityAo * underSculpt);
@@ -664,7 +696,11 @@ fn ucV2EvalLighting(
   if (!UC_V2_LOW_TIER && hasLight && uc.cloudExtra.x > 0.001) {
     let gndIrr = (atmT * 0.94 * max(0.0, muLight) * 0.72 + skyUnit * 0.96) * lightRad;
     let gLuma = mzLuma(uc.groundAlbedo.rgb);
-    let softAlbedo = mix(uc.groundAlbedo.rgb, vec3f(gLuma), 0.72);
+    let softAlbedo = select(
+      mix(uc.groundAlbedo.rgb, vec3f(gLuma), 0.72),
+      vec3f(gLuma) * vec3f(0.74, 0.88, 1.16),
+      isLunar
+    );
     scatter += gndIrr * softAlbedo * (UC_INV_PI * UC_INV_PI * 1.48 * uc.cloudExtra.x) * lc.a;
   }
 
@@ -728,11 +764,11 @@ fn ucV2EvalLighting(
   let stbn0 = ucV2Stbn(vec2i(fullPixelInit), 0);
   let stbn1 = ucV2Stbn(vec2i(fullPixelInit), 1);
   let rawJit = fract(stbn0 + sweepF * 0.61803399);
-  let jitter = select(rawJit, mix(0.25, 0.75, rawJit), UC_V2_LOW_TIER);
-  let shadowSeed = fract(stbn1 + sweepF * 0.32471796);
-
   let sunAlign = select(-1.0, dot(rayDir, uc.sunDirLux.xyz), !UC_V2_ENABLE_LUNAR && uc.sunDirLux.w > 0.0);
   let moonAlign = select(-1.0, dot(rayDir, uc.moonDirLux.xyz), UC_V2_ENABLE_LUNAR && uc.moonDirLux.w > 0.0);
+  let calmBacklitJit = smoothstep(0.70, 0.94, sunAlign) * select(1.0, 0.0, UC_V2_LOW_TIER);
+  let jitter = select(mix(rawJit, mix(0.22, 0.78, rawJit), calmBacklitJit), mix(0.25, 0.75, rawJit), UC_V2_LOW_TIER);
+  let shadowSeed = fract(stbn1 + sweepF * 0.32471796);
   let stopT = mix(0.028, 1e-5, smoothstep(0.9996, 0.99993, max(sunAlign, moonAlign)));
 
   let maxCloudSteps = u32(ucV2.marchCtrl.x);
@@ -748,19 +784,23 @@ fn ucV2EvalLighting(
   var inCloud = false;
   var emptyStreak = 0u;
   var cloudSteps = 0u;
+  var totalIters = 0u;
+  let inCloudBandCam = uc.cameraUp.w < uc.shell.y + 260.0;
   // Generous outer iteration cap lets cheap brick skips & 1-fetch macro-empty strides traverse the full 160 km
   // horizon without EVER starving cloud integration steps or dropping Hero VDB towers into coarse horizon tail!
   let maxIters = maxCloudSteps + 220u;
 
   for (var iter = 0u; iter < maxIters; iter++) {
-    if (rayT >= tEnd || T <= stopT || cloudSteps >= maxCloudSteps) {
+    let dynStopT = mix(stopT, max(stopT, 0.056), smoothstep(38000.0, 115000.0, rayT));
+    if (rayT >= tEnd || T <= dynStopT || cloudSteps >= maxCloudSteps) {
       break;
     }
+    totalIters = iter + 1u;
     let relPos = rayDir * rayT;
     let gn = ucV2WorldRelToGnomonic(relPos, ucV2);
 
-    // Exit cleanly if ray left the 320 km Far domain horizontally or top altitude.
-    if (max(abs(gn.x), abs(gn.y)) >= ucV2.anchorNorth.w * 0.998 || gn.z > maxAlt + 200.0) {
+    // Exit cleanly along the circular 320 km Far boundary or top altitude.
+    if (dot(gn.xy, gn.xy) >= ucV2.anchorNorth.w * ucV2.anchorNorth.w * 0.996 || gn.z > maxAlt + 200.0) {
       break;
     }
 
@@ -789,12 +829,15 @@ fn ucV2EvalLighting(
     // Level 2: Inside an occupied brick, stride fast through clear air (single 3D macro fetch, ZERO detail/lighting!)
     // until hitting actual macro cloud envelope or Hero VDB tower — then bisect back cleanly into fine march!
     if (!inCloud) {
-      let inFarDom = max(abs(gn.x), abs(gn.y)) >= ucV2.anchorEast.w * 0.96;
-      let baseEmptyDt = select(
+      let inFarDom = dot(gn.xy, gn.xy) >= (ucV2.anchorEast.w * 0.92) * (ucV2.anchorEast.w * 0.92);
+      var baseEmptyDt = select(
         clamp(175.0 + rayT * 0.014, 175.0, 380.0),
         clamp(360.0 + rayT * 0.018, 360.0, 980.0),
         inFarDom
       );
+      if (inCloudBandCam && rayT < 420.0) {
+        baseEmptyDt = min(baseEmptyDt, max(28.0, rayT * 0.35));
+      }
       let emptyDt = min(tEnd - rayT, select(baseEmptyDt, baseEmptyDt * 1.12, UC_V2_LOW_TIER));
       let probeT = min(tEnd, rayT + emptyDt * select(mix(0.25, 0.85, jitter), mix(0.38, 0.72, jitter), UC_V2_LOW_TIER));
       let pPos = rayDir * probeT;
@@ -825,16 +868,29 @@ fn ucV2EvalLighting(
     }
 
     // Level 3: Fine volumetric integration inside active macro envelope / Hero VDB tower!
-    // Tighten close-up visible outer skin (`rayT < 4.4 km && T > 0.42`) to ~30 m so cauliflower florets resolve sharply,
-    // while smoothly accelerating deep opaque interiors (`T < 0.42`) up to 2.35x and skipping invisible fine octaves!
-    let distScale = 1.0 + rayT * 0.000062;
+    // Accelerate grazing far-horizon step growth beyond 22 km (eliminates 1-px horizon max-step red band),
+    // while refining close-up visible outer skins (< 3.8 km) to eliminate backlit blue-noise grain.
+    let distScale = 1.0 + rayT * 0.000062 + max(0.0, rayT - 22000.0) * 0.000145;
     let nearSkinRefine = select(
       1.0,
-      mix(0.65, 1.0, smoothstep(1400.0, 4400.0, rayT)),
-      !UC_V2_LOW_TIER && rayT < 4400.0 && T > 0.46
+      mix(0.46, 1.0, smoothstep(700.0, 3800.0, rayT)),
+      !UC_V2_LOW_TIER && rayT < 3800.0 && T > 0.36
     );
     let deepBoost = mix(1.0, 2.65, smoothstep(0.48, 0.06, T));
-    var dt = min(tEnd - rayT, clamp(minStep * distScale * nearSkinRefine * deepBoost, minStep * 0.65, maxStep * deepBoost));
+    let allowEmptyBoost = (T <= 0.50) || (rayT >= 22000.0) || inCloudBandCam;
+    let rawEmptyBoost = select(1.0, 1.0 + max(0.0, min(f32(emptyStreak) - 1.0, 3.0)) * 0.36, allowEmptyBoost);
+    let erodedEmptyBoost = select(rawEmptyBoost, min(rawEmptyBoost, 1.35), T > 0.72 && rayT < 6000.0);
+    var dt = min(
+      tEnd - rayT,
+      clamp(
+        minStep * distScale * nearSkinRefine * deepBoost * erodedEmptyBoost,
+        minStep * 0.44,
+        maxStep * max(deepBoost, erodedEmptyBoost)
+      )
+    );
+    if (inCloudBandCam && rayT < 340.0 && emptyStreak == 0u) {
+      dt = min(dt, max(16.0, minStep * mix(0.34, 1.0, smoothstep(20.0, 340.0, rayT))));
+    }
     let sampleT = rayT + dt * jitter;
     let sPos = rayDir * sampleT;
     let sGn = ucV2WorldRelToGnomonic(sPos, ucV2);
@@ -850,17 +906,21 @@ fn ucV2EvalLighting(
       continue;
     }
 
-    // Refine thin translucent wisps (e.g. overhead fragmented cumulus undersides) to prevent coarse-step grain!
-    if (!UC_V2_LOW_TIER && T > 0.50 && mSample.x < 0.32 && mSample.z < 0.05 && rayT < 12000.0) {
+    // Refine thin translucent wisps (e.g. bay edges & overhead fragmented cumulus undersides) to prevent coarse-step sparkle!
+    if (!UC_V2_LOW_TIER && T > 0.50 && mSample.x < 0.34 && mSample.z < 0.05 && rayT < 14000.0) {
       dt = min(dt, minStep * 0.72 * distScale);
     }
 
-    emptyStreak = 0u;
     let primDetLvl = select(select(0u, 1u, T > 0.18), 2u, T > 0.46);
     let med = ucV2EvalDetailedSigmaFromMacro(mSample, sGn, sPos, sampleT, primDetLvl);
-    let sigma = med.sigma;
+    var sigma = med.sigma;
+    if (inCloudBandCam && sampleT < 34.0) {
+      let nearCamFade = smoothstep(1.5, 34.0, sampleT);
+      sigma *= nearCamFade;
+    }
 
     if (sigma > 1e-5) {
+      emptyStreak = 0u;
       let lit = ucV2EvalLighting(sGn, sPos, sampleT, med, rayDir, shadowSeed, T);
       let stepT = exp(-sigma * dt);
       // Energy-conserving analytical Beer-Lambert segment integral: L += T * S * (1 - exp(-sigma * dt))
@@ -869,10 +929,37 @@ fn ucV2EvalLighting(
       frontWeighted += sampleT * wHit;
       frontWeightSum += wHit;
       T *= stepT;
+      if (!inCloudBandCam || rayT >= 340.0 || (iter & 1u) == 0u) {
+        cloudSteps += 1u;
+      }
+    } else {
+      emptyStreak += 1u;
+      if ((emptyStreak & 3u) == 0u) {
+        cloudSteps += 1u;
+      }
     }
 
     rayT += dt;
-    cloudSteps += 1u;
+  }
+
+  // Zero-cost full-screen uniform audit branch for Step Cost heatmap (uc.shells[0].reserved.z == 3.0).
+  if (uc.shells[0].reserved.z > 2.5) {
+    let stepRatio = clamp(f32(cloudSteps) / max(1.0, f32(maxCloudSteps)), 0.0, 1.0);
+    let iterRatio = clamp(f32(totalIters) / max(1.0, f32(maxIters)), 0.0, 1.0);
+    let costNorm = pow(clamp(stepRatio * 1.15 + iterRatio * 0.28, 0.0, 1.0), 0.72);
+    var hmCol = vec3f(0.03, 0.06, 0.22);
+    if (costNorm < 0.25) {
+      hmCol = mix(vec3f(0.03, 0.07, 0.24), vec3f(0.0, 0.58, 0.92), costNorm * 4.0);
+    } else if (costNorm < 0.50) {
+      hmCol = mix(vec3f(0.0, 0.58, 0.92), vec3f(0.10, 0.86, 0.36), (costNorm - 0.25) * 4.0);
+    } else if (costNorm < 0.75) {
+      hmCol = mix(vec3f(0.10, 0.86, 0.36), vec3f(0.98, 0.86, 0.08), (costNorm - 0.50) * 4.0);
+    } else {
+      hmCol = mix(vec3f(0.98, 0.86, 0.08), vec3f(0.96, 0.12, 0.06), (costNorm - 0.75) * 4.0);
+    }
+    let normScale = max(1e-6, uc.mieExtinction.w * uc.ozoneExtinction.w);
+    let outFrontCost = select(tStart, frontWeighted / max(1e-6, frontWeightSum), frontWeightSum > 1e-6);
+    return UcV2MarchOut(vec4f(hmCol / normScale, 1.0), max(10.0, outFrontCost));
   }
 
   // Horizon tail closure (lean macro-field evaluation avoids duplicating ucV2EvalDetailedSigma & ucV2EvalLighting VGPRs!).
@@ -893,12 +980,20 @@ fn ucV2EvalLighting(
         break;
       }
       let tm = ucV2SampleMacroField(tGn);
-      let tSig = max(tm.x, tm.z) * tm.y * 0.65;
+      // Use erosion-consistent Gauss-Hermite expected extinction & underside shade so horizon tail blends seamlessly.
+      let tSig = ucV2EvalMacroExpectedSigma(tm);
       if (tSig > 1e-5) {
         let lcT = ucV2SampleLightCache(tGn);
         let hKmT = max(0.0, tGn.z * 0.001);
         let muLT = dot(ucV2.anchorUp.xyz, lDirT);
-        let litT = lRadT * (ucV2SampleTransmittance(hKmT, muLT) * (0.22 * lcT.g + 0.08 * lcT.r) + ucV2SampleSkyIrradiance(hKmT, muLT) * (UC_INV_PI * 0.62 * uc.cloudDetail.w * lcT.b));
+        let atmTT = ucV2SampleTransmittance(hKmT, muLT);
+        let dirTT = select(
+          atmTT,
+          mix(atmTT, vec3f(mzLuma(atmTT)) * vec3f(0.82, 0.92, 1.14), 0.60),
+          isLunarTail
+        );
+        let baseShadeT = mix(0.55, 1.0, smoothstep(0.05, 0.55, tm.w));
+        let litT = lRadT * (dirTT * (0.20 * lcT.g + 0.07 * lcT.r) * baseShadeT + ucV2SampleSkyIrradiance(hKmT, muLT) * (UC_INV_PI * 0.58 * uc.cloudDetail.w * lcT.b));
         let stepT = exp(-tSig * tailDt);
         let wHit = T * (1.0 - stepT);
         L += wHit * litT;

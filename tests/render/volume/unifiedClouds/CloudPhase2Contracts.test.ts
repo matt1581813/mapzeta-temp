@@ -101,6 +101,16 @@ test('Cloud v2 WGSL modules enforce Core-legal storage formats and exact binding
   assert.ok(brickSrc.includes('@workgroup_size(8, 8, 1)'));
   assert.ok(brickSrc.includes('var<workgroup>'));
   assert.ok(lightSrc.includes('ucV2EvalMacroExpectedSigma'));
+
+  // Verify continuous sub-voxel wind advection shift and close-range cloud fly-through refinement are wired.
+  const commonSrc = readFileSync(resolve(shaderRoot, 'unifiedCloudV2Common.wgsl'), 'utf8');
+  const cacheSrc = readFileSync(
+    resolve(process.cwd(), 'src/render/features/volume/unifiedClouds/cache/CloudVolumeCache.ts'),
+    'utf8'
+  );
+  assert.ok(commonSrc.includes('windShift: vec4f'));
+  assert.ok(cacheSrc.includes('windShiftGx'));
+  assert.ok(marchSrc.includes('nearCamFade'));
 });
 
 test('discrete central-difference curl from ucDcEvalVectorPotential is strictly divergence-free under 8-bit quantization', () => {

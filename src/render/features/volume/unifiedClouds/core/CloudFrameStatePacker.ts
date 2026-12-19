@@ -47,6 +47,13 @@ export interface UnifiedCloudFrameLight {
   readonly timeCut: boolean;
 }
 
+export type UnifiedCloudAuditViewMode = 'final' | 'cloudOnly' | 'historyRejection' | 'stepCost';
+
+export interface UnifiedCloudAuditOptions {
+  readonly viewMode?: UnifiedCloudAuditViewMode;
+  readonly groundCloudShadowEnabled?: boolean;
+}
+
 export interface CompositeSpecialization {
   readonly enableHigh: boolean;
   readonly enableNearSlab: boolean;
@@ -79,6 +86,7 @@ export interface CloudFramePackContext {
   readonly timestampMs: number;
   readonly overrideExposureScale: number | undefined;
   readonly hasVdbAtlas: boolean;
+  readonly nubisAssetFlags?: number;
   readonly hasGlobalCloudMap: boolean;
   readonly hasGlobalWeatherLayer1: boolean;
   readonly hasActiveCyclone: boolean;
@@ -168,7 +176,8 @@ export const UNIFORM_REGION_OFFSET =
   UNIFORM_SHELLS_OFFSET + CLOUD_SHELL_SLOT_COUNT * CLOUD_SHELL_UNIFORM_FLOATS;
 export const UNIFORM_SYNOPTIC_OFFSET = UNIFORM_REGION_OFFSET + 8;
 export const UNIFORM_LIGHTGRID_OFFSET = UNIFORM_SYNOPTIC_OFFSET + 16;
-export const UNIFORM_FLOATS = UNIFORM_LIGHTGRID_OFFSET + 16;
+export const UNIFORM_SHAPE_OFFSET = UNIFORM_LIGHTGRID_OFFSET + 16;
+export const UNIFORM_FLOATS = UNIFORM_SHAPE_OFFSET + 16;
 export const UNIFORM_BYTES = UNIFORM_FLOATS * 4;
 export const AP_WIDTH = 64;
 export const AP_HEIGHT = 64;
@@ -179,11 +188,11 @@ export const SKY_VIEW_HEIGHT = 64;
 export const PHASE_LUT_ENTRIES = 513;
 export const PHASE_LUT_BYTES = PHASE_LUT_ENTRIES * 16;
 
-const SHAPE_PERIOD_M = 1600.0;
-const CURL_PERIOD_M = 1100.0;
-const DETAIL_PERIOD_M = 230.0;
-const WARP_PERIOD_M = 126000.0;
-const VDB_CELL_M = 6800.0;
+const SHAPE_PERIOD_M = 1950.0;
+const CURL_PERIOD_M = 1350.0;
+const DETAIL_PERIOD_M = 280.0;
+const WARP_PERIOD_M = 138000.0;
+const VDB_CELL_M = 7600.0;
 const VDB_WRAP_CELLS = 1024;
 const MAX_RAY_DIST_M = 240000.0;
 const LIGHT_SIG_FLOATS = 8;
@@ -298,6 +307,8 @@ export function buildCloudPhaseLutData(): Float32Array<ArrayBuffer> {
  */
 export class CloudFrameStatePacker {
   readonly uniformData = new Float32Array(UNIFORM_FLOATS);
+  private _auditViewModeCode = 0;
+  private _auditDisableGroundShadow = 0;
   readonly resolvedAtmo = resolveAtmosphereParameters('standardEarth');
   readonly bottomRadiusMetres: number;
   readonly atmosphereHeightMetres: number;
@@ -312,6 +323,7 @@ export class CloudFrameStatePacker {
   private _driftMetresX = 0;
   private _driftMetresY = 0;
   private _driftMetresZ = 0;
+  private readonly _lowDriftScratch: [number, number, number] = [0, 0, 0];
   private _updraftMetresX = 0;
   private _updraftMetresY = 0;
   private _updraftMetresZ = 0;
@@ -436,12 +448,36 @@ export class CloudFrameStatePacker {
     return this._frameIndex;
   }
 
+  get lowDriftMetres(): readonly [number, number, number] {
+    this._lowDriftScratch[0] = this._driftMetresX;
+    this._lowDriftScratch[1] = this._driftMetresY;
+    this._lowDriftScratch[2] = this._driftMetresZ;
+    return this._lowDriftScratch;
+  }
+
   get hasPendingCommit(): boolean {
     return this._pendingCommit.active;
   }
 
   get pendingSecondaryMoonSkipped(): boolean {
     return this._pendingCommit.secondaryMoonSkipped;
+  }
+
+  /** Latest exposure multiplier packed into `uc.ozoneExtinction.w`. */
+  get latestExposureScale(): number {
+    return this.uniformData[119] ?? 1.0;
+  }
+
+  /** Configure zero-cost diagnostic view mode and ground cloud shadow toggle packed into `shells[0].reserved.zw`. */
+  setAuditOptions(options?: UnifiedCloudAuditOptions): void {
+    const mode = options?.viewMode ?? 'final';
+    const nextCode = mode === 'cloudOnly' ? 1 : mode === 'historyRejection' ? 2 : mode === 'stepCost' ? 3 : 0;
+    const prevCode = this._auditViewModeCode;
+    this._auditViewModeCode = nextCode;
+    this._auditDisableGroundShadow = options?.groundCloudShadowEnabled === false ? 1 : 0;
+    if (prevCode !== nextCode && (prevCode === 3 || nextCode === 3)) {
+      this._histValid = false;
+    }
   }
 
   invalidateHistory(): void {
@@ -561,9 +597,10 @@ export class CloudFrameStatePacker {
                     ? 0.12
                     : 0.0;
         if (baseUpdraftMps > 0) {
-          const updraftSpeed =
-            baseUpdraftMps * Math.min(1.5, Math.max(0.35, settings.windSpeedMetresPerSecond / 12.0));
-          const upDist = updraftSpeed * dt;
+          // Keep vertical convective boiling gentle and decoupled from high horizontal wind tests
+          // (e.g. 10x advection audits) so temporal reprojection tracks wind-advected clouds cleanly.
+          const updraftSpeed = baseUpdraftMps * 0.42;
+          const upDist = Math.min(0.008, updraftSpeed * dt);
           this._updraftMetresX += camera.unitUp[0] * upDist;
           this._updraftMetresY += camera.unitUp[1] * upDist;
           this._updraftMetresZ += camera.unitUp[2] * upDist;
@@ -701,6 +738,7 @@ export class CloudFrameStatePacker {
     } else {
       hardResetKey = `${settings.enabled}|${settings.lowCloudEnabled}|${settings.lowCloudRegime}|${settings.quality}|${settings.lightingMode}`;
       softParamKey = [
+        settings.cloudShapeStyle,
         settings.coverage.toFixed(4),
         settings.densityScale.toFixed(4),
         settings.baseAltitudeMetres.toFixed(1),
@@ -966,12 +1004,13 @@ export class CloudFrameStatePacker {
       camera.heightMetres <= 10000.0
         ? lowMaxRayDistM
         : Math.min(1400000.0, Math.max(lowMaxRayDistM, camera.heightMetres * 2.5 + camHorizM * 0.65));
+    const wp = settings.weatherPeriodMetres;
     setVec4(
       d,
       128,
       settings.baseAltitudeMetres,
       settings.topAltitudeMetres,
-      settings.weatherPeriodMetres,
+      wp,
       dynamicMaxRayDistM
     );
     setVec4(d, 132, settings.coverage, settings.densityScale, settings.shapeErosion, settings.detailErosion);
@@ -1020,41 +1059,8 @@ export class CloudFrameStatePacker {
       this._teacherSamples,
       spec.skyProbeEnabled ? 1 : 0
     );
-    // Tier-calibrated march budgets paired with World-Locked 3D Light-Field Froxel + Tiny MLP
-    // targeting full-pipeline 1440p GPU budgets: low ~1 ms, medium ~3 ms, high ~5 ms (±1 ms).
-    const effMaxSteps =
-      settings.quality === 'low'
-        ? 48
-        : settings.quality === 'medium'
-          ? 68
-          : settings.quality === 'high'
-            ? 84
-            : spec.maxMarchSteps;
-    const effMinStep =
-      settings.quality === 'low'
-        ? 68
-        : settings.quality === 'medium'
-          ? 54
-          : settings.quality === 'high'
-            ? 62
-            : spec.minStepMetres;
-    const effMaxStep =
-      settings.quality === 'low'
-        ? 560
-        : settings.quality === 'medium'
-          ? 520
-          : settings.quality === 'high'
-            ? 600
-            : spec.maxStepMetres;
-    const effStepGrowth =
-      settings.quality === 'low'
-        ? 0.032
-        : settings.quality === 'medium'
-          ? 0.026
-          : settings.quality === 'high'
-            ? 0.036
-            : spec.stepGrowth;
-    setVec4(d, 152, effMaxSteps, effMinStep, effMaxStep, effStepGrowth);
+    // Preserve exact 9091d04 quality-tier march budgets without aggressive Froxel downscaling.
+    setVec4(d, 152, spec.maxMarchSteps, spec.minStepMetres, spec.maxStepMetres, spec.stepGrowth);
     setVec4(
       d,
       156,
@@ -1063,7 +1069,6 @@ export class CloudFrameStatePacker {
       spec.fineShadowTaps,
       spec.detailMaxFootprintMetres
     );
-    const wp = settings.weatherPeriodMetres;
     const lowMacroCoherence =
       lowRegimeId === 0
         ? 0.28
@@ -1090,24 +1095,24 @@ export class CloudFrameStatePacker {
                 : 0.56;
     const lowShapeScale =
       lowRegimeId === 0
-        ? 0.88
+        ? 0.84
         : lowRegimeId === 1
-          ? 1.0
+          ? 0.98
           : lowRegimeId === 2
             ? 1.08
             : lowRegimeId === 3
-              ? 1.14
+              ? 1.28
               : lowRegimeId === 4
-                ? 1.24
-                : 1.62;
+                ? 1.22
+                : 1.5;
     const lowMacroPeriodM =
       lowRegimeId === 3
-        ? wp * 1.08
+        ? wp * 1.18
         : lowRegimeId === 4
-          ? wp * 1.2
+          ? wp * 1.24
           : lowRegimeId === 5
-            ? wp * 1.25
-            : wp * 1.15;
+            ? wp * 1.3
+            : wp * 1.36;
     const shapePeriodM = SHAPE_PERIOD_M * lowShapeScale;
     setVec4(d, 160, posFract64(sx / wp), posFract64(sy / wp), posFract64(sz / wp), 1.0 / wp);
     setVec4(
@@ -1162,6 +1167,7 @@ export class CloudFrameStatePacker {
 
     const invWp = 1.0 / wp;
     const invWp2 = 0.43 * invWp;
+    const invWpC = 2.15 * invWp;
     setVec4(
       d,
       188,
@@ -1187,7 +1193,7 @@ export class CloudFrameStatePacker {
       posFract64((sx * 0.8 + sy * 0.6) * invWp2 + 0.77)
     );
 
-    const s2Scale = 2.08 / shapePeriodM;
+    const s2Scale = 2.15 / shapePeriodM;
     setVec4(
       d,
       200,
@@ -1332,9 +1338,10 @@ export class CloudFrameStatePacker {
       setVec4(d, 232, 2, -1, 0.82, 0.19);
       setVec4(d, 236, 0.68, 0.24, 0.08, 0.09);
     } else {
-      setVec4(d, 228, 2, 0, 0, 2);
-      setVec4(d, 232, 1, -1, 0.14, 0.63);
-      setVec4(d, 236, 0.4, 0.36, 0.24, 0.11);
+      // Exact 0.50-mean grand aperiodic 1x1 warped synoptic massif wave (breaks 2x2 biscuit grid without starving coverage!).
+      setVec4(d, 228, 1, 0, 0, 1);
+      setVec4(d, 232, 1, -1, 0.18, 0.61);
+      setVec4(d, 236, 0.44, 0.34, 0.22, 0.36);
     }
     setVec4(
       d,
@@ -1481,6 +1488,9 @@ export class CloudFrameStatePacker {
       companionPeriodMetres: settings.midCloudPeriodMetres,
     });
 
+    d[UNIFORM_SHELLS_OFFSET + 78] = this._auditViewModeCode;
+    d[UNIFORM_SHELLS_OFFSET + 79] = this._auditDisableGroundShadow;
+
     d.set(globalRegionBounds, UNIFORM_REGION_OFFSET);
     if (globalReady && hasGlobalCloudMap) {
       d.set(globalRegionMeta, UNIFORM_REGION_OFFSET + 4);
@@ -1530,7 +1540,7 @@ export class CloudFrameStatePacker {
     const lgCenterOffsetV = lgIy * lgCellM - lgDv;
     const lgBaseAltM = Math.max(40.0, settings.baseAltitudeMetres - 240.0);
     const lgHeroExtraM =
-      effectiveVdbBlendWeight > 0.001 && hasVdbAtlas ? 1450.0 * effectiveVdbBlendWeight : 0.0;
+      effectiveVdbBlendWeight > 0.001 && hasVdbAtlas ? 1650.0 * effectiveVdbBlendWeight : 0.0;
     const lgTopAltM = settings.topAltitudeMetres + lgHeroExtraM + 120.0;
     const lgInvHeightSpan = 1.0 / Math.max(300.0, lgTopAltM - lgBaseAltM);
     setVec4(
@@ -1544,6 +1554,39 @@ export class CloudFrameStatePacker {
     setVec4(d, UNIFORM_LIGHTGRID_OFFSET + 4, this._lgAxisX0, this._lgAxisX1, this._lgAxisX2, 1.0 / lgSpanX);
     setVec4(d, UNIFORM_LIGHTGRID_OFFSET + 8, this._lgAxisY0, this._lgAxisY1, this._lgAxisY2, 1.0 / lgSpanY);
     setVec4(d, UNIFORM_LIGHTGRID_OFFSET + 12, lgBaseAltM, lgInvHeightSpan, lgCellM, 0.8);
+
+    // Pack native dual-style signed-field shaping & 58-deg non-periodic cluster weather phases:
+    const sculptWeight = settings.cloudShapeStyle === 'sculpted' ? 1.0 : 0.0;
+    const sheetMix =
+      lowRegimeId === 5 ? 0.92 : lowRegimeId === 3 ? 0.48 : lowRegimeId === 4 ? 0.28 : 0.0;
+    const cos58 = 0.5299192642332049;
+    const sin58 = 0.848048096156426;
+    const nubisAssetFlags = ctx.nubisAssetFlags ?? 0;
+    setVec4(d, UNIFORM_SHAPE_OFFSET, sculptWeight, sheetMix, invWpC, nubisAssetFlags);
+    setVec4(
+      d,
+      UNIFORM_SHAPE_OFFSET + 4,
+      posFract64((sy * cos58 - sz * sin58) * invWpC + 0.67),
+      posFract64((sy * sin58 + sz * cos58) * invWpC + 0.29),
+      posFract64((sz * cos58 - sx * sin58) * invWpC + 0.41),
+      posFract64((sz * sin58 + sx * cos58) * invWpC + 0.83)
+    );
+    setVec4(
+      d,
+      UNIFORM_SHAPE_OFFSET + 8,
+      posFract64((sx * cos58 - sy * sin58) * invWpC + 0.19),
+      posFract64((sx * sin58 + sy * cos58) * invWpC + 0.61),
+      0.43,
+      2.15
+    );
+    const eShear = Math.sin(lowHeadingRad);
+    const nShear = Math.cos(lowHeadingRad);
+    const shDx = camera.east[0] * eShear + camera.north[0] * nShear;
+    const shDy = camera.east[1] * eShear + camera.north[1] * nShear;
+    const shDz = camera.east[2] * eShear + camera.north[2] * nShear;
+    const shLen = Math.hypot(shDx, shDy, shDz) || 1.0;
+    const shearMetres = 220.0 + sheetMix * 320.0 + (lowRegimeId === 2 ? 180.0 : 0.0);
+    setVec4(d, UNIFORM_SHAPE_OFFSET + 12, shDx / shLen, shDy / shLen, shDz / shLen, shearMetres);
 
     const currLgQ = this._currLightGridQ;
     const pLightDir = lgPrimaryIsSun ? light.sunDirectionMapped : light.moonDirectionMapped;

@@ -50,8 +50,9 @@ test('CloudPipelineLibrary Phase 1 pass layouts strictly enforce sampled-texture
     CLOUD_PHASE1_SLOT_BUDGET.sceneCompositePrepass.group1Textures
   );
 
-  // Hard Phase 1 slot ceilings aligned with docs/sceneWindCloudAlignment.md.
-  assert.ok(CLOUD_PHASE1_SLOT_BUDGET.march.totalSampledTextures <= 11);
+  // Hard Phase 1 slot ceilings aligned with docs/sceneWindCloudAlignment.md (ucLightGridTex removed -> march <= 10).
+  assert.equal(CLOUD_PHASE1_SLOT_BUDGET.march.group2Textures, 0);
+  assert.ok(CLOUD_PHASE1_SLOT_BUDGET.march.totalSampledTextures <= 10);
   assert.ok(CLOUD_PHASE1_SLOT_BUDGET.lightGrid.totalSampledTextures <= 9);
   assert.ok(CLOUD_PHASE1_SLOT_BUDGET.composite.totalSampledTextures <= 12);
   assert.ok(CLOUD_PHASE1_SLOT_BUDGET.sceneCompositePrepass.totalSampledTextures <= 13);

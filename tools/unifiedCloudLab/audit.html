@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MapZeta Cloud v2 · 渲染审计台 (Audit Bench)</title>
+    <link rel="stylesheet" href="/audit.css" />
+  </head>
+  <body>
+    <canvas id="cloud-canvas"></canvas>
+
+    <!-- 实时性能与状态 HUD（DOM 独立渲染，绝不烘焙到画布） -->
+    <section id="perf-hud" class="hud-card" aria-label="实时性能与渲染状态">
+      <div class="hud-top">
+        <span class="hud-brand">CLOUD v2 AUDIT</span>
+        <span id="hud-mode-badge" class="badge">Standalone · High</span>
+        <span id="hud-error-badge" class="badge badge-ok">GPU OK</span>
+      </div>
+      <div class="hud-grid">
+        <div class="hud-cell">
+          <span class="hud-k">RES</span>
+          <span id="hud-res" class="hud-v">--</span>
+        </div>
+        <div class="hud-cell">
+          <span class="hud-k">FPS</span>
+          <span id="hud-fps" class="hud-v accent">--</span>
+        </div>
+        <div class="hud-cell">
+          <span class="hud-k">ALT</span>
+          <span id="hud-alt" class="hud-v">--</span>
+        </div>
+        <div class="hud-cell">
+          <span class="hud-k">SUN</span>
+          <span id="hud-sun" class="hud-v">--</span>
+        </div>
+      </div>
+      <div class="hud-timings">
+        <div class="timing-pill"><span>cloud</span><strong id="hud-t-cloud">--</strong></div>
+        <div class="timing-pill"><span>high_cloud</span><strong id="hud-t-high">--</strong></div>
+        <div class="timing-pill"><span>comp</span><strong id="hud-t-comp">--</strong></div>
+        <div class="timing-pill total"><span>total</span><strong id="hud-t-total">--</strong></div>
+      </div>
+      <div id="hud-heatmap-legend" class="heatmap-legend hidden">
+        <span id="hud-legend-lo">0 / 稳定</span>
+        <div class="heatmap-bar"></div>
+        <span id="hud-legend-hi">100% / 失效</span>
+      </div>
+      <div class="hud-foot">
+        <span id="hud-cam-pose">lon -- · lat -- · hdg -- · pitch --</span>
+        <span id="hud-track-status">手动飞行 (左拖转向 / 滚轮升降 / WASD+QE)</span>
+      </div>
+    </section>
+
+    <!-- 一键隐藏/显示面板悬浮按钮（始终可点击，用于同机位干净截屏） -->
+    <div class="floating-actions">
+      <button id="btn-toggle-hud" type="button" class="pill-btn" title="隐藏/显示左上性能 HUD">
+        隐藏 HUD
+      </button>
+      <button id="btn-toggle-panel" type="button" class="pill-btn primary" title="快捷键 H">
+        隐藏面板 (H)
+      </button>
+    </div>
+
+    <!-- 右侧审计控制面板 -->
+    <aside id="audit-panel" class="audit-dock" aria-label="渲染审计控制台">
+      <header class="dock-header">
+        <div>
+          <h1>Cloud 渲染审计台</h1>
+          <p class="dock-sub">API: <code>window.__cloudAudit</code> · 交互全盲区验收</p>
+        </div>
+      </header>
+
+      <!-- 1. 视角与自动化压力轨迹 -->
+      <section class="panel-sec">
+        <h2>1. 固定可复现机位</h2>
+        <div class="btn-grid cols-2">
+          <button id="cam-ground450" data-viewpoint="ground450" type="button" class="ctrl-btn">
+            地面仰视 (450m)
+          </button>
+          <button id="cam-backlit2300" data-viewpoint="backlit2300" type="button" class="ctrl-btn">
+            贴云正逆光 (2.3km)
+          </button>
+          <button id="cam-noon3200" data-viewpoint="noon3200" type="button" class="ctrl-btn active">
+            正午满云海 (3.2km)
+          </button>
+          <button id="cam-mountain" data-viewpoint="mountainCross" type="button" class="ctrl-btn accent-btn">
+            穿山/几何体交叉
+          </button>
+          <button id="cam-inside" data-viewpoint="insideCloud" type="button" class="ctrl-btn">
+            云层内部 (Inside)
+          </button>
+          <button id="cam-orbit30" data-viewpoint="orbit30" type="button" class="ctrl-btn">
+            轨道交接 (30km)
+          </button>
+        </div>
+        <div class="btn-grid cols-2 mt-6">
+          <button id="cam-orbit450" data-viewpoint="orbit450" type="button" class="ctrl-btn">
+            轨道云影 (450km)
+          </button>
+          <button id="cam-orbit9999" data-viewpoint="orbit9999" type="button" class="ctrl-btn">
+            太空整球 (9999km)
+          </button>
+        </div>
+
+        <h3 class="sub-h">自动化压力轨迹</h3>
+        <div class="btn-grid cols-1">
+          <button id="track-flythrough" data-track="verticalFlyThrough" type="button" class="ctrl-btn">
+            轨迹 1：垂直穿云 (580m → 2.2km → 4.85km)
+          </button>
+          <button id="track-ascent" data-track="orbitAscent" type="button" class="ctrl-btn">
+            轨迹 2：连续拉升至轨道 (2km → 1500km)
+          </button>
+          <button id="track-yaw" data-track="highSpeedYaw" type="button" class="ctrl-btn">
+            轨迹 3：高速横飞 + 急偏航 (含穿云山体)
+          </button>
+        </div>
+        <div class="track-bar-row">
+          <button id="btn-track-pause" type="button" class="ctrl-btn sm">暂停 / 继续</button>
+          <button id="btn-track-reset" type="button" class="ctrl-btn sm">重置轨迹</button>
+          <button id="btn-track-stop" type="button" class="ctrl-btn sm">停止</button>
+        </div>
+        <div class="progress-wrap">
+          <div id="track-progress-fill" class="progress-fill"></div>
+        </div>
+      </section>
+
+      <!-- 2. 档位与渲染层隔离 -->
+      <section class="panel-sec">
+        <h2>2. 档位（原地切换）与层隔离</h2>
+        <div class="seg-group" role="group" aria-label="渲染质量档位">
+          <button id="tier-low" data-quality="low" type="button" class="seg-btn">Low</button>
+          <button id="tier-medium" data-quality="medium" type="button" class="seg-btn">Medium</button>
+          <button id="tier-high" data-quality="high" type="button" class="seg-btn active">High</button>
+        </div>
+        <div class="res-row" role="group" aria-label="物理渲染分辨率">
+          <button id="res-1440p" data-res-mode="1440p" type="button" class="seg-btn active">
+            锁定 2560×1440 (1440P)
+          </button>
+          <button id="res-window" data-res-mode="window" type="button" class="seg-btn">
+            跟随窗口
+          </button>
+        </div>
+        <div class="check-grid">
+          <label class="chk-row">
+            <input id="toggle-low" type="checkbox" checked />
+            <span>低积云 (Low Volume)</span>
+          </label>
+          <label class="chk-row">
+            <input id="toggle-mid" type="checkbox" checked />
+            <span>中层高积云 (Mid Shell)</span>
+          </label>
+          <label class="chk-row">
+            <input id="toggle-high" type="checkbox" checked />
+            <span>高空卷云 (High Cirrus)</span>
+          </label>
+          <label class="chk-row">
+            <input id="toggle-hero" type="checkbox" checked />
+            <span>Hero 对流塔 (VDB)</span>
+          </label>
+          <label class="chk-row">
+            <input id="toggle-temporal" type="checkbox" checked />
+            <span>时域重投影 (Temporal)</span>
+          </label>
+          <label class="chk-row">
+            <input id="toggle-shadow" type="checkbox" checked />
+            <span>地表 / 海面云影</span>
+          </label>
+          <label class="chk-row">
+            <input id="toggle-global-drive" type="checkbox" />
+            <span>全球气象统一驱动 (Global Drive)</span>
+          </label>
+          <label class="chk-row highlight-row">
+            <input id="toggle-geometry" type="checkbox" />
+            <span>穿云参考山体/建筑 (Reverse-Z)</span>
+          </label>
+        </div>
+      </section>
+
+      <!-- 3. 全天候光照、气候与动态风速 -->
+      <section class="panel-sec">
+        <h2>3. 气候预设、光照与风速演进</h2>
+        <label class="field-label" for="select-climate">WMO 全天候气象预设</label>
+        <select id="select-climate" class="ctrl-select"></select>
+
+        <label class="field-label mt-8">云体造型风格（原生有符号场）</label>
+        <div class="seg-group" role="group" aria-label="云体造型风格">
+          <button id="shape-natural" data-shapestyle="natural" type="button" class="seg-btn active">
+            自然柔云 (Gonchar)
+          </button>
+          <button id="shape-sculpted" data-shapestyle="sculpted" type="button" class="seg-btn">
+            飞行立体云 (Tailfin)
+          </button>
+        </div>
+
+        <div class="slider-head">
+          <label class="field-label" for="range-sun-elev">太阳高度角</label>
+          <span id="val-sun-elev" class="mono-val">66.0°</span>
+        </div>
+        <div class="sun-row">
+          <input id="range-sun-elev" type="range" min="-15" max="90" step="0.5" value="66" />
+          <button id="btn-full-moon" type="button" class="ctrl-btn sm moon-btn">满月月夜</button>
+        </div>
+
+        <label class="field-label mt-8">云体演进风速</label>
+        <div class="seg-group" role="group" aria-label="风速倍速">
+          <button id="wind-0x" data-wind="0x" type="button" class="seg-btn">暂停 (0×)</button>
+          <button id="wind-1x" data-wind="1x" type="button" class="seg-btn active">1× 正常</button>
+          <button id="wind-10x" data-wind="10x" type="button" class="seg-btn">10× 加速</button>
+        </div>
+      </section>
+
+      <!-- 4. Debug 渲染视图 -->
+      <section class="panel-sec">
+        <h2>4. Debug 渲染视图</h2>
+        <label class="field-label" for="select-view-mode">输出诊断模式</label>
+        <select id="select-view-mode" class="ctrl-select">
+          <option value="final">Final（最终合成）</option>
+          <option value="cloudOnly">Cloud Only（黑底纯云 RGB）</option>
+          <option value="historyRejection">History Rejection（重投影失效热力图）</option>
+          <option value="stepCost">Step Cost（步进开销热力图）</option>
+        </select>
+        <p id="view-mode-hint" class="hint-text">
+          当前显示最终合成画面；切换热力图时自动跳过 Bloom/AgX 以保留准确色阶。
+        </p>
+      </section>
+    </aside>
+
+    <div id="boot-banner" class="boot-banner">正在初始化 WebGPU Scene Worker 与体积云资源…</div>
+    <script type="module" src="/build/auditMain.js"></script>
+  </body>
+</html>

@@ -809,16 +809,20 @@ fn ucSharedGeoMesoFast(up: vec3f, footM: f32, tileM: f32) -> f32 {
   let tileScale = uc.planet.x / tileM;
   let dLod = clamp(log2(max(1.0, (footM * 512.0) / tileM)) + 0.55, 0.35, 6.4);
   let fineW = (1.0 - smoothstep(1400.0, 12000.0, footM)) * 0.34;
-  let au = abs(uRot);
-  var uv: vec2f;
-  if (au.x >= au.y && au.x >= au.z) {
-    uv = uRot.yz * tileScale;
-  } else if (au.y >= au.x && au.y >= au.z) {
-    uv = uRot.zx * tileScale + vec2f(0.31, 0.57);
-  } else {
-    uv = uRot.xy * tileScale + vec2f(0.67, 0.19);
+  let dW = max(abs(uRot) - vec3f(0.32), vec3f(0.0));
+  let dW2 = dW * dW;
+  let wRaw = dW2 * dW2;
+  let w = wRaw / max(1e-5, wRaw.x + wRaw.y + wRaw.z);
+  var rawVal = 0.0;
+  if (w.x > 0.01) {
+    rawVal += w.x * ucSharedMesoSamplePlane(uRot.yz * tileScale, dLod, fineW);
   }
-  let rawVal = ucSharedMesoSamplePlane(uv, dLod, fineW);
+  if (w.y > 0.01) {
+    rawVal += w.y * ucSharedMesoSamplePlane(uRot.zx * tileScale + vec2f(0.31, 0.57), dLod, fineW);
+  }
+  if (w.z > 0.01) {
+    rawVal += w.z * ucSharedMesoSamplePlane(uRot.xy * tileScale + vec2f(0.67, 0.19), dLod, fineW);
+  }
   return clamp((rawVal - UC_SHARED_MESO_MEAN) * UC_SHARED_MESO_INV_SPAN, -1.0, 1.0);
 }
 

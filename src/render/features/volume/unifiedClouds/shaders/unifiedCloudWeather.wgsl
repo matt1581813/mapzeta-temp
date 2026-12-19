@@ -94,7 +94,7 @@ fn ucShellEffectiveMacroUv(surfD: vec3f, shell: UcCloudShell, poleW: f32) -> vec
 }
 
 // Strictly world-locked single-fetch dominant-face synoptic warp (exact same Float64 phase & rotation angle
-// as uc.weatherRot*.zw -> mathematically 100% invariant under arbitrary camera translation and rotation!).
+// as uc.weatherRot*.zw -> mathematically 100% invariant under arbitrary camera translation and rotation).
 fn ucSampleSynopticWarp(surfD: vec3f, n: vec3f) -> vec2f {
   let an = abs(n);
   let invP = 0.43 / max(1.0, uc.shell.z);
@@ -200,11 +200,11 @@ fn ucBuildMacroWeather(
 ) -> UcMacroWeather {
   let macroMod = macroRaw.x;
   let deckSignal = clamp(raw.x * 0.82 + raw.y * 0.34 + (macroMod - 0.42) * 0.30, 0.0, 1.0);
-  // Broad mesoscale cloud-bank tower signal (low weight on sharp local_weather point spots avoids volcanic cones).
-  let towerSignal = clamp(macroRaw.y * 0.56 + macroRaw.x * 0.34 + raw.y * 0.10, 0.0, 1.0);
+  // Broad mesoscale tower envelope (ZERO sharp high-freq raw.y pin-spikes -> completely eliminates vertical stalagmites!).
+  let towerSignal = clamp(macroRaw.x * 0.46 + macroRaw.y * 0.40 + macroPot.x * 0.14, 0.0, 1.0);
 
   // Stepped mesoscale LCL variation (terrace-quantized moisture pools + cloud-size moisture correlation):
-  // breaks the ruler-flat horizon base plane into naturally staggered multi-level cloud bases across 300-550 m!
+  // breaks the ruler-flat horizon base plane into naturally staggered multi-level cloud bases across 300-550 m.
   let lclRaw = clamp(macroMod * 0.56 + macroPot.y * 0.44, 0.0, 1.0);
   let lclTerrace = mix(lclRaw, smoothstep(0.28, 0.72, lclRaw), 0.55);
   let sizeDropM = -(towerSignal - 0.42) * 180.0;
@@ -216,7 +216,7 @@ fn ucBuildMacroWeather(
     let globalDriven = UC_DRIVEN_DECK || (uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5);
     if (effCov < 0.96) {
       if (globalDriven) {
-        // Shared probability-conserving column cover locked to ucSharedGeoMeso (passed via macroPot.x in [-1, 1]):
+        // Shared probability-conserving column cover locked to ucSharedGeoMeso (passed via macroPot.x in [0, 1]):
         // 3D cloud patches and ocean bays match 2D orbital silhouettes 1:1 in both area fraction and geographic phase,
         // while thick overcast/storm interiors (effCov >= 0.86) close solidly to 1.0 with zero blue pinholes.
         let geoMesoSigned = macroPot.x * 2.0 - 1.0;
@@ -227,8 +227,7 @@ fn ucBuildMacroWeather(
         // Blend smoothly to solid overcast across [0.84, 0.96] so spatially varying global maps never stamp a step seam at 0.96.
         sheetCov = mix(rawSheet, 1.0, smoothstep(0.84, 0.96, effCov));
         // Natural power-law bay transition (Stratocumulus fractus / trailing cumulus chains) along open bay margins:
-        // organized along mesoscale moisture corridors (bandMask) using sculpted R/G cloud islands so bays show
-        // airy drifting cumulus ribbons with generous open-ocean breathing room, zero smooth blobs, and zero shimmer.
+        // organized along mesoscale moisture corridors using sculpted R/G cloud islands with generous breathing room.
         if (regime == 3 && effCov > 0.14 && effCov < 0.90) {
           let bayReach = 1.0 - smoothstep(-0.02, 0.24, crit - macroPot.x);
           if (bayReach > 0.005) {
@@ -273,11 +272,11 @@ fn ucBuildMacroWeather(
       clamp(0.32 + macroPot.y * 0.34 + macroMod * 0.28, 0.0, 1.0),
       regime == 5
     );
-    // Thin perlucidus zones drop to 0.66 densityBias so upper canopy glows luminous silvery-white,
-    // while dense cores reach 1.16 for crisp 3D volume contrast (strictly <= 1.24 Teacher majorant).
+    // Thin perlucidus zones drop to 0.58..0.64 densityBias so upper canopy glows luminous silvery-white,
+    // while dense hanging bolsters reach 1.18..1.22 for brooding maritime 3D volume contrast (<= 1.24 Teacher majorant).
     var densityBias = select(
-      mix(0.66, 1.16, smoothstep(0.10, 0.86, select(mix(deckSignal, macroPot.y, 0.36), mix(broadSc, deckSignal, 0.36), regime == 3))),
-      mix(0.68, 1.12, smoothstep(0.12, 0.86, mix(macroPot.y, deckSignal, 0.45))),
+      mix(0.62, 1.18, smoothstep(0.10, 0.86, select(mix(deckSignal, macroPot.y, 0.36), mix(broadSc, deckSignal, 0.36), regime == 3))),
+      mix(0.58, 1.22, smoothstep(0.10, 0.86, mix(macroPot.y, deckSignal, 0.48))),
       regime == 5
     );
     densityBias = mix(densityBias, clamp(densityBias * 0.94 + 0.08, 0.72, 1.06), puffOnlyW);
@@ -286,92 +285,110 @@ fn ucBuildMacroWeather(
       cloudType = mix(cloudType, mix(cloudType * 0.68, clamp(cloudType * 1.24 + 0.14, 0.0, 1.0), globalConv), convMix);
       densityBias = clamp(densityBias * mix(0.84, 1.18, globalConv), 0.64, 1.24);
     }
-    // Physically continuous large-deck underside (Stratocumulus / Radiatus / Stratus opacus):
-    //   - Broad mesoscale LCL undulation breaks ruler-flat floating horizontal shadow shelves while keeping
-    //     bolsters gentle and low-frequency (storm leveling in ucApplyGlobalHydroToMacro still flattens rain decks).
+    // Physically layered large-deck underside (9091d04 motherbase bold attached bolsters):
+    //   - Tier 0 (higher continuous luminous canopy): rides at +|tierStepM| (~310-380 m above shell.x);
+    //     thinner bright patches arch higher, thicker zones dip lower (-deckSignal sign).
+    //   - Tier 1 (seamlessly ATTACHED lower 3D hanging billow bolsters): driven by 2.5-7 km weather rolls
+    //     (raw.x + raw.y), protruding 240-440 m BELOW Tier 0 and overlapping 450+ m UPWARD into Tier 0
+    //     for dramatic brooding maritime undersides without detached floating pancakes.
     let deckConvCalm = select(1.0, 1.0 - smoothstep(0.24, 0.64, globalConv), globalConv >= 0.0);
-    let deckContinuity = smoothstep(0.72, 0.96, sheetCov) * deckConvCalm * (1.0 - puffOnlyW);
-    let canopyLiftM = min(abs(tierStepM), 90.0) * deckContinuity;
+    let deckContinuity = smoothstep(0.45, 0.88, sheetCov) * deckConvCalm * (1.0 - puffOnlyW);
+    let canopyLiftM = abs(tierStepM) * deckContinuity;
     let lclBroad = macroMod * 0.55 + macroPot.y * 0.45;
     let scBaseWave = (lclBroad - 0.50) * 165.0;
     let mainBaseM = select(
-      canopyLiftM + (lclTerrace - 0.48) * 110.0 - (deckSignal - 0.48) * (72.0 * mix(0.35, 1.0, deckContinuity)),
-      canopyLiftM + scBaseWave * 0.72 + (lclTerrace - 0.48) * 55.0 - (broadSc - 0.50) * 48.0 + 60.0 * puffOnlyW,
+      canopyLiftM + (lclTerrace - 0.48) * 165.0 - (deckSignal - 0.48) * (135.0 * mix(0.35, 1.0, deckContinuity)),
+      canopyLiftM + scBaseWave * 0.85 + (lclTerrace - 0.48) * 85.0 - (broadSc - 0.50) * 65.0 + 60.0 * puffOnlyW,
       regime == 3
     );
     let bolsterSig = select(
-      clamp(macroPot.y * 0.54 + raw.x * 0.46, 0.0, 1.0),
-      clamp(macroPot.y * 0.52 + macroRaw.x * 0.48, 0.0, 1.0),
+      clamp(raw.x * 0.56 + raw.y * 0.34 + (macroPot.y - 0.45) * 0.26, 0.0, 1.0),
+      clamp(raw.x * 0.48 + raw.y * 0.40 + (macroRaw.x - 0.45) * 0.24, 0.0, 1.0),
       regime == 5
     );
-    let bolsterLo = select(0.40, 0.42, regime == 5);
-    let subGate = smoothstep(bolsterLo, bolsterLo + 0.44, bolsterSig) * deckContinuity;
-    let subBaseM = (1.0 - smoothstep(bolsterLo, 0.88, bolsterSig)) * (canopyLiftM * 0.55) +
-      (lclTerrace - 0.50) * 75.0 - 10.0;
-    return UcMacroWeather(cov, cloudType, densityBias, mainBaseM, subGate * 0.55, subBaseM);
+    let bolsterLo = select(0.30, 0.34, regime == 5);
+    let subGate = smoothstep(bolsterLo, bolsterLo + 0.46, bolsterSig) * smoothstep(0.18, 0.68, sheetCov) * deckConvCalm * (1.0 - puffOnlyW);
+    let subBaseM = (1.0 - smoothstep(bolsterLo, 0.88, bolsterSig)) * (canopyLiftM * 0.72) +
+      (lclTerrace - 0.50) * 115.0 - 20.0;
+    return UcMacroWeather(cov, cloudType, densityBias, mainBaseM, subGate * 0.92, subBaseM);
   }
 
   // Small convective cumulus regimes (0=humilis, 1=mediocris, 2=congestus):
-  // Tailfin-inspired cohesive synoptic-to-mesoscale organization: drive broad cloud fields primarily from
-  // aperiodic multi-octave weather noise with gentle macro wave modulation so wide continuous banks,
-  // clear blue lanes, and trailing fair-weather puffs organize organically (zero mechanical sine-grid voids).
-  let broadEnv = clamp(macroRaw.x * 0.72 + macroPot.x * 0.20 + raw.x * 0.08, 0.0, 1.0);
-  let broadPatch = smoothstep(0.18, 0.78, broadEnv);
-  let smallCell = raw.x * 0.54 + raw.y * 0.46;
-  let strayWisp = pow(clamp(raw.y * 0.70 + macroRaw.y * 0.30, 0.0, 1.0), 1.40) * 0.36;
-  let lowCovLift = 1.0 - smoothstep(0.18, 0.44, effCov);
+  // Continuous weather-driven Nubis^3 macro hierarchy (ZERO VDB stacking!):
+  //   - Continental synoptic super-clusters fuse sweeping interconnected multi-km cumulus ranges & flat-bottomed decks
+  //   - Genuine zero-coverage sky canyons (no floor clamp!) open ~45-55% clear sky between billowing cloud systems
+  //   - Wind-torn medium cumulus & trailing fractus wisps drift organically off massif flanks.
+  let globalDrivenConv = UC_ENABLE_GLOBAL_DRIVE && (uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5);
+  let superRaw = clamp(macroPot.x * 0.56 + macroRaw.x * 0.44, 0.0, 1.0);
+  let superMassif = smoothstep(0.24, 0.78, superRaw);
+  let bankDetail = clamp(raw.x * 0.66 + raw.y * 0.34, 0.0, 1.0);
+  let flankFractus = pow(clamp(raw.y * 0.70 + raw.x * 0.30, 0.0, 1.0), 1.48) * 0.34;
   let multiScaleDeck = clamp(
     mix(
-      smallCell * 0.78 + strayWisp + 0.07 + lowCovLift * 0.19,
-      0.44 + raw.x * 0.48 + raw.y * 0.22 + (macroRaw.x - 0.44) * 0.44,
-      broadPatch
+      flankFractus + bankDetail * 0.46,
+      0.44 + raw.x * 0.44 + (macroRaw.x - 0.36) * 0.46 + raw.y * 0.14,
+      superMassif
     ),
     0.0,
     1.0
   );
   let isHumilis = UC_HUMILIS_ONLY || (regime == 0);
-  let clusterCenter = select(select(0.49, 0.50, regime == 2), 0.49, UC_HUMILIS_ONLY);
-  let clusterBias = select(select(select(0.22, 0.24, regime == 1), 0.26, regime == 2), 0.22, UC_HUMILIS_ONLY) * (1.0 - lowCovLift * 0.36);
-  let clusteredDeck = clamp(multiScaleDeck + (macroPot.x - clusterCenter) * clusterBias, 0.0, 1.0);
+  let clusterCenter = select(select(0.48, 0.49, regime == 2), 0.48, UC_HUMILIS_ONLY);
+  let clusterBias = select(select(select(0.40, 0.48, regime == 1), 0.56, regime == 2), 0.38, UC_HUMILIS_ONLY);
+  let clusteredDeck = clamp(multiScaleDeck + (superRaw - clusterCenter) * clusterBias, 0.0, 1.0);
   let effConvCov = select(
     effCov,
     mix(effCov * 0.78, effCov, smoothstep(0.82, 1.0, effCov)),
     isHumilis
   );
-  let filterW = select(0.46, 0.38, isHumilis);
-  let convCurve = mix(effConvCov, sqrt(effConvCov), 0.24);
-  let threshold = 1.0 - mix(0.0, 0.94, convCurve);
-  let cov = mzRemap(mix(clusteredDeck, 1.0, filterW), threshold, threshold + filterW);
+  var cov = 0.0;
+  if (globalDrivenConv) {
+    let geoMesoSigned = macroPot.x * 2.0 - 1.0;
+    let satSheet = ucSharedColumnSheetCov(effCov, geoMesoSigned);
+    if (satSheet <= 0.002) {
+      return UcMacroWeather(0.0, 0.0, 1.0, 0.0, 0.0, 0.0);
+    }
+    let orbLockW = smoothstep(8000.0, 26000.0, max(0.0, uc.cameraUp.w));
+    let convInner = mix(0.66, 1.0, smoothstep(0.14, 0.84, multiScaleDeck));
+    cov = satSheet * mix(convInner, mix(0.84, 1.0, satSheet), orbLockW);
+  } else {
+    // Smooth wide moisture gradient (rampW 0.46..0.52) with ZERO floor lift -> natural sloping cumulus banks & open sky canyons!
+    let rampW = select(select(0.50, 0.46, regime == 2), 0.44, isHumilis);
+    let convCurve = mix(effConvCov, effConvCov * effConvCov, 0.10);
+    let threshold = mix(0.86, -0.06, convCurve);
+    cov = mzRemap(clusteredDeck, threshold, threshold + rampW);
+    if (cov <= 0.002) {
+      return UcMacroWeather(0.0, 0.0, 1.0, 0.0, 0.0, 0.0);
+    }
+  }
 
-  // Dramatic multi-scale vertical hierarchy: sweeping 2-8 km undulating cloud-sea ridges & deep valleys
-  // for congestus/mediocris, and fuller rounded domes for fair-weather humilis (no flat horizontal pancakes).
-  let rawType = clamp(smoothstep(0.08, 0.84, towerSignal) * mix(0.56, 1.06, effConvCov), 0.0, 1.0);
-  let humilisType = clamp(pow(rawType, 1.02) * 0.68 * mix(0.58, 1.20, broadPatch) + 0.14, 0.14, 0.84);
-  let ridgeSwell = smoothstep(0.10, 0.88, towerSignal * 0.60 + broadEnv * 0.40);
-  let congestusType = clamp(mix(0.16, 0.98, ridgeSwell * mix(0.42, 1.06, broadPatch)), 0.14, 0.98);
+  // Broad monumental dome hierarchy coupled to massif coherence (prevents skinny stalagmites while keeping tall majestic massifs):
+  let rawType = clamp(smoothstep(0.10, 0.80, towerSignal) * mix(0.62, 1.12, effConvCov), 0.0, 1.0);
+  let massifCore = smoothstep(0.18, 0.78, superMassif * 0.58 + cov * 0.42);
+  let humilisType = clamp(rawType * 0.58 * mix(0.58, 1.15, massifCore) + 0.16, 0.16, 0.74);
+  let congestusType = clamp(mix(0.26, 0.98, rawType * mix(0.52, 1.10, massifCore)), 0.24, 0.98);
   var cloudType = select(
-    select(rawType * mix(0.68, 1.12, broadPatch), congestusType, regime == 2),
+    select(rawType * mix(0.58, 1.10, massifCore), congestusType, regime == 2),
     humilisType,
     isHumilis
   );
-  var densityBias = mix(0.74, 1.24, smoothstep(0.14, 0.82, max(clusteredDeck, towerSignal)));
+  var densityBias = mix(0.76, 1.24, smoothstep(0.14, 0.82, max(clusteredDeck, towerSignal)));
   if (UC_ENABLE_GLOBAL_DRIVE && globalConv >= 0.0) {
     cloudType = mix(cloudType, mix(cloudType * 0.62, clamp(cloudType * 1.32 + 0.16, 0.0, 1.0), globalConv), 0.62);
     densityBias = clamp(densityBias * mix(0.84, 1.18, globalConv), 0.64, 1.24);
   }
-  // Physically staggered LCL base: fair-weather Cu humilis share a noticeably steadier mixed-layer LCL plane,
-  // while taller mediocris/congestus retain deeper moist-core base drops.
-  let baseSpread = select(320.0, 155.0, isHumilis);
-  let baseSizeDrop = select(sizeDropM, sizeDropM * 0.52, isHumilis);
-  let thinLiftM = select(140.0, 82.0, isHumilis);
-  let mainBaseM = (lclTerrace - 0.38) * baseSpread + baseSizeDrop + (1.0 - smoothstep(0.15, 0.70, cov)) * thinLiftM;
-  // Secondary higher-altitude detrained puffs / WMO CL=8 upper shelf biased near larger convective clusters
-  // so small isolated humilis do not sprout floating equal-sized satellite beads.
-  let subSig = clamp(macroRaw.y * 0.58 + macroRaw.x * 0.42 + (macroPot.y - 0.48) * 0.26, 0.0, 1.0);
-  let subThresh = 1.0 - mix(0.0, 0.72, mix(effConvCov, sqrt(effConvCov), 0.16));
-  let subClusterMask = mix(0.32, 1.0, broadPatch);
-  let subCov = mzRemap(subSig, subThresh, subThresh + 0.32) * select(0.76, 0.38, isHumilis) * subClusterMask;
-  let subBaseM = tierStepM + (macroPot.y - 0.45) * 180.0;
+  // Flat realistic LCL condensation base (tighter spread -> cohesive monumental flat-bottomed cumulus architecture,
+  // avoiding sagging rubber bowls). Upper shelf tier sits strictly ABOVE mainBaseM only inside mature massifs
+  // (eliminating the concentric inner grey donut ring visible when looking up from the ground!).
+  let baseSpread = select(175.0, 115.0, isHumilis);
+  let baseSizeDrop = select(sizeDropM * 0.55, sizeDropM * 0.35, isHumilis);
+  let thinLiftM = select(95.0, 60.0, isHumilis);
+  let mainBaseM = (lclTerrace - 0.42) * baseSpread + baseSizeDrop + (1.0 - smoothstep(0.18, 0.72, cov)) * thinLiftM;
+  // Upper terraced shoulder / detrained anvil ledge gated strictly inside strong convective cores (never a floating lower ring).
+  let subSig = clamp(macroRaw.y * 0.56 + macroRaw.x * 0.44, 0.0, 1.0);
+  let subThresh = 1.0 - mix(0.0, 0.64, mix(effConvCov, sqrt(effConvCov), 0.14));
+  let subCov = mzRemap(subSig, subThresh, subThresh + 0.34) * smoothstep(0.36, 0.82, cov) * select(0.58, 0.24, isHumilis);
+  let subBaseM = mainBaseM + max(360.0, tierStepM * 0.72) + (macroPot.y - 0.50) * 110.0;
   return UcMacroWeather(cov, cloudType, densityBias, mainBaseM, subCov, subBaseM);
 }
 
@@ -438,9 +455,9 @@ fn ucSampleMacroWeatherWithCtx(
   var crit = 0.0;
   var rampW = 0.28;
   var ruffleSpan = 0.28;
-  if (!UC_HUMILIS_ONLY && (UC_DRIVEN_DECK || (isLargeDeck && globalDriven))) {
-    // Provable early cull BEFORE triplanar/lattice fetches (Optimization A):
-    // Since geoMesoSigned <= 1.0, if effCov + 0.40 * edgeBreak <= 0.26, ucSharedColumnSheetCov is identically 0!
+  if (!UC_HUMILIS_ONLY && (UC_DRIVEN_DECK || globalDriven)) {
+    // Provable early cull BEFORE triplanar/lattice fetches:
+    // Since geoMesoSigned <= 1.0, if effCov + 0.40 * edgeBreak <= 0.26, ucSharedColumnSheetCov is identically 0.
     if (effCov < 0.26) {
       let edgeBreakMax = smoothstep(0.02, 0.16, effCov);
       if (effCov + 0.40 * edgeBreakMax <= 0.262) {
@@ -455,7 +472,7 @@ fn ucSampleMacroWeatherWithCtx(
     macroPot = vec2f(geo01, mix(geo01, gCtx.macroA.y, 0.45));
   } else {
     macroPot = ucLowMacroPotential(surfDelta, n, gCtx.macroA.y, gCtx.macroA.w);
-    // Conservative clear-sky early-out for large mesoscale decks BEFORE touching triplanar weather textures!
+    // Conservative clear-sky early-out for large mesoscale decks BEFORE touching triplanar weather textures.
     if (!UC_HUMILIS_ONLY && isLargeDeck && effCov < 0.96) {
       let gate = ucLargeDeckGateParams(effCov, regime, gCtx.macroA.w);
       crit = gate.x;
@@ -482,10 +499,9 @@ fn ucSampleMacroWeatherWithCtx(
   let macroLod = clamp(lod + 1.8, 1.8, 7.0);
   var raw = vec2f(0.0);
   var macroRaw = vec2f(0.0);
-  if (!UC_HUMILIS_ONLY && (UC_DRIVEN_DECK || (isLargeDeck && globalDriven))) {
+  if (!UC_HUMILIS_ONLY && (UC_DRIVEN_DECK || globalDriven)) {
     // Lean dominant-face detail lookup for global-driven decks (ucSharedGeoMeso already owns seamless macro boundaries):
-    // cuts per-step texture reads from 15 down to 2..4 (zero turbulence warp, zero 3-axis triplanar loop),
-    // and at high altitude (> 14 km) derives smooth wave signals directly from macroPot with 0 extra fetches!
+    // at high altitude (> 14 km) derives smooth wave signals directly from macroPot with 0 extra fetches.
     if (UC_HIGH_ALT_MARCH || (!UC_LOW_ALT_MARCH && uc.cameraUp.w > 14000.0)) {
       let gp = macroPot.x;
       raw = vec2f(gp * 0.55, gp * 0.36);
@@ -509,7 +525,7 @@ fn ucSampleMacroWeatherWithCtx(
     }
   } else if (distM > 9500.0) {
     // Dominant-face 2-fetch macro weather for mid/far cloud sea (> 9.5 km) eliminates 3-axis triplanar divergence
-    // while staying 100% identical between ucEvaluateShallowEnvelope and ucEvaluatePrimaryDensity (zero 368 m warp cliff!).
+    // while staying 100% identical between ucEvaluateShallowEnvelope and ucEvaluatePrimaryDensity.
     let an = abs(n);
     var u: vec2f;
     var u2: vec2f;
@@ -573,7 +589,7 @@ fn ucSampleMacroWeather(surfDelta: vec3f, n: vec3f, footprintM: f32, distM: f32)
 }
 
 // Lean 2-fetch dominant-face macro weather for far shadow-cone taps (155..2150 m):
-// reuses the ray-cached UcGlobalLowCtx and skips turbulence warp + 3-axis triplanar branching -> 2 L1-friendly fetches!
+// reuses the ray-cached UcGlobalLowCtx and skips turbulence warp + 3-axis triplanar branching -> 2 L1-friendly fetches.
 fn ucSampleShadowWeather(
   surfDelta: vec3f,
   n: vec3f,
@@ -593,7 +609,7 @@ fn ucSampleShadowWeather(
   var crit = 0.0;
   var rampW = 0.28;
   var ruffleSpan = 0.28;
-  if (!UC_HUMILIS_ONLY && (UC_DRIVEN_DECK || (isLargeDeck && globalDriven))) {
+  if (!UC_HUMILIS_ONLY && (UC_DRIVEN_DECK || globalDriven)) {
     if (effCov < 0.26) {
       let edgeBreakMax = smoothstep(0.02, 0.16, effCov);
       if (effCov + 0.40 * edgeBreakMax <= 0.262) {
@@ -717,44 +733,103 @@ fn ucResolveHeroFace(surfDelta: vec3f, n: vec3f, lightDir: vec3f) -> UcHeroFace 
 }
 
 fn ucHeroTileHeightScale(tIdx: u32) -> f32 {
-  // Strictly <= 1.0 so heroTop <= ucCloudTopAlt() (uc.shell.y + 1450 * vdbW) across all 4 procedural & VDB hero tiles:
-  //   0: Classic Cumulus (0.80)        | 1: Towering Cumulus Congestus (0.95)
-  //   2: Anvil Cumulonimbus (1.00)     | 3: Twin-Tower Cumulus (0.86)
-  if (tIdx == 0u) {
-    return 0.80;
+  // Matches exact native horizontal:vertical simulation proportions:
+  //   - When 16-tile 4x4 Nubis^3 NVDF atlas is loaded: exact measured height/width per archetype (0.38..0.66)
+  //   - Legacy 4-tile 2x2 RG8 fallback: Disney + Phoenix Cumulus_A/B/C
+  if (ucHasNubis16Atlas()) {
+    switch (tIdx) {
+      case 0u: { return 0.44; }  // JangaFX_02_OverhangCitadel (aspect 2.77)
+      case 1u: { return 0.43; }  // JangaFX_03_SweepingTower (aspect 2.86)
+      case 2u: { return 0.60; }  // Disney_WDAS_Massif (aspect 1.82)
+      case 3u: { return 0.62; }  // Guerrilla_StormbirdCloud (aspect 1.82)
+      case 4u: { return 0.44; }  // JangaFX_05_GiantBillowDome (aspect 2.86)
+      case 5u: { return 0.45; }  // JangaFX_08_CanyonBastion (aspect 2.72)
+      case 6u: { return 0.47; }  // JangaFX_09_TwinCrownSpire (aspect 2.58)
+      case 7u: { return 0.49; }  // Guerrilla_ParkouringCloud (aspect 2.35)
+      case 8u: { return 0.39; }  // JangaFX_01_SteppedRidge (aspect 3.04)
+      case 9u: { return 0.40; }  // JangaFX_06_TwinTurretArch (aspect 2.97)
+      case 10u: { return 0.43; } // JangaFX_07_FlatBaseFleet (aspect 2.65)
+      case 11u: { return 0.38; } // JangaFX_04_WindShearedBank (aspect 3.22)
+      case 12u: { return 0.38; } // JangaFX_10_FloatingBridge (aspect 3.28)
+      case 13u: { return 0.65; } // Phoenix_Cumulus_A (aspect 1.57)
+      case 14u: { return 0.56; } // Phoenix_Anvil_Cloud (aspect 1.89)
+      default: { return 0.66; }  // CGHEVEN_Hero_Congestus (aspect 1.53)
+    }
   }
-  if (tIdx == 1u) {
-    return 0.95;
+  if (tIdx == 0u) {
+    return 0.84;
   }
   if (tIdx == 2u) {
+    return 0.72;
+  }
+  if (tIdx == 3u) {
     return 1.00;
   }
-  return 0.86;
+  return 0.94;
 }
 
-// Per-cell deterministic tile selector (constant within each cell so no hero tower ever splits across weather isolines).
-// In analytic cumulusMediocris mode, restrict to moderate Cumulus / Twin-Tower (tiles 0 & 3);
-// in cumulusCongestus or globalClimateDrive, expose all 4 archetypes and let ucHeroConvectiveGate filter by convIndex.
-fn ucHeroSelectTile(hA_w: f32, hB_z: f32) -> u32 {
-  let r = fract(hA_w * 17.31 + hB_z * 5.71);
-  let globalDriven = UC_ENABLE_GLOBAL_DRIVE && uc.globalCloud.x > 0.5 && uc.globalCloud.z > 0.5;
-  if (!globalDriven) {
-    let regime = i32(uc.lowRegime.x + 0.5);
-    if (regime == 1) {
-      return select(0u, 3u, r >= 0.50);
+fn ucEffectiveVdbWeight() -> f32 {
+  let altFade = 1.0 - smoothstep(11000.0, 22000.0, max(0.0, uc.cameraUp.w));
+  return uc.cloudExtra.y * select(0.0, 1.0, uc.vdbCellOrigin.w > 0.5) * altFade;
+}
+
+fn ucHeroHalfSpanLayer(hBx: f32, layerId: u32) -> f32 {
+  if (ucHasNubis16Atlas()) {
+    return select(mix(0.41, 0.492, hBx), mix(0.40, 0.488, hBx), layerId == 1u);
+  }
+  return mix(0.32, 0.45, hBx);
+}
+
+// Mesoscale synoptic clustering cap shared identically across ucSampleVdbHero, ucHeroUpperSkip,
+// and ucHeroEnvelopeActiveWithCtx: high density inside weather-map cloud mountain ranges,
+// while local_weather.png continents carve wide open blue/golden sky canyons between ranges!
+fn ucHeroCellSpawnCapLayer(cid: vec2i, layerId: u32, targetCov: f32) -> f32 {
+  let cidF = vec2f(f32(cid.x), f32(cid.y));
+  let covScale = smoothstep(0.06, 0.48, targetCov);
+  if (layerId == 1u) {
+    let wave1 = 0.5 + 0.5 * sin(cidF.x * 0.37 - cidF.y * 0.41 + 1.35 * cos(cidF.x * 0.19 + cidF.y * 0.31));
+    return mix(0.46, 0.88, smoothstep(0.18, 0.74, wave1)) * covScale;
+  }
+  let clusterWave = 0.5 + 0.5 * sin(cidF.x * 0.43 + cidF.y * 0.29 + 1.45 * cos(cidF.x * 0.21 - cidF.y * 0.37));
+  if (ucHasNubis16Atlas()) {
+    return mix(0.56, 0.94, smoothstep(0.16, 0.72, clusterWave)) * covScale;
+  }
+  return mix(0.24, 0.58, smoothstep(0.22, 0.80, clusterWave));
+}
+
+fn ucHeroCellSpawnCap(cid: vec2i) -> f32 {
+  return ucHeroCellSpawnCapLayer(cid, 0u, 0.6);
+}
+
+// Per-cell deterministic tile selector (constant within each cell so no cloud ever splits across weather isolines).
+// Supports both 16-tile Nubis^3 NVDF atlas (4 archetypes x 4 variants) and legacy 4-tile RG8 fallback.
+fn ucHeroSelectTileLayer(hA_w: f32, hB_z: f32, layerId: u32) -> u32 {
+  let r = fract(hA_w * 17.31 + hB_z * 5.71 + f32(layerId) * 0.371);
+  if (ucHasNubis16Atlas()) {
+    if (layerId == 0u) {
+      // Layer 0 (Colossal Citadels & Giant Baroque Boulders): weighted toward tall overhanging sculptures (T00..T07, T13..T15).
+      let idx = u32(min(15.0, floor(r * 16.0)));
+      if (idx == 8u) { return 2u; }   // extra Disney WDAS massif
+      if (idx == 10u) { return 3u; }  // extra Guerrilla StormbirdCloud
+      if (idx == 11u) { return 15u; } // extra CGHEVEN Hero Congestus
+      if (idx == 12u) { return 0u; }  // extra JangaFX_02 Overhang Citadel
+      return idx;
     }
+    // Layer 1 (Staggered Mid/Low 3D Cumuli, Ridges & Floating Bridges): rich variety across T04..T12 + Parkouring + JangaFX_02/03!
+    let idx1 = u32(min(11.0, floor(r * 12.0)));
+    return select(idx1 + 4u, select(0u, select(1u, 7u, idx1 == 11u), idx1 >= 10u), idx1 >= 9u);
   }
   return u32(min(3.0, floor(r * 4.0)));
 }
 
+fn ucHeroSelectTile(hA_w: f32, hB_z: f32) -> u32 {
+  return ucHeroSelectTileLayer(hA_w, hB_z, 0u);
+}
+
 // Real-weather convective archetype gate in [0, 1] (zero extra texture fetches, reuses ray-cached UcGlobalLowCtx):
-//   - Tiles 0 & 3 (Classic / Twin-Tower Cumulus) appear in moderate convection (convIndex >= 0.16)
-//   - Tile 1 (Towering Congestus) emerges in active convection (convIndex >= 0.34)
-//   - Tile 2 (Anvil Cumulonimbus) rises only inside deep convective storm cores (convIndex >= 0.52)
-// Returns 1.0 identically in analytic mode.
+// Returns 1.0 for convective analytic presets while suppressing isolated VDB mushrooms on stratocumulus/stratus decks.
 fn ucHeroConvectiveGate(tIdx: u32, gCtx: UcGlobalLowCtx) -> f32 {
   if (!UC_ENABLE_GLOBAL_DRIVE || uc.globalCloud.x < 0.5 || uc.globalCloud.z < 0.5) {
-    // Stratocumulus (3) and Stratus (5) form rolling cloud seas/sheets without isolated convective mushrooms on open bays.
     let regime = select(i32(uc.lowRegime.x + 0.5), 0, UC_HUMILIS_ONLY);
     if (regime == 3 || regime == 5) {
       return 0.0;
@@ -767,8 +842,9 @@ fn ucHeroConvectiveGate(tIdx: u32, gCtx: UcGlobalLowCtx) -> f32 {
     return 0.0;
   }
   let conv = max(0.0, gCtx.macroA.z);
-  let lo = select(select(0.16, 0.34, tIdx == 1u), 0.52, tIdx == 2u);
-  let hi = select(select(0.44, 0.64, tIdx == 1u), 0.80, tIdx == 2u);
+  let tileTier = select(tIdx, tIdx & 3u, ucHasNubis16Atlas());
+  let lo = select(select(0.14, 0.30, tileTier == 1u), 0.46, tileTier == 2u);
+  let hi = select(select(0.42, 0.60, tileTier == 1u), 0.76, tileTier == 2u);
   return covW * smoothstep(lo, hi, conv);
 }
 
@@ -778,11 +854,129 @@ fn ucHeroSpawnThresh(targetCov: f32) -> f32 {
   return mix(0.62, 0.04, mix(tc, sqrt(tc), 0.56));
 }
 
-// Fast 1-cell non-overlapping analytic bounding check (ZERO 2x2 loop, ZERO 3D texture reads!).
-// Returns smooth radial falloff [0, 1] so BOTH ray coarse-skip AND soft ground shadows are free of hard discs.
+fn ucHeroDeckGateLayer(cellDeck: f32, targetCov: f32, layerId: u32) -> f32 {
+  let spawnThresh = ucHeroSpawnThresh(targetCov);
+  if (ucHasNubis16Atlas()) {
+    let lo = max(0.06, spawnThresh - select(0.12, 0.08, layerId == 1u));
+    let hi = lo + 0.17;
+    return smoothstep(lo, hi, cellDeck);
+  }
+  return smoothstep(spawnThresh + 0.04, spawnThresh + 0.18, cellDeck);
+}
+
+// Shared hero vertical bounds helper (100% locked across ucHeroEnvelopeActiveWithCtx, ucSampleVdbHero, and ucHeroUpperSkip):
+// enforces true native physical aspect ratio per tile so NO cloud ever stretches into a vertical pillar, while creating
+// authentic Horizon Forbidden West multi-altitude cloud canyons (low fleets + floating mid-level clouds + colossal citadels).
+fn ucHeroBoundsLayerM(
+  tIdx: u32,
+  hBx: f32,
+  hBz: f32,
+  hBw: f32,
+  vdbW: f32,
+  invCell: f32,
+  surfDist: f32,
+  layerId: u32
+) -> vec2f {
+  let farHeightCalm = mix(1.0, 0.82, smoothstep(42000.0, 92000.0, surfDist));
+  if (ucHasNubis16Atlas()) {
+    let hOverW = ucHeroTileHeightScale(tIdx);
+    let halfSpan = ucHeroHalfSpanLayer(hBx, layerId);
+    if (layerId == 1u) {
+      // Layer 1: exact sqrt(5) rotated Gaussian-integer lattice (~3.40 km cells -> 2.7..3.3 km wide 3D clouds)
+      // Split across low cumulus companions (55%) AND floating mid-altitude overhanging clouds (45%)!
+      let widthM1 = (2.0 * halfSpan) / max(1e-7, invCell * 2.23606798);
+      let physH1 = clamp(widthM1 * hOverW * mix(0.90, 1.18, hBw) * farHeightCalm, 900.0, 2350.0);
+      let isFloatingMid = hBz >= 0.55;
+      let base1 = select(
+        uc.shell.x + mix(-40.0, 340.0, hBz / 0.55),
+        uc.shell.x + mix(820.0, 1850.0, (hBz - 0.55) / 0.45),
+        isFloatingMid
+      );
+      let top1 = min(ucCloudTopAlt(), base1 + physH1);
+      return vec2f(base1, max(base1 + 350.0, top1));
+    }
+    // Layer 0: colossal 6.2..7.5 km wide Hero Cloud Citadels & Giant Baroque Cumulus Massifs forming sweeping ranges
+    let widthM0 = (2.0 * halfSpan) / max(1e-7, invCell);
+    let physH0 = clamp(widthM0 * hOverW * mix(0.92, 1.16, hBw) * farHeightCalm, 1600.0, 4450.0);
+    let base0 = uc.shell.x + mix(-40.0, 420.0, hBz);
+    let top0 = min(ucCloudTopAlt(), base0 + physH0 * mix(0.80, 1.06, clamp(vdbW, 0.0, 1.0)));
+    return vec2f(base0, max(base0 + 700.0, top0));
+  }
+  let halfSpan = mix(0.32, 0.45, hBx);
+  let widthM = (2.0 * halfSpan) / max(1e-7, invCell);
+  let nativeHOverW = ucHeroTileHeightScale(tIdx) * 0.68;
+  let maxPhysicalH = widthM * nativeHOverW;
+  let desiredTop = uc.shell.y + mix(0.22, 0.96, hBw) * farHeightCalm * ucHeroTileHeightScale(tIdx) * (1450.0 * vdbW);
+  let floorBase = uc.shell.x + mix(-20.0, 260.0, hBz);
+  let heroH = clamp(desiredTop - floorBase, 950.0, max(1250.0, maxPhysicalH));
+  let heroBase = max(floorBase, desiredTop - heroH);
+  let heroTop = min(ucCloudTopAlt(), heroBase + heroH);
+  return vec2f(heroBase, heroTop);
+}
+
+fn ucHeroBoundsM(tIdx: u32, hBx: f32, hBz: f32, hBw: f32, vdbW: f32, invCell: f32, surfDist: f32) -> vec2f {
+  return ucHeroBoundsLayerM(tIdx, hBx, hBz, hBw, vdbW, invCell, surfDist, 0u);
+}
+
+// Fast 1-cell non-overlapping analytic bounding check per layer (ZERO 3D texture reads).
+// Evaluates Layer 0 (colossal citadels) and Layer 1 (rotated 3.4 km staggered mid/low clouds) identically to ucSampleVdbHero.
+fn ucHeroEnvelopeLayer(
+  f: UcHeroFace,
+  h: f32,
+  surfDist: f32,
+  targetCov: f32,
+  vdbW: f32,
+  gCtx: UcGlobalLowCtx,
+  layerId: u32
+) -> f32 {
+  let invCell = uc.vdbCellFrac.w;
+  let p0 = f.frac2 + f.delta2 * invCell;
+  let isL1 = layerId == 1u;
+  // Exact Gaussian integer matrix M2 = [[2, -1], [1, 2]] (det=5, 26.565 deg rotation, 100% Float64-locked mod 1024!).
+  let p = select(p0, vec2f(2.0 * p0.x - p0.y, p0.x + 2.0 * p0.y), isL1);
+  let cell = floor(p);
+  let b0 = vec2i(f.baseId2);
+  let baseInt = select(b0, vec2i(2 * b0.x - b0.y, b0.x + 2 * b0.y), isL1);
+  let cid = (baseInt + vec2i(cell)) & vec2i(1023);
+  let saltFace = select(f.faceId, f.faceId ^ 19u, isL1);
+  let hA = ucHashCell2(cid, saltFace);
+  if (hA.w > ucHeroCellSpawnCapLayer(cid, layerId, targetCov)) {
+    return 0.0;
+  }
+  let hB = ucHashCell2(cid + vec2i(317, 613), saltFace ^ 7u);
+  let halfSpan = ucHeroHalfSpanLayer(hB.x, layerId);
+  let jitterSpan = max(0.014, 0.985 - 2.0 * halfSpan);
+  let center = cell + vec2f(0.5) + (hA.xy - vec2f(0.5)) * jitterSpan;
+  let diff = p - center;
+  let maxR = halfSpan * 0.97;
+  let d2 = dot(diff, diff);
+  if (d2 >= maxR * maxR) {
+    return 0.0;
+  }
+  let tIdx = ucHeroSelectTileLayer(hA.w, hB.z, layerId);
+  let weatherConvW = ucHeroConvectiveGate(tIdx, gCtx);
+  if (weatherConvW <= 0.004) {
+    return 0.0;
+  }
+  let hBounds = ucHeroBoundsLayerM(tIdx, hB.x, hB.z, hB.w, vdbW, invCell, surfDist, layerId);
+  if (h <= hBounds.x || h >= hBounds.y) {
+    return 0.0;
+  }
+  let centerP0 = select(center, vec2f(2.0 * center.x + center.y, -center.x + 2.0 * center.y) * 0.2, isL1);
+  let centerDelta2 = (centerP0 - f.frac2) / invCell;
+  let cellDeck = ucSampleFaceDeckAt(centerDelta2, f.faceAxis);
+  let deckGate = ucHeroDeckGateLayer(cellDeck, targetCov, layerId);
+  if (deckGate <= 0.004) {
+    return 0.0;
+  }
+  let radialSoft = smoothstep(maxR, maxR * 0.18, sqrt(d2));
+  let distFade = 1.0 - smoothstep(select(58000.0, 38000.0, isL1), select(90000.0, 62000.0, isL1), surfDist);
+  return radialSoft * radialSoft * deckGate * weatherConvW * f.domW * distFade;
+}
+
 fn ucHeroEnvelopeActiveWithCtx(surfDelta: vec3f, n: vec3f, h: f32, distM: f32, gCtx: UcGlobalLowCtx) -> f32 {
-  let vdbW = uc.cloudExtra.y * uc.vdbCellOrigin.w;
-  if (vdbW <= 0.001 || distM >= 92000.0 || h < uc.shell.x - 80.0 || h > ucCloudTopAlt()) {
+  let vdbW = ucEffectiveVdbWeight();
+  if (vdbW <= 0.001 || distM >= 104000.0 || h < uc.shell.x - 100.0 || h > ucCloudTopAlt()) {
     return 0.0;
   }
   let targetCov = gCtx.macroA.x;
@@ -793,47 +987,12 @@ fn ucHeroEnvelopeActiveWithCtx(surfDelta: vec3f, n: vec3f, h: f32, distM: f32, g
   if (f.domW <= 0.002) {
     return 0.0;
   }
-  let invCell = uc.vdbCellFrac.w;
-  let p = f.frac2 + f.delta2 * invCell;
-  let cell = floor(p);
-  let cid = (vec2i(f.baseId2) + vec2i(cell)) & vec2i(1023);
-  let hA = ucHashCell2(cid, f.faceId);
-  if (hA.w > 0.44) {
-    return 0.0;
-  }
-  let hB = ucHashCell2(cid + vec2i(317, 613), f.faceId ^ 7u);
-  let halfSpan = mix(0.29, 0.41, hB.x);
-  let jitterSpan = max(0.12, 0.92 - 2.0 * halfSpan);
-  let center = cell + vec2f(0.5) + (hA.xy - vec2f(0.5)) * jitterSpan;
-  let diff = p - center;
-  let maxR = halfSpan * 0.96;
-  let d2 = dot(diff, diff);
-  if (d2 >= maxR * maxR) {
-    return 0.0;
-  }
-  let tIdx = ucHeroSelectTile(hA.w, hB.z);
-  let weatherConvW = ucHeroConvectiveGate(tIdx, gCtx);
-  if (weatherConvW <= 0.004) {
-    return 0.0;
-  }
-  let spawnThresh = ucHeroSpawnThresh(targetCov);
-  let centerDelta2 = (center - f.frac2) / invCell;
-  let cellDeck = ucSampleFaceDeckAt(centerDelta2, f.faceAxis);
-  let deckGate = smoothstep(spawnThresh + 0.12, spawnThresh + 0.24, cellDeck);
-  if (deckGate < 0.25) {
-    return 0.0;
-  }
   let surfDist = length(surfDelta);
-  let bankMaturity = smoothstep(spawnThresh + 0.12, min(0.95, spawnThresh + 0.42), cellDeck);
-  let hPower = pow(clamp(hB.w * bankMaturity, 0.0, 1.0), 1.45);
-  let heroBase = uc.shell.x + mix(-40.0, 220.0, hB.z);
-  let heroTop = uc.shell.y + mix(0.06, 1.12, hPower) * ucHeroTileHeightScale(tIdx) * (1450.0 * vdbW);
-  if (h <= heroBase || h >= heroTop) {
-    return 0.0;
+  var env = ucHeroEnvelopeLayer(f, h, surfDist, targetCov, vdbW, gCtx, 0u);
+  if (ucHasNubis16Atlas() && surfDist < 62000.0) {
+    env = max(env, ucHeroEnvelopeLayer(f, h, surfDist, targetCov, vdbW, gCtx, 1u));
   }
-  let radialSoft = smoothstep(maxR, maxR * 0.18, sqrt(d2));
-  let solidGate = smoothstep(0.20, 0.55, deckGate);
-  return radialSoft * radialSoft * solidGate * weatherConvW * f.domW * (1.0 - smoothstep(78000.0, 92000.0, surfDist));
+  return env;
 }
 
 fn ucHeroEnvelopeActive(surfDelta: vec3f, n: vec3f, h: f32, distM: f32) -> f32 {
@@ -1151,10 +1310,10 @@ fn ucFarDeckCoverage(qFar: vec3f, dhFar: f32, gCtx: UcGlobalLowCtx) -> f32 {
     return mix(rawFar, closedCov, smoothstep(0.84, 0.96, effCov));
   }
   let macroPot = ucLowMacroPotential(surfD, n, gCtx.macroA.y, gCtx.macroA.w).x;
-  let clustered = clamp(deck + (macroPot - 0.50) * 0.30, 0.0, 1.0);
-  let convCurve = mix(effCov, sqrt(effCov), 0.24);
-  let thresh = 1.0 - mix(0.0, 0.94, convCurve);
-  return mzRemap(mix(clustered, 1.0, 0.44), thresh, thresh + 0.44);
+  let clustered = clamp(deck + (macroPot - 0.50) * 0.44, 0.0, 1.0);
+  let convCurve = mix(effCov, effCov * effCov, 0.10);
+  let thresh = mix(0.86, -0.06, convCurve);
+  return mzRemap(clustered, thresh, thresh + 0.48);
 }
 
 // Ultra-lean single-layer transmittance through upper ice shell `uc.shells[1]` (CH -> CM coupling).

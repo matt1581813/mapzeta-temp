@@ -76,7 +76,12 @@
             <button type="button" class="chip" data-lowregime="cumulusRadiatus">辐辏云街</button>
             <button type="button" class="chip" data-lowregime="stratusOvercast">蔽光层云幕</button>
           </div>
-          <p class="footnote">按 WMO 低云物理高度、3D 下垂云枕与连续叠层云底（高位主云幕 + 贴合下垂云枕）建模，大片云整体伸缩不碎裂。</p>
+          <div class="sub-label mt-8">云体造型风格（原生有符号体积场 · 实时切换）</div>
+          <div class="chip-grid cols-2">
+            <button type="button" class="chip active" data-shapestyle="natural" title="clouds.gonchar.ai 忠实移植：3D Perlin + 线性反 Worley、双层高度廓线、奶油轻盈水汽">自然柔云 (Gonchar)</button>
+            <button type="button" class="chip" data-shapestyle="sculpted" title="felixpy/tailfin 忠实移植：64 km 飞行云群、8050 m 宏观云团 + 四级无散度旋度细节级联">飞行立体云 (Tailfin)</button>
+          </div>
+          <p class="footnote">按 WMO 低云物理高度、平底 LCL 冷凝面与双向有符号体积场建模，可在自然顺滑与强烈雕花之间零延迟切换。</p>
         </section>
 
         <section id="sec-low-sliders" class="hud-section">

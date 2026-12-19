@@ -40,8 +40,8 @@ export interface CloudSizeTargets {
   teacherAccumView: readonly [GPUTextureView, GPUTextureView] | undefined;
   readonly resolveGroups: readonly [GPUBindGroup, GPUBindGroup];
   teacherGroups: readonly [GPUBindGroup, GPUBindGroup] | undefined;
-  readonly compositeRealtimeGroups: readonly [GPUBindGroup, GPUBindGroup] | undefined;
-  readonly compositePrepassRealtimeGroups: readonly [GPUBindGroup, GPUBindGroup] | undefined;
+  compositeRealtimeGroups: readonly [GPUBindGroup, GPUBindGroup] | undefined;
+  compositePrepassRealtimeGroups: readonly [GPUBindGroup, GPUBindGroup] | undefined;
   compositeTeacherGroups: readonly [GPUBindGroup, GPUBindGroup] | undefined;
   hdrScene: GPUTexture | undefined;
   hdrSceneView: GPUTextureView | undefined;
@@ -86,6 +86,7 @@ export class CloudRenderTargetPool {
   private _layouts: CloudTargetPoolLayouts | undefined;
   private _sceneIntegration = false;
   private _targets: CloudSizeTargets | undefined;
+  private _earthBaseMapView: GPUTextureView | undefined;
   private _sceneCompositeDepthView: GPUTextureView | undefined;
   private readonly _sceneCompositeRealtimeGroups: GroupPair = [undefined, undefined];
   private readonly _sceneCompositeTeacherGroups: GroupPair = [undefined, undefined];
@@ -114,6 +115,53 @@ export class CloudRenderTargetPool {
     }
     this._sceneIntegration = sceneIntegration;
     this._layouts = layouts;
+  }
+
+  /** Bind or hot-swap the Standalone Earth surface basemap view (@group(2) @binding(7)). */
+  setEarthBaseMapView(view: GPUTextureView): void {
+    this._earthBaseMapView = view;
+    const targets = this._targets;
+    const layouts = this._layouts;
+    if (!targets || !layouts || this._sceneIntegration) {
+      return;
+    }
+    const dev = this.device;
+    const makeGroup = (index: 0 | 1, prepass: boolean): GPUBindGroup => {
+      const entries: GPUBindGroupEntry[] = [
+        { binding: 0, resource: targets.histColorView[index] },
+        { binding: 1, resource: targets.histFrontView[index] },
+        { binding: 2, resource: targets.histMetaView[index] },
+        { binding: 7, resource: view },
+      ];
+      if (prepass) {
+        entries.push(
+          { binding: 4, resource: targets.skyShellBackView },
+          { binding: 5, resource: targets.skyShellFrontView }
+        );
+      }
+      return dev.createBindGroup({
+        layout: prepass ? layouts.compositePrepassLayout! : layouts.compositeLayout!,
+        entries,
+      });
+    };
+    targets.compositeRealtimeGroups = [makeGroup(0, false), makeGroup(1, false)];
+    targets.compositePrepassRealtimeGroups = [makeGroup(0, true), makeGroup(1, true)];
+    if (targets.teacherAccumView && layouts.compositeLayout) {
+      const makeTeacherGroup = (resource: GPUTextureView): GPUBindGroup =>
+        dev.createBindGroup({
+          layout: layouts.compositeLayout!,
+          entries: [
+            { binding: 0, resource },
+            { binding: 1, resource: targets.histFrontView[0] },
+            { binding: 2, resource: targets.histMetaView[0] },
+            { binding: 7, resource: view },
+          ],
+        });
+      targets.compositeTeacherGroups = [
+        makeTeacherGroup(targets.teacherAccumView[0]),
+        makeTeacherGroup(targets.teacherAccumView[1]),
+      ];
+    }
   }
 
   get current(): CloudSizeTargets | undefined {
@@ -278,6 +326,7 @@ export class CloudRenderTargetPool {
         { binding: 0, resource: histColorView[index] },
         { binding: 1, resource: histFrontView[index] },
         { binding: 2, resource: histMetaView[index] },
+        { binding: 7, resource: this._earthBaseMapView! },
       ];
       if (prepass) {
         entries.push({ binding: 4, resource: skyShellBackView }, { binding: 5, resource: skyShellFrontView });
@@ -370,6 +419,7 @@ export class CloudRenderTargetPool {
             { binding: 0, resource },
             { binding: 1, resource: targets.histFrontView[0] },
             { binding: 2, resource: targets.histMetaView[0] },
+            { binding: 7, resource: this._earthBaseMapView! },
           ],
         });
       targets.compositeTeacherGroups = [group(views[0]), group(views[1])];

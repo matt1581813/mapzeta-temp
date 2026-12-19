@@ -13,6 +13,7 @@ async function main() {
     absWorkingDir: projectRoot,
     entryPoints: {
       main: 'tools/unifiedCloudLab/main.ts',
+      auditMain: 'tools/unifiedCloudLab/auditMain.ts',
       sceneWorker: 'tools/unifiedCloudLab/sceneWorker.ts',
     },
     outdir,

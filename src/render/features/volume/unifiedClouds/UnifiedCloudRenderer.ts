@@ -9,12 +9,15 @@ import {
   bakeAtmosphereLuts,
   bakeDetailCurlVolume64,
   bakeDetailVolume64,
+  bakeLow3dNoise128,
   bakeProceduralHeroAtlas,
   createBakePipelineTasks,
+  createHeroBakePipelineTasks,
   uploadStbnStorageBuffer,
   uploadVolume3D,
 } from './core/CloudAssetBaker.js';
 import { CloudVolumeCache } from './cache/CloudVolumeCache.js';
+import { LowCloudVolumeCache } from './cache/LowCloudVolumeCache.js';
 import {
   AP_DEPTH,
   AP_HEIGHT,
@@ -27,6 +30,8 @@ import {
   buildCloudPhaseLutData,
   resolveStartupCompositeSpec,
   type PreparedFrameEncode,
+  type UnifiedCloudAuditOptions,
+  type UnifiedCloudAuditViewMode,
   type UnifiedCloudFrameCamera,
   type UnifiedCloudFrameLight,
 } from './core/CloudFrameStatePacker.js';
@@ -45,6 +50,7 @@ import {
   type CloudTimestampSlot,
 } from './core/CloudTimestampProfiler.js';
 import type { CloudShellAtlasMeta } from './packCloudShellUniforms.js';
+import type { Low3DDebugOptions } from './lowCloud/LowCloudContracts.js';
 import { CloudRenderTargetPool } from './targets/CloudRenderTargetPool.js';
 import {
   CloudWeatherTextureHelper,
@@ -79,7 +85,10 @@ export interface UnifiedCloudHighPackAsset {
 }
 
 export type {
+  Low3DDebugOptions,
   UnifiedCloudWeatherSource,
+  UnifiedCloudAuditOptions,
+  UnifiedCloudAuditViewMode,
   UnifiedCloudFrameCamera,
   UnifiedCloudFrameLight,
   UnifiedCloudRegionOverlay,
@@ -87,11 +96,18 @@ export type {
 };
 
 export interface UnifiedCloudAssetBundle {
-  readonly weather: ImageBitmap;
-  readonly turbulence: ImageBitmap;
-  readonly shape: Uint8Array<ArrayBuffer>;
-  readonly detail: Uint8Array<ArrayBuffer>;
-  readonly curl: Uint8Array<ArrayBuffer>;
+  /** Optional legacy 2D weather bitmap (unused on native GPU-baked V1 path). */
+  readonly weather?: ImageBitmap;
+  /** Optional legacy 2D turbulence bitmap (unused on native GPU-baked V1 path). */
+  readonly turbulence?: ImageBitmap;
+  /** Optional legacy 128^3 shape volume (unused on native GPU-baked V1 path). */
+  readonly shape?: Uint8Array<ArrayBuffer>;
+  /** Optional legacy 32^3 detail volume (unused on native GPU-baked V1 path). */
+  readonly detail?: Uint8Array<ArrayBuffer>;
+  /** Optional Nubis^3 128^3 RGBA8 Alligator/Curly-Alligator 3D up-rez noise (replaces ucDetailTex at 0 extra slots). */
+  readonly nubisNoise?: Uint8Array<ArrayBuffer>;
+  /** Optional legacy 64^3 curl volume (unused on native GPU-baked V1 path). */
+  readonly curl?: Uint8Array<ArrayBuffer>;
   readonly stbn: Uint8Array<ArrayBuffer>;
   /** Optional M2 hero VDB 3D atlas (RG8 or RGBA8); defaults to 1x1x1 zero texture when omitted. */
   readonly vdbAtlas?: {
@@ -107,6 +123,8 @@ export interface UnifiedCloudAssetBundle {
   readonly globalCloudMap?: UnifiedCloudWeatherSource;
   /** Optional Layer 1 hydrology/wind map matching `globalCloudMap` size (R=precipNorm, G=lwpNorm, B=windUNorm, A=windVNorm). */
   readonly globalWeatherLayer1?: UnifiedCloudWeatherSource;
+  /** Optional 2:1 WGS84 equirectangular Earth surface basemap RGBA8 (RGB=Esri World_Imagery sRGB, A=ocean mask). */
+  readonly earthBaseMap?: ImageBitmap;
 }
 
 /** Optional startup hints used to specialize the initial pipelines while warming generic variants asynchronously. */
@@ -115,7 +133,7 @@ export interface UnifiedCloudCreateOptions {
   readonly initialCameraHeightMetres?: number;
   /** Compile premultiplied Reverse-Z main-scene composite & FP32 over pipelines during initialization. */
   readonly enableSceneIntegration?: boolean;
-  /** Select Cloud v2 (3D metric cache + <=10-slot unified march, default) or legacy v1 for A/B rollback. */
+  /** Select the rendering backend: `'v2'` 3D metric cache, `'low3d'` procedural plume field, or legacy `'v1'`. */
   readonly pipelineVersion?: CloudPipelineVersion | undefined;
 }
 
@@ -138,6 +156,7 @@ export class UnifiedCloudRenderer {
   private _pipelines!: CloudPipelineLibrary;
   private _weatherTextures!: CloudWeatherTextureHelper;
   private _volumeCache: CloudVolumeCache | undefined;
+  private _low3dCache: LowCloudVolumeCache | undefined;
   private readonly _onTargetsRecreated = (): void => {
     this._frameState.invalidateHistory();
   };
@@ -155,6 +174,8 @@ export class UnifiedCloudRenderer {
   private _defaultHighTex!: GPUTexture;
   private _shellCloudArrayTex!: GPUTexture;
   private _shellCloudArrayView!: GPUTextureView;
+  private _earthBaseMapTex!: GPUTexture;
+  private _earthBaseMapView!: GPUTextureView;
   private _boundShellMidTex: GPUTexture | undefined;
   private _boundShellHighTex: GPUTexture | undefined;
 
@@ -182,8 +203,12 @@ export class UnifiedCloudRenderer {
   private _v2MarchStandalonePassGroup: GPUBindGroup | undefined;
   private _v2MarchSceneDepthView: GPUTextureView | undefined;
   private _v2MarchScenePassGroup: GPUBindGroup | undefined;
+  private _low3dCurlView: GPUTextureView | undefined;
+  private _low3dMarchMaterialGroup: GPUBindGroup | undefined;
+  private _low3dDebug: Low3DDebugOptions = {};
 
   private _hasVdbAtlas = false;
+  private _nubisAssetFlags = 0;
   private _destroyed = false;
 
   private readonly _hasHighPackCb = (id: CloudShellAtlasId): boolean => this._highPackTextures.has(id);
@@ -323,6 +348,22 @@ export class UnifiedCloudRenderer {
     this._volumeCache?.invalidateAll();
   }
 
+  /** Upload or hot-swap a 2:1 WGS84 equirectangular Earth surface basemap (RGB=sRGB imagery, A=ocean mask). */
+  registerEarthBaseMap(bitmap: ImageBitmap): void {
+    if (this._destroyed || bitmap.width <= 1 || bitmap.height <= 1) {
+      return;
+    }
+    if (this._earthBaseMapTex) {
+      this._releaseTexture(this._earthBaseMapTex);
+    }
+    const tex = this._weatherTextures.uploadBitmap2D(bitmap, 'ucEarthBaseMap');
+    this._weatherTextures.generateMipmaps([tex], this._equirectSampler);
+    this._earthBaseMapTex = tex;
+    this._earthBaseMapView = tex.createView();
+    this._targetPool.setEarthBaseMapView(this._earthBaseMapView);
+    this._frameState.invalidateHistory();
+  }
+
   /** Upload a 2048^2 high-altitude cloud pack lazily, generate its mip chain, and bind it without stalling startup. */
   registerHighCloudPack(id: UnifiedCloudHighPackId, pack: UnifiedCloudHighPackAsset): void {
     if (this._destroyed || pack.bitmap.width <= 1 || pack.bitmap.height <= 1) {
@@ -334,6 +375,19 @@ export class UnifiedCloudRenderer {
     this._boundShellMidTex = undefined;
     this._boundShellHighTex = undefined;
     this._volumeCache?.invalidateLightOnly();
+  }
+
+  /** Whether full Stage-2 real-time pipelines (ground shadows + orbital + mid/high sky-shells) are warm. */
+  get isFullRealtimeReady(): boolean {
+    return this._pipelines.isFullRealtimeReady;
+  }
+
+  /** Wait until Stage-2 full real-time pipelines (ground shadows + orbital + primary sky-shell) finish warming. */
+  async waitFullRealtimeReady(): Promise<void> {
+    if (this._destroyed) {
+      return;
+    }
+    await this._pipelines.waitFullRealtimeReady();
   }
 
   /** Wait for any in-flight background pipeline variant required by `settings` and `cameraHeightMetres`. */
@@ -381,6 +435,34 @@ export class UnifiedCloudRenderer {
     this._frameState.invalidateHistory();
   }
 
+  /** Configure zero-cost audit visualization mode and ground cloud shadow toggle. */
+  setAuditOptions(options?: UnifiedCloudAuditOptions): void {
+    this._frameState.setAuditOptions(options);
+  }
+
+  /**
+   * Configure `low3d` debug visualization (`0` full, `1` silhouette, `2` slice) and runtime detail strength
+   * in `[0, 1]`. Takes effect on the next frame without re-baking; ignored by the `v1`/`v2` backends.
+   */
+  setLow3DDebugOptions(options?: Low3DDebugOptions): void {
+    const detail = options?.detailStrength;
+    const realismMode = options?.realismMode;
+    const macroModel = options?.macroModel;
+    this._low3dDebug = {
+      ...(options?.debugMode !== undefined ? { debugMode: options.debugMode } : {}),
+      ...(detail !== undefined && Number.isFinite(detail)
+        ? { detailStrength: Math.min(1, Math.max(0, detail)) }
+        : {}),
+      ...(realismMode === 'physical' || realismMode === 'cinematic' ? { realismMode } : {}),
+      ...(macroModel === 'plume' || macroModel === 'fluid' ? { macroModel } : {}),
+    };
+  }
+
+  /** Latest exposure scale written into `uc.ozoneExtinction.w` for matching external scene integration passes. */
+  get latestExposureScale(): number {
+    return this._frameState.latestExposureScale;
+  }
+
   /**
    * Encode unified cloud passes directly into the host scene's sole GPUCommandEncoder without submitting.
    * Callers must pair every invocation with {@link settleSceneFrame} once submission acceptance is known.
@@ -402,7 +484,7 @@ export class UnifiedCloudRenderer {
       return;
     }
     if (
-      this._pipelines.sceneCompositePipeline === undefined ||
+      (!this._pipelines.hasScenePrepass && this._pipelines.sceneCompositePipeline === undefined) ||
       this._pipelines.sceneOverPipeline === undefined
     ) {
       throw new Error('UnifiedCloudRenderer requires enableSceneIntegration: true for encodeSceneClouds.');
@@ -432,7 +514,10 @@ export class UnifiedCloudRenderer {
       tsSlot
     );
 
-    if (prepared.isTeacher || !this._pipelines.hasScenePrepass) {
+    if (
+      this._pipelines.sceneCompositePipeline !== undefined &&
+      (prepared.isTeacher || !this._pipelines.hasScenePrepass)
+    ) {
       const hdrSceneView = this._targetPool.ensureSceneFallbackHdr(prepared.targets);
       const activeCompositeMaterialGroup = this._getCompositeMaterialGroup();
       const layerGroup = this._targetPool.getSceneCompositeBindGroup(
@@ -638,7 +723,10 @@ export class UnifiedCloudRenderer {
     const enc = this.device.createCommandEncoder({ label: 'ucFrameEncoder' });
     this._encodeCoreCloudPasses(enc, prepared, camera, light, settings, timestampMs, undefined, tsSlot);
 
-    if (!isTeacher && runSkyShell) {
+    const canRunFullPrepass =
+      this._pipelines.compositePrepassPipeline !== undefined &&
+      (!runSkyShell || this._pipelines.hasLabSkyShellPipeline);
+    if (!isTeacher && runSkyShell && canRunFullPrepass) {
       const pass = enc.beginRenderPass({
         label: 'Unified cloud sky-shells',
         colorAttachments: [
@@ -683,15 +771,18 @@ export class UnifiedCloudRenderer {
             }
           : {}),
       });
-      if (isTeacher) {
+      if (isTeacher && activeCompositePipeline) {
         this._targetPool.ensureTeacherTargets(targets);
         const activeCompositeMaterialGroup = this._getCompositeMaterialGroup();
-        pass.setPipeline(activeCompositePipeline!);
+        pass.setPipeline(activeCompositePipeline);
         pass.setBindGroup(0, this._sharedGroup);
         pass.setBindGroup(1, activeCompositeMaterialGroup);
         pass.setBindGroup(2, targets.compositeTeacherGroups![writeTeacher]);
       } else {
-        pass.setPipeline(this._pipelines.compositePrepassPipeline!);
+        const realtimePrepassPipe = canRunFullPrepass
+          ? this._pipelines.compositePrepassPipeline!
+          : (this._pipelines.compositePrepassFastPipeline ?? this._pipelines.compositePrepassPipeline!);
+        pass.setPipeline(realtimePrepassPipe);
         pass.setBindGroup(0, this._sharedGroup);
         pass.setBindGroup(1, this._getCompositePrepassMaterialGroup());
         pass.setBindGroup(2, targets.compositePrepassRealtimeGroups![writeHist]);
@@ -703,8 +794,9 @@ export class UnifiedCloudRenderer {
       }
     }
 
-    if (!isTeacher) {
-      const bloomLevels = settings.quality === 'low' ? 1 : 6;
+    const runBloom = !isTeacher && settings.quality !== 'low';
+    if (runBloom) {
+      const bloomLevels = 6;
       for (let lvl = 0; lvl < bloomLevels; lvl++) {
         const pass = enc.beginRenderPass({
           label: `Unified cloud bloom down ${lvl}`,
@@ -747,7 +839,7 @@ export class UnifiedCloudRenderer {
         ],
         ...(tsSlot
           ? {
-              timestampWrites: isTeacher
+              timestampWrites: !runBloom
                 ? {
                     querySet: tsSlot.querySet,
                     beginningOfPassWriteIndex: 12,
@@ -802,6 +894,10 @@ export class UnifiedCloudRenderer {
     this._globalWeather.destroy();
     this._volumeCache?.destroy();
     this._volumeCache = undefined;
+    this._low3dCache?.destroy();
+    this._low3dCache = undefined;
+    this._low3dMarchMaterialGroup = undefined;
+    this._low3dCurlView = undefined;
     this._v2MarchMaterialGroups = [undefined, undefined];
     this._v2MarchStandalonePassGroup = undefined;
     this._v2MarchScenePassGroup = undefined;
@@ -932,7 +1028,7 @@ export class UnifiedCloudRenderer {
     });
 
     const enableSceneIntegration = options?.enableSceneIntegration === true;
-    const pipelineVersion: CloudPipelineVersion = options?.pipelineVersion ?? 'v2';
+    const pipelineVersion: CloudPipelineVersion = options?.pipelineVersion ?? 'v1';
     const preferVdb = (options?.initialSettings?.vdbBlendWeight ?? 0.36) > 0.001;
     const startupCompSpec = resolveStartupCompositeSpec(
       options?.initialSettings,
@@ -946,6 +1042,8 @@ export class UnifiedCloudRenderer {
       preferVdb,
       startupCompSpec,
       pipelineVersion,
+      initialQuality: options?.initialSettings?.quality,
+      initialCameraHeightMetres: options?.initialCameraHeightMetres,
     });
     this._targetPool.configure(enableSceneIntegration, this._pipelines.targetPoolLayouts);
     if (pipelineVersion === 'v2') {
@@ -970,6 +1068,19 @@ export class UnifiedCloudRenderer {
     const atmoSmallLutView = this._atmoSmallLutArrayTex.createView({ dimension: '2d-array' });
     const skyViewV = this._skyViewTex.createView();
     const aerialV = this._aerialTex.createView({ dimension: '3d' });
+    if (pipelineVersion === 'low3d') {
+      this._low3dCache = new LowCloudVolumeCache(dev, {
+        trackTexture: (desc) => this._trackTexture(desc),
+        releaseTexture: (tex) => this._releaseTexture(tex),
+        trackBuffer: (desc) => this._trackBuffer(desc),
+        releaseBuffer: (buf) => this._releaseBuffer(buf),
+      });
+      this._low3dCache.configure(this._pipelines.low3dCacheLayouts, {
+        skyViewView: skyViewV,
+        transmittanceView: tView,
+        atmoSmallLutView,
+      });
+    }
 
     const atmoBakePromise = bakeAtmosphereLuts(
       dev,
@@ -982,61 +1093,115 @@ export class UnifiedCloudRenderer {
       dev,
       this._pipelines.vertexModule,
       this._pipelines.bloomVertexModule,
-      this._pipelines.mipLayout
+      this._pipelines.mipLayout,
+      {
+        needV1DetailBake: pipelineVersion === 'v1',
+        needNativeBake: false,
+        needLow3dNoiseBake: pipelineVersion === 'low3d',
+        needHeroBake: false,
+      }
     );
 
-    const uploadAndMipPromise = Promise.all([assetsPromise, bakePipelinesPromise]).then(([assets, bake]) => {
-      this._weatherTextures.setPipelines(bake.mipPipe, bake.stretchBlitPipe);
-      if (this._destroyed) {
-        return;
-      }
-      const trackTex = (desc: GPUTextureDescriptor) => this._trackTexture(desc);
-      const trackBuf = (desc: GPUBufferDescriptor) => this._trackBuffer(desc);
-      const localWeatherArrayTex = this._weatherTextures.uploadLocalWeatherArray(
-        assets.weather,
-        assets.turbulence,
-        'ucLocalWeatherArray'
-      );
-      const shapeTex = uploadVolume3D(dev, trackTex, assets.shape, 128, 128, 128, 'r8unorm', 'ucShape', true);
-      const detailTex =
-        pipelineVersion === 'v2'
-          ? bakeDetailCurlVolume64(
+    const uploadAndMipPromise = Promise.all([assetsPromise, bakePipelinesPromise]).then(
+      async ([assets, bake]) => {
+        this._weatherTextures.setPipelines(bake.mipPipe, bake.stretchBlitPipe);
+        if (this._destroyed) {
+          return;
+        }
+        const trackTex = (desc: GPUTextureDescriptor) => this._trackTexture(desc);
+        const trackBuf = (desc: GPUBufferDescriptor) => this._trackBuffer(desc);
+        const localWeatherArrayTex = this._weatherTextures.uploadLocalWeatherArray(
+          assets.weather!,
+          assets.turbulence!,
+          'ucLocalWeatherArray'
+        );
+        const shapeTex = uploadVolume3D(
+          dev,
+          trackTex,
+          assets.shape!,
+          128,
+          128,
+          128,
+          'r8unorm',
+          'ucShape',
+          true
+        );
+        const hasNubisNoise =
+          pipelineVersion === 'v1' &&
+          assets.nubisNoise !== undefined &&
+          assets.nubisNoise.byteLength === 128 * 128 * 128 * 4;
+        const isNubis16 =
+          assets.vdbAtlas !== undefined &&
+          assets.vdbAtlas.width >= 384 &&
+          assets.vdbAtlas.height >= 384 &&
+          (assets.vdbAtlas.format ?? 'rgba8unorm') === 'rgba8unorm';
+        this._nubisAssetFlags = (isNubis16 ? 1 : 0) | (hasNubisNoise ? 2 : 0);
+        const detailTex = hasNubisNoise
+          ? uploadVolume3D(
               dev,
               trackTex,
-              this._repeatSampler,
-              assets.detail,
-              bake.detailBakeLayout,
-              bake.detailCurlBakePipe,
-              bake.detailMipLayout,
-              bake.detailMipPipe
+              assets.nubisNoise!,
+              128,
+              128,
+              128,
+              'rgba8unorm',
+              'ucDetail',
+              true
             )
-          : bakeDetailVolume64(
-              dev,
-              trackTex,
-              this._repeatSampler,
-              assets.detail,
-              bake.detailBakeLayout,
-              bake.detailBakePipe,
-              bake.detailMipLayout,
-              bake.detailMipPipe
-            );
-      const curlTex = uploadVolume3D(dev, trackTex, assets.curl, 64, 64, 64, 'rgba8unorm', 'ucCurl', true);
-      const stbnBuffer = uploadStbnStorageBuffer(dev, trackBuf, assets.stbn, 'ucStbnBuffer');
-      this._v2StbnBuffer = stbnBuffer;
-      this._v2DetailCurlView = detailTex.createView({ dimension: '3d' });
-      this._v2TransmittanceView = tView;
-      this._v2AtmoSmallLutView = atmoSmallLutView;
-      this._v2AerialView = aerialV;
-      const externalVdb =
-        assets.vdbAtlas &&
-        assets.vdbAtlas.width > 1 &&
-        assets.vdbAtlas.height > 1 &&
-        assets.vdbAtlas.depth > 1
-          ? assets.vdbAtlas
-          : undefined;
-      this._hasVdbAtlas = true;
-      const vdbTex = externalVdb
-        ? uploadVolume3D(
+          : pipelineVersion === 'low3d'
+            ? bakeLow3dNoise128(dev, trackTex, bake)
+            : pipelineVersion === 'v1'
+            ? bakeDetailVolume64(
+                dev,
+                trackTex,
+                this._repeatSampler,
+                assets.detail!,
+                bake.detailBakeLayout,
+                bake.detailBakePipe!,
+                bake.detailMipLayout,
+                bake.detailMipPipe
+              )
+            : bakeDetailCurlVolume64(
+                dev,
+                trackTex,
+                this._repeatSampler,
+                assets.detail!,
+                bake.detailBakeLayout,
+                bake.detailCurlBakePipe!,
+                bake.detailMipLayout,
+                bake.detailMipPipe
+              );
+        const curlTex = uploadVolume3D(dev, trackTex, assets.curl!, 64, 64, 64, 'rgba8unorm', 'ucCurl', true);
+        this._low3dCurlView = curlTex.createView({ dimension: '3d' });
+        const stbnBuffer = uploadStbnStorageBuffer(dev, trackBuf, assets.stbn, 'ucStbnBuffer');
+        this._v2StbnBuffer = stbnBuffer;
+        this._v2DetailCurlView = detailTex.createView({ dimension: '3d' });
+        this._v2TransmittanceView = tView;
+        this._v2AtmoSmallLutView = atmoSmallLutView;
+        this._v2AerialView = aerialV;
+        const externalVdb =
+          assets.vdbAtlas &&
+          assets.vdbAtlas.width > 1 &&
+          assets.vdbAtlas.height > 1 &&
+          assets.vdbAtlas.depth > 1
+            ? assets.vdbAtlas
+            : undefined;
+        this._hasVdbAtlas = pipelineVersion !== 'low3d';
+        let vdbTex: GPUTexture;
+        if (pipelineVersion === 'low3d') {
+          // low3d never samples the hero VDB atlas; bind a 1x1x1 zero volume for the shared material catalog.
+          vdbTex = uploadVolume3D(
+            dev,
+            trackTex,
+            new Uint8Array(4) as Uint8Array<ArrayBuffer>,
+            1,
+            1,
+            1,
+            'rgba8unorm',
+            'ucVdbAtlasUnused'
+          );
+        } else if (externalVdb) {
+          vdbTex = uploadVolume3D(
             dev,
             trackTex,
             externalVdb.data,
@@ -1045,83 +1210,103 @@ export class UnifiedCloudRenderer {
             externalVdb.depth,
             externalVdb.format ?? 'rgba8unorm',
             'ucVdbAtlas'
-          )
-        : bakeProceduralHeroAtlas(
+          );
+        } else {
+          const heroBake = await createHeroBakePipelineTasks(dev);
+          if (this._destroyed) {
+            return;
+          }
+          vdbTex = bakeProceduralHeroAtlas(
             dev,
             trackTex,
             this._repeatSampler,
             this._clampSampler,
             shapeTex,
             curlTex,
-            bake.heroBakeDensityLayout,
-            bake.heroBakeDensityPipe,
-            bake.heroBakeAoLayout,
-            bake.heroBakeAoPipe
+            heroBake.heroBakeDensityLayout,
+            heroBake.heroBakeDensityPipe,
+            heroBake.heroBakeAoLayout,
+            heroBake.heroBakeAoPipe
           );
+        }
 
-      const mipTargets: GPUTexture[] = [];
-      let maxShellW = 1;
-      let maxShellH = 1;
-      if (assets.highCloudPacks) {
-        const ids: readonly UnifiedCloudHighPackId[] = [
-          'synoptic',
-          'altocumulusRadiatus',
-          'altocumulusFrontal',
-          'altocumulusUndulatus',
-          'cirrostratusFibratus',
-          'cirrusVertebratus',
-        ];
-        for (const id of ids) {
-          const pack = assets.highCloudPacks[id];
-          if (pack && pack.bitmap.width > 1 && pack.bitmap.height > 1) {
-            const packTex = this._setHighCloudPackTexture(id, pack);
-            mipTargets.push(packTex);
-            maxShellW = Math.max(maxShellW, packTex.width);
-            maxShellH = Math.max(maxShellH, packTex.height);
+        const mipTargets: GPUTexture[] = [];
+        let maxShellW = 1;
+        let maxShellH = 1;
+        if (assets.highCloudPacks) {
+          const ids: readonly UnifiedCloudHighPackId[] = [
+            'synoptic',
+            'altocumulusRadiatus',
+            'altocumulusFrontal',
+            'altocumulusUndulatus',
+            'cirrostratusFibratus',
+            'cirrusVertebratus',
+          ];
+          for (const id of ids) {
+            const pack = assets.highCloudPacks[id];
+            if (pack && pack.bitmap.width > 1 && pack.bitmap.height > 1) {
+              const packTex = this._setHighCloudPackTexture(id, pack);
+              mipTargets.push(packTex);
+              maxShellW = Math.max(maxShellW, packTex.width);
+              maxShellH = Math.max(maxShellH, packTex.height);
+            }
           }
         }
-      }
-      const defaultHighTex =
-        this._highPackTextures.get('synoptic') ??
-        this._highPackTextures.values().next().value ??
-        this._weatherTextures.uploadRaw2D(
-          new Uint8Array(4) as Uint8Array<ArrayBuffer>,
-          1,
-          1,
-          'ucHighCloudFallback'
+        const defaultHighTex =
+          this._highPackTextures.get('synoptic') ??
+          this._highPackTextures.values().next().value ??
+          this._weatherTextures.uploadRaw2D(
+            new Uint8Array(4) as Uint8Array<ArrayBuffer>,
+            1,
+            1,
+            'ucHighCloudFallback'
+          );
+        this._defaultHighTex = defaultHighTex;
+        maxShellW = Math.max(maxShellW, defaultHighTex.width);
+        maxShellH = Math.max(maxShellH, defaultHighTex.height);
+
+        if (mipTargets.length > 0) {
+          this._weatherTextures.generateMipmaps(mipTargets);
+        }
+        this._shellCloudArrayTex = this._weatherTextures.createShellCloudArray(
+          maxShellW,
+          maxShellH,
+          'ucShellCloudArray'
         );
-      this._defaultHighTex = defaultHighTex;
-      maxShellW = Math.max(maxShellW, defaultHighTex.width);
-      maxShellH = Math.max(maxShellH, defaultHighTex.height);
+        this._shellCloudArrayView = this._shellCloudArrayTex.createView({ dimension: '2d-array' });
+        this._boundShellMidTex = undefined;
+        this._boundShellHighTex = undefined;
 
-      if (mipTargets.length > 0) {
-        this._weatherTextures.generateMipmaps(mipTargets);
+        this._globalWeather.initializeFromAssets(assets.globalCloudMap, assets.globalWeatherLayer1);
+        if (assets.earthBaseMap && assets.earthBaseMap.width > 1 && assets.earthBaseMap.height > 1) {
+          this._earthBaseMapTex = this._weatherTextures.uploadBitmap2D(assets.earthBaseMap, 'ucEarthBaseMap');
+          this._weatherTextures.generateMipmaps([this._earthBaseMapTex], this._equirectSampler);
+        } else {
+          this._earthBaseMapTex = this._weatherTextures.uploadRaw2D(
+            new Uint8Array(4) as Uint8Array<ArrayBuffer>,
+            1,
+            1,
+            'ucEarthBaseMapFallback'
+          );
+        }
+        this._earthBaseMapView = this._earthBaseMapTex.createView();
+        this._targetPool.setEarthBaseMapView(this._earthBaseMapView);
+
+        this._baseMaterialEntries = [
+          { binding: 0, resource: localWeatherArrayTex.createView({ dimension: '2d-array' }) },
+          { binding: 2, resource: shapeTex.createView({ dimension: '3d' }) },
+          { binding: 3, resource: detailTex.createView({ dimension: '3d' }) },
+          { binding: 4, resource: curlTex.createView({ dimension: '3d' }) },
+          { binding: 5, resource: { buffer: stbnBuffer } },
+          { binding: 6, resource: vdbTex.createView({ dimension: '3d' }) },
+          { binding: 7, resource: tView },
+          { binding: 8, resource: atmoSmallLutView },
+          { binding: 10, resource: skyViewV },
+          { binding: 11, resource: aerialV },
+        ];
+        this._clearMaterialPairGroups();
       }
-      this._shellCloudArrayTex = this._weatherTextures.createShellCloudArray(
-        maxShellW,
-        maxShellH,
-        'ucShellCloudArray'
-      );
-      this._shellCloudArrayView = this._shellCloudArrayTex.createView({ dimension: '2d-array' });
-      this._boundShellMidTex = undefined;
-      this._boundShellHighTex = undefined;
-
-      this._globalWeather.initializeFromAssets(assets.globalCloudMap, assets.globalWeatherLayer1);
-
-      this._baseMaterialEntries = [
-        { binding: 0, resource: localWeatherArrayTex.createView({ dimension: '2d-array' }) },
-        { binding: 2, resource: shapeTex.createView({ dimension: '3d' }) },
-        { binding: 3, resource: detailTex.createView({ dimension: '3d' }) },
-        { binding: 4, resource: curlTex.createView({ dimension: '3d' }) },
-        { binding: 5, resource: { buffer: stbnBuffer } },
-        { binding: 6, resource: vdbTex.createView({ dimension: '3d' }) },
-        { binding: 7, resource: tView },
-        { binding: 8, resource: atmoSmallLutView },
-        { binding: 10, resource: skyViewV },
-        { binding: 11, resource: aerialV },
-      ];
-      this._clearMaterialPairGroups();
-    });
+    );
 
     await Promise.all([
       this._pipelines.compileInitialPipelines(preferVdb),
@@ -1170,7 +1355,7 @@ export class UnifiedCloudRenderer {
     overrideExposureScale: number | undefined
   ): PreparedFrameEncode {
     const historyScale: 0.5 | 0.75 | 1 =
-      this._pipelines.pipelineVersion === 'v2'
+      this._pipelines.pipelineVersion !== 'v1'
         ? settings.quality === 'low'
           ? 0.5
           : settings.quality === 'medium'
@@ -1194,6 +1379,7 @@ export class UnifiedCloudRenderer {
       timestampMs,
       overrideExposureScale,
       hasVdbAtlas: this._hasVdbAtlas,
+      nubisAssetFlags: this._nubisAssetFlags,
       hasGlobalCloudMap: this._globalWeather.hasGlobalCloudMap,
       hasGlobalWeatherLayer1: this._globalWeather.hasGlobalWeatherLayer1,
       hasActiveCyclone: this._globalWeather.hasActiveCyclone,
@@ -1225,7 +1411,6 @@ export class UnifiedCloudRenderer {
     const {
       targets,
       atmoDirty,
-      lightGridDirty,
       lowActive,
       teacherPipeline,
       midAtlasId,
@@ -1295,6 +1480,52 @@ export class UnifiedCloudRenderer {
       }
     } else if (lowActive) {
       if (
+        this._pipelines.pipelineVersion === 'low3d' &&
+        this._low3dCache !== undefined &&
+        this._pipelines.low3dCachePipelines !== undefined
+      ) {
+        // Runs after the atmosphere view pass above so the sky-ambient reduction reads the fresh sky-view LUT.
+        this._low3dCache.encodeUpdate({
+          encoder: enc,
+          sharedGroup: this._sharedGroup,
+          pipelines: this._pipelines.low3dCachePipelines,
+          camera,
+          light,
+          settings,
+          timestampMs,
+          bottomRadiusMetres: this.bottomRadiusMetres,
+          hasSceneDepth: sceneDepthView !== undefined,
+          debug: this._low3dDebug,
+          tsSlot,
+        });
+        const pass = enc.beginRenderPass({
+          label: 'Unified cloud low3d march',
+          colorAttachments: [
+            { view: targets.marchColorView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] },
+            { view: targets.marchFrontView, loadOp: 'clear', storeOp: 'store', clearValue: [-1, 0, 0, 0] },
+          ],
+          ...(tsSlot
+            ? {
+                timestampWrites: {
+                  querySet: tsSlot.querySet,
+                  beginningOfPassWriteIndex: 2,
+                  endOfPassWriteIndex: 3,
+                },
+              }
+            : {}),
+        });
+        const marchPipeline = this._pipelines.selectLow3DMarchPipeline(this._frameState.uniformData);
+        pass.setPipeline(marchPipeline);
+        pass.setBindGroup(0, this._sharedGroup);
+        pass.setBindGroup(1, this._getLow3DMarchMaterialGroup());
+        pass.setBindGroup(2, this._getV2MarchPassGroup(sceneDepthView));
+        pass.draw(3);
+        pass.end();
+        if (tsSlot) {
+          tsSlot.mask |= 1 << 1;
+          tsSlot.marchPipelineLabel = marchPipeline.label;
+        }
+      } else if (
         this._pipelines.pipelineVersion === 'v2' &&
         this._volumeCache !== undefined &&
         this._pipelines.v2CachePipelines !== undefined
@@ -1314,6 +1545,7 @@ export class UnifiedCloudRenderer {
           this.bottomRadiusMetres,
           sceneDepthView !== undefined,
           timestampMs,
+          this._frameState.lowDriftMetres,
           tsSlot
         );
         {
@@ -1346,33 +1578,6 @@ export class UnifiedCloudRenderer {
           }
         }
       } else {
-        if (lightGridDirty && this._pipelines.lightGridPipeline) {
-          const pass = enc.beginComputePass({
-            label: 'Unified cloud light-field froxel',
-            ...(tsSlot
-              ? {
-                  timestampWrites: {
-                    querySet: tsSlot.querySet,
-                    beginningOfPassWriteIndex: 14,
-                    endOfPassWriteIndex: 15,
-                  },
-                }
-              : {}),
-          });
-          pass.setPipeline(this._pipelines.lightGridPipeline);
-          pass.setBindGroup(0, this._sharedGroup);
-          pass.setBindGroup(1, this._getLightGridMaterialGroup());
-          pass.setBindGroup(2, targets.lightGridWriteGroup);
-          pass.dispatchWorkgroups(
-            Math.ceil(targets.lightGridNx / 8),
-            Math.ceil(targets.lightGridNy / 8),
-            Math.ceil(targets.lightGridNz / 2)
-          );
-          pass.end();
-          if (tsSlot) {
-            tsSlot.mask |= 1 << 7;
-          }
-        }
         {
           const pass = enc.beginRenderPass({
             label: 'Unified cloud march',
@@ -1398,7 +1603,6 @@ export class UnifiedCloudRenderer {
           pass.setPipeline(marchPipeline);
           pass.setBindGroup(0, this._sharedGroup);
           pass.setBindGroup(1, this._getMarchMaterialGroup());
-          pass.setBindGroup(2, targets.lightGridReadGroup);
           pass.draw(3);
           pass.end();
           if (tsSlot) {
@@ -1604,6 +1808,30 @@ export class UnifiedCloudRenderer {
       this._v2MarchMaterialGroups[gen] = group;
     }
     return group;
+  }
+
+  private _getLow3DMarchMaterialGroup(): GPUBindGroup {
+    if (this._low3dMarchMaterialGroup) {
+      return this._low3dMarchMaterialGroup;
+    }
+    const res = this._low3dCache!.marchResources;
+    this._low3dMarchMaterialGroup = this.device.createBindGroup({
+      label: 'ucLow3dMarchMaterialGroup',
+      layout: this._pipelines.low3dMarchMaterialLayout,
+      entries: [
+        { binding: 0, resource: { buffer: res.paramsBuffer } },
+        { binding: 1, resource: { buffer: res.brickBuffer } },
+        { binding: 2, resource: { buffer: this._v2StbnBuffer! } },
+        { binding: 3, resource: { buffer: res.skyAmbBuffer } },
+        { binding: 4, resource: res.fieldView },
+        { binding: 5, resource: res.lightView },
+        { binding: 6, resource: this._v2DetailCurlView! },
+        { binding: 7, resource: this._low3dCurlView! },
+        { binding: 8, resource: this._v2TransmittanceView! },
+        { binding: 9, resource: this._v2AtmoSmallLutView! },
+      ],
+    });
+    return this._low3dMarchMaterialGroup;
   }
 
   private _getV2MarchPassGroup(sceneDepthView: GPUTextureView | undefined): GPUBindGroup {

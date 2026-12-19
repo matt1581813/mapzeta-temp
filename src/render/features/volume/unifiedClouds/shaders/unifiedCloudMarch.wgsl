@@ -43,10 +43,10 @@ struct UcMarchOut {
   // Decouple empty-space skip phase from shadow-cone phase using independent R2 plastic sequence.
   let rawSkipJit = fract(stbn0 * 0.61803399 + stbn1 * 0.38196601 + sweepF * 0.75487767);
 
-  // Tighter transmittance termination near solar/lunar disk so HDR disk never leaks through thick cloud.
+  // Tighter transmittance termination near solar/lunar disk so HDR disk never leaks through thick cloud (9091d04 exact).
   let sunAlign = select(-1.0, dot(rayDir, uc.sunDirLux.xyz), UC_ENABLE_SUN && uc.sunDirLux.w > 0.0);
   let moonAlign = select(-1.0, dot(rayDir, uc.moonDirLux.xyz), UC_ENABLE_LUNAR && uc.moonDirLux.w > 0.0);
-  let stopT = mix(0.012, 1e-5, smoothstep(0.9996, 0.99993, max(sunAlign, moonAlign)));
+  let stopT = mix(0.0015, 1e-5, smoothstep(0.9996, 0.99993, max(sunAlign, moonAlign)));
 
   let maxSteps = u32(uc.marchA.x);
   let minStep = uc.marchA.y;
@@ -96,28 +96,15 @@ struct UcMarchOut {
   var resumeGuardT = -1.0;
   var lastLitT = -1.0e6;
   let targetCovRay = select(uc.cloudShape.x, uc.cloudExtra.z, uc.cloudExtra.z >= 0.0);
-  let vdbActive = UC_ENABLE_VDB && uc.cloudExtra.y > 0.001 && uc.vdbCellOrigin.w > 0.5 && targetCovRay > 0.04;
+  let vdbActive = UC_ENABLE_VDB && ucEffectiveVdbWeight() > 0.001 && targetCovRay > 0.04;
 
-  // Analytic world-space cloud-canopy intersection distance for world-locked overhead CM/CH shadow sampling
-  // (continuous tangent fallback to sphere closest approach eliminates both the 4.2 km arc & 85->48 km limb jump!).
-  let midDeckH = mix(uc.shell.x, uc.shell.y, 0.54);
-  let midRoots = ucSphereRoots(rayDir, midDeckH);
-  let hitMid1 = midRoots.x > interval.x && midRoots.x < interval.y;
-  let hitMid2 = midRoots.y > interval.x && midRoots.y < interval.y;
-  let r0Cam = uc.planet.x + uc.cameraUp.w;
-  let tangentClosestT = clamp(-r0Cam * rayMu0, interval.x, interval.y);
-  let slabMidT = select(
-    select(tangentClosestT, midRoots.y, hitMid2),
-    midRoots.x,
-    hitMid1
-  );
-
-  // Evaluate overhead high-cloud sunlight transmittance ONCE BEFORE the march loop at the true world-space
-  // cloud-canopy intersection `slabMidT` (< 0.04 ms, 100% world-locked with zero camera-distance shadow arc!);
-  // compiled completely out when UC_ENABLE_HIGH == false (eliminates 2-shell + 2x2 Voronoi code size).
+  // Evaluate overhead high-cloud sunlight transmittance ONCE BEFORE the march loop (9091d04 motherbase):
+  // Using continuous shell-relative tSh avoids the tangent-sphere 4 km/pixel compression artifact when the camera
+  // resides inside the upper low-cloud band (e.g. mountainCross at 2580 m looking horizontally across the horizon).
+  // Compiled completely out when UC_ENABLE_HIGH == false (eliminates 2-shell + 2x2 Voronoi code size).
   var highSunTInit = 1.0;
   if (UC_ENABLE_HIGH && !UC_LOW_TIER && UC_ENABLE_SUN && uc.highFlags.y > 0.5 && uc.highFlags.w > 0.5 && uc.sunDirLux.w > 0.0) {
-    let tSh = min(interval.y, min(slabMidT, 85000.0));
+    let tSh = min(interval.y, interval.x + min(chord * 0.45, 4200.0));
     let pSh = rayDir * tSh;
     let hSh = uc.cameraUp.w + ucHeightDelta(pSh);
     highSunTInit = ucHighSunTransmittance(pSh, hSh, ucUnitUpAt(pSh), uc.sunDirLux.xyz);
@@ -133,7 +120,8 @@ struct UcMarchOut {
   var gCtxPacked = ucPackGlobalLowCtx(ucDefaultGlobalLowCtx());
   var gCtxDist = -1.0e9;
 
-  let loopSteps = select(maxSteps, max(maxSteps, 92u), UC_ENABLE_VDB && vdbActive);
+  let vdbStepFloor = select(184u, 116u, UC_LOW_TIER);
+  let loopSteps = select(maxSteps, max(maxSteps, vdbStepFloor), UC_ENABLE_VDB && vdbActive);
   for (var i = 0u; i < loopSteps; i++) {
     if (rayT >= interval.y || T <= stopT) {
       break;
@@ -156,16 +144,10 @@ struct UcMarchOut {
     let farFineBoost = mix(1.0, 1.75, smoothstep(92000.0, 170000.0, rayT));
     let localMaxFine = min(effMaxStep * farFineBoost, vertCap);
     let baseFine = (uc.marchA.y * nearScale + interval.x * 0.0020 + shellT * uc.marchA.w) * highAltStepBoost;
-    // Lean outer-skin refinement in the near field (rayT < 5.2 km, T > 0.40) plus gentle 0.86x skin polish
-    // ONLY on high-altitude downward entry (interval.x > 6 km, T > 0.55) so low-altitude/upward cloud seas pay 0 extra cost.
-    let nearSkinW = select(1.0, mix(0.76, 1.0, smoothstep(1400.0, 5200.0, rayT)), rayT < 5200.0 && T > 0.40);
-    let highBaySkinW = select(1.0, mix(0.86, 1.0, smoothstep(18000.0, 24500.0, rayT)), interval.x > 6000.0 && T > 0.55 && rayT < 24500.0);
-    let nearRimRefine = select(1.0, min(nearSkinW, highBaySkinW), !UC_LOW_TIER && inFine && !inFastSkip);
-    let deepStepScale = mix(1.0, 1.72, smoothstep(0.34, 0.04, T));
     let fineStep = clamp(
-      baseFine * nearRimRefine * deepStepScale,
-      uc.marchA.y * min(nearScale, nearRimRefine) * highAltStepBoost,
-      max(uc.marchA.y * nearScale * highAltStepBoost, localMaxFine * deepStepScale)
+      baseFine,
+      uc.marchA.y * nearScale * highAltStepBoost,
+      max(uc.marchA.y * nearScale * highAltStepBoost, localMaxFine)
     );
     let invR0 = 1.0 / (uc.planet.x + uc.cameraUp.w);
     let budgetScale = clamp(96.0 / max(1.0, uc.marchA.x), 0.75, 1.85);
@@ -257,7 +239,7 @@ struct UcMarchOut {
 
       // Unified single-site 2D cell + cylinder analytic DDA skip for upper air (isUpper) and shallow clear gaps:
       var insideHero = false;
-      if (UC_ENABLE_VDB && vdbActive && rayT < 86000.0 && (isUpper || hStart > uc.shell.x + 140.0)) {
+      if (UC_ENABLE_VDB && vdbActive && rayT < 104000.0 && (isUpper || hStart > uc.shell.x - 200.0)) {
         let hSkip = ucHeroUpperSkip(startPos, rayDir, hStart, dhS, rayT, coarseLen, minAdv, gCtx);
         if (hSkip.insideHero == 0u) {
           let safeSpan = select(coarseLen, max(minAdv, probeEndT - rayT), nearGapSafe);
@@ -282,7 +264,7 @@ struct UcMarchOut {
       }
 
       let probeT = min(stopLimit, rayT + coarseLen * select(rawSkipJit, mix(0.85, 1.0, rawSkipJit), nearGapSafe));
-      let hitHero = UC_ENABLE_VDB && vdbActive && insideHero && probeT < 86000.0;
+      let hitHero = UC_ENABLE_VDB && vdbActive && insideHero && probeT < 104000.0;
       if (hitHero) {
         // Triggered purely by a conservative Hero cylinder: enter in inFastSkip (bit 1) + prevInHero (bit 2).
         stateBits = (1u | 2u | 4u) | (defaultNegQEnc << 16u);
@@ -313,7 +295,7 @@ struct UcMarchOut {
     let nearFastCapInner = mix(fastCapLo, fastCapHi, smoothstep(2600.0, 10000.0, shellT)) * fastDistScale;
     let nearFastDistCap = mix(nearFastCapInner, 920.0, smoothstep(9500.0, 16000.0, shellT));
     let rawFastStep = min(vertFastCap, min(nearFastDistCap, fineStep * nearFastCap));
-    let heroFastLimit = mix(300.0, 560.0, smoothstep(12000.0, 44000.0, rayT)) * mix(1.0, budgetScale, 0.45);
+    let heroFastLimit = mix(280.0, 680.0, smoothstep(10000.0, 42000.0, rayT)) * mix(1.0, budgetScale, 0.45);
     let heroFastCap = max(uc.marchA.y * 0.90, min(fineStep * 2.15, heroFastLimit));
     let activeStep = select(
       fineStep,
@@ -328,30 +310,18 @@ struct UcMarchOut {
     let relPos = rayDir * sampleT;
     let dh = ucHeightDelta(relPos);
     let h = uc.cameraUp.w + dh;
-    // View-invariant Nyquist footprint: combines pixel angular footprint with purely distance-based radial step scale
-    // (independent of camMovingTemporal and rayMu0/vertCap!) so clouds NEVER morph when starting/stopping or tilting,
-    // while preventing 150-200 m march steps at 4-8 km from aliasing 30 m 2x detail harmonics into sand grain.
+    // View-invariant Nyquist footprint matching 9091d04's fineStep * 0.34 scale at low altitude.
     let angFootprint = sampleT * uc.mapScale.w * highAltFootBoost;
-    let radialStepEst = uc.marchA.y + sampleT * uc.marchA.w;
-    let stepNyquistFloor = radialStepEst * mix(
-      0.26,
-      0.40,
-      select(smoothstep(8000.0, 16000.0, uc.cameraUp.w), 1.0, UC_HIGH_ALT_MARCH)
-    );
-    let effFootprint = max(angFootprint, stepNyquistFloor);
+    let radialStepEst = (uc.marchA.y + sampleT * uc.marchA.w) * highAltStepBoost;
+    let effFootprint = max(angFootprint, radialStepEst * 0.34);
 
     let litSkipped = (stateBits & 8u) != 0u;
-    let isLowTierMarch = UC_LOW_TIER || uc.marchB.w < 16.0;
     let inPannusBand = UC_ENABLE_PANNUS && h < uc.shell.x - 80.0 && gCtx.fx.x > 0.15;
-    let contiguousTail = !inFastSkip && (sampleT - lastLitT) <= fineStep * 2.35;
-    let deepReuseT = select(0.68, 0.78, isLowTierMarch);
-    let solidReuseT = select(0.26, 0.36, isLowTierMarch);
-    let farContigReuse = sampleT > 16000.0 && T < 0.84 && !litSkipped;
-    let reuseDeepLit = contiguousTail && (T < solidReuseT || ((T < deepReuseT || inPannusBand) && !litSkipped) || farContigReuse);
-    let detMode = select(select(2u, 5u, T < 0.44 && !prevInHero), 4u, inFastSkip);
+    let contiguousTail = !inFastSkip && (sampleT - lastLitT) <= fineStep * 2.25;
+    let reuseDeepLit = contiguousTail && (T < 0.08 || ((T < 0.24 || inPannusBand) && !litSkipped));
+    let detMode = select(select(2u, 4u, reuseDeepLit && T < 0.08), 4u, inFastSkip);
 
-    let skipDeepShallowVdb = !inFastSkip && h <= uc.shell.y && !prevInHero && (T < 0.45 || h <= uc.shell.x + 180.0);
-    let checkVdb = UC_ENABLE_VDB && vdbActive && sampleT < 86000.0 && !skipDeepShallowVdb;
+    let checkVdb = UC_ENABLE_VDB && vdbActive && sampleT < 104000.0;
     let highSunT = select(1.0, unpack2x16float(lastLitP1).y, UC_ENABLE_HIGH);
     let convSupp = ucConvectiveSuppression(highSunT);
     let emptyW = UcMacroWeather(0.0, 0.0, 1.0, 0.0, 0.0, 0.0);
@@ -370,41 +340,10 @@ struct UcMarchOut {
         rayT = reBaseT + min(backSpan * 0.85, fineStep * 0.55) * mix(0.25, 0.90, rawJitter);
         continue;
       }
-      // Unpack previous-sample payload STRICTLY inside the cloud branch AFTER ucEvaluatePrimaryDensity
-      // (zero extra live VGPRs across the density tree or across the else branch!).
-      let hi16 = stateBits >> 16u;
-      let prevWasCloud = hi16 >= 32768u;
-      let prevSigma = select(0.0, f32(hi16 - 32768u) * 1.0e-5, prevWasCloud);
-      let sEnc = 32768u + u32(clamp(eval.sigma * 100000.0 + 0.5, 1.0, 32767.0));
-      stateBits = (stateBits & 0x0000000fu) | 16u | (sEnc << 16u);
+      stateBits = (stateBits & 0x0000000fu) | 16u;
       resumeGuardT = -1.0;
-      let nearFade = select(
-        1.0,
-        smoothstep(3.0, 32.0, sampleT) * mix(0.20, 1.0, smoothstep(32.0, 175.0, sampleT)),
-        atObserverInside
-      );
-      // Zero-VGPR signed-margin crossing pre-integration + tail-spike-safe trapezoid:
-      //   - Empty -> Cloud: uses exact negative margin from prev empty sample to scale grazing rim span fEnter
-      //     (eliminates single-hit 0.45 alpha spikes without altering cut or reviving open-ocean haze!).
-      //   - Cloud -> Cloud: caps delayed prevSigma carry on tiny trailing wisps (< 2.2x eval.sigma) so a
-      //     5e-5 tail sample NEVER jumps alpha by +0.218!
-      var effSigma = eval.sigma;
-      {
-        let trapDistW = 1.0 - smoothstep(22000.0, 36000.0, sampleT);
-        let trapW = smoothstep(0.16, 0.72, T) * trapDistW;
-        if (trapW > 0.002) {
-          if (prevWasCloud) {
-            let safeTrap = min(0.5 * (prevSigma + eval.sigma), eval.sigma * 2.2);
-            effSigma = mix(eval.sigma, safeTrap, trapW);
-          } else {
-            let prevNegQ = f32(hi16) / 32767.0 - 1.0;
-            let curPosQ = clamp(eval.sigma / max(1e-4, UC_PEAK_SIGMA_BASE * uc.cloudShape.y), 0.01, 1.0);
-            let fEnter = clamp(curPosQ / max(1e-4, curPosQ - prevNegQ), 0.24, 1.0);
-            effSigma = mix(eval.sigma, eval.sigma * (0.55 * fEnter + 0.22), trapW);
-          }
-        }
-      }
-      let segT = exp(-effSigma * nearFade * stepLen);
+      let nearFade = select(1.0, smoothstep(1.0, 14.0, sampleT), atObserverInside);
+      let segT = exp(-eval.sigma * nearFade * stepLen);
       let absorbed = T * (1.0 - segT);
       let reuseLitNow = reuseDeepLit || (contiguousTail && absorbed < 0.0022);
       var scatterL: vec3f;

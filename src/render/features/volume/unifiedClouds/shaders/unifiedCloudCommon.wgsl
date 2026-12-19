@@ -5,7 +5,7 @@
 const UC_PI: f32 = MZ_PI;
 const UC_INV_PI: f32 = MZ_INV_PI;
 const UC_INV_4PI: f32 = MZ_INV_4PI;
-const UC_PEAK_SIGMA_BASE: f32 = 0.048;
+const UC_PEAK_SIGMA_BASE: f32 = 0.055;
 
 // Pipeline specialization constants:
 //   - UC_ENABLE_VDB: set false when vdbBlendWeight == 0 to strip hero VDB DDA / atlas / shadow code.
@@ -213,6 +213,16 @@ struct UnifiedCloudUniforms {
   lightGridAxisX: vec4f,
   lightGridAxisY: vec4f,
   lightGridMeta: vec4f,
+  // Native dual-style signed-field shaping & 58-deg non-periodic cluster weather phases:
+  //   shapeStyleCtrl  = (sculptWeight [0=natural tailfin+gonchar, 1=sculpted cloud-lab],
+  //                      sheetMix [0=cumulus, 1=stratiform], invClusterWp, 0)
+  //   weatherClusterXY = (clusterPhaseX.xy, clusterPhaseY.xy)  // Float64-wrapped 58-deg phases for X/Y faces
+  //   weatherClusterZ  = (clusterPhaseZ.xy, rotBScale = 0.61803399, clusterScale = 1.42)
+  //   shapeWindShear   = (windDirMapped.xyz, shearMetres)      // Camera-invariant world wind shear
+  shapeStyleCtrl: vec4f,
+  weatherClusterXY: vec4f,
+  weatherClusterZ: vec4f,
+  shapeWindShear: vec4f,
 };
 
 struct UcPhaseLut {
@@ -271,11 +281,19 @@ fn ucSphereRoots(dir: vec3f, targetH: f32) -> vec2f {
 
 // Extra ceiling headroom (up to +1,450 m) reserved strictly for soaring M2 cinema hero VDB congestus towers.
 // Zero when vdbBlendWeight == 0 or no atlas is uploaded (bit-identical to M1).
+fn ucHasNubis16Atlas() -> bool {
+  return (u32(uc.shapeStyleCtrl.w + 0.5) & 1u) != 0u;
+}
+
+fn ucHasNubisNoise() -> bool {
+  return (u32(uc.shapeStyleCtrl.w + 0.5) & 2u) != 0u;
+}
+
 fn ucHeroExtraTopM() -> f32 {
   if (!UC_ENABLE_VDB || uc.vdbCellOrigin.w < 0.5 || uc.cloudExtra.y <= 0.001) {
     return 0.0;
   }
-  return 1450.0 * uc.cloudExtra.y;
+  return 1650.0 * uc.cloudExtra.y;
 }
 
 fn ucCloudTopAlt() -> f32 {

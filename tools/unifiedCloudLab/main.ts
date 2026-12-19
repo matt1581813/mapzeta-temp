@@ -20,6 +20,7 @@ import {
   type UnifiedCloudMoonPreset,
   type UnifiedCloudQuality,
   type UnifiedCloudSettings,
+  type UnifiedCloudShapeStyle,
   type UnifiedCloudSunPreset,
   type UnifiedCloudTimingSnapshot,
   type UnifiedCloudToneMapper,
@@ -283,7 +284,7 @@ const LOW_REGIME_PRESETS: Readonly<Record<UnifiedCloudLowRegime, Partial<Unified
     baseAltitudeMetres: 1150,
     topAltitudeMetres: 2950,
     weatherPeriodMetres: 46000,
-    vdbBlendWeight: 0.36,
+    vdbBlendWeight: 0.0,
     shapeErosion: 0.76,
     detailErosion: 0.54,
     curlStrengthMetres: 76,
@@ -293,17 +294,17 @@ const LOW_REGIME_PRESETS: Readonly<Record<UnifiedCloudLowRegime, Partial<Unified
   cumulusCongestus: {
     lowCloudEnabled: true,
     lowCloudRegime: 'cumulusCongestus',
-    coverage: 0.42,
-    densityScale: 1.32,
-    baseAltitudeMetres: 1000,
-    topAltitudeMetres: 3250,
-    weatherPeriodMetres: 52000,
-    vdbBlendWeight: 0.94,
+    coverage: 0.72,
+    densityScale: 1.2,
+    baseAltitudeMetres: 950,
+    topAltitudeMetres: 3200,
+    weatherPeriodMetres: 48000,
+    vdbBlendWeight: 0.0,
     shapeErosion: 0.78,
-    detailErosion: 0.56,
-    curlStrengthMetres: 82,
+    detailErosion: 0.44,
+    curlStrengthMetres: 88,
     curlWispiness: 0.5,
-    powderStrength: 0.68,
+    powderStrength: 0.66,
   },
   stratocumulus: {
     lowCloudEnabled: true,
@@ -358,6 +359,11 @@ function parseInitialParams(): {
   timePreset: string;
   motion: 'none' | 'lateral';
   hudVisible: boolean;
+  pipelineVersion: 'v1' | 'v2' | 'low3d';
+  low3dDebug: 'full' | 'silhouette' | 'slice' | undefined;
+  low3dDetail: number | undefined;
+  low3dMode: 'physical' | 'cinematic' | undefined;
+  low3dMacro: 'plume' | 'fluid' | undefined;
 } {
   const sp = new URLSearchParams(window.location.search);
   const patch: Record<string, unknown> = {};
@@ -396,6 +402,10 @@ function parseInitialParams(): {
     lr === 'stratusOvercast'
   ) {
     Object.assign(patch, LOW_REGIME_PRESETS[lr]);
+  }
+  const shapeParam = sp.get('shape');
+  if (shapeParam === 'natural' || shapeParam === 'sculpted') {
+    patch.cloudShapeStyle = shapeParam;
   }
   numParam('ev', 'exposureEV100');
   numParam('coverage', 'coverage');
@@ -469,12 +479,34 @@ function parseInitialParams(): {
   const timePreset = TIME_PRESETS[timeRaw] ? timeRaw : 'noon';
   const motion = sp.get('motion') === 'lateral' ? 'lateral' : 'none';
   const hudVisible = sp.get('hud') !== '0';
+  const pipelineRaw = sp.get('pipeline');
+  const pipelineVersion: 'v1' | 'v2' | 'low3d' =
+    pipelineRaw === 'v2' ? 'v2' : pipelineRaw === 'low3d' ? 'low3d' : 'v1';
+  const low3dDebugRaw = sp.get('low3dDebug');
+  const low3dDebug =
+    low3dDebugRaw === 'full' || low3dDebugRaw === 'silhouette' || low3dDebugRaw === 'slice'
+      ? low3dDebugRaw
+      : undefined;
+  const low3dDetailRaw = sp.get('low3dDetail');
+  const low3dDetailNum = low3dDetailRaw === null ? Number.NaN : Number(low3dDetailRaw);
+  const low3dDetail = Number.isFinite(low3dDetailNum) ? Math.min(1, Math.max(0, low3dDetailNum)) : undefined;
+  const low3dModeRaw = sp.get('low3dMode');
+  const low3dMode =
+    low3dModeRaw === 'physical' || low3dModeRaw === 'cinematic' ? low3dModeRaw : undefined;
+  const low3dMacroRaw = sp.get('low3dMacro');
+  const low3dMacro =
+    low3dMacroRaw === 'plume' || low3dMacroRaw === 'fluid' ? low3dMacroRaw : undefined;
   return {
     settingsPatch: patch as Partial<UnifiedCloudSettings>,
     preset,
     timePreset,
     motion,
     hudVisible,
+    pipelineVersion,
+    low3dDebug,
+    low3dDetail,
+    low3dMode,
+    low3dMacro,
   };
 }
 
@@ -1294,6 +1326,13 @@ function buildControls(): void {
     });
   });
 
+  document.querySelectorAll<HTMLButtonElement>('[data-shapestyle]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const style = btn.dataset.shapestyle as UnifiedCloudShapeStyle;
+      void applySettings({ cloudShapeStyle: style });
+    });
+  });
+
   document.getElementById('btn-low-reset')!.addEventListener('click', () => {
     const d = defaultUnifiedCloudSettings;
     const preset = LOW_REGIME_PRESETS[currentSettings.lowCloudRegime];
@@ -1533,6 +1572,9 @@ function syncControlsFromState(): void {
   });
   document.querySelectorAll<HTMLButtonElement>('[data-lowregime]').forEach((b) => {
     b.classList.toggle('active', b.dataset.lowregime === currentSettings.lowCloudRegime);
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-shapestyle]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.shapestyle === currentSettings.cloudShapeStyle);
   });
   document.querySelectorAll<HTMLButtonElement>('[data-midtype]').forEach((b) => {
     b.classList.toggle('active', b.dataset.midtype === currentSettings.midCloudType);
@@ -1792,6 +1834,11 @@ worker.postMessage(
     width: initialSize.width,
     height: initialSize.height,
     origin: window.location.origin,
+    pipelineVersion: initParams.pipelineVersion,
+    low3dDebug: initParams.low3dDebug,
+    low3dDetail: initParams.low3dDetail,
+    low3dMode: initParams.low3dMode,
+    low3dMacro: initParams.low3dMacro,
     initialSettings: currentSettings,
     initialCamera: currentCamera,
     initialTimePreset: activeTimePreset,
@@ -1823,6 +1870,19 @@ const cloudLab = {
     return rpc({ type: 'setCamera', camera: currentCamera, cut });
   },
   setTime: (preset: string) => applyTimePreset(preset),
+  setLow3DDebug: (opts: {
+    debug?: 'full' | 'silhouette' | 'slice';
+    detail?: number;
+    mode?: 'physical' | 'cinematic';
+    macroModel?: 'plume' | 'fluid';
+  }) =>
+    rpc({
+      type: 'setLow3DDebug',
+      debug: opts.debug,
+      detail: opts.detail,
+      mode: opts.mode,
+      macroModel: opts.macroModel,
+    }),
   setGlobalCloudSource,
   setGlobalSynopticCyclone: (config: Record<string, unknown> | undefined) =>
     rpc({ type: 'setGlobalSynopticCyclone', config }),

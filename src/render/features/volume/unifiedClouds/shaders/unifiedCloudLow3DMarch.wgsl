@@ -1,0 +1,429 @@
+@group(1) @binding(0) var<uniform> lc: Low3DParams;
+@group(1) @binding(1) var<storage, read> ucLow3dBricks: array<vec2u>;
+@group(1) @binding(2) var<storage, read> ucLow3dStbnBuf: array<u32>;
+@group(1) @binding(3) var<storage, read> ucLow3dSkyAmb: Low3DSkyAmb;
+@group(1) @binding(4) var ucLow3dFieldTex: texture_3d<f32>;
+@group(1) @binding(5) var ucLow3dLightTex: texture_3d<f32>;
+@group(1) @binding(6) var ucLow3dDetailTex: texture_3d<f32>;
+@group(1) @binding(7) var ucLow3dCurlTex: texture_3d<f32>;
+@group(1) @binding(8) var ucLow3dTransTex: texture_2d<f32>;
+@group(1) @binding(9) var ucLow3dAtmoSmallTex: texture_2d_array<f32>;
+@group(2) @binding(0) var ucV2AerialTex: texture_3d<f32>;
+
+override UC_LOW3D_LOW_TIER: bool = false;
+override UC_LOW3D_ENABLE_LUNAR: bool = false;
+
+struct lcMarchResult {
+  @location(0) color: vec4f,
+  @location(1) front: f32,
+};
+
+fn lcFieldAt(lvl: u32, g: vec3f) -> vec4f {
+  let uv = lcFieldUvw(lvl, g.x, g.y, g.z);
+  let f = textureSampleLevel(ucLow3dFieldTex, ucRepeatLinear, uv, 0.0);
+  return vec4f(lcDecodeSignedD(f.r, lcLevelGeom(lvl).z), lcDecodeSigma(f.g), f.ba);
+}
+
+fn lcField(g: vec3f) -> vec4f {
+  let lvl = lcLevel(g.xy);
+  if (lvl == 4u || g.z < 0.0 || g.z > lc.anchorNorth.w) { return vec4f(-256, 0, 0, 0); }
+  let f = lcFieldAt(lvl, g);
+  let w = smoothstep(0.88, 1.0, lcSpanRatio(lvl, g.xy));
+  // Decode in metres before mixing levels with different signed-distance bands.
+  if (lvl < 3u && w > 0.0) { return mix(f, lcFieldAt(lvl + 1u, g), w); }
+  return f;
+}
+
+fn lcLight(g: vec3f) -> vec4f {
+  let lvl = lcLevel(g.xy);
+  let uv = lcLightUvw(lvl, g.x, g.y, g.z);
+  let v = textureSampleLevel(ucLow3dLightTex, ucRepeatLinear, uv, 0.0);
+  let w = smoothstep(0.88, 1.0, lcSpanRatio(lvl, g.xy));
+  if (lvl < 3u && w > 0.0) {
+    let nextUv = lcLightUvw(lvl + 1u, g.x, g.y, g.z);
+    return mix(v, textureSampleLevel(ucLow3dLightTex, ucRepeatLinear, nextUv, 0.0), w);
+  }
+  return v;
+}
+
+// Distance to the next gnomonic plane or concentric half-voxel boundary.
+fn lcEmptySpan(lvl: u32, g: vec3f, rd: vec3f, ray: vec3f, t: f32) -> f32 {
+  let v = lcBrickCoord(lvl, g.x, g.y, g.z);
+  let b = v >> vec3u(3u);
+  let bits = ucLow3dBricks[b.x + 32u * b.y + 1024u * b.z];
+  let sub = (v >> vec3u(1u)) & vec3u(3u);
+  let bit = sub.x + 4u * sub.y + 16u * sub.z;
+  if ((bits[bit >> 5u] & (1u << (bit & 31u))) != 0u) { return 0.0; }
+
+  let size = select(2.0, 8.0, all(bits == vec2u(0u)));
+  let r = lc.anchorEast.w;
+  let z = r + dot(lc.camRelAnchor.xyz + ray * t, lc.anchorUp.xyz);
+  let pitch = lcLevelGeom(lvl).y * size;
+  let c = lcLevelCenter(lvl).xy;
+  let forward = select(vec2f(0), vec2f(1), rd.xy * r > g.xy * rd.z);
+  let edge = c + (floor((g.xy - c) / pitch) + forward) * pitch;
+  let dt = abs(edge - g.xy) * z / max(abs(rd.xy * r - edge * rd.z), vec2f(1e-5));
+  var span = min(dt.x, dt.y);
+  let zr = lcLevelCell(lvl).zw;
+  let dz = lc.anchorNorth.w / f32(zr.y - 1);
+  let low = (floor(f32(i32(v.z) - zr.x) / size) * size - 0.5) * dz;
+  for (var k = 0; k < 2; k++) {
+    let roots = ucSphereRoots(ray, clamp(low + f32(k) * size * dz, 0.0, lc.anchorNorth.w));
+    if (roots.x >= t) { span = min(span, roots.x - t); }
+    if (roots.y >= t) { span = min(span, roots.y - t); }
+  }
+  return span;
+}
+
+fn lcSkip(g: vec3f, rd: vec3f, ray: vec3f, t: f32, lvl: u32) -> f32 {
+  var span = lcEmptySpan(lvl, g, rd, ray, t);
+  if (span == 0.0) { return 0.0; }
+  // Bound the jump at cascade transitions. Both masks must be empty in the overlap.
+  if (lvl > 0u) {
+    let inner = lvl - 1u;
+    span = min(span, (lcSpanRatio(inner, g.xy) - 1.0) * lcLevelGeom(inner).x * 0.99);
+  }
+  let ratio = lcSpanRatio(lvl, g.xy);
+  if (lvl < 3u) {
+    if (ratio >= 0.88) {
+      span = min(span, lcEmptySpan(lvl + 1u, g, rd, ray, t));
+    } else {
+      span = min(span, (0.88 - ratio) * lcLevelGeom(lvl).x * 0.99);
+    }
+  }
+  return span;
+}
+
+fn lcSkin(f: vec4f, footM: f32) -> f32 {
+  // Crisp fluffy billow skin up close (7.5 m) AND structured non-soupy undersides (20 m) — kills Gaussian blur!
+  return max(mix(20.0, 7.5, f.a * smoothstep(0.08, 0.45, f.b)), 1.05 * footM);
+}
+
+// Fast 2-octave sculpted displacement for secondary near-shadow taps (casts crisp 150-400 m puff self-shadows!).
+fn lcSculptFast(g: vec3f, f: vec4f, footM: f32) -> f32 {
+  let strength = lc.optics.y * (1.0 - smoothstep(55.0, 260.0, footM));
+  if (strength <= 0.001 || abs(f.r) >= 132.0) { return 0.0; }
+  let p = vec3f(g.xy + lc.airmassShift.xy, g.z);
+  let lod0 = clamp(log2(max(1.0, footM / 4.5)), 0.0, 4.0);
+  let lod1 = clamp(log2(max(1.0, footM / 1.8)), 0.0, 4.0);
+  let crown = f.a * smoothstep(0.04, 0.36, f.b);
+  let tex0 = textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, p / 580.0, lod0);
+  let rot1 = vec3f(p.x * 0.80 - p.z * 0.60, p.y * 0.80 + p.z * 0.60, p.x * 0.60 + p.z * 0.80);
+  let midW = 1.0 - smoothstep(28.0, 105.0, footM);
+  let tex1 = select(vec4f(0.5), textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, rot1 / 220.0, lod1), midW > 0.01);
+  let billowDisp =
+    54.0 * (tex0.r * 2.0 - 1.0) +
+    30.0 * midW * (mix(tex1.r, tex1.g, 0.48) * 2.0 - 1.0);
+  let wispDisp = (mix(tex0.b, tex1.b, 0.42 * midW) - 0.54) * 52.0;
+  let shellFade = 1.0 - smoothstep(82.0, 132.0, abs(f.r));
+  return clamp(mix(wispDisp, billowDisp, crown) * shellFade * strength, -82.0, 82.0);
+}
+
+fn lcSculpt(g: vec3f, f: vec4f, footM: f32) -> vec2f {
+  // UNSHACKLED from `skin`: operates across full +/-132 m shell (safely inside 115 m brick halo) so crisp 7.5 m skins
+  // actually protrude bold 50-80 m cumulus puffs & carve deep shadowed gullies instead of clipping to smooth clay!
+  let strength = lc.optics.y * (1.0 - smoothstep(55.0, 260.0, footM));
+  if (strength <= 0.001 || abs(f.r) >= 132.0) { return vec2f(0.0, 1.0); }
+  let p = vec3f(g.xy + lc.airmassShift.xy, g.z);
+  let lod0 = clamp(log2(max(1.0, footM / 4.5)), 0.0, 4.0);
+  let lod1 = clamp(log2(max(1.0, footM / 1.8)), 0.0, 4.0);
+  let lod2 = clamp(log2(max(1.0, footM / 0.72)), 0.0, 4.0);
+
+  let crown = f.a * smoothstep(0.04, 0.36, f.b);
+  // Gentle single-pass curl warp (18-24 m) — eliminates oil-paint/fingerprint marbling on flat cloud undersides!
+  let curl = textureSampleLevel(ucLow3dCurlTex, ucRepeatLinear, p / 960.0, lod0).rgb * 2.0 - 1.0;
+  let pw = p + curl * mix(20.0, 24.0, crown);
+
+  let tex0 = textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, pw / 580.0, lod0);
+  let rot1 = vec3f(pw.x * 0.80 - pw.z * 0.60, pw.y * 0.80 + pw.z * 0.60, pw.x * 0.60 + pw.z * 0.80);
+  let midW = 1.0 - smoothstep(28.0, 105.0, footM);
+  let tex1 = select(vec4f(0.5), textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, rot1 / 220.0, lod1), midW > 0.01);
+  let microW = 1.0 - smoothstep(6.0, 28.0, footM);
+  let rot2 = vec3f(pw.x * 0.60 + pw.y * 0.80, -pw.x * 0.80 + pw.y * 0.60, pw.z);
+  let microTex = select(vec4f(0.5), textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, rot2 / 78.0, lod2), microW > 0.01);
+
+  // Keep high-frequency mid/micro sculpting tight to the real cloud shell so fine noise NEVER spawns detached
+  // confetti speckles in open blue sky, while coarse 580 m billows still protrude boldly!
+  let fineShell = 1.0 - smoothstep(26.0, 62.0, abs(f.r));
+  let billowDisp =
+    56.0 * (tex0.r * 2.0 - 1.0) +
+    32.0 * midW * fineShell * (mix(tex1.r, tex1.g, 0.48) * 2.0 - 1.0) +
+    15.0 * microW * fineShell * (microTex.g * 2.0 - 1.0);
+
+  // Soft rolling cotton undersides & connected wispy skirts (NO double-curled marbling, NO confetti speckles, NO uniform popcorn!).
+  var wispVal = 0.60;
+  var wispDisp = 0.0;
+  if (crown < 0.85) {
+    let wind = lc.windShear.xy;
+    let wProj = dot(pw.xy, wind);
+    let wispPos = vec3f(pw.xy - wind * (wProj * 0.36), pw.z);
+    let wispTex = textureSampleLevel(ucLow3dDetailTex, ucRepeatLinear, wispPos / 520.0, lod0);
+    let midWisp = mix(tex1.b, tex1.r, 0.32);
+    let fineWisp = mix(microTex.b, microTex.a, 0.45);
+    let baseWisp = mix(wispTex.b, wispTex.r, 0.25);
+    wispVal = clamp(
+      baseWisp * mix(1.0, 0.74 + 0.52 * midWisp, midW * fineShell) * mix(1.0, 0.84 + 0.32 * fineWisp, microW * fineShell),
+      0.0, 1.0
+    );
+    wispDisp = (baseWisp - 0.54) * 52.0 + (wispVal - 0.52) * 22.0 * fineShell + 10.0 * midW * fineShell * (tex1.r * 2.0 - 1.0);
+  }
+
+  let shellFade = 1.0 - smoothstep(82.0, 132.0, abs(f.r));
+  let disp = clamp(mix(wispDisp, billowDisp, crown) * shellFade * strength, -82.0, 82.0);
+  // Textured billowing underside extinction modulation so overhead ceilings read soft & layered instead of flat clay!
+  let baseZone = (1.0 - smoothstep(0.05, 0.34, f.b)) * (1.0 - crown * 0.55);
+  let densMod = mix(1.0, clamp(0.38 + 0.98 * wispVal, 0.32, 1.30), baseZone * strength);
+  return vec2f(disp, densMod);
+}
+
+// Returns vec2f(nearTau, microSunSlope): fast 2-oct sculpted shadow taps save ~5 fetches/step while preserving 3D relief!
+fn lcNearTauAndSlope(p: vec3f, dHere: f32, dir: vec3f, footM: f32, curTrans: f32) -> vec2f {
+  // Deep inside opaque cloud cores (trans < 0.14), skip fine shadow taps to save texture bandwidth.
+  if (curTrans < 0.14) { return vec2f(0.0, 0.0); }
+  var tau = 0.0;
+  var slope = 0.0;
+  let useDetailTap0 = lc.optics.y > 0.001 && footM < 130.0 && curTrans > 0.24;
+  let useDetailTap1 = lc.optics.y > 0.001 && footM < 70.0 && curTrans > 0.46;
+  for (var j = 0u; j < 3u; j++) {
+    let distM = array(24.0f, 70.0f, 136.0f)[j];
+    let g = lcWorldToGnomonic(p + dir * distM);
+    let f = lcField(g);
+    let skin = lcSkin(f, footM);
+    var d = f.r;
+    if (j == 0u && useDetailTap0) {
+      d += lcSculptFast(g, f, footM);
+      slope = clamp((dHere - d) / 28.0, -1.0, 1.0);
+    } else if (j == 1u && useDetailTap1) {
+      d += lcSculptFast(g, f, footM);
+    }
+    tau += array(32.0f, 54.0f, 78.0f)[j] * f.g * smoothstep(-min(20.0, skin), skin, d);
+  }
+  return vec2f(tau, slope);
+}
+
+fn lcNormal(p: vec3f, d: f32, skin: f32, curTrans: f32, up: vec3f) -> vec3f {
+  if (d >= 2.2 * skin || curTrans < 0.24) { return up; }
+  let taps = array(vec3f(1, -1, -1), vec3f(-1, -1, 1), vec3f(-1, 1, -1), vec3f(1, 1, 1));
+  var n = vec3f(0);
+  for (var j = 0u; j < 4u; j++) {
+    let g = lcWorldToGnomonic(p + taps[j] * max(14.0, 0.55 * skin));
+    n -= taps[j] * lcField(g).r;
+  }
+  let len = length(n);
+  if (len < 0.001) { return up; }
+  return mix(n / len, up, smoothstep(0.0, 2.2 * skin, d));
+}
+
+// The shared table uses 0.48 eccentricity decay. Evaluate the low3d 0.56 series once per ray.
+fn lcPhases(mu: f32) -> vec4f {
+  var phases = vec4f(0);
+  var c = 1.0;
+  for (var j = 0u; j < 4u; j++) {
+    let hg = mzHenyeyGreensteinPhase(0.92 * c, mu);
+    let dr = mzDrainePhase(mu, 0.55567 * c, 21.9955);
+    phases[j] = mix(mix(hg, dr, 0.52), mzHenyeyGreensteinPhase(-0.34 * c, mu), 0.18);
+    c *= 0.56;
+  }
+  return phases;
+}
+
+fn lcTransmittance(h: f32, mu: f32) -> vec3f {
+  let r = uc.planet.x + h;
+  let top = uc.planet.y;
+  let rho = sqrt(h * (2.0 * uc.planet.x + h));
+  let horizon = -rho / r;
+  let limb = smoothstep(horizon - 0.0038, horizon + 0.0055, mu);
+  let b = r * max(mu, horizon + 0.0004);
+  let d = sqrt(b * b + (top - r) * (top + r)) - b;
+  let bigH = sqrt((top - uc.planet.x) * (top + uc.planet.x));
+  let uv = vec2f((d - (top - r)) / (rho + bigH - (top - r)), rho / bigH);
+  let dims = vec2f(textureDimensions(ucLow3dTransTex));
+  return limb * textureSampleLevel(ucLow3dTransTex, ucClampLinear, mzHalfTexelUv2(uv, dims), 0.0).rgb;
+}
+
+fn lcFlux() -> vec3f {
+  if (lc.optics.w > 0.5) { return uc.sunColor.rgb * uc.sunDirLux.w; }
+  if (UC_LOW3D_ENABLE_LUNAR) { return uc.moonColor.rgb * uc.moonDirLux.w; }
+  return vec3f(0);
+}
+
+fn lcSource(p: vec3f, g: vec3f, d: f32, skin: f32, footM: f32, curTrans: f32, light: vec4f, phases: vec4f) -> vec3f {
+  let dir = lcPrimaryDir();
+  let up = ucUnitUpAt(p);
+  let n = lcNormal(p, d, skin, curTrans, up);
+  let side = clamp(0.5 + 0.5 * dot(n, dir - up * dot(dir, up)), 0.0, 1.0);
+  let sky = ucLow3dSkyAmb;
+  let hor = mix(sky.lHorAnti.rgb, sky.lHorSun.rgb, side);
+  let vertical = dot(n, up);
+  // Solid-angle weighted 3-color sky-derived ambient driven by Eddington diffuse transmittance (zero hardcoded tint!):
+  //   - Zenith blue illuminates top domes & diffuses softly through cloud thickness into luminous undersides
+  //   - Sun-side vs anti-sun horizon warms sunward flanks & cools shadowed valleys naturally
+  //   - Ground bounce gently lifts flat cloud bases without washing out underside relief
+  let ambient = (
+    sky.lZen.rgb * light.g * (0.28 + 0.50 * max(0.0, vertical)) +
+    hor * light.b * (0.58 * (1.0 - 0.44 * abs(vertical))) +
+    sky.eGnd.rgb * light.a * (0.16 + 0.36 * max(0.0, -vertical))
+  );
+  // The cache at p already integrates from p + 140 * dir. Shifting its lookup
+  // again would omit the shadow segment between 140 m and 280 m.
+  let near = lcNearTauAndSlope(p, d, dir, footM, curTrans);
+  let tau = light.r + near.x;
+  let prob = sqrt(clamp(d / (0.65 * skin + 24.0), 0.0, 1.0));
+  // Balanced floor on high-order diffusion gives crisp 3D cumulus crest-vs-valley contrast without dark ink-pen outlines!
+  let probSoft = mix(0.36, 1.0, prob);
+  let orders = vec4f(1.0, probSoft * 0.68, probSoft * 0.68 * 0.68, probSoft * 0.68 * 0.68 * 0.68);
+  let beer = exp(-tau * vec4f(1.0, 0.46, 0.46 * 0.46, 0.46 * 0.46 * 0.46));
+  let directMs = dot(phases, orders * beer);
+  // Blend macro normal with zero-cost micro-billow sunward slope so every 80-250 m cumulus puff pops in 3D relief!
+  let macroSun = dot(n, dir);
+  let detailW = 0.68 * smoothstep(140.0, 18.0, footM);
+  let sunDot = mix(macroSun, near.y, detailW);
+  let sunFace = 0.28 + 0.72 * clamp(sunDot * 0.5 + 0.5, 0.0, 1.0);
+  let isoDiff = (0.260 * MZ_INV_PI) * 3.14159265 * sunFace * probSoft * exp(-tau * 0.17);
+  return ambient * uc.cloudDetail.w + lcFlux() * lcTransmittance(g.z, dot(up, dir)) * (directMs + isoDiff) * uc.cloudDetail.z;
+}
+
+fn lcAirDensity(h: f32) -> vec3f {
+  if (h > (uc.planet.y - uc.planet.x) * 0.001 || h < -0.001) { return vec3f(0); }
+  let oz = uc.ozoneProfile.xyz;
+  let o = max(0.0, min((h - oz.x) / (oz.y - oz.x), (oz.z - h) / (oz.z - oz.y)));
+  return vec3f(exp(vec2f(-1000.0 * h) / uc.planet.zw), o);
+}
+
+fn lcExt(v: vec3f) -> vec3f {
+  return uc.rayleigh.rgb * v.x + uc.mieExtinction.rgb * v.y + uc.ozoneExtinction.rgb * v.z;
+}
+
+struct lcAir {
+  radiance: vec3f,
+  trans: vec3f,
+};
+
+fn lcAerial(uv: vec2f, ray: vec3f, t: f32) -> lcAir {
+  let km = t * 0.001;
+  let limit = uc.mieScatter.w;
+  let dims = vec3f(textureDimensions(ucV2AerialTex));
+  let uvw = mzHalfTexelUv3(vec3f(uv, sqrt(min(1.0, km / limit))), dims);
+  var radiance = textureSampleLevel(ucV2AerialTex, ucClampLinear, uvw, 0.0).rgb * uc.mieExtinction.w;
+  let avg = 0.25 * lcAirDensity(uc.cameraUp.w * 0.001) +
+    0.45 * lcAirDensity(ucHeightAt(ray * (0.35 * t)) * 0.001) +
+    0.30 * lcAirDensity(ucHeightAt(ray * (0.85 * t)) * 0.001);
+  var trans = exp(-lcExt(avg) * min(km, limit));
+  if (km > limit) {
+    let ds = (km - limit) * 0.25;
+    let dir = lcPrimaryDir();
+    let cosT = dot(ray, dir);
+    for (var j = 0; j < 4; j++) {
+      let p = ray * ((limit + (f32(j) + 0.5) * ds) * 1000.0);
+      let h = max(0.0, ucHeightAt(p));
+      let density = lcAirDensity(h * 0.001);
+      let ext = lcExt(density);
+      let mu = dot(ucUnitUpAt(p), dir);
+      let msUv = vec2f(0.5 + 0.5 * sign(mu) * sqrt(abs(mu)), sqrt(h / (uc.planet.y - uc.planet.x)));
+      let inset = mzHalfTexelUv2(msUv, vec2f(textureDimensions(ucLow3dAtmoSmallTex)));
+      let ms = textureSampleLevel(ucLow3dAtmoSmallTex, ucClampLinear, inset, 0, 0.0).rgb;
+      let r = uc.rayleigh.rgb * density.x;
+      let m = uc.mieScatter.rgb * density.y;
+      let phase = r * mzRayleighPhase(cosT) + m * mzCornetteShanksPhase(uc.rayleigh.w, cosT);
+      radiance += trans * lcFlux() * (phase * lcTransmittance(h, mu) + (r + m) * ms) * atm_sourceIntegral(ext, ds);
+      trans *= exp(-ext * ds);
+    }
+  }
+  return lcAir(radiance, trans);
+}
+
+fn lcJitter(px: vec2u) -> f32 {
+  let idx = ((u32(uc.phase.w) & 63u) << 14u) | ((px.y & 127u) << 7u) | (px.x & 127u);
+  let word = ucLow3dStbnBuf[idx >> 2u];
+  return (f32((word >> ((idx & 3u) * 8u)) & 255u) + 0.5) / 256.0;
+}
+
+@fragment
+fn ucLow3dMarchFragmentMain(@builtin(position) pos: vec4f) -> lcMarchResult {
+  let fullPixel = min(floor(pos.xy) * uc.phase.z + uc.phase.xy, uc.viewport.xy - 1.0) + 0.5;
+  let ray = ucPixelRay(fullPixel).dirMapped;
+  let span = lcSphereShellRoots(ray, 0.0, lc.anchorNorth.w);
+  let endM = min(span.y, min(uc.shell.w, ucV2OpaqueDepthDistance(fullPixel)));
+  let mode = u32(lc.optics.z + 0.5);
+  let rd = lcBasis(ray);
+  let jitter = lcJitter(vec2u(fullPixel));
+  let phases = lcPhases(clamp(dot(ray, lcPrimaryDir()), -1.0, 1.0));
+  var curT = span.x;
+  var trans = 1.0;
+  var lum = vec3f(0);
+  var front = -1.0;
+  var airT = -501.0;
+  var air = lcAir(vec3f(0), vec3f(1));
+
+  for (var i = 0u; i < 1536u && curT < endM && trans > 0.002; i++) {
+    let start = lcWorldToGnomonic(ray * curT);
+    let lvl = lcLevel(start.xy);
+    if (lvl == 4u) {
+      curT += max(1.0, (lcSpanRatio(3u, start.xy) - 1.0) * lcLevelGeom(3u).x * 0.99);
+      continue;
+    }
+    let skip = lcSkip(start, rd, ray, curT, lvl);
+    if (skip > 0.1) {
+      curT += skip + 0.0625;
+      continue;
+    }
+    let footM = max(1.0, curT * uc.mapScale.w);
+    let pitch = lcLevelGeom(lvl).y;
+    let radial = abs(dot(ray, ucUnitUpAt(ray * curT)));
+    let stride = min(pitch, lc.anchorNorth.w * lcLevelGeom(lvl).w / max(0.01, radial));
+    // Finish the integration interval before selecting its stochastic sample.
+    // Smoothly widen interior steps once the front 65% opacity shell is integrated (zero surface quality loss!).
+    let coreStepBoost = mix(1.0, 1.85, smoothstep(0.36, 0.06, trans));
+    let dt = min(
+      endM - curT,
+      max(16.0, min(0.68 * stride, 22.0 + 1.25 * footM)) * coreStepBoost * select(1.0, 1.4, UC_LOW3D_LOW_TIER)
+    );
+    let t = curT + dt * jitter;
+    curT += dt;
+    let p = ray * t;
+    let g = lcWorldToGnomonic(p);
+    if (lcSpanRatio(3u, g.xy) >= 1.0) { continue; }
+    let f = lcField(g);
+    if (f.g <= 0.0) { continue; }
+    // Conservative SDF sphere-trace skip inside occupied bricks when safely outside the max +/-82 m sculpt + 22 m skin halo!
+    if (f.r < -108.0) {
+      curT += min(endM - curT, (-f.r - 102.0) * 0.72);
+      continue;
+    }
+    var d = f.r;
+    var densMod = 1.0;
+    var skin = max(18.0, 1.2 * footM);
+    if (mode == 0u) {
+      skin = lcSkin(f, footM);
+      let sc = lcSculpt(g, f, footM);
+      d += sc.x;
+      densMod = sc.y;
+    }
+    let sigma = f.g * densMod * smoothstep(-min(20.0, skin), skin, d);
+    if (sigma <= 0.0) { continue; }
+    let light = lcLight(g);
+    var source: vec3f;
+    if (mode == 1u) {
+      source = vec3f(0.18 + 0.68 * exp(-light.r * 0.75) + 0.24 * light.g) * (0.48 * uc.mieExtinction.w);
+    } else if (mode == 2u) {
+      source = vec3f(clamp(light.r / 8.0, 0.0, 1.0), light.g, f.a) * (0.55 * uc.mieExtinction.w);
+    } else {
+      if (t - airT >= 500.0) {
+        air = lcAerial(fullPixel / uc.viewport.xy, ray, t);
+        airT = t;
+      }
+      source = lcSource(p, g, d, skin, footM, trans, light, phases) * air.trans + air.radiance;
+    }
+    let alpha = 1.0 - exp(-sigma * dt);
+    lum += trans * alpha * source;
+    trans *= 1.0 - alpha;
+    if (front < 0.0 && 1.0 - trans >= 0.02) { front = t; }
+  }
+  let opacity = clamp(1.0 - trans, 0.0, 1.0);
+  if (opacity <= 1e-4) {
+    return lcMarchResult(vec4f(0.0), -1.0);
+  }
+  // Match MapZeta rgba16float scaled HDR radiance convention (Composite multiplies back by uc.mieExtinction.w!).
+  let scaledLum = max(vec3f(0.0), lum / max(1e-6, uc.mieExtinction.w));
+  return lcMarchResult(vec4f(scaledLum, opacity), front);
+}

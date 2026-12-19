@@ -11,7 +11,7 @@
 // Meta-free perceptual cross-bilateral outer-rim filter (reads only ucCloudLayerTex to stay within 16 sampled textures).
 fn ucLoadSceneDenoisedCloud(px: vec2i) -> vec4f {
   let c0 = textureLoad(ucCloudLayerTex, px, 0);
-  if (uc.localEast.w > 0.5 || uc.phase.z <= 1.5 || uc.groundAlbedo.w < 0.5) {
+  if (uc.localEast.w > 0.5 || uc.phase.z <= 1.5 || uc.groundAlbedo.w < 0.5 || uc.shells[0].reserved.z > 2.5) {
     return c0;
   }
   let maxPx = vec2i(textureDimensions(ucCloudLayerTex)) - vec2i(1);
@@ -175,25 +175,35 @@ fn ucSampleSceneLowCloud(posXY: vec2f, px: vec2i, opaqueDistM: f32, hitsGround: 
   var cldFront = -1.0;
   let halfHist = i32(textureDimensions(ucCloudLayerTex).x) < i32(uc.viewport.x);
   if (halfHist) {
+    // Per-tap Reverse-Z depth occlusion & contact feathering is already applied inside ucSampleHalfResCloudBilateral
+    // so full-res building/mountain silhouettes never incur double-attenuation or 2x2 half-res staircase teeth.
     let bi = ucSampleHalfResCloudBilateral(posXY, opaqueDistM, hitsGround);
     cldL = bi.color.rgb * uc.mieExtinction.w;
     cldA = clamp(bi.color.a, 0.0, 1.0);
     if (cldA > 0.002) {
       cldFront = bi.frontM;
-      if (hitsGround && cldFront >= 0.0) {
-        let depthVis = smoothstep(cldFront - 180.0, cldFront + 280.0, opaqueDistM);
-        cldL *= depthVis;
-        cldA *= depthVis;
-      }
     }
   } else {
     let cld = ucLoadSceneDenoisedCloud(px);
     cldL = cld.rgb * uc.mieExtinction.w;
     cldA = clamp(cld.a, 0.0, 1.0);
     if (cldA > 0.002 && (hitsGround || needFront)) {
-      cldFront = textureLoad(ucCloudFrontTex, px, 0).r;
-      if (hitsGround && cldFront >= 0.0) {
-        let depthVis = smoothstep(cldFront - 180.0, cldFront + 280.0, opaqueDistM);
+      let maxFrontPx = vec2i(textureDimensions(ucCloudFrontTex)) - vec2i(1);
+      let zC = textureLoad(ucCloudFrontTex, clamp(px, vec2i(0), maxFrontPx), 0).r;
+      cldFront = zC;
+      if (hitsGround) {
+        let featherM = clamp(opaqueDistM * 0.065, 55.0, 220.0);
+        let backPadM = featherM * 0.35;
+        let zL = textureLoad(ucCloudFrontTex, clamp(px + vec2i(-1, 0), vec2i(0), maxFrontPx), 0).r;
+        let zR = textureLoad(ucCloudFrontTex, clamp(px + vec2i(1, 0), vec2i(0), maxFrontPx), 0).r;
+        let zU = textureLoad(ucCloudFrontTex, clamp(px + vec2i(0, -1), vec2i(0), maxFrontPx), 0).r;
+        let zD = textureLoad(ucCloudFrontTex, clamp(px + vec2i(0, 1), vec2i(0), maxFrontPx), 0).r;
+        let vC = select(0.0, smoothstep(zC - backPadM, zC + featherM, opaqueDistM), zC >= 0.0);
+        let vL = select(0.0, smoothstep(zL - backPadM, zL + featherM, opaqueDistM), zL >= 0.0);
+        let vR = select(0.0, smoothstep(zR - backPadM, zR + featherM, opaqueDistM), zR >= 0.0);
+        let vU = select(0.0, smoothstep(zU - backPadM, zU + featherM, opaqueDistM), zU >= 0.0);
+        let vD = select(0.0, smoothstep(zD - backPadM, zD + featherM, opaqueDistM), zD >= 0.0);
+        let depthVis = vC * 0.40 + (vL + vR + vU + vD) * 0.15;
         cldL *= depthVis;
         cldA *= depthVis;
       }
@@ -323,7 +333,76 @@ fn ucEvalScenePrepassLayer(pos: vec4f) -> vec4f {
   if (uc.groundAlbedo.w < 0.5) {
     return vec4f(max(vec3f(0.0), bg.rgb), clamp(bg.a, 0.0, 1.0));
   }
+  let auditMode = uc.shells[0].reserved.z;
+  if (auditMode > 2.5) {
+    let cldDims = vec2i(textureDimensions(ucCloudLayerTex));
+    let cldPx = clamp(
+      vec2i(pos.xy * (vec2f(cldDims) / max(vec2f(1.0), uc.viewport.xy))),
+      vec2i(0),
+      cldDims - vec2i(1)
+    );
+    let c = textureLoad(ucCloudLayerTex, cldPx, 0);
+    let hmRgb = select(
+      vec3f(0.03, 0.05, 0.14),
+      clamp(c.rgb * (uc.mieExtinction.w * uc.ozoneExtinction.w), vec3f(0.0), vec3f(1.0)),
+      c.a > 0.002
+    );
+    return vec4f(hmRgb, 1.0);
+  }
+  if (auditMode > 1.5) {
+    let rawD = textureLoad(ucSceneDepthTex, px, 0);
+    let rayR = ucPixelRay(pos.xy);
+    let surfR = MZ_reconstructSceneDepth(
+      pos.xy,
+      rawD,
+      vec4f(0.0, 0.0, uc.viewport.xy),
+      uc.invProjection,
+      rawD > 0.0
+    );
+    let opqM = select(1.0e9, max(0.0, dot(surfR.positionEC, rayR.dirEc)) * rayR.mapFactor, surfR.valid);
+    let cldDimsR = vec2i(textureDimensions(ucCloudLayerTex));
+    let cldPxR = clamp(
+      vec2i(pos.xy * (vec2f(cldDimsR) / max(vec2f(1.0), uc.viewport.xy))),
+      vec2i(0),
+      cldDimsR - vec2i(1)
+    );
+    let cfC = textureLoad(ucCloudFrontTex, cldPxR, 0).r;
+    let cfR = textureLoad(ucCloudFrontTex, min(cldPxR + vec2i(1, 0), cldDimsR - vec2i(1)), 0).r;
+    let cfD = textureLoad(ucCloudFrontTex, min(cldPxR + vec2i(0, 1), cldDimsR - vec2i(1)), 0).r;
+    let cVal = textureLoad(ucCloudLayerTex, cldPxR, 0);
+    if (cVal.a < 0.002 && cfC < 0.0 && !surfR.valid) {
+      return vec4f(vec3f(0.04, 0.05, 0.09), 1.0);
+    }
+    var disc = 0.0;
+    if (cfC >= 0.0 && cfR >= 0.0) {
+      disc = max(disc, abs(cfC - cfR) / max(450.0, cfC * 0.25));
+    } else if ((cfC >= 0.0) != (cfR >= 0.0)) {
+      disc = max(disc, 0.65);
+    }
+    if (cfC >= 0.0 && cfD >= 0.0) {
+      disc = max(disc, abs(cfC - cfD) / max(450.0, cfC * 0.25));
+    } else if ((cfC >= 0.0) != (cfD >= 0.0)) {
+      disc = max(disc, 0.65);
+    }
+    var geomEdge = 0.0;
+    if (surfR.valid && cfC >= 0.0) {
+      let nearInt = 1.0 - smoothstep(40.0, 520.0, abs(opqM - cfC));
+      let behindRej = select(0.0, 0.85, cfC >= opqM - 60.0);
+      geomEdge = max(nearInt * 0.95, behindRej);
+    }
+    let movedBoost = select(0.0, 0.26, uc.cameraDeltaLow.w > 0.5);
+    let rimBand = smoothstep(0.02, 0.95, cVal.a) * (1.0 - smoothstep(0.92, 0.995, cVal.a));
+    let rejMetric = select(
+      clamp(max(disc * 0.72, geomEdge) + movedBoost * rimBand, 0.0, 1.0),
+      1.0,
+      uc.temporal.x < 0.5 && cVal.a > 0.002
+    );
+    return vec4f(ucAuditHeatRamp(rejMetric), 1.0);
+  }
   let layer = ucEvalScenePrepassLayer(pos);
+  if (auditMode > 0.5) {
+    return vec4f(max(vec3f(0.0), layer.rgb), 1.0);
+  }
   let trans = clamp(layer.a, 0.0, 1.0);
   let rgb = max(vec3f(0.0), layer.rgb + bg.rgb * trans);
   let alpha = clamp((1.0 - trans) + bg.a * trans, 0.0, 1.0);

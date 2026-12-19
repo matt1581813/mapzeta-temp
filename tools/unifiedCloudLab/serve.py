@@ -28,6 +28,9 @@ ASSET_MAP: dict[str, Path] = {
     "weather_noise_64.rgba8": CLOUD_ASSETS_DIR / "weather" / "weather_noise_64.rgba8",
     "hero4_256x256x96.rg8": LAB_ASSETS_DIR / "hero4_256x256x96.rg8",
     "hero4_manifest.json": LAB_ASSETS_DIR / "hero4_manifest.json",
+    "nubis16_384x384x64.rgba8": LAB_ASSETS_DIR / "nubis16_384x384x64.rgba8",
+    "nubis16_manifest.json": LAB_ASSETS_DIR / "nubis16_manifest.json",
+    "nubis_noise_128.rgba8": LAB_ASSETS_DIR / "nubis_noise_128.rgba8",
     "ue59_synoptic_2048.png": LAB_ASSETS_DIR / "ue59_synoptic_2048.png",
     "ue59_sea_2048.png": LAB_ASSETS_DIR / "ue59_sea_2048.png",
     "ue59_bank_2048.png": LAB_ASSETS_DIR / "ue59_bank_2048.png",
@@ -38,6 +41,7 @@ ASSET_MAP: dict[str, Path] = {
     "global_clouds_4k.jpg": CLOUD_ASSETS_DIR / "global_clouds_4k.jpg",
     "global_weather_state_nasa_4k.png": LAB_ASSETS_DIR / "global_weather_state_nasa_4k.png",
     "global_weather_state_proc_4k.png": LAB_ASSETS_DIR / "global_weather_state_proc_4k.png",
+    "esri_world_imagery_4k.png": LAB_ASSETS_DIR / "esri_world_imagery_4k.png",
 }
 
 NO_STORE_HEADERS = {
@@ -66,6 +70,14 @@ async def index(_request) -> Response:
 
 async def lab_css(_request) -> Response:
     return serve_file(LAB_DIR / "lab.css", "text/css; charset=utf-8")
+
+
+async def audit_html(_request) -> Response:
+    return serve_file(LAB_DIR / "audit.html", "text/html; charset=utf-8")
+
+
+async def audit_css(_request) -> Response:
+    return serve_file(LAB_DIR / "audit.css", "text/css; charset=utf-8")
 
 
 async def build_asset(request) -> Response:
@@ -104,6 +116,9 @@ app = Starlette(
         Route("/", index),
         Route("/index.html", index),
         Route("/lab.css", lab_css),
+        Route("/audit", audit_html),
+        Route("/audit.html", audit_html),
+        Route("/audit.css", audit_css),
         Route("/favicon.ico", favicon),
         Route("/health", health),
         Route("/build/{name:str}", build_asset),
