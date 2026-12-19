@@ -415,11 +415,11 @@ fn ucNbConvexDomeWorley3(uvw: vec3f, period: i32, seed: u32) -> f32 {
   return clamp(1.0 - minSq * 1.18, 0.0, 1.0);
 }
 
-// 5) Dedicated 128^3 RGBA8 tileable low3d volumetric detail texture:
-//    R = Full-contrast 3-oct convex spherical-cap Worley + Perlin billow (juicy tumbling cumulus lobes, ZERO clay blur)
-//    G = Full-contrast 2-oct fine convex Worley micro-tufts (razor-crisp close-up cotton edges)
-//    B = Full-contrast curl-advected wispy Perlin fBm (silky wind-streaked skirts & textured cloud undersides)
-//    A = High-frequency wispy breakup erosion mask
+// 5) Dedicated 128^3 RGBA8 tileable low3d volumetric detail texture (V4: Dual Spherical-Cap + Gonchar Linear Worley + Curl Advection):
+//    R = 60% Convex spherical-cap Worley + 40% Gonchar linear-inverted Worley pre-advected by +4.0-voxel divergence-free curl
+//    G = Crisp linear-inverted Worley fold creases (65% linear + 35% convex dome) for razor-sharp close-up cumulus crevices
+//    B = Divergence-free curl-advected fibrous wispy Perlin + puff fBm (silky wind-streaked skirts & undersides)
+//    A = High-frequency curl-advected wispy breakup erosion mask
 @compute @workgroup_size(4, 4, 4)
 fn ucBakeLow3dNoise128Main(@builtin(global_invocation_id) gid: vec3u) {
   let dims = textureDimensions(ucNativeDst3d);
@@ -428,40 +428,53 @@ fn ucBakeLow3dNoise128Main(@builtin(global_invocation_id) gid: vec3u) {
   }
   let uvw = (vec3f(gid) + vec3f(0.5)) / vec3f(dims);
 
-  // R: Punchy full-range convex cumulus domes (stretched cleanly across [0.02..0.98] centered ~0.50!)
-  let p4 = ucNbPerlin3(uvw, 4, 6101u) * 0.5 + 0.5;
-  let w4 = ucNbConvexDomeWorley3(uvw, 4, 6301u);
-  let w8 = ucNbConvexDomeWorley3(uvw, 8, 6421u);
-  let w16 = ucNbConvexDomeWorley3(uvw, 16, 6529u);
-  let worleyMacro = w4 * 0.58 + w8 * 0.28 + w16 * 0.14;
-  let billowMacro = clamp((mix(worleyMacro, p4, 0.20) - 0.14) / 0.68, 0.0, 1.0);
-
-  // G: High-contrast fine convex cumulus tufts (10 + 20 cycles -> crisp fluffy sub-lobes & cotton edges)
-  let w10 = ucNbConvexDomeWorley3(uvw, 10, 7103u);
-  let w20 = ucNbConvexDomeWorley3(uvw, 20, 7211u);
-  let billowFine = clamp((w10 * 0.64 + w20 * 0.36 - 0.14) / 0.66, 0.0, 1.0);
-
-  // B: Gently curled wispy Perlin + soft puff fBm (fibrous cloud bases & skirts — ZERO fingerprint oil-marbling!)
+  // Exact periodic divergence-free curl from 3 uncorrelated Perlin vector potentials (psi_x, psi_y, psi_z):
+  // Central difference over eps = 1/64 gives ~+4.0 voxels (~0.031 UVW) of volume-preserving turbulent billow advection!
   let eps = 1.0 / 64.0;
-  let px0 = ucNbPerlin3(uvw + vec3f(eps, 0.0, 0.0), 4, 8101u);
-  let px1 = ucNbPerlin3(uvw - vec3f(eps, 0.0, 0.0), 4, 8101u);
-  let py0 = ucNbPerlin3(uvw + vec3f(0.0, eps, 0.0), 4, 8209u);
-  let py1 = ucNbPerlin3(uvw - vec3f(0.0, eps, 0.0), 4, 8209u);
-  let pz0 = ucNbPerlin3(uvw + vec3f(0.0, 0.0, eps), 4, 8311u);
-  let pz1 = ucNbPerlin3(uvw - vec3f(0.0, 0.0, eps), 4, 8311u);
-  let curlOff = vec3f(py0 - py1 - (pz0 - pz1), pz0 - pz1 - (px0 - px1), px0 - px1 - (py0 - py1)) * 0.11;
-  let wUvw = fract(uvw + curlOff);
+  let dx = vec3f(eps, 0.0, 0.0);
+  let dy = vec3f(0.0, eps, 0.0);
+  let dz = vec3f(0.0, 0.0, eps);
+  let dPsiZ_dy = ucNbPerlin3(uvw + dy, 4, 8311u) - ucNbPerlin3(uvw - dy, 4, 8311u);
+  let dPsiY_dz = ucNbPerlin3(uvw + dz, 4, 8209u) - ucNbPerlin3(uvw - dz, 4, 8209u);
+  let dPsiX_dz = ucNbPerlin3(uvw + dz, 4, 8101u) - ucNbPerlin3(uvw - dz, 4, 8101u);
+  let dPsiZ_dx = ucNbPerlin3(uvw + dx, 4, 8311u) - ucNbPerlin3(uvw - dx, 4, 8311u);
+  let dPsiY_dx = ucNbPerlin3(uvw + dx, 4, 8209u) - ucNbPerlin3(uvw - dx, 4, 8209u);
+  let dPsiX_dy = ucNbPerlin3(uvw + dy, 4, 8101u) - ucNbPerlin3(uvw - dy, 4, 8101u);
+  let curlRaw = vec3f(dPsiZ_dy - dPsiY_dz, dPsiX_dz - dPsiZ_dx, dPsiY_dx - dPsiX_dy);
+  // 0.145 * curlRaw shifts ~4.0 voxels in 128^3 without self-folding creases
+  let advUvw = fract(uvw + curlRaw * 0.145);
+  let advFine = fract(uvw + curlRaw * 0.095);
+  let wUvw = fract(uvw + curlRaw * 0.175);
+
+  // R: 60% spherical-cap Worley + 40% Gonchar linear-inverted Worley (breaks foam-ball uniformity into crisp billowing lobes!)
+  let p4 = ucNbPerlin3(advUvw, 4, 6101u) * 0.5 + 0.5;
+  let domeMacro =
+    0.56 * ucNbConvexDomeWorley3(advUvw, 4, 6301u) +
+    0.30 * ucNbConvexDomeWorley3(advUvw, 8, 6421u) +
+    0.14 * ucNbConvexDomeWorley3(advUvw, 16, 6529u);
+  let linMacro =
+    0.56 * ucNbLinearWorley3(advUvw, 4, 6317u) +
+    0.30 * ucNbLinearWorley3(advUvw, 8, 6449u) +
+    0.14 * ucNbLinearWorley3(advUvw, 16, 6551u);
+  let dualMacro = mix(domeMacro, linMacro, 0.40);
+  let billowMacro = clamp((mix(dualMacro, p4, 0.16) - 0.18) / 0.62, 0.0, 1.0);
+
+  // G: High-contrast tumbling fold creases (65% Gonchar linear Worley ridges + 35% convex domes -> crisp shadowed sub-lobes!)
+  let domeFine = 0.64 * ucNbConvexDomeWorley3(advFine, 10, 7103u) + 0.36 * ucNbConvexDomeWorley3(advFine, 20, 7211u);
+  let linFine = 0.64 * ucNbLinearWorley3(advFine, 10, 7127u) + 0.36 * ucNbLinearWorley3(advFine, 20, 7243u);
+  let billowFine = clamp((mix(domeFine, linFine, 0.65) - 0.20) / 0.58, 0.0, 1.0);
+
+  // B: Divergence-free curl-advected wispy streamlines + cotton puffs (fibrous skirts & undersides)
   let wp6 = ucNbPerlin3(wUvw, 6, 8419u);
   let wp12 = ucNbPerlin3(wUvw, 12, 8527u);
   let wp24 = ucNbPerlin3(wUvw, 24, 8629u);
-  let wispyRaw = clamp(0.50 + 0.86 * (wp6 * 0.54 + wp12 * 0.30 + wp24 * 0.16), 0.0, 1.0);
-  // Mix 32% convex dome puffs into B so overhead cloud bases read like fluffy layered cotton rather than marbled paint!
-  let wispyFbm = clamp(mix(wispyRaw, billowMacro, 0.32), 0.0, 1.0);
+  let wispyRaw = clamp(0.50 + 0.88 * (wp6 * 0.52 + wp12 * 0.32 + wp24 * 0.16), 0.0, 1.0);
+  let wispyFbm = clamp(mix(wispyRaw, billowMacro, 0.28), 0.0, 1.0);
 
-  // A: Fine wispy breakup mask (gentle curled fine Perlin + spherical Worley breakup)
-  let breakP = 0.50 + 0.80 * (ucNbPerlin3(wUvw, 10, 9103u) * 0.58 + ucNbPerlin3(wUvw, 20, 9209u) * 0.42);
-  let breakW = clamp((ucNbConvexDomeWorley3(wUvw, 14, 9311u) - 0.12) / 0.72, 0.0, 1.0);
-  let wispyBreak = clamp(mix(breakP, breakW, 0.45), 0.0, 1.0);
+  // A: Fine wispy breakup erosion mask (curled Perlin + linear Worley filaments)
+  let breakP = 0.50 + 0.82 * (ucNbPerlin3(wUvw, 10, 9103u) * 0.56 + ucNbPerlin3(wUvw, 20, 9209u) * 0.44);
+  let breakW = clamp((ucNbLinearWorley3(wUvw, 14, 9311u) - 0.18) / 0.64, 0.0, 1.0);
+  let wispyBreak = clamp(mix(breakP, breakW, 0.48), 0.0, 1.0);
 
   textureStore(ucNativeDst3d, vec3i(gid), vec4f(billowMacro, billowFine, wispyFbm, wispyBreak));
 }

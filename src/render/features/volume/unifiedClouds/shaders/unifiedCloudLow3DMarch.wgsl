@@ -255,15 +255,16 @@ fn lcNearTauAndSlope(p: vec3f, gHere: vec3f, dHere: f32, dir: vec3f, footM: f32,
   let useDetailTap0 = lc.optics.y > 0.001 && footM < 130.0 && curTrans > 0.24;
   let useDetailTap1 = lc.optics.y > 0.001 && footM < 70.0 && curTrans > 0.46;
   for (var j = 0u; j < 3u; j++) {
-    let distM = array(24.0f, 70.0f, 136.0f)[j] * nearScale;
-    let weightM = array(32.0f, 54.0f, 78.0f)[j] * nearScale;
+    // V4: Calibrated 18 / 58 / 128 m near self-shadow taps carve deep 100-350 m cauliflower crevice relief!
+    let distM = array(18.0f, 58.0f, 128.0f)[j] * nearScale;
+    let weightM = array(26.0f, 52.0f, 82.0f)[j] * nearScale;
     let g = lcWorldToGnomonic(p + dir * distM);
     let f = lcField(g);
     let tapSkin = max(shSkin, lcSkin(f, footM));
     var d = f.r;
     if (j == 0u && useDetailTap0) {
       d += lcSculptFast(g, f, footM);
-      slope = clamp((dHere - d) / max(28.0, 1.15 * distM), -1.0, 1.0);
+      slope = clamp((dHere - d) / max(22.0, 1.15 * distM), -1.0, 1.0);
     } else if (j == 1u && useDetailTap1) {
       d += lcSculptFast(g, f, footM);
     }
