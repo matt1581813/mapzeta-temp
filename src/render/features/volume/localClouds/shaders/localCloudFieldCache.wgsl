@@ -1,13 +1,13 @@
 // RG stores the near slices, BA the far slices. Each pair is
 // density and zenith optical depth from the slice centre to the cloud top.
-const LC_NEAR_COUNT = 32;
-const LC_FAR_COUNT = 24;
 @group(1) @binding(13) var lcProfile: texture_3d<f32>;
 @group(2) @binding(0) var lcColumnOut: texture_storage_2d<rgba16float, write>;
 @group(2) @binding(1) var lcProfileOut: texture_storage_3d<rgba16float, write>;
 @group(2) @binding(2) var lcLightOut: texture_storage_3d<rgba16float, write>;
 @group(2) @binding(3) var lcColumnFarOut: texture_storage_2d<rgba16float, write>;
 @group(2) @binding(4) var lcLightFarOut: texture_storage_3d<rgba16float, write>;
+@group(2) @binding(5) var lcSourceOut: texture_storage_3d<rgba16float, write>;
+@group(2) @binding(6) var lcOrdersOut: texture_storage_3d<rgba16float, write>;
 
 struct LcProfileColumn {
   base: vec3f,
@@ -85,76 +85,163 @@ fn lcBuildColumns(@builtin(global_invocation_id) id: vec3u) {
   textureStore(lcColumnFarOut, cell, vec4f(tau.y, b.bounds, centre.y));
 }
 
-fn lcGap(en: vec2f) -> f32 {
-  let w = lcFieldWeights(en);
-  let tau = lcReadColumn(en, w.x).x;
-  let openSky = 0.68 / (1.0 + 0.43 * tau) + 0.32 / (1.0 + 0.065 * tau);
-  return mix(1.0 - lc.cloudWeather.x, openSky, w.y);
-}
-
-fn lcSkyRing(en: vec2f, delta: vec2f) -> f32 {
-  let side = vec2f(-delta.y, delta.x);
-  return 0.25 * (lcGap(en + delta) + lcGap(en - delta) + lcGap(en + side) + lcGap(en - side));
-}
-
 fn lcProfileDensity(en: vec2f, h: f32) -> f32 {
-  let nearW = lcFieldWeights(en).x;
+  let w = lcFieldWeights(en);
   var rho = 0.0;
-  if (nearW < 1.0) {
-    // Clamp to the last populated BA centre before converting to the shared texture coordinate.
+  if (w.y < 1.0) {
+    // en is in world metres and h already includes the curvature of this probe.
+    let xz = lc.cloudAnchor.xy + en / lc.cloudGeom.z;
+    let refPos = vec3f(xz.x, LC_REF_BASE + h * lc.cloudGeom.y / lc.cloudGeom.z, xz.y);
+    rho = lcMacroDensity(lcEvalMacroField(refPos, h, 0.44 * LC_FAR_PITCH / lc.cloudGeom.z));
+  }
+  if (w.y > 0.0 && w.x < 1.0) {
     let n = f32(LC_FAR_COUNT);
     let z = clamp(n * h, 0.5, n - 0.5) / f32(LC_NEAR_COUNT);
-    rho = textureSampleLevel(lcProfile, lcClampLinear, vec3f(lcGridUv(en, LC_FAR_PITCH), z), 0.0).b;
+    let uv = vec3f(lcGridUv(en, LC_FAR_PITCH), z);
+    rho = mix(rho, textureSampleLevel(lcProfile, lcClampLinear, uv, 0.0).b, w.y);
   }
-  if (nearW > 0.0) {
+  if (w.x > 0.0) {
     let uv = vec3f(lcGridUv(en, LC_PITCH), h);
-    rho = mix(rho, textureSampleLevel(lcProfile, lcClampLinear, uv, 0.0).r, nearW);
+    rho = mix(rho, textureSampleLevel(lcProfile, lcClampLinear, uv, 0.0).r, w.x);
   }
   return rho;
 }
 
+// Local ENU ordinates in antipodal pairs. The shallow pair sees lateral gaps,
+// the oblique pair sees adjacent lobes and the lower hemisphere sees ground.
+fn lcOrdinate(i: i32) -> vec3f {
+  let axes = array<vec3f, 5>(
+    vec3f(0.0, 0.0, 1.0), vec3f(0.99015, 0.0, 0.1400),
+    vec3f(-0.99015, 0.0, 0.1400), vec3f(0.0, 0.84167, 0.5400),
+    vec3f(0.0, -0.84167, 0.5400));
+  return axes[i % 5] * select(1.0, -1.0, i >= 5);
+}
+
+fn lcCellPosition(id: vec3u) -> vec3f {
+  let farGrid = i32(id.z) >= LC_NEAR_COUNT;
+  let pitch = select(LC_PITCH, LC_FAR_PITCH, farGrid);
+  let k = i32(id.z) - select(0, LC_NEAR_COUNT, farGrid);
+  let count = select(LC_NEAR_COUNT, LC_FAR_COUNT, farGrid);
+  let en = (vec2f(id.xy) + vec2f(0.5) - lcGridOrigin(pitch)) * pitch;
+  return vec3f(en, (f32(k) + 0.5) / f32(count));
+}
+
+fn lcBoundaryTau(p: vec3f, d: vec3f, rho: f32, sigma: f32) -> f32 {
+  let depth = lc.cloudGeom.y;
+  let reach = min(5200.0, depth * (select(0.0, 1.0, d.z > 0.0) - p.z) / d.z);
+  let edges = array<f32, 5>(65.0, 186.0, 480.0, 1350.0, 5200.0);
+  var mass = 0.0;
+  var start = 0.0;
+  for (var j = 0; j < 5; j++) {
+    let end = min(reach, edges[j]);
+    let t = mix(start, end, select(0.5, 0.6666667, j == 0));
+    let v = lcProfileDensity(p.xy + t * d.xy, p.z + t * d.z / depth);
+    mass += (end - start) * select(v, 0.25 * rho + 0.75 * v, j == 0);
+    start = end;
+    if (end >= reach) { break; }
+  }
+  return sigma * mass;
+}
+
 @compute @workgroup_size(8, 8)
 fn lcBuildLighting(@builtin(global_invocation_id) id: vec3u) {
-  let cell = vec2i(id.xy);
-  let distant = id.z == 1u;
-  let pitch = select(LC_PITCH, LC_FAR_PITCH, distant);
-  let en = (vec2f(cell) + vec2f(0.5) - lcGridOrigin(pitch)) * pitch;
-  let sun = select(lc.moonDirLux.xyz, lc.sunDirLux.xyz, lc.sunDirLux.w > 0.0);
+  let p = lcCellPosition(id);
+  let farGrid = i32(id.z) >= LC_NEAR_COUNT;
+  let cell = vec3i(id) - vec3i(0, 0, select(0, LC_NEAR_COUNT, farGrid));
+  let profile = textureLoad(lcProfile, cell, 0);
+  let here = select(profile.rg, profile.ba, farGrid);
+  let sun = normalize(select(lc.moonDirLux.xyz, lc.sunDirLux.xyz, lc.sunDirLux.w > 0.0));
   let travel = lcHorizontal(sun);
-  let slope = dot(sun, lc.localUp.xyz) + dot(en, travel) / lc.planet.x;
-  let shoulder = lcGap(en + travel * 1450.0) - lcGap(en - travel * 1450.0);
-  let gaps = 0.42 * lcSkyRing(en, vec2f(600.0, 0.0))
-           + 0.34 * lcSkyRing(en, vec2f(1556.0, 1556.0))
-           + 0.24 * lcSkyRing(en, vec2f(4920.0, -2460.0));
-  let count = select(LC_NEAR_COUNT, LC_FAR_COUNT, distant);
-  let taps = i32(lc.cloudAnchor.z) * 2;
+  let slope = dot(sun, lc.localUp.xyz) + dot(p.xy, travel) / lc.planet.x;
   let depth = lc.cloudGeom.y;
-  let absorb = lcCloudExtinctionCoeff();
-  for (var k = 0; k < count; k++) {
-    let h = (f32(k) + 0.5) / f32(count);
-    let profile = textureLoad(lcProfile, vec3i(cell, k), 0);
-    let here = select(profile.rg, profile.ba, distant);
-    let reach = min(16000.0, (1.0 - h) * depth / max(0.03, slope));
-    var tau = 0.0;
+  let sigma = lcCloudExtinctionCoeff();
+  let reach = min(18400.0, (1.0 - p.z) * depth / max(0.01, slope));
+  let taps = i32(lc.cloudAnchor.z) * 2;
+  var tau = 0.0;
+  var start = 0.0;
+  for (var j = 1; j <= taps; j++) {
+    let u = f32(j) / f32(taps);
+    let end = reach * u * u;
+    let t = 0.5 * (start + end);
+    let z = p.z + t * (slope + 0.5 * t * dot(travel, travel) / lc.planet.x) / depth;
+    if (z <= 0.0 || z >= 1.0) { break; }
+    tau += sigma * lcProfileDensity(p.xy + travel * t, z) * (end - start);
+    start = end;
+  }
+
+  var total: f32;
+  if (farGrid) {
+    total = textureLoad(lcColumnsFar, cell.xy, 0).x;
+  } else {
+    total = textureLoad(lcColumns, cell.xy, 0).x;
+  }
+  let vertical = vec2f(here.y, max(0.0, total - here.y));
+  var open = exp(-vertical);
+  var tail = lcBoundaryTail(vertical, open);
+  for (var i = 1; i < 5; i++) {
+    let d = lcOrdinate(i);
+    let optical = vec2f(lcBoundaryTau(p, d, here.x, sigma), lcBoundaryTau(p, -d, here.x, sigma));
+    let directT = exp(-optical);
+    open += directT;
+    tail += lcBoundaryTail(optical, directT);
+  }
+  let value = vec4f(tau, here.y, open.x * 0.2, here.x);
+  if (farGrid) {
+    textureStore(lcLightFarOut, cell, value);
+  } else {
+    textureStore(lcLightOut, cell, value);
+  }
+
+  // Unit direct beam and two hemispheres of unit boundary radiance.
+  let ambient = 0.1 * open;
+  textureStore(lcSourceOut, vec3i(id), vec4f(exp(-tau), ambient, here.x));
+  // Seed only the sum. Feeding the closure into lcSource would scatter it three more times.
+  textureStore(lcOrdersOut, vec3i(id), vec4f(0.0, 0.0, ambient + 0.1 * tail));
+}
+
+fn lcIncident(en: vec2f, h: f32) -> vec4f {
+  let w = lcFieldWeights(en);
+  var v = vec4f(0.0);
+  if (w.x < 1.0 && w.y > 0.0) {
+    v = textureSampleLevel(lcSource, lcClampLinear, lcAtlasUv(en, h, true), 0.0) * w.y;
+  }
+  if (w.x > 0.0) {
+    let close = textureSampleLevel(lcSource, lcClampLinear, lcAtlasUv(en, h, false), 0.0);
+    v = mix(v, close, w.x);
+  }
+  return v;
+}
+
+// Each dispatch advances only the previous collision source. The accumulator
+// is never fed back into the transport, including for sky and ground.
+@compute @workgroup_size(8, 8)
+fn lcScatter(@builtin(global_invocation_id) id: vec3u) {
+  let p = lcCellPosition(id);
+  let centre = textureLoad(lcSource, vec3i(id), 0);
+  let sums = textureLoad(lcOrders, vec3i(id), 0);
+  let depth = lc.cloudGeom.y;
+  let sigma = lcCloudExtinctionCoeff();
+  let edges = vec3f(53.0, 176.0, 535.0);
+  var incoming = vec3f(0.0);
+  for (var i = 0; i < 10; i++) {
+    let d = lcOrdinate(i);
+    let reach = depth * (select(0.0, 1.0, d.z > 0.0) - p.z) / d.z;
+    var tr = 1.0;
     var start = 0.0;
-    for (var j = 1; j <= taps; j++) {
-      let u = f32(j) / f32(taps);
-      let end = reach * u * u;
-      let t = 0.5 * (start + end);
-      let z = h + t * (slope + 0.5 * t / lc.planet.x) / depth;
-      if (z < 0.0 || z > 1.0) {
-        break;
-      }
-      tau += lcProfileDensity(en + travel * t, z) * (end - start);
+    for (var j = 0; j < 3; j++) {
+      let end = min(reach, edges[j]);
+      let t = mix(start, end, select(0.5, 0.6666667, j == 0));
+      var v = lcIncident(p.xy + t * d.xy, p.z + t * d.z / depth);
+      if (j == 0) { v = mix(centre, v, 0.75); }
+      let after = tr * exp(-sigma * (end - start) * v.a);
+      incoming += (tr - after) * v.rgb;
+      tr = after;
       start = end;
-    }
-    let overhead = 1.0 / (1.0 + 0.18 * here.y);
-    let side = saturate(gaps + 0.24 * (gaps - overhead) + 0.16 * shoulder);
-    let value = vec4f(tau * absorb, here.y, side, here.x);
-    if (distant) {
-      textureStore(lcLightFarOut, vec3i(cell, k), value);
-    } else {
-      textureStore(lcLightOut, vec3i(cell, k), value);
+      if (end >= reach) { break; }
     }
   }
+  let next = incoming * (lcAlbedo() * 0.1);
+  textureStore(lcSourceOut, vec3i(id), vec4f(next, centre.a));
+  // Dispatch three holds solar orders 3,2 and boundary orders 1..4 plus the tail.
+  textureStore(lcOrdersOut, vec3i(id), vec4f(centre.r, sums.r, sums.ba + next.gb));
 }

@@ -1,4 +1,5 @@
 // Full-resolution temporal resolve. The current centre owns visibility and depth.
+override lcHistory: bool = true;
 @group(2) @binding(0) var lcMarchColorTex: texture_2d<f32>;
 @group(2) @binding(1) var lcMarchDistTex: texture_2d<f32>;
 @group(2) @binding(2) var lcHistoryTex: texture_2d<f32>;
@@ -35,7 +36,7 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
   }
   let now = textureLoad(lcMarchColorTex, p, 0);
   let live = LcResolveOut(now, d);
-  if (lc.prevForward.w > 0.5 || (ray.sky > 0.0 && ray.sky < 1.0)) {
+  if (!lcHistory || lc.prevForward.w > 0.5 || (ray.sky > 0.0 && ray.sky < 1.0)) {
     return live;
   }
 

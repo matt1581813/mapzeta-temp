@@ -48,6 +48,10 @@ export interface LocalCloudSettings {
   readonly lightSteps: number;
   /** Manual exposure EV bias applied on top of MapZeta AgX auto-exposure. */
   readonly exposureBiasEv: number;
+  /** Stylized backlit golden-lining intensity in [0, 2] (0 = pure physical, 1 = default stylized). */
+  readonly goldenRimStrength?: number;
+  /** Stylized backlit golden-lining angular & optical shoulder width in [0, 2] (0 = tight rim, 1 = default, 2 = broad). */
+  readonly goldenRimWidth?: number;
   /** Ground albedo RGB in linear sRGB for Earth surface & gentle ground bounce. */
   readonly groundAlbedo: readonly [number, number, number];
 }
@@ -71,6 +75,8 @@ export const defaultLocalCloudSettings: Required<LocalCloudSettings> = Object.fr
   marchSteps: 84,
   lightSteps: 6,
   exposureBiasEv: 0.0,
+  goldenRimStrength: 1.0,
+  goldenRimWidth: 1.0,
   groundAlbedo: Object.freeze([0.095, 0.115, 0.092] as const),
 });
 
@@ -213,6 +219,18 @@ export function normalizeLocalCloudSettings(
     marchSteps: Math.round(clampFinite(patch.marchSteps, base.marchSteps, 32, 128)),
     lightSteps: Math.round(clampFinite(patch.lightSteps, base.lightSteps, 2, 6)),
     exposureBiasEv: clampFinite(patch.exposureBiasEv, base.exposureBiasEv, -4.0, 4.0),
+    goldenRimStrength: clampFinite(
+      patch.goldenRimStrength,
+      base.goldenRimStrength ?? defaults.goldenRimStrength,
+      0.0,
+      2.0
+    ),
+    goldenRimWidth: clampFinite(
+      patch.goldenRimWidth,
+      base.goldenRimWidth ?? defaults.goldenRimWidth,
+      0.0,
+      2.0
+    ),
     groundAlbedo,
   });
 }

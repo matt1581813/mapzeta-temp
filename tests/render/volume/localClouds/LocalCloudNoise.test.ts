@@ -116,3 +116,20 @@ test('A weather seed rounds and clamps independently, retaining a valid base for
   assert.equal(normalizeLocalCloudSettings({ weatherSeed: 65536 }).weatherSeed, 65535);
   assert.equal(normalizeLocalCloudSettings({ coverage: 0.7 }).weatherSeed, defaultLocalCloudSettings.weatherSeed);
 });
+
+test('Golden rim strength and width clamp independently in [0, 2] and inherit cleanly', () => {
+  assert.equal(defaultLocalCloudSettings.goldenRimStrength, 1.0);
+  assert.equal(defaultLocalCloudSettings.goldenRimWidth, 1.0);
+  const custom = normalizeLocalCloudSettings({ goldenRimStrength: 1.4, goldenRimWidth: 0.6 });
+  assert.equal(custom.goldenRimStrength, 1.4);
+  assert.equal(custom.goldenRimWidth, 0.6);
+  const inherited = normalizeLocalCloudSettings({ coverage: 0.5 }, custom);
+  assert.equal(inherited.goldenRimStrength, 1.4);
+  assert.equal(inherited.goldenRimWidth, 0.6);
+  const clamped = normalizeLocalCloudSettings({ goldenRimStrength: -0.5, goldenRimWidth: 9.0 });
+  assert.equal(clamped.goldenRimStrength, 0.0);
+  assert.equal(clamped.goldenRimWidth, 2.0);
+  const nonFinite = normalizeLocalCloudSettings({ goldenRimStrength: NaN, goldenRimWidth: Infinity }, custom);
+  assert.equal(nonFinite.goldenRimStrength, 1.4);
+  assert.equal(nonFinite.goldenRimWidth, 0.6);
+});

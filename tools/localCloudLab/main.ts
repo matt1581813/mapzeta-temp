@@ -20,7 +20,7 @@ const initH = Math.max(1, Math.round(window.innerHeight * dpr));
 stage.width = initW;
 stage.height = initH;
 
-const worker = new Worker('/build/sceneWorker.js', { type: 'module' });
+const worker = new Worker('/build/sceneWorker.js' + location.search, { type: 'module' });
 const offscreen = stage.transferControlToOffscreen();
 
 let nextId = 1;
@@ -189,6 +189,14 @@ bindSlider('sEv', 'vEv', (v) => v.toFixed(1), (v) => {
   curSettings = { ...curSettings, exposureBiasEv: v };
   void callWorker({ type: 'setSettings', patch: { exposureBiasEv: v } });
 });
+bindSlider('sRimS', 'vRimS', (v) => v.toFixed(2), (v) => {
+  curSettings = { ...curSettings, goldenRimStrength: v };
+  void callWorker({ type: 'setSettings', patch: { goldenRimStrength: v } });
+});
+bindSlider('sRimW', 'vRimW', (v) => v.toFixed(2), (v) => {
+  curSettings = { ...curSettings, goldenRimWidth: v };
+  void callWorker({ type: 'setSettings', patch: { goldenRimWidth: v } });
+});
 
 declare global {
   interface Window {
@@ -205,6 +213,8 @@ declare global {
       /** With no arguments, hold the submitted frame and its timing until setManualStepMode(false). */
       stepFrame: (opts?: {
         hold?: boolean;
+        /** Return March, Resolve and distance in cloud.data with a common padded row pitch. */
+        readCloud?: boolean;
         camera?: Partial<typeof curCamera>;
         sun?: Partial<typeof curSun>;
         timeSec?: number;
@@ -212,6 +222,8 @@ declare global {
         cut?: boolean;
         cutReason?: string;
       }) => Promise<unknown>;
+      /** Stream a fixed-pose round trip. Leaves manual hold on the last inspected frame. */
+      scanHeights: (preset: 'overcast' | 'cloudBank', fine?: boolean) => AsyncGenerator<unknown>;
       waitFrames: (count?: number) => Promise<unknown>;
       inspect: () => Promise<unknown>;
     };
@@ -236,6 +248,32 @@ window.localCloudLab = {
     if (opts.camera) curCamera = { ...curCamera, ...opts.camera };
     if (opts.sun) curSun = { ...curSun, ...opts.sun };
     return callWorker({ type: 'stepFrame', ...opts, camera: opts.camera ? curCamera : undefined, sun: opts.sun ? curSun : undefined });
+  },
+  async *scanHeights(preset, fine = false) {
+    const lab = window.localCloudLab;
+    await lab.setManualStepMode(true);
+    await lab.setPreset(preset);
+    const deck = preset === 'overcast';
+    const top = deck ? 1750 : 2350;
+    const bottom = deck ? 750 : 800;
+    const step = fine ? 1 : 2;
+    const span = (top - bottom) / step;
+    const sun = { elevationDeg: 6.5, azimuthDeg: deck ? 158 : 245 };
+    const camera = deck
+      ? { headingDeg: 158, pitchDeg: 2.5, fovDeg: 55, anchorEastMetres: 80, anchorNorthMetres: -200 }
+      : { headingDeg: 160, pitchDeg: -6, fovDeg: 54, anchorEastMetres: 90, anchorNorthMetres: -270 };
+    for (let i = 0; i <= 2 * span; i++) {
+      const altitude = bottom + Math.abs(span - i) * step;
+      yield await lab.stepFrame({
+        camera: { ...camera, altitude },
+        sun,
+        timeSec: deck ? 0.33 : 0.297,
+        paused: true,
+        cut: i === 0,
+        hold: true,
+        readCloud: true,
+      });
+    }
   },
   waitFrames: (count = 16) => callWorker({ type: 'waitFrames', count }),
   inspect: () => callWorker({ type: 'inspect' }),

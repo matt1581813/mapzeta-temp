@@ -254,7 +254,25 @@ export class LocalCloudRenderer {
     this._cutReason = reason;
   }
 
-  static async create(device: GPUDevice, format: GPUTextureFormat): Promise<LocalCloudRenderer> {
+  /** Restores the linear radiance units of the last submitted RGBA16F pair. */
+  get lutRadScale(): number {
+    return this._uniformData[59]!;
+  }
+
+  /** Diagnostic specializations apply to the whole Lab session, including its history. */
+  static async create(
+    device: GPUDevice,
+    format: GPUTextureFormat,
+    audit?: {
+      readonly probe: number;
+      readonly substeps: 1 | 2 | 4;
+      readonly skip: boolean;
+      readonly history: boolean;
+      readonly physicalT: boolean;
+      readonly alternate: boolean;
+      readonly wider: boolean;
+    }
+  ): Promise<LocalCloudRenderer> {
     const resolvedAtmo = resolveAtmosphereParameters('standardEarth');
     const std = atmosphereQualities.standard;
 
@@ -477,6 +495,16 @@ export class LocalCloudRenderer {
           visibility: GPUShaderStage.FRAGMENT,
           texture: { sampleType: 'float', viewDimension: '3d' },
         },
+        {
+          binding: 14,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: 'float', viewDimension: '3d' },
+        },
+        {
+          binding: 15,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: 'float', viewDimension: '3d' },
+        },
       ],
     });
     const atmoOutLayout = device.createBindGroupLayout({
@@ -544,7 +572,7 @@ export class LocalCloudRenderer {
       bindGroupLayouts: [sharedLayout, materialLayout],
     });
     const resolvePipeLayout = device.createPipelineLayout({
-      // Resolve reads only group 2. Including the 13 material textures would require 17 fragment slots.
+      // Resolve uses the shared uniform and four group-2 textures. Group 1 stays empty.
       bindGroupLayouts: [sharedLayout, null, resolveGroupLayout],
     });
     const compositePipeLayout = device.createPipelineLayout({
@@ -569,6 +597,13 @@ export class LocalCloudRenderer {
         fragment: {
           module: marchModule,
           entryPoint: 'lcMarchFragmentMain',
+          constants: {
+            lcProbe: audit?.probe ?? 0,
+            lcSubsteps: audit?.substeps ?? 1,
+            lcSkip: audit?.skip === false ? 0 : 1,
+            lcPattern: audit?.alternate ? 1 : 0,
+            lcFilterScale: audit?.wider ? 1.35 : 1,
+          },
           targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
         },
         primitive: { topology: 'triangle-list' },
@@ -580,6 +615,7 @@ export class LocalCloudRenderer {
         fragment: {
           module: resolveModule,
           entryPoint: 'lcResolveFragmentMain',
+          constants: { lcHistory: audit?.history === false ? 0 : 1 },
           targets: [{ format: 'rgba16float' }, { format: 'r32float' }],
         },
         primitive: { topology: 'triangle-list' },
@@ -591,6 +627,10 @@ export class LocalCloudRenderer {
         fragment: {
           module: compositeModule,
           entryPoint: 'lcCompositeFragmentMain',
+          constants: {
+            lcPhysicalT: audit?.physicalT ? 1 : 0,
+            lcBackgroundOnly: audit?.probe === 7 ? 1 : 0,
+          },
           targets: [{ format }],
         },
         primitive: { topology: 'triangle-list' },
@@ -613,7 +653,7 @@ export class LocalCloudRenderer {
       ],
     });
     const field = await createLocalCloudFieldCache(
-      device, commonPrefix, uniformBuf, repeatSampler, clampSampler, cloudNoiseTex, weatherMapTex
+      device, commonPrefix, uniformBuf, repeatSampler, clampSampler, cloudNoiseTex, weatherMapTex, detailNoiseTex
     );
     const materialGroup = device.createBindGroup({
       layout: materialLayout,
@@ -631,6 +671,8 @@ export class LocalCloudRenderer {
         { binding: 10, resource: field.lighting },
         { binding: 11, resource: field.columnsFar },
         { binding: 12, resource: field.lightingFar },
+        { binding: 14, resource: field.source },
+        { binding: 15, resource: field.orders },
       ],
     });
     const atmoOutGroup = device.createBindGroup({
@@ -687,25 +729,25 @@ export class LocalCloudRenderer {
       label: 'lcMarchColor',
       size: [width, height],
       format: 'rgba16float',
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
     });
     this._marchDistTex = this._device.createTexture({
       label: 'lcMarchDist',
       size: [width, height],
       format: 'r32float',
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
     });
     const h0 = this._device.createTexture({
       label: 'lcHistory0',
       size: [width, height],
       format: 'rgba16float',
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
     });
     const h1 = this._device.createTexture({
       label: 'lcHistory1',
       size: [width, height],
       format: 'rgba16float',
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
     });
     const hd0 = this._device.createTexture({
       label: 'lcHistoryDist0',
@@ -776,7 +818,8 @@ export class LocalCloudRenderer {
     light: LocalCloudLightFrame,
     settings: LocalCloudSettings = defaultLocalCloudSettings,
     simTimeSec = 0,
-    captureTiming = false
+    captureTiming = false,
+    readback?: { readonly buffer: GPUBuffer; readonly bytesPerRow: number }
   ): Promise<LocalCloudTiming> | undefined {
     if (this._destroyed) {
       return;
@@ -814,10 +857,11 @@ export class LocalCloudRenderer {
       [-6.0, Math.max(nightEv + 1.5, 2.2)],
       [-2.0, 7.6],
       [1.2, 11.65],
-      [6.0, 12.6],
-      [18.0, 13.35],
-      [45.0, 13.75],
-      [90.0, 13.95],
+      [6.0, 12.62],
+      [18.0, 13.52],
+      [36.0, 13.96],
+      [55.0, 13.98],
+      [90.0, 14.04],
     ];
     let ev100 = evAnchors[evAnchors.length - 1]![1];
     if (sunElevDeg <= evAnchors[0]![0]) {
@@ -864,7 +908,9 @@ export class LocalCloudRenderer {
     d.set([camera.forward[0], camera.forward[1], camera.forward[2], camera.altitudeMetres], 8);
     d.set([camera.localUp[0], camera.localUp[1], camera.localUp[2], this._frameIndex], 12);
     d.set([camera.localEast[0], camera.localEast[1], camera.localEast[2], simTimeSec], 16);
-    d.set([camera.localNorth[0], camera.localNorth[1], camera.localNorth[2], 0], 20);
+    const goldenRimStrength = settings.goldenRimStrength ?? defaultLocalCloudSettings.goldenRimStrength;
+    const goldenRimWidth = settings.goldenRimWidth ?? defaultLocalCloudSettings.goldenRimWidth;
+    d.set([camera.localNorth[0], camera.localNorth[1], camera.localNorth[2], goldenRimStrength], 20);
     d.set([width, height, 1 / width, 1 / height], 24);
     // Byte 112. Use the same spherical limb in the LUT, march, TAA and composite.
     const altitude = camera.altitudeMetres;
@@ -913,7 +959,7 @@ export class LocalCloudRenderer {
     d.set([settings.coverage, settings.rainfall, settings.snowfall, settings.detailStrength], 92);
     d.set([driftE, 0, driftN, settings.marchSteps], 96);
     d.set([anchorE, anchorN, settings.lightSteps, settings.windSpeedMetresPerSecond], 100);
-    d.set([motionX, motionY, motionZ, 0], 104);
+    d.set([motionX, motionY, motionZ, goldenRimWidth], 104);
 
     if (settings !== this._packedSettings) {
       const defaults = defaultLocalCloudSettings;
@@ -1032,6 +1078,20 @@ export class LocalCloudRenderer {
       pass.setBindGroup(2, this._compositeGroups![dstIdx]!);
       pass.draw(3);
       pass.end();
+    }
+
+    // A diagnostic step borrows its own MAP_READ destination until this submit.
+    // March and Resolve are RGBA16F, distance is R32F with the same padded pitch.
+    if (readback) {
+      const { buffer, bytesPerRow } = readback;
+      const plane = bytesPerRow * height;
+      enc.copyTextureToBuffer({ texture: this._marchColorTex! }, { buffer, bytesPerRow }, [width, height]);
+      enc.copyTextureToBuffer(
+        { texture: this._historyTex![dstIdx]! }, { buffer, bytesPerRow, offset: plane }, [width, height]
+      );
+      enc.copyTextureToBuffer(
+        { texture: this._marchDistTex! }, { buffer, bytesPerRow, offset: plane * 2 }, [width, height]
+      );
     }
 
     if (recordTs) {

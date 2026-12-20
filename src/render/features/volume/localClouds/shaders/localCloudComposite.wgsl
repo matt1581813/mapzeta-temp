@@ -2,6 +2,8 @@
 // Sky view, solar disc, low-sun aureole and cloud scattering use shared exposure.
 // Water shading samples the same cloud field and a filtered reflection footprint.
 // Requires: scatteringUtils.wgsl, atmosphereSourceIntegral.wgsl, localCloudAtmo.wgsl.
+override lcPhysicalT: bool = false;
+override lcBackgroundOnly: bool = false;
 
 @group(2) @binding(0) var lcResolvedCloudTex: texture_2d<f32>;
 
@@ -45,11 +47,13 @@ fn lcTonemapAgxPunchy(col: vec3f) -> vec3f {
   let maxC = max(cPos.r, max(cPos.g, cPos.b));
   let minC = min(cPos.r, min(cPos.g, cPos.b));
   let purity = (maxC - minC) / max(1e-4, maxC);
-  let warmDominance = smoothstep(1.28, 2.50, cPos.r / max(0.015, cPos.b));
-  let brightGate = smoothstep(0.06, 0.55, maxC);
-  let sunsetChromaW = smoothstep(0.26, 0.72, purity) * warmDominance * brightGate;
+  let warmDominance = smoothstep(1.16, 2.20, cPos.r / max(0.012, cPos.b));
+  let brightGate = smoothstep(0.04, 0.42, maxC);
+  let sunsetChromaW = smoothstep(0.18, 0.62, purity) * warmDominance * brightGate;
   if (sunsetChromaW > 0.002 && agxY > 1e-4) {
-    let s = cPos / (cPos + vec3f(3.2));
+    let rimS = clamp(lc.localNorth.w, 0.0, 2.0);
+    let knee = mix(2.4, 1.25, min(rimS, 1.0)) * mix(1.0, 0.80, max(0.0, rimS - 1.0));
+    let s = cPos / (cPos + vec3f(knee));
     let sY = max(1e-5, dot(s, MZ_LUMA_WEIGHTS));
     var sc = s * (agxY / sY);
     if (sc.r > 1.0) {
@@ -68,7 +72,9 @@ fn lcTonemapAgxPunchy(col: vec3f) -> vec3f {
       let remY = max(0.0, exG - rAdd * MZ_LUMA_WEIGHTS.r);
       sc.b = clamp(sc.b + remY / MZ_LUMA_WEIGHTS.b, 0.0, 1.0);
     }
-    let recovery = sunsetChromaW * mix(0.34, 0.12, smoothstep(0.48, 0.92, agxY));
+    let recLo = mix(0.45, 0.84, min(rimS, 1.0)) + 0.08 * max(0.0, rimS - 1.0);
+    let recHi = mix(0.24, 0.62, min(rimS, 1.0)) + 0.12 * max(0.0, rimS - 1.0);
+    let recovery = sunsetChromaW * mix(recLo, recHi, smoothstep(0.55, 0.96, agxY));
     return mix(agxLin, clamp(sc, vec3f(0.0), vec3f(1.0)), recovery);
   }
   return agxLin;
@@ -406,18 +412,22 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
   let residual = 1.0 - clamp(cldNorm.a, 0.0, 1.0);
   let skyOnly = ray.s0.x > lc.rayInfo.y && skyBlend < 1.0;
   let denseT = residual * smoothstep(0.003, 0.025, residual);
-  let cldTrans = select(denseT * smoothstep(0.003, 0.016, denseT), residual, skyOnly);
+  let cldTrans = select(denseT * smoothstep(0.003, 0.016, denseT), residual, skyOnly || lcPhysicalT);
   let cldAlpha = 1.0 - cldTrans;
   // Past the tangent only the sky fraction was marched. Preserve the water fraction.
   let limb = groundRgb * (1.0 - skyBlend) + skyRgb * max(0.0, skyBlend - cldAlpha);
-  let hdr = select(bgRgb * cldTrans, limb, skyOnly) + cldRgb * (cldAlpha / max(0.00001, cldNorm.a));
+  let background = select(bgRgb * cldTrans, limb, skyOnly);
+  let cloud = cldRgb * (cldAlpha / max(0.00001, cldNorm.a));
 
+  // Preserve physical cloud lighting color directly (no display-space grayscale wash).
+  let hdr = select(background + cloud, background, lcBackgroundOnly);
   let exposed = max(vec3f(0.0), hdr * expGain);
   let tonemapped = lcTonemapAgxPunchy(exposed);
-  // Common RGB shoulder leaves room for the positive 1-LSB dither.
+  // High-knee common RGB safety shoulder preserves sunlit lobe contrast while
+  // keeping 1-LSB dither headroom below 255.
   let peak = max(tonemapped.r, max(tonemapped.g, tonemapped.b));
-  let excess = max(0.0, peak - 0.80);
-  let mapped = min(peak, 0.80) + 0.167 * excess / (0.167 + excess);
+  let excess = max(0.0, peak - 0.865);
+  let mapped = min(peak, 0.865) + 0.112 * excess / (0.112 + excess);
   let srgb = mzLinearToSrgb(tonemapped * (mapped / max(peak, 1e-6)));
   // 1-LSB isotropic Void-and-Cluster blue-noise triangular dither with tile-breaking per-block offset (P2).
   let pInt = vec2i(floor(pos.xy));

@@ -45,6 +45,7 @@ const errors: string[] = [];
 
 interface PendingStepFrame {
   readonly id: number;
+  readonly readCloud: boolean;
   readonly camera?: Partial<LabCameraSpec>;
   readonly sun?: Partial<LabSunSpec>;
   readonly timeSec?: number;
@@ -129,8 +130,10 @@ function timingError(error: unknown): string {
 async function replyToStep(
   id: number,
   owner: LocalCloudRenderer,
-  query: Promise<LocalCloudTiming> | undefined
+  query: Promise<LocalCloudTiming> | undefined,
+  readback: { buffer: GPUBuffer; bytesPerRow: number } | undefined
 ): Promise<void> {
+  const lutRadScale = owner.lutRadScale;
   const snapshot = {
     id,
     meta: owner.lastSubmitMeta,
@@ -148,10 +151,20 @@ async function replyToStep(
     if (owner.timestampsSupported && timing?.frameIndex !== snapshot.meta.frameIndex) {
       throw new Error('Timestamp missing for submitted frame ' + snapshot.meta.frameIndex);
     }
-    self.postMessage({ type: 'ack', ...snapshot, timing, timestampsSupported: owner.timestampsSupported });
+    const ack = { type: 'ack', ...snapshot, timing, timestampsSupported: owner.timestampsSupported };
+    if (readback) {
+      const { buffer, bytesPerRow } = readback;
+      await buffer.mapAsync(GPUMapMode.READ);
+      const data = buffer.getMappedRange().slice(0);
+      buffer.unmap();
+      self.postMessage({ ...ack, cloud: { data, bytesPerRow, lutRadScale } }, [data]);
+    } else {
+      self.postMessage(ack);
+    }
   } catch (error) {
     self.postMessage({ type: 'stepError', id, message: timingError(error) });
   } finally {
+    readback?.buffer.destroy();
     readingStep = false;
     if (manualStepMode && running && !rafId && pendingSteps.length > 0) {
       rafId = self.requestAnimationFrame(tick);
@@ -201,6 +214,15 @@ function tick(nowMs: number): void {
   if (!windPaused && !step) {
     simTimeSec += dt;
   }
+  let readback: { buffer: GPUBuffer; bytesPerRow: number } | undefined;
+  if (step?.readCloud) {
+    const bytesPerRow = Math.ceil(canvas.width / 32) * 256;
+    const buffer = device!.createBuffer({
+      size: 3 * bytesPerRow * canvas.height,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    readback = { buffer, bytesPerRow };
+  }
   const query = renderer.render(
     ctx.getCurrentTexture(),
     canvas.width,
@@ -209,12 +231,13 @@ function tick(nowMs: number): void {
     buildLightFrame(sun),
     settings,
     simTimeSec,
-    step !== undefined
+    step !== undefined,
+    readback
   );
   frameSeq += 1;
   if (step) {
     readingStep = true;
-    void replyToStep(step.id, renderer, query);
+    void replyToStep(step.id, renderer, query, readback);
   } else if (query) {
     void query.catch(timingError);
   }
@@ -263,7 +286,22 @@ async function init(msg: { canvas: OffscreenCanvas; width: number; height: numbe
   const format = navigator.gpu.getPreferredCanvasFormat();
   ctx = canvas.getContext('webgpu') as GPUCanvasContext;
   ctx.configure({ device, format, alphaMode: 'opaque' });
-  renderer = await LocalCloudRenderer.create(device, format);
+  // lcProbe 0 = production, 1..4 = sun / higher orders / sky / ground,
+  // 5 = tau, T, lifting and uncarved density, 6 = steps, km, exit code and skips,
+  // 7 = transmitted background on the canvas. Modes 5 and 6 use raw March data.
+  const params = new URLSearchParams(self.location.search);
+  const mode = Number(params.get('lcProbe'));
+  const probe = Number.isInteger(mode) && mode >= 0 && mode <= 7 ? mode : 0;
+  const samples = params.get('lcSamples');
+  renderer = await LocalCloudRenderer.create(device, format, {
+    probe,
+    substeps: samples === '4' ? 4 : samples === '2' ? 2 : 1,
+    history: params.get('lcHistory') !== '0' && probe !== 5 && probe !== 6,
+    skip: params.get('lcSkip') !== '0',
+    physicalT: params.get('lcPhysicalT') === '1',
+    alternate: params.get('lcPattern') === '1',
+    wider: params.get('lcFilter') === 'wide',
+  });
 
   running = true;
   lastTickMs = performance.now();
@@ -372,6 +410,7 @@ self.addEventListener('message', (ev: MessageEvent) => {
       }
       pendingSteps.push({
         id: msg.id,
+        readCloud: msg.readCloud === true,
         camera: msg.camera,
         sun: msg.sun,
         timeSec: msg.timeSec,
