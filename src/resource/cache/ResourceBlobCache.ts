@@ -94,6 +94,7 @@ export interface BlobCacheBinding {
   release(blob: Blob | ArrayBuffer): void;
   current(blob: Blob | ArrayBuffer): Promise<boolean>;
   hasPending(blob: Blob | ArrayBuffer): boolean;
+  isCacheHit(blob: Blob | ArrayBuffer): boolean;
   ticketIdentity(blob: Blob | ArrayBuffer): CacheTicketIdentity | undefined;
 }
 const identifiers = new Set(['applicationId', 'partitionId']);
@@ -365,6 +366,10 @@ export class ResourceBlobCache {
       /** Only real transactional receipts receive a wire lease in the future execution adapter. */
       hasPending(blob: Blob | ArrayBuffer): boolean {
         return owner._pending.has(blob);
+      },
+      /** True when this borrowed payload came from persistent cache rather than HTTP. */
+      isCacheHit(blob: Blob | ArrayBuffer): boolean {
+        return owner._pending.get(blob)?.hit === true;
       },
       /** Stable immutable identity is prepared once per receipt, not rebuilt for repeated consumers. */
       ticketIdentity(blob: Blob | ArrayBuffer): CacheTicketIdentity | undefined {

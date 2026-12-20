@@ -6,6 +6,10 @@ import { readMzttByteLength } from '../nanite/MzttTile.js';
 import { readNativeRootCatalogBlock } from '../nanite/NativePreparedRoots.js';
 import type { NativePreparedBlock } from '../nanite/NativePreparedRoots.js';
 import {
+  readNanitePbrDescriptor,
+  type NanitePbrModelDescriptor,
+} from '../nanite/NanitePbrMaterial.js';
+import {
   readModelMaterialPhysicsAssignment,
   type ModelMaterialPhysicsAssignment,
 } from '../physics/MaterialPhysicsProtocol.js';
@@ -35,8 +39,9 @@ export interface MzttModelDescriptor {
 }
 /** The first slice uses ellipsoid height. A later ground-placement contract must resolve terrain before changing the matrix. */
 export interface ModelCreateConfiguration {
-  readonly type?: 'gltf' | 'nanite' | 'mztt';
+  readonly type?: 'gltf' | 'nanite' | 'mztt' | 'nanitePbr';
   readonly mztt?: MzttModelDescriptor;
+  readonly nanitePbr?: NanitePbrModelDescriptor;
   readonly source: ModelSourceConfiguration;
   readonly modelMatrix: readonly number[];
   readonly scale: number;
@@ -46,8 +51,9 @@ export interface ModelCreateConfiguration {
 /** Main-thread Cesium-shaped loading input. Matrices are captured once; signal remains with the local handle. */
 export interface ModelOptions extends Omit<ModelSourceConfiguration, 'cache'> {
   /** Defaults to glTF. Nanite uses the published versioned model manifest URL. */
-  readonly type?: 'gltf' | 'nanite' | 'mztt';
+  readonly type?: 'gltf' | 'nanite' | 'mztt' | 'nanitePbr';
   readonly mztt?: MzttModelDescriptor;
+  readonly nanitePbr?: NanitePbrModelDescriptor;
   /** Policy handle from resourceCache.createCachePolicy; main sends only its id. */
   readonly cache?: CachePolicyReference | undefined;
   readonly modelMatrix?: Matrix4 | readonly number[];
@@ -95,6 +101,7 @@ const optionsFields = new Set([
   ...sourceFields,
   'type',
   'mztt',
+  'nanitePbr',
   'modelMatrix',
   'scale',
   'show',
@@ -105,6 +112,7 @@ const optionsFields = new Set([
 const configurationFields = new Set([
   'type',
   'mztt',
+  'nanitePbr',
   'source',
   'modelMatrix',
   'scale',
@@ -294,8 +302,8 @@ function _configuration(
 ): ModelCreateConfiguration {
   _height(raw.heightReference ?? 0);
   const type = raw.type;
-  if (type !== undefined && type !== 'gltf' && type !== 'nanite' && type !== 'mztt') {
-    throw new TypeError('Model type must be gltf, nanite or mztt.');
+  if (type !== undefined && type !== 'gltf' && type !== 'nanite' && type !== 'mztt' && type !== 'nanitePbr') {
+    throw new TypeError('Model type must be gltf, nanite, mztt or nanitePbr.');
   }
   if (
     type === 'nanite' &&
@@ -354,9 +362,16 @@ function _configuration(
   } else if (raw.mztt !== undefined) {
     throw new TypeError('MZTT descriptor requires type mztt.');
   }
+  let nanitePbr: NanitePbrModelDescriptor | undefined;
+  if (type === 'nanitePbr') {
+    nanitePbr = raw.nanitePbr === undefined ? Object.freeze({}) : readNanitePbrDescriptor(raw.nanitePbr);
+  } else if (raw.nanitePbr !== undefined) {
+    throw new TypeError('nanitePbr descriptor requires type nanitePbr.');
+  }
   return Object.freeze({
     ...(type === undefined ? {} : { type }),
     ...(mztt === undefined ? {} : { mztt }),
+    ...(nanitePbr === undefined ? {} : { nanitePbr }),
     source,
     modelMatrix: _matrix(raw.modelMatrix ?? Matrix4.IDENTITY),
     scale: _scale(raw.scale ?? 1),

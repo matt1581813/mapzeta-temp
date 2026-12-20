@@ -264,10 +264,29 @@ export class Viewer extends EventTarget {
    * @returns The actual Worker submission serial and drawing-buffer state.
    * @throws Error when the transport is closed or faulted.
    */
-  async inspect(options?: { readonly naniteDraws?: boolean }): Promise<SceneSnapshot> {
-    return this._bridge.request(
-      options?.naniteDraws ? { type: 'inspect', naniteDraws: true } : { type: 'inspect' }
-    );
+  async inspect(options?: {
+    readonly naniteDraws?: boolean;
+    readonly naniteTextures?: boolean;
+  }): Promise<SceneSnapshot> {
+    return this._bridge.request({
+      type: 'inspect',
+      ...(options?.naniteDraws ? { naniteDraws: true } : {}),
+      ...(options?.naniteTextures ? { naniteTextures: true } : {}),
+    });
+  }
+
+  /**
+   * Toggle live Nanite Streaming Virtual Texture (SVT) heatmap overlay, pause streaming, or reset physical pool.
+   */
+  async configureNaniteSvt(options: {
+    readonly heatmapOverlay?: boolean;
+    readonly paused?: boolean;
+    readonly clearPool?: boolean;
+  }): Promise<SceneSnapshot> {
+    return this._bridge.request({
+      type: 'configureNaniteSvt',
+      options,
+    });
   }
 
   /**

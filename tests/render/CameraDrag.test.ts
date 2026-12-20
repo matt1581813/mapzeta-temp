@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { it } from 'node:test';
-import { Cartesian3, Ellipsoid, IntersectionTests, Ray } from '@cesium/core';
+import { Cartesian3, Ellipsoid, FixedFrameTransforms, IntersectionTests, Matrix4, Ray } from '@cesium/core';
 import { Camera } from '../../src/render/scene/Camera.js';
 import { CameraController } from '../../src/render/scene/CameraController.js';
 import { SceneGroundState } from '../../src/render/scene/SceneGroundState.js';
@@ -366,4 +366,66 @@ it('an actual wheel disables previous spin inertia without an extra timer or fra
   f.controller.update(1051);
   assert.deepEqual(f.camera.snapshot(), before);
   f.controller.destroy();
+});
+
+it('close-range building pan preserves 1px sensitivity on WGS84 without Float64 acos(dot) deadzone', () => {
+  const origin = Cartesian3.fromDegrees(116.459, 39.912, 0);
+  const enu = FixedFrameTransforms.eastNorthUpToFixedFrame(origin);
+  const eye = Matrix4.multiplyByPoint(enu, new Cartesian3(23.5, 18.0, 12.2), new Cartesian3());
+  const target = Matrix4.multiplyByPoint(enu, new Cartesian3(0, 0, 6.2), new Cartesian3());
+  const direction = Cartesian3.normalize(
+    Cartesian3.subtract(target, eye, new Cartesian3()),
+    new Cartesian3()
+  );
+  const up = Matrix4.multiplyByPointAsVector(enu, Cartesian3.UNIT_Z, new Cartesian3());
+
+  const camera = new Camera(1360, 800, {
+    view: { destination: eye, orientation: { direction, up } },
+    projection: { kind: 'perspective', fov: Math.PI / 3, near: 0.1, far: 1e7 },
+  });
+  const sphereR = Cartesian3.magnitude(target);
+  const buildingSphere = new Ellipsoid(sphereR, sphereR, sphereR);
+  const surface = {
+    pick(ray: Ray, result: Cartesian3): Cartesian3 | undefined {
+      const iv = IntersectionTests.rayEllipsoid(ray, buildingSphere);
+      return iv ? Ray.getPoint(ray, iv.start, result) : undefined;
+    },
+  };
+  const controller = new CameraController(camera, {
+    ellipsoid: Ellipsoid.WGS84,
+    surface,
+    configuration: { inertiaSpin: 1, enableCollisionDetection: false },
+  });
+
+  controller.receiveInput({
+    kind: 'pointerDown',
+    button: 0,
+    modifiers: 0,
+    position: { x: 680, y: 400 },
+    timestamp: 1000,
+  });
+
+  // Five consecutive 1px drags at ~30m distance must EACH move the camera smoothly (~2.5 cm/px),
+  // never collapsing to 0 cm due to Float64 dot === 1.0 cancellation.
+  const stepDistances: number[] = [];
+  for (let i = 0; i < 5; i++) {
+    const prevPos = Cartesian3.clone(camera.positionWC);
+    controller.receiveInput({
+      kind: 'pointerMove',
+      modifiers: 0,
+      timestamp: 1000 + i * 17,
+      startPosition: { x: 680 + i, y: 400 },
+      endPosition: { x: 681 + i, y: 400 },
+    });
+    controller.update(1000 + i * 17);
+    stepDistances.push(Cartesian3.distance(prevPos, camera.positionWC));
+  }
+  for (let i = 0; i < stepDistances.length; i++) {
+    const dist = stepDistances[i]!;
+    assert.ok(
+      dist > 0.015 && dist < 0.045,
+      `Expected 1px drag step ${i} to move ~2.5cm, got ${(dist * 100).toFixed(3)}cm`
+    );
+  }
+  controller.destroy();
 });

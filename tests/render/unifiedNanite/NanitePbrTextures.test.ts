@@ -1,0 +1,654 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { BoundingSphere, Cartesian3, Matrix4 } from '@cesium/core';
+import {
+  NANITE_CLUSTER_FLAG_F32_POS,
+  NANITE_CLUSTER_FLAG_HAS_UV0,
+  NANITE_CLUSTER_FLAG_RAW_TRIS,
+  decodeOctNormal,
+  encodeOctNormal,
+  packCompactTexturedCluster,
+  unpackBitOctNormal,
+  unpackUvWordOffset,
+} from '../../../src/render/features/virtualGeometry/unified/NaniteLimits.js';
+import { NanitePagePool } from '../../../src/render/features/virtualGeometry/unified/NanitePagePool.js';
+import { NaniteSceneTable } from '../../../src/render/features/virtualGeometry/unified/NaniteSceneTable.js';
+import { NaniteVisibilityPass } from '../../../src/render/features/virtualGeometry/unified/NaniteVisibilityPass.js';
+import { parseBcDds } from '../../../src/render/features/virtualGeometry/unified/textures/ddsReader.js';
+import {
+  buildCompactNanitePbrModel,
+  clusterizeIndexedMeshToCompactNanite,
+} from '../../../src/render/features/virtualGeometry/unified/textures/NanitePbrMeshBuilder.js';
+import {
+  NaniteTextureBank,
+  computeRequiredTexels,
+  dimensionForRequiredTexels,
+} from '../../../src/render/features/virtualGeometry/unified/textures/NaniteTextureBank.js';
+import {
+  readNanitePbrDescriptor,
+  readNanitePbrTextureManifest,
+} from '../../../src/shared/nanite/NanitePbrMaterial.js';
+import { readModelOptions } from '../../../src/shared/protocol/ModelProtocol.js';
+import type { ResourceClient } from '../../../src/render/resources/ResourceClient.js';
+import { createNativeGeometryBackingFixture } from '../nativeGeometryBackingFixture.js';
+
+function makeSyntheticDx10Dds(width: number, height: number, dxgiFormat: number): ArrayBuffer {
+  const blocksX = Math.max(1, Math.ceil(width / 4));
+  const blocksY = Math.max(1, Math.ceil(height / 4));
+  const dataBytes = blocksX * blocksY * 16;
+  const buf = new ArrayBuffer(148 + dataBytes);
+  const view = new DataView(buf);
+  view.setUint32(0, 0x20534444, true); // "DDS "
+  view.setUint32(4, 124, true);
+  view.setUint32(12, height, true);
+  view.setUint32(16, width, true);
+  view.setUint32(28, 1, true); // mipMapCount
+  view.setUint32(84, 0x30315844, true); // "DX10"
+  view.setUint32(128, dxgiFormat, true);
+  new Uint8Array(buf, 148).fill(0x5a);
+  return buf;
+}
+
+function evalBaryCpu(
+  c0: readonly [number, number, number, number],
+  c1: readonly [number, number, number, number],
+  c2: readonly [number, number, number, number],
+  px: number,
+  py: number,
+  width: number,
+  height: number
+) {
+  const invW = 1 / width;
+  const invH = 1 / height;
+  const ndcX = px * invW * 2 - 1;
+  const ndcY = 1 - py * invH * 2;
+  const e0x = c0[0] - ndcX * c0[3];
+  const e0y = c0[1] - ndcY * c0[3];
+  const e1x = c1[0] - ndcX * c1[3];
+  const e1y = c1[1] - ndcY * c1[3];
+  const e2x = c2[0] - ndcX * c2[3];
+  const e2y = c2[1] - ndcY * c2[3];
+  const cross = (a: readonly [number, number, number], b: readonly [number, number, number]) =>
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] as const;
+  const ex = [e0x, e1x, e2x] as const;
+  const ey = [e0y, e1y, e2y] as const;
+  const cw = [c0[3], c1[3], c2[3]] as const;
+  const wb = cross(ex, ey);
+  const sumB = wb[0] + wb[1] + wb[2];
+  const invSum = 1 / sumB;
+  const b = [wb[0] * invSum, wb[1] * invSum, wb[2] * invSum] as const;
+  const dWbDx = cross([-cw[0] * 2 * invW, -cw[1] * 2 * invW, -cw[2] * 2 * invW], ey);
+  const dWbDy = cross(ex, [cw[0] * 2 * invH, cw[1] * 2 * invH, cw[2] * 2 * invH]);
+  const dSumDx = dWbDx[0] + dWbDx[1] + dWbDx[2];
+  const dSumDy = dWbDy[0] + dWbDy[1] + dWbDy[2];
+  const dBdx = [
+    (dWbDx[0] - b[0] * dSumDx) * invSum,
+    (dWbDx[1] - b[1] * dSumDx) * invSum,
+    (dWbDx[2] - b[2] * dSumDx) * invSum,
+  ] as const;
+  const dBdy = [
+    (dWbDy[0] - b[0] * dSumDy) * invSum,
+    (dWbDy[1] - b[1] * dSumDy) * invSum,
+    (dWbDy[2] - b[2] * dSumDy) * invSum,
+  ] as const;
+  return { b, dBdx, dBdy };
+}
+
+test('Analytic perspective-correct barycentric derivatives match central finite differences to < 1e-5', () => {
+  // Strongly perspective-foreshortened triangle (different clip w0, w1, w2).
+  const c0 = [-0.6, -0.4, 0.25, 1.2] as const;
+  const c1 = [1.4, -0.7, 0.45, 2.8] as const;
+  const c2 = [0.2, 1.9, 0.85, 4.1] as const;
+  const width = 1280;
+  const height = 720;
+  const px = 612.5;
+  const py = 381.5;
+  const eps = 1e-3;
+
+  const analytic = evalBaryCpu(c0, c1, c2, px, py, width, height);
+  const pxPlus = evalBaryCpu(c0, c1, c2, px + eps, py, width, height);
+  const pxMinus = evalBaryCpu(c0, c1, c2, px - eps, py, width, height);
+  const pyPlus = evalBaryCpu(c0, c1, c2, px, py + eps, width, height);
+  const pyMinus = evalBaryCpu(c0, c1, c2, px, py - eps, width, height);
+
+  assert.ok(Math.abs(analytic.b[0] + analytic.b[1] + analytic.b[2] - 1) < 1e-12);
+  for (let i = 0; i < 3; i++) {
+    const fdX = (pxPlus.b[i]! - pxMinus.b[i]!) / (2 * eps);
+    const fdY = (pyPlus.b[i]! - pyMinus.b[i]!) / (2 * eps);
+    assert.ok(Math.abs(analytic.dBdx[i]! - fdX) < 1e-6, `dBdx[${i}] mismatch: ${analytic.dBdx[i]} vs ${fdX}`);
+    assert.ok(Math.abs(analytic.dBdy[i]! - fdY) < 1e-6, `dBdy[${i}] mismatch: ${analytic.dBdy[i]} vs ${fdY}`);
+  }
+});
+
+test('Compact textured cluster packs F32 positions, octahedral normals, raw tris, and 16-bit UV0 accurately', () => {
+  const positions = new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0.5, 0, 1, -0.25]);
+  const normals = new Float32Array([0, 0, 1, 0.5, 0.5, 0.70710678, -0.6, 0.0, 0.8, 0, -1, 0]);
+  const uvs = new Float32Array([0.05, 0.1, 0.95, 0.12, 0.93, 0.88, 0.07, 0.91]);
+  const indices = new Uint16Array([0, 1, 2, 0, 2, 3]);
+
+  const packed = packCompactTexturedCluster({ positions, normals, uvs, indices, normBits: 10 });
+  const hdr0 = packed.words[0]!;
+  assert.equal(hdr0 & 0x1ff, 4);
+  assert.equal((hdr0 >>> 9) & 0xff, 2);
+  assert.equal(
+    (hdr0 >>> 17) & 7,
+    NANITE_CLUSTER_FLAG_F32_POS | NANITE_CLUSTER_FLAG_HAS_UV0 | NANITE_CLUSTER_FLAG_RAW_TRIS
+  );
+  const uvOff = unpackUvWordOffset(packed.words[5]!);
+  assert.equal(uvOff, packed.uvWordOffset);
+  assert.ok(uvOff > 8);
+
+  const floats = new Float32Array(packed.words.buffer);
+  const minU = floats[uvOff]!;
+  const minV = floats[uvOff + 1]!;
+  const scaleU = floats[uvOff + 2]!;
+  const scaleV = floats[uvOff + 3]!;
+  for (let v = 0; v < 4; v++) {
+    const rawUv = packed.words[uvOff + 4 + v]!;
+    const decU = minU + (rawUv & 0xffff) * scaleU;
+    const decV = minV + (rawUv >>> 16) * scaleV;
+    assert.ok(Math.abs(decU - uvs[v * 2]!) < 1e-4, `UV u round-trip drift at v=${v}`);
+    assert.ok(Math.abs(decV - uvs[v * 2 + 1]!) < 1e-4, `UV v round-trip drift at v=${v}`);
+
+    const [nx, ny, nz] = unpackBitOctNormal(packed.words, packed.words[6]!, v, 10);
+    const dot = nx * normals[v * 3]! + ny * normals[v * 3 + 1]! + nz * normals[v * 3 + 2]!;
+    assert.ok(dot > 0.999, `Octahedral normal dot=${dot} too low at v=${v}`);
+  }
+
+  // Verify encodeOctNormal/decodeOctNormal on negative hemisphere too.
+  const [qx, qy] = encodeOctNormal(-0.4, -0.5, -0.76811457, 10);
+  const [dx, dy, dz] = decodeOctNormal(qx, qy, 10);
+  assert.ok(dx * -0.4 + dy * -0.5 + dz * -0.76811457 > 0.999);
+
+  // Untextured cluster carries zero UV overhead.
+  const noUv = packCompactTexturedCluster({ positions, normals, indices, normBits: 10 });
+  assert.equal((noUv.words[0]! >>> 17) & NANITE_CLUSTER_FLAG_HAS_UV0, 0);
+  assert.equal(unpackUvWordOffset(noUv.words[5]!), 0);
+});
+
+test('parseBcDds decodes DX10 BC7 sRGB and BC5 normal headers and block slices', () => {
+  const bc7 = parseBcDds(makeSyntheticDx10Dds(512, 512, 99));
+  assert.equal(bc7.width, 512);
+  assert.equal(bc7.height, 512);
+  assert.equal(bc7.dxgiFormat, 99);
+  assert.equal(bc7.levels.length, 1);
+  assert.equal(bc7.levels[0]!.bytesPerRow, 128 * 16);
+  assert.equal(bc7.levels[0]!.data.byteLength, 128 * 128 * 16);
+
+  const bc5 = parseBcDds(makeSyntheticDx10Dds(4, 4, 83));
+  assert.equal(bc5.levels[0]!.data.byteLength, 16);
+});
+
+test('clusterizeIndexedMeshToCompactNanite splits a 600-triangle grid into valid <=128-tri clusters and installs into NanitePagePool', async (t) => {
+  const grid = 18; // 17 * 17 * 2 = 578 triangles
+  const positions = new Float32Array(grid * grid * 3);
+  const normals = new Float32Array(grid * grid * 3);
+  const uvs = new Float32Array(grid * grid * 2);
+  for (let y = 0; y < grid; y++) {
+    for (let x = 0; x < grid; x++) {
+      const idx = y * grid + x;
+      positions[idx * 3] = x * 0.1;
+      positions[idx * 3 + 1] = y * 0.1;
+      positions[idx * 3 + 2] = Math.sin(x * 0.3) * 0.05;
+      normals[idx * 3 + 2] = 1;
+      uvs[idx * 2] = x / (grid - 1);
+      uvs[idx * 2 + 1] = y / (grid - 1);
+    }
+  }
+  const indicesList: number[] = [];
+  for (let y = 0; y < grid - 1; y++) {
+    for (let x = 0; x < grid - 1; x++) {
+      const a = y * grid + x;
+      const b = a + 1;
+      const c = a + grid;
+      const d = c + 1;
+      indicesList.push(a, b, d, a, d, c);
+    }
+  }
+  const indices = Uint32Array.from(indicesList);
+  const built = clusterizeIndexedMeshToCompactNanite({
+    key: 'test-grid',
+    positions,
+    normals,
+    uvs,
+    indices,
+    cullMode: 2,
+    blend: false,
+  });
+  assert.ok(built.clusters.length >= 5);
+  assert.equal(built.totalTriangles, 578);
+  assert.ok(
+    Math.abs(built.texelFactor - 1.7) < 0.08,
+    `Expected ~1.7 m/UV texelFactor, got ${built.texelFactor}`
+  );
+  assert.ok(built.spatialBounds.length >= 1);
+  for (const cl of built.clusters) {
+    assert.ok(cl.triangleCount >= 1 && cl.triangleCount <= 128);
+    assert.ok(cl.vertexCount >= 3 && cl.vertexCount <= 256);
+  }
+
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 64 },
+    maxBufferSize: 128 * 1024 * 1024,
+  });
+  t.after(fixture.close);
+
+  const dirWrites: Uint32Array[] = [];
+  const origWrite = (
+    fixture.backend.device.queue as unknown as { writeBuffer?: (...args: unknown[]) => void }
+  ).writeBuffer;
+  const wrappedQueue = {
+    ...(fixture.backend.device.queue as object),
+    writeBuffer(buf: GPUBuffer, off: number, src: ArrayBufferView | ArrayBuffer) {
+      if (buf === pool.clusterDirectoryBuffer && src instanceof Uint32Array && src.length === 12) {
+        dirWrites.push(new Uint32Array(src));
+      }
+      origWrite?.call(fixture.backend.device.queue, buf, off, src);
+    },
+  };
+  const checkedBackend = new Proxy(fixture.backend, {
+    get(target, prop) {
+      if (prop === 'device') {
+        return { ...(target.device as object), queue: wrappedQueue };
+      }
+      const v = Reflect.get(target, prop, target);
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  }) as unknown as typeof fixture.backend;
+
+  const pool = await NanitePagePool.create(checkedBackend);
+  const scene = NaniteSceneTable.create(checkedBackend, { maxBanks: pool.geometry.maxBanks });
+  const page = pool.installCompactPage({ onPageEvicted() {} }, 1, built.clusters);
+  assert.ok(page !== undefined);
+  assert.equal(page.clusterSlots.length, built.clusters.length);
+  assert.equal(dirWrites.length, built.clusters.length);
+  for (let i = 0; i < built.clusters.length; i++) {
+    const packed = dirWrites[i]![7]!;
+    const triCount = (packed >>> 8) & 0xff;
+    const cullMode = (packed >>> 16) & 0x3;
+    const blend = (packed >>> 18) & 0x1;
+    const triBand = (packed >>> 19) & 0x3;
+    const expectedBand = triCount <= 32 ? 0 : triCount <= 64 ? 1 : 2;
+    assert.equal(triCount, built.clusters[i]!.triangleCount);
+    assert.equal(cullMode, 2);
+    assert.equal(blend, 0);
+    assert.equal(triBand, expectedBand, `triBand mismatch for cluster ${i} (tris=${triCount})`);
+  }
+
+  const res = scene.registerResource(built.directory);
+  scene.setPageResidency(res, 0, page.clusterSlots);
+  const inst = scene.addInstance(res, {
+    modelMatrix: Matrix4.IDENTITY,
+    cullMode: 2,
+    pbrMaterialSlot: 3,
+  });
+  assert.equal(scene.activeInstanceCount, 1);
+
+  scene.removeInstance(inst);
+  scene.unregisterResource(res);
+  pool.releasePage(page, true);
+  scene.destroy();
+  pool.destroy();
+});
+
+test('NaniteTextureBank loads 512px BC7/BC5 resident tail and promotes atomically to 1024px on close camera', async (t) => {
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 64 },
+    maxBufferSize: 128 * 1024 * 1024,
+  });
+  t.after(fixture.close);
+
+  let copyTexCalls = 0;
+  let writeTexCalls = 0;
+  let destroyedTextures = 0;
+  const createdTextures: {
+    format: string;
+    size: { width: number; height: number; depthOrArrayLayers?: number };
+    mipLevelCount: number;
+  }[] = [];
+
+  const mockDevice = fixture.backend.device as unknown as Record<string, unknown>;
+  const origQueue = (mockDevice.queue as Record<string, unknown>) ?? {};
+  const wrappedDevice = new Proxy(mockDevice, {
+    get(target, prop) {
+      if (prop === 'features') {
+        return new Set(['texture-compression-bc']);
+      }
+      if (prop === 'createSampler') {
+        return () => ({});
+      }
+      if (prop === 'createTexture') {
+        return (desc: {
+          format: string;
+          size: { width: number; height: number; depthOrArrayLayers?: number };
+          mipLevelCount?: number;
+        }) => {
+          createdTextures.push({
+            format: desc.format,
+            size: desc.size,
+            mipLevelCount: desc.mipLevelCount ?? 1,
+          });
+          return {
+            format: desc.format,
+            mipLevelCount: desc.mipLevelCount ?? 1,
+            createView: () => ({}),
+            destroy: () => {
+              destroyedTextures++;
+            },
+          };
+        };
+      }
+      if (prop === 'createCommandEncoder') {
+        return () => ({
+          copyTextureToTexture: () => {
+            copyTexCalls++;
+          },
+          finish: () => ({}),
+        });
+      }
+      if (prop === 'queue') {
+        return {
+          ...origQueue,
+          writeBuffer: () => {},
+          writeTexture: () => {
+            writeTexCalls++;
+          },
+          submit: () => {},
+        };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  });
+
+  const wrappedBackend = new Proxy(fixture.backend, {
+    get(target, prop) {
+      if (prop === 'device') {
+        return wrappedDevice;
+      }
+      if (prop === 'supportedTextureCompressions') {
+        return { bc: true, astc: false, etc2: false };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  }) as unknown as typeof fixture.backend;
+
+  const ddsMap = new Map<string, ArrayBuffer>([
+    ['https://example.test/diff_512.dds', makeSyntheticDx10Dds(512, 512, 99)],
+    ['https://example.test/arm_512.dds', makeSyntheticDx10Dds(512, 512, 98)],
+    ['https://example.test/nor_512.dds', makeSyntheticDx10Dds(512, 512, 83)],
+    ['https://example.test/diff_1024.dds', makeSyntheticDx10Dds(1024, 1024, 99)],
+    ['https://example.test/arm_1024.dds', makeSyntheticDx10Dds(1024, 1024, 98)],
+    ['https://example.test/nor_1024.dds', makeSyntheticDx10Dds(1024, 1024, 83)],
+  ]);
+
+  const mockResources = {
+    fetch(opts: { url: string }) {
+      const buf = ddsMap.get(opts.url);
+      if (!buf) {
+        return {
+          id: 1,
+          promise: Promise.reject(new Error('404 ' + opts.url)),
+          cancel() {},
+          setPriority() {},
+        };
+      }
+      return {
+        id: 1,
+        promise: Promise.resolve({ blob: new Blob([buf]) }),
+        cancel() {},
+        setPriority() {},
+      };
+    },
+  } as unknown as ResourceClient;
+
+  const pool = await NanitePagePool.create(wrappedBackend);
+  const bank = await NaniteTextureBank.create(wrappedBackend, mockResources);
+  const vis = await NaniteVisibilityPass.create(wrappedBackend, pool, bank);
+
+  assert.equal(bank.compressionMode, 'bc7-bc5');
+  assert.equal(bank.hasMaterials, false);
+
+  const handle = await bank.registerMaterial({
+    name: 'Camera_01_body',
+    albedoMips: [
+      { mip: 2, width: 1024, height: 1024, url: 'https://example.test/diff_1024.dds', format: 'bc7-srgb' },
+      { mip: 3, width: 512, height: 512, url: 'https://example.test/diff_512.dds', format: 'bc7-srgb' },
+    ],
+    armMips: [
+      { mip: 2, width: 1024, height: 1024, url: 'https://example.test/arm_1024.dds', format: 'bc7-linear' },
+      { mip: 3, width: 512, height: 512, url: 'https://example.test/arm_512.dds', format: 'bc7-linear' },
+    ],
+    normalMips: [
+      { mip: 2, width: 1024, height: 1024, url: 'https://example.test/nor_1024.dds', format: 'bc5-linear' },
+      { mip: 3, width: 512, height: 512, url: 'https://example.test/nor_512.dds', format: 'bc5-linear' },
+    ],
+    initialMaxDimension: 512,
+    targetMaxDimension: 1024,
+    streaming: true,
+  });
+
+  assert.equal(bank.hasMaterials, true);
+  assert.equal(writeTexCalls, 3);
+  const initialDiag = bank.inspectDiagnostics();
+  assert.equal(initialDiag.arrayDimension, 512);
+  assert.equal(initialDiag.materials[0]!.residentDimension, 512);
+  assert.equal(initialDiag.materials[0]!.format, 'bc7-bc5');
+
+  // Verify exact physical 1:1 texel-density math: 3.1m/UV facade at 30m needs <= 256px (never 4096px),
+  // whereas at 1.0m macro distance on 1080p it genuinely requires 4096px.
+  const farReq = computeRequiredTexels(3.1, 30.0, 1.732, 1080, 0);
+  assert.ok(farReq < 200, `Expected far facade req < 200px, got ${farReq}`);
+  assert.equal(dimensionForRequiredTexels(farReq, 256, 4096), 256);
+  // Nearest-mip (+0.5 / sqrt(2)) thresholds match Camera SVT floor(log2(rho) + 0.5).
+  assert.equal(dimensionForRequiredTexels(350, 256, 4096), 256);
+  assert.equal(dimensionForRequiredTexels(370, 256, 4096), 512);
+  assert.equal(dimensionForRequiredTexels(700, 256, 4096), 512);
+  assert.equal(dimensionForRequiredTexels(740, 256, 4096), 1024);
+  const macroReq = computeRequiredTexels(3.1, 1.0, 1.732, 1080, 0);
+  assert.ok(macroReq > 2500, `Expected macro req > 2500px, got ${macroReq}`);
+  assert.equal(dimensionForRequiredTexels(macroReq, 256, 4096), 4096);
+
+  // Attach close bounding sphere (texelFactor = 2.0m/UV) so camera at 2.0m (surfaceDist=1.0m) demands >= 1024px.
+  bank.attachMaterialBounds(handle, new BoundingSphere(new Cartesian3(0, 0, 0), 1.0), 2.0);
+  bank.updateStreaming({ x: 0, y: 0, z: 2.0 }, 2.0, 1080, 1000);
+
+  // Wait for async promotion microtasks to settle.
+  for (let i = 0; i < 20; i++) {
+    await new Promise((r) => setTimeout(r, 5));
+    if (bank.inspectDiagnostics().promotionCount >= 1) {
+      break;
+    }
+  }
+
+  const promotedDiag = bank.inspectDiagnostics();
+  assert.equal(promotedDiag.promotionCount, 1);
+  assert.equal(promotedDiag.arrayDimension, 1024);
+  assert.equal(promotedDiag.materials[0]!.residentDimension, 1024);
+  assert.ok(copyTexCalls > 0, 'Array growth must preserve existing mips via copyTextureToTexture');
+  const destroyedBeforeDemote = destroyedTextures;
+  assert.ok(destroyedBeforeDemote >= 3, 'Old texture triplet must be retired after atomic swap');
+
+  // Verify continuous fractional MipFade starts at old mip (1.0), blends smoothly across ticks, and finishes at 0.0.
+  assert.ok(
+    Math.abs(bank.getMaterialMinResidentMip(handle.slot) - 1.0) < 1e-4,
+    `Expected MipFade to start smoothly at mip 1.0, got ${bank.getMaterialMinResidentMip(handle.slot)}`
+  );
+  bank.tickMipFade(1000);
+  bank.tickMipFade(1100);
+  const midFadeMip = bank.getMaterialMinResidentMip(handle.slot);
+  assert.ok(
+    midFadeMip > 0.4 && midFadeMip < 0.9,
+    `Expected fractional mid-fade mip in (0.4, 0.9), got ${midFadeMip}`
+  );
+  for (let t = 1200; t <= 1600; t += 100) {
+    bank.tickMipFade(t);
+  }
+  assert.ok(
+    bank.getMaterialMinResidentMip(handle.slot) < 1e-4,
+    `Expected MipFade to finish at 0.0, got ${bank.getMaterialMinResidentMip(handle.slot)}`
+  );
+
+  // Pull camera far away (60m): start hysteresis timer, verify smooth pre-fade in final 320ms window, then demote & shrink!
+  bank.updateStreaming({ x: 0, y: 0, z: 60.0 }, 2.0, 1080, 2000);
+  assert.equal(bank.inspectDiagnostics().materials[0]!.targetDimension, 512);
+  assert.equal(
+    bank.inspectDiagnostics().materials[0]!.residentDimension,
+    1024,
+    'Hysteresis prevents instant thrash'
+  );
+  bank.tickMipFade(3950);
+  bank.tickMipFade(4050);
+  assert.ok(
+    bank.getMaterialMinResidentMip(handle.slot) > 0.1,
+    `Expected smooth pre-shrink fade-out before demotion, got ${bank.getMaterialMinResidentMip(handle.slot)}`
+  );
+  bank.updateStreaming({ x: 0, y: 0, z: 60.0 }, 2.0, 1080, 4500);
+  const demotedDiag = bank.inspectDiagnostics();
+  assert.equal(demotedDiag.demotionCount, 1);
+  assert.equal(demotedDiag.materials[0]!.residentDimension, 512);
+  assert.equal(demotedDiag.arrayDimension, 512, 'GPU array must shrink back down to reclaim VRAM');
+  assert.equal(
+    destroyedTextures,
+    destroyedBeforeDemote + 3,
+    'Old 1024px triplet must be destroyed on shrink'
+  );
+
+  // Verify frustum culling drops targetDimension back to initialMaxDimension when outside planes.
+  bank.updateStreaming({ x: 0, y: 0, z: 2.0 }, 2.0, 1080, 5000, [{ x: 0, y: 0, z: 1, w: -10 }]);
+  assert.equal(bank.inspectDiagnostics().materials[0]!.visible, false);
+  assert.equal(bank.inspectDiagnostics().materials[0]!.targetDimension, 512);
+
+  // Enable frame-pumped time-sliced mode and verify 3-frame staggered resize + 1 MiB/frame upload pacing.
+  bank.pumpUploads(5100);
+  const writesBeforeSliced = writeTexCalls;
+  const createdBeforeSliced = createdTextures.length;
+  bank.updateStreaming({ x: 0, y: 0, z: 2.0 }, 2.0, 1080, 5200);
+  for (let i = 0; i < 10; i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(bank.inspectDiagnostics().arrayDimension, 512, 'Staggered resize waits for frame pump');
+  assert.equal(writeTexCalls, writesBeforeSliced, 'No writeTexture burst before pumpUploads');
+
+  // Frame 0, 1, 2: allocate 1 channel texture per frame -> swap atomically on frame 2.
+  bank.pumpUploads(5204);
+  assert.equal(createdTextures.length - createdBeforeSliced, 1, 'Step 0 allocates only albedo array');
+  assert.equal(bank.inspectDiagnostics().arrayDimension, 512);
+  bank.pumpUploads(5208);
+  assert.equal(createdTextures.length - createdBeforeSliced, 2, 'Step 1 allocates only arm array');
+  assert.equal(bank.inspectDiagnostics().arrayDimension, 512);
+  bank.pumpUploads(5212);
+  assert.equal(createdTextures.length - createdBeforeSliced, 3, 'Step 2 allocates normal array and swaps');
+  assert.equal(bank.inspectDiagnostics().arrayDimension, 1024);
+  assert.equal(writeTexCalls, writesBeforeSliced, 'Resize frame must not mix writeTexture uploads');
+
+  // Frames 3, 4, 5: 240Hz frame budget (1 MiB/frame) uploads 1x 1024px BC7/BC5 channel per frame.
+  bank.pumpUploads(5216);
+  assert.equal(writeTexCalls - writesBeforeSliced, 1);
+  assert.equal(bank.inspectDiagnostics().promotionCount, 1, 'Material remains masked until final channel');
+  bank.pumpUploads(5220);
+  assert.equal(writeTexCalls - writesBeforeSliced, 2);
+  assert.equal(bank.inspectDiagnostics().promotionCount, 1);
+  bank.pumpUploads(5224);
+  assert.equal(writeTexCalls - writesBeforeSliced, 3);
+  assert.equal(bank.inspectDiagnostics().promotionCount, 2);
+  assert.equal(bank.inspectDiagnostics().materials[0]!.residentDimension, 1024);
+
+  bank.releaseMaterial(handle);
+  assert.equal(bank.hasMaterials, false);
+  vis.destroy();
+  bank.destroy();
+  pool.destroy();
+});
+
+test('ModelProtocol and NanitePbrMaterial validate nanitePbr descriptors and texture manifests', () => {
+  const desc = readNanitePbrDescriptor({
+    textureManifestUrl: '/assets/camera.json',
+    preferCompressedTextures: true,
+    svtEnabled: true,
+    svtHeatmapOverlay: true,
+    streaming: true,
+    initialMaxDimension: 512,
+    targetMaxDimension: 4096,
+    lodBias: 0,
+  });
+  assert.equal(desc.targetMaxDimension, 4096);
+  assert.equal(desc.svtEnabled, true);
+  assert.equal(desc.svtHeatmapOverlay, true);
+
+  const parsedModel = readModelOptions({
+    type: 'nanitePbr',
+    url: 'https://example.test/Camera_01.gltf',
+    nanitePbr: { textureManifestUrl: 'https://example.test/manifest.json', streaming: true },
+  });
+  assert.equal(parsedModel.configuration.type, 'nanitePbr');
+  assert.equal(parsedModel.configuration.nanitePbr?.streaming, true);
+
+  const manifest = readNanitePbrTextureManifest(
+    {
+      version: 1,
+      materials: [
+        {
+          materialName: 'Camera_01_body',
+          albedo: [{ mip: 3, width: 512, height: 512, url: 'rdo_body_diff_m3.dds', format: 'bc7-srgb' }],
+          svtTileUrlTemplate: 'svt_tile?mat=body&mip={mip}&tx={tx}&ty={ty}',
+        },
+      ],
+    },
+    'https://example.test/assets/manifest.json'
+  );
+  assert.equal(manifest.materials[0]!.albedo![0]!.url, 'https://example.test/assets/rdo_body_diff_m3.dds');
+  assert.equal(
+    manifest.materials[0]!.svtTileUrlTemplate,
+    'https://example.test/assets/svt_tile?mat=body&mip={mip}&tx={tx}&ty={ty}'
+  );
+
+  // Verify buildCompactNanitePbrModel handles a minimal synthetic glTF JSON + buffer.
+  const bin = new ArrayBuffer(12 * 3 + 12 * 3 + 8 * 3 + 6);
+  const dv = new DataView(bin);
+  // 3 positions
+  const pos = [0, 0, 0, 1, 0, 0, 0, 1, 0];
+  pos.forEach((v, i) => dv.setFloat32(i * 4, v, true));
+  // 3 normals
+  const nor = [0, 0, 1, 0, 0, 1, 0, 0, 1];
+  nor.forEach((v, i) => dv.setFloat32(36 + i * 4, v, true));
+  // 3 uvs
+  const uv = [0, 0, 1, 0, 0, 1];
+  uv.forEach((v, i) => dv.setFloat32(72 + i * 4, v, true));
+  // 3 u16 indices
+  [0, 1, 2].forEach((v, i) => dv.setUint16(96 + i * 2, v, true));
+
+  const built = buildCompactNanitePbrModel(
+    {
+      buffers: [{ byteLength: bin.byteLength }],
+      bufferViews: [
+        { buffer: 0, byteOffset: 0, byteLength: 36 },
+        { buffer: 0, byteOffset: 36, byteLength: 36 },
+        { buffer: 0, byteOffset: 72, byteLength: 24 },
+        { buffer: 0, byteOffset: 96, byteLength: 6 },
+      ],
+      accessors: [
+        { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3' },
+        { bufferView: 1, componentType: 5126, count: 3, type: 'VEC3' },
+        { bufferView: 2, componentType: 5126, count: 3, type: 'VEC2' },
+        { bufferView: 3, componentType: 5123, count: 3, type: 'SCALAR' },
+      ],
+      materials: [
+        { name: 'mat_opaque', doubleSided: true, pbrMetallicRoughness: { baseColorFactor: [1, 1, 1, 1] } },
+      ],
+      meshes: [
+        {
+          primitives: [{ attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2 }, indices: 3, material: 0 }],
+        },
+      ],
+      nodes: [{ mesh: 0, name: 'root' }],
+      scenes: [{ nodes: [0] }],
+      scene: 0,
+    },
+    [new Uint8Array(bin)]
+  );
+  assert.equal(built.primitives.length, 1);
+  assert.equal(built.primitives[0]!.triangleCount, 1);
+  assert.equal(built.primitives[0]!.material.name, 'mat_opaque');
+});

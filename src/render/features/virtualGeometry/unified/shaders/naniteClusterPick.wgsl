@@ -23,7 +23,7 @@ fn pickUnifiedCluster(
   let inst = instances[item.y];
   let stripWordOffset = chunkBank[rec.chunkWordOffset + 7u];
   let triIdx = corner / 3u;
-  let tri = decodeStripTriangle(rec.chunkWordOffset + stripWordOffset, triCount, triIdx);
+  let tri = decodeClusterTriangle(hdr0, rec.chunkWordOffset + stripWordOffset, triCount, triIdx);
   let isGlassBin = (vertex >> 9u) >= rasterFrame.frameInfo.y * 2u;
   if (
     (inst.info.z & (NANITE_INST_FLAG_INSTANCE_STYLE | NANITE_INST_FLAG_FEATURE_STYLE | NANITE_INST_FLAG_MIXED_TRANSLUCENT)) != 0u

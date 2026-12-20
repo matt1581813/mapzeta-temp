@@ -13,6 +13,7 @@ import type { TemporalGeometry, TemporalIndexedDraw } from '../temporalReconstru
 import type { OcclusionBatch } from '../occlusion/OcclusionPass.js';
 import type { TileGpuResidency } from '../virtualGeometry/mztt/TileGpuResidency.js';
 import type { ResolveMztt } from '../virtualGeometry/mztt/MzttPick.js';
+import type { MountedNanitePbrModel } from '../virtualGeometry/unified/NaniteUnifiedRuntime.js';
 import type { ModelViewUniforms } from './ModelViewUniforms.js';
 import type { GltfStyledSubDraw } from './GltfStyleController.js';
 
@@ -78,6 +79,12 @@ export interface MzttInstance {
   unsubscribe?: () => void;
 }
 
+export interface NanitePbrInstance {
+  controller: AbortController;
+  work?: Promise<void> | undefined;
+  mounted?: MountedNanitePbrModel | undefined;
+}
+
 export interface ModelInstance {
   readonly loaderId: number;
   readonly id: number;
@@ -95,6 +102,7 @@ export interface ModelInstance {
   bounds: BoundingSphere | undefined;
   primitiveBatch?: OcclusionBatch & { rows: Float32Array<ArrayBuffer> };
   readonly mztt: MzttInstance | undefined;
+  readonly nanitePbr?: NanitePbrInstance | undefined;
   pendingStyleOps?: PendingStyleOp[] | undefined;
 }
 

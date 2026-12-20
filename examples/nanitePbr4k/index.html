@@ -1,0 +1,518 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MapZeta Nanite PBR 4K 建筑流式纹理系统 v1</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body,
+      #stage {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #0f1722;
+        font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+        color: #ecf3f9;
+      }
+      #hud {
+        position: absolute;
+        top: 14px;
+        left: 14px;
+        z-index: 10;
+        width: 416px;
+        background: rgba(13, 19, 28, 0.9);
+        border: 1px solid rgba(148, 184, 224, 0.24);
+        border-radius: 10px;
+        padding: 12px 14px;
+        backdrop-filter: blur(10px);
+        font-size: 12.5px;
+        line-height: 1.48;
+        font-variant-numeric: tabular-nums;
+      }
+      #hud h1 {
+        margin: 0 0 6px;
+        font-size: 14.5px;
+        font-weight: 600;
+        color: #f4f8fc;
+      }
+      .row {
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+        margin: 2px 0;
+      }
+      .muted {
+        color: #9bb0c6;
+      }
+      .ok {
+        color: #4ade80;
+        font-weight: 600;
+      }
+      .warn {
+        color: #fbbf24;
+        font-weight: 600;
+      }
+      .cyan {
+        color: #38bdf8;
+        font-weight: 600;
+      }
+      .dim {
+        color: #64748b;
+      }
+      .section-label {
+        margin: 8px 0 4px;
+        font-size: 11px;
+        color: #8aa2bc;
+        letter-spacing: 0.02em;
+      }
+      .btn-group {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 5px;
+        margin: 0 0 6px;
+      }
+      button {
+        border: 1px solid rgba(148, 184, 224, 0.28);
+        background: rgba(30, 44, 64, 0.82);
+        color: #e6f0fa;
+        border-radius: 6px;
+        padding: 4px 8px;
+        font-size: 11.5px;
+        cursor: pointer;
+      }
+      button:hover {
+        background: rgba(45, 68, 98, 0.92);
+      }
+      button.active {
+        background: #2563eb;
+        border-color: #60a5fa;
+        color: #fff;
+      }
+      button.danger {
+        background: rgba(127, 29, 29, 0.72);
+        border-color: rgba(248, 113, 113, 0.45);
+      }
+      button.danger:hover {
+        background: rgba(153, 27, 27, 0.9);
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        margin-top: 6px;
+        font-size: 11.5px;
+      }
+      th,
+      td {
+        text-align: left;
+        padding: 3px 4px;
+        border-bottom: 1px solid rgba(148, 184, 224, 0.14);
+      }
+      th {
+        color: #9bb0c6;
+        font-weight: 500;
+      }
+      #status {
+        margin-top: 7px;
+        padding-top: 6px;
+        border-top: 1px solid rgba(148, 184, 224, 0.14);
+        color: #93c5fd;
+        font-size: 11.5px;
+      }
+      #svtPageTableBox {
+        position: fixed;
+        top: 14px;
+        right: 14px;
+        z-index: 10;
+        width: min(364px, calc(100vw - 456px));
+        min-width: 240px;
+        display: none;
+        background: rgba(13, 19, 28, 0.9);
+        backdrop-filter: blur(10px);
+        border: 1px solid rgba(148, 184, 224, 0.24);
+        border-radius: 10px;
+        padding: 10px 12px;
+        font-size: 11px;
+        box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+      }
+      #svtPageTableBox h2 {
+        margin: 0 0 8px 0;
+        font-size: 12px;
+        font-weight: 600;
+        color: #fff;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 6px;
+      }
+      .svt-mm-grid {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 8px;
+        text-align: center;
+      }
+      .svt-mm-card canvas {
+        width: 100%;
+        max-width: 96px;
+        aspect-ratio: 1;
+        height: auto;
+        image-rendering: pixelated;
+        border: 1px solid rgba(255, 255, 255, 0.2);
+        border-radius: 5px;
+        background: #151922;
+        display: block;
+        margin: 0 auto;
+      }
+      .svt-mm-lbl {
+        color: #9fb0c7;
+        font-size: 10.5px;
+        margin-top: 3px;
+      }
+      .svt-legend {
+        display: flex;
+        justify-content: space-between;
+        margin-top: 8px;
+        padding-top: 6px;
+        border-top: 1px solid rgba(148, 184, 224, 0.14);
+        font-size: 10.5px;
+        color: #b8c7dc;
+      }
+      .svt-dot {
+        display: inline-block;
+        width: 8px;
+        height: 8px;
+        border-radius: 2px;
+        margin-right: 4px;
+        vertical-align: middle;
+      }
+      .svt-extra-row {
+        display: none;
+        justify-content: space-between;
+        gap: 8px;
+        margin: 2px 0;
+      }
+      #svtControls {
+        display: none;
+      }
+      #dlMonitorBox {
+        position: fixed;
+        right: 14px;
+        bottom: 14px;
+        z-index: 10;
+        width: min(364px, calc(100vw - 456px));
+        min-width: 260px;
+        background: rgba(13, 19, 28, 0.92);
+        backdrop-filter: blur(10px);
+        border: 1px solid rgba(148, 184, 224, 0.24);
+        border-radius: 10px;
+        padding: 9px 11px;
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+        box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+      }
+      #dlMonitorBox.collapsed #dlMonitorBody {
+        display: none;
+      }
+      .dl-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 6px;
+        margin-bottom: 6px;
+      }
+      #dlMonitorBox.collapsed .dl-head {
+        margin-bottom: 0;
+      }
+      .dl-title {
+        font-size: 12px;
+        font-weight: 600;
+        color: #f4f8fc;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .dl-live-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: #475569;
+        display: inline-block;
+      }
+      .dl-live-dot.active {
+        background: #22c55e;
+        box-shadow: 0 0 8px #22c55e;
+      }
+      .dl-speed-bar {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 8px;
+        margin-bottom: 4px;
+      }
+      .dl-speed-main {
+        font-size: 14px;
+        font-weight: 700;
+        color: #38bdf8;
+      }
+      .dl-speed-sub {
+        font-size: 10.5px;
+        color: #9bb0c6;
+        text-align: right;
+      }
+      .dl-kpi-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 5px;
+        margin-bottom: 6px;
+      }
+      .dl-kpi {
+        background: rgba(15, 23, 34, 0.85);
+        border: 1px solid rgba(148, 184, 224, 0.14);
+        border-radius: 5px;
+        padding: 4px 6px;
+      }
+      .dl-kpi-lbl {
+        font-size: 9.5px;
+        color: #8aa2bc;
+        line-height: 1.2;
+      }
+      .dl-kpi-val {
+        font-size: 11px;
+        font-weight: 600;
+        color: #e2e8f0;
+        margin-top: 1px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      #dlSparkCanvas {
+        width: 100%;
+        height: 36px;
+        display: block;
+        border-radius: 5px;
+        background: rgba(15, 23, 34, 0.85);
+        border: 1px solid rgba(148, 184, 224, 0.14);
+        margin-bottom: 6px;
+      }
+      .dl-subhead {
+        display: flex;
+        justify-content: space-between;
+        font-size: 10.5px;
+        color: #8aa2bc;
+        margin: 4px 0 3px;
+      }
+      .dl-list {
+        max-height: 92px;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .dl-list.recent {
+        max-height: 112px;
+      }
+      .dl-item {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 6px;
+        padding: 2px 5px;
+        border-radius: 4px;
+        background: rgba(30, 41, 59, 0.55);
+        font-size: 10.5px;
+        line-height: 1.35;
+      }
+      .dl-item.inflight {
+        background: rgba(37, 99, 235, 0.18);
+        border: 1px solid rgba(96, 165, 250, 0.25);
+      }
+      .dl-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        flex: 1;
+        color: #e2e8f0;
+      }
+      .dl-meta {
+        white-space: nowrap;
+        color: #94a3b8;
+        font-size: 10px;
+      }
+      .dl-tag {
+        display: inline-block;
+        padding: 0 4px;
+        border-radius: 3px;
+        font-size: 9.5px;
+        font-weight: 600;
+        margin-right: 4px;
+      }
+      .dl-tag.net {
+        background: rgba(56, 189, 248, 0.18);
+        color: #38bdf8;
+      }
+      .dl-tag.cache {
+        background: rgba(74, 222, 128, 0.18);
+        color: #4ade80;
+      }
+      .dl-tag.run {
+        background: rgba(251, 191, 36, 0.2);
+        color: #fbbf24;
+      }
+      .dl-empty {
+        color: #64748b;
+        font-size: 10.5px;
+        padding: 2px 4px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="stage"></div>
+    <section id="hud">
+      <h1 id="title">MapZeta Nanite PBR 4K 建筑 · 真实纹素流式</h1>
+      <div class="row">
+        <span class="muted">纹理路径</span>
+        <span id="texMode">—</span>
+      </div>
+      <div class="row">
+        <span class="muted">GPU 纹理数组 / 显存</span>
+        <span id="texMem">—</span>
+      </div>
+      <div class="row">
+        <span class="muted">流式晋升 / 降级 / FPS</span>
+        <span id="texPerf">—</span>
+      </div>
+      <div class="row">
+        <span class="muted">流式传输 / 缓存命中</span>
+        <span id="texNet">—</span>
+      </div>
+      <div class="row svt-extra-row" id="svtPoolRow">
+        <span class="muted">SVT 页池 / 热锁 / Bias</span>
+        <span id="svtPoolStats">—</span>
+      </div>
+      <div class="row svt-extra-row" id="svtTilesRow">
+        <span class="muted">已就绪局部块 (4K/2K/1K)</span>
+        <span id="svtTilesStats">—</span>
+      </div>
+      <div class="row">
+        <span class="muted">Nanite 实绘簇 / 三角</span>
+        <span id="drawStats">—</span>
+      </div>
+
+      <div class="section-label">测试机位（滚轮自由推拉可实时看 256 → 4K 升降与显存回收）</div>
+      <div class="btn-group" id="poses"></div>
+
+      <div class="section-label">公网限速 & RTT 模拟（共享令牌桶，可随时切换）</div>
+      <div class="btn-group" id="bwButtons">
+        <button data-mbps="10">10M 弱网</button>
+        <button data-mbps="30">30M 常规</button>
+        <button data-mbps="100">100M 光纤</button>
+        <button data-mbps="0">本地满速</button>
+      </div>
+      <div class="btn-group" id="rttButtons">
+        <button data-rtt="0">RTT 0ms</button>
+        <button data-rtt="50">RTT 50ms</button>
+        <button data-rtt="120">RTT 120ms</button>
+        <button id="clearReplayBtn" class="danger">清缓存重播</button>
+      </div>
+
+      <div class="section-label">流式调度模式（与底层纹理格式正交）</div>
+      <div class="btn-group" id="residencyModes">
+        <button data-svt="0">整层 Mip 流式</button>
+        <button data-svt="1">SVT 局部 Tile 虚拟纹理</button>
+      </div>
+
+      <div class="section-label">底层纹理格式 / 编解码器</div>
+      <div class="btn-group" id="codecModes">
+        <button data-codec="bc7">BC7+BC5 硬压缩</button>
+        <button data-codec="rgba8">JPG/WebP RGBA8</button>
+        <button data-codec="ntc-decode">NV NTC 流式解码</button>
+        <button data-codec="ntc-sample" title="着色器直采 Latent 网格，不展开像素页池">NV NTC 实时神经</button>
+      </div>
+
+      <div class="btn-group" id="svtControls">
+        <button id="svtHeatmapBtn" class="active">热力框:开</button>
+        <button id="svtPauseBtn">暂停下载:关</button>
+        <button id="svtClearPoolBtn">清页池重测</button>
+      </div>
+
+      <table>
+        <thead>
+          <tr>
+            <th>建筑 PBR 材质</th>
+            <th>屏幕需求</th>
+            <th>当前 → 目标</th>
+            <th>状态</th>
+          </tr>
+        </thead>
+        <tbody id="matRows"></tbody>
+      </table>
+      <div id="status">初始化 MapZeta Scene Worker...</div>
+    </section>
+    <aside id="svtPageTableBox">
+      <h2>
+        <span>UV 虚拟页表实时状态 (32×32 = 4K)</span>
+        <span style="color: #7ae582; font-weight: 500">白点=当前可见</span>
+      </h2>
+      <div class="svt-mm-grid" id="svtMinimapGrid"></div>
+      <div class="svt-legend">
+        <span><i class="svt-dot" style="background: #262d3d"></i>512兜底(0B)</span>
+        <span><i class="svt-dot" style="background: #3b82f6"></i>1K Tile</span>
+        <span><i class="svt-dot" style="background: #f59e0b"></i>2K Tile</span>
+        <span><i class="svt-dot" style="background: #22c55e"></i>4K Tile</span>
+      </div>
+    </aside>
+    <aside id="dlMonitorBox">
+      <div class="dl-head">
+        <div class="dl-title">
+          <span class="dl-live-dot" id="dlLiveDot"></span>
+          <span>纹理下载实时监控</span>
+        </div>
+        <button id="dlToggleBtn" style="padding: 2px 7px; font-size: 10.5px">收起</button>
+      </div>
+      <div id="dlMonitorBody">
+        <div class="dl-kpi-grid">
+          <div class="dl-kpi">
+            <div class="dl-kpi-lbl">当前内存 / 最大内存</div>
+            <div class="dl-kpi-val cyan" id="dlKpiRam">—</div>
+          </div>
+          <div class="dl-kpi">
+            <div class="dl-kpi-lbl">当前显存 / 最大显存</div>
+            <div class="dl-kpi-val ok" id="dlKpiVram">—</div>
+          </div>
+          <div class="dl-kpi">
+            <div class="dl-kpi-lbl">当前下载 / 最大下载</div>
+            <div class="dl-kpi-val warn" id="dlKpiDown">—</div>
+          </div>
+          <div class="dl-kpi">
+            <div class="dl-kpi-lbl">当前速度 / 峰值速度</div>
+            <div class="dl-kpi-val ok" id="dlKpiSpeed">—</div>
+          </div>
+        </div>
+        <div class="dl-speed-bar">
+          <span class="dl-speed-main" id="dlSpeedMain">0.00 MB/s (0.0 Mbps)</span>
+          <span class="dl-speed-sub" id="dlSpeedSub">完成 0 项</span>
+        </div>
+        <canvas id="dlSparkCanvas" width="340" height="36"></canvas>
+        <div class="dl-subhead">
+          <span>正在下载的纹理</span>
+          <span id="dlActiveCount" class="cyan">0 个并发</span>
+        </div>
+        <div class="dl-list" id="dlInFlightList">
+          <div class="dl-empty">当前无正在进行的纹理下载</div>
+        </div>
+        <div class="dl-subhead">
+          <span>最近完成</span>
+          <span id="dlTotalSummary" class="dim">网 0.00 MiB · 缓存 0.00 MiB</span>
+        </div>
+        <div class="dl-list recent" id="dlRecentList">
+          <div class="dl-empty">等待纹理传输记录...</div>
+        </div>
+      </div>
+    </aside>
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>

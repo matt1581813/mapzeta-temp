@@ -49,6 +49,6 @@ fn pickVisFragment(input: PickVisVertex) -> @location(0) vec4u {
   let hdr0 = readBankWord3(localBank, rec.chunkWordOffset);
   let triCount = (hdr0 >> 9u) & 0xffu;
   let stripWordOffset = readBankWord3(localBank, rec.chunkWordOffset + 7u);
-  let tri = decodeStripTriangle3(localBank, rec.chunkWordOffset + stripWordOffset, triCount, triIdx);
+  let tri = decodeClusterTriangle3(localBank, hdr0, rec.chunkWordOffset + stripWordOffset, triCount, triIdx);
   return vec4u(input.token, item.y, clusterSlot, triIdx | ((tri.x & 0xffffu) << 16u));
 }

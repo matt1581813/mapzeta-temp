@@ -30,6 +30,13 @@ import type { TemporalGeometry } from '../features/temporalReconstruction/Tempor
 import type { SceneGeometryWork } from '../pipeline/contracts/SceneGeometryWork.js';
 import type { SceneDepthObserver } from '../scene/SceneDepthPicker.js';
 const noDraws: readonly IndexedDraw[] = [];
+/** Optional GPU block-compression families negotiated on the sole Scene Worker device. */
+export interface SupportedTextureCompressions {
+  readonly bc: boolean;
+  readonly astc: boolean;
+  readonly etc2: boolean;
+}
+
 /** One real unpublished surface/depth replacement. Dependent effects may prepare against its exact depth identity. */
 export interface PreparedSurfaceResize {
   readonly width: number;
@@ -93,6 +100,7 @@ export class WebGPUBackend implements UniformPageOwner {
   readonly device: GPUDevice;
   readonly format: GPUTextureFormat;
   readonly adapterInfo: GPUAdapterInfo;
+  readonly supportedTextureCompressions: SupportedTextureCompressions;
   readonly bindGroupLayouts: BindGroupLayoutCache;
   readonly pipelineLayouts: PipelineLayoutCache;
   readonly shaderModules: ShaderModuleCache;
@@ -199,6 +207,12 @@ export class WebGPUBackend implements UniformPageOwner {
     this.device = device;
     this.format = format;
     this.adapterInfo = adapterInfo;
+    const deviceFeatures = device.features;
+    this.supportedTextureCompressions = Object.freeze({
+      bc: deviceFeatures !== undefined && deviceFeatures.has('texture-compression-bc'),
+      astc: deviceFeatures !== undefined && deviceFeatures.has('texture-compression-astc'),
+      etc2: deviceFeatures !== undefined && deviceFeatures.has('texture-compression-etc2'),
+    });
     this._context = context;
     this._canvas = canvas;
     this._clearValue = clearValue;
@@ -245,7 +259,23 @@ export class WebGPUBackend implements UniformPageOwner {
     if (!adapter) {
       throw new Error('No WebGPU adapter is available');
     }
-    const device = await adapter.requestDevice();
+    const requiredFeatures: GPUFeatureName[] = [];
+    const adapterFeatures = adapter.features;
+    if (adapterFeatures !== undefined) {
+      for (const feature of [
+        'texture-compression-bc',
+        'texture-compression-astc',
+        'texture-compression-etc2',
+      ] as const) {
+        if (adapterFeatures.has(feature)) {
+          requiredFeatures.push(feature);
+        }
+      }
+    }
+    const device =
+      requiredFeatures.length > 0
+        ? await adapter.requestDevice({ requiredFeatures })
+        : await adapter.requestDevice();
     let context: GPUCanvasContext | null = null;
     try {
       if (

@@ -665,17 +665,16 @@ export class CameraController {
           Cartesian3.normalize(centerPosition, this._positionNormal);
           Cartesian3.normalize(this._anchor, this._pickedNormal);
           const dot = Cartesian3.dot(this._pickedNormal, this._positionNormal);
-          if (dot > 0 && dot < 1) {
-            const angle = CesiumMath.acosClamped(dot);
-            Cartesian3.cross(this._pickedNormal, this._positionNormal, this._axis);
+          Cartesian3.subtract(this._positionNormal, this._pickedNormal, this._scratch);
+          Cartesian3.cross(this._pickedNormal, this._scratch, this._axis);
+          const sinAngle = Cartesian3.magnitude(this._axis);
+          if (dot > 0 && sinAngle > 0) {
+            const angle = Math.atan2(sinAngle, dot);
             const denominator =
               Math.abs(angle) > CesiumMath.toRadians(20)
                 ? camera.positionCartographic!.height * 0.75
                 : camera.positionCartographic!.height - distance;
-            // Retain the original equal-directions fix: rounding may give dot<1 with an exactly zero rotation axis.
-            if (Cartesian3.magnitudeSquared(this._axis) > 0) {
-              camera.rotateForInput(this._axis, (angle * distance) / denominator);
-            }
+            camera.rotateForInput(this._axis, (angle * distance) / denominator);
           }
         }
       }

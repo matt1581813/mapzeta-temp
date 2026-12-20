@@ -1,4 +1,4 @@
-import { Cartesian3, Matrix4 } from '@cesium/core';
+import { BoundingSphere, Cartesian3, Matrix4 } from '@cesium/core';
 import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
 import type { ManagedBufferBacking } from '../../../gpu/buffers/GpuBufferManager.js';
 import { MeshoptGpuDecoder } from '../../../gpu/codecs/MeshoptGpuDecoder.js';
@@ -22,6 +22,13 @@ import type {
   NormalizedModelStyleTarget,
 } from '../../../../shared/protocol/ModelStyleProtocol.js';
 import type { NaniteDrawSample } from '../../../../shared/protocol/SceneProtocol.js';
+import type {
+  NanitePbrModelDescriptor,
+  NanitePbrTextureDiagnostics,
+  NanitePbrTextureManifest,
+  NaniteSvtControlOptions,
+} from '../../../../shared/nanite/NanitePbrMaterial.js';
+import type { CacheBinding } from '../../../resources/CacheByteClient.js';
 import { ModelViewUniforms } from '../../model/ModelViewUniforms.js';
 import type { OutlineGroupRegistry } from '../../model/OutlineGroupRegistry.js';
 import { StaticModelProgram } from '../../model/StaticModelProgram.js';
@@ -45,9 +52,14 @@ import {
   NANITE_DEFAULT_MAX_BYTES,
   nativeModelBufferManagerOptions,
 } from './NaniteLimits.js';
-import { NanitePagePool } from './NanitePagePool.js';
+import { NanitePagePool, type ResidentPageHandle } from './NanitePagePool.js';
 import { NaniteRasterPass } from './NaniteRasterPass.js';
-import { NaniteSceneTable, type NaniteSceneFlushTransaction } from './NaniteSceneTable.js';
+import {
+  NaniteSceneTable,
+  type NaniteInstanceHandle,
+  type NaniteResourceHandle,
+  type NaniteSceneFlushTransaction,
+} from './NaniteSceneTable.js';
 import {
   NaniteStyleController,
   type PreparedNaniteDestructionMask,
@@ -55,6 +67,8 @@ import {
 } from './NaniteStyleController.js';
 import { mountNaniteTile, unmountNaniteTile, type NaniteTileMountHost } from './NaniteTileMounter.js';
 import { NaniteVisibilityPass } from './NaniteVisibilityPass.js';
+import { NaniteTextureBank, type NanitePbrMaterialHandle } from './textures/NaniteTextureBank.js';
+import type { BuiltNanitePbrModel } from './textures/NanitePbrMeshBuilder.js';
 import { NaniteDetailStreamer } from './streaming/NaniteDetailStreamer.js';
 import { NaniteFineGroupOpener } from './streaming/NaniteFineGroupOpener.js';
 import { NaniteSourceStagingRing } from './streaming/NaniteSourceStagingRing.js';
@@ -67,6 +81,36 @@ import {
 
 export type { UnifiedMountTileOptions } from './streaming/NaniteStreamingTypes.js';
 
+export interface UnifiedMountPbrModelOptions {
+  readonly modelId: number;
+  readonly model: BuiltNanitePbrModel;
+  readonly baseMatrix: Matrix4;
+  readonly descriptor: NanitePbrModelDescriptor;
+  readonly manifest?: NanitePbrTextureManifest;
+  readonly cacheBinding?: CacheBinding;
+  readonly visible: boolean;
+}
+
+export interface MountedNanitePbrModel {
+  readonly modelId: number;
+  readonly bounds: BoundingSphere;
+  readonly hasGlass: boolean;
+  readonly primitiveCount: number;
+  readonly clusterCount: number;
+  readonly triangleCount: number;
+  setVisible(visible: boolean): void;
+  destroy(): void;
+}
+
+interface InternalMountedPbrModel extends MountedNanitePbrModel {
+  readonly resources: NaniteResourceHandle[];
+  readonly instances: NaniteInstanceHandle[];
+  readonly pages: ResidentPageHandle[];
+  readonly materials: NanitePbrMaterialHandle[];
+  readonly glassInstanceCount: number;
+  destroyed: boolean;
+}
+
 /**
  * Scene-wide unified Nanite GPU runtime coordinating pooled 16 KiB compact cluster chunks,
  * flat SceneTable state, single-pass GPU LOD, 3-phase HZB occlusion, OIT glass, and picking.
@@ -77,6 +121,7 @@ export class NaniteUnifiedRuntime {
   drawSample: NaniteDrawSample | undefined;
 
   private readonly _tiles = new Set<MountedTile>();
+  private readonly _pbrModels = new Set<InternalMountedPbrModel>();
   private readonly _instanceToFine = new Map<number, UnifiedFineEntry>();
   private readonly _instanceMeta = new Map<
     number,
@@ -246,6 +291,7 @@ export class NaniteUnifiedRuntime {
     private readonly _cull: NaniteCullPipeline,
     private readonly _raster: NaniteRasterPass,
     private readonly _vis: NaniteVisibilityPass,
+    private readonly _textureBank: NaniteTextureBank,
     private readonly _hzb: NaniteHzbPyramid,
     private readonly _feedback: NaniteFeedback,
     private readonly _viewUniforms: ModelViewUniforms
@@ -371,6 +417,7 @@ export class NaniteUnifiedRuntime {
     let stylePool: NaniteFeatureStylePool | undefined;
     let cull: NaniteCullPipeline | undefined;
     let raster: NaniteRasterPass | undefined;
+    let textureBank: NaniteTextureBank | undefined;
     let vis: NaniteVisibilityPass | undefined;
     let hzb: NaniteHzbPyramid | undefined;
     let feedback: NaniteFeedback | undefined;
@@ -380,7 +427,8 @@ export class NaniteUnifiedRuntime {
       stylePool = new NaniteFeatureStylePool(backend, outlines);
       cull = await NaniteCullPipeline.create(backend, { maxBanks: pool.geometry.maxBanks });
       raster = await NaniteRasterPass.create(backend, pool);
-      vis = await NaniteVisibilityPass.create(backend, pool);
+      textureBank = await NaniteTextureBank.create(backend, resources);
+      vis = await NaniteVisibilityPass.create(backend, pool, textureBank);
       hzb = await NaniteHzbPyramid.create(backend, { halfResolution: true });
       feedback = NaniteFeedback.create(backend);
       viewUniforms = await ModelViewUniforms.create(backend);
@@ -393,6 +441,7 @@ export class NaniteUnifiedRuntime {
         cull,
         raster,
         vis,
+        textureBank,
         hzb,
         feedback,
         viewUniforms
@@ -404,6 +453,7 @@ export class NaniteUnifiedRuntime {
       feedback?.destroy();
       hzb?.destroy();
       vis?.destroy();
+      textureBank?.destroy();
       raster?.destroy();
       cull?.destroy();
       stylePool?.destroy();
@@ -416,7 +466,297 @@ export class NaniteUnifiedRuntime {
   readonly ownsClusterVisBuffer = true;
 
   get hasMountedTiles(): boolean {
-    return this._tiles.size > 0;
+    return this._tiles.size > 0 || this._pbrModels.size > 0;
+  }
+
+  get textureBank(): NaniteTextureBank {
+    return this._textureBank;
+  }
+
+  inspectTextureDiagnostics(): NanitePbrTextureDiagnostics | undefined {
+    return this._textureBank.hasMaterials ? this._textureBank.inspectDiagnostics() : undefined;
+  }
+
+  configureSvt(options: NaniteSvtControlOptions): void {
+    if (!this._closed) {
+      this._textureBank.configureSvt(options);
+    }
+  }
+
+  /**
+   * Mount a clusterized PBR model directly into the unified Nanite page pool, scene table,
+   * VisBuffer PBR resolve pass, and progressive streaming NaniteTextureBank.
+   */
+  async mountPbrModel(options: UnifiedMountPbrModelOptions): Promise<MountedNanitePbrModel> {
+    if (this._closed) {
+      throw new Error('NaniteUnifiedRuntime is destroyed.');
+    }
+    const manifestByName = new Map(
+      (options.manifest?.materials ?? []).map((m) => [m.materialName, m] as const)
+    );
+    const matHandlesByIndex = new Map<number, NanitePbrMaterialHandle>();
+    const registeredMaterials: NanitePbrMaterialHandle[] = [];
+    const resources: NaniteResourceHandle[] = [];
+    const instances: NaniteInstanceHandle[] = [];
+    const pages: ResidentPageHandle[] = [];
+    let glassInstanceCount = 0;
+
+    try {
+      // 1. Register all opaque PBR materials in parallel so resident tails download concurrently.
+      const opaqueMaterialDefs = new Map<number, (typeof options.model.primitives)[number]['material']>();
+      for (const prim of options.model.primitives) {
+        if (!prim.material.translucent && !opaqueMaterialDefs.has(prim.materialIndex)) {
+          opaqueMaterialDefs.set(prim.materialIndex, prim.material);
+        }
+      }
+      const regEntries = Array.from(opaqueMaterialDefs.entries());
+      const ntcPipelinePromise =
+        options.descriptor.ntcMode === 'sample' ? this._vis.ensureNtcResolvePipelines() : Promise.resolve();
+      const svtPoolFormat: 'bc7-bc5' | 'rgba8' =
+        options.descriptor.ntcMode === 'decode' || options.descriptor.preferCompressedTextures === false
+          ? 'rgba8'
+          : 'bc7-bc5';
+      const svtPipelinePromise = options.descriptor.svtEnabled
+        ? (async () => {
+            const svt = await this._textureBank.ensureSvtBank(svtPoolFormat);
+            await Promise.all([
+              svt.ensureFeedbackPipeline(),
+              this._vis.ensureSvtResolvePipelines(svtPoolFormat),
+            ]);
+          })()
+        : Promise.resolve();
+      if (options.descriptor.svtEnabled) {
+        await this._textureBank.ensureSvtBank(svtPoolFormat);
+      }
+      const [settled] = await Promise.all([
+        Promise.allSettled(
+          regEntries.map(async ([matIndex, matDef]) => {
+            const mSpec = manifestByName.get(matDef.name);
+            const handle = await this._textureBank.registerMaterial({
+              name: matDef.name,
+              baseColorFactor: mSpec?.baseColorFactor ?? matDef.baseColorFactor,
+              roughnessFactor: mSpec?.roughnessFactor ?? matDef.roughnessFactor,
+              metallicFactor: mSpec?.metallicFactor ?? matDef.metallicFactor,
+              doubleSided: matDef.doubleSided,
+              ...(mSpec?.albedo === undefined ? {} : { albedoMips: mSpec.albedo }),
+              ...(mSpec?.arm === undefined ? {} : { armMips: mSpec.arm }),
+              ...(mSpec?.normal === undefined ? {} : { normalMips: mSpec.normal }),
+              ...((mSpec?.fallbackAlbedoUrl ?? matDef.albedoUri)
+                ? { fallbackAlbedoUrl: mSpec?.fallbackAlbedoUrl ?? matDef.albedoUri! }
+                : {}),
+              ...((mSpec?.fallbackArmUrl ?? matDef.armUri)
+                ? { fallbackArmUrl: mSpec?.fallbackArmUrl ?? matDef.armUri! }
+                : {}),
+              ...((mSpec?.fallbackNormalUrl ?? matDef.normalUri)
+                ? { fallbackNormalUrl: mSpec?.fallbackNormalUrl ?? matDef.normalUri! }
+                : {}),
+              ...(mSpec?.ntcUrl === undefined ? {} : { ntcUrl: mSpec.ntcUrl }),
+              ...(options.descriptor.ntcMode === undefined ? {} : { ntcMode: options.descriptor.ntcMode }),
+              ...(options.descriptor.svtEnabled === undefined
+                ? {}
+                : { svtEnabled: options.descriptor.svtEnabled }),
+              ...(options.descriptor.svtHeatmapOverlay === undefined
+                ? {}
+                : { svtHeatmapOverlay: options.descriptor.svtHeatmapOverlay }),
+              ...(mSpec?.svtTileUrlTemplate === undefined
+                ? {}
+                : { svtTileUrlTemplate: mSpec.svtTileUrlTemplate }),
+              ...(mSpec?.svtImageTileUrlTemplate === undefined
+                ? {}
+                : { svtImageTileUrlTemplate: mSpec.svtImageTileUrlTemplate }),
+              ...(options.descriptor.preferCompressedTextures === undefined
+                ? {}
+                : { preferCompressed: options.descriptor.preferCompressedTextures }),
+              ...(options.descriptor.streaming === undefined
+                ? {}
+                : { streaming: options.descriptor.streaming }),
+              ...(options.descriptor.initialMaxDimension === undefined
+                ? {}
+                : { initialMaxDimension: options.descriptor.initialMaxDimension }),
+              ...(options.descriptor.targetMaxDimension === undefined
+                ? {}
+                : { targetMaxDimension: options.descriptor.targetMaxDimension }),
+              ...(options.descriptor.lodBias === undefined ? {} : { lodBias: options.descriptor.lodBias }),
+              ...(options.cacheBinding === undefined ? {} : { cacheBinding: options.cacheBinding }),
+            });
+            return { matIndex, handle };
+          })
+        ),
+        ntcPipelinePromise,
+        svtPipelinePromise,
+      ]);
+      let firstError: unknown;
+      for (const item of settled) {
+        if (item.status === 'fulfilled') {
+          matHandlesByIndex.set(item.value.matIndex, item.value.handle);
+          registeredMaterials.push(item.value.handle);
+        } else if (firstError === undefined) {
+          firstError = item.reason;
+        }
+      }
+      if (firstError !== undefined) {
+        throw firstError;
+      }
+      if (this._closed) {
+        throw new Error('NaniteUnifiedRuntime destroyed while mounting PBR model.');
+      }
+
+      // 2. Install compact clusters into NanitePagePool + register in NaniteSceneTable.
+      const pageOwner = { onPageEvicted() {} };
+      const worldSpheres: BoundingSphere[] = [];
+      let clusterCount = 0;
+      let triangleCount = 0;
+
+      for (let i = 0; i < options.model.primitives.length; i++) {
+        const prim = options.model.primitives[i]!;
+        const page = this._pool.installCompactPage(pageOwner, options.modelId * 1024 + i, prim.clusters);
+        if (page === undefined) {
+          throw new Error('NanitePagePool lacks capacity to install compact PBR primitive.');
+        }
+        pages.push(page);
+        const res = this._scene.registerResource(prim.directory);
+        resources.push(res);
+        this._scene.setPageResidency(res, 0, page.clusterSlots);
+        this._recordPickSlots(0, page.clusterSlots);
+
+        const worldMatrix = Matrix4.multiply(options.baseMatrix, prim.worldMatrix, new Matrix4());
+        const worldSphere = BoundingSphere.transform(prim.localBounds, worldMatrix, new BoundingSphere());
+        worldSpheres.push(worldSphere);
+
+        const matHandle = prim.material.translucent ? undefined : matHandlesByIndex.get(prim.materialIndex);
+        if (matHandle !== undefined) {
+          const sx = Math.hypot(worldMatrix[0]!, worldMatrix[1]!, worldMatrix[2]!);
+          const sy = Math.hypot(worldMatrix[4]!, worldMatrix[5]!, worldMatrix[6]!);
+          const sz = Math.hypot(worldMatrix[8]!, worldMatrix[9]!, worldMatrix[10]!);
+          const worldScale = Math.max(sx, sy, sz, 1e-6);
+          const invWorldMatrix = Matrix4.inverse(worldMatrix, new Matrix4());
+          if (prim.spatialBounds.length > 0) {
+            for (const sb of prim.spatialBounds) {
+              const subWorldSphere = BoundingSphere.transform(sb.sphere, worldMatrix, new BoundingSphere());
+              this._textureBank.attachMaterialBounds(matHandle, subWorldSphere, sb.texelFactor * worldScale, {
+                worldMatrix,
+                invWorldMatrix,
+                aabbMin: sb.aabbMin,
+                aabbMax: sb.aabbMax,
+                worldScale,
+              });
+            }
+          } else {
+            this._textureBank.attachMaterialBounds(matHandle, worldSphere, prim.texelFactor * worldScale);
+          }
+        }
+
+        const inst = this._scene.addInstance(res, {
+          modelMatrix: worldMatrix,
+          color: prim.material.baseColorFactor,
+          cullMode: prim.material.doubleSided ? 2 : 0,
+          blend: prim.material.translucent,
+          visible: options.visible,
+          ...(matHandle === undefined ? {} : { pbrMaterialSlot: matHandle.slot }),
+        });
+        instances.push(inst);
+        if (prim.material.translucent) {
+          glassInstanceCount++;
+        }
+        this._instanceMeta.set(inst.instanceId, {
+          component: i,
+          resolve: ({ component, page: hitPage, cluster, triangle, vertex }) =>
+            Promise.resolve({
+              kind: 'mztt',
+              modelId: options.modelId,
+              component,
+              geometry: prim.materialIndex >= 0 ? prim.materialIndex : i,
+              page: hitPage,
+              cluster,
+              triangle,
+              clusterVertex: vertex,
+            }),
+        });
+        clusterCount += prim.clusters.length;
+        triangleCount += prim.triangleCount;
+      }
+
+      if (glassInstanceCount > 0) {
+        this._visibleGlassCount += glassInstanceCount;
+      }
+      this._forceReselect = true;
+      this._feedback.markDirty();
+
+      const bounds =
+        worldSpheres.length > 0
+          ? BoundingSphere.fromBoundingSpheres(worldSpheres)
+          : BoundingSphere.transform(options.model.localBounds, options.baseMatrix, new BoundingSphere());
+
+      const runtime = this;
+      const mounted: InternalMountedPbrModel = {
+        modelId: options.modelId,
+        bounds,
+        hasGlass: glassInstanceCount > 0,
+        primitiveCount: options.model.primitives.length,
+        clusterCount,
+        triangleCount,
+        resources,
+        instances,
+        pages,
+        materials: registeredMaterials,
+        glassInstanceCount,
+        destroyed: false,
+        setVisible(visible: boolean): void {
+          if (mounted.destroyed) {
+            return;
+          }
+          for (const inst of mounted.instances) {
+            runtime._scene.setInstanceVisible(inst, visible);
+          }
+          runtime._forceReselect = true;
+          runtime._feedback.markDirty();
+        },
+        destroy(): void {
+          if (mounted.destroyed) {
+            return;
+          }
+          mounted.destroyed = true;
+          runtime._pbrModels.delete(mounted);
+          if (mounted.glassInstanceCount > 0) {
+            runtime._visibleGlassCount = Math.max(0, runtime._visibleGlassCount - mounted.glassInstanceCount);
+          }
+          for (const inst of mounted.instances) {
+            runtime._instanceMeta.delete(inst.instanceId);
+            runtime._scene.removeInstance(inst);
+          }
+          for (const res of mounted.resources) {
+            runtime._scene.unregisterResource(res);
+          }
+          for (const page of mounted.pages) {
+            runtime._clearPickSlots(page.clusterSlots);
+            runtime._pool.releasePage(page, true);
+          }
+          for (const mat of mounted.materials) {
+            runtime._textureBank.releaseMaterial(mat);
+          }
+          runtime._forceReselect = true;
+          runtime._feedback.markDirty();
+        },
+      };
+      this._pbrModels.add(mounted);
+      return mounted;
+    } catch (error) {
+      for (const inst of instances) {
+        this._instanceMeta.delete(inst.instanceId);
+        this._scene.removeInstance(inst);
+      }
+      for (const res of resources) {
+        this._scene.unregisterResource(res);
+      }
+      for (const page of pages) {
+        this._clearPickSlots(page.clusterSlots);
+        this._pool.releasePage(page, true);
+      }
+      for (const mat of registeredMaterials) {
+        this._textureBank.releaseMaterial(mat);
+      }
+      throw error;
+    }
   }
 
   get hasActiveInstances(): boolean {
@@ -833,6 +1173,11 @@ export class NaniteUnifiedRuntime {
       }
     }
     this._pool.reclaimIdleTailBanks(now);
+    if (this._textureBank.hasMaterials) {
+      this._textureBank.updateStreaming(base.positionWC, this._cullProjY, height, now, this._planes);
+      this._textureBank.pumpUploads(now);
+      this._textureBank.tickMipFade(now);
+    }
   }
 
   encode(encoder: GPUCommandEncoder): void {
@@ -840,6 +1185,7 @@ export class NaniteUnifiedRuntime {
       return;
     }
     this._detailStreamer.encodeFrameDetailInstall(encoder);
+    this._textureBank.encodeNtcDecodes(encoder);
     const base = this._baseView;
     const height = this._backend.height;
     this._scene.updateCurrentViewTransform(this._rasterView.relativeViewProjection);
@@ -1274,6 +1620,9 @@ export class NaniteUnifiedRuntime {
     }
     this._closed = true;
     this._detailStreamer.cancelAllOnDestroy();
+    for (const pbrModel of Array.from(this._pbrModels)) {
+      pbrModel.destroy();
+    }
     for (const tile of Array.from(this._tiles)) {
       await unmountNaniteTile(this._mountHost, tile, [], []);
     }
@@ -1300,6 +1649,7 @@ export class NaniteUnifiedRuntime {
     this._transformPass?.destroy();
     this._transformPass = undefined;
     this._vis.destroy();
+    this._textureBank.destroy();
     this._raster.destroy();
     this._cull.destroy();
     this._hzb.destroy();

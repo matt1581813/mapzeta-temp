@@ -116,7 +116,7 @@ fn drawCluster(@builtin(instance_index) instance: u32, @builtin(vertex_index) ve
   let inst = instances[item.y];
   let stripWordOffset = chunkBank[rec.chunkWordOffset + 7u];
   let triIdx = corner / 3u;
-  let tri = decodeStripTriangle(rec.chunkWordOffset + stripWordOffset, triCount, triIdx);
+  let tri = decodeClusterTriangle(hdr0, rec.chunkWordOffset + stripWordOffset, triCount, triIdx);
   let isGlassBin = (vertex >> 9u) >= rasterFrame.frameInfo.y * 2u;
   var styleOff = 0u;
   if (
@@ -201,7 +201,7 @@ fn drawTemporalCluster(
   let inst = instances[item.y];
   let stripWordOffset = chunkBank[rec.chunkWordOffset + 7u];
   let triIdx = corner / 3u;
-  let tri = decodeStripTriangle(rec.chunkWordOffset + stripWordOffset, triCount, triIdx);
+  let tri = decodeClusterTriangle(hdr0, rec.chunkWordOffset + stripWordOffset, triCount, triIdx);
   var styleOff = 0u;
   var styleDirty = false;
   if (

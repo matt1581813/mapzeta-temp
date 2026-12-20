@@ -62,7 +62,12 @@ import type { TemporalGeometry } from '../temporalReconstruction/TemporalGeometr
 import { NaniteLoaderGroup } from '../../resources/NaniteLoaderGroup.js';
 import { defaultAssetLoaderGroup, type AssetLoaderGroup } from '../../../shared/assets/AssetLoaderOptions.js';
 import type { NaniteUnifiedRuntime } from '../virtualGeometry/unified/NaniteUnifiedRuntime.js';
-import { createModelSnapshot, type ModelInstance, type MzttInstance } from './ModelCollectionTypes.js';
+import {
+  createModelSnapshot,
+  type ModelInstance,
+  type MzttInstance,
+  type NanitePbrInstance,
+} from './ModelCollectionTypes.js';
 import { ModelLoaderCoordinator } from './ModelLoaderCoordinator.js';
 
 /** Static glTF and streamed unified Nanite MZTT models share the Scene Worker and original surface submission. */
@@ -448,6 +453,8 @@ export class ModelCollection implements SceneGeometryWork {
     }
     const mztt: MzttInstance | undefined =
       configuration.type === 'mztt' ? { controller: new AbortController() } : undefined;
+    const nanitePbr: NanitePbrInstance | undefined =
+      configuration.type === 'nanitePbr' ? { controller: new AbortController() } : undefined;
     if (mztt !== undefined) {
       let loader = this._loaders.get(group.id);
       if (!loader) {
@@ -472,11 +479,14 @@ export class ModelCollection implements SceneGeometryWork {
       viewSlots: [],
       bounds: undefined,
       mztt,
+      ...(nanitePbr === undefined ? {} : { nanitePbr }),
     };
     this._instances.set(id, entry);
     const snapshot = createModelSnapshot(entry);
     if (mztt !== undefined) {
       mztt.work = this._loader.loadMztt(entry, mztt);
+    } else if (nanitePbr !== undefined) {
+      nanitePbr.work = this._loader.loadNanitePbr(entry, nanitePbr);
     } else {
       void this._loader.loadGltf(entry);
     }
@@ -492,6 +502,17 @@ export class ModelCollection implements SceneGeometryWork {
   configure(id: number, patch: ModelTransformPatch): ModelSnapshot {
     const entry = this._get(id);
     const next = { ...entry.configuration, ...patch };
+    if (entry.nanitePbr !== undefined) {
+      if (patch.modelMatrix !== undefined || patch.scale !== undefined) {
+        throw new TypeError('Nanite PBR placement and scale are set when adding the model.');
+      }
+      if (patch.show !== undefined) {
+        entry.nanitePbr.mounted?.setVisible(next.show);
+      }
+      entry.configuration = next;
+      entry.revision++;
+      return createModelSnapshot(entry);
+    }
     if (entry.mztt !== undefined) {
       if (patch.modelMatrix !== undefined || patch.scale !== undefined) {
         throw new TypeError('Nanite placement and scale are set when adding the model.');
@@ -547,6 +568,10 @@ export class ModelCollection implements SceneGeometryWork {
       this._commands.length = 0;
       this._drawsRevision++;
       await this._loader.retireMztt(entry.mztt).finally(() => this._loader.releaseLoader(entry.loaderId));
+    } else if (entry.nanitePbr !== undefined) {
+      this._commands.length = 0;
+      this._drawsRevision++;
+      await this._loader.retireNanitePbr(entry.nanitePbr);
     } else {
       this._loader.releaseGltf(entry);
     }
@@ -577,6 +602,10 @@ export class ModelCollection implements SceneGeometryWork {
     let hasGltfOit = false;
     for (const entry of this._instances.values()) {
       if (entry.status !== 'ready' || !entry.configuration.show) {
+        continue;
+      }
+      if (entry.nanitePbr?.mounted !== undefined) {
+        this._unifiedActive = true;
         continue;
       }
       if (entry.mztt?.residency !== undefined) {
@@ -1672,6 +1701,14 @@ export class ModelCollection implements SceneGeometryWork {
     }
   }
 
+  configureNaniteSvt(options: {
+    readonly heatmapOverlay?: boolean;
+    readonly paused?: boolean;
+    readonly clearPool?: boolean;
+  }): void {
+    this._unified?.configureSvt(options);
+  }
+
   /** Explicit inspect-only counters; ordinary frames create no diagnostics object. */
   get diagnostics() {
     let draws = 0;
@@ -1685,6 +1722,7 @@ export class ModelCollection implements SceneGeometryWork {
     const unifiedDiag = this._unified?.diagnostics;
     const poolDiag = unifiedDiag?.pool;
     const drawSample = this._unified?.drawSample;
+    const naniteTextures = this._unified?.inspectTextureDiagnostics();
     const usedBytes = (poolDiag?.usedChunks ?? 0) * 16384;
     return {
       naniteStreaming: {
@@ -1704,6 +1742,7 @@ export class ModelCollection implements SceneGeometryWork {
       models: this._instances.size,
       draws,
       ...(drawSample ? { naniteDraws: drawSample } : {}),
+      ...(naniteTextures ? { naniteTextures } : {}),
       ...(unifiedDiag === undefined ? {} : { unifiedNanite: unifiedDiag }),
       fineClusters: 0,
       fineComponents: unifiedDiag?.fineResources ?? 0,
@@ -1734,6 +1773,8 @@ export class ModelCollection implements SceneGeometryWork {
         retirement.push(
           this._loader.retireMztt(entry.mztt).finally(() => this._loader.releaseLoader(entry.loaderId))
         );
+      } else if (entry.nanitePbr !== undefined) {
+        retirement.push(this._loader.retireNanitePbr(entry.nanitePbr));
       } else {
         this._loader.releaseGltf(entry);
       }

@@ -16,6 +16,7 @@ export interface CacheBinding {
   requestOperation(options: unknown, priority?: number): ResourceOperation<Blob>;
   current(blob: Blob): Promise<boolean>;
   ticketIdentity(blob: Blob): CacheLeaseIdentity | undefined;
+  isCacheHit?(blob: Blob): boolean;
   accept(blob: Blob): void;
   reject(blob: Blob): void;
   release(blob: Blob): void;
@@ -49,6 +50,7 @@ interface Receipt {
   readonly sourceId: string;
   readonly requestId: number;
   readonly identity: CacheLeaseIdentity;
+  readonly fromCache: boolean;
   references: number;
   accepted: boolean;
   terminal: boolean;
@@ -128,6 +130,11 @@ export class CacheByteClient {
           owner._cache.active
           ? lease.shared.identity
           : undefined;
+      },
+      /** True when this borrowed payload was satisfied from persistent storage instead of HTTP. */
+      isCacheHit(blob: Blob): boolean {
+        const lease = owner._pending.get(blob);
+        return lease !== undefined && lease.shared.sourceId === sourceId && lease.shared.fromCache;
       },
       /** Begin best-effort persistence at most once per shared receipt, retaining its consumption lease. */
       accept(blob: Blob): void {
@@ -295,6 +302,7 @@ export class CacheByteClient {
           sourceId: entry.sourceId,
           requestId: entry.operation.id,
           identity: Object.freeze([this._connectionIdentity, ...result.ticketIdentity!] as const),
+          fromCache: result.fromCache === true,
           references: 0,
           accepted: false,
           terminal: false,

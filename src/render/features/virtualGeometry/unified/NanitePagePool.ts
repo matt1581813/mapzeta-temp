@@ -8,6 +8,7 @@ import {
   NANITE_CLUSTER_RECORD_WORDS,
   NANITE_INITIAL_CLUSTER_CAPACITY,
   computeBankGeometry,
+  triangleBandIndex,
 } from './NaniteLimits.js';
 import type { NaniteBankGeometry, NaniteBankGeometryOptions } from './NaniteLimits.js';
 import { NanitePageInstaller, planPageClusterPacks } from './NanitePageInstaller.js';
@@ -76,6 +77,16 @@ export interface NanitePageInstallOptions {
   readonly forceF32?: boolean;
   readonly clusterBounds?: Float32Array;
   readonly cullMode?: number;
+  readonly blend?: boolean;
+}
+
+export interface CompactClusterUpload {
+  readonly words: Uint32Array<ArrayBuffer>;
+  readonly vertexCount: number;
+  readonly triangleCount: number;
+  readonly aabbMin: readonly [number, number, number];
+  readonly aabbMax: readonly [number, number, number];
+  readonly cullMode?: 0 | 1 | 2;
   readonly blend?: boolean;
 }
 
@@ -489,6 +500,199 @@ export class NanitePagePool {
         return handles;
       },
     };
+  }
+
+  /**
+   * Directly pack and upload CPU-built compact clusters (including optional UV0 and raw triangles)
+   * into the shared 16 KiB ChunkBank pool and clusterDirectory without Meshopt transcoding.
+   */
+  installCompactPage(
+    owner: NanitePoolPageOwner,
+    pageKey: number,
+    clusters: readonly CompactClusterUpload[]
+  ): ResidentPageHandle | undefined {
+    if (this._destroyed) {
+      throw new Error('NanitePagePool is destroyed.');
+    }
+    const clusterCount = clusters.length;
+    if (clusterCount === 0) {
+      throw new RangeError('installCompactPage requires at least 1 cluster.');
+    }
+
+    // Greedily pack pre-built clusters into 16 KiB chunks (4096 u32 words each).
+    const chunkPacks: { localCluster: number; wordOffsetInChunk: number }[][] = [];
+    let currentPack: { localCluster: number; wordOffsetInChunk: number }[] = [];
+    let currentWords = 0;
+    for (let c = 0; c < clusterCount; c++) {
+      const len = clusters[c]!.words.length;
+      if (len > NANITE_CHUNK_WORDS) {
+        throw new RangeError(`Compact cluster ${c} (${len} words) exceeds 16 KiB chunk.`);
+      }
+      if (currentWords > 0 && currentWords + len > NANITE_CHUNK_WORDS) {
+        chunkPacks.push(currentPack);
+        currentPack = [];
+        currentWords = 0;
+      }
+      currentPack.push({ localCluster: c, wordOffsetInChunk: currentWords });
+      currentWords += len;
+    }
+    if (currentPack.length > 0) {
+      chunkPacks.push(currentPack);
+    }
+
+    const allocatedChunkIds: number[] = [];
+    const rollbackChunks = () => {
+      for (const chunkId of allocatedChunkIds) {
+        this._freeChunkId(chunkId);
+      }
+    };
+    for (let i = 0; i < chunkPacks.length; i++) {
+      const chunkId = this._allocateChunkLowestFirst();
+      if (chunkId === -1) {
+        rollbackChunks();
+        return undefined;
+      }
+      allocatedChunkIds.push(chunkId);
+    }
+
+    try {
+      while (this._clusterFreelist.freeCount < clusterCount) {
+        this._growClusterDirectory();
+      }
+    } catch (error) {
+      rollbackChunks();
+      throw error;
+    }
+
+    const clusterSlots = new Uint32Array(clusterCount);
+    let allocatedClusters = 0;
+    for (let c = 0; c < clusterCount; c++) {
+      const slot = this._clusterFreelist.allocateLowest();
+      if (slot === -1) {
+        for (let j = 0; j < allocatedClusters; j++) {
+          this._clusterFreelist.free(clusterSlots[j]!);
+        }
+        rollbackChunks();
+        return undefined;
+      }
+      clusterSlots[c] = slot;
+      allocatedClusters++;
+    }
+
+    let pageSlot = this._pageSlotFreelist.allocateLowest();
+    if (pageSlot === -1) {
+      this._pageSlotFreelist.grow(this._pageSlotFreelist.capacity * 2);
+      pageSlot = this._pageSlotFreelist.allocateLowest();
+    }
+
+    // Flush any pending directory growth copy synchronously via a one-shot encoder so queue writes stay ordered.
+    if (this._pendingOldDirectoryBackings.length > 0) {
+      const oldPending = this._pendingOldDirectoryBackings;
+      this._pendingOldDirectoryBackings = [];
+      const enc = this.backend.device.createCommandEncoder({ label: 'nanite compact dir grow' });
+      for (const old of oldPending) {
+        const oldBuf = old.resource.resource;
+        if (oldBuf !== undefined) {
+          enc.copyBufferToBuffer(oldBuf, 0, this._clusterDirectoryBuffer, 0, oldBuf.size);
+        }
+      }
+      this.backend.device.queue.submit([enc.finish()]);
+      const manager = this.backend.buffers!;
+      for (const old of oldPending) {
+        manager.releaseBacking(old);
+      }
+    }
+
+    const queue = this.backend.device.queue;
+    const placements: PlannedClusterPlacement[] = new Array(clusterCount);
+    const dirRecordBuf = new ArrayBuffer(NANITE_CLUSTER_RECORD_WORDS * 4);
+    const dirFloats = new Float32Array(dirRecordBuf);
+    const dirWords = new Uint32Array(dirRecordBuf);
+    const chunkScratch = new Uint32Array(NANITE_CHUNK_WORDS);
+
+    for (let chunkIdx = 0; chunkIdx < chunkPacks.length; chunkIdx++) {
+      const pack = chunkPacks[chunkIdx]!;
+      const chunkId = allocatedChunkIds[chunkIdx]!;
+      const bank = Math.floor(chunkId / this.geometry.chunksPerBank);
+      const localChunk = chunkId % this.geometry.chunksPerBank;
+      const chunkBaseWord = localChunk * NANITE_CHUNK_WORDS;
+      const bankBuf = this._banks[bank]!.buffer;
+      let usedChunkWords = 0;
+      for (const item of pack) {
+        const cl = clusters[item.localCluster]!;
+        chunkScratch.set(cl.words, item.wordOffsetInChunk);
+        usedChunkWords = Math.max(usedChunkWords, item.wordOffsetInChunk + cl.words.length);
+
+        const absWordOffset = chunkBaseWord + item.wordOffsetInChunk;
+        const normalWordOffset = cl.words[6]!;
+        const stripWordOffset = cl.words[7]!;
+        placements[item.localCluster] = {
+          localCluster: item.localCluster,
+          bank,
+          chunkId,
+          chunkWordOffset: absWordOffset,
+          normalWordOffset,
+          stripWordOffset,
+          indexDataWords: cl.triangleCount,
+          totalWords: cl.words.length,
+          forceF32: true,
+          hasIndices: true,
+          vertexCount: cl.vertexCount,
+          triangleCount: cl.triangleCount,
+        };
+
+        const cullMode = cl.cullMode ?? 0;
+        const blendBit = cl.blend === true ? 1 : 0;
+        const band = triangleBandIndex(cl.triangleCount);
+        const packedBankCounts =
+          ((bank & 0xff) |
+            ((cl.triangleCount & 0xff) << 8) |
+            ((cullMode & 0x3) << 16) |
+            (blendBit << 18) |
+            ((band & 0x3) << 19)) >>>
+          0;
+        dirFloats[0] = cl.aabbMin[0];
+        dirFloats[1] = cl.aabbMin[1];
+        dirFloats[2] = cl.aabbMin[2];
+        dirWords[3] = absWordOffset >>> 0;
+        dirFloats[4] = cl.aabbMax[0];
+        dirFloats[5] = cl.aabbMax[1];
+        dirFloats[6] = cl.aabbMax[2];
+        dirWords[7] = packedBankCounts;
+        dirWords[8] = pageSlot >>> 0;
+        dirWords[9] = item.localCluster >>> 0;
+        dirWords[10] = 0;
+        dirWords[11] = 0;
+        queue.writeBuffer(
+          this._clusterDirectoryBuffer,
+          clusterSlots[item.localCluster]! * NANITE_CLUSTER_RECORD_WORDS * 4,
+          dirWords
+        );
+      }
+      queue.writeBuffer(bankBuf, chunkBaseWord * 4, chunkScratch.subarray(0, usedChunkWords));
+    }
+
+    const handle: ResidentPageHandle = {
+      owner,
+      pageKey,
+      pageSlot,
+      chunkIds: Uint32Array.from(allocatedChunkIds),
+      clusterSlots,
+      clusters: placements,
+      byteLength: chunkPacks.length * NANITE_CHUNK_BYTES,
+      forceF32: true,
+      pinCount: 1,
+    };
+    this._pages[pageSlot] = {
+      handle,
+      lruPrev: -1,
+      lruNext: -1,
+      inLru: false,
+      lastTouchedEpoch: this._currentEpoch > 0 ? this._currentEpoch : -1,
+    };
+    this._residentPageCount++;
+    this.directoryRevision++;
+    return handle;
   }
 
   pinPage(handle: ResidentPageHandle): void {

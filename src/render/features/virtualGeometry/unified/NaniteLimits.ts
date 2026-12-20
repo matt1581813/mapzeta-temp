@@ -16,6 +16,8 @@ export const NANITE_MAX_POSITION_BITS = 21;
 export const NANITE_MAX_NORMAL_BITS = 16;
 export const NANITE_P21_MASK = 0x1fffff;
 export const NANITE_CLUSTER_FLAG_F32_POS = 1;
+export const NANITE_CLUSTER_FLAG_HAS_UV0 = 2;
+export const NANITE_CLUSTER_FLAG_RAW_TRIS = 4;
 
 export const NANITE_TRIANGLE_BANDS = [32, 64, 128] as const;
 export const NANITE_BANDS_PER_MODE = NANITE_TRIANGLE_BANDS.length;
@@ -380,9 +382,19 @@ export function packClusterHeaderWord0(
 }
 
 /** Pack per-axis position quantization bit widths and their sum into cluster header word 5. */
-export function packPosBits(bx: number, by: number, bz: number): number {
+export function packPosBits(bx: number, by: number, bz: number, uvWordOffset = 0): number {
+  if (!Number.isInteger(uvWordOffset) || uvWordOffset < 0 || uvWordOffset > 0x7ff) {
+    throw new RangeError('Cluster uvWordOffset must be an integer in 0..2047.');
+  }
   const sum = bx + by + bz;
-  return ((bx & 0x1f) | ((by & 0x1f) << 5) | ((bz & 0x1f) << 10) | ((sum & 0x3f) << 15)) >>> 0;
+  return (
+    ((bx & 0x1f) |
+      ((by & 0x1f) << 5) |
+      ((bz & 0x1f) << 10) |
+      ((sum & 0x3f) << 15) |
+      ((uvWordOffset & 0x7ff) << 21)) >>>
+    0
+  );
 }
 
 /** Unpack [bx, by, bz, sumPosBits] from cluster header word 5. */
@@ -393,6 +405,204 @@ export function unpackPosBits(packed: number): [number, number, number, number] 
   const bz = (u >>> 10) & 0x1f;
   const sum = (u >>> 15) & 0x3f;
   return [bx, by, bz, sum];
+}
+
+/** Unpack the 11-bit cluster-relative UV0 header word offset from header word 5 (0..2047). */
+export function unpackUvWordOffset(packed: number): number {
+  return ((packed >>> 0) >>> 21) & 0x7ff;
+}
+
+/** Encode a unit xyz normal into octahedral quantized coordinates matching `decodeOctNormal`. */
+export function encodeOctNormal(nx: number, ny: number, nz: number, normBits: number): [number, number] {
+  if (normBits <= 0) {
+    return [0, 0];
+  }
+  const len = Math.hypot(nx, ny, nz);
+  let x = len > 1e-8 ? nx / len : 0;
+  let y = len > 1e-8 ? ny / len : 0;
+  let z = len > 1e-8 ? nz / len : 1;
+  const l1 = Math.abs(x) + Math.abs(y) + Math.abs(z);
+  x /= l1;
+  y /= l1;
+  z /= l1;
+  if (z < 0) {
+    const ox = (1 - Math.abs(y)) * (x >= 0 ? 1 : -1);
+    const oy = (1 - Math.abs(x)) * (y >= 0 ? 1 : -1);
+    x = ox;
+    y = oy;
+  }
+  const mask = (1 << normBits) - 1;
+  const qx = Math.min(mask, Math.max(0, Math.round((x * 0.5 + 0.5) * mask)));
+  const qy = Math.min(mask, Math.max(0, Math.round((y * 0.5 + 0.5) * mask)));
+  return [qx, qy];
+}
+
+export interface CompactTexturedClusterInput {
+  readonly positions: Float32Array;
+  readonly normals: Float32Array;
+  readonly uvs?: Float32Array | undefined;
+  readonly indices: Uint16Array | Uint32Array;
+  readonly normBits?: number;
+}
+
+export interface PackedCompactCluster {
+  readonly words: Uint32Array<ArrayBuffer>;
+  readonly vertexCount: number;
+  readonly triangleCount: number;
+  readonly uvWordOffset: number;
+  readonly aabbMin: readonly [number, number, number];
+  readonly aabbMax: readonly [number, number, number];
+}
+
+/**
+ * Pack one <=256-vertex, <=128-triangle cluster directly into the unified 16 KiB ChunkBank ABI
+ * (F32 positions, bit-packed octahedral normals, 1-word raw triangle tuples, and optional 16-bit local-range UV0).
+ */
+export function packCompactTexturedCluster(input: CompactTexturedClusterInput): PackedCompactCluster {
+  const vertexCount = Math.floor(input.positions.length / 3);
+  const triangleCount = Math.floor(input.indices.length / 3);
+  if (vertexCount < 1 || vertexCount > 256) {
+    throw new RangeError(`Compact cluster vertexCount (${vertexCount}) must be in 1..256.`);
+  }
+  if (triangleCount < 1 || triangleCount > 128) {
+    throw new RangeError(`Compact cluster triangleCount (${triangleCount}) must be in 1..128.`);
+  }
+  const normBits = input.normBits ?? 10;
+  if (!Number.isInteger(normBits) || normBits < 0 || normBits > NANITE_MAX_NORMAL_BITS) {
+    throw new RangeError(`Compact cluster normBits (${normBits}) must be in 0..${NANITE_MAX_NORMAL_BITS}.`);
+  }
+  const hasUv = input.uvs !== undefined && input.uvs.length >= vertexCount * 2;
+  const posWords = vertexCount * 3;
+  const normalWordOffset = NANITE_CLUSTER_HEADER_WORDS + posWords;
+  const normWords = Math.ceil((vertexCount * normBits * 2) / 32);
+  const stripWordOffset = normalWordOffset + normWords;
+  const triWords = triangleCount;
+  const uvWordOffset = hasUv ? stripWordOffset + triWords : 0;
+  const uvWords = hasUv ? 4 + vertexCount : 0;
+  const totalWords = stripWordOffset + triWords + uvWords;
+  if (totalWords > NANITE_CHUNK_WORDS) {
+    throw new RangeError(`Compact cluster (${totalWords} words) exceeds 16 KiB chunk capacity.`);
+  }
+  if (uvWordOffset > 0x7ff) {
+    throw new RangeError(`Compact cluster uvWordOffset (${uvWordOffset}) exceeds 11-bit header field.`);
+  }
+
+  const buffer = new ArrayBuffer(totalWords * 4);
+  const words = new Uint32Array(buffer);
+  const floats = new Float32Array(buffer);
+  const flags =
+    NANITE_CLUSTER_FLAG_F32_POS | NANITE_CLUSTER_FLAG_RAW_TRIS | (hasUv ? NANITE_CLUSTER_FLAG_HAS_UV0 : 0);
+
+  words[0] = packClusterHeaderWord0(vertexCount, triangleCount, flags, normBits);
+  words[1] = 0;
+  words[2] = 0;
+  words[3] = 0;
+  floats[4] = 1;
+  words[5] = packPosBits(0, 0, 0, uvWordOffset);
+  words[6] = normalWordOffset;
+  words[7] = stripWordOffset;
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+
+  for (let v = 0; v < vertexCount; v++) {
+    const px = input.positions[v * 3]!;
+    const py = input.positions[v * 3 + 1]!;
+    const pz = input.positions[v * 3 + 2]!;
+    floats[NANITE_CLUSTER_HEADER_WORDS + v * 3] = px;
+    floats[NANITE_CLUSTER_HEADER_WORDS + v * 3 + 1] = py;
+    floats[NANITE_CLUSTER_HEADER_WORDS + v * 3 + 2] = pz;
+    if (px < minX) {
+      minX = px;
+    }
+    if (py < minY) {
+      minY = py;
+    }
+    if (pz < minZ) {
+      minZ = pz;
+    }
+    if (px > maxX) {
+      maxX = px;
+    }
+    if (py > maxY) {
+      maxY = py;
+    }
+    if (pz > maxZ) {
+      maxZ = pz;
+    }
+
+    if (normBits > 0) {
+      const nx = input.normals[v * 3] ?? 0;
+      const ny = input.normals[v * 3 + 1] ?? 0;
+      const nz = input.normals[v * 3 + 2] ?? 1;
+      const [qx, qy] = encodeOctNormal(nx, ny, nz, normBits);
+      const bitBase = v * normBits * 2;
+      writeBitField(words, normalWordOffset, bitBase, normBits, qx);
+      writeBitField(words, normalWordOffset, bitBase + normBits, normBits, qy);
+    }
+  }
+
+  for (let t = 0; t < triangleCount; t++) {
+    const i0 = input.indices[t * 3]!;
+    const i1 = input.indices[t * 3 + 1]!;
+    const i2 = input.indices[t * 3 + 2]!;
+    if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount) {
+      throw new RangeError('Compact cluster triangle index out of vertex bounds.');
+    }
+    words[stripWordOffset + t] = ((i0 & 0xff) | ((i1 & 0xff) << 8) | ((i2 & 0xff) << 16)) >>> 0;
+  }
+
+  if (hasUv) {
+    const uvs = input.uvs!;
+    let minU = Infinity;
+    let minV = Infinity;
+    let maxU = -Infinity;
+    let maxV = -Infinity;
+    for (let v = 0; v < vertexCount; v++) {
+      const u = uvs[v * 2]!;
+      const vv = uvs[v * 2 + 1]!;
+      if (u < minU) {
+        minU = u;
+      }
+      if (vv < minV) {
+        minV = vv;
+      }
+      if (u > maxU) {
+        maxU = u;
+      }
+      if (vv > maxV) {
+        maxV = vv;
+      }
+    }
+    const spanU = maxU - minU;
+    const spanV = maxV - minV;
+    const scaleU = spanU > 1e-9 ? spanU / 65535 : 0;
+    const scaleV = spanV > 1e-9 ? spanV / 65535 : 0;
+    const invSpanU = spanU > 1e-9 ? 65535 / spanU : 0;
+    const invSpanV = spanV > 1e-9 ? 65535 / spanV : 0;
+    floats[uvWordOffset] = minU;
+    floats[uvWordOffset + 1] = minV;
+    floats[uvWordOffset + 2] = scaleU;
+    floats[uvWordOffset + 3] = scaleV;
+    for (let v = 0; v < vertexCount; v++) {
+      const qu = Math.min(65535, Math.max(0, Math.round((uvs[v * 2]! - minU) * invSpanU)));
+      const qv = Math.min(65535, Math.max(0, Math.round((uvs[v * 2 + 1]! - minV) * invSpanV)));
+      words[uvWordOffset + 4 + v] = (qu | (qv << 16)) >>> 0;
+    }
+  }
+
+  return {
+    words,
+    vertexCount,
+    triangleCount,
+    uvWordOffset,
+    aabbMin: [minX, minY, minZ],
+    aabbMax: [maxX, maxY, maxZ],
+  };
 }
 
 /** Read an unsigned bit field (width in 0..24) across 32-bit words without shift >= 32 UB. */

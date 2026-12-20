@@ -106,7 +106,7 @@ const serviceStatFields = new Set(['outstandingLeases', 'pendingLeaseRequests', 
 const scopeStatFields = new Set(['sourceId']);
 const invalidationFields = new Set(['applied', 'deleted', 'physicalComplete']);
 const revisionFields = new Set([...invalidationFields, 'status']);
-const borrowedFields = new Set(['blob', 'requestId', 'tracked', 'ticketIdentity']);
+const borrowedFields = new Set(['blob', 'requestId', 'tracked', 'ticketIdentity', 'fromCache']);
 const allStatFields = new Set([...statFields, ...serviceStatFields, ...scopeStatFields]);
 const identityEpochFields = [0, 2, 3, 4, 5] as const;
 
@@ -283,6 +283,9 @@ function _borrowed(id: number, value: unknown): CacheBorrowedResult {
   if (!(raw.blob instanceof Blob) || raw.requestId !== id || typeof raw.tracked !== 'boolean') {
     throw new TypeError('Invalid resource cache result lease.');
   }
+  if (raw.fromCache !== undefined && typeof raw.fromCache !== 'boolean') {
+    throw new TypeError('Invalid resource cache hit flag.');
+  }
   if (raw.tracked) {
     const identity = raw.ticketIdentity;
     if (
@@ -301,12 +304,18 @@ function _borrowed(id: number, value: unknown): CacheBorrowedResult {
       requestId: id,
       tracked: true,
       ticketIdentity: Object.freeze(identity) as unknown as CacheTicketIdentity,
+      ...(raw.fromCache === undefined ? {} : { fromCache: raw.fromCache }),
     };
   }
   if (raw.ticketIdentity !== undefined) {
     throw new TypeError('Untracked cache response cannot claim a ticket identity.');
   }
-  return { blob: raw.blob, requestId: id, tracked: false };
+  return {
+    blob: raw.blob,
+    requestId: id,
+    tracked: false,
+    ...(raw.fromCache === undefined ? {} : { fromCache: raw.fromCache }),
+  };
 }
 /**
  * @param value Received native fence outcome.

@@ -171,4 +171,5 @@ export interface CacheBorrowedResult {
   readonly requestId: number;
   readonly tracked: boolean;
   readonly ticketIdentity?: CacheTicketIdentity;
+  readonly fromCache?: boolean;
 }

@@ -57,6 +57,7 @@ export interface NaniteInstanceStyleState {
   readonly hasFeatureTransform?: boolean;
   readonly hasExplodeTransform?: boolean;
   readonly hasDynNodeBounds?: boolean;
+  readonly pbrMaterialSlot?: number;
 }
 
 export interface NaniteInstanceCreateOptions {
@@ -65,6 +66,7 @@ export interface NaniteInstanceCreateOptions {
   readonly cullMode?: 0 | 1 | 2;
   readonly blend?: boolean;
   readonly visible?: boolean;
+  readonly pbrMaterialSlot?: number;
 }
 
 export interface NaniteSceneFlushTransaction {
@@ -149,6 +151,7 @@ interface InternalInstance extends NaniteInstanceHandle {
   hasFeatureTransform: boolean;
   hasExplodeTransform: boolean;
   hasDynNodeBounds: boolean;
+  pbrMaterialSlot: number;
   activeIndex: number;
   visible: boolean;
   alive: boolean;
@@ -930,9 +933,16 @@ export class NaniteSceneTable {
     instF[instBase + 9] = anchorLow[1];
     instF[instBase + 10] = anchorLow[2];
     instF[instBase + 11] = anchorLow[3];
+    const pbrMaterialSlot =
+      options.pbrMaterialSlot !== undefined && options.pbrMaterialSlot >= 0
+        ? options.pbrMaterialSlot & 0xffff
+        : -1;
     instW[instBase + 12] = transform.slot;
     instW[instBase + 13] = cullMode;
-    instW[instBase + 14] = options.blend ? 1 : 0;
+    instW[instBase + 14] = (
+      (options.blend ? 1 : 0) |
+      (pbrMaterialSlot >= 0 ? 128 | ((pbrMaterialSlot & 0xffff) << 16) : 0)
+    ) >>> 0;
     instW[instBase + 15] = 0;
     this._instancesBuf.markDirty(instBase, instBase + NANITE_INSTANCE_RECORD_WORDS);
 
@@ -955,6 +965,7 @@ export class NaniteSceneTable {
       hasFeatureTransform: false,
       hasExplodeTransform: false,
       hasDynNodeBounds: false,
+      pbrMaterialSlot,
       anchorHigh,
       anchorLow,
       rotCols: [m[0]!, m[1]!, m[2]!, m[4]!, m[5]!, m[6]!, m[8]!, m[9]!, m[10]!],
@@ -1092,6 +1103,13 @@ export class NaniteSceneTable {
       cullChanged = true;
       routeChanged = true;
     }
+    if (state.pbrMaterialSlot !== undefined) {
+      const nextSlot = state.pbrMaterialSlot >= 0 ? state.pbrMaterialSlot & 0xffff : -1;
+      if (inst.pbrMaterialSlot !== nextSlot) {
+        inst.pbrMaterialSlot = nextSlot;
+        recordChanged = true;
+      }
+    }
 
     if (recordChanged) {
       const base = inst.instanceId * NANITE_INSTANCE_RECORD_WORDS;
@@ -1104,7 +1122,8 @@ export class NaniteSceneTable {
         (inst.mixedTranslucent ? 8 : 0) |
         (inst.hasOutline ? 16 : 0) |
         (inst.hasOutlineXray ? 32 : 0) |
-        (inst.hasFeatureTransform ? 64 : 0)
+        (inst.hasFeatureTransform ? 64 : 0) |
+        (inst.pbrMaterialSlot >= 0 ? 128 | ((inst.pbrMaterialSlot & 0xffff) << 16) : 0)
       ) >>> 0;
       w[base + 15] = inst.featureMapWordOffset >>> 0;
       this._instancesBuf.markDirty(base + 13, base + 16);

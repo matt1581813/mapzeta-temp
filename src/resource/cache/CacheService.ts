@@ -215,7 +215,13 @@ export class CacheService {
         return { blob, requestId, tracked: false };
       }
       this._leases.set(requestId, { blob, binding, sourceId, controller });
-      return { blob, requestId, tracked: true, ticketIdentity: binding.ticketIdentity(blob)! };
+      return {
+        blob,
+        requestId,
+        tracked: true,
+        ticketIdentity: binding.ticketIdentity(blob)!,
+        fromCache: binding.isCacheHit(blob),
+      };
     } finally {
       this._requests.delete(controller);
     }

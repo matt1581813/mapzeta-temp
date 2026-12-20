@@ -294,9 +294,12 @@ export class CameraDrag {
     Cartesian3.normalize(p0, p0);
     Cartesian3.normalize(p1, p1);
     const dot = Cartesian3.dot(p0, p1);
-    Cartesian3.cross(p0, p1, this._axis);
-    if (dot < 1 && !Cartesian3.equalsEpsilon(this._axis, Cartesian3.ZERO, CesiumMath.EPSILON14)) {
-      camera.rotateForInput(this._axis, Math.acos(dot));
+    // Avoid Float64 1 - cos(theta) catastrophic cancellation near theta -> 0 (which dropped <10cm / <6px drags on Earth).
+    Cartesian3.subtract(p1, p0, this._b);
+    Cartesian3.cross(p0, this._b, this._axis);
+    const sinAngle = Cartesian3.magnitude(this._axis);
+    if (sinAngle > CesiumMath.EPSILON14) {
+      camera.rotateForInput(this._axis, Math.atan2(sinAngle, dot));
     }
   }
   /**
@@ -360,6 +363,8 @@ export class CameraDrag {
       Cartesian3.normalize(b, b);
     }
     const dot = Cartesian3.dot(a, b);
-    return dot < 1 ? Math.acos(dot) : 0;
+    Cartesian3.subtract(b, a, this._b);
+    Cartesian3.cross(a, this._b, this._axis);
+    return Math.atan2(Cartesian3.magnitude(this._axis), dot);
   }
 }

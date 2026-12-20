@@ -94,6 +94,14 @@ fn decodeStripTriangle(stripBase: u32, triCount: u32, triangle: u32) -> vec3u {
   return result;
 }
 
+fn decodeClusterTriangle(hdr0: u32, stripBase: u32, triCount: u32, triangle: u32) -> vec3u {
+  if (((hdr0 >> 17u) & 4u) != 0u) {
+    let packed = chunkBank[stripBase + triangle];
+    return vec3u(packed & 0xffu, (packed >> 8u) & 0xffu, (packed >> 16u) & 0xffu);
+  }
+  return decodeStripTriangle(stripBase, triCount, triangle);
+}
+
 fn readLocalPosition(clusterWord: u32, hdr0: u32, localVertex: u32) -> vec3f {
   if (((hdr0 >> 17u) & 1u) != 0u) {
     let posBase = clusterWord + 8u + localVertex * 3u;

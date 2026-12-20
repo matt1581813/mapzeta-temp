@@ -329,6 +329,9 @@ export class SceneWorkerRuntime {
         if (command.type === 'resetAntiAliasingHistory') {
           this._environment?.resetAntiAliasingHistory();
         }
+        if (command.type === 'configureNaniteSvt') {
+          this._models?.configureNaniteSvt(command.options);
+        }
         if (command.type === 'tickClock') {
           this._scene!.advanceClock();
         }

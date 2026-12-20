@@ -24,6 +24,15 @@ import {
   NANITE_RELAXED_TILE_RETIRE_DELAY_MS,
 } from '../virtualGeometry/unified/NaniteLimits.js';
 import { NaniteUnifiedRuntime } from '../virtualGeometry/unified/NaniteUnifiedRuntime.js';
+import {
+  buildCompactNanitePbrModel,
+  unpackGltfContainer,
+} from '../virtualGeometry/unified/textures/NanitePbrMeshBuilder.js';
+import {
+  readNanitePbrTextureManifest,
+  type NanitePbrTextureManifest,
+} from '../../../shared/nanite/NanitePbrMaterial.js';
+import type { CacheBinding } from '../../resources/CacheByteClient.js';
 import type { NativeRootPrimitive } from '../virtualGeometry/NativeRootPrimitive.js';
 import { encodePositionHighLow } from '../../gpu/coordinates/encodePositionHighLow.js';
 import type { GltfStyleController } from './GltfStyleController.js';
@@ -36,6 +45,7 @@ import {
   type ModelInstance,
   type ModelPlacement,
   type MzttInstance,
+  type NanitePbrInstance,
   type TemporalPreparation,
 } from './ModelCollectionTypes.js';
 
@@ -97,11 +107,7 @@ export class ModelLoaderCoordinator {
     }
   }
 
-  async loadMztt(
-    entry: ModelInstance,
-    owner: MzttInstance,
-    retirement?: Promise<unknown>
-  ): Promise<void> {
+  async loadMztt(entry: ModelInstance, owner: MzttInstance, retirement?: Promise<unknown>): Promise<void> {
     const host = this._host;
     const { source, mztt } = entry.configuration;
     const signal = owner.controller.signal;
@@ -272,6 +278,156 @@ export class ModelLoaderCoordinator {
     owner.unsubscribe?.();
     await owner.residency?.destroy();
     await owner.work;
+  }
+
+  /**
+   * Load a glTF/GLB asset into the unified Nanite VisBuffer pipeline with compact UV clusters
+   * and progressive BC7/BC5 or RGBA8 PBR textures via NaniteTextureBank.
+   */
+  async loadNanitePbr(entry: ModelInstance, owner: NanitePbrInstance): Promise<void> {
+    const host = this._host;
+    const { source, nanitePbr } = entry.configuration;
+    const signal = owner.controller.signal;
+    const cacheBinding: CacheBinding | undefined =
+      source.cache !== undefined && host.cache !== undefined ? host.cache.binding(source.cache) : undefined;
+
+    const fetchBuffer = async (url: string): Promise<ArrayBuffer> => {
+      if (cacheBinding !== undefined) {
+        const op = cacheBinding.requestOperation({ url, signal }, 5);
+        const blob = await op.promise;
+        try {
+          const buf = await blob.arrayBuffer();
+          cacheBinding.accept(blob);
+          return buf;
+        } catch (error) {
+          cacheBinding.reject(blob);
+          throw error;
+        } finally {
+          cacheBinding.release(blob);
+        }
+      }
+      const op = host.resources.fetch({ url, responseType: 'arraybuffer', signal }, 5);
+      const res = (await op.promise) as ArrayBuffer | Blob | { readonly blob: Blob };
+      if (res instanceof ArrayBuffer) {
+        return res;
+      }
+      const blob = res instanceof Blob ? res : res.blob;
+      return await blob.arrayBuffer();
+    };
+
+    try {
+      // Overlap NaniteUnifiedRuntime GPU pipeline initialization with glTF/manifest network fetches!
+      const runtimePromise: Promise<NaniteUnifiedRuntime> =
+        host.unified !== undefined
+          ? Promise.resolve(host.unified)
+          : (host.unifiedPreparing ??= NaniteUnifiedRuntime.create(
+              host.backend,
+              host.resources,
+              host.outlineGroups
+            )
+              .then((rt) => {
+                host.unified = rt;
+                return rt;
+              })
+              .catch((error) => {
+                host.unifiedPreparing = undefined;
+                throw error;
+              }));
+
+      const resolvedUrl = host.resources.resolveRequest(readFetchOperation({ url: source.url }).request).url;
+      const manifestPromise: Promise<NanitePbrTextureManifest | undefined> =
+        nanitePbr?.textureManifestUrl !== undefined
+          ? (async () => {
+              const manifestUrl = host.resources.resolveRequest(
+                readFetchOperation({ url: nanitePbr.textureManifestUrl! }).request
+              ).url;
+              const manifestBytes = await fetchBuffer(manifestUrl);
+              signal.throwIfAborted();
+              const manifestJson: unknown = JSON.parse(
+                new TextDecoder('utf-8', { fatal: true }).decode(manifestBytes)
+              );
+              return readNanitePbrTextureManifest(manifestJson, manifestUrl);
+            })()
+          : Promise.resolve(undefined);
+
+      const gltfBytes = await fetchBuffer(resolvedUrl);
+      signal.throwIfAborted();
+
+      const { json, bin, externalBufferUris } = unpackGltfContainer(gltfBytes);
+      const [resolvedBuffers, manifest] = await Promise.all([
+        Promise.all(
+          externalBufferUris.map(async (uri, i) => {
+            if (uri === undefined) {
+              if (bin === undefined) {
+                throw new Error(`glTF buffer ${i} missing URI and GLB BIN chunk.`);
+              }
+              return bin;
+            }
+            const bufUrl = new URL(uri, resolvedUrl).href;
+            const bytes = await fetchBuffer(bufUrl);
+            signal.throwIfAborted();
+            return new Uint8Array(bytes);
+          })
+        ),
+        manifestPromise,
+      ]);
+      signal.throwIfAborted();
+
+      const built = buildCompactNanitePbrModel(json, resolvedBuffers, resolvedUrl);
+      signal.throwIfAborted();
+      if (host.instances.get(entry.id) !== entry) {
+        return;
+      }
+
+      const runtime = await runtimePromise;
+      signal.throwIfAborted();
+      if (host.instances.get(entry.id) !== entry) {
+        return;
+      }
+      runtime.setColorScale(host.colorScale);
+
+      const hasGlass = built.primitives.some((p) => p.material.translucent);
+      if (hasGlass) {
+        await host.ensureGlassOit(true);
+        signal.throwIfAborted();
+      }
+
+      const baseMatrix = Matrix4.fromArray(entry.configuration.modelMatrix as number[]);
+      Matrix4.multiplyByUniformScale(baseMatrix, entry.configuration.scale, baseMatrix);
+      Matrix4.multiply(baseMatrix, GLTF_TO_LOCAL, baseMatrix);
+
+      const mounted = await runtime.mountPbrModel({
+        modelId: entry.id,
+        model: built,
+        baseMatrix,
+        descriptor: nanitePbr ?? {},
+        ...(manifest === undefined ? {} : { manifest }),
+        ...(cacheBinding === undefined ? {} : { cacheBinding }),
+        visible: entry.configuration.show,
+      });
+      if (signal.aborted || host.instances.get(entry.id) !== entry) {
+        mounted.destroy();
+        return;
+      }
+      owner.mounted = mounted;
+      entry.bounds = mounted.bounds;
+      host.registerGeometryWork();
+      host.bumpDrawsRevision();
+      entry.status = 'ready';
+      entry.revision++;
+      host.notify(createModelSnapshot(entry));
+    } catch (error) {
+      if (!signal.aborted && host.instances.get(entry.id) === entry) {
+        this.fail(entry, error);
+      }
+    }
+  }
+
+  async retireNanitePbr(owner: NanitePbrInstance): Promise<void> {
+    owner.controller.abort();
+    owner.mounted?.destroy();
+    owner.mounted = undefined;
+    await owner.work?.catch(() => undefined);
   }
 
   /** Fetch/CPU preparation are real resource jobs; each async return can cross explicit cancellation or Scene teardown. */
@@ -755,11 +911,7 @@ export class ModelLoaderCoordinator {
       owner.releaseDraw(record);
       return;
     }
-    record.pipeline = host.program!.temporalPipeline(
-      draw.data.doubleSided,
-      draw.mirrored,
-      host.colorFormat
-    );
+    record.pipeline = host.program!.temporalPipeline(draw.data.doubleSided, draw.mirrored, host.colorFormat);
     record.materialToken = draw.materialToken;
     pending.record = record;
     if (host.temporal === owner) {

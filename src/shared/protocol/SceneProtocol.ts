@@ -10,6 +10,7 @@ import {
 import type { WeatherSnapshot } from '../weather/WeatherTypes.js';
 import { readAssetLoaderSlots, type AssetLoaderGroup } from '../assets/AssetLoaderOptions.js';
 import { NATIVE_STREAMING_GEOMETRY_MAX_BYTES } from '../nanite/NativeProfileLimits.js';
+import type { NanitePbrTextureDiagnostics, NaniteSvtControlOptions } from '../nanite/NanitePbrMaterial.js';
 import { readFrameTaskOperation, readWorkerTaskModules } from './FrameTaskProtocol.js';
 import type { FrameTaskOperation, WorkerTaskModuleRegistration } from './FrameTaskProtocol.js';
 import { readClockState } from './ClockProtocol.js';
@@ -176,7 +177,8 @@ export type SceneOperation =
   | { readonly type: 'configureAntiAliasing'; readonly configuration: AntiAliasingSnapshot }
   | { readonly type: 'resetAntiAliasingHistory' }
   | { readonly type: 'resize'; readonly width: number; readonly height: number; readonly pixelRatio?: number }
-  | { readonly type: 'inspect'; readonly naniteDraws?: boolean }
+  | { readonly type: 'inspect'; readonly naniteDraws?: boolean; readonly naniteTextures?: boolean }
+  | { readonly type: 'configureNaniteSvt'; readonly options: NaniteSvtControlOptions }
   | { readonly type: 'destroy' }
   | { readonly type: 'configureRenderLoop'; readonly configuration: RenderLoopConfiguration }
   | { readonly type: 'configureClock'; readonly configuration: ClockConfiguration }
@@ -380,6 +382,7 @@ export interface SceneSnapshot {
           readonly indexUsedBytes: number;
         };
         readonly naniteDraws?: NaniteDrawSample;
+        readonly naniteTextures?: NanitePbrTextureDiagnostics;
         readonly fineClusters?: number;
         readonly fineComponents?: number;
         readonly glassFineClusters?: number;
@@ -490,6 +493,14 @@ export function readSceneMessage(value: unknown): SceneMessage {
     case 'inspect':
       if (record.naniteDraws !== undefined && typeof record.naniteDraws !== 'boolean') {
         throw new TypeError('Invalid Nanite draw sample option');
+      }
+      if (record.naniteTextures !== undefined && typeof record.naniteTextures !== 'boolean') {
+        throw new TypeError('Invalid Nanite texture sample option');
+      }
+      break;
+    case 'configureNaniteSvt':
+      if (typeof record.options !== 'object' || record.options === null) {
+        throw new TypeError('Invalid Nanite SVT options');
       }
       break;
     case 'destroy':

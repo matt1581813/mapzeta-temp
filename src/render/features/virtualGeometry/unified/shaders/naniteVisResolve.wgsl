@@ -14,6 +14,8 @@ struct VisResolveFrame {
   viewport: vec4f,
   // x: batchGroup, y: transformStride, z: maxTilesPerBatch, w: widthPx | (heightPx << 16)
   info: vec4u,
+  invCurrRelativeVP: mat4x4f,
+  enuUp: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> vf: VisResolveFrame;
@@ -124,7 +126,7 @@ fn resolveVisColor(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let hdr0 = readBankWord3(localBank, rec.chunkWordOffset);
   let triCount = (hdr0 >> 9u) & 0xffu;
   let stripWordOffset = readBankWord3(localBank, rec.chunkWordOffset + 7u);
-  let tri = decodeStripTriangle3(localBank, rec.chunkWordOffset + stripWordOffset, triCount, triIdx);
+  let tri = decodeClusterTriangle3(localBank, hdr0, rec.chunkWordOffset + stripWordOffset, triCount, triIdx);
 
   let p0 = readLocalPosition3(localBank, rec.chunkWordOffset, hdr0, tri.x);
   let p1 = readLocalPosition3(localBank, rec.chunkWordOffset, hdr0, tri.y);
@@ -173,7 +175,7 @@ fn resolveVisTemporal(@builtin(position) pos: vec4f) -> ResolveTemporalOutput {
   let hdr0 = readBankWord3(localBank, rec.chunkWordOffset);
   let triCount = (hdr0 >> 9u) & 0xffu;
   let stripWordOffset = readBankWord3(localBank, rec.chunkWordOffset + 7u);
-  let tri = decodeStripTriangle3(localBank, rec.chunkWordOffset + stripWordOffset, triCount, triIdx);
+  let tri = decodeClusterTriangle3(localBank, hdr0, rec.chunkWordOffset + stripWordOffset, triCount, triIdx);
 
   let p0 = readLocalPosition3(localBank, rec.chunkWordOffset, hdr0, tri.x);
   let p1 = readLocalPosition3(localBank, rec.chunkWordOffset, hdr0, tri.y);
