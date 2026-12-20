@@ -118,10 +118,10 @@ export class LocalCloudRenderer {
 
   private _width = 0;
   private _height = 0;
-  private _halfColorTex: GPUTexture | undefined;
-  private _halfDistTex: GPUTexture | undefined;
-  private _halfColorView: GPUTextureView | undefined;
-  private _halfDistView: GPUTextureView | undefined;
+  private _marchColorTex: GPUTexture | undefined;
+  private _marchDistTex: GPUTexture | undefined;
+  private _marchColorView: GPUTextureView | undefined;
+  private _marchDistView: GPUTextureView | undefined;
   private _historyTex: [GPUTexture, GPUTexture] | undefined;
   private _historyDistTex: [GPUTexture, GPUTexture] | undefined;
   private _historyViews: [GPUTextureView, GPUTextureView] | undefined;
@@ -467,6 +467,16 @@ export class LocalCloudRenderer {
           visibility: GPUShaderStage.FRAGMENT,
           texture: { sampleType: 'float', viewDimension: '3d' },
         },
+        {
+          binding: 11,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: 'float', viewDimension: '2d' },
+        },
+        {
+          binding: 12,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: 'float', viewDimension: '3d' },
+        },
       ],
     });
     const atmoOutLayout = device.createBindGroupLayout({
@@ -534,7 +544,8 @@ export class LocalCloudRenderer {
       bindGroupLayouts: [sharedLayout, materialLayout],
     });
     const resolvePipeLayout = device.createPipelineLayout({
-      bindGroupLayouts: [sharedLayout, materialLayout, resolveGroupLayout],
+      // Resolve reads only group 2. Including the 13 material textures would require 17 fragment slots.
+      bindGroupLayouts: [sharedLayout, null, resolveGroupLayout],
     });
     const compositePipeLayout = device.createPipelineLayout({
       bindGroupLayouts: [sharedLayout, materialLayout, compositeGroupLayout],
@@ -618,6 +629,8 @@ export class LocalCloudRenderer {
         { binding: 8, resource: blueNoiseTex.createView() },
         { binding: 9, resource: field.columns },
         { binding: 10, resource: field.lighting },
+        { binding: 11, resource: field.columnsFar },
+        { binding: 12, resource: field.lightingFar },
       ],
     });
     const atmoOutGroup = device.createBindGroup({
@@ -657,11 +670,11 @@ export class LocalCloudRenderer {
   }
 
   private _ensureTargets(width: number, height: number): void {
-    if (this._width === width && this._height === height && this._halfColorTex) {
+    if (this._width === width && this._height === height && this._marchColorTex) {
       return;
     }
-    this._halfColorTex?.destroy();
-    this._halfDistTex?.destroy();
+    this._marchColorTex?.destroy();
+    this._marchDistTex?.destroy();
     this._historyTex?.[0].destroy();
     this._historyTex?.[1].destroy();
     this._historyDistTex?.[0].destroy();
@@ -669,19 +682,16 @@ export class LocalCloudRenderer {
 
     this._width = width;
     this._height = height;
-    // 2x1 diagonal half-res checkerboard (50% pixels per frame, full spatial coverage every 2 frames).
-    const hW = Math.max(1, Math.ceil(width / 2));
-    const hH = Math.max(1, height);
 
-    this._halfColorTex = this._device.createTexture({
-      label: 'lcHalfColor',
-      size: [hW, hH],
+    this._marchColorTex = this._device.createTexture({
+      label: 'lcMarchColor',
+      size: [width, height],
       format: 'rgba16float',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
-    this._halfDistTex = this._device.createTexture({
-      label: 'lcHalfDist',
-      size: [hW, hH],
+    this._marchDistTex = this._device.createTexture({
+      label: 'lcMarchDist',
+      size: [width, height],
       format: 'r32float',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
@@ -712,14 +722,14 @@ export class LocalCloudRenderer {
     this._historyTex = [h0, h1];
     this._historyDistTex = [hd0, hd1];
 
-    const hColorView = this._halfColorTex.createView();
-    const hDistView = this._halfDistTex.createView();
+    const hColorView = this._marchColorTex.createView();
+    const hDistView = this._marchDistTex.createView();
     const h0View = h0.createView();
     const h1View = h1.createView();
     const hd0View = hd0.createView();
     const hd1View = hd1.createView();
-    this._halfColorView = hColorView;
-    this._halfDistView = hDistView;
+    this._marchColorView = hColorView;
+    this._marchDistView = hDistView;
     this._historyViews = [h0View, h1View];
     this._historyDistViews = [hd0View, hd1View];
 
@@ -772,10 +782,6 @@ export class LocalCloudRenderer {
       return;
     }
     this._ensureTargets(width, height);
-    const qW = Math.max(1, Math.ceil(width / 2));
-    const qH = Math.max(1, height);
-    const checkerPhase = this._frameIndex & 1;
-
     const aspect = width / Math.max(1, height);
     const tanHalfFovY = Math.tan(camera.fovYRad * 0.5);
     const tanHalfFovX = tanHalfFovY * aspect;
@@ -858,9 +864,14 @@ export class LocalCloudRenderer {
     d.set([camera.forward[0], camera.forward[1], camera.forward[2], camera.altitudeMetres], 8);
     d.set([camera.localUp[0], camera.localUp[1], camera.localUp[2], this._frameIndex], 12);
     d.set([camera.localEast[0], camera.localEast[1], camera.localEast[2], simTimeSec], 16);
-    d.set([camera.localNorth[0], camera.localNorth[1], camera.localNorth[2], checkerPhase], 20);
+    d.set([camera.localNorth[0], camera.localNorth[1], camera.localNorth[2], 0], 20);
     d.set([width, height, 1 / width, 1 / height], 24);
-    d.set([qW, qH, checkerPhase, 1], 28);
+    // Byte 112. Use the same spherical limb in the LUT, march, TAA and composite.
+    const altitude = camera.altitudeMetres;
+    const radius = km.bottomRadius * 1000;
+    const tangent = Math.sqrt(altitude * (2 * radius + altitude));
+    const historyScale = this._cutPending ? 1 : d[59]! / lutRadScale;
+    d.set([-tangent / (radius + altitude), tangent, (2 * tanHalfFovY) / height, historyScale], 28);
 
     d.set(this._prevRight, 32);
     d.set(this._prevUp, 36);
@@ -888,7 +899,7 @@ export class LocalCloudRenderer {
     d.set([light.sunColor[0], light.sunColor[1], light.sunColor[2], 0.00465], 72);
     d.set([light.moonDirection[0], light.moonDirection[1], light.moonDirection[2], light.moonIlluminanceLux], 76);
     d.set([light.moonColor[0], light.moonColor[1], light.moonColor[2], 1.0], 80);
-    d.set([settings.groundAlbedo[0], settings.groundAlbedo[1], settings.groundAlbedo[2], 0], 84);
+    d.set(settings.groundAlbedo, 84);
 
     d.set(
       [
@@ -906,6 +917,7 @@ export class LocalCloudRenderer {
 
     if (settings !== this._packedSettings) {
       const defaults = defaultLocalCloudSettings;
+      d[87] = settings.weatherSeed ?? defaults.weatherSeed;
       d[108] = settings.frontStrength ?? defaults.frontStrength;
       d[109] = ((settings.frontAngleDeg ?? defaults.frontAngleDeg) * Math.PI) / 180;
       d[110] = settings.convectionIntensity ?? defaults.convectionIntensity;
@@ -945,19 +957,19 @@ export class LocalCloudRenderer {
       pass.end();
     }
 
-    // 2. 2x1 diagonal half-res local volumetric cloud march
+    // 2. One volume ray per output pixel
     {
       const pass = enc.beginRenderPass({
         label: 'lcCloudMarchPass',
         colorAttachments: [
           {
-            view: this._halfColorView!,
+            view: this._marchColorView!,
             loadOp: 'clear',
             storeOp: 'store',
             clearValue: { r: 0, g: 0, b: 0, a: 0 },
           },
           {
-            view: this._halfDistView!,
+            view: this._marchDistView!,
             loadOp: 'clear',
             storeOp: 'store',
             clearValue: { r: -1, g: 0, b: 0, a: 0 },
@@ -972,7 +984,7 @@ export class LocalCloudRenderer {
       pass.end();
     }
 
-    // 3. Full-res 2x1 checkerboard temporal resolve + history depth ping-pong
+    // 3. Full-resolution temporal resolve with paired colour and distance history
     const dstIdx = this._historyIdx;
     {
       const pass = enc.beginRenderPass({
@@ -995,7 +1007,6 @@ export class LocalCloudRenderer {
       });
       pass.setPipeline(this._resolvePipe);
       pass.setBindGroup(0, this._sharedGroup);
-      pass.setBindGroup(1, this._materialGroup);
       pass.setBindGroup(2, this._resolveGroups![dstIdx]!);
       pass.draw(3);
       pass.end();
@@ -1035,7 +1046,7 @@ export class LocalCloudRenderer {
     this._lastSubmitMeta = {
       frameIndex: this._frameIndex,
       submitSeq: this._submitSeq,
-      checkerPhase,
+      checkerPhase: 0, // Retained for capture scripts. Every pixel is sampled.
       cutApplied: this._cutPending,
       cutReason: this._cutPending ? this._cutReason : 'none',
     };
@@ -1087,8 +1098,8 @@ export class LocalCloudRenderer {
       return;
     }
     this._destroyed = true;
-    this._halfColorTex?.destroy();
-    this._halfDistTex?.destroy();
+    this._marchColorTex?.destroy();
+    this._marchDistTex?.destroy();
     this._historyTex?.[0].destroy();
     this._historyTex?.[1].destroy();
     this._historyDistTex?.[0].destroy();

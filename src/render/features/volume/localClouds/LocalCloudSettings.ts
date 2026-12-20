@@ -14,6 +14,8 @@ export type LocalCloudPresetId =
 export interface LocalCloudSettings {
   /** AllWeatherJS master cloud cover control in [0, 1] (~0.42 fair, ~0.62 cloud bank, ~0.88 overcast). */
   readonly coverage: number;
+  /** Initial phase of the advected field, integer 0..65535. Omitted patches inherit the seed (default 8495). */
+  readonly weatherSeed?: number;
   /** Frontal band amplitude [0,1], independent of total coverage. Default 0.25. */
   readonly frontStrength?: number;
   /** Band normal clockwise from north, in degrees. Default 130. */
@@ -42,7 +44,7 @@ export interface LocalCloudSettings {
   readonly detailStrength: number;
   /** Nominal density sampling budget (32..128), rescaled by path length. */
   readonly marchSteps: number;
-  /** Directional optical-depth taps per cache voxel (2..6). */
+  /** Directional tap pairs per cache voxel (2..6). The view shader traces its own solar ray. */
   readonly lightSteps: number;
   /** Manual exposure EV bias applied on top of MapZeta AgX auto-exposure. */
   readonly exposureBiasEv: number;
@@ -52,6 +54,7 @@ export interface LocalCloudSettings {
 
 export const defaultLocalCloudSettings: Required<LocalCloudSettings> = Object.freeze({
   coverage: 0.62,
+  weatherSeed: 8495,
   frontStrength: 0.25,
   frontAngleDeg: 130,
   convectionIntensity: 0.55,
@@ -74,6 +77,7 @@ export const defaultLocalCloudSettings: Required<LocalCloudSettings> = Object.fr
 export const localCloudPresets: Readonly<Record<LocalCloudPresetId, Partial<LocalCloudSettings>>> =
   Object.freeze({
     fair: Object.freeze({
+      weatherSeed: 39843,
       coverage: 0.44,
       frontStrength: 0.05,
       frontAngleDeg: 65,
@@ -86,6 +90,7 @@ export const localCloudPresets: Readonly<Record<LocalCloudPresetId, Partial<Loca
       rainfall: 0.0,
     }),
     cloudBank: Object.freeze({
+      weatherSeed: 26122,
       coverage: 0.66,
       frontStrength: 0.38,
       frontAngleDeg: 134,
@@ -98,6 +103,7 @@ export const localCloudPresets: Readonly<Record<LocalCloudPresetId, Partial<Loca
       rainfall: 0.0,
     }),
     evening: Object.freeze({
+      weatherSeed: 61310,
       coverage: 0.62,
       frontStrength: 0.18,
       frontAngleDeg: 112,
@@ -110,6 +116,7 @@ export const localCloudPresets: Readonly<Record<LocalCloudPresetId, Partial<Loca
       rainfall: 0.0,
     }),
     weatherFront: Object.freeze({
+      weatherSeed: 2492,
       coverage: 0.56,
       frontStrength: 1,
       frontAngleDeg: 130,
@@ -122,6 +129,7 @@ export const localCloudPresets: Readonly<Record<LocalCloudPresetId, Partial<Loca
       rainfall: 0.0,
     }),
     congestus: Object.freeze({
+      weatherSeed: 3584,
       coverage: 0.54,
       frontStrength: 0,
       frontAngleDeg: 35,
@@ -134,6 +142,7 @@ export const localCloudPresets: Readonly<Record<LocalCloudPresetId, Partial<Loca
       rainfall: 0.0,
     }),
     overcast: Object.freeze({
+      weatherSeed: 44544,
       coverage: 0.88,
       frontStrength: 0,
       frontAngleDeg: 90,
@@ -175,6 +184,7 @@ export function normalizeLocalCloudSettings(
   const defaults = defaultLocalCloudSettings;
   const angle = clampFinite(patch.frontAngleDeg, base.frontAngleDeg ?? defaults.frontAngleDeg, -3600, 3600);
   return Object.freeze({
+    weatherSeed: Math.round(clampFinite(patch.weatherSeed, base.weatherSeed ?? defaults.weatherSeed, 0, 65535)),
     coverage: clampFinite(patch.coverage, base.coverage, 0.0, 1.0),
     frontStrength: clampFinite(patch.frontStrength, base.frontStrength ?? defaults.frontStrength, 0, 1),
     frontAngleDeg: ((angle % 360) + 360) % 360,

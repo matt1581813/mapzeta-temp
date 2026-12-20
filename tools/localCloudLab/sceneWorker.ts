@@ -131,7 +131,18 @@ async function replyToStep(
   owner: LocalCloudRenderer,
   query: Promise<LocalCloudTiming> | undefined
 ): Promise<void> {
-  const snapshot = { id, meta: owner.lastSubmitMeta, camera, sun, simTimeSec };
+  const snapshot = {
+    id,
+    meta: owner.lastSubmitMeta,
+    camera,
+    sun,
+    settings,
+    simTimeSec,
+    adapter: adapterDesc,
+    width: canvas!.width,
+    height: canvas!.height,
+    manualStepMode,
+  };
   try {
     const timing = query ? await query : null;
     if (owner.timestampsSupported && timing?.frameIndex !== snapshot.meta.frameIndex) {
@@ -355,6 +366,10 @@ self.addEventListener('message', (ev: MessageEvent) => {
       }
       break;
     case 'stepFrame':
+      // Hold and enqueue in one message so an already scheduled tick consumes the capture.
+      if (msg.hold === true) {
+        manualStepMode = true;
+      }
       pendingSteps.push({
         id: msg.id,
         camera: msg.camera,

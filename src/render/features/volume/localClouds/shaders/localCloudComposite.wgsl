@@ -91,15 +91,11 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
   let dir = lcPixelDir(pos.xy);
   let camUp = lc.localUp.xyz;
   let hCamKm = max(0.0, lc.camForward.w * 0.001);
-  let rBotKm = lc.planet.x * 0.001;
-  let rCamKm = rBotKm + hCamKm;
+  let ray = lcViewRay(dir);
   let dirMu = dot(camUp, dir);
-  let horizonMu = -sqrt(max(0.0, hCamKm * (2.0 * rBotKm + hCamKm))) / rCamKm;
-  let pxRad = lc.viewport.w * lc.camUp.w * 2.0;
-  let horizonAa = max(1.5e-4, pxRad * 0.75);
-  let skyBlend = smoothstep(-horizonAa, horizonAa, dirMu - horizonMu);
-  let gndRoots = lcSphereRoots(dir, 0.0);
-  let hitsGround = gndRoots.x > 0.0;
+  let horizonMu = lc.rayInfo.x;
+  let pxRad = lc.rayInfo.z;
+  let skyBlend = ray.sky;
 
   let expGain = max(1e-6, lc.ozoneExtinction.w * lc.ozoneProfile.w);
   let hasSun = lc.sunDirLux.w > 0.0;
@@ -196,8 +192,7 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
 
   var groundRgb = vec3f(0.0);
   if (skyBlend < 0.999) {
-    let tangentDistM = sqrt(max(1.0, lc.camForward.w * (2.0 * lc.planet.x + lc.camForward.w)));
-    let gDist = select(tangentDistM, gndRoots.x, hitsGround);
+    let gDist = select(lc.rayInfo.y, ray.ground, ray.ground > 0.0);
     let hitPos = dir * gDist;
     let r0 = lc.planet.x + lc.camForward.w;
     let gndUp = normalize(camUp + hitPos * (1.0 / r0));
@@ -229,7 +224,16 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
           let hShAlt = lcHeightAt(shPos);
           let hSh = (hShAlt - baseAlt) / max(1.0, depthAlt);
           if (hSh >= 0.0 && hSh <= 1.0) {
-            shTau += lcMacroDensityOnly(shPos, hSh, footRef) * dsM * absorb;
+            let en = lcHorizontal(shPos);
+            let weights = lcFieldWeights(en);
+            var rho = 0.0;
+            if (weights.y < 1.0) {
+              rho = lcMacroDensityOnly(shPos, hSh, footRef);
+            }
+            if (weights.y > 0.0) {
+              rho = mix(rho, lcReadLight(en, hSh, weights.x).a, weights.y);
+            }
+            shTau += rho * dsM * absorb;
           }
         }
       }
@@ -247,8 +251,7 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
       gndIrrMoon = (moonT * max(0.0, muM) + skyI) * lc.moonColor.rgb * lc.moonDirLux.w;
     }
 
-    // P1-3: Band-limited mipmapped ocean surface with huge-scale aperiodic domain warp + analytical Gerstner swells
-    // + unresolved-variance roughness transfer + low-frequency overhead cloud reflection!
+    // Filter the projected wave footprint and transfer unresolved slopes into GGX variance.
     let horizScale = max(0.5, lc.cloudGeom.z);
     let worldE = lc.cloudAnchor.x * horizScale + dot(hitPos, lc.localEast.xyz);
     let worldN = lc.cloudAnchor.y * horizScale + dot(hitPos, lc.localNorth.xyz);
@@ -277,8 +280,9 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
     let lod1 = clamp(log2(max(1.0, groundFootM * (128.0 / 197.0) * 0.85)), 0.0, 7.0);
     let lod2 = clamp(log2(max(1.0, groundFootM * (128.0 / 67.0) * 0.85)), 0.0, 7.0);
     let aa0 = 1.0 - smoothstep(2.5, 6.0, lod0);
-    let aa1 = 1.0 - smoothstep(2.0, 5.5, lod1);
-    let aa2 = 1.0 - smoothstep(1.5, 4.8, lod2);
+    // At grazing angles the two samples cannot resolve all short crests along the major axis.
+    let aa1 = (1.0 - smoothstep(2.0, 5.5, lod1)) * (1.0 - 0.45 * smoothstep(2.0, 10.0, longAxis));
+    let aa2 = (1.0 - smoothstep(1.5, 4.8, lod2)) * (1.0 - 0.70 * smoothstep(0.8, 4.0, longAxis));
 
     let wUv0 = vec2f(pW.x * 0.94 + pW.y * 0.34, -pW.x * 0.34 + pW.y * 0.94) * (1.0 / 610.0) + vec2f(simT * 0.009, -simT * 0.006);
     let wUv1 = vec2f(pW.x * 0.59 - pW.y * 0.81, pW.x * 0.81 + pW.y * 0.59) * (1.0 / 197.0) + vec2f(-simT * 0.017, simT * 0.013);
@@ -333,36 +337,31 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
         gndUp + (lc.localEast.xyz * lowSwell.x + lc.localNorth.xyz * lowSwell.y) * (0.28 * waveAmp)
       );
       let mirror = reflect(dir, macroWaterN);
-      let b = lc.planet.x * max(0.035, dot(gndUp, mirror));
+      let b = lc.planet.x * max(0.0, dot(gndUp, mirror));
       let midAlt = lc.cloudGeom.x + 0.32 * lc.cloudGeom.y;
       let c = midAlt * (2.0 * lc.planet.x + midAlt);
       let travel = c / (sqrt(b * b + c) + b);
-      let reflPos = hitPos + mirror * travel;
-      let grid = lcGridPos(reflPos);
-      let cacheW = lcCacheWeight(grid);
-      let uvCloud = grid / LC_GRID;
-      var coverSmooth = 0.0;
-      var visibility = 0.5;
-      if (cacheW > 0.0) {
-        let column = textureSampleLevel(lcColumns, lcClampLinear, uvCloud, 0.0);
-        let lighting = textureSampleLevel(lcLighting, lcClampLinear, vec3f(uvCloud, column.w), 0.0);
-        // Combine column optical depth with the multi-kilometre blurred sky-gap ring to emulate rough-water footprint blur.
-        coverSmooth = mix(1.0 - exp(-column.x * 0.22), 1.0 - lighting.z, 0.58);
-        visibility = 0.55 * lighting.z + 0.45 / (1.0 + lighting.x * 0.25);
+      let en = lcHorizontal(hitPos + mirror * travel);
+      let weights = lcFieldWeights(en);
+      let fade = weights.y * (1.0 - smoothstep(18000.0, 68000.0, travel + gDist));
+      if (fade > 0.0) {
+        // Integrate a narrow rough-water footprint along the projected reflection ray.
+        let span = lcHorizontal(mirror) * min(1350.0, 0.035 * travel + 0.5 * groundFootM);
+        let column = lcReadColumn(en, weights.x);
+        let left = lcReadColumn(en - span, lcFieldWeights(en - span).x);
+        let right = lcReadColumn(en + span, lcFieldWeights(en + span).x);
+        let tau = 0.5 * column.x + 0.25 * (left.x + right.x);
+        let h = (0.5 * column.x * column.w + 0.25 * (left.x * left.w + right.x * right.w)) / max(0.0001, tau);
+        let lighting = lcReadLight(en, h, weights.x);
+        let cover = mix(1.0 - exp(-0.22 * tau), 1.0 - lighting.z, 0.48);
+        let km = (lc.cloudGeom.x + h * lc.cloudGeom.y) * 0.001;
+        let skyI = lcSampleSkyIrradiance(km, muS);
+        let beam = lcSampleTransmittance(km, muS) * max(0.0, muS);
+        let diffuse = 0.16 + 0.24 * lighting.z + 0.12 / (1.0 + 0.18 * lighting.y);
+        let incident = skyI * diffuse + beam * (0.22 / (1.0 + 0.25 * lighting.x));
+        let reflected = incident * lc.sunColor.rgb * (lc.sunDirLux.w * MZ_INV_PI);
+        skyRefl = mix(skyRefl, reflected, 0.48 * reflectW * fade * cover);
       }
-      let fade = 1.0 - smoothstep(18000.0, 68000.0, travel + gDist);
-      if (cacheW < 1.0 && fade > 0.0) {
-        let blurFoot = max(650.0, (travel * 0.065 + groundFootM) / horizScale);
-        let rho = lcMacroDensityOnly(reflPos, 0.32, blurFoot);
-        let farTau = rho * lc.cloudGeom.y * lcCloudExtinctionCoeff() * 0.36;
-        let farCover = 1.0 - exp(-farTau * 0.24);
-        coverSmooth = mix(farCover, coverSmooth, cacheW);
-        visibility = mix(1.0 / (1.0 + 0.32 * farTau), visibility, cacheW);
-      }
-      let skyI = lcSampleSkyIrradiance(midAlt * 0.001, muS);
-      let incident = skyI * (0.16 + 0.34 * visibility) + sunT * max(0.0, muS) * visibility * 0.22;
-      let reflected = incident * lc.sunColor.rgb * (lc.sunDirLux.w * MZ_INV_PI);
-      skyRefl = mix(skyRefl, reflected, 0.48 * reflectW * fade * clamp(coverSmooth, 0.0, 1.0));
     }
     waterL += skyRefl * fresnel * (1.0 - 0.42 * aerialW);
 
@@ -398,29 +397,20 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
 
   let bgRgb = mix(groundRgb, skyRgb, skyBlend);
 
+  // Scene contract before exposure: Resolve.rgb * lutRadScale is premultiplied HDR
+  // including aerial perspective. A = 1 - T. Paired R32F is ray distance in metres
+  // (-1 for clear). Terrain/water can consume these plus the two column/light
+  // cascades independently of the lab background, glint gate and display mapping.
   let cldNorm = textureLoad(lcResolvedCloudTex, vec2i(pos.xy), 0);
   let cldRgb = max(vec3f(0.0), cldNorm.rgb * lc.mieExtinction.w);
   let residual = 1.0 - clamp(cldNorm.a, 0.0, 1.0);
-  let cldTrans = residual * smoothstep(0.003, 0.016, residual);
+  let skyOnly = ray.s0.x > lc.rayInfo.y && skyBlend < 1.0;
+  let denseT = residual * smoothstep(0.003, 0.025, residual);
+  let cldTrans = select(denseT * smoothstep(0.003, 0.016, denseT), residual, skyOnly);
   let cldAlpha = 1.0 - cldTrans;
-  var hdr = bgRgb * cldTrans + cldRgb * (cldAlpha / max(0.00001, cldNorm.a));
-
-  // Suppress the additional forward lobe through optically thick paths.
-  if (nearSunCone && any(sunCenterT > vec3f(1e-5)) && cldAlpha > 0.0 && cldTrans > 0.30) {
-    let thinEnv = cldAlpha * cldTrans * smoothstep(0.30, 0.75, cldTrans);
-    let burnScale = mix(0.012, 0.034, sunLowFactor);
-    let burnCore = 1.0 / pow(1.0 + sunAngOut / burnScale, 2.30);
-    let haloArg = sunLimbAng / mix(0.048, 0.115, sunLowFactor);
-    let burnHalo = (1.0 / pow(1.0 + haloArg * haloArg, 1.28)) * sunConeFade;
-    let coreTint = mix(vec3f(1.0), mix(vec3f(1.18, 1.10, 0.02), vec3f(1.46, 0.50, 0.03), smoothstep(0.006, 0.034, sunAngOut)), sunLowFactor);
-    let haloTint = mix(vec3f(0.98, 1.0, 1.04), vec3f(1.46, 0.34, 0.18), sunLowFactor);
-    let sunIrrC = sunCenterT * lc.sunColor.rgb * lc.sunDirLux.w;
-    let burnGain = 1.0 + 0.25 * min(1.15, boundaryHaze);
-    hdr += sunIrrC * thinEnv * burnGain * (
-      coreTint * (burnCore * mix(0.12, 0.38, sunLowFactor)) +
-      haloTint * (burnHalo * mix(0.02, 0.08, sunLowFactor))
-    );
-  }
+  // Past the tangent only the sky fraction was marched. Preserve the water fraction.
+  let limb = groundRgb * (1.0 - skyBlend) + skyRgb * max(0.0, skyBlend - cldAlpha);
+  let hdr = select(bgRgb * cldTrans, limb, skyOnly) + cldRgb * (cldAlpha / max(0.00001, cldNorm.a));
 
   let exposed = max(vec3f(0.0), hdr * expGain);
   let tonemapped = lcTonemapAgxPunchy(exposed);

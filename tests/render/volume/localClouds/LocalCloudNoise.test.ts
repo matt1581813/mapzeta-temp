@@ -37,11 +37,19 @@ test('64x64 toroidal Void-and-Cluster Blue Noise has uniform [0..255] histogram 
   const bn = buildLocalBlueNoise64();
   assert.equal(bn.byteLength, LOCAL_CLOUD_BLUE_NOISE_SIZE * LOCAL_CLOUD_BLUE_NOISE_SIZE * 4);
   const sum = [0, 0, 0, 0];
+  const bins = Array.from({ length: 4 }, () => new Uint16Array(256));
   const total = LOCAL_CLOUD_BLUE_NOISE_SIZE * LOCAL_CLOUD_BLUE_NOISE_SIZE;
   for (let i = 0; i < bn.length; i += 4) {
-    for (let c = 0; c < 4; c++) sum[c]! += bn[i + c]!;
+    for (let c = 0; c < 4; c++) {
+      const value = bn[i + c]!;
+      sum[c]! += value;
+      bins[c]![value]! += 1;
+    }
   }
   for (let c = 0; c < 4; c++) {
+    for (let value = 0; value < 256; value++) {
+      assert.equal(bins[c]![value], 16, 'channel ' + c + ', value ' + value);
+    }
     const mean = sum[c]! / total;
     assert.ok(mean > 125 && mean < 130, `expected channel ${c} mean ~127.5, got ${mean}`);
   }
@@ -78,4 +86,33 @@ test('Weather organization remains independent of coverage and wraps its bearing
   assert.equal(changed.convectionIntensity, 1);
   assert.equal(changed.stratiformBias, 0);
   assert.equal(normalizeLocalCloudSettings({ frontStrength: NaN }, front).frontStrength, 1);
+});
+
+test('Preset weather seeds are distinct and inherited independently of organization', () => {
+  const presets = Object.values(localCloudPresets);
+  const seeds = new Set<number>();
+  for (const preset of presets) {
+    const base = normalizeLocalCloudSettings(preset);
+    const seed = base.weatherSeed;
+    assert.ok(seed !== undefined && Number.isInteger(seed) && seed >= 0 && seed <= 65535);
+    assert.equal(seed, preset.weatherSeed);
+    seeds.add(seed);
+    const changed = normalizeLocalCloudSettings(
+      { frontStrength: 0.67, frontAngleDeg: -47, convectionIntensity: 0.41, stratiformBias: 0.71 },
+      base
+    );
+    assert.equal(changed.weatherSeed, seed);
+    assert.deepEqual(normalizeLocalCloudSettings({ weatherSeed: 27 }, base), { ...base, weatherSeed: 27 });
+  }
+  assert.equal(seeds.size, presets.length);
+});
+
+test('A weather seed rounds and clamps independently, retaining a valid base for nonfinite input', () => {
+  const base = normalizeLocalCloudSettings({ weatherSeed: 197.6 });
+  assert.equal(base.weatherSeed, 198);
+  assert.equal(normalizeLocalCloudSettings({ weatherSeed: NaN }, base).weatherSeed, 198);
+  assert.equal(normalizeLocalCloudSettings({ weatherSeed: Infinity }, base).weatherSeed, 198);
+  assert.equal(normalizeLocalCloudSettings({ weatherSeed: -1 }, base).weatherSeed, 0);
+  assert.equal(normalizeLocalCloudSettings({ weatherSeed: 65536 }).weatherSeed, 65535);
+  assert.equal(normalizeLocalCloudSettings({ coverage: 0.7 }).weatherSeed, defaultLocalCloudSettings.weatherSeed);
 });

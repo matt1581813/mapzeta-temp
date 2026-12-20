@@ -3,7 +3,9 @@ import {
   type LocalCloudPresetId,
   type LocalCloudSettings,
 } from '../../src/render/features/volume/localClouds/LocalCloudSettings.js';
+import type { LocalCloudTiming } from '../../src/render/features/volume/localClouds/LocalCloudRenderer.js';
 
+let latestMetrics: LocalCloudTiming | null = null;
 const stage = document.getElementById('stage') as HTMLCanvasElement;
 const hud = document.getElementById('hud') as HTMLDivElement;
 const panel = document.getElementById('panel') as HTMLDivElement;
@@ -53,6 +55,7 @@ worker.addEventListener('message', (ev: MessageEvent) => {
     hud.textContent = `LocalCloud | Native Atmo + AllWeatherJS | ${m.adapter} | startup ${m.startupMs.toFixed(0)}ms`;
   } else if (m.type === 'telemetry') {
     const t = m.timing;
+    latestMetrics = t.frameIndex < 0 ? null : t;
     hud.textContent = t.frameIndex < 0
       ? 'LocalCloud | GPU timing unavailable'
       : `LocalCloud | ${m.width}×${m.height} | GPU #${t.frameIndex} | field ${t.fieldMs.toFixed(2)}ms · ` +
@@ -68,6 +71,7 @@ worker.addEventListener('message', (ev: MessageEvent) => {
       return;
     }
     if (m.meta && m.type === 'ack') {
+      latestMetrics = m.timing;
       hud.textContent = m.timing
         ? `LocalCloud | GPU #${m.meta.frameIndex} | field ${m.timing.fieldMs.toFixed(2)}ms · ` +
           `march ${m.timing.cloudMarchMs.toFixed(2)}ms · total ${m.timing.totalMs.toFixed(2)}ms`
@@ -188,7 +192,9 @@ bindSlider('sEv', 'vEv', (v) => v.toFixed(1), (v) => {
 
 declare global {
   interface Window {
+    __localCloudLab: Window['localCloudLab'];
     localCloudLab: {
+      getMetrics: () => LocalCloudTiming | null;
       ready: () => Promise<unknown>;
       setSettings: (patch: Partial<LocalCloudSettings>) => Promise<unknown>;
       setPreset: (preset: LocalCloudPresetId) => Promise<unknown>;
@@ -196,7 +202,9 @@ declare global {
       setSun: (sun: Partial<typeof curSun>, cut?: boolean) => Promise<unknown>;
       setTimeSec: (timeSec: number, paused?: boolean, cut?: boolean) => Promise<unknown>;
       setManualStepMode: (enabled: boolean) => Promise<unknown>;
-      stepFrame: (opts: {
+      /** With no arguments, hold the submitted frame and its timing until setManualStepMode(false). */
+      stepFrame: (opts?: {
+        hold?: boolean;
         camera?: Partial<typeof curCamera>;
         sun?: Partial<typeof curSun>;
         timeSec?: number;
@@ -224,11 +232,13 @@ window.localCloudLab = {
   },
   setTimeSec: (timeSec, paused = true, cut = false) => callWorker({ type: 'setTimeSec', timeSec, paused, cut }),
   setManualStepMode: (enabled) => callWorker({ type: 'setManualStepMode', enabled }),
-  stepFrame: (opts) => {
+  stepFrame: (opts = { hold: true }) => {
     if (opts.camera) curCamera = { ...curCamera, ...opts.camera };
     if (opts.sun) curSun = { ...curSun, ...opts.sun };
     return callWorker({ type: 'stepFrame', ...opts, camera: opts.camera ? curCamera : undefined, sun: opts.sun ? curSun : undefined });
   },
   waitFrames: (count = 16) => callWorker({ type: 'waitFrames', count }),
   inspect: () => callWorker({ type: 'inspect' }),
+  getMetrics: () => latestMetrics,
 };
+window.__localCloudLab = window.localCloudLab;

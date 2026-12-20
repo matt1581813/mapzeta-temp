@@ -68,10 +68,7 @@ fn lcSkyViewMain(@builtin(global_invocation_id) id: vec3u) {
     return;
   }
   let uv = vec2f(id.xy) / vec2f(size - vec2u(1u));
-  let hKm = max(0.0, lc.camForward.w * 0.001);
-  let rBot = lc.planet.x * 0.001;
-  let r0 = rBot + hKm;
-  let horizon = -sqrt(max(0.0, hKm * (2.0 * rBot + hKm))) / r0;
+  let horizon = lc.rayInfo.x;
   let halfH = size.y / 2u;
   let isSkyRow = id.y >= halfH;
   var mu: f32;
