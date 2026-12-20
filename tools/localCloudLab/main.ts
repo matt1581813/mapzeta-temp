@@ -22,7 +22,10 @@ const worker = new Worker('/build/sceneWorker.js', { type: 'module' });
 const offscreen = stage.transferControlToOffscreen();
 
 let nextId = 1;
-const pending = new Map<number, (data: unknown) => void>();
+const pending = new Map<number, {
+  resolve: (data: unknown) => void;
+  reject: (error: Error) => void;
+}>();
 let resolveReady!: (data: unknown) => void;
 const readyPromise = new Promise<unknown>((r) => {
   resolveReady = r;
@@ -30,8 +33,8 @@ const readyPromise = new Promise<unknown>((r) => {
 
 function callWorker(msg: Record<string, unknown>): Promise<unknown> {
   const id = nextId++;
-  return new Promise((resolve) => {
-    pending.set(id, resolve);
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject });
     worker.postMessage({ ...msg, id });
   });
 }
@@ -50,17 +53,27 @@ worker.addEventListener('message', (ev: MessageEvent) => {
     hud.textContent = `LocalCloud | Native Atmo + AllWeatherJS | ${m.adapter} | startup ${m.startupMs.toFixed(0)}ms`;
   } else if (m.type === 'telemetry') {
     const t = m.timing;
-    hud.textContent =
-      `LocalCloud | Native Atmo + AllWeatherJS | cov ${m.settings.coverage.toFixed(2)} | ` +
-      `sun ${m.sun.elevationDeg.toFixed(1)}° | ${m.width}×${m.height} | ` +
-      `march ${t.cloudMarchMs.toFixed(2)}ms · atmo ${t.atmoMs.toFixed(2)}ms · total ${t.totalMs.toFixed(2)}ms`;
+    hud.textContent = t.frameIndex < 0
+      ? 'LocalCloud | GPU timing unavailable'
+      : `LocalCloud | ${m.width}×${m.height} | GPU #${t.frameIndex} | field ${t.fieldMs.toFixed(2)}ms · ` +
+        `march ${t.cloudMarchMs.toFixed(2)}ms · atmo ${t.atmoMs.toFixed(2)}ms · total ${t.totalMs.toFixed(2)}ms`;
   } else if (m.type === 'gpuError' || m.type === 'fatal') {
     console.error('[LocalCloudLab]', m.message);
     hud.textContent = `ERROR: ${m.message}`;
   } else if (m.id !== undefined && pending.has(m.id)) {
-    const fn = pending.get(m.id)!;
+    const request = pending.get(m.id)!;
     pending.delete(m.id);
-    fn(m);
+    if (m.type === 'stepError') {
+      request.reject(new Error(m.message));
+      return;
+    }
+    if (m.meta && m.type === 'ack') {
+      hud.textContent = m.timing
+        ? `LocalCloud | GPU #${m.meta.frameIndex} | field ${m.timing.fieldMs.toFixed(2)}ms · ` +
+          `march ${m.timing.cloudMarchMs.toFixed(2)}ms · total ${m.timing.totalMs.toFixed(2)}ms`
+        : 'LocalCloud | timestamp-query unsupported';
+    }
+    request.resolve(m);
   }
 });
 

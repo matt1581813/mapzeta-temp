@@ -14,6 +14,14 @@ export type LocalCloudPresetId =
 export interface LocalCloudSettings {
   /** AllWeatherJS master cloud cover control in [0, 1] (~0.42 fair, ~0.62 cloud bank, ~0.88 overcast). */
   readonly coverage: number;
+  /** Frontal band amplitude [0,1], independent of total coverage. Default 0.25. */
+  readonly frontStrength?: number;
+  /** Band normal clockwise from north, in degrees. Default 130. */
+  readonly frontAngleDeg?: number;
+  /** Tower growth [0,1]. Default 0.55. */
+  readonly convectionIntensity?: number;
+  /** Fraction favouring a stratiform deck [0,1]. Default 0.35. */
+  readonly stratiformBias?: number;
   /** Physical lifting condensation level (cloud base altitude) in metres above WGS84 ellipsoid. */
   readonly baseAltitudeMetres: number;
   /** Physical cloud layer vertical thickness in metres. */
@@ -32,9 +40,9 @@ export interface LocalCloudSettings {
   readonly snowfall: number;
   /** Fine detail erosion toggle/strength in [0, 1]. */
   readonly detailStrength: number;
-  /** Number of fine ray-march steps across the cloud layer (48..128). */
+  /** Nominal density sampling budget (32..128), rescaled by path length. */
   readonly marchSteps: number;
-  /** Number of exponential sun-shadow taps (3..6). */
+  /** Directional optical-depth taps per cache voxel (2..6). */
   readonly lightSteps: number;
   /** Manual exposure EV bias applied on top of MapZeta AgX auto-exposure. */
   readonly exposureBiasEv: number;
@@ -42,8 +50,12 @@ export interface LocalCloudSettings {
   readonly groundAlbedo: readonly [number, number, number];
 }
 
-export const defaultLocalCloudSettings: LocalCloudSettings = Object.freeze({
+export const defaultLocalCloudSettings: Required<LocalCloudSettings> = Object.freeze({
   coverage: 0.62,
+  frontStrength: 0.25,
+  frontAngleDeg: 130,
+  convectionIntensity: 0.55,
+  stratiformBias: 0.35,
   baseAltitudeMetres: 950,
   layerDepthMetres: 1150,
   horizontalScale: 2.4,
@@ -63,6 +75,10 @@ export const localCloudPresets: Readonly<Record<LocalCloudPresetId, Partial<Loca
   Object.freeze({
     fair: Object.freeze({
       coverage: 0.44,
+      frontStrength: 0.05,
+      frontAngleDeg: 65,
+      convectionIntensity: 0.36,
+      stratiformBias: 0.1,
       baseAltitudeMetres: 1050,
       layerDepthMetres: 1220,
       horizontalScale: 2.2,
@@ -71,6 +87,10 @@ export const localCloudPresets: Readonly<Record<LocalCloudPresetId, Partial<Loca
     }),
     cloudBank: Object.freeze({
       coverage: 0.66,
+      frontStrength: 0.38,
+      frontAngleDeg: 134,
+      convectionIntensity: 0.68,
+      stratiformBias: 0.24,
       baseAltitudeMetres: 950,
       layerDepthMetres: 1320,
       horizontalScale: 2.45,
@@ -79,6 +99,10 @@ export const localCloudPresets: Readonly<Record<LocalCloudPresetId, Partial<Loca
     }),
     evening: Object.freeze({
       coverage: 0.62,
+      frontStrength: 0.18,
+      frontAngleDeg: 112,
+      convectionIntensity: 0.32,
+      stratiformBias: 0.56,
       baseAltitudeMetres: 1020,
       layerDepthMetres: 1240,
       horizontalScale: 2.3,
@@ -87,6 +111,10 @@ export const localCloudPresets: Readonly<Record<LocalCloudPresetId, Partial<Loca
     }),
     weatherFront: Object.freeze({
       coverage: 0.56,
+      frontStrength: 1,
+      frontAngleDeg: 130,
+      convectionIntensity: 0.59,
+      stratiformBias: 0.31,
       baseAltitudeMetres: 920,
       layerDepthMetres: 1480,
       horizontalScale: 2.4,
@@ -95,6 +123,10 @@ export const localCloudPresets: Readonly<Record<LocalCloudPresetId, Partial<Loca
     }),
     congestus: Object.freeze({
       coverage: 0.54,
+      frontStrength: 0,
+      frontAngleDeg: 35,
+      convectionIntensity: 1,
+      stratiformBias: 0.02,
       baseAltitudeMetres: 900,
       layerDepthMetres: 3200,
       horizontalScale: 3.15,
@@ -103,6 +135,10 @@ export const localCloudPresets: Readonly<Record<LocalCloudPresetId, Partial<Loca
     }),
     overcast: Object.freeze({
       coverage: 0.88,
+      frontStrength: 0,
+      frontAngleDeg: 90,
+      convectionIntensity: 0.13,
+      stratiformBias: 0.98,
       baseAltitudeMetres: 850,
       layerDepthMetres: 1280,
       horizontalScale: 2.55,
@@ -136,8 +172,19 @@ export function normalizeLocalCloudSettings(
         ] as const)
       : base.groundAlbedo;
 
+  const defaults = defaultLocalCloudSettings;
+  const angle = clampFinite(patch.frontAngleDeg, base.frontAngleDeg ?? defaults.frontAngleDeg, -3600, 3600);
   return Object.freeze({
     coverage: clampFinite(patch.coverage, base.coverage, 0.0, 1.0),
+    frontStrength: clampFinite(patch.frontStrength, base.frontStrength ?? defaults.frontStrength, 0, 1),
+    frontAngleDeg: ((angle % 360) + 360) % 360,
+    convectionIntensity: clampFinite(
+      patch.convectionIntensity,
+      base.convectionIntensity ?? defaults.convectionIntensity,
+      0,
+      1
+    ),
+    stratiformBias: clampFinite(patch.stratiformBias, base.stratiformBias ?? defaults.stratiformBias, 0, 1),
     baseAltitudeMetres: clampFinite(patch.baseAltitudeMetres, base.baseAltitudeMetres, 250, 4500),
     layerDepthMetres: clampFinite(patch.layerDepthMetres, base.layerDepthMetres, 250, 4000),
     horizontalScale: clampFinite(patch.horizontalScale, base.horizontalScale, 0.75, 6.0),

@@ -1,4 +1,4 @@
-// Shared uniform block, real 6,371 km WGS84 curved-Earth ray geometry, and MapZeta native
+// Shared uniform block, standardEarth 6,360 km curved-Earth ray geometry, and MapZeta native
 // Hillaire 2020 atmosphere LUT producers & samplers (skyView + aerialPerspective + T/MS/SkyIrr).
 // Requires: scatteringUtils.wgsl, atmosphereSourceIntegral.wgsl.
 
@@ -9,9 +9,9 @@ struct LocalCloudUniforms {
   camForward: vec4f,       // xyz = forward, w = observerAltM
   localUp: vec4f,          // xyz = unit up at observer, w = frameIndex
   localEast: vec4f,        // xyz = unit East at observer, w = simTimeSec
-  localNorth: vec4f,       // xyz = unit North at observer, w = subpixelSweepIdx (0..3)
+  localNorth: vec4f,       // xyz = unit North at observer, w = checker phase (0..1)
   viewport: vec4f,         // xy = full res, zw = 1 / full res
-  quarterInfo: vec4f,      // xy = quarter res, z = bayerX (0..1), w = bayerY (0..1)
+  halfInfo: vec4f,        // xy = ceil(width / 2), height, z = checker phase, w = reserved
 
   // Previous camera view-projection for temporal reprojection (world-direction rotation only)
   prevRight: vec4f,        // xyz = prev right, w = prevTanHalfFovX
@@ -37,8 +37,9 @@ struct LocalCloudUniforms {
   cloudGeom: vec4f,        // x = baseAltM, y = layerDepthM, z = horizScale, w = extinctionScale
   cloudWeather: vec4f,     // x = coverage, y = rainfall, z = snowfall, w = detailStrength
   cloudFlow: vec4f,        // xyz = advected flow offset in AllWeather reference metres, w = marchSteps
-  cloudAnchor: vec4f,      // xy = anchor (eastM, northM) wrapped in ref metres, z = lightSteps, w = windSpeed
+  cloudAnchor: vec4f,      // xy = signed east/north anchor in reference metres, z = lightSteps, w = windSpeed
   prevCloudMotion: vec4f,  // xyz = cloud-parcel world-metre offset from current to previous frame (cam + wind)
+  organization: vec4f,    // byte 432: front strength, bearing (rad), convection, stratiform bias
 };
 
 @group(0) @binding(0) var<uniform> lc: LocalCloudUniforms;
@@ -54,6 +55,8 @@ struct LocalCloudUniforms {
 @group(1) @binding(6) var lcDetailNoiseTex: texture_3d<f32>;
 @group(1) @binding(7) var lcCurlNoiseTex: texture_2d<f32>;
 @group(1) @binding(8) var lcBlueNoiseTex: texture_2d<f32>;
+@group(1) @binding(9) var lcColumns: texture_2d<f32>;
+@group(1) @binding(10) var lcLighting: texture_3d<f32>;
 
 fn lcPixelDir(fullPx: vec2f) -> vec3f {
   let ndc = vec2f(
@@ -86,7 +89,12 @@ fn lcSphereRoots(dir: vec3f, altM: f32) -> vec2f {
     return vec2f(-1.0, -1.0);
   }
   let sq = sqrt(disc);
-  return vec2f(-b - sq, -b + sq);
+  // Recover the root near the camera without subtracting two large distances.
+  let q = -b - select(-sq, sq, b >= 0.0);
+  if (q == 0.0) {
+    return vec2f(0.0);
+  }
+  return vec2f(min(q, c / q), max(q, c / q));
 }
 
 fn lcAtmTopDistKm(hKm: f32, mu: f32) -> f32 {
@@ -209,7 +217,7 @@ fn lcSampleAerialPerspective(screenUv: vec2f, distMetres: f32) -> LcAirSegment {
   return LcAirSegment(max(vec3f(0.0), ap.rgb * lc.mieExtinction.w), clamp(ap.a, 0.0, 1.0));
 }
 
-// --- Shared macro cloud field (used identically by both localCloudMarch & localCloudComposite ground shadows -> 0 m misalignment!) ---
+// The column cache, view rays and water shadows share the same advected field.
 
 const LC_REF_DEPTH: f32 = 478.0;
 const LC_REF_BASE: f32 = 307.0;
@@ -233,6 +241,7 @@ struct LcMacroField {
   billow: vec4f,
   lift: vec4f,
   q: vec3f,
+  condensation: f32,
 };
 
 fn lcCloudGrain4(uv: vec3f, lod: f32) -> vec4f {
@@ -261,9 +270,9 @@ fn lcSmax(a: f32, b: f32, k: f32) -> f32 {
 }
 
 fn lcCloudExtinctionCoeff() -> f32 {
-  let front = smoothstep(0.43, 0.93, lc.cloudWeather.x);
+  let wetCover = smoothstep(0.43, 0.93, lc.cloudWeather.x);
   let depthScale = clamp(lc.cloudGeom.y / LC_REF_DEPTH, 0.5, 3.1);
-  return (0.045 * (1.0 + 0.21 * front) * lc.cloudGeom.w) / depthScale;
+  return (0.045 * (1.0 + 0.21 * wetCover) * lc.cloudGeom.w) / depthScale;
 }
 
 fn lcToRefPos(relPos: vec3f, h: f32) -> vec3f {
@@ -274,17 +283,50 @@ fn lcToRefPos(relPos: vec3f, h: f32) -> vec3f {
   return vec3f(eastRef, altRef, northRef);
 }
 
+// One cache cell spans the bilinear patch between four weather texel centres.
+const LC_GRID: f32 = 128.0;
+const LC_PITCH: f32 = LC_CELL_PERIOD / 512.0;
+
+fn lcGridOrigin() -> vec2f {
+  let p = vec3f(lc.cloudAnchor.x, LC_REF_BASE, lc.cloudAnchor.y) + lc.cloudFlow.xyz + LC_FIELD_BIAS;
+  return vec2f(LC_GRID * 0.5) + fract(lcWeatherUV(p) * 512.0 - vec2f(0.5));
+}
+
+fn lcGridPos(rel: vec3f) -> vec2f {
+  let en = vec2f(dot(rel, lc.localEast.xyz), dot(rel, lc.localNorth.xyz));
+  return lcGridOrigin() + en / (LC_PITCH * lc.cloudGeom.z);
+}
+
+fn lcCacheWeight(grid: vec2f) -> f32 {
+  let edge = abs(grid - vec2f(LC_GRID * 0.5));
+  return 1.0 - smoothstep(LC_GRID * 0.33, LC_GRID * 0.49, max(edge.x, edge.y));
+}
+
+fn lcFloorH(b: f32) -> f32 {
+  return 0.095 - 0.09 * b;
+}
+
+fn lcRoofH(g: f32) -> f32 {
+  return mix(0.62, 1.0, smoothstep(0.02, 0.65, g + 0.16 * lc.organization.z));
+}
+
+fn lcBillowUv(q: vec3f) -> vec3f {
+  let rx = q.x * 0.7986355 + q.z * 0.6018150;
+  let rz = -q.x * 0.6018150 + q.z * 0.7986355;
+  return vec3f(rx * (1.0 / 1460.0), q.y * (1.0 / 1320.0), rz * (1.0 / 1610.0)) + vec3f(0.74, 0.132, 0.57);
+}
+
 fn lcEvalMacroField(pRef: vec3f, h: f32, footRef: f32) -> LcMacroField {
   var out = LcMacroField(
-    false, -1.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.5, vec4f(0.5), vec4f(0.5), vec3f(0.0)
+    false, -1.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.5, vec4f(0.5), vec4f(0.5), vec3f(0.0), 0.0
   );
   if (h < 0.0 || h > 1.0) {
     return out;
   }
   let cloud = lc.cloudWeather.x;
   let snowfall = lc.cloudWeather.z;
-  let front = smoothstep(0.42, 0.95, cloud);
-  let overcastW = smoothstep(0.72, 0.90, cloud);
+  let deck = lc.organization.w;
+  let overcastW = deck * deck;
   let skyAxis = vec3f(0.0, 1.0, 0.0);
   let flow = lc.cloudFlow.xyz;
 
@@ -297,34 +339,51 @@ fn lcEvalMacroField(pRef: vec3f, h: f32, footRef: f32) -> LcMacroField {
   //   G = continuous WMO morph type (0 = flat wispy stratocumulus/humilis -> 0.5 = mediocris -> 1 = towering congestus)
   //   B = regional LCL condensation base undulation (+/-10% across km)
   let cloudType = climate.g;
+  let floorH = lcFloorH(climate.b);
+  let roofH = lcRoofH(cloudType);
+  if (h <= floorH || h >= roofH) {
+    return out;
+  }
+  out.condensation = smoothstep(floorH, floorH + 0.05, h);
   let lclShift = (climate.b - 0.5) * 0.13;
   let water = lcRainCell(climate.a);
-  let lift = lcCloudGrain4(colBase * (1.0 / 4480.0) + vec3f(0.23, 0.36, 0.83), 0.0);
-  let cell = lcCloudGrain4(colBase.zxy * vec3f(0.000147, 0.000096, 0.000168) + vec3f(0.14, 0.81, 0.24), 0.0);
+  // Smooth diffeomorphic UV staggering (|d(warp)/dx| < 0.09 — zero taffy swirling or detail stretching):
+  // combines ultra-long 35-55 km waves, incommensurate rotated axes, and regime phase offsets to break
+  // 4-6 km periodic repetition across 12 km aerial views while advecting coherently with wind (`colBase`).
+  let macroWave = vec2f(
+    sin(colBase.x * 0.000113 + colBase.z * 0.000079 + 0.7) * 520.0 + cos(colBase.z * 0.000157 - 0.4) * 380.0,
+    cos(colBase.x * 0.000089 - colBase.z * 0.000127 + 1.9) * 520.0 + sin(colBase.x * 0.000149 + 1.1) * 380.0
+  );
+  let regimeShift = vec2f(lc.organization.x * 7430.0 - deck * 11850.0, lc.organization.x * 5290.0 + deck * 8670.0);
+  let baseWarp = colBase.xz + macroWave + regimeShift;
+  let liftXz = vec2f(baseWarp.x * 0.8746197 - baseWarp.y * 0.4848096, baseWarp.x * 0.4848096 + baseWarp.y * 0.8746197);
+  let lift = lcCloudGrain4(vec3f(liftXz.x * (1.0 / 5620.0), colBase.y * (1.0 / 4480.0), liftXz.y * (1.0 / 6180.0)) + vec3f(0.23, 0.36, 0.83), 0.0);
+  let cellWarp = baseWarp + (lift.rb - vec2f(0.5)) * 340.0;
+  let cellXz = vec2f(cellWarp.x * 0.6018150 + cellWarp.y * 0.7986355, -cellWarp.x * 0.7986355 + cellWarp.y * 0.6018150);
+  let cell = lcCloudGrain4(vec3f(cellXz.y * (1.0 / 7940.0), colBase.y * 0.000096, cellXz.x * (1.0 / 6890.0)) + vec3f(0.14, 0.81, 0.24), 0.0);
 
   // Multi-scale WMO low-cloud morph hierarchy: mixes flat wispy humilis, medium mediocris, and towering multi-peak congestus.
-  let convection = smoothstep(0.24, 0.76, cell.g * 0.48 + cell.b * 0.24 + cloudType * 0.34 + 0.18 * (cell.r - 0.43));
+  let liftMix = smoothstep(0.24, 0.76, cell.g * 0.48 + cell.b * 0.24 + cloudType * 0.34 + 0.18 * (cell.r - 0.43));
+  let convection = clamp(liftMix * (0.52 + lc.organization.z) - 0.14 * deck, 0.0, 1.0);
   let towerPrimary = smoothstep(0.24, 0.84, weather * 0.28 + cell.b * 0.32 + cloudType * 0.28 + lift.b * 0.12);
   let towerSecondary = smoothstep(0.34, 0.82, cell.r * 0.48 + lift.g * 0.34 + cloudType * 0.18);
   let towerMix = max(towerPrimary, towerSecondary * 0.74);
   let deepLayerMask = smoothstep(1500.0, 2900.0, lc.cloudGeom.y);
-  let minTop = mix(0.54, 0.32, deepLayerMask);
-  let localTop = mix(minTop, 0.985, pow(max(1e-5, towerMix), mix(1.04, 1.26, deepLayerMask)));
-  if (h > localTop + 0.04) {
+  let minTop = mix(0.56, 0.28, deepLayerMask);
+  let growth = pow(max(1e-5, towerMix), 1.0 + 0.42 * deepLayerMask);
+  let tower = mix(minTop, 0.99, growth) + (lc.organization.z - 0.55) * (growth - 0.32) * 0.42;
+  let localTop = min(roofH, mix(tower, 0.68 + 0.16 * growth, overcastW));
+  if (h >= localTop) {
     return out;
   }
-  let hCol = clamp(h / max(0.25, localTop), 0.0, 1.0);
+  let hCol = h / localTop;
 
-  // Coherent directional synoptic front band vs post-frontal clear corridor (active in weatherFront 08, inactive in fair/overcast).
-  // Phase +0.20 frames a sweeping ~55-62% frontal cloud band alongside a wide open-ocean post-frontal corridor (~30 pp gap vs 09!).
-  let bandProj = dot(colBase.xz, vec2f(0.76, -0.65)) * (1.0 / 26000.0) + 0.20 + (lift.b - 0.5) * 0.24 + (cloudType - 0.5) * 0.14;
-  let synopticBand = 0.5 + 0.5 * sin(bandProj * 6.2831853);
-  let frontRegime = smoothstep(0.47, 0.54, cloud) * (1.0 - smoothstep(0.62, 0.74, cloud));
-  let frontalShape = mix(-0.36, 0.22, smoothstep(0.26, 0.72, synopticBand));
-  let synopticBias = frontalShape * frontRegime;
-
-  // Partition overcast decks cleanly into broad cohesive stratocumulus sheets vs limited embedded convective swells (09).
-  let calmSheet = overcastW * smoothstep(0.22, 0.66, 0.72 - (cell.b - 0.5) * 0.90 - (cloudType - 0.45) * 0.60 - (convection - 0.45) * 0.45);
+  let normal = vec2f(sin(lc.organization.y), cos(lc.organization.y));
+  let phase = dot(colBase.xz, normal) / 26000.0 + 0.20 + (lift.b - 0.5) * 0.24 + (cloudType - 0.5) * 0.14;
+  let band = 0.5 + 0.5 * sin(phase * 6.2831853);
+  let synopticBias = mix(-0.38, 0.23, smoothstep(0.26, 0.72, band)) * lc.organization.x;
+  let calmSheet = overcastW * smoothstep(0.22, 0.66,
+    0.72 - (cell.b - 0.5) * 0.90 - (cloudType - 0.45) * 0.60 - (convection - 0.45) * 0.45);
 
   let rising =
     (lift.g - 0.5) * 0.74 +
@@ -347,10 +406,10 @@ fn lcEvalMacroField(pRef: vec3f, h: f32, footRef: f32) -> LcMacroField {
   let liftHeight = hCol * hCol * (0.58 + 0.76 * convection);
   var q = advected + clusterShear * liftHeight;
   q += 91.0 * vec3f(lift.g - 0.45, 0.38 * (lift.r - 0.53), 0.52 - lift.g);
-  q += skyAxis * (32.0 * (cell.g - 0.48));
+  q += skyAxis * (32.0 * (cell.g - 0.48)) + vec3f(macroWave.x * 0.25 + regimeShift.x * 0.15, 0.0, macroWave.y * 0.25 + regimeShift.y * 0.15);
 
-  let lodBillow = clamp(log2(max(1.0, footRef * (128.0 / 1320.0) * 0.5)), 0.0, 4.0);
-  let billow = lcCloudGrain4(q * (1.0 / 1320.0) + vec3f(0.74, 0.132, 0.57), lodBillow);
+  let lodBillow = clamp(log2(max(1.0, footRef * (128.0 / 1460.0) * 0.5)), 0.0, 4.0);
+  let billow = lcCloudGrain4(lcBillowUv(q), lodBillow);
 
   // Decoupled LCL condensation base with organic regional undulation (`lclShift`).
   var base =
@@ -358,13 +417,14 @@ fn lcEvalMacroField(pRef: vec3f, h: f32, footRef: f32) -> LcMacroField {
     0.060 * (lift.r - 0.46) +
     0.048 * (weather - 0.48) +
     0.038 * (convection - 0.45) +
-    0.028 * (billow.r - 0.47) +
-    (0.030 + 0.018 * front) * (billow.g - 0.50);
+    (0.135 - 0.082 * calmSheet) * (billow.r - 0.47) +
+    0.062 * (billow.a - 0.50) +
+    (0.030 + 0.018 * deck) * (billow.g - 0.50);
 
   let towering =
     (0.29 - 0.094 * heat - 0.185 * convection) * hCol * hCol +
     (0.34 - 0.125 * convection - 0.06 * heroSeed) * hCol * hCol * hCol;
-  let lclRoll = (1.0 - smoothstep(0.0, 0.14, hCol)) * (0.14 - 0.06 * front);
+  let lclRoll = (1.0 - smoothstep(0.0, 0.14, hCol)) * (0.14 - 0.06 * deck);
   var mass =
     rising +
     (billow.r - 0.46) * ((0.255 + 0.44 * hCol) * (1.0 - 0.72 * calmSheet)) +
@@ -375,13 +435,13 @@ fn lcEvalMacroField(pRef: vec3f, h: f32, footRef: f32) -> LcMacroField {
     lclRoll;
 
   let shoulder = smoothstep(0.03, 0.24, hCol) * (1.0 - smoothstep(0.25, 0.60, hCol));
-  mass += shoulder * (0.026 + 0.075 * (billow.r - 0.49)) * (1.0 - front);
-  mass += 0.433 * (cloud - 0.32) + (0.022 + 0.071 * front) * (water - 0.5);
+  mass += shoulder * (0.026 + 0.075 * (billow.r - 0.49)) * (1.0 - deck);
+  mass += 0.433 * (cloud - 0.32) + (0.022 + 0.071 * deck) * (water - 0.5);
 
   let cap = clamp(2.44 * hCol - 0.51, 0.0, 1.0);
   mass += cap * (0.178 * (convection - 0.46) + 0.107 * (lift.g - 0.41) + 0.088 * (billow.b - 0.5)) * (1.0 - 0.55 * calmSheet);
   mass += heroSeed * (0.045 + 0.125 * smoothstep(0.18, 0.72, hCol));
-  mass -= (1.0 - heroSeed) * (1.0 - front) * (0.048 + 0.048 * deepLayerMask);
+  mass -= (1.0 - heroSeed) * (1.0 - deck) * (0.048 + 0.048 * deepLayerMask);
 
   // Keep cloud mass strictly meteorological and independent of instantaneous sun elevation (P1-2).
   let calm = 1.0 - smoothstep(0.318, 0.587, cloud);
@@ -393,13 +453,13 @@ fn lcEvalMacroField(pRef: vec3f, h: f32, footRef: f32) -> LcMacroField {
     0.34 * (weather - 0.5) +
     0.28 * (lift.b - 0.5) +
     synopticBias * 0.55;
-  stratus += front * (water - 0.5) * 0.136;
-  mass = lcSmax(mass, stratus - 0.305 * (1.0 - front), 0.105);
+  stratus += deck * (water - 0.5) * 0.136;
+  mass = lcSmax(mass, stratus - 0.305 * (1.0 - deck), 0.105);
   mass -= 0.98 * (1.0 - smoothstep(0.0, 0.31, cloud));
 
   let humilisBand = smoothstep(0.04, 0.15, hCol) * (1.0 - smoothstep(0.18, 0.36, hCol));
   let humilisCell = smoothstep(0.62, 0.88, billow.r * 0.58 + billow.a * 0.42) * smoothstep(0.24, 0.66, weather);
-  let humilisW = humilisBand * humilisCell * (1.0 - front * 0.75) * smoothstep(0.20, 0.44, cloud);
+  let humilisW = humilisBand * humilisCell * (1.0 - deck * 0.75) * smoothstep(0.20, 0.44, cloud);
   if (humilisW > 0.02) {
     mass = lcSmax(mass, mix(-0.18, 0.11, humilisW), 0.05);
   }
@@ -442,5 +502,5 @@ fn lcMacroDensityOnly(relPos: vec3f, h: f32, footRef: f32) -> f32 {
   let body = smoothstep(mix(-0.046, -0.016, boilHardness), mix(0.242, 0.146, boilHardness), m.mass);
   let baseMask = smoothstep(-0.042, 0.118 + 0.036 * (1.0 - m.convection), m.base);
   let topMask = 1.0 - smoothstep(0.88, 1.0, m.hCol);
-  return body * baseMask * topMask;
+  return body * baseMask * topMask * m.condensation;
 }

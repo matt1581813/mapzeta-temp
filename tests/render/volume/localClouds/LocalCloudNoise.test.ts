@@ -61,3 +61,21 @@ test('LocalCloudSettings normalizes presets and clamps out-of-range fields clean
   assert.equal(normalized.marchSteps, 128);
   assert.equal(normalized.layerDepthMetres, localCloudPresets.congestus.layerDepthMetres);
 });
+
+test('Weather organization remains independent of coverage and wraps its bearing', () => {
+  const front = normalizeLocalCloudSettings(localCloudPresets.weatherFront);
+  const towers = normalizeLocalCloudSettings({ ...localCloudPresets.congestus, coverage: front.coverage });
+  assert.equal(front.frontStrength, 1);
+  assert.equal(towers.frontStrength, 0);
+  assert.equal(towers.convectionIntensity, 1);
+  assert.equal(localCloudPresets.overcast.frontStrength, 0);
+  const changed = normalizeLocalCloudSettings(
+    { coverage: 0.9, frontAngleDeg: -25, convectionIntensity: 2, stratiformBias: -1 },
+    front
+  );
+  assert.equal(changed.frontStrength, 1);
+  assert.equal(changed.frontAngleDeg, 335);
+  assert.equal(changed.convectionIntensity, 1);
+  assert.equal(changed.stratiformBias, 0);
+  assert.equal(normalizeLocalCloudSettings({ frontStrength: NaN }, front).frontStrength, 1);
+});

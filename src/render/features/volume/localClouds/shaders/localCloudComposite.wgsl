@@ -1,8 +1,6 @@
-// Clean-slate HDR composite fused 1:1 with MapZeta's existing atmosphere optics:
-//   - MapZeta skyView + Eddington limb-darkened solar disk + low-sun diffraction fireball + Mie aureole
-//   - Backlit thin-cloud solar burn-through across translucent cumulus rims
-//   - Curved WGS84 Earth surface with AllWeatherJS-coupled ground cloud shadows + exact RGB aerial extinction
-//   - MapZeta AgX Punchy (power 1.16, sat 1.16) + iso-luminance sunset chroma recovery + blue-noise dither.
+// Lab HDR composite for the standardEarth sphere.
+// Sky view, solar disc, low-sun aureole and cloud scattering use shared exposure.
+// Water shading samples the same cloud field and a filtered reflection footprint.
 // Requires: scatteringUtils.wgsl, atmosphereSourceIntegral.wgsl, localCloudAtmo.wgsl.
 
 @group(2) @binding(0) var lcResolvedCloudTex: texture_2d<f32>;
@@ -21,7 +19,7 @@ fn lcAgxDefaultContrastApprox(xIn: vec3f) -> vec3f {
     0.00232;
 }
 
-// Exact MapZeta AgX Punchy + iso-luminance sunset chroma recovery (matches unifiedCloudBloom.wgsl 1:1).
+// AgX Punchy with a luminance-dependent warm chroma correction.
 fn lcTonemapAgxPunchy(col: vec3f) -> vec3f {
   let agxMat = mat3x3f(
     vec3f(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
@@ -39,7 +37,7 @@ fn lcTonemapAgxPunchy(col: vec3f) -> vec3f {
   let luma = mzLuma(v);
   v = pow(max(v, vec3f(1e-6)), vec3f(1.16));
   v = vec3f(luma) + (v - vec3f(luma)) * 1.16;
-  let srgbOut = clamp(agxMatInv * v, vec3f(0.0), vec3f(1.0));
+  let srgbOut = max(agxMatInv * v, vec3f(0.0));
   let agxLin = pow(max(srgbOut, vec3f(1e-6)), vec3f(2.2));
   let agxY = dot(agxLin, MZ_LUMA_WEIGHTS);
 
@@ -70,9 +68,22 @@ fn lcTonemapAgxPunchy(col: vec3f) -> vec3f {
       let remY = max(0.0, exG - rAdd * MZ_LUMA_WEIGHTS.r);
       sc.b = clamp(sc.b + remY / MZ_LUMA_WEIGHTS.b, 0.0, 1.0);
     }
-    return mix(agxLin, clamp(sc, vec3f(0.0), vec3f(1.0)), sunsetChromaW * 0.34);
+    let recovery = sunsetChromaW * mix(0.34, 0.12, smoothstep(0.48, 0.92, agxY));
+    return mix(agxLin, clamp(sc, vec3f(0.0), vec3f(1.0)), recovery);
   }
   return agxLin;
+}
+
+// Integrate two filtered slopes along the long axis. The difference gives
+// the between-tap term of the variance, with a band-power estimate below the mip.
+fn lcWave(uv: vec2f, delta: vec2f, lod: f32, fine: bool, keep: f32) -> vec3f {
+  let a = textureSampleLevel(lcCurlNoiseTex, lcRepeatLinear, uv - delta, lod);
+  let b = textureSampleLevel(lcCurlNoiseTex, lcRepeatLinear, uv + delta, lod);
+  let left = select(a.xy, a.zw, fine);
+  let right = select(b.xy, b.zw, fine);
+  let spread = 0.25 * dot(left - right, left - right);
+  let variance = spread * keep * keep + 0.12 * (1.0 - keep * keep);
+  return vec3f(0.5 * (left + right), variance);
 }
 
 @fragment
@@ -130,7 +141,7 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
       let sunRad = lc.sunColor.w;
       sunAngOut = max(0.0, angEff - sunRad * 0.85);
       let aaRad = max(0.00045, pxRad * 0.85);
-      let diskEdge = smoothstep(sunRad + aaRad, max(0.0, sunRad - aaRad), angEff);
+      let diskEdge = 1.0 - smoothstep(max(0.0, sunRad - aaRad), sunRad + aaRad, angEff);
       let rNorm = clamp(angEff / sunRad, 0.0, 1.0);
       let muLimb = sqrt(max(0.0, 1.0 - rNorm * rNorm));
       let limbDark = vec3f(1.0) - vec3f(0.45, 0.62, 0.82) * (1.0 - muLimb);
@@ -149,7 +160,7 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
         if (diskEdge > 0.001) {
           let dExp = diskRad * expGain;
           let dLuma = max(1e-5, mzLuma(dExp));
-          let targetPeak = mix(54.0, mix(10.5, 16.5, muLimb * muLimb), sunLowFactor);
+          let targetPeak = mix(42.0, mix(8.5, 14.0, muLimb * muLimb), sunLowFactor);
           let compLuma = (dLuma * targetPeak) / (dLuma + targetPeak);
           let rawChrom = dExp * (compLuma / dLuma);
           let limbWarm = mix(vec3f(1.18, 0.98, 0.010), vec3f(1.04, 1.06, 0.024), smoothstep(0.15, 0.90, muLimb));
@@ -176,7 +187,7 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
         let mieAmp = 0.36 * sunLowFactor * (0.32 + 0.68 * hazeNorm) * atmoScale;
         let mieTint = mix(vec3f(1.02, 0.92, 0.82), mix(vec3f(1.52, 0.34, 0.10), vec3f(1.26, 0.24, 0.36), smoothstep(0.020, 0.15, sunLimbAng)), sunLowFactor);
 
-        skyRgb += diskRad + fireballRad + sunIrr * (coreTint * (corePsf * coreAmp) + mieTint * (miePsf * mieAmp));
+        skyRgb += diskRad + 0.78 * fireballRad + 0.82 * sunIrr * (coreTint * (corePsf * coreAmp) + mieTint * (miePsf * mieAmp));
       } else {
         skyRgb += diskRad;
       }
@@ -199,8 +210,7 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
       muS = dot(gndUp, sunDir);
       sunT = lcSampleTransmittance(0.0, muS);
       let skyI = lcSampleSkyIrradiance(0.0, muS);
-      // Exact curved-Earth shell intersection + IDENTICAL shared macro cloud field & extinction coeff
-      // from localCloudAtmo.wgsl -> 0.00 m alignment error between overhead clouds and ocean shadows!
+      // Three samples of the same field approximate the water shadow.
       let bS = lc.planet.x * max(0.0, muS);
       let baseAlt = lc.cloudGeom.x;
       let depthAlt = lc.cloudGeom.y;
@@ -243,9 +253,13 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
     let worldE = lc.cloudAnchor.x * horizScale + dot(hitPos, lc.localEast.xyz);
     let worldN = lc.cloudAnchor.y * horizScale + dot(hitPos, lc.localNorth.xyz);
     let simT = lc.localEast.w;
-    let groundFootM = (gDist * pxRad) / max(0.025, abs(dot(gndUp, dir)));
+    let shortAxis = gDist * pxRad;
+    let longAxis = shortAxis / max(0.003, abs(dot(gndUp, dir)));
+    let groundFootM = max(shortAxis, longAxis * 0.5);
+    let horizontal = vec2f(dot(dir, lc.localEast.xyz), dot(dir, lc.localNorth.xyz));
+    let delta = horizontal * (0.25 * longAxis / max(0.001, length(horizontal)));
 
-    // Macro aperiodic warp (3,600 m + 1,750 m non-periodic phase shift) breaks any fixed 430 m periodic correlation!
+    // Large scale warp breaks the regular spacing of the curl octaves.
     let macroWarp = textureSampleLevel(
       lcWeatherMapTex,
       lcRepeatLinear,
@@ -258,10 +272,10 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
     );
     let pW = vec2f(worldE, worldN) + wShift;
 
-    // Band-limited mip selection per octave from actual ground-projected pixel footprint (zero 0.0-mip aliasing!).
-    let lod0 = clamp(log2(max(1.0, groundFootM * (128.0 / 610.0) * 0.85)), 0.0, 6.5);
-    let lod1 = clamp(log2(max(1.0, groundFootM * (128.0 / 197.0) * 0.85)), 0.0, 6.5);
-    let lod2 = clamp(log2(max(1.0, groundFootM * (128.0 / 67.0) * 0.85)), 0.0, 6.5);
+    // Each tap covers half of the projected major axis.
+    let lod0 = clamp(log2(max(1.0, groundFootM * (128.0 / 610.0) * 0.85)), 0.0, 7.0);
+    let lod1 = clamp(log2(max(1.0, groundFootM * (128.0 / 197.0) * 0.85)), 0.0, 7.0);
+    let lod2 = clamp(log2(max(1.0, groundFootM * (128.0 / 67.0) * 0.85)), 0.0, 7.0);
     let aa0 = 1.0 - smoothstep(2.5, 6.0, lod0);
     let aa1 = 1.0 - smoothstep(2.0, 5.5, lod1);
     let aa2 = 1.0 - smoothstep(1.5, 4.8, lod2);
@@ -269,9 +283,12 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
     let wUv0 = vec2f(pW.x * 0.94 + pW.y * 0.34, -pW.x * 0.34 + pW.y * 0.94) * (1.0 / 610.0) + vec2f(simT * 0.009, -simT * 0.006);
     let wUv1 = vec2f(pW.x * 0.59 - pW.y * 0.81, pW.x * 0.81 + pW.y * 0.59) * (1.0 / 197.0) + vec2f(-simT * 0.017, simT * 0.013);
     let wUv2 = vec2f(pW.x * 0.24 + pW.y * 0.97, -pW.x * 0.97 + pW.y * 0.24) * (1.0 / 67.0) + vec2f(simT * 0.029, simT * 0.022);
-    let c0 = textureSampleLevel(lcCurlNoiseTex, lcRepeatLinear, wUv0, lod0);
-    let c1 = textureSampleLevel(lcCurlNoiseTex, lcRepeatLinear, wUv1, lod1);
-    let c2 = textureSampleLevel(lcCurlNoiseTex, lcRepeatLinear, wUv2, lod2);
+    let d0 = vec2f(0.94 * delta.x + 0.34 * delta.y, -0.34 * delta.x + 0.94 * delta.y);
+    let d1 = vec2f(0.59 * delta.x - 0.81 * delta.y, 0.81 * delta.x + 0.59 * delta.y);
+    let d2 = vec2f(0.24 * delta.x + 0.97 * delta.y, -0.97 * delta.x + 0.24 * delta.y);
+    let c0 = lcWave(wUv0, d0 / 610.0, lod0, false, aa0);
+    let c1 = lcWave(wUv1, d1 / 197.0, lod1, true, aa1);
+    let c2 = lcWave(wUv2, d2 / 67.0, lod2, true, aa2);
 
     // Add 2 incommensurate analytical swell trains so wave structure never shares one single Curl texture pattern.
     let gPhA = worldE * 0.0137 + worldN * 0.0091 + simT * 0.55 + macroWarp.b * 3.1;
@@ -283,8 +300,8 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
     let swellGrad =
       gerstGrad +
       (c0.xy - vec2f(0.5)) * (0.036 * aa0) +
-      (c1.zw - vec2f(0.5)) * (0.034 * aa1) +
-      (c2.zw - vec2f(0.5)) * (0.026 * aa2);
+      (c1.xy - vec2f(0.5)) * (0.034 * aa1) +
+      (c2.xy - vec2f(0.5)) * (0.026 * aa2);
     let aerialW = smoothstep(3200.0, 10500.0, lc.camForward.w);
     let waveAmp = (1.0 - 0.88 * aerialW);
     let waterNormal = normalize(
@@ -297,53 +314,74 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
     let fresnel = 0.02 + 0.98 * pow(max(1e-5, 1.0 - nDotV), 5.0);
 
     // Deep marine subsurface scatter (rich dark oceanic navy-teal at ground level, crisp sunlit marine shelf at 12 km aerial views).
-    let macroBathy = clamp(0.92 + 0.14 * (macroWarp.b - 0.5) + 0.08 * (c0.z - 0.5), 0.82, 1.08);
+    let macroBathy = clamp(0.92 + 0.14 * (macroWarp.b - 0.5), 0.82, 1.08);
     let waterAlbedo = mix(vec3f(0.011, 0.036, 0.062), vec3f(0.042, 0.092, 0.126), aerialW) * macroBathy;
     var waterL = (gndIrrSun + gndIrrSky + gndIrrMoon) * waterAlbedo * MZ_INV_PI * (1.0 - fresnel * 0.72);
 
-    // Physical Fresnel sky reflection + smooth low-frequency overhead cloud reflection (using macro mirror ray -> zero hard puddle cutouts!).
+    // Ripple direction for sky radiance, low-frequency swell mirror for the cloud footprint
+    // (avoids high-frequency wave crests swinging reflection travel across sharp cloud edges).
     var reflDir = reflect(dir, waterNormal);
     let reflMu = dot(camUp, reflDir);
     if (reflMu < horizonMu + 0.015) {
       reflDir = normalize(reflDir + camUp * (horizonMu + 0.015 - reflMu));
     }
-    var skyRefl = lcSampleSkyView(reflDir).rgb * mix(0.32, 0.88, cloudShadow);
-    if (aerialW < 0.85 && fresnel > 0.05 && gDist < 42000.0 && lc.cloudWeather.x > 0.08) {
-      let macroRefl = reflect(dir, gndUp);
-      let reflUp = max(0.14, dot(gndUp, macroRefl));
-      let midAlt = lc.cloudGeom.x + lc.cloudGeom.y * 0.30;
-      let sRefl = min(midAlt / reflUp, 28000.0);
-      let reflPos = hitPos + macroRefl * sRefl;
-      let reflRef = lcToRefPos(reflPos, 0.30) + lc.cloudFlow.xyz + LC_FIELD_BIAS;
-      // Softly filtered weather coverage + macro cloud shimmer (never a binary silhouette cutout on grazing water!).
-      let wSample = textureSampleLevel(lcWeatherMapTex, lcRepeatLinear, lcWeatherUV(reflRef), 0.0);
-      let softCov = smoothstep(0.28, 0.78, wSample.r) * clamp(lc.cloudWeather.x * 1.25, 0.0, 1.0);
-      let rFade = (1.0 - smoothstep(10000.0, 38000.0, gDist)) * (1.0 - aerialW);
-      let rCov = softCov * rFade * 0.36;
-      if (rCov > 0.01) {
-        let skyI = lcSampleSkyIrradiance(midAlt * 0.001, max(0.0, muS));
-        let litCld = (skyI * 0.45 + sunT * max(0.04, muS) * mix(0.20, 0.65, cloudShadow)) * lc.sunColor.rgb * lc.sunDirLux.w * MZ_INV_PI;
-        skyRefl = mix(skyRefl, litCld * 0.68, rCov);
+    var skyRefl = lcSampleSkyView(reflDir).rgb * mix(0.36, 0.90, cloudShadow);
+    let reflectW = (1.0 - aerialW) * smoothstep(0.02, 0.14, fresnel);
+    if (reflectW > 0.0 && lc.cloudWeather.x > 0.005 && hasSun) {
+      let lowSwell = (c0.xy - vec2f(0.5)) * (0.036 * aa0);
+      let macroWaterN = normalize(
+        gndUp + (lc.localEast.xyz * lowSwell.x + lc.localNorth.xyz * lowSwell.y) * (0.28 * waveAmp)
+      );
+      let mirror = reflect(dir, macroWaterN);
+      let b = lc.planet.x * max(0.035, dot(gndUp, mirror));
+      let midAlt = lc.cloudGeom.x + 0.32 * lc.cloudGeom.y;
+      let c = midAlt * (2.0 * lc.planet.x + midAlt);
+      let travel = c / (sqrt(b * b + c) + b);
+      let reflPos = hitPos + mirror * travel;
+      let grid = lcGridPos(reflPos);
+      let cacheW = lcCacheWeight(grid);
+      let uvCloud = grid / LC_GRID;
+      var coverSmooth = 0.0;
+      var visibility = 0.5;
+      if (cacheW > 0.0) {
+        let column = textureSampleLevel(lcColumns, lcClampLinear, uvCloud, 0.0);
+        let lighting = textureSampleLevel(lcLighting, lcClampLinear, vec3f(uvCloud, column.w), 0.0);
+        // Combine column optical depth with the multi-kilometre blurred sky-gap ring to emulate rough-water footprint blur.
+        coverSmooth = mix(1.0 - exp(-column.x * 0.22), 1.0 - lighting.z, 0.58);
+        visibility = 0.55 * lighting.z + 0.45 / (1.0 + lighting.x * 0.25);
       }
+      let fade = 1.0 - smoothstep(18000.0, 68000.0, travel + gDist);
+      if (cacheW < 1.0 && fade > 0.0) {
+        let blurFoot = max(650.0, (travel * 0.065 + groundFootM) / horizScale);
+        let rho = lcMacroDensityOnly(reflPos, 0.32, blurFoot);
+        let farTau = rho * lc.cloudGeom.y * lcCloudExtinctionCoeff() * 0.36;
+        let farCover = 1.0 - exp(-farTau * 0.24);
+        coverSmooth = mix(farCover, coverSmooth, cacheW);
+        visibility = mix(1.0 / (1.0 + 0.32 * farTau), visibility, cacheW);
+      }
+      let skyI = lcSampleSkyIrradiance(midAlt * 0.001, muS);
+      let incident = skyI * (0.16 + 0.34 * visibility) + sunT * max(0.0, muS) * visibility * 0.22;
+      let reflected = incident * lc.sunColor.rgb * (lc.sunDirLux.w * MZ_INV_PI);
+      skyRefl = mix(skyRefl, reflected, 0.48 * reflectW * fade * clamp(coverSmooth, 0.0, 1.0));
     }
     waterL += skyRefl * fresnel * (1.0 - 0.42 * aerialW);
 
-    // Physical GGX solar glitter with unresolved-wave slope-variance transfer into specular roughness (zero grazing shimmer!).
+    // GGX alpha squared absorbs the variance lost by the resolved slope field.
     if (hasSun && muS > 0.005) {
       let halfVec = normalize(sunDir + viewVec);
-      let nDotH = max(0.0, dot(waterNormal, halfVec));
-      let unresolvedVar = (1.0 - aa0) * 0.010 + (1.0 - aa1) * 0.018 + (1.0 - aa2) * 0.014;
-      let baseRough = mix(0.070, 0.175, aerialW);
-      let rough = clamp(sqrt(baseRough * baseRough + unresolvedVar), 0.065, 0.28);
-      let a2 = rough * rough * rough * rough;
+      let nDotH = clamp(dot(waterNormal, halfVec), 0.0, 1.0);
+      let lost = dot(vec3f(c0.z, c1.z, c2.z), vec3f(0.001296, 0.001156, 0.000676))
+        + 0.000098 * (1.0 - aa0 * aa0) + 0.000072 * (1.0 - aa1 * aa1);
+      let alpha = mix(0.032, 0.068, aerialW);
+      let a2 = alpha * alpha + 2.42 * waveAmp * waveAmp * lost;
       let denom = nDotH * nDotH * (a2 - 1.0) + 1.0;
-      let ggxD = a2 / max(1e-5, MZ_PI * denom * denom);
-      let specGain = min(ggxD * fresnel * 0.25, 9.5);
-      waterL += gndIrrSun * specGain;
+      let ggxD = a2 / (MZ_PI * denom * denom);
+      let glitter = ggxD * fresnel * 0.25;
+      waterL += gndIrrSun * (glitter / (1.0 + glitter / 5.2));
     }
 
     let groundL = waterL;
-    // Sample exact 24-step ground-ray in-scatter from the ground half of skyViewTex (eliminates coarse horizon dark seam!).
+    // In-scatter comes from the ground half of the sky-view LUT.
     let gndDir = select(
       dir,
       normalize(dir - camUp * max(0.0, dirMu - (horizonMu - 2e-5))),
@@ -360,15 +398,16 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
 
   let bgRgb = mix(groundRgb, skyRgb, skyBlend);
 
-  let cldNorm = textureSampleLevel(lcResolvedCloudTex, lcClampLinear, uv, 0.0);
+  let cldNorm = textureLoad(lcResolvedCloudTex, vec2i(pos.xy), 0);
   let cldRgb = max(vec3f(0.0), cldNorm.rgb * lc.mieExtinction.w);
-  let cldAlpha = clamp(cldNorm.a, 0.0, 1.0);
-  let cldTrans = 1.0 - cldAlpha;
-  var hdr = bgRgb * cldTrans + cldRgb;
+  let residual = 1.0 - clamp(cldNorm.a, 0.0, 1.0);
+  let cldTrans = residual * smoothstep(0.003, 0.016, residual);
+  let cldAlpha = 1.0 - cldTrans;
+  var hdr = bgRgb * cldTrans + cldRgb * (cldAlpha / max(0.00001, cldNorm.a));
 
-  // MapZeta physical backlit thin-cloud solar burn-through (glows softly along translucent cloud rims crossing the sun).
-  if (nearSunCone && any(sunCenterT > vec3f(1e-5)) && cldAlpha > 0.01 && cldTrans > 0.005) {
-    let thinEnv = cldAlpha * pow(max(1e-5, cldTrans), 1.02);
+  // Suppress the additional forward lobe through optically thick paths.
+  if (nearSunCone && any(sunCenterT > vec3f(1e-5)) && cldAlpha > 0.0 && cldTrans > 0.30) {
+    let thinEnv = cldAlpha * cldTrans * smoothstep(0.30, 0.75, cldTrans);
     let burnScale = mix(0.012, 0.034, sunLowFactor);
     let burnCore = 1.0 / pow(1.0 + sunAngOut / burnScale, 2.30);
     let haloArg = sunLimbAng / mix(0.048, 0.115, sunLowFactor);
@@ -385,7 +424,11 @@ fn lcCompositeFragmentMain(@location(0) uv: vec2f, @builtin(position) pos: vec4f
 
   let exposed = max(vec3f(0.0), hdr * expGain);
   let tonemapped = lcTonemapAgxPunchy(exposed);
-  let srgb = mzLinearToSrgb(tonemapped);
+  // Common RGB shoulder leaves room for the positive 1-LSB dither.
+  let peak = max(tonemapped.r, max(tonemapped.g, tonemapped.b));
+  let excess = max(0.0, peak - 0.80);
+  let mapped = min(peak, 0.80) + 0.167 * excess / (0.167 + excess);
+  let srgb = mzLinearToSrgb(tonemapped * (mapped / max(peak, 1e-6)));
   // 1-LSB isotropic Void-and-Cluster blue-noise triangular dither with tile-breaking per-block offset (P2).
   let pInt = vec2i(floor(pos.xy));
   let blk = pInt >> vec2u(6u);

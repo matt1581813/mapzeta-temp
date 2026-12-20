@@ -105,7 +105,7 @@ export function buildLocalWeatherCoverageMap(): Uint8Array<ArrayBuffer> {
 
 /**
  * Deterministic 64x64 RGBA8 toroidal Ulichney Void-and-Cluster Blue Noise texture.
- * Eliminates diagonal IGN ripples on cloud fringes and 8-bit sky dithering gradients.
+ * March and display dither use separate offsets into this shared tile.
  */
 export function buildLocalBlueNoise64(): Uint8Array<ArrayBuffer> {
   const N = LOCAL_CLOUD_BLUE_NOISE_SIZE;

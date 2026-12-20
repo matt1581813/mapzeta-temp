@@ -1,6 +1,6 @@
 /**
- * Clean-slate WebGPU renderer combining MapZeta's native Hillaire 2020 physical atmosphere
- * with a 1:1 AllWeatherJS local low-cloud core (zero legacy cloud shaders, zero external assets).
+ * Standalone lab renderer combining MapZeta's atmosphere with an AllWeatherJS-derived
+ * low cloud field. The renderer owns the GPU targets and the timestamp readback ring.
  */
 
 import {
@@ -15,6 +15,7 @@ import skyIrradianceCode from '../clouds/shaders/cloudSkyIrradiance.wgsl';
 import scatteringUtilsCode from '../../../gpu/shaderLibrary/scatteringUtils.wgsl';
 import sourceIntegralCode from '../../../gpu/shaderLibrary/atmosphereSourceIntegral.wgsl';
 import fullscreenUvVertexCode from '../../../gpu/shaderLibrary/fullscreenTriangleUvVertex.wgsl';
+import { createLocalCloudFieldCache, type LocalCloudFieldCache } from './LocalCloudFieldCache.js';
 import noiseBakeCode from './shaders/localCloudNoiseBake.wgsl';
 import atmoCommonCode from './shaders/localCloudAtmo.wgsl';
 import atmoViewCode from './shaders/localCloudAtmoView.wgsl';
@@ -59,6 +60,7 @@ export interface LocalCloudLightFrame {
 export interface LocalCloudTiming {
   readonly frameIndex: number;
   readonly atmoMs: number;
+  readonly fieldMs: number;
   readonly cloudMarchMs: number;
   readonly resolveMs: number;
   readonly compositeMs: number;
@@ -73,8 +75,11 @@ export interface LocalCloudSubmitMeta {
   readonly cutReason: string;
 }
 
-const UNIFORM_FLOATS = 108; // 27 x vec4f = 432 bytes
+const UNIFORM_FLOATS = 112; // 28 x vec4f = 448 bytes
 const UNIFORM_BYTES = UNIFORM_FLOATS * 4;
+
+const QUERY_COUNT = 10;
+const QUERY_BYTES = QUERY_COUNT * 8;
 
 export class LocalCloudRenderer {
   readonly timestampsSupported: boolean;
@@ -100,6 +105,8 @@ export class LocalCloudRenderer {
   private readonly _atmoReadGroup: GPUBindGroup;
   private readonly _materialGroup: GPUBindGroup;
   private readonly _atmoOutGroup: GPUBindGroup;
+  private readonly _field: LocalCloudFieldCache;
+  private _packedSettings: LocalCloudSettings | undefined;
 
   private readonly _skyViewPipe: GPUComputePipeline;
   private readonly _aerialPipe: GPUComputePipeline;
@@ -124,11 +131,11 @@ export class LocalCloudRenderer {
 
   private _querySet: GPUQuerySet | undefined;
   private _queryResolveBuf: GPUBuffer | undefined;
-  private _queryReadBuf: GPUBuffer | undefined;
-  private _queryReadPending = false;
+  private readonly _readSlots: GPUBuffer[] = [];
   private _latestTiming: LocalCloudTiming = {
-    frameIndex: 0,
+    frameIndex: -1,
     atmoMs: 0,
+    fieldMs: 0,
     cloudMarchMs: 0,
     resolveMs: 0,
     compositeMs: 0,
@@ -177,6 +184,7 @@ export class LocalCloudRenderer {
       atmoReadGroup: GPUBindGroup;
       materialGroup: GPUBindGroup;
       atmoOutGroup: GPUBindGroup;
+      field: LocalCloudFieldCache;
       skyViewPipe: GPUComputePipeline;
       aerialPipe: GPUComputePipeline;
       marchPipe: GPURenderPipeline;
@@ -205,6 +213,7 @@ export class LocalCloudRenderer {
     this._atmoReadGroup = resources.atmoReadGroup;
     this._materialGroup = resources.materialGroup;
     this._atmoOutGroup = resources.atmoOutGroup;
+    this._field = resources.field;
     this._skyViewPipe = resources.skyViewPipe;
     this._aerialPipe = resources.aerialPipe;
     this._marchPipe = resources.marchPipe;
@@ -214,15 +223,21 @@ export class LocalCloudRenderer {
     this._compositeGroupLayout = resources.compositeGroupLayout;
 
     if (this.timestampsSupported) {
-      this._querySet = device.createQuerySet({ type: 'timestamp', count: 8 });
+      this._querySet = device.createQuerySet({ type: 'timestamp', count: QUERY_COUNT });
       this._queryResolveBuf = device.createBuffer({
-        size: 8 * 8,
+        size: QUERY_BYTES,
         usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
       });
-      this._queryReadBuf = device.createBuffer({
-        size: 8 * 8,
-        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-      });
+      // The queue orders resolve + copy. A mapped destination stays private until unmap.
+      // Steps use the second ring so a warm-up submission cannot consume a capture slot.
+      for (let i = 0; i < 8; i++) {
+        this._readSlots.push(
+          device.createBuffer({
+            size: QUERY_BYTES,
+            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+          })
+        );
+      }
     }
   }
 
@@ -442,6 +457,16 @@ export class LocalCloudRenderer {
           visibility: GPUShaderStage.FRAGMENT,
           texture: { sampleType: 'float', viewDimension: '2d' },
         },
+        {
+          binding: 9,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: 'float', viewDimension: '2d' },
+        },
+        {
+          binding: 10,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: 'float', viewDimension: '3d' },
+        },
       ],
     });
     const atmoOutLayout = device.createBindGroupLayout({
@@ -576,6 +601,9 @@ export class LocalCloudRenderer {
         { binding: 1, resource: atmoSmallLutTex.createView({ dimension: '2d-array' }) },
       ],
     });
+    const field = await createLocalCloudFieldCache(
+      device, commonPrefix, uniformBuf, repeatSampler, clampSampler, cloudNoiseTex, weatherMapTex
+    );
     const materialGroup = device.createBindGroup({
       layout: materialLayout,
       entries: [
@@ -588,6 +616,8 @@ export class LocalCloudRenderer {
         { binding: 6, resource: detailNoiseTex.createView({ dimension: '3d' }) },
         { binding: 7, resource: curlNoiseTex.createView() },
         { binding: 8, resource: blueNoiseTex.createView() },
+        { binding: 9, resource: field.columns },
+        { binding: 10, resource: field.lighting },
       ],
     });
     const atmoOutGroup = device.createBindGroup({
@@ -615,6 +645,7 @@ export class LocalCloudRenderer {
       atmoReadGroup,
       materialGroup,
       atmoOutGroup,
+      field,
       skyViewPipe,
       aerialPipe,
       marchPipe,
@@ -726,15 +757,17 @@ export class LocalCloudRenderer {
     this._cutReason = 'resize';
   }
 
+  /** The returned query belongs to this submission. Interactive callers never wait for it. */
   render(
-    targetView: GPUTextureView,
+    targetView: GPUTexture | GPUTextureView,
     width: number,
     height: number,
     camera: LocalCloudCameraFrame,
     light: LocalCloudLightFrame,
     settings: LocalCloudSettings = defaultLocalCloudSettings,
-    simTimeSec = 0
-  ): void {
+    simTimeSec = 0,
+    captureTiming = false
+  ): Promise<LocalCloudTiming> | undefined {
     if (this._destroyed) {
       return;
     }
@@ -871,10 +904,19 @@ export class LocalCloudRenderer {
     d.set([anchorE, anchorN, settings.lightSteps, settings.windSpeedMetresPerSecond], 100);
     d.set([motionX, motionY, motionZ, 0], 104);
 
+    if (settings !== this._packedSettings) {
+      const defaults = defaultLocalCloudSettings;
+      d[108] = settings.frontStrength ?? defaults.frontStrength;
+      d[109] = ((settings.frontAngleDeg ?? defaults.frontAngleDeg) * Math.PI) / 180;
+      d[110] = settings.convectionIntensity ?? defaults.convectionIntensity;
+      d[111] = settings.stratiformBias ?? defaults.stratiformBias;
+      this._packedSettings = settings;
+    }
     this._device.queue.writeBuffer(this._uniformBuf, 0, d);
 
     const enc = this._device.createCommandEncoder({ label: 'lcFrame' });
-    const recordTs = this.timestampsSupported && this._querySet !== undefined && !this._queryReadPending;
+    const slot = this._readSlots[(captureTiming ? 4 : 0) + (this._frameIndex & 3)];
+    const recordTs = slot?.mapState === 'unmapped';
 
     // 1. Native MapZeta atmosphere LUTs (skyView + aerialPerspective)
     {
@@ -889,6 +931,17 @@ export class LocalCloudRenderer {
       pass.dispatchWorkgroups(Math.ceil(128 / 8), Math.ceil(64 / 8));
       pass.setPipeline(this._aerialPipe);
       pass.dispatchWorkgroups(Math.ceil(32 / 8), Math.ceil(32 / 8));
+      pass.end();
+    }
+
+    {
+      const pass = enc.beginComputePass({
+        label: 'lcFieldPass',
+        ...(recordTs
+          ? { timestampWrites: { querySet: this._querySet!, beginningOfPassWriteIndex: 8, endOfPassWriteIndex: 9 } }
+          : {}),
+      });
+      this._field.encode(pass);
       pass.end();
     }
 
@@ -971,43 +1024,12 @@ export class LocalCloudRenderer {
     }
 
     if (recordTs) {
-      enc.resolveQuerySet(this._querySet!, 0, 8, this._queryResolveBuf!, 0);
-      enc.copyBufferToBuffer(this._queryResolveBuf!, 0, this._queryReadBuf!, 0, 8 * 8);
+      enc.resolveQuerySet(this._querySet!, 0, QUERY_COUNT, this._queryResolveBuf!, 0);
+      enc.copyBufferToBuffer(this._queryResolveBuf!, 0, slot!, 0, QUERY_BYTES);
     }
 
     this._device.queue.submit([enc.finish()]);
-
-    if (recordTs) {
-      this._queryReadPending = true;
-      const frameNo = this._frameIndex;
-      const readBuf = this._queryReadBuf!;
-      void readBuf
-        .mapAsync(GPUMapMode.READ)
-        .then(() => {
-          if (this._destroyed) {
-            return;
-          }
-          const ts = new BigInt64Array(readBuf.getMappedRange());
-          const toMs = (a: bigint, b: bigint): number => Math.max(0, Number(b - a) * 1e-6);
-          const atmoMs = toMs(ts[0]!, ts[1]!);
-          const cloudMarchMs = toMs(ts[2]!, ts[3]!);
-          const resolveMs = toMs(ts[4]!, ts[5]!);
-          const compositeMs = toMs(ts[6]!, ts[7]!);
-          this._latestTiming = {
-            frameIndex: frameNo,
-            atmoMs,
-            cloudMarchMs,
-            resolveMs,
-            compositeMs,
-            totalMs: atmoMs + cloudMarchMs + resolveMs + compositeMs,
-          };
-          readBuf.unmap();
-        })
-        .catch(() => undefined)
-        .finally(() => {
-          this._queryReadPending = false;
-        });
-    }
+    const timing = recordTs ? this._readTiming(slot!, this._frameIndex) : undefined;
 
     this._submitSeq += 1;
     this._lastSubmitMeta = {
@@ -1029,6 +1051,35 @@ export class LocalCloudRenderer {
     this._cutReason = 'none';
     this._historyIdx ^= 1;
     this._frameIndex += 1;
+    return timing;
+  }
+
+  private async _readTiming(buffer: GPUBuffer, frameIndex: number): Promise<LocalCloudTiming> {
+    await buffer.mapAsync(GPUMapMode.READ);
+    try {
+      const ts = new BigUint64Array(buffer.getMappedRange());
+      const elapsed = (i: number): number => Math.max(0, Number(ts[i + 1]! - ts[i]!) * 1e-6);
+      const atmoMs = elapsed(0);
+      const fieldMs = elapsed(8);
+      const cloudMarchMs = elapsed(2);
+      const resolveMs = elapsed(4);
+      const compositeMs = elapsed(6);
+      const result = {
+        frameIndex,
+        atmoMs,
+        fieldMs,
+        cloudMarchMs,
+        resolveMs,
+        compositeMs,
+        totalMs: atmoMs + fieldMs + cloudMarchMs + resolveMs + compositeMs,
+      };
+      if (frameIndex > this._latestTiming.frameIndex) {
+        this._latestTiming = result;
+      }
+      return result;
+    } finally {
+      buffer.unmap();
+    }
   }
 
   destroy(): void {
@@ -1054,7 +1105,10 @@ export class LocalCloudRenderer {
     this._uniformBuf.destroy();
     this._querySet?.destroy();
     this._queryResolveBuf?.destroy();
-    this._queryReadBuf?.destroy();
+    this._field.destroy();
+    for (const slot of this._readSlots) {
+      slot.destroy();
+    }
   }
 }
 

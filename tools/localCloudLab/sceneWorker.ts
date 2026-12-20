@@ -52,7 +52,8 @@ interface PendingStepFrame {
   readonly cut?: boolean;
   readonly cutReason?: string;
 }
-let pendingStep: PendingStepFrame | undefined;
+const pendingSteps: PendingStepFrame[] = [];
+let readingStep = false;
 
 let settings: LocalCloudSettings = defaultLocalCloudSettings;
 let camera: LabCameraSpec = {
@@ -66,7 +67,7 @@ let camera: LabCameraSpec = {
 let sun: LabSunSpec = { elevationDeg: 36, azimuthDeg: 118 };
 
 function buildCameraFrame(c: LabCameraSpec): LocalCloudCameraFrame {
-  // Local ENU tangent basis at observer on WGS84 sphere: East=+X, North=+Y, Up=+Z.
+  // Local ENU tangent basis at observer on the standardEarth sphere: East=+X, North=+Y, Up=+Z.
   const hRad = c.headingDeg * DEG;
   const pRad = c.pitchDeg * DEG;
   const cp = Math.cos(pRad);
@@ -117,12 +118,42 @@ function buildLightFrame(s: LabSunSpec): LocalCloudLightFrame {
   };
 }
 
+function timingError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  errors.push(message);
+  self.postMessage({ type: 'gpuError', message });
+  return message;
+}
+
+// Capture metadata before yielding. The interactive rAF chain does not depend on this promise.
+async function replyToStep(
+  id: number,
+  owner: LocalCloudRenderer,
+  query: Promise<LocalCloudTiming> | undefined
+): Promise<void> {
+  const snapshot = { id, meta: owner.lastSubmitMeta, camera, sun, simTimeSec };
+  try {
+    const timing = query ? await query : null;
+    if (owner.timestampsSupported && timing?.frameIndex !== snapshot.meta.frameIndex) {
+      throw new Error('Timestamp missing for submitted frame ' + snapshot.meta.frameIndex);
+    }
+    self.postMessage({ type: 'ack', ...snapshot, timing, timestampsSupported: owner.timestampsSupported });
+  } catch (error) {
+    self.postMessage({ type: 'stepError', id, message: timingError(error) });
+  } finally {
+    readingStep = false;
+    if (manualStepMode && running && !rafId && pendingSteps.length > 0) {
+      rafId = self.requestAnimationFrame(tick);
+    }
+  }
+}
+
 function tick(nowMs: number): void {
-  if (!running || !renderer || !ctx || !canvas) {
+  rafId = 0;
+  if (!running || !renderer || !ctx || !canvas || (manualStepMode && readingStep)) {
     return;
   }
-  const step = pendingStep;
-  pendingStep = undefined;
+  const step = readingStep ? undefined : pendingSteps.shift();
   if (step) {
     if (step.camera) {
       camera = {
@@ -159,29 +190,24 @@ function tick(nowMs: number): void {
   if (!windPaused && !step) {
     simTimeSec += dt;
   }
-  const view = ctx.getCurrentTexture().createView();
-  renderer.render(
-    view,
+  const query = renderer.render(
+    ctx.getCurrentTexture(),
     canvas.width,
     canvas.height,
     buildCameraFrame(camera),
     buildLightFrame(sun),
     settings,
-    simTimeSec
+    simTimeSec,
+    step !== undefined
   );
   frameSeq += 1;
   if (step) {
-    self.postMessage({
-      type: 'ack',
-      id: step.id,
-      meta: renderer.lastSubmitMeta,
-      timing: renderer.latestTiming,
-      camera,
-      sun,
-      simTimeSec,
-    });
+    readingStep = true;
+    void replyToStep(step.id, renderer, query);
+  } else if (query) {
+    void query.catch(timingError);
   }
-  if ((frameSeq & 15) === 0) {
+  if (!manualStepMode && (frameSeq & 15) === 0) {
     self.postMessage({
       type: 'telemetry',
       timing: renderer.latestTiming,
@@ -195,8 +221,6 @@ function tick(nowMs: number): void {
   }
   if (!manualStepMode) {
     rafId = self.requestAnimationFrame(tick);
-  } else {
-    rafId = 0;
   }
 }
 
@@ -331,7 +355,7 @@ self.addEventListener('message', (ev: MessageEvent) => {
       }
       break;
     case 'stepFrame':
-      pendingStep = {
+      pendingSteps.push({
         id: msg.id,
         camera: msg.camera,
         sun: msg.sun,
@@ -339,8 +363,8 @@ self.addEventListener('message', (ev: MessageEvent) => {
         paused: msg.paused,
         cut: msg.cut,
         cutReason: msg.cutReason,
-      };
-      if (manualStepMode && running && !rafId) {
+      });
+      if (manualStepMode && running && !rafId && !readingStep) {
         rafId = self.requestAnimationFrame(tick);
       }
       break;

@@ -126,8 +126,8 @@ fn lcAerialPerspectiveMain(@builtin(global_invocation_id) id: vec3u) {
   }
   let uv = vec2f(id.xy) / vec2f(size.xy - vec2u(1u));
   let dir = lcPixelDir(uv * lc.viewport.xy);
-  // Aerial perspective LUT is sampled exclusively by clouds (ground uses skyViewTex directly),
-  // so allowGround = false prevents horizon texels from blending with ground-truncated rays and eliminates red-brown horizon speckles!
+  // Water uses the ground sky-view rows. Cloud aerial paths continue past
+  // the ground intersection to avoid interpolation across different endpoints.
   let seg = lcAtmViewSegmentKm(dir, false);
   let maxKm = lc.mieScatter.w;
   let invScale = 1.0 / max(1e-6, lc.mieExtinction.w);
