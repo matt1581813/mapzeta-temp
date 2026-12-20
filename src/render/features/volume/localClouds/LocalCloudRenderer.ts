@@ -10,8 +10,10 @@ import {
 import { atmosphereMediumCode } from '../../environment/atmosphere/AtmosphereShaderSource.js';
 import transmittanceCode from '../../environment/atmosphere/shaders/transmittance.wgsl';
 import multipleScatteringCode from '../../environment/atmosphere/shaders/multipleScattering.wgsl';
-import { cloudAtmosphereCode } from '../clouds/CloudAtmosphereInputs.js';
-import skyIrradianceCode from '../clouds/shaders/cloudSkyIrradiance.wgsl';
+import atmoMediumCode from './shaders/localCloudAtmoMedium.wgsl';
+import skyIrradianceCode from './shaders/localCloudSkyIrradiance.wgsl';
+
+const cloudAtmosphereCode = atmosphereMediumCode + '\n' + atmoMediumCode;
 import scatteringUtilsCode from '../../../gpu/shaderLibrary/scatteringUtils.wgsl';
 import sourceIntegralCode from '../../../gpu/shaderLibrary/atmosphereSourceIntegral.wgsl';
 import fullscreenUvVertexCode from '../../../gpu/shaderLibrary/fullscreenTriangleUvVertex.wgsl';

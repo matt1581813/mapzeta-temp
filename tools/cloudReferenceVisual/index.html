@@ -1,7 +1,0 @@
-<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>WebGPU 原版云动态对照</title>
-<style>body{margin:0;background:#17212b;color:#eee;font:14px system-ui}canvas{display:block;width:100vw;height:100vh;object-fit:contain}aside{position:fixed;left:12px;top:12px;background:#14222eea;padding:16px;width:325px;line-height:1.6}button,select{padding:8px;margin:4px;background:#304558;color:white;border:1px solid #8599aa}pre{white-space:pre-wrap;font:12px monospace}label{display:block}</style>
-<aside><b>three-geospatial WebGPU 云对照</b><div>冻结源码 55e36d6 · 未修改云与大气实现<br>独立宿主 · AgX 曝光10 · high · 无镜头光晕/抖色<br>实际画布 2560×1440 · 非 MapZeta</div>
-<label>视角 <select id="case"><option value="below">云下 · 400m</option><option value="inside">云内 · 1600m</option><option value="above">云上 · 3800m</option></select></label>
-<label>时域 <select id="mode"><option value="upscale">16相位升采样（原默认）</option><option value="full">每帧完整追踪＋0.1时域平均</option></select></label>
-<button id="apply" disabled>应用视角／模式</button><button id="motion" disabled>录制16秒轨迹</button><button id="stop">释放场景</button>
-<pre id="session">正在连接本次服务…</pre><pre id="status">准备原版资源…</pre><pre id="recording">本页尚未录制。</pre><details><summary>已结束的历史记录</summary><pre id="history">无本页历史记录；旧文件不代表本次完成。</pre></details></aside><script type="module" src="/main.js"></script></html>

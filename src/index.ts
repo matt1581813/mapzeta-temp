@@ -23,21 +23,6 @@ export type {
   HomogeneousVolumeConfiguration,
 } from './shared/volume/HomogeneousVolume.js';
 export type {
-  CloudOptions,
-  CloudLayerOptions,
-  CloudAssetUrls,
-  CloudConfiguration,
-  CloudGlobalMapChannel,
-  CloudCrownProfile,
-  CloudGlobalMapOptions,
-  CloudGlobalMapConfiguration,
-  CloudCycloneHemisphere,
-  CloudCycloneOptions,
-  CloudCycloneConfiguration,
-  CloudMotionOptions,
-  CloudMotionConfiguration,
-} from './shared/volume/Clouds.js';
-export type {
   EnvironmentOptions,
   EnvironmentLightOptions,
   EnvironmentSnapshot,

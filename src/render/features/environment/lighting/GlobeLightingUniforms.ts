@@ -1,7 +1,3 @@
-import type { CloudShadowSampling } from '../../volume/clouds/CloudScenePass.js';
-import { cloudCycloneSurfaceShader, cloudSurfaceShader } from '../../volume/clouds/CloudSurfaceShader.js';
-import { CLOUD_GLOBAL_MAP_UNIFORM_BYTES } from '../../volume/clouds/CloudGlobalMapParameters.js';
-import { CLOUD_CYCLONE_UNIFORM_BYTES } from '../../volume/clouds/CloudCycloneVolume.js';
 import wetLandResponse from './shaders/globeWeatherSurface.wgsl';
 import lightingCode from './shaders/globeLighting.wgsl';
 import atmosphereCode from './shaders/globeLightingAtmosphere.wgsl';
@@ -18,8 +14,6 @@ import type { NaturalLightSnapshot } from './NaturalLightingState.js';
 import type { AtmosphereViewFrame } from '../atmosphere/AtmosphereViewRenderer.js';
 
 export interface GlobeLightingOptions {
-  /** Borrowed initialized-in-frame BSM addresses; the cloud generation outlives this reader. */
-  readonly cloudShadow?: CloudShadowSampling | undefined;
   /** Actual Globe radii in ECEF metres; already admitted by the geometry receiving owner. */
   readonly radii: readonly [number, number, number];
   /** Positive pre-exposure derived once from admitted Scene EV and physical material/light bounds. */
@@ -73,16 +67,9 @@ export class GlobeLightingUniforms {
   ) {
     this.variantKey =
       Number(_options.transmittance !== undefined) +
-      '.' +
-      Number(_options.cloudShadow !== undefined) +
-      (_options.cloudShadow?.hasCycloneVolume ? '.cyclone' : '') +
+      '.0' +
       (_options.weatherSurface ? '.wet-land' : '');
-    this.shaderArguments =
-      _options.transmittance === undefined
-        ? ''
-        : _options.cloudShadow === undefined
-          ? ',input.positionRelativeWC'
-          : ',input.positionRelativeWC,input.position.xy';
+    this.shaderArguments = _options.transmittance === undefined ? '' : ',input.positionRelativeWC';
     let code = _options.transmittance === undefined ? lightingCode : atmosphereCode;
     if (_options.weatherSurface) {
       code = code
@@ -91,16 +78,6 @@ export class GlobeLightingUniforms {
           'weatherSurface:vec4f,weatherReserved0:vec4f,weatherReserved1:vec4f,weatherReserved2:vec4f,'
         )
         .replace('// WEATHER_SURFACE_RESPONSE', wetLandResponse);
-    }
-    if (_options.cloudShadow !== undefined) {
-      code =
-        (_options.cloudShadow.hasCycloneVolume ? cloudCycloneSurfaceShader : cloudSurfaceShader) +
-        code
-          .replace('positionRelativeWC: vec3f)', 'positionRelativeWC: vec3f, screenCoordinate:vec2f)')
-          .replace(
-            ' * select(vec3f(1.0)',
-            ' * cloudSurfaceTransmission(positionRelativeWC, naturalLighting.sunDirectionLux.xyz,screenCoordinate) * select(vec3f(1.0)'
-          );
     }
     this.shaderCode = code;
     this._generation = _backend.deviceGeneration;
@@ -262,28 +239,6 @@ export class GlobeLightingUniforms {
         texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
       });
     }
-    const clouds = this._options.cloudShadow;
-    if (clouds !== undefined) {
-      entries.push(
-        { binding: 2, visibility: 2, buffer: { type: 'uniform', minBindingSize: 16 } },
-        { binding: 3, visibility: 2, buffer: { type: 'uniform', minBindingSize: 144 } },
-        { binding: 4, visibility: 2, buffer: { type: 'uniform', minBindingSize: 640 } },
-        { binding: 5, visibility: 2, texture: { sampleType: 'unfilterable-float', viewDimension: '3d' } },
-        {
-          binding: 6,
-          visibility: 2,
-          buffer: { type: 'uniform', minBindingSize: CLOUD_GLOBAL_MAP_UNIFORM_BYTES },
-        },
-        { binding: 7, visibility: 2, texture: { sampleType: 'float', viewDimension: '2d' } },
-        { binding: 8, visibility: 2, sampler: { type: 'filtering' } },
-        {
-          binding: 9,
-          visibility: 2,
-          buffer: { type: 'uniform', minBindingSize: CLOUD_CYCLONE_UNIFORM_BYTES },
-        },
-        { binding: 10, visibility: 2, texture: { sampleType: 'float', viewDimension: '3d' } }
-      );
-    }
     this.layout = await backend.bindGroupLayouts.getOrCreate({ entries });
     this._check();
     this._pages = backend.createUniformPageSet({
@@ -307,21 +262,6 @@ export class GlobeLightingUniforms {
         binding: 1,
         resource: backend.resources.get(this._options.transmittance!),
       } as (typeof bindings)[number]);
-    }
-    if (clouds !== undefined) {
-      for (const [binding, resource] of [
-        [2, clouds.surfaceParameters],
-        [3, clouds.coordinates],
-        [4, clouds.shadow],
-        [5, clouds.view],
-        [6, clouds.globalMapParameters],
-        [7, clouds.globalMapView],
-        [8, clouds.globalMapSampler],
-        [9, clouds.cycloneParameters],
-        [10, clouds.cycloneVolumeView],
-      ] as const) {
-        bindings.push({ binding, resource: backend.resources.get(resource) } as (typeof bindings)[number]);
-      }
     }
     this._group = await backend.bindGroups.getOrCreate({ layout: this.layout, bindings });
     this._check();

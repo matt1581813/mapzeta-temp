@@ -147,7 +147,6 @@ export async function main(configPath) {
     outputs.push({ path, bytes: bytes.length });
   }
   const metadataPath = resolve(projectRoot, config.build.metadataPath);
-  outputs.push(...(await copyCloudAssets(config.build.outputDirectory)));
   outputs.push(await ensureRigidBodyWasm(config.build.outputDirectory));
   await mkdir(dirname(metadataPath), { recursive: true });
   await writeFile(
@@ -183,35 +182,6 @@ function _collectInputs(metadata, rootOutput) {
   return [...inputs].sort();
 }
 
-/** Copy the frozen production numerical assets for the actual three-entry build.
- * @param {string} outputDirectory Explicit build output, including isolated review builds.
- * @returns {Promise<Array<{path:string,bytes:number}>>} Actual copied bytes for the build manifest.
- * @throws {Error} Source identity or filesystem errors; no fallback test asset is loaded.
- */
-export async function copyCloudAssets(outputDirectory) {
-  const source = resolve(projectRoot, 'src/render/features/volume/clouds/assets');
-  const destination = resolve(projectRoot, outputDirectory, 'assets/clouds');
-  const manifest = JSON.parse(await readFile(resolve(source, 'sources.json'), 'utf8'));
-  const files = manifest.assets.map(({ path, bytes }) => ({
-    file: path.startsWith('weather/') ? path : path.split('/').at(-1),
-    bytes,
-  }));
-  for (const file of ['sources.json', 'LICENSE.clouds.txt', 'LICENSE.repository.txt']) {
-    files.push({ file });
-  }
-  const outputs = [];
-  await mkdir(resolve(destination, 'weather'), { recursive: true });
-  for (const { file, bytes } of files) {
-    const path = resolve(source, file);
-    const size = (await stat(path)).size;
-    if (bytes !== undefined && bytes !== size) {
-      throw new Error('Cloud production asset size changed: ' + file);
-    }
-    await copyFile(path, resolve(destination, file));
-    outputs.push({ path: `${outputDirectory}/assets/clouds/${file}`, bytes: size });
-  }
-  return outputs;
-}
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
     await main(process.argv[2] ?? 'tools/projectConfig.json');

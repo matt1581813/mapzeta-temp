@@ -6,7 +6,7 @@ import type { BindGroupLayoutRecord } from '../../gpu/shaders/BindGroupLayoutCac
 import type { ShaderModuleHandle } from '../../gpu/shaders/ShaderModuleHandle.js';
 import type { PipelineHandle } from '../../gpu/shaders/PipelineHandle.js';
 import { createShaderSource } from '../../gpu/shaders/ShaderSource.js';
-import { releaseCloudBindings } from '../volume/clouds/CloudPassResources.js';
+import { releaseWeatherBindings } from './WeatherComputePass.js';
 import type { WeatherGpuResources } from './WeatherGpuResources.js';
 import { lightningRigBytes } from './LightningDirector.js';
 import field from './shaders/weatherField.wgsl';
@@ -368,7 +368,7 @@ export class LightningPasses {
   }
   destroy(): void {
     const b = this._backend;
-    releaseCloudBindings(b, this._groups);
+    releaseWeatherBindings(b, this._groups);
     for (const p of this._renderPipelines) {
       b.pipelineCompiler.release(p);
     }

@@ -95,7 +95,6 @@
       "tests/render/gpu/BufferRangeAllocator.test.ts",
       "tests/render/gpu/GpuBufferManager.test.ts",
       "tests/render/gpu/GpuBufferPool.test.ts",
-      "tests/render/CloudStorageWorkspace.test.ts",
       "tests/render/gpu/RenderAttachmentLayout.test.ts",
       "tests/render/gpu/GBufferManager.test.ts",
       "tests/render/gpu/TextureMipmapGenerator.test.ts",

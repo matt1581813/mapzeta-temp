@@ -6,23 +6,13 @@ import type {
   WeatherSnapshot,
   WeatherTransitionOptions,
 } from '../../../shared/weather/WeatherTypes.js';
-import { weatherPresets } from '../../../shared/weather/WeatherPresets.js';
-import { disabledWeather } from '../../../shared/weather/WeatherConfiguration.js';
-import { CloudEnvironment, type CloudEnvironmentGeneration } from '../volume/clouds/CloudEnvironment.js';
-import type { CloudParameters } from '../volume/clouds/CloudParameters.js';
 import {
-  UnifiedCloudSceneOwner,
-  type UnifiedCloudGeneration,
-} from '../volume/unifiedClouds/UnifiedCloudSceneOwner.js';
+  disabledWeather,
+  validateWeatherPipeline,
+} from '../../../shared/weather/WeatherConfiguration.js';
 import type { SceneWindHub } from '../wind/SceneWindHub.js';
 import { buildHubEnuRelativeViewProjection, WindSlice2DPass } from '../wind/visualization/WindSlice2DPass.js';
 import { WindStreamlinePass } from '../wind/visualization/WindStreamlinePass.js';
-import {
-  buildBypassCloudConfiguration,
-  UnifiedCloudWeatherBridge,
-  type BridgeCameraGeography,
-} from '../wind/UnifiedCloudWeatherBridge.js';
-import { validateCloudPipeline, type CloudConfiguration } from '../../../shared/volume/Clouds.js';
 // Bounded ordinary environment ownership adapted from accepted Cesium (Apache-2.0).
 import { validateVolumePipeline } from '../../../shared/volume/HomogeneousVolume.js';
 import type { HomogeneousVolumeConfiguration } from '../../../shared/volume/HomogeneousVolume.js';
@@ -79,10 +69,6 @@ import { TemporalResolveRoles } from '../temporalReconstruction/TemporalResolveR
 import { sceneTaaStrategy } from '../temporalReconstruction/TemporalDisplayResolve.js';
 
 interface Record {
-  readonly clouds: CloudEnvironmentGeneration | undefined;
-  readonly unifiedClouds: UnifiedCloudGeneration | undefined;
-  cloudConfiguration: CloudConfiguration;
-  cloudParameters: CloudParameters | undefined;
   volumes: readonly HomogeneousVolumeConfiguration[];
   readonly temporal: TemporalSceneHistoryEntry | undefined;
   aaConfiguration: AntiAliasingSnapshot;
@@ -124,7 +110,6 @@ interface Preparation {
   promise: Promise<void>;
 }
 export interface NaturalEnvironmentOptions {
-  readonly cloudAssetBase?: string | undefined;
   readonly backend: WebGPUBackend;
   readonly scene: Scene;
   readonly resources: ResourceClient;
@@ -157,7 +142,6 @@ export class NaturalEnvironment implements SceneFrameEffect {
   private _temporal: TemporalSceneHistory | undefined;
   private _temporalInput: TemporalFrameInput | undefined;
   private _temporalAtmosphereKey: string | undefined;
-  private _acceptedCloudShadowConfiguration: CloudConfiguration | undefined;
   private readonly _backend: WebGPUBackend;
   private readonly _scene: Scene;
   private readonly _budget: FrameLoadBudget;
@@ -202,10 +186,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
   private _bloomProjection = -1;
   private _bloomCelestial = -1;
   private _bloomConfiguration = -1;
-  private readonly _clouds: CloudEnvironment;
-  private readonly _unifiedClouds: UnifiedCloudSceneOwner;
   private readonly _windHub: SceneWindHub | undefined;
-  private readonly _cloudWeatherBridge: UnifiedCloudWeatherBridge | undefined;
   private _windSlicePass: WindSlice2DPass | undefined;
   private _windStreamlinePass: WindStreamlinePass | undefined;
   private readonly _windViewProj = new Float32Array(16);
@@ -266,32 +247,11 @@ export class NaturalEnvironment implements SceneFrameEffect {
       background: options.scene.backgroundColor,
     };
     this._acquire = () => this._budget.tryAcquirePreparationSlot();
-    this._clouds = new CloudEnvironment(
-      options.backend,
-      options.resources,
-      options.scene.camera.ellipsoid.radii,
-      options.cloudAssetBase,
-      this._onCloudReady
-    );
-    this._unifiedClouds = new UnifiedCloudSceneOwner(
-      options.backend,
-      options.resources,
-      options.scene.camera.ellipsoid.radii,
-      options.cloudAssetBase
-    );
     this._windHub = options.windHub;
-    this._cloudWeatherBridge =
-      options.windHub === undefined
-        ? undefined
-        : new UnifiedCloudWeatherBridge(options.resources, options.windHub);
   }
   /** Authoritative Scene-Worker wind hub attached to this environment, if provided. */
   get windHub(): SceneWindHub | undefined {
     return this._windHub;
-  }
-  /** Zero-edit cloud/wind weather bridge coordinating shared MZWX decoding, if attached. */
-  get cloudWeatherBridge(): UnifiedCloudWeatherBridge | undefined {
-    return this._cloudWeatherBridge;
   }
   /** Notify environment after `SceneWindHub.configure()` so solvers, visualization passes, and FrameEffect align cleanly. */
   notifyWindChanged(): void {
@@ -333,11 +293,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
       next.enabled,
       this._aaConfiguration.getSnapshot().mode
     );
-    validateCloudPipeline(
-      this._configuration.getSnapshot(),
-      next.enabled,
-      this._aaConfiguration.getSnapshot().mode
-    );
+    validateWeatherPipeline(this._configuration.getSnapshot(), next.enabled);
     // Derive UE controls once at the receiving boundary, before requested or
     // current state changes. Structural sharing keeps exposure-only LUT data.
     if (next.enabled && next.pipeline === 'unreal') {
@@ -399,11 +355,6 @@ export class NaturalEnvironment implements SceneFrameEffect {
       this._hdrConfiguration.getSnapshot().enabled,
       next.mode
     );
-    validateCloudPipeline(
-      this._configuration.getSnapshot(),
-      this._hdrConfiguration.getSnapshot().enabled,
-      next.mode
-    );
     this._aaConfigured = true;
     const retry = this._aaError !== undefined;
     if (!this._aaConfiguration.adopt(next) && !retry) {
@@ -451,7 +402,6 @@ export class NaturalEnvironment implements SceneFrameEffect {
    * @returns No value;an explicit cut invalidates history without changing Camera or allocating storage.
    */
   resetAntiAliasingHistory(): void {
-    this._current?.hdr?.invalidateCloudHistory('camera-cut');
     const current = this._current?.temporal;
     if (current !== undefined) {
       current.geometry.history.invalidate('camera-cut');
@@ -494,26 +444,6 @@ export class NaturalEnvironment implements SceneFrameEffect {
       keep
     );
   }
-  private _observeWeatherVolume(pending: Promise<void> | undefined, deferred: boolean): void {
-    if (pending === undefined) {
-      return;
-    }
-    const revision = this.weather.revision;
-    void pending.then(
-      () => {
-        if (this.weather.revision === revision && !this._destroyed) {
-          this.weather.activateVolumes(deferred ? this._clouds.publishWeatherVolume : undefined);
-          this._announce();
-        }
-      },
-      (error: unknown) => {
-        if (this.weather.revision === revision && !this._destroyed) {
-          this.weather.assetError = error;
-          this._announce();
-        }
-      }
-    );
-  }
   weatherSnapshot(): WeatherSnapshot {
     const camera = this._scene.camera;
     const p = camera.positionCartographic;
@@ -549,7 +479,6 @@ export class NaturalEnvironment implements SceneFrameEffect {
       throw new Error('Natural environment is destroyed.');
     }
     const previousConfiguration = this._configuration.getSnapshot();
-    const previousClouds = previousConfiguration.clouds;
     const previous = this._configuration.getResolved();
     const previousLayout = this._configuration.bodyLayoutKey;
     const previousBloom = this._configuration.bloomEnabled;
@@ -566,13 +495,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
     ) {
       const time = this._scene.clock.currentTime;
       this.weather.advance(time.dayNumber * 86400 + time.secondsOfDay);
-      const blending = keep ? this.weather.transitionProgress < 1 : (transition?.durationSeconds ?? 0) > 0;
-      const style = weatherPresets[weather.preset].styleIndex;
-      const deferUpload = blending && this.weather.needsVolumeHandoff(style);
-      const from = this.weather.retainedStyle(style);
-      const pending = this._clouds.selectWeather(weather, from, blending, deferUpload);
-      this.weather.configure(weather, transition, keep, pending !== undefined);
-      this._observeWeatherVolume(pending, deferUpload);
+      this.weather.configure(weather, transition, keep, false);
     }
     const previousWeather = previousConfiguration.weather ?? disabledWeather;
     const weatherPipelineChanged =
@@ -580,40 +503,6 @@ export class NaturalEnvironment implements SceneFrameEffect {
       (weather.enabled &&
         (weather.quality !== previousWeather.quality ||
           weather.assetBaseUrl !== previousWeather.assetBaseUrl));
-    // A change of consumer needs a new GPU generation even when both modes share the same texture.
-    // The uniform-only fast path may keep the current view only if it can execute the new configuration.
-    const unifiedModeChanged =
-      (previousClouds.unified !== undefined) !== (configuration.clouds.unified !== undefined) ||
-      (configuration.clouds.unified !== undefined &&
-        previousClouds.globalMap.enabled !== configuration.clouds.globalMap.enabled);
-    const cloudModeChanged =
-      unifiedModeChanged ||
-      this._clouds.selectsPlanet(previousClouds, previousWeather.enabled) !==
-        this._clouds.selectsPlanet(configuration.clouds, weather.enabled);
-    const cloudVolumeChanged =
-      this._clouds.resolveCycloneUrl(previousClouds) !==
-        this._clouds.resolveCycloneUrl(configuration.clouds) ||
-      this._clouds.resolveRegionalSeaUrl(previousClouds) !==
-        this._clouds.resolveRegionalSeaUrl(configuration.clouds);
-    if (
-      !weatherPipelineChanged &&
-      previous.mediumKey === this._configuration.getResolved().mediumKey &&
-      !cloudVolumeChanged &&
-      !cloudModeChanged &&
-      _onlyCloudUniformControlsChanged(previousConfiguration, configuration)
-    ) {
-      for (const record of [this._current, this._ready, this._resizeReady?.record]) {
-        if (record !== undefined) {
-          if (record.volumes === previousConfiguration.volumes) {
-            record.volumes = configuration.volumes;
-          }
-          this._configureCloudRecord(record, configuration.clouds);
-        }
-      }
-      this._announce();
-      return this.snapshot();
-    }
-    const cloudLightChanged = _cloudLightingChanged(previousConfiguration, configuration);
     if (this._temporalInput !== undefined) {
       const atmosphere = configuration.atmosphere;
       const key = JSON.stringify(atmosphere);
@@ -629,19 +518,8 @@ export class NaturalEnvironment implements SceneFrameEffect {
       }
     }
     const resolved = this._configuration.getResolved();
-    const cloudMaterialChanged =
-      weatherPipelineChanged ||
-      previousClouds.assets !== configuration.clouds.assets ||
-      previousClouds.highCloudManifestUrl !== configuration.clouds.highCloudManifestUrl ||
-      previousClouds.globalMap.url !== configuration.clouds.globalMap.url ||
-      previousClouds.globalMap.layer1Url !== configuration.clouds.globalMap.layer1Url ||
-      previousClouds.globalMap.manifestUrl !== configuration.clouds.globalMap.manifestUrl ||
-      previousClouds.globalMap.frameIndex !== configuration.clouds.globalMap.frameIndex ||
-      cloudVolumeChanged ||
-      cloudModeChanged;
     const structural =
-      previousClouds.enabled !== configuration.clouds.enabled ||
-      cloudMaterialChanged ||
+      weatherPipelineChanged ||
       previousVolumes !== this._configuration.getSnapshot().volumes.length > 0 ||
       previous.enabled !== resolved.enabled ||
       (resolved.enabled && previous.mediumKey !== resolved.mediumKey) ||
@@ -667,13 +545,6 @@ export class NaturalEnvironment implements SceneFrameEffect {
     this._configureBloom(this._current?.bloom);
     this._configureBloom(this._ready?.bloom);
     this._configureBloom(this._resizeReady?.record.bloom);
-    if (!configuration.clouds.enabled || cloudMaterialChanged || previous.mediumKey !== resolved.mediumKey) {
-      this._clouds.cancelPending();
-    }
-    if (!configuration.clouds.enabled || configuration.clouds.unified === undefined || cloudMaterialChanged) {
-      this._unifiedClouds.cancelPending();
-      this._cloudWeatherBridge?.cancelPending();
-    }
     if (structural) {
       this._epoch++;
       this._preparation?.controller.abort();
@@ -691,14 +562,6 @@ export class NaturalEnvironment implements SceneFrameEffect {
       if (record !== undefined && record.volumes.length > 0 === volumes.length > 0) {
         record.volumes = volumes;
         record.hdr?.configureVolumes(volumes);
-      }
-    }
-    for (const record of [this._current, this._ready, this._resizeReady?.record]) {
-      if (record !== undefined) {
-        this._configureCloudRecord(record, this._configuration.getSnapshot().clouds);
-        if (cloudLightChanged) {
-          record.hdr?.invalidateCloudHistory('light-configuration');
-        }
       }
     }
     this._syncRecordExposure();
@@ -824,11 +687,6 @@ export class NaturalEnvironment implements SceneFrameEffect {
   prepareFrame(): void {
     if (this._finishWeather) {
       this._finishWeather = false;
-      const selection = this._clouds.selectWeather(this.weather.configuration, this.weather.toStyle, false);
-      if (selection !== undefined) {
-        this.weather.loading = true;
-        this._observeWeatherVolume(selection, false);
-      }
       this._configureCaptured(
         withEnvironmentWeather(this._configuration.getSnapshot(), this.weather.configuration)
       );
@@ -841,7 +699,6 @@ export class NaturalEnvironment implements SceneFrameEffect {
       this._temporal?.adopt(next.temporal);
       const previous = this._current;
       this._current = next;
-      this._adoptCloudRecord(next);
       if (previous !== undefined) {
         this._releaseRecord(previous, previous.view !== next.view);
       }
@@ -934,23 +791,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
     this._display.moonExposureMultiplier = this._bodies.moonExposureMultiplier;
     this._medium?.beginFrame(this._acquire);
     this._medium?.encode(encoder);
-    this._clouds.beginFrame(encoder, this._acquire);
     if (frame !== undefined) {
-      frame.clouds?.pass!.beginFrame(
-        inputs.view!,
-        this._lightState.getSnapshot()!,
-        this._scene.camera.frameView,
-        this._scene.timestamp,
-        inputs.draws.length > 0
-      );
-      frame.clouds?.pass!.encodeShadows(encoder);
-      frame.unifiedClouds?.pass.beginFrame(
-        this._scene.camera.frameView,
-        this._backend.width,
-        this._backend.height,
-        this._lightState.getSnapshot()!,
-        this._scene.timestamp
-      );
       frame.bodies.beginFrame();
       if (frame.view !== undefined) {
         frame.view.beginFrame(
@@ -1110,11 +951,6 @@ export class NaturalEnvironment implements SceneFrameEffect {
     if (frame?.sdrTemporal !== undefined) {
       frame.temporal!.state.settleFrame(accepted && this._compositeEncoded);
     }
-    if (accepted && this._compositeEncoded && frame?.temporal !== undefined) {
-      this._acceptedCloudShadowConfiguration = frame.cloudConfiguration;
-    }
-    frame?.clouds?.pass!.endFrame();
-    this._clouds.endFrame();
     let staleMedium = false;
     frame?.bodies.endFrame(accepted);
     frame?.transmission?.endFrame(accepted);
@@ -1131,7 +967,6 @@ export class NaturalEnvironment implements SceneFrameEffect {
       frame.bodies.layout === this._configuration.bodyLayoutKey &&
       frame.bloomRequested === this._configuration.bloomEnabled &&
       frame.volumes === this._configuration.getSnapshot().volumes &&
-      frame.cloudConfiguration === this._configuration.getSnapshot().clouds &&
       frame.resolved.enabled === this._configuration.getResolved().enabled &&
       frame.resolved.mediumKey === this._configuration.getResolved().mediumKey
     ) {
@@ -1227,14 +1062,10 @@ export class NaturalEnvironment implements SceneFrameEffect {
         surface.depth,
         current.bodies.layout,
         current.bloomRequested,
-        controller.signal,
-        current.clouds,
-        current.unifiedClouds,
-        current.cloudConfiguration
+        controller.signal
       );
       try {
         this._check(epoch, controller.signal);
-        this._configureCloudRecord(record, current.cloudConfiguration);
       } catch (error) {
         this._releaseRecord(record, false);
         throw error;
@@ -1277,7 +1108,6 @@ export class NaturalEnvironment implements SceneFrameEffect {
       this._temporal?.adopt(prepared.record.temporal);
       const previous = this._current;
       this._current = prepared.record;
-      this._adoptCloudRecord(prepared.record);
       if (previous !== undefined) {
         this._releaseRecord(previous, previous.view !== prepared.record.view);
       }
@@ -1333,13 +1163,10 @@ export class NaturalEnvironment implements SceneFrameEffect {
     }
     this._temporal?.destroy();
     this._bodies.destroy();
-    this._clouds.destroy();
-    this._cloudWeatherBridge?.destroy();
     this._windSlicePass?.destroy();
     this._windSlicePass = undefined;
     this._windStreamlinePass?.destroy();
     this._windStreamlinePass = undefined;
-    this._unifiedClouds.destroy();
     this._medium?.destroy();
     this._medium = undefined;
     this._postProcess.destroy();
@@ -1437,35 +1264,6 @@ export class NaturalEnvironment implements SceneFrameEffect {
     if (resolved.enabled && (active === undefined || active.resolved.mediumKey !== resolved.mediumKey)) {
       return;
     }
-    const requestedClouds = this._configuration.getSnapshot().clouds;
-    const wantsUnifiedClouds = requestedClouds.enabled && requestedClouds.unified !== undefined;
-    const clouds =
-      requestedClouds.enabled && !wantsUnifiedClouds
-        ? await this._clouds.prepare(
-            requestedClouds,
-            medium!,
-            signal,
-            this.weather.configuration.enabled ? this.weather : undefined
-          )
-        : undefined;
-    const unifiedClouds = wantsUnifiedClouds
-      ? await this._unifiedClouds.prepare(
-          this._effectiveUnifiedCloudConfig(requestedClouds),
-          signal,
-          this._scene.camera.frameView.positionWC
-            ? Math.hypot(
-                this._scene.camera.frameView.positionWC.x,
-                this._scene.camera.frameView.positionWC.y,
-                this._scene.camera.frameView.positionWC.z
-              ) - this._scene.camera.ellipsoid.maximumRadius
-            : undefined
-        )
-      : undefined;
-    this._check(pending.epoch, signal);
-    const cloudConfiguration = this._configuration.getSnapshot().clouds;
-    if (cloudConfiguration.enabled && clouds === undefined && unifiedClouds === undefined) {
-      return;
-    }
     // A cancelled/failed first volume may have prepared depth without ever publishing a reader.
     if (
       !resolved.enabled &&
@@ -1477,9 +1275,6 @@ export class NaturalEnvironment implements SceneFrameEffect {
     }
     if (
       this._current !== undefined &&
-      this._current.clouds === clouds &&
-      this._current.unifiedClouds === unifiedClouds &&
-      this._current.cloudConfiguration === cloudConfiguration &&
       this._current.resolved.enabled === resolved.enabled &&
       this._current.volumes.length > 0 === this._configuration.getSnapshot().volumes.length > 0 &&
       this._current.linearSdr === this._linearSdrRequested &&
@@ -1528,13 +1323,10 @@ export class NaturalEnvironment implements SceneFrameEffect {
         depth,
         layout,
         bloomRequested,
-        signal,
-        clouds,
-        unifiedClouds
+        signal
       );
       this._check(pending.epoch, signal);
       record.resolved = this._configuration.getResolved();
-      this._configureCloudRecord(record, this._configuration.getSnapshot().clouds);
       this._discardReady();
       this._ready = record;
       record = undefined;
@@ -1561,10 +1353,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
     depth: SceneDepthSnapshot | undefined,
     layout: number,
     bloomRequested: boolean,
-    signal: AbortSignal,
-    clouds?: CloudEnvironmentGeneration,
-    unifiedClouds?: UnifiedCloudGeneration,
-    cloudConfiguration: CloudConfiguration = this._configuration.getSnapshot().clouds
+    signal: AbortSignal
   ): Promise<Record> {
     const target = new SceneColorTarget(this._backend);
     const settings = this._hdrSettings.getSnapshot();
@@ -1592,12 +1381,6 @@ export class NaturalEnvironment implements SceneFrameEffect {
     let hdr: HdrScenePasses | undefined;
     let lighting: GlobeLightingUniforms | undefined;
     let temporal: TemporalSceneHistoryEntry | undefined;
-    if (clouds !== undefined) {
-      this._clouds.retain(clouds);
-    }
-    if (unifiedClouds !== undefined) {
-      this._unifiedClouds.retain(unifiedClouds);
-    }
     try {
       if (physical) {
         lighting = await GlobeLightingUniforms.create(this._backend, {
@@ -1609,7 +1392,6 @@ export class NaturalEnvironment implements SceneFrameEffect {
           ],
           preExposure: this._configuration.surfacePreExposure,
           transmittance: view?.transmittance.view,
-          cloudShadow: clouds?.pass!.preparedShadowResources,
           signal,
         });
       }
@@ -1675,8 +1457,6 @@ export class NaturalEnvironment implements SceneFrameEffect {
           physical,
           signal,
           volumes,
-          clouds: clouds?.pass,
-          unifiedClouds: unifiedClouds?.pass,
           temporal:
             temporal === undefined
               ? undefined
@@ -1734,11 +1514,6 @@ export class NaturalEnvironment implements SceneFrameEffect {
       const latestVolumes = this._configuration.getSnapshot().volumes;
       hdr?.configureVolumes(latestVolumes);
       const record: Record = {
-        clouds,
-        unifiedClouds,
-        cloudConfiguration,
-        cloudParameters:
-          clouds === undefined ? undefined : this._clouds.parameters(clouds, cloudConfiguration),
         volumes: latestVolumes,
         temporal,
         aaConfiguration,
@@ -1787,133 +1562,12 @@ export class NaturalEnvironment implements SceneFrameEffect {
         this._colors.release(color);
       }
       lighting?.destroy();
-      if (clouds !== undefined) {
-        this._clouds.release(clouds);
-      }
-      if (unifiedClouds !== undefined) {
-        this._unifiedClouds.release(unifiedClouds);
-      }
       if (temporal !== undefined) {
         this._temporal!.release(temporal);
       }
       throw error;
     }
   }
-  /**
-   * @private Apply numeric cloud edits only to matching native input generations, outside encoding.
-   */
-  private _configureCloudRecord(record: Record, configuration: CloudConfiguration): void {
-    if (record.cloudConfiguration === configuration) {
-      return;
-    }
-    if (record.unifiedClouds !== undefined) {
-      if (
-        configuration.enabled &&
-        configuration.unified !== undefined &&
-        this._unifiedClouds.matchesMaterial(
-          record.unifiedClouds,
-          this._effectiveUnifiedCloudConfig(configuration)
-        )
-      ) {
-        record.cloudConfiguration = configuration;
-        record.unifiedClouds.pass.setSettings(
-          configuration.unified,
-          configuration.globalMap.longitudeOffsetDegrees
-        );
-        if (this._windHub?.configuration.bridgeCloudWeather === true) {
-          this._syncUnifiedCloudWeatherBridge(record, configuration);
-        } else {
-          record.unifiedClouds.pass.setWeatherFrame?.(configuration.globalMap.frameIndex);
-        }
-      }
-      return;
-    }
-    if (record.clouds === undefined) {
-      if (!configuration.enabled) {
-        record.cloudConfiguration = configuration;
-      }
-      return;
-    }
-    if (
-      !configuration.enabled ||
-      !this._clouds.matchesMaterial(
-        record.clouds,
-        configuration,
-        this.weather.configuration.enabled ? this.weather.configuration : undefined
-      ) ||
-      record.resolved.mediumKey !== this._configuration.getResolved().mediumKey
-    ) {
-      return;
-    }
-    record.cloudConfiguration = configuration;
-    record.cloudParameters = this._clouds.parameters(record.clouds, configuration);
-    record.clouds.pass!.configure(
-      record.cloudParameters,
-      this._clouds.radiance,
-      configuration.globalMap,
-      this._clouds.usesDefaultLayers(configuration),
-      configuration.cyclones,
-      configuration.motion,
-      configuration.regionalSea
-    );
-    record.hdr?.invalidateCloudHistory('cloud-content');
-  }
-  /**
-   * @private Adopt the complete reader generation before its first actual frame.
-   */
-  private _adoptCloudRecord(record: Record): void {
-    if (record.clouds !== undefined) {
-      record.clouds.pass!.configure(
-        record.cloudParameters!,
-        this._clouds.radiance,
-        record.cloudConfiguration.globalMap,
-        this._clouds.usesDefaultLayers(record.cloudConfiguration),
-        record.cloudConfiguration.cyclones,
-        record.cloudConfiguration.motion,
-        record.cloudConfiguration.regionalSea
-      );
-      // A shared cloud generation keeps the drawable record's coverage until real adoption, including resize/AA changes.
-      record.clouds.pass!.shadowCoordinates.configureRasterCoverage(
-        record.source.width,
-        record.source.height,
-        record.temporal !== undefined
-      );
-    }
-    this._clouds.adopt(record.clouds);
-    this._syncUnifiedCloudWeatherBridge(record, record.cloudConfiguration);
-  }
-  private _effectiveUnifiedCloudConfig(clouds: CloudConfiguration): CloudConfiguration {
-    return buildBypassCloudConfiguration(clouds, this._windHub?.configuration.bridgeCloudWeather === true);
-  }
-  private _cameraBridgeGeography(): BridgeCameraGeography | undefined {
-    const geo = this._scene.camera.positionCartographic;
-    if (geo === undefined) {
-      return undefined;
-    }
-    return {
-      longitudeDeg: (geo.longitude * 180) / Math.PI,
-      latitudeDeg: (geo.latitude * 180) / Math.PI,
-      altitudeMetres: geo.height,
-    };
-  }
-  private _syncUnifiedCloudWeatherBridge(record: Record | undefined, clouds: CloudConfiguration): void {
-    if (this._cloudWeatherBridge === undefined) {
-      return;
-    }
-    void this._cloudWeatherBridge.sync(
-      record?.unifiedClouds?.renderer,
-      clouds,
-      this._cameraBridgeGeography()
-    );
-  }
-  /**
-   * @private Only accepted completion of the final sky row wakes record preparation.
-   */
-  private readonly _onCloudReady = (): void => {
-    if (!this._destroyed) {
-      this._requestPreparation();
-    }
-  };
   private get _linearSdrRequested(): boolean {
     return (
       this._hasModels && !this._lightingRequested && !this._hdrSettings.getSnapshot().configuration.enabled
@@ -2194,7 +1848,6 @@ export class NaturalEnvironment implements SceneFrameEffect {
     return current !== undefined &&
       current.activeRevision === this._configuration.revision &&
       current.volumes === this._configuration.getSnapshot().volumes &&
-      current.cloudConfiguration === this._configuration.getSnapshot().clouds &&
       current.bodies.layout === this._configuration.bodyLayoutKey &&
       current.bloomRequested === this._configuration.bloomEnabled &&
       current.resolved.enabled === resolved.enabled &&
@@ -2258,16 +1911,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
       this._hdrConfiguration.getSnapshot().enabled,
       this._aaConfiguration.getSnapshot().mode
     );
-    validateCloudPipeline(
-      snapshot,
-      this._hdrConfiguration.getSnapshot().enabled,
-      this._aaConfiguration.getSnapshot().mode
-    );
-    if (snapshot.clouds.enabled && snapshot.clouds.unified !== undefined) {
-      this._unifiedClouds.materialKey(this._effectiveUnifiedCloudConfig(snapshot.clouds));
-    } else {
-      this._clouds.admit(snapshot.clouds, snapshot.weather);
-    }
+    validateWeatherPipeline(snapshot, this._hdrConfiguration.getSnapshot().enabled);
     const requested = this._hdrSettings.getSnapshot().unreal
       ? this._unrealSettings!.snapshot.globalExposure
       : undefined;
@@ -2328,15 +1972,6 @@ export class NaturalEnvironment implements SceneFrameEffect {
     input.celestialRevision = this._celestial.revision;
     input.moonVisible = this._bodies.moonDraw !== undefined;
     record.temporal!.state.capture(input, view);
-    // Cloud density/adoption changes the actual ground illumination. Reject only surface history;
-    // preparation and discarded frames must not publish this accepted shadow predecessor.
-    if (
-      record.lighting !== undefined &&
-      (record.cloudConfiguration.enabled || this._acceptedCloudShadowConfiguration?.enabled) &&
-      record.cloudConfiguration !== this._acceptedCloudShadowConfiguration
-    ) {
-      record.temporal!.state.flags |= 4;
-    }
   }
   /**
    * @private Numeric edits affect matching actual modes only;older drawable modes retain their own revisions during preparation.
@@ -2420,7 +2055,6 @@ export class NaturalEnvironment implements SceneFrameEffect {
   private _retireCurrent(): void {
     const record = this._current;
     this._current = undefined;
-    this._clouds.adopt(undefined);
     if (record !== undefined) {
       this._releaseRecord(record, true);
     }
@@ -2440,12 +2074,6 @@ export class NaturalEnvironment implements SceneFrameEffect {
     record.target.destroy();
     this._colors.release(record.color);
     record.lighting?.destroy();
-    if (record.clouds !== undefined) {
-      this._clouds.release(record.clouds);
-    }
-    if (record.unifiedClouds !== undefined) {
-      this._unifiedClouds.release(record.unifiedClouds);
-    }
     if (releaseView) {
       record.view?.destroy();
     }
@@ -2463,34 +2091,6 @@ function _celestialAppearanceChanged(
     (previous?.scale ?? 1) !== (next?.scale ?? 1) ||
     (previous?.halo.scale ?? 1) !== (next?.halo.scale ?? 1) ||
     (previous?.halo.intensity ?? 1) !== (next?.halo.intensity ?? 1)
-  );
-}
-
-/** @private Keep equivalent atmosphere/light owners out of a live map-only edit. */
-function _onlyCloudUniformControlsChanged(
-  previous: EnvironmentConfigurationSnapshot,
-  next: EnvironmentConfigurationSnapshot
-): boolean {
-  const a = previous.clouds;
-  const b = next.clouds;
-  return (
-    a.enabled &&
-    b.enabled &&
-    a.assets === b.assets &&
-    a.coverage === b.coverage &&
-    a.layers === b.layers &&
-    (a.unified !== undefined) === (b.unified !== undefined) &&
-    a.globalMap.enabled === b.globalMap.enabled &&
-    (a.globalMap !== b.globalMap ||
-      a.cyclones !== b.cyclones ||
-      a.motion !== b.motion ||
-      a.unified !== b.unified) &&
-    a.highCloudManifestUrl === b.highCloudManifestUrl &&
-    a.globalMap.url === b.globalMap.url &&
-    a.globalMap.layer1Url === b.globalMap.layer1Url &&
-    a.globalMap.manifestUrl === b.globalMap.manifestUrl &&
-    a.globalMap.frameIndex === b.globalMap.frameIndex &&
-    JSON.stringify({ ...previous, clouds: undefined }) === JSON.stringify({ ...next, clouds: undefined })
   );
 }
 
@@ -2512,45 +2112,4 @@ function _requireJointExposure(globalExposure: number, sceneExposure: number): v
   ) {
     throw new RangeError('UE source/output exposure must be positive finite f32.');
   }
-}
-
-/** Compare only effective physical light edits at the configuration boundary; exposure and continuous ephemeris are absent.
- * @private
- */
-function _cloudLightingChanged(
-  previous: EnvironmentConfigurationSnapshot,
-  next: EnvironmentConfigurationSnapshot
-): boolean {
-  const a = previous.light;
-  const b = next.light;
-  if (
-    a.kind !== b.kind ||
-    (a.illuminanceLux ?? a.intensity * 50000) !== (b.illuminanceLux ?? b.intensity * 50000)
-  ) {
-    return true;
-  }
-  for (let index = 0; index < 3; index++) {
-    if (a.color[index] !== b.color[index]) {
-      return true;
-    }
-  }
-  if (a.kind === 'directional') {
-    const lengthA = Math.hypot(...a.direction!);
-    const lengthB = Math.hypot(...b.direction!);
-    for (let index = 0; index < 3; index++) {
-      if (a.direction![index]! / lengthA !== b.direction![index]! / lengthB) {
-        return true;
-      }
-    }
-  }
-  const moonA = previous.naturalLighting;
-  const moonB = next.naturalLighting;
-  return (
-    moonA.moonEnabled !== moonB.moonEnabled ||
-    (moonB.moonEnabled &&
-      (moonA.moonIlluminanceLux !== moonB.moonIlluminanceLux ||
-        moonA.moonColor.red !== moonB.moonColor.red ||
-        moonA.moonColor.green !== moonB.moonColor.green ||
-        moonA.moonColor.blue !== moonB.moonColor.blue))
-  );
 }

@@ -1,15 +1,10 @@
 import type { WeatherVolumeLoader } from './WeatherVolumeLoader.js';
 import { weatherPresets } from '../../../shared/weather/WeatherPresets.js';
 import { weatherVolumeStyles } from '../../../shared/weather/WeatherVolume.js';
-import type { CloudAtmosphereSampling } from '../volume/clouds/CloudAtmosphereInputs.js';
 import type { WebGPUBackend } from '../../gpu/WebGPUBackend.js';
-import type { CloudTextureSet } from '../volume/clouds/CloudTextureSet.js';
-import { releaseCloudBindings } from '../volume/clouds/CloudPassResources.js';
-import type { CloudFrameCoordinates } from '../volume/clouds/CloudFrameCoordinates.js';
 import type { NaturalLightSnapshot } from '../environment/lighting/NaturalLightingState.js';
 import type { WeatherSystem } from './WeatherSystem.js';
 import type { WeatherQualityMode } from '../../../shared/weather/WeatherTypes.js';
-import type { CloudGlobalMapConfiguration } from '../../../shared/volume/Clouds.js';
 import { packWeatherZones } from '../../../shared/weather/WeatherZoneMath.js';
 import { weatherPipelineConfig } from '../../../shared/weather/WeatherPipelineConfig.js';
 import {
@@ -18,7 +13,35 @@ import {
   weatherLightingShader,
 } from './WeatherLightingCachePass.js';
 import { WeatherDensityContextPass, weatherDensityShader } from './WeatherDensityContextPass.js';
-import type { WeatherBindings } from './WeatherComputePass.js';
+import { releaseWeatherBindings, type WeatherBindings } from './WeatherComputePass.js';
+
+export interface WeatherAtmosphereSampling {
+  readonly transmittance: GPUTextureView;
+  readonly multipleScattering: GPUTextureView;
+  readonly skyIrradiance: GPUTextureView;
+}
+export interface WeatherCloudTextureSet {
+  readonly views: readonly GPUTextureView[];
+  readonly samplers: readonly GPUSampler[];
+  readonly cycloneVolumeView: GPUTextureView;
+  readonly hasCycloneVolume: boolean;
+  readonly globalMapView: GPUTextureView;
+  readonly globalMapWidth: number;
+}
+export interface WeatherFrameCoordinates {
+  readonly mappedObserver: Float64Array;
+  readonly packed: Float32Array;
+  mapDirection(direction: readonly number[], output: Float64Array): Float64Array;
+}
+export interface WeatherGlobalMapConfiguration {
+  readonly enabled: boolean;
+  readonly longitudeOffsetDegrees: number;
+  readonly threshold: number;
+  readonly contrast: number;
+  readonly channel: 'r' | 'g' | 'b' | 'alpha' | 'luminance';
+  readonly polarFadeStartDegrees: number;
+  readonly polarFadeStrength: number;
+}
 type TextureResource = GPUTextureView | GPUSampler;
 interface ImageSlot {
   binding: number;
@@ -55,14 +78,14 @@ export class WeatherGpuResources {
   private _driftTime = 0;
   private _slice = -1;
   private _lightRevision = -1;
-  private _map: CloudGlobalMapConfiguration | undefined;
+  private _map: WeatherGlobalMapConfiguration | undefined;
   private readonly _groups: WeatherBindings[] = [];
   private _references = 1;
   densityDispatches = 0;
   lightingDispatches = 0;
   constructor(
     private readonly _backend: WebGPUBackend,
-    private readonly _clouds: CloudTextureSet,
+    private readonly _clouds: WeatherCloudTextureSet,
     readonly system: WeatherSystem,
     readonly quality: WeatherQualityMode,
     readonly volumes: WeatherVolumeLoader
@@ -173,7 +196,7 @@ export class WeatherGpuResources {
     source: GPUTextureView,
     coverage: GPUTextureView,
     depth: GPUTextureView,
-    air: CloudAtmosphereSampling,
+    air: WeatherAtmosphereSampling,
     distant?: GPUTextureView
   ): Promise<WeatherBindings> {
     const slots: WeatherSampledSlot[] = [
@@ -245,9 +268,9 @@ export class WeatherGpuResources {
   }
   /** Snap density only after a voxel displacement. Exact camera high/low coordinates continue to move inside a cell. */
   capture(
-    c: CloudFrameCoordinates,
+    c: WeatherFrameCoordinates,
     light: NaturalLightSnapshot,
-    map: CloudGlobalMapConfiguration | undefined,
+    map: WeatherGlobalMapConfiguration | undefined,
     cyclones: Float32Array
   ): boolean {
     const v = this._values;
@@ -489,7 +512,7 @@ export class WeatherGpuResources {
     }
     this._lighting?.destroy();
     this._density?.destroy();
-    releaseCloudBindings(
+    releaseWeatherBindings(
       this._backend,
       this._groups.map((g) => g.group)
     );

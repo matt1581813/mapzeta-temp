@@ -11,7 +11,6 @@
  *   from `windActiveGeneration` (`SceneWindHub` FrameTransaction-settled state) without faking cross-submit atomicity.
  */
 
-import type { CloudConfiguration } from '../../../shared/volume/Clouds.js';
 import {
   DEFAULT_REGION_ENTER_ALTITUDE_METRES,
   parseGlobalWeatherStateManifest,
@@ -31,11 +30,42 @@ import {
   type WeatherExchangeEndpoint,
 } from '../../../shared/wind/WeatherExchangeProtocol.js';
 import type { ResourceOperation } from '../../resources/ResourceClient.js';
-import type {
-  GlobalSynopticCycloneConfig,
-  UnifiedCloudRegionOverlay,
-} from '../volume/unifiedClouds/UnifiedCloudRenderer.js';
 import type { SceneWindHub } from './SceneWindHub.js';
+
+export interface BridgeableCloudConfiguration {
+  readonly enabled: boolean;
+  readonly unified?: {
+    readonly enabled?: boolean;
+    readonly globalCloudEnabled?: boolean;
+  };
+  readonly globalMap: {
+    readonly enabled: boolean;
+    readonly url?: string | undefined;
+    readonly manifestUrl?: string | undefined;
+    readonly frameIndex: number;
+  };
+}
+
+export interface UnifiedCloudRegionOverlay {
+  readonly boundsDeg: readonly [number, number, number, number];
+  readonly featherDeg: number;
+  readonly layer0: WeatherStateRaster;
+  readonly layer1?: WeatherStateRaster | undefined;
+  readonly maxAltitudeMetres?: number | undefined;
+  readonly preserveFade?: boolean | undefined;
+}
+
+export interface GlobalSynopticCycloneConfig {
+  readonly enabled: boolean;
+  readonly longitudeDeg: number;
+  readonly latitudeDeg: number;
+  readonly eyeRadiusKm: number;
+  readonly eyewallWidthKm: number;
+  readonly outerRadiusKm: number;
+  readonly intensity: number;
+  readonly outflowScale: number;
+  readonly hemisphere: 'north' | 'south';
+}
 
 /** Narrow read-only public surface satisfied natively by `UnifiedCloudRenderer` and unit-test mocks. */
 export interface UnifiedCloudBridgeTarget {
@@ -70,7 +100,7 @@ function isMzwxPath(url: string): boolean {
  * Determine whether a `CloudConfiguration` requests an MZWX-backed global weather source
  * eligible for zero-edit external bridging via Resource Worker.
  */
-export function isBridgeableMzwxCloudConfiguration(config: CloudConfiguration): boolean {
+export function isBridgeableMzwxCloudConfiguration(config: BridgeableCloudConfiguration): boolean {
   if (!config.enabled || config.unified === undefined || !config.globalMap.enabled) {
     return false;
   }
@@ -81,16 +111,15 @@ export function isBridgeableMzwxCloudConfiguration(config: CloudConfiguration): 
 }
 
 /**
- * Build the internal `CloudConfiguration` passed to `UnifiedCloudSceneOwner` (`materialKey`, `prepare`,
- * and `matchesMaterial`) so `UnifiedCloudSceneOwner` skips duplicate Scene-Worker MZWX fetching/decoding
- * while preserving `unified.globalCloudEnabled` for GPU cloud shading.
+ * Build the internal weather-bridge configuration so a consumer skips duplicate Scene-Worker MZWX
+ * fetching/decoding while preserving `unified.globalCloudEnabled` for GPU shading.
  *
  * When `bridgeActive` is false or the source is not MZWX-backed, returns the exact input object unchanged.
  */
-export function buildBypassCloudConfiguration(
-  config: CloudConfiguration,
+export function buildBypassCloudConfiguration<T extends BridgeableCloudConfiguration>(
+  config: T,
   bridgeActive: boolean
-): CloudConfiguration {
+): T {
   if (!bridgeActive || !isBridgeableMzwxCloudConfiguration(config)) {
     return config;
   }
@@ -188,7 +217,7 @@ export class UnifiedCloudWeatherBridge {
    */
   sync(
     target: UnifiedCloudBridgeTarget | undefined,
-    configuration: CloudConfiguration,
+    configuration: BridgeableCloudConfiguration,
     cameraGeo?: BridgeCameraGeography
   ): Promise<void> {
     if (this._destroyed) {

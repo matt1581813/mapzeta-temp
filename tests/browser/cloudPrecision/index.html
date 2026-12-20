@@ -1,6 +1,0 @@
-<!doctype html><meta charset="utf-8"><title>云坐标精度 / 原生未运行</title>
-<style>body{font:15px sans-serif;background:#15202b;color:#eee}canvas{width:256px;height:256px}</style>
-<h1>云高低位算术探针</h1><p>离线准备完成；未自动请求适配器、设备或浏览器运行。性能与画质不在本页验收范围。</p><canvas width="8" height="8"></canvas>
-<script type="module">
-window.startReviewedPrecision=(request)=>{if(request.authorized!==true)throw new Error('New reviewed authorization required');const worker=new Worker('/dist/probeWorker.js',{type:'module'}),canvas=document.querySelector('canvas').transferControlToOffscreen();window.precisionWorker=worker;window.precisionResult=new Promise((resolve,reject)=>{worker.onmessage=event=>resolve(event.data);worker.onerror=event=>reject(new Error(event.message));});worker.postMessage({...request,canvas},[canvas]);};
-</script>

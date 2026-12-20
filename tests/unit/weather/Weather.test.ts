@@ -117,43 +117,37 @@ test('weather configuration detaches nested state and rejects accessors, sparse 
   }
   assert.equal(invoked, 0);
 });
-test('weather controls shape at the external boundary and normalized requests survive both clone boundaries', () => {
-  for (const clouds of [{ layers: [] }, { coverage: 0.3 }]) {
-    assert.throws(
-      () => EnvironmentConfiguration.normalize({ atmosphere: air, weather: { enabled: true }, clouds }),
-      /controls clouds.layers and clouds.coverage/
-    );
-    const manual = EnvironmentConfiguration.normalize({ atmosphere: air, clouds });
-    assert.throws(
-      () => withEnvironmentWeather(manual, readWeatherConfiguration({ enabled: true })),
-      /controls/
-    );
-  }
+test('weather admission enforces atmosphere and HDR and normalized requests survive both clone boundaries', () => {
   assert.throws(() => EnvironmentConfiguration.normalize({ weather: { enabled: true } }), /atmosphere/);
+  assert.throws(
+    () =>
+      withEnvironmentWeather(
+        EnvironmentConfiguration.normalize({}),
+        readWeatherConfiguration({ enabled: true })
+      ),
+    /atmosphere/
+  );
   const env = EnvironmentConfiguration.normalize({
     atmosphere: air,
     weather: { enabled: true, preset: 'rain' },
-    clouds: { globalMap: { url: 'clouds.jpg' }, cyclones: [] },
   });
   assert.throws(() => validateWeatherPipeline(env, false), /HDR/);
-  assert.equal(env.clouds.globalMap.url, 'clouds.jpg');
+  assert.equal(env.weather?.preset, 'rain');
   assert.deepEqual(EnvironmentConfiguration.normalize(structuredClone(environmentRequest(env))), env);
   assert.deepEqual(
     readEnvironmentSnapshot({ requested: structuredClone(env), revision: 1, status: 'preparing' }).requested,
     env
   );
 });
-test('disabled weather preserves legacy layers, coverage, cloud assets and atmosphere including their admission rules', () => {
+test('disabled weather preserves atmosphere configuration and its admission rules', () => {
   const base = {
     atmosphere: air,
-    clouds: { enabled: true, coverage: 0.39, layers: [{ channel: 'r', altitude: 950, height: 1350 }] },
   };
   const prior = EnvironmentConfiguration.normalize(base);
   const disabled = EnvironmentConfiguration.normalize(
     { ...base, weather: { enabled: false, preset: 'storm', zones: [zone] } },
     prior
   );
-  assert.strictEqual(disabled.clouds, prior.clouds);
   assert.deepEqual(disabled.atmosphere, prior.atmosphere);
   assert.doesNotThrow(() => validateWeatherPipeline(disabled, false));
   assert.equal(disabledWeather.enabled, false);
@@ -335,7 +329,7 @@ test('an interrupted timed transition retains both visible weights until the ret
   assert.equal(publications, 1);
 });
 
-const weatherAssets = 'src/render/features/volume/clouds/assets/weather/';
+const weatherAssets = 'src/render/features/weather/assets/weather/';
 async function volumeFile(style: number): Promise<ArrayBuffer> {
   const bytes = await readFile(weatherAssets + weatherVolumeStyles[style] + '.mzwv');
   return Uint8Array.from(bytes).buffer;

@@ -8,8 +8,6 @@ import {
 import type { WeatherOptions } from '../weather/WeatherTypes.js';
 import { weatherPresets, resolveWeatherMaterial } from '../weather/WeatherPresets.js';
 import { readHomogeneousVolumes, validateVolumePipeline } from '../volume/HomogeneousVolume.js';
-import { readCloudConfiguration, validateCloudPipeline } from '../volume/Clouds.js';
-import type { CloudOptions, CloudConfiguration } from '../volume/Clouds.js';
 import type {
   HomogeneousVolumeOptions,
   HomogeneousVolumeConfiguration,
@@ -48,7 +46,6 @@ export interface EnvironmentLightOptions {
 /** Complete environment replacement; absent atmosphere stays disabled until explicitly enabled, matching the original opt-in producer. */
 export interface EnvironmentOptions {
   readonly weather?: WeatherOptions;
-  readonly clouds?: CloudOptions;
   readonly volumes?: readonly HomogeneousVolumeOptions[];
   readonly atmosphere?: AtmosphereOptions;
   readonly naturalLighting?: NaturalLightingOptions;
@@ -67,7 +64,6 @@ export interface EnvironmentLightConfiguration {
 }
 export interface EnvironmentConfigurationSnapshot {
   readonly weather?: WeatherConfiguration;
-  readonly clouds: CloudConfiguration;
   readonly volumes: readonly HomogeneousVolumeConfiguration[];
   readonly atmosphere: AtmosphereSnapshot;
   readonly naturalLighting: NaturalLightingConfigurationSnapshot;
@@ -96,7 +92,6 @@ const fields = new Set([
   'moon',
   'sunBloom',
   'volumes',
-  'clouds',
 ]);
 const lightFields = new Set(['kind', 'direction', 'color', 'intensity', 'illuminanceLux']);
 
@@ -127,15 +122,8 @@ export class EnvironmentConfiguration {
    */
   static normalize(
     input: unknown,
-    previous?: EnvironmentConfigurationSnapshot
+    _previous?: EnvironmentConfigurationSnapshot
   ): EnvironmentConfigurationSnapshot {
-    if (
-      typeof input === 'object' &&
-      input !== null &&
-      cloudSources.has(input as EnvironmentConfigurationSnapshot)
-    ) {
-      return input as EnvironmentConfigurationSnapshot;
-    }
     const raw = captureResourceFields(input, fields, 'environment');
     const atmosphere = AtmosphereConfiguration.normalize(raw.atmosphere === undefined ? {} : raw.atmosphere);
     const naturalLighting = NaturalLightingConfiguration.normalize(
@@ -191,22 +179,8 @@ export class EnvironmentConfiguration {
     }
     const volumes = readHomogeneousVolumes(raw.volumes);
     const weather = raw.weather === undefined ? undefined : readWeatherConfiguration(raw.weather);
-    const original = readCloudConfiguration(
-      raw.clouds,
-      previous === undefined ? undefined : cloudSources.get(previous)?.clouds
-    );
-    const source = {
-      clouds: original,
-      layers:
-        raw.clouds !== undefined &&
-        Object.getOwnPropertyDescriptor(raw.clouds, 'layers')?.value !== undefined,
-      coverage:
-        raw.clouds !== undefined &&
-        Object.getOwnPropertyDescriptor(raw.clouds, 'coverage')?.value !== undefined,
-    };
     validateVolumePipeline({ volumes, atmosphere }, true, 'off');
     const next = Object.freeze({
-      clouds: original,
       volumes,
       atmosphere,
       naturalLighting,
@@ -216,7 +190,6 @@ export class EnvironmentConfiguration {
       moon: readMoonConfiguration(raw.moon),
       light: Object.freeze({ kind, direction, color, intensity, illuminanceLux }),
     });
-    cloudSources.set(next, source);
     return withEnvironmentWeather(next, weather);
   }
   /** Publish numeric/derived values together, retaining identical configurations by identity.
@@ -322,99 +295,17 @@ export class EnvironmentConfiguration {
     return this._resolved.enabled || this._bodyLayoutKey !== 0 || this._snapshot.volumes.length !== 0;
   }
 }
-// Capture authorship before cloud defaults are expanded. This lets a later weather command distinguish
-// explicit legacy shape controls from identical defaults and restore the authored clouds on disable.
-interface CloudSource {
-  readonly clouds: CloudConfiguration;
-  readonly layers: boolean;
-  readonly coverage: boolean;
-}
-const cloudSources = new WeakMap<EnvironmentConfigurationSnapshot, CloudSource>();
 export function environmentRequest(snapshot: EnvironmentConfigurationSnapshot): EnvironmentOptions {
-  const source = cloudSources.get(snapshot)!;
-  const { coverage, layers, ...rest } = source.clouds;
-  return {
-    ...snapshot,
-    clouds: { ...rest, ...(source.coverage ? { coverage } : {}), ...(source.layers ? { layers } : {}) },
-  };
+  return snapshot;
 }
 export function withEnvironmentWeather(
   snapshot: EnvironmentConfigurationSnapshot,
   weather: WeatherConfiguration | undefined,
-  transitioning = false
+  _transitioning = false
 ): EnvironmentConfigurationSnapshot {
-  const source = cloudSources.get(snapshot)!;
   const current = weather ?? disabledWeather;
-  validateWeatherPipeline(
-    { weather: current, atmosphere: snapshot.atmosphere },
-    true,
-    source.layers || source.coverage
-  );
-  let clouds = source.clouds;
-  if (current.enabled) {
-    const material = resolveWeatherMaterial(weatherPresets[current.preset], current);
-    let bottom = material.cloudBaseAltitudeMetres;
-    let top = material.cloudTopAltitudeMetres;
-    for (const zone of current.zones) {
-      const local = resolveWeatherMaterial(
-        zone.preset === undefined ? material : weatherPresets[zone.preset],
-        zone.overrides ?? {}
-      );
-      bottom = Math.min(bottom, local.cloudBaseAltitudeMetres);
-      top = Math.max(top, local.cloudTopAltitudeMetres);
-    }
-    const layers = Object.freeze([
-      Object.freeze({
-        channel: 'r' as const,
-        altitude: bottom,
-        height: top - bottom,
-        densityScale: material.cloudDensityScale,
-      }),
-    ]);
-    if (current.preset === 'cyclone' && clouds.cyclones.length === 0) {
-      const zone = current.zones.find((z) => z.preset === 'cyclone');
-      const cyclones = readCloudConfiguration({
-        cyclones: [
-          { longitudeDegrees: zone?.longitudeDegrees ?? 0, latitudeDegrees: zone?.latitudeDegrees ?? 0 },
-        ],
-      }).cyclones;
-      clouds = Object.freeze({ ...clouds, cyclones });
-    }
-    if (current.assetBaseUrl !== undefined) {
-      const file = (name: string) => new URL(name, current.assetBaseUrl).href;
-      clouds = Object.freeze({
-        ...clouds,
-        assets:
-          clouds.assets ??
-          Object.freeze({
-            weather: file('local_weather.png'),
-            turbulence: file('turbulence.png'),
-            shape: file('shape.bin'),
-            detail: file('shape_detail.bin'),
-            stbn: file('stbn.bin'),
-          }),
-        globalMap: Object.freeze({
-          ...clouds.globalMap,
-          url: clouds.globalMap.url ?? file('global_clouds_4k.jpg'),
-        }),
-        cyclones: Object.freeze(
-          clouds.cyclones.map((c) => Object.freeze({ ...c, url: c.url ?? file('cyclone_cat5_384.mzcv') }))
-        ),
-      });
-    }
-    clouds = Object.freeze({
-      ...clouds,
-      enabled:
-        transitioning || material.cloudCoverage * material.cloudDensityScale > 0 || current.zones.length > 0,
-      coverage: material.cloudCoverage,
-      layers,
-      regionalSea: Object.freeze({ ...clouds.regionalSea, enabled: false }),
-    });
-  }
-  validateCloudPipeline({ volumes: snapshot.volumes, atmosphere: snapshot.atmosphere, clouds }, true, 'off');
-  const next = Object.freeze({ ...snapshot, clouds, ...(weather === undefined ? {} : { weather }) });
-  cloudSources.set(next, source);
-  return next;
+  validateWeatherPipeline({ weather: current, atmosphere: snapshot.atmosphere }, true);
+  return Object.freeze({ ...snapshot, ...(weather === undefined ? {} : { weather }) });
 }
 /** Derive the original physical surface storage bound before authoritative mutation.
  * @param snapshot Admitted source lux/tints,maximum lunar lux and Scene EV; material factors are bounded to one by existing asset/Globe ingress.
@@ -492,15 +383,5 @@ export function readEnvironmentSnapshot(value: unknown): EnvironmentSnapshot {
 
 function readPublishedConfiguration(value: unknown): EnvironmentConfigurationSnapshot {
   const record = captureResourceFields(value, fields, 'published environment');
-  if (
-    record.weather !== undefined &&
-    Object.getOwnPropertyDescriptor(record.weather, 'enabled')?.value === true
-  ) {
-    const cloud = readCloudConfiguration(record.clouds);
-    return EnvironmentConfiguration.normalize({
-      ...record,
-      clouds: { globalMap: cloud.globalMap, assets: cloud.assets, cyclones: cloud.cyclones },
-    });
-  }
   return EnvironmentConfiguration.normalize(record);
 }

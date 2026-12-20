@@ -1,10 +1,3 @@
-import { waitForRenderPreparations } from '../../../pipeline/waitForRenderPreparations.js';
-import { LightningPasses } from '../../weather/LightningPasses.js';
-import { WeatherCompositePass } from '../../weather/WeatherCompositePass.js';
-import type { CloudScenePass } from '../../volume/clouds/CloudScenePass.js';
-import type { CloudViewPass } from '../../volume/clouds/CloudViewPass.js';
-import type { UnifiedCloudScenePass } from '../../volume/unifiedClouds/UnifiedCloudSceneOwner.js';
-import { CloudTemporalResolve } from '../../temporalReconstruction/clouds/CloudTemporalResolve.js';
 import { HomogeneousVolumePass } from '../../volume/HomogeneousVolumePass.js';
 import type { HomogeneousVolumeConfiguration } from '../../../../shared/volume/HomogeneousVolume.js';
 import type { NaturalLightSnapshot } from '../../environment/lighting/NaturalLightingState.js';
@@ -40,8 +33,6 @@ import type { FrameView } from '../../../pipeline/contracts/FrameView.js';
 import type { PostProcessResource, PostProcessStage } from '../PostProcessTypes.js';
 
 export interface HdrScenePassOptions {
-  readonly clouds?: CloudScenePass | undefined;
-  readonly unifiedClouds?: UnifiedCloudScenePass | undefined;
   readonly backend: WebGPUBackend;
   readonly pipeline: PostProcessPipeline;
   readonly source: SceneColorSnapshot;
@@ -67,13 +58,6 @@ export interface HdrScenePassOptions {
 
 /** Current/size-record consumer: one common FP32 scratch and the independently prepared Cesium or internal UE display. */
 export class HdrScenePasses {
-  private _cloudView: CloudViewPass | undefined;
-  private _cloudTarget: SceneColorSnapshot | undefined;
-  private _lightning: LightningPasses | undefined;
-  private readonly _flashDisplays: HdrDisplayConsumer[] = [];
-  private _weatherComposite: WeatherCompositePass | undefined;
-  private _cloudTemporal: CloudTemporalResolve | undefined;
-  private readonly _cloudComposition = new Float64Array([1, 0, 0, 0]);
   private _volume: HomogeneousVolumePass | undefined;
   private _volumeTarget: SceneColorSnapshot | undefined;
   private _volumeExposure = 1;
@@ -100,7 +84,6 @@ export class HdrScenePasses {
   private _reconstruction: PreparedTemporalReconstruction | undefined;
   private _role: 0 | 1 = 0;
   private _raster: FrameView | undefined;
-  private _displayView: FrameView | undefined;
   /**
    * @private Retain only existing Scene owners and the captured native Cesium configuration.
    */
@@ -143,9 +126,6 @@ export class HdrScenePasses {
     this._surfaceExposure = surface;
     this._storageCompensation = compensation;
     this._volumeExposure = source;
-    this._cloudComposition[0] = source;
-    this._cloudView?.setPreparedColorScale(SCENE_COLOR_SCALE * source);
-    this.options.unifiedClouds?.setPreparedColorScale(SCENE_COLOR_SCALE * source);
     this._common?.setPreparedExposure(surface ?? source, sun, moon);
     this._bloomCommon?.setPreparedExposure(surface ?? source, sun, moon);
   }
@@ -188,11 +168,6 @@ export class HdrScenePasses {
   configureVolumes(volumes: readonly HomogeneousVolumeConfiguration[]): void {
     this._volume?.configure(volumes);
   }
-  /** Invalidate only at a real content/light/camera-cut boundary; exposure leaves unexposed cloud history intact. */
-  invalidateCloudHistory(reason: string): void {
-    this._cloudTemporal?.invalidate(reason);
-    this.options.unifiedClouds?.invalidateHistory();
-  }
   /** Encode the prepared composite/display plan inside Backend's current effect/abort boundary.
    * Modification:Codex,2026-11-09;TAA writes its unchanged linear histories and final display in the same MRT pass.
    * @param encoder Existing sole Scene encoder.
@@ -212,14 +187,13 @@ export class HdrScenePasses {
     bloom: boolean,
     raster?: FrameView,
     light?: NaturalLightSnapshot,
-    displayView = raster
+    _displayView = raster
   ): void {
     this._light = light;
     this._viewFrame = frame;
     this._controls = controls;
     this._presentation = presentation;
     this._raster = raster;
-    this._displayView = displayView;
     this._bloom = bloom;
     this._role = this.options.temporal?.geometry.history.readIndex ?? 0;
     this.options.pipeline.beginFrame(
@@ -235,7 +209,6 @@ export class HdrScenePasses {
       this._viewFrame = undefined;
       this._controls = undefined;
       this._raster = undefined;
-      this._displayView = undefined;
       this._light = undefined;
     }
   }
@@ -245,12 +218,10 @@ export class HdrScenePasses {
    */
   endFrame(accepted: boolean): void {
     if (!this._captured) {
-      this.options.unifiedClouds?.settleFrame(false);
       this.options.temporal?.state.settleFrame(false);
       return;
     }
     this._captured = false;
-    this.options.unifiedClouds?.settleFrame(accepted);
     this._unrealDisplay?.endFrame(accepted);
     this.options.pipeline.endFrame(accepted);
   }
@@ -259,17 +230,6 @@ export class HdrScenePasses {
     this._unrealDisplay?.destroy();
     this._alternateDisplay?.destroy();
     this._display?.destroy();
-    for (const display of this._flashDisplays) {
-      display.destroy();
-    }
-    this._lightning?.destroy();
-    this._weatherComposite?.destroy();
-    this._cloudTemporal?.destroy();
-    this._cloudTemporal = undefined;
-    if (this._cloudView !== undefined) {
-      this.options.clouds!.releaseView(this._cloudView);
-    }
-    this._cloudView = undefined;
     this._volume?.destroy();
     this._atmosphere?.destroy();
     this._common?.destroy();
@@ -296,35 +256,6 @@ export class HdrScenePasses {
     }
   };
   /**
-   * @private Apply native exposure/tone/gamma after common HDR, using only this frame's actual artistic View loan.
-   */
-  /**
-   * @private Integrate admitted homogeneous media after real opaque depth and linear composition.
-   */
-  private readonly _encodeCloud = (encoder: GPUCommandEncoder): void => {
-    if (this.options.unifiedClouds !== undefined) {
-      this.options.unifiedClouds.encode(
-        encoder,
-        this._cloudTarget!.view,
-        this._target!.view,
-        this.options.depth!.view
-      );
-    } else if (this._cloudTemporal !== undefined) {
-      this._cloudTemporal.beginFrame(this._raster!, this.options.temporal?.geometry.jitter.uv);
-      this._cloudComposition[1] = this._cloudTemporal.history.writeIndex;
-      this._cloudTemporal.encode(encoder);
-    } else {
-      this.options.clouds!.encode(encoder, this._cloudView!, this._cloudTarget!.view);
-    }
-  };
-  private readonly _composeWeather = (encoder: GPUCommandEncoder): void => {
-    this._weatherComposite!.encode(encoder, this._cloudTarget!.view);
-  };
-  private readonly _settleCloud = (): void => {
-    // The cloud owner also requires markEncoded and the actual accepted native serial.
-    this._cloudTemporal!.settle();
-  };
-  /**
    * @private Integrate captured homogeneous media after common HDR.
    */
   private readonly _encodeVolume = (encoder: GPUCommandEncoder): void => {
@@ -339,7 +270,6 @@ export class HdrScenePasses {
     );
   };
   private readonly _encodeDisplay = (encoder: GPUCommandEncoder): void => {
-    // The fused shader writes pure scene histories before cloud composition in its display-only branch.
     const temporal = this.options.temporal;
     if (temporal !== undefined) {
       this._reconstruction!.parameters.update(
@@ -350,23 +280,15 @@ export class HdrScenePasses {
         temporal.state.flags
       );
     }
-    const pulse =
-      this._lightning?.encode(
-        encoder,
-        this._displayView!,
-        this._cloudTemporal?.history.writeIndex ?? 0,
-        this._cloudComposition[0]!,
-        temporal?.geometry.jitter.pixels
-      ) ?? false;
     if (this._unrealDisplay !== undefined) {
-      this._unrealDisplay.encode(encoder, this._presentation!, this._role === 1, pulse);
+      this._unrealDisplay.encode(encoder, this._presentation!, this._role === 1, false);
     } else {
-      (pulse
-        ? this._flashDisplays[this._role]!
-        : this._role === 0
-          ? this._display!
-          : this._alternateDisplay!
-      ).encode(encoder, this._presentation!, this._viewFrame?.values, this.settings);
+      (this._role === 0 ? this._display! : this._alternateDisplay!).encode(
+        encoder,
+        this._presentation!,
+        this._viewFrame?.values,
+        this.settings
+      );
     }
   };
   /**
@@ -377,12 +299,6 @@ export class HdrScenePasses {
     const source = o.source;
     const presentation = o.backend.format as 'bgra8unorm' | 'rgba8unorm';
     const temporal = o.temporal;
-    const weatherQuality = o.clouds?.weatherGpu?.quality;
-    const cloudTemporal =
-      o.unifiedClouds === undefined &&
-      (weatherQuality === 'realtime' ||
-        (weatherQuality === undefined && o.clouds !== undefined && temporal !== undefined));
-    const separateComposition = cloudTemporal && temporal === undefined;
     // 仅准备当前真实消费者。水面反射/折射、GI/SSR 去噪应先向着色供信号；云独立重建及透明多层另定合成合同。
     const reconstruction = temporal?.strategy.prepare(
       temporal.geometry,
@@ -393,12 +309,11 @@ export class HdrScenePasses {
     const temporalStage = reconstruction?.createStage(
       o.settings.unreal ? 'unreal' : 'cesium',
       this._encodeDisplay,
-      cloudTemporal,
-      weatherQuality === 'reference' || o.unifiedClouds !== undefined ? 'cloudHdr' : 'commonHdr'
+      false,
+      'commonHdr'
     );
     const hasVolumes = (o.volumes?.length ?? 0) > 0;
-    const hasClouds = o.clouds !== undefined || o.unifiedClouds !== undefined;
-    const displayInput = hasClouds ? 'cloudHdr' : hasVolumes ? 'volumeHdr' : 'commonHdr';
+    const displayInput = hasVolumes ? 'volumeHdr' : 'commonHdr';
     for (const role of (temporal === undefined ? [0] : [0, 1]) as (0 | 1)[]) {
       const resources: PostProcessResource[] = [
         {
@@ -453,100 +368,6 @@ export class HdrScenePasses {
           encode: this._encodeCommon,
         },
       ];
-      if (cloudTemporal) {
-        // Logical previous/current cloud roles belong to the independent cloud owner, never this scene role.
-        for (const prefix of ['cloudPrevious', 'cloudCurrent']) {
-          for (const [suffix, format] of [
-            ['Color', o.clouds?.weatherGpu?.pipeline.cloudBufferFormat ?? 'rgba32float'],
-            ['Front', 'r32float'],
-            ['Complete', 'rg8unorm'],
-            ['Moments', 'rg32float'],
-          ] as const) {
-            resources.push({
-              id: prefix + suffix,
-              resourceType: 'texture',
-              lifetime: 'history',
-              descriptor: {
-                domain: 'scene-linear',
-                resolution: 'internal',
-                width: source.width,
-                height: source.height,
-                format,
-              },
-            });
-          }
-        }
-        for (const [id, format] of [
-          ['cloudCoverage', source.format],
-          ['cloudDepth', o.depth!.format],
-        ] as const) {
-          resources.push({
-            id,
-            resourceType: 'texture',
-            lifetime: 'imported',
-            descriptor: {
-              domain: 'scene-linear',
-              resolution: 'internal',
-              width: source.width,
-              height: source.height,
-              format,
-            },
-          });
-        }
-        stages.push({
-          contract: new PostProcessStageContract({
-            name: 'Independent cloud temporal reconstruction',
-            phase: 'hdr-before-temporal',
-            colorInput: 'commonHdr',
-            colorOutput: 'cloudCurrentColor',
-            inputDomain: 'scene-linear',
-            outputDomain: 'scene-linear',
-            inputResolution: 'internal',
-            outputResolution: 'internal',
-            history: true,
-            reads: [
-              'commonHdr',
-              'cloudCoverage',
-              'cloudDepth',
-              'cloudPreviousColor',
-              'cloudPreviousFront',
-              'cloudPreviousComplete',
-              'cloudPreviousMoments',
-            ],
-            writes: ['cloudCurrentColor', 'cloudCurrentFront', 'cloudCurrentComplete', 'cloudCurrentMoments'],
-          }),
-          encode: this._encodeCloud,
-          settleFrame: this._settleCloud,
-        });
-      }
-      if (hasClouds && (!cloudTemporal || separateComposition)) {
-        resources.push({
-          id: 'cloudHdr',
-          resourceType: 'texture',
-          lifetime: 'transient',
-          descriptor: {
-            domain: 'scene-linear',
-            resolution: 'internal',
-            width: source.width,
-            height: source.height,
-            format: 'rgba32float',
-          },
-        });
-        stages.push({
-          contract: new PostProcessStageContract({
-            name: separateComposition ? 'Weather temporal composition' : 'Physical cloud integration',
-            phase: 'hdr-before-temporal',
-            colorInput: 'commonHdr',
-            ...(separateComposition ? { reads: ['commonHdr', 'cloudCurrentColor'] } : {}),
-            colorOutput: 'cloudHdr',
-            inputDomain: 'scene-linear',
-            outputDomain: 'scene-linear',
-            inputResolution: 'internal',
-            outputResolution: 'internal',
-          }),
-          encode: separateComposition ? this._composeWeather : this._encodeCloud,
-        });
-      }
       if (hasVolumes) {
         resources.push({
           id: 'volumeHdr',
@@ -596,9 +417,6 @@ export class HdrScenePasses {
       if (role === 0) {
         this._plan = plan;
         this._target = plan.targets.get('commonHdr')!;
-        if (hasClouds && (!cloudTemporal || separateComposition)) {
-          this._cloudTarget = plan.targets.get('cloudHdr')!;
-        }
         if (hasVolumes) {
           this._volumeTarget = plan.targets.get('volumeHdr')!;
         }
@@ -607,40 +425,7 @@ export class HdrScenePasses {
       }
     }
     // Both roles share the allocated commonHdr target and borrow scene depth. Only drawing needs the HDR pixels.
-    const common = this._prepareCommonHdr();
-    if (cloudTemporal) {
-      await waitForRenderPreparations([
-        common,
-        CloudTemporalResolve.create(o.backend, o.clouds!, {
-          source: this._target!,
-          coverage: source,
-          depth: o.depth!,
-          signal: o.signal,
-        }).then((clouds) => {
-          this._cloudTemporal = clouds;
-        }),
-      ]);
-      if (separateComposition) {
-        this._weatherComposite = new WeatherCompositePass(
-          o.backend,
-          this._target!.view,
-          this._cloudTemporal!.history.frames.map((f) => f.color.view),
-          this._cloudComposition,
-          o.signal
-        );
-        await this._weatherComposite.prepare();
-      }
-    } else {
-      await common;
-    }
-    if (o.clouds !== undefined && !cloudTemporal) {
-      this._cloudView = await o.clouds.prepareView({
-        source: this._target!,
-        coverage: source,
-        depth: o.depth!,
-        signal: o.signal,
-      });
-    }
+    await this._prepareCommonHdr();
     if (hasVolumes) {
       this._volume = new HomogeneousVolumePass(
         o.backend,
@@ -652,30 +437,10 @@ export class HdrScenePasses {
       );
       await this._volume.prepare();
     }
-    const first =
-      reconstruction?.outputs[0].color ?? this._cloudTarget ?? this._volumeTarget ?? this._target!;
+    const first = reconstruction?.outputs[0].color ?? this._volumeTarget ?? this._target!;
     const alternate = reconstruction?.outputs[1].color;
     // Codex,2026-11-09:fixed roles borrow original commonHDR/motion/history;only the final display creates a native pass.
-    const cloud = this._cloudTemporal;
-    const roles = reconstruction?.bindColor(
-      this._cloudTarget ?? this._target!,
-      cloud === undefined
-        ? undefined
-        : {
-            colors: [cloud.history.frames[0].color.view, cloud.history.frames[1].color.view],
-            complete: [cloud.history.frames[0].complete.view, cloud.history.frames[1].complete.view],
-            composition: this._cloudComposition,
-          }
-    );
-    if (o.clouds?.weatherGpu) {
-      this._lightning = new LightningPasses(o.backend, o.clouds.weatherGpu, source.width, source.height);
-      await this._lightning.prepare(
-        source.view,
-        o.depth!.view,
-        cloud?.history.frames.map((f) => f.front.view) ?? [],
-        o.signal
-      );
-    }
+    const roles = reconstruction?.bindColor(this._target!, undefined);
     if (o.settings.unreal) {
       this._unrealDisplay = new UnrealSdrDisplayConsumer(
         o.backend,
@@ -684,27 +449,10 @@ export class HdrScenePasses {
         1,
         o.signal,
         alternate,
-        roles,
-        this._lightning?.output
+        roles
       );
       await this._unrealDisplay.prepare();
     } else {
-      if (this._lightning) {
-        for (const [role, input] of [first, alternate].entries()) {
-          if (!input) {
-            continue;
-          }
-          const reader = new HdrDisplayConsumer(
-            o.backend,
-            input,
-            o.signal,
-            roles?.[role],
-            this._lightning.output
-          );
-          this._flashDisplays.push(reader);
-          await reader.prepare();
-        }
-      }
       this._display = new HdrDisplayConsumer(o.backend, first, o.signal, roles?.[0]);
       await this._display.prepare();
       if (alternate !== undefined) {

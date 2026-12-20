@@ -1,9 +1,0 @@
-{
-  "runs": [
-    "grid-1794893520793",
-    "grid-1794894372844",
-    "motion-1794893930435",
-    "motion-1794894594163"
-  ],
-  "output": ".ai/subagents_tasks/2026-11-17/cloud-motion-reconstruction/runs/approvedWorkerVideoComparison.json"
-}

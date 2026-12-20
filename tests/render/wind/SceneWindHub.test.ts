@@ -9,10 +9,10 @@ import {
   buildBypassCloudConfiguration,
   isBridgeableMzwxCloudConfiguration,
   UnifiedCloudWeatherBridge,
+  type BridgeableCloudConfiguration,
   type UnifiedCloudBridgeResourceClient,
   type UnifiedCloudBridgeTarget,
 } from '../../../src/render/features/wind/UnifiedCloudWeatherBridge.js';
-import { readCloudConfiguration } from '../../../src/shared/volume/Clouds.js';
 import { GLOBAL_WEATHER_STATE_SCHEMA_V2 } from '../../../src/shared/volume/GlobalWeatherStateManifest.js';
 import {
   WEATHER_EXCHANGE_VERSION,
@@ -317,8 +317,29 @@ describe('SceneWindHub runtime & FrameTransaction semantics', () => {
 });
 
 describe('UnifiedCloudWeatherBridge zero-edit cloud/wind coordination', () => {
+  const makeBridgeConfig = (input: {
+    readonly enabled?: boolean;
+    readonly unified?: { readonly enabled?: boolean; readonly globalCloudEnabled?: boolean };
+    readonly globalMap?: {
+      readonly enabled?: boolean;
+      readonly url?: string;
+      readonly manifestUrl?: string;
+      readonly frameIndex?: number;
+    };
+  }): BridgeableCloudConfiguration =>
+    Object.freeze({
+      enabled: input.enabled ?? false,
+      ...(input.unified === undefined ? {} : { unified: Object.freeze({ ...input.unified }) }),
+      globalMap: Object.freeze({
+        enabled: input.globalMap?.enabled ?? false,
+        url: input.globalMap?.url,
+        manifestUrl: input.globalMap?.manifestUrl,
+        frameIndex: input.globalMap?.frameIndex ?? 0,
+      }),
+    });
+
   it('builds bypass config with globalMap.enabled=false while preserving unified.globalCloudEnabled=true', () => {
-    const cloudCfg = readCloudConfiguration({
+    const cloudCfg = makeBridgeConfig({
       enabled: true,
       unified: { enabled: true, globalCloudEnabled: true },
       globalMap: { enabled: true, url: 'https://wx.test/gfs_global_t00.mzwx' },
@@ -426,7 +447,7 @@ describe('UnifiedCloudWeatherBridge zero-edit cloud/wind coordination', () => {
     });
     const bridge = new UnifiedCloudWeatherBridge(resources, hub);
 
-    const cloudCfg = readCloudConfiguration({
+    const cloudCfg = makeBridgeConfig({
       enabled: true,
       unified: { enabled: true, globalCloudEnabled: true },
       globalMap: { enabled: true, manifestUrl: 'https://wx.test/manifest.json', frameIndex: 0 },
@@ -475,7 +496,7 @@ describe('UnifiedCloudWeatherBridge zero-edit cloud/wind coordination', () => {
       },
     };
     const lateBridge = new UnifiedCloudWeatherBridge(lateResources, hub);
-    const directCfg = readCloudConfiguration({
+    const directCfg = makeBridgeConfig({
       enabled: true,
       unified: { enabled: true, globalCloudEnabled: true },
       globalMap: { enabled: true, url: 'https://wx.test/late.mzwx' },

@@ -4,7 +4,16 @@ import type { ShaderModuleHandle } from '../../gpu/shaders/ShaderModuleHandle.js
 import type { PipelineHandle } from '../../gpu/shaders/PipelineHandle.js';
 import type { BindGroupLayoutRecord } from '../../gpu/shaders/BindGroupLayoutCache.js';
 import type { BindGroupRecord } from '../../gpu/shaders/BindGroupCache.js';
-import { releaseCloudBindings } from '../volume/clouds/CloudPassResources.js';
+
+export function releaseWeatherBindings(backend: WebGPUBackend, groups: BindGroupRecord[]): void {
+  for (const group of groups) {
+    backend.bindGroups.release(group);
+    if (backend.bindGroups.getReferenceCount(group.key) === 0) {
+      backend.bindGroups.invalidate(group.key);
+    }
+  }
+  groups.length = 0;
+}
 
 export interface WeatherBindings {
   readonly layout: BindGroupLayoutRecord;
@@ -61,7 +70,7 @@ export class WeatherComputePass {
     }
   }
   destroy(): void {
-    releaseCloudBindings(this._backend, [this._images.group]);
+    releaseWeatherBindings(this._backend, [this._images.group]);
     if (this._pipeline) {
       this._backend.pipelineCompiler.release(this._pipeline);
     }

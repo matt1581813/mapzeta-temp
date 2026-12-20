@@ -223,7 +223,7 @@ test('manual receipt and unsolicited event cross the real protocol readers and f
   assert.equal(events.length, 1);
 });
 test('the shipped local network is byte-identical to the calibrated teacher asset with exactly two padding floats', async () => {
-  const dir = 'src/render/features/volume/clouds/assets/';
+  const dir = 'src/render/features/weather/assets/';
   const [bytes, teacher, manifest] = await Promise.all([
     readFile(dir + 'local_student_v1.bin'),
     readFile('.ai/subagents_tasks/2026-12-01/teacher-clouds-6styles/neural-local-lighting/weights.bin'),

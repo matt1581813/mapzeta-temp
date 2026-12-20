@@ -1,7 +1,7 @@
 import { isWeatherOperation, type WeatherOperation } from '../../shared/protocol/WeatherProtocol.js';
 import type { WeatherLightningEventDetail, WeatherSnapshot } from '../../shared/weather/WeatherTypes.js';
 import { EnvironmentConfiguration } from '../../shared/environment/EnvironmentConfiguration.js';
-import { validateCloudPipeline } from '../../shared/volume/Clouds.js';
+import { validateWeatherPipeline } from '../../shared/weather/WeatherConfiguration.js';
 import { ResourceClient } from '../resources/ResourceClient.js';
 import { readSceneMessage } from '../../shared/protocol/SceneProtocol.js';
 import type { SceneReply, SceneSnapshot } from '../../shared/protocol/SceneProtocol.js';
@@ -117,19 +117,7 @@ export class SceneWorkerRuntime {
             ? undefined
             : EnvironmentConfiguration.normalize(command.environment);
         if (environment !== undefined) {
-          validateCloudPipeline(
-            environment,
-            command.hdrConfiguration?.enabled ?? false,
-            command.antiAliasingConfiguration?.mode ?? 'off'
-          );
-          if (
-            environment.clouds.enabled &&
-            environment.weather?.assetBaseUrl === undefined &&
-            environment.clouds.assets === undefined &&
-            this._cloudAssetBase() === undefined
-          ) {
-            throw new TypeError('Clouds in a blob/data Scene Worker require all five explicit asset URLs.');
-          }
+          validateWeatherPipeline(environment, command.hdrConfiguration?.enabled ?? false);
         }
         this._initializing = true;
         // ResourceClient owns the new environment's validation/capture once, before any request or frame starts.
@@ -741,15 +729,6 @@ export class SceneWorkerRuntime {
     }
     return this._earthOrientation;
   }
-  /**
-   * @private Resolve from the actual Scene entry, never a shared chunk URL.
-   */
-  private _cloudAssetBase(): string | undefined {
-    const entry = new URL(this._scope.location.href);
-    return entry.protocol === 'blob:' || entry.protocol === 'data:'
-      ? undefined
-      : new URL('../assets/clouds/', entry).href;
-  }
   private _windHubOwner(): SceneWindHub {
     if (this._windHub === undefined) {
       this._windHub = new SceneWindHub(this._backend!, undefined, { autoManageSolvers: true });
@@ -764,7 +743,6 @@ export class SceneWorkerRuntime {
     if (this._environment === undefined) {
       const hub = this._windHubOwner();
       this._environment = new NaturalEnvironment({
-        cloudAssetBase: this._cloudAssetBase(),
         backend: this._backend!,
         scene: this._scene!,
         resources: this._resources!,
