@@ -125,6 +125,7 @@ interface ChunkBankRecord {
   readonly buffer: GPUBuffer;
   readonly chunks: SlotFreelist;
   idleSinceMs: number;
+  coldSinceMs: number;
 }
 
 interface PageEntry {
@@ -161,9 +162,9 @@ export class NanitePagePool {
   private readonly _featurePairScratch = new Uint32Array(2);
   private _destroyed = false;
 
-  private _clusterDirectoryBacking: ManagedBufferBacking;
-  private _clusterDirectoryBuffer: GPUBuffer;
-  private _pendingOldDirectoryBackings: ManagedBufferBacking[] = [];
+  private _committedDirectoryBacking: ManagedBufferBacking;
+  private _stagedDirectoryBacking: ManagedBufferBacking | undefined;
+  private _exposedDirectoryBuffer: GPUBuffer;
   private readonly _installer: NanitePageInstaller;
 
   private constructor(
@@ -177,8 +178,8 @@ export class NanitePagePool {
     this._coldEpochAge = coldEpochAge;
     this._clusterFreelist = new SlotFreelist(NANITE_INITIAL_CLUSTER_CAPACITY);
     this._pageSlotFreelist = new SlotFreelist(4096);
-    this._clusterDirectoryBacking = clusterDirectoryBacking;
-    this._clusterDirectoryBuffer = clusterDirectoryBacking.resource.resource!;
+    this._committedDirectoryBacking = clusterDirectoryBacking;
+    this._exposedDirectoryBuffer = clusterDirectoryBacking.resource.resource!;
     this._installer = installer;
     for (let i = 0; i < geometry.initialBanks; i++) {
       this._materializeNextBank();
@@ -232,7 +233,7 @@ export class NanitePagePool {
   }
 
   get clusterDirectoryBuffer(): GPUBuffer {
-    return this._clusterDirectoryBuffer;
+    return this._exposedDirectoryBuffer;
   }
 
   get clusterCapacity(): number {
@@ -428,22 +429,22 @@ export class NanitePagePool {
     }
 
     const manager = this.backend.buffers!;
-    const oldPendingBackings = this._pendingOldDirectoryBackings;
-    this._pendingOldDirectoryBackings = [];
+    const stagedBacking = this._stagedDirectoryBacking;
+    const committedBuf = this._committedDirectoryBacking.resource.resource!;
+    const targetDirectoryBuffer =
+      stagedBacking !== undefined ? stagedBacking.resource.resource! : committedBuf;
 
-    for (const old of oldPendingBackings) {
-      const oldBuf = old.resource.resource;
-      if (oldBuf !== undefined) {
-        encoder.copyBufferToBuffer(oldBuf, 0, this._clusterDirectoryBuffer, 0, oldBuf.size);
-      }
+    if (stagedBacking !== undefined) {
+      encoder.copyBufferToBuffer(committedBuf, 0, targetDirectoryBuffer, 0, committedBuf.size);
+      this._setExposedDirectoryBuffer(targetDirectoryBuffer);
     }
 
     let encoded;
     try {
-      encoded = this._installer.encodeBatch(encoder, items, this._clusterDirectoryBuffer, this._banks);
+      encoded = this._installer.encodeBatch(encoder, items, targetDirectoryBuffer, this._banks);
     } catch (error) {
-      if (oldPendingBackings.length > 0) {
-        this._pendingOldDirectoryBackings.unshift(...oldPendingBackings);
+      if (stagedBacking !== undefined && this._stagedDirectoryBacking === stagedBacking) {
+        this._setExposedDirectoryBuffer(this._committedDirectoryBacking.resource.resource!);
       }
       for (const item of items) {
         this._rollbackReservation(item.reserved);
@@ -460,16 +461,19 @@ export class NanitePagePool {
         settled = true;
         encoded.releaseResources();
         if (!submitted) {
-          if (oldPendingBackings.length > 0) {
-            this._pendingOldDirectoryBackings.unshift(...oldPendingBackings);
+          if (stagedBacking !== undefined && this._stagedDirectoryBacking === stagedBacking) {
+            this._setExposedDirectoryBuffer(this._committedDirectoryBacking.resource.resource!);
           }
           for (const item of items) {
             this._rollbackReservation(item.reserved);
           }
           return items.map(() => undefined);
         }
-        for (const old of oldPendingBackings) {
-          manager.releaseBacking(old);
+        if (stagedBacking !== undefined && this._stagedDirectoryBacking === stagedBacking) {
+          manager.releaseBacking(this._committedDirectoryBacking);
+          this._committedDirectoryBacking = stagedBacking;
+          this._stagedDirectoryBacking = undefined;
+          this._setExposedDirectoryBuffer(targetDirectoryBuffer);
         }
         const handles: ResidentPageHandle[] = new Array(items.length);
         for (let i = 0; i < items.length; i++) {
@@ -586,21 +590,20 @@ export class NanitePagePool {
     }
 
     // Flush any pending directory growth copy synchronously via a one-shot encoder so queue writes stay ordered.
-    if (this._pendingOldDirectoryBackings.length > 0) {
-      const oldPending = this._pendingOldDirectoryBackings;
-      this._pendingOldDirectoryBackings = [];
-      const enc = this.backend.device.createCommandEncoder({ label: 'nanite compact dir grow' });
-      for (const old of oldPending) {
-        const oldBuf = old.resource.resource;
-        if (oldBuf !== undefined) {
-          enc.copyBufferToBuffer(oldBuf, 0, this._clusterDirectoryBuffer, 0, oldBuf.size);
-        }
+    if (this._stagedDirectoryBacking !== undefined) {
+      const staged = this._stagedDirectoryBacking;
+      const oldCommitted = this._committedDirectoryBacking;
+      const oldBuf = oldCommitted.resource.resource;
+      const nextBuf = staged.resource.resource!;
+      if (oldBuf !== undefined) {
+        const enc = this.backend.device.createCommandEncoder({ label: 'nanite compact dir grow' });
+        enc.copyBufferToBuffer(oldBuf, 0, nextBuf, 0, oldBuf.size);
+        this.backend.device.queue.submit([enc.finish()]);
       }
-      this.backend.device.queue.submit([enc.finish()]);
-      const manager = this.backend.buffers!;
-      for (const old of oldPending) {
-        manager.releaseBacking(old);
-      }
+      this.backend.buffers!.releaseBacking(oldCommitted);
+      this._committedDirectoryBacking = staged;
+      this._stagedDirectoryBacking = undefined;
+      this._setExposedDirectoryBuffer(nextBuf);
     }
 
     const queue = this.backend.device.queue;
@@ -664,7 +667,7 @@ export class NanitePagePool {
         dirWords[10] = 0;
         dirWords[11] = 0;
         queue.writeBuffer(
-          this._clusterDirectoryBuffer,
+          this._committedDirectoryBacking.resource.resource!,
           clusterSlots[item.localCluster]! * NANITE_CLUSTER_RECORD_WORDS * 4,
           dirWords
         );
@@ -766,6 +769,13 @@ export class NanitePagePool {
     if (this._currentEpoch > 0) {
       entry.lastTouchedEpoch = this._currentEpoch;
     }
+    const chunksPerBank = this.geometry.chunksPerBank;
+    for (let i = 0; i < handle.chunkIds.length; i++) {
+      const bank = this._banks[Math.floor(handle.chunkIds[i]! / chunksPerBank)];
+      if (bank !== undefined) {
+        bank.coldSinceMs = -1;
+      }
+    }
     if (handle.pinCount === 0 && entry.inLru) {
       this._unlinkLru(handle.pageSlot, entry);
       this._appendLruTail(handle.pageSlot, entry);
@@ -800,8 +810,8 @@ export class NanitePagePool {
   }
 
   /**
-   * Release contiguous trailing empty ChunkBanks past their idle cooldown back to GpuBufferManager.
-   * Non-tail empty banks stay mapped so bank IDs remain stable without relocating live clusters.
+   * Release contiguous trailing empty (or cold-only unpinned) ChunkBanks past their idle cooldown
+   * back to GpuBufferManager. Non-tail banks stay mapped so bank IDs remain stable without relocating live clusters.
    */
   reclaimIdleTailBanks(nowMs: number): number {
     if (this._destroyed) {
@@ -809,13 +819,64 @@ export class NanitePagePool {
     }
     let reclaimed = 0;
     const manager = this.backend.buffers!;
+    const chunksPerBank = this.geometry.chunksPerBank;
+    const coldLimit = this._currentEpoch - this._coldEpochAge;
     while (this._banks.length > this.geometry.initialBanks) {
-      const tail = this._banks[this._banks.length - 1]!;
-      if (tail.chunks.usedCount !== 0 || tail.idleSinceMs < 0) {
-        break;
-      }
-      if (nowMs - tail.idleSinceMs < this.geometry.idleReclaimMs) {
-        break;
+      const tailIndex = this._banks.length - 1;
+      const tail = this._banks[tailIndex]!;
+      if (tail.chunks.usedCount > 0) {
+        if (this._currentEpoch <= 0) {
+          break;
+        }
+        const tailChunkBase = tailIndex * chunksPerBank;
+        const tailChunkEnd = tailChunkBase + chunksPerBank;
+        let coldChunksInTail = 0;
+        const tailVictims: ResidentPageHandle[] = [];
+        let cursor = this._lruHead;
+        while (cursor !== -1) {
+          const entry = this._pages[cursor]!;
+          cursor = entry.lruNext;
+          if (entry.lastTouchedEpoch > coldLimit) {
+            continue;
+          }
+          const chunkIds = entry.handle.chunkIds;
+          let pageTailChunks = 0;
+          for (let i = 0; i < chunkIds.length; i++) {
+            const cid = chunkIds[i]!;
+            if (cid >= tailChunkBase && cid < tailChunkEnd) {
+              pageTailChunks++;
+            }
+          }
+          if (pageTailChunks > 0) {
+            coldChunksInTail += pageTailChunks;
+            tailVictims.push(entry.handle);
+          }
+        }
+        if (coldChunksInTail !== tail.chunks.usedCount) {
+          tail.coldSinceMs = -1;
+          break;
+        }
+        if (tail.coldSinceMs < 0) {
+          tail.coldSinceMs = nowMs;
+        }
+        if (nowMs - tail.coldSinceMs < this.geometry.idleReclaimMs) {
+          break;
+        }
+        for (let i = 0; i < tailVictims.length; i++) {
+          const victim = tailVictims[i]!;
+          if (this.isPageAlive(victim) && victim.pinCount === 0) {
+            this.releasePage(victim);
+            victim.owner.onPageEvicted(victim.pageKey);
+            this._evictions++;
+          }
+        }
+        if (tail.chunks.usedCount !== 0) {
+          break;
+        }
+      } else {
+        if (tail.idleSinceMs < 0 || nowMs - tail.idleSinceMs < this.geometry.idleReclaimMs) {
+          break;
+        }
       }
       this._banks.pop();
       manager.releaseBacking(tail.backing);
@@ -856,7 +917,9 @@ export class NanitePagePool {
       return false;
     }
     const queue = this.backend.device.queue;
-    const buf = this._clusterDirectoryBuffer;
+    const committedBuf = this._committedDirectoryBacking.resource.resource!;
+    const committedBytes = committedBuf.size;
+    const stagedBuf = this._stagedDirectoryBacking?.resource.resource;
     const cap = this._clusterFreelist.capacity;
     const pair = this._featurePairScratch;
     for (let i = 0; i < entries.length; i++) {
@@ -866,7 +929,14 @@ export class NanitePagePool {
       }
       pair[0] = entry.featureMeta >>> 0;
       pair[1] = entry.featureDataByteOffset >>> 0;
-      queue.writeBuffer(buf, entry.slot * NANITE_CLUSTER_RECORD_WORDS * 4 + 40, pair);
+      const byteOffset = entry.slot * NANITE_CLUSTER_RECORD_WORDS * 4 + 40;
+      if (byteOffset + 8 <= committedBytes) {
+        // Write to committedBuf so a pending copyBufferToBuffer(committed -> staged) propagates fresh MZFT
+        // instead of overwriting staged writes, and rollback/non-install frames see the update immediately.
+        queue.writeBuffer(committedBuf, byteOffset, pair);
+      } else if (stagedBuf !== undefined) {
+        queue.writeBuffer(stagedBuf, byteOffset, pair);
+      }
     }
     return true;
   }
@@ -884,11 +954,11 @@ export class NanitePagePool {
       manager.releaseBacking(bank.backing);
     }
     this._banks.length = 0;
-    for (const old of this._pendingOldDirectoryBackings) {
-      manager.releaseBacking(old);
+    if (this._stagedDirectoryBacking !== undefined) {
+      manager.releaseBacking(this._stagedDirectoryBacking);
+      this._stagedDirectoryBacking = undefined;
     }
-    this._pendingOldDirectoryBackings.length = 0;
-    manager.releaseBacking(this._clusterDirectoryBacking);
+    manager.releaseBacking(this._committedDirectoryBacking);
     this._installer.destroy();
   }
 
@@ -919,6 +989,7 @@ export class NanitePagePool {
       const local = bank.chunks.allocateLowest();
       if (local !== -1) {
         bank.idleSinceMs = -1;
+        bank.coldSinceMs = -1;
         return b * this.geometry.chunksPerBank + local;
       }
     }
@@ -927,6 +998,7 @@ export class NanitePagePool {
       const local = bank.chunks.allocateLowest();
       if (local !== -1) {
         bank.idleSinceMs = -1;
+        bank.coldSinceMs = -1;
         return bank.index * this.geometry.chunksPerBank + local;
       }
     }
@@ -951,6 +1023,7 @@ export class NanitePagePool {
         const local = bank.chunks.allocateLowest();
         if (local !== -1) {
           bank.idleSinceMs = -1;
+          bank.coldSinceMs = -1;
           return b * this.geometry.chunksPerBank + local;
         }
       }
@@ -968,6 +1041,7 @@ export class NanitePagePool {
     bank.chunks.free(localChunk);
     if (bank.chunks.usedCount === 0) {
       bank.idleSinceMs = performance.now();
+      bank.coldSinceMs = -1;
     }
   }
 
@@ -991,9 +1065,17 @@ export class NanitePagePool {
       buffer: backing.resource.resource!,
       chunks: new SlotFreelist(this.geometry.chunksPerBank),
       idleSinceMs: this.geometry.initialBanks > index ? -1 : performance.now(),
+      coldSinceMs: -1,
     });
     this.bankRevision++;
     return true;
+  }
+
+  private _setExposedDirectoryBuffer(buf: GPUBuffer): void {
+    if (this._exposedDirectoryBuffer !== buf) {
+      this._exposedDirectoryBuffer = buf;
+      this.directoryBackingRevision++;
+    }
   }
 
   private _growClusterDirectory(): void {
@@ -1018,16 +1100,12 @@ export class NanitePagePool {
         cause: nextBacking,
       });
     }
-    if (this._pendingOldDirectoryBackings.length === 0) {
-      this._pendingOldDirectoryBackings.push(this._clusterDirectoryBacking);
-    } else {
-      manager.releaseBacking(this._clusterDirectoryBacking);
+    if (this._stagedDirectoryBacking !== undefined) {
+      manager.releaseBacking(this._stagedDirectoryBacking);
     }
-    this._clusterDirectoryBacking = nextBacking;
-    this._clusterDirectoryBuffer = nextBacking.resource.resource!;
+    this._stagedDirectoryBacking = nextBacking;
     this._clusterFreelist.grow(newCap);
     this.directoryRevision++;
-    this.directoryBackingRevision++;
   }
 
   private _prependLruHead(pageSlot: number, entry: PageEntry): void {

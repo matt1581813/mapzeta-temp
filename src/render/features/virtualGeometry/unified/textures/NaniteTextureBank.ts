@@ -6,11 +6,14 @@ import { TextureMipmapGenerator } from '../../../../gpu/textures/TextureMipmapGe
 import type { CacheBinding } from '../../../../resources/CacheByteClient.js';
 import type { ResourceClient } from '../../../../resources/ResourceClient.js';
 import {
+  NANITE_PBR_MATERIAL_FLAG_ACTIVE,
   NANITE_PBR_MATERIAL_FLAG_BC5_NORMAL,
   NANITE_PBR_MATERIAL_FLAG_DOUBLE_SIDED,
   NANITE_PBR_MATERIAL_FLAG_HAS_ALBEDO,
   NANITE_PBR_MATERIAL_FLAG_HAS_ARM,
   NANITE_PBR_MATERIAL_FLAG_HAS_NORMAL,
+  NANITE_PBR_MATERIAL_FLAG_NTC_OWNED,
+  NANITE_PBR_MATERIAL_FLAG_SVT_OWNED,
   NANITE_PBR_MAX_MATERIALS,
   type NaniteDownloadItemKind,
   type NanitePbrMaterialStreamSnapshot,
@@ -71,6 +74,13 @@ interface PendingNtcDecodeJob {
   readonly colorMipIndex: number;
   tileX: number;
   tileY: number;
+}
+
+interface StagedNtcDecodeAdvance {
+  readonly job: PendingNtcDecodeJob;
+  readonly prevTileX: number;
+  readonly prevTileY: number;
+  readonly completed: boolean;
 }
 
 interface PendingChannelSlice {
@@ -136,11 +146,13 @@ export interface NanitePbrMaterialRegistration {
   readonly fallbackArmUrl?: string;
   readonly fallbackNormalUrl?: string;
   readonly ntcUrl?: string;
+  readonly ntcByteLength?: number;
   readonly ntcMode?: NanitePbrNtcMode;
   readonly svtEnabled?: boolean;
   readonly svtHeatmapOverlay?: boolean;
   readonly svtTileUrlTemplate?: string;
   readonly svtImageTileUrlTemplate?: string;
+  readonly svtNtcTileUrlTemplate?: string;
   readonly preferCompressed?: boolean;
   readonly streaming?: boolean;
   readonly initialMaxDimension?: number;
@@ -169,11 +181,13 @@ interface MaterialEntry {
   readonly fallbackArmUrl: string | undefined;
   readonly fallbackNormalUrl: string | undefined;
   readonly ntcUrl: string | undefined;
+  readonly ntcByteLength: number | undefined;
   readonly ntcMode: NanitePbrNtcMode;
   readonly svtEnabled: boolean;
   readonly svtSourceFormat: NaniteSvtSourceFormat;
   readonly svtTileUrlTemplate: string | undefined;
   readonly svtImageTileUrlTemplate: string | undefined;
+  readonly svtNtcTileUrlTemplate: string | undefined;
   readonly usesBcChannels: boolean;
   readonly streaming: boolean;
   readonly initialMaxDimension: number;
@@ -310,6 +324,7 @@ export class NaniteTextureBank {
   private _ntcSampleCount = 0;
   private _ntcDecodeCount = 0;
   private readonly _ntcDecodeQueue: PendingNtcDecodeJob[] = [];
+  private readonly _stagedNtcAdvances: StagedNtcDecodeAdvance[] = [];
   private _svtBank: NaniteSvtBank | undefined;
   private _svtBankPromise: Promise<NaniteSvtBank> | undefined;
   private _svtCount = 0;
@@ -431,6 +446,10 @@ export class NaniteTextureBank {
     return this._activeMaterialCount > 0;
   }
 
+  get hasStandardPbrMaterials(): boolean {
+    return this._activeMaterialCount - this._svtCount - this._ntcSampleCount > 0;
+  }
+
   get hasNtcSampleMaterials(): boolean {
     return this._ntcSampleCount > 0 && this.ntcBank.hasActiveMaterials;
   }
@@ -466,6 +485,13 @@ export class NaniteTextureBank {
         throw new Error('NaniteTextureBank destroyed while creating NaniteSvtBank.');
       }
       this._svtBank = bank;
+      for (let s = 0; s < NANITE_PBR_MAX_MATERIALS; s++) {
+        const existing = this._materials[s];
+        if (existing?.alive && existing.ntcMode === 'sample') {
+          bank.setExternalNtcOwner(s, true);
+        }
+      }
+      bank.flushUniforms();
       return bank;
     });
     return this._svtBankPromise;
@@ -591,11 +617,13 @@ export class NaniteTextureBank {
       fallbackArmUrl: registration.fallbackArmUrl,
       fallbackNormalUrl: registration.fallbackNormalUrl,
       ntcUrl: registration.ntcUrl,
+      ntcByteLength: registration.ntcByteLength,
       ntcMode,
       svtEnabled,
       svtSourceFormat,
       svtTileUrlTemplate: registration.svtTileUrlTemplate,
       svtImageTileUrlTemplate: registration.svtImageTileUrlTemplate,
+      svtNtcTileUrlTemplate: registration.svtNtcTileUrlTemplate,
       usesBcChannels,
       streaming,
       initialMaxDimension,
@@ -646,7 +674,7 @@ export class NaniteTextureBank {
             ? entry.svtTileUrlTemplate
             : svtSourceFormat === 'rgba8'
               ? entry.svtImageTileUrlTemplate
-              : undefined,
+              : entry.svtNtcTileUrlTemplate,
         cacheBinding: entry.cacheBinding,
       });
     } else if (ntcMode === 'sample') {
@@ -660,6 +688,8 @@ export class NaniteTextureBank {
         uvScaleOffset: entry.uvScaleOffset,
       });
       this.ntcBank.flushUniforms();
+      this._svtBank?.setExternalNtcOwner(slot, true);
+      this._svtBank?.flushUniforms();
     } else if (ntcMode === 'decode') {
       this._ntcDecodeCount++;
     }
@@ -719,6 +749,8 @@ export class NaniteTextureBank {
       this._ntcSampleCount = Math.max(0, this._ntcSampleCount - 1);
       this.ntcBank.unregisterSlot(entry.slot);
       this.ntcBank.flushUniforms();
+      this._svtBank?.setExternalNtcOwner(entry.slot, false);
+      this._svtBank?.flushUniforms();
     } else if (entry.ntcMode === 'decode') {
       this._ntcDecodeCount = Math.max(0, this._ntcDecodeCount - 1);
       if (entry.ntcGpu !== undefined) {
@@ -1094,13 +1126,15 @@ export class NaniteTextureBank {
     if (this._destroyed || this._ntcDecoder === undefined) {
       return;
     }
+    // Reset the shared dynamic uniform/patch ring ONCE per encoder so mixed SVT×NTC and whole-mip NTC
+    // decodes in the same frame consume disjoint uniform slots without overwriting each other.
+    this._ntcDecoder.resetFrameCursor();
     if (this._svtBank !== undefined && this._svtCount > 0) {
-      this._svtBank.encodeNtcTileDecodes(encoder, this._ntcDecoder);
+      this._svtBank.encodeNtcTileDecodes(encoder, this._ntcDecoder, false);
     }
     if (this._ntcDecodeQueue.length === 0 || this._pendingResize !== undefined) {
       return;
     }
-    this._ntcDecoder.resetFrameCursor();
     let tilesDecoded = 0;
 
     while (this._ntcDecodeQueue.length > 0 && tilesDecoded < NTC_DECODE_TILES_PER_FRAME) {
@@ -1147,16 +1181,50 @@ export class NaniteTextureBank {
         return;
       }
       tilesDecoded++;
+      const prevTileX = job.tileX;
+      const prevTileY = job.tileY;
       job.tileX += NTC_DECODE_TILE_SIZE;
       if (job.tileX >= job.nextDim) {
         job.tileX = 0;
         job.tileY += NTC_DECODE_TILE_SIZE;
       }
-      if (job.tileY >= job.nextDim) {
+      const completed = job.tileY >= job.nextDim;
+      if (completed) {
         this._ntcDecodeQueue.shift();
-        this._completeNtcDecodePromotion(job);
+      }
+      this._stagedNtcAdvances.push({ job, prevTileX, prevTileY, completed });
+    }
+  }
+
+  /**
+   * Settle encoder-coupled NTC decode promotions and SVT feedback/tile transactions.
+   */
+  settle(submitted: boolean): void {
+    this._svtBank?.settle(submitted);
+    if (this._stagedNtcAdvances.length === 0) {
+      return;
+    }
+    if (submitted && !this._destroyed) {
+      for (const step of this._stagedNtcAdvances) {
+        if (step.completed) {
+          this._completeNtcDecodePromotion(step.job);
+        }
+      }
+    } else {
+      for (let i = this._stagedNtcAdvances.length - 1; i >= 0; i--) {
+        const step = this._stagedNtcAdvances[i]!;
+        step.job.tileX = step.prevTileX;
+        step.job.tileY = step.prevTileY;
+        if (step.completed) {
+          if (!this._destroyed && step.job.entry.alive && !step.job.entry.controller.signal.aborted) {
+            this._ntcDecodeQueue.unshift(step.job);
+          } else {
+            this._finishPromotionTracking(step.job.nextDim);
+          }
+        }
       }
     }
+    this._stagedNtcAdvances.length = 0;
   }
 
   private _completeNtcDecodePromotion(job: PendingNtcDecodeJob): void {
@@ -1355,6 +1423,50 @@ export class NaniteTextureBank {
       this._peakCpuMemoryBytes = cpuMemoryBytes;
     }
 
+    const downloadsSnap = this._downloadMonitor.inspect();
+    let full4kDownloadBytes = 0;
+    let full4kGpuBytes = 0;
+    const isBcFull = isSvt ? svtDiag?.sourceFormat === 'bc7-bc5' : this._compressionMode === 'bc7-bc5';
+    const isNtcAny = isNtcSample || isNtcDecode || isSvtNtc;
+    for (let s = 0; s < NANITE_PBR_MAX_MATERIALS; s++) {
+      const e = this._materials[s];
+      if (!e?.alive) {
+        continue;
+      }
+      if (isNtcAny) {
+        full4kDownloadBytes += e.ntcByteLength ?? e.ntcHeader?.totalFileBytes ?? 0;
+        if (isNtcSample && e.ntcHeader !== undefined) {
+          let lat = 0;
+          for (const lm of e.ntcHeader.latentMipLayouts) {
+            lat += lm.width * lm.height * 4 * e.ntcHeader.numLatentLayers;
+          }
+          full4kGpuBytes += lat;
+        } else {
+          full4kGpuBytes += computeArrayBytes(4096, 1, false);
+        }
+      } else if (isBcFull) {
+        const sumBc = (list: readonly NanitePbrTextureMipEntry[]): number =>
+          list.reduce(
+            (acc, m) =>
+              m.format === 'bc7-srgb' || m.format === 'bc7-linear' || m.format === 'bc5-linear'
+                ? acc + (m.byteLength ?? 0)
+                : acc,
+            0
+          );
+        full4kDownloadBytes += sumBc(e.albedoMips) + sumBc(e.armMips) + sumBc(e.normalMips);
+        full4kGpuBytes += computeArrayBytes(4096, 1, true);
+      } else {
+        const sumImg = (list: readonly NanitePbrTextureMipEntry[]): number =>
+          list.reduce(
+            (acc, m) =>
+              m.format === 'image-srgb' || m.format === 'image-linear' ? acc + (m.byteLength ?? 0) : acc,
+            0
+          );
+        full4kDownloadBytes += sumImg(e.albedoMips) + sumImg(e.armMips) + sumImg(e.normalMips);
+        full4kGpuBytes += computeArrayBytes(4096, 1, false);
+      }
+    }
+
     return {
       activeMaterials: this._activeMaterialCount,
       arrayDimension: isSvt
@@ -1372,9 +1484,14 @@ export class NaniteTextureBank {
             : this._compressionMode,
       gpuTextureBytes,
       peakGpuTextureBytes: this._peakGpuTextureBytes,
+      full4kGpuBytes,
+      full4kDownloadBytes,
       cpuMemoryBytes,
       peakCpuMemoryBytes: this._peakCpuMemoryBytes,
-      downloadedBytes: this._downloadedBytes + (isSvt ? this._svtBank!.downloadedBytes : 0),
+      downloadedBytes: Math.max(
+        this._downloadedBytes + (isSvt ? this._svtBank!.downloadedBytes : 0),
+        downloadsSnap.totalNetworkBytes + downloadsSnap.totalCacheBytes
+      ),
       cachedHits: this._cachedHits + (isSvt ? this._svtBank!.cachedHits : 0),
       networkFetches: this._networkFetches + (isSvt ? this._svtBank!.networkFetches : 0),
       promotionCount: this._promotionCount,
@@ -1382,7 +1499,7 @@ export class NaniteTextureBank {
       activePromotions: this._activePromotions,
       materials,
       ...(svtDiag === undefined ? {} : { svt: svtDiag }),
-      downloads: this._downloadMonitor.inspect(),
+      downloads: downloadsSnap,
     };
   }
 
@@ -1470,10 +1587,21 @@ export class NaniteTextureBank {
           });
         }
         this._backend.device.queue.submit([enc.finish()]);
+        if (entry.svtNtcTileUrlTemplate !== undefined) {
+          // Patch-only SVT mode: release the 1 MiB per-material coarse latent pyramid immediately after
+          // populating the 512px SVT tail so VRAM stays flat (only 9.25 KiB MLP weights per material!).
+          decoder.releaseLatentsForPatchOnly(ntcGpu);
+        }
 
-        svt.attachNtcMaterial(entry.slot, ntcGpu, () => {
-          void this._upgradeSvtNtcHighResLatents(entry);
-        });
+        svt.attachNtcMaterial(
+          entry.slot,
+          ntcGpu,
+          entry.svtNtcTileUrlTemplate === undefined
+            ? () => {
+                void this._upgradeSvtNtcHighResLatents(entry);
+              }
+            : undefined
+        );
         entry.hasAlbedo = true;
         entry.hasArm = true;
         entry.hasNormal = true;
@@ -2375,6 +2503,9 @@ export class NaniteTextureBank {
   ): Promise<{ toArrayBuffer: () => Promise<ArrayBuffer>; release: () => void }> {
     const desc = this._describeTextureTransfer(url);
     const dlId = this._downloadMonitor.begin(desc.label, desc.kind, expectedBytes);
+    const onProgress = (loadedBytes: number, totalBytes: number): void => {
+      this._downloadMonitor.progress(dlId, loadedBytes, totalBytes);
+    };
     let monitorFinished = false;
     const finishMonitor = (bytes: number, fromCache: boolean, ok: boolean): void => {
       if (!monitorFinished) {
@@ -2385,7 +2516,7 @@ export class NaniteTextureBank {
 
     try {
       if (cacheBinding !== undefined) {
-        const op = cacheBinding.requestOperation({ url, signal }, priority);
+        const op = cacheBinding.requestOperation({ url, signal }, priority, onProgress);
         const blob = await op.promise;
         let released = false;
         let accepted = false;
@@ -2422,7 +2553,7 @@ export class NaniteTextureBank {
         };
       }
 
-      const op = this._resources.fetch({ url, responseType: 'arraybuffer', signal }, priority);
+      const op = this._resources.fetch({ url, responseType: 'arraybuffer', signal }, priority, onProgress);
       const result = (await op.promise) as ArrayBuffer | Blob | { readonly blob: Blob };
       this._networkFetches++;
       return {
@@ -2482,6 +2613,9 @@ export class NaniteTextureBank {
     const cacheKey = `${url}#${rangeHeader}`;
     const desc = this._describeTextureTransfer(url, expectedLen);
     const dlId = this._downloadMonitor.begin(desc.label, desc.kind, expectedLen);
+    const onProgress = (loadedBytes: number, totalBytes: number): void => {
+      this._downloadMonitor.progress(dlId, loadedBytes, totalBytes);
+    };
 
     let buf: ArrayBuffer;
     let fromCache = false;
@@ -2491,7 +2625,8 @@ export class NaniteTextureBank {
       if (cacheBinding !== undefined) {
         const op = cacheBinding.requestOperation(
           { url, headers: { Range: rangeHeader }, cacheKey, signal },
-          priority
+          priority,
+          onProgress
         );
         const blob = await op.promise;
         let accepted = false;
@@ -2519,7 +2654,8 @@ export class NaniteTextureBank {
       } else {
         const op = this._resources.fetch(
           { url, headers: { Range: rangeHeader }, responseType: 'arraybuffer', signal },
-          priority
+          priority,
+          onProgress
         );
         const result = (await op.promise) as ArrayBuffer | Blob | { readonly blob: Blob };
         this._networkFetches++;
@@ -2892,7 +3028,11 @@ export class NaniteTextureBank {
     f[base + 10] = entry.uvScaleOffset[2];
     f[base + 11] = entry.uvScaleOffset[3];
 
-    let flags = 0;
+    let flags = entry.svtEnabled
+      ? NANITE_PBR_MATERIAL_FLAG_SVT_OWNED
+      : entry.ntcMode === 'sample'
+        ? NANITE_PBR_MATERIAL_FLAG_NTC_OWNED
+        : NANITE_PBR_MATERIAL_FLAG_ACTIVE;
     if (entry.hasAlbedo) {
       flags |= NANITE_PBR_MATERIAL_FLAG_HAS_ALBEDO;
     }

@@ -6,23 +6,27 @@ import { createShaderSource } from '../../../../../gpu/shaders/ShaderSource.js';
 import highLowCode from '../../../../../gpu/shaderLibrary/translateHighLowRelativeToEye.wgsl';
 import type { CacheBinding } from '../../../../../resources/CacheByteClient.js';
 import type { ResourceClient } from '../../../../../resources/ResourceClient.js';
-import type {
-  NaniteSvtDiagnostics,
-  NaniteSvtMaterialPageTableSnapshot,
+import {
+  NANITE_PBR_MAX_MATERIALS,
+  type NaniteSvtDiagnostics,
+  type NaniteSvtMaterialPageTableSnapshot,
 } from '../../../../../../shared/nanite/NanitePbrMaterial.js';
 import clusterAbiCode from '../../shaders/common/naniteClusterAbi.wgsl';
+import clusterDecodeCode from '../../shaders/common/naniteClusterDecode.wgsl';
 import barycentricsCode from '../../shaders/common/naniteBarycentrics.wgsl';
-import visDecodeCode from '../../shaders/naniteVisDecode.wgsl';
+import featureStyleCode from '../../shaders/naniteFeatureStyle.wgsl';
 import { type ParsedDdsLevel } from '../ddsReader.js';
 import type { NaniteDownloadMonitor } from '../NaniteDownloadMonitor.js';
 import type { NaniteNtcDecoder, NtcDecodedMaterialGpu } from '../ntc/NaniteNtcDecoder.js';
+import { parseNtcTilePatchPacket, type ParsedNtcTilePatch } from '../ntc/ntcReader.js';
 import svtFeedbackCode from './shaders/naniteSvtFeedback.wgsl';
 
 const STAGE_FRAGMENT = 2;
 const STAGE_COMPUTE = 4;
+const SVT_MAX_FEEDBACK_BANKS = 24;
 
 export const NANITE_SVT_MAX_MATERIALS = 16;
-const NANITE_SVT_UNIFORM_SLOTS = 64;
+export const NANITE_SVT_UNIFORM_SLOTS = NANITE_PBR_MAX_MATERIALS;
 const SVT_MATERIAL_RECORD_WORDS = 16; // 64 bytes
 const SVT_UNIFORM_HEADER_WORDS = 8; // 32 bytes (debugFlags + vtParams)
 const SVT_UNIFORM_BYTES =
@@ -57,6 +61,7 @@ const NANITE_SVT_FLAG_READY = 1;
 const NANITE_SVT_FLAG_HAS_SVT = 2;
 const NANITE_SVT_FLAG_BC5_NORMAL = 8;
 const NANITE_SVT_FLAG_DOUBLE_SIDED = 16;
+const NANITE_SVT_FLAG_NTC_OWNED = 32;
 
 export type NaniteSvtPoolFormat = 'bc7-bc5' | 'rgba8';
 export type NaniteSvtSourceFormat = 'bc7-bc5' | 'rgba8' | 'ntc-decode';
@@ -101,6 +106,12 @@ interface SvtPendingNtcDecode {
   readonly tx: number;
   readonly ty: number;
   readonly key: string;
+  readonly patch?: ParsedNtcTilePatch;
+}
+
+interface SvtStagedNtcDecode {
+  readonly job: SvtPendingNtcDecode;
+  readonly poolSlot: SvtSlotRecord;
 }
 
 interface SvtMaterialEntry {
@@ -139,6 +150,7 @@ export interface SvtFeedbackPassInputs {
   readonly clusterDirectoryBuffer: GPUBuffer;
   readonly instancesBuffer: GPUBuffer;
   readonly transformsBuffer: GPUBuffer;
+  readonly featureStyleBuffer?: GPUBuffer;
   readonly bankBuffers: readonly GPUBuffer[];
   readonly activeBatchCount: number;
   readonly visResolveUniformStride: number;
@@ -171,6 +183,8 @@ export class NaniteSvtBank {
   private readonly _pendingUploads: SvtPendingUpload[] = [];
   private readonly _pendingNtcDecodes: SvtPendingNtcDecode[] = [];
   private readonly _pendingNtcKeys = new Set<string>();
+  private readonly _stagedNtcDecodes: SvtStagedNtcDecode[] = [];
+  private readonly _stagedNtcSlotIndices = new Set<number>();
   private _activeFetches = 0;
 
   private _feedbackPipeline: PipelineHandle<GPUComputePipeline> | undefined;
@@ -178,6 +192,9 @@ export class NaniteSvtBank {
   private _feedbackGroup0Layout: BindGroupLayoutRecord | undefined;
   private _feedbackGroup1Layout: BindGroupLayoutRecord | undefined;
   private _feedbackGroup2Layout: BindGroupLayoutRecord | undefined;
+  private _feedbackGroup3Layout: BindGroupLayoutRecord | undefined;
+  private _feedbackBankUniformBuffer: GPUBuffer | undefined;
+  private _feedbackDummyStyleBuffer: GPUBuffer | undefined;
   private _feedbackPipelinePromise: Promise<void> | undefined;
 
   private _feedbackGroup0: GPUBindGroup | undefined;
@@ -192,13 +209,17 @@ export class NaniteSvtBank {
       }
     | undefined;
   private _feedbackGroup1s: GPUBindGroup[] = [];
-  private _feedbackGroup1BankSig = '';
+  private _feedbackBankBuffers: GPUBuffer[] = [];
   private _feedbackGroup2: GPUBindGroup | undefined;
+  private _feedbackGroup3: GPUBindGroup | undefined;
+  private _feedbackCachedStyleBuffer: GPUBuffer | undefined;
 
   private readonly _feedbackBuffer: GPUBuffer;
   private readonly _readbackBuffers: readonly GPUBuffer[];
   private readonly _readbackMapped = [false, false];
   private _readbackWriteIdx = 0;
+  private _encodedReadbackIdx = -1;
+  private _feedbackEncodedThisFrame = false;
 
   private _frameCounter = 0;
   private _heatmapOverlay = true;
@@ -539,6 +560,8 @@ export class NaniteSvtBank {
     this._clearPendingUploads();
     this._pendingNtcDecodes.length = 0;
     this._pendingNtcKeys.clear();
+    this._stagedNtcDecodes.length = 0;
+    this._stagedNtcSlotIndices.clear();
     this._inFlightKeys.clear();
     this._vtMipBias = BASE_MIP_BIAS;
     this._hotLockedSlots = 0;
@@ -575,9 +598,8 @@ export class NaniteSvtBank {
       });
       const g1 = await backend.bindGroupLayouts.getOrCreate({
         entries: [
-          { binding: 0, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
+          { binding: 0, visibility: STAGE_COMPUTE, buffer: { type: 'uniform', minBindingSize: 16 } },
           { binding: 1, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
-          { binding: 2, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
         ],
       });
       const g2 = await backend.bindGroupLayouts.getOrCreate({
@@ -590,14 +612,18 @@ export class NaniteSvtBank {
           { binding: 1, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
         ],
       });
-      const empty = await backend.bindGroupLayouts.getOrCreate({ entries: [] });
-      const pl = await backend.pipelineLayouts.getOrCreate([g0, g1, g2, empty]);
+      const g3 = await backend.bindGroupLayouts.getOrCreate({
+        entries: [{ binding: 0, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } }],
+      });
+      const pl = await backend.pipelineLayouts.getOrCreate([g0, g1, g2, g3]);
       const mod = await backend.shaderCompiler.acquireModule({
         source: await createShaderSource({
           id: 'naniteUnified.svtFeedback',
           stage: 'compute',
           entryPoints: ['collectSvtFeedback'],
-          code: `${highLowCode}\n${clusterAbiCode}\n${barycentricsCode}\n${visDecodeCode}\n${svtFeedbackCode}`,
+          code:
+            `${highLowCode}\n${clusterAbiCode}\n${clusterDecodeCode}\n${barycentricsCode}\n` +
+            `${featureStyleCode}\n${svtFeedbackCode}`,
         }),
       });
       const pipe = await backend.pipelineCompiler.acquireCompute({
@@ -609,9 +635,27 @@ export class NaniteSvtBank {
         backend.shaderCompiler.release(mod);
         return;
       }
+      const bankUniformBuf = backend.device.createBuffer({
+        label: 'nanite svt feedback bank uniform',
+        size: SVT_MAX_FEEDBACK_BANKS * 256,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+      const bankUniformWords = new Uint32Array(SVT_MAX_FEEDBACK_BANKS * 64);
+      for (let b = 0; b < SVT_MAX_FEEDBACK_BANKS; b++) {
+        bankUniformWords[b * 64] = b;
+      }
+      backend.device.queue.writeBuffer(bankUniformBuf, 0, bankUniformWords);
+      const dummyStyleBuf = backend.device.createBuffer({
+        label: 'nanite svt feedback dummy style arena',
+        size: 16,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      this._feedbackBankUniformBuffer = bankUniformBuf;
+      this._feedbackDummyStyleBuffer = dummyStyleBuf;
       this._feedbackGroup0Layout = g0;
       this._feedbackGroup1Layout = g1;
       this._feedbackGroup2Layout = g2;
+      this._feedbackGroup3Layout = g3;
       this._feedbackModule = mod;
       this._feedbackPipeline = pipe;
       this._feedbackGroup2 = backend.device.createBindGroup({
@@ -638,6 +682,11 @@ export class NaniteSvtBank {
     readonly tileUrlTemplate?: string | undefined;
     readonly cacheBinding: CacheBinding | undefined;
   }): number {
+    if (!Number.isInteger(params.slot) || params.slot < 0 || params.slot >= NANITE_SVT_UNIFORM_SLOTS) {
+      throw new RangeError(
+        `NaniteSvtBank material slot ${params.slot} out of range 0..${NANITE_SVT_UNIFORM_SLOTS - 1}.`
+      );
+    }
     let svtIdx = -1;
     for (let i = 0; i < NANITE_SVT_MAX_MATERIALS; i++) {
       if (this._materialsBySvtIdx[i] === undefined) {
@@ -685,6 +734,26 @@ export class NaniteSvtBank {
     return svtIdx;
   }
 
+  /**
+   * Mark or clear whether a non-SVT global material slot is owned by the live NTC-sample backend
+   * so the SVT resolve pass yields NTC slots while still white-model-falling back unclaimed slots.
+   */
+  setExternalNtcOwner(slot: number, owned: boolean): void {
+    if (this._destroyed || slot < 0 || slot >= NANITE_SVT_UNIFORM_SLOTS) {
+      return;
+    }
+    if (this._materialsBySlot.has(slot)) {
+      return;
+    }
+    const w = SVT_UNIFORM_HEADER_WORDS + slot * SVT_MATERIAL_RECORD_WORDS;
+    const prev = this._uniformUints[w + 14]!;
+    const next = owned ? prev | NANITE_SVT_FLAG_NTC_OWNED : prev & ~NANITE_SVT_FLAG_NTC_OWNED;
+    if (next !== prev) {
+      this._uniformUints[w + 14] = next >>> 0;
+      this._uniformDirty = true;
+    }
+  }
+
   uploadTailLevels(
     slot: number,
     channel: 'albedo' | 'arm' | 'normal',
@@ -713,7 +782,7 @@ export class NaniteSvtBank {
     }
   }
 
-  attachNtcMaterial(slot: number, ntcGpu: NtcDecodedMaterialGpu, onNeedHighRes: () => void): void {
+  attachNtcMaterial(slot: number, ntcGpu: NtcDecodedMaterialGpu, onNeedHighRes?: () => void): void {
     const entry = this._materialsBySlot.get(slot);
     if (entry === undefined || !entry.alive) {
       return;
@@ -757,8 +826,10 @@ export class NaniteSvtBank {
     this._materialsBySlot.delete(slot);
     this._materialsBySvtIdx[entry.svtIdx] = undefined;
 
-    const base = SVT_UNIFORM_HEADER_WORDS + slot * SVT_MATERIAL_RECORD_WORDS;
-    this._uniformUints.fill(0, base, base + SVT_MATERIAL_RECORD_WORDS);
+    if (slot >= 0 && slot < NANITE_SVT_UNIFORM_SLOTS) {
+      const base = SVT_UNIFORM_HEADER_WORDS + slot * SVT_MATERIAL_RECORD_WORDS;
+      this._uniformUints.fill(0, base, base + SVT_MATERIAL_RECORD_WORDS);
+    }
     this._writeHeaderUniform();
     this.flushUniforms();
   }
@@ -874,12 +945,15 @@ export class NaniteSvtBank {
    * Encode paced GPU Compute NTC tile decodes directly into the SVT physical page pool
    * (136x136 with exact 4px periodic wrapped neighbor border, <= 12 tiles/frame = ~0.35 ms on RTX 4080).
    */
-  encodeNtcTileDecodes(encoder: GPUCommandEncoder, decoder: NaniteNtcDecoder): void {
+  encodeNtcTileDecodes(encoder: GPUCommandEncoder, decoder: NaniteNtcDecoder, resetCursor = true): void {
     if (this._destroyed || this._pendingNtcDecodes.length === 0) {
       return;
     }
-    decoder.resetFrameCursor();
+    if (resetCursor) {
+      decoder.resetFrameCursor();
+    }
     let decoded = 0;
+    let evictedAny = false;
     while (this._pendingNtcDecodes.length > 0 && decoded < MAX_NTC_TILES_PER_FRAME) {
       const job = this._pendingNtcDecodes.shift()!;
       this._pendingNtcKeys.delete(job.key);
@@ -893,68 +967,78 @@ export class NaniteSvtBank {
         continue;
       }
       const cm = entry.ntcGpu.header.colorMips[job.mip];
-      if (cm === undefined || cm.latentMip < entry.ntcGpu.firstResidentLatentMip) {
+      if (cm === undefined) {
         continue;
       }
-      const poolSlot = this._allocatePoolSlot();
+      if (job.patch === undefined && cm.latentMip < entry.ntcGpu.firstResidentLatentMip) {
+        continue;
+      }
+      const poolSlot = this._allocatePoolSlot(this._stagedNtcSlotIndices);
       if (poolSlot === undefined) {
         continue;
       }
-      if (poolSlot.key !== undefined) {
-        const prevMat = this._materialsBySvtIdx[poolSlot.svtIdx];
-        if (prevMat !== undefined) {
-          prevMat.residentTiles.delete(poolSlot.key);
-          prevMat.ptDirty = true;
-        }
-      }
       const ox = poolSlot.slotX * SVT_TILE_PHYS;
       const oy = poolSlot.slotY * SVT_TILE_PHYS;
-      const ok = decoder.encodeDecodeTile(
-        encoder,
-        entry.ntcGpu,
-        job.mip,
-        job.tx * SVT_TILE_LOGIC - SVT_TILE_BORDER,
-        job.ty * SVT_TILE_LOGIC - SVT_TILE_BORDER,
-        SVT_TILE_PHYS,
-        SVT_TILE_PHYS,
-        {
-          albedoArray: this._physAlbedoTex,
-          armArray: this._physArmTex,
-          normalArray: this._physNormalTex,
-          arrayLayer: 0,
-          dstMipLevel: 0,
-          dstX: ox,
-          dstY: oy,
-          wrapCoords: true,
-        }
-      );
+      const copyTarget = {
+        albedoArray: this._physAlbedoTex,
+        armArray: this._physArmTex,
+        normalArray: this._physNormalTex,
+        arrayLayer: 0,
+        dstMipLevel: 0,
+        dstX: ox,
+        dstY: oy,
+        wrapCoords: true,
+      };
+      const ok =
+        job.patch !== undefined
+          ? decoder.encodeDecodePatchTile(
+              encoder,
+              entry.ntcGpu,
+              job.mip,
+              job.tx * SVT_TILE_LOGIC - SVT_TILE_BORDER,
+              job.ty * SVT_TILE_LOGIC - SVT_TILE_BORDER,
+              SVT_TILE_PHYS,
+              SVT_TILE_PHYS,
+              job.patch,
+              copyTarget
+            )
+          : decoder.encodeDecodeTile(
+              encoder,
+              entry.ntcGpu,
+              job.mip,
+              job.tx * SVT_TILE_LOGIC - SVT_TILE_BORDER,
+              job.ty * SVT_TILE_LOGIC - SVT_TILE_BORDER,
+              SVT_TILE_PHYS,
+              SVT_TILE_PHYS,
+              copyTarget
+            );
       if (!ok) {
-        // Uniform ring full for this frame; push back for next frame.
+        // Uniform or patch ring full for this frame; push back for next frame.
         this._pendingNtcDecodes.unshift(job);
         this._pendingNtcKeys.add(job.key);
         break;
       }
-
-      poolSlot.key = job.key;
-      poolSlot.svtIdx = job.svtIdx;
-      poolSlot.mip = job.mip;
-      poolSlot.tx = job.tx;
-      poolSlot.ty = job.ty;
-      poolSlot.lastUsedFrame = this._frameCounter;
-
-      entry.residentTiles.set(job.key, poolSlot.slotIndex);
-      entry.ptDirty = true;
-      this._tileRequestCount++;
+      // Defer residentTiles/pageTable promotion until settle(true) confirms submission,
+      // but if this decode overwrites an existing LRU slot before this frame's resolve pass,
+      // temporarily unmap that evicted slot from _pageTableTex so this frame falls back cleanly to 512px tail.
+      if (poolSlot.key !== undefined) {
+        const prevMat = this._materialsBySvtIdx[poolSlot.svtIdx];
+        if (prevMat !== undefined) {
+          prevMat.ptDirty = true;
+          evictedAny = true;
+        }
+      }
+      this._stagedNtcSlotIndices.add(poolSlot.slotIndex);
+      this._stagedNtcDecodes.push({ job, poolSlot });
       decoded++;
     }
-
-    if (decoded > 0) {
-      this._rebuildDirtyPageTables();
+    if (evictedAny) {
+      this._rebuildDirtyPageTables(this._stagedNtcSlotIndices);
     }
   }
 
   /**
-   * Encode sparse 2x4 GPU feedback compute pass directly off VisBuffer and trigger async readback every 8 frames.
+   * Encode sparse 2x4 GPU feedback compute pass directly off VisBuffer and stage async readback every 8 frames.
    */
   encodeFeedbackPass(encoder: GPUCommandEncoder, inputs: SvtFeedbackPassInputs): void {
     if (
@@ -963,13 +1047,16 @@ export class NaniteSvtBank {
       this._feedbackPipeline === undefined ||
       this._feedbackGroup0Layout === undefined ||
       this._feedbackGroup1Layout === undefined ||
+      this._feedbackGroup3Layout === undefined ||
       this._feedbackGroup2 === undefined ||
-      inputs.activeBatchCount <= 0
+      inputs.activeBatchCount <= 0 ||
+      inputs.bankBuffers.length === 0
     ) {
       return;
     }
 
     this._frameCounter++;
+    this._feedbackEncodedThisFrame = true;
     this._writeHeaderUniform();
     this.flushUniforms();
     this._ensureFeedbackBindGroups(inputs);
@@ -977,27 +1064,112 @@ export class NaniteSvtBank {
     const pass = encoder.beginComputePass({ label: 'nanite.svtFeedback' });
     pass.setPipeline(this._feedbackPipeline.pipeline!);
     pass.setBindGroup(2, this._feedbackGroup2);
+    pass.setBindGroup(3, this._feedbackGroup3!);
     const wgX = Math.ceil(Math.ceil(inputs.width / 2) / 8);
     const wgY = Math.ceil(Math.ceil(inputs.height / 4) / 8);
-    for (let bg = 0; bg < inputs.activeBatchCount; bg++) {
+    const maxBank = Math.min(inputs.bankBuffers.length, inputs.activeBatchCount * 3, SVT_MAX_FEEDBACK_BANKS);
+    for (let bankIdx = 0; bankIdx < maxBank; bankIdx++) {
+      const bg = Math.floor(bankIdx / 3);
       pass.setBindGroup(0, this._feedbackGroup0!, [bg * inputs.visResolveUniformStride]);
-      pass.setBindGroup(1, this._feedbackGroup1s[bg]!);
+      pass.setBindGroup(1, this._feedbackGroup1s[bankIdx]!);
       pass.dispatchWorkgroups(wgX, wgY, 1);
     }
     pass.end();
 
-    // Every 8 frames (full 2x4 jitter coverage), snapshot feedback buffer into async MAP_READ ring and clear.
-    if (this._frameCounter % READBACK_INTERVAL_FRAMES === 0) {
+    // Every 8 frames (full 2x4 jitter coverage), snapshot feedback buffer into async MAP_READ ring;
+    // mapAsync is triggered only after settle(true) confirms frame command submission.
+    if (this._frameCounter % READBACK_INTERVAL_FRAMES === 0 && this._encodedReadbackIdx === -1) {
       const rbIdx = this._readbackWriteIdx;
       if (!this._readbackMapped[rbIdx]) {
         const rbBuf = this._readbackBuffers[rbIdx]!;
         encoder.copyBufferToBuffer(this._feedbackBuffer, 0, rbBuf, 0, SVT_FB_BYTES);
         encoder.clearBuffer(this._feedbackBuffer, 0, SVT_FB_BYTES);
+        this._encodedReadbackIdx = rbIdx;
+      }
+    }
+  }
+
+  /**
+   * Commit or roll back encoder-coupled NTC tile decodes and feedback readback at FrameTransaction settlement.
+   */
+  settle(submitted: boolean): void {
+    if (this._stagedNtcDecodes.length > 0) {
+      if (submitted && !this._destroyed) {
+        let committed = 0;
+        for (const { job, poolSlot } of this._stagedNtcDecodes) {
+          const entry = this._materialsBySvtIdx[job.svtIdx];
+          if (entry === undefined || !entry.alive || entry.residentTiles.has(job.key)) {
+            continue;
+          }
+          if (poolSlot.key !== undefined) {
+            const prevMat = this._materialsBySvtIdx[poolSlot.svtIdx];
+            if (prevMat !== undefined) {
+              prevMat.residentTiles.delete(poolSlot.key);
+              prevMat.ptDirty = true;
+            }
+          }
+          poolSlot.key = job.key;
+          poolSlot.svtIdx = job.svtIdx;
+          poolSlot.mip = job.mip;
+          poolSlot.tx = job.tx;
+          poolSlot.ty = job.ty;
+          poolSlot.lastUsedFrame = this._frameCounter;
+          entry.residentTiles.set(job.key, poolSlot.slotIndex);
+          entry.ptDirty = true;
+          this._tileRequestCount++;
+          committed++;
+        }
+        this._stagedNtcDecodes.length = 0;
+        this._stagedNtcSlotIndices.clear();
+        if (committed > 0) {
+          this._rebuildDirtyPageTables();
+        }
+      } else {
+        let restoreEvicted = false;
+        for (let i = this._stagedNtcDecodes.length - 1; i >= 0; i--) {
+          const { job, poolSlot } = this._stagedNtcDecodes[i]!;
+          if (poolSlot.key !== undefined) {
+            const prevMat = this._materialsBySvtIdx[poolSlot.svtIdx];
+            if (prevMat !== undefined) {
+              prevMat.ptDirty = true;
+              restoreEvicted = true;
+            }
+          }
+          const entry = this._materialsBySvtIdx[job.svtIdx];
+          if (
+            !this._destroyed &&
+            entry !== undefined &&
+            entry.alive &&
+            !entry.residentTiles.has(job.key) &&
+            !this._pendingNtcKeys.has(job.key)
+          ) {
+            this._pendingNtcDecodes.unshift(job);
+            this._pendingNtcKeys.add(job.key);
+          }
+        }
+        this._stagedNtcDecodes.length = 0;
+        this._stagedNtcSlotIndices.clear();
+        if (restoreEvicted && !this._destroyed) {
+          this._rebuildDirtyPageTables();
+        }
+      }
+    }
+
+    if (this._feedbackEncodedThisFrame) {
+      this._feedbackEncodedThisFrame = false;
+      if (!submitted && this._frameCounter > 0) {
+        this._frameCounter--;
+      }
+    }
+
+    if (this._encodedReadbackIdx !== -1) {
+      const rbIdx = this._encodedReadbackIdx;
+      this._encodedReadbackIdx = -1;
+      if (submitted && !this._destroyed && !this._readbackMapped[rbIdx]) {
+        const rbBuf = this._readbackBuffers[rbIdx]!;
         this._readbackMapped[rbIdx] = true;
         this._readbackWriteIdx = 1 - rbIdx;
-        queueMicrotask(() => {
-          void this._consumeReadbackAsync(rbIdx, rbBuf);
-        });
+        void this._consumeReadbackAsync(rbIdx, rbBuf);
       }
     }
   }
@@ -1107,7 +1279,7 @@ export class NaniteSvtBank {
 
   private async _consumeReadbackAsync(rbIdx: number, rbBuf: GPUBuffer): Promise<void> {
     try {
-      await rbBuf.mapAsync(GPUMapMode.READ);
+      await rbBuf.mapAsync(1 /* GPUMapMode.READ */);
       if (this._destroyed) {
         rbBuf.unmap();
         return;
@@ -1244,7 +1416,12 @@ export class NaniteSvtBank {
       const poolIdx = entry.residentTiles.get(t.key);
       if (poolIdx !== undefined) {
         this._poolSlots[poolIdx]!.lastUsedFrame = frame;
-      } else if (!this._paused && !this._inFlightKeys.has(t.key) && !this._queuedUploadKeys.has(t.key)) {
+      } else if (
+        !this._paused &&
+        !this._inFlightKeys.has(t.key) &&
+        !this._queuedUploadKeys.has(t.key) &&
+        !this._pendingNtcKeys.has(t.key)
+      ) {
         missing.push(t);
       }
     }
@@ -1298,28 +1475,31 @@ export class NaniteSvtBank {
         if (entry.ntcGpu === undefined) {
           continue;
         }
-        const cm = entry.ntcGpu.header.colorMips[req.mip];
-        if (cm === undefined) {
-          continue;
-        }
-        if (cm.latentMip < entry.ntcGpu.firstResidentLatentMip) {
-          if (!entry.ntcHighResRequested) {
-            entry.ntcHighResRequested = true;
-            entry.onNeedNtcHighRes?.();
+        // When local NTC patch tile template is available, stream only ~9.5 KB 4K patches via standard SVT fetch!
+        if (entry.tileUrlTemplate === undefined) {
+          const cm = entry.ntcGpu.header.colorMips[req.mip];
+          if (cm === undefined) {
+            continue;
+          }
+          if (cm.latentMip < entry.ntcGpu.firstResidentLatentMip) {
+            if (!entry.ntcHighResRequested) {
+              entry.ntcHighResRequested = true;
+              entry.onNeedNtcHighRes?.();
+            }
+            continue;
+          }
+          if (!this._pendingNtcKeys.has(req.key)) {
+            this._pendingNtcKeys.add(req.key);
+            this._pendingNtcDecodes.push({
+              svtIdx: req.svtIdx,
+              mip: req.mip,
+              tx: req.tx,
+              ty: req.ty,
+              key: req.key,
+            });
           }
           continue;
         }
-        if (!this._pendingNtcKeys.has(req.key)) {
-          this._pendingNtcKeys.add(req.key);
-          this._pendingNtcDecodes.push({
-            svtIdx: req.svtIdx,
-            mip: req.mip,
-            tx: req.tx,
-            ty: req.ty,
-            key: req.key,
-          });
-        }
-        continue;
       }
       if (this._activeFetches >= MAX_CONCURRENT_TILE_FETCHES) {
         continue;
@@ -1347,13 +1527,29 @@ export class NaniteSvtBank {
 
     const shortMat = entry.name.replace(/^modular_factory_facade_|^Camera_01_/, '');
     const tierTag = mip === 0 ? '4K' : mip === 1 ? '2K' : '1K';
-    const fmtTag = entry.sourceFormat === 'rgba8' ? 'WebP' : 'BC7';
-    const expectedBytes = entry.sourceFormat === 'rgba8' ? 18000 : SVT_TILE_PACKET_BYTES;
+    const fmtTag =
+      entry.sourceFormat === 'ntc-decode' ? 'NTC' : entry.sourceFormat === 'rgba8' ? 'WebP' : 'BC7';
+    const expectedBytes =
+      entry.sourceFormat === 'ntc-decode'
+        ? mip === 0
+          ? 9752
+          : mip === 1
+            ? 37208
+            : 142046
+        : entry.sourceFormat === 'rgba8'
+          ? 18000
+          : SVT_TILE_PACKET_BYTES;
     const dlId = this._downloadMonitor?.begin(
       `SVT ${fmtTag} · ${shortMat} ${tierTag} [${tx},${ty}]`,
       'svt-tile',
       expectedBytes
     );
+    const onProgress =
+      dlId !== undefined
+        ? (loadedBytes: number, totalBytes: number): void => {
+            this._downloadMonitor?.progress(dlId, loadedBytes, totalBytes);
+          }
+        : undefined;
 
     void (async () => {
       let fromCache = false;
@@ -1367,7 +1563,7 @@ export class NaniteSvtBank {
             url.length <= 256
               ? url
               : `svt:${entry.sourceFormat}:${entry.name}:${mip}:${tx}:${ty}`.slice(0, 256);
-          const op = entry.cacheBinding.requestOperation({ url, cacheKey, signal }, 20);
+          const op = entry.cacheBinding.requestOperation({ url, cacheKey, signal }, 20, onProgress);
           const blob = await op.promise;
           let accepted = false;
           const hit = entry.cacheBinding.isCacheHit?.(blob) === true;
@@ -1390,7 +1586,7 @@ export class NaniteSvtBank {
             entry.cacheBinding.release(blob);
           }
         } else {
-          const op = this._resources.fetch({ url, responseType: 'arraybuffer', signal }, 20);
+          const op = this._resources.fetch({ url, responseType: 'arraybuffer', signal }, 20, onProgress);
           const res = (await op.promise) as ArrayBuffer | Blob | { readonly blob: Blob };
           this._networkFetches++;
           if (res instanceof ArrayBuffer) {
@@ -1405,6 +1601,15 @@ export class NaniteSvtBank {
         }
         loadedBytes = buf.byteLength;
         ok = true;
+        if (entry.sourceFormat === 'ntc-decode') {
+          const patch = parseNtcTilePatchPacket(buf);
+          this._downloadedBytes += buf.byteLength;
+          if (!this._pendingNtcKeys.has(key)) {
+            this._pendingNtcKeys.add(key);
+            this._pendingNtcDecodes.push({ svtIdx, mip, tx, ty, key, patch });
+          }
+          return;
+        }
         if (entry.sourceFormat === 'rgba8') {
           if (buf.byteLength < 12) {
             return;
@@ -1473,10 +1678,10 @@ export class NaniteSvtBank {
     this._queuedUploadKeys.clear();
   }
 
-  private _allocatePoolSlot(): SvtSlotRecord | undefined {
+  private _allocatePoolSlot(excludedSlots?: ReadonlySet<number>): SvtSlotRecord | undefined {
     // 1. Prefer an empty slot.
     for (const s of this._poolSlots) {
-      if (s.key === undefined) {
+      if (s.key === undefined && (excludedSlots === undefined || !excludedSlots.has(s.slotIndex))) {
         return s;
       }
     }
@@ -1485,7 +1690,11 @@ export class NaniteSvtBank {
     let oldestFrame = Number.POSITIVE_INFINITY;
     const lockCutoff = this._frameCounter - ACTIVE_LOCK_FRAMES;
     for (const s of this._poolSlots) {
-      if (s.lastUsedFrame < lockCutoff && s.lastUsedFrame < oldestFrame) {
+      if (
+        (excludedSlots === undefined || !excludedSlots.has(s.slotIndex)) &&
+        s.lastUsedFrame < lockCutoff &&
+        s.lastUsedFrame < oldestFrame
+      ) {
         oldestFrame = s.lastUsedFrame;
         best = s;
       }
@@ -1493,7 +1702,7 @@ export class NaniteSvtBank {
     return best;
   }
 
-  private _rebuildDirtyPageTables(): void {
+  private _rebuildDirtyPageTables(excludedSlotIndices?: ReadonlySet<number>): void {
     const queue = this._backend.device.queue;
     for (let svtIdx = 0; svtIdx < NANITE_SVT_MAX_MATERIALS; svtIdx++) {
       const entry = this._materialsBySvtIdx[svtIdx];
@@ -1508,6 +1717,9 @@ export class NaniteSvtBank {
       // Paint coarse-to-fine (mip 2 -> mip 1 -> mip 0) so finer tables smoothly inherit coarse parents!
       const paint = (mip: number) => {
         for (const poolIdx of entry.residentTiles.values()) {
+          if (excludedSlotIndices !== undefined && excludedSlotIndices.has(poolIdx)) {
+            continue;
+          }
           const s = this._poolSlots[poolIdx];
           if (s === undefined || s.mip !== mip) {
             continue;
@@ -1599,28 +1811,44 @@ export class NaniteSvtBank {
       };
     }
 
-    const sig = `${inputs.activeBatchCount}:${inputs.bankBuffers.length}`;
-    if (sig !== this._feedbackGroup1BankSig || this._feedbackGroup1s.length < inputs.activeBatchCount) {
+    const bankCount = Math.min(inputs.bankBuffers.length, SVT_MAX_FEEDBACK_BANKS);
+    let banksSame =
+      this._feedbackBankBuffers.length === bankCount && this._feedbackGroup1s.length === bankCount;
+    for (let i = 0; banksSame && i < bankCount; i++) {
+      banksSame = this._feedbackBankBuffers[i] === inputs.bankBuffers[i];
+    }
+    if (!banksSame) {
       const groups: GPUBindGroup[] = [];
-      for (let bg = 0; bg < inputs.activeBatchCount; bg++) {
-        const base = bg * 3;
-        const b0 = inputs.bankBuffers[base]!;
-        const b1 = inputs.bankBuffers[base + 1] ?? b0;
-        const b2 = inputs.bankBuffers[base + 2] ?? b0;
+      const cachedBanks: GPUBuffer[] = [];
+      for (let b = 0; b < bankCount; b++) {
+        const bankBuf = inputs.bankBuffers[b]!;
+        cachedBanks.push(bankBuf);
         groups.push(
           device.createBindGroup({
-            label: `nanite svt feedback g1 batch ${bg}`,
+            label: `nanite svt feedback g1 bank ${b}`,
             layout: this._feedbackGroup1Layout!.layout,
             entries: [
-              { binding: 0, resource: { buffer: b0 } },
-              { binding: 1, resource: { buffer: b1 } },
-              { binding: 2, resource: { buffer: b2 } },
+              {
+                binding: 0,
+                resource: { buffer: this._feedbackBankUniformBuffer!, offset: b * 256, size: 16 },
+              },
+              { binding: 1, resource: { buffer: bankBuf } },
             ],
           })
         );
       }
       this._feedbackGroup1s = groups;
-      this._feedbackGroup1BankSig = sig;
+      this._feedbackBankBuffers = cachedBanks;
+    }
+
+    const styleBuf = inputs.featureStyleBuffer ?? this._feedbackDummyStyleBuffer!;
+    if (this._feedbackGroup3 === undefined || this._feedbackCachedStyleBuffer !== styleBuf) {
+      this._feedbackGroup3 = device.createBindGroup({
+        label: 'nanite svt feedback g3 style',
+        layout: this._feedbackGroup3Layout!.layout,
+        entries: [{ binding: 0, resource: { buffer: styleBuf } }],
+      });
+      this._feedbackCachedStyleBuffer = styleBuf;
     }
   }
 
@@ -1638,6 +1866,9 @@ export class NaniteSvtBank {
   }
 
   private _writeMaterialUniform(entry: SvtMaterialEntry): void {
+    if (entry.slot < 0 || entry.slot >= NANITE_SVT_UNIFORM_SLOTS) {
+      return;
+    }
     const w = SVT_UNIFORM_HEADER_WORDS + entry.slot * SVT_MATERIAL_RECORD_WORDS;
     const f = this._uniformFloats;
     const u = this._uniformUints;
@@ -1687,6 +1918,10 @@ export class NaniteSvtBank {
     this._clearPendingUploads();
     this._pendingNtcDecodes.length = 0;
     this._pendingNtcKeys.clear();
+    this._stagedNtcDecodes.length = 0;
+    this._stagedNtcSlotIndices.clear();
+    this._encodedReadbackIdx = -1;
+    this._feedbackEncodedThisFrame = false;
     this._inFlightKeys.clear();
     if (this._feedbackPipeline !== undefined) {
       this._backend.pipelineCompiler.release(this._feedbackPipeline);
@@ -1696,6 +1931,10 @@ export class NaniteSvtBank {
       this._backend.shaderCompiler.release(this._feedbackModule);
       this._feedbackModule = undefined;
     }
+    this._feedbackBankUniformBuffer?.destroy();
+    this._feedbackBankUniformBuffer = undefined;
+    this._feedbackDummyStyleBuffer?.destroy();
+    this._feedbackDummyStyleBuffer = undefined;
     this._pageTableTex.destroy();
     this._physAlbedoTex.destroy();
     this._physArmTex.destroy();

@@ -59,10 +59,11 @@ fn ntcEvalPositionalWave(posf: vec2f) -> u32 {
   return ntcPackInt8x4(vec4i(enc * NTC_INPUT_SCALE));
 }
 
-fn ntcPrepareInputs(
+fn ntcPrepareInputsDualUv(
   latentTex: texture_2d_array<f32>,
   latentSampler: sampler,
-  uv: vec2f,
+  uv0: vec2f,
+  uv1: vec2f,
   texel: vec2i,
   neuralMip: i32,
   latentBaseLayer: u32,
@@ -77,9 +78,9 @@ fn ntcPrepareInputs(
   for (var layer: u32 = 0u; layer < 4u; layer = layer + 1u) {
     if (layer < latentLayerCount) {
       let arrayLayer = i32(latentBaseLayer + layer);
-      let s0 = textureSampleLevel(latentTex, latentSampler, uv, arrayLayer, lod0);
+      let s0 = textureSampleLevel(latentTex, latentSampler, uv0, arrayLayer, lod0);
       inp[layer] = ntcPackInt8x4(vec4i(floor(s0 * 255.0 - vec4f(128.0))));
-      let s1 = textureSampleLevel(latentTex, latentSampler, uv, arrayLayer, lod1);
+      let s1 = textureSampleLevel(latentTex, latentSampler, uv1, arrayLayer, lod1);
       inp[4u + layer] = ntcPackInt8x4(vec4i(floor(s1 * 255.0 - vec4f(128.0))));
     } else {
       inp[layer] = 0u;
@@ -97,6 +98,31 @@ fn ntcPrepareInputs(
   let iLod = i32(posLod * NTC_INPUT_SCALE);
   inp[11] = ntcPackInt8x4(vec4i(iLod, iLod, 0, 0));
   return inp;
+}
+
+fn ntcPrepareInputs(
+  latentTex: texture_2d_array<f32>,
+  latentSampler: sampler,
+  uv: vec2f,
+  texel: vec2i,
+  neuralMip: i32,
+  latentBaseLayer: u32,
+  latentLayerCount: u32,
+  posScale: f32,
+  posLod: f32
+) -> array<u32, 12> {
+  return ntcPrepareInputsDualUv(
+    latentTex,
+    latentSampler,
+    uv,
+    uv,
+    texel,
+    neuralMip,
+    latentBaseLayer,
+    latentLayerCount,
+    posScale,
+    posLod
+  );
 }
 
 // Evaluates the full 4-layer NVIDIA NTC INT8 MLP (48 -> 64 -> 48 -> 32 -> 16) from an interleaved

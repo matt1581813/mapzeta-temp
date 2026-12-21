@@ -39,7 +39,7 @@ import {
   ResourceRequestError,
 } from '../shared/data/ResourceRequest.js';
 import type { BitmapOptions, FetchRequest, ResponseMetadata } from '../shared/data/ResourceRequest.js';
-import { executeFetchRequest } from './transport/FetchTransport.js';
+import { executeFetchRequest, type FetchProgressCallback } from './transport/FetchTransport.js';
 import { CacheService } from './cache/CacheService.js';
 import { readCacheCommand } from '../shared/protocol/CacheProtocol.js';
 import type { CacheCommand, CacheNotification } from '../shared/protocol/CacheProtocol.js';
@@ -541,13 +541,41 @@ export class ResourceWorkerRuntime {
           ? { ...mesh, normals: createTerrainMeshNormals(mesh, job.options.ellipsoid) }
           : mesh;
       } else if (job.operation === 'cache') {
-        value = await this._executeCache(job);
+        const onProgress: FetchProgressCallback | undefined =
+          job.command.action === 'request'
+            ? (loadedBytes, totalBytes) => {
+                if (!this._destroyed && !job.controller.signal.aborted) {
+                  this._port?.postMessage({
+                    type: 'progress',
+                    version: RESOURCE_PROTOCOL_VERSION,
+                    id: job.id,
+                    loadedBytes,
+                    totalBytes,
+                  });
+                }
+              }
+            : undefined;
+        value = await this._executeCache(job, onProgress);
       } else if (job.operation === 'weatherExchange') {
         value = await this._weatherExchange.execute(job.options, job.controller.signal);
       } else if (job.operation === 'cloudAssets') {
         value = this._cloudAssets.execute(job.options, job.controller.signal);
       } else {
-        value = await executeFetchRequest(job.request);
+        const onProgress: FetchProgressCallback | undefined =
+          job.operation === 'fetch'
+            ? (loadedBytes, totalBytes) => {
+                if (!this._destroyed && !job.controller.signal.aborted) {
+                  this._port?.postMessage({
+                    type: 'progress',
+                    version: RESOURCE_PROTOCOL_VERSION,
+                    id: job.id,
+                    loadedBytes,
+                    totalBytes,
+                  });
+                }
+              }
+            : undefined;
+        value = await executeFetchRequest(job.request, onProgress);
       }
       if (job.operation === 'image') {
         if (job.controller.signal.aborted || this._destroyed) {
@@ -673,10 +701,10 @@ export class ResourceWorkerRuntime {
                                       : job.operation === 'cloudAssets'
                                         ? collectCloudAssetsTransferables(value as CloudAssetsResult)
                                         : job.operation === 'image'
-                                        ? [value as ImageBitmap]
-                                        : body instanceof ArrayBuffer
-                                          ? [body]
-                                          : [];
+                                          ? [value as ImageBitmap]
+                                          : body instanceof ArrayBuffer
+                                            ? [body]
+                                            : [];
       try {
         this._port!.postMessage(
           job.operation === 'image'
@@ -828,7 +856,7 @@ export class ResourceWorkerRuntime {
   /**
    * @private Cache open/retirement is an explicit ownership transition; failed old initialization cannot clear a replacement service.
    */
-  private async _executeCache(job: CacheJob): Promise<unknown> {
+  private async _executeCache(job: CacheJob, onProgress?: FetchProgressCallback): Promise<unknown> {
     const command = job.command;
     if (command.action === 'initialize') {
       if (this._cache !== undefined) {
@@ -858,7 +886,7 @@ export class ResourceWorkerRuntime {
       this._tiles.clear();
       return undefined;
     }
-    return await cache.execute(job.id, command, job.controller);
+    return await cache.execute(job.id, command, job.controller, onProgress);
   }
   /**
    * @private Preserve fatal connection failures before teardown; a failed fault post goes through the native Worker error channel.

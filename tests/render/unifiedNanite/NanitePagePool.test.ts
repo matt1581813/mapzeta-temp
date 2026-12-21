@@ -534,3 +534,197 @@ test('NanitePagePool respects configurable coldEpochAge and reports coldEvictabl
   pool.destroy();
   assert.equal(n.stats().backingCount, 0);
 });
+
+test('NanitePagePool isolates clusterDirectory growth across MZFT writes, reservation rollback, and settle(false)', async (t) => {
+  const n = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 32 },
+    maxBufferSize: 64 * 1024 * 1024,
+  });
+  t.after(n.close);
+
+  const writtenTargets: { buf: GPUBuffer; offset: number; word0: number }[] = [];
+  const origWrite = n.backend.device.queue.writeBuffer.bind(n.backend.device.queue);
+  n.backend.device.queue.writeBuffer = ((
+    buf: GPUBuffer,
+    offset: number,
+    data: BufferSource,
+    dataOffset?: number,
+    size?: number
+  ) => {
+    if (data instanceof Uint32Array && data.length === 2) {
+      writtenTargets.push({ buf, offset, word0: data[0]! });
+    }
+    origWrite(buf, offset, data, dataOffset, size);
+  }) as GPUQueue['writeBuffer'];
+
+  const pool = await NanitePagePool.create(n.backend, {
+    bankBytes: 256 * NANITE_CHUNK_BYTES,
+    maxBytes: 512 * NANITE_CHUNK_BYTES,
+    initialBanks: 1,
+  });
+  const owner = { onPageEvicted() {} };
+  const sourceBuf = n.backend.createBufferResource({ size: 64, usage: GPUBufferUsage.STORAGE });
+
+  const initialData = makeSyntheticGeometry([{ vertices: 4, triangles: 2 }], 0);
+  const res0 = pool.planAndReservePage(owner, 1, initialData, 0)!;
+  const enc0 = n.backend.device.createCommandEncoder();
+  const handle0 = pool.encodeInstall(enc0, res0, { buffer: sourceBuf }, initialData.parameters).settle(true)!;
+
+  const committedBuf = pool.clusterDirectoryBuffer;
+  const rev0 = pool.directoryBackingRevision;
+
+  // Trigger _growClusterDirectory() by reserving NANITE_INITIAL_CLUSTER_CAPACITY additional clusters.
+  const growData = makeSyntheticGeometry(
+    Array.from({ length: NANITE_INITIAL_CLUSTER_CAPACITY }, () => ({ vertices: 4, triangles: 2 })),
+    1000
+  );
+  const resGrow = pool.planAndReservePage(owner, 2, growData, 1000)!;
+  assert.ok(resGrow !== undefined);
+  assert.equal(pool.clusterCapacity, NANITE_INITIAL_CLUSTER_CAPACITY * 2);
+  assert.equal(
+    pool.clusterDirectoryBuffer,
+    committedBuf,
+    'unencoded staged directory backing must not be exposed before copyBufferToBuffer'
+  );
+  assert.equal(pool.directoryBackingRevision, rev0);
+
+  // MZFT binding write while growth is staged must target committedBuf so pending copyBufferToBuffer preserves it.
+  assert.equal(
+    pool.writeClusterFeatureBindings(
+      [{ slot: handle0.clusterSlots[0]!, featureMeta: 0x80000077, featureDataByteOffset: 128 }],
+      handle0
+    ),
+    true
+  );
+  assert.equal(writtenTargets.length, 1);
+  assert.equal(writtenTargets[0]!.buf, committedBuf);
+  assert.equal(writtenTargets[0]!.offset, handle0.clusterSlots[0]! * NANITE_CLUSTER_RECORD_WORDS * 4 + 40);
+  assert.equal(writtenTargets[0]!.word0, 0x80000077);
+
+  // Aborted frame transaction settle(false) must revert clusterDirectoryBuffer back to committedBuf.
+  const encAbort = n.backend.device.createCommandEncoder();
+  const txAbort = pool.encodeInstall(encAbort, resGrow, { buffer: sourceBuf }, growData.parameters);
+  const stagedBuf = pool.clusterDirectoryBuffer;
+  assert.notEqual(stagedBuf, committedBuf);
+  assert.equal(pool.directoryBackingRevision, rev0 + 1);
+  assert.equal(txAbort.settle(false), undefined);
+  assert.equal(pool.clusterDirectoryBuffer, committedBuf);
+  assert.equal(pool.directoryBackingRevision, rev0 + 2);
+
+  // Subsequent committed install copies committedBuf -> stagedBuf and retires old committed backing cleanly.
+  let copiedOldToNew = false;
+  const resCommit = pool.planAndReservePage(owner, 3, growData, 1000)!;
+  const encCommit = n.backend.device.createCommandEncoder();
+  const origCopy = encCommit.copyBufferToBuffer.bind(encCommit);
+  encCommit.copyBufferToBuffer = ((
+    src: GPUBuffer,
+    srcOff: number,
+    dst: GPUBuffer,
+    dstOff: number,
+    size?: number
+  ) => {
+    if (src === committedBuf && dst === stagedBuf) {
+      copiedOldToNew = true;
+    }
+    origCopy(src, srcOff, dst, dstOff, size);
+  }) as GPUCommandEncoder['copyBufferToBuffer'];
+  const handleCommit = pool
+    .encodeInstall(encCommit, resCommit, { buffer: sourceBuf }, growData.parameters)
+    .settle(true)!;
+  assert.equal(copiedOldToNew, true);
+  assert.equal(pool.clusterDirectoryBuffer, stagedBuf);
+
+  pool.releasePage(handle0, true);
+  pool.releasePage(handleCommit, true);
+  n.backend.releaseBufferResource(sourceBuf);
+  pool.destroy();
+  assert.equal(n.stats().backingCount, 0);
+});
+
+test('NanitePagePool.reclaimIdleTailBanks drains cold-only unpinned tail banks after cooldown while preserving hot/pinned tail banks (P2-3)', async (t) => {
+  const dirBytes = NANITE_INITIAL_CLUSTER_CAPACITY * NANITE_CLUSTER_RECORD_WORDS * 4;
+  const n = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: dirBytes + 8 * 1024 * 1024, maximumBackings: 32 },
+    maxBufferSize: 32 * 1024 * 1024,
+  });
+  t.after(n.close);
+
+  const pool = await NanitePagePool.create(n.backend, {
+    bankBytes: 2 * NANITE_CHUNK_BYTES,
+    maxBytes: 6 * NANITE_CHUNK_BYTES,
+    initialBanks: 1,
+    idleReclaimMs: 1500,
+    coldEpochAge: 2,
+  });
+  const evicted: number[] = [];
+  const owner = {
+    onPageEvicted(pageKey: number) {
+      evicted.push(pageKey);
+    },
+  };
+  const sourceBuf = n.backend.createBufferResource({ size: 64, usage: GPUBufferUsage.STORAGE });
+  const twoChunkSpec = Array.from({ length: 18 }, () => ({ vertices: 256, triangles: 128 }));
+  const page0Data = makeSyntheticGeometry(twoChunkSpec, 0);
+  const page1Data = makeSyntheticGeometry(twoChunkSpec, 5000);
+  const page2Data = makeSyntheticGeometry([{ vertices: 4, triangles: 2 }], 10000);
+
+  pool.advanceEpoch(); // epoch 1
+  const install = (key: number, data: ReturnType<typeof makeSyntheticGeometry>, vBase: number) => {
+    const res = pool.planAndReservePage(owner, key, data, vBase)!;
+    assert.ok(res !== undefined);
+    const enc = n.backend.device.createCommandEncoder();
+    return pool.encodeInstall(enc, res, { buffer: sourceBuf }, data.parameters).settle(true)!;
+  };
+
+  // Bank 0: pinned handle0 (2 chunks); Bank 1: unpinned handle1 (2 chunks); Bank 2: unpinned handle2 (1 chunk).
+  const handle0 = install(10, page0Data, 0);
+  const handle1 = install(20, page1Data, 5000);
+  const handle2 = install(30, page2Data, 10000);
+  assert.equal(pool.diagnostics.bankCount, 3);
+  pool.unpinPage(handle1);
+  pool.touchPage(handle1);
+  pool.unpinPage(handle2);
+  pool.touchPage(handle2);
+
+  // Epoch 2 (age = 1 < coldEpochAge = 2): tail Bank 2 is still hot -> must not start cooldown or evict.
+  pool.advanceEpoch();
+  assert.equal(pool.reclaimIdleTailBanks(1000), 0);
+  assert.equal(pool.diagnostics.bankCount, 3);
+  assert.deepEqual(evicted, []);
+
+  // Epoch 3 (age = 2 >= coldEpochAge): keep Bank 1 hot via touchPage(handle1), let tail Bank 2 go cold.
+  pool.advanceEpoch();
+  pool.touchPage(handle1);
+  // First check at t=1000 arms coldSinceMs=1000 without evicting before idleReclaimMs (1500ms).
+  assert.equal(pool.reclaimIdleTailBanks(1000), 0);
+  assert.equal(pool.reclaimIdleTailBanks(2400), 0);
+  assert.equal(pool.isPageAlive(handle2), true);
+
+  // At t=2600 (>= 1000 + 1500), tail Bank 2 drains cold handle2 and reclaims Bank 2, stopping at hot Bank 1.
+  assert.equal(pool.reclaimIdleTailBanks(2600), 1);
+  assert.deepEqual(evicted, [30]);
+  assert.equal(pool.isPageAlive(handle2), false);
+  assert.equal(pool.isPageAlive(handle1), true);
+  assert.equal(pool.diagnostics.bankCount, 2);
+
+  // Once handle1 also goes cold (epoch 5), touching it mid-cooldown resets coldSinceMs cleanly.
+  pool.advanceEpoch(); // epoch 4
+  pool.advanceEpoch(); // epoch 5 (handle1 age = 2 -> cold)
+  assert.equal(pool.reclaimIdleTailBanks(3000), 0); // arms coldSinceMs=3000
+  pool.touchPage(handle1); // becomes hot at epoch 5 & resets coldSinceMs
+  assert.equal(pool.reclaimIdleTailBanks(5000), 0);
+  assert.equal(pool.diagnostics.bankCount, 2);
+
+  // Let handle1 go cold again (epoch 7) and pass full 1500ms cooldown -> drains handle1 and reclaims Bank 1.
+  pool.advanceEpoch(); // epoch 6
+  pool.advanceEpoch(); // epoch 7
+  assert.equal(pool.reclaimIdleTailBanks(6000), 0);
+  assert.equal(pool.reclaimIdleTailBanks(7600), 1);
+  assert.deepEqual(evicted, [30, 20]);
+  assert.equal(pool.diagnostics.bankCount, 1);
+
+  pool.releasePage(handle0, true);
+  n.backend.releaseBufferResource(sourceBuf);
+  pool.destroy();
+  assert.equal(n.stats().backingCount, 0);
+});

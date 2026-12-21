@@ -15,6 +15,7 @@ import {
   NANITE_DISPATCH_RECORD_COUNT,
   NANITE_HZB_STATE_HEADER_WORDS,
   NANITE_INDIRECT_RECORD_BYTES,
+  NANITE_MAX_BANKS,
   NANITE_MAX_TRAVERSAL_DISPATCHES,
   NANITE_MAX_VISIBLE_CAPACITY_PER_PHASE,
   NANITE_NODE_CULL_DEFAULT_GROUP_BUDGET,
@@ -108,6 +109,8 @@ interface DepthReadSlot {
   encodedPostSteps: number;
   encodedNodeQueueCapacity: number;
   encodedCandidateCapacity: number;
+  encodedOccInstCapacity: number;
+  encodedVisInstCapacity: number;
   maxMainSteps: number;
   maxPostSteps: number;
   rawDepth: number;
@@ -131,7 +134,7 @@ export class NaniteCullPipeline {
   private _visibleCapacity: number;
   private _nodeQueueCapacity: number;
   private _candidateCapacity: number;
-  private readonly _occInstCapacity = NANITE_DEFAULT_OCCLUDED_INSTANCE_CAPACITY;
+  private _occInstCapacity = NANITE_DEFAULT_OCCLUDED_INSTANCE_CAPACITY;
   private _visInstCapacity = INITIAL_VISIBLE_INSTANCE_CAPACITY;
   private _capacityRevision = 0;
   private _historyParity: 0 | 1 = 0;
@@ -260,6 +263,8 @@ export class NaniteCullPipeline {
       encodedPostSteps: 0,
       encodedNodeQueueCapacity: initialNodeQueueCapacity,
       encodedCandidateCapacity: initialCandidateCapacity,
+      encodedOccInstCapacity: NANITE_DEFAULT_OCCLUDED_INSTANCE_CAPACITY,
+      encodedVisInstCapacity: INITIAL_VISIBLE_INSTANCE_CAPACITY,
       maxMainSteps: 1,
       maxPostSteps: 1,
       rawDepth: 1,
@@ -306,8 +311,8 @@ export class NaniteCullPipeline {
     if (manager === undefined) {
       throw new Error('NaniteCullPipeline requires an initialized Backend buffer manager.');
     }
-    if (!Number.isInteger(options.maxBanks) || options.maxBanks < 1 || options.maxBanks > 255) {
-      throw new RangeError('NaniteCullPipeline maxBanks must be an integer in 1..255.');
+    if (!Number.isInteger(options.maxBanks) || options.maxBanks < 1 || options.maxBanks > NANITE_MAX_BANKS) {
+      throw new RangeError(`NaniteCullPipeline maxBanks must be an integer in 1..${NANITE_MAX_BANKS}.`);
     }
     const visibleCap = options.initialVisibleCapacity ?? NANITE_DEFAULT_VISIBLE_CLUSTER_CAPACITY;
     const nodeCap = options.initialNodeQueueCapacity ?? NANITE_DEFAULT_NODE_QUEUE_CAPACITY;
@@ -531,6 +536,14 @@ export class NaniteCullPipeline {
     return this._candidateCapacity;
   }
 
+  get occludedInstanceCapacity(): number {
+    return this._occInstCapacity;
+  }
+
+  get visibleInstanceCapacity(): number {
+    return this._visInstCapacity;
+  }
+
   get traversalTruncationCount(): number {
     return this._traversalTruncationCount;
   }
@@ -570,11 +583,27 @@ export class NaniteCullPipeline {
             const w = new Uint32Array(buf.getMappedRange(0, WORK_ARENA_READBACK_BYTES));
             const mainCandCount = w[3]!;
             const postCandCount = w[7]!;
+            const occInstCount = w[11]!;
             const occNodeCount = w[15]!;
+            const occInstOverflow = w[16]!;
             const candOverflow = w[17]!;
             const nodeQueueOverflow = w[18]!;
             const occNodeOverflow = w[19]!;
-            if (candOverflow > 0 || nodeQueueOverflow > 0 || occNodeOverflow > 0) {
+            const visInstOverflow = w[22]!;
+            if (visInstOverflow > 0) {
+              try {
+                const prevVisInstCap = this._visInstCapacity;
+                this._ensureVisibleInstanceCapacity(
+                  Math.max(slot.encodedVisInstCapacity * 2, slot.encodedVisInstCapacity + visInstOverflow)
+                );
+                if (this._visInstCapacity > prevVisInstCap) {
+                  this._traversalRetryNeeded = true;
+                }
+              } catch {
+                // Bound growth gracefully if device storage buffer limits are reached.
+              }
+            }
+            if (occInstOverflow > 0 || candOverflow > 0 || nodeQueueOverflow > 0 || occNodeOverflow > 0) {
               const reqCands =
                 candOverflow > 0
                   ? Math.max(
@@ -587,8 +616,12 @@ export class NaniteCullPipeline {
                 nodeQueueOverflow > 0 || occNodeOverflow > 0
                   ? Math.max(slot.encodedNodeQueueCapacity * 2, occNodeCount + occNodeOverflow)
                   : this._nodeQueueCapacity;
+              const reqOccInsts =
+                occInstOverflow > 0
+                  ? Math.max(slot.encodedOccInstCapacity * 2, occInstCount)
+                  : this._occInstCapacity;
               try {
-                if (this.ensureVisibleCapacity(this._visibleCapacity, reqNodes, reqCands)) {
+                if (this.ensureVisibleCapacity(this._visibleCapacity, reqNodes, reqCands, reqOccInsts)) {
                   this._traversalRetryNeeded = true;
                   this._mainWindowMax = 0;
                   this._postWindowMax = 0;
@@ -662,7 +695,8 @@ export class NaniteCullPipeline {
   ensureVisibleCapacity(
     requiredVisible: number,
     requiredNodes = this._nodeQueueCapacity,
-    requiredCandidates = this._candidateCapacity
+    requiredCandidates = this._candidateCapacity,
+    requiredOccInstances = this._occInstCapacity
   ): boolean {
     this._requireAlive();
     if (!Number.isInteger(requiredVisible) || requiredVisible < 1) {
@@ -671,7 +705,8 @@ export class NaniteCullPipeline {
     const growVisible = requiredVisible > this._visibleCapacity;
     const growNodes = requiredNodes > this._nodeQueueCapacity;
     const growCands = requiredCandidates > this._candidateCapacity;
-    if (!growVisible && !growNodes && !growCands) {
+    const growOccInsts = requiredOccInstances > this._occInstCapacity;
+    if (!growVisible && !growNodes && !growCands && !growOccInsts) {
       return false;
     }
 
@@ -692,6 +727,10 @@ export class NaniteCullPipeline {
     let nextCands = this._candidateCapacity;
     while (nextCands < requiredCandidates) {
       nextCands *= 2;
+    }
+    let nextOccInsts = this._occInstCapacity;
+    while (nextOccInsts < requiredOccInstances) {
+      nextOccInsts *= 2;
     }
 
     const allocated: ManagedBufferBacking[] = [];
@@ -722,7 +761,7 @@ export class NaniteCullPipeline {
       : undefined;
     const nextArena = create(
       'nanite work arena',
-      _computeArenaWords(this._occInstCapacity, nextNodes, nextCands, nextVisible) * 4,
+      _computeArenaWords(nextOccInsts, nextNodes, nextCands, nextVisible) * 4,
       GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
     );
     const queueBytes = (NANITE_NODE_QUEUE_PAYLOAD_WORDS + nextNodes * 2) * 4;
@@ -764,6 +803,7 @@ export class NaniteCullPipeline {
     this._manager.releaseBacking(this._workArenaBacking);
     this._workArenaBacking = nextArena;
     this._candidateCapacity = nextCands;
+    this._occInstCapacity = nextOccInsts;
     this._recomputeArenaOffsets();
     this._capacityRevision++;
     this._invalidateCachedGroups();
@@ -1076,6 +1116,8 @@ export class NaniteCullPipeline {
         slot.encodedPostSteps = postSteps;
         slot.encodedNodeQueueCapacity = this._nodeQueueCapacity;
         slot.encodedCandidateCapacity = this._candidateCapacity;
+        slot.encodedOccInstCapacity = this._occInstCapacity;
+        slot.encodedVisInstCapacity = this._visInstCapacity;
         slot.maxMainSteps = this._pendingMaxMainSteps;
         slot.maxPostSteps = maxPostSteps;
         slot.rawDepth = this._pendingRawDepth;

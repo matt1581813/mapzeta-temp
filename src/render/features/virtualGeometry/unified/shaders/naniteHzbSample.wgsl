@@ -65,8 +65,8 @@ fn testBoxClipAndHzb(
   if (lo.x > hi.x || lo.y > hi.y || lo.z > hi.z) {
     return vec2u(0u, 0u);
   }
-  var uvMin = vec2f(1.0);
-  var uvMax = vec2f(0.0);
+  var uvMin = vec2f(1e30);
+  var uvMax = vec2f(-1e30);
   var nearest = 0.0;
   var crossesNear = false;
   var outCodes = 63u;
@@ -99,8 +99,8 @@ fn testBoxClipAndHzb(
   }
   let guard = vec2f(0.5) / vec2f(textureDimensions(pyramid, 0));
   let rect = vec4f(uvMin - guard, uvMax + guard);
-  if (checkViewport && (rect.z < 0.0 || rect.x > 1.0 || rect.w < 0.0 || rect.y > 1.0)) {
-    return vec2u(1u, 0u);
+  if (rect.z < 0.0 || rect.x > 1.0 || rect.w < 0.0 || rect.y > 1.0) {
+    return vec2u(select(0u, 1u, checkViewport), 0u);
   }
   let bias = nearest + max(1e-7, nearest * 1e-5);
   return vec2u(0u, select(0u, 1u, footprintOccludedFast(rect, bias)));
@@ -522,8 +522,8 @@ fn testExplodedBoxClipAndHzbTight(
   let wMin = pMin + dispEnv.disp - worldPad + camShift;
   let wMax = pMax + dispEnv.disp + worldPad + camShift;
 
-  var uvMin = vec2f(1.0);
-  var uvMax = vec2f(0.0);
+  var uvMin = vec2f(1e30);
+  var uvMax = vec2f(-1e30);
   var nearest = 0.0;
   var crossesNear = false;
   var outCodes = 63u;
@@ -556,8 +556,8 @@ fn testExplodedBoxClipAndHzbTight(
   }
   let guard = vec2f(0.5) / vec2f(textureDimensions(pyramid, 0));
   let rect = vec4f(uvMin - guard, uvMax + guard);
-  if (checkViewport && (rect.z < 0.0 || rect.x > 1.0 || rect.w < 0.0 || rect.y > 1.0)) {
-    return vec2u(1u, 0u);
+  if (rect.z < 0.0 || rect.x > 1.0 || rect.w < 0.0 || rect.y > 1.0) {
+    return vec2u(select(0u, 1u, checkViewport), 0u);
   }
   let bias = nearest + max(1e-7, nearest * 1e-5);
   return vec2u(0u, select(0u, 1u, footprintOccludedFast(rect, bias)));

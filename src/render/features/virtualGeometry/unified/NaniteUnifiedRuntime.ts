@@ -551,6 +551,7 @@ export class NaniteUnifiedRuntime {
                 ? { fallbackNormalUrl: mSpec?.fallbackNormalUrl ?? matDef.normalUri! }
                 : {}),
               ...(mSpec?.ntcUrl === undefined ? {} : { ntcUrl: mSpec.ntcUrl }),
+              ...(mSpec?.ntcByteLength === undefined ? {} : { ntcByteLength: mSpec.ntcByteLength }),
               ...(options.descriptor.ntcMode === undefined ? {} : { ntcMode: options.descriptor.ntcMode }),
               ...(options.descriptor.svtEnabled === undefined
                 ? {}
@@ -564,6 +565,9 @@ export class NaniteUnifiedRuntime {
               ...(mSpec?.svtImageTileUrlTemplate === undefined
                 ? {}
                 : { svtImageTileUrlTemplate: mSpec.svtImageTileUrlTemplate }),
+              ...(mSpec?.svtNtcTileUrlTemplate === undefined
+                ? {}
+                : { svtNtcTileUrlTemplate: mSpec.svtNtcTileUrlTemplate }),
               ...(options.descriptor.preferCompressedTextures === undefined
                 ? {}
                 : { preferCompressed: options.descriptor.preferCompressedTextures }),
@@ -1532,6 +1536,7 @@ export class NaniteUnifiedRuntime {
 
   settle(submitted: boolean): void {
     this._detailStreamer.settleFrameDetailInstall(submitted);
+    this._textureBank.settle(submitted);
     this._flushTx?.settle(submitted);
     this._flushTx = undefined;
     this._stylePool.settle(submitted);

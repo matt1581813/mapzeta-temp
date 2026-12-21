@@ -20,7 +20,7 @@ import {
   readCacheCategory as _category,
   readCacheKeyRules as _keyRules,
 } from '../../shared/data/CacheConfiguration.js';
-import { FetchTransport } from '../transport/FetchTransport.js';
+import { FetchTransport, type FetchProgressCallback } from '../transport/FetchTransport.js';
 import { fetchBoundedBlob } from '../transport/fetchBoundedBlob.js';
 import type { BoundedBlobBody } from '../transport/fetchBoundedBlob.js';
 import { captureResourceFields } from '../../shared/data/ResourceRequest.js';
@@ -73,6 +73,7 @@ interface NetworkEntry {
   readonly ticket: BlobCacheTicket;
   readonly controller: AbortController;
   readonly promise: Promise<unknown>;
+  readonly progressListeners: Set<FetchProgressCallback>;
   references: number;
   settled: boolean;
 }
@@ -82,7 +83,7 @@ export type { CacheTicketIdentity } from '../../shared/data/CacheData.js';
 export interface BlobCacheBinding {
   readonly sourceId: string;
   registerModel(url: string, version: string): Promise<ModelCacheIdentity | undefined>;
-  request(options: unknown): Promise<Blob>;
+  request(options: unknown, onProgress?: FetchProgressCallback): Promise<Blob>;
   requestBounded(request: CacheFetchRequest, body: BoundedCacheBody): Promise<{ blob: Blob; hit: boolean }>;
   requestBoundedBytes(
     request: CacheFetchRequest,
@@ -315,8 +316,8 @@ export class ResourceBlobCache {
         }
       },
       /** A new request is captured once at this receiving boundary, before asynchronous storage/network work. */
-      async request(options: unknown): Promise<Blob> {
-        return await owner._request(sourceId, _request(options));
+      async request(options: unknown, onProgress?: FetchProgressCallback): Promise<Blob> {
+        return await owner._request(sourceId, _request(options), undefined, false, onProgress);
       },
       async requestBounded(request, body) {
         const blob = await owner._request(sourceId, request, body, false);
@@ -397,25 +398,28 @@ export class ResourceBlobCache {
     sourceId: string,
     prepared: CacheFetchRequest,
     binary?: BoundedCacheBody,
-    preferArrayBuffer?: false
+    preferArrayBuffer?: false,
+    onProgress?: FetchProgressCallback
   ): Promise<Blob>;
   private _request(
     sourceId: string,
     prepared: CacheFetchRequest,
     binary: BoundedCacheBody,
-    preferArrayBuffer: true
+    preferArrayBuffer: true,
+    onProgress?: FetchProgressCallback
   ): Promise<Blob | ArrayBuffer>;
   private async _request(
     sourceId: string,
     prepared: CacheFetchRequest,
     binary?: BoundedCacheBody,
-    preferArrayBuffer = false
+    preferArrayBuffer = false,
+    onProgress?: FetchProgressCallback
   ): Promise<Blob | ArrayBuffer> {
     const { cacheKey, ...options } = prepared;
     const signal = options.signal;
     signal?.throwIfAborted();
     if (this._partitionBlocked || this._blockedSources.has(sourceId)) {
-      return await this._fetchUncached(sourceId, { ...options, cache: 'no-cache' }, binary);
+      return await this._fetchUncached(sourceId, { ...options, cache: 'no-cache' }, binary, onProgress);
     }
     let store: IndexedBlobStore;
     let state: BlobCacheBytesRead;
@@ -455,11 +459,11 @@ export class ResourceBlobCache {
     } catch {
       this._count('storageErrors', sourceId);
       signal?.throwIfAborted();
-      return await this._fetchUncached(sourceId, options, binary);
+      return await this._fetchUncached(sourceId, options, binary, onProgress);
     }
     signal?.throwIfAborted();
     if (!state.enabled) {
-      return await this._fetchUncached(sourceId, options, binary);
+      return await this._fetchUncached(sourceId, options, binary, onProgress);
     }
     let current: boolean | undefined;
     try {
@@ -522,7 +526,9 @@ export class ResourceBlobCache {
     } as const;
     const response =
       binary === undefined
-        ? ((await this._fetchNetwork(sourceId, request, state.ticket)) as ResponseMetadata<Blob | undefined>)
+        ? ((await this._fetchNetwork(sourceId, request, state.ticket, onProgress)) as ResponseMetadata<
+            Blob | undefined
+          >)
         : await fetchBoundedBlob(request, binary);
     signal?.throwIfAborted();
     const now = Date.now();
@@ -580,10 +586,11 @@ export class ResourceBlobCache {
   private async _fetchUncached(
     sourceId: string,
     request: CacheRequest,
-    binary?: BoundedCacheBody
+    binary?: BoundedCacheBody,
+    onProgress?: FetchProgressCallback
   ): Promise<Blob> {
     return binary === undefined
-      ? ((await this._fetchNetwork(sourceId, request)) as Blob)
+      ? ((await this._fetchNetwork(sourceId, request, undefined, onProgress)) as Blob)
       : (await fetchBoundedBlob(request, binary)).body;
   }
   /**
@@ -592,11 +599,12 @@ export class ResourceBlobCache {
   private async _fetchNetwork(
     sourceId: string,
     options: CacheRequest,
-    ticket?: BlobCacheTicket
+    ticket?: BlobCacheTicket,
+    onProgress?: FetchProgressCallback
   ): Promise<unknown> {
     const key = options.shareKey;
     if (key === undefined || options.responseType !== 'blob' || ticket === undefined) {
-      return await FetchTransport.requestPrepared(options);
+      return await FetchTransport.requestPrepared(options, onProgress);
     }
     let entry: NetworkEntry | undefined;
     for (const candidate of this._inflight.values()) {
@@ -614,6 +622,10 @@ export class ResourceBlobCache {
       const controller = new AbortController();
       const { shareKey: _, ...request } = options;
       const id = ++this._networkSequence;
+      const progressListeners = new Set<FetchProgressCallback>();
+      if (onProgress !== undefined) {
+        progressListeners.add(onProgress);
+      }
       entry = {
         id,
         sourceId,
@@ -621,7 +633,15 @@ export class ResourceBlobCache {
         request: options,
         ticket,
         controller,
-        promise: FetchTransport.requestPrepared({ ...request, signal: controller.signal }),
+        progressListeners,
+        promise: FetchTransport.requestPrepared(
+          { ...request, signal: controller.signal },
+          (loadedBytes, totalBytes) => {
+            for (const listener of progressListeners) {
+              listener(loadedBytes, totalBytes);
+            }
+          }
+        ),
         references: 0,
         settled: false,
       };
@@ -631,6 +651,8 @@ export class ResourceBlobCache {
         () => this._retireInflight(owner),
         () => this._retireInflight(owner)
       );
+    } else if (onProgress !== undefined) {
+      entry.progressListeners.add(onProgress);
     }
     entry.references++;
     try {

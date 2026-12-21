@@ -230,6 +230,7 @@ export class GrowableWordBuffer {
   private _needsFullUpload = false;
   private _fullUploadEnd = 0;
   private _writtenExtent = 0;
+  private _pendingRelease: ManagedBufferBacking | undefined;
 
   constructor(
     private readonly _manager: GpuBufferManager,
@@ -265,7 +266,12 @@ export class GrowableWordBuffer {
     const nextWords = new Uint32Array(nextAb);
     nextWords.set(this.words.subarray(0, Math.min(liveExtentWords, this.words.length)));
     const nextBacking = this._createBacking(nextCap * 4);
-    this._manager.releaseBacking(this.backing);
+    if (this._pendingRelease !== undefined) {
+      // Intermediate unsubmitted buffer has never been seen by committed GPU commands; safe to release immediately.
+      this._manager.releaseBacking(this.backing);
+    } else {
+      this._pendingRelease = this.backing;
+    }
     this.backing = nextBacking;
     this.buffer = nextBacking.resource.resource!;
     this.words = nextWords;
@@ -403,8 +409,26 @@ export class GrowableWordBuffer {
     return uploaded;
   }
 
+  takePendingRelease(): ManagedBufferBacking | undefined {
+    const release = this._pendingRelease;
+    this._pendingRelease = undefined;
+    return release;
+  }
+
+  restorePendingRelease(backing: ManagedBufferBacking): void {
+    if (this._pendingRelease === undefined) {
+      this._pendingRelease = backing;
+    } else {
+      this._manager.releaseBacking(backing);
+    }
+  }
+
   destroy(): void {
     this._manager.releaseBacking(this.backing);
+    if (this._pendingRelease !== undefined) {
+      this._manager.releaseBacking(this._pendingRelease);
+      this._pendingRelease = undefined;
+    }
   }
 
   private _createBacking(bytes: number): ManagedBufferBacking {

@@ -18,6 +18,9 @@ struct NtcDecodeParams {
   biasWords: vec4u,
   // x: latentBaseLayer, y: albedoFirstCh, z: armFirstCh, w: normalFirstCh
   channelLayout: vec4u,
+  // Local SVT patch UV mapping (x > 0 enables patch mode): uv = (vec2f(pixelPos) + 0.5) * xy + zw.
+  patchScaleOffset0: vec4f,
+  patchScaleOffset1: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> params: NtcDecodeParams;
@@ -87,11 +90,16 @@ fn decodeNtcTile(
     wrapCoords
   );
   let uv = (vec2f(clampedPos) + vec2f(0.5)) / vec2f(params.imageAndMip.xy);
+  let isPatch = params.patchScaleOffset0.x > 0.0;
+  let pixelCenter = vec2f(pixelPos) + vec2f(0.5);
+  let uv0 = select(uv, pixelCenter * params.patchScaleOffset0.xy + params.patchScaleOffset0.zw, isPatch);
+  let uv1 = select(uv, pixelCenter * params.patchScaleOffset1.xy + params.patchScaleOffset1.zw, isPatch);
 
-  let inputs = ntcPrepareInputs(
+  let inputs = ntcPrepareInputsDualUv(
     ntcLatents,
     ntcLatentSampler,
-    uv,
+    uv0,
+    uv1,
     clampedPos,
     params.imageAndMip.z,
     params.channelLayout.x,

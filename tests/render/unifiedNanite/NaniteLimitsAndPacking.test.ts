@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   NANITE_CHUNK_BYTES,
   NANITE_CLUSTER_HEADER_WORDS,
+  NANITE_MAX_BANKS,
   computeBankGeometry,
   computeClusterLayout,
   countClusterStripRefs,
@@ -39,7 +40,23 @@ test('computeBankGeometry selects mobile-safe 32 MiB banks for <=512 MiB and 128
   );
   assert.equal(clamped.bankBytes, 48 * 1024 * 1024);
   assert.equal(clamped.maxBanks, 21);
+  assert.equal(NANITE_MAX_BANKS, 24);
 
+  const autoScaled = computeBankGeometry(
+    { maxBufferSize: 256 * 1024 * 1024, maxStorageBufferBindingSize: 256 * 1024 * 1024 },
+    { maxBytes: 4 * 1024 * 1024 * 1024 }
+  );
+  assert.ok(autoScaled.maxBanks <= NANITE_MAX_BANKS);
+  assert.ok(autoScaled.bankBytes > 128 * 1024 * 1024);
+
+  assert.throws(
+    () =>
+      computeBankGeometry(desktopLimits, {
+        maxBytes: 1024 * 1024 * 1024,
+        bankBytes: 32 * 1024 * 1024,
+      }),
+    RangeError
+  );
   assert.throws(() => computeBankGeometry(desktopLimits, { maxBytes: 1024 }), RangeError);
   assert.throws(() => computeBankGeometry(desktopLimits, { idleReclaimMs: -1 }), RangeError);
   assert.throws(

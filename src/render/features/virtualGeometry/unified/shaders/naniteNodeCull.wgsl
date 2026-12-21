@@ -636,7 +636,9 @@ fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
     wgNodeBase = baseIdx;
     let maxNodes = cf.counts1.x;
     if (baseIdx + nTotal > maxNodes) {
-      atomicAdd(&outNodeQueue.header[outHeader + 4u], min(nTotal, baseIdx + nTotal - maxNodes));
+      let nodeOverflow = min(nTotal, baseIdx + nTotal - maxNodes);
+      atomicAdd(&outNodeQueue.header[outHeader + 4u], nodeOverflow);
+      atomicAdd(&workArena.header[18u], nodeOverflow);
     }
     updateOutQueueDispatch(outHeader, min(baseIdx + nTotal, maxNodes));
     let depthWord = select(20u, 21u, isPostPass);

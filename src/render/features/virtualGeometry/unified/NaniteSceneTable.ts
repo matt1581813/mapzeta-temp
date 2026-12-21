@@ -225,6 +225,8 @@ export class NaniteSceneTable {
 
   private _pendingMigration: StateMigration | undefined;
   private _pendingStaticRelease: ManagedBufferBacking | undefined;
+  private readonly _pendingWordBufReleases: ManagedBufferBacking[] = [];
+  private readonly _inFlightWordBufReleases = new Set<ManagedBufferBacking>();
   private _pendingStateClears: StateClearItem[] = [];
   private _destroyed = false;
 
@@ -1308,6 +1310,26 @@ export class NaniteSceneTable {
     this._instanceCullsBuf.flush(queue);
     this._instancesBuf.flush(queue);
     this._transformsBuf.flush(queue);
+    const wordReleases = this._pendingWordBufReleases.splice(0);
+    const resOld = this._residencyBuf.takePendingRelease();
+    if (resOld !== undefined) {
+      wordReleases.push(resOld);
+    }
+    const cullOld = this._instanceCullsBuf.takePendingRelease();
+    if (cullOld !== undefined) {
+      wordReleases.push(cullOld);
+    }
+    const instOld = this._instancesBuf.takePendingRelease();
+    if (instOld !== undefined) {
+      wordReleases.push(instOld);
+    }
+    const xformOld = this._transformsBuf.takePendingRelease();
+    if (xformOld !== undefined) {
+      wordReleases.push(xformOld);
+    }
+    for (const b of wordReleases) {
+      this._inFlightWordBufReleases.add(b);
+    }
 
     const migration = this._pendingMigration;
     this._pendingMigration = undefined;
@@ -1376,6 +1398,12 @@ export class NaniteSceneTable {
           throw new Error('NaniteSceneFlushTransaction already settled.');
         }
         settled = true;
+        for (const b of wordReleases) {
+          this._inFlightWordBufReleases.delete(b);
+        }
+        if (this._destroyed) {
+          return;
+        }
         if (!submitted) {
           if (migration !== undefined && this._pendingMigration === undefined) {
             this._pendingMigration = migration;
@@ -1386,6 +1414,9 @@ export class NaniteSceneTable {
             } else {
               this._staticBuf.restorePendingRelease(staticRelease);
             }
+          }
+          for (const b of wordReleases) {
+            this._pendingWordBufReleases.push(b);
           }
           for (const b of dynReleases) {
             this._pendingDynBoundsRelease.push(b);
@@ -1400,6 +1431,9 @@ export class NaniteSceneTable {
         }
         if (staticRelease !== undefined) {
           this._manager.releaseBacking(staticRelease);
+        }
+        for (const b of wordReleases) {
+          this._manager.releaseBacking(b);
         }
         for (const b of dynReleases) {
           this._manager.releaseBacking(b);
@@ -1432,6 +1466,14 @@ export class NaniteSceneTable {
       this._manager.releaseBacking(this._pendingStaticRelease);
       this._pendingStaticRelease = undefined;
     }
+    for (const b of this._pendingWordBufReleases) {
+      this._manager.releaseBacking(b);
+    }
+    this._pendingWordBufReleases.length = 0;
+    for (const b of this._inFlightWordBufReleases) {
+      this._manager.releaseBacking(b);
+    }
+    this._inFlightWordBufReleases.clear();
     this._pendingStateClears.length = 0;
   }
 

@@ -1,5 +1,6 @@
 import type { WebGPUBackend } from '../../../../../gpu/WebGPUBackend.js';
 import type { BindGroupLayoutRecord } from '../../../../../gpu/shaders/BindGroupLayoutCache.js';
+import { NANITE_PBR_MAX_MATERIALS } from '../../../../../../shared/nanite/NanitePbrMaterial.js';
 import {
   NTC_WEIGHT_TEXELS_PER_MATERIAL,
   type NtcLatentMipData,
@@ -9,13 +10,16 @@ import {
 
 const STAGE_FRAGMENT = 2;
 export const NANITE_NTC_MAX_MATERIALS = 64;
+export const NANITE_NTC_UNIFORM_SLOTS = NANITE_PBR_MAX_MATERIALS;
 const NTC_MATERIAL_RECORD_WORDS = 64; // 256 bytes = 16 vec4
-const NTC_MATERIAL_TABLE_BYTES = NANITE_NTC_MAX_MATERIALS * NTC_MATERIAL_RECORD_WORDS * 4; // 16 KiB
+const NTC_MATERIAL_TABLE_BYTES = NANITE_NTC_UNIFORM_SLOTS * NTC_MATERIAL_RECORD_WORDS * 4; // 64 KiB
 const NANITE_NTC_FLAG_READY = 1;
+const NANITE_NTC_FLAG_ACTIVE = 2;
 const NANITE_NTC_FLAG_DOUBLE_SIDED = 16;
 
 interface NtcSampleSlotEntry {
   readonly slot: number;
+  readonly weightRow: number;
   readonly baseColorFactor: readonly [number, number, number, number];
   readonly roughnessFactor: number;
   readonly metallicFactor: number;
@@ -39,6 +43,7 @@ export class NaniteNtcBank {
   readonly bindGroupLayout: BindGroupLayoutRecord;
 
   private readonly _slots = new Map<number, NtcSampleSlotEntry>();
+  private readonly _usedWeightRows = new Uint8Array(NANITE_NTC_MAX_MATERIALS);
   private readonly _uniformBytes = new ArrayBuffer(NTC_MATERIAL_TABLE_BYTES);
   private readonly _uniformFloats = new Float32Array(this._uniformBytes);
   private readonly _uniformUints = new Uint32Array(this._uniformBytes);
@@ -190,11 +195,26 @@ export class NaniteNtcBank {
     readonly doubleSided: boolean;
     readonly uvScaleOffset: readonly [number, number, number, number];
   }): void {
-    if (params.slot < 0 || params.slot >= NANITE_NTC_MAX_MATERIALS) {
-      throw new Error(`NTC sample slot ${params.slot} exceeds max ${NANITE_NTC_MAX_MATERIALS}.`);
+    if (!Number.isInteger(params.slot) || params.slot < 0 || params.slot >= NANITE_NTC_UNIFORM_SLOTS) {
+      throw new RangeError(`NTC sample slot ${params.slot} exceeds max ${NANITE_NTC_UNIFORM_SLOTS}.`);
+    }
+    const existing = this._slots.get(params.slot);
+    let weightRow = existing?.weightRow ?? -1;
+    if (weightRow < 0) {
+      for (let r = 0; r < NANITE_NTC_MAX_MATERIALS; r++) {
+        if (this._usedWeightRows[r] === 0) {
+          this._usedWeightRows[r] = 1;
+          weightRow = r;
+          break;
+        }
+      }
+      if (weightRow < 0) {
+        throw new RangeError(`NaniteNtcBank exceeded ${NANITE_NTC_MAX_MATERIALS} active NTC materials.`);
+      }
     }
     const entry: NtcSampleSlotEntry = {
       slot: params.slot,
+      weightRow,
       baseColorFactor: params.baseColorFactor,
       roughnessFactor: params.roughnessFactor,
       metallicFactor: params.metallicFactor,
@@ -242,9 +262,9 @@ export class NaniteNtcBank {
 
     this._uploadLatentSubset(entry, coarseLatentMips);
 
-    // Upload 592 interleaved rgba32uint texels into row y = slot of the weights texture.
+    // Upload 592 interleaved rgba32uint texels into the compact weightRow of the weights texture.
     this._backend.device.queue.writeTexture(
-      { texture: this._weightsTex, mipLevel: 0, origin: { x: 0, y: slot, z: 0 } },
+      { texture: this._weightsTex, mipLevel: 0, origin: { x: 0, y: entry.weightRow, z: 0 } },
       header.interleavedWeightTexels as unknown as GPUAllowSharedBufferSource,
       { bytesPerRow: NTC_WEIGHT_TEXELS_PER_MATERIAL * 16, rowsPerImage: 1 },
       { width: NTC_WEIGHT_TEXELS_PER_MATERIAL, height: 1, depthOrArrayLayers: 1 }
@@ -345,7 +365,7 @@ export class NaniteNtcBank {
     this._uploadLatentSubset(entry, parsed.latentMips);
 
     this._backend.device.queue.writeTexture(
-      { texture: this._weightsTex, mipLevel: 0, origin: { x: 0, y: slot, z: 0 } },
+      { texture: this._weightsTex, mipLevel: 0, origin: { x: 0, y: entry.weightRow, z: 0 } },
       parsed.interleavedWeightTexels as unknown as GPUAllowSharedBufferSource,
       { bytesPerRow: NTC_WEIGHT_TEXELS_PER_MATERIAL * 16, rowsPerImage: 1 },
       { width: NTC_WEIGHT_TEXELS_PER_MATERIAL, height: 1, depthOrArrayLayers: 1 }
@@ -356,12 +376,17 @@ export class NaniteNtcBank {
   }
 
   unregisterSlot(slot: number): void {
-    if (!this._slots.delete(slot)) {
+    const entry = this._slots.get(slot);
+    if (entry === undefined) {
       return;
     }
-    const baseWord = slot * NTC_MATERIAL_RECORD_WORDS;
-    this._uniformUints.fill(0, baseWord, baseWord + NTC_MATERIAL_RECORD_WORDS);
-    this._uniformDirty = true;
+    this._slots.delete(slot);
+    this._usedWeightRows[entry.weightRow] = 0;
+    if (slot >= 0 && slot < NANITE_NTC_UNIFORM_SLOTS) {
+      const baseWord = slot * NTC_MATERIAL_RECORD_WORDS;
+      this._uniformUints.fill(0, baseWord, baseWord + NTC_MATERIAL_RECORD_WORDS);
+      this._uniformDirty = true;
+    }
     if (this._slots.size === 0) {
       this._nextFreeLayer = 0;
     }
@@ -501,7 +526,7 @@ export class NaniteNtcBank {
     f[w + 10] = entry.uvScaleOffset[2];
     f[w + 11] = entry.uvScaleOffset[3];
 
-    let flags = 0;
+    let flags = NANITE_NTC_FLAG_ACTIVE;
     if (entry.ready) {
       flags |= NANITE_NTC_FLAG_READY;
     }
@@ -515,7 +540,7 @@ export class NaniteNtcBank {
     u[w + 12] = entry.latentBaseLayer >>> 0;
     u[w + 13] = entry.latentLayerCount >>> 0;
     u[w + 14] = (numColorMips | (minColorMip << 8)) >>> 0;
-    u[w + 15] = flags >>> 0;
+    u[w + 15] = (flags | ((entry.weightRow & 0xffff) << 16)) >>> 0;
 
     if (header !== undefined) {
       const count = Math.min(header.colorMips.length, 12);
@@ -559,6 +584,7 @@ export class NaniteNtcBank {
     }
     this._destroyed = true;
     this._slots.clear();
+    this._usedWeightRows.fill(0);
     this._latentTexture.destroy();
     this._weightsTex.destroy();
     this._uniformBuffer.destroy();

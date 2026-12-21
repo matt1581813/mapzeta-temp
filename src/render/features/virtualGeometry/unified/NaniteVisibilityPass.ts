@@ -140,6 +140,9 @@ export class NaniteVisibilityPass {
   private readonly _camHigh = [0, 0, 0, 0];
   private readonly _camLow = [0, 0, 0, 0];
   private readonly _invVpScratch = new Matrix4();
+  private _frameRunPbr = false;
+  private _frameRunSvt = false;
+  private _frameRunNtc = false;
   private _visRasterHasGeometry = false;
   private _destroyed = false;
 
@@ -705,6 +708,7 @@ export class NaniteVisibilityPass {
         clusterDirectoryBuffer: this._pool.clusterDirectoryBuffer,
         instancesBuffer: this._cachedScene.instancesBuffer,
         transformsBuffer: this._cachedScene.transformsBuffer,
+        ...(this._cachedStyleBuffer === undefined ? {} : { featureStyleBuffer: this._cachedStyleBuffer }),
         bankBuffers: this._pool.banks.map((b) => b.buffer),
         activeBatchCount: this._activeBatchCount,
         visResolveUniformStride: VIS_RESOLVE_UNIFORM_STRIDE,
@@ -857,45 +861,41 @@ export class NaniteVisibilityPass {
     }
     const variant = temporal ? 2 : colorFormat === 'rgba16float' ? 1 : 0;
     const tileBuf = this._tileIndirectBacking.resource.resource!;
-    const useSvt =
-      this._textureBank !== undefined &&
-      this._textureBank.hasSvtMaterials &&
-      this._textureBank.svtBank !== undefined &&
-      this._visResolveSvtPipelines.length === 3;
-    const useNtc =
-      !useSvt &&
-      this._textureBank !== undefined &&
-      this._textureBank.hasNtcSampleMaterials &&
-      this._visResolveNtcPipelines.length === 3;
-    const usePbr =
-      !useSvt &&
-      !useNtc &&
-      this._textureBank !== undefined &&
-      this._textureBank.hasMaterials &&
-      this._visResolvePbrPipelines.length === 3;
-    if (useSvt) {
-      this._textureBank!.svtBank!.flushUniforms();
-      pass.setPipeline(this._visResolveSvtPipelines[variant]!.pipeline!);
-      pass.setBindGroup(2, this._featureStyleGroup!);
-      pass.setBindGroup(3, this._textureBank!.svtBank!.resolveBindGroup);
-    } else if (useNtc) {
-      this._textureBank!.ntcBank.flushUniforms();
-      pass.setPipeline(this._visResolveNtcPipelines[variant]!.pipeline!);
-      pass.setBindGroup(2, this._featureStyleGroup!);
-      pass.setBindGroup(3, this._textureBank!.ntcBank.bindGroup);
-    } else if (usePbr) {
+    const drawBatches = (): void => {
+      for (let bg = 0; bg < this._activeBatchCount; bg++) {
+        pass.setBindGroup(0, this._visResolveGroup!, [bg * VIS_RESOLVE_UNIFORM_STRIDE]);
+        pass.setBindGroup(1, this._resolveBankGroups[bg]!);
+        pass.drawIndirect(tileBuf, bg * 16);
+      }
+    };
+
+    const runPbr = this._frameRunPbr;
+    const runSvt = this._frameRunSvt && this._textureBank?.svtBank !== undefined;
+    const runNtc = this._frameRunNtc;
+    pass.setBindGroup(2, this._featureStyleGroup!);
+
+    if (!runPbr && !runSvt && !runNtc) {
+      pass.setPipeline(this._visResolvePipelines[variant]!.pipeline!);
+      drawBatches();
+      return;
+    }
+    if (runPbr) {
       this._textureBank!.flushUniforms();
       pass.setPipeline(this._visResolvePbrPipelines[variant]!.pipeline!);
-      pass.setBindGroup(2, this._featureStyleGroup!);
       pass.setBindGroup(3, this._textureBank!.bindGroup);
-    } else {
-      pass.setPipeline(this._visResolvePipelines[variant]!.pipeline!);
-      pass.setBindGroup(2, this._featureStyleGroup!);
+      drawBatches();
     }
-    for (let bg = 0; bg < this._activeBatchCount; bg++) {
-      pass.setBindGroup(0, this._visResolveGroup, [bg * VIS_RESOLVE_UNIFORM_STRIDE]);
-      pass.setBindGroup(1, this._resolveBankGroups[bg]!);
-      pass.drawIndirect(tileBuf, bg * 16);
+    if (runSvt) {
+      this._textureBank!.svtBank!.flushUniforms();
+      pass.setPipeline(this._visResolveSvtPipelines[variant]!.pipeline!);
+      pass.setBindGroup(3, this._textureBank!.svtBank!.resolveBindGroup);
+      drawBatches();
+    }
+    if (runNtc) {
+      this._textureBank!.ntcBank.flushUniforms();
+      pass.setPipeline(this._visResolveNtcPipelines[variant]!.pipeline!);
+      pass.setBindGroup(3, this._textureBank!.ntcBank.bindGroup);
+      drawBatches();
     }
   }
 
@@ -1271,10 +1271,32 @@ export class NaniteVisibilityPass {
     rf[49] = jv;
     rf[50] = colorScale;
     rf[51] = validPrev ? (cutRebuilt ? 2 : 1) : 0;
+    const runSvt =
+      this._textureBank !== undefined &&
+      this._textureBank.hasSvtMaterials &&
+      this._textureBank.svtBank !== undefined &&
+      this._visResolveSvtPipelines.length === 3;
+    const runNtc =
+      this._textureBank !== undefined &&
+      this._textureBank.hasNtcSampleMaterials &&
+      this._visResolveNtcPipelines.length === 3;
+    const runPbr =
+      this._textureBank !== undefined &&
+      (this._textureBank.hasStandardPbrMaterials || (!runSvt && !runNtc && this._textureBank.hasMaterials)) &&
+      this._visResolvePbrPipelines.length === 3;
+    this._frameRunPbr = runPbr;
+    this._frameRunSvt = runSvt;
+    this._frameRunNtc = runNtc;
+
     rf[52] = 1 / this._visWidth;
     rf[53] = 1 / this._visHeight;
     rw[54] = frameSerial >>> 0;
-    rw[55] = validPrev && temporal.history.stationary ? 1 : 0;
+    rw[55] =
+      ((validPrev && temporal.history.stationary ? 1 : 0) |
+        (runPbr ? 2 : 0) |
+        (runSvt ? 4 : 0) |
+        (runNtc ? 8 : 0)) >>>
+      0;
     rw[57] = scene.transformStride;
     rw[58] = this._maxTilesPerBatch;
     rw[59] = (this._visWidth & 0xffff) | ((this._visHeight & 0xffff) << 16);

@@ -8,13 +8,19 @@ import {
   type NtcLatentMipData,
   type ParsedNtcHeader,
   type ParsedNtcTextureSet,
+  type ParsedNtcTilePatch,
 } from './ntcReader.js';
 import ntcInferenceCode from './shaders/common/naniteNtcInference.wgsl';
 import ntcDecodeMipCode from './shaders/naniteNtcDecodeMip.wgsl';
 
 const STAGE_COMPUTE = 4;
 const UNIFORM_STRIDE = 256;
+const UNIFORM_PAYLOAD_BYTES = 144;
 const MAX_TILES_PER_FRAME = 32;
+const PATCH_TEX_DIM = 144;
+const PATCH_TEX_HALF = PATCH_TEX_DIM >>> 1; // 72
+const PATCH_LAYERS_PER_SLOT = 4;
+const MAX_PATCH_SLOTS = 8;
 export const NTC_DECODE_TILE_SIZE = 512;
 
 export interface NtcDecodedMaterialGpu {
@@ -24,6 +30,7 @@ export interface NtcDecodedMaterialGpu {
   latentView: GPUTextureView;
   readonly weightBuffer: GPUBuffer;
   bindGroup: GPUBindGroup;
+  patchBindGroup: GPUBindGroup | undefined;
   firstResidentLatentMip: number;
   readonly albedoFirstCh: number;
   readonly armFirstCh: number;
@@ -68,6 +75,9 @@ export class NaniteNtcDecoder {
   private readonly _uniformUints = new Uint32Array(this._uniformBytes);
   private readonly _uniformFloats = new Float32Array(this._uniformBytes);
   private _tileSlotCursor = 0;
+  private _patchSlotCursor = 0;
+  private _patchLatentTex: GPUTexture | undefined;
+  private _patchLatentView: GPUTextureView | undefined;
   private _destroyed = false;
 
   private constructor(
@@ -92,7 +102,7 @@ export class NaniteNtcDecoder {
         {
           binding: 0,
           visibility: STAGE_COMPUTE,
-          buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 112 },
+          buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: UNIFORM_PAYLOAD_BYTES },
         },
         {
           binding: 1,
@@ -191,11 +201,20 @@ export class NaniteNtcDecoder {
   }
 
   get scratchGpuBytes(): number {
-    return NTC_DECODE_TILE_SIZE * NTC_DECODE_TILE_SIZE * 4 * 3;
+    const scratchBytes = NTC_DECODE_TILE_SIZE * NTC_DECODE_TILE_SIZE * 4 * 3;
+    const patchBytes =
+      this._patchLatentTex !== undefined
+        ? (PATCH_TEX_DIM * PATCH_TEX_DIM + PATCH_TEX_HALF * PATCH_TEX_HALF) *
+          4 *
+          PATCH_LAYERS_PER_SLOT *
+          MAX_PATCH_SLOTS
+        : 0;
+    return scratchBytes + patchBytes;
   }
 
   resetFrameCursor(): void {
     this._tileSlotCursor = 0;
+    this._patchSlotCursor = 0;
   }
 
   /**
@@ -258,6 +277,7 @@ export class NaniteNtcDecoder {
       latentView,
       weightBuffer,
       bindGroup,
+      patchBindGroup: undefined,
       firstResidentLatentMip: firstLatentMip,
       albedoFirstCh: findChannelStart(header, 'albedo', 0),
       armFirstCh: findChannelStart(header, 'arm', 3),
@@ -392,6 +412,36 @@ export class NaniteNtcDecoder {
     mat.gpuBytes = computeLatentChainBytes(header, coarseStart) + NTC_INT8_MLP_BYTES;
   }
 
+  /**
+   * Release per-material latent pyramid VRAM down to a 1x1 stub once the 512px SVT tail has been
+   * decoded, leaving only the 9.25 KiB MLP weights resident for local-patch SVT tile decoding.
+   */
+  releaseLatentsForPatchOnly(mat: NtcDecodedMaterialGpu): void {
+    if (this._destroyed || mat.firstResidentLatentMip >= 255) {
+      return;
+    }
+    const oldTex = mat.latentTexture;
+    const stubTex = this._backend.device.createTexture({
+      label: `nanite ntc patch-only stub ${mat.name}`,
+      size: { width: 1, height: 1, depthOrArrayLayers: mat.header.numLatentLayers },
+      mipLevelCount: 1,
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING,
+    });
+    oldTex.destroy();
+    mat.latentTexture = stubTex;
+    mat.latentView = stubTex.createView({
+      dimension: '2d-array',
+      baseMipLevel: 0,
+      mipLevelCount: 1,
+      baseArrayLayer: 0,
+      arrayLayerCount: mat.header.numLatentLayers,
+    });
+    mat.bindGroup = this._createBindGroup(mat.name, mat.latentView, mat.weightBuffer);
+    mat.firstResidentLatentMip = 255;
+    mat.gpuBytes = NTC_INT8_MLP_BYTES;
+  }
+
   destroyMaterialGpu(gpu: NtcDecodedMaterialGpu): void {
     gpu.latentTexture.destroy();
     gpu.weightBuffer.destroy();
@@ -463,7 +513,22 @@ export class NaniteNtcDecoder {
     this._uniformUints[wOff + 26] = mat.armFirstCh;
     this._uniformUints[wOff + 27] = mat.normalFirstCh;
 
-    this._backend.device.queue.writeBuffer(this._uniformBuffer, byteOff, this._uniformBytes, byteOff, 112);
+    this._uniformFloats[wOff + 28] = 0;
+    this._uniformFloats[wOff + 29] = 0;
+    this._uniformFloats[wOff + 30] = 0;
+    this._uniformFloats[wOff + 31] = 0;
+    this._uniformFloats[wOff + 32] = 0;
+    this._uniformFloats[wOff + 33] = 0;
+    this._uniformFloats[wOff + 34] = 0;
+    this._uniformFloats[wOff + 35] = 0;
+
+    this._backend.device.queue.writeBuffer(
+      this._uniformBuffer,
+      byteOff,
+      this._uniformBytes,
+      byteOff,
+      UNIFORM_PAYLOAD_BYTES
+    );
 
     const pass = encoder.beginComputePass({ label: 'nanite.ntcDecodeTile' });
     pass.setPipeline(this._pipeline.pipeline!);
@@ -502,6 +567,180 @@ export class NaniteNtcDecoder {
     return true;
   }
 
+  /**
+   * Encode one local-patch SVT tile decode (~9.5 KB 4K latent patch) using the shared 8-slot
+   * 144x144 patch ring texture (3.16 MiB total VRAM across all materials — zero full-latent VRAM!).
+   */
+  encodeDecodePatchTile(
+    encoder: GPUCommandEncoder,
+    mat: NtcDecodedMaterialGpu,
+    colorMipIndex: number,
+    srcX: number,
+    srcY: number,
+    tileW: number,
+    tileH: number,
+    patch: ParsedNtcTilePatch,
+    target: NtcTileCopyTarget
+  ): boolean {
+    if (
+      this._destroyed ||
+      this._tileSlotCursor >= MAX_TILES_PER_FRAME ||
+      this._patchSlotCursor >= MAX_PATCH_SLOTS
+    ) {
+      return false;
+    }
+    const cm = mat.header.colorMips[colorMipIndex];
+    const lm0 = cm !== undefined ? mat.header.latentMipLayouts[patch.latentMip0] : undefined;
+    const lm1 = cm !== undefined ? mat.header.latentMipLayouts[patch.latentMip0 + 1] : undefined;
+    if (
+      cm === undefined ||
+      lm0 === undefined ||
+      lm1 === undefined ||
+      patch.numLayers > PATCH_LAYERS_PER_SLOT ||
+      patch.pw0 > PATCH_TEX_DIM ||
+      patch.ph0 > PATCH_TEX_DIM ||
+      patch.pw1 > PATCH_TEX_HALF ||
+      patch.ph1 > PATCH_TEX_HALF
+    ) {
+      return false;
+    }
+
+    const patchTex = this._ensurePatchLatentTexture();
+    mat.patchBindGroup ??= this._createBindGroup(
+      `${mat.name}.patch`,
+      this._patchLatentView!,
+      mat.weightBuffer
+    );
+
+    const patchSlot = this._patchSlotCursor++;
+    const baseLayer = patchSlot * PATCH_LAYERS_PER_SLOT;
+    const queue = this._backend.device.queue;
+    for (let l = 0; l < patch.numLayers; l++) {
+      queue.writeTexture(
+        { texture: patchTex, mipLevel: 0, origin: { x: 0, y: 0, z: baseLayer + l } },
+        patch.layers0Rgba8[l] as unknown as GPUAllowSharedBufferSource,
+        { bytesPerRow: patch.pw0 * 4, rowsPerImage: patch.ph0 },
+        { width: patch.pw0, height: patch.ph0, depthOrArrayLayers: 1 }
+      );
+      queue.writeTexture(
+        { texture: patchTex, mipLevel: 1, origin: { x: 0, y: 0, z: baseLayer + l } },
+        patch.layers1Rgba8[l] as unknown as GPUAllowSharedBufferSource,
+        { bytesPerRow: patch.pw1 * 4, rowsPerImage: patch.ph1 },
+        { width: patch.pw1, height: patch.ph1, depthOrArrayLayers: 1 }
+      );
+    }
+
+    const slot = this._tileSlotCursor++;
+    const byteOff = slot * UNIFORM_STRIDE;
+    const wOff = byteOff >>> 2;
+
+    this._uniformInts[wOff + 0] = srcX;
+    this._uniformInts[wOff + 1] = srcY;
+    this._uniformInts[wOff + 2] = tileW;
+    this._uniformInts[wOff + 3] = tileH;
+
+    this._uniformInts[wOff + 4] = cm.width;
+    this._uniformInts[wOff + 5] = cm.height;
+    this._uniformInts[wOff + 6] = 0; // patchTex mip 0 = lm0, mip 1 = lm1
+    this._uniformInts[wOff + 7] = patch.numLayers;
+
+    this._uniformFloats[wOff + 8] = cm.positionScale;
+    this._uniformFloats[wOff + 9] = cm.positionLod;
+    this._uniformFloats[wOff + 10] = 0;
+    this._uniformFloats[wOff + 11] = target.wrapCoords ? 1 : 0;
+
+    const offsets = mat.header.rawLayerWordOffsets;
+    this._uniformUints[wOff + 12] = offsets.weightWords[0];
+    this._uniformUints[wOff + 13] = offsets.weightWords[1];
+    this._uniformUints[wOff + 14] = offsets.weightWords[2];
+    this._uniformUints[wOff + 15] = offsets.weightWords[3];
+
+    this._uniformUints[wOff + 16] = offsets.scaleWords[0];
+    this._uniformUints[wOff + 17] = offsets.scaleWords[1];
+    this._uniformUints[wOff + 18] = offsets.scaleWords[2];
+    this._uniformUints[wOff + 19] = offsets.scaleWords[3];
+
+    this._uniformUints[wOff + 20] = offsets.biasWords[0];
+    this._uniformUints[wOff + 21] = offsets.biasWords[1];
+    this._uniformUints[wOff + 22] = offsets.biasWords[2];
+    this._uniformUints[wOff + 23] = offsets.biasWords[3];
+
+    this._uniformUints[wOff + 24] = baseLayer;
+    this._uniformUints[wOff + 25] = mat.albedoFirstCh;
+    this._uniformUints[wOff + 26] = mat.armFirstCh;
+    this._uniformUints[wOff + 27] = mat.normalFirstCh;
+
+    this._uniformFloats[wOff + 28] = lm0.width / cm.width / PATCH_TEX_DIM;
+    this._uniformFloats[wOff + 29] = lm0.height / cm.height / PATCH_TEX_DIM;
+    this._uniformFloats[wOff + 30] = -patch.ox0 / PATCH_TEX_DIM;
+    this._uniformFloats[wOff + 31] = -patch.oy0 / PATCH_TEX_DIM;
+
+    this._uniformFloats[wOff + 32] = lm1.width / cm.width / PATCH_TEX_HALF;
+    this._uniformFloats[wOff + 33] = lm1.height / cm.height / PATCH_TEX_HALF;
+    this._uniformFloats[wOff + 34] = -patch.ox1 / PATCH_TEX_HALF;
+    this._uniformFloats[wOff + 35] = -patch.oy1 / PATCH_TEX_HALF;
+
+    queue.writeBuffer(this._uniformBuffer, byteOff, this._uniformBytes, byteOff, UNIFORM_PAYLOAD_BYTES);
+
+    const pass = encoder.beginComputePass({ label: 'nanite.ntcDecodePatchTile' });
+    pass.setPipeline(this._pipeline.pipeline!);
+    pass.setBindGroup(0, mat.patchBindGroup, [byteOff]);
+    pass.dispatchWorkgroups(Math.ceil(tileW / 8), Math.ceil(tileH / 8), 1);
+    pass.end();
+
+    const copyExtent: GPUExtent3DStrict = {
+      width: tileW,
+      height: tileH,
+      depthOrArrayLayers: 1,
+    };
+    const dstOrigin: GPUOrigin3DDict = {
+      x: target.dstX ?? srcX,
+      y: target.dstY ?? srcY,
+      z: target.arrayLayer,
+    };
+
+    encoder.copyTextureToTexture(
+      { texture: this._scratchAlbedo, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
+      { texture: target.albedoArray, mipLevel: target.dstMipLevel, origin: dstOrigin },
+      copyExtent
+    );
+    encoder.copyTextureToTexture(
+      { texture: this._scratchArm, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
+      { texture: target.armArray, mipLevel: target.dstMipLevel, origin: dstOrigin },
+      copyExtent
+    );
+    encoder.copyTextureToTexture(
+      { texture: this._scratchNormal, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
+      { texture: target.normalArray, mipLevel: target.dstMipLevel, origin: dstOrigin },
+      copyExtent
+    );
+
+    return true;
+  }
+
+  private _ensurePatchLatentTexture(): GPUTexture {
+    if (this._patchLatentTex !== undefined) {
+      return this._patchLatentTex;
+    }
+    const totalLayers = PATCH_LAYERS_PER_SLOT * MAX_PATCH_SLOTS;
+    const tex = this._backend.device.createTexture({
+      label: 'nanite ntc shared svt patch latents',
+      size: { width: PATCH_TEX_DIM, height: PATCH_TEX_DIM, depthOrArrayLayers: totalLayers },
+      mipLevelCount: 2,
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    this._patchLatentTex = tex;
+    this._patchLatentView = tex.createView({
+      dimension: '2d-array',
+      baseMipLevel: 0,
+      mipLevelCount: 2,
+      baseArrayLayer: 0,
+      arrayLayerCount: totalLayers,
+    });
+    return tex;
+  }
+
   private _createBindGroup(name: string, latentView: GPUTextureView, weightBuffer: GPUBuffer): GPUBindGroup {
     return this._backend.device.createBindGroup({
       label: `nanite ntc decode bg ${name}`,
@@ -526,6 +765,7 @@ export class NaniteNtcDecoder {
       return;
     }
     this._destroyed = true;
+    this._patchLatentTex?.destroy();
     this._scratchAlbedo.destroy();
     this._scratchArm.destroy();
     this._scratchNormal.destroy();

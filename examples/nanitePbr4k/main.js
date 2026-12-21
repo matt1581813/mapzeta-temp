@@ -470,16 +470,9 @@ async function main() {
     dlKpiVramEl.textContent = `${curVramMb.toFixed(1)} / ${peakVramMb.toFixed(1)} MiB`;
     dlKpiVramEl.className = `dl-kpi-val ${curVramMb <= 50 ? 'ok' : curVramMb <= 185 ? 'cyan' : 'warn'}`;
 
-    const curDownStr =
-      dl.activeExpectedBytes > 0
-        ? formatBytesCompact(dl.activeExpectedBytes)
-        : dl.activeCount > 0
-          ? `${dl.activeCount} 项`
-          : '0 B';
-    const maxDownStr = formatBytesCompact(
-      Math.max(dl.peakActiveExpectedBytes ?? 0, dl.totalNetworkBytes + dl.totalCacheBytes)
-    );
-    dlKpiDownEl.textContent = `${curDownStr} / ${maxDownStr}`;
+    const liveTransferredBytes = dl.totalNetworkBytes + dl.totalCacheBytes;
+    const full4kBudgetBytes = Math.max(td.full4kDownloadBytes ?? 0, liveTransferredBytes);
+    dlKpiDownEl.textContent = `${formatBytesCompact(liveTransferredBytes)} / ${formatBytesCompact(full4kBudgetBytes)}`;
     dlKpiDownEl.className = `dl-kpi-val ${dl.activeCount > 0 ? 'warn' : 'cyan'}`;
 
     dlKpiSpeedEl.textContent = `${netMBps.toFixed(2)} / ${peakMBps.toFixed(2)} MB/s`;
@@ -494,11 +487,15 @@ async function main() {
       dlSpeedMainEl.style.color = '#38bdf8';
     } else {
       dlSpeedMainEl.textContent =
-        dl.activeCount > 0 ? '下载传输中...' : '0.00 MB/s (空闲)';
+        dl.activeCount > 0 ? '连接响应中...' : '0.00 MB/s (空闲)';
       dlSpeedMainEl.style.color = dl.activeCount > 0 ? '#fbbf24' : '#64748b';
     }
     dlSpeedSubEl.textContent = `已完成 ${dl.totalCompleted} 项`;
-    dlActiveCountEl.textContent = `${dl.activeCount} 个并发`;
+    if (dl.activeCount > 0 && dl.activeExpectedBytes > 0) {
+      dlActiveCountEl.textContent = `${dl.activeCount} 并发 · ${formatBytesCompact(dl.activeReceivedBytes ?? 0)} / ${formatBytesCompact(dl.activeExpectedBytes)}`;
+    } else {
+      dlActiveCountEl.textContent = `${dl.activeCount} 个并发`;
+    }
     dlActiveCountEl.className = dl.activeCount > 0 ? 'warn' : 'dim';
     dlTotalSummaryEl.textContent = `网 ${(dl.totalNetworkBytes / 1048576).toFixed(2)} MiB · 缓存 ${(
       dl.totalCacheBytes / 1048576
@@ -542,7 +539,16 @@ async function main() {
         : dl.inFlight
             .slice(0, 8)
             .map((item) => {
-              const sizePart = item.expectedBytes > 0 ? `${formatBytesCompact(item.expectedBytes)} · ` : '';
+              const recv = item.receivedBytes ?? 0;
+              let sizePart = '';
+              if (item.expectedBytes > 0 && recv > 0) {
+                const pct = Math.min(100, Math.round((recv / item.expectedBytes) * 100));
+                sizePart = `${formatBytesCompact(recv)}/${formatBytesCompact(item.expectedBytes)} (${pct}%) · `;
+              } else if (item.expectedBytes > 0) {
+                sizePart = `${formatBytesCompact(item.expectedBytes)} · `;
+              } else if (recv > 0) {
+                sizePart = `${formatBytesCompact(recv)} · `;
+              }
               const timePart =
                 item.elapsedMs >= 1000
                   ? `${(item.elapsedMs / 1000).toFixed(1)}s`

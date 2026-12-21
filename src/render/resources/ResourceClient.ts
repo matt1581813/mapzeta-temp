@@ -131,6 +131,7 @@ interface Pending {
   retryCount: number;
   attemptId: number;
   onReceive: (() => void) | undefined;
+  onProgress: ((loadedBytes: number, totalBytes: number) => void) | undefined;
 }
 /** One actual in-flight Blob fetch; neither this record nor its result is a completed-data cache. */
 interface SharedBlobEntry {
@@ -402,9 +403,23 @@ export class ResourceClient {
   requestCachedBlob(
     command: Extract<CacheCommand, { action: 'request' }>,
     request: FetchRequest,
-    priority: number
+    priority: number,
+    onProgress?: (loadedBytes: number, totalBytes: number) => void
   ): ResourceOperation<unknown> {
-    return this._enqueue('cache', command, undefined, undefined, request, undefined, priority, false);
+    return this._enqueue(
+      'cache',
+      command,
+      undefined,
+      undefined,
+      request,
+      undefined,
+      priority,
+      false,
+      undefined,
+      undefined,
+      undefined,
+      onProgress
+    );
   }
   /**
    * @internal
@@ -477,11 +492,15 @@ export class ResourceClient {
    * @returns Caller-owned operation. XML remains receiver-local; each shared Blob/metadata result has an independent wrapper.
    * @throws Error for closed ownership/capacity or invalid new configuration.
    */
-  fetch(options: unknown, priority?: number): ResourceOperation<unknown> {
+  fetch(
+    options: unknown,
+    priority?: number,
+    onProgress?: (loadedBytes: number, totalBytes: number) => void
+  ): ResourceOperation<unknown> {
     const value = readRequestPriority(priority);
     const prepared = readFetchOperation(options);
     const request = this.resolveRequest(prepared.request);
-    return this.fetchPrepared(request, prepared.shareKey, value, prepared.retry);
+    return this.fetchPrepared(request, prepared.shareKey, value, prepared.retry, onProgress);
   }
   /**
    * @internal
@@ -489,6 +508,7 @@ export class ResourceClient {
    * @param shareKey Checked source/content identity.
    * @param priority Prepared finite scalar.
    * @param retry Prepared local policy.
+   * @param onProgress Optional throttled byte-progress listener for streaming downloads.
    * @returns Existing native/shared operation without repeating input capture.
    * @throws Actual ownership/capacity/native failures.
    */
@@ -496,7 +516,8 @@ export class ResourceClient {
     request: FetchRequest,
     shareKey: string | undefined,
     priority: number,
-    retry: ResourceRetryPolicy | undefined
+    retry: ResourceRetryPolicy | undefined,
+    onProgress?: (loadedBytes: number, totalBytes: number) => void
   ): ResourceOperation<unknown> {
     if (shareKey !== undefined && !request.signal?.aborted) {
       return this._acquireSharedBlob(shareKey, request, priority, retry);
@@ -511,7 +532,9 @@ export class ResourceClient {
       priority,
       true,
       undefined,
-      retry
+      retry,
+      undefined,
+      onProgress
     );
   }
   /**
@@ -1022,7 +1045,8 @@ export class ResourceClient {
     counted = true,
     cloneOwner: SharedImageEntry | undefined = undefined,
     retry: ResourceRetryPolicy | undefined = undefined,
-    onReceive: (() => void) | undefined = undefined
+    onReceive: (() => void) | undefined = undefined,
+    onProgress: ((loadedBytes: number, totalBytes: number) => void) | undefined = undefined
   ): ResourceOperation<unknown> {
     this._assertCapacity(counted);
     const id = this._nextId++;
@@ -1072,6 +1096,7 @@ export class ResourceClient {
       retryCount: 0,
       attemptId: id,
       onReceive,
+      onProgress,
     };
     this._pending.set(id, item);
     if (counted) {
@@ -1980,6 +2005,13 @@ export class ResourceClient {
         this._rigidBodyListener?.(reply);
         return;
       }
+      if (reply.type === 'progress') {
+        const item = this._remoteOwners.get(reply.id);
+        if (item !== undefined && !item.cancelled) {
+          item.onProgress?.(reply.loadedBytes, reply.totalBytes);
+        }
+        return;
+      }
       this._receive(reply);
     } catch (error) {
       this._close(error);
@@ -2006,6 +2038,7 @@ export class ResourceClient {
     this._serverAdmission.complete(item);
     const onReceive = item.onReceive;
     item.onReceive = undefined;
+    item.onProgress = undefined;
     onReceive?.();
     if (reply.operation !== item.kind) {
       if (reply.operation === 'image' && reply.success) {

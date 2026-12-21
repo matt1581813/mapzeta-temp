@@ -227,6 +227,9 @@ export function triangleBandIndex(triangles: number): number {
   return triangles <= 64 ? 1 : 2;
 }
 
+/** Maximum physical ChunkBanks addressable by r32uint VisBuffer (3-bit batchGroup = 8 batches x 3 banks). */
+export const NANITE_MAX_BANKS = 24;
+
 /**
  * Derive physical ChunkBank dimensions from granted device limits and mobile-safe budget defaults.
  * Budgets <= 512 MiB default to 32 MiB banks so iPhone/Jetsam can reclaim empty tail banks promptly.
@@ -266,6 +269,11 @@ export function computeBankGeometry(
     options.bankBytes ??
     (maxBytes <= NANITE_DEFAULT_MAX_BYTES ? NANITE_SMALL_BANK_BYTES : NANITE_LARGE_BANK_BYTES);
   let bankBytes = Math.min(deviceMax, Math.floor(requestedBank / NANITE_CHUNK_BYTES) * NANITE_CHUNK_BYTES);
+  if (options.bankBytes === undefined && Math.floor(maxBytes / bankBytes) > NANITE_MAX_BANKS) {
+    const minAutoBank =
+      Math.ceil(maxBytes / NANITE_MAX_BANKS / NANITE_CHUNK_BYTES) * NANITE_CHUNK_BYTES;
+    bankBytes = Math.min(deviceMax, Math.max(bankBytes, minAutoBank));
+  }
   if (bankBytes > maxBytes) {
     bankBytes = Math.floor(maxBytes / NANITE_CHUNK_BYTES) * NANITE_CHUNK_BYTES;
   }
@@ -273,8 +281,10 @@ export function computeBankGeometry(
 
   const chunksPerBank = bankBytes / NANITE_CHUNK_BYTES;
   const maxBanks = Math.max(1, Math.floor(maxBytes / bankBytes));
-  if (maxBanks > 255) {
-    throw new RangeError('Nanite maxBanks exceeds 8-bit bank identifier range (255).');
+  if (maxBanks > NANITE_MAX_BANKS) {
+    throw new RangeError(
+      `Nanite maxBanks (${maxBanks}) exceeds 24-bank VisBuffer limit (${NANITE_MAX_BANKS}).`
+    );
   }
   const initialBanks = Math.min(maxBanks, options.initialBanks ?? 1);
 

@@ -1,3 +1,4 @@
+import type { FetchProgressCallback } from '../transport/FetchTransport.js';
 import { ResourceBlobCache } from './ResourceBlobCache.js';
 import type { BlobCacheBinding } from './ResourceBlobCache.js';
 import { MAXIMUM_CACHE_LEASES } from '../../shared/protocol/CacheProtocol.js';
@@ -74,7 +75,8 @@ export class CacheService {
   async execute(
     requestId: number,
     command: Exclude<CacheCommand, { action: 'initialize' }>,
-    controller: AbortController
+    controller: AbortController,
+    onProgress?: FetchProgressCallback
   ): Promise<unknown> {
     if (this._state !== 'ready') {
       throw new Error('Resource cache connection is not ready or was destroyed.');
@@ -108,7 +110,7 @@ export class CacheService {
         result = await this._getStats(command.sourceId);
         break;
       case 'request':
-        result = await this._request(requestId, command.sourceId, command.request, controller);
+        result = await this._request(requestId, command.sourceId, command.request, controller, onProgress);
         break;
       case 'current':
         result = await this._current(command.requestId, command.sourceId);
@@ -191,7 +193,8 @@ export class CacheService {
     requestId: number,
     sourceId: string,
     options: unknown,
-    controller: AbortController
+    controller: AbortController,
+    onProgress?: FetchProgressCallback
   ): Promise<CacheBorrowedResult> {
     if (this._leases.size + this._requests.size >= MAXIMUM_CACHE_LEASES) {
       const error = new Error('Native cache borrowed-result capacity is full.');
@@ -201,10 +204,13 @@ export class CacheService {
     this._requests.add(controller);
     try {
       const binding = this._cache.createSourceBinding(sourceId);
-      const blob = await binding.request({
-        ...(options as Record<string, unknown>),
-        signal: controller.signal,
-      });
+      const blob = await binding.request(
+        {
+          ...(options as Record<string, unknown>),
+          signal: controller.signal,
+        },
+        onProgress
+      );
       if (this.closed || controller.signal.aborted) {
         binding.reject(blob);
         controller.signal.throwIfAborted();

@@ -138,7 +138,9 @@ fn commitRoots(
     wgRootBase = dstBase;
     let clampedEnd = min(dstBase + rootTotal, maxNodes);
     if (dstBase + rootTotal > maxNodes) {
+      let rootOverflow = min(rootTotal, dstBase + rootTotal - maxNodes);
       atomicAdd(&outNodeQueue.header[4u], dstBase + rootTotal - maxNodes);
+      atomicAdd(&workArena.header[18u], rootOverflow);
     }
     if (clampedEnd > dstBase) {
       updateQueueDispatchArgs(clampedEnd);
@@ -335,7 +337,7 @@ fn cullInstancesMain(
       wgVisBase = vBase;
       if (vBase + vTotal > maxVisInst) {
         let overflow = min(vTotal, vBase + vTotal - maxVisInst);
-        atomicAdd(&workArena.header[18u], overflow);
+        atomicAdd(&workArena.header[22u], overflow);
       }
     }
     let oTotal = countOneBits(oMask0) + countOneBits(oMask1);
@@ -527,7 +529,7 @@ fn seedPostTraversal(
       wgVisBase = vBase;
       if (vBase + vTotal > maxVisInst) {
         let overflow = min(vTotal, vBase + vTotal - maxVisInst);
-        atomicAdd(&workArena.header[18u], overflow);
+        atomicAdd(&workArena.header[22u], overflow);
       }
     }
     commitRoots(vMask0, vMask1, wgVisBase, cf.arenaOffsets2.z, rMask0, rMask1);

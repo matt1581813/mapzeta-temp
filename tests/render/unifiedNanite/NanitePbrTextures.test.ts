@@ -15,6 +15,7 @@ import { NanitePagePool } from '../../../src/render/features/virtualGeometry/uni
 import { NaniteSceneTable } from '../../../src/render/features/virtualGeometry/unified/NaniteSceneTable.js';
 import { NaniteVisibilityPass } from '../../../src/render/features/virtualGeometry/unified/NaniteVisibilityPass.js';
 import { parseBcDds } from '../../../src/render/features/virtualGeometry/unified/textures/ddsReader.js';
+import { NaniteDownloadMonitor } from '../../../src/render/features/virtualGeometry/unified/textures/NaniteDownloadMonitor.js';
 import {
   buildCompactNanitePbrModel,
   clusterizeIndexedMeshToCompactNanite,
@@ -651,4 +652,612 @@ test('ModelProtocol and NanitePbrMaterial validate nanitePbr descriptors and tex
   assert.equal(built.primitives.length, 1);
   assert.equal(built.primitives[0]!.triangleCount, 1);
   assert.equal(built.primitives[0]!.material.name, 'mat_opaque');
+});
+
+test('NaniteDownloadMonitor tracks chunk-by-chunk progress in real time without double-counting on finish', () => {
+  const monitor = new NaniteDownloadMonitor();
+  const id = monitor.begin('NTC Range · brick 高分Latent', 'ntc-range', 7_864_320);
+
+  monitor.progress(id, 2_000_000, 7_864_320);
+  const mid = monitor.inspect();
+  assert.equal(mid.activeCount, 1);
+  assert.equal(mid.activeReceivedBytes, 2_000_000);
+  assert.equal(mid.activeExpectedBytes, 7_864_320);
+  assert.equal(mid.totalNetworkBytes, 2_000_000);
+  assert.ok(mid.currentNetworkBytesPerSec > 0);
+  assert.ok(mid.peakNetworkBytesPerSec > 0);
+  assert.equal(mid.inFlight[0]!.receivedBytes, 2_000_000);
+
+  monitor.progress(id, 5_500_000, 7_864_320);
+  monitor.finish(id, 7_864_320, false, true);
+  const done = monitor.inspect();
+  assert.equal(done.activeCount, 0);
+  assert.equal(done.activeReceivedBytes, 0);
+  assert.equal(done.totalNetworkBytes, 7_864_320);
+  assert.equal(done.totalCacheBytes, 0);
+  assert.equal(done.totalCompleted, 1);
+});
+
+test('NaniteSvtBank and NaniteNtcBank support shared slots 0..255, transaction settle(submitted), and orthogonal mixed PBR/SVT/NTC resolve', async (t) => {
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 128 * 1024 * 1024, maximumBackings: 128 },
+    maxBufferSize: 128 * 1024 * 1024,
+  });
+  t.after(fixture.close);
+
+  let mapAsyncCalls = 0;
+  const resolveUniformFlags: number[] = [];
+  const origCreateBuffer = fixture.backend.device.createBuffer.bind(fixture.backend.device);
+  (fixture.backend.device as { createBuffer: GPUDevice['createBuffer'] }).createBuffer = ((
+    desc: GPUBufferDescriptor
+  ) => {
+    const buf = origCreateBuffer(desc);
+    if (desc.label?.startsWith('nanite svt feedback readback')) {
+      Object.assign(buf, {
+        mapAsync: () => {
+          mapAsyncCalls++;
+          return Promise.resolve();
+        },
+        getMappedRange: () => new ArrayBuffer(desc.size),
+        unmap: () => {},
+      });
+    }
+    return buf;
+  }) as GPUDevice['createBuffer'];
+
+  const mockDevice = fixture.backend.device as unknown as Record<string, unknown>;
+  const origQueue = (mockDevice.queue as Record<string, unknown>) ?? {};
+  const origCreateEncoder = fixture.backend.device.createCommandEncoder.bind(fixture.backend.device);
+  const origWriteBuffer = fixture.backend.device.queue.writeBuffer.bind(fixture.backend.device.queue);
+  const wrappedDevice = new Proxy(mockDevice, {
+    get(target, prop) {
+      if (prop === 'features') {
+        return new Set(['texture-compression-bc']);
+      }
+      if (prop === 'createSampler') {
+        return () => ({});
+      }
+      if (prop === 'createRenderBundleEncoder') {
+        return () => ({
+          setBindGroup: () => {},
+          setPipeline: () => {},
+          drawIndirect: () => {},
+          finish: () => ({ label: 'bundle' }),
+        });
+      }
+      if (prop === 'createCommandEncoder') {
+        return () => {
+          const enc = origCreateEncoder();
+          const origRender = enc.beginRenderPass.bind(enc);
+          return Object.assign(enc, {
+            copyTextureToTexture: () => {},
+            beginRenderPass: (desc: GPURenderPassDescriptor) =>
+              Object.assign(origRender(desc), {
+                executeBundles: () => {},
+              }),
+          });
+        };
+      }
+      if (prop === 'queue') {
+        return {
+          ...origQueue,
+          writeBuffer: (
+            buf: GPUBuffer,
+            offset: number,
+            src: ArrayBufferView | ArrayBuffer,
+            dataOffset?: number,
+            size?: number
+          ) => {
+            const elemBytes =
+              ArrayBuffer.isView(src) && 'BYTES_PER_ELEMENT' in src
+                ? (src as Uint32Array).BYTES_PER_ELEMENT
+                : 1;
+            const bytes = src instanceof ArrayBuffer ? src : src.buffer;
+            const byteOff = (src instanceof ArrayBuffer ? 0 : src.byteOffset) + (dataOffset ?? 0) * elemBytes;
+            const byteLen =
+              size !== undefined ? size * elemBytes : src.byteLength - (dataOffset ?? 0) * elemBytes;
+            if (offset === 0 && byteLen === 320) {
+              const words = new Uint32Array(bytes, byteOff, 80);
+              resolveUniformFlags.push(words[55]!);
+            }
+            origWriteBuffer(buf, offset, src, dataOffset, size);
+          },
+          writeTexture: () => {},
+          submit: () => {},
+        };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  });
+  const wrappedBackend = new Proxy(fixture.backend, {
+    get(target, prop) {
+      if (prop === 'device') {
+        return wrappedDevice;
+      }
+      if (prop === 'supportedTextureCompressions') {
+        return { bc: true, astc: false, etc2: false };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  }) as unknown as typeof fixture.backend;
+
+  const dds512 = makeSyntheticDx10Dds(512, 512, 99);
+  const mockResources = {
+    fetch() {
+      return {
+        id: 1,
+        promise: Promise.resolve({ blob: new Blob([dds512]) }),
+        cancel() {},
+        setPriority() {},
+      };
+    },
+  } as unknown as ResourceClient;
+
+  const bank = await NaniteTextureBank.create(wrappedBackend, mockResources);
+
+  // 1. High shared slot (>= 64, up to 255) registration in NaniteNtcBank and NaniteSvtBank.
+  bank.ntcBank.registerSlot({
+    slot: 200,
+    baseColorFactor: [1, 1, 1, 1],
+    roughnessFactor: 0.5,
+    metallicFactor: 0,
+    doubleSided: true,
+    uvScaleOffset: [1, 1, 0, 0],
+  });
+  assert.throws(
+    () =>
+      bank.ntcBank.registerSlot({
+        slot: 256,
+        baseColorFactor: [1, 1, 1, 1],
+        roughnessFactor: 0.5,
+        metallicFactor: 0,
+        doubleSided: true,
+        uvScaleOffset: [1, 1, 0, 0],
+      }),
+    RangeError
+  );
+  bank.ntcBank.unregisterSlot(200);
+
+  const svt = await bank.ensureSvtBank('bc7-bc5');
+  svt.registerMaterial({
+    slot: 220,
+    name: 'high-slot-svt',
+    sourceFormat: 'bc7-bc5',
+    baseColorFactor: [1, 1, 1, 1],
+    roughnessFactor: 0.6,
+    metallicFactor: 0.1,
+    doubleSided: true,
+    uvScaleOffset: [1, 1, 0, 0],
+    tileUrlTemplate: 'https://example.test/svt_{mip}_{tx}_{ty}.bin',
+    cacheBinding: undefined,
+  });
+  assert.throws(
+    () =>
+      svt.registerMaterial({
+        slot: 256,
+        name: 'oob-svt',
+        sourceFormat: 'bc7-bc5',
+        baseColorFactor: [1, 1, 1, 1],
+        roughnessFactor: 0.6,
+        metallicFactor: 0.1,
+        doubleSided: true,
+        uvScaleOffset: [1, 1, 0, 0],
+        cacheBinding: undefined,
+      }),
+    RangeError
+  );
+
+  // 2. NaniteSvtBank feedback readback obeys settle(false) vs settle(true) frame transaction contract.
+  await svt.ensureFeedbackPipeline();
+  const dummyBuf = origCreateBuffer({ size: 512, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM });
+  const fbInputs = {
+    visResolveUniformBuffer: dummyBuf,
+    visBufferView: {} as GPUTextureView,
+    binnedRefsBuffer: dummyBuf,
+    clusterDirectoryBuffer: dummyBuf,
+    instancesBuffer: dummyBuf,
+    transformsBuffer: dummyBuf,
+    featureStyleBuffer: dummyBuf,
+    bankBuffers: [dummyBuf],
+    activeBatchCount: 1,
+    visResolveUniformStride: 512,
+    width: 640,
+    height: 360,
+  };
+  for (let f = 1; f <= 7; f++) {
+    const enc = wrappedBackend.device.createCommandEncoder();
+    svt.encodeFeedbackPass(enc, fbInputs);
+    svt.settle(true);
+  }
+  assert.equal(mapAsyncCalls, 0);
+  // Frame 8 aborted -> settle(false) must NOT trigger mapAsync and must rewind frame counter.
+  const enc8Abort = wrappedBackend.device.createCommandEncoder();
+  svt.encodeFeedbackPass(enc8Abort, fbInputs);
+  await Promise.resolve();
+  assert.equal(mapAsyncCalls, 0, 'mapAsync must never fire before settle(true)');
+  svt.settle(false);
+  await Promise.resolve();
+  assert.equal(mapAsyncCalls, 0, 'aborted frame must not map unsubmitted readback buffer');
+  // Re-encoding frame 8 and settling true triggers mapAsync cleanly.
+  const enc8Commit = wrappedBackend.device.createCommandEncoder();
+  svt.encodeFeedbackPass(enc8Commit, fbInputs);
+  svt.settle(true);
+  await Promise.resolve();
+  assert.equal(mapAsyncCalls, 1);
+  svt.unregisterMaterial(220);
+
+  // 3. Mixed standard PBR + SVT + NTC-sample scene dispatches all 3 resolve pipelines orthogonally.
+  const pool = await NanitePagePool.create(wrappedBackend, { maxBytes: 4 * 1024 * 1024, initialBanks: 1 });
+  const scene = NaniteSceneTable.create(wrappedBackend, { maxBanks: pool.geometry.maxBanks });
+  const { NaniteCullPipeline } =
+    await import('../../../src/render/features/virtualGeometry/unified/NaniteCullPipeline.js');
+  const { NaniteFeatureStylePool } =
+    await import('../../../src/render/features/virtualGeometry/unified/NaniteFeatureStylePool.js');
+  const { ModelViewUniforms } = await import('../../../src/render/features/model/ModelViewUniforms.js');
+  const cull = await NaniteCullPipeline.create(wrappedBackend, {
+    maxBanks: pool.geometry.maxBanks,
+    initialVisibleCapacity: 16,
+  });
+  const stylePool = new NaniteFeatureStylePool(fixture.backend);
+  const viewUniforms = await ModelViewUniforms.create(fixture.backend);
+  const vis = await NaniteVisibilityPass.create(wrappedBackend, pool, bank);
+  await vis.ensureSvtResolvePipelines('bc7-bc5');
+  await vis.ensureNtcResolvePipelines();
+
+  const pbrHandle = await bank.registerMaterial({
+    name: 'mix-pbr',
+    albedoMips: [{ mip: 3, width: 512, height: 512, url: 'https://example.test/p.dds', format: 'bc7-srgb' }],
+    streaming: false,
+    targetMaxDimension: 512,
+  });
+  const svtHandle = await bank.registerMaterial({
+    name: 'mix-svt',
+    svtEnabled: true,
+    svtTileUrlTemplate: 'https://example.test/svt_{mip}_{tx}_{ty}.bin',
+    albedoMips: [{ mip: 3, width: 512, height: 512, url: 'https://example.test/s.dds', format: 'bc7-srgb' }],
+  });
+  bank.ntcBank.registerSlot({
+    slot: 10,
+    baseColorFactor: [1, 1, 1, 1],
+    roughnessFactor: 0.5,
+    metallicFactor: 0,
+    doubleSided: true,
+    uvScaleOffset: [1, 1, 0, 0],
+  });
+  const bankInternal = bank as unknown as { _ntcSampleCount: number; _activeMaterialCount: number };
+  bankInternal._ntcSampleCount = 1;
+  bankInternal._activeMaterialCount += 1;
+  assert.equal(bank.hasStandardPbrMaterials, true);
+  assert.equal(bank.hasSvtMaterials, true);
+  assert.equal(bank.hasNtcSampleMaterials, true);
+
+  const built = clusterizeIndexedMeshToCompactNanite({
+    key: 'mix-quad',
+    positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+    normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+    uvs: new Float32Array([0, 0, 1, 0, 0, 1]),
+    indices: new Uint32Array([0, 1, 2]),
+    cullMode: 2,
+    blend: false,
+  });
+  const page = pool.installCompactPage({ onPageEvicted() {} }, 99, built.clusters)!;
+  const res = scene.registerResource(built.directory);
+  scene.setPageResidency(res, 0, page.clusterSlots);
+  const inst = scene.addInstance(res, {
+    modelMatrix: Matrix4.IDENTITY,
+    cullMode: 2,
+    pbrMaterialSlot: pbrHandle.slot,
+  });
+
+  const depthSnap = {
+    texture: {} as GPUTexture,
+    view: {} as GPUTextureView,
+    format: 'depth32float' as const,
+    width: 640,
+    height: 360,
+    sampleCount: 1 as const,
+    attachmentGeneration: 1,
+    deviceGeneration: 1,
+  };
+  const frameView = {
+    positionWC: new Cartesian3(0, 0, 10),
+    viewMatrix: Matrix4.IDENTITY,
+    projection: Matrix4.IDENTITY,
+    relativeViewProjection: Matrix4.IDENTITY,
+    viewRevision: 1,
+    projectionRevision: 1,
+    depthConvention: 'reverse-z-infinite-perspective',
+  } as unknown as Parameters<NaniteVisibilityPass['encodeVisMain']>[6];
+
+  resolveUniformFlags.length = 0;
+  const encVis = wrappedBackend.device.createCommandEncoder();
+  vis.encodeVisMain(
+    encVis,
+    depthSnap,
+    cull,
+    scene,
+    stylePool,
+    viewUniforms,
+    frameView,
+    undefined,
+    false,
+    1,
+    true,
+    false,
+    1
+  );
+  // Active resolve mask must pack PBR (2) | SVT (4) | NTC (8) = 14 into vf.viewport.w.
+  assert.equal((resolveUniformFlags[0]! & 14) >>> 0, 14);
+
+  let resolvePipelinesSet = 0;
+  let resolveIndirectDraws = 0;
+  const fakePass = {
+    setPipeline: () => {
+      resolvePipelinesSet++;
+    },
+    setBindGroup: () => {},
+    drawIndirect: () => {
+      resolveIndirectDraws++;
+    },
+  } as unknown as GPURenderPassEncoder;
+  vis.encodeResolve(fakePass, 'rgba16float', false);
+  assert.equal(resolvePipelinesSet, 3, 'PBR, SVT, and NTC resolve pipelines must all execute orthogonally');
+  assert.equal(resolveIndirectDraws, 3 * vis.activeBatchCount);
+
+  (bank as unknown as { _ntcSampleCount: number })._ntcSampleCount = 0;
+  bank.ntcBank.unregisterSlot(10);
+  bank.releaseMaterial(pbrHandle);
+  bank.releaseMaterial(svtHandle);
+  scene.removeInstance(inst);
+  scene.unregisterResource(res);
+  pool.releasePage(page, true);
+  dummyBuf.destroy();
+  vis.destroy();
+  viewUniforms.destroy();
+  stylePool.destroy();
+  cull.destroy();
+  scene.destroy();
+  bank.destroy();
+  pool.destroy();
+});
+
+test('NaniteTextureBank & NaniteSvtBank prevent duplicate NTC cursor resets, unmap LRU-evicted SVT tiles before resolve, and mark external backend owners', async (t) => {
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 128 * 1024 * 1024, maximumBackings: 128 },
+    maxBufferSize: 128 * 1024 * 1024,
+  });
+  t.after(fixture.close);
+  const writtenPtMip0: Uint32Array[] = [];
+  const origQueue = fixture.backend.device.queue;
+  const wrappedDevice = new Proxy(fixture.backend.device, {
+    get(target, prop) {
+      if (prop === 'createTexture') {
+        return (desc: GPUTextureDescriptor) =>
+          ({
+            label: desc.label ?? '',
+            width: typeof desc.size === 'object' && 'width' in desc.size ? desc.size.width : 1,
+            height: typeof desc.size === 'object' && 'height' in desc.size ? desc.size.height : 1,
+            mipLevelCount: desc.mipLevelCount ?? 1,
+            format: desc.format,
+            createView: () => ({}),
+            destroy: () => {},
+          }) as unknown as GPUTexture;
+      }
+      if (prop === 'createSampler') {
+        return () => ({}) as unknown as GPUSampler;
+      }
+      if (prop === 'queue') {
+        return {
+          ...origQueue,
+          writeBuffer: origQueue.writeBuffer.bind(origQueue),
+          writeTexture: (
+            dst: { readonly texture?: { readonly label?: string }; readonly mipLevel?: number },
+            data: ArrayBufferView
+          ) => {
+            if (dst.texture?.label?.startsWith('nanite svt page table') && dst.mipLevel === 0) {
+              writtenPtMip0.push(
+                new Uint32Array(data.buffer, data.byteOffset, data.byteLength >>> 2).slice()
+              );
+            }
+          },
+          submit: () => {},
+        };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  });
+  const wrappedBackend = new Proxy(fixture.backend, {
+    get(target, prop) {
+      if (prop === 'device') {
+        return wrappedDevice;
+      }
+      if (prop === 'supportedTextureCompressions') {
+        return { bc: true, astc: false, etc2: false };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  }) as unknown as typeof fixture.backend;
+
+  const dds512 = makeSyntheticDx10Dds(512, 512, 99);
+  const mockResources = {
+    fetch() {
+      return {
+        id: 1,
+        promise: Promise.resolve({ blob: new Blob([dds512]) }),
+        cancel() {},
+        setPriority() {},
+      };
+    },
+  } as unknown as ResourceClient;
+
+  const bank = await NaniteTextureBank.create(wrappedBackend, mockResources);
+
+  // 1. Verify external NTC-sample owner flag bit (32) in SVT uniform table and SVT-owned bit (64) in PBR table.
+  const svtHandle = await bank.registerMaterial({
+    name: 'svt-owned-mat',
+    svtEnabled: true,
+    svtTileUrlTemplate: 'https://example.test/svt_{mip}_{tx}_{ty}.bin',
+    albedoMips: [{ mip: 3, width: 512, height: 512, url: 'https://example.test/s.dds', format: 'bc7-srgb' }],
+  });
+  const svt = bank.svtBank!;
+  const pbrWords = (bank as unknown as { _materialWords: Uint32Array })._materialWords;
+  assert.equal(pbrWords[svtHandle.slot * 16 + 15]! & 64, 64, 'SVT material must set PBR SVT_OWNED bit 64');
+  assert.equal(pbrWords[svtHandle.slot * 16 + 15]! & 32, 0, 'SVT material must not set PBR ACTIVE bit 32');
+
+  svt.setExternalNtcOwner(77, true);
+  const svtUints = (svt as unknown as { _uniformUints: Uint32Array })._uniformUints;
+  assert.equal(svtUints[8 + 77 * 16 + 14]! & 32, 32, 'External NTC slot must set SVT NTC_OWNED bit 32');
+  assert.equal(svtUints[8 + 78 * 16 + 14]! & 32, 0, 'Unclaimed slot must remain 0 for white-model fallback');
+  svt.setExternalNtcOwner(77, false);
+  assert.equal(svtUints[8 + 77 * 16 + 14]! & 32, 0);
+
+  // 2. Verify single resetFrameCursor() across mixed SVT×NTC + whole-mip NTC decodes in one encoder.
+  let resetCalls = 0;
+  let svtDecodeCalls = 0;
+  let mipDecodeCalls = 0;
+  const mockDecoder = {
+    resetFrameCursor: () => {
+      resetCalls++;
+    },
+    encodeDecodeTile: () => {
+      mipDecodeCalls++;
+      return true;
+    },
+    encodeDecodePatchTile: () => {
+      svtDecodeCalls++;
+      return true;
+    },
+    scratchGpuBytes: 0,
+    destroy: () => {},
+  };
+  const svtInternals = svt as unknown as {
+    _materialsBySvtIdx: (
+      | {
+          residentTiles: Map<string, number>;
+          ntcGpu: unknown;
+          ptDirty: boolean;
+          alive: boolean;
+          ptMip0: Uint32Array;
+        }
+      | undefined
+    )[];
+    _poolSlots: {
+      slotIndex: number;
+      slotX: number;
+      slotY: number;
+      key: string | undefined;
+      svtIdx: number;
+      mip: number;
+      tx: number;
+      ty: number;
+      lastUsedFrame: number;
+    }[];
+    _pendingNtcDecodes: {
+      svtIdx: number;
+      mip: number;
+      tx: number;
+      ty: number;
+      key: string;
+      patch?: unknown;
+    }[];
+    _pendingNtcKeys: Set<string>;
+    _frameCounter: number;
+  };
+  const svtIdx = svt.getSvtLayerIndex(svtHandle.slot);
+  const matEntry = svtInternals._materialsBySvtIdx[svtIdx]!;
+  matEntry.ntcGpu = {
+    header: { colorMips: [{ width: 4096, height: 4096, latentMip: 0 }] },
+    firstResidentLatentMip: 255,
+  };
+
+  // Fill ALL 576 physical slots with cold tiles so the incoming NTC tile MUST evict slot 0 (old tile [0,0]).
+  svtInternals._frameCounter = 100;
+  for (let i = 0; i < svtInternals._poolSlots.length; i++) {
+    const s = svtInternals._poolSlots[i]!;
+    s.key = `${svtIdx}:0:${i & 31}:${i >>> 5}`;
+    s.svtIdx = svtIdx;
+    s.mip = 0;
+    s.tx = i & 31;
+    s.ty = i >>> 5;
+    s.lastUsedFrame = i === 0 ? 1 : 99; // slot 0 is cold LRU victim; all others hot-locked!
+    matEntry.residentTiles.set(s.key, i);
+  }
+  matEntry.ptDirty = true;
+  (svt as unknown as { _rebuildDirtyPageTables: () => void })._rebuildDirtyPageTables();
+  assert.notEqual(matEntry.ptMip0[0], 0x00ff0000, 'Old tile [0,0] must initially be mapped in page table');
+
+  const newKey = `${svtIdx}:0:31:31`;
+  matEntry.residentTiles.delete(newKey);
+  svtInternals._pendingNtcDecodes.push({ svtIdx, mip: 0, tx: 31, ty: 31, key: newKey, patch: {} });
+  svtInternals._pendingNtcKeys.add(newKey);
+
+  // Queue a dummy whole-mip NTC decode alongside SVT NTC to verify single cursor reset.
+  (bank as unknown as { _ntcDecoder: unknown; _ntcDecodeQueue: unknown[] })._ntcDecoder = mockDecoder;
+  (bank as unknown as { _ntcDecodeQueue: unknown[] })._ntcDecodeQueue.push({
+    entry: {
+      alive: true,
+      slot: 1,
+      controller: new AbortController(),
+      ntcGpu: {},
+      residentDimension: 256,
+      displayDimLog2: 8,
+      baseColorFactor: [1, 1, 1, 1],
+      roughnessFactor: 1,
+      metallicFactor: 0,
+      doubleSided: true,
+      uvScaleOffset: [1, 1, 0, 0],
+      svtEnabled: false,
+      ntcMode: 'decode',
+      hasAlbedo: false,
+      hasArm: false,
+      hasNormal: false,
+      usesBcChannels: false,
+      loading: true,
+    },
+    colorMipIndex: 0,
+    nextDim: 256,
+    targetArrayDim: 256,
+    tileX: 0,
+    tileY: 0,
+  });
+
+  writtenPtMip0.length = 0;
+  const enc = wrappedBackend.device.createCommandEncoder();
+  bank.encodeNtcDecodes(enc);
+  assert.equal(resetCalls, 1, 'Shared NTC decoder cursor must reset exactly ONCE per frame');
+  assert.equal(svtDecodeCalls, 1);
+  assert.equal(mipDecodeCalls, 1);
+  // 3. Evicted old tile [0,0] must ALREADY be unmapped from _pageTableTex before resolve runs!
+  assert.ok(writtenPtMip0.length >= 1, 'Eviction must immediately refresh _pageTableTex before resolve');
+  assert.equal(
+    writtenPtMip0[writtenPtMip0.length - 1]![0],
+    0x00ff0000,
+    'Evicted slot [0,0] must fall back to 512px tail during the eviction frame'
+  );
+
+  // Rollback via settle(false) must restore old tile [0,0] cleanly!
+  writtenPtMip0.length = 0;
+  bank.settle(false);
+  assert.ok(writtenPtMip0.length >= 1, 'settle(false) must restore evicted tile page-table entry');
+  assert.notEqual(
+    writtenPtMip0[writtenPtMip0.length - 1]![0],
+    0x00ff0000,
+    'Rolled-back eviction must restore old tile [0,0] in page table'
+  );
+  assert.ok(svtInternals._pendingNtcKeys.has(newKey), 'Rolled-back NTC tile must re-enter pending queue');
+
+  // Re-encode and settle(true) must commit new tile [31,31] and remove old tile [0,0].
+  bank.encodeNtcDecodes(wrappedBackend.device.createCommandEncoder());
+  bank.settle(true);
+  assert.equal(matEntry.residentTiles.has(`${svtIdx}:0:0:0`), false);
+  assert.equal(matEntry.residentTiles.has(newKey), true);
+  assert.notEqual(matEntry.ptMip0[31 * 32 + 31], 0x00ff0000);
+
+  (bank as unknown as { _ntcDecoder: unknown })._ntcDecoder = undefined;
+  bank.releaseMaterial(svtHandle);
+  bank.destroy();
 });

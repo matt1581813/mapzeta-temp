@@ -19,7 +19,7 @@ struct VisResolveFrame {
   enuUp: vec4f,
 }
 
-// 256 bytes per NTC material (64 materials = 16 KiB uniform buffer).
+// 256 bytes per NTC material (256 shared slots = 64 KiB uniform buffer; weightRow packed in ntcMeta.w >> 16).
 struct NaniteNtcMaterialRecord {
   // rgb: linear baseColorFactor, a: opacity
   baseColorFactor: vec4f,
@@ -27,7 +27,7 @@ struct NaniteNtcMaterialRecord {
   pbrFactors: vec4f,
   // xy: uv scale, zw: uv offset
   uvScaleOffset: vec4f,
-  // x: latentBaseLayer, y: latentLayerCount, z: numColorMips, w: flags (bit0=ready, bit4=doubleSided)
+  // x: latentBaseLayer, y: latentLayerCount, z: numColorMips, w: flags (bit0=ready, bit1=active, bit4=doubleSided) | (weightRow << 16)
   ntcMeta: vec4u,
   // Mips 0..11 packed as:
   // x: neuralMip (u32), y: bitcast<u32>(positionLod), z: bitcast<u32>(positionScale), w: width | (height << 16)
@@ -35,10 +35,11 @@ struct NaniteNtcMaterialRecord {
 }
 
 struct NaniteNtcMaterialTable {
-  materials: array<NaniteNtcMaterialRecord, 64>,
+  materials: array<NaniteNtcMaterialRecord, 256>,
 }
 
 const NANITE_NTC_FLAG_READY: u32 = 1u;
+const NANITE_NTC_FLAG_ACTIVE: u32 = 2u;
 const NANITE_NTC_FLAG_DOUBLE_SIDED: u32 = 16u;
 
 @group(0) @binding(0) var<uniform> vf: VisResolveFrame;
@@ -140,6 +141,19 @@ struct EvaluatedVisNtcPixel {
   instIdx: u32,
 }
 
+fn shouldResolveNtcPixel(instInfoZ: u32, resolveFlags: u32) -> bool {
+  let priorPassActive = (resolveFlags & 6u) != 0u;
+  if ((instInfoZ & NANITE_INST_FLAG_PBR_MATERIAL) == 0u) {
+    return !priorPassActive;
+  }
+  let matSlot = min((instInfoZ >> 16u) & 0xffffu, 255u);
+  let flags = ntcMaterials.materials[matSlot].ntcMeta.w;
+  if ((flags & NANITE_NTC_FLAG_ACTIVE) != 0u) {
+    return true;
+  }
+  return !priorPassActive;
+}
+
 fn evaluateVisNtcPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisNtcPixel {
   let triIdx = visId & 0x7fu;
   let refIdx = (visId >> 7u) & 0x1fffffu;
@@ -238,10 +252,10 @@ fn evaluateVisNtcPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisNtcPixel 
   }
 
   var shadedColor = vec4f(0.0, 0.0, 0.0, 1.0);
-  if ((inst.info.z & NANITE_INST_FLAG_PBR_MATERIAL) != 0u) {
-    let matSlot = min((inst.info.z >> 16u) & 0xffffu, 63u);
-    let mat = ntcMaterials.materials[matSlot];
-    let flags = mat.ntcMeta.w;
+  let matSlot = min((inst.info.z >> 16u) & 0xffffu, 255u);
+  let mat = ntcMaterials.materials[matSlot];
+  let flags = mat.ntcMeta.w;
+  if ((inst.info.z & NANITE_INST_FLAG_PBR_MATERIAL) != 0u && (flags & NANITE_NTC_FLAG_ACTIVE) != 0u) {
 
     let col0 = (vf.invCurrRelativeVP * currMat[0]).xyz;
     let col1 = (vf.invCurrRelativeVP * currMat[1]).xyz;
@@ -349,7 +363,8 @@ fn evaluateVisNtcPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisNtcPixel 
         posScale,
         posLod
       );
-      let samplePbr = ntcEvaluatePbrFromWeightTexture(ntcWeightsTex, i32(matSlot), ntcInputs);
+      let weightRow = i32((flags >> 16u) & 0xffffu);
+      let samplePbr = ntcEvaluatePbrFromWeightTexture(ntcWeightsTex, weightRow, ntcInputs);
 
       albedo *= ntcSrgbToLinear(samplePbr.albedoSrgb);
       ao = clamp(samplePbr.arm.r, 0.05, 1.0);
@@ -413,6 +428,11 @@ fn resolveVisNtcColor(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   if (visId == 0u || ((visId >> 28u) & 7u) != bg) {
     discard;
   }
+  let refIdx = (visId >> 7u) & 0x1fffffu;
+  let instInfoZ = instances[binnedRefs[refIdx].y].info.z;
+  if (!shouldResolveNtcPixel(instInfoZ, bitcast<u32>(vf.viewport.w))) {
+    discard;
+  }
   let ev = evaluateVisNtcPixel(pos, visId, bg);
   return ev.color;
 }
@@ -422,6 +442,11 @@ fn resolveVisNtcTemporal(@builtin(position) pos: vec4f) -> ResolveNtcTemporalOut
   let visId = textureLoad(visBuffer, vec2i(pos.xy), 0).x;
   let bg = vf.info.x;
   if (visId == 0u || ((visId >> 28u) & 7u) != bg) {
+    discard;
+  }
+  let refIdx = (visId >> 7u) & 0x1fffffu;
+  let instInfoZ = instances[binnedRefs[refIdx].y].info.z;
+  if (!shouldResolveNtcPixel(instInfoZ, bitcast<u32>(vf.viewport.w))) {
     discard;
   }
   let ev = evaluateVisNtcPixel(pos, visId, bg);

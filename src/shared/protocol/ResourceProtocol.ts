@@ -140,6 +140,13 @@ export type ResourceReply =
       readonly error: ResourceFailure;
     }
   | {
+      readonly type: 'progress';
+      readonly version: typeof RESOURCE_PROTOCOL_VERSION;
+      readonly id: number;
+      readonly loadedBytes: number;
+      readonly totalBytes: number;
+    }
+  | {
       readonly type: 'fault';
       readonly version: typeof RESOURCE_PROTOCOL_VERSION;
       readonly error: ResourceFailure;
@@ -171,6 +178,8 @@ const replyFields = new Set([
   'requestId',
   'record',
   'sourceId',
+  'loadedBytes',
+  'totalBytes',
 ]);
 const failureFields = new Set(['name', 'message', 'stack', 'statusCode', 'response', 'responseHeaders']);
 
@@ -257,6 +266,26 @@ export function readResourceReply(value: unknown): ResourceReply {
   }
   if (raw.type === 'cacheEvent') {
     return { ...readCacheNotification(raw), version: RESOURCE_PROTOCOL_VERSION };
+  }
+  if (raw.type === 'progress') {
+    _positive(raw.id, 'resource progress id');
+    if (
+      typeof raw.loadedBytes !== 'number' ||
+      !Number.isFinite(raw.loadedBytes) ||
+      raw.loadedBytes < 0 ||
+      typeof raw.totalBytes !== 'number' ||
+      !Number.isFinite(raw.totalBytes) ||
+      raw.totalBytes < 0
+    ) {
+      throw new TypeError('Invalid resource progress payload.');
+    }
+    return {
+      type: 'progress',
+      version: RESOURCE_PROTOCOL_VERSION,
+      id: raw.id as number,
+      loadedBytes: raw.loadedBytes,
+      totalBytes: raw.totalBytes,
+    };
   }
   if (raw.type === 'fault') {
     return { type: 'fault', version: RESOURCE_PROTOCOL_VERSION, error: _failure(raw.error) };

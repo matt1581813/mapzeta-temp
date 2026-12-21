@@ -61,6 +61,28 @@ export interface NtcLatentMipData {
   readonly layersRgba8: readonly Uint8Array[];
 }
 
+export interface NtcLatentPatchBounds {
+  readonly ox: number;
+  readonly oy: number;
+  readonly pw: number;
+  readonly ph: number;
+}
+
+export interface ParsedNtcTilePatch {
+  readonly numLayers: number;
+  readonly latentMip0: number;
+  readonly ox0: number;
+  readonly oy0: number;
+  readonly pw0: number;
+  readonly ph0: number;
+  readonly ox1: number;
+  readonly oy1: number;
+  readonly pw1: number;
+  readonly ph1: number;
+  readonly layers0Rgba8: readonly Uint8Array[];
+  readonly layers1Rgba8: readonly Uint8Array[];
+}
+
 export interface NtcTextureChannelDesc {
   readonly name: string;
   readonly firstChannel: number;
@@ -643,6 +665,99 @@ export function parseNtcBinary(buffer: ArrayBuffer | Uint8Array): ParsedNtcTextu
     ...header,
     latentMips,
     sourceByteLength: bytes.byteLength,
+  };
+}
+
+const NTC_PATCH_MAGIC = 0x5043544e; // 'NTCP'
+
+/**
+ * Compute the exact wrapped latent texel rect needed to bilinearly sample all 136x136 pixels
+ * (128x128 logic + 4px wrapped border) of SVT tile (tx, ty) at color resolution (wC, hC).
+ */
+export function computeNtcLatentPatchBounds(
+  wC: number,
+  hC: number,
+  wL: number,
+  hL: number,
+  tx: number,
+  ty: number
+): NtcLatentPatchBounds {
+  const scaleX = wL / wC;
+  const scaleY = hL / hC;
+  const ox = Math.floor((tx * 128 - 3.5) * scaleX - 0.5);
+  const ex = Math.floor((tx * 128 + 131.5) * scaleX - 0.5) + 1;
+  const oy = Math.floor((ty * 128 - 3.5) * scaleY - 0.5);
+  const ey = Math.floor((ty * 128 + 131.5) * scaleY - 0.5) + 1;
+  return {
+    ox,
+    oy,
+    pw: Math.min(wL, ex - ox + 1),
+    ph: Math.min(hL, ey - oy + 1),
+  };
+}
+
+/**
+ * Unpack a compact 'NTCP' local SVT latent tile packet (~9.5 KB at 4K) into RGBA8 patch planes
+ * for latentMip[0] and latentMip[1].
+ */
+export function parseNtcTilePatchPacket(buffer: ArrayBuffer | Uint8Array): ParsedNtcTilePatch {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  if (bytes.byteLength < 32) {
+    throw new Error(`NTC tile patch packet too small (${bytes.byteLength} bytes).`);
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const magic = dv.getUint32(0, true);
+  if (magic !== NTC_PATCH_MAGIC) {
+    throw new Error(`Invalid NTC tile patch magic 0x${magic.toString(16)} (expected NTCP).`);
+  }
+  const numLayers = dv.getUint16(4, true);
+  const latentMip0 = dv.getUint16(6, true);
+  const ox0 = dv.getInt32(8, true);
+  const oy0 = dv.getInt32(12, true);
+  const pw0 = dv.getUint16(16, true);
+  const ph0 = dv.getUint16(18, true);
+  const ox1 = dv.getInt32(20, true);
+  const oy1 = dv.getInt32(24, true);
+  const pw1 = dv.getUint16(28, true);
+  const ph1 = dv.getUint16(30, true);
+
+  const px0 = pw0 * ph0;
+  const px1 = pw1 * ph1;
+  const bytes0 = px0 * 2;
+  const bytes1 = px1 * 2;
+  const needed = 32 + numLayers * (bytes0 + bytes1);
+  if (numLayers < 1 || numLayers > 4 || pw0 === 0 || ph0 === 0 || pw1 === 0 || ph1 === 0) {
+    throw new Error(`Invalid NTC tile patch header (${numLayers} layers, ${pw0}x${ph0}, ${pw1}x${ph1}).`);
+  }
+  if (bytes.byteLength < needed) {
+    throw new Error(`Truncated NTC tile patch (${bytes.byteLength} < ${needed} bytes).`);
+  }
+
+  let cursor = 32;
+  const layers0Rgba8: Uint8Array[] = [];
+  for (let l = 0; l < numLayers; l++) {
+    layers0Rgba8.push(unpackBgra4ToRgba8(bytes.subarray(cursor, cursor + bytes0), px0));
+    cursor += bytes0;
+  }
+  const layers1Rgba8: Uint8Array[] = [];
+  for (let l = 0; l < numLayers; l++) {
+    layers1Rgba8.push(unpackBgra4ToRgba8(bytes.subarray(cursor, cursor + bytes1), px1));
+    cursor += bytes1;
+  }
+
+  return {
+    numLayers,
+    latentMip0,
+    ox0,
+    oy0,
+    pw0,
+    ph0,
+    ox1,
+    oy1,
+    pw1,
+    ph1,
+    layers0Rgba8,
+    layers1Rgba8,
   };
 }
 

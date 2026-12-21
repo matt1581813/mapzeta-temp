@@ -8,10 +8,12 @@ import {
   NTC_INT8_MLP_BYTES,
   NTC_LAYER_DIMS,
   NTC_WEIGHT_TEXELS_PER_MATERIAL,
+  computeNtcLatentPatchBounds,
   evaluateNtcTexelCpu,
   getNtcHeaderAndWeightsEndByte,
   parseNtcBinary,
   parseNtcHeaderAndWeights,
+  parseNtcTilePatchPacket,
   unpackNtcLatentRange,
   type ParsedNtcTextureSet,
 } from '../../../src/render/features/virtualGeometry/unified/textures/ntc/ntcReader.js';
@@ -414,4 +416,82 @@ test('real brick.ntc supports progressive HTTP Range split (header+tail ~536 KiB
   for (let ch = 0; ch < 8; ch++) {
     assert.ok(sample[ch]! >= -0.1 && sample[ch]! <= 1.1, `Channel ${ch} out of range: ${sample[ch]}`);
   }
+});
+
+test('computeNtcLatentPatchBounds covers all 136x136 wrapped bilinear neighbors and parseNtcTilePatchPacket unpacks NTCP packets', () => {
+  const cases = [
+    { mip: 0, wC: 4096, wL0: 1024, wL1: 512, grid: 32 },
+    { mip: 1, wC: 2048, wL0: 1024, wL1: 512, grid: 16 },
+    { mip: 2, wC: 1024, wL0: 1024, wL1: 512, grid: 8 },
+  ];
+  for (const c of cases) {
+    for (const tx of [0, 1, c.grid - 1]) {
+      const b0 = computeNtcLatentPatchBounds(c.wC, c.wC, c.wL0, c.wL0, tx, tx);
+      const b1 = computeNtcLatentPatchBounds(c.wC, c.wC, c.wL1, c.wL1, tx, tx);
+      assert.ok(b0.pw <= 144 && b0.ph <= 144, `mip ${c.mip} patch0 ${b0.pw}x${b0.ph} exceeds 144`);
+      assert.ok(b1.pw <= 72 && b1.ph <= 72, `mip ${c.mip} patch1 ${b1.pw}x${b1.ph} exceeds 72`);
+      // Verify every border & interior pixel's bilinear footprint [floor(x-0.5), floor(x-0.5)+1] fits inside [0, pw-1].
+      for (const local of [0, 1, 68, 134, 135]) {
+        const px = tx * 128 - 4 + local;
+        const coord0 = ((px + 0.5) * c.wL0) / c.wC - b0.ox;
+        const lo0 = Math.floor(coord0 - 0.5);
+        assert.ok(lo0 >= 0 && lo0 + 1 < b0.pw, `mip ${c.mip} tx=${tx} local=${local}: lo0=${lo0}/${b0.pw}`);
+        const coord1 = ((px + 0.5) * c.wL1) / c.wC - b1.ox;
+        const lo1 = Math.floor(coord1 - 0.5);
+        assert.ok(lo1 >= 0 && lo1 + 1 < b1.pw, `mip ${c.mip} tx=${tx} local=${local}: lo1=${lo1}/${b1.pw}`);
+      }
+    }
+  }
+
+  // Verify NTCP packet round-trip & BGRA4 nibble unpacking.
+  const pw0 = 4;
+  const ph0 = 4;
+  const pw1 = 2;
+  const ph1 = 2;
+  const numLayers = 3;
+  const pkt = new ArrayBuffer(32 + numLayers * (pw0 * ph0 + pw1 * ph1) * 2);
+  const dv = new DataView(pkt);
+  dv.setUint32(0, 0x5043544e, true);
+  dv.setUint16(4, numLayers, true);
+  dv.setUint16(6, 0, true);
+  dv.setInt32(8, -2, true);
+  dv.setInt32(12, -2, true);
+  dv.setUint16(16, pw0, true);
+  dv.setUint16(18, ph0, true);
+  dv.setInt32(20, -1, true);
+  dv.setInt32(24, -1, true);
+  dv.setUint16(28, pw1, true);
+  dv.setUint16(30, ph1, true);
+  const bytes = new Uint8Array(pkt);
+  bytes[32] = 0x52; // nibbles 2, 5
+  bytes[33] = 0xa7; // nibbles 7, 10
+  const unpacked = parseNtcTilePatchPacket(pkt);
+  assert.equal(unpacked.numLayers, 3);
+  assert.equal(unpacked.ox0, -2);
+  assert.equal(unpacked.pw0, 4);
+  assert.equal(unpacked.pw1, 2);
+  assert.equal(unpacked.layers0Rgba8[0]![0], 2 * 17);
+  assert.equal(unpacked.layers0Rgba8[0]![1], 5 * 17);
+  assert.equal(unpacked.layers0Rgba8[0]![2], 7 * 17);
+  assert.equal(unpacked.layers0Rgba8[0]![3], 10 * 17);
+
+  // Verify manifest parser preserves svtNtcTileUrlTemplate placeholders.
+  const manifest = readNanitePbrTextureManifest(
+    {
+      version: 1,
+      materials: [
+        {
+          materialName: 'brick',
+          ntcUrl: '/assets/factory/ntc/brick.ntc',
+          ntcByteLength: 8_406_560,
+          svtNtcTileUrlTemplate: '/assets/factory/svt_tile?fmt=ntc&mat=brick&mip={mip}&tx={tx}&ty={ty}',
+        },
+      ],
+    },
+    'http://127.0.0.1:8899/assets/factory/pbr_manifest.json'
+  );
+  assert.equal(
+    manifest.materials[0]!.svtNtcTileUrlTemplate,
+    'http://127.0.0.1:8899/assets/factory/svt_tile?fmt=ntc&mat=brick&mip={mip}&tx={tx}&ty={ty}'
+  );
 });

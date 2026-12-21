@@ -13,7 +13,11 @@ import { readRequestPriority, minimumRequestPriority } from '../../shared/data/r
 export interface CacheBinding {
   readonly sourceId: string;
   request(options: unknown, priority?: number): Promise<Blob>;
-  requestOperation(options: unknown, priority?: number): ResourceOperation<Blob>;
+  requestOperation(
+    options: unknown,
+    priority?: number,
+    onProgress?: (loadedBytes: number, totalBytes: number) => void
+  ): ResourceOperation<Blob>;
   current(blob: Blob): Promise<boolean>;
   ticketIdentity(blob: Blob): CacheLeaseIdentity | undefined;
   isCacheHit?(blob: Blob): boolean;
@@ -31,6 +35,7 @@ interface Waiting {
   readonly onAbort: () => void;
   readonly resolve: (blob: Blob) => void;
   readonly reject: (error: unknown) => void;
+  readonly onProgress: ((loadedBytes: number, totalBytes: number) => void) | undefined;
 }
 interface Entry {
   readonly sourceId: string;
@@ -113,8 +118,12 @@ export class CacheByteClient {
         return owner._request(sourceId, options, priority);
       },
       /** Optional local command handle for changing pending demand; its id is a subscriber identity in this cache connection. */
-      requestOperation(options: unknown, priority?: number): ResourceOperation<Blob> {
-        return owner._operation(sourceId, options, priority);
+      requestOperation(
+        options: unknown,
+        priority?: number,
+        onProgress?: (loadedBytes: number, totalBytes: number) => void
+      ): ResourceOperation<Blob> {
+        return owner._operation(sourceId, options, priority, onProgress);
       },
       /** Verify a fresh native fence and the local lifetime/revision after the await. */
       current(blob: Blob): Promise<boolean> {
@@ -205,9 +214,10 @@ export class CacheByteClient {
   private _operation(
     sourceId: string,
     options: unknown,
-    priority: number | undefined
+    priority: number | undefined,
+    onProgress?: (loadedBytes: number, totalBytes: number) => void
   ): ResourceOperation<Blob> {
-    const subscriber = this._subscribe(sourceId, options, priority);
+    const subscriber = this._subscribe(sourceId, options, priority, onProgress);
     return Object.freeze({
       id: subscriber.id,
       promise: subscriber.promise,
@@ -219,7 +229,12 @@ export class CacheByteClient {
   /**
    * @private Prepare one real subscriber before any await; a canonical request has the best live subscriber priority.
    */
-  private _subscribe(sourceId: string, options: unknown, value: number | undefined): Waiting {
+  private _subscribe(
+    sourceId: string,
+    options: unknown,
+    value: number | undefined,
+    onProgress?: (loadedBytes: number, totalBytes: number) => void
+  ): Waiting {
     const priority = readRequestPriority(value);
     const request = this._resources.resolveRequest(readBlobCacheRequest(options));
     request.signal?.throwIfAborted();
@@ -242,12 +257,18 @@ export class CacheByteClient {
     }
     if (entry === undefined) {
       const { signal: _, ...wire } = request;
+      const subscribers = new Set<Waiting>();
       const operation = this._resources.requestCachedBlob(
         { action: 'request', cacheId: this._cache.id, sourceId, request: wire },
         request,
-        priority
+        priority,
+        (loadedBytes, totalBytes) => {
+          for (const sub of subscribers) {
+            sub.onProgress?.(loadedBytes, totalBytes);
+          }
+        }
       );
-      entry = { sourceId, key, request, operation, subscribers: new Set(), priority, settled: false };
+      entry = { sourceId, key, request, operation, subscribers, priority, settled: false };
       this._unsettled.add(entry);
       if (key !== undefined) {
         let owners = this._inflight.get(key);
@@ -280,6 +301,7 @@ export class CacheByteClient {
       onAbort: () => this._cancel(subscriber),
       resolve,
       reject,
+      onProgress,
     };
     entry.subscribers.add(subscriber);
     this._owners++;

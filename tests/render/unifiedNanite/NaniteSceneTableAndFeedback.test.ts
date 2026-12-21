@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { NativeLodDirectory } from '../../../src/shared/nanite/NativeLodDirectory.js';
 import { FreeSpanAllocator } from '../../../src/render/features/virtualGeometry/unified/FreeSpanAllocator.js';
+import { GrowableWordBuffer } from '../../../src/render/features/virtualGeometry/unified/NaniteSceneBuffers.js';
 import {
   floatToHalfCeil,
   NaniteSceneTable,
@@ -606,8 +607,11 @@ test('NaniteCullPipeline adaptive step watermark shrinks cleanly and restores on
   let nextMainOut = 1;
   let nextPostOut = 0;
   let nextMainCand = 0;
+  let nextOccInstCount = 0;
+  let nextOccInstOverflow = 0;
   let nextCandOverflow = 0;
   let nextNodeOverflow = 0;
+  let nextVisInstOverflow = 0;
   const headerWords = new Uint32Array(24);
   const origCreateBuffer = n.backend.device.createBuffer.bind(n.backend.device);
   n.backend.device.createBuffer = ((desc: GPUBufferDescriptor) => {
@@ -682,10 +686,13 @@ test('NaniteCullPipeline adaptive step watermark shrinks cleanly and restores on
     if (src === cull.workArenaBuffer && srcOff === 0 && size === 96) {
       headerWords.fill(0);
       headerWords[3] = nextMainCand;
+      headerWords[11] = nextOccInstCount;
+      headerWords[16] = nextOccInstOverflow;
       headerWords[17] = nextCandOverflow;
       headerWords[18] = nextNodeOverflow;
       headerWords[20] = nextMainOut;
       headerWords[21] = nextPostOut;
+      headerWords[22] = nextVisInstOverflow;
     }
     return origCopy(src, srcOff, dst, dstOff, size);
   }) as GPUCommandEncoder['copyBufferToBuffer'];
@@ -773,6 +780,26 @@ test('NaniteCullPipeline adaptive step watermark shrinks cleanly and restores on
   assert.ok(cull.bindingRevision > prevBindingRev);
   assert.equal(cull.consumeTraversalRetryNeeded(), true);
   assert.equal(cull.consumeTraversalRetryNeeded(), false);
+
+  // Trigger occluded-instance overflow (w[16]) and non-aliased visible-instance overflow (w[22]):
+  // both grow dynamically without falsely triggering a second nodeQueue growth.
+  const nodeCapBeforeInstGrow = cull.nodeQueueCapacity;
+  const prevOccInstCap = cull.occludedInstanceCapacity;
+  const prevVisInstCap = cull.visibleInstanceCapacity;
+  nextMainCand = 0;
+  nextCandOverflow = 0;
+  nextNodeOverflow = 0;
+  nextOccInstCount = prevOccInstCap + 2048;
+  nextOccInstOverflow = 2048;
+  nextVisInstOverflow = 512;
+  cull.encodeMainCullAndBin(enc, pool, scene, dummyPyramidView, cullInput, hzbParams, false, true);
+  cull.encodePostCullAndGlass(enc, pool, scene, dummyHzb, cullInput, hzbParams, false, false, true);
+  cull.settleDepthReadback(true);
+  await Promise.resolve();
+  assert.equal(cull.occludedInstanceCapacity, prevOccInstCap * 2);
+  assert.equal(cull.visibleInstanceCapacity, prevVisInstCap * 2);
+  assert.equal(cull.nodeQueueCapacity, nodeCapBeforeInstGrow);
+  assert.equal(cull.consumeTraversalRetryNeeded(), true);
 
   cull.destroy();
   scene.destroy();
@@ -1050,5 +1077,91 @@ test('NaniteSceneTable tolerates float32 rotation rounding while still rejecting
   scene.removeInstance(okInst);
   scene.unregisterResource(res);
   scene.destroy();
+  assert.equal(n.stats().backingCount, 0);
+});
+
+test('GrowableWordBuffer and NaniteSceneTable defer superseded buffer releases until flush settle(true) (P2-2)', async (t) => {
+  const n = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 64 },
+    maxBufferSize: 128 * 1024 * 1024,
+  });
+  t.after(n.close);
+  if (typeof n.backend.device.queue.writeBuffer !== 'function') {
+    (n.backend.device.queue as { writeBuffer: GPUQueue['writeBuffer'] }).writeBuffer = () => {};
+  }
+
+  // 1. Direct GrowableWordBuffer multi-step growth collapses intermediate unsubmitted backings while keeping committed one.
+  let growCalls = 0;
+  const wordBuf = new GrowableWordBuffer(
+    n.backend.buffers!,
+    'test growable word buf',
+    16,
+    GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    () => {
+      growCalls++;
+    }
+  );
+  assert.equal(n.stats().backingCount, 1);
+  wordBuf.ensureWords(32, 16);
+  assert.equal(growCalls, 1);
+  assert.equal(n.stats().backingCount, 2, 'committed backing must stay alive until taken');
+  wordBuf.ensureWords(64, 32);
+  assert.equal(growCalls, 2);
+  assert.equal(n.stats().backingCount, 2, 'intermediate unsubmitted backing must be freed immediately');
+  const pending = wordBuf.takePendingRelease();
+  assert.ok(pending !== undefined);
+  wordBuf.restorePendingRelease(pending);
+  wordBuf.destroy();
+  assert.equal(n.stats().backingCount, 0);
+
+  // 2. NaniteSceneTable flush transaction keeps superseded GrowableWordBuffer backings alive across settle(false).
+  const scene = NaniteSceneTable.create(n.backend, { maxBanks: 1 });
+  const res = scene.registerResource(makeSyntheticV2Directory(1));
+  const baselineBackings = n.stats().backingCount;
+
+  // Exceed INITIAL_INSTANCE_SLOTS (256) and INITIAL_TRANSFORM_SLOTS (64) to trigger GrowableWordBuffer growths.
+  const handles = [];
+  for (let i = 0; i < 270; i++) {
+    handles.push(
+      scene.addInstance(res, {
+        modelMatrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, i, 0, 0, 1],
+      })
+    );
+  }
+  const backingsAfterGrow = n.stats().backingCount;
+  assert.ok(
+    backingsAfterGrow > baselineBackings,
+    'superseded GrowableWordBuffer backings must not be destroyed before flush settles'
+  );
+
+  const encAbort = n.backend.device.createCommandEncoder();
+  scene.flush(encAbort).settle(false);
+  assert.equal(
+    n.stats().backingCount,
+    backingsAfterGrow,
+    'settle(false) must retain superseded GrowableWordBuffer backings'
+  );
+
+  const encCommit = n.backend.device.createCommandEncoder();
+  scene.flush(encCommit).settle(true);
+  assert.equal(
+    n.stats().backingCount,
+    baselineBackings,
+    'settle(true) must release all superseded GrowableWordBuffer backings'
+  );
+
+  // 3. Unsettled flush transaction followed by destroy() must still release in-flight backings cleanly.
+  for (let i = 270; i < 530; i++) {
+    handles.push(
+      scene.addInstance(res, {
+        modelMatrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, i, 0, 0, 1],
+      })
+    );
+  }
+  const encUnsettled = n.backend.device.createCommandEncoder();
+  const unsettledTx = scene.flush(encUnsettled);
+  scene.destroy();
+  assert.equal(n.stats().backingCount, 0, 'destroy() must release unsettled in-flight backings');
+  unsettledTx.settle(false);
   assert.equal(n.stats().backingCount, 0);
 });

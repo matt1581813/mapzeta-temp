@@ -30,13 +30,14 @@ struct NaniteSvtUniforms {
   debugFlags: vec4u,
   // x: vtMipBias (UE GlobalVirtualTextureMipBias >=0.0), y: atlasDim (3264), z: virtualDim (4096), w: maxAnisoLog2 (2.0 = 4x)
   vtParams: vec4f,
-  materials: array<NaniteSvtMaterialRecord, 64>,
+  materials: array<NaniteSvtMaterialRecord, 256>,
 }
 
 const NANITE_SVT_FLAG_READY: u32 = 1u;
 const NANITE_SVT_FLAG_HAS_SVT: u32 = 2u;
 const NANITE_SVT_FLAG_BC5_NORMAL: u32 = 8u;
 const NANITE_SVT_FLAG_DOUBLE_SIDED: u32 = 16u;
+const NANITE_SVT_FLAG_NTC_OWNED: u32 = 32u;
 
 @group(0) @binding(0) var<uniform> vf: VisResolveFrame;
 @group(0) @binding(1) var visBuffer: texture_2d<u32>;
@@ -133,6 +134,22 @@ struct EvaluatedVisSvtPixel {
   featMoving: bool,
   styleDirty: bool,
   instIdx: u32,
+}
+
+fn shouldResolveSvtPixel(instInfoZ: u32, resolveFlags: u32) -> bool {
+  if ((instInfoZ & NANITE_INST_FLAG_PBR_MATERIAL) == 0u) {
+    return (resolveFlags & 2u) == 0u;
+  }
+  let matSlot = min((instInfoZ >> 16u) & 0xffffu, 255u);
+  let flags = svtUniforms.materials[matSlot].svtMeta.z;
+  if ((flags & NANITE_SVT_FLAG_HAS_SVT) != 0u) {
+    return true;
+  }
+  if ((resolveFlags & 2u) != 0u) {
+    return false;
+  }
+  let ownedByActiveNtc = ((flags & NANITE_SVT_FLAG_NTC_OWNED) != 0u) && ((resolveFlags & 8u) != 0u);
+  return !ownedByActiveNtc;
 }
 
 fn evaluateVisSvtPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisSvtPixel {
@@ -233,10 +250,10 @@ fn evaluateVisSvtPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisSvtPixel 
   }
 
   var shadedColor = vec4f(0.0, 0.0, 0.0, 1.0);
-  if ((inst.info.z & NANITE_INST_FLAG_PBR_MATERIAL) != 0u) {
-    let matSlot = min((inst.info.z >> 16u) & 0xffffu, 63u);
-    let mat = svtUniforms.materials[matSlot];
-    let flags = mat.svtMeta.z;
+  let matSlot = min((inst.info.z >> 16u) & 0xffffu, 255u);
+  let mat = svtUniforms.materials[matSlot];
+  let flags = mat.svtMeta.z;
+  if ((inst.info.z & NANITE_INST_FLAG_PBR_MATERIAL) != 0u && (flags & NANITE_SVT_FLAG_HAS_SVT) != 0u) {
 
     let col0 = (vf.invCurrRelativeVP * currMat[0]).xyz;
     let col1 = (vf.invCurrRelativeVP * currMat[1]).xyz;
@@ -416,6 +433,11 @@ fn resolveVisSvtColor(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   if (visId == 0u || ((visId >> 28u) & 7u) != bg) {
     discard;
   }
+  let refIdx = (visId >> 7u) & 0x1fffffu;
+  let instInfoZ = instances[binnedRefs[refIdx].y].info.z;
+  if (!shouldResolveSvtPixel(instInfoZ, bitcast<u32>(vf.viewport.w))) {
+    discard;
+  }
   let ev = evaluateVisSvtPixel(pos, visId, bg);
   return ev.color;
 }
@@ -425,6 +447,11 @@ fn resolveVisSvtTemporal(@builtin(position) pos: vec4f) -> ResolveSvtTemporalOut
   let visId = textureLoad(visBuffer, vec2i(pos.xy), 0).x;
   let bg = vf.info.x;
   if (visId == 0u || ((visId >> 28u) & 7u) != bg) {
+    discard;
+  }
+  let refIdx = (visId >> 7u) & 0x1fffffu;
+  let instInfoZ = instances[binnedRefs[refIdx].y].info.z;
+  if (!shouldResolveSvtPixel(instInfoZ, bitcast<u32>(vf.viewport.w))) {
     discard;
   }
   let ev = evaluateVisSvtPixel(pos, visId, bg);

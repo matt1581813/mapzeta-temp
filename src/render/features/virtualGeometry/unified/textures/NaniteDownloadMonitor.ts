@@ -14,7 +14,8 @@ interface ActiveRecord {
   readonly id: number;
   readonly label: string;
   readonly kind: NaniteDownloadItemKind;
-  readonly expectedBytes: number;
+  expectedBytes: number;
+  receivedBytes: number;
   readonly startedAtMs: number;
 }
 
@@ -44,6 +45,7 @@ export class NaniteDownloadMonitor {
       label,
       kind,
       expectedBytes: Math.max(0, Math.round(expectedBytes)),
+      receivedBytes: 0,
       startedAtMs: performance.now(),
     });
     let activeBytes = 0;
@@ -56,6 +58,31 @@ export class NaniteDownloadMonitor {
     return id;
   }
 
+  /**
+   * Record live streaming chunk progress as HTTP bytes arrive, updating throughput buckets,
+   * peak speed, and total network bytes in real time instead of waiting for whole-file completion.
+   */
+  progress(id: number, loadedBytes: number, totalBytes = 0): void {
+    const rec = this._active.get(id);
+    if (rec === undefined) {
+      return;
+    }
+    const safeTotal = Math.max(0, Math.round(totalBytes));
+    if (safeTotal > rec.expectedBytes) {
+      rec.expectedBytes = safeTotal;
+    }
+    const safeLoaded = Math.max(rec.receivedBytes, Math.round(loadedBytes));
+    const delta = safeLoaded - rec.receivedBytes;
+    if (delta <= 0) {
+      return;
+    }
+    rec.receivedBytes = safeLoaded;
+    this._totalNetBytes += delta;
+    const nowMs = performance.now();
+    this._addToCurrentBucket(nowMs, delta, false);
+    this._updatePeakNetSpeed(nowMs);
+  }
+
   finish(id: number, bytes: number, fromCache: boolean, ok = true): void {
     const rec = this._active.get(id);
     if (rec === undefined) {
@@ -64,30 +91,25 @@ export class NaniteDownloadMonitor {
     this._active.delete(id);
     const nowMs = performance.now();
     const durationMs = Math.max(0.5, nowMs - rec.startedAtMs);
-    const safeBytes = ok ? Math.max(0, bytes) : 0;
+    const safeBytes = ok ? Math.max(0, Math.round(bytes)) : 0;
 
     if (ok && safeBytes > 0) {
       this._totalCompleted++;
       if (fromCache) {
         this._totalCacheBytes += safeBytes;
+        this._addToCurrentBucket(nowMs, safeBytes, true);
       } else {
-        this._totalNetBytes += safeBytes;
-      }
-      this._distributeToBuckets(rec.startedAtMs, nowMs, safeBytes, fromCache);
-      if (!fromCache) {
-        const curSlot = Math.floor(nowMs / BUCKET_MS);
-        let netWindowBytes = 0;
-        for (let i = 0; i < WINDOW_BUCKETS; i++) {
-          const slot = curSlot - i;
-          const idx = ((slot % BUCKET_COUNT) + BUCKET_COUNT) % BUCKET_COUNT;
-          if (this._bucketSlotIndex[idx] === slot) {
-            netWindowBytes += this._netBuckets[idx]!;
+        const remainder = Math.max(0, safeBytes - rec.receivedBytes);
+        if (remainder > 0) {
+          this._totalNetBytes += remainder;
+          if (rec.receivedBytes > 0) {
+            this._addToCurrentBucket(nowMs, remainder, false);
+          } else {
+            // Unprogressed small single-chunk transfer: record into recent bucket(s) without multi-second smearing.
+            this._distributeToBuckets(Math.max(rec.startedAtMs, nowMs - BUCKET_MS), nowMs, remainder, false);
           }
         }
-        const bps = netWindowBytes / ((WINDOW_BUCKETS * BUCKET_MS) / 1000);
-        if (bps > this._peakNetBytesPerSec) {
-          this._peakNetBytesPerSec = bps;
-        }
+        this._updatePeakNetSpeed(nowMs);
       }
     }
 
@@ -148,13 +170,16 @@ export class NaniteDownloadMonitor {
     }
 
     const inFlight: NaniteActiveDownloadItem[] = [];
+    let activeReceivedBytes = 0;
     let activeExpectedBytes = 0;
     for (const rec of this._active.values()) {
+      activeReceivedBytes += rec.receivedBytes;
       activeExpectedBytes += rec.expectedBytes;
       inFlight.push({
         id: rec.id,
         label: rec.label,
         kind: rec.kind,
+        receivedBytes: rec.receivedBytes,
         expectedBytes: rec.expectedBytes,
         elapsedMs: Math.max(0, Math.round(nowMs - rec.startedAtMs)),
       });
@@ -165,6 +190,7 @@ export class NaniteDownloadMonitor {
 
     return {
       activeCount: inFlight.length,
+      activeReceivedBytes,
       activeExpectedBytes,
       peakActiveExpectedBytes: this._peakActiveExpectedBytes,
       currentNetworkBytesPerSec: Math.round(currentNetBps),
@@ -177,6 +203,37 @@ export class NaniteDownloadMonitor {
       inFlight,
       recent: this._recent.slice(0, MAX_RECENT_ITEMS),
     };
+  }
+
+  private _addToCurrentBucket(nowMs: number, bytes: number, fromCache: boolean): void {
+    const slot = Math.floor(nowMs / BUCKET_MS);
+    const idx = ((slot % BUCKET_COUNT) + BUCKET_COUNT) % BUCKET_COUNT;
+    if (this._bucketSlotIndex[idx] !== slot) {
+      this._bucketSlotIndex[idx] = slot;
+      this._netBuckets[idx] = 0;
+      this._cacheBuckets[idx] = 0;
+    }
+    if (fromCache) {
+      this._cacheBuckets[idx] = this._cacheBuckets[idx]! + bytes;
+    } else {
+      this._netBuckets[idx] = this._netBuckets[idx]! + bytes;
+    }
+  }
+
+  private _updatePeakNetSpeed(nowMs: number): void {
+    const curSlot = Math.floor(nowMs / BUCKET_MS);
+    let netWindowBytes = 0;
+    for (let i = 0; i < WINDOW_BUCKETS; i++) {
+      const slot = curSlot - i;
+      const idx = ((slot % BUCKET_COUNT) + BUCKET_COUNT) % BUCKET_COUNT;
+      if (this._bucketSlotIndex[idx] === slot) {
+        netWindowBytes += this._netBuckets[idx]!;
+      }
+    }
+    const bps = netWindowBytes / ((WINDOW_BUCKETS * BUCKET_MS) / 1000);
+    if (bps > this._peakNetBytesPerSec) {
+      this._peakNetBytesPerSec = bps;
+    }
   }
 
   private _distributeToBuckets(startMs: number, endMs: number, bytes: number, fromCache: boolean): void {

@@ -39,6 +39,9 @@ const NANITE_PBR_FLAG_HAS_ARM: u32 = 2u;
 const NANITE_PBR_FLAG_HAS_NORMAL: u32 = 4u;
 const NANITE_PBR_FLAG_BC5_NORMAL: u32 = 8u;
 const NANITE_PBR_FLAG_DOUBLE_SIDED: u32 = 16u;
+const NANITE_PBR_FLAG_ACTIVE: u32 = 32u;
+const NANITE_PBR_FLAG_SVT_OWNED: u32 = 64u;
+const NANITE_PBR_FLAG_NTC_OWNED: u32 = 128u;
 
 @group(0) @binding(0) var<uniform> vf: VisResolveFrame;
 @group(0) @binding(1) var visBuffer: texture_2d<u32>;
@@ -151,6 +154,20 @@ struct EvaluatedVisPixel {
   instIdx: u32,
 }
 
+fn shouldResolvePbrPixel(instInfoZ: u32, resolveFlags: u32) -> bool {
+  if ((instInfoZ & NANITE_INST_FLAG_PBR_MATERIAL) == 0u) {
+    return true;
+  }
+  let matSlot = min((instInfoZ >> 16u) & 0xffffu, 255u);
+  let flags = pbrMaterials.materials[matSlot].layersAndFlags.w;
+  if ((flags & NANITE_PBR_FLAG_ACTIVE) != 0u) {
+    return true;
+  }
+  let ownedByActiveSvt = ((flags & NANITE_PBR_FLAG_SVT_OWNED) != 0u) && ((resolveFlags & 4u) != 0u);
+  let ownedByActiveNtc = ((flags & NANITE_PBR_FLAG_NTC_OWNED) != 0u) && ((resolveFlags & 8u) != 0u);
+  return !ownedByActiveSvt && !ownedByActiveNtc;
+}
+
 fn evaluateVisPbrPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisPixel {
   let triIdx = visId & 0x7fu;
   let refIdx = (visId >> 7u) & 0x1fffffu;
@@ -249,10 +266,10 @@ fn evaluateVisPbrPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisPixel {
   }
 
   var shadedColor = vec4f(0.0, 0.0, 0.0, 1.0);
-  if ((inst.info.z & NANITE_INST_FLAG_PBR_MATERIAL) != 0u) {
-    let matSlot = min((inst.info.z >> 16u) & 0xffffu, 255u);
-    let mat = pbrMaterials.materials[matSlot];
-    let flags = mat.layersAndFlags.w;
+  let matSlot = min((inst.info.z >> 16u) & 0xffffu, 255u);
+  let mat = pbrMaterials.materials[matSlot];
+  let flags = mat.layersAndFlags.w;
+  if ((inst.info.z & NANITE_INST_FLAG_PBR_MATERIAL) != 0u && (flags & NANITE_PBR_FLAG_ACTIVE) != 0u) {
 
     // Recover exact camera-relative ECEF world-space basis and vertices via invCurrRelativeVP.
     let col0 = (vf.invCurrRelativeVP * currMat[0]).xyz;
@@ -406,6 +423,11 @@ fn resolveVisPbrColor(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   if (visId == 0u || ((visId >> 28u) & 7u) != bg) {
     discard;
   }
+  let refIdx = (visId >> 7u) & 0x1fffffu;
+  let instInfoZ = instances[binnedRefs[refIdx].y].info.z;
+  if (!shouldResolvePbrPixel(instInfoZ, bitcast<u32>(vf.viewport.w))) {
+    discard;
+  }
   let ev = evaluateVisPbrPixel(pos, visId, bg);
   return ev.color;
 }
@@ -415,6 +437,11 @@ fn resolveVisPbrTemporal(@builtin(position) pos: vec4f) -> ResolvePbrTemporalOut
   let visId = textureLoad(visBuffer, vec2i(pos.xy), 0).x;
   let bg = vf.info.x;
   if (visId == 0u || ((visId >> 28u) & 7u) != bg) {
+    discard;
+  }
+  let refIdx = (visId >> 7u) & 0x1fffffu;
+  let instInfoZ = instances[binnedRefs[refIdx].y].info.z;
+  if (!shouldResolvePbrPixel(instInfoZ, bitcast<u32>(vf.viewport.w))) {
     discard;
   }
   let ev = evaluateVisPbrPixel(pos, visId, bg);

@@ -8,6 +8,9 @@ export const NANITE_PBR_MATERIAL_FLAG_HAS_ARM = 2;
 export const NANITE_PBR_MATERIAL_FLAG_HAS_NORMAL = 4;
 export const NANITE_PBR_MATERIAL_FLAG_BC5_NORMAL = 8;
 export const NANITE_PBR_MATERIAL_FLAG_DOUBLE_SIDED = 16;
+export const NANITE_PBR_MATERIAL_FLAG_ACTIVE = 32;
+export const NANITE_PBR_MATERIAL_FLAG_SVT_OWNED = 64;
+export const NANITE_PBR_MATERIAL_FLAG_NTC_OWNED = 128;
 
 export type NanitePbrTextureCompression =
   'bc7-srgb' | 'bc7-linear' | 'bc5-linear' | 'image-srgb' | 'image-linear';
@@ -74,6 +77,7 @@ export interface NanitePbrMaterialTextureManifest {
   readonly ntcByteLength?: number;
   readonly svtTileUrlTemplate?: string;
   readonly svtImageTileUrlTemplate?: string;
+  readonly svtNtcTileUrlTemplate?: string;
 }
 
 export interface NanitePbrTextureManifest {
@@ -113,6 +117,7 @@ export interface NaniteActiveDownloadItem {
   readonly id: number;
   readonly label: string;
   readonly kind: NaniteDownloadItemKind;
+  readonly receivedBytes: number;
   readonly expectedBytes: number;
   readonly elapsedMs: number;
 }
@@ -129,6 +134,7 @@ export interface NaniteCompletedDownloadItem {
 
 export interface NaniteDownloadMonitorDiagnostics {
   readonly activeCount: number;
+  readonly activeReceivedBytes: number;
   readonly activeExpectedBytes: number;
   readonly peakActiveExpectedBytes: number;
   readonly currentNetworkBytesPerSec: number;
@@ -150,6 +156,8 @@ export interface NanitePbrTextureDiagnostics {
   readonly compressionMode: 'bc7-bc5' | 'rgba8' | 'ntc-sample' | 'ntc-decode' | 'svt';
   readonly gpuTextureBytes: number;
   readonly peakGpuTextureBytes: number;
+  readonly full4kGpuBytes: number;
+  readonly full4kDownloadBytes: number;
   readonly cpuMemoryBytes: number;
   readonly peakCpuMemoryBytes: number;
   readonly downloadedBytes: number;
@@ -192,6 +200,7 @@ const materialFields = new Set([
   'ntcByteLength',
   'svtTileUrlTemplate',
   'svtImageTileUrlTemplate',
+  'svtNtcTileUrlTemplate',
 ]);
 
 const mipFields = new Set(['mip', 'width', 'height', 'url', 'format', 'byteLength']);
@@ -428,6 +437,7 @@ export function readNanitePbrTextureManifest(value: unknown, baseUrl?: string): 
     };
     const svtTileUrlTemplate = parseSvtTemplate(m.svtTileUrlTemplate, 'svtTileUrlTemplate');
     const svtImageTileUrlTemplate = parseSvtTemplate(m.svtImageTileUrlTemplate, 'svtImageTileUrlTemplate');
+    const svtNtcTileUrlTemplate = parseSvtTemplate(m.svtNtcTileUrlTemplate, 'svtNtcTileUrlTemplate');
     return Object.freeze({
       materialName: m.materialName,
       ...(baseColorFactor === undefined ? {} : { baseColorFactor }),
@@ -443,6 +453,7 @@ export function readNanitePbrTextureManifest(value: unknown, baseUrl?: string): 
       ...(ntcByteLength === undefined ? {} : { ntcByteLength }),
       ...(svtTileUrlTemplate === undefined ? {} : { svtTileUrlTemplate }),
       ...(svtImageTileUrlTemplate === undefined ? {} : { svtImageTileUrlTemplate }),
+      ...(svtNtcTileUrlTemplate === undefined ? {} : { svtNtcTileUrlTemplate }),
     });
   });
   return Object.freeze({ version: 1, materials: Object.freeze(materials) });

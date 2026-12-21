@@ -162,6 +162,111 @@ function buildSvtTilePacket(ddsDir, prefix, mip, tx, ty) {
   return Buffer.concat([tDiff, tArm, tNor]);
 }
 
+const svtNtcCache = new Map();
+function getCachedNtcContainer(ntcDir, prefix) {
+  const key = `${ntcDir}|${prefix}`;
+  let entry = svtNtcCache.get(key);
+  if (entry === undefined) {
+    const filePath = path.join(ntcDir, `${prefix}.ntc`);
+    if (!fs.existsSync(filePath)) return undefined;
+    const buf = fs.readFileSync(filePath);
+    if (buf.byteLength < 40 || buf.readUInt32LE(0) !== 0x5845544e) return undefined;
+    const jsonOffset = Number(buf.readBigUInt64LE(8));
+    const jsonSize = Number(buf.readBigUInt64LE(16));
+    const binaryOffset = Number(buf.readBigUInt64LE(24));
+    let jsonEnd = jsonOffset + jsonSize;
+    while (jsonEnd > jsonOffset && buf[jsonEnd - 1] === 0) jsonEnd--;
+    const doc = JSON.parse(buf.subarray(jsonOffset, jsonEnd).toString('utf8'));
+    entry = { buf, doc, binaryOffset };
+    svtNtcCache.set(key, entry);
+  }
+  return entry;
+}
+
+function sliceWrappedLatentPatch(buf, viewStart, wL, hL, ox, oy, pw, ph) {
+  const out = Buffer.allocUnsafe(pw * ph * 2);
+  const srcStride = wL * 2;
+  const dstStride = pw * 2;
+  for (let dy = 0; dy < ph; dy++) {
+    const sy = (((oy + dy) % hL) + hL) % hL;
+    const srcRow = viewStart + sy * srcStride;
+    const dstRow = dy * dstStride;
+    let remaining = pw;
+    let curX = (((ox % wL) + wL) % wL);
+    let dstOff = dstRow;
+    while (remaining > 0) {
+      const span = Math.min(remaining, wL - curX);
+      const byteLen = span * 2;
+      buf.copy(out, dstOff, srcRow + curX * 2, srcRow + curX * 2 + byteLen);
+      dstOff += byteLen;
+      remaining -= span;
+      curX = 0;
+    }
+  }
+  return out;
+}
+
+function computeLatentPatchBounds(wC, hC, wL, hL, tx, ty) {
+  const scaleX = wL / wC;
+  const scaleY = hL / hC;
+  const ox = Math.floor((tx * 128 - 3.5) * scaleX - 0.5);
+  const ex = Math.floor((tx * 128 + 131.5) * scaleX - 0.5) + 1;
+  const oy = Math.floor((ty * 128 - 3.5) * scaleY - 0.5);
+  const ey = Math.floor((ty * 128 + 131.5) * scaleY - 0.5) + 1;
+  return {
+    ox,
+    oy,
+    pw: Math.min(wL, ex - ox + 1),
+    ph: Math.min(hL, ey - oy + 1),
+  };
+}
+
+// Slice ONLY the wrapped BGRA4 latent patch from latentMip[0] + latentMip[1] needed for one 136x136 SVT tile (~9.5 KB at 4K!).
+function buildSvtNtcTilePacket(ntcDir, prefix, mip, tx, ty) {
+  const container = getCachedNtcContainer(ntcDir, prefix);
+  if (!container) return undefined;
+  const { buf, doc, binaryOffset } = container;
+  const cm = doc.colorMips?.[mip];
+  if (!cm) return undefined;
+  const lmIdx0 = cm.latentMip;
+  const lm0 = doc.latents?.[lmIdx0];
+  const lm1 = doc.latents?.[lmIdx0 + 1];
+  if (!lm0 || !lm1) return undefined;
+  const wC = cm.width ?? Math.max(doc.width >> mip, 1);
+  const hC = cm.height ?? Math.max(doc.height >> mip, 1);
+  const numLayers = lm0.layerViews.length;
+  const b0 = computeLatentPatchBounds(wC, hC, lm0.width, lm0.height, tx, ty);
+  const b1 = computeLatentPatchBounds(wC, hC, lm1.width, lm1.height, tx, ty);
+
+  const header = Buffer.alloc(32);
+  header.writeUInt32LE(0x5043544e, 0); // 'NTCP'
+  header.writeUInt16LE(numLayers, 4);
+  header.writeUInt16LE(lmIdx0, 6);
+  header.writeInt32LE(b0.ox, 8);
+  header.writeInt32LE(b0.oy, 12);
+  header.writeUInt16LE(b0.pw, 16);
+  header.writeUInt16LE(b0.ph, 18);
+  header.writeInt32LE(b1.ox, 20);
+  header.writeInt32LE(b1.oy, 24);
+  header.writeUInt16LE(b1.pw, 28);
+  header.writeUInt16LE(b1.ph, 30);
+
+  const parts = [header];
+  for (let l = 0; l < numLayers; l++) {
+    const view = doc.views[lm0.layerViews[l]];
+    parts.push(
+      sliceWrappedLatentPatch(buf, binaryOffset + view.offset, lm0.width, lm0.height, b0.ox, b0.oy, b0.pw, b0.ph)
+    );
+  }
+  for (let l = 0; l < numLayers; l++) {
+    const view = doc.views[lm1.layerViews[l]];
+    parts.push(
+      sliceWrappedLatentPatch(buf, binaryOffset + view.offset, lm1.width, lm1.height, b1.ox, b1.oy, b1.pw, b1.ph)
+    );
+  }
+  return Buffer.concat(parts);
+}
+
 // Persistent lazy Python Pillow worker for on-the-fly 136x136 wrapped WebP SVT tile slicing (4px neighbor border).
 const WEBP_SLICER_PY = `
 import sys, os, io, json, struct
@@ -299,6 +404,7 @@ function buildFactoryManifest() {
           ? {
               ntcUrl: `/assets/factory/ntc/${s.prefix}.ntc`,
               ntcByteLength: fs.statSync(ntcPath).size,
+              svtNtcTileUrlTemplate: `/assets/factory/svt_tile?fmt=ntc&mat=${s.prefix}&mip={mip}&tx={tx}&ty={ty}`,
             }
           : {}),
         svtTileUrlTemplate: `/assets/factory/svt_tile?fmt=bc&mat=${s.prefix}&mip={mip}&tx={tx}&ty={ty}`,
@@ -510,6 +616,26 @@ function startAssetServer(port = 0) {
       ) {
         res.writeHead(400);
         res.end('Invalid SVT tile params');
+        return;
+      }
+      if (fmt === 'ntc') {
+        const ntcDir = isFactory ? path.join(FACTORY_RESULTS_DIR, 'ntc') : path.join(CAMERA_RESULTS_DIR, 'ntc');
+        const pkt = buildSvtNtcTilePacket(ntcDir, mat, mip, tx, ty);
+        if (!pkt) {
+          res.writeHead(404);
+          res.end('SVT ntc tile source missing');
+          return;
+        }
+        const sentBytes = sendBuffer(
+          res,
+          pkt,
+          'application/octet-stream',
+          'public, max-age=86400',
+          true,
+          req.headers.range
+        );
+        assetRequests++;
+        assetBytes += sentBytes;
         return;
       }
       if (fmt === 'webp') {

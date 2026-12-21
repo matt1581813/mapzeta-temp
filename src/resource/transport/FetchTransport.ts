@@ -8,6 +8,11 @@ import type {
 import { parseXml } from '../../shared/data/parseXml.js';
 
 const utf8Decoder = new TextDecoder();
+const PROGRESS_MIN_INTERVAL_MS = 80;
+const PROGRESS_MIN_BYTES_DELTA = 32768;
+
+/** Throttled HTTP streaming progress callback invoked as response chunks arrive. */
+export type FetchProgressCallback = (loadedBytes: number, totalBytes: number) => void;
 
 /** Sole native HTTP transport; scheduling, request sharing, retry and cache leases stay with their real owners. */
 export class FetchTransport {
@@ -26,18 +31,22 @@ export class FetchTransport {
    * @returns Actual decoded HTTP result without re-reading stable input fields.
    * @throws Actual native transport/decoder failure.
    */
-  static async requestPrepared(options: FetchRequest): Promise<unknown> {
-    return await executeFetchRequest(options);
+  static async requestPrepared(options: FetchRequest, onProgress?: FetchProgressCallback): Promise<unknown> {
+    return await executeFetchRequest(options, onProgress);
   }
 }
 
 /**
  * @internal
  * @param options Actual receiving boundary's checked request fields, including its native AbortSignal.
+ * @param onProgress Optional throttled byte-progress listener for streaming downloads.
  * @returns Native decoded body/metadata.
  * @throws Actual transport, cancellation or decoding failure; stable fields are not revalidated.
  */
-export async function executeFetchRequest(options: FetchRequest): Promise<unknown> {
+export async function executeFetchRequest(
+  options: FetchRequest,
+  onProgress?: FetchProgressCallback
+): Promise<unknown> {
   const init: RequestInit = { method: options.method, credentials: options.credentials };
   if (options.headers !== undefined) {
     init.headers = options.headers;
@@ -67,7 +76,7 @@ export async function executeFetchRequest(options: FetchRequest): Promise<unknow
   const body =
     head || empty || notModified
       ? undefined
-      : await _decode(response, options.responseType, options.overrideMimeType);
+      : await _decode(response, options.responseType, options.overrideMimeType, onProgress);
   if (!response.ok && !notModified) {
     throw new ResourceRequestError(response.status, body, headers);
   }
@@ -84,9 +93,66 @@ export async function executeFetchRequest(options: FetchRequest): Promise<unknow
 async function _decode(
   response: Response,
   type: ResourceResponseType,
-  overrideMimeType: string | undefined
+  overrideMimeType: string | undefined,
+  onProgress?: FetchProgressCallback
 ): Promise<unknown> {
-  const buffer = await response.arrayBuffer();
+  let buffer: ArrayBuffer;
+  if (onProgress !== undefined && response.body !== null && typeof response.body.getReader === 'function') {
+    const rawLen = Number(response.headers.get('content-length') ?? 0);
+    const totalBytes = Number.isFinite(rawLen) && rawLen > 0 ? Math.round(rawLen) : 0;
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let loaded = 0;
+    let lastReported = 0;
+    let lastReportMs = performance.now();
+    try {
+      for (;;) {
+        const step = await reader.read();
+        if (step.done) {
+          break;
+        }
+        const chunk = step.value;
+        if (chunk !== undefined && chunk.byteLength > 0) {
+          chunks.push(chunk);
+          loaded += chunk.byteLength;
+          const now = performance.now();
+          if (
+            loaded - lastReported >= PROGRESS_MIN_BYTES_DELTA ||
+            now - lastReportMs >= PROGRESS_MIN_INTERVAL_MS
+          ) {
+            lastReported = loaded;
+            lastReportMs = now;
+            onProgress(loaded, totalBytes);
+          }
+        }
+      }
+      if (loaded > lastReported) {
+        onProgress(loaded, totalBytes > 0 ? totalBytes : loaded);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    if (chunks.length === 0) {
+      buffer = new ArrayBuffer(0);
+    } else if (
+      chunks.length === 1 &&
+      chunks[0]!.byteOffset === 0 &&
+      chunks[0]!.byteLength === chunks[0]!.buffer.byteLength &&
+      chunks[0]!.buffer instanceof ArrayBuffer
+    ) {
+      buffer = chunks[0]!.buffer;
+    } else {
+      const merged = new Uint8Array(loaded);
+      let offset = 0;
+      for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      buffer = merged.buffer;
+    }
+  } else {
+    buffer = await response.arrayBuffer();
+  }
   if (type === 'weather-volume' && response.ok) {
     return decodeWeatherVolume(buffer);
   }

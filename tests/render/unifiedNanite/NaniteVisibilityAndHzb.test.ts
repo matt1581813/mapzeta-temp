@@ -13,6 +13,7 @@ import { NanitePagePool } from '../../../src/render/features/virtualGeometry/uni
 import { NaniteCullPipeline } from '../../../src/render/features/virtualGeometry/unified/NaniteCullPipeline.js';
 import { NaniteFeatureStylePool } from '../../../src/render/features/virtualGeometry/unified/NaniteFeatureStylePool.js';
 import { NaniteVisibilityPass } from '../../../src/render/features/virtualGeometry/unified/NaniteVisibilityPass.js';
+import hzbSampleCode from '../../../src/render/features/virtualGeometry/unified/shaders/naniteHzbSample.wgsl';
 import {
   computeHzbPyramidPlan,
   computeNodeCullGroupCount,
@@ -732,4 +733,53 @@ test('TileGpuResidency honors dynamic retireDelayMs callback across pool waterma
   assert.equal(destroyed, 1);
   assert.equal(residency.resident, undefined);
   await residency.destroy();
+});
+
+test('naniteHzbSample avoids clamped uvMin/uvMax initializers and skips off-viewport Post-Pass border occlusion (P2-1)', async (t) => {
+  assert.equal(
+    hzbSampleCode.includes('var uvMin = vec2f(1.0);'),
+    false,
+    'uvMin must not clamp off-screen >1.0 coordinates down to 1.0'
+  );
+  assert.equal(
+    hzbSampleCode.includes('var uvMax = vec2f(0.0);'),
+    false,
+    'uvMax must not clamp off-screen <0.0 coordinates up to 0.0'
+  );
+  const minMatches = hzbSampleCode.match(/var uvMin = vec2f\(1e30\);/g) ?? [];
+  const maxMatches = hzbSampleCode.match(/var uvMax = vec2f\(-1e30\);/g) ?? [];
+  const guardMatches =
+    hzbSampleCode.match(/return vec2u\(select\(0u, 1u, checkViewport\), 0u\);/g) ?? [];
+  assert.equal(minMatches.length, 2, 'both standard and exploded HZB helpers must use unclamped uvMin');
+  assert.equal(maxMatches.length, 2, 'both standard and exploded HZB helpers must use unclamped uvMax');
+  assert.equal(
+    guardMatches.length,
+    2,
+    'both HZB helpers must early-out without border texel occlusion when rect misses [0, 1]^2'
+  );
+
+  const n = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 64 },
+    maxBufferSize: 128 * 1024 * 1024,
+  });
+  t.after(n.close);
+  const compiledCodes: string[] = [];
+  const origCreateModule = n.backend.device.createShaderModule.bind(n.backend.device);
+  n.backend.device.createShaderModule = ((desc: GPUShaderModuleDescriptor) => {
+    compiledCodes.push(desc.code);
+    return origCreateModule(desc);
+  }) as GPUDevice['createShaderModule'];
+
+  const cull = await NaniteCullPipeline.create(n.backend, {
+    maxBanks: 2,
+    initialVisibleCapacity: 16,
+  });
+  const hzbIncludedShaders = compiledCodes.filter((c) => c.includes('fn testBoxClipAndHzb('));
+  assert.ok(hzbIncludedShaders.length >= 3, 'instance, node, and cluster cull modules must include updated HZB helper');
+  for (const code of hzbIncludedShaders) {
+    assert.equal(code.includes('var uvMin = vec2f(1e30);'), true);
+    assert.equal(code.includes('return vec2u(select(0u, 1u, checkViewport), 0u);'), true);
+  }
+  cull.destroy();
+  assert.equal(n.stats().backingCount, 0);
 });
