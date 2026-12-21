@@ -6,10 +6,12 @@ import type {
   WeatherSnapshot,
   WeatherTransitionOptions,
 } from '../../../shared/weather/WeatherTypes.js';
-import {
-  disabledWeather,
-  validateWeatherPipeline,
-} from '../../../shared/weather/WeatherConfiguration.js';
+import { disabledWeather } from '../../../shared/weather/WeatherConfiguration.js';
+import { validateCloudPipeline } from '../../../shared/volume/Clouds.js';
+import type { CloudConfiguration } from '../../../shared/volume/Clouds.js';
+import { CloudEnvironment } from '../volume/clouds/CloudEnvironment.js';
+import type { CloudEnvironmentGeneration } from '../volume/clouds/CloudEnvironment.js';
+import { CloudTemporalPlugin } from '../temporalReconstruction/clouds/CloudTemporalPlugin.js';
 import type { SceneWindHub } from '../wind/SceneWindHub.js';
 import { buildHubEnuRelativeViewProjection, WindSlice2DPass } from '../wind/visualization/WindSlice2DPass.js';
 import { WindStreamlinePass } from '../wind/visualization/WindStreamlinePass.js';
@@ -70,6 +72,9 @@ import { sceneTaaStrategy } from '../temporalReconstruction/TemporalDisplayResol
 
 interface Record {
   volumes: readonly HomogeneousVolumeConfiguration[];
+  clouds: CloudConfiguration;
+  readonly cloudConfigBox: { value: CloudConfiguration };
+  readonly cloudGeneration: CloudEnvironmentGeneration | undefined;
   readonly temporal: TemporalSceneHistoryEntry | undefined;
   aaConfiguration: AntiAliasingSnapshot;
   aaRevision: number;
@@ -169,6 +174,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
   private _announcedHdrRevision = -1;
   private _announcedActiveHdr: number | undefined;
   private readonly _bodies: CelestialEnvironment;
+  private readonly _clouds: CloudEnvironment;
   private _globe: GlobeSurface | undefined;
   private readonly _emission = new Cartesian3();
   private readonly _light = {
@@ -237,6 +243,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
     this._onHdrState = options.onHdrState;
     this._onAntiAliasingState = options.onAntiAliasingState;
     this._bodies = new CelestialEnvironment(options.backend, options.resources, this._onBodiesChanged);
+    this._clouds = new CloudEnvironment(options.backend, options.resources);
     this._display = {
       revision: 0,
       lightRevision: 0,
@@ -293,7 +300,11 @@ export class NaturalEnvironment implements SceneFrameEffect {
       next.enabled,
       this._aaConfiguration.getSnapshot().mode
     );
-    validateWeatherPipeline(this._configuration.getSnapshot(), next.enabled);
+    validateCloudPipeline(
+      this._configuration.getSnapshot(),
+      next.enabled,
+      this._aaConfiguration.getSnapshot().mode
+    );
     // Derive UE controls once at the receiving boundary, before requested or
     // current state changes. Structural sharing keeps exposure-only LUT data.
     if (next.enabled && next.pipeline === 'unreal') {
@@ -355,6 +366,11 @@ export class NaturalEnvironment implements SceneFrameEffect {
       this._hdrConfiguration.getSnapshot().enabled,
       next.mode
     );
+    validateCloudPipeline(
+      this._configuration.getSnapshot(),
+      this._hdrConfiguration.getSnapshot().enabled,
+      next.mode
+    );
     this._aaConfigured = true;
     const retry = this._aaError !== undefined;
     if (!this._aaConfiguration.adopt(next) && !retry) {
@@ -407,6 +423,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
       current.geometry.history.invalidate('camera-cut');
       current.geometry.jitter.reset();
     }
+    this._current?.hdr?.invalidateTemporalLayer('camera-cut');
   }
   /** Complete public replacement at Worker ingress. Numeric edits preserve prepared programs and physical generations.
    * @param value New environment data; normalization/derivation occurs here, outside frame execution.
@@ -483,6 +500,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
     const previousLayout = this._configuration.bodyLayoutKey;
     const previousBloom = this._configuration.bloomEnabled;
     const previousVolumes = this._configuration.getSnapshot().volumes.length > 0;
+    const previousClouds = previousConfiguration.clouds;
     const changed = this._configuration.updateCaptured(next, this._admitEnvironmentExposure);
     if (!changed && transition === undefined) {
       return this.snapshot();
@@ -518,8 +536,11 @@ export class NaturalEnvironment implements SceneFrameEffect {
       }
     }
     const resolved = this._configuration.getResolved();
+    const clouds = configuration.clouds;
+    const cloudsEnabledChanged = previousClouds.enabled !== clouds.enabled;
     const structural =
       weatherPipelineChanged ||
+      cloudsEnabledChanged ||
       previousVolumes !== this._configuration.getSnapshot().volumes.length > 0 ||
       previous.enabled !== resolved.enabled ||
       (resolved.enabled && previous.mediumKey !== resolved.mediumKey) ||
@@ -558,10 +579,35 @@ export class NaturalEnvironment implements SceneFrameEffect {
       this._seenMediumGeneration = undefined;
     }
     const volumes = this._configuration.getSnapshot().volumes;
+    const cloudContentChanged =
+      !cloudsEnabledChanged &&
+      clouds.enabled &&
+      JSON.stringify(previousClouds) !== JSON.stringify(clouds);
+    const physicalLightChanged =
+      JSON.stringify(previousConfiguration.light) !== JSON.stringify(configuration.light) ||
+      JSON.stringify(previousConfiguration.sun) !== JSON.stringify(configuration.sun) ||
+      JSON.stringify(previousConfiguration.moon) !== JSON.stringify(configuration.moon) ||
+      previousConfiguration.naturalLighting.moonEnabled !== configuration.naturalLighting.moonEnabled ||
+      previousConfiguration.naturalLighting.moonIlluminanceLux !==
+        configuration.naturalLighting.moonIlluminanceLux ||
+      previousConfiguration.naturalLighting.moonColor.red !== configuration.naturalLighting.moonColor.red ||
+      previousConfiguration.naturalLighting.moonColor.green !== configuration.naturalLighting.moonColor.green ||
+      previousConfiguration.naturalLighting.moonColor.blue !== configuration.naturalLighting.moonColor.blue ||
+      JSON.stringify(previousConfiguration.naturalLighting.moonDirectionWC) !==
+        JSON.stringify(configuration.naturalLighting.moonDirectionWC);
     for (const record of [this._current, this._ready, this._resizeReady?.record]) {
       if (record !== undefined && record.volumes.length > 0 === volumes.length > 0) {
         record.volumes = volumes;
         record.hdr?.configureVolumes(volumes);
+      }
+      if (record !== undefined && (record.cloudGeneration !== undefined) === clouds.enabled) {
+        record.clouds = clouds;
+        record.cloudConfigBox.value = clouds;
+        if (cloudContentChanged) {
+          record.hdr?.invalidateTemporalLayer('cloud-content');
+        } else if (physicalLightChanged) {
+          record.hdr?.invalidateTemporalLayer('light-configuration');
+        }
       }
     }
     this._syncRecordExposure();
@@ -791,6 +837,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
     this._display.moonExposureMultiplier = this._bodies.moonExposureMultiplier;
     this._medium?.beginFrame(this._acquire);
     this._medium?.encode(encoder);
+    this._clouds.beginFrame(encoder);
     if (frame !== undefined) {
       frame.bodies.beginFrame();
       if (frame.view !== undefined) {
@@ -944,6 +991,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
     }
     const accepted = this._backend.frameSubmissionSerial !== this._frameStart;
     this._windHub?.settle(accepted);
+    this._clouds.endFrame(accepted);
     const frame = this._frameRecord;
     this._frameStart = undefined;
     this._frameRecord = undefined;
@@ -967,6 +1015,8 @@ export class NaturalEnvironment implements SceneFrameEffect {
       frame.bodies.layout === this._configuration.bodyLayoutKey &&
       frame.bloomRequested === this._configuration.bloomEnabled &&
       frame.volumes === this._configuration.getSnapshot().volumes &&
+      frame.clouds === this._configuration.getSnapshot().clouds &&
+      (frame.cloudGeneration !== undefined) === this._configuration.getSnapshot().clouds.enabled &&
       frame.resolved.enabled === this._configuration.getResolved().enabled &&
       frame.resolved.mediumKey === this._configuration.getResolved().mediumKey
     ) {
@@ -1054,16 +1104,29 @@ export class NaturalEnvironment implements SceneFrameEffect {
         return undefined;
       }
       const current = this._current;
-      const record = await this._buildRecord(
-        current.resolved,
-        current.view,
-        surface.width,
-        surface.height,
-        surface.depth,
-        current.bodies.layout,
-        current.bloomRequested,
-        controller.signal
-      );
+      const retainedCloudGen = current.cloudGeneration;
+      if (retainedCloudGen !== undefined) {
+        this._clouds.retain(retainedCloudGen);
+      }
+      let record: Record;
+      try {
+        record = await this._buildRecord(
+          current.resolved,
+          current.view,
+          surface.width,
+          surface.height,
+          surface.depth,
+          current.bodies.layout,
+          current.bloomRequested,
+          retainedCloudGen,
+          controller.signal
+        );
+      } catch (error) {
+        if (retainedCloudGen !== undefined) {
+          this._clouds.release(retainedCloudGen);
+        }
+        throw error;
+      }
       try {
         this._check(epoch, controller.signal);
       } catch (error) {
@@ -1163,6 +1226,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
     }
     this._temporal?.destroy();
     this._bodies.destroy();
+    this._clouds.destroy();
     this._windSlicePass?.destroy();
     this._windSlicePass = undefined;
     this._windStreamlinePass?.destroy();
@@ -1261,6 +1325,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
     const active = medium?.scheduler.active;
     const layout = this._configuration.bodyLayoutKey;
     const bloomRequested = this._configuration.bloomEnabled;
+    const cloudsRequested = this._configuration.getSnapshot().clouds.enabled;
     if (resolved.enabled && (active === undefined || active.resolved.mediumKey !== resolved.mediumKey)) {
       return;
     }
@@ -1294,6 +1359,8 @@ export class NaturalEnvironment implements SceneFrameEffect {
           (resolved.enabled || layout !== 0 || (this._imageryComposition && !this._linearSdrRequested))) &&
       this._current.bodies.layout === layout &&
       this._current.bloomRequested === bloomRequested &&
+      (this._current.cloudGeneration !== undefined) === cloudsRequested &&
+      (!cloudsRequested || this._current.cloudGeneration?.atmosphereGeneration === active!.generation) &&
       (!resolved.enabled || this._current.view?.outputs[0]?.generation === active!.generation) &&
       this._current.source.width === this._backend.width &&
       this._current.source.height === this._backend.height
@@ -1312,8 +1379,16 @@ export class NaturalEnvironment implements SceneFrameEffect {
           signal,
         })
       : undefined;
+    let cloudGeneration: CloudEnvironmentGeneration | undefined;
     let record: Record | undefined;
     try {
+      this._check(pending.epoch, signal);
+      if (cloudsRequested) {
+        cloudGeneration = await this._clouds.prepare(medium!, signal);
+        if (cloudGeneration === undefined) {
+          return;
+        }
+      }
       this._check(pending.epoch, signal);
       record = await this._buildRecord(
         resolved,
@@ -1323,6 +1398,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
         depth,
         layout,
         bloomRequested,
+        cloudGeneration,
         signal
       );
       this._check(pending.epoch, signal);
@@ -1333,8 +1409,13 @@ export class NaturalEnvironment implements SceneFrameEffect {
     } finally {
       if (record !== undefined) {
         this._releaseRecord(record, true);
-      } else if (this._ready?.view !== view) {
-        view?.destroy();
+      } else {
+        if (cloudGeneration !== undefined && this._ready?.cloudGeneration !== cloudGeneration) {
+          this._clouds.release(cloudGeneration);
+        }
+        if (this._ready?.view !== view) {
+          view?.destroy();
+        }
       }
       // Failed/cancelled first preparation has no published depth reader to retain this borrow.
       if (this._ready === undefined && this._current?.depth === undefined) {
@@ -1353,6 +1434,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
     depth: SceneDepthSnapshot | undefined,
     layout: number,
     bloomRequested: boolean,
+    cloudGeneration: CloudEnvironmentGeneration | undefined,
     signal: AbortSignal
   ): Promise<Record> {
     const target = new SceneColorTarget(this._backend);
@@ -1442,7 +1524,18 @@ export class NaturalEnvironment implements SceneFrameEffect {
         bloom = new SunBloomRenderer(this._backend, transmission?.sun ?? bodies.sun!, signal);
         await bloom.prepare();
       }
+      const cloudConfigBox = { value: this._configuration.getSnapshot().clouds };
       if (settings.configuration.enabled || physical) {
+        const temporalLayer =
+          cloudGeneration !== undefined && view !== undefined
+            ? new CloudTemporalPlugin({
+                generation: cloudGeneration,
+                atmosphereView: view,
+                resolved,
+                getConfiguration: () => cloudConfigBox.value,
+                getSimTimeSec: () => this._scene.timestamp * 0.001,
+              })
+            : undefined;
         hdr = await HdrScenePasses.create({
           backend: this._backend,
           pipeline: this._postProcess,
@@ -1457,6 +1550,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
           physical,
           signal,
           volumes,
+          temporalLayer,
           temporal:
             temporal === undefined
               ? undefined
@@ -1512,9 +1606,14 @@ export class NaturalEnvironment implements SceneFrameEffect {
         );
       }
       const latestVolumes = this._configuration.getSnapshot().volumes;
+      const latestClouds = this._configuration.getSnapshot().clouds;
+      cloudConfigBox.value = latestClouds;
       hdr?.configureVolumes(latestVolumes);
       const record: Record = {
         volumes: latestVolumes,
+        clouds: latestClouds,
+        cloudConfigBox,
+        cloudGeneration,
         temporal,
         aaConfiguration,
         aaRevision,
@@ -1848,6 +1947,8 @@ export class NaturalEnvironment implements SceneFrameEffect {
     return current !== undefined &&
       current.activeRevision === this._configuration.revision &&
       current.volumes === this._configuration.getSnapshot().volumes &&
+      current.clouds === this._configuration.getSnapshot().clouds &&
+      (current.cloudGeneration !== undefined) === this._configuration.getSnapshot().clouds.enabled &&
       current.bodies.layout === this._configuration.bodyLayoutKey &&
       current.bloomRequested === this._configuration.bloomEnabled &&
       current.resolved.enabled === resolved.enabled &&
@@ -1911,7 +2012,11 @@ export class NaturalEnvironment implements SceneFrameEffect {
       this._hdrConfiguration.getSnapshot().enabled,
       this._aaConfiguration.getSnapshot().mode
     );
-    validateWeatherPipeline(snapshot, this._hdrConfiguration.getSnapshot().enabled);
+    validateCloudPipeline(
+      snapshot,
+      this._hdrConfiguration.getSnapshot().enabled,
+      this._aaConfiguration.getSnapshot().mode
+    );
     const requested = this._hdrSettings.getSnapshot().unreal
       ? this._unrealSettings!.snapshot.globalExposure
       : undefined;
@@ -2066,6 +2171,9 @@ export class NaturalEnvironment implements SceneFrameEffect {
     record.sdrTemporal?.destroy();
     record.sdrCompositeTarget?.destroy();
     record.hdr?.destroy();
+    if (record.cloudGeneration !== undefined) {
+      this._clouds.release(record.cloudGeneration);
+    }
     record.composite?.destroy();
     record.celestialComposite?.destroy();
     record.bloom?.destroy();

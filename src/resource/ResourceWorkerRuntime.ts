@@ -72,6 +72,13 @@ import type {
   WeatherExchangeEndpoint,
 } from '../shared/wind/WeatherExchangeProtocol.js';
 import { WeatherExchangeLoader } from './loaders/wind/WeatherExchangeLoader.js';
+import {
+  collectCloudAssetsTransferables,
+  readCloudAssetsRequest,
+  type CloudAssetsRequest,
+  type CloudAssetsResult,
+} from '../shared/volume/CloudNoise.js';
+import { CloudAssetsLoader } from './loaders/CloudAssetsLoader.js';
 
 /** Native Worker lifetime/error boundary; no renderer or main-thread resource implementation is substituted. */
 export interface ResourceWorkerHost {
@@ -157,9 +164,16 @@ interface WeatherExchangeJob {
   readonly options: WeatherExchangeDecodeRequest;
   readonly controller: AbortController;
 }
+interface CloudAssetsJob {
+  readonly id: number;
+  readonly operation: 'cloudAssets';
+  readonly options: CloudAssetsRequest;
+  readonly controller: AbortController;
+}
 type Job =
   | MzttJob
   | WeatherExchangeJob
+  | CloudAssetsJob
   | {
       readonly id: number;
       readonly operation: 'mzttFine';
@@ -197,6 +211,7 @@ export class ResourceWorkerRuntime {
   private readonly _mzttRoutes = new WeakMap<ArrayBuffer, NativeRootCatalog>();
   private readonly _terrainRgb = new TerrainRgbMeshLoader();
   private readonly _weatherExchange = new WeatherExchangeLoader();
+  private readonly _cloudAssets = new CloudAssetsLoader();
   private readonly _nativePages: NativePageStore;
   private readonly _rigidBody: RigidBodySessionManager;
 
@@ -431,6 +446,13 @@ export class ResourceWorkerRuntime {
             options: readWeatherExchangeRequest(command.options),
             controller,
           };
+        } else if (command.operation === 'cloudAssets') {
+          job = {
+            id: command.id,
+            operation: 'cloudAssets',
+            options: readCloudAssetsRequest(command.options),
+            controller,
+          };
         } else {
           let request: FetchRequest;
           let bitmap: BitmapOptions | undefined;
@@ -522,6 +544,8 @@ export class ResourceWorkerRuntime {
         value = await this._executeCache(job);
       } else if (job.operation === 'weatherExchange') {
         value = await this._weatherExchange.execute(job.options, job.controller.signal);
+      } else if (job.operation === 'cloudAssets') {
+        value = this._cloudAssets.execute(job.options, job.controller.signal);
       } else {
         value = await executeFetchRequest(job.request);
       }
@@ -646,7 +670,9 @@ export class ResourceWorkerRuntime {
                                     ? _fillTransfers(value as TerrainMeshData)
                                     : job.operation === 'weatherExchange'
                                       ? collectWeatherExchangeTransferables(value as WeatherExchangeEndpoint)
-                                      : job.operation === 'image'
+                                      : job.operation === 'cloudAssets'
+                                        ? collectCloudAssetsTransferables(value as CloudAssetsResult)
+                                        : job.operation === 'image'
                                         ? [value as ImageBitmap]
                                         : body instanceof ArrayBuffer
                                           ? [body]

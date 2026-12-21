@@ -14,6 +14,7 @@ import { readTerrainFillResult } from '../data/TerrainFillRequest.js';
 import { readMeshoptGeometryResult } from '../data/MeshoptGeometry.js';
 import { readMeshoptGpuGeometryData } from '../data/MeshoptGpuGeometry.js';
 import { readWeatherExchangeEndpoint } from '../wind/WeatherExchangeProtocol.js';
+import { readCloudAssetsResult } from '../volume/CloudNoise.js';
 
 /** Version 25 adds shared Resource-Worker `MZWX v1` weather decoding (`weatherExchange`). */
 export const RESOURCE_PROTOCOL_VERSION = 25;
@@ -93,7 +94,8 @@ export type ResourceOperationKind =
   | 'mzttFine'
   | 'meshoptGeometry'
   | 'meshoptGpuGeometry'
-  | 'weatherExchange';
+  | 'weatherExchange'
+  | 'cloudAssets';
 export type ResourceCommand =
   | (CacheNotice & { readonly version: typeof RESOURCE_PROTOCOL_VERSION })
   | (RigidBodyCommand & { readonly version: typeof RESOURCE_PROTOCOL_VERSION })
@@ -218,7 +220,8 @@ export function readResourceCommand(value: unknown): ResourceCommand {
     raw.operation !== 'mzttFine' &&
     raw.operation !== 'meshoptGeometry' &&
     raw.operation !== 'meshoptGpuGeometry' &&
-    raw.operation !== 'weatherExchange'
+    raw.operation !== 'weatherExchange' &&
+    raw.operation !== 'cloudAssets'
   ) {
     throw new TypeError('Unsupported resource operation.');
   }
@@ -274,7 +277,8 @@ export function readResourceReply(value: unknown): ResourceReply {
       raw.operation !== 'mzttFine' &&
       raw.operation !== 'meshoptGeometry' &&
       raw.operation !== 'meshoptGpuGeometry' &&
-      raw.operation !== 'weatherExchange') ||
+      raw.operation !== 'weatherExchange' &&
+      raw.operation !== 'cloudAssets') ||
     typeof raw.success !== 'boolean'
   ) {
     throw new TypeError('Malformed resource result.');
@@ -321,7 +325,9 @@ export function readResourceReply(value: unknown): ResourceReply {
                           ? readTerrainFillResult(raw.result)
                           : raw.operation === 'weatherExchange'
                             ? readWeatherExchangeEndpoint(raw.result)
-                            : raw.result;
+                            : raw.operation === 'cloudAssets'
+                              ? readCloudAssetsResult(raw.result)
+                              : raw.result;
     return {
       type: 'result',
       version: RESOURCE_PROTOCOL_VERSION,

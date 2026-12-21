@@ -1,17 +1,17 @@
 /// <reference lib="webworker" />
 import {
-  defaultLocalCloudSettings,
-  localCloudPresets,
-  normalizeLocalCloudSettings,
-  type LocalCloudPresetId,
-  type LocalCloudSettings,
-} from '../../src/render/features/volume/localClouds/LocalCloudSettings.js';
+  defaultCloudParameters as defaultLocalCloudSettings,
+  cloudPresets as localCloudPresets,
+  normalizeCloudParameters as normalizeLocalCloudSettings,
+  type CloudPresetId as LocalCloudPresetId,
+  type CloudParameters as LocalCloudSettings,
+} from '../../src/shared/volume/Clouds.js';
 import {
   LocalCloudRenderer,
   type LocalCloudCameraFrame,
   type LocalCloudLightFrame,
   type LocalCloudTiming,
-} from '../../src/render/features/volume/localClouds/LocalCloudRenderer.js';
+} from '../../src/render/features/volume/clouds/CloudLabRenderer.js';
 
 export interface LabCameraSpec {
   readonly altitude: number;

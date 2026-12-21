@@ -1,4 +1,5 @@
 import { HomogeneousVolumePass } from '../../volume/HomogeneousVolumePass.js';
+import { CloudHdrCompositePass } from '../../volume/clouds/CloudHdrCompositePass.js';
 import type { HomogeneousVolumeConfiguration } from '../../../../shared/volume/HomogeneousVolume.js';
 import type { NaturalLightSnapshot } from '../../environment/lighting/NaturalLightingState.js';
 import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
@@ -29,6 +30,10 @@ import type {
 import type { TemporalGeometry } from '../../temporalReconstruction/TemporalGeometry.js';
 import type { TemporalFrameState } from '../../temporalReconstruction/TemporalFrameState.js';
 import type { TemporalResolveConfiguration } from '../../temporalReconstruction/TemporalResolveParameters.js';
+import type {
+  PreparedTemporalLayer,
+  TemporalLayerPlugin,
+} from '../../temporalReconstruction/TemporalLayerPlugin.js';
 import type { FrameView } from '../../../pipeline/contracts/FrameView.js';
 import type { PostProcessResource, PostProcessStage } from '../PostProcessTypes.js';
 
@@ -46,6 +51,7 @@ export interface HdrScenePassOptions {
   readonly physical?: boolean;
   readonly signal: AbortSignal;
   readonly volumes?: readonly HomogeneousVolumeConfiguration[];
+  readonly temporalLayer?: TemporalLayerPlugin | undefined;
   readonly temporal?:
     | {
         readonly geometry: TemporalGeometry;
@@ -61,6 +67,10 @@ export class HdrScenePasses {
   private _volume: HomogeneousVolumePass | undefined;
   private _volumeTarget: SceneColorSnapshot | undefined;
   private _volumeExposure = 1;
+  private _temporalLayer: PreparedTemporalLayer | undefined;
+  private _layerComposite: CloudHdrCompositePass | undefined;
+  private _layerTarget: SceneColorSnapshot | undefined;
+  private _layerExposure = 1;
   private _light: NaturalLightSnapshot | undefined;
   settings: CesiumHdrSettingsSnapshot;
   private _plan: PostProcessPlan | undefined;
@@ -126,6 +136,8 @@ export class HdrScenePasses {
     this._surfaceExposure = surface;
     this._storageCompensation = compensation;
     this._volumeExposure = source;
+    this._layerExposure = source;
+    this._temporalLayer?.setExposure(source);
     this._common?.setPreparedExposure(surface ?? source, sun, moon);
     this._bloomCommon?.setPreparedExposure(surface ?? source, sun, moon);
   }
@@ -168,6 +180,10 @@ export class HdrScenePasses {
   configureVolumes(volumes: readonly HomogeneousVolumeConfiguration[]): void {
     this._volume?.configure(volumes);
   }
+  /** Invalidate any independent temporal layer history (e.g. camera cut, light or content edit). */
+  invalidateTemporalLayer(reason: string): void {
+    this._temporalLayer?.invalidate(reason);
+  }
   /** Encode the prepared composite/display plan inside Backend's current effect/abort boundary.
    * Modification:Codex,2026-11-09;TAA writes its unchanged linear histories and final display in the same MRT pass.
    * @param encoder Existing sole Scene encoder.
@@ -187,7 +203,7 @@ export class HdrScenePasses {
     bloom: boolean,
     raster?: FrameView,
     light?: NaturalLightSnapshot,
-    _displayView = raster
+    displayView = raster
   ): void {
     this._light = light;
     this._viewFrame = frame;
@@ -196,6 +212,16 @@ export class HdrScenePasses {
     this._raster = raster;
     this._bloom = bloom;
     this._role = this.options.temporal?.geometry.history.readIndex ?? 0;
+    if (this._temporalLayer !== undefined && displayView !== undefined && raster !== undefined) {
+      const uv = this.options.temporal?.geometry.jitter.uv;
+      this._temporalLayer.beginFrame({
+        displayView,
+        rasterView: raster,
+        atmosphereFrame: frame,
+        light,
+        jitterUv: uv === undefined ? undefined : [uv[0]!, uv[1]!],
+      });
+    }
     this.options.pipeline.beginFrame(
       this._role === 0 ? this._plan : this._alternatePlan,
       encoder,
@@ -219,6 +245,7 @@ export class HdrScenePasses {
   endFrame(accepted: boolean): void {
     if (!this._captured) {
       this.options.temporal?.state.settleFrame(false);
+      this._temporalLayer?.settleFrame(false);
       return;
     }
     this._captured = false;
@@ -230,6 +257,10 @@ export class HdrScenePasses {
     this._unrealDisplay?.destroy();
     this._alternateDisplay?.destroy();
     this._display?.destroy();
+    this._layerComposite?.destroy();
+    this._layerComposite = undefined;
+    this._temporalLayer?.destroy();
+    this._temporalLayer = undefined;
     this._volume?.destroy();
     this._atmosphere?.destroy();
     this._common?.destroy();
@@ -269,6 +300,15 @@ export class HdrScenePasses {
       this.settings
     );
   };
+  private readonly _encodeTemporalLayer = (encoder: GPUCommandEncoder): void => {
+    this._temporalLayer!.encode(encoder);
+  };
+  private readonly _settleTemporalLayer = (accepted: boolean): void => {
+    this._temporalLayer?.settleFrame(accepted);
+  };
+  private readonly _encodeLayerComposite = (encoder: GPUCommandEncoder): void => {
+    this._layerComposite!.encode(encoder, this._layerTarget!.view);
+  };
   private readonly _encodeDisplay = (encoder: GPUCommandEncoder): void => {
     const temporal = this.options.temporal;
     if (temporal !== undefined) {
@@ -300,6 +340,12 @@ export class HdrScenePasses {
     const presentation = o.backend.format as 'bgra8unorm' | 'rgba8unorm';
     const temporal = o.temporal;
     // 仅准备当前真实消费者。水面反射/折射、GI/SSR 去噪应先向着色供信号；云独立重建及透明多层另定合成合同。
+    const layerPlugin = o.temporalLayer;
+    const layerDecl = layerPlugin?.declareGraph({
+      width: source.width,
+      height: source.height,
+      coverageFormat: source.format,
+    });
     const reconstruction = temporal?.strategy.prepare(
       temporal.geometry,
       temporal.state,
@@ -309,11 +355,13 @@ export class HdrScenePasses {
     const temporalStage = reconstruction?.createStage(
       o.settings.unreal ? 'unreal' : 'cesium',
       this._encodeDisplay,
-      false,
+      layerDecl?.displayReads ?? false,
       'commonHdr'
     );
     const hasVolumes = (o.volumes?.length ?? 0) > 0;
-    const displayInput = hasVolumes ? 'volumeHdr' : 'commonHdr';
+    const hasLayerComposite = layerDecl !== undefined && temporal === undefined;
+    const preLayerInput = hasVolumes ? 'volumeHdr' : 'commonHdr';
+    const displayInput = hasLayerComposite ? 'layerHdr' : preLayerInput;
     for (const role of (temporal === undefined ? [0] : [0, 1]) as (0 | 1)[]) {
       const resources: PostProcessResource[] = [
         {
@@ -395,6 +443,43 @@ export class HdrScenePasses {
           encode: this._encodeVolume,
         });
       }
+      if (layerDecl !== undefined) {
+        resources.push(...layerDecl.resources);
+        stages.push({
+          contract: layerDecl.stageContract,
+          encode: this._encodeTemporalLayer,
+          settleFrame: this._settleTemporalLayer,
+        });
+        if (hasLayerComposite) {
+          resources.push({
+            id: 'layerHdr',
+            resourceType: 'texture',
+            lifetime: 'transient',
+            descriptor: {
+              domain: 'scene-linear',
+              resolution: 'internal',
+              width: source.width,
+              height: source.height,
+              format: 'rgba32float',
+            },
+          });
+          stages.push({
+            contract: new PostProcessStageContract({
+              name: 'Temporal layer linear HDR composite',
+              phase: 'hdr-before-temporal',
+              colorInput: preLayerInput,
+              colorOutput: 'layerHdr',
+              inputDomain: 'scene-linear',
+              outputDomain: 'scene-linear',
+              inputResolution: 'internal',
+              outputResolution: 'internal',
+              reads: [preLayerInput, ...layerDecl.displayReads],
+              writes: ['layerHdr'],
+            }),
+            encode: this._encodeLayerComposite,
+          });
+        }
+      }
       if (reconstruction !== undefined) {
         resources.push(...reconstruction.resources[role]);
         stages.push(temporalStage!);
@@ -420,12 +505,25 @@ export class HdrScenePasses {
         if (hasVolumes) {
           this._volumeTarget = plan.targets.get('volumeHdr')!;
         }
+        if (hasLayerComposite) {
+          this._layerTarget = plan.targets.get('layerHdr')!;
+        }
       } else {
         this._alternatePlan = plan;
       }
     }
     // Both roles share the allocated commonHdr target and borrow scene depth. Only drawing needs the HDR pixels.
-    await this._prepareCommonHdr();
+    const [, preparedLayer] = await Promise.all([
+      this._prepareCommonHdr(),
+      layerPlugin?.prepare({
+        backend: o.backend,
+        coverage: source,
+        depth: o.depth,
+        signal: o.signal,
+      }),
+    ]);
+    this._temporalLayer = preparedLayer;
+    this._temporalLayer?.setExposure(this._layerExposure);
     if (hasVolumes) {
       this._volume = new HomogeneousVolumePass(
         o.backend,
@@ -437,10 +535,19 @@ export class HdrScenePasses {
       );
       await this._volume.prepare();
     }
-    const first = reconstruction?.outputs[0].color ?? this._volumeTarget ?? this._target!;
+    if (hasLayerComposite) {
+      this._layerComposite = new CloudHdrCompositePass(
+        o.backend,
+        (this._volumeTarget ?? this._target!).view,
+        this._temporalLayer!.displayInput,
+        o.signal
+      );
+      await this._layerComposite.prepare();
+    }
+    const first = reconstruction?.outputs[0].color ?? this._layerTarget ?? this._volumeTarget ?? this._target!;
     const alternate = reconstruction?.outputs[1].color;
     // Codex,2026-11-09:fixed roles borrow original commonHDR/motion/history;only the final display creates a native pass.
-    const roles = reconstruction?.bindColor(this._target!, undefined);
+    const roles = reconstruction?.bindColor(this._target!, this._temporalLayer?.displayInput);
     if (o.settings.unreal) {
       this._unrealDisplay = new UnrealSdrDisplayConsumer(
         o.backend,

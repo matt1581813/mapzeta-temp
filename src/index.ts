@@ -22,6 +22,13 @@ export type {
   HomogeneousVolumeOptions,
   HomogeneousVolumeConfiguration,
 } from './shared/volume/HomogeneousVolume.js';
+export { cloudPresets, defaultCloudConfiguration } from './shared/volume/Clouds.js';
+export type {
+  CloudPresetId,
+  CloudParameters,
+  CloudOptions,
+  CloudConfiguration,
+} from './shared/volume/Clouds.js';
 export type {
   EnvironmentOptions,
   EnvironmentLightOptions,

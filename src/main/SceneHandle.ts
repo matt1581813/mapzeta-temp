@@ -1,6 +1,6 @@
 import { WeatherHandle } from './WeatherHandle.js';
 import { WindHandle } from './WindHandle.js';
-import { validateWeatherPipeline } from '../shared/weather/WeatherConfiguration.js';
+import { validateCloudPipeline } from '../shared/volume/Clouds.js';
 import type { EnvironmentConfigurationSnapshot } from '../shared/environment/EnvironmentConfiguration.js';
 import type { SceneSnapshot } from '../shared/protocol/SceneProtocol.js';
 import type { FrameTaskOperation } from '../shared/protocol/FrameTaskProtocol.js';
@@ -145,7 +145,7 @@ export class SceneHandle {
   async configureEnvironment(configuration: EnvironmentOptions): Promise<EnvironmentSnapshot> {
     const previous = this._environmentRequest;
     const captured = EnvironmentConfiguration.normalize(configuration, previous);
-    validateWeatherPipeline(captured, this._hdr.getSnapshot().enabled);
+    validateCloudPipeline(captured, this._hdr.getSnapshot().enabled, this._antiAliasing.configuration.mode);
     const pending = this._bridge.request({
       type: 'configureEnvironment',
       configuration: environmentRequest(captured),
@@ -170,7 +170,7 @@ export class SceneHandle {
     const previous = this._hdr.getSnapshot();
     const next = HdrConfiguration.normalize(configuration, previous);
     if (this._environmentRequest !== undefined) {
-      validateWeatherPipeline(this._environmentRequest, next.enabled);
+      validateCloudPipeline(this._environmentRequest, next.enabled, this._antiAliasing.configuration.mode);
     }
     const request = this._bridge.request({ type: 'configureHdr', configuration: next });
     this._hdr.adopt(next);
@@ -205,7 +205,10 @@ export class SceneHandle {
    * @throws Validation,profile,transport or native owner error.
    */
   updateAntiAliasingConfiguration(configuration: AntiAliasingOptions): Promise<AntiAliasingState> {
-    AntiAliasingConfiguration.normalize(configuration, this._antiAliasing.configuration);
+    const next = AntiAliasingConfiguration.normalize(configuration, this._antiAliasing.configuration);
+    if (this._environmentRequest !== undefined) {
+      validateCloudPipeline(this._environmentRequest, this._hdr.getSnapshot().enabled, next.mode);
+    }
     return this._antiAliasing.update(configuration);
   }
   /**

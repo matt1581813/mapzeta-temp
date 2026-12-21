@@ -1,15 +1,83 @@
 /**
  * Procedural 4-channel 2D synoptic weather map, 64x64 toroidal Void-and-Cluster Blue Noise,
- * and mip-chain helpers for MapZeta clean-slate local volumetric clouds (zero external assets).
+ * mip-chain helpers, and Resource-Worker transfer protocol for MapZeta volumetric clouds.
  */
 
-export const LOCAL_CLOUD_NOISE_SIZE = 128;
-export const LOCAL_CLOUD_DETAIL_SIZE = 64;
-export const LOCAL_CLOUD_CURL_SIZE = 128;
-export const LOCAL_CLOUD_BLUE_NOISE_SIZE = 64;
-export const LOCAL_CLOUD_WEATHER_SIZE = 512;
-export const LOCAL_CLOUD_CELL_PERIOD = 52428.8;
-export const LOCAL_CLOUD_REF_DEPTH = 478.0;
+import { captureResourceFields } from '../data/ResourceRequest.js';
+
+export const CLOUD_NOISE_SIZE = 128;
+export const CLOUD_DETAIL_SIZE = 64;
+export const CLOUD_CURL_SIZE = 128;
+export const CLOUD_BLUE_NOISE_SIZE = 64;
+export const CLOUD_WEATHER_SIZE = 512;
+export const CLOUD_CELL_PERIOD = 52428.8;
+export const CLOUD_REF_DEPTH = 478.0;
+
+/** Resource-Worker request for procedural cloud CPU lookup tables. */
+export interface CloudAssetsRequest {
+  readonly includeWeatherMap: boolean;
+  readonly includeBlueNoise: boolean;
+}
+
+/** Transferred RGBA8 byte payloads produced in Resource Worker for Scene Worker GPU upload. */
+export interface CloudAssetsResult {
+  readonly weatherMap?: Uint8Array<ArrayBuffer> | undefined;
+  readonly weatherMapSize: number;
+  readonly blueNoise?: Uint8Array<ArrayBuffer> | undefined;
+  readonly blueNoiseSize: number;
+}
+
+const requestFields = new Set(['includeWeatherMap', 'includeBlueNoise']);
+const resultFields = new Set(['weatherMap', 'weatherMapSize', 'blueNoise', 'blueNoiseSize']);
+
+export function readCloudAssetsRequest(value: unknown): CloudAssetsRequest {
+  const raw = value === undefined ? {} : captureResourceFields(value, requestFields, 'cloud assets request');
+  const includeWeatherMap = raw.includeWeatherMap === undefined ? true : raw.includeWeatherMap;
+  const includeBlueNoise = raw.includeBlueNoise === undefined ? true : raw.includeBlueNoise;
+  if (typeof includeWeatherMap !== 'boolean' || typeof includeBlueNoise !== 'boolean') {
+    throw new TypeError('Cloud assets request flags must be booleans.');
+  }
+  return Object.freeze({ includeWeatherMap, includeBlueNoise });
+}
+
+export function readCloudAssetsResult(value: unknown): CloudAssetsResult {
+  const raw = captureResourceFields(value, resultFields, 'cloud assets result');
+  if (raw.weatherMapSize !== CLOUD_WEATHER_SIZE || raw.blueNoiseSize !== CLOUD_BLUE_NOISE_SIZE) {
+    throw new TypeError('Cloud assets result dimensions do not match contract.');
+  }
+  const weatherMap = raw.weatherMap;
+  if (
+    weatherMap !== undefined &&
+    (!(weatherMap instanceof Uint8Array) || weatherMap.byteLength !== CLOUD_WEATHER_SIZE * CLOUD_WEATHER_SIZE * 4)
+  ) {
+    throw new TypeError('Cloud weather map payload has invalid byte length.');
+  }
+  const blueNoise = raw.blueNoise;
+  if (
+    blueNoise !== undefined &&
+    (!(blueNoise instanceof Uint8Array) ||
+      blueNoise.byteLength !== CLOUD_BLUE_NOISE_SIZE * CLOUD_BLUE_NOISE_SIZE * 4)
+  ) {
+    throw new TypeError('Cloud blue noise payload has invalid byte length.');
+  }
+  return Object.freeze({
+    ...(weatherMap === undefined ? {} : { weatherMap: weatherMap as Uint8Array<ArrayBuffer> }),
+    weatherMapSize: CLOUD_WEATHER_SIZE,
+    ...(blueNoise === undefined ? {} : { blueNoise: blueNoise as Uint8Array<ArrayBuffer> }),
+    blueNoiseSize: CLOUD_BLUE_NOISE_SIZE,
+  });
+}
+
+export function collectCloudAssetsTransferables(result: CloudAssetsResult): Transferable[] {
+  const buffers: Transferable[] = [];
+  if (result.weatherMap !== undefined) {
+    buffers.push(result.weatherMap.buffer);
+  }
+  if (result.blueNoise !== undefined && result.blueNoise.buffer !== result.weatherMap?.buffer) {
+    buffers.push(result.blueNoise.buffer);
+  }
+  return buffers;
+}
 
 function weatherHash(x: number, y: number): number {
   const v = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
@@ -42,8 +110,8 @@ function clampByte(v: number): number {
  *   - B: regional LCL condensation base undulation (centered at 128; organically shifts cloud base +/-10% across km)
  *   - A: anisotropic 32-weight blurred moisture & precipitation-column field
  */
-export function buildLocalWeatherCoverageMap(): Uint8Array<ArrayBuffer> {
-  const size = LOCAL_CLOUD_WEATHER_SIZE;
+export function buildCloudWeatherMap(): Uint8Array<ArrayBuffer> {
+  const size = CLOUD_WEATHER_SIZE;
   const fieldData = new Uint8Array(new ArrayBuffer(size * size * 4));
   for (let z = 0; z < size; z++) {
     for (let x = 0; x < size; x++) {
@@ -51,7 +119,6 @@ export function buildLocalWeatherCoverageMap(): Uint8Array<ArrayBuffer> {
       const pz = (z + 0.5) * 32 - 8192;
       const i = (z * size + x) * 4;
 
-      // R: AllWeatherJS two-octave cumulus clusters + sweeping mesoscale frontal modulation (period 19).
       const frontSwell =
         weatherPeriodicNoise((px * 19) / 16384 + 3.7, (pz * 19) / 16384 - 5.2, 19) * 0.65 +
         weatherPeriodicNoise((px * 37) / 16384 - 9.1, (pz * 37) / 16384 + 4.3, 37) * 0.35;
@@ -61,7 +128,6 @@ export function buildLocalWeatherCoverageMap(): Uint8Array<ArrayBuffer> {
       const cov = baseCov * 0.78 + frontSwell * 0.22;
       fieldData[i] = clampByte(255 * cov);
 
-      // G: Continuous WMO low-cloud morph type (flat stratocumulus/humilis -> cumulus mediocris -> towering congestus).
       const typeMacro = weatherPeriodicNoise((px * 13) / 16384 + 11.4, (pz * 13) / 16384 + 6.8, 13);
       const typeMeso = weatherPeriodicNoise((px * 29) / 16384 - 7.3, (pz * 29) / 16384 + 14.2, 29);
       const typeFine = weatherPeriodicNoise((px * 61) / 16384 + 19.1, (pz * 61) / 16384 - 3.6, 61);
@@ -69,14 +135,12 @@ export function buildLocalWeatherCoverageMap(): Uint8Array<ArrayBuffer> {
       const stretchedType = Math.max(0, Math.min(1, (rawType - 0.18) / 0.64));
       fieldData[i + 1] = clampByte(255 * stretchedType);
 
-      // B: Regional LCL condensation base undulation (centered at 0.5).
       const lclMacro = weatherPeriodicNoise((px * 17) / 16384 - 15.2, (pz * 17) / 16384 + 9.4, 17);
       const lclMeso = weatherPeriodicNoise((px * 41) / 16384 + 8.7, (pz * 41) / 16384 - 12.1, 41);
       const lclVal = 0.5 + ((lclMacro * 0.68 + lclMeso * 0.32) - 0.5) * 1.45;
       fieldData[i + 2] = clampByte(255 * lclVal);
     }
   }
-  // A: Anisotropic 32-weight blurred moisture / rain-column field (`fillColumns`).
   for (let z = 0; z < size; z++) {
     const row = z * size;
     const up = ((z + size - 1) % size) * size;
@@ -103,12 +167,9 @@ export function buildLocalWeatherCoverageMap(): Uint8Array<ArrayBuffer> {
   return fieldData;
 }
 
-/**
- * Deterministic 64x64 RGBA8 toroidal Ulichney Void-and-Cluster Blue Noise texture.
- * March and display dither use separate offsets into this shared tile.
- */
-export function buildLocalBlueNoise64(): Uint8Array<ArrayBuffer> {
-  const N = LOCAL_CLOUD_BLUE_NOISE_SIZE;
+/** Deterministic 64x64 RGBA8 toroidal Ulichney Void-and-Cluster Blue Noise texture. */
+export function buildCloudBlueNoise64(): Uint8Array<ArrayBuffer> {
+  const N = CLOUD_BLUE_NOISE_SIZE;
   const mask = N - 1;
   const total = N * N;
   const rad = 5;
@@ -131,7 +192,6 @@ export function buildLocalBlueNoise64(): Uint8Array<ArrayBuffer> {
     }
   };
 
-  // Seed initial ~10% binary pattern using deterministic Mulberry32 PRNG.
   let rng = 0x51a7c391 >>> 0;
   const nextRand = (): number => {
     rng = (rng + 0x6d2b79f5) >>> 0;
@@ -153,7 +213,6 @@ export function buildLocalBlueNoise64(): Uint8Array<ArrayBuffer> {
     }
   }
 
-  // Phase 0: Relax initial binary pattern by swapping tightest cluster with largest void.
   for (let iter = 0; iter < 180; iter++) {
     let maxE = -1;
     let maxIdx = 0;
@@ -183,7 +242,6 @@ export function buildLocalBlueNoise64(): Uint8Array<ArrayBuffer> {
 
   const ranks = new Uint16Array(total);
 
-  // Phase 1: Remove tightest clusters from initial pattern (ranks kOnes-1 .. 0).
   const g1 = initGrid.slice();
   const e1 = initEnergy.slice();
   for (let r = kOnes - 1; r >= 0; r--) {
@@ -200,7 +258,6 @@ export function buildLocalBlueNoise64(): Uint8Array<ArrayBuffer> {
     ranks[maxIdx] = r;
   }
 
-  // Phase 2: Fill largest voids up to 50% density (ranks kOnes .. total/2 - 1).
   const g2 = initGrid.slice();
   const e2 = initEnergy.slice();
   const half = total >>> 1;
@@ -218,7 +275,6 @@ export function buildLocalBlueNoise64(): Uint8Array<ArrayBuffer> {
     ranks[minIdx] = r;
   }
 
-  // Phase 3: Fill remaining pixels by removing tightest 0-clusters from complement (ranks total/2 .. total-1).
   const e3 = new Float32Array(total);
   for (let i = 0; i < total; i++) {
     if (g2[i] === 0) {
@@ -245,7 +301,6 @@ export function buildLocalBlueNoise64(): Uint8Array<ArrayBuffer> {
     baseByte[i] = Math.min(255, Math.floor((ranks[i]! + 0.5) * scale));
   }
 
-  // Pack 4 decorrelated isotropic blue-noise channels via exact toroidal dihedral transforms.
   const out = new Uint8Array(new ArrayBuffer(total * 4));
   for (let y = 0; y < N; y++) {
     for (let x = 0; x < N; x++) {
@@ -260,7 +315,7 @@ export function buildLocalBlueNoise64(): Uint8Array<ArrayBuffer> {
 }
 
 /** Compute exact power-of-2 / integer-halving 3D noise mip dimensions down to 1^3. */
-export function localCloudNoiseMipDims(baseSize = LOCAL_CLOUD_NOISE_SIZE): readonly number[] {
+export function cloudNoiseMipDims(baseSize = CLOUD_NOISE_SIZE): readonly number[] {
   const dims: number[] = [];
   let n = baseSize;
   while (n >= 1) {

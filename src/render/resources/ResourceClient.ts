@@ -55,6 +55,11 @@ import type {
   WeatherExchangeDecodeRequest,
   WeatherExchangeEndpoint,
 } from '../../shared/wind/WeatherExchangeProtocol.js';
+import {
+  readCloudAssetsRequest,
+  type CloudAssetsRequest,
+  type CloudAssetsResult,
+} from '../../shared/volume/CloudNoise.js';
 
 /** Native direct-channel capability. Main-thread startup already validates/transfers the actual MessagePort. */
 export interface ResourcePort {
@@ -97,6 +102,7 @@ interface Pending {
     | 'meshoptGeometry'
     | 'meshoptGpuGeometry'
     | 'weatherExchange'
+    | 'cloudAssets'
     | 'preparation';
   readonly options: unknown;
   readonly bitmap: BitmapOptions | undefined;
@@ -778,6 +784,26 @@ export class ResourceClient {
       signal,
       readRequestPriority(priority)
     ) as ResourceOperation<WeatherExchangeEndpoint>;
+  }
+  /**
+   * Generate volumetric cloud procedural CPU lookup tables (512^2 weather map & 64^2 blue noise)
+   * in Resource Worker without stalling the Scene Worker frame loop.
+   */
+  generateCloudAssets(
+    options: Partial<CloudAssetsRequest> = {},
+    signal?: AbortSignal,
+    priority = 0
+  ): ResourceOperation<CloudAssetsResult> {
+    const validated = readCloudAssetsRequest(options);
+    return this._enqueue(
+      'cloudAssets',
+      validated,
+      undefined,
+      undefined,
+      undefined,
+      signal,
+      readRequestPriority(priority)
+    ) as ResourceOperation<CloudAssetsResult>;
   }
   /**
    * Schedule one synchronous GPU preparation under the existing bounded result budget, outside active frames.
@@ -1712,6 +1738,7 @@ export class ResourceClient {
       item.kind === 'fetch' ||
       item.kind === 'cache' ||
       item.kind === 'weatherExchange' ||
+      item.kind === 'cloudAssets' ||
       isPreparedPages ||
       item.kind === 'mzttFine'
     ) {

@@ -1,19 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  LOCAL_CLOUD_BLUE_NOISE_SIZE,
-  LOCAL_CLOUD_DETAIL_SIZE,
-  LOCAL_CLOUD_NOISE_SIZE,
-  LOCAL_CLOUD_WEATHER_SIZE,
-  buildLocalBlueNoise64,
-  buildLocalWeatherCoverageMap,
-  localCloudNoiseMipDims,
-} from '../../../../src/render/features/volume/localClouds/LocalCloudNoise.js';
+  CLOUD_BLUE_NOISE_SIZE as LOCAL_CLOUD_BLUE_NOISE_SIZE,
+  CLOUD_DETAIL_SIZE as LOCAL_CLOUD_DETAIL_SIZE,
+  CLOUD_NOISE_SIZE as LOCAL_CLOUD_NOISE_SIZE,
+  CLOUD_WEATHER_SIZE as LOCAL_CLOUD_WEATHER_SIZE,
+  buildCloudBlueNoise64 as buildLocalBlueNoise64,
+  buildCloudWeatherMap as buildLocalWeatherCoverageMap,
+  cloudNoiseMipDims as localCloudNoiseMipDims,
+} from '../../../../src/shared/volume/CloudNoise.js';
 import {
-  defaultLocalCloudSettings,
-  localCloudPresets,
-  normalizeLocalCloudSettings,
-} from '../../../../src/render/features/volume/localClouds/LocalCloudSettings.js';
+  defaultCloudParameters as defaultLocalCloudSettings,
+  cloudPresets as localCloudPresets,
+  normalizeCloudParameters as normalizeLocalCloudSettings,
+} from '../../../../src/shared/volume/Clouds.js';
 
 test('4-channel 512^2 synoptic weather map produces rich R coverage, G morph type, B LCL shift, and A moisture', () => {
   const bytes = buildLocalWeatherCoverageMap();

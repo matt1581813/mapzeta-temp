@@ -1,7 +1,7 @@
 import { isWeatherOperation, type WeatherOperation } from '../../shared/protocol/WeatherProtocol.js';
 import type { WeatherLightningEventDetail, WeatherSnapshot } from '../../shared/weather/WeatherTypes.js';
 import { EnvironmentConfiguration } from '../../shared/environment/EnvironmentConfiguration.js';
-import { validateWeatherPipeline } from '../../shared/weather/WeatherConfiguration.js';
+import { validateCloudPipeline } from '../../shared/volume/Clouds.js';
 import { ResourceClient } from '../resources/ResourceClient.js';
 import { readSceneMessage } from '../../shared/protocol/SceneProtocol.js';
 import type { SceneReply, SceneSnapshot } from '../../shared/protocol/SceneProtocol.js';
@@ -117,7 +117,11 @@ export class SceneWorkerRuntime {
             ? undefined
             : EnvironmentConfiguration.normalize(command.environment);
         if (environment !== undefined) {
-          validateWeatherPipeline(environment, command.hdrConfiguration?.enabled ?? false);
+          validateCloudPipeline(
+            environment,
+            command.hdrConfiguration?.enabled ?? false,
+            command.antiAliasingConfiguration?.mode ?? 'off'
+          );
         }
         this._initializing = true;
         // ResourceClient owns the new environment's validation/capture once, before any request or frame starts.

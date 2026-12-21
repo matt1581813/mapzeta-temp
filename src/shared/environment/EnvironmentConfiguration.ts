@@ -8,6 +8,12 @@ import {
 import type { WeatherOptions } from '../weather/WeatherTypes.js';
 import { weatherPresets, resolveWeatherMaterial } from '../weather/WeatherPresets.js';
 import { readHomogeneousVolumes, validateVolumePipeline } from '../volume/HomogeneousVolume.js';
+import {
+  readCloudConfiguration,
+  validateCloudPipeline,
+  type CloudConfiguration,
+  type CloudOptions,
+} from '../volume/Clouds.js';
 import type {
   HomogeneousVolumeOptions,
   HomogeneousVolumeConfiguration,
@@ -46,6 +52,7 @@ export interface EnvironmentLightOptions {
 /** Complete environment replacement; absent atmosphere stays disabled until explicitly enabled, matching the original opt-in producer. */
 export interface EnvironmentOptions {
   readonly weather?: WeatherOptions;
+  readonly clouds?: CloudOptions;
   readonly volumes?: readonly HomogeneousVolumeOptions[];
   readonly atmosphere?: AtmosphereOptions;
   readonly naturalLighting?: NaturalLightingOptions;
@@ -64,6 +71,7 @@ export interface EnvironmentLightConfiguration {
 }
 export interface EnvironmentConfigurationSnapshot {
   readonly weather?: WeatherConfiguration;
+  readonly clouds: CloudConfiguration;
   readonly volumes: readonly HomogeneousVolumeConfiguration[];
   readonly atmosphere: AtmosphereSnapshot;
   readonly naturalLighting: NaturalLightingConfigurationSnapshot;
@@ -84,6 +92,7 @@ export interface EnvironmentSnapshot {
 }
 const fields = new Set([
   'weather',
+  'clouds',
   'atmosphere',
   'naturalLighting',
   'light',
@@ -178,9 +187,12 @@ export class EnvironmentConfiguration {
       throw new TypeError('Environment light exceeds finite GPU radiance units.');
     }
     const volumes = readHomogeneousVolumes(raw.volumes);
+    const clouds = readCloudConfiguration(raw.clouds);
     const weather = raw.weather === undefined ? undefined : readWeatherConfiguration(raw.weather);
     validateVolumePipeline({ volumes, atmosphere }, true, 'off');
+    validateCloudPipeline({ volumes, atmosphere, clouds, weather }, true, 'off');
     const next = Object.freeze({
+      clouds,
       volumes,
       atmosphere,
       naturalLighting,
@@ -292,7 +304,12 @@ export class EnvironmentConfiguration {
    * @returns Whether the explicit environment needs its real surface/composite path, including retained hidden body instances.
    */
   get effectEnabled(): boolean {
-    return this._resolved.enabled || this._bodyLayoutKey !== 0 || this._snapshot.volumes.length !== 0;
+    return (
+      this._resolved.enabled ||
+      this._bodyLayoutKey !== 0 ||
+      this._snapshot.volumes.length !== 0 ||
+      this._snapshot.clouds.enabled
+    );
   }
 }
 export function environmentRequest(snapshot: EnvironmentConfigurationSnapshot): EnvironmentOptions {

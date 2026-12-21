@@ -10,31 +10,39 @@ import {
 import { atmosphereMediumCode } from '../../environment/atmosphere/AtmosphereShaderSource.js';
 import transmittanceCode from '../../environment/atmosphere/shaders/transmittance.wgsl';
 import multipleScatteringCode from '../../environment/atmosphere/shaders/multipleScattering.wgsl';
-import atmoMediumCode from './shaders/localCloudAtmoMedium.wgsl';
-import skyIrradianceCode from './shaders/localCloudSkyIrradiance.wgsl';
+import atmoMediumCode from './shaders/cloudAtmoMedium.wgsl';
+import skyIrradianceCode from './shaders/cloudSkyIrradiance.wgsl';
 
 const cloudAtmosphereCode = atmosphereMediumCode + '\n' + atmoMediumCode;
 import scatteringUtilsCode from '../../../gpu/shaderLibrary/scatteringUtils.wgsl';
 import sourceIntegralCode from '../../../gpu/shaderLibrary/atmosphereSourceIntegral.wgsl';
 import fullscreenUvVertexCode from '../../../gpu/shaderLibrary/fullscreenTriangleUvVertex.wgsl';
-import { createLocalCloudFieldCache, type LocalCloudFieldCache } from './LocalCloudFieldCache.js';
-import noiseBakeCode from './shaders/localCloudNoiseBake.wgsl';
-import atmoCommonCode from './shaders/localCloudAtmo.wgsl';
-import atmoViewCode from './shaders/localCloudAtmoView.wgsl';
-import marchCode from './shaders/localCloudMarch.wgsl';
-import resolveCode from './shaders/localCloudResolve.wgsl';
-import compositeCode from './shaders/localCloudComposite.wgsl';
+import { createCloudFieldCache, type CloudFieldCache } from './CloudFieldCache.js';
+import noiseBakeCode from './shaders/cloudNoiseBake.wgsl';
+import labAtmoCommonCode from './shaders/cloudLabCommon.wgsl';
+import cloudFieldCoreCode from './shaders/cloudFieldCore.wgsl';
+import atmoViewCode from './shaders/cloudLabAtmoView.wgsl';
+import cloudMarchCoreCode from './shaders/cloudMarchCore.wgsl';
+import labMarchEntryCode from './shaders/cloudLabMarch.wgsl';
+import resolveCode from './shaders/cloudLabResolve.wgsl';
+import compositeCode from './shaders/cloudLabComposite.wgsl';
+
+const atmoCommonCode = labAtmoCommonCode + '\n' + cloudFieldCoreCode;
+const marchCode = cloudMarchCoreCode + '\n' + labMarchEntryCode;
 import {
-  LOCAL_CLOUD_BLUE_NOISE_SIZE,
-  LOCAL_CLOUD_CURL_SIZE,
-  LOCAL_CLOUD_DETAIL_SIZE,
-  LOCAL_CLOUD_NOISE_SIZE,
-  LOCAL_CLOUD_WEATHER_SIZE,
-  buildLocalBlueNoise64,
-  buildLocalWeatherCoverageMap,
-  localCloudNoiseMipDims,
-} from './LocalCloudNoise.js';
-import { defaultLocalCloudSettings, type LocalCloudSettings } from './LocalCloudSettings.js';
+  CLOUD_BLUE_NOISE_SIZE as LOCAL_CLOUD_BLUE_NOISE_SIZE,
+  CLOUD_CURL_SIZE as LOCAL_CLOUD_CURL_SIZE,
+  CLOUD_DETAIL_SIZE as LOCAL_CLOUD_DETAIL_SIZE,
+  CLOUD_NOISE_SIZE as LOCAL_CLOUD_NOISE_SIZE,
+  CLOUD_WEATHER_SIZE as LOCAL_CLOUD_WEATHER_SIZE,
+  buildCloudBlueNoise64 as buildLocalBlueNoise64,
+  buildCloudWeatherMap as buildLocalWeatherCoverageMap,
+  cloudNoiseMipDims as localCloudNoiseMipDims,
+} from '../../../../shared/volume/CloudNoise.js';
+import {
+  defaultCloudParameters as defaultLocalCloudSettings,
+  type CloudParameters as LocalCloudSettings,
+} from '../../../../shared/volume/Clouds.js';
 
 export interface LocalCloudCameraFrame {
   readonly right: readonly [number, number, number];
@@ -107,7 +115,7 @@ export class LocalCloudRenderer {
   private readonly _atmoReadGroup: GPUBindGroup;
   private readonly _materialGroup: GPUBindGroup;
   private readonly _atmoOutGroup: GPUBindGroup;
-  private readonly _field: LocalCloudFieldCache;
+  private readonly _field: CloudFieldCache;
   private _packedSettings: LocalCloudSettings | undefined;
 
   private readonly _skyViewPipe: GPUComputePipeline;
@@ -186,7 +194,7 @@ export class LocalCloudRenderer {
       atmoReadGroup: GPUBindGroup;
       materialGroup: GPUBindGroup;
       atmoOutGroup: GPUBindGroup;
-      field: LocalCloudFieldCache;
+      field: CloudFieldCache;
       skyViewPipe: GPUComputePipeline;
       aerialPipe: GPUComputePipeline;
       marchPipe: GPURenderPipeline;
@@ -654,7 +662,7 @@ export class LocalCloudRenderer {
         { binding: 1, resource: atmoSmallLutTex.createView({ dimension: '2d-array' }) },
       ],
     });
-    const field = await createLocalCloudFieldCache(
+    const field = await createCloudFieldCache(
       device, commonPrefix, uniformBuf, repeatSampler, clampSampler, cloudNoiseTex, weatherMapTex, detailNoiseTex
     );
     const materialGroup = device.createBindGroup({

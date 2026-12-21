@@ -7,17 +7,13 @@ import { TemporalResolveRoles } from './TemporalResolveRoles.js';
 import type { TemporalHistoryFrame } from './TemporalHistory.js';
 import type { TemporalReconstructionStrategy } from './TemporalReconstructionStrategy.js';
 import type { TemporalSceneSignal } from './TemporalSignal.js';
+import type { TemporalLayerDisplayInput } from './TemporalLayerPlugin.js';
 import temporalCode from './shaders/temporalResolve.wgsl';
 import cloudComposition from './shaders/cloudDisplayComposition.wgsl';
 import { temporalSurfaceEncodingShader } from './shaders/temporalSurfaceEncoding.js';
 
 /** Two independent cloud roles, already in fixed unexposed SCENE_COLOR_SCALE storage. */
-export interface TemporalCloudDisplayInput {
-  readonly colors: readonly [GPUTextureView, GPUTextureView];
-  readonly complete: readonly [GPUTextureView, GPUTextureView];
-  /** Scene exposure and actual cloud writeIndex; shared by both scene display readers. */
-  readonly composition: Float64Array;
-}
+export type TemporalCloudDisplayInput = TemporalLayerDisplayInput;
 
 /** Fixed real read/write role; only raster parameters change, while targets stay owned by TemporalGeometry. */
 export interface TemporalDisplayInput {
@@ -41,6 +37,12 @@ export const sceneTaaStrategy: TemporalReconstructionStrategy = Object.freeze<Te
         outputs: [history.frames[1], history.frames[0]],
         parameters,
         createStage(display, encode, cloud = false, colorInput = 'commonHdr') {
+          const layerReads =
+            typeof cloud === 'boolean'
+              ? cloud
+                ? ['cloudCurrentColor', 'cloudCurrentComplete']
+                : []
+              : cloud;
           return {
             contract: new PostProcessStageContract({
               name: 'TAA resolve and ' + (display === 'unreal' ? 'UE SDR display' : 'Cesium HDR display'),
@@ -58,7 +60,7 @@ export const sceneTaaStrategy: TemporalReconstructionStrategy = Object.freeze<Te
                 'temporalSurface',
                 'historyColor',
                 'historyDepth',
-                ...(cloud ? ['cloudCurrentColor', 'cloudCurrentComplete'] : []),
+                ...layerReads,
               ],
               writes: ['temporalColor', 'temporalDepth', 'presentation'],
             }),

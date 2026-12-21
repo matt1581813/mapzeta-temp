@@ -1,9 +1,9 @@
 import {
-  defaultLocalCloudSettings,
-  type LocalCloudPresetId,
-  type LocalCloudSettings,
-} from '../../src/render/features/volume/localClouds/LocalCloudSettings.js';
-import type { LocalCloudTiming } from '../../src/render/features/volume/localClouds/LocalCloudRenderer.js';
+  defaultCloudParameters as defaultLocalCloudSettings,
+  type CloudPresetId as LocalCloudPresetId,
+  type CloudParameters as LocalCloudSettings,
+} from '../../src/shared/volume/Clouds.js';
+import type { LocalCloudTiming } from '../../src/render/features/volume/clouds/CloudLabRenderer.js';
 
 let latestMetrics: LocalCloudTiming | null = null;
 const stage = document.getElementById('stage') as HTMLCanvasElement;

@@ -32,7 +32,7 @@ export interface PreparedTemporalReconstruction {
   createStage(
     display: 'cesium' | 'unreal',
     encode: PostProcessStage['encode'],
-    cloud?: boolean,
+    cloud?: boolean | readonly string[],
     colorInput?: string
   ): PostProcessStage;
   /** Bind once after the existing plan creates commonHdr. No per-frame source arrays or role lookup are needed. */

@@ -1,0 +1,380 @@
+/**
+ * Volumetric cloud plugin for MapZeta's TemporalLayerPlugin architecture.
+ *
+ * Encodes full-resolution volumetric clouds (CloudFieldCache + CloudSceneMarch) and an
+ * independent depth-gated 1x1 temporal resolve over unexposed SCENE_COLOR_SCALE radiance.
+ * Works identically under both scene TAA on (display-only MRT fusion via cloudDisplayComposition)
+ * and scene AA off (linear HDR composite via CloudHdrCompositePass).
+ */
+
+import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
+import type { ResolvedAtmosphere } from '../../../../shared/environment/AtmosphereTypes.js';
+import type { CloudConfiguration } from '../../../../shared/volume/Clouds.js';
+import type { AtmosphereViewRenderer } from '../../environment/atmosphere/AtmosphereViewRenderer.js';
+import type { CloudEnvironmentGeneration } from '../../volume/clouds/CloudEnvironment.js';
+import { CloudScenePass } from '../../volume/clouds/CloudScenePass.js';
+import { PostProcessStageContract } from '../../postProcess/PostProcessStageContract.js';
+import type { PostProcessResource } from '../../postProcess/PostProcessTypes.js';
+import { createShaderSource } from '../../../gpu/shaders/ShaderSource.js';
+import type { ShaderModuleHandle } from '../../../gpu/shaders/ShaderModuleHandle.js';
+import type { PipelineHandle } from '../../../gpu/shaders/PipelineHandle.js';
+import type { BindGroupRecord } from '../../../gpu/shaders/BindGroupCache.js';
+import scatteringUtilsCode from '../../../gpu/shaderLibrary/scatteringUtils.wgsl';
+import fullscreenUvVertexCode from '../../../gpu/shaderLibrary/fullscreenTriangleUvVertex.wgsl';
+import cloudSceneCommonCode from '../../volume/clouds/shaders/cloudSceneCommon.wgsl';
+import cloudTemporalResolveCode from './shaders/cloudTemporalResolve.wgsl';
+import { CloudTemporalHistory } from './CloudTemporalHistory.js';
+import type {
+  PreparedTemporalLayer,
+  TemporalLayerDisplayInput,
+  TemporalLayerFrameInputs,
+  TemporalLayerGraphDeclaration,
+  TemporalLayerPlugin,
+  TemporalLayerPrepareInputs,
+} from '../TemporalLayerPlugin.js';
+
+export interface CloudTemporalPluginOptions {
+  readonly generation: CloudEnvironmentGeneration;
+  readonly atmosphereView: AtmosphereViewRenderer;
+  readonly resolved: ResolvedAtmosphere;
+  readonly getConfiguration: () => CloudConfiguration;
+  readonly getSimTimeSec: () => number;
+}
+
+class PreparedCloudTemporalLayer implements PreparedTemporalLayer {
+  readonly displayInput: TemporalLayerDisplayInput;
+
+  private readonly _backend: WebGPUBackend;
+  private readonly _scenePass: CloudScenePass;
+  private readonly _history: CloudTemporalHistory;
+  private readonly _getConfiguration: () => CloudConfiguration;
+  private readonly _getSimTimeSec: () => number;
+  private readonly _composition = new Float64Array([1, 0, 0, 0]);
+  private readonly _vertModule: ShaderModuleHandle;
+  private readonly _fragModule: ShaderModuleHandle;
+  private readonly _resolvePipe: PipelineHandle<GPURenderPipeline>;
+  private readonly _emptyGroup: BindGroupRecord;
+  private readonly _resolveGroups: readonly [BindGroupRecord, BindGroupRecord];
+
+  private _frameCaptured = false;
+  private _frameEncoded = false;
+  private _destroyed = false;
+
+  constructor(params: {
+    readonly backend: WebGPUBackend;
+    readonly scenePass: CloudScenePass;
+    readonly history: CloudTemporalHistory;
+    readonly getConfiguration: () => CloudConfiguration;
+    readonly getSimTimeSec: () => number;
+    readonly vertModule: ShaderModuleHandle;
+    readonly fragModule: ShaderModuleHandle;
+    readonly resolvePipe: PipelineHandle<GPURenderPipeline>;
+    readonly emptyGroup: BindGroupRecord;
+    readonly resolveGroups: readonly [BindGroupRecord, BindGroupRecord];
+  }) {
+    this._backend = params.backend;
+    this._scenePass = params.scenePass;
+    this._history = params.history;
+    this._getConfiguration = params.getConfiguration;
+    this._getSimTimeSec = params.getSimTimeSec;
+    this._vertModule = params.vertModule;
+    this._fragModule = params.fragModule;
+    this._resolvePipe = params.resolvePipe;
+    this._emptyGroup = params.emptyGroup;
+    this._resolveGroups = params.resolveGroups;
+    this.displayInput = Object.freeze({
+      colors: Object.freeze([
+        params.history.frames[0].colorView,
+        params.history.frames[1].colorView,
+      ] as const),
+      complete: Object.freeze([
+        params.history.frames[0].completeView,
+        params.history.frames[1].completeView,
+      ] as const),
+      composition: this._composition,
+    });
+  }
+
+  setExposure(exposureMultiplier: number): void {
+    this._composition[0] = exposureMultiplier;
+  }
+
+  beginFrame(inputs: TemporalLayerFrameInputs): void {
+    this._frameCaptured = false;
+    this._frameEncoded = false;
+    if (this._destroyed || inputs.atmosphereFrame === undefined || inputs.light === undefined) {
+      return;
+    }
+    if (!this._history.valid) {
+      this._scenePass.invalidate('history-invalid');
+    }
+    this._scenePass.captureFrame(
+      inputs.displayView,
+      inputs.rasterView,
+      inputs.atmosphereFrame,
+      inputs.light,
+      this._getConfiguration(),
+      this._history.width,
+      this._history.height,
+      this._getSimTimeSec(),
+      inputs.jitterUv
+    );
+    // Downstream display / HDR composite reads the exact history slot written by this frame's resolve.
+    this._composition[1] = this._history.writeIndex;
+    this._frameCaptured = true;
+  }
+
+  encode(encoder: GPUCommandEncoder): void {
+    if (this._destroyed || !this._frameCaptured) {
+      return;
+    }
+    this._scenePass.encodeMarch(encoder, this._history.marchTargets);
+
+    const out = this._history.writeFrame;
+    const resolveGroup = this._resolveGroups[this._history.readIndex];
+    const resolvePass = encoder.beginRenderPass({
+      label: 'MapZeta cloud temporal resolve',
+      colorAttachments: [
+        { view: out.colorView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] },
+        { view: out.distView, loadOp: 'clear', storeOp: 'store', clearValue: [-1, 0, 0, 0] },
+        { view: out.completeView, loadOp: 'clear', storeOp: 'store', clearValue: [1, 0, 0, 0] },
+      ],
+    });
+    try {
+      resolvePass.setPipeline(this._resolvePipe.pipeline!);
+      resolvePass.setBindGroup(0, this._scenePass.sharedGroup);
+      resolvePass.setBindGroup(1, this._emptyGroup.bindGroup!);
+      resolvePass.setBindGroup(2, resolveGroup.bindGroup!);
+      resolvePass.draw(3);
+    } finally {
+      resolvePass.end();
+    }
+    this._frameEncoded = true;
+  }
+
+  invalidate(reason: string): void {
+    this._scenePass.invalidate(reason);
+    this._history.invalidate();
+  }
+
+  settleFrame(accepted: boolean): void {
+    const committed = accepted && this._frameCaptured && this._frameEncoded;
+    this._frameCaptured = false;
+    this._frameEncoded = false;
+    this._scenePass.settleFrame(committed);
+    this._history.settleFrame(committed);
+  }
+
+  destroy(): void {
+    if (this._destroyed) {
+      return;
+    }
+    this._destroyed = true;
+    const b = this._backend;
+    for (const g of [this._emptyGroup, this._resolveGroups[0], this._resolveGroups[1]]) {
+      b.bindGroups.release(g);
+      if (b.bindGroups.getReferenceCount(g.key) === 0) {
+        b.bindGroups.invalidate(g.key);
+      }
+    }
+    b.pipelineCompiler.release(this._resolvePipe);
+    b.shaderCompiler.release(this._vertModule);
+    b.shaderCompiler.release(this._fragModule);
+    this._scenePass.destroy();
+    this._history.destroy();
+  }
+}
+
+export class CloudTemporalPlugin implements TemporalLayerPlugin {
+  readonly id = 'volumetric-clouds';
+
+  constructor(private readonly _options: CloudTemporalPluginOptions) {}
+
+  declareGraph(extent: {
+    readonly width: number;
+    readonly height: number;
+    readonly coverageFormat: GPUTextureFormat;
+  }): TemporalLayerGraphDeclaration {
+    const { width, height, coverageFormat } = extent;
+    const desc = (format: GPUTextureFormat) =>
+      Object.freeze({
+        domain: 'scene-linear' as const,
+        resolution: 'internal' as const,
+        width,
+        height,
+        format,
+      });
+    const resources: readonly PostProcessResource[] = Object.freeze([
+      { id: 'cloudCoverage', resourceType: 'texture', lifetime: 'imported', descriptor: desc(coverageFormat) },
+      { id: 'cloudDepth', resourceType: 'texture', lifetime: 'imported', descriptor: desc('depth32float') },
+      { id: 'cloudPreviousColor', resourceType: 'texture', lifetime: 'history', descriptor: desc('rgba32float') },
+      { id: 'cloudPreviousDist', resourceType: 'texture', lifetime: 'history', descriptor: desc('r32float') },
+      { id: 'cloudPreviousComplete', resourceType: 'texture', lifetime: 'history', descriptor: desc('rg8unorm') },
+      { id: 'cloudCurrentColor', resourceType: 'texture', lifetime: 'history', descriptor: desc('rgba32float') },
+      { id: 'cloudCurrentDist', resourceType: 'texture', lifetime: 'history', descriptor: desc('r32float') },
+      { id: 'cloudCurrentComplete', resourceType: 'texture', lifetime: 'history', descriptor: desc('rg8unorm') },
+    ]);
+    const stageContract = new PostProcessStageContract({
+      name: 'Volumetric cloud march and temporal resolve',
+      phase: 'hdr-before-temporal',
+      colorInput: 'cloudPreviousColor',
+      colorOutput: 'cloudCurrentColor',
+      inputDomain: 'scene-linear',
+      outputDomain: 'scene-linear',
+      inputResolution: 'internal',
+      outputResolution: 'internal',
+      history: true,
+      reads: [
+        'cloudCoverage',
+        'cloudDepth',
+        'cloudPreviousColor',
+        'cloudPreviousDist',
+        'cloudPreviousComplete',
+      ],
+      writes: ['cloudCurrentColor', 'cloudCurrentDist', 'cloudCurrentComplete'],
+    });
+    return Object.freeze({
+      resources,
+      stageContract,
+      displayReads: Object.freeze(['cloudCurrentColor', 'cloudCurrentComplete']),
+    });
+  }
+
+  async prepare(inputs: TemporalLayerPrepareInputs): Promise<PreparedTemporalLayer> {
+    const { backend: b, coverage, depth, signal } = inputs;
+    if (depth === undefined) {
+      throw new Error('Volumetric cloud temporal plugin requires indexed scene depth.');
+    }
+    signal.throwIfAborted();
+
+    let scenePass: CloudScenePass | undefined;
+    let history: CloudTemporalHistory | undefined;
+    let vertModule: ShaderModuleHandle | undefined;
+    let fragModule: ShaderModuleHandle | undefined;
+    let resolvePipe: PipelineHandle<GPURenderPipeline> | undefined;
+    let emptyGroup: BindGroupRecord | undefined;
+    let group0: BindGroupRecord | undefined;
+    let group1: BindGroupRecord | undefined;
+
+    try {
+      scenePass = await CloudScenePass.create({
+        backend: b,
+        generation: this._options.generation,
+        atmosphereView: this._options.atmosphereView,
+        resolved: this._options.resolved,
+        coverage,
+        depth,
+        signal,
+      });
+      signal.throwIfAborted();
+
+      history = new CloudTemporalHistory(b, coverage.width, coverage.height);
+
+      const resolveFragCode =
+        scatteringUtilsCode + '\n' + cloudSceneCommonCode + '\n' + cloudTemporalResolveCode;
+      const [vertSource, fragSource] = await Promise.all([
+        createShaderSource({
+          id: 'mapzeta/clouds/fullscreenUvVertex',
+          stage: 'vertex',
+          code: fullscreenUvVertexCode,
+          entryPoints: ['mzFullscreenUvVertexMain'],
+        }),
+        createShaderSource({
+          id: 'mapzeta/clouds/temporalResolve',
+          stage: 'fragment',
+          code: resolveFragCode,
+          entryPoints: ['lcResolveFragmentMain'],
+        }),
+      ]);
+      [vertModule, fragModule] = await Promise.all([
+        b.shaderCompiler.acquireModule({ source: vertSource }),
+        b.shaderCompiler.acquireModule({ source: fragSource }),
+      ]);
+      signal.throwIfAborted();
+
+      const FS = GPUShaderStage.FRAGMENT;
+      const texUnf = (binding: number): GPUBindGroupLayoutEntry => ({
+        binding,
+        visibility: FS,
+        texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+      });
+      const [emptyLayout, resolveLayout] = await Promise.all([
+        b.bindGroupLayouts.getOrCreate({ entries: [] }),
+        b.bindGroupLayouts.getOrCreate({
+          entries: [texUnf(0), texUnf(1), texUnf(2), texUnf(3), texUnf(4), texUnf(5)],
+        }),
+      ]);
+      const pipelineLayout = await b.pipelineLayouts.getOrCreate([
+        scenePass.sharedLayout,
+        emptyLayout,
+        resolveLayout,
+        emptyLayout,
+      ]);
+      resolvePipe = await b.pipelineCompiler.acquireRender({
+        layout: pipelineLayout,
+        vertex: { module: vertModule, entryPoint: 'mzFullscreenUvVertexMain' },
+        fragment: {
+          module: fragModule,
+          entryPoint: 'lcResolveFragmentMain',
+          targets: [{ format: 'rgba32float' }, { format: 'r32float' }, { format: 'rg8unorm' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      });
+      signal.throwIfAborted();
+
+      const makeResolveGroup = (readIdx: 0 | 1): Promise<BindGroupRecord> => {
+        const prev = history!.frames[readIdx];
+        const march = history!.marchTargets;
+        return b.bindGroups.getOrCreate({
+          layout: resolveLayout,
+          bindings: [
+            { binding: 0, resource: b.resources.get(march.colorView) },
+            { binding: 1, resource: b.resources.get(march.distView) },
+            { binding: 2, resource: b.resources.get(march.completeView) },
+            { binding: 3, resource: b.resources.get(prev.colorView) },
+            { binding: 4, resource: b.resources.get(prev.distView) },
+            { binding: 5, resource: b.resources.get(prev.completeView) },
+          ],
+        });
+      };
+
+      [emptyGroup, group0, group1] = await Promise.all([
+        b.bindGroups.getOrCreate({ layout: emptyLayout, bindings: [] }),
+        makeResolveGroup(0),
+        makeResolveGroup(1),
+      ]);
+      signal.throwIfAborted();
+
+      return new PreparedCloudTemporalLayer({
+        backend: b,
+        scenePass,
+        history,
+        getConfiguration: this._options.getConfiguration,
+        getSimTimeSec: this._options.getSimTimeSec,
+        vertModule,
+        fragModule,
+        resolvePipe,
+        emptyGroup,
+        resolveGroups: [group0, group1],
+      });
+    } catch (error) {
+      const rel = (g: BindGroupRecord | undefined): void => {
+        if (g !== undefined) {
+          b.bindGroups.release(g);
+          if (b.bindGroups.getReferenceCount(g.key) === 0) {
+            b.bindGroups.invalidate(g.key);
+          }
+        }
+      };
+      rel(group1);
+      rel(group0);
+      rel(emptyGroup);
+      if (resolvePipe !== undefined) b.pipelineCompiler.release(resolvePipe);
+      if (fragModule !== undefined) b.shaderCompiler.release(fragModule);
+      if (vertModule !== undefined) b.shaderCompiler.release(vertModule);
+      history?.destroy();
+      scenePass?.destroy();
+      throw error;
+    }
+  }
+}

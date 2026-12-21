@@ -1,0 +1,204 @@
+// Main-scene volumetric cloud uniform block, curved-Earth ray geometry, and native MapZeta
+// AtmosphereMedium transmittance + sky-irradiance samplers (zero duplicate atmosphere LUTs).
+// Requires: scatteringUtils.wgsl.
+
+struct LocalCloudUniforms {
+  camRight: vec4f,         // xyz = right, w = tanHalfFovX
+  camUp: vec4f,            // xyz = camUp, w = tanHalfFovY
+  camForward: vec4f,       // xyz = forward, w = observerAltM
+  localUp: vec4f,          // xyz = unit up at observer, w = frameIndex
+  localEast: vec4f,        // xyz = unit East at observer, w = simTimeSec
+  localNorth: vec4f,       // xyz = unit North at observer, w = goldenRimStrength [0..2]
+  viewport: vec4f,         // xy = full res, zw = 1 / full res
+  rayInfo: vec4f,          // horizon cosine, tangent m, pixel pitch, previous/current scale (= 1.0)
+
+  prevRight: vec4f,        // xyz = prev right, w = prevTanHalfFovX
+  prevUp: vec4f,           // xyz = prev camUp, w = prevTanHalfFovY
+  prevForward: vec4f,      // xyz = prev forward, w = temporalResetFlag (1 = cut)
+
+  planet: vec4f,           // x = rBotM, y = rTopM, z = rayleighH_m, w = mieH_m
+  rayleigh: vec4f,         // rgb = scatter (km^-1), w = mieG
+  mieScatter: vec4f,       // rgb = scatter (km^-1), w = apMaxDistKm
+  mieExtinction: vec4f,    // rgb = extinction (km^-1), w = radianceStorageDivisor (65536.0)
+  ozoneExtinction: vec4f,  // rgb = absorption (km^-1), w = unused
+  ozoneProfile: vec4f,     // x = lowerKm, y = peakKm, z = upperKm, w = unused
+
+  sunDirLux: vec4f,        // xyz = unit dir to sun, w = sunLux
+  sunColor: vec4f,         // rgb = linear solar tint, w = sunAngularRadiusRad
+  moonDirLux: vec4f,       // xyz = unit dir to moon, w = moonLux
+  moonColor: vec4f,        // rgb = linear lunar tint, w = groundBounceGain
+  groundAlbedo: vec4f,     // rgb = linear ground albedo, w = integer weatherSeed
+
+  cloudGeom: vec4f,        // x = baseAltM, y = layerDepthM, z = horizScale, w = extinctionScale
+  cloudWeather: vec4f,     // x = coverage, y = rainfall, z = snowfall, w = detailStrength
+  cloudFlow: vec4f,        // xyz = advected flow offset in reference metres, w = marchSteps
+  cloudAnchor: vec4f,      // xy = signed east/north anchor in reference metres, z = lightSteps, w = windSpeed
+  prevCloudMotion: vec4f,  // xyz = cloud-parcel world-metre offset from current to previous frame, w = goldenRimWidth [0..2]
+  organization: vec4f,     // front strength, bearing (rad), convection, stratiform bias
+};
+
+struct CloudSceneUniforms {
+  rasterInverseProjection: mat4x4f,
+  inverseViewRotation: mat4x4f,
+  jitterFlags: vec4f,      // xy = jitterUv, z = orthographic (1/0), w = hasHorizon (1/0)
+  extra: vec4f,            // x = softDepthFadeM, yzw = reserved
+};
+
+@group(0) @binding(0) var<uniform> lc: LocalCloudUniforms;
+@group(0) @binding(1) var lcRepeatLinear: sampler;
+@group(0) @binding(2) var lcClampLinear: sampler;
+@group(0) @binding(3) var<uniform> lcScene: CloudSceneUniforms;
+
+@group(1) @binding(0) var lcTransmittanceTex: texture_2d<f32>;
+@group(1) @binding(1) var lcSkyIrradianceTex: texture_2d<f32>;
+@group(1) @binding(4) var lcCloudNoiseTex: texture_3d<f32>;
+@group(1) @binding(5) var lcWeatherMapTex: texture_2d<f32>;
+@group(1) @binding(6) var lcDetailNoiseTex: texture_3d<f32>;
+@group(1) @binding(7) var lcCurlNoiseTex: texture_2d<f32>;
+@group(1) @binding(8) var lcBlueNoiseTex: texture_2d<f32>;
+@group(1) @binding(9) var lcColumns: texture_2d<f32>;
+@group(1) @binding(10) var lcLighting: texture_3d<f32>;
+@group(1) @binding(11) var lcColumnsFar: texture_2d<f32>;
+@group(1) @binding(12) var lcLightingFar: texture_3d<f32>;
+
+fn lcPixelDir(fullPx: vec2f) -> vec3f {
+  let ndc = vec2f(
+    (fullPx.x * lc.viewport.z) * 2.0 - 1.0,
+    1.0 - (fullPx.y * lc.viewport.w) * 2.0
+  );
+  return normalize(
+    lc.camForward.xyz +
+    lc.camRight.xyz * (ndc.x * lc.camRight.w) +
+    lc.camUp.xyz * (ndc.y * lc.camUp.w)
+  );
+}
+
+fn lcHeightAt(relPos: vec3f) -> f32 {
+  let r0 = lc.planet.x + lc.camForward.w;
+  let y = dot(relPos, relPos) + 2.0 * r0 * dot(relPos, lc.localUp.xyz);
+  let dh = y / (sqrt(max(0.0, r0 * r0 + y)) + r0);
+  return lc.camForward.w + dh;
+}
+
+fn lcSphereRoots(dir: vec3f, altM: f32) -> vec2f {
+  let r0 = lc.planet.x + lc.camForward.w;
+  let rShell = lc.planet.x + altM;
+  let b = r0 * dot(lc.localUp.xyz, dir);
+  let c = (lc.camForward.w - altM) * (r0 + rShell);
+  let disc = b * b - c;
+  if (disc < 0.0) {
+    return vec2f(-1.0, -1.0);
+  }
+  let sq = sqrt(disc);
+  let q = -b - select(-sq, sq, b >= 0.0);
+  if (q == 0.0) {
+    return vec2f(0.0);
+  }
+  return vec2f(min(q, c / q), max(q, c / q));
+}
+
+struct LcViewRay {
+  ground: f32,
+  sky: f32,
+  limit: f32,
+  s0: vec2f,
+  s1: vec2f,
+};
+
+fn lcViewRay(dir: vec3f) -> LcViewRay {
+  var ray: LcViewRay;
+  ray.ground = lcSphereRoots(dir, 0.0).x;
+  let mu = dot(dir, lc.localUp.xyz);
+  let halfWidth = 0.72 * lc.rayInfo.z * dot(dir, lc.camForward.xyz);
+  ray.sky = smoothstep(-halfWidth, halfWidth, mu - lc.rayInfo.x);
+  ray.limit = mix(165000.0, 225000.0, smoothstep(3000.0, 16000.0, lc.camForward.w));
+  let outer = lcSphereRoots(dir, lc.cloudGeom.x + lc.cloudGeom.y);
+  let start = max(outer.x, 0.0);
+  let end = min(outer.y, select(ray.limit, min(ray.limit, ray.ground), ray.ground > 0.0));
+  if (end <= start) {
+    return ray;
+  }
+  let inner = lcSphereRoots(dir, lc.cloudGeom.x);
+  if (inner.y <= start || inner.x >= end) {
+    ray.s0 = vec2f(start, end);
+  } else if (inner.x <= start) {
+    if (inner.y < end) {
+      ray.s0 = vec2f(inner.y, end);
+    }
+  } else {
+    ray.s0 = vec2f(start, inner.x);
+    if (inner.y < end) {
+      ray.s1 = vec2f(inner.y, end);
+    }
+  }
+  return ray;
+}
+
+// Main pipeline matches MapZeta AtmosphereComposite sky chromaticity verbatim (no standalone tint shift).
+fn lcDayAir(rgb: vec3f, _mu: f32) -> vec3f {
+  return rgb;
+}
+
+fn lcAtmTopDistKm(hKm: f32, mu: f32) -> f32 {
+  let rBot = lc.planet.x * 0.001;
+  let rTop = lc.planet.y * 0.001;
+  let r = rBot + hKm;
+  let diff = rTop - r;
+  return max(0.0, sqrt(max(0.0, r * r * mu * mu + diff * (rTop + r))) - r * mu);
+}
+
+fn lcSampleTransmittance(hKm: f32, mu: f32) -> vec3f {
+  let rBot = lc.planet.x * 0.001;
+  let rTop = lc.planet.y * 0.001;
+  let h = max(0.0, hKm);
+  let r = rBot + h;
+  let horizon = -sqrt(max(0.0, h * (2.0 * rBot + h))) / r;
+  let limbVis = smoothstep(horizon - 0.0038, horizon + 0.0055, mu);
+  if (limbVis <= 0.0) {
+    return vec3f(0.0);
+  }
+  let muSafe = max(mu, horizon + 0.0004);
+  let bigH = sqrt((rTop - rBot) * (rTop + rBot));
+  let rho = sqrt(max(0.0, h * (2.0 * rBot + h)));
+  let d = lcAtmTopDistKm(h, muSafe);
+  let dMin = rTop - r;
+  let uv = vec2f((d - dMin) / max(rho + bigH - dMin, 1e-6), rho / bigH);
+  let dims = vec2f(textureDimensions(lcTransmittanceTex));
+  return textureSampleLevel(lcTransmittanceTex, lcClampLinear, mzHalfTexelUv2(uv, dims), 0.0).rgb * limbVis;
+}
+
+fn lcSampleSkyIrradiance(hKm: f32, mu: f32) -> vec3f {
+  let spanKm = (lc.planet.y - lc.planet.x) * 0.001;
+  let uv = vec2f(
+    mu * 0.5 + 0.5,
+    sqrt(max(0.0, hKm / max(1e-4, spanKm)))
+  );
+  let dims = vec2f(textureDimensions(lcSkyIrradianceTex));
+  return textureSampleLevel(lcSkyIrradianceTex, lcClampLinear, mzHalfTexelUv2(uv, dims), 0.0).rgb;
+}
+
+fn lcAtmDensity(hKm: f32) -> vec3f {
+  let spanKm = (lc.planet.y - lc.planet.x) * 0.001;
+  if (hKm < -0.001 || hKm > spanKm) {
+    return vec3f(0.0);
+  }
+  let h = max(0.0, hKm);
+  let oz = max(0.0, min(
+    (h - lc.ozoneProfile.x) / max(1e-4, lc.ozoneProfile.y - lc.ozoneProfile.x),
+    (lc.ozoneProfile.z - h) / max(1e-4, lc.ozoneProfile.z - lc.ozoneProfile.y)
+  ));
+  return vec3f(
+    exp(-h / (lc.planet.z * 0.001)),
+    exp(-h / (lc.planet.w * 0.001)),
+    oz
+  );
+}
+
+fn lcAtmExtinction(d: vec3f) -> vec3f {
+  return lc.rayleigh.rgb * d.x + lc.mieExtinction.rgb * d.y + lc.ozoneExtinction.rgb * d.z;
+}
+
+struct LcAirSegment {
+  inScatter: vec3f,
+  transmittance: f32,
+};

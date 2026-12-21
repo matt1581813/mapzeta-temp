@@ -18,7 +18,7 @@ import { readCameraControllerPatch } from '../shared/protocol/CameraInputProtoco
 import { CameraControllerHandle } from './CameraControllerHandle.js';
 import { CanvasInput } from './input/CanvasInput.js';
 import { readResourceCacheConfiguration } from '../shared/protocol/SceneCacheProtocol.js';
-import { validateWeatherPipeline } from '../shared/weather/WeatherConfiguration.js';
+import { validateCloudPipeline } from '../shared/volume/Clouds.js';
 import { validateVolumePipeline } from '../shared/volume/HomogeneousVolume.js';
 import {
   EnvironmentConfiguration,
@@ -167,7 +167,11 @@ export class Viewer extends EventTarget {
         hdrConfiguration?.enabled ?? false,
         antiAliasingConfiguration?.mode ?? 'off'
       );
-      validateWeatherPipeline(environment, hdrConfiguration?.enabled ?? false);
+      validateCloudPipeline(
+        environment,
+        hdrConfiguration?.enabled ?? false,
+        antiAliasingConfiguration?.mode ?? 'off'
+      );
     }
     const earthOrientation =
       options.earthOrientation === undefined
