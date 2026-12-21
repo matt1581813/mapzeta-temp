@@ -61,6 +61,14 @@ struct CloudSceneUniforms {
 @group(1) @binding(8) var lcBlueNoiseTex: texture_2d<f32>;
 @group(1) @binding(9) var lcColumnsAtlas: texture_2d_array<f32>;
 @group(1) @binding(10) var lcLightingAtlas: texture_3d<f32>;
+@group(1) @binding(11) var lcGrowthSlicesTex: texture_2d_array<f32>;
+
+fn lcSampleGrowthLift(uv: vec2f) -> vec4f {
+  return textureSampleLevel(lcGrowthSlicesTex, lcRepeatLinear, uv, 0, 0.0);
+}
+fn lcSampleGrowthCell(uv: vec2f) -> vec4f {
+  return textureSampleLevel(lcGrowthSlicesTex, lcRepeatLinear, uv, 1, 0.0);
+}
 
 fn lcActiveFieldShift() -> vec2f { return lcScene.fieldShift.xy; }
 fn lcActiveNearOrigin() -> vec2f { return lcScene.fieldFarBounds.zw; }

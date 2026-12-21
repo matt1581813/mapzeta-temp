@@ -54,7 +54,13 @@ fn lcProfileColumn(cell: vec2i, pitch: f32) -> LcProfileColumn {
 
 fn lcSlice(c: LcProfileColumn, h: f32) -> f32 {
   let p = c.base + vec3f(0.0, h * lc.cloudGeom.y / lc.cloudGeom.z, 0.0);
-  return lcMacroDensity(lcLayerAt(p, h, c.foot, c.climate, c.growth));
+  let m = lcLayerAt(p, h, c.foot, c.climate, c.growth);
+  let rho = lcMacroDensity(m);
+  if (lcTier > 0u && rho <= 0.0 && m.valid) {
+    // Conservative 3D occupancy floor so 3x3x3 dilation & cachedRho gate cover thin wisp halos.
+    return 0.00015;
+  }
+  return rho;
 }
 
 @compute @workgroup_size(8, 8)
@@ -208,8 +214,7 @@ fn lcIncident(en: vec2f, h: f32) -> vec4f {
 
 // Each dispatch advances only the previous collision source. The accumulator
 // is never fed back into the transport, including for sky and ground.
-@compute @workgroup_size(8, 8)
-fn lcScatter(@builtin(global_invocation_id) id: vec3u) {
+fn lcScatterCore(id: vec3u, writeOccupancy: bool) {
   let p = lcCellPosition(id);
   let centre = textureLoad(lcSource, vec3i(id), 0);
   let sums = textureLoad(lcOrders, vec3i(id), 0);
@@ -235,7 +240,39 @@ fn lcScatter(@builtin(global_invocation_id) id: vec3u) {
     }
   }
   let next = incoming * (lcAlbedo() * 0.1);
-  textureStore(lcSourceOut, vec3i(id), vec4f(next, centre.a));
+  var outG = next.g;
+  if (writeOccupancy) {
+    // Pack exact 3x3x3 conservative max-occupancy into final gen.source.g (unused by march)
+    // via 8 trilinear taps at (±0.5, ±0.5, ±0.5), strictly clamped inside Near or Far Z band.
+    let farGrid = i32(id.z) >= lcNearCount;
+    let zMin = f32(select(0, lcNearCount, farGrid)) + 0.5;
+    let zMax = f32(select(lcNearCount, lcNearCount + lcFarCount, farGrid)) - 0.5;
+    let invDims = vec3f(1.0 / lcGridSize, 1.0 / lcGridSize, 1.0 / f32(lcNearCount + lcFarCount));
+    let c = vec3f(f32(id.x) + 0.5, f32(id.y) + 0.5, f32(id.z) + 0.5);
+    var occ = centre.a;
+    for (var dz = -1; dz <= 1; dz += 2) {
+      let zTap = clamp(c.z + 0.5 * f32(dz), zMin, zMax) * invDims.z;
+      for (var dy = -1; dy <= 1; dy += 2) {
+        let yTap = clamp(c.y + 0.5 * f32(dy), 0.5, lcGridSize - 0.5) * invDims.y;
+        for (var dx = -1; dx <= 1; dx += 2) {
+          let xTap = clamp(c.x + 0.5 * f32(dx), 0.5, lcGridSize - 0.5) * invDims.x;
+          occ = max(occ, textureSampleLevel(lcSource, lcClampLinear, vec3f(xTap, yTap, zTap), 0.0).a);
+        }
+      }
+    }
+    outG = occ;
+  }
+  textureStore(lcSourceOut, vec3i(id), vec4f(next.r, outG, next.b, centre.a));
   // Dispatch three holds solar orders 3,2 and boundary orders 1..4 plus the tail.
   textureStore(lcOrdersOut, vec3i(id), vec4f(centre.r, sums.r, sums.ba + next.gb));
+}
+
+@compute @workgroup_size(8, 8)
+fn lcScatter(@builtin(global_invocation_id) id: vec3u) {
+  lcScatterCore(id, false);
+}
+
+@compute @workgroup_size(8, 8)
+fn lcScatterFinal(@builtin(global_invocation_id) id: vec3u) {
+  lcScatterCore(id, true);
 }

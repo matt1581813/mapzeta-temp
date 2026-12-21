@@ -441,6 +441,7 @@ export class CloudScenePass {
       res.noiseView,
       res.weatherMapView,
       res.detailView,
+      res.growthSlicesView,
       signal
     );
     signal.throwIfAborted();
@@ -525,6 +526,7 @@ export class CloudScenePass {
           tex2d(8),
           tex2dArray(9),
           tex3d(10),
+          tex2dArray(11),
           tex3d(14),
           tex3d(15),
         ],
@@ -623,6 +625,7 @@ export class CloudScenePass {
           { binding: 8, resource: b.resources.get(res.blueNoiseView) },
           { binding: 9, resource: b.resources.get(gen.columns) },
           { binding: 10, resource: b.resources.get(gen.lighting) },
+          { binding: 11, resource: b.resources.get(res.growthSlicesView) },
           { binding: 14, resource: b.resources.get(gen.source) },
           { binding: 15, resource: b.resources.get(gen.orders) },
         ],
@@ -657,10 +660,19 @@ export class CloudScenePass {
   }
 
   private _fieldConstants(): Record<string, number> {
+    const tier =
+      this._profile.quality === 'reference'
+        ? 0
+        : this._profile.quality === 'high'
+          ? 1
+          : this._profile.quality === 'medium'
+            ? 2
+            : 3;
     return {
       lcGridSize: this._profile.fieldGridSize,
       lcNearCount: this._profile.fieldNearSlices,
       lcFarCount: this._profile.fieldFarSlices,
+      lcTier: tier,
     };
   }
 
@@ -689,38 +701,22 @@ fn lcDiagAdd64(loIdx: u32, hiIdx: u32, val: u32) {
   if (prev + val < prev) { atomicAdd(&lcDiag.c[hiIdx], 1u); }
 }`
         )
+        .replace('/* CLOUD_DIAG_INIT */', 'atomicAdd(&lcDiag.c[0], 1u);')
         .replace(
-          '/* CLOUD_DIAG_INIT */',
-          'atomicAdd(&lcDiag.c[0], 1u); var diagSteps = 0u; var diagRad = 0u; var diagNonZero = 0u; var diagSkipM = 0.0;'
+          '/* CLOUD_DIAG_TRACE_INIT */',
+          'var diagSteps = 0u; var diagRad = 0u; var diagNonZero = 0u; var diagSkipM = 0.0;'
         )
-        .replace(
-          '/* CLOUD_DIAG_CLIP */',
-          'if (clippedByScene) { atomicAdd(&lcDiag.c[2], 1u); }'
-        )
-        .replace(
-          '/* CLOUD_DIAG_SHELL_HIT */',
-          'atomicAdd(&lcDiag.c[1], 1u);'
-        )
-        .replace(
-          '/* CLOUD_DIAG_SKIP */',
-          'diagSkipM += max(0.0, end - t);'
-        )
-        .replace(
-          '/* CLOUD_DIAG_STEP */',
-          'diagSteps += 1u;'
-        )
-        .replace(
-          '/* CLOUD_DIAG_NONZERO */',
-          'diagNonZero += 1u;'
-        )
-        .replace(
-          '/* CLOUD_DIAG_RADIANCE */',
-          'diagRad += 1u;'
-        )
+        .replace('/* CLOUD_DIAG_CLIP */', 'if (clippedByScene) { atomicAdd(&lcDiag.c[2], 1u); }')
+        .replace('/* CLOUD_DIAG_SHELL_HIT */', 'atomicAdd(&lcDiag.c[1], 1u);')
+        .replaceAll('/* CLOUD_DIAG_SKIP */', 'diagSkipM += max(0.0, end - t);')
+        .replaceAll('/* CLOUD_DIAG_STEP */', 'diagSteps += 1u;')
+        .replaceAll('/* CLOUD_DIAG_NONZERO */', 'diagNonZero += 1u;')
+        .replaceAll('/* CLOUD_DIAG_RADIANCE */', 'diagRad += 1u;')
         .replace(
           '/* CLOUD_DIAG_FLUSH */',
           `if (raw > 0.0001) { atomicAdd(&lcDiag.c[3], 1u); }
-  if (trans <= 0.0015) { atomicAdd(&lcDiag.c[4], 1u); }
+  let diagExit = select(0.0015, select(0.010, select(0.015, 0.022, lcTier == 3u), lcTier >= 2u), lcTier > 0u);
+  if (trans <= diagExit) { atomicAdd(&lcDiag.c[4], 1u); }
   atomicMax(&lcDiag.c[6], diagSteps);
   atomicAdd(&lcDiag.c[7], u32(clamp(trans, 0.0, 1.0) * 1000.0 + 0.5));
   lcDiagAdd64(8u, 9u, diagSteps);

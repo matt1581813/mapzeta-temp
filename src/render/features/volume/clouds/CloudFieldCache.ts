@@ -261,6 +261,7 @@ export async function createManagedCloudFieldCache(
   noiseView: GPUTextureView,
   weatherView: GPUTextureView,
   detailView: GPUTextureView,
+  growthSlicesView: GPUTextureView,
   signal?: AbortSignal
 ): Promise<ManagedCloudFieldCache> {
   signal?.throwIfAborted();
@@ -270,6 +271,14 @@ export async function createManagedCloudFieldCache(
   const totalSlices = nearSlices + farSlices;
   const lightingChunks = Math.max(1, profileConfig.fieldLightingChunks);
   const timeSliced = profileConfig.fieldTimeSliced;
+  const tierIndex =
+    profileConfig.quality === 'reference'
+      ? 0
+      : profileConfig.quality === 'high'
+        ? 1
+        : profileConfig.quality === 'medium'
+          ? 2
+          : 3;
   const workgroupsXY = gridSize / 8;
   const chunkSlices = Math.ceil(totalSlices / lightingChunks);
 
@@ -310,10 +319,10 @@ export async function createManagedCloudFieldCache(
   try {
     const code = prefix + '\n' + fieldCode;
     const source = await createShaderSource({
-      id: `mapzeta/clouds/fieldCache/g${gridSize}_n${nearSlices}_f${farSlices}`,
+      id: `mapzeta/clouds/fieldCache/g${gridSize}_n${nearSlices}_f${farSlices}_t${tierIndex}`,
       stage: 'compute',
       code,
-      entryPoints: ['lcBuildColumns', 'lcBuildLighting', 'lcScatter'],
+      entryPoints: ['lcBuildColumns', 'lcBuildLighting', 'lcScatter', 'lcScatterFinal'],
     });
     module = await backend.shaderCompiler.acquireModule({ source });
     signal?.throwIfAborted();
@@ -362,11 +371,11 @@ export async function createManagedCloudFieldCache(
     ] = await Promise.all([
       backend.bindGroupLayouts.getOrCreate({ entries: [] }),
       backend.bindGroupLayouts.getOrCreate({ entries: [uboEntry, wrapEntry] }),
-      backend.bindGroupLayouts.getOrCreate({ entries: [tex3d(4), tex2d(5), tex3d(6)] }),
+      backend.bindGroupLayouts.getOrCreate({ entries: [tex3d(4), tex2d(5), tex3d(6), tex2dArray(11)] }),
       backend.bindGroupLayouts.getOrCreate({ entries: [stor2dArray(0), stor3d(1)] }),
       backend.bindGroupLayouts.getOrCreate({ entries: [uboEntry, wrapEntry, clampEntry] }),
       backend.bindGroupLayouts.getOrCreate({
-        entries: [tex3d(4), tex2d(5), tex3d(6), tex2dArray(9), tex3d(13)],
+        entries: [tex3d(4), tex2d(5), tex3d(6), tex2dArray(9), tex2dArray(11), tex3d(13)],
       }),
       backend.bindGroupLayouts.getOrCreate({ entries: [stor3d(2), stor3d(5), stor3d(6)] }),
       backend.bindGroupLayouts.getOrCreate({ entries: [uboEntry, clampEntry] }),
@@ -375,14 +384,19 @@ export async function createManagedCloudFieldCache(
     ]);
     signal?.throwIfAborted();
 
-    const constants = {
+    const gridConstants = {
       lcGridSize: gridSize,
       lcNearCount: nearSlices,
       lcFarCount: farSlices,
     };
+    const buildConstants = {
+      ...gridConstants,
+      lcTier: tierIndex,
+    };
     const makePipe = async (
       entryPoint: string,
-      layouts: readonly [BindGroupLayoutRecord, BindGroupLayoutRecord, BindGroupLayoutRecord]
+      layouts: readonly [BindGroupLayoutRecord, BindGroupLayoutRecord, BindGroupLayoutRecord],
+      constants: Record<string, number>
     ): Promise<GPUComputePipeline> => {
       const pl = await backend.pipelineLayouts.getOrCreate([layouts[0], layouts[1], layouts[2], emptyLayout]);
       const handle = await backend.pipelineCompiler.acquireCompute({
@@ -393,10 +407,11 @@ export async function createManagedCloudFieldCache(
       return handle.pipeline!;
     };
 
-    const [buildPipe, lightPipe, scatterPipe] = await Promise.all([
-      makePipe('lcBuildColumns', [buildG0, buildG1, buildG2]),
-      makePipe('lcBuildLighting', [lightG0, lightG1, lightG2]),
-      makePipe('lcScatter', [scatterG0, scatterG1, scatterG2]),
+    const [buildPipe, lightPipe, scatterPipe, scatterFinalPipe] = await Promise.all([
+      makePipe('lcBuildColumns', [buildG0, buildG1, buildG2], buildConstants),
+      makePipe('lcBuildLighting', [lightG0, lightG1, lightG2], gridConstants),
+      makePipe('lcScatter', [scatterG0, scatterG1, scatterG2], gridConstants),
+      makePipe('lcScatterFinal', [scatterG0, scatterG1, scatterG2], gridConstants),
     ]);
     signal?.throwIfAborted();
 
@@ -480,6 +495,7 @@ export async function createManagedCloudFieldCache(
           [5, weatherView],
           [6, detailView],
           [9, g.columns],
+          [11, growthSlicesView],
           [13, profileTex],
         ]),
         bind(lightG2, [
@@ -508,6 +524,7 @@ export async function createManagedCloudFieldCache(
         [4, noiseView],
         [5, weatherView],
         [6, detailView],
+        [11, growthSlicesView],
       ]),
       bind(lightG0, [
         [0, cacheUniformBuf],
@@ -641,13 +658,14 @@ export async function createManagedCloudFieldCache(
         sliceStaged = true;
       },
       encode(pass: GPUComputePassEncoder): void {
+        const finalScatter = tierIndex > 0 ? scatterFinalPipe : scatterPipe;
         if (burstStaged) {
           const set = genSets[frontIdx];
           dispatchStage(pass, buildPipe, b0, b1, set.buildOut, 1);
           dispatchStage(pass, lightPipe, l0, set.lightIn, set.lightOut, totalSlices);
           dispatchStage(pass, scatterPipe, s0, sScratchIn, set.scatterOut, totalSlices);
           dispatchStage(pass, scatterPipe, s0, set.scatterBackIn, sScratchOut, totalSlices);
-          dispatchStage(pass, scatterPipe, s0, sScratchIn, set.scatterOut, totalSlices);
+          dispatchStage(pass, finalScatter, s0, sScratchIn, set.scatterOut, totalSlices);
           return;
         }
         if (!sliceStaged) {
@@ -665,10 +683,12 @@ export async function createManagedCloudFieldCache(
           }
         } else {
           const scatterIdx = sliceStepIndex - lightingChunks - 1; // 0, 1, 2
-          if (scatterIdx === 0 || scatterIdx === 2) {
+          if (scatterIdx === 0) {
             dispatchStage(pass, scatterPipe, s0, sScratchIn, set.scatterOut, totalSlices);
-          } else {
+          } else if (scatterIdx === 1) {
             dispatchStage(pass, scatterPipe, s0, set.scatterBackIn, sScratchOut, totalSlices);
+          } else {
+            dispatchStage(pass, finalScatter, s0, sScratchIn, set.scatterOut, totalSlices);
           }
         }
       },

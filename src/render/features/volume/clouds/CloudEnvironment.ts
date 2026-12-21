@@ -46,6 +46,7 @@ export interface CloudStaticResources {
   readonly curlView: GPUTextureView;
   readonly blueNoiseView: GPUTextureView;
   readonly weatherMapView: GPUTextureView;
+  readonly growthSlicesView: GPUTextureView;
 }
 
 /** Reference-counted cloud generation aligned to one completed AtmosphereMedium generation. */
@@ -397,7 +398,14 @@ export class CloudEnvironment {
       format: 'rgba8unorm',
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
-    this._staticTextures.push(macroTex, detailTex, curlTex, blueNoiseTex, weatherMapTex);
+    const growthSlicesTex = b.createTextureResource({
+      label: 'MapZeta cloud growth 2D slices 128x2',
+      size: [CLOUD_NOISE_SIZE, CLOUD_NOISE_SIZE, 2],
+      dimension: '2d',
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+    });
+    this._staticTextures.push(macroTex, detailTex, curlTex, blueNoiseTex, weatherMapTex, growthSlicesTex);
 
     b.device.queue.writeTexture(
       { texture: blueNoiseTex },
@@ -423,6 +431,7 @@ export class CloudEnvironment {
         'lcBakeCurl128Main',
         'lcMipDownsample3dMain',
         'lcMipDownsample2dMain',
+        'lcBakeGrowthSlicesMain',
       ],
     });
     this._noiseBakeModule = await b.shaderCompiler.acquireModule({ source: bakeSource });
@@ -431,7 +440,7 @@ export class CloudEnvironment {
     }
 
     const CS = GPUShaderStage.COMPUTE;
-    const [emptyLayout, bake3dLayout, bakeCurlLayout, mip3dLayout, mip2dLayout] = await Promise.all([
+    const [emptyLayout, bake3dLayout, bakeCurlLayout, mip3dLayout, mip2dLayout, growthSliceLayout] = await Promise.all([
       b.bindGroupLayouts.getOrCreate({ entries: [] }),
       b.bindGroupLayouts.getOrCreate({
         entries: [{ binding: 0, visibility: CS, storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '3d' } }],
@@ -451,6 +460,12 @@ export class CloudEnvironment {
           { binding: 3, visibility: CS, texture: { sampleType: 'float', viewDimension: '2d' } },
         ],
       }),
+      b.bindGroupLayouts.getOrCreate({
+        entries: [
+          { binding: 1, visibility: CS, texture: { sampleType: 'float', viewDimension: '3d' } },
+          { binding: 4, visibility: CS, storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d-array' } },
+        ],
+      }),
     ]);
 
     const makeBakePipe = async (
@@ -466,12 +481,13 @@ export class CloudEnvironment {
       return handle.pipeline!;
     };
 
-    const [macroPipe, detailPipe, curlPipe, mip3dPipe, mip2dPipe] = await Promise.all([
+    const [macroPipe, detailPipe, curlPipe, mip3dPipe, mip2dPipe, growthSlicePipe] = await Promise.all([
       makeBakePipe('lcBakeNoise128Main', bake3dLayout),
       makeBakePipe('lcBakeDetail64Main', bake3dLayout),
       makeBakePipe('lcBakeCurl128Main', bakeCurlLayout),
       makeBakePipe('lcMipDownsample3dMain', mip3dLayout),
       makeBakePipe('lcMipDownsample2dMain', mip2dLayout),
+      makeBakePipe('lcBakeGrowthSlicesMain', growthSliceLayout),
     ]);
 
     const dispatches: NoiseBakeDispatch[] = [];
@@ -506,6 +522,25 @@ export class CloudEnvironment {
     };
 
     await queue3d(macroTex, macroMipDims, macroPipe, 'Macro128');
+    const growthSlicesView = b.createTextureView(growthSlicesTex, { dimension: '2d-array' });
+    const macroMip0View = b.createTextureView(macroTex, { dimension: '3d', baseMipLevel: 0, mipLevelCount: 1 });
+    const growthGroup = await b.bindGroups.getOrCreate({
+      layout: growthSliceLayout,
+      bindings: [
+        { binding: 1, resource: b.resources.get(macroMip0View) },
+        { binding: 4, resource: b.resources.get(growthSlicesView) },
+      ],
+    });
+    this._noiseBakeGroups.push(growthGroup);
+    const gwg = Math.ceil(CLOUD_NOISE_SIZE / 8);
+    dispatches.push({
+      label: 'MapZeta cloud bake GrowthSlices128x2',
+      pipeline: growthSlicePipe,
+      group: growthGroup.bindGroup!,
+      wx: gwg,
+      wy: gwg,
+      wz: 2,
+    });
     await queue3d(detailTex, detailMipDims, detailPipe, 'Detail64');
 
     const curlViews = curlMipDims.map((_, level) =>
@@ -540,6 +575,7 @@ export class CloudEnvironment {
       curlView: b.createTextureView(curlTex, { dimension: '2d' }),
       blueNoiseView: b.createTextureView(blueNoiseTex, { dimension: '2d' }),
       weatherMapView: b.createTextureView(weatherMapTex, { dimension: '2d' }),
+      growthSlicesView,
     });
     this._staticResources = result;
     return result;

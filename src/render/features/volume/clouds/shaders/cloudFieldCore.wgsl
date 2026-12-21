@@ -69,6 +69,8 @@ fn lcToRefPos(relPos: vec3f, h: f32) -> vec3f {
 override lcGridSize: f32 = 256.0;
 override lcNearCount: i32 = 32;
 override lcFarCount: i32 = 24;
+// Quality tier specialization: 0 = reference (bit-exact v0.7.0), 1 = high, 2 = medium, 3 = low.
+override lcTier: u32 = 0u;
 
 fn lcNearPitch() -> f32 { return 13000.0 / lcGridSize; }
 fn lcFarPitch() -> f32 { return 84000.0 / lcGridSize; }
@@ -212,6 +214,17 @@ fn lcEvalMacroField(pRef: vec3f, h: f32, footRef: f32) -> LcMacroField {
   return lcLayerAt(advected, h, footRef, climate, lcGrowthAt(colBase, climate));
 }
 
+// Fast macro evaluation reusing a group-hoisted (climate, growth) pair.
+// Synoptic weather/lift/cell wavelengths are 13.5..55 km, so hoisting once per 4-sample group (< 450 m span)
+// cuts 75% of weather/growth texture fetches & sin/cos/pow ALU with full procedural cauliflower sharpness.
+fn lcEvalMacroWithGrowth(pRef: vec3f, h: f32, footRef: f32, climate: vec4f, growth: LcGrowth) -> LcMacroField {
+  if (h <= lcFloorH(climate.b) || h >= growth.localTop) {
+    return LcMacroField();
+  }
+  let advected = pRef + lc.cloudFlow.xyz + LC_FIELD_BIAS;
+  return lcLayerAt(advected, h, footRef, climate, growth);
+}
+
 fn lcGrowthAt(colBase: vec3f, climate: vec4f) -> LcGrowth {
   let deck = lc.organization.w;
   let overcastW = deck * deck;
@@ -229,10 +242,10 @@ fn lcGrowthAt(colBase: vec3f, climate: vec4f) -> LcGrowth {
   let regimeShift = axes.x * vec2f(7430.0, 5290.0) + axes.y * vec2f(-11850.0, 8670.0);
   let baseWarp = colBase.xz + macroWave + regimeShift;
   let liftXz = vec2f(baseWarp.x * 0.8746197 - baseWarp.y * 0.4848096, baseWarp.x * 0.4848096 + baseWarp.y * 0.8746197);
-  let lift = lcCloudGrain4(vec3f(liftXz.x * (1.0 / 5620.0), colBase.y * (1.0 / 4480.0), liftXz.y * (1.0 / 6180.0)) + vec3f(0.23, 0.36, 0.83), 0.0);
+  let lift = lcSampleGrowthLift(vec2f(liftXz.x * (1.0 / 5620.0) + 0.23, liftXz.y * (1.0 / 6180.0) + 0.83));
   let cellWarp = baseWarp + (lift.rb - vec2f(0.5)) * 340.0;
   let cellXz = vec2f(cellWarp.x * 0.6018150 + cellWarp.y * 0.7986355, -cellWarp.x * 0.7986355 + cellWarp.y * 0.6018150);
-  let cell = lcCloudGrain4(vec3f(cellXz.y * (1.0 / 7940.0), colBase.y * 0.000096, cellXz.x * (1.0 / 6890.0)) + vec3f(0.14, 0.81, 0.24), 0.0);
+  let cell = lcSampleGrowthCell(vec2f(cellXz.y * (1.0 / 7940.0) + 0.14, cellXz.x * (1.0 / 6890.0) + 0.24));
 
   // Multi-scale WMO low-cloud morph hierarchy: mixes flat wispy humilis, medium mediocris, and towering multi-peak congestus.
   let liftMix = smoothstep(0.24, 0.76, cell.g * 0.48 + cell.b * 0.24 + cloudType * 0.34 + 0.18 * (cell.r - 0.43));
@@ -289,6 +302,38 @@ fn lcLayerAt(advected: vec3f, h: f32, footRef: f32, climate: vec4f, growth: LcGr
   let heroSeed = smoothstep(0.40, 0.84, weather * 0.34 + cell.b * 0.34 + cloudType * 0.18 + lift.b * 0.14 + synopticBias * 0.35);
   let head = heat * (0.156 + 1.424 * max(0.0, rising) + 0.16 * convection + 0.34 * heroSeed);
 
+  let towering =
+    (0.29 - 0.094 * heat - 0.185 * convection) * hCol * hCol +
+    (0.34 - 0.125 * convection - 0.06 * heroSeed) * hCol * hCol * hCol;
+  let lclRoll = (1.0 - smoothstep(0.0, 0.14, hCol)) * (0.14 - 0.06 * deck);
+  let shoulder = smoothstep(0.03, 0.24, hCol) * (1.0 - smoothstep(0.25, 0.60, hCol));
+  let cap = clamp(2.44 * hCol - 0.51, 0.0, 1.0);
+  let calm = 1.0 - smoothstep(0.318, 0.587, cloud);
+  let cloudCut = 0.98 * (1.0 - smoothstep(0.0, 0.31, cloud));
+
+  // Bit-exact conservative pre-reject before 3D roll/billow texture fetches:
+  // billow in [0,1]^4 contributes strictly <= 0.62 to mass and <= 0.11 to stratus.
+  let massBase =
+    rising - 0.168 - towering + head * hCol * 0.37 - lclRoll +
+    0.433 * (cloud - 0.32) + (0.022 + 0.071 * deck) * (water - 0.5) +
+    cap * (0.178 * (convection - 0.46) + 0.107 * (lift.g - 0.41)) * (1.0 - 0.55 * calmSheet) +
+    heroSeed * (0.045 + 0.125 * smoothstep(0.18, 0.72, hCol)) -
+    (1.0 - heroSeed) * (1.0 - deck) * (0.048 + 0.048 * deepLayerMask) -
+    calm * 0.068;
+  let stratusBase =
+    0.115 - 0.46 * abs(hCol - 0.30) +
+    0.34 * (weather - 0.5) +
+    0.28 * (lift.b - 0.5) +
+    synopticBias * 0.55 +
+    deck * (water - 0.5) * 0.136;
+  let humilisBand = smoothstep(0.04, 0.15, hCol) * (1.0 - smoothstep(0.18, 0.36, hCol));
+  if (humilisBand <= 0.0 || weather <= 0.24 || cloud <= 0.20) {
+    let upperBound = max(massBase + 0.62, stratusBase + 0.11 - 0.305 * (1.0 - deck)) + 0.03 - cloudCut;
+    if (upperBound <= -0.18) {
+      return out;
+    }
+  }
+
   let clusterShear = vec3f(
     -130.0 + 95.0 * (cell.b - 0.5),
     12.0 + 18.0 * (heroSeed - 0.3),
@@ -300,12 +345,52 @@ fn lcLayerAt(advected: vec3f, h: f32, footRef: f32, climate: vec4f, growth: LcGr
   q += vec3f(growth.shift.x, 32.0 * (cell.g - 0.48), growth.shift.y);
 
   let lodBillow = clamp(log2(max(1.0, footRef * (128.0 / 1370.0))), 0.0, 5.0);
-  let roll = lcCloudGrain4(lcBillowUv(q.zxy * 0.71) + vec3f(0.22, 0.61, 0.37), lodBillow);
-  q += (roll.gar - vec3f(0.49)) * vec3f(64.0, 41.0, -58.0);
+  if (lcTier == 0u) {
+    let roll = lcCloudGrain4(lcBillowUv(q.zxy * 0.71) + vec3f(0.22, 0.61, 0.37), lodBillow);
+    q += (roll.gar - vec3f(0.49)) * vec3f(64.0, 41.0, -58.0);
+  } else {
+    let rollCut = select(38.0, select(28.0, 20.0, lcTier == 3u), lcTier >= 2u);
+    if (footRef < rollCut) {
+      let rollW = 1.0 - smoothstep(rollCut * 0.62, rollCut, footRef);
+      let roll = lcCloudGrain4(lcBillowUv(q.zxy * 0.71) + vec3f(0.22, 0.61, 0.37), lodBillow);
+      q += (roll.gar - vec3f(0.49)) * (vec3f(64.0, 41.0, -58.0) * rollW);
+    }
+  }
   let billow = lcCloudGrain4(lcBillowUv(q), lodBillow);
 
-  // One lifting surface per advected column. Keep the vertical coordinate of
-  // the relief probes fixed so a rising parcel crosses the same LCL only once.
+  var mass =
+    massBase +
+    (billow.r - 0.46) * ((0.255 + 0.44 * hCol) * (1.0 - 0.72 * calmSheet)) +
+    0.185 * (billow.g - 0.5) * (1.0 - 0.74 * calmSheet) +
+    0.060 * (billow.a - 0.49) * (1.0 - 0.60 * calmSheet) +
+    shoulder * (0.026 + 0.075 * (billow.r - 0.49)) * (1.0 - deck) +
+    cap * (0.088 * (billow.b - 0.5)) * (1.0 - 0.55 * calmSheet);
+
+  let stratus = stratusBase + (0.18 - 0.14 * calmSheet) * (billow.r - 0.465);
+  mass = lcSmax(mass, stratus - 0.305 * (1.0 - deck), 0.105) - cloudCut;
+
+  if (humilisBand > 0.0) {
+    let humilisCell = smoothstep(0.62, 0.88, billow.r * 0.58 + billow.a * 0.42) * smoothstep(0.24, 0.66, weather);
+    let humilisW = humilisBand * humilisCell * (1.0 - deck * 0.75) * smoothstep(0.20, 0.44, cloud);
+    if (humilisW > 0.02) {
+      mass = lcSmax(mass, mix(-0.18, 0.11, humilisW), 0.05);
+    }
+  }
+
+  // Varied asymmetric upper-crown taper above hCol = 0.54 (breaks smooth round mushroom domes).
+  let crownU = clamp((hCol - 0.54) * (1.0 / 0.46), 0.0, 1.0);
+  if (crownU > 0.0) {
+    let crownRelief = 0.30 * (billow.r - 0.46) + 0.24 * (billow.a - 0.49) + 0.16 * (convection - 0.50);
+    let crownCurv = mix(1.28, 0.84, heroSeed * 0.60 + convection * 0.40);
+    let crownDrop = crownU * crownU * crownCurv - crownU * crownRelief;
+    mass -= max(0.0, crownDrop);
+  }
+
+  if (mass <= -0.18) {
+    return out;
+  }
+
+  // One lifting surface per advected column — evaluated ONLY for valid cloud-support samples (mass > -0.18)!
   let depth = lc.cloudGeom.y;
   let widthM = min(0.27 * depth, 142.0 + 0.018 * depth);
   let amplitudeM = min(0.115 * depth, 158.0) * (1.0 - 0.84 * overcastW);
@@ -324,59 +409,7 @@ fn lcLayerAt(advected: vec3f, h: f32, footRef: f32, climate: vec4f, growth: LcGr
   out.condensation = smoothstep(0.0, widthM, aboveM);
   let base = 0.60 * out.condensation - 0.06;
 
-  let towering =
-    (0.29 - 0.094 * heat - 0.185 * convection) * hCol * hCol +
-    (0.34 - 0.125 * convection - 0.06 * heroSeed) * hCol * hCol * hCol;
-  let lclRoll = (1.0 - smoothstep(0.0, 0.14, hCol)) * (0.14 - 0.06 * deck);
-  var mass =
-    rising +
-    (billow.r - 0.46) * ((0.255 + 0.44 * hCol) * (1.0 - 0.72 * calmSheet)) +
-    0.185 * (billow.g - 0.5) * (1.0 - 0.74 * calmSheet) +
-    0.060 * (billow.a - 0.49) * (1.0 - 0.60 * calmSheet) -
-    0.168 - towering +
-    head * hCol * 0.37 -
-    lclRoll;
-
-  let shoulder = smoothstep(0.03, 0.24, hCol) * (1.0 - smoothstep(0.25, 0.60, hCol));
-  mass += shoulder * (0.026 + 0.075 * (billow.r - 0.49)) * (1.0 - deck);
-  mass += 0.433 * (cloud - 0.32) + (0.022 + 0.071 * deck) * (water - 0.5);
-
-  let cap = clamp(2.44 * hCol - 0.51, 0.0, 1.0);
-  mass += cap * (0.178 * (convection - 0.46) + 0.107 * (lift.g - 0.41) + 0.088 * (billow.b - 0.5)) * (1.0 - 0.55 * calmSheet);
-  mass += heroSeed * (0.045 + 0.125 * smoothstep(0.18, 0.72, hCol));
-  mass -= (1.0 - heroSeed) * (1.0 - deck) * (0.048 + 0.048 * deepLayerMask);
-
-  // Keep cloud mass strictly meteorological and independent of instantaneous sun elevation (P1-2).
-  let calm = 1.0 - smoothstep(0.318, 0.587, cloud);
-  mass -= calm * 0.068;
-
-  var stratus =
-    0.115 - 0.46 * abs(hCol - 0.30) +
-    (0.18 - 0.14 * calmSheet) * (billow.r - 0.465) +
-    0.34 * (weather - 0.5) +
-    0.28 * (lift.b - 0.5) +
-    synopticBias * 0.55;
-  stratus += deck * (water - 0.5) * 0.136;
-  mass = lcSmax(mass, stratus - 0.305 * (1.0 - deck), 0.105);
-  mass -= 0.98 * (1.0 - smoothstep(0.0, 0.31, cloud));
-
-  let humilisBand = smoothstep(0.04, 0.15, hCol) * (1.0 - smoothstep(0.18, 0.36, hCol));
-  let humilisCell = smoothstep(0.62, 0.88, billow.r * 0.58 + billow.a * 0.42) * smoothstep(0.24, 0.66, weather);
-  let humilisW = humilisBand * humilisCell * (1.0 - deck * 0.75) * smoothstep(0.20, 0.44, cloud);
-  if (humilisW > 0.02) {
-    mass = lcSmax(mass, mix(-0.18, 0.11, humilisW), 0.05);
-  }
-
-  // Varied asymmetric upper-crown taper above hCol = 0.54 (breaks smooth round mushroom domes).
-  let crownU = clamp((hCol - 0.54) * (1.0 / 0.46), 0.0, 1.0);
-  if (crownU > 0.0) {
-    let crownRelief = 0.30 * (billow.r - 0.46) + 0.24 * (billow.a - 0.49) + 0.16 * (convection - 0.50);
-    let crownCurv = mix(1.28, 0.84, heroSeed * 0.60 + convection * 0.40);
-    let crownDrop = crownU * crownU * crownCurv - crownU * crownRelief;
-    mass -= max(0.0, crownDrop);
-  }
-
-  out.valid = mass > -0.18;
+  out.valid = true;
   out.mass = mass;
   out.base = base;
   out.hCol = hCol;

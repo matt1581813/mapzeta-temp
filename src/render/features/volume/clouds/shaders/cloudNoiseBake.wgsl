@@ -8,6 +8,7 @@
 @group(0) @binding(1) var lcNoiseSrc: texture_3d<f32>;
 @group(0) @binding(2) var lcCurlDst: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(3) var lcCurlSrc: texture_2d<f32>;
+@group(0) @binding(4) var lcGrowthDst: texture_storage_2d_array<rgba8unorm, write>;
 
 fn lcNbWrap(cell: vec3i, period: i32) -> vec3u {
   let p = vec3i(period);
@@ -234,4 +235,25 @@ fn lcMipDownsample2dMain(@builtin(global_invocation_id) gid: vec3u) {
     textureLoad(lcCurlSrc, base + vec2i(0, 1), 0) +
     textureLoad(lcCurlSrc, base + vec2i(1, 1), 0);
   textureStore(lcCurlDst, vec2i(gid.xy), acc * 0.25);
+}
+
+// Bake exact constant-Y 2D slices from lcCloudNoiseTex (128^3) used by lcGrowthAt:
+//   layer 0 (lift): v = 36.0 / 4480.0 + 0.36
+//   layer 1 (cell): v = 36.0 * 0.000096 + 0.81
+@compute @workgroup_size(8, 8, 1)
+fn lcBakeGrowthSlicesMain(@builtin(global_invocation_id) gid: vec3u) {
+  let dims = textureDimensions(lcGrowthDst);
+  if (gid.x >= dims.x || gid.y >= dims.y || gid.z >= 2u) {
+    return;
+  }
+  let vNorm = select(36.0 * (1.0 / 4480.0) + 0.36, 36.0 * 0.000096 + 0.81, gid.z == 1u);
+  let sizeI = i32(dims.x);
+  let yCoord = vNorm * f32(sizeI) - 0.5;
+  let yBase = i32(floor(yCoord));
+  let fy = fract(yCoord);
+  let y0 = ((yBase % sizeI) + sizeI) % sizeI;
+  let y1 = (y0 + 1) % sizeI;
+  let s0 = textureLoad(lcNoiseSrc, vec3i(i32(gid.x), y0, i32(gid.y)), 0);
+  let s1 = textureLoad(lcNoiseSrc, vec3i(i32(gid.x), y1, i32(gid.y)), 0);
+  textureStore(lcGrowthDst, vec2i(gid.xy), i32(gid.z), mix(s0, s1, fy));
 }
