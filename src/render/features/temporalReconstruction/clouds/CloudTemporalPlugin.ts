@@ -165,7 +165,7 @@ class PreparedCloudTemporalLayer implements PreparedTemporalLayer {
     if (this._destroyed || !this._frameCaptured) {
       return;
     }
-    this._scenePass.encodeMarch(encoder, this._history.marchTargets, timestamps);
+    this._scenePass.encodeMarch(encoder, this._history.marchTargets, this._history.readIndex, timestamps);
     if (this._history.profile.decoupledResolution) {
       this._scenePass.encodeSilhouetteOverride(encoder, this._history.overrideView, timestamps?.override);
     }
@@ -332,6 +332,11 @@ export class CloudTemporalPlugin implements TemporalLayerPlugin {
         coverage,
         depth,
         profile,
+        marchTargets: history.marchTargets,
+        historyFrames: [
+          { distView: history.frames[0].distView, completeView: history.frames[0].completeView },
+          { distView: history.frames[1].distView, completeView: history.frames[1].completeView },
+        ],
         marchCompleteView: history.marchTargets.completeView,
         signal,
       });

@@ -237,16 +237,21 @@ fn lcMipDownsample2dMain(@builtin(global_invocation_id) gid: vec3u) {
   textureStore(lcCurlDst, vec2i(gid.xy), acc * 0.25);
 }
 
-// Bake exact constant-Y 2D slices from lcCloudNoiseTex (128^3) used by lcGrowthAt:
-//   layer 0 (lift): v = 36.0 / 4480.0 + 0.36
-//   layer 1 (cell): v = 36.0 * 0.000096 + 0.81
+// Bake exact constant-Y 2D slices from lcCloudNoiseTex (128^3, all mip levels) used by lcGrowthAt & base relief:
+//   layer 0 (lift):      v = 36.0 / 4480.0 + 0.36
+//   layer 1 (cell):      v = 36.0 * 0.000096 + 0.81
+//   layer 2 (base lobe): v = 36.0 / 1320.0 + 0.132
 @compute @workgroup_size(8, 8, 1)
 fn lcBakeGrowthSlicesMain(@builtin(global_invocation_id) gid: vec3u) {
   let dims = textureDimensions(lcGrowthDst);
-  if (gid.x >= dims.x || gid.y >= dims.y || gid.z >= 2u) {
+  if (gid.x >= dims.x || gid.y >= dims.y || gid.z >= 3u) {
     return;
   }
-  let vNorm = select(36.0 * (1.0 / 4480.0) + 0.36, 36.0 * 0.000096 + 0.81, gid.z == 1u);
+  let vNorm = select(
+    36.0 * (1.0 / 4480.0) + 0.36,
+    select(36.0 * 0.000096 + 0.81, 36.0 * (1.0 / 1320.0) + 0.132, gid.z == 2u),
+    gid.z >= 1u
+  );
   let sizeI = i32(dims.x);
   let yCoord = vNorm * f32(sizeI) - 0.5;
   let yBase = i32(floor(yCoord));

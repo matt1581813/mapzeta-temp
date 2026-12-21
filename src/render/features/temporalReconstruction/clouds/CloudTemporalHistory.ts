@@ -46,9 +46,9 @@ export class CloudTemporalHistory {
     this.outputWidth = profile.outputWidth;
     this.outputHeight = profile.outputHeight;
     try {
-      const march = this._allocSet('march');
-      const frame0 = this._allocSet('history0');
-      const frame1 = this._allocSet('history1');
+      const march = this._allocSet('march', profile.quality !== 'reference');
+      const frame0 = this._allocSet('history0', false);
+      const frame1 = this._allocSet('history1', false);
       this.marchTargets = Object.freeze({
         colorView: march.colorView,
         distView: march.distView,
@@ -117,9 +117,12 @@ export class CloudTemporalHistory {
     this._textures.length = 0;
   }
 
-  private _allocSet(tag: string): CloudTemporalHistoryFrame {
+  private _allocSet(tag: string, storageCapable: boolean): CloudTemporalHistoryFrame {
     const b = this._backend;
-    const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
+    const usage =
+      GPUTextureUsage.RENDER_ATTACHMENT |
+      GPUTextureUsage.TEXTURE_BINDING |
+      (storageCapable ? GPUTextureUsage.STORAGE_BINDING : 0);
     const colorTexture = b.createTextureResource({
       label: `MapZeta cloud ${tag} color`,
       size: [this.width, this.height],

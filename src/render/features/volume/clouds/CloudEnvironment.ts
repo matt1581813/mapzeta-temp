@@ -399,9 +399,10 @@ export class CloudEnvironment {
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
     const growthSlicesTex = b.createTextureResource({
-      label: 'MapZeta cloud growth 2D slices 128x2',
-      size: [CLOUD_NOISE_SIZE, CLOUD_NOISE_SIZE, 2],
+      label: 'MapZeta cloud growth 2D slices 128x3',
+      size: [CLOUD_NOISE_SIZE, CLOUD_NOISE_SIZE, 3],
       dimension: '2d',
+      mipLevelCount: macroMipDims.length,
       format: 'rgba8unorm',
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
     });
@@ -523,24 +524,27 @@ export class CloudEnvironment {
 
     await queue3d(macroTex, macroMipDims, macroPipe, 'Macro128');
     const growthSlicesView = b.createTextureView(growthSlicesTex, { dimension: '2d-array' });
-    const macroMip0View = b.createTextureView(macroTex, { dimension: '3d', baseMipLevel: 0, mipLevelCount: 1 });
-    const growthGroup = await b.bindGroups.getOrCreate({
-      layout: growthSliceLayout,
-      bindings: [
-        { binding: 1, resource: b.resources.get(macroMip0View) },
-        { binding: 4, resource: b.resources.get(growthSlicesView) },
-      ],
-    });
-    this._noiseBakeGroups.push(growthGroup);
-    const gwg = Math.ceil(CLOUD_NOISE_SIZE / 8);
-    dispatches.push({
-      label: 'MapZeta cloud bake GrowthSlices128x2',
-      pipeline: growthSlicePipe,
-      group: growthGroup.bindGroup!,
-      wx: gwg,
-      wy: gwg,
-      wz: 2,
-    });
+    for (let level = 0; level < macroMipDims.length; level++) {
+      const macroMipView = b.createTextureView(macroTex, { dimension: '3d', baseMipLevel: level, mipLevelCount: 1 });
+      const growthMipView = b.createTextureView(growthSlicesTex, { dimension: '2d-array', baseMipLevel: level, mipLevelCount: 1 });
+      const growthGroup = await b.bindGroups.getOrCreate({
+        layout: growthSliceLayout,
+        bindings: [
+          { binding: 1, resource: b.resources.get(macroMipView) },
+          { binding: 4, resource: b.resources.get(growthMipView) },
+        ],
+      });
+      this._noiseBakeGroups.push(growthGroup);
+      const gwg = Math.max(1, Math.ceil(macroMipDims[level]! / 8));
+      dispatches.push({
+        label: `MapZeta cloud bake GrowthSlices mip${level}`,
+        pipeline: growthSlicePipe,
+        group: growthGroup.bindGroup!,
+        wx: gwg,
+        wy: gwg,
+        wz: 3,
+      });
+    }
     await queue3d(detailTex, detailMipDims, detailPipe, 'Detail64');
 
     const curlViews = curlMipDims.map((_, level) =>

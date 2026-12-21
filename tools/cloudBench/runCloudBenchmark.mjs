@@ -11,6 +11,7 @@
  */
 
 import { createServer } from 'node:http';
+import { execFileSync } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { extname, resolve } from 'node:path';
 import { createRequire } from 'node:module';
@@ -34,16 +35,34 @@ const MIME = {
 };
 
 function parseArgs(argv) {
-  const opts = { mode: 'capture-reference', tag: 'v0.7.0-m0', quality: null, skip1440: false, only: null };
+  const opts = { mode: 'capture-reference', tag: 'v0.7.0-m0', quality: null, skip1440: false, unlockFps: false, only: null };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--mode' && argv[i + 1]) opts.mode = argv[++i];
     else if (a === '--tag' && argv[i + 1]) opts.tag = argv[++i];
     else if (a === '--quality' && argv[i + 1]) opts.quality = argv[++i];
     else if (a === '--skip-1440') opts.skip1440 = true;
+    else if (a === '--unlock-fps') opts.unlockFps = true;
     else if (a === '--only' && argv[i + 1]) opts.only = new Set(argv[++i].split(',').map((s) => s.trim()).filter(Boolean));
   }
   return opts;
+}
+
+function queryGpuClockSnapshot() {
+  try {
+    const out = execFileSync(
+      'nvidia-smi',
+      ['--query-gpu=name,clocks.gr,clocks.max.gr,pstate', '--format=csv,noheader'],
+      { encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] }
+    ).trim();
+    const parts = out.split(',').map((s) => s.trim());
+    if (parts.length >= 4) {
+      return { name: parts[0], clockMHz: parts[1], maxClockMHz: parts[2], pstate: parts[3] };
+    }
+  } catch {
+    // Non-NVIDIA host or nvidia-smi unavailable.
+  }
+  return null;
 }
 
 function percentile(values, p) {
@@ -493,6 +512,7 @@ async function main() {
       '--disable-renderer-backgrounding',
       '--disable-backgrounding-occluded-windows',
       '--window-size=1320,800',
+      ...(opts.unlockFps ? ['--disable-frame-rate-limit', '--disable-gpu-vsync'] : []),
     ],
   });
 
@@ -500,6 +520,7 @@ async function main() {
     mode: opts.mode,
     tag: opts.tag,
     quality: opts.quality ?? 'default(high)',
+    vsync: opts.unlockFps ? 'unlocked' : 'default',
     timestamp: new Date().toISOString(),
     adapter: null,
     scenes720p: [],
@@ -578,12 +599,14 @@ async function main() {
         report.scenes720p.push(entry);
 
         const cStr = res.counters
-          ? `hit=${res.counters.shellHitPct}% clip=${res.counters.partialClippedPct}% steps(hit)=${res.counters.avgDensityCallsHit} max=${res.counters.maxSteps} rad(hit)=${res.counters.avgRadianceCallsHit} skip=${res.counters.avgEmptySkipMetresHit}m`
+          ? `hit=${res.counters.shellHitPct}% clip=${res.counters.partialClippedPct}% Q=${res.counters.queue0Tiles}/${res.counters.queue1Tiles}/${res.counters.queue2Tiles} steps(hit)=${res.counters.avgDensityCallsHit} max=${res.counters.maxSteps} rad(hit)=${res.counters.avgRadianceCallsHit} skip=${res.counters.avgEmptySkipMetresHit}m`
           : 'no-counters';
+        const gpuClock = queryGpuClockSnapshot();
+        const clkStr = gpuClock ? ` clk=${gpuClock.clockMHz}(${gpuClock.pstate})` : '';
         const qStr = quality ? ` | ROI PSNR=${quality.roi.psnr}dB SSIM=${quality.roi.ssim}` : '';
         const deltaStr = timing.displayDeltaP50 === null ? 'n/a' : `+${timing.displayDeltaP50.toFixed(2)}`;
         console.log(
-          `[720p] ${scene.id.padEnd(28)} | in=${res.meta.internalWidth}x${res.meta.internalHeight} field=${timing.fieldP50.toFixed(2)}/${timing.fieldMax.toFixed(2)} march=${timing.marchP50.toFixed(2)} ov=${timing.overrideP50.toFixed(2)} res=${timing.resolveP50.toFixed(2)} comp=${timing.compositeP50.toFixed(2)} disp=${timing.displayP50.toFixed(2)}(${deltaStr}) TOT(p50/p95)=${timing.totalP50.toFixed(2)}/${timing.totalP95.toFixed(2)}ms | ${cStr}${qStr}`
+          `[720p] ${scene.id.padEnd(28)} | in=${res.meta.internalWidth}x${res.meta.internalHeight} field=${timing.fieldP50.toFixed(2)}/${timing.fieldMax.toFixed(2)} march=${timing.marchP50.toFixed(2)} ov=${timing.overrideP50.toFixed(2)} res=${timing.resolveP50.toFixed(2)} comp=${timing.compositeP50.toFixed(2)} disp=${timing.displayP50.toFixed(2)}(${deltaStr}) TOT(p50/p95)=${timing.totalP50.toFixed(2)}/${timing.totalP95.toFixed(2)}ms${clkStr} | ${cStr}${qStr}`
         );
       }
       await ctx.close();
@@ -639,12 +662,14 @@ async function main() {
             timing,
             counters: res.counters,
           });
+          const gpuClock = queryGpuClockSnapshot();
+          const clkStr = gpuClock ? ` clk=${gpuClock.clockMHz}(${gpuClock.pstate})` : '';
           const cStr = res.counters
-            ? ` | steps(hit)=${res.counters.avgDensityCallsHit} max=${res.counters.maxSteps} rad(hit)=${res.counters.avgRadianceCallsHit}`
+            ? ` | Q=${res.counters.queue0Tiles}/${res.counters.queue1Tiles}/${res.counters.queue2Tiles} steps(hit)=${res.counters.avgDensityCallsHit} max=${res.counters.maxSteps} rad(hit)=${res.counters.avgRadianceCallsHit}`
             : '';
           const deltaStr = timing.displayDeltaP50 === null ? 'n/a' : `+${timing.displayDeltaP50.toFixed(2)}`;
           console.log(
-            `[${rs.label}] ${scene.id.padEnd(28)} | in=${res.meta.internalWidth}x${res.meta.internalHeight} field=${timing.fieldP50.toFixed(2)}/${timing.fieldMax.toFixed(2)} march=${timing.marchP50.toFixed(2)} ov=${timing.overrideP50.toFixed(2)} res=${timing.resolveP50.toFixed(2)} comp=${timing.compositeP50.toFixed(2)} disp=${timing.displayP50.toFixed(2)}(${deltaStr}) TOT(p50/p95/max)=${timing.totalP50.toFixed(2)}/${timing.totalP95.toFixed(2)}/${timing.totalMax.toFixed(2)}ms${cStr}`
+            `[${rs.label}] ${scene.id.padEnd(28)} | in=${res.meta.internalWidth}x${res.meta.internalHeight} field=${timing.fieldP50.toFixed(2)}/${timing.fieldMax.toFixed(2)} march=${timing.marchP50.toFixed(2)} ov=${timing.overrideP50.toFixed(2)} res=${timing.resolveP50.toFixed(2)} comp=${timing.compositeP50.toFixed(2)} disp=${timing.displayP50.toFixed(2)}(${deltaStr}) TOT(p50/p95/max)=${timing.totalP50.toFixed(2)}/${timing.totalP95.toFixed(2)}/${timing.totalMax.toFixed(2)}ms${clkStr}${cStr}`
           );
         }
         await ctx.close();

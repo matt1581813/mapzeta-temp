@@ -70,6 +70,10 @@ fn lcSampleGrowthCell(uv: vec2f) -> vec4f {
   return textureSampleLevel(lcGrowthSlicesTex, lcRepeatLinear, uv, 1, 0.0);
 }
 
+fn lcSampleBaseLobe(uv: vec2f, lod: f32) -> vec4f {
+  return textureSampleLevel(lcGrowthSlicesTex, lcRepeatLinear, uv, 2, lod);
+}
+
 fn lcActiveFieldShift() -> vec2f { return lcScene.fieldShift.xy; }
 fn lcActiveNearOrigin() -> vec2f { return lcScene.fieldFarBounds.zw; }
 fn lcActiveFarOrigin() -> vec2f { return lcScene.fieldFarOrigin.xy; }
@@ -217,3 +221,25 @@ struct LcAirSegment {
   inScatter: vec3f,
   transmittance: f32,
 };
+
+// M3 4-state internal march metadata packed in `completeTex.b` (rgba8unorm):
+//   0.00 -> Unsampled (Queue 1 skipped Bayer pixel; reconstructed by 4-state temporal resolve)
+//   0.33 -> SampledEmpty (Queue 0 culled or marched clear sky)
+//   0.67 -> SampledCloud (marched cloud pixel with valid radiance & distM > 0)
+//   1.00 -> SceneClipped (marched pixel clipped by opaque Reverse-Z geometry)
+const LC_STATE_UNSAMPLED: f32 = 0.0;
+const LC_STATE_SAMPLED_EMPTY: f32 = 0.33333334;
+const LC_STATE_SAMPLED_CLOUD: f32 = 0.66666669;
+const LC_STATE_SCENE_CLIPPED: f32 = 1.0;
+
+fn lcBayerOffset(frameIdx: u32) -> vec2u {
+  let phase = frameIdx & 3u;
+  // 2x2 Bayer cycle: (0,0) -> (1,1) -> (1,0) -> (0,1)
+  let x = select(0u, 1u, phase == 1u || phase == 2u);
+  let y = select(0u, 1u, phase == 1u || phase == 3u);
+  return vec2u(x, y);
+}
+
+fn lcEncodeCutDist(distM: f32) -> f32 {
+  return clamp(log2(1.0 + max(0.0, distM)) * (1.0 / 18.0), 0.0, 1.0);
+}

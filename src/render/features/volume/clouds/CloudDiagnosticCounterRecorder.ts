@@ -9,7 +9,7 @@
 import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
 import type { CloudDiagnosticCounterSample } from '../../../../shared/volume/CloudDiagnostics.js';
 
-export const CLOUD_DIAG_COUNTER_U32_COUNT = 16;
+export const CLOUD_DIAG_COUNTER_U32_COUNT = 20;
 export const CLOUD_DIAG_COUNTER_BYTES = CLOUD_DIAG_COUNTER_U32_COUNT * 4;
 const U32_STRIDE = 4294967296;
 
@@ -122,6 +122,10 @@ export class CloudDiagnosticCounterRecorder {
           const u = new Uint32Array(readBuf.getMappedRange());
           const u64 = (loIdx: number, hiIdx: number): number =>
             (u[loIdx] ?? 0) + (u[hiIdx] ?? 0) * U32_STRIDE;
+          const q0 = u[16] ?? 0;
+          const q1 = u[17] ?? 0;
+          const q2 = u[18] ?? 0;
+          const hasVrrTiles = q0 + q1 + q2 > 0;
           sample = {
             frameSerial,
             width,
@@ -138,9 +142,9 @@ export class CloudDiagnosticCounterRecorder {
             radianceCalls: u64(10, 11),
             nonZeroDensitySamples: u64(12, 13),
             emptySkipMetres: u64(14, 15),
-            queue0Tiles: 0,
-            queue1Tiles: 0,
-            queue2Tiles: Math.ceil(width / 16) * Math.ceil(height / 16),
+            queue0Tiles: hasVrrTiles ? q0 : 0,
+            queue1Tiles: hasVrrTiles ? q1 : 0,
+            queue2Tiles: hasVrrTiles ? q2 : Math.ceil(width / 16) * Math.ceil(height / 16),
           };
           this._latest = sample;
           readBuf.unmap();

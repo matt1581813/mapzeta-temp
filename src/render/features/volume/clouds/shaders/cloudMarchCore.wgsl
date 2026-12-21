@@ -72,7 +72,7 @@ fn lcEmptyRun3D(pStart: vec3f, dir: vec3f, velocity: vec2f, maxLenM: f32) -> f32
   let invDepth = 1.0 / lc.cloudGeom.y;
   var run = 0.0;
 
-  for (var iter = 0; iter < 8; iter++) {
+  for (var iter = 0; iter < 24; iter++) {
     let p = pStart + dir * run;
     let h = (lcHeightAt(p) - lc.cloudGeom.x) * invDepth;
     if (h <= 0.0 || h >= 1.0) {
@@ -188,11 +188,11 @@ fn lcDensity(p: vec3f, foot: f32) -> vec3f {
 // Tier-specialized procedural density evaluator taking an already-evaluated LcMacroField.
 // Preserves 100% procedural cauliflower silhouettes everywhere (zero coarse voxel blockiness).
 fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
-  if (!m.valid) {
+  if (!m.valid || m.mass <= -0.165) {
     return 0.0;
   }
-  let midFootMax = select(34.0, select(24.0, 18.0, lcTier == 3u), lcTier >= 2u);
-  let midTransMin = select(0.07, select(0.11, 0.14, lcTier == 3u), lcTier >= 2u);
+  let midFootMax = select(30.0, select(19.0, 14.0, lcTier == 3u), lcTier >= 2u);
+  let midTransMin = select(0.08, select(0.14, 0.20, lcTier == 3u), lcTier >= 2u);
   if (foot >= midFootMax || trans <= midTransMin || lc.cloudWeather.w <= 0.001) {
     return lcBody(m, m.mass, foot);
   }
@@ -200,16 +200,19 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
   let edge = 1.0 - smoothstep(0.14, 0.46, min(m.mass, m.base));
   let support = smoothstep(-0.17, -0.025, m.mass);
   let amount = lc.cloudWeather.w * support * edge * (1.0 - 0.68 * m.calmSheet)
-             * (1.0 - smoothstep(10.0, midFootMax, foot));
+             * (1.0 - smoothstep(select(10.0, 5.0, lcTier == 3u), midFootMax, foot));
   var mass = m.mass;
   if (amount > 0.0) {
     let flow = lc.cloudFlow.xyz;
     var q = m.q + (m.billow.gar - vec3f(0.49)) * vec3f(54.0, -37.0, 48.0);
-    if (lcTier < 3u || foot < 12.0) {
-      let curlUv = (m.q.xz + flow.xz * 0.04) / 1590.0 + m.hCol * vec2f(0.12, -0.09);
-      let curl = textureSampleLevel(lcCurlNoiseTex, lcRepeatLinear, curlUv,
-                                    log2(max(1.0, foot * (128.0 / 1590.0)))) * 2.0 - vec4f(1.0);
-      q += vec3f(curl.x, 0.32 * curl.z, curl.y) * mix(37.0, 19.0, tower);
+    if (lcTier < 3u) {
+      let curlFootMax = select(18.0, 10.0, lcTier == 2u);
+      if (foot < curlFootMax) {
+        let curlUv = (m.q.xz + flow.xz * 0.04) / 1590.0 + m.hCol * vec2f(0.12, -0.09);
+        let curl = textureSampleLevel(lcCurlNoiseTex, lcRepeatLinear, curlUv,
+                                      log2(max(1.0, foot * (128.0 / 1590.0)))) * 2.0 - vec4f(1.0);
+        q += vec3f(curl.x, 0.32 * curl.z, curl.y) * mix(37.0, 19.0, tower);
+      }
     }
     let mid = lcDetailGrain4((q.yzx + flow.yzx * 0.06) / 386.0 + vec3f(0.18, 0.27, 0.09),
                              log2(max(1.0, foot * (78.0 / 386.0))));
@@ -219,21 +222,15 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
     let parent = smoothstep(0.35, 0.67, m.billow.r) * (1.0 - m.calmSheet);
     let fold = parent * smoothstep(0.21, 0.55, m.hCol) * (1.0 - smoothstep(4.0, 17.0, foot));
     carve += fold * (0.078 * bud - 0.058 * (1.0 - smoothstep(0.20, 0.50, mid.r)));
-    let smallFootMax = select(8.5, select(5.8, 3.6, lcTier == 3u), lcTier >= 2u);
-    let smallTransMin = select(0.18, select(0.25, 0.35, lcTier == 3u), lcTier >= 2u);
-    let fine = 1.0 - smoothstep(2.6, smallFootMax, foot);
-    if (fine > 0.0 && trans > smallTransMin) {
-      let nested = q.zxy + (mid.gbr - vec3f(0.5)) * vec3f(23.0, -17.0, 28.0);
-      let small = lcDetailGrain4((nested + flow.zxy * 0.13) / 137.0 + vec3f(0.07, 0.53, 0.31),
-                                 log2(max(1.0, foot * (72.0 / 137.0))));
-      carve += fine * (0.072 + 0.050 * tower) * (small.r - 0.48);
-      if (lcTier == 1u && trans > 0.35) {
-        let rim = (1.0 - smoothstep(0.02, 0.16, min(mass, m.base))) * (1.0 - smoothstep(1.1, 3.0, foot));
-        if (rim > 0.0) {
-          let wisp = lcDetailGrain4((q + flow * 0.16 + (small.rgb - vec3f(0.5)) * 9.0)
-                                    / vec3f(54.0, 46.0, 61.0), log2(max(1.0, foot * 1.30)));
-          carve += rim * (0.034 * (wisp.g - 0.54) + 0.019 * (wisp.b - 0.48));
-        }
+    if (lcTier < 3u) {
+      let smallFootMax = select(7.4, 4.4, lcTier == 2u);
+      let smallTransMin = select(0.19, 0.28, lcTier == 2u);
+      let fine = 1.0 - smoothstep(2.4, smallFootMax, foot);
+      if (fine > 0.0 && trans > smallTransMin) {
+        let nested = q.zxy + (mid.gbr - vec3f(0.5)) * vec3f(23.0, -17.0, 28.0);
+        let small = lcDetailGrain4((nested + flow.zxy * 0.13) / 137.0 + vec3f(0.07, 0.53, 0.31),
+                                   log2(max(1.0, foot * (72.0 / 137.0))));
+        carve += fine * (0.072 + 0.050 * tower) * (small.r - 0.48);
       }
     }
     mass += amount * carve * (0.69 + 0.61 * tower);
@@ -244,12 +241,6 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
 fn lcDensityFast(p: vec3f, foot: f32, trans: f32) -> f32 {
   let h = (lcHeightAt(p) - lc.cloudGeom.x) / lc.cloudGeom.y;
   let m = lcEvalMacroField(lcToRefPos(p, h), h, foot);
-  return lcCarveDensityFast(m, foot, trans);
-}
-
-fn lcDensityFastWithGrowth(p: vec3f, foot: f32, trans: f32, climate: vec4f, growth: LcGrowth) -> f32 {
-  let h = (lcHeightAt(p) - lc.cloudGeom.x) / lc.cloudGeom.y;
-  let m = lcEvalMacroWithGrowth(lcToRefPos(p, h), h, foot, climate, growth);
   return lcCarveDensityFast(m, foot, trans);
 }
 
@@ -588,29 +579,25 @@ fn lcRadianceFast(
   var hasCachedField = false;
 
   if (w.y > 0.0) {
-    if (w.x < 1.0) {
-      field = lcCachedIrradiance(en, h, true);
-    }
-    if (w.x > 0.0) {
-      let nearField = lcCachedIrradiance(en, h, false);
-      if (w.x < 1.0) {
-        field = lcBlendIrradiance(field, nearField, w.x);
-      } else {
-        field = nearField;
-      }
+    if (lcTier >= 3u) {
+      field = lcCachedIrradiance(en, h, w.x < 0.5);
+    } else if (w.x <= 0.06 || w.x >= 0.94) {
+      field = lcCachedIrradiance(en, h, w.x < 0.5);
+    } else {
+      field = lcBlendIrradiance(
+        lcCachedIrradiance(en, h, true),
+        lcCachedIrradiance(en, h, false),
+        w.x
+      );
     }
     hasCachedField = true;
   }
 
-  let nearSolarCut = select(4500.0, select(2800.0, 1600.0, lcTier == 3u), lcTier >= 2u);
+  let nearSolarCut = select(4400.0, select(2200.0, 1200.0, lcTier == 3u), lcTier >= 2u);
   if (w.y >= 0.999) {
+    let first = min(43.0, reach);
     if (distM < nearSolarCut && trans > 0.14) {
-      let first = min(43.0, reach);
-      let r = select(
-        lcMacroAt(p + sun * (first * 0.6666667), max(foot, 4.0)),
-        lcDensityFast(p + sun * (first * 0.6666667), max(foot, 3.0), trans),
-        lcTier == 1u && distM < 1800.0
-      );
+      let r = lcMacroAt(p + sun * (first * 0.6666667), max(foot, 3.5));
       let firstTau = sigma * first * (0.25 * rho + 0.75 * r);
       if (first >= reach) {
         path = vec2f(firstTau);
@@ -621,32 +608,35 @@ fn lcRadianceFast(
         var tail = 0.0;
         if (qH > 0.0 && qH < 1.0) {
           let qw = lcSampleFieldWeights(qEn);
-          tail = select(field.medium.x, lcSampleReadLight(qEn, qH, qw.x).r, qw.y > 0.5);
+          if (qw.y > 0.5) {
+            tail = lcSampleReadLight(qEn, qH, qw.x).r;
+          } else {
+            tail = field.medium.x;
+          }
         }
         path = vec2f(firstTau + tail, firstTau);
       }
     } else {
-      let first = min(43.0, reach);
+      // Pure smooth cached optical depth (no coarse voxel-density subtraction -> zero 135m grid lines on Low/Med domes!).
       let firstTau = sigma * first * rho;
-      let deltaTau = sigma * 36.0 * (rho - field.medium.a);
-      path = vec2f(max(firstTau * 0.5, field.medium.x + deltaTau), firstTau);
+      path = vec2f(max(firstTau, field.medium.x), firstTau);
     }
   } else {
-    // Beyond 42 km (or outer blend rim): 2 curved-Earth macro taps instead of 6.
-    let t0 = min(reach, 220.0);
-    let r0 = lcMacroAt(p + sun * (0.55 * t0), max(foot, 8.0));
+    // Beyond 42 km (or outer blend rim): flat 2-tap (High/Med) / 1-tap (Low) curved-Earth solar path
+    // without loop-carried state or High's 3rd lcMacroAt VGPR cliff.
+    let t0 = min(reach, select(260.0, select(320.0, 480.0, lcTier == 3u), lcTier >= 2u));
+    let r0 = lcMacroAt(p + sun * (0.55 * t0), max(foot, 10.0));
     let firstTau = sigma * min(43.0, reach) * (0.35 * rho + 0.65 * r0);
     var farTau = sigma * t0 * (0.25 * rho + 0.75 * r0);
     if (t0 < reach) {
-      let t1 = min(reach, 1800.0);
-      let r1 = lcMacroAt(p + sun * (0.5 * (t0 + t1)), max(foot, 24.0));
-      farTau += sigma * (t1 - t0) * r1;
-      if (t1 < reach) {
-        let t2 = min(reach, 6200.0);
-        let r2 = lcMacroAt(p + sun * (0.5 * (t1 + t2)), max(foot, 64.0));
-        farTau += sigma * (t2 - t1) * r2;
-        if (t2 < reach) {
-          farTau += sigma * min(reach - t2, 12000.0) * (0.45 * r2);
+      if (lcTier == 3u || trans < select(0.35, 0.55, lcTier == 2u)) {
+        farTau += sigma * min(reach - t0, 5200.0) * (0.52 * r0);
+      } else {
+        let t1 = min(reach, 2400.0);
+        let r1 = lcMacroAt(p + sun * (0.5 * (t0 + t1)), max(foot, 32.0));
+        farTau += sigma * (t1 - t0) * r1;
+        if (t1 < reach) {
+          farTau += sigma * min(reach - t1, 8000.0) * (0.42 * r1);
         }
       }
     }
@@ -660,11 +650,10 @@ fn lcRadianceFast(
 
   let tau = path.x;
 
-  // 2. Complete irradiance closure beyond 42 km with 1 zenith tap + analytic lower-column estimate.
+  // 2. Analytic irradiance closure beyond 42 km (zero extra zenith macro taps).
   if (w.y < 1.0) {
     let span = vec2f(1.0 - h, h) * lc.cloudGeom.y;
-    let farFoot = 0.44 * lcFarPitch() / lc.cloudGeom.z;
-    let rTop = lcMacroAt(p + up * (0.5 * span.x), farFoot);
+    let rTop = rho * 0.68;
     let rBot = mix(rho, rTop, 0.35);
     let optical = sigma * span * (vec2f(0.25 * rho) + 0.75 * vec2f(rTop, rBot));
     let open = exp(-optical);
@@ -693,11 +682,7 @@ fn lcRadianceFast(
   let axis = select(mzBasisRight(up), flat / max(length(flat), 1e-5), length(flat) > 1e-5);
 
   let lengthM = min(78.0, 1.42 / sigma);
-  var local = vec2f(mix(field.medium.a, rho, 0.35), field.medium.a);
-  if (lcTier == 1u && distM < 2400.0 && trans > 0.25 && shortWeight > 0.20) {
-    let lowDir = axis * 0.99015 + up * 0.14;
-    local.x = lcMacroAt(p + lowDir * (0.58 * lengthM), max(foot, 3.0));
-  }
+  let local = vec2f(mix(field.medium.a, rho, 0.35), field.medium.a);
   let unresolved = sigma * lengthM * (vec2f(0.32 * rho) + 0.68 * local - vec2f(field.medium.a));
   let corrected = field.diffuse * exp(-shortWeight * clamp(unresolved, vec2f(-0.42), vec2f(0.95)));
   let boundary = corrected / max(1.0, corrected.x + corrected.y);
@@ -749,14 +734,20 @@ fn lcRadianceFast(
   let skyScale = mix(0.86, 0.78, smoothstep(0.45, 0.85, mu)) * morningCalm;
   let sky = skyFlux * (boundary.x * MZ_INV_PI * skyScale);
 
-  // Ground bounce uses exact surface LUTs and cached column shade.
+  // Ground bounce uses exact surface LUTs on High (and visible Med), and fast beam/sky proxy on Low / deep Med.
   let shade = mix(tau, field.medium.x, w.y);
   let groundT = exp(-shade);
   let groundTail = lcBoundaryTail(vec2f(shade), vec2f(groundT)).x;
-  let groundFlux = (lcSampleSkyIrradiance(0.0, mu)
-                  + lcSampleTransmittance(0.0, mu) * (max(mu, 0.0) * (groundT + groundTail))) * flux;
-  let air = exp(-lcAtmExtinction(lcAtmDensity(alt * 0.0005)) * (alt * 0.001));
-  let bounce = lc.groundAlbedo.rgb * groundFlux * air * (boundary.y * lc.moonColor.w * MZ_INV_PI);
+  var bounce: vec3f;
+  if (lcTier == 3u || (lcTier == 2u && trans < 0.45) || (lcTier == 1u && trans < 0.25)) {
+    let groundFlux = skyFlux * 0.68 + beam * (max(mu, 0.0) * (groundT + groundTail) * 0.74);
+    bounce = lc.groundAlbedo.rgb * groundFlux * (boundary.y * lc.moonColor.w * MZ_INV_PI);
+  } else {
+    let groundFlux = (lcSampleSkyIrradiance(0.0, mu)
+                    + lcSampleTransmittance(0.0, mu) * (max(mu, 0.0) * (groundT + groundTail))) * flux;
+    let air = exp(-lcAtmExtinction(lcAtmDensity(alt * 0.0005)) * (alt * 0.001));
+    bounce = lc.groundAlbedo.rgb * groundFlux * air * (boundary.y * lc.moonColor.w * MZ_INV_PI);
+  }
   return (single + multiple + sky + bounce) * lcAlbedo();
 }
 

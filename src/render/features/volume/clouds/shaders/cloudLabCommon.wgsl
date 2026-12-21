@@ -65,6 +65,10 @@ fn lcSampleGrowthCell(uv: vec2f) -> vec4f {
   return textureSampleLevel(lcCloudNoiseTex, lcRepeatLinear, vec3f(uv.x, 36.0 * 0.000096 + 0.81, uv.y), 0.0);
 }
 
+fn lcSampleBaseLobe(uv: vec2f, lod: f32) -> vec4f {
+  return textureSampleLevel(lcCloudNoiseTex, lcRepeatLinear, vec3f(uv.x, 36.0 * (1.0 / 1320.0) + 0.132, uv.y), lod);
+}
+
 fn lcActiveFieldShift() -> vec2f { return vec2f(0.0); }
 fn lcActiveNearOrigin() -> vec2f { return lcGridOrigin(lcNearPitch()); }
 fn lcActiveFarOrigin() -> vec2f { return lcGridOrigin(lcFarPitch()); }

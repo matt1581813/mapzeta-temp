@@ -56,8 +56,8 @@ fn lcSlice(c: LcProfileColumn, h: f32) -> f32 {
   let p = c.base + vec3f(0.0, h * lc.cloudGeom.y / lc.cloudGeom.z, 0.0);
   let m = lcLayerAt(p, h, c.foot, c.climate, c.growth);
   let rho = lcMacroDensity(m);
-  if (lcTier > 0u && rho <= 0.0 && m.valid) {
-    // Conservative 3D occupancy floor so 3x3x3 dilation & cachedRho gate cover thin wisp halos.
+  if (lcTier > 0u && rho <= 0.0 && m.valid && m.mass > -0.09) {
+    // Tight conservative occupancy floor (still wider than carved wisps and 3x3x3 dilated in lcScatterFinal).
     return 0.00015;
   }
   return rho;

@@ -30,7 +30,7 @@ interface RingSlot {
 
 export interface CloudPassTimestampWrites {
   readonly field?: GPUComputePassTimestampWrites | undefined;
-  readonly march?: GPURenderPassTimestampWrites | undefined;
+  readonly march?: GPURenderPassTimestampWrites | GPUComputePassTimestampWrites | undefined;
   readonly override?: GPURenderPassTimestampWrites | undefined;
   readonly resolve?: GPURenderPassTimestampWrites | undefined;
 }

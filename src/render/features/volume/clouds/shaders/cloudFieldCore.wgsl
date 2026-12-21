@@ -214,17 +214,6 @@ fn lcEvalMacroField(pRef: vec3f, h: f32, footRef: f32) -> LcMacroField {
   return lcLayerAt(advected, h, footRef, climate, lcGrowthAt(colBase, climate));
 }
 
-// Fast macro evaluation reusing a group-hoisted (climate, growth) pair.
-// Synoptic weather/lift/cell wavelengths are 13.5..55 km, so hoisting once per 4-sample group (< 450 m span)
-// cuts 75% of weather/growth texture fetches & sin/cos/pow ALU with full procedural cauliflower sharpness.
-fn lcEvalMacroWithGrowth(pRef: vec3f, h: f32, footRef: f32, climate: vec4f, growth: LcGrowth) -> LcMacroField {
-  if (h <= lcFloorH(climate.b) || h >= growth.localTop) {
-    return LcMacroField();
-  }
-  let advected = pRef + lc.cloudFlow.xyz + LC_FIELD_BIAS;
-  return lcLayerAt(advected, h, footRef, climate, growth);
-}
-
 fn lcGrowthAt(colBase: vec3f, climate: vec4f) -> LcGrowth {
   let deck = lc.organization.w;
   let overcastW = deck * deck;
@@ -349,7 +338,7 @@ fn lcLayerAt(advected: vec3f, h: f32, footRef: f32, climate: vec4f, growth: LcGr
     let roll = lcCloudGrain4(lcBillowUv(q.zxy * 0.71) + vec3f(0.22, 0.61, 0.37), lodBillow);
     q += (roll.gar - vec3f(0.49)) * vec3f(64.0, 41.0, -58.0);
   } else {
-    let rollCut = select(38.0, select(28.0, 20.0, lcTier == 3u), lcTier >= 2u);
+    let rollCut = select(32.0, select(22.0, 14.0, lcTier == 3u), lcTier >= 2u);
     if (footRef < rollCut) {
       let rollW = 1.0 - smoothstep(rollCut * 0.62, rollCut, footRef);
       let roll = lcCloudGrain4(lcBillowUv(q.zxy * 0.71) + vec3f(0.22, 0.61, 0.37), lodBillow);
@@ -398,12 +387,30 @@ fn lcLayerAt(advected: vec3f, h: f32, footRef: f32, climate: vec4f, growth: LcGr
   if (aboveM < widthM + amplitudeM) {
     let xz = advected.xz + growth.shift + (lift.rg - vec2f(0.5)) * 115.0;
     let sheet = vec3f(xz.x, LC_REF_BASE + LC_FIELD_BIAS.y, xz.y);
-    let lobe = lcCloudGrain4(lcBillowUv(sheet), lodBillow);
-    let curl = sheet.zxy + (lobe.gar - vec3f(0.5)) * 48.0;
-    let bud = lcDetailGrain4(curl / 238.0, log2(max(1.0, footRef * (64.0 / 238.0))));
+    let lobeUv = lcBillowUv(sheet);
+    var lobe: vec4f;
+    if (lcTier == 0u) {
+      lobe = lcCloudGrain4(lobeUv, lodBillow);
+    } else {
+      lobe = lcSampleBaseLobe(lobeUv.xz, lodBillow);
+    }
+    var budTerm = 0.0;
+    if (lcTier == 0u) {
+      let curl = sheet.zxy + (lobe.gar - vec3f(0.5)) * 48.0;
+      let bud = lcDetailGrain4(curl / 238.0, log2(max(1.0, footRef * (64.0 / 238.0))));
+      budTerm = lc.cloudWeather.w * (0.96 * (0.48 - bud.r) + 0.26 * (0.50 - bud.b));
+    } else if (lcTier < 3u) {
+      let budCut = select(18.0, 11.0, lcTier == 2u);
+      if (footRef < budCut && lc.cloudWeather.w > 0.001) {
+        let budW = 1.0 - smoothstep(budCut * 0.62, budCut, footRef);
+        let curl = sheet.zxy + (lobe.gar - vec3f(0.5)) * 48.0;
+        let bud = lcDetailGrain4(curl / 238.0, log2(max(1.0, footRef * (64.0 / 238.0))));
+        budTerm = lc.cloudWeather.w * budW * (0.96 * (0.48 - bud.r) + 0.26 * (0.50 - bud.b));
+      }
+    }
     let liftDeficit = 0.42 + 0.72 * (0.5 - climate.b) + 0.38 * (0.48 - weather)
                     + 0.80 * (0.47 - lobe.r) + 0.42 * (0.49 - lobe.a)
-                    + lc.cloudWeather.w * (0.96 * (0.48 - bud.r) + 0.26 * (0.50 - bud.b));
+                    + budTerm;
     aboveM -= amplitudeM * saturate(liftDeficit);
   }
   out.condensation = smoothstep(0.0, widthM, aboveM);

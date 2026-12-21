@@ -1,9 +1,15 @@
 /**
- * Main-scene volumetric cloud pass (CloudFieldCache + CloudSceneMarch).
+ * Main-scene volumetric cloud pass (CloudFieldCache + M3 Compute Tile-VRR CloudSceneMarch).
  *
  * Reuses MapZeta's native AtmosphereMedium transmittance, AtmosphereViewRenderer aerial/horizon
  * 3D LUTs & samplingUniformSlot (ZERO duplicate atmosphere passes), and Reverse-Z sceneDepth
  * occlusion. Managed strictly through WebGPUBackend + ShaderSystem with zero independent submit.
+ *
+ * Execution paths:
+ * - `reference` tier: exact 1x1 fragment integrator (`v0.7.0` ground truth).
+ * - `high` / `medium` / `low` tiers: Compute 16x16 Tile VRR (`lcClassifyTilesMain` ->
+ *   `lcMarchQueue1Main` 2x2 Bayer indirect -> `lcMarchQueue2Main` 1x1 indirect) inside one
+ *   compute pass with explicit 4-group layouts and zero per-frame allocations.
  */
 
 import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
@@ -44,7 +50,19 @@ import cloudSceneCommonCode from './shaders/cloudSceneCommon.wgsl';
 import cloudFieldCoreCode from './shaders/cloudFieldCore.wgsl';
 import cloudMarchCoreCode from './shaders/cloudMarchCore.wgsl';
 import cloudSceneMarchTemplate from './shaders/cloudSceneMarch.wgsl';
+import cloudTileClassifyTemplate from './shaders/cloudTileClassify.wgsl';
 import cloudSilhouetteOverrideTemplate from './shaders/cloudSilhouetteOverride.wgsl';
+
+export interface CloudMarchTargets {
+  readonly colorView: GPUTextureView;
+  readonly distView: GPUTextureView;
+  readonly completeView: GPUTextureView;
+}
+
+export interface CloudHistoryReadViews {
+  readonly distView: GPUTextureView;
+  readonly completeView: GPUTextureView;
+}
 
 export interface CloudScenePassOptions {
   readonly backend: WebGPUBackend;
@@ -54,15 +72,74 @@ export interface CloudScenePassOptions {
   readonly coverage: SceneColorSnapshot;
   readonly depth: SceneDepthSnapshot;
   readonly profile: CloudQualityProfile;
+  readonly marchTargets?: CloudMarchTargets | undefined;
+  readonly historyFrames?: readonly [CloudHistoryReadViews, CloudHistoryReadViews] | undefined;
   readonly marchCompleteView?: GPUTextureView | undefined;
   readonly signal: AbortSignal;
 }
 
-export interface CloudMarchTargets {
-  readonly colorView: GPUTextureView;
-  readonly distView: GPUTextureView;
-  readonly completeView: GPUTextureView;
+const INDIRECT_ARGS_BYTES = 24;
+const INDIRECT_RESET_DATA = new Uint32Array([0, 1, 1, 0, 1, 1]);
+
+const FRAGMENT_MARCH_ENTRYPOINT = `
+struct LcSceneMarchOut {
+  @location(0) color: vec4f,
+  @location(1) distM: f32,
+  @location(2) complete: vec4f,
+};
+
+@fragment
+fn lcSceneMarchFragmentMain(@builtin(position) pos: vec4f) -> LcSceneMarchOut {
+  let ev = lcEvaluateScenePixel(vec2i(pos.xy), 1.0, true);
+  return LcSceneMarchOut(ev.color, ev.distM, ev.complete);
 }
+`;
+
+const COMPUTE_MARCH_ENTRYPOINTS = `
+@group(3) @binding(0) var lcColorOut: texture_storage_2d<rgba16float, write>;
+@group(3) @binding(1) var lcDistOut: texture_storage_2d<r32float, write>;
+@group(3) @binding(2) var lcCompleteOut: texture_storage_2d<rgba8unorm, write>;
+@group(3) @binding(3) var<storage, read> lcTileList: array<u32>;
+
+@compute @workgroup_size(8, 8)
+fn lcMarchQueue1Main(
+  @builtin(workgroup_id) wgId: vec3u,
+  @builtin(local_invocation_id) lid: vec3u
+) {
+  let packed = lcTileList[wgId.x];
+  let tileOrigin = vec2u(packed & 0xFFFFu, packed >> 16u) * 16u;
+  let bayer = lcBayerOffset(u32(lc.localUp.w));
+  let px = tileOrigin + lid.xy * 2u + bayer;
+  let inSize = vec2u(u32(lc.viewport.x + 0.5), u32(lc.viewport.y + 0.5));
+  if (px.x >= inSize.x || px.y >= inSize.y) {
+    return;
+  }
+  let ev = lcEvaluateScenePixel(vec2i(px), 0.5, false);
+  textureStore(lcColorOut, vec2i(px), ev.color);
+  textureStore(lcDistOut, vec2i(px), vec4f(ev.distM, 0.0, 0.0, 0.0));
+  textureStore(lcCompleteOut, vec2i(px), ev.complete);
+}
+
+@compute @workgroup_size(8, 8)
+fn lcMarchQueue2Main(
+  @builtin(workgroup_id) wgId: vec3u,
+  @builtin(local_invocation_id) lid: vec3u
+) {
+  let packed = lcTileList[wgId.x >> 2u];
+  let quad = wgId.x & 3u;
+  let tileOrigin = vec2u(packed & 0xFFFFu, packed >> 16u) * 16u;
+  let subOff = vec2u((quad & 1u) * 8u, (quad >> 1u) * 8u);
+  let px = tileOrigin + subOff + lid.xy;
+  let inSize = vec2u(u32(lc.viewport.x + 0.5), u32(lc.viewport.y + 0.5));
+  if (px.x >= inSize.x || px.y >= inSize.y) {
+    return;
+  }
+  let ev = lcEvaluateScenePixel(vec2i(px), 1.0, true);
+  textureStore(lcColorOut, vec2i(px), ev.color);
+  textureStore(lcDistOut, vec2i(px), vec4f(ev.distM, 0.0, 0.0, 0.0));
+  textureStore(lcCompleteOut, vec2i(px), ev.complete);
+}
+`;
 
 export class CloudScenePass {
   readonly coordinates = new CloudFrameCoordinates();
@@ -74,8 +151,14 @@ export class CloudScenePass {
   private readonly _coverage: SceneColorSnapshot;
   private readonly _depth: SceneDepthSnapshot;
   private readonly _profile: CloudQualityProfile;
+  private readonly _marchTargets: CloudMarchTargets | undefined;
+  private readonly _historyFrames: readonly [CloudHistoryReadViews, CloudHistoryReadViews] | undefined;
   private readonly _marchCompleteView: GPUTextureView | undefined;
   private readonly _hasHorizon: boolean;
+  private readonly _useComputeMarch: boolean;
+  private readonly _tilesX: number;
+  private readonly _tilesY: number;
+  private readonly _tileCount: number;
 
   private _cloudUniformBuf: GPUBuffer | undefined;
   private _sceneUniformBuf: GPUBuffer | undefined;
@@ -87,20 +170,51 @@ export class CloudScenePass {
   private _atmoSceneGroups: readonly [BindGroupRecord, BindGroupRecord] | undefined;
   private _aerialIdentities: readonly [GPUTexture, GPUTexture] | undefined;
 
+  // Fragment reference path + shared fullscreen vertex module (for SilhouetteOverride)
   private _vertModule: ShaderModuleHandle | undefined;
   private _fragModule: ShaderModuleHandle | undefined;
   private _marchPipe: PipelineHandle<GPURenderPipeline> | undefined;
 
+  // M3 Compute VRR tile classification & indirect march resources
+  private _indirectInitBuf: GPUBuffer | undefined;
+  private _indirectBuf: GPUBuffer | undefined;
+  private _queue1TilesBuf: GPUBuffer | undefined;
+  private _queue2TilesBuf: GPUBuffer | undefined;
+  private _tileStateBuf: GPUBuffer | undefined;
+  private _classifyModule: ShaderModuleHandle | undefined;
+  private _classifyPipe: PipelineHandle<GPUComputePipeline> | undefined;
+  private _computeMarchModule: ShaderModuleHandle | undefined;
+  private _marchQ1Pipe: PipelineHandle<GPUComputePipeline> | undefined;
+  private _marchQ2Pipe: PipelineHandle<GPUComputePipeline> | undefined;
+  private _classifyReadLayout: BindGroupLayoutRecord | undefined;
+  private _classifyOutLayout: BindGroupLayoutRecord | undefined;
+  private _classifyReadGroups: readonly [BindGroupRecord, BindGroupRecord] | undefined;
+  private _classifyOutGroup: BindGroupRecord | undefined;
+  private _classifyQueueGroup: BindGroupRecord | undefined;
+  private _marchQ1OutGroup: BindGroupRecord | undefined;
+  private _marchQ2OutGroup: BindGroupRecord | undefined;
+  private _tileStateClearPending = true;
+
+  // Decoupled full-res 3-state silhouette override
   private _overrideFragModule: ShaderModuleHandle | undefined;
   private _overridePipe: PipelineHandle<GPURenderPipeline> | undefined;
   private _overrideGroup: BindGroupRecord | undefined;
 
+  // Opt-in lazy diagnostic counter variants (zero overhead on normal frames)
   private _sharedLayoutRef: BindGroupLayoutRecord | undefined;
   private _materialLayoutRef: BindGroupLayoutRecord | undefined;
   private _atmoSceneLayoutRef: BindGroupLayoutRecord | undefined;
   private _diagFragModule: ShaderModuleHandle | undefined;
   private _diagMarchPipe: PipelineHandle<GPURenderPipeline> | undefined;
   private _diagGroup: BindGroupRecord | undefined;
+  private _diagClassifyModule: ShaderModuleHandle | undefined;
+  private _diagClassifyPipe: PipelineHandle<GPUComputePipeline> | undefined;
+  private _diagComputeMarchModule: ShaderModuleHandle | undefined;
+  private _diagMarchQ1Pipe: PipelineHandle<GPUComputePipeline> | undefined;
+  private _diagMarchQ2Pipe: PipelineHandle<GPUComputePipeline> | undefined;
+  private _diagClassifyQueueGroup: BindGroupRecord | undefined;
+  private _diagMarchQ1OutGroup: BindGroupRecord | undefined;
+  private _diagMarchQ2OutGroup: BindGroupRecord | undefined;
   private _diagPreparePromise: Promise<void> | undefined;
   private readonly _diagRecorder: CloudDiagnosticCounterRecorder;
 
@@ -118,8 +232,17 @@ export class CloudScenePass {
     this._coverage = options.coverage;
     this._depth = options.depth;
     this._profile = options.profile;
-    this._marchCompleteView = options.marchCompleteView;
+    this._marchTargets = options.marchTargets;
+    this._historyFrames = options.historyFrames;
+    this._marchCompleteView = options.marchCompleteView ?? options.marchTargets?.completeView;
     this._hasHorizon = options.atmosphereView.outputs[0]?.horizon !== undefined;
+    this._useComputeMarch =
+      options.profile.quality !== 'reference' &&
+      options.marchTargets !== undefined &&
+      options.historyFrames !== undefined;
+    this._tilesX = Math.max(1, Math.ceil(options.profile.internalWidth / 16));
+    this._tilesY = Math.max(1, Math.ceil(options.profile.internalHeight / 16));
+    this._tileCount = this._tilesX * this._tilesY;
     this._diagRecorder = new CloudDiagnosticCounterRecorder(options.backend);
   }
 
@@ -158,13 +281,25 @@ export class CloudScenePass {
     return this._diagRecorder.latest;
   }
 
-  /** Lazily compile the opt-in @group(3) atomic counter shader variant and sample the next accepted frame. */
+  /** Lazily compile the opt-in diagnostic counter variant and sample the next accepted frame. */
   async requestDiagnosticSample(): Promise<CloudDiagnosticCounterSample | undefined> {
     if (this._destroyed) {
       return undefined;
     }
     await this._ensureDiagnosticPipeline();
-    if (this._destroyed || this._diagMarchPipe === undefined || this._diagGroup === undefined) {
+    if (this._destroyed) {
+      return undefined;
+    }
+    if (this._useComputeMarch) {
+      if (
+        this._diagClassifyPipe === undefined ||
+        this._diagMarchQ1Pipe === undefined ||
+        this._diagMarchQ2Pipe === undefined ||
+        this._diagClassifyQueueGroup === undefined
+      ) {
+        return undefined;
+      }
+    } else if (this._diagMarchPipe === undefined || this._diagGroup === undefined) {
       return undefined;
     }
     return this._diagRecorder.requestSample();
@@ -238,6 +373,7 @@ export class CloudScenePass {
   encodeMarch(
     encoder: GPUCommandEncoder,
     targets: CloudMarchTargets,
+    historyReadIndex: 0 | 1 = 0,
     timestamps?: CloudPassTimestampWrites
   ): void {
     const atmoFrame = this._currentAtmoFrame;
@@ -247,7 +383,81 @@ export class CloudScenePass {
     // 1. Two-cascade volumetric cloud field & multiple-scattering cache (±6.5 km & ±42 km)
     this.encodeFieldUpdate(encoder, timestamps?.field);
 
-    // 2. Internal-resolution volumetric cloud march consuming AtmosphereViewRenderer AP/Horizon + Reverse-Z depth
+    const aerialIdx = atmoFrame.output.aerial.texture === this._aerialIdentities![0] ? 0 : 1;
+    const atmoGroup = this._atmoSceneGroups![aerialIdx]!;
+    const materialGroup = this._materialGroups![this._fieldCache!.activeFrontIndex]!;
+
+    // 2A. M3 Compute 16x16 Tile VRR path (High / Medium / Low)
+    if (this._useComputeMarch) {
+      const captureDiag =
+        this._diagRecorder.shouldCapture &&
+        this._diagClassifyPipe !== undefined &&
+        this._diagMarchQ1Pipe !== undefined &&
+        this._diagMarchQ2Pipe !== undefined &&
+        this._diagClassifyQueueGroup !== undefined &&
+        this._diagMarchQ1OutGroup !== undefined &&
+        this._diagMarchQ2OutGroup !== undefined;
+
+      encoder.copyBufferToBuffer(this._indirectInitBuf!, 0, this._indirectBuf!, 0, INDIRECT_ARGS_BYTES);
+      if (this._tileStateClearPending) {
+        encoder.clearBuffer(this._tileStateBuf!, 0, this._tileCount * 4);
+        this._tileStateClearPending = false;
+      }
+      if (captureDiag) {
+        this._diagRecorder.encodeClear(encoder);
+      }
+
+      const marchPass = encoder.beginComputePass({
+        label: captureDiag ? 'MapZeta cloud scene march VRR (diag)' : 'MapZeta cloud scene march VRR',
+        ...(timestamps?.march !== undefined
+          ? { timestampWrites: timestamps.march as GPUComputePassTimestampWrites }
+          : {}),
+      });
+      try {
+        // Stage 1: 16x16 Tile Classification + Queue 0/1 pre-initialization
+        marchPass.setPipeline(captureDiag ? this._diagClassifyPipe!.pipeline! : this._classifyPipe!.pipeline!);
+        marchPass.setBindGroup(0, this._sharedGroup!.bindGroup!);
+        marchPass.setBindGroup(1, this._classifyReadGroups![historyReadIndex]!.bindGroup!);
+        marchPass.setBindGroup(2, this._classifyOutGroup!.bindGroup!);
+        marchPass.setBindGroup(
+          3,
+          captureDiag ? this._diagClassifyQueueGroup!.bindGroup! : this._classifyQueueGroup!.bindGroup!
+        );
+        marchPass.dispatchWorkgroups(this._tilesX, this._tilesY, 1);
+
+        // Stage 2: Queue 1 (2x2 Bayer quarter-rate) DispatchIndirect
+        marchPass.setPipeline(captureDiag ? this._diagMarchQ1Pipe!.pipeline! : this._marchQ1Pipe!.pipeline!);
+        marchPass.setBindGroup(0, this._sharedGroup!.bindGroup!);
+        marchPass.setBindGroup(1, materialGroup.bindGroup!);
+        marchPass.setBindGroup(2, atmoGroup.bindGroup!, [atmoFrame.uniform.offset]);
+        marchPass.setBindGroup(
+          3,
+          captureDiag ? this._diagMarchQ1OutGroup!.bindGroup! : this._marchQ1OutGroup!.bindGroup!
+        );
+        marchPass.dispatchWorkgroupsIndirect(this._indirectBuf!, 0);
+
+        // Stage 3: Queue 2 (Full 1x1) DispatchIndirect
+        marchPass.setPipeline(captureDiag ? this._diagMarchQ2Pipe!.pipeline! : this._marchQ2Pipe!.pipeline!);
+        marchPass.setBindGroup(
+          3,
+          captureDiag ? this._diagMarchQ2OutGroup!.bindGroup! : this._marchQ2OutGroup!.bindGroup!
+        );
+        marchPass.dispatchWorkgroupsIndirect(this._indirectBuf!, 12);
+      } finally {
+        marchPass.end();
+      }
+      if (captureDiag) {
+        this._diagRecorder.encodeCopy(
+          encoder,
+          this._backend.frameSubmissionSerial,
+          this._lastWidth,
+          this._lastHeight
+        );
+      }
+      return;
+    }
+
+    // 2B. Reference 1x1 bit-exact fragment path (v0.7.0 ground truth)
     const captureDiag =
       this._diagRecorder.shouldCapture &&
       this._diagMarchPipe !== undefined &&
@@ -255,9 +465,6 @@ export class CloudScenePass {
     if (captureDiag) {
       this._diagRecorder.encodeClear(encoder);
     }
-    const aerialIdx = atmoFrame.output.aerial.texture === this._aerialIdentities![0] ? 0 : 1;
-    const atmoGroup = this._atmoSceneGroups![aerialIdx]!;
-    const materialGroup = this._materialGroups![this._fieldCache!.activeFrontIndex]!;
     const marchPass = encoder.beginRenderPass({
       label: captureDiag ? 'MapZeta cloud scene march (diag)' : 'MapZeta cloud scene march',
       colorAttachments: [
@@ -265,7 +472,9 @@ export class CloudScenePass {
         { view: targets.distView, loadOp: 'clear', storeOp: 'store', clearValue: [-1, 0, 0, 0] },
         { view: targets.completeView, loadOp: 'clear', storeOp: 'store', clearValue: [1, 0, 0, 1] },
       ],
-      ...(timestamps?.march !== undefined ? { timestampWrites: timestamps.march } : {}),
+      ...(timestamps?.march !== undefined
+        ? { timestampWrites: timestamps.march as GPURenderPassTimestampWrites }
+        : {}),
     });
     try {
       marchPass.setPipeline(captureDiag ? this._diagMarchPipe!.pipeline! : this._marchPipe!.pipeline!);
@@ -328,6 +537,7 @@ export class CloudScenePass {
 
   invalidate(reason: string): void {
     this.coordinates.invalidate(reason);
+    this._tileStateClearPending = true;
     if (reason !== 'history-invalid') {
       this._fieldCache?.invalidate();
     }
@@ -364,54 +574,90 @@ export class CloudScenePass {
     }
     releaseGroup(this._atmoSceneGroups?.[0]);
     releaseGroup(this._atmoSceneGroups?.[1]);
+    releaseGroup(this._classifyReadGroups?.[0]);
+    releaseGroup(this._classifyReadGroups?.[1]);
+    releaseGroup(this._classifyOutGroup);
+    releaseGroup(this._classifyQueueGroup);
+    releaseGroup(this._marchQ1OutGroup);
+    releaseGroup(this._marchQ2OutGroup);
     releaseGroup(this._overrideGroup);
     releaseGroup(this._diagGroup);
+    releaseGroup(this._diagClassifyQueueGroup);
+    releaseGroup(this._diagMarchQ1OutGroup);
+    releaseGroup(this._diagMarchQ2OutGroup);
     this._sharedGroup = undefined;
     this._materialGroups = undefined;
     this._atmoSceneGroups = undefined;
+    this._classifyReadGroups = undefined;
+    this._classifyOutGroup = undefined;
+    this._classifyQueueGroup = undefined;
+    this._marchQ1OutGroup = undefined;
+    this._marchQ2OutGroup = undefined;
     this._overrideGroup = undefined;
     this._diagGroup = undefined;
-    if (this._overridePipe !== undefined) {
-      b.pipelineCompiler.release(this._overridePipe);
-      this._overridePipe = undefined;
-    }
-    if (this._overrideFragModule !== undefined) {
-      b.shaderCompiler.release(this._overrideFragModule);
-      this._overrideFragModule = undefined;
-    }
-    if (this._diagMarchPipe !== undefined) {
-      b.pipelineCompiler.release(this._diagMarchPipe);
-      this._diagMarchPipe = undefined;
-    }
-    if (this._diagFragModule !== undefined) {
-      b.shaderCompiler.release(this._diagFragModule);
-      this._diagFragModule = undefined;
-    }
+    this._diagClassifyQueueGroup = undefined;
+    this._diagMarchQ1OutGroup = undefined;
+    this._diagMarchQ2OutGroup = undefined;
+
+    const releasePipe = <T extends GPURenderPipeline | GPUComputePipeline>(
+      p: PipelineHandle<T> | undefined
+    ): undefined => {
+      if (p !== undefined) {
+        b.pipelineCompiler.release(p);
+      }
+      return undefined;
+    };
+    const releaseMod = (m: ShaderModuleHandle | undefined): undefined => {
+      if (m !== undefined) {
+        b.shaderCompiler.release(m);
+      }
+      return undefined;
+    };
+
+    this._overridePipe = releasePipe(this._overridePipe);
+    this._overrideFragModule = releaseMod(this._overrideFragModule);
+    this._diagMarchPipe = releasePipe(this._diagMarchPipe);
+    this._diagFragModule = releaseMod(this._diagFragModule);
+    this._diagClassifyPipe = releasePipe(this._diagClassifyPipe);
+    this._diagClassifyModule = releaseMod(this._diagClassifyModule);
+    this._diagMarchQ1Pipe = releasePipe(this._diagMarchQ1Pipe);
+    this._diagMarchQ2Pipe = releasePipe(this._diagMarchQ2Pipe);
+    this._diagComputeMarchModule = releaseMod(this._diagComputeMarchModule);
+    this._classifyPipe = releasePipe(this._classifyPipe);
+    this._classifyModule = releaseMod(this._classifyModule);
+    this._marchQ1Pipe = releasePipe(this._marchQ1Pipe);
+    this._marchQ2Pipe = releasePipe(this._marchQ2Pipe);
+    this._computeMarchModule = releaseMod(this._computeMarchModule);
+    this._marchPipe = releasePipe(this._marchPipe);
+    this._vertModule = releaseMod(this._vertModule);
+    this._fragModule = releaseMod(this._fragModule);
+
     this._diagRecorder.destroy();
-    if (this._marchPipe !== undefined) {
-      b.pipelineCompiler.release(this._marchPipe);
-      this._marchPipe = undefined;
-    }
-    if (this._vertModule !== undefined) {
-      b.shaderCompiler.release(this._vertModule);
-      this._vertModule = undefined;
-    }
-    if (this._fragModule !== undefined) {
-      b.shaderCompiler.release(this._fragModule);
-      this._fragModule = undefined;
-    }
     this._fieldCache?.destroy();
     this._fieldCache = undefined;
+
     if (!b.destroyed) {
-      if (this._cloudUniformBuf !== undefined) {
-        b.releaseBufferResource(this._cloudUniformBuf);
-      }
-      if (this._sceneUniformBuf !== undefined) {
-        b.releaseBufferResource(this._sceneUniformBuf);
+      for (const buf of [
+        this._cloudUniformBuf,
+        this._sceneUniformBuf,
+        this._indirectInitBuf,
+        this._indirectBuf,
+        this._queue1TilesBuf,
+        this._queue2TilesBuf,
+        this._tileStateBuf,
+      ]) {
+        if (buf !== undefined) {
+          b.releaseBufferResource(buf);
+        }
       }
     }
     this._cloudUniformBuf = undefined;
     this._sceneUniformBuf = undefined;
+    this._indirectInitBuf = undefined;
+    this._indirectBuf = undefined;
+    this._queue1TilesBuf = undefined;
+    this._queue2TilesBuf = undefined;
+    this._tileStateBuf = undefined;
   }
 
   private async _prepare(signal: AbortSignal): Promise<void> {
@@ -446,64 +692,36 @@ export class CloudScenePass {
     );
     signal.throwIfAborted();
 
-    const fragCode = this._buildMarchFragmentCode(false);
     const needOverride = this._profile.decoupledResolution && this._marchCompleteView !== undefined;
-
-    const [vertSource, fragSource, overrideSource] = await Promise.all([
-      createShaderSource({
-        id: 'mapzeta/clouds/fullscreenUvVertex',
-        stage: 'vertex',
-        code: fullscreenUvVertexCode,
-        entryPoints: ['mzFullscreenUvVertexMain'],
-      }),
-      createShaderSource({
-        id: `mapzeta/clouds/sceneMarch/${this._hasHorizon ? 'horizon' : 'standard'}`,
-        stage: 'fragment',
-        code: fragCode,
-        entryPoints: ['lcSceneMarchFragmentMain'],
-      }),
-      needOverride
-        ? createShaderSource({
-            id: `mapzeta/clouds/silhouetteOverride/${this._hasHorizon ? 'horizon' : 'standard'}`,
-            stage: 'fragment',
-            code: fragCode + '\n' + cloudSilhouetteOverrideTemplate,
-            entryPoints: ['lcSilhouetteOverrideFragmentMain'],
-          })
-        : Promise.resolve(undefined),
-    ]);
-    [this._vertModule, this._fragModule, this._overrideFragModule] = await Promise.all([
-      b.shaderCompiler.acquireModule({ source: vertSource }),
-      b.shaderCompiler.acquireModule({ source: fragSource }),
-      overrideSource !== undefined ? b.shaderCompiler.acquireModule({ source: overrideSource }) : Promise.resolve(undefined),
-    ]);
-    signal.throwIfAborted();
-
-    const FS = GPUShaderStage.FRAGMENT;
+    const needVert = !this._useComputeMarch || needOverride;
     const CF = GPUShaderStage.COMPUTE | GPUShaderStage.FRAGMENT;
+    const FS = GPUShaderStage.FRAGMENT;
+    const CS = GPUShaderStage.COMPUTE;
+
     const tex2d = (binding: number): GPUBindGroupLayoutEntry => ({
       binding,
-      visibility: FS,
+      visibility: CF,
       texture: { sampleType: 'float', viewDimension: '2d' },
     });
     const tex2dArray = (binding: number): GPUBindGroupLayoutEntry => ({
       binding,
-      visibility: FS,
+      visibility: CF,
       texture: { sampleType: 'float', viewDimension: '2d-array' },
     });
     const tex3d = (binding: number): GPUBindGroupLayoutEntry => ({
       binding,
-      visibility: FS,
+      visibility: CF,
       texture: { sampleType: 'float', viewDimension: '3d' },
     });
 
     const atmoEntries: GPUBindGroupLayoutEntry[] = [
-      { binding: 0, visibility: FS, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 512 } },
-      { binding: 1, visibility: FS, texture: { sampleType: 'float', viewDimension: '3d' } },
-      { binding: 2, visibility: FS, sampler: { type: 'filtering' } },
-      { binding: 3, visibility: FS, texture: { sampleType: 'depth', viewDimension: '2d' } },
+      { binding: 0, visibility: CF, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 512 } },
+      { binding: 1, visibility: CF, texture: { sampleType: 'float', viewDimension: '3d' } },
+      { binding: 2, visibility: CF, sampler: { type: 'filtering' } },
+      { binding: 3, visibility: CF, texture: { sampleType: 'depth', viewDimension: '2d' } },
     ];
     if (this._hasHorizon) {
-      atmoEntries.push({ binding: 4, visibility: FS, texture: { sampleType: 'float', viewDimension: '3d' } });
+      atmoEntries.push({ binding: 4, visibility: CF, texture: { sampleType: 'float', viewDimension: '3d' } });
     }
 
     const [sharedLayout, materialLayout, atmoSceneLayout, emptyLayout, overrideLayout] = await Promise.all([
@@ -512,7 +730,7 @@ export class CloudScenePass {
           { binding: 0, visibility: CF, buffer: { type: 'uniform', minBindingSize: CLOUD_UNIFORM_BYTES } },
           { binding: 1, visibility: CF, sampler: { type: 'filtering' } },
           { binding: 2, visibility: CF, sampler: { type: 'filtering' } },
-          { binding: 3, visibility: FS, buffer: { type: 'uniform', minBindingSize: CLOUD_SCENE_UNIFORM_BYTES } },
+          { binding: 3, visibility: CF, buffer: { type: 'uniform', minBindingSize: CLOUD_SCENE_UNIFORM_BYTES } },
         ],
       }),
       b.bindGroupLayouts.getOrCreate({
@@ -550,28 +768,235 @@ export class CloudScenePass {
     this._materialLayoutRef = materialLayout;
     this._atmoSceneLayoutRef = atmoSceneLayout;
 
-    const fieldConstants = this._fieldConstants();
-    const pipelineLayout = await b.pipelineLayouts.getOrCreate([
-      sharedLayout,
-      materialLayout,
-      atmoSceneLayout,
-      emptyLayout,
+    const [vertSource, overrideSource] = await Promise.all([
+      needVert
+        ? createShaderSource({
+            id: 'mapzeta/clouds/fullscreenUvVertex',
+            stage: 'vertex',
+            code: fullscreenUvVertexCode,
+            entryPoints: ['mzFullscreenUvVertexMain'],
+          })
+        : Promise.resolve(undefined),
+      needOverride
+        ? createShaderSource({
+            id: `mapzeta/clouds/silhouetteOverride/${this._hasHorizon ? 'horizon' : 'standard'}`,
+            stage: 'fragment',
+            code: this._buildMarchCode('override', false) + '\n' + cloudSilhouetteOverrideTemplate,
+            entryPoints: ['lcSilhouetteOverrideFragmentMain'],
+          })
+        : Promise.resolve(undefined),
     ]);
-    this._marchPipe = await b.pipelineCompiler.acquireRender({
-      layout: pipelineLayout,
-      vertex: { module: this._vertModule, entryPoint: 'mzFullscreenUvVertexMain' },
-      fragment: {
-        module: this._fragModule,
-        entryPoint: 'lcSceneMarchFragmentMain',
-        constants: fieldConstants,
-        targets: [
-          { format: this._profile.colorFormat },
-          { format: 'r32float' },
-          { format: this._profile.completeFormat },
-        ],
-      },
-      primitive: { topology: 'triangle-list' },
-    });
+    [this._vertModule, this._overrideFragModule] = await Promise.all([
+      vertSource !== undefined ? b.shaderCompiler.acquireModule({ source: vertSource }) : Promise.resolve(undefined),
+      overrideSource !== undefined
+        ? b.shaderCompiler.acquireModule({ source: overrideSource })
+        : Promise.resolve(undefined),
+    ]);
+    signal.throwIfAborted();
+
+    const fieldConstants = this._fieldConstants();
+
+    if (this._useComputeMarch) {
+      const tileListBytes = Math.max(4, this._tileCount * 4);
+      this._indirectInitBuf = b.createBufferResource({
+        label: 'MapZeta cloud VRR indirect init',
+        size: INDIRECT_ARGS_BYTES,
+        usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      });
+      b.device.queue.writeBuffer(this._indirectInitBuf, 0, INDIRECT_RESET_DATA);
+      this._indirectBuf = b.createBufferResource({
+        label: 'MapZeta cloud VRR indirect args',
+        size: INDIRECT_ARGS_BYTES,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
+      });
+      this._queue1TilesBuf = b.createBufferResource({
+        label: 'MapZeta cloud VRR queue1 tiles',
+        size: tileListBytes,
+        usage: GPUBufferUsage.STORAGE,
+      });
+      this._queue2TilesBuf = b.createBufferResource({
+        label: 'MapZeta cloud VRR queue2 tiles',
+        size: tileListBytes,
+        usage: GPUBufferUsage.STORAGE,
+      });
+      this._tileStateBuf = b.createBufferResource({
+        label: 'MapZeta cloud VRR tile state',
+        size: tileListBytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+
+      const [classifySource, computeMarchSource] = await Promise.all([
+        createShaderSource({
+          id: 'mapzeta/clouds/tileClassify',
+          stage: 'compute',
+          code: this._buildClassifyCode(false),
+          entryPoints: ['lcClassifyTilesMain'],
+        }),
+        createShaderSource({
+          id: `mapzeta/clouds/sceneMarchCompute/${this._hasHorizon ? 'horizon' : 'standard'}`,
+          stage: 'compute',
+          code: this._buildMarchCode('compute', false),
+          entryPoints: ['lcMarchQueue1Main', 'lcMarchQueue2Main'],
+        }),
+      ]);
+      [this._classifyModule, this._computeMarchModule] = await Promise.all([
+        b.shaderCompiler.acquireModule({ source: classifySource }),
+        b.shaderCompiler.acquireModule({ source: computeMarchSource }),
+      ]);
+      signal.throwIfAborted();
+
+      const storageColorEntry = (binding: number): GPUBindGroupLayoutEntry => ({
+        binding,
+        visibility: CS,
+        storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d' },
+      });
+      const storageDistEntry = (binding: number): GPUBindGroupLayoutEntry => ({
+        binding,
+        visibility: CS,
+        storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+      });
+      const storageCompleteEntry = (binding: number): GPUBindGroupLayoutEntry => ({
+        binding,
+        visibility: CS,
+        storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d' },
+      });
+
+      const [classifyReadLayout, classifyOutLayout, classifyQueueLayout, computeMarchOutLayout] =
+        await Promise.all([
+          b.bindGroupLayouts.getOrCreate({
+            entries: [
+              { binding: 0, visibility: CS, texture: { sampleType: 'depth', viewDimension: '2d' } },
+              { binding: 1, visibility: CS, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
+              { binding: 2, visibility: CS, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
+            ],
+          }),
+          b.bindGroupLayouts.getOrCreate({
+            entries: [storageColorEntry(0), storageDistEntry(1), storageCompleteEntry(2)],
+          }),
+          b.bindGroupLayouts.getOrCreate({
+            entries: [
+              { binding: 0, visibility: CS, buffer: { type: 'storage' } },
+              { binding: 1, visibility: CS, buffer: { type: 'storage' } },
+              { binding: 2, visibility: CS, buffer: { type: 'storage' } },
+              { binding: 3, visibility: CS, buffer: { type: 'storage' } },
+            ],
+          }),
+          b.bindGroupLayouts.getOrCreate({
+            entries: [
+              storageColorEntry(0),
+              storageDistEntry(1),
+              storageCompleteEntry(2),
+              { binding: 3, visibility: CS, buffer: { type: 'read-only-storage' } },
+            ],
+          }),
+        ]);
+      this._classifyReadLayout = classifyReadLayout;
+      this._classifyOutLayout = classifyOutLayout;
+
+      const [classifyPL, computeMarchPL] = await Promise.all([
+        b.pipelineLayouts.getOrCreate([sharedLayout, classifyReadLayout, classifyOutLayout, classifyQueueLayout]),
+        b.pipelineLayouts.getOrCreate([sharedLayout, materialLayout, atmoSceneLayout, computeMarchOutLayout]),
+      ]);
+      const tierOnly = { lcTier: fieldConstants.lcTier! };
+      [this._classifyPipe, this._marchQ1Pipe, this._marchQ2Pipe] = await Promise.all([
+        b.pipelineCompiler.acquireCompute({
+          layout: classifyPL,
+          compute: { module: this._classifyModule, entryPoint: 'lcClassifyTilesMain', constants: tierOnly },
+        }),
+        b.pipelineCompiler.acquireCompute({
+          layout: computeMarchPL,
+          compute: { module: this._computeMarchModule, entryPoint: 'lcMarchQueue1Main', constants: fieldConstants },
+        }),
+        b.pipelineCompiler.acquireCompute({
+          layout: computeMarchPL,
+          compute: { module: this._computeMarchModule, entryPoint: 'lcMarchQueue2Main', constants: fieldConstants },
+        }),
+      ]);
+      signal.throwIfAborted();
+
+      const targets = this._marchTargets!;
+      const hist = this._historyFrames!;
+      const makeClassifyRead = (h: CloudHistoryReadViews): Promise<BindGroupRecord> =>
+        b.bindGroups.getOrCreate({
+          layout: classifyReadLayout,
+          bindings: [
+            { binding: 0, resource: b.resources.get(this._depth.view) },
+            { binding: 1, resource: b.resources.get(h.distView) },
+            { binding: 2, resource: b.resources.get(h.completeView) },
+          ],
+        });
+      const makeMarchOut = (tileBuf: GPUBuffer): Promise<BindGroupRecord> =>
+        b.bindGroups.getOrCreate({
+          layout: computeMarchOutLayout,
+          bindings: [
+            { binding: 0, resource: b.resources.get(targets.colorView) },
+            { binding: 1, resource: b.resources.get(targets.distView) },
+            { binding: 2, resource: b.resources.get(targets.completeView) },
+            { binding: 3, resource: b.resources.get(tileBuf) },
+          ],
+        });
+
+      const [cr0, cr1, cOut, cQueue, q1Out, q2Out] = await Promise.all([
+        makeClassifyRead(hist[0]),
+        makeClassifyRead(hist[1]),
+        b.bindGroups.getOrCreate({
+          layout: classifyOutLayout,
+          bindings: [
+            { binding: 0, resource: b.resources.get(targets.colorView) },
+            { binding: 1, resource: b.resources.get(targets.distView) },
+            { binding: 2, resource: b.resources.get(targets.completeView) },
+          ],
+        }),
+        b.bindGroups.getOrCreate({
+          layout: classifyQueueLayout,
+          bindings: [
+            { binding: 0, resource: b.resources.get(this._indirectBuf) },
+            { binding: 1, resource: b.resources.get(this._queue1TilesBuf) },
+            { binding: 2, resource: b.resources.get(this._queue2TilesBuf) },
+            { binding: 3, resource: b.resources.get(this._tileStateBuf) },
+          ],
+        }),
+        makeMarchOut(this._queue1TilesBuf),
+        makeMarchOut(this._queue2TilesBuf),
+      ]);
+      this._classifyReadGroups = [cr0, cr1];
+      this._classifyOutGroup = cOut;
+      this._classifyQueueGroup = cQueue;
+      this._marchQ1OutGroup = q1Out;
+      this._marchQ2OutGroup = q2Out;
+    } else {
+      const fragSource = await createShaderSource({
+        id: `mapzeta/clouds/sceneMarch/${this._hasHorizon ? 'horizon' : 'standard'}`,
+        stage: 'fragment',
+        code: this._buildMarchCode('fragment', false),
+        entryPoints: ['lcSceneMarchFragmentMain'],
+      });
+      this._fragModule = await b.shaderCompiler.acquireModule({ source: fragSource });
+      signal.throwIfAborted();
+
+      const pipelineLayout = await b.pipelineLayouts.getOrCreate([
+        sharedLayout,
+        materialLayout,
+        atmoSceneLayout,
+        emptyLayout,
+      ]);
+      this._marchPipe = await b.pipelineCompiler.acquireRender({
+        layout: pipelineLayout,
+        vertex: { module: this._vertModule!, entryPoint: 'mzFullscreenUvVertexMain' },
+        fragment: {
+          module: this._fragModule,
+          entryPoint: 'lcSceneMarchFragmentMain',
+          constants: fieldConstants,
+          targets: [
+            { format: this._profile.colorFormat },
+            { format: 'r32float' },
+            { format: this._profile.completeFormat },
+          ],
+        },
+        primitive: { topology: 'triangle-list' },
+      });
+    }
+
     if (needOverride && overrideLayout !== undefined && this._overrideFragModule !== undefined) {
       const overridePipelineLayout = await b.pipelineLayouts.getOrCreate([
         sharedLayout,
@@ -581,7 +1006,7 @@ export class CloudScenePass {
       ]);
       this._overridePipe = await b.pipelineCompiler.acquireRender({
         layout: overridePipelineLayout,
-        vertex: { module: this._vertModule, entryPoint: 'mzFullscreenUvVertexMain' },
+        vertex: { module: this._vertModule!, entryPoint: 'mzFullscreenUvVertexMain' },
         fragment: {
           module: this._overrideFragModule,
           entryPoint: 'lcSilhouetteOverrideFragmentMain',
@@ -676,7 +1101,25 @@ export class CloudScenePass {
     };
   }
 
-  private _buildMarchFragmentCode(diagnostic: boolean): string {
+  private _buildClassifyCode(diagnostic: boolean): string {
+    let tpl = cloudTileClassifyTemplate;
+    if (diagnostic) {
+      tpl = tpl
+        .replace(
+          '/* CLOUD_CLASSIFY_DIAG_BINDING */',
+          `struct LcDiagCounters { c: array<atomic<u32>, 20> };
+@group(3) @binding(4) var<storage, read_write> lcDiag: LcDiagCounters;`
+        )
+        .replace('/* CLOUD_CLASSIFY_DIAG_QUEUE */', 'atomicAdd(&lcDiag.c[16u + q], 1u);')
+        .replaceAll(
+          '/* CLOUD_CLASSIFY_DIAG_PIXELS */',
+          'if (written > 0u) { atomicAdd(&lcDiag.c[0], written); }'
+        );
+    }
+    return depthCode + '\n' + scatteringUtilsCode + '\n' + cloudSceneCommonCode + '\n' + tpl;
+  }
+
+  private _buildMarchCode(mode: 'fragment' | 'compute' | 'override', diagnostic: boolean): string {
     let marchTemplate = cloudSceneMarchTemplate
       .replace(
         '/* CLOUD_HORIZON_TEXTURE */',
@@ -687,27 +1130,30 @@ export class CloudScenePass {
         '/* CLOUD_AERIAL_RESOLVE */',
         this._hasHorizon ? '/* ATM_AERIAL_RESOLVE_HORIZON */' : '/* ATM_AERIAL_RESOLVE */'
       )
-      .replace('/* CLOUD_MARCH_CORE */', cloudMarchCoreCode);
+      .replace('/* CLOUD_MARCH_CORE */', cloudMarchCoreCode)
+      .replace('/* CLOUD_FRAGMENT_ENTRYPOINT */', mode === 'fragment' ? FRAGMENT_MARCH_ENTRYPOINT : '')
+      .replace('/* CLOUD_COMPUTE_ENTRYPOINTS */', mode === 'compute' ? COMPUTE_MARCH_ENTRYPOINTS : '');
 
     if (diagnostic) {
+      const diagBindingIdx = mode === 'compute' ? 4 : 0;
       marchTemplate = marchTemplate
         .replace(
           '/* CLOUD_DIAG_BINDING */',
-          `struct LcDiagCounters { c: array<atomic<u32>, 16> };
-@group(3) @binding(0) var<storage, read_write> lcDiag: LcDiagCounters;
+          `struct LcDiagCounters { c: array<atomic<u32>, 20> };
+@group(3) @binding(${diagBindingIdx}) var<storage, read_write> lcDiag: LcDiagCounters;
 fn lcDiagAdd64(loIdx: u32, hiIdx: u32, val: u32) {
   if (val == 0u) { return; }
   let prev = atomicAdd(&lcDiag.c[loIdx], val);
   if (prev + val < prev) { atomicAdd(&lcDiag.c[hiIdx], 1u); }
 }`
         )
-        .replace('/* CLOUD_DIAG_INIT */', 'atomicAdd(&lcDiag.c[0], 1u);')
+        .replaceAll('/* CLOUD_DIAG_INIT */', 'atomicAdd(&lcDiag.c[0], 1u);')
         .replace(
           '/* CLOUD_DIAG_TRACE_INIT */',
           'var diagSteps = 0u; var diagRad = 0u; var diagNonZero = 0u; var diagSkipM = 0.0;'
         )
         .replace('/* CLOUD_DIAG_CLIP */', 'if (clippedByScene) { atomicAdd(&lcDiag.c[2], 1u); }')
-        .replace('/* CLOUD_DIAG_SHELL_HIT */', 'atomicAdd(&lcDiag.c[1], 1u);')
+        .replaceAll('/* CLOUD_DIAG_SHELL_HIT */', 'atomicAdd(&lcDiag.c[1], 1u);')
         .replaceAll('/* CLOUD_DIAG_SKIP */', 'diagSkipM += max(0.0, end - t);')
         .replaceAll('/* CLOUD_DIAG_STEP */', 'diagSteps += 1u;')
         .replaceAll('/* CLOUD_DIAG_NONZERO */', 'diagNonZero += 1u;')
@@ -715,7 +1161,7 @@ fn lcDiagAdd64(loIdx: u32, hiIdx: u32, val: u32) {
         .replace(
           '/* CLOUD_DIAG_FLUSH */',
           `if (raw > 0.0001) { atomicAdd(&lcDiag.c[3], 1u); }
-  let diagExit = select(0.0015, select(0.010, select(0.015, 0.022, lcTier == 3u), lcTier >= 2u), lcTier > 0u);
+  let diagExit = select(0.0015, select(0.009, select(0.014, 0.020, lcTier == 3u), lcTier >= 2u), lcTier > 0u);
   if (trans <= diagExit) { atomicAdd(&lcDiag.c[4], 1u); }
   atomicMax(&lcDiag.c[6], diagSteps);
   atomicAdd(&lcDiag.c[7], u32(clamp(trans, 0.0, 1.0) * 1000.0 + 0.5));
@@ -740,6 +1186,150 @@ fn lcDiagAdd64(loIdx: u32, hiIdx: u32, val: u32) {
   }
 
   private _ensureDiagnosticPipeline(): Promise<void> {
+    if (this._useComputeMarch) {
+      if (this._diagClassifyPipe !== undefined && this._diagMarchQ1Pipe !== undefined) {
+        return Promise.resolve();
+      }
+      this._diagPreparePromise ??= (async () => {
+        const b = this._backend;
+        const CS = GPUShaderStage.COMPUTE;
+        const diagBuf = this._diagRecorder.ensureStorageBuffer();
+        const fieldConstants = this._fieldConstants();
+        const tierOnly = { lcTier: fieldConstants.lcTier! };
+
+        const [diagClassifyLayout, diagMarchOutLayout, diagClassifySrc, diagMarchSrc] = await Promise.all([
+          b.bindGroupLayouts.getOrCreate({
+            entries: [
+              { binding: 0, visibility: CS, buffer: { type: 'storage' } },
+              { binding: 1, visibility: CS, buffer: { type: 'storage' } },
+              { binding: 2, visibility: CS, buffer: { type: 'storage' } },
+              { binding: 3, visibility: CS, buffer: { type: 'storage' } },
+              { binding: 4, visibility: CS, buffer: { type: 'storage' } },
+            ],
+          }),
+          b.bindGroupLayouts.getOrCreate({
+            entries: [
+              { binding: 0, visibility: CS, storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d' } },
+              { binding: 1, visibility: CS, storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' } },
+              { binding: 2, visibility: CS, storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d' } },
+              { binding: 3, visibility: CS, buffer: { type: 'read-only-storage' } },
+              { binding: 4, visibility: CS, buffer: { type: 'storage' } },
+            ],
+          }),
+          createShaderSource({
+            id: 'mapzeta/clouds/tileClassify/diag',
+            stage: 'compute',
+            code: this._buildClassifyCode(true),
+            entryPoints: ['lcClassifyTilesMain'],
+          }),
+          createShaderSource({
+            id: `mapzeta/clouds/sceneMarchCompute/${this._hasHorizon ? 'horizon' : 'standard'}/diag`,
+            stage: 'compute',
+            code: this._buildMarchCode('compute', true),
+            entryPoints: ['lcMarchQueue1Main', 'lcMarchQueue2Main'],
+          }),
+        ]);
+        const [classifyMod, marchMod] = await Promise.all([
+          b.shaderCompiler.acquireModule({ source: diagClassifySrc }),
+          b.shaderCompiler.acquireModule({ source: diagMarchSrc }),
+        ]);
+        if (this._destroyed) {
+          b.shaderCompiler.release(classifyMod);
+          b.shaderCompiler.release(marchMod);
+          return;
+        }
+        const [classifyPL, marchPL] = await Promise.all([
+          b.pipelineLayouts.getOrCreate([
+            this._sharedLayoutRef!,
+            this._classifyReadLayout!,
+            this._classifyOutLayout!,
+            diagClassifyLayout,
+          ]),
+          b.pipelineLayouts.getOrCreate([
+            this._sharedLayoutRef!,
+            this._materialLayoutRef!,
+            this._atmoSceneLayoutRef!,
+            diagMarchOutLayout,
+          ]),
+        ]);
+        const [classifyPipe, q1Pipe, q2Pipe] = await Promise.all([
+          b.pipelineCompiler.acquireCompute({
+            layout: classifyPL,
+            compute: { module: classifyMod, entryPoint: 'lcClassifyTilesMain', constants: tierOnly },
+          }),
+          b.pipelineCompiler.acquireCompute({
+            layout: marchPL,
+            compute: { module: marchMod, entryPoint: 'lcMarchQueue1Main', constants: fieldConstants },
+          }),
+          b.pipelineCompiler.acquireCompute({
+            layout: marchPL,
+            compute: { module: marchMod, entryPoint: 'lcMarchQueue2Main', constants: fieldConstants },
+          }),
+        ]);
+        if (this._destroyed) {
+          b.pipelineCompiler.release(classifyPipe);
+          b.pipelineCompiler.release(q1Pipe);
+          b.pipelineCompiler.release(q2Pipe);
+          b.shaderCompiler.release(classifyMod);
+          b.shaderCompiler.release(marchMod);
+          return;
+        }
+        const targets = this._marchTargets!;
+        const [cQueueGroup, q1Group, q2Group] = await Promise.all([
+          b.bindGroups.getOrCreate({
+            layout: diagClassifyLayout,
+            bindings: [
+              { binding: 0, resource: b.resources.get(this._indirectBuf!) },
+              { binding: 1, resource: b.resources.get(this._queue1TilesBuf!) },
+              { binding: 2, resource: b.resources.get(this._queue2TilesBuf!) },
+              { binding: 3, resource: b.resources.get(this._tileStateBuf!) },
+              { binding: 4, resource: b.resources.get(diagBuf) },
+            ],
+          }),
+          b.bindGroups.getOrCreate({
+            layout: diagMarchOutLayout,
+            bindings: [
+              { binding: 0, resource: b.resources.get(targets.colorView) },
+              { binding: 1, resource: b.resources.get(targets.distView) },
+              { binding: 2, resource: b.resources.get(targets.completeView) },
+              { binding: 3, resource: b.resources.get(this._queue1TilesBuf!) },
+              { binding: 4, resource: b.resources.get(diagBuf) },
+            ],
+          }),
+          b.bindGroups.getOrCreate({
+            layout: diagMarchOutLayout,
+            bindings: [
+              { binding: 0, resource: b.resources.get(targets.colorView) },
+              { binding: 1, resource: b.resources.get(targets.distView) },
+              { binding: 2, resource: b.resources.get(targets.completeView) },
+              { binding: 3, resource: b.resources.get(this._queue2TilesBuf!) },
+              { binding: 4, resource: b.resources.get(diagBuf) },
+            ],
+          }),
+        ]);
+        if (this._destroyed) {
+          b.bindGroups.release(cQueueGroup);
+          b.bindGroups.release(q1Group);
+          b.bindGroups.release(q2Group);
+          b.pipelineCompiler.release(classifyPipe);
+          b.pipelineCompiler.release(q1Pipe);
+          b.pipelineCompiler.release(q2Pipe);
+          b.shaderCompiler.release(classifyMod);
+          b.shaderCompiler.release(marchMod);
+          return;
+        }
+        this._diagClassifyModule = classifyMod;
+        this._diagComputeMarchModule = marchMod;
+        this._diagClassifyPipe = classifyPipe;
+        this._diagMarchQ1Pipe = q1Pipe;
+        this._diagMarchQ2Pipe = q2Pipe;
+        this._diagClassifyQueueGroup = cQueueGroup;
+        this._diagMarchQ1OutGroup = q1Group;
+        this._diagMarchQ2OutGroup = q2Group;
+      })();
+      return this._diagPreparePromise;
+    }
+
     if (this._diagMarchPipe !== undefined && this._diagGroup !== undefined) {
       return Promise.resolve();
     }
@@ -752,7 +1342,7 @@ fn lcDiagAdd64(loIdx: u32, hiIdx: u32, val: u32) {
       const diagFragSource = await createShaderSource({
         id: `mapzeta/clouds/sceneMarch/${this._hasHorizon ? 'horizon' : 'standard'}/diag`,
         stage: 'fragment',
-        code: this._buildMarchFragmentCode(true),
+        code: this._buildMarchCode('fragment', true),
         entryPoints: ['lcSceneMarchFragmentMain'],
       });
       const diagFragModule = await b.shaderCompiler.acquireModule({ source: diagFragSource });
