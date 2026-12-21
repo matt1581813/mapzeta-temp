@@ -220,28 +220,31 @@ fn lcTraceCloudRay(
       }
     }
   } else {
-    // M3-v10 zero-wood-grain, lush-detail, high-occupancy 1/2/3ms integrator (High / Medium / Low):
+    // M3 visual-fidelity + high-occupancy 1/2/3ms integrator (High / Medium / Low):
     // 1. Exact per-sample C-infinity weather/growth (zero piecewise-constant slab shear -> zero wood-grain).
-    // 2. Conservative 4x/2x macro-halo empty-air cruise (`ds < 14 / 80 m`, `mass > -0.11` envelope)
-    //    plus mathematical zero-density carving pre-reject (`mass <= -0.125`), rewinding cleanly to 1x.
-    // 3. Distance-split stepping: ultra-fine velvety close-up domes (`t < 4.4 km`, SSIM ~0.95 on High),
-    //    accelerating beyond 4.4 km strictly bounded by vertical `heightCap`.
-    // 4. Tight close-up radiance reuse (`s < 4.5 km`) with smooth far-sky relaxation & `count = 4` to 18 km.
+    // 2. Scale-invariant linear-in-pxM stepping across the hero zone (`4.5/3.4/2.6 km * horizontalScale`),
+    //    keeping 10..14 km congestus domes lush and backlit horizons confetti-free while accelerating far tails.
+    // 3. Zero-overshoot probe-and-rewind 2x empty-air cruise (`!m.valid && m.mass < -0.20`), always rewinding
+    //    cleanly to exact 1x before the `-0.17` carved cloud boundary (zero foreground cuts or stripes).
+    // 4. Zero close-range jitter (< 1600 m, matching reference) & zero horizon-strip jitter.
     let env = lcBuildRayLightEnv(dir, sun);
-    let tierStepNear = select(1.18, select(1.38, 1.48, lcTier == 3u), lcTier >= 2u);
-    let tierStepFar = select(1.42, select(1.94, 2.15, lcTier == 3u), lcTier >= 2u);
-    let farPxSlope = select(0.95, select(1.44, 1.65, lcTier == 3u), lcTier >= 2u);
-    let farGrowth = select(0.00042, select(0.00090, 0.00135, lcTier == 3u), lcTier >= 2u);
-    let tierTransExit = select(0.015, select(0.024, 0.032, lcTier == 3u), lcTier >= 2u);
+    let tierStepNear = select(1.06, select(1.22, 1.38, lcTier == 3u), lcTier >= 2u);
+    let farPxMult = select(2.02, select(2.55, 3.05, lcTier == 3u), lcTier >= 2u);
+    let farBaseCap = select(10.5, select(13.2, 16.0, lcTier == 3u), lcTier >= 2u);
+    let farPxSlope = select(0.90, select(1.28, 1.65, lcTier == 3u), lcTier >= 2u);
+    let horizonRelaxStart = select(4500.0, select(3800.0, 3200.0, lcTier == 3u), lcTier >= 2u) * lc.cloudGeom.z;
+    let horizonRelaxRate = select(0.00009, select(0.00013, 0.00018, lcTier == 3u), lcTier >= 2u);
+    let horizonRelaxCap = select(2.2, select(2.6, 3.0, lcTier == 3u), lcTier >= 2u);
+    let tierTransExit = select(0.018, select(0.030, 0.044, lcTier == 3u), lcTier >= 2u);
     // Exact v0.7.0 transmittance precision inside the 10-degree solar/lunar cone so bright sun discs never speckle.
     let transExit = select(tierTransExit, 0.0015, mu > 0.985);
-    let transStretchMax = select(2.00, select(2.60, 2.85, lcTier == 3u), lcTier >= 2u);
-    let heightCapM = select(29.0, select(40.0, 46.0, lcTier == 3u), lcTier >= 2u);
-    let heightCapFrac = select(0.028, select(0.040, 0.046, lcTier == 3u), lcTier >= 2u);
-    let reuseScale = select(0.92, select(1.50, 1.85, lcTier == 3u), lcTier >= 2u);
-    let reuseRhoTol = select(0.12, select(0.16, 0.19, lcTier == 3u), lcTier >= 2u);
-    let deepSkipTrans = select(0.16, select(0.22, 0.26, lcTier == 3u), lcTier >= 2u);
-    let deepSkipWeight = select(0.045, select(0.068, 0.085, lcTier == 3u), lcTier >= 2u);
+    let transStretchMax = select(2.10, select(2.55, 2.80, lcTier == 3u), lcTier >= 2u);
+    let heightCapM = select(32.0, select(42.0, 50.0, lcTier == 3u), lcTier >= 2u);
+    let heightCapFrac = select(0.032, select(0.042, 0.050, lcTier == 3u), lcTier >= 2u);
+    let reuseScale = select(1.00, select(1.38, 1.68, lcTier == 3u), lcTier >= 2u);
+    let reuseRhoTol = select(0.12, select(0.16, 0.20, lcTier == 3u), lcTier >= 2u);
+    let deepSkipTrans = select(0.17, select(0.24, 0.30, lcTier == 3u), lcTier >= 2u);
+    let deepSkipWeight = select(0.048, select(0.072, 0.095, lcTier == 3u), lcTier >= 2u);
     let isHorizonStrip = ray.sky > 0.0 && ray.sky < 1.0;
 
     var hasLastLight = false;
@@ -255,7 +258,7 @@ fn lcTraceCloudRay(
       var t = seg.x;
       var emptyUntil = t;
       var index = 0;
-      var prevEmpty = true;
+      var emptyMode = 1u;
       if (seg.y <= seg.x || trans <= transExit) {
         break;
       }
@@ -263,73 +266,102 @@ fn lcTraceCloudRay(
       let heightCap = min(heightCapM, heightCapFrac * lc.cloudGeom.y) / dy;
 
       while (t < seg.y && trans > transExit) {
-        if (prevEmpty && emptyUntil <= t) {
+        if (emptyMode > 0u && emptyUntil <= t) {
           let skip2d = lcEmptyRun(dir * t, dir, velocity, seg.y - t);
-          let skip3d = lcEmptyRun3D(dir * t, dir, velocity, seg.y - t);
+          let skip3d = select(0.0, lcEmptyRun3D(dir * t, dir, velocity, seg.y - t), t < 6800.0);
           let skipM = max(skip2d, skip3d);
           if (skipM > 2.0) {
             emptyUntil = t + skipM;
             let end = min(seg.y, emptyUntil);
             /* CLOUD_DIAG_SKIP */
             t = end;
-            prevEmpty = true;
             hasLastLight = false;
             continue;
           }
+          // Avoid re-probing empty-run acceleration on every step while crossing dilated border voxels.
+          emptyUntil = t + 180.0;
         }
 
-        let pxM = t * pixelPitch;
-        let farStartM = select(4400.0, 3800.0, lcTier >= 2u);
-        let distRelax = 1.0 + farGrowth * max(0.0, t - farStartM);
-        let transStretch = mix(1.0, transStretchMax, smoothstep(0.38, 0.88, 1.0 - trans));
-        let frequencyCap = (8.5 * lc.cloudGeom.z + farPxSlope * pxM) * distRelax;
-        let farStep = min(1.50 * pxM * distRelax, frequencyCap);
-        let nearStep = mix(4.0, 7.8, smoothstep(100.0, 1050.0, t)) * quality;
-        let entry = (1.0 - smoothstep(0.0, 105.0, t - seg.x))
-                  * (1.0 - smoothstep(350.0, 1600.0, t));
-        let local = mix(nearStep, min(nearStep, 0.034 / extinction), entry);
-        let localTierStep = mix(tierStepNear, tierStepFar, smoothstep(450.0, 2600.0, t));
-        // transStretch stays strictly inside heightCap so distant horizon layers stay >= 20..34 samples thick.
-        let nominal = min(heightCap, mix(local, farStep, smoothstep(850.0, 1500.0, t)) * localTierStep * transStretch);
+        let inFarShell = t >= 24000.0;
+        var nominal: f32;
+        var count: i32;
+        var end: f32;
+        var ds: f32;
+        var jitterAmp = 0.0;
 
-        let count = select(4, 2, t >= 18000.0);
-        let end = min(seg.y, t + f32(count) * nominal);
+        if (inFarShell) {
+          // Pure compile-time rotation-invariant radial shells (zero hoisted live VGPRs, zero seg.x comb sweep):
+          //   High: alpha=0.0062, invLogStep=161.78979, capShell=57728m, dsCap=360m
+          //   Med : alpha=0.0080, invLogStep=125.49934, capShell=59984m, dsCap=480m
+          //   Low : alpha=0.0105, invLogStep=95.73761,  capShell=58926m, dsCap=620m
+          let farAlpha = select(0.0062, select(0.0080, 0.0105, lcTier == 3u), lcTier >= 2u);
+          let farLogStep = select(0.00618086, select(0.00796817, 0.01044526, lcTier == 3u), lcTier >= 2u);
+          let farInvLog = select(161.78979, select(125.49934, 95.73761, lcTier == 3u), lcTier >= 2u);
+          let farDsCap = select(360.0, select(480.0, 620.0, lcTier == 3u), lcTier >= 2u);
+          let farCapShell = select(57728.0, select(59984.0, 58926.0, lcTier == 3u), lcTier >= 2u);
+          var nextShell: f32;
+          if (t < farCapShell - 0.5) {
+            let kNext = floor(log(max(1.0, t * (1.0 / 24000.0))) * farInvLog + 1e-4) + 1.0;
+            nextShell = min(farCapShell, 24000.0 * exp(kNext * farLogStep));
+          } else {
+            let mNext = floor(max(0.0, t - farCapShell) / farDsCap + 1e-4) + 1.0;
+            nextShell = farCapShell + mNext * farDsCap;
+          }
+          end = min(seg.y, max(t + 1.0, nextShell));
+          ds = end - t;
+          nominal = select(farDsCap, t * farAlpha, t < farCapShell);
+          count = 1;
+        } else {
+          let pxM = t * pixelPitch;
+          let horizonRelax = 1.0 + min(horizonRelaxCap, horizonRelaxRate * max(0.0, t - horizonRelaxStart));
+          let nearStretch = mix(1.0, select(1.35, 1.55, lcTier >= 2u), smoothstep(0.58, 0.94, 1.0 - trans));
+          let farStretch = mix(1.0, transStretchMax, smoothstep(0.45, 0.88, 1.0 - trans));
+          let transStretch = mix(nearStretch, farStretch, smoothstep(1400.0, 3200.0, t));
+          let frequencyCap = (farBaseCap * lc.cloudGeom.z + farPxSlope * pxM) * horizonRelax;
+          let farStep = min(farPxMult * pxM * horizonRelax, frequencyCap);
+          let nearStep = mix(4.0, 7.8, smoothstep(100.0, 1050.0, t)) * quality;
+          let entry = (1.0 - smoothstep(0.0, 105.0, t - seg.x))
+                    * (1.0 - smoothstep(350.0, 1600.0, t));
+          let local = mix(nearStep, min(nearStep, 0.034 / extinction), entry) * tierStepNear;
+          nominal = min(heightCap, mix(local, farStep, smoothstep(950.0, 1600.0, t)) * transStretch);
+
+          let countCutM = select(16000.0, 18000.0, lcTier >= 2u);
+          count = select(4, 1, t >= countCutM);
+          end = min(seg.y, t + f32(count) * nominal);
+          if (end > 24000.0) {
+            end = 24000.0;
+            count = max(1, min(count, i32(ceil((end - t) / max(nominal, 1.0)))));
+          }
+          ds = (end - t) / f32(count);
+          // Zero close-range jitter (< 1600 m, matching reference) AND smoothly fade screen-space jitter
+          // to zero beyond 12..20 km so panning across distant backlit horizons never strobes!
+          jitterAmp = select(0.50, 0.36, lcTier == 3u)
+                    * smoothstep(1600.0, 3200.0, t)
+                    * (1.0 - smoothstep(12000.0, 20000.0, t));
+          if (isHorizonStrip) {
+            jitterAmp = 0.0;
+          }
+        }
+
         let first = index;
         index += count;
-
-        let ds = (end - t) / f32(count);
         let phase = fract(random + vec2f(0.754877666, 0.569840291) * f32(first / 4));
-        var jitterAmp = select(
-          mix(0.32, 0.72, smoothstep(650.0, 2450.0, t)),
-          mix(0.24, 0.56, smoothstep(750.0, 2500.0, t)),
-          lcTier == 3u
-        );
-        if (isHorizonStrip) {
-          jitterAmp *= select(0.45, 0.0, lcTier == 3u);
-        }
         let offsets = (phase - vec2f(0.5)) * jitterAmp;
         let shifts = vec4f(offsets.x, -offsets.x, offsets.y, -offsets.y);
 
-        // Conservative 4x/2x macro-halo empty-air cruise: single call site for macro & carving, zero register bloat.
-        // Advances by 4 (if 4*ds < 56 m) or 2 (if ds < 80 m) while outside the `mass > -0.11` near-surface envelope
-        // (guaranteed zero visible density below -0.125), rewinding cleanly to exact 1x resolution on approach.
+        // Zero-overshoot probe-and-rewind 2x empty-air cruise + pure 1x cloud integrator:
+        // - Non-grazing rays strictly above synoptic roofH + 0.06 (`mass <= -0.99`): bounded roof leap.
+        // - Inside `[floorH, roofH]`: advances by 2 only when `!m.valid && m.mass < -0.20`,
+        //   rewinding cleanly to exact 1x on approach (zero foreground cuts, zero edge stipple).
         var groupWeight = 0.0;
         var moment = 0.0;
         var meanRho = 0.0;
         var anyNearSurface = false;
-        let canStride4 = !isHorizonStrip && ds < 14.0 && count == 4;
-        let canStride2 = !isHorizonStrip && ds < 80.0;
+        let canStride2 = !inFarShell && !isHorizonStrip && ds < 64.0;
         var j = 0;
 
         while (j < count) {
-          var stepSamples = 1;
-          if (prevEmpty) {
-            if (canStride4 && j == 0) {
-              stepSamples = 4;
-            } else if (canStride2 && (j + 1) < count) {
-              stepSamples = 2;
-            }
-          }
+          let stepSamples = select(1, 2, emptyMode > 0u && canStride2 && (j + 1) < count);
           let jIdx = j + stepSamples - 1;
           let s = t + ds * (f32(jIdx) + 0.5 + shifts[(first + jIdx) & 3]);
           let filtered = lcFootprint(s * pixelPitch, nominal);
@@ -337,20 +369,22 @@ fn lcTraceCloudRay(
           let hSample = (lcHeightAt(pSample) - lc.cloudGeom.x) / lc.cloudGeom.y;
           let m = lcEvalMacroField(lcToRefPos(pSample, hSample), hSample, filtered);
           /* CLOUD_DIAG_STEP */
-          let nearSurface = m.valid && m.mass > -0.135;
+          if (j == 0 && !inFarShell && emptyMode > 0u && t > 14000.0 && m.mass <= -0.99 && dot(dir, lc.localUp.xyz) > 0.12) {
+            let roofLeap = min(2.5 * nominal, 600.0);
+            end = min(seg.y, min(24000.0, t + roofLeap));
+            break;
+          }
           if (stepSamples > 1) {
-            if (!nearSurface) {
-              j += stepSamples;
+            if (!m.valid && m.mass < -0.20) {
+              j += 2;
               continue;
             }
-            prevEmpty = false;
+            emptyMode = 0u;
             anyNearSurface = true;
             continue;
           }
-          if (m.valid && m.mass > -0.165) {
-            if (nearSurface) {
-              anyNearSurface = true;
-            }
+          if (m.valid && m.mass > -0.17) {
+            anyNearSurface = true;
             let rho = lcCarveDensityFast(m, filtered, trans);
             if (rho > 0.0) {
               /* CLOUD_DIAG_NONZERO */
@@ -369,16 +403,22 @@ fn lcTraceCloudRay(
                 break;
               }
             }
+          } else if (m.mass >= -0.20) {
+            anyNearSurface = true;
           }
           j += 1;
         }
 
         if (groupWeight > 0.0) {
-          prevEmpty = false;
+          emptyMode = 0u;
           let s = moment / groupWeight;
           let stepRho = meanRho / groupWeight;
           let farReuse = max(0.0, s - 4500.0);
-          let reuseDist = (28.0 + 0.012 * s + select(0.048, 0.062, lcTier >= 2u) * farReuse) * reuseScale;
+          let reuseCapM = select(380.0, select(520.0, 680.0, lcTier == 3u), lcTier >= 2u);
+          let reuseDist = min(
+            reuseCapM,
+            (26.0 + 0.011 * s + select(0.048, 0.062, lcTier >= 2u) * farReuse) * reuseScale
+          );
           var light: vec3f;
           if (
             hasLastLight &&
@@ -403,8 +443,8 @@ fn lcTraceCloudRay(
           arcs[arc] += groupWeight;
           distances[arc] += moment;
         } else {
-          if (!anyNearSurface) {
-            prevEmpty = true;
+          if (!anyNearSurface && emptyMode == 0u) {
+            emptyMode = 1u;
           }
           hasLastLight = false;
         }

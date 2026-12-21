@@ -207,19 +207,29 @@ struct LcGrowth {
 fn lcEvalMacroField(pRef: vec3f, h: f32, footRef: f32) -> LcMacroField {
   let advected = pRef + lc.cloudFlow.xyz + LC_FIELD_BIAS;
   let colBase = vec3f(advected.x, LC_REF_BASE + LC_FIELD_BIAS.y, advected.z);
-  let climate = textureSampleLevel(lcWeatherMapTex, lcRepeatLinear, lcWeatherUV(colBase), 0.0);
-  if (h <= lcFloorH(climate.b) || h >= lcRoofH(climate.g)) {
-    return LcMacroField();
+  let weatherLod = select(0.0, clamp(log2(max(1.0, footRef * (512.0 / LC_CELL_PERIOD))), 0.0, 4.0), lcTier > 0u);
+  let climate = textureSampleLevel(lcWeatherMapTex, lcRepeatLinear, lcWeatherUV(colBase), weatherLod);
+  if (h <= lcFloorH(climate.b)) {
+    var empty: LcMacroField;
+    empty.mass = -0.25;
+    return empty;
   }
-  return lcLayerAt(advected, h, footRef, climate, lcGrowthAt(colBase, climate));
+  let roofH = lcRoofH(climate.g);
+  if (h >= roofH) {
+    var empty: LcMacroField;
+    empty.mass = select(-0.28, -1.0, h >= roofH + 0.06);
+    return empty;
+  }
+  return lcLayerAt(advected, h, footRef, climate, lcGrowthAt(colBase, climate, footRef));
 }
 
-fn lcGrowthAt(colBase: vec3f, climate: vec4f) -> LcGrowth {
+fn lcGrowthAt(colBase: vec3f, climate: vec4f, footRef: f32) -> LcGrowth {
   let deck = lc.organization.w;
   let overcastW = deck * deck;
   let weather = climate.r;
   let cloudType = climate.g;
   let roofH = lcRoofH(cloudType);
+  let growthLod = select(0.0, clamp(log2(max(1.0, footRef * (128.0 / 6180.0))), 0.0, 4.0), lcTier > 0u);
   // Long non-aligned waves and a constant phase offset leave the warp gradient independent of the seed.
   let macroWave = vec2f(
     sin(colBase.x * 0.000113 + colBase.z * 0.000079 + 0.7) * 520.0 + cos(colBase.z * 0.000157 - 0.4) * 380.0,
@@ -231,10 +241,10 @@ fn lcGrowthAt(colBase: vec3f, climate: vec4f) -> LcGrowth {
   let regimeShift = axes.x * vec2f(7430.0, 5290.0) + axes.y * vec2f(-11850.0, 8670.0);
   let baseWarp = colBase.xz + macroWave + regimeShift;
   let liftXz = vec2f(baseWarp.x * 0.8746197 - baseWarp.y * 0.4848096, baseWarp.x * 0.4848096 + baseWarp.y * 0.8746197);
-  let lift = lcSampleGrowthLift(vec2f(liftXz.x * (1.0 / 5620.0) + 0.23, liftXz.y * (1.0 / 6180.0) + 0.83));
+  let lift = lcSampleGrowthLift(vec2f(liftXz.x * (1.0 / 5620.0) + 0.23, liftXz.y * (1.0 / 6180.0) + 0.83), growthLod);
   let cellWarp = baseWarp + (lift.rb - vec2f(0.5)) * 340.0;
   let cellXz = vec2f(cellWarp.x * 0.6018150 + cellWarp.y * 0.7986355, -cellWarp.x * 0.7986355 + cellWarp.y * 0.6018150);
-  let cell = lcSampleGrowthCell(vec2f(cellXz.y * (1.0 / 7940.0) + 0.14, cellXz.x * (1.0 / 6890.0) + 0.24));
+  let cell = lcSampleGrowthCell(vec2f(cellXz.y * (1.0 / 7940.0) + 0.14, cellXz.x * (1.0 / 6890.0) + 0.24), growthLod);
 
   // Multi-scale WMO low-cloud morph hierarchy: mixes flat wispy humilis, medium mediocris, and towering multi-peak congestus.
   let liftMix = smoothstep(0.24, 0.76, cell.g * 0.48 + cell.b * 0.24 + cloudType * 0.34 + 0.18 * (cell.r - 0.43));
@@ -260,6 +270,7 @@ fn lcLayerAt(advected: vec3f, h: f32, footRef: f32, climate: vec4f, growth: LcGr
   let floorH = lcFloorH(climate.b);
   let localTop = growth.localTop;
   if (h >= localTop) {
+    out.mass = -0.28;
     return out;
   }
   let hCol = h / localTop;
@@ -319,6 +330,7 @@ fn lcLayerAt(advected: vec3f, h: f32, footRef: f32, climate: vec4f, growth: LcGr
   if (humilisBand <= 0.0 || weather <= 0.24 || cloud <= 0.20) {
     let upperBound = max(massBase + 0.62, stratusBase + 0.11 - 0.305 * (1.0 - deck)) + 0.03 - cloudCut;
     if (upperBound <= -0.18) {
+      out.mass = upperBound;
       return out;
     }
   }
@@ -376,6 +388,7 @@ fn lcLayerAt(advected: vec3f, h: f32, footRef: f32, climate: vec4f, growth: LcGr
   }
 
   if (mass <= -0.18) {
+    out.mass = mass;
     return out;
   }
 
@@ -442,7 +455,8 @@ fn lcBody(m: LcMacroField, mass: f32, foot: f32) -> f32 {
   let hard = saturate(0.48 * m.convection + 0.24 * m.heroSeed + 0.16 * m.cloudType
                     + 0.42 * tower - 0.48 * m.calmSheet);
   let deck = lc.organization.w * lc.organization.w * smoothstep(0.32, 0.61, m.hCol);
-  let spread = 0.062 * deck + 0.052 * smoothstep(3.0, 42.0, foot);
+  let farAaSpread = select(0.0, 0.055 * smoothstep(42.0, 220.0, foot), lcTier > 0u);
+  let spread = 0.062 * deck + 0.052 * smoothstep(3.0, 42.0, foot) + farAaSpread;
   let body = smoothstep(mix(-0.046, -0.014, hard) - spread,
                         mix(0.225, 0.103, hard) + spread, mass);
   return body * (1.0 - smoothstep(0.88 - 0.13 * deck, 1.0, m.hCol)) * m.condensation;

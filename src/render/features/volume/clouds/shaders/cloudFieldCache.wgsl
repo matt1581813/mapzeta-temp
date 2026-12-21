@@ -49,15 +49,15 @@ fn lcProfileColumn(cell: vec2i, pitch: f32) -> LcProfileColumn {
   let base = vec3f(xz.x, LC_REF_BASE + LC_FIELD_BIAS.y, xz.y);
   let uv = lcWeatherUV(base);
   let climate = textureSampleLevel(lcWeatherMapTex, lcRepeatLinear, uv, 0.0);
-  return LcProfileColumn(base, climate, lcGrowthAt(base, climate), lcBounds(uv, pitchRef), pitchRef * 0.44);
+  return LcProfileColumn(base, climate, lcGrowthAt(base, climate, 0.0), lcBounds(uv, pitchRef), pitchRef * 0.44);
 }
 
 fn lcSlice(c: LcProfileColumn, h: f32) -> f32 {
   let p = c.base + vec3f(0.0, h * lc.cloudGeom.y / lc.cloudGeom.z, 0.0);
   let m = lcLayerAt(p, h, c.foot, c.climate, c.growth);
   let rho = lcMacroDensity(m);
-  if (lcTier > 0u && rho <= 0.0 && m.valid && m.mass > -0.09) {
-    // Tight conservative occupancy floor (still wider than carved wisps and 3x3x3 dilated in lcScatterFinal).
+  if (lcTier > 0u && rho <= 0.0 && m.valid && m.mass > -0.14) {
+    // Conservative occupancy floor wider than carved wisps and 3x3x3 dilated in lcScatterFinal.
     return 0.00015;
   }
   return rho;

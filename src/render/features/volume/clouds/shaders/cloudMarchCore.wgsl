@@ -55,56 +55,45 @@ fn lcEmptyRun(p: vec3f, dir: vec3f, velocity: vec2f, lengthM: f32) -> f32 {
   return min(run, (h - bounds.y) / max(1e-7, -slope));
 }
 
-// Conservative 3D empty-space skipping via the 3x3x3 dilated occupancy envelope packed in gen.source.g.
-// Guarantees all 27 voxels in [-1..+1]^3 around the current cell are empty (including thin wisp halos),
-// letting rays inside the cloud shell (e.g. flight inside congestus) jump empty air between towers in O(1).
+// Conservative 3D empty-space skipping strictly inside the near cascade (±6.5 km, ~101 m cells)
+// via the 3x3x3 dilated occupancy envelope packed in gen.source.g.
+// Far cascade (656-875 m single-center cells) is excluded so small distant cumulus puffs never pop.
 fn lcEmptyRun3D(pStart: vec3f, dir: vec3f, velocity: vec2f, maxLenM: f32) -> f32 {
   if (lcTier == 0u || maxLenM <= 8.0) {
     return 0.0;
   }
   let shift = lcActiveFieldShift();
-  let nearPitch = lcNearPitch();
-  let farPitch = lcFarPitch();
-  let nearOrigin = lcActiveNearOrigin();
-  let farOrigin = lcActiveFarOrigin();
+  let pitch = lcNearPitch();
+  let origin = lcActiveNearOrigin();
   let gLim = lcGridSize - 1.5;
   let rCam = lc.planet.x + lc.camForward.w;
   let invDepth = 1.0 / lc.cloudGeom.y;
+  let zCellM = lc.cloudGeom.y / f32(lcNearCount);
+  let rate = velocity / pitch;
   var run = 0.0;
 
-  for (var iter = 0; iter < 24; iter++) {
+  for (var iter = 0; iter < 20; iter++) {
     let p = pStart + dir * run;
     let h = (lcHeightAt(p) - lc.cloudGeom.x) * invDepth;
     if (h <= 0.0 || h >= 1.0) {
       break;
     }
     let en = lcHorizontal(p) + shift;
-    var grid = nearOrigin + en / nearPitch;
-    var pitch = nearPitch;
-    var zCount = lcNearCount;
-    var zBase = 0;
+    let grid = origin + en / pitch;
     if (any(grid < vec2f(1.5)) || any(grid >= vec2f(gLim))) {
-      grid = farOrigin + en / farPitch;
-      if (any(grid < vec2f(1.5)) || any(grid >= vec2f(gLim))) {
-        break;
-      }
-      pitch = farPitch;
-      zCount = lcFarCount;
-      zBase = lcNearCount;
+      break;
     }
-    let zf = h * f32(zCount);
-    let iz = clamp(i32(floor(zf)), 0, zCount - 1);
-    let occ = textureLoad(lcSource, vec3i(vec2i(grid), zBase + iz), 0).g;
+    let zf = h * f32(lcNearCount);
+    let iz = clamp(i32(floor(zf)), 0, lcNearCount - 1);
+    let occ = textureLoad(lcSource, vec3i(vec2i(grid), iz), 0).g;
     if (occ > 0.0) {
       break;
     }
-    let rate = velocity / pitch;
     let edge = select(fract(grid), vec2f(1.0) - fract(grid), rate > vec2f(0.0));
     let exitXY = edge / max(abs(rate), vec2f(1e-7));
     let slope = dot(lc.localUp.xyz, dir) + dot(p, dir) / rCam;
     let zFrac = fract(zf);
     let zEdge = select(zFrac, 1.0 - zFrac, slope > 0.0);
-    let zCellM = lc.cloudGeom.y / f32(zCount);
     let exitZ = (zEdge * zCellM) / max(abs(slope), 1e-4);
     let stepM = min(min(exitXY.x, exitXY.y), exitZ) + 1.0;
     let nextRun = min(maxLenM, run + stepM);
@@ -126,9 +115,10 @@ fn lcJitter(pixel: vec2u) -> vec2f {
   let addr = (pixel + shift) & vec2u(63u);
   let blue = textureLoad(lcBlueNoiseTex, vec2i(addr), 0).ra;
   if (lcTier > 0u) {
-    // Temporally rotate blue noise with R2 golden-ratio sequence so CloudTemporalResolve converges grain-free.
-    let frameIdx = u32(lc.localUp.w) & 63u;
-    return fract(blue + vec2f(0.754877666, 0.569840291) * f32(frameIdx));
+    // Advance R2 rotation once per 4-frame 2x2 Bayer cycle so all 4 subpixels in every 2x2 block
+    // preserve exact spatial blue-noise anti-correlation while converging cleanly across cycles.
+    let cycleIdx = (u32(lc.localUp.w) >> 2u) & 63u;
+    return fract(blue + vec2f(0.754877666, 0.569840291) * f32(cycleIdx));
   }
   // Reference mode retains exact fixed sequence.
   return fract(blue + vec2f(0.37, 0.61) * f32(lcPattern));
@@ -186,13 +176,13 @@ fn lcDensity(p: vec3f, foot: f32) -> vec3f {
 }
 
 // Tier-specialized procedural density evaluator taking an already-evaluated LcMacroField.
-// Preserves 100% procedural cauliflower silhouettes everywhere (zero coarse voxel blockiness).
+// Preserves lush procedural cauliflower billows across High, Medium, and Low without bald domes.
 fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
-  if (!m.valid || m.mass <= -0.165) {
+  if (!m.valid || m.mass <= -0.17) {
     return 0.0;
   }
-  let midFootMax = select(30.0, select(19.0, 14.0, lcTier == 3u), lcTier >= 2u);
-  let midTransMin = select(0.08, select(0.14, 0.20, lcTier == 3u), lcTier >= 2u);
+  let midFootMax = select(28.0, select(20.0, 15.0, lcTier == 3u), lcTier >= 2u);
+  let midTransMin = select(0.10, select(0.17, 0.25, lcTier == 3u), lcTier >= 2u);
   if (foot >= midFootMax || trans <= midTransMin || lc.cloudWeather.w <= 0.001) {
     return lcBody(m, m.mass, foot);
   }
@@ -200,13 +190,13 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
   let edge = 1.0 - smoothstep(0.14, 0.46, min(m.mass, m.base));
   let support = smoothstep(-0.17, -0.025, m.mass);
   let amount = lc.cloudWeather.w * support * edge * (1.0 - 0.68 * m.calmSheet)
-             * (1.0 - smoothstep(select(10.0, 5.0, lcTier == 3u), midFootMax, foot));
+             * (1.0 - smoothstep(select(10.0, 6.5, lcTier == 3u), midFootMax, foot));
   var mass = m.mass;
   if (amount > 0.0) {
     let flow = lc.cloudFlow.xyz;
     var q = m.q + (m.billow.gar - vec3f(0.49)) * vec3f(54.0, -37.0, 48.0);
     if (lcTier < 3u) {
-      let curlFootMax = select(18.0, 10.0, lcTier == 2u);
+      let curlFootMax = select(17.0, 11.0, lcTier == 2u);
       if (foot < curlFootMax) {
         let curlUv = (m.q.xz + flow.xz * 0.04) / 1590.0 + m.hCol * vec2f(0.12, -0.09);
         let curl = textureSampleLevel(lcCurlNoiseTex, lcRepeatLinear, curlUv,
@@ -223,9 +213,9 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
     let fold = parent * smoothstep(0.21, 0.55, m.hCol) * (1.0 - smoothstep(4.0, 17.0, foot));
     carve += fold * (0.078 * bud - 0.058 * (1.0 - smoothstep(0.20, 0.50, mid.r)));
     if (lcTier < 3u) {
-      let smallFootMax = select(7.4, 4.4, lcTier == 2u);
-      let smallTransMin = select(0.19, 0.28, lcTier == 2u);
-      let fine = 1.0 - smoothstep(2.4, smallFootMax, foot);
+      let smallFootMax = select(8.6, 4.6, lcTier == 2u);
+      let smallTransMin = select(0.20, 0.30, lcTier == 2u);
+      let fine = 1.0 - smoothstep(2.6, smallFootMax, foot);
       if (fine > 0.0 && trans > smallTransMin) {
         let nested = q.zxy + (mid.gbr - vec3f(0.5)) * vec3f(23.0, -17.0, 28.0);
         let small = lcDetailGrain4((nested + flow.zxy * 0.13) / 137.0 + vec3f(0.07, 0.53, 0.31),
@@ -233,6 +223,36 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
         carve += fine * (0.072 + 0.050 * tower) * (small.r - 0.48);
       }
     }
+    mass += amount * carve * (0.69 + 0.61 * tower);
+  }
+  return lcBody(m, mass, foot);
+}
+
+// Lightweight 1-tap mid-billow shadow density for High's single near-field solar sample.
+// Smoothly fades to macro density by foot = 14 m so the transition into cached tau is C1-continuous.
+fn lcSolarMidDensity(p: vec3f, foot: f32) -> f32 {
+  let h = (lcHeightAt(p) - lc.cloudGeom.x) / lc.cloudGeom.y;
+  let m = lcEvalMacroField(lcToRefPos(p, h), h, foot);
+  if (!m.valid || m.mass <= -0.17) {
+    return 0.0;
+  }
+  if (foot >= 14.0 || lc.cloudWeather.w <= 0.001) {
+    return lcBody(m, m.mass, foot);
+  }
+  let tower = smoothstep(0.13, 0.58, m.hCol) * (1.0 - m.calmSheet);
+  let edge = 1.0 - smoothstep(0.14, 0.46, min(m.mass, m.base));
+  let support = smoothstep(-0.17, -0.025, m.mass);
+  let amount = lc.cloudWeather.w * support * edge * (1.0 - 0.68 * m.calmSheet)
+             * (1.0 - smoothstep(6.0, 14.0, foot));
+  var mass = m.mass;
+  if (amount > 0.0) {
+    let flow = lc.cloudFlow.xyz;
+    let q = m.q + (m.billow.gar - vec3f(0.49)) * vec3f(54.0, -37.0, 48.0);
+    let mid = lcDetailGrain4((q.yzx + flow.yzx * 0.06) / 386.0 + vec3f(0.18, 0.27, 0.09),
+                             log2(max(1.0, foot * (78.0 / 386.0))));
+    let bud = mid.r - 0.48;
+    let carve = mix(0.16, 0.31, tower) * bud + 0.074 * (mid.g - 0.54)
+              + 0.065 * (mid.b - 0.48) - 0.032 * tower * (1.0 - smoothstep(0.20, 0.45, mid.r));
     mass += amount * carve * (0.69 + 0.61 * tower);
   }
   return lcBody(m, mass, foot);
@@ -593,11 +613,19 @@ fn lcRadianceFast(
     hasCachedField = true;
   }
 
-  let nearSolarCut = select(4400.0, select(2200.0, 1200.0, lcTier == 3u), lcTier >= 2u);
+  // Scale-invariant footprint gate (zero extra live register pressure):
+  // High uses lightweight 1-tap lcSolarMidDensity for crisp hero cauliflower shadows;
+  // Medium/Low use fast lcMacroAt (zero detail texture VGPR overhead in lcRadianceFast).
+  let solarDetailCut = select(14.0, select(10.5, 5.5, lcTier == 3u), lcTier >= 2u);
   if (w.y >= 0.999) {
     let first = min(43.0, reach);
-    if (distM < nearSolarCut && trans > 0.14) {
-      let r = lcMacroAt(p + sun * (first * 0.6666667), max(foot, 3.5));
+    if (foot < solarDetailCut && trans > 0.10) {
+      var r: f32;
+      if (lcTier == 1u) {
+        r = lcSolarMidDensity(p + sun * (first * 0.6666667), max(foot, 3.0));
+      } else {
+        r = lcMacroAt(p + sun * (first * 0.6666667), max(foot, 3.5));
+      }
       let firstTau = sigma * first * (0.25 * rho + 0.75 * r);
       if (first >= reach) {
         path = vec2f(firstTau);
@@ -622,22 +650,19 @@ fn lcRadianceFast(
       path = vec2f(max(firstTau, field.medium.x), firstTau);
     }
   } else {
-    // Beyond 42 km (or outer blend rim): flat 2-tap (High/Med) / 1-tap (Low) curved-Earth solar path
-    // without loop-carried state or High's 3rd lcMacroAt VGPR cliff.
-    let t0 = min(reach, select(260.0, select(320.0, 480.0, lcTier == 3u), lcTier >= 2u));
-    let r0 = lcMacroAt(p + sun * (0.55 * t0), max(foot, 10.0));
+    // Beyond 42 km (or outer blend rim): branch-free 2-tap wide-footprint mip-filtered solar path
+    // (zero trans-threshold snap, zero dynamic vector indexing, <=3 inlined macro expansions -> zero VGPR spill).
+    let invScale = 1.0 / max(0.5, lc.cloudGeom.z);
+    let t0 = min(reach, 320.0);
+    let r0 = lcMacroAt(p + sun * (0.55 * t0), max(foot, 90.0 * invScale));
     let firstTau = sigma * min(43.0, reach) * (0.35 * rho + 0.65 * r0);
     var farTau = sigma * t0 * (0.25 * rho + 0.75 * r0);
     if (t0 < reach) {
-      if (lcTier == 3u || trans < select(0.35, 0.55, lcTier == 2u)) {
-        farTau += sigma * min(reach - t0, 5200.0) * (0.52 * r0);
-      } else {
-        let t1 = min(reach, 2400.0);
-        let r1 = lcMacroAt(p + sun * (0.5 * (t0 + t1)), max(foot, 32.0));
-        farTau += sigma * (t1 - t0) * r1;
-        if (t1 < reach) {
-          farTau += sigma * min(reach - t1, 8000.0) * (0.42 * r1);
-        }
+      let t1 = min(reach, 2200.0);
+      let r1 = lcMacroAt(p + sun * (0.5 * (t0 + t1)), max(foot, 190.0 * invScale));
+      farTau += sigma * (t1 - t0) * r1;
+      if (t1 < reach) {
+        farTau += sigma * min(reach - t1, 9000.0) * (0.44 * r1);
       }
     }
     if (hasCachedField) {
@@ -721,9 +746,14 @@ fn lcRadianceFast(
   if (env.rimScale > 0.0001) {
     let sharpEdge = exp(-0.48 * tau) * (1.0 - exp(-3.1 * tau));
     let wideShoulder = exp(-env.shoulderTau * tau) * (1.0 - exp(-1.35 * tau));
-    let rimBand = env.rimSharpW * sharpEdge + env.rimWideW * wideShoulder;
+    // Smoothly pre-filter both sharpEdge and wideShoulder beyond 18..68 km so distant backlit horizon
+    // clouds never amplify optical-depth variations into HDR strobe fireflies while keeping <18 km 100% intact.
+    let farRimFilter = 1.0 - smoothstep(18000.0, 52000.0, distM);
+    let wideRimFilter = 1.0 - smoothstep(24000.0, 68000.0, distM);
+    let rimBand = (env.rimSharpW * mix(0.20, 1.0, farRimFilter)) * sharpEdge
+                + (env.rimWideW * mix(0.32, 1.0, wideRimFilter)) * wideShoulder;
     let goldenSun = (1.0 - smoothstep(0.12, 0.48, mu)) * smoothstep(0.01, 0.08, mu);
-    let rimDistFade = smoothstep(120.0, 520.0, distM);
+    let rimDistFade = smoothstep(120.0, 520.0, distM) * mix(0.38, 1.0, wideRimFilter);
     goldenRim = beam * vec3f(1.56, 0.76, 0.21) * (goldenSun * rimDistFade * env.rimScale * rimBand);
   }
 

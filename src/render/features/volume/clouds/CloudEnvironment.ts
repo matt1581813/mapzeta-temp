@@ -362,6 +362,7 @@ export class CloudEnvironment {
     const macroMipDims = cloudNoiseMipDims(CLOUD_NOISE_SIZE);
     const detailMipDims = cloudNoiseMipDims(CLOUD_DETAIL_SIZE);
     const curlMipDims = cloudNoiseMipDims(CLOUD_CURL_SIZE);
+    const weatherMipDims = cloudNoiseMipDims(CLOUD_WEATHER_SIZE);
 
     const macroTex = b.createTextureResource({
       label: 'MapZeta cloud macro noise 128',
@@ -395,8 +396,9 @@ export class CloudEnvironment {
     const weatherMapTex = b.createTextureResource({
       label: 'MapZeta cloud synoptic weather 512',
       size: [CLOUD_WEATHER_SIZE, CLOUD_WEATHER_SIZE],
+      mipLevelCount: weatherMipDims.length,
       format: 'rgba8unorm',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_DST,
     });
     const growthSlicesTex = b.createTextureResource({
       label: 'MapZeta cloud growth 2D slices 128x3',
@@ -415,7 +417,7 @@ export class CloudEnvironment {
       [CLOUD_BLUE_NOISE_SIZE, CLOUD_BLUE_NOISE_SIZE]
     );
     b.device.queue.writeTexture(
-      { texture: weatherMapTex },
+      { texture: weatherMapTex, mipLevel: 0 },
       assets.weatherMap!,
       { bytesPerRow: CLOUD_WEATHER_SIZE * 4, rowsPerImage: CLOUD_WEATHER_SIZE },
       [CLOUD_WEATHER_SIZE, CLOUD_WEATHER_SIZE]
@@ -568,6 +570,21 @@ export class CloudEnvironment {
       this._noiseBakeGroups.push(mipGroup);
       const wg = Math.max(1, Math.ceil(curlMipDims[level]! / 8));
       dispatches.push({ label: `MapZeta cloud bake Curl128 mip${level}`, pipeline: mip2dPipe, group: mipGroup.bindGroup!, wx: wg, wy: wg, wz: 1 });
+    }
+    const weatherViews = weatherMipDims.map((_, level) =>
+      b.createTextureView(weatherMapTex, { dimension: '2d', baseMipLevel: level, mipLevelCount: 1 })
+    );
+    for (let level = 1; level < weatherMipDims.length; level++) {
+      const mipGroup = await b.bindGroups.getOrCreate({
+        layout: mip2dLayout,
+        bindings: [
+          { binding: 2, resource: b.resources.get(weatherViews[level]!) },
+          { binding: 3, resource: b.resources.get(weatherViews[level - 1]!) },
+        ],
+      });
+      this._noiseBakeGroups.push(mipGroup);
+      const wg = Math.max(1, Math.ceil(weatherMipDims[level]! / 8));
+      dispatches.push({ label: `MapZeta cloud bake Weather512 mip${level}`, pipeline: mip2dPipe, group: mipGroup.bindGroup!, wx: wg, wy: wg, wz: 1 });
     }
     this._noiseBakeDispatches = dispatches;
 

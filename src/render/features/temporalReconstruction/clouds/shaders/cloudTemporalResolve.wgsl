@@ -26,15 +26,25 @@ fn lcInArc(d: f32, seg: vec2f) -> bool {
   return d > 0.0 && d >= seg.x && d <= seg.y;
 }
 
-fn lcAgreement(d: f32, expected: f32, alpha: f32, current: f32) -> f32 {
+fn lcAgreement(d: f32, expected: f32, alpha: f32, current: f32, deltaLen: f32) -> f32 {
   let error = abs(d - expected) / (expected + 18.0);
+  let parallaxPx = deltaLen / max(1.0, expected * lc.rayInfo.z);
+  let farRelax = smoothstep(14000.0, 32000.0, expected) * (1.0 - smoothstep(0.15, 0.85, parallaxPx));
+  let errLo = mix(0.012, 0.22, farRelax);
+  let errHi = mix(0.067, 0.72, farRelax);
   let opacity = abs(alpha - current);
-  return (1.0 - smoothstep(0.012, 0.067, error)) * (1.0 - smoothstep(0.014, 0.10, opacity));
+  let opLo = mix(0.014, 0.032, farRelax);
+  let opHi = mix(0.10, 0.16, farRelax);
+  return (1.0 - smoothstep(errLo, errHi, error)) * (1.0 - smoothstep(opLo, opHi, opacity));
 }
 
-fn lcDepthAgreement(d: f32, expected: f32) -> f32 {
+fn lcDepthAgreement(d: f32, expected: f32, deltaLen: f32) -> f32 {
   let error = abs(d - expected) / (expected + 24.0);
-  return 1.0 - smoothstep(0.015, 0.085, error);
+  let parallaxPx = deltaLen / max(1.0, expected * lc.rayInfo.z);
+  let farRelax = smoothstep(14000.0, 32000.0, expected) * (1.0 - smoothstep(0.15, 0.85, parallaxPx));
+  let errLo = mix(0.015, 0.25, farRelax);
+  let errHi = mix(0.085, 0.75, farRelax);
+  return 1.0 - smoothstep(errLo, errHi, error);
 }
 
 @fragment
@@ -63,6 +73,7 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
   let ray = lcViewRay(dir);
   let isCut = lc.prevForward.w > 0.5;
   let delta = lc.prevCloudMotion.xyz;
+  let deltaLen = length(delta);
 
   // State 1: Unsampled (3/4 pixels of a Queue 1 2x2 Bayer tile).
   if (state <= 0.15) {
@@ -83,7 +94,9 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
       let off = vec2i((i & 1) * 2, (i >> 1) * 2);
       let q = clamp(cell + off, vec2i(0), size - vec2i(1));
       let qMeta = textureLoad(lcMarchCompleteTex, q, 0);
-      if (qMeta.r < 0.5 || qMeta.b <= 0.50) {
+      // Include BOTH SampledCloud (>0.50) AND SampledEmpty (0.15..0.50, clear sky = 0) so cloud-to-sky
+      // edges and horizon gaps never exclude sky zeros from spatial interpolation or [lo, hi] bounds!
+      if (qMeta.r < 0.5 || qMeta.b <= 0.15) {
         continue;
       }
       let bw = select(1.0 - bf.x, bf.x, (i & 1) == 1) * select(1.0 - bf.y, bf.y, (i >> 1) == 1);
@@ -117,9 +130,44 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
       return fallback;
     }
 
-    // 2. Estimate reprojection distance (prefer own previous depth when near-static, else spatial neighbor depth).
+    // 2. Rotation-first self-depth lookup: reproject `dir` by pure camera rotation first to fetch this
+    //    exact viewing row's prior depth (avoiding 8-11% vertical depth error from stride-2 spDist on distant
+    //    horizon rows), while keeping spDist authoritative for fast near-field translating silhouettes.
+    let camRotStatic =
+      dot(lc.camForward.xyz, lc.prevForward.xyz) > 0.999999 &&
+      dot(lc.camRight.xyz, lc.prevRight.xyz) > 0.999999;
     let selfPrevD = textureLoad(lcHistoryDistTex, p, 0).r;
-    let estD = select(spDist, selfPrevD, selfPrevD > 0.0 && (spDist <= 0.0 || length(delta) < 0.25));
+    var rotPrevD = -1.0;
+    if (camRotStatic) {
+      let selfMeta0 = textureLoad(lcHistoryCompleteTex, p, 0);
+      if (selfMeta0.r > 0.5) {
+        rotPrevD = selfPrevD;
+      }
+    } else {
+      let rz = dot(dir, lc.prevForward.xyz);
+      if (rz > 0.0) {
+        let rndc = vec2f(dot(dir, lc.prevRight.xyz), dot(dir, lc.prevUp.xyz))
+                 / (rz * vec2f(lc.prevRight.w, lc.prevUp.w));
+        let rpx = (vec2f(0.5) + vec2f(0.5, -0.5) * rndc) * lc.viewport.xy;
+        if (all(rpx >= vec2f(0.5)) && all(rpx <= lc.viewport.xy - vec2f(0.5))) {
+          let ri = clamp(vec2i(floor(rpx)), vec2i(0), size - vec2i(1));
+          let rMeta = textureLoad(lcHistoryCompleteTex, ri, 0);
+          if (rMeta.r > 0.5) {
+            rotPrevD = textureLoad(lcHistoryDistTex, ri, 0).r;
+          }
+        }
+      }
+    }
+    let rotValid = rotPrevD > 0.0 && (lcInArc(rotPrevD, ray.s0) || lcInArc(rotPrevD, ray.s1));
+    if (!camRotStatic && hasSpatial && spatialCloudW <= 0.0 && !rotValid) {
+      return clear;
+    }
+    let useRotD = rotValid && (camRotStatic || rotPrevD > 12000.0 || spDist <= 0.0 || deltaLen < 2.0);
+    let estD = select(
+      select(rotPrevD, spDist, spDist > 0.0),
+      rotPrevD,
+      useRotD
+    );
     if (estD <= 0.0) {
       return clear;
     }
@@ -142,11 +190,12 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
     }
 
     let motionPx = length(pixel - pos.xy);
-    let motion = max(smoothstep(0.5, 10.0, motionPx), smoothstep(2.0, 48.0, length(delta)));
+    let motion = max(smoothstep(0.5, 10.0, motionPx), smoothstep(2.0, 48.0, deltaLen));
 
-    // 3. Static exact pixel-locked fast path: on zero-motion views, pixel p was directly marched 1..3
-    //    frames ago at exact full internal resolution -> rescale by storage ratio with zero spatial blur!
-    if (motionPx < 0.12 && length(delta) < 0.05) {
+    // 3. Static / sub-pixel screen-motion exact pixel-locked fast path: `motionPx` already projects
+    //    `delta` (camera + wind) onto screen pixels, so distant clouds under wind (< 0.08 px/frame)
+    //    preserve exact full internal resolution without stride-2 Bayer clamping!
+    if (motionPx < 0.08) {
       let selfMeta = textureLoad(lcHistoryCompleteTex, p, 0);
       if (selfMeta.r > 0.5) {
         if (selfPrevD <= 0.0) {
@@ -158,13 +207,15 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
       }
     }
 
-    // 4. Moving camera / wind advection: depth-gated bilinear history fetch + motion-adaptive spatial clamp.
+    // 4. Moving camera / wind advection: sky-inclusive bilinear history fetch so moving cloud-to-sky
+    //    silhouettes and horizon gaps filter smoothly without binary 2x2 checkerboard staircases!
     let expected = length(prev);
     let corner = vec2i(floor(pixel - vec2f(0.5)));
     let f = fract(pixel - vec2f(0.5));
     var total = 0.0;
     var past = vec4f(0.0);
     var pastDistNum = 0.0;
+    var pastDistW = 0.0;
 
     for (var i = 0; i < 4; i++) {
       let off = vec2i(i & 1, i >> 1);
@@ -173,14 +224,18 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
       if (oldMeta.r < 0.5) {
         continue;
       }
+      let bilinear = select(vec2f(1.0) - f, f, off == vec2i(1));
+      let bw = bilinear.x * bilinear.y;
       let oldD = textureLoad(lcHistoryDistTex, q, 0).r;
       if (oldD <= 0.0) {
+        // Confirmed clear-sky history texel contributes exact zero radiance to smooth edge AA.
+        total += bw;
         continue;
       }
-      let bilinear = select(vec2f(1.0) - f, f, off == vec2i(1));
-      let weight = bilinear.x * bilinear.y * lcDepthAgreement(oldD, expected);
+      let weight = bw * lcDepthAgreement(oldD, expected, deltaLen);
       past += textureLoad(lcHistoryTex, q, 0) * weight;
       pastDistNum += oldD * weight;
+      pastDistW += weight;
       total += weight;
     }
 
@@ -188,21 +243,29 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
       return fallback;
     }
     let pastScaled = vec4f(past.rgb * lc.rayInfo.w, past.a) / total;
-    let pastD = pastDistNum / total;
+    let pastD = select(spDist, pastDistNum / max(pastDistW, 1e-6), pastDistW > 0.01);
 
     if (!hasSpatial || validNeighbors == 0u) {
+      if (pastScaled.a <= 0.0001 || pastD <= 0.0) {
+        return clear;
+      }
       return LcResolveOut(pastScaled, pastD, vec4f(1.0, 0.0, LC_STATE_SAMPLED_CLOUD, queueVal));
     }
 
-    // Pad spatial AABB slightly on slow motion so sub-2px silhouettes stay crisp; tighten on fast pan.
-    let span = max(hi - lo, vec4f(0.01));
-    let pad = span * mix(0.25, 0.02, smoothstep(0.4, 4.0, motionPx));
+    // Clamp reprojected history smoothly into the current sky-inclusive 2x2 Bayer neighborhood AABB,
+    // relaxing cross-row stride-2 clamping on thin distant horizon bands (>12 km) when history is solid.
+    let farHorizonProtect = smoothstep(12000.0, 26000.0, estD) * smoothstep(0.40, 0.85, total);
+    let span = max(hi - lo, vec4f(0.002));
+    let basePad = span * mix(0.22, 0.03, smoothstep(0.3, 3.5, motionPx));
+    let pad = mix(basePad, span * 0.45 + abs(pastScaled) * 0.25, farHorizonProtect);
     let clampedPast = clamp(pastScaled, max(vec4f(0.0), lo - pad), hi + pad);
-    let clampMix = smoothstep(0.12, 1.2, motionPx + length(delta) * 0.25);
+    let baseClampMix = smoothstep(0.06, 0.75, motionPx + deltaLen * 0.04);
+    let clampMix = baseClampMix * (1.0 - 0.72 * farHorizonProtect);
     let recon = mix(pastScaled, clampedPast, clampMix);
-    let historyTrust = (1.0 - 0.55 * motion) * smoothstep(0.12, 0.78, total);
+    let baseTrust = (1.0 - 0.35 * motion) * smoothstep(0.12, 0.72, total);
+    let historyTrust = mix(baseTrust, max(baseTrust, 0.92), farHorizonProtect);
     let outColor = mix(spColor, recon, historyTrust);
-    let outD = select(pastD, mix(spDist, pastD, historyTrust), spDist > 0.0);
+    let outD = select(pastD, mix(spDist, pastD, historyTrust), spDist > 0.0 && pastD > 0.0);
     if (outColor.a <= 0.0001 || outD <= 0.0) {
       return clear;
     }
@@ -239,7 +302,7 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
   let ndc = vec2f(dot(prev, lc.prevRight.xyz), dot(prev, lc.prevUp.xyz))
           / (z * vec2f(lc.prevRight.w, lc.prevUp.w));
   let pixel = (vec2f(0.5) + vec2f(0.5, -0.5) * ndc) * lc.viewport.xy;
-  let motion = max(smoothstep(0.4, 6.0, length(pixel - pos.xy)), smoothstep(2.0, 38.0, length(delta)));
+  let motion = max(smoothstep(0.4, 6.0, length(pixel - pos.xy)), smoothstep(2.0, 38.0, deltaLen));
   if (motion >= 1.0 || any(pixel < vec2f(0.5)) || any(pixel > lc.viewport.xy - vec2f(0.5))) {
     return live;
   }
@@ -270,7 +333,7 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
     }
     let c = textureLoad(lcHistoryTex, q, 0);
     let bilinear = select(vec2f(1.0) - f, f, off == vec2i(1));
-    let weight = bilinear.x * bilinear.y * lcAgreement(oldD, expected, c.a, now.a);
+    let weight = bilinear.x * bilinear.y * lcAgreement(oldD, expected, c.a, now.a, deltaLen);
     past += c * weight;
     total += weight;
   }
@@ -302,7 +365,7 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
         continue;
       }
       let c = textureLoad(lcMarchColorTex, q, 0);
-      let weight = lcAgreement(otherD, d, c.a, now.a);
+      let weight = lcAgreement(otherD, d, c.a, now.a, deltaLen);
       if (weight > 0.0) {
         let change = c - now;
         lo = min(lo, c);

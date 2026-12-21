@@ -150,6 +150,9 @@ fn lcClassifyTilesMain(
         if (dot(dir, sun) > 0.9995) {
           localFlags |= 4u;
         }
+        if (ray.sky > 0.0 && ray.sky < 1.0) {
+          localFlags |= 2u;
+        }
         if (!isCut) {
           let prevMeta = textureLoad(prevCompleteTex, vec2i(bPx), 0);
           if (prevMeta.r < 0.5) {
@@ -288,10 +291,10 @@ fn lcClassifyTilesMain(
           let cutEnc = select(0.0, lcEncodeCutDist(surfaceDistM), clippedByScene);
           completeMeta[idx] = vec2f(completeFlag, cutEnc);
 
-          // Promote tiles containing real foreground/terrain silhouettes (buildings, thin spires, piercing ridges)
-          // to 1x1 Queue 2, while keeping distant smooth ellipsoid ocean horizon tiles in Queue 1.
+          // Promote tiles containing real foreground/terrain silhouettes OR mixed sky+globe horizon edges
+          // to 1x1 Queue 2 (preventing Queue 1 checkSceneDepth=false mismatch on curved horizon rows).
           let isEllipsoidHorizon = (clippedByScene && surfaceDistM > 12000.0) || (occludedInFront && surfaceDistM > 4000.0);
-          if (clippedByScene && !isEllipsoidHorizon) {
+          if ((clippedByScene && !isEllipsoidHorizon) || (blockAnySky && blockMaxRd > 0.0)) {
             localFlags |= 2u;
           }
 
@@ -308,6 +311,9 @@ fn lcClassifyTilesMain(
               localFlags |= 1u;
               if (dot(dir, sun) > 0.9995) {
                 localFlags |= 4u;
+              }
+              if (ray.sky > 0.0 && ray.sky < 1.0) {
+                localFlags |= 2u;
               }
               if (!isCut && dx == bayer.x && dy == bayer.y) {
                 let prevMeta = textureLoad(prevCompleteTex, vec2i(px), 0);
