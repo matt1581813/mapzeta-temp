@@ -4,6 +4,7 @@ import {
   cloudPresets,
   defaultCloudConfiguration,
   readCloudConfiguration,
+  resolveCloudQualityProfile,
   validateCloudPipeline,
 } from '../../../src/shared/volume/Clouds.js';
 import { EnvironmentConfiguration } from '../../../src/shared/environment/EnvironmentConfiguration.js';
@@ -12,6 +13,7 @@ test('readCloudConfiguration defaults to disabled cloud baseline', () => {
   const cfg = readCloudConfiguration(undefined);
   assert.equal(cfg.enabled, false);
   assert.equal(cfg.preset, undefined);
+  assert.equal(cfg.quality, 'high');
   assert.equal(cfg.coverage, defaultCloudConfiguration.coverage);
   assert.equal(cfg.goldenRimStrength, 1.0);
   assert.equal(cfg.goldenRimWidth, 1.0);
@@ -47,6 +49,7 @@ test('readCloudConfiguration rejects getters, unknown fields, and out-of-range i
   assert.throws(() => readCloudConfiguration(withGetter), TypeError);
   assert.throws(() => readCloudConfiguration({ unknownField: 1 }), TypeError);
   assert.throws(() => readCloudConfiguration({ preset: 'unknownPreset' }), TypeError);
+  assert.throws(() => readCloudConfiguration({ quality: 'ultra' }), TypeError);
   assert.throws(() => readCloudConfiguration({ enabled: 'yes' }), TypeError);
   assert.throws(() => readCloudConfiguration({ goldenRimStrength: -0.1 }), TypeError);
   assert.throws(() => readCloudConfiguration({ goldenRimWidth: 2.5 }), TypeError);
@@ -119,4 +122,45 @@ test('validateCloudPipeline enforces atmosphere, HDR, AA mode, and volume exclus
       ),
     /homogeneous volumes/
   );
+});
+
+test('resolveCloudQualityProfile resolves decoupled even internal bounds and field topologies', () => {
+  const ref1440 = resolveCloudQualityProfile('reference', 2560, 1440);
+  assert.equal(ref1440.internalWidth, 2560);
+  assert.equal(ref1440.internalHeight, 1440);
+  assert.equal(ref1440.decoupledResolution, false);
+  assert.equal(ref1440.colorFormat, 'rgba32float');
+  assert.equal(ref1440.useDynamicStorageScale, false);
+  assert.equal(ref1440.fieldGridSize, 256);
+  assert.equal(ref1440.fieldTimeSliced, false);
+
+  const high1440 = resolveCloudQualityProfile('high', 2560, 1440);
+  assert.equal(high1440.internalWidth, 1280);
+  assert.equal(high1440.internalHeight, 720);
+  assert.equal(high1440.decoupledResolution, true);
+  assert.equal(high1440.colorFormat, 'rgba16float');
+  assert.equal(high1440.completeFormat, 'rgba8unorm');
+  assert.equal(high1440.useDynamicStorageScale, true);
+  assert.equal(high1440.fieldGridSize, 128);
+  assert.equal(high1440.fieldNearSlices, 20);
+  assert.equal(high1440.fieldFarSlices, 16);
+  assert.equal(high1440.fieldLightingChunks, 4);
+  assert.equal(high1440.fieldTimeSliced, true);
+
+  const high720 = resolveCloudQualityProfile('high', 1280, 720);
+  assert.equal(high720.internalWidth, 1280);
+  assert.equal(high720.internalHeight, 720);
+  assert.equal(high720.decoupledResolution, false);
+
+  const low720 = resolveCloudQualityProfile('low', 1280, 720);
+  assert.equal(low720.internalWidth, 960);
+  assert.equal(low720.internalHeight, 540);
+  assert.equal(low720.decoupledResolution, true);
+  assert.equal(low720.fieldGridSize, 96);
+
+  // Never upscales smaller output extents
+  const lowSmall = resolveCloudQualityProfile('low', 640, 360);
+  assert.equal(lowSmall.internalWidth, 640);
+  assert.equal(lowSmall.internalHeight, 360);
+  assert.equal(lowSmall.decoupledResolution, false);
 });

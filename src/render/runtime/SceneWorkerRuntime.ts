@@ -492,6 +492,9 @@ export class SceneWorkerRuntime {
         if (command.type === 'inspect' && command.naniteDraws) {
           await this._models!.requestDrawStatistics();
         }
+        if (command.type === 'inspect' && command.cloudDiagnostics) {
+          await this._environment?.requestCloudDiagnostics();
+        }
         if (command.type === 'resourceCache') {
           resourceCache = await this._executeResourceCache(command.command);
         }
@@ -597,14 +600,18 @@ export class SceneWorkerRuntime {
         ? {}
         : { earthOrientation: this._earthOrientation.snapshot() }),
       ...(inspectGpu
-        ? {
-            gpu: {
-              buffers: backend.bufferCount,
-              textures: backend.textureCount,
-              bindGroupCreates: backend.bindGroups.getStats().createCount,
-              ...this._models!.diagnostics,
-            },
-          }
+        ? (() => {
+            const cloudDiag = this._environment?.cloudDiagnosticsSnapshot();
+            return {
+              gpu: {
+                buffers: backend.bufferCount,
+                textures: backend.textureCount,
+                bindGroupCreates: backend.bindGroups.getStats().createCount,
+                ...this._models!.diagnostics,
+                ...(cloudDiag === undefined ? {} : { clouds: cloudDiag }),
+              },
+            };
+          })()
         : {}),
     };
     // Control state is already pushed on change. A periodic frame signal must not re-clone or re-validate stable AA configuration.

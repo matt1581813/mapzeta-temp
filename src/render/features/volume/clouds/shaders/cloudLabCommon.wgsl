@@ -55,10 +55,14 @@ struct LocalCloudUniforms {
 @group(1) @binding(6) var lcDetailNoiseTex: texture_3d<f32>;
 @group(1) @binding(7) var lcCurlNoiseTex: texture_2d<f32>;
 @group(1) @binding(8) var lcBlueNoiseTex: texture_2d<f32>;
-@group(1) @binding(9) var lcColumns: texture_2d<f32>;
-@group(1) @binding(10) var lcLighting: texture_3d<f32>;
-@group(1) @binding(11) var lcColumnsFar: texture_2d<f32>;
-@group(1) @binding(12) var lcLightingFar: texture_3d<f32>;
+@group(1) @binding(9) var lcColumnsAtlas: texture_2d_array<f32>;
+@group(1) @binding(10) var lcLightingAtlas: texture_3d<f32>;
+
+fn lcActiveFieldShift() -> vec2f { return vec2f(0.0); }
+fn lcActiveNearOrigin() -> vec2f { return lcGridOrigin(lcNearPitch()); }
+fn lcActiveFarOrigin() -> vec2f { return lcGridOrigin(lcFarPitch()); }
+fn lcActiveNearFade() -> vec2f { return vec2f(5000.0, 6500.0 - lcNearPitch()); }
+fn lcActiveFarFade() -> vec2f { return vec2f(39500.0, 42000.0 - lcFarPitch()); }
 
 fn lcPixelDir(fullPx: vec2f) -> vec3f {
   let ndc = vec2f(

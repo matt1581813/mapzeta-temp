@@ -10,6 +10,10 @@ import { disabledWeather } from '../../../shared/weather/WeatherConfiguration.js
 import { validateCloudPipeline } from '../../../shared/volume/Clouds.js';
 import type { CloudConfiguration } from '../../../shared/volume/Clouds.js';
 import { CloudEnvironment } from '../volume/clouds/CloudEnvironment.js';
+import type {
+  CloudDiagnosticCounterSample,
+  CloudGpuDiagnostics,
+} from '../../../shared/volume/CloudDiagnostics.js';
 import type { CloudEnvironmentGeneration } from '../volume/clouds/CloudEnvironment.js';
 import { CloudTemporalPlugin } from '../temporalReconstruction/clouds/CloudTemporalPlugin.js';
 import type { SceneWindHub } from '../wind/SceneWindHub.js';
@@ -350,6 +354,15 @@ export class NaturalEnvironment implements SceneFrameEffect {
       error: this._error === undefined ? undefined : String(this._error),
     };
   }
+  cloudDiagnosticsSnapshot(): CloudGpuDiagnostics | undefined {
+    return this._current?.hdr?.cloudDiagnosticsSnapshot();
+  }
+  requestCloudDiagnostics(): Promise<CloudDiagnosticCounterSample | undefined> {
+    if (this._current?.hdr === undefined) {
+      return Promise.resolve(undefined);
+    }
+    return this._current.hdr.requestCloudDiagnostics();
+  }
   /** Capture a new AA request at the sole Worker configuration boundary.
    * @param value New supported Off/TAA controls.
    * @returns Requested/last accepted state,without waiting for GPU preparation.
@@ -538,9 +551,12 @@ export class NaturalEnvironment implements SceneFrameEffect {
     const resolved = this._configuration.getResolved();
     const clouds = configuration.clouds;
     const cloudsEnabledChanged = previousClouds.enabled !== clouds.enabled;
+    const cloudsQualityChanged =
+      clouds.enabled && previousClouds.enabled && previousClouds.quality !== clouds.quality;
     const structural =
       weatherPipelineChanged ||
       cloudsEnabledChanged ||
+      cloudsQualityChanged ||
       previousVolumes !== this._configuration.getSnapshot().volumes.length > 0 ||
       previous.enabled !== resolved.enabled ||
       (resolved.enabled && previous.mediumKey !== resolved.mediumKey) ||
@@ -581,6 +597,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
     const volumes = this._configuration.getSnapshot().volumes;
     const cloudContentChanged =
       !cloudsEnabledChanged &&
+      !cloudsQualityChanged &&
       clouds.enabled &&
       JSON.stringify(previousClouds) !== JSON.stringify(clouds);
     const physicalLightChanged =
@@ -600,7 +617,11 @@ export class NaturalEnvironment implements SceneFrameEffect {
         record.volumes = volumes;
         record.hdr?.configureVolumes(volumes);
       }
-      if (record !== undefined && (record.cloudGeneration !== undefined) === clouds.enabled) {
+      if (
+        record !== undefined &&
+        (record.cloudGeneration !== undefined) === clouds.enabled &&
+        (!clouds.enabled || record.clouds.quality === clouds.quality)
+      ) {
         record.clouds = clouds;
         record.cloudConfigBox.value = clouds;
         if (cloudContentChanged) {
@@ -1325,7 +1346,8 @@ export class NaturalEnvironment implements SceneFrameEffect {
     const active = medium?.scheduler.active;
     const layout = this._configuration.bodyLayoutKey;
     const bloomRequested = this._configuration.bloomEnabled;
-    const cloudsRequested = this._configuration.getSnapshot().clouds.enabled;
+    const cloudsConfig = this._configuration.getSnapshot().clouds;
+    const cloudsRequested = cloudsConfig.enabled;
     if (resolved.enabled && (active === undefined || active.resolved.mediumKey !== resolved.mediumKey)) {
       return;
     }
@@ -1360,7 +1382,9 @@ export class NaturalEnvironment implements SceneFrameEffect {
       this._current.bodies.layout === layout &&
       this._current.bloomRequested === bloomRequested &&
       (this._current.cloudGeneration !== undefined) === cloudsRequested &&
-      (!cloudsRequested || this._current.cloudGeneration?.atmosphereGeneration === active!.generation) &&
+      (!cloudsRequested ||
+        (this._current.cloudGeneration?.atmosphereGeneration === active!.generation &&
+          this._current.clouds.quality === cloudsConfig.quality)) &&
       (!resolved.enabled || this._current.view?.outputs[0]?.generation === active!.generation) &&
       this._current.source.width === this._backend.width &&
       this._current.source.height === this._backend.height
@@ -1532,6 +1556,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
                 generation: cloudGeneration,
                 atmosphereView: view,
                 resolved,
+                quality: cloudConfigBox.value.quality,
                 getConfiguration: () => cloudConfigBox.value,
                 getSimTimeSec: () => this._scene.timestamp * 0.001,
               })

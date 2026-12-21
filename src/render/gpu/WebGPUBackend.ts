@@ -266,6 +266,7 @@ export class WebGPUBackend implements UniformPageOwner {
         'texture-compression-bc',
         'texture-compression-astc',
         'texture-compression-etc2',
+        'timestamp-query',
       ] as const) {
         if (adapterFeatures.has(feature)) {
           requiredFeatures.push(feature);
@@ -300,6 +301,11 @@ export class WebGPUBackend implements UniformPageOwner {
       device.destroy();
       throw error;
     }
+  }
+
+  /** True when the active WebGPU device admitted native `timestamp-query` pass profiling. */
+  get timestampsSupported(): boolean {
+    return this.device.features.has('timestamp-query');
   }
 
   /** Drawing-buffer width owned by the transferred canvas. */

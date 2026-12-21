@@ -1,11 +1,9 @@
 // RG stores the near slices, BA the far slices. Each pair is
 // density and zenith optical depth from the slice centre to the cloud top.
 @group(1) @binding(13) var lcProfile: texture_3d<f32>;
-@group(2) @binding(0) var lcColumnOut: texture_storage_2d<rgba16float, write>;
+@group(2) @binding(0) var lcColumnOut: texture_storage_2d_array<rgba16float, write>;
 @group(2) @binding(1) var lcProfileOut: texture_storage_3d<rgba16float, write>;
 @group(2) @binding(2) var lcLightOut: texture_storage_3d<rgba16float, write>;
-@group(2) @binding(3) var lcColumnFarOut: texture_storage_2d<rgba16float, write>;
-@group(2) @binding(4) var lcLightFarOut: texture_storage_3d<rgba16float, write>;
 @group(2) @binding(5) var lcSourceOut: texture_storage_3d<rgba16float, write>;
 @group(2) @binding(6) var lcOrdersOut: texture_storage_3d<rgba16float, write>;
 
@@ -62,16 +60,16 @@ fn lcSlice(c: LcProfileColumn, h: f32) -> f32 {
 @compute @workgroup_size(8, 8)
 fn lcBuildColumns(@builtin(global_invocation_id) id: vec3u) {
   let cell = vec2i(id.xy);
-  let a = lcProfileColumn(cell, LC_PITCH);
-  let b = lcProfileColumn(cell, LC_FAR_PITCH);
-  let counts = vec2f(f32(LC_NEAR_COUNT), f32(LC_FAR_COUNT));
+  let a = lcProfileColumn(cell, lcNearPitch());
+  let b = lcProfileColumn(cell, lcFarPitch());
+  let counts = vec2f(f32(lcNearCount), f32(lcFarCount));
   let scale = vec2f(lcCloudExtinctionCoeff() * lc.cloudGeom.y) / counts;
   var tau = vec2f(0.0);
   var moment = vec2f(0.0);
-  for (var k = LC_NEAR_COUNT - 1; k >= 0; k--) {
+  for (var k = lcNearCount - 1; k >= 0; k--) {
     let h = vec2f(f32(k) + 0.5) / counts;
     var rho = vec2f(lcSlice(a, h.x), 0.0);
-    if (k < LC_FAR_COUNT) {
+    if (k < lcFarCount) {
       rho.y = lcSlice(b, h.y);
     }
     let stepTau = rho * scale;
@@ -81,8 +79,8 @@ fn lcBuildColumns(@builtin(global_invocation_id) id: vec3u) {
     moment += h * stepTau;
   }
   let centre = moment / max(tau, vec2f(0.0001));
-  textureStore(lcColumnOut, cell, vec4f(tau.x, a.bounds, centre.x));
-  textureStore(lcColumnFarOut, cell, vec4f(tau.y, b.bounds, centre.y));
+  textureStore(lcColumnOut, cell, 0, vec4f(tau.x, a.bounds, centre.x));
+  textureStore(lcColumnOut, cell, 1, vec4f(tau.y, b.bounds, centre.y));
 }
 
 fn lcProfileDensity(en: vec2f, h: f32) -> f32 {
@@ -92,16 +90,16 @@ fn lcProfileDensity(en: vec2f, h: f32) -> f32 {
     // en is in world metres and h already includes the curvature of this probe.
     let xz = lc.cloudAnchor.xy + en / lc.cloudGeom.z;
     let refPos = vec3f(xz.x, LC_REF_BASE + h * lc.cloudGeom.y / lc.cloudGeom.z, xz.y);
-    rho = lcMacroDensity(lcEvalMacroField(refPos, h, 0.44 * LC_FAR_PITCH / lc.cloudGeom.z));
+    rho = lcMacroDensity(lcEvalMacroField(refPos, h, 0.44 * lcFarPitch() / lc.cloudGeom.z));
   }
   if (w.y > 0.0 && w.x < 1.0) {
-    let n = f32(LC_FAR_COUNT);
-    let z = clamp(n * h, 0.5, n - 0.5) / f32(LC_NEAR_COUNT);
-    let uv = vec3f(lcGridUv(en, LC_FAR_PITCH), z);
+    let n = f32(lcFarCount);
+    let z = clamp(n * h, 0.5, n - 0.5) / f32(lcNearCount);
+    let uv = vec3f(lcGridUv(en, lcFarPitch()), z);
     rho = mix(rho, textureSampleLevel(lcProfile, lcClampLinear, uv, 0.0).b, w.y);
   }
   if (w.x > 0.0) {
-    let uv = vec3f(lcGridUv(en, LC_PITCH), h);
+    let uv = vec3f(lcGridUv(en, lcNearPitch()), h);
     rho = mix(rho, textureSampleLevel(lcProfile, lcClampLinear, uv, 0.0).r, w.x);
   }
   return rho;
@@ -118,10 +116,10 @@ fn lcOrdinate(i: i32) -> vec3f {
 }
 
 fn lcCellPosition(id: vec3u) -> vec3f {
-  let farGrid = i32(id.z) >= LC_NEAR_COUNT;
-  let pitch = select(LC_PITCH, LC_FAR_PITCH, farGrid);
-  let k = i32(id.z) - select(0, LC_NEAR_COUNT, farGrid);
-  let count = select(LC_NEAR_COUNT, LC_FAR_COUNT, farGrid);
+  let farGrid = i32(id.z) >= lcNearCount;
+  let pitch = select(lcNearPitch(), lcFarPitch(), farGrid);
+  let k = i32(id.z) - select(0, lcNearCount, farGrid);
+  let count = select(lcNearCount, lcFarCount, farGrid);
   let en = (vec2f(id.xy) + vec2f(0.5) - lcGridOrigin(pitch)) * pitch;
   return vec3f(en, (f32(k) + 0.5) / f32(count));
 }
@@ -144,10 +142,15 @@ fn lcBoundaryTau(p: vec3f, d: vec3f, rho: f32, sigma: f32) -> f32 {
 }
 
 @compute @workgroup_size(8, 8)
-fn lcBuildLighting(@builtin(global_invocation_id) id: vec3u) {
+fn lcBuildLighting(@builtin(global_invocation_id) rawId: vec3u) {
+  let zOffset = u32(max(0.0, lc.ozoneExtinction.w) + 0.5);
+  let id = vec3u(rawId.xy, rawId.z + zOffset);
+  if (i32(id.z) >= lcNearCount + lcFarCount) {
+    return;
+  }
   let p = lcCellPosition(id);
-  let farGrid = i32(id.z) >= LC_NEAR_COUNT;
-  let cell = vec3i(id) - vec3i(0, 0, select(0, LC_NEAR_COUNT, farGrid));
+  let farGrid = i32(id.z) >= lcNearCount;
+  let cell = vec3i(id) - vec3i(0, 0, select(0, lcNearCount, farGrid));
   let profile = textureLoad(lcProfile, cell, 0);
   let here = select(profile.rg, profile.ba, farGrid);
   let sun = normalize(select(lc.moonDirLux.xyz, lc.sunDirLux.xyz, lc.sunDirLux.w > 0.0));
@@ -169,12 +172,7 @@ fn lcBuildLighting(@builtin(global_invocation_id) id: vec3u) {
     start = end;
   }
 
-  var total: f32;
-  if (farGrid) {
-    total = textureLoad(lcColumnsFar, cell.xy, 0).x;
-  } else {
-    total = textureLoad(lcColumns, cell.xy, 0).x;
-  }
+  let total = textureLoad(lcColumnsAtlas, cell.xy, select(0, 1, farGrid), 0).x;
   let vertical = vec2f(here.y, max(0.0, total - here.y));
   var open = exp(-vertical);
   var tail = lcBoundaryTail(vertical, open);
@@ -186,11 +184,7 @@ fn lcBuildLighting(@builtin(global_invocation_id) id: vec3u) {
     tail += lcBoundaryTail(optical, directT);
   }
   let value = vec4f(tau, here.y, open.x * 0.2, here.x);
-  if (farGrid) {
-    textureStore(lcLightFarOut, cell, value);
-  } else {
-    textureStore(lcLightOut, cell, value);
-  }
+  textureStore(lcLightOut, vec3i(id), value);
 
   // Unit direct beam and two hemispheres of unit boundary radiance.
   let ambient = 0.1 * open;

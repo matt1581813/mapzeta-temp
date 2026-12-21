@@ -22,12 +22,23 @@ export class CloudHdrCompositePass extends PostProcessColorPass {
       colorFormat: 'rgba32float',
       uniforms: { members: [{ name: 'composition', type: 'vec4<f32>' }] },
       values: { composition: layer.composition },
-      sourceViews: [source, layer.colors[0], layer.colors[1]],
+      sourceViews: [
+        source,
+        layer.colors[0],
+        layer.colors[1],
+        layer.complete[0],
+        layer.complete[1],
+        layer.silhouetteOverride,
+      ],
       signal,
     });
   }
 
-  encode(encoder: GPUCommandEncoder, target: GPUTextureView): void {
-    this.encodePrepared(encoder, target, true);
+  encode(
+    encoder: GPUCommandEncoder,
+    target: GPUTextureView,
+    timestampWrites?: GPURenderPassTimestampWrites
+  ): void {
+    this.encodePrepared(encoder, target, true, undefined, undefined, undefined, timestampWrites);
   }
 }

@@ -201,6 +201,7 @@ test('CloudTemporalPlugin graph fuses with sceneTaaStrategy MRT display without 
   const layerInput: TemporalLayerDisplayInput = {
     colors: [{} as GPUTextureView, {} as GPUTextureView],
     complete: [{} as GPUTextureView, {} as GPUTextureView],
+    silhouetteOverride: {} as GPUTextureView,
     composition: new Float64Array([1.5, 1, 0, 0]),
   };
   const bound = recon.bindColor({ view: {} as GPUTextureView }, layerInput);
@@ -219,7 +220,8 @@ test('CloudTemporalPlugin graph fuses with sceneTaaStrategy MRT display without 
   );
   assert.ok(cesiumOpts.code.includes('composeTemporalCloud(resolved.color,pixel)'));
   assert.ok(cesiumOpts.code.includes('@group(2) @binding(5) var cloudColor0'));
-  assert.equal(cesiumOpts.sourceViews.length, 9);
+  assert.ok(cesiumOpts.code.includes('@group(2) @binding(9) var cloudOverride'));
+  assert.equal(cesiumOpts.sourceViews.length, 10);
 
   const unrealOpts = createTemporalDisplayOptions(
     {
@@ -236,8 +238,43 @@ test('CloudTemporalPlugin graph fuses with sceneTaaStrategy MRT display without 
   );
   assert.ok(unrealOpts.code.includes('composeTemporalCloud(resolved.color,pixel)'));
   assert.ok(unrealOpts.code.includes('@group(2) @binding(7) var cloudColor0'));
-  assert.equal(unrealOpts.sourceViews.length, 11);
+  assert.ok(unrealOpts.code.includes('@group(2) @binding(11) var cloudOverride'));
+  assert.equal(unrealOpts.sourceViews.length, 12);
 
   pipeline.releasePlan(plan);
   pipeline.destroy();
+});
+
+test('CloudTemporalPlugin declares decoupled silhouetteOverride and quality-specific formats at 1440p', () => {
+  const highPlugin = new CloudTemporalPlugin({
+    generation: {} as never,
+    atmosphereView: {} as never,
+    resolved: AtmosphereConfiguration.resolve(AtmosphereConfiguration.normalize({ enabled: true })),
+    getConfiguration: () => ({ ...defaultCloudConfiguration, quality: 'high' }),
+    getSimTimeSec: () => 0,
+  });
+  const highDecl = highPlugin.declareGraph({ width: 2560, height: 1440, coverageFormat: 'rgba16float' });
+  const colorRes = highDecl.resources.find((r) => r.id === 'cloudCurrentColor');
+  const overrideRes = highDecl.resources.find((r) => r.id === 'cloudSilhouetteOverride');
+  assert.equal(colorRes?.descriptor.width, 1280);
+  assert.equal(colorRes?.descriptor.height, 720);
+  assert.equal(colorRes?.descriptor.format, 'rgba16float');
+  assert.ok(overrideRes !== undefined);
+  assert.equal(overrideRes.descriptor.width, 2560);
+  assert.equal(overrideRes.descriptor.height, 1440);
+  assert.ok(highDecl.displayReads.includes('cloudSilhouetteOverride'));
+
+  const refPlugin = new CloudTemporalPlugin({
+    generation: {} as never,
+    atmosphereView: {} as never,
+    resolved: AtmosphereConfiguration.resolve(AtmosphereConfiguration.normalize({ enabled: true })),
+    getConfiguration: () => ({ ...defaultCloudConfiguration, quality: 'reference' }),
+    getSimTimeSec: () => 0,
+  });
+  const refDecl = refPlugin.declareGraph({ width: 2560, height: 1440, coverageFormat: 'rgba16float' });
+  const refColor = refDecl.resources.find((r) => r.id === 'cloudCurrentColor');
+  assert.equal(refColor?.descriptor.width, 2560);
+  assert.equal(refColor?.descriptor.height, 1440);
+  assert.equal(refColor?.descriptor.format, 'rgba32float');
+  assert.equal(refDecl.resources.find((r) => r.id === 'cloudSilhouetteOverride'), undefined);
 });

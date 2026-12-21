@@ -11,7 +11,7 @@ import type { SceneColorSnapshot } from '../../../gpu/SceneColorTarget.js';
 import type { SceneDepthSnapshot } from '../../../pipeline/contracts/SceneDepth.js';
 import type { FrameView } from '../../../pipeline/contracts/FrameView.js';
 import type { ResolvedAtmosphere } from '../../../../shared/environment/AtmosphereTypes.js';
-import type { CloudConfiguration } from '../../../../shared/volume/Clouds.js';
+import type { CloudConfiguration, CloudQualityProfile } from '../../../../shared/volume/Clouds.js';
 import type {
   AtmosphereViewFrame,
   AtmosphereViewRenderer,
@@ -26,7 +26,14 @@ import type { BindGroupRecord } from '../../../gpu/shaders/BindGroupCache.js';
 import scatteringUtilsCode from '../../../gpu/shaderLibrary/scatteringUtils.wgsl';
 import fullscreenUvVertexCode from '../../../gpu/shaderLibrary/fullscreenTriangleUvVertex.wgsl';
 import depthCode from '../../../gpu/shaderLibrary/sceneDepthReconstruction.wgsl';
-import { createManagedCloudFieldCache, type CloudFieldCache } from './CloudFieldCache.js';
+import {
+  createManagedCloudFieldCache,
+  type CloudFieldGenerationViews,
+  type ManagedCloudFieldCache,
+} from './CloudFieldCache.js';
+import { CloudDiagnosticCounterRecorder } from './CloudDiagnosticCounterRecorder.js';
+import type { CloudPassTimestampWrites } from './CloudGpuTelemetry.js';
+import type { CloudDiagnosticCounterSample } from '../../../../shared/volume/CloudDiagnostics.js';
 import type { CloudEnvironmentGeneration } from './CloudEnvironment.js';
 import {
   CLOUD_SCENE_UNIFORM_BYTES,
@@ -37,6 +44,7 @@ import cloudSceneCommonCode from './shaders/cloudSceneCommon.wgsl';
 import cloudFieldCoreCode from './shaders/cloudFieldCore.wgsl';
 import cloudMarchCoreCode from './shaders/cloudMarchCore.wgsl';
 import cloudSceneMarchTemplate from './shaders/cloudSceneMarch.wgsl';
+import cloudSilhouetteOverrideTemplate from './shaders/cloudSilhouetteOverride.wgsl';
 
 export interface CloudScenePassOptions {
   readonly backend: WebGPUBackend;
@@ -45,6 +53,8 @@ export interface CloudScenePassOptions {
   readonly resolved: ResolvedAtmosphere;
   readonly coverage: SceneColorSnapshot;
   readonly depth: SceneDepthSnapshot;
+  readonly profile: CloudQualityProfile;
+  readonly marchCompleteView?: GPUTextureView | undefined;
   readonly signal: AbortSignal;
 }
 
@@ -63,15 +73,17 @@ export class CloudScenePass {
   private readonly _resolved: ResolvedAtmosphere;
   private readonly _coverage: SceneColorSnapshot;
   private readonly _depth: SceneDepthSnapshot;
+  private readonly _profile: CloudQualityProfile;
+  private readonly _marchCompleteView: GPUTextureView | undefined;
   private readonly _hasHorizon: boolean;
 
   private _cloudUniformBuf: GPUBuffer | undefined;
   private _sceneUniformBuf: GPUBuffer | undefined;
-  private _fieldCache: CloudFieldCache | undefined;
+  private _fieldCache: ManagedCloudFieldCache | undefined;
 
   private _sharedLayout: BindGroupLayoutRecord | undefined;
   private _sharedGroup: BindGroupRecord | undefined;
-  private _materialGroup: BindGroupRecord | undefined;
+  private _materialGroups: readonly [BindGroupRecord, BindGroupRecord] | undefined;
   private _atmoSceneGroups: readonly [BindGroupRecord, BindGroupRecord] | undefined;
   private _aerialIdentities: readonly [GPUTexture, GPUTexture] | undefined;
 
@@ -79,7 +91,23 @@ export class CloudScenePass {
   private _fragModule: ShaderModuleHandle | undefined;
   private _marchPipe: PipelineHandle<GPURenderPipeline> | undefined;
 
+  private _overrideFragModule: ShaderModuleHandle | undefined;
+  private _overridePipe: PipelineHandle<GPURenderPipeline> | undefined;
+  private _overrideGroup: BindGroupRecord | undefined;
+
+  private _sharedLayoutRef: BindGroupLayoutRecord | undefined;
+  private _materialLayoutRef: BindGroupLayoutRecord | undefined;
+  private _atmoSceneLayoutRef: BindGroupLayoutRecord | undefined;
+  private _diagFragModule: ShaderModuleHandle | undefined;
+  private _diagMarchPipe: PipelineHandle<GPURenderPipeline> | undefined;
+  private _diagGroup: BindGroupRecord | undefined;
+  private _diagPreparePromise: Promise<void> | undefined;
+  private readonly _diagRecorder: CloudDiagnosticCounterRecorder;
+
   private _currentAtmoFrame: AtmosphereViewFrame | undefined;
+  private _fieldEncodedThisFrame = false;
+  private _lastWidth = 1;
+  private _lastHeight = 1;
   private _destroyed = false;
 
   private constructor(options: CloudScenePassOptions) {
@@ -89,7 +117,10 @@ export class CloudScenePass {
     this._resolved = options.resolved;
     this._coverage = options.coverage;
     this._depth = options.depth;
+    this._profile = options.profile;
+    this._marchCompleteView = options.marchCompleteView;
     this._hasHorizon = options.atmosphereView.outputs[0]?.horizon !== undefined;
+    this._diagRecorder = new CloudDiagnosticCounterRecorder(options.backend);
   }
 
   static async create(options: CloudScenePassOptions): Promise<CloudScenePass> {
@@ -119,6 +150,26 @@ export class CloudScenePass {
     return this._generation.resources;
   }
 
+  get hasHorizon(): boolean {
+    return this._hasHorizon;
+  }
+
+  getDiagnosticCounters(): CloudDiagnosticCounterSample | undefined {
+    return this._diagRecorder.latest;
+  }
+
+  /** Lazily compile the opt-in @group(3) atomic counter shader variant and sample the next accepted frame. */
+  async requestDiagnosticSample(): Promise<CloudDiagnosticCounterSample | undefined> {
+    if (this._destroyed) {
+      return undefined;
+    }
+    await this._ensureDiagnosticPipeline();
+    if (this._destroyed || this._diagMarchPipe === undefined || this._diagGroup === undefined) {
+      return undefined;
+    }
+    return this._diagRecorder.requestSample();
+  }
+
   /** Capture current camera, atmosphere, light, and cloud settings into retained uniform buffers. */
   captureFrame(
     displayView: FrameView,
@@ -132,6 +183,9 @@ export class CloudScenePass {
     jitterUv?: readonly [number, number]
   ): void {
     this._currentAtmoFrame = atmoFrame;
+    this._fieldEncodedThisFrame = false;
+    this._lastWidth = width;
+    this._lastHeight = height;
     this.coordinates.capture({
       displayView,
       rasterView,
@@ -141,58 +195,150 @@ export class CloudScenePass {
       configuration,
       width,
       height,
+      outputWidth: this._profile.outputWidth,
+      outputHeight: this._profile.outputHeight,
+      useDynamicStorageScale: this._profile.useDynamicStorageScale,
       simTimeSec,
       hasHorizon: this._hasHorizon,
       jitterUv,
     });
+    this._fieldCache!.captureFrame({
+      cloudUniforms: this.coordinates.cloudUniforms,
+      anchorWorldEastM: this.coordinates.worldAnchorEastMetres,
+      anchorWorldNorthM: this.coordinates.worldAnchorNorthMetres,
+      forceBurst: this.coordinates.fieldBurstNeeded,
+    });
+    this.coordinates.packFieldSnapshot(this._fieldCache!.frontMeta);
     const queue = this._backend.device.queue;
     queue.writeBuffer(this._cloudUniformBuf!, 0, this.coordinates.cloudUniforms);
     queue.writeBuffer(this._sceneUniformBuf!, 0, this.coordinates.sceneUniforms);
   }
 
-  /** Encode CloudFieldCache + CloudSceneMarch directly into Scene Worker's sole GPUCommandEncoder. */
-  encodeMarch(encoder: GPUCommandEncoder, targets: CloudMarchTargets): void {
-    const atmoFrame = this._currentAtmoFrame;
-    if (atmoFrame === undefined || this._destroyed) {
+  /** Encode CloudFieldCache update pass once per frame (callable early before opaque passes for future cloud shadows). */
+  encodeFieldUpdate(
+    encoder: GPUCommandEncoder,
+    timestampWrites?: GPUComputePassTimestampWrites
+  ): void {
+    if (this._destroyed || this._fieldEncodedThisFrame) {
       return;
     }
-    // 1. Two-cascade volumetric cloud field & multiple-scattering cache (±6.5 km & ±42 km)
-    const fieldPass = encoder.beginComputePass({ label: 'MapZeta cloud field cache' });
+    this._fieldEncodedThisFrame = true;
+    const fieldPass = encoder.beginComputePass({
+      label: 'MapZeta cloud field cache',
+      ...(timestampWrites !== undefined ? { timestampWrites } : {}),
+    });
     try {
       this._fieldCache!.encode(fieldPass);
     } finally {
       fieldPass.end();
     }
+  }
 
-    // 2. Full-resolution 1x1 cloud march consuming MapZeta native AtmosphereViewRenderer AP/Horizon + Reverse-Z depth
+  /** Encode CloudFieldCache (if not already run this frame) + CloudSceneMarch into Scene Worker's sole GPUCommandEncoder. */
+  encodeMarch(
+    encoder: GPUCommandEncoder,
+    targets: CloudMarchTargets,
+    timestamps?: CloudPassTimestampWrites
+  ): void {
+    const atmoFrame = this._currentAtmoFrame;
+    if (atmoFrame === undefined || this._destroyed) {
+      return;
+    }
+    // 1. Two-cascade volumetric cloud field & multiple-scattering cache (±6.5 km & ±42 km)
+    this.encodeFieldUpdate(encoder, timestamps?.field);
+
+    // 2. Internal-resolution volumetric cloud march consuming AtmosphereViewRenderer AP/Horizon + Reverse-Z depth
+    const captureDiag =
+      this._diagRecorder.shouldCapture &&
+      this._diagMarchPipe !== undefined &&
+      this._diagGroup !== undefined;
+    if (captureDiag) {
+      this._diagRecorder.encodeClear(encoder);
+    }
     const aerialIdx = atmoFrame.output.aerial.texture === this._aerialIdentities![0] ? 0 : 1;
     const atmoGroup = this._atmoSceneGroups![aerialIdx]!;
+    const materialGroup = this._materialGroups![this._fieldCache!.activeFrontIndex]!;
     const marchPass = encoder.beginRenderPass({
-      label: 'MapZeta cloud scene march',
+      label: captureDiag ? 'MapZeta cloud scene march (diag)' : 'MapZeta cloud scene march',
       colorAttachments: [
         { view: targets.colorView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] },
         { view: targets.distView, loadOp: 'clear', storeOp: 'store', clearValue: [-1, 0, 0, 0] },
-        { view: targets.completeView, loadOp: 'clear', storeOp: 'store', clearValue: [1, 0, 0, 0] },
+        { view: targets.completeView, loadOp: 'clear', storeOp: 'store', clearValue: [1, 0, 0, 1] },
       ],
+      ...(timestamps?.march !== undefined ? { timestampWrites: timestamps.march } : {}),
     });
     try {
-      marchPass.setPipeline(this._marchPipe!.pipeline!);
+      marchPass.setPipeline(captureDiag ? this._diagMarchPipe!.pipeline! : this._marchPipe!.pipeline!);
       marchPass.setBindGroup(0, this._sharedGroup!.bindGroup!);
-      marchPass.setBindGroup(1, this._materialGroup!.bindGroup!);
+      marchPass.setBindGroup(1, materialGroup.bindGroup!);
       marchPass.setBindGroup(2, atmoGroup.bindGroup!, [atmoFrame.uniform.offset]);
+      if (captureDiag) {
+        marchPass.setBindGroup(3, this._diagGroup!.bindGroup!);
+      }
       marchPass.draw(3);
     } finally {
       marchPass.end();
+    }
+    if (captureDiag) {
+      this._diagRecorder.encodeCopy(
+        encoder,
+        this._backend.frameSubmissionSerial,
+        this._lastWidth,
+        this._lastHeight
+      );
+    }
+  }
+
+  /** Encode full-resolution 3-state silhouette classifier & sparse Partial repair pass (decoupled resolution only). */
+  encodeSilhouetteOverride(
+    encoder: GPUCommandEncoder,
+    overrideView: GPUTextureView,
+    timestampWrites?: GPURenderPassTimestampWrites
+  ): void {
+    const atmoFrame = this._currentAtmoFrame;
+    if (
+      atmoFrame === undefined ||
+      this._destroyed ||
+      this._overridePipe === undefined ||
+      this._overrideGroup === undefined
+    ) {
+      return;
+    }
+    const aerialIdx = atmoFrame.output.aerial.texture === this._aerialIdentities![0] ? 0 : 1;
+    const atmoGroup = this._atmoSceneGroups![aerialIdx]!;
+    const materialGroup = this._materialGroups![this._fieldCache!.activeFrontIndex]!;
+    const overridePass = encoder.beginRenderPass({
+      label: 'MapZeta cloud silhouette override',
+      colorAttachments: [
+        { view: overrideView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, -2.0] },
+      ],
+      ...(timestampWrites !== undefined ? { timestampWrites } : {}),
+    });
+    try {
+      overridePass.setPipeline(this._overridePipe.pipeline!);
+      overridePass.setBindGroup(0, this._sharedGroup!.bindGroup!);
+      overridePass.setBindGroup(1, materialGroup.bindGroup!);
+      overridePass.setBindGroup(2, atmoGroup.bindGroup!, [atmoFrame.uniform.offset]);
+      overridePass.setBindGroup(3, this._overrideGroup.bindGroup!);
+      overridePass.draw(3);
+    } finally {
+      overridePass.end();
     }
   }
 
   invalidate(reason: string): void {
     this.coordinates.invalidate(reason);
+    if (reason !== 'history-invalid') {
+      this._fieldCache?.invalidate();
+    }
   }
 
   settleFrame(accepted: boolean): void {
     this._currentAtmoFrame = undefined;
+    this._fieldEncodedThisFrame = false;
+    this._fieldCache?.settleFrame(accepted);
     this.coordinates.settleFrame(accepted);
+    this._diagRecorder.settleFrame(accepted);
   }
 
   destroy(): void {
@@ -210,12 +356,38 @@ export class CloudScenePass {
       }
     };
     releaseGroup(this._sharedGroup);
-    releaseGroup(this._materialGroup);
+    if (this._materialGroups !== undefined) {
+      releaseGroup(this._materialGroups[0]);
+      if (this._materialGroups[1] !== this._materialGroups[0]) {
+        releaseGroup(this._materialGroups[1]);
+      }
+    }
     releaseGroup(this._atmoSceneGroups?.[0]);
     releaseGroup(this._atmoSceneGroups?.[1]);
+    releaseGroup(this._overrideGroup);
+    releaseGroup(this._diagGroup);
     this._sharedGroup = undefined;
-    this._materialGroup = undefined;
+    this._materialGroups = undefined;
     this._atmoSceneGroups = undefined;
+    this._overrideGroup = undefined;
+    this._diagGroup = undefined;
+    if (this._overridePipe !== undefined) {
+      b.pipelineCompiler.release(this._overridePipe);
+      this._overridePipe = undefined;
+    }
+    if (this._overrideFragModule !== undefined) {
+      b.shaderCompiler.release(this._overrideFragModule);
+      this._overrideFragModule = undefined;
+    }
+    if (this._diagMarchPipe !== undefined) {
+      b.pipelineCompiler.release(this._diagMarchPipe);
+      this._diagMarchPipe = undefined;
+    }
+    if (this._diagFragModule !== undefined) {
+      b.shaderCompiler.release(this._diagFragModule);
+      this._diagFragModule = undefined;
+    }
+    this._diagRecorder.destroy();
     if (this._marchPipe !== undefined) {
       b.pipelineCompiler.release(this._marchPipe);
       this._marchPipe = undefined;
@@ -262,6 +434,7 @@ export class CloudScenePass {
     this._fieldCache = await createManagedCloudFieldCache(
       b,
       fieldPrefix,
+      this._profile,
       this._cloudUniformBuf,
       res.repeatSampler,
       res.clampSampler,
@@ -272,31 +445,10 @@ export class CloudScenePass {
     );
     signal.throwIfAborted();
 
-    // Expand main-scene march shader with native MapZeta AtmosphereViewGeometry + shared cloudMarchCore.
-    const marchTemplate = cloudSceneMarchTemplate
-      .replace(
-        '/* CLOUD_HORIZON_TEXTURE */',
-        this._hasHorizon ? '@group(2) @binding(4) var horizonTexture: texture_3d<f32>;' : ''
-      )
-      .replace('/* CLOUD_HORIZON_SAMPLING */', this._hasHorizon ? '/* ATM_HORIZON_SAMPLING */' : '')
-      .replace(
-        '/* CLOUD_AERIAL_RESOLVE */',
-        this._hasHorizon ? '/* ATM_AERIAL_RESOLVE_HORIZON */' : '/* ATM_AERIAL_RESOLVE */'
-      )
-      .replace('/* CLOUD_MARCH_CORE */', cloudMarchCoreCode);
+    const fragCode = this._buildMarchFragmentCode(false);
+    const needOverride = this._profile.decoupledResolution && this._marchCompleteView !== undefined;
 
-    const fragCode =
-      depthCode +
-      '\n' +
-      scatteringUtilsCode +
-      '\n' +
-      cloudSceneCommonCode +
-      '\n' +
-      cloudFieldCoreCode +
-      '\n' +
-      withAtmosphereViewGeometry(marchTemplate);
-
-    const [vertSource, fragSource] = await Promise.all([
+    const [vertSource, fragSource, overrideSource] = await Promise.all([
       createShaderSource({
         id: 'mapzeta/clouds/fullscreenUvVertex',
         stage: 'vertex',
@@ -309,10 +461,19 @@ export class CloudScenePass {
         code: fragCode,
         entryPoints: ['lcSceneMarchFragmentMain'],
       }),
+      needOverride
+        ? createShaderSource({
+            id: `mapzeta/clouds/silhouetteOverride/${this._hasHorizon ? 'horizon' : 'standard'}`,
+            stage: 'fragment',
+            code: fragCode + '\n' + cloudSilhouetteOverrideTemplate,
+            entryPoints: ['lcSilhouetteOverrideFragmentMain'],
+          })
+        : Promise.resolve(undefined),
     ]);
-    [this._vertModule, this._fragModule] = await Promise.all([
+    [this._vertModule, this._fragModule, this._overrideFragModule] = await Promise.all([
       b.shaderCompiler.acquireModule({ source: vertSource }),
       b.shaderCompiler.acquireModule({ source: fragSource }),
+      overrideSource !== undefined ? b.shaderCompiler.acquireModule({ source: overrideSource }) : Promise.resolve(undefined),
     ]);
     signal.throwIfAborted();
 
@@ -322,6 +483,11 @@ export class CloudScenePass {
       binding,
       visibility: FS,
       texture: { sampleType: 'float', viewDimension: '2d' },
+    });
+    const tex2dArray = (binding: number): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: FS,
+      texture: { sampleType: 'float', viewDimension: '2d-array' },
     });
     const tex3d = (binding: number): GPUBindGroupLayoutEntry => ({
       binding,
@@ -339,7 +505,7 @@ export class CloudScenePass {
       atmoEntries.push({ binding: 4, visibility: FS, texture: { sampleType: 'float', viewDimension: '3d' } });
     }
 
-    const [sharedLayout, materialLayout, atmoSceneLayout, emptyLayout] = await Promise.all([
+    const [sharedLayout, materialLayout, atmoSceneLayout, emptyLayout, overrideLayout] = await Promise.all([
       b.bindGroupLayouts.getOrCreate({
         entries: [
           { binding: 0, visibility: CF, buffer: { type: 'uniform', minBindingSize: CLOUD_UNIFORM_BYTES } },
@@ -357,19 +523,32 @@ export class CloudScenePass {
           tex3d(6),
           tex2d(7),
           tex2d(8),
-          tex2d(9),
+          tex2dArray(9),
           tex3d(10),
-          tex2d(11),
-          tex3d(12),
           tex3d(14),
           tex3d(15),
         ],
       }),
       b.bindGroupLayouts.getOrCreate({ entries: atmoEntries }),
       b.bindGroupLayouts.getOrCreate({ entries: [] }),
+      needOverride
+        ? b.bindGroupLayouts.getOrCreate({
+            entries: [
+              {
+                binding: 0,
+                visibility: FS,
+                texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+              },
+            ],
+          })
+        : Promise.resolve(undefined),
     ]);
     this._sharedLayout = sharedLayout;
+    this._sharedLayoutRef = sharedLayout;
+    this._materialLayoutRef = materialLayout;
+    this._atmoSceneLayoutRef = atmoSceneLayout;
 
+    const fieldConstants = this._fieldConstants();
     const pipelineLayout = await b.pipelineLayouts.getOrCreate([
       sharedLayout,
       materialLayout,
@@ -382,10 +561,34 @@ export class CloudScenePass {
       fragment: {
         module: this._fragModule,
         entryPoint: 'lcSceneMarchFragmentMain',
-        targets: [{ format: 'rgba32float' }, { format: 'r32float' }, { format: 'rg8unorm' }],
+        constants: fieldConstants,
+        targets: [
+          { format: this._profile.colorFormat },
+          { format: 'r32float' },
+          { format: this._profile.completeFormat },
+        ],
       },
       primitive: { topology: 'triangle-list' },
     });
+    if (needOverride && overrideLayout !== undefined && this._overrideFragModule !== undefined) {
+      const overridePipelineLayout = await b.pipelineLayouts.getOrCreate([
+        sharedLayout,
+        materialLayout,
+        atmoSceneLayout,
+        overrideLayout,
+      ]);
+      this._overridePipe = await b.pipelineCompiler.acquireRender({
+        layout: overridePipelineLayout,
+        vertex: { module: this._vertModule, entryPoint: 'mzFullscreenUvVertexMain' },
+        fragment: {
+          module: this._overrideFragModule,
+          entryPoint: 'lcSilhouetteOverrideFragmentMain',
+          constants: fieldConstants,
+          targets: [{ format: 'rgba16float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      });
+    }
     signal.throwIfAborted();
 
     // Find the 2 distinct aerial outputs owned by AtmosphereViewRenderer.
@@ -407,16 +610,7 @@ export class CloudScenePass {
         ],
       });
 
-    const [sharedGroup, materialGroup, atmoGroup0, atmoGroup1] = await Promise.all([
-      b.bindGroups.getOrCreate({
-        layout: sharedLayout,
-        bindings: [
-          { binding: 0, resource: b.resources.get(this._cloudUniformBuf) },
-          { binding: 1, resource: b.resources.get(res.repeatSampler) },
-          { binding: 2, resource: b.resources.get(res.clampSampler) },
-          { binding: 3, resource: b.resources.get(this._sceneUniformBuf) },
-        ],
-      }),
+    const makeMaterialGroup = (gen: CloudFieldGenerationViews): Promise<BindGroupRecord> =>
       b.bindGroups.getOrCreate({
         layout: materialLayout,
         bindings: [
@@ -427,19 +621,189 @@ export class CloudScenePass {
           { binding: 6, resource: b.resources.get(res.detailView) },
           { binding: 7, resource: b.resources.get(res.curlView) },
           { binding: 8, resource: b.resources.get(res.blueNoiseView) },
-          { binding: 9, resource: b.resources.get(this._fieldCache.columns) },
-          { binding: 10, resource: b.resources.get(this._fieldCache.lighting) },
-          { binding: 11, resource: b.resources.get(this._fieldCache.columnsFar) },
-          { binding: 12, resource: b.resources.get(this._fieldCache.lightingFar) },
-          { binding: 14, resource: b.resources.get(this._fieldCache.source) },
-          { binding: 15, resource: b.resources.get(this._fieldCache.orders) },
+          { binding: 9, resource: b.resources.get(gen.columns) },
+          { binding: 10, resource: b.resources.get(gen.lighting) },
+          { binding: 14, resource: b.resources.get(gen.source) },
+          { binding: 15, resource: b.resources.get(gen.orders) },
+        ],
+      });
+
+    const [gen0, gen1] = this._fieldCache.generations;
+    const [sharedGroup, mat0, mat1, atmoGroup0, atmoGroup1, overrideGroup] = await Promise.all([
+      b.bindGroups.getOrCreate({
+        layout: sharedLayout,
+        bindings: [
+          { binding: 0, resource: b.resources.get(this._cloudUniformBuf) },
+          { binding: 1, resource: b.resources.get(res.repeatSampler) },
+          { binding: 2, resource: b.resources.get(res.clampSampler) },
+          { binding: 3, resource: b.resources.get(this._sceneUniformBuf) },
         ],
       }),
+      makeMaterialGroup(gen0),
+      gen1 !== gen0 ? makeMaterialGroup(gen1) : Promise.resolve(undefined),
       makeAtmoGroup(out0),
       makeAtmoGroup(out1),
+      needOverride && overrideLayout !== undefined && this._marchCompleteView !== undefined
+        ? b.bindGroups.getOrCreate({
+            layout: overrideLayout,
+            bindings: [{ binding: 0, resource: b.resources.get(this._marchCompleteView) }],
+          })
+        : Promise.resolve(undefined),
     ]);
     this._sharedGroup = sharedGroup;
-    this._materialGroup = materialGroup;
+    this._materialGroups = [mat0, mat1 ?? mat0];
     this._atmoSceneGroups = [atmoGroup0, atmoGroup1];
+    this._overrideGroup = overrideGroup;
+  }
+
+  private _fieldConstants(): Record<string, number> {
+    return {
+      lcGridSize: this._profile.fieldGridSize,
+      lcNearCount: this._profile.fieldNearSlices,
+      lcFarCount: this._profile.fieldFarSlices,
+    };
+  }
+
+  private _buildMarchFragmentCode(diagnostic: boolean): string {
+    let marchTemplate = cloudSceneMarchTemplate
+      .replace(
+        '/* CLOUD_HORIZON_TEXTURE */',
+        this._hasHorizon ? '@group(2) @binding(4) var horizonTexture: texture_3d<f32>;' : ''
+      )
+      .replace('/* CLOUD_HORIZON_SAMPLING */', this._hasHorizon ? '/* ATM_HORIZON_SAMPLING */' : '')
+      .replace(
+        '/* CLOUD_AERIAL_RESOLVE */',
+        this._hasHorizon ? '/* ATM_AERIAL_RESOLVE_HORIZON */' : '/* ATM_AERIAL_RESOLVE */'
+      )
+      .replace('/* CLOUD_MARCH_CORE */', cloudMarchCoreCode);
+
+    if (diagnostic) {
+      marchTemplate = marchTemplate
+        .replace(
+          '/* CLOUD_DIAG_BINDING */',
+          `struct LcDiagCounters { c: array<atomic<u32>, 16> };
+@group(3) @binding(0) var<storage, read_write> lcDiag: LcDiagCounters;
+fn lcDiagAdd64(loIdx: u32, hiIdx: u32, val: u32) {
+  if (val == 0u) { return; }
+  let prev = atomicAdd(&lcDiag.c[loIdx], val);
+  if (prev + val < prev) { atomicAdd(&lcDiag.c[hiIdx], 1u); }
+}`
+        )
+        .replace(
+          '/* CLOUD_DIAG_INIT */',
+          'atomicAdd(&lcDiag.c[0], 1u); var diagSteps = 0u; var diagRad = 0u; var diagNonZero = 0u; var diagSkipM = 0.0;'
+        )
+        .replace(
+          '/* CLOUD_DIAG_CLIP */',
+          'if (clippedByScene) { atomicAdd(&lcDiag.c[2], 1u); }'
+        )
+        .replace(
+          '/* CLOUD_DIAG_SHELL_HIT */',
+          'atomicAdd(&lcDiag.c[1], 1u);'
+        )
+        .replace(
+          '/* CLOUD_DIAG_SKIP */',
+          'diagSkipM += max(0.0, end - t);'
+        )
+        .replace(
+          '/* CLOUD_DIAG_STEP */',
+          'diagSteps += 1u;'
+        )
+        .replace(
+          '/* CLOUD_DIAG_NONZERO */',
+          'diagNonZero += 1u;'
+        )
+        .replace(
+          '/* CLOUD_DIAG_RADIANCE */',
+          'diagRad += 1u;'
+        )
+        .replace(
+          '/* CLOUD_DIAG_FLUSH */',
+          `if (raw > 0.0001) { atomicAdd(&lcDiag.c[3], 1u); }
+  if (trans <= 0.0015) { atomicAdd(&lcDiag.c[4], 1u); }
+  atomicMax(&lcDiag.c[6], diagSteps);
+  atomicAdd(&lcDiag.c[7], u32(clamp(trans, 0.0, 1.0) * 1000.0 + 0.5));
+  lcDiagAdd64(8u, 9u, diagSteps);
+  lcDiagAdd64(10u, 11u, diagRad);
+  lcDiagAdd64(12u, 13u, diagNonZero);
+  lcDiagAdd64(14u, 15u, u32(max(0.0, diagSkipM) + 0.5));`
+        );
+    }
+
+    return (
+      depthCode +
+      '\n' +
+      scatteringUtilsCode +
+      '\n' +
+      cloudSceneCommonCode +
+      '\n' +
+      cloudFieldCoreCode +
+      '\n' +
+      withAtmosphereViewGeometry(marchTemplate)
+    );
+  }
+
+  private _ensureDiagnosticPipeline(): Promise<void> {
+    if (this._diagMarchPipe !== undefined && this._diagGroup !== undefined) {
+      return Promise.resolve();
+    }
+    this._diagPreparePromise ??= (async () => {
+      const b = this._backend;
+      const diagBuf = this._diagRecorder.ensureStorageBuffer();
+      const diagLayout = await b.bindGroupLayouts.getOrCreate({
+        entries: [{ binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'storage' } }],
+      });
+      const diagFragSource = await createShaderSource({
+        id: `mapzeta/clouds/sceneMarch/${this._hasHorizon ? 'horizon' : 'standard'}/diag`,
+        stage: 'fragment',
+        code: this._buildMarchFragmentCode(true),
+        entryPoints: ['lcSceneMarchFragmentMain'],
+      });
+      const diagFragModule = await b.shaderCompiler.acquireModule({ source: diagFragSource });
+      if (this._destroyed) {
+        b.shaderCompiler.release(diagFragModule);
+        return;
+      }
+      const diagPipelineLayout = await b.pipelineLayouts.getOrCreate([
+        this._sharedLayoutRef!,
+        this._materialLayoutRef!,
+        this._atmoSceneLayoutRef!,
+        diagLayout,
+      ]);
+      const diagPipe = await b.pipelineCompiler.acquireRender({
+        layout: diagPipelineLayout,
+        vertex: { module: this._vertModule!, entryPoint: 'mzFullscreenUvVertexMain' },
+        fragment: {
+          module: diagFragModule,
+          entryPoint: 'lcSceneMarchFragmentMain',
+          constants: this._fieldConstants(),
+          targets: [
+            { format: this._profile.colorFormat },
+            { format: 'r32float' },
+            { format: this._profile.completeFormat },
+          ],
+        },
+        primitive: { topology: 'triangle-list' },
+      });
+      if (this._destroyed) {
+        b.pipelineCompiler.release(diagPipe);
+        b.shaderCompiler.release(diagFragModule);
+        return;
+      }
+      const diagGroup = await b.bindGroups.getOrCreate({
+        layout: diagLayout,
+        bindings: [{ binding: 0, resource: b.resources.get(diagBuf) }],
+      });
+      if (this._destroyed) {
+        b.bindGroups.release(diagGroup);
+        b.pipelineCompiler.release(diagPipe);
+        b.shaderCompiler.release(diagFragModule);
+        return;
+      }
+      this._diagFragModule = diagFragModule;
+      this._diagMarchPipe = diagPipe;
+      this._diagGroup = diagGroup;
+    })();
+    return this._diagPreparePromise;
   }
 }

@@ -82,7 +82,8 @@ export class UnrealSdrDisplayConsumer {
     encoder: GPUCommandEncoder,
     output: GPURenderPassColorAttachment['view'],
     alternate = false,
-    lightning = false
+    lightning = false,
+    timestampWrites?: GPURenderPassTimestampWrites
   ): void {
     const parameters = this._settings.parameters;
     // Within A/B/A, the last LUT encoded in this transaction outranks last
@@ -98,7 +99,7 @@ export class UnrealSdrDisplayConsumer {
       : alternate
         ? this._alternateOutput!
         : this._output!
-    ).encode(encoder, output, this._multiplier, this._ditherOffset);
+    ).encode(encoder, output, this._multiplier, this._ditherOffset, timestampWrites);
   }
   /**
    * @param submitted Actual original Backend accepted serial change, including after-submit observer failures.

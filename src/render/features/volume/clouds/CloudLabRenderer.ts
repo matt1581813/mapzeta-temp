@@ -488,20 +488,10 @@ export class LocalCloudRenderer {
         {
           binding: 9,
           visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: 'float', viewDimension: '2d' },
+          texture: { sampleType: 'float', viewDimension: '2d-array' },
         },
         {
           binding: 10,
-          visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: 'float', viewDimension: '3d' },
-        },
-        {
-          binding: 11,
-          visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: 'float', viewDimension: '2d' },
-        },
-        {
-          binding: 12,
           visibility: GPUShaderStage.FRAGMENT,
           texture: { sampleType: 'float', viewDimension: '3d' },
         },
@@ -679,8 +669,6 @@ export class LocalCloudRenderer {
         { binding: 8, resource: blueNoiseTex.createView() },
         { binding: 9, resource: field.columns },
         { binding: 10, resource: field.lighting },
-        { binding: 11, resource: field.columnsFar },
-        { binding: 12, resource: field.lightingFar },
         { binding: 14, resource: field.source },
         { binding: 15, resource: field.orders },
       ],

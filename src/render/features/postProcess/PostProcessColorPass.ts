@@ -131,7 +131,8 @@ export class PostProcessColorPass {
     changed: boolean,
     secondaryOutput?: GPUTextureView,
     tertiaryOutput?: GPURenderPassColorAttachment['view'],
-    fourthOutput?: GPUTextureView
+    fourthOutput?: GPUTextureView,
+    timestampWrites?: GPURenderPassTimestampWrites
   ): void {
     if (!this._ready || this._destroyed) {
       throw new Error(
@@ -165,6 +166,11 @@ export class PostProcessColorPass {
     if (this._fourth !== undefined) {
       this._fourth.view = fourthOutput;
     }
+    if (timestampWrites !== undefined) {
+      this._pass.timestampWrites = timestampWrites;
+    } else {
+      delete this._pass.timestampWrites;
+    }
     try {
       const pass = encoder.beginRenderPass(this._pass);
       try {
@@ -178,6 +184,7 @@ export class PostProcessColorPass {
         pass.end();
       }
     } finally {
+      delete this._pass.timestampWrites;
       this._attachment.view = undefined;
       if (this._secondary !== undefined) {
         this._secondary.view = undefined;

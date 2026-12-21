@@ -1,5 +1,10 @@
 import { HomogeneousVolumePass } from '../../volume/HomogeneousVolumePass.js';
 import { CloudHdrCompositePass } from '../../volume/clouds/CloudHdrCompositePass.js';
+import { CloudGpuTelemetry } from '../../volume/clouds/CloudGpuTelemetry.js';
+import type {
+  CloudDiagnosticCounterSample,
+  CloudGpuDiagnostics,
+} from '../../../../shared/volume/CloudDiagnostics.js';
 import type { HomogeneousVolumeConfiguration } from '../../../../shared/volume/HomogeneousVolume.js';
 import type { NaturalLightSnapshot } from '../../environment/lighting/NaturalLightingState.js';
 import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
@@ -94,6 +99,7 @@ export class HdrScenePasses {
   private _reconstruction: PreparedTemporalReconstruction | undefined;
   private _role: 0 | 1 = 0;
   private _raster: FrameView | undefined;
+  private _telemetry: CloudGpuTelemetry | undefined;
   /**
    * @private Retain only existing Scene owners and the captured native Cesium configuration.
    */
@@ -184,6 +190,36 @@ export class HdrScenePasses {
   invalidateTemporalLayer(reason: string): void {
     this._temporalLayer?.invalidate(reason);
   }
+  /** Non-blocking snapshot of recent same-frame GPU timestamps and latest diagnostic counters. */
+  cloudDiagnosticsSnapshot(): CloudGpuDiagnostics {
+    const b = this.options.backend;
+    const info = b.adapterInfo;
+    const layer = this._temporalLayer;
+    return {
+      timestampsSupported: b.timestampsSupported,
+      adapterVendor: info?.vendor ?? '',
+      adapterArchitecture: info?.architecture ?? '',
+      adapterDescription: info?.description ?? '',
+      internalWidth: layer?.internalWidth ?? this.options.source.width,
+      internalHeight: layer?.internalHeight ?? this.options.source.height,
+      outputWidth: this.options.source.width,
+      outputHeight: this.options.source.height,
+      cloudsEnabled: layer !== undefined,
+      aaMode: this.options.temporal !== undefined ? 'taa' : 'off',
+      hdrPipeline: this.settings.unreal ? 'unreal' : 'cesium',
+      hasHorizon: layer?.hasHorizon ?? (this.options.view?.outputs[0]?.horizon !== undefined),
+      latest: this._telemetry?.latest,
+      samples: this._telemetry?.getSamplesSnapshot() ?? [],
+      counters: layer?.getDiagnosticCounters?.(),
+    };
+  }
+  /** Request one non-blocking GPU atomic counter sample on the next accepted cloud march frame. */
+  requestCloudDiagnostics(): Promise<CloudDiagnosticCounterSample | undefined> {
+    if (this._temporalLayer?.requestDiagnosticSample === undefined) {
+      return Promise.resolve(undefined);
+    }
+    return this._temporalLayer.requestDiagnosticSample();
+  }
   /** Encode the prepared composite/display plan inside Backend's current effect/abort boundary.
    * Modification:Codex,2026-11-09;TAA writes its unchanged linear histories and final display in the same MRT pass.
    * @param encoder Existing sole Scene encoder.
@@ -222,6 +258,7 @@ export class HdrScenePasses {
         jitterUv: uv === undefined ? undefined : [uv[0]!, uv[1]!],
       });
     }
+    this._telemetry?.beginFrame(this.options.backend.frameSubmissionSerial);
     this.options.pipeline.beginFrame(
       this._role === 0 ? this._plan : this._alternatePlan,
       encoder,
@@ -230,6 +267,7 @@ export class HdrScenePasses {
     this._captured = true;
     try {
       this.options.pipeline.encode();
+      this._telemetry?.resolveInEncoder(encoder);
     } finally {
       this._presentation = undefined;
       this._viewFrame = undefined;
@@ -244,16 +282,20 @@ export class HdrScenePasses {
    */
   endFrame(accepted: boolean): void {
     if (!this._captured) {
+      this._telemetry?.settleFrame(false);
       this.options.temporal?.state.settleFrame(false);
       this._temporalLayer?.settleFrame(false);
       return;
     }
     this._captured = false;
+    this._telemetry?.settleFrame(accepted);
     this._unrealDisplay?.endFrame(accepted);
     this.options.pipeline.endFrame(accepted);
   }
   /** Retire consumers before their sampled parents/scratch; caller already settled the actual Scene frame. */
   destroy(): void {
+    this._telemetry?.destroy();
+    this._telemetry = undefined;
     this._unrealDisplay?.destroy();
     this._alternateDisplay?.destroy();
     this._display?.destroy();
@@ -301,13 +343,18 @@ export class HdrScenePasses {
     );
   };
   private readonly _encodeTemporalLayer = (encoder: GPUCommandEncoder): void => {
-    this._temporalLayer!.encode(encoder);
+    const layer = this._temporalLayer!;
+    const hasOverride =
+      layer.internalWidth !== undefined &&
+      layer.internalHeight !== undefined &&
+      (layer.internalWidth < this.options.source.width || layer.internalHeight < this.options.source.height);
+    layer.encode(encoder, this._telemetry?.claimLayerWrites(hasOverride));
   };
   private readonly _settleTemporalLayer = (accepted: boolean): void => {
     this._temporalLayer?.settleFrame(accepted);
   };
   private readonly _encodeLayerComposite = (encoder: GPUCommandEncoder): void => {
-    this._layerComposite!.encode(encoder, this._layerTarget!.view);
+    this._layerComposite!.encode(encoder, this._layerTarget!.view, this._telemetry?.claimCompositeWrites());
   };
   private readonly _encodeDisplay = (encoder: GPUCommandEncoder): void => {
     const temporal = this.options.temporal;
@@ -320,14 +367,16 @@ export class HdrScenePasses {
         temporal.state.flags
       );
     }
+    const displayTimestamps = this._telemetry?.claimDisplayWrites();
     if (this._unrealDisplay !== undefined) {
-      this._unrealDisplay.encode(encoder, this._presentation!, this._role === 1, false);
+      this._unrealDisplay.encode(encoder, this._presentation!, this._role === 1, false, displayTimestamps);
     } else {
       (this._role === 0 ? this._display! : this._alternateDisplay!).encode(
         encoder,
         this._presentation!,
         this._viewFrame?.values,
-        this.settings
+        this.settings,
+        displayTimestamps
       );
     }
   };
@@ -566,6 +615,9 @@ export class HdrScenePasses {
         this._alternateDisplay = new HdrDisplayConsumer(o.backend, alternate, o.signal, roles?.[1]);
         await this._alternateDisplay.prepare();
       }
+    }
+    if (o.backend.timestampsSupported) {
+      this._telemetry = new CloudGpuTelemetry(o.backend);
     }
   }
   private async _prepareCommonHdr(): Promise<void> {

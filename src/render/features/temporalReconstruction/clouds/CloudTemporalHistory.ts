@@ -1,12 +1,14 @@
 /**
- * Double-buffered independent temporal history + scratch march targets for volumetric clouds.
+ * Double-buffered independent temporal history + scratch march targets + optional full-res
+ * 3-state silhouette override target for volumetric clouds.
  *
- * Stores unexposed `SCENE_COLOR_SCALE` (`1 / 65536`) premultiplied radiance (`rgba32float`),
- * dominant cloud parcel distance in metres (`r32float`), and silhouette completeness (`rg8unorm`).
- * Flips read/write slots strictly on accepted `FrameTransaction` commits.
+ * Allocates history/march targets at internal resolution (`1280x720` High/Med, `960x540` Low,
+ * or 1x1 `reference`), using dynamic-scaled `rgba16float` (or FP32 for `reference`), `r32float`
+ * distance, and storage-compatible `rgba8unorm` completeness/cut-distance metadata.
  */
 
 import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
+import type { CloudQualityProfile } from '../../../../shared/volume/Clouds.js';
 import type { CloudMarchTargets } from '../../volume/clouds/CloudScenePass.js';
 
 export interface CloudTemporalHistoryFrame {
@@ -19,10 +21,16 @@ export interface CloudTemporalHistoryFrame {
 }
 
 export class CloudTemporalHistory {
+  readonly profile: CloudQualityProfile;
   readonly width: number;
   readonly height: number;
+  readonly outputWidth: number;
+  readonly outputHeight: number;
   readonly marchTargets: CloudMarchTargets;
   readonly frames: readonly [CloudTemporalHistoryFrame, CloudTemporalHistoryFrame];
+  /** Full-res 3-state silhouette override (`a=-2` Complete, `a=-1` Blocked, `a>=0` Partial); 1x1 dummy when 1:1. */
+  readonly overrideTexture: GPUTexture;
+  readonly overrideView: GPUTextureView;
 
   private readonly _backend: WebGPUBackend;
   private readonly _textures: GPUTexture[] = [];
@@ -30,10 +38,13 @@ export class CloudTemporalHistory {
   private _valid = false;
   private _destroyed = false;
 
-  constructor(backend: WebGPUBackend, width: number, height: number) {
+  constructor(backend: WebGPUBackend, profile: CloudQualityProfile) {
     this._backend = backend;
-    this.width = Math.max(1, Math.floor(width));
-    this.height = Math.max(1, Math.floor(height));
+    this.profile = profile;
+    this.width = profile.internalWidth;
+    this.height = profile.internalHeight;
+    this.outputWidth = profile.outputWidth;
+    this.outputHeight = profile.outputHeight;
     try {
       const march = this._allocSet('march');
       const frame0 = this._allocSet('history0');
@@ -44,6 +55,17 @@ export class CloudTemporalHistory {
         completeView: march.completeView,
       });
       this.frames = Object.freeze([frame0, frame1] as const);
+
+      const ovW = profile.decoupledResolution ? this.outputWidth : 1;
+      const ovH = profile.decoupledResolution ? this.outputHeight : 1;
+      this.overrideTexture = backend.createTextureResource({
+        label: 'MapZeta cloud silhouette override',
+        size: [ovW, ovH],
+        format: 'rgba16float',
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      });
+      this._textures.push(this.overrideTexture);
+      this.overrideView = backend.createTextureView(this.overrideTexture, { dimension: '2d' });
     } catch (error) {
       this.destroy();
       throw error;
@@ -101,7 +123,7 @@ export class CloudTemporalHistory {
     const colorTexture = b.createTextureResource({
       label: `MapZeta cloud ${tag} color`,
       size: [this.width, this.height],
-      format: 'rgba32float',
+      format: this.profile.colorFormat,
       usage,
     });
     this._textures.push(colorTexture);
@@ -115,7 +137,7 @@ export class CloudTemporalHistory {
     const completeTexture = b.createTextureResource({
       label: `MapZeta cloud ${tag} complete`,
       size: [this.width, this.height],
-      format: 'rg8unorm',
+      format: this.profile.completeFormat,
       usage,
     });
     this._textures.push(completeTexture);

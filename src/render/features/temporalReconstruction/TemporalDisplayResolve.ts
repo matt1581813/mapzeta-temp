@@ -149,6 +149,7 @@ export function createTemporalDisplayOptions(
       ...display.sourceViews.slice(1),
       ...(temporal.cloud?.colors ?? []),
       ...(temporal.cloud?.complete ?? []),
+      ...(temporal.cloud !== undefined ? [temporal.cloud.silhouetteOverride] : []),
     ],
   };
 }
@@ -195,7 +196,8 @@ function _compose(
     ? `@group(2) @binding(${kind === 'unreal' ? 7 : 5}) var cloudColor0:texture_2d<f32>;
 @group(2) @binding(${kind === 'unreal' ? 8 : 6}) var cloudColor1:texture_2d<f32>;
 @group(2) @binding(${kind === 'unreal' ? 9 : 7}) var cloudComplete0:texture_2d<f32>;
-@group(2) @binding(${kind === 'unreal' ? 10 : 8}) var cloudComplete1:texture_2d<f32>;\n`
+@group(2) @binding(${kind === 'unreal' ? 10 : 8}) var cloudComplete1:texture_2d<f32>;
+@group(2) @binding(${kind === 'unreal' ? 11 : 9}) var cloudOverride:texture_2d<f32>;\n`
     : '';
   return (
     notice +

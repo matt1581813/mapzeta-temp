@@ -173,6 +173,7 @@
       "tests/render/environment/NaturalCelestialState.test.ts",
       "tests/shared/HomogeneousVolume.test.ts",
       "tests/shared/volume/Clouds.test.ts",
+      "tests/shared/volume/CloudDiagnostics.test.ts",
       "tests/render/volume/clouds/CloudNoise.test.ts",
       "tests/render/volume/clouds/CloudFrameCoordinates.test.ts",
       "tests/render/temporalReconstruction/CloudTemporalPlugin.test.ts",

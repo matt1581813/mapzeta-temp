@@ -41,7 +41,10 @@ struct CloudSceneUniforms {
   rasterInverseProjection: mat4x4f,
   inverseViewRotation: mat4x4f,
   jitterFlags: vec4f,      // xy = jitterUv, z = orthographic (1/0), w = hasHorizon (1/0)
-  extra: vec4f,            // x = softDepthFadeM, yzw = reserved
+  extra: vec4f,            // x = softDepthFadeM, y = internalW, z = internalH, w = decoupled (1/0)
+  fieldShift: vec4f,       // xy = (currentWorldAnchor - frontWorldAnchor) m, zw = nearFadeStart/End (m)
+  fieldFarBounds: vec4f,   // xy = farFadeStart/End (m), zw = frontNearOrigin (grid texels)
+  fieldFarOrigin: vec4f,   // xy = frontFarOrigin (grid texels), zw = outputW, outputH
 };
 
 @group(0) @binding(0) var<uniform> lc: LocalCloudUniforms;
@@ -56,10 +59,14 @@ struct CloudSceneUniforms {
 @group(1) @binding(6) var lcDetailNoiseTex: texture_3d<f32>;
 @group(1) @binding(7) var lcCurlNoiseTex: texture_2d<f32>;
 @group(1) @binding(8) var lcBlueNoiseTex: texture_2d<f32>;
-@group(1) @binding(9) var lcColumns: texture_2d<f32>;
-@group(1) @binding(10) var lcLighting: texture_3d<f32>;
-@group(1) @binding(11) var lcColumnsFar: texture_2d<f32>;
-@group(1) @binding(12) var lcLightingFar: texture_3d<f32>;
+@group(1) @binding(9) var lcColumnsAtlas: texture_2d_array<f32>;
+@group(1) @binding(10) var lcLightingAtlas: texture_3d<f32>;
+
+fn lcActiveFieldShift() -> vec2f { return lcScene.fieldShift.xy; }
+fn lcActiveNearOrigin() -> vec2f { return lcScene.fieldFarBounds.zw; }
+fn lcActiveFarOrigin() -> vec2f { return lcScene.fieldFarOrigin.xy; }
+fn lcActiveNearFade() -> vec2f { return lcScene.fieldShift.zw; }
+fn lcActiveFarFade() -> vec2f { return lcScene.fieldFarBounds.xy; }
 
 fn lcPixelDir(fullPx: vec2f) -> vec3f {
   let ndc = vec2f(

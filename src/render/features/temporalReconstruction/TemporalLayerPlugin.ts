@@ -16,12 +16,16 @@ import type { AtmosphereViewFrame } from '../environment/atmosphere/AtmosphereVi
 import type { NaturalLightSnapshot } from '../environment/lighting/NaturalLightingState.js';
 import type { PostProcessStageContract } from '../postProcess/PostProcessStageContract.js';
 import type { PostProcessResource } from '../postProcess/PostProcessTypes.js';
+import type { CloudDiagnosticCounterSample } from '../../../shared/volume/CloudDiagnostics.js';
+import type { CloudPassTimestampWrites } from '../volume/clouds/CloudGpuTelemetry.js';
 
-/** Fixed double-buffered unexposed `SCENE_COLOR_SCALE` layer views shared by display/composite readers. */
+/** Fixed double-buffered unexposed layer views + optional full-res silhouette override shared by display/composite readers. */
 export interface TemporalLayerDisplayInput {
   readonly colors: readonly [GPUTextureView, GPUTextureView];
   readonly complete: readonly [GPUTextureView, GPUTextureView];
-  /** `[exposureMultiplier, writeIndex, 0, 0]`; updated in place without reallocating bindings. */
+  /** Full-res 3-state silhouette override (`a=-2` Complete, `a=-1` Blocked, `a>=0` Partial); 1x1 dummy when 1:1. */
+  readonly silhouetteOverride: GPUTextureView;
+  /** `[exposureScale, writeIndex, decoupledFlag, 0]`; updated in place without reallocating bindings. */
   readonly composition: Float64Array;
 }
 
@@ -55,10 +59,19 @@ export interface PreparedTemporalLayer {
   readonly displayInput: TemporalLayerDisplayInput;
   /** Update display exposure multiplier without invalidating unexposed temporal history. */
   setExposure(exposureMultiplier: number): void;
+  /** Current internal rendering extent owned by this layer (may be decoupled from display output). */
+  readonly internalWidth?: number;
+  readonly internalHeight?: number;
+  /** True when native AtmosphereViewRenderer high-quality horizonTexture is active. */
+  readonly hasHorizon?: boolean;
   /** Capture per-frame camera/atmosphere/light uniforms before encoding. */
   beginFrame(inputs: TemporalLayerFrameInputs): void;
   /** Encode this layer's independent generation and temporal resolve into Scene Worker's sole encoder. */
-  encode(encoder: GPUCommandEncoder): void;
+  encode(encoder: GPUCommandEncoder, timestamps?: CloudPassTimestampWrites): void;
+  /** Latest captured diagnostic hardware counters, if a diagnostic sample has been requested. */
+  getDiagnosticCounters?(): CloudDiagnosticCounterSample | undefined;
+  /** Request one non-blocking diagnostic counter capture on the next accepted frame. */
+  requestDiagnosticSample?(): Promise<CloudDiagnosticCounterSample | undefined>;
   /** Invalidate temporal history on camera cuts, light/content edits, or structural transitions. */
   invalidate(reason: string): void;
   /** Advance or discard history strictly after native `queue.submit` acceptance. */

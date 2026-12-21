@@ -16,6 +16,28 @@ export type CloudPresetId =
   | 'congestus'
   | 'overcast';
 
+/** Structural rendering quality tier for volumetric clouds (`reference` retains frozen v0.7.0 1x1 FP32 truth). */
+export type CloudQuality = 'reference' | 'high' | 'medium' | 'low';
+
+/** Immutable structural resource profile resolved once per (quality, outputExtent). */
+export interface CloudQualityProfile {
+  readonly quality: CloudQuality;
+  readonly internalWidth: number;
+  readonly internalHeight: number;
+  readonly outputWidth: number;
+  readonly outputHeight: number;
+  readonly decoupledResolution: boolean;
+  readonly colorFormat: 'rgba32float' | 'rgba16float';
+  readonly completeFormat: 'rgba8unorm';
+  readonly useDynamicStorageScale: boolean;
+  readonly fieldGridSize: number;
+  readonly fieldNearSlices: number;
+  readonly fieldFarSlices: number;
+  readonly fieldScatterPasses: number;
+  readonly fieldLightingChunks: number;
+  readonly fieldTimeSliced: boolean;
+}
+
 /** Pure visual & physical cloud parameters shared by public API and standalone lab. */
 export interface CloudParameters {
   /** Master cloud cover control in [0, 1] (~0.44 fair, ~0.66 cloud bank, ~0.88 overcast). */
@@ -66,12 +88,14 @@ export interface CloudParameters {
 export interface CloudOptions extends Partial<CloudParameters> {
   readonly enabled?: boolean;
   readonly preset?: CloudPresetId | undefined;
+  readonly quality?: CloudQuality | undefined;
 }
 
 /** Detached immutable cloud configuration stored on `EnvironmentConfigurationSnapshot`. */
 export interface CloudConfiguration extends CloudParameters {
   readonly enabled: boolean;
   readonly preset: CloudPresetId | undefined;
+  readonly quality: CloudQuality;
 }
 
 export const defaultCloudParameters: CloudParameters = Object.freeze({
@@ -101,6 +125,7 @@ export const defaultCloudParameters: CloudParameters = Object.freeze({
 export const defaultCloudConfiguration: CloudConfiguration = Object.freeze({
   enabled: false,
   preset: undefined,
+  quality: 'high' as CloudQuality,
   ...defaultCloudParameters,
 });
 
@@ -186,9 +211,11 @@ export const cloudPresets: Readonly<Record<CloudPresetId, Partial<CloudParameter
 });
 
 const presetNames = new Set<unknown>(Object.keys(cloudPresets));
+const qualityNames = new Set<unknown>(['reference', 'high', 'medium', 'low']);
 const cloudFields = new Set([
   'enabled',
   'preset',
+  'quality',
   'coverage',
   'weatherSeed',
   'frontStrength',
@@ -364,6 +391,13 @@ export function readCloudConfiguration(value: unknown): CloudConfiguration {
     }
     preset = raw.preset as CloudPresetId;
   }
+  let quality: CloudQuality = defaultCloudConfiguration.quality;
+  if (raw.quality !== undefined) {
+    if (!qualityNames.has(raw.quality)) {
+      throw new TypeError(`Unknown cloud quality "${String(raw.quality)}".`);
+    }
+    quality = raw.quality as CloudQuality;
+  }
   const base: CloudParameters =
     preset === undefined
       ? defaultCloudParameters
@@ -379,6 +413,7 @@ export function readCloudConfiguration(value: unknown): CloudConfiguration {
   return Object.freeze({
     enabled,
     preset,
+    quality,
     coverage: readBoundedNumber(raw.coverage, base.coverage, 0, 1, 'coverage'),
     weatherSeed: readBoundedNumber(raw.weatherSeed, base.weatherSeed, 0, 65535, 'weatherSeed', true),
     frontStrength: readBoundedNumber(raw.frontStrength, base.frontStrength, 0, 1, 'frontStrength'),
@@ -468,4 +503,97 @@ export function validateCloudPipeline(
   if (environment.volumes.length !== 0) {
     throw new TypeError('Clouds cannot yet compose simultaneously with homogeneous volumes.');
   }
+}
+
+/**
+ * Resolve immutable internal rendering dimensions, history format, and 3D field cache
+ * topology for a given `(quality, outputWidth, outputHeight)`. Never upscales beyond output size.
+ */
+export function resolveCloudQualityProfile(
+  quality: CloudQuality,
+  outputWidth: number,
+  outputHeight: number
+): CloudQualityProfile {
+  const outW = Math.max(1, Math.floor(outputWidth));
+  const outH = Math.max(1, Math.floor(outputHeight));
+  if (quality === 'reference') {
+    return Object.freeze({
+      quality,
+      internalWidth: outW,
+      internalHeight: outH,
+      outputWidth: outW,
+      outputHeight: outH,
+      decoupledResolution: false,
+      colorFormat: 'rgba32float',
+      completeFormat: 'rgba8unorm',
+      useDynamicStorageScale: false,
+      fieldGridSize: 256,
+      fieldNearSlices: 32,
+      fieldFarSlices: 24,
+      fieldScatterPasses: 3,
+      fieldLightingChunks: 1,
+      fieldTimeSliced: false,
+    });
+  }
+  const maxW = quality === 'low' ? 960 : 1280;
+  const maxH = quality === 'low' ? 540 : 720;
+  const scale = Math.min(1, maxW / outW, maxH / outH);
+  const internalWidth = scale >= 1 ? outW : Math.max(2, Math.round((outW * scale) / 2) * 2);
+  const internalHeight = scale >= 1 ? outH : Math.max(2, Math.round((outH * scale) / 2) * 2);
+  const decoupledResolution = internalWidth < outW || internalHeight < outH;
+  if (quality === 'high') {
+    return Object.freeze({
+      quality,
+      internalWidth,
+      internalHeight,
+      outputWidth: outW,
+      outputHeight: outH,
+      decoupledResolution,
+      colorFormat: 'rgba16float',
+      completeFormat: 'rgba8unorm',
+      useDynamicStorageScale: true,
+      fieldGridSize: 128,
+      fieldNearSlices: 20,
+      fieldFarSlices: 16,
+      fieldScatterPasses: 3,
+      fieldLightingChunks: 4,
+      fieldTimeSliced: true,
+    });
+  }
+  if (quality === 'medium') {
+    return Object.freeze({
+      quality,
+      internalWidth,
+      internalHeight,
+      outputWidth: outW,
+      outputHeight: outH,
+      decoupledResolution,
+      colorFormat: 'rgba16float',
+      completeFormat: 'rgba8unorm',
+      useDynamicStorageScale: true,
+      fieldGridSize: 128,
+      fieldNearSlices: 16,
+      fieldFarSlices: 12,
+      fieldScatterPasses: 3,
+      fieldLightingChunks: 4,
+      fieldTimeSliced: true,
+    });
+  }
+  return Object.freeze({
+    quality: 'low',
+    internalWidth,
+    internalHeight,
+    outputWidth: outW,
+    outputHeight: outH,
+    decoupledResolution,
+    colorFormat: 'rgba16float',
+    completeFormat: 'rgba8unorm',
+    useDynamicStorageScale: true,
+    fieldGridSize: 96,
+    fieldNearSlices: 16,
+    fieldFarSlices: 12,
+    fieldScatterPasses: 3,
+    fieldLightingChunks: 4,
+    fieldTimeSliced: true,
+  });
 }

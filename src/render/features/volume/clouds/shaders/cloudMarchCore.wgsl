@@ -20,21 +20,24 @@ fn lcPathTransmittanceRgb(dir: vec3f, distM: f32) -> vec3f {
 }
 
 // Bound the altitude over the portion of the ray inside this weather cell.
-// Radial height is convex, with second derivative at most 1 / planet radius.
+// Uses the published front generation's frozen world anchor and grid origin so
+// time-sliced cache updates never mis-cull clouds across grid snap boundaries.
 fn lcEmptyRun(p: vec3f, dir: vec3f, velocity: vec2f, lengthM: f32) -> f32 {
-  let en = lcHorizontal(p);
-  var rate = velocity / LC_PITCH;
-  var grid = lcGridOrigin(LC_PITCH) + en / LC_PITCH;
+  let en = lcHorizontal(p) + lcActiveFieldShift();
+  let nearPitch = lcNearPitch();
+  var rate = velocity / nearPitch;
+  var grid = lcActiveNearOrigin() + en / nearPitch;
   var bounds: vec2f;
-  if (all(grid >= vec2f(0.0)) && all(grid < vec2f(LC_GRID))) {
-    bounds = textureLoad(lcColumns, vec2i(grid), 0).yz;
+  if (all(grid >= vec2f(0.0)) && all(grid < vec2f(lcGridSize))) {
+    bounds = textureLoad(lcColumnsAtlas, vec2i(grid), 0, 0).yz;
   } else {
-    grid = lcGridOrigin(LC_FAR_PITCH) + en / LC_FAR_PITCH;
-    if (any(grid < vec2f(0.0)) || any(grid >= vec2f(LC_GRID))) {
+    let farPitch = lcFarPitch();
+    grid = lcActiveFarOrigin() + en / farPitch;
+    if (any(grid < vec2f(0.0)) || any(grid >= vec2f(lcGridSize))) {
       return 0.0;
     }
-    rate = velocity / LC_FAR_PITCH;
-    bounds = textureLoad(lcColumnsFar, vec2i(grid), 0).yz;
+    rate = velocity / farPitch;
+    bounds = textureLoad(lcColumnsAtlas, vec2i(grid), 1, 0).yz;
   }
   bounds *= lc.cloudGeom.y;
   let h = lcHeightAt(p) - lc.cloudGeom.x;
@@ -149,7 +152,7 @@ fn lcSolarPath(p: vec3f, sun: vec3f, rho: f32, foot: f32, reach: f32, sigma: f32
   if (end >= reach) { return vec2f(sigma * mass, firstTau); }
   let q = p + sun * end;
   let en = lcHorizontal(q);
-  let w = lcFieldWeights(en);
+  let w = lcSampleFieldWeights(en);
   var tail = 0.0;
   if (w.y < 1.0) {
     let edges = array<f32, 6>(353.0, 744.0, 1530.0, 3280.0, 7630.0, 18400.0);
@@ -165,7 +168,7 @@ fn lcSolarPath(p: vec3f, sun: vec3f, rho: f32, foot: f32, reach: f32, sigma: f32
   }
   if (w.y > 0.0) {
     let h = (lcHeightAt(q) - lc.cloudGeom.x) / lc.cloudGeom.y;
-    if (h > 0.0 && h < 1.0) { tail = mix(tail, lcReadLight(en, h, w.x).r, w.y); }
+    if (h > 0.0 && h < 1.0) { tail = mix(tail, lcSampleReadLight(en, h, w.x).r, w.y); }
   }
   return vec2f(sigma * mass + tail, firstTau);
 }
@@ -179,12 +182,12 @@ struct LcIrradiance {
 };
 
 fn lcCachedIrradiance(en: vec2f, h: f32, farGrid: bool) -> LcIrradiance {
-  let uv = lcAtlasUv(en, h, farGrid);
+  let uv = lcSampleAtlasUv(en, h, farGrid);
   let current = textureSampleLevel(lcSource, lcClampLinear, uv, 0.0);
   let sums = textureSampleLevel(lcOrders, lcClampLinear, uv, 0.0);
   let nearW = select(1.0, 0.0, farGrid);
-  let medium = lcReadLight(en, h, nearW);
-  let below = max(0.0, lcReadColumn(en, nearW).x - medium.y);
+  let medium = lcSampleReadLight(en, h, nearW);
+  let below = max(0.0, lcSampleReadColumn(en, nearW).x - medium.y);
   return LcIrradiance(vec3f(sums.gr, current.r), sums.ba, medium, below);
 }
 
@@ -195,13 +198,13 @@ fn lcBlendIrradiance(a: LcIrradiance, b: LcIrradiance, w: f32) -> LcIrradiance {
 
 fn lcIrradiance(p: vec3f, h: f32, up: vec3f, rho: f32, tau: f32, sigma: f32) -> LcIrradiance {
   let en = lcHorizontal(p);
-  let w = lcFieldWeights(en);
+  let w = lcSampleFieldWeights(en);
   var field: LcIrradiance;
   if (w.y < 1.0) {
     // Beyond 41.6 km close the angular mean locally with the two actual
     // half-column optical depths. Every extra collision costs another capture.
     let span = vec2f(1.0 - h, h) * lc.cloudGeom.y;
-    let foot = 0.44 * LC_FAR_PITCH / lc.cloudGeom.z;
+    let foot = 0.44 * lcFarPitch() / lc.cloudGeom.z;
     let r = vec2f(lcMacroAt(p + up * (0.5 * span.x), foot),
                   lcMacroAt(p - up * (0.5 * span.y), foot));
     let optical = sigma * span * (vec2f(0.25 * rho) + 0.75 * r);
@@ -361,10 +364,10 @@ fn lcRadiance(p: vec3f, rho: f32, foot: f32, view: vec3f, sun: vec3f,
   let c = z * (2.0 * lc.planet.x + z);
   let toBase = c / (sqrt(b * b + c) + b);
   let en = lcHorizontal(ground + sun * toBase);
-  let weights = lcFieldWeights(en);
+  let weights = lcSampleFieldWeights(en);
   var shade = tau;
   if (weights.y > 0.0) {
-    shade = mix(tau, lcReadLight(en, 0.02, weights.x).x, weights.y);
+    shade = mix(tau, lcSampleReadLight(en, 0.02, weights.x).x, weights.y);
   }
   // Diffuse irradiance returned by the ground never enters the direct glint path.
   let groundT = exp(-shade);

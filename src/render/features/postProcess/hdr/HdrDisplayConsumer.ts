@@ -91,7 +91,8 @@ export class HdrDisplayConsumer extends PostProcessColorPass {
     encoder: GPUCommandEncoder,
     output: GPURenderPassColorAttachment['view'],
     atmosphere?: HdrDisplayAtmosphere,
-    cesium?: CesiumHdrSettingsSnapshot
+    cesium?: CesiumHdrSettingsSnapshot,
+    timestampWrites?: GPURenderPassTimestampWrites
   ): void {
     const balance = atmosphere?.colorBalance ?? identityBalance;
     const contrast = atmosphere?.displayOptions[0] ?? 1;
@@ -131,7 +132,9 @@ export class HdrDisplayConsumer extends PostProcessColorPass {
       this._temporal?.output.color.view ?? output,
       changed || this._temporal !== undefined,
       this._temporal?.output.depth.view,
-      this._temporal === undefined ? undefined : output
+      this._temporal === undefined ? undefined : output,
+      undefined,
+      timestampWrites
     );
     if (changed) {
       this._cesium = cesium;

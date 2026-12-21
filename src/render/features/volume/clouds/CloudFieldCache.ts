@@ -4,26 +4,105 @@ import type { ShaderModuleHandle } from '../../../gpu/shaders/ShaderModuleHandle
 import type { PipelineHandle } from '../../../gpu/shaders/PipelineHandle.js';
 import type { BindGroupLayoutRecord } from '../../../gpu/shaders/BindGroupLayoutCache.js';
 import type { BindGroupRecord } from '../../../gpu/shaders/BindGroupCache.js';
+import type { CloudQualityProfile } from '../../../../shared/volume/Clouds.js';
 import fieldCode from './shaders/cloudFieldCache.wgsl';
 
-const GRID_SIZE = 256;
-const NEAR_SLICES = 32;
-const FAR_SLICES = 24;
-const SLICES = NEAR_SLICES + FAR_SLICES;
+const LAB_GRID_SIZE = 256;
+const LAB_NEAR_SLICES = 32;
+const LAB_FAR_SLICES = 24;
+const LAB_SLICES = LAB_NEAR_SLICES + LAB_FAR_SLICES;
+const MAX_DRIFT_BEFORE_BURST_METRES = 2500;
 
-/** Views are borrowed until destroy. Both order atlases store near slices before far slices. */
+function wgslFract(x: number): number {
+  return x - Math.floor(x);
+}
+
+/** Views borrowed until destroy. `columns` is a 2-layer 2D array (0=near, 1=far); `lighting/source/orders` are Z-packed 3D atlases. */
 export interface CloudFieldCache {
   readonly columns: GPUTextureView;
   readonly lighting: GPUTextureView;
-  readonly columnsFar: GPUTextureView;
-  readonly lightingFar: GPUTextureView;
   readonly source: GPUTextureView;
   readonly orders: GPUTextureView;
   encode(pass: GPUComputePassEncoder): void;
   destroy(): void;
 }
 
-/** Owns the two cascades and both transport pairs. Input textures and samplers remain renderer-owned. */
+/** Frozen Float64 build metadata for one completed `ManagedCloudFieldCache` generation. */
+export interface CloudFieldGenerationMeta {
+  readonly anchorWorldEastM: number;
+  readonly anchorWorldNorthM: number;
+  readonly nearOriginX: number;
+  readonly nearOriginY: number;
+  readonly farOriginX: number;
+  readonly farOriginY: number;
+  readonly gridSize: number;
+  readonly nearPitch: number;
+  readonly farPitch: number;
+  readonly generationSerial: number;
+}
+
+/** Per-frame input describing current cloud world anchor and whether a full burst rebuild is required. */
+export interface CloudFieldFrameCapture {
+  readonly cloudUniforms: Float32Array;
+  readonly anchorWorldEastM: number;
+  readonly anchorWorldNorthM: number;
+  readonly forceBurst: boolean;
+}
+
+/** One complete readable generation of the merged two-cascade volumetric cloud field cache. */
+export interface CloudFieldGenerationViews {
+  readonly columns: GPUTextureView;
+  readonly lighting: GPUTextureView;
+  readonly source: GPUTextureView;
+  readonly orders: GPUTextureView;
+}
+
+/**
+ * Scene Worker managed two-cascade field cache supporting both single-frame `reference` builds
+ * and dependency-ordered, Z-sliced, double-buffered time-sliced builds (`high`/`medium`/`low`).
+ */
+export interface ManagedCloudFieldCache {
+  readonly generations: readonly [CloudFieldGenerationViews, CloudFieldGenerationViews];
+  readonly gridSize: number;
+  readonly nearSlices: number;
+  readonly farSlices: number;
+  readonly activeFrontIndex: 0 | 1;
+  readonly frontMeta: CloudFieldGenerationMeta;
+  /** Prepare build slice or burst snapshot before encoding; never mutates committed front state. */
+  captureFrame(input: CloudFieldFrameCapture): void;
+  /** Encode either the current time-slice or a 1-frame burst rebuild into the active compute pass. */
+  encode(pass: GPUComputePassEncoder): void;
+  /** Advance slice cursor or atomically publish completed back generation strictly on accepted submit. */
+  settleFrame(accepted: boolean): void;
+  /** Force next frame to run a full burst rebuild (e.g. teleport, content edit, solar/lunar handover). */
+  invalidate(): void;
+  destroy(): void;
+}
+
+function buildGenerationMeta(
+  anchorWorldEastM: number,
+  anchorWorldNorthM: number,
+  gridSize: number,
+  generationSerial: number
+): CloudFieldGenerationMeta {
+  const nearPitch = 13000 / gridSize;
+  const farPitch = 84000 / gridSize;
+  const half = 0.5 * (gridSize - 1);
+  return {
+    anchorWorldEastM,
+    anchorWorldNorthM,
+    nearOriginX: half + wgslFract(anchorWorldEastM / nearPitch + 0.5),
+    nearOriginY: half + wgslFract(anchorWorldNorthM / nearPitch + 0.5),
+    farOriginX: half + wgslFract(anchorWorldEastM / farPitch + 0.5),
+    farOriginY: half + wgslFract(anchorWorldNorthM / farPitch + 0.5),
+    gridSize,
+    nearPitch,
+    farPitch,
+    generationSerial,
+  };
+}
+
+/** Standalone lab field cache using merged 2D-array columns and Z-atlas lighting. */
 export async function createCloudFieldCache(
   device: GPUDevice,
   prefix: string,
@@ -34,35 +113,53 @@ export async function createCloudFieldCache(
   weather: GPUTexture,
   detail: GPUTexture
 ): Promise<CloudFieldCache> {
-  const module = device.createShaderModule({ label: 'lcField', code: prefix + fieldCode });
+  const module = device.createShaderModule({ label: 'lcField', code: prefix + '\n' + fieldCode });
+  const constants = {
+    lcGridSize: LAB_GRID_SIZE,
+    lcNearCount: LAB_NEAR_SLICES,
+    lcFarCount: LAB_FAR_SLICES,
+  };
   const pipeline = (entryPoint: string): Promise<GPUComputePipeline> =>
-    device.createComputePipelineAsync({ label: entryPoint, layout: 'auto', compute: { module, entryPoint } });
+    device.createComputePipelineAsync({
+      label: entryPoint,
+      layout: 'auto',
+      compute: { module, entryPoint, constants },
+    });
   const [build, light, scatter] = await Promise.all([
     pipeline('lcBuildColumns'),
     pipeline('lcBuildLighting'),
     pipeline('lcScatter'),
   ]);
   const textures: GPUTexture[] = [];
-  const grid = (label: string, slices = 1): GPUTextureView => {
+  const makeColumns = (label: string): GPUTextureView => {
     const texture = device.createTexture({
       label,
-      size: [GRID_SIZE, GRID_SIZE, slices],
-      dimension: slices === 1 ? '2d' : '3d',
+      size: [LAB_GRID_SIZE, LAB_GRID_SIZE, 2],
+      dimension: '2d',
       format: 'rgba16float',
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
     });
     textures.push(texture);
-    return texture.createView();
+    return texture.createView({ dimension: '2d-array' });
   };
-  const columns = grid('lcColumns');
-  const columnsFar = grid('lcColumnsFar');
-  const profile = grid('lcProfile', NEAR_SLICES);
-  const lighting = grid('lcLighting', NEAR_SLICES);
-  const lightingFar = grid('lcLightingFar', FAR_SLICES);
-  const seed = grid('lcOddSource', SLICES);
-  const odd = grid('lcOddOrders', SLICES);
-  const source = grid('lcEvenSource', SLICES);
-  const orders = grid('lcEvenOrders', SLICES);
+  const makeVol = (label: string, slices: number): GPUTextureView => {
+    const texture = device.createTexture({
+      label,
+      size: [LAB_GRID_SIZE, LAB_GRID_SIZE, slices],
+      dimension: '3d',
+      format: 'rgba16float',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    textures.push(texture);
+    return texture.createView({ dimension: '3d' });
+  };
+  const columns = makeColumns('lcColumnsAtlas');
+  const profile = makeVol('lcProfile', LAB_NEAR_SLICES);
+  const lighting = makeVol('lcLightingAtlas', LAB_SLICES);
+  const seed = makeVol('lcOddSource', LAB_SLICES);
+  const odd = makeVol('lcOddOrders', LAB_SLICES);
+  const source = makeVol('lcEvenSource', LAB_SLICES);
+  const orders = makeVol('lcEvenOrders', LAB_SLICES);
 
   const params = { binding: 0, resource: { buffer: uniform } };
   const wrap = { binding: 1, resource: repeat };
@@ -87,37 +184,49 @@ export async function createCloudFieldCache(
   const first = step(build, [params, wrap], field, [
     { binding: 0, resource: columns },
     { binding: 1, resource: profile },
-    { binding: 3, resource: columnsFar },
   ], 1);
-  const oddOutputs = [{ binding: 5, resource: seed }, { binding: 6, resource: odd }];
-  const direct = step(light, [params, wrap, linear], [
-    ...field,
-    { binding: 9, resource: columns },
-    { binding: 11, resource: columnsFar },
-    { binding: 13, resource: profile },
-  ], [
-    { binding: 2, resource: lighting },
-    { binding: 4, resource: lightingFar },
-    ...oddOutputs,
-  ], SLICES);
-  const evenStep = step(scatter, [params, linear], [
-    { binding: 14, resource: seed },
-    { binding: 15, resource: odd },
-  ], [
-    { binding: 5, resource: source },
-    { binding: 6, resource: orders },
-  ], SLICES);
-  const oddStep = step(scatter, [params, linear], [
-    { binding: 14, resource: source },
-    { binding: 15, resource: orders },
-  ], oddOutputs, SLICES);
-  // Dispatch boundaries separate writes from filtered reads in the same compute pass.
+  const oddOutputs = [
+    { binding: 5, resource: seed },
+    { binding: 6, resource: odd },
+  ];
+  const direct = step(
+    light,
+    [params, wrap, linear],
+    [
+      ...field,
+      { binding: 9, resource: columns },
+      { binding: 13, resource: profile },
+    ],
+    [{ binding: 2, resource: lighting }, ...oddOutputs],
+    LAB_SLICES
+  );
+  const evenStep = step(
+    scatter,
+    [params, linear],
+    [
+      { binding: 14, resource: seed },
+      { binding: 15, resource: odd },
+    ],
+    [
+      { binding: 5, resource: source },
+      { binding: 6, resource: orders },
+    ],
+    LAB_SLICES
+  );
+  const oddStep = step(
+    scatter,
+    [params, linear],
+    [
+      { binding: 14, resource: source },
+      { binding: 15, resource: orders },
+    ],
+    oddOutputs,
+    LAB_SLICES
+  );
   const steps = [first, direct, evenStep, oddStep, evenStep];
   return {
     columns,
     lighting,
-    columnsFar,
-    lightingFar,
     source,
     orders,
     encode(pass) {
@@ -126,7 +235,7 @@ export async function createCloudFieldCache(
         pass.setBindGroup(0, stage.groups[0]!);
         pass.setBindGroup(1, stage.groups[1]!);
         pass.setBindGroup(2, stage.groups[2]!);
-        pass.dispatchWorkgroups(GRID_SIZE / 8, GRID_SIZE / 8, stage.slices);
+        pass.dispatchWorkgroups(LAB_GRID_SIZE / 8, LAB_GRID_SIZE / 8, stage.slices);
       }
     },
     destroy() {
@@ -139,24 +248,36 @@ export async function createCloudFieldCache(
 
 /**
  * WebGPUBackend & ShaderSystem managed two-cascade field cache for the main Scene Worker.
- * Uses explicit BindGroupLayouts (no layout:'auto'), tracked textures, and safe retirement.
+ * Uses merged 2D-array columns + Z-atlas lighting (freeing 2 sampled texture slots and 1 storage slot),
+ * explicit BindGroupLayouts, shared scratch buffers, and dependency-ordered Z-sliced double buffering.
  */
 export async function createManagedCloudFieldCache(
   backend: WebGPUBackend,
   prefix: string,
-  uniform: GPUBuffer,
+  profileConfig: CloudQualityProfile,
+  liveUniform: GPUBuffer,
   repeat: GPUSampler,
   clamp: GPUSampler,
   noiseView: GPUTextureView,
   weatherView: GPUTextureView,
   detailView: GPUTextureView,
   signal?: AbortSignal
-): Promise<CloudFieldCache> {
+): Promise<ManagedCloudFieldCache> {
   signal?.throwIfAborted();
+  const gridSize = profileConfig.fieldGridSize;
+  const nearSlices = profileConfig.fieldNearSlices;
+  const farSlices = profileConfig.fieldFarSlices;
+  const totalSlices = nearSlices + farSlices;
+  const lightingChunks = Math.max(1, profileConfig.fieldLightingChunks);
+  const timeSliced = profileConfig.fieldTimeSliced;
+  const workgroupsXY = gridSize / 8;
+  const chunkSlices = Math.ceil(totalSlices / lightingChunks);
+
   const textures: GPUTexture[] = [];
   const groups: BindGroupRecord[] = [];
   const pipelines: PipelineHandle<GPUComputePipeline>[] = [];
   let module: ShaderModuleHandle | undefined;
+  let buildUniformBuf: GPUBuffer | undefined;
 
   const cleanup = (): void => {
     for (const g of groups) {
@@ -178,14 +299,18 @@ export async function createManagedCloudFieldCache(
       for (const t of textures) {
         backend.releaseTextureResource(t);
       }
+      if (buildUniformBuf !== undefined) {
+        backend.releaseBufferResource(buildUniformBuf);
+      }
     }
     textures.length = 0;
+    buildUniformBuf = undefined;
   };
 
   try {
     const code = prefix + '\n' + fieldCode;
     const source = await createShaderSource({
-      id: 'mapzeta/clouds/fieldCache',
+      id: `mapzeta/clouds/fieldCache/g${gridSize}_n${nearSlices}_f${farSlices}`,
       stage: 'compute',
       code,
       entryPoints: ['lcBuildColumns', 'lcBuildLighting', 'lcScatter'],
@@ -207,10 +332,15 @@ export async function createManagedCloudFieldCache(
       visibility: CS,
       texture: { sampleType: 'float', viewDimension: '2d' },
     });
-    const stor2d = (binding: number): GPUBindGroupLayoutEntry => ({
+    const tex2dArray = (binding: number): GPUBindGroupLayoutEntry => ({
       binding,
       visibility: CS,
-      storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d' },
+      texture: { sampleType: 'float', viewDimension: '2d-array' },
+    });
+    const stor2dArray = (binding: number): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: CS,
+      storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d-array' },
     });
     const stor3d = (binding: number): GPUBindGroupLayoutEntry => ({
       binding,
@@ -233,18 +363,23 @@ export async function createManagedCloudFieldCache(
       backend.bindGroupLayouts.getOrCreate({ entries: [] }),
       backend.bindGroupLayouts.getOrCreate({ entries: [uboEntry, wrapEntry] }),
       backend.bindGroupLayouts.getOrCreate({ entries: [tex3d(4), tex2d(5), tex3d(6)] }),
-      backend.bindGroupLayouts.getOrCreate({ entries: [stor2d(0), stor3d(1), stor2d(3)] }),
+      backend.bindGroupLayouts.getOrCreate({ entries: [stor2dArray(0), stor3d(1)] }),
       backend.bindGroupLayouts.getOrCreate({ entries: [uboEntry, wrapEntry, clampEntry] }),
       backend.bindGroupLayouts.getOrCreate({
-        entries: [tex3d(4), tex2d(5), tex3d(6), tex2d(9), tex2d(11), tex3d(13)],
+        entries: [tex3d(4), tex2d(5), tex3d(6), tex2dArray(9), tex3d(13)],
       }),
-      backend.bindGroupLayouts.getOrCreate({ entries: [stor3d(2), stor3d(4), stor3d(5), stor3d(6)] }),
+      backend.bindGroupLayouts.getOrCreate({ entries: [stor3d(2), stor3d(5), stor3d(6)] }),
       backend.bindGroupLayouts.getOrCreate({ entries: [uboEntry, clampEntry] }),
       backend.bindGroupLayouts.getOrCreate({ entries: [tex3d(14), tex3d(15)] }),
       backend.bindGroupLayouts.getOrCreate({ entries: [stor3d(5), stor3d(6)] }),
     ]);
     signal?.throwIfAborted();
 
+    const constants = {
+      lcGridSize: gridSize,
+      lcNearCount: nearSlices,
+      lcFarCount: farSlices,
+    };
     const makePipe = async (
       entryPoint: string,
       layouts: readonly [BindGroupLayoutRecord, BindGroupLayoutRecord, BindGroupLayoutRecord]
@@ -252,7 +387,7 @@ export async function createManagedCloudFieldCache(
       const pl = await backend.pipelineLayouts.getOrCreate([layouts[0], layouts[1], layouts[2], emptyLayout]);
       const handle = await backend.pipelineCompiler.acquireCompute({
         layout: pl,
-        compute: { module: module!, entryPoint },
+        compute: { module: module!, entryPoint, constants },
       });
       pipelines.push(handle);
       return handle.pipeline!;
@@ -265,27 +400,54 @@ export async function createManagedCloudFieldCache(
     ]);
     signal?.throwIfAborted();
 
-    const grid = (label: string, slices = 1): GPUTextureView => {
+    const makeColumns = (label: string): GPUTextureView => {
       const texture = backend.createTextureResource({
         label,
-        size: [GRID_SIZE, GRID_SIZE, slices],
-        dimension: slices === 1 ? '2d' : '3d',
+        size: [gridSize, gridSize, 2],
+        dimension: '2d',
         format: 'rgba16float',
         usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
       });
       textures.push(texture);
-      return backend.createTextureView(texture, { dimension: slices === 1 ? '2d' : '3d' });
+      return backend.createTextureView(texture, { dimension: '2d-array' });
+    };
+    const makeVol = (label: string, slices: number): GPUTextureView => {
+      const texture = backend.createTextureResource({
+        label,
+        size: [gridSize, gridSize, slices],
+        dimension: '3d',
+        format: 'rgba16float',
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+      });
+      textures.push(texture);
+      return backend.createTextureView(texture, { dimension: '3d' });
     };
 
-    const columns = grid('MapZeta cloud columns near');
-    const columnsFar = grid('MapZeta cloud columns far');
-    const profile = grid('MapZeta cloud profile', NEAR_SLICES);
-    const lighting = grid('MapZeta cloud lighting near', NEAR_SLICES);
-    const lightingFar = grid('MapZeta cloud lighting far', FAR_SLICES);
-    const seed = grid('MapZeta cloud odd source', SLICES);
-    const odd = grid('MapZeta cloud odd orders', SLICES);
-    const sourceView = grid('MapZeta cloud even source', SLICES);
-    const orders = grid('MapZeta cloud even orders', SLICES);
+    // Shared scratch buffers (profile + odd ping-pong pair) never read directly by March.
+    const profileTex = makeVol('MapZeta cloud field profile', nearSlices);
+    const scratchSource = makeVol('MapZeta cloud field scratch source', totalSlices);
+    const scratchOrders = makeVol('MapZeta cloud field scratch orders', totalSlices);
+
+    const allocGen = (tag: string): CloudFieldGenerationViews => ({
+      columns: makeColumns(`MapZeta cloud field ${tag} columns`),
+      lighting: makeVol(`MapZeta cloud field ${tag} lighting`, totalSlices),
+      source: makeVol(`MapZeta cloud field ${tag} source`, totalSlices),
+      orders: makeVol(`MapZeta cloud field ${tag} orders`, totalSlices),
+    });
+
+    const gen0 = allocGen('gen0');
+    const gen1 = timeSliced ? allocGen('gen1') : gen0;
+    const generations: readonly [CloudFieldGenerationViews, CloudFieldGenerationViews] = [gen0, gen1];
+
+    // Time-sliced mode freezes F0 build uniforms in its own uniform buffer so live camera/wind edits never shear in-flight slices.
+    if (timeSliced) {
+      buildUniformBuf = backend.createBufferResource({
+        label: 'MapZeta cloud field frozen build uniforms',
+        size: 112 * 4,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+    }
+    const cacheUniformBuf = buildUniformBuf ?? liveUniform;
 
     const bind = async (
       layout: BindGroupLayoutRecord,
@@ -299,62 +461,242 @@ export async function createManagedCloudFieldCache(
       return rec.bindGroup!;
     };
 
-    const [
-      b0,
-      b1,
-      b2,
-      l0,
-      l1,
-      l2,
-      s0,
-      sEvenIn,
-      sEvenOut,
-      sOddIn,
-      sOddOut,
-    ] = await Promise.all([
-      bind(buildG0, [[0, uniform], [1, repeat]]),
-      bind(buildG1, [[4, noiseView], [5, weatherView], [6, detailView]]),
-      bind(buildG2, [[0, columns], [1, profile], [3, columnsFar]]),
-      bind(lightG0, [[0, uniform], [1, repeat], [2, clamp]]),
-      bind(lightG1, [
+    interface GenBindSet {
+      readonly buildOut: GPUBindGroup;
+      readonly lightIn: GPUBindGroup;
+      readonly lightOut: GPUBindGroup;
+      readonly scatterOut: GPUBindGroup;
+      readonly scatterBackIn: GPUBindGroup;
+    }
+
+    const bindGen = async (g: CloudFieldGenerationViews): Promise<GenBindSet> => {
+      const [buildOut, lightIn, lightOut, scatterOut, scatterBackIn] = await Promise.all([
+        bind(buildG2, [
+          [0, g.columns],
+          [1, profileTex],
+        ]),
+        bind(lightG1, [
+          [4, noiseView],
+          [5, weatherView],
+          [6, detailView],
+          [9, g.columns],
+          [13, profileTex],
+        ]),
+        bind(lightG2, [
+          [2, g.lighting],
+          [5, scratchSource],
+          [6, scratchOrders],
+        ]),
+        bind(scatterG2, [
+          [5, g.source],
+          [6, g.orders],
+        ]),
+        bind(scatterG1, [
+          [14, g.source],
+          [15, g.orders],
+        ]),
+      ]);
+      return { buildOut, lightIn, lightOut, scatterOut, scatterBackIn };
+    };
+
+    const [b0, b1, l0, s0, sScratchIn, sScratchOut, set0] = await Promise.all([
+      bind(buildG0, [
+        [0, cacheUniformBuf],
+        [1, repeat],
+      ]),
+      bind(buildG1, [
         [4, noiseView],
         [5, weatherView],
         [6, detailView],
-        [9, columns],
-        [11, columnsFar],
-        [13, profile],
       ]),
-      bind(lightG2, [[2, lighting], [4, lightingFar], [5, seed], [6, odd]]),
-      bind(scatterG0, [[0, uniform], [2, clamp]]),
-      bind(scatterG1, [[14, seed], [15, odd]]),
-      bind(scatterG2, [[5, sourceView], [6, orders]]),
-      bind(scatterG1, [[14, sourceView], [15, orders]]),
-      bind(scatterG2, [[5, seed], [6, odd]]),
+      bind(lightG0, [
+        [0, cacheUniformBuf],
+        [1, repeat],
+        [2, clamp],
+      ]),
+      bind(scatterG0, [
+        [0, cacheUniformBuf],
+        [2, clamp],
+      ]),
+      bind(scatterG1, [
+        [14, scratchSource],
+        [15, scratchOrders],
+      ]),
+      bind(scatterG2, [
+        [5, scratchSource],
+        [6, scratchOrders],
+      ]),
+      bindGen(gen0),
     ]);
+    const set1 = timeSliced ? await bindGen(gen1) : set0;
+    const genSets: readonly [GenBindSet, GenBindSet] = [set0, set1];
     signal?.throwIfAborted();
 
-    const stages = [
-      { pipe: buildPipe, groups: [b0, b1, b2] as const, slices: 1 },
-      { pipe: lightPipe, groups: [l0, l1, l2] as const, slices: SLICES },
-      { pipe: scatterPipe, groups: [s0, sEvenIn, sEvenOut] as const, slices: SLICES },
-      { pipe: scatterPipe, groups: [s0, sOddIn, sOddOut] as const, slices: SLICES },
-      { pipe: scatterPipe, groups: [s0, sEvenIn, sEvenOut] as const, slices: SLICES },
-    ];
+    const frozenCopy = new Float32Array(112);
+    const zOffsetWrite = new Float32Array(1);
+    const totalSliceSteps = 1 + lightingChunks + 3; // F0=columns, F1..Fk=lighting Z-chunks, Fk+1..Fk+3=scatter 1..3
+
+    let frontIdx: 0 | 1 = 0;
+    let frontValid = false;
+    let genSerial = 0;
+    let frontMeta: CloudFieldGenerationMeta = buildGenerationMeta(0, 0, gridSize, 0);
+    let backMeta: CloudFieldGenerationMeta = frontMeta;
+    let stepCursor = 0;
+    let burstStaged = false;
+    let burstMeta: CloudFieldGenerationMeta = frontMeta;
+    let sliceStaged = false;
+    let sliceTargetGen: 0 | 1 = 0;
+    let sliceStepIndex = 0;
+
+    const dispatchStage = (
+      pass: GPUComputePassEncoder,
+      pipe: GPUComputePipeline,
+      g0: GPUBindGroup,
+      g1: GPUBindGroup,
+      g2: GPUBindGroup,
+      slices: number
+    ): void => {
+      pass.setPipeline(pipe);
+      pass.setBindGroup(0, g0);
+      pass.setBindGroup(1, g1);
+      pass.setBindGroup(2, g2);
+      pass.dispatchWorkgroups(workgroupsXY, workgroupsXY, slices);
+    };
 
     return {
-      columns,
-      lighting,
-      columnsFar,
-      lightingFar,
-      source: sourceView,
-      orders,
-      encode(pass) {
-        for (const stage of stages) {
-          pass.setPipeline(stage.pipe);
-          pass.setBindGroup(0, stage.groups[0]);
-          pass.setBindGroup(1, stage.groups[1]);
-          pass.setBindGroup(2, stage.groups[2]);
-          pass.dispatchWorkgroups(GRID_SIZE / 8, GRID_SIZE / 8, stage.slices);
+      generations,
+      gridSize,
+      nearSlices,
+      farSlices,
+      get activeFrontIndex(): 0 | 1 {
+        return frontIdx;
+      },
+      get frontMeta(): CloudFieldGenerationMeta {
+        return burstStaged ? burstMeta : frontMeta;
+      },
+      invalidate(): void {
+        frontValid = false;
+        stepCursor = 0;
+      },
+      captureFrame(input: CloudFieldFrameCapture): void {
+        burstStaged = false;
+        sliceStaged = false;
+
+        if (!timeSliced) {
+          // Reference synchronous mode: liveUniform already has ozoneExtinction.w = 0, rebuild gen0 every frame.
+          frontIdx = 0;
+          frontMeta = buildGenerationMeta(
+            input.anchorWorldEastM,
+            input.anchorWorldNorthM,
+            gridSize,
+            genSerial + 1
+          );
+          burstStaged = true;
+          burstMeta = frontMeta;
+          return;
+        }
+
+        const driftM = frontValid
+          ? Math.hypot(
+              input.anchorWorldEastM - frontMeta.anchorWorldEastM,
+              input.anchorWorldNorthM - frontMeta.anchorWorldNorthM
+            )
+          : Infinity;
+        const needBurst = !frontValid || input.forceBurst || driftM > MAX_DRIFT_BEFORE_BURST_METRES;
+
+        if (needBurst) {
+          frozenCopy.set(input.cloudUniforms);
+          frozenCopy[63] = 0; // zOffset = 0 for full burst
+          backend.device.queue.writeBuffer(cacheUniformBuf, 0, frozenCopy);
+          burstMeta = buildGenerationMeta(
+            input.anchorWorldEastM,
+            input.anchorWorldNorthM,
+            gridSize,
+            genSerial + 1
+          );
+          // Synchronous burst writes directly into frontIdx before march; frontMeta getter exposes burstMeta until settleFrame.
+          burstStaged = true;
+          return;
+        }
+
+        // Steady-state Z-sliced double-buffered build into back = 1 - frontIdx.
+        const backIdx: 0 | 1 = frontIdx === 0 ? 1 : 0;
+        sliceTargetGen = backIdx;
+        sliceStepIndex = stepCursor;
+        if (stepCursor === 0) {
+          frozenCopy.set(input.cloudUniforms);
+          frozenCopy[63] = 0;
+          backend.device.queue.writeBuffer(cacheUniformBuf, 0, frozenCopy);
+          backMeta = buildGenerationMeta(
+            input.anchorWorldEastM,
+            input.anchorWorldNorthM,
+            gridSize,
+            genSerial + 1
+          );
+        } else if (stepCursor <= lightingChunks) {
+          const chunkIdx = stepCursor - 1;
+          zOffsetWrite[0] = chunkIdx * chunkSlices;
+          backend.device.queue.writeBuffer(cacheUniformBuf, 63 * 4, zOffsetWrite);
+        }
+        sliceStaged = true;
+      },
+      encode(pass: GPUComputePassEncoder): void {
+        if (burstStaged) {
+          const set = genSets[frontIdx];
+          dispatchStage(pass, buildPipe, b0, b1, set.buildOut, 1);
+          dispatchStage(pass, lightPipe, l0, set.lightIn, set.lightOut, totalSlices);
+          dispatchStage(pass, scatterPipe, s0, sScratchIn, set.scatterOut, totalSlices);
+          dispatchStage(pass, scatterPipe, s0, set.scatterBackIn, sScratchOut, totalSlices);
+          dispatchStage(pass, scatterPipe, s0, sScratchIn, set.scatterOut, totalSlices);
+          return;
+        }
+        if (!sliceStaged) {
+          return;
+        }
+        const set = genSets[sliceTargetGen];
+        if (sliceStepIndex === 0) {
+          dispatchStage(pass, buildPipe, b0, b1, set.buildOut, 1);
+        } else if (sliceStepIndex <= lightingChunks) {
+          const chunkIdx = sliceStepIndex - 1;
+          const zStart = chunkIdx * chunkSlices;
+          const count = Math.max(0, Math.min(chunkSlices, totalSlices - zStart));
+          if (count > 0) {
+            dispatchStage(pass, lightPipe, l0, set.lightIn, set.lightOut, count);
+          }
+        } else {
+          const scatterIdx = sliceStepIndex - lightingChunks - 1; // 0, 1, 2
+          if (scatterIdx === 0 || scatterIdx === 2) {
+            dispatchStage(pass, scatterPipe, s0, sScratchIn, set.scatterOut, totalSlices);
+          } else {
+            dispatchStage(pass, scatterPipe, s0, set.scatterBackIn, sScratchOut, totalSlices);
+          }
+        }
+      },
+      settleFrame(accepted: boolean): void {
+        const wasBurst = burstStaged;
+        const wasSlice = sliceStaged;
+        burstStaged = false;
+        sliceStaged = false;
+        if (!accepted) {
+          return;
+        }
+        if (wasBurst) {
+          frontValid = true;
+          genSerial = burstMeta.generationSerial;
+          frontMeta = burstMeta;
+          stepCursor = 0;
+          return;
+        }
+        if (wasSlice) {
+          if (stepCursor + 1 >= totalSliceSteps) {
+            // Atomically publish completed back generation as new front!
+            frontIdx = sliceTargetGen;
+            genSerial = backMeta.generationSerial;
+            frontMeta = backMeta;
+            stepCursor = 0;
+          } else {
+            stepCursor++;
+          }
         }
       },
       destroy: cleanup,

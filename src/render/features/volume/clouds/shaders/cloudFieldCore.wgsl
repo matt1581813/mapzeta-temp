@@ -66,58 +66,94 @@ fn lcToRefPos(relPos: vec3f, h: f32) -> vec3f {
 
 // Physical pitches stay fixed when the reference-space weather scale changes.
 // Snapping in advected world metres holds texel centres on the moving cloud field.
-const LC_GRID = 256.0;
-const LC_PITCH = 13000.0 / LC_GRID;
-const LC_FAR_PITCH = 84000.0 / LC_GRID;
+override lcGridSize: f32 = 256.0;
+override lcNearCount: i32 = 32;
+override lcFarCount: i32 = 24;
+
+fn lcNearPitch() -> f32 { return 13000.0 / lcGridSize; }
+fn lcFarPitch() -> f32 { return 84000.0 / lcGridSize; }
 
 fn lcGridOrigin(pitch: f32) -> vec2f {
   let anchor = (lc.cloudAnchor.xy + lc.cloudFlow.xz) * lc.cloudGeom.z;
-  return vec2f(0.5 * (LC_GRID - 1.0)) + fract(anchor / pitch + vec2f(0.5));
+  return vec2f(0.5 * (lcGridSize - 1.0)) + fract(anchor / pitch + vec2f(0.5));
 }
 
 fn lcHorizontal(rel: vec3f) -> vec2f {
   return vec2f(dot(rel, lc.localEast.xyz), dot(rel, lc.localNorth.xyz));
 }
 
+fn lcGridUvAt(en: vec2f, pitch: f32, origin: vec2f) -> vec2f {
+  return (origin + en / pitch) / lcGridSize;
+}
+
 fn lcGridUv(en: vec2f, pitch: f32) -> vec2f {
-  return (lcGridOrigin(pitch) + en / pitch) / LC_GRID;
+  return lcGridUvAt(en, pitch, lcGridOrigin(pitch));
 }
 
 // Fade before the last filter footprint, including the moving grid's half-cell snap.
+// Used inside CloudFieldCache compute build shaders (zero drift from own frozen snapshot).
 fn lcFieldWeights(en: vec2f) -> vec2f {
   let r = max(abs(en.x), abs(en.y));
-  return vec2f(1.0) - smoothstep(vec2f(5000.0, 39500.0), vec2f(6430.0, 41600.0), vec2f(r));
+  let nearEnd = 6500.0 - lcNearPitch();
+  let farEnd = 42000.0 - lcFarPitch();
+  return vec2f(1.0) - smoothstep(vec2f(5000.0, 39500.0), vec2f(nearEnd, farEnd), vec2f(r));
 }
 
-fn lcReadColumn(en: vec2f, nearW: f32) -> vec4f {
+// Snapshot-addressed cascade weights for CloudSceneMarch reading a published front generation.
+fn lcSampleFieldWeights(en: vec2f) -> vec2f {
+  let shifted = en + lcActiveFieldShift();
+  let r = max(abs(shifted.x), abs(shifted.y));
+  let nf = lcActiveNearFade();
+  let ff = lcActiveFarFade();
+  return vec2f(1.0) - smoothstep(vec2f(nf.x, ff.x), vec2f(nf.y, ff.y), vec2f(r));
+}
+
+fn lcAtlasUvAt(en: vec2f, h: f32, farGrid: bool, origin: vec2f) -> vec3f {
+  let pitch = select(lcNearPitch(), lcFarPitch(), farGrid);
+  let n = f32(select(lcNearCount, lcFarCount, farGrid));
+  let first = select(0.0, f32(lcNearCount), farGrid);
+  let z = first + clamp(h * n, 0.5, n - 0.5);
+  return vec3f(lcGridUvAt(en, pitch, origin), z / f32(lcNearCount + lcFarCount));
+}
+
+fn lcAtlasUv(en: vec2f, h: f32, farGrid: bool) -> vec3f {
+  let pitch = select(lcNearPitch(), lcFarPitch(), farGrid);
+  return lcAtlasUvAt(en, h, farGrid, lcGridOrigin(pitch));
+}
+
+fn lcSampleAtlasUv(en: vec2f, h: f32, farGrid: bool) -> vec3f {
+  let shifted = en + lcActiveFieldShift();
+  let origin = select(lcActiveNearOrigin(), lcActiveFarOrigin(), farGrid);
+  return lcAtlasUvAt(shifted, h, farGrid, origin);
+}
+
+fn lcSampleReadColumn(en: vec2f, nearW: f32) -> vec4f {
+  let shifted = en + lcActiveFieldShift();
   var value = vec4f(0.0);
   if (nearW < 1.0) {
-    value = textureSampleLevel(lcColumnsFar, lcClampLinear, lcGridUv(en, LC_FAR_PITCH), 0.0);
+    let uv = lcGridUvAt(shifted, lcFarPitch(), lcActiveFarOrigin());
+    value = textureSampleLevel(lcColumnsAtlas, lcClampLinear, uv, 1, 0.0);
   }
   if (nearW > 0.0) {
-    let close = textureSampleLevel(lcColumns, lcClampLinear, lcGridUv(en, LC_PITCH), 0.0);
+    let uv = lcGridUvAt(shifted, lcNearPitch(), lcActiveNearOrigin());
+    let close = textureSampleLevel(lcColumnsAtlas, lcClampLinear, uv, 0, 0.0);
     value = mix(value, close, nearW);
   }
   return value;
 }
 
-fn lcReadLight(en: vec2f, h: f32, nearW: f32) -> vec4f {
+fn lcSampleReadLight(en: vec2f, h: f32, nearW: f32) -> vec4f {
   var value = vec4f(0.0);
   if (nearW < 1.0) {
-    let uv = lcGridUv(en, LC_FAR_PITCH);
-    value = textureSampleLevel(lcLightingFar, lcClampLinear, vec3f(uv, h), 0.0);
+    value = textureSampleLevel(lcLightingAtlas, lcClampLinear, lcSampleAtlasUv(en, h, true), 0.0);
   }
   if (nearW > 0.0) {
-    let uv = lcGridUv(en, LC_PITCH);
-    let close = textureSampleLevel(lcLighting, lcClampLinear, vec3f(uv, h), 0.0);
+    let close = textureSampleLevel(lcLightingAtlas, lcClampLinear, lcSampleAtlasUv(en, h, false), 0.0);
     value = mix(value, close, nearW);
   }
   return value;
 }
 
-// Packed order volumes use the same XY grids. Never filter across the Z seam.
-const LC_NEAR_COUNT = 32;
-const LC_FAR_COUNT = 24;
 fn lcAlbedo() -> f32 {
   return mix(0.995, 0.978, lc.cloudWeather.y);
 }
@@ -139,14 +175,6 @@ fn lcBoundaryTail(optical: vec2f, directT: vec2f) -> vec2f {
 
 @group(1) @binding(14) var lcSource: texture_3d<f32>;
 @group(1) @binding(15) var lcOrders: texture_3d<f32>;
-
-fn lcAtlasUv(en: vec2f, h: f32, farGrid: bool) -> vec3f {
-  let pitch = select(LC_PITCH, LC_FAR_PITCH, farGrid);
-  let n = f32(select(LC_NEAR_COUNT, LC_FAR_COUNT, farGrid));
-  let first = select(0.0, f32(LC_NEAR_COUNT), farGrid);
-  let z = first + clamp(h * n, 0.5, n - 0.5);
-  return vec3f(lcGridUv(en, pitch), z / f32(LC_NEAR_COUNT + LC_FAR_COUNT));
-}
 
 // Lower bound for the weather-cell envelope. Relief can only raise this floor.
 fn lcFloorH(b: f32) -> f32 {

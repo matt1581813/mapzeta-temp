@@ -71,7 +71,8 @@ export class UnrealSdrOutputPass extends PostProcessColorPass {
     encoder: GPUCommandEncoder,
     output: GPURenderPassColorAttachment['view'],
     multiplier: number,
-    ditherOffset: number
+    ditherOffset: number,
+    timestampWrites?: GPURenderPassTimestampWrites
   ): void {
     const exposure = this._values.exposure;
     const changed = !this._hasValues || exposure[0] !== multiplier || exposure[1] !== ditherOffset;
@@ -85,7 +86,9 @@ export class UnrealSdrOutputPass extends PostProcessColorPass {
       this._temporal?.output.color.view ?? output,
       changed || this._temporal !== undefined,
       this._temporal?.output.depth.view,
-      this._temporal === undefined ? undefined : output
+      this._temporal === undefined ? undefined : output,
+      undefined,
+      timestampWrites
     );
     this._hasValues = true;
   }

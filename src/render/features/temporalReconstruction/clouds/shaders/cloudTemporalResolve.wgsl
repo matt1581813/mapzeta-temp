@@ -14,7 +14,7 @@
 struct LcResolveOut {
   @location(0) resolved: vec4f,
   @location(1) resolvedDist: f32,
-  @location(2) resolvedComplete: vec2f,
+  @location(2) resolvedComplete: vec4f,
 };
 
 fn lcInArc(d: f32, seg: vec2f) -> bool {
@@ -30,7 +30,7 @@ fn lcAgreement(d: f32, expected: f32, alpha: f32, current: f32) -> f32 {
 @fragment
 fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
   let p = vec2i(pos.xy);
-  let marchComplete = textureLoad(lcMarchCompleteTex, p, 0).rg;
+  let marchComplete = textureLoad(lcMarchCompleteTex, p, 0);
   let d = textureLoad(lcMarchDistTex, p, 0).r;
   let clear = LcResolveOut(vec4f(0.0), -1.0, marchComplete);
   if (d <= 0.0) {

@@ -267,11 +267,13 @@ export class Viewer extends EventTarget {
   async inspect(options?: {
     readonly naniteDraws?: boolean;
     readonly naniteTextures?: boolean;
+    readonly cloudDiagnostics?: boolean;
   }): Promise<SceneSnapshot> {
     return this._bridge.request({
       type: 'inspect',
       ...(options?.naniteDraws ? { naniteDraws: true } : {}),
       ...(options?.naniteTextures ? { naniteTextures: true } : {}),
+      ...(options?.cloudDiagnostics ? { cloudDiagnostics: true } : {}),
     });
   }
 

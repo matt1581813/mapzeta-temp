@@ -115,6 +115,7 @@ import type {
   EarthOrientationSnapshot,
 } from '../astronomy/EarthOrientationConfiguration.js';
 import { readAntiAliasingState } from '../postProcess/AntiAliasingState.js';
+import { readCloudGpuDiagnostics, type CloudGpuDiagnostics } from '../volume/CloudDiagnostics.js';
 import type { AntiAliasingState } from '../postProcess/AntiAliasingState.js';
 import type { AntiAliasingSnapshot } from '../postProcess/AntiAliasingConfiguration.js';
 import {
@@ -177,7 +178,12 @@ export type SceneOperation =
   | { readonly type: 'configureAntiAliasing'; readonly configuration: AntiAliasingSnapshot }
   | { readonly type: 'resetAntiAliasingHistory' }
   | { readonly type: 'resize'; readonly width: number; readonly height: number; readonly pixelRatio?: number }
-  | { readonly type: 'inspect'; readonly naniteDraws?: boolean; readonly naniteTextures?: boolean }
+  | {
+      readonly type: 'inspect';
+      readonly naniteDraws?: boolean;
+      readonly naniteTextures?: boolean;
+      readonly cloudDiagnostics?: boolean;
+    }
   | { readonly type: 'configureNaniteSvt'; readonly options: NaniteSvtControlOptions }
   | { readonly type: 'destroy' }
   | { readonly type: 'configureRenderLoop'; readonly configuration: RenderLoopConfiguration }
@@ -389,6 +395,7 @@ export interface SceneSnapshot {
         readonly glassGpuComponents?: number;
         readonly fineErrors?: number;
         readonly fineError?: string;
+        readonly clouds?: CloudGpuDiagnostics;
       }
     | undefined;
 }
@@ -496,6 +503,9 @@ export function readSceneMessage(value: unknown): SceneMessage {
       }
       if (record.naniteTextures !== undefined && typeof record.naniteTextures !== 'boolean') {
         throw new TypeError('Invalid Nanite texture sample option');
+      }
+      if (record.cloudDiagnostics !== undefined && typeof record.cloudDiagnostics !== 'boolean') {
+        throw new TypeError('Invalid cloud diagnostics sample option');
       }
       break;
     case 'configureNaniteSvt':
@@ -1069,6 +1079,9 @@ function _readSnapshot(value: unknown): SceneSnapshot {
       if (gpu[name] !== undefined && !_taskCount(gpu[name])) {
         throw new TypeError('Invalid MZTT detail counters');
       }
+    }
+    if (gpu.clouds !== undefined) {
+      readCloudGpuDiagnostics(gpu.clouds);
     }
     if (gpu.naniteStreaming !== undefined) {
       const counters = _readRecord(gpu.naniteStreaming);

@@ -13,9 +13,11 @@ import type { CloudConfiguration } from '../../../../shared/volume/Clouds.js';
 import type { CapturedAtmosphereView } from '../../environment/atmosphere/AtmosphereView.js';
 import type { NaturalLightSnapshot } from '../../environment/lighting/NaturalLightingState.js';
 
+import type { CloudFieldGenerationMeta } from './CloudFieldCache.js';
+
 export const CLOUD_UNIFORM_FLOATS = 112;
 export const CLOUD_UNIFORM_BYTES = CLOUD_UNIFORM_FLOATS * 4;
-export const CLOUD_SCENE_UNIFORM_FLOATS = 40;
+export const CLOUD_SCENE_UNIFORM_FLOATS = 52;
 export const CLOUD_SCENE_UNIFORM_BYTES = CLOUD_SCENE_UNIFORM_FLOATS * 4;
 const TELEPORT_CUT_METRES = 50_000;
 const SCENE_RADIANCE_DIVISOR = 65536.0;
@@ -27,8 +29,13 @@ export interface CloudFrameCaptureInput {
   readonly light: NaturalLightSnapshot;
   readonly resolved: ResolvedAtmosphere;
   readonly configuration: CloudConfiguration;
+  /** Internal cloud march/history resolution. */
   readonly width: number;
   readonly height: number;
+  /** Full display/depth output resolution (defaults to width/height when 1:1). */
+  readonly outputWidth?: number;
+  readonly outputHeight?: number;
+  readonly useDynamicStorageScale?: boolean;
   readonly simTimeSec: number;
   readonly hasHorizon: boolean;
   readonly jitterUv?: readonly [number, number] | undefined;
@@ -96,6 +103,8 @@ export class CloudFrameCoordinates {
   private _committedWindEastM = 0;
   private _committedWindNorthM = 0;
   private _committedAltM = 0;
+  private _committedStorageDivisor = SCENE_RADIANCE_DIVISOR;
+  private _committedUsingSun = true;
   private _hasCommitted = false;
 
   private _stagedAnchorEastM = 0;
@@ -103,6 +112,9 @@ export class CloudFrameCoordinates {
   private _stagedWindEastM = 0;
   private _stagedWindNorthM = 0;
   private _stagedAltM = 0;
+  private _stagedStorageDivisor = SCENE_RADIANCE_DIVISOR;
+  private _stagedUsingSun = true;
+  private _stagedFieldBurst = true;
   private _frameIndex = 0;
   private _cutPending = true;
   private _cutReason = 'first-frame';
@@ -124,6 +136,24 @@ export class CloudFrameCoordinates {
     return this._stagedAnchorNorthM;
   }
 
+  get worldAnchorEastMetres(): number {
+    return this._stagedAnchorEastM + this._stagedWindEastM;
+  }
+
+  get worldAnchorNorthMetres(): number {
+    return this._stagedAnchorNorthM + this._stagedWindNorthM;
+  }
+
+  /** Active physical radiance divisor (`65536` for FP32 reference; illuminance-scaled for zero-banding FP16). */
+  get storageDivisor(): number {
+    return this._stagedStorageDivisor;
+  }
+
+  /** True when the current frame requires a synchronous 1-frame field cache burst rebuild. */
+  get fieldBurstNeeded(): boolean {
+    return this._stagedFieldBurst;
+  }
+
   /** Force temporal reset on next captured frame (e.g. camera cut, resize, or light/content change). */
   invalidate(reason: string): void {
     this._cutPending = true;
@@ -141,6 +171,9 @@ export class CloudFrameCoordinates {
       configuration,
       width,
       height,
+      outputWidth = width,
+      outputHeight = height,
+      useDynamicStorageScale = false,
       simTimeSec,
       hasHorizon,
       jitterUv,
@@ -267,6 +300,26 @@ export class CloudFrameCoordinates {
     const mz = light.moonDirection[2]!;
     const mLen = Math.hypot(mx, my, mz) || 1;
 
+    const sunX = sx / sLen;
+    const sunY = sy / sLen;
+    const sunZ = sz / sLen;
+    const sunMu = sunX * up[0] + sunY * up[1] + sunZ * up[2];
+    const effectiveSunLux =
+      sunMu < -0.18 && light.moonIlluminanceLux > 0 ? 0 : light.illuminanceLux;
+    const usingSun = effectiveSunLux > 0;
+    const activeLux = usingSun ? effectiveSunLux : light.moonIlluminanceLux;
+    const storageDivisor = useDynamicStorageScale
+      ? Math.max(0.01, Math.min(SCENE_RADIANCE_DIVISOR, activeLux * 0.25))
+      : SCENE_RADIANCE_DIVISOR;
+    if (this._hasCommitted && usingSun !== this._committedUsingSun) {
+      cut = true;
+      this._cutReason = 'light-handover';
+    }
+    this._stagedStorageDivisor = storageDivisor;
+    this._stagedUsingSun = usingSun;
+    this._stagedFieldBurst = cut || configuration !== this._lastConfiguration;
+    const historyScale = cut ? 1.0 : this._committedStorageDivisor / storageDivisor;
+
     const tangent = Math.sqrt(altitudeM * (2 * rBotM + altitudeM));
     const horizonCos = -tangent / (rBotM + altitudeM);
     const pixelPitch = (2 * tanHalfFovY) / Math.max(1, height);
@@ -304,8 +357,8 @@ export class CloudFrameCoordinates {
     d[28] = horizonCos;
     d[29] = tangent;
     d[30] = pixelPitch;
-    // Constant SCENE_COLOR_SCALE storage across frames -> historyScale is always 1.0 (zero EV history reset).
-    d[31] = 1.0;
+    // Physical storage scale ratio (EV100-independent; preserves exact history continuity across illuminance changes).
+    d[31] = historyScale;
 
     d[32] = cut ? this._curRight[0]! : this._committedRight[0]!;
     d[33] = cut ? this._curRight[1]! : this._committedRight[1]!;
@@ -335,22 +388,15 @@ export class CloudFrameCoordinates {
     d[56] = km.mieExtinction[0];
     d[57] = km.mieExtinction[1];
     d[58] = km.mieExtinction[2];
-    d[59] = SCENE_RADIANCE_DIVISOR;
+    d[59] = storageDivisor;
     d[60] = km.absorptionExtinction[0];
     d[61] = km.absorptionExtinction[1];
     d[62] = km.absorptionExtinction[2];
-    d[63] = 1.0;
+    d[63] = 0.0; // zOffset = 0 for synchronous builds; time-sliced builds overwrite in frozen uniform buffer
     d[64] = km.ozoneLowerHeight;
     d[65] = km.ozonePeakHeight;
     d[66] = km.ozoneUpperHeight;
     d[67] = 1.0;
-
-    const sunX = sx / sLen;
-    const sunY = sy / sLen;
-    const sunZ = sz / sLen;
-    const sunMu = sunX * up[0] + sunY * up[1] + sunZ * up[2];
-    const effectiveSunLux =
-      sunMu < -0.18 && light.moonIlluminanceLux > 0 ? 0 : light.illuminanceLux;
 
     d[68] = sunX;
     d[69] = sunY;
@@ -402,7 +448,7 @@ export class CloudFrameCoordinates {
       this._lastConfiguration = configuration;
     }
 
-    // Pack main-scene Reverse-Z depth & jitter uniforms (160 bytes).
+    // Pack main-scene Reverse-Z depth, decoupled dimensions, and jitter uniforms (208 bytes).
     const s = this.sceneUniforms;
     const rInvProj = rasterView.inverseProjection;
     const rInvView = rasterView.inverseViewMatrix;
@@ -418,9 +464,52 @@ export class CloudFrameCoordinates {
     s[34] = rasterView.depthConvention === 'reverse-z-finite-orthographic' ? 1 : 0;
     s[35] = hasHorizon ? 1 : 0;
     s[36] = 18.0; // soft near-surface terrain/building intersection fade (metres)
-    s[37] = 0;
-    s[38] = 0;
-    s[39] = 0;
+    s[37] = width;
+    s[38] = height;
+    s[39] = width < outputWidth || height < outputHeight ? 1 : 0;
+    // Default synchronous field snapshot bounds (overridden by packFieldSnapshot when managed cache is active).
+    const defaultNearPitch = 13000 / 256;
+    const defaultFarPitch = 84000 / 256;
+    const worldE = this._stagedAnchorEastM + this._stagedWindEastM;
+    const worldN = this._stagedAnchorNorthM + this._stagedWindNorthM;
+    const fract = (v: number): number => v - Math.floor(v);
+    s[40] = 0;
+    s[41] = 0;
+    s[42] = 5000;
+    s[43] = 6500 - defaultNearPitch;
+    s[44] = 39500;
+    s[45] = 42000 - defaultFarPitch;
+    s[46] = 127.5 + fract(worldE / defaultNearPitch + 0.5);
+    s[47] = 127.5 + fract(worldN / defaultNearPitch + 0.5);
+    s[48] = 127.5 + fract(worldE / defaultFarPitch + 0.5);
+    s[49] = 127.5 + fract(worldN / defaultFarPitch + 0.5);
+    s[50] = outputWidth;
+    s[51] = outputHeight;
+  }
+
+  /**
+   * Pack the published front field cache generation's frozen world-anchor drift and safe cascade
+   * fade radii in CPU Float64 so GPU lookups never mis-cull or shear across grid snap boundaries.
+   */
+  packFieldSnapshot(meta: CloudFieldGenerationMeta): void {
+    const s = this.sceneUniforms;
+    const shiftE = this.worldAnchorEastMetres - meta.anchorWorldEastM;
+    const shiftN = this.worldAnchorNorthMetres - meta.anchorWorldNorthM;
+    const driftMax = Math.max(Math.abs(shiftE), Math.abs(shiftN));
+    const nearEnd = Math.max(2000, 6500 - meta.nearPitch - driftMax);
+    const nearStart = Math.min(5000, Math.max(1000, nearEnd - 1400));
+    const farEnd = Math.max(12000, 42000 - meta.farPitch - driftMax);
+    const farStart = Math.min(39500, Math.max(6000, farEnd - 2400));
+    s[40] = shiftE;
+    s[41] = shiftN;
+    s[42] = nearStart;
+    s[43] = nearEnd;
+    s[44] = farStart;
+    s[45] = farEnd;
+    s[46] = meta.nearOriginX;
+    s[47] = meta.nearOriginY;
+    s[48] = meta.farOriginX;
+    s[49] = meta.farOriginY;
   }
 
   /** Settle frame transaction: advance committed predecessor ONLY on accepted native queue.submit. */
@@ -437,6 +526,8 @@ export class CloudFrameCoordinates {
     this._committedWindEastM = this._stagedWindEastM;
     this._committedWindNorthM = this._stagedWindNorthM;
     this._committedAltM = this._stagedAltM;
+    this._committedStorageDivisor = this._stagedStorageDivisor;
+    this._committedUsingSun = this._stagedUsingSun;
     this._hasCommitted = true;
     this._cutPending = false;
     this._frameIndex += 1;
