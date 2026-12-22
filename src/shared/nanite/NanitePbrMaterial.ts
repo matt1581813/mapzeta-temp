@@ -51,7 +51,10 @@ export interface NaniteSvtDiagnostics {
   readonly poolFormat: 'bc7-bc5' | 'rgba8';
   readonly sourceFormat: 'bc7-bc5' | 'rgba8' | 'ntc-decode';
   readonly poolSlotsUsed: number;
+  readonly poolSlotsAllocated: number;
   readonly poolSlotsMax: number;
+  readonly poolAtlasDim: number;
+  readonly tailLayers: number;
   readonly hotLockedSlots: number;
   readonly vtMipBias: number;
   readonly tiles4k: number;

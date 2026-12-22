@@ -37,11 +37,39 @@ export const SVT_TILE_BORDER = 4;
 export const SVT_TILE_PHYS = SVT_TILE_LOGIC + SVT_TILE_BORDER * 2; // 136 = 34 BC blocks
 const SVT_SLOTS_PER_ROW = 24;
 export const SVT_MAX_SLOTS = SVT_SLOTS_PER_ROW * SVT_SLOTS_PER_ROW; // 576 slots (~30.5 MiB BC7+BC7+BC5)
-export const SVT_ATLAS_DIM = SVT_SLOTS_PER_ROW * SVT_TILE_PHYS; // 3264
+export const SVT_ATLAS_DIM = SVT_SLOTS_PER_ROW * SVT_TILE_PHYS; // 3264 max ceiling
+const SVT_DUMMY_DIM = 4;
+const SVT_POOL_SIDE_TIERS = [0, 8, 12, 16, 24] as const;
+const SVT_SHRINK_HYSTERESIS_MS = 3500;
+const SVT_SHRINK_HEADROOM_RATIO = 0.72;
 const SVT_TILE_CHANNEL_BYTES = 34 * 34 * 16; // 18,496 B
 const SVT_TILE_PACKET_BYTES = SVT_TILE_CHANNEL_BYTES * 3; // 55,488 B
 const SVT_TAIL_DIM = 512;
 const SVT_TAIL_MIPS = 8; // 512 -> 4px
+
+function pickPoolSideForSlots(neededSlots: number): number {
+  if (neededSlots <= 0) {
+    return 0;
+  }
+  for (const side of SVT_POOL_SIDE_TIERS) {
+    if (side * side >= neededSlots) {
+      return side;
+    }
+  }
+  return SVT_SLOTS_PER_ROW;
+}
+
+function pickShrinkTargetSide(activeDemand: number): number {
+  if (activeDemand <= 0) {
+    return 0;
+  }
+  for (const side of SVT_POOL_SIDE_TIERS) {
+    if (side > 0 && activeDemand <= Math.floor(side * side * SVT_SHRINK_HEADROOM_RATIO)) {
+      return side;
+    }
+  }
+  return SVT_SLOTS_PER_ROW;
+}
 
 const SVT_FB_STRIDE = 1392; // 1024 (4K) + 256 (2K) + 64 (1K) + 32 (vis bitset) + 16 (GPU texel histogram)
 const SVT_FB_BYTES = NANITE_SVT_MAX_MATERIALS * SVT_FB_STRIDE * 4;
@@ -177,7 +205,17 @@ export class NaniteSvtBank {
   private readonly _materialsBySlot = new Map<number, SvtMaterialEntry>();
   private readonly _materialsBySvtIdx: (SvtMaterialEntry | undefined)[] = new Array(NANITE_SVT_MAX_MATERIALS);
 
-  private readonly _poolSlots: SvtSlotRecord[];
+  private _poolSlots: SvtSlotRecord[] = [];
+  private _poolSlotsPerRow = 0;
+  private _poolAtlasDim = SVT_DUMMY_DIM;
+  private _tailDim = SVT_DUMMY_DIM;
+  private _tailMipCount = 1;
+  private _tailLayers = 1;
+  private _lastWantedCount = 0;
+  private _lastFeedbackEncodedMs = 0;
+  private _shrinkEligibleSinceMs: number | undefined;
+  private _poolGrowCount = 0;
+  private _poolShrinkCount = 0;
   private readonly _inFlightKeys = new Set<string>();
   private readonly _queuedUploadKeys = new Set<string>();
   private readonly _pendingUploads: SvtPendingUpload[] = [];
@@ -235,7 +273,7 @@ export class NaniteSvtBank {
   private _uniformDirty = true;
   private _destroyed = false;
 
-  private readonly _resolveBindGroup: GPUBindGroup;
+  private _resolveBindGroup: GPUBindGroup;
 
   private constructor(
     private readonly _backend: WebGPUBackend,
@@ -247,12 +285,12 @@ export class NaniteSvtBank {
     private readonly _tailSampler: GPUSampler,
     private readonly _physSampler: GPUSampler,
     private readonly _pageTableTex: GPUTexture,
-    private readonly _physAlbedoTex: GPUTexture,
-    private readonly _physArmTex: GPUTexture,
-    private readonly _physNormalTex: GPUTexture,
-    private readonly _tailAlbedoTex: GPUTexture,
-    private readonly _tailArmTex: GPUTexture,
-    private readonly _tailNormalTex: GPUTexture,
+    private _physAlbedoTex: GPUTexture,
+    private _physArmTex: GPUTexture,
+    private _physNormalTex: GPUTexture,
+    private _tailAlbedoTex: GPUTexture,
+    private _tailArmTex: GPUTexture,
+    private _tailNormalTex: GPUTexture,
     feedbackBuffer: GPUBuffer,
     readbackBuffers: readonly GPUBuffer[]
   ) {
@@ -260,46 +298,7 @@ export class NaniteSvtBank {
     this._feedbackBuffer = feedbackBuffer;
     this._readbackBuffers = readbackBuffers;
 
-    this._poolSlots = new Array(SVT_MAX_SLOTS);
-    for (let i = 0; i < SVT_MAX_SLOTS; i++) {
-      this._poolSlots[i] = {
-        slotIndex: i,
-        slotX: i % SVT_SLOTS_PER_ROW,
-        slotY: Math.floor(i / SVT_SLOTS_PER_ROW),
-        key: undefined,
-        svtIdx: -1,
-        mip: -1,
-        tx: 0,
-        ty: 0,
-        lastUsedFrame: -1,
-      };
-    }
-
-    this._resolveBindGroup = this._backend.device.createBindGroup({
-      label: 'nanite svt resolve bind group',
-      layout: this.resolveBindGroupLayout.layout,
-      entries: [
-        { binding: 0, resource: { buffer: this._uniformBuffer, offset: 0, size: SVT_UNIFORM_BYTES } },
-        { binding: 1, resource: this._tailSampler },
-        { binding: 2, resource: this._physSampler },
-        {
-          binding: 3,
-          resource: this._pageTableTex.createView({
-            dimension: '2d-array',
-            baseMipLevel: 0,
-            mipLevelCount: 3,
-            baseArrayLayer: 0,
-            arrayLayerCount: NANITE_SVT_MAX_MATERIALS,
-          }),
-        },
-        { binding: 4, resource: this._physAlbedoTex.createView({ dimension: '2d' }) },
-        { binding: 5, resource: this._physArmTex.createView({ dimension: '2d' }) },
-        { binding: 6, resource: this._physNormalTex.createView({ dimension: '2d' }) },
-        { binding: 7, resource: this._tailAlbedoTex.createView({ dimension: '2d-array' }) },
-        { binding: 8, resource: this._tailArmTex.createView({ dimension: '2d-array' }) },
-        { binding: 9, resource: this._tailNormalTex.createView({ dimension: '2d-array' }) },
-      ],
-    });
+    this._resolveBindGroup = this._buildResolveBindGroup();
 
     this._writeHeaderUniform();
     this.flushUniforms();
@@ -385,45 +384,49 @@ export class NaniteSvtBank {
     });
 
     const physUsage = isBc
-      ? GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
-      : GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT;
+      ? GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC
+      : GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.COPY_DST |
+        GPUTextureUsage.COPY_SRC |
+        GPUTextureUsage.RENDER_ATTACHMENT;
+    // Start with 4x4 standby dummy pool and 4x4x1 tail placeholder (~0 MiB VRAM until tiles/materials arrive).
     const physAlbedoTex = device.createTexture({
-      label: `nanite svt phys pool albedo (${resolvedFormat})`,
-      size: { width: SVT_ATLAS_DIM, height: SVT_ATLAS_DIM, depthOrArrayLayers: 1 },
+      label: `nanite svt phys pool albedo (${resolvedFormat} standby)`,
+      size: { width: SVT_DUMMY_DIM, height: SVT_DUMMY_DIM, depthOrArrayLayers: 1 },
       format: isBc ? 'bc7-rgba-unorm-srgb' : 'rgba8unorm-srgb',
       usage: physUsage,
     });
     const physArmTex = device.createTexture({
-      label: `nanite svt phys pool arm (${resolvedFormat})`,
-      size: { width: SVT_ATLAS_DIM, height: SVT_ATLAS_DIM, depthOrArrayLayers: 1 },
+      label: `nanite svt phys pool arm (${resolvedFormat} standby)`,
+      size: { width: SVT_DUMMY_DIM, height: SVT_DUMMY_DIM, depthOrArrayLayers: 1 },
       format: isBc ? 'bc7-rgba-unorm' : 'rgba8unorm',
       usage: physUsage,
     });
     const physNormalTex = device.createTexture({
-      label: `nanite svt phys pool normal (${resolvedFormat})`,
-      size: { width: SVT_ATLAS_DIM, height: SVT_ATLAS_DIM, depthOrArrayLayers: 1 },
+      label: `nanite svt phys pool normal (${resolvedFormat} standby)`,
+      size: { width: SVT_DUMMY_DIM, height: SVT_DUMMY_DIM, depthOrArrayLayers: 1 },
       format: isBc ? 'bc5-rg-unorm' : 'rgba8unorm',
       usage: physUsage,
     });
 
     const tailAlbedoTex = device.createTexture({
-      label: `nanite svt tail albedo 512 (${resolvedFormat})`,
-      size: { width: SVT_TAIL_DIM, height: SVT_TAIL_DIM, depthOrArrayLayers: NANITE_SVT_MAX_MATERIALS },
-      mipLevelCount: SVT_TAIL_MIPS,
+      label: `nanite svt tail albedo (${resolvedFormat} standby)`,
+      size: { width: SVT_DUMMY_DIM, height: SVT_DUMMY_DIM, depthOrArrayLayers: 1 },
+      mipLevelCount: 1,
       format: isBc ? 'bc7-rgba-unorm-srgb' : 'rgba8unorm-srgb',
       usage: physUsage,
     });
     const tailArmTex = device.createTexture({
-      label: `nanite svt tail arm 512 (${resolvedFormat})`,
-      size: { width: SVT_TAIL_DIM, height: SVT_TAIL_DIM, depthOrArrayLayers: NANITE_SVT_MAX_MATERIALS },
-      mipLevelCount: SVT_TAIL_MIPS,
+      label: `nanite svt tail arm (${resolvedFormat} standby)`,
+      size: { width: SVT_DUMMY_DIM, height: SVT_DUMMY_DIM, depthOrArrayLayers: 1 },
+      mipLevelCount: 1,
       format: isBc ? 'bc7-rgba-unorm' : 'rgba8unorm',
       usage: physUsage,
     });
     const tailNormalTex = device.createTexture({
-      label: `nanite svt tail normal 512 (${resolvedFormat})`,
-      size: { width: SVT_TAIL_DIM, height: SVT_TAIL_DIM, depthOrArrayLayers: NANITE_SVT_MAX_MATERIALS },
-      mipLevelCount: SVT_TAIL_MIPS,
+      label: `nanite svt tail normal (${resolvedFormat} standby)`,
+      size: { width: SVT_DUMMY_DIM, height: SVT_DUMMY_DIM, depthOrArrayLayers: 1 },
+      mipLevelCount: 1,
       format: isBc ? 'bc5-rg-unorm' : 'rgba8unorm',
       usage: physUsage,
     });
@@ -464,6 +467,26 @@ export class NaniteSvtBank {
 
   get poolFormat(): NaniteSvtPoolFormat {
     return this._poolFormat;
+  }
+
+  get poolAtlasDimension(): number {
+    return this._poolAtlasDim;
+  }
+
+  get poolSlotsCapacity(): number {
+    return this._poolSlots.length;
+  }
+
+  get tailLayers(): number {
+    return this._tailLayers;
+  }
+
+  get poolGrowCount(): number {
+    return this._poolGrowCount;
+  }
+
+  get poolShrinkCount(): number {
+    return this._poolShrinkCount;
   }
 
   get tailAlbedoTex(): GPUTexture {
@@ -522,21 +545,25 @@ export class NaniteSvtBank {
   }
 
   get gpuBytes(): number {
-    if (this._materialsBySlot.size === 0) {
+    if (this._materialsBySlot.size === 0 && this._poolSlotsPerRow === 0 && this._tailDim <= SVT_DUMMY_DIM) {
       return 0;
     }
     const isBc = this._poolFormat === 'bc7-bc5';
-    const physPerTex = isBc
-      ? (SVT_ATLAS_DIM / 4) * (SVT_ATLAS_DIM / 4) * 16
-      : SVT_ATLAS_DIM * SVT_ATLAS_DIM * 4;
-    const activeMats = this._materialsBySlot.size;
+    const physPerTex =
+      this._poolSlotsPerRow > 0
+        ? isBc
+          ? (this._poolAtlasDim / 4) * (this._poolAtlasDim / 4) * 16
+          : this._poolAtlasDim * this._poolAtlasDim * 4
+        : isBc
+          ? 16
+          : SVT_DUMMY_DIM * SVT_DUMMY_DIM * 4;
     let tailPerLayer = 0;
-    for (let m = 0; m < SVT_TAIL_MIPS; m++) {
-      const d = Math.max(4, SVT_TAIL_DIM >> m);
+    for (let m = 0; m < this._tailMipCount; m++) {
+      const d = Math.max(4, this._tailDim >> m);
       tailPerLayer += isBc ? (d / 4) * (d / 4) * 16 : d * d * 4;
     }
-    const pageTableBytes = (32 * 32 + 16 * 16 + 8 * 8) * 4 * activeMats;
-    return physPerTex * 3 + tailPerLayer * activeMats * 3 + pageTableBytes;
+    const pageTableBytes = (32 * 32 + 16 * 16 + 8 * 8) * 4 * NANITE_SVT_MAX_MATERIALS;
+    return physPerTex * 3 + tailPerLayer * this._tailLayers * 3 + pageTableBytes;
   }
 
   setOptions(opts: { readonly heatmapOverlay?: boolean; readonly paused?: boolean }): void {
@@ -549,14 +576,8 @@ export class NaniteSvtBank {
     }
   }
 
-  /** Clear physical page pool tiles (re-triggers streaming from OPFS or network) while keeping 512px tails. */
+  /** Clear physical page pool tiles and shrink the pool back to standby (0 slots) while keeping 512px tails. */
   clearPhysicalPool(): void {
-    for (const s of this._poolSlots) {
-      s.key = undefined;
-      s.svtIdx = -1;
-      s.mip = -1;
-      s.lastUsedFrame = -1;
-    }
     this._clearPendingUploads();
     this._pendingNtcDecodes.length = 0;
     this._pendingNtcKeys.clear();
@@ -565,15 +586,21 @@ export class NaniteSvtBank {
     this._inFlightKeys.clear();
     this._vtMipBias = BASE_MIP_BIAS;
     this._hotLockedSlots = 0;
+    this._lastWantedCount = 0;
+    this._shrinkEligibleSinceMs = undefined;
     this._biasSettleSkipReadbacks = 0;
     this._lowPressureTicks = 0;
-    for (const entry of this._materialsBySlot.values()) {
-      entry.residentTiles.clear();
-      entry.ptDirty = true;
+    if (this._poolSlotsPerRow > 0) {
+      this._shrinkPhysicalPool(0);
+    } else {
+      for (const entry of this._materialsBySlot.values()) {
+        entry.residentTiles.clear();
+        entry.ptDirty = true;
+      }
+      this._rebuildDirtyPageTables();
+      this._writeHeaderUniform();
+      this.flushUniforms();
     }
-    this._rebuildDirtyPageTables();
-    this._writeHeaderUniform();
-    this.flushUniforms();
   }
 
   ensureFeedbackPipeline(): Promise<void> {
@@ -727,6 +754,10 @@ export class NaniteSvtBank {
     };
     this._materialsBySlot.set(params.slot, entry);
     this._materialsBySvtIdx[svtIdx] = entry;
+    const requiredTailLayers = Math.max(this._tailDim === SVT_TAIL_DIM ? this._tailLayers : 0, svtIdx + 1);
+    if (this._tailDim !== SVT_TAIL_DIM || requiredTailLayers > this._tailLayers) {
+      this._resizeTailArrays(SVT_TAIL_DIM, requiredTailLayers);
+    }
     this._writeMaterialUniform(entry);
     this._writeHeaderUniform();
     this._rebuildDirtyPageTables();
@@ -830,15 +861,51 @@ export class NaniteSvtBank {
       const base = SVT_UNIFORM_HEADER_WORDS + slot * SVT_MATERIAL_RECORD_WORDS;
       this._uniformUints.fill(0, base, base + SVT_MATERIAL_RECORD_WORDS);
     }
+    if (this._materialsBySlot.size === 0) {
+      this._lastWantedCount = 0;
+      this._shrinkEligibleSinceMs = undefined;
+      if (this._poolSlotsPerRow > 0 && this._stagedNtcDecodes.length === 0) {
+        this._shrinkPhysicalPool(0);
+      }
+      if (this._tailDim !== SVT_DUMMY_DIM || this._tailLayers !== 1) {
+        this._resizeTailArrays(SVT_DUMMY_DIM, 1);
+      }
+    } else {
+      let maxAliveIdx = -1;
+      for (let i = 0; i < NANITE_SVT_MAX_MATERIALS; i++) {
+        if (this._materialsBySvtIdx[i] !== undefined) {
+          maxAliveIdx = i;
+        }
+      }
+      const nextLayers = Math.max(1, maxAliveIdx + 1);
+      if (nextLayers < this._tailLayers) {
+        this._resizeTailArrays(SVT_TAIL_DIM, nextLayers);
+      }
+    }
     this._writeHeaderUniform();
     this.flushUniforms();
   }
 
-  /** Upload paced physical tiles + update page table before the deferred SVT resolve pass. */
-  pumpPhysicalUploads(): void {
-    if (this._destroyed || this._pendingUploads.length === 0) {
+  /** Upload paced physical tiles, grow/shrink the dynamic pool on demand, and update page tables before resolve. */
+  pumpPhysicalUploads(nowMs = performance.now()): void {
+    if (this._destroyed) {
       return;
     }
+    if (this._pendingUploads.length === 0) {
+      this._maybeShrinkPhysicalPool(nowMs);
+      return;
+    }
+    let incoming = 0;
+    const scanLimit = Math.min(this._pendingUploads.length, MAX_TILE_UPLOADS_PER_FRAME);
+    for (let i = 0; i < scanLimit; i++) {
+      const job = this._pendingUploads[i]!;
+      const entry = this._materialsBySvtIdx[job.svtIdx];
+      if (entry !== undefined && entry.alive && !entry.residentTiles.has(job.key)) {
+        incoming++;
+      }
+    }
+    this._ensureCapacityForIncoming(incoming);
+
     let uploaded = 0;
     const queue = this._backend.device.queue;
     const bytesPerRow = 34 * 16;
@@ -949,6 +1016,22 @@ export class NaniteSvtBank {
     if (this._destroyed || this._pendingNtcDecodes.length === 0) {
       return;
     }
+    // Grow physical pool BEFORE encoding any commands into `encoder` so no in-flight commands reference old textures.
+    let incoming = 0;
+    const scanLimit = Math.min(this._pendingNtcDecodes.length, MAX_NTC_TILES_PER_FRAME);
+    for (let i = 0; i < scanLimit; i++) {
+      const job = this._pendingNtcDecodes[i]!;
+      const entry = this._materialsBySvtIdx[job.svtIdx];
+      if (
+        entry !== undefined &&
+        entry.alive &&
+        entry.ntcGpu !== undefined &&
+        !entry.residentTiles.has(job.key)
+      ) {
+        incoming++;
+      }
+    }
+    this._ensureCapacityForIncoming(incoming);
     if (resetCursor) {
       decoder.resetFrameCursor();
     }
@@ -1057,6 +1140,7 @@ export class NaniteSvtBank {
 
     this._frameCounter++;
     this._feedbackEncodedThisFrame = true;
+    this._lastFeedbackEncodedMs = performance.now();
     this._writeHeaderUniform();
     this.flushUniforms();
     this._ensureFeedbackBindGroups(inputs);
@@ -1265,7 +1349,10 @@ export class NaniteSvtBank {
       poolFormat: this._poolFormat,
       sourceFormat,
       poolSlotsUsed: usedSlots,
+      poolSlotsAllocated: this._poolSlots.length,
       poolSlotsMax: SVT_MAX_SLOTS,
+      poolAtlasDim: this._poolAtlasDim,
+      tailLayers: this._tailLayers,
       hotLockedSlots: this._hotLockedSlots,
       vtMipBias: Number(this._vtMipBias.toFixed(2)),
       tiles4k: total4k,
@@ -1434,6 +1521,10 @@ export class NaniteSvtBank {
       }
     }
     this._hotLockedSlots = hotCount;
+    this._lastWantedCount = wanted.length;
+    if (pickShrinkTargetSide(Math.max(hotCount, wanted.length)) >= this._poolSlotsPerRow) {
+      this._shrinkEligibleSinceMs = undefined;
+    }
 
     const highWater = Math.floor(SVT_MAX_SLOTS * 0.8);
     const lowWater = Math.floor(SVT_MAX_SLOTS * 0.42);
@@ -1852,6 +1943,434 @@ export class NaniteSvtBank {
     }
   }
 
+  private _buildResolveBindGroup(): GPUBindGroup {
+    return this._backend.device.createBindGroup({
+      label: `nanite svt resolve bind group (${this._poolAtlasDim}x${this._tailLayers})`,
+      layout: this.resolveBindGroupLayout.layout,
+      entries: [
+        { binding: 0, resource: { buffer: this._uniformBuffer, offset: 0, size: SVT_UNIFORM_BYTES } },
+        { binding: 1, resource: this._tailSampler },
+        { binding: 2, resource: this._physSampler },
+        {
+          binding: 3,
+          resource: this._pageTableTex.createView({
+            dimension: '2d-array',
+            baseMipLevel: 0,
+            mipLevelCount: 3,
+            baseArrayLayer: 0,
+            arrayLayerCount: NANITE_SVT_MAX_MATERIALS,
+          }),
+        },
+        { binding: 4, resource: this._physAlbedoTex.createView({ dimension: '2d' }) },
+        { binding: 5, resource: this._physArmTex.createView({ dimension: '2d' }) },
+        { binding: 6, resource: this._physNormalTex.createView({ dimension: '2d' }) },
+        { binding: 7, resource: this._tailAlbedoTex.createView({ dimension: '2d-array' }) },
+        { binding: 8, resource: this._tailArmTex.createView({ dimension: '2d-array' }) },
+        { binding: 9, resource: this._tailNormalTex.createView({ dimension: '2d-array' }) },
+      ],
+    });
+  }
+
+  private _createPhysTextures(dim: number): {
+    readonly albedo: GPUTexture;
+    readonly arm: GPUTexture;
+    readonly normal: GPUTexture;
+  } {
+    const device = this._backend.device;
+    const isBc = this._poolFormat === 'bc7-bc5';
+    const usage = isBc
+      ? GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC
+      : GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.COPY_DST |
+        GPUTextureUsage.COPY_SRC |
+        GPUTextureUsage.RENDER_ATTACHMENT;
+    return {
+      albedo: device.createTexture({
+        label: `nanite svt phys pool albedo (${this._poolFormat} ${dim})`,
+        size: { width: dim, height: dim, depthOrArrayLayers: 1 },
+        format: isBc ? 'bc7-rgba-unorm-srgb' : 'rgba8unorm-srgb',
+        usage,
+      }),
+      arm: device.createTexture({
+        label: `nanite svt phys pool arm (${this._poolFormat} ${dim})`,
+        size: { width: dim, height: dim, depthOrArrayLayers: 1 },
+        format: isBc ? 'bc7-rgba-unorm' : 'rgba8unorm',
+        usage,
+      }),
+      normal: device.createTexture({
+        label: `nanite svt phys pool normal (${this._poolFormat} ${dim})`,
+        size: { width: dim, height: dim, depthOrArrayLayers: 1 },
+        format: isBc ? 'bc5-rg-unorm' : 'rgba8unorm',
+        usage,
+      }),
+    };
+  }
+
+  private _resizeTailArrays(nextDim: number, nextLayers: number): void {
+    const clampedLayers = Math.max(1, Math.min(NANITE_SVT_MAX_MATERIALS, nextLayers));
+    const nextMipCount = nextDim >= SVT_TAIL_DIM ? SVT_TAIL_MIPS : 1;
+    if (
+      nextDim === this._tailDim &&
+      clampedLayers === this._tailLayers &&
+      nextMipCount === this._tailMipCount
+    ) {
+      return;
+    }
+    const device = this._backend.device;
+    const isBc = this._poolFormat === 'bc7-bc5';
+    const usage = isBc
+      ? GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC
+      : GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.COPY_DST |
+        GPUTextureUsage.COPY_SRC |
+        GPUTextureUsage.RENDER_ATTACHMENT;
+
+    const nextAlbedo = device.createTexture({
+      label: `nanite svt tail albedo ${nextDim}x${clampedLayers} (${this._poolFormat})`,
+      size: { width: nextDim, height: nextDim, depthOrArrayLayers: clampedLayers },
+      mipLevelCount: nextMipCount,
+      format: isBc ? 'bc7-rgba-unorm-srgb' : 'rgba8unorm-srgb',
+      usage,
+    });
+    const nextArm = device.createTexture({
+      label: `nanite svt tail arm ${nextDim}x${clampedLayers} (${this._poolFormat})`,
+      size: { width: nextDim, height: nextDim, depthOrArrayLayers: clampedLayers },
+      mipLevelCount: nextMipCount,
+      format: isBc ? 'bc7-rgba-unorm' : 'rgba8unorm',
+      usage,
+    });
+    const nextNormal = device.createTexture({
+      label: `nanite svt tail normal ${nextDim}x${clampedLayers} (${this._poolFormat})`,
+      size: { width: nextDim, height: nextDim, depthOrArrayLayers: clampedLayers },
+      mipLevelCount: nextMipCount,
+      format: isBc ? 'bc5-rg-unorm' : 'rgba8unorm',
+      usage,
+    });
+
+    const oldAlbedo = this._tailAlbedoTex;
+    const oldArm = this._tailArmTex;
+    const oldNormal = this._tailNormalTex;
+    const copyLayers = Math.min(this._tailLayers, clampedLayers);
+    if (this._tailDim === nextDim && nextDim >= SVT_TAIL_DIM && copyLayers > 0) {
+      const enc = device.createCommandEncoder({
+        label: `nanite svt tail resize ${this._tailLayers} -> ${clampedLayers}`,
+      });
+      const copyMips = Math.min(this._tailMipCount, nextMipCount);
+      for (let m = 0; m < copyMips; m++) {
+        const d = Math.max(4, nextDim >> m);
+        const extent: GPUExtent3DStrict = { width: d, height: d, depthOrArrayLayers: copyLayers };
+        enc.copyTextureToTexture(
+          { texture: oldAlbedo, mipLevel: m, origin: { x: 0, y: 0, z: 0 } },
+          { texture: nextAlbedo, mipLevel: m, origin: { x: 0, y: 0, z: 0 } },
+          extent
+        );
+        enc.copyTextureToTexture(
+          { texture: oldArm, mipLevel: m, origin: { x: 0, y: 0, z: 0 } },
+          { texture: nextArm, mipLevel: m, origin: { x: 0, y: 0, z: 0 } },
+          extent
+        );
+        enc.copyTextureToTexture(
+          { texture: oldNormal, mipLevel: m, origin: { x: 0, y: 0, z: 0 } },
+          { texture: nextNormal, mipLevel: m, origin: { x: 0, y: 0, z: 0 } },
+          extent
+        );
+      }
+      device.queue.submit([enc.finish()]);
+    }
+
+    this._tailAlbedoTex = nextAlbedo;
+    this._tailArmTex = nextArm;
+    this._tailNormalTex = nextNormal;
+    this._tailDim = nextDim;
+    this._tailMipCount = nextMipCount;
+    this._tailLayers = clampedLayers;
+    this._resolveBindGroup = this._buildResolveBindGroup();
+
+    oldAlbedo.destroy();
+    oldArm.destroy();
+    oldNormal.destroy();
+  }
+
+  private _ensureCapacityForIncoming(incomingCount: number): void {
+    if (incomingCount <= 0 || this._poolSlotsPerRow >= SVT_SLOTS_PER_ROW) {
+      return;
+    }
+    const lockCutoff = this._frameCounter - ACTIVE_LOCK_FRAMES;
+    let freeSlots = 0;
+    let evictableSlots = 0;
+    for (const s of this._poolSlots) {
+      if (this._stagedNtcSlotIndices.has(s.slotIndex)) {
+        continue;
+      }
+      if (s.key === undefined) {
+        freeSlots++;
+      } else if (s.lastUsedFrame < lockCutoff) {
+        evictableSlots++;
+      }
+    }
+    if (freeSlots + evictableSlots >= incomingCount) {
+      return;
+    }
+    const hotCount = this._poolSlots.length - freeSlots - evictableSlots;
+    const neededSlots = Math.min(SVT_MAX_SLOTS, Math.max(hotCount + incomingCount, this._lastWantedCount));
+    const targetSide = pickPoolSideForSlots(neededSlots);
+    if (targetSide > this._poolSlotsPerRow) {
+      this._growPhysicalPool(targetSide);
+    }
+  }
+
+  private _growPhysicalPool(nextSide: number): void {
+    const clampedSide = Math.min(SVT_SLOTS_PER_ROW, nextSide);
+    if (clampedSide <= this._poolSlotsPerRow) {
+      return;
+    }
+    const oldSide = this._poolSlotsPerRow;
+    const oldAtlasDim = this._poolAtlasDim;
+    const nextAtlasDim = clampedSide * SVT_TILE_PHYS;
+    const nextTex = this._createPhysTextures(nextAtlasDim);
+
+    const oldAlbedo = this._physAlbedoTex;
+    const oldArm = this._physArmTex;
+    const oldNormal = this._physNormalTex;
+    if (oldSide > 0) {
+      // Existing slots keep identical (slotX, slotY) inside the top-left oldAtlasDim^2 sub-rect — 3 single copies!
+      const enc = this._backend.device.createCommandEncoder({
+        label: `nanite svt pool grow ${oldAtlasDim} -> ${nextAtlasDim}`,
+      });
+      const copyExtent: GPUExtent3DStrict = {
+        width: oldAtlasDim,
+        height: oldAtlasDim,
+        depthOrArrayLayers: 1,
+      };
+      enc.copyTextureToTexture(
+        { texture: oldAlbedo, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
+        { texture: nextTex.albedo, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
+        copyExtent
+      );
+      enc.copyTextureToTexture(
+        { texture: oldArm, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
+        { texture: nextTex.arm, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
+        copyExtent
+      );
+      enc.copyTextureToTexture(
+        { texture: oldNormal, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
+        { texture: nextTex.normal, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
+        copyExtent
+      );
+      this._backend.device.queue.submit([enc.finish()]);
+    }
+
+    // Append only the L-shaped expansion slots so existing slotIndex/slotX/slotY/pageTables remain unchanged.
+    for (let y = 0; y < clampedSide; y++) {
+      for (let x = 0; x < clampedSide; x++) {
+        if (x < oldSide && y < oldSide) {
+          continue;
+        }
+        this._poolSlots.push({
+          slotIndex: this._poolSlots.length,
+          slotX: x,
+          slotY: y,
+          key: undefined,
+          svtIdx: -1,
+          mip: -1,
+          tx: 0,
+          ty: 0,
+          lastUsedFrame: -1,
+        });
+      }
+    }
+
+    this._physAlbedoTex = nextTex.albedo;
+    this._physArmTex = nextTex.arm;
+    this._physNormalTex = nextTex.normal;
+    this._poolSlotsPerRow = clampedSide;
+    this._poolAtlasDim = nextAtlasDim;
+    this._shrinkEligibleSinceMs = undefined;
+    this._poolGrowCount++;
+    this._resolveBindGroup = this._buildResolveBindGroup();
+    this._writeHeaderUniform();
+    this.flushUniforms();
+
+    oldAlbedo.destroy();
+    oldArm.destroy();
+    oldNormal.destroy();
+  }
+
+  private _maybeShrinkPhysicalPool(nowMs: number): void {
+    if (
+      this._poolSlotsPerRow === 0 ||
+      this._activeFetches > 0 ||
+      this._pendingUploads.length > 0 ||
+      this._pendingNtcDecodes.length > 0 ||
+      this._stagedNtcDecodes.length > 0
+    ) {
+      this._shrinkEligibleSinceMs = undefined;
+      return;
+    }
+    const lockCutoff = this._frameCounter - ACTIVE_LOCK_FRAMES;
+    let hotCount = 0;
+    for (const s of this._poolSlots) {
+      if (s.key !== undefined && s.lastUsedFrame >= lockCutoff) {
+        hotCount++;
+      }
+    }
+    this._hotLockedSlots = hotCount;
+    const feedbackStale = this._lastFeedbackEncodedMs > 0 && nowMs - this._lastFeedbackEncodedMs > 1000;
+    const activeDemand = feedbackStale ? 0 : Math.max(hotCount, this._lastWantedCount);
+    const targetSide = pickShrinkTargetSide(activeDemand);
+    if (targetSide >= this._poolSlotsPerRow) {
+      this._shrinkEligibleSinceMs = undefined;
+      return;
+    }
+    if (this._shrinkEligibleSinceMs === undefined) {
+      this._shrinkEligibleSinceMs = nowMs;
+      return;
+    }
+    if (nowMs - this._shrinkEligibleSinceMs >= SVT_SHRINK_HYSTERESIS_MS) {
+      this._shrinkEligibleSinceMs = undefined;
+      this._shrinkPhysicalPool(targetSide);
+    }
+  }
+
+  private _shrinkPhysicalPool(nextSide: number): void {
+    if (nextSide >= this._poolSlotsPerRow || this._stagedNtcDecodes.length > 0) {
+      return;
+    }
+    const oldAlbedo = this._physAlbedoTex;
+    const oldArm = this._physArmTex;
+    const oldNormal = this._physNormalTex;
+
+    if (nextSide <= 0) {
+      for (const entry of this._materialsBySlot.values()) {
+        if (entry.residentTiles.size > 0) {
+          entry.residentTiles.clear();
+          entry.ptDirty = true;
+        }
+      }
+      const nextTex = this._createPhysTextures(SVT_DUMMY_DIM);
+      this._physAlbedoTex = nextTex.albedo;
+      this._physArmTex = nextTex.arm;
+      this._physNormalTex = nextTex.normal;
+      this._poolSlots = [];
+      this._poolSlotsPerRow = 0;
+      this._poolAtlasDim = SVT_DUMMY_DIM;
+      this._hotLockedSlots = 0;
+      this._poolShrinkCount++;
+      this._resolveBindGroup = this._buildResolveBindGroup();
+      this._rebuildDirtyPageTables();
+      this._writeHeaderUniform();
+      this.flushUniforms();
+      oldAlbedo.destroy();
+      oldArm.destroy();
+      oldNormal.destroy();
+      return;
+    }
+
+    const nextCap = nextSide * nextSide;
+    const occupied: SvtSlotRecord[] = [];
+    for (const s of this._poolSlots) {
+      if (s.key !== undefined) {
+        occupied.push(s);
+      }
+    }
+    // Keep the hottest tiles first; evict only cold tiles exceeding the target tier capacity.
+    occupied.sort((a, b) => b.lastUsedFrame - a.lastUsedFrame);
+    const kept = occupied.slice(0, nextCap);
+    for (let i = nextCap; i < occupied.length; i++) {
+      const evicted = occupied[i]!;
+      const mat = this._materialsBySvtIdx[evicted.svtIdx];
+      if (mat !== undefined && evicted.key !== undefined) {
+        mat.residentTiles.delete(evicted.key);
+        mat.ptDirty = true;
+      }
+    }
+
+    const nextAtlasDim = nextSide * SVT_TILE_PHYS;
+    const nextTex = this._createPhysTextures(nextAtlasDim);
+    const nextSlots: SvtSlotRecord[] = new Array(nextCap);
+    for (let i = 0; i < nextCap; i++) {
+      nextSlots[i] = {
+        slotIndex: i,
+        slotX: i % nextSide,
+        slotY: Math.floor(i / nextSide),
+        key: undefined,
+        svtIdx: -1,
+        mip: -1,
+        tx: 0,
+        ty: 0,
+        lastUsedFrame: -1,
+      };
+    }
+
+    if (kept.length > 0) {
+      const enc = this._backend.device.createCommandEncoder({
+        label: `nanite svt pool shrink ${this._poolAtlasDim} -> ${nextAtlasDim}`,
+      });
+      const tileExtent: GPUExtent3DStrict = {
+        width: SVT_TILE_PHYS,
+        height: SVT_TILE_PHYS,
+        depthOrArrayLayers: 1,
+      };
+      for (let i = 0; i < kept.length; i++) {
+        const src = kept[i]!;
+        const dst = nextSlots[i]!;
+        const srcOrigin: GPUOrigin3DDict = {
+          x: src.slotX * SVT_TILE_PHYS,
+          y: src.slotY * SVT_TILE_PHYS,
+          z: 0,
+        };
+        const dstOrigin: GPUOrigin3DDict = {
+          x: dst.slotX * SVT_TILE_PHYS,
+          y: dst.slotY * SVT_TILE_PHYS,
+          z: 0,
+        };
+        enc.copyTextureToTexture(
+          { texture: oldAlbedo, mipLevel: 0, origin: srcOrigin },
+          { texture: nextTex.albedo, mipLevel: 0, origin: dstOrigin },
+          tileExtent
+        );
+        enc.copyTextureToTexture(
+          { texture: oldArm, mipLevel: 0, origin: srcOrigin },
+          { texture: nextTex.arm, mipLevel: 0, origin: dstOrigin },
+          tileExtent
+        );
+        enc.copyTextureToTexture(
+          { texture: oldNormal, mipLevel: 0, origin: srcOrigin },
+          { texture: nextTex.normal, mipLevel: 0, origin: dstOrigin },
+          tileExtent
+        );
+        dst.key = src.key;
+        dst.svtIdx = src.svtIdx;
+        dst.mip = src.mip;
+        dst.tx = src.tx;
+        dst.ty = src.ty;
+        dst.lastUsedFrame = src.lastUsedFrame;
+        const mat = this._materialsBySvtIdx[dst.svtIdx];
+        if (mat !== undefined && dst.key !== undefined) {
+          mat.residentTiles.set(dst.key, dst.slotIndex);
+          mat.ptDirty = true;
+        }
+      }
+      this._backend.device.queue.submit([enc.finish()]);
+    }
+
+    this._physAlbedoTex = nextTex.albedo;
+    this._physArmTex = nextTex.arm;
+    this._physNormalTex = nextTex.normal;
+    this._poolSlots = nextSlots;
+    this._poolSlotsPerRow = nextSide;
+    this._poolAtlasDim = nextAtlasDim;
+    this._poolShrinkCount++;
+    this._resolveBindGroup = this._buildResolveBindGroup();
+    this._rebuildDirtyPageTables();
+    this._writeHeaderUniform();
+    this.flushUniforms();
+
+    oldAlbedo.destroy();
+    oldArm.destroy();
+    oldNormal.destroy();
+  }
+
   private _writeHeaderUniform(): void {
     this._uniformUints[0] = this._heatmapOverlay ? 1 : 0;
     this._uniformUints[1] = this._frameCounter >>> 0;
@@ -1859,7 +2378,7 @@ export class NaniteSvtBank {
     this._uniformUints[3] = 0;
 
     this._uniformFloats[4] = this._vtMipBias;
-    this._uniformFloats[5] = SVT_ATLAS_DIM;
+    this._uniformFloats[5] = this._poolAtlasDim;
     this._uniformFloats[6] = 4096;
     this._uniformFloats[7] = SVT_MAX_ANISO_LOG2;
     this._uniformDirty = true;

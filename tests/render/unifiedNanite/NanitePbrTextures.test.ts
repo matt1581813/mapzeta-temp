@@ -1174,7 +1174,8 @@ test('NaniteTextureBank & NaniteSvtBank prevent duplicate NTC cursor resets, unm
     firstResidentLatentMip: 255,
   };
 
-  // Fill ALL 576 physical slots with cold tiles so the incoming NTC tile MUST evict slot 0 (old tile [0,0]).
+  // Expand physical pool to ceiling (576 slots) and fill ALL slots so the incoming NTC tile MUST evict slot 0 (old tile [0,0]).
+  (svt as unknown as { _growPhysicalPool: (side: number) => void })._growPhysicalPool(24);
   svtInternals._frameCounter = 100;
   for (let i = 0; i < svtInternals._poolSlots.length; i++) {
     const s = svtInternals._poolSlots[i]!;
@@ -1259,5 +1260,247 @@ test('NaniteTextureBank & NaniteSvtBank prevent duplicate NTC cursor resets, unm
 
   (bank as unknown as { _ntcDecoder: unknown })._ntcDecoder = undefined;
   bank.releaseMaterial(svtHandle);
+  bank.destroy();
+});
+
+test('NaniteSvtBank dynamically grows and shrinks physical pool and tail layers with exact GPU VRAM accounting', async (t) => {
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 128 * 1024 * 1024, maximumBackings: 128 },
+    maxBufferSize: 128 * 1024 * 1024,
+  });
+  t.after(fixture.close);
+
+  let copyCount = 0;
+  let destroyedTextures = 0;
+  const origQueue = fixture.backend.device.queue;
+  const wrappedDevice = new Proxy(fixture.backend.device, {
+    get(target, prop) {
+      if (prop === 'createTexture') {
+        return (desc: GPUTextureDescriptor) =>
+          ({
+            label: desc.label ?? '',
+            width: typeof desc.size === 'object' && 'width' in desc.size ? desc.size.width : 1,
+            height: typeof desc.size === 'object' && 'height' in desc.size ? desc.size.height : 1,
+            mipLevelCount: desc.mipLevelCount ?? 1,
+            format: desc.format,
+            createView: () => ({}),
+            destroy: () => {
+              destroyedTextures++;
+            },
+          }) as unknown as GPUTexture;
+      }
+      if (prop === 'createSampler') {
+        return () => ({}) as unknown as GPUSampler;
+      }
+      if (prop === 'createCommandEncoder') {
+        return () => ({
+          copyTextureToTexture: () => {
+            copyCount++;
+          },
+          finish: () => ({}),
+        });
+      }
+      if (prop === 'queue') {
+        return {
+          ...origQueue,
+          writeBuffer: origQueue.writeBuffer.bind(origQueue),
+          writeTexture: () => {},
+          submit: () => {},
+        };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  });
+  const wrappedBackend = new Proxy(fixture.backend, {
+    get(target, prop) {
+      if (prop === 'device') {
+        return wrappedDevice;
+      }
+      if (prop === 'supportedTextureCompressions') {
+        return { bc: false, astc: false, etc2: false };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  }) as unknown as typeof fixture.backend;
+
+  const mockResources = {
+    fetch() {
+      return {
+        id: 1,
+        promise: Promise.resolve(new ArrayBuffer(0)),
+        cancel() {},
+        setPriority() {},
+      };
+    },
+  } as unknown as ResourceClient;
+
+  const bank = await NaniteTextureBank.create(wrappedBackend, mockResources);
+  const svt = await bank.ensureSvtBank('rgba8');
+
+  // 1. Standby empty SVT bank starts at 0 slots (4x4 dummy) and 0 reported VRAM.
+  assert.equal(svt.poolSlotsCapacity, 0);
+  assert.equal(svt.poolAtlasDimension, 4);
+  assert.equal(svt.tailLayers, 1);
+  assert.equal(svt.gpuBytes, 0);
+
+  // 2. Registering 5 materials allocates EXACTLY 5 tail layers (~20.0 MiB RGBA8) instead of 16 layers (~64 MiB),
+  //    while physical pool stays in standby (0 slots, ~0 MiB) until tiles are actually needed.
+  const handles = [];
+  for (let i = 0; i < 5; i++) {
+    handles.push(
+      await bank.registerMaterial({
+        name: `mat_${i}`,
+        svtEnabled: true,
+        svtImageTileUrlTemplate: `https://example.test/mat_${i}_{mip}_{tx}_{ty}.bin`,
+        preferCompressed: false,
+      })
+    );
+  }
+  assert.equal(svt.tailLayers, 5);
+  assert.equal(svt.poolSlotsCapacity, 0);
+  assert.equal(svt.poolAtlasDimension, 4);
+  const standbyMiB = svt.gpuBytes / (1024 * 1024);
+  assert.ok(
+    standbyMiB > 19.5 && standbyMiB < 21.0,
+    `Expected ~20.1 MiB tail-only standby, got ${standbyMiB.toFixed(2)}`
+  );
+
+  // 3. Incoming tiles grow physical pool on demand: 0 -> 64 (1088^2) -> 144 (1632^2) when hot slots exceed 64.
+  const svtInternals = svt as unknown as {
+    _materialsBySvtIdx: ({ residentTiles: Map<string, number>; ptMip0: Uint32Array } | undefined)[];
+    _poolSlots: {
+      slotIndex: number;
+      slotX: number;
+      slotY: number;
+      key: string | undefined;
+      svtIdx: number;
+      mip: number;
+      tx: number;
+      ty: number;
+      lastUsedFrame: number;
+    }[];
+    _pendingUploads: {
+      kind: 'bc';
+      svtIdx: number;
+      mip: number;
+      tx: number;
+      ty: number;
+      key: string;
+      data: Uint8Array;
+    }[];
+    _frameCounter: number;
+    _lastWantedCount: number;
+  };
+  const dummyTileData = new Uint8Array(34 * 34 * 16 * 3);
+  svtInternals._frameCounter = 10;
+  svtInternals._lastWantedCount = 12;
+  svtInternals._pendingUploads.push({
+    kind: 'bc',
+    svtIdx: 0,
+    mip: 0,
+    tx: 1,
+    ty: 2,
+    key: '0:0:1:2',
+    data: dummyTileData,
+  });
+  svt.pumpPhysicalUploads(1000);
+  assert.equal(svt.poolSlotsCapacity, 64, 'First tile batch should grow pool to Tier 1 (8x8 = 64 slots)');
+  assert.equal(svt.poolAtlasDimension, 8 * 136);
+  const tier1MiB = svt.gpuBytes / (1024 * 1024);
+  assert.ok(tier1MiB > 33.0 && tier1MiB < 35.0, `Expected ~33.6 MiB at Tier 1, got ${tier1MiB.toFixed(2)}`);
+
+  // Fill remaining 63 slots as hot-locked and push 1 more tile -> must grow cleanly to Tier 2 (12x12 = 144 slots)
+  // while preserving existing slot 0 coordinates via 3 single rect copies.
+  const mat0 = svtInternals._materialsBySvtIdx[0]!;
+  const origSlot0 = svtInternals._poolSlots[0]!;
+  const origX = origSlot0.slotX;
+  const origY = origSlot0.slotY;
+  for (let i = 1; i < 64; i++) {
+    const s = svtInternals._poolSlots[i]!;
+    s.key = `0:0:${i & 31}:${i >>> 5}`;
+    s.svtIdx = 0;
+    s.mip = 0;
+    s.tx = i & 31;
+    s.ty = i >>> 5;
+    s.lastUsedFrame = 10;
+    mat0.residentTiles.set(s.key, i);
+  }
+  copyCount = 0;
+  svtInternals._lastWantedCount = 70;
+  svtInternals._pendingUploads.push({
+    kind: 'bc',
+    svtIdx: 0,
+    mip: 0,
+    tx: 20,
+    ty: 20,
+    key: '0:0:20:20',
+    data: dummyTileData,
+  });
+  svt.pumpPhysicalUploads(1500);
+  assert.equal(svt.poolSlotsCapacity, 144, 'Hot-locked overflow must grow to Tier 2 (12x12 = 144 slots)');
+  assert.equal(svt.poolAtlasDimension, 12 * 136);
+  assert.equal(copyCount, 3, 'Pool grow must copy existing atlas in 3 single channel rect copies');
+  assert.equal(svtInternals._poolSlots[0]!.slotX, origX, 'Grow must preserve existing tile slotX');
+  assert.equal(svtInternals._poolSlots[0]!.slotY, origY, 'Grow must preserve existing tile slotY');
+
+  // 4. Hysteresis shrink: drop demand to 20 tiles (fits comfortably inside Tier 1: <= 46) -> compacts 144 -> 64.
+  copyCount = 0;
+  svtInternals._frameCounter = 60; // old frame=10 slots are now cold (> 32 frames)
+  for (let i = 0; i < 20; i++) {
+    svtInternals._poolSlots[i]!.lastUsedFrame = 60;
+  }
+  svtInternals._lastWantedCount = 20;
+  svt.pumpPhysicalUploads(2000); // starts hysteresis timer
+  assert.equal(svt.poolSlotsCapacity, 144, 'Must not shrink before hysteresis window elapses');
+  svt.pumpPhysicalUploads(5600); // 3600ms >= 3500ms hysteresis -> shrink to Tier 1!
+  assert.equal(svt.poolSlotsCapacity, 64, 'After hysteresis, pool must compact down to Tier 1 (64 slots)');
+  assert.equal(svt.poolAtlasDimension, 8 * 136);
+  assert.equal(mat0.residentTiles.size, 64, 'Compaction keeps the 64 hottest tiles');
+  assert.equal(copyCount, 64 * 3, 'Compaction must preserve all 64 kept tiles across 3 channels');
+
+  // 5. Pull far away (0 hot tiles, 0 wanted) -> after 3.5s hysteresis shrinks all the way back to standby (0 slots).
+  svtInternals._frameCounter = 120;
+  svtInternals._lastWantedCount = 0;
+  svt.pumpPhysicalUploads(6000);
+  assert.equal(svt.poolSlotsCapacity, 64);
+  svt.pumpPhysicalUploads(9600);
+  assert.equal(
+    svt.poolSlotsCapacity,
+    0,
+    'Zero demand after hysteresis must reclaim pool back to standby (0 slots)'
+  );
+  assert.equal(svt.poolAtlasDimension, 4);
+  assert.equal(mat0.residentTiles.size, 0);
+  assert.equal(svt.gpuBytes / (1024 * 1024) < 21.0, true);
+
+  // 6. clearPhysicalPool() immediately shrinks back to standby, and releasing all materials reclaims tail VRAM to 0.
+  svtInternals._lastWantedCount = 10;
+  svtInternals._pendingUploads.push({
+    kind: 'bc',
+    svtIdx: 0,
+    mip: 0,
+    tx: 3,
+    ty: 3,
+    key: '0:0:3:3',
+    data: dummyTileData,
+  });
+  svt.pumpPhysicalUploads(10000);
+  assert.equal(svt.poolSlotsCapacity, 64);
+  svt.clearPhysicalPool();
+  assert.equal(
+    svt.poolSlotsCapacity,
+    0,
+    'clearPhysicalPool must immediately reclaim physical pool to 0 slots'
+  );
+  assert.equal(svt.poolAtlasDimension, 4);
+
+  for (const h of handles) {
+    bank.releaseMaterial(h);
+  }
+  assert.equal(svt.tailLayers, 1);
+  assert.equal(svt.gpuBytes, 0, 'Releasing all SVT materials must reclaim tail & pool VRAM to 0');
+  assert.ok(destroyedTextures >= 12, 'Old pool & tail textures must be explicitly destroyed on resize');
   bank.destroy();
 });

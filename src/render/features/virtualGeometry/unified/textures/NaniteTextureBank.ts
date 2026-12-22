@@ -39,13 +39,7 @@ import {
   type NtcLatentMipData,
   type ParsedNtcHeader,
 } from './ntc/ntcReader.js';
-import {
-  NaniteSvtBank,
-  SVT_ATLAS_DIM,
-  SVT_MAX_SLOTS,
-  type NaniteSvtPoolFormat,
-  type NaniteSvtSourceFormat,
-} from './svt/NaniteSvtBank.js';
+import { NaniteSvtBank, type NaniteSvtPoolFormat, type NaniteSvtSourceFormat } from './svt/NaniteSvtBank.js';
 
 const STAGE_FRAGMENT = 2;
 const MATERIAL_RECORD_FLOATS = 16;
@@ -1037,7 +1031,7 @@ export class NaniteTextureBank {
     this._lastPumpMs = nowMs;
 
     if (this._svtBank !== undefined && this._svtCount > 0) {
-      this._svtBank.pumpPhysicalUploads();
+      this._svtBank.pumpPhysicalUploads(nowMs);
     }
 
     if (this._pendingResize !== undefined) {
@@ -1470,11 +1464,15 @@ export class NaniteTextureBank {
     return {
       activeMaterials: this._activeMaterialCount,
       arrayDimension: isSvt
-        ? SVT_ATLAS_DIM
+        ? this._svtBank!.poolAtlasDimension
         : isNtcSample
           ? this.ntcBank.latentDimension
           : this._arrayDimension,
-      arrayLayers: isSvt ? SVT_MAX_SLOTS : isNtcSample ? this.ntcBank.latentLayers : this._arrayLayers,
+      arrayLayers: isSvt
+        ? this._svtBank!.poolSlotsCapacity
+        : isNtcSample
+          ? this.ntcBank.latentLayers
+          : this._arrayLayers,
       compressionMode: isSvt
         ? 'svt'
         : isNtcSample
@@ -1494,8 +1492,8 @@ export class NaniteTextureBank {
       ),
       cachedHits: this._cachedHits + (isSvt ? this._svtBank!.cachedHits : 0),
       networkFetches: this._networkFetches + (isSvt ? this._svtBank!.networkFetches : 0),
-      promotionCount: this._promotionCount,
-      demotionCount: this._demotionCount,
+      promotionCount: this._promotionCount + (isSvt ? this._svtBank!.poolGrowCount : 0),
+      demotionCount: this._demotionCount + (isSvt ? this._svtBank!.poolShrinkCount : 0),
       activePromotions: this._activePromotions,
       materials,
       ...(svtDiag === undefined ? {} : { svt: svtDiag }),
@@ -1661,13 +1659,13 @@ export class NaniteTextureBank {
         }
         try {
           for (const d of decoded) {
-            const dstTex =
+            const getDstTex = (): GPUTexture =>
               d.channel === 'albedo'
                 ? svt.tailAlbedoTex
                 : d.channel === 'arm'
                   ? svt.tailArmTex
                   : svt.tailNormalTex;
-            await this._uploadBitmapWithMipmaps(dstTex, svtLayer, d.bitmap, signal, tailDim);
+            await this._uploadBitmapWithMipmaps(getDstTex, svtLayer, d.bitmap, signal, tailDim);
             if (d.channel === 'albedo') {
               entry.hasAlbedo = true;
             }
@@ -2392,20 +2390,21 @@ export class NaniteTextureBank {
   }
 
   private async _uploadBitmapWithMipmaps(
-    targetArray: GPUTexture,
+    targetArray: GPUTexture | (() => GPUTexture),
     layer: number,
     bitmap: ImageBitmap,
     signal: AbortSignal,
     targetDim = this._arrayDimension
   ): Promise<void> {
+    const initialTarget = typeof targetArray === 'function' ? targetArray() : targetArray;
     const dim = Math.min(targetDim, Math.max(4, bitmap.width));
     const startMip = Math.max(0, Math.round(Math.log2(targetDim / dim)));
-    const scratchMips = Math.max(1, targetArray.mipLevelCount - startMip);
+    const scratchMips = Math.max(1, initialTarget.mipLevelCount - startMip);
     const scratch = this._backend.createTextureResource({
       label: 'nanite pbr rgba8 mip scratch',
       size: { width: dim, height: dim, depthOrArrayLayers: 1 },
       mipLevelCount: scratchMips,
-      format: targetArray.format,
+      format: initialTarget.format,
       usage:
         GPUTextureUsage.TEXTURE_BINDING |
         GPUTextureUsage.COPY_DST |
@@ -2420,13 +2419,17 @@ export class NaniteTextureBank {
         { width: dim, height: dim }
       );
       prepared = await this._mipmapGenerator.prepare({ texture: scratch, signal });
+      if (this._destroyed || signal.aborted) {
+        return;
+      }
+      const liveTarget = typeof targetArray === 'function' ? targetArray() : targetArray;
       const enc = this._backend.device.createCommandEncoder({ label: 'nanite pbr mip gen & copy' });
       this._mipmapGenerator.encode(prepared, enc);
       for (let m = 0; m < scratchMips; m++) {
         const mw = Math.max(1, dim >> m);
         enc.copyTextureToTexture(
           { texture: scratch, mipLevel: m },
-          { texture: targetArray, mipLevel: startMip + m, origin: { x: 0, y: 0, z: layer } },
+          { texture: liveTarget, mipLevel: startMip + m, origin: { x: 0, y: 0, z: layer } },
           { width: mw, height: mw, depthOrArrayLayers: 1 }
         );
       }

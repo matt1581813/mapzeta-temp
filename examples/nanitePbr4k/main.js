@@ -703,9 +703,13 @@ async function main() {
         const poolKind = td.svt?.poolFormat === 'bc7-bc5' ? 'BC' : 'RGBA8';
         const refWholeMb = td.svt?.poolFormat === 'bc7-bc5' ? 320 : 1280;
         const svtSavePct = Math.max(0, Math.round((1 - vramMb / refWholeMb) * 100));
+        const svtAllocSlots = td.svt?.poolSlotsAllocated ?? td.arrayLayers;
+        const svtAtlasDim = td.svt?.poolAtlasDim ?? td.arrayDimension;
         texMemEl.textContent =
           td.compressionMode === 'svt'
-            ? `页池 3×${td.arrayDimension}² ${poolKind} · ${vramMb.toFixed(1)} MiB (省 ${svtSavePct}%)`
+            ? svtAllocSlots === 0
+              ? `页池 待机(0槽) + 512兜底 · ${vramMb.toFixed(1)} MiB (省 ${svtSavePct}%)`
+              : `页池 3×${svtAtlasDim}² ${poolKind} · ${vramMb.toFixed(1)} MiB (省 ${svtSavePct}%)`
             : td.compressionMode === 'ntc-sample'
               ? `Latent ${td.arrayDimension}px × ${td.arrayLayers}层 · ${vramMb.toFixed(1)} MiB`
               : `${td.arrayDimension}px × ${td.arrayLayers}层 · ${vramMb.toFixed(1)} MiB`;
@@ -716,7 +720,8 @@ async function main() {
             svt.totalVirtualTiles4k > 0
               ? ((svt.tiles4k / svt.totalVirtualTiles4k) * 100).toFixed(1)
               : '0.0';
-          svtPoolStatsEl.textContent = `${svt.poolSlotsUsed}/${svt.poolSlotsMax} 槽 (热锁 ${svt.hotLockedSlots} · Bias +${svt.vtMipBias.toFixed(2)})`;
+          const allocCap = svt.poolSlotsAllocated ?? svt.poolSlotsMax;
+          svtPoolStatsEl.textContent = `${svt.poolSlotsUsed}/${allocCap} 槽 (上限 ${svt.poolSlotsMax} · 热锁 ${svt.hotLockedSlots} · Bias +${svt.vtMipBias.toFixed(2)})`;
           svtPoolStatsEl.className = svt.poolSlotsUsed > svt.poolSlotsMax * 0.85 ? 'warn' : 'cyan';
           svtTilesStatsEl.textContent = `4K:${svt.tiles4k}/${svt.totalVirtualTiles4k} (${pct4k}%) · 2K:${svt.tiles2k} · 1K:${svt.tiles1k}`;
           svtTilesStatsEl.className = 'ok';
