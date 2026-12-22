@@ -188,7 +188,7 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
   }
   let tower = smoothstep(0.13, 0.58, m.hCol) * (1.0 - m.calmSheet);
   let edge = 1.0 - smoothstep(0.14, 0.46, min(m.mass, m.base));
-  let support = smoothstep(-0.17, -0.025, m.mass);
+  let support = smoothstep(-0.135, -0.025, m.mass);
   let amount = lc.cloudWeather.w * support * edge * (1.0 - 0.68 * m.calmSheet)
              * (1.0 - smoothstep(select(10.0, 6.5, lcTier == 3u), midFootMax, foot));
   var mass = m.mass;
@@ -196,7 +196,7 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
     let flow = lc.cloudFlow.xyz;
     var q = m.q + (m.billow.gar - vec3f(0.49)) * vec3f(54.0, -37.0, 48.0);
     if (lcTier < 3u) {
-      let curlFootMax = select(17.0, 11.0, lcTier == 2u);
+      let curlFootMax = select(15.5, 11.0, lcTier == 2u);
       if (foot < curlFootMax) {
         let curlUv = (m.q.xz + flow.xz * 0.04) / 1590.0 + m.hCol * vec2f(0.12, -0.09);
         let curl = textureSampleLevel(lcCurlNoiseTex, lcRepeatLinear, curlUv,
@@ -210,10 +210,10 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
     var carve = mix(0.16, 0.31, tower) * bud + 0.074 * (mid.g - 0.54)
               + 0.065 * (mid.b - 0.48) - 0.032 * tower * (1.0 - smoothstep(0.20, 0.45, mid.r));
     let parent = smoothstep(0.35, 0.67, m.billow.r) * (1.0 - m.calmSheet);
-    let fold = parent * smoothstep(0.21, 0.55, m.hCol) * (1.0 - smoothstep(4.0, 17.0, foot));
+    let fold = parent * smoothstep(0.21, 0.55, m.hCol) * (1.0 - smoothstep(4.0, 15.5, foot));
     carve += fold * (0.078 * bud - 0.058 * (1.0 - smoothstep(0.20, 0.50, mid.r)));
     if (lcTier < 3u) {
-      let smallFootMax = select(8.6, 4.6, lcTier == 2u);
+      let smallFootMax = select(7.8, 4.6, lcTier == 2u);
       let smallTransMin = select(0.20, 0.30, lcTier == 2u);
       let fine = 1.0 - smoothstep(2.6, smallFootMax, foot);
       if (fine > 0.0 && trans > smallTransMin) {
@@ -223,36 +223,6 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
         carve += fine * (0.072 + 0.050 * tower) * (small.r - 0.48);
       }
     }
-    mass += amount * carve * (0.69 + 0.61 * tower);
-  }
-  return lcBody(m, mass, foot);
-}
-
-// Lightweight 1-tap mid-billow shadow density for High's single near-field solar sample.
-// Smoothly fades to macro density by foot = 14 m so the transition into cached tau is C1-continuous.
-fn lcSolarMidDensity(p: vec3f, foot: f32) -> f32 {
-  let h = (lcHeightAt(p) - lc.cloudGeom.x) / lc.cloudGeom.y;
-  let m = lcEvalMacroField(lcToRefPos(p, h), h, foot);
-  if (!m.valid || m.mass <= -0.17) {
-    return 0.0;
-  }
-  if (foot >= 14.0 || lc.cloudWeather.w <= 0.001) {
-    return lcBody(m, m.mass, foot);
-  }
-  let tower = smoothstep(0.13, 0.58, m.hCol) * (1.0 - m.calmSheet);
-  let edge = 1.0 - smoothstep(0.14, 0.46, min(m.mass, m.base));
-  let support = smoothstep(-0.17, -0.025, m.mass);
-  let amount = lc.cloudWeather.w * support * edge * (1.0 - 0.68 * m.calmSheet)
-             * (1.0 - smoothstep(6.0, 14.0, foot));
-  var mass = m.mass;
-  if (amount > 0.0) {
-    let flow = lc.cloudFlow.xyz;
-    let q = m.q + (m.billow.gar - vec3f(0.49)) * vec3f(54.0, -37.0, 48.0);
-    let mid = lcDetailGrain4((q.yzx + flow.yzx * 0.06) / 386.0 + vec3f(0.18, 0.27, 0.09),
-                             log2(max(1.0, foot * (78.0 / 386.0))));
-    let bud = mid.r - 0.48;
-    let carve = mix(0.16, 0.31, tower) * bud + 0.074 * (mid.g - 0.54)
-              + 0.065 * (mid.b - 0.48) - 0.032 * tower * (1.0 - smoothstep(0.20, 0.45, mid.r));
     mass += amount * carve * (0.69 + 0.61 * tower);
   }
   return lcBody(m, mass, foot);
@@ -613,18 +583,27 @@ fn lcRadianceFast(
     hasCachedField = true;
   }
 
-  // Scale-invariant footprint gate (zero extra live register pressure):
-  // High uses lightweight 1-tap lcSolarMidDensity for crisp hero cauliflower shadows;
-  // Medium/Low use fast lcMacroAt (zero detail texture VGPR overhead in lcRadianceFast).
+  // Scale-invariant footprint gate with unified 3-site lcMacroAt budget (eliminates keeping a 17-float
+  // LcMacroField struct live across detail fetches on High, dropping ~16-20 peak VGPRs while preserving
+  // crisp 1-tap 386m cauliflower self-shadow contrast on hero clouds).
   let solarDetailCut = select(14.0, select(10.5, 5.5, lcTier == 3u), lcTier >= 2u);
   if (w.y >= 0.999) {
     let first = min(43.0, reach);
     if (foot < solarDetailCut && trans > 0.10) {
-      var r: f32;
-      if (lcTier == 1u) {
-        r = lcSolarMidDensity(p + sun * (first * 0.6666667), max(foot, 3.0));
-      } else {
-        r = lcMacroAt(p + sun * (first * 0.6666667), max(foot, 3.5));
+      let stepDist = first * 0.6666667;
+      var r = lcMacroAt(p + sun * stepDist, select(max(foot, 3.5), max(foot, 18.5), lcTier == 1u));
+      if (lcTier == 1u && r > 0.0005 && lc.cloudWeather.w > 0.001) {
+        let midW = lc.cloudWeather.w * smoothstep(0.0005, 0.08, r)
+                 * (1.0 - smoothstep(6.0, 14.0, foot)) * (1.0 - smoothstep(0.32, 0.78, r));
+        if (midW > 0.0) {
+          let pSun = p + sun * stepDist;
+          let hSun = (lcHeightAt(pSun) - lc.cloudGeom.x) / lc.cloudGeom.y;
+          let advSun = lcToRefPos(pSun, hSun) + lc.cloudFlow.xyz * 1.06 + LC_FIELD_BIAS;
+          let mid = lcDetailGrain4(advSun.yzx / 386.0 + vec3f(0.18, 0.27, 0.09),
+                                   log2(max(1.0, foot * (78.0 / 386.0))));
+          let carve = 0.25 * (mid.r - 0.48) + 0.074 * (mid.g - 0.54) + 0.065 * (mid.b - 0.48);
+          r = clamp(r + midW * carve * 1.35, 0.0, 1.0);
+        }
       }
       let firstTau = sigma * first * (0.25 * rho + 0.75 * r);
       if (first >= reach) {

@@ -269,6 +269,7 @@ fn lcClassifyTilesMain(
                 occludedInFront = true;
                 completeFlag = 0.0;
                 surfaceDistM = maxSurf;
+                rasterUv = minRdPos / outSize;
                 clippedByScene = true;
               } else if (maxSurf >= maxSkyM + softFadeM * 2.0) {
                 clippedByScene = false;
@@ -291,18 +292,26 @@ fn lcClassifyTilesMain(
           let cutEnc = select(0.0, lcEncodeCutDist(surfaceDistM), clippedByScene);
           completeMeta[idx] = vec2f(completeFlag, cutEnc);
 
+          var dir = skyDir;
+          if (clippedByScene) {
+            dir = lcClassifyRasterRayDirUv(rasterUv);
+          }
+
           // Promote tiles containing real foreground/terrain silhouettes OR mixed sky+globe horizon edges
-          // to 1x1 Queue 2 (preventing Queue 1 checkSceneDepth=false mismatch on curved horizon rows).
-          let isEllipsoidHorizon = (clippedByScene && surfaceDistM > 12000.0) || (occludedInFront && surfaceDistM > 4000.0);
+          // to 1x1 Queue 2 (preventing Queue 1 checkSceneDepth=false mismatch on curved horizon rows
+          // and elevated >12 km terrain piercing the cloud layer).
+          let hitAltM = select(0.0, lcHeightAt(dir * surfaceDistM), clippedByScene);
+          let belowCloudBase = hitAltM < lc.cloudGeom.x - 24.0;
+          let isEllipsoidHorizon =
+            belowCloudBase &&
+            ((clippedByScene && surfaceDistM > 12000.0) || (occludedInFront && surfaceDistM > 4000.0));
           if ((clippedByScene && !isEllipsoidHorizon) || (blockAnySky && blockMaxRd > 0.0)) {
             localFlags |= 2u;
           }
 
           if (!occludedInFront) {
-            var dir = skyDir;
             var ray = skyRay;
             if (clippedByScene) {
-              dir = lcClassifyRasterRayDirUv(rasterUv);
               ray = lcViewRay(dir);
               ray.s0.y = min(ray.s0.y, surfaceDistM);
               ray.s1.y = min(ray.s1.y, surfaceDistM);

@@ -165,3 +165,120 @@ test('CloudFrameCoordinates enforces transaction settlement, continuous Float64 
   assert.equal(coords.anchorEastMetres, 0);
   assert.equal(coords.anchorNorthMetres, 0);
 });
+
+test('CloudFrameCoordinates decays historyTrustCap and bursts field cache on config or sun-angle jumps with rollback safety', () => {
+  const coords = new CloudFrameCoordinates();
+  const resolved = AtmosphereConfiguration.resolve(AtmosphereConfiguration.normalize({ enabled: true }));
+  const cfg1 = readCloudConfiguration({ enabled: true, coverage: 0.45 });
+  const cfg2 = readCloudConfiguration({ enabled: true, coverage: 0.75, frontStrength: 0.8 });
+  const p0: [number, number, number] = [Ellipsoid.WGS84.radii.x + 350, 0, 0];
+
+  // Cold frame 0
+  coords.capture({
+    displayView: makeFrameView(p0),
+    rasterView: makeFrameView(p0),
+    atmosphereView: makeAtmoView(p0, 0.35),
+    light: sampleLight,
+    resolved,
+    configuration: cfg1,
+    width: 1024,
+    height: 576,
+    simTimeSec: 0,
+    hasHorizon: false,
+  });
+  assert.equal(coords.fieldBurstNeeded, true);
+  assert.equal(coords.cloudUniforms[67], 1.0);
+  coords.settleFrame(true);
+
+  // Steady frame 1: no burst, full historyTrustCap = 1.0
+  coords.capture({
+    displayView: makeFrameView(p0),
+    rasterView: makeFrameView(p0),
+    atmosphereView: makeAtmoView(p0, 0.35),
+    light: sampleLight,
+    resolved,
+    configuration: cfg1,
+    width: 1024,
+    height: 576,
+    simTimeSec: 0.016,
+    hasHorizon: false,
+  });
+  assert.equal(coords.cloudUniforms[43], 0);
+  assert.equal(coords.fieldBurstNeeded, false);
+  assert.equal(coords.cloudUniforms[67], 1.0);
+  coords.settleFrame(true);
+
+  // Config change on frame 2: soft decay (0.35) + field burst, rolled back first
+  coords.capture({
+    displayView: makeFrameView(p0),
+    rasterView: makeFrameView(p0),
+    atmosphereView: makeAtmoView(p0, 0.35),
+    light: sampleLight,
+    resolved,
+    configuration: cfg2,
+    width: 1024,
+    height: 576,
+    simTimeSec: 0.032,
+    hasHorizon: false,
+  });
+  assert.equal(coords.cloudUniforms[43], 0);
+  assert.equal(coords.fieldBurstNeeded, true);
+  assert.ok(Math.abs(coords.cloudUniforms[67]! - 0.35) < 1e-5);
+  assert.ok(Math.abs(coords.cloudUniforms[108]! - 0.8) < 1e-5);
+
+  // Rollback must not commit cfg2 prematurely
+  coords.settleFrame(false);
+  coords.capture({
+    displayView: makeFrameView(p0),
+    rasterView: makeFrameView(p0),
+    atmosphereView: makeAtmoView(p0, 0.35),
+    light: sampleLight,
+    resolved,
+    configuration: cfg2,
+    width: 1024,
+    height: 576,
+    simTimeSec: 0.048,
+    hasHorizon: false,
+  });
+  assert.equal(coords.fieldBurstNeeded, true);
+  assert.ok(Math.abs(coords.cloudUniforms[67]! - 0.35) < 1e-5);
+  coords.settleFrame(true);
+
+  // Rapid solar angle jump (> 1.8 deg) on frame 3 also triggers soft decay + field burst
+  const jumpedLight: NaturalLightSnapshot = {
+    ...sampleLight,
+    direction: [0.0, 0.70710678, 0.70710678],
+  };
+  coords.capture({
+    displayView: makeFrameView(p0),
+    rasterView: makeFrameView(p0),
+    atmosphereView: makeAtmoView(p0, 0.35),
+    light: jumpedLight,
+    resolved,
+    configuration: cfg2,
+    width: 1024,
+    height: 576,
+    simTimeSec: 0.064,
+    hasHorizon: false,
+  });
+  assert.equal(coords.cloudUniforms[43], 0);
+  assert.equal(coords.fieldBurstNeeded, true);
+  assert.ok(Math.abs(coords.cloudUniforms[67]! - 0.35) < 1e-5);
+  coords.settleFrame(true);
+
+  // Subsequent steady frame returns to 1.0 trust and sliced cache cadence
+  coords.capture({
+    displayView: makeFrameView(p0),
+    rasterView: makeFrameView(p0),
+    atmosphereView: makeAtmoView(p0, 0.35),
+    light: jumpedLight,
+    resolved,
+    configuration: cfg2,
+    width: 1024,
+    height: 576,
+    simTimeSec: 0.08,
+    hasHorizon: false,
+  });
+  assert.equal(coords.fieldBurstNeeded, false);
+  assert.equal(coords.cloudUniforms[67], 1.0);
+});

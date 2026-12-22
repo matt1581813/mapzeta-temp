@@ -2,8 +2,8 @@
  * Double-buffered independent temporal history + scratch march targets + optional full-res
  * 3-state silhouette override target for volumetric clouds.
  *
- * Allocates history/march targets at internal resolution (`1280x720` High/Med, `960x540` Low,
- * or 1x1 `reference`), using dynamic-scaled `rgba16float` (or FP32 for `reference`), `r32float`
+ * Allocates history/march targets at internal resolution (`960x540` High, `832x468` Medium,
+ * `640x360` Low, or 1x1 `reference`), using dynamic-scaled `rgba16float` (or FP32 for `reference`), `r32float`
  * distance, and storage-compatible `rgba8unorm` completeness/cut-distance metadata.
  */
 

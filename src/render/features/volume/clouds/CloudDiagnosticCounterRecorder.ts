@@ -108,7 +108,7 @@ export class CloudDiagnosticCounterRecorder {
     const width = this._encodedWidth;
     const height = this._encodedHeight;
     void readBuf
-      .mapAsync(GPUMapMode.READ)
+      .mapAsync(1 /* GPUMapMode.READ */)
       .then(() => {
         let sample: CloudDiagnosticCounterSample | undefined;
         try {

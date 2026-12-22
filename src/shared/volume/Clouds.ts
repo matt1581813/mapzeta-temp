@@ -535,8 +535,8 @@ export function resolveCloudQualityProfile(
       fieldTimeSliced: false,
     });
   }
-  const maxW = quality === 'low' ? 960 : 1280;
-  const maxH = quality === 'low' ? 540 : 720;
+  const maxW = quality === 'high' ? 960 : quality === 'medium' ? 832 : 640;
+  const maxH = quality === 'high' ? 540 : quality === 'medium' ? 468 : 360;
   const scale = Math.min(1, maxW / outW, maxH / outH);
   const internalWidth = scale >= 1 ? outW : Math.max(2, Math.round((outW * scale) / 2) * 2);
   const internalHeight = scale >= 1 ? outH : Math.max(2, Math.round((outH * scale) / 2) * 2);

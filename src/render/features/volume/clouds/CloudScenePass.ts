@@ -1161,7 +1161,8 @@ fn lcDiagAdd64(loIdx: u32, hiIdx: u32, val: u32) {
         .replace(
           '/* CLOUD_DIAG_FLUSH */',
           `if (raw > 0.0001) { atomicAdd(&lcDiag.c[3], 1u); }
-  let diagExit = select(0.0015, select(0.009, select(0.014, 0.020, lcTier == 3u), lcTier >= 2u), lcTier > 0u);
+  let diagTierExit = select(0.022, select(0.035, 0.048, lcTier == 3u), lcTier >= 2u);
+  let diagExit = select(0.0015, mix(diagTierExit, 0.0015, smoothstep(0.960, 0.992, mu)), lcTier > 0u);
   if (trans <= diagExit) { atomicAdd(&lcDiag.c[4], 1u); }
   atomicMax(&lcDiag.c[6], diagSteps);
   atomicAdd(&lcDiag.c[7], u32(clamp(trans, 0.0, 1.0) * 1000.0 + 0.5));
@@ -1308,9 +1309,12 @@ fn lcDiagAdd64(loIdx: u32, hiIdx: u32, val: u32) {
           }),
         ]);
         if (this._destroyed) {
-          b.bindGroups.release(cQueueGroup);
-          b.bindGroups.release(q1Group);
-          b.bindGroups.release(q2Group);
+          for (const g of [cQueueGroup, q1Group, q2Group]) {
+            b.bindGroups.release(g);
+            if (b.bindGroups.getReferenceCount(g.key) === 0) {
+              b.bindGroups.invalidate(g.key);
+            }
+          }
           b.pipelineCompiler.release(classifyPipe);
           b.pipelineCompiler.release(q1Pipe);
           b.pipelineCompiler.release(q2Pipe);
@@ -1382,6 +1386,9 @@ fn lcDiagAdd64(loIdx: u32, hiIdx: u32, val: u32) {
       });
       if (this._destroyed) {
         b.bindGroups.release(diagGroup);
+        if (b.bindGroups.getReferenceCount(diagGroup.key) === 0) {
+          b.bindGroups.invalidate(diagGroup.key);
+        }
         b.pipelineCompiler.release(diagPipe);
         b.shaderCompiler.release(diagFragModule);
         return;

@@ -179,7 +179,7 @@ export class CloudGpuTelemetry {
     const mask = slot.writtenMask;
     const serial = slot.frameSerial;
     void slot.buffer
-      .mapAsync(GPUMapMode.READ)
+      .mapAsync(1 /* GPUMapMode.READ */)
       .then(() => {
         try {
           if (this._destroyed) {

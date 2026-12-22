@@ -413,7 +413,7 @@ fn lcLayerAt(advected: vec3f, h: f32, footRef: f32, climate: vec4f, growth: LcGr
       let bud = lcDetailGrain4(curl / 238.0, log2(max(1.0, footRef * (64.0 / 238.0))));
       budTerm = lc.cloudWeather.w * (0.96 * (0.48 - bud.r) + 0.26 * (0.50 - bud.b));
     } else if (lcTier < 3u) {
-      let budCut = select(18.0, 11.0, lcTier == 2u);
+      let budCut = select(12.0, 11.0, lcTier == 2u);
       if (footRef < budCut && lc.cloudWeather.w > 0.001) {
         let budW = 1.0 - smoothstep(budCut * 0.62, budCut, footRef);
         let curl = sheet.zxy + (lobe.gar - vec3f(0.5)) * 48.0;

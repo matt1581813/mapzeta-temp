@@ -228,21 +228,35 @@ fn lcTraceCloudRay(
     //    cleanly to exact 1x before the `-0.17` carved cloud boundary (zero foreground cuts or stripes).
     // 4. Zero close-range jitter (< 1600 m, matching reference) & zero horizon-strip jitter.
     let env = lcBuildRayLightEnv(dir, sun);
+    let aboveTopM = max(0.0, lc.camForward.w - (lc.cloudGeom.x + lc.cloudGeom.y));
+    let aerialPush = smoothstep(400.0, 2000.0, aboveTopM) * smoothstep(0.08, 0.20, radial);
+    let farShellStart = 24000.0 + 48000.0 * aerialPush;
+    // Pure compile-time rotation-invariant radial shells (shared by shellJoinCap and inFarShell):
+    //   High: alpha=0.0068, invLogStep=147.55826, capShell=58314m, dsCap=395m
+    //   Med : alpha=0.0080, invLogStep=125.49934, capShell=59984m, dsCap=480m
+    //   Low : alpha=0.0105, invLogStep=95.73761,  capShell=58926m, dsCap=620m
+    let farAlpha = select(0.0068, select(0.0080, 0.0105, lcTier == 3u), lcTier >= 2u);
+    let farLogStep = select(0.00677698, select(0.00796817, 0.01044526, lcTier == 3u), lcTier >= 2u);
+    let farInvLog = select(147.55826, select(125.49934, 95.73761, lcTier == 3u), lcTier >= 2u);
+    let farDsCap = select(395.0, select(480.0, 620.0, lcTier == 3u), lcTier >= 2u);
+    let farCapShell = select(58314.0, select(59984.0, 58926.0, lcTier == 3u), lcTier >= 2u);
+    let shellJoinCap = min(farDsCap, farShellStart * farAlpha);
     let tierStepNear = select(1.06, select(1.22, 1.38, lcTier == 3u), lcTier >= 2u);
-    let farPxMult = select(2.02, select(2.55, 3.05, lcTier == 3u), lcTier >= 2u);
+    let farPxMult = select(2.18, select(2.55, 3.05, lcTier == 3u), lcTier >= 2u);
     let farBaseCap = select(10.5, select(13.2, 16.0, lcTier == 3u), lcTier >= 2u);
     let farPxSlope = select(0.90, select(1.28, 1.65, lcTier == 3u), lcTier >= 2u);
     let horizonRelaxStart = select(4500.0, select(3800.0, 3200.0, lcTier == 3u), lcTier >= 2u) * lc.cloudGeom.z;
     let horizonRelaxRate = select(0.00009, select(0.00013, 0.00018, lcTier == 3u), lcTier >= 2u);
     let horizonRelaxCap = select(2.2, select(2.6, 3.0, lcTier == 3u), lcTier >= 2u);
-    let tierTransExit = select(0.018, select(0.030, 0.044, lcTier == 3u), lcTier >= 2u);
-    // Exact v0.7.0 transmittance precision inside the 10-degree solar/lunar cone so bright sun discs never speckle.
-    let transExit = select(tierTransExit, 0.0015, mu > 0.985);
+    let tierTransExit = select(0.022, select(0.035, 0.048, lcTier == 3u), lcTier >= 2u);
+    // Smoothly transition transmittance cutoff into the solar/lunar aureole cone so bright discs never
+    // speckle while eliminating any hard circular brightness seam across backlit clouds.
+    let transExit = mix(tierTransExit, 0.0015, smoothstep(0.960, 0.992, mu));
     let transStretchMax = select(2.10, select(2.55, 2.80, lcTier == 3u), lcTier >= 2u);
     let heightCapM = select(32.0, select(42.0, 50.0, lcTier == 3u), lcTier >= 2u);
     let heightCapFrac = select(0.032, select(0.042, 0.050, lcTier == 3u), lcTier >= 2u);
-    let reuseScale = select(1.00, select(1.38, 1.68, lcTier == 3u), lcTier >= 2u);
-    let reuseRhoTol = select(0.12, select(0.16, 0.20, lcTier == 3u), lcTier >= 2u);
+    let reuseScale = select(1.16, select(1.38, 1.68, lcTier == 3u), lcTier >= 2u);
+    let reuseRhoTol = select(0.135, select(0.16, 0.20, lcTier == 3u), lcTier >= 2u);
     let deepSkipTrans = select(0.17, select(0.24, 0.30, lcTier == 3u), lcTier >= 2u);
     let deepSkipWeight = select(0.048, select(0.072, 0.095, lcTier == 3u), lcTier >= 2u);
     let isHorizonStrip = ray.sky > 0.0 && ray.sky < 1.0;
@@ -257,6 +271,7 @@ fn lcTraceCloudRay(
       let coverage = select(1.0, ray.sky * smoothstep(0.5, 0.93, ray.sky), seg.x > lc.rayInfo.y);
       var t = seg.x;
       var emptyUntil = t;
+      var shellNext = -1.0;
       var index = 0;
       var emptyMode = 1u;
       if (seg.y <= seg.x || trans <= transExit) {
@@ -282,7 +297,7 @@ fn lcTraceCloudRay(
           emptyUntil = t + 180.0;
         }
 
-        let inFarShell = t >= 24000.0;
+        let inFarShell = t >= farShellStart;
         var nominal: f32;
         var count: i32;
         var end: f32;
@@ -290,23 +305,19 @@ fn lcTraceCloudRay(
         var jitterAmp = 0.0;
 
         if (inFarShell) {
-          // Pure compile-time rotation-invariant radial shells (zero hoisted live VGPRs, zero seg.x comb sweep):
-          //   High: alpha=0.0062, invLogStep=161.78979, capShell=57728m, dsCap=360m
-          //   Med : alpha=0.0080, invLogStep=125.49934, capShell=59984m, dsCap=480m
-          //   Low : alpha=0.0105, invLogStep=95.73761,  capShell=58926m, dsCap=620m
-          let farAlpha = select(0.0062, select(0.0080, 0.0105, lcTier == 3u), lcTier >= 2u);
-          let farLogStep = select(0.00618086, select(0.00796817, 0.01044526, lcTier == 3u), lcTier >= 2u);
-          let farInvLog = select(161.78979, select(125.49934, 95.73761, lcTier == 3u), lcTier >= 2u);
-          let farDsCap = select(360.0, select(480.0, 620.0, lcTier == 3u), lcTier >= 2u);
-          let farCapShell = select(57728.0, select(59984.0, 58926.0, lcTier == 3u), lcTier >= 2u);
+          // 1-FMA recurrence on contiguous cloud steps (snapping via log/exp ONLY on initial shell entry
+          // or after an empty-space skip leap).
           var nextShell: f32;
-          if (t < farCapShell - 0.5) {
+          if (abs(t - shellNext) < 0.25) {
+            nextShell = select(t + farDsCap, min(farCapShell, t * (1.0 + farAlpha)), t < farCapShell - 0.5);
+          } else if (t < farCapShell - 0.5) {
             let kNext = floor(log(max(1.0, t * (1.0 / 24000.0))) * farInvLog + 1e-4) + 1.0;
             nextShell = min(farCapShell, 24000.0 * exp(kNext * farLogStep));
           } else {
             let mNext = floor(max(0.0, t - farCapShell) / farDsCap + 1e-4) + 1.0;
             nextShell = farCapShell + mNext * farDsCap;
           }
+          shellNext = nextShell;
           end = min(seg.y, max(t + 1.0, nextShell));
           ds = end - t;
           nominal = select(farDsCap, t * farAlpha, t < farCapShell);
@@ -318,26 +329,32 @@ fn lcTraceCloudRay(
           let farStretch = mix(1.0, transStretchMax, smoothstep(0.45, 0.88, 1.0 - trans));
           let transStretch = mix(nearStretch, farStretch, smoothstep(1400.0, 3200.0, t));
           let frequencyCap = (farBaseCap * lc.cloudGeom.z + farPxSlope * pxM) * horizonRelax;
-          let farStep = min(farPxMult * pxM * horizonRelax, frequencyCap);
+          let farStep = min(min(farPxMult * pxM * horizonRelax, frequencyCap), shellJoinCap);
           let nearStep = mix(4.0, 7.8, smoothstep(100.0, 1050.0, t)) * quality;
           let entry = (1.0 - smoothstep(0.0, 105.0, t - seg.x))
                     * (1.0 - smoothstep(350.0, 1600.0, t));
           let local = mix(nearStep, min(nearStep, 0.034 / extinction), entry) * tierStepNear;
-          nominal = min(heightCap, mix(local, farStep, smoothstep(950.0, 1600.0, t)) * transStretch);
+          let rawNominal = min(heightCap, mix(local, farStep, smoothstep(950.0, 1600.0, t)) * transStretch);
+          let joinBlend = smoothstep(farShellStart - 4500.0, farShellStart, t);
+          nominal = mix(rawNominal, min(rawNominal, shellJoinCap), joinBlend);
 
           let countCutM = select(16000.0, 18000.0, lcTier >= 2u);
           count = select(4, 1, t >= countCutM);
           end = min(seg.y, t + f32(count) * nominal);
-          if (end > 24000.0) {
-            end = 24000.0;
+          if (end > farShellStart) {
+            end = farShellStart;
             count = max(1, min(count, i32(ceil((end - t) / max(nominal, 1.0)))));
           }
           ds = (end - t) / f32(count);
-          // Zero close-range jitter (< 1600 m, matching reference) AND smoothly fade screen-space jitter
-          // to zero beyond 12..20 km so panning across distant backlit horizons never strobes!
-          jitterAmp = select(0.50, 0.36, lcTier == 3u)
-                    * smoothstep(1600.0, 3200.0, t)
-                    * (1.0 - smoothstep(12000.0, 20000.0, t));
+          // Zero close-range jitter (< 1600 m on High/Med, matching reference) AND smoothly fade grazing
+          // horizon jitter to zero beyond 12..20 km while keeping blue-noise jitter on steep aerial views
+          // (`aerialPush > 0`) so 12 km top-down cloud decks never slice into concentric contour rings.
+          let farJitterFade = mix(1.0 - smoothstep(12000.0, 20000.0, t), 1.0, aerialPush);
+          let nearJitterStart = select(1400.0, select(650.0, 400.0, lcTier == 3u), lcTier >= 2u);
+          let nearJitterEnd = select(2800.0, select(1450.0, 1050.0, lcTier == 3u), lcTier >= 2u);
+          jitterAmp = select(0.50, 0.44, lcTier == 3u)
+                    * smoothstep(nearJitterStart, nearJitterEnd, t)
+                    * farJitterFade;
           if (isHorizonStrip) {
             jitterAmp = 0.0;
           }
@@ -357,7 +374,7 @@ fn lcTraceCloudRay(
         var moment = 0.0;
         var meanRho = 0.0;
         var anyNearSurface = false;
-        let canStride2 = !inFarShell && !isHorizonStrip && ds < 64.0;
+        let canStride2 = !inFarShell && !isHorizonStrip && ds < 82.0;
         var j = 0;
 
         while (j < count) {
@@ -371,7 +388,7 @@ fn lcTraceCloudRay(
           /* CLOUD_DIAG_STEP */
           if (j == 0 && !inFarShell && emptyMode > 0u && t > 14000.0 && m.mass <= -0.99 && dot(dir, lc.localUp.xyz) > 0.12) {
             let roofLeap = min(2.5 * nominal, 600.0);
-            end = min(seg.y, min(24000.0, t + roofLeap));
+            end = min(seg.y, min(farShellStart, t + roofLeap));
             break;
           }
           if (stepSamples > 1) {

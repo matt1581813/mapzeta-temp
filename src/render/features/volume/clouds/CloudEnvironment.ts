@@ -339,6 +339,7 @@ export class CloudEnvironment {
       throw new DOMException('Cloud environment destroyed.', 'AbortError');
     }
 
+    try {
     const repeatSampler = b.createSamplerResource({
       label: 'MapZeta cloud repeat linear',
       addressModeU: 'repeat',
@@ -492,6 +493,9 @@ export class CloudEnvironment {
       makeBakePipe('lcMipDownsample2dMain', mip2dLayout),
       makeBakePipe('lcBakeGrowthSlicesMain', growthSliceLayout),
     ]);
+    if (this._destroyed) {
+      throw new DOMException('Cloud environment destroyed.', 'AbortError');
+    }
 
     const dispatches: NoiseBakeDispatch[] = [];
     const queue3d = async (
@@ -586,6 +590,9 @@ export class CloudEnvironment {
       const wg = Math.max(1, Math.ceil(weatherMipDims[level]! / 8));
       dispatches.push({ label: `MapZeta cloud bake Weather512 mip${level}`, pipeline: mip2dPipe, group: mipGroup.bindGroup!, wx: wg, wy: wg, wz: 1 });
     }
+    if (this._destroyed) {
+      throw new DOMException('Cloud environment destroyed.', 'AbortError');
+    }
     this._noiseBakeDispatches = dispatches;
 
     const result: CloudStaticResources = Object.freeze({
@@ -600,6 +607,21 @@ export class CloudEnvironment {
     });
     this._staticResources = result;
     return result;
+    } catch (error) {
+      this._releaseNoiseBakePipelines();
+      if (!b.destroyed) {
+        for (const t of this._staticTextures) {
+          b.releaseTextureResource(t);
+        }
+        for (const s of this._staticSamplers) {
+          b.releaseSamplerResource(s);
+        }
+      }
+      this._staticTextures = [];
+      this._staticSamplers = [];
+      this._staticResources = undefined;
+      throw error;
+    }
   }
 
   private _ensureSkyPipeline(signal: AbortSignal): Promise<void> {
@@ -655,12 +677,23 @@ export class CloudEnvironment {
       code,
       entryPoints: ['cloudSkyIrradianceMain'],
     });
-    this._skyModule = await b.shaderCompiler.acquireModule({ source });
+    const skyModule = await b.shaderCompiler.acquireModule({ source });
+    if (this._destroyed) {
+      b.shaderCompiler.release(skyModule);
+      throw new DOMException('Cloud environment destroyed.', 'AbortError');
+    }
     const pl = await b.pipelineLayouts.getOrCreate([emptyLayout, uboLayout, matLayout, emptyLayout]);
-    this._skyPipe = await b.pipelineCompiler.acquireCompute({
+    const skyPipe = await b.pipelineCompiler.acquireCompute({
       layout: pl,
-      compute: { module: this._skyModule, entryPoint: 'cloudSkyIrradianceMain' },
+      compute: { module: skyModule, entryPoint: 'cloudSkyIrradianceMain' },
     });
+    if (this._destroyed) {
+      b.pipelineCompiler.release(skyPipe);
+      b.shaderCompiler.release(skyModule);
+      throw new DOMException('Cloud environment destroyed.', 'AbortError');
+    }
+    this._skyModule = skyModule;
+    this._skyPipe = skyPipe;
     this._skyEmptyLayout = emptyLayout;
     this._skyUboLayout = uboLayout;
     this._skyMatLayout = matLayout;

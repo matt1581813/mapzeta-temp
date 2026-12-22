@@ -105,6 +105,8 @@ export class CloudFrameCoordinates {
   private _committedAltM = 0;
   private _committedStorageDivisor = SCENE_RADIANCE_DIVISOR;
   private _committedUsingSun = true;
+  private readonly _committedLightDir = new Float64Array([0, 0, 1]);
+  private _committedConfiguration: CloudConfiguration | undefined;
   private _hasCommitted = false;
 
   private _stagedAnchorEastM = 0;
@@ -114,11 +116,12 @@ export class CloudFrameCoordinates {
   private _stagedAltM = 0;
   private _stagedStorageDivisor = SCENE_RADIANCE_DIVISOR;
   private _stagedUsingSun = true;
+  private readonly _stagedLightDir = new Float64Array([0, 0, 1]);
+  private _stagedConfiguration: CloudConfiguration | undefined;
   private _stagedFieldBurst = true;
   private _frameIndex = 0;
   private _cutPending = true;
   private _cutReason = 'first-frame';
-  private _lastConfiguration: CloudConfiguration | undefined;
 
   get cutPending(): boolean {
     return this._cutPending;
@@ -315,9 +318,23 @@ export class CloudFrameCoordinates {
       cut = true;
       this._cutReason = 'light-handover';
     }
+    const activeLightX = usingSun ? sunX : mx / mLen;
+    const activeLightY = usingSun ? sunY : my / mLen;
+    const activeLightZ = usingSun ? sunZ : mz / mLen;
+    this._stagedLightDir[0] = activeLightX;
+    this._stagedLightDir[1] = activeLightY;
+    this._stagedLightDir[2] = activeLightZ;
+    this._stagedConfiguration = configuration;
+    const configChanged = this._hasCommitted && configuration !== this._committedConfiguration;
+    const lightDot = this._hasCommitted
+      ? activeLightX * this._committedLightDir[0]! +
+        activeLightY * this._committedLightDir[1]! +
+        activeLightZ * this._committedLightDir[2]!
+      : 1.0;
+    const paramTransient = !cut && this._hasCommitted && (configChanged || lightDot < 0.9995);
     this._stagedStorageDivisor = storageDivisor;
     this._stagedUsingSun = usingSun;
-    this._stagedFieldBurst = cut || configuration !== this._lastConfiguration;
+    this._stagedFieldBurst = cut || !this._hasCommitted || configChanged || lightDot < 0.9995;
     const historyScale = cut ? 1.0 : this._committedStorageDivisor / storageDivisor;
 
     const tangent = Math.sqrt(altitudeM * (2 * rBotM + altitudeM));
@@ -396,7 +413,7 @@ export class CloudFrameCoordinates {
     d[64] = km.ozoneLowerHeight;
     d[65] = km.ozonePeakHeight;
     d[66] = km.ozoneUpperHeight;
-    d[67] = 1.0;
+    d[67] = paramTransient ? 0.35 : 1.0;
 
     d[68] = sunX;
     d[69] = sunY;
@@ -440,13 +457,10 @@ export class CloudFrameCoordinates {
     d[106] = motionZ;
     d[107] = configuration.goldenRimWidth;
 
-    if (configuration !== this._lastConfiguration) {
-      d[108] = configuration.frontStrength;
-      d[109] = (configuration.frontAngleDeg * Math.PI) / 180;
-      d[110] = configuration.convectionIntensity;
-      d[111] = configuration.stratiformBias;
-      this._lastConfiguration = configuration;
-    }
+    d[108] = configuration.frontStrength;
+    d[109] = (configuration.frontAngleDeg * Math.PI) / 180;
+    d[110] = configuration.convectionIntensity;
+    d[111] = configuration.stratiformBias;
 
     // Pack main-scene Reverse-Z depth, decoupled dimensions, and jitter uniforms (208 bytes).
     const s = this.sceneUniforms;
@@ -528,6 +542,8 @@ export class CloudFrameCoordinates {
     this._committedAltM = this._stagedAltM;
     this._committedStorageDivisor = this._stagedStorageDivisor;
     this._committedUsingSun = this._stagedUsingSun;
+    this._committedLightDir.set(this._stagedLightDir);
+    this._committedConfiguration = this._stagedConfiguration;
     this._hasCommitted = true;
     this._cutPending = false;
     this._frameIndex += 1;

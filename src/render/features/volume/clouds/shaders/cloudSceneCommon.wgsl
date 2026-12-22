@@ -20,8 +20,8 @@ struct LocalCloudUniforms {
   rayleigh: vec4f,         // rgb = scatter (km^-1), w = mieG
   mieScatter: vec4f,       // rgb = scatter (km^-1), w = apMaxDistKm
   mieExtinction: vec4f,    // rgb = extinction (km^-1), w = radianceStorageDivisor (65536.0)
-  ozoneExtinction: vec4f,  // rgb = absorption (km^-1), w = unused
-  ozoneProfile: vec4f,     // x = lowerKm, y = peakKm, z = upperKm, w = unused
+  ozoneExtinction: vec4f,  // rgb = absorption (km^-1), w = zOffset (field cache)
+  ozoneProfile: vec4f,     // x = lowerKm, y = peakKm, z = upperKm, w = historyTrustCap (1.0 steady, 0.35 transient)
 
   sunDirLux: vec4f,        // xyz = unit dir to sun, w = sunLux
   sunColor: vec4f,         // rgb = linear solar tint, w = sunAngularRadiusRad
