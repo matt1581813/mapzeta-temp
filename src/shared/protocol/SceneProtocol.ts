@@ -12,6 +12,7 @@ import { readAssetLoaderSlots, type AssetLoaderGroup } from '../assets/AssetLoad
 import { NATIVE_STREAMING_GEOMETRY_MAX_BYTES } from '../nanite/NativeProfileLimits.js';
 import type { NanitePbrTextureDiagnostics, NaniteSvtControlOptions } from '../nanite/NanitePbrMaterial.js';
 import type { GltfPbrDiagnostics } from '../textures/GltfPbrDescriptor.js';
+import { readSvtControlOptions, type SvtControlOptions } from '../textures/SvtTypes.js';
 import { readFrameTaskOperation, readWorkerTaskModules } from './FrameTaskProtocol.js';
 import type { FrameTaskOperation, WorkerTaskModuleRegistration } from './FrameTaskProtocol.js';
 import { readClockState } from './ClockProtocol.js';
@@ -186,6 +187,7 @@ export type SceneOperation =
       readonly cloudDiagnostics?: boolean;
     }
   | { readonly type: 'configureNaniteSvt'; readonly options: NaniteSvtControlOptions }
+  | { readonly type: 'configureGltfSvt'; readonly options: SvtControlOptions }
   | { readonly type: 'destroy' }
   | { readonly type: 'configureRenderLoop'; readonly configuration: RenderLoopConfiguration }
   | { readonly type: 'configureClock'; readonly configuration: ClockConfiguration }
@@ -514,6 +516,9 @@ export function readSceneMessage(value: unknown): SceneMessage {
       if (typeof record.options !== 'object' || record.options === null) {
         throw new TypeError('Invalid Nanite SVT options');
       }
+      break;
+    case 'configureGltfSvt':
+      readSvtControlOptions(record.options);
       break;
     case 'destroy':
     case 'configureEnvironment':

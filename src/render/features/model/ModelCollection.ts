@@ -1779,6 +1779,14 @@ export class ModelCollection implements SceneGeometryWork {
     this._unified?.configureSvt(options);
   }
 
+  configureGltfSvt(options: {
+    readonly heatmapOverlay?: boolean;
+    readonly paused?: boolean;
+    readonly clearPool?: boolean;
+  }): void {
+    this._gltfPbrRuntime?.configureSvt(options);
+  }
+
   /** Explicit inspect-only counters; ordinary frames create no diagnostics object. */
   get diagnostics() {
     let draws = 0;

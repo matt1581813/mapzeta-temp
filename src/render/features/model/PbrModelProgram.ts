@@ -7,9 +7,11 @@ import { createShaderSource } from '../../gpu/shaders/ShaderSource.js';
 import highLowCode from '../../gpu/shaderLibrary/translateHighLowRelativeToEye.wgsl';
 import pbrLightingCode from '../../gpu/shaderLibrary/pbrLighting.wgsl';
 import ntcInferenceCode from '../../gpu/shaderLibrary/ntcInference.wgsl';
+import svtSamplingCode from '../../gpu/shaderLibrary/svtSampling.wgsl';
 import vertexCode from './shaders/pbrModelVertex.wgsl';
 import fragmentStandardCode from './shaders/pbrModelFragment.wgsl';
 import fragmentNtcCode from './shaders/pbrModelNtcFragment.wgsl';
+import fragmentSvtCode from './shaders/pbrModelSvtFragment.wgsl';
 
 export const PBR_MODEL_DRAW_UNIFORM_BYTES = 288;
 export const PBR_MODEL_VIEW_UNIFORM_BYTES = 208;
@@ -25,7 +27,7 @@ const STAGE_VERTEX = 1;
 const STAGE_FRAGMENT = 2;
 const STAGE_BOTH = STAGE_VERTEX | STAGE_FRAGMENT;
 
-export type PbrModelShaderVariant = 'standard' | 'ntcSample' | 'jpegBlock';
+export type PbrModelShaderVariant = 'standard' | 'ntcSample' | 'jpegBlock' | 'svt';
 
 const VERTEX_BUFFERS: readonly GPUVertexBufferLayout[] = [
   {
@@ -196,6 +198,17 @@ export class PbrModelProgram {
       entryNormal,
       entryTemporal,
     });
+  }
+
+  async registerSvtVariant(svtForwardLayout: BindGroupLayoutRecord): Promise<void> {
+    await this.registerVariant(
+      'svt',
+      svtForwardLayout,
+      'pbrModel.fragment.svt',
+      `${pbrLightingCode}\n${svtSamplingCode}\n${fragmentSvtCode}`,
+      'fsPbrModelSvt',
+      'fsPbrModelSvtTemporal'
+    );
   }
 
   hasVariant(variant: PbrModelShaderVariant): boolean {

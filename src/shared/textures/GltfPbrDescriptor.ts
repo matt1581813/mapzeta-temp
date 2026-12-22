@@ -1,7 +1,15 @@
 import { captureResourceFields } from '../data/ResourceRequest.js';
+import type { SvtDiagnostics, SvtTileCodec } from './SvtTypes.js';
 
 export type GltfPbrTextureCodecMode =
-  'auto' | 'image' | 'dds' | 'ktx2' | 'ntc-decode' | 'ntc-sample' | 'jpeg-block';
+  'auto' | 'image' | 'dds' | 'ktx2' | 'ntc-decode' | 'ntc-sample' | 'jpeg-block' | 'svt';
+
+export interface GltfPbrSvtOptions {
+  readonly enabled?: boolean;
+  readonly tileCodec?: SvtTileCodec;
+  readonly heatmapOverlay?: boolean;
+  readonly paused?: boolean;
+}
 
 export interface GltfPbrMaterialOverride {
   /** Exact material name, substring, or '*' for all materials. */
@@ -12,12 +20,15 @@ export interface GltfPbrMaterialOverride {
   readonly normalUrl?: string;
   readonly ntcUrl?: string;
   readonly jpegMipUrls?: readonly string[];
+  readonly svtTileUrlTemplate?: string;
+  readonly svtTileCodec?: SvtTileCodec;
   readonly preferCompactBc1?: boolean;
 }
 
 export interface GltfPbrModelDescriptor {
   readonly textureMode?: GltfPbrTextureCodecMode;
   readonly preferCompactBc1?: boolean;
+  readonly svt?: GltfPbrSvtOptions;
   readonly materialOverrides?: readonly GltfPbrMaterialOverride[];
 }
 
@@ -40,6 +51,7 @@ export interface GltfPbrDiagnostics {
   readonly triangleCount: number;
   readonly totalGpuBytes: number;
   readonly materials: readonly GltfPbrMaterialDiagnostic[];
+  readonly svt?: SvtDiagnostics;
 }
 
 const VALID_MODES = new Set<GltfPbrTextureCodecMode>([
@@ -50,8 +62,11 @@ const VALID_MODES = new Set<GltfPbrTextureCodecMode>([
   'ntc-decode',
   'ntc-sample',
   'jpeg-block',
+  'svt',
 ]);
-const DESCRIPTOR_FIELDS = new Set(['textureMode', 'preferCompactBc1', 'materialOverrides']);
+const VALID_SVT_CODECS = new Set<SvtTileCodec>(['dds', 'dds-zstd', 'ktx2-raw', 'ktx2-basisu', 'image']);
+const DESCRIPTOR_FIELDS = new Set(['textureMode', 'preferCompactBc1', 'svt', 'materialOverrides']);
+const SVT_OPTION_FIELDS = new Set(['enabled', 'tileCodec', 'heatmapOverlay', 'paused']);
 const OVERRIDE_FIELDS = new Set([
   'materialName',
   'codec',
@@ -60,6 +75,8 @@ const OVERRIDE_FIELDS = new Set([
   'normalUrl',
   'ntcUrl',
   'jpegMipUrls',
+  'svtTileUrlTemplate',
+  'svtTileCodec',
   'preferCompactBc1',
 ]);
 
@@ -73,6 +90,31 @@ function readOptionalUrl(value: unknown, label: string): string | undefined {
   return value;
 }
 
+function readSvtOptions(value: unknown): GltfPbrSvtOptions | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const raw = captureResourceFields(value, SVT_OPTION_FIELDS, 'gltfPbr.svt');
+  if (raw.enabled !== undefined && typeof raw.enabled !== 'boolean') {
+    throw new TypeError('gltfPbr.svt.enabled must be boolean.');
+  }
+  if (raw.tileCodec !== undefined && !VALID_SVT_CODECS.has(raw.tileCodec as SvtTileCodec)) {
+    throw new TypeError(`Unsupported gltfPbr.svt.tileCodec "${String(raw.tileCodec)}".`);
+  }
+  if (raw.heatmapOverlay !== undefined && typeof raw.heatmapOverlay !== 'boolean') {
+    throw new TypeError('gltfPbr.svt.heatmapOverlay must be boolean.');
+  }
+  if (raw.paused !== undefined && typeof raw.paused !== 'boolean') {
+    throw new TypeError('gltfPbr.svt.paused must be boolean.');
+  }
+  return Object.freeze({
+    ...(raw.enabled === undefined ? {} : { enabled: raw.enabled }),
+    ...(raw.tileCodec === undefined ? {} : { tileCodec: raw.tileCodec as SvtTileCodec }),
+    ...(raw.heatmapOverlay === undefined ? {} : { heatmapOverlay: raw.heatmapOverlay }),
+    ...(raw.paused === undefined ? {} : { paused: raw.paused }),
+  });
+}
+
 export function readGltfPbrDescriptor(value: unknown): GltfPbrModelDescriptor {
   if (value === undefined) {
     return Object.freeze({});
@@ -84,6 +126,7 @@ export function readGltfPbrDescriptor(value: unknown): GltfPbrModelDescriptor {
   if (raw.preferCompactBc1 !== undefined && typeof raw.preferCompactBc1 !== 'boolean') {
     throw new TypeError('gltfPbr.preferCompactBc1 must be boolean.');
   }
+  const svt = readSvtOptions(raw.svt);
   let overrides: GltfPbrMaterialOverride[] | undefined;
   if (raw.materialOverrides !== undefined) {
     if (!Array.isArray(raw.materialOverrides)) {
@@ -96,6 +139,9 @@ export function readGltfPbrDescriptor(value: unknown): GltfPbrModelDescriptor {
       }
       if (ov.codec !== undefined && !VALID_MODES.has(ov.codec as GltfPbrTextureCodecMode)) {
         throw new TypeError(`Unsupported gltfPbr override codec "${String(ov.codec)}".`);
+      }
+      if (ov.svtTileCodec !== undefined && !VALID_SVT_CODECS.has(ov.svtTileCodec as SvtTileCodec)) {
+        throw new TypeError(`Unsupported gltfPbr override svtTileCodec "${String(ov.svtTileCodec)}".`);
       }
       if (ov.preferCompactBc1 !== undefined && typeof ov.preferCompactBc1 !== 'boolean') {
         throw new TypeError(`gltfPbr.materialOverrides[${idx}].preferCompactBc1 must be boolean.`);
@@ -111,6 +157,7 @@ export function readGltfPbrDescriptor(value: unknown): GltfPbrModelDescriptor {
       const armUrl = readOptionalUrl(ov.armUrl, 'armUrl');
       const normalUrl = readOptionalUrl(ov.normalUrl, 'normalUrl');
       const ntcUrl = readOptionalUrl(ov.ntcUrl, 'ntcUrl');
+      const svtTileUrlTemplate = readOptionalUrl(ov.svtTileUrlTemplate, 'svtTileUrlTemplate');
       return Object.freeze({
         ...(ov.materialName === undefined ? {} : { materialName: ov.materialName }),
         ...(ov.codec === undefined ? {} : { codec: ov.codec as GltfPbrTextureCodecMode }),
@@ -119,6 +166,8 @@ export function readGltfPbrDescriptor(value: unknown): GltfPbrModelDescriptor {
         ...(normalUrl === undefined ? {} : { normalUrl }),
         ...(ntcUrl === undefined ? {} : { ntcUrl }),
         ...(jpegMipUrls === undefined ? {} : { jpegMipUrls }),
+        ...(svtTileUrlTemplate === undefined ? {} : { svtTileUrlTemplate }),
+        ...(ov.svtTileCodec === undefined ? {} : { svtTileCodec: ov.svtTileCodec as SvtTileCodec }),
         ...(ov.preferCompactBc1 === undefined ? {} : { preferCompactBc1: ov.preferCompactBc1 }),
       });
     });
@@ -126,6 +175,7 @@ export function readGltfPbrDescriptor(value: unknown): GltfPbrModelDescriptor {
   return Object.freeze({
     ...(raw.textureMode === undefined ? {} : { textureMode: raw.textureMode as GltfPbrTextureCodecMode }),
     ...(raw.preferCompactBc1 === undefined ? {} : { preferCompactBc1: raw.preferCompactBc1 }),
+    ...(svt === undefined ? {} : { svt }),
     ...(overrides === undefined ? {} : { materialOverrides: Object.freeze(overrides) }),
   });
 }

@@ -330,6 +330,61 @@ export class JpegBlockCache implements JpegBlockMaterialProvider {
     return id !== undefined && this._textures[id] !== undefined;
   }
 
+  /**
+   * Plan A progressive mip streaming: merge newly fetched high-resolution JPEG mip(s) into a live
+   * texture slot while preserving its `textureId`, rebuilding the GPU compressed arena seamlessly.
+   */
+  appendMipsToKey(
+    cacheKey: string,
+    extraMips: readonly IndexedJpegMip[]
+  ):
+    | {
+        readonly width: number;
+        readonly height: number;
+        readonly mipCount: number;
+        readonly gpuBytes: number;
+      }
+    | undefined {
+    if (this._destroyed || extraMips.length === 0) {
+      return undefined;
+    }
+    const id = this._keyToId.get(cacheKey);
+    const existing = id !== undefined ? this._textures[id] : undefined;
+    if (existing === undefined) {
+      return undefined;
+    }
+    const seenWidths = new Set(existing.mips.map((m) => m.width));
+    const additions = extraMips.filter((m) => !seenWidths.has(m.width));
+    if (additions.length === 0) {
+      const top = existing.mips[0]!;
+      return {
+        width: top.width,
+        height: top.height,
+        mipCount: existing.mips.length,
+        gpuBytes: existing.compressedArenaBytes,
+      };
+    }
+    const merged = [...existing.mips, ...additions].sort((a, b) => b.width - a.width);
+    const updated: RegisteredJpegTexture = {
+      id: existing.id,
+      cacheKey: existing.cacheKey,
+      name: existing.name,
+      mips: merged,
+      packedHuffman: prepackMipHuffmanWords(merged),
+      compressedArenaBytes: computeCompressedArenaBytes(merged),
+      refCount: existing.refCount,
+    };
+    this._textures[existing.id] = updated;
+    this._rebuildArenasAndPrewarm();
+    const top = merged[0]!;
+    return {
+      width: top.width,
+      height: top.height,
+      mipCount: merged.length,
+      gpuBytes: updated.compressedArenaBytes,
+    };
+  }
+
   registerIndexedBatch(items: readonly JpegBlockIndexedBatchItem[]): readonly JpegBlockMaterialHandle[] {
     let needsRebuild = false;
     const handles: JpegBlockMaterialHandle[] = [];

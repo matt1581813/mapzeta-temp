@@ -292,6 +292,20 @@ export class Viewer extends EventTarget {
   }
 
   /**
+   * Toggle live ordinary-glTF Streaming Virtual Texture (SVT) heatmap overlay, pause streaming, or reset physical pool.
+   */
+  async configureGltfSvt(options: {
+    readonly heatmapOverlay?: boolean;
+    readonly paused?: boolean;
+    readonly clearPool?: boolean;
+  }): Promise<SceneSnapshot> {
+    return this._bridge.request({
+      type: 'configureGltfSvt',
+      options,
+    });
+  }
+
+  /**
    * @param configuration Explicit pause/resume and render cap.
    * @returns State after application of the loop change.
    * @throws Error for invalid configuration or unavailable owner.

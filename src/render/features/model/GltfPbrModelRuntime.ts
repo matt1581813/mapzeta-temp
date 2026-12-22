@@ -15,11 +15,18 @@ import { parseNtcBinary } from '../../../shared/textures/ntcReader.js';
 import { isGzipFrame, isZstdFrame } from '../../../shared/textures/TextureFormat.js';
 import { isKtx2Container } from '../../../shared/textures/ktx2Reader.js';
 import type { IndexedJpegMip } from '../../../shared/textures/jpeg/jpegIndexer.js';
+import {
+  selectSvtPoolFormatForDevice,
+  type SvtControlOptions,
+  type SvtPoolFormat,
+  type SvtTileCodec,
+} from '../../../shared/textures/SvtTypes.js';
 import type { WebGPUBackend } from '../../gpu/WebGPUBackend.js';
 import { encodePositionHighLow } from '../../gpu/coordinates/encodePositionHighLow.js';
 import { NtcGpuDecoder, NTC_DECODE_TILE_SIZE } from '../../gpu/codecs/ntc/NtcGpuDecoder.js';
 import { JpegBlockCache } from '../../gpu/codecs/jpeg/JpegBlockCache.js';
 import { NtcTextureBank } from '../../gpu/textures/NtcTextureBank.js';
+import { SvtTextureBank } from '../../gpu/textures/svt/SvtTextureBank.js';
 import { TextureMipmapGenerator } from '../../gpu/textures/TextureMipmapGenerator.js';
 import { uploadDecodedTexture2D, uploadImageBitmap2D } from '../../gpu/textures/TextureUploader.js';
 import type { FrameView } from '../../pipeline/contracts/FrameView.js';
@@ -117,8 +124,20 @@ interface GpuMaterialResource {
   readonly metallicFactor: number;
   readonly normalScale: number;
   readonly ntcSlot: number;
+  readonly svtSlot: number;
+  readonly svtRelease?: () => void;
   readonly jpegHandle: JpegBlockMaterialHandle | undefined;
-  readonly diagnostic: GltfPbrMaterialDiagnostic;
+  readonly jpegProgressiveKey?: string;
+  diagnostic: GltfPbrMaterialDiagnostic;
+}
+
+interface JpegProgressiveTask {
+  readonly cacheKey: string;
+  readonly remainingUrls: string[]; // ordered coarse -> fine
+  readonly cacheBinding: CacheBinding | undefined;
+  readonly controller: AbortController;
+  readonly materials: GpuMaterialResource[];
+  inFlight: boolean;
 }
 
 interface MountedDrawItem {
@@ -268,11 +287,19 @@ function createVertexOrIndexBuffer(
 export class GltfPbrModelRuntime {
   private readonly _models = new Map<number, ActiveModelRecord>();
   private readonly _usedNtcSlots = new Uint8Array(256);
+  private readonly _usedSvtSlots = new Uint8Array(256);
+  private readonly _svtSlotRefCounts = new Int32Array(256);
+  private readonly _svtKeyToSlot = new Map<string, number>();
   private readonly _preparedTargets = new Set<string>();
+  private readonly _jpegProgressiveTasks = new Map<string, JpegProgressiveTask>();
+  private _jpegProgressiveInFlight = 0;
   private _ntcDecoder: NtcGpuDecoder | undefined;
   private _ntcDecoderPromise: Promise<NtcGpuDecoder> | undefined;
   private _jpegProvider: JpegBlockMaterialProvider | undefined;
   private _jpegProviderPromise: Promise<JpegBlockMaterialProvider> | undefined;
+  private _svtBank: SvtTextureBank | undefined;
+  private _svtBankPromise: Promise<SvtTextureBank> | undefined;
+  private _pendingSvtControl: SvtControlOptions = {};
 
   private _drawUniformBuffer: GPUBuffer;
   private _drawUniformBindGroup: GPUBindGroup;
@@ -436,7 +463,22 @@ export class GltfPbrModelRuntime {
     if (this.program.hasVariant('jpegBlock')) {
       variants.push('jpegBlock');
     }
+    if (this.program.hasVariant('svt')) {
+      variants.push('svt');
+    }
     await Promise.all(variants.map((v) => this.program.ensurePipelinesForFormat(v, colorFormat, temporal)));
+  }
+
+  configureSvt(options: SvtControlOptions): void {
+    if (this._destroyed) {
+      return;
+    }
+    this._pendingSvtControl = {
+      ...this._pendingSvtControl,
+      ...(options.heatmapOverlay === undefined ? {} : { heatmapOverlay: options.heatmapOverlay }),
+      ...(options.paused === undefined ? {} : { paused: options.paused }),
+    };
+    this._svtBank?.configure(options);
   }
 
   async mountModel(params: {
@@ -513,14 +555,18 @@ export class GltfPbrModelRuntime {
       }
 
       const materialCount = prepared.materials.length;
+      const svtEnabled = descriptor.svt?.enabled === true;
       const resolvedPlans = prepared.materials.map((matSpec) => {
         const ov = matchOverride(matSpec.name, descriptor.materialOverrides);
         const requestedMode: GltfPbrTextureCodecMode = ov?.codec ?? descriptor.textureMode ?? 'auto';
         const ntcUrlRaw = ov?.ntcUrl ?? matSpec.ntc?.uri;
         const jpegMipUrlsRaw = ov?.jpegMipUrls ?? matSpec.jpegBlock?.mipUris;
+        const svtTileUrlRaw = ov?.svtTileUrlTemplate;
         let effectiveMode: GltfPbrTextureCodecMode = requestedMode;
         if (effectiveMode === 'auto') {
-          if (jpegMipUrlsRaw !== undefined && jpegMipUrlsRaw.length > 0) {
+          if (svtEnabled && svtTileUrlRaw !== undefined) {
+            effectiveMode = 'svt';
+          } else if (jpegMipUrlsRaw !== undefined && jpegMipUrlsRaw.length > 0) {
             effectiveMode = 'jpeg-block';
           } else if (ntcUrlRaw !== undefined) {
             effectiveMode = matSpec.ntc?.mode === 'sample' ? 'ntc-sample' : 'ntc-decode';
@@ -534,28 +580,211 @@ export class GltfPbrModelRuntime {
           } else {
             effectiveMode = 'image';
           }
+        } else if (
+          svtEnabled &&
+          svtTileUrlRaw !== undefined &&
+          effectiveMode !== 'jpeg-block' &&
+          effectiveMode !== 'ntc-sample'
+        ) {
+          effectiveMode = 'svt';
         }
-        return { matSpec, ov, effectiveMode, jpegMipUrlsRaw };
+        return { matSpec, ov, effectiveMode, jpegMipUrlsRaw, svtTileUrlRaw };
       });
 
       const jpegIndices: number[] = [];
+      const svtIndices: number[] = [];
       for (let i = 0; i < materialCount; i++) {
-        if (resolvedPlans[i]!.effectiveMode === 'jpeg-block') {
+        const m = resolvedPlans[i]!.effectiveMode;
+        if (m === 'jpeg-block') {
           jpegIndices.push(i);
+        } else if (m === 'svt') {
+          svtIndices.push(i);
         }
       }
 
       const loadedByIndex: (GpuMaterialResource | undefined)[] = new Array(materialCount).fill(undefined);
 
+      // --- Unified SVT Batch Path (DDS, DDS+Zstd, KTX2 Raw, KTX2 BasisU, WebP/Image) ---
+      const svtBatchPromise: Promise<void> =
+        svtIndices.length === 0
+          ? Promise.resolve()
+          : (async () => {
+              const tSvt0 = performance.now();
+              const firstPlan = resolvedPlans[svtIndices[0]!]!;
+              const tileCodec: SvtTileCodec =
+                firstPlan.ov?.svtTileCodec ?? descriptor.svt?.tileCodec ?? 'dds-zstd';
+              const targetPoolFormat = selectSvtPoolFormatForDevice(
+                tileCodec,
+                this._backend.supportedTextureCompressions
+              );
+              const svtBank = await this._ensureSvtBank(targetPoolFormat);
+              signal.throwIfAborted();
+
+              if (svtBank.poolFormat !== targetPoolFormat && !svtBank.hasActiveMaterials) {
+                svtBank.setPoolFormat(targetPoolFormat);
+              }
+              if (descriptor.svt?.heatmapOverlay !== undefined || descriptor.svt?.paused !== undefined) {
+                svtBank.configure({
+                  ...(descriptor.svt.heatmapOverlay === undefined
+                    ? {}
+                    : { heatmapOverlay: descriptor.svt.heatmapOverlay }),
+                  ...(descriptor.svt.paused === undefined ? {} : { paused: descriptor.svt.paused }),
+                });
+              }
+
+              // Deduplicate identical SVT material sources (e.g., windows + windows_glass share 1 slot & tail layer).
+              const uniqueSvtRegistrations = new Map<
+                string,
+                {
+                  readonly slot: number;
+                  readonly albedoUrl: string;
+                  readonly armUrl: string;
+                  readonly normalUrl: string;
+                  readonly isNew: boolean;
+                }
+              >();
+              const matSlotEntries: {
+                readonly idx: number;
+                readonly mat: GltfPbrMaterialSpec;
+                readonly slot: number;
+                readonly svtKey: string;
+                readonly tileCodec: SvtTileCodec;
+              }[] = [];
+
+              for (const idx of svtIndices) {
+                const plan = resolvedPlans[idx]!;
+                const ov = plan.ov;
+                const mat = plan.matSpec;
+                const matTileCodec: SvtTileCodec = ov?.svtTileCodec ?? descriptor.svt?.tileCodec ?? tileCodec;
+                const albedoUrlRaw = ov?.albedoUrl ?? mat.albedo?.uri;
+                const armUrlRaw = ov?.armUrl ?? mat.arm?.uri;
+                const normalUrlRaw = ov?.normalUrl ?? mat.normal?.uri;
+                if (albedoUrlRaw === undefined || armUrlRaw === undefined || normalUrlRaw === undefined) {
+                  throw new Error(`SVT material "${mat.name}" requires albedo/arm/normal 512px tail URLs.`);
+                }
+                const albedoUrl = resolveRelativeUrl(albedoUrlRaw, baseUrl);
+                const armUrl = resolveRelativeUrl(armUrlRaw, baseUrl);
+                const normalUrl = resolveRelativeUrl(normalUrlRaw, baseUrl);
+                const tileUrlTemplate =
+                  plan.svtTileUrlRaw === undefined
+                    ? undefined
+                    : resolveRelativeUrl(plan.svtTileUrlRaw, baseUrl);
+                const svtKey = `${matTileCodec}|${albedoUrl}|${tileUrlTemplate ?? ''}`;
+
+                let reg = uniqueSvtRegistrations.get(svtKey);
+                if (reg === undefined) {
+                  let slot = this._svtKeyToSlot.get(svtKey);
+                  let isNew = false;
+                  if (slot === undefined) {
+                    slot = this._allocateSvtSlot();
+                    this._svtKeyToSlot.set(svtKey, slot);
+                    svtBank.registerMaterial({
+                      slot,
+                      name: mat.name,
+                      tileCodec: matTileCodec,
+                      baseColorFactor: mat.baseColorFactor,
+                      roughnessFactor: mat.roughnessFactor,
+                      metallicFactor: mat.metallicFactor,
+                      doubleSided: mat.doubleSided,
+                      tileUrlTemplate,
+                      cacheBinding,
+                    });
+                    isNew = true;
+                  }
+                  reg = { slot, albedoUrl, armUrl, normalUrl, isNew };
+                  uniqueSvtRegistrations.set(svtKey, reg);
+                }
+                this._svtSlotRefCounts[reg.slot] = (this._svtSlotRefCounts[reg.slot] ?? 0) + 1;
+                matSlotEntries.push({ idx, mat, slot: reg.slot, svtKey, tileCodec: matTileCodec });
+              }
+
+              // Load all unique 512px guaranteed resident tails in parallel (zero white model!).
+              await Promise.all(
+                Array.from(uniqueSvtRegistrations.values())
+                  .filter((r) => r.isNew)
+                  .map((r) =>
+                    svtBank.loadMaterialTail({
+                      slot: r.slot,
+                      albedoUrl: r.albedoUrl,
+                      armUrl: r.armUrl,
+                      normalUrl: r.normalUrl,
+                      signal,
+                    })
+                  )
+              );
+              signal.throwIfAborted();
+
+              const svtMs = Math.round((performance.now() - tSvt0) * 10) / 10;
+              const poolFmtLabel =
+                svtBank.poolFormat === 'bc7-bc5'
+                  ? { a: 'svt-bc7-srgb', m: 'svt-bc7', n: 'svt-bc5' }
+                  : svtBank.poolFormat === 'astc'
+                    ? { a: 'svt-astc-srgb', m: 'svt-astc', n: 'svt-astc' }
+                    : svtBank.poolFormat === 'etc2'
+                      ? { a: 'svt-etc2-srgb', m: 'svt-etc2', n: 'svt-eac-rg11' }
+                      : { a: 'svt-rgba8-srgb', m: 'svt-rgba8', n: 'svt-rgba8' };
+
+              for (const item of matSlotEntries) {
+                const { idx, mat, slot, svtKey } = item;
+                let released = false;
+                const svtRelease = (): void => {
+                  if (released) {
+                    return;
+                  }
+                  released = true;
+                  const nextRef = (this._svtSlotRefCounts[slot] ?? 1) - 1;
+                  this._svtSlotRefCounts[slot] = Math.max(0, nextRef);
+                  if (nextRef <= 0) {
+                    this._svtKeyToSlot.delete(svtKey);
+                    this._usedSvtSlots[slot] = 0;
+                    this._svtBank?.unregisterMaterial(slot);
+                  }
+                };
+                loadedByIndex[idx] = {
+                  name: mat.name,
+                  variant: 'svt',
+                  bindGroup: svtBank.forwardBindGroup,
+                  ownedTextures: [],
+                  flags: mat.doubleSided ? PBR_MODEL_FLAG_DOUBLE_SIDED : 0,
+                  baseColorFactor: mat.baseColorFactor,
+                  roughnessFactor: mat.roughnessFactor,
+                  metallicFactor: mat.metallicFactor,
+                  normalScale: mat.normalScale,
+                  ntcSlot: 0,
+                  svtSlot: slot,
+                  svtRelease,
+                  jpegHandle: undefined,
+                  diagnostic: {
+                    name: mat.name,
+                    codec: 'svt',
+                    albedoFormat: poolFmtLabel.a,
+                    armFormat: poolFmtLabel.m,
+                    normalFormat: poolFmtLabel.n,
+                    width: 4096,
+                    height: 4096,
+                    mipCount: 11,
+                    gpuBytes: 0,
+                    decodeMs: svtMs,
+                  },
+                };
+              }
+            })();
+
       // Overlap lazy JpegBlockCache shader/pipeline compilation with off-thread Resource Worker JPEG indexing,
       // deduplicating shared mip chains and committing ALL JPEG materials in a single GPU arena rebuild!
+      // Plan A: when `descriptor.svt?.enabled` is true, load ONLY the coarse tail mips (<=128px) on first paint
+      // and progressively stream finer JPEG mips (256 -> 512 -> 1024/4K) off-thread in Resource Worker.
       const jpegBatchPromise: Promise<void> =
         jpegIndices.length === 0
           ? Promise.resolve()
           : (async () => {
               const tJpeg0 = performance.now();
               const providerPromise = this._ensureJpegProvider();
-              const uniqueUrlsByKey = new Map<string, readonly string[]>();
+              const progressiveJpeg = svtEnabled;
+              const uniqueUrlsByKey = new Map<
+                string,
+                { readonly initialUrls: readonly string[]; readonly pendingUrls: readonly string[] }
+              >();
               const matKeys = jpegIndices.map((idx) => {
                 const plan = resolvedPlans[idx]!;
                 if (plan.jpegMipUrlsRaw === undefined || plan.jpegMipUrlsRaw.length === 0) {
@@ -564,18 +793,27 @@ export class GltfPbrModelRuntime {
                   );
                 }
                 const resolvedUrls = plan.jpegMipUrlsRaw.map((u) => resolveRelativeUrl(u, baseUrl));
-                const cacheKey = resolvedUrls.join('|');
+                const cacheKey = `${progressiveJpeg ? 'prog:' : 'full:'}${resolvedUrls.join('|')}`;
                 if (!uniqueUrlsByKey.has(cacheKey)) {
-                  uniqueUrlsByKey.set(cacheKey, resolvedUrls);
+                  if (progressiveJpeg && resolvedUrls.length >= 3) {
+                    // Last 2 mips = coarse 128px + 64px tail (~45 KiB total -> <40ms first paint!)
+                    const initialUrls = resolvedUrls.slice(-2);
+                    // Remaining finer mips ordered coarse -> fine (256 -> 512 -> 1024 -> ...)
+                    const pendingUrls = resolvedUrls.slice(0, -2).reverse();
+                    uniqueUrlsByKey.set(cacheKey, { initialUrls, pendingUrls });
+                  } else {
+                    uniqueUrlsByKey.set(cacheKey, { initialUrls: resolvedUrls, pendingUrls: [] });
+                  }
                 }
                 return { idx, mat: plan.matSpec, cacheKey };
               });
 
               const indexedByKey = new Map<string, readonly IndexedJpegMip[]>();
-              const indexJobs = Array.from(uniqueUrlsByKey.entries()).map(async ([cacheKey, urls]) => {
+              const indexJobs = Array.from(uniqueUrlsByKey.entries()).map(async ([cacheKey, entry]) => {
                 if (this._jpegProvider?.hasCachedKey(cacheKey)) {
                   return;
                 }
+                const urls = entry.initialUrls;
                 if (cacheBinding !== undefined) {
                   const bytesList = await Promise.all(urls.map((u) => fetchBytes(u)));
                   signal.throwIfAborted();
@@ -604,10 +842,10 @@ export class GltfPbrModelRuntime {
               const batchMs = Math.round((performance.now() - tJpeg0) * 10) / 10;
 
               for (let k = 0; k < matKeys.length; k++) {
-                const { idx, mat } = matKeys[k]!;
+                const { idx, mat, cacheKey } = matKeys[k]!;
                 const handle = handles[k]!;
                 const flags = PBR_MODEL_FLAG_HAS_ALBEDO | (mat.doubleSided ? PBR_MODEL_FLAG_DOUBLE_SIDED : 0);
-                loadedByIndex[idx] = {
+                const matRes: GpuMaterialResource = {
                   name: mat.name,
                   variant: 'jpegBlock',
                   bindGroup: handle.bindGroup,
@@ -618,11 +856,13 @@ export class GltfPbrModelRuntime {
                   metallicFactor: mat.metallicFactor,
                   normalScale: mat.normalScale,
                   ntcSlot: 0,
+                  svtSlot: 0,
                   jpegHandle: handle,
+                  jpegProgressiveKey: cacheKey,
                   diagnostic: {
                     name: mat.name,
                     codec: 'jpeg-block',
-                    albedoFormat: 'jpeg-mcu-cache',
+                    albedoFormat: progressiveJpeg ? 'jpeg-mcu-stream' : 'jpeg-mcu-cache',
                     armFormat: undefined,
                     normalFormat: undefined,
                     width: handle.width,
@@ -632,11 +872,30 @@ export class GltfPbrModelRuntime {
                     decodeMs: batchMs,
                   },
                 };
+                loadedByIndex[idx] = matRes;
+
+                const pending = uniqueUrlsByKey.get(cacheKey)?.pendingUrls;
+                if (pending !== undefined && pending.length > 0) {
+                  let task = this._jpegProgressiveTasks.get(cacheKey);
+                  if (task === undefined) {
+                    task = {
+                      cacheKey,
+                      remainingUrls: [...pending],
+                      cacheBinding,
+                      controller: new AbortController(),
+                      materials: [matRes],
+                      inFlight: false,
+                    };
+                    this._jpegProgressiveTasks.set(cacheKey, task);
+                  } else {
+                    task.materials.push(matRes);
+                  }
+                }
               }
             })();
 
-      const nonJpegJobs = resolvedPlans.map(async (plan, idx) => {
-        if (plan.effectiveMode === 'jpeg-block') {
+      const nonBatchJobs = resolvedPlans.map(async (plan, idx) => {
+        if (plan.effectiveMode === 'jpeg-block' || plan.effectiveMode === 'svt') {
           return;
         }
         signal.throwIfAborted();
@@ -651,7 +910,7 @@ export class GltfPbrModelRuntime {
         );
       });
 
-      await Promise.all([jpegBatchPromise, ...nonJpegJobs]);
+      await Promise.all([svtBatchPromise, jpegBatchPromise, ...nonBatchJobs]);
       for (const loaded of loadedByIndex) {
         if (loaded !== undefined) {
           materials.push(loaded);
@@ -805,6 +1064,7 @@ export class GltfPbrModelRuntime {
         metallicFactor: mat.metallicFactor,
         normalScale: mat.normalScale,
         ntcSlot: 0,
+        svtSlot: 0,
         jpegHandle: handle,
         diagnostic: {
           name: mat.name,
@@ -855,6 +1115,7 @@ export class GltfPbrModelRuntime {
         metallicFactor: mat.metallicFactor,
         normalScale: mat.normalScale,
         ntcSlot: slot,
+        svtSlot: 0,
         jpegHandle: undefined,
         diagnostic: {
           name: mat.name,
@@ -955,6 +1216,7 @@ export class GltfPbrModelRuntime {
           metallicFactor: mat.metallicFactor,
           normalScale: mat.normalScale,
           ntcSlot: 0,
+          svtSlot: 0,
           jpegHandle: undefined,
           diagnostic: {
             name: mat.name,
@@ -1121,6 +1383,7 @@ export class GltfPbrModelRuntime {
         metallicFactor: mat.metallicFactor,
         normalScale: mat.normalScale,
         ntcSlot: 0,
+        svtSlot: 0,
         jpegHandle: undefined,
         diagnostic: {
           name: mat.name,
@@ -1339,7 +1602,7 @@ export class GltfPbrModelRuntime {
         f32[base + 66] = mat.normalScale;
         f32[base + 67] = hdrScale;
         u32[base + 68] = mat.flags;
-        u32[base + 69] = mat.ntcSlot;
+        u32[base + 69] = mat.variant === 'svt' ? mat.svtSlot : mat.ntcSlot;
         u32[base + 70] = mat.jpegHandle?.textureId ?? 0;
         u32[base + 71] = this._frameSerial >>> 0;
 
@@ -1369,18 +1632,25 @@ export class GltfPbrModelRuntime {
       cursor * DRAW_UNIFORM_STRIDE
     );
     this._ntcBank.flushUniforms();
+    this._svtBank?.prepareFrame();
+    this._stepJpegProgressiveStreaming();
   }
 
   encode(encoder: GPUCommandEncoder): void {
-    if (this._destroyed || this._frameJpegDraws.length === 0 || this._jpegProvider === undefined) {
+    if (this._destroyed) {
       return;
     }
-    this._jpegProvider.encodePrePass(
-      encoder,
-      this._frameJpegDraws,
-      this._viewUniformBuffer,
-      this._drawUniformBuffer
-    );
+    if (this._frameJpegDraws.length > 0 && this._jpegProvider !== undefined) {
+      this._jpegProvider.encodePrePass(
+        encoder,
+        this._frameJpegDraws,
+        this._viewUniformBuffer,
+        this._drawUniformBuffer
+      );
+    }
+    if (this._svtBank?.hasActiveMaterials) {
+      this._svtBank.encodeFeedbackReadback(encoder);
+    }
   }
 
   encodeSurface(
@@ -1425,9 +1695,11 @@ export class GltfPbrModelRuntime {
         const g2 =
           draw.material.variant === 'ntcSample'
             ? this._ntcBank.bindGroup
-            : draw.material.variant === 'jpegBlock' && this._jpegProvider instanceof JpegBlockCache
-              ? this._jpegProvider.sampleBindGroup
-              : draw.material.bindGroup;
+            : draw.material.variant === 'svt' && this._svtBank !== undefined
+              ? this._svtBank.forwardBindGroup
+              : draw.material.variant === 'jpegBlock' && this._jpegProvider instanceof JpegBlockCache
+                ? this._jpegProvider.sampleBindGroup
+                : draw.material.bindGroup;
         if (g2 !== lastGroup2) {
           pass.setBindGroup(2, g2);
           lastGroup2 = g2;
@@ -1444,6 +1716,7 @@ export class GltfPbrModelRuntime {
 
   settle(submitted: boolean): void {
     this._jpegProvider?.settle(submitted);
+    this._svtBank?.settle(submitted);
   }
 
   inspectDiagnostics(): GltfPbrDiagnostics {
@@ -1452,6 +1725,7 @@ export class GltfPbrModelRuntime {
     let totalGpuBytes = 0;
     let hasActiveNtcSample = false;
     let hasActiveJpegBlock = false;
+    let hasActiveSvt = false;
     const materials: GltfPbrMaterialDiagnostic[] = [];
     for (const m of this._models.values()) {
       if (m.destroyed) {
@@ -1465,6 +1739,8 @@ export class GltfPbrModelRuntime {
           hasActiveNtcSample = true;
         } else if (mat.variant === 'jpegBlock') {
           hasActiveJpegBlock = true;
+        } else if (mat.variant === 'svt') {
+          hasActiveSvt = true;
         } else {
           totalGpuBytes += mat.diagnostic.gpuBytes;
         }
@@ -1476,12 +1752,18 @@ export class GltfPbrModelRuntime {
     if (hasActiveJpegBlock && this._jpegProvider !== undefined) {
       totalGpuBytes += this._jpegProvider.gpuBytes;
     }
+    const svtDiag =
+      hasActiveSvt && this._svtBank !== undefined ? this._svtBank.inspectDiagnostics() : undefined;
+    if (svtDiag !== undefined) {
+      totalGpuBytes += svtDiag.totalGpuBytes;
+    }
     return {
       modelCount: this._models.size,
       drawCount,
       triangleCount,
       totalGpuBytes,
       materials,
+      ...(svtDiag === undefined ? {} : { svt: svtDiag }),
     };
   }
 
@@ -1504,6 +1786,98 @@ export class GltfPbrModelRuntime {
         },
       ],
     });
+  }
+
+  private _allocateSvtSlot(): number {
+    for (let i = 0; i < this._usedSvtSlots.length; i++) {
+      if (this._usedSvtSlots[i] === 0) {
+        this._usedSvtSlots[i] = 1;
+        return i;
+      }
+    }
+    throw new RangeError('GltfPbrModelRuntime exceeded 256 active SVT material slots.');
+  }
+
+  private _ensureSvtBank(initialPoolFormat: SvtPoolFormat): Promise<SvtTextureBank> {
+    if (this._svtBank !== undefined) {
+      return Promise.resolve(this._svtBank);
+    }
+    this._svtBankPromise ??= (async () => {
+      const bank = await SvtTextureBank.create(this._backend, this._resources, initialPoolFormat);
+      if (this._destroyed) {
+        bank.destroy();
+        throw new Error('GltfPbrModelRuntime destroyed while initializing SvtTextureBank.');
+      }
+      bank.configure(this._pendingSvtControl);
+      await this.program.registerSvtVariant(bank.forwardLayout);
+      const compileJobs: Promise<void>[] = [];
+      if (this._preparedTargets.size === 0) {
+        compileJobs.push(this.program.ensurePipelinesForFormat('svt', this._backend.format, false));
+      } else {
+        for (const targetKey of this._preparedTargets) {
+          const sep = targetKey.lastIndexOf('|');
+          const fmt = targetKey.slice(0, sep) as GPUTextureFormat;
+          const temp = targetKey.slice(sep + 1) === '1';
+          compileJobs.push(this.program.ensurePipelinesForFormat('svt', fmt, temp));
+        }
+      }
+      await Promise.all(compileJobs);
+      this._svtBank = bank;
+      return bank;
+    })();
+    return this._svtBankPromise;
+  }
+
+  private _stepJpegProgressiveStreaming(): void {
+    if (
+      this._destroyed ||
+      this._jpegProgressiveTasks.size === 0 ||
+      !(this._jpegProvider instanceof JpegBlockCache)
+    ) {
+      return;
+    }
+    const cache = this._jpegProvider;
+    for (const task of this._jpegProgressiveTasks.values()) {
+      if (this._jpegProgressiveInFlight >= 4) {
+        break;
+      }
+      if (task.inFlight || task.remainingUrls.length === 0) {
+        continue;
+      }
+      const nextUrl = task.remainingUrls.shift()!;
+      task.inFlight = true;
+      this._jpegProgressiveInFlight++;
+      void (async () => {
+        try {
+          const signal = task.controller.signal;
+          const op = this._resources.indexJpeg({ urls: [nextUrl] }, signal, 10);
+          const res = await op.promise;
+          if (this._destroyed || signal.aborted) {
+            return;
+          }
+          const updated = cache.appendMipsToKey(task.cacheKey, res.mips);
+          if (updated !== undefined) {
+            for (const mat of task.materials) {
+              mat.diagnostic = {
+                ...mat.diagnostic,
+                width: updated.width,
+                height: updated.height,
+                mipCount: updated.mipCount,
+                gpuBytes: updated.gpuBytes,
+              };
+            }
+          }
+        } catch {
+          // Ignore aborted progressive upgrades when model unmounts.
+        } finally {
+          task.inFlight = false;
+          this._jpegProgressiveInFlight = Math.max(0, this._jpegProgressiveInFlight - 1);
+          if (task.remainingUrls.length === 0) {
+            this._jpegProgressiveTasks.delete(task.cacheKey);
+          }
+        }
+      })();
+    }
   }
 
   private _allocateNtcSlot(): number {
@@ -1563,6 +1937,20 @@ export class GltfPbrModelRuntime {
       this._ntcBank.unregisterSlot(mat.ntcSlot);
       this._usedNtcSlots[mat.ntcSlot] = 0;
     }
+    mat.svtRelease?.();
+    if (mat.jpegProgressiveKey !== undefined) {
+      const task = this._jpegProgressiveTasks.get(mat.jpegProgressiveKey);
+      if (task !== undefined) {
+        const idx = task.materials.indexOf(mat);
+        if (idx >= 0) {
+          task.materials.splice(idx, 1);
+        }
+        if (task.materials.length === 0) {
+          task.controller.abort();
+          this._jpegProgressiveTasks.delete(mat.jpegProgressiveKey);
+        }
+      }
+    }
     mat.jpegHandle?.release();
   }
 
@@ -1591,6 +1979,11 @@ export class GltfPbrModelRuntime {
     for (const record of Array.from(this._models.values())) {
       this._unmountRecord(record);
     }
+    for (const task of this._jpegProgressiveTasks.values()) {
+      task.controller.abort();
+    }
+    this._jpegProgressiveTasks.clear();
+    this._svtBank?.destroy();
     this._jpegProvider?.destroy();
     this._ntcDecoder?.destroy();
     this._ntcBank.destroy();

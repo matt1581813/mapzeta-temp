@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>MapZeta 普通 glTF 全纹理编解码验证（5 大体系）</title>
+    <title>MapZeta 普通 glTF 全纹理编解码 × SVT 虚拟纹理验证</title>
     <style>
       html,
       body {
@@ -24,8 +24,8 @@
         position: fixed;
         top: 14px;
         left: 14px;
-        width: 440px;
-        background: rgba(11, 17, 28, 0.88);
+        width: 448px;
+        background: rgba(11, 17, 28, 0.9);
         border: 1px solid rgba(110, 148, 210, 0.28);
         border-radius: 12px;
         padding: 14px 16px;
@@ -36,7 +36,7 @@
         line-height: 1.45;
       }
       #hud h1 {
-        margin: 0 0 8px 0;
+        margin: 0 0 6px 0;
         font-size: 14px;
         font-weight: 700;
         color: #f3f7ff;
@@ -64,8 +64,11 @@
       .v.ok {
         color: #67e8a5;
       }
+      .v.accent {
+        color: #60a5fa;
+      }
       .sec {
-        margin-top: 10px;
+        margin-top: 9px;
         margin-bottom: 5px;
         color: #8ea4c8;
         font-size: 11px;
@@ -123,20 +126,96 @@
         color: #93c5fd;
         font-size: 11px;
       }
+      #svtPageTableBox {
+        display: none;
+        position: fixed;
+        top: 14px;
+        right: 14px;
+        width: 336px;
+        background: rgba(11, 17, 28, 0.9);
+        border: 1px solid rgba(110, 148, 210, 0.28);
+        border-radius: 12px;
+        padding: 12px 14px;
+        backdrop-filter: blur(10px);
+        box-shadow: 0 12px 34px rgba(0, 0, 0, 0.45);
+        z-index: 10;
+        font-size: 11px;
+      }
+      .pt-hdr {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-bottom: 8px;
+        font-weight: 700;
+        color: #f3f7ff;
+      }
+      .pt-hdr span.hint {
+        color: #67e8a5;
+        font-weight: 500;
+        font-size: 10px;
+      }
+      #svtMinimapGrid {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 8px;
+      }
+      .pt-cell {
+        text-align: center;
+      }
+      .pt-cell canvas {
+        width: 96px;
+        height: 96px;
+        border-radius: 6px;
+        border: 1px solid rgba(130, 165, 225, 0.25);
+        image-rendering: pixelated;
+        background: #1e293b;
+      }
+      .pt-cell .lbl {
+        margin-top: 3px;
+        color: #9bb1d4;
+        font-size: 10px;
+      }
+      .pt-legend {
+        display: flex;
+        justify-content: space-between;
+        margin-top: 8px;
+        color: #8ea4c8;
+        font-size: 10px;
+      }
+      .pt-dot {
+        display: inline-block;
+        width: 8px;
+        height: 8px;
+        border-radius: 2px;
+        margin-right: 3px;
+        vertical-align: middle;
+      }
     </style>
   </head>
   <body>
     <div id="viewport"></div>
     <div id="hud">
-      <h1>MapZeta 普通 glTF PBR · 全纹理体系实机验证</h1>
-      <div class="sub">纯标准 glTF 前向 PBR 渲染链（零 Nanite VisBuffer · 复用通用 shared/gpu/resource 纹理层）</div>
+      <h1>MapZeta 普通 glTF PBR · 统一纹理 × SVT 虚拟纹理</h1>
+      <div class="sub">纯标准 glTF 前向渲染链（零 Nanite VisBuffer · 片元内嵌 2×4 SVT 反馈）</div>
 
-      <div class="kv"><span class="k">当前编解码模式</span><span class="v ok" id="modeLabel">—</span></div>
+      <div class="kv"><span class="k">当前模式</span><span class="v ok" id="modeLabel">—</span></div>
       <div class="kv"><span class="k">渲染路径 / 几何</span><span class="v" id="geomStats">—</span></div>
       <div class="kv"><span class="k">纹理显存 / 耗时</span><span class="v" id="memStats">—</span></div>
+      <div class="kv" id="svtPoolRow" style="display: none">
+        <span class="k">SVT 页池 / 热锁 / Bias</span><span class="v accent" id="svtPoolStats">—</span>
+      </div>
+      <div class="kv" id="svtTilesRow" style="display: none">
+        <span class="k">已就绪局部块 (4K/2K/1K)</span><span class="v ok" id="svtTilesStats">—</span>
+      </div>
       <div class="kv"><span class="k">实时帧率 (FPS)</span><span class="v" id="fpsStats">—</span></div>
 
-      <div class="sec">切换纹理编码体系（同一份普通 glTF 建筑实时热切）</div>
+      <div class="sec">驻留模式（与底层纹理编解码正交）</div>
+      <div class="btn-row" id="residencyButtons">
+        <button data-svt="0" class="active">整层 Mip</button>
+        <button data-svt="1">SVT 局部 Tile 虚拟纹理</button>
+      </div>
+
+      <div class="sec">底层纹理编解码器</div>
       <div class="btn-row" id="modeButtons">
         <button data-mode="image">WebP RGBA8</button>
         <button data-mode="dds">DDS BC7+BC5</button>
@@ -144,9 +223,15 @@
         <button data-mode="ktx2-raw">KTX2 Raw+Zstd</button>
         <button data-mode="ktx2-basisu">KTX2 BasisU→BC7</button>
         <button data-mode="ktx2-basisu-bc1">KTX2 BasisU→BC1</button>
-        <button data-mode="ntc-decode">NV NTC 解码</button>
         <button data-mode="ntc-sample">NV NTC 实时神经</button>
         <button data-mode="jpeg-block">jpeg_textures 块缓存</button>
+      </div>
+
+      <div class="sec" id="svtCtrlSec" style="display: none">SVT 实时控制</div>
+      <div class="btn-row" id="svtControls" style="display: none">
+        <button id="svtHeatmapBtn">热力框:开</button>
+        <button id="svtPauseBtn">暂停下载:关</button>
+        <button id="svtClearBtn">清页池重测</button>
       </div>
 
       <div class="sec">测试机位</div>
@@ -167,6 +252,21 @@
 
       <div id="status">正在初始化 WebGPU Viewer…</div>
     </div>
+
+    <div id="svtPageTableBox">
+      <div class="pt-hdr">
+        <span>UV 虚拟页表实时状态 (32×32 = 4K)</span>
+        <span class="hint">白点=当前可见</span>
+      </div>
+      <div id="svtMinimapGrid"></div>
+      <div class="pt-legend">
+        <span><i class="pt-dot" style="background: #1e293b"></i>512兜底</span>
+        <span><i class="pt-dot" style="background: #3b82f6"></i>1K Tile</span>
+        <span><i class="pt-dot" style="background: #f59e0b"></i>2K Tile</span>
+        <span><i class="pt-dot" style="background: #22c55e"></i>4K Tile</span>
+      </div>
+    </div>
+
     <script type="module" src="./main.js"></script>
   </body>
 </html>
