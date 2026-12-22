@@ -42,6 +42,135 @@ fn lcBounds(uv: vec2f, pitchRef: f32) -> vec2f {
   return vec2f(lcFloorH(peak.y) - 0.002, min(lcRoofH(peak.x), topMax) + 0.003);
 }
 
+// Conservative column vertical bounds for lcTier > 0u using exact weather patch maxima,
+// 5-point growth envelope with curvature pad, and interval-arithmetic upperBound sweep.
+// Returns vec2f(1.0, 0.0) when the entire column is guaranteed clear sky across all h in [0, 1].
+fn lcConservativeBounds(base: vec3f, uv: vec2f, pitchRef: f32, centerGrowth: LcGrowth) -> vec2f {
+  let centre = fract(uv) * 512.0 - vec2f(0.5);
+  let radius = vec2f(0.5 * pitchRef * (512.0 / LC_CELL_PERIOD) + 0.0625);
+  let first = vec2i(floor(centre - radius));
+  let last = vec2i(floor(centre + radius)) + vec2i(1);
+  var peakR = 0.0;
+  var peakG = 0.0;
+  var peakB = 0.0;
+  var peakA = 0.0;
+  for (var y = first.y; y <= last.y; y += 2) {
+    for (var x = first.x; x <= last.x; x += 2) {
+      let corner = (vec2f(f32(x), f32(y)) + vec2f(1.0)) / 512.0;
+      peakR = max(peakR, lcMax4(textureGather(0, lcWeatherMapTex, lcRepeatLinear, corner)));
+      peakG = max(peakG, lcMax4(textureGather(1, lcWeatherMapTex, lcRepeatLinear, corner)));
+      peakB = max(peakB, lcMax4(textureGather(2, lcWeatherMapTex, lcRepeatLinear, corner)));
+      peakA = max(peakA, lcMax4(textureGather(3, lcWeatherMapTex, lcRepeatLinear, corner)));
+    }
+  }
+  let peakClimate = vec4f(peakR, peakG, peakB, peakA);
+  let halfSpan = 0.55 * pitchRef;
+  let g00 = lcGrowthAt(base + vec3f(-halfSpan, 0.0, -halfSpan), peakClimate, 0.0);
+  let g10 = lcGrowthAt(base + vec3f(halfSpan, 0.0, -halfSpan), peakClimate, 0.0);
+  let g01 = lcGrowthAt(base + vec3f(-halfSpan, 0.0, halfSpan), peakClimate, 0.0);
+  let g11 = lcGrowthAt(base + vec3f(halfSpan, 0.0, halfSpan), peakClimate, 0.0);
+
+  let pad = select(0.040, 0.070, pitchRef > 120.0);
+  let pLift = min(vec4f(1.0), max(centerGrowth.lift, max(max(g00.lift, g10.lift), max(g01.lift, g11.lift))) + vec4f(pad));
+  let pCell = min(vec4f(1.0), max(centerGrowth.cell, max(max(g00.cell, g10.cell), max(g01.cell, g11.cell))) + vec4f(pad));
+  let pSyn = max(centerGrowth.synopticBias, max(max(g00.synopticBias, g10.synopticBias), max(g01.synopticBias, g11.synopticBias)))
+           + pad * 0.55 * lc.organization.x;
+  let minLocalTop = max(
+    0.20,
+    min(centerGrowth.localTop, min(min(g00.localTop, g10.localTop), min(g01.localTop, g11.localTop))) - pad * 0.6
+  );
+
+  let cloud = lc.cloudWeather.x;
+  let deck = lc.organization.w;
+  let overcastW = deck * deck;
+  let weather = peakR;
+  let cloudType = peakG;
+  let water = lcRainCell(peakA);
+  let roofH = lcRoofH(cloudType);
+  let liftMix = smoothstep(0.24, 0.76, pCell.g * 0.48 + pCell.b * 0.24 + cloudType * 0.34 + 0.18 * (pCell.r - 0.43));
+  let pConv = clamp(liftMix * (0.52 + lc.organization.z) - 0.14 * deck, 0.0, 1.0);
+  let towerP = smoothstep(0.24, 0.84, weather * 0.28 + pCell.b * 0.32 + cloudType * 0.28 + pLift.b * 0.12);
+  let towerS = smoothstep(0.34, 0.82, pCell.r * 0.48 + pLift.g * 0.34 + cloudType * 0.18);
+  let towerMix = max(towerP, towerS * 0.74);
+  let deepLayerMask = smoothstep(1500.0, 2900.0, lc.cloudGeom.y);
+  let minTop = mix(0.56, 0.28, deepLayerMask);
+  let growthPow = select(towerMix, pow(max(1e-5, towerMix), 1.0 + 0.42 * deepLayerMask), deepLayerMask > 0.0);
+  let tower = mix(minTop, 0.99, growthPow) + (lc.organization.z - 0.55) * (growthPow - 0.32) * 0.42;
+  let pLocalTop = min(roofH, mix(tower, 0.68 + 0.16 * growthPow, overcastW));
+
+  let floorH = lcFloorH(peakB) - 0.002;
+  let ceilH = min(roofH, pLocalTop + 0.015) + 0.003;
+  if (ceilH <= floorH) {
+    return vec2f(1.0, 0.0);
+  }
+
+  // Exact monotone upper-bound quantities across the cell (minCalmSheet uses upper cell/cloudType/convection).
+  let minCalmSheet = overcastW * smoothstep(0.22, 0.66,
+    0.72 - (pCell.b - 0.5) * 0.90 - (cloudType - 0.45) * 0.60 - (pConv - 0.45) * 0.45);
+  let rising =
+    (pLift.g - 0.5) * 0.74 +
+    (weather - 0.5) * 0.78 +
+    0.14 * (pLift.r - 0.46) +
+    0.32 * (pCell.g - 0.493) +
+    0.12 * (pCell.r - 0.473) +
+    0.15 * (pCell.b - 0.49) +
+    0.10 * (cloudType - 0.5) +
+    pSyn;
+  let heat = 1.0 - 0.55 * lc.cloudWeather.z;
+  let heroSeed = smoothstep(0.40, 0.84, weather * 0.34 + pCell.b * 0.34 + cloudType * 0.18 + pLift.b * 0.14 + pSyn * 0.35);
+  let head = heat * (0.156 + 1.424 * max(0.0, rising) + 0.16 * pConv + 0.34 * heroSeed);
+  let towA = 0.29 - 0.094 * heat - 0.185 * pConv;
+  let towB = 0.34 - 0.125 * pConv - 0.06 * heroSeed;
+  let capCoeff = (0.178 * (pConv - 0.46) + 0.107 * (pLift.g - 0.41)) * (1.0 - 0.55 * minCalmSheet);
+  let calm = 1.0 - smoothstep(0.318, 0.587, cloud);
+  let cloudCut = 0.98 * (1.0 - smoothstep(0.0, 0.31, cloud));
+  let massConst =
+    rising - 0.168 + 0.433 * (cloud - 0.32) + (0.022 + 0.071 * deck) * (water - 0.5) -
+    (1.0 - heroSeed) * (1.0 - deck) * (0.048 + 0.048 * deepLayerMask) -
+    calm * 0.068;
+  let stratusConst =
+    0.115 + 0.34 * (weather - 0.5) + 0.28 * (pLift.b - 0.5) + pSyn * 0.55 + deck * (water - 0.5) * 0.136;
+  let humilisScale = smoothstep(0.24, 0.66, weather) * (1.0 - deck * 0.75) * smoothstep(0.20, 0.44, cloud);
+
+  var minH = 1.0;
+  var maxH = 0.0;
+  let invTopHi = 1.0 / max(0.05, pLocalTop);
+  let invTopLo = 1.0 / minLocalTop;
+  let bandStep = (ceilH - floorH) * (1.0 / 16.0);
+  for (var s = 0; s < 16; s++) {
+    let hLo = floorH + f32(s) * bandStep;
+    let hHi = hLo + bandStep;
+    let hcLo = clamp(hLo * invTopHi, 0.0, 1.0);
+    let hcHi = clamp(hHi * invTopLo, 0.0, 1.0);
+    let humBandMax = smoothstep(0.04, 0.15, hcHi) * (1.0 - smoothstep(0.18, 0.36, hcLo));
+    var bandLive = humBandMax * humilisScale > 0.02;
+    if (!bandLive) {
+      let minTow = towA * hcLo * hcLo + towB * hcLo * hcLo * hcLo;
+      let minLclRoll = (1.0 - smoothstep(0.0, 0.14, hcHi)) * (0.14 - 0.06 * deck);
+      let capH = select(hcLo, hcHi, capCoeff >= 0.0);
+      let capTerm = clamp(2.44 * capH - 0.51, 0.0, 1.0) * capCoeff;
+      let massHi =
+        massConst - minTow + head * hcHi * 0.37 - minLclRoll + capTerm +
+        heroSeed * (0.045 + 0.125 * smoothstep(0.18, 0.72, hcHi));
+      let minDist30 = select(0.0, min(abs(hcLo - 0.30), abs(hcHi - 0.30)), hcLo > 0.30 || hcHi < 0.30);
+      let stratusHi = stratusConst - 0.46 * minDist30;
+      let billowMax = (0.31 + 0.24 * hcHi) * (1.0 - 0.68 * minCalmSheet) + 0.065 * (1.0 - deck);
+      let crownU0 = max(0.0, (hcLo - 0.54) * (1.0 / 0.46));
+      let minCrown = max(0.0, crownU0 * (0.84 * crownU0 - 0.365));
+      let ub = max(massHi + billowMax, stratusHi + 0.10 - 0.305 * (1.0 - deck)) + 0.027 - cloudCut - minCrown;
+      bandLive = ub > -0.18;
+    }
+    if (bandLive) {
+      minH = min(minH, hLo);
+      maxH = max(maxH, hHi);
+    }
+  }
+  if (minH > maxH) {
+    return vec2f(1.0, 0.0);
+  }
+  return vec2f(max(floorH, minH - 0.003), min(ceilH, maxH + 0.003));
+}
+
 fn lcProfileColumn(cell: vec2i, pitch: f32) -> LcProfileColumn {
   let pitchRef = pitch / lc.cloudGeom.z;
   let en = (vec2f(cell) + vec2f(0.5) - lcGridOrigin(pitch)) * pitchRef;
@@ -49,7 +178,9 @@ fn lcProfileColumn(cell: vec2i, pitch: f32) -> LcProfileColumn {
   let base = vec3f(xz.x, LC_REF_BASE + LC_FIELD_BIAS.y, xz.y);
   let uv = lcWeatherUV(base);
   let climate = textureSampleLevel(lcWeatherMapTex, lcRepeatLinear, uv, 0.0);
-  return LcProfileColumn(base, climate, lcGrowthAt(base, climate, 0.0), lcBounds(uv, pitchRef), pitchRef * 0.44);
+  let growth = lcGrowthAt(base, climate, 0.0);
+  let bounds = select(lcBounds(uv, pitchRef), lcConservativeBounds(base, uv, pitchRef, growth), lcTier > 0u);
+  return LcProfileColumn(base, climate, growth, bounds, pitchRef * 0.44);
 }
 
 fn lcSlice(c: LcProfileColumn, h: f32) -> f32 {
