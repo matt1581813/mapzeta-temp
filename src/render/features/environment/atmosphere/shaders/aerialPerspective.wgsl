@@ -86,73 +86,198 @@ fn atm_integrateT(ray: AtmosphereRay, distance: f32, steps: u32) -> vec3f {
 @group(2) @binding(1) var multipleScatteringTexture:texture_2d<f32>;
 @group(2) @binding(2) var outputTexture:texture_storage_3d<rgba16float,write>;
 @group(2) @binding(3) var physicalColumnOutput:texture_storage_2d<rgba32float,write>;
+@group(0) @binding(0) var lutSampler:sampler;
 override ATM_COLUMN_STEPS:u32=24u;
 
-fn atm_loadT(uv: vec2f) -> vec3f {
-  let size = vec2i(textureDimensions(transmittanceTexture));
-  let xy = clamp(uv,vec2f(0.0),vec2f(1.0))*vec2f(size-vec2i(1));
-  let a=vec2i(floor(xy)); let b=min(a+vec2i(1),size-vec2i(1)); let f=fract(xy);
-  return mix(mix(textureLoad(transmittanceTexture,a,0).rgb,textureLoad(transmittanceTexture,vec2i(b.x,a.y),0).rgb,f.x),mix(textureLoad(transmittanceTexture,vec2i(a.x,b.y),0).rgb,textureLoad(transmittanceTexture,b,0).rgb,f.x),f.y);
-}
-fn atm_lightT(position: vec3f, height: f32, direction: vec3f) -> vec3f {
-  let r = atmosphere.radii.x+height;
-  let mu = dot(position,direction)/r;
-  let horizon = -sqrt(max(0.0,height*(2.0*atmosphere.radii.x+height)))/r;
-  if (mu < horizon) { return vec3f(0.0); }
-  return atm_loadT(atm_transmittanceUv(height,mu));
+struct AtmosphereRayCtx {
+  R: f32,
+  Rtop: f32,
+  atmoH: f32,
+  invAtmoH: f32,
+  H: f32,
+  invH: f32,
+  invRayH: f32,
+  invMieH: f32,
+  invOzLow: f32,
+  invOzHigh: f32,
+  tScale: vec2f,
+  tBias: vec2f,
+  msScale: vec2f,
+  msBias: vec2f,
+  originLen: f32,
+  twoDotOriginDir: f32,
+  hasSun: bool,
+  solar: bool,
+  dotOriginSun: f32,
+  sunCos: f32,
+  sunRayPhase: vec3f,
+  sunMiePhase: vec3f,
+  sunRad: vec3f,
+  hasMoon: bool,
+  dotOriginMoon: f32,
+  moonCos: f32,
+  moonRayPhase: vec3f,
+  moonMiePhase: vec3f,
+  moonRad: vec3f,
+};
+
+fn atm_buildRayCtx(ray:AtmosphereRay) -> AtmosphereRayCtx {
+  let R=atmosphere.radii.x;
+  let Rtop=atmosphere.radii.y;
+  let atmoH=Rtop-R;
+  let H=sqrt(atmoH*(Rtop+R));
+  let tSize=vec2f(textureDimensions(transmittanceTexture));
+  let msSize=vec2f(textureDimensions(multipleScatteringTexture));
+  let hasSun=atmosphere.sunDirectionLux.w>0.0;
+  let solar=atmosphere.sunColor.w>0.5;
+  var dotOriginSun=0.0;
+  var sunCos=0.0;
+  var sunRayPhase=vec3f(0.0);
+  var sunMiePhase=vec3f(0.0);
+  var sunRad=vec3f(0.0);
+  if (hasSun) {
+    let light=atmosphere.sunDirectionLux.xyz;
+    dotOriginSun=dot(ray.origin,light);
+    sunCos=dot(ray.direction,light);
+    sunRayPhase=atmosphere.rayleigh.rgb*atm_rayleighPhase(sunCos);
+    sunMiePhase=atmosphere.mieScatter.rgb*atm_miePhase(sunCos);
+    sunRad=atmosphere.sunColor.rgb*atmosphere.sunDirectionLux.w*(1.0+atmosphere.displayOptions.w);
+  }
+  let hasMoon=atmosphere.moonDirectionLux.w>0.0;
+  var dotOriginMoon=0.0;
+  var moonCos=0.0;
+  var moonRayPhase=vec3f(0.0);
+  var moonMiePhase=vec3f(0.0);
+  var moonRad=vec3f(0.0);
+  if (hasMoon) {
+    let light=atmosphere.moonDirectionLux.xyz;
+    dotOriginMoon=dot(ray.origin,light);
+    moonCos=dot(ray.direction,light);
+    moonRayPhase=atmosphere.rayleigh.rgb*atm_rayleighPhase(moonCos);
+    moonMiePhase=atmosphere.mieScatter.rgb*atm_miePhase(moonCos);
+    moonRad=atmosphere.moonColor.rgb*atmosphere.moonDirectionLux.w;
+  }
+  return AtmosphereRayCtx(
+    R,Rtop,atmoH,1.0/atmoH,H,1.0/H,
+    1.0/atmosphere.radii.z,1.0/atmosphere.radii.w,
+    1.0/(atmosphere.ozone.y-atmosphere.ozone.x),1.0/(atmosphere.ozone.z-atmosphere.ozone.y),
+    (tSize-vec2f(1.0))/tSize,vec2f(0.5)/tSize,
+    (msSize-vec2f(1.0))/msSize,vec2f(0.5)/msSize,
+    length(ray.origin),2.0*dot(ray.origin,ray.direction),
+    hasSun,solar,dotOriginSun,sunCos,sunRayPhase,sunMiePhase,sunRad,
+    hasMoon,dotOriginMoon,moonCos,moonRayPhase,moonMiePhase,moonRad
+  );
 }
 
-fn atm_loadMS(height:f32, mu:f32) -> vec3f {
-  let size=vec2i(textureDimensions(multipleScatteringTexture));
-  // This is the inverse of MS generation, not a clamp of the camera position.
-  let uv=clamp(vec2f((1.0+sign(mu)*sqrt(abs(mu)))*.5,sqrt(max(0.0,height/(atmosphere.radii.y-atmosphere.radii.x)))),vec2f(0.0),vec2f(1.0));
-  let xy=uv*vec2f(size-vec2i(1)); let a=vec2i(floor(xy)); let b=min(a+vec2i(1),size-vec2i(1)); let f=fract(xy);
-  return mix(mix(textureLoad(multipleScatteringTexture,a,0).rgb,textureLoad(multipleScatteringTexture,vec2i(b.x,a.y),0).rgb,f.x),mix(textureLoad(multipleScatteringTexture,vec2i(a.x,b.y),0).rgb,textureLoad(multipleScatteringTexture,b,0).rgb,f.x),f.y);
+fn atm_densityFast(height:f32,ctx:AtmosphereRayCtx) -> vec3f {
+  if (height < -0.001 || height > ctx.atmoH) { return vec3f(0.0); }
+  let h=max(height,0.0);
+  let ozone=max(0.0,min((h-atmosphere.ozone.x)*ctx.invOzLow,(atmosphere.ozone.z-h)*ctx.invOzHigh));
+  return vec3f(exp(-h*ctx.invRayH),exp(-h*ctx.invMieH),ozone);
+}
+
+fn atm_lightTFast(height:f32,dotPosLight:f32,ctx:AtmosphereRayCtx) -> vec3f {
+  let rho=sqrt(max(0.0,height*(2.0*ctx.R+height)));
+  if (dotPosLight < -rho) { return vec3f(0.0); }
+  let r=ctx.R+height;
+  let diff=ctx.Rtop-r;
+  let d=max(0.0,sqrt(max(0.0,dotPosLight*dotPosLight+diff*(ctx.Rtop+r)))-dotPosLight);
+  let uv=clamp(vec2f((d-diff)/max(rho+ctx.H-diff,1.0e-6),rho*ctx.invH),vec2f(0.0),vec2f(1.0));
+  return textureSampleLevel(transmittanceTexture,lutSampler,uv*ctx.tScale+ctx.tBias,0.0).rgb;
+}
+
+fn atm_loadMSFast(height:f32,mu:f32,ctx:AtmosphereRayCtx) -> vec3f {
+  let uv=clamp(vec2f((1.0+sign(mu)*sqrt(abs(mu)))*0.5,sqrt(max(0.0,height*ctx.invAtmoH))),vec2f(0.0),vec2f(1.0));
+  return textureSampleLevel(multipleScatteringTexture,lutSampler,uv*ctx.msScale+ctx.msBias,0.0).rgb;
 }
 /* ATM_PIXEL_RAY */
 /* ATM_VIEW_DISTANCE */
-fn atm_viewSource(position:vec3f,height:f32,viewDirection:vec3f,density:vec3f) -> vec3f {
+fn atm_viewSourceFast(height:f32,t:f32,density:vec3f,ctx:AtmosphereRayCtx) -> vec3f {
   var source=vec3f(0.0);
   let sigmaS=atmosphere.rayleigh.rgb*density.x+atmosphere.mieScatter.rgb*density.y;
-  if (atmosphere.sunDirectionLux.w>0.0) {
-    let light=atmosphere.sunDirectionLux.xyz;
-    let phase=atmosphere.rayleigh.rgb*density.x*atm_rayleighPhase(dot(viewDirection,light))+atmosphere.mieScatter.rgb*density.y*atm_miePhase(dot(viewDirection,light));
-    let solar=atmosphere.sunColor.w>.5;
-    let T=select(vec3f(1.0),atm_lightT(position,height,light),solar);
-    let MS=select(vec3f(0.0),atm_loadMS(height,dot(position,light)/(atmosphere.radii.x+height)),solar);
-    source+=(phase*T+sigmaS*MS)*atmosphere.sunColor.rgb*atmosphere.sunDirectionLux.w*(1.+atmosphere.displayOptions.w);
+  let invR=1.0/(ctx.R+height);
+  if (ctx.hasSun) {
+    let dotPosLight=ctx.dotOriginSun+t*ctx.sunCos;
+    let phase=ctx.sunRayPhase*density.x+ctx.sunMiePhase*density.y;
+    var T=vec3f(1.0);
+    var MS=vec3f(0.0);
+    if (ctx.solar) {
+      T=atm_lightTFast(height,dotPosLight,ctx);
+      MS=atm_loadMSFast(height,dotPosLight*invR,ctx);
+    }
+    source+=(phase*T+sigmaS*MS)*ctx.sunRad;
   }
-  if (atmosphere.moonDirectionLux.w>0.0) {
-    let light=atmosphere.moonDirectionLux.xyz;
-    let phase=atmosphere.rayleigh.rgb*density.x*atm_rayleighPhase(dot(viewDirection,light))+atmosphere.mieScatter.rgb*density.y*atm_miePhase(dot(viewDirection,light));
-    let MS=atm_loadMS(height,dot(position,light)/(atmosphere.radii.x+height));
-    source+=(phase*atm_lightT(position,height,light)+sigmaS*MS)*atmosphere.moonColor.rgb*atmosphere.moonDirectionLux.w;
+  if (ctx.hasMoon) {
+    let dotPosLight=ctx.dotOriginMoon+t*ctx.moonCos;
+    let phase=ctx.moonRayPhase*density.x+ctx.moonMiePhase*density.y;
+    let T=atm_lightTFast(height,dotPosLight,ctx);
+    let MS=atm_loadMSFast(height,dotPosLight*invR,ctx);
+    source+=(phase*T+sigmaS*MS)*ctx.moonRad;
   }
   return source;
 }
 
+fn atm_nearTerminator(prevH:f32,endH:f32,prevT:f32,endT:f32,ctx:AtmosphereRayCtx) -> bool {
+  let r0=ctx.R+prevH;
+  let r1=ctx.R+endH;
+  let h0=-sqrt(max(0.0,prevH*(2.0*ctx.R+prevH)))/r0;
+  let h1=-sqrt(max(0.0,endH*(2.0*ctx.R+endH)))/r1;
+  if (ctx.hasSun && ctx.solar) {
+    let m0=(ctx.dotOriginSun+prevT*ctx.sunCos)/r0-h0;
+    let m1=(ctx.dotOriginSun+endT*ctx.sunCos)/r1-h1;
+    if (min(m0,m1)<0.025 && max(m0,m1)>-0.015) { return true; }
+  }
+  if (ctx.hasMoon) {
+    let m0=(ctx.dotOriginMoon+prevT*ctx.moonCos)/r0-h0;
+    let m1=(ctx.dotOriginMoon+endT*ctx.moonCos)/r1-h1;
+    if (min(m0,m1)<0.025 && max(m0,m1)>-0.015) { return true; }
+  }
+  return false;
+}
+
 fn atm_integrateViewDistance(ray:AtmosphereRay, absoluteDistance:f32, steps:u32) -> vec4f {
   let segment=atm_segment(ray);
-  // Empty vacuum before entry and points behind the first ground hit add no
-  // optical path. In particular, never sample or integrate underground.
   let distance=max(0.0,min(segment.end,absoluteDistance)-segment.entry);
   if (distance<=0.0) { return vec4f(0.0,0.0,0.0,1.0); }
+  let ctx=atm_buildRayCtx(ray);
   var T=vec3f(1.0); var L=vec3f(0.0);
-  // The full ground column can cross the entire atmosphere inside one AP depth
-  // cell. Retain the full-column cosine cells/Gauss budget instead of borrowing
-  // that cell's less accurate finite-depth endpoint.
-  let cells=steps/ATM_VOLUME_STEPS;
-  for (var i=0u;i<steps;i++) {
-    let cell=i/ATM_VOLUME_STEPS;let node=atm_volumeIntegrationNode(i%ATM_VOLUME_STEPS);
-    let a=distance*(1.0-cos(ATM_PI*f32(cell)/f32(cells)))*.5;
-    let b=distance*(1.0-cos(ATM_PI*f32(cell+1u)/f32(cells)))*.5;
-    let ds=(b-a)*node.y;let t=segment.entry+a+(b-a)*node.x;
-    let position=ray.origin+ray.direction*t;
-    let height=atm_height(ray.origin,ray.height,ray.direction*t);
-    let density=atm_density(height); let extinction=atm_extinction(density);
-    let source=atm_viewSource(position,height,ray.direction,density);
-    L+=T*source*atm_sourceIntegral(extinction,ds);
-    T*=exp(-extinction*ds);
+  let maxCells=steps/ATM_VOLUME_STEPS;
+  if (distance<=5.0) {
+    for (var j=0u;j<4u;j++) {
+      let node=ATM_GAUSS4[j];
+      let ds=distance*node.y;
+      let t=segment.entry+distance*node.x;
+      let position=ray.origin+ray.direction*t;
+      let height=ray.height+(t*(ctx.twoDotOriginDir+t))/(ctx.originLen+length(position));
+      let density=atm_densityFast(height,ctx);
+      let extinction=atm_extinction(density);
+      let source=atm_viewSourceFast(height,t,density,ctx);
+      L+=T*source*atm_sourceIntegral(extinction,ds);
+      T*=exp(-extinction*ds);
+    }
+    return vec4f(L/65536.0,(T.x+T.y+T.z)/3.0);
+  }
+  var cells=maxCells;
+  if (distance<=15.0) { cells=1u; }
+  else if (distance<=60.0) { cells=min(2u,maxCells); }
+  let piOverCells=ATM_PI/f32(cells);
+  var a=0.0;
+  for (var cell=0u;cell<cells;cell++) {
+    let b=distance*(1.0-cos(piOverCells*f32(cell+1u)))*0.5;
+    let span=b-a;
+    for (var j=0u;j<ATM_VOLUME_STEPS;j++) {
+      let node=atm_volumeIntegrationNode(j);
+      let ds=span*node.y;
+      let t=segment.entry+a+span*node.x;
+      let position=ray.origin+ray.direction*t;
+      let height=ray.height+(t*(ctx.twoDotOriginDir+t))/(ctx.originLen+length(position));
+      let density=atm_densityFast(height,ctx);
+      let extinction=atm_extinction(density);
+      let source=atm_viewSourceFast(height,t,density,ctx);
+      L+=T*source*atm_sourceIntegral(extinction,ds);
+      T*=exp(-extinction*ds);
+    }
+    a=b;
   }
   return vec4f(L/65536.0,(T.x+T.y+T.z)/3.0);
 }
@@ -171,8 +296,6 @@ fn atmosphereComputeMain(@builtin(global_invocation_id) id:vec3u) {
   let columnSize=vec2u(packedSize.x,packedSize.y/2u);
   let pixel=id.xy; if(any(pixel>=columnSize)) {return;}
   if(atmosphere.displayOptions.z<.5 && atmosphere.observer.w>0.0){
-    // A screen cell at the limb straddles two different paths: through the far atmosphere and to the ground.
-    // Here every node ends on the surface, including the exact tangent (incidence cosine zero).
     let h=atmosphere.observer.w;let R=atmosphere.radii.x;
     let t=f32(pixel.y)/f32(columnSize.y-1u);let incidence=t*t;
     let phi=2.0*ATM_PI*f32(pixel.x)/f32(columnSize.x);
@@ -185,11 +308,7 @@ fn atmosphereComputeMain(@builtin(global_invocation_id) id:vec3u) {
   var uv=vec2f(pixel)/vec2f(columnSize-vec2u(1));
   if(atmosphere.aerialPerspective.y>.5) {uv.y=atm_horizonScreenY(uv.x,uv.y);}
   var ray=atm_pixelRay(uv);
-  // Ground transport uses this exact screen ray, never Sky's collapsed nadir
-  // pole. The AP destination/proof owns both writes in the existing dispatch.
   textureStore(physicalColumnOutput,vec2i(pixel),atm_integrateView(ray,1.0,ATM_COLUMN_STEPS));
-  // Both outputs share a dispatch/proof. Low/high keep the previous larger
-  // full-column XY budget; only AP invocations continue into the depth volume.
   if(any(pixel>=size.xy)) {return;}
   if(any(columnSize!=size.xy)) {
     uv=vec2f(pixel)/vec2f(size.xy-vec2u(1));
@@ -197,23 +316,76 @@ fn atmosphereComputeMain(@builtin(global_invocation_id) id:vec3u) {
     ray=atm_pixelRay(uv);
   }
   let segment=atm_segment(ray);var previous=segment.entry;
-  var T=vec3f(1.0);var L=vec3f(0.0);let steps=ATM_VOLUME_STEPS;
+  var T=vec3f(1.0);var L=vec3f(0.0);
+  let ctx=atm_buildRayCtx(ray);
+  let plane=(atmosphere.inverseViewRotation*vec4f(0.0,0.0,-1.0,0.0)).xyz/atmosphere.mapScale.xyz;
+  let rangeScale=atmosphere.aerialPerspective.x/max(dot(plane,ray.direction),1.0e-6);
+  let invMaxZ=1.0/f32(size.z-1u);
+  let invStorageScale=1.0/max(atmosphere.aerialPerspective.w,1.0e-6);
+  let entryPos=ray.origin+ray.direction*previous;
+  var prevH=ray.height+(previous*(ctx.twoDotOriginDir+previous))/(ctx.originLen+length(entryPos));
   textureStore(outputTexture,vec3i(vec2i(pixel),0),vec4f(0.0,0.0,0.0,1.0));
   for(var z=1u;z<size.z;z++) {
-    let fraction=pow(f32(z)/f32(size.z-1u),2.0);
-    let end=max(segment.entry,min(segment.end,atm_viewDistance(ray,atmosphere.aerialPerspective.x*fraction)));
-    let length=end-previous;
-    // Vacuum and already-ground-clipped cells copy L/T, with no source lookup.
-    if(length>0.0) {
-      for(var i=0u;i<steps;i++) {
-        let node=atm_volumeIntegrationNode(i);let ds=length*node.y;
-        let delta=ray.direction*(previous+length*node.x);let position=ray.origin+delta;
-        let height=atm_height(ray.origin,ray.height,delta);let density=atm_density(height);
-        let extinction=atm_extinction(density);let source=atm_viewSource(position,height,ray.direction,density);
-        L+=T*source*atm_sourceIntegral(extinction,ds);T*=exp(-extinction*ds);
+    let uz=f32(z)*invMaxZ;
+    let end=max(segment.entry,min(segment.end,rangeScale*uz*uz));
+    let span=end-previous;
+    if(span>0.0) {
+      let endPos=ray.origin+ray.direction*end;
+      let endH=ray.height+(end*(ctx.twoDotOriginDir+end))/(ctx.originLen+length(endPos));
+      let midT=previous+0.5*span;
+      let midPos=ray.origin+ray.direction*midT;
+      let midH=ray.height+(midT*(ctx.twoDotOriginDir+midT))/(ctx.originLen+length(midPos));
+      let dh=max(abs(endH-prevH),2.0*abs(midH-0.5*(prevH+endH)));
+      let minH=min(prevH,min(midH,endH));
+      let nearTerm=atm_nearTerminator(prevH,endH,previous,end,ctx);
+      let allow1=(!nearTerm) && ((span<=1.2 && dh<=0.25) || (minH>10.0 && span<=4.0 && dh<=0.9));
+      let allow2=(!nearTerm) && ((span<=16.0 && dh<=1.8) || (minH>10.0 && span<=48.0 && dh<=7.5));
+      if(allow1) {
+        let density=atm_densityFast(midH,ctx);
+        let extinction=atm_extinction(density);
+        let source=atm_viewSourceFast(midH,midT,density,ctx);
+        L+=T*source*atm_sourceIntegral(extinction,span);
+        T*=exp(-extinction*span);
+      } else if(allow2) {
+        for(var i=0u;i<2u;i++) {
+          let node=ATM_GAUSS2[i];let ds=span*node.y;
+          let t=previous+span*node.x;
+          let pos=ray.origin+ray.direction*t;
+          let height=ray.height+(t*(ctx.twoDotOriginDir+t))/(ctx.originLen+length(pos));
+          let density=atm_densityFast(height,ctx);
+          let extinction=atm_extinction(density);
+          let source=atm_viewSourceFast(height,t,density,ctx);
+          L+=T*source*atm_sourceIntegral(extinction,ds);
+          T*=exp(-extinction*ds);
+        }
+      } else if(ATM_VOLUME_STEPS<=4u || (!nearTerm && span<=36.0 && dh<=4.0) || (nearTerm && span<=6.0 && dh<=1.5)) {
+        for(var i=0u;i<4u;i++) {
+          let node=ATM_GAUSS4[i];let ds=span*node.y;
+          let t=previous+span*node.x;
+          let pos=ray.origin+ray.direction*t;
+          let height=ray.height+(t*(ctx.twoDotOriginDir+t))/(ctx.originLen+length(pos));
+          let density=atm_densityFast(height,ctx);
+          let extinction=atm_extinction(density);
+          let source=atm_viewSourceFast(height,t,density,ctx);
+          L+=T*source*atm_sourceIntegral(extinction,ds);
+          T*=exp(-extinction*ds);
+        }
+      } else {
+        for(var i=0u;i<8u;i++) {
+          let node=ATM_GAUSS8[i];let ds=span*node.y;
+          let t=previous+span*node.x;
+          let pos=ray.origin+ray.direction*t;
+          let height=ray.height+(t*(ctx.twoDotOriginDir+t))/(ctx.originLen+length(pos));
+          let density=atm_densityFast(height,ctx);
+          let extinction=atm_extinction(density);
+          let source=atm_viewSourceFast(height,t,density,ctx);
+          L+=T*source*atm_sourceIntegral(extinction,ds);
+          T*=exp(-extinction*ds);
+        }
       }
+      prevH=endH;
     }
     previous=end;
-    textureStore(outputTexture,vec3i(vec2i(pixel),i32(z)),vec4f(L/max(atmosphere.aerialPerspective.w,1.0e-6),(T.x+T.y+T.z)/3.0));
+    textureStore(outputTexture,vec3i(vec2i(pixel),i32(z)),vec4f(L*invStorageScale,(T.x+T.y+T.z)/3.0));
   }
 }

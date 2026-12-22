@@ -277,6 +277,10 @@ export class CloudScenePass {
     return this._hasHorizon;
   }
 
+  get hasFieldWork(): boolean {
+    return this._fieldCache?.hasWork ?? false;
+  }
+
   getDiagnosticCounters(): CloudDiagnosticCounterSample | undefined {
     return this._diagRecorder.latest;
   }
@@ -358,6 +362,9 @@ export class CloudScenePass {
       return;
     }
     this._fieldEncodedThisFrame = true;
+    if (!this._fieldCache!.hasWork) {
+      return;
+    }
     const fieldPass = encoder.beginComputePass({
       label: 'MapZeta cloud field cache',
       ...(timestampWrites !== undefined ? { timestampWrites } : {}),

@@ -105,6 +105,8 @@ export class AtmosphereComposite {
   private _capture: CapturedAtmosphereView | undefined;
   private _revision = -1;
   private _lightRevision = -1;
+  private _sunExp = NaN;
+  private _moonExp = NaN;
   private _hdrProfile: AtmosphereHdrProfile | undefined;
   private readonly _executor: FrameGraphExecutor<undefined>;
   private _combination = 0;
@@ -188,7 +190,8 @@ export class AtmosphereComposite {
     frame: AtmosphereViewFrame,
     presentationView: GPURenderPassColorAttachment['view'],
     input: AtmosphereDisplayInput,
-    useBloom = false
+    useBloom = false,
+    timestampWrites?: GPURenderPassTimestampWrites
   ): void {
     const background = input.background;
     const old = this._background;
@@ -202,6 +205,8 @@ export class AtmosphereComposite {
       this._capture !== frame.view ||
       this._revision !== input.revision ||
       this._lightRevision !== input.lightRevision ||
+      this._sunExp !== input.sunExposureMultiplier ||
+      this._moonExp !== input.moonExposureMultiplier ||
       this._hdrProfile !== profile ||
       halo[0] !== solarScale ||
       halo[1] !== solarIntensity ||
@@ -294,6 +299,8 @@ export class AtmosphereComposite {
       this._capture = frame.view;
       this._revision = input.revision;
       this._lightRevision = input.lightRevision;
+      this._sunExp = input.sunExposureMultiplier;
+      this._moonExp = input.moonExposureMultiplier;
       this._hdrProfile = profile;
       halo[0] = solarScale;
       halo[1] = solarIntensity;
@@ -308,9 +315,12 @@ export class AtmosphereComposite {
     }
     this._attachment.view = presentationView;
     this._combination = frame.output.index + (useBloom ? this._options.view.outputs.length : 0);
+    const passDesc = this._pass as { timestampWrites?: GPURenderPassTimestampWrites | undefined };
+    passDesc.timestampWrites = timestampWrites;
     try {
       this._executor.encode(encoder, undefined);
     } finally {
+      passDesc.timestampWrites = undefined;
       (this._attachment as { view: GPURenderPassColorAttachment['view'] | undefined }).view = undefined;
     }
   }

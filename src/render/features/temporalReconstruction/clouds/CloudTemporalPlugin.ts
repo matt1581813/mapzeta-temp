@@ -125,6 +125,10 @@ class PreparedCloudTemporalLayer implements PreparedTemporalLayer {
     return this._scenePass.hasHorizon;
   }
 
+  get hasFieldWork(): boolean {
+    return this._scenePass.hasFieldWork;
+  }
+
   getDiagnosticCounters(): CloudDiagnosticCounterSample | undefined {
     return this._scenePass.getDiagnosticCounters();
   }

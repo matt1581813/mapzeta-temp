@@ -74,13 +74,22 @@ export class CelestialTargets implements CelestialLayers {
     return this._moonCleared;
   }
   /**
+   * @returns True only after this frame's body step proves the solar layer transparent black; an absent layer is transparent by contract.
+   */
+  get frameSunEmpty(): boolean {
+    return this.sun === undefined || (this._frameSun ?? this._sunCleared);
+  }
+  /**
+   * @returns True only after this frame's body step proves the lunar layer transparent black; an absent layer is transparent by contract.
+   */
+  get frameMoonEmpty(): boolean {
+    return this.moon === undefined || (this._frameMoon ?? this._moonCleared);
+  }
+  /**
    * @returns True only after this frame's body step proves every present raw layer transparent black; absent layers are transparent by contract.
    */
   get frameEmpty(): boolean {
-    return (
-      (this.sun === undefined || (this._frameSun ?? this._sunCleared)) &&
-      (this.moon === undefined || (this._frameMoon ?? this._moonCleared))
-    );
+    return this.frameSunEmpty && this.frameMoonEmpty;
   }
   /**
    * @returns No value; a new transaction cannot inherit the previous transaction's unsubmitted intentions.

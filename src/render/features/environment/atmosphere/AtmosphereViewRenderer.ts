@@ -270,7 +270,7 @@ export class AtmosphereViewRenderer {
    * @returns No value; unchanged frames perform no uniform packing, native pass or resource creation.
    * @throws Error for missing/repeated frame, retirement or actual native encoding failure.
    */
-  encode(encoder: GPUCommandEncoder): void {
+  encode(encoder: GPUCommandEncoder, timestampWrites?: GPUComputePassTimestampWrites): boolean {
     if (this._start === undefined || this._encoded || this._plan === undefined) {
       throw new Error('Atmosphere view frame is not open or was already encoded.');
     }
@@ -282,9 +282,16 @@ export class AtmosphereViewRenderer {
     if (!plan.skyChanged && !plan.aerialChanged) {
       this._parametersDirty = false;
       this._encoded = true;
-      return;
+      return false;
     }
-    const pass = encoder.beginComputePass(this._pass);
+    const passDesc = this._pass as { timestampWrites?: GPUComputePassTimestampWrites | undefined };
+    passDesc.timestampWrites = timestampWrites;
+    let pass: GPUComputePassEncoder;
+    try {
+      pass = encoder.beginComputePass(this._pass);
+    } finally {
+      passDesc.timestampWrites = undefined;
+    }
     try {
       pass.setBindGroup(0, this._empty!);
       pass.setBindGroup(3, this._empty!);
@@ -303,6 +310,7 @@ export class AtmosphereViewRenderer {
     }
     this._parametersDirty = false;
     this._encoded = true;
+    return true;
   }
   /**
    * @returns No value; only a fully encoded, actually accepted original submission commits view proofs. Independent callers can safely settle during failure cleanup.
@@ -389,7 +397,23 @@ export class AtmosphereViewRenderer {
         { name: 'inverseViewRotation', type: 'mat4x4<f32>' },
       ],
     });
-    const empty = await backend.bindGroupLayouts.getOrCreate({ entries: [] });
+    this._sampler = backend.createSamplerResource({
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+      addressModeW: 'clamp-to-edge',
+      minFilter: 'linear',
+      magFilter: 'linear',
+      mipmapFilter: 'nearest',
+    });
+    const empty = await backend.bindGroupLayouts.getOrCreate({
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.COMPUTE,
+          sampler: { type: 'filtering' },
+        },
+      ],
+    });
     this._check(signal);
     const uniform = await backend.bindGroupLayouts.getOrCreate({
       entries: [
@@ -401,7 +425,10 @@ export class AtmosphereViewRenderer {
       ],
     });
     this._check(signal);
-    this._empty = await backend.createBindGroup({ layout: empty.layout, entries: [] });
+    this._empty = await backend.createBindGroup({
+      layout: empty.layout,
+      entries: [{ binding: 0, resource: this._sampler }],
+    });
     this._check(signal);
     this._writer = packer.createPreparedWriter(this._values);
     this._pages = backend.createUniformPageSet({
@@ -410,6 +437,7 @@ export class AtmosphereViewRenderer {
       pageSlots: quality.horizonPerspective === undefined ? 2 : 3,
       label: 'MapZeta atmosphere current view uniforms',
     });
+    this._check(signal);
     await this._prepareKernel('skyView', skyCode, '2d', 'rgba32float', empty, uniform, signal);
     await this._prepareKernel('aerialPerspective', aerialCode, '3d', 'rgba16float', empty, uniform, signal);
     if (quality.horizonPerspective !== undefined) {
@@ -424,14 +452,6 @@ export class AtmosphereViewRenderer {
       );
     }
     this._check(signal);
-    this._sampler = backend.createSamplerResource({
-      addressModeU: 'clamp-to-edge',
-      addressModeV: 'clamp-to-edge',
-      addressModeW: 'clamp-to-edge',
-      minFilter: 'linear',
-      magFilter: 'linear',
-      mipmapFilter: 'nearest',
-    });
     // Preserve at least the previous full-column XY budget in low/high quality;
     // borrowing low AP's16x24 grid alone introduces visible terminator steps.
     const columnSize = [
@@ -516,12 +536,12 @@ export class AtmosphereViewRenderer {
       {
         binding: 0,
         visibility: GPUShaderStage.COMPUTE,
-        texture: { sampleType: 'unfilterable-float', viewDimension: '2d', multisampled: false },
+        texture: { sampleType: 'float', viewDimension: '2d', multisampled: false },
       },
       {
         binding: 1,
         visibility: GPUShaderStage.COMPUTE,
-        texture: { sampleType: 'unfilterable-float', viewDimension: '2d', multisampled: false },
+        texture: { sampleType: 'float', viewDimension: '2d', multisampled: false },
       },
       {
         binding: 2,

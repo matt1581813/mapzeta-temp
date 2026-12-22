@@ -21,7 +21,7 @@ fn atm_volumeSample(volume:texture_3d<f32>,uv:vec2f,viewDistance:f32)->vec4f {
 
 fn atm_aerialDepthCoordinate(ray:AtmosphereRay,size:vec3i,viewDistance:f32)->f32 {
   let segment=atm_segment(ray);
-  let plane=(atmosphere.inverseViewRotation*vec4f(0.0,0.0,-1.0,0.0)).xyz/atmosphere.mapScale.xyz;
+  let plane=-atmosphere.inverseViewRotation[2].xyz/atmosphere.mapScale.xyz;
   let divisor=max(dot(plane,ray.direction),1.0e-6);
   let range=atmosphere.aerialPerspective.x;
   let extent=f32(size.z-1);let lattice=sqrt(clamp(viewDistance/range,0.0,1.0))*extent;

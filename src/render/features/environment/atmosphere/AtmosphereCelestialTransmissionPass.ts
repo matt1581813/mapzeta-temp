@@ -98,7 +98,12 @@ export class AtmosphereCelestialTransmissionPass implements CelestialLayers {
    * @returns No value; one physical MRT pass and no resource/group/view allocation, extra submit or wait.
    * @throws Original not-prepared/destroyed state or actual native encoding failure; all output-view borrows are dropped.
    */
-  encode(encoder: GPUCommandEncoder, frame: AtmosphereViewFrame, empty = false): void {
+  encode(
+    encoder: GPUCommandEncoder,
+    frame: AtmosphereViewFrame,
+    empty = false,
+    timestampWrites?: GPURenderPassTimestampWrites
+  ): boolean {
     if (this._state !== 'ready') {
       throw new Error(
         this._state === 'destroyed'
@@ -108,15 +113,21 @@ export class AtmosphereCelestialTransmissionPass implements CelestialLayers {
     }
     // T*zero with original zero alpha is exactly zero. Only accepted output clears authorize skipping another native pass; a discarded clear/draw never changes this knowledge.
     if (empty && this._zeroKnown) {
-      return;
+      return false;
     }
     this._attachments[0].view = this.sun.view;
     this._attachments[1].view = this.moon.view;
+    const passDesc = this._pass as { timestampWrites?: GPURenderPassTimestampWrites | undefined };
     try {
       if (empty) {
-        encoder.beginRenderPass(this._pass).end();
+        passDesc.timestampWrites = timestampWrites;
+        try {
+          encoder.beginRenderPass(this._pass).end();
+        } finally {
+          passDesc.timestampWrites = undefined;
+        }
         this._encodedZero = true;
-        return;
+        return true;
       }
       if (this._capture !== frame.view) {
         this._writer!.write();
@@ -125,7 +136,13 @@ export class AtmosphereCelestialTransmissionPass implements CelestialLayers {
       } else {
         this._pages!.markUsed(this._slot!);
       }
-      const pass = encoder.beginRenderPass(this._pass);
+      passDesc.timestampWrites = timestampWrites;
+      let pass: GPURenderPassEncoder;
+      try {
+        pass = encoder.beginRenderPass(this._pass);
+      } finally {
+        passDesc.timestampWrites = undefined;
+      }
       try {
         pass.setPipeline(this._pipeline!.pipeline!);
         pass.setBindGroup(0, this._empty!);
@@ -137,6 +154,7 @@ export class AtmosphereCelestialTransmissionPass implements CelestialLayers {
         pass.end();
       }
       this._encodedZero = false;
+      return true;
     } finally {
       this._attachments[0].view = undefined;
       this._attachments[1].view = undefined;

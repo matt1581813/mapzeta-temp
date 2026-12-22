@@ -56,11 +56,10 @@ struct AtmosphereSegment { entry: f32, end: f32, ground: bool };
 /* CLOUD_HORIZON_SAMPLING */
 /* CLOUD_AERIAL_RESOLVE */
 
-fn lcSampleAerialPerspective(screenUv: vec2f, distMetres: f32) -> LcAirSegment {
+fn lcSampleAerialPerspective(screenUv: vec2f, rayDir: vec3f, distMetres: f32) -> LcAirSegment {
   if (distMetres <= 0.1) {
     return LcAirSegment(vec3f(0.0), 1.0);
   }
-  let rayDir = lcPixelDir(screenUv * lc.viewport.xy);
   let viewDist = max(0.0, distMetres * max(0.05, dot(rayDir, lc.camForward.xyz)));
   let ap = atm_aerialResolved(clamp(screenUv, vec2f(0.0), vec2f(1.0)), viewDist);
   return LcAirSegment(max(vec3f(0.0), ap.rgb * 65536.0), clamp(ap.a, 0.0, 1.0));

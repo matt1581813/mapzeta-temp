@@ -775,7 +775,7 @@ fn lcAerialBucket(bucket: vec4f, moment: f32, dir: vec3f, uv: vec2f) -> vec3f {
     return vec3f(0.0);
   }
   let t = moment / bucket.a;
-  let air = lcSampleAerialPerspective(uv, t);
+  let air = lcSampleAerialPerspective(uv, dir, t);
   let haze = lcDayAir(air.inScatter, dot(dir, lc.localUp.xyz));
   let cloud = bucket.rgb * lcPathTransmittanceRgb(dir, t);
   return select(cloud + haze * bucket.a, cloud, lcProbe >= 1u && lcProbe <= 4u);

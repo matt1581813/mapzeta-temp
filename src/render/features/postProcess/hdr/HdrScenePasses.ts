@@ -251,6 +251,17 @@ export class HdrScenePasses {
    * @param displayView Unjittered camera for emission added after scene and cloud history.
    * @returns No value; native submission remains with Backend.
    */
+  /** Open the per-frame GPU timestamp slot early (before AtmosphereViewRenderer) so atmosphere + cloud passes share one query set. */
+  beginTelemetryFrame(): CloudGpuTelemetry | undefined {
+    this._telemetry?.beginFrame(this.options.backend.frameSubmissionSerial);
+    return this._telemetry;
+  }
+
+  /** Borrow the active GPU telemetry recorder (undefined when timestamp-query is unsupported). */
+  get telemetry(): CloudGpuTelemetry | undefined {
+    return this._telemetry;
+  }
+
   encode(
     encoder: GPUCommandEncoder,
     frame: AtmosphereViewFrame | undefined,
@@ -343,7 +354,14 @@ export class HdrScenePasses {
    */
   private readonly _encodeCommon = (encoder: GPUCommandEncoder): void => {
     if (this._atmosphere !== undefined) {
-      this._atmosphere.encode(encoder, this._viewFrame!, this._target!.view, this._controls!, this._bloom);
+      this._atmosphere.encode(
+        encoder,
+        this._viewFrame!,
+        this._target!.view,
+        this._controls!,
+        this._bloom,
+        this._telemetry?.claimAtmoCompositeWrites()
+      );
     } else {
       (this._bloom ? this._bloomCommon! : this._common!).encode(encoder, this._target!.view);
     }
@@ -368,7 +386,7 @@ export class HdrScenePasses {
       layer.internalWidth !== undefined &&
       layer.internalHeight !== undefined &&
       (layer.internalWidth < this.options.source.width || layer.internalHeight < this.options.source.height);
-    layer.encode(encoder, this._telemetry?.claimLayerWrites(hasOverride));
+    layer.encode(encoder, this._telemetry?.claimLayerWrites(hasOverride, layer.hasFieldWork ?? true));
   };
   private readonly _settleTemporalLayer = (accepted: boolean): void => {
     this._temporalLayer?.settleFrame(accepted);

@@ -267,7 +267,7 @@ struct LcAirSegment {
   transmittance: f32,
 };
 
-fn lcSampleAerialPerspective(screenUv: vec2f, distMetres: f32) -> LcAirSegment {
+fn lcSampleAerialPerspective(screenUv: vec2f, _rayDir: vec3f, distMetres: f32) -> LcAirSegment {
   let distKm = max(0.0, distMetres * 0.001);
   if (distKm <= 1e-4) {
     return LcAirSegment(vec3f(0.0), 1.0);

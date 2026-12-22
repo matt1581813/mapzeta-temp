@@ -8,47 +8,116 @@ fn atm_columnSlope(left:vec4f,right:vec4f,leftWidth:f32,rightWidth:f32)->vec4f {
   // A zero/sign-changing secant has the PCHIP derivative zero. Select finite
   // operands before division; select itself does not short-circuit WGSL math.
   let a=select(vec4f(1.0),left,same);let b=select(vec4f(1.0),right,same);
-  return select(vec4f(0.0),vec4f(w0+w1)/(w0/a+w1/b),same);
+  let r=b/a;
+  return select(vec4f(0.0),vec4f(w0+w1)*b/(w0*r+vec4f(w1)),same);
+}
+fn atm_columnSlopeUniform(left:vec4f,right:vec4f)->vec4f {
+  let same=((left>vec4f(0.0))&(right>vec4f(0.0)))|((left<vec4f(0.0))&(right<vec4f(0.0)));
+  let a=select(vec4f(1.0),left,same);let b=select(vec4f(1.0),right,same);
+  let r=b/a;
+  return select(vec4f(0.0),(2.0*b)/(r+vec4f(1.0)),same);
 }
 fn atm_columnHermite(a:vec4f,b:vec4f,da:vec4f,db:vec4f,width:f32,t:f32)->vec4f {
-  return a+(b-a)*(t*t*(3.0-2.0*t))+width*t*(1.0-t)*((1.0-t)*da-t*db);
+  let omt=1.0-t;
+  return a+(b-a)*(t*t*(3.0-2.0*t))+width*t*omt*(omt*da-t*db);
+}
+fn atm_physicalColumnAtUniform(x:i32,a:i32,b:i32,has0:bool,has3:bool,h01:f32,h10:f32,h11:f32)->vec4f {
+  let A=textureLoad(physicalColumnTexture,vec2i(x,a),0);
+  let B=textureLoad(physicalColumnTexture,vec2i(x,b),0);
+  let secant=B-A;var da=secant;var db=secant;
+  if(has0){da=atm_columnSlopeUniform(A-textureLoad(physicalColumnTexture,vec2i(x,a-1),0),secant);}
+  if(has3){db=atm_columnSlopeUniform(secant,textureLoad(physicalColumnTexture,vec2i(x,b+1),0)-B);}
+  return A+secant*h01+da*h10+db*h11;
 }
 fn atm_physicalColumnAt(x:i32,size:vec2i,uv:vec2f)->vec4f {
-  let u=f32(x)/f32(size.x-1);var info=vec2f(.5,0.0);
-  if(atmosphere.aerialPerspective.y>.5){info=atm_horizonInfo(u);}
-  let lattice=atm_horizonLutYFromInfo(info,uv.y)*f32(size.y-1);
+  let u=f32(x)/f32(size.x-1);
+  let info=atm_horizonInfo(u);
+  if(info.y==0.0) {
+    let y=uv.y*f32(size.y-1);let a=min(i32(floor(y)),size.y-2);let b=a+1;
+    let t=clamp(y-f32(a),0.0,1.0);let omt=1.0-t;let h01=t*t*(3.0-2.0*t);
+    return atm_physicalColumnAtUniform(x,a,b,a>0,b<size.y-1,h01,t*omt*omt,-t*t*omt);
+  }
+  let invRows=1.0/f32(size.y-1);
+  let c=info.x;let omc=1.0-c;
+  let d=uv.y-c;
+  let lutY=select(.5-.5*sqrt(clamp(-d/c,0.0,1.0)),.5+.5*sqrt(clamp(d/omc,0.0,1.0)),d>=0.0);
+  let lattice=lutY*f32(size.y-1);
   let a=min(i32(floor(lattice)),size.y-2);let b=a+1;
-  let yA=atm_horizonScreenYFromInfo(info,f32(a)/f32(size.y-1));
-  let yB=atm_horizonScreenYFromInfo(info,f32(b)/f32(size.y-1));
+  let ds=2.0*invRows;
+  let sA=f32(a)*ds-1.0;let sB=sA+ds;
+  let yA=select(c*(1.0-sA*sA),c+omc*sA*sA,sA>=0.0);
+  let yB=select(c*(1.0-sB*sB),c+omc*sB*sB,sB>=0.0);
   let A=textureLoad(physicalColumnTexture,vec2i(x,a),0);let B=textureLoad(physicalColumnTexture,vec2i(x,b),0);
   let width=yB-yA;let secant=(B-A)/width;var da=secant;var db=secant;
-  // At the image edge only one secant exists. Interior nodes always use the
-  // same two adjacent physical-screen intervals on both sides of the node.
-  if(a>0){let y0=atm_horizonScreenYFromInfo(info,f32(a-1)/f32(size.y-1));let p0=textureLoad(physicalColumnTexture,vec2i(x,a-1),0);da=atm_columnSlope((A-p0)/(yA-y0),secant,yA-y0,width);}
-  if(b<size.y-1){let y3=atm_horizonScreenYFromInfo(info,f32(b+1)/f32(size.y-1));let p3=textureLoad(physicalColumnTexture,vec2i(x,b+1),0);db=atm_columnSlope(secant,(p3-B)/(y3-yB),width,y3-yB);}
+  if(a>0){let s0=sA-ds;let y0=select(c*(1.0-s0*s0),c+omc*s0*s0,s0>=0.0);let p0=textureLoad(physicalColumnTexture,vec2i(x,a-1),0);da=atm_columnSlope((A-p0)/(yA-y0),secant,yA-y0,width);}
+  if(b<size.y-1){let s3=sB+ds;let y3=select(c*(1.0-s3*s3),c+omc*s3*s3,s3>=0.0);let p3=textureLoad(physicalColumnTexture,vec2i(x,b+1),0);db=atm_columnSlope(secant,(p3-B)/(y3-yB),width,y3-yB);}
   return atm_columnHermite(A,B,da,db,width,clamp((uv.y-yA)/width,0.0,1.0));
 }
 fn atm_physicalColumnSample(uv:vec2f)->vec4f {
   let packed=vec2i(textureDimensions(physicalColumnTexture));
   let size=vec2i(packed.x,packed.y/2);let sampleUv=clamp(uv,vec2f(0.0),vec2f(1.0));
   let x=sampleUv.x*f32(size.x-1);let a=min(i32(floor(x)),size.x-2);let b=a+1;
+  if(atmosphere.aerialPerspective.y<=.5) {
+    let y=sampleUv.y*f32(size.y-1);let ya=min(i32(floor(y)),size.y-2);let yb=ya+1;
+    let ty=clamp(y-f32(ya),0.0,1.0);let omty=1.0-ty;
+    let h01=ty*ty*(3.0-2.0*ty);let h10=ty*omty*omty;let h11=-ty*ty*omty;
+    let has0=ya>0;let has3=yb<size.y-1;
+    let A=atm_physicalColumnAtUniform(a,ya,yb,has0,has3,h01,h10,h11);
+    let B=atm_physicalColumnAtUniform(b,ya,yb,has0,has3,h01,h10,h11);
+    let secant=B-A;var da=secant;var db=secant;
+    if(a>0){da=atm_columnSlopeUniform(A-atm_physicalColumnAtUniform(a-1,ya,yb,has0,has3,h01,h10,h11),secant);}
+    if(b<size.x-1){db=atm_columnSlopeUniform(secant,atm_physicalColumnAtUniform(b+1,ya,yb,has0,has3,h01,h10,h11)-B);}
+    return atm_columnHermite(A,B,da,db,1.0,x-f32(a));
+  }
   let A=atm_physicalColumnAt(a,size,sampleUv);let B=atm_physicalColumnAt(b,size,sampleUv);
   let secant=B-A;var da=secant;var db=secant;
-  if(a>0){da=atm_columnSlope(A-atm_physicalColumnAt(a-1,size,sampleUv),secant,1.0,1.0);}
-  if(b<size.x-1){db=atm_columnSlope(secant,atm_physicalColumnAt(b+1,size,sampleUv)-B,1.0,1.0);}
+  if(a>0){da=atm_columnSlopeUniform(A-atm_physicalColumnAt(a-1,size,sampleUv),secant);}
+  if(b<size.x-1){db=atm_columnSlopeUniform(secant,atm_physicalColumnAt(b+1,size,sampleUv)-B);}
   return atm_columnHermite(A,B,da,db,1.0,x-f32(a));
 }
 // Integrate only the finite final cell's remaining extinction. Ground-clipped
 // pixels return before this work; stratified density must not be linearized over
 // an orbital cell hundreds of kilometres wide. All lengths here are kilometres.
 fn atm_columnOpticalDepth(ray:AtmosphereRay,start:f32,end:f32)->f32 {
-  let nodes=array<vec2f,8>(vec2f(.0198550717512319,.0506142681451881),vec2f(.101666761293187,.111190517226687),vec2f(.237233795041836,.156853322938944),vec2f(.408282678752175,.181341891689181),vec2f(.591717321247825,.181341891689181),vec2f(.762766204958164,.156853322938944),vec2f(.898333238706813,.111190517226687),vec2f(.980144928248768,.0506142681451881));
-  let distance=max(0.0,end-start);var result=0.0;
-  for(var i=0u;i<8u;i++) {
-    let height=max(0.0,atm_height(ray.origin,ray.height,ray.direction*(start+distance*nodes[i].x)));
-    let ozone=max(0.0,min((height-atmosphere.ozone.x)/(atmosphere.ozone.y-atmosphere.ozone.x),(atmosphere.ozone.z-height)/(atmosphere.ozone.z-atmosphere.ozone.y)));
-    let extinction=atmosphere.rayleigh.rgb*exp(-height/atmosphere.radii.z)+atmosphere.mieExtinction.rgb*exp(-height/atmosphere.radii.w)+atmosphere.absorption.rgb*ozone;
-    result+=nodes[i].y*(extinction.x+extinction.y+extinction.z)/3.0;
+  let distance=max(0.0,end-start);
+  if(distance<=0.0){return 0.0;}
+  let originLen=length(ray.origin);
+  let twoDot=2.0*dot(ray.origin,ray.direction);
+  let invRayH=1.0/atmosphere.radii.z;
+  let invMieH=1.0/atmosphere.radii.w;
+  let invOzLow=1.0/(atmosphere.ozone.y-atmosphere.ozone.x);
+  let invOzHigh=1.0/(atmosphere.ozone.z-atmosphere.ozone.y);
+  let rayS=(atmosphere.rayleigh.r+atmosphere.rayleigh.g+atmosphere.rayleigh.b)/3.0;
+  let mieS=(atmosphere.mieExtinction.r+atmosphere.mieExtinction.g+atmosphere.mieExtinction.b)/3.0;
+  let absS=(atmosphere.absorption.r+atmosphere.absorption.g+atmosphere.absorption.b)/3.0;
+  var result=0.0;
+  if(distance<=2.0) {
+    let nodes2=array<vec2f,2>(vec2f(.2113248654,.5),vec2f(.7886751346,.5));
+    for(var i=0u;i<2u;i++) {
+      let t=start+distance*nodes2[i].x;
+      let pos=ray.origin+ray.direction*t;
+      let height=max(0.0,ray.height+(t*(twoDot+t))/(originLen+length(pos)));
+      let ozone=max(0.0,min((height-atmosphere.ozone.x)*invOzLow,(atmosphere.ozone.z-height)*invOzHigh));
+      result+=nodes2[i].y*(rayS*exp(-height*invRayH)+mieS*exp(-height*invMieH)+absS*ozone);
+    }
+  } else if(distance<=12.0) {
+    let nodes4=array<vec2f,4>(vec2f(.0694318442,.1739274226),vec2f(.3300094782,.3260725774),vec2f(.6699905218,.3260725774),vec2f(.9305681558,.1739274226));
+    for(var i=0u;i<4u;i++) {
+      let t=start+distance*nodes4[i].x;
+      let pos=ray.origin+ray.direction*t;
+      let height=max(0.0,ray.height+(t*(twoDot+t))/(originLen+length(pos)));
+      let ozone=max(0.0,min((height-atmosphere.ozone.x)*invOzLow,(atmosphere.ozone.z-height)*invOzHigh));
+      result+=nodes4[i].y*(rayS*exp(-height*invRayH)+mieS*exp(-height*invMieH)+absS*ozone);
+    }
+  } else {
+    let nodes8=array<vec2f,8>(vec2f(.0198550717512319,.0506142681451881),vec2f(.101666761293187,.111190517226687),vec2f(.237233795041836,.156853322938944),vec2f(.408282678752175,.181341891689181),vec2f(.591717321247825,.181341891689181),vec2f(.762766204958164,.156853322938944),vec2f(.898333238706813,.111190517226687),vec2f(.980144928248768,.0506142681451881));
+    for(var i=0u;i<8u;i++) {
+      let t=start+distance*nodes8[i].x;
+      let pos=ray.origin+ray.direction*t;
+      let height=max(0.0,ray.height+(t*(twoDot+t))/(originLen+length(pos)));
+      let ozone=max(0.0,min((height-atmosphere.ozone.x)*invOzLow,(atmosphere.ozone.z-height)*invOzHigh));
+      result+=nodes8[i].y*(rayS*exp(-height*invRayH)+mieS*exp(-height*invMieH)+absS*ozone);
+    }
   }
   return result*distance;
 }
@@ -82,15 +151,16 @@ fn atm_groundEndpoint(uv:vec2f,ray:AtmosphereRay)->vec4f {
 fn atm_sceneAerialResolved(uv:vec2f,viewDistance:f32)->vec4f {
   let ray=atm_pixelRay(uv);let segment=atm_segment(ray);
   if(!segment.ground){return atm_aerialResolved(uv,viewDistance);}
-  let distance=atm_viewDistance(ray,viewDistance);
-  let endpoint=atm_groundEndpoint(uv,ray);
-  if(distance>=segment.end){return endpoint;}
-  let plane=(atmosphere.inverseViewRotation*vec4f(0.0,0.0,-1.0,0.0)).xyz/atmosphere.mapScale.xyz;
-  let divisor=max(dot(plane,ray.direction),1.0e-6);let groundDepth=segment.end*divisor;
+  let plane=-atmosphere.inverseViewRotation[2].xyz/atmosphere.mapScale.xyz;
+  let divisor=max(dot(plane,ray.direction),1.0e-6);
+  let distance=viewDistance/divisor;
+  if(distance>=segment.end-0.002){return atm_groundEndpoint(uv,ray);}
+  let groundDepth=segment.end*divisor;
   let extent=f32(textureDimensions(aerialTexture).z-1u);let range=atmosphere.aerialPerspective.x;
   let previous=max(0.0,ceil(sqrt(clamp(groundDepth/range,0.0,1.0))*extent)-1.0);
-  let lowerDepth=range*previous*previous/(extent*extent);let lowerDistance=max(segment.entry,atm_viewDistance(ray,lowerDepth));
+  let lowerDepth=range*previous*previous/(extent*extent);let lowerDistance=max(segment.entry,lowerDepth/divisor);
   if(distance<=lowerDistance){return atm_aerialResolved(uv,viewDistance);}
+  let endpoint=atm_groundEndpoint(uv,ray);
   var lower=vec4f(0.0,0.0,0.0,1.0);
   if(lowerDistance>segment.entry){lower=atm_aerialResolved(uv,lowerDepth);}
   let total=atm_columnOpticalDepth(ray,lowerDistance,segment.end);

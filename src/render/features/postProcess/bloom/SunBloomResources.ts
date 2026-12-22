@@ -118,7 +118,12 @@ export class SunBloomResources {
    * @returns No value; stable draws only mark the page used, with no descriptors/arrays/slot recreation or input checks.
    * @throws Original unready/destroyed state or native encoding failure, clearing the output borrow on every exit.
    */
-  encode(encoder: GPUCommandEncoder, output: GPUTextureView, view: PreparedSolarBloomView): void {
+  encode(
+    encoder: GPUCommandEncoder,
+    output: GPUTextureView,
+    view: PreparedSolarBloomView,
+    timestampWrites?: GPURenderPassTimestampWrites
+  ): void {
     if (!this._ready || this._destroyed) {
       throw new Error(
         this._destroyed
@@ -127,6 +132,7 @@ export class SunBloomResources {
       );
     }
     this._attachment.view = output;
+    const passDesc = this._pass as { timestampWrites?: GPURenderPassTimestampWrites | undefined };
     try {
       if (view.dirty) {
         view.writer.write();
@@ -135,7 +141,13 @@ export class SunBloomResources {
       } else {
         this._pages!.markUsed(view.slot);
       }
-      const pass = encoder.beginRenderPass(this._pass);
+      passDesc.timestampWrites = timestampWrites;
+      let pass: GPURenderPassEncoder;
+      try {
+        pass = encoder.beginRenderPass(this._pass);
+      } finally {
+        passDesc.timestampWrites = undefined;
+      }
       try {
         pass.setPipeline(this._pipeline!.pipeline!);
         pass.setBindGroup(0, this._empty!);

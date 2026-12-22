@@ -14,6 +14,16 @@ export interface CloudGpuFrameTiming {
   readonly displayMs: number;
   /** Same-frame sum of dedicated cloud passes: fieldMs + marchMs + overrideMs + resolveMs + compositeMs. */
   readonly cloudPassesMs: number;
+  /** Atmosphere view LUT compute pass (skyView + aerialPerspective + horizonPerspective; 0 when camera/light static). */
+  readonly atmoViewMs?: number | undefined;
+  /** Full-screen AtmosphereComposite common HDR render pass. */
+  readonly atmoCompositeMs?: number | undefined;
+  /** Sun/Moon atmospheric transmission MRT pass (0 when both bodies out of frustum). */
+  readonly atmoTransMs?: number | undefined;
+  /** 4-stage solar bloom chain (0 when sun out of frustum or bloom off). */
+  readonly atmoBloomMs?: number | undefined;
+  /** Same-frame sum of atmosphere passes: atmoViewMs + atmoCompositeMs + atmoTransMs + atmoBloomMs. */
+  readonly atmospherePassesMs?: number | undefined;
 }
 
 /** Exact per-pixel hardware counters captured from one formal Scene Worker diagnostic march frame. */
@@ -80,6 +90,15 @@ function nonNegInt(value: unknown, label: string): number {
 
 function readTiming(raw: unknown): CloudGpuFrameTiming {
   const r = asRecord(raw, 'CloudGpuFrameTiming');
+  const atmoViewMs = r.atmoViewMs === undefined ? 0 : finiteNonNegative(r.atmoViewMs, 'cloud timing atmoViewMs');
+  const atmoCompositeMs =
+    r.atmoCompositeMs === undefined ? 0 : finiteNonNegative(r.atmoCompositeMs, 'cloud timing atmoCompositeMs');
+  const atmoTransMs = r.atmoTransMs === undefined ? 0 : finiteNonNegative(r.atmoTransMs, 'cloud timing atmoTransMs');
+  const atmoBloomMs = r.atmoBloomMs === undefined ? 0 : finiteNonNegative(r.atmoBloomMs, 'cloud timing atmoBloomMs');
+  const atmospherePassesMs =
+    r.atmospherePassesMs === undefined
+      ? atmoViewMs + atmoCompositeMs + atmoTransMs + atmoBloomMs
+      : finiteNonNegative(r.atmospherePassesMs, 'cloud timing atmospherePassesMs');
   return {
     frameSerial: nonNegInt(r.frameSerial, 'cloud timing frameSerial'),
     fieldMs: finiteNonNegative(r.fieldMs, 'cloud timing fieldMs'),
@@ -89,6 +108,11 @@ function readTiming(raw: unknown): CloudGpuFrameTiming {
     compositeMs: finiteNonNegative(r.compositeMs, 'cloud timing compositeMs'),
     displayMs: finiteNonNegative(r.displayMs, 'cloud timing displayMs'),
     cloudPassesMs: finiteNonNegative(r.cloudPassesMs, 'cloud timing cloudPassesMs'),
+    atmoViewMs,
+    atmoCompositeMs,
+    atmoTransMs,
+    atmoBloomMs,
+    atmospherePassesMs,
   };
 }
 

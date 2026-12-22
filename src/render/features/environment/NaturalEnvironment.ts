@@ -860,16 +860,21 @@ export class NaturalEnvironment implements SceneFrameEffect {
     this._medium?.encode(encoder);
     this._clouds.beginFrame(encoder);
     if (frame !== undefined) {
+      const telemetry = frame.hdr?.beginTelemetryFrame();
       frame.bodies.beginFrame();
       if (frame.view !== undefined) {
+        // 大气 LUT（SkyView / AP / Horizon / PhysicalColumn）为平滑低频查表，须使用未抖动相机，
+        // 避免静止帧被 TAA 亚像素抖动逐帧击穿 AtmosphereViewState 缓存；深度重建的 positionEC.z 与 X/Y 抖动无关。
         frame.view.beginFrame(
-          inputs.view!,
+          this._scene.camera.frameView,
           this._backend.width,
           this._backend.height,
           this._lightState.getSnapshot()!,
           frame.resolved
         );
-        frame.view.encode(encoder);
+        if (frame.view.encode(encoder, telemetry?.peekAtmoViewWrites())) {
+          telemetry?.markAtmoViewEncoded();
+        }
       }
       frame.lighting?.capture(
         this._lightState.getSnapshot()!,
@@ -895,9 +900,26 @@ export class NaturalEnvironment implements SceneFrameEffect {
   ): void {
     const frame = this._frameRecord;
     if (frame !== undefined) {
+      const telemetry = frame.hdr?.telemetry;
       frame.bodies.encode(encoder, this._bodies);
-      frame.transmission?.encode(encoder, frame.view!.currentFrame!, frame.bodies.frameEmpty);
+      if (
+        frame.transmission !== undefined &&
+        frame.transmission.encode(
+          encoder,
+          frame.view!.currentFrame!,
+          frame.bodies.frameEmpty,
+          telemetry?.peekAtmoTransWrites()
+        )
+      ) {
+        telemetry?.markAtmoTransEncoded();
+      }
       const useBloom = this._encodeBloom(encoder, frame, inputs.view!);
+      // 无绘制天体时置零曝光乘数，使合成着色器直接跳过全屏 sunColor / moonColor 纹理读取（每帧省 59 MB 带宽）。
+      this._display.sunExposureMultiplier =
+        useBloom || !frame.bodies.frameSunEmpty ? this._bodies.sunExposureMultiplier : 0;
+      this._display.moonExposureMultiplier = !frame.bodies.frameMoonEmpty
+        ? this._bodies.moonExposureMultiplier
+        : 0;
       if (frame.hdr !== undefined) {
         frame.hdr.encode(
           encoder,
@@ -1928,7 +1950,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
     if (this._bloomRegion.radius === 0) {
       return false;
     }
-    frame.bloom.encode(encoder, this._bloomRegion);
+    frame.bloom.encode(encoder, this._bloomRegion, frame.hdr?.telemetry?.claimAtmoBloomWrites());
     return true;
   }
   /**

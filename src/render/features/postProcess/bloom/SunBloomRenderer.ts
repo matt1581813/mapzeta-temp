@@ -122,7 +122,14 @@ export class SunBloomRenderer {
    * @returns No value; no allocation/configuration checks, stage descriptions, snapshots or submit/wait occur here.
    * @throws Original unprepared/retired owner or native pass failure.
    */
-  encode(encoder: GPUCommandEncoder, region: SolarBloomScreenRegion): void {
+  encode(
+    encoder: GPUCommandEncoder,
+    region: SolarBloomScreenRegion,
+    timestampWrites?: {
+      readonly start: GPURenderPassTimestampWrites;
+      readonly end: GPURenderPassTimestampWrites;
+    }
+  ): void {
     if (!this._ready || this._destroyed) {
       throw new Error(
         this._destroyed ? 'Solar bloom chain is destroyed.' : 'Solar bloom chain is not prepared.'
@@ -140,8 +147,18 @@ export class SunBloomRenderer {
         stage.pass.markChanged(stage.binding);
       }
     }
-    for (const stage of this._stages) {
-      stage.pass.encode(encoder, stage.output.view, stage.binding);
+    const last = this._stages.length - 1;
+    for (let index = 0; index < this._stages.length; index++) {
+      const stage = this._stages[index]!;
+      const writes =
+        timestampWrites === undefined
+          ? undefined
+          : index === 0
+            ? timestampWrites.start
+            : index === last
+              ? timestampWrites.end
+              : undefined;
+      stage.pass.encode(encoder, stage.output.view, stage.binding, writes);
     }
   }
   /**

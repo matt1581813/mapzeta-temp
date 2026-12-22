@@ -64,6 +64,8 @@ export interface PreparedTemporalLayer {
   readonly internalHeight?: number;
   /** True when native AtmosphereViewRenderer high-quality horizonTexture is active. */
   readonly hasHorizon?: boolean;
+  /** True when the layer staged a field-cache compute pass on the current frame. */
+  readonly hasFieldWork?: boolean;
   /** Capture per-frame camera/atmosphere/light uniforms before encoding. */
   beginFrame(inputs: TemporalLayerFrameInputs): void;
   /** Encode this layer's independent generation and temporal resolve into Scene Worker's sole encoder. */

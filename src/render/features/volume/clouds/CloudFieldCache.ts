@@ -12,6 +12,86 @@ const LAB_NEAR_SLICES = 32;
 const LAB_FAR_SLICES = 24;
 const LAB_SLICES = LAB_NEAR_SLICES + LAB_FAR_SLICES;
 const MAX_DRIFT_BEFORE_BURST_METRES = 2500;
+const FIELD_REFRESH_DRIFT_METRES = 250;
+const FIELD_REFRESH_WIND_METRES = 12;
+
+function fieldUniformsNeedRefresh(next: Float32Array, prev: Float32Array): boolean {
+  // Wind advection drift in horizontal metres (cloudFlow.xz)
+  if (Math.hypot(next[96]! - prev[96]!, next[98]! - prev[98]!) >= FIELD_REFRESH_WIND_METRES) {
+    return true;
+  }
+  // Local ENU curvature basis drift (camera moved significantly across ellipsoid)
+  for (let i = 12; i <= 14; i++) {
+    if (Math.abs(next[i]! - prev[i]!) >= 1e-4) {
+      return true;
+    }
+  }
+  for (let i = 16; i <= 18; i++) {
+    if (Math.abs(next[i]! - prev[i]!) >= 1e-4) {
+      return true;
+    }
+  }
+  for (let i = 20; i <= 22; i++) {
+    if (Math.abs(next[i]! - prev[i]!) >= 1e-4) {
+      return true;
+    }
+  }
+  // Sun / Moon direction & illuminance (skip direction dot when source is inactive / zero-vector)
+  if (next[71] !== prev[71]) {
+    return true;
+  }
+  if (next[71]! > 0) {
+    const sunDot = next[68]! * prev[68]! + next[69]! * prev[69]! + next[70]! * prev[70]!;
+    if (sunDot < 0.99999) {
+      return true;
+    }
+  }
+  if (next[79] !== prev[79]) {
+    return true;
+  }
+  if (next[79]! > 0) {
+    const moonDot = next[76]! * prev[76]! + next[77]! * prev[77]! + next[78]! * prev[78]!;
+    if (moonDot < 0.99999) {
+      return true;
+    }
+  }
+  // Planet/atmosphere medium (skip [55] mieScatter.w = apMaxDistKm which varies with camera altitude
+  // and is unused by cloudFieldCache) + cloud geometry/weather/seed/organization/lightSteps
+  for (let i = 44; i <= 54; i++) {
+    if (next[i] !== prev[i]) {
+      return true;
+    }
+  }
+  for (let i = 56; i <= 58; i++) {
+    if (next[i] !== prev[i]) {
+      return true;
+    }
+  }
+  for (let i = 60; i <= 62; i++) {
+    if (next[i] !== prev[i]) {
+      return true;
+    }
+  }
+  for (let i = 64; i <= 66; i++) {
+    if (next[i] !== prev[i]) {
+      return true;
+    }
+  }
+  for (let i = 84; i <= 95; i++) {
+    if (next[i] !== prev[i]) {
+      return true;
+    }
+  }
+  if (next[102] !== prev[102]) {
+    return true;
+  }
+  for (let i = 108; i <= 111; i++) {
+    if (next[i] !== prev[i]) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function wgslFract(x: number): number {
   return x - Math.floor(x);
@@ -68,6 +148,8 @@ export interface ManagedCloudFieldCache {
   readonly farSlices: number;
   readonly activeFrontIndex: 0 | 1;
   readonly frontMeta: CloudFieldGenerationMeta;
+  /** True when this frame actually staged a burst or time-sliced cache update pass. */
+  readonly hasWork: boolean;
   /** Prepare build slice or burst snapshot before encoding; never mutates committed front state. */
   captureFrame(input: CloudFieldFrameCapture): void;
   /** Encode either the current time-slice or a 1-frame burst rebuild into the active compute pass. */
@@ -550,6 +632,7 @@ export async function createManagedCloudFieldCache(
     signal?.throwIfAborted();
 
     const frozenCopy = new Float32Array(112);
+    const frontUniformSnapshot = new Float32Array(112);
     const zOffsetWrite = new Float32Array(1);
     const totalSliceSteps = 1 + lightingChunks + 3; // F0=columns, F1..Fk=lighting Z-chunks, Fk+1..Fk+3=scatter 1..3
 
@@ -590,6 +673,9 @@ export async function createManagedCloudFieldCache(
       },
       get frontMeta(): CloudFieldGenerationMeta {
         return burstStaged ? burstMeta : frontMeta;
+      },
+      get hasWork(): boolean {
+        return burstStaged || sliceStaged;
       },
       invalidate(): void {
         frontValid = false;
@@ -637,6 +723,15 @@ export async function createManagedCloudFieldCache(
         }
 
         // Steady-state Z-sliced double-buffered build into back = 1 - frontIdx.
+        // Skip starting a new 8-frame rebuild when the published front generation is still valid
+        // (pure camera rotation, static scene, or sub-40m drift already compensated by lcActiveFieldShift).
+        if (
+          stepCursor === 0 &&
+          driftM < FIELD_REFRESH_DRIFT_METRES &&
+          !fieldUniformsNeedRefresh(input.cloudUniforms, frontUniformSnapshot)
+        ) {
+          return;
+        }
         const backIdx: 0 | 1 = frontIdx === 0 ? 1 : 0;
         sliceTargetGen = backIdx;
         sliceStepIndex = stepCursor;
@@ -704,6 +799,7 @@ export async function createManagedCloudFieldCache(
           frontValid = true;
           genSerial = burstMeta.generationSerial;
           frontMeta = burstMeta;
+          frontUniformSnapshot.set(frozenCopy);
           stepCursor = 0;
           return;
         }
@@ -713,6 +809,7 @@ export async function createManagedCloudFieldCache(
             frontIdx = sliceTargetGen;
             genSerial = backMeta.generationSerial;
             frontMeta = backMeta;
+            frontUniformSnapshot.set(frozenCopy);
             stepCursor = 0;
           } else {
             stepCursor++;

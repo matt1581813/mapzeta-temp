@@ -2,6 +2,10 @@
 // cells, retaining its original12/24/40 total source evaluations. Specialize at
 // pipeline preparation,never inspect stable quality configuration per frame.
 override ATM_VOLUME_STEPS:u32=8u;
+const ATM_GAUSS2=array<vec2f,2>(
+  vec2f(0.2113248654051871,0.5),
+  vec2f(0.7886751345948129,0.5)
+);
 const ATM_GAUSS4=array<vec2f,4>(
   vec2f(0.0694318442029737,0.173927422568727),
   vec2f(0.330009478207572,0.326072577431273),

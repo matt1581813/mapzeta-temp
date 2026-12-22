@@ -106,7 +106,12 @@ fn atm_lightT(position: vec3f, height: f32, direction: vec3f) -> vec3f {
 @vertex fn displayVertexMain(@builtin(vertex_index) index:u32)->@builtin(position) vec4f {let positions=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));return vec4f(positions[index],0,1);}
 struct Transmission { @location(0) sun:vec4f, @location(1) moon:vec4f };
 @fragment fn displayFragmentMain(@builtin(position) pixel:vec4f)->Transmission {
-  let source=textureLoad(bodyColor,vec2i(pixel.xy),0);
+  let xy=vec2i(pixel.xy);
+  let source=textureLoad(bodyColor,xy,0);
+  let moon=textureLoad(moonColor,xy,0);
+  if(all(source.rgb==vec3f(0.0)) && all(moon.rgb==vec3f(0.0))) {
+    return Transmission(source,moon);
+  }
   let uv=(pixel.xy-atmosphere.viewport.xy)/atmosphere.viewport.zw;let ray=atm_pixelRay(uv);let segment=atm_segment(ray);
   var T=vec3f(1.0);
   if(segment.end>segment.entry) {
@@ -114,6 +119,5 @@ struct Transmission { @location(0) sun:vec4f, @location(1) moon:vec4f };
     let height=atm_height(ray.origin,ray.height,ray.direction*segment.entry);
     T=atm_lightT(point,max(height,0.0),ray.direction);
   }
-  let moon=textureLoad(moonColor,vec2i(pixel.xy),0);
   return Transmission(vec4f(source.rgb*T,source.a),vec4f(moon.rgb*T,moon.a));
 }

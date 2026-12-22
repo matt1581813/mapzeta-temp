@@ -85,27 +85,136 @@ fn atm_integrateT(ray: AtmosphereRay, distance: f32, steps: u32) -> vec3f {
 @group(2) @binding(0) var transmittanceTexture:texture_2d<f32>;
 @group(2) @binding(1) var multipleScatteringTexture:texture_2d<f32>;
 @group(2) @binding(2) var outputTexture:texture_storage_2d<rgba32float,write>;
+@group(0) @binding(0) var lutSampler:sampler;
 
-fn atm_loadT(uv: vec2f) -> vec3f {
-  let size = vec2i(textureDimensions(transmittanceTexture));
-  let xy = clamp(uv,vec2f(0.0),vec2f(1.0))*vec2f(size-vec2i(1));
-  let a=vec2i(floor(xy)); let b=min(a+vec2i(1),size-vec2i(1)); let f=fract(xy);
-  return mix(mix(textureLoad(transmittanceTexture,a,0).rgb,textureLoad(transmittanceTexture,vec2i(b.x,a.y),0).rgb,f.x),mix(textureLoad(transmittanceTexture,vec2i(a.x,b.y),0).rgb,textureLoad(transmittanceTexture,b,0).rgb,f.x),f.y);
-}
-fn atm_lightT(position: vec3f, height: f32, direction: vec3f) -> vec3f {
-  let r = atmosphere.radii.x+height;
-  let mu = dot(position,direction)/r;
-  let horizon = -sqrt(max(0.0,height*(2.0*atmosphere.radii.x+height)))/r;
-  if (mu < horizon) { return vec3f(0.0); }
-  return atm_loadT(atm_transmittanceUv(height,mu));
+struct AtmosphereRayCtx {
+  R: f32,
+  Rtop: f32,
+  atmoH: f32,
+  invAtmoH: f32,
+  H: f32,
+  invH: f32,
+  invRayH: f32,
+  invMieH: f32,
+  invOzLow: f32,
+  invOzHigh: f32,
+  tScale: vec2f,
+  tBias: vec2f,
+  msScale: vec2f,
+  msBias: vec2f,
+  originLen: f32,
+  twoDotOriginDir: f32,
+  hasSun: bool,
+  solar: bool,
+  dotOriginSun: f32,
+  sunCos: f32,
+  sunRayPhase: vec3f,
+  sunMiePhase: vec3f,
+  sunRad: vec3f,
+  solarGlowFactor: vec3f,
+  hasMoon: bool,
+  dotOriginMoon: f32,
+  moonCos: f32,
+  moonRayPhase: vec3f,
+  moonMiePhase: vec3f,
+  moonRad: vec3f,
+};
+
+fn atm_buildRayCtx(ray:AtmosphereRay) -> AtmosphereRayCtx {
+  let R=atmosphere.radii.x;
+  let Rtop=atmosphere.radii.y;
+  let atmoH=Rtop-R;
+  let H=sqrt(atmoH*(Rtop+R));
+  let tSize=vec2f(textureDimensions(transmittanceTexture));
+  let msSize=vec2f(textureDimensions(multipleScatteringTexture));
+  let hasSun=atmosphere.sunDirectionLux.w>0.0;
+  let solar=atmosphere.sunColor.w>0.5;
+  var dotOriginSun=0.0;
+  var sunCos=0.0;
+  var sunRayPhase=vec3f(0.0);
+  var sunMiePhase=vec3f(0.0);
+  var sunRad=vec3f(0.0);
+  var solarGlowFactor=vec3f(0.0);
+  if (hasSun) {
+    let light=atmosphere.sunDirectionLux.xyz;
+    dotOriginSun=dot(ray.origin,light);
+    sunCos=dot(ray.direction,light);
+    sunRayPhase=atmosphere.rayleigh.rgb*atm_rayleighPhase(sunCos);
+    sunMiePhase=atmosphere.mieScatter.rgb*atm_miePhase(sunCos);
+    sunRad=atmosphere.sunColor.rgb*atmosphere.sunDirectionLux.w*(1.0+atmosphere.displayOptions.w);
+    if (solar && (atmosphere.solarGlow.x>0.0 || atmosphere.solarGlow.w>0.0)) {
+      let cosine=clamp(sunCos,-1.0,1.0);
+      let elevation=dot(atmosphere.localUp.xyz,light);
+      let radius=0.004675*mix(7.0,72.0,atmosphere.solarGlow.y/6.0);
+      let exponent=mix(2.8,1.1,atmosphere.solarGlow.z/3.0);
+      let glare=exp(-pow(acos(cosine)/radius,exponent));
+      let lowSun=smoothstep(-0.11,-0.015,elevation)*(1.0-smoothstep(0.08,0.24,elevation));
+      let highTrim=mix(1.0,0.18,smoothstep(0.42,0.9,elevation));
+      let glareTint=mix(vec3f(1.0,0.64,0.28),vec3f(1.0,0.96,0.9),smoothstep(0.02,0.34,elevation));
+      let glarePhase=8.0*atmosphere.solarGlow.x*glare*mix(1.0,1.55,lowSun)*highTrim;
+      let rObs=R+atmosphere.observer.w;
+      let horizon=-sqrt(max(0.0,atmosphere.observer.w*(2.0*R+atmosphere.observer.w)))/rObs;
+      let sunAboveHorizon=elevation-horizon;
+      let viewAboveHorizon=dot(atmosphere.localUp.xyz,ray.direction)-horizon;
+      let offset=viewAboveHorizon-clamp(sunAboveHorizon*0.35,-0.018,0.018);
+      let coreOffset=offset/0.028;
+      let wideOffset=offset/0.062;
+      let core=exp(-coreOffset*coreOffset);
+      let wide=exp(-wideOffset*wideOffset);
+      let horizonMask=max(core,wide*0.62)*smoothstep(-0.065,0.01,viewAboveHorizon)*(1.0-smoothstep(0.095,0.19,viewAboveHorizon));
+      let forward=smoothstep(0.972,0.989,cosine)*0.55+smoothstep(0.987,0.996,cosine)*0.45;
+      let edgeLowSun=smoothstep(-0.075,-0.005,elevation)*(1.0-smoothstep(0.08,0.24,elevation));
+      let edgePhase=24.0*atmosphere.solarGlow.w*edgeLowSun*horizonMask*forward;
+      let edgeTint=mix(vec3f(1.65,0.29,0.045),vec3f(1.18,0.62,0.17),core*0.35);
+      solarGlowFactor=atmosphere.mieScatter.rgb*atmosphere.sunColor.rgb*atmosphere.sunDirectionLux.w*(glareTint*glarePhase+edgeTint*edgePhase);
+    }
+  }
+  let hasMoon=atmosphere.moonDirectionLux.w>0.0;
+  var dotOriginMoon=0.0;
+  var moonCos=0.0;
+  var moonRayPhase=vec3f(0.0);
+  var moonMiePhase=vec3f(0.0);
+  var moonRad=vec3f(0.0);
+  if (hasMoon) {
+    let light=atmosphere.moonDirectionLux.xyz;
+    dotOriginMoon=dot(ray.origin,light);
+    moonCos=dot(ray.direction,light);
+    moonRayPhase=atmosphere.rayleigh.rgb*atm_rayleighPhase(moonCos);
+    moonMiePhase=atmosphere.mieScatter.rgb*atm_miePhase(moonCos);
+    moonRad=atmosphere.moonColor.rgb*atmosphere.moonDirectionLux.w;
+  }
+  return AtmosphereRayCtx(
+    R,Rtop,atmoH,1.0/atmoH,H,1.0/H,
+    1.0/atmosphere.radii.z,1.0/atmosphere.radii.w,
+    1.0/(atmosphere.ozone.y-atmosphere.ozone.x),1.0/(atmosphere.ozone.z-atmosphere.ozone.y),
+    (tSize-vec2f(1.0))/tSize,vec2f(0.5)/tSize,
+    (msSize-vec2f(1.0))/msSize,vec2f(0.5)/msSize,
+    length(ray.origin),2.0*dot(ray.origin,ray.direction),
+    hasSun,solar,dotOriginSun,sunCos,sunRayPhase,sunMiePhase,sunRad,solarGlowFactor,
+    hasMoon,dotOriginMoon,moonCos,moonRayPhase,moonMiePhase,moonRad
+  );
 }
 
-fn atm_loadMS(height:f32, mu:f32) -> vec3f {
-  let size=vec2i(textureDimensions(multipleScatteringTexture));
-  // This is the inverse of MS generation, not a clamp of the camera position.
-  let uv=clamp(vec2f((1.0+sign(mu)*sqrt(abs(mu)))*.5,sqrt(max(0.0,height/(atmosphere.radii.y-atmosphere.radii.x)))),vec2f(0.0),vec2f(1.0));
-  let xy=uv*vec2f(size-vec2i(1)); let a=vec2i(floor(xy)); let b=min(a+vec2i(1),size-vec2i(1)); let f=fract(xy);
-  return mix(mix(textureLoad(multipleScatteringTexture,a,0).rgb,textureLoad(multipleScatteringTexture,vec2i(b.x,a.y),0).rgb,f.x),mix(textureLoad(multipleScatteringTexture,vec2i(a.x,b.y),0).rgb,textureLoad(multipleScatteringTexture,b,0).rgb,f.x),f.y);
+fn atm_densityFast(height:f32,ctx:AtmosphereRayCtx) -> vec3f {
+  if (height < -0.001 || height > ctx.atmoH) { return vec3f(0.0); }
+  let h=max(height,0.0);
+  let ozone=max(0.0,min((h-atmosphere.ozone.x)*ctx.invOzLow,(atmosphere.ozone.z-h)*ctx.invOzHigh));
+  return vec3f(exp(-h*ctx.invRayH),exp(-h*ctx.invMieH),ozone);
+}
+
+fn atm_lightTFast(height:f32,dotPosLight:f32,ctx:AtmosphereRayCtx) -> vec3f {
+  let rho=sqrt(max(0.0,height*(2.0*ctx.R+height)));
+  if (dotPosLight < -rho) { return vec3f(0.0); }
+  let r=ctx.R+height;
+  let diff=ctx.Rtop-r;
+  let d=max(0.0,sqrt(max(0.0,dotPosLight*dotPosLight+diff*(ctx.Rtop+r)))-dotPosLight);
+  let uv=clamp(vec2f((d-diff)/max(rho+ctx.H-diff,1.0e-6),rho*ctx.invH),vec2f(0.0),vec2f(1.0));
+  return textureSampleLevel(transmittanceTexture,lutSampler,uv*ctx.tScale+ctx.tBias,0.0).rgb;
+}
+
+fn atm_loadMSFast(height:f32,mu:f32,ctx:AtmosphereRayCtx) -> vec3f {
+  let uv=clamp(vec2f((1.0+sign(mu)*sqrt(abs(mu)))*0.5,sqrt(max(0.0,height*ctx.invAtmoH))),vec2f(0.0),vec2f(1.0));
+  return textureSampleLevel(multipleScatteringTexture,lutSampler,uv*ctx.msScale+ctx.msBias,0.0).rgb;
 }
 /* ATM_PIXEL_RAY */
 /* ATM_VIEW_DISTANCE */
@@ -119,91 +228,59 @@ fn atm_skyRay(uv:vec2f) -> AtmosphereRay {
   let direction=atmosphere.localUp.xyz*mu+(atmosphere.localX.xyz*cos(phi)+atmosphere.localY.xyz*sin(phi))*horizontal;
   return AtmosphereRay(atmosphere.observer.xyz,direction,atmosphere.observer.w);
 }
-fn atm_viewSource(position:vec3f,height:f32,viewDirection:vec3f,density:vec3f) -> vec3f {
+
+fn atm_skyViewSource(height:f32,t:f32,density:vec3f,ctx:AtmosphereRayCtx) -> vec3f {
   var source=vec3f(0.0);
   let sigmaS=atmosphere.rayleigh.rgb*density.x+atmosphere.mieScatter.rgb*density.y;
-  if (atmosphere.sunDirectionLux.w>0.0) {
-    let light=atmosphere.sunDirectionLux.xyz;
-    let phase=atmosphere.rayleigh.rgb*density.x*atm_rayleighPhase(dot(viewDirection,light))+atmosphere.mieScatter.rgb*density.y*atm_miePhase(dot(viewDirection,light));
-    let solar=atmosphere.sunColor.w>.5;
-    let T=select(vec3f(1.0),atm_lightT(position,height,light),solar);
-    let MS=select(vec3f(0.0),atm_loadMS(height,dot(position,light)/(atmosphere.radii.x+height)),solar);
-    source+=(phase*T+sigmaS*MS)*atmosphere.sunColor.rgb*atmosphere.sunDirectionLux.w*(1.+atmosphere.displayOptions.w);
+  let invR=1.0/(ctx.R+height);
+  if (ctx.hasSun) {
+    let dotPosLight=ctx.dotOriginSun+t*ctx.sunCos;
+    let phase=ctx.sunRayPhase*density.x+ctx.sunMiePhase*density.y;
+    var T=vec3f(1.0);
+    var MS=vec3f(0.0);
+    if (ctx.solar) {
+      T=atm_lightTFast(height,dotPosLight,ctx);
+      MS=atm_loadMSFast(height,dotPosLight*invR,ctx);
+    }
+    source+=(phase*T+sigmaS*MS)*ctx.sunRad+ctx.solarGlowFactor*(density.y*T);
   }
-  if (atmosphere.moonDirectionLux.w>0.0) {
-    let light=atmosphere.moonDirectionLux.xyz;
-    let phase=atmosphere.rayleigh.rgb*density.x*atm_rayleighPhase(dot(viewDirection,light))+atmosphere.mieScatter.rgb*density.y*atm_miePhase(dot(viewDirection,light));
-    let MS=atm_loadMS(height,dot(position,light)/(atmosphere.radii.x+height));
-    source+=(phase*atm_lightT(position,height,light)+sigmaS*MS)*atmosphere.moonColor.rgb*atmosphere.moonDirectionLux.w;
+  if (ctx.hasMoon) {
+    let dotPosLight=ctx.dotOriginMoon+t*ctx.moonCos;
+    let phase=ctx.moonRayPhase*density.x+ctx.moonMiePhase*density.y;
+    let T=atm_lightTFast(height,dotPosLight,ctx);
+    let MS=atm_loadMSFast(height,dotPosLight*invR,ctx);
+    source+=(phase*T+sigmaS*MS)*ctx.moonRad;
   }
   return source;
 }
 
-fn atm_solarGlowSource(position:vec3f,height:f32,viewDirection:vec3f,density:vec3f) -> vec3f {
-  if (atmosphere.sunColor.w<.5 || atmosphere.sunDirectionLux.w<=0.0 ||
-      (atmosphere.solarGlow.x<=0.0 && atmosphere.solarGlow.w<=0.0) || density.y<=0.0) {
-    return vec3f(0.0);
-  }
-  let light=atmosphere.sunDirectionLux.xyz;
-  let cosine=clamp(dot(viewDirection,light),-1.0,1.0);
-  let elevation=dot(atmosphere.localUp.xyz,light);
-  let radius=.004675*mix(7.0,72.0,atmosphere.solarGlow.y/6.0);
-  let exponent=mix(2.8,1.1,atmosphere.solarGlow.z/3.0);
-  let glare=exp(-pow(acos(cosine)/radius,exponent));
-  let lowSun=smoothstep(-.11,-.015,elevation)*(1.0-smoothstep(.08,.24,elevation));
-  let highTrim=mix(1.0,.18,smoothstep(.42,.9,elevation));
-  let glareTint=mix(vec3f(1.0,.64,.28),vec3f(1.0,.96,.9),smoothstep(.02,.34,elevation));
-  let glarePhase=8.0*atmosphere.solarGlow.x*glare*mix(1.0,1.55,lowSun)*highTrim;
-
-  // Attach the enhancement to the actual camera-height tangent, not a flat
-  // sea-level horizon. This avoids a floating band at orbit/near-ground views.
-  let r=atmosphere.radii.x+atmosphere.observer.w;
-  let horizon=-sqrt(max(0.0,atmosphere.observer.w*(2.0*atmosphere.radii.x+atmosphere.observer.w)))/r;
-  let sunAboveHorizon=elevation-horizon;
-  let viewAboveHorizon=dot(atmosphere.localUp.xyz,viewDirection)-horizon;
-  let offset=viewAboveHorizon-clamp(sunAboveHorizon*.35,-.018,.018);
-  // WGSL pow has an undefined negative-base domain even for exponent 2.
-  // Explicit multiplication keeps both sides of the tangent finite.
-  let coreOffset=offset/.028;
-  let wideOffset=offset/.062;
-  let core=exp(-coreOffset*coreOffset);
-  let wide=exp(-wideOffset*wideOffset);
-  let horizonMask=max(core,wide*.62)*smoothstep(-.065,.01,viewAboveHorizon)*(1.0-smoothstep(.095,.19,viewAboveHorizon));
-  // SkyView resolves the broad band. The sub-degree lobe is evaluated by
-  // the compositor from the full-resolution view ray.
-  let forward=smoothstep(.972,.989,cosine)*.55+smoothstep(.987,.996,cosine)*.45;
-  let edgeLowSun=smoothstep(-.075,-.005,elevation)*(1.0-smoothstep(.08,.24,elevation));
-  let edgePhase=24.0*atmosphere.solarGlow.w*edgeLowSun*horizonMask*forward;
-  let edgeTint=mix(vec3f(1.65,.29,.045),vec3f(1.18,.62,.17),core*.35);
-
-  // The same physical lightT/earth shadow and local Mie density as the base
-  // solver protect vacuum, zero lux and night-side samples. No disk is drawn.
-  return atmosphere.mieScatter.rgb*density.y*atm_lightT(position,height,light)*
-    atmosphere.sunColor.rgb*atmosphere.sunDirectionLux.w*(glareTint*glarePhase+edgeTint*edgePhase);
-}
 // Styled Sky retains its spherical mapping and source budget. Physical ground
 // transport is produced separately on the AP screen grid, without this glow.
 fn atm_integrateViewDistance(ray:AtmosphereRay, absoluteDistance:f32, steps:u32) -> vec4f {
   let segment=atm_segment(ray);
-  // Empty vacuum before entry and points behind the first ground hit add no
-  // optical path. In particular, never sample or integrate underground.
   let distance=max(0.0,min(segment.end,absoluteDistance)-segment.entry);
   if (distance<=0.0) { return vec4f(0.0,0.0,0.0,1.0); }
+  let ctx=atm_buildRayCtx(ray);
   var T=vec3f(1.0); var L=vec3f(0.0);
   let cells=steps/ATM_VOLUME_STEPS;
-  for (var i=0u;i<steps;i++) {
-    let cell=i/ATM_VOLUME_STEPS;let node=atm_volumeIntegrationNode(i%ATM_VOLUME_STEPS);
-    let a=distance*(1.0-cos(ATM_PI*f32(cell)/f32(cells)))*.5;
-    let b=distance*(1.0-cos(ATM_PI*f32(cell+1u)/f32(cells)))*.5;
-    let ds=(b-a)*node.y;let t=segment.entry+a+(b-a)*node.x;
-    let position=ray.origin+ray.direction*t;
-    let height=atm_height(ray.origin,ray.height,ray.direction*t);
-    let density=atm_density(height); let extinction=atm_extinction(density);
-    let physicalSource=atm_viewSource(position,height,ray.direction,density);
-    let source=physicalSource+atm_solarGlowSource(position,height,ray.direction,density);
-    let integral=atm_sourceIntegral(extinction,ds);
-    L+=T*source*integral;
-    T*=exp(-extinction*ds);
+  let piOverCells=ATM_PI/f32(cells);
+  var a=0.0;
+  for (var cell=0u;cell<cells;cell++) {
+    let b=distance*(1.0-cos(piOverCells*f32(cell+1u)))*0.5;
+    let span=b-a;
+    for (var j=0u;j<ATM_VOLUME_STEPS;j++) {
+      let node=atm_volumeIntegrationNode(j);
+      let ds=span*node.y;
+      let t=segment.entry+a+span*node.x;
+      let position=ray.origin+ray.direction*t;
+      let height=ray.height+(t*(ctx.twoDotOriginDir+t))/(ctx.originLen+length(position));
+      let density=atm_densityFast(height,ctx);
+      let extinction=atm_extinction(density);
+      let source=atm_skyViewSource(height,t,density,ctx);
+      L+=T*source*atm_sourceIntegral(extinction,ds);
+      T*=exp(-extinction*ds);
+    }
+    a=b;
   }
   let transmission=(T.x+T.y+T.z)/3.0;
   return vec4f(L/65536.0,transmission);
