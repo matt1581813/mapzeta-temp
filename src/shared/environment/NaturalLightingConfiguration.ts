@@ -38,7 +38,7 @@ export default class NaturalLightingConfiguration {
     const raw = captureResourceFields(input, fields, 'naturalLighting');
     const moonEnabled = raw.moonEnabled === undefined ? false : raw.moonEnabled;
     const moonIlluminanceLux = raw.moonIlluminanceLux === undefined ? 0.25 : raw.moonIlluminanceLux;
-    const exposureEV100 = raw.exposureEV100 === undefined ? 15 : raw.exposureEV100;
+    const exposureEV100 = raw.exposureEV100 === undefined ? 13.8 : raw.exposureEV100;
     if (
       typeof moonEnabled !== 'boolean' ||
       typeof moonIlluminanceLux !== 'number' ||

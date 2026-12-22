@@ -21,6 +21,7 @@ export type UnrealSdrParameters = Readonly<Record<UnrealSdrParameterName, readon
 export interface UnrealSdrSettingsSnapshot {
   readonly parameters: UnrealSdrParameters;
   readonly globalExposure: number;
+  readonly usesPhysicalCamera: boolean;
 }
 
 const defaultConfiguration = new HdrConfiguration().getSnapshot().unreal;
@@ -88,6 +89,7 @@ export class UnrealSdrSettings {
     this._snapshot = Object.freeze({
       parameters: _parameters(configuration),
       globalExposure: getUnrealManualExposure(configuration.exposure),
+      usesPhysicalCamera: configuration.exposure.physicalCamera,
     });
   }
   /** Preserve independent LUT and exposure identities while accepting one actual configuration mutation.
@@ -96,10 +98,13 @@ export class UnrealSdrSettings {
    * @returns Whether the supplied UE configuration identity changed; equivalent groups remain shared by HdrConfiguration.
    * @throws Derived-exposure range error before replacing any prior configuration or parameter value.
    */
-  update(configuration: UnrealHdrConfiguration, acceptExposure?: (value: number) => void): boolean {
+  update(
+    configuration: UnrealHdrConfiguration,
+    acceptExposure?: (value: number, usesPhysicalCamera?: boolean) => void
+  ): boolean {
     const previous = this._configuration;
     if (configuration === previous) {
-      acceptExposure?.(this._snapshot.globalExposure);
+      acceptExposure?.(this._snapshot.globalExposure, this._snapshot.usesPhysicalCamera);
       return false;
     }
     const changed =
@@ -112,9 +117,10 @@ export class UnrealSdrSettings {
       previous.exposure === configuration.exposure
         ? this._snapshot.globalExposure
         : getUnrealManualExposure(configuration.exposure);
-    acceptExposure?.(globalExposure);
+    const usesPhysicalCamera = configuration.exposure.physicalCamera;
+    acceptExposure?.(globalExposure, usesPhysicalCamera);
     const parameters = changed ? _parameters(configuration) : this._snapshot.parameters;
-    this._snapshot = Object.freeze({ parameters, globalExposure });
+    this._snapshot = Object.freeze({ parameters, globalExposure, usesPhysicalCamera });
     this._configuration = configuration;
     return true;
   }

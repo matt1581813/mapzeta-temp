@@ -1802,12 +1802,20 @@ export class NaturalEnvironment implements SceneFrameEffect {
       this._bodies.moonExposureMultiplier,
       pre
     );
+    const followSceneExposure =
+      record.hdrSettings.unreal &&
+      record.lighting !== undefined &&
+      !(this._unrealSettings?.snapshot.usesPhysicalCamera ?? true);
     this._colors.setModelScale(
       record.color,
-      record.hdrSettings.unreal && pre !== undefined ? SCENE_COLOR_SCALE * pre : 1
+      record.hdrSettings.unreal && pre !== undefined
+        ? followSceneExposure
+          ? pre / this._configuration.exposureMultiplier
+          : SCENE_COLOR_SCALE * pre
+        : 1
     );
     if (record.hdrSettings.unreal) {
-      const scale = SCENE_COLOR_SCALE * this._configuration.exposureMultiplier;
+      const scale = followSceneExposure ? 1 : SCENE_COLOR_SCALE * this._configuration.exposureMultiplier;
       if (record.atmosphereProfile?.kind !== 'unreal' || record.atmosphereProfile.backgroundScale !== scale) {
         record.atmosphereProfile = Object.freeze({ kind: 'unreal', backgroundScale: scale });
       }
@@ -2022,8 +2030,12 @@ export class NaturalEnvironment implements SceneFrameEffect {
   /**
    * @private Admit a newly requested UE camera against the already configured Scene exposure, before either requested/active HDR state changes.
    */
-  private readonly _admitUnrealExposure = (globalExposure: number): void => {
-    _requireJointExposure(globalExposure, this._configuration.exposureMultiplier);
+  private readonly _admitUnrealExposure = (
+    globalExposure: number,
+    usesPhysicalCamera = this._unrealSettings?.snapshot.usesPhysicalCamera ?? false
+  ): void => {
+    const followSceneExposure = this._configuration.getSnapshot().atmosphere.enabled && !usesPhysicalCamera;
+    _requireJointExposure(globalExposure, this._configuration.exposureMultiplier, followSceneExposure);
   };
   /**
    * @private Scene exposure edits must remain representable for the requested and every still-drawable/prepared UE record, including a pending mode switch.
@@ -2042,16 +2054,14 @@ export class NaturalEnvironment implements SceneFrameEffect {
       this._hdrConfiguration.getSnapshot().enabled,
       this._aaConfiguration.getSnapshot().mode
     );
-    const requested = this._hdrSettings.getSnapshot().unreal
-      ? this._unrealSettings!.snapshot.globalExposure
-      : undefined;
-    if (requested !== undefined) {
-      _requireJointExposure(requested, source);
+    const requestedSnap = this._hdrSettings.getSnapshot().unreal ? this._unrealSettings?.snapshot : undefined;
+    if (requestedSnap !== undefined) {
+      _requireJointExposure(requestedSnap.globalExposure, source, snapshot.atmosphere.enabled && !requestedSnap.usesPhysicalCamera);
     }
     for (const record of [this._current, this._ready, this._resizeReady?.record]) {
       const globalExposure = record?.hdr?.unrealGlobalExposure;
-      if (globalExposure !== undefined && globalExposure !== requested) {
-        _requireJointExposure(globalExposure, source);
+      if (globalExposure !== undefined) {
+        _requireJointExposure(globalExposure, source, record?.hdr?.unrealFollowsSceneExposure ?? false);
       }
     }
   };
@@ -2234,9 +2244,13 @@ function _celestialAppearanceChanged(
  * @throws RangeError before authoritative configuration changes when either GPU quantity cannot be represented.
  * @private
  */
-function _requireJointExposure(globalExposure: number, sceneExposure: number): void {
+function _requireJointExposure(
+  globalExposure: number,
+  sceneExposure: number,
+  followSceneExposure = false
+): void {
   const source = SCENE_COLOR_SCALE * sceneExposure;
-  const output = globalExposure / source;
+  const output = followSceneExposure ? globalExposure : globalExposure / source;
   if (
     !Number.isFinite(Math.fround(source)) ||
     Math.fround(source) <= 0 ||

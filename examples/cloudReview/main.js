@@ -28,7 +28,7 @@ function _environment() {
     atmosphere: { enabled: true, quality: ui.quality.value, parameters: {
       mieScattering: [scatter, scatter, scatter], mieExtinction: [extinction, extinction, extinction],
     } },
-    naturalLighting: { exposureEV100: 15, moonEnabled: false },
+    naturalLighting: { exposureEV100: 13.8, moonEnabled: false },
     light: { kind: 'directional', direction: [-Math.sin(elevation), -Math.cos(elevation) * Math.sin(azimuth), -Math.cos(elevation) * Math.cos(azimuth)], illuminanceLux: Number(ui.illuminance.value) },
     sky: true, sunBloom: false,
     clouds: { enabled: ui.clouds.checked, coverage: Number(ui.coverage.value), assets },
@@ -122,7 +122,7 @@ async function main() {
     rendering: { targetFrameRate: 240 },
     clock: { currentTime: { dayNumber: time.dayNumber, secondsOfDay: time.secondsOfDay }, shouldAnimate: false },
     environment: _environment(),
-    hdrConfiguration: { enabled: true, pipeline: 'cesium', cesium: { gamma: 2.2, exposure: 1, tonemapper: 'REINHARD' }, unreal: { exposure: { mode: 'manual', fStop: 16, shutterSpeed: 128, iso: 100, lensAttenuation: .65, compensation: 0 } } },
+    hdrConfiguration: { enabled: true, pipeline: 'unreal', cesium: { gamma: 2.2, exposure: 1, tonemapper: 'REINHARD' } },
     antiAliasingConfiguration: { mode: 'taa' },
   });
   window.cloudReviewViewer = viewer;

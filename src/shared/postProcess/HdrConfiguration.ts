@@ -42,7 +42,7 @@ const grade: UnrealHdrGrade = Object.freeze({
 });
 const defaults: HdrConfigurationSnapshot = Object.freeze({
   enabled: false,
-  pipeline: 'cesium',
+  pipeline: 'unreal',
   cesium: Object.freeze({
     tonemapper: Tonemapper.PBR_NEUTRAL,
     exposure: 1,
@@ -53,12 +53,12 @@ const defaults: HdrConfigurationSnapshot = Object.freeze({
   unreal: Object.freeze({
     exposure: Object.freeze({
       mode: 'manual',
-      physicalCamera: true,
-      fStop: 4,
-      shutterSpeed: 60,
+      physicalCamera: false,
+      fStop: 11,
+      shutterSpeed: 125,
       iso: 100,
       lensAttenuation: 0.78,
-      compensation: 1,
+      compensation: 0,
     }),
     whiteBalance: Object.freeze({ temperature: 6500, tint: 0, temperatureWhiteBalance: true }),
     film: Object.freeze({

@@ -6,7 +6,7 @@ import { CesiumHdrSettings } from '../../../src/render/features/postProcess/hdr/
 
 /** Original settings1: all five identities map to their original operator and retain unchanged snapshots. */
 it('captures all five original identities without allocating a new stable snapshot', () => {
-  const owner = new HdrConfiguration({ enabled: true });
+  const owner = new HdrConfiguration({ enabled: true, pipeline: 'cesium' });
   const settings = new CesiumHdrSettings();
   let index = 0;
   for (const tone of Object.values(Tonemapper)) {
@@ -28,7 +28,11 @@ it('captures all five original identities without allocating a new stable snapsh
 });
 /** Original settings2: new fields do not mutate an older captured complete setting. */
 it('keeps captured gamma/exposure/white stable until a complete next update', () => {
-  const owner = new HdrConfiguration({ enabled: true, cesium: { tonemapper: Tonemapper.MODIFIED_REINHARD } });
+  const owner = new HdrConfiguration({
+    enabled: true,
+    pipeline: 'cesium',
+    cesium: { tonemapper: Tonemapper.MODIFIED_REINHARD },
+  });
   const settings = new CesiumHdrSettings();
   settings.update(owner.getSnapshot());
   const first = settings.getSnapshot();
@@ -47,7 +51,7 @@ it('keeps captured gamma/exposure/white stable until a complete next update', ()
 });
 /** Original settings3: invalid input and unsupported automatic exposure leave prior complete settings intact; disabled stays explicit. */
 it('rejects invalid native controls before replacing the previous complete snapshot', () => {
-  const owner = new HdrConfiguration({ enabled: true });
+  const owner = new HdrConfiguration({ enabled: true, pipeline: 'cesium' });
   const settings = new CesiumHdrSettings();
   settings.update(owner.getSnapshot());
   const first = settings.getSnapshot();
@@ -67,6 +71,7 @@ it('rejects invalid native controls before replacing the previous complete snaps
 it('derives stable GPU settings from config rather than polling public-property copies', () => {
   const owner = new HdrConfiguration({
     enabled: true,
+    pipeline: 'cesium',
     cesium: { tonemapper: 'MODIFIED_REINHARD', white: [4, 8, 16] },
   });
   const settings = new CesiumHdrSettings();

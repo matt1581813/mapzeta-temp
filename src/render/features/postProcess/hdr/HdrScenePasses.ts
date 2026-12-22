@@ -88,6 +88,7 @@ export class HdrScenePasses {
   private _unrealDisplay: UnrealSdrDisplayConsumer | undefined;
   private _unreal: UnrealSdrSettingsSnapshot | undefined;
   private _storageCompensation = 1;
+  private _lastSourceExposure = 0;
   private _surfaceExposure: number | undefined;
   private _presentation: GPURenderPassColorAttachment['view'] | undefined;
   private _viewFrame: AtmosphereViewFrame | undefined;
@@ -137,10 +138,17 @@ export class HdrScenePasses {
       : this.settings.unreal
         ? SCENE_COLOR_SCALE * source
         : undefined;
-    const compensation = this.settings.unreal ? 1 / (SCENE_COLOR_SCALE * source) : 1;
+    // In physical scenes with `physicalCamera: false` (default), `common` already carries
+    // `NaturalLighting.exposureEV100`, so UnrealDisplay applies only UE bias (`compensation` / `lensAttenuation`)
+    // without cancelling scene EV100. Explicit `physicalCamera: true` or non-physical unit-radiance scenes
+    // still cancel the common storage scale so UE camera EV100 / unit gain stays exact.
+    const followSceneExposure =
+      this.options.physical === true && this.settings.unreal && !(this._unreal?.usesPhysicalCamera ?? true);
+    const compensation = this.settings.unreal && !followSceneExposure ? 1 / (SCENE_COLOR_SCALE * source) : 1;
     this._unrealDisplay?.configure(this._unreal!, compensation);
     this._surfaceExposure = surface;
     this._storageCompensation = compensation;
+    this._lastSourceExposure = source;
     this._volumeExposure = source;
     this._layerExposure = source;
     this._temporalLayer?.setExposure(source);
@@ -159,6 +167,12 @@ export class HdrScenePasses {
   get unrealGlobalExposure(): number | undefined {
     return this.settings.unreal ? this._unreal?.globalExposure : undefined;
   }
+  /**
+   * @returns Whether this prepared Unreal record follows NaturalLighting.exposureEV100 rather than dividing out the common storage scale.
+   */
+  get unrealFollowsSceneExposure(): boolean {
+    return this.options.physical === true && this.settings.unreal && !(this._unreal?.usesPhysicalCamera ?? true);
+  }
   /** Update an already matching published profile at an actual configuration boundary.
    * @param settings Admitted display controls for the same Cesium/UE mode as this record.
    * @param unreal Independently derived immutable UE LUT/exposure values, absent on Cesium.
@@ -166,11 +180,17 @@ export class HdrScenePasses {
    * @throws No admission error: the receiving configuration owner has already validated the joint Scene/UE exposure.
    */
   configure(settings: CesiumHdrSettingsSnapshot, unreal: UnrealSdrSettingsSnapshot | undefined): void {
-    if (this._unrealDisplay !== undefined && unreal !== this._unreal) {
-      this._unrealDisplay.configure(unreal!, this._storageCompensation);
-    }
     this.settings = settings;
     this._unreal = unreal;
+    if (this._unrealDisplay !== undefined && unreal !== undefined) {
+      const followSceneExposure = this.options.physical === true && settings.unreal && !unreal.usesPhysicalCamera;
+      const compensation =
+        settings.unreal && !followSceneExposure && this._lastSourceExposure > 0
+          ? 1 / (SCENE_COLOR_SCALE * this._lastSourceExposure)
+          : 1;
+      this._storageCompensation = compensation;
+      this._unrealDisplay.configure(unreal, compensation);
+    }
   }
   /**
    * @param configuration Actual admitted AA numeric mutation.

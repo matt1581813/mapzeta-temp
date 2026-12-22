@@ -29,7 +29,7 @@ it('UE SDR: original seven native-HLSL settings retain all27vec4 fields and exac
 });
 it('UE SDR: original manual camera exposure retains lens attenuation and compensation equations', () => {
   const camera = HdrConfiguration.normalize({
-    unreal: { exposure: { fStop: 4, shutterSpeed: 1024, iso: 100, compensation: 0 } },
+    unreal: { exposure: { physicalCamera: true, fStop: 4, shutterSpeed: 1024, iso: 100, compensation: 0 } },
   }).unreal.exposure;
   const manual = getUnrealManualExposure(camera);
   assert.equal(manual, 2 ** -14);
@@ -38,6 +38,9 @@ it('UE SDR: original manual camera exposure retains lens attenuation and compens
   );
   assert.equal(getUnrealManualExposure({ ...camera, compensation: 1 }), manual * 2);
   assert.equal(getUnrealManualExposure({ ...camera, physicalCamera: false }), 1);
+  const defaults = HdrConfiguration.normalize({}).unreal.exposure;
+  assert.equal(defaults.physicalCamera, false);
+  assert.equal(getUnrealManualExposure(defaults), 1);
 });
 it('UE SDR: exposure-only and unused Cesium edits preserve the real LUT parameter identity', () => {
   const configuration = new HdrConfiguration();
@@ -50,14 +53,25 @@ it('UE SDR: exposure-only and unused Cesium edits preserve the real LUT paramete
   assert.equal(settings.update(configuration.getSnapshot().unreal), true);
   const exposed = settings.snapshot;
   assert.equal(exposed.parameters, first.parameters);
-  assert.equal(exposed.globalExposure, first.globalExposure * 2);
+  assert.equal(exposed.globalExposure, first.globalExposure * 4);
+  assert.equal(exposed.usesPhysicalCamera, false);
+  const seen: Array<readonly [number, boolean | undefined]> = [];
+  configuration.update({ unreal: { exposure: { physicalCamera: true } } });
+  assert.equal(
+    settings.update(configuration.getSnapshot().unreal, (value, phys) => seen.push([value, phys])),
+    true
+  );
+  assert.equal(settings.snapshot.usesPhysicalCamera, true);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]![1], true);
+  const physicalExposed = settings.snapshot;
   configuration.update({ cesium: { gamma: 1 } });
   assert.equal(settings.update(configuration.getSnapshot().unreal), false);
-  assert.equal(settings.snapshot, exposed);
+  assert.equal(settings.snapshot, physicalExposed);
   configuration.update({ unreal: { film: { toe: 0.6 } } });
   settings.update(configuration.getSnapshot().unreal);
   assert.notEqual(settings.snapshot.parameters, first.parameters);
-  assert.equal(settings.snapshot.globalExposure, exposed.globalExposure);
+  assert.equal(settings.snapshot.globalExposure, physicalExposed.globalExposure);
 });
 it('UE SDR: all five real LUT-affecting groups replace derived parameters only at configuration changes', () => {
   const configuration = new HdrConfiguration();

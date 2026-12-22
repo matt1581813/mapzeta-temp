@@ -66,7 +66,7 @@ it('equivalent environment replacement retains prepared dependency identities; o
   assert.equal(owner.getResolved(), resolved);
   owner.update({});
   assert.equal(owner.getSnapshot().atmosphere.enabled, false);
-  assert.equal(owner.getSnapshot().naturalLighting.exposureEV100, 15);
+  assert.equal(owner.getSnapshot().naturalLighting.exposureEV100, 13.8);
   assert.equal(owner.getSnapshot().sky, true);
   assert.equal(owner.getSnapshot().light.intensity, 2);
   assert.equal(owner.getSnapshot().light.illuminanceLux, undefined);

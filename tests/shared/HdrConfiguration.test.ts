@@ -30,9 +30,11 @@ it('has complete immutable defaults and shares unchanged groups through full rep
   const config = new HdrConfiguration();
   const first = config.getSnapshot();
   assert.equal(first.enabled, false);
-  assert.equal(first.pipeline, 'cesium');
-  assert.equal(first.unreal.exposure.shutterSpeed, 60);
-  assert.equal(first.unreal.exposure.compensation, 1);
+  assert.equal(first.pipeline, 'unreal');
+  assert.equal(first.unreal.exposure.physicalCamera, false);
+  assert.equal(first.unreal.exposure.fStop, 11);
+  assert.equal(first.unreal.exposure.shutterSpeed, 125);
+  assert.equal(first.unreal.exposure.compensation, 0);
   assert.equal(first.cesium.tonemapper, Tonemapper.PBR_NEUTRAL);
   assert.equal(first.cesium.daylightGrade, 0);
   assert.equal(config.update({ cesium: { exposure: 1 } }), false);

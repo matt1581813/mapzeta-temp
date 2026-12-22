@@ -17,17 +17,17 @@ export interface CesiumHdrConfiguration {
 export interface UnrealHdrExposure {
   /** Only manual is admitted; automatic/basic/histogram exposure has no producer here. */
   readonly mode: 'manual';
-  /** Defaulttrue; false uses EV100=0 while lens attenuation and compensation remain active. */
+  /** Default false: follows NaturalLighting.exposureEV100 in physical scenes (unit gain in non-physical scenes) while lens attenuation and compensation remain active; true uses physical fStop/shutterSpeed/iso camera EV100. */
   readonly physicalCamera: boolean;
-  /** Default4, >=1e-6; aperture f-number, not focal length or a depth-of-field switch. */
+  /** Default 11, >=1e-6; aperture f-number (Sunny-16 daylight baseline with 1/125s ISO 100), not focal length or a depth-of-field switch. */
   readonly fStop: number;
-  /** Default60, >=1e-6 reciprocal seconds;60 means1/60s, not motion blur. */
+  /** Default 125, >=1e-6 reciprocal seconds; 125 means 1/125s, not motion blur. */
   readonly shutterSpeed: number;
-  /** Default100, >=1e-6; actual UE exposure uses max(1,iso). */
+  /** Default 100, >=1e-6; actual UE exposure uses max(1,iso). */
   readonly iso: number;
-  /** Default0.78, >=0; exposure uses max(value,0.01), so0 does not disable the camera. */
+  /** Default 0.78, >=0; exposure uses max(value,0.01), so 0 does not disable the camera. */
   readonly lensAttenuation: number;
-  /** Default+1, [-100,100] EV/stops; +1 doubles exposure. */
+  /** Default 0, [-100,100] EV/stops; +1 doubles exposure. */
   readonly compensation: number;
 }
 /** Bradford chromatic adaptation, evaluated by the later real UE LUT consumer. */

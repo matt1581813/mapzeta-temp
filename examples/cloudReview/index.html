@@ -31,7 +31,7 @@
       <label>云量 <output id="coverageValue">40%</output><input id="coverage" type="range" min="0" max="1" step="0.05" value="0.4"></label>
       <label>大气浑浊度 <select id="haze"><option value="1">清晰 · 1 倍气溶胶</option><option value="3">薄霾 · 3 倍气溶胶</option><option value="8">浓霾 · 8 倍气溶胶</option></select></label>
       <label>大气质量 <select id="quality"><option value="low">LOW · 当前对照基线</option><option value="standard">STANDARD</option><option value="high">HIGH</option></select></label>
-      <label>色调映射 <select id="hdr"><option value="cesium">Cesium HDR</option><option value="unreal">UE HDR</option></select></label>
+      <label>色调映射 <select id="hdr"><option value="unreal" selected>UE HDR（默认）</option><option value="cesium">Cesium HDR（可选）</option></select></label>
       <label><input id="clouds" type="checkbox" checked> 显示云（关闭可对照天空）</label>
       <div class="row" style="margin-top:15px"><button id="fullscreen">全屏观察</button><button id="hide">收起面板</button></div>
     </fieldset>
