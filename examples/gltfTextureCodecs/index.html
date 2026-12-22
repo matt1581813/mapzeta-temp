@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MapZeta 普通 glTF 全纹理编解码验证（5 大体系）</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #0b111c;
+        color: #e6edf7;
+        font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      }
+      #viewport {
+        width: 100%;
+        height: 100%;
+        position: relative;
+      }
+      #hud {
+        position: fixed;
+        top: 14px;
+        left: 14px;
+        width: 440px;
+        background: rgba(11, 17, 28, 0.88);
+        border: 1px solid rgba(110, 148, 210, 0.28);
+        border-radius: 12px;
+        padding: 14px 16px;
+        backdrop-filter: blur(10px);
+        box-shadow: 0 12px 34px rgba(0, 0, 0, 0.45);
+        z-index: 10;
+        font-size: 12px;
+        line-height: 1.45;
+      }
+      #hud h1 {
+        margin: 0 0 8px 0;
+        font-size: 14px;
+        font-weight: 700;
+        color: #f3f7ff;
+      }
+      .sub {
+        color: #93a7c8;
+        font-size: 11px;
+        margin-bottom: 10px;
+      }
+      .kv {
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 3px 0;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+      }
+      .kv .k {
+        color: #8ea4c8;
+      }
+      .kv .v {
+        color: #e8f1ff;
+        font-weight: 600;
+        text-align: right;
+      }
+      .v.ok {
+        color: #67e8a5;
+      }
+      .sec {
+        margin-top: 10px;
+        margin-bottom: 5px;
+        color: #8ea4c8;
+        font-size: 11px;
+        font-weight: 600;
+      }
+      .btn-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      button {
+        appearance: none;
+        border: 1px solid rgba(130, 165, 225, 0.3);
+        background: rgba(24, 36, 56, 0.85);
+        color: #d6e4fa;
+        border-radius: 7px;
+        padding: 5px 9px;
+        font-size: 11px;
+        cursor: pointer;
+        transition: background 0.12s, border-color 0.12s;
+      }
+      button:hover {
+        background: rgba(42, 62, 98, 0.9);
+      }
+      button.active {
+        background: #2563eb;
+        border-color: #60a5fa;
+        color: #ffffff;
+        font-weight: 600;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        margin-top: 6px;
+        font-size: 11px;
+      }
+      th,
+      td {
+        text-align: left;
+        padding: 3px 4px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+      }
+      th {
+        color: #8ea4c8;
+        font-weight: 600;
+      }
+      td.num {
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+      }
+      #status {
+        margin-top: 10px;
+        padding-top: 8px;
+        border-top: 1px solid rgba(255, 255, 255, 0.08);
+        color: #93c5fd;
+        font-size: 11px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="viewport"></div>
+    <div id="hud">
+      <h1>MapZeta 普通 glTF PBR · 全纹理体系实机验证</h1>
+      <div class="sub">纯标准 glTF 前向 PBR 渲染链（零 Nanite VisBuffer · 复用通用 shared/gpu/resource 纹理层）</div>
+
+      <div class="kv"><span class="k">当前编解码模式</span><span class="v ok" id="modeLabel">—</span></div>
+      <div class="kv"><span class="k">渲染路径 / 几何</span><span class="v" id="geomStats">—</span></div>
+      <div class="kv"><span class="k">纹理显存 / 耗时</span><span class="v" id="memStats">—</span></div>
+      <div class="kv"><span class="k">实时帧率 (FPS)</span><span class="v" id="fpsStats">—</span></div>
+
+      <div class="sec">切换纹理编码体系（同一份普通 glTF 建筑实时热切）</div>
+      <div class="btn-row" id="modeButtons">
+        <button data-mode="image">WebP RGBA8</button>
+        <button data-mode="dds">DDS BC7+BC5</button>
+        <button data-mode="dds-zstd">DDS+Zstd 超压</button>
+        <button data-mode="ktx2-raw">KTX2 Raw+Zstd</button>
+        <button data-mode="ktx2-basisu">KTX2 BasisU→BC7</button>
+        <button data-mode="ktx2-basisu-bc1">KTX2 BasisU→BC1</button>
+        <button data-mode="ntc-decode">NV NTC 解码</button>
+        <button data-mode="ntc-sample">NV NTC 实时神经</button>
+        <button data-mode="jpeg-block">jpeg_textures 块缓存</button>
+      </div>
+
+      <div class="sec">测试机位</div>
+      <div class="btn-row" id="poseButtons"></div>
+
+      <div class="sec">材质通道 GPU 格式核验</div>
+      <table>
+        <thead>
+          <tr>
+            <th>材质</th>
+            <th>Albedo / ARM / Normal</th>
+            <th class="num">尺寸</th>
+            <th class="num">显存</th>
+          </tr>
+        </thead>
+        <tbody id="matRows"></tbody>
+      </table>
+
+      <div id="status">正在初始化 WebGPU Viewer…</div>
+    </div>
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>

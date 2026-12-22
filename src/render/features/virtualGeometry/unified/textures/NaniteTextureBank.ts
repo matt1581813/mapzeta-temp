@@ -22,14 +22,14 @@ import {
   type NanitePbrTextureMipEntry,
   type NaniteSvtControlOptions,
 } from '../../../../../shared/nanite/NanitePbrMaterial.js';
-import { parseBcDds } from './ddsReader.js';
+import { parseBcDds } from '../../../../../shared/textures/ddsReader.js';
 import { NaniteDownloadMonitor } from './NaniteDownloadMonitor.js';
-import { NaniteNtcBank } from './ntc/NaniteNtcBank.js';
+import { NtcTextureBank } from '../../../../gpu/textures/NtcTextureBank.js';
 import {
   NTC_DECODE_TILE_SIZE,
-  NaniteNtcDecoder,
+  NtcGpuDecoder,
   type NtcDecodedMaterialGpu,
-} from './ntc/NaniteNtcDecoder.js';
+} from '../../../../gpu/codecs/ntc/NtcGpuDecoder.js';
 import {
   NTC_INITIAL_HEADER_PROBE_BYTES,
   getNtcHeaderAndWeightsEndByte,
@@ -38,7 +38,7 @@ import {
   unpackNtcLatentRange,
   type NtcLatentMipData,
   type ParsedNtcHeader,
-} from './ntc/ntcReader.js';
+} from '../../../../../shared/textures/ntcReader.js';
 import { NaniteSvtBank, type NaniteSvtPoolFormat, type NaniteSvtSourceFormat } from './svt/NaniteSvtBank.js';
 
 const STAGE_FRAGMENT = 2;
@@ -305,7 +305,7 @@ function transformPlanesToLocal(
  */
 export class NaniteTextureBank {
   readonly bindGroupLayout: BindGroupLayoutRecord;
-  readonly ntcBank: NaniteNtcBank;
+  readonly ntcBank: NtcTextureBank;
 
   private readonly _materialUniformBacking: ManagedBufferBacking;
   private readonly _materialBuffer: GPUBuffer;
@@ -313,8 +313,8 @@ export class NaniteTextureBank {
   private readonly _materialWords = new Uint32Array(this._materialFloats.buffer);
   private readonly _sampler: GPUSampler;
   private readonly _mipmapGenerator: TextureMipmapGenerator;
-  private _ntcDecoder: NaniteNtcDecoder | undefined;
-  private _ntcDecoderPromise: Promise<NaniteNtcDecoder> | undefined;
+  private _ntcDecoder: NtcGpuDecoder | undefined;
+  private _ntcDecoderPromise: Promise<NtcGpuDecoder> | undefined;
   private _ntcSampleCount = 0;
   private _ntcDecodeCount = 0;
   private readonly _ntcDecodeQueue: PendingNtcDecodeJob[] = [];
@@ -363,7 +363,7 @@ export class NaniteTextureBank {
     private readonly _backend: WebGPUBackend,
     private readonly _resources: ResourceClient,
     bindGroupLayout: BindGroupLayoutRecord,
-    ntcBank: NaniteNtcBank,
+    ntcBank: NtcTextureBank,
     materialUniformBacking: ManagedBufferBacking,
     compressionMode: 'bc7-bc5' | 'rgba8'
   ) {
@@ -432,7 +432,7 @@ export class NaniteTextureBank {
       });
     }
     const initialMode: 'bc7-bc5' | 'rgba8' = backend.supportedTextureCompressions.bc ? 'bc7-bc5' : 'rgba8';
-    const ntcBank = await NaniteNtcBank.create(backend);
+    const ntcBank = await NtcTextureBank.create(backend);
     return new NaniteTextureBank(backend, resources, bindGroupLayout, ntcBank, backing, initialMode);
   }
 
@@ -3068,14 +3068,14 @@ export class NaniteTextureBank {
     return -1;
   }
 
-  private _ensureNtcDecoder(): Promise<NaniteNtcDecoder> {
+  private _ensureNtcDecoder(): Promise<NtcGpuDecoder> {
     if (this._ntcDecoder !== undefined) {
       return Promise.resolve(this._ntcDecoder);
     }
-    this._ntcDecoderPromise ??= NaniteNtcDecoder.create(this._backend).then((dec) => {
+    this._ntcDecoderPromise ??= NtcGpuDecoder.create(this._backend).then((dec) => {
       if (this._destroyed) {
         dec.destroy();
-        throw new Error('NaniteTextureBank destroyed while initializing NaniteNtcDecoder.');
+        throw new Error('NaniteTextureBank destroyed while initializing NtcGpuDecoder.');
       }
       this._ntcDecoder = dec;
       return dec;

@@ -79,6 +79,20 @@ import {
   type CloudAssetsResult,
 } from '../shared/volume/CloudNoise.js';
 import { CloudAssetsLoader } from './loaders/CloudAssetsLoader.js';
+import {
+  collectDecodedTextureTransferables,
+  readDecodedTextureRequest,
+  type DecodedTexturePayload,
+  type DecodedTextureRequest,
+} from '../shared/textures/DecodedTexturePayload.js';
+import { decodeTextureBytes } from './loaders/textures/decodeTextureBytes.js';
+import {
+  collectIndexedJpegBatchTransferables,
+  indexJpegTexture,
+  readIndexedJpegBatchRequest,
+  type IndexedJpegBatchRequest,
+  type IndexedJpegBatchResult,
+} from '../shared/textures/jpeg/jpegIndexer.js';
 
 /** Native Worker lifetime/error boundary; no renderer or main-thread resource implementation is substituted. */
 export interface ResourceWorkerHost {
@@ -170,10 +184,24 @@ interface CloudAssetsJob {
   readonly options: CloudAssetsRequest;
   readonly controller: AbortController;
 }
+interface DecodeTextureJob {
+  readonly id: number;
+  readonly operation: 'decodeTexture';
+  readonly options: DecodedTextureRequest;
+  readonly controller: AbortController;
+}
+interface IndexJpegJob {
+  readonly id: number;
+  readonly operation: 'indexJpeg';
+  readonly options: IndexedJpegBatchRequest;
+  readonly controller: AbortController;
+}
 type Job =
   | MzttJob
   | WeatherExchangeJob
   | CloudAssetsJob
+  | DecodeTextureJob
+  | IndexJpegJob
   | {
       readonly id: number;
       readonly operation: 'mzttFine';
@@ -453,6 +481,20 @@ export class ResourceWorkerRuntime {
             options: readCloudAssetsRequest(command.options),
             controller,
           };
+        } else if (command.operation === 'decodeTexture') {
+          job = {
+            id: command.id,
+            operation: 'decodeTexture',
+            options: readDecodedTextureRequest(command.options),
+            controller,
+          };
+        } else if (command.operation === 'indexJpeg') {
+          job = {
+            id: command.id,
+            operation: 'indexJpeg',
+            options: readIndexedJpegBatchRequest(command.options),
+            controller,
+          };
         } else {
           let request: FetchRequest;
           let bitmap: BitmapOptions | undefined;
@@ -560,6 +602,42 @@ export class ResourceWorkerRuntime {
         value = await this._weatherExchange.execute(job.options, job.controller.signal);
       } else if (job.operation === 'cloudAssets') {
         value = this._cloudAssets.execute(job.options, job.controller.signal);
+      } else if (job.operation === 'decodeTexture') {
+        let sourceBytes: ArrayBuffer;
+        if (job.options.bytes !== undefined) {
+          sourceBytes = job.options.bytes;
+        } else {
+          const req = readFetchRequest({ url: job.options.url!, responseType: 'arraybuffer' });
+          const fetched = await executeFetchRequest({ ...req, signal: job.controller.signal });
+          sourceBytes = fetched as ArrayBuffer;
+        }
+        value = await decodeTextureBytes(sourceBytes, {
+          caps: job.options.caps,
+          ...(job.options.usage === undefined ? {} : { usage: job.options.usage }),
+          ...(job.options.srgbHint === undefined ? {} : { srgbHint: job.options.srgbHint }),
+          ...(job.options.preferCompactBc1 === undefined
+            ? {}
+            : { preferCompactBc1: job.options.preferCompactBc1 }),
+          ...(job.options.maxDecompressedBytes === undefined
+            ? {}
+            : { maxDecompressedBytes: job.options.maxDecompressedBytes }),
+          signal: job.controller.signal,
+        });
+      } else if (job.operation === 'indexJpeg') {
+        const buffers: readonly ArrayBuffer[] =
+          job.options.bytesList !== undefined
+            ? job.options.bytesList
+            : await Promise.all(
+                job.options.urls!.map(async (url) => {
+                  const req = readFetchRequest({ url, responseType: 'arraybuffer' });
+                  const fetched = await executeFetchRequest({ ...req, signal: job.controller.signal });
+                  return fetched as ArrayBuffer;
+                })
+              );
+        job.controller.signal.throwIfAborted();
+        const mips = buffers.map((b) => indexJpegTexture(b));
+        mips.sort((a, b) => b.width - a.width);
+        value = { mips } satisfies IndexedJpegBatchResult;
       } else {
         const onProgress: FetchProgressCallback | undefined =
           job.operation === 'fetch'
@@ -700,11 +778,17 @@ export class ResourceWorkerRuntime {
                                       ? collectWeatherExchangeTransferables(value as WeatherExchangeEndpoint)
                                       : job.operation === 'cloudAssets'
                                         ? collectCloudAssetsTransferables(value as CloudAssetsResult)
-                                        : job.operation === 'image'
-                                          ? [value as ImageBitmap]
-                                          : body instanceof ArrayBuffer
-                                            ? [body]
-                                            : [];
+                                        : job.operation === 'decodeTexture'
+                                          ? collectDecodedTextureTransferables(value as DecodedTexturePayload)
+                                          : job.operation === 'indexJpeg'
+                                            ? collectIndexedJpegBatchTransferables(
+                                                value as IndexedJpegBatchResult
+                                              )
+                                            : job.operation === 'image'
+                                              ? [value as ImageBitmap]
+                                              : body instanceof ArrayBuffer
+                                                ? [body]
+                                                : [];
       try {
         this._port!.postMessage(
           job.operation === 'image'

@@ -1,17 +1,17 @@
-import type { WebGPUBackend } from '../../../../../gpu/WebGPUBackend.js';
-import type { BindGroupLayoutRecord } from '../../../../../gpu/shaders/BindGroupLayoutCache.js';
-import type { PipelineHandle } from '../../../../../gpu/shaders/PipelineHandle.js';
-import type { ShaderModuleHandle } from '../../../../../gpu/shaders/ShaderModuleHandle.js';
-import { createShaderSource } from '../../../../../gpu/shaders/ShaderSource.js';
+import type { WebGPUBackend } from '../../WebGPUBackend.js';
+import type { BindGroupLayoutRecord } from '../../shaders/BindGroupLayoutCache.js';
+import type { PipelineHandle } from '../../shaders/PipelineHandle.js';
+import type { ShaderModuleHandle } from '../../shaders/ShaderModuleHandle.js';
+import { createShaderSource } from '../../shaders/ShaderSource.js';
 import {
   NTC_INT8_MLP_BYTES,
   type NtcLatentMipData,
   type ParsedNtcHeader,
   type ParsedNtcTextureSet,
   type ParsedNtcTilePatch,
-} from './ntcReader.js';
-import ntcInferenceCode from './shaders/common/naniteNtcInference.wgsl';
-import ntcDecodeMipCode from './shaders/naniteNtcDecodeMip.wgsl';
+} from '../../../../shared/textures/ntcReader.js';
+import ntcInferenceCode from '../../shaderLibrary/ntcInference.wgsl';
+import ntcDecodeMipCode from './shaders/ntcDecodeMip.wgsl';
 
 const STAGE_COMPUTE = 4;
 const UNIFORM_STRIDE = 256;
@@ -69,7 +69,7 @@ function computeLatentChainBytes(header: ParsedNtcHeader, fromLatentMip: number)
  * Starts with only the ~1 MiB coarse latent pyramid (256..8 -> decodes 512..1px), upgrades on demand to
  * 1024..8 (16 MiB) when a material demands >= 1024px, and shrinks back to 1 MiB when demoted.
  */
-export class NaniteNtcDecoder {
+export class NtcGpuDecoder {
   private readonly _uniformBytes = new ArrayBuffer(UNIFORM_STRIDE * MAX_TILES_PER_FRAME);
   private readonly _uniformInts = new Int32Array(this._uniformBytes);
   private readonly _uniformUints = new Uint32Array(this._uniformBytes);
@@ -95,7 +95,7 @@ export class NaniteNtcDecoder {
     private readonly _scratchNormalView: GPUTextureView
   ) {}
 
-  static async create(backend: WebGPUBackend): Promise<NaniteNtcDecoder> {
+  static async create(backend: WebGPUBackend): Promise<NtcGpuDecoder> {
     const device = backend.device;
     const layout = await backend.bindGroupLayouts.getOrCreate({
       entries: [
@@ -139,7 +139,7 @@ export class NaniteNtcDecoder {
 
     const mod = await backend.shaderCompiler.acquireModule({
       source: await createShaderSource({
-        id: 'naniteUnified.ntcDecodeMip',
+        id: 'gpuCodec.ntcDecodeMip',
         stage: 'compute',
         entryPoints: ['decodeNtcTile'],
         code: `${ntcInferenceCode}\n${ntcDecodeMipCode}`,
@@ -180,7 +180,7 @@ export class NaniteNtcDecoder {
     const scratchArm = makeScratch('nanite ntc scratch arm');
     const scratchNormal = makeScratch('nanite ntc scratch normal');
 
-    return new NaniteNtcDecoder(
+    return new NtcGpuDecoder(
       backend,
       layout,
       mod,

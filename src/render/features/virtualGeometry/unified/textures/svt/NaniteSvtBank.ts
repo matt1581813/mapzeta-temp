@@ -15,10 +15,13 @@ import clusterAbiCode from '../../shaders/common/naniteClusterAbi.wgsl';
 import clusterDecodeCode from '../../shaders/common/naniteClusterDecode.wgsl';
 import barycentricsCode from '../../shaders/common/naniteBarycentrics.wgsl';
 import featureStyleCode from '../../shaders/naniteFeatureStyle.wgsl';
-import { type ParsedDdsLevel } from '../ddsReader.js';
+import { type ParsedDdsLevel } from '../../../../../../shared/textures/ddsReader.js';
 import type { NaniteDownloadMonitor } from '../NaniteDownloadMonitor.js';
-import type { NaniteNtcDecoder, NtcDecodedMaterialGpu } from '../ntc/NaniteNtcDecoder.js';
-import { parseNtcTilePatchPacket, type ParsedNtcTilePatch } from '../ntc/ntcReader.js';
+import type { NtcGpuDecoder, NtcDecodedMaterialGpu } from '../../../../../gpu/codecs/ntc/NtcGpuDecoder.js';
+import {
+  parseNtcTilePatchPacket,
+  type ParsedNtcTilePatch,
+} from '../../../../../../shared/textures/ntcReader.js';
 import svtFeedbackCode from './shaders/naniteSvtFeedback.wgsl';
 
 const STAGE_FRAGMENT = 2;
@@ -1012,7 +1015,7 @@ export class NaniteSvtBank {
    * Encode paced GPU Compute NTC tile decodes directly into the SVT physical page pool
    * (136x136 with exact 4px periodic wrapped neighbor border, <= 12 tiles/frame = ~0.35 ms on RTX 4080).
    */
-  encodeNtcTileDecodes(encoder: GPUCommandEncoder, decoder: NaniteNtcDecoder, resetCursor = true): void {
+  encodeNtcTileDecodes(encoder: GPUCommandEncoder, decoder: NtcGpuDecoder, resetCursor = true): void {
     if (this._destroyed || this._pendingNtcDecodes.length === 0) {
       return;
     }

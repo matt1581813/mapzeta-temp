@@ -60,6 +60,16 @@ import {
   type CloudAssetsRequest,
   type CloudAssetsResult,
 } from '../../shared/volume/CloudNoise.js';
+import {
+  readDecodedTextureRequest,
+  type DecodedTexturePayload,
+  type DecodedTextureRequest,
+} from '../../shared/textures/DecodedTexturePayload.js';
+import {
+  readIndexedJpegBatchRequest,
+  type IndexedJpegBatchRequest,
+  type IndexedJpegBatchResult,
+} from '../../shared/textures/jpeg/jpegIndexer.js';
 
 /** Native direct-channel capability. Main-thread startup already validates/transfers the actual MessagePort. */
 export interface ResourcePort {
@@ -103,6 +113,8 @@ interface Pending {
     | 'meshoptGpuGeometry'
     | 'weatherExchange'
     | 'cloudAssets'
+    | 'decodeTexture'
+    | 'indexJpeg'
     | 'preparation';
   readonly options: unknown;
   readonly bitmap: BitmapOptions | undefined;
@@ -827,6 +839,68 @@ export class ResourceClient {
       signal,
       readRequestPriority(priority)
     ) as ResourceOperation<CloudAssetsResult>;
+  }
+  /**
+   * Fetch/decode DDS, Zstd-supercompressed DDS, KTX2 Raw, or KTX2 BasisU (UASTC/ETC1S) in Resource Worker,
+   * returning a GPU-ready DecodedTexturePayload via zero-copy Transferables.
+   */
+  decodeTexture(
+    options: DecodedTextureRequest,
+    signal?: AbortSignal,
+    priority = 0
+  ): ResourceOperation<DecodedTexturePayload> {
+    const validated = readDecodedTextureRequest(options);
+    const resolvedUrl =
+      validated.url === undefined ? undefined : resolveResourceUrl(validated.url, this._environment);
+    const wireOptions: DecodedTextureRequest = Object.freeze({
+      ...validated,
+      ...(resolvedUrl === undefined ? {} : { url: resolvedUrl }),
+    });
+    const request =
+      resolvedUrl === undefined
+        ? undefined
+        : readFetchOperation({ url: resolvedUrl, responseType: 'arraybuffer' }).request;
+    return this._enqueue(
+      'decodeTexture',
+      wireOptions,
+      undefined,
+      undefined,
+      request,
+      signal,
+      readRequestPriority(priority)
+    ) as ResourceOperation<DecodedTexturePayload>;
+  }
+  /**
+   * Fetch and CPU-index a baseline JPEG mip chain into GPU MCU offsets off-thread in Resource Worker,
+   * returning zero-copy Transferable IndexedJpegMip arrays.
+   */
+  indexJpeg(
+    options: IndexedJpegBatchRequest,
+    signal?: AbortSignal,
+    priority = 0
+  ): ResourceOperation<IndexedJpegBatchResult> {
+    const validated = readIndexedJpegBatchRequest(options);
+    const resolvedUrls =
+      validated.urls === undefined
+        ? undefined
+        : Object.freeze(validated.urls.map((u) => resolveResourceUrl(u, this._environment)));
+    const wireOptions: IndexedJpegBatchRequest = Object.freeze({
+      ...(resolvedUrls === undefined ? {} : { urls: resolvedUrls }),
+      ...(validated.bytesList === undefined ? {} : { bytesList: validated.bytesList }),
+    });
+    const request =
+      resolvedUrls === undefined || resolvedUrls.length === 0
+        ? undefined
+        : readFetchOperation({ url: resolvedUrls[0]!, responseType: 'arraybuffer' }).request;
+    return this._enqueue(
+      'indexJpeg',
+      wireOptions,
+      undefined,
+      undefined,
+      request,
+      signal,
+      readRequestPriority(priority)
+    ) as ResourceOperation<IndexedJpegBatchResult>;
   }
   /**
    * Schedule one synchronous GPU preparation under the existing bounded result budget, outside active frames.
@@ -1764,6 +1838,8 @@ export class ResourceClient {
       item.kind === 'cache' ||
       item.kind === 'weatherExchange' ||
       item.kind === 'cloudAssets' ||
+      item.kind === 'decodeTexture' ||
+      item.kind === 'indexJpeg' ||
       isPreparedPages ||
       item.kind === 'mzttFine'
     ) {

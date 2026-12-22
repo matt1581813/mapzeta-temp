@@ -24,6 +24,8 @@ import {
   NANITE_RELAXED_TILE_RETIRE_DELAY_MS,
 } from '../virtualGeometry/unified/NaniteLimits.js';
 import { NaniteUnifiedRuntime } from '../virtualGeometry/unified/NaniteUnifiedRuntime.js';
+import { GltfPbrModelRuntime } from './GltfPbrModelRuntime.js';
+import { parseGltfPbrAsset, unpackGltfPbrContainer } from '../../../shared/data/GltfPbrAsset.js';
 import {
   buildCompactNanitePbrModel,
   unpackGltfContainer,
@@ -41,6 +43,7 @@ import type { OutlineGroupRegistry } from './OutlineGroupRegistry.js';
 import {
   GLTF_TO_LOCAL,
   createModelSnapshot,
+  type GltfPbrInstance,
   type ModelDraw,
   type ModelInstance,
   type ModelPlacement,
@@ -78,6 +81,8 @@ export interface ModelLoaderHost {
   viewPromise: Promise<ModelViewUniforms> | undefined;
   unified: NaniteUnifiedRuntime | undefined;
   unifiedPreparing: Promise<NaniteUnifiedRuntime> | undefined;
+  gltfPbrRuntime: GltfPbrModelRuntime | undefined;
+  gltfPbrRuntimePreparing: Promise<GltfPbrModelRuntime> | undefined;
   notify(snapshot: ModelSnapshot): void;
   ensureGlassOit(withUnifiedGlass: boolean): Promise<void>;
   registerGeometryWork(): void;
@@ -424,6 +429,112 @@ export class ModelLoaderCoordinator {
   }
 
   async retireNanitePbr(owner: NanitePbrInstance): Promise<void> {
+    owner.controller.abort();
+    owner.mounted?.destroy();
+    owner.mounted = undefined;
+    await owner.work?.catch(() => undefined);
+  }
+
+  /**
+   * Load an ordinary textured PBR glTF/GLB model through GltfPbrModelRuntime (no Nanite VisBuffer),
+   * supporting WebP/JPG/PNG, DDS/DDS+Zstd, KTX2 Raw/BasisU, NV NTC (decode & sample), and jpeg_textures.
+   */
+  async loadGltfPbr(entry: ModelInstance, owner: GltfPbrInstance): Promise<void> {
+    const host = this._host;
+    const { source, gltfPbr } = entry.configuration;
+    const signal = owner.controller.signal;
+    const cacheBinding: CacheBinding | undefined =
+      source.cache !== undefined && host.cache !== undefined ? host.cache.binding(source.cache) : undefined;
+
+    const fetchBuffer = async (url: string): Promise<ArrayBuffer> => {
+      if (cacheBinding !== undefined) {
+        const op = cacheBinding.requestOperation({ url, signal }, 5);
+        const blob = await op.promise;
+        try {
+          const buf = await blob.arrayBuffer();
+          cacheBinding.accept(blob);
+          return buf;
+        } catch (error) {
+          cacheBinding.reject(blob);
+          throw error;
+        } finally {
+          cacheBinding.release(blob);
+        }
+      }
+      const op = host.resources.fetch({ url, responseType: 'arraybuffer', signal }, 5);
+      const res = (await op.promise) as ArrayBuffer | Blob | { readonly blob: Blob };
+      if (res instanceof ArrayBuffer) {
+        return res;
+      }
+      const blob = res instanceof Blob ? res : res.blob;
+      return blob.arrayBuffer();
+    };
+
+    try {
+      const runtimePromise: Promise<GltfPbrModelRuntime> =
+        host.gltfPbrRuntime !== undefined
+          ? Promise.resolve(host.gltfPbrRuntime)
+          : (host.gltfPbrRuntimePreparing ??= GltfPbrModelRuntime.create(host.backend, host.resources)
+              .then((rt) => {
+                host.gltfPbrRuntime = rt;
+                return rt;
+              })
+              .catch((err) => {
+                host.gltfPbrRuntimePreparing = undefined;
+                throw err;
+              }));
+
+      const resolvedUrl = host.resources.resolveRequest(readFetchOperation({ url: source.url }).request).url;
+      const [runtime, glbBytes] = await Promise.all([runtimePromise, fetchBuffer(resolvedUrl)]);
+      signal.throwIfAborted();
+
+      const container = unpackGltfPbrContainer(glbBytes);
+      const externalBuffers: (ArrayBuffer | undefined)[] = await Promise.all(
+        container.externalBufferUris.map(async (uri) => {
+          if (uri === undefined || uri.startsWith('data:')) {
+            return undefined;
+          }
+          return fetchBuffer(new URL(uri, resolvedUrl).href);
+        })
+      );
+      signal.throwIfAborted();
+
+      const prepared = parseGltfPbrAsset(container, externalBuffers);
+      const wantTemporal = host.temporal !== undefined || host.temporalOwners.size > 0;
+      const wantHdr = host.hdrRequested || host.colorFormat === 'hdr';
+      const activeFormat: GPUTextureFormat = wantHdr ? 'rgba16float' : host.backend.format;
+      await runtime.prepareColorFormat(activeFormat, wantTemporal);
+
+      const mounted = await runtime.mountModel({
+        modelId: entry.id,
+        baseUrl: resolvedUrl,
+        prepared,
+        descriptor: gltfPbr ?? {},
+        modelMatrix: entry.configuration.modelMatrix,
+        scale: entry.configuration.scale,
+        show: entry.configuration.show,
+        cacheBinding,
+        signal,
+      });
+      if (signal.aborted || host.instances.get(entry.id) !== entry) {
+        mounted.destroy();
+        return;
+      }
+      owner.mounted = mounted;
+      entry.bounds = mounted.bounds;
+      host.registerGeometryWork();
+      host.bumpDrawsRevision();
+      entry.status = 'ready';
+      entry.revision++;
+      host.notify(createModelSnapshot(entry));
+    } catch (error) {
+      if (!signal.aborted && host.instances.get(entry.id) === entry) {
+        this.fail(entry, error);
+      }
+    }
+  }
+
+  async retireGltfPbr(owner: GltfPbrInstance): Promise<void> {
     owner.controller.abort();
     owner.mounted?.destroy();
     owner.mounted = undefined;

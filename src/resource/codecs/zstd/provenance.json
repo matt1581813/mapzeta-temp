@@ -1,0 +1,23 @@
+{
+  "package": "zstddec",
+  "version": "0.2.0",
+  "license": "MIT AND BSD-3-Clause",
+  "source": "C:/gitcode/web/cesium_webgpu/cesium-1.142/node_modules/zstddec",
+  "files": [
+    {
+      "file": "zstddec_stream.mjs",
+      "upstream": "dist/zstddec-stream.esm.js",
+      "sha256": "74e1bf5e329b6b6b7dc167f1fc86a614ac3144cb4154"
+    },
+    {
+      "file": "zstddec_stream.d.ts",
+      "upstream": "dist/zstddec-stream.d.ts",
+      "sha256": "13cbf990f090755da59c9d9be65919c9f7bfa7707b3d"
+    },
+    {
+      "file": "LICENSE.md",
+      "upstream": "LICENSE",
+      "sha256": "8d078b49fc02bd63c1beaf4ddc629a8b48e4ba6a4354"
+    }
+  ]
+}

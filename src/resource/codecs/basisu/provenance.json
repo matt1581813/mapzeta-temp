@@ -1,0 +1,22 @@
+{
+  "package": "basis_universal",
+  "version": "2.50.0",
+  "license": "Apache-2.0",
+  "source": "D:/3rdParty/texture_codec_bench/repos/basis_universal/webgl/transcoder/build",
+  "adaptation": "Converted CJS UMD wrapper to ESM default export and disabled dead Node require('node:fs') branch for isolated Web Worker / browser bundling.",
+  "files": [
+    {
+      "file": "basis_transcoder.mjs",
+      "upstream": "basis_transcoder.js",
+      "sha256": "1f13166d1d14fd5cff39dd3992a8be6d82e7c40afa4bfed655a5654c802515b6"
+    },
+    {
+      "file": "basis_transcoder.wasm",
+      "sha256": "a9a1b1d6655931b5ff167f0727a3917a275ce5d86548"
+    },
+    {
+      "file": "LICENSE.md",
+      "sha256": "065fcf48d6af21c0b75e23be5ed5753aee75c892E1C2"
+    }
+  ]
+}

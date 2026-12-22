@@ -21,6 +21,22 @@
       "reason": "Upstream meshoptimizer declaration; preserve third-party bytes."
     },
     {
+      "path": "src/resource/codecs/zstd/zstddec_stream.d.ts",
+      "reason": "Upstream zstddec declaration; preserve third-party bytes."
+    },
+    {
+      "path": "src/resource/codecs/zstd/zstddec_stream.d.mts",
+      "reason": "Upstream zstddec declaration; preserve third-party bytes."
+    },
+    {
+      "path": "src/resource/codecs/basisu/basis_transcoder.d.ts",
+      "reason": "Third-party Basis Universal transcoder declaration."
+    },
+    {
+      "path": "src/resource/codecs/basisu/basis_transcoder.d.mts",
+      "reason": "Third-party Basis Universal transcoder ESM declaration."
+    },
+    {
       "path": "tests/browser/solarBloom/fixtures/originalNumerics.ts",
       "reason": "Frozen independent numerical expectations; preserve golden payload bytes."
     },

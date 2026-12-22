@@ -11,6 +11,7 @@ import type { WeatherSnapshot } from '../weather/WeatherTypes.js';
 import { readAssetLoaderSlots, type AssetLoaderGroup } from '../assets/AssetLoaderOptions.js';
 import { NATIVE_STREAMING_GEOMETRY_MAX_BYTES } from '../nanite/NativeProfileLimits.js';
 import type { NanitePbrTextureDiagnostics, NaniteSvtControlOptions } from '../nanite/NanitePbrMaterial.js';
+import type { GltfPbrDiagnostics } from '../textures/GltfPbrDescriptor.js';
 import { readFrameTaskOperation, readWorkerTaskModules } from './FrameTaskProtocol.js';
 import type { FrameTaskOperation, WorkerTaskModuleRegistration } from './FrameTaskProtocol.js';
 import { readClockState } from './ClockProtocol.js';
@@ -389,6 +390,7 @@ export interface SceneSnapshot {
         };
         readonly naniteDraws?: NaniteDrawSample;
         readonly naniteTextures?: NanitePbrTextureDiagnostics;
+        readonly gltfPbr?: GltfPbrDiagnostics;
         readonly fineClusters?: number;
         readonly fineComponents?: number;
         readonly glassFineClusters?: number;

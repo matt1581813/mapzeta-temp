@@ -16,7 +16,7 @@ import {
   parseNtcTilePatchPacket,
   unpackNtcLatentRange,
   type ParsedNtcTextureSet,
-} from '../../../src/render/features/virtualGeometry/unified/textures/ntc/ntcReader.js';
+} from '../../../src/shared/textures/ntcReader.js';
 import {
   readNanitePbrDescriptor,
   readNanitePbrTextureManifest,

@@ -14,7 +14,7 @@ import {
 import { NanitePagePool } from '../../../src/render/features/virtualGeometry/unified/NanitePagePool.js';
 import { NaniteSceneTable } from '../../../src/render/features/virtualGeometry/unified/NaniteSceneTable.js';
 import { NaniteVisibilityPass } from '../../../src/render/features/virtualGeometry/unified/NaniteVisibilityPass.js';
-import { parseBcDds } from '../../../src/render/features/virtualGeometry/unified/textures/ddsReader.js';
+import { parseBcDds } from '../../../src/shared/textures/ddsReader.js';
 import { NaniteDownloadMonitor } from '../../../src/render/features/virtualGeometry/unified/textures/NaniteDownloadMonitor.js';
 import {
   buildCompactNanitePbrModel,

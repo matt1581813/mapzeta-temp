@@ -62,8 +62,10 @@ import type { TemporalGeometry } from '../temporalReconstruction/TemporalGeometr
 import { NaniteLoaderGroup } from '../../resources/NaniteLoaderGroup.js';
 import { defaultAssetLoaderGroup, type AssetLoaderGroup } from '../../../shared/assets/AssetLoaderOptions.js';
 import type { NaniteUnifiedRuntime } from '../virtualGeometry/unified/NaniteUnifiedRuntime.js';
+import type { GltfPbrModelRuntime } from './GltfPbrModelRuntime.js';
 import {
   createModelSnapshot,
+  type GltfPbrInstance,
   type ModelInstance,
   type MzttInstance,
   type NanitePbrInstance,
@@ -79,6 +81,8 @@ export class ModelCollection implements SceneGeometryWork {
   private _unified: NaniteUnifiedRuntime | undefined;
   private _unifiedPreparing: Promise<NaniteUnifiedRuntime> | undefined;
   private _unifiedActive = false;
+  private _gltfPbrRuntime: GltfPbrModelRuntime | undefined;
+  private _gltfPbrRuntimePreparing: Promise<GltfPbrModelRuntime> | undefined;
   private readonly _outlineGroups = new OutlineGroupRegistry();
   private readonly _gltfStyles: GltfStyleController;
   private readonly _gltfOutlineDraws: GltfOutlineDrawItem[] = [];
@@ -109,7 +113,11 @@ export class ModelCollection implements SceneGeometryWork {
   primitiveOccluder: IndexedDraw | undefined;
   private readonly _primitiveFrame: ModelInstance[] = [];
   get hasNativeSurface(): boolean {
-    return this._unifiedActive || this._fractureRuntime.hasOpaquePieces;
+    return (
+      this._unifiedActive ||
+      this._fractureRuntime.hasOpaquePieces ||
+      this._gltfPbrRuntime?.hasActiveDraws === true
+    );
   }
   private readonly _oitDraws: IndexedDraw[] = [];
   private readonly _loaders = new Map<number, NaniteLoaderGroup>();
@@ -268,6 +276,18 @@ export class ModelCollection implements SceneGeometryWork {
       set unifiedPreparing(value) {
         self._unifiedPreparing = value;
       },
+      get gltfPbrRuntime() {
+        return self._gltfPbrRuntime;
+      },
+      set gltfPbrRuntime(value) {
+        self._gltfPbrRuntime = value;
+      },
+      get gltfPbrRuntimePreparing() {
+        return self._gltfPbrRuntimePreparing;
+      },
+      set gltfPbrRuntimePreparing(value) {
+        self._gltfPbrRuntimePreparing = value;
+      },
       notify: (snapshot) => this._notify(snapshot),
       ensureGlassOit: (withUnifiedGlass) => this._ensureGlassOit(withUnifiedGlass),
       registerGeometryWork: () => {
@@ -306,7 +326,15 @@ export class ModelCollection implements SceneGeometryWork {
     }
     const program =
       this._program ?? (this._programPromise === undefined ? undefined : await this._programPromise);
-    const work = [program?.prepareColorFormat(format)];
+    const work: (Promise<void> | undefined)[] = [program?.prepareColorFormat(format)];
+    if (this._gltfPbrRuntime !== undefined) {
+      const targetFmt: GPUTextureFormat = format === 'hdr' ? 'rgba16float' : this._backend.format;
+      const wantTemporal = this._temporal !== undefined || this._temporalOwners.size > 0;
+      work.push(this._gltfPbrRuntime.prepareColorFormat(targetFmt, false));
+      if (wantTemporal) {
+        work.push(this._gltfPbrRuntime.prepareColorFormat(targetFmt, true));
+      }
+    }
     for (const entry of this._instances.values()) {
       for (const primitive of entry.mztt?.residency?.resident?.glass ?? []) {
         work.push(primitive.prepareColorFormat(format));
@@ -363,6 +391,12 @@ export class ModelCollection implements SceneGeometryWork {
       let revision: number;
       do {
         revision = this._drawsRevision;
+        if (this._gltfPbrRuntime !== undefined) {
+          await this._gltfPbrRuntime.prepareColorFormat(this._backend.format, true);
+          if (this._hdrRequested || this._colorFormat === 'hdr') {
+            await this._gltfPbrRuntime.prepareColorFormat('rgba16float', true);
+          }
+        }
         for (const entry of this._instances.values()) {
           for (const draw of entry.draws) {
             await this._loader.prepareTemporalDraw(draw, geometry);
@@ -455,6 +489,8 @@ export class ModelCollection implements SceneGeometryWork {
       configuration.type === 'mztt' ? { controller: new AbortController() } : undefined;
     const nanitePbr: NanitePbrInstance | undefined =
       configuration.type === 'nanitePbr' ? { controller: new AbortController() } : undefined;
+    const gltfPbr: GltfPbrInstance | undefined =
+      configuration.type === 'gltfPbr' ? { controller: new AbortController() } : undefined;
     if (mztt !== undefined) {
       let loader = this._loaders.get(group.id);
       if (!loader) {
@@ -480,6 +516,7 @@ export class ModelCollection implements SceneGeometryWork {
       bounds: undefined,
       mztt,
       ...(nanitePbr === undefined ? {} : { nanitePbr }),
+      ...(gltfPbr === undefined ? {} : { gltfPbr }),
     };
     this._instances.set(id, entry);
     const snapshot = createModelSnapshot(entry);
@@ -487,6 +524,8 @@ export class ModelCollection implements SceneGeometryWork {
       mztt.work = this._loader.loadMztt(entry, mztt);
     } else if (nanitePbr !== undefined) {
       nanitePbr.work = this._loader.loadNanitePbr(entry, nanitePbr);
+    } else if (gltfPbr !== undefined) {
+      gltfPbr.work = this._loader.loadGltfPbr(entry, gltfPbr);
     } else {
       void this._loader.loadGltf(entry);
     }
@@ -502,6 +541,17 @@ export class ModelCollection implements SceneGeometryWork {
   configure(id: number, patch: ModelTransformPatch): ModelSnapshot {
     const entry = this._get(id);
     const next = { ...entry.configuration, ...patch };
+    if (entry.gltfPbr !== undefined) {
+      if (patch.modelMatrix !== undefined || patch.scale !== undefined) {
+        entry.gltfPbr.mounted?.setPlacement(next.modelMatrix, next.scale);
+      }
+      if (patch.show !== undefined) {
+        entry.gltfPbr.mounted?.setVisible(next.show);
+      }
+      entry.configuration = next;
+      entry.revision++;
+      return createModelSnapshot(entry);
+    }
     if (entry.nanitePbr !== undefined) {
       if (patch.modelMatrix !== undefined || patch.scale !== undefined) {
         throw new TypeError('Nanite PBR placement and scale are set when adding the model.');
@@ -572,6 +622,10 @@ export class ModelCollection implements SceneGeometryWork {
       this._commands.length = 0;
       this._drawsRevision++;
       await this._loader.retireNanitePbr(entry.nanitePbr);
+    } else if (entry.gltfPbr !== undefined) {
+      this._commands.length = 0;
+      this._drawsRevision++;
+      await this._loader.retireGltfPbr(entry.gltfPbr);
     } else {
       this._loader.releaseGltf(entry);
     }
@@ -606,6 +660,9 @@ export class ModelCollection implements SceneGeometryWork {
       }
       if (entry.nanitePbr?.mounted !== undefined) {
         this._unifiedActive = true;
+        continue;
+      }
+      if (entry.gltfPbr !== undefined) {
         continue;
       }
       if (entry.mztt?.residency !== undefined) {
@@ -671,6 +728,9 @@ export class ModelCollection implements SceneGeometryWork {
     }
     if (hasGltfOit && this._oitStage !== undefined) {
       this._oitActive = true;
+    }
+    if (this._gltfPbrRuntime?.hasActiveDraws) {
+      this._gltfPbrRuntime.prepareFrame(view, this._colorScale, this._temporal);
     }
     if (this._fractureRuntime.hasActiveFractures) {
       this._fractureRuntime.prepareFrame(view, this._colorScale, this._temporal);
@@ -935,6 +995,9 @@ export class ModelCollection implements SceneGeometryWork {
     if (this._unifiedActive) {
       this._unified!.encode(encoder);
     }
+    if (this._gltfPbrRuntime?.hasActiveDraws) {
+      this._gltfPbrRuntime.encode(encoder);
+    }
     if (this._gpuShatterPass !== undefined) {
       this._gpuShatterPass.encodeCompute(encoder, this._unified?.getStatefulSimulationFrame());
     }
@@ -963,6 +1026,12 @@ export class ModelCollection implements SceneGeometryWork {
       this._unified!.encodeSurface(pass, colorFormat, temporal, phase);
     }
     if (
+      this._gltfPbrRuntime?.hasActiveDraws &&
+      (phase === 'resolve' || phase === 'all' || phase === 'post')
+    ) {
+      this._gltfPbrRuntime.encodeSurface(pass, colorFormat, temporal);
+    }
+    if (
       this._fractureRuntime.hasOpaquePieces &&
       (phase === 'resolve' || phase === 'all' || phase === 'post')
     ) {
@@ -975,6 +1044,7 @@ export class ModelCollection implements SceneGeometryWork {
     if (this._unifiedActive) {
       this._unified!.settle(submitted);
     }
+    this._gltfPbrRuntime?.settle(submitted);
     this._oitStage?.settle(submitted);
     this._gltfTransformPass?.settle(submitted);
     this._fractureRuntime.settle(submitted);
@@ -1723,6 +1793,8 @@ export class ModelCollection implements SceneGeometryWork {
     const poolDiag = unifiedDiag?.pool;
     const drawSample = this._unified?.drawSample;
     const naniteTextures = this._unified?.inspectTextureDiagnostics();
+    const gltfPbrDiag =
+      this._gltfPbrRuntime !== undefined ? this._gltfPbrRuntime.inspectDiagnostics() : undefined;
     const usedBytes = (poolDiag?.usedChunks ?? 0) * 16384;
     return {
       naniteStreaming: {
@@ -1743,6 +1815,7 @@ export class ModelCollection implements SceneGeometryWork {
       draws,
       ...(drawSample ? { naniteDraws: drawSample } : {}),
       ...(naniteTextures ? { naniteTextures } : {}),
+      ...(gltfPbrDiag ? { gltfPbr: gltfPbrDiag } : {}),
       ...(unifiedDiag === undefined ? {} : { unifiedNanite: unifiedDiag }),
       fineClusters: 0,
       fineComponents: unifiedDiag?.fineResources ?? 0,
@@ -1775,6 +1848,8 @@ export class ModelCollection implements SceneGeometryWork {
         );
       } else if (entry.nanitePbr !== undefined) {
         retirement.push(this._loader.retireNanitePbr(entry.nanitePbr));
+      } else if (entry.gltfPbr !== undefined) {
+        retirement.push(this._loader.retireGltfPbr(entry.gltfPbr));
       } else {
         this._loader.releaseGltf(entry);
       }
@@ -1793,6 +1868,12 @@ export class ModelCollection implements SceneGeometryWork {
     }
     await this._unified?.destroy();
     this._unified = undefined;
+    if (this._gltfPbrRuntimePreparing !== undefined) {
+      await this._gltfPbrRuntimePreparing.catch(() => undefined);
+    }
+    this._gltfPbrRuntime?.destroy();
+    this._gltfPbrRuntime = undefined;
+    this._gltfPbrRuntimePreparing = undefined;
     this._unifiedAppliedRuntime = undefined;
     this._unifiedAppliedProgramId = 0;
     this._unifiedProgramApplying = undefined;

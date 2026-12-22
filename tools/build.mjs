@@ -101,6 +101,14 @@ export async function main(configPath) {
     resolve(projectRoot, 'src/resource/codecs/meshopt/LICENSE.md'),
     resolve(licenseDirectory, 'meshoptimizer.txt')
   );
+  await copyFile(
+    resolve(projectRoot, 'src/resource/codecs/zstd/LICENSE.md'),
+    resolve(licenseDirectory, 'zstddec.txt')
+  );
+  await copyFile(
+    resolve(projectRoot, 'src/resource/codecs/basisu/LICENSE.md'),
+    resolve(licenseDirectory, 'basis-universal.txt')
+  );
   const twister = await readFile(
     resolve(projectRoot, 'node_modules/mersenne-twister/src/mersenne-twister.js'),
     'utf8'
@@ -148,6 +156,14 @@ export async function main(configPath) {
   }
   const metadataPath = resolve(projectRoot, config.build.metadataPath);
   outputs.push(await ensureRigidBodyWasm(config.build.outputDirectory));
+  const basisWasmDest = `${config.build.outputDirectory}/assets/wasm/basis_transcoder.wasm`;
+  await mkdir(dirname(resolve(projectRoot, basisWasmDest)), { recursive: true });
+  await copyFile(
+    resolve(projectRoot, 'src/resource/codecs/basisu/basis_transcoder.wasm'),
+    resolve(projectRoot, basisWasmDest)
+  );
+  const basisWasmStat = await stat(resolve(projectRoot, basisWasmDest));
+  outputs.push({ path: basisWasmDest, bytes: basisWasmStat.size });
   await mkdir(dirname(metadataPath), { recursive: true });
   await writeFile(
     metadataPath,

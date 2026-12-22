@@ -1,21 +1,20 @@
-import type { WebGPUBackend } from '../../../../../gpu/WebGPUBackend.js';
-import type { BindGroupLayoutRecord } from '../../../../../gpu/shaders/BindGroupLayoutCache.js';
-import { NANITE_PBR_MAX_MATERIALS } from '../../../../../../shared/nanite/NanitePbrMaterial.js';
+import type { WebGPUBackend } from '../WebGPUBackend.js';
+import type { BindGroupLayoutRecord } from '../shaders/BindGroupLayoutCache.js';
 import {
   NTC_WEIGHT_TEXELS_PER_MATERIAL,
   type NtcLatentMipData,
   type ParsedNtcHeader,
   type ParsedNtcTextureSet,
-} from './ntcReader.js';
+} from '../../../shared/textures/ntcReader.js';
 
 const STAGE_FRAGMENT = 2;
-export const NANITE_NTC_MAX_MATERIALS = 64;
-export const NANITE_NTC_UNIFORM_SLOTS = NANITE_PBR_MAX_MATERIALS;
+export const NTC_BANK_MAX_MATERIALS = 64;
+export const NTC_BANK_UNIFORM_SLOTS = 256;
 const NTC_MATERIAL_RECORD_WORDS = 64; // 256 bytes = 16 vec4
-const NTC_MATERIAL_TABLE_BYTES = NANITE_NTC_UNIFORM_SLOTS * NTC_MATERIAL_RECORD_WORDS * 4; // 64 KiB
-const NANITE_NTC_FLAG_READY = 1;
-const NANITE_NTC_FLAG_ACTIVE = 2;
-const NANITE_NTC_FLAG_DOUBLE_SIDED = 16;
+const NTC_MATERIAL_TABLE_BYTES = NTC_BANK_UNIFORM_SLOTS * NTC_MATERIAL_RECORD_WORDS * 4; // 64 KiB
+const NTC_FLAG_READY = 1;
+const NTC_FLAG_ACTIVE = 2;
+const NTC_FLAG_DOUBLE_SIDED = 16;
 
 interface NtcSampleSlotEntry {
   readonly slot: number;
@@ -34,16 +33,15 @@ interface NtcSampleSlotEntry {
 }
 
 /**
- * Isolated GPU resource bank for NVIDIA RTXNTC Inference-on-Sample neural shading in VisBuffer Resolve.
- * Uses ZERO fragment storage buffers (16 KiB uniform table + shared latent Texture2DArray + rgba32uint weights Texture2D)
- * and supports true progressive HTTP Range latent streaming: starts at 256px latents (~5.6 MiB total for 5 materials),
- * grows to 1024px (~80.6 MiB) on demand per material, and shrinks back to 5.6 MiB when pulled away.
+ * Shared GPU resource bank for NVIDIA RTXNTC Inference-on-Sample neural shading (usable by both glTF and Nanite).
+ * Uses ZERO fragment storage buffers (64 KiB uniform table + shared latent Texture2DArray + rgba32uint weights Texture2D)
+ * and supports progressive HTTP Range latent streaming.
  */
-export class NaniteNtcBank {
+export class NtcTextureBank {
   readonly bindGroupLayout: BindGroupLayoutRecord;
 
   private readonly _slots = new Map<number, NtcSampleSlotEntry>();
-  private readonly _usedWeightRows = new Uint8Array(NANITE_NTC_MAX_MATERIALS);
+  private readonly _usedWeightRows = new Uint8Array(NTC_BANK_MAX_MATERIALS);
   private readonly _uniformBytes = new ArrayBuffer(NTC_MATERIAL_TABLE_BYTES);
   private readonly _uniformFloats = new Float32Array(this._uniformBytes);
   private readonly _uniformUints = new Uint32Array(this._uniformBytes);
@@ -75,7 +73,7 @@ export class NaniteNtcBank {
     this._bindGroup = this._createBindGroup();
   }
 
-  static async create(backend: WebGPUBackend): Promise<NaniteNtcBank> {
+  static async create(backend: WebGPUBackend): Promise<NtcTextureBank> {
     const device = backend.device;
     const bindGroupLayout = await backend.bindGroupLayouts.getOrCreate({
       entries: [
@@ -121,7 +119,7 @@ export class NaniteNtcBank {
       label: 'nanite ntc interleaved weights tex',
       size: {
         width: NTC_WEIGHT_TEXELS_PER_MATERIAL,
-        height: NANITE_NTC_MAX_MATERIALS,
+        height: NTC_BANK_MAX_MATERIALS,
         depthOrArrayLayers: 1,
       },
       format: 'rgba32uint',
@@ -144,7 +142,7 @@ export class NaniteNtcBank {
       arrayLayerCount: 1,
     });
 
-    return new NaniteNtcBank(
+    return new NtcTextureBank(
       backend,
       bindGroupLayout,
       uniformBuffer,
@@ -183,7 +181,7 @@ export class NaniteNtcBank {
       d = Math.max(1, d >>> 1);
     }
     const latentBytes = perLayer * Math.max(1, this._latentLayers);
-    const weightsBytes = NTC_WEIGHT_TEXELS_PER_MATERIAL * NANITE_NTC_MAX_MATERIALS * 16;
+    const weightsBytes = NTC_WEIGHT_TEXELS_PER_MATERIAL * NTC_BANK_MAX_MATERIALS * 16;
     return latentBytes + weightsBytes + NTC_MATERIAL_TABLE_BYTES;
   }
 
@@ -195,13 +193,13 @@ export class NaniteNtcBank {
     readonly doubleSided: boolean;
     readonly uvScaleOffset: readonly [number, number, number, number];
   }): void {
-    if (!Number.isInteger(params.slot) || params.slot < 0 || params.slot >= NANITE_NTC_UNIFORM_SLOTS) {
-      throw new RangeError(`NTC sample slot ${params.slot} exceeds max ${NANITE_NTC_UNIFORM_SLOTS}.`);
+    if (!Number.isInteger(params.slot) || params.slot < 0 || params.slot >= NTC_BANK_UNIFORM_SLOTS) {
+      throw new RangeError(`NTC sample slot ${params.slot} exceeds max ${NTC_BANK_UNIFORM_SLOTS}.`);
     }
     const existing = this._slots.get(params.slot);
     let weightRow = existing?.weightRow ?? -1;
     if (weightRow < 0) {
-      for (let r = 0; r < NANITE_NTC_MAX_MATERIALS; r++) {
+      for (let r = 0; r < NTC_BANK_MAX_MATERIALS; r++) {
         if (this._usedWeightRows[r] === 0) {
           this._usedWeightRows[r] = 1;
           weightRow = r;
@@ -209,7 +207,7 @@ export class NaniteNtcBank {
         }
       }
       if (weightRow < 0) {
-        throw new RangeError(`NaniteNtcBank exceeded ${NANITE_NTC_MAX_MATERIALS} active NTC materials.`);
+        throw new RangeError(`NtcTextureBank exceeded ${NTC_BANK_MAX_MATERIALS} active NTC materials.`);
       }
     }
     const entry: NtcSampleSlotEntry = {
@@ -382,7 +380,7 @@ export class NaniteNtcBank {
     }
     this._slots.delete(slot);
     this._usedWeightRows[entry.weightRow] = 0;
-    if (slot >= 0 && slot < NANITE_NTC_UNIFORM_SLOTS) {
+    if (slot >= 0 && slot < NTC_BANK_UNIFORM_SLOTS) {
       const baseWord = slot * NTC_MATERIAL_RECORD_WORDS;
       this._uniformUints.fill(0, baseWord, baseWord + NTC_MATERIAL_RECORD_WORDS);
       this._uniformDirty = true;
@@ -526,12 +524,12 @@ export class NaniteNtcBank {
     f[w + 10] = entry.uvScaleOffset[2];
     f[w + 11] = entry.uvScaleOffset[3];
 
-    let flags = NANITE_NTC_FLAG_ACTIVE;
+    let flags = NTC_FLAG_ACTIVE;
     if (entry.ready) {
-      flags |= NANITE_NTC_FLAG_READY;
+      flags |= NTC_FLAG_READY;
     }
     if (entry.doubleSided) {
-      flags |= NANITE_NTC_FLAG_DOUBLE_SIDED;
+      flags |= NTC_FLAG_DOUBLE_SIDED;
     }
 
     const header = entry.header;

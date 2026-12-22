@@ -28,14 +28,14 @@ import clusterAbiCode from './shaders/common/naniteClusterAbi.wgsl';
 import clusterDecodeCode from './shaders/common/naniteClusterDecode.wgsl';
 import archLightingCode from './shaders/common/naniteArchLighting.wgsl';
 import barycentricsCode from './shaders/common/naniteBarycentrics.wgsl';
-import pbrLightingCode from './shaders/common/nanitePbrLighting.wgsl';
+import pbrLightingCode from '../../../gpu/shaderLibrary/pbrLighting.wgsl';
 import visDecodeCode from './shaders/naniteVisDecode.wgsl';
 import visRasterCode from './shaders/naniteVisRaster.wgsl';
 import visClassifyCode from './shaders/naniteVisClassify.wgsl';
 import visResolveCode from './shaders/naniteVisResolve.wgsl';
 import visResolvePbrCode from './shaders/naniteVisResolvePbr.wgsl';
-import ntcInferenceCode from './textures/ntc/shaders/common/naniteNtcInference.wgsl';
-import visResolveNtcCode from './textures/ntc/shaders/naniteVisResolveNtc.wgsl';
+import ntcInferenceCode from '../../../gpu/shaderLibrary/ntcInference.wgsl';
+import visResolveNtcCode from './shaders/naniteVisResolveNtc.wgsl';
 import visResolveSvtCode from './textures/svt/shaders/naniteVisResolveSvt.wgsl';
 import visPickCode from './shaders/naniteVisPick.wgsl';
 
