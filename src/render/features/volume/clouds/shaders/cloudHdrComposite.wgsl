@@ -27,16 +27,16 @@ fn loadLayerMeta(coord: vec2i) -> vec4f {
   return textureLoad(layerComplete1, coord, 0);
 }
 
-// Mitchell-Netravali (B=1/3, C=1/3) cubic kernel: sharper than bilinear while smoothing 3.33x diagonal stair-steps.
+// True Catmull-Rom (B=0, C=0.5) cubic kernel paired with 2x2 [lo, hi] neighborhood clamp.
 fn lcHdrCatmullWeights(t: f32) -> vec4f {
   let t2 = t * t;
   let t3 = t2 * t;
   return vec4f(
-    -7.0 * t3 + 15.0 * t2 - 9.0 * t + 1.0,
-    21.0 * t3 - 36.0 * t2 + 16.0,
-    -21.0 * t3 + 27.0 * t2 + 9.0 * t + 1.0,
-    7.0 * t3 - 6.0 * t2
-  ) * (1.0 / 18.0);
+    -t3 + 2.0 * t2 - t,
+    3.0 * t3 - 5.0 * t2 + 2.0,
+    -3.0 * t3 + 4.0 * t2 + t,
+    t3 - t2
+  ) * 0.5;
 }
 
 fn loadCompleteLayerOrFallback(q: vec2i, fallback: vec4f, inHi: vec2i) -> vec4f {
@@ -68,7 +68,7 @@ fn sampleLayerBilateral(uv: vec2f, wantComplete: bool, refCut: f32, inSize: vec2
         return vec4f(0.0);
       }
       let diffRgb = hi.rgb - lo.rgb;
-      let lowContrast = (hi.a - lo.a) < 0.04 && dot(diffRgb, diffRgb) < 0.0025 * (dot(hi.rgb, hi.rgb) + 0.01);
+      let lowContrast = (hi.a - lo.a) < 0.008 && dot(diffRgb, diffRgb) < 0.0012 * (dot(hi.rgb, hi.rgb) + 1e-5);
       if (lowContrast) {
         return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
       }

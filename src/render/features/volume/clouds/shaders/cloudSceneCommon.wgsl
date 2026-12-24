@@ -45,6 +45,7 @@ struct CloudSceneUniforms {
   fieldShift: vec4f,       // xy = (currentWorldAnchor - frontWorldAnchor) m, zw = nearFadeStart/End (m)
   fieldFarBounds: vec4f,   // xy = farFadeStart/End (m), zw = frontNearOrigin (grid texels)
   fieldFarOrigin: vec4f,   // xy = frontFarOrigin (grid texels), zw = outputW, outputH
+  highShellBounds: vec4f,  // x = minActiveShellBotM, y = maxActiveShellTopM, z = highActiveFlag (1/0), w = lowLayerEnabled (1/0)
 };
 
 @group(0) @binding(0) var<uniform> lc: LocalCloudUniforms;

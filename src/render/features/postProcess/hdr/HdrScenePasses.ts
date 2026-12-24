@@ -386,7 +386,14 @@ export class HdrScenePasses {
       layer.internalWidth !== undefined &&
       layer.internalHeight !== undefined &&
       (layer.internalWidth < this.options.source.width || layer.internalHeight < this.options.source.height);
-    layer.encode(encoder, this._telemetry?.claimLayerWrites(hasOverride, layer.hasFieldWork ?? true));
+    layer.encode(
+      encoder,
+      this._telemetry?.claimLayerWrites(
+        hasOverride,
+        layer.hasFieldWork ?? true,
+        layer.hasHighShellWork ?? false
+      )
+    );
   };
   private readonly _settleTemporalLayer = (accepted: boolean): void => {
     this._temporalLayer?.settleFrame(accepted);

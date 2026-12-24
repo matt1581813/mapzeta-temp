@@ -7,6 +7,12 @@ import {
   CloudFrameCoordinates,
   computeLocalEnuBasis,
 } from '../../../../src/render/features/volume/clouds/CloudFrameCoordinates.js';
+import {
+  CLOUD_HIGH_SHELL_HEADER_FLOATS,
+  CLOUD_HIGH_SHELL_UNIFORM_FLOATS,
+  CloudHighShellUniforms,
+} from '../../../../src/render/features/volume/clouds/CloudShellUniforms.js';
+import { CLOUD_SHELL_KERNEL_ID, CLOUD_SHELL_UNIFORM_FLOATS } from '../../../../src/shared/volume/CloudShellCatalog.js';
 import { readCloudConfiguration } from '../../../../src/shared/volume/Clouds.js';
 import AtmosphereConfiguration from '../../../../src/shared/environment/AtmosphereConfiguration.js';
 import type { FrameView } from '../../../../src/render/pipeline/contracts/FrameView.js';
@@ -281,4 +287,115 @@ test('CloudFrameCoordinates decays historyTrustCap and bursts field cache on con
   });
   assert.equal(coords.fieldBurstNeeded, false);
   assert.equal(coords.cloudUniforms[67], 1.0);
+});
+
+test('CloudHighShellUniforms packs Float64 Mercator/polar phases and active bounds cleanly', () => {
+  const uniforms = new CloudHighShellUniforms();
+  const resolved = AtmosphereConfiguration.resolve(AtmosphereConfiguration.normalize({ enabled: true }));
+  const cfg = readCloudConfiguration({
+    enabled: true,
+    midLayer: { enabled: true, type: 'synopticMid', altitudeMetres: 5400, coverage: 0.56 },
+    highLayer: { enabled: true, type: 'cirrusJet', altitudeMetres: 9400, coverage: 0.62 },
+  });
+  const rEq = Ellipsoid.WGS84.radii.x;
+  const p0: [number, number, number] = [rEq * Math.SQRT1_2, 0, rEq * Math.SQRT1_2];
+
+  // Streaming state (neither slot ready yet) -> inactive
+  const pending = uniforms.capture({
+    displayView: makeFrameView(p0),
+    resolved,
+    configuration: cfg,
+    up: [Math.SQRT1_2, 0, Math.SQRT1_2],
+    east: [0, 1, 0],
+    north: [-Math.SQRT1_2, 0, Math.SQRT1_2],
+    altitudeMetres: 350,
+    simTimeSec: 12,
+    shaderTier: 2,
+    outputWidth: 2560,
+    internalWidth: 768,
+    shellWidth: 1280,
+    shellHeight: 720,
+    midReadySlot: undefined,
+    highReadySlot: undefined,
+  });
+  assert.equal(uniforms.data.length, CLOUD_HIGH_SHELL_UNIFORM_FLOATS);
+  assert.equal(pending.anyActive, false);
+  assert.equal(pending.activeCount, 0);
+
+  // Both slots ready (sharing deduplicated synoptic slot 0)
+  const ready = uniforms.capture({
+    displayView: makeFrameView(p0),
+    resolved,
+    configuration: cfg,
+    up: [Math.SQRT1_2, 0, Math.SQRT1_2],
+    east: [0, 1, 0],
+    north: [-Math.SQRT1_2, 0, Math.SQRT1_2],
+    altitudeMetres: 350,
+    simTimeSec: 12,
+    shaderTier: 2,
+    outputWidth: 2560,
+    internalWidth: 768,
+    shellWidth: 1280,
+    shellHeight: 720,
+    midReadySlot: 0,
+    highReadySlot: 0,
+  });
+  assert.equal(ready.anyActive, true);
+  assert.equal(ready.activeCount, 2);
+  assert.ok(ready.minShellBotMetres > 4000 && ready.minShellBotMetres < 5000);
+  assert.ok(ready.maxShellTopMetres > 10000);
+  const slot0Off = CLOUD_HIGH_SHELL_HEADER_FLOATS;
+  const slot1Off = slot0Off + CLOUD_SHELL_UNIFORM_FLOATS;
+  assert.equal(uniforms.data[slot0Off + 0], 5400);
+  assert.equal(uniforms.data[slot0Off + 3], CLOUD_SHELL_KERNEL_ID.synopticMixed);
+  assert.equal(uniforms.data[slot1Off + 0], 9400);
+  assert.equal(uniforms.data[slot1Off + 3], CLOUD_SHELL_KERNEL_ID.iceVeil);
+  // Phases stay strictly normalized in [0, 1)
+  assert.ok(uniforms.data[slot0Off + 8]! >= 0 && uniforms.data[slot0Off + 8]! < 1);
+  assert.ok(uniforms.data[slot1Off + 8]! >= 0 && uniforms.data[slot1Off + 8]! < 1);
+});
+
+test('CloudFrameCoordinates modulates dynamic storageDivisor near twilight to prevent FP16 underflow', () => {
+  const coords = new CloudFrameCoordinates();
+  const resolved = AtmosphereConfiguration.resolve(AtmosphereConfiguration.normalize({ enabled: true }));
+  const cfg = readCloudConfiguration({ enabled: true });
+  const rEq = Ellipsoid.WGS84.radii.x;
+  const p0: [number, number, number] = [rEq + 350, 0, 0]; // local up = [1, 0, 0]
+
+  // Noon (sunMu = 0.5): full activeLux * 0.25 = 27500
+  coords.capture({
+    displayView: makeFrameView(p0),
+    rasterView: makeFrameView(p0),
+    atmosphereView: makeAtmoView(p0, 0.35),
+    light: { ...sampleLight, direction: [0.5, 0.8660254, 0] },
+    resolved,
+    configuration: cfg,
+    width: 768,
+    height: 432,
+    simTimeSec: 0,
+    hasHorizon: false,
+    useDynamicStorageScale: true,
+  });
+  const noonDivisor = coords.cloudUniforms[59]!;
+  assert.ok(Math.abs(noonDivisor - 27500) < 1e-2);
+  coords.settleFrame(true);
+
+  // Civil twilight (sunMu = -0.026): scales down >50x out of FP16 subnormals with continuous historyScale
+  coords.capture({
+    displayView: makeFrameView(p0),
+    rasterView: makeFrameView(p0),
+    atmosphereView: makeAtmoView(p0, 0.35),
+    light: { ...sampleLight, direction: [-0.026, 0.9996619, 0] },
+    resolved,
+    configuration: cfg,
+    width: 768,
+    height: 432,
+    simTimeSec: 0.016,
+    hasHorizon: false,
+    useDynamicStorageScale: true,
+  });
+  const duskDivisor = coords.cloudUniforms[59]!;
+  assert.ok(duskDivisor > 50 && duskDivisor < 500, `expected twilight divisor in (50, 500), got ${duskDivisor}`);
+  assert.equal(coords.cloudUniforms[43], 0); // continuous, no hard temporal cut
+  assert.ok(Math.abs(coords.cloudUniforms[31]! - noonDivisor / duskDivisor) < 1e-2);
 });

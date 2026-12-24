@@ -31,21 +31,61 @@ fn lcSilhouetteOverrideFragmentMain(@builtin(position) pos: vec4f) -> @location(
 
   let dir = lcRasterRayDirUv(uv);
   let ray = lcViewRay(dir);
-  let maxSkyM = max(ray.s0.y, ray.s1.y);
+  let lowActive = lcScene.highShellBounds.w > 0.5 && lc.cloudWeather.x > 0.005;
+  let highActive = lcScene.highShellBounds.z > 0.5;
+  let maxSkyM = select(0.0, max(ray.s0.y, ray.s1.y), lowActive);
   let softFadeM = max(1.0, lcScene.extra.x);
-  if (maxSkyM <= 0.0 || surfaceDistM >= maxSkyM + softFadeM * 2.0) {
+
+  // Check whether opaque foreground geometry (terrain/buildings/mountains) sits strictly in front of
+  // active mid/high shells even when the ray misses the low cloud layer (e.g. a 2.6 km ridge above low clouds).
+  var highMinEntryM = 1e30;
+  var highMaxExitM = 0.0;
+  if (highActive) {
+    let camH = lc.camForward.w;
+    let hBot = lcScene.highShellBounds.x;
+    let hTop = lcScene.highShellBounds.y;
+    let rBot = lcSphereRoots(dir, hBot);
+    let rTop = lcSphereRoots(dir, hTop);
+    if (camH < hBot) {
+      if (rBot.y > 0.0 && rTop.y > rBot.y) {
+        highMinEntryM = rBot.y;
+        highMaxExitM = rTop.y;
+      }
+    } else if (camH <= hTop) {
+      highMinEntryM = 0.0;
+      highMaxExitM = max(rTop.y, rBot.y);
+    } else if (rTop.x > 0.0) {
+      highMinEntryM = rTop.x;
+      highMaxExitM = max(rTop.y, rBot.y);
+    }
+  }
+
+  let anyCloudMaxM = max(maxSkyM, highMaxExitM);
+  if (anyCloudMaxM <= 0.0 || surfaceDistM >= anyCloudMaxM + softFadeM * 2.0) {
     discard;
     return vec4f(0.0, 0.0, 0.0, -2.0);
   }
 
-  let minEntryM = select(
-    ray.s0.x,
-    min(ray.s0.x, ray.s1.x),
-    ray.s1.y > ray.s1.x && ray.s0.y > ray.s0.x
+  let lowMinEntryM = select(
+    1e30,
+    select(
+      ray.s0.x,
+      min(ray.s0.x, ray.s1.x),
+      ray.s1.y > ray.s1.x && ray.s0.y > ray.s0.x
+    ),
+    maxSkyM > 0.0
   );
+  let minEntryM = min(lowMinEntryM, highMinEntryM);
   if (surfaceDistM <= minEntryM) {
-    // Strictly in front of the entire cloud shell (buildings, thin spires, foreground terrain): exact 0 cloud!
+    // Strictly in front of all active cloud layers (buildings, thin spires, mountains): exact 0 cloud!
     return vec4f(0.0, 0.0, 0.0, -1.0);
+  }
+
+  if (maxSkyM <= 0.0 || surfaceDistM >= maxSkyM + softFadeM * 2.0) {
+    // Opaque surface lies behind low clouds (or low clouds disabled) and cuts into/behind mid/high shells;
+    // cloudHighShells already clipped by sceneDepth at internal res -> fall through to sky/partial upsample.
+    discard;
+    return vec4f(0.0, 0.0, 0.0, -2.0);
   }
 
   // Partial: opaque geometry lies INSIDE the cloud shell.

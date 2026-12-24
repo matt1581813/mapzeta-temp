@@ -22,9 +22,10 @@ describe('CloudDiagnostics', () => {
         fieldMs: 6.1,
         marchMs: 52.3,
         resolveMs: 0.12,
+        highShellMs: 0.24,
         compositeMs: 0,
         displayMs: 0.41,
-        cloudPassesMs: 58.52,
+        cloudPassesMs: 58.76,
       },
       samples: [
         {
@@ -32,9 +33,10 @@ describe('CloudDiagnostics', () => {
           fieldMs: 6.1,
           marchMs: 52.3,
           resolveMs: 0.12,
+          highShellMs: 0.24,
           compositeMs: 0,
           displayMs: 0.41,
-          cloudPassesMs: 58.52,
+          cloudPassesMs: 58.76,
         },
       ],
       counters: {
@@ -58,7 +60,8 @@ describe('CloudDiagnostics', () => {
         queue2Tiles: 3600,
       },
     });
-    assert.ok(Math.abs((parsed.latest?.cloudPassesMs ?? 0) - 58.52) < 1e-6);
+    assert.ok(Math.abs((parsed.latest?.highShellMs ?? 0) - 0.24) < 1e-6);
+    assert.ok(Math.abs((parsed.latest?.cloudPassesMs ?? 0) - 58.76) < 1e-6);
     assert.equal(parsed.counters?.densityCalls, 120000000);
   });
 

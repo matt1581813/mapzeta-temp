@@ -246,7 +246,7 @@ fn lcTraceCloudRay(
     let horizonRelaxStart = select(3900.0, select(3050.0, 2900.0, lcTier == 3u), lcTier >= 2u) * lc.cloudGeom.z;
     let horizonRelaxRate = select(0.000115, select(0.00018, 0.00020, lcTier == 3u), lcTier >= 2u);
     let horizonRelaxCap = select(2.35, select(3.00, 3.15, lcTier == 3u), lcTier >= 2u);
-    let tierTransExit = select(0.028, select(0.052, 0.058, lcTier == 3u), lcTier >= 2u);
+    let tierTransExit = select(0.018, select(0.028, 0.036, lcTier == 3u), lcTier >= 2u);
     // Smoothly transition transmittance cutoff into the solar/lunar aureole cone, and march deep
     // inside the physical solar disc (mu > 0.9985) so opaque clouds extinguish the 10^7 cd/m^2 disc.
     let aureoleExit = mix(tierTransExit, 0.0015, smoothstep(0.960, 0.992, mu));
@@ -467,10 +467,25 @@ fn lcTraceCloudRay(
     return LcRayTraceResult(vec4f(0.0), -1.0, false);
   }
   let rgb = lcAerialBucket(front, moments.x, dir, uv) + lcAerialBucket(back, moments.y, dir, uv);
+  var alpha = min(1.0, raw);
+  if (lcTier > 0u) {
+    // C1 strictly-monotone opacity closure mapping the early-exit cutoff (`1 - transExit`) smoothly
+    // to exact `alpha = 1.0`. Eliminates the discontinuous `1 - alpha` sawtooth cliff between rays
+    // stopping at `trans <= transExit` vs taking one more step, preventing bright sky/mid/high-cloud
+    // bleed-through speckles and step-contour mazes on dark low-sun bellies while enabling exact
+    // `lowFullyOpaque` early-out in CloudHighShellPass.
+    let tierCut = select(0.018, select(0.028, 0.036, lcTier == 3u), lcTier >= 2u);
+    let closeExit = mix(mix(tierCut, 0.0015, smoothstep(0.960, 0.992, mu)), 0.0001, smoothstep(0.9985, 0.9996, mu));
+    let closeHi = 1.0 - closeExit;
+    let closeLo = max(0.84, 1.0 - 2.6 * closeExit);
+    let uClose = clamp((raw - closeLo) / max(1e-4, closeHi - closeLo), 0.0, 1.0);
+    let sClose = uClose * uClose * (3.0 - 2.0 * uClose);
+    alpha = mix(alpha, 1.0, sClose);
+  }
   // Close opaque clouds over the physical solar disc to exact alpha = 1.0 (avoiding FP16 1-alpha
   // residual letting the 10^7 cd/m^2 sun disc punch through thick dark clouds as a white dot).
   let solarOpaque = smoothstep(0.9985, 0.9996, mu) * smoothstep(0.995, 0.9994, raw);
-  let alpha = mix(min(1.0, raw), 1.0, solarOpaque);
+  alpha = mix(alpha, 1.0, solarOpaque);
   let layer = select(0, 1, arcs.y > arcs.x);
   let seg = select(ray.s0, ray.s1, layer == 1);
   let d = clamp(distances[layer] / max(arcs[layer], 1e-6), seg.x, seg.y);

@@ -433,11 +433,12 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
   let countGate = mix(smoothstep(1.0, 5.0, count), 1.0, staticW);
   let mismatchLo = mix(0.06, 0.24, staticW);
   let mismatchHi = mix(0.22, 0.78, staticW);
+  let mismatchW = max(0.58 * staticW, 1.0 - smoothstep(mismatchLo, mismatchHi, mismatch));
   let maxHistory = mix(0.80, 0.88, staticW);
   let history = min(
     trustCap,
     maxHistory * (1.0 - motion) * smoothstep(0.12, 0.92, total)
-      * countGate * (1.0 - smoothstep(mismatchLo, mismatchHi, mismatch))
+      * countGate * mismatchW
   );
   let result = mix(now, clipped, history);
   let alpha = mix(result.a, now.a, smoothstep(0.96, 0.995, now.a));

@@ -25,6 +25,8 @@ export type {
 export {
   cloudPresets,
   defaultCloudConfiguration,
+  defaultCloudHighLayer,
+  defaultCloudMidLayer,
   resolveCloudQualityProfile,
 } from './shared/volume/Clouds.js';
 export type {
@@ -34,7 +36,27 @@ export type {
   CloudParameters,
   CloudOptions,
   CloudConfiguration,
+  CloudMidLayerConfiguration,
+  CloudMidLayerOptions,
+  CloudHighLayerConfiguration,
+  CloudHighLayerOptions,
 } from './shared/volume/Clouds.js';
+export {
+  cloudShellAtlasCatalog,
+  midCloudSpecies,
+  midCloudSpeciesList,
+  highCloudSpecies,
+  highCloudSpeciesList,
+} from './shared/volume/CloudShellCatalog.js';
+export type {
+  CloudShellBand,
+  CloudShellKernel,
+  CloudShellAtlasId,
+  CloudShellAtlasMeta,
+  CloudMidType,
+  CloudHighType,
+  CloudShellSpeciesSpec,
+} from './shared/volume/CloudShellCatalog.js';
 export type {
   EnvironmentOptions,
   EnvironmentLightOptions,

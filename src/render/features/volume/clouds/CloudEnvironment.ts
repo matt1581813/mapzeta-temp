@@ -29,6 +29,11 @@ import {
   cloudNoiseMipDims,
   type CloudAssetsResult,
 } from '../../../../shared/volume/CloudNoise.js';
+import type { CloudConfiguration } from '../../../../shared/volume/Clouds.js';
+import {
+  CloudShellAtlasManager,
+  type CloudShellSlotResolution,
+} from './CloudShellAtlasManager.js';
 import cloudAtmoMediumCode from './shaders/cloudAtmoMedium.wgsl';
 import cloudSkyIrradianceCode from './shaders/cloudSkyIrradiance.wgsl';
 import cloudNoiseBakeCode from './shaders/cloudNoiseBake.wgsl';
@@ -47,6 +52,7 @@ export interface CloudStaticResources {
   readonly blueNoiseView: GPUTextureView;
   readonly weatherMapView: GPUTextureView;
   readonly growthSlicesView: GPUTextureView;
+  readonly shellAtlasArrayView: GPUTextureView;
 }
 
 /** Reference-counted cloud generation aligned to one completed AtmosphereMedium generation. */
@@ -56,6 +62,8 @@ export interface CloudEnvironmentGeneration {
   readonly resources: CloudStaticResources;
   readonly transmittanceView: GPUTextureView;
   readonly skyIrradianceView: GPUTextureView;
+  /** Ensure requested mid/high cloud atlases are streamed and resolve active array slots. */
+  syncShellAtlases(configuration: CloudConfiguration): CloudShellSlotResolution;
   /** Internal lease reference counter managed by CloudEnvironment. */
   references: number;
 }
@@ -94,6 +102,7 @@ export class CloudEnvironment {
   private _staticTextures: GPUTexture[] = [];
   private _staticSamplers: GPUSampler[] = [];
   private _pendingAssetsOp: ResourceOperation<CloudAssetsResult> | undefined;
+  private _shellAtlases: CloudShellAtlasManager | undefined;
 
   // One-time GPU noise bake state (runs once inside Scene Worker encoder, settled on accepted)
   private _noiseBakeDispatches: NoiseBakeDispatch[] = [];
@@ -165,10 +174,19 @@ export class CloudEnvironment {
       resources,
       transmittanceView: sky.lease.transmittance.view,
       skyIrradianceView: sky.view,
+      syncShellAtlases: (configuration) => this.syncShellAtlases(configuration),
       references: 1,
     };
     this._generations.set(generation, { medium, sky });
     return generation;
+  }
+
+  /** Request required mid/high cloud atlases via Resource Worker and return ready array slots. */
+  syncShellAtlases(configuration: CloudConfiguration): CloudShellSlotResolution {
+    if (this._destroyed || this._shellAtlases === undefined) {
+      return { midReadySlot: undefined, highReadySlot: undefined };
+    }
+    return this._shellAtlases.syncForConfiguration(configuration);
   }
 
   retain(generation: CloudEnvironmentGeneration): void {
@@ -213,6 +231,7 @@ export class CloudEnvironment {
       }
       this._noiseBakeEncodedInFrame = true;
     }
+    this._shellAtlases?.beginFrame(encoder);
     if (this._skyPipe?.pipeline !== undefined) {
       for (const sky of this._skyRecords.values()) {
         if (!sky.baked) {
@@ -240,6 +259,7 @@ export class CloudEnvironment {
         this._releaseNoiseBakePipelines();
       }
     }
+    this._shellAtlases?.endFrame(accepted);
     for (const sky of this._skyRecords.values()) {
       if (sky.encodedInFrame) {
         sky.encodedInFrame = false;
@@ -253,6 +273,7 @@ export class CloudEnvironment {
   cancelPending(): void {
     this._pendingAssetsOp?.cancel();
     this._pendingAssetsOp = undefined;
+    this._shellAtlases?.cancelPending();
   }
 
   destroy(): void {
@@ -261,6 +282,8 @@ export class CloudEnvironment {
     }
     this._destroyed = true;
     this.cancelPending();
+    this._shellAtlases?.destroy();
+    this._shellAtlases = undefined;
     for (const [gen, entry] of this._generations) {
       this._skyRecords.delete(entry.sky.generation);
       this._destroySkyBakeRecord(entry.sky, entry.medium);
@@ -594,6 +617,7 @@ export class CloudEnvironment {
       throw new DOMException('Cloud environment destroyed.', 'AbortError');
     }
     this._noiseBakeDispatches = dispatches;
+    this._shellAtlases ??= new CloudShellAtlasManager(b, this._resources);
 
     const result: CloudStaticResources = Object.freeze({
       repeatSampler,
@@ -604,10 +628,13 @@ export class CloudEnvironment {
       blueNoiseView: b.createTextureView(blueNoiseTex, { dimension: '2d' }),
       weatherMapView: b.createTextureView(weatherMapTex, { dimension: '2d' }),
       growthSlicesView,
+      shellAtlasArrayView: this._shellAtlases.arrayView,
     });
     this._staticResources = result;
     return result;
     } catch (error) {
+      this._shellAtlases?.destroy();
+      this._shellAtlases = undefined;
       this._releaseNoiseBakePipelines();
       if (!b.destroyed) {
         for (const t of this._staticTextures) {

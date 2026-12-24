@@ -1434,6 +1434,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
         if (cloudGeneration === undefined) {
           return;
         }
+        cloudGeneration.syncShellAtlases(cloudsConfig);
       }
       this._check(pending.epoch, signal);
       record = await this._buildRecord(

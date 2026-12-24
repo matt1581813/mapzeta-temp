@@ -17,7 +17,7 @@ import type { CloudFieldGenerationMeta } from './CloudFieldCache.js';
 
 export const CLOUD_UNIFORM_FLOATS = 112;
 export const CLOUD_UNIFORM_BYTES = CLOUD_UNIFORM_FLOATS * 4;
-export const CLOUD_SCENE_UNIFORM_FLOATS = 52;
+export const CLOUD_SCENE_UNIFORM_FLOATS = 56;
 export const CLOUD_SCENE_UNIFORM_BYTES = CLOUD_SCENE_UNIFORM_FLOATS * 4;
 const TELEPORT_CUT_METRES = 50_000;
 const SCENE_RADIANCE_DIVISOR = 65536.0;
@@ -87,6 +87,7 @@ export class CloudFrameCoordinates {
   readonly cloudUniforms = new Float32Array(CLOUD_UNIFORM_FLOATS);
   readonly sceneUniforms = new Float32Array(CLOUD_SCENE_UNIFORM_FLOATS);
 
+  private readonly _up: [number, number, number] = [0, 0, 1];
   private readonly _east = new Float64Array(3);
   private readonly _north = new Float64Array(3);
   private readonly _curRight = new Float64Array(4);
@@ -155,6 +156,22 @@ export class CloudFrameCoordinates {
   /** True when the current frame requires a synchronous 1-frame field cache burst rebuild. */
   get fieldBurstNeeded(): boolean {
     return this._stagedFieldBurst;
+  }
+
+  get localUp(): readonly [number, number, number] {
+    return this._up;
+  }
+
+  get localEast(): readonly [number, number, number] {
+    return [this._east[0]!, this._east[1]!, this._east[2]!];
+  }
+
+  get localNorth(): readonly [number, number, number] {
+    return [this._north[0]!, this._north[1]!, this._north[2]!];
+  }
+
+  get altitudeMetres(): number {
+    return this._stagedAltM;
   }
 
   /** Force temporal reset on next captured frame (e.g. camera cut, resize, or light/content change). */
@@ -238,6 +255,9 @@ export class CloudFrameCoordinates {
       gLen > 0
         ? [gx / gLen, gy / gLen, gz / gLen]
         : (atmosphereView.up as readonly [number, number, number]);
+    this._up[0] = up[0];
+    this._up[1] = up[1];
+    this._up[2] = up[2];
     computeLocalEnuBasis(up, this._east, this._north);
     const east = this._east;
     const north = this._north;
@@ -311,8 +331,13 @@ export class CloudFrameCoordinates {
       sunMu < -0.18 && light.moonIlluminanceLux > 0 ? 0 : light.illuminanceLux;
     const usingSun = effectiveSunLux > 0;
     const activeLux = usingSun ? effectiveSunLux : light.moonIlluminanceLux;
+    // Scale daytime storage divisor smoothly down near/below horizon so twilight cloud bellies
+    // (1..15 cd/m^2 at EV 8..11) never underflow into FP16 subnormals while preserving full headroom.
+    const sunElevScale = usingSun
+      ? Math.pow(Math.max(0.06, Math.min(1.0, (sunMu + 0.06) / 0.28)), 2.4)
+      : 1.0;
     const storageDivisor = useDynamicStorageScale
-      ? Math.max(0.01, Math.min(SCENE_RADIANCE_DIVISOR, activeLux * 0.25))
+      ? Math.max(0.01, Math.min(SCENE_RADIANCE_DIVISOR, activeLux * 0.25 * sunElevScale))
       : SCENE_RADIANCE_DIVISOR;
     if (this._hasCommitted && usingSun !== this._committedUsingSun) {
       cut = true;
@@ -440,7 +465,7 @@ export class CloudFrameCoordinates {
     d[89] = configuration.layerDepthMetres;
     d[90] = configuration.horizontalScale;
     d[91] = configuration.extinctionScale;
-    d[92] = configuration.coverage;
+    d[92] = configuration.lowLayerEnabled ? configuration.coverage : 0.0;
     d[93] = configuration.rainfall;
     d[94] = configuration.snowfall;
     d[95] = configuration.detailStrength;
@@ -499,6 +524,19 @@ export class CloudFrameCoordinates {
     s[49] = 127.5 + fract(worldN / defaultFarPitch + 0.5);
     s[50] = outputWidth;
     s[51] = outputHeight;
+    s[52] = 0;
+    s[53] = 0;
+    s[54] = 0;
+    s[55] = configuration.lowLayerEnabled ? 1 : 0;
+  }
+
+  /** Pack active mid/high curved-shell altitude envelope for full-res silhouette occlusion. */
+  packHighShellBounds(minShellBotM: number, maxShellTopM: number, active: boolean, lowLayerEnabled: boolean): void {
+    const s = this.sceneUniforms;
+    s[52] = active ? minShellBotM : 0;
+    s[53] = active ? maxShellTopM : 0;
+    s[54] = active ? 1 : 0;
+    s[55] = lowLayerEnabled ? 1 : 0;
   }
 
   /**

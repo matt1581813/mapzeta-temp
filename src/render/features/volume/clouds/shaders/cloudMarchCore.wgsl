@@ -192,7 +192,12 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
   let edge = 1.0 - smoothstep(0.14, 0.46, min(m.mass, m.base));
   let support = smoothstep(-0.135, -0.025, m.mass);
   let transFade = smoothstep(midTransMin, midTransMin + 0.12, trans);
-  let amount = lc.cloudWeather.w * support * edge * transFade * (1.0 - 0.68 * m.calmSheet)
+  let twilightSoft = select(
+    1.0,
+    mix(0.68, 1.0, smoothstep(-0.04, 0.06, dot(lc.localUp.xyz, lc.sunDirLux.xyz))),
+    lc.sunDirLux.w > 0.0
+  );
+  let amount = lc.cloudWeather.w * support * edge * transFade * twilightSoft * (1.0 - 0.68 * m.calmSheet)
              * (1.0 - smoothstep(select(10.0, select(8.0, 6.5, lcTier == 3u), lcTier >= 2u), midFootMax, foot));
   var mass = m.mass;
   if (amount > 0.0) {
@@ -424,7 +429,8 @@ fn lcRadiance(p: vec3f, rho: f32, foot: f32, view: vec3f, sun: vec3f,
   let phase = mix(phases.yzw, vec3f(cosine * MZ_INV_PI), mixW);
   let beamT = exp(-tau);
   let fold = (1.0 - beamT) * exp(-0.55 * tau) * (1.0 - smoothstep(0.48, 0.95, dot(view, sun)));
-  let flux = select(lc.moonColor.rgb * lc.moonDirLux.w, lc.sunColor.rgb * lc.sunDirLux.w, lc.sunDirLux.w > 0.0);
+  let isDaySun = lc.sunDirLux.w > 0.0;
+  let flux = select(lc.moonColor.rgb * vec3f(0.88, 0.95, 1.12) * lc.moonDirLux.w, lc.sunColor.rgb * lc.sunDirLux.w, isDaySun);
   let beam = lcSampleTransmittance(alt * 0.001, mu) * flux;
   // A large footprint cannot resolve a narrow escape cone. Broaden only the
   // angular distribution of orders 2..4, keeping its solid-angle integral.
@@ -498,7 +504,8 @@ fn lcRadiance(p: vec3f, rho: f32, foot: f32, view: vec3f, sun: vec3f,
   let groundE = lcSampleSkyIrradiance(0.0, mu)
               + lcSampleTransmittance(0.0, mu) * (max(mu, 0.0) * (groundT + groundTail));
   let air = exp(-lcAtmExtinction(lcAtmDensity(alt * 0.0005)) * (alt * 0.001));
-  let bounce = lc.groundAlbedo.rgb * groundE * flux * air * (boundary.y * lc.moonColor.w * MZ_INV_PI);
+  let bounceNightScale = select(0.35, 1.0, isDaySun);
+  let bounce = lc.groundAlbedo.rgb * groundE * flux * air * (boundary.y * lc.moonColor.w * MZ_INV_PI * bounceNightScale);
   var source = single + multiple + sky + bounce;
   if (lcProbe == 1u) { source = single; }
   if (lcProbe == 2u) { source = multiple; }
@@ -713,7 +720,8 @@ fn lcRadianceFast(
 
   // Exact altitude- and curvature-dependent transmittance & sky irradiance LUTs (tiny 2D LUTs in L1 cache;
   // preserves exact low-sun sunset vertical gradient across 1..2.3 km cloud layers while freeing 12 live registers).
-  let flux = select(lc.moonColor.rgb * lc.moonDirLux.w, lc.sunColor.rgb * lc.sunDirLux.w, lc.sunDirLux.w > 0.0);
+  let isDaySun = lc.sunDirLux.w > 0.0;
+  let flux = select(lc.moonColor.rgb * vec3f(0.88, 0.95, 1.12) * lc.moonDirLux.w, lc.sunColor.rgb * lc.sunDirLux.w, isDaySun);
   let beam = lcSampleTransmittance(alt * 0.001, mu) * flux;
   let skyFlux = lcSampleSkyIrradiance(alt * 0.001, mu) * flux;
 
@@ -760,15 +768,16 @@ fn lcRadianceFast(
   let shade = mix(tau, field.medium.x, w.y);
   let groundT = exp(-shade);
   let groundTail = lcBoundaryTail(vec2f(shade), vec2f(groundT)).x;
+  let bounceNightScale = select(0.35, 1.0, isDaySun);
   var bounce: vec3f;
   if (lcTier >= 2u || (lcTier == 1u && trans < 0.50)) {
     let groundFlux = skyFlux * 0.78 + beam * (max(mu, 0.0) * (groundT + groundTail) * 0.80);
-    bounce = lc.groundAlbedo.rgb * groundFlux * (boundary.y * lc.moonColor.w * MZ_INV_PI);
+    bounce = lc.groundAlbedo.rgb * groundFlux * (boundary.y * lc.moonColor.w * MZ_INV_PI * bounceNightScale);
   } else {
     let groundFlux = (lcSampleSkyIrradiance(0.0, mu)
                     + lcSampleTransmittance(0.0, mu) * (max(mu, 0.0) * (groundT + groundTail))) * flux;
     let air = exp(-lcAtmExtinction(lcAtmDensity(alt * 0.0005)) * (alt * 0.001));
-    bounce = lc.groundAlbedo.rgb * groundFlux * air * (boundary.y * lc.moonColor.w * MZ_INV_PI);
+    bounce = lc.groundAlbedo.rgb * groundFlux * air * (boundary.y * lc.moonColor.w * MZ_INV_PI * bounceNightScale);
   }
   return (single + multiple + sky + bounce) * lcAlbedo();
 }

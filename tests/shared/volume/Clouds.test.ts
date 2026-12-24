@@ -57,6 +57,42 @@ test('readCloudConfiguration rejects getters, unknown fields, and out-of-range i
   assert.throws(() => readCloudConfiguration({ goldenRimWidth: 2.5 }), TypeError);
   assert.throws(() => readCloudConfiguration({ groundAlbedo: [1, 2] }), TypeError);
   assert.throws(() => readCloudConfiguration({ groundAlbedo: [-0.1, 0.2, 0.3] }), TypeError);
+  assert.throws(() => readCloudConfiguration({ lowLayerEnabled: 1 }), TypeError);
+  assert.throws(() => readCloudConfiguration({ midLayer: { type: 'unknownMid' } }), TypeError);
+  assert.throws(() => readCloudConfiguration({ highLayer: { type: 'unknownHigh' } }), TypeError);
+  assert.throws(() => readCloudConfiguration({ midLayer: { altitudeMetres: 1000 } }), TypeError);
+  assert.throws(() => readCloudConfiguration({ highLayer: { coverage: 1.5 } }), TypeError);
+  assert.throws(() => readCloudConfiguration({ assetBaseUrl: '' }), TypeError);
+});
+
+test('readCloudConfiguration normalizes independent midLayer and highLayer options and defaults', () => {
+  const def = readCloudConfiguration({ enabled: true });
+  assert.equal(def.lowLayerEnabled, true);
+  assert.equal(def.midLayer.enabled, true);
+  assert.equal(def.midLayer.type, 'synopticMid');
+  assert.equal(def.midLayer.altitudeMetres, 5400);
+  assert.equal(def.highLayer.enabled, true);
+  assert.equal(def.highLayer.type, 'cirrusJet');
+  assert.equal(def.highLayer.altitudeMetres, 9400);
+  assert.ok(Object.isFrozen(def.midLayer));
+  assert.ok(Object.isFrozen(def.highLayer));
+
+  // Changing species automatically picks that species' default altitude & period unless overridden.
+  const custom = readCloudConfiguration({
+    enabled: true,
+    lowLayerEnabled: false,
+    assetBaseUrl: 'https://cdn.example/clouds',
+    midLayer: { enabled: true, type: 'altocumulusUndulatus', coverage: 0.7 },
+    highLayer: { enabled: true, type: 'cirrusVertebratus', density: 1.2 },
+  });
+  assert.equal(custom.lowLayerEnabled, false);
+  assert.equal(custom.assetBaseUrl, 'https://cdn.example/clouds/');
+  assert.equal(custom.midLayer.type, 'altocumulusUndulatus');
+  assert.equal(custom.midLayer.altitudeMetres, 4800);
+  assert.equal(custom.midLayer.coverage, 0.7);
+  assert.equal(custom.highLayer.type, 'cirrusVertebratus');
+  assert.equal(custom.highLayer.altitudeMetres, 10200);
+  assert.equal(custom.highLayer.density, 1.2);
 });
 
 test('EnvironmentConfiguration normalizes clouds and toggles effectEnabled', () => {
@@ -145,6 +181,8 @@ test('resolveCloudQualityProfile resolves decoupled even internal bounds and fie
   const ultra1440 = resolveCloudQualityProfile('ultra', 2560, 1440);
   assert.equal(ultra1440.internalWidth, 960);
   assert.equal(ultra1440.internalHeight, 540);
+  assert.equal(ultra1440.shellWidth, 1280);
+  assert.equal(ultra1440.shellHeight, 720);
   assert.equal(ultra1440.decoupledResolution, true);
   assert.equal(ultra1440.colorFormat, 'rgba16float');
   assert.equal(ultra1440.completeFormat, 'rgba8unorm');
@@ -158,6 +196,8 @@ test('resolveCloudQualityProfile resolves decoupled even internal bounds and fie
   const high1440 = resolveCloudQualityProfile('high', 2560, 1440);
   assert.equal(high1440.internalWidth, 768);
   assert.equal(high1440.internalHeight, 432);
+  assert.equal(high1440.shellWidth, 1024);
+  assert.equal(high1440.shellHeight, 576);
   assert.equal(high1440.decoupledResolution, true);
   assert.equal(high1440.colorFormat, 'rgba16float');
   assert.equal(high1440.completeFormat, 'rgba8unorm');
@@ -171,6 +211,8 @@ test('resolveCloudQualityProfile resolves decoupled even internal bounds and fie
   const med1440 = resolveCloudQualityProfile('medium', 2560, 1440);
   assert.equal(med1440.internalWidth, 640);
   assert.equal(med1440.internalHeight, 360);
+  assert.equal(med1440.shellWidth, 896);
+  assert.equal(med1440.shellHeight, 504);
   assert.equal(med1440.decoupledResolution, true);
   assert.equal(med1440.fieldGridSize, 96);
   assert.equal(med1440.fieldNearSlices, 16);
@@ -179,6 +221,8 @@ test('resolveCloudQualityProfile resolves decoupled even internal bounds and fie
   const low1440 = resolveCloudQualityProfile('low', 2560, 1440);
   assert.equal(low1440.internalWidth, 512);
   assert.equal(low1440.internalHeight, 288);
+  assert.equal(low1440.shellWidth, 768);
+  assert.equal(low1440.shellHeight, 432);
   assert.equal(low1440.decoupledResolution, true);
   assert.equal(low1440.fieldGridSize, 96);
   assert.equal(low1440.fieldNearSlices, 12);

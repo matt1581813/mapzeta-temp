@@ -8,7 +8,7 @@
 import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
 import type { CloudGpuFrameTiming } from '../../../../shared/volume/CloudDiagnostics.js';
 
-const PAIR_COUNT = 10;
+const PAIR_COUNT = 11;
 const QUERY_COUNT = PAIR_COUNT * 2;
 const QUERY_BYTES = QUERY_COUNT * 8;
 const RING_SLOTS = 4;
@@ -24,6 +24,7 @@ const BIT_ATMO_VIEW = 1 << 6;
 const BIT_ATMO_COMP = 1 << 7;
 const BIT_ATMO_TRANS = 1 << 8;
 const BIT_ATMO_BLOOM = 1 << 9;
+const BIT_HIGH_SHELL = 1 << 10;
 
 interface RingSlot {
   readonly buffer: GPUBuffer;
@@ -37,6 +38,7 @@ export interface CloudPassTimestampWrites {
   readonly march?: GPURenderPassTimestampWrites | GPUComputePassTimestampWrites | undefined;
   readonly override?: GPURenderPassTimestampWrites | undefined;
   readonly resolve?: GPURenderPassTimestampWrites | undefined;
+  readonly highShell?: GPUComputePassTimestampWrites | undefined;
 }
 
 export interface BloomBracketTimestampWrites {
@@ -56,6 +58,7 @@ export class CloudGpuTelemetry {
   private readonly _marchWrites: GPURenderPassTimestampWrites | undefined;
   private readonly _overrideWrites: GPURenderPassTimestampWrites | undefined;
   private readonly _resolveWrites: GPURenderPassTimestampWrites | undefined;
+  private readonly _highShellWrites: GPUComputePassTimestampWrites | undefined;
   private readonly _compositeWrites: GPURenderPassTimestampWrites | undefined;
   private readonly _displayWrites: GPURenderPassTimestampWrites | undefined;
   private readonly _atmoViewWrites: GPUComputePassTimestampWrites | undefined;
@@ -67,7 +70,8 @@ export class CloudGpuTelemetry {
     march: GPURenderPassTimestampWrites | undefined;
     override: GPURenderPassTimestampWrites | undefined;
     resolve: GPURenderPassTimestampWrites | undefined;
-  } = { field: undefined, march: undefined, override: undefined, resolve: undefined };
+    highShell: GPUComputePassTimestampWrites | undefined;
+  } = { field: undefined, march: undefined, override: undefined, resolve: undefined, highShell: undefined };
 
   private _activeSlot: RingSlot | undefined;
   private _writtenMask = 0;
@@ -118,6 +122,7 @@ export class CloudGpuTelemetry {
       start: { querySet, beginningOfPassWriteIndex: 18 },
       end: { querySet, endOfPassWriteIndex: 19 },
     };
+    this._highShellWrites = { querySet, beginningOfPassWriteIndex: 20, endOfPassWriteIndex: 21 };
   }
 
   /** Attempt to claim a free ring slot for the current frame without stalling (idempotent within one frameSerial). */
@@ -143,16 +148,26 @@ export class CloudGpuTelemetry {
     return false;
   }
 
-  /** Borrow preallocated timestamp descriptors for field/march/override/resolve passes. */
-  claimLayerWrites(hasOverride = false, hasField = true): CloudPassTimestampWrites | undefined {
+  /** Borrow preallocated timestamp descriptors for field/march/override/resolve/highShell passes. */
+  claimLayerWrites(
+    hasOverride = false,
+    hasField = true,
+    hasHighShell = false
+  ): CloudPassTimestampWrites | undefined {
     if (this._activeSlot === undefined) {
       return undefined;
     }
-    this._writtenMask |= (hasField ? BIT_FIELD : 0) | BIT_MARCH | BIT_RESOLVE | (hasOverride ? BIT_OVERRIDE : 0);
+    this._writtenMask |=
+      (hasField ? BIT_FIELD : 0) |
+      BIT_MARCH |
+      BIT_RESOLVE |
+      (hasOverride ? BIT_OVERRIDE : 0) |
+      (hasHighShell ? BIT_HIGH_SHELL : 0);
     this._layerWrites.field = hasField ? this._fieldWrites : undefined;
     this._layerWrites.march = this._marchWrites;
     this._layerWrites.override = hasOverride ? this._overrideWrites : undefined;
     this._layerWrites.resolve = this._resolveWrites;
+    this._layerWrites.highShell = hasHighShell ? this._highShellWrites : undefined;
     return this._layerWrites;
   }
 
@@ -272,15 +287,17 @@ export class CloudGpuTelemetry {
           const atmoCompositeMs = deltaMs(7, BIT_ATMO_COMP);
           const atmoTransMs = deltaMs(8, BIT_ATMO_TRANS);
           const atmoBloomMs = deltaMs(9, BIT_ATMO_BLOOM);
+          const highShellMs = deltaMs(10, BIT_HIGH_SHELL);
           const sample: CloudGpuFrameTiming = {
             frameSerial: serial,
             fieldMs,
             marchMs,
             overrideMs,
             resolveMs,
+            highShellMs,
             compositeMs,
             displayMs,
-            cloudPassesMs: fieldMs + marchMs + overrideMs + resolveMs + compositeMs,
+            cloudPassesMs: fieldMs + marchMs + overrideMs + resolveMs + highShellMs + compositeMs,
             atmoViewMs,
             atmoCompositeMs,
             atmoTransMs,

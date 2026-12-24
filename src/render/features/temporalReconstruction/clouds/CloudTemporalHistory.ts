@@ -14,6 +14,12 @@ import type { CloudMarchTargets } from '../../volume/clouds/CloudScenePass.js';
 export interface CloudTemporalHistoryFrame {
   readonly colorTexture: GPUTexture;
   readonly colorView: GPUTextureView;
+  /** Unified multi-layer cloud display output (`front over (low over back)`) at decoupled `shellWidth x shellHeight`. */
+  readonly composedColorTexture: GPUTexture;
+  readonly composedColorView: GPUTextureView;
+  /** 1:1 completeness/cut-distance mask matching `composedColorTexture` dimensions (`shellWidth x shellHeight`). */
+  readonly composedCompleteTexture: GPUTexture;
+  readonly composedCompleteView: GPUTextureView;
   readonly distTexture: GPUTexture;
   readonly distView: GPUTextureView;
   readonly completeTexture: GPUTexture;
@@ -24,6 +30,8 @@ export class CloudTemporalHistory {
   readonly profile: CloudQualityProfile;
   readonly width: number;
   readonly height: number;
+  readonly shellWidth: number;
+  readonly shellHeight: number;
   readonly outputWidth: number;
   readonly outputHeight: number;
   readonly marchTargets: CloudMarchTargets;
@@ -43,12 +51,14 @@ export class CloudTemporalHistory {
     this.profile = profile;
     this.width = profile.internalWidth;
     this.height = profile.internalHeight;
+    this.shellWidth = profile.shellWidth;
+    this.shellHeight = profile.shellHeight;
     this.outputWidth = profile.outputWidth;
     this.outputHeight = profile.outputHeight;
     try {
-      const march = this._allocSet('march', profile.quality !== 'reference');
-      const frame0 = this._allocSet('history0', false);
-      const frame1 = this._allocSet('history1', false);
+      const march = this._allocSet('march', profile.quality !== 'reference', false);
+      const frame0 = this._allocSet('history0', false, true);
+      const frame1 = this._allocSet('history1', false, true);
       this.marchTargets = Object.freeze({
         colorView: march.colorView,
         distView: march.distView,
@@ -117,11 +127,16 @@ export class CloudTemporalHistory {
     this._textures.length = 0;
   }
 
-  private _allocSet(tag: string, storageCapable: boolean): CloudTemporalHistoryFrame {
+  private _allocSet(
+    tag: string,
+    storageCapable: boolean,
+    allocateComposed: boolean
+  ): CloudTemporalHistoryFrame {
     const b = this._backend;
     const usage =
       GPUTextureUsage.RENDER_ATTACHMENT |
       GPUTextureUsage.TEXTURE_BINDING |
+      (allocateComposed ? GPUTextureUsage.COPY_SRC : 0) |
       (storageCapable ? GPUTextureUsage.STORAGE_BINDING : 0);
     const colorTexture = b.createTextureResource({
       label: `MapZeta cloud ${tag} color`,
@@ -130,6 +145,7 @@ export class CloudTemporalHistory {
       usage,
     });
     this._textures.push(colorTexture);
+    const colorView = b.createTextureView(colorTexture, { dimension: '2d' });
     const distTexture = b.createTextureResource({
       label: `MapZeta cloud ${tag} dist`,
       size: [this.width, this.height],
@@ -144,13 +160,46 @@ export class CloudTemporalHistory {
       usage,
     });
     this._textures.push(completeTexture);
+    const completeView = b.createTextureView(completeTexture, { dimension: '2d' });
+    let composedColorTexture = colorTexture;
+    let composedColorView = colorView;
+    let composedCompleteTexture = completeTexture;
+    let composedCompleteView = completeView;
+    if (allocateComposed) {
+      composedColorTexture = b.createTextureResource({
+        label: `MapZeta cloud ${tag} composed`,
+        size: [this.shellWidth, this.shellHeight],
+        format: this.profile.colorFormat,
+        usage:
+          GPUTextureUsage.STORAGE_BINDING |
+          GPUTextureUsage.TEXTURE_BINDING |
+          GPUTextureUsage.COPY_DST,
+      });
+      this._textures.push(composedColorTexture);
+      composedColorView = b.createTextureView(composedColorTexture, { dimension: '2d' });
+      composedCompleteTexture = b.createTextureResource({
+        label: `MapZeta cloud ${tag} composed complete`,
+        size: [this.shellWidth, this.shellHeight],
+        format: this.profile.completeFormat,
+        usage:
+          GPUTextureUsage.STORAGE_BINDING |
+          GPUTextureUsage.TEXTURE_BINDING |
+          GPUTextureUsage.COPY_DST,
+      });
+      this._textures.push(composedCompleteTexture);
+      composedCompleteView = b.createTextureView(composedCompleteTexture, { dimension: '2d' });
+    }
     return Object.freeze({
       colorTexture,
-      colorView: b.createTextureView(colorTexture, { dimension: '2d' }),
+      colorView,
+      composedColorTexture,
+      composedColorView,
+      composedCompleteTexture,
+      composedCompleteView,
       distTexture,
       distView: b.createTextureView(distTexture, { dimension: '2d' }),
       completeTexture,
-      completeView: b.createTextureView(completeTexture, { dimension: '2d' }),
+      completeView,
     });
   }
 }

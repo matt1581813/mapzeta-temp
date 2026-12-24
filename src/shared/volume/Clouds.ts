@@ -7,6 +7,14 @@ import { captureResourceFields } from '../data/ResourceRequest.js';
 import { readAtmosphereVector } from '../environment/AtmosphereParameters.js';
 import { validateWeatherPipeline } from '../weather/WeatherConfiguration.js';
 import type { WeatherOptions } from '../weather/WeatherTypes.js';
+import {
+  highCloudSpecies,
+  isHighCloudType,
+  isMidCloudType,
+  midCloudSpecies,
+  type CloudHighType,
+  type CloudMidType,
+} from './CloudShellCatalog.js';
 
 export type CloudPresetId =
   | 'fair'
@@ -24,6 +32,8 @@ export interface CloudQualityProfile {
   readonly quality: CloudQuality;
   readonly internalWidth: number;
   readonly internalHeight: number;
+  readonly shellWidth: number;
+  readonly shellHeight: number;
   readonly outputWidth: number;
   readonly outputHeight: number;
   readonly decoupledResolution: boolean;
@@ -38,8 +48,36 @@ export interface CloudQualityProfile {
   readonly fieldTimeSliced: boolean;
 }
 
+/** Detached configuration for one stratified mid-level (CM, 2.5–9 km) curved-shell cloud layer. */
+export interface CloudMidLayerConfiguration {
+  readonly enabled: boolean;
+  readonly type: CloudMidType;
+  readonly altitudeMetres: number;
+  readonly coverage: number;
+  readonly density: number;
+  readonly periodMetres: number;
+}
+
+/** Public user options for `environment.clouds.midLayer`. */
+export type CloudMidLayerOptions = Partial<CloudMidLayerConfiguration>;
+
+/** Detached configuration for one stratified high-level (CH, 6–15 km) ice-crystal curved-shell cloud layer. */
+export interface CloudHighLayerConfiguration {
+  readonly enabled: boolean;
+  readonly type: CloudHighType;
+  readonly altitudeMetres: number;
+  readonly coverage: number;
+  readonly density: number;
+  readonly periodMetres: number;
+}
+
+/** Public user options for `environment.clouds.highLayer`. */
+export type CloudHighLayerOptions = Partial<CloudHighLayerConfiguration>;
+
 /** Pure visual & physical cloud parameters shared by public API and standalone lab. */
 export interface CloudParameters {
+  /** Enable the 3D volumetric low-altitude cumulus/stratocumulus deck (default true). */
+  readonly lowLayerEnabled: boolean;
   /** Master cloud cover control in [0, 1] (~0.44 fair, ~0.66 cloud bank, ~0.88 overcast). */
   readonly coverage: number;
   /** Initial phase of the advected field, integer 0..65535 (default 8495). */
@@ -82,13 +120,21 @@ export interface CloudParameters {
   readonly goldenRimWidth: number;
   /** Ground albedo RGB in linear sRGB for subtle cloud-base bounce illumination. */
   readonly groundAlbedo: readonly [number, number, number];
+  /** Mid-altitude (CM, 4.6–5.4 km) stratified curved-shell cloud layer configuration. */
+  readonly midLayer: CloudMidLayerConfiguration;
+  /** High-altitude (CH, 8.2–10.2 km) ice-crystal curved-shell cloud layer configuration. */
+  readonly highLayer: CloudHighLayerConfiguration;
 }
 
 /** Public user options accepted under `environment.clouds`. */
-export interface CloudOptions extends Partial<CloudParameters> {
+export interface CloudOptions extends Partial<Omit<CloudParameters, 'midLayer' | 'highLayer'>> {
   readonly enabled?: boolean;
   readonly preset?: CloudPresetId | undefined;
   readonly quality?: CloudQuality | undefined;
+  readonly midLayer?: CloudMidLayerOptions | undefined;
+  readonly highLayer?: CloudHighLayerOptions | undefined;
+  /** Optional directory URL hosting `ue59_*_2048.png` mid/high cloud atlases (defaults to deployed `assets/clouds/`). */
+  readonly assetBaseUrl?: string | undefined;
 }
 
 /** Detached immutable cloud configuration stored on `EnvironmentConfigurationSnapshot`. */
@@ -96,9 +142,29 @@ export interface CloudConfiguration extends CloudParameters {
   readonly enabled: boolean;
   readonly preset: CloudPresetId | undefined;
   readonly quality: CloudQuality;
+  readonly assetBaseUrl?: string | undefined;
 }
 
+export const defaultCloudMidLayer: CloudMidLayerConfiguration = Object.freeze({
+  enabled: true,
+  type: 'synopticMid',
+  altitudeMetres: midCloudSpecies.synopticMid.defaultAltitudeMetres,
+  coverage: midCloudSpecies.synopticMid.defaultCoverage,
+  density: midCloudSpecies.synopticMid.defaultDensity,
+  periodMetres: midCloudSpecies.synopticMid.defaultPeriodMetres,
+});
+
+export const defaultCloudHighLayer: CloudHighLayerConfiguration = Object.freeze({
+  enabled: true,
+  type: 'cirrusJet',
+  altitudeMetres: highCloudSpecies.cirrusJet.defaultAltitudeMetres,
+  coverage: highCloudSpecies.cirrusJet.defaultCoverage,
+  density: highCloudSpecies.cirrusJet.defaultDensity,
+  periodMetres: highCloudSpecies.cirrusJet.defaultPeriodMetres,
+});
+
 export const defaultCloudParameters: CloudParameters = Object.freeze({
+  lowLayerEnabled: true,
   coverage: 0.62,
   weatherSeed: 8495,
   frontStrength: 0.25,
@@ -120,6 +186,8 @@ export const defaultCloudParameters: CloudParameters = Object.freeze({
   goldenRimStrength: 1.0,
   goldenRimWidth: 1.0,
   groundAlbedo: Object.freeze([0.095, 0.115, 0.092] as const),
+  midLayer: defaultCloudMidLayer,
+  highLayer: defaultCloudHighLayer,
 });
 
 export const defaultCloudConfiguration: CloudConfiguration = Object.freeze({
@@ -142,6 +210,8 @@ export const cloudPresets: Readonly<Record<CloudPresetId, Partial<CloudParameter
     horizontalScale: 2.2,
     extinctionScale: 1.0,
     rainfall: 0.0,
+    midLayer: Object.freeze({ ...defaultCloudMidLayer, enabled: true, type: 'synopticMid', coverage: 0.28 }),
+    highLayer: Object.freeze({ ...defaultCloudHighLayer, enabled: true, type: 'cirrusJet', coverage: 0.48 }),
   }),
   cloudBank: Object.freeze({
     weatherSeed: 26122,
@@ -155,6 +225,8 @@ export const cloudPresets: Readonly<Record<CloudPresetId, Partial<CloudParameter
     horizontalScale: 2.45,
     extinctionScale: 1.0,
     rainfall: 0.0,
+    midLayer: Object.freeze({ ...defaultCloudMidLayer, enabled: true, type: 'synopticMid', coverage: 0.42 }),
+    highLayer: Object.freeze({ ...defaultCloudHighLayer, enabled: true, type: 'cirrusJet', coverage: 0.52 }),
   }),
   evening: Object.freeze({
     weatherSeed: 61310,
@@ -168,6 +240,8 @@ export const cloudPresets: Readonly<Record<CloudPresetId, Partial<CloudParameter
     horizontalScale: 2.3,
     extinctionScale: 1.0,
     rainfall: 0.0,
+    midLayer: Object.freeze({ ...defaultCloudMidLayer, enabled: true, type: 'synopticMid', coverage: 0.48 }),
+    highLayer: Object.freeze({ ...defaultCloudHighLayer, enabled: true, type: 'cirrusJet', coverage: 0.58 }),
   }),
   weatherFront: Object.freeze({
     weatherSeed: 2492,
@@ -181,6 +255,15 @@ export const cloudPresets: Readonly<Record<CloudPresetId, Partial<CloudParameter
     horizontalScale: 2.4,
     extinctionScale: 1.05,
     rainfall: 0.0,
+    midLayer: Object.freeze({ ...defaultCloudMidLayer, enabled: true, type: 'synopticMid', coverage: 0.65 }),
+    highLayer: Object.freeze({
+      ...defaultCloudHighLayer,
+      enabled: true,
+      type: 'cirrostratusFibratus',
+      altitudeMetres: highCloudSpecies.cirrostratusFibratus.defaultAltitudeMetres,
+      coverage: 0.64,
+      periodMetres: highCloudSpecies.cirrostratusFibratus.defaultPeriodMetres,
+    }),
   }),
   congestus: Object.freeze({
     weatherSeed: 3584,
@@ -194,6 +277,8 @@ export const cloudPresets: Readonly<Record<CloudPresetId, Partial<CloudParameter
     horizontalScale: 3.15,
     extinctionScale: 1.08,
     rainfall: 0.0,
+    midLayer: Object.freeze({ ...defaultCloudMidLayer, enabled: true, type: 'synopticMid', coverage: 0.30 }),
+    highLayer: Object.freeze({ ...defaultCloudHighLayer, enabled: true, type: 'cirrusJet', coverage: 0.44 }),
   }),
   overcast: Object.freeze({
     weatherSeed: 44544,
@@ -207,15 +292,33 @@ export const cloudPresets: Readonly<Record<CloudPresetId, Partial<CloudParameter
     horizontalScale: 2.55,
     extinctionScale: 1.0,
     rainfall: 0.15,
+    midLayer: Object.freeze({
+      ...defaultCloudMidLayer,
+      enabled: true,
+      type: 'altocumulusFrontal',
+      altitudeMetres: midCloudSpecies.altocumulusFrontal.defaultAltitudeMetres,
+      coverage: 0.76,
+      periodMetres: midCloudSpecies.altocumulusFrontal.defaultPeriodMetres,
+    }),
+    highLayer: Object.freeze({
+      ...defaultCloudHighLayer,
+      enabled: true,
+      type: 'cirrostratusFibratus',
+      altitudeMetres: highCloudSpecies.cirrostratusFibratus.defaultAltitudeMetres,
+      coverage: 0.70,
+      periodMetres: highCloudSpecies.cirrostratusFibratus.defaultPeriodMetres,
+    }),
   }),
 });
 
 const presetNames = new Set<unknown>(Object.keys(cloudPresets));
 const qualityNames = new Set<unknown>(['reference', 'ultra', 'high', 'medium', 'low']);
+const shellLayerFields = new Set(['enabled', 'type', 'altitudeMetres', 'coverage', 'density', 'periodMetres']);
 const cloudFields = new Set([
   'enabled',
   'preset',
   'quality',
+  'lowLayerEnabled',
   'coverage',
   'weatherSeed',
   'frontStrength',
@@ -237,6 +340,9 @@ const cloudFields = new Set([
   'goldenRimStrength',
   'goldenRimWidth',
   'groundAlbedo',
+  'midLayer',
+  'highLayer',
+  'assetBaseUrl',
 ]);
 
 function clampFinite(value: unknown, fallback: number, min: number, max: number): number {
@@ -276,17 +382,191 @@ function readAngleDegrees(value: unknown, fallback: number, name: string): numbe
   return ((value % 360) + 360) % 360;
 }
 
+function readMidLayerConfiguration(
+  value: unknown,
+  base: CloudMidLayerConfiguration
+): CloudMidLayerConfiguration {
+  if (value === undefined) {
+    return base;
+  }
+  const raw = captureResourceFields(value, shellLayerFields, 'clouds.midLayer');
+  const enabled = raw.enabled === undefined ? base.enabled : raw.enabled;
+  if (typeof enabled !== 'boolean') {
+    throw new TypeError('Cloud midLayer.enabled must be boolean.');
+  }
+  let type = base.type;
+  if (raw.type !== undefined) {
+    if (!isMidCloudType(raw.type)) {
+      throw new TypeError(`Unknown cloud midLayer.type "${String(raw.type)}".`);
+    }
+    type = raw.type;
+  }
+  const species = midCloudSpecies[type];
+  const sameType = type === base.type;
+  return Object.freeze({
+    enabled,
+    type,
+    altitudeMetres: readBoundedNumber(
+      raw.altitudeMetres,
+      sameType ? base.altitudeMetres : species.defaultAltitudeMetres,
+      2500,
+      9000,
+      'midLayer.altitudeMetres'
+    ),
+    coverage: readBoundedNumber(
+      raw.coverage,
+      sameType ? base.coverage : species.defaultCoverage,
+      0,
+      1,
+      'midLayer.coverage'
+    ),
+    density: readBoundedNumber(
+      raw.density,
+      sameType ? base.density : species.defaultDensity,
+      0,
+      2,
+      'midLayer.density'
+    ),
+    periodMetres: readBoundedNumber(
+      raw.periodMetres,
+      sameType ? base.periodMetres : species.defaultPeriodMetres,
+      10000,
+      150000,
+      'midLayer.periodMetres'
+    ),
+  });
+}
+
+function readHighLayerConfiguration(
+  value: unknown,
+  base: CloudHighLayerConfiguration
+): CloudHighLayerConfiguration {
+  if (value === undefined) {
+    return base;
+  }
+  const raw = captureResourceFields(value, shellLayerFields, 'clouds.highLayer');
+  const enabled = raw.enabled === undefined ? base.enabled : raw.enabled;
+  if (typeof enabled !== 'boolean') {
+    throw new TypeError('Cloud highLayer.enabled must be boolean.');
+  }
+  let type = base.type;
+  if (raw.type !== undefined) {
+    if (!isHighCloudType(raw.type)) {
+      throw new TypeError(`Unknown cloud highLayer.type "${String(raw.type)}".`);
+    }
+    type = raw.type;
+  }
+  const species = highCloudSpecies[type];
+  const sameType = type === base.type;
+  return Object.freeze({
+    enabled,
+    type,
+    altitudeMetres: readBoundedNumber(
+      raw.altitudeMetres,
+      sameType ? base.altitudeMetres : species.defaultAltitudeMetres,
+      6000,
+      15000,
+      'highLayer.altitudeMetres'
+    ),
+    coverage: readBoundedNumber(
+      raw.coverage,
+      sameType ? base.coverage : species.defaultCoverage,
+      0,
+      1,
+      'highLayer.coverage'
+    ),
+    density: readBoundedNumber(
+      raw.density,
+      sameType ? base.density : species.defaultDensity,
+      0,
+      2,
+      'highLayer.density'
+    ),
+    periodMetres: readBoundedNumber(
+      raw.periodMetres,
+      sameType ? base.periodMetres : species.defaultPeriodMetres,
+      10000,
+      150000,
+      'highLayer.periodMetres'
+    ),
+  });
+}
+
+function normalizeMidLayer(
+  patch: Partial<CloudMidLayerConfiguration> | undefined,
+  base: CloudMidLayerConfiguration
+): CloudMidLayerConfiguration {
+  if (!patch) {
+    return base;
+  }
+  const type = isMidCloudType(patch.type) ? patch.type : base.type;
+  const species = midCloudSpecies[type];
+  const sameType = type === base.type;
+  return Object.freeze({
+    enabled: typeof patch.enabled === 'boolean' ? patch.enabled : base.enabled,
+    type,
+    altitudeMetres: clampFinite(
+      patch.altitudeMetres,
+      sameType ? base.altitudeMetres : species.defaultAltitudeMetres,
+      2500,
+      9000
+    ),
+    coverage: clampFinite(patch.coverage, sameType ? base.coverage : species.defaultCoverage, 0, 1),
+    density: clampFinite(patch.density, sameType ? base.density : species.defaultDensity, 0, 2),
+    periodMetres: clampFinite(
+      patch.periodMetres,
+      sameType ? base.periodMetres : species.defaultPeriodMetres,
+      10000,
+      150000
+    ),
+  });
+}
+
+function normalizeHighLayer(
+  patch: Partial<CloudHighLayerConfiguration> | undefined,
+  base: CloudHighLayerConfiguration
+): CloudHighLayerConfiguration {
+  if (!patch) {
+    return base;
+  }
+  const type = isHighCloudType(patch.type) ? patch.type : base.type;
+  const species = highCloudSpecies[type];
+  const sameType = type === base.type;
+  return Object.freeze({
+    enabled: typeof patch.enabled === 'boolean' ? patch.enabled : base.enabled,
+    type,
+    altitudeMetres: clampFinite(
+      patch.altitudeMetres,
+      sameType ? base.altitudeMetres : species.defaultAltitudeMetres,
+      6000,
+      15000
+    ),
+    coverage: clampFinite(patch.coverage, sameType ? base.coverage : species.defaultCoverage, 0, 1),
+    density: clampFinite(patch.density, sameType ? base.density : species.defaultDensity, 0, 2),
+    periodMetres: clampFinite(
+      patch.periodMetres,
+      sameType ? base.periodMetres : species.defaultPeriodMetres,
+      10000,
+      150000
+    ),
+  });
+}
+
 /** Clamping helper for interactive UI sliders / lab controls. */
 export function normalizeCloudParameters(
   patch: Partial<CloudParameters> | undefined,
   base: Partial<CloudParameters> = defaultCloudParameters
 ): CloudParameters {
   const defaults = defaultCloudParameters;
+  const baseMid = base.midLayer ?? defaults.midLayer;
+  const baseHigh = base.highLayer ?? defaults.highLayer;
   if (!patch) {
     return Object.freeze({
       ...defaults,
       ...base,
       groundAlbedo: base.groundAlbedo ?? defaults.groundAlbedo,
+      midLayer: baseMid,
+      highLayer: baseHigh,
     });
   }
   const groundAlbedo =
@@ -307,6 +587,10 @@ export function normalizeCloudParameters(
     3600
   );
   return Object.freeze({
+    lowLayerEnabled:
+      typeof patch.lowLayerEnabled === 'boolean'
+        ? patch.lowLayerEnabled
+        : (base.lowLayerEnabled ?? defaults.lowLayerEnabled),
     weatherSeed: Math.round(clampFinite(patch.weatherSeed, base.weatherSeed ?? defaults.weatherSeed, 0, 65535)),
     coverage: clampFinite(patch.coverage, base.coverage ?? defaults.coverage, 0.0, 1.0),
     frontStrength: clampFinite(patch.frontStrength, base.frontStrength ?? defaults.frontStrength, 0, 1),
@@ -368,6 +652,8 @@ export function normalizeCloudParameters(
       2.0
     ),
     groundAlbedo,
+    midLayer: normalizeMidLayer(patch.midLayer, baseMid),
+    highLayer: normalizeHighLayer(patch.highLayer, baseHigh),
   });
 }
 
@@ -398,10 +684,21 @@ export function readCloudConfiguration(value: unknown): CloudConfiguration {
     }
     quality = raw.quality as CloudQuality;
   }
+  let assetBaseUrl: string | undefined;
+  if (raw.assetBaseUrl !== undefined) {
+    if (typeof raw.assetBaseUrl !== 'string' || raw.assetBaseUrl.length === 0) {
+      throw new TypeError('Cloud assetBaseUrl must be a non-empty URL string.');
+    }
+    assetBaseUrl = raw.assetBaseUrl.endsWith('/') ? raw.assetBaseUrl : `${raw.assetBaseUrl}/`;
+  }
   const base: CloudParameters =
     preset === undefined
       ? defaultCloudParameters
       : Object.freeze({ ...defaultCloudParameters, ...cloudPresets[preset] });
+  const lowLayerEnabled = raw.lowLayerEnabled === undefined ? base.lowLayerEnabled : raw.lowLayerEnabled;
+  if (typeof lowLayerEnabled !== 'boolean') {
+    throw new TypeError('Cloud lowLayerEnabled must be boolean.');
+  }
   let groundAlbedo = base.groundAlbedo;
   if (raw.groundAlbedo !== undefined) {
     const vec = readAtmosphereVector(raw.groundAlbedo, 'cloud groundAlbedo', true);
@@ -414,6 +711,8 @@ export function readCloudConfiguration(value: unknown): CloudConfiguration {
     enabled,
     preset,
     quality,
+    lowLayerEnabled,
+    ...(assetBaseUrl === undefined ? {} : { assetBaseUrl }),
     coverage: readBoundedNumber(raw.coverage, base.coverage, 0, 1, 'coverage'),
     weatherSeed: readBoundedNumber(raw.weatherSeed, base.weatherSeed, 0, 65535, 'weatherSeed', true),
     frontStrength: readBoundedNumber(raw.frontStrength, base.frontStrength, 0, 1, 'frontStrength'),
@@ -465,6 +764,8 @@ export function readCloudConfiguration(value: unknown): CloudConfiguration {
     ),
     goldenRimWidth: readBoundedNumber(raw.goldenRimWidth, base.goldenRimWidth, 0, 2, 'goldenRimWidth'),
     groundAlbedo,
+    midLayer: readMidLayerConfiguration(raw.midLayer, base.midLayer),
+    highLayer: readHighLayerConfiguration(raw.highLayer, base.highLayer),
   });
 }
 
@@ -538,6 +839,8 @@ export function resolveCloudQualityProfile(
       quality,
       internalWidth: outW,
       internalHeight: outH,
+      shellWidth: outW,
+      shellHeight: outH,
       outputWidth: outW,
       outputHeight: outH,
       decoupledResolution: false,
@@ -559,12 +862,30 @@ export function resolveCloudQualityProfile(
   const scale = Math.min(1, maxW / outW, maxH / outH);
   const internalWidth = scale >= 1 ? outW : Math.max(2, Math.round((outW * scale) / 2) * 2);
   const internalHeight = scale >= 1 ? outH : Math.max(2, Math.round((outH * scale) / 2) * 2);
+  // Stratified mid/high curved-shell clouds carry high-frequency cirrus filaments and gravity-wave
+  // ripples, so Ultra decouples the composed shell target to half-res 1440p (1280x720) and default High
+  // uses 1024x576 (1.78x sharper than 768x432 while staying firmly inside the <=2.3ms weather budget).
+  const maxShellW =
+    quality === 'ultra' ? 1280 : quality === 'high' ? 1024 : quality === 'medium' ? 896 : 768;
+  const maxShellH =
+    quality === 'ultra' ? 720 : quality === 'high' ? 576 : quality === 'medium' ? 504 : 432;
+  const shellScale = Math.min(1, maxShellW / outW, maxShellH / outH);
+  const shellWidth =
+    shellScale >= 1
+      ? outW
+      : Math.max(internalWidth, Math.round((outW * shellScale) / 2) * 2);
+  const shellHeight =
+    shellScale >= 1
+      ? outH
+      : Math.max(internalHeight, Math.round((outH * shellScale) / 2) * 2);
   const decoupledResolution = internalWidth < outW || internalHeight < outH;
   if (quality === 'ultra') {
     return Object.freeze({
       quality,
       internalWidth,
       internalHeight,
+      shellWidth,
+      shellHeight,
       outputWidth: outW,
       outputHeight: outH,
       decoupledResolution,
@@ -584,6 +905,8 @@ export function resolveCloudQualityProfile(
       quality,
       internalWidth,
       internalHeight,
+      shellWidth,
+      shellHeight,
       outputWidth: outW,
       outputHeight: outH,
       decoupledResolution,
@@ -603,6 +926,8 @@ export function resolveCloudQualityProfile(
       quality,
       internalWidth,
       internalHeight,
+      shellWidth,
+      shellHeight,
       outputWidth: outW,
       outputHeight: outH,
       decoupledResolution,
@@ -621,6 +946,8 @@ export function resolveCloudQualityProfile(
     quality: 'low',
     internalWidth,
     internalHeight,
+    shellWidth,
+    shellHeight,
     outputWidth: outW,
     outputHeight: outH,
     decoupledResolution,

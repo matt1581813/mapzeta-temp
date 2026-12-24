@@ -164,6 +164,25 @@ export async function main(configPath) {
   );
   const basisWasmStat = await stat(resolve(projectRoot, basisWasmDest));
   outputs.push({ path: basisWasmDest, bytes: basisWasmStat.size });
+  const cloudAtlasFiles = [
+    'ue59_synoptic_2048.png',
+    'ue59_sea_2048.png',
+    'ue59_bank_2048.png',
+    'ue59_wave_2048.png',
+    'ue59_veil_2048.png',
+    'ue59_cirrus_2048.png',
+  ];
+  const cloudAtlasDir = `${config.build.outputDirectory}/assets/clouds`;
+  await mkdir(resolve(projectRoot, cloudAtlasDir), { recursive: true });
+  for (const file of cloudAtlasFiles) {
+    const dest = `${cloudAtlasDir}/${file}`;
+    await copyFile(
+      resolve(projectRoot, 'src/render/features/volume/clouds/assets', file),
+      resolve(projectRoot, dest)
+    );
+    const info = await stat(resolve(projectRoot, dest));
+    outputs.push({ path: dest, bytes: info.size });
+  }
   await mkdir(dirname(metadataPath), { recursive: true });
   await writeFile(
     metadataPath,

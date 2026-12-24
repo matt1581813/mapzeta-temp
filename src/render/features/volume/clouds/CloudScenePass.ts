@@ -357,6 +357,23 @@ export class CloudScenePass {
     queue.writeBuffer(this._sceneUniformBuf!, 0, this.coordinates.sceneUniforms);
   }
 
+  /** Update the final 16 bytes of CloudSceneUniforms with active mid/high shell occlusion bounds. */
+  updateHighShellBounds(
+    minShellBotM: number,
+    maxShellTopM: number,
+    active: boolean,
+    lowLayerEnabled: boolean
+  ): void {
+    this.coordinates.packHighShellBounds(minShellBotM, maxShellTopM, active, lowLayerEnabled);
+    if (this._sceneUniformBuf !== undefined) {
+      this._backend.device.queue.writeBuffer(
+        this._sceneUniformBuf,
+        52 * 4,
+        this.coordinates.sceneUniforms.subarray(52, 56)
+      );
+    }
+  }
+
   /** Encode CloudFieldCache update pass once per frame (callable early before opaque passes for future cloud shadows). */
   encodeFieldUpdate(
     encoder: GPUCommandEncoder,

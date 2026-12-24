@@ -66,6 +66,8 @@ export interface PreparedTemporalLayer {
   readonly hasHorizon?: boolean;
   /** True when the layer staged a field-cache compute pass on the current frame. */
   readonly hasFieldWork?: boolean;
+  /** True when the layer staged an active mid/high curved-shell compute pass on the current frame. */
+  readonly hasHighShellWork?: boolean;
   /** Capture per-frame camera/atmosphere/light uniforms before encoding. */
   beginFrame(inputs: TemporalLayerFrameInputs): void;
   /** Encode this layer's independent generation and temporal resolve into Scene Worker's sole encoder. */

@@ -10,9 +10,10 @@ export interface CloudGpuFrameTiming {
   readonly marchMs: number;
   readonly overrideMs?: number | undefined;
   readonly resolveMs: number;
+  readonly highShellMs?: number | undefined;
   readonly compositeMs: number;
   readonly displayMs: number;
-  /** Same-frame sum of dedicated cloud passes: fieldMs + marchMs + overrideMs + resolveMs + compositeMs. */
+  /** Same-frame sum of dedicated cloud passes: fieldMs + marchMs + overrideMs + resolveMs + highShellMs + compositeMs. */
   readonly cloudPassesMs: number;
   /** Atmosphere view LUT compute pass (skyView + aerialPerspective + horizonPerspective; 0 when camera/light static). */
   readonly atmoViewMs?: number | undefined;
@@ -105,6 +106,7 @@ function readTiming(raw: unknown): CloudGpuFrameTiming {
     marchMs: finiteNonNegative(r.marchMs, 'cloud timing marchMs'),
     overrideMs: r.overrideMs === undefined ? 0 : finiteNonNegative(r.overrideMs, 'cloud timing overrideMs'),
     resolveMs: finiteNonNegative(r.resolveMs, 'cloud timing resolveMs'),
+    highShellMs: r.highShellMs === undefined ? 0 : finiteNonNegative(r.highShellMs, 'cloud timing highShellMs'),
     compositeMs: finiteNonNegative(r.compositeMs, 'cloud timing compositeMs'),
     displayMs: finiteNonNegative(r.displayMs, 'cloud timing displayMs'),
     cloudPassesMs: finiteNonNegative(r.cloudPassesMs, 'cloud timing cloudPassesMs'),
