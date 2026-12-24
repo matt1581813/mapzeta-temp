@@ -23,7 +23,7 @@ struct PbrModelViewUniforms {
   prevRelativeViewProjection: mat4x4f,
   prevCameraHigh: vec4f,
   prevCameraLow: vec4f,
-  jitterParams: vec4f, // xy: currJitterUv, zw: prevJitterUv
+  jitterParams: vec4f, // xy: currJitterUv, z: historyValid (0/1), w: stationary (0/1)
 }
 
 @group(0) @binding(0) var<uniform> drawU: PbrModelDrawUniforms;

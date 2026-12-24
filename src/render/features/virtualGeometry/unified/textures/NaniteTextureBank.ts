@@ -23,6 +23,7 @@ import {
   type NaniteSvtControlOptions,
 } from '../../../../../shared/nanite/NanitePbrMaterial.js';
 import { parseBcDds } from '../../../../../shared/textures/ddsReader.js';
+import { SVT_TAIL_DIM, type SvtTailDimension } from '../../../../../shared/textures/SvtTypes.js';
 import { NaniteDownloadMonitor } from './NaniteDownloadMonitor.js';
 import { NtcTextureBank } from '../../../../gpu/textures/NtcTextureBank.js';
 import {
@@ -144,6 +145,7 @@ export interface NanitePbrMaterialRegistration {
   readonly ntcMode?: NanitePbrNtcMode;
   readonly svtEnabled?: boolean;
   readonly svtHeatmapOverlay?: boolean;
+  readonly svtTailDimension?: SvtTailDimension;
   readonly svtTileUrlTemplate?: string;
   readonly svtImageTileUrlTemplate?: string;
   readonly svtNtcTileUrlTemplate?: string;
@@ -456,11 +458,17 @@ export class NaniteTextureBank {
     return this._svtBank;
   }
 
-  ensureSvtBank(poolFormat: NaniteSvtPoolFormat = 'bc7-bc5'): Promise<NaniteSvtBank> {
+  ensureSvtBank(
+    poolFormat: NaniteSvtPoolFormat = 'bc7-bc5',
+    tailDim: SvtTailDimension = SVT_TAIL_DIM
+  ): Promise<NaniteSvtBank> {
     const resolved: NaniteSvtPoolFormat =
       poolFormat === 'bc7-bc5' && this._backend.supportedTextureCompressions.bc ? 'bc7-bc5' : 'rgba8';
     if (this._svtBank !== undefined) {
-      if (this._svtCount === 0 && this._svtBank.poolFormat !== resolved) {
+      if (
+        this._svtCount === 0 &&
+        (this._svtBank.poolFormat !== resolved || this._svtBank.tailDimension !== tailDim)
+      ) {
         this._svtBank.destroy();
         this._svtBank = undefined;
         this._svtBankPromise = undefined;
@@ -472,7 +480,8 @@ export class NaniteTextureBank {
       this._backend,
       this._resources,
       resolved,
-      this._downloadMonitor
+      this._downloadMonitor,
+      tailDim
     ).then((bank) => {
       if (this._destroyed) {
         bank.destroy();
@@ -646,7 +655,7 @@ export class NaniteTextureBank {
     this._activeMaterialCount++;
     if (svtEnabled) {
       const poolFormat: NaniteSvtPoolFormat = svtSourceFormat === 'bc7-bc5' ? 'bc7-bc5' : 'rgba8';
-      const svt = await this.ensureSvtBank(poolFormat);
+      const svt = await this.ensureSvtBank(poolFormat, registration.svtTailDimension ?? SVT_TAIL_DIM);
       if (this._destroyed || !entry.alive) {
         return { slot, name: entry.name };
       }
@@ -654,10 +663,19 @@ export class NaniteTextureBank {
         svt.setOptions({ heatmapOverlay: registration.svtHeatmapOverlay });
       }
       this._svtCount++;
+      const maxSourceDim = Math.max(
+        0,
+        ...entry.albedoMips.map((m) => m.width),
+        ...entry.armMips.map((m) => m.width),
+        ...entry.normalMips.map((m) => m.width)
+      );
+      const svtVirtualDim: 4096 | 8192 =
+        maxSourceDim >= 8192 || entry.targetMaxDimension >= 8192 ? 8192 : 4096;
       svt.registerMaterial({
         slot,
         name: entry.name,
         sourceFormat: svtSourceFormat,
+        virtualDimension: svtVirtualDim,
         baseColorFactor: entry.baseColorFactor,
         roughnessFactor: entry.roughnessFactor,
         metallicFactor: entry.metallicFactor,
@@ -758,6 +776,29 @@ export class NaniteTextureBank {
     this._materialFloats.fill(0, base, base + MATERIAL_RECORD_FLOATS);
     this._materialUniformDirty = true;
     this.flushUniforms();
+
+    // When the last active PBR material unloads (e.g. in-place replay or codec hot-swap),
+    // cleanly reset streaming telemetry and shrink any oversized whole-mip array back to idle baseline.
+    if (this._activeMaterialCount === 0) {
+      this._cancelPendingResize();
+      this._uploadQueue.length = 0;
+      this._ntcDecodeQueue.length = 0;
+      this._downloadMonitor.reset();
+      this._downloadedBytes = 0;
+      this._networkFetches = 0;
+      this._cachedHits = 0;
+      this._promotionCount = 0;
+      this._demotionCount = 0;
+      this._peakGpuTextureBytes = 0;
+      this._peakCpuMemoryBytes = 0;
+      this._lastCamX = Number.NaN;
+      this._lastCamY = Number.NaN;
+      this._lastCamZ = Number.NaN;
+      this._lastStreamEvalMs = 0;
+      if (this._arrayDimension > INITIAL_ARRAY_DIMENSION) {
+        this._resizeArrayGeometrySync(INITIAL_ARRAY_DIMENSION, INITIAL_LAYER_CAPACITY);
+      }
+    }
   }
 
   /**
@@ -1327,13 +1368,19 @@ export class NaniteTextureBank {
       const svtMat = svtMatBySlot?.get(entry.slot);
       const resDim =
         entry.svtEnabled && svtMat !== undefined
-          ? svtMat.tiles4k > 0
-            ? 4096
-            : svtMat.tiles2k > 0
-              ? 2048
-              : svtMat.tiles1k > 0
-                ? 1024
-                : 512
+          ? (svtMat.tiles8k ?? 0) > 0
+            ? 8192
+            : svtMat.tiles4k > 0
+              ? 4096
+              : svtMat.tiles2k > 0
+                ? 2048
+                : svtMat.tiles1k > 0
+                  ? 1024
+                  : svtMat.tiles512 > 0
+                    ? 512
+                    : (svtMat.tiles256 ?? 0) > 0
+                      ? 256
+                      : (svtDiag?.tailDimension ?? SVT_TAIL_DIM)
           : Math.max(0, entry.residentDimension);
       const targetDim =
         entry.svtEnabled && svtMat !== undefined ? svtMat.gpuDemandedDimension : entry.desiredDimension;
@@ -1427,6 +1474,7 @@ export class NaniteTextureBank {
       if (!e?.alive) {
         continue;
       }
+      const matMaxDim = Math.max(4096, ...e.albedoMips.map((m) => m.width), e.ntcHeader?.width ?? 0);
       if (isNtcAny) {
         full4kDownloadBytes += e.ntcByteLength ?? e.ntcHeader?.totalFileBytes ?? 0;
         if (isNtcSample && e.ntcHeader !== undefined) {
@@ -1436,7 +1484,7 @@ export class NaniteTextureBank {
           }
           full4kGpuBytes += lat;
         } else {
-          full4kGpuBytes += computeArrayBytes(4096, 1, false);
+          full4kGpuBytes += computeArrayBytes(matMaxDim, 1, false);
         }
       } else if (isBcFull) {
         const sumBc = (list: readonly NanitePbrTextureMipEntry[]): number =>
@@ -1448,7 +1496,7 @@ export class NaniteTextureBank {
             0
           );
         full4kDownloadBytes += sumBc(e.albedoMips) + sumBc(e.armMips) + sumBc(e.normalMips);
-        full4kGpuBytes += computeArrayBytes(4096, 1, true);
+        full4kGpuBytes += computeArrayBytes(matMaxDim, 1, true);
       } else {
         const sumImg = (list: readonly NanitePbrTextureMipEntry[]): number =>
           list.reduce(
@@ -1457,7 +1505,7 @@ export class NaniteTextureBank {
             0
           );
         full4kDownloadBytes += sumImg(e.albedoMips) + sumImg(e.armMips) + sumImg(e.normalMips);
-        full4kGpuBytes += computeArrayBytes(4096, 1, false);
+        full4kGpuBytes += computeArrayBytes(matMaxDim, 1, false);
       }
     }
 
@@ -1544,13 +1592,14 @@ export class NaniteTextureBank {
     if (entry.svtEnabled && this._svtBank !== undefined) {
       const svt = this._svtBank;
       const svtLayer = svt.getSvtLayerIndex(entry.slot);
-      const tailDim = 512;
+      const tailDim = svt.tailDimension;
 
       if (entry.svtSourceFormat === 'ntc-decode' && entry.ntcUrl !== undefined) {
-        const { header, coarseMips } = await this._fetchNtcHeaderAndTail(
+        const { header, coarseMips, firstLatentMip } = await this._fetchNtcHeaderAndTail(
           entry.ntcUrl,
           entry.cacheBinding,
-          signal
+          signal,
+          entry.svtNtcTileUrlTemplate !== undefined ? tailDim : undefined
         );
         if (this._destroyed || !entry.alive || signal.aborted) {
           return;
@@ -1560,7 +1609,7 @@ export class NaniteTextureBank {
         if (this._destroyed || !entry.alive || signal.aborted) {
           return;
         }
-        const ntcGpu = decoder.createMaterialGpuFromTail(entry.name, header, coarseMips);
+        const ntcGpu = decoder.createMaterialGpuFromTail(entry.name, header, coarseMips, firstLatentMip);
         entry.ntcGpu = ntcGpu;
 
         const enc = this._backend.device.createCommandEncoder({
@@ -1689,11 +1738,28 @@ export class NaniteTextureBank {
         return;
       }
 
-      const albedoTail = entry.albedoMips.filter(
-        (m) => (m.format === 'bc7-srgb' || m.format === 'bc7-linear') && m.width <= tailDim
+      const pickBcTail = (
+        mips: readonly NanitePbrTextureMipEntry[],
+        predicate: (m: NanitePbrTextureMipEntry) => boolean
+      ): NanitePbrTextureMipEntry[] => {
+        const matched = mips.filter(predicate);
+        const withinTail = matched.filter((m) => m.width <= tailDim);
+        if (withinTail.length > 0) {
+          return withinTail;
+        }
+        if (matched.length === 0) {
+          return [];
+        }
+        // Fallback: if manifest packs 256..4px (or 512..4px) into one DDS, uploadTailLevels selects levels <= tailDim.
+        const sorted = [...matched].sort((a, b) => a.width - b.width);
+        return [sorted[0]!];
+      };
+      const albedoTail = pickBcTail(
+        entry.albedoMips,
+        (m) => m.format === 'bc7-srgb' || m.format === 'bc7-linear'
       );
-      const armTail = entry.armMips.filter((m) => m.format === 'bc7-linear' && m.width <= tailDim);
-      const normalTail = entry.normalMips.filter((m) => m.format === 'bc5-linear' && m.width <= tailDim);
+      const armTail = pickBcTail(entry.armMips, (m) => m.format === 'bc7-linear');
+      const normalTail = pickBcTail(entry.normalMips, (m) => m.format === 'bc5-linear');
 
       const allJobs: { channel: 'albedo' | 'arm' | 'normal'; mipEntry: NanitePbrTextureMipEntry }[] = [];
       for (const m of albedoTail) {
@@ -1713,7 +1779,8 @@ export class NaniteTextureBank {
             entry.cacheBinding,
             signal,
             10,
-            job.mipEntry.byteLength
+            job.mipEntry.byteLength,
+            job.mipEntry.width
           );
           return { channel: job.channel, parsed: parseBcDds(bytes) };
         })
@@ -1902,7 +1969,8 @@ export class NaniteTextureBank {
             entry.cacheBinding,
             signal,
             10,
-            job.mipEntry.byteLength
+            job.mipEntry.byteLength,
+            job.mipEntry.width
           );
           return { channel: job.channel, mipEntry: job.mipEntry, parsed: parseBcDds(bytes) };
         })
@@ -2096,7 +2164,8 @@ export class NaniteTextureBank {
               entry.cacheBinding,
               signal,
               25,
-              job.mipEntry.byteLength
+              job.mipEntry.byteLength,
+              job.mipEntry.width
             ),
           }))
         );
@@ -2442,9 +2511,32 @@ export class NaniteTextureBank {
     }
   }
 
+  private _resolveMaxMaterialDim(hintName?: string): number {
+    let maxDim = 0;
+    for (const m of this._materials) {
+      if (m === undefined || !m.alive) {
+        continue;
+      }
+      if (hintName !== undefined && m.name !== hintName && !hintName.startsWith(m.name)) {
+        continue;
+      }
+      let mDim = m.targetMaxDimension;
+      for (const mip of m.albedoMips) {
+        if (mip.width > mDim) {
+          mDim = mip.width;
+        }
+      }
+      if (mDim > maxDim) {
+        maxDim = mDim;
+      }
+    }
+    return maxDim > 0 ? maxDim : 4096;
+  }
+
   private _describeTextureTransfer(
     url: string,
-    rangeBytes?: number
+    rangeBytes?: number,
+    explicitDim?: number
   ): { readonly label: string; readonly kind: NaniteDownloadItemKind } {
     const clean = url.split('?')[0] ?? url;
     const parts = clean.split('/');
@@ -2459,9 +2551,9 @@ export class NaniteTextureBank {
           ? '完整包'
           : rangeBytes <= 65536
             ? '头+MLP权重'
-            : rangeBytes >= 1048576
+            : rangeBytes >= 3 * 1048576
               ? '高分Latent'
-              : '粗尾链512';
+              : '粗尾链';
       return { label: `NTC Range · ${mat} ${partLabel}`, kind: 'ntc-range' };
     }
 
@@ -2475,7 +2567,11 @@ export class NaniteTextureBank {
 
     const ddsMipMatch = /^rdo_([a-z0-9_]+)_(diff|arm|nor)_m(\d+)\.dds$/i.exec(file);
     if (ddsMipMatch) {
-      const dim = Math.max(4, 4096 >> Number(ddsMipMatch[3]));
+      const baseTopDim = this._resolveMaxMaterialDim(ddsMipMatch[1]);
+      const dim =
+        explicitDim !== undefined && explicitDim > 0
+          ? explicitDim
+          : Math.max(4, baseTopDim >> Number(ddsMipMatch[3]));
       const dimTag = dim >= 1024 ? `${dim / 1024}K` : `${dim}px`;
       const fmt = ddsMipMatch[2] === 'nor' ? 'BC5' : 'BC7';
       return {
@@ -2486,7 +2582,11 @@ export class NaniteTextureBank {
 
     const webpMipMatch = /^mip(\d+)\.(webp|png|jpg)$/i.exec(file);
     if (webpMipMatch) {
-      const dim = Math.max(4, 4096 >> Number(webpMipMatch[1]));
+      const baseTopDim = this._resolveMaxMaterialDim(parent);
+      const dim =
+        explicitDim !== undefined && explicitDim > 0
+          ? explicitDim
+          : Math.max(4, baseTopDim >> Number(webpMipMatch[1]));
       const dimTag = dim >= 1024 ? `${dim / 1024}K` : `${dim}px`;
       return {
         label: `WebP ${dimTag} · ${parent}`,
@@ -2502,9 +2602,10 @@ export class NaniteTextureBank {
     cacheBinding: CacheBinding | undefined,
     signal: AbortSignal,
     priority: number,
-    expectedBytes = 0
+    expectedBytes = 0,
+    explicitDim?: number
   ): Promise<{ toArrayBuffer: () => Promise<ArrayBuffer>; release: () => void }> {
-    const desc = this._describeTextureTransfer(url);
+    const desc = this._describeTextureTransfer(url, undefined, explicitDim);
     const dlId = this._downloadMonitor.begin(desc.label, desc.kind, expectedBytes);
     const onProgress = (loadedBytes: number, totalBytes: number): void => {
       this._downloadMonitor.progress(dlId, loadedBytes, totalBytes);
@@ -2592,9 +2693,10 @@ export class NaniteTextureBank {
     cacheBinding: CacheBinding | undefined,
     signal: AbortSignal,
     priority: number,
-    expectedBytes = 0
+    expectedBytes = 0,
+    explicitDim?: number
   ): Promise<ArrayBuffer> {
-    const raw = await this._fetchRaw(url, cacheBinding, signal, priority, expectedBytes);
+    const raw = await this._fetchRaw(url, cacheBinding, signal, priority, expectedBytes, explicitDim);
     try {
       return await raw.toArrayBuffer();
     } finally {
@@ -2686,8 +2788,13 @@ export class NaniteTextureBank {
   private async _fetchNtcHeaderAndTail(
     url: string,
     cacheBinding: CacheBinding | undefined,
-    signal: AbortSignal
-  ): Promise<{ readonly header: ParsedNtcHeader; readonly coarseMips: readonly NtcLatentMipData[] }> {
+    signal: AbortSignal,
+    maxTailDim?: number
+  ): Promise<{
+    readonly header: ParsedNtcHeader;
+    readonly coarseMips: readonly NtcLatentMipData[];
+    readonly firstLatentMip: number;
+  }> {
     let prefixBuf = await this._fetchRangeBytes(
       url,
       0,
@@ -2701,7 +2808,30 @@ export class NaniteTextureBank {
       prefixBuf = await this._fetchRangeBytes(url, 0, neededEnd, cacheBinding, signal, 10);
     }
     const header = parseNtcHeaderAndWeights(prefixBuf);
-    const tailRange = header.coarseTailRange;
+    let firstLatentMip = header.coarseStartLatentMip;
+    let tailRange = header.coarseTailRange;
+    if (maxTailDim !== undefined) {
+      const targetColorIdx = header.colorMips.findIndex((cm) => cm.width <= maxTailDim);
+      if (targetColorIdx >= 0) {
+        const targetLatent = header.colorMips[targetColorIdx]!.latentMip;
+        if (targetLatent > firstLatentMip && targetLatent < header.latentMipLayouts.length) {
+          firstLatentMip = targetLatent;
+          let startByte = Number.POSITIVE_INFINITY;
+          let endByteExclusive = 0;
+          for (let m = firstLatentMip; m < header.latentMipLayouts.length; m++) {
+            for (const r of header.latentMipLayouts[m]!.layerRanges) {
+              if (r.startByte < startByte) {
+                startByte = r.startByte;
+              }
+              if (r.endByteExclusive > endByteExclusive) {
+                endByteExclusive = r.endByteExclusive;
+              }
+            }
+          }
+          tailRange = { startByte, endByteExclusive };
+        }
+      }
+    }
     const tailBuf = await this._fetchRangeBytes(
       url,
       tailRange.startByte,
@@ -2714,10 +2844,10 @@ export class NaniteTextureBank {
       header,
       tailBuf,
       tailRange.startByte,
-      header.coarseStartLatentMip,
+      firstLatentMip,
       header.latentMipLayouts.length - 1
     );
-    return { header, coarseMips };
+    return { header, coarseMips, firstLatentMip };
   }
 
   private _switchEmptyCompressionMode(nextMode: 'bc7-bc5' | 'rgba8'): void {

@@ -59,25 +59,83 @@ fn glassMotion(clip:vec4f,pixel:vec2i,size:vec2f)->vec2f {
 fn unpackMotion(motion:vec2f)->vec2f { return select(motion,vec2f(0.0),isGlassMotion(motion) || isStaticGlassSample(motion)); }
 
 struct TemporalHistorySample { color:vec4f, hasGlass:bool, };
-fn historyBilinear(uv:vec2f, scanGlass:bool)->TemporalHistorySample {
+fn catmullRomWeights(t:f32)->vec4f {
+  let t2=t*t; let t3=t2*t;
+  return vec4f(
+    -0.5*t3+t2-0.5*t,
+    1.5*t3-2.5*t2+1.0,
+    -1.5*t3+2.0*t2+0.5*t,
+    0.5*t3-0.5*t2
+  );
+}
+fn catmullRom4(p0:vec4f, p1:vec4f, p2:vec4f, p3:vec4f, t:f32)->vec4f {
+  let w=catmullRomWeights(t);
+  return p0*w.x+p1*w.y+p2*w.z+p3*w.w;
+}
+fn historyBilinear(uv:vec2f)->vec4f {
   let p=uv*temporal.viewportWeight.xy-.5; let q=vec2i(floor(p)); let f=fract(p);
   let hi=vec2i(temporal.viewportWeight.xy)-1;
   let qa=clamp(q,vec2i(0),hi);
+  if(f.x==0.0 && f.y==0.0) { return textureLoad(historyColor,qa,0); }
   let qb=clamp(q+vec2i(1,0),vec2i(0),hi);
   let qc=clamp(q+vec2i(0,1),vec2i(0),hi);
   let qd=clamp(q+vec2i(1,1),vec2i(0),hi);
+  let c0=mix(textureLoad(historyColor,qa,0),textureLoad(historyColor,qb,0),f.x);
+  let c1=mix(textureLoad(historyColor,qc,0),textureLoad(historyColor,qd,0),f.x);
+  return max(mix(c0,c1,f.y),vec4f(0.0));
+}
+// 12-tap cross Catmull-Rom (drops the 4 tiny <=0.0055 corner weights and renormalizes by W12=1-(wx0+wx3)*(wy0+wy3)),
+// preserving constant fields and sharp sub-pixel history while cutting rgba32float history reads by 25%.
+fn historyBicubic(uv:vec2f, scanGlass:bool)->TemporalHistorySample {
+  let p=uv*temporal.viewportWeight.xy-.5; let q=vec2i(floor(p)); let f=fract(p);
+  let hi=vec2i(temporal.viewportWeight.xy)-1;
+  let qa=clamp(q,vec2i(0),hi);
   var hasGlass=false;
   if(scanGlass) {
+    let qb=clamp(q+vec2i(1,0),vec2i(0),hi);
+    let qc=clamp(q+vec2i(0,1),vec2i(0),hi);
+    let qd=clamp(q+vec2i(1,1),vec2i(0),hi);
     hasGlass=hasGlassHistory(textureLoad(historyDepth,qa,0).x) ||
       (f.x>0.0 && hasGlassHistory(textureLoad(historyDepth,qb,0).x)) ||
       (f.y>0.0 && hasGlassHistory(textureLoad(historyDepth,qc,0).x)) ||
       (f.x>0.0 && f.y>0.0 && hasGlassHistory(textureLoad(historyDepth,qd,0).x));
   }
-  let a=textureLoad(historyColor,qa,0);
-  let b=textureLoad(historyColor,qb,0);
-  let c=textureLoad(historyColor,qc,0);
-  let d=textureLoad(historyColor,qd,0);
-  return TemporalHistorySample(mix(mix(a,b,f.x),mix(c,d,f.x),f.y),hasGlass);
+  if(f.x==0.0 && f.y==0.0) {
+    return TemporalHistorySample(textureLoad(historyColor,qa,0),hasGlass);
+  }
+  let x0=clamp(q.x-1,0,hi.x); let x1=qa.x; let x2=clamp(q.x+1,0,hi.x); let x3=clamp(q.x+2,0,hi.x);
+  if(f.y==0.0) {
+    let c=catmullRom4(
+      textureLoad(historyColor,vec2i(x0,qa.y),0),
+      textureLoad(historyColor,vec2i(x1,qa.y),0),
+      textureLoad(historyColor,vec2i(x2,qa.y),0),
+      textureLoad(historyColor,vec2i(x3,qa.y),0),
+      f.x
+    );
+    return TemporalHistorySample(max(c,vec4f(0.0)),hasGlass);
+  }
+  let y0=clamp(q.y-1,0,hi.y); let y1=qa.y; let y2=clamp(q.y+1,0,hi.y); let y3=clamp(q.y+2,0,hi.y);
+  if(f.x==0.0) {
+    let c=catmullRom4(
+      textureLoad(historyColor,vec2i(qa.x,y0),0),
+      textureLoad(historyColor,vec2i(qa.x,y1),0),
+      textureLoad(historyColor,vec2i(qa.x,y2),0),
+      textureLoad(historyColor,vec2i(qa.x,y3),0),
+      f.y
+    );
+    return TemporalHistorySample(max(c,vec4f(0.0)),hasGlass);
+  }
+  let wx=catmullRomWeights(f.x);
+  let wy=catmullRomWeights(f.y);
+  let r0=textureLoad(historyColor,vec2i(x1,y0),0)*wx.y+textureLoad(historyColor,vec2i(x2,y0),0)*wx.z;
+  let r1=textureLoad(historyColor,vec2i(x0,y1),0)*wx.x+textureLoad(historyColor,vec2i(x1,y1),0)*wx.y+
+    textureLoad(historyColor,vec2i(x2,y1),0)*wx.z+textureLoad(historyColor,vec2i(x3,y1),0)*wx.w;
+  let r2=textureLoad(historyColor,vec2i(x0,y2),0)*wx.x+textureLoad(historyColor,vec2i(x1,y2),0)*wx.y+
+    textureLoad(historyColor,vec2i(x2,y2),0)*wx.z+textureLoad(historyColor,vec2i(x3,y2),0)*wx.w;
+  let r3=textureLoad(historyColor,vec2i(x1,y3),0)*wx.y+textureLoad(historyColor,vec2i(x2,y3),0)*wx.z;
+  let w12=1.0-(wx.x+wx.w)*(wy.x+wy.w);
+  let c=(r0*wy.x+r1*wy.y+r2*wy.z+r3*wy.w)/w12;
+  return TemporalHistorySample(max(c,vec4f(0.0)),hasGlass);
 }
 fn previousDistance(depth:f32)->f32 {
   if(temporal.rejection.w>0.0) { return temporal.rejection.w-depth*(temporal.rejection.w-temporal.rejection.z); }
@@ -327,7 +385,7 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
   var result=current;
   var accumulatedGlass=footprintGlass;
   if(valid) {
-    let oldSample=historyBilinear(previousUV,previousGlass);
+    let oldSample=historyBicubic(previousUV,previousGlass);
     // Reject glass in sampled history when motion reveals a pure opaque layer; fixed-depth glass keeps its own history.
     // Opaque mullions sitting directly alongside static glass (nearGlass) already passed depth validation and are
     // strictly clamped to current 3x3 YCoCg variance bounds, so allowing them prevents mullion TAA dropouts during zoom.
@@ -340,14 +398,38 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
       }}
       mean/=9.; second/=9.; let deviation=sqrt(max(second-mean*mean,vec4f(0)));
       let currentValue=vec4f(toYCoCg(current.rgb),current.a);
+      // Compute exact Euclidean radial distance ratio (r_prev / r_curr) on perspective opaque surfaces
+      // directly from current/previous Reverse-Z depth and unjittered ray secant length.
+      // Works for both camera motion and dynamic objects, cancels pure 3D camera rotation to 1.000
+      // across the entire viewport, and avoids a per-pixel inverseProjection matrix multiply.
+      let motionPx=length(motion*size);
+      var zoomIn=0.0;
+      var zoomOut=0.0;
+      let opaqueNonGlass=!stationary && surface.y!=temporalBackground && surface.y!=temporalStaticGlass && (!currentGlass || !nearGlass(q,hi));
+      if(opaqueNonGlass && temporal.rejection.w==0.0 && abs(temporal.inverseProjection[3].w)<0.5 && surface.x>0.0 && expectedDepth>0.0) {
+        let invTan=vec2f(temporal.inverseProjection[0].x,temporal.inverseProjection[1].y);
+        let currTan=(uv*vec2f(2.0,-2.0)+vec2f(-1.0,1.0))*invTan;
+        let prevTan=(previousUV*vec2f(2.0,-2.0)+vec2f(-1.0,1.0))*invTan;
+        let secRatio=sqrt((1.0+dot(prevTan,prevTan))/(1.0+dot(currTan,currTan)));
+        let radialRatio=(surface.x/expectedDepth)*secRatio;
+        zoomIn=max(radialRatio-1.0,0.0);
+        zoomOut=max(1.0-radialRatio,0.0);
+      }
+      let prevFrac=fract(previousUV*size-.5);
+      let subpixel=max(2.0*min(prevFrac.x,1.0-prevFrac.x),2.0*min(prevFrac.y,1.0-prevFrac.y));
+      let radialActivity=smoothstep(0.00005,0.0006,max(zoomIn,zoomOut));
+      let pixelActivity=smoothstep(0.015,0.25,motionPx);
+      let moveActivity=select(0.0,max(pixelActivity,radialActivity),opaqueNonGlass);
       // The observed foreground/background extrema bound fractional coverage. The Gaussian
       // clamp can otherwise force a converged silhouette back to each phase's covered area.
       let stableGlass=stationary && (footprintGlass || stationaryGlassEdge) && oldSample.hasGlass &&
         dot(motion*size,motion*size)<=.0625;
       let stableStatic=pureStatic && (stationarySubpixel || stationaryEdge);
       let useExtrema=stationaryEdge || stableGlass || stableStatic;
-      let lower=min(currentValue,select(max(minimum,mean-temporal.options.x*deviation),minimum,useExtrema));
-      let upper=max(currentValue,select(min(maximum,mean+temporal.options.x*deviation),maximum,useExtrema));
+      let zoomTighten=select(0.0,smoothstep(0.0005,0.022,zoomIn),opaqueNonGlass);
+      let activeGamma=mix(temporal.options.x,min(temporal.options.x,0.85),zoomTighten);
+      let lower=min(currentValue,select(max(minimum,mean-activeGamma*deviation),minimum,useExtrema));
+      let upper=max(currentValue,select(min(maximum,mean+activeGamma*deviation),maximum,useExtrema));
       let historyValue=vec4f(toYCoCg(old.rgb),old.a);
       let bounded=clamp(historyValue,lower,upper);
       let clipped=select(bounded,historyValue,stableGlass || stableStatic);
@@ -355,7 +437,12 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
       // toward the 16-phase supersampled mean instead of snapping to a single jitter phase.
       let glassResponse=select(0.0,0.125,stableGlass && any(bounded!=historyValue));
       let staticResponse=select(0.0,0.0625,stableStatic && any(bounded!=historyValue));
-      let weight=max(max(temporal.viewportWeight.z,max(glassResponse,staticResponse)),clamp(length(motion*size)*.01,0.,.28));
+      let motionBoost=select(clamp(motionPx*.01,0.,.28),clamp(motionPx*.025,0.,.34),opaqueNonGlass);
+      let zoomBoost=clamp(zoomIn*24.0+zoomOut*6.0,0.0,0.42);
+      // Smoothly ramp resampling response across subpixel motion/zoom so inertia tail has no 0.015px pop
+      // while 240Hz wheel zoom/inertia keeps ~1 full 8-phase Halton cycle (weight >= 0.14..0.24).
+      let resampleBoost=(0.14+0.10*subpixel)*moveActivity;
+      let weight=max(max(temporal.viewportWeight.z,max(glassResponse,staticResponse)),max(motionBoost,max(zoomBoost,resampleBoost)));
       result=mix(vec4f(max(fromYCoCg(clipped.rgb),vec3f(0)),clipped.a),current,weight);
       // Only carry glass history tag on pixels that are still covered by or adjacent to glass so
       // pure opaque neighbors never inherit a stale glass tag that later triggers glassRemovedLocally.
@@ -401,8 +488,8 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
     if(depthSpanEdge && dot(dilatedPx,dilatedPx)>.0625) {
       let dilatedPrevUV=uv+bestMotion;
       if(all(dilatedPrevUV>=vec2f(0)) && all(dilatedPrevUV<=vec2f(1))) {
-        let oldSample=historyBilinear(dilatedPrevUV,previousGlass);
-        let old=vec4f(oldSample.color.rgb*select(temporal.options.y,temporal.options.z,surface.y==temporalBackground),oldSample.color.a);
+        let oldColor=historyBilinear(dilatedPrevUV);
+        let old=vec4f(oldColor.rgb*select(temporal.options.y,temporal.options.z,surface.y==temporalBackground),oldColor.a);
         var minimum=vec4f(1e30); var maximum=vec4f(-1e30);
         for(var y=-1;y<=1;y++) { for(var x=-1;x<=1;x++) {
           let c=loadCurrent(q+vec2i(x,y)); let v=vec4f(toYCoCg(c.rgb),c.a);

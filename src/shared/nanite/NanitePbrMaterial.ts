@@ -1,4 +1,5 @@
 import { captureResourceFields } from '../data/ResourceRequest.js';
+import type { SvtTailDimension } from '../textures/SvtTypes.js';
 
 /** Maximum PBR materials held in the @group(3) uniform table (256 * 64 B = 16 KiB, zero storage buffers). */
 export const NANITE_PBR_MAX_MATERIALS = 256;
@@ -35,14 +36,20 @@ export interface NaniteSvtControlOptions {
 export interface NaniteSvtMaterialPageTableSnapshot {
   readonly name: string;
   readonly slot: number;
+  readonly virtualDimension?: number;
+  readonly tiles8k?: number;
   readonly tiles4k: number;
   readonly tiles2k: number;
   readonly tiles1k: number;
+  readonly tiles512: number;
+  readonly tiles256?: number;
   readonly gpuVisible: boolean;
   readonly gpuDemandedDimension: number;
   readonly gpuRequiredTexels: number;
-  /** 1024-char 32x32 virtual page map: bits 0..1 = tier (0=512, 1=1K, 2=2K, 3=4K), bit 2 = currently visible. */
+  /** 1024-char 32x32 virtual page map: charCode - 48 => bits 0..2 = tier (0=tail, 1=256, 2=512, 3=1K, 4=2K, 5=4K), bit 3 = visible. */
   readonly grid32: string;
+  /** Optional 4096-char 64x64 8K virtual page map: charCode - 48 => bits 0..2 = tier (0=tail, 1=256, 2=512, 3=1K, 4=2K, 5=4K, 6=8K), bit 3 = visible. */
+  readonly grid64?: string;
 }
 
 export interface NaniteSvtDiagnostics {
@@ -50,6 +57,8 @@ export interface NaniteSvtDiagnostics {
   readonly paused: boolean;
   readonly poolFormat: 'bc7-bc5' | 'rgba8';
   readonly sourceFormat: 'bc7-bc5' | 'rgba8' | 'ntc-decode';
+  readonly virtualDimension?: number;
+  readonly tailDimension?: SvtTailDimension;
   readonly poolSlotsUsed: number;
   readonly poolSlotsAllocated: number;
   readonly poolSlotsMax: number;
@@ -57,9 +66,13 @@ export interface NaniteSvtDiagnostics {
   readonly tailLayers: number;
   readonly hotLockedSlots: number;
   readonly vtMipBias: number;
+  readonly tiles8k?: number;
   readonly tiles4k: number;
   readonly tiles2k: number;
   readonly tiles1k: number;
+  readonly tiles512: number;
+  readonly tiles256?: number;
+  readonly totalVirtualTiles8k?: number;
   readonly totalVirtualTiles4k: number;
   readonly tileRequestCount: number;
   readonly materials: readonly NaniteSvtMaterialPageTableSnapshot[];
@@ -94,6 +107,7 @@ export interface NanitePbrModelDescriptor {
   readonly ntcMode?: NanitePbrNtcMode;
   readonly svtEnabled?: boolean;
   readonly svtHeatmapOverlay?: boolean;
+  readonly svtTailDimension?: SvtTailDimension;
   readonly streaming?: boolean;
   readonly initialMaxDimension?: number;
   readonly targetMaxDimension?: number;
@@ -180,6 +194,7 @@ const descriptorFields = new Set([
   'ntcMode',
   'svtEnabled',
   'svtHeatmapOverlay',
+  'svtTailDimension',
   'streaming',
   'initialMaxDimension',
   'targetMaxDimension',
@@ -313,6 +328,9 @@ export function readNanitePbrDescriptor(value: unknown): NanitePbrModelDescripto
   if (raw.svtHeatmapOverlay !== undefined && typeof raw.svtHeatmapOverlay !== 'boolean') {
     throw new TypeError('nanitePbr.svtHeatmapOverlay must be a boolean.');
   }
+  if (raw.svtTailDimension !== undefined && raw.svtTailDimension !== 128 && raw.svtTailDimension !== 256) {
+    throw new TypeError('nanitePbr.svtTailDimension must be 128 or 256.');
+  }
   if (raw.streaming !== undefined && typeof raw.streaming !== 'boolean') {
     throw new TypeError('nanitePbr.streaming must be a boolean.');
   }
@@ -344,6 +362,9 @@ export function readNanitePbrDescriptor(value: unknown): NanitePbrModelDescripto
     ...(ntcMode === undefined ? {} : { ntcMode }),
     ...(raw.svtEnabled === undefined ? {} : { svtEnabled: raw.svtEnabled }),
     ...(raw.svtHeatmapOverlay === undefined ? {} : { svtHeatmapOverlay: raw.svtHeatmapOverlay }),
+    ...(raw.svtTailDimension === undefined
+      ? {}
+      : { svtTailDimension: raw.svtTailDimension as SvtTailDimension }),
     ...(raw.streaming === undefined ? {} : { streaming: raw.streaming }),
     ...(initialMaxDimension === undefined ? {} : { initialMaxDimension }),
     ...(targetMaxDimension === undefined ? {} : { targetMaxDimension }),

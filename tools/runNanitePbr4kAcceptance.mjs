@@ -14,6 +14,8 @@ const FACTORY_MODEL_DIR = path.join(BENCH_ROOT, 'models', 'modular_factory_facad
 const FACTORY_RESULTS_DIR = path.join(BENCH_ROOT, 'results', 'factory_building_4k');
 const CAMERA_MODEL_DIR = path.join(BENCH_ROOT, 'models', 'Camera_01');
 const CAMERA_RESULTS_DIR = path.join(BENCH_ROOT, 'results', 'model4k_camera01');
+const FORT8K_ROOT = path.join(PROJECT_ROOT, '.tmp', '.build', 'fort8k');
+const FORT8K_ENCODED_DIR = path.join(FORT8K_ROOT, 'encoded');
 
 const ARTIFACT_DIR =
   process.env.MAPZETA_PBR_OUT_DIR ??
@@ -118,16 +120,25 @@ function readDdsMip0Blocks(ddsPath) {
   return { raw: buf.subarray(offset, offset + len), dim: w0 };
 }
 
+const SVT_DDS_CACHE_MAX = 24;
 const svtDdsCache = new Map();
 function getCachedSvtMip(ddsDir, prefix, role, mip) {
   const key = `${ddsDir}|${prefix}|${role}|${mip}`;
   let entry = svtDdsCache.get(key);
-  if (!entry) {
-    const filePath = path.join(ddsDir, `rdo_${prefix}_${role}_m${mip}.dds`);
-    if (!fs.existsSync(filePath)) return undefined;
-    entry = readDdsMip0Blocks(filePath);
+  if (entry !== undefined) {
+    // Refresh LRU order
+    svtDdsCache.delete(key);
     svtDdsCache.set(key, entry);
+    return entry;
   }
+  const filePath = path.join(ddsDir, `rdo_${prefix}_${role}_m${mip}.dds`);
+  if (!fs.existsSync(filePath)) return undefined;
+  entry = readDdsMip0Blocks(filePath);
+  if (svtDdsCache.size >= SVT_DDS_CACHE_MAX) {
+    const oldestKey = svtDdsCache.keys().next().value;
+    if (oldestKey !== undefined) svtDdsCache.delete(oldestKey);
+  }
+  svtDdsCache.set(key, entry);
   return entry;
 }
 
@@ -162,24 +173,32 @@ function buildSvtTilePacket(ddsDir, prefix, mip, tx, ty) {
   return Buffer.concat([tDiff, tArm, tNor]);
 }
 
+const SVT_NTC_CACHE_MAX = 8;
 const svtNtcCache = new Map();
 function getCachedNtcContainer(ntcDir, prefix) {
   const key = `${ntcDir}|${prefix}`;
   let entry = svtNtcCache.get(key);
-  if (entry === undefined) {
-    const filePath = path.join(ntcDir, `${prefix}.ntc`);
-    if (!fs.existsSync(filePath)) return undefined;
-    const buf = fs.readFileSync(filePath);
-    if (buf.byteLength < 40 || buf.readUInt32LE(0) !== 0x5845544e) return undefined;
-    const jsonOffset = Number(buf.readBigUInt64LE(8));
-    const jsonSize = Number(buf.readBigUInt64LE(16));
-    const binaryOffset = Number(buf.readBigUInt64LE(24));
-    let jsonEnd = jsonOffset + jsonSize;
-    while (jsonEnd > jsonOffset && buf[jsonEnd - 1] === 0) jsonEnd--;
-    const doc = JSON.parse(buf.subarray(jsonOffset, jsonEnd).toString('utf8'));
-    entry = { buf, doc, binaryOffset };
+  if (entry !== undefined) {
+    svtNtcCache.delete(key);
     svtNtcCache.set(key, entry);
+    return entry;
   }
+  const filePath = path.join(ntcDir, `${prefix}.ntc`);
+  if (!fs.existsSync(filePath)) return undefined;
+  const buf = fs.readFileSync(filePath);
+  if (buf.byteLength < 40 || buf.readUInt32LE(0) !== 0x5845544e) return undefined;
+  const jsonOffset = Number(buf.readBigUInt64LE(8));
+  const jsonSize = Number(buf.readBigUInt64LE(16));
+  const binaryOffset = Number(buf.readBigUInt64LE(24));
+  let jsonEnd = jsonOffset + jsonSize;
+  while (jsonEnd > jsonOffset && buf[jsonEnd - 1] === 0) jsonEnd--;
+  const doc = JSON.parse(buf.subarray(jsonOffset, jsonEnd).toString('utf8'));
+  entry = { buf, doc, binaryOffset };
+  if (svtNtcCache.size >= SVT_NTC_CACHE_MAX) {
+    const oldestKey = svtNtcCache.keys().next().value;
+    if (oldestKey !== undefined) svtNtcCache.delete(oldestKey);
+  }
+  svtNtcCache.set(key, entry);
   return entry;
 }
 
@@ -270,16 +289,27 @@ function buildSvtNtcTilePacket(ntcDir, prefix, mip, tx, ty) {
 // Persistent lazy Python Pillow worker for on-the-fly 136x136 wrapped WebP SVT tile slicing (4px neighbor border).
 const WEBP_SLICER_PY = `
 import sys, os, io, json, struct
+from collections import OrderedDict
 from PIL import Image
+Image.MAX_IMAGE_PIXELS = None
 
-img_cache = {}
+IMG_CACHE_MAX = 24
+img_cache = OrderedDict()
 def load_img(path):
     im = img_cache.get(path)
-    if im is None:
-        if not os.path.exists(path):
-            return None
-        im = Image.open(path).convert('RGB')
-        img_cache[path] = im
+    if im is not None:
+        img_cache.move_to_end(path)
+        return im
+    if not os.path.exists(path):
+        return None
+    im = Image.open(path).convert('RGB')
+    while len(img_cache) >= IMG_CACHE_MAX:
+        _, evicted = img_cache.popitem(last=False)
+        try:
+            evicted.close()
+        except Exception:
+            pass
+    img_cache[path] = im
     return im
 
 def slice_wrapped_136(im, tx, ty):
@@ -592,18 +622,31 @@ function startAssetServer(port = 0) {
       return;
     }
 
-    if (pathname === '/assets/factory/svt_tile' || pathname === '/assets/camera01/svt_tile') {
+    if (
+      pathname === '/assets/fort8k/svt_tile' ||
+      pathname === '/assets/factory/svt_tile' ||
+      pathname === '/assets/camera01/svt_tile'
+    ) {
       const fmt = reqUrl.searchParams.get('fmt') ?? 'bc';
       const mat = reqUrl.searchParams.get('mat') ?? '';
       const mip = Number(reqUrl.searchParams.get('mip') ?? '0');
       const tx = Number(reqUrl.searchParams.get('tx') ?? '0');
       const ty = Number(reqUrl.searchParams.get('ty') ?? '0');
-      const grid = mip >= 0 && mip <= 2 ? 32 >> mip : 0;
+      const isFort8k = pathname.includes('/fort8k/');
       const isFactory = pathname.includes('/factory/');
-      const ddsDir = isFactory ? path.join(FACTORY_RESULTS_DIR, 'dds') : CAMERA_RESULTS_DIR;
-      const webpDir = isFactory
-        ? path.join(FACTORY_RESULTS_DIR, 'mips')
-        : path.join(CAMERA_RESULTS_DIR, 'mips');
+      const maxMip = isFort8k ? 5 : 4;
+      const baseGrid = isFort8k ? 64 : 32;
+      const grid = mip >= 0 && mip <= maxMip ? baseGrid >> mip : 0;
+      const ddsDir = isFort8k
+        ? path.join(FORT8K_ENCODED_DIR, 'dds')
+        : isFactory
+          ? path.join(FACTORY_RESULTS_DIR, 'dds')
+          : CAMERA_RESULTS_DIR;
+      const webpDir = isFort8k
+        ? path.join(FORT8K_ENCODED_DIR, 'mips')
+        : isFactory
+          ? path.join(FACTORY_RESULTS_DIR, 'mips')
+          : path.join(CAMERA_RESULTS_DIR, 'mips');
       if (
         !/^[a-z0-9_]+$/i.test(mat) ||
         grid <= 0 ||
@@ -619,7 +662,11 @@ function startAssetServer(port = 0) {
         return;
       }
       if (fmt === 'ntc') {
-        const ntcDir = isFactory ? path.join(FACTORY_RESULTS_DIR, 'ntc') : path.join(CAMERA_RESULTS_DIR, 'ntc');
+        const ntcDir = isFort8k
+          ? path.join(FORT8K_ENCODED_DIR, 'ntc')
+          : isFactory
+            ? path.join(FACTORY_RESULTS_DIR, 'ntc')
+            : path.join(CAMERA_RESULTS_DIR, 'ntc');
         const pkt = buildSvtNtcTilePacket(ntcDir, mat, mip, tx, ty);
         if (!pkt) {
           res.writeHead(404);
@@ -677,12 +724,27 @@ function startAssetServer(port = 0) {
       return;
     }
 
-    if (pathname === '/assets/factory/pbr_manifest.json' || pathname === '/assets/camera01/pbr_manifest.json') {
+    if (
+      pathname === '/assets/fort8k/pbr_manifest.json' ||
+      pathname === '/assets/factory/pbr_manifest.json' ||
+      pathname === '/assets/camera01/pbr_manifest.json'
+    ) {
       assetRequests++;
-      const buf = Buffer.from(
-        pathname.includes('/factory/') ? factoryManifestJson : cameraManifestJson,
-        'utf8'
-      );
+      let buf;
+      if (pathname.includes('/fort8k/')) {
+        const manifestPath = path.join(FORT8K_ROOT, 'pbr_manifest.json');
+        if (!fs.existsSync(manifestPath)) {
+          res.writeHead(404);
+          res.end('fort8k pbr_manifest.json not found');
+          return;
+        }
+        buf = fs.readFileSync(manifestPath);
+      } else {
+        buf = Buffer.from(
+          pathname.includes('/factory/') ? factoryManifestJson : cameraManifestJson,
+          'utf8'
+        );
+      }
       assetBytes += buf.byteLength;
       sendBuffer(
         res,
@@ -703,6 +765,21 @@ function startAssetServer(port = 0) {
       filePath = path.join(EXAMPLE_DIR, 'index.html');
     } else if (pathname === '/main.js') {
       filePath = path.join(EXAMPLE_DIR, 'main.js');
+    } else if (pathname.startsWith('/assets/fort8k/dds/')) {
+      isAsset = true;
+      filePath = path.join(FORT8K_ENCODED_DIR, 'dds', path.basename(pathname));
+    } else if (pathname.startsWith('/assets/fort8k/ntc/')) {
+      isAsset = true;
+      filePath = path.join(FORT8K_ENCODED_DIR, 'ntc', path.basename(pathname));
+    } else if (pathname.startsWith('/assets/fort8k/mips/')) {
+      isAsset = true;
+      filePath = path.join(FORT8K_ENCODED_DIR, 'mips', pathname.slice('/assets/fort8k/mips/'.length));
+    } else if (pathname.startsWith('/assets/fort8k/textures/')) {
+      isAsset = true;
+      filePath = path.join(FORT8K_ROOT, 'raw', 'textures', pathname.slice('/assets/fort8k/textures/'.length));
+    } else if (pathname.startsWith('/assets/fort8k/')) {
+      isAsset = true;
+      filePath = path.join(FORT8K_ROOT, pathname.slice('/assets/fort8k/'.length));
     } else if (pathname.startsWith('/assets/factory/dds/')) {
       isAsset = true;
       filePath = path.join(FACTORY_RESULTS_DIR, 'dds', path.basename(pathname));

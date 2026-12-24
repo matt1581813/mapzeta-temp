@@ -9,6 +9,8 @@ const PROJECT_ROOT = process.cwd();
 const DIST_DIR = path.join(PROJECT_ROOT, 'dist');
 const EXAMPLE_DIR = path.join(PROJECT_ROOT, 'examples', 'gltfTextureCodecs');
 const DERIVED_DIR = path.join(PROJECT_ROOT, '.tmp', '.build', 'gltf-codec-assets');
+const FORT8K_DIR = path.join(PROJECT_ROOT, '.tmp', '.build', 'fort8k');
+const FORT8K_ENCODED_DIR = path.join(FORT8K_DIR, 'encoded');
 const BENCH_ROOT = 'D:/3rdParty/texture_codec_bench';
 const FACTORY_MODEL_DIR = path.join(BENCH_ROOT, 'models', 'modular_factory_facade');
 const FACTORY_RESULTS_DIR = path.join(BENCH_ROOT, 'results', 'factory_building_4k');
@@ -117,21 +119,29 @@ function prepareDerivedAssets() {
   const ddsOut = path.join(DERIVED_DIR, 'dds');
   const ddsZstdOut = path.join(DERIVED_DIR, 'dds_zstd');
   const ddsZstd512Out = path.join(DERIVED_DIR, 'dds_zstd_512');
+  const ddsZstd256Out = path.join(DERIVED_DIR, 'dds_zstd_256');
   const ktx2RawOut = path.join(DERIVED_DIR, 'ktx2_raw');
   const ktx2Raw512Out = path.join(DERIVED_DIR, 'ktx2_raw_512');
+  const ktx2Raw256Out = path.join(DERIVED_DIR, 'ktx2_raw_256');
   const ktx2BasisuOut = path.join(DERIVED_DIR, 'ktx2_basisu');
+  const ktx2Basisu256Out = path.join(DERIVED_DIR, 'ktx2_basisu_256');
   const jpegOut = path.join(DERIVED_DIR, 'jpeg_mips');
   const tmpPng = path.join(DERIVED_DIR, 'tmp_png');
+  const tmpPng256 = path.join(DERIVED_DIR, 'tmp_png_256');
   const svtBasisuCacheDir = path.join(DERIVED_DIR, 'svt_basisu_tiles');
   for (const d of [
     ddsOut,
     ddsZstdOut,
     ddsZstd512Out,
+    ddsZstd256Out,
     ktx2RawOut,
     ktx2Raw512Out,
+    ktx2Raw256Out,
     ktx2BasisuOut,
+    ktx2Basisu256Out,
     jpegOut,
     tmpPng,
+    tmpPng256,
     svtBasisuCacheDir,
   ]) {
     fs.mkdirSync(d, { recursive: true });
@@ -145,13 +155,17 @@ function prepareDerivedAssets() {
       const ktxRawFile = path.join(ktx2RawOut, `${mat}_${role}.ktx2`);
       const zst512File = path.join(ddsZstd512Out, `${mat}_${role}.dds.zst`);
       const ktx512File = path.join(ktx2Raw512Out, `${mat}_${role}.ktx2`);
+      const zst256File = path.join(ddsZstd256Out, `${mat}_${role}.dds.zst`);
+      const ktx256File = path.join(ktx2Raw256Out, `${mat}_${role}.ktx2`);
 
       if (
         !fs.existsSync(ddsFile) ||
         !fs.existsSync(zstFile) ||
         !fs.existsSync(ktxRawFile) ||
         !fs.existsSync(zst512File) ||
-        !fs.existsSync(ktx512File)
+        !fs.existsSync(ktx512File) ||
+        !fs.existsSync(zst256File) ||
+        !fs.existsSync(ktx256File)
       ) {
         const mipPayloads1k = [];
         for (let m = 2; m <= 10; m++) {
@@ -165,14 +179,75 @@ function prepareDerivedAssets() {
         );
         fs.writeFileSync(ktxRawFile, buildRawKtx2Zstd(1024, 1024, vkFormat, mipPayloads1k));
 
-        // 512px guaranteed SVT tail (mips 3..10 = 512 -> 4px)
+        // 512px legacy SVT tail (mips 3..10 = 512 -> 4px)
         const mipPayloads512 = mipPayloads1k.slice(1);
-        const tailDds = buildMultiMipDds(512, 512, dxgi, mipPayloads512);
+        const tail512Dds = buildMultiMipDds(512, 512, dxgi, mipPayloads512);
         fs.writeFileSync(
           zst512File,
-          zlib.zstdCompressSync(tailDds, { params: { [zlib.constants.ZSTD_c_compressionLevel]: 6 } })
+          zlib.zstdCompressSync(tail512Dds, { params: { [zlib.constants.ZSTD_c_compressionLevel]: 6 } })
         );
         fs.writeFileSync(ktx512File, buildRawKtx2Zstd(512, 512, vkFormat, mipPayloads512));
+
+        // 256px guaranteed SVT tail (mips 4..10 = 256 -> 4px)
+        const mipPayloads256 = mipPayloads1k.slice(2);
+        const tail256Dds = buildMultiMipDds(256, 256, dxgi, mipPayloads256);
+        fs.writeFileSync(
+          zst256File,
+          zlib.zstdCompressSync(tail256Dds, { params: { [zlib.constants.ZSTD_c_compressionLevel]: 6 } })
+        );
+        fs.writeFileSync(ktx256File, buildRawKtx2Zstd(256, 256, vkFormat, mipPayloads256));
+      }
+    }
+  }
+
+  // Ensure Fort8K 256px SVT tails (.dds.zst / ktx2_raw / ktx2_basisu) exist alongside 512px tails
+  const fortDdsDir = path.join(FORT8K_ENCODED_DIR, 'dds');
+  const fortZstDir = path.join(FORT8K_ENCODED_DIR, 'dds_zstd');
+  const fortKtxRawDir = path.join(FORT8K_ENCODED_DIR, 'ktx2_raw');
+  const fortKtxBasisuDir = path.join(FORT8K_ENCODED_DIR, 'ktx2_basisu');
+  if (fs.existsSync(fortDdsDir)) {
+    for (const mat of ['wall', 'trim', 'plaster']) {
+      for (const { role, dxgi, vkFormat, srgb } of ROLES) {
+        const zst256 = path.join(fortZstDir, `${mat}_${role}_256.dds.zst`);
+        const ktx256 = path.join(fortKtxRawDir, `${mat}_${role}_256.ktx2`);
+        const basisu256 = path.join(fortKtxBasisuDir, `${mat}_${role}_256.ktx2`);
+        if (!fs.existsSync(zst256) || !fs.existsSync(ktx256)) {
+          const mipPayloads256 = [];
+          for (let m = 5; m <= 11; m++) {
+            mipPayloads256.push(
+              readSingleMipDdsRawPayload(path.join(fortDdsDir, `rdo_${mat}_${role}_m${m}.dds`))
+            );
+          }
+          const tail256Dds = buildMultiMipDds(256, 256, dxgi, mipPayloads256);
+          if (!fs.existsSync(zst256)) {
+            fs.writeFileSync(
+              zst256,
+              zlib.zstdCompressSync(tail256Dds, { params: { [zlib.constants.ZSTD_c_compressionLevel]: 6 } })
+            );
+          }
+          if (!fs.existsSync(ktx256)) {
+            fs.writeFileSync(ktx256, buildRawKtx2Zstd(256, 256, vkFormat, mipPayloads256));
+          }
+        }
+        if (!fs.existsSync(basisu256)) {
+          const srcPng = path.join(FORT8K_ENCODED_DIR, 'tmp_png', `${mat}_${role}`, 'mip5.png');
+          if (fs.existsSync(srcPng)) {
+            const isNormal = role === 'nor';
+            const args = [
+              '-ktx2',
+              '-uastc',
+              '-uastc_level',
+              '1',
+              '-mipmap',
+              ...(srgb ? [] : ['-linear']),
+              ...(isNormal ? ['-normal_map', '-separate_rg_to_color_alpha'] : []),
+              '-output_file',
+              basisu256,
+              srcPng,
+            ];
+            execFileSync(BASISU_EXE, args, { stdio: 'ignore' });
+          }
+        }
       }
     }
   }
@@ -181,7 +256,11 @@ function prepareDerivedAssets() {
   const needBasis =
     !fs.existsSync(normalRgMarker) ||
     MATERIALS.some((mat) =>
-      ROLES.some(({ role }) => !fs.existsSync(path.join(ktx2BasisuOut, `${mat}_${role}.ktx2`)))
+      ROLES.some(
+        ({ role }) =>
+          !fs.existsSync(path.join(ktx2BasisuOut, `${mat}_${role}.ktx2`)) ||
+          !fs.existsSync(path.join(ktx2Basisu256Out, `${mat}_${role}.ktx2`))
+      )
     );
   const needJpeg = MATERIALS.some((mat) => !fs.existsSync(path.join(jpegOut, `${mat}_m0.jpg`)));
   if (needBasis || needJpeg) {
@@ -190,6 +269,7 @@ import os
 from PIL import Image
 mips_root = r"${path.join(FACTORY_RESULTS_DIR, 'mips')}"
 tmp_png = r"${tmpPng}"
+tmp_png_256 = r"${tmpPng256}"
 jpeg_out = r"${jpegOut}"
 mats = ${JSON.stringify(MATERIALS)}
 for m in mats:
@@ -198,6 +278,10 @@ for m in mats:
         dst_png = os.path.join(tmp_png, f"{m}_{role}.png")
         if not os.path.exists(dst_png):
             Image.open(src).convert("RGBA").save(dst_png)
+        src256 = os.path.join(mips_root, f"{m}_{role}", "mip4.webp")
+        dst_png256 = os.path.join(tmp_png_256, f"{m}_{role}.png")
+        if not os.path.exists(dst_png256):
+            Image.open(src256).convert("RGBA").save(dst_png256)
     src1k = os.path.join(mips_root, f"{m}_diff", "mip2.webp")
     im = Image.open(src1k).convert("RGB")
     for lvl, dim in enumerate([1024, 512, 256, 128, 64]):
@@ -215,35 +299,55 @@ print("prepared png/jpeg assets")
       for (const { role, srgb } of ROLES) {
         const dst = path.join(ktx2BasisuOut, `${mat}_${role}.ktx2`);
         const isNormal = role === 'nor';
-        if (!isNormal && fs.existsSync(dst)) continue;
-        const srcPng = path.join(tmpPng, `${mat}_${role}.png`);
-        const args = [
-          '-ktx2',
-          '-uastc',
-          '-uastc_level',
-          '1',
-          '-mipmap',
-          ...(srgb ? [] : ['-linear']),
-          ...(isNormal ? ['-normal_map', '-separate_rg_to_color_alpha'] : []),
-          '-output_file',
-          dst,
-          srcPng,
-        ];
-        execFileSync(BASISU_EXE, args, { stdio: 'ignore' });
+        if (isNormal || !fs.existsSync(dst)) {
+          const srcPng = path.join(tmpPng, `${mat}_${role}.png`);
+          const args = [
+            '-ktx2',
+            '-uastc',
+            '-uastc_level',
+            '1',
+            '-mipmap',
+            ...(srgb ? [] : ['-linear']),
+            ...(isNormal ? ['-normal_map', '-separate_rg_to_color_alpha'] : []),
+            '-output_file',
+            dst,
+            srcPng,
+          ];
+          execFileSync(BASISU_EXE, args, { stdio: 'ignore' });
+        }
+        const dst256 = path.join(ktx2Basisu256Out, `${mat}_${role}.ktx2`);
+        if (!fs.existsSync(dst256)) {
+          const srcPng256 = path.join(tmpPng256, `${mat}_${role}.png`);
+          const args256 = [
+            '-ktx2',
+            '-uastc',
+            '-uastc_level',
+            '1',
+            '-mipmap',
+            ...(srgb ? [] : ['-linear']),
+            ...(isNormal ? ['-normal_map', '-separate_rg_to_color_alpha'] : []),
+            '-output_file',
+            dst256,
+            srcPng256,
+          ];
+          execFileSync(BASISU_EXE, args256, { stdio: 'ignore' });
+        }
       }
     }
     fs.writeFileSync(normalRgMarker, 'v2-normal-rg-separate-alpha\n');
   }
 }
 
-// --- On-the-fly 4K 136x136 wrapped-border SVT tile slicers ---
+// --- On-the-fly 4K & 8K 136x136 wrapped-border SVT tile slicers ---
 
 const ddsRawCache = new Map();
-function loadDdsPayloadCached(mat, role, mip) {
-  const key = `${mat}_${role}_m${mip}`;
+function loadDdsPayloadCached(asset, mat, role, mip) {
+  const key = `${asset}_${mat}_${role}_m${mip}`;
   let buf = ddsRawCache.get(key);
   if (!buf) {
-    const filePath = path.join(FACTORY_RESULTS_DIR, 'dds', `rdo_${mat}_${role}_m${mip}.dds`);
+    const ddsDir =
+      asset === 'fort8k' ? path.join(FORT8K_ENCODED_DIR, 'dds') : path.join(FACTORY_RESULTS_DIR, 'dds');
+    const filePath = path.join(ddsDir, `rdo_${mat}_${role}_m${mip}.dds`);
     if (!fs.existsSync(filePath)) return null;
     buf = readSingleMipDdsRawPayload(filePath);
     ddsRawCache.set(key, buf);
@@ -252,10 +356,12 @@ function loadDdsPayloadCached(mat, role, mip) {
 }
 
 // Slice 34x34 BC7/BC5 4x4 blocks (136x136 with wrapped 1-block=4px border) in <0.15ms!
-function sliceWrappedBc136(mat, role, mip, tx, ty) {
-  const src = loadDdsPayloadCached(mat, role, mip);
+function sliceWrappedBc136(asset, mat, role, mip, tx, ty) {
+  const src = loadDdsPayloadCached(asset, mat, role, mip);
   if (!src) return null;
-  const fullDim = 4096 >> mip;
+  const baseDim = asset === 'fort8k' ? 8192 : 4096;
+  const fullDim = baseDim >> mip;
+  if (fullDim < 128) return null;
   const blocksW = fullDim >> 2;
   const out = Buffer.alloc(34 * 34 * 16);
   const bx0 = tx * 32 - 1;
@@ -273,13 +379,13 @@ function sliceWrappedBc136(mat, role, mip, tx, ty) {
 }
 
 const svtEncodedTileCache = new Map();
-function getSvtHardwareTile(kind, mat, role, mip, tx, ty) {
-  const key = `${kind}:${mat}:${role}:${mip}:${tx}:${ty}`;
+function getSvtHardwareTile(asset, kind, mat, role, mip, tx, ty) {
+  const key = `${asset}:${kind}:${mat}:${role}:${mip}:${tx}:${ty}`;
   let cached = svtEncodedTileCache.get(key);
   if (cached) return cached;
   const roleInfo = ROLES.find((r) => r.role === role);
   if (!roleInfo) return null;
-  const raw136 = sliceWrappedBc136(mat, role, mip, tx, ty);
+  const raw136 = sliceWrappedBc136(asset, mat, role, mip, tx, ty);
   if (!raw136) return null;
 
   if (kind === 'dds') {
@@ -292,6 +398,7 @@ function getSvtHardwareTile(kind, mat, role, mip, tx, ty) {
   } else {
     return null;
   }
+  if (svtEncodedTileCache.size > 4096) svtEncodedTileCache.clear();
   svtEncodedTileCache.set(key, cached);
   return cached;
 }
@@ -300,6 +407,7 @@ function getSvtHardwareTile(kind, mat, role, mip, tx, ty) {
 const TILE_SLICER_PY = `
 import sys, os, io, json, struct
 from PIL import Image
+Image.MAX_IMAGE_PIXELS = None
 
 img_cache = {}
 def load_img(path):
@@ -405,25 +513,30 @@ function callPyWorker(req) {
 }
 
 const svtWebpCache = new Map();
-async function getSvtWebpPacket(mat, mip, tx, ty) {
-  const key = `${mat}:${mip}:${tx}:${ty}`;
+async function getSvtWebpPacket(asset, mat, mip, tx, ty) {
+  const key = `${asset}:${mat}:${mip}:${tx}:${ty}`;
   if (svtWebpCache.has(key)) return svtWebpCache.get(key);
+  const webpDir =
+    asset === 'fort8k' ? path.join(FORT8K_ENCODED_DIR, 'mips') : path.join(FACTORY_RESULTS_DIR, 'mips');
   const pkt = await callPyWorker({
     mode: 'webp_pkt',
-    webpDir: path.join(FACTORY_RESULTS_DIR, 'mips'),
+    webpDir,
     mat,
     mip,
     tx,
     ty,
   });
-  if (pkt) svtWebpCache.set(key, pkt);
+  if (pkt) {
+    if (svtWebpCache.size > 4096) svtWebpCache.clear();
+    svtWebpCache.set(key, pkt);
+  }
   return pkt;
 }
 
 const svtBasisuCacheDir = path.join(DERIVED_DIR, 'svt_basisu_tiles');
 const svtBasisuInFlight = new Map();
-async function getSvtBasisuTile(mat, role, mip, tx, ty) {
-  const key = `${mat}_${role}_m${mip}_${tx}_${ty}`;
+async function getSvtBasisuTile(asset, mat, role, mip, tx, ty) {
+  const key = `${asset}_${mat}_${role}_m${mip}_${tx}_${ty}`;
   const dstKtx = path.join(svtBasisuCacheDir, `${key}.ktx2`);
   if (fs.existsSync(dstKtx)) {
     return fs.readFileSync(dstKtx);
@@ -431,11 +544,13 @@ async function getSvtBasisuTile(mat, role, mip, tx, ty) {
   if (svtBasisuInFlight.has(key)) {
     return svtBasisuInFlight.get(key);
   }
+  const webpDir =
+    asset === 'fort8k' ? path.join(FORT8K_ENCODED_DIR, 'mips') : path.join(FACTORY_RESULTS_DIR, 'mips');
   const p = (async () => {
     const tmpPng = path.join(svtBasisuCacheDir, `${key}.png`);
     const ok = await callPyWorker({
       mode: 'png_single',
-      webpDir: path.join(FACTORY_RESULTS_DIR, 'mips'),
+      webpDir,
       mat,
       role,
       mip,
@@ -475,13 +590,14 @@ function createServer() {
       return;
     }
 
-    // Dynamic SVT 4K 136px tile routes
+    // Dynamic SVT 4K (/svt/...) & 8K (/svt8k/...) 136px tile routes
     const hwMatch = cleanUrl.match(
-      /^\/svt\/(dds|dds_zstd|ktx2_raw)\/([a-z0-9_]+)_(diff|arm|nor)_m(\d+)_(\d+)_(\d+)\.(dds|dds\.zst|ktx2)$/
+      /^\/(svt8k|svt)\/(dds|dds_zstd|ktx2_raw)\/([a-z0-9_]+)_(diff|arm|nor)_m(\d+)_(\d+)_(\d+)\.(dds|dds\.zst|ktx2)$/
     );
     if (hwMatch) {
-      const [, kind, mat, role, mipStr, txStr, tyStr] = hwMatch;
-      const buf = getSvtHardwareTile(kind, mat, role, Number(mipStr), Number(txStr), Number(tyStr));
+      const [, prefix, kind, mat, role, mipStr, txStr, tyStr] = hwMatch;
+      const asset = prefix === 'svt8k' ? 'fort8k' : 'factory';
+      const buf = getSvtHardwareTile(asset, kind, mat, role, Number(mipStr), Number(txStr), Number(tyStr));
       if (!buf) {
         res.writeHead(404);
         res.end('SVT tile not found');
@@ -493,11 +609,12 @@ function createServer() {
     }
 
     const basisMatch = cleanUrl.match(
-      /^\/svt\/ktx2_basisu\/([a-z0-9_]+)_(diff|arm|nor)_m(\d+)_(\d+)_(\d+)\.ktx2$/
+      /^\/(svt8k|svt)\/ktx2_basisu\/([a-z0-9_]+)_(diff|arm|nor)_m(\d+)_(\d+)_(\d+)\.ktx2$/
     );
     if (basisMatch) {
-      const [, mat, role, mipStr, txStr, tyStr] = basisMatch;
-      const buf = await getSvtBasisuTile(mat, role, Number(mipStr), Number(txStr), Number(tyStr));
+      const [, prefix, mat, role, mipStr, txStr, tyStr] = basisMatch;
+      const asset = prefix === 'svt8k' ? 'fort8k' : 'factory';
+      const buf = await getSvtBasisuTile(asset, mat, role, Number(mipStr), Number(txStr), Number(tyStr));
       if (!buf) {
         res.writeHead(404);
         res.end('SVT BasisU tile not found');
@@ -508,10 +625,11 @@ function createServer() {
       return;
     }
 
-    const webpMatch = cleanUrl.match(/^\/svt\/webp\/([a-z0-9_]+)_m(\d+)_(\d+)_(\d+)\.wbin$/);
+    const webpMatch = cleanUrl.match(/^\/(svt8k|svt)\/webp\/([a-z0-9_]+)_m(\d+)_(\d+)_(\d+)\.wbin$/);
     if (webpMatch) {
-      const [, mat, mipStr, txStr, tyStr] = webpMatch;
-      const buf = await getSvtWebpPacket(mat, Number(mipStr), Number(txStr), Number(tyStr));
+      const [, prefix, mat, mipStr, txStr, tyStr] = webpMatch;
+      const asset = prefix === 'svt8k' ? 'fort8k' : 'factory';
+      const buf = await getSvtWebpPacket(asset, mat, Number(mipStr), Number(txStr), Number(tyStr));
       if (!buf) {
         res.writeHead(404);
         res.end('SVT WebP tile not found');
@@ -525,6 +643,12 @@ function createServer() {
     let filePath;
     if (cleanUrl === '/' || cleanUrl === '/index.html') {
       filePath = path.join(EXAMPLE_DIR, 'index.html');
+    } else if (cleanUrl.startsWith('/assets/fort8k/encoded/')) {
+      filePath = path.join(FORT8K_ENCODED_DIR, cleanUrl.slice('/assets/fort8k/encoded/'.length));
+    } else if (cleanUrl.startsWith('/assets/fort8k/textures/')) {
+      filePath = path.join(FORT8K_DIR, 'raw', 'textures', cleanUrl.slice('/assets/fort8k/textures/'.length));
+    } else if (cleanUrl.startsWith('/assets/fort8k/')) {
+      filePath = path.join(FORT8K_DIR, cleanUrl.slice('/assets/fort8k/'.length));
     } else if (cleanUrl.startsWith('/assets/factory/mips/')) {
       filePath = path.join(FACTORY_RESULTS_DIR, 'mips', cleanUrl.slice('/assets/factory/mips/'.length));
     } else if (cleanUrl.startsWith('/assets/factory/ntc/')) {
@@ -597,13 +721,31 @@ if (!serveOnly) {
     { mode: 'jpeg-block', expectProgressive: true, shot: 'gltf_svt_jpeg_stream.png' },
   ];
 
-  const results = { whole: [], svt: [] };
+  const testFort8k = process.argv.includes('--fort8k');
+  const results = { asset: testFort8k ? 'fort8k' : 'factory', whole: [], svt: [] };
   try {
-    await page.goto(`${baseUrl}?noAutoLoad=1`, { waitUntil: 'domcontentloaded' });
+    await page.goto(`${baseUrl}?asset=${testFort8k ? 'fort8k' : 'factory'}&noAutoLoad=1`, {
+      waitUntil: 'domcontentloaded',
+    });
     await page.waitForFunction(() => Boolean(window.__gltfCodecHarness), { timeout: 20000 });
 
-    // 1. Verify all 8 whole-mip ordinary glTF modes
-    for (const item of wholeModes) {
+    const checkMat = (diag) =>
+      testFort8k
+        ? diag.materials.find((x) => x.name.includes('wall_1'))
+        : diag.materials.find((x) => x.name.includes('brick') && !x.name.includes('doors'));
+
+    // 1. Verify whole-mip ordinary glTF modes
+    const activeWholeModes = testFort8k
+      ? [
+          { mode: 'dds-zstd', expectAlbedo: 'bc7-rgba-unorm-srgb' },
+          { mode: 'ktx2-raw', expectAlbedo: 'bc7-rgba-unorm-srgb' },
+          { mode: 'ktx2-basisu', expectAlbedo: 'bc7-rgba-unorm-srgb' },
+          { mode: 'ntc-sample', expectAlbedo: 'ntc-int8-mlp' },
+          { mode: 'jpeg-block', expectAlbedo: 'jpeg-mcu-cache' },
+        ]
+      : wholeModes;
+
+    for (const item of activeWholeModes) {
       const info = await page.evaluate(async (m) => {
         const res = await window.__gltfCodecHarness.loadMode(m, false);
         for (let i = 0; i < 12; i++) await new Promise((r) => requestAnimationFrame(r));
@@ -611,61 +753,93 @@ if (!serveOnly) {
         return { elapsedMs: res.elapsedMs, diag };
       }, item.mode);
 
-      const brick = info.diag.materials.find((x) => x.name.includes('brick') && !x.name.includes('doors'));
-      if (!brick || brick.albedoFormat !== item.expectAlbedo) {
-        throw new Error(`Whole mode ${item.mode}: expected ${item.expectAlbedo}, got ${brick?.albedoFormat}`);
+      const sampleMat = checkMat(info.diag);
+      if (!sampleMat || sampleMat.albedoFormat !== item.expectAlbedo) {
+        throw new Error(
+          `Whole mode ${item.mode}: expected ${item.expectAlbedo}, got ${sampleMat?.albedoFormat}`
+        );
       }
       results.whole.push({
         mode: item.mode,
         elapsedMs: info.elapsedMs,
-        albedoFormat: brick.albedoFormat,
+        width: sampleMat.width,
+        albedoFormat: sampleMat.albedoFormat,
         totalGpuMiB: Number((info.diag.totalGpuBytes / 1048576).toFixed(1)),
       });
     }
 
-    // 2. Verify all 5 SVT virtual-texture ordinary glTF modes at close-up 4K pose!
-    await page.evaluate(() => window.__gltfCodecHarness.setPose('close'));
-    for (const item of svtModes) {
-      const info = await page.evaluate(async (m) => {
-        const res = await window.__gltfCodecHarness.loadMode(m, true);
-        // Wait for 8-frame feedback cycles + 4K/2K tile downloads + progressive upgrades to settle
+    // 2. Verify SVT virtual-texture ordinary glTF modes!
+    if (testFort8k) {
+      // Hero overview shot first with SVT 8K BC7+BC5
+      await page.evaluate(() => window.__gltfCodecHarness.setPose('hero'));
+      await page.evaluate(async () => {
+        const res = await window.__gltfCodecHarness.loadMode('dds-zstd', true);
         const start = performance.now();
-        let diag = res.diag;
-        while (performance.now() - start < 5500) {
+        while (performance.now() - start < 3500) {
           for (let i = 0; i < 10; i++) await new Promise((r) => requestAnimationFrame(r));
-          diag = await window.__gltfCodecHarness.refreshDiagnostics(res.elapsedMs);
-          if (m === 'jpeg-block') {
-            const b = diag?.materials?.find((x) => x.name.includes('brick') && !x.name.includes('doors'));
-            if (b && b.width >= 1024 && b.mipCount >= 5) {
+          const d = await window.__gltfCodecHarness.refreshDiagnostics(res.elapsedMs);
+          if (d?.svt && d.svt.poolSlotsUsed >= 20) break;
+        }
+      });
+      await page.screenshot({ path: path.join(ARTIFACT_DIR, 'fort8k_gltf_hero.png') });
+    }
+
+    await page.evaluate((poseId) => window.__gltfCodecHarness.setPose(poseId), testFort8k ? 'plaster8k' : 'close');
+    const activeSvtModes = testFort8k
+      ? [
+          { mode: 'dds-zstd', expectPool: 'bc7-bc5', shot: 'fort8k_gltf_svt_dds_zstd.png' },
+          { mode: 'ktx2-raw', expectPool: 'bc7-bc5' },
+          { mode: 'ktx2-basisu', expectPool: 'bc7-bc5', shot: 'fort8k_gltf_svt_ktx2_basisu.png' },
+          { mode: 'image', expectPool: 'rgba8', shot: 'fort8k_gltf_svt_webp.png' },
+          { mode: 'jpeg-block', expectProgressive: true },
+        ]
+      : svtModes;
+
+    for (const item of activeSvtModes) {
+      const info = await page.evaluate(
+        async ({ m, isFort }) => {
+          const res = await window.__gltfCodecHarness.loadMode(m, true);
+          const start = performance.now();
+          let diag = res.diag;
+          while (performance.now() - start < 6500) {
+            for (let i = 0; i < 10; i++) await new Promise((r) => requestAnimationFrame(r));
+            diag = await window.__gltfCodecHarness.refreshDiagnostics(res.elapsedMs);
+            if (m === 'jpeg-block') {
+              const b = diag?.materials?.find((x) =>
+                isFort ? x.name.includes('wall_1') : x.name.includes('brick') && !x.name.includes('doors')
+              );
+              if (b && b.width >= 1024 && b.mipCount >= 5) {
+                for (let i = 0; i < 15; i++) await new Promise((r) => requestAnimationFrame(r));
+                diag = await window.__gltfCodecHarness.refreshDiagnostics(res.elapsedMs);
+                break;
+              }
+            } else if (
+              diag?.svt &&
+              diag.svt.poolSlotsUsed >= 24 &&
+              (isFort ? diag.svt.tiles8k >= 4 : diag.svt.tiles4k + diag.svt.tiles2k >= 8)
+            ) {
               for (let i = 0; i < 20; i++) await new Promise((r) => requestAnimationFrame(r));
               diag = await window.__gltfCodecHarness.refreshDiagnostics(res.elapsedMs);
               break;
             }
-          } else if (
-            diag?.svt &&
-            diag.svt.poolSlotsUsed >= 24 &&
-            diag.svt.tiles4k + diag.svt.tiles2k >= 8
-          ) {
-            for (let i = 0; i < 16; i++) await new Promise((r) => requestAnimationFrame(r));
-            diag = await window.__gltfCodecHarness.refreshDiagnostics(res.elapsedMs);
-            break;
           }
-        }
-        return { elapsedMs: res.elapsedMs, diag };
-      }, item.mode);
+          return { elapsedMs: res.elapsedMs, diag };
+        },
+        { m: item.mode, isFort: testFort8k }
+      );
 
       if (item.expectProgressive) {
-        const brick = info.diag.materials.find((x) => x.name.includes('brick') && !x.name.includes('doors'));
-        if (!brick || brick.albedoFormat !== 'jpeg-mcu-stream' || brick.width < 1024) {
+        const sampleMat = checkMat(info.diag);
+        if (!sampleMat || sampleMat.albedoFormat !== 'jpeg-mcu-stream' || sampleMat.width < 1024) {
           throw new Error(
-            `SVT jpeg-block progressive failed: format=${brick?.albedoFormat} width=${brick?.width}`
+            `SVT jpeg-block progressive failed: format=${sampleMat?.albedoFormat} width=${sampleMat?.width}`
           );
         }
         results.svt.push({
           mode: 'svt:jpeg-block',
           firstPaintMs: info.elapsedMs,
-          finalWidth: brick.width,
-          finalMips: brick.mipCount,
+          finalWidth: sampleMat.width,
+          finalMips: sampleMat.mipCount,
           totalGpuMiB: Number((info.diag.totalGpuBytes / 1048576).toFixed(1)),
         });
       } else {
@@ -678,12 +852,16 @@ if (!serveOnly) {
         results.svt.push({
           mode: `svt:${item.mode}`,
           firstPaintMs: info.elapsedMs,
+          virtualDimension: s.virtualDimension,
+          tailDimension: s.tailDimension,
           poolFormat: s.poolFormat,
           poolSlotsUsed: s.poolSlotsUsed,
           poolSlotsAllocated: s.poolSlotsAllocated,
+          tiles8k: s.tiles8k ?? 0,
           tiles4k: s.tiles4k,
           tiles2k: s.tiles2k,
           tiles1k: s.tiles1k,
+          tiles512: s.tiles512,
           tileUploads: s.tileUploads,
           totalGpuMiB: Number((info.diag.totalGpuBytes / 1048576).toFixed(1)),
         });

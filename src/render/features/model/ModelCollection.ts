@@ -730,7 +730,7 @@ export class ModelCollection implements SceneGeometryWork {
       this._oitActive = true;
     }
     if (this._gltfPbrRuntime?.hasActiveDraws) {
-      this._gltfPbrRuntime.prepareFrame(view, this._colorScale, this._temporal);
+      this._gltfPbrRuntime.prepareFrame(view, this._colorScale, this._temporal, camera.frameView);
     }
     if (this._fractureRuntime.hasActiveFractures) {
       this._fractureRuntime.prepareFrame(view, this._colorScale, this._temporal);
@@ -853,7 +853,9 @@ export class ModelCollection implements SceneGeometryWork {
     // Unified Nanite encodes exact per-pixel motion vectors for opaque transforms (drawTemporalCluster)
     // and per-feature negative Reverse-Z depth flags for moving glass (collectNaniteCluster), so only
     // non-Nanite glTF dynamic transforms need to force whole-screen non-stationary TAA.
-    return this._gltfTransformMoved || this._gltfStyleMutated;
+    return (
+      this._gltfTransformMoved || this._gltfStyleMutated || this._gltfPbrRuntime?.hasDynamicMotion === true
+    );
   }
   get depthContentRevision(): number {
     return this._drawsRevision + (this.clusterOcclusionRevision ?? 0);
@@ -1867,6 +1869,7 @@ export class ModelCollection implements SceneGeometryWork {
     this.primitiveOccluder = undefined;
     this._temporalOwners.clear();
     this._temporal = undefined;
+    this._loader.destroy();
     this._sources.destroy();
     this._program?.destroy();
     this._viewUniforms?.destroy();

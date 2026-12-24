@@ -1,6 +1,7 @@
-// Deferred 8x8 tile UE5-style 4K Local Tile Streaming Virtual Texture (SVT) resolve from r32uint VisBuffer.
+// Deferred 8x8 tile UE5-style 8K/4K Local Tile Streaming Virtual Texture (SVT) resolve from r32uint VisBuffer.
 // Prepended with translateHighLowRelativeToEye.wgsl, common/naniteClusterAbi.wgsl, common/naniteArchLighting.wgsl,
-// common/naniteBarycentrics.wgsl, common/nanitePbrLighting.wgsl, naniteVisDecode.wgsl, and naniteFeatureStyle.wgsl.
+// common/naniteBarycentrics.wgsl, shaderLibrary/pbrLighting.wgsl, naniteVisDecode.wgsl, naniteFeatureStyle.wgsl,
+// and shaderLibrary/svtSampling.wgsl.
 // Strictly stays at 8/8 fragment storage buffers (group 0: 4, group 1: 3, group 2: 1; group 3 uses 0 storage buffers!).
 
 struct VisResolveFrame {
@@ -26,17 +27,13 @@ struct NaniteSvtMaterialRecord {
 }
 
 struct NaniteSvtUniforms {
-  // x: heatmapOverlay (0/1), y: frameSerial, z: activeMatCount, w: unused
+  // x: heatmapOverlay (0/1), y: frameSerial, z: activeMatCount, w: maxPtMip (4=512 w/ 256 tail, 5=256 w/ 128 tail)
   debugFlags: vec4u,
-  // x: vtMipBias (UE GlobalVirtualTextureMipBias >=0.0), y: atlasDim (3264), z: virtualDim (4096), w: maxAnisoLog2 (2.0 = 4x)
+  // x: vtMipBias (UE GlobalVirtualTextureMipBias >=0.0), y: atlasDim (3264), z: virtualDim (8192), w: maxAnisoLog2 (2.0 = 4x)
   vtParams: vec4f,
   materials: array<NaniteSvtMaterialRecord, 256>,
 }
 
-const NANITE_SVT_FLAG_READY: u32 = 1u;
-const NANITE_SVT_FLAG_HAS_SVT: u32 = 2u;
-const NANITE_SVT_FLAG_BC5_NORMAL: u32 = 8u;
-const NANITE_SVT_FLAG_DOUBLE_SIDED: u32 = 16u;
 const NANITE_SVT_FLAG_NTC_OWNED: u32 = 32u;
 
 @group(0) @binding(0) var<uniform> vf: VisResolveFrame;
@@ -63,23 +60,6 @@ struct ResolveSvtTemporalOutput {
   @location(0) color: vec4f,
   @location(1) motion: vec2f,
   @location(2) surface: vec2f,
-}
-
-fn svtResolveMipLevelAniso2D(dUVdx: vec2f, dUVdy: vec2f, vDim: f32, maxAnisoLog2: f32) -> f32 {
-  let gx = dUVdx * vDim;
-  let gy = dUVdy * vDim;
-  let px = max(dot(gx, gx), 1e-12);
-  let py = max(dot(gy, gy), 1e-12);
-  let minLevel = 0.5 * log2(min(px, py));
-  let maxLevel = 0.5 * log2(max(px, py));
-  let anisoBias = min(maxLevel - minLevel, maxAnisoLog2);
-  return maxLevel - anisoBias;
-}
-
-fn svtResolveInterleavedGradientNoise(pixelPos: vec2f, frameMod8: f32) -> f32 {
-  let uv = pixelPos + frameMod8 * (vec2f(47.0, 17.0) * 0.695);
-  let magic = vec3f(0.06711056, 0.00583715, 52.9829189);
-  return fract(magic.z * fract(dot(uv, magic.xy)));
 }
 
 fn transformLocalNormalToWorldSvt(
@@ -142,7 +122,7 @@ fn shouldResolveSvtPixel(instInfoZ: u32, resolveFlags: u32) -> bool {
   }
   let matSlot = min((instInfoZ >> 16u) & 0xffffu, 255u);
   let flags = svtUniforms.materials[matSlot].svtMeta.z;
-  if ((flags & NANITE_SVT_FLAG_HAS_SVT) != 0u) {
+  if ((flags & SVT_LIB_FLAG_HAS_SVT) != 0u) {
     return true;
   }
   if ((resolveFlags & 2u) != 0u) {
@@ -253,7 +233,7 @@ fn evaluateVisSvtPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisSvtPixel 
   let matSlot = min((inst.info.z >> 16u) & 0xffffu, 255u);
   let mat = svtUniforms.materials[matSlot];
   let flags = mat.svtMeta.z;
-  if ((inst.info.z & NANITE_INST_FLAG_PBR_MATERIAL) != 0u && (flags & NANITE_SVT_FLAG_HAS_SVT) != 0u) {
+  if ((inst.info.z & NANITE_INST_FLAG_PBR_MATERIAL) != 0u && (flags & SVT_LIB_FLAG_HAS_SVT) != 0u) {
 
     let col0 = (vf.invCurrRelativeVP * currMat[0]).xyz;
     let col1 = (vf.invCurrRelativeVP * currMat[1]).xyz;
@@ -279,7 +259,7 @@ fn evaluateVisSvtPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisSvtPixel 
     worldN = select(fallbackWorldN, worldN * inverseSqrt(wnLenSq), wnLenSq > 1e-12);
     var dGeoNdx = worldNDual.ddx;
     var dGeoNdy = worldNDual.ddy;
-    if ((flags & NANITE_SVT_FLAG_DOUBLE_SIDED) != 0u && dot(worldN, viewDir) < 0.0) {
+    if ((flags & SVT_LIB_FLAG_DOUBLE_SIDED) != 0u && dot(worldN, viewDir) < 0.0) {
       worldN = -worldN;
       dGeoNdx = -dGeoNdx;
       dGeoNdy = -dGeoNdy;
@@ -291,10 +271,11 @@ fn evaluateVisSvtPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisSvtPixel 
     var metal = clamp(mat.pbrFactors.y, 0.0, 1.0);
     var shadingN = worldN;
     var normalMinification = 0.0;
-    var activeMip = 3u;
+    let maxPtMip = select(4u, min(svtUniforms.debugFlags.w, 5u), svtUniforms.debugFlags.w >= 3u);
+    var activePtMip = 6u;
     var borderDist = 1.0;
 
-    if ((flags & NANITE_SVT_FLAG_READY) != 0u) {
+    if ((flags & SVT_LIB_FLAG_READY) != 0u) {
       let rawUv0 = readLocalUv3(localBank, rec.chunkWordOffset, hdr0, tri.x);
       let rawUv1 = readLocalUv3(localBank, rec.chunkWordOffset, hdr0, tri.y);
       let rawUv2 = readLocalUv3(localBank, rec.chunkWordOffset, hdr0, tri.z);
@@ -303,54 +284,55 @@ fn evaluateVisSvtPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisSvtPixel 
       let uv2 = rawUv2 * mat.uvScaleOffset.xy + mat.uvScaleOffset.zw;
       let uvDual = interpolateNaniteVec2(uv0, uv1, uv2, bary);
       let tailLayer = i32(mat.svtMeta.x);
+      let matVirtualDim = select(4096u, mat.svtMeta.w, mat.svtMeta.w >= 4096u);
+      var albS = vec4f(1.0);
+      var armS = vec4f(1.0, 1.0, 0.0, 1.0);
+      var norS = vec4f(0.5, 0.5, 1.0, 1.0);
+      var sampledPhys = false;
 
-      // Guaranteed 512px BC7+BC5 resident tail fallback (0 white model, 0 black holes).
-      var albS = textureSampleGrad(svtTailAlbedo, svtTailSampler, uvDual.value, tailLayer, uvDual.ddx, uvDual.ddy);
-      var armS = textureSampleGrad(svtTailArm, svtTailSampler, uvDual.value, tailLayer, uvDual.ddx, uvDual.ddy);
-      var norS = textureSampleGrad(svtTailNormal, svtTailSampler, uvDual.value, tailLayer, uvDual.ddx, uvDual.ddy);
-
-      if ((flags & NANITE_SVT_FLAG_HAS_SVT) != 0u) {
-        let vDim = svtUniforms.vtParams.z;
+      if ((flags & SVT_LIB_FLAG_HAS_SVT) != 0u) {
+        if ((svtUniforms.debugFlags.x & 2u) != 0u) {
+          styleDirty = true;
+        }
+        let minPtMip = select(1u, 0u, matVirtualDim >= 8192u);
         let maxAnisoLog2 = svtUniforms.vtParams.w;
-        let computedLevel = svtResolveMipLevelAniso2D(uvDual.ddx, uvDual.ddy, vDim, maxAnisoLog2);
-        let noise = svtResolveInterleavedGradientNoise(pos.xy, f32(svtUniforms.debugFlags.y & 7u));
-        let lod4k = max(0.0, computedLevel + svtUniforms.vtParams.x + noise);
-        let desiredMip = u32(clamp(floor(lod4k), 0.0, 10.0));
+        let computedLevel8k = svtLibMipLevelAniso2D(uvDual.ddx, uvDual.ddy, 8192.0, maxAnisoLog2);
+        let noise = svtLibInterleavedGradientNoise(pos.xy, f32(svtUniforms.debugFlags.y & 7u));
+        // Narrow-band stochastic trilinear (0.30 width around 0.50): deterministic across 70% of each mip band
+        // to eliminate static TAA shimmer/lag while softening hard seams at mip boundaries.
+        let narrowNoise = (noise - 0.5) * 0.30 + 0.5;
+        let lod8k = max(f32(minPtMip), computedLevel8k + svtUniforms.vtParams.x + narrowNoise);
+        let desiredPtMip = u32(clamp(floor(lod8k), f32(minPtMip), 10.0));
 
-        if (desiredMip <= 2u) {
+        if (desiredPtMip <= maxPtMip) {
           let uvWrap = fract(uvDual.value);
-          let ptGrid = 32u >> desiredMip;
+          let ptGrid = 64u >> desiredPtMip;
           let ptX = min(i32(uvWrap.x * f32(ptGrid)), i32(ptGrid) - 1);
           let ptY = min(i32(uvWrap.y * f32(ptGrid)), i32(ptGrid) - 1);
           let svtIdx = i32(mat.svtMeta.y);
-          let ptEntry = textureLoad(svtPageTable, vec2i(ptX, ptY), svtIdx, i32(desiredMip)).x;
-          let resMip = (ptEntry >> 16u) & 0xfu;
+          let ptEntry = textureLoad(svtPageTable, vec2i(ptX, ptY), svtIdx, i32(desiredPtMip)).x;
+          let resPtMip = (ptEntry >> 16u) & 0xfu;
 
-          if (resMip <= 2u) {
-            let slotX = ptEntry & 0xffu;
-            let slotY = (ptEntry >> 8u) & 0xffu;
-            let grid = f32(32u >> resMip);
-            let localUv = fract(uvWrap * grid);
-            let aDim = svtUniforms.vtParams.y;
-            let atlasPx = vec2f(f32(slotX * 136u + 4u), f32(slotY * 136u + 4u)) + localUv * 128.0;
-            let physUv = atlasPx / aDim;
-            let gradScale = (grid * 128.0) / aDim;
-            // Clamp hardware filter footprint inside the 4px neighbor border.
-            let maxGrad = 3.5 / aDim;
-            let rawDx = uvDual.ddx * gradScale;
-            let rawDy = uvDual.ddy * gradScale;
-            let lenDx = length(rawDx);
-            let lenDy = length(rawDy);
-            let pDx = select(rawDx, rawDx * (maxGrad / lenDx), lenDx > maxGrad);
-            let pDy = select(rawDy, rawDy * (maxGrad / lenDy), lenDy > maxGrad);
-
-            albS = textureSampleGrad(svtPhysAlbedo, svtPhysSampler, physUv, pDx, pDy);
-            armS = textureSampleGrad(svtPhysArm, svtPhysSampler, physUv, pDx, pDy);
-            norS = textureSampleGrad(svtPhysNormal, svtPhysSampler, physUv, pDx, pDy);
-            activeMip = resMip;
-            borderDist = min(min(localUv.x, 1.0 - localUv.x), min(localUv.y, 1.0 - localUv.y));
+          if (resPtMip <= maxPtMip) {
+            if ((ptEntry & 0x00100000u) != 0u) {
+              styleDirty = true;
+            }
+            let phys = svtLibResolvePhysCoords(ptEntry, uvWrap, uvDual.ddx, uvDual.ddy, svtUniforms.vtParams.y);
+            albS = textureSampleGrad(svtPhysAlbedo, svtPhysSampler, phys.physUv, phys.pDx, phys.pDy);
+            armS = textureSampleGrad(svtPhysArm, svtPhysSampler, phys.physUv, phys.pDx, phys.pDy);
+            norS = textureSampleGrad(svtPhysNormal, svtPhysSampler, phys.physUv, phys.pDx, phys.pDy);
+            activePtMip = phys.resPtMip;
+            borderDist = phys.borderDist;
+            sampledPhys = true;
           }
         }
+      }
+
+      if (!sampledPhys) {
+        // Guaranteed resident tail fallback (256px default or 128px dense mode; 0 white model, 0 black holes).
+        albS = textureSampleGrad(svtTailAlbedo, svtTailSampler, uvDual.value, tailLayer, uvDual.ddx, uvDual.ddy);
+        armS = textureSampleGrad(svtTailArm, svtTailSampler, uvDual.value, tailLayer, uvDual.ddx, uvDual.ddy);
+        norS = textureSampleGrad(svtTailNormal, svtTailSampler, uvDual.value, tailLayer, uvDual.ddx, uvDual.ddy);
       }
 
       albedo *= albS.rgb;
@@ -363,7 +345,7 @@ fn evaluateVisSvtPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisSvtPixel 
       let mapN = select(
         normalize(norS.xyz * 2.0 - 1.0),
         vec3f(nx, ny, sqrt(max(0.0, 1.0 - nx * nx - ny * ny))),
-        (flags & NANITE_SVT_FLAG_BC5_NORMAL) != 0u
+        (flags & SVT_LIB_FLAG_BC5_NORMAL) != 0u
       );
       shadingN = perturbNormalImplicitTangent(
         worldN,
@@ -377,7 +359,7 @@ fn evaluateVisSvtPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisSvtPixel 
       if (ndv < 0.05) {
         shadingN = normalize(shadingN + viewDir * (0.05 - ndv));
       }
-      let uvFootprint = max(length(uvDual.ddx), length(uvDual.ddy)) * 2048.0;
+      let uvFootprint = max(length(uvDual.ddx), length(uvDual.ddy)) * (f32(matVirtualDim) * 0.5);
       normalMinification = max(log2(max(uvFootprint, 1.0)), 0.0);
     }
 
@@ -395,17 +377,8 @@ fn evaluateVisSvtPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisSvtPixel 
       vf.options.z
     );
 
-    // Optional 3D SVT Tile Heatmap Border Overlay (Green=4K, Amber=2K, Blue=1K, unbordered=512 fallback).
-    if ((svtUniforms.debugFlags.x & 1u) != 0u && activeMip <= 2u) {
-      var tint = vec3f(0.025, 0.62, 0.14); // Mip 0 (4K) = vivid green (linear)
-      if (activeMip == 1u) {
-        tint = vec3f(0.92, 0.36, 0.008); // Mip 1 (2K) = vivid amber (linear)
-      } else if (activeMip == 2u) {
-        tint = vec3f(0.04, 0.24, 0.94); // Mip 2 (1K) = vivid blue (linear)
-      }
-      let isGridLine = borderDist < 0.024;
-      let blend = select(0.14, 0.85, isGridLine);
-      litRgb = mix(litRgb, tint * max(vf.options.z, 0.5), blend);
+    if ((svtUniforms.debugFlags.x & 1u) != 0u) {
+      litRgb = svtLibApplyHeatmapOverlay(litRgb, activePtMip, maxPtMip, borderDist, vf.options.z);
     }
 
     shadedColor = vec4f(litRgb, mat.baseColorFactor.a * inst.color.a);

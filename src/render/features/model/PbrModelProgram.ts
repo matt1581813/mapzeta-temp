@@ -9,6 +9,7 @@ import pbrLightingCode from '../../gpu/shaderLibrary/pbrLighting.wgsl';
 import ntcInferenceCode from '../../gpu/shaderLibrary/ntcInference.wgsl';
 import svtSamplingCode from '../../gpu/shaderLibrary/svtSampling.wgsl';
 import vertexCode from './shaders/pbrModelVertex.wgsl';
+import temporalOutputCode from './shaders/pbrModelTemporalOutput.wgsl';
 import fragmentStandardCode from './shaders/pbrModelFragment.wgsl';
 import fragmentNtcCode from './shaders/pbrModelNtcFragment.wgsl';
 import fragmentSvtCode from './shaders/pbrModelSvtFragment.wgsl';
@@ -22,6 +23,8 @@ export const PBR_MODEL_FLAG_HAS_NORMAL = 4;
 export const PBR_MODEL_FLAG_NORMAL_BC5 = 8;
 export const PBR_MODEL_FLAG_ARM_BC4 = 16;
 export const PBR_MODEL_FLAG_DOUBLE_SIDED = 32;
+export const PBR_MODEL_FLAG_PREV_VALID = 64;
+export const PBR_MODEL_FLAG_STATIONARY = 128;
 
 const STAGE_VERTEX = 1;
 const STAGE_FRAGMENT = 2;
@@ -182,7 +185,7 @@ export class PbrModelProgram {
         id: shaderId,
         stage: 'fragment',
         entryPoints: [entryNormal, entryTemporal],
-        code: fragmentCode,
+        code: `${temporalOutputCode}\n${fragmentCode}`,
       }),
     });
     this._ownedModules.push(fragmentModule);

@@ -6,11 +6,11 @@
 
 - 轨道数值、历元、Cartesian3/Matrix4、地理转换、模型放置及CPU空间查询使用JavaScript Number/Float64，与固定Cesium计算依赖保持一致。不能把GPU的Float32/high-low近似值回写为CPU权威坐标。
 - 经纬度采用既有角度入口；Cartographic为弧度；WebMercator XY为米，Z保持椭球高度。两种入口都先得到双精度ECEF/ENU，不改变已有高度语义。
-- high/low只属于GPU呈现编码。按Cesium65536固定点拆分，每个分量保留high和low。GPU先算`positionHigh-cameraHigh`、`positionLow-cameraLow`，再相加；禁止先把两半还原成一个大Float32世界坐标再减相机。
+- high/low只属于GPU呈现编码。2026-12-23起由原Cesium 65536固定点拆分升级为IEEE-754双单精度48-bit拆分（`high = Math.fround(v)`、`low = v - high`），每个分量仍保留high和low，UBO布局不变。GPU先算`positionHigh-cameraHigh`、`positionLow-cameraLow`，再相加；禁止先把两半还原成一个大Float32世界坐标再减相机。
 - 地形、fill及影像保留原本的局部RTC顶点，加上high/low地理anchor；这是原Cesium地球顶点路径的组合，并非用RTC代替high/low。模型把本地线性变换与世界平移分离，世界平移与相机同样按high/low相减。
 - Camera只在位置版本实际改变时更新保留的两组向量；anchor只在地形发布或模型变换时更新。稳定帧不重建数组、快照、字符串，不重复入口校验，不增加pass/RPC/提交。
 
-原`EncodedCartesian3`的low本身也是Float32，因此不能宣称任意世界位置都有固定0.1mm精度。原数据对照显示WGS84某点1cm差量的表示误差约0.234mm，1mm差量约0.953mm；在固定点边界附近1mm差量误差约2nm。GPU精度门禁按原Cesium可表示精度和真实像素设定；CPU轨道计算保持双精度，不受该GPU误差量化。
+原Cesium 65536固定点拆分会把高达`65,536 m`的余量留给Float32的`low`分量（地表处约31-bit有效精度，北京CBD处Y轴量化步长约`3.91 mm`，近距`1–2 m`推拉可见阶梯抖动）。升级为`Math.fround` 48-bit拆分后，`low`分量幅度被压在`0.5 ULP_f32(high)`以内（WGS84地表`low`量化步长约`15–30 nm`，GEO轨道约`0.12 μm`），且由Sterbenz引理保证邻近点`positionHigh - cameraHigh`无舍入误差；CPU轨道计算仍保持双精度，不回写GPU编码值。
 
 ## 参考系与时间
 
@@ -29,7 +29,7 @@ Shader中的UE颜色LUT `log2`编码、mipmap层数或CPU EV换算不属于log�
 
 ## 当前实现与验证
 
-CPU编码：`src/render/gpu/coordinates/encodePositionHighLow.ts`，逐值对照固定core原`EncodedCartesian3`；公共入口已准入的数据在内部不重复Check。共用GPU相减：`src/render/gpu/shaderLibrary/translateHighLowRelativeToEye.wgsl`。Camera通过真实FrameView借出高低位，Globe/fill/imagery与模型使用各自保留的UBO。
+CPU编码：`src/render/gpu/coordinates/encodePositionHighLow.ts`，采用IEEE-754 `Math.fround` 48-bit拆分（`high = Math.fround(v)`、`low = v - high`）；公共入口已准入的数据在内部不重复Check。共用GPU相减：`src/render/gpu/shaderLibrary/translateHighLowRelativeToEye.wgsl`。Camera通过真实FrameView借出高低位，Globe/fill/imagery与模型使用各自保留的UBO。
 
 地表UBO为144字节，模型UBO为208字节，均仍占原256字节对齐槽位；没有增加顶点流或一次性命令对象。旧112/80字节ABI的历史报告仍只描述其当时版本。
 

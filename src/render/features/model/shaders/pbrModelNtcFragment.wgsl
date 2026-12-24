@@ -59,12 +59,6 @@ struct PbrFragInput {
   @location(5) prevClip: vec4f,
 }
 
-struct PbrTemporalOutput {
-  @location(0) color: vec4f,
-  @location(1) motion: vec2f,
-  @location(2) surface: vec2f,
-}
-
 fn gltfNtcHash(v: vec3u) -> vec3u {
   var h = v * 1664525u + vec3u(1013904223u);
   h.x += h.y * h.z;
@@ -177,13 +171,13 @@ fn fsPbrModelNtc(input: PbrFragInput) -> @location(0) vec4f {
 
 @fragment
 fn fsPbrModelNtcTemporal(input: PbrFragInput) -> PbrTemporalOutput {
-  var res: PbrTemporalOutput;
-  res.color = evalNtcSamplePbrColor(input);
-  let currNdc = input.currClip.xy / max(abs(input.currClip.w), 1e-6);
-  let prevNdc = input.prevClip.xy / max(abs(input.prevClip.w), 1e-6);
-  let currUv = vec2f(currNdc.x * 0.5 + 0.5, 0.5 - currNdc.y * 0.5) - viewU.jitterParams.xy;
-  let prevUv = vec2f(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5) - viewU.jitterParams.zw;
-  res.motion = currUv - prevUv;
-  res.surface = vec2f(input.clipPosition.z, 1.0);
-  return res;
+  return pbrModelBuildTemporalOutput(
+    evalNtcSamplePbrColor(input),
+    input.clipPosition.z,
+    input.currClip,
+    input.prevClip,
+    viewU.jitterParams,
+    drawU.materialMeta.x,
+    false
+  );
 }

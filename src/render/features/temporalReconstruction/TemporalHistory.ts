@@ -162,6 +162,10 @@ export class TemporalHistory {
   get resetReason(): string {
     return this._resetReason;
   }
+  /** Active depth convention from the last begun temporal frame, if any. */
+  get depthConvention(): MainViewDepthConvention | undefined {
+    return this._convention;
+  }
 
   /** Capture only current numeric inputs that truly feed this encoder; never retain the mutable Camera frame loan.
    * @param view Current unjittered actual Camera containers.

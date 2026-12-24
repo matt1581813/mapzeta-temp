@@ -265,6 +265,7 @@ URL/headers/credentials/httpCache/overrideMimeType/shareKey 可在模型入口�
 | inertiaZoom | 0.8 | 原指数衰减系数，范围 [0,1]；1 关闭惯性 |
 | inertiaSpin | 0.9 | 左拖/倾斜指数衰减系数；两组状态独立，1 禁用，原 press→release <0.4 秒时才允许释放惯性 |
 | zoomFactor | 5 | 缩放速度相对可用距离的倍数 |
+| minimumZoomRate | 20 | 缩放速率下限（米/单位步进比）；保持原 Cesium 默认值，调低时按 `min(1, minimumZoomRate / 20)` 同步收紧近距停靠容差以支持近距模型微调 |
 | maximumMovementRatio | 0.1 | 每次正向移动最多使用的窗口高度比例 |
 | minimumZoomDistance | 1 米 | 原接近限距，保持原斜视权重 |
 | maximumZoomDistance | null | 后退限距；null 为无上限，入口 Infinity 转成 null |

@@ -533,7 +533,7 @@ export class NtcTextureBank {
     }
 
     const header = entry.header;
-    const numColorMips = (header?.numColorMips ?? 0) & 0xff;
+    const numColorMips = Math.min(header?.numColorMips ?? 0, 12) & 0xff;
     const minColorMip = entry.minResidentColorMip & 0xff;
     u[w + 12] = entry.latentBaseLayer >>> 0;
     u[w + 13] = entry.latentLayerCount >>> 0;

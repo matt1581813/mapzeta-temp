@@ -35,6 +35,7 @@ import visClassifyCode from './shaders/naniteVisClassify.wgsl';
 import visResolveCode from './shaders/naniteVisResolve.wgsl';
 import visResolvePbrCode from './shaders/naniteVisResolvePbr.wgsl';
 import ntcInferenceCode from '../../../gpu/shaderLibrary/ntcInference.wgsl';
+import svtSamplingCode from '../../../gpu/shaderLibrary/svtSampling.wgsl';
 import visResolveNtcCode from './shaders/naniteVisResolveNtc.wgsl';
 import visResolveSvtCode from './textures/svt/shaders/naniteVisResolveSvt.wgsl';
 import visPickCode from './shaders/naniteVisPick.wgsl';
@@ -786,19 +787,19 @@ export class NaniteVisibilityPass {
   /**
    * Lazily compile UE5-style 4K Local Tile SVT resolve pipelines only when an SVT model is mounted.
    */
-  ensureSvtResolvePipelines(poolFormat: 'bc7-bc5' | 'rgba8' = 'bc7-bc5'): Promise<void> {
+  ensureSvtResolvePipelines(poolFormat: 'bc7-bc5' | 'rgba8' = 'bc7-bc5', tailDim?: 128 | 256): Promise<void> {
     if (this._visResolveSvtPipelines.length === 3 || this._textureBank === undefined || this._destroyed) {
       return Promise.resolve();
     }
     this._svtResolvePipelinesPromise ??= (async () => {
-      const svt = await this._textureBank!.ensureSvtBank(poolFormat);
+      const svt = await this._textureBank!.ensureSvtBank(poolFormat, tailDim);
       if (this._destroyed) {
         return;
       }
       const backend = this._backend;
       const assembledVisResolveSvtCode =
         `${highLowCode}\n${clusterAbiCode}\n${archLightingCode}\n${barycentricsCode}\n` +
-        `${pbrLightingCode}\n${visDecodeCode}\n${featureStyleCode}\n${visResolveSvtCode}`;
+        `${pbrLightingCode}\n${visDecodeCode}\n${featureStyleCode}\n${svtSamplingCode}\n${visResolveSvtCode}`;
       const fragMod = await backend.shaderCompiler.acquireModule({
         source: await createShaderSource({
           id: 'naniteUnified.visResolveSvt.fragment',

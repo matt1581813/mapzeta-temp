@@ -22,6 +22,8 @@ export interface CameraControllerConfiguration {
   readonly inertiaSpin: number;
   /** Scale applied to distance above the zoom limit. */
   readonly zoomFactor: number;
+  /** Minimum zoom rate floor in metres per unit movement ratio; lower values enable fine close-range model zoom. */
+  readonly minimumZoomRate: number;
   /** Maximum positive window-height fraction consumed by one zoom update. */
   readonly maximumMovementRatio: number;
   /** Minimum approach distance in metres, including original slope weighting. */
@@ -101,6 +103,7 @@ const defaults: CameraControllerConfiguration = Object.freeze({
   inertiaZoom: 0.8,
   inertiaSpin: 0.9,
   zoomFactor: 5,
+  minimumZoomRate: 20,
   maximumMovementRatio: 0.1,
   minimumZoomDistance: 1,
   maximumZoomDistance: null,
@@ -169,8 +172,14 @@ export function readCameraControllerPatch(value: unknown): CameraControllerPatch
       if (key === 'maximumTiltAngle' && field > Math.PI) {
         throw new TypeError('Maximum tilt angle must be in [0, pi] or null.');
       }
-      if ((key === 'zoomFactor' || key === 'maximumMovementRatio') && field === 0) {
+      if (
+        (key === 'zoomFactor' || key === 'minimumZoomRate' || key === 'maximumMovementRatio') &&
+        field === 0
+      ) {
         throw new TypeError(`${key} must be positive.`);
+      }
+      if (key === 'minimumZoomRate' && field > 5906376272000) {
+        throw new TypeError('minimumZoomRate must not exceed 5906376272000.');
       }
     }
     result[key] = field;

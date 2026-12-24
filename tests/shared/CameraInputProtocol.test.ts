@@ -11,6 +11,7 @@ it('preserves original zoom defaults and explicitly represents unbounded maximum
   assert.equal(c.enableZoom, true);
   assert.equal(c.inertiaZoom, 0.8);
   assert.equal(c.zoomFactor, 5);
+  assert.equal(c.minimumZoomRate, 20);
   assert.equal(c.maximumMovementRatio, 0.1);
   assert.equal(c.minimumZoomDistance, 1);
   assert.equal(c.maximumZoomDistance, null);
@@ -20,13 +21,14 @@ it('preserves original zoom defaults and explicitly represents unbounded maximum
   assert.ok(Object.isFrozen(c));
 });
 it('captures controller patches once and preserves omitted settings', () => {
-  const first = readCameraControllerConfiguration({ zoomFactor: 2 });
+  const first = readCameraControllerConfiguration({ zoomFactor: 2, minimumZoomRate: 1.5 });
   const raw = { enableZoom: false };
   const patch = readCameraControllerPatch(raw);
   raw.enableZoom = true;
   const c = readCameraControllerConfiguration(patch, first);
   assert.equal(c.enableZoom, false);
   assert.equal(c.zoomFactor, 2);
+  assert.equal(c.minimumZoomRate, 1.5);
   assert.equal(
     readCameraControllerConfiguration({ maximumZoomDistance: Infinity }).maximumZoomDistance,
     null
@@ -37,6 +39,10 @@ it('rejects unsupported or invalid new controller configuration', () => {
     { inertiaZoom: -1 },
     { inertiaZoom: 1.1 },
     { zoomFactor: NaN },
+    { minimumZoomRate: 0 },
+    { minimumZoomRate: -1 },
+    { minimumZoomRate: NaN },
+    { minimumZoomRate: Infinity },
     { enableZoom: 1 },
     { maximumMovementRatio: 0 },
     { minimumZoomDistance: -1 },
@@ -157,4 +163,9 @@ it('admits only finite typed touch identity/position batches at the receiving bo
   ]) {
     assert.throws(() => readCameraInput(input), TypeError);
   }
+});
+
+it('rejects minimumZoomRate above the 5906376272000 clamp ceiling (P2-3)', () => {
+  assert.equal(readCameraControllerPatch({ minimumZoomRate: 5906376272000 }).minimumZoomRate, 5906376272000);
+  assert.throws(() => readCameraControllerPatch({ minimumZoomRate: 5906376272001 }), TypeError);
 });

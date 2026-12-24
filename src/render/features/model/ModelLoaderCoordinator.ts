@@ -29,6 +29,7 @@ import { parseGltfPbrAsset, unpackGltfPbrContainer } from '../../../shared/data/
 import {
   buildCompactNanitePbrModel,
   unpackGltfContainer,
+  type BuiltNanitePbrModel,
 } from '../virtualGeometry/unified/textures/NanitePbrMeshBuilder.js';
 import {
   readNanitePbrTextureManifest,
@@ -102,7 +103,37 @@ export interface ModelLoaderHost {
  * preparation, transform placement, MZTT residency refresh/retirement, and resource release.
  */
 export class ModelLoaderCoordinator {
-  constructor(private readonly _host: ModelLoaderHost) {}
+  private readonly _nanitePbrMeshCache = new Map<
+    string,
+    { readonly cacheId: string | undefined; readonly model: BuiltNanitePbrModel }
+  >();
+  private _unsubscribeCacheInvalidated: (() => void) | undefined;
+
+  constructor(private readonly _host: ModelLoaderHost) {
+    this._unsubscribeCacheInvalidated = _host.cache?.invalidated?.addEventListener((id) => {
+      this.clearNanitePbrMeshCache(id);
+    });
+  }
+
+  /** Evict cached parsed Nanite PBR meshes (all entries when `cacheId` is omitted). */
+  clearNanitePbrMeshCache(cacheId?: string): void {
+    if (cacheId === undefined) {
+      this._nanitePbrMeshCache.clear();
+      return;
+    }
+    for (const [key, entry] of this._nanitePbrMeshCache) {
+      if (entry.cacheId === cacheId) {
+        this._nanitePbrMeshCache.delete(key);
+      }
+    }
+  }
+
+  /** Unsubscribe cache listeners and release retained parsed mesh caches on collection teardown. */
+  destroy(): void {
+    this._unsubscribeCacheInvalidated?.();
+    this._unsubscribeCacheInvalidated = undefined;
+    this._nanitePbrMeshCache.clear();
+  }
 
   async releaseLoader(id: number): Promise<void> {
     const group = this._host.loaders.get(id)!;
@@ -355,30 +386,51 @@ export class ModelLoaderCoordinator {
             })()
           : Promise.resolve(undefined);
 
-      const gltfBytes = await fetchBuffer(resolvedUrl);
-      signal.throwIfAborted();
+      const meshCacheKey = `${source.cache ?? ''}::${resolvedUrl}`;
+      const cachedMesh = this._nanitePbrMeshCache.get(meshCacheKey);
+      let built: BuiltNanitePbrModel;
+      let manifest: NanitePbrTextureManifest | undefined;
+      if (cachedMesh !== undefined) {
+        // Refresh insertion order to preserve genuine LRU semantics.
+        this._nanitePbrMeshCache.delete(meshCacheKey);
+        this._nanitePbrMeshCache.set(meshCacheKey, cachedMesh);
+        built = cachedMesh.model;
+        manifest = await manifestPromise;
+        signal.throwIfAborted();
+      } else {
+        const gltfBytes = await fetchBuffer(resolvedUrl);
+        signal.throwIfAborted();
 
-      const { json, bin, externalBufferUris } = unpackGltfContainer(gltfBytes);
-      const [resolvedBuffers, manifest] = await Promise.all([
-        Promise.all(
-          externalBufferUris.map(async (uri, i) => {
-            if (uri === undefined) {
-              if (bin === undefined) {
-                throw new Error(`glTF buffer ${i} missing URI and GLB BIN chunk.`);
+        const { json, bin, externalBufferUris } = unpackGltfContainer(gltfBytes);
+        const [resolvedBuffers, resolvedManifest] = await Promise.all([
+          Promise.all(
+            externalBufferUris.map(async (uri, i) => {
+              if (uri === undefined) {
+                if (bin === undefined) {
+                  throw new Error(`glTF buffer ${i} missing URI and GLB BIN chunk.`);
+                }
+                return bin;
               }
-              return bin;
-            }
-            const bufUrl = new URL(uri, resolvedUrl).href;
-            const bytes = await fetchBuffer(bufUrl);
-            signal.throwIfAborted();
-            return new Uint8Array(bytes);
-          })
-        ),
-        manifestPromise,
-      ]);
-      signal.throwIfAborted();
+              const bufUrl = new URL(uri, resolvedUrl).href;
+              const bytes = await fetchBuffer(bufUrl);
+              signal.throwIfAborted();
+              return new Uint8Array(bytes);
+            })
+          ),
+          manifestPromise,
+        ]);
+        signal.throwIfAborted();
 
-      const built = buildCompactNanitePbrModel(json, resolvedBuffers, resolvedUrl);
+        built = buildCompactNanitePbrModel(json, resolvedBuffers, resolvedUrl);
+        manifest = resolvedManifest;
+        if (this._nanitePbrMeshCache.size >= 4) {
+          const oldestKey = this._nanitePbrMeshCache.keys().next().value;
+          if (oldestKey !== undefined) {
+            this._nanitePbrMeshCache.delete(oldestKey);
+          }
+        }
+        this._nanitePbrMeshCache.set(meshCacheKey, { cacheId: source.cache, model: built });
+      }
       signal.throwIfAborted();
       if (host.instances.get(entry.id) !== entry) {
         return;

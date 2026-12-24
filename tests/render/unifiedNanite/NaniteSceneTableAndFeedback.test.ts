@@ -169,20 +169,20 @@ test('NaniteSceneTable manages resources, DAG residency, instances, transforms, 
   const largeEcefMatrix = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -2177800.123, 4388500.456, 4070200.789, 1];
   const instB = scene.addInstance(res, { modelMatrix: largeEcefMatrix, cullMode: 2 });
 
-  // Deduplicated identical linear transform + split Cesium high/low anchor.
+  // Deduplicated identical linear transform + split IEEE-754 48-bit high/low anchor.
   assert.equal(scene.diagnostics.transformCount, 1);
   assert.equal(scene.activeInstanceCount, 2);
   const instancesF32 = new Float32Array(
     (scene as unknown as { _instancesBuf: { words: Uint32Array } })._instancesBuf.words.buffer
   );
   const bOff = instB.instanceId * 16;
-  assert.equal(instancesF32[bOff + 4], -Math.floor(2177800.123 / 65536) * 65536);
+  assert.equal(instancesF32[bOff + 4], Math.fround(-2177800.123));
   const rx = instancesF32[bOff + 4]! + instancesF32[bOff + 8]!;
   const ry = instancesF32[bOff + 5]! + instancesF32[bOff + 9]!;
   const rz = instancesF32[bOff + 6]! + instancesF32[bOff + 10]!;
-  assert.ok(Math.abs(rx - -2177800.123) < 4e-3);
-  assert.ok(Math.abs(ry - 4388500.456) < 4e-3);
-  assert.ok(Math.abs(rz - 4070200.789) < 4e-3);
+  assert.ok(Math.abs(rx - -2177800.123) < 1e-6);
+  assert.ok(Math.abs(ry - 4388500.456) < 1e-6);
+  assert.ok(Math.abs(rz - 4070200.789) < 1e-6);
 
   // Sheared transform must be rejected.
   const sheared = [1, 0, 0, 0, 0.2, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
@@ -550,13 +550,22 @@ test('NaniteCullPipeline restores full traversal steps on spatialTransformRevisi
         clusters: [{ vertices: 4, triangles: 2, flags: 2, vertexBase: 0, indexBase: 0 }],
       },
     ],
-    groups: [{ pages: [0], parts: [{ page: 0, firstCluster: 0, numClusters: 1, leafCounter: 0, locations: [0] }], parents: [] }],
+    groups: [
+      {
+        pages: [0],
+        parts: [{ page: 0, firstCluster: 0, numClusters: 1, leafCounter: 0, locations: [0] }],
+        parents: [],
+      },
+    ],
     vertexCount: 4,
     indexCount: 6,
     clusterLod: new Uint32Array(5),
   });
   const localR = scene.getResourceLocalMaxRadius(res);
-  assert.ok(Math.abs(localR - Math.hypot(40, 40, 0)) < 1e-3, `Expected local max radius ~56.57, got ${localR}`);
+  assert.ok(
+    Math.abs(localR - Math.hypot(40, 40, 0)) < 1e-3,
+    `Expected local max radius ~56.57, got ${localR}`
+  );
 
   const inst = scene.addInstance(res, { modelMatrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] });
   const cull = await NaniteCullPipeline.create(n.backend, {
@@ -583,10 +592,52 @@ test('NaniteCullPipeline restores full traversal steps on spatialTransformRevisi
   };
   // Frame 0 establishes baseline spatialTransformRevision = 1; Frame 1 keeps it unchanged (static); Frame 2 bumps it to 2 (dynamicTraversal!).
   const enc = n.backend.device.createCommandEncoder();
-  cull.encodeMainCullAndBin(enc, pool, scene, dummyPyramidView, cullInput, hzbParams, false, true, false, 0, undefined, undefined, 1);
-  cull.encodeMainCullAndBin(enc, pool, scene, dummyPyramidView, cullInput, hzbParams, false, true, false, 0, undefined, undefined, 1);
+  cull.encodeMainCullAndBin(
+    enc,
+    pool,
+    scene,
+    dummyPyramidView,
+    cullInput,
+    hzbParams,
+    false,
+    true,
+    false,
+    0,
+    undefined,
+    undefined,
+    1
+  );
+  cull.encodeMainCullAndBin(
+    enc,
+    pool,
+    scene,
+    dummyPyramidView,
+    cullInput,
+    hzbParams,
+    false,
+    true,
+    false,
+    0,
+    undefined,
+    undefined,
+    1
+  );
   assert.equal((cull as unknown as { _pendingDynamicTraversal: boolean })._pendingDynamicTraversal, false);
-  cull.encodeMainCullAndBin(enc, pool, scene, dummyPyramidView, cullInput, hzbParams, false, true, false, 0, undefined, undefined, 2);
+  cull.encodeMainCullAndBin(
+    enc,
+    pool,
+    scene,
+    dummyPyramidView,
+    cullInput,
+    hzbParams,
+    false,
+    true,
+    false,
+    0,
+    undefined,
+    undefined,
+    2
+  );
   assert.equal((cull as unknown as { _pendingDynamicTraversal: boolean })._pendingDynamicTraversal, true);
 
   scene.removeInstance(inst);
@@ -990,9 +1041,8 @@ test('NaniteSceneTable dynamic node bounds allocates, grows transactionally, act
 
   // Activate & deactivate bit 31 tag in ResourceRecord[15].
   scene.activateResourceDynNodeBounds(resources[0]!);
-  const resW = (
-    scene as unknown as { _staticBuf: { resources: { words: Uint32Array } } }
-  )._staticBuf.resources.words;
+  const resW = (scene as unknown as { _staticBuf: { resources: { words: Uint32Array } } })._staticBuf
+    .resources.words;
   assert.equal(resW[resources[0]!.resourceSlot * 24 + 15], (0x80000000 | slots[0]!) >>> 0);
   scene.deactivateResourceDynNodeBounds(resources[0]!);
   assert.equal(resW[resources[0]!.resourceSlot * 24 + 15], 0);
@@ -1005,7 +1055,10 @@ test('NaniteSceneTable dynamic node bounds allocates, grows transactionally, act
 
   const encOk = n.backend.device.createCommandEncoder();
   scene.flush(encOk).settle(true);
-  assert.ok(n.stats().backingCount < backingsBeforeFail, 'settle(true) must release superseded dynNodeBounds backings');
+  assert.ok(
+    n.stats().backingCount < backingsBeforeFail,
+    'settle(true) must release superseded dynNodeBounds backings'
+  );
 
   for (const r of resources) {
     scene.unregisterResource(r);

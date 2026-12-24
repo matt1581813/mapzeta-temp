@@ -50,12 +50,6 @@ struct PbrFragInput {
   @location(5) prevClip: vec4f,
 }
 
-struct PbrTemporalOutput {
-  @location(0) color: vec4f,
-  @location(1) motion: vec2f,
-  @location(2) surface: vec2f,
-}
-
 fn sampleJpegTextureOnDemand(texId: u32, rawUv: vec2f, dUvDx: vec2f, dUvDy: vec2f) -> vec3f {
   if (texId >= jpegCfg.texCount) {
     return vec3f(1.0);
@@ -142,13 +136,13 @@ fn fsPbrModelJpeg(input: PbrFragInput) -> @location(0) vec4f {
 
 @fragment
 fn fsPbrModelJpegTemporal(input: PbrFragInput) -> PbrTemporalOutput {
-  var res: PbrTemporalOutput;
-  res.color = evalJpegBlockPbrColor(input);
-  let currNdc = input.currClip.xy / max(abs(input.currClip.w), 1e-6);
-  let prevNdc = input.prevClip.xy / max(abs(input.prevClip.w), 1e-6);
-  let currUv = vec2f(currNdc.x * 0.5 + 0.5, 0.5 - currNdc.y * 0.5) - viewU.jitterParams.xy;
-  let prevUv = vec2f(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5) - viewU.jitterParams.zw;
-  res.motion = currUv - prevUv;
-  res.surface = vec2f(input.clipPosition.z, 1.0);
-  return res;
+  return pbrModelBuildTemporalOutput(
+    evalJpegBlockPbrColor(input),
+    input.clipPosition.z,
+    input.currClip,
+    input.prevClip,
+    viewU.jitterParams,
+    drawU.materialMeta.x,
+    false
+  );
 }

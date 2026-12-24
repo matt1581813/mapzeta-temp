@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>MapZeta 普通 glTF 全纹理编解码 × SVT 虚拟纹理验证</title>
+    <title>MapZeta 普通 glTF 8K/4K 全纹理编解码 × SVT 虚拟纹理验证</title>
     <style>
       html,
       body {
@@ -195,8 +195,8 @@
   <body>
     <div id="viewport"></div>
     <div id="hud">
-      <h1>MapZeta 普通 glTF PBR · 统一纹理 × SVT 虚拟纹理</h1>
-      <div class="sub">纯标准 glTF 前向渲染链（零 Nanite VisBuffer · 片元内嵌 2×4 SVT 反馈）</div>
+      <h1 id="hudTitle">MapZeta 普通 glTF PBR · 原生 8K 纹理 × SVT 虚拟纹理</h1>
+      <div class="sub">纯标准 glTF 前向渲染链（零 Nanite VisBuffer · 64×64 原生 8K 虚拟页表）</div>
 
       <div class="kv"><span class="k">当前模式</span><span class="v ok" id="modeLabel">—</span></div>
       <div class="kv"><span class="k">渲染路径 / 几何</span><span class="v" id="geomStats">—</span></div>
@@ -205,14 +205,20 @@
         <span class="k">SVT 页池 / 热锁 / Bias</span><span class="v accent" id="svtPoolStats">—</span>
       </div>
       <div class="kv" id="svtTilesRow" style="display: none">
-        <span class="k">已就绪局部块 (4K/2K/1K)</span><span class="v ok" id="svtTilesStats">—</span>
+        <span class="k" id="svtTilesLabel">已就绪局部块 (8K/4K/2K/1K/512)</span><span class="v ok" id="svtTilesStats">—</span>
       </div>
       <div class="kv"><span class="k">实时帧率 (FPS)</span><span class="v" id="fpsStats">—</span></div>
 
+      <div class="sec">模型资产（原地零刷页热切）</div>
+      <div class="btn-row" id="assetButtons">
+        <button data-asset="fort8k" class="active">8K 殖民石砌古堡 (3×8K)</button>
+        <button data-asset="factory">4K 砖石厂房 (5×4K)</button>
+      </div>
+
       <div class="sec">驻留模式（与底层纹理编解码正交）</div>
       <div class="btn-row" id="residencyButtons">
-        <button data-svt="0" class="active">整层 Mip</button>
-        <button data-svt="1">SVT 局部 Tile 虚拟纹理</button>
+        <button data-svt="0">整层 Mip</button>
+        <button data-svt="1" class="active">SVT 局部 Tile 虚拟纹理</button>
       </div>
 
       <div class="sec">底层纹理编解码器</div>
@@ -255,15 +261,18 @@
 
     <div id="svtPageTableBox">
       <div class="pt-hdr">
-        <span>UV 虚拟页表实时状态 (32×32 = 4K)</span>
+        <span id="svtPageTableTitle">UV 虚拟页表实时状态 (64×64 = 8K)</span>
         <span class="hint">白点=当前可见</span>
       </div>
       <div id="svtMinimapGrid"></div>
       <div class="pt-legend">
-        <span><i class="pt-dot" style="background: #1e293b"></i>512兜底</span>
-        <span><i class="pt-dot" style="background: #3b82f6"></i>1K Tile</span>
-        <span><i class="pt-dot" style="background: #f59e0b"></i>2K Tile</span>
-        <span><i class="pt-dot" style="background: #22c55e"></i>4K Tile</span>
+        <span id="svtLegendTail"><i class="pt-dot" style="background: #1e293b"></i>256</span>
+        <span id="svtLegend256" style="display: none"><i class="pt-dot" style="background: #ec4899"></i>256</span>
+        <span><i class="pt-dot" style="background: #06b6d4"></i>512</span>
+        <span><i class="pt-dot" style="background: #3b82f6"></i>1K</span>
+        <span><i class="pt-dot" style="background: #f59e0b"></i>2K</span>
+        <span><i class="pt-dot" style="background: #22c55e"></i>4K</span>
+        <span id="svtLegend8k"><i class="pt-dot" style="background: #a855f7"></i>8K 紫</span>
       </div>
     </div>
 

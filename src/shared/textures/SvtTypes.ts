@@ -9,12 +9,35 @@ export const SVT_TILE_PHYS = SVT_TILE_LOGIC + SVT_TILE_BORDER * 2; // 136px = 34
 export const SVT_SLOTS_PER_ROW = 24;
 export const SVT_MAX_SLOTS = SVT_SLOTS_PER_ROW * SVT_SLOTS_PER_ROW; // 576 slots max
 export const SVT_ATLAS_DIM = SVT_SLOTS_PER_ROW * SVT_TILE_PHYS; // 3264px max ceiling
-export const SVT_TAIL_DIM = 512;
-export const SVT_TAIL_MIPS = 8; // 512 -> 4px
+export type SvtTailDimension = 128 | 256;
+
+export const SVT_TAIL_DIM: SvtTailDimension = 256;
+export const SVT_TAIL_MIPS = 7; // 256 -> 4px
 export const SVT_MAX_MATERIALS = 16;
 export const SVT_UNIFORM_SLOTS = 256;
-export const SVT_FB_STRIDE = 1392; // 1024 (4K) + 256 (2K) + 64 (1K) + 32 (vis32 bitset) + 16 (texel histogram)
+export const SVT_MAX_VIRTUAL_DIM = 8192;
+export const SVT_PT_GRID_DIM = 64; // 64(8K) -> 32(4K) -> 16(2K) -> 8(1K) -> 4(512) -> 2(256)
+export const SVT_PT_MIP_LEVELS = 6;
+// 4096(8K) + 1024(4K) + 256(2K) + 64(1K) + 16(512) + 4(256) = 5460, + 128(64x64 vis) + 16(texel hist)
+export const SVT_FB_VIS_OFF = 5460;
+export const SVT_FB_HIST_OFF = 5588;
+export const SVT_FB_STRIDE = 5604;
 export const SVT_INVALID_PT_ENTRY = 0x00ff0000;
+
+/** Return mip count (`tailDim -> 4px`) for a supported SVT resident tail dimension (`128` or `256`). */
+export function svtTailMipCount(tailDim: SvtTailDimension): number {
+  return tailDim === 128 ? 6 : 7;
+}
+
+/** Return the coarsest unified 8K-anchored page-table mip paged in the pool (`4`=512 for 256 tail, `5`=256 for 128 tail). */
+export function svtMaxPtMipForTail(tailDim: SvtTailDimension): 4 | 5 {
+  return tailDim === 128 ? 5 : 4;
+}
+
+/** Pack `(svtIdx: 0..15, mip: 0..7, ty: 0..63, tx: 0..63)` into a zero-allocation 19-bit integer key. */
+export function packSvtTileKey(svtIdx: number, mip: number, tx: number, ty: number): number {
+  return ((svtIdx & 0xf) << 15) | ((mip & 0x7) << 12) | ((ty & 0x3f) << 6) | (tx & 0x3f);
+}
 
 export const SVT_POOL_SIDE_TIERS = [0, 8, 12, 16, 24] as const;
 export const SVT_SHRINK_HYSTERESIS_MS = 3500;
@@ -23,7 +46,7 @@ export const SVT_SHRINK_HEADROOM_RATIO = 0.72;
 export const SVT_TILE_BC_CHANNEL_BYTES = 34 * 34 * 16; // 18,496 B (136x136 BC7/BC5/ASTC4x4)
 export const SVT_TILE_BC_PACKET_BYTES = SVT_TILE_BC_CHANNEL_BYTES * 3; // 55,488 B (Albedo+ARM+Normal)
 
-/** Native GPU texture format family backing the SVT physical page pool & 512px tail array. */
+/** Native GPU texture format family backing the SVT physical page pool & resident tail array. */
 export type SvtPoolFormat = 'bc7-bc5' | 'astc' | 'etc2' | 'rgba8';
 
 /** Source tile compression codec feeding the SVT page pool. */
@@ -44,14 +67,20 @@ export interface SvtControlOptions {
 export interface SvtMaterialPageTableSnapshot {
   readonly name: string;
   readonly slot: number;
+  readonly virtualDimension?: number;
+  readonly tiles8k?: number;
   readonly tiles4k: number;
   readonly tiles2k: number;
   readonly tiles1k: number;
+  readonly tiles512: number;
+  readonly tiles256?: number;
   readonly gpuVisible: boolean;
   readonly gpuDemandedDimension: number;
   readonly gpuRequiredTexels: number;
-  /** Compact 1024-char string encoding 32x32 virtual page state (bits 0..1=tier, bit 2=visible). */
+  /** Compact 1024-char 32x32 virtual page state: charCode - 48 => bits 0..2 = tier (0=tail, 1=256, 2=512, 3=1K, 4=2K, 5=4K), bit 3 = visible. */
   readonly grid32: string;
+  /** Optional 4096-char 64x64 8K virtual page state: charCode - 48 => bits 0..2 = tier (0=tail, 1=256, 2=512, 3=1K, 4=2K, 5=4K, 6=8K), bit 3 = visible. */
+  readonly grid64?: string;
 }
 
 export interface SvtDiagnostics {
@@ -59,6 +88,8 @@ export interface SvtDiagnostics {
   readonly paused: boolean;
   readonly poolFormat: SvtPoolFormat;
   readonly tileCodec: SvtTileCodec;
+  readonly virtualDimension?: number;
+  readonly tailDimension?: SvtTailDimension;
   readonly poolSlotsUsed: number;
   readonly poolSlotsAllocated: number;
   readonly poolSlotsMax: number;
@@ -66,9 +97,14 @@ export interface SvtDiagnostics {
   readonly tailLayers: number;
   readonly hotLockedSlots: number;
   readonly vtMipBias: number;
+  readonly tiles8k?: number;
   readonly tiles4k: number;
   readonly tiles2k: number;
   readonly tiles1k: number;
+  readonly tiles512: number;
+  readonly tiles256?: number;
+  readonly totalVirtualTiles8k?: number;
+  readonly totalVirtualTiles4k?: number;
   readonly tileRequests: number;
   readonly tileUploads: number;
   readonly tileEvictions: number;

@@ -516,17 +516,18 @@ export class NaniteUnifiedRuntime {
         options.descriptor.ntcMode === 'decode' || options.descriptor.preferCompressedTextures === false
           ? 'rgba8'
           : 'bc7-bc5';
+      const svtTailDim = options.descriptor.svtTailDimension;
       const svtPipelinePromise = options.descriptor.svtEnabled
         ? (async () => {
-            const svt = await this._textureBank.ensureSvtBank(svtPoolFormat);
+            const svt = await this._textureBank.ensureSvtBank(svtPoolFormat, svtTailDim);
             await Promise.all([
               svt.ensureFeedbackPipeline(),
-              this._vis.ensureSvtResolvePipelines(svtPoolFormat),
+              this._vis.ensureSvtResolvePipelines(svtPoolFormat, svtTailDim),
             ]);
           })()
         : Promise.resolve();
       if (options.descriptor.svtEnabled) {
-        await this._textureBank.ensureSvtBank(svtPoolFormat);
+        await this._textureBank.ensureSvtBank(svtPoolFormat, svtTailDim);
       }
       const [settled] = await Promise.all([
         Promise.allSettled(
@@ -559,6 +560,9 @@ export class NaniteUnifiedRuntime {
               ...(options.descriptor.svtHeatmapOverlay === undefined
                 ? {}
                 : { svtHeatmapOverlay: options.descriptor.svtHeatmapOverlay }),
+              ...(options.descriptor.svtTailDimension === undefined
+                ? {}
+                : { svtTailDimension: options.descriptor.svtTailDimension }),
               ...(mSpec?.svtTileUrlTemplate === undefined
                 ? {}
                 : { svtTileUrlTemplate: mSpec.svtTileUrlTemplate }),

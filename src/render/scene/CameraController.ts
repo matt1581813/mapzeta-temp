@@ -525,26 +525,28 @@ export class CameraController {
     const percentage = CesiumMath.clamp(Math.abs(unitDot), 0.25, 1);
     const minimum = delta > 0 ? configuration.minimumZoomDistance * percentage : 0;
     const maximum = configuration.maximumZoomDistance ?? Infinity;
+    const minimumRate = configuration.minimumZoomRate;
     const zoomRate = CesiumMath.clamp(
       configuration.zoomFactor * (distanceMeasure - minimum),
-      20,
+      minimumRate,
       5906376272000
     );
     const ratio = Math.min(delta / camera.cssHeight, configuration.maximumMovementRatio);
     let distance = zoomRate * ratio;
+    const stopEpsilon = Math.min(1, minimumRate / 20);
     if (
       configuration.enableCollisionDetection ||
       configuration.minimumZoomDistance === 0 ||
       this._surface === undefined
     ) {
-      if (distance > 0 && Math.abs(distanceMeasure - minimum) < 1) {
+      if (distance > 0 && distanceMeasure <= minimum + stopEpsilon) {
         return;
       }
-      if (distance < 0 && Math.abs(distanceMeasure - maximum) < 1) {
+      if (distance < 0 && Math.abs(distanceMeasure - maximum) < stopEpsilon) {
         return;
       }
       if (distanceMeasure - distance < minimum) {
-        distance = distanceMeasure - minimum - 1;
+        distance = distanceMeasure - minimum - stopEpsilon;
       } else if (distanceMeasure - distance > maximum) {
         distance = distanceMeasure - maximum;
       }

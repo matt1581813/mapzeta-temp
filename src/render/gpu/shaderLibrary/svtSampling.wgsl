@@ -1,4 +1,6 @@
 // Shared Streaming Virtual Texture (SVT) WGSL math library (reused by both ordinary glTF & Nanite).
+// Supports unified 8K (64x64, ptMip 0) and 4K (32x32, ptMip 1) virtual page tables in one 64x64x6 mip pyramid
+// covering 8K / 4K / 2K / 1K / 512 / 256 with configurable resident tail (256px default, 128px for dense multi-texture scenes).
 // Implements UE 5.9 VirtualTextureCommon.ush MipLevelAniso2D, InterleavedGradientNoise stochastic mip
 // selection, 136px (128 + 4px border) physical pool addressing, feedback indexing, and 3D heatmap overlay.
 
@@ -6,13 +8,16 @@ const SVT_LIB_FLAG_READY: u32 = 1u;
 const SVT_LIB_FLAG_HAS_SVT: u32 = 2u;
 const SVT_LIB_FLAG_BC5_NORMAL: u32 = 8u;
 const SVT_LIB_FLAG_DOUBLE_SIDED: u32 = 16u;
-const SVT_LIB_FB_STRIDE: u32 = 1392u; // 1024 (4K) + 256 (2K) + 64 (1K) + 32 (vis bitset) + 16 (texel hist)
+// 4096(8K) + 1024(4K) + 256(2K) + 64(1K) + 16(512) + 4(256) + 128(64x64 vis) + 16(texel hist) = 5604 u32/mat
+const SVT_LIB_FB_STRIDE: u32 = 5604u;
+const SVT_LIB_FB_VIS_OFF: u32 = 5460u;
+const SVT_LIB_FB_HIST_OFF: u32 = 5588u;
 
 struct SvtPhysCoords {
   physUv: vec2f,
   pDx: vec2f,
   pDy: vec2f,
-  resMip: u32,
+  resPtMip: u32,
   borderDist: f32,
 }
 
@@ -35,14 +40,24 @@ fn svtLibInterleavedGradientNoise(pixelPos: vec2f, frameMod8: f32) -> f32 {
   return fract(magic.z * fract(dot(uv, magic.xy)));
 }
 
-fn svtLibFbBaseForMip(mip: u32) -> u32 {
-  if (mip == 0u) {
+// Unified 8K-anchored feedback offset: ptMip 0=8K(0), 1=4K(4096), 2=2K(5120), 3=1K(5376), 4=512(5440), 5=256(5456).
+fn svtLibFbBaseForPtMip(ptMip: u32) -> u32 {
+  if (ptMip == 0u) {
     return 0u;
   }
-  if (mip == 1u) {
-    return 1024u;
+  if (ptMip == 1u) {
+    return 4096u;
   }
-  return 1280u;
+  if (ptMip == 2u) {
+    return 5120u;
+  }
+  if (ptMip == 3u) {
+    return 5376u;
+  }
+  if (ptMip == 4u) {
+    return 5440u;
+  }
+  return 5456u;
 }
 
 // Translate a resident 32-bit page table entry into clamped physical atlas UV & gradients inside the 4px border.
@@ -53,10 +68,10 @@ fn svtLibResolvePhysCoords(
   dUVdy: vec2f,
   atlasDim: f32
 ) -> SvtPhysCoords {
-  let resMip = (ptEntry >> 16u) & 0xfu;
+  let resPtMip = (ptEntry >> 16u) & 0xfu;
   let slotX = ptEntry & 0xffu;
   let slotY = (ptEntry >> 8u) & 0xffu;
-  let grid = f32(32u >> resMip);
+  let grid = f32(64u >> resPtMip);
   let localUv = fract(uvWrap * grid);
   let atlasPx = vec2f(f32(slotX * 136u + 4u), f32(slotY * 136u + 4u)) + localUv * 128.0;
   let physUv = atlasPx / atlasDim;
@@ -69,26 +84,33 @@ fn svtLibResolvePhysCoords(
   let pDx = select(rawDx, rawDx * (maxGrad / lenDx), lenDx > maxGrad);
   let pDy = select(rawDy, rawDy * (maxGrad / lenDy), lenDy > maxGrad);
   let borderDist = min(min(localUv.x, 1.0 - localUv.x), min(localUv.y, 1.0 - localUv.y));
-  return SvtPhysCoords(physUv, pDx, pDy, resMip, borderDist);
+  return SvtPhysCoords(physUv, pDx, pDy, resPtMip, borderDist);
 }
 
-// Optional 3D SVT Tile Heatmap Border Overlay (Green=4K, Amber=2K, Blue=1K, unbordered=512px tail).
+// Optional 3D SVT Tile Heatmap Border Overlay (Purple=8K, Green=4K, Amber=2K, Blue=1K, Cyan=512, Rose=256, unbordered=resident tail).
 fn svtLibApplyHeatmapOverlay(
   litRgb: vec3f,
-  activeMip: u32,
+  activePtMip: u32,
+  maxPtMip: u32,
   borderDist: f32,
   hdrScale: f32
 ) -> vec3f {
-  if (activeMip > 2u) {
+  if (activePtMip > maxPtMip) {
     return litRgb;
   }
-  var tint = vec3f(0.025, 0.62, 0.14); // Mip 0 (4K) = vivid green
-  if (activeMip == 1u) {
-    tint = vec3f(0.92, 0.36, 0.008); // Mip 1 (2K) = vivid amber
-  } else if (activeMip == 2u) {
-    tint = vec3f(0.04, 0.24, 0.94); // Mip 2 (1K) = vivid blue
+  var tint = vec3f(0.68, 0.06, 0.96); // ptMip 0 (8K) = vivid purple
+  if (activePtMip == 1u) {
+    tint = vec3f(0.025, 0.62, 0.14); // ptMip 1 (4K) = vivid green
+  } else if (activePtMip == 2u) {
+    tint = vec3f(0.92, 0.36, 0.008); // ptMip 2 (2K) = vivid amber
+  } else if (activePtMip == 3u) {
+    tint = vec3f(0.04, 0.24, 0.94); // ptMip 3 (1K) = vivid blue
+  } else if (activePtMip == 4u) {
+    tint = vec3f(0.015, 0.56, 0.78); // ptMip 4 (512) = vivid cyan
+  } else if (activePtMip == 5u) {
+    tint = vec3f(0.86, 0.12, 0.46); // ptMip 5 (256) = vivid rose
   }
-  let isGridLine = borderDist < 0.024;
-  let blend = select(0.14, 0.85, isGridLine);
+  let isGridLine = borderDist < 0.026;
+  let blend = select(0.14, 0.86, isGridLine);
   return mix(litRgb, tint * max(hdrScale, 0.5), blend);
 }

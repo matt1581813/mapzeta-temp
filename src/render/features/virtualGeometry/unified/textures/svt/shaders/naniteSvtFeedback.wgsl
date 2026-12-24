@@ -1,6 +1,6 @@
 // Sparse 2x4 GPU Virtual Texture Feedback pass directly off MapZeta's r32uint VisBuffer (0 extra geometry draws).
 // Prepended with translateHighLowRelativeToEye.wgsl, common/naniteClusterAbi.wgsl, common/naniteClusterDecode.wgsl,
-// common/naniteBarycentrics.wgsl, and naniteFeatureStyle.wgsl.
+// common/naniteBarycentrics.wgsl, naniteFeatureStyle.wgsl, and shaderLibrary/svtSampling.wgsl.
 // Strictly stays at 7/8 compute storage buffers (group 0: 4, group 1: 1, group 2: 1, group 3: 1).
 
 struct VisResolveFrame {
@@ -26,15 +26,12 @@ struct NaniteSvtMaterialRecord {
 }
 
 struct NaniteSvtUniforms {
-  // x: heatmapOverlay (0/1), y: frameSerial, z: activeMatCount, w: unused
+  // x: heatmapOverlay (0/1), y: frameSerial, z: activeMatCount, w: maxPtMip (4=512 w/ 256 tail, 5=256 w/ 128 tail)
   debugFlags: vec4u,
-  // x: vtMipBias (UE GlobalVirtualTextureMipBias >=0.0), y: atlasDim (3264), z: virtualDim (4096), w: maxAnisoLog2 (2.0 = 4x)
+  // x: vtMipBias (UE GlobalVirtualTextureMipBias >=0.0), y: atlasDim (3264), z: virtualDim (8192), w: maxAnisoLog2 (2.0 = 4x)
   vtParams: vec4f,
   materials: array<NaniteSvtMaterialRecord, 256>,
 }
-
-const NANITE_SVT_FB_STRIDE: u32 = 1392u; // 1024 (4K) + 256 (2K) + 64 (1K) + 32 (vis bitset) + 16 (GPU texel histogram)
-const NANITE_SVT_FLAG_HAS_SVT: u32 = 2u;
 
 @group(0) @binding(0) var<uniform> vf: VisResolveFrame;
 @group(0) @binding(1) var visBuffer: texture_2d<u32>;
@@ -71,33 +68,6 @@ fn svtReadLocalUv(chunkWord: u32, hdr0: u32, localVertex: u32) -> vec2f {
   return vec2f(minU + qu * scaleU, minV + qv * scaleV);
 }
 
-fn svtMipLevelAniso2D(dUVdx: vec2f, dUVdy: vec2f, vDim: f32, maxAnisoLog2: f32) -> f32 {
-  let gx = dUVdx * vDim;
-  let gy = dUVdy * vDim;
-  let px = max(dot(gx, gx), 1e-12);
-  let py = max(dot(gy, gy), 1e-12);
-  let minLevel = 0.5 * log2(min(px, py));
-  let maxLevel = 0.5 * log2(max(px, py));
-  let anisoBias = min(maxLevel - minLevel, maxAnisoLog2);
-  return maxLevel - anisoBias;
-}
-
-fn svtInterleavedGradientNoise(pixelPos: vec2f, frameMod8: f32) -> f32 {
-  let uv = pixelPos + frameMod8 * (vec2f(47.0, 17.0) * 0.695);
-  let magic = vec3f(0.06711056, 0.00583715, 52.9829189);
-  return fract(magic.z * fract(dot(uv, magic.xy)));
-}
-
-fn svtFbBaseForMip(mip: u32) -> u32 {
-  if (mip == 0u) {
-    return 0u;
-  }
-  if (mip == 1u) {
-    return 1024u;
-  }
-  return 1280u;
-}
-
 @compute @workgroup_size(8, 8, 1)
 fn collectSvtFeedback(@builtin(global_invocation_id) gid: vec3u) {
   let width = vf.info.w & 0xffffu;
@@ -132,7 +102,7 @@ fn collectSvtFeedback(@builtin(global_invocation_id) gid: vec3u) {
 
   let matSlot = min((inst.info.z >> 16u) & 0xffffu, 255u);
   let mat = svtUniforms.materials[matSlot];
-  if ((mat.svtMeta.z & NANITE_SVT_FLAG_HAS_SVT) == 0u) {
+  if ((mat.svtMeta.z & SVT_LIB_FLAG_HAS_SVT) == 0u) {
     return;
   }
   let svtIdx = mat.svtMeta.y;
@@ -192,31 +162,34 @@ fn collectSvtFeedback(@builtin(global_invocation_id) gid: vec3u) {
   let uvDual = interpolateNaniteVec2(uv0, uv1, uv2, bary);
   let uv = fract(uvDual.value);
 
-  // Record exact 32x32 visible cell bit for the UV Virtual Page Table white-dot overlay.
-  let vx = min(u32(uv.x * 32.0), 31u);
-  let vy = min(u32(uv.y * 32.0), 31u);
-  let cellIdx = vy * 32u + vx;
-  let fbBase = svtIdx * NANITE_SVT_FB_STRIDE;
-  atomicOr(&svtFeedback[fbBase + 1344u + (cellIdx >> 5u)], 1u << (cellIdx & 31u));
+  // Record exact 64x64 visible cell bit for the UV Virtual Page Table white-dot overlay.
+  let vx = min(u32(uv.x * 64.0), 63u);
+  let vy = min(u32(uv.y * 64.0), 63u);
+  let cellIdx = vy * 64u + vx;
+  let fbBase = svtIdx * SVT_LIB_FB_STRIDE;
+  atomicOr(&svtFeedback[fbBase + SVT_LIB_FB_VIS_OFF + (cellIdx >> 5u)], 1u << (cellIdx & 31u));
 
-  // UE 5.9 VirtualTextureCommon.ush exact MipLevelAniso2D + InterleavedGradientNoise stochastic mip selection.
-  let vDim = svtUniforms.vtParams.z;
+  // UE 5.9 VirtualTextureCommon.ush exact MipLevelAniso2D anchored to unified 8K (64x64) virtual space.
+  // 4K materials clamp minPtMip = 1u (32x32).
+  let matVirtualDim = select(4096u, mat.svtMeta.w, mat.svtMeta.w >= 4096u);
+  let minPtMip = select(1u, 0u, matVirtualDim >= 8192u);
   let maxAnisoLog2 = svtUniforms.vtParams.w;
-  let computedLevel = svtMipLevelAniso2D(uvDual.ddx, uvDual.ddy, vDim, maxAnisoLog2);
-  let effRho = exp2(computedLevel);
-  let reqTexels = clamp(vDim / max(effRho, 1e-4), 64.0, 16384.0);
+  let computedLevel8k = svtLibMipLevelAniso2D(uvDual.ddx, uvDual.ddy, 8192.0, maxAnisoLog2);
+  let effRho = exp2(computedLevel8k);
+  let reqTexels = clamp(8192.0 / max(effRho, 1e-4), 64.0, 16384.0);
   let histBin = u32(clamp(floor((log2(reqTexels) - 6.0) * 2.0), 0.0, 15.0));
-  atomicAdd(&svtFeedback[fbBase + 1376u + histBin], 1u);
+  atomicAdd(&svtFeedback[fbBase + SVT_LIB_FB_HIST_OFF + histBin], 1u);
 
-  let noise = svtInterleavedGradientNoise(vec2f(posX, posY), f32(frameIdx & 7u));
-  let lod4k = max(0.0, computedLevel + svtUniforms.vtParams.x + noise);
-  let desiredMip = u32(clamp(floor(lod4k), 0.0, 10.0));
+  // Deterministic nearest-mip feedback avoids requesting both mip and mip+1 across transition zones.
+  let maxPtMip = select(4u, min(svtUniforms.debugFlags.w, 5u), svtUniforms.debugFlags.w >= 3u);
+  let baseLod8k = max(f32(minPtMip), computedLevel8k + svtUniforms.vtParams.x);
+  let desiredPtMip = u32(clamp(floor(baseLod8k + 0.5), f32(minPtMip), 10.0));
 
-  if (desiredMip <= 2u) {
-    let g = 32u >> desiredMip;
+  if (desiredPtMip <= maxPtMip) {
+    let g = 64u >> desiredPtMip;
     let tx = min(u32(uv.x * f32(g)), g - 1u);
     let ty = min(u32(uv.y * f32(g)), g - 1u);
-    let idx = fbBase + svtFbBaseForMip(desiredMip) + ty * g + tx;
+    let idx = fbBase + svtLibFbBaseForPtMip(desiredPtMip) + ty * g + tx;
     atomicAdd(&svtFeedback[idx], 1u);
   }
 }

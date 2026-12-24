@@ -30,6 +30,21 @@ import {
   readNanitePbrTextureManifest,
 } from '../../../src/shared/nanite/NanitePbrMaterial.js';
 import { readModelOptions } from '../../../src/shared/protocol/ModelProtocol.js';
+import type { PreparedGltfPbrModel } from '../../../src/shared/data/GltfPbrAsset.js';
+import { GltfPbrModelRuntime } from '../../../src/render/features/model/GltfPbrModelRuntime.js';
+import {
+  ModelLoaderCoordinator,
+  type ModelLoaderHost,
+} from '../../../src/render/features/model/ModelLoaderCoordinator.js';
+import {
+  PBR_MODEL_FLAG_PREV_VALID,
+  PBR_MODEL_FLAG_STATIONARY,
+} from '../../../src/render/features/model/PbrModelProgram.js';
+import type { FrameView } from '../../../src/render/pipeline/contracts/FrameView.js';
+import type { TemporalGeometry } from '../../../src/render/features/temporalReconstruction/TemporalGeometry.js';
+import { SvtTextureBank } from '../../../src/render/gpu/textures/svt/SvtTextureBank.js';
+import { NaniteSvtBank } from '../../../src/render/features/virtualGeometry/unified/textures/svt/NaniteSvtBank.js';
+import { SVT_FB_STRIDE, packSvtTileKey } from '../../../src/shared/textures/SvtTypes.js';
 import type { ResourceClient } from '../../../src/render/resources/ResourceClient.js';
 import { createNativeGeometryBackingFixture } from '../nativeGeometryBackingFixture.js';
 
@@ -1100,6 +1115,7 @@ test('NaniteTextureBank & NaniteSvtBank prevent duplicate NTC cursor resets, unm
   const svtHandle = await bank.registerMaterial({
     name: 'svt-owned-mat',
     svtEnabled: true,
+    targetMaxDimension: 8192,
     svtTileUrlTemplate: 'https://example.test/svt_{mip}_{tx}_{ty}.bin',
     albedoMips: [{ mip: 3, width: 512, height: 512, url: 'https://example.test/s.dds', format: 'bc7-srgb' }],
   });
@@ -1137,9 +1153,9 @@ test('NaniteTextureBank & NaniteSvtBank prevent duplicate NTC cursor resets, unm
   const svtInternals = svt as unknown as {
     _materialsBySvtIdx: (
       | {
-          residentTiles: Map<string, number>;
+          residentTiles: Map<number, number>;
           ntcGpu: unknown;
-          ptDirty: boolean;
+          ptDirtyMaxMip: number;
           alive: boolean;
           ptMip0: Uint32Array;
         }
@@ -1149,7 +1165,7 @@ test('NaniteTextureBank & NaniteSvtBank prevent duplicate NTC cursor resets, unm
       slotIndex: number;
       slotX: number;
       slotY: number;
-      key: string | undefined;
+      key: number | undefined;
       svtIdx: number;
       mip: number;
       tx: number;
@@ -1161,10 +1177,10 @@ test('NaniteTextureBank & NaniteSvtBank prevent duplicate NTC cursor resets, unm
       mip: number;
       tx: number;
       ty: number;
-      key: string;
+      key: number;
       patch?: unknown;
     }[];
-    _pendingNtcKeys: Set<string>;
+    _pendingNtcKeys: Set<number>;
     _frameCounter: number;
   };
   const svtIdx = svt.getSvtLayerIndex(svtHandle.slot);
@@ -1179,7 +1195,7 @@ test('NaniteTextureBank & NaniteSvtBank prevent duplicate NTC cursor resets, unm
   svtInternals._frameCounter = 100;
   for (let i = 0; i < svtInternals._poolSlots.length; i++) {
     const s = svtInternals._poolSlots[i]!;
-    s.key = `${svtIdx}:0:${i & 31}:${i >>> 5}`;
+    s.key = packSvtTileKey(svtIdx, 0, i & 31, i >>> 5);
     s.svtIdx = svtIdx;
     s.mip = 0;
     s.tx = i & 31;
@@ -1187,11 +1203,11 @@ test('NaniteTextureBank & NaniteSvtBank prevent duplicate NTC cursor resets, unm
     s.lastUsedFrame = i === 0 ? 1 : 99; // slot 0 is cold LRU victim; all others hot-locked!
     matEntry.residentTiles.set(s.key, i);
   }
-  matEntry.ptDirty = true;
+  matEntry.ptDirtyMaxMip = 0;
   (svt as unknown as { _rebuildDirtyPageTables: () => void })._rebuildDirtyPageTables();
   assert.notEqual(matEntry.ptMip0[0], 0x00ff0000, 'Old tile [0,0] must initially be mapped in page table');
 
-  const newKey = `${svtIdx}:0:31:31`;
+  const newKey = packSvtTileKey(svtIdx, 0, 31, 31);
   matEntry.residentTiles.delete(newKey);
   svtInternals._pendingNtcDecodes.push({ svtIdx, mip: 0, tx: 31, ty: 31, key: newKey, patch: {} });
   svtInternals._pendingNtcKeys.add(newKey);
@@ -1254,9 +1270,9 @@ test('NaniteTextureBank & NaniteSvtBank prevent duplicate NTC cursor resets, unm
   // Re-encode and settle(true) must commit new tile [31,31] and remove old tile [0,0].
   bank.encodeNtcDecodes(wrappedBackend.device.createCommandEncoder());
   bank.settle(true);
-  assert.equal(matEntry.residentTiles.has(`${svtIdx}:0:0:0`), false);
+  assert.equal(matEntry.residentTiles.has(packSvtTileKey(svtIdx, 0, 0, 0)), false);
   assert.equal(matEntry.residentTiles.has(newKey), true);
-  assert.notEqual(matEntry.ptMip0[31 * 32 + 31], 0x00ff0000);
+  assert.notEqual(matEntry.ptMip0[31 * 64 + 31], 0x00ff0000);
 
   (bank as unknown as { _ntcDecoder: unknown })._ntcDecoder = undefined;
   bank.releaseMaterial(svtHandle);
@@ -1345,36 +1361,40 @@ test('NaniteSvtBank dynamically grows and shrinks physical pool and tail layers 
   assert.equal(svt.tailLayers, 1);
   assert.equal(svt.gpuBytes, 0);
 
-  // 2. Registering 5 materials allocates EXACTLY 5 tail layers (~20.0 MiB RGBA8) instead of 16 layers (~64 MiB),
-  //    while physical pool stays in standby (0 slots, ~0 MiB) until tiles are actually needed.
+  // 2. Registering 5 materials allocates EXACTLY 5 256px tail layers (~5.0 MiB RGBA8 + ~0.33 MiB 6-level page table)
+  //    instead of 16x512 layers (~64 MiB), while physical pool stays in standby (0 slots, ~0 MiB) until tiles arrive.
   const handles = [];
   for (let i = 0; i < 5; i++) {
     handles.push(
       await bank.registerMaterial({
         name: `mat_${i}`,
         svtEnabled: true,
+        targetMaxDimension: i === 0 ? 8192 : 4096,
         svtImageTileUrlTemplate: `https://example.test/mat_${i}_{mip}_{tx}_{ty}.bin`,
         preferCompressed: false,
       })
     );
   }
+  assert.equal(svt.tailDimension, 256);
   assert.equal(svt.tailLayers, 5);
   assert.equal(svt.poolSlotsCapacity, 0);
   assert.equal(svt.poolAtlasDimension, 4);
   const standbyMiB = svt.gpuBytes / (1024 * 1024);
   assert.ok(
-    standbyMiB > 19.5 && standbyMiB < 21.0,
-    `Expected ~20.1 MiB tail-only standby, got ${standbyMiB.toFixed(2)}`
+    standbyMiB > 5.0 && standbyMiB < 5.7,
+    `Expected ~5.33 MiB 256px tail-only standby, got ${standbyMiB.toFixed(2)}`
   );
 
-  // 3. Incoming tiles grow physical pool on demand: 0 -> 64 (1088^2) -> 144 (1632^2) when hot slots exceed 64.
+  // 3. Incoming tiles (including ptMip 4 = 512px) grow physical pool on demand: 0 -> 64 (1088^2) -> 144 (1632^2).
   const svtInternals = svt as unknown as {
-    _materialsBySvtIdx: ({ residentTiles: Map<string, number>; ptMip0: Uint32Array } | undefined)[];
+    _materialsBySvtIdx: (
+      { residentTiles: Map<number, number>; ptMip0: Uint32Array; ptMip4: Uint32Array } | undefined
+    )[];
     _poolSlots: {
       slotIndex: number;
       slotX: number;
       slotY: number;
-      key: string | undefined;
+      key: number | undefined;
       svtIdx: number;
       mip: number;
       tx: number;
@@ -1387,7 +1407,7 @@ test('NaniteSvtBank dynamically grows and shrinks physical pool and tail layers 
       mip: number;
       tx: number;
       ty: number;
-      key: string;
+      key: number;
       data: Uint8Array;
     }[];
     _frameCounter: number;
@@ -1399,27 +1419,36 @@ test('NaniteSvtBank dynamically grows and shrinks physical pool and tail layers 
   svtInternals._pendingUploads.push({
     kind: 'bc',
     svtIdx: 0,
-    mip: 0,
+    mip: 4, // 512px paged tile (4x4 grid) cascades to 1K/2K/4K/8K!
     tx: 1,
     ty: 2,
-    key: '0:0:1:2',
+    key: packSvtTileKey(0, 4, 1, 2),
     data: dummyTileData,
   });
   svt.pumpPhysicalUploads(1000);
   assert.equal(svt.poolSlotsCapacity, 64, 'First tile batch should grow pool to Tier 1 (8x8 = 64 slots)');
   assert.equal(svt.poolAtlasDimension, 8 * 136);
+  const mat0 = svtInternals._materialsBySvtIdx[0]!;
+  assert.notEqual(mat0.ptMip4[2 * 4 + 1], 0x00ff0000, '512px tile must populate ptMip4');
+  assert.equal(
+    mat0.ptMip0[32 * 64 + 16],
+    mat0.ptMip4[2 * 4 + 1],
+    '512px tile must cascade cleanly down to ptMip0 (8K) cells'
+  );
+  const diagTier1 = svt.inspectDiagnostics();
+  assert.equal(diagTier1.tailDimension, 256);
+  assert.equal(diagTier1.tiles512, 1);
   const tier1MiB = svt.gpuBytes / (1024 * 1024);
-  assert.ok(tier1MiB > 33.0 && tier1MiB < 35.0, `Expected ~33.6 MiB at Tier 1, got ${tier1MiB.toFixed(2)}`);
+  assert.ok(tier1MiB > 18.4 && tier1MiB < 19.4, `Expected ~18.88 MiB at Tier 1, got ${tier1MiB.toFixed(2)}`);
 
   // Fill remaining 63 slots as hot-locked and push 1 more tile -> must grow cleanly to Tier 2 (12x12 = 144 slots)
   // while preserving existing slot 0 coordinates via 3 single rect copies.
-  const mat0 = svtInternals._materialsBySvtIdx[0]!;
   const origSlot0 = svtInternals._poolSlots[0]!;
   const origX = origSlot0.slotX;
   const origY = origSlot0.slotY;
   for (let i = 1; i < 64; i++) {
     const s = svtInternals._poolSlots[i]!;
-    s.key = `0:0:${i & 31}:${i >>> 5}`;
+    s.key = packSvtTileKey(0, 0, i & 31, i >>> 5);
     s.svtIdx = 0;
     s.mip = 0;
     s.tx = i & 31;
@@ -1435,7 +1464,7 @@ test('NaniteSvtBank dynamically grows and shrinks physical pool and tail layers 
     mip: 0,
     tx: 20,
     ty: 20,
-    key: '0:0:20:20',
+    key: packSvtTileKey(0, 0, 20, 20),
     data: dummyTileData,
   });
   svt.pumpPhysicalUploads(1500);
@@ -1473,7 +1502,7 @@ test('NaniteSvtBank dynamically grows and shrinks physical pool and tail layers 
   );
   assert.equal(svt.poolAtlasDimension, 4);
   assert.equal(mat0.residentTiles.size, 0);
-  assert.equal(svt.gpuBytes / (1024 * 1024) < 21.0, true);
+  assert.equal(svt.gpuBytes / (1024 * 1024) < 5.8, true);
 
   // 6. clearPhysicalPool() immediately shrinks back to standby, and releasing all materials reclaims tail VRAM to 0.
   svtInternals._lastWantedCount = 10;
@@ -1483,7 +1512,7 @@ test('NaniteSvtBank dynamically grows and shrinks physical pool and tail layers 
     mip: 0,
     tx: 3,
     ty: 3,
-    key: '0:0:3:3',
+    key: packSvtTileKey(0, 0, 3, 3),
     data: dummyTileData,
   });
   svt.pumpPhysicalUploads(10000);
@@ -1502,5 +1531,1548 @@ test('NaniteSvtBank dynamically grows and shrinks physical pool and tail layers 
   assert.equal(svt.tailLayers, 1);
   assert.equal(svt.gpuBytes, 0, 'Releasing all SVT materials must reclaim tail & pool VRAM to 0');
   assert.ok(destroyedTextures >= 12, 'Old pool & tail textures must be explicitly destroyed on resize');
+
+  // 7. Dense multi-texture oblique mode (tailDimension = 128): 5 RGBA8 tail layers use ~1.58 MiB, and ptMip 5 (256px) cascades cleanly!
+  const svt128 = await bank.ensureSvtBank('rgba8', 128);
+  assert.equal(svt128.tailDimension, 128);
+  const denseHandles = [];
+  for (let i = 0; i < 5; i++) {
+    denseHandles.push(
+      await bank.registerMaterial({
+        name: `oblique_${i}`,
+        svtEnabled: true,
+        targetMaxDimension: i === 0 ? 8192 : 4096,
+        svtTailDimension: 128,
+        svtImageTileUrlTemplate: `https://example.test/oblique_${i}_{mip}_{tx}_{ty}.bin`,
+        preferCompressed: false,
+      })
+    );
+  }
+  const denseStandbyMiB = svt128.gpuBytes / (1024 * 1024);
+  assert.ok(
+    denseStandbyMiB > 1.4 && denseStandbyMiB < 1.8,
+    `Expected ~1.58 MiB 128px tail-only standby, got ${denseStandbyMiB.toFixed(2)}`
+  );
+  const svt128Internals = svt128 as unknown as {
+    _materialsBySvtIdx: ({ ptMip0: Uint32Array; ptMip5: Uint32Array } | undefined)[];
+    _pendingUploads: {
+      kind: 'bc';
+      svtIdx: number;
+      mip: number;
+      tx: number;
+      ty: number;
+      key: number;
+      data: Uint8Array;
+    }[];
+  };
+  svt128Internals._pendingUploads.push({
+    kind: 'bc',
+    svtIdx: 0,
+    mip: 5, // 256px paged tile (2x2 grid)
+    tx: 1,
+    ty: 0,
+    key: packSvtTileKey(0, 5, 1, 0),
+    data: dummyTileData,
+  });
+  svt128.pumpPhysicalUploads(12000);
+  const obliqueMat0 = svt128Internals._materialsBySvtIdx[0]!;
+  assert.notEqual(
+    obliqueMat0.ptMip5[1],
+    0x00ff0000,
+    '256px tile must populate ptMip5 when tailDimension=128'
+  );
+  assert.equal(
+    obliqueMat0.ptMip0[32],
+    obliqueMat0.ptMip5[1],
+    '256px tile must cascade cleanly down to ptMip0 (8K) cells'
+  );
+  assert.equal(svt128.inspectDiagnostics().tiles256, 1);
+  for (const h of denseHandles) {
+    bank.releaseMaterial(h);
+  }
   bank.destroy();
+});
+
+function makeMinimalPreparedGltf(materialNames: readonly string[]): PreparedGltfPbrModel {
+  const idMat = new Float64Array(Matrix4.toArray(Matrix4.IDENTITY, new Array<number>(16)));
+  return {
+    geometries: [
+      {
+        positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+        uvs: new Float32Array([0, 0, 1, 0, 0, 1]),
+        normalsAndTangents: new Float32Array([0, 0, 1, 1, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1]),
+        indices: new Uint16Array([0, 1, 2]),
+        vertexCount: 3,
+        indexCount: 3,
+        minimum: [0, 0, 0],
+        maximum: [1, 1, 0],
+      },
+    ],
+    materials: materialNames.map((name, index) => ({
+      index,
+      name,
+      baseColorFactor: [1, 1, 1, 1] as const,
+      roughnessFactor: 0.8,
+      metallicFactor: 0,
+      normalScale: 1,
+      doubleSided: false,
+      translucent: false,
+      albedo: undefined,
+      arm: undefined,
+      normal: undefined,
+      ntc: undefined,
+      jpegBlock: undefined,
+    })),
+    images: [],
+    draws: materialNames.map((_, materialIndex) => ({
+      geometryIndex: 0,
+      materialIndex,
+      worldMatrix: idMat,
+      doubleSided: false,
+    })),
+    minimum: [0, 0, 0],
+    maximum: [1, 1, 0],
+  };
+}
+
+function createSvtCapableMockBackend(
+  fixture: Awaited<ReturnType<typeof createNativeGeometryBackingFixture>>,
+  bc: boolean
+) {
+  const origQueue = fixture.backend.device.queue;
+  const wrappedDevice = new Proxy(fixture.backend.device, {
+    get(target, prop) {
+      if (prop === 'createTexture') {
+        return (desc: GPUTextureDescriptor) =>
+          ({
+            label: desc.label ?? '',
+            width: typeof desc.size === 'object' && 'width' in desc.size ? desc.size.width : 1,
+            height: typeof desc.size === 'object' && 'height' in desc.size ? desc.size.height : 1,
+            mipLevelCount: desc.mipLevelCount ?? 1,
+            format: desc.format,
+            createView: () => ({}),
+            destroy: () => {},
+          }) as unknown as GPUTexture;
+      }
+      if (prop === 'createSampler') {
+        return () => ({}) as unknown as GPUSampler;
+      }
+      if (prop === 'createCommandEncoder') {
+        return () => ({
+          copyTextureToTexture: () => {},
+          copyBufferToBuffer: () => {},
+          clearBuffer: () => {},
+          finish: () => ({}),
+        });
+      }
+      if (prop === 'queue') {
+        return {
+          ...origQueue,
+          writeBuffer: origQueue.writeBuffer.bind(origQueue),
+          writeTexture: () => {},
+          copyExternalImageToTexture: () => {},
+          submit: () => {},
+        };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  });
+  return new Proxy(fixture.backend, {
+    get(target, prop) {
+      if (prop === 'device') {
+        return wrappedDevice;
+      }
+      if (prop === 'supportedTextureCompressions') {
+        return { bc, astc: false, etc2: false };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  }) as unknown as typeof fixture.backend;
+}
+
+test('GltfPbrModelRuntime rolls back SVT slots on tail failure or abort and allows subsequent format switch (P0-1)', async (t) => {
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 64 },
+  });
+  t.after(fixture.close);
+  let releasePendingTail!: () => void;
+  let startedAbortedTail = false;
+  const mockResources = {
+    fetch() {
+      return { id: 1, promise: Promise.resolve(new ArrayBuffer(0)), cancel() {}, setPriority() {} };
+    },
+    decodeTexture(req: { readonly url?: string; readonly usage?: string }, signal?: AbortSignal) {
+      const url = req.url ?? '';
+      if (url.includes('fail_404')) {
+        return {
+          id: 2,
+          promise: Promise.reject(new Error('HTTP 404')),
+          cancel() {},
+          setPriority() {},
+        };
+      }
+      if (url.includes('hang_abort')) {
+        startedAbortedTail = true;
+        return {
+          id: 3,
+          promise: new Promise((_resolve, reject) => {
+            signal?.addEventListener('abort', () => reject(new Error('Aborted')), { once: true });
+            releasePendingTail = () => reject(new Error('Forced stop'));
+          }),
+          cancel() {},
+          setPriority() {},
+        };
+      }
+      const data = new Uint8Array(64 * 64 * 16);
+      return {
+        id: 4,
+        promise: Promise.resolve({
+          sourceKind: 'dds' as const,
+          format: req.usage === 'normal' ? ('bc5-rg-unorm' as const) : ('bc7-rgba-unorm' as const),
+          width: 256,
+          height: 256,
+          levels: [{ width: 256, height: 256, bytesPerRow: 64 * 16, rowsPerImage: 64, data }],
+        }),
+        cancel() {},
+        setPriority() {},
+      };
+    },
+  } as unknown as ResourceClient;
+
+  const wrappedBackend = createSvtCapableMockBackend(fixture, true);
+
+  const runtime = await GltfPbrModelRuntime.create(wrappedBackend, mockResources);
+  const internals = runtime as unknown as {
+    _svtBank: SvtTextureBank | undefined;
+    _svtKeyToSlot: Map<string, number>;
+    _svtSlotRefCounts: Int32Array;
+    _usedSvtSlots: Uint8Array;
+  };
+  const identity = Matrix4.toArray(Matrix4.IDENTITY, new Array<number>(16));
+
+  // 1. Mid-load 404 failure on material 2 must roll back material 1 & 3 SVT registrations completely.
+  await assert.rejects(
+    runtime.mountModel({
+      modelId: 1,
+      baseUrl: 'https://example.test/fort/',
+      prepared: makeMinimalPreparedGltf(['wall', 'trim', 'plaster']),
+      descriptor: {
+        textureMode: 'svt',
+        svt: { enabled: true, virtualDimension: 8192, tailDimension: 256, tileCodec: 'dds-zstd' },
+        materialOverrides: [
+          {
+            materialName: 'wall',
+            codec: 'svt',
+            svtTileCodec: 'dds-zstd',
+            albedoUrl: 'wall_diff.dds.zst',
+            armUrl: 'wall_arm.dds.zst',
+            normalUrl: 'wall_nor.dds.zst',
+          },
+          {
+            materialName: 'trim',
+            codec: 'svt',
+            svtTileCodec: 'dds-zstd',
+            albedoUrl: 'fail_404.dds.zst',
+            armUrl: 'trim_arm.dds.zst',
+            normalUrl: 'trim_nor.dds.zst',
+          },
+          {
+            materialName: 'plaster',
+            codec: 'svt',
+            svtTileCodec: 'dds-zstd',
+            albedoUrl: 'plaster_diff.dds.zst',
+            armUrl: 'plaster_arm.dds.zst',
+            normalUrl: 'plaster_nor.dds.zst',
+          },
+        ],
+      },
+      modelMatrix: identity,
+      scale: 1,
+      show: true,
+      cacheBinding: undefined,
+      signal: new AbortController().signal,
+    }),
+    /HTTP 404/
+  );
+  assert.equal(internals._svtBank?.hasActiveMaterials, false, '404 failure must not leak SVT materials');
+  assert.equal(internals._svtKeyToSlot.size, 0, '404 failure must clear _svtKeyToSlot');
+  assert.equal(
+    internals._usedSvtSlots.reduce((a, b) => a + b, 0),
+    0,
+    '404 failure must release all _usedSvtSlots'
+  );
+  assert.equal(
+    internals._svtSlotRefCounts.reduce((a, b) => a + b, 0),
+    0,
+    '404 failure must zero all _svtSlotRefCounts'
+  );
+
+  // 2. Abort mid-load must also roll back cleanly and allow switching poolFormat (bc7-bc5 -> rgba8).
+  const abortCtrl = new AbortController();
+  const mountPromise = runtime.mountModel({
+    modelId: 2,
+    baseUrl: 'https://example.test/fort/',
+    prepared: makeMinimalPreparedGltf(['wall', 'trim']),
+    descriptor: {
+      textureMode: 'svt',
+      svt: { enabled: true, virtualDimension: 8192, tailDimension: 256, tileCodec: 'dds-zstd' },
+      materialOverrides: [
+        {
+          materialName: 'wall',
+          codec: 'svt',
+          svtTileCodec: 'dds-zstd',
+          albedoUrl: 'wall_diff.dds.zst',
+          armUrl: 'wall_arm.dds.zst',
+          normalUrl: 'wall_nor.dds.zst',
+        },
+        {
+          materialName: 'trim',
+          codec: 'svt',
+          svtTileCodec: 'dds-zstd',
+          albedoUrl: 'hang_abort.dds.zst',
+          armUrl: 'trim_arm.dds.zst',
+          normalUrl: 'trim_nor.dds.zst',
+        },
+      ],
+    },
+    modelMatrix: identity,
+    scale: 1,
+    show: true,
+    cacheBinding: undefined,
+    signal: abortCtrl.signal,
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(startedAbortedTail, true);
+  abortCtrl.abort(new Error('User switched mode'));
+  await assert.rejects(mountPromise);
+  releasePendingTail?.();
+  assert.equal(internals._svtBank?.hasActiveMaterials, false, 'Abort must not leak SVT materials');
+  assert.equal(internals._svtKeyToSlot.size, 0);
+  assert.equal(
+    internals._usedSvtSlots.reduce((a, b) => a + b, 0),
+    0
+  );
+  internals._svtBank?.setPoolFormat('rgba8');
+  assert.equal(internals._svtBank?.poolFormat, 'rgba8');
+  runtime.destroy();
+});
+
+test('GltfPbrModelRuntime evaluates current-frame stationary/convention live against baseView and reports dynamic motion (P0-2)', async (t) => {
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 64 },
+  });
+  t.after(fixture.close);
+  const mockResources = {
+    fetch() {
+      return { id: 1, promise: Promise.resolve(new ArrayBuffer(0)), cancel() {}, setPriority() {} };
+    },
+  } as unknown as ResourceClient;
+  const runtime = await GltfPbrModelRuntime.create(
+    createSvtCapableMockBackend(fixture, false),
+    mockResources
+  );
+  const identity = Matrix4.toArray(Matrix4.IDENTITY, new Array<number>(16));
+  const mounted = await runtime.mountModel({
+    modelId: 10,
+    baseUrl: 'https://example.test/',
+    prepared: makeMinimalPreparedGltf(['plain']),
+    descriptor: {},
+    modelMatrix: identity,
+    scale: 1,
+    show: true,
+    cacheBinding: undefined,
+    signal: new AbortController().signal,
+  });
+
+  const makeView = (
+    tx: number,
+    depthConvention: FrameView['depthConvention'] = 'reverse-z-infinite-perspective'
+  ): FrameView => {
+    const viewMatrix = Matrix4.fromTranslation(new Cartesian3(tx, 0, -10));
+    const projection = Matrix4.clone(Matrix4.IDENTITY);
+    const relativeViewProjection = Matrix4.clone(projection);
+    return {
+      viewMatrix,
+      projection,
+      relativeViewProjection,
+      positionWC: new Cartesian3(-tx, 0, 10),
+      positionHigh: [-tx, 0, 10, 0],
+      positionLow: [0, 0, 0, 0],
+      depthConvention,
+      jitterUv: [0.001, -0.002],
+      viewRevision: 1,
+      projectionRevision: 1,
+    } as unknown as FrameView;
+  };
+
+  const base0 = makeView(0);
+  const mockHistory = {
+    valid: true,
+    stationary: true, // Stale value from previous frame BEFORE temporal.beginFrame() runs!
+    depthConvention: 'reverse-z-infinite-perspective' as FrameView['depthConvention'],
+    previousView: Matrix4.clone(base0.viewMatrix),
+    previousProjection: Matrix4.clone(base0.projection),
+    previousRelativeViewProjection: Matrix4.clone(base0.relativeViewProjection),
+    previousCameraHigh: new Float64Array([0, 0, 10, 0]),
+    previousCameraLow: new Float64Array([0, 0, 0, 0]),
+  };
+  const mockTemporal = {
+    history: mockHistory,
+    jitter: { uv: new Float64Array([0.001, -0.002]) },
+  } as unknown as TemporalGeometry;
+
+  const internals = runtime as unknown as {
+    _viewFloats: Float32Array;
+    _drawUniformStaging: ArrayBuffer;
+  };
+  const drawFlags = (): number => new Uint32Array(internals._drawUniformStaging)[68]!;
+
+  // Frame 0: first frame of newly mounted draw -> hasPrev=false, settle(true) commits prev pose.
+  runtime.prepareFrame(base0, 1, mockTemporal, base0);
+  assert.equal((drawFlags() & PBR_MODEL_FLAG_PREV_VALID) !== 0, false);
+  assert.equal((drawFlags() & PBR_MODEL_FLAG_STATIONARY) !== 0, false);
+  runtime.settle(true);
+
+  // Frame 1: truly stationary camera + unmoved model -> stationary=true & PBR_MODEL_FLAG_STATIONARY set.
+  runtime.prepareFrame(base0, 1, mockTemporal, base0);
+  assert.equal(internals._viewFloats[50], 1, 'validPrev=1');
+  assert.equal(internals._viewFloats[51], 1, 'cameraStationary=1 on truly stationary frame');
+  assert.equal((drawFlags() & PBR_MODEL_FLAG_STATIONARY) !== 0, true);
+  assert.equal(runtime.hasDynamicMotion, false);
+  runtime.settle(true);
+
+  // Frame 2 (P0-2 core repro): camera MOVES (tx=0.12) while temporal.history.stationary is STILL stale `true`!
+  const movedBase = makeView(0.12);
+  runtime.prepareFrame(movedBase, 1, mockTemporal, movedBase);
+  assert.equal(internals._viewFloats[50], 1, 'history still valid across translation');
+  assert.equal(
+    internals._viewFloats[51],
+    0,
+    'cameraStationary MUST be 0 immediately on first moving frame despite stale history.stationary=true'
+  );
+  assert.equal(
+    (drawFlags() & PBR_MODEL_FLAG_STATIONARY) !== 0,
+    false,
+    'PBR_MODEL_FLAG_STATIONARY MUST NOT be set on first moving frame'
+  );
+  runtime.settle(true);
+
+  // Frame 3: perspective -> orthographic switch while temporal.history.valid is still stale `true`.
+  const orthoBase = makeView(0, 'reverse-z-finite-orthographic');
+  runtime.prepareFrame(orthoBase, 1, mockTemporal, orthoBase);
+  assert.equal(
+    internals._viewFloats[50],
+    0,
+    'validPrev MUST be 0 immediately on depthConvention switch before temporal.beginFrame()'
+  );
+  assert.equal(internals._viewFloats[51], 0);
+  runtime.settle(true);
+
+  // Frame 4: camera stationary, model calls setPlacement() -> must clear stationary & report hasDynamicMotion=true.
+  const shiftedMat = Matrix4.toArray(
+    Matrix4.fromTranslation(new Cartesian3(0.5, 0, 0)),
+    new Array<number>(16)
+  );
+  mounted.setPlacement(shiftedMat, 1);
+  runtime.prepareFrame(base0, 1, mockTemporal, base0);
+  assert.equal(runtime.hasDynamicMotion, true, 'Moved glTF PBR model must report hasDynamicMotion=true');
+  assert.equal((drawFlags() & PBR_MODEL_FLAG_PREV_VALID) !== 0, true);
+  assert.equal((drawFlags() & PBR_MODEL_FLAG_STATIONARY) !== 0, false);
+  // Aborted frame (settle(false)) must preserve movedSinceCommit for retry!
+  runtime.settle(false);
+  runtime.prepareFrame(base0, 1, mockTemporal, base0);
+  assert.equal(runtime.hasDynamicMotion, true, 'settle(false) must preserve dynamic motion flag for retry');
+  runtime.settle(true);
+  // Next stationary frame after accepted submit returns to stationary.
+  runtime.prepareFrame(base0, 1, mockTemporal, base0);
+  assert.equal(runtime.hasDynamicMotion, false);
+  assert.equal((drawFlags() & PBR_MODEL_FLAG_STATIONARY) !== 0, true);
+  runtime.settle(true);
+
+  mounted.destroy();
+  runtime.destroy();
+});
+
+test('SvtTextureBank._allocateSlot enforces UE5 Active-Lock Pin Guard under full 576-slot hot load (P0-3)', async (t) => {
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 64 },
+  });
+  t.after(fixture.close);
+  const mockResources = {
+    fetch() {
+      return { id: 1, promise: Promise.resolve(new ArrayBuffer(0)), cancel() {}, setPriority() {} };
+    },
+  } as unknown as ResourceClient;
+  const svtBank = await SvtTextureBank.create(
+    createSvtCapableMockBackend(fixture, true),
+    mockResources,
+    'bc7-bc5',
+    256
+  );
+  svtBank.registerMaterial({
+    slot: 0,
+    name: 'wall_8k',
+    tileCodec: 'dds-zstd',
+    virtualDimension: 8192,
+    baseColorFactor: [1, 1, 1, 1],
+    roughnessFactor: 0.8,
+    metallicFactor: 0,
+    doubleSided: false,
+    tileUrlTemplate: 'https://example.test/m{mip}_{x}_{y}.svt',
+  });
+
+  const internals = svtBank as unknown as {
+    _frameCounter: number;
+    _growPhysicalPool(side: number): void;
+    _poolSlots: {
+      slotIndex: number;
+      key: number | undefined;
+      svtIdx: number;
+      mip: number;
+      tx: number;
+      ty: number;
+      lastUsedFrame: number;
+    }[];
+    _materialsBySvtIdx: ({ residentTiles: Map<number, number> } | undefined)[];
+    _pendingUploads: {
+      kind: 'packedBc';
+      svtIdx: number;
+      mip: number;
+      tx: number;
+      ty: number;
+      key: number;
+      data: Uint8Array;
+    }[];
+  };
+  internals._growPhysicalPool(24); // Full 576-slot ceiling
+  assert.equal(internals._poolSlots.length, 576);
+  internals._frameCounter = 100;
+  const mat0 = internals._materialsBySvtIdx[0]!;
+  for (let i = 0; i < 576; i++) {
+    const s = internals._poolSlots[i]!;
+    const tx = i & 63;
+    const ty = i >>> 6;
+    const key = packSvtTileKey(0, 0, tx, ty);
+    s.key = key;
+    s.svtIdx = 0;
+    s.mip = 0;
+    s.tx = tx;
+    s.ty = ty;
+    s.lastUsedFrame = 95; // Hot-locked within ACTIVE_LOCK_FRAMES (32): 95 >= 101 - 32
+    mat0.residentTiles.set(key, i);
+  }
+
+  const dummyBcPacket = new Uint8Array(34 * 34 * 16 * 3);
+  const key6363 = packSvtTileKey(0, 0, 63, 63);
+  internals._pendingUploads.push({
+    kind: 'packedBc',
+    svtIdx: 0,
+    mip: 0,
+    tx: 63,
+    ty: 63,
+    key: key6363,
+    data: dummyBcPacket,
+  });
+  svtBank.prepareFrame(); // frameCounter becomes 101, lockCutoff = 69 -> all 576 slots hot-locked!
+  let diag = svtBank.inspectDiagnostics();
+  assert.equal(diag.tileEvictions, 0, 'All-hot 576 pool must NOT evict any active-locked visible tile');
+  assert.equal(mat0.residentTiles.has(key6363), false);
+  assert.equal(mat0.residentTiles.size, 576);
+
+  // Cool down slot #7 below lockCutoff (68 < 102 - 32 = 70) -> ONLY slot #7 may be evicted.
+  const coldKey = internals._poolSlots[7]!.key!;
+  internals._poolSlots[7]!.lastUsedFrame = 68;
+  internals._pendingUploads.push({
+    kind: 'packedBc',
+    svtIdx: 0,
+    mip: 0,
+    tx: 63,
+    ty: 63,
+    key: key6363,
+    data: dummyBcPacket,
+  });
+  svtBank.prepareFrame(); // frameCounter becomes 102, lockCutoff = 70
+  diag = svtBank.inspectDiagnostics();
+  assert.equal(diag.tileEvictions, 1, 'Exactly one cold slot must be evicted');
+  assert.equal(mat0.residentTiles.has(coldKey), false, 'Cold slot #7 was evicted');
+  assert.equal(mat0.residentTiles.get(key6363), 7, 'New tile placed into evicted cold slot #7');
+  assert.equal(mat0.residentTiles.size, 576);
+  svtBank.destroy();
+});
+
+test('SvtTextureBank resolves live tail texture after concurrent resize and guards abort/clear/unmap (P1-1 & P1-5)', async (t) => {
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 64 },
+  });
+  t.after(fixture.close);
+
+  const destroyedSet = new Set<object>();
+  let copiedToDestroyed = false;
+  let copyCount = 0;
+  const origQueue = fixture.backend.device.queue;
+  const wrappedDevice = new Proxy(fixture.backend.device, {
+    get(target, prop) {
+      if (prop === 'createTexture') {
+        return (desc: GPUTextureDescriptor) => {
+          const tex = {
+            label: desc.label ?? '',
+            width: typeof desc.size === 'object' && 'width' in desc.size ? desc.size.width : 1,
+            height: typeof desc.size === 'object' && 'height' in desc.size ? desc.size.height : 1,
+            mipLevelCount: desc.mipLevelCount ?? 1,
+            format: desc.format,
+            createView: () => ({}),
+            destroy: () => {
+              destroyedSet.add(tex);
+            },
+          };
+          return tex as unknown as GPUTexture;
+        };
+      }
+      if (prop === 'createSampler') {
+        return () => ({}) as unknown as GPUSampler;
+      }
+      if (prop === 'createCommandEncoder') {
+        return () => ({
+          copyTextureToTexture: (_src: unknown, dst: { texture: object }) => {
+            copyCount++;
+            if (destroyedSet.has(dst.texture)) {
+              copiedToDestroyed = true;
+            }
+          },
+          copyBufferToBuffer: () => {},
+          clearBuffer: () => {},
+          finish: () => ({}),
+        });
+      }
+      if (prop === 'queue') {
+        return {
+          ...origQueue,
+          writeBuffer: origQueue.writeBuffer.bind(origQueue),
+          writeTexture: () => {},
+          copyExternalImageToTexture: () => {},
+          submit: () => {},
+        };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  });
+  const backend = new Proxy(fixture.backend, {
+    get(target, prop) {
+      if (prop === 'device') {
+        return wrappedDevice;
+      }
+      if (prop === 'createTextureResource') {
+        return (desc: GPUTextureDescriptor) => wrappedDevice.createTexture(desc);
+      }
+      if (prop === 'releaseTextureResource') {
+        return (tex: GPUTexture) => tex.destroy();
+      }
+      if (prop === 'supportedTextureCompressions') {
+        return { bc: false, astc: false, etc2: false };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  }) as unknown as typeof fixture.backend;
+  const mockResources = {
+    fetch() {
+      return { id: 1, promise: Promise.resolve(new ArrayBuffer(0)), cancel() {}, setPriority() {} };
+    },
+  } as unknown as ResourceClient;
+
+  const svtBank = await SvtTextureBank.create(backend, mockResources, 'rgba8', 256);
+  svtBank.registerMaterial({
+    slot: 0,
+    name: 'mat0',
+    tileCodec: 'image',
+    virtualDimension: 4096,
+    baseColorFactor: [1, 1, 1, 1],
+    roughnessFactor: 0.8,
+    metallicFactor: 0,
+    doubleSided: false,
+    tileUrlTemplate: 'https://example.test/m{mip}_{x}_{y}.wbin',
+  });
+
+  // P1-1: Suspend _uploadBitmapTailChannel inside _mipmapGenerator.prepare while concurrent registerMaterial resizes tail arrays!
+  const internals = svtBank as unknown as {
+    _mipmapGenerator: {
+      prepare(opts: { texture: GPUTexture; signal: AbortSignal }): Promise<object>;
+      encode(): void;
+      release(): void;
+    };
+    _materialsBySvtIdx: (
+      | {
+          svtIdx: number;
+          alive: boolean;
+          ptMip0: Uint32Array;
+          ptMip1: Uint32Array;
+        }
+      | undefined
+    )[];
+    _uploadBitmapTailChannel(
+      bmp: ImageBitmap,
+      channel: 'albedo' | 'arm' | 'normal',
+      entry: object,
+      srgb: boolean,
+      signal: AbortSignal
+    ): Promise<void>;
+    _pendingUploads: {
+      kind: 'packedBc';
+      svtIdx: number;
+      mip: number;
+      tx: number;
+      ty: number;
+      key: number;
+      data: Uint8Array;
+    }[];
+    _uniformU32: Uint32Array;
+    _frameCounter: number;
+    _readbackMapped: [boolean, boolean];
+    _consumeReadbackAsync(rbIdx: number, rbBuf: GPUBuffer): Promise<void>;
+    _processFeedbackData(data: Uint32Array): void;
+  };
+  let resumePrepare!: () => void;
+  internals._mipmapGenerator = {
+    prepare: () =>
+      new Promise<object>((resolve) => {
+        resumePrepare = () => resolve({});
+      }),
+    encode: () => {},
+    release: () => {},
+    destroy: () => {},
+  } as unknown as typeof internals._mipmapGenerator;
+  const fakeBmp = { width: 256, height: 256, close() {} } as unknown as ImageBitmap;
+  const uploadPromise = internals._uploadBitmapTailChannel(
+    fakeBmp,
+    'albedo',
+    internals._materialsBySvtIdx[0]!,
+    true,
+    new AbortController().signal
+  );
+  // Trigger tail array resize (1 -> 2 layers), destroying old _tailAlbedoTex while upload is suspended!
+  svtBank.registerMaterial({
+    slot: 1,
+    name: 'mat1',
+    tileCodec: 'image',
+    virtualDimension: 4096,
+    baseColorFactor: [1, 1, 1, 1],
+    roughnessFactor: 0.8,
+    metallicFactor: 0,
+    doubleSided: false,
+  });
+  resumePrepare();
+  await uploadPromise;
+  assert.ok(copyCount > 0, 'Bitmap tail mip copies must execute');
+  assert.equal(
+    copiedToDestroyed,
+    false,
+    'P1-1: Must copy into live resized tail texture, never destroyed old texture'
+  );
+
+  // P1-5A: Abort before encodeFeedbackReadback() must roll back _frameCounter and keep SVT_PT_FLAG_FRESH intact!
+  internals._pendingUploads.push({
+    kind: 'packedBc',
+    svtIdx: 0,
+    mip: 1,
+    tx: 0,
+    ty: 0,
+    key: packSvtTileKey(0, 1, 0, 0),
+    data: new Uint8Array(34 * 34 * 16 * 3),
+  });
+  svtBank.prepareFrame(); // frameCounter=1, tile uploaded with FRESH bit 0x00100000
+  assert.equal((internals._materialsBySvtIdx[0]!.ptMip1[0]! & 0x00100000) !== 0, true);
+  svtBank.settle(false); // Abort WITHOUT calling encodeFeedbackReadback!
+  assert.equal(
+    internals._frameCounter,
+    0,
+    'P1-5A: settle(false) must roll back _frameCounter even before encodeFeedbackReadback'
+  );
+  svtBank.prepareFrame(); // Retry frame 1 -> FRESH bit must still be preserved!
+  assert.equal((internals._materialsBySvtIdx[0]!.ptMip1[0]! & 0x00100000) !== 0, true);
+  svtBank.settle(true); // Now submit succeeds
+  svtBank.prepareFrame(); // Frame 2 -> FRESH bit expires cleanly!
+  assert.equal((internals._materialsBySvtIdx[0]!.ptMip1[0]! & 0x00100000) !== 0, false);
+  svtBank.settle(true);
+
+  // P1-5B: clearPhysicalPool() must assert 1-frame poolResetFresh bit (debugFlags.x & 2) then auto-clear!
+  svtBank.clearPhysicalPool();
+  svtBank.prepareFrame();
+  assert.equal(
+    (internals._uniformU32[0]! & 2) !== 0,
+    true,
+    'P1-5B: frame after clearPhysicalPool must set debugFlags.x bit 1'
+  );
+  svtBank.settle(true);
+  svtBank.prepareFrame();
+  assert.equal(
+    (internals._uniformU32[0]! & 2) !== 0,
+    false,
+    'P1-5B: subsequent frame must clear debugFlags.x bit 1'
+  );
+  svtBank.settle(true);
+
+  // P1-5C: Exception inside _processFeedbackData must still call rbBuf.unmap() in finally!
+  let unmapped = false;
+  const fakeRb = {
+    mapAsync: async () => {},
+    getMappedRange: () => new ArrayBuffer(16),
+    unmap: () => {
+      unmapped = true;
+    },
+  } as unknown as GPUBuffer;
+  internals._readbackMapped[0] = true;
+  internals._processFeedbackData = () => {
+    throw new Error('Synthetic readback error');
+  };
+  await internals._consumeReadbackAsync(0, fakeRb);
+  assert.equal(unmapped, true, 'P1-5C: rbBuf.unmap() must run even when feedback processing throws');
+  assert.equal(internals._readbackMapped[0], false);
+  svtBank.destroy();
+});
+
+test('GltfPbrModelRuntime resets tailDimension to default 256, guards cross-format clash, and recovers _svtBankPromise on failure (P1-3)', async (t) => {
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 64 },
+  });
+  t.after(fixture.close);
+
+  const mockResources = {
+    fetch() {
+      return { id: 1, promise: Promise.resolve(new ArrayBuffer(0)), cancel() {}, setPriority() {} };
+    },
+    decodeTexture(req: { readonly usage?: string }) {
+      const data = new Uint8Array(64 * 64 * 16);
+      return {
+        id: 1,
+        promise: Promise.resolve({
+          sourceKind: 'dds' as const,
+          format: req.usage === 'normal' ? ('bc5-rg-unorm' as const) : ('bc7-rgba-unorm' as const),
+          width: 256,
+          height: 256,
+          levels: [
+            { width: 256, height: 256, bytesPerRow: 64 * 16, rowsPerImage: 64, data },
+            {
+              width: 128,
+              height: 128,
+              bytesPerRow: 32 * 16,
+              rowsPerImage: 32,
+              data: new Uint8Array(32 * 32 * 16),
+            },
+          ],
+        }),
+        cancel() {},
+        setPriority() {},
+      };
+    },
+  } as unknown as ResourceClient;
+
+  const runtime = await GltfPbrModelRuntime.create(createSvtCapableMockBackend(fixture, true), mockResources);
+  const identity = Matrix4.toArray(Matrix4.IDENTITY, new Array<number>(16));
+  const bcOverrides = [
+    {
+      materialName: 'wall',
+      codec: 'svt' as const,
+      svtTileCodec: 'dds-zstd' as const,
+      albedoUrl: 'wall_diff.dds.zst',
+      armUrl: 'wall_arm.dds.zst',
+      normalUrl: 'wall_nor.dds.zst',
+    },
+  ];
+
+  // 1. Mount tail=128 -> verify 128 -> reject incompatible concurrent rgba8 image SVT -> destroy -> mount omitted tail -> resets to 256!
+  const m128 = await runtime.mountModel({
+    modelId: 101,
+    baseUrl: 'https://example.test/fort/',
+    prepared: makeMinimalPreparedGltf(['wall']),
+    descriptor: {
+      textureMode: 'svt',
+      svt: { enabled: true, virtualDimension: 8192, tailDimension: 128, tileCodec: 'dds-zstd' },
+      materialOverrides: bcOverrides,
+    },
+    modelMatrix: identity,
+    scale: 1,
+    show: true,
+    cacheBinding: undefined,
+    signal: new AbortController().signal,
+  });
+  assert.equal(runtime.inspectDiagnostics().svt?.tailDimension, 128);
+
+  await assert.rejects(
+    runtime.mountModel({
+      modelId: 102,
+      baseUrl: 'https://example.test/fort/',
+      prepared: makeMinimalPreparedGltf(['wall']),
+      descriptor: {
+        textureMode: 'svt',
+        svt: { enabled: true, virtualDimension: 8192, tileCodec: 'image' },
+        materialOverrides: [
+          {
+            materialName: 'wall',
+            codec: 'svt',
+            svtTileCodec: 'image',
+            albedoUrl: 'wall_diff.webp',
+            armUrl: 'wall_arm.webp',
+            normalUrl: 'wall_nor.webp',
+          },
+        ],
+      },
+      modelMatrix: identity,
+      scale: 1,
+      show: true,
+      cacheBinding: undefined,
+      signal: new AbortController().signal,
+    }),
+    /pool format "rgba8" while active SVT models use "bc7-bc5"/
+  );
+  m128.destroy();
+
+  const mDefault = await runtime.mountModel({
+    modelId: 103,
+    baseUrl: 'https://example.test/fort/',
+    prepared: makeMinimalPreparedGltf(['wall']),
+    descriptor: {
+      textureMode: 'svt',
+      svt: { enabled: true, virtualDimension: 8192, tileCodec: 'dds-zstd' },
+      materialOverrides: bcOverrides,
+    },
+    modelMatrix: identity,
+    scale: 1,
+    show: true,
+    cacheBinding: undefined,
+    signal: new AbortController().signal,
+  });
+  assert.equal(
+    runtime.inspectDiagnostics().svt?.tailDimension,
+    256,
+    'P1-3: omitting tailDimension after a 128px model must reset SvtTextureBank back to default 256px'
+  );
+  mDefault.destroy();
+
+  // 2. Transient failure during _ensureSvtBank() must clear _svtBankPromise so subsequent mount recovers!
+  const runtime2 = await GltfPbrModelRuntime.create(
+    createSvtCapableMockBackend(fixture, true),
+    mockResources
+  );
+  const origRegister = runtime2.program.registerSvtVariant.bind(runtime2.program);
+  let failOnce = true;
+  runtime2.program.registerSvtVariant = async (layout) => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error('Transient shader compile error');
+    }
+    return origRegister(layout);
+  };
+  await assert.rejects(
+    runtime2.mountModel({
+      modelId: 201,
+      baseUrl: 'https://example.test/fort/',
+      prepared: makeMinimalPreparedGltf(['wall']),
+      descriptor: {
+        textureMode: 'svt',
+        svt: { enabled: true, virtualDimension: 8192, tileCodec: 'dds-zstd' },
+        materialOverrides: bcOverrides,
+      },
+      modelMatrix: identity,
+      scale: 1,
+      show: true,
+      cacheBinding: undefined,
+      signal: new AbortController().signal,
+    }),
+    /Transient shader compile error/
+  );
+  const recovered = await runtime2.mountModel({
+    modelId: 202,
+    baseUrl: 'https://example.test/fort/',
+    prepared: makeMinimalPreparedGltf(['wall']),
+    descriptor: {
+      textureMode: 'svt',
+      svt: { enabled: true, virtualDimension: 8192, tileCodec: 'dds-zstd' },
+      materialOverrides: bcOverrides,
+    },
+    modelMatrix: identity,
+    scale: 1,
+    show: true,
+    cacheBinding: undefined,
+    signal: new AbortController().signal,
+  });
+  assert.equal(runtime2.inspectDiagnostics().svt?.tailDimension, 256);
+  recovered.destroy();
+  runtime.destroy();
+  runtime2.destroy();
+});
+
+test('SvtTextureBank & NaniteSvtBank apply OPT-H3 split uniform writes, OPT-H4 incremental page-table uploads, and OPT-M2 active-trimmed feedback readback', async (t) => {
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 64 },
+  });
+  t.after(fixture.close);
+
+  interface WriteBufRec {
+    buf: GPUBuffer;
+    offset: number;
+    byteLength: number;
+  }
+  interface WriteTexRec {
+    label: string;
+    mipLevel: number;
+    z: number;
+  }
+  const writeBufCalls: WriteBufRec[] = [];
+  const writeTexCalls: WriteTexRec[] = [];
+  const copyBufSizes: number[] = [];
+  const clearBufSizes: number[] = [];
+
+  const origQueue = fixture.backend.device.queue;
+  const wrappedDevice = new Proxy(fixture.backend.device, {
+    get(target, prop) {
+      if (prop === 'createTexture') {
+        return (desc: GPUTextureDescriptor) =>
+          ({
+            label: desc.label ?? '',
+            width: typeof desc.size === 'object' && 'width' in desc.size ? desc.size.width : 1,
+            height: typeof desc.size === 'object' && 'height' in desc.size ? desc.size.height : 1,
+            mipLevelCount: desc.mipLevelCount ?? 1,
+            format: desc.format,
+            createView: () => ({}),
+            destroy: () => {},
+          }) as unknown as GPUTexture;
+      }
+      if (prop === 'createSampler') {
+        return () => ({}) as unknown as GPUSampler;
+      }
+      if (prop === 'createCommandEncoder') {
+        return () => ({
+          beginComputePass: () => ({
+            setPipeline: () => {},
+            setBindGroup: () => {},
+            dispatchWorkgroups: () => {},
+            end: () => {},
+          }),
+          copyTextureToTexture: () => {},
+          copyBufferToBuffer: (_src: unknown, _so: number, _dst: unknown, _do: number, size: number) => {
+            copyBufSizes.push(size);
+          },
+          clearBuffer: (_buf: unknown, _off: number, size: number) => {
+            clearBufSizes.push(size);
+          },
+          finish: () => ({}),
+        });
+      }
+      if (prop === 'queue') {
+        return {
+          ...origQueue,
+          writeBuffer: (
+            buf: GPUBuffer,
+            offset: number,
+            data: ArrayBufferView | ArrayBuffer,
+            dataOffset = 0,
+            size?: number
+          ) => {
+            const elemBytes = ArrayBuffer.isView(data)
+              ? 'BYTES_PER_ELEMENT' in data && typeof data.BYTES_PER_ELEMENT === 'number'
+                ? data.BYTES_PER_ELEMENT
+                : 1
+              : 1;
+            const byteLen = size !== undefined ? size * elemBytes : data.byteLength - dataOffset * elemBytes;
+            writeBufCalls.push({ buf, offset, byteLength: byteLen });
+            origQueue.writeBuffer(buf, offset, data as BufferSource, dataOffset, size);
+          },
+          writeTexture: (dst: {
+            readonly texture?: { readonly label?: string };
+            readonly mipLevel?: number;
+            readonly origin?: { readonly z?: number };
+          }) => {
+            writeTexCalls.push({
+              label: dst.texture?.label ?? '',
+              mipLevel: dst.mipLevel ?? 0,
+              z: dst.origin?.z ?? 0,
+            });
+          },
+          submit: () => {},
+        };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  });
+  const backend = new Proxy(fixture.backend, {
+    get(target, prop) {
+      if (prop === 'device') {
+        return wrappedDevice;
+      }
+      if (prop === 'createTextureResource') {
+        return (desc: GPUTextureDescriptor) => wrappedDevice.createTexture(desc);
+      }
+      if (prop === 'releaseTextureResource') {
+        return (tex: GPUTexture) => tex.destroy();
+      }
+      if (prop === 'supportedTextureCompressions') {
+        return { bc: true, astc: false, etc2: false };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  }) as unknown as typeof fixture.backend;
+  const mockResources = {
+    fetch() {
+      return { id: 1, promise: Promise.resolve(new ArrayBuffer(0)), cancel() {}, setPriority() {} };
+    },
+  } as unknown as ResourceClient;
+
+  // --- A. SvtTextureBank ---
+  const svtBank = await SvtTextureBank.create(backend, mockResources, 'bc7-bc5', 256);
+  svtBank.registerMaterial({
+    slot: 0,
+    name: 'mat4k',
+    tileCodec: 'dds-zstd',
+    virtualDimension: 4096,
+    baseColorFactor: [1, 1, 1, 1],
+    roughnessFactor: 0.8,
+    metallicFactor: 0,
+    doubleSided: false,
+    tileUrlTemplate: 'https://example.test/m4k_{mip}_{x}_{y}.svt',
+  });
+  svtBank.registerMaterial({
+    slot: 1,
+    name: 'mat8k',
+    tileCodec: 'dds-zstd',
+    virtualDimension: 8192,
+    baseColorFactor: [1, 1, 1, 1],
+    roughnessFactor: 0.8,
+    metallicFactor: 0,
+    doubleSided: false,
+    tileUrlTemplate: 'https://example.test/m8k_{mip}_{x}_{y}.svt',
+  });
+  svtBank.prepareFrame();
+  svtBank.settle(true);
+
+  // OPT-H3: steady-state frame must upload ONLY 32-byte header, never the full 16 KiB material table.
+  const svtInternals = svtBank as unknown as {
+    _uniformBuffer: GPUBuffer;
+    _frameCounter: number;
+    _pendingUploads: {
+      kind: 'packedBc';
+      svtIdx: number;
+      mip: number;
+      tx: number;
+      ty: number;
+      key: number;
+      data: Uint8Array;
+    }[];
+  };
+  writeBufCalls.length = 0;
+  svtBank.prepareFrame();
+  const svtUniformWrites = writeBufCalls.filter((c) => c.buf === svtInternals._uniformBuffer);
+  assert.equal(svtUniformWrites.length, 1);
+  assert.equal(svtUniformWrites[0]!.offset, 0);
+  assert.equal(svtUniformWrites[0]!.byteLength, 32, 'OPT-H3: SvtTextureBank steady-state write must be 32 B');
+  svtBank.settle(true);
+
+  // OPT-H4: 4K material skips mip 0 & mip 5; 8K mip-0 upload & fresh-expire upload ONLY mip 0.
+  const dummyBc = new Uint8Array(34 * 34 * 16 * 3);
+  writeTexCalls.length = 0;
+  svtInternals._pendingUploads.push({
+    kind: 'packedBc',
+    svtIdx: 0, // 4K
+    mip: 3, // 1K -> cascades 3, 2, 1 only (skips 0, 4, 5)
+    tx: 1,
+    ty: 1,
+    key: packSvtTileKey(0, 3, 1, 1),
+    data: dummyBc,
+  });
+  svtInternals._pendingUploads.push({
+    kind: 'packedBc',
+    svtIdx: 1, // 8K
+    mip: 0, // 8K -> writes mip 0 only
+    tx: 2,
+    ty: 3,
+    key: packSvtTileKey(1, 0, 2, 3),
+    data: dummyBc,
+  });
+  svtBank.prepareFrame();
+  const ptWritesMat4k = writeTexCalls
+    .filter((c) => c.label.startsWith('svt.pageTable') && c.z === 0)
+    .map((c) => c.mipLevel)
+    .sort((a, b) => a - b);
+  const ptWritesMat8k = writeTexCalls
+    .filter((c) => c.label.startsWith('svt.pageTable') && c.z === 1)
+    .map((c) => c.mipLevel);
+  assert.deepEqual(ptWritesMat4k, [1, 2, 3], 'OPT-H4: 4K mip=3 upload must write mips [1,2,3] only');
+  assert.deepEqual(ptWritesMat8k, [0], 'OPT-H4: 8K mip=0 upload must write mip [0] only');
+  svtBank.settle(true);
+
+  // Next frame expires FRESH bit: 8K mat must write ONLY mip 0.
+  writeTexCalls.length = 0;
+  svtBank.prepareFrame();
+  assert.deepEqual(
+    writeTexCalls.filter((c) => c.label.startsWith('svt.pageTable') && c.z === 1).map((c) => c.mipLevel),
+    [0],
+    'OPT-H4: 8K mip=0 FRESH expiry must write mip [0] only'
+  );
+  svtBank.settle(true);
+
+  // OPT-M2: active-trimmed feedback readback & high-water clear on unregister.
+  copyBufSizes.length = 0;
+  clearBufSizes.length = 0;
+  svtInternals._frameCounter = 7; // prepareFrame() increments to 8 -> hits READBACK_INTERVAL_FRAMES
+  svtBank.prepareFrame();
+  svtBank.encodeFeedbackReadback(wrappedDevice.createCommandEncoder());
+  svtBank.settle(false);
+  assert.equal(copyBufSizes[0], 2 * SVT_FB_STRIDE * 4, 'OPT-M2: copy must trim to 2 active materials');
+  assert.equal(clearBufSizes[0], 2 * SVT_FB_STRIDE * 4, 'OPT-M2: clear must trim to 2 active materials');
+
+  svtBank.unregisterMaterial(1);
+  copyBufSizes.length = 0;
+  clearBufSizes.length = 0;
+  svtInternals._frameCounter = 7;
+  svtBank.prepareFrame();
+  svtBank.encodeFeedbackReadback(wrappedDevice.createCommandEncoder());
+  svtBank.settle(false);
+  assert.equal(
+    copyBufSizes[0],
+    1 * SVT_FB_STRIDE * 4,
+    'OPT-M2: copy shrinks immediately to 1 active material'
+  );
+  assert.equal(
+    clearBufSizes[0],
+    2 * SVT_FB_STRIDE * 4,
+    'OPT-M2: first clear after shrink flushes released high-water slot'
+  );
+
+  copyBufSizes.length = 0;
+  clearBufSizes.length = 0;
+  svtInternals._frameCounter = 7;
+  svtBank.prepareFrame();
+  svtBank.encodeFeedbackReadback(wrappedDevice.createCommandEncoder());
+  svtBank.settle(false);
+  assert.equal(copyBufSizes[0], 1 * SVT_FB_STRIDE * 4);
+  assert.equal(
+    clearBufSizes[0],
+    1 * SVT_FB_STRIDE * 4,
+    'OPT-M2: steady-state clear stays trimmed to 1 material'
+  );
+  svtBank.destroy();
+
+  // --- B. NaniteSvtBank ---
+  const naniteSvt = await NaniteSvtBank.create(backend, mockResources, 'bc7-bc5', undefined, 256);
+  naniteSvt.registerMaterial({
+    slot: 0,
+    name: 'n4k',
+    sourceFormat: 'bc7-bc5',
+    virtualDimension: 4096,
+    baseColorFactor: [1, 1, 1, 1],
+    roughnessFactor: 0.8,
+    metallicFactor: 0,
+    doubleSided: false,
+    uvScaleOffset: [1, 1, 0, 0],
+    tileUrlTemplate: 'https://example.test/n4k_{mip}_{x}_{y}.bin',
+    cacheBinding: undefined,
+  });
+  naniteSvt.registerMaterial({
+    slot: 1,
+    name: 'n8k',
+    sourceFormat: 'bc7-bc5',
+    virtualDimension: 8192,
+    baseColorFactor: [1, 1, 1, 1],
+    roughnessFactor: 0.8,
+    metallicFactor: 0,
+    doubleSided: false,
+    uvScaleOffset: [1, 1, 0, 0],
+    tileUrlTemplate: 'https://example.test/n8k_{mip}_{x}_{y}.bin',
+    cacheBinding: undefined,
+  });
+  naniteSvt.flushUniforms();
+
+  // OPT-H3: idle pumpPhysicalUploads writes 0 B; steady-state encodeFeedbackPass updates ONLY the 32-byte header.
+  const naniteInternals = naniteSvt as unknown as {
+    _uniformBuffer: GPUBuffer;
+    _frameCounter: number;
+    _feedbackPipeline: unknown;
+    _feedbackGroup0Layout: unknown;
+    _feedbackGroup1Layout: unknown;
+    _feedbackGroup3Layout: unknown;
+    _feedbackGroup2: unknown;
+    _feedbackGroup3: unknown;
+    _feedbackGroup0: unknown;
+    _feedbackGroup1s: unknown[];
+    _ensureFeedbackBindGroups: (inputs: unknown) => void;
+    _pendingUploads: {
+      kind: 'bc';
+      svtIdx: number;
+      mip: number;
+      tx: number;
+      ty: number;
+      key: number;
+      data: Uint8Array;
+    }[];
+  };
+  naniteInternals._feedbackPipeline = { pipeline: {} };
+  naniteInternals._feedbackGroup0Layout = {};
+  naniteInternals._feedbackGroup1Layout = {};
+  naniteInternals._feedbackGroup3Layout = {};
+  naniteInternals._feedbackGroup2 = {};
+  naniteInternals._feedbackGroup3 = {};
+  naniteInternals._feedbackGroup0 = {};
+  naniteInternals._feedbackGroup1s = [{}];
+  naniteInternals._ensureFeedbackBindGroups = () => {};
+  const fakeFbInputs = {
+    activeBatchCount: 1,
+    bankBuffers: [{}],
+    width: 64,
+    height: 64,
+    visResolveUniformStride: 256,
+  } as unknown as Parameters<NaniteSvtBank['encodeFeedbackPass']>[1];
+
+  writeBufCalls.length = 0;
+  naniteSvt.pumpPhysicalUploads(1000);
+  assert.equal(
+    writeBufCalls.filter((c) => c.buf === naniteInternals._uniformBuffer).length,
+    0,
+    'OPT-H3: idle NaniteSvtBank.pumpPhysicalUploads writes 0 bytes'
+  );
+  naniteSvt.encodeFeedbackPass(wrappedDevice.createCommandEncoder(), fakeFbInputs);
+  naniteSvt.settle(true);
+  const naniteUniformWrites = writeBufCalls.filter((c) => c.buf === naniteInternals._uniformBuffer);
+  assert.equal(naniteUniformWrites.length, 1);
+  assert.equal(naniteUniformWrites[0]!.offset, 0);
+  assert.equal(
+    naniteUniformWrites[0]!.byteLength,
+    32,
+    'OPT-H3: NaniteSvtBank steady-state frame write must be 32 B'
+  );
+
+  // OPT-H4: 4K skips mip 0 & 5; 8K mip=0 writes mip 0 only.
+  writeTexCalls.length = 0;
+  naniteInternals._pendingUploads.push({
+    kind: 'bc',
+    svtIdx: 0,
+    mip: 2,
+    tx: 0,
+    ty: 0,
+    key: packSvtTileKey(0, 2, 0, 0),
+    data: dummyBc,
+  });
+  naniteInternals._pendingUploads.push({
+    kind: 'bc',
+    svtIdx: 1,
+    mip: 0,
+    tx: 4,
+    ty: 5,
+    key: packSvtTileKey(1, 0, 4, 5),
+    data: dummyBc,
+  });
+  naniteSvt.pumpPhysicalUploads(1100);
+  assert.deepEqual(
+    writeTexCalls
+      .filter((c) => c.label.startsWith('nanite svt page table') && c.z === 0)
+      .map((c) => c.mipLevel)
+      .sort((a, b) => a - b),
+    [1, 2],
+    'OPT-H4: Nanite 4K mip=2 upload must write mips [1,2] only'
+  );
+  assert.deepEqual(
+    writeTexCalls
+      .filter((c) => c.label.startsWith('nanite svt page table') && c.z === 1)
+      .map((c) => c.mipLevel),
+    [0],
+    'OPT-H4: Nanite 8K mip=0 upload must write mip [0] only'
+  );
+
+  // OPT-M2: active-trimmed feedback readback & high-water clear via encodeFeedbackPass.
+  copyBufSizes.length = 0;
+  clearBufSizes.length = 0;
+  naniteInternals._frameCounter = 7;
+  naniteSvt.encodeFeedbackPass(wrappedDevice.createCommandEncoder(), fakeFbInputs);
+  naniteSvt.settle(false);
+  assert.equal(copyBufSizes[0], 2 * SVT_FB_STRIDE * 4);
+  assert.equal(clearBufSizes[0], 2 * SVT_FB_STRIDE * 4);
+
+  naniteSvt.unregisterMaterial(1);
+  copyBufSizes.length = 0;
+  clearBufSizes.length = 0;
+  naniteInternals._frameCounter = 7;
+  naniteSvt.encodeFeedbackPass(wrappedDevice.createCommandEncoder(), fakeFbInputs);
+  naniteSvt.settle(false);
+  assert.equal(copyBufSizes[0], 1 * SVT_FB_STRIDE * 4);
+  assert.equal(clearBufSizes[0], 2 * SVT_FB_STRIDE * 4);
+
+  copyBufSizes.length = 0;
+  clearBufSizes.length = 0;
+  naniteInternals._frameCounter = 7;
+  naniteSvt.encodeFeedbackPass(wrappedDevice.createCommandEncoder(), fakeFbInputs);
+  naniteSvt.settle(false);
+  assert.equal(copyBufSizes[0], 1 * SVT_FB_STRIDE * 4);
+  assert.equal(clearBufSizes[0], 1 * SVT_FB_STRIDE * 4);
+  naniteSvt.destroy();
+});
+
+test('SvtTextureBank aligns gpuBytes accounting, CPU-downsamples single-level 256px RGBA8 tail in 128px mode, and ModelLoaderCoordinator clears LRU mesh cache on invalidation/destroy (P2-1 & P2-3)', async (t) => {
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 64 },
+  });
+  t.after(fixture.close);
+
+  const writtenTailMips: { mipLevel: number; width: number; height: number }[] = [];
+  const origQueue = fixture.backend.device.queue;
+  const wrappedDevice = new Proxy(fixture.backend.device, {
+    get(target, prop) {
+      if (prop === 'createTexture') {
+        return (desc: GPUTextureDescriptor) =>
+          ({
+            label: desc.label ?? '',
+            width: typeof desc.size === 'object' && 'width' in desc.size ? desc.size.width : 1,
+            height: typeof desc.size === 'object' && 'height' in desc.size ? desc.size.height : 1,
+            mipLevelCount: desc.mipLevelCount ?? 1,
+            format: desc.format,
+            createView: () => ({}),
+            destroy: () => {},
+          }) as unknown as GPUTexture;
+      }
+      if (prop === 'createSampler') {
+        return () => ({}) as unknown as GPUSampler;
+      }
+      if (prop === 'queue') {
+        return {
+          ...origQueue,
+          writeBuffer: origQueue.writeBuffer.bind(origQueue),
+          writeTexture: (
+            dst: { readonly texture?: { readonly label?: string }; readonly mipLevel?: number },
+            _data: ArrayBufferView,
+            _layout: unknown,
+            size: { readonly width: number; readonly height: number }
+          ) => {
+            if (dst.texture?.label?.includes('tail')) {
+              writtenTailMips.push({
+                mipLevel: dst.mipLevel ?? 0,
+                width: size.width,
+                height: size.height,
+              });
+            }
+          },
+          submit: () => {},
+        };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  });
+  const backend = new Proxy(fixture.backend, {
+    get(target, prop) {
+      if (prop === 'device') {
+        return wrappedDevice;
+      }
+      if (prop === 'createTextureResource') {
+        return (desc: GPUTextureDescriptor) => wrappedDevice.createTexture(desc);
+      }
+      if (prop === 'releaseTextureResource') {
+        return (tex: GPUTexture) => tex.destroy();
+      }
+      if (prop === 'supportedTextureCompressions') {
+        return { bc: false, astc: false, etc2: false };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  }) as unknown as typeof fixture.backend;
+  const mockResources = {
+    fetch() {
+      return { id: 1, promise: Promise.resolve(new ArrayBuffer(0)), cancel() {}, setPriority() {} };
+    },
+  } as unknown as ResourceClient;
+
+  // 1. SvtTextureBank gpuBytes includes pageTable + feedback/readback when active, and drops to 0 when empty.
+  const svtBank = await SvtTextureBank.create(backend, mockResources, 'rgba8', 128);
+  assert.equal(svtBank.gpuBytes, 0, 'Empty standby SvtTextureBank reports 0 gpuBytes');
+  svtBank.registerMaterial({
+    slot: 0,
+    name: 'mat_128',
+    tileCodec: 'image',
+    virtualDimension: 4096,
+    baseColorFactor: [1, 1, 1, 1],
+    roughnessFactor: 0.8,
+    metallicFactor: 0,
+    doubleSided: false,
+  });
+  const diag = svtBank.inspectDiagnostics();
+  assert.ok(
+    svtBank.gpuBytes > diag.poolBytes + diag.tailBytes + 1_300_000,
+    'Active SvtTextureBank.gpuBytes must include pageTable + feedback/readback buffers (~1.36 MiB)'
+  );
+  assert.equal(diag.totalGpuBytes, svtBank.gpuBytes);
+
+  // 2. Single-level 256x256 RGBA8 payload in tailDimension=128 mode CPU-downsamples cleanly to 128..4.
+  const internals = svtBank as unknown as {
+    _tailAlbedoTex: GPUTexture;
+    _uploadDecodedTailChannel(
+      payload: {
+        format: 'rgba8unorm-srgb';
+        levels: readonly {
+          width: number;
+          height: number;
+          bytesPerRow: number;
+          rowsPerImage: number;
+          data: Uint8Array;
+        }[];
+      },
+      dstTex: GPUTexture,
+      layer: number
+    ): void;
+  };
+  writtenTailMips.length = 0;
+  internals._uploadDecodedTailChannel(
+    {
+      format: 'rgba8unorm-srgb',
+      levels: [
+        {
+          width: 256,
+          height: 256,
+          bytesPerRow: 256 * 4,
+          rowsPerImage: 256,
+          data: new Uint8Array(256 * 256 * 4).fill(200),
+        },
+      ],
+    },
+    internals._tailAlbedoTex,
+    0
+  );
+  assert.ok(
+    writtenTailMips.length >= 6,
+    'Single-level 256px RGBA8 tail must downsample & upload mip chain 128..4'
+  );
+  assert.deepEqual(writtenTailMips[0], { mipLevel: 0, width: 128, height: 128 });
+
+  svtBank.unregisterMaterial(0);
+  assert.equal(svtBank.gpuBytes, 0, 'Releasing all materials reclaims reported gpuBytes back to 0');
+  svtBank.destroy();
+
+  // 3. ModelLoaderCoordinator clears matching cacheId on cache.invalidated and clears all on destroy().
+  let listener: ((id?: string) => void) | undefined;
+  let unsubscribed = false;
+  const mockHost = {
+    cache: {
+      invalidated: {
+        addEventListener(fn: (id?: string) => void) {
+          listener = fn;
+          return () => {
+            unsubscribed = true;
+          };
+        },
+      },
+    },
+  } as unknown as ModelLoaderHost;
+  const coord = new ModelLoaderCoordinator(mockHost);
+  const meshCache = (
+    coord as unknown as { _nanitePbrMeshCache: Map<string, { cacheId: string | undefined; model: unknown }> }
+  )._nanitePbrMeshCache;
+  meshCache.set('cacheA::https://example.test/a.glb', { cacheId: 'cacheA', model: {} });
+  meshCache.set('cacheB::https://example.test/b.glb', { cacheId: 'cacheB', model: {} });
+  listener?.('cacheA');
+  assert.equal(meshCache.size, 1, 'Invalidating cacheA must evict only cacheA mesh entries');
+  assert.equal(meshCache.has('cacheB::https://example.test/b.glb'), true);
+  coord.destroy();
+  assert.equal(meshCache.size, 0, 'destroy() must clear _nanitePbrMeshCache');
+  assert.equal(unsubscribed, true, 'destroy() must unsubscribe cache invalidation listener');
 });

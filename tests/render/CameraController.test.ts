@@ -238,3 +238,132 @@ for (const sample of collisions.samples) {
     controller.destroy();
   });
 }
+
+it('lower minimumZoomRate enables smooth close-range approach without changing the default 20 floor', () => {
+  const ellipsoid = Ellipsoid.WGS84;
+  const targetPoint = Cartesian3.fromDegrees(116.459, 39.912, 10);
+  const startOffset = new Cartesian3(2.0, 0, 0);
+  const startPos = Cartesian3.add(targetPoint, startOffset, new Cartesian3());
+  const dir = Cartesian3.normalize(
+    Cartesian3.subtract(targetPoint, startPos, new Cartesian3()),
+    new Cartesian3()
+  );
+  const up = Cartesian3.normalize(targetPoint, new Cartesian3());
+  const depthPicker = {
+    pick: (_pos: { x: number; y: number }, result: Cartesian3) => Cartesian3.clone(targetPoint, result),
+  };
+
+  const runWheelSequence = (
+    cfg: CameraControllerPatch
+  ): { readonly firstFrameStep: number; readonly distances: readonly number[] } => {
+    const camera = new Camera(
+      1280,
+      800,
+      {
+        view: { destination: startPos, orientation: { direction: dir, up } },
+        projection: { kind: 'perspective', fov: Math.PI / 3, near: 0.1, far: 5e8 },
+      },
+      ellipsoid
+    );
+    const controller = new CameraController(camera, { ellipsoid, depthPicker, configuration: cfg });
+    const distances: number[] = [];
+    let firstFrameStep = 0;
+    let t = 1000;
+    for (let notch = 0; notch < 4; notch++) {
+      controller.receiveInput({ kind: 'wheel', position: { x: 640, y: 400 }, delta: 120, timestamp: t });
+      for (let f = 0; f < 25; f++) {
+        controller.update(t);
+        if (notch === 0 && f === 0) {
+          firstFrameStep = 2.0 - Cartesian3.distance(camera.positionWC, targetPoint);
+        }
+        t += 16;
+      }
+      distances.push(Cartesian3.distance(camera.positionWC, targetPoint));
+    }
+    controller.destroy();
+    return { firstFrameStep, distances };
+  };
+
+  const coarse = runWheelSequence({});
+  const fine = runWheelSequence({ minimumZoomRate: 1, minimumZoomDistance: 0.25 });
+
+  // Default minimumZoomRate=20 jumps ~0.39m on frame 1 and stalls above the 1m stop wall across subsequent notches.
+  assert.ok(
+    fine.firstFrameStep < coarse.firstFrameStep * 0.6,
+    `expected fine first-frame step (${fine.firstFrameStep.toFixed(3)}m) < 0.6x coarse (${coarse.firstFrameStep.toFixed(3)}m)`
+  );
+  assert.ok(
+    coarse.distances[3]! > 1.0 && Math.abs(coarse.distances[3]! - coarse.distances[1]!) < 1e-6,
+    `expected default floor to stall above 1.0m, got ${coarse.distances.map((d) => d.toFixed(3)).join(',')}`
+  );
+
+  // Lower minimumZoomRate=1 scales proportionally with remaining distance (diminishing steps) and approaches < 0.5m.
+  const fineSteps = [
+    2.0 - fine.distances[0]!,
+    fine.distances[0]! - fine.distances[1]!,
+    fine.distances[1]! - fine.distances[2]!,
+    fine.distances[2]! - fine.distances[3]!,
+  ];
+  assert.ok(
+    fineSteps[0]! > fineSteps[1]! &&
+      fineSteps[1]! > fineSteps[2]! &&
+      fineSteps[2]! > fineSteps[3]! &&
+      fineSteps[3]! > 0,
+    `expected smooth diminishing close steps, got ${fineSteps.map((s) => s.toFixed(3)).join(', ')}`
+  );
+  assert.ok(
+    fine.distances[3]! < 0.5 && fine.distances[3]! > 0.05,
+    `expected smooth close approach in (0.05, 0.5)m, got ${fine.distances[3]!.toFixed(3)}m`
+  );
+});
+
+it('does not bounce backward when zooming forward from inside minimumZoomDistance (P2-3)', () => {
+  const ellipsoid = Ellipsoid.WGS84;
+  const targetPoint = Cartesian3.fromDegrees(116.459, 39.912, 10);
+  const startPos = Cartesian3.add(targetPoint, new Cartesian3(0.4, 0, 0), new Cartesian3());
+  const dir = Cartesian3.normalize(
+    Cartesian3.subtract(targetPoint, startPos, new Cartesian3()),
+    new Cartesian3()
+  );
+  const up = Cartesian3.normalize(targetPoint, new Cartesian3());
+  const depthPicker = {
+    pick: (_pos: { x: number; y: number }, result: Cartesian3) => Cartesian3.clone(targetPoint, result),
+  };
+  const camera = new Camera(
+    1280,
+    800,
+    {
+      view: { destination: startPos, orientation: { direction: dir, up } },
+      projection: { kind: 'perspective', fov: Math.PI / 3, near: 0.1, far: 5e8 },
+    },
+    ellipsoid
+  );
+  // minimumZoomDistance = 5.0m >> initial 0.4m distanceMeasure
+  const controller = new CameraController(camera, {
+    ellipsoid,
+    depthPicker,
+    configuration: { minimumZoomDistance: 5.0, minimumZoomRate: 2 },
+  });
+  const distBefore = Cartesian3.distance(camera.positionWC, targetPoint);
+  controller.receiveInput({ kind: 'wheel', position: { x: 640, y: 400 }, delta: 120, timestamp: 1000 });
+  for (let f = 0; f < 10; f++) {
+    controller.update(1000 + f * 16);
+  }
+  const distAfterForward = Cartesian3.distance(camera.positionWC, targetPoint);
+  assert.ok(
+    distAfterForward <= distBefore + 1e-6,
+    `Forward wheel inside minimumZoomDistance must not push camera backward (${distBefore.toFixed(4)} -> ${distAfterForward.toFixed(4)})`
+  );
+
+  // Zooming outward must still be allowed.
+  controller.receiveInput({ kind: 'wheel', position: { x: 640, y: 400 }, delta: -120, timestamp: 1300 });
+  for (let f = 0; f < 10; f++) {
+    controller.update(1300 + f * 16);
+  }
+  const distAfterBackward = Cartesian3.distance(camera.positionWC, targetPoint);
+  assert.ok(
+    distAfterBackward > distAfterForward + 0.05,
+    `Backward wheel inside minimumZoomDistance must still move outward (${distAfterForward.toFixed(4)} -> ${distAfterBackward.toFixed(4)})`
+  );
+  controller.destroy();
+});

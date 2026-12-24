@@ -524,7 +524,7 @@ test('FeatureFractureRuntime aligns TAA history/jitter/HighLow encoding and Mode
     pkg: makeCubePackage(false, 4, 606),
   });
 
-  // Verify group anchor High/Low matches Cesium 65536 encoding (not Math.fround).
+  // Verify group anchor High/Low matches encodePositionHighLow (IEEE-754 48-bit Math.fround split).
   const expectedAnchorHigh = [0, 0, 0, 0];
   const expectedAnchorLow = [0, 0, 0, 0];
   encodePositionHighLow(6378137.25, -1234567.75, 4321098.5, expectedAnchorHigh, expectedAnchorLow);

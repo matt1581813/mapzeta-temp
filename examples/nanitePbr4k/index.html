@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>MapZeta Nanite PBR 4K 建筑流式纹理系统 v1</title>
+    <title>MapZeta Nanite PBR 8K/4K 虚拟纹理流式系统</title>
     <style>
       * {
         box-sizing: border-box;
@@ -59,6 +59,10 @@
       }
       .cyan {
         color: #38bdf8;
+        font-weight: 600;
+      }
+      .purple {
+        color: #c084fc;
         font-weight: 600;
       }
       .dim {
@@ -372,7 +376,7 @@
   <body>
     <div id="stage"></div>
     <section id="hud">
-      <h1 id="title">MapZeta Nanite PBR 4K 建筑 · 真实纹素流式</h1>
+      <h1 id="title">MapZeta Nanite PBR 8K 古堡 · 真实纹素流式</h1>
       <div class="row">
         <span class="muted">纹理路径</span>
         <span id="texMode">—</span>
@@ -394,7 +398,7 @@
         <span id="svtPoolStats">—</span>
       </div>
       <div class="row svt-extra-row" id="svtTilesRow">
-        <span class="muted">已就绪局部块 (4K/2K/1K)</span>
+        <span class="muted" id="svtTilesLabel">已就绪局部块 (8K/4K/2K/1K/512)</span>
         <span id="svtTilesStats">—</span>
       </div>
       <div class="row">
@@ -402,7 +406,14 @@
         <span id="drawStats">—</span>
       </div>
 
-      <div class="section-label">测试机位（滚轮自由推拉可实时看 256 → 4K 升降与显存回收）</div>
+      <div class="section-label">模型资产（原地零刷页热切）</div>
+      <div class="btn-group" id="assetModes">
+        <button data-asset="fort8k" class="active">8K 石砌古堡</button>
+        <button data-asset="building">4K 砖石厂房</button>
+        <button data-asset="camera">4K 徕卡相机</button>
+      </div>
+
+      <div class="section-label" id="posesSectionLabel">测试机位（滚轮自由推拉可实时看 256 → 8K 局部块按需加载）</div>
       <div class="btn-group" id="poses"></div>
 
       <div class="section-label">公网限速 & RTT 模拟（共享令牌桶，可随时切换）</div>
@@ -454,15 +465,18 @@
     </section>
     <aside id="svtPageTableBox">
       <h2>
-        <span>UV 虚拟页表实时状态 (32×32 = 4K)</span>
+        <span id="svtPageTableTitle">UV 虚拟页表实时状态 (64×64 = 8K)</span>
         <span style="color: #7ae582; font-weight: 500">白点=当前可见</span>
       </h2>
       <div class="svt-mm-grid" id="svtMinimapGrid"></div>
       <div class="svt-legend">
-        <span><i class="svt-dot" style="background: #262d3d"></i>512兜底(0B)</span>
-        <span><i class="svt-dot" style="background: #3b82f6"></i>1K Tile</span>
-        <span><i class="svt-dot" style="background: #f59e0b"></i>2K Tile</span>
-        <span><i class="svt-dot" style="background: #22c55e"></i>4K Tile</span>
+        <span id="svtLegendTail"><i class="svt-dot" style="background: #262d3d"></i>256</span>
+        <span id="svtLegend256" style="display: none"><i class="svt-dot" style="background: #ec4899"></i>256</span>
+        <span><i class="svt-dot" style="background: #06b6d4"></i>512</span>
+        <span><i class="svt-dot" style="background: #3b82f6"></i>1K</span>
+        <span><i class="svt-dot" style="background: #f59e0b"></i>2K</span>
+        <span><i class="svt-dot" style="background: #22c55e"></i>4K</span>
+        <span id="svtLegend8k"><i class="svt-dot" style="background: #a855f7"></i>8K 紫</span>
       </div>
     </aside>
     <aside id="dlMonitorBox">
@@ -484,7 +498,7 @@
             <div class="dl-kpi-val ok" id="dlKpiVram">—</div>
           </div>
           <div class="dl-kpi">
-            <div class="dl-kpi-lbl">实时已下 / 全量 4K</div>
+            <div class="dl-kpi-lbl" id="dlKpiDownLabel">实时已下 / 全量 8K</div>
             <div class="dl-kpi-val warn" id="dlKpiDown">—</div>
           </div>
           <div class="dl-kpi">

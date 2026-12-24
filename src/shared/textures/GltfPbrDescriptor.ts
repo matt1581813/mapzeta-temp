@@ -1,5 +1,5 @@
 import { captureResourceFields } from '../data/ResourceRequest.js';
-import type { SvtDiagnostics, SvtTileCodec } from './SvtTypes.js';
+import type { SvtDiagnostics, SvtTailDimension, SvtTileCodec } from './SvtTypes.js';
 
 export type GltfPbrTextureCodecMode =
   'auto' | 'image' | 'dds' | 'ktx2' | 'ntc-decode' | 'ntc-sample' | 'jpeg-block' | 'svt';
@@ -7,6 +7,8 @@ export type GltfPbrTextureCodecMode =
 export interface GltfPbrSvtOptions {
   readonly enabled?: boolean;
   readonly tileCodec?: SvtTileCodec;
+  readonly virtualDimension?: 4096 | 8192;
+  readonly tailDimension?: SvtTailDimension;
   readonly heatmapOverlay?: boolean;
   readonly paused?: boolean;
 }
@@ -22,6 +24,7 @@ export interface GltfPbrMaterialOverride {
   readonly jpegMipUrls?: readonly string[];
   readonly svtTileUrlTemplate?: string;
   readonly svtTileCodec?: SvtTileCodec;
+  readonly svtVirtualDimension?: 4096 | 8192;
   readonly preferCompactBc1?: boolean;
 }
 
@@ -66,7 +69,14 @@ const VALID_MODES = new Set<GltfPbrTextureCodecMode>([
 ]);
 const VALID_SVT_CODECS = new Set<SvtTileCodec>(['dds', 'dds-zstd', 'ktx2-raw', 'ktx2-basisu', 'image']);
 const DESCRIPTOR_FIELDS = new Set(['textureMode', 'preferCompactBc1', 'svt', 'materialOverrides']);
-const SVT_OPTION_FIELDS = new Set(['enabled', 'tileCodec', 'heatmapOverlay', 'paused']);
+const SVT_OPTION_FIELDS = new Set([
+  'enabled',
+  'tileCodec',
+  'virtualDimension',
+  'tailDimension',
+  'heatmapOverlay',
+  'paused',
+]);
 const OVERRIDE_FIELDS = new Set([
   'materialName',
   'codec',
@@ -77,6 +87,7 @@ const OVERRIDE_FIELDS = new Set([
   'jpegMipUrls',
   'svtTileUrlTemplate',
   'svtTileCodec',
+  'svtVirtualDimension',
   'preferCompactBc1',
 ]);
 
@@ -101,6 +112,12 @@ function readSvtOptions(value: unknown): GltfPbrSvtOptions | undefined {
   if (raw.tileCodec !== undefined && !VALID_SVT_CODECS.has(raw.tileCodec as SvtTileCodec)) {
     throw new TypeError(`Unsupported gltfPbr.svt.tileCodec "${String(raw.tileCodec)}".`);
   }
+  if (raw.virtualDimension !== undefined && raw.virtualDimension !== 4096 && raw.virtualDimension !== 8192) {
+    throw new TypeError('gltfPbr.svt.virtualDimension must be 4096 or 8192.');
+  }
+  if (raw.tailDimension !== undefined && raw.tailDimension !== 128 && raw.tailDimension !== 256) {
+    throw new TypeError('gltfPbr.svt.tailDimension must be 128 or 256.');
+  }
   if (raw.heatmapOverlay !== undefined && typeof raw.heatmapOverlay !== 'boolean') {
     throw new TypeError('gltfPbr.svt.heatmapOverlay must be boolean.');
   }
@@ -110,6 +127,8 @@ function readSvtOptions(value: unknown): GltfPbrSvtOptions | undefined {
   return Object.freeze({
     ...(raw.enabled === undefined ? {} : { enabled: raw.enabled }),
     ...(raw.tileCodec === undefined ? {} : { tileCodec: raw.tileCodec as SvtTileCodec }),
+    ...(raw.virtualDimension === undefined ? {} : { virtualDimension: raw.virtualDimension as 4096 | 8192 }),
+    ...(raw.tailDimension === undefined ? {} : { tailDimension: raw.tailDimension as SvtTailDimension }),
     ...(raw.heatmapOverlay === undefined ? {} : { heatmapOverlay: raw.heatmapOverlay }),
     ...(raw.paused === undefined ? {} : { paused: raw.paused }),
   });
@@ -143,6 +162,13 @@ export function readGltfPbrDescriptor(value: unknown): GltfPbrModelDescriptor {
       if (ov.svtTileCodec !== undefined && !VALID_SVT_CODECS.has(ov.svtTileCodec as SvtTileCodec)) {
         throw new TypeError(`Unsupported gltfPbr override svtTileCodec "${String(ov.svtTileCodec)}".`);
       }
+      if (
+        ov.svtVirtualDimension !== undefined &&
+        ov.svtVirtualDimension !== 4096 &&
+        ov.svtVirtualDimension !== 8192
+      ) {
+        throw new TypeError(`gltfPbr.materialOverrides[${idx}].svtVirtualDimension must be 4096 or 8192.`);
+      }
       if (ov.preferCompactBc1 !== undefined && typeof ov.preferCompactBc1 !== 'boolean') {
         throw new TypeError(`gltfPbr.materialOverrides[${idx}].preferCompactBc1 must be boolean.`);
       }
@@ -168,6 +194,9 @@ export function readGltfPbrDescriptor(value: unknown): GltfPbrModelDescriptor {
         ...(jpegMipUrls === undefined ? {} : { jpegMipUrls }),
         ...(svtTileUrlTemplate === undefined ? {} : { svtTileUrlTemplate }),
         ...(ov.svtTileCodec === undefined ? {} : { svtTileCodec: ov.svtTileCodec as SvtTileCodec }),
+        ...(ov.svtVirtualDimension === undefined
+          ? {}
+          : { svtVirtualDimension: ov.svtVirtualDimension as 4096 | 8192 }),
         ...(ov.preferCompactBc1 === undefined ? {} : { preferCompactBc1: ov.preferCompactBc1 }),
       });
     });
