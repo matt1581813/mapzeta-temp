@@ -27,10 +27,73 @@ fn loadLayerMeta(coord: vec2i) -> vec4f {
   return textureLoad(layerComplete1, coord, 0);
 }
 
+// Mitchell-Netravali (B=1/3, C=1/3) cubic kernel: sharper than bilinear while smoothing 3.33x diagonal stair-steps.
+fn lcHdrCatmullWeights(t: f32) -> vec4f {
+  let t2 = t * t;
+  let t3 = t2 * t;
+  return vec4f(
+    -7.0 * t3 + 15.0 * t2 - 9.0 * t + 1.0,
+    21.0 * t3 - 36.0 * t2 + 16.0,
+    -21.0 * t3 + 27.0 * t2 + 9.0 * t + 1.0,
+    7.0 * t3 - 6.0 * t2
+  ) * (1.0 / 18.0);
+}
+
+fn loadCompleteLayerOrFallback(q: vec2i, fallback: vec4f, inHi: vec2i) -> vec4f {
+  let c = clamp(q, vec2i(0), inHi);
+  return select(fallback, loadLayerColor(c), loadLayerMeta(c).r > 0.5);
+}
+
 fn sampleLayerBilateral(uv: vec2f, wantComplete: bool, refCut: f32, inSize: vec2f, inHi: vec2i) -> vec4f {
   let p = uv * inSize - vec2f(0.5);
   let base = vec2i(floor(p));
   let f = fract(p);
+  if (wantComplete) {
+    let q00 = clamp(base, vec2i(0), inHi);
+    let q10 = clamp(base + vec2i(1, 0), vec2i(0), inHi);
+    let q01 = clamp(base + vec2i(0, 1), vec2i(0), inHi);
+    let q11 = clamp(base + vec2i(1, 1), vec2i(0), inHi);
+    let ok00 = loadLayerMeta(q00).r > 0.5;
+    let ok10 = loadLayerMeta(q10).r > 0.5;
+    let ok01 = loadLayerMeta(q01).r > 0.5;
+    let ok11 = loadLayerMeta(q11).r > 0.5;
+    let c00 = loadLayerColor(q00);
+    let c10 = loadLayerColor(q10);
+    let c01 = loadLayerColor(q01);
+    let c11 = loadLayerColor(q11);
+    if (ok00 && ok10 && ok01 && ok11) {
+      let lo = min(min(c00, c10), min(c01, c11));
+      let hi = max(max(c00, c10), max(c01, c11));
+      if (hi.a <= 0.0001) {
+        return vec4f(0.0);
+      }
+      let diffRgb = hi.rgb - lo.rgb;
+      let lowContrast = (hi.a - lo.a) < 0.04 && dot(diffRgb, diffRgb) < 0.0025 * (dot(hi.rgb, hi.rgb) + 0.01);
+      if (lowContrast) {
+        return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+      }
+      let wx = lcHdrCatmullWeights(f.x);
+      let wy = lcHdrCatmullWeights(f.y);
+      let r0 = loadCompleteLayerOrFallback(base + vec2i(0, -1), c00, inHi) * wx.y
+             + loadCompleteLayerOrFallback(base + vec2i(1, -1), c10, inHi) * wx.z;
+      let r1 = loadCompleteLayerOrFallback(base + vec2i(-1, 0), c00, inHi) * wx.x
+             + c00 * wx.y + c10 * wx.z
+             + loadCompleteLayerOrFallback(base + vec2i(2, 0), c10, inHi) * wx.w;
+      let r2 = loadCompleteLayerOrFallback(base + vec2i(-1, 1), c01, inHi) * wx.x
+             + c01 * wx.y + c11 * wx.z
+             + loadCompleteLayerOrFallback(base + vec2i(2, 1), c11, inHi) * wx.w;
+      let r3 = loadCompleteLayerOrFallback(base + vec2i(0, 2), c01, inHi) * wx.y
+             + loadCompleteLayerOrFallback(base + vec2i(1, 2), c11, inHi) * wx.z;
+      let w12 = max(1e-5, 1.0 - (wx.x + wx.w) * (wy.x + wy.w));
+      let raw = (r0 * wy.x + r1 * wy.y + r2 * wy.z + r3 * wy.w) / w12;
+      return clamp(raw, max(vec4f(0.0), lo), vec4f(hi.rgb, min(1.0, hi.a)));
+    }
+    let w00 = (1.0 - f.x) * (1.0 - f.y) * select(1e-5, 1.0, ok00);
+    let w10 = f.x * (1.0 - f.y) * select(1e-5, 1.0, ok10);
+    let w01 = (1.0 - f.x) * f.y * select(1e-5, 1.0, ok01);
+    let w11 = f.x * f.y * select(1e-5, 1.0, ok11);
+    return (c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11) / max(w00 + w10 + w01 + w11, 1e-7);
+  }
   var accum = vec4f(0.0);
   var wSum = 0.0;
   for (var y = 0; y < 2; y++) {
@@ -38,17 +101,13 @@ fn sampleLayerBilateral(uv: vec2f, wantComplete: bool, refCut: f32, inSize: vec2
       let q = clamp(base + vec2i(x, y), vec2i(0), inHi);
       let bw = select(1.0 - f.x, f.x, x == 1) * select(1.0 - f.y, f.y, y == 1);
       let m = loadLayerMeta(q);
-      let cw = select(
-        select(0.001, max(0.001, exp(-abs(m.g - refCut) * 28.0)), m.r < 0.5),
-        select(0.001, 1.0, m.r > 0.5),
-        wantComplete
-      );
+      let cw = select(1e-5, max(1e-5, exp(-abs(m.g - refCut) * 28.0)), m.r < 0.5);
       let w = bw * cw;
       accum += loadLayerColor(q) * w;
       wSum += w;
     }
   }
-  return accum / max(wSum, 1e-6);
+  return accum / max(wSum, 1e-7);
 }
 
 @vertex fn displayVertexMain(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
@@ -74,9 +133,11 @@ fn sampleLayerBilateral(uv: vec2f, wantComplete: bool, refCut: f32, inSize: vec2
       let inSize = vec2f(textureDimensions(layerColor0));
       let inHi = vec2i(inSize) - vec2i(1);
       let uv = pixel.xy / outSize;
-      let ipx = clamp(vec2i(uv * inSize), vec2i(0), inHi);
-      let selfMeta = loadLayerMeta(ipx);
-      layer = sampleLayerBilateral(uv, selfMeta.r > 0.5, selfMeta.g, inSize, inHi);
+      if (ov.a > -2.5) {
+        layer = sampleLayerBilateral(uv, true, 0.0, inSize, inHi);
+      } else {
+        layer = sampleLayerBilateral(uv, false, ov.r, inSize, inHi);
+      }
     }
   }
   let cRgb = layer.rgb * layerComp.composition.x;

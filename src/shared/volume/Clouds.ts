@@ -16,8 +16,8 @@ export type CloudPresetId =
   | 'congestus'
   | 'overcast';
 
-/** Structural rendering quality tier for volumetric clouds (`reference` retains frozen v0.7.0 1x1 FP32 truth). */
-export type CloudQuality = 'reference' | 'high' | 'medium' | 'low';
+/** Structural rendering quality tier for volumetric clouds (`reference` retains frozen v0.7.0 1x1 FP32 truth; `ultra` keeps flagship 960x540; default `high` targets <=3ms full weather budget). */
+export type CloudQuality = 'reference' | 'ultra' | 'high' | 'medium' | 'low';
 
 /** Immutable structural resource profile resolved once per (quality, outputExtent). */
 export interface CloudQualityProfile {
@@ -211,7 +211,7 @@ export const cloudPresets: Readonly<Record<CloudPresetId, Partial<CloudParameter
 });
 
 const presetNames = new Set<unknown>(Object.keys(cloudPresets));
-const qualityNames = new Set<unknown>(['reference', 'high', 'medium', 'low']);
+const qualityNames = new Set<unknown>(['reference', 'ultra', 'high', 'medium', 'low']);
 const cloudFields = new Set([
   'enabled',
   'preset',
@@ -506,6 +506,23 @@ export function validateCloudPipeline(
 }
 
 /**
+ * Map public `CloudQuality` to the compile-time WGSL `lcTier` specialization constant:
+ * `0 = reference`, `1 = ultra` (flagship 960x540), `2 = high` (default 768x432), `3 = medium/low`.
+ */
+export function resolveCloudShaderTier(quality: CloudQuality): 0 | 1 | 2 | 3 {
+  if (quality === 'reference') {
+    return 0;
+  }
+  if (quality === 'ultra') {
+    return 1;
+  }
+  if (quality === 'high') {
+    return 2;
+  }
+  return 3;
+}
+
+/**
  * Resolve immutable internal rendering dimensions, history format, and 3D field cache
  * topology for a given `(quality, outputWidth, outputHeight)`. Never upscales beyond output size.
  */
@@ -535,13 +552,15 @@ export function resolveCloudQualityProfile(
       fieldTimeSliced: false,
     });
   }
-  const maxW = quality === 'high' ? 960 : quality === 'medium' ? 832 : 640;
-  const maxH = quality === 'high' ? 540 : quality === 'medium' ? 468 : 360;
+  const maxW =
+    quality === 'ultra' ? 960 : quality === 'high' ? 768 : quality === 'medium' ? 640 : 512;
+  const maxH =
+    quality === 'ultra' ? 540 : quality === 'high' ? 432 : quality === 'medium' ? 360 : 288;
   const scale = Math.min(1, maxW / outW, maxH / outH);
   const internalWidth = scale >= 1 ? outW : Math.max(2, Math.round((outW * scale) / 2) * 2);
   const internalHeight = scale >= 1 ? outH : Math.max(2, Math.round((outH * scale) / 2) * 2);
   const decoupledResolution = internalWidth < outW || internalHeight < outH;
-  if (quality === 'high') {
+  if (quality === 'ultra') {
     return Object.freeze({
       quality,
       internalWidth,
@@ -560,7 +579,7 @@ export function resolveCloudQualityProfile(
       fieldTimeSliced: true,
     });
   }
-  if (quality === 'medium') {
+  if (quality === 'high') {
     return Object.freeze({
       quality,
       internalWidth,
@@ -579,6 +598,25 @@ export function resolveCloudQualityProfile(
       fieldTimeSliced: true,
     });
   }
+  if (quality === 'medium') {
+    return Object.freeze({
+      quality,
+      internalWidth,
+      internalHeight,
+      outputWidth: outW,
+      outputHeight: outH,
+      decoupledResolution,
+      colorFormat: 'rgba16float',
+      completeFormat: 'rgba8unorm',
+      useDynamicStorageScale: true,
+      fieldGridSize: 96,
+      fieldNearSlices: 16,
+      fieldFarSlices: 12,
+      fieldScatterPasses: 3,
+      fieldLightingChunks: 4,
+      fieldTimeSliced: true,
+    });
+  }
   return Object.freeze({
     quality: 'low',
     internalWidth,
@@ -590,8 +628,8 @@ export function resolveCloudQualityProfile(
     completeFormat: 'rgba8unorm',
     useDynamicStorageScale: true,
     fieldGridSize: 96,
-    fieldNearSlices: 16,
-    fieldFarSlices: 12,
+    fieldNearSlices: 12,
+    fieldFarSlices: 10,
     fieldScatterPasses: 3,
     fieldLightingChunks: 4,
     fieldTimeSliced: true,

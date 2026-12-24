@@ -112,10 +112,9 @@ fn lcEmptyRun3D(pStart: vec3f, dir: vec3f, velocity: vec2f, maxLenM: f32) -> f32
 }
 
 fn lcJitter(pixel: vec2u) -> vec2f {
-  let block = pixel >> vec2u(6u);
-  let seed = (block.x * 73u + block.y * 151u + 97u) * 2654435761u;
-  let shift = vec2u(seed >> 18u, (seed ^ (seed >> 11u)) >> 7u);
-  let addr = (pixel + shift) & vec2u(63u);
+  // lcBlueNoiseTex is a 64x64 toroidal Void-and-Cluster texture; direct modulo preserves seamless
+  // blue-noise anti-correlation across 64px tile boundaries without block-edge vertical seams.
+  let addr = pixel & vec2u(63u);
   let blue = textureLoad(lcBlueNoiseTex, vec2i(addr), 0).ra;
   if (lcTier > 0u) {
     // Advance R2 rotation once per 4-frame 2x2 Bayer cycle so all 4 subpixels in every 2x2 block
@@ -184,28 +183,28 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
   if (!m.valid || m.mass <= -0.17) {
     return 0.0;
   }
-  let midFootMax = select(24.0, select(17.5, 12.0, lcTier == 3u), lcTier >= 2u);
-  let midTransMin = select(0.10, select(0.17, 0.25, lcTier == 3u), lcTier >= 2u);
+  let midFootMax = select(24.0, select(15.0, 12.0, lcTier == 3u), lcTier >= 2u);
+  let midTransMin = select(0.10, select(0.18, 0.25, lcTier == 3u), lcTier >= 2u);
   if (foot >= midFootMax || trans <= midTransMin || lc.cloudWeather.w <= 0.001) {
     return lcBody(m, m.mass, foot);
   }
   let tower = smoothstep(0.13, 0.58, m.hCol) * (1.0 - m.calmSheet);
   let edge = 1.0 - smoothstep(0.14, 0.46, min(m.mass, m.base));
   let support = smoothstep(-0.135, -0.025, m.mass);
-  let amount = lc.cloudWeather.w * support * edge * (1.0 - 0.68 * m.calmSheet)
-             * (1.0 - smoothstep(select(10.0, 6.5, lcTier == 3u), midFootMax, foot));
+  let transFade = smoothstep(midTransMin, midTransMin + 0.12, trans);
+  let amount = lc.cloudWeather.w * support * edge * transFade * (1.0 - 0.68 * m.calmSheet)
+             * (1.0 - smoothstep(select(10.0, select(8.0, 6.5, lcTier == 3u), lcTier >= 2u), midFootMax, foot));
   var mass = m.mass;
   if (amount > 0.0) {
     let flow = lc.cloudFlow.xyz;
     var q = m.q + (m.billow.gar - vec3f(0.49)) * vec3f(54.0, -37.0, 48.0);
-    if (lcTier < 3u) {
-      let curlFootMax = select(13.5, 10.0, lcTier == 2u);
-      if (foot < curlFootMax) {
-        let curlUv = (m.q.xz + flow.xz * 0.04) / 1590.0 + m.hCol * vec2f(0.12, -0.09);
-        let curl = textureSampleLevel(lcCurlNoiseTex, lcRepeatLinear, curlUv,
-                                      log2(max(1.0, foot * (128.0 / 1590.0)))) * 2.0 - vec4f(1.0);
-        q += vec3f(curl.x, 0.32 * curl.z, curl.y) * mix(37.0, 19.0, tower);
-      }
+    let curlFootMax = select(13.5, 6.5, lcTier == 2u);
+    if (lcTier < 3u && foot < curlFootMax && (lcTier == 1u || trans > 0.35)) {
+      let curlUv = (m.q.xz + flow.xz * 0.04) / 1590.0 + m.hCol * vec2f(0.12, -0.09);
+      let curl = textureSampleLevel(lcCurlNoiseTex, lcRepeatLinear, curlUv,
+                                    log2(max(1.0, foot * (128.0 / 1590.0)))) * 2.0 - vec4f(1.0);
+      let curlFade = select(1.0, (1.0 - smoothstep(4.5, 6.5, foot)) * smoothstep(0.35, 0.50, trans), lcTier == 2u);
+      q += vec3f(curl.x, 0.32 * curl.z, curl.y) * (mix(37.0, 19.0, tower) * curlFade);
     }
     let mid = lcDetailGrain4((q.yzx + flow.yzx * 0.06) / 386.0 + vec3f(0.18, 0.27, 0.09),
                              log2(max(1.0, foot * (78.0 / 386.0))));
@@ -215,11 +214,9 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
     let parent = smoothstep(0.35, 0.67, m.billow.r) * (1.0 - m.calmSheet);
     let fold = parent * smoothstep(0.21, 0.55, m.hCol) * (1.0 - smoothstep(4.0, 15.5, foot));
     carve += fold * (0.078 * bud - 0.058 * (1.0 - smoothstep(0.20, 0.50, mid.r)));
-    if (lcTier < 3u) {
-      let smallFootMax = select(6.5, 4.2, lcTier == 2u);
-      let smallTransMin = select(0.20, 0.30, lcTier == 2u);
-      let fine = 1.0 - smoothstep(2.6, smallFootMax, foot);
-      if (fine > 0.0 && trans > smallTransMin) {
+    if (lcTier == 1u) {
+      let fine = 1.0 - smoothstep(2.6, 6.5, foot);
+      if (fine > 0.0 && trans > 0.20) {
         let nested = q.zxy + (mid.gbr - vec3f(0.5)) * vec3f(23.0, -17.0, 28.0);
         let small = lcDetailGrain4((nested + flow.zxy * 0.13) / 137.0 + vec3f(0.07, 0.53, 0.31),
                                    log2(max(1.0, foot * (72.0 / 137.0))));
@@ -470,7 +467,7 @@ fn lcRadiance(p: vec3f, rho: f32, foot: f32, view: vec3f, sun: vec3f,
     let goldenSun = (1.0 - smoothstep(0.12, 0.48, mu)) * smoothstep(0.01, 0.08, mu);
     let rimDistFade = smoothstep(120.0, 520.0, length(p));
     let goldenRimTint = vec3f(1.56, 0.76, 0.21);
-    goldenRim = beam * goldenRimTint * (goldenSun * rimDistFade * rimLobe * rimBand * (0.86 * rimStrength));
+    goldenRim = beam * goldenRimTint * (goldenSun * rimDistFade * rimLobe * rimBand * (0.68 * rimStrength));
   }
   // Gently calm mid-low morning forward glare (~25掳-42掳) so morning sunlit flanks stay velvety.
   let morningCalm = 1.0 - 0.14 * smoothstep(0.32, 0.56, mu) * (1.0 - smoothstep(0.66, 0.80, mu));
@@ -528,7 +525,7 @@ fn lcBuildRayRimScale(dir: vec3f, sun: vec3f) -> f32 {
               + 0.95 * pow(cosBacklit, pMid)
               + 1.40 * pow(cosBacklit, 20.0)
               + (0.14 * min(rimWidth, 1.35)) * pow(cosFront, 2.6);
-  return rimLobe * (0.86 * rimStrength);
+  return rimLobe * (0.68 * rimStrength);
 }
 
 // Fast cached-base / local-delta radiance evaluator for high/medium/low tiers:
@@ -563,7 +560,7 @@ fn lcRadianceFast(
   var field: LcIrradiance;
 
   if (w.y > 0.0) {
-    let blendCascades = lcTier < 3u && w.x > 0.06 && w.x < 0.94;
+    let blendCascades = lcTier == 1u && w.x > 0.06 && w.x < 0.94;
     let readFar = w.x < 0.5 || blendCascades;
     let readNear = w.x >= 0.5 || blendCascades;
     if (readFar) {
@@ -579,10 +576,11 @@ fn lcRadianceFast(
     }
   }
 
-  let solarDetailCut = select(10.0, select(8.0, 4.8, lcTier == 3u), lcTier >= 2u);
+  let solarDetailCut = select(10.0, select(5.0, 4.4, lcTier == 3u), lcTier >= 2u);
+  let solarTransMin = select(0.10, select(0.22, 0.28, lcTier == 3u), lcTier >= 2u);
   let inCache = w.y >= 0.999;
   let first = min(43.0, reach);
-  let doNearSolar = inCache && foot < solarDetailCut && trans > 0.10;
+  let doNearSolar = inCache && foot < solarDetailCut && trans > solarTransMin;
   let invScale = 1.0 / max(0.5, lc.cloudGeom.z);
   let t0 = min(reach, 320.0);
   let t1 = min(reach, 2200.0);
@@ -647,7 +645,12 @@ fn lcRadianceFast(
             tail = field.medium.x;
           }
         }
-        path = vec2f(firstTau + tail, firstTau);
+        let nearPath = vec2f(firstTau + tail, firstTau);
+        let cachedFirst = sigma * first * rho;
+        let cachedPath = vec2f(max(cachedFirst, field.medium.x), cachedFirst);
+        let nearSolarW = (1.0 - smoothstep(solarDetailCut * 0.72, solarDetailCut, foot))
+                       * smoothstep(solarTransMin, solarTransMin + 0.14, trans);
+        path = mix(cachedPath, nearPath, nearSolarW);
       }
     } else {
       // Pure smooth cached optical depth (no coarse voxel-density subtraction -> zero 135m grid lines on Low/Med domes!).
@@ -753,13 +756,13 @@ fn lcRadianceFast(
   let skyScale = mix(0.86, 0.78, smoothstep(0.45, 0.85, mu)) * morningCalm;
   let sky = skyFlux * (boundary.x * MZ_INV_PI * skyScale);
 
-  // Ground bounce uses exact surface LUTs on High (and visible Med), and fast beam/sky proxy on Low / deep Med.
+  // Ground bounce uses exact surface LUTs on Ultra (visible front) and fast beam/sky proxy on High/Med/Low.
   let shade = mix(tau, field.medium.x, w.y);
   let groundT = exp(-shade);
   let groundTail = lcBoundaryTail(vec2f(shade), vec2f(groundT)).x;
   var bounce: vec3f;
-  if (lcTier == 3u || (lcTier == 2u && trans < 0.65) || (lcTier == 1u && trans < 0.50)) {
-    let groundFlux = skyFlux * 0.68 + beam * (max(mu, 0.0) * (groundT + groundTail) * 0.74);
+  if (lcTier >= 2u || (lcTier == 1u && trans < 0.50)) {
+    let groundFlux = skyFlux * 0.78 + beam * (max(mu, 0.0) * (groundT + groundTail) * 0.80);
     bounce = lc.groundAlbedo.rgb * groundFlux * (boundary.y * lc.moonColor.w * MZ_INV_PI);
   } else {
     let groundFlux = (lcSampleSkyIrradiance(0.0, mu)

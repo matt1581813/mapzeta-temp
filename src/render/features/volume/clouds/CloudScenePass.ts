@@ -17,7 +17,11 @@ import type { SceneColorSnapshot } from '../../../gpu/SceneColorTarget.js';
 import type { SceneDepthSnapshot } from '../../../pipeline/contracts/SceneDepth.js';
 import type { FrameView } from '../../../pipeline/contracts/FrameView.js';
 import type { ResolvedAtmosphere } from '../../../../shared/environment/AtmosphereTypes.js';
-import type { CloudConfiguration, CloudQualityProfile } from '../../../../shared/volume/Clouds.js';
+import {
+  resolveCloudShaderTier,
+  type CloudConfiguration,
+  type CloudQualityProfile,
+} from '../../../../shared/volume/Clouds.js';
 import type {
   AtmosphereViewFrame,
   AtmosphereViewRenderer,
@@ -1092,19 +1096,11 @@ export class CloudScenePass {
   }
 
   private _fieldConstants(): Record<string, number> {
-    const tier =
-      this._profile.quality === 'reference'
-        ? 0
-        : this._profile.quality === 'high'
-          ? 1
-          : this._profile.quality === 'medium'
-            ? 2
-            : 3;
     return {
       lcGridSize: this._profile.fieldGridSize,
       lcNearCount: this._profile.fieldNearSlices,
       lcFarCount: this._profile.fieldFarSlices,
-      lcTier: tier,
+      lcTier: resolveCloudShaderTier(this._profile.quality),
     };
   }
 

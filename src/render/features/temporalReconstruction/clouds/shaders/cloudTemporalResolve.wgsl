@@ -88,6 +88,10 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
     var spatialDistNum = 0.0;
     var spatialCloudW = 0.0;
     var spatialTotalW = 0.0;
+    var spDistMin = 1e30;
+    var spDistMax = 0.0;
+    var bestDistW = -1.0;
+    var bestDist = -1.0;
     var lo = vec4f(1e9);
     var hi = vec4f(-1e9);
     var validNeighbors = 0u;
@@ -102,7 +106,10 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
         continue;
       }
       let bw = select(1.0 - bf.x, bf.x, (i & 1) == 1) * select(1.0 - bf.y, bf.y, (i >> 1) == 1);
-      let w = max(bw, 0.05);
+      if (bw <= 0.01) {
+        continue;
+      }
+      let w = bw;
       var qD = -1.0;
       var qC = vec4f(0.0);
       if (qMeta.b > 0.50) {
@@ -119,12 +126,20 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
       if (qD > 0.0) {
         spatialDistNum += qD * w;
         spatialCloudW += w;
+        spDistMin = min(spDistMin, qD);
+        spDistMax = max(spDistMax, qD);
+        if (w > bestDistW) {
+          bestDistW = w;
+          bestDist = qD;
+        }
       }
     }
 
     let hasSpatial = spatialTotalW > 0.0;
     let spColor = select(vec4f(0.0), spatialColor / max(spatialTotalW, 1e-6), hasSpatial);
-    let spDist = select(-1.0, spatialDistNum / max(spatialCloudW, 1e-6), spatialCloudW > 0.0);
+    let spDepthCliff = spatialCloudW > 0.0 && spDistMax > spDistMin * 1.45;
+    let spDistAvg = select(-1.0, spatialDistNum / max(spatialCloudW, 1e-6), spatialCloudW > 0.0);
+    let spDist = select(spDistAvg, bestDist, spDepthCliff);
     let fallbackState = select(LC_STATE_SAMPLED_EMPTY, LC_STATE_SAMPLED_CLOUD, spDist > 0.0 && spColor.a > 0.0001);
     let fallback = LcResolveOut(spColor, spDist, vec4f(1.0, 0.0, fallbackState, queueVal));
 
@@ -170,7 +185,8 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
       rotPrevD > 12000.0 &&
       spDist < 0.55 * rotPrevD &&
       (!camRotStatic || fgMotionPx > 0.12);
-    let useRotD = rotValid && !nearCloudCutIn && (camRotStatic || rotPrevD > 12000.0 || spDist <= 0.0 || deltaLen < 2.0);
+    let rotMatchesCliff = spDepthCliff && rotValid && rotPrevD >= spDistMin * 0.72 && rotPrevD <= spDistMax * 1.38;
+    let useRotD = rotValid && !nearCloudCutIn && (camRotStatic || rotPrevD > 12000.0 || spDist <= 0.0 || deltaLen < 2.0 || rotMatchesCliff);
     let estD = select(
       select(rotPrevD, spDist, spDist > 0.0),
       rotPrevD,
@@ -260,16 +276,29 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
       return LcResolveOut(pastScaled, pastD, vec4f(1.0, 0.0, LC_STATE_SAMPLED_CLOUD, queueVal));
     }
 
-    // Clamp reprojected history smoothly into the current sky-inclusive 2x2 Bayer neighborhood AABB,
-    // relaxing cross-row stride-2 clamping on thin distant horizon bands (>12 km) when history is solid.
-    let farProtectGate = select(0.0, 1.0, paramSteady && !nearCloudCutIn);
-    let farHorizonProtect = farProtectGate * smoothstep(12000.0, 26000.0, estD) * smoothstep(0.40, 0.85, total);
+    // Clamp reprojected history smoothly into the active bracketing Bayer neighborhood AABB.
+    // On collinear 2-neighbor sites (`bf.x == 0` or `bf.y == 0`) whose two bracketing sampled pixels
+    // agree (both cloud or both sky), enforce strict clamping so sky-diluted bilinear history cannot
+    // punch 2-internal-pixel periodic beads along moving horizontal/vertical cloud silhouettes.
+    let onAxis = bf.x < 0.01 || bf.y < 0.01;
+    let axisConsistent = onAxis && validNeighbors >= 2u && (hi.a - lo.a) < 0.25;
+    let farProtectGate = select(0.0, 1.0, paramSteady && !nearCloudCutIn && !axisConsistent);
+    let baseHorizonProtect = farProtectGate * smoothstep(12000.0, 26000.0, estD) * smoothstep(0.40, 0.85, total);
+    let rotEdgeProtect = farProtectGate
+      * smoothstep(5000.0, 14000.0, estD)
+      * (1.0 - smoothstep(0.15, 0.55, fgMotionPx))
+      * smoothstep(0.55, 0.90, total);
+    let farHorizonProtect = max(baseHorizonProtect, 0.88 * rotEdgeProtect);
     let span = max(hi - lo, vec4f(0.002));
     let basePad = span * mix(0.22, 0.03, smoothstep(0.3, 3.5, motionPx));
-    let pad = mix(basePad, span * 0.45 + abs(pastScaled) * 0.25, farHorizonProtect);
+    let pad = select(
+      mix(basePad, span * 0.45 + abs(pastScaled) * 0.25, farHorizonProtect),
+      span * 0.08,
+      axisConsistent
+    );
     let clampedPast = clamp(pastScaled, max(vec4f(0.0), lo - pad), hi + pad);
     let baseClampMix = smoothstep(0.06, 0.75, motionPx + deltaLen * 0.04);
-    let clampMix = baseClampMix * (1.0 - 0.72 * farHorizonProtect);
+    let clampMix = select(baseClampMix * (1.0 - 0.72 * farHorizonProtect), 1.0, axisConsistent);
     let recon = mix(pastScaled, clampedPast, clampMix);
     let baseTrust = (1.0 - 0.35 * motion) * smoothstep(0.12, 0.72, total);
     let historyTrust = min(trustCap, mix(baseTrust, max(baseTrust, 0.92), farHorizonProtect));
@@ -311,7 +340,9 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
   let ndc = vec2f(dot(prev, lc.prevRight.xyz), dot(prev, lc.prevUp.xyz))
           / (z * vec2f(lc.prevRight.w, lc.prevUp.w));
   let pixel = (vec2f(0.5) + vec2f(0.5, -0.5) * ndc) * lc.viewport.xy;
-  let motion = max(smoothstep(0.4, 6.0, length(pixel - pos.xy)), smoothstep(2.0, 38.0, deltaLen));
+  let pixelMotion = length(pixel - pos.xy);
+  let staticW = (1.0 - smoothstep(0.04, 0.45, pixelMotion + deltaLen * 0.04)) * select(0.0, 1.0, paramSteady);
+  let motion = max(smoothstep(0.4, 6.0, pixelMotion), smoothstep(2.0, 38.0, deltaLen));
   if (motion >= 1.0 || any(pixel < vec2f(0.5)) || any(pixel > lc.viewport.xy - vec2f(0.5))) {
     return live;
   }
@@ -323,6 +354,8 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
   var past = vec4f(0.0);
 
   // Depth-gated and completeness-gated bilinear history fetch.
+  // On static / sub-pixel slow views, relax depth/alpha rejection on translucent cloud rims so
+  // stochastic jitter converges across Bayer cycles instead of dropping to raw single-frame 2x2 lace.
   for (var i = 0; i < 4; i++) {
     let off = vec2i(i & 1, i >> 1);
     let q = clamp(corner + off, vec2i(0), size - vec2i(1));
@@ -342,7 +375,11 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
     }
     let c = textureLoad(lcHistoryTex, q, 0);
     let bilinear = select(vec2f(1.0) - f, f, off == vec2i(1));
-    let weight = bilinear.x * bilinear.y * lcAgreement(oldD, expected, c.a, now.a, deltaLen);
+    let baseAgree = lcAgreement(oldD, expected, c.a, now.a, deltaLen);
+    let staticD = 1.0 - smoothstep(0.12, 0.55, abs(oldD - expected) / (expected + 24.0));
+    let staticA = 1.0 - smoothstep(0.12, 0.58, abs(c.a - now.a));
+    let agree = mix(baseAgree, max(baseAgree, staticD * staticA), staticW);
+    let weight = bilinear.x * bilinear.y * agree;
     past += c * weight;
     total += weight;
   }
@@ -387,14 +424,20 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
   }
   let mean = sum / count;
   let sigma = sqrt(max(vec4f(0.0), square / count - mean * mean));
-  let lower = max(lo, now + mean - 1.25 * sigma);
-  let upper = min(hi, now + mean + 1.25 * sigma);
+  let staticPad = (abs(now) * 0.28 + vec4f(0.012, 0.012, 0.012, 0.14)) * staticW;
+  let lower = max(vec4f(0.0), max(lo, now + mean - 1.25 * sigma) - staticPad);
+  let upper = min(hi, now + mean + 1.25 * sigma) + staticPad;
   let clipped = clamp(past, lower, upper);
-  let mismatch = length(past.rgb - now.rgb) / max(0.001, length(now.rgb)) + 2.0 * abs(past.a - now.a);
+  let mismatchDenom = max(0.015, length(now.rgb) + length(past.rgb) * 0.5);
+  let mismatch = length(past.rgb - now.rgb) / mismatchDenom + 2.0 * abs(past.a - now.a);
+  let countGate = mix(smoothstep(1.0, 5.0, count), 1.0, staticW);
+  let mismatchLo = mix(0.06, 0.24, staticW);
+  let mismatchHi = mix(0.22, 0.78, staticW);
+  let maxHistory = mix(0.80, 0.88, staticW);
   let history = min(
     trustCap,
-    0.80 * (1.0 - motion) * smoothstep(0.12, 0.92, total)
-      * smoothstep(1.0, 5.0, count) * (1.0 - smoothstep(0.05, 0.19, mismatch))
+    maxHistory * (1.0 - motion) * smoothstep(0.12, 0.92, total)
+      * countGate * (1.0 - smoothstep(mismatchLo, mismatchHi, mismatch))
   );
   let result = mix(now, clipped, history);
   let alpha = mix(result.a, now.a, smoothstep(0.96, 0.995, now.a));

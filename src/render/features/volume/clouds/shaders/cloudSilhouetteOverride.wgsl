@@ -1,7 +1,8 @@
-// Full-resolution 3-state silhouette classifier & sparse Partial cloud repair pass.
+// Full-resolution 4-state silhouette classifier & sparse Partial cloud repair pass.
 // Only executed when internal cloud resolution < output resolution (`decoupledResolution`).
 // Output sentinel in rgba16float alpha:
-//   a <= -1.5 (cleared to -2.0): Complete -> sample upsampled internal cloudHistory
+//   a <= -2.5 (-3.0)          : Continuous clipped slope -> bilateral Partial upsample using own cut dist in .r
+//   a in (-2.5, -1.5] (-2.0)  : Complete / Unclipped sky -> strictly complete-only sky upsample (cleared to -2.0)
 //   a in (-1.5, -0.5] (-1.0)  : Blocked  -> exact 1x1 full-res zero cloud (buildings, spires, ground)
 //   a >= 0.0                  : Partial  -> exact full-res clipped cloud radiance + alpha
 // Reuses the exact shared `lcTraceCloudRay` integrator from cloudSceneMarch.wgsl.
@@ -77,16 +78,14 @@ fn lcSilhouetteOverrideFragmentMain(@builtin(position) pos: vec4f) -> @location(
     surfaceDistM >= minCutM * 0.86 - 35.0 &&
     surfaceDistM <= maxCutM * 1.14 + 55.0
   ) {
-    discard;
-    return vec4f(0.0, 0.0, 0.0, -2.0);
+    return vec4f(lcEncodeCutDist(surfaceDistM), 0.0, 0.0, -3.0);
   }
   let ipx = clamp(vec2i(uv * lc.viewport.xy), vec2i(0), hiIpx);
   let cellMeta = textureLoad(lcInternalCompleteTex, ipx, 0);
   if (cellMeta.r < 0.5 && cellMeta.g > 0.0) {
     let internalCutM = lcDecodeCutDist(cellMeta.g);
     if (abs(surfaceDistM - internalCutM) < max(45.0, 0.08 * surfaceDistM)) {
-      discard;
-      return vec4f(0.0, 0.0, 0.0, -2.0);
+      return vec4f(lcEncodeCutDist(surfaceDistM), 0.0, 0.0, -3.0);
     }
   }
 

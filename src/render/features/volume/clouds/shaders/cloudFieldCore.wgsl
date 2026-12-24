@@ -357,7 +357,7 @@ fn lcLayerAt(advected: vec3f, h: f32, footRef: f32, climate: vec4f, growth: LcGr
     let roll = lcCloudGrain4(lcBillowUv(q.zxy * 0.71) + vec3f(0.22, 0.61, 0.37), lodBillow);
     q += (roll.gar - vec3f(0.49)) * vec3f(64.0, 41.0, -58.0);
   } else {
-    let rollCut = select(24.0, select(18.0, 12.0, lcTier == 3u), lcTier >= 2u);
+    let rollCut = select(24.0, select(14.0, 12.0, lcTier == 3u), lcTier >= 2u);
     if (footRef < rollCut) {
       let rollW = 1.0 - smoothstep(rollCut * 0.62, rollCut, footRef);
       let roll = lcCloudGrain4(lcBillowUv(q.zxy * 0.71) + vec3f(0.22, 0.61, 0.37), lodBillow);
@@ -419,10 +419,9 @@ fn lcLayerAt(advected: vec3f, h: f32, footRef: f32, climate: vec4f, growth: LcGr
       let curl = sheet.zxy + (lobe.gar - vec3f(0.5)) * 48.0;
       let bud = lcDetailGrain4(curl / 238.0, log2(max(1.0, footRef * (64.0 / 238.0))));
       budTerm = lc.cloudWeather.w * (0.96 * (0.48 - bud.r) + 0.26 * (0.50 - bud.b));
-    } else if (lcTier < 3u) {
-      let budCut = select(12.0, 11.0, lcTier == 2u);
-      if (footRef < budCut && lc.cloudWeather.w > 0.001) {
-        let budW = 1.0 - smoothstep(budCut * 0.62, budCut, footRef);
+    } else if (lcTier == 1u) {
+      if (footRef < 12.0 && lc.cloudWeather.w > 0.001) {
+        let budW = 1.0 - smoothstep(12.0 * 0.62, 12.0, footRef);
         let curl = sheet.zxy + (lobe.gar - vec3f(0.5)) * 48.0;
         let bud = lcDetailGrain4(curl / 238.0, log2(max(1.0, footRef * (64.0 / 238.0))));
         budTerm = lc.cloudWeather.w * budW * (0.96 * (0.48 - bud.r) + 0.26 * (0.50 - bud.b));

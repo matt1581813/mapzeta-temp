@@ -5,6 +5,7 @@ import {
   defaultCloudConfiguration,
   readCloudConfiguration,
   resolveCloudQualityProfile,
+  resolveCloudShaderTier,
   validateCloudPipeline,
 } from '../../../src/shared/volume/Clouds.js';
 import { EnvironmentConfiguration } from '../../../src/shared/environment/EnvironmentConfiguration.js';
@@ -49,7 +50,8 @@ test('readCloudConfiguration rejects getters, unknown fields, and out-of-range i
   assert.throws(() => readCloudConfiguration(withGetter), TypeError);
   assert.throws(() => readCloudConfiguration({ unknownField: 1 }), TypeError);
   assert.throws(() => readCloudConfiguration({ preset: 'unknownPreset' }), TypeError);
-  assert.throws(() => readCloudConfiguration({ quality: 'ultra' }), TypeError);
+  assert.equal(readCloudConfiguration({ quality: 'ultra' }).quality, 'ultra');
+  assert.throws(() => readCloudConfiguration({ quality: 'extreme' }), TypeError);
   assert.throws(() => readCloudConfiguration({ enabled: 'yes' }), TypeError);
   assert.throws(() => readCloudConfiguration({ goldenRimStrength: -0.1 }), TypeError);
   assert.throws(() => readCloudConfiguration({ goldenRimWidth: 2.5 }), TypeError);
@@ -125,6 +127,12 @@ test('validateCloudPipeline enforces atmosphere, HDR, AA mode, and volume exclus
 });
 
 test('resolveCloudQualityProfile resolves decoupled even internal bounds and field topologies', () => {
+  assert.equal(resolveCloudShaderTier('reference'), 0);
+  assert.equal(resolveCloudShaderTier('ultra'), 1);
+  assert.equal(resolveCloudShaderTier('high'), 2);
+  assert.equal(resolveCloudShaderTier('medium'), 3);
+  assert.equal(resolveCloudShaderTier('low'), 3);
+
   const ref1440 = resolveCloudQualityProfile('reference', 2560, 1440);
   assert.equal(ref1440.internalWidth, 2560);
   assert.equal(ref1440.internalHeight, 1440);
@@ -134,44 +142,66 @@ test('resolveCloudQualityProfile resolves decoupled even internal bounds and fie
   assert.equal(ref1440.fieldGridSize, 256);
   assert.equal(ref1440.fieldTimeSliced, false);
 
+  const ultra1440 = resolveCloudQualityProfile('ultra', 2560, 1440);
+  assert.equal(ultra1440.internalWidth, 960);
+  assert.equal(ultra1440.internalHeight, 540);
+  assert.equal(ultra1440.decoupledResolution, true);
+  assert.equal(ultra1440.colorFormat, 'rgba16float');
+  assert.equal(ultra1440.completeFormat, 'rgba8unorm');
+  assert.equal(ultra1440.useDynamicStorageScale, true);
+  assert.equal(ultra1440.fieldGridSize, 128);
+  assert.equal(ultra1440.fieldNearSlices, 20);
+  assert.equal(ultra1440.fieldFarSlices, 16);
+  assert.equal(ultra1440.fieldLightingChunks, 4);
+  assert.equal(ultra1440.fieldTimeSliced, true);
+
   const high1440 = resolveCloudQualityProfile('high', 2560, 1440);
-  assert.equal(high1440.internalWidth, 960);
-  assert.equal(high1440.internalHeight, 540);
+  assert.equal(high1440.internalWidth, 768);
+  assert.equal(high1440.internalHeight, 432);
   assert.equal(high1440.decoupledResolution, true);
   assert.equal(high1440.colorFormat, 'rgba16float');
   assert.equal(high1440.completeFormat, 'rgba8unorm');
   assert.equal(high1440.useDynamicStorageScale, true);
   assert.equal(high1440.fieldGridSize, 128);
-  assert.equal(high1440.fieldNearSlices, 20);
-  assert.equal(high1440.fieldFarSlices, 16);
+  assert.equal(high1440.fieldNearSlices, 16);
+  assert.equal(high1440.fieldFarSlices, 12);
   assert.equal(high1440.fieldLightingChunks, 4);
   assert.equal(high1440.fieldTimeSliced, true);
 
   const med1440 = resolveCloudQualityProfile('medium', 2560, 1440);
-  assert.equal(med1440.internalWidth, 832);
-  assert.equal(med1440.internalHeight, 468);
+  assert.equal(med1440.internalWidth, 640);
+  assert.equal(med1440.internalHeight, 360);
   assert.equal(med1440.decoupledResolution, true);
-  assert.equal(med1440.fieldGridSize, 128);
+  assert.equal(med1440.fieldGridSize, 96);
+  assert.equal(med1440.fieldNearSlices, 16);
+  assert.equal(med1440.fieldFarSlices, 12);
 
   const low1440 = resolveCloudQualityProfile('low', 2560, 1440);
-  assert.equal(low1440.internalWidth, 640);
-  assert.equal(low1440.internalHeight, 360);
+  assert.equal(low1440.internalWidth, 512);
+  assert.equal(low1440.internalHeight, 288);
   assert.equal(low1440.decoupledResolution, true);
   assert.equal(low1440.fieldGridSize, 96);
+  assert.equal(low1440.fieldNearSlices, 12);
+  assert.equal(low1440.fieldFarSlices, 10);
+
+  const ultra720 = resolveCloudQualityProfile('ultra', 1280, 720);
+  assert.equal(ultra720.internalWidth, 960);
+  assert.equal(ultra720.internalHeight, 540);
+  assert.equal(ultra720.decoupledResolution, true);
 
   const high720 = resolveCloudQualityProfile('high', 1280, 720);
-  assert.equal(high720.internalWidth, 960);
-  assert.equal(high720.internalHeight, 540);
+  assert.equal(high720.internalWidth, 768);
+  assert.equal(high720.internalHeight, 432);
   assert.equal(high720.decoupledResolution, true);
 
-  const highNative = resolveCloudQualityProfile('high', 960, 540);
-  assert.equal(highNative.internalWidth, 960);
-  assert.equal(highNative.internalHeight, 540);
+  const highNative = resolveCloudQualityProfile('high', 768, 432);
+  assert.equal(highNative.internalWidth, 768);
+  assert.equal(highNative.internalHeight, 432);
   assert.equal(highNative.decoupledResolution, false);
 
   const low720 = resolveCloudQualityProfile('low', 1280, 720);
-  assert.equal(low720.internalWidth, 640);
-  assert.equal(low720.internalHeight, 360);
+  assert.equal(low720.internalWidth, 512);
+  assert.equal(low720.internalHeight, 288);
   assert.equal(low720.decoupledResolution, true);
   assert.equal(low720.fieldGridSize, 96);
 

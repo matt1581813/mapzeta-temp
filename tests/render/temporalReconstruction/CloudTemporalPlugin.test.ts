@@ -30,7 +30,12 @@ function createMockColorOwner(): { owner: SceneColorOwner; created: number } {
     },
     releaseTextureResource(): void {},
   } as unknown as SceneColorOwner;
-  return { owner, get created() { return state.created; } };
+  return {
+    owner,
+    get created() {
+      return state.created;
+    },
+  };
 }
 
 function makeDummyPlugin(): CloudTemporalPlugin {
@@ -246,6 +251,19 @@ test('CloudTemporalPlugin graph fuses with sceneTaaStrategy MRT display without 
 });
 
 test('CloudTemporalPlugin declares decoupled silhouetteOverride and quality-specific formats at 1440p', () => {
+  const ultraPlugin = new CloudTemporalPlugin({
+    generation: {} as never,
+    atmosphereView: {} as never,
+    resolved: AtmosphereConfiguration.resolve(AtmosphereConfiguration.normalize({ enabled: true })),
+    getConfiguration: () => ({ ...defaultCloudConfiguration, quality: 'ultra' }),
+    getSimTimeSec: () => 0,
+  });
+  const ultraDecl = ultraPlugin.declareGraph({ width: 2560, height: 1440, coverageFormat: 'rgba16float' });
+  const ultraColor = ultraDecl.resources.find((r) => r.id === 'cloudCurrentColor');
+  assert.equal(ultraColor?.descriptor.width, 960);
+  assert.equal(ultraColor?.descriptor.height, 540);
+  assert.equal(ultraColor?.descriptor.format, 'rgba16float');
+
   const highPlugin = new CloudTemporalPlugin({
     generation: {} as never,
     atmosphereView: {} as never,
@@ -256,8 +274,8 @@ test('CloudTemporalPlugin declares decoupled silhouetteOverride and quality-spec
   const highDecl = highPlugin.declareGraph({ width: 2560, height: 1440, coverageFormat: 'rgba16float' });
   const colorRes = highDecl.resources.find((r) => r.id === 'cloudCurrentColor');
   const overrideRes = highDecl.resources.find((r) => r.id === 'cloudSilhouetteOverride');
-  assert.equal(colorRes?.descriptor.width, 960);
-  assert.equal(colorRes?.descriptor.height, 540);
+  assert.equal(colorRes?.descriptor.width, 768);
+  assert.equal(colorRes?.descriptor.height, 432);
   assert.equal(colorRes?.descriptor.format, 'rgba16float');
   assert.ok(overrideRes !== undefined);
   assert.equal(overrideRes.descriptor.width, 2560);
@@ -273,8 +291,8 @@ test('CloudTemporalPlugin declares decoupled silhouetteOverride and quality-spec
   });
   const medDecl = medPlugin.declareGraph({ width: 2560, height: 1440, coverageFormat: 'rgba16float' });
   const medColor = medDecl.resources.find((r) => r.id === 'cloudCurrentColor');
-  assert.equal(medColor?.descriptor.width, 832);
-  assert.equal(medColor?.descriptor.height, 468);
+  assert.equal(medColor?.descriptor.width, 640);
+  assert.equal(medColor?.descriptor.height, 360);
 
   const lowPlugin = new CloudTemporalPlugin({
     generation: {} as never,
@@ -285,8 +303,8 @@ test('CloudTemporalPlugin declares decoupled silhouetteOverride and quality-spec
   });
   const lowDecl = lowPlugin.declareGraph({ width: 2560, height: 1440, coverageFormat: 'rgba16float' });
   const lowColor = lowDecl.resources.find((r) => r.id === 'cloudCurrentColor');
-  assert.equal(lowColor?.descriptor.width, 640);
-  assert.equal(lowColor?.descriptor.height, 360);
+  assert.equal(lowColor?.descriptor.width, 512);
+  assert.equal(lowColor?.descriptor.height, 288);
 
   const refPlugin = new CloudTemporalPlugin({
     generation: {} as never,

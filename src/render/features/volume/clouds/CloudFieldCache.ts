@@ -4,14 +4,14 @@ import type { ShaderModuleHandle } from '../../../gpu/shaders/ShaderModuleHandle
 import type { PipelineHandle } from '../../../gpu/shaders/PipelineHandle.js';
 import type { BindGroupLayoutRecord } from '../../../gpu/shaders/BindGroupLayoutCache.js';
 import type { BindGroupRecord } from '../../../gpu/shaders/BindGroupCache.js';
-import type { CloudQualityProfile } from '../../../../shared/volume/Clouds.js';
+import { resolveCloudShaderTier, type CloudQualityProfile } from '../../../../shared/volume/Clouds.js';
 import fieldCode from './shaders/cloudFieldCache.wgsl';
 
 const LAB_GRID_SIZE = 256;
 const LAB_NEAR_SLICES = 32;
 const LAB_FAR_SLICES = 24;
 const LAB_SLICES = LAB_NEAR_SLICES + LAB_FAR_SLICES;
-const MAX_DRIFT_BEFORE_BURST_METRES = 2500;
+const MAX_DRIFT_BEFORE_BURST_METRES = 4500;
 const FIELD_REFRESH_DRIFT_METRES = 250;
 const FIELD_REFRESH_WIND_METRES = 12;
 
@@ -353,14 +353,7 @@ export async function createManagedCloudFieldCache(
   const totalSlices = nearSlices + farSlices;
   const lightingChunks = Math.max(1, profileConfig.fieldLightingChunks);
   const timeSliced = profileConfig.fieldTimeSliced;
-  const tierIndex =
-    profileConfig.quality === 'reference'
-      ? 0
-      : profileConfig.quality === 'high'
-        ? 1
-        : profileConfig.quality === 'medium'
-          ? 2
-          : 3;
+  const tierIndex = resolveCloudShaderTier(profileConfig.quality);
   const workgroupsXY = gridSize / 8;
   const chunkSlices = Math.ceil(totalSlices / lightingChunks);
 

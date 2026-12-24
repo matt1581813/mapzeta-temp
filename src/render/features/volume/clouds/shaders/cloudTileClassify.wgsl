@@ -62,6 +62,48 @@ fn lcClassifyRasterRayDirUv(uv: vec2f) -> vec3f {
   return normalize((lcScene.inverseViewRotation * vec4f(dirEC, 0.0)).xyz);
 }
 
+// Track high-contrast distant cloud-vs-sky silhouette presence (bits 16u/32u) and fast sweep
+// motion (bit 64u) across a 16x16 tile so High tier promotes ONLY fast-sweeping distant puff
+// silhouettes (refD > 8 km, motionPx > 5.0) to 1x1 Queue 2 without inflating normal-panning scenes.
+fn lcClassifyCloudEdgeMotion(px: vec2u, pPos: vec2f, dir: vec3f, inSizeI: vec2i, edgeMotionPx: f32) -> u32 {
+  let prevD = textureLoad(prevDistTex, vec2i(px), 0).r;
+  var rotPrevD = prevD;
+  let rz = dot(dir, lc.prevForward.xyz);
+  if (rz > 0.0) {
+    let rndc = vec2f(dot(dir, lc.prevRight.xyz), dot(dir, lc.prevUp.xyz))
+             / (rz * vec2f(lc.prevRight.w, lc.prevUp.w));
+    let rpx = (vec2f(0.5) + vec2f(0.5, -0.5) * rndc) * lc.viewport.xy;
+    if (all(rpx >= vec2f(0.0)) && all(rpx < lc.viewport.xy)) {
+      let ri = clamp(vec2i(floor(rpx)), vec2i(0), inSizeI - vec2i(1));
+      rotPrevD = textureLoad(prevDistTex, ri, 0).r;
+    }
+  }
+  var bits = 0u;
+  if (prevD > 8000.0 || rotPrevD > 8000.0) {
+    bits |= 16u;
+  }
+  if (prevD <= 0.0 || rotPrevD <= 0.0) {
+    bits |= 32u;
+  }
+  let refD = select(rotPrevD, prevD, prevD > 0.0);
+  if (refD > 8000.0) {
+    let prev = dir * refD + lc.prevCloudMotion.xyz;
+    let pz = dot(prev, lc.prevForward.xyz);
+    if (pz <= 0.0) {
+      bits |= 64u;
+    } else {
+      let ndc = vec2f(dot(prev, lc.prevRight.xyz), dot(prev, lc.prevUp.xyz))
+              / (pz * vec2f(lc.prevRight.w, lc.prevUp.w));
+      let prevPixel = (vec2f(0.5) + vec2f(0.5, -0.5) * ndc) * lc.viewport.xy;
+      let motionPx = length(prevPixel - pPos);
+      if (motionPx > edgeMotionPx) {
+        bits |= 64u;
+      }
+    }
+  }
+  return bits;
+}
+
 @compute @workgroup_size(8, 8)
 fn lcClassifyTilesMain(
   @builtin(workgroup_id) wgId: vec3u,
@@ -84,7 +126,7 @@ fn lcClassifyTilesMain(
   let depthScale = outSize * lc.viewport.zw;
   let sun = normalize(select(lc.moonDirLux.xyz, lc.sunDirLux.xyz, lc.sunDirLux.w > 0.0));
   let isCut = lc.prevForward.w > 0.5;
-  let fastMotionPx = select(12.0, select(18.0, 28.0, lcTier == 3u), lcTier >= 2u);
+  let fastMotionPx = select(12.0, select(16.0, 28.0, lcTier == 3u), lcTier >= 2u);
 
   var localFlags = 0u;
   var completeMeta = array<vec2f, 4>(vec2f(1.0, 0.0), vec2f(1.0, 0.0), vec2f(1.0, 0.0), vec2f(1.0, 0.0));
@@ -147,17 +189,17 @@ fn lcClassifyTilesMain(
       }
       if (hitsShell) {
         localFlags |= 1u;
-        if (dot(dir, sun) > 0.9995) {
+        if (dot(dir, sun) > select(0.9995, 0.99985, lcTier >= 2u)) {
           localFlags |= 4u;
         }
-        if (ray.sky > 0.0 && ray.sky < 1.0) {
+        if (lcTier == 1u && ray.sky > 0.0 && ray.sky < 1.0) {
           localFlags |= 2u;
         }
         if (!isCut) {
           let prevMeta = textureLoad(prevCompleteTex, vec2i(bPx), 0);
           if (prevMeta.r < 0.5) {
             localFlags |= 8u;
-          } else {
+          } else if (lcTier == 1u) {
             let prevD = textureLoad(prevDistTex, vec2i(bPx), 0).r;
             if (prevD > 0.0) {
               let prev = dir * prevD + lc.prevCloudMotion.xyz;
@@ -177,6 +219,8 @@ fn lcClassifyTilesMain(
                 }
               }
             }
+          } else if (lcTier == 2u) {
+            localFlags |= lcClassifyCloudEdgeMotion(bPx, pPos, dir, inSizeI, 5.0);
           }
         }
       }
@@ -211,6 +255,20 @@ fn lcClassifyTilesMain(
     }
 
     if (!handledSolidOccluded) {
+      var mixedSilhouetteNeedsQ2 = false;
+      if (blockAnySky && blockMaxRd > 0.0) {
+        if (lcTier == 1u) {
+          mixedSilhouetteNeedsQ2 = true;
+        } else {
+          let cPx = min(basePx + vec2u(1u), inSizeU - vec2u(1u));
+          let cPosIn = vec2f(cPx);
+          let depthVp = select(lc.viewport.xy, outSize, decoupled);
+          let depthCenter = cPosIn * select(vec2f(1.0), depthScale, decoupled);
+          let nearSolidM = lcClassifySurfaceDist(depthCenter, blockMaxRd, depthVp);
+          let nearSolidAltM = lcHeightAt(lcPixelDir(cPosIn) * nearSolidM);
+          mixedSilhouetteNeedsQ2 = !(nearSolidAltM < lc.cloudGeom.x - 24.0 && nearSolidM > 12000.0);
+        }
+      }
       for (var dy = 0u; dy < 2u; dy++) {
         for (var dx = 0u; dx < 2u; dx++) {
           let idx = dy * 2u + dx;
@@ -305,7 +363,13 @@ fn lcClassifyTilesMain(
           let isEllipsoidHorizon =
             belowCloudBase &&
             ((clippedByScene && surfaceDistM > 12000.0) || (occludedInFront && surfaceDistM > 4000.0));
-          if ((clippedByScene && !isEllipsoidHorizon) || (blockAnySky && blockMaxRd > 0.0)) {
+          if (isEllipsoidHorizon && !occludedInFront) {
+            // Distant ellipsoid ocean/ground lies strictly below the cloud layer (lcViewRay already clips
+            // to planet radius); keep completeFlag=1 so Queue 1 unsampled Bayer pixels stay UNSAMPLED
+            // instead of being wiped to SAMPLED_EMPTY (which created 2x2 horizontal combing & cavity flicker).
+            completeMeta[idx] = vec2f(1.0, 0.0);
+          }
+          if ((clippedByScene && !isEllipsoidHorizon) || mixedSilhouetteNeedsQ2) {
             localFlags |= 2u;
           }
 
@@ -318,17 +382,17 @@ fn lcClassifyTilesMain(
             }
             if (ray.s0.y > ray.s0.x || ray.s1.y > ray.s1.x) {
               localFlags |= 1u;
-              if (dot(dir, sun) > 0.9995) {
+              if (dot(dir, sun) > select(0.9995, 0.99985, lcTier >= 2u)) {
                 localFlags |= 4u;
               }
-              if (ray.sky > 0.0 && ray.sky < 1.0) {
+              if (lcTier == 1u && ray.sky > 0.0 && ray.sky < 1.0) {
                 localFlags |= 2u;
               }
               if (!isCut && dx == bayer.x && dy == bayer.y) {
                 let prevMeta = textureLoad(prevCompleteTex, vec2i(px), 0);
                 if (!clippedByScene && prevMeta.r < 0.5) {
                   localFlags |= 8u;
-                } else {
+                } else if (lcTier == 1u) {
                   let prevD = textureLoad(prevDistTex, vec2i(px), 0).r;
                   if (prevD > 0.0) {
                     let prev = dir * prevD + lc.prevCloudMotion.xyz;
@@ -348,6 +412,8 @@ fn lcClassifyTilesMain(
                       }
                     }
                   }
+                } else if (lcTier == 2u) {
+                  localFlags |= lcClassifyCloudEdgeMotion(px, pPos, dir, inSizeI, 5.0);
                 }
               }
             }
@@ -367,13 +433,18 @@ fn lcClassifyTilesMain(
     let prevHyst = lcTileState[tileIdx] & 3u;
     var q = 0u;
     var nextHyst = 0u;
+    // On High/Med/Low, camera cuts run pure-sky tiles in Queue 1 (2x2 Bayer with bilinear resolve
+    // fallback) instead of promoting 100% of screen tiles to Queue 2, eliminating 3.6ms cut spikes.
+    let cutToQ2 = isCut && lcTier == 1u;
+    let movingSilhouette = (lcTier == 2u) && ((flags & (16u | 32u | 64u)) == (16u | 32u | 64u));
     if ((flags & 1u) == 0u || lc.cloudWeather.x <= 0.005) {
       q = 0u;
       nextHyst = 0u;
-    } else if (isCut || (flags & (2u | 4u | 8u)) != 0u) {
+    } else if (cutToQ2 || (flags & (2u | 4u | 8u)) != 0u || movingSilhouette) {
       q = 2u;
-      // Hold 1-frame hysteresis after motion/disocclusion/clip spikes; never hold after frame-0 cut.
-      nextHyst = select(1u, 0u, isCut);
+      // Hold 1-frame hysteresis for silhouettes/Ultra motion; skip extra hysteresis on High+ pure edge motion.
+      let keepHyst = !isCut && (lcTier == 1u || (flags & 2u) != 0u);
+      nextHyst = select(0u, 1u, keepHyst);
     } else if (prevHyst > 0u) {
       q = 2u;
       nextHyst = prevHyst - 1u;
