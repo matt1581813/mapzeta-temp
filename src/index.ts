@@ -57,6 +57,19 @@ export type {
   CloudHighType,
   CloudShellSpeciesSpec,
 } from './shared/volume/CloudShellCatalog.js';
+export {
+  MAX_LOCAL_FOG_VOLUMES,
+  defaultVolumetricFogConfiguration,
+  resolveVolumetricFroxelProfile,
+} from './shared/volume/VolumetricFog.js';
+export type {
+  VolumetricFogQuality,
+  LocalFogVolumeOptions,
+  LocalFogVolumeConfiguration,
+  VolumetricFogOptions,
+  VolumetricFogConfiguration,
+  VolumetricFroxelProfile,
+} from './shared/volume/VolumetricFog.js';
 export type {
   EnvironmentOptions,
   EnvironmentLightOptions,

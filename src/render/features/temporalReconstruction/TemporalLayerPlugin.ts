@@ -18,6 +18,8 @@ import type { PostProcessStageContract } from '../postProcess/PostProcessStageCo
 import type { PostProcessResource } from '../postProcess/PostProcessTypes.js';
 import type { CloudDiagnosticCounterSample } from '../../../shared/volume/CloudDiagnostics.js';
 import type { CloudPassTimestampWrites } from '../volume/clouds/CloudGpuTelemetry.js';
+import type { CloudShadowSnapshot } from '../volume/clouds/CloudShadowMapPass.js';
+import type { VolumetricFroxelConsumerBindings } from '../volume/froxel/VolumetricFroxelPass.js';
 
 /** Fixed double-buffered unexposed layer views + optional full-res silhouette override shared by display/composite readers. */
 export interface TemporalLayerDisplayInput {
@@ -66,8 +68,22 @@ export interface PreparedTemporalLayer {
   readonly hasHorizon?: boolean;
   /** True when the layer staged a field-cache compute pass on the current frame. */
   readonly hasFieldWork?: boolean;
+  /** True when the layer already encoded its field-cache pass during an earlier stage (e.g. CloudShadowMap). */
+  readonly fieldEncodedThisFrame?: boolean;
   /** True when the layer staged an active mid/high curved-shell compute pass on the current frame. */
   readonly hasHighShellWork?: boolean;
+  /** Borrowed 512^2 CloudShadowMap view for VolumetricFroxelPass when cloud shadows are prepared. */
+  readonly cloudShadowView?: GPUTextureView | undefined;
+  /** Per-frame world-snapped CloudShadowMap bounds and status for VolumetricFroxelPass. */
+  readonly cloudShadowSnapshot?: CloudShadowSnapshot | undefined;
+  /** Attach prepared 3D Froxel LUT bindings so CloudHighShellPass applies front-of-cloud volumetric lighting. */
+  attachVolumetricFroxel?(froxel: VolumetricFroxelConsumerBindings, signal: AbortSignal): Promise<void>;
+  /** Encode early CloudFieldCache + 512^2 CloudShadowMap before VolumetricFroxelPass (Stage 0). */
+  encodeShadowMap?(
+    encoder: GPUCommandEncoder,
+    timestampWrites?: GPUComputePassTimestampWrites,
+    fieldTimestampWrites?: GPUComputePassTimestampWrites
+  ): void;
   /** Capture per-frame camera/atmosphere/light uniforms before encoding. */
   beginFrame(inputs: TemporalLayerFrameInputs): void;
   /** Encode this layer's independent generation and temporal resolve into Scene Worker's sole encoder. */

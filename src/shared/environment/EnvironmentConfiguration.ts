@@ -14,6 +14,12 @@ import {
   type CloudConfiguration,
   type CloudOptions,
 } from '../volume/Clouds.js';
+import {
+  readVolumetricFogConfiguration,
+  validateVolumetricFogPipeline,
+  type VolumetricFogConfiguration,
+  type VolumetricFogOptions,
+} from '../volume/VolumetricFog.js';
 import type {
   HomogeneousVolumeOptions,
   HomogeneousVolumeConfiguration,
@@ -53,6 +59,7 @@ export interface EnvironmentLightOptions {
 export interface EnvironmentOptions {
   readonly weather?: WeatherOptions;
   readonly clouds?: CloudOptions;
+  readonly volumetricFog?: VolumetricFogOptions;
   readonly volumes?: readonly HomogeneousVolumeOptions[];
   readonly atmosphere?: AtmosphereOptions;
   readonly naturalLighting?: NaturalLightingOptions;
@@ -72,6 +79,7 @@ export interface EnvironmentLightConfiguration {
 export interface EnvironmentConfigurationSnapshot {
   readonly weather?: WeatherConfiguration;
   readonly clouds: CloudConfiguration;
+  readonly volumetricFog: VolumetricFogConfiguration;
   readonly volumes: readonly HomogeneousVolumeConfiguration[];
   readonly atmosphere: AtmosphereSnapshot;
   readonly naturalLighting: NaturalLightingConfigurationSnapshot;
@@ -93,6 +101,7 @@ export interface EnvironmentSnapshot {
 const fields = new Set([
   'weather',
   'clouds',
+  'volumetricFog',
   'atmosphere',
   'naturalLighting',
   'light',
@@ -188,11 +197,14 @@ export class EnvironmentConfiguration {
     }
     const volumes = readHomogeneousVolumes(raw.volumes);
     const clouds = readCloudConfiguration(raw.clouds);
+    const volumetricFog = readVolumetricFogConfiguration(raw.volumetricFog);
     const weather = raw.weather === undefined ? undefined : readWeatherConfiguration(raw.weather);
     validateVolumePipeline({ volumes, atmosphere }, true, 'off');
     validateCloudPipeline({ volumes, atmosphere, clouds, weather }, true, 'off');
+    validateVolumetricFogPipeline({ volumetricFog, atmosphere }, true);
     const next = Object.freeze({
       clouds,
+      volumetricFog,
       volumes,
       atmosphere,
       naturalLighting,
@@ -308,7 +320,8 @@ export class EnvironmentConfiguration {
       this._resolved.enabled ||
       this._bodyLayoutKey !== 0 ||
       this._snapshot.volumes.length !== 0 ||
-      this._snapshot.clouds.enabled
+      this._snapshot.clouds.enabled ||
+      this._snapshot.volumetricFog.enabled
     );
   }
 }

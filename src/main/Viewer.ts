@@ -19,6 +19,7 @@ import { CameraControllerHandle } from './CameraControllerHandle.js';
 import { CanvasInput } from './input/CanvasInput.js';
 import { readResourceCacheConfiguration } from '../shared/protocol/SceneCacheProtocol.js';
 import { validateCloudPipeline } from '../shared/volume/Clouds.js';
+import { validateVolumetricFogPipeline } from '../shared/volume/VolumetricFog.js';
 import { validateVolumePipeline } from '../shared/volume/HomogeneousVolume.js';
 import {
   EnvironmentConfiguration,
@@ -172,6 +173,7 @@ export class Viewer extends EventTarget {
         hdrConfiguration?.enabled ?? false,
         antiAliasingConfiguration?.mode ?? 'off'
       );
+      validateVolumetricFogPipeline(environment, hdrConfiguration?.enabled ?? false);
     }
     const earthOrientation =
       options.earthOrientation === undefined

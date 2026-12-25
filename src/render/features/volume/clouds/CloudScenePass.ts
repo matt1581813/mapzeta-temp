@@ -36,6 +36,9 @@ import type { BindGroupRecord } from '../../../gpu/shaders/BindGroupCache.js';
 import scatteringUtilsCode from '../../../gpu/shaderLibrary/scatteringUtils.wgsl';
 import fullscreenUvVertexCode from '../../../gpu/shaderLibrary/fullscreenTriangleUvVertex.wgsl';
 import depthCode from '../../../gpu/shaderLibrary/sceneDepthReconstruction.wgsl';
+import volumetricFroxelSampleCode from '../../../gpu/shaderLibrary/volumetricFroxelSample.wgsl';
+import type { VolumetricFroxelConsumerBindings } from '../froxel/VolumetricFroxelPass.js';
+import { VOLUMETRIC_FROXEL_SAMPLE_BYTES } from '../froxel/VolumetricFroxelUniforms.js';
 import {
   createManagedCloudFieldCache,
   type CloudFieldGenerationViews,
@@ -269,6 +272,14 @@ export class CloudScenePass {
     return this._sharedGroup!.bindGroup!;
   }
 
+  get materialLayout(): BindGroupLayoutRecord {
+    return this._materialLayoutRef!;
+  }
+
+  get activeMaterialGroup(): GPUBindGroup {
+    return this._materialGroups![this._fieldCache!.activeFrontIndex]!.bindGroup!;
+  }
+
   get cloudUniformBuffer(): GPUBuffer {
     return this._cloudUniformBuf!;
   }
@@ -283,6 +294,124 @@ export class CloudScenePass {
 
   get hasFieldWork(): boolean {
     return this._fieldCache?.hasWork ?? false;
+  }
+
+  get fieldEncodedThisFrame(): boolean {
+    return this._fieldEncodedThisFrame;
+  }
+
+  /**
+   * Attach prepared 3D Froxel LUT bindings to the full-res silhouette override pass (decoupled tiers only)
+   * so terrain-clipped Partial cloud edges receive seamless front-of-cloud volumetric fog & shafts.
+   */
+  async attachVolumetricFroxel(
+    froxel: VolumetricFroxelConsumerBindings,
+    signal: AbortSignal
+  ): Promise<void> {
+    if (
+      this._destroyed ||
+      !this._profile.decoupledResolution ||
+      this._hasHorizon ||
+      this._marchCompleteView === undefined ||
+      this._sharedLayoutRef === undefined ||
+      this._materialLayoutRef === undefined ||
+      this._atmoSceneLayoutRef === undefined ||
+      this._vertModule === undefined
+    ) {
+      return;
+    }
+    signal.throwIfAborted();
+    const b = this._backend;
+    const FS = GPUShaderStage.FRAGMENT;
+    const [overrideLayout, overrideSource] = await Promise.all([
+      b.bindGroupLayouts.getOrCreate({
+        entries: [
+          { binding: 0, visibility: FS, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
+          { binding: 1, visibility: FS, buffer: { type: 'uniform', minBindingSize: VOLUMETRIC_FROXEL_SAMPLE_BYTES } },
+          { binding: 2, visibility: FS, texture: { sampleType: 'float', viewDimension: '3d' } },
+          { binding: 3, visibility: FS, sampler: { type: 'filtering' } },
+        ],
+      }),
+      createShaderSource({
+        id: `mapzeta/clouds/silhouetteOverride/${this._hasHorizon ? 'horizon' : 'standard'}/froxel`,
+        stage: 'fragment',
+        code: this._buildOverrideCode(true),
+        entryPoints: ['lcSilhouetteOverrideFragmentMain'],
+      }),
+    ]);
+    signal.throwIfAborted();
+
+    const [fragMod, pipeLayout] = await Promise.all([
+      b.shaderCompiler.acquireModule({ source: overrideSource }),
+      b.pipelineLayouts.getOrCreate([
+        this._sharedLayoutRef,
+        this._materialLayoutRef,
+        this._atmoSceneLayoutRef,
+        overrideLayout,
+      ]),
+    ]);
+    signal.throwIfAborted();
+
+    let nextPipe: PipelineHandle<GPURenderPipeline> | undefined;
+    let nextGroup: BindGroupRecord | undefined;
+    try {
+      [nextPipe, nextGroup] = await Promise.all([
+        b.pipelineCompiler.acquireRender({
+          layout: pipeLayout,
+          vertex: { module: this._vertModule, entryPoint: 'mzFullscreenUvVertexMain' },
+          fragment: {
+            module: fragMod,
+            entryPoint: 'lcSilhouetteOverrideFragmentMain',
+            constants: this._fieldConstants(),
+            targets: [{ format: 'rgba16float' }],
+          },
+          primitive: { topology: 'triangle-list' },
+        }),
+        b.bindGroups.getOrCreate({
+          layout: overrideLayout,
+          bindings: [
+            { binding: 0, resource: b.resources.get(this._marchCompleteView) },
+            { binding: 1, resource: b.resources.get(froxel.sampleUniformBuffer) },
+            { binding: 2, resource: b.resources.get(froxel.integratedView) },
+            { binding: 3, resource: b.resources.get(froxel.sampler) },
+          ],
+        }),
+      ]);
+      if (this._destroyed || signal.aborted) {
+        throw new DOMException('Cloud silhouette override Froxel attachment cancelled.', 'AbortError');
+      }
+    } catch (error) {
+      if (nextGroup !== undefined) {
+        b.bindGroups.release(nextGroup);
+        if (b.bindGroups.getReferenceCount(nextGroup.key) === 0) {
+          b.bindGroups.invalidate(nextGroup.key);
+        }
+      }
+      if (nextPipe !== undefined) {
+        b.pipelineCompiler.release(nextPipe);
+      }
+      b.shaderCompiler.release(fragMod);
+      throw error;
+    }
+
+    const prevGroup = this._overrideGroup;
+    const prevPipe = this._overridePipe;
+    const prevMod = this._overrideFragModule;
+    this._overrideGroup = nextGroup;
+    this._overridePipe = nextPipe;
+    this._overrideFragModule = fragMod;
+    if (prevGroup !== undefined) {
+      b.bindGroups.release(prevGroup);
+      if (b.bindGroups.getReferenceCount(prevGroup.key) === 0) {
+        b.bindGroups.invalidate(prevGroup.key);
+      }
+    }
+    if (prevPipe !== undefined) {
+      b.pipelineCompiler.release(prevPipe);
+    }
+    if (prevMod !== undefined) {
+      b.shaderCompiler.release(prevMod);
+    }
   }
 
   getDiagnosticCounters(): CloudDiagnosticCounterSample | undefined {
@@ -809,7 +938,7 @@ export class CloudScenePass {
         ? createShaderSource({
             id: `mapzeta/clouds/silhouetteOverride/${this._hasHorizon ? 'horizon' : 'standard'}`,
             stage: 'fragment',
-            code: this._buildMarchCode('override', false) + '\n' + cloudSilhouetteOverrideTemplate,
+            code: this._buildOverrideCode(false),
             entryPoints: ['lcSilhouetteOverrideFragmentMain'],
           })
         : Promise.resolve(undefined),
@@ -1119,6 +1248,38 @@ export class CloudScenePass {
       lcFarCount: this._profile.fieldFarSlices,
       lcTier: resolveCloudShaderTier(this._profile.quality),
     };
+  }
+
+  private _buildOverrideCode(hasFroxel: boolean): string {
+    const bindings = hasFroxel
+      ? [
+          '@group(3) @binding(1) var<uniform> vfSampleParams: VolumetricFroxelSampleParams;',
+          '@group(3) @binding(2) var vfIntegratedTex: texture_3d<f32>;',
+          '@group(3) @binding(3) var vfLinearSampler: sampler;',
+        ].join('\n')
+      : '';
+    const fn = hasFroxel
+      ? `fn lcApplyOverrideFroxel(c: vec4f, distM: f32, uv: vec2f) -> vec4f {
+  if (c.a <= 0.00001 || distM <= 0.1) {
+    return c;
+  }
+  let vf = mzSampleVolumetricFroxel(vfIntegratedTex, vfLinearSampler, vfSampleParams, uv, distM);
+  let froxToCloud = vfSampleParams.scaleCtrl.y / max(1e-6, lc.mieExtinction.w);
+  let rad = max(vec3f(0.0), c.rgb * vf.a + c.a * (vf.rgb * froxToCloud));
+  return vec4f(clamp(rad, vec3f(0.0), vec3f(60000.0)), c.a);
+}`
+      : `fn lcApplyOverrideFroxel(c: vec4f, distM: f32, uv: vec2f) -> vec4f {
+  return c;
+}`;
+    const overrideBody = cloudSilhouetteOverrideTemplate
+      .replace('/* CLOUD_OVERRIDE_FROXEL_BINDINGS */', bindings)
+      .replace('/* CLOUD_OVERRIDE_FROXEL_FN */', fn);
+    return (
+      this._buildMarchCode('override', false) +
+      '\n' +
+      (hasFroxel ? volumetricFroxelSampleCode + '\n' : '') +
+      overrideBody
+    );
   }
 
   private _buildClassifyCode(diagnostic: boolean): string {

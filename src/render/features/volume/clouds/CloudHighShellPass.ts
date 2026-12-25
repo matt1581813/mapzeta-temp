@@ -28,6 +28,9 @@ import type { BindGroupLayoutRecord } from '../../../gpu/shaders/BindGroupLayout
 import type { BindGroupRecord } from '../../../gpu/shaders/BindGroupCache.js';
 import scatteringUtilsCode from '../../../gpu/shaderLibrary/scatteringUtils.wgsl';
 import depthCode from '../../../gpu/shaderLibrary/sceneDepthReconstruction.wgsl';
+import volumetricFroxelSampleCode from '../../../gpu/shaderLibrary/volumetricFroxelSample.wgsl';
+import type { VolumetricFroxelConsumerBindings } from '../froxel/VolumetricFroxelPass.js';
+import { VOLUMETRIC_FROXEL_SAMPLE_BYTES } from '../froxel/VolumetricFroxelUniforms.js';
 import type { CloudEnvironmentGeneration } from './CloudEnvironment.js';
 import type { CloudScenePass } from './CloudScenePass.js';
 import {
@@ -59,6 +62,7 @@ export interface CloudHighShellPassOptions {
   readonly depth: SceneDepthSnapshot;
   readonly profile: CloudQualityProfile;
   readonly frameTargets: readonly [CloudHighShellFrameTargets, CloudHighShellFrameTargets];
+  readonly volumetricFroxel?: VolumetricFroxelConsumerBindings | undefined;
   readonly signal: AbortSignal;
 }
 
@@ -71,6 +75,7 @@ export class CloudHighShellPass {
   private readonly _depth: SceneDepthSnapshot;
   private readonly _profile: CloudQualityProfile;
   private readonly _frameTargets: readonly [CloudHighShellFrameTargets, CloudHighShellFrameTargets];
+  private readonly _volumetricFroxel: VolumetricFroxelConsumerBindings | undefined;
   private readonly _hasHorizon: boolean;
   private readonly _uniforms = new CloudHighShellUniforms();
   private readonly _shaderTier: 0 | 1 | 2 | 3;
@@ -96,6 +101,7 @@ export class CloudHighShellPass {
     this._depth = options.depth;
     this._profile = options.profile;
     this._frameTargets = options.frameTargets;
+    this._volumetricFroxel = options.volumetricFroxel;
     this._hasHorizon = options.atmosphereView.outputs[0]?.horizon !== undefined;
     this._shaderTier = resolveCloudShaderTier(options.profile.quality);
   }
@@ -112,7 +118,12 @@ export class CloudHighShellPass {
   }
 
   get hasActiveShellWork(): boolean {
-    return this._activeThisFrame;
+    return this._activeThisFrame || this._volumetricFroxel !== undefined;
+  }
+
+  /** Borrow the packed 720-byte Float32 uniform array (read-only snapshot for CloudShadowMapPass). */
+  get uniformsData(): Float32Array {
+    return this._uniforms.data;
   }
 
   /**
@@ -148,6 +159,7 @@ export class CloudHighShellPass {
     this._activeThisFrame = summary.anyActive;
     const needsShellPass =
       this._activeThisFrame ||
+      this._volumetricFroxel !== undefined ||
       this._profile.shellWidth !== this._profile.internalWidth ||
       this._profile.shellHeight !== this._profile.internalHeight;
     if (needsShellPass && this._uniformBuf !== undefined) {
@@ -158,8 +170,8 @@ export class CloudHighShellPass {
 
   /**
    * Encode either the full mid/high shell + layer-merge compute pass (when active & ready),
-   * a fast decoupled low-cloud resample to `shellWidth x shellHeight`, or a zero-shader GPU copy
-   * when shell and low internal dimensions match and shells are disabled.
+   * a fast decoupled low-cloud resample / Froxel application to `shellWidth x shellHeight`,
+   * or a zero-shader GPU copy when shell and low internal dimensions match and shells+Froxel are disabled.
    */
   encode(
     encoder: GPUCommandEncoder,
@@ -174,11 +186,8 @@ export class CloudHighShellPass {
     const sameDims =
       this._profile.shellWidth === this._profile.internalWidth &&
       this._profile.shellHeight === this._profile.internalHeight;
-    if (
-      (!this._activeThisFrame && sameDims) ||
-      atmoFrame === undefined ||
-      this._pipeline?.pipeline === undefined
-    ) {
+    const runShader = this._activeThisFrame || this._volumetricFroxel !== undefined || !sameDims;
+    if (!runShader || atmoFrame === undefined || this._pipeline?.pipeline === undefined) {
       if (sameDims) {
         encoder.copyTextureToTexture(
           { texture: targets.lowColorTexture },
@@ -195,8 +204,12 @@ export class CloudHighShellPass {
     }
     const aerialIdx = atmoFrame.output.aerial.texture === this._aerialIdentities![0] ? 0 : 1;
     const pass = encoder.beginComputePass({
-      label: this._activeThisFrame ? 'MapZeta cloud high shells + merge' : 'MapZeta cloud low resample',
-      ...(this._activeThisFrame && timestampWrites !== undefined ? { timestampWrites } : {}),
+      label: this._activeThisFrame
+        ? 'MapZeta cloud high shells + merge'
+        : this._volumetricFroxel !== undefined
+          ? 'MapZeta cloud low resample + froxel'
+          : 'MapZeta cloud low resample',
+      ...(this.hasActiveShellWork && timestampWrites !== undefined ? { timestampWrites } : {}),
     });
     try {
       pass.setPipeline(this._pipeline.pipeline);
@@ -256,6 +269,27 @@ export class CloudHighShellPass {
 
   private _buildShaderCode(): string {
     const outFormat = this._profile.colorFormat;
+    const hasFroxel = this._volumetricFroxel !== undefined;
+    const froxelBindings = hasFroxel
+      ? [
+          '@group(3) @binding(5) var<uniform> vfSampleParams: VolumetricFroxelSampleParams;',
+          '@group(3) @binding(6) var vfIntegratedTex: texture_3d<f32>;',
+          '@group(3) @binding(7) var vfLinearSampler: sampler;',
+        ].join('\n')
+      : '';
+    const froxelFn = hasFroxel
+      ? `fn chApplyFroxel(c: vec4f, distM: f32, uv: vec2f) -> vec4f {
+  if (c.a <= 0.00001 || distM <= 0.1) {
+    return c;
+  }
+  let vf = mzSampleVolumetricFroxel(vfIntegratedTex, vfLinearSampler, vfSampleParams, uv, distM);
+  let froxToCloud = vfSampleParams.scaleCtrl.y / max(1e-6, lc.mieExtinction.w);
+  let rad = max(vec3f(0.0), c.rgb * vf.a + c.a * (vf.rgb * froxToCloud));
+  return vec4f(clamp(rad, vec3f(0.0), vec3f(60000.0)), c.a);
+}`
+      : `fn chApplyFroxel(c: vec4f, distM: f32, uv: vec2f) -> vec4f {
+  return c;
+}`;
     const template = cloudHighShellsTemplate
       .replace(
         '/* CLOUD_HORIZON_TEXTURE */',
@@ -266,12 +300,15 @@ export class CloudHighShellPass {
         '/* CLOUD_AERIAL_RESOLVE */',
         this._hasHorizon ? '/* ATM_AERIAL_RESOLVE_HORIZON */' : '/* ATM_AERIAL_RESOLVE */'
       )
-      .replace('/* CH_OUT_FORMAT */', outFormat);
+      .replace('/* CH_OUT_FORMAT */', outFormat)
+      .replace('/* CH_FROXEL_BINDINGS */', froxelBindings)
+      .replace('/* CH_FROXEL_APPLY_FN */', froxelFn);
     return (
       scatteringUtilsCode +
       '\n' +
       depthCode +
       '\n' +
+      (hasFroxel ? volumetricFroxelSampleCode + '\n' : '') +
       cloudSceneCommonCode +
       '\n' +
       withAtmosphereViewGeometry(template)
@@ -312,6 +349,34 @@ export class CloudHighShellPass {
       atmoEntries.push({ binding: 4, visibility: CS, texture: { sampleType: 'float', viewDimension: '3d' } });
     }
 
+    const hasFroxel = this._volumetricFroxel !== undefined;
+    const ioEntries: GPUBindGroupLayoutEntry[] = [
+      texUnf(0),
+      texUnf(1),
+      {
+        binding: 2,
+        visibility: CS,
+        storageTexture: { access: 'write-only', format: this._profile.colorFormat, viewDimension: '2d' },
+      },
+      texUnf(3),
+      {
+        binding: 4,
+        visibility: CS,
+        storageTexture: {
+          access: 'write-only',
+          format: this._profile.completeFormat,
+          viewDimension: '2d',
+        },
+      },
+    ];
+    if (hasFroxel) {
+      ioEntries.push(
+        { binding: 5, visibility: CS, buffer: { type: 'uniform', minBindingSize: VOLUMETRIC_FROXEL_SAMPLE_BYTES } },
+        { binding: 6, visibility: CS, texture: { sampleType: 'float', viewDimension: '3d' } },
+        { binding: 7, visibility: CS, sampler: { type: 'filtering' } }
+      );
+    }
+
     const [materialLayout, atmoLayout, ioLayout]: readonly [
       BindGroupLayoutRecord,
       BindGroupLayoutRecord,
@@ -329,32 +394,12 @@ export class CloudHighShellPass {
         ],
       }),
       b.bindGroupLayouts.getOrCreate({ entries: atmoEntries }),
-      b.bindGroupLayouts.getOrCreate({
-        entries: [
-          texUnf(0),
-          texUnf(1),
-          {
-            binding: 2,
-            visibility: CS,
-            storageTexture: { access: 'write-only', format: this._profile.colorFormat, viewDimension: '2d' },
-          },
-          texUnf(3),
-          {
-            binding: 4,
-            visibility: CS,
-            storageTexture: {
-              access: 'write-only',
-              format: this._profile.completeFormat,
-              viewDimension: '2d',
-            },
-          },
-        ],
-      }),
+      b.bindGroupLayouts.getOrCreate({ entries: ioEntries }),
     ]);
     signal.throwIfAborted();
 
     const source = await createShaderSource({
-      id: `mapzeta/clouds/highShells/${this._hasHorizon ? 'horizon' : 'standard'}/${this._profile.colorFormat}`,
+      id: `mapzeta/clouds/highShells/${this._hasHorizon ? 'horizon' : 'standard'}/${this._profile.colorFormat}${hasFroxel ? '/froxel' : ''}`,
       stage: 'compute',
       code: this._buildShaderCode(),
       entryPoints: ['cloudHighShellsMain'],
@@ -393,17 +438,23 @@ export class CloudHighShellPass {
         ],
       });
 
-    const makeIoGroup = (t: CloudHighShellFrameTargets): Promise<BindGroupRecord> =>
-      b.bindGroups.getOrCreate({
-        layout: ioLayout,
-        bindings: [
-          { binding: 0, resource: b.resources.get(t.lowColorView) },
-          { binding: 1, resource: b.resources.get(t.lowDistView) },
-          { binding: 2, resource: b.resources.get(t.composedColorView) },
-          { binding: 3, resource: b.resources.get(t.lowCompleteView) },
-          { binding: 4, resource: b.resources.get(t.composedCompleteView) },
-        ],
-      });
+    const makeIoGroup = (t: CloudHighShellFrameTargets): Promise<BindGroupRecord> => {
+      const bindings = [
+        { binding: 0, resource: b.resources.get(t.lowColorView) },
+        { binding: 1, resource: b.resources.get(t.lowDistView) },
+        { binding: 2, resource: b.resources.get(t.composedColorView) },
+        { binding: 3, resource: b.resources.get(t.lowCompleteView) },
+        { binding: 4, resource: b.resources.get(t.composedCompleteView) },
+      ];
+      if (this._volumetricFroxel !== undefined) {
+        bindings.push(
+          { binding: 5, resource: b.resources.get(this._volumetricFroxel.sampleUniformBuffer) },
+          { binding: 6, resource: b.resources.get(this._volumetricFroxel.integratedView) },
+          { binding: 7, resource: b.resources.get(this._volumetricFroxel.sampler) }
+        );
+      }
+      return b.bindGroups.getOrCreate({ layout: ioLayout, bindings });
+    };
 
     const [matGroup, atmo0, atmo1, io0, io1] = await Promise.all([
       b.bindGroups.getOrCreate({

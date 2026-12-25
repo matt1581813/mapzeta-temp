@@ -9,6 +9,11 @@ import type {
 import { disabledWeather } from '../../../shared/weather/WeatherConfiguration.js';
 import { validateCloudPipeline } from '../../../shared/volume/Clouds.js';
 import type { CloudConfiguration } from '../../../shared/volume/Clouds.js';
+import {
+  resolveVolumetricFroxelProfile,
+  validateVolumetricFogPipeline,
+} from '../../../shared/volume/VolumetricFog.js';
+import type { VolumetricFogConfiguration } from '../../../shared/volume/VolumetricFog.js';
 import { CloudEnvironment } from '../volume/clouds/CloudEnvironment.js';
 import type {
   CloudDiagnosticCounterSample,
@@ -78,6 +83,8 @@ interface Record {
   volumes: readonly HomogeneousVolumeConfiguration[];
   clouds: CloudConfiguration;
   readonly cloudConfigBox: { value: CloudConfiguration };
+  volumetricFog: VolumetricFogConfiguration;
+  readonly volumetricFogBox: { value: VolumetricFogConfiguration };
   readonly cloudGeneration: CloudEnvironmentGeneration | undefined;
   readonly temporal: TemporalSceneHistoryEntry | undefined;
   aaConfiguration: AntiAliasingSnapshot;
@@ -309,6 +316,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
       next.enabled,
       this._aaConfiguration.getSnapshot().mode
     );
+    validateVolumetricFogPipeline(this._configuration.getSnapshot(), next.enabled);
     // Derive UE controls once at the receiving boundary, before requested or
     // current state changes. Structural sharing keeps exposure-only LUT data.
     if (next.enabled && next.pipeline === 'unreal') {
@@ -383,6 +391,10 @@ export class NaturalEnvironment implements SceneFrameEffect {
       this._configuration.getSnapshot(),
       this._hdrConfiguration.getSnapshot().enabled,
       next.mode
+    );
+    validateVolumetricFogPipeline(
+      this._configuration.getSnapshot(),
+      this._hdrConfiguration.getSnapshot().enabled
     );
     this._aaConfigured = true;
     const retry = this._aaError !== undefined;
@@ -514,6 +526,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
     const previousBloom = this._configuration.bloomEnabled;
     const previousVolumes = this._configuration.getSnapshot().volumes.length > 0;
     const previousClouds = previousConfiguration.clouds;
+    const previousVolumetricFog = previousConfiguration.volumetricFog;
     const changed = this._configuration.updateCaptured(next, this._admitEnvironmentExposure);
     if (!changed && transition === undefined) {
       return this.snapshot();
@@ -553,10 +566,18 @@ export class NaturalEnvironment implements SceneFrameEffect {
     const cloudsEnabledChanged = previousClouds.enabled !== clouds.enabled;
     const cloudsQualityChanged =
       clouds.enabled && previousClouds.enabled && previousClouds.quality !== clouds.quality;
+    const volumetricFog = configuration.volumetricFog;
+    const volumetricFogEnabledChanged = previousVolumetricFog.enabled !== volumetricFog.enabled;
+    const volumetricFogQualityChanged =
+      volumetricFog.enabled &&
+      previousVolumetricFog.enabled &&
+      previousVolumetricFog.quality !== volumetricFog.quality;
     const structural =
       weatherPipelineChanged ||
       cloudsEnabledChanged ||
       cloudsQualityChanged ||
+      volumetricFogEnabledChanged ||
+      volumetricFogQualityChanged ||
       previousVolumes !== this._configuration.getSnapshot().volumes.length > 0 ||
       previous.enabled !== resolved.enabled ||
       (resolved.enabled && previous.mediumKey !== resolved.mediumKey) ||
@@ -600,6 +621,11 @@ export class NaturalEnvironment implements SceneFrameEffect {
       !cloudsQualityChanged &&
       clouds.enabled &&
       JSON.stringify(previousClouds) !== JSON.stringify(clouds);
+    const volumetricFogContentChanged =
+      !volumetricFogEnabledChanged &&
+      !volumetricFogQualityChanged &&
+      volumetricFog.enabled &&
+      JSON.stringify(previousVolumetricFog) !== JSON.stringify(volumetricFog);
     const physicalLightChanged =
       JSON.stringify(previousConfiguration.light) !== JSON.stringify(configuration.light) ||
       JSON.stringify(previousConfiguration.sun) !== JSON.stringify(configuration.sun) ||
@@ -628,6 +654,17 @@ export class NaturalEnvironment implements SceneFrameEffect {
           record.hdr?.invalidateTemporalLayer('cloud-content');
         } else if (physicalLightChanged) {
           record.hdr?.invalidateTemporalLayer('light-configuration');
+        }
+      }
+      if (
+        record !== undefined &&
+        record.volumetricFog.enabled === volumetricFog.enabled &&
+        (!volumetricFog.enabled || record.volumetricFog.quality === volumetricFog.quality)
+      ) {
+        record.volumetricFog = volumetricFog;
+        record.volumetricFogBox.value = volumetricFog;
+        if (volumetricFogContentChanged || physicalLightChanged) {
+          record.hdr?.invalidateVolumetricFog();
         }
       }
     }
@@ -1059,6 +1096,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
       frame.bloomRequested === this._configuration.bloomEnabled &&
       frame.volumes === this._configuration.getSnapshot().volumes &&
       frame.clouds === this._configuration.getSnapshot().clouds &&
+      frame.volumetricFog === this._configuration.getSnapshot().volumetricFog &&
       (frame.cloudGeneration !== undefined) === this._configuration.getSnapshot().clouds.enabled &&
       frame.resolved.enabled === this._configuration.getResolved().enabled &&
       frame.resolved.mediumKey === this._configuration.getResolved().mediumKey
@@ -1370,6 +1408,8 @@ export class NaturalEnvironment implements SceneFrameEffect {
     const bloomRequested = this._configuration.bloomEnabled;
     const cloudsConfig = this._configuration.getSnapshot().clouds;
     const cloudsRequested = cloudsConfig.enabled;
+    const volumetricFogConfig = this._configuration.getSnapshot().volumetricFog;
+    const volumetricFogRequested = volumetricFogConfig.enabled;
     if (resolved.enabled && (active === undefined || active.resolved.mediumKey !== resolved.mediumKey)) {
       return;
     }
@@ -1407,6 +1447,8 @@ export class NaturalEnvironment implements SceneFrameEffect {
       (!cloudsRequested ||
         (this._current.cloudGeneration?.atmosphereGeneration === active!.generation &&
           this._current.clouds.quality === cloudsConfig.quality)) &&
+      this._current.volumetricFog.enabled === volumetricFogRequested &&
+      (!volumetricFogRequested || this._current.volumetricFog.quality === volumetricFogConfig.quality) &&
       (!resolved.enabled || this._current.view?.outputs[0]?.generation === active!.generation) &&
       this._current.source.width === this._backend.width &&
       this._current.source.height === this._backend.height
@@ -1414,7 +1456,10 @@ export class NaturalEnvironment implements SceneFrameEffect {
       return;
     }
     const depth =
-      resolved.enabled || layout !== 0 || this._configuration.getSnapshot().volumes.length > 0
+      resolved.enabled ||
+      layout !== 0 ||
+      this._configuration.getSnapshot().volumes.length > 0 ||
+      volumetricFogRequested
         ? this._backend.prepareIndexedDepth(this)
         : undefined;
     const view = resolved.enabled
@@ -1572,6 +1617,11 @@ export class NaturalEnvironment implements SceneFrameEffect {
         await bloom.prepare();
       }
       const cloudConfigBox = { value: this._configuration.getSnapshot().clouds };
+      const volumetricFogBox = { value: this._configuration.getSnapshot().volumetricFog };
+      const froxelEnabled = volumetricFogBox.value.enabled && view !== undefined && depth !== undefined;
+      const froxelProfile = froxelEnabled
+        ? resolveVolumetricFroxelProfile(volumetricFogBox.value.quality)
+        : undefined;
       if (settings.configuration.enabled || physical) {
         const temporalLayer =
           cloudGeneration !== undefined && view !== undefined
@@ -1580,6 +1630,14 @@ export class NaturalEnvironment implements SceneFrameEffect {
                 atmosphereView: view,
                 resolved,
                 quality: cloudConfigBox.value.quality,
+                cloudShadow:
+                  froxelProfile !== undefined
+                    ? {
+                        size: froxelProfile.shadowMapSize,
+                        nearSpanMetres: froxelProfile.shadowSpanMetres,
+                        farSpanMetres: froxelProfile.farShadowSpanMetres,
+                      }
+                    : undefined,
                 getConfiguration: () => cloudConfigBox.value,
                 getSimTimeSec: () => this._scene.timestamp * 0.001,
               })
@@ -1598,6 +1656,13 @@ export class NaturalEnvironment implements SceneFrameEffect {
           physical,
           signal,
           volumes,
+          volumetricFog: froxelEnabled
+            ? {
+                quality: volumetricFogBox.value.quality,
+                getConfiguration: () => volumetricFogBox.value,
+                getSimTimeSec: () => this._scene.timestamp * 0.001,
+              }
+            : undefined,
           temporalLayer,
           temporal:
             temporal === undefined
@@ -1655,12 +1720,16 @@ export class NaturalEnvironment implements SceneFrameEffect {
       }
       const latestVolumes = this._configuration.getSnapshot().volumes;
       const latestClouds = this._configuration.getSnapshot().clouds;
+      const latestVolumetricFog = this._configuration.getSnapshot().volumetricFog;
       cloudConfigBox.value = latestClouds;
+      volumetricFogBox.value = latestVolumetricFog;
       hdr?.configureVolumes(latestVolumes);
       const record: Record = {
         volumes: latestVolumes,
         clouds: latestClouds,
         cloudConfigBox,
+        volumetricFog: latestVolumetricFog,
+        volumetricFogBox,
         cloudGeneration,
         temporal,
         aaConfiguration,
@@ -2004,6 +2073,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
       current.activeRevision === this._configuration.revision &&
       current.volumes === this._configuration.getSnapshot().volumes &&
       current.clouds === this._configuration.getSnapshot().clouds &&
+      current.volumetricFog === this._configuration.getSnapshot().volumetricFog &&
       (current.cloudGeneration !== undefined) === this._configuration.getSnapshot().clouds.enabled &&
       current.bodies.layout === this._configuration.bodyLayoutKey &&
       current.bloomRequested === this._configuration.bloomEnabled &&
@@ -2077,6 +2147,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
       this._hdrConfiguration.getSnapshot().enabled,
       this._aaConfiguration.getSnapshot().mode
     );
+    validateVolumetricFogPipeline(snapshot, this._hdrConfiguration.getSnapshot().enabled);
     const requestedSnap = this._hdrSettings.getSnapshot().unreal ? this._unrealSettings?.snapshot : undefined;
     if (requestedSnap !== undefined) {
       _requireJointExposure(requestedSnap.globalExposure, source, snapshot.atmosphere.enabled && !requestedSnap.usesPhysicalCamera);

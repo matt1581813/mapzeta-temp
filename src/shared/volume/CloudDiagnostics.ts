@@ -11,6 +11,10 @@ export interface CloudGpuFrameTiming {
   readonly overrideMs?: number | undefined;
   readonly resolveMs: number;
   readonly highShellMs?: number | undefined;
+  /** 512^2 sun-aligned CloudShadowMap compute pass (0 when volumetricFog or clouds off). */
+  readonly cloudShadowMs?: number | undefined;
+  /** 3D Froxel volumetric fog + crepuscular rays inject+accumulate compute pass (0 when off). */
+  readonly froxelMs?: number | undefined;
   readonly compositeMs: number;
   readonly displayMs: number;
   /** Same-frame sum of dedicated cloud passes: fieldMs + marchMs + overrideMs + resolveMs + highShellMs + compositeMs. */
@@ -107,6 +111,9 @@ function readTiming(raw: unknown): CloudGpuFrameTiming {
     overrideMs: r.overrideMs === undefined ? 0 : finiteNonNegative(r.overrideMs, 'cloud timing overrideMs'),
     resolveMs: finiteNonNegative(r.resolveMs, 'cloud timing resolveMs'),
     highShellMs: r.highShellMs === undefined ? 0 : finiteNonNegative(r.highShellMs, 'cloud timing highShellMs'),
+    cloudShadowMs:
+      r.cloudShadowMs === undefined ? 0 : finiteNonNegative(r.cloudShadowMs, 'cloud timing cloudShadowMs'),
+    froxelMs: r.froxelMs === undefined ? 0 : finiteNonNegative(r.froxelMs, 'cloud timing froxelMs'),
     compositeMs: finiteNonNegative(r.compositeMs, 'cloud timing compositeMs'),
     displayMs: finiteNonNegative(r.displayMs, 'cloud timing displayMs'),
     cloudPassesMs: finiteNonNegative(r.cloudPassesMs, 'cloud timing cloudPassesMs'),

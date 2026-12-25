@@ -2,7 +2,8 @@
   let xy=vec2i(pixel.xy);/* ATM_HDR_SCENE_COLOR */
   let uv=(pixel.xy-atmosphere.viewport.xy)/atmosphere.viewport.zw;
 /* ATM_SCENE_DEPTH_AERIAL */
-  let ground=select(max(source.rgb,vec3f(0.0))*atmosphere.display.x,select(atm_inverseReinhard(max(source.rgb/max(source.a,1.0e-20),vec3f(0.0)))*coverage,max(source.rgb,vec3f(0.0)),atmosphere.display.w>1.5),atmosphere.display.w>.5 && atmosphere.display.w<2.5)*select(0.0,1.0,validSurface);
+  var ground=select(max(source.rgb,vec3f(0.0))*atmosphere.display.x,select(atm_inverseReinhard(max(source.rgb/max(source.a,1.0e-20),vec3f(0.0)))*coverage,max(source.rgb,vec3f(0.0)),atmosphere.display.w>1.5),atmosphere.display.w>.5 && atmosphere.display.w<2.5)*select(0.0,1.0,validSurface);
+/* ATM_VOLUMETRIC_SURFACE_SHADOW */
   var background=vec3f(0.0);
   var alpha=1.0;
   if(coverage<1.0) {
@@ -17,5 +18,6 @@
 /* ATM_BACKGROUND_ALPHA */
   }
   var combined=max(ground*AP.a+AP.rgb*atmosphere.displayOptions.w*coverage+background*(1.0-coverage),vec3f(0.0));
+/* ATM_VOLUMETRIC_FROXEL_APPLY */
   return vec4f(combined,alpha);
 }

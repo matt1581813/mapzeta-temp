@@ -8,7 +8,7 @@
 import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
 import type { CloudGpuFrameTiming } from '../../../../shared/volume/CloudDiagnostics.js';
 
-const PAIR_COUNT = 11;
+const PAIR_COUNT = 13;
 const QUERY_COUNT = PAIR_COUNT * 2;
 const QUERY_BYTES = QUERY_COUNT * 8;
 const RING_SLOTS = 4;
@@ -25,6 +25,8 @@ const BIT_ATMO_COMP = 1 << 7;
 const BIT_ATMO_TRANS = 1 << 8;
 const BIT_ATMO_BLOOM = 1 << 9;
 const BIT_HIGH_SHELL = 1 << 10;
+const BIT_CLOUD_SHADOW = 1 << 11;
+const BIT_FROXEL = 1 << 12;
 
 interface RingSlot {
   readonly buffer: GPUBuffer;
@@ -65,6 +67,8 @@ export class CloudGpuTelemetry {
   private readonly _atmoCompositeWrites: GPURenderPassTimestampWrites | undefined;
   private readonly _atmoTransWrites: GPURenderPassTimestampWrites | undefined;
   private readonly _atmoBloomWrites: BloomBracketTimestampWrites | undefined;
+  private readonly _cloudShadowWrites: GPUComputePassTimestampWrites | undefined;
+  private readonly _froxelWrites: GPUComputePassTimestampWrites | undefined;
   private readonly _layerWrites: {
     field: GPUComputePassTimestampWrites | undefined;
     march: GPURenderPassTimestampWrites | undefined;
@@ -123,6 +127,8 @@ export class CloudGpuTelemetry {
       end: { querySet, endOfPassWriteIndex: 19 },
     };
     this._highShellWrites = { querySet, beginningOfPassWriteIndex: 20, endOfPassWriteIndex: 21 };
+    this._cloudShadowWrites = { querySet, beginningOfPassWriteIndex: 22, endOfPassWriteIndex: 23 };
+    this._froxelWrites = { querySet, beginningOfPassWriteIndex: 24, endOfPassWriteIndex: 25 };
   }
 
   /** Attempt to claim a free ring slot for the current frame without stalling (idempotent within one frameSerial). */
@@ -222,6 +228,33 @@ export class CloudGpuTelemetry {
     }
   }
 
+  /** Borrow preallocated timestamp descriptor for early CloudFieldCache dispatch (when run before CloudShadowMap). */
+  claimFieldWrites(): GPUComputePassTimestampWrites | undefined {
+    if (this._activeSlot === undefined) {
+      return undefined;
+    }
+    this._writtenMask |= BIT_FIELD;
+    return this._fieldWrites;
+  }
+
+  /** Borrow preallocated timestamp descriptor for 512^2 CloudShadowMap compute pass. */
+  claimCloudShadowWrites(): GPUComputePassTimestampWrites | undefined {
+    if (this._activeSlot === undefined) {
+      return undefined;
+    }
+    this._writtenMask |= BIT_CLOUD_SHADOW;
+    return this._cloudShadowWrites;
+  }
+
+  /** Borrow preallocated timestamp descriptor for unified 3D Froxel inject+accumulate compute pass. */
+  claimFroxelWrites(): GPUComputePassTimestampWrites | undefined {
+    if (this._activeSlot === undefined) {
+      return undefined;
+    }
+    this._writtenMask |= BIT_FROXEL;
+    return this._froxelWrites;
+  }
+
   /** Borrow preallocated start/end bracket descriptors for the 4-stage SunBloomRenderer chain. */
   claimAtmoBloomWrites(): BloomBracketTimestampWrites | undefined {
     if (this._activeSlot === undefined) {
@@ -288,6 +321,8 @@ export class CloudGpuTelemetry {
           const atmoTransMs = deltaMs(8, BIT_ATMO_TRANS);
           const atmoBloomMs = deltaMs(9, BIT_ATMO_BLOOM);
           const highShellMs = deltaMs(10, BIT_HIGH_SHELL);
+          const cloudShadowMs = deltaMs(11, BIT_CLOUD_SHADOW);
+          const froxelMs = deltaMs(12, BIT_FROXEL);
           const sample: CloudGpuFrameTiming = {
             frameSerial: serial,
             fieldMs,
@@ -295,6 +330,8 @@ export class CloudGpuTelemetry {
             overrideMs,
             resolveMs,
             highShellMs,
+            cloudShadowMs,
+            froxelMs,
             compositeMs,
             displayMs,
             cloudPassesMs: fieldMs + marchMs + overrideMs + resolveMs + highShellMs + compositeMs,

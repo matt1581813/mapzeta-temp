@@ -105,6 +105,8 @@ struct AtmosphereSegment { entry: f32, end: f32, ground: bool };
 @group(3) @binding(2) var chComposedOut: texture_storage_2d</* CH_OUT_FORMAT */, write>;
 @group(3) @binding(3) var chLowCompleteTex: texture_2d<f32>;
 @group(3) @binding(4) var chComposedCompleteOut: texture_storage_2d<rgba8unorm, write>;
+/* CH_FROXEL_BINDINGS */
+/* CH_FROXEL_APPLY_FN */
 
 /* ATM_HEIGHT */
 /* ATM_RAY_INTERSECTIONS */
@@ -1895,6 +1897,71 @@ fn chSampleLowCloud(uv: vec2f, lowSize: vec2f, sameDims: bool, px: vec2i) -> ChL
   return ChLowSample(color, dist, compInfo, minAlpha, allComplete);
 }
 
+// Physical cloud-mediated solar disc diffusion & ice-crystal corona:
+// Eliminates the razor-sharp 10^8 cd/m^2 sticker disc punching through translucent cirrus/altocumulus
+// via exact sky-compensated disc closure + optical-depth-governed forward glare, while leaving clear
+// sky (a0 <= 0.04) and terrain-occluded pixels completely untouched.
+fn chDiffuseSolarDisc(
+  composed: vec4f,
+  dir: vec3f,
+  uv: vec2f,
+  invStorageScale: f32,
+  unoccludedSky: bool
+) -> vec4f {
+  if (!unoccludedSky || lc.sunDirLux.w <= 0.0 || composed.a <= 0.04) {
+    return composed;
+  }
+  let sunDir = lc.sunDirLux.xyz;
+  let delta = dir - sunDir;
+  let chordSq = dot(delta, delta);
+  // Early-out outside ~5.6 deg solar corona cone (>99.5% of screen pixels take 3 ALU ops).
+  if (chordSq >= 0.0096) {
+    return composed;
+  }
+
+  let a0 = clamp(composed.a, 0.0, 1.0);
+  let tau = -log(max(1e-4, 1.0 - min(a0, 0.9999)));
+  let angleRad = sqrt(max(0.0, chordSq));
+
+  // Forward small-angle diffraction through cirrus/altocumulus blurs the coherent 0.266 deg disc edge.
+  let discBlock = smoothstep(0.05, 0.26, a0);
+  var outRgb = composed.rgb;
+  var outA = a0;
+
+  let shellPitch = chShellPitch();
+  let rCore = 0.0052 + 2.0 * shellPitch;
+  let rOuter = rCore + 0.0042 + 1.5 * shellPitch;
+  if (discBlock > 0.001 && angleRad < rOuter) {
+    let discMask = 1.0 - smoothstep(rCore, rOuter, angleRad);
+    let aNew = mix(a0, 1.0, discMask * discBlock);
+    let dA = max(0.0, aNew - a0);
+    if (dA > 1e-5) {
+      let atmRay = atm_pixelRay(clamp(uv, vec2f(0.0), vec2f(1.0)));
+      let skyL = max(vec3f(0.0), atm_skySample(atm_skyUv(atmRay, uv)).rgb * 65536.0);
+      let skyStored = chApplyFroxel(vec4f(skyL * invStorageScale, 1.0), 1e7, uv).rgb;
+      outRgb += skyStored * dA;
+      outA = aNew;
+    }
+  }
+
+  // Soft radial through-cloud solar glare replacing the extinguished hard sticker disc.
+  if (discBlock > 0.001 && tau < 6.0) {
+    let sunMu = dot(lc.localUp.xyz, sunDir);
+    let camAltKm = max(0.0, lc.camForward.w * 0.001);
+    let sunT = lcSampleTransmittance(camAltKm, sunMu);
+    let beam = sunT * lc.sunColor.rgb * lc.sunDirLux.w;
+    let spread = mix(0.011, 0.036, smoothstep(0.12, 2.5, tau));
+    let wide = spread * 2.6;
+    let coreLobe = exp(-chordSq / (spread * spread));
+    let haloLobe = exp(-chordSq / (wide * wide));
+    let cloudFwdT = exp(-0.85 * tau);
+    let coreGain = (0.38 * coreLobe + 0.08 * haloLobe) * cloudFwdT * discBlock;
+    outRgb += max(vec3f(0.0), beam * (coreGain * invStorageScale));
+  }
+
+  return vec4f(outRgb, clamp(outA, 0.0, 1.0));
+}
+
 @compute @workgroup_size(8, 8)
 fn cloudHighShellsMain(@builtin(global_invocation_id) gid: vec3u) {
   let shellSize = vec2u(u32(ch.shellViewport.x + 0.5), u32(ch.shellViewport.y + 0.5));
@@ -1918,14 +1985,22 @@ fn cloudHighShellsMain(@builtin(global_invocation_id) gid: vec3u) {
   // never prematurely skip mid/high clouds!
   let lowFullyOpaque = lowEnabled && lowSamp.minAlpha >= 0.996;
 
+  let invStorageScale = 1.0 / max(1e-6, lc.mieExtinction.w);
+  let dir = chShellRayDir(uv);
+
   // Immediate fast path when mid/high inactive or completely occluded behind opaque low clouds below mid shell.
   if (ch.shellFlags.x < 0.5 || (lowFullyOpaque && camH < ch.shellBounds.x)) {
-    textureStore(chComposedOut, px, lowCol);
+    let fastCol = chDiffuseSolarDisc(
+      chApplyFroxel(lowCol, lowSamp.dist, uv),
+      dir,
+      uv,
+      invStorageScale,
+      lowSamp.allComplete
+    );
+    textureStore(chComposedOut, px, vec4f(clamp(fastCol.rgb, vec3f(0.0), vec3f(60000.0)), clamp(fastCol.a, 0.0, 1.0)));
     textureStore(chComposedCompleteOut, px, lowSamp.compInfo);
     return;
   }
-
-  let dir = chShellRayDir(uv);
 
   // Conservative Reverse-Z scene depth clipping across this shell pixel's output footprint
   // (minRaw = farthest surface for cloud ray clipping; maxRaw > 0 marks geometry boundary for composedComplete).
@@ -1980,7 +2055,7 @@ fn cloudHighShellsMain(@builtin(global_invocation_id) gid: vec3u) {
   if (effectiveHitsGround && camH < ch.shellBounds.x) {
     let minShellRoot = lcSphereRoots(dir, ch.shellBounds.x);
     if (minShellRoot.y <= 0.0 || effectiveGroundT <= minShellRoot.y) {
-      textureStore(chComposedOut, px, lowCol);
+      textureStore(chComposedOut, px, chApplyFroxel(lowCol, lowSamp.dist, uv));
       textureStore(chComposedCompleteOut, px, outMeta);
       return;
     }
@@ -2012,10 +2087,10 @@ fn cloudHighShellsMain(@builtin(global_invocation_id) gid: vec3u) {
     }
   }
 
-  let invStorageScale = 1.0 / max(1e-6, lc.mieExtinction.w);
   let lowHasSignal = lowEnabled && (lowCol.a > 0.0001 || any(lowCol.rgb > vec3f(1e-6)));
   let lowDist = select(-1.0, lowSamp.dist, lowHasSignal);
   let hasLowDepth = lowHasSignal && lowDist >= 0.0;
+  let lowFrox = select(lowCol, chApplyFroxel(lowCol, lowDist, uv), lowHasSignal);
 
   var composed = vec4f(0.0);
   var lowDone = !lowHasSignal;
@@ -2025,22 +2100,21 @@ fn cloudHighShellsMain(@builtin(global_invocation_id) gid: vec3u) {
       continue;
     }
     if (!lowDone && hasLowDepth && h.dist < lowDist) {
-      composed = chBlendPremulOver(lowCol, composed);
+      composed = chBlendPremulOver(lowFrox, composed);
       lowDone = true;
     }
-    let hStored = vec4f(max(vec3f(0.0), h.rad) * invStorageScale, clamp(h.alpha, 0.0, 1.0));
+    let hStored = chApplyFroxel(
+      vec4f(max(vec3f(0.0), h.rad) * invStorageScale, clamp(h.alpha, 0.0, 1.0)),
+      h.dist,
+      uv
+    );
     composed = chBlendPremulOver(hStored, composed);
   }
   if (!lowDone) {
-    composed = chBlendPremulOver(lowCol, composed);
+    composed = chBlendPremulOver(lowFrox, composed);
   }
 
-  // Ensure opaque cloud decks over the solar disc close cleanly to exact alpha = 1.0.
-  if (lc.sunDirLux.w > 0.0 && composed.a > 0.994) {
-    let muSun = dot(dir, lc.sunDirLux.xyz);
-    let solarOpaque = smoothstep(0.9985, 0.9996, muSun) * smoothstep(0.994, 0.9992, composed.a);
-    composed.a = mix(composed.a, 1.0, solarOpaque);
-  }
+  composed = chDiffuseSolarDisc(composed, dir, uv, invStorageScale, !effectiveHitsGround);
 
   textureStore(chComposedOut, px, vec4f(clamp(composed.rgb, vec3f(0.0), vec3f(60000.0)), clamp(composed.a, 0.0, 1.0)));
   textureStore(chComposedCompleteOut, px, outMeta);

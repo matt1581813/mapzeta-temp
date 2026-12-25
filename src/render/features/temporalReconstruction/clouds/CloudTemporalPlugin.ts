@@ -16,8 +16,17 @@ import {
 } from '../../../../shared/volume/Clouds.js';
 import type { AtmosphereViewRenderer } from '../../environment/atmosphere/AtmosphereViewRenderer.js';
 import type { CloudEnvironmentGeneration } from '../../volume/clouds/CloudEnvironment.js';
-import { CloudHighShellPass } from '../../volume/clouds/CloudHighShellPass.js';
+import {
+  CloudHighShellPass,
+  type CloudHighShellFrameTargets,
+} from '../../volume/clouds/CloudHighShellPass.js';
 import { CloudScenePass } from '../../volume/clouds/CloudScenePass.js';
+import {
+  CloudShadowMapPass,
+  type CloudShadowSnapshot,
+} from '../../volume/clouds/CloudShadowMapPass.js';
+import type { VolumetricFroxelConsumerBindings } from '../../volume/froxel/VolumetricFroxelPass.js';
+import type { SceneDepthSnapshot } from '../../../pipeline/contracts/SceneDepth.js';
 import { PostProcessStageContract } from '../../postProcess/PostProcessStageContract.js';
 import type { PostProcessResource } from '../../postProcess/PostProcessTypes.js';
 import { createShaderSource } from '../../../gpu/shaders/ShaderSource.js';
@@ -47,6 +56,9 @@ export interface CloudTemporalPluginOptions {
   readonly getConfiguration: () => CloudConfiguration;
   readonly getSimTimeSec: () => number;
   readonly quality?: CloudQuality | undefined;
+  readonly cloudShadow?:
+    | { readonly size: number; readonly nearSpanMetres: number; readonly farSpanMetres: number }
+    | undefined;
 }
 
 const SCENE_RADIANCE_DIVISOR = 65536.0;
@@ -55,8 +67,13 @@ class PreparedCloudTemporalLayer implements PreparedTemporalLayer {
   readonly displayInput: TemporalLayerDisplayInput;
 
   private readonly _backend: WebGPUBackend;
+  private readonly _generation: CloudEnvironmentGeneration;
+  private readonly _atmosphereView: AtmosphereViewRenderer;
+  private readonly _resolved: ResolvedAtmosphere;
+  private readonly _depth: SceneDepthSnapshot;
   private readonly _scenePass: CloudScenePass;
-  private readonly _highShellPass: CloudHighShellPass;
+  private _highShellPass: CloudHighShellPass | undefined;
+  private readonly _shadowPass: CloudShadowMapPass | undefined;
   private readonly _history: CloudTemporalHistory;
   private readonly _getConfiguration: () => CloudConfiguration;
   private readonly _getSimTimeSec: () => number;
@@ -74,8 +91,13 @@ class PreparedCloudTemporalLayer implements PreparedTemporalLayer {
 
   constructor(params: {
     readonly backend: WebGPUBackend;
+    readonly generation: CloudEnvironmentGeneration;
+    readonly atmosphereView: AtmosphereViewRenderer;
+    readonly resolved: ResolvedAtmosphere;
+    readonly depth: SceneDepthSnapshot;
     readonly scenePass: CloudScenePass;
-    readonly highShellPass: CloudHighShellPass;
+    readonly highShellPass: CloudHighShellPass | undefined;
+    readonly shadowPass: CloudShadowMapPass | undefined;
     readonly history: CloudTemporalHistory;
     readonly getConfiguration: () => CloudConfiguration;
     readonly getSimTimeSec: () => number;
@@ -86,8 +108,13 @@ class PreparedCloudTemporalLayer implements PreparedTemporalLayer {
     readonly resolveGroups: readonly [BindGroupRecord, BindGroupRecord];
   }) {
     this._backend = params.backend;
+    this._generation = params.generation;
+    this._atmosphereView = params.atmosphereView;
+    this._resolved = params.resolved;
+    this._depth = params.depth;
     this._scenePass = params.scenePass;
     this._highShellPass = params.highShellPass;
+    this._shadowPass = params.shadowPass;
     this._history = params.history;
     this._getConfiguration = params.getConfiguration;
     this._getSimTimeSec = params.getSimTimeSec;
@@ -133,8 +160,66 @@ class PreparedCloudTemporalLayer implements PreparedTemporalLayer {
     return this._scenePass.hasFieldWork;
   }
 
+  get fieldEncodedThisFrame(): boolean {
+    return this._scenePass.fieldEncodedThisFrame;
+  }
+
   get hasHighShellWork(): boolean {
-    return this._highShellPass.hasActiveShellWork;
+    return this._highShellPass?.hasActiveShellWork ?? false;
+  }
+
+  get cloudShadowView(): GPUTextureView | undefined {
+    return this._shadowPass?.view;
+  }
+
+  get cloudShadowSnapshot(): CloudShadowSnapshot | undefined {
+    return this._shadowPass?.snapshot;
+  }
+
+  get highShellUniformsData(): Float32Array | undefined {
+    return this._highShellPass?.uniformsData;
+  }
+
+  async attachVolumetricFroxel(
+    froxel: VolumetricFroxelConsumerBindings,
+    signal: AbortSignal
+  ): Promise<void> {
+    if (this._destroyed) {
+      return;
+    }
+    const previous = this._highShellPass;
+    const [next] = await Promise.all([
+      CloudHighShellPass.create({
+        backend: this._backend,
+        generation: this._generation,
+        scenePass: this._scenePass,
+        atmosphereView: this._atmosphereView,
+        resolved: this._resolved,
+        depth: this._depth,
+        profile: this._history.profile,
+        frameTargets: makeHighShellFrameTargets(this._history),
+        volumetricFroxel: froxel,
+        signal,
+      }),
+      this._scenePass.attachVolumetricFroxel(froxel, signal),
+    ]);
+    if (this._destroyed) {
+      next.destroy();
+      return;
+    }
+    this._highShellPass = next;
+    previous?.destroy();
+  }
+
+  encodeShadowMap(
+    encoder: GPUCommandEncoder,
+    timestampWrites?: GPUComputePassTimestampWrites,
+    fieldTimestampWrites?: GPUComputePassTimestampWrites
+  ): void {
+    if (this._destroyed || !this._frameCaptured || this._shadowPass === undefined) {
+      return;
+    }
+    this._shadowPass.encode(encoder, timestampWrites, fieldTimestampWrites);
   }
 
   getDiagnosticCounters(): CloudDiagnosticCounterSample | undefined {
@@ -167,18 +252,21 @@ class PreparedCloudTemporalLayer implements PreparedTemporalLayer {
       simTimeSec,
       inputs.jitterUv
     );
-    const highSummary = this._highShellPass.captureFrame(
-      inputs.displayView,
-      inputs.atmosphereFrame,
-      config,
-      simTimeSec
-    );
-    this._scenePass.updateHighShellBounds(
-      highSummary.minShellBotMetres,
-      highSummary.maxShellTopMetres,
-      highSummary.anyActive,
-      config.lowLayerEnabled
-    );
+    if (this._highShellPass !== undefined) {
+      const highSummary = this._highShellPass.captureFrame(
+        inputs.displayView,
+        inputs.atmosphereFrame,
+        config,
+        simTimeSec
+      );
+      this._scenePass.updateHighShellBounds(
+        highSummary.minShellBotMetres,
+        highSummary.maxShellTopMetres,
+        highSummary.anyActive,
+        config.lowLayerEnabled
+      );
+    }
+    this._shadowPass?.captureFrame(config);
     // Downstream display / HDR composite reads the exact history slot & dynamic storage scale written this frame.
     this._composition[0] =
       this._exposureMultiplier * (this._scenePass.coordinates.storageDivisor / SCENE_RADIANCE_DIVISOR);
@@ -216,12 +304,13 @@ class PreparedCloudTemporalLayer implements PreparedTemporalLayer {
     } finally {
       resolvePass.end();
     }
-    this._highShellPass.encode(encoder, this._history.writeIndex, timestamps?.highShell);
+    this._highShellPass?.encode(encoder, this._history.writeIndex, timestamps?.highShell);
     this._frameEncoded = true;
   }
 
   invalidate(reason: string): void {
     this._scenePass.invalidate(reason);
+    this._shadowPass?.invalidate();
     this._history.invalidate();
   }
 
@@ -230,7 +319,7 @@ class PreparedCloudTemporalLayer implements PreparedTemporalLayer {
     this._frameCaptured = false;
     this._frameEncoded = false;
     this._scenePass.settleFrame(committed);
-    this._highShellPass.settleFrame();
+    this._highShellPass?.settleFrame();
     this._history.settleFrame(committed);
   }
 
@@ -249,10 +338,41 @@ class PreparedCloudTemporalLayer implements PreparedTemporalLayer {
     b.pipelineCompiler.release(this._resolvePipe);
     b.shaderCompiler.release(this._vertModule);
     b.shaderCompiler.release(this._fragModule);
-    this._highShellPass.destroy();
+    this._shadowPass?.destroy();
+    this._highShellPass?.destroy();
+    this._highShellPass = undefined;
     this._scenePass.destroy();
     this._history.destroy();
   }
+}
+
+function makeHighShellFrameTargets(
+  history: CloudTemporalHistory
+): readonly [CloudHighShellFrameTargets, CloudHighShellFrameTargets] {
+  return [
+    {
+      lowColorTexture: history.frames[0].colorTexture,
+      lowColorView: history.frames[0].colorView,
+      lowDistView: history.frames[0].distView,
+      lowCompleteTexture: history.frames[0].completeTexture,
+      lowCompleteView: history.frames[0].completeView,
+      composedColorTexture: history.frames[0].composedColorTexture,
+      composedColorView: history.frames[0].composedColorView,
+      composedCompleteTexture: history.frames[0].composedCompleteTexture,
+      composedCompleteView: history.frames[0].composedCompleteView,
+    },
+    {
+      lowColorTexture: history.frames[1].colorTexture,
+      lowColorView: history.frames[1].colorView,
+      lowDistView: history.frames[1].distView,
+      lowCompleteTexture: history.frames[1].completeTexture,
+      lowCompleteView: history.frames[1].completeView,
+      composedColorTexture: history.frames[1].composedColorTexture,
+      composedColorView: history.frames[1].composedColorView,
+      composedCompleteTexture: history.frames[1].composedCompleteTexture,
+      composedCompleteView: history.frames[1].composedCompleteView,
+    },
+  ];
 }
 
 export class CloudTemporalPlugin implements TemporalLayerPlugin {
@@ -344,6 +464,7 @@ export class CloudTemporalPlugin implements TemporalLayerPlugin {
 
     let scenePass: CloudScenePass | undefined;
     let highShellPass: CloudHighShellPass | undefined;
+    let shadowPass: CloudShadowMapPass | undefined;
     let history: CloudTemporalHistory | undefined;
     let vertModule: ShaderModuleHandle | undefined;
     let fragModule: ShaderModuleHandle | undefined;
@@ -351,6 +472,7 @@ export class CloudTemporalPlugin implements TemporalLayerPlugin {
     let emptyGroup: BindGroupRecord | undefined;
     let group0: BindGroupRecord | undefined;
     let group1: BindGroupRecord | undefined;
+    let layerRef: PreparedCloudTemporalLayer | undefined;
 
     try {
       history = new CloudTemporalHistory(b, profile);
@@ -371,40 +493,31 @@ export class CloudTemporalPlugin implements TemporalLayerPlugin {
         signal,
       });
       signal.throwIfAborted();
-      highShellPass = await CloudHighShellPass.create({
-        backend: b,
-        generation: this._options.generation,
-        scenePass,
-        atmosphereView: this._options.atmosphereView,
-        resolved: this._options.resolved,
-        depth,
-        profile,
-        frameTargets: [
-          {
-            lowColorTexture: history.frames[0].colorTexture,
-            lowColorView: history.frames[0].colorView,
-            lowDistView: history.frames[0].distView,
-            lowCompleteTexture: history.frames[0].completeTexture,
-            lowCompleteView: history.frames[0].completeView,
-            composedColorTexture: history.frames[0].composedColorTexture,
-            composedColorView: history.frames[0].composedColorView,
-            composedCompleteTexture: history.frames[0].composedCompleteTexture,
-            composedCompleteView: history.frames[0].composedCompleteView,
-          },
-          {
-            lowColorTexture: history.frames[1].colorTexture,
-            lowColorView: history.frames[1].colorView,
-            lowDistView: history.frames[1].distView,
-            lowCompleteTexture: history.frames[1].completeTexture,
-            lowCompleteView: history.frames[1].completeView,
-            composedColorTexture: history.frames[1].composedColorTexture,
-            composedColorView: history.frames[1].composedColorView,
-            composedCompleteTexture: history.frames[1].composedCompleteTexture,
-            composedCompleteView: history.frames[1].composedCompleteView,
-          },
-        ],
-        signal,
-      });
+      if (this._options.cloudShadow !== undefined) {
+        shadowPass = await CloudShadowMapPass.create({
+          backend: b,
+          generation: this._options.generation,
+          scenePass,
+          getHighShellUniforms: () => layerRef?.highShellUniformsData,
+          cloudProfile: profile,
+          size: this._options.cloudShadow.size,
+          nearSpanMetres: this._options.cloudShadow.nearSpanMetres,
+          farSpanMetres: this._options.cloudShadow.farSpanMetres,
+          signal,
+        });
+      } else {
+        highShellPass = await CloudHighShellPass.create({
+          backend: b,
+          generation: this._options.generation,
+          scenePass,
+          atmosphereView: this._options.atmosphereView,
+          resolved: this._options.resolved,
+          depth,
+          profile,
+          frameTargets: makeHighShellFrameTargets(history),
+          signal,
+        });
+      }
       signal.throwIfAborted();
 
       const resolveFragCode =
@@ -486,10 +599,15 @@ export class CloudTemporalPlugin implements TemporalLayerPlugin {
       ]);
       signal.throwIfAborted();
 
-      return new PreparedCloudTemporalLayer({
+      layerRef = new PreparedCloudTemporalLayer({
         backend: b,
+        generation: this._options.generation,
+        atmosphereView: this._options.atmosphereView,
+        resolved: this._options.resolved,
+        depth,
         scenePass,
         highShellPass,
+        shadowPass,
         history,
         getConfiguration: this._options.getConfiguration,
         getSimTimeSec: this._options.getSimTimeSec,
@@ -499,6 +617,7 @@ export class CloudTemporalPlugin implements TemporalLayerPlugin {
         emptyGroup,
         resolveGroups: [group0, group1],
       });
+      return layerRef;
     } catch (error) {
       const rel = (g: BindGroupRecord | undefined): void => {
         if (g !== undefined) {
@@ -520,6 +639,7 @@ export class CloudTemporalPlugin implements TemporalLayerPlugin {
       if (vertModule !== undefined) {
         b.shaderCompiler.release(vertModule);
       }
+      shadowPass?.destroy();
       highShellPass?.destroy();
       history?.destroy();
       scenePass?.destroy();

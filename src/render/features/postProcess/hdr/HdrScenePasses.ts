@@ -1,6 +1,14 @@
 import { HomogeneousVolumePass } from '../../volume/HomogeneousVolumePass.js';
 import { CloudHdrCompositePass } from '../../volume/clouds/CloudHdrCompositePass.js';
 import { CloudGpuTelemetry } from '../../volume/clouds/CloudGpuTelemetry.js';
+import {
+  resolveVolumetricFroxelProfile,
+  VolumetricFroxelPass,
+} from '../../volume/froxel/VolumetricFroxelPass.js';
+import type {
+  VolumetricFogConfiguration,
+  VolumetricFogQuality,
+} from '../../../../shared/volume/VolumetricFog.js';
 import type {
   CloudDiagnosticCounterSample,
   CloudGpuDiagnostics,
@@ -56,6 +64,13 @@ export interface HdrScenePassOptions {
   readonly physical?: boolean;
   readonly signal: AbortSignal;
   readonly volumes?: readonly HomogeneousVolumeConfiguration[];
+  readonly volumetricFog?:
+    | {
+        readonly quality: VolumetricFogQuality;
+        readonly getConfiguration: () => VolumetricFogConfiguration;
+        readonly getSimTimeSec: () => number;
+      }
+    | undefined;
   readonly temporalLayer?: TemporalLayerPlugin | undefined;
   readonly temporal?:
     | {
@@ -72,6 +87,7 @@ export class HdrScenePasses {
   private _volume: HomogeneousVolumePass | undefined;
   private _volumeTarget: SceneColorSnapshot | undefined;
   private _volumeExposure = 1;
+  private _froxel: VolumetricFroxelPass | undefined;
   private _temporalLayer: PreparedTemporalLayer | undefined;
   private _layerComposite: CloudHdrCompositePass | undefined;
   private _layerTarget: SceneColorSnapshot | undefined;
@@ -206,9 +222,14 @@ export class HdrScenePasses {
   configureVolumes(volumes: readonly HomogeneousVolumeConfiguration[]): void {
     this._volume?.configure(volumes);
   }
-  /** Invalidate any independent temporal layer history (e.g. camera cut, light or content edit). */
+  /** Invalidate any independent temporal layer and 3D Froxel history (e.g. camera cut, light or content edit). */
   invalidateTemporalLayer(reason: string): void {
     this._temporalLayer?.invalidate(reason);
+    this._froxel?.invalidate();
+  }
+  /** Invalidate 3D Froxel volumetric fog & Tyndall temporal history on live parameter edits. */
+  invalidateVolumetricFog(): void {
+    this._froxel?.invalidate();
   }
   /** Non-blocking snapshot of recent same-frame GPU timestamps and latest diagnostic counters. */
   cloudDiagnosticsSnapshot(): CloudGpuDiagnostics {
@@ -289,6 +310,24 @@ export class HdrScenePasses {
         jitterUv: uv === undefined ? undefined : [uv[0]!, uv[1]!],
       });
     }
+    if (
+      this._froxel !== undefined &&
+      this.options.volumetricFog !== undefined &&
+      displayView !== undefined &&
+      frame !== undefined &&
+      light !== undefined
+    ) {
+      this._froxel.captureFrame(
+        displayView,
+        frame,
+        light,
+        this.options.volumetricFog.getConfiguration(),
+        this.options.volumetricFog.getSimTimeSec(),
+        this.options.source.width,
+        this.options.source.height,
+        this._temporalLayer?.cloudShadowSnapshot
+      );
+    }
     this._telemetry?.beginFrame(this.options.backend.frameSubmissionSerial);
     this.options.pipeline.beginFrame(
       this._role === 0 ? this._plan : this._alternatePlan,
@@ -316,6 +355,7 @@ export class HdrScenePasses {
       this._telemetry?.settleFrame(false);
       this.options.temporal?.state.settleFrame(false);
       this._temporalLayer?.settleFrame(false);
+      this._froxel?.settleFrame(false);
       return;
     }
     this._captured = false;
@@ -332,10 +372,12 @@ export class HdrScenePasses {
     this._display?.destroy();
     this._layerComposite?.destroy();
     this._layerComposite = undefined;
+    this._atmosphere?.destroy();
     this._temporalLayer?.destroy();
     this._temporalLayer = undefined;
+    this._froxel?.destroy();
+    this._froxel = undefined;
     this._volume?.destroy();
-    this._atmosphere?.destroy();
     this._common?.destroy();
     this._bloomCommon?.destroy();
     if (this._alternatePlan !== undefined) {
@@ -380,17 +422,33 @@ export class HdrScenePasses {
       this.settings
     );
   };
+  private readonly _encodeFroxel = (encoder: GPUCommandEncoder): void => {
+    const layer = this._temporalLayer;
+    if (layer?.encodeShadowMap !== undefined) {
+      const runField = (layer.hasFieldWork ?? false) && !(layer.fieldEncodedThisFrame ?? false);
+      const fieldWrites = runField ? this._telemetry?.claimFieldWrites() : undefined;
+      const shadowWrites = layer.cloudShadowSnapshot?.active
+        ? this._telemetry?.claimCloudShadowWrites()
+        : undefined;
+      layer.encodeShadowMap(encoder, shadowWrites, fieldWrites);
+    }
+    this._froxel?.encode(encoder, this._telemetry?.claimFroxelWrites());
+  };
+  private readonly _settleFroxel = (accepted: boolean): void => {
+    this._froxel?.settleFrame(accepted);
+  };
   private readonly _encodeTemporalLayer = (encoder: GPUCommandEncoder): void => {
     const layer = this._temporalLayer!;
     const hasOverride =
       layer.internalWidth !== undefined &&
       layer.internalHeight !== undefined &&
       (layer.internalWidth < this.options.source.width || layer.internalHeight < this.options.source.height);
+    const runField = (layer.hasFieldWork ?? true) && !(layer.fieldEncodedThisFrame ?? false);
     layer.encode(
       encoder,
       this._telemetry?.claimLayerWrites(
         hasOverride,
-        layer.hasFieldWork ?? true,
+        runField,
         layer.hasHighShellWork ?? false
       )
     );
@@ -453,6 +511,8 @@ export class HdrScenePasses {
       'commonHdr'
     );
     const hasVolumes = (o.volumes?.length ?? 0) > 0;
+    const hasFroxel = o.volumetricFog !== undefined && o.view !== undefined && o.depth !== undefined;
+    const froxelProfile = hasFroxel ? resolveVolumetricFroxelProfile(o.volumetricFog!.quality) : undefined;
     const hasLayerComposite = layerDecl !== undefined && temporal === undefined;
     const preLayerInput = hasVolumes ? 'volumeHdr' : 'commonHdr';
     const displayInput = hasLayerComposite ? 'layerHdr' : preLayerInput;
@@ -495,21 +555,49 @@ export class HdrScenePasses {
           },
         },
       ];
-      const stages: PostProcessStage[] = [
-        {
+      const stages: PostProcessStage[] = [];
+      if (hasFroxel && froxelProfile !== undefined) {
+        const froxelDesc = Object.freeze({
+          domain: 'scene-linear' as const,
+          resolution: 'internal' as const,
+          width: froxelProfile.width,
+          height: froxelProfile.height,
+          format: 'rgba16float' as GPUTextureFormat,
+        });
+        resources.push(
+          { id: 'froxelPrevious', resourceType: 'texture', lifetime: 'history', descriptor: froxelDesc },
+          { id: 'froxelIntegrated', resourceType: 'texture', lifetime: 'history', descriptor: froxelDesc }
+        );
+        stages.push({
           contract: new PostProcessStageContract({
-            name: 'Common environment HDR',
+            name: 'Volumetric Froxel lighting and fog',
             phase: 'scene-composite',
-            colorInput: 'environment',
-            colorOutput: 'commonHdr',
-            inputDomain: 'environment-layers',
+            colorInput: 'froxelPrevious',
+            colorOutput: 'froxelIntegrated',
+            inputDomain: 'scene-linear',
             outputDomain: 'scene-linear',
             inputResolution: 'internal',
             outputResolution: 'internal',
+            history: true,
           }),
-          encode: this._encodeCommon,
-        },
-      ];
+          encode: this._encodeFroxel,
+          settleFrame: this._settleFroxel,
+        });
+      }
+      stages.push({
+        contract: new PostProcessStageContract({
+          name: 'Common environment HDR',
+          phase: 'scene-composite',
+          colorInput: 'environment',
+          colorOutput: 'commonHdr',
+          inputDomain: 'environment-layers',
+          outputDomain: 'scene-linear',
+          inputResolution: 'internal',
+          outputResolution: 'internal',
+          ...(hasFroxel ? { reads: ['environment', 'froxelIntegrated'] } : {}),
+        }),
+        encode: this._encodeCommon,
+      });
       if (hasVolumes) {
         resources.push({
           id: 'volumeHdr',
@@ -607,17 +695,41 @@ export class HdrScenePasses {
       }
     }
     // Both roles share the allocated commonHdr target and borrow scene depth. Only drawing needs the HDR pixels.
-    const [, preparedLayer] = await Promise.all([
-      this._prepareCommonHdr(),
-      layerPlugin?.prepare({
+    if (hasFroxel && froxelProfile !== undefined) {
+      const preparedLayer = await layerPlugin?.prepare({
         backend: o.backend,
         coverage: source,
         depth: o.depth,
         signal: o.signal,
-      }),
-    ]);
-    this._temporalLayer = preparedLayer;
-    this._temporalLayer?.setExposure(this._layerExposure);
+      });
+      this._temporalLayer = preparedLayer;
+      this._temporalLayer?.setExposure(this._layerExposure);
+      this._froxel = await VolumetricFroxelPass.create({
+        backend: o.backend,
+        atmosphereView: o.view!,
+        resolved: o.resolved,
+        depth: o.depth!,
+        profile: froxelProfile,
+        cloudShadowView: preparedLayer?.cloudShadowView,
+        signal: o.signal,
+      });
+      await Promise.all([
+        this._prepareCommonHdr(),
+        preparedLayer?.attachVolumetricFroxel?.(this._froxel.consumerBindings, o.signal),
+      ]);
+    } else {
+      const [, preparedLayer] = await Promise.all([
+        this._prepareCommonHdr(),
+        layerPlugin?.prepare({
+          backend: o.backend,
+          coverage: source,
+          depth: o.depth,
+          signal: o.signal,
+        }),
+      ]);
+      this._temporalLayer = preparedLayer;
+      this._temporalLayer?.setExposure(this._layerExposure);
+    }
     if (hasVolumes) {
       this._volume = new HomogeneousVolumePass(
         o.backend,
@@ -677,6 +789,7 @@ export class HdrScenePasses {
         resolved: o.resolved,
         bodies: o.bodies,
         bloom: o.bloom,
+        volumetricFroxel: this._froxel?.consumerBindings,
         output: 'hdr',
         signal: o.signal,
       });

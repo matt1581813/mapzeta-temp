@@ -26,6 +26,8 @@ import type {
 import type { CelestialLayers } from '../../environment/celestial/CelestialTargets.js';
 import { FrameGraph } from '../../../pipeline/frameGraph/FrameGraph.js';
 import { FrameGraphExecutor } from '../../../pipeline/frameGraph/FrameGraphExecutor.js';
+import type { VolumetricFroxelConsumerBindings } from '../../volume/froxel/VolumetricFroxelPass.js';
+import volumetricFroxelSampleCode from '../../../gpu/shaderLibrary/volumetricFroxelSample.wgsl';
 import groundBoundaryCode from '../../environment/atmosphere/shaders/groundBoundarySampling.wgsl';
 import transmittanceCode from '../../environment/atmosphere/shaders/transmittanceSampling.wgsl';
 import code from './shaders/atmosphereComposite.wgsl';
@@ -83,6 +85,7 @@ export interface AtmosphereCompositeOptions {
   readonly signal?: AbortSignal;
   readonly bodies?: CelestialLayers;
   readonly bloom?: SceneColorSnapshot | undefined;
+  readonly volumetricFroxel?: VolumetricFroxelConsumerBindings | undefined;
   /** Defaultcompatibility fused UNORM display; hdr produces only common scene-linear RGBA32float. */
   readonly output?: 'compatibility' | 'hdr';
 }
@@ -334,7 +337,7 @@ export class AtmosphereComposite {
       pass.setBindGroup(0, this._empty!);
       pass.setBindGroup(1, this._slot!.bindGroup!, this._offsets);
       pass.setBindGroup(2, this._groups[this._combination]!.bindGroup!);
-      pass.setBindGroup(3, this._empty!);
+      pass.setBindGroup(3, this._options.volumetricFroxel?.sampleGroup ?? this._empty!);
       pass.draw(3);
     } finally {
       pass.end();
@@ -381,6 +384,7 @@ export class AtmosphereComposite {
     const backend = this._backend;
     const high = options.resolved.quality.horizonPerspective !== undefined;
     const linear = options.output === 'hdr';
+    const hasFroxel = linear && options.volumetricFroxel !== undefined;
     const unorm = options.source.format === 'bgra8unorm' || options.source.format === 'rgba8unorm';
     this._check();
     // Physical FP16 surfaces always use common HDR followed by their selected
@@ -396,19 +400,50 @@ export class AtmosphereComposite {
       : high
         ? horizonCode
         : code;
+    const expandedVariant = withAtmosphereViewGeometry(variant);
+    const finalVariant = hasFroxel
+      ? expandedVariant
+          .replace(
+            '/* ATM_VOLUMETRIC_SURFACE_SHADOW */',
+            `  if (validSurface && vfSampleParams.shadowC0.w > 0.5) {
+    let pSurfW = (atmosphere.inverseViewRotation * vec4f(surfPosEC, 0.0)).xyz;
+    let surfCloudSh = mzSampleSurfaceCloudShadow(vfCloudShadowTex, vfLinearSampler, vfSampleParams, pSurfW);
+    ground *= surfCloudSh;
+  }`
+          )
+          .replace(
+            '/* ATM_VOLUMETRIC_FROXEL_APPLY */',
+            `  {
+    let vfDist = select(vfSampleParams.depthRange.y, surfDistM, validSurface);
+    let vf = mzSampleVolumetricFroxel(vfIntegratedTex, vfLinearSampler, vfSampleParams, uv, vfDist);
+    let vfExposed = vf.rgb * vfSampleParams.scaleCtrl.x * atmosphere.displayOptions.w;
+    combined = max(combined * vf.a + vfExposed, vec3f(0.0));
+  }`
+          )
+      : expandedVariant;
+    const froxelPrefix = hasFroxel
+      ? [
+          volumetricFroxelSampleCode,
+          '@group(3) @binding(0) var<uniform> vfSampleParams: VolumetricFroxelSampleParams;',
+          '@group(3) @binding(1) var vfIntegratedTex: texture_3d<f32>;',
+          '@group(3) @binding(2) var vfLinearSampler: sampler;',
+          '@group(3) @binding(3) var vfCloudShadowTex: texture_2d_array<f32>;',
+        ].join('\n')
+      : '';
     const shader = [
       groundBoundaryCode,
       transmittanceCode,
       aureoleCode,
       sceneDepthReconstructionLibrary.code,
-      withAtmosphereViewGeometry(variant),
+      ...(hasFroxel ? [froxelPrefix] : []),
+      finalVariant,
     ].join('\n');
     const id = linear
       ? 'mapzeta/atmosphere/commonHdr/' + (unorm ? 'unorm/' : 'linear/')
       : 'mapzeta/atmosphere/legacyComposite/';
     for (const stage of ['vertex', 'fragment'] as const) {
       const source = await createShaderSource({
-        id: id + stage + (high ? '/horizon' : ''),
+        id: id + stage + (high ? '/horizon' : '') + (hasFroxel ? '/froxelV2' : ''),
         stage,
         code: shader,
         entryPoints: [stage === 'vertex' ? 'displayVertexMain' : 'displayFragmentMain'],
@@ -460,7 +495,8 @@ export class AtmosphereComposite {
     });
     const material = await backend.bindGroupLayouts.getOrCreate({ entries });
     this._check();
-    const layout = await backend.pipelineLayouts.getOrCreate([empty, uniform, material, empty]);
+    const group3Layout = hasFroxel ? options.volumetricFroxel!.sampleLayout : empty;
+    const layout = await backend.pipelineLayouts.getOrCreate([empty, uniform, material, group3Layout]);
     this._check();
     this._pipeline = await backend.pipelineCompiler.acquireRender({
       layout,

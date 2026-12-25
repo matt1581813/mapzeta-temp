@@ -195,6 +195,12 @@ export class AtmosphereViewRenderer {
     return this._lease!.transmittance;
   }
   /**
+   * @returns Actual multiple-scattering LUT retained by this view's medium lease.
+   */
+  get multipleScattering(): AtmosphereLutTexture {
+    return this._lease!.multipleScattering;
+  }
+  /**
    * @returns Stable private512-byte source for a prepared same-view consumer; it does not capture history or create a snapshot.
    */
   get parameterValues(): AtmosphereUniformValues {

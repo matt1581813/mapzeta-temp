@@ -488,7 +488,12 @@ fn lcTraceCloudRay(
   alpha = mix(alpha, 1.0, solarOpaque);
   let layer = select(0, 1, arcs.y > arcs.x);
   let seg = select(ray.s0, ray.s1, layer == 1);
-  let d = clamp(distances[layer] / max(arcs[layer], 1e-6), seg.x, seg.y);
+  let avgD = clamp(distances[layer] / max(arcs[layer], 1e-6), seg.x, seg.y);
+  // P1-1: Anchor depth to the foreground bucket (<18 km) whenever significant near-cloud mass exists,
+  // preventing far clouds from dragging lowDist behind a dark foreground cloud belly and letting
+  // behind-cloud Froxel shafts bleed across the front of near clouds.
+  let nearD = moments.x / max(front.a, 1e-5);
+  let d = select(avgD, clamp(nearD, seg.x, seg.y), front.a > 0.14);
   return LcRayTraceResult(
     vec4f(rgb * (alpha / (raw * lc.mieExtinction.w)), alpha),
     d,

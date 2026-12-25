@@ -8,6 +8,8 @@
 // Reuses the exact shared `lcTraceCloudRay` integrator from cloudSceneMarch.wgsl.
 
 @group(3) @binding(0) var lcInternalCompleteTex: texture_2d<f32>;
+/* CLOUD_OVERRIDE_FROXEL_BINDINGS */
+/* CLOUD_OVERRIDE_FROXEL_FN */
 
 fn lcDecodeCutDist(enc: f32) -> f32 {
   return exp2(clamp(enc, 0.0, 1.0) * 18.0) - 1.0;
@@ -144,5 +146,5 @@ fn lcSilhouetteOverrideFragmentMain(@builtin(position) pos: vec4f) -> @location(
   if (!traced.hitCloud) {
     return vec4f(0.0, 0.0, 0.0, 0.0);
   }
-  return traced.color;
+  return lcApplyOverrideFroxel(traced.color, traced.distM, uv);
 }

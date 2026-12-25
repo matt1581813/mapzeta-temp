@@ -1,6 +1,7 @@
 import { WeatherHandle } from './WeatherHandle.js';
 import { WindHandle } from './WindHandle.js';
 import { validateCloudPipeline } from '../shared/volume/Clouds.js';
+import { validateVolumetricFogPipeline } from '../shared/volume/VolumetricFog.js';
 import type { EnvironmentConfigurationSnapshot } from '../shared/environment/EnvironmentConfiguration.js';
 import type { SceneSnapshot } from '../shared/protocol/SceneProtocol.js';
 import type { FrameTaskOperation } from '../shared/protocol/FrameTaskProtocol.js';
@@ -146,6 +147,7 @@ export class SceneHandle {
     const previous = this._environmentRequest;
     const captured = EnvironmentConfiguration.normalize(configuration, previous);
     validateCloudPipeline(captured, this._hdr.getSnapshot().enabled, this._antiAliasing.configuration.mode);
+    validateVolumetricFogPipeline(captured, this._hdr.getSnapshot().enabled);
     const pending = this._bridge.request({
       type: 'configureEnvironment',
       configuration: environmentRequest(captured),
@@ -171,6 +173,7 @@ export class SceneHandle {
     const next = HdrConfiguration.normalize(configuration, previous);
     if (this._environmentRequest !== undefined) {
       validateCloudPipeline(this._environmentRequest, next.enabled, this._antiAliasing.configuration.mode);
+      validateVolumetricFogPipeline(this._environmentRequest, next.enabled);
     }
     const request = this._bridge.request({ type: 'configureHdr', configuration: next });
     this._hdr.adopt(next);
