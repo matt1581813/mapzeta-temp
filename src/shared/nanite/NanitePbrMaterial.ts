@@ -27,6 +27,15 @@ export interface NanitePbrTextureMipEntry {
 
 export type NanitePbrNtcMode = 'off' | 'sample' | 'decode';
 
+export type NaniteGeometryVisMode = 'lit' | 'clusters' | 'triangles' | 'lod' | 'pages';
+
+export interface NaniteGeometryDebugOptions {
+  readonly visMode?: NaniteGeometryVisMode;
+  readonly wireframe?: boolean;
+  readonly streamPaused?: boolean;
+  readonly evictDetailPages?: boolean;
+}
+
 export interface NaniteSvtControlOptions {
   readonly heatmapOverlay?: boolean;
   readonly paused?: boolean;
@@ -103,6 +112,7 @@ export interface NanitePbrTextureManifest {
 
 export interface NanitePbrModelDescriptor {
   readonly textureManifestUrl?: string;
+  readonly geometryStreamUrl?: string;
   readonly preferCompressedTextures?: boolean;
   readonly ntcMode?: NanitePbrNtcMode;
   readonly svtEnabled?: boolean;
@@ -188,8 +198,78 @@ export interface NanitePbrTextureDiagnostics {
   readonly downloads?: NaniteDownloadMonitorDiagnostics;
 }
 
+/** Per-page metadata for the Nanite geometry page-table debug widget. */
+export interface NaniteGeometryStreamPageMeta {
+  readonly pageIndex: number;
+  readonly clusterCount: number;
+  readonly triangleCount: number;
+  readonly byteLength: number;
+  readonly lodMin: number;
+  readonly lodMax: number;
+}
+
+/** Per-primitive live page residency snapshot for geometry debug visualization. */
+export interface NaniteGeometryStreamPrimitiveSnapshot {
+  readonly key: string;
+  readonly materialName: string;
+  readonly sourceTriangles: number;
+  readonly rootTriangles: number;
+  readonly levelCount: number;
+  readonly pageCount: number;
+  readonly residentCount: number;
+  /**
+   * 1 char per page (`pageIndex = 0..pageCount-1`):
+   * `'0'`=unloaded, `'1'`=fetching, `'2'`=resident-hot, `'3'`=resident-cold, `'4'`=root-pinned, `'5'`=cooldown.
+   */
+  readonly pageStates: string;
+  readonly pageMeta: readonly NaniteGeometryStreamPageMeta[];
+}
+
+/** Recent HTTP Range geometry page transfer record for the geometry streaming monitor. */
+export interface NaniteGeometryTransferItem {
+  readonly label: string;
+  readonly pageIndex: number;
+  readonly lodMin: number;
+  readonly lodMax: number;
+  readonly bytes: number;
+  readonly durationMs: number;
+  readonly fromCache: boolean;
+  readonly ok: boolean;
+}
+
+/** Read-only telemetry snapshot for multi-level MZNP/MZCP PBR geometry page streaming. */
+export interface NaniteGeometryStreamDiagnostics {
+  readonly streamingModels: number;
+  readonly streamingPrimitives: number;
+  readonly rootPages: number;
+  readonly residentPages: number;
+  readonly totalPages: number;
+  readonly inFlightPages: number;
+  readonly pageLoads: number;
+  readonly pageEvictions: number;
+  readonly rootPageBytes: number;
+  readonly residentPageBytes: number;
+  readonly totalPageBytes: number;
+  readonly downloadedGeometryBytes: number;
+  readonly cachedPageHits: number;
+  readonly networkPageFetches: number;
+  readonly sourceTriangles: number;
+  readonly rootTriangles: number;
+  readonly maxLevels: number;
+  readonly visMode: NaniteGeometryVisMode;
+  readonly wireframe: boolean;
+  readonly streamPaused: boolean;
+  readonly poolUsedChunks: number;
+  readonly poolTotalChunks: number;
+  readonly poolUsedBytes: number;
+  readonly poolBackingBytes: number;
+  readonly primitives: readonly NaniteGeometryStreamPrimitiveSnapshot[];
+  readonly recentTransfers: readonly NaniteGeometryTransferItem[];
+}
+
 const descriptorFields = new Set([
   'textureManifestUrl',
+  'geometryStreamUrl',
   'preferCompressedTextures',
   'ntcMode',
   'svtEnabled',
@@ -312,6 +392,7 @@ function _readMipList(
 export function readNanitePbrDescriptor(value: unknown): NanitePbrModelDescriptor {
   const raw = captureResourceFields(value, descriptorFields, 'nanitePbr');
   const textureManifestUrl = _readOptionalUrl(raw.textureManifestUrl, 'nanitePbr.textureManifestUrl');
+  const geometryStreamUrl = _readOptionalUrl(raw.geometryStreamUrl, 'nanitePbr.geometryStreamUrl');
   if (raw.preferCompressedTextures !== undefined && typeof raw.preferCompressedTextures !== 'boolean') {
     throw new TypeError('nanitePbr.preferCompressedTextures must be a boolean.');
   }
@@ -356,6 +437,7 @@ export function readNanitePbrDescriptor(value: unknown): NanitePbrModelDescripto
   }
   return Object.freeze({
     ...(textureManifestUrl === undefined ? {} : { textureManifestUrl }),
+    ...(geometryStreamUrl === undefined ? {} : { geometryStreamUrl }),
     ...(raw.preferCompressedTextures === undefined
       ? {}
       : { preferCompressedTextures: raw.preferCompressedTextures }),

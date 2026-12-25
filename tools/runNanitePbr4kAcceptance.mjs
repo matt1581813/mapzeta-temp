@@ -16,6 +16,7 @@ const CAMERA_MODEL_DIR = path.join(BENCH_ROOT, 'models', 'Camera_01');
 const CAMERA_RESULTS_DIR = path.join(BENCH_ROOT, 'results', 'model4k_camera01');
 const FORT8K_ROOT = path.join(PROJECT_ROOT, '.tmp', '.build', 'fort8k');
 const FORT8K_ENCODED_DIR = path.join(FORT8K_ROOT, 'encoded');
+const MZNP_ROOT = path.join(PROJECT_ROOT, '.tmp', '.build', 'mznp');
 
 const ARTIFACT_DIR =
   process.env.MAPZETA_PBR_OUT_DIR ??
@@ -765,6 +766,9 @@ function startAssetServer(port = 0) {
       filePath = path.join(EXAMPLE_DIR, 'index.html');
     } else if (pathname === '/main.js') {
       filePath = path.join(EXAMPLE_DIR, 'main.js');
+    } else if (pathname.startsWith('/assets/mznp/')) {
+      isAsset = true;
+      filePath = path.join(MZNP_ROOT, pathname.slice('/assets/mznp/'.length));
     } else if (pathname.startsWith('/assets/fort8k/dds/')) {
       isAsset = true;
       filePath = path.join(FORT8K_ENCODED_DIR, 'dds', path.basename(pathname));

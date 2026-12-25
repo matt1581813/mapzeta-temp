@@ -153,7 +153,23 @@ fn resolveVisColor(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     );
     baseColor = evaluateNaniteStyleColor(inst.color, styleOff, vf.options.z);
   }
-  return shadeNaniteArchitectural(baseColor, surfNorm, localCenter, vf.options.z);
+  var outColor = shadeNaniteArchitectural(baseColor, surfNorm, localCenter, vf.options.z);
+  let dbgRgb = naniteApplyGeometryDebug(
+    outColor.rgb,
+    bitcast<u32>(vf.viewport.w),
+    item.x & 0x7fffffffu,
+    triIdx,
+    rec.packedBankCounts,
+    rec.ownerPageSlot,
+    rec.pageLocalCluster,
+    surfNorm,
+    vec3f(1.0 / 3.0),
+    vec3f(0.0),
+    vec3f(0.0),
+    pos.xy,
+    vf.options.z
+  );
+  return vec4f(dbgRgb, outColor.a);
 }
 
 @fragment
@@ -269,6 +285,22 @@ fn resolveVisTemporal(@builtin(position) pos: vec4f) -> ResolveTemporalOutput {
     }
   }
   outColor = shadeNaniteArchitectural(outColor, interpNorm, localHitPos, vf.options.z);
+  let dbgRgb = naniteApplyGeometryDebug(
+    outColor.rgb,
+    bitcast<u32>(vf.viewport.w),
+    item.x & 0x7fffffffu,
+    triIdx,
+    rec.packedBankCounts,
+    rec.ownerPageSlot,
+    rec.pageLocalCluster,
+    interpNorm,
+    b,
+    vec3f(0.0),
+    vec3f(0.0),
+    pos.xy,
+    vf.options.z
+  );
+  outColor = vec4f(dbgRgb, outColor.a);
   var output = ResolveTemporalOutput(outColor, vec2f(0.0), vec2f(depth, -1.0));
 
   // Always emit exact reprojection motion/depth whenever previous view matrices are valid;

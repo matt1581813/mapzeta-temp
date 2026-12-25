@@ -2,7 +2,20 @@ import { Cartesian3, Matrix4, Transforms, Viewer } from '/mapzeta.js';
 
 const params = new URLSearchParams(location.search);
 const rawAsset = params.get('asset');
-let asset = rawAsset === 'camera' || rawAsset === 'building' || rawAsset === 'fort8k' ? rawAsset : 'fort8k';
+let asset =
+  rawAsset === 'camera' || rawAsset === 'building' || rawAsset === 'fort8k' || rawAsset === 'fort8k_hi'
+    ? rawAsset
+    : 'fort8k';
+const rawGeom = params.get('geom');
+let geomMode = rawGeom === 'static' ? 'static' : 'stream';
+const rawGvis = params.get('gvis');
+let geomVisMode =
+  rawGvis === 'clusters' || rawGvis === 'triangles' || rawGvis === 'lod' || rawGvis === 'pages'
+    ? rawGvis
+    : 'lit';
+let geomWireframe = params.get('wire') === '1';
+let geomStreamPaused = false;
+let geomWindowVisible = params.get('gwin') !== '0';
 const rawMode = params.get('mode');
 const rawCodec = params.get('codec');
 const rawSvt = params.get('svt');
@@ -37,12 +50,32 @@ const texMemEl = document.querySelector('#texMem');
 const texPerfEl = document.querySelector('#texPerf');
 const texNetEl = document.querySelector('#texNet');
 const drawStatsEl = document.querySelector('#drawStats');
+const geomStreamStatsEl = document.querySelector('#geomStreamStats');
 const matRowsEl = document.querySelector('#matRows');
 const posesEl = document.querySelector('#poses');
 const posesSectionLabelEl = document.querySelector('#posesSectionLabel');
 const clearReplayBtn = document.querySelector('#clearReplayBtn');
 const svtPageTableBox = document.querySelector('#svtPageTableBox');
+const svtBoxToggleBtn = document.querySelector('#svtBoxToggleBtn');
 const svtPageTableTitleEl = document.querySelector('#svtPageTableTitle');
+const geomWireBtn = document.querySelector('#geomWireBtn');
+const geomPauseBtn = document.querySelector('#geomPauseBtn');
+const geomEvictBtn = document.querySelector('#geomEvictBtn');
+const geomWinBtn = document.querySelector('#geomWinBtn');
+const geomDebugBox = document.querySelector('#geomDebugBox');
+const gdToggleBtn = document.querySelector('#gdToggleBtn');
+const gdLiveDot = document.querySelector('#gdLiveDot');
+const gdTriLabelEl = document.querySelector('#gdTriLabel');
+const gdTriPctEl = document.querySelector('#gdTriPct');
+const gdTriBarEl = document.querySelector('#gdTriBar');
+const gdKpiPoolEl = document.querySelector('#gdKpiPool');
+const gdKpiPagesEl = document.querySelector('#gdKpiPages');
+const gdKpiBytesEl = document.querySelector('#gdKpiBytes');
+const gdKpiModeEl = document.querySelector('#gdKpiMode');
+const gdLodLegendEl = document.querySelector('#gdLodLegend');
+const gdPrimListEl = document.querySelector('#gdPrimList');
+const gdTransferSummaryEl = document.querySelector('#gdTransferSummary');
+const gdRecentListEl = document.querySelector('#gdRecentList');
 const svtLegendTailEl = document.querySelector('#svtLegendTail');
 const svtLegend256El = document.querySelector('#svtLegend256');
 const svtLegend8kEl = document.querySelector('#svtLegend8k');
@@ -76,6 +109,14 @@ dlToggleBtn.addEventListener('click', () => {
   const collapsed = dlMonitorBox.classList.toggle('collapsed');
   dlToggleBtn.textContent = collapsed ? '展开' : '收起';
 });
+gdToggleBtn.addEventListener('click', () => {
+  const collapsed = geomDebugBox.classList.toggle('collapsed');
+  gdToggleBtn.textContent = collapsed ? '展开' : '收起';
+});
+svtBoxToggleBtn.addEventListener('click', () => {
+  const collapsed = svtPageTableBox.classList.toggle('collapsed');
+  svtBoxToggleBtn.textContent = collapsed ? '展开' : '收起';
+});
 
 // Beijing CBD ENU anchor on WGS84 ellipsoid (+X East, +Y North, +Z Up).
 const origin = Cartesian3.fromDegrees(116.459, 39.912, 0);
@@ -100,37 +141,56 @@ function enuPose(eyeLocal, targetLocal) {
   return { destination, orientation: { direction, up } };
 }
 
+const FORT8K_POSES = [
+  { id: 'hero', label: '古堡全景', view: enuPose([48.0, 52.0, 26.0], [-4.0, -2.0, 5.2]) },
+  { id: 'far', label: '远景粗模', view: enuPose([140.0, 155.0, 78.0], [-4.0, -2.0, 5.2]) },
+  { id: 'gate', label: '拱门城楼中景', view: enuPose([3.5, 29.0, 6.2], [0.0, 16.5, 4.4]) },
+  { id: 'stone8k', label: '拱门石砌 8K 特写', view: enuPose([1.45, 19.35, 3.8], [0.85, 18.0, 3.8]) },
+  { id: 'plaster8k', label: '石膏拱廊 8K 特写', view: enuPose([1.0, 7.15, 3.0], [0.3, 5.5, 2.95]) },
+  { id: 'tower8k', label: '角楼望塔 8K 特写', view: enuPose([24.4, 24.4, 12.0], [22.1, 22.1, 11.7]) },
+];
+
 const ASSET_CONFIGS = {
   fort8k: {
-    title: 'MapZeta Nanite PBR 8K 殖民古堡 · 真实纹素流式',
+    title: 'MapZeta Nanite PBR 8K 殖民古堡 · 几何×纹素联合流式',
     gltfUrl: '/assets/fort8k/FortCastle_8k.gltf',
+    geometryStreamUrl: '/assets/mznp/fort8k/fort8k.mznp.json',
     manifestUrl: '/assets/fort8k/pbr_manifest.json',
     scale: 1,
     maxDim: 8192,
     wholeBc7Mb: 768,
     wholeRgba8Mb: 3072,
-    policyId: 'fort-castle-8k-v1',
+    policyId: 'fort-castle-8k-v2',
     stripPrefix: 'modular_fort_01_',
-    poses: [
-      { id: 'hero', label: '古堡全景', view: enuPose([48.0, 52.0, 26.0], [-4.0, -2.0, 5.2]) },
-      { id: 'gate', label: '拱门城楼中景', view: enuPose([3.5, 29.0, 6.2], [0.0, 16.5, 4.4]) },
-      { id: 'stone8k', label: '拱门石砌 8K 特写', view: enuPose([1.45, 19.35, 3.8], [0.85, 18.0, 3.8]) },
-      { id: 'plaster8k', label: '石膏拱廊 8K 特写', view: enuPose([1.0, 7.15, 3.0], [0.3, 5.5, 2.95]) },
-      { id: 'tower8k', label: '角楼望塔 8K 特写', view: enuPose([24.4, 24.4, 12.0], [22.1, 22.1, 11.7]) },
-    ],
+    poses: FORT8K_POSES,
+  },
+  fort8k_hi: {
+    title: 'MapZeta Nanite PBR 8K 高面古堡 (247K) · 几何×纹素联合流式',
+    gltfUrl: '/assets/fort8k/FortCastle_8k.gltf',
+    geometryStreamUrl: '/assets/mznp/fort8k_hi/fort8k_hi.mznp.json',
+    manifestUrl: '/assets/fort8k/pbr_manifest.json',
+    scale: 1,
+    maxDim: 8192,
+    wholeBc7Mb: 768,
+    wholeRgba8Mb: 3072,
+    policyId: 'fort-castle-8k-hi-v1',
+    stripPrefix: 'modular_fort_01_',
+    poses: FORT8K_POSES,
   },
   building: {
-    title: 'MapZeta Nanite PBR 4K 建筑 · 真实纹素流式',
+    title: 'MapZeta Nanite PBR 4K 建筑 · 几何×纹素联合流式',
     gltfUrl: '/assets/factory/FactoryBuilding_4k.gltf',
+    geometryStreamUrl: '/assets/mznp/building/building.mznp.json',
     manifestUrl: '/assets/factory/pbr_manifest.json',
     scale: 1,
     maxDim: 4096,
     wholeBc7Mb: 320,
     wholeRgba8Mb: 1280,
-    policyId: 'factory-building-4k-v2',
+    policyId: 'factory-building-4k-v3',
     stripPrefix: 'modular_factory_facade_',
     poses: [
       { id: 'hero', label: '建筑全景', view: enuPose([23.5, 18.0, 12.2], [0.0, 0.0, 6.2]) },
+      { id: 'far', label: '远景粗模', view: enuPose([110.0, 88.0, 52.0], [0.0, 0.0, 6.2]) },
       { id: 'mid', label: '立面中景', view: enuPose([16.5, 1.5, 5.8], [6.0, 1.5, 5.5]) },
       { id: 'garage', label: '车库近景', view: enuPose([9.5, -1.5, 1.8], [6.0, -1.5, 1.4]) },
       { id: 'macro', label: '车库微距 4K', view: enuPose([6.82, -1.5, 1.35], [6.0, -1.5, 1.35]) },
@@ -141,12 +201,13 @@ const ASSET_CONFIGS = {
   camera: {
     title: 'MapZeta Nanite PBR 4K · Leica Camera_01',
     gltfUrl: '/assets/camera01/Camera_01.gltf',
+    geometryStreamUrl: '/assets/mznp/camera01/camera01.mznp.json',
     manifestUrl: '/assets/camera01/pbr_manifest.json',
     scale: 100,
     maxDim: 4096,
     wholeBc7Mb: 192,
     wholeRgba8Mb: 768,
-    policyId: 'camera01-pbr-v2',
+    policyId: 'camera01-pbr-v3',
     stripPrefix: 'Camera_01_',
     poses: [
       { id: 'hero', label: '全景 Hero', view: enuPose([34, 22, 16], [1.5, 0, 5.2]) },
@@ -189,6 +250,20 @@ function syncModeUi() {
   for (const btn of document.querySelectorAll('#assetModes button')) {
     btn.classList.toggle('active', btn.dataset.asset === asset);
   }
+  for (const btn of document.querySelectorAll('#geomModes button')) {
+    btn.classList.toggle('active', btn.dataset.geom === geomMode);
+  }
+  for (const btn of document.querySelectorAll('#geomVisModes button')) {
+    btn.classList.toggle('active', btn.dataset.gvis === geomVisMode);
+  }
+  geomWireBtn.classList.toggle('active', geomWireframe);
+  geomWireBtn.textContent = geomWireframe ? '线框:开' : '线框:关';
+  geomPauseBtn.classList.toggle('active', geomStreamPaused);
+  geomPauseBtn.textContent = geomStreamPaused ? '暂停几何:开' : '暂停几何:关';
+  geomWinBtn.classList.toggle('active', geomWindowVisible);
+  geomWinBtn.textContent = geomWindowVisible ? '几何监控窗:开' : '几何监控窗:关';
+  geomDebugBox.style.display = geomWindowVisible ? 'block' : 'none';
+  gdLodLegendEl.style.display = geomVisMode === 'lod' ? 'flex' : 'none';
   for (const btn of document.querySelectorAll('#residencyModes button')) {
     btn.classList.toggle('active', (btn.dataset.svt === '1') === svtEnabled);
   }
@@ -198,6 +273,9 @@ function syncModeUi() {
   const next = new URL(location.href);
   next.searchParams.delete('mode');
   next.searchParams.set('asset', asset);
+  next.searchParams.set('geom', geomMode);
+  next.searchParams.set('gvis', geomVisMode);
+  next.searchParams.set('wire', geomWireframe ? '1' : '0');
   next.searchParams.set('svt', svtEnabled ? '1' : '0');
   next.searchParams.set('codec', codec);
   history.replaceState(null, '', next.href);
@@ -360,6 +438,8 @@ async function main() {
   const svtCanvases = new Map();
   let lastInFlightHtml = '';
   let lastRecentHtml = '';
+  let lastGdPrimHtml = '';
+  let lastGdRecentHtml = '';
   const dlSparkCtx = dlSparkCanvas.getContext('2d');
   let peakMainHeapBytes = 0;
   let cacheBaselineMisses = 0;
@@ -459,6 +539,9 @@ async function main() {
         ...(cachePolicy === undefined ? {} : { cache: cachePolicy }),
         nanitePbr: {
           textureManifestUrl: cfg.manifestUrl,
+          ...(geomMode === 'stream' && cfg.geometryStreamUrl
+            ? { geometryStreamUrl: cfg.geometryStreamUrl }
+            : {}),
           preferCompressedTextures: codec === 'bc7',
           ntcMode,
           svtEnabled,
@@ -507,6 +590,13 @@ async function main() {
         window.__nanitePbrDemo.model = currentModel;
         window.__nanitePbrDemo.firstPaintMs = firstPaintMs;
       }
+      if (geomVisMode !== 'lit' || geomWireframe || geomStreamPaused) {
+        await viewer.configureNaniteGeometry({
+          visMode: geomVisMode,
+          wireframe: geomWireframe,
+          streamPaused: geomStreamPaused,
+        });
+      }
       void refreshHud();
     } finally {
       if (seq === reloadSeq) {
@@ -529,6 +619,51 @@ async function main() {
       void switchAsset(btn.dataset.asset);
     });
   }
+
+  async function setGeomMode(nextMode) {
+    if ((nextMode !== 'stream' && nextMode !== 'static') || nextMode === geomMode) return;
+    geomMode = nextMode;
+    await reloadModel({ clearCache: false });
+  }
+
+  for (const btn of document.querySelectorAll('#geomModes button')) {
+    btn.addEventListener('click', () => {
+      void setGeomMode(btn.dataset.geom);
+    });
+  }
+
+  async function applyGeometryDebug(opts = {}) {
+    if (opts.visMode !== undefined) geomVisMode = opts.visMode;
+    if (opts.wireframe !== undefined) geomWireframe = opts.wireframe;
+    if (opts.streamPaused !== undefined) geomStreamPaused = opts.streamPaused;
+    syncModeUi();
+    await viewer.configureNaniteGeometry({
+      visMode: geomVisMode,
+      wireframe: geomWireframe,
+      streamPaused: geomStreamPaused,
+      ...(opts.evictDetailPages ? { evictDetailPages: true } : {}),
+    });
+    void refreshHud();
+  }
+
+  for (const btn of document.querySelectorAll('#geomVisModes button')) {
+    btn.addEventListener('click', () => {
+      void applyGeometryDebug({ visMode: btn.dataset.gvis });
+    });
+  }
+  geomWireBtn.addEventListener('click', () => {
+    void applyGeometryDebug({ wireframe: !geomWireframe });
+  });
+  geomPauseBtn.addEventListener('click', () => {
+    void applyGeometryDebug({ streamPaused: !geomStreamPaused });
+  });
+  geomEvictBtn.addEventListener('click', () => {
+    void applyGeometryDebug({ evictDetailPages: true });
+  });
+  geomWinBtn.addEventListener('click', () => {
+    geomWindowVisible = !geomWindowVisible;
+    syncModeUi();
+  });
 
   // Bind all controls ONCE — zero page reloads on Clear+Replay, Asset, Residency, or Codec switch!
   clearReplayBtn.addEventListener('click', () => {
@@ -945,11 +1080,113 @@ async function main() {
           lastMatRowsHtml = nextRowsHtml;
         }
       }
+      const GVIS_LABELS = {
+        lit: '正常 PBR',
+        clusters: 'Clusters 簇',
+        triangles: 'Triangles 面',
+        lod: 'LOD 热力',
+        pages: 'Pages 分页',
+      };
+      const PAGE_STATE_LABEL = {
+        0: '未下载',
+        1: 'Range 下载中',
+        2: '常驻热页 (当前可见)',
+        3: '池中缓存 (冷页)',
+        4: 'Page 0 常驻粗根',
+        5: '淘汰冷却中',
+      };
       const d = snap.gpu?.naniteDraws;
       if (d) {
         drawStatsEl.textContent = `不透明 ${fmt.format(d.opaqueDrawnClusters)}簇/${fmt.format(
           d.opaqueDrawnTriangles
         )}面 · 玻璃 ${fmt.format(d.glassDrawnTriangles)}面`;
+      }
+      const gs = snap.gpu?.naniteGeometryStream;
+      if (gs && gs.streamingPrimitives > 0) {
+        const dlPart = formatBytesCompact(gs.downloadedGeometryBytes);
+        const totalPart = formatBytesCompact(gs.totalPageBytes);
+        const inflightPart = gs.inFlightPages > 0 ? ` · 流式拉取 ${gs.inFlightPages}⟳` : '';
+        const pausedPart = gs.streamPaused ? ' · 已暂停' : '';
+        geomStreamStatsEl.textContent = `常驻 ${gs.residentPages}/${gs.totalPages} 页 (${gs.maxLevels}级LOD · 根${gs.rootPages}) · 已下 ${dlPart}/${totalPart} · +${gs.pageLoads}/-${gs.pageEvictions}${inflightPart}${pausedPart}`;
+        geomStreamStatsEl.className = gs.inFlightPages > 0 || gs.streamPaused ? 'warn' : 'cyan';
+      } else {
+        geomStreamStatsEl.textContent = '单页全量常驻 (静态 glTF 簇)';
+        geomStreamStatsEl.className = 'dim';
+      }
+
+      if (gs && geomWindowVisible) {
+        gdLiveDot.classList.toggle('active', gs.inFlightPages > 0);
+        const drawnTris = (d?.opaqueDrawnTriangles ?? 0) + (d?.glassDrawnTriangles ?? 0);
+        const srcTris = gs.sourceTriangles > 0 ? gs.sourceTriangles : drawnTris;
+        const pct = srcTris > 0 ? Math.min(100, (drawnTris / srcTris) * 100) : 0;
+        const savedPct = Math.max(0, 100 - pct);
+        gdTriLabelEl.textContent =
+          gs.sourceTriangles > 0
+            ? `实绘 ${fmt.format(drawnTris)} / 全量 ${fmt.format(srcTris)} 面`
+            : `实绘 ${fmt.format(drawnTris)} 面 (单页静态)`;
+        gdTriPctEl.textContent =
+          gs.sourceTriangles > 0 ? `缩减 ${savedPct.toFixed(1)}%` : '无多级裁剪';
+        gdTriBarEl.style.width = `${Math.max(2, pct).toFixed(1)}%`;
+
+        const poolUsedMb = (gs.poolUsedBytes / 1048576).toFixed(1);
+        const poolBackMb = (gs.poolBackingBytes / 1048576).toFixed(1);
+        gdKpiPoolEl.textContent = `${poolUsedMb}/${poolBackMb} MiB (${gs.poolUsedChunks}块)`;
+        gdKpiPagesEl.textContent =
+          gs.totalPages > 0
+            ? `${gs.residentPages}/${gs.totalPages} 页 · ${gs.maxLevels}级`
+            : '静态单页';
+        gdKpiBytesEl.textContent =
+          gs.totalPageBytes > 0
+            ? `${formatBytesCompact(gs.downloadedGeometryBytes)} / ${formatBytesCompact(gs.totalPageBytes)}`
+            : '全量加载';
+        const modeTxt = `${GVIS_LABELS[gs.visMode] ?? gs.visMode}${gs.wireframe ? '+线' : ''}`;
+        gdKpiModeEl.textContent = `${modeTxt} · +${gs.pageLoads}/-${gs.pageEvictions}`;
+        gdTransferSummaryEl.textContent = `网 ${gs.networkPageFetches} · 缓存 ${gs.cachedPageHits}${
+          gs.inFlightPages > 0 ? ` · ${gs.inFlightPages}并发` : ''
+        }`;
+
+        const primHtml =
+          gs.primitives.length === 0
+            ? '<div class="dl-empty">当前为单页全量 glTF 簇模式（切换到“多级 DAG 分页流式”可查看实时页表）</div>'
+            : gs.primitives
+                .map((p) => {
+                  const shortMat = p.materialName.replace(cfg.stripPrefix, '');
+                  let cells = '';
+                  for (let i = 0; i < p.pageStates.length; i++) {
+                    const st = p.pageStates[i];
+                    const pm = p.pageMeta[i];
+                    const tip = pm
+                      ? `${shortMat} (${p.key}) · Page #${pm.pageIndex} · LOD ${pm.lodMin}..${pm.lodMax} · ${pm.clusterCount}簇/${fmt.format(pm.triangleCount)}面 · ${formatBytesCompact(pm.byteLength)} · ${PAGE_STATE_LABEL[st] ?? ''}`
+                      : `Page #${i}`;
+                    cells += `<span class="gd-cell s${st}" title="${tip}"></span>`;
+                  }
+                  return `<div class="gd-prim-row"><div class="gd-prim-head"><span>${shortMat} <span class="dim">(${p.levelCount}级)</span></span><span class="cyan">${p.residentCount}/${p.pageCount} 页 · 根${fmt.format(p.rootTriangles)}→${fmt.format(p.sourceTriangles)}面</span></div><div class="gd-cells">${cells}</div></div>`;
+                })
+                .join('');
+        if (primHtml !== lastGdPrimHtml) {
+          gdPrimListEl.innerHTML = primHtml;
+          lastGdPrimHtml = primHtml;
+        }
+
+        const gdRecHtml =
+          gs.recentTransfers.length === 0
+            ? '<div class="dl-empty">当前仅加载 Page 0 粗根（推近视角查看按需 Range 拉取）</div>'
+            : gs.recentTransfers
+                .slice(0, 8)
+                .map((tr) => {
+                  const tagCls = tr.fromCache ? 'cache' : 'net';
+                  const tagTxt = tr.fromCache ? 'OPFS' : '网络';
+                  const shortMat = tr.label.replace(cfg.stripPrefix, '');
+                  const meta = tr.ok
+                    ? `${formatBytesCompact(tr.bytes)} · ${tr.durationMs}ms`
+                    : '失败/取消';
+                  return `<div class="dl-item"><span class="dl-name"><span class="dl-tag ${tagCls}">${tagTxt}</span>${shortMat} P#${tr.pageIndex} (L${tr.lodMin}..${tr.lodMax})</span><span class="dl-meta">${meta}</span></div>`;
+                })
+                .join('');
+        if (gdRecHtml !== lastGdRecentHtml) {
+          gdRecentListEl.innerHTML = gdRecHtml;
+          lastGdRecentHtml = gdRecHtml;
+        }
       }
     } catch {
       // ignore during unload
@@ -972,6 +1209,8 @@ async function main() {
     firstPaintMs,
     setPose,
     switchAsset,
+    setGeomMode,
+    configureGeometry: applyGeometryDebug,
     reloadModel,
     configureSvt: (opts) => viewer.configureNaniteSvt(opts),
     inspect: () => viewer.inspect({ naniteDraws: true, naniteTextures: true }),

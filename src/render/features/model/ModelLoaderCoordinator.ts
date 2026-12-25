@@ -35,6 +35,11 @@ import {
   readNanitePbrTextureManifest,
   type NanitePbrTextureManifest,
 } from '../../../shared/nanite/NanitePbrMaterial.js';
+import {
+  computeDirectoryClusterLodLevels,
+  decodeCompactPageMzcp,
+  readNanitePbrStreamManifest,
+} from '../../../shared/nanite/NanitePbrStream.js';
 import type { CacheBinding } from '../../resources/CacheByteClient.js';
 import type { NativeRootPrimitive } from '../virtualGeometry/NativeRootPrimitive.js';
 import { encodePositionHighLow } from '../../gpu/coordinates/encodePositionHighLow.js';
@@ -385,6 +390,137 @@ export class ModelLoaderCoordinator {
               return readNanitePbrTextureManifest(manifestJson, manifestUrl);
             })()
           : Promise.resolve(undefined);
+
+      // Multi-level streaming MZNP v1 geometry path: fetch ONLY manifest + coarse Page 0 roots upfront.
+      if (nanitePbr?.geometryStreamUrl !== undefined) {
+        const fetchRangeBuffer = async (
+          url: string,
+          startByte: number,
+          byteLength: number
+        ): Promise<ArrayBuffer> => {
+          const endInclusive = startByte + byteLength - 1;
+          const rangeHeader = `bytes=${startByte}-${endInclusive}`;
+          const cacheKey = `${url}#${rangeHeader}`;
+          let buf: ArrayBuffer;
+          if (cacheBinding !== undefined) {
+            const op = cacheBinding.requestOperation(
+              { url, headers: { Range: rangeHeader }, cacheKey, signal },
+              5
+            );
+            const blob = await op.promise;
+            try {
+              buf = await blob.arrayBuffer();
+              cacheBinding.accept(blob);
+            } catch (error) {
+              cacheBinding.reject(blob);
+              throw error;
+            } finally {
+              cacheBinding.release(blob);
+            }
+          } else {
+            const op = host.resources.fetch(
+              { url, headers: { Range: rangeHeader }, responseType: 'arraybuffer', signal },
+              5
+            );
+            const res = (await op.promise) as ArrayBuffer | Blob | { readonly blob: Blob };
+            if (res instanceof ArrayBuffer) {
+              buf = res;
+            } else {
+              const blob = res instanceof Blob ? res : res.blob;
+              buf = await blob.arrayBuffer();
+            }
+          }
+          if (buf.byteLength > byteLength && startByte + byteLength <= buf.byteLength) {
+            return buf.slice(startByte, startByte + byteLength);
+          }
+          return buf;
+        };
+
+        const streamManifestUrl = host.resources.resolveRequest(
+          readFetchOperation({ url: nanitePbr.geometryStreamUrl }).request
+        ).url;
+        const [streamManifestBytes, resolvedManifest] = await Promise.all([
+          fetchBuffer(streamManifestUrl),
+          manifestPromise,
+        ]);
+        signal.throwIfAborted();
+
+        const streamJson: unknown = JSON.parse(
+          new TextDecoder('utf-8', { fatal: true }).decode(streamManifestBytes)
+        );
+        const streamManifest = readNanitePbrStreamManifest(streamJson, streamManifestUrl);
+
+        // Fetch ONLY Page 0 coarse roots in parallel; detail Pages 1..P-1 stream on demand via GPU feedback.
+        const rootPages = await Promise.all(
+          streamManifest.primitives.map(async (prim) => {
+            const span0 = prim.pageSpans[0]!;
+            const matDef = prim.materialIndex >= 0 ? streamManifest.materials[prim.materialIndex] : undefined;
+            const cullMode: 0 | 1 | 2 = matDef?.doubleSided === true ? 2 : 0;
+            const blend = matDef?.translucent === true;
+            const page0Bytes = await fetchRangeBuffer(
+              streamManifest.pagesUrl,
+              span0.byteOffset,
+              span0.byteLength
+            );
+            signal.throwIfAborted();
+            const lodLevels0 = computeDirectoryClusterLodLevels(prim.directory)[0];
+            return decodeCompactPageMzcp(page0Bytes, {
+              cullMode,
+              blend,
+              expectedClusterCount: span0.clusterCount,
+              ...(lodLevels0 === undefined ? {} : { lodLevels: lodLevels0 }),
+              pageIndex: 0,
+            });
+          })
+        );
+        signal.throwIfAborted();
+        if (host.instances.get(entry.id) !== entry) {
+          return;
+        }
+
+        const runtime = await runtimePromise;
+        signal.throwIfAborted();
+        if (host.instances.get(entry.id) !== entry) {
+          return;
+        }
+        runtime.setColorScale(host.colorScale);
+
+        const hasGlass = streamManifest.primitives.some((p) => {
+          const mat = p.materialIndex >= 0 ? streamManifest.materials[p.materialIndex] : undefined;
+          return mat?.translucent === true;
+        });
+        if (hasGlass) {
+          await host.ensureGlassOit(true);
+          signal.throwIfAborted();
+        }
+
+        const baseMatrix = Matrix4.fromArray(entry.configuration.modelMatrix as number[]);
+        Matrix4.multiplyByUniformScale(baseMatrix, entry.configuration.scale, baseMatrix);
+        Matrix4.multiply(baseMatrix, GLTF_TO_LOCAL, baseMatrix);
+
+        const mounted = await runtime.mountStreamingPbrModel({
+          modelId: entry.id,
+          streamManifest,
+          rootPages,
+          baseMatrix,
+          descriptor: nanitePbr,
+          ...(resolvedManifest === undefined ? {} : { manifest: resolvedManifest }),
+          ...(cacheBinding === undefined ? {} : { cacheBinding }),
+          visible: entry.configuration.show,
+        });
+        if (signal.aborted || host.instances.get(entry.id) !== entry) {
+          mounted.destroy();
+          return;
+        }
+        owner.mounted = mounted;
+        entry.bounds = mounted.bounds;
+        host.registerGeometryWork();
+        host.bumpDrawsRevision();
+        entry.status = 'ready';
+        entry.revision++;
+        host.notify(createModelSnapshot(entry));
+        return;
+      }
 
       const meshCacheKey = `${source.cache ?? ''}::${resolvedUrl}`;
       const cachedMesh = this._nanitePbrMeshCache.get(meshCacheKey);

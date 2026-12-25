@@ -324,6 +324,9 @@ export class SceneWorkerRuntime {
         if (command.type === 'configureNaniteSvt') {
           this._models?.configureNaniteSvt(command.options);
         }
+        if (command.type === 'configureNaniteGeometry') {
+          this._models?.configureNaniteGeometry(command.options);
+        }
         if (command.type === 'configureGltfSvt') {
           this._models?.configureGltfSvt(command.options);
         }

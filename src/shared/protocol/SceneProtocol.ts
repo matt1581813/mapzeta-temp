@@ -10,7 +10,12 @@ import {
 import type { WeatherSnapshot } from '../weather/WeatherTypes.js';
 import { readAssetLoaderSlots, type AssetLoaderGroup } from '../assets/AssetLoaderOptions.js';
 import { NATIVE_STREAMING_GEOMETRY_MAX_BYTES } from '../nanite/NativeProfileLimits.js';
-import type { NanitePbrTextureDiagnostics, NaniteSvtControlOptions } from '../nanite/NanitePbrMaterial.js';
+import type {
+  NaniteGeometryDebugOptions,
+  NaniteGeometryStreamDiagnostics,
+  NanitePbrTextureDiagnostics,
+  NaniteSvtControlOptions,
+} from '../nanite/NanitePbrMaterial.js';
 import type { GltfPbrDiagnostics } from '../textures/GltfPbrDescriptor.js';
 import { readSvtControlOptions, type SvtControlOptions } from '../textures/SvtTypes.js';
 import { readFrameTaskOperation, readWorkerTaskModules } from './FrameTaskProtocol.js';
@@ -187,6 +192,7 @@ export type SceneOperation =
       readonly cloudDiagnostics?: boolean;
     }
   | { readonly type: 'configureNaniteSvt'; readonly options: NaniteSvtControlOptions }
+  | { readonly type: 'configureNaniteGeometry'; readonly options: NaniteGeometryDebugOptions }
   | { readonly type: 'configureGltfSvt'; readonly options: SvtControlOptions }
   | { readonly type: 'destroy' }
   | { readonly type: 'configureRenderLoop'; readonly configuration: RenderLoopConfiguration }
@@ -392,6 +398,7 @@ export interface SceneSnapshot {
         };
         readonly naniteDraws?: NaniteDrawSample;
         readonly naniteTextures?: NanitePbrTextureDiagnostics;
+        readonly naniteGeometryStream?: NaniteGeometryStreamDiagnostics;
         readonly gltfPbr?: GltfPbrDiagnostics;
         readonly fineClusters?: number;
         readonly fineComponents?: number;
@@ -517,6 +524,29 @@ export function readSceneMessage(value: unknown): SceneMessage {
         throw new TypeError('Invalid Nanite SVT options');
       }
       break;
+    case 'configureNaniteGeometry': {
+      const opts = _readRecord(record.options);
+      if (
+        opts.visMode !== undefined &&
+        opts.visMode !== 'lit' &&
+        opts.visMode !== 'clusters' &&
+        opts.visMode !== 'triangles' &&
+        opts.visMode !== 'lod' &&
+        opts.visMode !== 'pages'
+      ) {
+        throw new TypeError('Invalid Nanite geometry visMode');
+      }
+      if (opts.wireframe !== undefined && typeof opts.wireframe !== 'boolean') {
+        throw new TypeError('Invalid Nanite geometry wireframe option');
+      }
+      if (opts.streamPaused !== undefined && typeof opts.streamPaused !== 'boolean') {
+        throw new TypeError('Invalid Nanite geometry streamPaused option');
+      }
+      if (opts.evictDetailPages !== undefined && typeof opts.evictDetailPages !== 'boolean') {
+        throw new TypeError('Invalid Nanite geometry evictDetailPages option');
+      }
+      break;
+    }
     case 'configureGltfSvt':
       readSvtControlOptions(record.options);
       break;

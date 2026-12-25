@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import { BoundingSphere, Cartesian3, Matrix4 } from '@cesium/core';
 import {
@@ -29,6 +31,14 @@ import {
   readNanitePbrDescriptor,
   readNanitePbrTextureManifest,
 } from '../../../src/shared/nanite/NanitePbrMaterial.js';
+import {
+  MZCP_MAGIC,
+  MZCP_VERSION,
+  computeDirectoryClusterLodLevels,
+  decodeCompactPageMzcp,
+  readNanitePbrStreamManifest,
+} from '../../../src/shared/nanite/NanitePbrStream.js';
+import { NanitePbrPageStreamer } from '../../../src/render/features/virtualGeometry/unified/streaming/NanitePbrPageStreamer.js';
 import { readModelOptions } from '../../../src/shared/protocol/ModelProtocol.js';
 import type { PreparedGltfPbrModel } from '../../../src/shared/data/GltfPbrAsset.js';
 import { GltfPbrModelRuntime } from '../../../src/render/features/model/GltfPbrModelRuntime.js';
@@ -3075,4 +3085,451 @@ test('SvtTextureBank aligns gpuBytes accounting, CPU-downsamples single-level 25
   coord.destroy();
   assert.equal(meshCache.size, 0, 'destroy() must clear _nanitePbrMeshCache');
   assert.equal(unsubscribed, true, 'destroy() must unsubscribe cache invalidation listener');
+});
+
+function encodeSyntheticMzcpPage(
+  clusters: readonly {
+    readonly words: Uint32Array;
+    readonly vertexCount: number;
+    readonly triangleCount: number;
+    readonly aabbMin: readonly [number, number, number];
+    readonly aabbMax: readonly [number, number, number];
+  }[]
+): ArrayBuffer {
+  const tableBytes = 16 + clusters.length * 40;
+  let totalPayloadWords = 0;
+  for (const c of clusters) {
+    totalPayloadWords += c.words.length;
+  }
+  const buf = new ArrayBuffer(tableBytes + totalPayloadWords * 4);
+  const view = new DataView(buf);
+  const payload = new Uint32Array(buf, tableBytes, totalPayloadWords);
+  view.setUint32(0, MZCP_MAGIC, true);
+  view.setUint32(4, MZCP_VERSION, true);
+  view.setUint32(8, clusters.length, true);
+  view.setUint32(12, 0, true);
+  let wordCursor = 0;
+  for (let i = 0; i < clusters.length; i++) {
+    const c = clusters[i]!;
+    const base = 16 + i * 40;
+    view.setUint32(base, wordCursor, true);
+    view.setUint32(base + 4, c.words.length, true);
+    view.setUint32(base + 8, c.vertexCount, true);
+    view.setUint32(base + 12, c.triangleCount, true);
+    view.setFloat32(base + 16, c.aabbMin[0], true);
+    view.setFloat32(base + 20, c.aabbMin[1], true);
+    view.setFloat32(base + 24, c.aabbMin[2], true);
+    view.setFloat32(base + 28, c.aabbMax[0], true);
+    view.setFloat32(base + 32, c.aabbMax[1], true);
+    view.setFloat32(base + 36, c.aabbMax[2], true);
+    payload.set(c.words, wordCursor);
+    wordCursor += c.words.length;
+  }
+  return buf;
+}
+
+test('MZNP v1 manifest, MZCP v1 compact page decoder, and offline-packed PBR bundles satisfy NativeLodDirectory invariants', async (t) => {
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 128 },
+    maxBufferSize: 64 * 1024 * 1024,
+  });
+  t.after(fixture.close);
+
+  const desc = readNanitePbrDescriptor({
+    textureManifestUrl: '/assets/fort8k/pbr_manifest.json',
+    geometryStreamUrl: '/assets/mznp/fort8k/fort8k.mznp.json',
+    svtEnabled: true,
+  });
+  assert.equal(desc.geometryStreamUrl, '/assets/mznp/fort8k/fort8k.mznp.json');
+
+  const packed = packCompactTexturedCluster({
+    positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+    normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+    uvs: new Float32Array([0, 0, 1, 0, 0, 1]),
+    indices: new Uint16Array([0, 1, 2]),
+    normBits: 10,
+  });
+  const encoded = encodeSyntheticMzcpPage([packed]);
+  const decoded = decodeCompactPageMzcp(encoded, { cullMode: 2, blend: false, expectedClusterCount: 1 });
+  assert.equal(decoded.length, 1);
+  assert.equal(decoded[0]!.vertexCount, 3);
+  assert.equal(decoded[0]!.triangleCount, 1);
+  assert.equal(decoded[0]!.cullMode, 2);
+  assert.equal(decoded[0]!.blend, false);
+  assert.deepEqual(Array.from(decoded[0]!.words), Array.from(packed.words));
+
+  // Corrupt magic and truncated payload must fail cleanly.
+  const badMagic = encoded.slice(0);
+  new DataView(badMagic).setUint32(0, 0xdeadbeef, true);
+  assert.throws(() => decodeCompactPageMzcp(badMagic), TypeError);
+  assert.throws(() => decodeCompactPageMzcp(encoded.slice(0, 20)), RangeError);
+
+  // If offline-packed MZNP bundles are present in .tmp/.build/mznp, validate every primitive end-to-end!
+  const mznpRoot = path.resolve(process.cwd(), '.tmp', '.build', 'mznp');
+  const scene = NaniteSceneTable.create(fixture.backend, { maxBanks: 8 });
+  try {
+    for (const name of ['fort8k', 'fort8k_hi', 'building', 'camera01']) {
+      const manifestPath = path.join(mznpRoot, name, `${name}.mznp.json`);
+      if (!fs.existsSync(manifestPath)) {
+        continue;
+      }
+      const rawJson: unknown = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      const manifest = readNanitePbrStreamManifest(
+        rawJson,
+        `https://example.test/mznp/${name}/${name}.mznp.json`
+      );
+      assert.ok(manifest.primitives.length >= 1, `${name} must contain at least 1 primitive`);
+      const pagesPath = path.join(mznpRoot, name, `${name}.pages.bin`);
+      const pagesBuf = fs.readFileSync(pagesPath);
+      assert.equal(pagesBuf.byteLength, manifest.pagesByteLength);
+
+      for (const prim of manifest.primitives) {
+        const res = scene.registerResource(prim.directory);
+        assert.equal(
+          scene.hasStopDescent,
+          false,
+          `${name}/${prim.key} must satisfy strict BVH monotonicity (hasStopDescent === false)`
+        );
+        scene.unregisterResource(res);
+        // Verify Page 0 (coarse root) and Page 1 (first streaming detail page, if present) decode cleanly.
+        for (const pageIdx of prim.pageSpans.length > 1 ? [0, 1] : [0]) {
+          const span = prim.pageSpans[pageIdx]!;
+          const slice = pagesBuf.buffer.slice(
+            pagesBuf.byteOffset + span.byteOffset,
+            pagesBuf.byteOffset + span.byteOffset + span.byteLength
+          );
+          const clusters = decodeCompactPageMzcp(slice, { expectedClusterCount: span.clusterCount });
+          assert.equal(clusters.length, span.clusterCount);
+        }
+      }
+    }
+  } finally {
+    scene.destroy();
+  }
+});
+
+test('NanitePbrPageStreamer streams MZCP detail pages by GPU priority, unpins after render epoch, and restores parent fallback on eviction', async (t) => {
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 128 },
+    maxBufferSize: 64 * 1024 * 1024,
+  });
+  t.after(fixture.close);
+
+  const pool = await NanitePagePool.create(fixture.backend, { maxBytes: 4 * 1024 * 1024, initialBanks: 1 });
+  const scene = NaniteSceneTable.create(fixture.backend, { maxBanks: pool.geometry.maxBanks });
+
+  // Build a minimal valid 2-page NativeLodDirectory v2 (Page 0 root parent -> Page 1 finer child).
+  const rootCluster = packCompactTexturedCluster({
+    positions: new Float32Array([0, 0, 0, 2, 0, 0, 0, 2, 0]),
+    normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+    uvs: new Float32Array([0, 0, 1, 0, 0, 1]),
+    indices: new Uint16Array([0, 1, 2]),
+    normBits: 10,
+  });
+  const detailCluster = packCompactTexturedCluster({
+    positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0]),
+    normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1]),
+    uvs: new Float32Array([0, 0, 0.5, 0, 0, 0.5, 0.5, 0.5]),
+    indices: new Uint16Array([0, 1, 2, 1, 3, 2]),
+    normBits: 10,
+  });
+  const page0Bin = encodeSyntheticMzcpPage([rootCluster]);
+  const page1Bin = encodeSyntheticMzcpPage([detailCluster]);
+  const page1Offset = (page0Bin.byteLength + 15) & ~15;
+  const combinedPages = new Uint8Array(page1Offset + page1Bin.byteLength);
+  combinedPages.set(new Uint8Array(page0Bin), 0);
+  combinedPages.set(new Uint8Array(page1Bin), page1Offset);
+
+  // Build 1-node hierarchy with 2 leaf children (child 0 = Page 0 root, child 1 = Page 1 detail).
+  const hierarchy = new Uint32Array(60);
+  const hf = new Float32Array(hierarchy.buffer);
+  // Child 0 (Page 0 root, maxParentErr = inf 0x7c00)
+  hf[0] = 100;
+  hf[1] = 100;
+  hf[2] = 0;
+  hf[3] = 200;
+  hf[16] = 100;
+  hf[17] = 100;
+  hf[18] = 0;
+  hierarchy[19] = 0x00007c00;
+  hf[32] = 100;
+  hf[33] = 100;
+  hf[34] = 10;
+  hierarchy[48] = 0;
+  hierarchy[49] = (1 << 16) | 0xffff;
+  // Child 1 (Page 1 detail, maxParentErr = 50cm -> half 0x5240)
+  const errHalf = 0x5240;
+  hf[4] = 100;
+  hf[5] = 100;
+  hf[6] = 0;
+  hf[7] = 200;
+  hf[20] = 100;
+  hf[21] = 100;
+  hf[22] = 0;
+  hierarchy[23] = errHalf;
+  hf[36] = 100;
+  hf[37] = 100;
+  hf[38] = 10;
+  hierarchy[51] = 0;
+  hierarchy[52] = (1 << 16) | 0xffff;
+
+  const clusterLod = new Uint32Array(10);
+  const clf = new Float32Array(clusterLod.buffer);
+  // Cluster 0 (Page 0 root): lodSphere + lodError = errHalf
+  clf[0] = 100;
+  clf[1] = 100;
+  clf[2] = 0;
+  clf[3] = 200;
+  clusterLod[4] = errHalf;
+  // Cluster 1 (Page 1 detail): lodSphere + lodError = 0
+  clf[5] = 100;
+  clf[6] = 100;
+  clf[7] = 0;
+  clf[8] = 200;
+  clusterLod[9] = 0;
+
+  const dirJson = {
+    format: 'native-lod-directory-v2',
+    engineCommit: '726c6b8ecaf688541ecab4dac2c4829a86afec84',
+    resource: 'mesh0',
+    hierarchy: Array.from(hierarchy),
+    roots: [0],
+    rootReferences: [0, 0, 0, 0],
+    pageRanges: [0, 1, 2],
+    pages: [
+      {
+        byteLength: page0Bin.byteLength,
+        dependencies: [],
+        vertexBase: 0,
+        indexBase: 0,
+        vertexCount: 3,
+        triangleCount: 1,
+        clusters: [{ vertices: 3, triangles: 1, flags: 2, vertexBase: 0, indexBase: 0 }],
+      },
+      {
+        byteLength: page1Bin.byteLength,
+        dependencies: [],
+        vertexBase: 3,
+        indexBase: 3,
+        vertexCount: 4,
+        triangleCount: 2,
+        clusters: [{ vertices: 4, triangles: 2, flags: 2, vertexBase: 3, indexBase: 3 }],
+      },
+    ],
+    groups: [
+      {
+        pages: [0],
+        parts: [{ page: 0, firstCluster: 0, numClusters: 1, leafCounter: 1, locations: [0] }],
+        parents: [],
+      },
+      {
+        pages: [1],
+        parts: [{ page: 1, firstCluster: 0, numClusters: 1, leafCounter: 0, locations: [1] }],
+        parents: [{ group: 0, part: 0, clusters: [0] }],
+      },
+    ],
+    vertexCount: 7,
+    indexCount: 9,
+    clusterLod: Array.from(clusterLod),
+  };
+
+  const manifest = readNanitePbrStreamManifest(
+    {
+      format: 'mznp-v1',
+      pagesUri: 'test.pages.bin',
+      pagesByteLength: combinedPages.byteLength,
+      localSphere: [1, 1, 0, 2],
+      materials: [
+        {
+          index: 0,
+          name: 'mat0',
+          baseColorFactor: [1, 1, 1, 1],
+          roughnessFactor: 0.8,
+          metallicFactor: 0,
+          doubleSided: false,
+          translucent: false,
+        },
+      ],
+      primitives: [
+        {
+          key: 'mesh0',
+          materialIndex: 0,
+          worldMatrix: Array.from(Matrix4.IDENTITY),
+          localSphere: [1, 1, 0, 2],
+          localAabbMin: [0, 0, 0],
+          localAabbMax: [2, 2, 0],
+          texelFactor: 2,
+          spatialBounds: [],
+          directory: dirJson,
+          pageSpans: [
+            {
+              pageIndex: 0,
+              byteOffset: 0,
+              byteLength: page0Bin.byteLength,
+              clusterCount: 1,
+              vertexCount: 3,
+              triangleCount: 1,
+              lodMin: 1,
+              lodMax: 1,
+            },
+            {
+              pageIndex: 1,
+              byteOffset: page1Offset,
+              byteLength: page1Bin.byteLength,
+              clusterCount: 1,
+              vertexCount: 4,
+              triangleCount: 2,
+              lodMin: 0,
+              lodMax: 0,
+            },
+          ],
+          stats: {
+            levelCount: 2,
+            sourceTriangles: 2,
+            rootTriangles: 1,
+            totalDagTriangles: 3,
+            totalClusters: 2,
+            totalGroups: 2,
+            pageCount: 2,
+            rootPageBytes: page0Bin.byteLength,
+            totalPageBytes: page0Bin.byteLength + page1Bin.byteLength,
+          },
+        },
+      ],
+    },
+    'https://example.test/mznp/test.mznp.json'
+  );
+
+  const rangeRequests: string[] = [];
+  const mockResources = {
+    fetch(req: { readonly url: string; readonly headers?: Record<string, string> }) {
+      const range = req.headers?.Range ?? '';
+      rangeRequests.push(range);
+      const m = /^bytes=(\d+)-(\d+)$/.exec(range);
+      assert.ok(m, `Expected HTTP Range header, got "${range}"`);
+      const start = Number(m[1]);
+      const end = Number(m[2]);
+      const slice = combinedPages.buffer.slice(start, end + 1);
+      return {
+        id: 1,
+        promise: Promise.resolve(slice),
+        cancel() {},
+        setPriority() {},
+      };
+    },
+  } as unknown as ResourceClient;
+
+  let reselectBumps = 0;
+  let frameSerial = 5;
+  const streamer = new NanitePbrPageStreamer({
+    resources: mockResources,
+    pool,
+    scene,
+    isClosed: () => false,
+    nextSubmissionSerial: () => frameSerial,
+    recordPickSlots: () => {},
+    clearPickSlots: () => {},
+    markReselectAndFeedback: () => {
+      reselectBumps++;
+    },
+  });
+
+  const prim = manifest.primitives[0]!;
+  const rootKey = streamer.allocatePageKey();
+  const rootHandle = pool.installCompactPage(streamer.pageOwner, rootKey, decodeCompactPageMzcp(page0Bin))!;
+  const res = scene.registerResource(prim.directory);
+  scene.setPageResidency(res, 0, rootHandle.clusterSlots);
+  const inst = scene.addInstance(res, { modelMatrix: Matrix4.IDENTITY });
+
+  const unregister = streamer.registerPrimitive({
+    modelId: 42,
+    instanceId: inst.instanceId,
+    resource: res,
+    pagesUrl: manifest.pagesUrl,
+    pageSpans: prim.pageSpans,
+    rootPageKey: rootKey,
+    rootHandle,
+    cullMode: 0,
+    blend: false,
+    sourceTriangles: prim.stats.sourceTriangles,
+    rootTriangles: prim.stats.rootTriangles,
+    levelCount: prim.stats.levelCount,
+  });
+
+  // Initial state: ONLY Page 0 is resident & pinned.
+  assert.equal(streamer.diagnostics.residentPages, 1);
+  assert.equal(streamer.diagnostics.totalPages, 2);
+  assert.equal(rootHandle.pinCount, 1);
+
+  // GPU feedback requests Page 1 -> triggers HTTP Range fetch & installs Page 1 with initial pin.
+  assert.equal(streamer.recordPageDemand(inst.instanceId, 1, true, false, 9000), true);
+  streamer.applyFeedback(frameSerial);
+  // Wait for async Range fetch + install microtasks.
+  await new Promise<void>((resolve) => setTimeout(resolve, 20));
+
+  assert.equal(rangeRequests.length, 1);
+  assert.equal(rangeRequests[0], `bytes=${page1Offset}-${page1Offset + page1Bin.byteLength - 1}`);
+  assert.equal(streamer.diagnostics.residentPages, 2);
+  assert.equal(streamer.diagnostics.pageLoads, 1);
+  assert.ok(reselectBumps >= 1);
+
+  // After feedback epoch advances past installedSerial, Page 1 unpins into LRU while Page 0 stays pinned.
+  pool.advanceEpoch();
+  streamer.applyFeedback(frameSerial + 1);
+  assert.equal(rootHandle.pinCount, 1, 'Page 0 root must remain permanently pinned');
+  assert.equal(pool.hasEvictableColdPages(), false, 'Recently touched/unpinned page waits for coldEpochAge');
+
+  // Advance epochs without touching Page 1 -> simulate pool LRU eviction!
+  pool.advanceEpoch();
+  pool.advanceEpoch();
+  pool.advanceEpoch();
+  assert.equal(pool.hasEvictableColdPages(), true, 'Cold unpinned Page 1 must become LRU-evictable');
+
+  // Directly trigger eviction callback as NanitePagePool does under memory pressure.
+  const entryInternals = (
+    streamer as unknown as {
+      _entriesByInstance: Map<
+        number,
+        { pages: ({ pageKey: number; handle: typeof rootHandle } | undefined)[] }
+      >;
+    }
+  )._entriesByInstance.get(inst.instanceId)!;
+  const page1Handle = entryInternals.pages[1]!.handle;
+  const page1Key = entryInternals.pages[1]!.pageKey;
+  pool.releasePage(page1Handle);
+  streamer.pageOwner.onPageEvicted(page1Key);
+
+  assert.equal(streamer.diagnostics.residentPages, 1, 'Eviction must roll residentPages back to Page 0');
+  assert.equal(streamer.diagnostics.pageEvictions, 1);
+
+  // Verify DAG LOD level derivation, pause gating, forced detail-page eviction, and per-page debug diagnostics.
+  const lodLevels = computeDirectoryClusterLodLevels(prim.directory);
+  assert.equal(lodLevels[0]![0], 1, 'Page 0 parent cluster must derive LOD level 1');
+  assert.equal(lodLevels[1]![0], 0, 'Page 1 leaf cluster must derive LOD level 0');
+
+  streamer.setPaused(true);
+  assert.equal(streamer.paused, true);
+  const reqsBeforePause = rangeRequests.length;
+  streamer.recordPageDemand(inst.instanceId, 1, true, false, 9500);
+  streamer.applyFeedback(frameSerial + 2);
+  await new Promise<void>((resolve) => setTimeout(resolve, 15));
+  assert.equal(rangeRequests.length, reqsBeforePause, 'Paused streamer must not dispatch new Range fetches');
+
+  const dbgSnap = streamer.inspectDiagnostics('lod', true);
+  assert.equal(dbgSnap.visMode, 'lod');
+  assert.equal(dbgSnap.wireframe, true);
+  assert.equal(dbgSnap.streamPaused, true);
+  assert.equal(dbgSnap.primitives.length, 1);
+  assert.equal(dbgSnap.primitives[0]!.pageStates[0], '4');
+  assert.ok(dbgSnap.recentTransfers.length >= 1 && dbgSnap.recentTransfers[0]!.pageIndex === 1);
+
+  // Unregister & teardown must leave zero resident pages in NanitePagePool.
+  unregister();
+  assert.equal(streamer.diagnostics.streamingPrimitives, 0);
+  assert.equal(pool.diagnostics.residentPages, 0);
+  scene.removeInstance(inst);
+  scene.unregisterResource(res);
+  streamer.destroy();
+  scene.destroy();
+  pool.destroy();
 });

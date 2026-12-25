@@ -292,6 +292,22 @@ export class Viewer extends EventTarget {
   }
 
   /**
+   * Toggle live Nanite geometry debug visualization (clusters/triangles/LOD/pages), wireframe overlay,
+   * streaming pause, or forced detail-page eviction back to coarse Page 0 roots.
+   */
+  async configureNaniteGeometry(options: {
+    readonly visMode?: 'lit' | 'clusters' | 'triangles' | 'lod' | 'pages';
+    readonly wireframe?: boolean;
+    readonly streamPaused?: boolean;
+    readonly evictDetailPages?: boolean;
+  }): Promise<SceneSnapshot> {
+    return this._bridge.request({
+      type: 'configureNaniteGeometry',
+      options,
+    });
+  }
+
+  /**
    * Toggle live ordinary-glTF Streaming Virtual Texture (SVT) heatmap overlay, pause streaming, or reset physical pool.
    */
   async configureGltfSvt(options: {

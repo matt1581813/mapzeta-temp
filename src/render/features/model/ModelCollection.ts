@@ -1781,6 +1781,15 @@ export class ModelCollection implements SceneGeometryWork {
     this._unified?.configureSvt(options);
   }
 
+  configureNaniteGeometry(options: {
+    readonly visMode?: 'lit' | 'clusters' | 'triangles' | 'lod' | 'pages';
+    readonly wireframe?: boolean;
+    readonly streamPaused?: boolean;
+    readonly evictDetailPages?: boolean;
+  }): void {
+    this._unified?.configureGeometryDebug(options);
+  }
+
   configureGltfSvt(options: {
     readonly heatmapOverlay?: boolean;
     readonly paused?: boolean;
@@ -1803,6 +1812,7 @@ export class ModelCollection implements SceneGeometryWork {
     const poolDiag = unifiedDiag?.pool;
     const drawSample = this._unified?.drawSample;
     const naniteTextures = this._unified?.inspectTextureDiagnostics();
+    const naniteGeometryStream = this._unified?.inspectGeometryStreamDiagnostics();
     const gltfPbrDiag =
       this._gltfPbrRuntime !== undefined ? this._gltfPbrRuntime.inspectDiagnostics() : undefined;
     const usedBytes = (poolDiag?.usedChunks ?? 0) * 16384;
@@ -1825,6 +1835,7 @@ export class ModelCollection implements SceneGeometryWork {
       draws,
       ...(drawSample ? { naniteDraws: drawSample } : {}),
       ...(naniteTextures ? { naniteTextures } : {}),
+      ...(naniteGeometryStream ? { naniteGeometryStream } : {}),
       ...(gltfPbrDiag ? { gltfPbr: gltfPbrDiag } : {}),
       ...(unifiedDiag === undefined ? {} : { unifiedNanite: unifiedDiag }),
       fineClusters: 0,

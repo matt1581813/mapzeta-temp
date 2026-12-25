@@ -88,6 +88,10 @@ export interface CompactClusterUpload {
   readonly aabbMax: readonly [number, number, number];
   readonly cullMode?: 0 | 1 | 2;
   readonly blend?: boolean;
+  /** Optional DAG LOD level (0..15) packed into ClusterRecord.packedBankCounts bits 21..24 for debug views. */
+  readonly lodLevel?: number;
+  /** Optional DAG page index (0..127) packed into ClusterRecord.packedBankCounts bits 25..31 for debug views. */
+  readonly pageIndex?: number;
 }
 
 export interface NaniteInstallTransaction {
@@ -186,17 +190,16 @@ export class NanitePagePool {
     }
   }
 
-  static async create(
-    backend: WebGPUBackend,
-    options: NanitePagePoolOptions = {}
-  ): Promise<NanitePagePool> {
+  static async create(backend: WebGPUBackend, options: NanitePagePoolOptions = {}): Promise<NanitePagePool> {
     const manager = backend.buffers;
     if (manager === undefined) {
       throw new Error('NanitePagePool requires an initialized Backend buffer manager.');
     }
     const geometry = computeBankGeometry(backend.device.limits, options);
     const coldEpochAge =
-      options.coldEpochAge !== undefined && Number.isInteger(options.coldEpochAge) && options.coldEpochAge >= 1
+      options.coldEpochAge !== undefined &&
+      Number.isInteger(options.coldEpochAge) &&
+      options.coldEpochAge >= 1
         ? options.coldEpochAge
         : 2;
 
@@ -647,12 +650,16 @@ export class NanitePagePool {
         const cullMode = cl.cullMode ?? 0;
         const blendBit = cl.blend === true ? 1 : 0;
         const band = triangleBandIndex(cl.triangleCount);
+        const lodLvl = (cl.lodLevel ?? 0) & 0xf;
+        const pageIdx = (cl.pageIndex ?? 0) & 0x7f;
         const packedBankCounts =
           ((bank & 0xff) |
             ((cl.triangleCount & 0xff) << 8) |
             ((cullMode & 0x3) << 16) |
             (blendBit << 18) |
-            ((band & 0x3) << 19)) >>>
+            ((band & 0x3) << 19) |
+            (lodLvl << 21) |
+            (pageIdx << 25)) >>>
           0;
         dirFloats[0] = cl.aabbMin[0];
         dirFloats[1] = cl.aabbMin[1];

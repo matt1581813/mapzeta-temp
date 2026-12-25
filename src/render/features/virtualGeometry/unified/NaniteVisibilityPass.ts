@@ -28,6 +28,7 @@ import clusterAbiCode from './shaders/common/naniteClusterAbi.wgsl';
 import clusterDecodeCode from './shaders/common/naniteClusterDecode.wgsl';
 import archLightingCode from './shaders/common/naniteArchLighting.wgsl';
 import barycentricsCode from './shaders/common/naniteBarycentrics.wgsl';
+import debugViewCode from './shaders/common/naniteDebugView.wgsl';
 import pbrLightingCode from '../../../gpu/shaderLibrary/pbrLighting.wgsl';
 import visDecodeCode from './shaders/naniteVisDecode.wgsl';
 import visRasterCode from './shaders/naniteVisRaster.wgsl';
@@ -144,6 +145,8 @@ export class NaniteVisibilityPass {
   private _frameRunPbr = false;
   private _frameRunSvt = false;
   private _frameRunNtc = false;
+  private _debugVisMode = 0;
+  private _debugWireframe = false;
   private _visRasterHasGeometry = false;
   private _destroyed = false;
 
@@ -315,7 +318,7 @@ export class NaniteVisibilityPass {
       modules.push(visRasterFragMod);
 
       const assembledVisResolveCode =
-        `${highLowCode}\n${clusterAbiCode}\n${archLightingCode}\n${visDecodeCode}\n` +
+        `${highLowCode}\n${clusterAbiCode}\n${archLightingCode}\n${debugViewCode}\n${visDecodeCode}\n` +
         `${featureStyleCode}\n${visResolveCode}`;
       const visResolveVertMod = await backend.shaderCompiler.acquireModule({
         source: await createShaderSource({
@@ -419,7 +422,7 @@ export class NaniteVisibilityPass {
       const visResolvePbrPipelines: PipelineHandle<GPURenderPipeline>[] = [];
       if (textureBank !== undefined) {
         const assembledVisResolvePbrCode =
-          `${highLowCode}\n${clusterAbiCode}\n${archLightingCode}\n${barycentricsCode}\n` +
+          `${highLowCode}\n${clusterAbiCode}\n${archLightingCode}\n${barycentricsCode}\n${debugViewCode}\n` +
           `${pbrLightingCode}\n${visDecodeCode}\n${featureStyleCode}\n${visResolvePbrCode}`;
         const visResolvePbrFragMod = await backend.shaderCompiler.acquireModule({
           source: await createShaderSource({
@@ -522,6 +525,23 @@ export class NaniteVisibilityPass {
 
   get activeBatchCount(): number {
     return this._activeBatchCount;
+  }
+
+  get debugVisMode(): number {
+    return this._debugVisMode;
+  }
+
+  get debugWireframe(): boolean {
+    return this._debugWireframe;
+  }
+
+  setDebugOptions(visMode?: number, wireframe?: boolean): void {
+    if (visMode !== undefined && Number.isInteger(visMode) && visMode >= 0 && visMode <= 4) {
+      this._debugVisMode = visMode;
+    }
+    if (wireframe !== undefined) {
+      this._debugWireframe = wireframe;
+    }
   }
 
   /**
@@ -730,7 +750,7 @@ export class NaniteVisibilityPass {
     this._ntcResolvePipelinesPromise ??= (async () => {
       const backend = this._backend;
       const assembledVisResolveNtcCode =
-        `${highLowCode}\n${clusterAbiCode}\n${archLightingCode}\n${barycentricsCode}\n` +
+        `${highLowCode}\n${clusterAbiCode}\n${archLightingCode}\n${barycentricsCode}\n${debugViewCode}\n` +
         `${pbrLightingCode}\n${ntcInferenceCode}\n${visDecodeCode}\n${featureStyleCode}\n${visResolveNtcCode}`;
       const fragMod = await backend.shaderCompiler.acquireModule({
         source: await createShaderSource({
@@ -798,7 +818,7 @@ export class NaniteVisibilityPass {
       }
       const backend = this._backend;
       const assembledVisResolveSvtCode =
-        `${highLowCode}\n${clusterAbiCode}\n${archLightingCode}\n${barycentricsCode}\n` +
+        `${highLowCode}\n${clusterAbiCode}\n${archLightingCode}\n${barycentricsCode}\n${debugViewCode}\n` +
         `${pbrLightingCode}\n${visDecodeCode}\n${featureStyleCode}\n${svtSamplingCode}\n${visResolveSvtCode}`;
       const fragMod = await backend.shaderCompiler.acquireModule({
         source: await createShaderSource({
@@ -1296,7 +1316,9 @@ export class NaniteVisibilityPass {
       ((validPrev && temporal.history.stationary ? 1 : 0) |
         (runPbr ? 2 : 0) |
         (runSvt ? 4 : 0) |
-        (runNtc ? 8 : 0)) >>>
+        (runNtc ? 8 : 0) |
+        ((this._debugVisMode & 7) << 8) |
+        (this._debugWireframe ? 1 << 11 : 0)) >>>
       0;
     rw[57] = scene.transformStride;
     rw[58] = this._maxTilesPerBatch;

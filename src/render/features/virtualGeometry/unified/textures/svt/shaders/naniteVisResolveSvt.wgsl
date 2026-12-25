@@ -389,6 +389,23 @@ fn evaluateVisSvtPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisSvtPixel 
     shadedColor = shadeVisFallbackArchitecturalSvt(styleTint, interpNorm, localHitPos, vf.options.z);
   }
 
+  let dbgRgb = naniteApplyGeometryDebug(
+    shadedColor.rgb,
+    bitcast<u32>(vf.viewport.w),
+    item.x & 0x7fffffffu,
+    triIdx,
+    rec.packedBankCounts,
+    rec.ownerPageSlot,
+    rec.pageLocalCluster,
+    interpNorm,
+    b,
+    bary.ddx,
+    bary.ddy,
+    pos.xy,
+    vf.options.z
+  );
+  shadedColor = vec4f(dbgRgb, shadedColor.a);
+
   let featMoving = (currFeatMat.enabled & 1u) != 0u && (currFeatMat.enabled & 2u) == 0u;
   var prevLocalP = localHitPos;
   if (featMoving) {
