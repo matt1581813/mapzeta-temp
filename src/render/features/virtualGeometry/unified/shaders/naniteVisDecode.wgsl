@@ -113,8 +113,13 @@ fn decodeClusterTriangle3(localBank: u32, hdr0: u32, stripBase: u32, triCount: u
   return decodeStripTriangle3(localBank, stripBase, triCount, triangle);
 }
 
-fn readLocalUv3(localBank: u32, chunkWord: u32, hdr0: u32, localVertex: u32) -> vec2f {
+fn readLocalUvSet3(localBank: u32, chunkWord: u32, hdr0: u32, localVertex: u32, uvSetIdx: u32) -> vec2f {
   if (((hdr0 >> 17u) & 2u) == 0u) {
+    return vec2f(0.0);
+  }
+  let rawCount = (hdr0 >> 25u) & 7u;
+  let uvSetCount = select(rawCount, 1u, rawCount == 0u);
+  if (uvSetIdx >= uvSetCount) {
     return vec2f(0.0);
   }
   let posBitsPacked = readBankWord3(localBank, chunkWord + 5u);
@@ -122,7 +127,9 @@ fn readLocalUv3(localBank: u32, chunkWord: u32, hdr0: u32, localVertex: u32) -> 
   if (uvWordOffset == 0u) {
     return vec2f(0.0);
   }
-  let uvBase = chunkWord + uvWordOffset;
+  let vertexCount = hdr0 & 0x1ffu;
+  let uvSetStride = 4u + vertexCount;
+  let uvBase = chunkWord + uvWordOffset + uvSetIdx * uvSetStride;
   let minU = bitcast<f32>(readBankWord3(localBank, uvBase));
   let minV = bitcast<f32>(readBankWord3(localBank, uvBase + 1u));
   let scaleU = bitcast<f32>(readBankWord3(localBank, uvBase + 2u));
@@ -131,6 +138,10 @@ fn readLocalUv3(localBank: u32, chunkWord: u32, hdr0: u32, localVertex: u32) -> 
   let qu = f32(packedUv & 0xffffu);
   let qv = f32(packedUv >> 16u);
   return vec2f(minU + qu * scaleU, minV + qv * scaleV);
+}
+
+fn readLocalUv3(localBank: u32, chunkWord: u32, hdr0: u32, localVertex: u32) -> vec2f {
+  return readLocalUvSet3(localBank, chunkWord, hdr0, localVertex, 0u);
 }
 
 fn readLocalPosition3(localBank: u32, chunkWord: u32, hdr0: u32, localVertex: u32) -> vec3f {

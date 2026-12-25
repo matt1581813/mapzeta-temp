@@ -54,11 +54,11 @@ fn updateOutQueueDispatch(outHeader: u32, newEnd: u32) {
   atomicMax(&outNodeQueue.header[outHeader + 1u], wy);
 }
 
-fn recordPriorityDemand(instanceId: u32, pg: u32, prio: u32) {
-  if (instanceId > 0x1ffffu || pg > 0x3fffu) {
+fn recordPriorityDemand(resSlot: u32, pg: u32, prio: u32) {
+  if (resSlot > 0x7fffu || pg > 0xffffu) {
     return;
   }
-  let key = 0x80000000u | ((instanceId & 0x1ffffu) << 14u) | (pg & 0x3fffu);
+  let key = 0x80000000u | ((resSlot & 0x7fffu) << 16u) | (pg & 0xffffu);
   var slot = ((key * 2654435761u) >> 20u) & 4095u;
   for (var probe = 0u; probe < 16u; probe++) {
     let base = 4u + slot * 2u;
@@ -593,7 +593,7 @@ fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
                 atomicOr(&selectionState[reqAbsBase + (pg >> 4u)], 1u << ((pg & 15u) * 2u));
               }
               if (!pageReady) {
-                recordPriorityDemand(instId, pg, leafPrio);
+                recordPriorityDemand(resSlot, pg, leafPrio);
               }
             }
           }

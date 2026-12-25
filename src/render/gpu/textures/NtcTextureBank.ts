@@ -23,6 +23,7 @@ interface NtcSampleSlotEntry {
   readonly roughnessFactor: number;
   readonly metallicFactor: number;
   readonly doubleSided: boolean;
+  readonly texCoord: number;
   readonly uvScaleOffset: readonly [number, number, number, number];
   header: ParsedNtcHeader | undefined;
   latentBaseLayer: number;
@@ -191,6 +192,7 @@ export class NtcTextureBank {
     readonly roughnessFactor: number;
     readonly metallicFactor: number;
     readonly doubleSided: boolean;
+    readonly texCoord?: number;
     readonly uvScaleOffset: readonly [number, number, number, number];
   }): void {
     if (!Number.isInteger(params.slot) || params.slot < 0 || params.slot >= NTC_BANK_UNIFORM_SLOTS) {
@@ -217,6 +219,7 @@ export class NtcTextureBank {
       roughnessFactor: params.roughnessFactor,
       metallicFactor: params.metallicFactor,
       doubleSided: params.doubleSided,
+      texCoord: Math.min(3, Math.max(0, Math.floor(params.texCoord ?? 0))),
       uvScaleOffset: params.uvScaleOffset,
       header: undefined,
       latentBaseLayer: 0,
@@ -531,6 +534,7 @@ export class NtcTextureBank {
     if (entry.doubleSided) {
       flags |= NTC_FLAG_DOUBLE_SIDED;
     }
+    flags |= (entry.texCoord & 3) << 8;
 
     const header = entry.header;
     const numColorMips = Math.min(header?.numColorMips ?? 0, 12) & 0xff;

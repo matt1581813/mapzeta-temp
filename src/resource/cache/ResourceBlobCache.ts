@@ -97,6 +97,24 @@ export interface BlobCacheBinding {
   hasPending(blob: Blob | ArrayBuffer): boolean;
   isCacheHit(blob: Blob | ArrayBuffer): boolean;
   ticketIdentity(blob: Blob | ArrayBuffer): CacheTicketIdentity | undefined;
+  readCachedModelBlock(
+    model: ModelCacheIdentity,
+    blockId: string,
+    expectedByteLength: number
+  ): Promise<{
+    readonly hit: boolean;
+    readonly bytes: ArrayBuffer | undefined;
+    readonly ticket: BlobCacheTicket | undefined;
+    readonly ttlMs: number;
+  }>;
+  storeCachedModelBlock(
+    model: ModelCacheIdentity,
+    blockId: string,
+    bytes: Uint8Array,
+    ticket: BlobCacheTicket,
+    ttlMs: number,
+    signal?: AbortSignal
+  ): void;
 }
 const identifiers = new Set(['applicationId', 'partitionId']);
 const registrationFields = new Set([
@@ -367,6 +385,77 @@ export class ResourceBlobCache {
       /** Only real transactional receipts receive a wire lease in the future execution adapter. */
       hasPending(blob: Blob | ArrayBuffer): boolean {
         return owner._pending.has(blob);
+      },
+      async readCachedModelBlock(model, blockId, expectedByteLength) {
+        if (owner._closed || owner._partitionBlocked || owner._blockedSources.has(sourceId)) {
+          return { hit: false, bytes: undefined, ticket: undefined, ttlMs: 0 };
+        }
+        try {
+          const store = await owner._open();
+          const legacyPath = `${sourceId}:${model.id}/${blockId}`;
+          const state = await store.readModelBlock(sourceId, model, blockId, legacyPath, Date.now(), true);
+          if (!state.enabled) {
+            return { hit: false, bytes: undefined, ticket: undefined, ttlMs: 0 };
+          }
+          if (
+            state.fresh &&
+            state.entry !== undefined &&
+            state.entry.size === expectedByteLength &&
+            state.entry.blob !== undefined
+          ) {
+            const bytes =
+              state.entry.blob instanceof ArrayBuffer
+                ? state.entry.blob
+                : await state.entry.blob.arrayBuffer();
+            owner._count('hits', sourceId);
+            return { hit: true, bytes, ticket: state.ticket, ttlMs: state.ttlMs };
+          }
+          owner._count('misses', sourceId);
+          return { hit: false, bytes: undefined, ticket: state.ticket, ttlMs: state.ttlMs };
+        } catch {
+          owner._count('storageErrors', sourceId);
+          return { hit: false, bytes: undefined, ticket: undefined, ttlMs: 0 };
+        }
+      },
+      storeCachedModelBlock(_model, _blockId, bytes, ticket, ttlMs, signal) {
+        if (
+          owner._closed ||
+          owner._partitionBlocked ||
+          owner._blockedSources.has(sourceId) ||
+          ttlMs <= 0 ||
+          bytes.byteLength === 0 ||
+          bytes.byteLength > owner._maximumPendingWriteBytes ||
+          owner._writes.size >= owner._maximumPendingWrites ||
+          owner._pendingWriteBytes + bytes.byteLength > owner._maximumPendingWriteBytes
+        ) {
+          return;
+        }
+        const now = Date.now();
+        const blob = new Blob([bytes as unknown as BlobPart]);
+        const receipt: Receipt = {
+          ticket,
+          signal,
+          hit: false,
+          store: true,
+          started: true,
+          identity: undefined,
+          entry: {
+            blob,
+            validatedAt: now,
+            expiresAt: now + ttlMs,
+            lastAccessAt: now,
+            headers: { 'content-type': 'application/octet-stream' },
+            etag: null,
+            lastModified: null,
+          },
+        };
+        owner._pendingWriteBytes += bytes.byteLength;
+        const write = owner._write(receipt);
+        owner._writes.add(write);
+        void write.finally(() => {
+          owner._writes.delete(write);
+          owner._pendingWriteBytes -= bytes.byteLength;
+        });
       },
       /** True when this borrowed payload came from persistent cache rather than HTTP. */
       isCacheHit(blob: Blob | ArrayBuffer): boolean {

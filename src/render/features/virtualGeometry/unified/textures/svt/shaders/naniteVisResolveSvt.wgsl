@@ -276,9 +276,10 @@ fn evaluateVisSvtPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisSvtPixel 
     var borderDist = 1.0;
 
     if ((flags & SVT_LIB_FLAG_READY) != 0u) {
-      let rawUv0 = readLocalUv3(localBank, rec.chunkWordOffset, hdr0, tri.x);
-      let rawUv1 = readLocalUv3(localBank, rec.chunkWordOffset, hdr0, tri.y);
-      let rawUv2 = readLocalUv3(localBank, rec.chunkWordOffset, hdr0, tri.z);
+      let svtTc = (flags >> 8u) & 3u;
+      let rawUv0 = readLocalUvSet3(localBank, rec.chunkWordOffset, hdr0, tri.x, svtTc);
+      let rawUv1 = readLocalUvSet3(localBank, rec.chunkWordOffset, hdr0, tri.y, svtTc);
+      let rawUv2 = readLocalUvSet3(localBank, rec.chunkWordOffset, hdr0, tri.z, svtTc);
       let uv0 = rawUv0 * mat.uvScaleOffset.xy + mat.uvScaleOffset.zw;
       let uv1 = rawUv1 * mat.uvScaleOffset.xy + mat.uvScaleOffset.zw;
       let uv2 = rawUv2 * mat.uvScaleOffset.xy + mat.uvScaleOffset.zw;

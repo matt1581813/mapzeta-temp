@@ -93,6 +93,13 @@ import {
   type IndexedJpegBatchRequest,
   type IndexedJpegBatchResult,
 } from '../shared/textures/jpeg/jpegIndexer.js';
+import {
+  collectMznStreamTransferables,
+  readMznStreamRequest,
+  type MznStreamRequest,
+  type MznStreamResult,
+} from '../shared/nanite/MznProtocol.js';
+import { MznAssetStore } from './loaders/nanite/mzn/MznAssetStore.js';
 
 /** Native Worker lifetime/error boundary; no renderer or main-thread resource implementation is substituted. */
 export interface ResourceWorkerHost {
@@ -196,12 +203,19 @@ interface IndexJpegJob {
   readonly options: IndexedJpegBatchRequest;
   readonly controller: AbortController;
 }
+interface MznJob {
+  readonly id: number;
+  readonly operation: 'mzn';
+  readonly options: MznStreamRequest;
+  readonly controller: AbortController;
+}
 type Job =
   | MzttJob
   | WeatherExchangeJob
   | CloudAssetsJob
   | DecodeTextureJob
   | IndexJpegJob
+  | MznJob
   | {
       readonly id: number;
       readonly operation: 'mzttFine';
@@ -240,6 +254,7 @@ export class ResourceWorkerRuntime {
   private readonly _terrainRgb = new TerrainRgbMeshLoader();
   private readonly _weatherExchange = new WeatherExchangeLoader();
   private readonly _cloudAssets = new CloudAssetsLoader();
+  private readonly _mznAssets = new MznAssetStore();
   private readonly _nativePages: NativePageStore;
   private readonly _rigidBody: RigidBodySessionManager;
 
@@ -299,6 +314,7 @@ export class ResourceWorkerRuntime {
     this._tiles.destroy();
     this._terrainRgb.destroy();
     this._weatherExchange.clear();
+    this._mznAssets.clear();
     this._nativePages.destroy();
     this._rigidBody.destroy();
     if (this._port !== undefined) {
@@ -495,6 +511,13 @@ export class ResourceWorkerRuntime {
             options: readIndexedJpegBatchRequest(command.options),
             controller,
           };
+        } else if (command.operation === 'mzn') {
+          job = {
+            id: command.id,
+            operation: 'mzn',
+            options: readMznStreamRequest(command.options),
+            controller,
+          };
         } else {
           let request: FetchRequest;
           let bitmap: BitmapOptions | undefined;
@@ -638,6 +661,20 @@ export class ResourceWorkerRuntime {
         const mips = buffers.map((b) => indexJpegTexture(b));
         mips.sort((a, b) => b.width - a.width);
         value = { mips } satisfies IndexedJpegBatchResult;
+      } else if (job.operation === 'mzn') {
+        value = await this._mznAssets.execute(
+          job.options,
+          (sourceId) => {
+            try {
+              return this._cache !== undefined && !this._cache.closed
+                ? this._cache.tileBinding(sourceId)
+                : undefined;
+            } catch {
+              return undefined;
+            }
+          },
+          job.controller.signal
+        );
       } else {
         const onProgress: FetchProgressCallback | undefined =
           job.operation === 'fetch'
@@ -784,11 +821,13 @@ export class ResourceWorkerRuntime {
                                             ? collectIndexedJpegBatchTransferables(
                                                 value as IndexedJpegBatchResult
                                               )
-                                            : job.operation === 'image'
-                                              ? [value as ImageBitmap]
-                                              : body instanceof ArrayBuffer
-                                                ? [body]
-                                                : [];
+                                            : job.operation === 'mzn'
+                                              ? collectMznStreamTransferables(value as MznStreamResult)
+                                              : job.operation === 'image'
+                                                ? [value as ImageBitmap]
+                                                : body instanceof ArrayBuffer
+                                                  ? [body]
+                                                  : [];
       try {
         this._port!.postMessage(
           job.operation === 'image'

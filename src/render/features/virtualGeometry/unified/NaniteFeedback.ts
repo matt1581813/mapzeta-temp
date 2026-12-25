@@ -225,23 +225,31 @@ export class NaniteFeedback {
                 return;
               }
               const base = FEEDBACK_PREFIX_WORDS + reqRelWord;
-              const instKeyPrefix = (0x80000000 | ((instance.instanceId & 0x1ffff) << 14)) >>> 0;
-              const canHashLookup = instance.instanceId <= 0x1ffff;
-              for (let page = 0; page < pageCount; page++) {
-                const w = mapped[base + (page >>> 4)]!;
-                const code = (w >>> ((page & 15) * 2)) & 0x3;
-                if (code !== 0) {
-                  const priority =
-                    canHashLookup && page <= 0x3fff
-                      ? (this._priorityMap.get((instKeyPrefix | page) >>> 0) ?? 0)
-                      : 0;
-                  callbacks.onPageDemand(
-                    instance,
-                    page,
-                    (code & NANITE_REQUEST_WANTED_BIT) !== 0,
-                    (code & NANITE_REQUEST_USED_BIT) !== 0,
-                    priority
-                  );
+              const resSlot = instance.resource.resourceSlot;
+              const resKeyPrefix = (0x80000000 | ((resSlot & 0x7fff) << 16)) >>> 0;
+              const canHashLookup = resSlot <= 0x7fff;
+              for (let wi = 0; wi < reqWords; wi++) {
+                const w = mapped[base + wi]!;
+                if (w === 0) {
+                  continue;
+                }
+                const pageStart = wi << 4;
+                const pageEnd = Math.min(pageCount, pageStart + 16);
+                for (let page = pageStart; page < pageEnd; page++) {
+                  const code = (w >>> ((page & 15) * 2)) & 0x3;
+                  if (code !== 0) {
+                    const priority =
+                      canHashLookup && page <= 0xffff
+                        ? (this._priorityMap.get((resKeyPrefix | (page & 0xffff)) >>> 0) ?? 0)
+                        : 0;
+                    callbacks.onPageDemand(
+                      instance,
+                      page,
+                      (code & NANITE_REQUEST_WANTED_BIT) !== 0,
+                      (code & NANITE_REQUEST_USED_BIT) !== 0,
+                      priority
+                    );
+                  }
                 }
               }
             });

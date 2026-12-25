@@ -70,6 +70,11 @@ import {
   type IndexedJpegBatchRequest,
   type IndexedJpegBatchResult,
 } from '../../shared/textures/jpeg/jpegIndexer.js';
+import {
+  readMznStreamRequest,
+  type MznStreamRequest,
+  type MznStreamResult,
+} from '../../shared/nanite/MznProtocol.js';
 
 /** Native direct-channel capability. Main-thread startup already validates/transfers the actual MessagePort. */
 export interface ResourcePort {
@@ -115,6 +120,7 @@ interface Pending {
     | 'cloudAssets'
     | 'decodeTexture'
     | 'indexJpeg'
+    | 'mzn'
     | 'preparation';
   readonly options: unknown;
   readonly bitmap: BitmapOptions | undefined;
@@ -901,6 +907,33 @@ export class ResourceClient {
       signal,
       readRequestPriority(priority)
     ) as ResourceOperation<IndexedJpegBatchResult>;
+  }
+  /**
+   * Execute an `MZN v1` streaming operation (`openAsset`, `fetchPages`, or `closeAsset`) off-thread
+   * in Resource Worker with OPFS per-page caching, HTTP 206 Range coalescing, and 16 KiB ChunkBank pre-packing.
+   */
+  mzn(options: MznStreamRequest, signal?: AbortSignal, priority = 0): ResourceOperation<MznStreamResult> {
+    const validated = readMznStreamRequest(options);
+    const wireOptions: MznStreamRequest =
+      validated.action === 'openAsset'
+        ? Object.freeze({
+            ...validated,
+            manifestUrl: resolveResourceUrl(validated.manifestUrl, this._environment),
+          })
+        : Object.freeze({ ...validated });
+    const request =
+      wireOptions.action === 'openAsset'
+        ? readFetchOperation({ url: wireOptions.manifestUrl, responseType: 'arraybuffer' }).request
+        : undefined;
+    return this._enqueue(
+      'mzn',
+      wireOptions,
+      undefined,
+      undefined,
+      request,
+      signal,
+      readRequestPriority(priority)
+    ) as ResourceOperation<MznStreamResult>;
   }
   /**
    * Schedule one synchronous GPU preparation under the existing bounded result budget, outside active frames.

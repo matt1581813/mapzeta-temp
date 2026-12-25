@@ -12,6 +12,7 @@ export const NANITE_PBR_MATERIAL_FLAG_DOUBLE_SIDED = 16;
 export const NANITE_PBR_MATERIAL_FLAG_ACTIVE = 32;
 export const NANITE_PBR_MATERIAL_FLAG_SVT_OWNED = 64;
 export const NANITE_PBR_MATERIAL_FLAG_NTC_OWNED = 128;
+export const NANITE_PBR_MATERIAL_FLAG_ALPHA_MASK = 16384;
 
 export type NanitePbrTextureCompression =
   'bc7-srgb' | 'bc7-linear' | 'bc5-linear' | 'image-srgb' | 'image-linear';
@@ -113,6 +114,8 @@ export interface NanitePbrTextureManifest {
 export interface NanitePbrModelDescriptor {
   readonly textureManifestUrl?: string;
   readonly geometryStreamUrl?: string;
+  /** Runtime HTTP Range coalescing target in bytes (131072 = 128 KiB, 262144 = 256 KiB). */
+  readonly coalesceTargetBytes?: number;
   readonly preferCompressedTextures?: boolean;
   readonly ntcMode?: NanitePbrNtcMode;
   readonly svtEnabled?: boolean;
@@ -270,6 +273,7 @@ export interface NaniteGeometryStreamDiagnostics {
 const descriptorFields = new Set([
   'textureManifestUrl',
   'geometryStreamUrl',
+  'coalesceTargetBytes',
   'preferCompressedTextures',
   'ntcMode',
   'svtEnabled',
@@ -393,6 +397,17 @@ export function readNanitePbrDescriptor(value: unknown): NanitePbrModelDescripto
   const raw = captureResourceFields(value, descriptorFields, 'nanitePbr');
   const textureManifestUrl = _readOptionalUrl(raw.textureManifestUrl, 'nanitePbr.textureManifestUrl');
   const geometryStreamUrl = _readOptionalUrl(raw.geometryStreamUrl, 'nanitePbr.geometryStreamUrl');
+  let coalesceTargetBytes: number | undefined;
+  if (raw.coalesceTargetBytes !== undefined) {
+    if (
+      typeof raw.coalesceTargetBytes !== 'number' ||
+      !Number.isFinite(raw.coalesceTargetBytes) ||
+      raw.coalesceTargetBytes < 65536
+    ) {
+      throw new RangeError('nanitePbr.coalesceTargetBytes must be a finite number >= 65536.');
+    }
+    coalesceTargetBytes = Math.floor(raw.coalesceTargetBytes);
+  }
   if (raw.preferCompressedTextures !== undefined && typeof raw.preferCompressedTextures !== 'boolean') {
     throw new TypeError('nanitePbr.preferCompressedTextures must be a boolean.');
   }
@@ -438,6 +453,7 @@ export function readNanitePbrDescriptor(value: unknown): NanitePbrModelDescripto
   return Object.freeze({
     ...(textureManifestUrl === undefined ? {} : { textureManifestUrl }),
     ...(geometryStreamUrl === undefined ? {} : { geometryStreamUrl }),
+    ...(coalesceTargetBytes === undefined ? {} : { coalesceTargetBytes }),
     ...(raw.preferCompressedTextures === undefined
       ? {}
       : { preferCompressedTextures: raw.preferCompressedTextures }),

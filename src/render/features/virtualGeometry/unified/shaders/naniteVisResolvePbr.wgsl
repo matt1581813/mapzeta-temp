@@ -42,6 +42,7 @@ const NANITE_PBR_FLAG_DOUBLE_SIDED: u32 = 16u;
 const NANITE_PBR_FLAG_ACTIVE: u32 = 32u;
 const NANITE_PBR_FLAG_SVT_OWNED: u32 = 64u;
 const NANITE_PBR_FLAG_NTC_OWNED: u32 = 128u;
+const NANITE_PBR_FLAG_ALPHA_MASK: u32 = 16384u;
 
 @group(0) @binding(0) var<uniform> vf: VisResolveFrame;
 @group(0) @binding(1) var visBuffer: texture_2d<u32>;
@@ -303,9 +304,12 @@ fn evaluateVisPbrPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisPixel {
       dGeoNdy = -dGeoNdy;
     }
 
-    let rawUv0 = readLocalUv3(localBank, rec.chunkWordOffset, hdr0, tri.x);
-    let rawUv1 = readLocalUv3(localBank, rec.chunkWordOffset, hdr0, tri.y);
-    let rawUv2 = readLocalUv3(localBank, rec.chunkWordOffset, hdr0, tri.z);
+    let albedoTc = (flags >> 8u) & 3u;
+    let armTc = (flags >> 10u) & 3u;
+    let normalTc = (flags >> 12u) & 3u;
+    let rawUv0 = readLocalUvSet3(localBank, rec.chunkWordOffset, hdr0, tri.x, albedoTc);
+    let rawUv1 = readLocalUvSet3(localBank, rec.chunkWordOffset, hdr0, tri.y, albedoTc);
+    let rawUv2 = readLocalUvSet3(localBank, rec.chunkWordOffset, hdr0, tri.z, albedoTc);
     let uv0 = rawUv0 * mat.uvScaleOffset.xy + mat.uvScaleOffset.zw;
     let uv1 = rawUv1 * mat.uvScaleOffset.xy + mat.uvScaleOffset.zw;
     let uv2 = rawUv2 * mat.uvScaleOffset.xy + mat.uvScaleOffset.zw;
@@ -315,6 +319,7 @@ fn evaluateVisPbrPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisPixel {
     let texSize = mat.pbrFactors.w;
 
     var albedo = mat.baseColorFactor.rgb * inst.color.rgb;
+    var albedoAlpha = mat.baseColorFactor.a * inst.color.a;
     if ((flags & NANITE_PBR_FLAG_HAS_ALBEDO) != 0u) {
       let albS = samplePbrArraySafe(
         albedoTexArray,
@@ -326,6 +331,21 @@ fn evaluateVisPbrPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisPixel {
         texSize
       );
       albedo *= albS.rgb;
+      albedoAlpha *= albS.a;
+    }
+    if ((flags & NANITE_PBR_FLAG_ALPHA_MASK) != 0u) {
+      let cutoff = f32((flags >> 16u) & 0xffu) * (1.0 / 255.0);
+      if (albedoAlpha < cutoff) {
+        discard;
+      }
+    }
+
+    var armUvDual = uvDual;
+    if (armTc != albedoTc && (flags & NANITE_PBR_FLAG_HAS_ARM) != 0u) {
+      let aUv0 = readLocalUvSet3(localBank, rec.chunkWordOffset, hdr0, tri.x, armTc) * mat.uvScaleOffset.xy + mat.uvScaleOffset.zw;
+      let aUv1 = readLocalUvSet3(localBank, rec.chunkWordOffset, hdr0, tri.y, armTc) * mat.uvScaleOffset.xy + mat.uvScaleOffset.zw;
+      let aUv2 = readLocalUvSet3(localBank, rec.chunkWordOffset, hdr0, tri.z, armTc) * mat.uvScaleOffset.xy + mat.uvScaleOffset.zw;
+      armUvDual = interpolateNaniteVec2(aUv0, aUv1, aUv2, bary);
     }
 
     var ao = 1.0;
@@ -335,9 +355,9 @@ fn evaluateVisPbrPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisPixel {
       let armS = samplePbrArraySafe(
         armTexArray,
         i32(mat.layersAndFlags.y),
-        uvDual.value,
-        uvDual.ddx,
-        uvDual.ddy,
+        armUvDual.value,
+        armUvDual.ddx,
+        armUvDual.ddy,
         minMip,
         texSize
       );
@@ -349,12 +369,21 @@ fn evaluateVisPbrPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisPixel {
     var shadingN = worldN;
     var normalMinification = 0.0;
     if ((flags & NANITE_PBR_FLAG_HAS_NORMAL) != 0u) {
+      var norUvDual = uvDual;
+      if (normalTc == armTc && armTc != albedoTc) {
+        norUvDual = armUvDual;
+      } else if (normalTc != albedoTc) {
+        let nUv0 = readLocalUvSet3(localBank, rec.chunkWordOffset, hdr0, tri.x, normalTc) * mat.uvScaleOffset.xy + mat.uvScaleOffset.zw;
+        let nUv1 = readLocalUvSet3(localBank, rec.chunkWordOffset, hdr0, tri.y, normalTc) * mat.uvScaleOffset.xy + mat.uvScaleOffset.zw;
+        let nUv2 = readLocalUvSet3(localBank, rec.chunkWordOffset, hdr0, tri.z, normalTc) * mat.uvScaleOffset.xy + mat.uvScaleOffset.zw;
+        norUvDual = interpolateNaniteVec2(nUv0, nUv1, nUv2, bary);
+      }
       let norS = samplePbrArraySafe(
         normalTexArray,
         i32(mat.layersAndFlags.z),
-        uvDual.value,
-        uvDual.ddx,
-        uvDual.ddy,
+        norUvDual.value,
+        norUvDual.ddx,
+        norUvDual.ddy,
         minMip,
         texSize
       );
@@ -370,8 +399,8 @@ fn evaluateVisPbrPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisPixel {
         worldN,
         worldPosDual.ddx,
         worldPosDual.ddy,
-        uvDual.ddx,
-        uvDual.ddy,
+        norUvDual.ddx,
+        norUvDual.ddy,
         mapN
       );
       // Horizon clamping: gently bend grazing normal-mapped shading normals back toward viewDir
@@ -381,7 +410,7 @@ fn evaluateVisPbrPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisPixel {
         shadingN = normalize(shadingN + viewDir * (0.05 - ndv));
       }
       // Screen-space UV footprint invariant to resident mip level, approximating sub-pixel normal variance.
-      let uvFootprint = max(length(uvDual.ddx), length(uvDual.ddy)) * 2048.0;
+      let uvFootprint = max(length(norUvDual.ddx), length(norUvDual.ddy)) * 2048.0;
       normalMinification = max(log2(max(uvFootprint, 1.0)), 0.0);
     }
 

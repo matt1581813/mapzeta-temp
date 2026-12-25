@@ -7,6 +7,7 @@ import type { CacheBinding } from '../../../../resources/CacheByteClient.js';
 import type { ResourceClient } from '../../../../resources/ResourceClient.js';
 import {
   NANITE_PBR_MATERIAL_FLAG_ACTIVE,
+  NANITE_PBR_MATERIAL_FLAG_ALPHA_MASK,
   NANITE_PBR_MATERIAL_FLAG_BC5_NORMAL,
   NANITE_PBR_MATERIAL_FLAG_DOUBLE_SIDED,
   NANITE_PBR_MATERIAL_FLAG_HAS_ALBEDO,
@@ -133,6 +134,12 @@ export interface NanitePbrMaterialRegistration {
   readonly roughnessFactor?: number;
   readonly metallicFactor?: number;
   readonly doubleSided?: boolean;
+  readonly alphaMask?: boolean;
+  readonly alphaCutoff?: number;
+  readonly texCoord?: number;
+  readonly albedoTexCoord?: number;
+  readonly armTexCoord?: number;
+  readonly normalTexCoord?: number;
   readonly uvScaleOffset?: readonly [number, number, number, number];
   readonly albedoMips?: readonly NanitePbrTextureMipEntry[];
   readonly armMips?: readonly NanitePbrTextureMipEntry[];
@@ -169,6 +176,12 @@ interface MaterialEntry {
   readonly roughnessFactor: number;
   readonly metallicFactor: number;
   readonly doubleSided: boolean;
+  readonly alphaMask: boolean;
+  readonly alphaCutoff: number;
+  readonly texCoord: number;
+  readonly albedoTexCoord: number;
+  readonly armTexCoord: number;
+  readonly normalTexCoord: number;
   readonly uvScaleOffset: readonly [number, number, number, number];
   readonly albedoMips: readonly NanitePbrTextureMipEntry[];
   readonly armMips: readonly NanitePbrTextureMipEntry[];
@@ -612,6 +625,21 @@ export class NaniteTextureBank {
       roughnessFactor: registration.roughnessFactor ?? 1,
       metallicFactor: registration.metallicFactor ?? 1,
       doubleSided: registration.doubleSided !== false,
+      alphaMask: registration.alphaMask === true,
+      alphaCutoff: Math.min(1, Math.max(0, registration.alphaCutoff ?? 0.5)),
+      texCoord: Math.min(3, Math.max(0, Math.floor(registration.texCoord ?? 0))),
+      albedoTexCoord: Math.min(
+        3,
+        Math.max(0, Math.floor(registration.albedoTexCoord ?? registration.texCoord ?? 0))
+      ),
+      armTexCoord: Math.min(
+        3,
+        Math.max(0, Math.floor(registration.armTexCoord ?? registration.texCoord ?? 0))
+      ),
+      normalTexCoord: Math.min(
+        3,
+        Math.max(0, Math.floor(registration.normalTexCoord ?? registration.texCoord ?? 0))
+      ),
       uvScaleOffset: registration.uvScaleOffset ?? [1, 1, 0, 0],
       albedoMips,
       armMips,
@@ -680,6 +708,7 @@ export class NaniteTextureBank {
         roughnessFactor: entry.roughnessFactor,
         metallicFactor: entry.metallicFactor,
         doubleSided: entry.doubleSided,
+        texCoord: entry.texCoord,
         uvScaleOffset: entry.uvScaleOffset,
         tileUrlTemplate:
           svtSourceFormat === 'bc7-bc5'
@@ -697,6 +726,7 @@ export class NaniteTextureBank {
         roughnessFactor: entry.roughnessFactor,
         metallicFactor: entry.metallicFactor,
         doubleSided: entry.doubleSided,
+        texCoord: entry.texCoord,
         uvScaleOffset: entry.uvScaleOffset,
       });
       this.ntcBank.flushUniforms();
@@ -3180,6 +3210,13 @@ export class NaniteTextureBank {
     }
     if (entry.doubleSided) {
       flags |= NANITE_PBR_MATERIAL_FLAG_DOUBLE_SIDED;
+    }
+    flags |= (entry.albedoTexCoord & 3) << 8;
+    flags |= (entry.armTexCoord & 3) << 10;
+    flags |= (entry.normalTexCoord & 3) << 12;
+    if (entry.alphaMask) {
+      flags |= NANITE_PBR_MATERIAL_FLAG_ALPHA_MASK;
+      flags |= (Math.round(entry.alphaCutoff * 255) & 0xff) << 16;
     }
 
     w[base + 12] = entry.slot >>> 0;

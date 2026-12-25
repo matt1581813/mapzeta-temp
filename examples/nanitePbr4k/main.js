@@ -7,7 +7,9 @@ let asset =
     ? rawAsset
     : 'fort8k';
 const rawGeom = params.get('geom');
-let geomMode = rawGeom === 'static' ? 'static' : 'stream';
+const rawPageKb = params.get('pagekb');
+let geomMode =
+  rawGeom === 'static' ? 'static' : rawGeom === 'stream128' || rawPageKb === '128' ? 'stream128' : 'stream';
 const rawGvis = params.get('gvis');
 let geomVisMode =
   rawGvis === 'clusters' || rawGvis === 'triangles' || rawGvis === 'lod' || rawGvis === 'pages'
@@ -28,8 +30,7 @@ let codec =
     : rawMode === 'rgba8' || rawMode === 'ntc-decode' || rawMode === 'ntc-sample'
       ? rawMode
       : 'bc7';
-let svtEnabled =
-  rawSvt !== null ? rawSvt === '1' : rawMode !== null ? rawMode === 'svt' : asset === 'fort8k';
+let svtEnabled = rawSvt !== null ? rawSvt === '1' : rawMode !== null ? rawMode === 'svt' : asset === 'fort8k';
 let autoSwitchedNote = '';
 if (svtEnabled && codec === 'ntc-sample') {
   codec = 'ntc-decode';
@@ -154,39 +155,40 @@ const ASSET_CONFIGS = {
   fort8k: {
     title: 'MapZeta Nanite PBR 8K 殖民古堡 · 几何×纹素联合流式',
     gltfUrl: '/assets/fort8k/FortCastle_8k.gltf',
-    geometryStreamUrl: '/assets/mznp/fort8k/fort8k.mznp.json',
+    geometryStreamUrl: '/assets/mzn/fort8k/fort8k.mzn.json',
+    geometryStreamUrl128: '/assets/mzn/fort8k_128k_discrete/fort8k_128k.mzn.json',
     manifestUrl: '/assets/fort8k/pbr_manifest.json',
     scale: 1,
     maxDim: 8192,
     wholeBc7Mb: 768,
     wholeRgba8Mb: 3072,
-    policyId: 'fort-castle-8k-v2',
+    policyId: 'fort-castle-8k-mzn-v1',
     stripPrefix: 'modular_fort_01_',
     poses: FORT8K_POSES,
   },
   fort8k_hi: {
     title: 'MapZeta Nanite PBR 8K 高面古堡 (247K) · 几何×纹素联合流式',
     gltfUrl: '/assets/fort8k/FortCastle_8k.gltf',
-    geometryStreamUrl: '/assets/mznp/fort8k_hi/fort8k_hi.mznp.json',
+    geometryStreamUrl: '/assets/mzn/fort8k_hi/fort8k_hi.mzn.json',
     manifestUrl: '/assets/fort8k/pbr_manifest.json',
     scale: 1,
     maxDim: 8192,
     wholeBc7Mb: 768,
     wholeRgba8Mb: 3072,
-    policyId: 'fort-castle-8k-hi-v1',
+    policyId: 'fort-castle-8k-hi-mzn-v1',
     stripPrefix: 'modular_fort_01_',
     poses: FORT8K_POSES,
   },
   building: {
     title: 'MapZeta Nanite PBR 4K 建筑 · 几何×纹素联合流式',
     gltfUrl: '/assets/factory/FactoryBuilding_4k.gltf',
-    geometryStreamUrl: '/assets/mznp/building/building.mznp.json',
+    geometryStreamUrl: '/assets/mzn/building/building.mzn.json',
     manifestUrl: '/assets/factory/pbr_manifest.json',
     scale: 1,
     maxDim: 4096,
     wholeBc7Mb: 320,
     wholeRgba8Mb: 1280,
-    policyId: 'factory-building-4k-v3',
+    policyId: 'factory-building-4k-mzn-v1',
     stripPrefix: 'modular_factory_facade_',
     poses: [
       { id: 'hero', label: '建筑全景', view: enuPose([23.5, 18.0, 12.2], [0.0, 0.0, 6.2]) },
@@ -201,13 +203,14 @@ const ASSET_CONFIGS = {
   camera: {
     title: 'MapZeta Nanite PBR 4K · Leica Camera_01',
     gltfUrl: '/assets/camera01/Camera_01.gltf',
-    geometryStreamUrl: '/assets/mznp/camera01/camera01.mznp.json',
+    geometryStreamUrl: '/assets/mzn/camera01/camera01.mzn.json',
+    geometryStreamUrl128: '/assets/mzn/camera01_4uv/camera01_4uv.mzn.json',
     manifestUrl: '/assets/camera01/pbr_manifest.json',
     scale: 100,
     maxDim: 4096,
     wholeBc7Mb: 192,
     wholeRgba8Mb: 768,
-    policyId: 'camera01-pbr-v3',
+    policyId: 'camera01-pbr-mzn-v1',
     stripPrefix: 'Camera_01_',
     poses: [
       { id: 'hero', label: '全景 Hero', view: enuPose([34, 22, 16], [1.5, 0, 5.2]) },
@@ -420,7 +423,7 @@ async function main() {
         id: cfg.policyId,
         category: 'model',
         authPartition: 'public',
-        contentRevision: 'v7',
+        contentRevision: 'v8',
       });
       policyCache.set(cfg.policyId, p);
     }
@@ -531,6 +534,13 @@ async function main() {
       if (seq !== reloadSeq) return;
       const t0 = performance.now();
 
+      const geomStreamUrl =
+        geomMode === 'stream128'
+          ? (cfg.geometryStreamUrl128 ?? cfg.geometryStreamUrl)
+          : geomMode === 'stream'
+            ? cfg.geometryStreamUrl
+            : undefined;
+      const coalesceTargetBytes = geomMode === 'stream128' ? 128 * 1024 : 256 * 1024;
       const nextModel = await viewer.scene.models.add({
         type: 'nanitePbr',
         url: cfg.gltfUrl,
@@ -539,9 +549,7 @@ async function main() {
         ...(cachePolicy === undefined ? {} : { cache: cachePolicy }),
         nanitePbr: {
           textureManifestUrl: cfg.manifestUrl,
-          ...(geomMode === 'stream' && cfg.geometryStreamUrl
-            ? { geometryStreamUrl: cfg.geometryStreamUrl }
-            : {}),
+          ...(geomStreamUrl ? { geometryStreamUrl: geomStreamUrl, coalesceTargetBytes } : {}),
           preferCompressedTextures: codec === 'bc7',
           ntcMode,
           svtEnabled,
@@ -621,7 +629,12 @@ async function main() {
   }
 
   async function setGeomMode(nextMode) {
-    if ((nextMode !== 'stream' && nextMode !== 'static') || nextMode === geomMode) return;
+    if (
+      (nextMode !== 'stream' && nextMode !== 'stream128' && nextMode !== 'static') ||
+      nextMode === geomMode
+    ) {
+      return;
+    }
     geomMode = nextMode;
     await reloadModel({ clearCache: false });
   }
@@ -819,9 +832,7 @@ async function main() {
                 sizePart = `${formatBytesCompact(recv)} · `;
               }
               const timePart =
-                item.elapsedMs >= 1000
-                  ? `${(item.elapsedMs / 1000).toFixed(1)}s`
-                  : `${item.elapsedMs}ms`;
+                item.elapsedMs >= 1000 ? `${(item.elapsedMs / 1000).toFixed(1)}s` : `${item.elapsedMs}ms`;
               return `<div class="dl-item inflight"><span class="dl-name"><span class="dl-tag run">下载中</span>${item.label}</span><span class="dl-meta">${sizePart}${timePart}</span></div>`;
             })
             .join('');
@@ -1124,17 +1135,14 @@ async function main() {
           gs.sourceTriangles > 0
             ? `实绘 ${fmt.format(drawnTris)} / 全量 ${fmt.format(srcTris)} 面`
             : `实绘 ${fmt.format(drawnTris)} 面 (单页静态)`;
-        gdTriPctEl.textContent =
-          gs.sourceTriangles > 0 ? `缩减 ${savedPct.toFixed(1)}%` : '无多级裁剪';
+        gdTriPctEl.textContent = gs.sourceTriangles > 0 ? `缩减 ${savedPct.toFixed(1)}%` : '无多级裁剪';
         gdTriBarEl.style.width = `${Math.max(2, pct).toFixed(1)}%`;
 
         const poolUsedMb = (gs.poolUsedBytes / 1048576).toFixed(1);
         const poolBackMb = (gs.poolBackingBytes / 1048576).toFixed(1);
         gdKpiPoolEl.textContent = `${poolUsedMb}/${poolBackMb} MiB (${gs.poolUsedChunks}块)`;
         gdKpiPagesEl.textContent =
-          gs.totalPages > 0
-            ? `${gs.residentPages}/${gs.totalPages} 页 · ${gs.maxLevels}级`
-            : '静态单页';
+          gs.totalPages > 0 ? `${gs.residentPages}/${gs.totalPages} 页 · ${gs.maxLevels}级` : '静态单页';
         gdKpiBytesEl.textContent =
           gs.totalPageBytes > 0
             ? `${formatBytesCompact(gs.downloadedGeometryBytes)} / ${formatBytesCompact(gs.totalPageBytes)}`
@@ -1177,9 +1185,7 @@ async function main() {
                   const tagCls = tr.fromCache ? 'cache' : 'net';
                   const tagTxt = tr.fromCache ? 'OPFS' : '网络';
                   const shortMat = tr.label.replace(cfg.stripPrefix, '');
-                  const meta = tr.ok
-                    ? `${formatBytesCompact(tr.bytes)} · ${tr.durationMs}ms`
-                    : '失败/取消';
+                  const meta = tr.ok ? `${formatBytesCompact(tr.bytes)} · ${tr.durationMs}ms` : '失败/取消';
                   return `<div class="dl-item"><span class="dl-name"><span class="dl-tag ${tagCls}">${tagTxt}</span>${shortMat} P#${tr.pageIndex} (L${tr.lodMin}..${tr.lodMax})</span><span class="dl-meta">${meta}</span></div>`;
                 })
                 .join('');

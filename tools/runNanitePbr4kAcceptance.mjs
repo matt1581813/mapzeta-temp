@@ -16,7 +16,7 @@ const CAMERA_MODEL_DIR = path.join(BENCH_ROOT, 'models', 'Camera_01');
 const CAMERA_RESULTS_DIR = path.join(BENCH_ROOT, 'results', 'model4k_camera01');
 const FORT8K_ROOT = path.join(PROJECT_ROOT, '.tmp', '.build', 'fort8k');
 const FORT8K_ENCODED_DIR = path.join(FORT8K_ROOT, 'encoded');
-const MZNP_ROOT = path.join(PROJECT_ROOT, '.tmp', '.build', 'mznp');
+const MZN_ROOT = path.join(PROJECT_ROOT, '.tmp', '.build', 'mzn');
 
 const ARTIFACT_DIR =
   process.env.MAPZETA_PBR_OUT_DIR ??
@@ -212,7 +212,7 @@ function sliceWrappedLatentPatch(buf, viewStart, wL, hL, ox, oy, pw, ph) {
     const srcRow = viewStart + sy * srcStride;
     const dstRow = dy * dstStride;
     let remaining = pw;
-    let curX = (((ox % wL) + wL) % wL);
+    let curX = ((ox % wL) + wL) % wL;
     let dstOff = dstRow;
     while (remaining > 0) {
       const span = Math.min(remaining, wL - curX);
@@ -275,13 +275,31 @@ function buildSvtNtcTilePacket(ntcDir, prefix, mip, tx, ty) {
   for (let l = 0; l < numLayers; l++) {
     const view = doc.views[lm0.layerViews[l]];
     parts.push(
-      sliceWrappedLatentPatch(buf, binaryOffset + view.offset, lm0.width, lm0.height, b0.ox, b0.oy, b0.pw, b0.ph)
+      sliceWrappedLatentPatch(
+        buf,
+        binaryOffset + view.offset,
+        lm0.width,
+        lm0.height,
+        b0.ox,
+        b0.oy,
+        b0.pw,
+        b0.ph
+      )
     );
   }
   for (let l = 0; l < numLayers; l++) {
     const view = doc.views[lm1.layerViews[l]];
     parts.push(
-      sliceWrappedLatentPatch(buf, binaryOffset + view.offset, lm1.width, lm1.height, b1.ox, b1.oy, b1.pw, b1.ph)
+      sliceWrappedLatentPatch(
+        buf,
+        binaryOffset + view.offset,
+        lm1.width,
+        lm1.height,
+        b1.ox,
+        b1.oy,
+        b1.pw,
+        b1.ph
+      )
     );
   }
   return Buffer.concat(parts);
@@ -425,9 +443,33 @@ function buildFactoryManifest() {
       const hasNtc = fs.existsSync(ntcPath);
       return {
         materialName: s.name,
-        albedo: buildPackedMips(ddsDir, webpDir, '/assets/factory', s.prefix, 'diff', 'bc7-srgb', 'image-srgb'),
-        arm: buildPackedMips(ddsDir, webpDir, '/assets/factory', s.prefix, 'arm', 'bc7-linear', 'image-linear'),
-        normal: buildPackedMips(ddsDir, webpDir, '/assets/factory', s.prefix, 'nor', 'bc5-linear', 'image-linear'),
+        albedo: buildPackedMips(
+          ddsDir,
+          webpDir,
+          '/assets/factory',
+          s.prefix,
+          'diff',
+          'bc7-srgb',
+          'image-srgb'
+        ),
+        arm: buildPackedMips(
+          ddsDir,
+          webpDir,
+          '/assets/factory',
+          s.prefix,
+          'arm',
+          'bc7-linear',
+          'image-linear'
+        ),
+        normal: buildPackedMips(
+          ddsDir,
+          webpDir,
+          '/assets/factory',
+          s.prefix,
+          'nor',
+          'bc5-linear',
+          'image-linear'
+        ),
         fallbackAlbedoUrl: `/assets/factory/textures/modular_factory_facade_${s.prefix}_diff_4k.jpg`,
         fallbackArmUrl: `/assets/factory/textures/modular_factory_facade_${s.prefix}_arm_4k.jpg`,
         fallbackNormalUrl: `/assets/factory/textures/modular_factory_facade_${s.prefix}_nor_gl_4k.jpg`,
@@ -457,9 +499,33 @@ function buildCamera01Manifest() {
     version: 1,
     materials: matSpecs.map((s) => ({
       materialName: s.name,
-      albedo: buildPackedMips(ddsDir, webpDir, '/assets/camera01', s.prefix, 'diff', 'bc7-srgb', 'image-srgb'),
-      arm: buildPackedMips(ddsDir, webpDir, '/assets/camera01', s.prefix, 'arm', 'bc7-linear', 'image-linear'),
-      normal: buildPackedMips(ddsDir, webpDir, '/assets/camera01', s.prefix, 'nor', 'bc5-linear', 'image-linear'),
+      albedo: buildPackedMips(
+        ddsDir,
+        webpDir,
+        '/assets/camera01',
+        s.prefix,
+        'diff',
+        'bc7-srgb',
+        'image-srgb'
+      ),
+      arm: buildPackedMips(
+        ddsDir,
+        webpDir,
+        '/assets/camera01',
+        s.prefix,
+        'arm',
+        'bc7-linear',
+        'image-linear'
+      ),
+      normal: buildPackedMips(
+        ddsDir,
+        webpDir,
+        '/assets/camera01',
+        s.prefix,
+        'nor',
+        'bc5-linear',
+        'image-linear'
+      ),
       fallbackAlbedoUrl: `/assets/camera01/textures/Camera_01_${s.prefix}_diff_4k.jpg`,
       fallbackArmUrl: `/assets/camera01/textures/Camera_01_${s.prefix}_arm_4k.jpg`,
       fallbackNormalUrl: `/assets/camera01/textures/Camera_01_${s.prefix}_nor_gl_4k.jpg`,
@@ -491,7 +557,16 @@ function startAssetServer(port = 0) {
     return Math.max(0, finish - now);
   }
 
-  function sendBuffer(res, data, contentType, cacheControl, applyThrottle, rangeHeader, acceptEncoding, cacheKey) {
+  function sendBuffer(
+    res,
+    data,
+    contentType,
+    cacheControl,
+    applyThrottle,
+    rangeHeader,
+    acceptEncoding,
+    cacheKey
+  ) {
     let payload = data;
     let statusCode = 200;
     const headers = {
@@ -741,10 +816,7 @@ function startAssetServer(port = 0) {
         }
         buf = fs.readFileSync(manifestPath);
       } else {
-        buf = Buffer.from(
-          pathname.includes('/factory/') ? factoryManifestJson : cameraManifestJson,
-          'utf8'
-        );
+        buf = Buffer.from(pathname.includes('/factory/') ? factoryManifestJson : cameraManifestJson, 'utf8');
       }
       assetBytes += buf.byteLength;
       sendBuffer(
@@ -766,9 +838,9 @@ function startAssetServer(port = 0) {
       filePath = path.join(EXAMPLE_DIR, 'index.html');
     } else if (pathname === '/main.js') {
       filePath = path.join(EXAMPLE_DIR, 'main.js');
-    } else if (pathname.startsWith('/assets/mznp/')) {
+    } else if (pathname.startsWith('/assets/mzn/')) {
       isAsset = true;
-      filePath = path.join(MZNP_ROOT, pathname.slice('/assets/mznp/'.length));
+      filePath = path.join(MZN_ROOT, pathname.slice('/assets/mzn/'.length));
     } else if (pathname.startsWith('/assets/fort8k/dds/')) {
       isAsset = true;
       filePath = path.join(FORT8K_ENCODED_DIR, 'dds', path.basename(pathname));
@@ -1022,7 +1094,9 @@ async function runAcceptance() {
       (m) => m.name === 'modular_factory_facade_garage'
     );
     if (!garageMat || garageMat.residentDimension < 4096) {
-      throw new Error(`Expected garage macro closeup to promote to 4096px, got ${garageMat?.residentDimension}`);
+      throw new Error(
+        `Expected garage macro closeup to promote to 4096px, got ${garageMat?.residentDimension}`
+      );
     }
     if (!demotedSnap.gpu?.naniteTextures || demotedSnap.gpu.naniteTextures.arrayDimension > 512) {
       throw new Error(

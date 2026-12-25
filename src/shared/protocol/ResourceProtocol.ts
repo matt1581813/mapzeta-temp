@@ -17,6 +17,7 @@ import { readWeatherExchangeEndpoint } from '../wind/WeatherExchangeProtocol.js'
 import { readCloudAssetsResult } from '../volume/CloudNoise.js';
 import { readDecodedTexturePayload } from '../textures/DecodedTexturePayload.js';
 import { readIndexedJpegBatchResult } from '../textures/jpeg/jpegIndexer.js';
+import { readMznStreamResult } from '../nanite/MznProtocol.js';
 
 /** Version 25 adds shared Resource-Worker `MZWX v1` weather decoding (`weatherExchange`). */
 export const RESOURCE_PROTOCOL_VERSION = 25;
@@ -99,7 +100,8 @@ export type ResourceOperationKind =
   | 'weatherExchange'
   | 'cloudAssets'
   | 'decodeTexture'
-  | 'indexJpeg';
+  | 'indexJpeg'
+  | 'mzn';
 export type ResourceCommand =
   | (CacheNotice & { readonly version: typeof RESOURCE_PROTOCOL_VERSION })
   | (RigidBodyCommand & { readonly version: typeof RESOURCE_PROTOCOL_VERSION })
@@ -236,7 +238,8 @@ export function readResourceCommand(value: unknown): ResourceCommand {
     raw.operation !== 'weatherExchange' &&
     raw.operation !== 'cloudAssets' &&
     raw.operation !== 'decodeTexture' &&
-    raw.operation !== 'indexJpeg'
+    raw.operation !== 'indexJpeg' &&
+    raw.operation !== 'mzn'
   ) {
     throw new TypeError('Unsupported resource operation.');
   }
@@ -315,7 +318,8 @@ export function readResourceReply(value: unknown): ResourceReply {
       raw.operation !== 'weatherExchange' &&
       raw.operation !== 'cloudAssets' &&
       raw.operation !== 'decodeTexture' &&
-      raw.operation !== 'indexJpeg') ||
+      raw.operation !== 'indexJpeg' &&
+      raw.operation !== 'mzn') ||
     typeof raw.success !== 'boolean'
   ) {
     throw new TypeError('Malformed resource result.');
@@ -368,7 +372,9 @@ export function readResourceReply(value: unknown): ResourceReply {
                                 ? readDecodedTexturePayload(raw.result)
                                 : raw.operation === 'indexJpeg'
                                   ? readIndexedJpegBatchResult(raw.result)
-                                  : raw.result;
+                                  : raw.operation === 'mzn'
+                                    ? readMznStreamResult(raw.result)
+                                    : raw.result;
     return {
       type: 'result',
       version: RESOURCE_PROTOCOL_VERSION,

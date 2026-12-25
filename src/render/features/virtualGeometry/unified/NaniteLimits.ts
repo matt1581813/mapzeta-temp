@@ -14,10 +14,13 @@ export const NANITE_INITIAL_CLUSTER_CAPACITY = 32_768;
 
 export const NANITE_MAX_POSITION_BITS = 21;
 export const NANITE_MAX_NORMAL_BITS = 16;
+export const NANITE_MAX_UV_SETS = 4;
 export const NANITE_P21_MASK = 0x1fffff;
 export const NANITE_CLUSTER_FLAG_F32_POS = 1;
 export const NANITE_CLUSTER_FLAG_HAS_UV0 = 2;
 export const NANITE_CLUSTER_FLAG_RAW_TRIS = 4;
+export const NANITE_CLUSTER_UV_COUNT_SHIFT = 25;
+export const NANITE_CLUSTER_UV_COUNT_MASK = 7;
 
 export const NANITE_TRIANGLE_BANDS = [32, 64, 128] as const;
 export const NANITE_BANDS_PER_MODE = NANITE_TRIANGLE_BANDS.length;
@@ -270,8 +273,7 @@ export function computeBankGeometry(
     (maxBytes <= NANITE_DEFAULT_MAX_BYTES ? NANITE_SMALL_BANK_BYTES : NANITE_LARGE_BANK_BYTES);
   let bankBytes = Math.min(deviceMax, Math.floor(requestedBank / NANITE_CHUNK_BYTES) * NANITE_CHUNK_BYTES);
   if (options.bankBytes === undefined && Math.floor(maxBytes / bankBytes) > NANITE_MAX_BANKS) {
-    const minAutoBank =
-      Math.ceil(maxBytes / NANITE_MAX_BANKS / NANITE_CHUNK_BYTES) * NANITE_CHUNK_BYTES;
+    const minAutoBank = Math.ceil(maxBytes / NANITE_MAX_BANKS / NANITE_CHUNK_BYTES) * NANITE_CHUNK_BYTES;
     bankBytes = Math.min(deviceMax, Math.max(bankBytes, minAutoBank));
   }
   if (bankBytes > maxBytes) {
@@ -369,12 +371,13 @@ export function computeClusterLayout(
   };
 }
 
-/** Pack cluster header word 0 using 9 bits for vertexCount (1..256) so 256 does not wrap to 0. */
+/** Pack cluster header word 0 using 9 bits for vertexCount (1..256) and bits 25..27 for uvSetCount (0..4). */
 export function packClusterHeaderWord0(
   vertexCount: number,
   triangleCount: number,
   flags: number,
-  normBits: number
+  normBits: number,
+  uvSetCount = 0
 ): number {
   if (!Number.isInteger(vertexCount) || vertexCount < 1 || vertexCount > 256) {
     throw new RangeError('vertexCount must be in 1..256.');
@@ -382,11 +385,15 @@ export function packClusterHeaderWord0(
   if (!Number.isInteger(triangleCount) || triangleCount < 0 || triangleCount > 128) {
     throw new RangeError('triangleCount must be in 0..128.');
   }
+  if (!Number.isInteger(uvSetCount) || uvSetCount < 0 || uvSetCount > NANITE_MAX_UV_SETS) {
+    throw new RangeError(`uvSetCount (${uvSetCount}) must be in 0..${NANITE_MAX_UV_SETS}.`);
+  }
   return (
     ((vertexCount & 0x1ff) |
       ((triangleCount & 0xff) << 9) |
       ((flags & 0x7) << 17) |
-      ((normBits & 0x1f) << 20)) >>>
+      ((normBits & 0x1f) << 20) |
+      ((uvSetCount & NANITE_CLUSTER_UV_COUNT_MASK) << NANITE_CLUSTER_UV_COUNT_SHIFT)) >>>
     0
   );
 }

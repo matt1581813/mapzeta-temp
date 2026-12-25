@@ -48,8 +48,13 @@ struct NaniteSvtUniforms {
 
 @group(3) @binding(0) var<storage, read> featureStyleArena: array<u32>;
 
-fn svtReadLocalUv(chunkWord: u32, hdr0: u32, localVertex: u32) -> vec2f {
+fn svtReadLocalUvSet(chunkWord: u32, hdr0: u32, localVertex: u32, uvSetIdx: u32) -> vec2f {
   if (((hdr0 >> 17u) & 2u) == 0u) {
+    return vec2f(0.0);
+  }
+  let rawCount = (hdr0 >> 25u) & 7u;
+  let uvSetCount = select(rawCount, 1u, rawCount == 0u);
+  if (uvSetIdx >= uvSetCount) {
     return vec2f(0.0);
   }
   let posBitsPacked = chunkBank[chunkWord + 5u];
@@ -57,7 +62,9 @@ fn svtReadLocalUv(chunkWord: u32, hdr0: u32, localVertex: u32) -> vec2f {
   if (uvWordOffset == 0u) {
     return vec2f(0.0);
   }
-  let uvBase = chunkWord + uvWordOffset;
+  let vertexCount = hdr0 & 0x1ffu;
+  let uvSetStride = 4u + vertexCount;
+  let uvBase = chunkWord + uvWordOffset + uvSetIdx * uvSetStride;
   let minU = bitcast<f32>(chunkBank[uvBase]);
   let minV = bitcast<f32>(chunkBank[uvBase + 1u]);
   let scaleU = bitcast<f32>(chunkBank[uvBase + 2u]);
@@ -153,9 +160,10 @@ fn collectSvtFeedback(@builtin(global_invocation_id) gid: vec3u) {
   let ndc = vec2f(posX * vf.viewport.x * 2.0 - 1.0, 1.0 - posY * vf.viewport.y * 2.0);
   let bary = computeNaniteBarycentrics(c0, c1, c2, ndc, vf.viewport.xy);
 
-  let rawUv0 = svtReadLocalUv(rec.chunkWordOffset, hdr0, tri.x);
-  let rawUv1 = svtReadLocalUv(rec.chunkWordOffset, hdr0, tri.y);
-  let rawUv2 = svtReadLocalUv(rec.chunkWordOffset, hdr0, tri.z);
+  let svtTc = (mat.svtMeta.z >> 8u) & 3u;
+  let rawUv0 = svtReadLocalUvSet(rec.chunkWordOffset, hdr0, tri.x, svtTc);
+  let rawUv1 = svtReadLocalUvSet(rec.chunkWordOffset, hdr0, tri.y, svtTc);
+  let rawUv2 = svtReadLocalUvSet(rec.chunkWordOffset, hdr0, tri.z, svtTc);
   let uv0 = rawUv0 * mat.uvScaleOffset.xy + mat.uvScaleOffset.zw;
   let uv1 = rawUv1 * mat.uvScaleOffset.xy + mat.uvScaleOffset.zw;
   let uv2 = rawUv2 * mat.uvScaleOffset.xy + mat.uvScaleOffset.zw;

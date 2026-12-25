@@ -1,6 +1,7 @@
 import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
 import type { ManagedBufferBacking } from '../../../gpu/buffers/GpuBufferManager.js';
 import type { NativeGeometryData } from '../../../../shared/nanite/NativeGeometry.js';
+import type { MznPrepackedPage } from '../../../../shared/nanite/MznFormat.js';
 import { SlotFreelist } from './FreeSpanAllocator.js';
 import {
   NANITE_CHUNK_BYTES,
@@ -651,7 +652,8 @@ export class NanitePagePool {
         const blendBit = cl.blend === true ? 1 : 0;
         const band = triangleBandIndex(cl.triangleCount);
         const lodLvl = (cl.lodLevel ?? 0) & 0xf;
-        const pageIdx = (cl.pageIndex ?? 0) & 0x7f;
+        const rawPageIdx = cl.pageIndex ?? 0;
+        const pageIdx = rawPageIdx === 0 ? 0 : (((rawPageIdx - 1) % 127) + 1) & 0x7f;
         const packedBankCounts =
           ((bank & 0xff) |
             ((cl.triangleCount & 0xff) << 8) |
@@ -691,6 +693,225 @@ export class NanitePagePool {
       clusters: placements,
       byteLength: chunkPacks.length * NANITE_CHUNK_BYTES,
       forceF32: true,
+      pinCount: 1,
+    };
+    this._pages[pageSlot] = {
+      handle,
+      lruPrev: -1,
+      lruNext: -1,
+      inLru: false,
+      lastTouchedEpoch: this._currentEpoch > 0 ? this._currentEpoch : -1,
+    };
+    this._residentPageCount++;
+    this.directoryRevision++;
+    return handle;
+  }
+
+  /**
+   * Install a Resource-Worker-prepacked `MZN v1` page with coalesced `queue.writeBuffer` runs
+   * for contiguous chunks and contiguous cluster-directory slots (eliminates per-cluster writeBuffer storms).
+   */
+  installPrepackedPage(
+    owner: NanitePoolPageOwner,
+    pageKey: number,
+    page: MznPrepackedPage,
+    options?: {
+      readonly cullMode?: 0 | 1 | 2;
+      readonly blend?: boolean;
+    }
+  ): ResidentPageHandle | undefined {
+    if (this._destroyed) {
+      throw new Error('NanitePagePool is destroyed.');
+    }
+    const { chunkCount, clusterCount } = page;
+    if (chunkCount < 1 || clusterCount < 1) {
+      return undefined;
+    }
+
+    const allocatedChunkIds: number[] = [];
+    const rollbackChunks = () => {
+      for (const cid of allocatedChunkIds) {
+        this._freeChunkId(cid);
+      }
+    };
+    for (let i = 0; i < chunkCount; i++) {
+      const cid = this._allocateChunkLowestFirst();
+      if (cid === -1) {
+        rollbackChunks();
+        return undefined;
+      }
+      allocatedChunkIds.push(cid);
+    }
+
+    try {
+      while (this._clusterFreelist.freeCount < clusterCount) {
+        this._growClusterDirectory();
+      }
+    } catch (error) {
+      rollbackChunks();
+      throw error;
+    }
+
+    const clusterSlots = new Uint32Array(clusterCount);
+    let allocatedClusters = 0;
+    for (let c = 0; c < clusterCount; c++) {
+      const slot = this._clusterFreelist.allocateLowest();
+      if (slot === -1) {
+        for (let j = 0; j < allocatedClusters; j++) {
+          this._clusterFreelist.free(clusterSlots[j]!);
+        }
+        rollbackChunks();
+        return undefined;
+      }
+      clusterSlots[c] = slot;
+      allocatedClusters++;
+    }
+
+    let pageSlot = this._pageSlotFreelist.allocateLowest();
+    if (pageSlot === -1) {
+      this._pageSlotFreelist.grow(this._pageSlotFreelist.capacity * 2);
+      pageSlot = this._pageSlotFreelist.allocateLowest();
+    }
+
+    if (this._stagedDirectoryBacking !== undefined) {
+      const staged = this._stagedDirectoryBacking;
+      const oldCommitted = this._committedDirectoryBacking;
+      const oldBuf = oldCommitted.resource.resource;
+      const nextBuf = staged.resource.resource!;
+      if (oldBuf !== undefined) {
+        const enc = this.backend.device.createCommandEncoder({ label: 'nanite mzn dir grow' });
+        enc.copyBufferToBuffer(oldBuf, 0, nextBuf, 0, oldBuf.size);
+        this.backend.device.queue.submit([enc.finish()]);
+      }
+      this.backend.buffers!.releaseBacking(oldCommitted);
+      this._committedDirectoryBacking = staged;
+      this._stagedDirectoryBacking = undefined;
+      this._setExposedDirectoryBuffer(nextBuf);
+    }
+
+    const queue = this.backend.device.queue;
+    const chunksPerBank = this.geometry.chunksPerBank;
+
+    // 1. Coalesce contiguous chunk allocations within the same bank into minimal writeBuffer calls.
+    let ci = 0;
+    while (ci < chunkCount) {
+      const firstId = allocatedChunkIds[ci]!;
+      const bank = Math.floor(firstId / chunksPerBank);
+      const firstLocal = firstId % chunksPerBank;
+      let runLen = 1;
+      while (
+        ci + runLen < chunkCount &&
+        allocatedChunkIds[ci + runLen] === firstId + runLen &&
+        Math.floor(allocatedChunkIds[ci + runLen]! / chunksPerBank) === bank
+      ) {
+        runLen++;
+      }
+      const bankBuf = this._banks[bank]!.buffer;
+      const srcStartWord = ci * NANITE_CHUNK_WORDS;
+      const lastUsed = page.chunkUsedWords[ci + runLen - 1] ?? NANITE_CHUNK_WORDS;
+      const totalWords = (runLen - 1) * NANITE_CHUNK_WORDS + Math.min(NANITE_CHUNK_WORDS, lastUsed);
+      if (totalWords > 0) {
+        queue.writeBuffer(
+          bankBuf,
+          firstLocal * NANITE_CHUNK_BYTES,
+          page.chunkWords.subarray(srcStartWord, srcStartWord + totalWords)
+        );
+      }
+      ci += runLen;
+    }
+
+    // 2. Build all ClusterRecord rows into one staging buffer, then flush coalesced contiguous slot runs.
+    const cullMode = options?.cullMode ?? 0;
+    const blendBit = options?.blend === true ? 1 : 0;
+    const rawPageIdx = page.localPageIndex;
+    const dbgPageIdx = rawPageIdx === 0 ? 0 : (((rawPageIdx - 1) % 127) + 1) & 0x7f;
+
+    const dirBuf = new ArrayBuffer(clusterCount * NANITE_CLUSTER_RECORD_WORDS * 4);
+    const dirFloats = new Float32Array(dirBuf);
+    const dirWords = new Uint32Array(dirBuf);
+    const placements: PlannedClusterPlacement[] = new Array(clusterCount);
+
+    for (let c = 0; c < clusterCount; c++) {
+      const localChunkIdx = page.clusterChunkIndex[c]!;
+      const wordOffsetInChunk = page.clusterWordOffset[c]!;
+      const chunkId = allocatedChunkIds[localChunkIdx]!;
+      const bank = Math.floor(chunkId / chunksPerBank);
+      const localChunk = chunkId % chunksPerBank;
+      const absWordOffset = localChunk * NANITE_CHUNK_WORDS + wordOffsetInChunk;
+      const srcWordBase = localChunkIdx * NANITE_CHUNK_WORDS + wordOffsetInChunk;
+      const normalWordOffset = page.chunkWords[srcWordBase + 6]!;
+      const stripWordOffset = page.chunkWords[srcWordBase + 7]!;
+      const vertexCount = page.clusterVertexCount[c]!;
+      const triangleCount = page.clusterTriangleCount[c]!;
+      const lodLvl = page.clusterLodLevel[c]! & 0xf;
+
+      placements[c] = {
+        localCluster: c,
+        bank,
+        chunkId,
+        chunkWordOffset: absWordOffset,
+        normalWordOffset,
+        stripWordOffset,
+        indexDataWords: triangleCount,
+        totalWords: 0,
+        forceF32: false,
+        hasIndices: true,
+        vertexCount,
+        triangleCount,
+      };
+
+      const band = triangleBandIndex(triangleCount);
+      const packedBankCounts =
+        ((bank & 0xff) |
+          ((triangleCount & 0xff) << 8) |
+          ((cullMode & 0x3) << 16) |
+          (blendBit << 18) |
+          ((band & 0x3) << 19) |
+          (lodLvl << 21) |
+          (dbgPageIdx << 25)) >>>
+        0;
+
+      const bBase = c * 6;
+      const rBase = c * NANITE_CLUSTER_RECORD_WORDS;
+      dirFloats[rBase + 0] = page.clusterBounds[bBase + 0]!;
+      dirFloats[rBase + 1] = page.clusterBounds[bBase + 1]!;
+      dirFloats[rBase + 2] = page.clusterBounds[bBase + 2]!;
+      dirWords[rBase + 3] = absWordOffset >>> 0;
+      dirFloats[rBase + 4] = page.clusterBounds[bBase + 3]!;
+      dirFloats[rBase + 5] = page.clusterBounds[bBase + 4]!;
+      dirFloats[rBase + 6] = page.clusterBounds[bBase + 5]!;
+      dirWords[rBase + 7] = packedBankCounts;
+      dirWords[rBase + 8] = pageSlot >>> 0;
+      dirWords[rBase + 9] = c >>> 0;
+      dirWords[rBase + 10] = 0;
+      dirWords[rBase + 11] = 0;
+    }
+
+    const dirGpuBuf = this._committedDirectoryBacking.resource.resource!;
+    let si = 0;
+    while (si < clusterCount) {
+      const startSlot = clusterSlots[si]!;
+      let runLen = 1;
+      while (si + runLen < clusterCount && clusterSlots[si + runLen] === startSlot + runLen) {
+        runLen++;
+      }
+      queue.writeBuffer(
+        dirGpuBuf,
+        startSlot * NANITE_CLUSTER_RECORD_WORDS * 4,
+        dirWords.subarray(si * NANITE_CLUSTER_RECORD_WORDS, (si + runLen) * NANITE_CLUSTER_RECORD_WORDS)
+      );
+      si += runLen;
+    }
+
+    const handle: ResidentPageHandle = {
+      owner,
+      pageKey,
+      pageSlot,
+      chunkIds: Uint32Array.from(allocatedChunkIds),
+      clusterSlots,
+      clusters: placements,
+      byteLength: chunkCount * NANITE_CHUNK_BYTES,
+      forceF32: false,
       pinCount: 1,
     };
     this._pages[pageSlot] = {

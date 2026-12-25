@@ -168,6 +168,7 @@ interface SvtMaterialEntry {
   readonly roughnessFactor: number;
   readonly metallicFactor: number;
   readonly doubleSided: boolean;
+  readonly texCoord: number;
   readonly uvScaleOffset: readonly [number, number, number, number];
   readonly tileUrlTemplate: string | undefined;
   readonly cacheBinding: CacheBinding | undefined;
@@ -785,6 +786,7 @@ export class NaniteSvtBank {
     readonly roughnessFactor: number;
     readonly metallicFactor: number;
     readonly doubleSided: boolean;
+    readonly texCoord?: number;
     readonly uvScaleOffset: readonly [number, number, number, number];
     readonly tileUrlTemplate?: string | undefined;
     readonly cacheBinding: CacheBinding | undefined;
@@ -817,6 +819,7 @@ export class NaniteSvtBank {
       roughnessFactor: params.roughnessFactor,
       metallicFactor: params.metallicFactor,
       doubleSided: params.doubleSided,
+      texCoord: Math.min(3, Math.max(0, Math.floor(params.texCoord ?? 0))),
       uvScaleOffset: params.uvScaleOffset,
       tileUrlTemplate: params.tileUrlTemplate,
       cacheBinding: params.cacheBinding,
@@ -2888,6 +2891,7 @@ export class NaniteSvtBank {
     if (entry.doubleSided) {
       flags |= NANITE_SVT_FLAG_DOUBLE_SIDED;
     }
+    flags |= (entry.texCoord & 3) << 8;
     u[w + 12] = entry.svtIdx >>> 0;
     u[w + 13] = entry.svtIdx >>> 0;
     u[w + 14] = flags >>> 0;

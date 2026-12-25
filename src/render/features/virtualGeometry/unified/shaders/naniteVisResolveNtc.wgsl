@@ -295,9 +295,10 @@ fn evaluateVisNtcPixel(pos: vec4f, visId: u32, bg: u32) -> EvaluatedVisNtcPixel 
     var normalMinification = 0.0;
 
     if ((flags & NANITE_NTC_FLAG_READY) != 0u && mat.ntcMeta.z > 0u) {
-      let rawUv0 = readLocalUv3(localBank, rec.chunkWordOffset, hdr0, tri.x);
-      let rawUv1 = readLocalUv3(localBank, rec.chunkWordOffset, hdr0, tri.y);
-      let rawUv2 = readLocalUv3(localBank, rec.chunkWordOffset, hdr0, tri.z);
+      let ntcTc = (flags >> 8u) & 3u;
+      let rawUv0 = readLocalUvSet3(localBank, rec.chunkWordOffset, hdr0, tri.x, ntcTc);
+      let rawUv1 = readLocalUvSet3(localBank, rec.chunkWordOffset, hdr0, tri.y, ntcTc);
+      let rawUv2 = readLocalUvSet3(localBank, rec.chunkWordOffset, hdr0, tri.z, ntcTc);
       let uv0 = rawUv0 * mat.uvScaleOffset.xy + mat.uvScaleOffset.zw;
       let uv1 = rawUv1 * mat.uvScaleOffset.xy + mat.uvScaleOffset.zw;
       let uv2 = rawUv2 * mat.uvScaleOffset.xy + mat.uvScaleOffset.zw;
