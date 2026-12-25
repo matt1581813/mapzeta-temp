@@ -17,7 +17,7 @@
 struct LocalFogDesc {
   centerDensity: vec4f,  // xyz = camera-relative ENU centre (m), w = peak extinction (m^-1)
   extentsFalloff: vec4f, // xyz = half-extents (m), w = edge falloff fraction [0.05..1]
-  albedoFlag: vec4f,     // rgb = linear albedo, w = active (1/0)
+  albedoFlag: vec4f,     // rgb = linear albedo, w = 0 inactive or 1.0 + mistSoftness [0..1] (0=billow, 1=veil)
 };
 
 struct VolumetricFroxelUniforms {
@@ -44,6 +44,9 @@ struct VolumetricFroxelUniforms {
   depthProj: vec4f,        // inverseProjection[10, 14, 11, 15] for exact Reverse-Z view Z
   planetHistory: vec4f,    // x = rBotM, y = rTopM, z = historyScale, w = usingSun (1/0)
   worldNoiseAnchor: vec4f, // xyz = camera ENU anchor mod 4096m for world-locked 3D fog noise
+  tyndallOptics: vec4f,    // x = contrast [0..2], y = softness [0.25..2.5], z = spread [0..1], w = midCloudOcclusion [0..1]
+  tyndallProfile: vec4f,   // x = 1/heightScaleM, y = 1/rangeM, zw = reserved
+  tyndallTint: vec4f,      // rgb = explicit linear scattering tint (<=0.99), w = customTintActive (1/0)
   localVolumes: array<LocalFogDesc, 8>,
 };
 
@@ -207,8 +210,9 @@ fn vfSampleDualCascadeShadow(
   // Forward projection to cloud top sphere (tTop >= 0 for all voxels below or inside the low cloud deck).
   let tTop = vfCurvedUpDistance(altM, topAlt, muSafe);
   let pTop = p + lightDir * tTop;
-  // Physical finite solar-disc penumbra radius (~0.00465 rad half-angle, stretched gently at low sun).
-  let penumbraM = min(280.0, tTop * 0.0068);
+  // Configurable solar-disc penumbra kernel (`tyndall.softness` in [0.25..2.5], default 1.0).
+  let penSoft = vf.tyndallOptics.y;
+  let penumbraM = min(110.0 * penSoft, tTop * (0.0032 * penSoft));
   let enTop = vec2f(dot(pTop, vf.localEast.xyz), dot(pTop, vf.localNorth.xyz)) + penumbraUnit * penumbraM;
 
   let uv0 = (enTop - vf.shadowC0.xy) * vf.shadowC0.z + vec2f(0.5);
@@ -250,10 +254,16 @@ fn vfSampleDualCascadeShadow(
     }
   }
   let midW = 1.0 - smoothstep(4600.0, 6200.0, altM);
-  let effTau = tauLow + sVal.a * midW;
+  // Configurable mid-cloud shadow occlusion (`tyndall.midCloudOcclusion` in [0..1], default 0.42).
+  let effTau = tauLow + sVal.a * (vf.tyndallOptics.w * midW);
 
-  // Smooth multi-scatter cloud-edge transmittance (clean beam-to-shadow contrast without harsh shelving).
-  let trans = 0.90 * exp(-effTau * 1.32) + 0.10 * exp(-effTau * 0.38);
+  // Configurable beam-vs-shadow contrast (`tyndall.contrast` in [0..2], default 1.0 -> slope=1.65, floor=0.03).
+  let contrast = vf.tyndallOptics.x;
+  let cLo = min(contrast, 1.0);
+  let cHi = max(0.0, contrast - 1.0);
+  let shadowSlope = mix(0.85, 1.65, cLo) + cHi * 0.95;
+  let shadowFloor = mix(0.14, 0.03, cLo) * mix(1.0, 0.15, cHi);
+  let trans = (1.0 - shadowFloor) * exp(-effTau * shadowSlope) + shadowFloor * exp(-effTau * 0.52);
   return vec2f(trans, covW);
 }
 
@@ -364,14 +374,15 @@ fn volumetricFroxelInjectMain(@builtin(global_invocation_id) gid: vec3u) {
   let cosTheta = clamp(dot(dir, lightDir), -1.0, 1.0);
   let gMain = vf.fogParams.w;
   let phaseFog = mix(mzHenyeyGreensteinPhase(0.32, cosTheta), mzHenyeyGreensteinPhase(gMain, cosTheta), 0.72);
-  // Real forward aerosol Mie double-lobe (g = 0.86 primary + 0.45 wide fill), soft-shouldered ONLY inside
-  // the <2 deg solar disc so backlit radial falloff stays steep while 5-60 deg crepuscular fans stay vivid.
+  // Decoupled crepuscular Mie aerosol phase controlled by `tyndall.spread` [0..1] (default 0.32 -> 68% core + 32% fan).
+  let shaftSpread = vf.tyndallOptics.z;
   let phaseShaftRaw = mix(
-    mzHenyeyGreensteinPhase(0.45, cosTheta),
-    mzHenyeyGreensteinPhase(max(gMain, 0.86), cosTheta),
-    0.76
+    mzHenyeyGreensteinPhase(0.86, cosTheta),
+    mzHenyeyGreensteinPhase(0.58, cosTheta),
+    shaftSpread
   );
-  let phaseShaft = phaseShaftRaw / (1.0 + 0.055 * phaseShaftRaw);
+  let shaftShoulder = mix(0.022, 0.041, shaftSpread);
+  let phaseShaft = phaseShaftRaw / (1.0 + shaftShoulder * phaseShaftRaw);
 
   let beam = select(
     vec3f(0.0),
@@ -404,22 +415,31 @@ fn volumetricFroxelInjectMain(@builtin(global_invocation_id) gid: vec3u) {
     }
   }
 
-  // 2B. Humid boundary-layer crepuscular aerosol (extends seamlessly up through cloud gaps to topAlt + 850m,
-  // carries REAL Beer-Lambert extinction into totalExt so shadowed corridors naturally darken bright horizons
-  // without ever injecting negative radiance or creating harsh horizontal dark shelves!).
+  // 2B. Humid boundary-layer crepuscular aerosol (extends seamlessly up through cloud gaps to topAlt + 950m,
+  // carries REAL Beer-Lambert extinction into totalExt so shadowed corridors stay cleanly deep beside vivid
+  // sunlit shafts without injecting negative radiance or washing out clear midday skies).
   let tyndallStr = vf.tyndallParams.x;
   let topAlt = vf.shadowC1.w;
   if (tyndallStr > 0.001 && (hasCloudShadow || vGeom < 0.999)) {
     let regionW = select(1.0, shadowCovW, hasCloudShadow);
     let altCenter = vfHeightAt(dir * zCenter);
-    let blProfile = exp(-max(0.0, altCenter) * (1.0 / 3600.0)) * (1.0 - smoothstep(topAlt - 120.0, topAlt + 950.0, altCenter));
-    let distTaper = exp(-zCenter * (1.0 / 28000.0));
-    let hazeExt = (5.2e-5 * tyndallStr) * blProfile * distTaper * regionW;
+    let invH = vf.tyndallProfile.x;
+    let invRange = vf.tyndallProfile.y;
+    let blProfile = (0.72 * exp(-max(0.0, altCenter) * invH) + 0.28 * exp(-max(0.0, altCenter) * (0.5 * invH)))
+                  * (1.0 - smoothstep(topAlt - 120.0, topAlt + 950.0, altCenter));
+    let distTaper = exp(-zCenter * invRange);
+    let shaftAngleW = mix(1.18, 0.62, smoothstep(0.22, 0.72, max(0.0, lightMu)));
+    let hazeExt = (1.28e-4 * tyndallStr * shaftAngleW) * blProfile * distTaper * regionW;
     if (hazeExt > 1e-8) {
-      // Strictly energy-conserving single-scattering albedo <= 0.97; balanced sky ambient avoids dark shelving.
-      let hazeScat = vec3f(0.96, 0.97, 0.98) * hazeExt;
+      // Strictly energy-conserving albedo <= 0.99; contrast-linked shadow-corridor ambient (default 0.09 at contrast=1).
+      let warmShaftW = (1.0 - sunElevW) * twilightW * vf.planetHistory.w;
+      let autoAlbedo = mix(vec3f(0.96, 0.97, 0.99), vec3f(1.00, 0.95, 0.86), warmShaftW);
+      let shaftAlbedo = select(autoAlbedo, min(vf.tyndallTint.rgb, vec3f(0.99)), vf.tyndallTint.w > 0.5);
+      let contrast = vf.tyndallOptics.x;
+      let shaftAmbW = mix(0.32, 0.09, min(contrast, 1.0)) * mix(1.0, 0.25, max(0.0, contrast - 1.0));
+      let hazeScat = shaftAlbedo * hazeExt;
       totalExt += hazeExt;
-      inScatter += hazeScat * (beam * phaseShaft * vSun + skyAmb * 0.34);
+      inScatter += hazeScat * (beam * phaseShaft * vSun + skyAmb * shaftAmbW);
     }
   }
 
@@ -442,30 +462,55 @@ fn volumetricFroxelInjectMain(@builtin(global_invocation_id) gid: vec3u) {
       let rVert = abs(normRel.z);
       let dEllip = length(vec2f(rHoriz, rVert));
       if (dEllip < 1.0) {
+        let veilW = clamp(lv.albedoFlag.w - 1.0, 0.0, 1.0);
         let edgeLo = clamp(1.0 - lv.extentsFalloff.w, 0.0, 0.90);
         let baseMask = 1.0 - smoothstep(edgeLo, 1.0, dEllip);
         let height01 = clamp(normRel.z * 0.5 + 0.5, 0.0, 1.0);
-        // Gravity pooling: denser soft bank hugging the basin floor, curling into wispy tendrils toward the crest.
-        let poolProfile = mix(1.22, 0.36, smoothstep(0.12, 0.96, height01));
-        let uMacro = (worldPos + drift) * vec3f(1.0 / 1150.0, 1.0 / 980.0, 1.0 / 420.0);
-        let uFine = (worldPos - drift * 1.4) * vec3f(1.0 / 380.0, 1.0 / 340.0, 1.0 / 170.0);
+        // Continuous billow <-> veil vertical profile:
+        //   veilW = 0: gravity-pooled valley cloud bank curling into wispy tendrils toward the crest
+        //   veilW = 1: lightweight ground-hugging morning mist fading smoothly upward over trees/terrain
+        let billowPool = mix(1.22, 0.36, smoothstep(0.12, 0.96, height01));
+        let veilPool = exp(-pow(height01 * 1.92, 1.32)) * (1.0 - smoothstep(0.76, 1.0, height01)) * 1.22;
+        let poolProfile = mix(billowPool, veilPool, veilW);
+        let macroFreq = mix(vec3f(1.0 / 1150.0, 1.0 / 980.0, 1.0 / 420.0), vec3f(1.0 / 520.0, 1.0 / 480.0, 1.0 / 160.0), veilW);
+        let fineFreq = mix(vec3f(1.0 / 380.0, 1.0 / 340.0, 1.0 / 170.0), vec3f(1.0 / 165.0, 1.0 / 150.0, 1.0 / 72.0), veilW);
+        let uMacro = (worldPos + drift) * macroFreq;
+        let uFine = (worldPos - drift * 1.4) * fineFreq;
         let n0 = textureSampleLevel(vfFogNoiseTex, vfRepeatLinear, uMacro, 0.0).r;
         let n1 = textureSampleLevel(vfFogNoiseTex, vfRepeatLinear, uFine + vec3f(n0 * 0.28), 0.0).r;
         let fbm = n0 * 0.64 + n1 * 0.36;
-        let billowField = baseMask * poolProfile + (fbm - 0.50) * (0.72 + 0.42 * height01) - 0.10 * rHoriz * rHoriz;
-        let erode = smoothstep(0.20, 0.88, billowField);
+        let fbmAmp = mix(0.72 + 0.42 * height01, 0.44 + 0.30 * height01, veilW);
+        let billowField = baseMask * poolProfile + (fbm - 0.50) * fbmAmp - 0.10 * rHoriz * rHoriz;
+        let erode = smoothstep(mix(0.20, 0.05, veilW), mix(0.88, 0.80, veilW), billowField);
         let extL = lv.centerDensity.w * erode;
         if (extL > 1e-8) {
-          // Analytical ray-box Beer-Lambert self-shadowing + water-droplet multi-scattering + physical sky dome ambient.
+          // Analytical ray-box Beer-Lambert self-shadowing + pure water-droplet multi-scattering lift
+          // for thin sunlit morning veil mist so backlit mist glows translucent warm-ivory rather than muddy brown.
           let dExit = vfRayBoxExitDist(relM, halfExt, lightEnu);
-          let selfTau = 0.42 * lv.centerDensity.w * min(dExit, 2000.0) * (0.40 + 0.60 * (1.0 - height01));
-          let selfDirect = 0.68 * exp(-selfTau) + 0.32 * exp(-selfTau * 0.24);
+          let selfRate = mix(0.42, 0.20, veilW);
+          let selfTau = selfRate * lv.centerDensity.w * min(dExit, 2000.0) * (0.40 + 0.60 * (1.0 - height01));
+          let selfDirect = mix(
+            0.68 * exp(-selfTau) + 0.32 * exp(-selfTau * 0.24),
+            0.46 * exp(-selfTau) + 0.54 * exp(-selfTau * 0.15),
+            veilW
+          );
+          let thinEdge = exp(-selfTau * 0.65);
           let multiPhase = mix(0.07957747, phaseFog, 0.62);
-          // Upper crests & billowing outer wisps catch open sky dome; deep canyon troughs stay cool & shaded.
-          let skyAccess = mix(0.38, 0.95, smoothstep(0.05, 0.92, height01)) * (0.76 + 0.24 * fbm);
+          // Re-use already-evaluated forward phaseFog (g ~ 0.78) for luminous warm forward veil scatter.
+          let phaseVeilSoft = mix(0.16, phaseFog / (1.0 + 0.09 * phaseFog), 0.82);
+          let mistPhase = mix(multiPhase, phaseVeilSoft, clamp(0.32 + 0.62 * veilW, 0.0, 0.94) * thinEdge);
+          // Warm low-sun horizon dome scatter into thin backlit mist: water droplets (albedo ~0.999) scatter
+          // luminous pale champagne-gold from the wide bright atmospheric dome above the ridge.
+          let lowSunMist = (1.0 - sunElevW) * twilightW * vf.planetHistory.w;
+          let warmFwd = pow(max(0.0, cosTheta), 1.75);
+          let warmWrapDir = mix(0.42, 1.0, warmFwd) * (0.50 + 0.50 * vCloud) * mix(0.54, 1.0, vGeom);
+          let warmHorizonMist = beam * vec3f(1.12, 0.97, 0.78) * (mix(0.058, 0.215, veilW) * lowSunMist * thinEdge * warmWrapDir);
+          // Upper crests & thin sunlit morning veil stay cleanly brighter than dark foreground silhouettes.
+          let skyAccess = mix(mix(0.38, 0.76, veilW), 0.98, smoothstep(0.05, 0.92, height01)) * (0.78 + 0.22 * fbm);
+          let mistSkyTint = mix(vec3f(1.0), vec3f(1.34, 1.15, 0.90), veilW * lowSunMist * (0.55 + 0.45 * warmFwd));
           let localScat = lv.albedoFlag.rgb * extL;
           totalExt += extL;
-          inScatter += localScat * (beam * multiPhase * (vSun * selfDirect) + fogSkyDome * skyAccess);
+          inScatter += localScat * (beam * mistPhase * (vSun * selfDirect) + warmHorizonMist + fogSkyDome * mistSkyTint * skyAccess);
         }
       }
     }

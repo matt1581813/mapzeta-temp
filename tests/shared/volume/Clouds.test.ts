@@ -187,10 +187,10 @@ test('resolveCloudQualityProfile resolves decoupled even internal bounds and fie
   assert.equal(ultra1440.colorFormat, 'rgba16float');
   assert.equal(ultra1440.completeFormat, 'rgba8unorm');
   assert.equal(ultra1440.useDynamicStorageScale, true);
-  assert.equal(ultra1440.fieldGridSize, 128);
+  assert.equal(ultra1440.fieldGridSize, 192);
   assert.equal(ultra1440.fieldNearSlices, 20);
   assert.equal(ultra1440.fieldFarSlices, 16);
-  assert.equal(ultra1440.fieldLightingChunks, 4);
+  assert.equal(ultra1440.fieldLightingChunks, 6);
   assert.equal(ultra1440.fieldTimeSliced, true);
 
   const high1440 = resolveCloudQualityProfile('high', 2560, 1440);
@@ -202,10 +202,10 @@ test('resolveCloudQualityProfile resolves decoupled even internal bounds and fie
   assert.equal(high1440.colorFormat, 'rgba16float');
   assert.equal(high1440.completeFormat, 'rgba8unorm');
   assert.equal(high1440.useDynamicStorageScale, true);
-  assert.equal(high1440.fieldGridSize, 128);
+  assert.equal(high1440.fieldGridSize, 192);
   assert.equal(high1440.fieldNearSlices, 16);
   assert.equal(high1440.fieldFarSlices, 12);
-  assert.equal(high1440.fieldLightingChunks, 4);
+  assert.equal(high1440.fieldLightingChunks, 6);
   assert.equal(high1440.fieldTimeSliced, true);
 
   const med1440 = resolveCloudQualityProfile('medium', 2560, 1440);

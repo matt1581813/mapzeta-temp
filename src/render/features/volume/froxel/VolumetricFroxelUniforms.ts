@@ -22,8 +22,8 @@ import {
 const SCENE_RADIANCE_DIVISOR = 65536.0;
 const TELEPORT_CUT_METRES = 25000.0;
 
-/** 23 header vec4f + 8 * 3 local volume vec4f = 47 vec4f = 188 floats = 752 bytes. */
-export const VOLUMETRIC_FROXEL_HEADER_FLOATS = 92;
+/** 26 header vec4f + 8 * 3 local volume vec4f = 50 vec4f = 200 floats = 800 bytes. */
+export const VOLUMETRIC_FROXEL_HEADER_FLOATS = 104;
 export const VOLUMETRIC_FROXEL_UNIFORM_FLOATS =
   VOLUMETRIC_FROXEL_HEADER_FLOATS + MAX_LOCAL_FOG_VOLUMES * 12;
 export const VOLUMETRIC_FROXEL_UNIFORM_BYTES = VOLUMETRIC_FROXEL_UNIFORM_FLOATS * 4;
@@ -298,10 +298,15 @@ export class VolumetricFroxelUniforms {
       d[off + 5] = lv.halfExtentsMetres[1];
       d[off + 6] = lv.halfExtentsMetres[2];
       d[off + 7] = lv.falloff;
+      const minHoriz = Math.min(lv.halfExtentsMetres[0], lv.halfExtentsMetres[1]);
+      const boxTau = lv.density * minHoriz * 1.2;
+      const autoSoftness = Math.max(0, Math.min(1, 1 - (boxTau - 0.45) / 1.75));
+      const effSoftness = lv.softness ?? autoSoftness;
       d[off + 8] = lv.albedo[0];
       d[off + 9] = lv.albedo[1];
       d[off + 10] = lv.albedo[2];
-      d[off + 11] = 1.0;
+      // Encodes active (>= 1.0) + continuous mist softness / veil weight in [0, 1] without expanding struct size.
+      d[off + 11] = 1.0 + effSoftness;
       activeLocalCount++;
     }
     const hasShadow = cloudShadow?.active ? 1.0 : 0.0;
@@ -314,7 +319,7 @@ export class VolumetricFroxelUniforms {
     const cloudBaseM = cloudShadow?.cloudBaseAltitudeMetres ?? 950;
     const cloudTopM = cloudShadow?.cloudTopAltitudeMetres ?? 2200;
 
-    d[52] = configuration.tyndallStrength;
+    d[52] = configuration.tyndall.strength;
     d[53] = configuration.ambientFill;
     d[54] = configuration.screenSpaceOcclusion;
     d[55] = activeLocalCount;
@@ -365,6 +370,29 @@ export class VolumetricFroxelUniforms {
     d[89] = wrap4096(ecefN);
     d[90] = wrap4096(altitudeM);
     d[91] = 0;
+    // 23: tyndallOptics (contrast, softness, spread, midCloudOcclusion)
+    const tyndall = configuration.tyndall;
+    d[92] = tyndall.contrast;
+    d[93] = tyndall.softness;
+    d[94] = tyndall.spread;
+    d[95] = tyndall.midCloudOcclusion;
+    // 24: tyndallProfile (1/heightScaleM, 1/rangeM, 0, 0)
+    d[96] = 1.0 / Math.max(300, tyndall.heightScaleMetres);
+    d[97] = 1.0 / Math.max(3000, tyndall.rangeMetres);
+    d[98] = 0;
+    d[99] = 0;
+    // 25: tyndallTint (rgb = explicit linear tint clamped to energy-conserving <=0.99, w = customTintActive 1/0)
+    if (tyndall.tint !== undefined) {
+      d[100] = Math.min(0.99, Math.max(0, tyndall.tint[0]));
+      d[101] = Math.min(0.99, Math.max(0, tyndall.tint[1]));
+      d[102] = Math.min(0.99, Math.max(0, tyndall.tint[2]));
+      d[103] = 1.0;
+    } else {
+      d[100] = 0;
+      d[101] = 0;
+      d[102] = 0;
+      d[103] = 0;
+    }
 
     // Sample + surface cloud shadow params (112 bytes) read by AtmosphereComposite & CloudHighShellPass.
     const s = this.sampleData;

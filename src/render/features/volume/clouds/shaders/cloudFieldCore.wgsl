@@ -357,7 +357,7 @@ fn lcLayerAt(advected: vec3f, h: f32, footRef: f32, climate: vec4f, growth: LcGr
     let roll = lcCloudGrain4(lcBillowUv(q.zxy * 0.71) + vec3f(0.22, 0.61, 0.37), lodBillow);
     q += (roll.gar - vec3f(0.49)) * vec3f(64.0, 41.0, -58.0);
   } else {
-    let rollCut = select(24.0, select(14.0, 12.0, lcTier == 3u), lcTier >= 2u);
+    let rollCut = select(24.0, select(20.0, 12.0, lcTier == 3u), lcTier >= 2u);
     if (footRef < rollCut) {
       let rollW = 1.0 - smoothstep(rollCut * 0.62, rollCut, footRef);
       let roll = lcCloudGrain4(lcBillowUv(q.zxy * 0.71) + vec3f(0.22, 0.61, 0.37), lodBillow);
@@ -462,7 +462,8 @@ fn lcBody(m: LcMacroField, mass: f32, foot: f32) -> f32 {
                     + 0.42 * tower - 0.48 * m.calmSheet);
   let deck = lc.organization.w * lc.organization.w * smoothstep(0.32, 0.61, m.hCol);
   let farAaSpread = select(0.0, 0.055 * smoothstep(42.0, 220.0, foot), lcTier > 0u);
-  let spread = 0.062 * deck + 0.052 * smoothstep(3.0, 42.0, foot) + farAaSpread;
+  let nearSpreadCoeff = select(0.052, mix(0.026, 0.052, smoothstep(14.0, 32.0, foot)), lcTier > 0u);
+  let spread = 0.062 * deck + nearSpreadCoeff * smoothstep(3.0, 42.0, foot) + farAaSpread;
   let body = smoothstep(mix(-0.046, -0.014, hard) - spread,
                         mix(0.225, 0.103, hard) + spread, mass);
   return body * (1.0 - smoothstep(0.88 - 0.13 * deck, 1.0, m.hCol)) * m.condensation;

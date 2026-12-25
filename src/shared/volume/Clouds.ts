@@ -892,11 +892,11 @@ export function resolveCloudQualityProfile(
       colorFormat: 'rgba16float',
       completeFormat: 'rgba8unorm',
       useDynamicStorageScale: true,
-      fieldGridSize: 128,
+      fieldGridSize: 192,
       fieldNearSlices: 20,
       fieldFarSlices: 16,
       fieldScatterPasses: 3,
-      fieldLightingChunks: 4,
+      fieldLightingChunks: 6,
       fieldTimeSliced: true,
     });
   }
@@ -913,11 +913,11 @@ export function resolveCloudQualityProfile(
       colorFormat: 'rgba16float',
       completeFormat: 'rgba8unorm',
       useDynamicStorageScale: true,
-      fieldGridSize: 128,
+      fieldGridSize: 192,
       fieldNearSlices: 16,
       fieldFarSlices: 12,
       fieldScatterPasses: 3,
-      fieldLightingChunks: 4,
+      fieldLightingChunks: 6,
       fieldTimeSliced: true,
     });
   }

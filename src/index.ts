@@ -59,6 +59,7 @@ export type {
 } from './shared/volume/CloudShellCatalog.js';
 export {
   MAX_LOCAL_FOG_VOLUMES,
+  defaultVolumetricTyndallConfiguration,
   defaultVolumetricFogConfiguration,
   resolveVolumetricFroxelProfile,
 } from './shared/volume/VolumetricFog.js';
@@ -66,6 +67,8 @@ export type {
   VolumetricFogQuality,
   LocalFogVolumeOptions,
   LocalFogVolumeConfiguration,
+  VolumetricTyndallOptions,
+  VolumetricTyndallConfiguration,
   VolumetricFogOptions,
   VolumetricFogConfiguration,
   VolumetricFroxelProfile,

@@ -254,6 +254,7 @@ fn lcTraceCloudRay(
     let transStretchMax = select(2.60, select(3.20, 3.35, lcTier == 3u), lcTier >= 2u);
     let heightCapM = select(34.0, select(48.0, 52.0, lcTier == 3u), lcTier >= 2u);
     let heightCapFrac = select(0.034, select(0.048, 0.052, lcTier == 3u), lcTier >= 2u);
+    var litGroups = 0u;
 
     for (var arc = 0; arc < 2; arc++) {
       let seg = select(ray.s0, ray.s1, arc == 1);
@@ -373,6 +374,7 @@ fn lcTraceCloudRay(
         var moment = 0.0;
         var meanRho = 0.0;
         var anyNearSurface = false;
+        let transEntry = trans;
         let canStride2 = !inFarShell && !isLimbRay && ds < 82.0;
         var j = 0;
 
@@ -442,7 +444,8 @@ fn lcTraceCloudRay(
           // shell contour rings, cavity horizontal combing, and night cloud-base fringe banding while
           // freeing loop-carried lighting VGPRs and removing warp divergence.
           let filtered = lcFootprint(s * pixelPitch, nominal);
-          let light = lcRadianceFast(dir * s, stepRho, filtered, -dir, sun, phases, extinction, trans, s, rimScale);
+          let light = lcRadianceFast(dir * s, stepRho, filtered, -dir, sun, phases, extinction, transEntry, s, rimScale, litGroups);
+          litGroups += 1u;
           /* CLOUD_DIAG_RADIANCE */
           let split = smoothstep(14000.0, 22000.0, s);
           let value = vec4f(light, 1.0) * groupWeight;

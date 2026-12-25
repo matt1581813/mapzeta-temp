@@ -73,12 +73,27 @@ test('VolumetricFroxelUniforms packs Float64 camera deltas, local ENU fog volume
   const p0: [number, number, number] = [rEq + 350, 0, 0];
   const cfg = readVolumetricFogConfiguration({
     enabled: true,
-    tyndallStrength: 1.4,
+    tyndall: {
+      strength: 1.4,
+      contrast: 1.5,
+      softness: 0.7,
+      spread: 0.45,
+      tint: [1.0, 0.9, 0.75],
+      heightScaleMetres: 2000,
+      rangeMetres: 40000,
+      midCloudOcclusion: 0.3,
+    },
     localVolumes: [
       {
         centerWC: [rEq + 450, 1200, 600],
         halfExtentsMetres: [900, 700, 180],
         density: 0.003,
+      },
+      {
+        centerWC: [rEq + 420, 1800, 0],
+        halfExtentsMetres: [1200, 1200, 140],
+        density: 0.0005,
+        softness: 0.9,
       },
     ],
   });
@@ -99,10 +114,25 @@ test('VolumetricFroxelUniforms packs Float64 camera deltas, local ENU fog volume
   assert.equal(uniforms.data.length, VOLUMETRIC_FROXEL_UNIFORM_FLOATS);
   assert.equal(uniforms.sampleData.length, VOLUMETRIC_FROXEL_SAMPLE_FLOATS);
   assert.equal(uniforms.data[35], 1.0); // cutFlag
-  assert.equal(uniforms.data[55], 1.0); // 1 active local volume
+  assert.ok(Math.abs(uniforms.data[52]! - 1.4) < 1e-5); // tyndall.strength
+  assert.equal(uniforms.data[55], 2.0); // 2 active local volumes
+  assert.ok(Math.abs(uniforms.data[92]! - 1.5) < 1e-5); // tyndall.contrast
+  assert.ok(Math.abs(uniforms.data[93]! - 0.7) < 1e-5); // tyndall.softness
+  assert.ok(Math.abs(uniforms.data[94]! - 0.45) < 1e-5); // tyndall.spread
+  assert.ok(Math.abs(uniforms.data[95]! - 0.3) < 1e-5); // tyndall.midCloudOcclusion
+  assert.ok(Math.abs(uniforms.data[96]! - 1 / 2000) < 1e-7); // 1/heightScaleMetres
+  assert.ok(Math.abs(uniforms.data[97]! - 1 / 40000) < 1e-8); // 1/rangeMetres
+  assert.ok(Math.abs(uniforms.data[100]! - 0.99) < 1e-5); // clamped tint.r <= 0.99
+  assert.ok(Math.abs(uniforms.data[101]! - 0.9) < 1e-5); // tint.g
+  assert.ok(Math.abs(uniforms.data[102]! - 0.75) < 1e-5); // tint.b
+  assert.equal(uniforms.data[103], 1.0); // customTintActive
   assert.ok(Math.abs(uniforms.data[VOLUMETRIC_FROXEL_HEADER_FLOATS + 0]! - 1200) < 1e-2);
   assert.ok(Math.abs(uniforms.data[VOLUMETRIC_FROXEL_HEADER_FLOATS + 1]! - 600) < 1e-2);
   assert.ok(Math.abs(uniforms.data[VOLUMETRIC_FROXEL_HEADER_FLOATS + 2]! - 100) < 1e-2);
+  // Dense auto-inferred volume (boxTau = 0.003 * 700 * 1.2 = 2.52 -> softness = 0 -> flag = 1.0)
+  assert.ok(Math.abs(uniforms.data[VOLUMETRIC_FROXEL_HEADER_FLOATS + 11]! - 1.0) < 1e-5);
+  // Explicit warm-veil volume (softness = 0.9 -> flag = 1.9)
+  assert.ok(Math.abs(uniforms.data[VOLUMETRIC_FROXEL_HEADER_FLOATS + 12 + 11]! - 1.9) < 1e-5);
   assert.equal(uniforms.sampleData[6], 1.0); // activeFlag
   uniforms.settleFrame(true);
 

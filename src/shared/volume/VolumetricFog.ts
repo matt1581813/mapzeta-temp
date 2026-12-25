@@ -24,6 +24,12 @@ export interface LocalFogVolumeOptions {
   readonly albedo?: AtmosphereVector3;
   /** Soft edge radial/vertical falloff fraction in [0.05, 1.0]; default 0.45. */
   readonly falloff?: number;
+  /**
+   * Optional mist softness / veil weight in [0, 1] (`0` = dense billowing valley cloud bank,
+   * `1` = lightweight ground-hugging sunlit warm-veil morning mist). When omitted, inferred
+   * continuously from the volume's optical depth (`density * min(east, north)`).
+   */
+  readonly softness?: number | undefined;
   /** Visibility toggle; default true. */
   readonly show?: boolean;
 }
@@ -35,7 +41,40 @@ export interface LocalFogVolumeConfiguration {
   readonly density: number;
   readonly albedo: readonly [number, number, number];
   readonly falloff: number;
+  readonly softness: number | undefined;
   readonly show: boolean;
+}
+
+/** Public options for 3D Froxel crepuscular / Tyndall god-ray beams under `volumetricFog.tyndall`. */
+export interface VolumetricTyndallOptions {
+  /** Crepuscular scattering strength multiplier [0..3]; default 1.0 (0 disables cloud-gap shafts). */
+  readonly strength?: number | undefined;
+  /** Beam-vs-shadow corridor contrast [0..2]; default 1.0 (higher = deeper dark lanes & crisper cuts). */
+  readonly contrast?: number | undefined;
+  /** Solar-disc penumbra edge softness [0.25..2.5]; default 1.0 (lower = sharper beams, higher = softer glow). */
+  readonly softness?: number | undefined;
+  /** Wide-angle diagonal crepuscular fan spread [0..1]; default 0.32 (0 = tight solar burst, 1 = broad fan). */
+  readonly spread?: number | undefined;
+  /** Optional explicit linear RGB single-scattering tint [0..1]^3; when omitted, automatically warms at sunset and stays cool silver at night. */
+  readonly tint?: AtmosphereVector3 | undefined;
+  /** Humid boundary-layer crepuscular aerosol height scale in metres [300..10000]; default 2400. */
+  readonly heightScaleMetres?: number | undefined;
+  /** Radial crepuscular attenuation range in metres [3000..80000]; default 36000. */
+  readonly rangeMetres?: number | undefined;
+  /** Stratified mid-level cloud (CM) shadow occlusion weight [0..1]; default 0.42. */
+  readonly midCloudOcclusion?: number | undefined;
+}
+
+/** Detached immutable Tyndall god-ray configuration stored on `VolumetricFogConfiguration`. */
+export interface VolumetricTyndallConfiguration {
+  readonly strength: number;
+  readonly contrast: number;
+  readonly softness: number;
+  readonly spread: number;
+  readonly tint: readonly [number, number, number] | undefined;
+  readonly heightScaleMetres: number;
+  readonly rangeMetres: number;
+  readonly midCloudOcclusion: number;
 }
 
 /** Public options for unified 3D Froxel crepuscular rays, global height fog, and local fog volumes. */
@@ -44,8 +83,10 @@ export interface VolumetricFogOptions {
   readonly enabled?: boolean;
   /** Resolution & temporal quality preset; default 'high'. */
   readonly quality?: VolumetricFogQuality;
-  /** Crepuscular / Tyndall god-ray scattering boost [0..3]; default 1.0. */
-  readonly tyndallStrength?: number;
+  /** Backward-compatible alias for `tyndall.strength` [0..3]; default 1.0 (`tyndall.strength` takes precedence when both are set). */
+  readonly tyndallStrength?: number | undefined;
+  /** Grouped crepuscular / Tyndall god-ray optics, contrast, penumbra softness, and spatial profile. */
+  readonly tyndall?: VolumetricTyndallOptions | undefined;
   /** Global exponential height-fog base extinction at `baseAltitudeMetres` in m^-1 [0..0.01]; default 0.000035. */
   readonly fogDensity?: number;
   /** Exponential height falloff scale in metres [50..20000]; default 1450. */
@@ -71,6 +112,7 @@ export interface VolumetricFogConfiguration {
   readonly enabled: boolean;
   readonly quality: VolumetricFogQuality;
   readonly tyndallStrength: number;
+  readonly tyndall: VolumetricTyndallConfiguration;
   readonly fogDensity: number;
   readonly heightFalloffMetres: number;
   readonly baseAltitudeMetres: number;
@@ -102,10 +144,22 @@ const EMPTY_LOCAL_VOLUMES: readonly LocalFogVolumeConfiguration[] = Object.freez
 const DEFAULT_ALBEDO: readonly [number, number, number] = Object.freeze([0.96, 0.97, 1.0]);
 const DEFAULT_LOCAL_ALBEDO: readonly [number, number, number] = Object.freeze([0.95, 0.96, 1.0]);
 
+export const defaultVolumetricTyndallConfiguration: VolumetricTyndallConfiguration = Object.freeze({
+  strength: 1.0,
+  contrast: 1.0,
+  softness: 1.0,
+  spread: 0.32,
+  tint: undefined,
+  heightScaleMetres: 2400,
+  rangeMetres: 36000,
+  midCloudOcclusion: 0.42,
+});
+
 export const defaultVolumetricFogConfiguration: VolumetricFogConfiguration = Object.freeze({
   enabled: false,
   quality: 'high',
-  tyndallStrength: 1.0,
+  tyndallStrength: defaultVolumetricTyndallConfiguration.strength,
+  tyndall: defaultVolumetricTyndallConfiguration,
   fogDensity: 0.000035,
   heightFalloffMetres: 1450,
   baseAltitudeMetres: 0,
@@ -121,6 +175,7 @@ const FOG_FIELDS = new Set([
   'enabled',
   'quality',
   'tyndallStrength',
+  'tyndall',
   'fogDensity',
   'heightFalloffMetres',
   'baseAltitudeMetres',
@@ -132,12 +187,24 @@ const FOG_FIELDS = new Set([
   'localVolumes',
 ]);
 
+const TYNDALL_FIELDS = new Set([
+  'strength',
+  'contrast',
+  'softness',
+  'spread',
+  'tint',
+  'heightScaleMetres',
+  'rangeMetres',
+  'midCloudOcclusion',
+]);
+
 const LOCAL_FIELDS = new Set([
   'centerWC',
   'halfExtentsMetres',
   'density',
   'albedo',
   'falloff',
+  'softness',
   'show',
 ]);
 
@@ -188,11 +255,71 @@ function readLocalVolume(value: unknown, index: number): LocalFogVolumeConfigura
     raw.falloff === undefined
       ? 0.45
       : readNumberRange(raw.falloff, `localVolumes[${index}].falloff`, 0.05, 1);
+  const softness =
+    raw.softness === undefined
+      ? undefined
+      : readNumberRange(raw.softness, `localVolumes[${index}].softness`, 0, 1);
   const show = raw.show === undefined ? true : raw.show;
   if (typeof show !== 'boolean') {
     throw new TypeError(`localVolumes[${index}].show must be boolean.`);
   }
-  return Object.freeze({ centerWC, halfExtentsMetres, density, albedo, falloff, show });
+  return Object.freeze({ centerWC, halfExtentsMetres, density, albedo, falloff, softness, show });
+}
+
+function readTyndallConfiguration(
+  value: unknown,
+  legacyStrength: number | undefined
+): VolumetricTyndallConfiguration {
+  if (value === undefined) {
+    if (legacyStrength === undefined || legacyStrength === defaultVolumetricTyndallConfiguration.strength) {
+      return defaultVolumetricTyndallConfiguration;
+    }
+    return Object.freeze({
+      ...defaultVolumetricTyndallConfiguration,
+      strength: legacyStrength,
+    });
+  }
+  const raw = captureResourceFields(value, TYNDALL_FIELDS, 'volumetricFog.tyndall');
+  const strength =
+    raw.strength !== undefined
+      ? readNumberRange(raw.strength, 'volumetricFog.tyndall.strength', 0, 3)
+      : legacyStrength ?? defaultVolumetricTyndallConfiguration.strength;
+  const contrast =
+    raw.contrast === undefined
+      ? defaultVolumetricTyndallConfiguration.contrast
+      : readNumberRange(raw.contrast, 'volumetricFog.tyndall.contrast', 0, 2);
+  const softness =
+    raw.softness === undefined
+      ? defaultVolumetricTyndallConfiguration.softness
+      : readNumberRange(raw.softness, 'volumetricFog.tyndall.softness', 0.25, 2.5);
+  const spread =
+    raw.spread === undefined
+      ? defaultVolumetricTyndallConfiguration.spread
+      : readNumberRange(raw.spread, 'volumetricFog.tyndall.spread', 0, 1);
+  const tint =
+    raw.tint === undefined ? undefined : readVec3(raw.tint, 'volumetricFog.tyndall.tint', 0, 1);
+  const heightScaleMetres =
+    raw.heightScaleMetres === undefined
+      ? defaultVolumetricTyndallConfiguration.heightScaleMetres
+      : readNumberRange(raw.heightScaleMetres, 'volumetricFog.tyndall.heightScaleMetres', 300, 10000);
+  const rangeMetres =
+    raw.rangeMetres === undefined
+      ? defaultVolumetricTyndallConfiguration.rangeMetres
+      : readNumberRange(raw.rangeMetres, 'volumetricFog.tyndall.rangeMetres', 3000, 80000);
+  const midCloudOcclusion =
+    raw.midCloudOcclusion === undefined
+      ? defaultVolumetricTyndallConfiguration.midCloudOcclusion
+      : readNumberRange(raw.midCloudOcclusion, 'volumetricFog.tyndall.midCloudOcclusion', 0, 1);
+  return Object.freeze({
+    strength,
+    contrast,
+    softness,
+    spread,
+    tint,
+    heightScaleMetres,
+    rangeMetres,
+    midCloudOcclusion,
+  });
 }
 
 /** Validate and normalize public `VolumetricFogOptions` into a detached immutable record. */
@@ -209,10 +336,12 @@ export function readVolumetricFogConfiguration(value: unknown): VolumetricFogCon
   if (typeof quality !== 'string' || !VALID_QUALITIES.has(quality as VolumetricFogQuality)) {
     throw new TypeError('volumetricFog.quality must be one of low, medium, high, ultra.');
   }
-  const tyndallStrength =
+  const legacyTyndallStrength =
     raw.tyndallStrength === undefined
-      ? defaultVolumetricFogConfiguration.tyndallStrength
+      ? undefined
       : readNumberRange(raw.tyndallStrength, 'volumetricFog.tyndallStrength', 0, 3);
+  const tyndall = readTyndallConfiguration(raw.tyndall, legacyTyndallStrength);
+  const tyndallStrength = tyndall.strength;
   const fogDensity =
     raw.fogDensity === undefined
       ? defaultVolumetricFogConfiguration.fogDensity
@@ -268,6 +397,7 @@ export function readVolumetricFogConfiguration(value: unknown): VolumetricFogCon
     enabled,
     quality: quality as VolumetricFogQuality,
     tyndallStrength,
+    tyndall,
     fogDensity,
     heightFalloffMetres,
     baseAltitudeMetres,
