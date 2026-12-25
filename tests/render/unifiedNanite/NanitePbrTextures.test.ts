@@ -43,9 +43,12 @@ import {
   decodeMzpgToRawClusters,
 } from '../../../src/resource/loaders/nanite/mzn/decodeMzpg.js';
 import { MznAssetStore } from '../../../src/resource/loaders/nanite/mzn/MznAssetStore.js';
+import { NativePageStore } from '../../../src/resource/loaders/nanite/NativePageStore.js';
+import { buildRefitResourceTopology } from '../../../src/render/features/virtualGeometry/unified/NaniteNodeBoundsRefitPass.js';
 import { MznPageStreamer } from '../../../src/render/features/virtualGeometry/unified/streaming/MznPageStreamer.js';
 import type { MznFetchPagesResult, MznOpenAssetResult } from '../../../src/shared/nanite/MznProtocol.js';
 import { readModelOptions } from '../../../src/shared/protocol/ModelProtocol.js';
+import { readNativeStreamRequest } from '../../../src/shared/nanite/NativeStream.js';
 import type { PreparedGltfPbrModel } from '../../../src/shared/data/GltfPbrAsset.js';
 import { GltfPbrModelRuntime } from '../../../src/render/features/model/GltfPbrModelRuntime.js';
 import {
@@ -3348,7 +3351,7 @@ test('MznAssetStore + MznPageStreamer perform OPFS/RAM cache-first, HTTP 206 Ran
   scene.setPageResidency(res, 0, rootHandle.clusterSlots);
   const inst = scene.addInstance(res, { modelMatrix: Matrix4.IDENTITY });
 
-  const unregister = streamer.registerMesh({
+  const streamHandle = streamer.registerMesh({
     modelId: 77,
     assetId: openRes.assetId,
     instanceId: inst.instanceId,
@@ -3377,6 +3380,7 @@ test('MznAssetStore + MznPageStreamer perform OPFS/RAM cache-first, HTTP 206 Ran
   const diagLoaded = streamer.inspectDiagnostics('pages', false);
   assert.equal(diagLoaded.residentPages, 3);
   assert.equal(diagLoaded.pageLoads, 2);
+  assert.equal(streamHandle.getResidentDetailPages().length, 2);
   assert.ok(rangeLog.length >= 1);
   assert.ok(reselectCount >= 1);
 
@@ -3417,11 +3421,351 @@ test('MznAssetStore + MznPageStreamer perform OPFS/RAM cache-first, HTTP 206 Ran
   assert.equal(directFetch.pages.length, 1);
   assert.equal(directFetch.cacheHitBytes > 0, true);
 
-  unregister();
+  streamHandle.unregister();
   assert.equal(pool.diagnostics.residentPages, 0);
   scene.removeInstance(inst);
   scene.unregisterResource(res);
   streamer.destroy();
   scene.destroy();
   pool.destroy();
+});
+
+test('MZN v1 BIM: ModelProtocol type:mzn, MznPageStreamer pre-publish gate & shared instances, MZDR refit topology, and NativePageStore fractureMznFeature', async (t) => {
+  // 1. ModelProtocol admission for first-class type: 'mzn'.
+  const parsedModel = readModelOptions({
+    type: 'mzn',
+    url: 'https://example.test/bim/china_zun_bottom.mzn.json',
+    mzn: { coalesceTargetBytes: 128 * 1024 },
+  });
+  assert.equal(parsedModel.configuration.type, 'mzn');
+  assert.equal(parsedModel.configuration.mzn?.coalesceTargetBytes, 128 * 1024);
+  assert.throws(
+    () => readModelOptions({ type: 'gltf', url: 'https://example.test/a.glb', mzn: {} }),
+    /type mzn/
+  );
+
+  // 2. NativeStream fractureMznFeature validator.
+  const validatedReq = readNativeStreamRequest({
+    action: 'fractureMznFeature',
+    assetId: 'mzn_1',
+    manifestUrl: 'https://example.test/bim/china_zun_bottom.mzn.json',
+    geometry: 3,
+    set: 0,
+    localId: 12,
+    translucent: true,
+    options: {
+      pattern: 'auto',
+      material: 'glass',
+      pieceCount: 8,
+      impulse: 6,
+      angularImpulse: 4,
+      gravity: 9.81,
+      allowSecondaryFracture: true,
+      maxFractureLevel: 2,
+    },
+  });
+  assert.equal(validatedReq.action, 'fractureMznFeature');
+
+  // 3. MznPageStreamer shared-instance demand + beforePublishPage pre-binding gate (0 ghost frames).
+  const mznDir = path.resolve(process.cwd(), '.tmp', '.build', 'mzn', 'fort8k');
+  const fortManifestPath = path.join(mznDir, 'fort8k.mzn.json');
+  if (fs.existsSync(fortManifestPath)) {
+    const fixture = await createNativeGeometryBackingFixture({
+      managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 128 },
+      maxBufferSize: 64 * 1024 * 1024,
+    });
+    t.after(fixture.close);
+
+    const pool = await NanitePagePool.create(fixture.backend, { maxBytes: 8 * 1024 * 1024, initialBanks: 1 });
+    const scene = NaniteSceneTable.create(fixture.backend, { maxBanks: pool.geometry.maxBanks });
+    const files = new Map<string, Buffer>();
+    for (const fname of fs.readdirSync(mznDir)) {
+      files.set(`https://example.test/mzn/fort8k/${fname}`, fs.readFileSync(path.join(mznDir, fname)));
+    }
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const data = files.get(url);
+      if (data === undefined) {
+        return new Response('not found', { status: 404 });
+      }
+      const range = (init?.headers as Record<string, string> | undefined)?.Range;
+      if (range !== undefined) {
+        const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        return new Response(new Uint8Array(data.subarray(start, end + 1)), {
+          status: 206,
+          headers: { 'content-range': `bytes ${start}-${end}/${data.byteLength}` },
+        });
+      }
+      return new Response(new Uint8Array(data), { status: 200 });
+    }) as typeof fetch;
+    t.after(() => {
+      globalThis.fetch = origFetch;
+    });
+
+    const store = new MznAssetStore();
+    t.after(() => store.clear());
+    const openRes = (await store.execute(
+      { action: 'openAsset', manifestUrl: 'https://example.test/mzn/fort8k/fort8k.mzn.json' },
+      undefined,
+      new AbortController().signal
+    )) as MznOpenAssetResult;
+    const parsedRoot = parseMznRootBin(openRes.rootBuffer, false);
+    const meshIdx = parsedRoot.meshes.findIndex((m) => m.localPageCount >= 2);
+    assert.ok(meshIdx >= 0);
+    const mesh = parsedRoot.meshes[meshIdx]!;
+    const dir = parsedRoot.directories[meshIdx]!;
+
+    // Verify MZDR buildRefitResourceTopology builds leaf jobs, bottom-up internal buckets, and root job.
+    const refitTopo = buildRefitResourceTopology({
+      resourceSlot: 0,
+      dynSlotBase: 16,
+      nodeBaseWord: 128,
+      leafMetaWords: new Uint32Array([0 | (2 << 20)]),
+      firstEdge: 0,
+      mznDirectory: dir,
+      rootsWordRel: 64,
+      rootCount: dir.rootCount,
+    });
+    assert.ok(refitTopo.leafJobs.length >= 4);
+    assert.ok(refitTopo.rootJob !== undefined);
+    assert.equal(refitTopo.rootJob![3], dir.rootCount);
+
+    let releaseGate!: (ok: boolean) => void;
+    let gateCalls = 0;
+    const mockResources = {
+      mzn(req: Parameters<MznAssetStore['execute']>[0], signal?: AbortSignal) {
+        const ac = new AbortController();
+        signal?.addEventListener('abort', () => ac.abort(), { once: true });
+        return {
+          id: 1,
+          promise: store.execute(req, undefined, ac.signal),
+          cancel() {
+            ac.abort();
+          },
+          setPriority() {},
+        };
+      },
+    } as unknown as ResourceClient;
+
+    const streamer = new MznPageStreamer({
+      resources: mockResources,
+      pool,
+      scene,
+      isClosed: () => false,
+      nextSubmissionSerial: () => 10,
+      recordPickSlots: () => {},
+      clearPickSlots: () => {},
+      markReselectAndFeedback: () => {},
+    });
+
+    const rootPage = openRes.rootPages.find((p) => p.meshIndex === meshIdx)!;
+    const rootKey = streamer.allocatePageKey();
+    const rootHandle = pool.installPrepackedPage(streamer.pageOwner, rootKey, rootPage)!;
+    const res = scene.registerMznResource(dir);
+    scene.setPageResidency(res, 0, rootHandle.clusterSlots);
+    const instA = scene.addInstance(res, { modelMatrix: Matrix4.IDENTITY });
+    const instB = scene.addInstance(res, { modelMatrix: Matrix4.IDENTITY });
+
+    const sh = streamer.registerMesh({
+      modelId: 88,
+      assetId: openRes.assetId,
+      instanceId: instA.instanceId,
+      meshIndex: meshIdx,
+      key: `mesh${meshIdx}`,
+      materialName: 'shared',
+      resource: res,
+      pages: parsedRoot.pageDirectory.slice(mesh.globalPageStart, mesh.globalPageStart + mesh.localPageCount),
+      rootPageKey: rootKey,
+      rootHandle,
+      cullMode: 0,
+      blend: false,
+      coalesceTargetBytes: 256 * 1024,
+      sourceTriangles: 5000,
+      rootTriangles: rootPage.totalTriangles,
+      levelCount: dir.levelCount,
+      needsBeforePublish: () => true,
+      beforePublishPage: () => {
+        gateCalls++;
+        return new Promise<boolean>((resolve) => {
+          releaseGate = resolve;
+        });
+      },
+    });
+    sh.attachInstance(instB.instanceId);
+
+    // Demand via secondary instance instB -> must trigger streaming and pause before setPageResidency!
+    streamer.recordPageDemand(instB.instanceId, 1, true, false, 9999);
+    streamer.applyFeedback(10);
+    await new Promise<void>((r) => setTimeout(r, 30));
+    streamer.drainPendingInstalls();
+
+    assert.equal(gateCalls, 1, 'beforePublishPage gate must run for styled/exploded pages');
+    assert.equal(
+      sh.getResidentDetailPages().length,
+      0,
+      'Page must NOT be published into scene residency until beforePublishPage resolves'
+    );
+    releaseGate(true);
+    await new Promise<void>((r) => setTimeout(r, 10));
+    assert.equal(
+      sh.getResidentDetailPages().length,
+      1,
+      'Page must publish immediately once beforePublishPage resolves true'
+    );
+
+    sh.unregister();
+    scene.removeInstance(instA);
+    scene.removeInstance(instB);
+    scene.unregisterResource(res);
+    streamer.destroy();
+    scene.destroy();
+    pool.destroy();
+  }
+
+  // 4. Real Rust-packed China Zun BIM MZN v1 + MZFT v3 + MZFB v1 end-to-end read, refit, & fracture test!
+  const bimDir = path.resolve(process.cwd(), '.tmp', '.build', 'mzn_bim', 'china_zun', 'bottom');
+  const bimManifestPath = path.join(bimDir, 'china_zun_bottom.mzn.json');
+  if (fs.existsSync(bimManifestPath)) {
+    const bimFiles = new Map<string, Buffer>();
+    for (const fname of fs.readdirSync(bimDir)) {
+      bimFiles.set(`https://example.test/bim/bottom/${fname}`, fs.readFileSync(path.join(bimDir, fname)));
+    }
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const data = bimFiles.get(url);
+      if (data === undefined) {
+        return new Response('not found', { status: 404 });
+      }
+      const range = (init?.headers as Record<string, string> | undefined)?.Range;
+      if (range !== undefined) {
+        const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        return new Response(new Uint8Array(data.subarray(start, end + 1)), {
+          status: 206,
+          headers: { 'content-range': `bytes ${start}-${end}/${data.byteLength}` },
+        });
+      }
+      return new Response(new Uint8Array(data), { status: 200 });
+    }) as typeof fetch;
+    t.after(() => {
+      globalThis.fetch = origFetch;
+    });
+
+    const mznStore = new MznAssetStore();
+    const nativePages = new NativePageStore({ mznStore });
+    t.after(() => {
+      nativePages.destroy();
+      mznStore.clear();
+    });
+
+    const signal = new AbortController().signal;
+    const openRes = (await mznStore.execute(
+      { action: 'openAsset', manifestUrl: 'https://example.test/bim/bottom/china_zun_bottom.mzn.json' },
+      undefined,
+      signal
+    )) as MznOpenAssetResult;
+    assert.ok(openRes.manifest.featureSidecar !== undefined, 'BIM MZN must carry MZFT v3 featureSidecar');
+    const fsMeta = openRes.manifest.featureSidecar!;
+    const featureDesc = {
+      token: 'test-bim-token',
+      url: new URL(fsMeta.uri, 'https://example.test/bim/bottom/china_zun_bottom.mzn.json').href,
+      total: fsMeta.totalBytes,
+      length: fsMeta.directoryBytes,
+    };
+
+    const boundsReply = await nativePages.execute({ action: 'readFeatureBounds', ...featureDesc }, signal);
+    assert.equal(boundsReply.kind, 'featureBounds');
+    assert.equal(boundsReply.bounds.hasFeatureBounds, true);
+    assert.equal(boundsReply.bounds.hasNodeBounds, true);
+    assert.equal(boundsReply.bounds.hasNodeRefit, true);
+    assert.ok(boundsReply.bounds.featureCount > 1000, 'China Zun bottom must expose thousands of features');
+
+    // Pick a real multi-cluster BIM feature and run end-to-end fractureMznFeature!
+    const parsedRoot = parseMznRootBin(openRes.rootBuffer, false);
+    const refitEntry = boundsReply.bounds.refitGeoms!.find((g) => g.leafCount > 0)!;
+    assert.ok(refitEntry !== undefined);
+    const refitMeshDir = parsedRoot.directories[refitEntry.geometry]!;
+    const refitTopo = buildRefitResourceTopology({
+      resourceSlot: 0,
+      dynSlotBase: 0,
+      nodeBaseWord: 0,
+      leafMetaWords: boundsReply.bounds.refitLeafMetaWords!.subarray(
+        refitEntry.firstLeaf,
+        refitEntry.firstLeaf + refitEntry.leafCount
+      ),
+      firstEdge: refitEntry.firstEdge,
+      mznDirectory: refitMeshDir,
+      rootsWordRel: 0,
+      rootCount: refitMeshDir.rootCount,
+    });
+    assert.ok(refitTopo.leafJobs.length > 0);
+
+    // Resolve first feature and fracture it through NativePageStore -> MznFeatureExtractor -> PrimitiveFracturer!
+    const pickReply = await nativePages.execute(
+      {
+        action: 'pickFeature',
+        ...featureDesc,
+        component: 0,
+        geometry: parsedRoot.instances[0]!.meshIndex,
+        page: 0,
+        cluster: 0,
+        triangle: 0,
+        vertex: 0,
+      },
+      signal
+    );
+    assert.equal(pickReply.kind, 'feature');
+    assert.ok(
+      pickReply.identity.featureId !== undefined || pickReply.identity.sourcePrimitive !== undefined,
+      'pickFeature on China Zun MZN must resolve a real BIM identity'
+    );
+
+    const resolveQuery =
+      pickReply.identity.featureId !== undefined
+        ? { kind: 'feature' as const, featureId: pickReply.identity.featureId }
+        : { kind: 'primitive' as const, sourcePrimitive: pickReply.identity.sourcePrimitive! };
+    const targetsReply = await nativePages.execute(
+      { action: 'resolveFeatureTargets', ...featureDesc, queries: [resolveQuery] },
+      signal
+    );
+    assert.equal(targetsReply.kind, 'featureTargets');
+    const match = targetsReply.results[0]?.matches[0];
+    assert.ok(match !== undefined);
+
+    const fracReply = await nativePages.execute(
+      {
+        action: 'fractureMznFeature',
+        assetId: openRes.assetId,
+        manifestUrl: 'https://example.test/bim/bottom/china_zun_bottom.mzn.json',
+        feature: featureDesc,
+        geometry: parsedRoot.instances[0]!.meshIndex,
+        set: match.set,
+        localId: match.localId,
+        translucent: false,
+        options: {
+          pattern: 'auto',
+          material: 'concrete',
+          pieceCount: 6,
+          impulse: 5,
+          angularImpulse: 4,
+          gravity: 9.81,
+          allowSecondaryFracture: true,
+          maxFractureLevel: 2,
+        },
+      },
+      signal
+    );
+    assert.equal(fracReply.kind, 'fracturePackage');
+    assert.ok(fracReply.package.pieceCount >= 2, 'fractureMznFeature must slice real BIM mesh into pieces');
+    assert.ok(
+      fracReply.package.indices.length >= 6,
+      'fractureMznFeature must emit non-empty shard triangles'
+    );
+    assert.ok(fracReply.package.positions.length >= 9);
+  }
 });

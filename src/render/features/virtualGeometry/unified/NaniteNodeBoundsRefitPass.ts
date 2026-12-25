@@ -1,4 +1,9 @@
 import type { NativeLodDirectory } from '../../../../shared/nanite/NativeLodDirectory.js';
+import {
+  MZDR_NODE_FLAG_INTERNAL,
+  MZDR_NODE_FLAG_LEAF,
+  type MznMeshDirectoryView,
+} from '../../../../shared/nanite/MznFormat.js';
 import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
 import type { ManagedBufferBacking } from '../../../gpu/buffers/GpuBufferManager.js';
 import type { BindGroupLayoutRecord } from '../../../gpu/shaders/BindGroupLayoutCache.js';
@@ -21,7 +26,8 @@ export interface NaniteRefitResourceRegistration {
   readonly nodeBaseWord: number;
   readonly leafMetaWords: Uint32Array;
   readonly firstEdge: number;
-  readonly directory: NativeLodDirectory;
+  readonly directory?: NativeLodDirectory | undefined;
+  readonly mznDirectory?: MznMeshDirectoryView | undefined;
   readonly rootsWordRel?: number | undefined;
   readonly rootCount?: number | undefined;
 }
@@ -77,11 +83,14 @@ export interface TileRefitHostState {
 }
 
 export function buildRefitResourceTopology(reg: NaniteRefitResourceRegistration): StoredRefitResource {
+  const mznDir = reg.mznDirectory;
   const hWords =
-    reg.directory.hierarchy instanceof Uint32Array
-      ? reg.directory.hierarchy
-      : new Uint32Array(reg.directory.hierarchy);
-  const nodeCount = Math.floor(hWords.length / 60);
+    mznDir !== undefined
+      ? undefined
+      : reg.directory!.hierarchy instanceof Uint32Array
+        ? reg.directory!.hierarchy
+        : new Uint32Array(reg.directory!.hierarchy);
+  const nodeCount = mznDir !== undefined ? mznDir.nodeCount : Math.floor(hWords!.length / 60);
   const childCount = nodeCount * 4;
   const coveredLeaves = new Uint8Array(childCount);
 
@@ -93,18 +102,28 @@ export function buildRefitResourceTopology(reg: NaniteRefitResourceRegistration)
       coveredLeaves[slot] = 1;
     }
   }
-  for (let n = 0; n < nodeCount; n++) {
-    const base = n * 60;
-    for (let ch = 0; ch < 4; ch++) {
-      const rangeVal = hWords[base + 48 + ch * 3]!;
-      if (rangeVal === 0xffffffff) {
-        continue;
+  if (mznDir !== undefined) {
+    const mw = mznDir.nodeWords;
+    for (let slot = 0; slot < childCount; slot++) {
+      const flags = mw[slot * 16 + 12]!;
+      if ((flags & MZDR_NODE_FLAG_LEAF) !== 0 && coveredLeaves[slot] === 0) {
+        extraFallbackSlots.push(slot);
       }
-      const countVal = (hWords[base + 48 + ch * 3 + 1]! >>> 16) & 0x1ff;
-      if (rangeVal !== 0 || countVal !== 0) {
-        const slot = n * 4 + ch;
-        if (coveredLeaves[slot] === 0) {
-          extraFallbackSlots.push(slot);
+    }
+  } else {
+    for (let n = 0; n < nodeCount; n++) {
+      const base = n * 60;
+      for (let ch = 0; ch < 4; ch++) {
+        const rangeVal = hWords![base + 48 + ch * 3]!;
+        if (rangeVal === 0xffffffff) {
+          continue;
+        }
+        const countVal = (hWords![base + 48 + ch * 3 + 1]! >>> 16) & 0x1ff;
+        if (rangeVal !== 0 || countVal !== 0) {
+          const slot = n * 4 + ch;
+          if (coveredLeaves[slot] === 0) {
+            extraFallbackSlots.push(slot);
+          }
         }
       }
     }
@@ -143,13 +162,27 @@ export function buildRefitResourceTopology(reg: NaniteRefitResourceRegistration)
     }
     nodeHeight[nodeId] = 0; // cycle guard
     let maxH = 0;
-    const base = nodeId * 60;
-    for (let ch = 0; ch < 4; ch++) {
-      if (hWords[base + 48 + ch * 3] === 0xffffffff) {
-        const childNode = hWords[base + 35 + ch * 4]!;
-        const chH = 1 + slotHeight(childNode);
-        if (chH > maxH) {
-          maxH = chH;
+    if (mznDir !== undefined) {
+      const mw = mznDir.nodeWords;
+      for (let ch = 0; ch < 4; ch++) {
+        const src = (nodeId * 4 + ch) * 16;
+        if ((mw[src + 12]! & MZDR_NODE_FLAG_INTERNAL) !== 0) {
+          const childNode = mw[src + 13]!;
+          const chH = 1 + slotHeight(childNode);
+          if (chH > maxH) {
+            maxH = chH;
+          }
+        }
+      }
+    } else {
+      const base = nodeId * 60;
+      for (let ch = 0; ch < 4; ch++) {
+        if (hWords![base + 48 + ch * 3] === 0xffffffff) {
+          const childNode = hWords![base + 35 + ch * 4]!;
+          const chH = 1 + slotHeight(childNode);
+          if (chH > maxH) {
+            maxH = chH;
+          }
         }
       }
     }
@@ -157,28 +190,56 @@ export function buildRefitResourceTopology(reg: NaniteRefitResourceRegistration)
     return maxH;
   };
   const buckets: number[][] = [];
-  for (let n = 0; n < nodeCount; n++) {
-    const base = n * 60;
-    for (let ch = 0; ch < 4; ch++) {
-      if (hWords[base + 48 + ch * 3] === 0xffffffff) {
-        const childNode = hWords[base + 35 + ch * 4]!;
-        if (childNode < nodeCount) {
-          const cBase = childNode * 60;
-          let validMask = 0;
-          for (let gch = 0; gch < 4; gch++) {
-            const cRange = hWords[cBase + 48 + gch * 3]!;
-            const cCount = (hWords[cBase + 48 + gch * 3 + 1]! >>> 16) & 0x1ff;
-            if (cRange === 0xffffffff || cRange !== 0 || cCount !== 0) {
-              validMask |= 1 << gch;
+  if (mznDir !== undefined) {
+    const mw = mznDir.nodeWords;
+    for (let n = 0; n < nodeCount; n++) {
+      for (let ch = 0; ch < 4; ch++) {
+        const src = (n * 4 + ch) * 16;
+        if ((mw[src + 12]! & MZDR_NODE_FLAG_INTERNAL) !== 0) {
+          const childNode = mw[src + 13]!;
+          if (childNode < nodeCount) {
+            let validMask = 0;
+            for (let gch = 0; gch < 4; gch++) {
+              const gFlags = mw[(childNode * 4 + gch) * 16 + 12]!;
+              if ((gFlags & (MZDR_NODE_FLAG_INTERNAL | MZDR_NODE_FLAG_LEAF)) !== 0) {
+                validMask |= 1 << gch;
+              }
             }
+            const h = slotHeight(childNode);
+            while (buckets.length <= h) {
+              buckets.push([]);
+            }
+            const packedChildBase =
+              (((reg.dynSlotBase + childNode * 4) & 0x0fffffff) | ((validMask & 0xf) << 28)) >>> 0;
+            buckets[h]!.push((reg.dynSlotBase + n * 4 + ch) >>> 0, packedChildBase);
           }
-          const h = slotHeight(childNode);
-          while (buckets.length <= h) {
-            buckets.push([]);
+        }
+      }
+    }
+  } else {
+    for (let n = 0; n < nodeCount; n++) {
+      const base = n * 60;
+      for (let ch = 0; ch < 4; ch++) {
+        if (hWords![base + 48 + ch * 3] === 0xffffffff) {
+          const childNode = hWords![base + 35 + ch * 4]!;
+          if (childNode < nodeCount) {
+            const cBase = childNode * 60;
+            let validMask = 0;
+            for (let gch = 0; gch < 4; gch++) {
+              const cRange = hWords![cBase + 48 + gch * 3]!;
+              const cCount = (hWords![cBase + 48 + gch * 3 + 1]! >>> 16) & 0x1ff;
+              if (cRange === 0xffffffff || cRange !== 0 || cCount !== 0) {
+                validMask |= 1 << gch;
+              }
+            }
+            const h = slotHeight(childNode);
+            while (buckets.length <= h) {
+              buckets.push([]);
+            }
+            const packedChildBase =
+              (((reg.dynSlotBase + childNode * 4) & 0x0fffffff) | ((validMask & 0xf) << 28)) >>> 0;
+            buckets[h]!.push((reg.dynSlotBase + n * 4 + ch) >>> 0, packedChildBase);
           }
-          const packedChildBase =
-            (((reg.dynSlotBase + childNode * 4) & 0x0fffffff) | ((validMask & 0xf) << 28)) >>> 0;
-          buckets[h]!.push((reg.dynSlotBase + n * 4 + ch) >>> 0, packedChildBase);
         }
       }
     }
@@ -229,7 +290,11 @@ export class NaniteNodeBoundsRefitPass {
 
   constructor(
     private readonly _backend: WebGPUBackend,
-    private readonly _alloc: (label: string, size: number, usage: GPUBufferUsageFlags) => ManagedBufferBacking,
+    private readonly _alloc: (
+      label: string,
+      size: number,
+      usage: GPUBufferUsageFlags
+    ) => ManagedBufferBacking,
     private readonly _queueRelease: (backing: ManagedBufferBacking) => void
   ) {}
 
@@ -250,7 +315,12 @@ export class NaniteNodeBoundsRefitPass {
         { binding: 6, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
       ],
     });
-    const refitPl = await b.pipelineLayouts.getOrCreate([this._refitLayout, emptyLayout, emptyLayout, emptyLayout]);
+    const refitPl = await b.pipelineLayouts.getOrCreate([
+      this._refitLayout,
+      emptyLayout,
+      emptyLayout,
+      emptyLayout,
+    ]);
     this._refitModule = await b.shaderCompiler.acquireModule({
       source: await createShaderSource({
         id: 'naniteFeatureTransform.nodeBoundsRefit',

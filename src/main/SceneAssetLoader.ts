@@ -4,7 +4,7 @@ import type { TilesetAssetOptions } from '../shared/assets/TilesetAsset.js';
 import type { ModelOptions } from '../shared/protocol/ModelProtocol.js';
 import type { ModelHandle } from './ModelHandle.js';
 
-export type NaniteAssetOptions = ModelOptions & { readonly type: 'nanite' | 'mztt' };
+export type NaniteAssetOptions = ModelOptions & { readonly type: 'nanite' | 'mzn' };
 
 /** Main-thread group identity. Demand, queues, and GPU ownership stay in the Scene Worker. */
 export class SceneAssetLoader {
@@ -15,8 +15,8 @@ export class SceneAssetLoader {
   ) {}
 
   async add(options: NaniteAssetOptions | GltfAssetOptions | TilesetAssetOptions): Promise<ModelHandle> {
-    if (options?.type !== 'mztt' && options?.type !== 'nanite') {
-      throw new TypeError('The grouped asset loader currently accepts only Nanite manifests and MZTT tiles.');
+    if (options?.type !== 'mzn' && options?.type !== 'nanite') {
+      throw new TypeError('The grouped asset loader currently accepts only Nanite/MZN assets.');
     }
     return this._addModel(options, this._group);
   }

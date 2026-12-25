@@ -59,7 +59,6 @@ import type { ModelViewUniforms } from './ModelViewUniforms.js';
 import type { SurfaceColorFormat } from '../../pipeline/contracts/SurfaceColor.js';
 import type { FrameView } from '../../pipeline/contracts/FrameView.js';
 import type { TemporalGeometry } from '../temporalReconstruction/TemporalGeometry.js';
-import { NaniteLoaderGroup } from '../../resources/NaniteLoaderGroup.js';
 import { defaultAssetLoaderGroup, type AssetLoaderGroup } from '../../../shared/assets/AssetLoaderOptions.js';
 import type { NaniteUnifiedRuntime } from '../virtualGeometry/unified/NaniteUnifiedRuntime.js';
 import type { GltfPbrModelRuntime } from './GltfPbrModelRuntime.js';
@@ -67,7 +66,6 @@ import {
   createModelSnapshot,
   type GltfPbrInstance,
   type ModelInstance,
-  type MzttInstance,
   type NanitePbrInstance,
 } from './ModelCollectionTypes.js';
 import { ModelLoaderCoordinator } from './ModelLoaderCoordinator.js';
@@ -120,14 +118,12 @@ export class ModelCollection implements SceneGeometryWork {
     );
   }
   private readonly _oitDraws: IndexedDraw[] = [];
-  private readonly _loaders = new Map<number, NaniteLoaderGroup>();
   private readonly _backend: WebGPUBackend;
   private readonly _resources: ResourceClient;
   private readonly _sources: ModelSourceLoader;
   private readonly _notify: (snapshot: ModelSnapshot) => void;
   private readonly _instances = new Map<number, ModelInstance>();
   private readonly _commands: IndexedDraw[] = [];
-  private readonly _mzttGlassFrame: IndexedDraw[] = [];
   private _programPromise: Promise<StaticModelProgram> | undefined;
   private _program: StaticModelProgram | undefined;
   private _colorFormat: SurfaceColorFormat = 'presentation';
@@ -206,7 +202,6 @@ export class ModelCollection implements SceneGeometryWork {
       sources: this._sources,
       cache,
       instances: this._instances,
-      loaders: this._loaders,
       gltfStyles: this._gltfStyles,
       get gltfTransformPass() {
         return self._gltfTransformPass;
@@ -306,7 +301,6 @@ export class ModelCollection implements SceneGeometryWork {
       computeExplodeFrame: () => this._computeExplodeFrame(),
       refreshExplodeFrame: () => this._refreshExplodeFrame(),
       syncUnifiedCustomProgram: (runtime) => this._syncUnifiedCustomProgram(runtime),
-      syncResidencyDynamicBounds: () => this._syncResidencyDynamicBounds(),
       replayPendingStyleOps: (entry) => this._replayPendingStyleOps(entry),
       syncGltfTransforms: (entry, updateManual) => this._syncGltfTransforms(entry, updateManual),
     });
@@ -335,11 +329,6 @@ export class ModelCollection implements SceneGeometryWork {
         work.push(this._gltfPbrRuntime.prepareColorFormat(targetFmt, true));
       }
     }
-    for (const entry of this._instances.values()) {
-      for (const primitive of entry.mztt?.residency?.resident?.glass ?? []) {
-        work.push(primitive.prepareColorFormat(format));
-      }
-    }
     await Promise.all(work);
     if (this._closed) {
       throw new Error('Model collection was destroyed during color preparation.');
@@ -355,9 +344,6 @@ export class ModelCollection implements SceneGeometryWork {
     this._colorScale = scale;
     this._unified?.setColorScale(scale);
     for (const entry of this._instances.values()) {
-      for (const primitive of entry.mztt?.residency?.resident?.glass ?? []) {
-        primitive.adoptColorFormat(format, scale);
-      }
       for (const draw of entry.draws) {
         draw.command.pipeline = this._program!.pipeline(draw.data.doubleSided, draw.mirrored, format);
         for (const temporal of draw.temporals.values()) {
@@ -401,17 +387,6 @@ export class ModelCollection implements SceneGeometryWork {
           for (const draw of entry.draws) {
             await this._loader.prepareTemporalDraw(draw, geometry);
           }
-          const model = entry.mztt?.residency;
-          const tile = model?.resident;
-          if (tile !== undefined && tile.glass !== undefined && tile.glass.length > 0) {
-            try {
-              await this._loader.prepareMzttTemporal(tile.glass, geometry);
-            } catch (error) {
-              if (model?.resident === tile && this._temporalOwners.has(geometry)) {
-                throw error;
-              }
-            }
-          }
         }
       } while (revision !== this._drawsRevision);
       if (this._closed) {
@@ -430,9 +405,6 @@ export class ModelCollection implements SceneGeometryWork {
   adoptTemporal(geometry: TemporalGeometry | undefined): void {
     this._temporal = geometry;
     for (const entry of this._instances.values()) {
-      for (const primitive of entry.mztt?.residency?.resident?.glass ?? []) {
-        primitive.adoptTemporal(geometry);
-      }
       for (const draw of entry.draws) {
         draw.command.temporal = geometry === undefined ? undefined : draw.temporals.get(geometry)!.record;
       }
@@ -449,9 +421,6 @@ export class ModelCollection implements SceneGeometryWork {
       this.adoptTemporal(undefined);
     }
     for (const entry of this._instances.values()) {
-      for (const primitive of entry.mztt?.residency?.resident?.glass ?? []) {
-        primitive.releaseTemporal(geometry);
-      }
       for (const draw of entry.draws) {
         const pending = draw.temporals.get(geometry);
         if (pending?.record !== undefined) {
@@ -483,22 +452,14 @@ export class ModelCollection implements SceneGeometryWork {
       throw new Error('Model instance capacity is full.');
     }
     if (configuration.type === 'nanite') {
-      throw new TypeError('Legacy manifest model type "nanite" has been retired; use "mztt".');
+      throw new TypeError('Legacy manifest model type "nanite" has been retired; use "mzn".');
     }
-    const mztt: MzttInstance | undefined =
-      configuration.type === 'mztt' ? { controller: new AbortController() } : undefined;
     const nanitePbr: NanitePbrInstance | undefined =
-      configuration.type === 'nanitePbr' ? { controller: new AbortController() } : undefined;
+      configuration.type === 'nanitePbr' || configuration.type === 'mzn'
+        ? { controller: new AbortController() }
+        : undefined;
     const gltfPbr: GltfPbrInstance | undefined =
       configuration.type === 'gltfPbr' ? { controller: new AbortController() } : undefined;
-    if (mztt !== undefined) {
-      let loader = this._loaders.get(group.id);
-      if (!loader) {
-        loader = new NaniteLoaderGroup(this._backend, this._resources, group.readSlots);
-        this._loaders.set(group.id, loader);
-      }
-      loader.members++;
-    }
     const entry: ModelInstance = {
       id,
       loaderId: group.id,
@@ -514,15 +475,12 @@ export class ModelCollection implements SceneGeometryWork {
       viewUniforms: undefined,
       viewSlots: [],
       bounds: undefined,
-      mztt,
       ...(nanitePbr === undefined ? {} : { nanitePbr }),
       ...(gltfPbr === undefined ? {} : { gltfPbr }),
     };
     this._instances.set(id, entry);
     const snapshot = createModelSnapshot(entry);
-    if (mztt !== undefined) {
-      mztt.work = this._loader.loadMztt(entry, mztt);
-    } else if (nanitePbr !== undefined) {
+    if (nanitePbr !== undefined) {
       nanitePbr.work = this._loader.loadNanitePbr(entry, nanitePbr);
     } else if (gltfPbr !== undefined) {
       gltfPbr.work = this._loader.loadGltfPbr(entry, gltfPbr);
@@ -554,21 +512,10 @@ export class ModelCollection implements SceneGeometryWork {
     }
     if (entry.nanitePbr !== undefined) {
       if (patch.modelMatrix !== undefined || patch.scale !== undefined) {
-        throw new TypeError('Nanite PBR placement and scale are set when adding the model.');
+        throw new TypeError('Nanite placement and scale are set when adding the model.');
       }
       if (patch.show !== undefined) {
         entry.nanitePbr.mounted?.setVisible(next.show);
-      }
-      entry.configuration = next;
-      entry.revision++;
-      return createModelSnapshot(entry);
-    }
-    if (entry.mztt !== undefined) {
-      if (patch.modelMatrix !== undefined || patch.scale !== undefined) {
-        throw new TypeError('Nanite placement and scale are set when adding the model.');
-      }
-      if (!next.show) {
-        entry.mztt.residency?.hide();
       }
       entry.configuration = next;
       entry.revision++;
@@ -614,11 +561,7 @@ export class ModelCollection implements SceneGeometryWork {
     entry.current?.cancel();
     entry.current = undefined;
     this._instances.delete(id);
-    if (entry.mztt !== undefined) {
-      this._commands.length = 0;
-      this._drawsRevision++;
-      await this._loader.retireMztt(entry.mztt).finally(() => this._loader.releaseLoader(entry.loaderId));
-    } else if (entry.nanitePbr !== undefined) {
+    if (entry.nanitePbr !== undefined) {
       this._commands.length = 0;
       this._drawsRevision++;
       await this._loader.retireNanitePbr(entry.nanitePbr);
@@ -649,7 +592,6 @@ export class ModelCollection implements SceneGeometryWork {
     let primitiveCount = 0;
     this._viewUniforms?.prepareFrame(view);
     this._commands.length = 0;
-    this._mzttGlassFrame.length = 0;
     this._gltfOutlineDraws.length = 0;
     this._oitActive = false;
     this._oitDraws.length = 0;
@@ -663,16 +605,6 @@ export class ModelCollection implements SceneGeometryWork {
         continue;
       }
       if (entry.gltfPbr !== undefined) {
-        continue;
-      }
-      if (entry.mztt?.residency !== undefined) {
-        const residency = entry.mztt.residency;
-        for (const draw of residency.prepareFrame(camera, view, this._mzttGlassFrame)) {
-          this._commands.push(draw);
-        }
-        if (residency.frameResident?.unified) {
-          this._unifiedActive = true;
-        }
         continue;
       }
       const gltfTransformed = this._gltfTransformPass?.hasModel(entry.id) === true;
@@ -763,9 +695,6 @@ export class ModelCollection implements SceneGeometryWork {
     if (primitiveCount <= 1) {
       this.primitiveOccluder = undefined;
     }
-    for (const draw of this._mzttGlassFrame) {
-      this._commands.push(draw);
-    }
     if (this._oitActive) {
       this._oitIdleFrames = 0;
       let write = 0;
@@ -798,10 +727,6 @@ export class ModelCollection implements SceneGeometryWork {
     for (const entry of this._instances.values()) {
       if (entry.status !== 'ready' || !entry.configuration.show) {
         continue;
-      }
-      const tile = entry.mztt?.residency?.frameResident;
-      if (tile) {
-        tile.pickIndexed?.(pick, submitted, entry.mztt!.pick!);
       }
       for (const draw of entry.draws) {
         const data = draw.data;
@@ -1053,12 +978,6 @@ export class ModelCollection implements SceneGeometryWork {
     this._gpuShatterPass?.settle(submitted);
     this._destruction.settle(submitted);
     this._destructionFrameView = undefined;
-    if (submitted) {
-      for (const loader of this._loaders.values()) {
-        loader.notifyFrameSubmitted();
-      }
-    }
-    this._mzttGlassFrame.length = 0;
   }
 
   /** Configure scene-wide GPU explode effect across both unified Nanite tiles and ordinary static glTF models. */
@@ -1068,7 +987,6 @@ export class ModelCollection implements SceneGeometryWork {
     }
     this._explodeOptions = options;
     this._computeExplodeFrame();
-    this._syncResidencyDynamicBounds();
     if (this._unified !== undefined) {
       await this._unified.setExplodeEffect(
         options,
@@ -1078,7 +996,7 @@ export class ModelCollection implements SceneGeometryWork {
       );
     }
     for (const entry of Array.from(this._instances.values())) {
-      if (entry.mztt !== undefined || entry.status !== 'ready') {
+      if (this._isUnifiedNanite(entry) || entry.gltfPbr !== undefined || entry.status !== 'ready') {
         continue;
       }
       await this._syncGltfTransforms(entry, false);
@@ -1108,7 +1026,7 @@ export class ModelCollection implements SceneGeometryWork {
     let compiledUnified: NaniteUnifiedRuntime | undefined;
     let gltfPass: GltfFeatureTransformPass | undefined;
     const hasReadyGltf = Array.from(this._instances.values()).some(
-      (e) => e.mztt === undefined && e.status === 'ready'
+      (e) => !this._isUnifiedNanite(e) && e.gltfPbr === undefined && e.status === 'ready'
     );
     try {
       if (this._unified !== undefined) {
@@ -1135,7 +1053,6 @@ export class ModelCollection implements SceneGeometryWork {
     this._customProgramOptions = options;
     this._unifiedAppliedRuntime = compiledUnified;
     this._unifiedAppliedProgramId = compiledUnified !== undefined ? programId : 0;
-    this._syncResidencyDynamicBounds();
     const wantsGpuShatter =
       options.mode === 'stateful' &&
       options.uniformLayout.byteLength >= MASS_DESTRUCTION_UNIFORM_BYTES &&
@@ -1155,7 +1072,7 @@ export class ModelCollection implements SceneGeometryWork {
       await this._syncUnifiedCustomProgram(this._unified);
     }
     for (const entry of Array.from(this._instances.values())) {
-      if (entry.mztt !== undefined || entry.status !== 'ready') {
+      if (this._isUnifiedNanite(entry) || entry.gltfPbr !== undefined || entry.status !== 'ready') {
         continue;
       }
       this._gltfStyleMutated = true;
@@ -1190,7 +1107,6 @@ export class ModelCollection implements SceneGeometryWork {
     });
     this._customProgramOptions = nextOptions;
     this._computeExplodeFrame(nextOptions);
-    this._syncResidencyDynamicBounds();
     if (this._unifiedProgramApplying !== undefined) {
       await this._unifiedProgramApplying.catch(() => undefined);
       if (this._closed || this._customProgramId !== programId) {
@@ -1209,7 +1125,7 @@ export class ModelCollection implements SceneGeometryWork {
     }
     if (patch.enabled !== undefined) {
       for (const entry of Array.from(this._instances.values())) {
-        if (entry.mztt !== undefined || entry.status !== 'ready') {
+        if (this._isUnifiedNanite(entry) || entry.gltfPbr !== undefined || entry.status !== 'ready') {
           continue;
         }
         await this._syncGltfTransforms(entry, false);
@@ -1230,7 +1146,6 @@ export class ModelCollection implements SceneGeometryWork {
     this._unified?.setShatterSpawnBuffer(undefined);
     this._gpuShatterPass?.clear();
     this._computeExplodeFrame();
-    this._syncResidencyDynamicBounds();
     if (this._unified !== undefined) {
       await this._unified.clearFeatureTransformProgram();
     }
@@ -1240,7 +1155,7 @@ export class ModelCollection implements SceneGeometryWork {
       }
     }
     for (const entry of Array.from(this._instances.values())) {
-      if (entry.mztt !== undefined || entry.status !== 'ready') {
+      if (this._isUnifiedNanite(entry) || entry.gltfPbr !== undefined || entry.status !== 'ready') {
         continue;
       }
       await this._syncGltfTransforms(entry, false);
@@ -1433,7 +1348,7 @@ export class ModelCollection implements SceneGeometryWork {
       if (entry === undefined || entry.status === 'destroyed' || entry.status === 'failed') {
         continue;
       }
-      if (entry.mztt !== undefined) {
+      if (this._isUnifiedNanite(entry)) {
         if (this._unified?.hasStyledModel(modelId)) {
           await this._unified.applyModelFeatureStyles(modelId, list);
           if (this._unified.hasGlass) {
@@ -1495,7 +1410,7 @@ export class ModelCollection implements SceneGeometryWork {
     if (entry === undefined || entry.status === 'destroyed' || entry.status === 'failed') {
       return;
     }
-    if (entry.mztt !== undefined) {
+    if (this._isUnifiedNanite(entry)) {
       if (this._unified?.hasStyledModel(modelId)) {
         await this._unified.clearModelFeatureStyles(modelId, targets);
       } else if (targets === undefined) {
@@ -1582,42 +1497,6 @@ export class ModelCollection implements SceneGeometryWork {
     this._explodeLayerScale = combined !== undefined ? Math.max(0.5, combined.radius * 0.65) : 180;
   }
 
-  private _syncResidencyDynamicBounds(): void {
-    const custom = this._customProgramOptions;
-    const customEnabled = custom !== undefined && custom.enabled;
-    const explode = this._explodeOptions;
-    const explodeEnabled = explode !== undefined && explode.enabled && explode.progress > 0;
-    let explodeExpand = 0;
-    if (explodeEnabled) {
-      const modeMult = explode.mode === 'layered' ? 1.35 : explode.mode === 'spiral' ? 1.65 : 1.55;
-      explodeExpand = explode.progress * Math.max(0, explode.radius) * modeMult + 6;
-    }
-    for (const entry of this._instances.values()) {
-      const residency = entry.mztt?.residency;
-      if (residency === undefined) {
-        continue;
-      }
-      const coversCustom =
-        customEnabled && (custom.modelIds === undefined || custom.modelIds.includes(entry.id));
-      if (coversCustom) {
-        if (custom.boundsPolicy.mode === 'bounded') {
-          residency.setDynamicBoundsPolicy(custom.boundsPolicy.maxDisplacementMeters + 6, false);
-        } else {
-          // Both 'refit' and 'unbounded' keep the tile resident on CPU and delegate exact frustum culling to GPU dynRootBox.
-          residency.setDynamicBoundsPolicy(0, true);
-        }
-        continue;
-      }
-      const coversExplode =
-        explodeEnabled && (explode.modelIds === undefined || explode.modelIds.includes(entry.id));
-      if (coversExplode) {
-        residency.setDynamicBoundsPolicy(explodeExpand, false);
-      } else {
-        residency.setDynamicBoundsPolicy(0, false);
-      }
-    }
-  }
-
   private _refreshExplodeFrame(): void {
     this._computeExplodeFrame();
     this._unified?.updateExplodeFrame(this._explodeOriginEcef, this._explodeUpEcef, this._explodeLayerScale);
@@ -1641,7 +1520,7 @@ export class ModelCollection implements SceneGeometryWork {
   }
 
   private async _syncGltfTransforms(entry: ModelInstance, updateManual = true): Promise<void> {
-    if (entry.mztt !== undefined || entry.draws.length === 0) {
+    if (this._isUnifiedNanite(entry) || entry.draws.length === 0) {
       return;
     }
     const wantsCustom =
@@ -1731,7 +1610,7 @@ export class ModelCollection implements SceneGeometryWork {
       if (this._instances.get(entry.id) !== entry || this._closed) {
         return;
       }
-      if (entry.mztt !== undefined) {
+      if (this._isUnifiedNanite(entry)) {
         if (this._unified?.hasStyledModel(entry.id)) {
           if (op.kind === 'set') {
             await this._unified.applyModelFeatureStyles(entry.id, op.entries);
@@ -1801,11 +1680,11 @@ export class ModelCollection implements SceneGeometryWork {
   /** Explicit inspect-only counters; ordinary frames create no diagnostics object. */
   get diagnostics() {
     let draws = 0;
-    let residentMzttTiles = 0;
+    let residentNaniteModels = 0;
     for (const entry of this._instances.values()) {
-      draws += entry.mztt?.residency?.drawableCount ?? entry.draws.length;
-      if (entry.mztt?.residency?.resident !== undefined) {
-        residentMzttTiles++;
+      draws += entry.draws.length;
+      if (entry.nanitePbr?.mounted !== undefined) {
+        residentNaniteModels++;
       }
     }
     const unifiedDiag = this._unified?.diagnostics;
@@ -1819,8 +1698,8 @@ export class ModelCollection implements SceneGeometryWork {
     return {
       naniteStreaming: {
         registrations: unifiedDiag?.scene.resourceCount ?? 0,
-        rootRegistrations: residentMzttTiles,
-        residentMzttTiles,
+        rootRegistrations: residentNaniteModels,
+        residentMzttTiles: residentNaniteModels,
         contributedBytes: usedBytes,
         geometryBanks: poolDiag?.bankCount ?? 0,
         geometryBackingBytes: poolDiag?.backingBytes ?? 0,
@@ -1829,7 +1708,7 @@ export class ModelCollection implements SceneGeometryWork {
         indexAllocations: 0,
         indexBackingBytes: 0,
         indexUsedBytes: 0,
-        loaders: Array.from(this._loaders, ([id, group]) => ({ id, ...group.diagnostics })),
+        loaders: [],
       },
       models: this._instances.size,
       draws,
@@ -1843,7 +1722,6 @@ export class ModelCollection implements SceneGeometryWork {
       glassFineClusters: 0,
       glassGpuComponents: 0,
       fineErrors: unifiedDiag?.errors ?? 0,
-      ...(unifiedDiag?.firstError === undefined ? {} : { fineError: unifiedDiag.firstError }),
     };
   }
 
@@ -1858,16 +1736,11 @@ export class ModelCollection implements SceneGeometryWork {
     this._geometryWorkRegistered = false;
     this._backend.clearGeometryWork(this);
     this._oitDraws.length = 0;
-    this._mzttGlassFrame.length = 0;
     const retirement: Promise<void>[] = [];
     for (const entry of this._instances.values()) {
       entry.status = 'destroyed';
       entry.current?.cancel();
-      if (entry.mztt !== undefined) {
-        retirement.push(
-          this._loader.retireMztt(entry.mztt).finally(() => this._loader.releaseLoader(entry.loaderId))
-        );
-      } else if (entry.nanitePbr !== undefined) {
+      if (entry.nanitePbr !== undefined) {
         retirement.push(this._loader.retireNanitePbr(entry.nanitePbr));
       } else if (entry.gltfPbr !== undefined) {
         retirement.push(this._loader.retireGltfPbr(entry.gltfPbr));
@@ -1987,6 +1860,10 @@ export class ModelCollection implements SceneGeometryWork {
       });
     this._unifiedProgramApplying = applying;
     await applying;
+  }
+
+  private _isUnifiedNanite(entry: ModelInstance): boolean {
+    return entry.nanitePbr !== undefined;
   }
 
   /** External identity lookup is a command boundary, never a frame loop lookup. */

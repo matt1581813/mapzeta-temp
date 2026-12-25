@@ -146,12 +146,12 @@ export interface FeatureIdentity {
   readonly sourcePrimitive?: number;
   readonly metadata?: { readonly propertyTable: number; readonly row: number };
 }
-/** Resource Worker request: extract one MZTT feature's leaf triangles and fracture into closed pieces. */
-export interface FractureMzttFeatureRequest {
-  readonly action: 'fractureMzttFeature';
-  readonly tileUrl: string;
+/** Resource Worker request: extract one MZN v1 feature's leaf triangles and fracture into closed pieces. */
+export interface FractureMznFeatureRequest {
+  readonly action: 'fractureMznFeature';
+  readonly assetId: string;
+  readonly manifestUrl: string;
   readonly feature?: FeatureDescriptor | undefined;
-  readonly catalog?: NativePreparedBlock | undefined;
   readonly geometry: number;
   readonly set: number;
   readonly localId: number;
@@ -181,7 +181,7 @@ export type NativeStreamRequest =
   | FeatureResolveTargetsRequest
   | FeatureReadPagesRequest
   | FeatureReadBoundsRequest
-  | FractureMzttFeatureRequest
+  | FractureMznFeatureRequest
   | FractureRawMeshRequest
   | NativeStreamOpen
   | NativeStreamPageRequest
@@ -297,6 +297,8 @@ export function readNativeStreamRequest(value: unknown): NativeStreamRequest {
       'queries',
       'block',
       'tileUrl',
+      'assetId',
+      'manifestUrl',
       'feature',
       'set',
       'localId',
@@ -313,14 +315,15 @@ export function readNativeStreamRequest(value: unknown): NativeStreamRequest {
     ]),
     'native stream'
   );
-  if (d.action === 'fractureMzttFeature') {
-    const tileUrl = new URL(_key(d.tileUrl)).href;
+  if (d.action === 'fractureMznFeature') {
+    const assetId = _key(d.assetId);
+    const manifestUrl = new URL(_key(d.manifestUrl)).href;
     let feature: FeatureDescriptor | undefined;
     if (d.feature !== undefined) {
       const f = captureResourceFields(
         d.feature,
         new Set(['token', 'url', 'total', 'length']),
-        'fracture MZFT descriptor'
+        'fracture MZN MZFT descriptor'
       );
       const total = _integer(f.total, 0xffffffff);
       const length = _integer(f.length, 0xffffffff);
@@ -329,7 +332,6 @@ export function readNativeStreamRequest(value: unknown): NativeStreamRequest {
       }
       feature = { token: _key(f.token), url: new URL(_key(f.url)).href, total, length };
     }
-    const catalog = d.catalog === undefined ? undefined : readNativeRootCatalogBlock(d.catalog);
     const geometry = _integer(d.geometry, 0xffffffff);
     const set = _integer(d.set, 0xffff);
     const localId = _integer(d.localId, 0xffffffff);
@@ -350,10 +352,10 @@ export function readNativeStreamRequest(value: unknown): NativeStreamRequest {
       return [v[0] as number, v[1] as number, v[2] as number];
     };
     return {
-      action: 'fractureMzttFeature',
-      tileUrl,
+      action: 'fractureMznFeature',
+      assetId,
+      manifestUrl,
       ...(feature === undefined ? {} : { feature }),
-      ...(catalog === undefined ? {} : { catalog }),
       geometry,
       set,
       localId,

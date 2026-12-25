@@ -2,9 +2,6 @@ import { Matrix4 } from '@cesium/core';
 import { captureResourceFields, readModelRequest } from '../data/ResourceRequest.js';
 import { readCacheIdentifier } from '../data/CacheConfiguration.js';
 import type { CachePolicyReference } from '../data/CacheData.js';
-import { readMzttByteLength } from '../nanite/MzttTile.js';
-import { readNativeRootCatalogBlock } from '../nanite/NativePreparedRoots.js';
-import type { NativePreparedBlock } from '../nanite/NativePreparedRoots.js';
 import { readNanitePbrDescriptor, type NanitePbrModelDescriptor } from '../nanite/NanitePbrMaterial.js';
 import { readGltfPbrDescriptor, type GltfPbrModelDescriptor } from '../textures/GltfPbrDescriptor.js';
 import {
@@ -26,20 +23,11 @@ export interface ModelSourceConfiguration {
   /** Replaces the root URL in the policy's cache key, e.g. a stable asset version; external buffers keep URL keys. */
   readonly cacheKey?: string | undefined;
 }
-export interface MzttModelDescriptor {
-  readonly byteLength: number;
-  /** Local ENU metres in the authored tile frame. */
-  readonly bounds: readonly [number, number, number, number];
-  /** Optional binary page routing catalog from the same tile export. */
-  readonly detailCatalog?: NativePreparedBlock;
-  /** Contribution to the scene's shared GPU detail geometry budget while registered. Defaults to 32 MiB. */
-  readonly detailPoolBudgetBytes?: number;
-}
 /** The first slice uses ellipsoid height. A later ground-placement contract must resolve terrain before changing the matrix. */
 export interface ModelCreateConfiguration {
-  readonly type?: 'gltf' | 'nanite' | 'mztt' | 'nanitePbr' | 'gltfPbr';
-  readonly mztt?: MzttModelDescriptor;
+  readonly type?: 'gltf' | 'nanite' | 'nanitePbr' | 'gltfPbr' | 'mzn';
   readonly nanitePbr?: NanitePbrModelDescriptor;
+  readonly mzn?: NanitePbrModelDescriptor;
   readonly gltfPbr?: GltfPbrModelDescriptor;
   readonly source: ModelSourceConfiguration;
   readonly modelMatrix: readonly number[];
@@ -49,10 +37,10 @@ export interface ModelCreateConfiguration {
 }
 /** Main-thread Cesium-shaped loading input. Matrices are captured once; signal remains with the local handle. */
 export interface ModelOptions extends Omit<ModelSourceConfiguration, 'cache'> {
-  /** Defaults to glTF. Nanite uses the published versioned model manifest URL. */
-  readonly type?: 'gltf' | 'nanite' | 'mztt' | 'nanitePbr' | 'gltfPbr';
-  readonly mztt?: MzttModelDescriptor;
+  /** Defaults to glTF. Use `'mzn'` for unified MZN v1 virtual geometry manifests. */
+  readonly type?: 'gltf' | 'nanite' | 'nanitePbr' | 'gltfPbr' | 'mzn';
   readonly nanitePbr?: NanitePbrModelDescriptor;
+  readonly mzn?: NanitePbrModelDescriptor;
   readonly gltfPbr?: GltfPbrModelDescriptor;
   /** Policy handle from resourceCache.createCachePolicy; main sends only its id. */
   readonly cache?: CachePolicyReference | undefined;
@@ -100,8 +88,8 @@ const sourceFields = new Set([
 const optionsFields = new Set([
   ...sourceFields,
   'type',
-  'mztt',
   'nanitePbr',
+  'mzn',
   'gltfPbr',
   'modelMatrix',
   'scale',
@@ -112,8 +100,8 @@ const optionsFields = new Set([
 ]);
 const configurationFields = new Set([
   'type',
-  'mztt',
   'nanitePbr',
+  'mzn',
   'gltfPbr',
   'source',
   'modelMatrix',
@@ -121,7 +109,6 @@ const configurationFields = new Set([
   'show',
   'heightReference',
 ]);
-const mzttFields = new Set(['byteLength', 'bounds', 'detailCatalog', 'detailPoolBudgetBytes']);
 const transformFields = new Set(['modelMatrix', 'scale', 'show']);
 const snapshotFields = new Set([
   'id',
@@ -308,11 +295,11 @@ function _configuration(
     type !== undefined &&
     type !== 'gltf' &&
     type !== 'nanite' &&
-    type !== 'mztt' &&
     type !== 'nanitePbr' &&
-    type !== 'gltfPbr'
+    type !== 'gltfPbr' &&
+    type !== 'mzn'
   ) {
-    throw new TypeError('Model type must be gltf, nanite, mztt, nanitePbr or gltfPbr.');
+    throw new TypeError('Model type must be gltf, nanite, nanitePbr, gltfPbr or mzn.');
   }
   if (
     type === 'nanite' &&
@@ -326,56 +313,17 @@ function _configuration(
   ) {
     throw new TypeError('Nanite models currently use the manifest URL and same-origin package transport.');
   }
-  let mztt: MzttModelDescriptor | undefined;
-  if (type === 'mztt') {
-    if (
-      source.headers !== undefined ||
-      (source.credentials !== undefined && source.credentials !== 'same-origin') ||
-      source.httpCache !== undefined ||
-      source.overrideMimeType !== undefined ||
-      source.shareKey !== undefined ||
-      source.cacheKey !== undefined
-    ) {
-      throw new TypeError('MZTT uses its verified binary URL and same-origin package transport.');
-    }
-    const descriptor = captureResourceFields(raw.mztt, mzttFields, 'MZTT model descriptor');
-    const budget = descriptor.detailPoolBudgetBytes;
-    if (
-      budget !== undefined &&
-      (typeof budget !== 'number' || !Number.isSafeInteger(budget) || budget <= 0)
-    ) {
-      throw new TypeError('MZTT detailPoolBudgetBytes must be a positive safe integer in bytes.');
-    }
-    const bounds = descriptor.bounds;
-    if (!Array.isArray(bounds) || bounds.length !== 4) {
-      throw new TypeError('MZTT model requires local ENU bounds.');
-    }
-    mztt = {
-      byteLength: readMzttByteLength(descriptor.byteLength),
-      ...(budget === undefined ? {} : { detailPoolBudgetBytes: budget }),
-      ...(descriptor.detailCatalog === undefined
-        ? {}
-        : {
-            detailCatalog: readNativeRootCatalogBlock(
-              descriptor.detailCatalog,
-              new URL(source.url, globalThis.location?.href).href
-            ),
-          }),
-      bounds: Object.freeze([
-        _finite(bounds[0], 'MZTT center'),
-        _finite(bounds[1], 'MZTT center'),
-        _finite(bounds[2], 'MZTT center'),
-        _scale(bounds[3]),
-      ]),
-    };
-  } else if (raw.mztt !== undefined) {
-    throw new TypeError('MZTT descriptor requires type mztt.');
-  }
   let nanitePbr: NanitePbrModelDescriptor | undefined;
   if (type === 'nanitePbr') {
     nanitePbr = raw.nanitePbr === undefined ? Object.freeze({}) : readNanitePbrDescriptor(raw.nanitePbr);
   } else if (raw.nanitePbr !== undefined) {
     throw new TypeError('nanitePbr descriptor requires type nanitePbr.');
+  }
+  let mzn: NanitePbrModelDescriptor | undefined;
+  if (type === 'mzn') {
+    mzn = raw.mzn === undefined ? Object.freeze({}) : readNanitePbrDescriptor(raw.mzn);
+  } else if (raw.mzn !== undefined) {
+    throw new TypeError('mzn descriptor requires type mzn.');
   }
   let gltfPbr: GltfPbrModelDescriptor | undefined;
   if (type === 'gltfPbr') {
@@ -385,8 +333,8 @@ function _configuration(
   }
   return Object.freeze({
     ...(type === undefined ? {} : { type }),
-    ...(mztt === undefined ? {} : { mztt }),
     ...(nanitePbr === undefined ? {} : { nanitePbr }),
+    ...(mzn === undefined ? {} : { mzn }),
     ...(gltfPbr === undefined ? {} : { gltfPbr }),
     source,
     modelMatrix: _matrix(raw.modelMatrix ?? Matrix4.IDENTITY),

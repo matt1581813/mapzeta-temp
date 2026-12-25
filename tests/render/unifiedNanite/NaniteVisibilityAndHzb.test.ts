@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { BoundingSphere, Cartesian3, Matrix4 } from '@cesium/core';
+import { Matrix4 } from '@cesium/core';
 import type { SceneDepthSnapshot } from '../../../src/render/pipeline/contracts/SceneDepth.js';
 import type { NativeGeometryData } from '../../../src/shared/nanite/NativeGeometry.js';
 import {
@@ -19,10 +19,6 @@ import {
   computeNodeCullGroupCount,
   computeNodeCullSplit,
 } from '../../../src/render/features/virtualGeometry/unified/NaniteLimits.js';
-import {
-  TileGpuResidency,
-  type ResidentTile,
-} from '../../../src/render/features/virtualGeometry/mztt/TileGpuResidency.js';
 import { Camera } from '../../../src/render/scene/Camera.js';
 import { createNativeGeometryBackingFixture } from '../nativeGeometryBackingFixture.js';
 
@@ -463,81 +459,6 @@ test('NaniteSceneTable tracks blend, activeInstanceRevision, and 3-slice transfo
   table.destroy();
 });
 
-test('TileGpuResidency enforces 3000ms off-screen grace period and immediate hide()', async () => {
-  const camera = new Camera(800, 600);
-  const makeView = (x: number) => ({
-    destination: new Cartesian3(x, -100, 0),
-    orientation: { direction: Cartesian3.UNIT_Y, up: Cartesian3.UNIT_Z },
-  });
-  let clockMs = 1000;
-  let visibilityEvents: boolean[] = [];
-  let destroyed = 0;
-  const tile: ResidentTile = {
-    unified: true,
-    placements: [[]],
-    setVisible(v) {
-      visibilityEvents.push(v);
-    },
-    destroy() {
-      destroyed++;
-    },
-  };
-  const residency = new TileGpuResidency(
-    [new BoundingSphere(Cartesian3.ZERO, 10)],
-    async () => tile,
-    (err) => {
-      throw err;
-    },
-    3000,
-    () => clockMs
-  );
-
-  camera.setView(makeView(0));
-  residency.prepareFrame(camera, camera.frameView);
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.equal(residency.resident, tile);
-
-  // Move camera far away so sphere leaves frustum.
-  camera.setView(makeView(10000));
-  residency.prepareFrame(camera, camera.frameView);
-  assert.equal(residency.frameResident, undefined);
-  assert.equal(residency.resident, tile);
-  assert.deepEqual(visibilityEvents, [false]);
-  assert.equal(destroyed, 0);
-
-  // 2999ms elapsed: still resident.
-  clockMs = 3999;
-  residency.prepareFrame(camera, camera.frameView);
-  assert.equal(residency.resident, tile);
-
-  // Re-enter view before 3000ms: cancels retirement cleanly.
-  camera.setView(makeView(0));
-  residency.prepareFrame(camera, camera.frameView);
-  assert.equal(residency.frameResident, tile);
-  assert.deepEqual(visibilityEvents, [false, true]);
-  assert.equal(destroyed, 0);
-
-  // Leave again and wait full 3000ms -> retires.
-  camera.setView(makeView(10000));
-  residency.prepareFrame(camera, camera.frameView);
-  clockMs = 7000;
-  residency.prepareFrame(camera, camera.frameView);
-  assert.equal(residency.resident, undefined);
-  assert.equal(destroyed, 1);
-
-  // Test explicit hide() retires immediately even with delay enabled.
-  visibilityEvents = [];
-  destroyed = 0;
-  camera.setView(makeView(0));
-  residency.prepareFrame(camera, camera.frameView);
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.equal(residency.resident, tile);
-  residency.hide();
-  assert.equal(residency.resident, undefined);
-  assert.equal(destroyed, 1);
-  await residency.destroy();
-});
-
 test('NaniteVisibilityPass tracks depth resizes, RenderBundles, 3-bank batching, and zero-leak destroy', async (t) => {
   const n = await createNativeGeometryBackingFixture({
     managerOptions: { budgetBytes: 128 * 1024 * 1024, maximumBackings: 128 },
@@ -660,7 +581,20 @@ test('NaniteVisibilityPass tracks depth resizes, RenderBundles, 3-bank batching,
   viewUniforms.prepareFrame(frameView);
 
   const stylePool = new NaniteFeatureStylePool(n.backend);
-  vis.encodeVisMain(enc, d1080, cull, scene, stylePool, viewUniforms, frameView, undefined, false, 1, true, false);
+  vis.encodeVisMain(
+    enc,
+    d1080,
+    cull,
+    scene,
+    stylePool,
+    viewUniforms,
+    frameView,
+    undefined,
+    false,
+    1,
+    true,
+    false
+  );
   vis.encodeVisPost(enc, d1080);
   vis.encodeVisClassify(enc, d1080);
   const resolvePass = enc.beginRenderPass({ colorAttachments: [] });
@@ -672,7 +606,20 @@ test('NaniteVisibilityPass tracks depth resizes, RenderBundles, 3-bank batching,
   assert.equal(indirectDraws, 1);
 
   executedBundles = 0;
-  vis.encodeVisMain(enc, d1080, cull, scene, stylePool, viewUniforms, frameView, undefined, true, 1, false, true);
+  vis.encodeVisMain(
+    enc,
+    d1080,
+    cull,
+    scene,
+    stylePool,
+    viewUniforms,
+    frameView,
+    undefined,
+    true,
+    1,
+    false,
+    true
+  );
   assert.equal(recordedBundles, 2);
   assert.equal(executedBundles, 2);
 
@@ -684,55 +631,6 @@ test('NaniteVisibilityPass tracks depth resizes, RenderBundles, 3-bank batching,
   pool.destroy();
   assert.equal(destroyedTextures, createdTextures);
   assert.equal(n.stats().backingCount, 0);
-});
-
-test('TileGpuResidency honors dynamic retireDelayMs callback across pool watermark transitions', async () => {
-  const camera = new Camera(800, 600);
-  const makeView = (x: number) => ({
-    destination: new Cartesian3(x, -100, 0),
-    orientation: { direction: Cartesian3.UNIT_Y, up: Cartesian3.UNIT_Z },
-  });
-  let clockMs = 1000;
-  let highWatermark = false;
-  let destroyed = 0;
-  const tile: ResidentTile = {
-    unified: true,
-    placements: [[]],
-    setVisible() {},
-    destroy() {
-      destroyed++;
-    },
-  };
-  const residency = new TileGpuResidency(
-    [new BoundingSphere(Cartesian3.ZERO, 10)],
-    async () => tile,
-    (err) => {
-      throw err;
-    },
-    () => (highWatermark ? 3000 : 15000),
-    () => clockMs
-  );
-
-  camera.setView(makeView(0));
-  residency.prepareFrame(camera, camera.frameView);
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.equal(residency.resident, tile);
-
-  // Move off-screen under <85% occupancy: 3.5s elapsed must NOT retire (waits 15s).
-  camera.setView(makeView(10000));
-  clockMs = 1000;
-  residency.prepareFrame(camera, camera.frameView);
-  clockMs = 4500;
-  residency.prepareFrame(camera, camera.frameView);
-  assert.equal(destroyed, 0);
-  assert.equal(residency.resident, tile);
-
-  // Cross >=85% watermark -> retire delay tightens to 3000ms and retires immediately at 4500ms.
-  highWatermark = true;
-  residency.prepareFrame(camera, camera.frameView);
-  assert.equal(destroyed, 1);
-  assert.equal(residency.resident, undefined);
-  await residency.destroy();
 });
 
 test('naniteHzbSample avoids clamped uvMin/uvMax initializers and skips off-viewport Post-Pass border occlusion (P2-1)', async (t) => {
@@ -748,8 +646,7 @@ test('naniteHzbSample avoids clamped uvMin/uvMax initializers and skips off-view
   );
   const minMatches = hzbSampleCode.match(/var uvMin = vec2f\(1e30\);/g) ?? [];
   const maxMatches = hzbSampleCode.match(/var uvMax = vec2f\(-1e30\);/g) ?? [];
-  const guardMatches =
-    hzbSampleCode.match(/return vec2u\(select\(0u, 1u, checkViewport\), 0u\);/g) ?? [];
+  const guardMatches = hzbSampleCode.match(/return vec2u\(select\(0u, 1u, checkViewport\), 0u\);/g) ?? [];
   assert.equal(minMatches.length, 2, 'both standard and exploded HZB helpers must use unclamped uvMin');
   assert.equal(maxMatches.length, 2, 'both standard and exploded HZB helpers must use unclamped uvMax');
   assert.equal(
@@ -775,7 +672,10 @@ test('naniteHzbSample avoids clamped uvMin/uvMax initializers and skips off-view
     initialVisibleCapacity: 16,
   });
   const hzbIncludedShaders = compiledCodes.filter((c) => c.includes('fn testBoxClipAndHzb('));
-  assert.ok(hzbIncludedShaders.length >= 3, 'instance, node, and cluster cull modules must include updated HZB helper');
+  assert.ok(
+    hzbIncludedShaders.length >= 3,
+    'instance, node, and cluster cull modules must include updated HZB helper'
+  );
   for (const code of hzbIncludedShaders) {
     assert.equal(code.includes('var uvMin = vec2f(1e30);'), true);
     assert.equal(code.includes('return vec2u(select(0u, 1u, checkViewport), 0u);'), true);

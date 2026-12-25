@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { MzftReader } from '../../src/resource/loaders/nanite/mztt/MzftReader.js';
+import { MzftReader } from '../../src/resource/loaders/nanite/MzftReader.js';
 
 /** Build a synthetic MZFT v1 binary buffer with geometry-constant + paged cluster tables. */
 function buildSyntheticMzftV1(): Uint8Array {
@@ -326,13 +326,13 @@ describe('MzftReader target resolution and batch page decoding', () => {
 
       // 2. Construct valid MZFT v3 binary with Meshopt-compressed feature bounds (2 features) + 1 geomHalf + 1 nodeGeom (4 children).
       const featEncoded = new Uint8Array([
-        161, 187, 187, 238, 187, 0, 1, 0, 1, 0, 1, 0, 2, 0, 255, 0, 127, 0, 7, 0, 1, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 255, 255, 0, 128, 0, 64, 3, 0, 0, 0, 1, 1, 0, 1,
+        161, 187, 187, 238, 187, 0, 1, 0, 1, 0, 1, 0, 2, 0, 255, 0, 127, 0, 7, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 255, 255, 0, 128, 0, 64, 3, 0, 0, 0, 1, 1, 0, 1,
       ]);
       const nodeEncoded = new Uint8Array([
-        161, 251, 255, 255, 0, 201, 0, 0, 0, 145, 0, 0, 0, 1, 0, 0, 0, 89, 0, 0, 0, 3, 0, 0, 0, 224, 0, 0,
-        0, 1, 0, 0, 0, 24, 0, 0, 0, 1, 0, 0, 0, 175, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0,
-        200, 0, 44, 1, 144, 1, 244, 1, 88, 2, 1, 0, 0,
+        161, 251, 255, 255, 0, 201, 0, 0, 0, 145, 0, 0, 0, 1, 0, 0, 0, 89, 0, 0, 0, 3, 0, 0, 0, 224, 0, 0, 0,
+        1, 0, 0, 0, 24, 0, 0, 0, 1, 0, 0, 0, 175, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 200, 0,
+        44, 1, 144, 1, 244, 1, 88, 2, 1, 0, 0,
       ]);
       const align4 = (n: number) => (n + 3) & ~3;
       const featPadded = align4(featEncoded.byteLength);
@@ -515,13 +515,14 @@ describe('MzftReader target resolution and batch page decoding', () => {
           { action: 'resolveFeatureTargets', ...refitDesc, queries: [{ kind: 'all' }] },
           new AbortController().signal
         ),
-        reader.readBounds(
-          { action: 'readFeatureBounds', ...refitDesc },
-          new AbortController().signal
-        ),
+        reader.readBounds({ action: 'readFeatureBounds', ...refitDesc }, new AbortController().signal),
       ]);
       // Concurrent directory fetch must be deduplicated into 1 directory fetch + 1 MZFB fetch = 2 total!
-      assert.equal(rangesRefit.length, 2, `expected 2 Range fetches (deduped dir + MZFB), got ${rangesRefit.length}`);
+      assert.equal(
+        rangesRefit.length,
+        2,
+        `expected 2 Range fetches (deduped dir + MZFB), got ${rangesRefit.length}`
+      );
       assert.equal(targets.length, 1);
       assert.equal(bRefit.hasFeatureBounds, true);
       assert.equal(bRefit.hasNodeBounds, false);
@@ -535,7 +536,10 @@ describe('MzftReader target resolution and batch page decoding', () => {
         firstLeaf: 0,
         firstEdge: 0,
       });
-      assert.deepEqual(Array.from(bRefit.refitLeafMetaWords ?? []), [(0 | (2 << 24)) >>> 0, (2 | (1 << 24)) >>> 0]);
+      assert.deepEqual(Array.from(bRefit.refitLeafMetaWords ?? []), [
+        (0 | (2 << 24)) >>> 0,
+        (2 | (1 << 24)) >>> 0,
+      ]);
       assert.deepEqual(Array.from(bRefit.refitEdgeWords ?? []), [(3 | (7 << 16)) >>> 0, 5]);
     } finally {
       globalThis.fetch = origFetch;

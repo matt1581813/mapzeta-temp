@@ -1,5 +1,4 @@
 import { readNativeStreamResult } from '../nanite/NativeStream.js';
-import { readPreparedMzttTile } from '../nanite/MzttTile.js';
 import { readNativeGeometryData } from '../nanite/NativeGeometry.js';
 import { readNativeRootData } from '../nanite/NativeRoot.js';
 import { captureResourceFields } from '../data/ResourceRequest.js';
@@ -93,8 +92,6 @@ export type ResourceOperationKind =
   | 'nativeRoot'
   | 'nativeGeometry'
   | 'nativeStream'
-  | 'mzttTile'
-  | 'mzttFine'
   | 'meshoptGeometry'
   | 'meshoptGpuGeometry'
   | 'weatherExchange'
@@ -231,8 +228,6 @@ export function readResourceCommand(value: unknown): ResourceCommand {
     raw.operation !== 'nativeRoot' &&
     raw.operation !== 'nativeGeometry' &&
     raw.operation !== 'nativeStream' &&
-    raw.operation !== 'mzttTile' &&
-    raw.operation !== 'mzttFine' &&
     raw.operation !== 'meshoptGeometry' &&
     raw.operation !== 'meshoptGpuGeometry' &&
     raw.operation !== 'weatherExchange' &&
@@ -311,8 +306,6 @@ export function readResourceReply(value: unknown): ResourceReply {
       raw.operation !== 'nativeRoot' &&
       raw.operation !== 'nativeGeometry' &&
       raw.operation !== 'nativeStream' &&
-      raw.operation !== 'mzttTile' &&
-      raw.operation !== 'mzttFine' &&
       raw.operation !== 'meshoptGeometry' &&
       raw.operation !== 'meshoptGpuGeometry' &&
       raw.operation !== 'weatherExchange' &&
@@ -344,37 +337,35 @@ export function readResourceReply(value: unknown): ResourceReply {
       };
     }
     const result =
-      raw.operation === 'mzttTile'
-        ? readPreparedMzttTile(raw.result)
-        : raw.operation === 'meshoptGpuGeometry'
-          ? readMeshoptGpuGeometryData(raw.result)
-          : raw.operation === 'meshoptGeometry'
-            ? readMeshoptGeometryResult(raw.result)
-            : raw.operation === 'nativeStream' || raw.operation === 'mzttFine'
-              ? readNativeStreamResult(raw.result)
-              : raw.operation === 'nativeGeometry'
-                ? readNativeGeometryData(raw.result)
-                : raw.operation === 'nativeRoot'
-                  ? readNativeRootData(raw.result)
-                  : raw.operation === 'terrainRgb'
-                    ? readTerrainRgbMesh(raw.result)
-                    : raw.operation === 'model'
-                      ? readModelPreparationResult(raw.result)
-                      : raw.operation === 'ellipsoid'
-                        ? readEllipsoidTileData(raw.result)
-                        : raw.operation === 'terrainFill'
-                          ? readTerrainFillResult(raw.result)
-                          : raw.operation === 'weatherExchange'
-                            ? readWeatherExchangeEndpoint(raw.result)
-                            : raw.operation === 'cloudAssets'
-                              ? readCloudAssetsResult(raw.result)
-                              : raw.operation === 'decodeTexture'
-                                ? readDecodedTexturePayload(raw.result)
-                                : raw.operation === 'indexJpeg'
-                                  ? readIndexedJpegBatchResult(raw.result)
-                                  : raw.operation === 'mzn'
-                                    ? readMznStreamResult(raw.result)
-                                    : raw.result;
+      raw.operation === 'meshoptGpuGeometry'
+        ? readMeshoptGpuGeometryData(raw.result)
+        : raw.operation === 'meshoptGeometry'
+          ? readMeshoptGeometryResult(raw.result)
+          : raw.operation === 'nativeStream'
+            ? readNativeStreamResult(raw.result)
+            : raw.operation === 'nativeGeometry'
+              ? readNativeGeometryData(raw.result)
+              : raw.operation === 'nativeRoot'
+                ? readNativeRootData(raw.result)
+                : raw.operation === 'terrainRgb'
+                  ? readTerrainRgbMesh(raw.result)
+                  : raw.operation === 'model'
+                    ? readModelPreparationResult(raw.result)
+                    : raw.operation === 'ellipsoid'
+                      ? readEllipsoidTileData(raw.result)
+                      : raw.operation === 'terrainFill'
+                        ? readTerrainFillResult(raw.result)
+                        : raw.operation === 'weatherExchange'
+                          ? readWeatherExchangeEndpoint(raw.result)
+                          : raw.operation === 'cloudAssets'
+                            ? readCloudAssetsResult(raw.result)
+                            : raw.operation === 'decodeTexture'
+                              ? readDecodedTexturePayload(raw.result)
+                              : raw.operation === 'indexJpeg'
+                                ? readIndexedJpegBatchResult(raw.result)
+                                : raw.operation === 'mzn'
+                                  ? readMznStreamResult(raw.result)
+                                  : raw.result;
     return {
       type: 'result',
       version: RESOURCE_PROTOCOL_VERSION,

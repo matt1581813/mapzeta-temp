@@ -61,32 +61,23 @@ it('keeps glTF as the default and routes the explicit Nanite type through a clon
     /package transport/
   );
 });
-it('carries an optional MZTT detail pool budget through the public and Scene Worker boundaries', () => {
-  const mztt = { byteLength: 4096, bounds: [0, 0, 0, 1] };
-  const options = { type: 'mztt', url: 'https://example.test/tile.mztt', mztt };
+it('carries MZN v1 streaming options through the public and Scene Worker boundaries and rejects retired mztt', () => {
+  const options = {
+    type: 'mzn' as const,
+    url: 'https://example.test/bim/china_zun_bottom.mzn.json',
+    mzn: { coalesceTargetBytes: 128 * 1024 },
+  };
   const original = readModelOptions(options).configuration;
-  const retiredDescriptor = { ...mztt, sha256: '0'.repeat(64) };
-  assert.throws(() => readModelOptions({ ...options, mztt: retiredDescriptor }), /sha256/i);
-  assert.throws(() => readModelCreateConfiguration({ ...original, mztt: retiredDescriptor }), /sha256/i);
-  assert.equal('sha256' in readModelCreateConfiguration(structuredClone(original)).mztt!, false);
-  assert.equal(
-    readModelCreateConfiguration(structuredClone(original)).mztt?.detailPoolBudgetBytes,
-    undefined
+  assert.equal(original.type, 'mzn');
+  assert.equal(readModelCreateConfiguration(structuredClone(original)).mzn?.coalesceTargetBytes, 128 * 1024);
+  assert.throws(
+    () => readModelOptions({ type: 'mztt', url: 'https://example.test/tile.mztt' }),
+    /Model type/
   );
-  const budget = 64 * 1024 * 1024;
-  const configured = readModelOptions({ ...options, mztt: { ...mztt, detailPoolBudgetBytes: budget } });
-  assert.equal(
-    readModelCreateConfiguration(structuredClone(configured.configuration)).mztt?.detailPoolBudgetBytes,
-    budget
+  assert.throws(
+    () => readModelOptions({ type: 'gltf', url: 'https://example.test/a.glb', mzn: {} }),
+    /type mzn/
   );
-  for (const invalid of [0, -1, 1.5, '64', Number.MAX_SAFE_INTEGER + 1]) {
-    const descriptor = { ...mztt, detailPoolBudgetBytes: invalid };
-    assert.throws(() => readModelOptions({ ...options, mztt: descriptor }), /detailPoolBudgetBytes/);
-    assert.throws(
-      () => readModelCreateConfiguration({ ...original, mztt: descriptor }),
-      /detailPoolBudgetBytes/
-    );
-  }
 });
 it('adopts real ready/failed/destroyed model states and rejects corrupt external identities/bounds', () => {
   const state = {

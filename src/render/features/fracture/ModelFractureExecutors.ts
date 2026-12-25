@@ -343,10 +343,10 @@ export async function fractureMzttTarget(
     };
 
     const streamRes = await ctx.resources.requestNativeStream({
-      action: 'fractureMzttFeature',
-      tileUrl: tileCtx.tileUrl,
+      action: 'fractureMznFeature',
+      assetId: tileCtx.assetId,
+      manifestUrl: tileCtx.manifestUrl,
       ...(tileCtx.featureDescriptor === undefined ? {} : { feature: tileCtx.featureDescriptor }),
-      ...(tileCtx.catalog === undefined ? {} : { catalog: tileCtx.catalog }),
       geometry: hit.geometry ?? comp.geometry,
       set: mzftSet,
       localId: mzftLocalId,

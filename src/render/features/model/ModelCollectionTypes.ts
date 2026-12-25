@@ -11,8 +11,6 @@ import type { ResourceOperation } from '../../resources/ResourceClient.js';
 import type { PreparedDrawBindings } from '../../gpu/shaders/DrawBindingCompiler.js';
 import type { TemporalGeometry, TemporalIndexedDraw } from '../temporalReconstruction/TemporalGeometry.js';
 import type { OcclusionBatch } from '../occlusion/OcclusionPass.js';
-import type { TileGpuResidency } from '../virtualGeometry/mztt/TileGpuResidency.js';
-import type { ResolveMztt } from '../virtualGeometry/mztt/MzttPick.js';
 import type { MountedNanitePbrModel } from '../virtualGeometry/unified/NaniteUnifiedRuntime.js';
 import type { MountedGltfPbrModel } from './GltfPbrModelRuntime.js';
 import type { ModelViewUniforms } from './ModelViewUniforms.js';
@@ -72,14 +70,6 @@ export type PendingStyleOp =
   | { readonly kind: 'set'; readonly entries: readonly NormalizedModelFeatureStyleEntry[] }
   | { readonly kind: 'clear'; readonly targets?: readonly NormalizedModelStyleTarget[] | undefined };
 
-export interface MzttInstance {
-  pick?: ResolveMztt;
-  controller: AbortController;
-  work?: Promise<void>;
-  residency?: TileGpuResidency;
-  unsubscribe?: () => void;
-}
-
 export interface NanitePbrInstance {
   controller: AbortController;
   work?: Promise<void> | undefined;
@@ -108,7 +98,6 @@ export interface ModelInstance {
   readonly viewSlots: UniformPageSlot[];
   bounds: BoundingSphere | undefined;
   primitiveBatch?: OcclusionBatch & { rows: Float32Array<ArrayBuffer> };
-  readonly mztt: MzttInstance | undefined;
   readonly nanitePbr?: NanitePbrInstance | undefined;
   readonly gltfPbr?: GltfPbrInstance | undefined;
   pendingStyleOps?: PendingStyleOp[] | undefined;

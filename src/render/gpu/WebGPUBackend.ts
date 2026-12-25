@@ -273,9 +273,38 @@ export class WebGPUBackend implements UniformPageOwner {
         }
       }
     }
+    const requiredLimits: Record<string, number> = {};
+    const adapterLimits = adapter.limits;
+    if (adapterLimits !== undefined) {
+      const targetStorageBinding = 512 * 1024 * 1024;
+      const targetMaxBuffer = 1024 * 1024 * 1024;
+      if (
+        typeof adapterLimits.maxStorageBufferBindingSize === 'number' &&
+        adapterLimits.maxStorageBufferBindingSize > 128 * 1024 * 1024
+      ) {
+        requiredLimits.maxStorageBufferBindingSize = Math.min(
+          adapterLimits.maxStorageBufferBindingSize,
+          targetStorageBinding
+        );
+      }
+      if (
+        typeof adapterLimits.maxBufferSize === 'number' &&
+        adapterLimits.maxBufferSize > 256 * 1024 * 1024
+      ) {
+        requiredLimits.maxBufferSize = Math.min(adapterLimits.maxBufferSize, targetMaxBuffer);
+      }
+    }
+    const hasRequiredLimits = Object.keys(requiredLimits).length > 0;
+    const deviceDescriptor: GPUDeviceDescriptor | undefined =
+      requiredFeatures.length > 0 || hasRequiredLimits
+        ? {
+            ...(requiredFeatures.length > 0 ? { requiredFeatures } : {}),
+            ...(hasRequiredLimits ? { requiredLimits } : {}),
+          }
+        : undefined;
     const device =
-      requiredFeatures.length > 0
-        ? await adapter.requestDevice({ requiredFeatures })
+      deviceDescriptor !== undefined
+        ? await adapter.requestDevice(deviceDescriptor)
         : await adapter.requestDevice();
     let context: GPUCanvasContext | null = null;
     try {
@@ -1275,7 +1304,9 @@ export class WebGPUBackend implements UniformPageOwner {
       }
       work!.encodeVisClassify!(encoder, inputs.depth!);
     }
-    let pass = encoder.beginRenderPass(useVisResolve ? this._prepareVisResolvePass(inputs.depth!) : this._pass);
+    let pass = encoder.beginRenderPass(
+      useVisResolve ? this._prepareVisResolvePass(inputs.depth!) : this._pass
+    );
     this.renderBundles.beginPass(this._bundlePass);
     try {
       if (useVisResolve) {

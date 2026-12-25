@@ -27,9 +27,7 @@ import { NaniteFeatureTransformPass } from '../../../src/render/features/virtual
 import { NanitePagePool } from '../../../src/render/features/virtualGeometry/unified/NanitePagePool.js';
 import { NaniteSceneTable } from '../../../src/render/features/virtualGeometry/unified/NaniteSceneTable.js';
 import { GltfFeatureTransformPass } from '../../../src/render/features/model/GltfFeatureTransformPass.js';
-import { TileGpuResidency } from '../../../src/render/features/virtualGeometry/mztt/TileGpuResidency.js';
 import type { NativeLodDirectory } from '../../../src/shared/nanite/NativeLodDirectory.js';
-import type { Camera } from '../../../src/render/scene/Camera.js';
 import type { FrameView } from '../../../src/render/pipeline/contracts/FrameView.js';
 import { createNativeGeometryBackingFixture } from '../nativeGeometryBackingFixture.js';
 
@@ -123,12 +121,18 @@ test('FeatureTransformProgramProtocol packs std140 uniforms, validates bounds po
 
 test('FeatureTransformShaderCompiler enforces WGSL safe subset and maps template errors back to exact user lines', () => {
   // Forbidden constructs must be caught with exact 1-based user line/column.
-  const bad1 = validateUserFeatureWgsl('// @group(0) comment is fine\n/* loop { } */\n@group(0) @binding(1) var<storage, read> x: u32;', 'wgsl');
+  const bad1 = validateUserFeatureWgsl(
+    '// @group(0) comment is fine\n/* loop { } */\n@group(0) @binding(1) var<storage, read> x: u32;',
+    'wgsl'
+  );
   assert.ok(bad1.some((d) => d.section === 'wgsl' && d.line === 3 && d.message.includes('@group')));
   assert.ok(bad1.some((d) => d.section === 'wgsl' && d.line === 3 && d.message.includes('@binding')));
   assert.ok(bad1.some((d) => d.section === 'wgsl' && d.line === 3 && d.message.includes('var<storage>')));
 
-  const bad2 = validateUserFeatureWgsl('let x = _mz_arena[0];\nloop { break; }\nwhile (true) { break; }', 'wgsl');
+  const bad2 = validateUserFeatureWgsl(
+    'let x = _mz_arena[0];\nloop { break; }\nwhile (true) { break; }',
+    'wgsl'
+  );
   assert.ok(bad2.some((d) => d.line === 1 && d.message.includes('_mz_')));
   assert.ok(bad2.some((d) => d.line === 2 && d.message.includes('loop')));
   assert.ok(bad2.some((d) => d.line === 3 && d.message.includes('while (true)')));
@@ -154,12 +158,7 @@ test('FeatureTransformShaderCompiler enforces WGSL safe subset and maps template
   );
   assert.deepEqual(helperDiag, { section: 'helpers', line: 2, column: 10, message: 'helper error' });
 
-  const bodyDiag = mapTemplateLineToUserDiagnostic(
-    assembled,
-    assembled.bodyStartLine + 2,
-    5,
-    'body error'
-  );
+  const bodyDiag = mapTemplateLineToUserDiagnostic(assembled, assembled.bodyStartLine + 2, 5, 'body error');
   assert.deepEqual(bodyDiag, { section: 'wgsl', line: 3, column: 5, message: 'body error' });
 });
 
@@ -256,7 +255,11 @@ test('NaniteFeatureTransformPass preserves previous custom program on compilatio
   const slot1 = scene.allocateResourceDynNodeBounds(res1);
   const slot2 = scene.allocateResourceDynNodeBounds(res2);
   assert.equal(slot1, 0);
-  assert.equal(slot2, res1.nodeCount * 4 + 1, 'trailing root slot must be reserved after nodeCount * 4 child slots');
+  assert.equal(
+    slot2,
+    res1.nodeCount * 4 + 1,
+    'trailing root slot must be reserved after nodeCount * 4 child slots'
+  );
   scene.activateResourceDynNodeBounds(res1);
 
   const hdr = pool.allocateFeatureHeader(4);
@@ -358,7 +361,11 @@ test('NaniteFeatureTransformPass preserves previous custom program on compilatio
   const changed2 = pass.encode(makeEnc(), pool, pagePool, undefined, [0, 0, 0], [0, 0, 1], 180, scene);
   assert.equal(changed2, true);
   assert.equal(dispatches, 4);
-  assert.equal(bgCreates, 0, 'updating custom program uniforms must reuse custom compute + leaf/internal/root refit bind groups');
+  assert.equal(
+    bgCreates,
+    0,
+    'updating custom program uniforms must reuse custom compute + leaf/internal/root refit bind groups'
+  );
   pass.settle(true);
 
   pass.clearCustomProgram();
@@ -372,73 +379,6 @@ test('NaniteFeatureTransformPass preserves previous custom program on compilatio
   pagePool.destroy();
   pool.destroy();
   assert.equal(n.stats().backingCount, 0);
-});
-
-test('TileGpuResidency keeps tiles resident under dynamic unbounded or expanded bounds even when static sphere is outside frustum', () => {
-  const staticSphere = new BoundingSphere(new Cartesian3(0, 0, -500), 20);
-  let installed = 0;
-  let visibleCalls = 0;
-  const residency = new TileGpuResidency(
-    [staticSphere],
-    async () => {
-      installed++;
-      return {
-        placements: [],
-        unified: true as const,
-        setVisible() {
-          visibleCalls++;
-        },
-        destroy() {},
-      };
-    },
-    (err) => {
-      throw err;
-    },
-    3000
-  );
-
-  let viewRev = 1;
-  const mockCamera = {
-    positionWC: new Cartesian3(0, 0, 0),
-    directionWC: new Cartesian3(0, 0, 1),
-    upWC: new Cartesian3(0, 1, 0),
-    get frameView() {
-      return { viewRevision: viewRev, projectionRevision: 1 } as unknown as FrameView;
-    },
-    frustum: {
-      computeCullingVolume: () => ({
-        // Only spheres reaching z >= 0 are inside the mock forward frustum.
-        computeVisibility: (s: BoundingSphere) => (s.center.z + s.radius >= 0 ? 1 : -1),
-      }),
-    },
-  } as unknown as Camera;
-
-  // Static sphere at z=-500, r=20 is completely behind frustum -> not visible, not installed.
-  residency.prepareFrame(mockCamera, mockCamera.frameView);
-  assert.equal(residency.diagnostics.visible, 0);
-  assert.equal(installed, 0);
-
-  // Bounded expansion of 400m still behind (z=-500+420=-80 < 0), 500m reaches z=+20 -> visible!
-  residency.setDynamicBoundsPolicy(400, false);
-  residency.prepareFrame(mockCamera, mockCamera.frameView);
-  assert.equal(residency.diagnostics.visible, 0);
-
-  residency.setDynamicBoundsPolicy(500, false);
-  residency.prepareFrame(mockCamera, mockCamera.frameView);
-  assert.equal(residency.diagnostics.visible, 1);
-  assert.equal(installed, 1);
-
-  // Unbounded / refit mode keeps tile visible at any distance.
-  residency.setDynamicBoundsPolicy(0, true);
-  viewRev++;
-  residency.prepareFrame(mockCamera, mockCamera.frameView);
-  assert.equal(residency.diagnostics.visible, 1);
-
-  // Resetting back to static bounds culls again cleanly.
-  residency.setDynamicBoundsPolicy(0, false);
-  residency.prepareFrame(mockCamera, mockCamera.frameView);
-  assert.equal(residency.diagnostics.visible, 0);
-  void visibleCalls;
 });
 
 test('GltfFeatureTransformPass executes custom FeatureTransformProgram, preserves old program on compile error, and reuses bind groups', async (t) => {
@@ -462,7 +402,11 @@ test('GltfFeatureTransformPass executes custom FeatureTransformProgram, preserve
       data: { geometry: 0 },
       geometry: { positions: posBuf, vertexCount: 3 },
       world: Matrix4.clone(Matrix4.IDENTITY),
-      command: { positions: posBuf, indexCount: 3, indirect: undefined } as unknown as import('../../../src/render/gpu/IndexedDraw.js').IndexedDraw,
+      command: {
+        positions: posBuf,
+        indexCount: 3,
+        indirect: undefined,
+      } as unknown as import('../../../src/render/gpu/IndexedDraw.js').IndexedDraw,
     },
   ]);
 
@@ -503,7 +447,11 @@ test('GltfFeatureTransformPass executes custom FeatureTransformProgram, preserve
   assert.equal(pass.updateCustomProgram({ uniformBytes: nextBytes, originEcef: [10, 20, 30] }), true);
   const enc2 = n.backend.device.createCommandEncoder();
   assert.equal(pass.encode(enc2, undefined, [0, 0, 0], [0, 0, 1], 180), true);
-  assert.equal(bgCreates, 0, 'custom glTF uniform/origin update must reuse cached compute & vertex bind groups');
+  assert.equal(
+    bgCreates,
+    0,
+    'custom glTF uniform/origin update must reuse cached compute & vertex bind groups'
+  );
   pass.settle(true);
 
   pass.clearCustomProgram();
@@ -639,17 +587,18 @@ test('S3 NaniteFeatureTransformPass enforces settle(false) rollback, versioned o
     const buf = origCreateBuffer(desc);
     if ((desc.usage & GPUBufferUsage.MAP_READ) !== 0) {
       const storage = new Uint32Array(Math.max(4, Math.ceil(desc.size / 4)));
-      (buf as unknown as { mapAsync: (mode: number, off?: number, size?: number) => Promise<void> }).mapAsync =
-        () =>
-          new Promise<void>((resolve) => {
-            pendingReadbacks.push({
-              activeCount: 0,
-              resolve: () => {
-                resolve();
-              },
-              bytes: storage,
-            });
+      (
+        buf as unknown as { mapAsync: (mode: number, off?: number, size?: number) => Promise<void> }
+      ).mapAsync = () =>
+        new Promise<void>((resolve) => {
+          pendingReadbacks.push({
+            activeCount: 0,
+            resolve: () => {
+              resolve();
+            },
+            bytes: storage,
           });
+        });
       (buf as unknown as { getMappedRange: (off?: number, size?: number) => ArrayBuffer }).getMappedRange =
         () => storage.buffer;
       (buf as unknown as { unmap: () => void }).unmap = () => {};
@@ -699,7 +648,11 @@ test('S3 NaniteFeatureTransformPass enforces settle(false) rollback, versioned o
     transformTableWordOffset: tableWord,
     components: [
       { component: 0, modelMatrix: Matrix4.clone(Matrix4.IDENTITY), materialClass: FEATURE_MATERIAL_OPAQUE },
-      { component: 1, modelMatrix: Matrix4.clone(Matrix4.IDENTITY), materialClass: FEATURE_MATERIAL_TRANSLUCENT },
+      {
+        component: 1,
+        modelMatrix: Matrix4.clone(Matrix4.IDENTITY),
+        materialClass: FEATURE_MATERIAL_TRANSLUCENT,
+      },
     ],
   });
   const preBounds = new Uint32Array(localCount * 8);
@@ -724,7 +677,17 @@ test('S3 NaniteFeatureTransformPass enforces settle(false) rollback, versioned o
   assert.equal(pass.inspectCustomProgram(1)?.sleepState, 'preparing');
 
   // Frame 1: initStatefulFeatures
-  pass.encode(n.backend.device.createCommandEncoder(), pool, pagePool, undefined, [0, 0, 0], [0, 0, 1], 180, undefined, 1000);
+  pass.encode(
+    n.backend.device.createCommandEncoder(),
+    pool,
+    pagePool,
+    undefined,
+    [0, 0, 0],
+    [0, 0, 1],
+    180,
+    undefined,
+    1000
+  );
   pass.settle(true);
   assert.equal(dispatchLabels[dispatchLabels.length - 1], 'nanite.statefulFeatureInit');
   assert.equal(pass.inspectCustomProgram(1)?.simulationTick, 0);
@@ -732,20 +695,54 @@ test('S3 NaniteFeatureTransformPass enforces settle(false) rollback, versioned o
 
   // Frame 2: stepStatefulFeatures -> CANCELLED via settle(false)! Must NOT advance tick or start mapAsync (P0-5/P0-6).
   const beforeCancelDispatches = pass.inspectCustomProgram(1)!.dispatchCount;
-  pass.encode(n.backend.device.createCommandEncoder(), pool, pagePool, undefined, [0, 0, 0], [0, 0, 1], 180, undefined, 1020);
+  pass.encode(
+    n.backend.device.createCommandEncoder(),
+    pool,
+    pagePool,
+    undefined,
+    [0, 0, 0],
+    [0, 0, 1],
+    180,
+    undefined,
+    1020
+  );
   assert.equal(clearBufferCalls, 1, 'clearBuffer must zero activeCount before step dispatch');
   pass.settle(false);
-  assert.equal(pass.inspectCustomProgram(1)?.simulationTick, 0, 'cancelled frame must roll back simulationTick');
+  assert.equal(
+    pass.inspectCustomProgram(1)?.simulationTick,
+    0,
+    'cancelled frame must roll back simulationTick'
+  );
   assert.equal(pass.inspectCustomProgram(1)?.dispatchCount, beforeCancelDispatches);
   assert.equal(pendingReadbacks.length, 0, 'cancelled frame must NEVER launch mapAsync');
 
   // Frame 3: stepStatefulFeatures -> submitted (tick=1, framesSinceReadback becomes 1)
-  pass.encode(n.backend.device.createCommandEncoder(), pool, pagePool, undefined, [0, 0, 0], [0, 0, 1], 180, undefined, 1040);
+  pass.encode(
+    n.backend.device.createCommandEncoder(),
+    pool,
+    pagePool,
+    undefined,
+    [0, 0, 0],
+    [0, 0, 1],
+    180,
+    undefined,
+    1040
+  );
   pass.settle(true);
   assert.equal(pass.inspectCustomProgram(1)?.simulationTick, 1);
 
   // Frame 4: stepStatefulFeatures -> submitted (tick=2, triggers versioned readback #1 with wakeRevision=1)
-  pass.encode(n.backend.device.createCommandEncoder(), pool, pagePool, undefined, [0, 0, 0], [0, 0, 1], 180, undefined, 1060);
+  pass.encode(
+    n.backend.device.createCommandEncoder(),
+    pool,
+    pagePool,
+    undefined,
+    [0, 0, 0],
+    [0, 0, 1],
+    180,
+    undefined,
+    1060
+  );
   pass.settle(true);
   assert.equal(pass.inspectCustomProgram(1)?.simulationTick, 2);
   assert.equal(pendingReadbacks.length, 1);
@@ -767,9 +764,29 @@ test('S3 NaniteFeatureTransformPass enforces settle(false) rollback, versioned o
   );
 
   // Next two readbacks for CURRENT wakeRevision=2 return 0 -> Active -> SleepPending -> Sleeping.
-  pass.encode(n.backend.device.createCommandEncoder(), pool, pagePool, undefined, [0, 0, 0], [0, 0, 1], 180, undefined, 1080);
+  pass.encode(
+    n.backend.device.createCommandEncoder(),
+    pool,
+    pagePool,
+    undefined,
+    [0, 0, 0],
+    [0, 0, 1],
+    180,
+    undefined,
+    1080
+  );
   pass.settle(true);
-  pass.encode(n.backend.device.createCommandEncoder(), pool, pagePool, undefined, [0, 0, 0], [0, 0, 1], 180, undefined, 1100);
+  pass.encode(
+    n.backend.device.createCommandEncoder(),
+    pool,
+    pagePool,
+    undefined,
+    [0, 0, 0],
+    [0, 0, 1],
+    180,
+    undefined,
+    1100
+  );
   pass.settle(true);
   assert.equal(pendingReadbacks.length, 1);
   const rbA = pendingReadbacks.shift()!;
@@ -780,7 +797,17 @@ test('S3 NaniteFeatureTransformPass enforces settle(false) rollback, versioned o
   assert.equal(pass.inspectCustomProgram(1)?.sleepState, 'sleepPending');
 
   // SleepPending triggers immediate confirmation readback on the next step frame.
-  pass.encode(n.backend.device.createCommandEncoder(), pool, pagePool, undefined, [0, 0, 0], [0, 0, 1], 180, undefined, 1120);
+  pass.encode(
+    n.backend.device.createCommandEncoder(),
+    pool,
+    pagePool,
+    undefined,
+    [0, 0, 0],
+    [0, 0, 1],
+    180,
+    undefined,
+    1120
+  );
   pass.settle(true);
   assert.equal(pendingReadbacks.length, 1);
   const rbB = pendingReadbacks.shift()!;
@@ -792,7 +819,17 @@ test('S3 NaniteFeatureTransformPass enforces settle(false) rollback, versioned o
 
   // One lightweight repair pass aligns prev=curr for TAA without calling stepFeature.
   dispatchLabels.length = 0;
-  pass.encode(n.backend.device.createCommandEncoder(), pool, pagePool, undefined, [0, 0, 0], [0, 0, 1], 180, undefined, 1140);
+  pass.encode(
+    n.backend.device.createCommandEncoder(),
+    pool,
+    pagePool,
+    undefined,
+    [0, 0, 0],
+    [0, 0, 1],
+    180,
+    undefined,
+    1140
+  );
   pass.settle(true);
   assert.deepEqual(dispatchLabels, ['nanite.statefulFeatureRepair']);
   const settledDispatchCount = pass.inspectCustomProgram(1)!.dispatchCount;
@@ -825,22 +862,49 @@ test('S3 NaniteFeatureTransformPass enforces settle(false) rollback, versioned o
   assert.equal(pool.hasPendingGpuMigration, true);
   // Cancelled flush keeps migration pending for retry.
   pool.flush(n.backend.device.createCommandEncoder());
-  assert.ok(copyBufferCalls > copiesBeforeGrow, 'pool.flush(encoder) must copy GPU-owned transform spans on growth');
+  assert.ok(
+    copyBufferCalls > copiesBeforeGrow,
+    'pool.flush(encoder) must copy GPU-owned transform spans on growth'
+  );
   pool.settle(false);
-  assert.equal(pool.hasPendingGpuMigration, true, 'cancelled frame must retain old arena backing for migration retry');
+  assert.equal(
+    pool.hasPendingGpuMigration,
+    true,
+    'cancelled frame must retain old arena backing for migration retry'
+  );
   // Submitted flush completes migration and releases old backing cleanly.
   pool.flush(n.backend.device.createCommandEncoder());
   pool.settle(true);
   assert.equal(pool.hasPendingGpuMigration, false);
   dispatchLabels.length = 0;
-  pass.encode(n.backend.device.createCommandEncoder(), pool, pagePool, undefined, [0, 0, 0], [0, 0, 1], 180, undefined, 1300);
+  pass.encode(
+    n.backend.device.createCommandEncoder(),
+    pool,
+    pagePool,
+    undefined,
+    [0, 0, 0],
+    [0, 0, 1],
+    180,
+    undefined,
+    1300
+  );
   pass.settle(true);
   assert.equal(dispatchLabels.length, 0, 'arena growth must never force stateful physics re-integration');
 
   // resetState resets ticks to 0 and re-runs initStatefulFeatures.
   pass.updateCustomProgram({ resetState: true });
   assert.equal(pass.inspectCustomProgram(1)?.simulationTick, 0);
-  pass.encode(n.backend.device.createCommandEncoder(), pool, pagePool, undefined, [0, 0, 0], [0, 0, 1], 180, undefined, 1320);
+  pass.encode(
+    n.backend.device.createCommandEncoder(),
+    pool,
+    pagePool,
+    undefined,
+    [0, 0, 0],
+    [0, 0, 1],
+    180,
+    undefined,
+    1320
+  );
   pass.settle(true);
   assert.deepEqual(dispatchLabels, ['nanite.statefulFeatureInit']);
 
@@ -913,7 +977,11 @@ test('S3 GltfFeatureTransformPass executes stateful physics with materialClass, 
       data: { geometry: 0, color: [0.6, 0.8, 0.95, 0.35] },
       geometry: { positions: posBuf, vertexCount: 3 },
       world: Matrix4.clone(Matrix4.IDENTITY),
-      command: { positions: posBuf, indexCount: 3, indirect: undefined } as unknown as import('../../../src/render/gpu/IndexedDraw.js').IndexedDraw,
+      command: {
+        positions: posBuf,
+        indexCount: 3,
+        indirect: undefined,
+      } as unknown as import('../../../src/render/gpu/IndexedDraw.js').IndexedDraw,
     },
   ]);
 
@@ -929,10 +997,17 @@ test('S3 GltfFeatureTransformPass executes stateful physics with materialClass, 
   );
 
   // Frame 1: init
-  assert.equal(pass.encode(n.backend.device.createCommandEncoder(), undefined, [0, 0, 0], [0, 0, 1], 180, 1000), true);
+  assert.equal(
+    pass.encode(n.backend.device.createCommandEncoder(), undefined, [0, 0, 0], [0, 0, 1], 180, 1000),
+    true
+  );
   pass.settle(true);
   assert.ok(uploadedCompFrames.length >= 1);
-  assert.equal(uploadedCompFrames[0]![3], FEATURE_MATERIAL_TRANSLUCENT, 'translucent glTF draw must encode FEATURE_MATERIAL_TRANSLUCENT in compFrames[0].w');
+  assert.equal(
+    uploadedCompFrames[0]![3],
+    FEATURE_MATERIAL_TRANSLUCENT,
+    'translucent glTF draw must encode FEATURE_MATERIAL_TRANSLUCENT in compFrames[0].w'
+  );
 
   // Frame 2: step -> cancelled via settle(false)
   pass.encode(n.backend.device.createCommandEncoder(), undefined, [0, 0, 0], [0, 0, 1], 180, 1020);
@@ -961,12 +1036,18 @@ test('S3 GltfFeatureTransformPass executes stateful physics with materialClass, 
   assert.equal(pass.inspectCustomProgram(1)?.sleepState, 'sleeping');
 
   // Frame 6: repair prev=curr (no vertex transform!)
-  assert.equal(pass.encode(n.backend.device.createCommandEncoder(), undefined, [0, 0, 0], [0, 0, 1], 180, 1100), false);
+  assert.equal(
+    pass.encode(n.backend.device.createCommandEncoder(), undefined, [0, 0, 0], [0, 0, 1], 180, 1100),
+    false
+  );
   pass.settle(true);
   const sleepDispatches = pass.inspectCustomProgram(1)!.dispatchCount;
 
   // Frame 7: completely idle (0 compute, 0 vertex dispatches)
-  assert.equal(pass.encode(n.backend.device.createCommandEncoder(), undefined, [0, 0, 0], [0, 0, 1], 180, 1120), false);
+  assert.equal(
+    pass.encode(n.backend.device.createCommandEncoder(), undefined, [0, 0, 0], [0, 0, 1], 180, 1120),
+    false
+  );
   pass.settle(true);
   assert.equal(pass.inspectCustomProgram(1)?.dispatchCount, sleepDispatches);
 

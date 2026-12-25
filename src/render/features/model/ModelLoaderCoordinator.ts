@@ -1,5 +1,4 @@
 import { BoundingSphere, Cartesian3, Matrix4 } from '@cesium/core';
-import { readTileFeatureDescriptor, tilePickResolver } from '../virtualGeometry/mztt/MzttPick.js';
 import type { NormalizedFeatureTransformProgramOptions } from '../../../shared/protocol/FeatureTransformProgramProtocol.js';
 import type { NormalizedModelExplodeOptions } from '../../../shared/protocol/ModelStyleProtocol.js';
 import type { ModelCreateConfiguration, ModelSnapshot } from '../../../shared/protocol/ModelProtocol.js';
@@ -15,14 +14,6 @@ import type { SurfaceColorFormat } from '../../pipeline/contracts/SurfaceColor.j
 import type { TemporalGeometry, TemporalIndexedDraw } from '../temporalReconstruction/TemporalGeometry.js';
 import { rigidTemporalMaterialPolicy } from '../../../shared/materials/TemporalMaterialPolicy.js';
 import { readFetchOperation } from '../../../shared/data/ResourceRequest.js';
-import { TileGpuResidency } from '../virtualGeometry/mztt/TileGpuResidency.js';
-import { readTilePlacement } from '../virtualGeometry/mztt/readTilePlacement.js';
-import type { NaniteLoaderGroup } from '../../resources/NaniteLoaderGroup.js';
-import {
-  NANITE_DEFAULT_TILE_RETIRE_DELAY_MS,
-  NANITE_POOL_HIGH_WATERMARK,
-  NANITE_RELAXED_TILE_RETIRE_DELAY_MS,
-} from '../virtualGeometry/unified/NaniteLimits.js';
 import { NaniteUnifiedRuntime } from '../virtualGeometry/unified/NaniteUnifiedRuntime.js';
 import { GltfPbrModelRuntime } from './GltfPbrModelRuntime.js';
 import { parseGltfPbrAsset, unpackGltfPbrContainer } from '../../../shared/data/GltfPbrAsset.js';
@@ -38,7 +29,6 @@ import {
 import { parseMznRootBin } from '../../../shared/nanite/MznFormat.js';
 import type { MznOpenAssetResult } from '../../../shared/nanite/MznProtocol.js';
 import type { CacheBinding } from '../../resources/CacheByteClient.js';
-import type { NativeRootPrimitive } from '../virtualGeometry/NativeRootPrimitive.js';
 import { encodePositionHighLow } from '../../gpu/coordinates/encodePositionHighLow.js';
 import type { GltfStyleController } from './GltfStyleController.js';
 import type { GltfFeatureTransformPass } from './GltfFeatureTransformPass.js';
@@ -50,7 +40,6 @@ import {
   type ModelDraw,
   type ModelInstance,
   type ModelPlacement,
-  type MzttInstance,
   type NanitePbrInstance,
   type TemporalPreparation,
 } from './ModelCollectionTypes.js';
@@ -64,7 +53,6 @@ export interface ModelLoaderHost {
   readonly sources: ModelSourceLoader;
   readonly cache: SceneResourceCache | undefined;
   readonly instances: ReadonlyMap<number, ModelInstance>;
-  readonly loaders: Map<number, NaniteLoaderGroup>;
   readonly gltfStyles: GltfStyleController;
   readonly gltfTransformPass: GltfFeatureTransformPass | undefined;
   readonly outlineGroups: OutlineGroupRegistry;
@@ -95,7 +83,6 @@ export interface ModelLoaderHost {
   computeExplodeFrame(): void;
   refreshExplodeFrame(): void;
   syncUnifiedCustomProgram(runtime: NaniteUnifiedRuntime): Promise<void>;
-  syncResidencyDynamicBounds(): void;
   replayPendingStyleOps(entry: ModelInstance): Promise<void>;
   syncGltfTransforms(entry: ModelInstance, updateManual?: boolean): Promise<void>;
 }
@@ -137,194 +124,14 @@ export class ModelLoaderCoordinator {
     this._nanitePbrMeshCache.clear();
   }
 
-  async releaseLoader(id: number): Promise<void> {
-    const group = this._host.loaders.get(id)!;
-    if (--group.members === 0) {
-      this._host.loaders.delete(id);
-      await group.close();
-    }
-  }
-
-  async loadMztt(entry: ModelInstance, owner: MzttInstance, retirement?: Promise<unknown>): Promise<void> {
-    const host = this._host;
-    const { source, mztt } = entry.configuration;
-    const signal = owner.controller.signal;
-    try {
-      if (retirement !== undefined) {
-        await retirement;
-        signal.throwIfAborted();
-      }
-      if (host.cache !== undefined && source.cache !== undefined && owner.unsubscribe === undefined) {
-        host.cache.binding(source.cache);
-        owner.unsubscribe = host.cache.invalidated.addEventListener((id) => {
-          if (id === undefined || id === source.cache) {
-            this.refreshMztt(entry, owner);
-          }
-        });
-      }
-      const url = host.resources.resolveRequest(readFetchOperation({ url: source.url }).request).url;
-      const request = {
-        url,
-        byteLength: mztt!.byteLength,
-        ...(source.cache === undefined || host.cache === undefined ? {} : { policyId: source.cache }),
-      };
-      const loader = host.loaders.get(entry.loaderId)!;
-      const first = await loader.reads.run(
-        signal,
-        () => host.resources.requestMzttTile(request, signal).promise
-      );
-      signal.throwIfAborted();
-      const { sphere, components, detail } = readTilePlacement(first, entry.configuration);
-      const featureDescriptor = readTileFeatureDescriptor(url, first.metadata);
-      owner.pick = tilePickResolver(
-        entry.id,
-        url,
-        first.metadata,
-        components,
-        host.resources,
-        featureDescriptor
-      );
-      const catalog = mztt!.detailCatalog;
-      const clusteredGlass = components.some(
-        (row) => row.blend && first.geometries[row.geometry]!.kind === 'native'
-      );
-      entry.bounds = sphere;
-      owner.residency = new TileGpuResidency(
-        [sphere],
-        async (installSignal) => {
-          const prepared = await loader.reads.run(
-            installSignal,
-            () => host.resources.requestMzttTile(request, installSignal).promise
-          );
-          installSignal.throwIfAborted();
-          const runtime = (host.unified ??= await (host.unifiedPreparing ??= NaniteUnifiedRuntime.create(
-            host.backend,
-            host.resources,
-            host.outlineGroups
-          ).catch((error) => {
-            host.unifiedPreparing = undefined;
-            throw error;
-          })));
-          installSignal.throwIfAborted();
-          runtime.setColorScale(host.colorScale);
-          if (host.customProgramOptions !== undefined) {
-            await host.syncUnifiedCustomProgram(runtime);
-            installSignal.throwIfAborted();
-          } else if (host.explodeOptions !== undefined) {
-            host.computeExplodeFrame();
-            await runtime.setExplodeEffect(
-              host.explodeOptions,
-              host.explodeOriginEcef,
-              host.explodeUpEcef,
-              host.explodeLayerScale
-            );
-            installSignal.throwIfAborted();
-          }
-          if (clusteredGlass) {
-            await host.ensureGlassOit(true);
-          }
-          const tile = await runtime.mountTile({
-            modelId: entry.id,
-            featureDescriptor,
-            prepared,
-            request,
-            catalog,
-            components,
-            detailCandidates: detail,
-            pickResolve: owner.pick!,
-            loader,
-            signal: installSignal,
-            prepareIndexedGlass: this.prepareMzttDetailSurface,
-          });
-          try {
-            host.registerGeometryWork();
-            host.bumpDrawsRevision();
-            host.refreshExplodeFrame();
-            await host.replayPendingStyleOps(entry);
-            installSignal.throwIfAborted();
-          } catch (error) {
-            await tile.destroy();
-            throw error;
-          }
-          return { ...tile, glassBounds: sphere, clusteredGlass };
-        },
-        (error) => {
-          if (!signal.aborted) {
-            this.fail(entry, error);
-          }
-        },
-        () =>
-          host.unified !== undefined && host.unified.poolOccupancyRatio < NANITE_POOL_HIGH_WATERMARK
-            ? NANITE_RELAXED_TILE_RETIRE_DELAY_MS
-            : NANITE_DEFAULT_TILE_RETIRE_DELAY_MS
-      );
-      host.syncResidencyDynamicBounds();
-      entry.status = 'ready';
-      entry.revision++;
-      host.notify(createModelSnapshot(entry));
-    } catch (error) {
-      if (!signal.aborted) {
-        owner.unsubscribe?.();
-        this.fail(entry, error);
-      }
-    }
-  }
-
-  refreshMztt(entry: ModelInstance, owner: MzttInstance): void {
-    // A replacement root owns its bounds, placement matrices, materials and refinement rows together.
-    owner.controller.abort();
-    const retirement = Promise.all([owner.work, owner.residency?.destroy()]);
-    delete owner.residency;
-    owner.controller = new AbortController();
-    entry.bounds = undefined;
-    entry.status = 'loading';
-    entry.error = undefined;
-    entry.revision++;
-    this._host.notify(createModelSnapshot(entry));
-    owner.work = this.loadMztt(entry, owner, retirement);
-  }
-
-  async prepareMzttTemporal(
-    surfaces: readonly NativeRootPrimitive[],
-    geometry: TemporalGeometry
-  ): Promise<void> {
-    await Promise.all(surfaces.map((primitive) => primitive.prepareTemporal(geometry)));
-  }
-
-  readonly prepareMzttDetailSurface = async (primitive: NativeRootPrimitive, signal: AbortSignal) => {
-    const host = this._host;
-    await primitive.prepareColorFormat('hdr');
-    const prepared = new Set<TemporalGeometry>();
-    for (const geometry of host.temporalOwners) {
-      signal.throwIfAborted();
-      await primitive.prepareTemporal(geometry);
-      prepared.add(geometry);
-    }
-    signal.throwIfAborted();
-    for (const geometry of prepared) {
-      if (!host.temporalOwners.has(geometry)) {
-        primitive.releaseTemporal(geometry);
-      }
-    }
-    primitive.adoptColorFormat(host.colorFormat, host.colorScale);
-    primitive.adoptTemporal(host.temporal);
-    host.bumpDrawsRevision();
-  };
-
-  async retireMztt(owner: MzttInstance): Promise<void> {
-    owner.controller.abort();
-    owner.unsubscribe?.();
-    await owner.residency?.destroy();
-    await owner.work;
-  }
-
   /**
-   * Load a glTF/GLB asset into the unified Nanite VisBuffer pipeline with compact UV clusters
-   * and progressive BC7/BC5 or RGBA8 PBR textures via NaniteTextureBank.
+   * Load a unified `MZN v1` streaming model or clusterized glTF/GLB PBR asset into
+   * `NaniteUnifiedRuntime` with optional progressive PBR/SVT/NTC textures or `MZFT v3` BIM sidecar.
    */
   async loadNanitePbr(entry: ModelInstance, owner: NanitePbrInstance): Promise<void> {
     const host = this._host;
-    const { source, nanitePbr } = entry.configuration;
+    const { source, type } = entry.configuration;
+    const nanitePbr = type === 'mzn' ? (entry.configuration.mzn ?? {}) : entry.configuration.nanitePbr;
     const signal = owner.controller.signal;
     const cacheBinding: CacheBinding | undefined =
       source.cache !== undefined && host.cache !== undefined ? host.cache.binding(source.cache) : undefined;
@@ -390,14 +197,21 @@ export class ModelLoaderCoordinator {
 
       // Unified MZN v1 multi-level streaming geometry path: Resource Worker opens manifest + root.bin
       // (with OPFS cache reuse), verifies CRC-32 + MZDR, and pre-packs all Page 0 coarse roots off-thread.
-      if (nanitePbr?.geometryStreamUrl !== undefined) {
+      const mznManifestUrl =
+        type === 'mzn'
+          ? resolvedUrl
+          : nanitePbr?.geometryStreamUrl !== undefined
+            ? host.resources.resolveRequest(readFetchOperation({ url: nanitePbr.geometryStreamUrl }).request)
+                .url
+            : undefined;
+      if (mznManifestUrl !== undefined) {
         const [openRes, resolvedManifest] = await Promise.all([
           host.resources.mzn(
             {
               action: 'openAsset',
-              manifestUrl: nanitePbr.geometryStreamUrl,
+              manifestUrl: mznManifestUrl,
               ...(source.cache === undefined ? {} : { cacheSourceId: source.cache }),
-              ...(nanitePbr.coalesceTargetBytes === undefined
+              ...(nanitePbr?.coalesceTargetBytes === undefined
                 ? {}
                 : { coalesceTargetBytes: nanitePbr.coalesceTargetBytes }),
             },
@@ -444,11 +258,12 @@ export class ModelLoaderCoordinator {
         const mounted = await runtime.mountMznModel({
           modelId: entry.id,
           assetId: openRes.assetId,
+          manifestUrl: mznManifestUrl,
           mznManifest: openRes.manifest,
           parsedRoot,
           rootPages: openRes.rootPages,
           baseMatrix,
-          descriptor: nanitePbr,
+          descriptor: nanitePbr ?? {},
           ...(resolvedManifest === undefined ? {} : { manifest: resolvedManifest }),
           ...(cacheBinding === undefined ? {} : { cacheBinding }),
           visible: entry.configuration.show,
@@ -459,6 +274,17 @@ export class ModelLoaderCoordinator {
         }
         owner.mounted = mounted;
         entry.bounds = mounted.bounds;
+        host.refreshExplodeFrame();
+        if (host.customProgramOptions !== undefined) {
+          await host.syncUnifiedCustomProgram(runtime);
+        }
+        await host.replayPendingStyleOps(entry);
+        if (runtime.hasGlass) {
+          await host.ensureGlassOit(true);
+        }
+        if (signal.aborted || host.instances.get(entry.id) !== entry) {
+          return;
+        }
         host.registerGeometryWork();
         host.bumpDrawsRevision();
         entry.status = 'ready';

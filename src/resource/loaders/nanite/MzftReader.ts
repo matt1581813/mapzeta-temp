@@ -1,4 +1,4 @@
-import { MeshoptDecoder } from '../../../codecs/meshopt/meshopt_decoder.mjs';
+import { MeshoptDecoder } from '../../codecs/meshopt/meshopt_decoder.mjs';
 import type {
   DecodedFeatureBounds,
   DecodedFeatureNodeGeomEntry,
@@ -12,7 +12,7 @@ import type {
   FeatureResolveTargetsRequest,
   FeatureTargetMatch,
   FeatureTargetResolution,
-} from '../../../../shared/nanite/NativeStream.js';
+} from '../../../shared/nanite/NativeStream.js';
 
 const none = 0xffffffff;
 const MZFB_MAGIC = 0x42465a4d;

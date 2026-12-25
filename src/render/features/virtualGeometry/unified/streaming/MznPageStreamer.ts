@@ -45,6 +45,15 @@ export interface MznPageStreamerHost {
   markReselectAndFeedback(): void;
 }
 
+export interface MznMeshStreamHandle {
+  attachInstance(instanceId: number): void;
+  getResidentDetailPages(): readonly {
+    readonly localPageIndex: number;
+    readonly handle: ResidentPageHandle;
+  }[];
+  unregister(): void;
+}
+
 export interface MznMeshStreamRegistration {
   readonly modelId: number;
   readonly assetId: string;
@@ -62,6 +71,8 @@ export interface MznMeshStreamRegistration {
   readonly sourceTriangles: number;
   readonly rootTriangles: number;
   readonly levelCount: number;
+  readonly needsBeforePublish?: () => boolean;
+  readonly beforePublishPage?: (localPageIndex: number, handle: ResidentPageHandle) => Promise<boolean>;
   readonly onPageInstalled?: (localPageIndex: number, handle: ResidentPageHandle) => void;
   readonly onPageEvicted?: (localPageIndex: number, handle: ResidentPageHandle) => void;
 }
@@ -86,7 +97,7 @@ interface PendingInstallItem {
 interface StreamedMznMeshEntry {
   readonly modelId: number;
   readonly assetId: string;
-  readonly instanceId: number;
+  readonly instanceIds: number[];
   readonly meshIndex: number;
   readonly key: string;
   readonly materialName: string;
@@ -100,6 +111,9 @@ interface StreamedMznMeshEntry {
   readonly sourceTriangles: number;
   readonly rootTriangles: number;
   readonly levelCount: number;
+  readonly needsBeforePublish: (() => boolean) | undefined;
+  readonly beforePublishPage:
+    ((localPageIndex: number, handle: ResidentPageHandle) => Promise<boolean>) | undefined;
   readonly onPageInstalled: ((localPageIndex: number, handle: ResidentPageHandle) => void) | undefined;
   readonly onPageEvicted: ((localPageIndex: number, handle: ResidentPageHandle) => void) | undefined;
 
@@ -109,6 +123,7 @@ interface StreamedMznMeshEntry {
   readonly pagePriority: Uint32Array;
   readonly inflightLocalPages: Set<number>;
   readonly pendingInstallLocalPages: Set<number>;
+  readonly bindingLocalPages: Map<number, ResidentPageHandle>;
   readonly evictedUntilMs: Map<number, number>;
   destroyed: boolean;
 }
@@ -126,6 +141,7 @@ interface ActiveBatch {
 }
 
 export class MznPageStreamer {
+  private readonly _uniqueEntries = new Set<StreamedMznMeshEntry>();
   private readonly _entriesByInstance = new Map<number, StreamedMznMeshEntry>();
   private readonly _entriesByResourceSlot = new Map<number, StreamedMznMeshEntry[]>();
   private readonly _pageKeyToOwner = new Map<
@@ -160,7 +176,7 @@ export class MznPageStreamer {
   }
 
   get hasStreamingMeshes(): boolean {
-    return this._entriesByInstance.size > 0;
+    return this._uniqueEntries.size > 0;
   }
 
   get pendingInstallCount(): number {
@@ -195,8 +211,14 @@ export class MznPageStreamer {
     this._cancelAllInflight();
     this._pendingInstalls.length = 0;
     let evicted = 0;
-    for (const entry of this._entriesByInstance.values()) {
+    for (const entry of this._uniqueEntries) {
       entry.pendingInstallLocalPages.clear();
+      for (const [, handle] of entry.bindingLocalPages) {
+        if (this._host.pool.isPageAlive(handle)) {
+          this._host.pool.releasePage(handle, true);
+        }
+      }
+      entry.bindingLocalPages.clear();
       const pages = Array.from(entry.residentPages.values());
       for (const detail of pages) {
         this._evictDetailPage(entry, detail, true);
@@ -210,12 +232,12 @@ export class MznPageStreamer {
     return evicted;
   }
 
-  registerMesh(reg: MznMeshStreamRegistration): () => void {
+  registerMesh(reg: MznMeshStreamRegistration): MznMeshStreamHandle {
     const maskWords = Math.max(1, Math.ceil(reg.pages.length / 32));
     const entry: StreamedMznMeshEntry = {
       modelId: reg.modelId,
       assetId: reg.assetId,
-      instanceId: reg.instanceId,
+      instanceIds: [reg.instanceId],
       meshIndex: reg.meshIndex,
       key: reg.key,
       materialName: reg.materialName,
@@ -229,6 +251,8 @@ export class MznPageStreamer {
       sourceTriangles: reg.sourceTriangles,
       rootTriangles: reg.rootTriangles,
       levelCount: reg.levelCount,
+      needsBeforePublish: reg.needsBeforePublish,
+      beforePublishPage: reg.beforePublishPage,
       onPageInstalled: reg.onPageInstalled,
       onPageEvicted: reg.onPageEvicted,
       residentPages: new Map(),
@@ -237,18 +261,38 @@ export class MznPageStreamer {
       pagePriority: new Uint32Array(reg.pages.length),
       inflightLocalPages: new Set(),
       pendingInstallLocalPages: new Set(),
+      bindingLocalPages: new Map(),
       evictedUntilMs: new Map(),
       destroyed: false,
     };
 
+    this._uniqueEntries.add(entry);
     this._entriesByInstance.set(reg.instanceId, entry);
     const list = this._entriesByResourceSlot.get(reg.resource.resourceSlot) ?? [];
     list.push(entry);
     this._entriesByResourceSlot.set(reg.resource.resourceSlot, list);
     this._pageKeyToOwner.set(reg.rootPageKey, { entry, localPage: 0 });
 
-    return () => {
-      this._unregisterMesh(entry);
+    return {
+      attachInstance: (instanceId: number) => {
+        if (!entry.destroyed) {
+          entry.instanceIds.push(instanceId);
+          this._entriesByInstance.set(instanceId, entry);
+        }
+      },
+      getResidentDetailPages: () => {
+        if (entry.destroyed || entry.residentPages.size === 0) {
+          return [];
+        }
+        const out: { readonly localPageIndex: number; readonly handle: ResidentPageHandle }[] = [];
+        for (const detail of entry.residentPages.values()) {
+          out.push({ localPageIndex: detail.localPageIndex, handle: detail.handle });
+        }
+        return out;
+      },
+      unregister: () => {
+        this._unregisterMesh(entry);
+      },
     };
   }
 
@@ -286,7 +330,7 @@ export class MznPageStreamer {
     this._lastDemandSerial = submissionSerial;
     const pool = this._host.pool;
 
-    for (const entry of this._entriesByInstance.values()) {
+    for (const entry of this._uniqueEntries) {
       if (entry.destroyed) {
         continue;
       }
@@ -315,7 +359,7 @@ export class MznPageStreamer {
     }
 
     // Clear per-epoch feedback scratch masks after scheduling.
-    for (const entry of this._entriesByInstance.values()) {
+    for (const entry of this._uniqueEntries) {
       entry.wantedMask.fill(0);
       entry.usedMask.fill(0);
       entry.pagePriority.fill(0);
@@ -348,7 +392,7 @@ export class MznPageStreamer {
       const localPage = next.page.localPageIndex;
       entry.pendingInstallLocalPages.delete(localPage);
 
-      if (entry.destroyed || entry.residentPages.has(localPage)) {
+      if (entry.destroyed || entry.residentPages.has(localPage) || entry.bindingLocalPages.has(localPage)) {
         continue;
       }
 
@@ -362,46 +406,91 @@ export class MznPageStreamer {
         continue;
       }
 
-      const detail: ResidentDetailPage = {
-        localPageIndex: localPage,
-        globalPageId: next.page.globalPageId,
-        pageKey,
-        handle,
-        compressedBytes: next.page.compressedBytes,
-        clusterCount: next.page.clusterCount,
-        triangleCount: next.page.totalTriangles,
-        initialPinUntilSerial: this._host.nextSubmissionSerial() + INITIAL_PIN_GRACE_FRAMES,
+      const commitInstalledPage = (): void => {
+        const detail: ResidentDetailPage = {
+          localPageIndex: localPage,
+          globalPageId: next.page.globalPageId,
+          pageKey,
+          handle,
+          compressedBytes: next.page.compressedBytes,
+          clusterCount: next.page.clusterCount,
+          triangleCount: next.page.totalTriangles,
+          initialPinUntilSerial: this._host.nextSubmissionSerial() + INITIAL_PIN_GRACE_FRAMES,
+        };
+        entry.residentPages.set(localPage, detail);
+        this._pageKeyToOwner.set(pageKey, { entry, localPage });
+        this._host.scene.setPageResidency(entry.resource, localPage, handle.clusterSlots);
+        this._host.recordPickSlots(localPage, handle.clusterSlots);
+        entry.onPageInstalled?.(localPage, handle);
+
+        this._pageLoads++;
+        if (next.page.fromCache) {
+          this._cacheHitPages++;
+        } else {
+          this._networkPages++;
+        }
+        const pMeta = entry.pages[localPage];
+        const lod = pMeta?.lodLevel ?? 0;
+        this._recentTransfers.unshift({
+          label: entry.materialName,
+          pageIndex: localPage,
+          lodMin: lod,
+          lodMax: lod,
+          bytes: next.page.compressedBytes,
+          durationMs: Math.max(1, Math.round(next.elapsedMs)),
+          fromCache: next.page.fromCache,
+          ok: true,
+        });
+        if (this._recentTransfers.length > MAX_RECENT_TRANSFERS) {
+          this._recentTransfers.length = MAX_RECENT_TRANSFERS;
+        }
       };
-      entry.residentPages.set(localPage, detail);
-      this._pageKeyToOwner.set(pageKey, { entry, localPage });
-      this._host.scene.setPageResidency(entry.resource, localPage, handle.clusterSlots);
-      this._host.recordPickSlots(localPage, handle.clusterSlots);
-      entry.onPageInstalled?.(localPage, handle);
 
-      this._pageLoads++;
-      if (next.page.fromCache) {
-        this._cacheHitPages++;
+      if (entry.beforePublishPage !== undefined && entry.needsBeforePublish?.() === true) {
+        entry.bindingLocalPages.set(localPage, handle);
+        void entry.beforePublishPage(localPage, handle).then(
+          (ok) => {
+            if (entry.bindingLocalPages.get(localPage) !== handle) {
+              if (pool.isPageAlive(handle)) {
+                pool.releasePage(handle, true);
+              }
+              return;
+            }
+            entry.bindingLocalPages.delete(localPage);
+            if (
+              !ok ||
+              entry.destroyed ||
+              this._destroyed ||
+              this._host.isClosed() ||
+              entry.residentPages.has(localPage) ||
+              !pool.isPageAlive(handle)
+            ) {
+              if (pool.isPageAlive(handle)) {
+                pool.releasePage(handle, true);
+              }
+              return;
+            }
+            commitInstalledPage();
+            this._host.markReselectAndFeedback();
+          },
+          () => {
+            if (entry.bindingLocalPages.get(localPage) === handle) {
+              entry.bindingLocalPages.delete(localPage);
+            }
+            if (pool.isPageAlive(handle)) {
+              pool.releasePage(handle, true);
+            }
+          }
+        );
       } else {
-        this._networkPages++;
-      }
-      const pMeta = entry.pages[localPage];
-      const lod = pMeta?.lodLevel ?? 0;
-      this._recentTransfers.unshift({
-        label: entry.materialName,
-        pageIndex: localPage,
-        lodMin: lod,
-        lodMax: lod,
-        bytes: next.page.compressedBytes,
-        durationMs: Math.max(1, Math.round(next.elapsedMs)),
-        fromCache: next.page.fromCache,
-        ok: true,
-      });
-      if (this._recentTransfers.length > MAX_RECENT_TRANSFERS) {
-        this._recentTransfers.length = MAX_RECENT_TRANSFERS;
+        commitInstalledPage();
+        installed++;
       }
 
-      installed++;
       uploadedBytes += pageGpuBytes;
+      if (installed === 0 && uploadedBytes >= maxGpuBytes) {
+        break;
+      }
     }
 
     if (installed > 0) {
@@ -425,7 +514,7 @@ export class MznPageStreamer {
     let rootTriangles = 0;
     let maxLevels = 0;
 
-    for (const entry of this._entriesByInstance.values()) {
+    for (const entry of this._uniqueEntries) {
       if (entry.destroyed) {
         continue;
       }
@@ -459,7 +548,11 @@ export class MznPageStreamer {
           entryResPages++;
           entryResBytes += pm.compressedBytes;
           states[p] = detail.handle.pinCount > 0 ? '2' : '3';
-        } else if (entry.inflightLocalPages.has(p) || entry.pendingInstallLocalPages.has(p)) {
+        } else if (
+          entry.inflightLocalPages.has(p) ||
+          entry.pendingInstallLocalPages.has(p) ||
+          entry.bindingLocalPages.has(p)
+        ) {
           states[p] = '1';
         } else {
           const coolUntil = entry.evictedUntilMs.get(p);
@@ -467,7 +560,8 @@ export class MznPageStreamer {
         }
       }
 
-      const entryInflight = entry.inflightLocalPages.size + entry.pendingInstallLocalPages.size;
+      const entryInflight =
+        entry.inflightLocalPages.size + entry.pendingInstallLocalPages.size + entry.bindingLocalPages.size;
       rootPages++;
       totalPages += pCount;
       residentPages += entryResPages;
@@ -530,9 +624,10 @@ export class MznPageStreamer {
     this._destroyed = true;
     this._cancelAllInflight();
     this._pendingInstalls.length = 0;
-    for (const entry of Array.from(this._entriesByInstance.values())) {
+    for (const entry of Array.from(this._uniqueEntries)) {
       this._unregisterMesh(entry);
     }
+    this._uniqueEntries.clear();
     this._entriesByInstance.clear();
     this._entriesByResourceSlot.clear();
     this._pageKeyToOwner.clear();
@@ -554,7 +649,7 @@ export class MznPageStreamer {
     }
     const candidatesByAsset = new Map<string, Candidate[]>();
 
-    for (const entry of this._entriesByInstance.values()) {
+    for (const entry of this._uniqueEntries) {
       if (entry.destroyed) {
         continue;
       }
@@ -568,7 +663,8 @@ export class MznPageStreamer {
         if (
           entry.residentPages.has(p) ||
           entry.inflightLocalPages.has(p) ||
-          entry.pendingInstallLocalPages.has(p)
+          entry.pendingInstallLocalPages.has(p) ||
+          entry.bindingLocalPages.has(p)
         ) {
           continue;
         }
@@ -751,7 +847,10 @@ export class MznPageStreamer {
       return;
     }
     entry.destroyed = true;
-    this._entriesByInstance.delete(entry.instanceId);
+    this._uniqueEntries.delete(entry);
+    for (const instanceId of entry.instanceIds) {
+      this._entriesByInstance.delete(instanceId);
+    }
     const resList = this._entriesByResourceSlot.get(entry.resource.resourceSlot);
     if (resList !== undefined) {
       const idx = resList.indexOf(entry);
@@ -771,6 +870,14 @@ export class MznPageStreamer {
     }
     entry.pendingInstallLocalPages.clear();
 
+    // Release any handles currently awaiting async feature pre-binding.
+    for (const [, handle] of entry.bindingLocalPages) {
+      if (this._host.pool.isPageAlive(handle)) {
+        this._host.pool.releasePage(handle, true);
+      }
+    }
+    entry.bindingLocalPages.clear();
+
     // Release all streamed detail pages.
     for (const detail of Array.from(entry.residentPages.values())) {
       this._evictDetailPage(entry, detail, true);
@@ -784,7 +891,7 @@ export class MznPageStreamer {
     }
 
     // Reset per-session transfer telemetry when the last streaming mesh unmounts (clean hot asset switch).
-    if (this._entriesByInstance.size === 0) {
+    if (this._uniqueEntries.size === 0) {
       this._downloadedBytes = 0;
       this._cacheHitBytes = 0;
       this._networkPages = 0;

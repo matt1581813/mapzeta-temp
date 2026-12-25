@@ -1,9 +1,4 @@
 import { NativePageStore } from './loaders/nanite/NativePageStore.js';
-import { TileCache } from './loaders/nanite/mztt/TileCache.js';
-import { readMzttFineRequest, readMzttRequest } from '../shared/nanite/MzttTile.js';
-import type { MzttFineRequest, MzttFineRow, MzttReadRequest } from '../shared/nanite/MzttTile.js';
-import { NativeRootCatalog } from './loaders/nanite/NativeRootCatalog.js';
-import { sectionWord, Slot } from './loaders/nanite/mztt/tileBootstrap.js';
 import type { NativePageStoreOptions } from './loaders/nanite/NativePageStore.js';
 import { readMeshoptGeometryRequest } from '../shared/data/MeshoptGeometry.js';
 import type { MeshoptGeometryRequest } from '../shared/data/MeshoptGeometry.js';
@@ -173,12 +168,6 @@ interface MeshoptGpuGeometryJob {
   readonly options: MeshoptGpuGeometryRequest;
   readonly controller: AbortController;
 }
-interface MzttJob {
-  readonly id: number;
-  readonly operation: 'mzttTile';
-  readonly options: MzttReadRequest;
-  readonly controller: AbortController;
-}
 interface WeatherExchangeJob {
   readonly id: number;
   readonly operation: 'weatherExchange';
@@ -210,18 +199,11 @@ interface MznJob {
   readonly controller: AbortController;
 }
 type Job =
-  | MzttJob
   | WeatherExchangeJob
   | CloudAssetsJob
   | DecodeTextureJob
   | IndexJpegJob
   | MznJob
-  | {
-      readonly id: number;
-      readonly operation: 'mzttFine';
-      readonly options: MzttFineRequest;
-      readonly controller: AbortController;
-    }
   | MeshoptGpuGeometryJob
   | MeshoptGeometryJob
   | NativeStreamJob
@@ -243,14 +225,6 @@ export class ResourceWorkerRuntime {
   private _destroyed = false;
   private readonly _jobs = new Map<number, Job>();
   private _cache: CacheService | undefined;
-  private readonly _tiles = new TileCache({
-    revision: 'viewer-mztt-1',
-    // Retain prepared roots and decoded fine geometry across nine-segment refinement without
-    // evicting earlier tiles when the largest tile opens. Smaller scenes use only what they open.
-    indexBytes: 128 * 1024 * 1024,
-    resourceBytes: 128 * 1024 * 1024,
-  });
-  private readonly _mzttRoutes = new WeakMap<ArrayBuffer, NativeRootCatalog>();
   private readonly _terrainRgb = new TerrainRgbMeshLoader();
   private readonly _weatherExchange = new WeatherExchangeLoader();
   private readonly _cloudAssets = new CloudAssetsLoader();
@@ -262,7 +236,7 @@ export class ResourceWorkerRuntime {
    * @param scope Actual Resource Worker close/reportError capability, fixed once at startup.
    */
   constructor(scope: ResourceWorkerHost, nativeMetadata: NativePageStoreOptions = {}) {
-    this._nativePages = new NativePageStore(nativeMetadata);
+    this._nativePages = new NativePageStore({ ...nativeMetadata, mznStore: this._mznAssets });
     this._scope = scope;
     this._rigidBody = new RigidBodySessionManager((event) => this.sendRigidBodyEvent(event));
   }
@@ -311,7 +285,6 @@ export class ResourceWorkerRuntime {
     }
     this._cache?.destroy();
     this._cache = undefined;
-    this._tiles.destroy();
     this._terrainRgb.destroy();
     this._weatherExchange.clear();
     this._mznAssets.clear();
@@ -333,9 +306,6 @@ export class ResourceWorkerRuntime {
   sendCacheEvent(event: CacheNotification): void {
     if (this._destroyed) {
       return;
-    }
-    if (event.event === 'invalidated') {
-      this._tiles.clear(event.sourceId);
     }
     try {
       this._port!.postMessage({ ...event, version: RESOURCE_PROTOCOL_VERSION });
@@ -404,20 +374,6 @@ export class ResourceWorkerRuntime {
             id: command.id,
             operation: 'cache',
             command: readCacheCommand(command.options),
-            controller,
-          };
-        } else if (command.operation === 'mzttTile') {
-          job = {
-            id: command.id,
-            operation: 'mzttTile',
-            options: readMzttRequest(command.options),
-            controller,
-          };
-        } else if (command.operation === 'mzttFine') {
-          job = {
-            id: command.id,
-            operation: 'mzttFine',
-            options: readMzttFineRequest(command.options),
             controller,
           };
         } else if (command.operation === 'meshoptGpuGeometry') {
@@ -578,13 +534,7 @@ export class ResourceWorkerRuntime {
     let error: ResourceFailure | undefined;
     let opaque = false;
     try {
-      if (job.operation === 'mzttTile') {
-        const policy = job.options.policyId;
-        const binding = policy === undefined ? undefined : this._cache?.tileBinding(policy);
-        value = await this._tiles.loadTile(job.options, binding);
-      } else if (job.operation === 'mzttFine') {
-        value = await this._openMzttGroup(job.options, job.controller.signal);
-      } else if (job.operation === 'meshoptGpuGeometry') {
+      if (job.operation === 'meshoptGpuGeometry') {
         value = await loadMeshoptGpuGeometry(job.options, job.controller.signal);
       } else if (job.operation === 'meshoptGeometry') {
         value = await loadMeshoptGeometry(job.options, job.controller.signal);
@@ -709,12 +659,6 @@ export class ResourceWorkerRuntime {
     }
     try {
       if (this._destroyed || job.controller.signal.aborted) {
-        if (job.operation === 'mzttFine' && success) {
-          this._nativePages.close(job.options.key);
-          for (const row of job.options.additional ?? []) {
-            this._nativePages.close(row.key);
-          }
-        }
         if (job.operation === 'image' && success) {
           (value as ImageBitmap).close();
         }
@@ -735,10 +679,7 @@ export class ResourceWorkerRuntime {
         (job.operation === 'fetch' || job.operation === 'image') && job.request.includeResponseMetadata
           ? (value as ResponseMetadata).body
           : value;
-      const stream =
-        job.operation === 'nativeStream' || job.operation === 'mzttFine'
-          ? (value as NativeStreamReply)
-          : undefined;
+      const stream = job.operation === 'nativeStream' ? (value as NativeStreamReply) : undefined;
       const transfer: Transferable[] =
         stream?.kind === 'preparedBlock'
           ? [stream.bytes]
@@ -862,78 +803,6 @@ export class ResourceWorkerRuntime {
       this._jobs.delete(job.id);
     }
   }
-  /**
-   * @private Open one or more fine detail components sharing the tile bootstrap and route catalog.
-   */
-  private async _openMzttGroup(
-    request: MzttFineRequest,
-    signal: AbortSignal
-  ): Promise<Extract<NativeStreamReply, { kind: 'preparedRoots' }>> {
-    const { tile, catalog } = request;
-    const binding = tile.policyId === undefined ? undefined : this._cache?.tileBinding(tile.policyId);
-    const ready = await this._tiles.loadTile(tile, binding);
-    signal.throwIfAborted();
-    const {
-      bytes,
-      model,
-      signal: catalogLifetime,
-    } = await this._tiles.loadRouteCatalog(ready, catalog, binding);
-    signal.throwIfAborted();
-    catalogLifetime.throwIfAborted();
-    let routes = this._mzttRoutes.get(bytes);
-    if (routes === undefined) {
-      routes = new NativeRootCatalog(bytes, new URL(catalog.url).origin, catalog.url);
-      this._mzttRoutes.set(bytes, routes);
-    }
-    const words = new Uint32Array(ready.metadata);
-    const fineBase = sectionWord(words, Slot.fineIndex);
-    const entries: readonly MzttFineRow[] =
-      request.additional !== undefined && request.additional.length > 0
-        ? [{ row: request.row, key: request.key }, ...request.additional]
-        : [{ row: request.row, key: request.key }];
-    const openRow = async ({ row, key }: MzttFineRow) => {
-      const directory = await this._tiles.loadFineIndex(ready, row, binding);
-      signal.throwIfAborted();
-      catalogLifetime.throwIfAborted();
-      const ordinal = words[fineBase + row * 20 + 4]!;
-      const geometry = ready.geometries[ordinal]!;
-      if (geometry.kind !== 'native') {
-        throw new Error('MZTT fine index must reference native geometry.');
-      }
-      return await this._nativePages.openMzttDetail(
-        key,
-        routes.read(ordinal),
-        directory,
-        geometry.data,
-        signal,
-        (range, identity, verify, page) =>
-          this._tiles.readGeometryRange(range, identity, verify, binding, {
-            model,
-            signal: catalogLifetime,
-            id: 'geometry/' + ordinal + '/' + page,
-          })
-      );
-    };
-    if (entries.length === 1) {
-      return await openRow(entries[0]!);
-    }
-    const replies = await Promise.allSettled(entries.map(openRow));
-    const failure = replies.find((reply) => reply.status === 'rejected');
-    if (failure !== undefined) {
-      for (const reply of replies) {
-        if (reply.status === 'fulfilled') {
-          this._nativePages.close(reply.value.key);
-        }
-      }
-      throw failure.reason;
-    }
-    return {
-      kind: 'preparedRoots',
-      key: request.key,
-      rows: replies.flatMap((reply) => (reply.status === 'fulfilled' ? reply.value.rows : [])),
-    };
-  }
-
   private _postFailure(id: number, operation: ResourceOperationKind, error: ResourceFailure): void {
     const transfer = error.response instanceof ArrayBuffer ? [error.response] : [];
     this._port!.postMessage(
@@ -1006,7 +875,6 @@ export class ResourceWorkerRuntime {
     if (command.action === 'destroy') {
       await cache.execute(job.id, command, job.controller);
       this._cache = undefined;
-      this._tiles.clear();
       return undefined;
     }
     return await cache.execute(job.id, command, job.controller, onProgress);

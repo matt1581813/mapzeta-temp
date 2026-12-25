@@ -1,5 +1,4 @@
 import { readNativeStreamRequest } from '../../shared/nanite/NativeStream.js';
-import type { MzttFineRequest, MzttReadRequest, PreparedMzttTile } from '../../shared/nanite/MzttTile.js';
 import { readMeshoptGeometryRequest } from '../../shared/data/MeshoptGeometry.js';
 import type { MeshoptGeometryData } from '../../shared/data/MeshoptGeometry.js';
 import { readMeshoptGpuGeometryRequest } from '../../shared/data/MeshoptGpuGeometry.js';
@@ -112,8 +111,6 @@ interface Pending {
     | 'nativeRoot'
     | 'nativeGeometry'
     | 'nativeStream'
-    | 'mzttTile'
-    | 'mzttFine'
     | 'meshoptGeometry'
     | 'meshoptGpuGeometry'
     | 'weatherExchange'
@@ -692,40 +689,6 @@ export class ResourceClient {
       0
     ) as ResourceOperation<NativeStreamResult>;
   }
-
-  requestMzttTile(input: MzttReadRequest, signal: AbortSignal): ResourceOperation<PreparedMzttTile> {
-    const request = readFetchOperation({ url: input.url, responseType: 'arraybuffer' }).request;
-    return this._enqueue(
-      'mzttTile',
-      input,
-      undefined,
-      undefined,
-      request,
-      signal,
-      0
-    ) as ResourceOperation<PreparedMzttTile>;
-  }
-
-  requestMzttFine(
-    input: MzttFineRequest,
-    signal: AbortSignal,
-    onReceive?: () => void
-  ): ResourceOperation<NativeStreamResult> {
-    const request = readFetchOperation({ url: input.tile.url, responseType: 'arraybuffer' }).request;
-    return this._enqueue(
-      'mzttFine',
-      input,
-      undefined,
-      undefined,
-      request,
-      signal,
-      0,
-      true,
-      undefined,
-      undefined,
-      onReceive
-    ) as ResourceOperation<NativeStreamResult>;
-  }
   /**
    * @param options New geographic tile x/y/level and optional ellipsoid radii.
    * @returns Bounded CPU preparation/publication operation.
@@ -1227,8 +1190,6 @@ export class ResourceClient {
       kind === 'nativeRoot' ||
       kind === 'nativeGeometry' ||
       kind === 'nativeStream' ||
-      kind === 'mzttTile' ||
-      kind === 'mzttFine' ||
       kind === 'meshoptGeometry' ||
       kind === 'meshoptGpuGeometry' ||
       kind === 'preparation'
@@ -1873,8 +1834,8 @@ export class ResourceClient {
       item.kind === 'cloudAssets' ||
       item.kind === 'decodeTexture' ||
       item.kind === 'indexJpeg' ||
-      isPreparedPages ||
-      item.kind === 'mzttFine'
+      item.kind === 'mzn' ||
+      isPreparedPages
     ) {
       this._finish(item);
       return;

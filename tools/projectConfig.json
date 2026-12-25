@@ -25,7 +25,6 @@
       "tests/tools/checkWgsl.test.mjs",
       "tests/main/parseViewerOptions.test.ts",
       "tests/main/SceneAssetLoader.test.ts",
-      "tests/shared/MzttTile.test.ts",
       "tests/shared/textures/TextureCodecs.test.ts",
       "tests/shared/textures/JpegIndexer.test.ts",
       "tests/shared/textures/SvtTypes.test.ts",
@@ -38,7 +37,6 @@
       "tests/resource/TextureSupercompressionAndKtx2.test.ts",
       "tests/resource/PrepareAdmittedRoot.test.ts",
       "tests/resource/IndexedBlobStoreDeferredTouch.test.ts",
-      "tests/render/TileGpuResidency.test.ts",
       "tests/render/unifiedNanite/NativeGlassOit.test.ts",
       "tests/render/unifiedNanite/NaniteLimitsAndPacking.test.ts",
       "tests/render/unifiedNanite/FreeSpanAllocator.test.ts",
@@ -231,7 +229,6 @@
       "tests/render/resources/TerrainRgbSourceLoader.test.ts"
     ],
     "naniteUnitEntries": [
-      "tests/shared/MzttTile.test.ts",
       "tests/shared/textures/TextureCodecs.test.ts",
       "tests/shared/textures/JpegIndexer.test.ts",
       "tests/shared/textures/SvtTypes.test.ts",
@@ -247,7 +244,6 @@
       "tests/resource/PrepareAdmittedRoot.test.ts",
       "tests/resource/PrimitiveFracturer.test.ts",
       "tests/resource/rigidBody/RigidBodyWorld.test.ts",
-      "tests/render/TileGpuResidency.test.ts",
       "tests/render/unifiedNanite/NativeGlassOit.test.ts",
       "tests/render/unifiedNanite/NaniteLimitsAndPacking.test.ts",
       "tests/render/unifiedNanite/FreeSpanAllocator.test.ts",

@@ -1,5 +1,6 @@
-import { MzftReader } from './mztt/MzftReader.js';
-import { MzttFeatureExtractor } from '../../features/fracture/MzttFeatureExtractor.js';
+import { MzftReader } from './MzftReader.js';
+import { MznFeatureExtractor } from '../../features/fracture/MznFeatureExtractor.js';
+import type { MznAssetStore } from './mzn/MznAssetStore.js';
 import { fractureTriangleMesh } from '../../features/fracture/PrimitiveFracturer.js';
 import { NativeRootCatalog } from './NativeRootCatalog.js';
 import { NATIVE_DETAIL_READ_LANES } from '../../../shared/nanite/NativeProfileLimits.js';
@@ -11,8 +12,6 @@ import {
   nativeLodClusterStride,
   readNativeLodDirectory,
 } from '../../../shared/nanite/NativeLodDirectory.js';
-import { residentLodDirectory } from './mztt/residentLodDirectory.js';
-import type { ResidentLodDirectory } from './mztt/residentLodDirectory.js';
 import { readNativeLodBinaryDirectory } from '../../../shared/nanite/NativeLodBinaryDirectory.js';
 import { runWorkerCpu } from '../../scheduler/workerCpuBudget.js';
 import type { NativePageAddressMetadata, NativePageInstallation } from './readNativeGeometryPages.js';
@@ -91,11 +90,14 @@ export interface NativePageStoreOptions {
   readonly maximumResources?: number;
   /** Reserved directory bytes plus worst-case retained address graphs;default8MiB,maximum256MiB. */
   readonly maximumBytes?: number;
+  /** Shared Resource Worker `MZN v1` asset store used by `fractureMznFeature`. */
+  readonly mznStore?: MznAssetStore;
 }
 /** Resource-only bounded address metadata. It never owns GPU state or interprets prepared as GPU-resident. */
 export class NativePageStore {
   private readonly _features = new MzftReader();
-  private readonly _fractureExtractor = new MzttFeatureExtractor();
+  private readonly _mznFractureExtractor = new MznFeatureExtractor();
+  private readonly _mznStore: MznAssetStore | undefined;
   private readonly _entries = new Map<string, Entry>();
   private readonly _preparedCatalogs = new Map<string, PreparedCatalog>();
   private readonly _gpuCache = new Map<MeshoptGpuMetadata, { entry: Entry; page: number; bytes: number }>();
@@ -118,6 +120,7 @@ export class NativePageStore {
     }
     this._maximumResources = resources;
     this._maximumBytes = bytes;
+    this._mznStore = options.mznStore;
   }
   /** Explicit diagnostic boundary, never polled by the render loop. */
   get diagnostics() {
@@ -130,69 +133,6 @@ export class NativePageStore {
     return { entries: this._entries.size, pages, pending, reservedBytes: this._bytes };
   }
 
-  /** Adopt a verified MZTT root and its external binary directory under this visibility generation. */
-  async openMzttDetail(
-    key: string,
-    input: Extract<NativeStreamRequest, { action: 'open' }>,
-    directory: ArrayBuffer,
-    data: NativeGeometryData,
-    signal: AbortSignal,
-    readVerified: VerifiedMeshoptReader
-  ): Promise<Extract<NativeStreamReply, { kind: 'preparedRoots' }>> {
-    const gpuPages = input.geometry.gpuPages;
-    if (gpuPages === undefined) {
-      throw new Error('MZTT fine detail requires the GPU meshopt route profile.');
-    }
-    signal.throwIfAborted();
-    const opened = await this._open(input, signal, directory, key);
-    try {
-      this._entries.get(key)!.meshoptReader = readVerified;
-      const root = opened.directory.pages[0]!;
-      // prepareTile already admitted every cluster, source span and reference in the Resource-owned root.
-      // Switching its draw cut updates only per-cluster first indices and total triangles on owned transfer copies.
-      const prepared = await runWorkerCpu(() => {
-        signal.throwIfAborted();
-        return prepareAdmittedRoot(data, root);
-      }, 1);
-      if (
-        prepared.vertexCount !== root.vertexCount ||
-        prepared.triangleCount !== root.triangleCount ||
-        prepared.clusterCount !== nativeLodClusterCount(root.clusters) ||
-        !_matchesClusterParameters(root.clusters, prepared.parameters)
-      ) {
-        throw new Error('MZTT root layout differs from the fine directory.');
-      }
-      signal.throwIfAborted();
-      const { pageIndex, vertexBase, indexBase, ...installation } = prepared;
-      return {
-        kind: 'preparedRoots',
-        key,
-        rows: [
-          {
-            directory: directory.slice(0),
-            root: {
-              kind: 'page',
-              key,
-              pageIndex,
-              vertexBase,
-              indexBase,
-              data: installation,
-            },
-            routing: {
-              urls: input.geometry.details.map((detail) => detail.url),
-              bytes: Uint32Array.from(input.geometry.details, (detail) => {
-                const page = gpuPages[detail.pageIndex]!;
-                return detail.byteLength + page.source.storedByteLength + page.metadata.byteLength;
-              }),
-            },
-          },
-        ],
-      };
-    } catch (error) {
-      this.close(key);
-      throw error;
-    }
-  }
   /** Execute already-admitted work inside the normal Resource job's native/server credit.
    * @param request Directory open, one requested page, or explicit close.
    * @param signal Existing job cancellation; close also aborts the entry's in-flight work.
@@ -238,12 +178,16 @@ export class NativePageStore {
     if (request.action === 'readFeatureBounds') {
       return { kind: 'featureBounds', bounds: await this._features.readBounds(request, signal) };
     }
-    if (request.action === 'fractureMzttFeature') {
-      const mountedCatalog =
-        request.catalog === undefined
-          ? undefined
-          : this._preparedCatalogs.get(request.catalog.url)?.catalog;
-      const extracted = await this._fractureExtractor.extract(request, this._features, mountedCatalog, signal);
+    if (request.action === 'fractureMznFeature') {
+      if (this._mznStore === undefined) {
+        throw new Error('MZN asset store is not attached to NativePageStore.');
+      }
+      const extracted = await this._mznFractureExtractor.extract(
+        request,
+        this._mznStore,
+        this._features,
+        signal
+      );
       const pkg = await runWorkerCpu(() => {
         signal.throwIfAborted();
         return fractureTriangleMesh({
@@ -489,7 +433,6 @@ export class NativePageStore {
    */
   destroy(): void {
     this._features.clear();
-    this._fractureExtractor.clear();
     for (const key of this._preparedCatalogs.keys()) {
       this._releasePreparedRoots(key, false);
     }
@@ -654,27 +597,16 @@ export class NativePageStore {
     readonly key: string;
     readonly directory: NativeLodDirectory<Uint32Array>;
   }>;
-  private _open(
-    request: Extract<NativeStreamRequest, { action: 'open' }>,
-    signal: AbortSignal,
-    preparedDirectory: ArrayBuffer,
-    streamKey: string
-  ): Promise<{
-    readonly kind: 'opened';
-    readonly key: string;
-    readonly directory: ResidentLodDirectory;
-  }>;
   private async _open(
     request: Extract<NativeStreamRequest, { action: 'open' }>,
     signal: AbortSignal,
-    preparedDirectory?: ArrayBuffer,
-    streamKey?: string
+    preparedDirectory?: ArrayBuffer
   ): Promise<{
     readonly kind: 'opened';
     readonly key: string;
-    readonly directory: NativeLodDirectory | ResidentLodDirectory;
+    readonly directory: NativeLodDirectory;
   }> {
-    const key = streamKey ?? request.directory.url;
+    const key = request.directory.url;
     if (this._entries.has(key)) {
       throw new Error('Native stream already open.');
     }
@@ -702,9 +634,7 @@ export class NativePageStore {
           ? readNativeLodDirectory(
               JSON.parse(new TextDecoder().decode(await loadNativeBlock(request.directory, active)))
             )
-          : streamKey === undefined
-            ? readNativeLodBinaryDirectory(preparedDirectory)
-            : residentLodDirectory(preparedDirectory);
+          : readNativeLodBinaryDirectory(preparedDirectory);
       active.throwIfAborted();
       if (directory.pages.length !== request.geometry.pageCount) {
         throw new Error('Native directory/catalog page count mismatch.');
@@ -733,15 +663,14 @@ export class NativePageStore {
       }
       this._bytes += graphBytes;
       entry.bytes += graphBytes;
-      if (preparedDirectory !== undefined && streamKey === undefined) {
-        // Non-MZTT opens transfer the original directory buffer, detaching it. Retain independently owned page checks.
+      if (preparedDirectory !== undefined) {
+        // Transferred directory buffer is detached on postMessage; retain independently owned page checks.
         entry.pages = directory.pages.map((page) => ({
           ...page,
           dependencies: Array.from(page.dependencies),
           clusters: page.clusters.slice(),
         }));
       } else {
-        // MZTT replies transfer a copy while the Resource cache retains the original directory backing.
         entry.pages = directory.pages;
       }
       return { kind: 'opened', key, directory };

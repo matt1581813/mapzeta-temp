@@ -274,7 +274,7 @@ export class ModelDestructionCoordinator {
     const filter = modelIds !== undefined ? new Set(modelIds) : undefined;
     const tasks: Promise<void>[] = [];
     for (const entry of this._host.instances.values()) {
-      if (entry.status !== 'ready' || entry.mztt === undefined) {
+      if (entry.status !== 'ready' || entry.nanitePbr === undefined) {
         continue;
       }
       if (filter !== undefined && !filter.has(entry.id)) {
@@ -615,8 +615,7 @@ export class ModelDestructionCoordinator {
       const autoOptions: NormalizedFeatureFractureOptions = {
         pattern: 'auto',
         material: cand.piece.material ?? (cand.piece.translucent ? 'glass' : 'concrete'),
-        pieceCount:
-          cand.piece.resolvedMaterial?.fractureType === 'radial' || cand.piece.translucent ? 6 : 5,
+        pieceCount: cand.piece.resolvedMaterial?.fractureType === 'radial' || cand.piece.translucent ? 6 : 5,
         impulse: Math.min(10, Math.max(2.5, cand.closingSpeed * 0.35)),
         angularImpulse: Math.min(14, Math.max(3, cand.closingSpeed * 0.45)),
         gravity: this._host.fractureRuntime.gravity,
@@ -865,7 +864,7 @@ export class ModelDestructionCoordinator {
     if (entry.status !== 'ready') {
       return null;
     }
-    if (entry.mztt !== undefined) {
+    if (entry.nanitePbr !== undefined) {
       const ctx = this._host.unified?.getFractureTileContext(entry.id);
       if (ctx === undefined) {
         return null;

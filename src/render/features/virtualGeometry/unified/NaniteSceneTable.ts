@@ -539,7 +539,7 @@ export class NaniteSceneTable {
     }
     this._staticBuf.ensureCapacity(
       this._resourceFreelist.capacity * NANITE_RESOURCE_RECORD_WORDS,
-      Math.max(this._hierarchyAlloc.capacity, this._hierarchyAlloc.highWater),
+      this._hierarchyAlloc.highWater,
       this._hierarchyAlloc.highWater
     );
 
@@ -645,7 +645,7 @@ export class NaniteSceneTable {
     }
     this._staticBuf.ensureCapacity(
       this._resourceFreelist.capacity * NANITE_RESOURCE_RECORD_WORDS,
-      Math.max(this._hierarchyAlloc.capacity, this._hierarchyAlloc.highWater),
+      this._hierarchyAlloc.highWater,
       this._hierarchyAlloc.highWater
     );
 
@@ -950,7 +950,7 @@ export class NaniteSceneTable {
       }
       this._staticBuf.ensureCapacity(
         this._resourceFreelist.capacity * NANITE_RESOURCE_RECORD_WORDS,
-        Math.max(this._hierarchyAlloc.capacity, this._hierarchyAlloc.highWater),
+        this._hierarchyAlloc.highWater,
         this._hierarchyAlloc.highWater
       );
       res.nodeCentroidOffset = offset;

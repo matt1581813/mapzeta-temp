@@ -623,39 +623,25 @@ describe('ResourceClient: actual credit, ownership and protocol failure', () => 
     const result = await operation.promise;
     assert.equal(result.kind, 'preparedPages');
   });
-  it('publishes mzttFine directly without queuing in PublicationQueue and invokes onReceive on reply', async () => {
+  it('publishes MZN v1 stream results directly without queuing in PublicationQueue', async () => {
     const f = await fixture();
     f.client.setFramePending(true);
-    let received = 0;
     const operation = watch(
-      f.client.requestMzttFine(
-        {
-          tile: { url: 'https://example.com/tile.mztt', byteLength: 4096 },
-          catalog: {
-            url: 'https://example.com/routes.mzct',
-            byteLength: 1024,
-            sha256: 'a'.repeat(64),
-          },
-          row: 0,
-          key: 'fine-key',
-        },
-        new AbortController().signal,
-        () => {
-          received++;
-        }
-      )
+      f.client.mzn({ action: 'closeAsset', assetId: 'mzn_1' }, new AbortController().signal, 4)
     );
     f.port.emit({
       type: 'result',
       version: RESOURCE_PROTOCOL_VERSION,
       id: operation.id,
-      operation: 'mzttFine',
+      operation: 'mzn',
       success: true,
-      result: { kind: 'closed', key: 'fine-key' },
+      result: { action: 'closeAsset', assetId: 'mzn_1', closed: true },
     });
-    assert.equal(received, 1);
     assert.equal(f.client.publications.diagnostics.pending, 0);
-    assert.deepEqual(await operation.promise, { kind: 'closed', key: 'fine-key' });
-    assert.equal(received, 1);
+    assert.deepEqual(await operation.promise, {
+      action: 'closeAsset',
+      assetId: 'mzn_1',
+      closed: true,
+    });
   });
 });

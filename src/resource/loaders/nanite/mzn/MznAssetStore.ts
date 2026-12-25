@@ -18,6 +18,7 @@ import type { ModelCacheIdentity } from '../../../cache/IndexedBlobStore.js';
 import type { BlobCacheTicket } from '../../../../shared/data/CacheData.js';
 import {
   MZN_PACK_INLINE_ROOT,
+  MZDR_CLUSTER_META_FULL_LEAF,
   parseMznRootBin,
   readMznManifest,
   type MznManifest,
@@ -45,6 +46,17 @@ interface RamPageEntry {
   readonly bytes: Uint8Array<ArrayBuffer>;
 }
 
+interface MeshExtractionMeta {
+  readonly localPageCount: number;
+  readonly globalPageStart: number;
+  readonly pageClusterCounts: readonly number[];
+  readonly fullLeafClustersByPage: ReadonlyMap<number, ReadonlySet<number>>;
+}
+
+export interface MznMeshExtractionInfo extends MeshExtractionMeta {
+  readonly resolvedAssetId: string;
+}
+
 interface OpenedMznAsset {
   readonly assetId: string;
   readonly manifestUrl: string;
@@ -52,6 +64,8 @@ interface OpenedMznAsset {
   readonly packUrls: readonly string[];
   readonly packByteLengths: readonly number[];
   readonly pageDirectory: readonly MznPageDirectoryEntry[];
+  readonly meshExtraction: readonly MeshExtractionMeta[];
+  readonly rootInlinePages: ReadonlyMap<number, Uint8Array<ArrayBuffer>>;
   readonly cacheBinding: BlobCacheBinding | undefined;
   readonly cacheModel: ModelCacheIdentity | undefined;
   readonly defaultCoalesceBytes: number;
@@ -97,6 +111,166 @@ export class MznAssetStore {
     this._assets.clear();
     this._ramLru.clear();
     this._ramLruBytes = 0;
+  }
+
+  /** Return per-mesh FULL_LEAF metadata for fracture extraction without extra network I/O. */
+  getMeshExtractionInfo(
+    assetId: string,
+    manifestUrl: string,
+    meshIndex: number,
+    signal: AbortSignal
+  ): Promise<MznMeshExtractionInfo> {
+    signal.throwIfAborted();
+    let asset = this._assets.get(assetId);
+    if (asset === undefined) {
+      for (const candidate of this._assets.values()) {
+        if (candidate.manifestUrl === manifestUrl) {
+          asset = candidate;
+          break;
+        }
+      }
+    }
+    if (asset === undefined) {
+      return Promise.reject(new Error(`Unknown or closed MZN asset '${assetId}' (${manifestUrl}).`));
+    }
+    const meta = asset.meshExtraction[meshIndex];
+    if (meta === undefined) {
+      return Promise.reject(
+        new RangeError(`MZN meshIndex ${meshIndex} out of range (${asset.meshExtraction.length}).`)
+      );
+    }
+    return Promise.resolve({
+      resolvedAssetId: asset.assetId,
+      localPageCount: meta.localPageCount,
+      globalPageStart: meta.globalPageStart,
+      pageClusterCounts: meta.pageClusterCounts,
+      fullLeafClustersByPage: meta.fullLeafClustersByPage,
+    });
+  }
+
+  /** Read raw compressed `MZPG` bytes for a single page (inline root, RAM LRU, OPFS, or HTTP Range). */
+  async readRawPageBytes(
+    assetId: string,
+    globalPageId: number,
+    signal: AbortSignal
+  ): Promise<Uint8Array<ArrayBuffer>> {
+    signal.throwIfAborted();
+    const asset = this._assets.get(assetId);
+    if (asset === undefined) {
+      throw new Error(`Unknown or closed MZN assetId: ${assetId}`);
+    }
+    const entry = asset.pageDirectory[globalPageId];
+    if (entry === undefined) {
+      throw new RangeError(`MZN globalPageId ${globalPageId} out of bounds.`);
+    }
+    if (entry.packIndex === MZN_PACK_INLINE_ROOT) {
+      const inline = asset.rootInlinePages.get(globalPageId);
+      if (inline !== undefined) {
+        return inline;
+      }
+      throw new Error(`MZN inline root page ${globalPageId} was not retained for extraction.`);
+    }
+    const blockId = `p:${entry.globalPageId}`;
+    const ramKey = `${asset.assetId}/${blockId}`;
+    const ramHit = this._getRamPage(ramKey);
+    if (ramHit !== undefined) {
+      return ramHit;
+    }
+    let ticket: BlobCacheTicket | undefined;
+    let ttlMs = 0;
+    if (asset.cacheBinding !== undefined && asset.cacheModel !== undefined) {
+      const opfsHit = await asset.cacheBinding.readCachedModelBlock(
+        asset.cacheModel,
+        blockId,
+        entry.compressedBytes
+      );
+      signal.throwIfAborted();
+      if (opfsHit.hit && opfsHit.bytes !== undefined) {
+        const view = new Uint8Array(opfsHit.bytes);
+        this._putRamPage(ramKey, view);
+        return view;
+      }
+      ticket = opfsHit.ticket;
+      ttlMs = opfsHit.ttlMs;
+    }
+    const packLen = asset.packByteLengths[entry.packIndex] ?? 0;
+    const isWholeFile =
+      asset.manifest.streaming.packMode === 'discrete' ||
+      (entry.byteOffset === 0 && entry.compressedBytes === packLen);
+    const url = asset.packUrls[entry.packIndex]!;
+    const bytes = await this._fetchSpanBytes(
+      url,
+      packLen,
+      entry.byteOffset,
+      entry.byteOffset + entry.compressedBytes - 1,
+      isWholeFile,
+      signal
+    );
+    this._putRamPage(ramKey, bytes);
+    if (
+      asset.cacheBinding !== undefined &&
+      asset.cacheModel !== undefined &&
+      ticket !== undefined &&
+      ttlMs > 0
+    ) {
+      asset.cacheBinding.storeCachedModelBlock(asset.cacheModel, blockId, bytes, ticket, ttlMs, signal);
+    }
+    return bytes;
+  }
+
+  private async _fetchSpanBytes(
+    url: string,
+    packLen: number,
+    startByte: number,
+    endByte: number,
+    isWholeFile: boolean,
+    signal: AbortSignal
+  ): Promise<Uint8Array<ArrayBuffer>> {
+    const expectedSpanBytes = endByte - startByte + 1;
+    if (isWholeFile) {
+      const resp = await fetch(url, { signal });
+      if (!resp.ok) {
+        throw new Error(`MZN discrete pack fetch failed (${resp.status}): ${url}`);
+      }
+      const ab = await resp.arrayBuffer();
+      if (ab.byteLength !== expectedSpanBytes) {
+        throw new RangeError(
+          `MZN discrete pack size mismatch (${ab.byteLength} !== ${expectedSpanBytes}): ${url}`
+        );
+      }
+      return new Uint8Array(ab);
+    }
+    const rangeHeader = `bytes=${startByte}-${endByte}`;
+    const resp = await fetch(url, { headers: { Range: rangeHeader }, signal });
+    if (resp.status === 206) {
+      const cr = resp.headers.get('content-range');
+      if (cr !== null) {
+        const prefix = `bytes ${startByte}-${endByte}/`;
+        if (!cr.startsWith(prefix)) {
+          throw new RangeError(`MZN Content-Range mismatch: got '${cr}', expected '${prefix}*'.`);
+        }
+      }
+      const ab = await resp.arrayBuffer();
+      if (ab.byteLength !== expectedSpanBytes) {
+        throw new RangeError(`MZN Range truncated (${ab.byteLength} !== ${expectedSpanBytes}): ${url}`);
+      }
+      return new Uint8Array(ab);
+    }
+    if (resp.status === 200) {
+      const contentLen = Number(resp.headers.get('content-length') ?? packLen);
+      if (contentLen > MAX_FULL_FALLBACK_200_BYTES) {
+        await resp.body?.cancel();
+        throw new Error(
+          `MZN server ignored Range header (HTTP 200 on ${contentLen} B pack); aborting to prevent bandwidth flood: ${url}`
+        );
+      }
+      const ab = await resp.arrayBuffer();
+      if (endByte + 1 > ab.byteLength) {
+        throw new RangeError(`MZN HTTP 200 fallback shorter than requested range: ${url}`);
+      }
+      return new Uint8Array(ab.slice(startByte, endByte + 1));
+    }
+    throw new Error(`MZN Range fetch failed (${resp.status}): ${url}`);
   }
 
   async execute(
@@ -222,6 +396,9 @@ export class MznAssetStore {
     const rootPageEntries = parsed.pageDirectory.filter(
       (p) => p.localPageIndex === 0 && p.packIndex === MZN_PACK_INLINE_ROOT
     );
+    const retainInlinePages =
+      manifest.featureSidecar !== undefined || parsed.rootPagesBytes <= 8 * 1024 * 1024;
+    const rootInlinePages = new Map<number, Uint8Array<ArrayBuffer>>();
     const rootPages: MznPrepackedPage[] = await Promise.all(
       rootPageEntries.map((entry) => {
         const pageSlice = new Uint8Array(
@@ -229,6 +406,11 @@ export class MznAssetStore {
           parsed.rootPagesOffset + entry.byteOffset,
           entry.compressedBytes
         );
+        if (retainInlinePages) {
+          const copy = new Uint8Array(new ArrayBuffer(entry.compressedBytes));
+          copy.set(pageSlice);
+          rootInlinePages.set(entry.globalPageId, copy);
+        }
         return decodeAndPrepackMzpgPage(
           pageSlice,
           {
@@ -243,6 +425,36 @@ export class MznAssetStore {
     );
     signal.throwIfAborted();
 
+    const meshExtraction: MeshExtractionMeta[] = parsed.meshes.map((mesh, meshIndex) => {
+      const dir = parsed.directories[meshIndex]!;
+      const pageClusterCounts: number[] = [];
+      const fullLeafClustersByPage = new Map<number, Set<number>>();
+      for (let lp = 0; lp < dir.localPageCount; lp++) {
+        const cStart = dir.pageClusterOffsets[lp]!;
+        const cEnd = dir.pageClusterOffsets[lp + 1]!;
+        pageClusterCounts.push(cEnd - cStart);
+        let leafSet: Set<number> | undefined;
+        for (let c = cStart; c < cEnd; c++) {
+          const packedMeta = dir.clusterLodWords[c * 6 + 5]!;
+          if ((packedMeta & MZDR_CLUSTER_META_FULL_LEAF) !== 0) {
+            if (leafSet === undefined) {
+              leafSet = new Set<number>();
+            }
+            leafSet.add(c - cStart);
+          }
+        }
+        if (leafSet !== undefined) {
+          fullLeafClustersByPage.set(lp, leafSet);
+        }
+      }
+      return {
+        localPageCount: mesh.localPageCount,
+        globalPageStart: mesh.globalPageStart,
+        pageClusterCounts,
+        fullLeafClustersByPage,
+      };
+    });
+
     const assetId = `mzn_${this._nextAssetSeq++}`;
     const defaultCoalesceBytes = clampCoalesceTarget(
       request.coalesceTargetBytes,
@@ -256,6 +468,8 @@ export class MznAssetStore {
       packUrls,
       packByteLengths,
       pageDirectory: parsed.pageDirectory,
+      meshExtraction,
+      rootInlinePages,
       cacheBinding,
       cacheModel,
       defaultCoalesceBytes,
@@ -414,61 +628,19 @@ export class MznAssetStore {
           signal.throwIfAborted();
           const url = asset.packUrls[span.packIndex]!;
           const packLen = asset.packByteLengths[span.packIndex] ?? 0;
-          const expectedSpanBytes = span.endByte - span.startByte + 1;
           httpRequests++;
           if (span.items.length > 1) {
             coalescedRequests++;
           }
 
-          let spanBytes: Uint8Array<ArrayBuffer>;
-          if (span.isWholeFile) {
-            const resp = await fetch(url, { signal });
-            if (!resp.ok) {
-              throw new Error(`MZN discrete pack fetch failed (${resp.status}): ${url}`);
-            }
-            const ab = await resp.arrayBuffer();
-            if (ab.byteLength !== expectedSpanBytes) {
-              throw new RangeError(
-                `MZN discrete pack size mismatch (${ab.byteLength} !== ${expectedSpanBytes}): ${url}`
-              );
-            }
-            spanBytes = new Uint8Array(ab);
-          } else {
-            const rangeHeader = `bytes=${span.startByte}-${span.endByte}`;
-            const resp = await fetch(url, { headers: { Range: rangeHeader }, signal });
-            if (resp.status === 206) {
-              const cr = resp.headers.get('content-range');
-              if (cr !== null) {
-                const prefix = `bytes ${span.startByte}-${span.endByte}/`;
-                if (!cr.startsWith(prefix)) {
-                  throw new RangeError(`MZN Content-Range mismatch: got '${cr}', expected '${prefix}*'.`);
-                }
-              }
-              const ab = await resp.arrayBuffer();
-              if (ab.byteLength !== expectedSpanBytes) {
-                throw new RangeError(
-                  `MZN Range truncated (${ab.byteLength} !== ${expectedSpanBytes}): ${url}`
-                );
-              }
-              spanBytes = new Uint8Array(ab);
-            } else if (resp.status === 200) {
-              // Guard against server ignoring Range header on large shards (> 512 KiB).
-              const contentLen = Number(resp.headers.get('content-length') ?? packLen);
-              if (contentLen > MAX_FULL_FALLBACK_200_BYTES) {
-                await resp.body?.cancel();
-                throw new Error(
-                  `MZN server ignored Range header (HTTP 200 on ${contentLen} B pack); aborting to prevent bandwidth flood: ${url}`
-                );
-              }
-              const ab = await resp.arrayBuffer();
-              if (span.endByte + 1 > ab.byteLength) {
-                throw new RangeError(`MZN HTTP 200 fallback shorter than requested range: ${url}`);
-              }
-              spanBytes = new Uint8Array(ab.slice(span.startByte, span.endByte + 1));
-            } else {
-              throw new Error(`MZN Range fetch failed (${resp.status}): ${url}`);
-            }
-          }
+          const spanBytes = await this._fetchSpanBytes(
+            url,
+            packLen,
+            span.startByte,
+            span.endByte,
+            span.isWholeFile,
+            signal
+          );
           signal.throwIfAborted();
           networkBytes += spanBytes.byteLength;
 
