@@ -75,18 +75,23 @@ async function main() {
   const response = await fetch('/manifest.json');
   if (!response.ok) throw Error('模型清单读取失败 ' + response.status);
   const { models } = await response.json();
-  for (const { modelOptions, section } of models) {
-    status.textContent = '加载 ' + section;
-    const model = await viewer.scene.models.add({
-      ...modelOptions,
-      ...(modelCachePolicy === undefined ? {} : { cache: modelCachePolicy }),
-      materialPhysics: {
-        translucent: 'glass',
-        opaque: 'reinforcedConcrete',
-      },
-    });
-    await model.readyPromise;
-  }
+  let loadedCount = 0;
+  status.textContent = `加载 0/${models.length} 段中国尊`;
+  await Promise.all(
+    models.map(async ({ modelOptions, section }) => {
+      const model = await viewer.scene.models.add({
+        ...modelOptions,
+        ...(modelCachePolicy === undefined ? {} : { cache: modelCachePolicy }),
+        materialPhysics: {
+          translucent: 'glass',
+          opaque: 'reinforcedConcrete',
+        },
+      });
+      await model.readyPromise;
+      loadedCount++;
+      status.textContent = `加载 ${section} (${loadedCount}/${models.length})`;
+    })
+  );
   status.textContent = '点击构件查看来源';
   let selection = 0;
   let pointerDown;

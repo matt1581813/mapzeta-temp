@@ -2,6 +2,7 @@ import type { WebGPUBackend } from '../../gpu/WebGPUBackend.js';
 import type { SceneDepthSnapshot } from '../../pipeline/contracts/SceneDepth.js';
 import type { IndexedDraw } from '../../gpu/IndexedDraw.js';
 import { createShaderSource } from '../../gpu/shaders/ShaderSource.js';
+import type { BindGroupLayoutRecord } from '../../gpu/shaders/BindGroupLayoutCache.js';
 import type { ShaderModuleHandle } from '../../gpu/shaders/ShaderModuleHandle.js';
 import type { PipelineHandle } from '../../gpu/shaders/PipelineHandle.js';
 import highLow from '../../gpu/shaderLibrary/translateHighLowRelativeToEye.wgsl';
@@ -12,7 +13,13 @@ import resolveSource from './shaders/nativeGlassResolve.wgsl';
 import { TemporalSurfaceShaders } from '../temporalReconstruction/TemporalSurfaceShaders.js';
 import type { TemporalHistory } from '../temporalReconstruction/TemporalHistory.js';
 
-type Pipelines = PipelineHandle<GPURenderPipeline>[];
+type Pipelines = (PipelineHandle<GPURenderPipeline> | undefined)[];
+export interface NativeGlassOitOptions {
+  /** Compile legacy indexed-mesh OIT collect pipelines eagerly (default true; false for cluster-only Nanite). */
+  readonly compileIndexed?: boolean;
+  /** Compile only this color format's resolve pipelines eagerly (default undefined = both presentation and rgba16float). */
+  readonly targetFormat?: GPUTextureFormat;
+}
 const OIT_HEAD_TILE_W = 8;
 const OIT_HEAD_TILE_H = 4;
 const OIT_COUNTERS_BYTES = 4;
@@ -47,9 +54,20 @@ interface Screen {
 /** Per-pixel OIT fragment list with 8x4 cache-line-aligned heads, dual-bank linear AoS nodes, and self-clearing fullscreen resolve. */
 export class NativeGlassOit {
   private readonly _modules: ShaderModuleHandle[] = [];
-  private readonly _pipelines: Pipelines = [];
+  private readonly _pipelines: Pipelines = new Array(12);
+  private _emptyLayout!: BindGroupLayoutRecord;
+  private _collectLayoutRecord!: BindGroupLayoutRecord;
+  private _resolveLayoutRecord!: BindGroupLayoutRecord;
   private _collectLayout!: GPUBindGroupLayout;
   private _resolveLayout!: GPUBindGroupLayout;
+  private _compositePipelineLayout:
+    Awaited<ReturnType<WebGPUBackend['pipelineLayouts']['getOrCreate']>> | undefined;
+  private _resolveModules:
+    readonly [ShaderModuleHandle, ShaderModuleHandle, ShaderModuleHandle, ShaderModuleHandle] | undefined;
+  private _resolveBasePreparing: Promise<void> | undefined;
+  private readonly _resolveFormatPreparing: (Promise<void> | undefined)[] = [undefined, undefined];
+  private _indexedPrepared = false;
+  private _indexedPreparing: Promise<void> | undefined;
   private _screen: Screen | undefined;
   private _variant = 0;
   private _needsFullClear = true;
@@ -85,10 +103,10 @@ export class NativeGlassOit {
     return this._lastUsedNodes;
   }
 
-  static async create(backend: WebGPUBackend): Promise<NativeGlassOit> {
+  static async create(backend: WebGPUBackend, options?: NativeGlassOitOptions): Promise<NativeGlassOit> {
     const stage = new NativeGlassOit(backend);
     try {
-      await stage._prepare();
+      await stage._prepare(options?.compileIndexed !== false, options?.targetFormat);
       return stage;
     } catch (error) {
       stage.destroy();
@@ -96,73 +114,245 @@ export class NativeGlassOit {
     }
   }
 
-  private async _prepare(): Promise<void> {
+  /** Lazily ensure fullscreen OIT resolve pipelines for the given color attachment format. */
+  async ensureResolveFormat(format: GPUTextureFormat): Promise<void> {
+    if (this._destroyed) {
+      throw new Error('NativeGlassOit is destroyed.');
+    }
+    const fi: 0 | 1 = format === 'rgba16float' ? 1 : 0;
+    if (this._pipelines[fi * 6 + 3] !== undefined) {
+      return;
+    }
+    await this._ensureResolveBase();
+    await this._ensureResolveFormatSlot(fi);
+  }
+
+  /** Lazily compile legacy indexed-mesh glass OIT collect pipelines when drawIndexed is required. */
+  ensureIndexed(): Promise<void> {
+    if (this._destroyed) {
+      throw new Error('NativeGlassOit is destroyed.');
+    }
+    if (this._indexedPrepared) {
+      return Promise.resolve();
+    }
+    return (this._indexedPreparing ??= this._prepareIndexed().catch((error) => {
+      this._indexedPreparing = undefined;
+      throw error;
+    }));
+  }
+
+  private async _acquireModule(
+    id: string,
+    stage: 'vertex' | 'fragment',
+    entryPoints: string[],
+    code: string
+  ): Promise<ShaderModuleHandle> {
+    const handle = await this._backend.shaderCompiler.acquireModule({
+      source: await createShaderSource({ id, stage, entryPoints, code }),
+    });
+    if (this._destroyed) {
+      this._backend.shaderCompiler.release(handle);
+      throw new Error('NativeGlassOit is destroyed.');
+    }
+    this._modules.push(handle);
+    return handle;
+  }
+
+  private async _prepare(compileIndexed: boolean, targetFormat?: GPUTextureFormat): Promise<void> {
+    const b = this._backend;
+    const f = GPUShaderStage.FRAGMENT;
+    const group = (entries: GPUBindGroupLayoutEntry[]) => b.bindGroupLayouts.getOrCreate({ entries });
+    const [empty, collect, resolve] = await Promise.all([
+      group([]),
+      group([
+        ...[0, 1, 2, 3].map((binding) => ({ binding, visibility: f, buffer: { type: 'storage' as const } })),
+        { binding: 4, visibility: f, texture: { sampleType: 'depth' } },
+      ]),
+      group([
+        { binding: 0, visibility: f, buffer: { type: 'storage' as const } },
+        { binding: 1, visibility: f, buffer: { type: 'read-only-storage' as const } },
+        { binding: 2, visibility: f, buffer: { type: 'read-only-storage' as const } },
+        { binding: 3, visibility: f, buffer: { type: 'uniform' as const, minBindingSize: 16 } },
+      ]),
+    ]);
+    this._emptyLayout = empty;
+    this._collectLayoutRecord = collect;
+    this._resolveLayoutRecord = resolve;
+    this._collectLayout = collect.layout;
+    this._resolveLayout = resolve.layout;
+
+    if (compileIndexed) {
+      const settled = await Promise.allSettled([this._prepareResolve(targetFormat), this.ensureIndexed()]);
+      const err = settled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+      if (err !== undefined) {
+        throw err.reason;
+      }
+    } else {
+      await this._prepareResolve(targetFormat);
+    }
+  }
+
+  private _ensureResolveBase(): Promise<void> {
+    if (this._resolveModules !== undefined && this._compositePipelineLayout !== undefined) {
+      return Promise.resolve();
+    }
+    return (this._resolveBasePreparing ??= (async () => {
+      const b = this._backend;
+      const compositePromise = b.pipelineLayouts.getOrCreate([
+        this._resolveLayoutRecord,
+        this._emptyLayout,
+        this._emptyLayout,
+        this._emptyLayout,
+      ]);
+      const modSettled = await Promise.allSettled([
+        this._acquireModule('glassOit.fullscreenTri', 'vertex', ['fullscreenTri'], resolveSource),
+        this._acquireModule('glassOit.resolve', 'fragment', ['resolveGlass'], resolveSource),
+        this._acquireModule(
+          'glassOit.resolveTemporal',
+          'fragment',
+          ['resolveGlass'],
+          TemporalSurfaceShaders.translucentFragment(resolveSource, 'nearestDepth')
+        ),
+        this._acquireModule(
+          'glassOit.resolveTemporalDynamic',
+          'fragment',
+          ['resolveGlass'],
+          TemporalSurfaceShaders.translucentFragment(resolveSource)
+        ),
+      ]);
+      const modErr = modSettled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+      if (modErr !== undefined) {
+        throw modErr.reason;
+      }
+      this._resolveModules = modSettled.map(
+        (s) => (s as PromiseFulfilledResult<ShaderModuleHandle>).value
+      ) as [ShaderModuleHandle, ShaderModuleHandle, ShaderModuleHandle, ShaderModuleHandle];
+      this._compositePipelineLayout = await compositePromise;
+    })().catch((error) => {
+      this._resolveBasePreparing = undefined;
+      throw error;
+    }));
+  }
+
+  private _ensureResolveFormatSlot(fi: 0 | 1): Promise<void> {
+    if (this._pipelines[fi * 6 + 3] !== undefined) {
+      return Promise.resolve();
+    }
+    const existing = this._resolveFormatPreparing[fi];
+    if (existing !== undefined) {
+      return existing;
+    }
+    const b = this._backend;
+    const format: GPUTextureFormat = fi === 1 ? 'rgba16float' : b.format;
+    const [fv, fr, coverage, dynamicCoverage] = this._resolveModules!;
+    const composite = this._compositePipelineLayout!;
+    const blend = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' } as const;
+    const color = { format, blend: { color: blend, alpha: blend } };
+    const fragments = [fr, coverage, dynamicCoverage] as const;
+    const job = (async () => {
+      const pipeSettled = await Promise.allSettled(
+        fragments.map((fragment) =>
+          b.pipelineCompiler.acquireRender({
+            layout: composite,
+            vertex: { module: fv, entryPoint: 'fullscreenTri' },
+            fragment: {
+              module: fragment,
+              entryPoint: 'resolveGlass',
+              targets: fragment === fr ? [color] : [color, { format: 'rg16float' }],
+            },
+            primitive: { topology: 'triangle-list' },
+          })
+        )
+      );
+      for (let ri = 0; ri < pipeSettled.length; ri++) {
+        const s = pipeSettled[ri]!;
+        if (s.status === 'fulfilled') {
+          if (this._destroyed) {
+            b.pipelineCompiler.release(s.value);
+          } else {
+            this._pipelines[fi * 6 + 3 + ri] = s.value;
+          }
+        }
+      }
+      const pipeErr = pipeSettled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+      if (pipeErr !== undefined) {
+        throw pipeErr.reason;
+      }
+    })().catch((error) => {
+      this._resolveFormatPreparing[fi] = undefined;
+      throw error;
+    });
+    this._resolveFormatPreparing[fi] = job;
+    return job;
+  }
+
+  private async _prepareResolve(targetFormat?: GPUTextureFormat): Promise<void> {
+    await this._ensureResolveBase();
+    const formatIndices: readonly (0 | 1)[] =
+      targetFormat === undefined ? [0, 1] : [targetFormat === 'rgba16float' ? 1 : 0];
+    const settled = await Promise.allSettled(formatIndices.map((fi) => this._ensureResolveFormatSlot(fi)));
+    const err = settled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+    if (err !== undefined) {
+      throw err.reason;
+    }
+  }
+
+  private async _prepareIndexed(): Promise<void> {
     const b = this._backend;
     const v = GPUShaderStage.VERTEX;
     const f = GPUShaderStage.FRAGMENT;
     const group = (entries: GPUBindGroupLayoutEntry[]) => b.bindGroupLayouts.getOrCreate({ entries });
-    const empty = await group([]);
-    const collect = await group([
-      ...[0, 1, 2, 3].map((binding) => ({ binding, visibility: f, buffer: { type: 'storage' as const } })),
-      { binding: 4, visibility: f, texture: { sampleType: 'depth' } },
-    ]);
-    const resolve = await group([
-      { binding: 0, visibility: f, buffer: { type: 'storage' as const } },
-      { binding: 1, visibility: f, buffer: { type: 'read-only-storage' as const } },
-      { binding: 2, visibility: f, buffer: { type: 'read-only-storage' as const } },
-      { binding: 3, visibility: f, buffer: { type: 'uniform' as const, minBindingSize: 16 } },
-    ]);
-    this._collectLayout = collect.layout;
-    this._resolveLayout = resolve.layout;
-    const instance = await group([
-      {
-        binding: 0,
-        visibility: v | f,
-        buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 48 },
-      },
-      { binding: 1, visibility: v, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 64 } },
-    ]);
-    const view = await group([
-      { binding: 0, visibility: v, buffer: { type: 'uniform', minBindingSize: 96 } },
-    ]);
-    const indexed = await b.pipelineLayouts.getOrCreate([instance, view, empty, collect]);
-    const composite = await b.pipelineLayouts.getOrCreate([resolve, empty, empty, empty]);
-    const acquire = async (id: string, stage: 'vertex' | 'fragment', entryPoints: string[], code: string) => {
-      const handle = await b.shaderCompiler.acquireModule({
-        source: await createShaderSource({ id, stage, entryPoints, code }),
-      });
-      this._modules.push(handle);
-      return handle;
-    };
-    const iv = await acquire('glassOit.indexed', 'vertex', ['main'], highLow + indexedVertex);
-    const fc = await acquire(
-      'glassOit.collect',
-      'fragment',
-      ['collectIndexed'],
-      `${nativeGlassOitInsertCode}\n${collectSource}`
+    const indexedLayoutPromise = Promise.all([
+      group([
+        {
+          binding: 0,
+          visibility: v | f,
+          buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 48 },
+        },
+        {
+          binding: 1,
+          visibility: v,
+          buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 64 },
+        },
+      ]),
+      group([{ binding: 0, visibility: v, buffer: { type: 'uniform', minBindingSize: 96 } }]),
+    ]).then(([instance, view]) =>
+      b.pipelineLayouts.getOrCreate([instance, view, this._emptyLayout, this._collectLayoutRecord])
     );
-    const fv = await acquire('glassOit.fullscreenTri', 'vertex', ['fullscreenTri'], resolveSource);
-    const fr = await acquire('glassOit.resolve', 'fragment', ['resolveGlass'], resolveSource);
-    const coverage = await acquire(
-      'glassOit.resolveTemporal',
-      'fragment',
-      ['resolveGlass'],
-      TemporalSurfaceShaders.translucentFragment(resolveSource, 'nearestDepth')
-    );
-    const dynamicCoverage = await acquire(
-      'glassOit.resolveTemporalDynamic',
-      'fragment',
-      ['resolveGlass'],
-      TemporalSurfaceShaders.translucentFragment(resolveSource)
-    );
-    for (const format of [b.format, 'rgba16float'] as const) {
-      for (const primitive of [
-        { topology: 'triangle-list', frontFace: 'ccw', cullMode: 'back' },
-        { topology: 'triangle-list', frontFace: 'cw', cullMode: 'back' },
-        { topology: 'triangle-list', cullMode: 'none' },
-      ] as const) {
-        this._pipelines.push(
-          await b.pipelineCompiler.acquireRender({
+
+    const modSettled = await Promise.allSettled([
+      this._acquireModule('glassOit.indexed', 'vertex', ['main'], highLow + indexedVertex),
+      this._acquireModule(
+        'glassOit.collect',
+        'fragment',
+        ['collectIndexed'],
+        `${nativeGlassOitInsertCode}\n${collectSource}`
+      ),
+    ]);
+    const modErr = modSettled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+    if (modErr !== undefined) {
+      throw modErr.reason;
+    }
+    const [iv, fc] = modSettled.map((s) => (s as PromiseFulfilledResult<ShaderModuleHandle>).value) as [
+      ShaderModuleHandle,
+      ShaderModuleHandle,
+    ];
+    const indexed = await indexedLayoutPromise;
+
+    const formats = [b.format, 'rgba16float'] as const;
+    const primitives = [
+      { topology: 'triangle-list', frontFace: 'ccw', cullMode: 'back' },
+      { topology: 'triangle-list', frontFace: 'cw', cullMode: 'back' },
+      { topology: 'triangle-list', cullMode: 'none' },
+    ] as const;
+    const jobs: { readonly slot: number; readonly promise: Promise<PipelineHandle<GPURenderPipeline>> }[] =
+      [];
+    for (let fi = 0; fi < formats.length; fi++) {
+      const format = formats[fi]!;
+      for (let pi = 0; pi < primitives.length; pi++) {
+        jobs.push({
+          slot: fi * 6 + pi,
+          promise: b.pipelineCompiler.acquireRender({
             layout: indexed,
             vertex: {
               module: iv,
@@ -179,27 +369,30 @@ export class NativeGlassOit {
               entryPoint: 'collectIndexed',
               targets: [{ format, writeMask: 0 }],
             },
-            primitive,
-          })
-        );
-      }
-      const blend = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' };
-      const color = { format, blend: { color: blend, alpha: blend } };
-      for (const fragment of [fr, coverage, dynamicCoverage]) {
-        this._pipelines.push(
-          await b.pipelineCompiler.acquireRender({
-            layout: composite,
-            vertex: { module: fv, entryPoint: 'fullscreenTri' },
-            fragment: {
-              module: fragment,
-              entryPoint: 'resolveGlass',
-              targets: fragment === fr ? [color] : [color, { format: 'rg16float' }],
-            },
-            primitive: { topology: 'triangle-list' },
-          })
-        );
+            primitive: primitives[pi]!,
+          }),
+        });
       }
     }
+    const pipeSettled = await Promise.allSettled(jobs.map((j) => j.promise));
+    for (let i = 0; i < pipeSettled.length; i++) {
+      const s = pipeSettled[i]!;
+      if (s.status === 'fulfilled') {
+        if (this._destroyed) {
+          b.pipelineCompiler.release(s.value);
+        } else {
+          this._pipelines[jobs[i]!.slot] = s.value;
+        }
+      }
+    }
+    const pipeErr = pipeSettled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+    if (pipeErr !== undefined) {
+      throw pipeErr.reason;
+    }
+    if (this._destroyed) {
+      return;
+    }
+    this._indexedPrepared = true;
   }
 
   begin(
@@ -234,11 +427,7 @@ export class NativeGlassOit {
       pass.drawIndexed(draw.indexCount, 1, draw.firstIndex ?? 0);
     }
   }
-  resolve(
-    encoder: GPUCommandEncoder,
-    history: TemporalHistory | undefined,
-    dynamicMotion = false
-  ): void {
+  resolve(encoder: GPUCommandEncoder, history: TemporalHistory | undefined, dynamicMotion = false): void {
     const screen = this._screen!;
     const motionView = history?.motion.view;
     if (screen.motionView !== motionView) {
@@ -250,9 +439,16 @@ export class NativeGlassOit {
     }
     // Use fixed-world static-glass depth encoding when geometry is static; switch to dynamic translucent coverage
     // when per-feature explode/transforms move glass in world space so TAA never ghosts moving glass under a still camera.
-    const pass = encoder.beginRenderPass(history ? screen.coveragePass! : screen.resolvePass);
     const resolveOffset = history ? (dynamicMotion ? 5 : 4) : 3;
-    pass.setPipeline(this._pipelines[this._variant + resolveOffset]!.pipeline!);
+    const resolvePipe = this._pipelines[this._variant + resolveOffset]?.pipeline;
+    if (resolvePipe === undefined) {
+      void this.ensureResolveFormat(this._variant === 6 ? 'rgba16float' : this._backend.format).catch(
+        () => undefined
+      );
+      return;
+    }
+    const pass = encoder.beginRenderPass(history ? screen.coveragePass! : screen.resolvePass);
+    pass.setPipeline(resolvePipe);
     pass.setBindGroup(0, screen.resolve);
     pass.draw(3);
     pass.end();
@@ -329,7 +525,10 @@ export class NativeGlassOit {
   }
 
   private _resize(depth: SceneDepthSnapshot, view: GPURenderPassColorAttachment['view']): void {
-    if (this._screen !== undefined && (this._screen.depth.width !== depth.width || this._screen.depth.height !== depth.height)) {
+    if (
+      this._screen !== undefined &&
+      (this._screen.depth.width !== depth.width || this._screen.depth.height !== depth.height)
+    ) {
       this._layerBudget = OIT_INITIAL_LAYER_BUDGET;
     }
     this.releaseScreen();
@@ -478,11 +677,16 @@ export class NativeGlassOit {
   destroy(): void {
     this._destroyed = true;
     this.releaseScreen();
-    for (const p of this._pipelines) {
-      this._backend.pipelineCompiler.release(p);
+    for (let i = 0; i < this._pipelines.length; i++) {
+      const p = this._pipelines[i];
+      if (p !== undefined) {
+        this._backend.pipelineCompiler.release(p);
+        this._pipelines[i] = undefined;
+      }
     }
     for (const m of this._modules) {
       this._backend.shaderCompiler.release(m);
     }
+    this._modules.length = 0;
   }
 }

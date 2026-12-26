@@ -75,6 +75,8 @@ export interface ModelLoaderHost {
   gltfPbrRuntime: GltfPbrModelRuntime | undefined;
   gltfPbrRuntimePreparing: Promise<GltfPbrModelRuntime> | undefined;
   notify(snapshot: ModelSnapshot): void;
+  onUnifiedRasterReady(prepareGlass: (targetFormat?: GPUTextureFormat) => Promise<void>): void;
+  clearUnifiedRasterReady(): void;
   ensureGlassOit(withUnifiedGlass: boolean): Promise<void>;
   registerGeometryWork(): void;
   bumpDrawsRevision(): void;
@@ -162,19 +164,28 @@ export class ModelLoaderCoordinator {
 
     try {
       // Overlap NaniteUnifiedRuntime GPU pipeline initialization with glTF/manifest network fetches!
+      const isHdr = host.colorFormat !== 'presentation' || host.hdrRequested;
+      const hasTemporal = host.temporal !== undefined || host.temporalOwners.size > 0;
+      const initialResolveVariant: 0 | 1 | 2 = isHdr ? (hasTemporal ? 2 : 1) : 0;
       const runtimePromise: Promise<NaniteUnifiedRuntime> =
         host.unified !== undefined
           ? Promise.resolve(host.unified)
           : (host.unifiedPreparing ??= NaniteUnifiedRuntime.create(
               host.backend,
               host.resources,
-              host.outlineGroups
+              host.outlineGroups,
+              {
+                onRasterReady: (prepareGlass) => host.onUnifiedRasterReady(prepareGlass),
+                initialResolveVariant,
+              }
             )
               .then((rt) => {
+                host.clearUnifiedRasterReady();
                 host.unified = rt;
                 return rt;
               })
               .catch((error) => {
+                host.clearUnifiedRasterReady();
                 host.unifiedPreparing = undefined;
                 throw error;
               }));
@@ -230,8 +241,13 @@ export class ModelLoaderCoordinator {
 
         // Zero-copy TypedArray view parsing over rootBuffer (CRC-32 already verified in Resource Worker).
         const parsedRoot = parseMznRootBin(openRes.rootBuffer, false);
+        const hasGlass =
+          parsedRoot.meshes.some((m) => m.blend) ||
+          openRes.manifest.materials.some((m) => m.alphaMode === 'BLEND');
+        // Overlap NativeGlassOit and NaniteRasterPass.prepareGlass() with NaniteUnifiedRuntime.create().
+        const glassPromise = hasGlass ? host.ensureGlassOit(true) : undefined;
 
-        const runtime = await runtimePromise;
+        const [runtime] = await Promise.all([runtimePromise, glassPromise]);
         signal.throwIfAborted();
         if (host.instances.get(entry.id) !== entry) {
           void host.resources
@@ -240,14 +256,6 @@ export class ModelLoaderCoordinator {
           return;
         }
         runtime.setColorScale(host.colorScale);
-
-        const hasGlass =
-          parsedRoot.meshes.some((m) => m.blend) ||
-          openRes.manifest.materials.some((m) => m.alphaMode === 'BLEND');
-        if (hasGlass) {
-          await host.ensureGlassOit(true);
-          signal.throwIfAborted();
-        }
 
         const baseMatrix = Matrix4.fromArray(entry.configuration.modelMatrix as number[]);
         Matrix4.multiplyByUniformScale(baseMatrix, entry.configuration.scale, baseMatrix);

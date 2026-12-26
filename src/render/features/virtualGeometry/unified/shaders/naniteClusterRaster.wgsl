@@ -171,9 +171,16 @@ fn drawCluster(@builtin(instance_index) instance: u32, @builtin(vertex_index) ve
     }
   }
   let styledColor = evaluateNaniteStyleColor(inst.color, styleOff, rasterFrame.options.z);
+  let isYUp = (inst.info.z & NANITE_INST_FLAG_Y_UP) != 0u;
   return RasterVertex(
     clusterClip(inst, localPos),
-    shadeClusterArchitectural(styledColor, localNorm, localPos, rasterFrame.options.z, isGlassBin),
+    shadeClusterArchitectural(
+      styledColor,
+      mzArchToZUp(localNorm, isYUp),
+      mzArchToZUp(localPos, isYUp),
+      rasterFrame.options.z,
+      isGlassBin
+    ),
     dynamicFlag
   );
 }
@@ -259,9 +266,16 @@ fn drawTemporalCluster(
       rasterFrame.previousRelativeViewProjection * vec4f(relativeOrigin, 1.0);
   }
   let styledColor = evaluateNaniteStyleColor(inst.color, styleOff, rasterFrame.options.z);
+  let isYUp = (inst.info.z & NANITE_INST_FLAG_Y_UP) != 0u;
   return TemporalRasterVertex(
     clip,
-    shadeClusterArchitectural(styledColor, localNorm, currLocalPos, rasterFrame.options.z, false),
+    shadeClusterArchitectural(
+      styledColor,
+      mzArchToZUp(localNorm, isYUp),
+      mzArchToZUp(currLocalPos, isYUp),
+      rasterFrame.options.z,
+      false
+    ),
     clip,
     prior
   );

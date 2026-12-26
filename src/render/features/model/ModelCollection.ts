@@ -78,6 +78,8 @@ export class ModelCollection implements SceneGeometryWork {
   private _oitIdleFrames = 0;
   private _unified: NaniteUnifiedRuntime | undefined;
   private _unifiedPreparing: Promise<NaniteUnifiedRuntime> | undefined;
+  private _unifiedGlassRequested = false;
+  private _prepareUnifiedGlassEarly: ((targetFormat?: GPUTextureFormat) => Promise<void>) | undefined;
   private _unifiedActive = false;
   private _gltfPbrRuntime: GltfPbrModelRuntime | undefined;
   private _gltfPbrRuntimePreparing: Promise<GltfPbrModelRuntime> | undefined;
@@ -284,6 +286,17 @@ export class ModelCollection implements SceneGeometryWork {
         self._gltfPbrRuntimePreparing = value;
       },
       notify: (snapshot) => this._notify(snapshot),
+      onUnifiedRasterReady: (prepareGlass) => {
+        this._prepareUnifiedGlassEarly = prepareGlass;
+        if (this._unifiedGlassRequested && !this._closed) {
+          const targetFormat: GPUTextureFormat =
+            this._colorFormat !== 'presentation' || this._hdrRequested ? 'rgba16float' : this._backend.format;
+          void prepareGlass(targetFormat).catch(() => undefined);
+        }
+      },
+      clearUnifiedRasterReady: () => {
+        this._prepareUnifiedGlassEarly = undefined;
+      },
       ensureGlassOit: (withUnifiedGlass) => this._ensureGlassOit(withUnifiedGlass),
       registerGeometryWork: () => {
         this._geometryWorkRegistered = true;
@@ -321,13 +334,21 @@ export class ModelCollection implements SceneGeometryWork {
     const program =
       this._program ?? (this._programPromise === undefined ? undefined : await this._programPromise);
     const work: (Promise<void> | undefined)[] = [program?.prepareColorFormat(format)];
+    const targetFmt: GPUTextureFormat = format !== 'presentation' ? 'rgba16float' : this._backend.format;
+    const wantTemporal = this._temporal !== undefined || this._temporalOwners.size > 0;
     if (this._gltfPbrRuntime !== undefined) {
-      const targetFmt: GPUTextureFormat = format === 'hdr' ? 'rgba16float' : this._backend.format;
-      const wantTemporal = this._temporal !== undefined || this._temporalOwners.size > 0;
       work.push(this._gltfPbrRuntime.prepareColorFormat(targetFmt, false));
       if (wantTemporal) {
         work.push(this._gltfPbrRuntime.prepareColorFormat(targetFmt, true));
       }
+    }
+    if (this._unified !== undefined) {
+      work.push(
+        this._unified.prepareColorFormat(format !== 'presentation' ? 'hdr' : 'presentation', wantTemporal)
+      );
+    }
+    if (this._oitStage !== undefined) {
+      work.push(this._oitStage.ensureResolveFormat(targetFmt));
     }
     await Promise.all(work);
     if (this._closed) {
@@ -383,6 +404,12 @@ export class ModelCollection implements SceneGeometryWork {
             await this._gltfPbrRuntime.prepareColorFormat('rgba16float', true);
           }
         }
+        if (this._unified !== undefined) {
+          await this._unified.prepareColorFormat(
+            this._hdrRequested || this._colorFormat !== 'presentation' ? 'hdr' : 'presentation',
+            true
+          );
+        }
         for (const entry of this._instances.values()) {
           for (const draw of entry.draws) {
             await this._loader.prepareTemporalDraw(draw, geometry);
@@ -404,6 +431,11 @@ export class ModelCollection implements SceneGeometryWork {
    */
   adoptTemporal(geometry: TemporalGeometry | undefined): void {
     this._temporal = geometry;
+    if (geometry === undefined && this._unified !== undefined && !this._closed) {
+      void this._unified
+        .prepareColorFormat(this._colorFormat !== 'presentation' ? 'hdr' : 'presentation', false)
+        .catch(() => undefined);
+    }
     for (const entry of this._instances.values()) {
       for (const draw of entry.draws) {
         draw.command.temporal = geometry === undefined ? undefined : draw.temporals.get(geometry)!.record;
@@ -1581,22 +1613,54 @@ export class ModelCollection implements SceneGeometryWork {
     if (this._closed) {
       return;
     }
-    if (this._oitStage === undefined) {
-      this._oitPreparing ??= NativeGlassOit.create(this._backend).catch((error) => {
-        this._oitPreparing = undefined;
-        throw error;
-      });
-      const stage = await this._oitPreparing;
-      if (this._closed) {
-        if (this._oitStage !== stage) {
-          stage.destroy();
-        }
-        return;
-      }
-      this._oitStage = stage;
+    if (withUnifiedGlass) {
+      this._unifiedGlassRequested = true;
     }
-    if (withUnifiedGlass && this._unified !== undefined && !this._closed) {
-      await this._unified.prepareGlass();
+    const activeTargetFormat: GPUTextureFormat =
+      this._colorFormat !== 'presentation' || this._hdrRequested ? 'rgba16float' : this._backend.format;
+    const oitPromise = (async (): Promise<void> => {
+      if (this._oitStage === undefined) {
+        this._oitPreparing ??= NativeGlassOit.create(this._backend, {
+          compileIndexed: !withUnifiedGlass,
+          targetFormat: activeTargetFormat,
+        }).catch((error) => {
+          this._oitPreparing = undefined;
+          throw error;
+        });
+        const stage = await this._oitPreparing;
+        if (this._closed) {
+          if (this._oitStage !== stage) {
+            stage.destroy();
+          }
+          return;
+        }
+        this._oitStage = stage;
+      }
+      if (!this._closed) {
+        await this._oitStage.ensureResolveFormat(activeTargetFormat);
+      }
+      if (!withUnifiedGlass && !this._closed) {
+        await this._oitStage.ensureIndexed();
+      }
+    })();
+
+    let unifiedGlassPromise: Promise<void> | undefined;
+    if (withUnifiedGlass) {
+      if (this._unified !== undefined) {
+        unifiedGlassPromise = this._unified.prepareGlass(activeTargetFormat);
+      } else if (this._prepareUnifiedGlassEarly !== undefined) {
+        unifiedGlassPromise = this._prepareUnifiedGlassEarly(activeTargetFormat);
+      } else if (this._unifiedPreparing !== undefined) {
+        unifiedGlassPromise = this._unifiedPreparing.then((rt) =>
+          this._closed ? undefined : rt.prepareGlass(activeTargetFormat)
+        );
+      }
+    }
+
+    if (unifiedGlassPromise !== undefined) {
+      await Promise.all([oitPromise, unifiedGlassPromise]);
+    } else {
+      await oitPromise;
     }
   }
 
@@ -1731,6 +1795,8 @@ export class ModelCollection implements SceneGeometryWork {
       return;
     }
     this._closed = true;
+    this._unifiedGlassRequested = false;
+    this._prepareUnifiedGlassEarly = undefined;
     this._destruction.beginDestroy();
     this._destructionFrameView = undefined;
     this._geometryWorkRegistered = false;

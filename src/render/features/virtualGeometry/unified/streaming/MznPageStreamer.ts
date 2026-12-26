@@ -26,10 +26,11 @@ import type { MznFetchPagesResult } from '../../../../../shared/nanite/MznProtoc
 import type { NanitePagePool, NanitePoolPageOwner, ResidentPageHandle } from '../NanitePagePool.js';
 import type { NaniteResourceHandle, NaniteSceneTable } from '../NaniteSceneTable.js';
 
-const MAX_INFLIGHT_BATCHES = 4;
-const MAX_PAGES_PER_BATCH = 8;
-const MAX_INSTALL_PAGES_PER_FRAME = 4;
-const MAX_INSTALL_GPU_BYTES_PER_FRAME = 1.5 * 1024 * 1024;
+const MAX_INFLIGHT_BATCHES = 12;
+const MAX_PAGES_PER_BATCH = 16;
+const MAX_INSTALL_PAGES_PER_FRAME = 16;
+const MAX_INSTALL_GPU_BYTES_PER_FRAME = 3 * 1024 * 1024;
+const MAX_INSTALL_TIME_MS_PER_FRAME = 3.5;
 const EVICT_SUPPRESS_MS = 250;
 const INITIAL_PIN_GRACE_FRAMES = 4;
 const MAX_RECENT_TRANSFERS = 24;
@@ -378,10 +379,14 @@ export class MznPageStreamer {
       return 0;
     }
     const pool = this._host.pool;
+    const tStart = performance.now();
     let installed = 0;
     let uploadedBytes = 0;
 
     while (this._pendingInstalls.length > 0 && installed < maxPages) {
+      if (installed > 0 && performance.now() - tStart >= MAX_INSTALL_TIME_MS_PER_FRAME) {
+        break;
+      }
       const next = this._pendingInstalls[0]!;
       const pageGpuBytes = next.page.chunkCount * 16 * 1024;
       if (installed > 0 && uploadedBytes + pageGpuBytes > maxGpuBytes) {

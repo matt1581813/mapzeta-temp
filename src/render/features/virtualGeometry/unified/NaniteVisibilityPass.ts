@@ -89,11 +89,17 @@ export class NaniteVisibilityPass {
 
   private readonly _modules: ShaderModuleHandle[];
   private readonly _visResolveVertMod: ShaderModuleHandle;
+  private readonly _visResolveFragMod: ShaderModuleHandle;
+  private readonly _visResolvePipelineLayout: Awaited<
+    ReturnType<WebGPUBackend['pipelineLayouts']['getOrCreate']>
+  >;
   private readonly _resetTileIndirectPipeline: PipelineHandle<GPUComputePipeline>;
   private readonly _classifyTilesPipeline: PipelineHandle<GPUComputePipeline>;
   private readonly _visRasterPipelines: readonly PipelineHandle<GPURenderPipeline>[];
-  private readonly _visResolvePipelines: readonly PipelineHandle<GPURenderPipeline>[];
-  private readonly _visResolvePbrPipelines: readonly PipelineHandle<GPURenderPipeline>[];
+  private readonly _visResolvePipelines: (PipelineHandle<GPURenderPipeline> | undefined)[];
+  private readonly _visResolvePreparing: (Promise<void> | undefined)[] = [undefined, undefined, undefined];
+  private readonly _visResolvePbrPipelines: PipelineHandle<GPURenderPipeline>[] = [];
+  private _pbrResolvePipelinesPromise: Promise<void> | undefined;
   private readonly _visResolveNtcPipelines: PipelineHandle<GPURenderPipeline>[] = [];
   private _ntcResolvePipelinesPromise: Promise<void> | undefined;
   private readonly _visResolveSvtPipelines: PipelineHandle<GPURenderPipeline>[] = [];
@@ -164,11 +170,12 @@ export class NaniteVisibilityPass {
     featureStyleLayout: BindGroupLayoutRecord,
     modules: ShaderModuleHandle[],
     visResolveVertMod: ShaderModuleHandle,
+    visResolveFragMod: ShaderModuleHandle,
+    visResolvePipelineLayout: Awaited<ReturnType<WebGPUBackend['pipelineLayouts']['getOrCreate']>>,
     resetTileIndirectPipeline: PipelineHandle<GPUComputePipeline>,
     classifyTilesPipeline: PipelineHandle<GPUComputePipeline>,
     visRasterPipelines: readonly PipelineHandle<GPURenderPipeline>[],
-    visResolvePipelines: readonly PipelineHandle<GPURenderPipeline>[],
-    visResolvePbrPipelines: readonly PipelineHandle<GPURenderPipeline>[],
+    visResolvePipelines: (PipelineHandle<GPURenderPipeline> | undefined)[],
     textureBank: NaniteTextureBank | undefined,
     classifyUniformBacking: ManagedBufferBacking,
     visResolveUniformBacking: ManagedBufferBacking,
@@ -186,11 +193,12 @@ export class NaniteVisibilityPass {
     this.featureStyleLayout = featureStyleLayout;
     this._modules = modules;
     this._visResolveVertMod = visResolveVertMod;
+    this._visResolveFragMod = visResolveFragMod;
+    this._visResolvePipelineLayout = visResolvePipelineLayout;
     this._resetTileIndirectPipeline = resetTileIndirectPipeline;
     this._classifyTilesPipeline = classifyTilesPipeline;
     this._visRasterPipelines = visRasterPipelines;
     this._visResolvePipelines = visResolvePipelines;
-    this._visResolvePbrPipelines = visResolvePbrPipelines;
     this._textureBank = textureBank;
     this._classifyUniformBacking = classifyUniformBacking;
     this._visResolveUniformBacking = visResolveUniformBacking;
@@ -205,7 +213,11 @@ export class NaniteVisibilityPass {
   static async create(
     backend: WebGPUBackend,
     pool: NanitePagePool,
-    textureBank?: NaniteTextureBank
+    textureBank?: NaniteTextureBank,
+    options?: {
+      readonly deferPbrPipelines?: boolean;
+      readonly initialResolveVariant?: 0 | 1 | 2;
+    }
   ): Promise<NaniteVisibilityPass> {
     const manager = backend.buffers;
     if (manager === undefined) {
@@ -286,168 +298,127 @@ export class NaniteVisibilityPass {
         entries: [storageEntry(0, STAGE_VERTEX | STAGE_FRAGMENT)],
       });
 
-      const classifyMod = await backend.shaderCompiler.acquireModule({
-        source: await createShaderSource({
+      const assembledVisRasterCode = `${highLowCode}\n${clusterAbiCode}\n${clusterDecodeCode}\n${featureStyleCode}\n${visRasterCode}`;
+      const assembledVisResolveCode =
+        `${highLowCode}\n${clusterAbiCode}\n${archLightingCode}\n${debugViewCode}\n${visDecodeCode}\n` +
+        `${featureStyleCode}\n${visResolveCode}`;
+
+      const modPromises: Promise<ShaderModuleHandle>[] = [
+        createShaderSource({
           id: 'naniteUnified.visClassify',
           stage: 'compute',
           entryPoints: ['resetTileIndirect', 'classifyVisTiles'],
           code: visClassifyCode,
-        }),
-      });
-      modules.push(classifyMod);
-
-      const assembledVisRasterCode = `${highLowCode}\n${clusterAbiCode}\n${clusterDecodeCode}\n${featureStyleCode}\n${visRasterCode}`;
-      const visRasterVertMod = await backend.shaderCompiler.acquireModule({
-        source: await createShaderSource({
+        }).then((source) => backend.shaderCompiler.acquireModule({ source })),
+        createShaderSource({
           id: 'naniteUnified.visRaster.vertex',
           stage: 'vertex',
           entryPoints: ['drawVisCluster'],
           code: assembledVisRasterCode,
-        }),
-      });
-      modules.push(visRasterVertMod);
-
-      const visRasterFragMod = await backend.shaderCompiler.acquireModule({
-        source: await createShaderSource({
+        }).then((source) => backend.shaderCompiler.acquireModule({ source })),
+        createShaderSource({
           id: 'naniteUnified.visRaster.fragment',
           stage: 'fragment',
           entryPoints: ['writeVisId'],
           code: assembledVisRasterCode,
-        }),
-      });
-      modules.push(visRasterFragMod);
-
-      const assembledVisResolveCode =
-        `${highLowCode}\n${clusterAbiCode}\n${archLightingCode}\n${debugViewCode}\n${visDecodeCode}\n` +
-        `${featureStyleCode}\n${visResolveCode}`;
-      const visResolveVertMod = await backend.shaderCompiler.acquireModule({
-        source: await createShaderSource({
+        }).then((source) => backend.shaderCompiler.acquireModule({ source })),
+        createShaderSource({
           id: 'naniteUnified.visResolve.vertex',
           stage: 'vertex',
           entryPoints: ['drawVisTile'],
           code: assembledVisResolveCode,
-        }),
-      });
-      modules.push(visResolveVertMod);
-
-      const visResolveFragMod = await backend.shaderCompiler.acquireModule({
-        source: await createShaderSource({
+        }).then((source) => backend.shaderCompiler.acquireModule({ source })),
+        createShaderSource({
           id: 'naniteUnified.visResolve.fragment',
           stage: 'fragment',
           entryPoints: ['resolveVisColor', 'resolveVisTemporal'],
           code: assembledVisResolveCode,
-        }),
-      });
-      modules.push(visResolveFragMod);
+        }).then((source) => backend.shaderCompiler.acquireModule({ source })),
+      ];
 
-      const classifyPl = await backend.pipelineLayouts.getOrCreate([
-        classifyLayout,
-        emptyLayout,
-        emptyLayout,
-        emptyLayout,
+      const [modSettled, layouts] = await Promise.all([
+        Promise.allSettled(modPromises),
+        Promise.all([
+          backend.pipelineLayouts.getOrCreate([classifyLayout, emptyLayout, emptyLayout, emptyLayout]),
+          backend.pipelineLayouts.getOrCreate([
+            rasterBankLayout,
+            viewLayout,
+            featureStyleLayout,
+            emptyLayout,
+          ]),
+          backend.pipelineLayouts.getOrCreate([
+            visResolveLayout,
+            resolveBankLayout,
+            featureStyleLayout,
+            emptyLayout,
+          ]),
+        ]),
       ]);
-      const visRasterPl = await backend.pipelineLayouts.getOrCreate([
-        rasterBankLayout,
-        viewLayout,
-        featureStyleLayout,
-        emptyLayout,
-      ]);
-      const visResolvePl = await backend.pipelineLayouts.getOrCreate([
-        visResolveLayout,
-        resolveBankLayout,
-        featureStyleLayout,
-        emptyLayout,
-      ]);
-
-      const resetTileIndirectPipeline = await backend.pipelineCompiler.acquireCompute({
-        layout: classifyPl,
-        compute: { module: classifyMod, entryPoint: 'resetTileIndirect' },
-      });
-      computePipelines.push(resetTileIndirectPipeline);
-
-      const classifyTilesPipeline = await backend.pipelineCompiler.acquireCompute({
-        layout: classifyPl,
-        compute: { module: classifyMod, entryPoint: 'classifyVisTiles' },
-      });
-      computePipelines.push(classifyTilesPipeline);
-
-      const visRasterPipelines: PipelineHandle<GPURenderPipeline>[] = [];
-      for (const primitive of SURFACE_MODES) {
-        const p = await backend.pipelineCompiler.acquireRender({
-          layout: visRasterPl,
-          vertex: { module: visRasterVertMod, entryPoint: 'drawVisCluster' },
-          fragment: {
-            module: visRasterFragMod,
-            entryPoint: 'writeVisId',
-            targets: [{ format: 'r32uint' }],
-          },
-          primitive,
-          depthStencil: {
-            format: 'depth32float',
-            depthWriteEnabled: true,
-            depthCompare: 'greater-equal',
-          },
-        });
-        renderPipelines.push(p);
-        visRasterPipelines.push(p);
+      for (const s of modSettled) {
+        if (s.status === 'fulfilled') {
+          modules.push(s.value);
+        }
       }
+      const modErr = modSettled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+      if (modErr !== undefined) {
+        throw modErr.reason;
+      }
+      const classifyMod = (modSettled[0] as PromiseFulfilledResult<ShaderModuleHandle>).value;
+      const visRasterVertMod = (modSettled[1] as PromiseFulfilledResult<ShaderModuleHandle>).value;
+      const visRasterFragMod = (modSettled[2] as PromiseFulfilledResult<ShaderModuleHandle>).value;
+      const visResolveVertMod = (modSettled[3] as PromiseFulfilledResult<ShaderModuleHandle>).value;
+      const visResolveFragMod = (modSettled[4] as PromiseFulfilledResult<ShaderModuleHandle>).value;
+      const [classifyPl, visRasterPl, visResolvePl] = layouts;
 
       const resolveFormats: readonly GPUTextureFormat[][] = [
         [backend.format],
         ['rgba16float'],
         ['rgba16float', 'rg16float', 'rg32float'],
       ];
-      const visResolvePipelines: PipelineHandle<GPURenderPipeline>[] = [];
-      for (const formats of resolveFormats) {
-        const temporal = formats.length === 3;
-        const p = await backend.pipelineCompiler.acquireRender({
-          layout: visResolvePl,
-          vertex: { module: visResolveVertMod, entryPoint: 'drawVisTile' },
-          fragment: {
-            module: visResolveFragMod,
-            entryPoint: temporal ? 'resolveVisTemporal' : 'resolveVisColor',
-            targets: formats.map((format) => ({ format })),
-          },
-          primitive: { topology: 'triangle-list', cullMode: 'none' },
-          depthStencil: {
-            format: 'depth32float',
-            depthWriteEnabled: false,
-            depthCompare: 'always',
-          },
-        });
-        renderPipelines.push(p);
-        visResolvePipelines.push(p);
+      const initialVariant = options?.initialResolveVariant;
+      const resolveIndices: readonly (0 | 1 | 2)[] =
+        initialVariant !== undefined ? [initialVariant] : [0, 1, 2];
+
+      const compPromises: Promise<PipelineHandle<GPUComputePipeline>>[] = [
+        backend.pipelineCompiler.acquireCompute({
+          layout: classifyPl,
+          compute: { module: classifyMod, entryPoint: 'resetTileIndirect' },
+        }),
+        backend.pipelineCompiler.acquireCompute({
+          layout: classifyPl,
+          compute: { module: classifyMod, entryPoint: 'classifyVisTiles' },
+        }),
+      ];
+      const rendPromises: Promise<PipelineHandle<GPURenderPipeline>>[] = [];
+      for (const primitive of SURFACE_MODES) {
+        rendPromises.push(
+          backend.pipelineCompiler.acquireRender({
+            layout: visRasterPl,
+            vertex: { module: visRasterVertMod, entryPoint: 'drawVisCluster' },
+            fragment: {
+              module: visRasterFragMod,
+              entryPoint: 'writeVisId',
+              targets: [{ format: 'r32uint' }],
+            },
+            primitive,
+            depthStencil: {
+              format: 'depth32float',
+              depthWriteEnabled: true,
+              depthCompare: 'greater-equal',
+            },
+          })
+        );
       }
-
-      const visResolvePbrPipelines: PipelineHandle<GPURenderPipeline>[] = [];
-      if (textureBank !== undefined) {
-        const assembledVisResolvePbrCode =
-          `${highLowCode}\n${clusterAbiCode}\n${archLightingCode}\n${barycentricsCode}\n${debugViewCode}\n` +
-          `${pbrLightingCode}\n${visDecodeCode}\n${featureStyleCode}\n${visResolvePbrCode}`;
-        const visResolvePbrFragMod = await backend.shaderCompiler.acquireModule({
-          source: await createShaderSource({
-            id: 'naniteUnified.visResolvePbr.fragment',
-            stage: 'fragment',
-            entryPoints: ['resolveVisPbrColor', 'resolveVisPbrTemporal'],
-            code: assembledVisResolvePbrCode,
-          }),
-        });
-        modules.push(visResolvePbrFragMod);
-
-        const visResolvePbrPl = await backend.pipelineLayouts.getOrCreate([
-          visResolveLayout,
-          resolveBankLayout,
-          featureStyleLayout,
-          textureBank.bindGroupLayout,
-        ]);
-        for (const formats of resolveFormats) {
-          const temporal = formats.length === 3;
-          const p = await backend.pipelineCompiler.acquireRender({
-            layout: visResolvePbrPl,
+      for (const variantIdx of resolveIndices) {
+        const formats = resolveFormats[variantIdx]!;
+        const temporal = formats.length === 3;
+        rendPromises.push(
+          backend.pipelineCompiler.acquireRender({
+            layout: visResolvePl,
             vertex: { module: visResolveVertMod, entryPoint: 'drawVisTile' },
             fragment: {
-              module: visResolvePbrFragMod,
-              entryPoint: temporal ? 'resolveVisPbrTemporal' : 'resolveVisPbrColor',
+              module: visResolveFragMod,
+              entryPoint: temporal ? 'resolveVisTemporal' : 'resolveVisColor',
               targets: formats.map((format) => ({ format })),
             },
             primitive: { topology: 'triangle-list', cullMode: 'none' },
@@ -456,10 +427,40 @@ export class NaniteVisibilityPass {
               depthWriteEnabled: false,
               depthCompare: 'always',
             },
-          });
-          renderPipelines.push(p);
-          visResolvePbrPipelines.push(p);
+          })
+        );
+      }
+
+      const [compSettled, rendSettled] = await Promise.all([
+        Promise.allSettled(compPromises),
+        Promise.allSettled(rendPromises),
+      ]);
+      for (const s of compSettled) {
+        if (s.status === 'fulfilled') {
+          computePipelines.push(s.value);
         }
+      }
+      for (const s of rendSettled) {
+        if (s.status === 'fulfilled') {
+          renderPipelines.push(s.value);
+        }
+      }
+      const firstErr =
+        compSettled.find((s): s is PromiseRejectedResult => s.status === 'rejected') ??
+        rendSettled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+      if (firstErr !== undefined) {
+        throw firstErr.reason;
+      }
+      const resetTileIndirectPipeline = computePipelines[0]!;
+      const classifyTilesPipeline = computePipelines[1]!;
+      const visRasterPipelines = renderPipelines.slice(0, SURFACE_MODES.length);
+      const visResolvePipelines: (PipelineHandle<GPURenderPipeline> | undefined)[] = [
+        undefined,
+        undefined,
+        undefined,
+      ];
+      for (let i = 0; i < resolveIndices.length; i++) {
+        visResolvePipelines[resolveIndices[i]!] = renderPipelines[SURFACE_MODES.length + i]!;
       }
 
       const classifyUniformBacking = alloc(
@@ -478,7 +479,7 @@ export class NaniteVisibilityPass {
         GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT
       );
 
-      return new NaniteVisibilityPass(
+      const vis = new NaniteVisibilityPass(
         backend,
         pool,
         initialBatches,
@@ -492,16 +493,21 @@ export class NaniteVisibilityPass {
         featureStyleLayout,
         modules,
         visResolveVertMod,
+        visResolveFragMod,
+        visResolvePl,
         resetTileIndirectPipeline,
         classifyTilesPipeline,
         visRasterPipelines,
         visResolvePipelines,
-        visResolvePbrPipelines,
         textureBank,
         classifyUniformBacking,
         visResolveUniformBacking,
         tileIndirectBacking
       );
+      if (textureBank !== undefined && options?.deferPbrPipelines !== true) {
+        await vis.ensurePbrResolvePipelines();
+      }
+      return vis;
     } catch (error) {
       for (const p of computePipelines) {
         backend.pipelineCompiler.release(p);
@@ -873,6 +879,142 @@ export class NaniteVisibilityPass {
   }
 
   /**
+   * Lazily compile PBR VisResolve pipelines only when PBR textured materials are actually mounted
+   * (saves 3 heavy fragment shader compilations on untextured architectural BIM startup).
+   */
+  ensurePbrResolvePipelines(): Promise<void> {
+    this._requireAlive();
+    if (this._visResolvePbrPipelines.length > 0 || this._textureBank === undefined) {
+      return Promise.resolve();
+    }
+    if (this._pbrResolvePipelinesPromise !== undefined) {
+      return this._pbrResolvePipelinesPromise;
+    }
+    const backend = this._backend;
+    const textureBank = this._textureBank;
+    this._pbrResolvePipelinesPromise = (async () => {
+      const assembledVisResolvePbrCode =
+        `${highLowCode}\n${clusterAbiCode}\n${archLightingCode}\n${barycentricsCode}\n${debugViewCode}\n` +
+        `${pbrLightingCode}\n${visDecodeCode}\n${featureStyleCode}\n${visResolvePbrCode}`;
+      const [fragMod, pbrPl] = await Promise.all([
+        createShaderSource({
+          id: 'naniteUnified.visResolvePbr.fragment',
+          stage: 'fragment',
+          entryPoints: ['resolveVisPbrColor', 'resolveVisPbrTemporal'],
+          code: assembledVisResolvePbrCode,
+        }).then((source) => backend.shaderCompiler.acquireModule({ source })),
+        backend.pipelineLayouts.getOrCreate([
+          this.visResolveLayout,
+          this.resolveBankLayout,
+          this.featureStyleLayout,
+          textureBank.bindGroupLayout,
+        ]),
+      ]);
+      if (this._destroyed) {
+        backend.shaderCompiler.release(fragMod);
+        return;
+      }
+      this._modules.push(fragMod);
+      const resolveFormats: readonly GPUTextureFormat[][] = [
+        [backend.format],
+        ['rgba16float'],
+        ['rgba16float', 'rg16float', 'rg32float'],
+      ];
+      const settled = await Promise.allSettled(
+        resolveFormats.map((formats) => {
+          const temporal = formats.length === 3;
+          return backend.pipelineCompiler.acquireRender({
+            layout: pbrPl,
+            vertex: { module: this._visResolveVertMod, entryPoint: 'drawVisTile' },
+            fragment: {
+              module: fragMod,
+              entryPoint: temporal ? 'resolveVisPbrTemporal' : 'resolveVisPbrColor',
+              targets: formats.map((format) => ({ format })),
+            },
+            primitive: { topology: 'triangle-list', cullMode: 'none' },
+            depthStencil: {
+              format: 'depth32float',
+              depthWriteEnabled: false,
+              depthCompare: 'always',
+            },
+          });
+        })
+      );
+      const created: PipelineHandle<GPURenderPipeline>[] = [];
+      for (const s of settled) {
+        if (s.status === 'fulfilled') {
+          created.push(s.value);
+        }
+      }
+      const err = settled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+      if (err !== undefined || this._destroyed) {
+        for (const p of created) {
+          backend.pipelineCompiler.release(p);
+        }
+        if (err !== undefined) {
+          throw err.reason;
+        }
+        return;
+      }
+      this._visResolvePbrPipelines.push(...created);
+    })().catch((error) => {
+      this._pbrResolvePipelinesPromise = undefined;
+      throw error;
+    });
+    return this._pbrResolvePipelinesPromise;
+  }
+
+  /** Lazily compile an untextured VisBuffer resolve variant (0=presentation, 1=HDR, 2=HDR+TAA) on demand. */
+  ensureResolveVariant(variant: 0 | 1 | 2): Promise<void> {
+    if (this._destroyed) {
+      throw new Error('NaniteVisibilityPass is destroyed.');
+    }
+    if (this._visResolvePipelines[variant] !== undefined) {
+      return Promise.resolve();
+    }
+    const existing = this._visResolvePreparing[variant];
+    if (existing !== undefined) {
+      return existing;
+    }
+    const formats: readonly GPUTextureFormat[] =
+      variant === 2
+        ? ['rgba16float', 'rg16float', 'rg32float']
+        : variant === 1
+          ? ['rgba16float']
+          : [this._backend.format];
+    const temporal = variant === 2;
+    const job = this._backend.pipelineCompiler
+      .acquireRender({
+        layout: this._visResolvePipelineLayout,
+        vertex: { module: this._visResolveVertMod, entryPoint: 'drawVisTile' },
+        fragment: {
+          module: this._visResolveFragMod,
+          entryPoint: temporal ? 'resolveVisTemporal' : 'resolveVisColor',
+          targets: formats.map((format) => ({ format })),
+        },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+        depthStencil: {
+          format: 'depth32float',
+          depthWriteEnabled: false,
+          depthCompare: 'always',
+        },
+      })
+      .then((handle) => {
+        if (this._destroyed) {
+          this._backend.pipelineCompiler.release(handle);
+          return;
+        }
+        this._visResolvePipelines[variant] = handle;
+      })
+      .catch((error) => {
+        this._visResolvePreparing[variant] = undefined;
+        throw error;
+      });
+    this._visResolvePreparing[variant] = job;
+    return job;
+  }
+
+  /**
    * Deferred 8x8 tile resolve inside the active Forward opaque render pass.
    */
   encodeResolve(pass: GPURenderPassEncoder, colorFormat: GPUTextureFormat, temporal: boolean): void {
@@ -880,7 +1022,7 @@ export class NaniteVisibilityPass {
     if (!this._visRasterHasGeometry || this._visResolveGroup === undefined) {
       return;
     }
-    const variant = temporal ? 2 : colorFormat === 'rgba16float' ? 1 : 0;
+    const variant: 0 | 1 | 2 = temporal ? 2 : colorFormat === 'rgba16float' ? 1 : 0;
     const tileBuf = this._tileIndirectBacking.resource.resource!;
     const drawBatches = (): void => {
       for (let bg = 0; bg < this._activeBatchCount; bg++) {
@@ -890,13 +1032,18 @@ export class NaniteVisibilityPass {
       }
     };
 
-    const runPbr = this._frameRunPbr;
+    const runPbr = this._frameRunPbr && this._visResolvePbrPipelines.length > 0;
     const runSvt = this._frameRunSvt && this._textureBank?.svtBank !== undefined;
     const runNtc = this._frameRunNtc;
     pass.setBindGroup(2, this._featureStyleGroup!);
 
     if (!runPbr && !runSvt && !runNtc) {
-      pass.setPipeline(this._visResolvePipelines[variant]!.pipeline!);
+      const pipe = this._visResolvePipelines[variant]?.pipeline;
+      if (pipe === undefined) {
+        void this.ensureResolveVariant(variant).catch(() => undefined);
+        return;
+      }
+      pass.setPipeline(pipe);
       drawBatches();
       return;
     }
@@ -980,8 +1127,12 @@ export class NaniteVisibilityPass {
     for (const p of this._visRasterPipelines) {
       this._backend.pipelineCompiler.release(p);
     }
-    for (const p of this._visResolvePipelines) {
-      this._backend.pipelineCompiler.release(p);
+    for (let i = 0; i < this._visResolvePipelines.length; i++) {
+      const p = this._visResolvePipelines[i];
+      if (p !== undefined) {
+        this._backend.pipelineCompiler.release(p);
+        this._visResolvePipelines[i] = undefined;
+      }
     }
     for (const p of this._visResolvePbrPipelines) {
       this._backend.pipelineCompiler.release(p);

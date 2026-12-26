@@ -34,6 +34,7 @@ import {
 import {
   MZN_MAX_GPU_CHUNKS_PER_PAGE,
   MZN_PACK_INLINE_ROOT,
+  MZRT_FLAG_BODY_ZSTD,
   crc32Ieee,
   parseMznRootBin,
   readMznManifest,
@@ -42,7 +43,10 @@ import {
   decodeAndPrepackMzpgPage,
   decodeMzpgToRawClusters,
 } from '../../../src/resource/loaders/nanite/mzn/decodeMzpg.js';
-import { MznAssetStore } from '../../../src/resource/loaders/nanite/mzn/MznAssetStore.js';
+import {
+  MznAssetStore,
+  expandMzrtRootBuffer,
+} from '../../../src/resource/loaders/nanite/mzn/MznAssetStore.js';
 import { NativePageStore } from '../../../src/resource/loaders/nanite/NativePageStore.js';
 import { buildRefitResourceTopology } from '../../../src/render/features/virtualGeometry/unified/NaniteNodeBoundsRefitPass.js';
 import { MznPageStreamer } from '../../../src/render/features/virtualGeometry/unified/streaming/MznPageStreamer.js';
@@ -3767,5 +3771,81 @@ test('MZN v1 BIM: ModelProtocol type:mzn, MznPageStreamer pre-publish gate & sha
       'fractureMznFeature must emit non-empty shard triangles'
     );
     assert.ok(fracReply.package.positions.length >= 9);
+  }
+});
+
+test('MZN v1 expands Zstd-compressed MZRT root body and preserves NANITE_INST_FLAG_Y_UP across style updates', async (t) => {
+  // 1. Verify Zstd-compressed MZRT_FLAG_BODY_ZSTD expansion on real Rust-packed root.bin
+  const zstdRootPath =
+    'C:\\gitcode\\rustcode\\组件\\模型\\model-lod\\.tmp\\.build\\test_mzn_root_zstd\\bim0.root.bin';
+  if (fs.existsSync(zstdRootPath)) {
+    const raw = fs.readFileSync(zstdRootPath);
+    const wireBuf = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+    const wireFlags = new Uint32Array(wireBuf, 0, 16)[3]!;
+    assert.notEqual(wireFlags & MZRT_FLAG_BODY_ZSTD, 0, 'Rust root.bin must carry MZRT_FLAG_BODY_ZSTD');
+    const expanded = await expandMzrtRootBuffer(wireBuf, new AbortController().signal);
+    assert.ok(expanded.byteLength > wireBuf.byteLength, 'Expanded MZRT must be larger than wire Zstd frame');
+    assert.equal(
+      new Uint32Array(expanded, 0, 16)[3]! & MZRT_FLAG_BODY_ZSTD,
+      0,
+      'Expanded buffer clears Zstd bit'
+    );
+    const parsed = parseMznRootBin(expanded, true);
+    assert.equal(parsed.meshes.length, 1);
+    assert.equal(parsed.texelCells.length, 0, '0-UV BIM root must omit SPATIAL_TEXEL_TABLE');
+    // Uncompressed pass-through must return the same ArrayBuffer reference unchanged.
+    const passthrough = await expandMzrtRootBuffer(expanded, new AbortController().signal);
+    assert.equal(passthrough, expanded);
+    // Truncated compressed buffer must reject loudly.
+    await assert.rejects(
+      () => expandMzrtRootBuffer(wireBuf.slice(0, 70), new AbortController().signal),
+      RangeError
+    );
+  }
+
+  // 2. Verify NaniteSceneTable sets and preserves NANITE_INST_FLAG_Y_UP (bit 256) on instance creation & style edits.
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 128 },
+    maxBufferSize: 64 * 1024 * 1024,
+  });
+  t.after(fixture.close);
+  const scene = NaniteSceneTable.create(fixture.backend, { maxBanks: 4 });
+  try {
+    const zstdRootExists = fs.existsSync(zstdRootPath);
+    if (zstdRootExists) {
+      const raw = fs.readFileSync(zstdRootPath);
+      const expanded = await expandMzrtRootBuffer(
+        raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength),
+        new AbortController().signal
+      );
+      const parsed = parseMznRootBin(expanded, false);
+      const res = scene.registerMznResource(parsed.directories[0]!);
+      const instY = scene.addInstance(res, {
+        modelMatrix: Matrix4.IDENTITY,
+        yUp: true,
+        visible: true,
+      });
+      const instZ = scene.addInstance(res, {
+        modelMatrix: Matrix4.IDENTITY,
+        yUp: false,
+        visible: true,
+      });
+      const instWords = (scene as unknown as { _instancesBuf: { words: Uint32Array } })._instancesBuf.words;
+      assert.notEqual(instWords[instY.instanceId * 16 + 14]! & 256, 0, 'yUp instance must set bit 256');
+      assert.equal(instWords[instZ.instanceId * 16 + 14]! & 256, 0, 'zUp instance must keep bit 256 clear');
+      scene.setInstanceStyleState(instY, { hasInstanceStyle: true, instStyleWordOffset: 4 });
+      scene.setInstanceStyleState(instZ, { hasInstanceStyle: true, instStyleWordOffset: 8 });
+      assert.notEqual(
+        instWords[instY.instanceId * 16 + 14]! & 256,
+        0,
+        'setInstanceStyleState must preserve yUp bit 256'
+      );
+      assert.equal(instWords[instZ.instanceId * 16 + 14]! & 256, 0);
+      scene.removeInstance(instY);
+      scene.removeInstance(instZ);
+      scene.unregisterResource(res);
+    }
+  } finally {
+    scene.destroy();
   }
 });

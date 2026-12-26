@@ -16,7 +16,26 @@ import hzbBinCode from './shaders/naniteHzbBin.wgsl';
 export const CULL_UNIFORM_SLICE_BYTES = 576;
 export const HZB_BIN_UNIFORM_SLICE_BYTES = 96;
 
+/** Strip `// @DYN_START ... // @DYN_END` explode/feature-transform blocks from static-only cull WGSL. */
+function stripDynamicBlocks(code: string): string {
+  const startTag = '// @DYN_START';
+  const endTag = '// @DYN_END';
+  let out = code;
+  for (;;) {
+    const start = out.indexOf(startTag);
+    if (start === -1) {
+      return out;
+    }
+    const end = out.indexOf(endTag, start + startTag.length);
+    if (end === -1) {
+      throw new Error('Unclosed // @DYN_START marker in Nanite cull WGSL.');
+    }
+    out = out.slice(0, start) + out.slice(end + endTag.length);
+  }
+}
+
 export interface NaniteCullCompiledPipelines {
+  readonly emptyLayout: BindGroupLayoutRecord;
   readonly resetBothQueuesLayout: BindGroupLayoutRecord;
   readonly resetMainLayout: BindGroupLayoutRecord;
   readonly prepDispatchLayout: BindGroupLayoutRecord;
@@ -42,13 +61,21 @@ export interface NaniteCullCompiledPipelines {
   readonly scatterPostAndGlassPipeline: PipelineHandle<GPUComputePipeline>;
 }
 
+export interface NaniteCullDynamicPipelines {
+  readonly modules: readonly ShaderModuleHandle[];
+  readonly cullInstMainPipeline: PipelineHandle<GPUComputePipeline>;
+  readonly seedPostPipeline: PipelineHandle<GPUComputePipeline>;
+  readonly nodeCullMainPipeline: PipelineHandle<GPUComputePipeline>;
+  readonly nodeCullPostPipeline: PipelineHandle<GPUComputePipeline>;
+  readonly clusterCullMainPipeline: PipelineHandle<GPUComputePipeline>;
+  readonly postAndGlassCullPipeline: PipelineHandle<GPUComputePipeline>;
+}
+
 /**
  * Compile all compute shader modules, bind group layouts, and pipelines used by NaniteCullPipeline.
  * Releases partially acquired resources automatically if any compilation step fails.
  */
-export async function buildNaniteCullPipelines(
-  backend: WebGPUBackend
-): Promise<NaniteCullCompiledPipelines> {
+export async function buildNaniteCullPipelines(backend: WebGPUBackend): Promise<NaniteCullCompiledPipelines> {
   const modules: ShaderModuleHandle[] = [];
   const pipelines: PipelineHandle<GPUComputePipeline>[] = [];
 
@@ -195,31 +222,48 @@ export async function buildNaniteCullPipelines(
       return mod;
     };
 
-    const dispatchMod = await acquireMod(
-      'naniteUnified.cullDispatch',
-      ['resetMainHeaders', 'resetPostAndPrepare', 'prepareStageDispatches'],
-      `${cullAbiCode}\n${dispatchCode}`
-    );
-    const instCullMod = await acquireMod(
-      'naniteUnified.instanceCull',
-      ['cullInstancesMain', 'seedPostTraversal'],
-      `${highLowCode}\n${cullAbiCode}\n${hzbSampleCode}\n${instanceCullCode}`
-    );
-    const nodeCullMod = await acquireMod(
-      'naniteUnified.nodeCull',
-      ['nodeCullMain', 'nodeCullPost'],
-      `${cullAbiCode}\n${hzbSampleCode}\n${nodeCullCode}`
-    );
-    const clusterCullMod = await acquireMod(
-      'naniteUnified.clusterCull',
-      ['cullClustersMain', 'cullPostAndGlass'],
-      `${clusterAbiCode}\n${cullAbiCode}\n${hzbSampleCode}\n${clusterCullCode}`
-    );
-    const hzbBinMod = await acquireMod(
-      'naniteUnified.hzbBin',
-      ['allocatePhaseBins', 'scatterPhaseBins', 'allocatePostAndGlassBins', 'scatterPostAndGlassBins'],
-      `${clusterAbiCode}\n${cullAbiCode}\n${hzbBinCode}`
-    );
+    const staticCullPrefix = 'const NANITE_CULL_DYNAMIC: bool = false;\n';
+    const staticHzbSampleCode = stripDynamicBlocks(hzbSampleCode);
+    const [dispatchMod, instCullMod, nodeCullMod, clusterCullMod, hzbBinMod] = await (async () => {
+      const settled = await Promise.allSettled([
+        acquireMod(
+          'naniteUnified.cullDispatch',
+          ['resetMainHeaders', 'resetPostAndPrepare', 'prepareStageDispatches'],
+          `${cullAbiCode}\n${dispatchCode}`
+        ),
+        acquireMod(
+          'naniteUnified.instanceCull.static',
+          ['cullInstancesMain', 'seedPostTraversal'],
+          `${staticCullPrefix}${highLowCode}\n${cullAbiCode}\n${staticHzbSampleCode}\n${stripDynamicBlocks(instanceCullCode)}`
+        ),
+        acquireMod(
+          'naniteUnified.nodeCull.static',
+          ['nodeCullMain', 'nodeCullPost'],
+          `${staticCullPrefix}${cullAbiCode}\n${staticHzbSampleCode}\n${stripDynamicBlocks(nodeCullCode)}`
+        ),
+        acquireMod(
+          'naniteUnified.clusterCull.static',
+          ['cullClustersMain', 'cullPostAndGlass'],
+          `${staticCullPrefix}${clusterAbiCode}\n${cullAbiCode}\n${staticHzbSampleCode}\n${stripDynamicBlocks(clusterCullCode)}`
+        ),
+        acquireMod(
+          'naniteUnified.hzbBin',
+          ['allocatePhaseBins', 'scatterPhaseBins', 'allocatePostAndGlassBins', 'scatterPostAndGlassBins'],
+          `${clusterAbiCode}\n${cullAbiCode}\n${hzbBinCode}`
+        ),
+      ]);
+      const firstErr = settled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+      if (firstErr !== undefined) {
+        throw firstErr.reason;
+      }
+      return settled.map((s) => (s as PromiseFulfilledResult<ShaderModuleHandle>).value) as [
+        ShaderModuleHandle,
+        ShaderModuleHandle,
+        ShaderModuleHandle,
+        ShaderModuleHandle,
+        ShaderModuleHandle,
+      ];
+    })();
 
     const acquireComp = async (
       pl: Awaited<ReturnType<WebGPUBackend['pipelineLayouts']['getOrCreate']>>,
@@ -234,72 +278,77 @@ export async function buildNaniteCullPipelines(
       return p;
     };
 
-    const resetPostAndPreparePl = await backend.pipelineLayouts.getOrCreate([
-      prepDispatchLayout,
-      resetBothQueuesLayout,
-      empty,
-      empty,
-    ]);
-    const resetMainPl = await backend.pipelineLayouts.getOrCreate([
-      empty,
-      resetBothQueuesLayout,
-      resetMainLayout,
-      empty,
-    ]);
-    const prepDispatchPl = await backend.pipelineLayouts.getOrCreate([
-      prepDispatchLayout,
-      empty,
-      empty,
-      empty,
-    ]);
-    const instCullPl = await backend.pipelineLayouts.getOrCreate([instCullLayout, empty, empty, empty]);
-    const nodeCullPl = await backend.pipelineLayouts.getOrCreate([
-      nodeCullLayout,
-      stepLayout,
-      empty,
-      empty,
-    ]);
-    const clusterCullPl = await backend.pipelineLayouts.getOrCreate([
-      clusterCullLayout,
-      empty,
-      empty,
-      empty,
-    ]);
-    const allocPhasePl = await backend.pipelineLayouts.getOrCreate([
-      hzbBinLayout,
-      allocIndirectLayout,
-      empty,
-      empty,
-    ]);
-    const scatterPhasePl = await backend.pipelineLayouts.getOrCreate([hzbBinLayout, empty, empty, empty]);
-
-    const resetPostAndPreparePipeline = await acquireComp(
+    const [
       resetPostAndPreparePl,
-      dispatchMod,
-      'resetPostAndPrepare'
-    );
-    const resetMainPipeline = await acquireComp(resetMainPl, dispatchMod, 'resetMainHeaders');
-    const prepDispatchPipeline = await acquireComp(prepDispatchPl, dispatchMod, 'prepareStageDispatches');
-    const cullInstMainPipeline = await acquireComp(instCullPl, instCullMod, 'cullInstancesMain');
-    const seedPostPipeline = await acquireComp(instCullPl, instCullMod, 'seedPostTraversal');
-    const nodeCullMainPipeline = await acquireComp(nodeCullPl, nodeCullMod, 'nodeCullMain');
-    const nodeCullPostPipeline = await acquireComp(nodeCullPl, nodeCullMod, 'nodeCullPost');
-    const clusterCullMainPipeline = await acquireComp(clusterCullPl, clusterCullMod, 'cullClustersMain');
-    const postAndGlassCullPipeline = await acquireComp(clusterCullPl, clusterCullMod, 'cullPostAndGlass');
-    const allocPhasePipeline = await acquireComp(allocPhasePl, hzbBinMod, 'allocatePhaseBins');
-    const scatterPhasePipeline = await acquireComp(scatterPhasePl, hzbBinMod, 'scatterPhaseBins');
-    const allocPostAndGlassPipeline = await acquireComp(
+      resetMainPl,
+      prepDispatchPl,
+      instCullPl,
+      nodeCullPl,
+      clusterCullPl,
       allocPhasePl,
-      hzbBinMod,
-      'allocatePostAndGlassBins'
-    );
-    const scatterPostAndGlassPipeline = await acquireComp(
       scatterPhasePl,
-      hzbBinMod,
-      'scatterPostAndGlassBins'
-    );
+    ] = await Promise.all([
+      backend.pipelineLayouts.getOrCreate([prepDispatchLayout, resetBothQueuesLayout, empty, empty]),
+      backend.pipelineLayouts.getOrCreate([empty, resetBothQueuesLayout, resetMainLayout, empty]),
+      backend.pipelineLayouts.getOrCreate([prepDispatchLayout, empty, empty, empty]),
+      backend.pipelineLayouts.getOrCreate([instCullLayout, empty, empty, empty]),
+      backend.pipelineLayouts.getOrCreate([nodeCullLayout, stepLayout, empty, empty]),
+      backend.pipelineLayouts.getOrCreate([clusterCullLayout, empty, empty, empty]),
+      backend.pipelineLayouts.getOrCreate([hzbBinLayout, allocIndirectLayout, empty, empty]),
+      backend.pipelineLayouts.getOrCreate([hzbBinLayout, empty, empty, empty]),
+    ]);
+
+    const compiledPipes = await Promise.allSettled([
+      acquireComp(resetPostAndPreparePl, dispatchMod, 'resetPostAndPrepare'),
+      acquireComp(resetMainPl, dispatchMod, 'resetMainHeaders'),
+      acquireComp(prepDispatchPl, dispatchMod, 'prepareStageDispatches'),
+      acquireComp(instCullPl, instCullMod, 'cullInstancesMain'),
+      acquireComp(instCullPl, instCullMod, 'seedPostTraversal'),
+      acquireComp(nodeCullPl, nodeCullMod, 'nodeCullMain'),
+      acquireComp(nodeCullPl, nodeCullMod, 'nodeCullPost'),
+      acquireComp(clusterCullPl, clusterCullMod, 'cullClustersMain'),
+      acquireComp(clusterCullPl, clusterCullMod, 'cullPostAndGlass'),
+      acquireComp(allocPhasePl, hzbBinMod, 'allocatePhaseBins'),
+      acquireComp(scatterPhasePl, hzbBinMod, 'scatterPhaseBins'),
+      acquireComp(allocPhasePl, hzbBinMod, 'allocatePostAndGlassBins'),
+      acquireComp(scatterPhasePl, hzbBinMod, 'scatterPostAndGlassBins'),
+    ]);
+    const pipeErr = compiledPipes.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+    if (pipeErr !== undefined) {
+      throw pipeErr.reason;
+    }
+    const [
+      resetPostAndPreparePipeline,
+      resetMainPipeline,
+      prepDispatchPipeline,
+      cullInstMainPipeline,
+      seedPostPipeline,
+      nodeCullMainPipeline,
+      nodeCullPostPipeline,
+      clusterCullMainPipeline,
+      postAndGlassCullPipeline,
+      allocPhasePipeline,
+      scatterPhasePipeline,
+      allocPostAndGlassPipeline,
+      scatterPostAndGlassPipeline,
+    ] = compiledPipes.map((s) => (s as PromiseFulfilledResult<PipelineHandle<GPUComputePipeline>>).value) as [
+      PipelineHandle<GPUComputePipeline>,
+      PipelineHandle<GPUComputePipeline>,
+      PipelineHandle<GPUComputePipeline>,
+      PipelineHandle<GPUComputePipeline>,
+      PipelineHandle<GPUComputePipeline>,
+      PipelineHandle<GPUComputePipeline>,
+      PipelineHandle<GPUComputePipeline>,
+      PipelineHandle<GPUComputePipeline>,
+      PipelineHandle<GPUComputePipeline>,
+      PipelineHandle<GPUComputePipeline>,
+      PipelineHandle<GPUComputePipeline>,
+      PipelineHandle<GPUComputePipeline>,
+      PipelineHandle<GPUComputePipeline>,
+    ];
 
     return {
+      emptyLayout: empty,
       resetBothQueuesLayout,
       resetMainLayout,
       prepDispatchLayout,
@@ -352,6 +401,138 @@ export function releaseNaniteCullPipelines(
   backend.pipelineCompiler.release(compiled.scatterPhasePipeline);
   backend.pipelineCompiler.release(compiled.allocPostAndGlassPipeline);
   backend.pipelineCompiler.release(compiled.scatterPostAndGlassPipeline);
+  for (const m of compiled.modules) {
+    backend.shaderCompiler.release(m);
+  }
+}
+
+/**
+ * Lazily compile dynamic-transform/explode-enabled cull pipelines sharing the exact static layouts.
+ */
+export async function buildNaniteCullDynamicPipelines(
+  backend: WebGPUBackend,
+  compiled: NaniteCullCompiledPipelines
+): Promise<NaniteCullDynamicPipelines> {
+  const modules: ShaderModuleHandle[] = [];
+  const pipelines: PipelineHandle<GPUComputePipeline>[] = [];
+  try {
+    const empty = compiled.emptyLayout;
+    const dynPrefix = 'const NANITE_CULL_DYNAMIC: bool = true;\n';
+    const acquireMod = async (
+      id: string,
+      entryPoints: string[],
+      code: string
+    ): Promise<ShaderModuleHandle> => {
+      const mod = await backend.shaderCompiler.acquireModule({
+        source: await createShaderSource({ id, stage: 'compute', entryPoints, code }),
+      });
+      modules.push(mod);
+      return mod;
+    };
+
+    const [modSettled, layouts] = await Promise.all([
+      Promise.allSettled([
+        acquireMod(
+          'naniteUnified.instanceCull',
+          ['cullInstancesMain', 'seedPostTraversal'],
+          `${dynPrefix}${highLowCode}\n${cullAbiCode}\n${hzbSampleCode}\n${instanceCullCode}`
+        ),
+        acquireMod(
+          'naniteUnified.nodeCull',
+          ['nodeCullMain', 'nodeCullPost'],
+          `${dynPrefix}${cullAbiCode}\n${hzbSampleCode}\n${nodeCullCode}`
+        ),
+        acquireMod(
+          'naniteUnified.clusterCull',
+          ['cullClustersMain', 'cullPostAndGlass'],
+          `${dynPrefix}${clusterAbiCode}\n${cullAbiCode}\n${hzbSampleCode}\n${clusterCullCode}`
+        ),
+      ]),
+      Promise.all([
+        backend.pipelineLayouts.getOrCreate([compiled.instCullLayout, empty, empty, empty]),
+        backend.pipelineLayouts.getOrCreate([compiled.nodeCullLayout, compiled.stepLayout, empty, empty]),
+        backend.pipelineLayouts.getOrCreate([compiled.clusterCullLayout, empty, empty, empty]),
+      ]),
+    ]);
+    const modErr = modSettled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+    if (modErr !== undefined) {
+      throw modErr.reason;
+    }
+    const [instCullMod, nodeCullMod, clusterCullMod] = modSettled.map(
+      (s) => (s as PromiseFulfilledResult<ShaderModuleHandle>).value
+    ) as [ShaderModuleHandle, ShaderModuleHandle, ShaderModuleHandle];
+    const [instCullPl, nodeCullPl, clusterCullPl] = layouts;
+
+    const acquireComp = async (
+      pl: Awaited<ReturnType<WebGPUBackend['pipelineLayouts']['getOrCreate']>>,
+      module: ShaderModuleHandle,
+      entryPoint: string
+    ): Promise<PipelineHandle<GPUComputePipeline>> => {
+      const p = await backend.pipelineCompiler.acquireCompute({
+        layout: pl,
+        compute: { module, entryPoint },
+      });
+      pipelines.push(p);
+      return p;
+    };
+
+    const pipeSettled = await Promise.allSettled([
+      acquireComp(instCullPl, instCullMod, 'cullInstancesMain'),
+      acquireComp(instCullPl, instCullMod, 'seedPostTraversal'),
+      acquireComp(nodeCullPl, nodeCullMod, 'nodeCullMain'),
+      acquireComp(nodeCullPl, nodeCullMod, 'nodeCullPost'),
+      acquireComp(clusterCullPl, clusterCullMod, 'cullClustersMain'),
+      acquireComp(clusterCullPl, clusterCullMod, 'cullPostAndGlass'),
+    ]);
+    const pipeErr = pipeSettled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+    if (pipeErr !== undefined) {
+      throw pipeErr.reason;
+    }
+    const [
+      cullInstMainPipeline,
+      seedPostPipeline,
+      nodeCullMainPipeline,
+      nodeCullPostPipeline,
+      clusterCullMainPipeline,
+      postAndGlassCullPipeline,
+    ] = pipeSettled.map((s) => (s as PromiseFulfilledResult<PipelineHandle<GPUComputePipeline>>).value) as [
+      PipelineHandle<GPUComputePipeline>,
+      PipelineHandle<GPUComputePipeline>,
+      PipelineHandle<GPUComputePipeline>,
+      PipelineHandle<GPUComputePipeline>,
+      PipelineHandle<GPUComputePipeline>,
+      PipelineHandle<GPUComputePipeline>,
+    ];
+    return {
+      modules,
+      cullInstMainPipeline,
+      seedPostPipeline,
+      nodeCullMainPipeline,
+      nodeCullPostPipeline,
+      clusterCullMainPipeline,
+      postAndGlassCullPipeline,
+    };
+  } catch (error) {
+    for (const p of pipelines) {
+      backend.pipelineCompiler.release(p);
+    }
+    for (const m of modules) {
+      backend.shaderCompiler.release(m);
+    }
+    throw error;
+  }
+}
+
+export function releaseNaniteCullDynamicPipelines(
+  backend: WebGPUBackend,
+  compiled: NaniteCullDynamicPipelines
+): void {
+  backend.pipelineCompiler.release(compiled.cullInstMainPipeline);
+  backend.pipelineCompiler.release(compiled.seedPostPipeline);
+  backend.pipelineCompiler.release(compiled.nodeCullMainPipeline);
+  backend.pipelineCompiler.release(compiled.nodeCullPostPipeline);
+  backend.pipelineCompiler.release(compiled.clusterCullMainPipeline);
+  backend.pipelineCompiler.release(compiled.postAndGlassCullPipeline);
   for (const m of compiled.modules) {
     backend.shaderCompiler.release(m);
   }

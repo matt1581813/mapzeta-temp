@@ -11,6 +11,7 @@
 @group(0) @binding(8) var pyramid: texture_2d<f32>;
 @group(0) @binding(9) var<storage, read> featureStyleArena: array<u32>;
 
+// @DYN_START
 struct ClusterFeatureMat {
   r0: vec4f,
   r1: vec4f,
@@ -105,6 +106,7 @@ fn transformClusterAabb(
   *outLo = tc - te;
   *outHi = tc + te;
 }
+// @DYN_END
 
 var<workgroup> wgTriTotals: array<atomic<u32>, 5>;
 var<workgroup> wgAccMask: array<atomic<u32>, 2>;
@@ -180,8 +182,8 @@ fn evalClusterLodVisible(
   let rotCol2 = vVec4(instBase + 44u);
   let cBase = cf.sceneBases.x + staticScene[rBase + 6u] + localCluster * 8u;
   let instFlagsLod = visibleInstances.data[instBase + 50u];
-  let hasTransformLod = (instFlagsLod & 128u) != 0u;
-  let hasExplodeLod = (instFlagsLod & 256u) != 0u && (cf.explodeFlags.x & 1u) != 0u && cf.explodeUp.w > 1e-5;
+  let hasTransformLod = NANITE_CULL_DYNAMIC && ((instFlagsLod & 128u) != 0u);
+  let hasExplodeLod = NANITE_CULL_DYNAMIC && (instFlagsLod & 256u) != 0u && (cf.explodeFlags.x & 1u) != 0u && cf.explodeUp.w > 1e-5;
   let localSphereC = vec3f(sFloat(cBase), sFloat(cBase + 1u), sFloat(cBase + 2u));
   let localSphereR = sFloat(cBase + 3u);
   let rawCs = vec4f(
@@ -194,6 +196,7 @@ fn evalClusterLodVisible(
   var cullSphere = rawCs;
   var lodSphere = rawCs;
   var skipSpherePlaneTest = false;
+  // @DYN_START
   if (hasTransformLod) {
     let headerWordLod = visibleInstances.data[instBase + 51u];
     let recLod = clusterDirectory[slot];
@@ -263,6 +266,7 @@ fn evalClusterLodVisible(
       );
     }
   }
+  // @DYN_END
   if (!skipSpherePlaneTest && !isSphereVisiblePlanes(cf.planes, cullSphere)) {
     return false;
   }
@@ -365,8 +369,8 @@ fn cullClustersMain(
       let isAlphaZero = (instFlags & 8u) != 0u;
       let isMixed = (instFlags & 16u) != 0u;
       let hasOutline = (instFlags & 32u) != 0u;
-      let hasFeatureTransform = (instFlags & 128u) != 0u;
-      let hasExplodeTransform = (instFlags & 256u) != 0u && (cf.explodeFlags.x & 1u) != 0u && cf.explodeUp.w > 1e-5;
+      let hasFeatureTransform = NANITE_CULL_DYNAMIC && ((instFlags & 128u) != 0u);
+      let hasExplodeTransform = NANITE_CULL_DYNAMIC && (instFlags & 256u) != 0u && (cf.explodeFlags.x & 1u) != 0u && cf.explodeUp.w > 1e-5;
       let headerWord = visibleInstances.data[instBase + 51u];
       let rec = clusterDirectory[clusterSlot];
       let triCount = (rec.packedBankCounts >> 8u) & 0xffu;
@@ -381,14 +385,15 @@ fn cullClustersMain(
       let currCol0 = vVec4(instBase + 4u);
       let currCol1 = vVec4(instBase + 8u);
       let currCol2 = vVec4(instBase + 12u);
+      var useExplodedBox = false;
+      var skipMixedClusterFrustum = false;
+      // @DYN_START
       var exactMat = ClusterFeatureMat(
         vec4f(1.0, 0.0, 0.0, 0.0),
         vec4f(0.0, 1.0, 0.0, 0.0),
         vec4f(0.0, 0.0, 1.0, 0.0),
         0u
       );
-      var useExplodedBox = false;
-      var skipMixedClusterFrustum = false;
       if (hasFeatureTransform) {
         exactMat = tryLoadConstantClusterMatrix(instFlags, headerWord, rec.featureMeta, false);
         if ((exactMat.mask & 1u) != 0u) {
@@ -405,9 +410,18 @@ fn cullClustersMain(
           cMax += vec3f(manualPad);
         }
       }
+      // @DYN_END
 
       var frustumVisible = true;
       if ((wantsOpaque || wantsOutline || wantsGlass) && !skipMixedClusterFrustum) {
+        var fLo = cMin;
+        var fHi = cMax;
+        var fOrigin = currOrigin;
+        var fCol0 = currCol0;
+        var fCol1 = currCol1;
+        var fCol2 = currCol2;
+        var runFrustum = true;
+        // @DYN_START
         if (useExplodedBox) {
           let resSlotC = visibleInstances.data[instBase + 47u];
           let rBaseC = resSlotC * 24u;
@@ -420,8 +434,7 @@ fn cullClustersMain(
           let rotCol0C = vVec4(instBase + 36u);
           let rotCol1C = vVec4(instBase + 40u);
           let rotCol2C = vVec4(instBase + 44u);
-          let currShiftC = (cf.baseCamHighNear.xyz - cf.currCamHigh.xyz) + (cf.baseCamLowScale.xyz - cf.currCamLow.xyz);
-          let frustumBox = testExplodedBoxClipAndHzbTight(
+          let wbC = computeExplodedWorldBoxTight(
             rec.aabbMin,
             rec.aabbMax,
             instLoC,
@@ -432,28 +445,27 @@ fn cullClustersMain(
             rotCol0C.xyz,
             rotCol1C.xyz,
             rotCol2C.xyz,
-            currShiftC,
-            cf.currRelativeVP,
             cf.explodeOrigin,
             cf.explodeUp,
             cf.explodeSpec,
-            cf.explodeFlags,
-            false,
-            true
+            cf.explodeFlags
           );
-          frustumVisible = frustumBox.x == 0u;
-        } else {
-          let frustumBox = testBoxClipAndHzb(
-            cMin,
-            cMax,
-            currOrigin,
-            currCol0,
-            currCol1,
-            currCol2,
-            false,
-            true
-          );
-          frustumVisible = frustumBox.x == 0u;
+          if (wbC.valid) {
+            let currShiftC =
+              (cf.baseCamHighNear.xyz - cf.currCamHigh.xyz) + (cf.baseCamLowScale.xyz - cf.currCamLow.xyz);
+            fLo = wbC.lo + currShiftC;
+            fHi = wbC.hi + currShiftC;
+            fOrigin = cf.currRelativeVP[3];
+            fCol0 = cf.currRelativeVP[0];
+            fCol1 = cf.currRelativeVP[1];
+            fCol2 = cf.currRelativeVP[2];
+          } else {
+            runFrustum = false;
+          }
+        }
+        // @DYN_END
+        if (runFrustum) {
+          frustumVisible = testBoxFrustumOnly(fLo, fHi, fOrigin, fCol0, fCol1, fCol2);
         }
       }
 
@@ -480,14 +492,31 @@ fn cullClustersMain(
         if (frustumVisible) {
           var occluded = false;
           if ((cf.sceneBases.w & 2u) != 0u) {
-            if (!hasFeatureTransform) {
+            var hMin = rec.aabbMin;
+            var hMax = rec.aabbMax;
+            var canHzb = !hasFeatureTransform;
+            // @DYN_START
+            if (hasFeatureTransform && (exactMat.mask & 1u) != 0u) {
+              hMin = cMin;
+              hMax = cMax;
+              canHzb = (exactMat.mask & 2u) != 0u;
+              if (!canHzb) {
+                let prevMat = tryLoadConstantClusterMatrix(instFlags, headerWord, rec.featureMeta, true);
+                if ((prevMat.mask & 1u) != 0u) {
+                  transformClusterAabb(prevMat, rec.aabbMin, rec.aabbMax, &hMin, &hMax);
+                  canHzb = true;
+                }
+              }
+            }
+            // @DYN_END
+            if (canHzb) {
               let hzbOrigin = vVec4(instBase + 16u);
               let hzbCol0 = vVec4(instBase + 20u);
               let hzbCol1 = vVec4(instBase + 24u);
               let hzbCol2 = vVec4(instBase + 28u);
               let hzbRes = testBoxClipAndHzb(
-                rec.aabbMin,
-                rec.aabbMax,
+                hMin,
+                hMax,
                 hzbOrigin,
                 hzbCol0,
                 hzbCol1,
@@ -496,34 +525,6 @@ fn cullClustersMain(
                 true
               );
               occluded = hzbRes.x != 0u || hzbRes.y != 0u;
-            } else if ((exactMat.mask & 1u) != 0u) {
-              var prevMin = cMin;
-              var prevMax = cMax;
-              var canHzb = (exactMat.mask & 2u) != 0u;
-              if (!canHzb) {
-                let prevMat = tryLoadConstantClusterMatrix(instFlags, headerWord, rec.featureMeta, true);
-                if ((prevMat.mask & 1u) != 0u) {
-                  transformClusterAabb(prevMat, rec.aabbMin, rec.aabbMax, &prevMin, &prevMax);
-                  canHzb = true;
-                }
-              }
-              if (canHzb) {
-                let hzbOrigin = vVec4(instBase + 16u);
-                let hzbCol0 = vVec4(instBase + 20u);
-                let hzbCol1 = vVec4(instBase + 24u);
-                let hzbCol2 = vVec4(instBase + 28u);
-                let hzbRes = testBoxClipAndHzb(
-                  prevMin,
-                  prevMax,
-                  hzbOrigin,
-                  hzbCol0,
-                  hzbCol1,
-                  hzbCol2,
-                  true,
-                  true
-                );
-                occluded = hzbRes.x != 0u || hzbRes.y != 0u;
-              }
             }
           }
           if (occluded) {
@@ -667,6 +668,18 @@ fn cullPostAndGlass(
   var acceptBin = 0u;
   var acceptTri = 0u;
 
+  var isPostLane = false;
+  var candReady = false;
+  var hzbRun = false;
+  var hzbMin = vec3f(0.0);
+  var hzbMax = vec3f(0.0);
+  var candInstBase = 0u;
+  var candInstFlags = 0u;
+  var candClusterSlot = 0u;
+  var candPg = 0u;
+  var candLocalCluster = 0u;
+  var candRec = ClusterRecord(vec3f(0.0), 0u, vec3f(0.0), 0u, 0u, 0u, 0u, 0u);
+
   if (idx < postCandCount) {
     let cWord = cf.arenaOffsets.y + idx * 2u;
     let visInstIdx = workArena.data[cWord];
@@ -686,49 +699,28 @@ fn cullPostAndGlass(
       let instFlags = visibleInstances.data[instBase + 50u];
       if ((instFlags & 4u) == 0u || (instFlags & 16u) != 0u) {
         let rec = clusterDirectory[clusterSlot];
-        let currOrigin = vVec4(instBase);
-        let currCol0 = vVec4(instBase + 4u);
-        let currCol1 = vVec4(instBase + 8u);
-        let currCol2 = vVec4(instBase + 12u);
-        var pMin = rec.aabbMin;
-        var pMax = rec.aabbMax;
-        var runPostHzb = true;
-        if ((instFlags & 128u) != 0u) {
+        isPostLane = true;
+        candReady = true;
+        candInstBase = instBase;
+        candInstFlags = instFlags;
+        candClusterSlot = clusterSlot;
+        candPg = pg;
+        candLocalCluster = localCluster;
+        candRec = rec;
+        hzbMin = rec.aabbMin;
+        hzbMax = rec.aabbMax;
+        hzbRun = true;
+        // @DYN_START
+        if (NANITE_CULL_DYNAMIC && (instFlags & 128u) != 0u) {
           let headerWordPost = visibleInstances.data[instBase + 51u];
           let mPost = tryLoadConstantClusterMatrix(instFlags, headerWordPost, rec.featureMeta, false);
           if ((mPost.mask & 1u) != 0u) {
-            transformClusterAabb(mPost, rec.aabbMin, rec.aabbMax, &pMin, &pMax);
+            transformClusterAabb(mPost, rec.aabbMin, rec.aabbMax, &hzbMin, &hzbMax);
           } else {
-            runPostHzb = false;
+            hzbRun = false;
           }
         }
-        var postVisible = true;
-        if (runPostHzb) {
-          let hzbRes = testBoxClipAndHzb(
-            pMin,
-            pMax,
-            currOrigin,
-            currCol0,
-            currCol1,
-            currCol2,
-            true,
-            false
-          );
-          postVisible = hzbRes.y == 0u;
-        }
-        if (postVisible) {
-          let bin = computeClusterBin(rec, instFlags & 3u);
-          if (bin < cf.counts0.y) {
-            let newlyBit = markResidentAndHistory(instBase, pg, localCluster);
-            let instanceId = bitcast<u32>(vVec4(instBase + 40u).w);
-            acceptPost = true;
-            packedX = clusterSlot | newlyBit;
-            packedY = instanceId;
-            acceptBin = bin;
-            acceptTri = (rec.packedBankCounts >> 8u) & 0xffu;
-            atomicOr(&wgPostMask[lane >> 5u], 1u << (lane & 31u));
-          }
-        }
+        // @DYN_END
       }
     }
   } else if (idx < postCandCount + glassCount) {
@@ -738,28 +730,38 @@ fn cullPostAndGlass(
     let visInstIdx = workArena.data[gWord + 1u];
     let instBase = visInstIdx * 52u;
     let rec = clusterDirectory[clusterSlot];
-    let currOrigin = vVec4(instBase);
-    let currCol0 = vVec4(instBase + 4u);
-    let currCol1 = vVec4(instBase + 8u);
-    let currCol2 = vVec4(instBase + 12u);
     let gInstFlags = visibleInstances.data[instBase + 50u];
-    let gHasTransform = (gInstFlags & 128u) != 0u;
-    var gMin = rec.aabbMin;
-    var gMax = rec.aabbMax;
-    var runGlassHzb = !gHasTransform;
+    let gHasTransform = NANITE_CULL_DYNAMIC && ((gInstFlags & 128u) != 0u);
+    candReady = true;
+    candInstBase = instBase;
+    candInstFlags = gInstFlags;
+    candClusterSlot = clusterSlot;
+    candRec = rec;
+    hzbMin = rec.aabbMin;
+    hzbMax = rec.aabbMax;
+    hzbRun = !gHasTransform;
+    // @DYN_START
     if (gHasTransform) {
       let gHeaderWord = visibleInstances.data[instBase + 51u];
       let mGlass = tryLoadConstantClusterMatrix(gInstFlags, gHeaderWord, rec.featureMeta, false);
       if ((mGlass.mask & 1u) != 0u) {
-        transformClusterAabb(mGlass, rec.aabbMin, rec.aabbMax, &gMin, &gMax);
-        runGlassHzb = true;
+        transformClusterAabb(mGlass, rec.aabbMin, rec.aabbMax, &hzbMin, &hzbMax);
+        hzbRun = true;
       }
     }
-    var gVisible = true;
-    if (runGlassHzb) {
+    // @DYN_END
+  }
+
+  if (candReady) {
+    var visible = true;
+    if (hzbRun) {
+      let currOrigin = vVec4(candInstBase);
+      let currCol0 = vVec4(candInstBase + 4u);
+      let currCol1 = vVec4(candInstBase + 8u);
+      let currCol2 = vVec4(candInstBase + 12u);
       let hzbRes = testBoxClipAndHzb(
-        gMin,
-        gMax,
+        hzbMin,
+        hzbMax,
         currOrigin,
         currCol0,
         currCol1,
@@ -767,18 +769,26 @@ fn cullPostAndGlass(
         true,
         false
       );
-      gVisible = hzbRes.y == 0u;
+      visible = hzbRes.y == 0u;
     }
-    if (gVisible) {
-      let cullMode = gInstFlags & 3u;
-      let bin = computeClusterBin(rec, cullMode);
+    if (visible) {
+      let bin = computeClusterBin(candRec, candInstFlags & 3u);
       if (bin < cf.counts0.y) {
-        acceptGlass = true;
-        packedX = clusterSlot;
-        packedY = bitcast<u32>(vVec4(instBase + 40u).w);
+        let instanceId = bitcast<u32>(vVec4(candInstBase + 40u).w);
         acceptBin = bin;
-        acceptTri = (rec.packedBankCounts >> 8u) & 0xffu;
-        atomicOr(&wgGlassMask[lane >> 5u], 1u << (lane & 31u));
+        acceptTri = (candRec.packedBankCounts >> 8u) & 0xffu;
+        if (isPostLane) {
+          let newlyBit = markResidentAndHistory(candInstBase, candPg, candLocalCluster);
+          acceptPost = true;
+          packedX = candClusterSlot | newlyBit;
+          packedY = instanceId;
+          atomicOr(&wgPostMask[lane >> 5u], 1u << (lane & 31u));
+        } else {
+          acceptGlass = true;
+          packedX = candClusterSlot;
+          packedY = instanceId;
+          atomicOr(&wgGlassMask[lane >> 5u], 1u << (lane & 31u));
+        }
       }
     }
   }

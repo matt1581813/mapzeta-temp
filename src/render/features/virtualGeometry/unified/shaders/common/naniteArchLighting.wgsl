@@ -4,6 +4,11 @@ fn mzSafeNormal(rawNormal: vec3f) -> vec3f {
   return select(vec3f(0.0, 0.0, 1.0), rawNormal / nLen, nLen > 1e-5);
 }
 
+// Convert glTF Y-up local vectors into ENU Z-up (matching GLTF_TO_LOCAL: X->North(Y), Y->Up(Z), Z->East(X)).
+fn mzArchToZUp(v: vec3f, isYUp: bool) -> vec3f {
+  return select(v, vec3f(v.z, v.x, v.y), isYUp);
+}
+
 fn mzArchSunDir() -> vec3f {
   return normalize(vec3f(0.56, 0.38, 0.73));
 }

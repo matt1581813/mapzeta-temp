@@ -72,6 +72,8 @@ export interface ResolvedVertexTarget {
 export interface NanitePagePoolOptions extends NaniteBankGeometryOptions {
   /** Minimum feedback epochs a page must remain untouched before LRU eviction (default 2). */
   readonly coldEpochAge?: number;
+  /** Skip eager GPU transcode compute shader compilation until encodeInstallBatch is used. */
+  readonly deferInstaller?: boolean;
 }
 
 export interface NanitePageInstallOptions {
@@ -170,14 +172,15 @@ export class NanitePagePool {
   private _committedDirectoryBacking: ManagedBufferBacking;
   private _stagedDirectoryBacking: ManagedBufferBacking | undefined;
   private _exposedDirectoryBuffer: GPUBuffer;
-  private readonly _installer: NanitePageInstaller;
+  private _installer: NanitePageInstaller | undefined;
+  private _installerPreparing: Promise<NanitePageInstaller> | undefined;
 
   private constructor(
     readonly backend: WebGPUBackend,
     geometry: NaniteBankGeometry,
     coldEpochAge: number,
     clusterDirectoryBacking: ManagedBufferBacking,
-    installer: NanitePageInstaller
+    installer: NanitePageInstaller | undefined
   ) {
     this.geometry = geometry;
     this._coldEpochAge = coldEpochAge;
@@ -208,7 +211,7 @@ export class NanitePagePool {
     let clusterDirectoryBacking: ManagedBufferBacking | undefined;
 
     try {
-      installer = await NanitePageInstaller.create(backend);
+      installer = options.deferInstaller === true ? undefined : await NanitePageInstaller.create(backend);
       const dirResult = manager.tryCreateBacking({
         label: 'nanite unified cluster directory',
         size: NANITE_INITIAL_CLUSTER_CAPACITY * NANITE_CLUSTER_RECORD_WORDS * 4,
@@ -441,6 +444,12 @@ export class NanitePagePool {
     if (stagedBacking !== undefined) {
       encoder.copyBufferToBuffer(committedBuf, 0, targetDirectoryBuffer, 0, committedBuf.size);
       this._setExposedDirectoryBuffer(targetDirectoryBuffer);
+    }
+
+    if (this._installer === undefined) {
+      throw new Error(
+        'NanitePagePool was created with deferInstaller; call ensureInstaller() before encodeInstallBatch.'
+      );
     }
 
     let encoded;
@@ -1115,8 +1124,34 @@ export class NanitePagePool {
     return reclaimed;
   }
 
+  /** Lazily initialize the legacy GPU transcode installer when deferInstaller was requested. */
+  async ensureInstaller(): Promise<NanitePageInstaller> {
+    if (this._destroyed) {
+      throw new Error('NanitePagePool is destroyed.');
+    }
+    if (this._installer !== undefined) {
+      return this._installer;
+    }
+    this._installerPreparing ??= NanitePageInstaller.create(this.backend).catch((error) => {
+      this._installerPreparing = undefined;
+      throw error;
+    });
+    const installer = await this._installerPreparing;
+    if (this._destroyed) {
+      if (this._installer !== installer) {
+        installer.destroy();
+      }
+      throw new Error('NanitePagePool is destroyed.');
+    }
+    this._installer = installer;
+    return installer;
+  }
+
   /** Diagnostic/test-only readback of the p21 fixed-point overflow counter, resetting it to zero. */
   async readOverflowCount(resetAfterRead = true): Promise<number> {
+    if (this._installer === undefined) {
+      return 0;
+    }
     return await this._installer.readOverflowCount(resetAfterRead);
   }
 
@@ -1187,7 +1222,8 @@ export class NanitePagePool {
       this._stagedDirectoryBacking = undefined;
     }
     manager.releaseBacking(this._committedDirectoryBacking);
-    this._installer.destroy();
+    this._installer?.destroy();
+    this._installer = undefined;
   }
 
   private _requireLiveEntry(handle: ResidentPageHandle): PageEntry {

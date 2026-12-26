@@ -184,17 +184,18 @@ fn cullInstancesMain(
     let isAlphaZero = (flags & 8u) != 0u;
     let isMixed = (flags & 16u) != 0u;
     let hasOutline = (flags & 32u) != 0u;
-    let hasFeatureTransform = (flags & 128u) != 0u;
-    let hasExplodeTransform = (flags & 256u) != 0u;
+    let hasFeatureTransform = NANITE_CULL_DYNAMIC && ((flags & 128u) != 0u);
+    let hasExplodeTransform = NANITE_CULL_DYNAMIC && ((flags & 256u) != 0u);
     let skipInst = (!isMixed && !hasOutline) && (isAlphaZero || (isBlend && (cf.sceneBases.w & 4u) == 0u));
     if (!skipInst) {
       let resSlot = instanceCulls[iBase + 11u];
       rBase = resSlot * 24u;
       var bMin = vec3f(sFloat(rBase + 16u), sFloat(rBase + 17u), sFloat(rBase + 18u));
       var bMax = vec3f(sFloat(rBase + 19u), sFloat(rBase + 20u), sFloat(rBase + 21u));
+      var hasDynRootBox = false;
+      // @DYN_START
       let allowDynRoot = hasFeatureTransform && (flags & 512u) != 0u;
       let r15Tag = staticScene[rBase + 15u];
-      var hasDynRootBox = false;
       if (allowDynRoot && (r15Tag & 0x80000000u) != 0u) {
         let rootDynSlot = (r15Tag & 0x7fffffffu) + staticScene[rBase] * 4u;
         let dBase = rootDynSlot * 6u;
@@ -206,6 +207,7 @@ fn cullInstancesMain(
           hasDynRootBox = true;
         }
       }
+      // @DYN_END
       anchorHigh = vec3f(cFloat(iBase), cFloat(iBase + 1u), cFloat(iBase + 2u));
       anchorLow = vec3f(cFloat(iBase + 4u), cFloat(iBase + 5u), cFloat(iBase + 6u));
       tSlot = instanceCulls[iBase + 21u];
@@ -218,55 +220,78 @@ fn cullInstancesMain(
       let explodeOn = hasFeatureTransform && hasExplodeTransform && (cf.explodeFlags.x & 1u) != 0u && cf.explodeUp.w > 1e-5;
       let dynBoundsPrevSame = (cf.explodeFlags.x & 2u) != 0u;
       let customUnboundedFallback = hasFeatureTransform && !explodeOn && (cf.explodeFlags.x & 4u) != 0u;
-      var frustumRes = vec2u(0u, 0u);
-      var relAnchorInst = vec3f(0.0);
-      var rotCol0Inst = vec3f(0.0);
-      var rotCol1Inst = vec3f(0.0);
-      var rotCol2Inst = vec3f(0.0);
+      var runFrustum = false;
+      var fLo = bMin;
+      var fHi = bMax;
+      var fOrigin = currOrigin;
+      var fCol0 = currMat[0];
+      var fCol1 = currMat[1];
+      var fCol2 = currMat[2];
+      // @DYN_START
+      var explodedWb = ExplodedWorldBox(vec3f(0.0), vec3f(0.0), false);
       if (hasDynRootBox) {
-        frustumRes = testBoxClipAndHzb(bMin, bMax, currOrigin, currMat[0], currMat[1], currMat[2], false, true);
+        runFrustum = true;
       } else if (explodeOn) {
-        relAnchorInst = (anchorHigh - cf.baseCamHighNear.xyz) + (anchorLow - cf.baseCamLowScale.xyz);
-        rotCol0Inst = vec3f(cFloat(iBase + 8u), cFloat(iBase + 9u), cFloat(iBase + 10u));
-        rotCol1Inst = vec3f(cFloat(iBase + 12u), cFloat(iBase + 13u), cFloat(iBase + 14u));
-        rotCol2Inst = vec3f(cFloat(iBase + 16u), cFloat(iBase + 17u), cFloat(iBase + 18u));
-        let currShift = translateHighLowRelativeToEye(
-          cf.baseCamHighNear.xyz,
-          cf.baseCamLowScale.xyz,
-          cf.currCamHigh.xyz,
-          cf.currCamLow.xyz
-        );
-        frustumRes = testExplodedBoxClipAndHzb(
+        let relAnchorInst = (anchorHigh - cf.baseCamHighNear.xyz) + (anchorLow - cf.baseCamLowScale.xyz);
+        let rotCol0Inst = vec3f(cFloat(iBase + 8u), cFloat(iBase + 9u), cFloat(iBase + 10u));
+        let rotCol1Inst = vec3f(cFloat(iBase + 12u), cFloat(iBase + 13u), cFloat(iBase + 14u));
+        let rotCol2Inst = vec3f(cFloat(iBase + 16u), cFloat(iBase + 17u), cFloat(iBase + 18u));
+        explodedWb = computeExplodedWorldBoxTight(
           bMin,
           bMax,
           bMin,
           bMax,
+          vec3f(1.0),
+          vec3f(-1.0),
           relAnchorInst,
           rotCol0Inst,
           rotCol1Inst,
           rotCol2Inst,
-          currShift,
-          cf.currRelativeVP,
           cf.explodeOrigin,
           cf.explodeUp,
           cf.explodeSpec,
-          cf.explodeFlags,
-          false,
-          true
+          cf.explodeFlags
         );
-      } else if (!customUnboundedFallback) {
+        if (explodedWb.valid) {
+          runFrustum = true;
+          let currShift = translateHighLowRelativeToEye(
+            cf.baseCamHighNear.xyz,
+            cf.baseCamLowScale.xyz,
+            cf.currCamHigh.xyz,
+            cf.currCamLow.xyz
+          );
+          fLo = explodedWb.lo + currShift;
+          fHi = explodedWb.hi + currShift;
+          fOrigin = cf.currRelativeVP[3];
+          fCol0 = cf.currRelativeVP[0];
+          fCol1 = cf.currRelativeVP[1];
+          fCol2 = cf.currRelativeVP[2];
+        }
+      } else
+      // @DYN_END
+      if (!customUnboundedFallback) {
+        runFrustum = true;
         if (hasFeatureTransform && all(bMin <= bMax)) {
           let minScale = max(cFloat(iBase + 7u), 1e-6);
           let manualExpand = max(cf.explodeSpec.w, bitcast<f32>(cf.outlineInfo.z)) / minScale;
           bMin -= vec3f(manualExpand);
           bMax += vec3f(manualExpand);
+          fLo = bMin;
+          fHi = bMax;
         }
-        frustumRes = testBoxClipAndHzb(bMin, bMax, currOrigin, currMat[0], currMat[1], currMat[2], false, true);
       }
-      if (frustumRes.x == 0u) {
+      let frustumVisible = !runFrustum || testBoxFrustumOnly(fLo, fHi, fOrigin, fCol0, fCol1, fCol2);
+      if (frustumVisible) {
         let historyValid = (cf.sceneBases.w & 2u) != 0u;
         var occluded = false;
         if (historyValid && !isBlend && !isMixed && !hasOutline) {
+          var runHzb = false;
+          var hLo = bMin;
+          var hHi = bMax;
+          var hOrigin = vec4f(0.0);
+          var hCol0 = vec4f(0.0);
+          var hCol1 = vec4f(0.0);
+          var hCol2 = vec4f(0.0);
           if (!hasFeatureTransform || (hasDynRootBox && dynBoundsPrevSame)) {
             hzbOrigin = cf.hzbRelativeVP * vec4f(
               translateHighLowRelativeToEye(anchorHigh, anchorLow, cf.hzbCamHigh.xyz, cf.hzbCamLow.xyz),
@@ -274,33 +299,30 @@ fn cullInstancesMain(
             );
             hzbMat = transforms[cf.sceneBases.z + tSlot];
             hzbComputed = true;
-            let hzbRes = testBoxClipAndHzb(bMin, bMax, hzbOrigin, hzbMat[0], hzbMat[1], hzbMat[2], true, true);
-            occluded = hzbRes.x != 0u || hzbRes.y != 0u;
-          } else if (!hasDynRootBox && explodeOn) {
+            runHzb = true;
+            hOrigin = hzbOrigin;
+            hCol0 = hzbMat[0];
+            hCol1 = hzbMat[1];
+            hCol2 = hzbMat[2];
+          // @DYN_START
+          } else if (!hasDynRootBox && explodeOn && explodedWb.valid) {
             let hzbShift = translateHighLowRelativeToEye(
               cf.baseCamHighNear.xyz,
               cf.baseCamLowScale.xyz,
               cf.hzbCamHigh.xyz,
               cf.hzbCamLow.xyz
             );
-            let hzbRes = testExplodedBoxClipAndHzb(
-              bMin,
-              bMax,
-              bMin,
-              bMax,
-              relAnchorInst,
-              rotCol0Inst,
-              rotCol1Inst,
-              rotCol2Inst,
-              hzbShift,
-              cf.hzbRelativeVP,
-              cf.explodeOrigin,
-              cf.explodeUp,
-              cf.explodeSpec,
-              cf.explodeFlags,
-              true,
-              true
-            );
+            runHzb = true;
+            hLo = explodedWb.lo + hzbShift;
+            hHi = explodedWb.hi + hzbShift;
+            hOrigin = cf.hzbRelativeVP[3];
+            hCol0 = cf.hzbRelativeVP[0];
+            hCol1 = cf.hzbRelativeVP[1];
+            hCol2 = cf.hzbRelativeVP[2];
+          // @DYN_END
+          }
+          if (runHzb) {
+            let hzbRes = testBoxClipAndHzb(hLo, hHi, hOrigin, hCol0, hCol1, hCol2, true, true);
             occluded = hzbRes.x != 0u || hzbRes.y != 0u;
           }
         }
@@ -435,11 +457,12 @@ fn seedPostTraversal(
     );
     currMat = transforms[tSlot];
     let pFlags = instanceCulls[iBase + 22u];
-    let pHasTransform = (pFlags & 128u) != 0u;
-    let pExplode = pHasTransform && (pFlags & 256u) != 0u && (cf.explodeFlags.x & 1u) != 0u && cf.explodeUp.w > 1e-5;
-    let pAllowDynRoot = pHasTransform && (pFlags & 512u) != 0u;
-    let pR15Tag = staticScene[rBase + 15u];
+    let pHasTransform = NANITE_CULL_DYNAMIC && ((pFlags & 128u) != 0u);
+    let pExplode = NANITE_CULL_DYNAMIC && pHasTransform && (pFlags & 256u) != 0u && (cf.explodeFlags.x & 1u) != 0u && cf.explodeUp.w > 1e-5;
+    let pAllowDynRoot = NANITE_CULL_DYNAMIC && pHasTransform && (pFlags & 512u) != 0u;
     var pHasDynRootBox = false;
+    // @DYN_START
+    let pR15Tag = staticScene[rBase + 15u];
     if (pAllowDynRoot && (pR15Tag & 0x80000000u) != 0u) {
       let rootDynSlotP = (pR15Tag & 0x7fffffffu) + staticScene[rBase] * 4u;
       let dBaseP = rootDynSlotP * 6u;
@@ -451,47 +474,68 @@ fn seedPostTraversal(
         pHasDynRootBox = true;
       }
     }
+    // @DYN_END
     let pCustomUnbounded = pHasTransform && !pExplode && (cf.explodeFlags.x & 4u) != 0u;
-    var hzbRes = vec2u(0u, 0u);
+    var pRunHzb = false;
+    var pLo = bMin;
+    var pHi = bMax;
+    var pOrigin = currOrigin;
+    var pCol0 = currMat[0];
+    var pCol1 = currMat[1];
+    var pCol2 = currMat[2];
+    // @DYN_START
     if (pHasDynRootBox) {
-      hzbRes = testBoxClipAndHzb(bMin, bMax, currOrigin, currMat[0], currMat[1], currMat[2], true, false);
+      pRunHzb = true;
     } else if (pExplode) {
       let relAnchorP = (anchorHigh - cf.baseCamHighNear.xyz) + (anchorLow - cf.baseCamLowScale.xyz);
       let rotCol0P = vec3f(cFloat(iBase + 8u), cFloat(iBase + 9u), cFloat(iBase + 10u));
       let rotCol1P = vec3f(cFloat(iBase + 12u), cFloat(iBase + 13u), cFloat(iBase + 14u));
       let rotCol2P = vec3f(cFloat(iBase + 16u), cFloat(iBase + 17u), cFloat(iBase + 18u));
-      let currShiftP = translateHighLowRelativeToEye(
-        cf.baseCamHighNear.xyz,
-        cf.baseCamLowScale.xyz,
-        cf.currCamHigh.xyz,
-        cf.currCamLow.xyz
-      );
-      hzbRes = testExplodedBoxClipAndHzb(
+      let wbP = computeExplodedWorldBoxTight(
         bMin,
         bMax,
         bMin,
         bMax,
+        vec3f(1.0),
+        vec3f(-1.0),
         relAnchorP,
         rotCol0P,
         rotCol1P,
         rotCol2P,
-        currShiftP,
-        cf.currRelativeVP,
         cf.explodeOrigin,
         cf.explodeUp,
         cf.explodeSpec,
-        cf.explodeFlags,
-        true,
-        false
+        cf.explodeFlags
       );
-    } else if (!pCustomUnbounded) {
+      if (wbP.valid) {
+        let currShiftP = translateHighLowRelativeToEye(
+          cf.baseCamHighNear.xyz,
+          cf.baseCamLowScale.xyz,
+          cf.currCamHigh.xyz,
+          cf.currCamLow.xyz
+        );
+        pRunHzb = true;
+        pLo = wbP.lo + currShiftP;
+        pHi = wbP.hi + currShiftP;
+        pOrigin = cf.currRelativeVP[3];
+        pCol0 = cf.currRelativeVP[0];
+        pCol1 = cf.currRelativeVP[1];
+        pCol2 = cf.currRelativeVP[2];
+      }
+    } else
+    // @DYN_END
+    if (!pCustomUnbounded) {
+      pRunHzb = true;
       if (pHasTransform && all(bMin <= bMax)) {
         let minScaleP = max(cFloat(iBase + 7u), 1e-6);
         let manualExpandP = max(cf.explodeSpec.w, bitcast<f32>(cf.outlineInfo.z)) / minScaleP;
-        bMin -= vec3f(manualExpandP);
-        bMax += vec3f(manualExpandP);
+        pLo = bMin - vec3f(manualExpandP);
+        pHi = bMax + vec3f(manualExpandP);
       }
-      hzbRes = testBoxClipAndHzb(bMin, bMax, currOrigin, currMat[0], currMat[1], currMat[2], true, false);
+    }
+    var hzbRes = vec2u(0u, 0u);
+    if (pRunHzb) {
+      hzbRes = testBoxClipAndHzb(pLo, pHi, pOrigin, pCol0, pCol1, pCol2, true, false);
     }
     if (hzbRes.y == 0u) {
       emitVis = true;

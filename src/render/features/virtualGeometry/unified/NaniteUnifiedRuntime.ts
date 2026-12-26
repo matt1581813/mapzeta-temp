@@ -329,7 +329,11 @@ export class NaniteUnifiedRuntime {
   static async create(
     backend: WebGPUBackend,
     resources: ResourceClient,
-    outlines?: OutlineGroupRegistry
+    outlines?: OutlineGroupRegistry,
+    options?: {
+      readonly onRasterReady?: (prepareGlass: (targetFormat?: GPUTextureFormat) => Promise<void>) => void;
+      readonly initialResolveVariant?: 0 | 1 | 2;
+    }
   ): Promise<NaniteUnifiedRuntime> {
     if (backend.buffers === undefined) {
       backend.initializeBufferManager(nativeModelBufferManagerOptions);
@@ -337,6 +341,7 @@ export class NaniteUnifiedRuntime {
     const pool = await NanitePagePool.create(backend, {
       maxBytes: NANITE_DEFAULT_MAX_BYTES,
       coldEpochAge: 48,
+      deferInstaller: true,
     });
     let scene: NaniteSceneTable | undefined;
     let stylePool: NaniteFeatureStylePool | undefined;
@@ -350,26 +355,48 @@ export class NaniteUnifiedRuntime {
     try {
       scene = NaniteSceneTable.create(backend, { maxBanks: pool.geometry.maxBanks });
       stylePool = new NaniteFeatureStylePool(backend, outlines);
-      cull = await NaniteCullPipeline.create(backend, { maxBanks: pool.geometry.maxBanks });
-      raster = await NaniteRasterPass.create(backend, pool);
-      textureBank = await NaniteTextureBank.create(backend, resources);
-      vis = await NaniteVisibilityPass.create(backend, pool, textureBank);
-      hzb = await NaniteHzbPyramid.create(backend, { halfResolution: true });
       feedback = NaniteFeedback.create(backend);
-      viewUniforms = await ModelViewUniforms.create(backend);
+      const initSettled = await Promise.allSettled([
+        NaniteCullPipeline.create(backend, { maxBanks: pool.geometry.maxBanks }).then((v) => {
+          cull = v;
+        }),
+        NaniteRasterPass.create(backend, pool, { compileOpaqueFallback: false }).then((v) => {
+          raster = v;
+          options?.onRasterReady?.((targetFormat?: GPUTextureFormat) => v.prepareGlass(targetFormat));
+        }),
+        NaniteTextureBank.create(backend, resources).then(async (tb) => {
+          textureBank = tb;
+          vis = await NaniteVisibilityPass.create(backend, pool, tb, {
+            deferPbrPipelines: true,
+            ...(options?.initialResolveVariant === undefined
+              ? {}
+              : { initialResolveVariant: options.initialResolveVariant }),
+          });
+        }),
+        NaniteHzbPyramid.create(backend, { halfResolution: true }).then((v) => {
+          hzb = v;
+        }),
+        ModelViewUniforms.create(backend).then((v) => {
+          viewUniforms = v;
+        }),
+      ]);
+      const initErr = initSettled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+      if (initErr !== undefined) {
+        throw initErr.reason;
+      }
       const runtime = new NaniteUnifiedRuntime(
         backend,
         resources,
         pool,
         scene,
         stylePool,
-        cull,
-        raster,
-        vis,
-        textureBank,
-        hzb,
+        cull!,
+        raster!,
+        vis!,
+        textureBank!,
+        hzb!,
         feedback,
-        viewUniforms
+        viewUniforms!
       );
       backend.prepareIndexedDepth(runtime);
       return runtime;
@@ -472,6 +499,8 @@ export class NaniteUnifiedRuntime {
         }
       }
       const regEntries = Array.from(opaqueMaterialDefs.entries());
+      const pbrPipelinePromise =
+        regEntries.length > 0 ? this._vis.ensurePbrResolvePipelines() : Promise.resolve();
       const ntcPipelinePromise =
         options.descriptor.ntcMode === 'sample' ? this._vis.ensureNtcResolvePipelines() : Promise.resolve();
       const svtPoolFormat: 'bc7-bc5' | 'rgba8' =
@@ -552,6 +581,7 @@ export class NaniteUnifiedRuntime {
             return { matIndex, handle };
           })
         ),
+        pbrPipelinePromise,
         ntcPipelinePromise,
         svtPipelinePromise,
       ]);
@@ -622,6 +652,7 @@ export class NaniteUnifiedRuntime {
           cullMode: prim.material.doubleSided ? 2 : 0,
           blend: prim.material.translucent,
           visible: options.visible,
+          yUp: true,
           ...(matHandle === undefined ? {} : { pbrMaterialSlot: matHandle.slot }),
         });
         instances.push(inst);
@@ -791,6 +822,8 @@ export class NaniteUnifiedRuntime {
         }
 
         const regEntries = Array.from(opaqueMaterialDefs.entries());
+        const pbrPipelinePromise =
+          regEntries.length > 0 ? this._vis.ensurePbrResolvePipelines() : Promise.resolve();
         const ntcPipelinePromise =
           options.descriptor.ntcMode === 'sample' ? this._vis.ensureNtcResolvePipelines() : Promise.resolve();
         const svtPoolFormat: 'bc7-bc5' | 'rgba8' =
@@ -876,6 +909,7 @@ export class NaniteUnifiedRuntime {
               return { matIndex, handle };
             })
           ),
+          pbrPipelinePromise,
           ntcPipelinePromise,
           svtPipelinePromise,
         ]);
@@ -907,7 +941,27 @@ export class NaniteUnifiedRuntime {
             }
           : undefined;
 
-      // 2. Register each MZN mesh resource & install its Resource-Worker-prepacked Page 0 root.
+      // 2. Pre-reserve SceneTable capacities once, then register each MZN mesh resource & install Page 0.
+      let totalHierWords = 0;
+      let totalResidencyWords = 0;
+      for (let mi = 0; mi < parsedRoot.directories.length; mi++) {
+        const d = parsedRoot.directories[mi]!;
+        totalHierWords +=
+          d.nodeCount * 64 + d.clusterCount * 7 + d.rootCount + d.groupCount * 2 + d.groupPageLinkCount;
+        totalResidencyWords +=
+          Math.ceil(d.localPageCount / 32) +
+          Math.ceil(Math.max(1, d.groupCount) / 32) +
+          d.partCount +
+          Math.ceil(d.clusterCount / 32) +
+          d.clusterCount;
+      }
+      this._scene.reserveMznCapacity(
+        parsedRoot.meshes.length,
+        totalHierWords,
+        totalResidencyWords,
+        parsedRoot.instances.length
+      );
+
       const meshResources: NaniteResourceHandle[] = new Array(parsedRoot.meshes.length);
       const meshRootHandles: ResidentPageHandle[] = new Array(parsedRoot.meshes.length);
       const meshRootPageKeys: number[] = new Array(parsedRoot.meshes.length);
@@ -1090,6 +1144,7 @@ export class NaniteUnifiedRuntime {
           cullMode,
           blend,
           visible: options.visible && (instRec.flags & 1) !== 0,
+          yUp: mznManifest.coordinateSystem.upAxis === 'Y',
           ...(matHandle === undefined ? {} : { pbrMaterialSlot: matHandle.slot }),
         });
         instances.push(inst);
@@ -1663,6 +1718,12 @@ export class NaniteUnifiedRuntime {
     if (this._closed) {
       return;
     }
+    if (options?.enabled === true) {
+      await this._cull.ensureDynamicPipelines();
+      if (this._closed) {
+        return;
+      }
+    }
     this._explodeOptions = options;
     this._explodeOriginEcef = originEcef;
     this._explodeUpEcef = upEcef;
@@ -1837,8 +1898,21 @@ export class NaniteUnifiedRuntime {
     return this._pool.occupancyRatio;
   }
 
-  prepareGlass(): Promise<void> {
-    return this._raster.prepareGlass();
+  prepareGlass(targetFormat?: GPUTextureFormat): Promise<void> {
+    return this._raster.prepareGlass(targetFormat);
+  }
+
+  /** Lazily ensure VisBuffer resolve & glass pipelines for a newly requested color format / TAA mode. */
+  async prepareColorFormat(format: 'presentation' | 'hdr', temporal: boolean): Promise<void> {
+    if (this._closed) {
+      return;
+    }
+    const variant: 0 | 1 | 2 = format === 'hdr' ? (temporal ? 2 : 1) : 0;
+    const work: Promise<void>[] = [this._vis.ensureResolveVariant(variant)];
+    if (this.hasGlass) {
+      work.push(this._raster.prepareGlass(format === 'hdr' ? 'rgba16float' : this._backend.format));
+    }
+    await Promise.all(work);
   }
 
   setColorScale(scale: number): void {
@@ -2383,9 +2457,13 @@ export class NaniteUnifiedRuntime {
 
   private async _ensureTransformPass(): Promise<NaniteFeatureTransformPass> {
     if (this._transformPass !== undefined) {
+      await this._cull.ensureDynamicPipelines();
       return this._transformPass;
     }
-    this._transformPassPromise ??= NaniteFeatureTransformPass.create(this._backend).then((pass) => {
+    this._transformPassPromise ??= Promise.all([
+      NaniteFeatureTransformPass.create(this._backend),
+      this._cull.ensureDynamicPipelines(),
+    ]).then(([pass]) => {
       if (this._closed) {
         pass.destroy();
         throw new Error('NaniteUnifiedRuntime is closed.');

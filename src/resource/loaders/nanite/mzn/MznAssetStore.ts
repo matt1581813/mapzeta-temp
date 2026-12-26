@@ -19,6 +19,11 @@ import type { BlobCacheTicket } from '../../../../shared/data/CacheData.js';
 import {
   MZN_PACK_INLINE_ROOT,
   MZDR_CLUSTER_META_FULL_LEAF,
+  MZRT_FLAG_BODY_ZSTD,
+  MZRT_HEADER_BYTES,
+  MZRT_MAGIC,
+  MZRT_MAX_BYTES,
+  MZRT_VERSION,
   parseMznRootBin,
   readMznManifest,
   type MznManifest,
@@ -33,6 +38,7 @@ import type {
   MznStreamRequest,
   MznStreamResult,
 } from '../../../../shared/nanite/MznProtocol.js';
+import { decodeBoundedZstd } from '../../../codecs/zstd/boundedZstd.js';
 import { decodeAndPrepackMzpgPage } from './decodeMzpg.js';
 
 const MAX_RAM_LRU_BYTES = 24 * 1024 * 1024;
@@ -50,11 +56,16 @@ interface MeshExtractionMeta {
   readonly localPageCount: number;
   readonly globalPageStart: number;
   readonly pageClusterCounts: readonly number[];
-  readonly fullLeafClustersByPage: ReadonlyMap<number, ReadonlySet<number>>;
+  readonly fullLeafBits: Uint32Array;
+  fullLeafClustersByPage: ReadonlyMap<number, ReadonlySet<number>> | undefined;
 }
 
-export interface MznMeshExtractionInfo extends MeshExtractionMeta {
+export interface MznMeshExtractionInfo {
   readonly resolvedAssetId: string;
+  readonly localPageCount: number;
+  readonly globalPageStart: number;
+  readonly pageClusterCounts: readonly number[];
+  readonly fullLeafClustersByPage: ReadonlyMap<number, ReadonlySet<number>>;
 }
 
 interface OpenedMznAsset {
@@ -101,11 +112,64 @@ function clampCoalesceTarget(value: number | undefined, fallback: number): numbe
   return Math.min(COALESCE_HARD_CAP_BYTES, Math.max(64 * 1024, Math.floor(target)));
 }
 
+/** Expand a Zstd-framed `MZRT` root body (`MZRT_FLAG_BODY_ZSTD`) into its canonical uncompressed layout. */
+export async function expandMzrtRootBuffer(
+  wireBuffer: ArrayBuffer,
+  signal: AbortSignal
+): Promise<ArrayBuffer> {
+  if (wireBuffer.byteLength < MZRT_HEADER_BYTES) {
+    throw new RangeError(`Invalid MZRT wire buffer size: ${wireBuffer.byteLength}.`);
+  }
+  const hdr = new Uint32Array(wireBuffer, 0, 16);
+  if (hdr[0] !== MZRT_MAGIC || hdr[1] !== MZRT_VERSION) {
+    throw new RangeError('Invalid MZRT header magic or version.');
+  }
+  const flags = hdr[3]!;
+  if ((flags & MZRT_FLAG_BODY_ZSTD) === 0) {
+    return wireBuffer;
+  }
+  const uncompressedTotal = hdr[2]!;
+  if (
+    uncompressedTotal < MZRT_HEADER_BYTES ||
+    uncompressedTotal > MZRT_MAX_BYTES ||
+    uncompressedTotal % 16 !== 0
+  ) {
+    throw new RangeError(`Invalid compressed MZRT uncompressed totalBytes: ${uncompressedTotal}.`);
+  }
+  if (wireBuffer.byteLength < MZRT_HEADER_BYTES + 4) {
+    throw new RangeError('Truncated compressed MZRT body length prefix.');
+  }
+  const compressedLen = new DataView(wireBuffer, MZRT_HEADER_BYTES, 4).getUint32(0, true);
+  if (MZRT_HEADER_BYTES + 4 + compressedLen > wireBuffer.byteLength) {
+    throw new RangeError(
+      `Compressed MZRT frame (${compressedLen} B) exceeds wire buffer (${wireBuffer.byteLength} B).`
+    );
+  }
+  const expectedBodyLen = uncompressedTotal - MZRT_HEADER_BYTES;
+  const decompressedBody = await decodeBoundedZstd(
+    new Uint8Array(wireBuffer, MZRT_HEADER_BYTES + 4, compressedLen),
+    {
+      expectedByteLength: expectedBodyLen,
+      maxByteLength: MZRT_MAX_BYTES,
+      signal,
+    }
+  );
+  signal.throwIfAborted();
+  const out = new ArrayBuffer(uncompressedTotal);
+  const outBytes = new Uint8Array(out);
+  outBytes.set(new Uint8Array(wireBuffer, 0, MZRT_HEADER_BYTES), 0);
+  outBytes.set(decompressedBody, MZRT_HEADER_BYTES);
+  const outHdr = new Uint32Array(out, 0, 16);
+  outHdr[3] = (flags & ~MZRT_FLAG_BODY_ZSTD) >>> 0;
+  return out;
+}
+
 export class MznAssetStore {
   private readonly _assets = new Map<string, OpenedMznAsset>();
   private readonly _ramLru = new Map<string, RamPageEntry>();
   private _ramLruBytes = 0;
   private _nextAssetSeq = 1;
+  private _openDecodeTail: Promise<void> = Promise.resolve();
 
   clear(): void {
     this._assets.clear();
@@ -139,12 +203,37 @@ export class MznAssetStore {
         new RangeError(`MZN meshIndex ${meshIndex} out of range (${asset.meshExtraction.length}).`)
       );
     }
+    let fullLeafClustersByPage = meta.fullLeafClustersByPage;
+    if (fullLeafClustersByPage === undefined) {
+      const built = new Map<number, Set<number>>();
+      const bits = meta.fullLeafBits;
+      let clusterCursor = 0;
+      for (let lp = 0; lp < meta.localPageCount; lp++) {
+        const count = meta.pageClusterCounts[lp]!;
+        let leafSet: Set<number> | undefined;
+        for (let lc = 0; lc < count; lc++) {
+          const idx = clusterCursor + lc;
+          if ((bits[idx >>> 5]! & (1 << (idx & 31))) !== 0) {
+            if (leafSet === undefined) {
+              leafSet = new Set<number>();
+            }
+            leafSet.add(lc);
+          }
+        }
+        clusterCursor += count;
+        if (leafSet !== undefined) {
+          built.set(lp, leafSet);
+        }
+      }
+      meta.fullLeafClustersByPage = built;
+      fullLeafClustersByPage = built;
+    }
     return Promise.resolve({
       resolvedAssetId: asset.assetId,
       localPageCount: meta.localPageCount,
       globalPageStart: meta.globalPageStart,
       pageClusterCounts: meta.pageClusterCounts,
-      fullLeafClustersByPage: meta.fullLeafClustersByPage,
+      fullLeafClustersByPage,
     });
   }
 
@@ -390,19 +479,33 @@ export class MznAssetStore {
       }
     }
 
-    const parsed: ParsedMznRoot = parseMznRootBin(rootBuffer, true);
+    // Serialize ONLY the synchronous CPU decode/pre-pack section per asset (after parallel network/OPFS I/O)
+    // so the earliest arriving section posts its ready root immediately to Scene Worker (overlapping GlassOit
+    // compilation and pipelined GPU mounting with subsequent sections' Zstd decode).
+    const prevDecode = this._openDecodeTail;
+    let releaseDecode!: () => void;
+    this._openDecodeTail = new Promise<void>((resolve) => {
+      releaseDecode = resolve;
+    });
+    await prevDecode;
+    try {
+      signal.throwIfAborted();
+      const wireRootBytes = rootBuffer.byteLength;
+      rootBuffer = await expandMzrtRootBuffer(rootBuffer, signal);
+      const parsed: ParsedMznRoot = parseMznRootBin(rootBuffer, !rootFromCache);
 
-    // Decode and pre-pack every mesh's always-resident Page 0 right inside Resource Worker!
-    const rootPageEntries = parsed.pageDirectory.filter(
-      (p) => p.localPageIndex === 0 && p.packIndex === MZN_PACK_INLINE_ROOT
-    );
-    const retainInlinePages =
-      manifest.featureSidecar !== undefined || parsed.rootPagesBytes <= 8 * 1024 * 1024;
-    const rootInlinePages = new Map<number, Uint8Array<ArrayBuffer>>();
-    const rootPages: MznPrepackedPage[] = await Promise.all(
-      rootPageEntries.map((entry) => {
+      // Decode and pre-pack every mesh's always-resident Page 0 right inside Resource Worker!
+      const rootPageEntries = parsed.pageDirectory.filter(
+        (p) => p.localPageIndex === 0 && p.packIndex === MZN_PACK_INLINE_ROOT
+      );
+      const retainInlinePages =
+        manifest.featureSidecar !== undefined || parsed.rootPagesBytes <= 8 * 1024 * 1024;
+      const rootInlinePages = new Map<number, Uint8Array<ArrayBuffer>>();
+      const rootPages: MznPrepackedPage[] = new Array(rootPageEntries.length);
+      for (let i = 0; i < rootPageEntries.length; i++) {
+        const entry = rootPageEntries[i]!;
         const pageSlice = new Uint8Array(
-          rootBuffer!,
+          rootBuffer,
           parsed.rootPagesOffset + entry.byteOffset,
           entry.compressedBytes
         );
@@ -411,7 +514,7 @@ export class MznAssetStore {
           copy.set(pageSlice);
           rootInlinePages.set(entry.globalPageId, copy);
         }
-        return decodeAndPrepackMzpgPage(
+        rootPages[i] = await decodeAndPrepackMzpgPage(
           pageSlice,
           {
             globalPageId: entry.globalPageId,
@@ -421,70 +524,69 @@ export class MznAssetStore {
           },
           signal
         );
-      })
-    );
-    signal.throwIfAborted();
+      }
+      signal.throwIfAborted();
 
-    const meshExtraction: MeshExtractionMeta[] = parsed.meshes.map((mesh, meshIndex) => {
-      const dir = parsed.directories[meshIndex]!;
-      const pageClusterCounts: number[] = [];
-      const fullLeafClustersByPage = new Map<number, Set<number>>();
-      for (let lp = 0; lp < dir.localPageCount; lp++) {
-        const cStart = dir.pageClusterOffsets[lp]!;
-        const cEnd = dir.pageClusterOffsets[lp + 1]!;
-        pageClusterCounts.push(cEnd - cStart);
-        let leafSet: Set<number> | undefined;
-        for (let c = cStart; c < cEnd; c++) {
-          const packedMeta = dir.clusterLodWords[c * 6 + 5]!;
-          if ((packedMeta & MZDR_CLUSTER_META_FULL_LEAF) !== 0) {
-            if (leafSet === undefined) {
-              leafSet = new Set<number>();
+      const meshExtraction: MeshExtractionMeta[] = parsed.meshes.map((mesh, meshIndex) => {
+        const dir = parsed.directories[meshIndex]!;
+        const pageClusterCounts = new Array<number>(dir.localPageCount);
+        const totalClusters = dir.pageClusterOffsets[dir.localPageCount] ?? 0;
+        const fullLeafBits = new Uint32Array((totalClusters + 31) >>> 5);
+        for (let lp = 0; lp < dir.localPageCount; lp++) {
+          const cStart = dir.pageClusterOffsets[lp]!;
+          const cEnd = dir.pageClusterOffsets[lp + 1]!;
+          pageClusterCounts[lp] = cEnd - cStart;
+          for (let c = cStart; c < cEnd; c++) {
+            const packedMeta = dir.clusterLodWords[c * 6 + 5]!;
+            if ((packedMeta & MZDR_CLUSTER_META_FULL_LEAF) !== 0) {
+              fullLeafBits[c >>> 5]! |= 1 << (c & 31);
             }
-            leafSet.add(c - cStart);
           }
         }
-        if (leafSet !== undefined) {
-          fullLeafClustersByPage.set(lp, leafSet);
-        }
-      }
+        return {
+          localPageCount: mesh.localPageCount,
+          globalPageStart: mesh.globalPageStart,
+          pageClusterCounts,
+          fullLeafBits,
+          fullLeafClustersByPage: undefined,
+        };
+      });
+
+      const assetId = `mzn_${this._nextAssetSeq++}`;
+      const defaultCoalesceBytes = clampCoalesceTarget(
+        request.coalesceTargetBytes,
+        manifest.streaming.pageBudgetBytes || DEFAULT_COALESCE_TARGET_BYTES
+      );
+
+      this._assets.set(assetId, {
+        assetId,
+        manifestUrl: request.manifestUrl,
+        manifest,
+        packUrls,
+        packByteLengths,
+        pageDirectory: parsed.pageDirectory,
+        meshExtraction,
+        rootInlinePages,
+        cacheBinding,
+        cacheModel,
+        defaultCoalesceBytes,
+      });
+
       return {
-        localPageCount: mesh.localPageCount,
-        globalPageStart: mesh.globalPageStart,
-        pageClusterCounts,
-        fullLeafClustersByPage,
+        action: 'openAsset',
+        assetId,
+        manifest,
+        rootBuffer,
+        rootPages,
+        manifestBytes: manifestText.length,
+        rootBytes: wireRootBytes,
+        rootFromCache,
       };
-    });
-
-    const assetId = `mzn_${this._nextAssetSeq++}`;
-    const defaultCoalesceBytes = clampCoalesceTarget(
-      request.coalesceTargetBytes,
-      manifest.streaming.pageBudgetBytes || DEFAULT_COALESCE_TARGET_BYTES
-    );
-
-    this._assets.set(assetId, {
-      assetId,
-      manifestUrl: request.manifestUrl,
-      manifest,
-      packUrls,
-      packByteLengths,
-      pageDirectory: parsed.pageDirectory,
-      meshExtraction,
-      rootInlinePages,
-      cacheBinding,
-      cacheModel,
-      defaultCoalesceBytes,
-    });
-
-    return {
-      action: 'openAsset',
-      assetId,
-      manifest,
-      rootBuffer,
-      rootPages,
-      manifestBytes: manifestText.length,
-      rootBytes: rootBuffer.byteLength,
-      rootFromCache,
-    };
+    } finally {
+      // Yield one macrotask before releasing the next queued asset's CPU decode so the MessagePort reply
+      // for the just-completed asset flushes to Scene Worker immediately without event-loop starvation.
+      setTimeout(releaseDecode, 0);
+    }
   }
 
   private async _fetchPages(

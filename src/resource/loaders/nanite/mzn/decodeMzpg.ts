@@ -62,27 +62,11 @@ interface ParsedMzpgStreams {
   readonly uvU32: readonly Uint32Array[];
 }
 
-function writeBitField(
-  words: Uint32Array,
-  baseWord: number,
-  bitOffset: number,
-  width: number,
-  raw: number
-): void {
-  if (width === 0) {
-    return;
-  }
-  const mask = width === 32 ? 0xffffffff : ((1 << width) - 1) >>> 0;
-  const value = (raw >>> 0) & mask;
-  const wordIdx = baseWord + (bitOffset >>> 5);
-  const shift = bitOffset & 31;
-  words[wordIdx] = (words[wordIdx]! | (value << shift)) >>> 0;
-  if (shift + width > 32) {
-    words[wordIdx + 1] = (words[wordIdx + 1]! | (value >>> (32 - shift))) >>> 0;
-  }
-}
-
-async function decodeMzpgStreams(wireBytes: Uint8Array, signal?: AbortSignal): Promise<ParsedMzpgStreams> {
+async function decodeMzpgStreams(
+  wireBytes: Uint8Array,
+  signal?: AbortSignal,
+  verifyCrc = true
+): Promise<ParsedMzpgStreams> {
   signal?.throwIfAborted();
   if (wireBytes.byteLength < MZPG_HEADER_BYTES) {
     throw new RangeError(`MZPG page truncated (${wireBytes.byteLength} B).`);
@@ -120,7 +104,7 @@ async function decodeMzpgStreams(wireBytes: Uint8Array, signal?: AbortSignal): P
     throw new RangeError(`Invalid MZPG clusterCount ${clusterCount}.`);
   }
   const wireBody = wireBytes.subarray(MZPG_HEADER_BYTES);
-  if (expectedCrc !== 0) {
+  if (verifyCrc && expectedCrc !== 0) {
     const actualCrc = crc32Ieee(wireBody);
     if (actualCrc !== expectedCrc) {
       throw new RangeError(
@@ -249,7 +233,8 @@ export async function decodeAndPrepackMzpgPage(
   signal?: AbortSignal
 ): Promise<MznPrepackedPage> {
   const t0 = performance.now();
-  const st = await decodeMzpgStreams(wireBytes, signal);
+  // Trusted OPFS/RAM cache entries were already CRC-32 verified upon first network ingestion.
+  const st = await decodeMzpgStreams(wireBytes, signal, !meta.fromCache);
   const {
     uvSetCount,
     widePosDelta,
@@ -405,12 +390,22 @@ export async function decodeAndPrepackMzpgPage(
     chunkWords[wBase + 6] = normalWordOffset;
     chunkWords[wBase + 7] = stripWordOffset;
 
-    // Quantized integer positions + tight AABB derivation.
+    // Quantized integer positions + tight AABB derivation via zero-RMW sequential 32-bit word stream.
     let maxDx = 0;
     let maxDy = 0;
     let maxDz = 0;
-    const posBase = wBase + CLUSTER_HEADER_WORDS;
-    const normBase = wBase + normalWordOffset;
+    let pWord = wBase + CLUSTER_HEADER_WORDS;
+    let pAcc = 0;
+    let pBits = 0;
+    const maskX = bx === 32 ? 0xffffffff : ((1 << bx) - 1) >>> 0;
+    const maskY = by === 32 ? 0xffffffff : ((1 << by) - 1) >>> 0;
+    const maskZ = bz === 32 ? 0xffffffff : ((1 << bz) - 1) >>> 0;
+
+    let nWord = wBase + normalWordOffset;
+    let nAcc = 0;
+    let nBits = 0;
+    const nMask = normBits === 16 ? 0xffff : ((1 << normBits) - 1) >>> 0;
+    const nPairBits = normBits * 2;
 
     if (widePosDelta) {
       const src = posU32!;
@@ -428,16 +423,49 @@ export async function decodeAndPrepackMzpgPage(
         if (dz > maxDz) {
           maxDz = dz;
         }
-        if (sumPosBits > 0) {
-          const bitBase = v * sumPosBits;
-          writeBitField(chunkWords, posBase, bitBase, bx, dx);
-          writeBitField(chunkWords, posBase, bitBase + bx, by, dy);
-          writeBitField(chunkWords, posBase, bitBase + bx + by, bz, dz);
+        if (bx > 0) {
+          const val = (dx & maskX) >>> 0;
+          pAcc = (pAcc | (val << pBits)) >>> 0;
+          pBits += bx;
+          if (pBits >= 32) {
+            chunkWords[pWord++] = pAcc;
+            pBits -= 32;
+            pAcc = pBits > 0 ? val >>> (bx - pBits) : 0;
+          }
+        }
+        if (by > 0) {
+          const val = (dy & maskY) >>> 0;
+          pAcc = (pAcc | (val << pBits)) >>> 0;
+          pBits += by;
+          if (pBits >= 32) {
+            chunkWords[pWord++] = pAcc;
+            pBits -= 32;
+            pAcc = pBits > 0 ? val >>> (by - pBits) : 0;
+          }
+        }
+        if (bz > 0) {
+          const val = (dz & maskZ) >>> 0;
+          pAcc = (pAcc | (val << pBits)) >>> 0;
+          pBits += bz;
+          if (pBits >= 32) {
+            chunkWords[pWord++] = pAcc;
+            pBits -= 32;
+            pAcc = pBits > 0 ? val >>> (bz - pBits) : 0;
+          }
         }
         const nPacked = normU32[gi]!;
-        const nBitBase = v * normBits * 2;
-        writeBitField(chunkWords, normBase, nBitBase, normBits, nPacked & 0xffff);
-        writeBitField(chunkWords, normBase, nBitBase + normBits, normBits, nPacked >>> 16);
+        if (normBits === 16) {
+          chunkWords[nWord++] = nPacked;
+        } else {
+          const nVal = ((nPacked & nMask) | (((nPacked >>> 16) & nMask) << normBits)) >>> 0;
+          nAcc = (nAcc | (nVal << nBits)) >>> 0;
+          nBits += nPairBits;
+          if (nBits >= 32) {
+            chunkWords[nWord++] = nAcc;
+            nBits -= 32;
+            nAcc = nBits > 0 ? nVal >>> (nPairBits - nBits) : 0;
+          }
+        }
       }
     } else {
       const src = posU16!;
@@ -455,17 +483,56 @@ export async function decodeAndPrepackMzpgPage(
         if (dz > maxDz) {
           maxDz = dz;
         }
-        if (sumPosBits > 0) {
-          const bitBase = v * sumPosBits;
-          writeBitField(chunkWords, posBase, bitBase, bx, dx);
-          writeBitField(chunkWords, posBase, bitBase + bx, by, dy);
-          writeBitField(chunkWords, posBase, bitBase + bx + by, bz, dz);
+        if (bx > 0) {
+          const val = (dx & maskX) >>> 0;
+          pAcc = (pAcc | (val << pBits)) >>> 0;
+          pBits += bx;
+          if (pBits >= 32) {
+            chunkWords[pWord++] = pAcc;
+            pBits -= 32;
+            pAcc = pBits > 0 ? val >>> (bx - pBits) : 0;
+          }
+        }
+        if (by > 0) {
+          const val = (dy & maskY) >>> 0;
+          pAcc = (pAcc | (val << pBits)) >>> 0;
+          pBits += by;
+          if (pBits >= 32) {
+            chunkWords[pWord++] = pAcc;
+            pBits -= 32;
+            pAcc = pBits > 0 ? val >>> (by - pBits) : 0;
+          }
+        }
+        if (bz > 0) {
+          const val = (dz & maskZ) >>> 0;
+          pAcc = (pAcc | (val << pBits)) >>> 0;
+          pBits += bz;
+          if (pBits >= 32) {
+            chunkWords[pWord++] = pAcc;
+            pBits -= 32;
+            pAcc = pBits > 0 ? val >>> (bz - pBits) : 0;
+          }
         }
         const nPacked = normU32[gi]!;
-        const nBitBase = v * normBits * 2;
-        writeBitField(chunkWords, normBase, nBitBase, normBits, nPacked & 0xffff);
-        writeBitField(chunkWords, normBase, nBitBase + normBits, normBits, nPacked >>> 16);
+        if (normBits === 16) {
+          chunkWords[nWord++] = nPacked;
+        } else {
+          const nVal = ((nPacked & nMask) | (((nPacked >>> 16) & nMask) << normBits)) >>> 0;
+          nAcc = (nAcc | (nVal << nBits)) >>> 0;
+          nBits += nPairBits;
+          if (nBits >= 32) {
+            chunkWords[nWord++] = nAcc;
+            nBits -= 32;
+            nAcc = nBits > 0 ? nVal >>> (nPairBits - nBits) : 0;
+          }
+        }
       }
+    }
+    if (pBits > 0) {
+      chunkWords[pWord] = pAcc;
+    }
+    if (nBits > 0) {
+      chunkWords[nWord] = nAcc;
     }
 
     const bBase = c * 6;

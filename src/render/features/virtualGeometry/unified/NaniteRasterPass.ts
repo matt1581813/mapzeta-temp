@@ -65,9 +65,15 @@ export class NaniteRasterPass {
   private _bankGroups: GPUBindGroup[] = [];
   private _mainBundles: GPURenderBundle[] = [];
   private _postBundles: GPURenderBundle[] = [];
-  private _glassBundles: GPURenderBundle[] = [];
-  private _glassPreparing: Promise<void> | undefined;
-  private _glassPipelines: PipelineHandle<GPURenderPipeline>[] = [];
+  private _glassBundles: (GPURenderBundle | undefined)[] = [undefined, undefined];
+  private _glassBasePreparing:
+    | Promise<{
+        readonly layout: Awaited<ReturnType<WebGPUBackend['pipelineLayouts']['getOrCreate']>>;
+        readonly module: ShaderModuleHandle;
+      }>
+    | undefined;
+  private _glassFormatPreparing: (Promise<void> | undefined)[] = [undefined, undefined];
+  private _glassPipelines: (PipelineHandle<GPURenderPipeline> | undefined)[] = new Array(6);
   private _glassModule: ShaderModuleHandle | undefined;
   private _pickGpuPipelines: GPURenderPipeline[] = [];
   private _destroyed = false;
@@ -88,7 +94,12 @@ export class NaniteRasterPass {
     this._rasterFloats[26] = 1;
   }
 
-  static async create(backend: WebGPUBackend, pool: NanitePagePool): Promise<NaniteRasterPass> {
+  static async create(
+    backend: WebGPUBackend,
+    pool: NanitePagePool,
+    options?: { readonly compileOpaqueFallback?: boolean }
+  ): Promise<NaniteRasterPass> {
+    const compileOpaqueFallback = options?.compileOpaqueFallback !== false;
     const manager = backend.buffers;
     if (manager === undefined) {
       throw new Error('NaniteRasterPass requires an initialized Backend buffer manager.');
@@ -139,54 +150,80 @@ export class NaniteRasterPass {
       const assembledRasterCode =
         `${highLowCode}\n${clusterAbiCode}\n${clusterDecodeCode}\n${archLightingCode}\n` +
         `${featureStyleCode}\n${rasterCode}`;
-      const vertex = await backend.shaderCompiler.acquireModule({
-        source: await createShaderSource({
+      const modJobs: Promise<ShaderModuleHandle>[] = [
+        createShaderSource({
           id: 'naniteUnified.raster.vertex',
           stage: 'vertex',
           entryPoints: ['drawCluster', 'drawTemporalCluster'],
           code: assembledRasterCode,
-        }),
-      });
-      modules.push(vertex);
-
-      const fragment = await backend.shaderCompiler.acquireModule({
-        source: await createShaderSource({
-          id: 'naniteUnified.raster.fragment',
-          stage: 'fragment',
-          entryPoints: ['shadeCluster', 'shadeTemporalCluster'],
-          code: assembledRasterCode,
-        }),
-      });
-      modules.push(fragment);
+        }).then((source) => backend.shaderCompiler.acquireModule({ source })),
+      ];
+      if (compileOpaqueFallback) {
+        modJobs.push(
+          createShaderSource({
+            id: 'naniteUnified.raster.fragment',
+            stage: 'fragment',
+            entryPoints: ['shadeCluster', 'shadeTemporalCluster'],
+            code: assembledRasterCode,
+          }).then((source) => backend.shaderCompiler.acquireModule({ source }))
+        );
+      }
+      const modSettled = await Promise.allSettled(modJobs);
+      for (const s of modSettled) {
+        if (s.status === 'fulfilled') {
+          modules.push(s.value);
+        }
+      }
+      const modErr = modSettled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+      if (modErr !== undefined) {
+        throw modErr.reason;
+      }
+      const vertex = (modSettled[0] as PromiseFulfilledResult<ShaderModuleHandle>).value;
+      const fragment = compileOpaqueFallback
+        ? (modSettled[1] as PromiseFulfilledResult<ShaderModuleHandle>).value
+        : undefined;
 
       const surfaceFormats: GPUTextureFormat[][] = [
         [backend.format],
         ['rgba16float'],
         ['rgba16float', 'rg16float', 'rg32float'],
       ];
-      for (const formats of surfaceFormats) {
-        const temporal = formats.length === 3;
-        for (const primitive of SURFACE_MODES) {
-          pipelines.push(
-            await backend.pipelineCompiler.acquireRender({
-              layout: pipelineLayout,
-              vertex: {
-                module: vertex,
-                entryPoint: temporal ? 'drawTemporalCluster' : 'drawCluster',
-              },
-              fragment: {
-                module: fragment,
-                entryPoint: temporal ? 'shadeTemporalCluster' : 'shadeCluster',
-                targets: formats.map((format) => ({ format })),
-              },
-              primitive,
-              depthStencil: {
-                format: 'depth32float',
-                depthWriteEnabled: true,
-                depthCompare: 'greater-equal',
-              },
-            })
-          );
+      if (fragment !== undefined) {
+        const pipePromises: Promise<PipelineHandle<GPURenderPipeline>>[] = [];
+        for (const formats of surfaceFormats) {
+          const temporal = formats.length === 3;
+          for (const primitive of SURFACE_MODES) {
+            pipePromises.push(
+              backend.pipelineCompiler.acquireRender({
+                layout: pipelineLayout,
+                vertex: {
+                  module: vertex,
+                  entryPoint: temporal ? 'drawTemporalCluster' : 'drawCluster',
+                },
+                fragment: {
+                  module: fragment,
+                  entryPoint: temporal ? 'shadeTemporalCluster' : 'shadeCluster',
+                  targets: formats.map((format) => ({ format })),
+                },
+                primitive,
+                depthStencil: {
+                  format: 'depth32float',
+                  depthWriteEnabled: true,
+                  depthCompare: 'greater-equal',
+                },
+              })
+            );
+          }
+        }
+        const pipeSettled = await Promise.allSettled(pipePromises);
+        for (const s of pipeSettled) {
+          if (s.status === 'fulfilled') {
+            pipelines.push(s.value);
+          }
+        }
+        const pipeErr = pipeSettled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+        if (pipeErr !== undefined) {
+          throw pipeErr.reason;
         }
       }
 
@@ -321,8 +358,8 @@ export class NaniteRasterPass {
     };
 
     this._bankGroups = groups;
-    this._mainBundles = recordBundles(false);
-    this._postBundles = recordBundles(true);
+    this._mainBundles = this._pipelines.length > 0 ? recordBundles(false) : [];
+    this._postBundles = this._pipelines.length > 0 ? recordBundles(true) : [];
     this._glassBundles.length = 0;
     this._boundCollectGroup = undefined;
     this._boundKey = bindings;
@@ -332,79 +369,117 @@ export class NaniteRasterPass {
   }
 
   /** Lazily compile unified glass OIT fragment-collection pipelines matching NativeGlassOit layout. */
-  prepareGlass(): Promise<void> {
+  async prepareGlass(targetFormat?: GPUTextureFormat): Promise<void> {
     if (this._destroyed) {
       throw new Error('NaniteRasterPass is destroyed.');
     }
-    if (this._glassPipelines.length > 0) {
-      return Promise.resolve();
+    const formatIndices: readonly (0 | 1)[] =
+      targetFormat === undefined ? [0, 1] : [targetFormat === 'rgba16float' ? 1 : 0];
+    if (formatIndices.every((fi) => this._glassPipelines[fi * NANITE_MODES_PER_BANK] !== undefined)) {
+      return;
     }
-    return (this._glassPreparing ??= this._prepareGlass().catch((error) => {
-      this._glassPreparing = undefined;
+    const base = await (this._glassBasePreparing ??= this._prepareGlassBase().catch((error) => {
+      this._glassBasePreparing = undefined;
       throw error;
     }));
+    if (this._destroyed) {
+      return;
+    }
+    await Promise.all(formatIndices.map((fi) => this._ensureGlassFormatSlot(fi, base.layout, base.module)));
   }
 
-  private async _prepareGlass(): Promise<void> {
+  private async _prepareGlassBase(): Promise<{
+    readonly layout: Awaited<ReturnType<WebGPUBackend['pipelineLayouts']['getOrCreate']>>;
+    readonly module: ShaderModuleHandle;
+  }> {
     const b = this._backend;
-    const collectLayout = await b.bindGroupLayouts.getOrCreate({
-      entries: [
-        ...[0, 1, 2, 3].map((binding) => ({
-          binding,
-          visibility: 2,
-          buffer: { type: 'storage' as const },
-        })),
-        { binding: 4, visibility: 2, texture: { sampleType: 'depth' as const } },
-      ],
-    });
-    const pipelineLayout = await b.pipelineLayouts.getOrCreate([
+    const [collectLayout, glassModule] = await Promise.all([
+      b.bindGroupLayouts.getOrCreate({
+        entries: [
+          ...[0, 1, 2, 3].map((binding) => ({
+            binding,
+            visibility: 2,
+            buffer: { type: 'storage' as const },
+          })),
+          { binding: 4, visibility: 2, texture: { sampleType: 'depth' as const } },
+        ],
+      }),
+      createShaderSource({
+        id: 'naniteUnified.glassCollect',
+        stage: 'fragment',
+        entryPoints: ['collectNaniteCluster'],
+        code: `${nativeGlassOitInsertCode}\n${glassCollectCode}`,
+      }).then((source) => b.shaderCompiler.acquireModule({ source })),
+    ]);
+    if (this._destroyed) {
+      b.shaderCompiler.release(glassModule);
+      throw new Error('NaniteRasterPass is destroyed.');
+    }
+    this._glassModule = glassModule;
+    const layout = await b.pipelineLayouts.getOrCreate([
       this._bankLayoutRecord,
       this._viewLayoutRecord,
       this._rasterFrameLayoutRecord,
       collectLayout,
     ]);
-    const glassModule = await b.shaderCompiler.acquireModule({
-      source: await createShaderSource({
-        id: 'naniteUnified.glassCollect',
-        stage: 'fragment',
-        entryPoints: ['collectNaniteCluster'],
-        code: `${nativeGlassOitInsertCode}\n${glassCollectCode}`,
-      }),
-    });
-    const pipelines: PipelineHandle<GPURenderPipeline>[] = [];
-    try {
-      for (const format of [b.format, 'rgba16float'] as const) {
-        for (const primitive of SURFACE_MODES) {
-          pipelines.push(
-            await b.pipelineCompiler.acquireRender({
-              layout: pipelineLayout,
-              vertex: { module: this._vertexModule, entryPoint: 'drawCluster' },
-              fragment: {
-                module: glassModule,
-                entryPoint: 'collectNaniteCluster',
-                targets: [{ format, writeMask: 0 }],
-              },
-              primitive,
-            })
-          );
+    return { layout, module: glassModule };
+  }
+
+  private _ensureGlassFormatSlot(
+    fi: 0 | 1,
+    pipelineLayout: Awaited<ReturnType<WebGPUBackend['pipelineLayouts']['getOrCreate']>>,
+    glassModule: ShaderModuleHandle
+  ): Promise<void> {
+    if (this._glassPipelines[fi * NANITE_MODES_PER_BANK] !== undefined) {
+      return Promise.resolve();
+    }
+    const existing = this._glassFormatPreparing[fi];
+    if (existing !== undefined) {
+      return existing;
+    }
+    const b = this._backend;
+    const format: GPUTextureFormat = fi === 1 ? 'rgba16float' : b.format;
+    const job = (async () => {
+      const settled = await Promise.allSettled(
+        SURFACE_MODES.map((primitive) =>
+          b.pipelineCompiler.acquireRender({
+            layout: pipelineLayout,
+            vertex: { module: this._vertexModule, entryPoint: 'drawCluster' },
+            fragment: {
+              module: glassModule,
+              entryPoint: 'collectNaniteCluster',
+              targets: [{ format, writeMask: 0 }],
+            },
+            primitive,
+          })
+        )
+      );
+      const created: PipelineHandle<GPURenderPipeline>[] = [];
+      for (const s of settled) {
+        if (s.status === 'fulfilled') {
+          created.push(s.value);
         }
       }
-      if (this._destroyed) {
-        for (const p of pipelines) {
+      const err = settled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+      if (err !== undefined || this._destroyed) {
+        for (const p of created) {
           b.pipelineCompiler.release(p);
         }
-        b.shaderCompiler.release(glassModule);
+        if (err !== undefined) {
+          throw err.reason;
+        }
         return;
       }
-      this._glassModule = glassModule;
-      this._glassPipelines = pipelines;
-    } catch (error) {
-      for (const p of pipelines) {
-        b.pipelineCompiler.release(p);
+      for (let m = 0; m < NANITE_MODES_PER_BANK; m++) {
+        this._glassPipelines[fi * NANITE_MODES_PER_BANK + m] = created[m]!;
       }
-      b.shaderCompiler.release(glassModule);
+      this._glassBundles[fi] = undefined;
+    })().catch((error) => {
+      this._glassFormatPreparing[fi] = undefined;
       throw error;
-    }
+    });
+    this._glassFormatPreparing[fi] = job;
+    return job;
   }
 
   /**
@@ -481,42 +556,49 @@ export class NaniteRasterPass {
   /** Execute the pre-recorded glass OIT collection RenderBundle inside the active glass pass. */
   encodeGlass(pass: GPURenderPassEncoder, colorFormat: GPUTextureFormat, collectGroup: GPUBindGroup): void {
     const bindings = this._boundKey;
-    if (this._glassPipelines.length === 0 || this._bankGroups.length === 0 || bindings === undefined) {
+    if (this._bankGroups.length === 0 || bindings === undefined) {
       return;
     }
-    if (this._glassBundles.length === 0 || this._boundCollectGroup !== collectGroup) {
-      const device = this._backend.device;
-      const formats: readonly GPUTextureFormat[] = [this._backend.format, 'rgba16float'];
-      const phaseOffsetBytes = 2 * bindings.totalBins * NANITE_INDIRECT_RECORD_BYTES;
-      const bundles: GPURenderBundle[] = [];
-      for (let variant = 0; variant < formats.length; variant++) {
-        const encoder = device.createRenderBundleEncoder({
-          label: 'nanite unified glass',
-          colorFormats: [formats[variant]!],
-        });
-        encoder.setBindGroup(1, this._boundViewGroup!);
-        encoder.setBindGroup(2, this._rasterFrameGroup!);
-        encoder.setBindGroup(3, collectGroup);
-        for (let b = 0; b < this._bankGroups.length; b++) {
-          encoder.setBindGroup(0, this._bankGroups[b]!);
-          for (let mode = 0; mode < NANITE_MODES_PER_BANK; mode++) {
-            encoder.setPipeline(this._glassPipelines[variant * NANITE_MODES_PER_BANK + mode]!.pipeline!);
-            const firstBin = b * NANITE_BINS_PER_BANK + mode * NANITE_BANDS_PER_MODE;
-            for (let band = 0; band < NANITE_BANDS_PER_MODE; band++) {
-              const bin = firstBin + band;
-              encoder.drawIndirect(
-                bindings.indirectArgs,
-                phaseOffsetBytes + bin * NANITE_INDIRECT_RECORD_BYTES
-              );
-            }
-          }
-        }
-        bundles.push(encoder.finish());
-      }
-      this._glassBundles = bundles;
+    const variant: 0 | 1 = colorFormat === 'rgba16float' ? 1 : 0;
+    if (this._glassPipelines[variant * NANITE_MODES_PER_BANK] === undefined) {
+      void this.prepareGlass(colorFormat).catch(() => undefined);
+      return;
+    }
+    if (this._boundCollectGroup !== collectGroup) {
+      this._glassBundles[0] = undefined;
+      this._glassBundles[1] = undefined;
       this._boundCollectGroup = collectGroup;
     }
-    pass.executeBundles([this._glassBundles[colorFormat === 'rgba16float' ? 1 : 0]!]);
+    let bundle = this._glassBundles[variant];
+    if (bundle === undefined) {
+      const device = this._backend.device;
+      const format: GPUTextureFormat = variant === 1 ? 'rgba16float' : this._backend.format;
+      const phaseOffsetBytes = 2 * bindings.totalBins * NANITE_INDIRECT_RECORD_BYTES;
+      const encoder = device.createRenderBundleEncoder({
+        label: 'nanite unified glass',
+        colorFormats: [format],
+      });
+      encoder.setBindGroup(1, this._boundViewGroup!);
+      encoder.setBindGroup(2, this._rasterFrameGroup!);
+      encoder.setBindGroup(3, collectGroup);
+      for (let b = 0; b < this._bankGroups.length; b++) {
+        encoder.setBindGroup(0, this._bankGroups[b]!);
+        for (let mode = 0; mode < NANITE_MODES_PER_BANK; mode++) {
+          encoder.setPipeline(this._glassPipelines[variant * NANITE_MODES_PER_BANK + mode]!.pipeline!);
+          const firstBin = b * NANITE_BINS_PER_BANK + mode * NANITE_BANDS_PER_MODE;
+          for (let band = 0; band < NANITE_BANDS_PER_MODE; band++) {
+            const bin = firstBin + band;
+            encoder.drawIndirect(
+              bindings.indirectArgs,
+              phaseOffsetBytes + bin * NANITE_INDIRECT_RECORD_BYTES
+            );
+          }
+        }
+      }
+      bundle = encoder.finish();
+      this._glassBundles[variant] = bundle;
+    }
+    pass.executeBundles([bundle]);
   }
 
   /** Draw all 3 visibility phases into the PickPass rgba32uint attachment on user click. */
@@ -556,7 +638,8 @@ export class NaniteRasterPass {
     this._bankGroups.length = 0;
     this._mainBundles.length = 0;
     this._postBundles.length = 0;
-    this._glassBundles.length = 0;
+    this._glassBundles[0] = undefined;
+    this._glassBundles[1] = undefined;
     this._pickGpuPipelines.length = 0;
     this._boundKey = undefined;
     this._boundViewGroup = undefined;
@@ -567,8 +650,12 @@ export class NaniteRasterPass {
     for (const pipeline of this._pipelines) {
       this._backend.pipelineCompiler.release(pipeline);
     }
-    for (const pipeline of this._glassPipelines) {
-      this._backend.pipelineCompiler.release(pipeline);
+    for (let i = 0; i < this._glassPipelines.length; i++) {
+      const pipeline = this._glassPipelines[i];
+      if (pipeline !== undefined) {
+        this._backend.pipelineCompiler.release(pipeline);
+        this._glassPipelines[i] = undefined;
+      }
     }
     for (const mod of this._modules) {
       this._backend.shaderCompiler.release(mod);

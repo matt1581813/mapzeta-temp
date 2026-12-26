@@ -51,6 +51,35 @@ fn footprintOccludedFast(rect: vec4f, closest: f32) -> bool {
   return true;
 }
 
+// Lightweight frustum-only 8-corner clip test (no HZB / footprintOccludedFast / 1/w division).
+// Returns true if the box is potentially visible (or degenerate), false if strictly outside any frustum plane.
+fn testBoxFrustumOnly(
+  lo: vec3f,
+  hi: vec3f,
+  origin: vec4f,
+  col0: vec4f,
+  col1: vec4f,
+  col2: vec4f
+) -> bool {
+  if (lo.x > hi.x || lo.y > hi.y || lo.z > hi.z) {
+    return true;
+  }
+  var outCodes = 63u;
+  for (var corner = 0u; corner < 8u; corner++) {
+    let p = select(lo, hi, (vec3u(corner) & vec3u(1u, 2u, 4u)) != vec3u(0u));
+    let clip = col0 * p.x + col1 * p.y + col2 * p.z + origin;
+    var code = 0u;
+    if (clip.x < -clip.w) { code |= 1u; }
+    if (clip.x > clip.w) { code |= 2u; }
+    if (clip.y < -clip.w) { code |= 4u; }
+    if (clip.y > clip.w) { code |= 8u; }
+    if (clip.z < 0.0) { code |= 16u; }
+    if (clip.z > clip.w) { code |= 32u; }
+    outCodes &= code;
+  }
+  return outCodes == 0u;
+}
+
 // Returns vec2u(outsideViewportOrFrustum, occludedByHzb).
 fn testBoxClipAndHzb(
   lo: vec3f,
@@ -166,6 +195,7 @@ fn projectedEdgeScalesIsotropic(s: vec4f, nearPlane: f32, ortho: bool) -> vec2f 
   return vec2f(max(dist - r, safeNear), max(dist + r, safeNear));
 }
 
+// @DYN_START
 // Anisotropic world-space (camera-relative meters) translation + horizontal/vertical spread
 // for procedural explode modes. Matches naniteFeatureTransformCompute.wgsl analytically while
 // keeping vertical floor separation tight instead of inflating vertically by horizontal scatter.
@@ -424,6 +454,94 @@ fn unpackGeomMaxHalf(r22: u32, r23: u32) -> vec4f {
   return vec4f(xy.x, xy.y, z, 1.0);
 }
 
+struct ExplodedWorldBox {
+  lo: vec3f,
+  hi: vec3f,
+  valid: bool,
+}
+
+// Compute the strict conservative exploded world-space AABB (relative to baseCam, before camShift) ONCE
+// so callers can reuse the exact same bounds for both frustum and Two-Pass Reverse-Z HZB tests without
+// duplicating explode envelope math or HZB texture loops across multiple inline call sites.
+fn computeExplodedWorldBoxTight(
+  lo: vec3f,
+  hi: vec3f,
+  instLo: vec3f,
+  instHi: vec3f,
+  cLoOverride: vec3f,
+  cHiOverride: vec3f,
+  relAnchor: vec3f,
+  rotCol0: vec3f,
+  rotCol1: vec3f,
+  rotCol2: vec3f,
+  explodeOrigin: vec4f,
+  explodeUp: vec4f,
+  explodeSpec: vec4f,
+  explodeFlags: vec4u
+) -> ExplodedWorldBox {
+  if (lo.x > hi.x || lo.y > hi.y || lo.z > hi.z || !all(instLo <= instHi)) {
+    return ExplodedWorldBox(vec3f(0.0), vec3f(0.0), false);
+  }
+  let progress = explodeUp.w;
+  let manualPad = max(explodeSpec.w, 0.0);
+  let up = explodeUp.xyz;
+
+  let safeInstLo = min(instLo, lo);
+  let safeInstHi = max(instHi, hi);
+  var cLo = 0.5 * (safeInstLo + lo);
+  var cHi = 0.5 * (safeInstHi + hi);
+  if (all(cLoOverride <= cHiOverride)) {
+    cLo = max(cLo, cLoOverride);
+    cHi = min(cHi, cHiOverride);
+    let cSafeMid = 0.5 * (cLo + cHi);
+    cLo = min(cLo, cSafeMid);
+    cHi = max(cHi, cSafeMid);
+  }
+  let cLocalCenter = 0.5 * (cLo + cHi);
+  let cLocalHalf = max(0.5 * (cHi - cLo), vec3f(0.0));
+  let cWorldCenter = relAnchor + rotCol0 * cLocalCenter.x + rotCol1 * cLocalCenter.y + rotCol2 * cLocalCenter.z;
+  let cHV = computeBoxHorizVertSpan(cLocalHalf, up, rotCol0, rotCol1, rotCol2);
+  let dispEnv = computeExplodeDispEnvelope(
+    cWorldCenter,
+    cHV.x,
+    cHV.y,
+    explodeOrigin,
+    explodeUp,
+    explodeSpec,
+    explodeFlags
+  );
+
+  let scaleVal = mix(1.0, explodeSpec.z, progress);
+  let ss = explodeScaleSpinFactor(scaleVal, explodeSpec.y, progress, explodeFlags.y);
+  var baseLo = lo;
+  var baseHi = hi;
+  var localSlackH = 0.0;
+  var localSlackV = 0.0;
+  if (ss.y < 0.5 && scaleVal >= 0.0 && scaleVal <= 1.0) {
+    baseLo = mix(cLo, lo, scaleVal);
+    baseHi = mix(cHi, hi, scaleVal);
+  } else {
+    let maxDistLocal = max(hi - cLo, cHi - lo);
+    let maxDistHV = computeBoxHorizVertSpan(maxDistLocal, up, rotCol0, rotCol1, rotCol2);
+    let featR = hypot2(maxDistHV.x, maxDistHV.y);
+    localSlackH = select(ss.x * maxDistHV.x, ss.x * featR, ss.y > 0.5);
+    localSlackV = select(ss.x * maxDistHV.y, ss.x * featR, ss.y > 0.5);
+  }
+  let baseCenter = 0.5 * (baseLo + baseHi);
+  let baseHalf = 0.5 * (baseHi - baseLo);
+  let worldCenter = relAnchor + rotCol0 * baseCenter.x + rotCol1 * baseCenter.y + rotCol2 * baseCenter.z;
+  let worldHalf = abs(rotCol0) * baseHalf.x + abs(rotCol1) * baseHalf.y + abs(rotCol2) * baseHalf.z;
+  let pMin = worldCenter - worldHalf;
+  let pMax = worldCenter + worldHalf;
+
+  let upAbs = abs(up);
+  let horizAxes = sqrt(max(vec3f(0.0), vec3f(1.0) - upAbs * upAbs));
+  let worldPad =
+    upAbs * (dispEnv.vSpread + localSlackV + manualPad) +
+    horizAxes * (dispEnv.hSpread + localSlackH + manualPad);
+  return ExplodedWorldBox(pMin + dispEnv.disp - worldPad, pMax + dispEnv.disp + worldPad, true);
+}
+
 // Strict conservative world-space AABB via Minkowski sum of:
 //   1) exact vertex box [lo, hi] transformed to world space,
 //   2) strict analytical displacement envelope evaluated over centroids in
@@ -665,3 +783,4 @@ fn computeExplodeLodSphere(
   }
   return vec4f(rawSphere.xyz + disp, rawSphere.w);
 }
+// @DYN_END

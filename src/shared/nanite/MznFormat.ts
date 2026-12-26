@@ -33,6 +33,7 @@ export const MZRT_FLAG_HAS_TEXEL_TABLE = 1 << 0;
 export const MZRT_FLAG_USES_MESHOPT = 1 << 1;
 export const MZRT_FLAG_USES_ZSTD = 1 << 2;
 export const MZRT_FLAG_HAS_FEATURES = 1 << 3;
+export const MZRT_FLAG_BODY_ZSTD = 1 << 4;
 
 export type MznCodecId = 0 | 1 | 2;
 export type MznCodecName = 'raw' | 'meshopt' | 'meshopt-zstd';

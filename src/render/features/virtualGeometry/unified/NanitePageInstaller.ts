@@ -14,11 +14,7 @@ import {
   estimateMaxClusterStripRefs,
   triangleBandIndex,
 } from './NaniteLimits.js';
-import type {
-  NaniteBatchInstallItem,
-  PlannedClusterPlacement,
-  ReservedPage,
-} from './NanitePagePool.js';
+import type { NaniteBatchInstallItem, PlannedClusterPlacement, ReservedPage } from './NanitePagePool.js';
 import decodeCode from '../shaders/nativePageDecode.wgsl';
 import pageBitsAtomicCode from './shaders/common/nanitePageBitsAtomic.wgsl';
 import transcodeCode from './shaders/naniteTranscode.wgsl';
@@ -247,7 +243,6 @@ export class NanitePageInstaller {
     };
 
     try {
-      const empty = await backend.bindGroupLayouts.getOrCreate({ entries: [] });
       const storageEntries = (types: readonly GPUBufferBindingType[]): GPUBindGroupLayoutEntry[] =>
         types.map((type, binding) => ({
           binding,
@@ -255,15 +250,18 @@ export class NanitePageInstaller {
           buffer: { type },
         }));
 
-      const transcodeLayout = await backend.bindGroupLayouts.getOrCreate({
-        entries: storageEntries(['read-only-storage', 'read-only-storage', 'storage']),
-      });
-      const sameLayout = await backend.bindGroupLayouts.getOrCreate({
-        entries: storageEntries(['read-only-storage', 'storage', 'storage']),
-      });
-      const crossLayout = await backend.bindGroupLayouts.getOrCreate({
-        entries: storageEntries(['read-only-storage', 'read-only-storage', 'storage', 'storage']),
-      });
+      const [empty, transcodeLayout, sameLayout, crossLayout] = await Promise.all([
+        backend.bindGroupLayouts.getOrCreate({ entries: [] }),
+        backend.bindGroupLayouts.getOrCreate({
+          entries: storageEntries(['read-only-storage', 'read-only-storage', 'storage']),
+        }),
+        backend.bindGroupLayouts.getOrCreate({
+          entries: storageEntries(['read-only-storage', 'storage', 'storage']),
+        }),
+        backend.bindGroupLayouts.getOrCreate({
+          entries: storageEntries(['read-only-storage', 'read-only-storage', 'storage', 'storage']),
+        }),
+      ]);
 
       const acquireModule = async (id: string, entryPoints: readonly string[], code: string) => {
         const handle = await backend.shaderCompiler.acquireModule({
@@ -286,29 +284,47 @@ export class NanitePageInstaller {
         return handle;
       };
 
-      const transcodeModule = await acquireModule(
-        'naniteUnified.transcode',
-        ['transcodeIndependent'],
-        `${pageBitsAtomicCode}\n${transcodeCode}\n${decodeCode}`
-      );
-      const sameModule = await acquireModule(
-        'naniteUnified.resolveSame',
-        ['resolveSameBank'],
-        `${pageBitsAtomicCode}\n${resolveSameCode}`
-      );
-      const crossModule = await acquireModule(
-        'naniteUnified.resolveCross',
-        ['resolveCrossBank'],
-        `${pageBitsAtomicCode}\n${resolveCrossCode}`
-      );
+      const modSettled = await Promise.allSettled([
+        acquireModule(
+          'naniteUnified.transcode',
+          ['transcodeIndependent'],
+          `${pageBitsAtomicCode}\n${transcodeCode}\n${decodeCode}`
+        ),
+        acquireModule(
+          'naniteUnified.resolveSame',
+          ['resolveSameBank'],
+          `${pageBitsAtomicCode}\n${resolveSameCode}`
+        ),
+        acquireModule(
+          'naniteUnified.resolveCross',
+          ['resolveCrossBank'],
+          `${pageBitsAtomicCode}\n${resolveCrossCode}`
+        ),
+      ]);
+      const modErr = modSettled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+      if (modErr !== undefined) {
+        throw modErr.reason;
+      }
+      const [transcodeModule, sameModule, crossModule] = modSettled.map(
+        (s) => (s as PromiseFulfilledResult<ShaderModuleHandle>).value
+      ) as [ShaderModuleHandle, ShaderModuleHandle, ShaderModuleHandle];
 
-      const transcodePipeline = await acquireCompute(
-        transcodeLayout,
-        transcodeModule,
-        'transcodeIndependent'
-      );
-      const samePipeline = await acquireCompute(sameLayout, sameModule, 'resolveSameBank');
-      const crossPipeline = await acquireCompute(crossLayout, crossModule, 'resolveCrossBank');
+      const pipeSettled = await Promise.allSettled([
+        acquireCompute(transcodeLayout, transcodeModule, 'transcodeIndependent'),
+        acquireCompute(sameLayout, sameModule, 'resolveSameBank'),
+        acquireCompute(crossLayout, crossModule, 'resolveCrossBank'),
+      ]);
+      const pipeErr = pipeSettled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+      if (pipeErr !== undefined) {
+        throw pipeErr.reason;
+      }
+      const [transcodePipeline, samePipeline, crossPipeline] = pipeSettled.map(
+        (s) => (s as PromiseFulfilledResult<PipelineHandle<GPUComputePipeline>>).value
+      ) as [
+        PipelineHandle<GPUComputePipeline>,
+        PipelineHandle<GPUComputePipeline>,
+        PipelineHandle<GPUComputePipeline>,
+      ];
 
       const overflowBacking = alloc(
         'nanite unified p21 overflow counter',

@@ -153,7 +153,13 @@ fn resolveVisColor(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     );
     baseColor = evaluateNaniteStyleColor(inst.color, styleOff, vf.options.z);
   }
-  var outColor = shadeNaniteArchitectural(baseColor, surfNorm, localCenter, vf.options.z);
+  let isYUp = (inst.info.z & NANITE_INST_FLAG_Y_UP) != 0u;
+  var outColor = shadeNaniteArchitectural(
+    baseColor,
+    mzArchToZUp(surfNorm, isYUp),
+    mzArchToZUp(localCenter, isYUp),
+    vf.options.z
+  );
   let dbgRgb = naniteApplyGeometryDebug(
     outColor.rgb,
     bitcast<u32>(vf.viewport.w),
@@ -284,7 +290,13 @@ fn resolveVisTemporal(@builtin(position) pos: vec4f) -> ResolveTemporalOutput {
       styleDirty = frameSerial != 0u && featureStyleArena[styleOff + 10u] == frameSerial;
     }
   }
-  outColor = shadeNaniteArchitectural(outColor, interpNorm, localHitPos, vf.options.z);
+  let isYUp = (inst.info.z & NANITE_INST_FLAG_Y_UP) != 0u;
+  outColor = shadeNaniteArchitectural(
+    outColor,
+    mzArchToZUp(interpNorm, isYUp),
+    mzArchToZUp(localHitPos, isYUp),
+    vf.options.z
+  );
   let dbgRgb = naniteApplyGeometryDebug(
     outColor.rgb,
     bitcast<u32>(vf.viewport.w),

@@ -70,6 +70,7 @@ export interface NaniteInstanceCreateOptions {
   readonly blend?: boolean;
   readonly visible?: boolean;
   readonly pbrMaterialSlot?: number;
+  readonly yUp?: boolean;
 }
 
 export interface NaniteSceneFlushTransaction {
@@ -156,6 +157,7 @@ interface InternalInstance extends NaniteInstanceHandle {
   hasExplodeTransform: boolean;
   hasDynNodeBounds: boolean;
   pbrMaterialSlot: number;
+  readonly yUp: boolean;
   activeIndex: number;
   visible: boolean;
   alive: boolean;
@@ -624,6 +626,69 @@ export class NaniteSceneTable {
   }
 
   /**
+   * Pre-reserve scene table capacities before bulk-mounting a multi-mesh `MZN v1` model so
+   * `StaticSceneBuffer` and `GrowableWordBuffer` grow at most once instead of doubling repeatedly.
+   */
+  reserveMznCapacity(
+    addResources: number,
+    addHierarchyWords: number,
+    addResidencyWords: number,
+    addInstances: number
+  ): void {
+    this._requireAlive();
+    const needResSlots = this._resourceFreelist.usedCount + Math.max(0, addResources);
+    if (needResSlots > this._resourceFreelist.capacity) {
+      let nextCap = this._resourceFreelist.capacity;
+      while (nextCap < needResSlots) {
+        nextCap *= 2;
+      }
+      this._resourceFreelist.grow(nextCap);
+    }
+
+    const needHierWords = this._hierarchyAlloc.highWater + Math.max(0, addHierarchyWords);
+    if (needHierWords > this._hierarchyAlloc.capacity) {
+      let nextCap = this._hierarchyAlloc.capacity;
+      while (nextCap < needHierWords) {
+        nextCap *= 2;
+      }
+      this._hierarchyAlloc.grow(nextCap);
+    }
+    this._staticBuf.ensureCapacity(
+      this._resourceFreelist.capacity * NANITE_RESOURCE_RECORD_WORDS,
+      needHierWords,
+      this._hierarchyAlloc.highWater
+    );
+
+    const needResidencyWords = this._residencyAlloc.highWater + Math.max(0, addResidencyWords);
+    if (needResidencyWords > this._residencyAlloc.capacity) {
+      const liveExtent = this._residencyAlloc.highWater;
+      let nextCap = this._residencyAlloc.capacity;
+      while (nextCap < needResidencyWords) {
+        nextCap *= 2;
+      }
+      this._residencyAlloc.grow(nextCap);
+      this._residencyBuf.ensureWords(this._residencyAlloc.capacity, liveExtent);
+    }
+
+    const needInstSlots = this._instanceFreelist.usedCount + Math.max(0, addInstances);
+    if (needInstSlots > this._instanceFreelist.capacity) {
+      let nextCap = this._instanceFreelist.capacity;
+      while (nextCap < needInstSlots) {
+        nextCap *= 2;
+      }
+      this._instanceFreelist.grow(nextCap);
+      this._instancesBuf.ensureWords(
+        nextCap * NANITE_INSTANCE_RECORD_WORDS,
+        this._instanceFreelist.capacity * NANITE_INSTANCE_RECORD_WORDS
+      );
+      this._instanceCullsBuf.ensureWords(
+        nextCap * NANITE_INSTANCE_CULL_WORDS,
+        this._activeInstances.length * NANITE_INSTANCE_CULL_WORDS
+      );
+    }
+  }
+
+  /**
    * Register a zero-copy SI-meter `f32` `MZN v1` (`MZDR`) directory directly in shared scene tables
    * without legacy centimeter conversion, `binary16` error loss, or 64-page / 8192-cluster limits.
    */
@@ -1084,10 +1149,14 @@ export class NaniteSceneTable {
       options.pbrMaterialSlot !== undefined && options.pbrMaterialSlot >= 0
         ? options.pbrMaterialSlot & 0xffff
         : -1;
+    const yUp = options.yUp === true;
     instW[instBase + 12] = transform.slot;
     instW[instBase + 13] = cullMode;
     instW[instBase + 14] =
-      ((options.blend ? 1 : 0) | (pbrMaterialSlot >= 0 ? 128 | ((pbrMaterialSlot & 0xffff) << 16) : 0)) >>> 0;
+      ((options.blend ? 1 : 0) |
+        (pbrMaterialSlot >= 0 ? 128 | ((pbrMaterialSlot & 0xffff) << 16) : 0) |
+        (yUp ? 256 : 0)) >>>
+      0;
     instW[instBase + 15] = 0;
     this._instancesBuf.markDirty(instBase, instBase + NANITE_INSTANCE_RECORD_WORDS);
 
@@ -1111,6 +1180,7 @@ export class NaniteSceneTable {
       hasExplodeTransform: false,
       hasDynNodeBounds: false,
       pbrMaterialSlot,
+      yUp,
       anchorHigh,
       anchorLow,
       rotCols: [m[0]!, m[1]!, m[2]!, m[4]!, m[5]!, m[6]!, m[8]!, m[9]!, m[10]!],
@@ -1271,7 +1341,8 @@ export class NaniteSceneTable {
           (inst.hasOutline ? 16 : 0) |
           (inst.hasOutlineXray ? 32 : 0) |
           (inst.hasFeatureTransform ? 64 : 0) |
-          (inst.pbrMaterialSlot >= 0 ? 128 | ((inst.pbrMaterialSlot & 0xffff) << 16) : 0)) >>>
+          (inst.pbrMaterialSlot >= 0 ? 128 | ((inst.pbrMaterialSlot & 0xffff) << 16) : 0) |
+          (inst.yUp ? 256 : 0)) >>>
         0;
       w[base + 15] = inst.featureMapWordOffset >>> 0;
       this._instancesBuf.markDirty(base + 13, base + 16);

@@ -99,10 +99,17 @@ export class NaniteHzbPyramid {
     const pipelines: PipelineHandle<GPUComputePipeline>[] = [];
 
     try {
+      const specs: { readonly fromDepth: boolean; readonly mipCount: 1 | 2 | 3 | 4 }[] = [];
       for (let fromDepthIdx = 0; fromDepthIdx < 2; fromDepthIdx++) {
         const fromDepth = fromDepthIdx === 0;
-        const sampleType: GPUTextureSampleType = fromDepth ? 'depth' : 'unfilterable-float';
         for (let mipCount = 1 as 1 | 2 | 3 | 4; mipCount <= 4; mipCount++) {
+          specs.push({ fromDepth, mipCount: mipCount as 1 | 2 | 3 | 4 });
+        }
+      }
+
+      const stage1Settled = await Promise.allSettled(
+        specs.map(async ({ fromDepth, mipCount }) => {
+          const sampleType: GPUTextureSampleType = fromDepth ? 'depth' : 'unfilterable-float';
           const layout = await backend.bindGroupLayouts.getOrCreate({
             entries: [
               { binding: 0, visibility: 4, texture: { sampleType } },
@@ -113,24 +120,58 @@ export class NaniteHzbPyramid {
               })),
             ],
           });
-          layouts.push(layout);
-          const pl = await backend.pipelineLayouts.getOrCreate([layout, empty, empty, empty]);
           const id = `naniteUnified.hzb.${fromDepth ? 'depth' : 'mip'}.m${mipCount}`;
-          const mod = await backend.shaderCompiler.acquireModule({
-            source: await createShaderSource({
+          const [pl, mod] = await Promise.all([
+            backend.pipelineLayouts.getOrCreate([layout, empty, empty, empty]),
+            createShaderSource({
               id,
               stage: 'compute',
               entryPoints: ['reduceHzb'],
-              code: buildReduceVariantSource(fromDepth, mipCount as 1 | 2 | 3 | 4),
-            }),
-          });
-          modules.push(mod);
-          const pipeline = await backend.pipelineCompiler.acquireCompute({
-            layout: pl,
-            compute: { module: mod, entryPoint: 'reduceHzb' },
-          });
-          pipelines.push(pipeline);
+              code: buildReduceVariantSource(fromDepth, mipCount),
+            }).then((source) => backend.shaderCompiler.acquireModule({ source })),
+          ]);
+          return { layout, pl, mod };
+        })
+      );
+      for (const s of stage1Settled) {
+        if (s.status === 'fulfilled') {
+          modules.push(s.value.mod);
         }
+      }
+      const stage1Err = stage1Settled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+      if (stage1Err !== undefined) {
+        throw stage1Err.reason;
+      }
+      const stage1 = stage1Settled.map(
+        (s) =>
+          (
+            s as PromiseFulfilledResult<{
+              layout: BindGroupLayoutRecord;
+              pl: Awaited<ReturnType<WebGPUBackend['pipelineLayouts']['getOrCreate']>>;
+              mod: ShaderModuleHandle;
+            }>
+          ).value
+      );
+      for (const item of stage1) {
+        layouts.push(item.layout);
+      }
+
+      const pipeSettled = await Promise.allSettled(
+        stage1.map((item) =>
+          backend.pipelineCompiler.acquireCompute({
+            layout: item.pl,
+            compute: { module: item.mod, entryPoint: 'reduceHzb' },
+          })
+        )
+      );
+      for (const s of pipeSettled) {
+        if (s.status === 'fulfilled') {
+          pipelines.push(s.value);
+        }
+      }
+      const pipeErr = pipeSettled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+      if (pipeErr !== undefined) {
+        throw pipeErr.reason;
       }
       return new NaniteHzbPyramid(backend, layouts, modules, pipelines, options.halfResolution === true);
     } catch (error) {

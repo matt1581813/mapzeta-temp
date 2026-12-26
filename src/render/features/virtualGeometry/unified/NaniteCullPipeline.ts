@@ -26,12 +26,15 @@ import {
 import {
   CULL_UNIFORM_SLICE_BYTES,
   HZB_BIN_UNIFORM_SLICE_BYTES,
+  buildNaniteCullDynamicPipelines,
   buildNaniteCullPipelines,
   createNaniteClusterCullBindGroup,
   createNaniteCullBaseBindGroups,
   createNaniteCullPyramidBindGroups,
+  releaseNaniteCullDynamicPipelines,
   releaseNaniteCullPipelines,
   type NaniteCullCompiledPipelines,
+  type NaniteCullDynamicPipelines,
 } from './NaniteCullPipelinesBuilder.js';
 
 export interface NaniteCullPlane {
@@ -198,6 +201,8 @@ export class NaniteCullPipeline {
   private _cachedPoolRev = -1;
   private _cachedSceneRev = -1;
   private _cachedCapRev = -1;
+  private _dynamicCompiled: NaniteCullDynamicPipelines | undefined;
+  private _dynamicPreparing: Promise<NaniteCullDynamicPipelines> | undefined;
   private _cachedPyramidView: GPUTextureView | undefined;
   private _cachedStyleArena: GPUBuffer | undefined;
 
@@ -477,6 +482,28 @@ export class NaniteCullPipeline {
     return this._visibleCapacity;
   }
 
+  /** Lazily compile dynamic-transform/explode cull pipelines before activating explode or feature transforms. */
+  async ensureDynamicPipelines(): Promise<void> {
+    this._requireAlive();
+    if (this._dynamicCompiled !== undefined) {
+      return;
+    }
+    this._dynamicPreparing ??= buildNaniteCullDynamicPipelines(this.backend, this._compiled).catch(
+      (error) => {
+        this._dynamicPreparing = undefined;
+        throw error;
+      }
+    );
+    const compiled = await this._dynamicPreparing;
+    if (this._destroyed) {
+      if (this._dynamicCompiled !== compiled) {
+        releaseNaniteCullDynamicPipelines(this.backend, compiled);
+      }
+      throw new Error('NaniteCullPipeline is destroyed.');
+    }
+    this._dynamicCompiled = compiled;
+  }
+
   get bindingRevision(): number {
     return this._capacityRevision;
   }
@@ -606,11 +633,7 @@ export class NaniteCullPipeline {
             if (occInstOverflow > 0 || candOverflow > 0 || nodeQueueOverflow > 0 || occNodeOverflow > 0) {
               const reqCands =
                 candOverflow > 0
-                  ? Math.max(
-                      slot.encodedCandidateCapacity + candOverflow,
-                      mainCandCount,
-                      postCandCount
-                    )
+                  ? Math.max(slot.encodedCandidateCapacity + candOverflow, mainCandCount, postCandCount)
                   : this._candidateCapacity;
               const reqNodes =
                 nodeQueueOverflow > 0 || occNodeOverflow > 0
@@ -939,7 +962,9 @@ export class NaniteCullPipeline {
     const dynamicTraversal = cameraChanged || topologyChanged || spatialChanged;
 
     const mainSteps =
-      hzbParams.historyValid && !dynamicTraversal ? Math.min(maxMainSteps, this._mainStepBudget) : maxMainSteps;
+      hzbParams.historyValid && !dynamicTraversal
+        ? Math.min(maxMainSteps, this._mainStepBudget)
+        : maxMainSteps;
     this._pendingMainSteps = mainSteps;
     this._pendingMaxMainSteps = maxMainSteps;
     this._pendingRawDepth = rawDepth;
@@ -947,19 +972,20 @@ export class NaniteCullPipeline {
     this._pendingHistoryValid = hzbParams.historyValid;
     this._pendingDynamicTraversal = dynamicTraversal;
 
+    const activeCull = this._dynamicCompiled ?? this._compiled;
     const pass = encoder.beginComputePass({ label: 'nanite.mainCull' });
     pass.setPipeline(this._compiled.resetMainPipeline.pipeline!);
     pass.setBindGroup(1, this._resetBothQueuesGroup);
     pass.setBindGroup(2, this._resetMainGroup!);
     pass.dispatchWorkgroups(1);
 
-    pass.setPipeline(this._compiled.cullInstMainPipeline.pipeline!);
+    pass.setPipeline(activeCull.cullInstMainPipeline.pipeline!);
     pass.setBindGroup(0, this._instCullGroup!, [0]);
     const sx = Math.min(Math.ceil(activeCount / 64), maxWg);
     const sy = Math.ceil(Math.ceil(activeCount / 64) / sx);
     pass.dispatchWorkgroups(sx, sy);
 
-    pass.setPipeline(this._compiled.nodeCullMainPipeline.pipeline!);
+    pass.setPipeline(activeCull.nodeCullMainPipeline.pipeline!);
     for (let level = 0; level < mainSteps; level++) {
       const aToB = (level & 1) === 0;
       const srcBuf = aToB
@@ -975,7 +1001,7 @@ export class NaniteCullPipeline {
     pass.setBindGroup(0, this._prepDispatchMainGroup!, [0]);
     pass.dispatchWorkgroups(1);
 
-    pass.setPipeline(this._compiled.clusterCullMainPipeline.pipeline!);
+    pass.setPipeline(activeCull.clusterCullMainPipeline.pipeline!);
     pass.setBindGroup(0, this._clusterCullGroup!, [0]);
     pass.dispatchWorkgroupsIndirect(this.indirectArgsBuffer, dispatchBase);
 
@@ -1059,6 +1085,7 @@ export class NaniteCullPipeline {
         ? Math.min(maxPostSteps, this._postStepBudget)
         : maxPostSteps;
 
+    const activeCull = this._dynamicCompiled ?? this._compiled;
     const pass = encoder.beginComputePass({ label: 'nanite.postCullAndGlass' });
     hzb.encodeBuild(pass);
 
@@ -1067,11 +1094,11 @@ export class NaniteCullPipeline {
     pass.setBindGroup(1, this._resetBothQueuesGroup);
     pass.dispatchWorkgroups(1);
 
-    pass.setPipeline(this._compiled.seedPostPipeline.pipeline!);
+    pass.setPipeline(activeCull.seedPostPipeline.pipeline!);
     pass.setBindGroup(0, this._instCullGroup!, [CULL_UNIFORM_STRIDE]);
     pass.dispatchWorkgroupsIndirect(this.indirectArgsBuffer, dispatchBase + 2 * NANITE_INDIRECT_RECORD_BYTES);
 
-    pass.setPipeline(this._compiled.nodeCullPostPipeline.pipeline!);
+    pass.setPipeline(activeCull.nodeCullPostPipeline.pipeline!);
     for (let level = 0; level < postSteps; level++) {
       const aToB = (level & 1) === 0;
       const srcBuf = aToB
@@ -1087,7 +1114,7 @@ export class NaniteCullPipeline {
     pass.setBindGroup(0, this._prepDispatchMainGroup!, [CULL_UNIFORM_STRIDE]);
     pass.dispatchWorkgroups(1);
 
-    pass.setPipeline(this._compiled.postAndGlassCullPipeline.pipeline!);
+    pass.setPipeline(activeCull.postAndGlassCullPipeline.pipeline!);
     pass.setBindGroup(0, this._clusterCullGroup!, [CULL_UNIFORM_STRIDE]);
     pass.dispatchWorkgroupsIndirect(this.indirectArgsBuffer, dispatchBase + 3 * NANITE_INDIRECT_RECORD_BYTES);
 
@@ -1170,6 +1197,10 @@ export class NaniteCullPipeline {
     for (const slot of this._depthReadRing) {
       slot.encoded = false;
       this._manager.releaseBacking(slot.backing);
+    }
+    if (this._dynamicCompiled !== undefined) {
+      releaseNaniteCullDynamicPipelines(this.backend, this._dynamicCompiled);
+      this._dynamicCompiled = undefined;
     }
     releaseNaniteCullPipelines(this.backend, this._compiled);
   }
