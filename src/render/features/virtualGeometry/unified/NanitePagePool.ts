@@ -1,6 +1,5 @@
 import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
 import type { ManagedBufferBacking } from '../../../gpu/buffers/GpuBufferManager.js';
-import type { NativeGeometryData } from '../../../../shared/nanite/NativeGeometry.js';
 import type { MznPrepackedPage } from '../../../../shared/nanite/MznFormat.js';
 import { SlotFreelist } from './FreeSpanAllocator.js';
 import {
@@ -12,7 +11,6 @@ import {
   triangleBandIndex,
 } from './NaniteLimits.js';
 import type { NaniteBankGeometry, NaniteBankGeometryOptions } from './NaniteLimits.js';
-import { NanitePageInstaller, planPageClusterPacks } from './NanitePageInstaller.js';
 
 const BANK_GUARD_TAIL_BYTES = 16;
 
@@ -35,22 +33,6 @@ export interface PlannedClusterPlacement {
   readonly triangleCount: number;
 }
 
-export interface ReservedPage {
-  readonly owner: NanitePoolPageOwner;
-  readonly pageKey: number;
-  readonly pageSlot: number;
-  readonly pageVertexBase: number;
-  readonly pageVertexCount: number;
-  readonly chunkIds: Uint32Array;
-  readonly clusterSlots: Uint32Array;
-  readonly clusters: readonly PlannedClusterPlacement[];
-  readonly byteLength: number;
-  readonly forceF32: boolean;
-  readonly clusterBounds: Float32Array | undefined;
-  readonly cullMode: number;
-  readonly blend: boolean;
-}
-
 export interface ResidentPageHandle {
   readonly owner: NanitePoolPageOwner;
   readonly pageKey: number;
@@ -63,24 +45,9 @@ export interface ResidentPageHandle {
   pinCount: number;
 }
 
-export interface ResolvedVertexTarget {
-  readonly bank: number;
-  readonly clusterWordOffset: number;
-  readonly localVertex: number;
-}
-
 export interface NanitePagePoolOptions extends NaniteBankGeometryOptions {
   /** Minimum feedback epochs a page must remain untouched before LRU eviction (default 2). */
   readonly coldEpochAge?: number;
-  /** Skip eager GPU transcode compute shader compilation until encodeInstallBatch is used. */
-  readonly deferInstaller?: boolean;
-}
-
-export interface NanitePageInstallOptions {
-  readonly forceF32?: boolean;
-  readonly clusterBounds?: Float32Array;
-  readonly cullMode?: number;
-  readonly blend?: boolean;
 }
 
 export interface CompactClusterUpload {
@@ -95,21 +62,6 @@ export interface CompactClusterUpload {
   readonly lodLevel?: number;
   /** Optional DAG page index (0..127) packed into ClusterRecord.packedBankCounts bits 25..31 for debug views. */
   readonly pageIndex?: number;
-}
-
-export interface NaniteInstallTransaction {
-  settle(submitted: boolean): ResidentPageHandle | undefined;
-}
-
-export interface NaniteBatchInstallItem {
-  readonly reserved: ReservedPage;
-  readonly sourceBinding: GPUBufferBinding;
-  readonly rawParameters: Uint32Array;
-  readonly resolveExternalRef?: ((logicalVertex: number) => ResolvedVertexTarget | undefined) | undefined;
-}
-
-export interface NaniteBatchInstallTransaction {
-  settle(submitted: boolean): (ResidentPageHandle | undefined)[];
 }
 
 export interface NanitePagePoolDiagnostics {
@@ -158,7 +110,6 @@ export class NanitePagePool {
   private readonly _clusterFreelist: SlotFreelist;
   private readonly _pageSlotFreelist: SlotFreelist;
   private readonly _pages: (PageEntry | undefined)[] = [];
-  private readonly _activeReservations = new WeakSet<ReservedPage>();
   private _lruHead = -1;
   private _lruTail = -1;
   private _residentPageCount = 0;
@@ -167,20 +118,21 @@ export class NanitePagePool {
   private _currentEpoch = 0;
   private readonly _coldEpochAge: number;
   private readonly _featurePairScratch = new Uint32Array(2);
+  /** Refcounts for 16 KiB chunks shared across multiple pinned small Page-0 roots. */
+  private readonly _sharedChunkRefCount = new Map<number, number>();
+  /** Open shared root chunks that still have trailing free words. */
+  private readonly _openSharedChunks: { readonly chunkId: number; usedWords: number }[] = [];
   private _destroyed = false;
 
   private _committedDirectoryBacking: ManagedBufferBacking;
   private _stagedDirectoryBacking: ManagedBufferBacking | undefined;
   private _exposedDirectoryBuffer: GPUBuffer;
-  private _installer: NanitePageInstaller | undefined;
-  private _installerPreparing: Promise<NanitePageInstaller> | undefined;
 
   private constructor(
     readonly backend: WebGPUBackend,
     geometry: NaniteBankGeometry,
     coldEpochAge: number,
-    clusterDirectoryBacking: ManagedBufferBacking,
-    installer: NanitePageInstaller | undefined
+    clusterDirectoryBacking: ManagedBufferBacking
   ) {
     this.geometry = geometry;
     this._coldEpochAge = coldEpochAge;
@@ -188,7 +140,6 @@ export class NanitePagePool {
     this._pageSlotFreelist = new SlotFreelist(4096);
     this._committedDirectoryBacking = clusterDirectoryBacking;
     this._exposedDirectoryBuffer = clusterDirectoryBacking.resource.resource!;
-    this._installer = installer;
     for (let i = 0; i < geometry.initialBanks; i++) {
       this._materializeNextBank();
     }
@@ -207,32 +158,19 @@ export class NanitePagePool {
         ? options.coldEpochAge
         : 2;
 
-    let installer: NanitePageInstaller | undefined;
-    let clusterDirectoryBacking: ManagedBufferBacking | undefined;
-
-    try {
-      installer = options.deferInstaller === true ? undefined : await NanitePageInstaller.create(backend);
-      const dirResult = manager.tryCreateBacking({
-        label: 'nanite unified cluster directory',
-        size: NANITE_INITIAL_CLUSTER_CAPACITY * NANITE_CLUSTER_RECORD_WORDS * 4,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-      });
-      if ('reason' in dirResult) {
-        throw new RangeError(
-          `NanitePagePool backing rejected (nanite unified cluster directory): ${dirResult.reason}`,
-          { cause: dirResult }
-        );
-      }
-      clusterDirectoryBacking = dirResult;
-
-      return new NanitePagePool(backend, geometry, coldEpochAge, clusterDirectoryBacking, installer);
-    } catch (error) {
-      if (clusterDirectoryBacking !== undefined) {
-        manager.releaseBacking(clusterDirectoryBacking);
-      }
-      installer?.destroy();
-      throw error;
+    const dirResult = manager.tryCreateBacking({
+      label: 'nanite unified cluster directory',
+      size: NANITE_INITIAL_CLUSTER_CAPACITY * NANITE_CLUSTER_RECORD_WORDS * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    });
+    if ('reason' in dirResult) {
+      throw new RangeError(
+        `NanitePagePool backing rejected (nanite unified cluster directory): ${dirResult.reason}`,
+        { cause: dirResult }
+      );
     }
+
+    return new NanitePagePool(backend, geometry, coldEpochAge, dirResult);
   }
 
   get banks(): readonly ChunkBankRecord[] {
@@ -278,244 +216,6 @@ export class NanitePagePool {
       backingBytes: this._banks.length * this.geometry.bankBytes,
       evictions: this._evictions,
       reclaimedBanks: this._reclaimedBanks,
-    };
-  }
-
-  /**
-   * Plan compact sub-page chunks and reserve lowest-bank chunks + cluster slots.
-   * Returns undefined without partial state if capacity cannot be satisfied after LRU eviction.
-   */
-  planAndReservePage(
-    owner: NanitePoolPageOwner,
-    pageKey: number,
-    data: NativeGeometryData,
-    pageVertexBase: number,
-    options: NanitePageInstallOptions = {}
-  ): ReservedPage | undefined {
-    if (this._destroyed) {
-      throw new Error('NanitePagePool is destroyed.');
-    }
-    const clusterCount = data.clusterCount;
-
-    // 1. Compute per-cluster compact word footprint and pack greedily into 16 KiB chunks.
-    const chunkPacks = planPageClusterPacks(data, options.forceF32 === true);
-
-    // 2. Reserve chunks lowest-bank-first; materialize or evict unpinned LRU pages as needed.
-    const neededChunks = chunkPacks.length;
-    const allocatedChunkIds: number[] = [];
-    const rollbackChunks = () => {
-      for (const chunkId of allocatedChunkIds) {
-        this._freeChunkId(chunkId);
-      }
-    };
-
-    for (let i = 0; i < neededChunks; i++) {
-      const chunkId = this._allocateChunkLowestFirst();
-      if (chunkId === -1) {
-        rollbackChunks();
-        return undefined;
-      }
-      allocatedChunkIds.push(chunkId);
-    }
-
-    // 3. Reserve cluster directory slots and page slot (growing metadata tables if needed).
-    try {
-      while (this._clusterFreelist.freeCount < clusterCount) {
-        this._growClusterDirectory();
-      }
-    } catch (error) {
-      rollbackChunks();
-      throw error;
-    }
-    const clusterSlots = new Uint32Array(clusterCount);
-    let allocatedClusters = 0;
-    for (let c = 0; c < clusterCount; c++) {
-      const slot = this._clusterFreelist.allocateLowest();
-      if (slot === -1) {
-        for (let j = 0; j < allocatedClusters; j++) {
-          this._clusterFreelist.free(clusterSlots[j]!);
-        }
-        rollbackChunks();
-        return undefined;
-      }
-      clusterSlots[c] = slot;
-      allocatedClusters++;
-    }
-
-    let pageSlot = this._pageSlotFreelist.allocateLowest();
-    if (pageSlot === -1) {
-      this._pageSlotFreelist.grow(this._pageSlotFreelist.capacity * 2);
-      pageSlot = this._pageSlotFreelist.allocateLowest();
-    }
-
-    const placements: PlannedClusterPlacement[] = new Array(clusterCount);
-    let pageForceF32 = false;
-    for (let chunkIdx = 0; chunkIdx < chunkPacks.length; chunkIdx++) {
-      const chunkId = allocatedChunkIds[chunkIdx]!;
-      const bank = Math.floor(chunkId / this.geometry.chunksPerBank);
-      const localChunk = chunkId % this.geometry.chunksPerBank;
-      const chunkBaseWord = localChunk * NANITE_CHUNK_WORDS;
-      for (const item of chunkPacks[chunkIdx]!) {
-        pageForceF32 ||= item.forceF32;
-        placements[item.localCluster] = {
-          localCluster: item.localCluster,
-          bank,
-          chunkId,
-          chunkWordOffset: chunkBaseWord + item.wordOffsetInChunk,
-          normalWordOffset: item.normalWordOffset,
-          stripWordOffset: item.stripWordOffset,
-          indexDataWords: item.indexDataWords,
-          totalWords: item.totalWords,
-          forceF32: item.forceF32,
-          hasIndices: item.hasIndices,
-          vertexCount: item.vertexCount,
-          triangleCount: item.triangleCount,
-        };
-      }
-    }
-
-    const reserved: ReservedPage = {
-      owner,
-      pageKey,
-      pageSlot,
-      pageVertexBase,
-      pageVertexCount: data.vertexCount,
-      chunkIds: Uint32Array.from(allocatedChunkIds),
-      clusterSlots,
-      clusters: placements,
-      byteLength: neededChunks * NANITE_CHUNK_BYTES,
-      forceF32: pageForceF32,
-      clusterBounds: options.clusterBounds,
-      cullMode: options.cullMode ?? 1,
-      blend: options.blend ?? false,
-    };
-    this._activeReservations.add(reserved);
-    return reserved;
-  }
-
-  /**
-   * Encode single-page GPU transcoding, reference resolution, and ClusterRecord upload via encodeInstallBatch.
-   */
-  encodeInstall(
-    encoder: GPUCommandEncoder,
-    reserved: ReservedPage,
-    sourceBinding: GPUBufferBinding,
-    rawParameters: Uint32Array,
-    resolveExternalRef?: (logicalVertex: number) => ResolvedVertexTarget | undefined
-  ): NaniteInstallTransaction {
-    const batchTx = this.encodeInstallBatch(encoder, [
-      { reserved, sourceBinding, rawParameters, resolveExternalRef },
-    ]);
-    return {
-      settle: (submitted: boolean): ResidentPageHandle | undefined => batchTx.settle(submitted)[0],
-    };
-  }
-
-  /**
-   * Coalesce multi-page GPU transcoding, intra/cross-bank reference resolution, and ClusterRecord writes
-   * into one unified persistent staging upload (<=4 MiB ring) and 1 pass per stage.
-   */
-  encodeInstallBatch(
-    encoder: GPUCommandEncoder,
-    items: readonly NaniteBatchInstallItem[]
-  ): NaniteBatchInstallTransaction {
-    if (this._destroyed) {
-      throw new Error('NanitePagePool is destroyed.');
-    }
-    if (items.length === 0) {
-      let settled = false;
-      return {
-        settle: () => {
-          if (settled) {
-            throw new Error('NaniteBatchInstallTransaction already settled.');
-          }
-          settled = true;
-          return [];
-        },
-      };
-    }
-
-    const manager = this.backend.buffers!;
-    const stagedBacking = this._stagedDirectoryBacking;
-    const committedBuf = this._committedDirectoryBacking.resource.resource!;
-    const targetDirectoryBuffer =
-      stagedBacking !== undefined ? stagedBacking.resource.resource! : committedBuf;
-
-    if (stagedBacking !== undefined) {
-      encoder.copyBufferToBuffer(committedBuf, 0, targetDirectoryBuffer, 0, committedBuf.size);
-      this._setExposedDirectoryBuffer(targetDirectoryBuffer);
-    }
-
-    if (this._installer === undefined) {
-      throw new Error(
-        'NanitePagePool was created with deferInstaller; call ensureInstaller() before encodeInstallBatch.'
-      );
-    }
-
-    let encoded;
-    try {
-      encoded = this._installer.encodeBatch(encoder, items, targetDirectoryBuffer, this._banks);
-    } catch (error) {
-      if (stagedBacking !== undefined && this._stagedDirectoryBacking === stagedBacking) {
-        this._setExposedDirectoryBuffer(this._committedDirectoryBacking.resource.resource!);
-      }
-      for (const item of items) {
-        this._rollbackReservation(item.reserved);
-      }
-      throw error;
-    }
-
-    let settled = false;
-    return {
-      settle: (submitted: boolean): (ResidentPageHandle | undefined)[] => {
-        if (settled) {
-          throw new Error('NaniteBatchInstallTransaction already settled.');
-        }
-        settled = true;
-        encoded.releaseResources();
-        if (!submitted) {
-          if (stagedBacking !== undefined && this._stagedDirectoryBacking === stagedBacking) {
-            this._setExposedDirectoryBuffer(this._committedDirectoryBacking.resource.resource!);
-          }
-          for (const item of items) {
-            this._rollbackReservation(item.reserved);
-          }
-          return items.map(() => undefined);
-        }
-        if (stagedBacking !== undefined && this._stagedDirectoryBacking === stagedBacking) {
-          manager.releaseBacking(this._committedDirectoryBacking);
-          this._committedDirectoryBacking = stagedBacking;
-          this._stagedDirectoryBacking = undefined;
-          this._setExposedDirectoryBuffer(targetDirectoryBuffer);
-        }
-        const handles: ResidentPageHandle[] = new Array(items.length);
-        for (let i = 0; i < items.length; i++) {
-          const { reserved } = items[i]!;
-          this._activeReservations.delete(reserved);
-          const handle: ResidentPageHandle = {
-            owner: reserved.owner,
-            pageKey: reserved.pageKey,
-            pageSlot: reserved.pageSlot,
-            chunkIds: reserved.chunkIds,
-            clusterSlots: reserved.clusterSlots,
-            clusters: reserved.clusters,
-            byteLength: reserved.byteLength,
-            forceF32: reserved.forceF32,
-            pinCount: 1,
-          };
-          this._pages[reserved.pageSlot] = {
-            handle,
-            lruPrev: -1,
-            lruNext: -1,
-            inLru: false,
-            lastTouchedEpoch: this._currentEpoch > 0 ? this._currentEpoch : -1,
-          };
-          this._residentPageCount++;
-          handles[i] = handle;
-        }
-        this.directoryRevision++;
-        return handles;
-      },
     };
   }
 
@@ -719,6 +419,8 @@ export class NanitePagePool {
   /**
    * Install a Resource-Worker-prepacked `MZN v1` page with coalesced `queue.writeBuffer` runs
    * for contiguous chunks and contiguous cluster-directory slots (eliminates per-cluster writeBuffer storms).
+   * When `sharePinnedChunk` is set on a single-chunk pinned Page 0 root, sub-allocates into shared
+   * 16 KiB chunks to eliminate 70–85% per-mesh root padding waste on large multi-mesh BIM scenes.
    */
   installPrepackedPage(
     owner: NanitePoolPageOwner,
@@ -727,6 +429,7 @@ export class NanitePagePool {
     options?: {
       readonly cullMode?: 0 | 1 | 2;
       readonly blend?: boolean;
+      readonly sharePinnedChunk?: boolean;
     }
   ): ResidentPageHandle | undefined {
     if (this._destroyed) {
@@ -737,19 +440,76 @@ export class NanitePagePool {
       return undefined;
     }
 
+    const neededSharedWords =
+      options?.sharePinnedChunk === true && chunkCount === 1
+        ? Math.min(NANITE_CHUNK_WORDS, page.chunkUsedWords[0] ?? NANITE_CHUNK_WORDS)
+        : NANITE_CHUNK_WORDS;
+    const useSharedChunk =
+      options?.sharePinnedChunk === true &&
+      chunkCount === 1 &&
+      neededSharedWords > 0 &&
+      neededSharedWords < NANITE_CHUNK_WORDS;
+
+    let sharedSlot: { readonly chunkId: number; usedWords: number } | undefined;
+    let sharedBaseWord = 0;
+    let sharedAllocatedNew = false;
     const allocatedChunkIds: number[] = [];
+
     const rollbackChunks = () => {
+      if (sharedSlot !== undefined) {
+        sharedSlot.usedWords = sharedBaseWord;
+        const prevRef = this._sharedChunkRefCount.get(sharedSlot.chunkId) ?? 0;
+        if (sharedAllocatedNew || prevRef <= 1) {
+          this._sharedChunkRefCount.delete(sharedSlot.chunkId);
+          const idx = this._openSharedChunks.indexOf(sharedSlot);
+          if (idx !== -1) {
+            this._openSharedChunks.splice(idx, 1);
+          }
+          this._freeChunkId(sharedSlot.chunkId);
+        } else {
+          this._sharedChunkRefCount.set(sharedSlot.chunkId, prevRef - 1);
+        }
+        return;
+      }
       for (const cid of allocatedChunkIds) {
         this._freeChunkId(cid);
       }
     };
-    for (let i = 0; i < chunkCount; i++) {
-      const cid = this._allocateChunkLowestFirst();
-      if (cid === -1) {
-        rollbackChunks();
-        return undefined;
+
+    if (useSharedChunk) {
+      for (let i = 0; i < this._openSharedChunks.length; i++) {
+        const candidate = this._openSharedChunks[i]!;
+        if (candidate.usedWords + neededSharedWords <= NANITE_CHUNK_WORDS) {
+          sharedSlot = candidate;
+          sharedBaseWord = candidate.usedWords;
+          break;
+        }
       }
-      allocatedChunkIds.push(cid);
+      if (sharedSlot === undefined) {
+        const cid = this._allocateChunkLowestFirst();
+        if (cid === -1) {
+          return undefined;
+        }
+        sharedSlot = { chunkId: cid, usedWords: 0 };
+        sharedBaseWord = 0;
+        sharedAllocatedNew = true;
+        this._openSharedChunks.push(sharedSlot);
+      }
+      sharedSlot.usedWords = sharedBaseWord + neededSharedWords;
+      this._sharedChunkRefCount.set(
+        sharedSlot.chunkId,
+        (this._sharedChunkRefCount.get(sharedSlot.chunkId) ?? 0) + 1
+      );
+      allocatedChunkIds.push(sharedSlot.chunkId);
+    } else {
+      for (let i = 0; i < chunkCount; i++) {
+        const cid = this._allocateChunkLowestFirst();
+        if (cid === -1) {
+          rollbackChunks();
+          return undefined;
+        }
+        allocatedChunkIds.push(cid);
+      }
     }
 
     try {
@@ -802,31 +562,49 @@ export class NanitePagePool {
     const chunksPerBank = this.geometry.chunksPerBank;
 
     // 1. Coalesce contiguous chunk allocations within the same bank into minimal writeBuffer calls.
-    let ci = 0;
-    while (ci < chunkCount) {
-      const firstId = allocatedChunkIds[ci]!;
-      const bank = Math.floor(firstId / chunksPerBank);
-      const firstLocal = firstId % chunksPerBank;
-      let runLen = 1;
-      while (
-        ci + runLen < chunkCount &&
-        allocatedChunkIds[ci + runLen] === firstId + runLen &&
-        Math.floor(allocatedChunkIds[ci + runLen]! / chunksPerBank) === bank
-      ) {
-        runLen++;
-      }
+    if (sharedSlot !== undefined) {
+      const cid = sharedSlot.chunkId;
+      const bank = Math.floor(cid / chunksPerBank);
+      const localChunk = cid % chunksPerBank;
       const bankBuf = this._banks[bank]!.buffer;
-      const srcStartWord = ci * NANITE_CHUNK_WORDS;
-      const lastUsed = page.chunkUsedWords[ci + runLen - 1] ?? NANITE_CHUNK_WORDS;
-      const totalWords = (runLen - 1) * NANITE_CHUNK_WORDS + Math.min(NANITE_CHUNK_WORDS, lastUsed);
-      if (totalWords > 0) {
-        queue.writeBuffer(
-          bankBuf,
-          firstLocal * NANITE_CHUNK_BYTES,
-          page.chunkWords.subarray(srcStartWord, srcStartWord + totalWords)
-        );
+      queue.writeBuffer(
+        bankBuf,
+        (localChunk * NANITE_CHUNK_WORDS + sharedBaseWord) * 4,
+        page.chunkWords.subarray(0, neededSharedWords)
+      );
+      if (sharedSlot.usedWords >= NANITE_CHUNK_WORDS - 64) {
+        const idx = this._openSharedChunks.indexOf(sharedSlot);
+        if (idx !== -1) {
+          this._openSharedChunks.splice(idx, 1);
+        }
       }
-      ci += runLen;
+    } else {
+      let ci = 0;
+      while (ci < chunkCount) {
+        const firstId = allocatedChunkIds[ci]!;
+        const bank = Math.floor(firstId / chunksPerBank);
+        const firstLocal = firstId % chunksPerBank;
+        let runLen = 1;
+        while (
+          ci + runLen < chunkCount &&
+          allocatedChunkIds[ci + runLen] === firstId + runLen &&
+          Math.floor(allocatedChunkIds[ci + runLen]! / chunksPerBank) === bank
+        ) {
+          runLen++;
+        }
+        const bankBuf = this._banks[bank]!.buffer;
+        const srcStartWord = ci * NANITE_CHUNK_WORDS;
+        const lastUsed = page.chunkUsedWords[ci + runLen - 1] ?? NANITE_CHUNK_WORDS;
+        const totalWords = (runLen - 1) * NANITE_CHUNK_WORDS + Math.min(NANITE_CHUNK_WORDS, lastUsed);
+        if (totalWords > 0) {
+          queue.writeBuffer(
+            bankBuf,
+            firstLocal * NANITE_CHUNK_BYTES,
+            page.chunkWords.subarray(srcStartWord, srcStartWord + totalWords)
+          );
+        }
+        ci += runLen;
+      }
     }
 
     // 2. Build all ClusterRecord rows into one staging buffer, then flush coalesced contiguous slot runs.
@@ -846,7 +624,7 @@ export class NanitePagePool {
       const chunkId = allocatedChunkIds[localChunkIdx]!;
       const bank = Math.floor(chunkId / chunksPerBank);
       const localChunk = chunkId % chunksPerBank;
-      const absWordOffset = localChunk * NANITE_CHUNK_WORDS + wordOffsetInChunk;
+      const absWordOffset = localChunk * NANITE_CHUNK_WORDS + sharedBaseWord + wordOffsetInChunk;
       const srcWordBase = localChunkIdx * NANITE_CHUNK_WORDS + wordOffsetInChunk;
       const normalWordOffset = page.chunkWords[srcWordBase + 6]!;
       const stripWordOffset = page.chunkWords[srcWordBase + 7]!;
@@ -919,7 +697,7 @@ export class NanitePagePool {
       chunkIds: Uint32Array.from(allocatedChunkIds),
       clusterSlots,
       clusters: placements,
-      byteLength: chunkCount * NANITE_CHUNK_BYTES,
+      byteLength: sharedSlot !== undefined ? neededSharedWords * 4 : chunkCount * NANITE_CHUNK_BYTES,
       forceF32: false,
       pinCount: 1,
     };
@@ -1034,16 +812,24 @@ export class NanitePagePool {
       this._clusterFreelist.free(handle.clusterSlots[i]!);
     }
     for (let i = 0; i < handle.chunkIds.length; i++) {
-      this._freeChunkId(handle.chunkIds[i]!);
+      const cid = handle.chunkIds[i]!;
+      const sharedRef = this._sharedChunkRefCount.get(cid);
+      if (sharedRef !== undefined) {
+        if (sharedRef > 1) {
+          this._sharedChunkRefCount.set(cid, sharedRef - 1);
+          continue;
+        }
+        this._sharedChunkRefCount.delete(cid);
+        for (let k = 0; k < this._openSharedChunks.length; k++) {
+          if (this._openSharedChunks[k]!.chunkId === cid) {
+            this._openSharedChunks.splice(k, 1);
+            break;
+          }
+        }
+      }
+      this._freeChunkId(cid);
     }
     handle.pinCount = 0;
-  }
-
-  /** Roll back a reserved page allocation that has not yet created an install transaction. */
-  releaseReservation(reserved: ReservedPage): void {
-    if (!this._destroyed) {
-      this._rollbackReservation(reserved);
-    }
   }
 
   /**
@@ -1124,37 +910,6 @@ export class NanitePagePool {
     return reclaimed;
   }
 
-  /** Lazily initialize the legacy GPU transcode installer when deferInstaller was requested. */
-  async ensureInstaller(): Promise<NanitePageInstaller> {
-    if (this._destroyed) {
-      throw new Error('NanitePagePool is destroyed.');
-    }
-    if (this._installer !== undefined) {
-      return this._installer;
-    }
-    this._installerPreparing ??= NanitePageInstaller.create(this.backend).catch((error) => {
-      this._installerPreparing = undefined;
-      throw error;
-    });
-    const installer = await this._installerPreparing;
-    if (this._destroyed) {
-      if (this._installer !== installer) {
-        installer.destroy();
-      }
-      throw new Error('NanitePagePool is destroyed.');
-    }
-    this._installer = installer;
-    return installer;
-  }
-
-  /** Diagnostic/test-only readback of the p21 fixed-point overflow counter, resetting it to zero. */
-  async readOverflowCount(resetAfterRead = true): Promise<number> {
-    if (this._installer === undefined) {
-      return 0;
-    }
-    return await this._installer.readOverflowCount(resetAfterRead);
-  }
-
   /** Return true iff this exact ResidentPageHandle is still live and owns its page/cluster slots. */
   isPageAlive(handle: ResidentPageHandle): boolean {
     return !this._destroyed && this._pages[handle.pageSlot]?.handle === handle;
@@ -1212,6 +967,8 @@ export class NanitePagePool {
       throw new Error('All resident Nanite pages must be released before destroying NanitePagePool.');
     }
     this._destroyed = true;
+    this._sharedChunkRefCount.clear();
+    this._openSharedChunks.length = 0;
     const manager = this.backend.buffers!;
     for (const bank of this._banks) {
       manager.releaseBacking(bank.backing);
@@ -1222,8 +979,6 @@ export class NanitePagePool {
       this._stagedDirectoryBacking = undefined;
     }
     manager.releaseBacking(this._committedDirectoryBacking);
-    this._installer?.destroy();
-    this._installer = undefined;
   }
 
   private _requireLiveEntry(handle: ResidentPageHandle): PageEntry {
@@ -1232,19 +987,6 @@ export class NanitePagePool {
       throw new Error('Stale or foreign Nanite ResidentPageHandle.');
     }
     return entry;
-  }
-
-  private _rollbackReservation(reserved: ReservedPage): void {
-    if (!this._activeReservations.delete(reserved)) {
-      return;
-    }
-    this._pageSlotFreelist.free(reserved.pageSlot);
-    for (let i = 0; i < reserved.clusterSlots.length; i++) {
-      this._clusterFreelist.free(reserved.clusterSlots[i]!);
-    }
-    for (let i = 0; i < reserved.chunkIds.length; i++) {
-      this._freeChunkId(reserved.chunkIds[i]!);
-    }
   }
 
   private _allocateChunkLowestFirst(): number {

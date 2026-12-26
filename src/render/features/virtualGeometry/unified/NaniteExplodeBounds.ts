@@ -69,7 +69,7 @@ export function populateExplodeCullParams(
 
 /**
  * Compute conservative frustum-test and LOD-scoring bounding spheres under active explode/manual transforms.
- * Matches GPU `explodeScaleSpinFactor` in `naniteHzbSample.wgsl` without allocating new BoundingSpheres.
+ * Matches GPU `explodeScaleSpinFactor` in `common/naniteExplodeBounds.wgsl` without allocating new BoundingSpheres.
  */
 export function computeExplodedBoundingSpheres(
   bounds: BoundingSphere,
@@ -124,7 +124,7 @@ export function computeExplodedBoundingSpheres(
   const hasSpin = Math.abs(spin) > 1e-4 || explode.mode === 'spiral';
   const effSpinAngle =
     Math.abs(spin) > 1e-4 ? Math.abs(progress * spin) : explode.mode === 'spiral' ? progress * 6.2831853 : 0;
-  // Exact uncapped ||s * R(theta) - I||_2 upper bound (matches GPU explodeScaleSpinFactor in naniteHzbSample.wgsl).
+  // Exact uncapped ||s * R(theta) - I||_2 upper bound (matches GPU explodeScaleSpinFactor in common/naniteExplodeBounds.wgsl).
   const rotDev = hasSpin
     ? Math.sqrt(
         Math.max(0, scaleVal * scaleVal - 2 * scaleVal * Math.cos(Math.min(effSpinAngle, Math.PI)) + 1)

@@ -599,13 +599,22 @@ describe('ResourceClient: actual credit, ownership and protocol failure', () => 
     assert.equal(await next.promise, 'ok');
     assert.equal(client.diagnostics.pending, 0);
   });
-  it('publishes preparePages directly without queuing in PublicationQueue', async () => {
+  it('publishes pickFeature directly without queuing in PublicationQueue', async () => {
     const f = await fixture();
     f.client.setFramePending(true);
     const operation = watch(
       f.client.requestNativeStream({
-        action: 'preparePages',
-        pages: [{ action: 'page', key: 'k1', pageIndex: 1, url: 'https://example.com/detail.bin' }],
+        action: 'pickFeature',
+        token: 'mzft_1',
+        url: 'https://example.com/asset.mzft',
+        total: 1024,
+        length: 128,
+        component: 0,
+        geometry: 0,
+        page: 0,
+        cluster: 0,
+        triangle: 0,
+        vertex: 0,
       })
     );
     f.port.emit({
@@ -615,13 +624,13 @@ describe('ResourceClient: actual credit, ownership and protocol failure', () => 
       operation: 'nativeStream',
       success: true,
       result: {
-        kind: 'preparedPages',
-        rows: [{ kind: 'pageError', message: 'missing' }],
+        kind: 'feature',
+        identity: { featureId: 42 },
       },
     });
     assert.equal(f.client.publications.diagnostics.pending, 0);
     const result = await operation.promise;
-    assert.equal(result.kind, 'preparedPages');
+    assert.equal(result.kind, 'feature');
   });
   it('publishes MZN v1 stream results directly without queuing in PublicationQueue', async () => {
     const f = await fixture();

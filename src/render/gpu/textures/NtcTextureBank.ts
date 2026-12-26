@@ -15,6 +15,7 @@ const NTC_MATERIAL_TABLE_BYTES = NTC_BANK_UNIFORM_SLOTS * NTC_MATERIAL_RECORD_WO
 const NTC_FLAG_READY = 1;
 const NTC_FLAG_ACTIVE = 2;
 const NTC_FLAG_DOUBLE_SIDED = 16;
+const NTC_FLAG_ALPHA_MASK = 16384;
 
 interface NtcSampleSlotEntry {
   readonly slot: number;
@@ -23,6 +24,8 @@ interface NtcSampleSlotEntry {
   readonly roughnessFactor: number;
   readonly metallicFactor: number;
   readonly doubleSided: boolean;
+  readonly alphaMask: boolean;
+  readonly alphaCutoff: number;
   readonly texCoord: number;
   readonly uvScaleOffset: readonly [number, number, number, number];
   header: ParsedNtcHeader | undefined;
@@ -192,6 +195,8 @@ export class NtcTextureBank {
     readonly roughnessFactor: number;
     readonly metallicFactor: number;
     readonly doubleSided: boolean;
+    readonly alphaMask?: boolean;
+    readonly alphaCutoff?: number;
     readonly texCoord?: number;
     readonly uvScaleOffset: readonly [number, number, number, number];
   }): void {
@@ -219,6 +224,8 @@ export class NtcTextureBank {
       roughnessFactor: params.roughnessFactor,
       metallicFactor: params.metallicFactor,
       doubleSided: params.doubleSided,
+      alphaMask: params.alphaMask === true,
+      alphaCutoff: Math.min(1, Math.max(0, params.alphaCutoff ?? 0.5)),
       texCoord: Math.min(3, Math.max(0, Math.floor(params.texCoord ?? 0))),
       uvScaleOffset: params.uvScaleOffset,
       header: undefined,
@@ -534,14 +541,18 @@ export class NtcTextureBank {
     if (entry.doubleSided) {
       flags |= NTC_FLAG_DOUBLE_SIDED;
     }
+    if (entry.alphaMask) {
+      flags |= NTC_FLAG_ALPHA_MASK;
+    }
     flags |= (entry.texCoord & 3) << 8;
 
     const header = entry.header;
     const numColorMips = Math.min(header?.numColorMips ?? 0, 12) & 0xff;
     const minColorMip = entry.minResidentColorMip & 0xff;
+    const cutoffByte = entry.alphaMask ? Math.round(entry.alphaCutoff * 255) & 0xff : 0;
     u[w + 12] = entry.latentBaseLayer >>> 0;
     u[w + 13] = entry.latentLayerCount >>> 0;
-    u[w + 14] = (numColorMips | (minColorMip << 8)) >>> 0;
+    u[w + 14] = (numColorMips | (minColorMip << 8) | (cutoffByte << 16)) >>> 0;
     u[w + 15] = (flags | ((entry.weightRow & 0xffff) << 16)) >>> 0;
 
     if (header !== undefined) {

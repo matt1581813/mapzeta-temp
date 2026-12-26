@@ -4,10 +4,6 @@ import type { MeshoptGeometryData } from '../../shared/data/MeshoptGeometry.js';
 import { readMeshoptGpuGeometryRequest } from '../../shared/data/MeshoptGpuGeometry.js';
 import type { MeshoptGpuGeometryData } from '../../shared/data/MeshoptGpuGeometry.js';
 import type { NativeStreamRequest, NativeStreamResult } from '../../shared/nanite/NativeStream.js';
-import { readNativeGeometryRequest } from '../../shared/nanite/NativeGeometry.js';
-import type { NativeGeometryData } from '../../shared/nanite/NativeGeometry.js';
-import { readNativeRootRequest } from '../../shared/nanite/NativeRoot.js';
-import type { NativeRootData } from '../../shared/nanite/NativeRoot.js';
 import { PublicationQueue } from './PublicationQueue.js';
 import {
   captureResourceFields,
@@ -108,8 +104,6 @@ interface Pending {
     | 'ellipsoid'
     | 'terrainFill'
     | 'terrainRgb'
-    | 'nativeRoot'
-    | 'nativeGeometry'
     | 'nativeStream'
     | 'meshoptGeometry'
     | 'meshoptGpuGeometry'
@@ -582,42 +576,6 @@ export class ResourceClient {
       priority
     ) as ResourceOperation<ModelPreparationResult>;
   }
-  /** Fetch/decode one manifest-identified native root in Resource Worker, using normal bounded admission.
-   * @param options Absolute URL, encoded/decoded sizes, SHA256 and CRC32 from the accepted v3 package.
-   * @returns Cancellable direct-port operation; binary buffers never travel through main.
-   * @throws Invalid descriptor, closed owner or actual network/codec/profile failure.
-   */
-  loadNativeRoot(options: unknown): ResourceOperation<NativeRootData> {
-    const input = readNativeRootRequest(options);
-    const request = readFetchOperation({ url: input.url, responseType: 'arraybuffer' }).request;
-    return this._enqueue(
-      'nativeRoot',
-      input,
-      undefined,
-      undefined,
-      request,
-      undefined,
-      0
-    ) as ResourceOperation<NativeRootData>;
-  }
-  /** Fetch/decode a finite native page closure in Resource Worker, retaining existing native/server/publication limits.
-   * @param options Root/detail range identities, dependency order, pageCount and a fixed native root/full cut.
-   * @returns Cancellable direct-port operation, with no asset payload sent through main.
-   * @throws Invalid closure, ownership/capacity or actual Resource execution errors.
-   */
-  loadNativeGeometry(options: unknown): ResourceOperation<NativeGeometryData> {
-    const input = readNativeGeometryRequest(options);
-    const request = readFetchOperation({ url: input.root.url, responseType: 'arraybuffer' }).request;
-    return this._enqueue(
-      'nativeGeometry',
-      input,
-      undefined,
-      undefined,
-      request,
-      undefined,
-      0
-    ) as ResourceOperation<NativeGeometryData>;
-  }
   /** Decode ordinary vertex/index meshopt streams in Resource through the original bounded server/publication queues.
    * @param options Content-identified position-stride12/indexSequence-stride4 descriptors.
    * @returns Cancellable owned geometry;no main-thread or Scene CPU decoder.
@@ -653,30 +611,18 @@ export class ResourceClient {
       0
     ) as ResourceOperation<MeshoptGpuGeometryData>;
   }
-  /** Request directory metadata or one native page through existing admission/publication/server limits.
-   * @param options Open descriptor, single page with known content key and URL, or explicit close.
-   * @returns Cancellable direct-port result; the owner must close the known key even if open is cancelled.
-   * @throws Invalid input, existing capacity/channel failure or actual Resource error.
-   */
+  /** Request an MZFT v3 feature query or fracture job in Resource Worker. */
   requestNativeStream(options: unknown): ResourceOperation<NativeStreamResult> {
     const input = readNativeStreamRequest(options);
     const url =
-      input.action === 'open'
-        ? input.directory.url
-        : input.action === 'page' ||
-            input.action === 'pickFeature' ||
-            input.action === 'resolveFeatureTargets' ||
-            input.action === 'readFeaturePages'
-          ? input.url
-          : input.action === 'mountPreparedRoots'
-            ? input.catalog.url
-            : input.action === 'openPreparedRoots'
-              ? input.batch.block.url
-              : input.action === 'preparePages'
-                ? input.pages[0]!.url
-                : input.action === 'readPreparedBlock'
-                  ? input.block.url
-                  : undefined;
+      input.action === 'pickFeature' ||
+      input.action === 'resolveFeatureTargets' ||
+      input.action === 'readFeaturePages' ||
+      input.action === 'readFeatureBounds'
+        ? input.url
+        : input.action === 'fractureMznFeature'
+          ? input.manifestUrl
+          : undefined;
     const request =
       url === undefined ? undefined : readFetchOperation({ url, responseType: 'arraybuffer' }).request;
     return this._enqueue(
@@ -1157,7 +1103,6 @@ export class ResourceClient {
           : this._serverAdmission.reference(request?.url),
       control:
         (kind === 'cache' && (options as CacheCommand).action !== 'request') ||
-        (kind === 'nativeStream' && _nativeStreamControl(options as NativeStreamRequest)) ||
         (kind === 'weatherExchange' && (options as WeatherExchangeDecodeRequest).action === 'clearCache'),
       priority,
       admissionIndex: -1,
@@ -1187,8 +1132,6 @@ export class ResourceClient {
       kind === 'ellipsoid' ||
       kind === 'terrainFill' ||
       kind === 'terrainRgb' ||
-      kind === 'nativeRoot' ||
-      kind === 'nativeGeometry' ||
       kind === 'nativeStream' ||
       kind === 'meshoptGeometry' ||
       kind === 'meshoptGpuGeometry' ||
@@ -1820,13 +1763,11 @@ export class ResourceClient {
     }
   }
   /**
-   * @private Final fetch/cache, prepared detail page batches, and mzttFine directory reads settle directly; image/decode/model results remain under the FIFO/deadline publication contract.
+   * @private Final fetch/cache, MZN streaming, and feature pick reads settle directly; image/decode/model results remain under the FIFO/deadline publication contract.
    */
   private _publishResult(item: Pending): void {
-    const isPreparedPages =
-      item.kind === 'nativeStream' &&
-      ((item.options as NativeStreamRequest).action === 'preparePages' ||
-        (item.options as NativeStreamRequest).action === 'pickFeature');
+    const isDirectFeature =
+      item.kind === 'nativeStream' && (item.options as NativeStreamRequest).action === 'pickFeature';
     if (
       item.kind === 'fetch' ||
       item.kind === 'cache' ||
@@ -1835,7 +1776,7 @@ export class ResourceClient {
       item.kind === 'decodeTexture' ||
       item.kind === 'indexJpeg' ||
       item.kind === 'mzn' ||
-      isPreparedPages
+      isDirectFeature
     ) {
       this._finish(item);
       return;
@@ -2230,15 +2171,6 @@ function _cloneSharedBlob(value: unknown, metadata: boolean): unknown {
   }
   const blob = value as Blob | undefined;
   return blob?.slice(0, blob.size, blob.type);
-}
-
-/**
- * @private Stream teardown must keep its native credit when the waiting download queue is full.
- */
-function _nativeStreamControl(request: NativeStreamRequest): boolean {
-  return (
-    request.action === 'close' || request.action === 'closeMany' || request.action === 'releasePreparedRoots'
-  );
 }
 
 /**

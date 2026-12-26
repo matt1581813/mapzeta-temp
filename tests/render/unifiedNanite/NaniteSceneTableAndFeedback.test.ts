@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { NativeLodDirectory } from '../../../src/shared/nanite/NativeLodDirectory.js';
+import {
+  MZDR_NODE_FLAG_INTERNAL,
+  MZDR_NODE_FLAG_LEAF,
+  type MznMeshDirectoryView,
+} from '../../../src/shared/nanite/MznFormat.js';
 import { FreeSpanAllocator } from '../../../src/render/features/virtualGeometry/unified/FreeSpanAllocator.js';
 import { GrowableWordBuffer } from '../../../src/render/features/virtualGeometry/unified/NaniteSceneBuffers.js';
 import {
@@ -19,107 +23,66 @@ import {
 } from '../../../src/render/features/virtualGeometry/unified/NaniteLimits.js';
 import { createNativeGeometryBackingFixture } from '../nativeGeometryBackingFixture.js';
 
-function makeSyntheticV2Directory(clusterCountPerPage = 2): NativeLodDirectory {
+function makeSyntheticMznDirectory(clusterCountPerPage = 2): MznMeshDirectoryView {
   // Node 0: child 0 -> group 0 part 0 (page 0 root clusters), child 1 -> group 1 part 0 (page 1 detail clusters).
-  const hierarchy = new Uint32Array(60);
-  const hf = new Float32Array(hierarchy.buffer);
+  const nodeWords = new Uint32Array(4 * 16);
+  const nodeFloats = new Float32Array(nodeWords.buffer);
   for (let child = 0; child < 2; child++) {
-    hf[child * 4] = 0;
-    hf[child * 4 + 1] = 0;
-    hf[child * 4 + 2] = 0;
-    hf[child * 4 + 3] = 100;
-    // binary16 1.0 = 0x3c00 -> min=1.0, max=1.0 -> ((0x3c00 << 16) | 0x3c00)
-    hierarchy[child * 4 + 19] = (0x3c00 << 16) | 0x3c00;
-    hierarchy[48 + child * 3] = 1; // non-0xffffffff leaf part marker
-    hierarchy[48 + child * 3 + 1] = 1 << 16;
+    const out = child * 16;
+    nodeFloats[out + 3] = 1.0;
+    nodeFloats[out + 7] = 0.01;
+    nodeFloats[out + 11] = 0.01;
+    nodeWords[out + 12] = MZDR_NODE_FLAG_LEAF;
+    nodeWords[out + 13] = child;
   }
 
   const totalClusters = clusterCountPerPage * 2;
-  const clusterLod = new Uint32Array(totalClusters * 5);
-  const clf = new Float32Array(clusterLod.buffer);
+  const clusterLodWords = new Uint32Array(totalClusters * 6);
+  const clusterLodFloats = new Float32Array(clusterLodWords.buffer);
   for (let c = 0; c < totalClusters; c++) {
-    clf[c * 5] = c;
-    clf[c * 5 + 1] = 0;
-    clf[c * 5 + 2] = 0;
-    clf[c * 5 + 3] = 50;
-    clusterLod[c * 5 + 4] = 0x3c00;
+    clusterLodFloats[c * 6] = c * 0.01;
+    clusterLodFloats[c * 6 + 3] = 0.5;
+    clusterLodFloats[c * 6 + 4] = 0.01;
   }
 
-  const makePageClusters = (pageIdx: number) =>
-    Array.from({ length: clusterCountPerPage }, (_, i) => ({
-      vertices: 32,
-      triangles: 16,
-      flags: pageIdx === 0 ? 2 : 0, // root starts as streamingLeaf
-      vertexBase: (pageIdx * clusterCountPerPage + i) * 32,
-      indexBase: (pageIdx * clusterCountPerPage + i) * 48,
-    }));
-
-  const locations0 = Array.from({ length: 1 }, () => 0);
   return {
-    format: 'native-lod-directory-v2',
-    engineCommit: 'test',
-    resource: 'synthetic-mesh',
-    hierarchy,
-    roots: [0],
-    rootReferences: [],
-    pageRanges: [0, 1],
-    pages: [
-      {
-        byteLength: 1024,
-        dependencies: [],
-        vertexBase: 0,
-        indexBase: 0,
-        vertexCount: clusterCountPerPage * 32,
-        triangleCount: clusterCountPerPage * 16,
-        clusters: makePageClusters(0),
-      },
-      {
-        byteLength: 1024,
-        dependencies: [0],
-        vertexBase: clusterCountPerPage * 32,
-        indexBase: clusterCountPerPage * 48,
-        vertexCount: clusterCountPerPage * 32,
-        triangleCount: clusterCountPerPage * 16,
-        clusters: makePageClusters(1),
-      },
-    ],
-    groups: [
-      {
-        pages: [0],
-        parts: [
-          {
-            page: 0,
-            firstCluster: 0,
-            numClusters: clusterCountPerPage,
-            leafCounter: 0,
-            locations: locations0,
-          },
-        ],
-        parents: [],
-      },
-      {
-        pages: [1],
-        parts: [
-          {
-            page: 1,
-            firstCluster: 0,
-            numClusters: clusterCountPerPage,
-            leafCounter: 0,
-            locations: [1],
-          },
-        ],
-        parents: [
-          {
-            group: 0,
-            part: 0,
-            clusters: [0],
-          },
-        ],
-      },
-    ],
-    vertexCount: totalClusters * 32,
-    indexCount: totalClusters * 48,
-    clusterLod,
+    meshIndex: 0,
+    nodeCount: 1,
+    rootCount: 1,
+    clusterCount: totalClusters,
+    localPageCount: 2,
+    groupCount: 2,
+    partCount: 2,
+    parentCount: 1,
+    groupPageLinkCount: 2,
+    locationCount: 2,
+    parentClusterCount: 1,
+    levelCount: 1,
+    nodeWords,
+    nodeFloats,
+    roots: Uint32Array.of(0),
+    clusterLodWords,
+    clusterLodFloats,
+    pageClusterOffsets: Uint32Array.of(0, clusterCountPerPage, totalClusters),
+    groups: Uint32Array.of(0, 1, 0, 1, 0, 0, 1, 1, 1, 1, 0, 1),
+    groupPageList: Uint32Array.of(0, 1),
+    parts: Uint32Array.of(
+      0,
+      0,
+      clusterCountPerPage,
+      0,
+      0,
+      1,
+      1,
+      0,
+      clusterCountPerPage,
+      0,
+      1,
+      1
+    ),
+    partLocations: Uint32Array.of(0, 1),
+    parents: Uint32Array.of(0, 0, 0, 1),
+    parentClusters: Uint32Array.of(0),
   };
 }
 
@@ -160,8 +123,8 @@ test('NaniteSceneTable manages resources, DAG residency, instances, transforms, 
   assert.ok(scene.requestBaseWord < scene.historyBank0BaseWord);
   assert.ok(scene.historyBank0BaseWord < scene.historyBank1BaseWord);
 
-  const dir = makeSyntheticV2Directory(2);
-  const res = scene.registerResource(dir);
+  const dir = makeSyntheticMznDirectory(2);
+  const res = scene.registerMznResource(dir);
   assert.equal(scene.resourceCount, 1);
 
   const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
@@ -295,51 +258,52 @@ test('NaniteSceneTable removes 64-page limit, merges staticScene, and marks non-
 
   // Build 70-page directory (> old 64-page cap) with 2 hierarchy levels: root node 0 -> internal child 1, non-monotonic error.
   const pageCount = 70;
-  const hierarchy = new Uint32Array(2 * 60);
-  const hf = new Float32Array(hierarchy.buffer);
-  // Root node 0 child 0 -> internal node 1 (range=0xffffffff, maxParentError=1.0 -> 0x3c00, sphere r=100 cm).
-  hf[3] = 100;
-  hierarchy[16 + 3] = (0x3c00 << 16) | 0x3c00;
-  hierarchy[32 + 3] = 1;
-  hierarchy[48] = 0xffffffff;
-  // Child node 1 child 0 -> leaf on page 69 (maxParentError=4.0 -> 0x4400 > parent's 1.0 -> STOP_DESCENT).
-  hf[60 + 3] = 50;
-  hierarchy[60 + 16 + 3] = (0x3c00 << 16) | 0x4400;
-  hierarchy[60 + 48] = 1;
-  hierarchy[60 + 48 + 1] = 1 << 16;
+  const nodeWords = new Uint32Array(2 * 4 * 16);
+  const nodeFloats = new Float32Array(nodeWords.buffer);
+  // Root node 0 child 0 -> internal node 1 (maxParentError=1.0, sphere r=1.0m).
+  nodeFloats[3] = 1.0;
+  nodeFloats[7] = 1.0;
+  nodeFloats[11] = 1.0;
+  nodeWords[12] = MZDR_NODE_FLAG_INTERNAL;
+  nodeWords[13] = 1;
+  // Child node 1 child 0 (loc 4) -> leaf on page 69 (maxParentError=4.0 > parent's 1.0 -> STOP_DESCENT).
+  const loc4 = 4 * 16;
+  nodeFloats[loc4 + 3] = 0.5;
+  nodeFloats[loc4 + 7] = 1.0;
+  nodeFloats[loc4 + 11] = 4.0;
+  nodeWords[loc4 + 12] = MZDR_NODE_FLAG_LEAF;
+  nodeWords[loc4 + 13] = 0;
 
-  const clusterLod = new Uint32Array(pageCount * 5);
-  const pages = Array.from({ length: pageCount }, (_, p) => ({
-    byteLength: 512,
-    dependencies: p === 0 ? [] : [0],
-    vertexBase: p * 16,
-    indexBase: p * 24,
-    vertexCount: 16,
-    triangleCount: 8,
-    clusters: [{ vertices: 16, triangles: 8, flags: p === 0 ? 2 : 0, vertexBase: 0, indexBase: 0 }],
-  }));
-  const largeDir: NativeLodDirectory = {
-    format: 'native-lod-directory-v2',
-    engineCommit: 'test',
-    resource: 'large-70-pages',
-    hierarchy,
-    roots: [0],
-    rootReferences: [],
-    pageRanges: [0, 1],
-    pages,
-    groups: [
-      {
-        pages: [0, 69],
-        parts: [{ page: 69, firstCluster: 0, numClusters: 1, leafCounter: 0, locations: [4] }],
-        parents: [],
-      },
-    ],
-    vertexCount: pageCount * 16,
-    indexCount: pageCount * 24,
-    clusterLod,
+  const clusterLodWords = new Uint32Array(pageCount * 6);
+  const pageClusterOffsets = Uint32Array.from({ length: pageCount + 1 }, (_, p) => p);
+  const largeDir: MznMeshDirectoryView = {
+    meshIndex: 0,
+    nodeCount: 2,
+    rootCount: 1,
+    clusterCount: pageCount,
+    localPageCount: pageCount,
+    groupCount: 1,
+    partCount: 1,
+    parentCount: 0,
+    groupPageLinkCount: 2,
+    locationCount: 1,
+    parentClusterCount: 0,
+    levelCount: 2,
+    nodeWords,
+    nodeFloats,
+    roots: Uint32Array.of(0),
+    clusterLodWords,
+    clusterLodFloats: new Float32Array(clusterLodWords.buffer),
+    pageClusterOffsets,
+    groups: Uint32Array.of(0, 2, 0, 1, 0, 0),
+    groupPageList: Uint32Array.of(0, 69),
+    parts: Uint32Array.of(69, 0, 1, 0, 0, 1),
+    partLocations: Uint32Array.of(4),
+    parents: new Uint32Array(0),
+    parentClusters: new Uint32Array(0),
   };
 
-  const res = scene.registerResource(largeDir);
+  const res = scene.registerMznResource(largeDir);
   assert.equal(res.pageCount, 70);
   assert.equal(scene.maxHierarchyDepth, 2);
 
@@ -366,16 +330,17 @@ test('NaniteSceneTable removes 64-page limit, merges staticScene, and marks non-
   assert.equal(scene.hasStopDescent, false);
 
   // Shared internal node (two parents pointing to child node 1) must throw explicit DAG error.
-  const dagHierarchy = new Uint32Array(hierarchy);
-  dagHierarchy[4] = 0;
-  dagHierarchy[7] = 100;
-  dagHierarchy[32 + 4 + 3] = 1;
-  dagHierarchy[48 + 3] = 0xffffffff;
+  const dagNodeWords = new Uint32Array(nodeWords);
+  const dagNodeFloats = new Float32Array(dagNodeWords.buffer);
+  dagNodeFloats[16 + 3] = 1.0;
+  dagNodeWords[16 + 12] = MZDR_NODE_FLAG_INTERNAL;
+  dagNodeWords[16 + 13] = 1;
   assert.throws(
     () =>
-      scene.registerResource({
+      scene.registerMznResource({
         ...largeDir,
-        hierarchy: dagHierarchy,
+        nodeWords: dagNodeWords,
+        nodeFloats: dagNodeFloats,
       }),
     /DAG/
   );
@@ -520,46 +485,42 @@ test('NaniteCullPipeline restores full traversal steps on spatialTransformRevisi
   if (typeof n.backend.device.queue.writeBuffer !== 'function') {
     (n.backend.device.queue as { writeBuffer: GPUQueue['writeBuffer'] }).writeBuffer = () => {};
   }
-  const hierarchy = new Uint32Array(60);
-  const hf = new Float32Array(hierarchy.buffer);
-  // Box center = (3000 cm, 4000 cm, 0) = (30m, 40m, 0), extent = (1000 cm, 0, 0) = (10m, 0, 0) -> maxX=40, maxY=40 => R=hypot(40,40)=56.57m
-  hf[16] = 3000;
-  hf[17] = 4000;
-  hf[18] = 0;
-  hf[32] = 1000;
-  hf[33] = 0;
-  hf[34] = 0;
-  hierarchy[48] = 1;
-  hierarchy[49] = 1 << 16;
-  const res = scene.registerResource({
-    format: 'native-lod-directory-v2',
-    engineCommit: 'test',
-    resource: 'bounds-check',
-    hierarchy,
-    roots: [0],
-    rootReferences: [],
-    pageRanges: [0, 1],
-    pages: [
-      {
-        byteLength: 256,
-        dependencies: [],
-        vertexBase: 0,
-        indexBase: 0,
-        vertexCount: 4,
-        triangleCount: 2,
-        clusters: [{ vertices: 4, triangles: 2, flags: 2, vertexBase: 0, indexBase: 0 }],
-      },
-    ],
-    groups: [
-      {
-        pages: [0],
-        parts: [{ page: 0, firstCluster: 0, numClusters: 1, leafCounter: 0, locations: [0] }],
-        parents: [],
-      },
-    ],
-    vertexCount: 4,
-    indexCount: 6,
-    clusterLod: new Uint32Array(5),
+  const nodeWords = new Uint32Array(4 * 16);
+  const nodeFloats = new Float32Array(nodeWords.buffer);
+  // Box center = (30m, 40m, 0), extent = (10m, 0, 0) -> maxX=40, maxY=40 => R=hypot(40,40)=56.57m
+  nodeFloats[4] = 30;
+  nodeFloats[5] = 40;
+  nodeFloats[6] = 0;
+  nodeFloats[8] = 10;
+  nodeFloats[9] = 0;
+  nodeFloats[10] = 0;
+  nodeWords[12] = MZDR_NODE_FLAG_LEAF;
+  const clusterLodWords = new Uint32Array(6);
+  const res = scene.registerMznResource({
+    meshIndex: 0,
+    nodeCount: 1,
+    rootCount: 1,
+    clusterCount: 1,
+    localPageCount: 1,
+    groupCount: 1,
+    partCount: 1,
+    parentCount: 0,
+    groupPageLinkCount: 1,
+    locationCount: 1,
+    parentClusterCount: 0,
+    levelCount: 1,
+    nodeWords,
+    nodeFloats,
+    roots: Uint32Array.of(0),
+    clusterLodWords,
+    clusterLodFloats: new Float32Array(clusterLodWords.buffer),
+    pageClusterOffsets: Uint32Array.of(0, 1),
+    groups: Uint32Array.of(0, 1, 0, 1, 0, 0),
+    groupPageList: Uint32Array.of(0),
+    parts: Uint32Array.of(0, 0, 1, 0, 0, 1),
+    partLocations: Uint32Array.of(0),
+    parents: new Uint32Array(0),
+    parentClusters: new Uint32Array(0),
   });
   const localR = scene.getResourceLocalMaxRadius(res);
   assert.ok(
@@ -693,30 +654,36 @@ test('NaniteCullPipeline adaptive step watermark shrinks cleanly and restores on
 
   // Build a 6-level linear hierarchy (nodes 0 -> 1 -> 2 -> 3 -> 4 -> 5, leaf parts at node 5 children 0 & 1 = locs 20 & 21).
   const levelCount = 6;
-  const hierarchy = new Uint32Array(levelCount * 60);
-  const hf = new Float32Array(hierarchy.buffer);
+  const nodeWords = new Uint32Array(levelCount * 4 * 16);
+  const nodeFloats = new Float32Array(nodeWords.buffer);
   for (let lv = 0; lv < levelCount; lv++) {
-    const base = lv * 60;
-    hf[base + 3] = 100 / (1 << lv);
-    hierarchy[base + 19] = (0x3c00 << 16) | 0x3c00;
     if (lv < levelCount - 1) {
-      hierarchy[base + 32 + 3] = lv + 1;
-      hierarchy[base + 48] = 0xffffffff;
+      const out = lv * 4 * 16;
+      nodeFloats[out + 3] = 1.0 / (1 << lv);
+      nodeFloats[out + 7] = 0.01;
+      nodeFloats[out + 11] = 0.01;
+      nodeWords[out + 12] = MZDR_NODE_FLAG_INTERNAL;
+      nodeWords[out + 13] = lv + 1;
     } else {
       for (let child = 0; child < 2; child++) {
-        hf[base + child * 4 + 3] = 100 / (1 << lv);
-        hierarchy[base + child * 4 + 19] = (0x3c00 << 16) | 0x3c00;
-        hierarchy[base + 48 + child * 3] = 1;
-        hierarchy[base + 48 + child * 3 + 1] = 1 << 16;
+        const out = (lv * 4 + child) * 16;
+        nodeFloats[out + 3] = 1.0 / (1 << lv);
+        nodeFloats[out + 7] = 0.01;
+        nodeFloats[out + 11] = 0.01;
+        nodeWords[out + 12] = MZDR_NODE_FLAG_LEAF;
+        nodeWords[out + 13] = child;
       }
     }
   }
-  const baseDir = makeSyntheticV2Directory(1);
-  const deepGroups = baseDir.groups.map((g, gi) => ({
-    ...g,
-    parts: g.parts.map((p) => ({ ...p, locations: [20 + gi] })),
-  }));
-  const res = scene.registerResource({ ...baseDir, groups: deepGroups, hierarchy });
+  const baseDir = makeSyntheticMznDirectory(1);
+  const res = scene.registerMznResource({
+    ...baseDir,
+    nodeCount: levelCount,
+    levelCount,
+    nodeWords,
+    nodeFloats,
+    partLocations: Uint32Array.of(20, 21),
+  });
   assert.equal(scene.maxHierarchyDepth, 6);
   scene.addInstance(res, { modelMatrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] });
 
@@ -886,39 +853,38 @@ test('NaniteFeedback 3-slot ring pipelines while mapAsync pends and decodes 4096
   }) as GPUDevice['createBuffer'];
 
   const scene = NaniteSceneTable.create(n.backend, { maxBanks: 2 });
-  const hierarchy = new Uint32Array(60);
-  const hf = new Float32Array(hierarchy.buffer);
-  hf[3] = 20;
-  hierarchy[19] = (0x3c00 << 16) | 0x3c00;
-  hierarchy[48] = 1;
-  hierarchy[49] = 1 << 16;
-  const res = scene.registerResource({
-    format: 'native-lod-directory-v2',
-    engineCommit: 'test',
-    resource: 'prio-hash-test',
-    hierarchy,
-    roots: [0],
-    rootReferences: [],
-    pageRanges: [0, 1],
-    pages: Array.from({ length: 4 }, (_, p) => ({
-      byteLength: 256,
-      dependencies: p === 0 ? [] : [0],
-      vertexBase: p * 8,
-      indexBase: p * 12,
-      vertexCount: 8,
-      triangleCount: 4,
-      clusters: [{ vertices: 8, triangles: 4, flags: p === 0 ? 2 : 0, vertexBase: 0, indexBase: 0 }],
-    })),
-    groups: [
-      {
-        pages: [0, 1, 2, 3],
-        parts: [{ page: 0, firstCluster: 0, numClusters: 1, leafCounter: 0, locations: [0] }],
-        parents: [],
-      },
-    ],
-    vertexCount: 32,
-    indexCount: 48,
-    clusterLod: new Uint32Array(20),
+  const nodeWords = new Uint32Array(4 * 16);
+  const nodeFloats = new Float32Array(nodeWords.buffer);
+  nodeFloats[3] = 0.2;
+  nodeFloats[7] = 0.01;
+  nodeFloats[11] = 0.01;
+  nodeWords[12] = MZDR_NODE_FLAG_LEAF;
+  const clusterLodWords = new Uint32Array(4 * 6);
+  const res = scene.registerMznResource({
+    meshIndex: 0,
+    nodeCount: 1,
+    rootCount: 1,
+    clusterCount: 4,
+    localPageCount: 4,
+    groupCount: 1,
+    partCount: 1,
+    parentCount: 0,
+    groupPageLinkCount: 4,
+    locationCount: 1,
+    parentClusterCount: 0,
+    levelCount: 1,
+    nodeWords,
+    nodeFloats,
+    roots: Uint32Array.of(0),
+    clusterLodWords,
+    clusterLodFloats: new Float32Array(clusterLodWords.buffer),
+    pageClusterOffsets: Uint32Array.of(0, 1, 2, 3, 4),
+    groups: Uint32Array.of(0, 4, 0, 1, 0, 0),
+    groupPageList: Uint32Array.of(0, 1, 2, 3),
+    parts: Uint32Array.of(0, 0, 1, 0, 0, 1),
+    partLocations: Uint32Array.of(0),
+    parents: new Uint32Array(0),
+    parentClusters: new Uint32Array(0),
   });
   const inst = scene.addInstance(res, { modelMatrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] });
   scene.flush(n.backend.device.createCommandEncoder());
@@ -996,7 +962,7 @@ test('NaniteSceneTable Plan A geomHalf and Plan B nodeCentroidBounds pack conser
   });
   t.after(n.close);
   const scene = NaniteSceneTable.create(n.backend, { maxBanks: 1 });
-  const res = scene.registerResource(makeSyntheticV2Directory(2));
+  const res = scene.registerMznResource(makeSyntheticMznDirectory(2));
 
   // Plan A: write geomMaxFeatHalf into ResourceRecord free words 22..23
   scene.setResourceExplodeGeomHalf(res, 1.25, 2.5, 3.75);
@@ -1030,7 +996,7 @@ test('NaniteSceneTable dynamic node bounds allocates, grows transactionally, act
   const initialBindRev = scene.bindingRevision;
 
   // Register 20 resources so total child slots exceed the initial 64-slot dynNodeBounds capacity.
-  const resources = Array.from({ length: 20 }, () => scene.registerResource(makeSyntheticV2Directory(2)));
+  const resources = Array.from({ length: 20 }, () => scene.registerMznResource(makeSyntheticMznDirectory(2)));
   const slots = resources.map((r) => scene.allocateResourceDynNodeBounds(r));
   assert.equal(slots[0], 0);
   // Idempotent reallocation returns the exact same slot offset.
@@ -1113,7 +1079,7 @@ test('NaniteSceneTable tolerates float32 rotation rounding while still rejecting
   t.after(n.close);
 
   const scene = NaniteSceneTable.create(n.backend, { maxBanks: 1 });
-  const res = scene.registerResource(makeSyntheticV2Directory(1));
+  const res = scene.registerMznResource(makeSyntheticMznDirectory(1));
 
   // Simulate float32-serialized 37-degree rotation matrix (orthogonality dot ~5e-7, as found in glTF/MZTT tiles).
   const c = Math.fround(Math.cos(0.64577));
@@ -1169,7 +1135,7 @@ test('GrowableWordBuffer and NaniteSceneTable defer superseded buffer releases u
 
   // 2. NaniteSceneTable flush transaction keeps superseded GrowableWordBuffer backings alive across settle(false).
   const scene = NaniteSceneTable.create(n.backend, { maxBanks: 1 });
-  const res = scene.registerResource(makeSyntheticV2Directory(1));
+  const res = scene.registerMznResource(makeSyntheticMznDirectory(1));
   const baselineBackings = n.stats().backingCount;
 
   // Exceed INITIAL_INSTANCE_SLOTS (256) and INITIAL_TRANSFORM_SLOTS (64) to trigger GrowableWordBuffer growths.

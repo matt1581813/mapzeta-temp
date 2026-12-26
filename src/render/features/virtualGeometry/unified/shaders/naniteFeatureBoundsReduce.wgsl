@@ -84,7 +84,7 @@ fn reduceFeatureBounds(@builtin(global_invocation_id) gid: vec3u) {
   // Both mode 1 (per-triangle) and mode 2 (per-vertex via provoking first vertex tri.x) decode exact
   // triangle vertices to match Raster / VisRaster / VisResolve / Pick / Outline attribution bit-for-bit.
   for (var t = 0u; t < triCount; t++) {
-    let tri = decodeStripTriangle(stripBase, triCount, t);
+    let tri = decodeClusterTriangle(hdr0, stripBase, triCount, t);
     let localId = decodeClusterFeatureId(rec.featureMeta, rec.featureDataByteOffset, t, tri.x);
     if (localId < rp.info.y) {
       let p0 = readLocalPosition(rec.chunkWordOffset, hdr0, tri.x);

@@ -2,18 +2,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Matrix4 } from '@cesium/core';
 import type { SceneDepthSnapshot } from '../../../src/render/pipeline/contracts/SceneDepth.js';
-import type { NativeGeometryData } from '../../../src/shared/nanite/NativeGeometry.js';
-import {
-  NaniteSceneTable,
-  buildBootstrapRootDirectory,
-  computeQuantizedClusterBoxes,
-} from '../../../src/render/features/virtualGeometry/unified/NaniteSceneTable.js';
+import { MZDR_NODE_FLAG_LEAF, type MznMeshDirectoryView } from '../../../src/shared/nanite/MznFormat.js';
+import { NaniteSceneTable } from '../../../src/render/features/virtualGeometry/unified/NaniteSceneTable.js';
 import { NaniteVisibilityState } from '../../../src/render/features/virtualGeometry/unified/NaniteVisibilityState.js';
 import { NanitePagePool } from '../../../src/render/features/virtualGeometry/unified/NanitePagePool.js';
 import { NaniteCullPipeline } from '../../../src/render/features/virtualGeometry/unified/NaniteCullPipeline.js';
 import { NaniteFeatureStylePool } from '../../../src/render/features/virtualGeometry/unified/NaniteFeatureStylePool.js';
 import { NaniteVisibilityPass } from '../../../src/render/features/virtualGeometry/unified/NaniteVisibilityPass.js';
 import hzbSampleCode from '../../../src/render/features/virtualGeometry/unified/shaders/naniteHzbSample.wgsl';
+import explodeBoundsCode from '../../../src/render/features/virtualGeometry/unified/shaders/common/naniteExplodeBounds.wgsl';
 import {
   computeHzbPyramidPlan,
   computeNodeCullGroupCount,
@@ -289,131 +286,47 @@ test('computeNodeCullGroupCount and computeNodeCullSplit cover every root index 
   }
 });
 
-test('computeQuantizedClusterBoxes and buildBootstrapRootDirectory convert bootstrap geometry for NaniteSceneTable', async (t) => {
-  const params = new Uint32Array(3 * 64);
-  // Cluster 0: renderable, 10-bit coords at origin (10, 20, 30) scale exp2(-2)*0.01 = 0.0025m.
-  params[0] = 32;
-  params[1] = 16;
-  params[14] = 10;
-  params[15] = 20;
-  params[16] = 30;
-  params[17] = 10;
-  params[18] = 8;
-  params[19] = 6;
-  params[20] = 2;
-  params[23] = 0;
-  params[24] = 0;
-  // Cluster 1: non-renderable dependency cluster (firstIndex = 0xffffffff), forceF32 bit width 24.
-  params[64] = 16;
-  params[65] = 8;
-  params[64 + 17] = 24;
-  params[64 + 18] = 24;
-  params[64 + 19] = 24;
-  params[64 + 23] = 32;
-  params[64 + 24] = 0xffffffff;
-  // Cluster 2: renderable, zero-span point cluster.
-  params[128] = 4;
-  params[129] = 2;
-  params[128 + 14] = 0;
-  params[128 + 15] = 0;
-  params[128 + 16] = 0;
-  params[128 + 17] = 0;
-  params[128 + 18] = 0;
-  params[128 + 19] = 0;
-  params[128 + 20] = 0;
-  params[128 + 23] = 48;
-  params[128 + 24] = 48;
-
-  const data: NativeGeometryData = {
-    source: new ArrayBuffer(64),
-    parameters: params,
-    vertexCount: 52,
-    triangleCount: 26,
-    clusterCount: 3,
-    referenceCount: 0,
-    pageCount: 1,
-  };
-
-  const boxes = computeQuantizedClusterBoxes(data);
-  assert.equal(boxes.length, 24);
-  assert.ok(boxes[0]! < 10 * 0.0025);
-  assert.ok(boxes[4]! > (10 + 1023) * 0.0025);
-  // Sentinel for fallback cluster 1 without clusterLod.
-  assert.ok(boxes[8]! > boxes[12]!);
-
-  const dir = buildBootstrapRootDirectory(data, 'boot-0', boxes)!;
-  assert.ok(dir !== undefined);
-  assert.equal(dir.format, 'native-lod-directory-v2');
-  assert.equal(dir.roots.length, 1);
-  assert.equal(dir.hierarchy[19], 0x00007c00);
-  // Part 0 covers cluster 0 (valid quantized AABB -> Misc0.xyz/Misc1.xyz populated in cm).
-  const dirF = new Float32Array(Uint32Array.from(dir.hierarchy).buffer);
-  assert.ok(Math.abs(dirF[16]! - (boxes[0]! + boxes[4]!) * 0.5 * 100) < 1e-3);
-  assert.ok(dirF[32]! > 0);
-  // Part 1 covers cluster 2 at zero-span origin (0,0,0), Misc0/Misc1 remain finite >= 0.
-  assert.equal(dirF[20], 0);
-  assert.ok(dirF[36]! >= 0);
-  assert.equal(dir.groups[0]!.parts.length, 2); // dependency cluster 1 splits runs
-
-  // Sentinel cluster box -> Misc1.x must be -1.
-  const sentBoxes = new Float32Array(8);
-  sentBoxes[0] = 1;
-  sentBoxes[4] = -1;
-  const sentDir = buildBootstrapRootDirectory(
-    { ...data, parameters: params.subarray(0, 64), clusterCount: 1, vertexCount: 32, triangleCount: 16 },
-    'boot-sentinel',
-    sentBoxes
-  )!;
-  const sentF = new Float32Array(Uint32Array.from(sentDir.hierarchy).buffer);
-  assert.equal(sentF[32], -1);
-
-  const floatLodWords = new Uint32Array(15);
-  const floatLodView = new Float32Array(floatLodWords.buffer);
-  // Page cluster 1 (the forceF32 dependency cluster at index 1) encodes cm-unit float32 bits: (150, -225, 375, r=50) cm => (1.5, -2.25, 3.75, r=0.5) m.
-  floatLodView[5] = 150;
-  floatLodView[6] = -225;
-  floatLodView[7] = 375;
-  floatLodView[8] = 50;
-  const dirWithFloats = { ...dir, clusterLod: floatLodWords };
-  const boxesFromLod = computeQuantizedClusterBoxes(data, dirWithFloats, 0);
-  assert.ok(Math.abs(boxesFromLod[8]! - 1.0) < 1e-4);
-  assert.ok(Math.abs(boxesFromLod[9]! - -2.75) < 1e-4);
-  assert.ok(Math.abs(boxesFromLod[10]! - 3.25) < 1e-4);
-  assert.ok(Math.abs(boxesFromLod[12]! - 2.0) < 1e-4);
-  assert.ok(Math.abs(boxesFromLod[13]! - -1.75) < 1e-4);
-  assert.ok(Math.abs(boxesFromLod[14]! - 4.25) < 1e-4);
-  assert.equal(boxesFromLod[11], 1);
-
-  const { backend } = await createTableFixtureBackend(t);
-  const table = NaniteSceneTable.create(backend, { maxBanks: 2 });
-  const res = table.registerResource(dir);
-  assert.equal(res.clusterCount, 3);
-  table.destroy();
-});
-
 test('NaniteSceneTable tracks blend, activeInstanceRevision, and 3-slice transform growth', async (t) => {
   const { backend, queueWrites, dummyEncoder } = await createTableFixtureBackend(t);
   const table = NaniteSceneTable.create(backend, { maxBanks: 2 });
 
-  const params = new Uint32Array(64);
-  params[0] = 8;
-  params[1] = 4;
-  params[17] = 4;
-  params[18] = 4;
-  params[19] = 4;
-  params[24] = 0;
-  const data: NativeGeometryData = {
-    source: new ArrayBuffer(32),
-    parameters: params,
-    vertexCount: 8,
-    triangleCount: 4,
+  const nodeWords = new Uint32Array(4 * 16);
+  const nodeFloats = new Float32Array(nodeWords.buffer);
+  nodeFloats[3] = 1.0;
+  nodeFloats[7] = 0.01;
+  nodeFloats[11] = 0.01;
+  nodeWords[12] = MZDR_NODE_FLAG_LEAF;
+  const clusterLodWords = new Uint32Array(6);
+  const clusterLodFloats = new Float32Array(clusterLodWords.buffer);
+  clusterLodFloats[3] = 0.5;
+  clusterLodFloats[4] = 0.01;
+  const dir: MznMeshDirectoryView = {
+    meshIndex: 0,
+    nodeCount: 1,
+    rootCount: 1,
     clusterCount: 1,
-    referenceCount: 0,
-    pageCount: 1,
+    localPageCount: 1,
+    groupCount: 1,
+    partCount: 1,
+    parentCount: 0,
+    groupPageLinkCount: 1,
+    locationCount: 1,
+    parentClusterCount: 0,
+    levelCount: 1,
+    nodeWords,
+    nodeFloats,
+    roots: Uint32Array.of(0),
+    clusterLodWords,
+    clusterLodFloats,
+    pageClusterOffsets: Uint32Array.of(0, 1),
+    groups: Uint32Array.of(0, 1, 0, 1, 0, 0),
+    groupPageList: Uint32Array.of(0),
+    parts: Uint32Array.of(0, 0, 1, 0, 0, 1),
+    partLocations: Uint32Array.of(0),
+    parents: new Uint32Array(0),
+    parentClusters: new Uint32Array(0),
   };
-  const boxes = computeQuantizedClusterBoxes(data);
-  const dir = buildBootstrapRootDirectory(data, 'mesh', boxes)!;
-  const res = table.registerResource(dir);
+  const res = table.registerMznResource(dir);
 
   assert.equal(table.activeInstanceRevision, 0);
   for (let i = 0; i < 70; i++) {
@@ -524,41 +437,41 @@ test('NaniteVisibilityPass tracks depth resizes, RenderBundles, 3-bank batching,
   assert.equal(destroyedTextures, 1);
   assert.equal(vis.activeBatchCount, 1);
 
-  const hierarchy = new Uint32Array(60);
-  const hf = new Float32Array(hierarchy.buffer);
-  hf[3] = 50;
-  hierarchy[19] = (0x3c00 << 16) | 0x3c00;
-  hierarchy[48] = 1;
-  hierarchy[49] = 1 << 16;
-  const res = scene.registerResource({
-    format: 'native-lod-directory-v2',
-    engineCommit: 'test',
-    resource: 'vis-test-res',
-    hierarchy,
-    roots: [0],
-    rootReferences: [],
-    pageRanges: [0, 1],
-    pages: [
-      {
-        byteLength: 256,
-        dependencies: [],
-        vertexBase: 0,
-        indexBase: 0,
-        vertexCount: 16,
-        triangleCount: 8,
-        clusters: [{ vertices: 16, triangles: 8, flags: 2, vertexBase: 0, indexBase: 0 }],
-      },
-    ],
-    groups: [
-      {
-        pages: [0],
-        parts: [{ page: 0, firstCluster: 0, numClusters: 1, leafCounter: 0, locations: [0] }],
-        parents: [],
-      },
-    ],
-    vertexCount: 16,
-    indexCount: 24,
-    clusterLod: Uint32Array.from([0, 0, 0, 10, 0x3c00]),
+  const nodeWords = new Uint32Array(4 * 16);
+  const nodeFloats = new Float32Array(nodeWords.buffer);
+  nodeFloats[3] = 0.5;
+  nodeFloats[7] = 0.01;
+  nodeFloats[11] = 0.01;
+  nodeWords[12] = MZDR_NODE_FLAG_LEAF;
+  const clusterLodWords = new Uint32Array(6);
+  const clusterLodFloats = new Float32Array(clusterLodWords.buffer);
+  clusterLodFloats[3] = 0.1;
+  clusterLodFloats[4] = 0.01;
+  const res = scene.registerMznResource({
+    meshIndex: 0,
+    nodeCount: 1,
+    rootCount: 1,
+    clusterCount: 1,
+    localPageCount: 1,
+    groupCount: 1,
+    partCount: 1,
+    parentCount: 0,
+    groupPageLinkCount: 1,
+    locationCount: 1,
+    parentClusterCount: 0,
+    levelCount: 1,
+    nodeWords,
+    nodeFloats,
+    roots: Uint32Array.of(0),
+    clusterLodWords,
+    clusterLodFloats,
+    pageClusterOffsets: Uint32Array.of(0, 1),
+    groups: Uint32Array.of(0, 1, 0, 1, 0, 0),
+    groupPageList: Uint32Array.of(0),
+    parts: Uint32Array.of(0, 0, 1, 0, 0, 1),
+    partLocations: Uint32Array.of(0),
+    parents: new Uint32Array(0),
+    parentClusters: new Uint32Array(0),
   });
   scene.addInstance(res, { modelMatrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] });
 
@@ -634,25 +547,46 @@ test('NaniteVisibilityPass tracks depth resizes, RenderBundles, 3-bank batching,
 });
 
 test('naniteHzbSample avoids clamped uvMin/uvMax initializers and skips off-viewport Post-Pass border occlusion (P2-1)', async (t) => {
+  const combinedHzbCode = `${hzbSampleCode}\n${explodeBoundsCode}`;
   assert.equal(
-    hzbSampleCode.includes('var uvMin = vec2f(1.0);'),
+    combinedHzbCode.includes('var uvMin = vec2f(1.0);'),
     false,
     'uvMin must not clamp off-screen >1.0 coordinates down to 1.0'
   );
   assert.equal(
-    hzbSampleCode.includes('var uvMax = vec2f(0.0);'),
+    combinedHzbCode.includes('var uvMax = vec2f(0.0);'),
     false,
     'uvMax must not clamp off-screen <0.0 coordinates up to 0.0'
   );
-  const minMatches = hzbSampleCode.match(/var uvMin = vec2f\(1e30\);/g) ?? [];
-  const maxMatches = hzbSampleCode.match(/var uvMax = vec2f\(-1e30\);/g) ?? [];
-  const guardMatches = hzbSampleCode.match(/return vec2u\(select\(0u, 1u, checkViewport\), 0u\);/g) ?? [];
-  assert.equal(minMatches.length, 2, 'both standard and exploded HZB helpers must use unclamped uvMin');
-  assert.equal(maxMatches.length, 2, 'both standard and exploded HZB helpers must use unclamped uvMax');
   assert.equal(
-    guardMatches.length,
-    2,
-    'both HZB helpers must early-out without border texel occlusion when rect misses [0, 1]^2'
+    (hzbSampleCode.match(/var uvMin = vec2f\(1e30\);/g) ?? []).length,
+    1,
+    'standard HZB helper must use unclamped uvMin'
+  );
+  assert.equal(
+    (explodeBoundsCode.match(/var uvMin = vec2f\(1e30\);/g) ?? []).length,
+    1,
+    'exploded HZB helper must use unclamped uvMin'
+  );
+  assert.equal(
+    (hzbSampleCode.match(/var uvMax = vec2f\(-1e30\);/g) ?? []).length,
+    1,
+    'standard HZB helper must use unclamped uvMax'
+  );
+  assert.equal(
+    (explodeBoundsCode.match(/var uvMax = vec2f\(-1e30\);/g) ?? []).length,
+    1,
+    'exploded HZB helper must use unclamped uvMax'
+  );
+  assert.equal(
+    (hzbSampleCode.match(/return vec2u\(select\(0u, 1u, checkViewport\), 0u\);/g) ?? []).length,
+    1,
+    'standard HZB helper must early-out without border texel occlusion when rect misses [0, 1]^2'
+  );
+  assert.equal(
+    (explodeBoundsCode.match(/return vec2u\(select\(0u, 1u, checkViewport\), 0u\);/g) ?? []).length,
+    1,
+    'exploded HZB helper must early-out without border texel occlusion when rect misses [0, 1]^2'
   );
 
   const n = await createNativeGeometryBackingFixture({

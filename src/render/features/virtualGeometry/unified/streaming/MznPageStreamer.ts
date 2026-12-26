@@ -26,11 +26,15 @@ import type { MznFetchPagesResult } from '../../../../../shared/nanite/MznProtoc
 import type { NanitePagePool, NanitePoolPageOwner, ResidentPageHandle } from '../NanitePagePool.js';
 import type { NaniteResourceHandle, NaniteSceneTable } from '../NaniteSceneTable.js';
 
-const MAX_INFLIGHT_BATCHES = 12;
-const MAX_PAGES_PER_BATCH = 16;
+const MAX_INFLIGHT_BATCHES = 18;
+const MAX_PAGES_PER_BATCH = 24;
 const MAX_INSTALL_PAGES_PER_FRAME = 16;
 const MAX_INSTALL_GPU_BYTES_PER_FRAME = 3 * 1024 * 1024;
 const MAX_INSTALL_TIME_MS_PER_FRAME = 3.5;
+const BURST_INSTALL_THRESHOLD_PAGES = 32;
+const BURST_INSTALL_PAGES_PER_FRAME = 32;
+const BURST_INSTALL_GPU_BYTES_PER_FRAME = 6 * 1024 * 1024;
+const BURST_INSTALL_TIME_MS_PER_FRAME = 5.5;
 const EVICT_SUPPRESS_MS = 250;
 const INITIAL_PIN_GRACE_FRAMES = 4;
 const MAX_RECENT_TRANSFERS = 24;
@@ -141,6 +145,18 @@ interface ActiveBatch {
   readonly startedAt: number;
 }
 
+interface QueuedBatch {
+  readonly assetId: string;
+  readonly items: readonly {
+    readonly entry: StreamedMznMeshEntry;
+    readonly localPage: number;
+    readonly globalPageId: number;
+  }[];
+  readonly coalesceTargetBytes: number;
+  readonly maxPriority: number;
+  readonly assetWaveRank: number;
+}
+
 export class MznPageStreamer {
   private readonly _uniqueEntries = new Set<StreamedMznMeshEntry>();
   private readonly _entriesByInstance = new Map<number, StreamedMznMeshEntry>();
@@ -150,7 +166,9 @@ export class MznPageStreamer {
     { readonly entry: StreamedMznMeshEntry; readonly localPage: number }
   >();
   private readonly _activeBatches = new Set<ActiveBatch>();
+  private _queuedBatches: QueuedBatch[] = [];
   private readonly _pendingInstalls: PendingInstallItem[] = [];
+  private readonly _pendingInitialUnpins = new Set<ResidentDetailPage>();
   private _nextPageKey = 1;
   private _paused = false;
   private _coalesceOverrideBytes: number | undefined;
@@ -210,7 +228,9 @@ export class MznPageStreamer {
    */
   evictAllDetailPages(): number {
     this._cancelAllInflight();
+    this._queuedBatches.length = 0;
     this._pendingInstalls.length = 0;
+    this._pendingInitialUnpins.clear();
     let evicted = 0;
     for (const entry of this._uniqueEntries) {
       entry.pendingInstallLocalPages.clear();
@@ -323,13 +343,43 @@ export class MznPageStreamer {
     }
   }
 
-  /** Apply one completed GPU feedback epoch: refresh LRU touches, release expired initial pins, schedule misses. */
+  /**
+   * Release initial-pin grace locks whose GPU submission serial has retired, even when no new
+   * GPU feedback readback fires (e.g. stationary camera after a streaming burst settles).
+   */
+  releaseExpiredInitialPins(completedSubmissionSerial: number): number {
+    if (this._destroyed || this._host.isClosed() || this._pendingInitialUnpins.size === 0) {
+      return 0;
+    }
+    const pool = this._host.pool;
+    let released = 0;
+    for (const detail of Array.from(this._pendingInitialUnpins)) {
+      if (detail.initialPinUntilSerial > 0 && completedSubmissionSerial < detail.initialPinUntilSerial) {
+        continue;
+      }
+      this._pendingInitialUnpins.delete(detail);
+      detail.initialPinUntilSerial = 0;
+      if (pool.isPageAlive(detail.handle)) {
+        pool.touchPage(detail.handle);
+        if (detail.handle.pinCount > 0) {
+          pool.unpinPage(detail.handle);
+          released++;
+        }
+      }
+    }
+    return released;
+  }
+
+  /** Apply one completed GPU feedback epoch: advance pool epoch, refresh LRU touches, release expired initial pins, schedule misses. */
   applyFeedback(submissionSerial: number): void {
     if (this._destroyed || this._host.isClosed()) {
       return;
     }
     this._lastDemandSerial = submissionSerial;
     const pool = this._host.pool;
+    if (this._uniqueEntries.size > 0) {
+      pool.advanceEpoch();
+    }
 
     for (const entry of this._uniqueEntries) {
       if (entry.destroyed) {
@@ -343,17 +393,10 @@ export class MznPageStreamer {
         if (isActive && pool.isPageAlive(detail.handle)) {
           pool.touchPage(detail.handle);
         }
-        if (detail.initialPinUntilSerial > 0 && submissionSerial >= detail.initialPinUntilSerial) {
-          detail.initialPinUntilSerial = 0;
-          if (pool.isPageAlive(detail.handle)) {
-            pool.touchPage(detail.handle);
-            if (detail.handle.pinCount > 0) {
-              pool.unpinPage(detail.handle);
-            }
-          }
-        }
       }
     }
+
+    this.releaseExpiredInitialPins(submissionSerial);
 
     if (!this._paused) {
       this._scheduleBatches();
@@ -371,25 +414,29 @@ export class MznPageStreamer {
    * Frame-budgeted GPU installation of Resource-Worker-prepacked `MZN v1` pages.
    * Called once per frame from `NaniteUnifiedRuntime.prepareFrame()` to keep frame times smooth.
    */
-  drainPendingInstalls(
-    maxPages = MAX_INSTALL_PAGES_PER_FRAME,
-    maxGpuBytes = MAX_INSTALL_GPU_BYTES_PER_FRAME
-  ): number {
+  drainPendingInstalls(maxPages?: number, maxGpuBytes?: number): number {
     if (this._destroyed || this._host.isClosed() || this._pendingInstalls.length === 0) {
       return 0;
     }
+    const burst = this._pendingInstalls.length >= BURST_INSTALL_THRESHOLD_PAGES;
+    const effectiveMaxPages =
+      maxPages ?? (burst ? BURST_INSTALL_PAGES_PER_FRAME : MAX_INSTALL_PAGES_PER_FRAME);
+    const effectiveMaxBytes =
+      maxGpuBytes ?? (burst ? BURST_INSTALL_GPU_BYTES_PER_FRAME : MAX_INSTALL_GPU_BYTES_PER_FRAME);
+    const effectiveMaxMs = burst ? BURST_INSTALL_TIME_MS_PER_FRAME : MAX_INSTALL_TIME_MS_PER_FRAME;
     const pool = this._host.pool;
     const tStart = performance.now();
-    let installed = 0;
+    let processed = 0;
+    let published = 0;
     let uploadedBytes = 0;
 
-    while (this._pendingInstalls.length > 0 && installed < maxPages) {
-      if (installed > 0 && performance.now() - tStart >= MAX_INSTALL_TIME_MS_PER_FRAME) {
+    while (this._pendingInstalls.length > 0 && processed < effectiveMaxPages) {
+      if (processed > 0 && performance.now() - tStart >= effectiveMaxMs) {
         break;
       }
       const next = this._pendingInstalls[0]!;
       const pageGpuBytes = next.page.chunkCount * 16 * 1024;
-      if (installed > 0 && uploadedBytes + pageGpuBytes > maxGpuBytes) {
+      if (processed > 0 && uploadedBytes + pageGpuBytes > effectiveMaxBytes) {
         break;
       }
       this._pendingInstalls.shift();
@@ -410,6 +457,8 @@ export class MznPageStreamer {
         entry.evictedUntilMs.set(localPage, performance.now() + EVICT_SUPPRESS_MS);
         continue;
       }
+      processed++;
+      uploadedBytes += pageGpuBytes;
 
       const commitInstalledPage = (): void => {
         const detail: ResidentDetailPage = {
@@ -423,6 +472,7 @@ export class MznPageStreamer {
           initialPinUntilSerial: this._host.nextSubmissionSerial() + INITIAL_PIN_GRACE_FRAMES,
         };
         entry.residentPages.set(localPage, detail);
+        this._pendingInitialUnpins.add(detail);
         this._pageKeyToOwner.set(pageKey, { entry, localPage });
         this._host.scene.setPageResidency(entry.resource, localPage, handle.clusterSlots);
         this._host.recordPickSlots(localPage, handle.clusterSlots);
@@ -489,19 +539,14 @@ export class MznPageStreamer {
         );
       } else {
         commitInstalledPage();
-        installed++;
-      }
-
-      uploadedBytes += pageGpuBytes;
-      if (installed === 0 && uploadedBytes >= maxGpuBytes) {
-        break;
+        published++;
       }
     }
 
-    if (installed > 0) {
+    if (published > 0) {
       this._host.markReselectAndFeedback();
     }
-    return installed;
+    return processed;
   }
 
   inspectDiagnostics(visMode: NaniteGeometryVisMode, wireframe: boolean): NaniteGeometryStreamDiagnostics {
@@ -628,7 +673,9 @@ export class MznPageStreamer {
     }
     this._destroyed = true;
     this._cancelAllInflight();
+    this._queuedBatches.length = 0;
     this._pendingInstalls.length = 0;
+    this._pendingInitialUnpins.clear();
     for (const entry of Array.from(this._uniqueEntries)) {
       this._unregisterMesh(entry);
     }
@@ -640,7 +687,7 @@ export class MznPageStreamer {
   }
 
   private _scheduleBatches(): void {
-    if (this._destroyed || this._paused || this._activeBatches.size >= MAX_INFLIGHT_BATCHES) {
+    if (this._destroyed || this._paused) {
       return;
     }
     const nowMs = performance.now();
@@ -691,11 +738,11 @@ export class MznPageStreamer {
       }
     }
 
+    // Build per-asset priority-ordered batches, then interleave globally across all assets by
+    // GPU screen-space projected priority (breaking ties round-robin by per-asset wave rank) so
+    // early-mounted assets never starve later assets under the global inflight cap.
+    const nextQueue: QueuedBatch[] = [];
     for (const [assetId, list] of candidatesByAsset) {
-      if (this._activeBatches.size >= MAX_INFLIGHT_BATCHES) {
-        break;
-      }
-      // Prioritize highest screen-space priority first, then spatial pack locality for Range coalescing.
       list.sort((a, b) =>
         b.priority !== a.priority
           ? b.priority - a.priority
@@ -705,11 +752,52 @@ export class MznPageStreamer {
       );
 
       let cursor = 0;
-      while (cursor < list.length && this._activeBatches.size < MAX_INFLIGHT_BATCHES) {
+      let waveRank = 0;
+      while (cursor < list.length) {
         const slice = list.slice(cursor, cursor + MAX_PAGES_PER_BATCH);
         cursor += slice.length;
         const coalesceTarget = this._coalesceOverrideBytes ?? slice[0]!.entry.coalesceTargetBytes;
-        this._dispatchBatch(assetId, slice, coalesceTarget);
+        nextQueue.push({
+          assetId,
+          items: slice,
+          coalesceTargetBytes: coalesceTarget,
+          maxPriority: slice[0]!.priority,
+          assetWaveRank: waveRank++,
+        });
+      }
+    }
+
+    nextQueue.sort((a, b) =>
+      b.maxPriority !== a.maxPriority ? b.maxPriority - a.maxPriority : a.assetWaveRank - b.assetWaveRank
+    );
+    this._queuedBatches = nextQueue;
+    this._dispatchFromQueue();
+  }
+
+  private _dispatchFromQueue(): void {
+    if (this._destroyed || this._paused) {
+      return;
+    }
+    const nowMs = performance.now();
+    while (this._activeBatches.size < MAX_INFLIGHT_BATCHES && this._queuedBatches.length > 0) {
+      const batch = this._queuedBatches.shift()!;
+      const liveItems = batch.items.filter((it) => {
+        if (it.entry.destroyed) {
+          return false;
+        }
+        if (
+          it.entry.residentPages.has(it.localPage) ||
+          it.entry.inflightLocalPages.has(it.localPage) ||
+          it.entry.pendingInstallLocalPages.has(it.localPage) ||
+          it.entry.bindingLocalPages.has(it.localPage)
+        ) {
+          return false;
+        }
+        const suppressUntil = it.entry.evictedUntilMs.get(it.localPage);
+        return suppressUntil === undefined || nowMs >= suppressUntil;
+      });
+      if (liveItems.length > 0) {
+        this._dispatchBatch(batch.assetId, liveItems, batch.coalesceTargetBytes);
       }
     }
   }
@@ -790,6 +878,11 @@ export class MznPageStreamer {
       )
       .finally(() => {
         this._activeBatches.delete(batch);
+        // Immediately refill freed inflight slot from remaining queued batches without waiting
+        // for the next GPU NaniteFeedback readback epoch.
+        if (!this._destroyed && !this._paused && this._queuedBatches.length > 0) {
+          this._dispatchFromQueue();
+        }
       });
   }
 
@@ -808,6 +901,7 @@ export class MznPageStreamer {
       return;
     }
     entry.residentPages.delete(localPage);
+    this._pendingInitialUnpins.delete(detail);
     entry.evictedUntilMs.set(localPage, performance.now() + EVICT_SUPPRESS_MS);
     this._host.clearPickSlots(detail.handle.clusterSlots);
     if (!this._host.isClosed()) {
@@ -824,6 +918,7 @@ export class MznPageStreamer {
     releaseInPool: boolean
   ): void {
     entry.residentPages.delete(detail.localPageIndex);
+    this._pendingInitialUnpins.delete(detail);
     this._pageKeyToOwner.delete(detail.pageKey);
     this._host.clearPickSlots(detail.handle.clusterSlots);
     if (!this._host.isClosed()) {

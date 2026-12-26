@@ -114,7 +114,7 @@ export interface BlobCacheBinding {
     ticket: BlobCacheTicket,
     ttlMs: number,
     signal?: AbortSignal
-  ): void;
+  ): 'stored' | 'busy' | 'dropped';
 }
 const identifiers = new Set(['applicationId', 'partitionId']);
 const registrationFields = new Set([
@@ -417,18 +417,22 @@ export class ResourceBlobCache {
           return { hit: false, bytes: undefined, ticket: undefined, ttlMs: 0 };
         }
       },
-      storeCachedModelBlock(_model, _blockId, bytes, ticket, ttlMs, signal) {
+      storeCachedModelBlock(_model, _blockId, bytes, ticket, ttlMs, signal): 'stored' | 'busy' | 'dropped' {
         if (
           owner._closed ||
           owner._partitionBlocked ||
           owner._blockedSources.has(sourceId) ||
           ttlMs <= 0 ||
           bytes.byteLength === 0 ||
-          bytes.byteLength > owner._maximumPendingWriteBytes ||
+          bytes.byteLength > owner._maximumPendingWriteBytes
+        ) {
+          return 'dropped';
+        }
+        if (
           owner._writes.size >= owner._maximumPendingWrites ||
           owner._pendingWriteBytes + bytes.byteLength > owner._maximumPendingWriteBytes
         ) {
-          return;
+          return 'busy';
         }
         const now = Date.now();
         const blob = new Blob([bytes as unknown as BlobPart]);
@@ -456,6 +460,7 @@ export class ResourceBlobCache {
           owner._writes.delete(write);
           owner._pendingWriteBytes -= bytes.byteLength;
         });
+        return 'stored';
       },
       /** True when this borrowed payload came from persistent cache rather than HTTP. */
       isCacheHit(blob: Blob | ArrayBuffer): boolean {

@@ -19,11 +19,6 @@ import type { BlobCacheTicket } from '../../../../shared/data/CacheData.js';
 import {
   MZN_PACK_INLINE_ROOT,
   MZDR_CLUSTER_META_FULL_LEAF,
-  MZRT_FLAG_BODY_ZSTD,
-  MZRT_HEADER_BYTES,
-  MZRT_MAGIC,
-  MZRT_MAX_BYTES,
-  MZRT_VERSION,
   parseMznRootBin,
   readMznManifest,
   type MznManifest,
@@ -38,14 +33,31 @@ import type {
   MznStreamRequest,
   MznStreamResult,
 } from '../../../../shared/nanite/MznProtocol.js';
-import { decodeBoundedZstd } from '../../../codecs/zstd/boundedZstd.js';
-import { decodeAndPrepackMzpgPage } from './decodeMzpg.js';
+import { decodeAndPrepackMzpgPage, expandMzrtRootBuffer } from './decodeMzpg.js';
+import { MznDecodePool, type MznDecodePageInput } from './MznDecodePool.js';
+export { expandMzrtRootBuffer };
 
 const MAX_RAM_LRU_BYTES = 24 * 1024 * 1024;
 const COALESCE_MAX_GAP_BYTES = 16 * 1024;
 const COALESCE_HARD_CAP_BYTES = 384 * 1024;
 const MAX_FULL_FALLBACK_200_BYTES = 512 * 1024;
 const DEFAULT_COALESCE_TARGET_BYTES = 256 * 1024;
+const CACHE_WRITE_IDLE_MS = 60;
+const CACHE_WRITE_CHUNK_SIZE = 64;
+const CACHE_WRITE_CHUNK_INTERVAL_MS = 8;
+const CACHE_WRITE_BUSY_RETRY_MS = 16;
+const CACHE_WRITE_MAX_BYTES = 96 * 1024 * 1024;
+const CACHE_WRITE_MAX_ENTRIES = 4096;
+
+interface DeferredCacheWrite {
+  readonly assetId: string;
+  readonly binding: BlobCacheBinding;
+  readonly model: ModelCacheIdentity;
+  readonly blockId: string;
+  readonly bytes: Uint8Array<ArrayBuffer>;
+  readonly ticket: BlobCacheTicket;
+  readonly ttlMs: number;
+}
 
 interface RamPageEntry {
   readonly key: string;
@@ -112,66 +124,71 @@ function clampCoalesceTarget(value: number | undefined, fallback: number): numbe
   return Math.min(COALESCE_HARD_CAP_BYTES, Math.max(64 * 1024, Math.floor(target)));
 }
 
-/** Expand a Zstd-framed `MZRT` root body (`MZRT_FLAG_BODY_ZSTD`) into its canonical uncompressed layout. */
-export async function expandMzrtRootBuffer(
-  wireBuffer: ArrayBuffer,
-  signal: AbortSignal
-): Promise<ArrayBuffer> {
-  if (wireBuffer.byteLength < MZRT_HEADER_BYTES) {
-    throw new RangeError(`Invalid MZRT wire buffer size: ${wireBuffer.byteLength}.`);
+function awaitPromiseWithAbort(promise: Promise<void>, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
   }
-  const hdr = new Uint32Array(wireBuffer, 0, 16);
-  if (hdr[0] !== MZRT_MAGIC || hdr[1] !== MZRT_VERSION) {
-    throw new RangeError('Invalid MZRT header magic or version.');
-  }
-  const flags = hdr[3]!;
-  if ((flags & MZRT_FLAG_BODY_ZSTD) === 0) {
-    return wireBuffer;
-  }
-  const uncompressedTotal = hdr[2]!;
-  if (
-    uncompressedTotal < MZRT_HEADER_BYTES ||
-    uncompressedTotal > MZRT_MAX_BYTES ||
-    uncompressedTotal % 16 !== 0
-  ) {
-    throw new RangeError(`Invalid compressed MZRT uncompressed totalBytes: ${uncompressedTotal}.`);
-  }
-  if (wireBuffer.byteLength < MZRT_HEADER_BYTES + 4) {
-    throw new RangeError('Truncated compressed MZRT body length prefix.');
-  }
-  const compressedLen = new DataView(wireBuffer, MZRT_HEADER_BYTES, 4).getUint32(0, true);
-  if (MZRT_HEADER_BYTES + 4 + compressedLen > wireBuffer.byteLength) {
-    throw new RangeError(
-      `Compressed MZRT frame (${compressedLen} B) exceeds wire buffer (${wireBuffer.byteLength} B).`
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const onAbort = (): void => {
+      if (!settled) {
+        settled = true;
+        reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+      }
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      () => {
+        if (!settled) {
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        }
+      },
+      () => {
+        if (!settled) {
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        }
+      }
     );
-  }
-  const expectedBodyLen = uncompressedTotal - MZRT_HEADER_BYTES;
-  const decompressedBody = await decodeBoundedZstd(
-    new Uint8Array(wireBuffer, MZRT_HEADER_BYTES + 4, compressedLen),
-    {
-      expectedByteLength: expectedBodyLen,
-      maxByteLength: MZRT_MAX_BYTES,
-      signal,
-    }
-  );
-  signal.throwIfAborted();
-  const out = new ArrayBuffer(uncompressedTotal);
-  const outBytes = new Uint8Array(out);
-  outBytes.set(new Uint8Array(wireBuffer, 0, MZRT_HEADER_BYTES), 0);
-  outBytes.set(decompressedBody, MZRT_HEADER_BYTES);
-  const outHdr = new Uint32Array(out, 0, 16);
-  outHdr[3] = (flags & ~MZRT_FLAG_BODY_ZSTD) >>> 0;
-  return out;
+  });
 }
 
 export class MznAssetStore {
   private readonly _assets = new Map<string, OpenedMznAsset>();
   private readonly _ramLru = new Map<string, RamPageEntry>();
+  private readonly _decodePool = new MznDecodePool();
+  private readonly _pendingCacheWrites: DeferredCacheWrite[] = [];
+  private _pendingCacheWriteBytes = 0;
+  private _cacheFlushTimer: ReturnType<typeof setTimeout> | undefined;
+  private _activeFetchCount = 0;
   private _ramLruBytes = 0;
   private _nextAssetSeq = 1;
   private _openDecodeTail: Promise<void> = Promise.resolve();
+  private _releaseChannel: MessageChannel | undefined;
+  private readonly _pendingDecodeReleases: (() => void)[] = [];
 
   clear(): void {
+    this._flushAllCacheWritesNow();
+    if (this._cacheFlushTimer !== undefined) {
+      clearTimeout(this._cacheFlushTimer);
+      this._cacheFlushTimer = undefined;
+    }
+    this._pendingCacheWrites.length = 0;
+    this._pendingCacheWriteBytes = 0;
+    if (this._releaseChannel !== undefined) {
+      const pending = this._pendingDecodeReleases.splice(0);
+      for (const fn of pending) {
+        fn();
+      }
+      this._releaseChannel.port1.onmessage = null;
+      this._releaseChannel.port1.close();
+      this._releaseChannel.port2.close();
+      this._releaseChannel = undefined;
+    }
+    this._decodePool.destroy();
     this._assets.clear();
     this._ramLru.clear();
     this._ramLruBytes = 0;
@@ -376,6 +393,143 @@ export class MznAssetStore {
     return this._closeAsset(request.assetId);
   }
 
+  private _enqueueCacheWrite(item: DeferredCacheWrite): void {
+    if (
+      item.ttlMs <= 0 ||
+      item.bytes.byteLength === 0 ||
+      this._pendingCacheWrites.length >= CACHE_WRITE_MAX_ENTRIES ||
+      this._pendingCacheWriteBytes + item.bytes.byteLength > CACHE_WRITE_MAX_BYTES
+    ) {
+      return;
+    }
+    this._pendingCacheWrites.push(item);
+    this._pendingCacheWriteBytes += item.bytes.byteLength;
+    this._scheduleCacheWriteFlush(CACHE_WRITE_IDLE_MS);
+  }
+
+  private _scheduleCacheWriteFlush(delayMs: number): void {
+    if (this._pendingCacheWrites.length === 0) {
+      return;
+    }
+    if (this._cacheFlushTimer !== undefined) {
+      clearTimeout(this._cacheFlushTimer);
+    }
+    this._cacheFlushTimer = setTimeout(() => {
+      this._cacheFlushTimer = undefined;
+      this._drainCacheWriteChunk();
+    }, delayMs);
+  }
+
+  private _drainCacheWriteChunk(): void {
+    if (this._pendingCacheWrites.length === 0) {
+      return;
+    }
+    // Defer OPFS/IDB write transactions while active page fetches are streaming so exclusive
+    // storage locks never stall in-flight cache reads or batch scheduling.
+    if (this._activeFetchCount > 0 && this._pendingCacheWriteBytes < CACHE_WRITE_MAX_BYTES * 0.75) {
+      this._scheduleCacheWriteFlush(CACHE_WRITE_IDLE_MS);
+      return;
+    }
+    const count = Math.min(CACHE_WRITE_CHUNK_SIZE, this._pendingCacheWrites.length);
+    let busy = false;
+    for (let i = 0; i < count; i++) {
+      const item = this._pendingCacheWrites[0]!;
+      const outcome = item.binding.storeCachedModelBlock(
+        item.model,
+        item.blockId,
+        item.bytes,
+        item.ticket,
+        item.ttlMs
+      );
+      if (outcome === 'busy') {
+        busy = true;
+        break;
+      }
+      this._pendingCacheWrites.shift();
+      this._pendingCacheWriteBytes = Math.max(0, this._pendingCacheWriteBytes - item.bytes.byteLength);
+    }
+    if (this._pendingCacheWrites.length > 0) {
+      this._scheduleCacheWriteFlush(busy ? CACHE_WRITE_BUSY_RETRY_MS : CACHE_WRITE_CHUNK_INTERVAL_MS);
+    }
+  }
+
+  private _flushCacheWritesForAsset(assetId: string): void {
+    if (this._pendingCacheWrites.length === 0) {
+      return;
+    }
+    let writeIdx = 0;
+    let anyBusy = false;
+    for (let i = 0; i < this._pendingCacheWrites.length; i++) {
+      const item = this._pendingCacheWrites[i]!;
+      if (item.assetId === assetId && !anyBusy) {
+        const outcome = item.binding.storeCachedModelBlock(
+          item.model,
+          item.blockId,
+          item.bytes,
+          item.ticket,
+          item.ttlMs
+        );
+        if (outcome === 'busy') {
+          anyBusy = true;
+          this._pendingCacheWrites[writeIdx++] = item;
+        } else {
+          this._pendingCacheWriteBytes = Math.max(0, this._pendingCacheWriteBytes - item.bytes.byteLength);
+        }
+      } else {
+        this._pendingCacheWrites[writeIdx++] = item;
+      }
+    }
+    this._pendingCacheWrites.length = writeIdx;
+    if (anyBusy && this._pendingCacheWrites.length > 0) {
+      this._scheduleCacheWriteFlush(CACHE_WRITE_BUSY_RETRY_MS);
+    }
+  }
+
+  private _flushAllCacheWritesNow(): void {
+    let writeIdx = 0;
+    for (let i = 0; i < this._pendingCacheWrites.length; i++) {
+      const item = this._pendingCacheWrites[i]!;
+      const outcome = item.binding.storeCachedModelBlock(
+        item.model,
+        item.blockId,
+        item.bytes,
+        item.ticket,
+        item.ttlMs
+      );
+      if (outcome === 'busy') {
+        this._pendingCacheWrites[writeIdx++] = item;
+      } else {
+        this._pendingCacheWriteBytes = Math.max(0, this._pendingCacheWriteBytes - item.bytes.byteLength);
+      }
+    }
+    this._pendingCacheWrites.length = writeIdx;
+  }
+
+  /**
+   * Yield one unthrottled macrotask via MessageChannel (avoids >=1000 ms background-tab
+   * clamping of `setTimeout(..., 0)` while still letting posted MessagePort replies flush).
+   */
+  private _scheduleDecodeRelease(release: () => void): void {
+    if (typeof MessageChannel !== 'function') {
+      queueMicrotask(release);
+      return;
+    }
+    if (this._releaseChannel === undefined) {
+      const channel = new MessageChannel();
+      const port1 = channel.port1 as MessagePort & { unref?: () => void };
+      const port2 = channel.port2 as MessagePort & { unref?: () => void };
+      port1.unref?.();
+      port2.unref?.();
+      channel.port1.onmessage = () => {
+        const next = this._pendingDecodeReleases.shift();
+        next?.();
+      };
+      this._releaseChannel = channel;
+    }
+    this._pendingDecodeReleases.push(release);
+    this._releaseChannel.port2.postMessage(0);
+  }
+
   private _getRamPage(key: string): Uint8Array<ArrayBuffer> | undefined {
     const hit = this._ramLru.get(key);
     if (hit === undefined) {
@@ -455,6 +609,7 @@ export class MznAssetStore {
       }
     }
 
+    let deferredRootWrite: Omit<DeferredCacheWrite, 'assetId'> | undefined;
     if (rootBuffer === undefined) {
       const rootResp = await fetch(rootUrl, { signal });
       if (!rootResp.ok) {
@@ -468,33 +623,42 @@ export class MznAssetStore {
         rootTicket !== undefined &&
         rootTtlMs > 0
       ) {
-        cacheBinding.storeCachedModelBlock(
-          cacheModel,
-          'root.bin',
-          new Uint8Array(rootBuffer.slice(0)),
-          rootTicket,
-          rootTtlMs,
-          signal
-        );
+        deferredRootWrite = {
+          binding: cacheBinding,
+          model: cacheModel,
+          blockId: 'root.bin',
+          bytes: new Uint8Array(rootBuffer.slice(0)),
+          ticket: rootTicket,
+          ttlMs: rootTtlMs,
+        };
       }
     }
 
-    // Serialize ONLY the synchronous CPU decode/pre-pack section per asset (after parallel network/OPFS I/O)
-    // so the earliest arriving section posts its ready root immediately to Scene Worker (overlapping GlassOit
-    // compilation and pipelined GPU mounting with subsequent sections' Zstd decode).
+    // Serialize ONLY the synchronous CPU root decode per asset (after parallel network/OPFS I/O)
+    // so the earliest arriving section posts its ready root immediately to Scene Worker (overlapping
+    // WebGPU pipeline compilation with subsequent sections' Zstd + Page 0 decode) without spawning
+    // nested decode workers during the critical startup pipeline compile window.
     const prevDecode = this._openDecodeTail;
     let releaseDecode!: () => void;
     this._openDecodeTail = new Promise<void>((resolve) => {
       releaseDecode = resolve;
     });
-    await prevDecode;
+    try {
+      await awaitPromiseWithAbort(prevDecode, signal);
+    } catch (error) {
+      // Aborted while waiting: hand off tail release strictly after prevDecode settles
+      // so subsequent waiters never overlap with the active predecessor.
+      void prevDecode.then(releaseDecode, releaseDecode);
+      throw error;
+    }
     try {
       signal.throwIfAborted();
       const wireRootBytes = rootBuffer.byteLength;
       rootBuffer = await expandMzrtRootBuffer(rootBuffer, signal);
-      const parsed: ParsedMznRoot = parseMznRootBin(rootBuffer, !rootFromCache);
+      // Skip hot-path JS CRC-32 over uncompressed root bodies (HTTP + Zstd framing guard integrity).
+      const parsed: ParsedMznRoot = parseMznRootBin(rootBuffer, false);
 
-      // Decode and pre-pack every mesh's always-resident Page 0 right inside Resource Worker!
+      // Decode and pre-pack every mesh's always-resident Page 0 zero-copy inline on Resource Worker.
       const rootPageEntries = parsed.pageDirectory.filter(
         (p) => p.localPageIndex === 0 && p.packIndex === MZN_PACK_INLINE_ROOT
       );
@@ -510,9 +674,9 @@ export class MznAssetStore {
           entry.compressedBytes
         );
         if (retainInlinePages) {
-          const copy = new Uint8Array(new ArrayBuffer(entry.compressedBytes));
-          copy.set(pageSlice);
-          rootInlinePages.set(entry.globalPageId, copy);
+          const retainedCopy = new Uint8Array(new ArrayBuffer(entry.compressedBytes));
+          retainedCopy.set(pageSlice);
+          rootInlinePages.set(entry.globalPageId, retainedCopy);
         }
         rootPages[i] = await decodeAndPrepackMzpgPage(
           pageSlice,
@@ -521,11 +685,11 @@ export class MznAssetStore {
             meshIndex: entry.meshIndex,
             localPageIndex: 0,
             fromCache: rootFromCache,
+            verifyCrc: false,
           },
           signal
         );
       }
-      signal.throwIfAborted();
 
       const meshExtraction: MeshExtractionMeta[] = parsed.meshes.map((mesh, meshIndex) => {
         const dir = parsed.directories[meshIndex]!;
@@ -572,6 +736,15 @@ export class MznAssetStore {
         defaultCoalesceBytes,
       });
 
+      if (deferredRootWrite !== undefined) {
+        this._enqueueCacheWrite({ assetId, ...deferredRootWrite });
+      }
+
+      // Warm up nested decode workers asynchronously once the earliest root asset is ready to ship
+      // to Scene Worker, so WASM compilation overlaps WebGPU pipeline setup and all detail page
+      // batches from batch #1 onward decode in parallel across CPU cores.
+      this._decodePool.warmup();
+
       return {
         action: 'openAsset',
         assetId,
@@ -583,9 +756,9 @@ export class MznAssetStore {
         rootFromCache,
       };
     } finally {
-      // Yield one macrotask before releasing the next queued asset's CPU decode so the MessagePort reply
-      // for the just-completed asset flushes to Scene Worker immediately without event-loop starvation.
-      setTimeout(releaseDecode, 0);
+      // Yield one unthrottled macrotask before releasing the next queued asset's CPU decode so the
+      // MessagePort reply for the just-completed asset flushes immediately without background timer clamping.
+      this._scheduleDecodeRelease(releaseDecode);
     }
   }
 
@@ -618,188 +791,236 @@ export class MznAssetStore {
       uniqueEntries.push(entry);
     }
 
-    const decodedTasks: Promise<MznPrepackedPage>[] = [];
-    const misses: MissPageItem[] = [];
-    let cacheHitBytes = 0;
-    let networkBytes = 0;
-    let httpRequests = 0;
-    let coalescedRequests = 0;
+    this._activeFetchCount++;
+    try {
+      const decodeGroupPromises: Promise<MznPrepackedPage[]>[] = [];
+      const cacheHitInputs: MznDecodePageInput[] = [];
+      const misses: MissPageItem[] = [];
+      let cacheHitBytes = 0;
+      let networkBytes = 0;
+      let httpRequests = 0;
+      let coalescedRequests = 0;
 
-    // 1. RAM LRU + OPFS per-page cache-first check (strictly keyed by canonical logical page ID).
-    await Promise.all(
-      uniqueEntries.map(async (entry) => {
-        const blockId = `p:${entry.globalPageId}`;
-        const ramKey = `${asset.assetId}/${blockId}`;
-        const ramHit = this._getRamPage(ramKey);
-        if (ramHit !== undefined) {
-          cacheHitBytes += ramHit.byteLength;
-          decodedTasks.push(
-            decodeAndPrepackMzpgPage(
-              ramHit,
-              {
+      // 1. RAM LRU + OPFS per-page cache-first check (strictly keyed by canonical logical page ID).
+      const ramHitIndices = new Set<number>();
+      await Promise.all(
+        uniqueEntries.map(async (entry) => {
+          const blockId = `p:${entry.globalPageId}`;
+          const ramKey = `${asset.assetId}/${blockId}`;
+          const ramHit = this._getRamPage(ramKey);
+          if (ramHit !== undefined) {
+            cacheHitBytes += ramHit.byteLength;
+            ramHitIndices.add(cacheHitInputs.length);
+            cacheHitInputs.push({
+              wireBytes: ramHit,
+              globalPageId: entry.globalPageId,
+              meshIndex: entry.meshIndex,
+              localPageIndex: entry.localPageIndex,
+              fromCache: true,
+              verifyCrc: false,
+            });
+            return;
+          }
+
+          let ticket: BlobCacheTicket | undefined;
+          let ttlMs = 0;
+          if (asset.cacheBinding !== undefined && asset.cacheModel !== undefined) {
+            const opfsHit = await asset.cacheBinding.readCachedModelBlock(
+              asset.cacheModel,
+              blockId,
+              entry.compressedBytes
+            );
+            signal.throwIfAborted();
+            if (opfsHit.hit && opfsHit.bytes !== undefined) {
+              const view = new Uint8Array(opfsHit.bytes);
+              cacheHitBytes += view.byteLength;
+              const ramCopy = new Uint8Array(new ArrayBuffer(view.byteLength));
+              ramCopy.set(view);
+              this._putRamPage(ramKey, ramCopy);
+              cacheHitInputs.push({
+                wireBytes: view,
                 globalPageId: entry.globalPageId,
                 meshIndex: entry.meshIndex,
                 localPageIndex: entry.localPageIndex,
                 fromCache: true,
-              },
-              signal
-            )
-          );
-          return;
-        }
-
-        let ticket: BlobCacheTicket | undefined;
-        let ttlMs = 0;
-        if (asset.cacheBinding !== undefined && asset.cacheModel !== undefined) {
-          const opfsHit = await asset.cacheBinding.readCachedModelBlock(
-            asset.cacheModel,
-            blockId,
-            entry.compressedBytes
-          );
-          signal.throwIfAborted();
-          if (opfsHit.hit && opfsHit.bytes !== undefined) {
-            const view = new Uint8Array(opfsHit.bytes);
-            cacheHitBytes += view.byteLength;
-            this._putRamPage(ramKey, view);
-            decodedTasks.push(
-              decodeAndPrepackMzpgPage(
-                view,
-                {
-                  globalPageId: entry.globalPageId,
-                  meshIndex: entry.meshIndex,
-                  localPageIndex: entry.localPageIndex,
-                  fromCache: true,
-                },
-                signal
-              )
-            );
-            return;
-          }
-          ticket = opfsHit.ticket;
-          ttlMs = opfsHit.ttlMs;
-        }
-
-        misses.push({ entry, blockId, ramKey, ticket, ttlMs });
-      })
-    );
-    signal.throwIfAborted();
-
-    // 2. Coalesce ONLY cache misses within the same pack (gap <= 16 KiB, span <= coalesceTarget).
-    if (misses.length > 0) {
-      misses.sort((a, b) =>
-        a.entry.packIndex !== b.entry.packIndex
-          ? a.entry.packIndex - b.entry.packIndex
-          : a.entry.byteOffset - b.entry.byteOffset
-      );
-
-      const spans: CoalescedSpan[] = [];
-      for (const item of misses) {
-        const e = item.entry;
-        const pStart = e.byteOffset;
-        const pEnd = e.byteOffset + e.compressedBytes - 1;
-        const packLen = asset.packByteLengths[e.packIndex] ?? 0;
-        const isWholeFile =
-          asset.manifest.streaming.packMode === 'discrete' || (pStart === 0 && e.compressedBytes === packLen);
-
-        const prev = spans.length > 0 ? spans[spans.length - 1] : undefined;
-        if (
-          prev !== undefined &&
-          !isWholeFile &&
-          !prev.isWholeFile &&
-          prev.packIndex === e.packIndex &&
-          pStart >= prev.endByte + 1 &&
-          pStart - (prev.endByte + 1) <= COALESCE_MAX_GAP_BYTES &&
-          pEnd - prev.startByte + 1 <= coalesceTarget
-        ) {
-          (prev as { endByte: number }).endByte = pEnd;
-          prev.items.push(item);
-        } else {
-          spans.push({
-            packIndex: e.packIndex,
-            startByte: pStart,
-            endByte: pEnd,
-            isWholeFile,
-            items: [item],
-          });
-        }
-      }
-
-      // 3. Execute HTTP fetches (strict 206 guard for Range spans).
-      await Promise.all(
-        spans.map(async (span) => {
-          signal.throwIfAborted();
-          const url = asset.packUrls[span.packIndex]!;
-          const packLen = asset.packByteLengths[span.packIndex] ?? 0;
-          httpRequests++;
-          if (span.items.length > 1) {
-            coalescedRequests++;
-          }
-
-          const spanBytes = await this._fetchSpanBytes(
-            url,
-            packLen,
-            span.startByte,
-            span.endByte,
-            span.isWholeFile,
-            signal
-          );
-          signal.throwIfAborted();
-          networkBytes += spanBytes.byteLength;
-
-          // 4. Split back into individual logical pages, cache per-page, and pre-pack for GPU.
-          for (const item of span.items) {
-            const relStart = item.entry.byteOffset - span.startByte;
-            const len = item.entry.compressedBytes;
-            const ownedCopy = new Uint8Array(new ArrayBuffer(len));
-            ownedCopy.set(spanBytes.subarray(relStart, relStart + len));
-
-            this._putRamPage(item.ramKey, ownedCopy);
-            if (
-              asset.cacheBinding !== undefined &&
-              asset.cacheModel !== undefined &&
-              item.ticket !== undefined &&
-              item.ttlMs > 0
-            ) {
-              asset.cacheBinding.storeCachedModelBlock(
-                asset.cacheModel,
-                item.blockId,
-                ownedCopy,
-                item.ticket,
-                item.ttlMs,
-                signal
-              );
+                verifyCrc: false,
+              });
+              return;
             }
-
-            decodedTasks.push(
-              decodeAndPrepackMzpgPage(
-                ownedCopy,
-                {
-                  globalPageId: item.entry.globalPageId,
-                  meshIndex: item.entry.meshIndex,
-                  localPageIndex: item.entry.localPageIndex,
-                  fromCache: false,
-                },
-                signal
-              )
-            );
+            ticket = opfsHit.ticket;
+            ttlMs = opfsHit.ttlMs;
           }
+
+          misses.push({ entry, blockId, ramKey, ticket, ttlMs });
         })
       );
-    }
+      signal.throwIfAborted();
 
-    const pages = await Promise.all(decodedTasks);
-    return {
-      action: 'fetchPages',
-      assetId: asset.assetId,
-      pages,
-      networkBytes,
-      cacheHitBytes,
-      httpRequests,
-      coalescedRequests,
-    };
+      // Dispatch cache-hit decodes across the decode worker pool immediately while misses fetch over HTTP.
+      // Check worker readiness synchronously right before dispatch so RAM LRU buffers can never be detached.
+      if (cacheHitInputs.length > 0) {
+        if (this._decodePool.hasReadyWorkers && ramHitIndices.size > 0) {
+          for (const idx of ramHitIndices) {
+            const item = cacheHitInputs[idx]!;
+            const copy = new Uint8Array(new ArrayBuffer(item.wireBytes.byteLength));
+            copy.set(item.wireBytes);
+            cacheHitInputs[idx] = { ...item, wireBytes: copy };
+          }
+        }
+        decodeGroupPromises.push(this._decodePool.decodeBatch(cacheHitInputs, signal));
+      }
+
+      // 2. Coalesce ONLY cache misses within the same pack (gap <= 16 KiB, span <= coalesceTarget).
+      if (misses.length > 0) {
+        misses.sort((a, b) =>
+          a.entry.packIndex !== b.entry.packIndex
+            ? a.entry.packIndex - b.entry.packIndex
+            : a.entry.byteOffset - b.entry.byteOffset
+        );
+
+        const spans: CoalescedSpan[] = [];
+        for (const item of misses) {
+          const e = item.entry;
+          const pStart = e.byteOffset;
+          const pEnd = e.byteOffset + e.compressedBytes - 1;
+          const packLen = asset.packByteLengths[e.packIndex] ?? 0;
+          const isWholeFile =
+            asset.manifest.streaming.packMode === 'discrete' ||
+            (pStart === 0 && e.compressedBytes === packLen);
+
+          const prev = spans.length > 0 ? spans[spans.length - 1] : undefined;
+          if (
+            prev !== undefined &&
+            !isWholeFile &&
+            !prev.isWholeFile &&
+            prev.packIndex === e.packIndex &&
+            pStart >= prev.endByte + 1 &&
+            pStart - (prev.endByte + 1) <= COALESCE_MAX_GAP_BYTES &&
+            pEnd - prev.startByte + 1 <= coalesceTarget
+          ) {
+            (prev as { endByte: number }).endByte = pEnd;
+            prev.items.push(item);
+          } else {
+            spans.push({
+              packIndex: e.packIndex,
+              startByte: pStart,
+              endByte: pEnd,
+              isWholeFile,
+              items: [item],
+            });
+          }
+        }
+
+        // 3. Execute HTTP fetches (strict 206 guard) and pipeline each arriving span straight into the decode pool.
+        await Promise.all(
+          spans.map(async (span) => {
+            signal.throwIfAborted();
+            const url = asset.packUrls[span.packIndex]!;
+            const packLen = asset.packByteLengths[span.packIndex] ?? 0;
+            httpRequests++;
+            if (span.items.length > 1) {
+              coalescedRequests++;
+            }
+
+            const spanBytes = await this._fetchSpanBytes(
+              url,
+              packLen,
+              span.startByte,
+              span.endByte,
+              span.isWholeFile,
+              signal
+            );
+            signal.throwIfAborted();
+            networkBytes += spanBytes.byteLength;
+
+            // 4. Split back into individual logical pages, store in RAM LRU + deferred OPFS queue, and decode.
+            // Reuse spanBytes directly for single-page spans and skip decodeCopy when decoding inline (read-only).
+            const willTransferSpan = this._decodePool.hasReadyWorkers;
+            const spanDecodeInputs: MznDecodePageInput[] = new Array(span.items.length);
+            for (let i = 0; i < span.items.length; i++) {
+              const item = span.items[i]!;
+              const relStart = item.entry.byteOffset - span.startByte;
+              const len = item.entry.compressedBytes;
+              let cacheCopy: Uint8Array<ArrayBuffer>;
+              if (
+                span.items.length === 1 &&
+                relStart === 0 &&
+                len === spanBytes.byteLength &&
+                spanBytes.byteOffset === 0 &&
+                spanBytes.buffer.byteLength === len
+              ) {
+                cacheCopy = spanBytes;
+              } else {
+                cacheCopy = new Uint8Array(new ArrayBuffer(len));
+                cacheCopy.set(spanBytes.subarray(relStart, relStart + len));
+              }
+
+              let wireBytes: Uint8Array<ArrayBuffer>;
+              if (willTransferSpan) {
+                wireBytes = new Uint8Array(new ArrayBuffer(len));
+                wireBytes.set(cacheCopy);
+              } else {
+                wireBytes = cacheCopy;
+              }
+
+              this._putRamPage(item.ramKey, cacheCopy);
+              if (
+                asset.cacheBinding !== undefined &&
+                asset.cacheModel !== undefined &&
+                item.ticket !== undefined &&
+                item.ttlMs > 0
+              ) {
+                this._enqueueCacheWrite({
+                  assetId: asset.assetId,
+                  binding: asset.cacheBinding,
+                  model: asset.cacheModel,
+                  blockId: item.blockId,
+                  bytes: cacheCopy,
+                  ticket: item.ticket,
+                  ttlMs: item.ttlMs,
+                });
+              }
+
+              spanDecodeInputs[i] = {
+                wireBytes,
+                globalPageId: item.entry.globalPageId,
+                meshIndex: item.entry.meshIndex,
+                localPageIndex: item.entry.localPageIndex,
+                fromCache: false,
+                verifyCrc: false,
+              };
+            }
+            decodeGroupPromises.push(this._decodePool.decodeBatch(spanDecodeInputs, signal));
+          })
+        );
+      }
+
+      const decodedGroups = await Promise.all(decodeGroupPromises);
+      const pages: MznPrepackedPage[] = [];
+      for (const grp of decodedGroups) {
+        for (let i = 0; i < grp.length; i++) {
+          pages.push(grp[i]!);
+        }
+      }
+      return {
+        action: 'fetchPages',
+        assetId: asset.assetId,
+        pages,
+        networkBytes,
+        cacheHitBytes,
+        httpRequests,
+        coalescedRequests,
+      };
+    } finally {
+      this._activeFetchCount = Math.max(0, this._activeFetchCount - 1);
+      if (this._activeFetchCount === 0 && this._pendingCacheWrites.length > 0) {
+        this._scheduleCacheWriteFlush(CACHE_WRITE_IDLE_MS);
+      }
+    }
   }
 
   private _closeAsset(assetId: string): MznCloseAssetResult {
+    this._flushCacheWritesForAsset(assetId);
     const existed = this._assets.delete(assetId);
     const prefix = `${assetId}/`;
     for (const key of [...this._ramLru.keys()]) {

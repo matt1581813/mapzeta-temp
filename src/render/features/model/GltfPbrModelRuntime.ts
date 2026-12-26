@@ -32,6 +32,7 @@ import { TextureMipmapGenerator } from '../../gpu/textures/TextureMipmapGenerato
 import { uploadDecodedTexture2D, uploadImageBitmap2D } from '../../gpu/textures/TextureUploader.js';
 import type { FrameView } from '../../pipeline/contracts/FrameView.js';
 import type { CacheBinding } from '../../resources/CacheByteClient.js';
+import { fetchCachedBytes } from '../../resources/fetchCachedBytes.js';
 import type { ResourceClient } from '../../resources/ResourceClient.js';
 import type { TemporalGeometry } from '../temporalReconstruction/TemporalGeometry.js';
 import { GLTF_TO_LOCAL } from './ModelCollectionTypes.js';
@@ -543,27 +544,14 @@ export class GltfPbrModelRuntime {
     const mountSignal = mountAbort.signal;
 
     const fetchBytes = async (url: string): Promise<ArrayBuffer> => {
-      if (cacheBinding !== undefined) {
-        const op = cacheBinding.requestOperation({ url, signal: mountSignal }, 15);
-        const blob = await op.promise;
-        try {
-          const buf = await blob.arrayBuffer();
-          cacheBinding.accept(blob);
-          return buf;
-        } catch (error) {
-          cacheBinding.reject(blob);
-          throw error;
-        } finally {
-          cacheBinding.release(blob);
-        }
-      }
-      const op = this._resources.fetch({ url, responseType: 'arraybuffer', signal: mountSignal }, 15);
-      const res = (await op.promise) as ArrayBuffer | Blob | { readonly blob: Blob };
-      if (res instanceof ArrayBuffer) {
-        return res;
-      }
-      const blob = res instanceof Blob ? res : res.blob;
-      return blob.arrayBuffer();
+      const { buffer } = await fetchCachedBytes({
+        resources: this._resources,
+        cacheBinding,
+        url,
+        signal: mountSignal,
+        priority: 15,
+      });
+      return buffer;
     };
 
     const device = this._backend.device;

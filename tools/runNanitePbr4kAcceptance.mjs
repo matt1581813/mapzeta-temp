@@ -17,6 +17,8 @@ const CAMERA_RESULTS_DIR = path.join(BENCH_ROOT, 'results', 'model4k_camera01');
 const FORT8K_ROOT = path.join(PROJECT_ROOT, '.tmp', '.build', 'fort8k');
 const FORT8K_ENCODED_DIR = path.join(FORT8K_ROOT, 'encoded');
 const MZN_ROOT = path.join(PROJECT_ROOT, '.tmp', '.build', 'mzn');
+const MZN_BIM_ROOT = path.join(PROJECT_ROOT, '.tmp', '.build', 'mzn_bim');
+const CHINA_ZUN_SECTION_ORDER = ['bottom', '01', '02', '03', '04', '05', '06', '07', 'top'];
 
 const ARTIFACT_DIR =
   process.env.MAPZETA_PBR_OUT_DIR ??
@@ -33,6 +35,7 @@ const MIME = {
   '.bin': 'application/octet-stream',
   '.dds': 'application/octet-stream',
   '.ntc': 'application/octet-stream',
+  '.mzft': 'application/octet-stream',
   '.wasm': 'application/wasm',
   '.jpg': 'image/jpeg',
   '.png': 'image/png',
@@ -535,6 +538,87 @@ function buildCamera01Manifest() {
   };
 }
 
+function discoverMznBimGroups() {
+  if (!fs.existsSync(MZN_BIM_ROOT)) return [];
+  const labelMap = {
+    china_zun_zup_v6: '9段中国尊 v6 (通用保面积)',
+    china_zun_zup_v5: '9段中国尊 v5 (TriStrip)',
+    china_zun_zup_v3: '9段中国尊 v3 (旧基线)',
+    china_zun_zup: '9段中国尊 Z-up (初版)',
+    china_zun: '9段中国尊 Y-up (初版)',
+  };
+  const priorityOrder = ['china_zun_zup_v6', 'china_zun_zup_v5', 'china_zun_zup_v3', 'china_zun_zup', 'china_zun'];
+  const dirs = fs
+    .readdirSync(MZN_BIM_ROOT, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name)
+    .sort((a, b) => {
+      const ia = priorityOrder.indexOf(a);
+      const ib = priorityOrder.indexOf(b);
+      if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+      return a.localeCompare(b);
+    });
+  const groups = [];
+  for (const dirName of dirs) {
+    const dirPath = path.join(MZN_BIM_ROOT, dirName);
+    const sections = [];
+    for (const sec of CHINA_ZUN_SECTION_ORDER) {
+      const secDir = path.join(dirPath, sec);
+      if (!fs.existsSync(secDir) || !fs.statSync(secDir).isDirectory()) continue;
+      const manifestFile = fs.readdirSync(secDir).find((f) => f.endsWith('.mzn.json'));
+      if (!manifestFile) continue;
+      const rootFile = manifestFile.replace(/\.mzn\.json$/, '.root.bin');
+      const rootPath = path.join(secDir, rootFile);
+      const rootBytes = fs.existsSync(rootPath) ? fs.statSync(rootPath).size : 0;
+      sections.push({
+        id: sec,
+        label: sec,
+        url: `/assets/mzn_bim/${dirName}/${sec}/${manifestFile}`,
+        rootBytes,
+      });
+    }
+    if (sections.length > 0) {
+      groups.push({
+        id: dirName,
+        label: labelMap[dirName] ?? `${dirName} (${sections.length}段)`,
+        sections,
+      });
+    }
+  }
+  return groups;
+}
+
+function readFileRangeSlice(filePath, rangeHeader) {
+  const stat = fs.statSync(filePath);
+  const total = stat.size;
+  if (typeof rangeHeader === 'string' && total > 0) {
+    const m = /^bytes=(\d+)-(\d*)$/.exec(rangeHeader.trim());
+    if (m) {
+      const start = Math.min(total - 1, Math.max(0, Number(m[1])));
+      const end = m[2] ? Math.min(total - 1, Math.max(start, Number(m[2]))) : total - 1;
+      const len = end - start + 1;
+      const buf = Buffer.allocUnsafe(len);
+      const fd = fs.openSync(filePath, 'r');
+      try {
+        let pos = 0;
+        while (pos < len) {
+          const n = fs.readSync(fd, buf, pos, len - pos, start + pos);
+          if (n <= 0) break;
+          pos += n;
+        }
+        return {
+          payload: pos === len ? buf : buf.subarray(0, pos),
+          statusCode: 206,
+          contentRange: `bytes ${start}-${start + pos - 1}/${total}`,
+        };
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  }
+  return { payload: fs.readFileSync(filePath), statusCode: 200, contentRange: undefined };
+}
+
 function startAssetServer(port = 0) {
   const factoryManifestJson = JSON.stringify(buildFactoryManifest(), null, 2);
   const cameraManifestJson = JSON.stringify(buildCamera01Manifest(), null, 2);
@@ -698,6 +782,17 @@ function startAssetServer(port = 0) {
       return;
     }
 
+    if (pathname === '/__mzn_groups') {
+      const body = Buffer.from(JSON.stringify({ groups: discoverMznBimGroups() }), 'utf8');
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': body.byteLength,
+        'Cache-Control': 'no-store',
+      });
+      res.end(body);
+      return;
+    }
+
     if (
       pathname === '/assets/fort8k/svt_tile' ||
       pathname === '/assets/factory/svt_tile' ||
@@ -834,12 +929,26 @@ function startAssetServer(port = 0) {
 
     let filePath;
     let isAsset = false;
+    let isMznAsset = false;
     if (pathname === '/' || pathname === '/index.html') {
       filePath = path.join(EXAMPLE_DIR, 'index.html');
     } else if (pathname === '/main.js') {
       filePath = path.join(EXAMPLE_DIR, 'main.js');
+    } else if (pathname.startsWith('/assets/mzn_bim/')) {
+      isAsset = true;
+      isMznAsset = true;
+      const rel = pathname.slice('/assets/mzn_bim/'.length);
+      const resolved = path.resolve(MZN_BIM_ROOT, rel);
+      const rootPrefix = path.resolve(MZN_BIM_ROOT) + path.sep;
+      if (!resolved.startsWith(rootPrefix)) {
+        res.writeHead(403);
+        res.end('Forbidden');
+        return;
+      }
+      filePath = resolved;
     } else if (pathname.startsWith('/assets/mzn/')) {
       isAsset = true;
+      isMznAsset = true;
       filePath = path.join(MZN_ROOT, pathname.slice('/assets/mzn/'.length));
     } else if (pathname.startsWith('/assets/fort8k/dds/')) {
       isAsset = true;
@@ -886,22 +995,72 @@ function startAssetServer(port = 0) {
       res.end('Not found: ' + pathname);
       return;
     }
-    const data = fs.readFileSync(filePath);
     const ext = path.extname(filePath).toLowerCase();
-    // Apply WAN texture throttle ONLY to texture assets (not raw glTF geometry .bin/.gltf).
-    const isTextureAsset =
-      isAsset && (ext === '.dds' || ext === '.ntc' || ext === '.webp' || ext === '.jpg' || ext === '.png');
-    const compressibleKey = ext === '.bin' || ext === '.gltf' || ext === '.json' ? filePath : undefined;
-    const sentBytes = sendBuffer(
-      res,
-      data,
-      MIME[ext] ?? 'application/octet-stream',
-      isAsset ? 'public, max-age=86400' : 'no-store',
-      isTextureAsset,
-      req.headers.range,
-      req.headers['accept-encoding'],
-      compressibleKey
-    );
+    // Apply WAN bandwidth/RTT throttle to texture assets and MZN geometry binaries (.bin/.mzft).
+    const isThrottledAsset =
+      isAsset &&
+      (ext === '.dds' ||
+        ext === '.ntc' ||
+        ext === '.webp' ||
+        ext === '.jpg' ||
+        ext === '.png' ||
+        (isMznAsset && (ext === '.bin' || ext === '.mzft')));
+    const contentType = MIME[ext] ?? 'application/octet-stream';
+    const cacheControl = isAsset ? 'public, max-age=86400' : 'no-store';
+    let sentBytes;
+    if (typeof req.headers.range === 'string') {
+      // Read ONLY the requested byte slice for HTTP 206 Range streaming (avoids multi-MiB full-pack reads).
+      const sliced = readFileRangeSlice(filePath, req.headers.range);
+      if (sliced.statusCode === 206) {
+        const payload = sliced.payload;
+        res.writeHead(206, {
+          'Content-Type': contentType,
+          'Cache-Control': cacheControl,
+          'Accept-Ranges': 'bytes',
+          'Content-Range': sliced.contentRange,
+          'Content-Length': payload.byteLength,
+        });
+        if (!isThrottledAsset || (throttleMbps <= 0 && throttleRttMs <= 0)) {
+          res.end(payload);
+        } else {
+          const totalDelay = Math.round(throttleRttMs + reserveSharedWireMs(payload.byteLength));
+          if (totalDelay <= 1) {
+            res.end(payload);
+          } else {
+            setTimeout(() => {
+              if (!res.destroyed && !res.writableEnded) res.end(payload);
+            }, totalDelay);
+          }
+        }
+        sentBytes = payload.byteLength;
+      } else {
+        sentBytes = sendBuffer(
+          res,
+          sliced.payload,
+          contentType,
+          cacheControl,
+          isThrottledAsset,
+          undefined,
+          req.headers['accept-encoding'],
+          undefined
+        );
+      }
+    } else {
+      const data = fs.readFileSync(filePath);
+      // Do not gzip Zstd-compressed MZN binary files (.root.bin / .pack_*.bin).
+      const compressibleKey =
+        !isMznAsset && (ext === '.bin' || ext === '.gltf' || ext === '.json') ? filePath : undefined;
+      sentBytes = sendBuffer(
+        res,
+        data,
+        contentType,
+        cacheControl,
+        isThrottledAsset,
+        undefined,
+        req.headers['accept-encoding'],
+        compressibleKey
+      );
+    }
     if (isAsset) {
       assetRequests++;
       assetBytes += sentBytes;

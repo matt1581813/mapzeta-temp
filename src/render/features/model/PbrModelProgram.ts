@@ -8,6 +8,7 @@ import highLowCode from '../../gpu/shaderLibrary/translateHighLowRelativeToEye.w
 import pbrLightingCode from '../../gpu/shaderLibrary/pbrLighting.wgsl';
 import ntcInferenceCode from '../../gpu/shaderLibrary/ntcInference.wgsl';
 import svtSamplingCode from '../../gpu/shaderLibrary/svtSampling.wgsl';
+import commonCode from './shaders/pbrModelCommon.wgsl';
 import vertexCode from './shaders/pbrModelVertex.wgsl';
 import temporalOutputCode from './shaders/pbrModelTemporalOutput.wgsl';
 import fragmentStandardCode from './shaders/pbrModelFragment.wgsl';
@@ -132,7 +133,7 @@ export class PbrModelProgram {
         id: 'pbrModel.vertex',
         stage: 'vertex',
         entryPoints: ['vsPbrModel'],
-        code: `${highLowCode}\n${vertexCode}`,
+        code: `${highLowCode}\n${commonCode}\n${vertexCode}`,
       }),
     });
 
@@ -185,7 +186,7 @@ export class PbrModelProgram {
         id: shaderId,
         stage: 'fragment',
         entryPoints: [entryNormal, entryTemporal],
-        code: `${temporalOutputCode}\n${fragmentCode}`,
+        code: `${commonCode}\n${temporalOutputCode}\n${fragmentCode}`,
       }),
     });
     this._ownedModules.push(fragmentModule);

@@ -1,130 +1,51 @@
 import type { DecodedTexturePayload } from '../../../../shared/textures/DecodedTexturePayload.js';
 import {
-  SVT_ATLAS_DIM,
-  SVT_FB_HIST_OFF,
-  SVT_FB_STRIDE,
-  SVT_FB_VIS_OFF,
-  SVT_INVALID_PT_ENTRY,
   SVT_MAX_MATERIALS,
   SVT_MAX_SLOTS,
-  SVT_MAX_VIRTUAL_DIM,
-  SVT_PT_GRID_DIM,
   SVT_PT_MIP_LEVELS,
-  SVT_SHRINK_HYSTERESIS_MS,
-  SVT_SLOTS_PER_ROW,
   SVT_TAIL_DIM,
   SVT_TILE_BC_CHANNEL_BYTES,
   SVT_TILE_BC_PACKET_BYTES,
   SVT_TILE_PHYS,
-  SVT_UNIFORM_SLOTS,
-  packSvtTileKey,
-  pickSvtPoolSideForSlots,
-  pickSvtShrinkTargetSide,
   resolveSvtTileUrl,
   svtMaxPtMipForTail,
   svtTailMipCount,
   type SvtControlOptions,
   type SvtDiagnostics,
-  type SvtMaterialPageTableSnapshot,
   type SvtPoolFormat,
   type SvtTailDimension,
   type SvtTileCodec,
 } from '../../../../shared/textures/SvtTypes.js';
-import { computeTextureMipLayout, type TextureGpuFormat } from '../../../../shared/textures/TextureFormat.js';
+import { computeTextureMipLayout } from '../../../../shared/textures/TextureFormat.js';
 import type { WebGPUBackend } from '../../WebGPUBackend.js';
 import type { BindGroupLayoutRecord } from '../../shaders/BindGroupLayoutCache.js';
 import type { CacheBinding } from '../../../resources/CacheByteClient.js';
+import { fetchCachedBytes, fetchCachedImageBitmap } from '../../../resources/fetchCachedBytes.js';
 import type { ResourceClient } from '../../../resources/ResourceClient.js';
 import { TextureMipmapGenerator } from '../TextureMipmapGenerator.js';
+import {
+  SVT_DUMMY_DIM,
+  SVT_FLAG_BC5_NORMAL,
+  SVT_FLAG_DOUBLE_SIDED,
+  SVT_FLAG_HAS_SVT,
+  SVT_FLAG_READY,
+  SVT_MATERIAL_RECORD_WORDS,
+  SVT_MAX_CONCURRENT_TILE_FETCHES,
+  SVT_MAX_TILE_UPLOADS_PER_FRAME,
+  SVT_UNIFORM_BYTES,
+  SVT_UNIFORM_HEADER_WORDS,
+  SvtPoolBankBase,
+  createSvtPoolBaseResources,
+  describeSvtPoolFormats,
+  type SvtMaterialEntryBase,
+  type SvtPoolBaseGpuResources,
+  type SvtSlotRecord,
+  type SvtWantedTile,
+} from './SvtPoolBankBase.js';
+
+export { SVT_UNIFORM_BYTES } from './SvtPoolBankBase.js';
 
 const STAGE_FRAGMENT = 2;
-const SVT_MATERIAL_RECORD_WORDS = 16; // 64 bytes
-const SVT_UNIFORM_HEADER_WORDS = 8; // 32 bytes (debugFlags + vtParams)
-export const SVT_UNIFORM_BYTES =
-  (SVT_UNIFORM_HEADER_WORDS + SVT_UNIFORM_SLOTS * SVT_MATERIAL_RECORD_WORDS) * 4;
-const SVT_FB_BYTES = SVT_MAX_MATERIALS * SVT_FB_STRIDE * 4;
-const SVT_DUMMY_DIM = 4;
-
-// UE 5.9 GlobalVirtualTextureMipBias base = 0.0 (IGN stochastic mip noise provides the 0.5 center).
-const BASE_MIP_BIAS = 0.0;
-const SVT_MAX_ANISO_LOG2 = 2.0; // 4x anisotropic mip selection, safe inside 4px border
-const ACTIVE_LOCK_FRAMES = 32;
-const MAX_CONCURRENT_TILE_FETCHES = 12;
-const MAX_TILE_UPLOADS_PER_FRAME = 24;
-const READBACK_INTERVAL_FRAMES = 8;
-
-const SVT_FLAG_READY = 1;
-const SVT_FLAG_HAS_SVT = 2;
-const SVT_FLAG_BC5_NORMAL = 8;
-const SVT_FLAG_DOUBLE_SIDED = 16;
-const SVT_PT_FLAG_FRESH = 0x00100000;
-
-interface PoolChannelFormats {
-  readonly albedo: TextureGpuFormat;
-  readonly arm: TextureGpuFormat;
-  readonly normal: TextureGpuFormat;
-  readonly isTwoChannelNormal: boolean;
-  readonly compressed: boolean;
-  readonly blockSize: number;
-  readonly bytesPerBlock: number;
-}
-
-function describePoolFormats(poolFormat: SvtPoolFormat): PoolChannelFormats {
-  switch (poolFormat) {
-    case 'bc7-bc5':
-      return {
-        albedo: 'bc7-rgba-unorm-srgb',
-        arm: 'bc7-rgba-unorm',
-        normal: 'bc5-rg-unorm',
-        isTwoChannelNormal: true,
-        compressed: true,
-        blockSize: 4,
-        bytesPerBlock: 16,
-      };
-    case 'astc':
-      return {
-        albedo: 'astc-4x4-unorm-srgb',
-        arm: 'astc-4x4-unorm',
-        normal: 'astc-4x4-unorm',
-        isTwoChannelNormal: false,
-        compressed: true,
-        blockSize: 4,
-        bytesPerBlock: 16,
-      };
-    case 'etc2':
-      return {
-        albedo: 'etc2-rgba8unorm-srgb',
-        arm: 'etc2-rgba8unorm',
-        normal: 'eac-rg11unorm',
-        isTwoChannelNormal: true,
-        compressed: true,
-        blockSize: 4,
-        bytesPerBlock: 16,
-      };
-    case 'rgba8':
-      return {
-        albedo: 'rgba8unorm-srgb',
-        arm: 'rgba8unorm',
-        normal: 'rgba8unorm',
-        isTwoChannelNormal: false,
-        compressed: false,
-        blockSize: 1,
-        bytesPerBlock: 4,
-      };
-  }
-}
-
-interface SvtSlotRecord {
-  readonly slotIndex: number;
-  readonly slotX: number;
-  readonly slotY: number;
-  key: number | undefined;
-  svtIdx: number;
-  mip: number;
-  tx: number;
-  ty: number;
-  lastUsedFrame: number;
-}
 
 type SvtPendingUpload =
   | {
@@ -173,179 +94,39 @@ export interface RegisterSvtMaterialParams {
   readonly cacheBinding?: CacheBinding | undefined;
 }
 
-interface SvtMaterialEntry {
-  readonly slot: number;
-  readonly svtIdx: number;
-  readonly name: string;
+interface SvtMaterialEntry extends SvtMaterialEntryBase {
   readonly tileCodec: SvtTileCodec;
-  readonly virtualDimension: 4096 | 8192;
-  /** Unified 8K-anchored minimum page-table mip: 0 for 8K (64x64), 1 for 4K (32x32). */
-  readonly minPtMip: 0 | 1;
-  readonly baseColorFactor: readonly [number, number, number, number];
-  readonly roughnessFactor: number;
-  readonly metallicFactor: number;
-  readonly doubleSided: boolean;
-  readonly uvScaleOffset: readonly [number, number, number, number];
-  readonly tileUrlTemplate: string | undefined;
-  readonly cacheBinding: CacheBinding | undefined;
-  readonly controller: AbortController;
-  readonly residentTiles: Map<number, number>;
-  readonly visibleMask64: Uint32Array;
-  readonly ptMip0: Uint32Array; // 64x64 (8K)
-  readonly ptMip1: Uint32Array; // 32x32 (4K)
-  readonly ptMip2: Uint32Array; // 16x16 (2K)
-  readonly ptMip3: Uint32Array; // 8x8 (1K)
-  readonly ptMip4: Uint32Array; // 4x4 (512)
-  readonly ptMip5: Uint32Array; // 2x2 (256)
-  /** Coarsest dirty page-table mip to rebuild & cascade down to `minPtMip` (`-1` = clean). */
-  ptDirtyMaxMip: number;
-  gpuVisible: boolean;
-  gpuDemandedDimension: number;
-  gpuRequiredTexels: number;
-  ready: boolean;
-  alive: boolean;
-}
-
-interface WantedTile {
-  readonly svtIdx: number;
-  readonly mip: number;
-  readonly tx: number;
-  readonly ty: number;
-  readonly key: number;
-  readonly weight: number;
 }
 
 /**
- * Unified, pipeline-agnostic Streaming Virtual Texture (SVT) engine in `render/gpu/textures/svt/`.
- * Supports dynamic tiered physical page pools (`0/8/12/16/24`), hardware-adaptive formats
- * (`bc7-bc5` / `astc` / `etc2` / `rgba8`), configurable guaranteed resident tails (`256px` default, `128px` dense),
- * 6-level 64x64..2x2 virtual page tables (`8K/4K/2K/1K/512/256`),
- * LRU active-lock eviction, and multi-codec tile decoding (`image`, `dds`, `dds-zstd`, `ktx2-raw`, `ktx2-basisu`).
+ * Forward-rendering Streaming Virtual Texture (SVT) bank for glTF PBR models.
+ * Extends `SvtPoolBankBase` with multi-codec tile decoding (`image`, `dds`, `dds-zstd`, `ktx2-raw`, `ktx2-basisu`),
+ * runtime pool-format/tail-dimension switching, and the forward PBR fragment bind group.
  */
-export class SvtTextureBank {
+export class SvtTextureBank extends SvtPoolBankBase<SvtMaterialEntry, SvtPoolFormat> {
   readonly forwardLayout: BindGroupLayoutRecord;
 
-  private _poolFormat: SvtPoolFormat;
-  private _formats: PoolChannelFormats;
-  private _tailTargetDim: SvtTailDimension;
-  private _tailTargetMips: number;
-  private _maxPtMip: 4 | 5;
   private readonly _mipmapGenerator: TextureMipmapGenerator;
-
-  private readonly _uniformBuffer: GPUBuffer;
-  private readonly _uniformBytes = new ArrayBuffer(SVT_UNIFORM_BYTES);
-  private readonly _uniformU32 = new Uint32Array(this._uniformBytes);
-  private readonly _uniformF32 = new Float32Array(this._uniformBytes);
-  private _headerDirty = true;
-  private _dirtyMatMinSlot = 0;
-  private _dirtyMatMaxSlot = SVT_UNIFORM_SLOTS - 1;
-
-  private readonly _tailSampler: GPUSampler;
-  private readonly _physSampler: GPUSampler;
-  private readonly _pageTableTex: GPUTexture;
-
-  private _physAlbedoTex: GPUTexture;
-  private _physArmTex: GPUTexture;
-  private _physNormalTex: GPUTexture;
-
-  private _tailAlbedoTex: GPUTexture;
-  private _tailArmTex: GPUTexture;
-  private _tailNormalTex: GPUTexture;
-  private _tailDim = SVT_DUMMY_DIM;
-  private _tailMipCount = 1;
-  private _tailLayers = 1;
-
-  private readonly _feedbackBuffer: GPUBuffer;
-  private readonly _readbackBuffers: readonly [GPUBuffer, GPUBuffer];
-  private readonly _readbackMapped: [boolean, boolean] = [false, false];
-  private readonly _readbackActiveCount: [number, number] = [0, 0];
-  private _clearFeedbackHighWater = 0;
-  private _readbackWriteIdx = 0;
-  private _encodedReadbackIdx = -1;
-  private _framePreparedThisFrame = false;
-  private _feedbackEncodedThisFrame = false;
-  private _lastFeedbackEncodedMs = 0;
-  private _poolResetFreshFrame = -1;
-
-  private readonly _m0CoveredOfM1 = new Uint8Array(32 * 32);
-  private readonly _m1CoveredOfM2 = new Uint8Array(16 * 16);
-  private readonly _m2CoveredOfM3 = new Uint8Array(8 * 8);
-  private readonly _m3CoveredOfM4 = new Uint8Array(4 * 4);
-  private readonly _m4CoveredOfM5 = new Uint8Array(2 * 2);
-
   private _forwardBindGroup: GPUBindGroup;
-
-  private readonly _materialsBySlot = new Map<number, SvtMaterialEntry>();
-  private readonly _materialsBySvtIdx: (SvtMaterialEntry | undefined)[] = new Array(SVT_MAX_MATERIALS);
-  private _poolSlots: SvtSlotRecord[] = [];
-  private _poolSlotsPerRow = 0;
-  private _poolAtlasDim = SVT_DUMMY_DIM;
-  private _hotLockedSlots = 0;
-  private _lastWantedCount = 0;
-  private _shrinkEligibleSinceMs: number | undefined;
-  private _poolGrowCount = 0;
-  private _poolShrinkCount = 0;
+  private _framePreparedThisFrame = false;
 
   private readonly _pendingUploads: SvtPendingUpload[] = [];
-  private _pendingFetchQueue: WantedTile[] = [];
-  private readonly _inFlightKeys = new Set<number>();
-  private readonly _freshSlotFrames = new Map<
-    number,
-    { readonly svtIdx: number; readonly mip: number; readonly frame: number }
-  >();
-  private _activeFetches = 0;
-
-  private _frameCounter = 0;
-  private _vtMipBias = BASE_MIP_BIAS;
-  private _lowPressureTicks = 0;
-  private _biasSettleSkipReadbacks = 0;
-  private _heatmapOverlay = false;
-  private _paused = false;
-  private _tileRequestCount = 0;
+  private _pendingFetchQueue: SvtWantedTile[] = [];
   private _tileUploadCount = 0;
   private _tileEvictionCount = 0;
-  private _destroyed = false;
 
   private constructor(
-    private readonly _backend: WebGPUBackend,
-    private readonly _resources: ResourceClient,
+    backend: WebGPUBackend,
+    resources: ResourceClient,
     poolFormat: SvtPoolFormat,
     tailDim: SvtTailDimension,
     forwardLayout: BindGroupLayoutRecord,
     mipmapGenerator: TextureMipmapGenerator,
-    uniformBuffer: GPUBuffer,
-    tailSampler: GPUSampler,
-    physSampler: GPUSampler,
-    pageTableTex: GPUTexture,
-    physAlbedoTex: GPUTexture,
-    physArmTex: GPUTexture,
-    physNormalTex: GPUTexture,
-    tailAlbedoTex: GPUTexture,
-    tailArmTex: GPUTexture,
-    tailNormalTex: GPUTexture,
-    feedbackBuffer: GPUBuffer,
-    readbackBuffers: readonly [GPUBuffer, GPUBuffer]
+    gpu: SvtPoolBaseGpuResources
   ) {
-    this._poolFormat = poolFormat;
-    this._formats = describePoolFormats(poolFormat);
-    this._tailTargetDim = tailDim;
-    this._tailTargetMips = svtTailMipCount(tailDim);
-    this._maxPtMip = svtMaxPtMipForTail(tailDim);
+    super(backend, resources, poolFormat, tailDim, 'svt', false, gpu);
     this.forwardLayout = forwardLayout;
     this._mipmapGenerator = mipmapGenerator;
-    this._uniformBuffer = uniformBuffer;
-    this._tailSampler = tailSampler;
-    this._physSampler = physSampler;
-    this._pageTableTex = pageTableTex;
-    this._physAlbedoTex = physAlbedoTex;
-    this._physArmTex = physArmTex;
-    this._physNormalTex = physNormalTex;
-    this._tailAlbedoTex = tailAlbedoTex;
-    this._tailArmTex = tailArmTex;
-    this._tailNormalTex = tailNormalTex;
-    this._feedbackBuffer = feedbackBuffer;
-    this._readbackBuffers = readbackBuffers;
-
     this._forwardBindGroup = this._buildForwardBindGroup();
     this._writeHeaderUniform();
     this.flushUniforms();
@@ -357,10 +138,7 @@ export class SvtTextureBank {
     poolFormat: SvtPoolFormat = 'bc7-bc5',
     tailDim: SvtTailDimension = SVT_TAIL_DIM
   ): Promise<SvtTextureBank> {
-    const device = backend.device;
-    const formats = describePoolFormats(poolFormat);
     const mipmapGenerator = new TextureMipmapGenerator(backend);
-
     const forwardLayout = await backend.bindGroupLayouts.getOrCreate({
       entries: [
         {
@@ -397,171 +175,14 @@ export class SvtTextureBank {
       ],
     });
 
-    const uniformBuffer = device.createBuffer({
-      label: 'svt.uniforms',
-      size: SVT_UNIFORM_BYTES,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-    const tailSampler = device.createSampler({
-      label: 'svt.tailSampler',
-      addressModeU: 'repeat',
-      addressModeV: 'repeat',
-      magFilter: 'linear',
-      minFilter: 'linear',
-      mipmapFilter: 'linear',
-      maxAnisotropy: 8,
-    });
-    const physSampler = device.createSampler({
-      label: 'svt.physSampler',
-      addressModeU: 'clamp-to-edge',
-      addressModeV: 'clamp-to-edge',
-      magFilter: 'linear',
-      minFilter: 'linear',
-      mipmapFilter: 'linear',
-      maxAnisotropy: 4,
+    const gpu = createSvtPoolBaseResources(backend.device, poolFormat, {
+      labelPrefix: 'svt',
+      pageTableLabel: 'svt.pageTable 64x64x16',
+      readbackLabelPrefix: 'svt.readback.',
+      physMaxAnisotropy: 4,
     });
 
-    const pageTableTex = device.createTexture({
-      label: 'svt.pageTable 64x64x16',
-      size: { width: SVT_PT_GRID_DIM, height: SVT_PT_GRID_DIM, depthOrArrayLayers: SVT_MAX_MATERIALS },
-      mipLevelCount: SVT_PT_MIP_LEVELS,
-      format: 'r32uint',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    });
-    const empty64 = new Uint32Array(64 * 64).fill(SVT_INVALID_PT_ENTRY);
-    const empty32 = new Uint32Array(32 * 32).fill(SVT_INVALID_PT_ENTRY);
-    const empty16 = new Uint32Array(16 * 16).fill(SVT_INVALID_PT_ENTRY);
-    const empty8 = new Uint32Array(8 * 8).fill(SVT_INVALID_PT_ENTRY);
-    const empty4 = new Uint32Array(4 * 4).fill(SVT_INVALID_PT_ENTRY);
-    const empty2 = new Uint32Array(2 * 2).fill(SVT_INVALID_PT_ENTRY);
-    for (let layer = 0; layer < SVT_MAX_MATERIALS; layer++) {
-      device.queue.writeTexture(
-        { texture: pageTableTex, mipLevel: 0, origin: { x: 0, y: 0, z: layer } },
-        empty64,
-        { bytesPerRow: 64 * 4, rowsPerImage: 64 },
-        { width: 64, height: 64, depthOrArrayLayers: 1 }
-      );
-      device.queue.writeTexture(
-        { texture: pageTableTex, mipLevel: 1, origin: { x: 0, y: 0, z: layer } },
-        empty32,
-        { bytesPerRow: 32 * 4, rowsPerImage: 32 },
-        { width: 32, height: 32, depthOrArrayLayers: 1 }
-      );
-      device.queue.writeTexture(
-        { texture: pageTableTex, mipLevel: 2, origin: { x: 0, y: 0, z: layer } },
-        empty16,
-        { bytesPerRow: 16 * 4, rowsPerImage: 16 },
-        { width: 16, height: 16, depthOrArrayLayers: 1 }
-      );
-      device.queue.writeTexture(
-        { texture: pageTableTex, mipLevel: 3, origin: { x: 0, y: 0, z: layer } },
-        empty8,
-        { bytesPerRow: 8 * 4, rowsPerImage: 8 },
-        { width: 8, height: 8, depthOrArrayLayers: 1 }
-      );
-      device.queue.writeTexture(
-        { texture: pageTableTex, mipLevel: 4, origin: { x: 0, y: 0, z: layer } },
-        empty4,
-        { bytesPerRow: 4 * 4, rowsPerImage: 4 },
-        { width: 4, height: 4, depthOrArrayLayers: 1 }
-      );
-      device.queue.writeTexture(
-        { texture: pageTableTex, mipLevel: 5, origin: { x: 0, y: 0, z: layer } },
-        empty2,
-        { bytesPerRow: 2 * 4, rowsPerImage: 2 },
-        { width: 2, height: 2, depthOrArrayLayers: 1 }
-      );
-    }
-
-    const physUsage =
-      GPUTextureUsage.TEXTURE_BINDING |
-      GPUTextureUsage.COPY_DST |
-      GPUTextureUsage.COPY_SRC |
-      (formats.compressed ? 0 : GPUTextureUsage.RENDER_ATTACHMENT);
-    const tailUsage = physUsage;
-
-    const physAlbedoTex = device.createTexture({
-      label: `svt.phys.albedo standby (${poolFormat})`,
-      size: { width: SVT_DUMMY_DIM, height: SVT_DUMMY_DIM, depthOrArrayLayers: 1 },
-      format: formats.albedo as GPUTextureFormat,
-      usage: physUsage,
-    });
-    const physArmTex = device.createTexture({
-      label: `svt.phys.arm standby (${poolFormat})`,
-      size: { width: SVT_DUMMY_DIM, height: SVT_DUMMY_DIM, depthOrArrayLayers: 1 },
-      format: formats.arm as GPUTextureFormat,
-      usage: physUsage,
-    });
-    const physNormalTex = device.createTexture({
-      label: `svt.phys.normal standby (${poolFormat})`,
-      size: { width: SVT_DUMMY_DIM, height: SVT_DUMMY_DIM, depthOrArrayLayers: 1 },
-      format: formats.normal as GPUTextureFormat,
-      usage: physUsage,
-    });
-
-    const tailAlbedoTex = device.createTexture({
-      label: `svt.tail.albedo standby (${poolFormat})`,
-      size: { width: SVT_DUMMY_DIM, height: SVT_DUMMY_DIM, depthOrArrayLayers: 1 },
-      format: formats.albedo as GPUTextureFormat,
-      usage: tailUsage,
-    });
-    const tailArmTex = device.createTexture({
-      label: `svt.tail.arm standby (${poolFormat})`,
-      size: { width: SVT_DUMMY_DIM, height: SVT_DUMMY_DIM, depthOrArrayLayers: 1 },
-      format: formats.arm as GPUTextureFormat,
-      usage: tailUsage,
-    });
-    const tailNormalTex = device.createTexture({
-      label: `svt.tail.normal standby (${poolFormat})`,
-      size: { width: SVT_DUMMY_DIM, height: SVT_DUMMY_DIM, depthOrArrayLayers: 1 },
-      format: formats.normal as GPUTextureFormat,
-      usage: tailUsage,
-    });
-
-    const feedbackBuffer = device.createBuffer({
-      label: 'svt.feedback',
-      size: SVT_FB_BYTES,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-    });
-    const readback0 = device.createBuffer({
-      label: 'svt.readback.0',
-      size: SVT_FB_BYTES,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-    });
-    const readback1 = device.createBuffer({
-      label: 'svt.readback.1',
-      size: SVT_FB_BYTES,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-    });
-
-    return new SvtTextureBank(
-      backend,
-      resources,
-      poolFormat,
-      tailDim,
-      forwardLayout,
-      mipmapGenerator,
-      uniformBuffer,
-      tailSampler,
-      physSampler,
-      pageTableTex,
-      physAlbedoTex,
-      physArmTex,
-      physNormalTex,
-      tailAlbedoTex,
-      tailArmTex,
-      tailNormalTex,
-      feedbackBuffer,
-      [readback0, readback1]
-    );
-  }
-
-  get poolFormat(): SvtPoolFormat {
-    return this._poolFormat;
-  }
-
-  get tailDimension(): SvtTailDimension {
-    return this._tailTargetDim;
+    return new SvtTextureBank(backend, resources, poolFormat, tailDim, forwardLayout, mipmapGenerator, gpu);
   }
 
   setTailDimension(nextTailDim: SvtTailDimension): void {
@@ -582,17 +203,6 @@ export class SvtTextureBank {
     return this._forwardBindGroup;
   }
 
-  get hasActiveMaterials(): boolean {
-    return this._materialsBySlot.size > 0;
-  }
-
-  get gpuBytes(): number {
-    if (this._materialsBySlot.size === 0 && this._poolSlotsPerRow === 0 && this._tailDim <= SVT_DUMMY_DIM) {
-      return 0;
-    }
-    return this._computePoolBytes() + this._computeTailBytes() + this._computeMetaBytes();
-  }
-
   /** Switch the physical pool & tail GPU format when switching between hardware-compressed and RGBA8 modes. */
   setPoolFormat(nextFormat: SvtPoolFormat): void {
     if (this._destroyed || nextFormat === this._poolFormat) {
@@ -603,7 +213,7 @@ export class SvtTextureBank {
     this._inFlightKeys.clear();
     this._freshSlotFrames.clear();
     this._poolFormat = nextFormat;
-    this._formats = describePoolFormats(nextFormat);
+    this._formats = describeSvtPoolFormats(nextFormat);
 
     const oldPhys = [this._physAlbedoTex, this._physArmTex, this._physNormalTex];
     const oldTail = [this._tailAlbedoTex, this._tailArmTex, this._tailNormalTex];
@@ -660,82 +270,21 @@ export class SvtTextureBank {
   }
 
   clearPhysicalPool(): void {
-    this._clearPendingUploads();
-    this._pendingFetchQueue.length = 0;
-    this._inFlightKeys.clear();
-    this._freshSlotFrames.clear();
-    this._poolResetFreshFrame = this._frameCounter + 1;
-    this._vtMipBias = BASE_MIP_BIAS;
-    this._hotLockedSlots = 0;
-    this._lastWantedCount = 0;
-    this._shrinkEligibleSinceMs = undefined;
-    this._lowPressureTicks = 0;
-    if (this._poolSlotsPerRow > 0) {
-      this._shrinkPhysicalPool(0);
-    } else {
-      for (const entry of this._materialsBySlot.values()) {
-        entry.residentTiles.clear();
-        entry.ptDirtyMaxMip = this._maxPtMip;
-      }
-      this._rebuildDirtyPageTables();
-      this._writeHeaderUniform();
-      this.flushUniforms();
-    }
+    this._clearPhysicalPoolBase(() => {
+      this._clearPendingUploads();
+      this._pendingFetchQueue.length = 0;
+    });
   }
 
   registerMaterial(params: RegisterSvtMaterialParams): number {
-    if (!Number.isInteger(params.slot) || params.slot < 0 || params.slot >= SVT_UNIFORM_SLOTS) {
-      throw new RangeError(`SvtTextureBank material slot ${params.slot} out of range.`);
-    }
-    let svtIdx = -1;
-    for (let i = 0; i < SVT_MAX_MATERIALS; i++) {
-      if (this._materialsBySvtIdx[i] === undefined) {
-        svtIdx = i;
-        break;
-      }
-    }
-    if (svtIdx < 0) {
-      throw new RangeError(`SvtTextureBank exceeded ${SVT_MAX_MATERIALS} concurrent SVT materials.`);
-    }
-    const virtualDimension: 4096 | 8192 = params.virtualDimension === 8192 ? 8192 : 4096;
-    const minPtMip: 0 | 1 = virtualDimension >= 8192 ? 0 : 1;
+    const svtIdx = this._allocateSvtIndex(params.slot, 'SvtTextureBank');
     const entry: SvtMaterialEntry = {
-      slot: params.slot,
-      svtIdx,
-      name: params.name,
+      ...this._createBaseMaterialFields({ ...params, svtIdx }),
       tileCodec: params.tileCodec,
-      virtualDimension,
-      minPtMip,
-      baseColorFactor: params.baseColorFactor,
-      roughnessFactor: params.roughnessFactor,
-      metallicFactor: params.metallicFactor,
-      doubleSided: params.doubleSided,
-      uvScaleOffset: params.uvScaleOffset ?? [1, 1, 0, 0],
-      tileUrlTemplate: params.tileUrlTemplate,
-      cacheBinding: params.cacheBinding,
-      controller: new AbortController(),
-      residentTiles: new Map(),
-      visibleMask64: new Uint32Array(128),
-      ptMip0: new Uint32Array(64 * 64).fill(SVT_INVALID_PT_ENTRY),
-      ptMip1: new Uint32Array(32 * 32).fill(SVT_INVALID_PT_ENTRY),
-      ptMip2: new Uint32Array(16 * 16).fill(SVT_INVALID_PT_ENTRY),
-      ptMip3: new Uint32Array(8 * 8).fill(SVT_INVALID_PT_ENTRY),
-      ptMip4: new Uint32Array(4 * 4).fill(SVT_INVALID_PT_ENTRY),
-      ptMip5: new Uint32Array(2 * 2).fill(SVT_INVALID_PT_ENTRY),
-      ptDirtyMaxMip: this._maxPtMip,
-      gpuVisible: false,
-      gpuDemandedDimension: this._tailTargetDim,
-      gpuRequiredTexels: 0,
-      ready: false,
-      alive: true,
     };
     this._materialsBySlot.set(params.slot, entry);
     this._materialsBySvtIdx[svtIdx] = entry;
-
-    const reqLayers = Math.max(this._tailDim === this._tailTargetDim ? this._tailLayers : 0, svtIdx + 1);
-    if (this._tailDim !== this._tailTargetDim || reqLayers > this._tailLayers) {
-      this._resizeTailArrays(this._tailTargetDim, reqLayers);
-    }
+    this._ensureTailCapacityForSvtIdx(svtIdx);
     this._writeMaterialUniform(entry);
     this._writeHeaderUniform();
     this._rebuildDirtyPageTables();
@@ -744,58 +293,16 @@ export class SvtTextureBank {
   }
 
   unregisterMaterial(slot: number): void {
-    const entry = this._materialsBySlot.get(slot);
-    if (entry === undefined) {
-      return;
-    }
-    entry.alive = false;
-    entry.controller.abort();
-    this._materialsBySlot.delete(slot);
-    this._materialsBySvtIdx[entry.svtIdx] = undefined;
-    for (const s of this._poolSlots) {
-      if (s.svtIdx === entry.svtIdx) {
-        this._freshSlotFrames.delete(s.slotIndex);
-        s.key = undefined;
-        s.svtIdx = -1;
-        s.mip = -1;
-      }
-    }
-    entry.residentTiles.clear();
-    if (entry.svtIdx + 1 > this._clearFeedbackHighWater) {
-      this._clearFeedbackHighWater = entry.svtIdx + 1;
-    }
-    const base = SVT_UNIFORM_HEADER_WORDS + slot * SVT_MATERIAL_RECORD_WORDS;
-    this._uniformU32.fill(0, base, base + SVT_MATERIAL_RECORD_WORDS);
-    this._markMaterialSlotDirty(slot);
-    this._writeHeaderUniform();
-    this.flushUniforms();
-
-    if (this._materialsBySlot.size === 0) {
-      this._freshSlotFrames.clear();
-      this._vtMipBias = BASE_MIP_BIAS;
-      this._lowPressureTicks = 0;
-      this._biasSettleSkipReadbacks = 0;
-      this._lastWantedCount = 0;
-      this._hotLockedSlots = 0;
-      this._tileRequestCount = 0;
+    this._unregisterMaterialBase(slot, false, () => {
       this._tileUploadCount = 0;
       this._tileEvictionCount = 0;
-      this._shrinkEligibleSinceMs = undefined;
-      if (this._poolSlotsPerRow > 0) {
-        this._shrinkPhysicalPool(0);
-      }
-      if (this._tailDim !== SVT_DUMMY_DIM || this._tailLayers !== 1) {
-        this._resizeTailArrays(SVT_DUMMY_DIM, 1);
-      }
-      this._writeHeaderUniform();
-      this.flushUniforms();
-    }
+    });
   }
 
   /**
-   * Upload the guaranteed 512px resident tail (zero white model) for a registered SVT material,
-   * automatically routing DDS / `.dds.zst` / KTX2 Raw / KTX2 BasisU through Resource Worker `decodeTexture`
-   * and WebP / JPEG / PNG through `createImageBitmap` + GPU `TextureMipmapGenerator`.
+   * Upload the guaranteed resident tail for a registered SVT material, routing DDS / `.dds.zst` /
+   * KTX2 Raw / KTX2 BasisU through Resource Worker `decodeTexture` and WebP / JPEG / PNG through
+   * `createImageBitmap` + GPU `TextureMipmapGenerator`.
    */
   async loadMaterialTail(params: {
     readonly slot: number;
@@ -863,21 +370,7 @@ export class SvtTextureBank {
     }
     this._frameCounter++;
     this._framePreparedThisFrame = true;
-    let clearedFresh = false;
-    if (this._freshSlotFrames.size > 0) {
-      for (const [slotIdx, meta] of this._freshSlotFrames) {
-        if (this._frameCounter > meta.frame) {
-          this._freshSlotFrames.delete(slotIdx);
-          const entry = this._materialsBySvtIdx[meta.svtIdx];
-          if (entry !== undefined && entry.alive) {
-            if (meta.mip > entry.ptDirtyMaxMip) {
-              entry.ptDirtyMaxMip = meta.mip;
-            }
-            clearedFresh = true;
-          }
-        }
-      }
-    }
+    const clearedFresh = this._expireFreshSlotFrames();
     const uploaded = this._drainPendingUploads();
     if (clearedFresh && uploaded === 0) {
       this._rebuildDirtyPageTables();
@@ -887,34 +380,14 @@ export class SvtTextureBank {
     this.flushUniforms();
   }
 
-  /**
-   * Schedule periodic ping-pong async feedback readback every 8 frames (full 2x4 staggered coverage).
-   * Call after the forward render pass has written fragment feedback (or right before next frame starts).
-   */
+  /** Schedule periodic ping-pong async feedback readback every 8 frames (full 2x4 staggered coverage). */
   encodeFeedbackReadback(encoder: GPUCommandEncoder): void {
     if (this._destroyed || this._materialsBySlot.size === 0) {
       return;
     }
     this._feedbackEncodedThisFrame = true;
     this._lastFeedbackEncodedMs = performance.now();
-    if (this._frameCounter % READBACK_INTERVAL_FRAMES === 0 && this._encodedReadbackIdx === -1) {
-      const rbIdx = this._readbackWriteIdx;
-      if (!this._readbackMapped[rbIdx]) {
-        const activeCount = this._activeFeedbackMaterialCount();
-        const clearCount = Math.max(activeCount, this._clearFeedbackHighWater);
-        if (activeCount > 0) {
-          const rbBuf = this._readbackBuffers[rbIdx]!;
-          const copyBytes = activeCount * SVT_FB_STRIDE * 4;
-          encoder.copyBufferToBuffer(this._feedbackBuffer, 0, rbBuf, 0, copyBytes);
-          this._readbackActiveCount[rbIdx] = activeCount;
-          this._encodedReadbackIdx = rbIdx;
-        }
-        if (clearCount > 0) {
-          encoder.clearBuffer(this._feedbackBuffer, 0, clearCount * SVT_FB_STRIDE * 4);
-          this._clearFeedbackHighWater = 0;
-        }
-      }
-    }
+    this._encodeFeedbackReadbackCopy(encoder);
   }
 
   settle(submitted: boolean): void {
@@ -925,156 +398,17 @@ export class SvtTextureBank {
         this._frameCounter--;
       }
     }
-    if (this._encodedReadbackIdx !== -1) {
-      const rbIdx = this._encodedReadbackIdx;
-      this._encodedReadbackIdx = -1;
-      if (submitted && !this._destroyed && !this._readbackMapped[rbIdx]) {
-        const rbBuf = this._readbackBuffers[rbIdx]!;
-        this._readbackMapped[rbIdx] = true;
-        this._readbackWriteIdx = 1 - rbIdx;
-        void this._consumeReadbackAsync(rbIdx, rbBuf);
-      }
-    }
-  }
-
-  flushUniforms(): void {
-    if (this._destroyed) {
-      return;
-    }
-    const queue = this._backend.device.queue;
-    const headerBytes = SVT_UNIFORM_HEADER_WORDS * 4;
-    const hasMatDirty = this._dirtyMatMaxSlot >= this._dirtyMatMinSlot;
-    if (hasMatDirty) {
-      if (this._headerDirty && this._dirtyMatMinSlot === 0) {
-        const endBytes = headerBytes + (this._dirtyMatMaxSlot + 1) * SVT_MATERIAL_RECORD_WORDS * 4;
-        queue.writeBuffer(this._uniformBuffer, 0, this._uniformBytes, 0, endBytes);
-      } else {
-        if (this._headerDirty) {
-          queue.writeBuffer(this._uniformBuffer, 0, this._uniformBytes, 0, headerBytes);
-        }
-        const matStart = headerBytes + this._dirtyMatMinSlot * SVT_MATERIAL_RECORD_WORDS * 4;
-        const matLen = (this._dirtyMatMaxSlot - this._dirtyMatMinSlot + 1) * SVT_MATERIAL_RECORD_WORDS * 4;
-        queue.writeBuffer(this._uniformBuffer, matStart, this._uniformBytes, matStart, matLen);
-      }
-      this._headerDirty = false;
-      this._dirtyMatMinSlot = SVT_UNIFORM_SLOTS;
-      this._dirtyMatMaxSlot = -1;
-    } else if (this._headerDirty) {
-      queue.writeBuffer(this._uniformBuffer, 0, this._uniformBytes, 0, headerBytes);
-      this._headerDirty = false;
-    }
+    this._settleFeedbackReadback(submitted);
   }
 
   inspectDiagnostics(): SvtDiagnostics {
-    let usedSlots = 0;
-    for (const s of this._poolSlots) {
-      if (s.key !== undefined) {
-        usedSlots++;
-      }
-    }
-    let total8k = 0;
-    let total4k = 0;
-    let total2k = 0;
-    let total1k = 0;
-    let total512 = 0;
-    let total256 = 0;
-    let maxVirtualDim = 4096;
-    const materials: SvtMaterialPageTableSnapshot[] = [];
+    const summary = this._collectMaterialSnapshots();
     let tileCodec: SvtTileCodec = this._poolFormat === 'rgba8' ? 'image' : 'dds-zstd';
-
     for (let i = 0; i < SVT_MAX_MATERIALS; i++) {
       const entry = this._materialsBySvtIdx[i];
-      if (entry === undefined || !entry.alive) {
-        continue;
+      if (entry !== undefined && entry.alive) {
+        tileCodec = entry.tileCodec;
       }
-      tileCodec = entry.tileCodec;
-      if (entry.virtualDimension > maxVirtualDim) {
-        maxVirtualDim = entry.virtualDimension;
-      }
-      let m8k = 0;
-      let m4k = 0;
-      let m2k = 0;
-      let m1k = 0;
-      let m512 = 0;
-      let m256 = 0;
-      for (const poolIdx of entry.residentTiles.values()) {
-        const s = this._poolSlots[poolIdx];
-        if (s === undefined) {
-          continue;
-        }
-        if (s.mip === 0) {
-          m8k++;
-        } else if (s.mip === 1) {
-          m4k++;
-        } else if (s.mip === 2) {
-          m2k++;
-        } else if (s.mip === 3) {
-          m1k++;
-        } else if (s.mip === 4) {
-          m512++;
-        } else if (s.mip === 5) {
-          m256++;
-        }
-      }
-      total8k += m8k;
-      total4k += m4k;
-      total2k += m2k;
-      total1k += m1k;
-      total512 += m512;
-      total256 += m256;
-
-      // Unified tier encoding (0=tail, 1=256, 2=512, 3=1K, 4=2K, 5=4K, 6=8K) + bit3(8)=visible.
-      const chars32 = new Array<string>(1024);
-      for (let y32 = 0; y32 < 32; y32++) {
-        for (let x32 = 0; x32 < 32; x32++) {
-          const idx32 = y32 * 32 + x32;
-          const pt = entry.ptMip1[idx32]!;
-          const resPtMip = (pt >>> 16) & 0xf;
-          const tier = resPtMip <= this._maxPtMip ? Math.min(5, 6 - resPtMip) : 0;
-          let vis = 0;
-          for (let dy = 0; dy < 2 && vis === 0; dy++) {
-            const rowBase = (y32 * 2 + dy) * 64;
-            for (let dx = 0; dx < 2; dx++) {
-              const c64 = rowBase + x32 * 2 + dx;
-              if ((entry.visibleMask64[c64 >>> 5]! & (1 << (c64 & 31))) !== 0) {
-                vis = 8;
-                break;
-              }
-            }
-          }
-          chars32[idx32] = String.fromCharCode(48 + (tier | vis));
-        }
-      }
-
-      let grid64: string | undefined;
-      if (entry.virtualDimension >= 8192) {
-        const chars64 = new Array<string>(4096);
-        for (let idx = 0; idx < 4096; idx++) {
-          const pt = entry.ptMip0[idx]!;
-          const resPtMip = (pt >>> 16) & 0xf;
-          const tier = resPtMip <= this._maxPtMip ? 6 - resPtMip : 0;
-          const vis = (entry.visibleMask64[idx >>> 5]! & (1 << (idx & 31))) !== 0 ? 8 : 0;
-          chars64[idx] = String.fromCharCode(48 + (tier | vis));
-        }
-        grid64 = chars64.join('');
-      }
-
-      materials.push({
-        name: entry.name,
-        slot: entry.slot,
-        virtualDimension: entry.virtualDimension,
-        tiles8k: m8k,
-        tiles4k: m4k,
-        tiles2k: m2k,
-        tiles1k: m1k,
-        tiles512: m512,
-        ...(this._maxPtMip >= 5 ? { tiles256: m256 } : {}),
-        gpuVisible: entry.gpuVisible,
-        gpuDemandedDimension: entry.gpuDemandedDimension,
-        gpuRequiredTexels: entry.gpuRequiredTexels,
-        grid32: chars32.join(''),
-        ...(grid64 === undefined ? {} : { grid64 }),
-      });
     }
 
     const poolBytes = this._computePoolBytes();
@@ -1085,26 +419,26 @@ export class SvtTextureBank {
       paused: this._paused,
       poolFormat: this._poolFormat,
       tileCodec,
-      virtualDimension: maxVirtualDim,
+      virtualDimension: summary.maxVirtualDim,
       tailDimension: this._tailTargetDim,
-      poolSlotsUsed: usedSlots,
+      poolSlotsUsed: summary.usedSlots,
       poolSlotsAllocated: this._poolSlots.length,
       poolSlotsMax: SVT_MAX_SLOTS,
       poolAtlasDim: this._poolAtlasDim,
       tailLayers: this._tailLayers,
       hotLockedSlots: this._hotLockedSlots,
       vtMipBias: Number(this._vtMipBias.toFixed(2)),
-      tiles8k: total8k,
-      tiles4k: total4k,
-      tiles2k: total2k,
-      tiles1k: total1k,
-      tiles512: total512,
-      ...(this._maxPtMip >= 5 ? { tiles256: total256 } : {}),
-      totalVirtualTiles8k: materials.reduce(
+      tiles8k: summary.total8k,
+      tiles4k: summary.total4k,
+      tiles2k: summary.total2k,
+      tiles1k: summary.total1k,
+      tiles512: summary.total512,
+      ...(this._maxPtMip >= 5 ? { tiles256: summary.total256 } : {}),
+      totalVirtualTiles8k: summary.materials.reduce(
         (s, m) => s + ((m.virtualDimension ?? 4096) >= 8192 ? 4096 : 0),
         0
       ),
-      totalVirtualTiles4k: materials.length * 1024,
+      totalVirtualTiles4k: summary.materials.length * 1024,
       tileRequests: this._tileRequestCount,
       tileUploads: this._tileUploadCount,
       tileEvictions: this._tileEvictionCount,
@@ -1113,7 +447,7 @@ export class SvtTextureBank {
       poolBytes,
       tailBytes,
       totalGpuBytes,
-      materials,
+      materials: summary.materials,
     };
   }
 
@@ -1122,31 +456,27 @@ export class SvtTextureBank {
       return;
     }
     this._destroyed = true;
-    for (const entry of this._materialsBySlot.values()) {
-      entry.alive = false;
-      entry.controller.abort();
-    }
-    this._materialsBySlot.clear();
-    this._materialsBySvtIdx.fill(undefined);
     this._clearPendingUploads();
     this._pendingFetchQueue.length = 0;
-    this._inFlightKeys.clear();
-    this._freshSlotFrames.clear();
     this._mipmapGenerator.destroy();
-    this._uniformBuffer.destroy();
-    this._pageTableTex.destroy();
-    this._physAlbedoTex.destroy();
-    this._physArmTex.destroy();
-    this._physNormalTex.destroy();
-    this._tailAlbedoTex.destroy();
-    this._tailArmTex.destroy();
-    this._tailNormalTex.destroy();
-    this._feedbackBuffer.destroy();
-    this._readbackBuffers[0].destroy();
-    this._readbackBuffers[1].destroy();
+    this._destroyBaseResources();
   }
 
-  // --- Internal GPU resource & streaming helpers ---
+  // --- Shared base hooks ---
+
+  protected override _onPoolOrTailTexturesRecreated(): void {
+    this._forwardBindGroup = this._buildForwardBindGroup();
+  }
+
+  protected override _hasPendingWorkBlockingShrink(): boolean {
+    return this._pendingUploads.length > 0;
+  }
+
+  protected override _onFeedbackDataReady(data: Uint32Array, activeMaterialLimit: number): void {
+    this._processFeedbackData(data, activeMaterialLimit);
+  }
+
+  // --- glTF-specific codec, tail, fetch & upload helpers ---
 
   private _deviceCapsForPool(): { readonly bc: boolean; readonly astc: boolean; readonly etc2: boolean } {
     return {
@@ -1165,18 +495,13 @@ export class SvtTextureBank {
     signal: AbortSignal
   ): Promise<DecodedTexturePayload> {
     if (cacheBinding !== undefined) {
-      const op = cacheBinding.requestOperation({ url, signal }, 15);
-      const blob = await op.promise;
-      let bytes: ArrayBuffer;
-      try {
-        bytes = await blob.arrayBuffer();
-        cacheBinding.accept(blob);
-      } catch (err) {
-        cacheBinding.reject(blob);
-        throw err;
-      } finally {
-        cacheBinding.release(blob);
-      }
+      const { buffer: bytes } = await fetchCachedBytes({
+        resources: this._resources,
+        cacheBinding,
+        url,
+        signal,
+        priority: 15,
+      });
       signal.throwIfAborted();
       const decOp = this._resources.decodeTexture({ bytes, caps, usage, srgbHint }, signal, 15);
       return await decOp.promise;
@@ -1190,25 +515,14 @@ export class SvtTextureBank {
     cacheBinding: CacheBinding | undefined,
     signal: AbortSignal
   ): Promise<ImageBitmap> {
-    if (cacheBinding !== undefined) {
-      const op = cacheBinding.requestOperation({ url, signal }, 15);
-      const blob = await op.promise;
-      try {
-        const bmp = await createImageBitmap(blob);
-        cacheBinding.accept(blob);
-        return bmp;
-      } catch (err) {
-        cacheBinding.reject(blob);
-        throw err;
-      } finally {
-        cacheBinding.release(blob);
-      }
-    }
-    const op = this._resources.fetch({ url, responseType: 'blob', signal }, 15);
-    const res = (await op.promise) as Blob | { readonly blob: Blob };
-    const blob = res instanceof Blob ? res : res.blob;
-    signal.throwIfAborted();
-    return await createImageBitmap(blob);
+    const { bitmap } = await fetchCachedImageBitmap({
+      resources: this._resources,
+      cacheBinding,
+      url,
+      signal,
+      priority: 15,
+    });
+    return bitmap;
   }
 
   private async _fetchArrayBuffer(
@@ -1216,27 +530,14 @@ export class SvtTextureBank {
     cacheBinding: CacheBinding | undefined,
     signal: AbortSignal
   ): Promise<ArrayBuffer> {
-    if (cacheBinding !== undefined) {
-      const op = cacheBinding.requestOperation({ url, signal }, 15);
-      const blob = await op.promise;
-      try {
-        const buf = await blob.arrayBuffer();
-        cacheBinding.accept(blob);
-        return buf;
-      } catch (err) {
-        cacheBinding.reject(blob);
-        throw err;
-      } finally {
-        cacheBinding.release(blob);
-      }
-    }
-    const op = this._resources.fetch({ url, responseType: 'arraybuffer', signal }, 15);
-    const res = (await op.promise) as ArrayBuffer | Blob | { readonly blob: Blob };
-    if (res instanceof ArrayBuffer) {
-      return res;
-    }
-    const blob = res instanceof Blob ? res : res.blob;
-    return await blob.arrayBuffer();
+    const { buffer } = await fetchCachedBytes({
+      resources: this._resources,
+      cacheBinding,
+      url,
+      signal,
+      priority: 15,
+    });
+    return buffer;
   }
 
   private async _uploadBitmapTailChannel(
@@ -1336,8 +637,6 @@ export class SvtTextureBank {
       uploaded++;
     }
     if (uploaded === 0 && payload.levels.length > 0) {
-      // Single-level tail larger than target tailDim (e.g. 256px mip0 without mipchain in 128px dense mode):
-      // box-downsample RGBA8 on CPU; for hardware BC/ASTC/ETC2 warn explicitly instead of silently leaving black.
       const smallest = payload.levels[payload.levels.length - 1]!;
       if (
         (payload.format === 'rgba8unorm' || payload.format === 'rgba8unorm-srgb') &&
@@ -1351,29 +650,9 @@ export class SvtTextureBank {
         while (curW > tailDim || curH > tailDim) {
           const nextW = Math.max(1, curW >>> 1);
           const nextH = Math.max(1, curH >>> 1);
-          const nextData = new Uint8Array(nextW * nextH * 4);
-          for (let y = 0; y < nextH; y++) {
-            const sy0 = Math.min(curH - 1, y * 2) * curRowBytes;
-            const sy1 = Math.min(curH - 1, y * 2 + 1) * curRowBytes;
-            const dstRow = y * nextW * 4;
-            for (let x = 0; x < nextW; x++) {
-              const sx0 = Math.min(curW - 1, x * 2) * 4;
-              const sx1 = Math.min(curW - 1, x * 2 + 1) * 4;
-              const d = dstRow + x * 4;
-              for (let c = 0; c < 4; c++) {
-                nextData[d + c] =
-                  (curData[sy0 + sx0 + c]! +
-                    curData[sy0 + sx1 + c]! +
-                    curData[sy1 + sx0 + c]! +
-                    curData[sy1 + sx1 + c]! +
-                    2) >>>
-                  2;
-              }
-            }
-          }
+          curData = _boxDownsampleRgba8(curData, curW, curH, curRowBytes, nextW, nextH);
           curW = nextW;
           curH = nextH;
-          curData = nextData;
           curRowBytes = nextW * 4;
         }
         for (let dstMip = 0; dstMip < this._tailMipCount; dstMip++) {
@@ -1388,29 +667,9 @@ export class SvtTextureBank {
           }
           const nextW = Math.max(4, curW >>> 1);
           const nextH = Math.max(4, curH >>> 1);
-          const nextData = new Uint8Array(nextW * nextH * 4);
-          for (let y = 0; y < nextH; y++) {
-            const sy0 = Math.min(curH - 1, y * 2) * curRowBytes;
-            const sy1 = Math.min(curH - 1, y * 2 + 1) * curRowBytes;
-            const dstRow = y * nextW * 4;
-            for (let x = 0; x < nextW; x++) {
-              const sx0 = Math.min(curW - 1, x * 2) * 4;
-              const sx1 = Math.min(curW - 1, x * 2 + 1) * 4;
-              const d = dstRow + x * 4;
-              for (let c = 0; c < 4; c++) {
-                nextData[d + c] =
-                  (curData[sy0 + sx0 + c]! +
-                    curData[sy0 + sx1 + c]! +
-                    curData[sy1 + sx0 + c]! +
-                    curData[sy1 + sx1 + c]! +
-                    2) >>>
-                  2;
-              }
-            }
-          }
+          curData = _boxDownsampleRgba8(curData, curW, curH, curRowBytes, nextW, nextH);
           curW = nextW;
           curH = nextH;
-          curData = nextData;
           curRowBytes = nextW * 4;
         }
       } else {
@@ -1421,298 +680,21 @@ export class SvtTextureBank {
     }
   }
 
-  private async _consumeReadbackAsync(rbIdx: number, rbBuf: GPUBuffer): Promise<void> {
-    try {
-      await rbBuf.mapAsync(1 /* GPUMapMode.READ */);
-      try {
-        if (!this._destroyed) {
-          const activeCount = this._readbackActiveCount[rbIdx] ?? 0;
-          const byteLen = activeCount > 0 ? activeCount * SVT_FB_STRIDE * 4 : SVT_FB_BYTES;
-          const view = new Uint32Array(rbBuf.getMappedRange(0, byteLen));
-          this._processFeedbackData(view, activeCount > 0 ? activeCount : SVT_MAX_MATERIALS);
-        }
-      } finally {
-        rbBuf.unmap();
-      }
-    } catch {
-      // Ignore unmap/abort during shutdown.
-    } finally {
-      this._readbackMapped[rbIdx] = false;
-    }
-  }
-
   private _processFeedbackData(data: Uint32Array, activeMaterialLimit = SVT_MAX_MATERIALS): void {
-    if (this._destroyed) {
+    const res = this._decodeFeedbackAndUpdateBias(data, activeMaterialLimit, {
+      skipMaterialDemand: (entry) => entry.tileUrlTemplate === undefined,
+      isTilePendingOrQueued: (key) => this._inFlightKeys.has(key),
+      flushBiasImmediately: true,
+    });
+    if (res === undefined) {
       return;
     }
-    if (this._biasSettleSkipReadbacks > 0) {
-      this._biasSettleSkipReadbacks--;
-      return;
-    }
-
-    const frame = this._frameCounter;
-    const wanted: WantedTile[] = [];
-    const m0CoveredOfM1 = this._m0CoveredOfM1;
-    const m1CoveredOfM2 = this._m1CoveredOfM2;
-    const m2CoveredOfM3 = this._m2CoveredOfM3;
-    const m3CoveredOfM4 = this._m3CoveredOfM4;
-    const m4CoveredOfM5 = this._m4CoveredOfM5;
-    const limit = Math.min(SVT_MAX_MATERIALS, activeMaterialLimit);
-
-    for (let svtIdx = 0; svtIdx < limit; svtIdx++) {
-      const entry = this._materialsBySvtIdx[svtIdx];
-      if (entry === undefined || !entry.alive || !entry.ready) {
-        continue;
-      }
-      const base = svtIdx * SVT_FB_STRIDE;
-      let anyVis = false;
-      for (let w = 0; w < 128; w++) {
-        const mask = data[base + SVT_FB_VIS_OFF + w]!;
-        entry.visibleMask64[w] = mask;
-        if (mask !== 0) {
-          anyVis = true;
-        }
-      }
-      entry.gpuVisible = anyVis;
-
-      // Read 16-bin texel histogram for diagnostics (p98 demanded texels, covers 64px .. 16384px).
-      let totalSamples = 0;
-      for (let b = 0; b < 16; b++) {
-        totalSamples += data[base + SVT_FB_HIST_OFF + b]!;
-      }
-      if (totalSamples > 0) {
-        const target98 = Math.max(1, Math.ceil(totalSamples * 0.98));
-        let acc = 0;
-        let p98Bin = 0;
-        for (let b = 0; b < 16; b++) {
-          acc += data[base + SVT_FB_HIST_OFF + b]!;
-          if (acc >= target98) {
-            p98Bin = b;
-            break;
-          }
-        }
-        entry.gpuRequiredTexels = Math.round(Math.pow(2, 6.25 + p98Bin * 0.5));
-      } else {
-        entry.gpuRequiredTexels = 0;
-      }
-
-      if (entry.tileUrlTemplate === undefined) {
-        entry.gpuDemandedDimension = this._tailTargetDim;
-        continue;
-      }
-
-      m0CoveredOfM1.fill(0);
-      m1CoveredOfM2.fill(0);
-      m2CoveredOfM3.fill(0);
-      m3CoveredOfM4.fill(0);
-      m4CoveredOfM5.fill(0);
-      let minDemandedPtMip = this._maxPtMip + 1; // 5=256 tail (Scheme A), 6=128 tail
-
-      // ptMip 0 (8K: 64x64) — active only for native 8K materials (minPtMip === 0).
-      if (entry.minPtMip === 0) {
-        for (let i = 0; i < 4096; i++) {
-          const w0 = data[base + i]!;
-          if (w0 === 0) {
-            continue;
-          }
-          const tx = i & 63;
-          const ty = i >>> 6;
-          const p1Idx = (ty >>> 1) * 32 + (tx >>> 1);
-          const w1 = data[base + 4096 + p1Idx]!;
-          if (w0 <= 2 && w1 >= 16) {
-            continue;
-          }
-          m0CoveredOfM1[p1Idx] = m0CoveredOfM1[p1Idx]! + 1;
-          if (minDemandedPtMip > 0) {
-            minDemandedPtMip = 0;
-          }
-          wanted.push({ svtIdx, mip: 0, tx, ty, key: packSvtTileKey(svtIdx, 0, tx, ty), weight: w0 });
-        }
-      }
-
-      // ptMip 1 (4K: 32x32) — skip when all 4 child 8K tiles are already demanded!
-      for (let i = 0; i < 1024; i++) {
-        const w1 = data[base + 4096 + i]!;
-        if (w1 === 0) {
-          continue;
-        }
-        const tx = i & 31;
-        const ty = i >>> 5;
-        const p2Idx = (ty >>> 1) * 16 + (tx >>> 1);
-        if (m0CoveredOfM1[i] === 4) {
-          m1CoveredOfM2[p2Idx] = m1CoveredOfM2[p2Idx]! + 1;
-          continue;
-        }
-        const w2 = data[base + 5120 + p2Idx]!;
-        if (w1 <= 2 && w2 >= 16) {
-          continue;
-        }
-        m1CoveredOfM2[p2Idx] = m1CoveredOfM2[p2Idx]! + 1;
-        if (minDemandedPtMip > 1) {
-          minDemandedPtMip = 1;
-        }
-        wanted.push({ svtIdx, mip: 1, tx, ty, key: packSvtTileKey(svtIdx, 1, tx, ty), weight: w1 });
-      }
-
-      // ptMip 2 (2K: 16x16) — skip when all 4 child 4K tiles are already covered!
-      for (let i = 0; i < 256; i++) {
-        const w2 = data[base + 5120 + i]!;
-        if (w2 === 0) {
-          continue;
-        }
-        const tx = i & 15;
-        const ty = i >>> 4;
-        const p3Idx = (ty >>> 1) * 8 + (tx >>> 1);
-        if (m1CoveredOfM2[i] === 4) {
-          m2CoveredOfM3[p3Idx] = m2CoveredOfM3[p3Idx]! + 1;
-          continue;
-        }
-        const w3 = data[base + 5376 + p3Idx]!;
-        if (w2 <= 2 && w3 >= 16) {
-          continue;
-        }
-        m2CoveredOfM3[p3Idx] = m2CoveredOfM3[p3Idx]! + 1;
-        if (minDemandedPtMip > 2) {
-          minDemandedPtMip = 2;
-        }
-        wanted.push({ svtIdx, mip: 2, tx, ty, key: packSvtTileKey(svtIdx, 2, tx, ty), weight: w2 });
-      }
-
-      // ptMip 3 (1K: 8x8) — skip when all 4 child 2K regions are already covered!
-      for (let i = 0; i < 64; i++) {
-        const w3 = data[base + 5376 + i]!;
-        if (w3 === 0) {
-          continue;
-        }
-        const tx = i & 7;
-        const ty = i >>> 3;
-        const p4Idx = (ty >>> 1) * 4 + (tx >>> 1);
-        if (m2CoveredOfM3[i] === 4) {
-          m3CoveredOfM4[p4Idx] = m3CoveredOfM4[p4Idx]! + 1;
-          continue;
-        }
-        const w4 = data[base + 5440 + p4Idx]!;
-        if (w3 <= 2 && w4 >= 16) {
-          continue;
-        }
-        m3CoveredOfM4[p4Idx] = m3CoveredOfM4[p4Idx]! + 1;
-        if (minDemandedPtMip > 3) {
-          minDemandedPtMip = 3;
-        }
-        wanted.push({ svtIdx, mip: 3, tx, ty, key: packSvtTileKey(svtIdx, 3, tx, ty), weight: w3 });
-      }
-
-      // ptMip 4 (512: 4x4) — skip when all 4 child 1K regions are already covered!
-      for (let i = 0; i < 16; i++) {
-        const w4 = data[base + 5440 + i]!;
-        if (w4 === 0) {
-          continue;
-        }
-        const tx = i & 3;
-        const ty = i >>> 2;
-        const p5Idx = (ty >>> 1) * 2 + (tx >>> 1);
-        if (m3CoveredOfM4[i] === 4) {
-          m4CoveredOfM5[p5Idx] = m4CoveredOfM5[p5Idx]! + 1;
-          continue;
-        }
-        if (this._maxPtMip >= 5) {
-          const w5 = data[base + 5456 + p5Idx]!;
-          if (w4 <= 2 && w5 >= 16) {
-            continue;
-          }
-        }
-        m4CoveredOfM5[p5Idx] = m4CoveredOfM5[p5Idx]! + 1;
-        if (minDemandedPtMip > 4) {
-          minDemandedPtMip = 4;
-        }
-        wanted.push({ svtIdx, mip: 4, tx, ty, key: packSvtTileKey(svtIdx, 4, tx, ty), weight: w4 });
-      }
-
-      // ptMip 5 (256: 2x2) — active only when tailDimension === 128 (_maxPtMip === 5).
-      if (this._maxPtMip >= 5) {
-        for (let i = 0; i < 4; i++) {
-          const w5 = data[base + 5456 + i]!;
-          if (w5 === 0 || m4CoveredOfM5[i] === 4) {
-            continue;
-          }
-          const tx = i & 1;
-          const ty = i >>> 1;
-          if (minDemandedPtMip > 5) {
-            minDemandedPtMip = 5;
-          }
-          wanted.push({ svtIdx, mip: 5, tx, ty, key: packSvtTileKey(svtIdx, 5, tx, ty), weight: w5 });
-        }
-      }
-
-      entry.gpuDemandedDimension = anyVis
-        ? Math.min(entry.virtualDimension, Math.max(this._tailTargetDim, 8192 >>> minDemandedPtMip))
-        : this._tailTargetDim;
-    }
-
-    // Pin all visible resident tiles first so LRU active-lock never evicts on-screen tiles.
-    const missing: WantedTile[] = [];
-    for (const w of wanted) {
-      const entry = this._materialsBySvtIdx[w.svtIdx]!;
-      const existingSlot = entry.residentTiles.get(w.key);
-      if (existingSlot !== undefined) {
-        const slotRec = this._poolSlots[existingSlot];
-        if (slotRec !== undefined) {
-          slotRec.lastUsedFrame = frame;
-        }
-      } else if (!this._paused && !this._inFlightKeys.has(w.key)) {
-        missing.push(w);
-      }
-    }
-
-    // Count hot-locked slots & apply UE5 adaptive pool oversubscription guard (80% / 42%).
-    const lockCutoff = frame - ACTIVE_LOCK_FRAMES;
-    let hotCount = 0;
-    for (const s of this._poolSlots) {
-      if (s.key !== undefined && s.lastUsedFrame >= lockCutoff) {
-        hotCount++;
-      }
-    }
-    this._hotLockedSlots = hotCount;
-    this._lastWantedCount = wanted.length;
-    if (pickSvtShrinkTargetSide(Math.max(hotCount, wanted.length)) >= this._poolSlotsPerRow) {
-      this._shrinkEligibleSinceMs = undefined;
-    }
-
-    const highWater = Math.floor(SVT_MAX_SLOTS * 0.8);
-    const lowWater = Math.floor(SVT_MAX_SLOTS * 0.42);
-    const prevBias = this._vtMipBias;
-    let biasJustBumped = false;
-    if (wanted.length > highWater) {
-      if (this._vtMipBias < 2.5) {
-        this._vtMipBias = Number(Math.min(2.5, this._vtMipBias + 0.25).toFixed(2));
-        this._lowPressureTicks = 0;
-        this._biasSettleSkipReadbacks = 1;
-        biasJustBumped = true;
-      }
-    } else if (wanted.length < lowWater && this._vtMipBias > BASE_MIP_BIAS) {
-      this._lowPressureTicks++;
-      if (this._lowPressureTicks >= 2) {
-        const dropStep = wanted.length < Math.floor(lowWater * 0.6) ? 0.5 : 0.25;
-        this._vtMipBias = Number(Math.max(BASE_MIP_BIAS, this._vtMipBias - dropStep).toFixed(2));
-        this._lowPressureTicks = 0;
-        this._biasSettleSkipReadbacks = 1;
-      }
-    } else {
-      this._lowPressureTicks = 0;
-    }
-    if (Math.abs(this._vtMipBias - prevBias) > 1e-4) {
-      this._writeHeaderUniform();
-      this.flushUniforms();
-    }
-
-    if (this._paused || biasJustBumped || missing.length === 0) {
+    if (this._paused || res.biasJustBumped || res.missing.length === 0) {
       this._pendingFetchQueue.length = 0;
       return;
     }
-
-    // Prioritize highest screen-pixel coverage first and keep all 12 concurrent fetch lanes continuously saturated.
-    missing.sort((a, b) => b.weight - a.weight);
-    this._pendingFetchQueue = missing;
+    res.missing.sort((a, b) => b.weight - a.weight);
+    this._pendingFetchQueue = res.missing;
     this._pumpFetchQueue();
   }
 
@@ -1720,7 +702,7 @@ export class SvtTextureBank {
     if (this._destroyed || this._paused) {
       return;
     }
-    while (this._activeFetches < MAX_CONCURRENT_TILE_FETCHES && this._pendingFetchQueue.length > 0) {
+    while (this._activeFetches < SVT_MAX_CONCURRENT_TILE_FETCHES && this._pendingFetchQueue.length > 0) {
       const w = this._pendingFetchQueue.shift()!;
       const entry = this._materialsBySvtIdx[w.svtIdx];
       if (
@@ -1739,12 +721,10 @@ export class SvtTextureBank {
     }
   }
 
-  private async _fetchTile(entry: SvtMaterialEntry, w: WantedTile): Promise<void> {
+  private async _fetchTile(entry: SvtMaterialEntry, w: SvtWantedTile): Promise<void> {
     const signal = entry.controller.signal;
     const tmpl = entry.tileUrlTemplate!;
     const hasRole = /\{role\}|%7[bB]role%7[dD]/.test(tmpl);
-    // Convert unified 8K-anchored ptMip (0=8K, 1=4K, 2=2K, 3=1K) to material-local mip index
-    // (for 8K: 0..3; for 4K: 0..2, preserving 100% compatibility with existing 4K tile URLs).
     const srcMip = Math.max(0, w.mip - entry.minPtMip);
     try {
       if (entry.tileCodec === 'image') {
@@ -1787,7 +767,6 @@ export class SvtTextureBank {
             nor,
           });
         } else {
-          // Packed 3-WebP packet: [lenD:u32, lenA:u32, lenN:u32] + webpD + webpA + webpN
           const buf = await this._fetchArrayBuffer(
             resolveSvtTileUrl(tmpl, srcMip, w.tx, w.ty),
             entry.cacheBinding,
@@ -1829,7 +808,6 @@ export class SvtTextureBank {
           });
         }
       } else if (hasRole) {
-        // Unified multi-codec per-channel hardware tile (DDS, DDS+Zstd, KTX2 Raw+Zstd, KTX2 BasisU)
         const caps = this._deviceCapsForPool();
         const [albedo, arm, normal] = await Promise.all([
           this._decodeTextureUrl(
@@ -1872,7 +850,6 @@ export class SvtTextureBank {
           normal,
         });
       } else {
-        // Packed 55,488 B raw 3-channel BC7+BC7+BC5 packet
         const buf = await this._fetchArrayBuffer(
           resolveSvtTileUrl(tmpl, srcMip, w.tx, w.ty),
           entry.cacheBinding,
@@ -1892,7 +869,7 @@ export class SvtTextureBank {
         });
       }
     } catch {
-      // Transient fetch/abort failure; tile remains on 512px fallback and will retry if still visible.
+      // Transient fetch/abort failure; tile remains on tail fallback and retries if still visible.
     } finally {
       this._inFlightKeys.delete(w.key);
       this._activeFetches = Math.max(0, this._activeFetches - 1);
@@ -1904,7 +881,7 @@ export class SvtTextureBank {
     if (this._pendingUploads.length === 0) {
       return 0;
     }
-    const batchCount = Math.min(MAX_TILE_UPLOADS_PER_FRAME, this._pendingUploads.length);
+    const batchCount = Math.min(SVT_MAX_TILE_UPLOADS_PER_FRAME, this._pendingUploads.length);
     this._ensureCapacityForIncoming(batchCount);
 
     const queue = this._backend.device.queue;
@@ -1936,8 +913,8 @@ export class SvtTextureBank {
       const oy = slot.slotY * SVT_TILE_PHYS;
 
       if (job.kind === 'packedBc') {
-        const bpr = (SVT_TILE_PHYS / 4) * 16; // 34 * 16 = 544 B
-        const rows = SVT_TILE_PHYS / 4; // 34
+        const bpr = (SVT_TILE_PHYS / 4) * 16;
+        const rows = SVT_TILE_PHYS / 4;
         queue.writeTexture(
           { texture: this._physAlbedoTex, mipLevel: 0, origin: { x: ox, y: oy, z: 0 } },
           job.data.subarray(0, SVT_TILE_BC_CHANNEL_BYTES),
@@ -2029,587 +1006,7 @@ export class SvtTextureBank {
   }
 
   private _allocateSlot(): SvtSlotRecord | undefined {
-    // 1. Prefer an empty slot.
-    for (const s of this._poolSlots) {
-      if (s.key === undefined) {
-        return s;
-      }
-    }
-    // 2. Evict oldest non-hot-locked LRU slot (UE5 Active-Lock Pin Guard).
-    let victim: SvtSlotRecord | undefined;
-    let oldest = Number.POSITIVE_INFINITY;
-    const lockCutoff = this._frameCounter - ACTIVE_LOCK_FRAMES;
-    for (const s of this._poolSlots) {
-      if (s.lastUsedFrame < lockCutoff && s.lastUsedFrame < oldest) {
-        oldest = s.lastUsedFrame;
-        victim = s;
-      }
-    }
-    return victim;
-  }
-
-  private _rebuildDirtyPageTables(): void {
-    const queue = this._backend.device.queue;
-    for (let i = 0; i < SVT_MAX_MATERIALS; i++) {
-      const entry = this._materialsBySvtIdx[i];
-      if (entry === undefined || !entry.alive || entry.ptDirtyMaxMip < 0) {
-        continue;
-      }
-      const dirtyMax = Math.min(entry.ptDirtyMaxMip, this._maxPtMip);
-      entry.ptDirtyMaxMip = -1;
-      if (dirtyMax < entry.minPtMip) {
-        continue;
-      }
-
-      // Clear only dirty active mip levels (4K skips ptMip0 = -75%, tail=256 skips ptMip5).
-      if (dirtyMax >= 5) {
-        entry.ptMip5.fill(SVT_INVALID_PT_ENTRY);
-      }
-      if (dirtyMax >= 4) {
-        entry.ptMip4.fill(SVT_INVALID_PT_ENTRY);
-      }
-      if (dirtyMax >= 3) {
-        entry.ptMip3.fill(SVT_INVALID_PT_ENTRY);
-      }
-      if (dirtyMax >= 2) {
-        entry.ptMip2.fill(SVT_INVALID_PT_ENTRY);
-      }
-      if (dirtyMax >= 1) {
-        entry.ptMip1.fill(SVT_INVALID_PT_ENTRY);
-      }
-      if (entry.minPtMip === 0) {
-        entry.ptMip0.fill(SVT_INVALID_PT_ENTRY);
-      }
-
-      // Direct write resident tiles for rebuilt levels only.
-      for (const poolIdx of entry.residentTiles.values()) {
-        const s = this._poolSlots[poolIdx];
-        if (s === undefined || s.svtIdx !== entry.svtIdx || s.mip > dirtyMax || s.mip < entry.minPtMip) {
-          continue;
-        }
-        const freshBit = this._freshSlotFrames.has(poolIdx) ? SVT_PT_FLAG_FRESH : 0;
-        const packed = ((s.mip & 0xf) << 16) | ((s.slotY & 0xff) << 8) | (s.slotX & 0xff) | freshBit;
-        if (s.mip === 5) {
-          entry.ptMip5[s.ty * 2 + s.tx] = packed;
-        } else if (s.mip === 4) {
-          entry.ptMip4[s.ty * 4 + s.tx] = packed;
-        } else if (s.mip === 3) {
-          entry.ptMip3[s.ty * 8 + s.tx] = packed;
-        } else if (s.mip === 2) {
-          entry.ptMip2[s.ty * 16 + s.tx] = packed;
-        } else if (s.mip === 1) {
-          entry.ptMip1[s.ty * 32 + s.tx] = packed;
-        } else if (s.mip === 0) {
-          entry.ptMip0[s.ty * 64 + s.tx] = packed;
-        }
-      }
-
-      // Cascade fallback only across rebuilt levels (inheriting already-resident coarser ancestor when dirtyMax < maxPtMip).
-      if (dirtyMax >= 4 && this._maxPtMip >= 5) {
-        for (let y = 0; y < 4; y++) {
-          for (let x = 0; x < 4; x++) {
-            const idx = y * 4 + x;
-            if (entry.ptMip4[idx] === SVT_INVALID_PT_ENTRY) {
-              entry.ptMip4[idx] = entry.ptMip5[(y >>> 1) * 2 + (x >>> 1)]!;
-            }
-          }
-        }
-      }
-      if (dirtyMax >= 3) {
-        for (let y = 0; y < 8; y++) {
-          for (let x = 0; x < 8; x++) {
-            const idx = y * 8 + x;
-            if (entry.ptMip3[idx] === SVT_INVALID_PT_ENTRY) {
-              entry.ptMip3[idx] = entry.ptMip4[(y >>> 1) * 4 + (x >>> 1)]!;
-            }
-          }
-        }
-      }
-      if (dirtyMax >= 2) {
-        for (let y = 0; y < 16; y++) {
-          for (let x = 0; x < 16; x++) {
-            const idx = y * 16 + x;
-            if (entry.ptMip2[idx] === SVT_INVALID_PT_ENTRY) {
-              entry.ptMip2[idx] = entry.ptMip3[(y >>> 1) * 8 + (x >>> 1)]!;
-            }
-          }
-        }
-      }
-      if (dirtyMax >= 1) {
-        for (let y = 0; y < 32; y++) {
-          for (let x = 0; x < 32; x++) {
-            const idx = y * 32 + x;
-            if (entry.ptMip1[idx] === SVT_INVALID_PT_ENTRY) {
-              entry.ptMip1[idx] = entry.ptMip2[(y >>> 1) * 16 + (x >>> 1)]!;
-            }
-          }
-        }
-      }
-      if (entry.minPtMip === 0) {
-        for (let y = 0; y < 64; y++) {
-          for (let x = 0; x < 64; x++) {
-            const idx = y * 64 + x;
-            if (entry.ptMip0[idx] === SVT_INVALID_PT_ENTRY) {
-              entry.ptMip0[idx] = entry.ptMip1[(y >>> 1) * 32 + (x >>> 1)]!;
-            }
-          }
-        }
-      }
-
-      if (entry.minPtMip === 0) {
-        queue.writeTexture(
-          { texture: this._pageTableTex, mipLevel: 0, origin: { x: 0, y: 0, z: entry.svtIdx } },
-          entry.ptMip0,
-          { bytesPerRow: 64 * 4, rowsPerImage: 64 },
-          { width: 64, height: 64, depthOrArrayLayers: 1 }
-        );
-      }
-      if (dirtyMax >= 1) {
-        queue.writeTexture(
-          { texture: this._pageTableTex, mipLevel: 1, origin: { x: 0, y: 0, z: entry.svtIdx } },
-          entry.ptMip1,
-          { bytesPerRow: 32 * 4, rowsPerImage: 32 },
-          { width: 32, height: 32, depthOrArrayLayers: 1 }
-        );
-      }
-      if (dirtyMax >= 2) {
-        queue.writeTexture(
-          { texture: this._pageTableTex, mipLevel: 2, origin: { x: 0, y: 0, z: entry.svtIdx } },
-          entry.ptMip2,
-          { bytesPerRow: 16 * 4, rowsPerImage: 16 },
-          { width: 16, height: 16, depthOrArrayLayers: 1 }
-        );
-      }
-      if (dirtyMax >= 3) {
-        queue.writeTexture(
-          { texture: this._pageTableTex, mipLevel: 3, origin: { x: 0, y: 0, z: entry.svtIdx } },
-          entry.ptMip3,
-          { bytesPerRow: 8 * 4, rowsPerImage: 8 },
-          { width: 8, height: 8, depthOrArrayLayers: 1 }
-        );
-      }
-      if (dirtyMax >= 4) {
-        queue.writeTexture(
-          { texture: this._pageTableTex, mipLevel: 4, origin: { x: 0, y: 0, z: entry.svtIdx } },
-          entry.ptMip4,
-          { bytesPerRow: 4 * 4, rowsPerImage: 4 },
-          { width: 4, height: 4, depthOrArrayLayers: 1 }
-        );
-      }
-      if (dirtyMax >= 5) {
-        queue.writeTexture(
-          { texture: this._pageTableTex, mipLevel: 5, origin: { x: 0, y: 0, z: entry.svtIdx } },
-          entry.ptMip5,
-          { bytesPerRow: 2 * 4, rowsPerImage: 2 },
-          { width: 2, height: 2, depthOrArrayLayers: 1 }
-        );
-      }
-    }
-  }
-
-  private _createPhysTextures(dim: number): {
-    readonly albedo: GPUTexture;
-    readonly arm: GPUTexture;
-    readonly normal: GPUTexture;
-  } {
-    const device = this._backend.device;
-    const usage =
-      GPUTextureUsage.TEXTURE_BINDING |
-      GPUTextureUsage.COPY_DST |
-      GPUTextureUsage.COPY_SRC |
-      (this._formats.compressed ? 0 : GPUTextureUsage.RENDER_ATTACHMENT);
-    const size = { width: dim, height: dim, depthOrArrayLayers: 1 };
-    return {
-      albedo: device.createTexture({
-        label: `svt.phys.albedo ${dim} (${this._poolFormat})`,
-        size,
-        format: this._formats.albedo as GPUTextureFormat,
-        usage,
-      }),
-      arm: device.createTexture({
-        label: `svt.phys.arm ${dim} (${this._poolFormat})`,
-        size,
-        format: this._formats.arm as GPUTextureFormat,
-        usage,
-      }),
-      normal: device.createTexture({
-        label: `svt.phys.normal ${dim} (${this._poolFormat})`,
-        size,
-        format: this._formats.normal as GPUTextureFormat,
-        usage,
-      }),
-    };
-  }
-
-  private _createTailTextures(
-    dim: number,
-    mipCount: number,
-    layers: number
-  ): { readonly albedo: GPUTexture; readonly arm: GPUTexture; readonly normal: GPUTexture } {
-    const device = this._backend.device;
-    const usage =
-      GPUTextureUsage.TEXTURE_BINDING |
-      GPUTextureUsage.COPY_DST |
-      GPUTextureUsage.COPY_SRC |
-      (this._formats.compressed ? 0 : GPUTextureUsage.RENDER_ATTACHMENT);
-    const size = { width: dim, height: dim, depthOrArrayLayers: layers };
-    return {
-      albedo: device.createTexture({
-        label: `svt.tail.albedo ${dim}x${layers} (${this._poolFormat})`,
-        size,
-        mipLevelCount: mipCount,
-        format: this._formats.albedo as GPUTextureFormat,
-        usage,
-      }),
-      arm: device.createTexture({
-        label: `svt.tail.arm ${dim}x${layers} (${this._poolFormat})`,
-        size,
-        mipLevelCount: mipCount,
-        format: this._formats.arm as GPUTextureFormat,
-        usage,
-      }),
-      normal: device.createTexture({
-        label: `svt.tail.normal ${dim}x${layers} (${this._poolFormat})`,
-        size,
-        mipLevelCount: mipCount,
-        format: this._formats.normal as GPUTextureFormat,
-        usage,
-      }),
-    };
-  }
-
-  private _resizeTailArrays(nextDim: number, nextLayers: number): void {
-    const clampedLayers = Math.max(1, Math.min(SVT_MAX_MATERIALS, nextLayers));
-    const nextMipCount = nextDim >= this._tailTargetDim ? this._tailTargetMips : 1;
-    const next = this._createTailTextures(nextDim, nextMipCount, clampedLayers);
-    const oldAlbedo = this._tailAlbedoTex;
-    const oldArm = this._tailArmTex;
-    const oldNormal = this._tailNormalTex;
-    const copyLayers = Math.min(this._tailLayers, clampedLayers);
-
-    if (this._tailDim === nextDim && nextDim >= this._tailTargetDim && copyLayers > 0) {
-      const enc = this._backend.device.createCommandEncoder({
-        label: `svt.tail.resize ${this._tailLayers}->${clampedLayers}`,
-      });
-      const copyMips = Math.min(this._tailMipCount, nextMipCount);
-      for (let m = 0; m < copyMips; m++) {
-        const d = Math.max(4, nextDim >>> m);
-        const extent: GPUExtent3DStrict = { width: d, height: d, depthOrArrayLayers: copyLayers };
-        enc.copyTextureToTexture(
-          { texture: oldAlbedo, mipLevel: m, origin: { x: 0, y: 0, z: 0 } },
-          { texture: next.albedo, mipLevel: m, origin: { x: 0, y: 0, z: 0 } },
-          extent
-        );
-        enc.copyTextureToTexture(
-          { texture: oldArm, mipLevel: m, origin: { x: 0, y: 0, z: 0 } },
-          { texture: next.arm, mipLevel: m, origin: { x: 0, y: 0, z: 0 } },
-          extent
-        );
-        enc.copyTextureToTexture(
-          { texture: oldNormal, mipLevel: m, origin: { x: 0, y: 0, z: 0 } },
-          { texture: next.normal, mipLevel: m, origin: { x: 0, y: 0, z: 0 } },
-          extent
-        );
-      }
-      this._backend.device.queue.submit([enc.finish()]);
-    }
-
-    this._tailAlbedoTex = next.albedo;
-    this._tailArmTex = next.arm;
-    this._tailNormalTex = next.normal;
-    this._tailDim = nextDim;
-    this._tailMipCount = nextMipCount;
-    this._tailLayers = clampedLayers;
-    this._forwardBindGroup = this._buildForwardBindGroup();
-
-    oldAlbedo.destroy();
-    oldArm.destroy();
-    oldNormal.destroy();
-  }
-
-  private _ensureCapacityForIncoming(incomingCount: number): void {
-    if (incomingCount <= 0 || this._poolSlotsPerRow >= SVT_SLOTS_PER_ROW) {
-      return;
-    }
-    const lockCutoff = this._frameCounter - ACTIVE_LOCK_FRAMES;
-    let freeSlots = 0;
-    let evictableSlots = 0;
-    for (const s of this._poolSlots) {
-      if (s.key === undefined) {
-        freeSlots++;
-      } else if (s.lastUsedFrame < lockCutoff) {
-        evictableSlots++;
-      }
-    }
-    if (freeSlots + evictableSlots >= incomingCount) {
-      return;
-    }
-    const hotCount = this._poolSlots.length - freeSlots - evictableSlots;
-    // Grow lazily by actual resident + incoming demand so small views stay at 8x8 (64 slots) instead of jumping to 24x24!
-    const neededSlots = Math.min(SVT_MAX_SLOTS, hotCount + incomingCount);
-    const targetSide = pickSvtPoolSideForSlots(neededSlots);
-    if (targetSide > this._poolSlotsPerRow) {
-      this._growPhysicalPool(targetSide);
-    }
-  }
-
-  private _growPhysicalPool(nextSide: number): void {
-    const clampedSide = Math.min(SVT_SLOTS_PER_ROW, nextSide);
-    if (clampedSide <= this._poolSlotsPerRow) {
-      return;
-    }
-    const oldSide = this._poolSlotsPerRow;
-    const oldAtlasDim = this._poolAtlasDim;
-    const nextAtlasDim = clampedSide * SVT_TILE_PHYS;
-    const nextTex = this._createPhysTextures(nextAtlasDim);
-    const oldAlbedo = this._physAlbedoTex;
-    const oldArm = this._physArmTex;
-    const oldNormal = this._physNormalTex;
-
-    if (oldSide > 0) {
-      const enc = this._backend.device.createCommandEncoder({
-        label: `svt.pool.grow ${oldAtlasDim}->${nextAtlasDim}`,
-      });
-      const copyExtent: GPUExtent3DStrict = {
-        width: oldAtlasDim,
-        height: oldAtlasDim,
-        depthOrArrayLayers: 1,
-      };
-      enc.copyTextureToTexture(
-        { texture: oldAlbedo, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
-        { texture: nextTex.albedo, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
-        copyExtent
-      );
-      enc.copyTextureToTexture(
-        { texture: oldArm, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
-        { texture: nextTex.arm, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
-        copyExtent
-      );
-      enc.copyTextureToTexture(
-        { texture: oldNormal, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
-        { texture: nextTex.normal, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
-        copyExtent
-      );
-      this._backend.device.queue.submit([enc.finish()]);
-    }
-
-    for (let y = 0; y < clampedSide; y++) {
-      for (let x = 0; x < clampedSide; x++) {
-        if (x < oldSide && y < oldSide) {
-          continue;
-        }
-        this._poolSlots.push({
-          slotIndex: this._poolSlots.length,
-          slotX: x,
-          slotY: y,
-          key: undefined,
-          svtIdx: -1,
-          mip: -1,
-          tx: 0,
-          ty: 0,
-          lastUsedFrame: -1,
-        });
-      }
-    }
-
-    this._physAlbedoTex = nextTex.albedo;
-    this._physArmTex = nextTex.arm;
-    this._physNormalTex = nextTex.normal;
-    this._poolSlotsPerRow = clampedSide;
-    this._poolAtlasDim = nextAtlasDim;
-    this._shrinkEligibleSinceMs = undefined;
-    this._poolGrowCount++;
-    this._forwardBindGroup = this._buildForwardBindGroup();
-    this._writeHeaderUniform();
-    this.flushUniforms();
-
-    oldAlbedo.destroy();
-    oldArm.destroy();
-    oldNormal.destroy();
-  }
-
-  private _maybeShrinkPhysicalPool(nowMs: number): void {
-    if (this._poolSlotsPerRow === 0 || this._activeFetches > 0 || this._pendingUploads.length > 0) {
-      this._shrinkEligibleSinceMs = undefined;
-      return;
-    }
-    const lockCutoff = this._frameCounter - ACTIVE_LOCK_FRAMES;
-    let hotCount = 0;
-    for (const s of this._poolSlots) {
-      if (s.key !== undefined && s.lastUsedFrame >= lockCutoff) {
-        hotCount++;
-      }
-    }
-    this._hotLockedSlots = hotCount;
-    const feedbackStale = this._lastFeedbackEncodedMs > 0 && nowMs - this._lastFeedbackEncodedMs > 1000;
-    const activeDemand = feedbackStale ? 0 : Math.max(hotCount, this._lastWantedCount);
-    const targetSide = pickSvtShrinkTargetSide(activeDemand);
-    if (targetSide >= this._poolSlotsPerRow) {
-      this._shrinkEligibleSinceMs = undefined;
-      return;
-    }
-    if (this._shrinkEligibleSinceMs === undefined) {
-      this._shrinkEligibleSinceMs = nowMs;
-      return;
-    }
-    if (nowMs - this._shrinkEligibleSinceMs >= SVT_SHRINK_HYSTERESIS_MS) {
-      this._shrinkEligibleSinceMs = undefined;
-      this._shrinkPhysicalPool(targetSide);
-    }
-  }
-
-  private _shrinkPhysicalPool(nextSide: number): void {
-    if (nextSide >= this._poolSlotsPerRow) {
-      return;
-    }
-    const oldAlbedo = this._physAlbedoTex;
-    const oldArm = this._physArmTex;
-    const oldNormal = this._physNormalTex;
-
-    if (nextSide <= 0) {
-      this._freshSlotFrames.clear();
-      for (const entry of this._materialsBySlot.values()) {
-        if (entry.residentTiles.size > 0) {
-          entry.residentTiles.clear();
-          entry.ptDirtyMaxMip = this._maxPtMip;
-        }
-      }
-      const nextTex = this._createPhysTextures(SVT_DUMMY_DIM);
-      this._physAlbedoTex = nextTex.albedo;
-      this._physArmTex = nextTex.arm;
-      this._physNormalTex = nextTex.normal;
-      this._poolSlots = [];
-      this._poolSlotsPerRow = 0;
-      this._poolAtlasDim = SVT_DUMMY_DIM;
-      this._hotLockedSlots = 0;
-      this._poolShrinkCount++;
-      this._forwardBindGroup = this._buildForwardBindGroup();
-      this._rebuildDirtyPageTables();
-      this._writeHeaderUniform();
-      this.flushUniforms();
-      oldAlbedo.destroy();
-      oldArm.destroy();
-      oldNormal.destroy();
-      return;
-    }
-
-    const nextCap = nextSide * nextSide;
-    const occupied = this._poolSlots.filter((s) => s.key !== undefined);
-    occupied.sort((a, b) => b.lastUsedFrame - a.lastUsedFrame);
-    const kept = occupied.slice(0, nextCap);
-    for (let i = nextCap; i < occupied.length; i++) {
-      const ev = occupied[i]!;
-      const mat = this._materialsBySvtIdx[ev.svtIdx];
-      if (mat !== undefined && ev.key !== undefined) {
-        mat.residentTiles.delete(ev.key);
-        if (ev.mip > mat.ptDirtyMaxMip) {
-          mat.ptDirtyMaxMip = ev.mip;
-        }
-      }
-    }
-
-    const nextAtlasDim = nextSide * SVT_TILE_PHYS;
-    const nextTex = this._createPhysTextures(nextAtlasDim);
-    const nextSlots: SvtSlotRecord[] = new Array(nextCap);
-    for (let i = 0; i < nextCap; i++) {
-      nextSlots[i] = {
-        slotIndex: i,
-        slotX: i % nextSide,
-        slotY: Math.floor(i / nextSide),
-        key: undefined,
-        svtIdx: -1,
-        mip: -1,
-        tx: 0,
-        ty: 0,
-        lastUsedFrame: -1,
-      };
-    }
-
-    const enc = this._backend.device.createCommandEncoder({
-      label: `svt.pool.shrink ${this._poolAtlasDim}->${nextAtlasDim}`,
-    });
-    const tileExt: GPUExtent3DStrict = {
-      width: SVT_TILE_PHYS,
-      height: SVT_TILE_PHYS,
-      depthOrArrayLayers: 1,
-    };
-    for (let i = 0; i < kept.length; i++) {
-      const src = kept[i]!;
-      const dst = nextSlots[i]!;
-      const srcOrg = { x: src.slotX * SVT_TILE_PHYS, y: src.slotY * SVT_TILE_PHYS, z: 0 };
-      const dstOrg = { x: dst.slotX * SVT_TILE_PHYS, y: dst.slotY * SVT_TILE_PHYS, z: 0 };
-      enc.copyTextureToTexture(
-        { texture: oldAlbedo, mipLevel: 0, origin: srcOrg },
-        { texture: nextTex.albedo, mipLevel: 0, origin: dstOrg },
-        tileExt
-      );
-      enc.copyTextureToTexture(
-        { texture: oldArm, mipLevel: 0, origin: srcOrg },
-        { texture: nextTex.arm, mipLevel: 0, origin: dstOrg },
-        tileExt
-      );
-      enc.copyTextureToTexture(
-        { texture: oldNormal, mipLevel: 0, origin: srcOrg },
-        { texture: nextTex.normal, mipLevel: 0, origin: dstOrg },
-        tileExt
-      );
-      dst.key = src.key;
-      dst.svtIdx = src.svtIdx;
-      dst.mip = src.mip;
-      dst.tx = src.tx;
-      dst.ty = src.ty;
-      dst.lastUsedFrame = src.lastUsedFrame;
-      const mat = this._materialsBySvtIdx[dst.svtIdx];
-      if (mat !== undefined && dst.key !== undefined) {
-        mat.residentTiles.set(dst.key, dst.slotIndex);
-        mat.ptDirtyMaxMip = this._maxPtMip;
-      }
-    }
-    this._backend.device.queue.submit([enc.finish()]);
-
-    this._physAlbedoTex = nextTex.albedo;
-    this._physArmTex = nextTex.arm;
-    this._physNormalTex = nextTex.normal;
-    this._poolSlots = nextSlots;
-    this._freshSlotFrames.clear();
-    this._poolSlotsPerRow = nextSide;
-    this._poolAtlasDim = nextAtlasDim;
-    this._poolShrinkCount++;
-    this._forwardBindGroup = this._buildForwardBindGroup();
-    this._rebuildDirtyPageTables();
-    this._writeHeaderUniform();
-    this.flushUniforms();
-
-    oldAlbedo.destroy();
-    oldArm.destroy();
-    oldNormal.destroy();
-  }
-
-  private _computePoolBytes(): number {
-    if (this._poolSlotsPerRow <= 0) {
-      return 0;
-    }
-    const dim = this._poolAtlasDim;
-    const blocksPerSide = dim / this._formats.blockSize;
-    return blocksPerSide * blocksPerSide * this._formats.bytesPerBlock * 3;
-  }
-
-  private _computeTailBytes(): number {
-    if (this._tailDim < this._tailTargetDim) {
-      return 0;
-    }
-    let singleChannel = 0;
-    for (let m = 0; m < this._tailMipCount; m++) {
-      const d = Math.max(4, this._tailDim >>> m);
-      const blocks = Math.max(1, Math.ceil(d / this._formats.blockSize));
-      singleChannel += blocks * blocks * this._formats.bytesPerBlock;
-    }
-    return singleChannel * 3 * this._tailLayers;
-  }
-
-  private _computeMetaBytes(): number {
-    const pageTableBytes = (64 * 64 + 32 * 32 + 16 * 16 + 8 * 8 + 4 * 4 + 2 * 2) * 4 * SVT_MAX_MATERIALS;
-    return pageTableBytes + SVT_FB_BYTES * 3;
+    return this._allocatePoolSlot();
   }
 
   private _clearPendingUploads(): void {
@@ -2621,38 +1018,6 @@ export class SvtTextureBank {
       }
     }
     this._pendingUploads.length = 0;
-  }
-
-  private _activeFeedbackMaterialCount(): number {
-    for (let i = SVT_MAX_MATERIALS - 1; i >= 0; i--) {
-      const entry = this._materialsBySvtIdx[i];
-      if (entry !== undefined && entry.alive) {
-        return i + 1;
-      }
-    }
-    return 0;
-  }
-
-  private _markMaterialSlotDirty(slot: number): void {
-    if (slot < this._dirtyMatMinSlot) {
-      this._dirtyMatMinSlot = slot;
-    }
-    if (slot > this._dirtyMatMaxSlot) {
-      this._dirtyMatMaxSlot = slot;
-    }
-  }
-
-  private _writeHeaderUniform(): void {
-    const poolResetBit = this._poolResetFreshFrame === this._frameCounter ? 2 : 0;
-    this._uniformU32[0] = (this._heatmapOverlay ? 1 : 0) | poolResetBit;
-    this._uniformU32[1] = this._frameCounter >>> 0;
-    this._uniformU32[2] = this._materialsBySlot.size >>> 0;
-    this._uniformU32[3] = this._maxPtMip >>> 0;
-    this._uniformF32[4] = this._vtMipBias;
-    this._uniformF32[5] = this._poolAtlasDim > SVT_DUMMY_DIM ? this._poolAtlasDim : SVT_ATLAS_DIM;
-    this._uniformF32[6] = SVT_MAX_VIRTUAL_DIM;
-    this._uniformF32[7] = SVT_MAX_ANISO_LOG2;
-    this._headerDirty = true;
   }
 
   private _writeMaterialUniform(entry: SvtMaterialEntry): void {
@@ -2683,8 +1048,8 @@ export class SvtTextureBank {
     if (entry.doubleSided) {
       flags |= SVT_FLAG_DOUBLE_SIDED;
     }
-    this._uniformU32[base + 12] = entry.svtIdx >>> 0; // tailLayer
-    this._uniformU32[base + 13] = entry.svtIdx >>> 0; // svtMatIndex
+    this._uniformU32[base + 12] = entry.svtIdx >>> 0;
+    this._uniformU32[base + 13] = entry.svtIdx >>> 0;
     this._uniformU32[base + 14] = flags >>> 0;
     this._uniformU32[base + 15] = entry.virtualDimension >>> 0;
     this._markMaterialSlotDirty(entry.slot);
@@ -2740,4 +1105,30 @@ export class SvtTextureBank {
       ],
     });
   }
+}
+
+function _boxDownsampleRgba8(
+  src: Uint8Array,
+  srcW: number,
+  srcH: number,
+  srcRowBytes: number,
+  dstW: number,
+  dstH: number
+): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(dstW * dstH * 4);
+  for (let y = 0; y < dstH; y++) {
+    const sy0 = Math.min(srcH - 1, y * 2) * srcRowBytes;
+    const sy1 = Math.min(srcH - 1, y * 2 + 1) * srcRowBytes;
+    const dstRow = y * dstW * 4;
+    for (let x = 0; x < dstW; x++) {
+      const sx0 = Math.min(srcW - 1, x * 2) * 4;
+      const sx1 = Math.min(srcW - 1, x * 2 + 1) * 4;
+      const d = dstRow + x * 4;
+      for (let c = 0; c < 4; c++) {
+        out[d + c] =
+          (src[sy0 + sx0 + c]! + src[sy0 + sx1 + c]! + src[sy1 + sx0 + c]! + src[sy1 + sx1 + c]! + 2) >>> 2;
+      }
+    }
+  }
+  return out;
 }

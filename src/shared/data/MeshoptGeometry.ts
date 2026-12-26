@@ -1,13 +1,13 @@
 import { captureResourceFields } from './ResourceRequest.js';
-import { readNativeRootRequest } from '../nanite/NativeRoot.js';
-import type { NativeRootRequest } from '../nanite/NativeRoot.js';
+import { readResourceBlockRequest } from './ResourceBlock.js';
+import type { ResourceBlockRequest } from './ResourceBlock.js';
 import type { ModelGeometryData } from './ModelAsset.js';
 import { readModelPreparationResult } from './ModelPreparation.js';
 
 /** Explicit static XYZ32/uint32 triangle streams;mode/stride are fixed by stream role,not arbitrary decoder selectors. */
 export interface MeshoptGeometryRequest {
-  readonly positions: NativeRootRequest;
-  readonly indices: NativeRootRequest;
+  readonly positions: ResourceBlockRequest;
+  readonly indices: ResourceBlockRequest;
 }
 /** This codec role always decodes uint32 indices;the ordinary renderer may bind them without another layout decision. */
 export type MeshoptGeometryData = ModelGeometryData & { readonly indices: Uint32Array<ArrayBuffer> };
@@ -18,8 +18,8 @@ export type MeshoptGeometryData = ModelGeometryData & { readonly indices: Uint32
  */
 export function readMeshoptGeometryRequest(value: unknown): MeshoptGeometryRequest {
   const fields = captureResourceFields(value, new Set(['positions', 'indices']), 'meshopt geometry');
-  const positions = readNativeRootRequest(fields.positions);
-  const indices = readNativeRootRequest(fields.indices);
+  const positions = readResourceBlockRequest(fields.positions);
+  const indices = readResourceBlockRequest(fields.indices);
   if (
     positions.byteLength % 12 !== 0 ||
     indices.byteLength % 12 !== 0 ||

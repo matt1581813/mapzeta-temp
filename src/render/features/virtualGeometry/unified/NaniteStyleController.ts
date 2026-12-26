@@ -547,7 +547,8 @@ export class NaniteStyleController {
     const state = tile.compGpu.get(component);
     if (state === undefined) {
       const comp = tile.compByIndex.get(component);
-      this._scene.setInstanceVisible(handle, tile.reg.isVisible());
+      const baseVis = comp?.baseVisible !== false;
+      this._scene.setInstanceVisible(handle, tile.reg.isVisible() && baseVis);
       if (comp !== undefined) {
         this._scene.setInstanceStyleState(handle, {
           blend: comp.baseBlend,
@@ -595,7 +596,8 @@ export class NaniteStyleController {
         continue;
       }
       const state = tile.compGpu.get(c.component);
-      const effectiveVis = tileVis && (state === undefined ? true : state.effectiveVisible);
+      const baseVis = c.baseVisible !== false;
+      const effectiveVis = tileVis && (state === undefined ? baseVis : state.effectiveVisible);
       this._scene.setInstanceVisible(handle, effectiveVis);
       if (state !== undefined) {
         const nextNeedsGlass = effectiveVis && (state.lastBlend || state.lastMixed);

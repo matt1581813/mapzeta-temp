@@ -6,7 +6,7 @@ import {
 } from '../codecs/meshopt/loadMeshoptBlock.js';
 import { readMeshoptGpuMetadata } from '../../shared/data/MeshoptGpuData.js';
 import type { MeshoptGpuRequest, MeshoptGpuMetadata } from '../../shared/data/MeshoptGpuData.js';
-import type { NativeRootRequest } from '../../shared/nanite/NativeRoot.js';
+import type { ResourceBlockRequest } from '../../shared/data/ResourceBlock.js';
 
 export type VerifiedMeshoptReader = (
   range: {
@@ -23,7 +23,7 @@ export type VerifiedMeshoptReader = (
 /** CPU metadata and exact encoded body use the existing bounded Resource network job; geometry is not decoded here. */
 export function loadMeshoptGpuBlock(
   request: MeshoptGpuRequest,
-  original: NativeRootRequest,
+  original: ResourceBlockRequest,
   signal: AbortSignal,
   readVerified?: VerifiedMeshoptReader,
   pageIndex?: number,
@@ -31,7 +31,7 @@ export function loadMeshoptGpuBlock(
 ): Promise<{ source: ArrayBuffer; metadata: MeshoptGpuMetadata; metadataBytes: number }>;
 export function loadMeshoptGpuBlock(
   request: MeshoptGpuRequest,
-  original: NativeRootRequest,
+  original: ResourceBlockRequest,
   signal: AbortSignal,
   readVerified: VerifiedMeshoptReader | undefined,
   pageIndex: number,
@@ -43,7 +43,7 @@ export function loadMeshoptGpuBlock(
 }>;
 export async function loadMeshoptGpuBlock(
   request: MeshoptGpuRequest,
-  original: NativeRootRequest,
+  original: ResourceBlockRequest,
   signal: AbortSignal,
   readVerified?: VerifiedMeshoptReader,
   pageIndex = 0,
@@ -151,7 +151,7 @@ function _result<Source extends ArrayBuffer | Uint8Array<ArrayBuffer>>(
   parameters: ArrayBuffer,
   source: Source,
   request: MeshoptGpuRequest,
-  original: NativeRootRequest
+  original: ResourceBlockRequest
 ) {
   const metadata = readMeshoptGpuMetadata(parameters, request.source.byteLength, original);
   // Cache owns expanded parameters, not their smaller disk representation; charge the original retained layout.

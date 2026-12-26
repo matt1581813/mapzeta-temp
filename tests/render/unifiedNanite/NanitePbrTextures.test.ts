@@ -35,10 +35,13 @@ import {
   MZN_MAX_GPU_CHUNKS_PER_PAGE,
   MZN_PACK_INLINE_ROOT,
   MZRT_FLAG_BODY_ZSTD,
+  MZRT_TEXEL_FLAG_HAS_MESH_INDEX,
   crc32Ieee,
   parseMznRootBin,
   readMznManifest,
 } from '../../../src/shared/nanite/MznFormat.js';
+import { NaniteFeatureStylePool } from '../../../src/render/features/virtualGeometry/unified/NaniteFeatureStylePool.js';
+import { NaniteStyleController } from '../../../src/render/features/virtualGeometry/unified/NaniteStyleController.js';
 import {
   decodeAndPrepackMzpgPage,
   decodeMzpgToRawClusters,
@@ -65,9 +68,13 @@ import {
 } from '../../../src/render/features/model/PbrModelProgram.js';
 import type { FrameView } from '../../../src/render/pipeline/contracts/FrameView.js';
 import type { TemporalGeometry } from '../../../src/render/features/temporalReconstruction/TemporalGeometry.js';
+import { SvtPoolBankBase } from '../../../src/render/gpu/textures/svt/SvtPoolBankBase.js';
 import { SvtTextureBank } from '../../../src/render/gpu/textures/svt/SvtTextureBank.js';
 import { NaniteSvtBank } from '../../../src/render/features/virtualGeometry/unified/textures/svt/NaniteSvtBank.js';
+import { NtcTextureBank } from '../../../src/render/gpu/textures/NtcTextureBank.js';
 import { SVT_FB_STRIDE, packSvtTileKey } from '../../../src/shared/textures/SvtTypes.js';
+import selectionOutlineNaniteMaskCode from '../../../src/render/features/postProcess/shaders/selectionOutlineNaniteMask.wgsl';
+import visRasterMaskedCode from '../../../src/render/features/virtualGeometry/unified/shaders/naniteVisRasterMasked.wgsl';
 import type { ResourceClient } from '../../../src/render/resources/ResourceClient.js';
 import { createNativeGeometryBackingFixture } from '../nativeGeometryBackingFixture.js';
 
@@ -314,7 +321,7 @@ test('clusterizeIndexedMeshToCompactNanite splits a 600-triangle grid into valid
     assert.equal(triBand, expectedBand, `triBand mismatch for cluster ${i} (tris=${triCount})`);
   }
 
-  const res = scene.registerResource(built.directory);
+  const res = scene.registerMznResource(built.directory);
   scene.setPageResidency(res, 0, page.clusterSlots);
   const inst = scene.addInstance(res, {
     modelMatrix: Matrix4.IDENTITY,
@@ -981,7 +988,7 @@ test('NaniteSvtBank and NaniteNtcBank support shared slots 0..255, transaction s
     blend: false,
   });
   const page = pool.installCompactPage({ onPageEvicted() {} }, 99, built.clusters)!;
-  const res = scene.registerResource(built.directory);
+  const res = scene.registerMznResource(built.directory);
   scene.setPageResidency(res, 0, page.clusterSlots);
   const inst = scene.addInstance(res, {
     modelMatrix: Matrix4.IDENTITY,
@@ -1404,8 +1411,8 @@ test('NaniteSvtBank dynamically grows and shrinks physical pool and tail layers 
   assert.equal(svt.poolAtlasDimension, 4);
   const standbyMiB = svt.gpuBytes / (1024 * 1024);
   assert.ok(
-    standbyMiB > 5.0 && standbyMiB < 5.7,
-    `Expected ~5.33 MiB 256px tail-only standby, got ${standbyMiB.toFixed(2)}`
+    standbyMiB > 6.1 && standbyMiB < 6.7,
+    `Expected ~6.38 MiB 256px tail + pageTable + feedback/readback/uniform standby, got ${standbyMiB.toFixed(2)}`
   );
 
   // 3. Incoming tiles (including ptMip 4 = 512px) grow physical pool on demand: 0 -> 64 (1088^2) -> 144 (1632^2).
@@ -1462,7 +1469,10 @@ test('NaniteSvtBank dynamically grows and shrinks physical pool and tail layers 
   assert.equal(diagTier1.tailDimension, 256);
   assert.equal(diagTier1.tiles512, 1);
   const tier1MiB = svt.gpuBytes / (1024 * 1024);
-  assert.ok(tier1MiB > 18.4 && tier1MiB < 19.4, `Expected ~18.88 MiB at Tier 1, got ${tier1MiB.toFixed(2)}`);
+  assert.ok(
+    tier1MiB > 19.5 && tier1MiB < 20.4,
+    `Expected ~19.93 MiB at Tier 1 including feedback/readback/uniforms, got ${tier1MiB.toFixed(2)}`
+  );
 
   // Fill remaining 63 slots as hot-locked and push 1 more tile -> must grow cleanly to Tier 2 (12x12 = 144 slots)
   // while preserving existing slot 0 coordinates via 3 single rect copies.
@@ -1525,7 +1535,7 @@ test('NaniteSvtBank dynamically grows and shrinks physical pool and tail layers 
   );
   assert.equal(svt.poolAtlasDimension, 4);
   assert.equal(mat0.residentTiles.size, 0);
-  assert.equal(svt.gpuBytes / (1024 * 1024) < 5.8, true);
+  assert.equal(svt.gpuBytes / (1024 * 1024) < 6.7, true);
 
   // 6. clearPhysicalPool() immediately shrinks back to standby, and releasing all materials reclaims tail VRAM to 0.
   svtInternals._lastWantedCount = 10;
@@ -1573,8 +1583,8 @@ test('NaniteSvtBank dynamically grows and shrinks physical pool and tail layers 
   }
   const denseStandbyMiB = svt128.gpuBytes / (1024 * 1024);
   assert.ok(
-    denseStandbyMiB > 1.4 && denseStandbyMiB < 1.8,
-    `Expected ~1.58 MiB 128px tail-only standby, got ${denseStandbyMiB.toFixed(2)}`
+    denseStandbyMiB > 2.4 && denseStandbyMiB < 2.9,
+    `Expected ~2.63 MiB 128px tail + pageTable + feedback/readback/uniform standby, got ${denseStandbyMiB.toFixed(2)}`
   );
   const svt128Internals = svt128 as unknown as {
     _materialsBySvtIdx: ({ ptMip0: Uint32Array; ptMip5: Uint32Array } | undefined)[];
@@ -3847,5 +3857,1226 @@ test('MZN v1 expands Zstd-compressed MZRT root body and preserves NANITE_INST_FL
     }
   } finally {
     scene.destroy();
+  }
+});
+
+function wrapTextureCapableBackend<T extends { device: GPUDevice }>(backend: T, bc: boolean): T {
+  const mockDevice = backend.device as unknown as Record<string, unknown>;
+  const origQueue = (mockDevice.queue as Record<string, unknown>) ?? {};
+  const origCreateEncoder = backend.device.createCommandEncoder.bind(backend.device);
+  const wrappedDevice = new Proxy(mockDevice, {
+    get(target, prop) {
+      if (prop === 'features') {
+        return new Set(bc ? ['texture-compression-bc'] : []);
+      }
+      if (prop === 'createSampler') {
+        return () => ({});
+      }
+      if (prop === 'createRenderBundleEncoder') {
+        return () => ({
+          setBindGroup: () => {},
+          setPipeline: () => {},
+          drawIndirect: () => {},
+          finish: () => ({ label: 'bundle' }),
+        });
+      }
+      if (prop === 'createCommandEncoder') {
+        return () => {
+          const enc = origCreateEncoder();
+          const origRender = enc.beginRenderPass.bind(enc);
+          return Object.assign(enc, {
+            copyTextureToTexture: () => {},
+            beginRenderPass: (desc: GPURenderPassDescriptor) =>
+              Object.assign(origRender(desc), {
+                executeBundles: () => {},
+              }),
+          });
+        };
+      }
+      if (prop === 'queue') {
+        return {
+          ...origQueue,
+          writeBuffer: (origQueue.writeBuffer as (...args: unknown[]) => void)?.bind(mockDevice.queue) ?? (() => {}),
+          writeTexture: () => {},
+          submit: () => {},
+        };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  });
+  return new Proxy(backend, {
+    get(target, prop) {
+      if (prop === 'device') {
+        return wrappedDevice;
+      }
+      if (prop === 'supportedTextureCompressions') {
+        return { bc, astc: false, etc2: false };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  }) as unknown as T;
+}
+
+test('P0-1: ALPHA_MASK routes to Whole-Mip PBR for Masked VisRaster, updates SVT/NTC uniforms, and parses glTF alphaCutoff', async (t) => {
+  // 1. glTF parser propagates alphaMode === 'MASK' and alphaCutoff.
+  const bin = new ArrayBuffer(12 * 3 + 12 * 3 + 8 * 3 + 6);
+  const f32 = new Float32Array(bin, 0, 18);
+  f32.set([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 1]);
+  const u16 = new Uint16Array(bin, 96, 3);
+  u16.set([0, 1, 2]);
+  const built = buildCompactNanitePbrModel(
+    {
+      bufferViews: [
+        { buffer: 0, byteOffset: 0, byteLength: 36 },
+        { buffer: 0, byteOffset: 36, byteLength: 36 },
+        { buffer: 0, byteOffset: 96, byteLength: 6 },
+      ],
+      accessors: [
+        { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3' },
+        { bufferView: 1, componentType: 5126, count: 3, type: 'VEC3' },
+        { bufferView: 2, componentType: 5123, count: 3, type: 'SCALAR' },
+      ],
+      materials: [{ name: 'foliage', alphaMode: 'MASK', alphaCutoff: 0.65, doubleSided: true }],
+      meshes: [{ primitives: [{ attributes: { POSITION: 0, NORMAL: 1 }, indices: 2, material: 0 }] }],
+      nodes: [{ mesh: 0 }],
+      scenes: [{ nodes: [0] }],
+    },
+    [new Uint8Array(bin)]
+  );
+  assert.equal(built.materials[0]!.alphaMask, true);
+  assert.ok(Math.abs(built.materials[0]!.alphaCutoff - 0.65) < 1e-6);
+
+  // 2. NaniteTextureBank routes ALPHA_MASK to Whole-Mip PBR (never SVT/NTC) & tracks hasAlphaMaskMaterials.
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 128 },
+    maxBufferSize: 64 * 1024 * 1024,
+  });
+  t.after(fixture.close);
+
+  const mockResources = {} as unknown as ResourceClient;
+  const texBackend = wrapTextureCapableBackend(fixture.backend, false);
+  const bank = await NaniteTextureBank.create(texBackend, mockResources);
+  const pool = await NanitePagePool.create(texBackend, { maxBytes: 4 * 1024 * 1024, initialBanks: 1 });
+  const vis = await NaniteVisibilityPass.create(texBackend, pool, bank, { deferPbrPipelines: true });
+  const ntc = await NtcTextureBank.create(texBackend);
+  try {
+    assert.equal(bank.hasAlphaMaskMaterials, false);
+    const handle = await bank.registerMaterial({
+      name: 'cutout_fence',
+      alphaMask: true,
+      alphaCutoff: 0.6,
+      svtEnabled: true,
+      svtTileUrlTemplate: 'https://example.test/tiles/{mip}_{x}_{y}.bin',
+    });
+    assert.equal(bank.hasAlphaMaskMaterials, true);
+    assert.equal(bank.hasSvtMaterials, false, 'ALPHA_MASK material must stay on Whole-Mip PBR for Masked VisRaster');
+    assert.equal(bank.hasStandardPbrMaterials, true);
+
+    await vis.ensureMaskedVisRasterPipelines();
+    const maskedPipelines = (vis as unknown as { _visRasterMaskedPipelines: unknown[] })._visRasterMaskedPipelines;
+    assert.equal(maskedPipelines.length, 3, 'Masked VisRaster must compile all 3 cull mode pipelines');
+    assert.ok(visRasterMaskedCode.includes('writeVisIdMasked'));
+    assert.ok(visRasterMaskedCode.includes('dpdx(in.uv)'));
+
+    bank.releaseMaterial(handle);
+    assert.equal(bank.hasAlphaMaskMaterials, false);
+
+    // 3. Direct NaniteSvtBank & NtcTextureBank APIs encode alphaMask bit 14 + cutoff byte cleanly.
+    const svt = await bank.ensureSvtBank('rgba8', 256);
+    svt.registerMaterial({
+      slot: 5,
+      name: 'svt_cutout',
+      sourceFormat: 'rgba8',
+      baseColorFactor: [1, 1, 1, 1],
+      roughnessFactor: 0.8,
+      metallicFactor: 0,
+      doubleSided: true,
+      alphaMask: true,
+      alphaCutoff: 0.4,
+      uvScaleOffset: [1, 1, 0, 0],
+      cacheBinding: undefined,
+    });
+    const svtUints = (svt as unknown as { _uniformUints: Uint32Array })._uniformUints;
+    const svtFlags = svtUints[8 + 5 * 16 + 14]!;
+    assert.notEqual(svtFlags & 16384, 0, 'SVT uniform must set NANITE_SVT_FLAG_ALPHA_MASK');
+    assert.equal((svtFlags >>> 16) & 0xff, Math.round(0.4 * 255));
+    svt.unregisterMaterial(5);
+
+    ntc.registerSlot({
+      slot: 7,
+      baseColorFactor: [1, 1, 1, 0.25],
+      roughnessFactor: 0.7,
+      metallicFactor: 0,
+      doubleSided: false,
+      alphaMask: true,
+      alphaCutoff: 0.6,
+      uvScaleOffset: [1, 1, 0, 0],
+    });
+    const ntcUints = (ntc as unknown as { _uniformUints: Uint32Array })._uniformUints;
+    const ntcBase = 7 * 64;
+    assert.notEqual(ntcUints[ntcBase + 15]! & 16384, 0, 'NTC uniform must set NTC_FLAG_ALPHA_MASK');
+    assert.equal((ntcUints[ntcBase + 14]! >>> 16) & 0xff, Math.round(0.6 * 255));
+    assert.equal(ntcUints[ntcBase + 14]! & 0xff, 0, 'cutoff packing must not clobber numColorMips');
+    assert.equal(ntcUints[ntcBase + 15]! >>> 16, 0, 'alphaMask flag must not clobber weightRow');
+  } finally {
+    ntc.destroy();
+    vis.destroy();
+    pool.destroy();
+    bank.destroy();
+  }
+});
+
+test('P0-2 & P0-3: MznPageStreamer advances pool epoch on feedback and unpins stationary initial detail pages via releaseExpiredInitialPins', async (t) => {
+  const mznDir = path.resolve(process.cwd(), '.tmp', '.build', 'mzn', 'fort8k');
+  const fortManifestPath = path.join(mznDir, 'fort8k.mzn.json');
+  if (!fs.existsSync(fortManifestPath)) {
+    return;
+  }
+
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 128 },
+    maxBufferSize: 64 * 1024 * 1024,
+  });
+  t.after(fixture.close);
+
+  const pool = await NanitePagePool.create(fixture.backend, { maxBytes: 8 * 1024 * 1024, initialBanks: 1 });
+  const scene = NaniteSceneTable.create(fixture.backend, { maxBanks: pool.geometry.maxBanks });
+  const files = new Map<string, Buffer>();
+  for (const fname of fs.readdirSync(mznDir)) {
+    files.set(`https://example.test/mzn/fort8k/${fname}`, fs.readFileSync(path.join(mznDir, fname)));
+  }
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    const data = files.get(url);
+    if (data === undefined) {
+      return new Response('not found', { status: 404 });
+    }
+    const range = (init?.headers as Record<string, string> | undefined)?.Range;
+    if (range !== undefined) {
+      const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+      const start = Number(m[1]);
+      const end = Number(m[2]);
+      return new Response(new Uint8Array(data.subarray(start, end + 1)), {
+        status: 206,
+        headers: { 'content-range': `bytes ${start}-${end}/${data.byteLength}` },
+      });
+    }
+    return new Response(new Uint8Array(data), { status: 200 });
+  }) as typeof fetch;
+  t.after(() => {
+    globalThis.fetch = origFetch;
+  });
+
+  const store = new MznAssetStore();
+  t.after(() => store.clear());
+  const openRes = (await store.execute(
+    { action: 'openAsset', manifestUrl: 'https://example.test/mzn/fort8k/fort8k.mzn.json' },
+    undefined,
+    new AbortController().signal
+  )) as MznOpenAssetResult;
+  const parsedRoot = parseMznRootBin(openRes.rootBuffer, false);
+  const meshIdx = parsedRoot.meshes.findIndex((m) => m.localPageCount >= 2);
+  assert.ok(meshIdx >= 0);
+  const mesh = parsedRoot.meshes[meshIdx]!;
+  const dir = parsedRoot.directories[meshIdx]!;
+
+  const mockResources = {
+    mzn(req: Parameters<MznAssetStore['execute']>[0], signal?: AbortSignal) {
+      const ac = new AbortController();
+      signal?.addEventListener('abort', () => ac.abort(), { once: true });
+      return {
+        id: 1,
+        promise: store.execute(req, undefined, ac.signal),
+        cancel() {
+          ac.abort();
+        },
+        setPriority() {},
+      };
+    },
+  } as unknown as ResourceClient;
+
+  let frameSerial = 20;
+  const streamer = new MznPageStreamer({
+    resources: mockResources,
+    pool,
+    scene,
+    isClosed: () => false,
+    nextSubmissionSerial: () => frameSerial + 1,
+    recordPickSlots: () => {},
+    clearPickSlots: () => {},
+    markReselectAndFeedback: () => {},
+  });
+
+  const rootPage = openRes.rootPages.find((p) => p.meshIndex === meshIdx)!;
+  const rootKey = streamer.allocatePageKey();
+  const rootHandle = pool.installPrepackedPage(streamer.pageOwner, rootKey, rootPage)!;
+  const res = scene.registerMznResource(dir);
+  scene.setPageResidency(res, 0, rootHandle.clusterSlots);
+  const inst = scene.addInstance(res, { modelMatrix: Matrix4.IDENTITY });
+
+  const sh = streamer.registerMesh({
+    modelId: 99,
+    assetId: openRes.assetId,
+    instanceId: inst.instanceId,
+    meshIndex: meshIdx,
+    key: `mesh${meshIdx}`,
+    materialName: 'epoch_test',
+    resource: res,
+    pages: parsedRoot.pageDirectory.slice(mesh.globalPageStart, mesh.globalPageStart + mesh.localPageCount),
+    rootPageKey: rootKey,
+    rootHandle,
+    cullMode: 0,
+    blend: false,
+    coalesceTargetBytes: 256 * 1024,
+    sourceTriangles: 5000,
+    rootTriangles: rootPage.totalTriangles,
+    levelCount: dir.levelCount,
+  });
+
+  const getPoolEpoch = () => (pool as unknown as { _currentEpoch: number })._currentEpoch;
+  assert.equal(getPoolEpoch(), 0);
+
+  // Demand page 1 via GPU feedback -> must advance pool epoch and install page 1 with initial pin.
+  streamer.recordPageDemand(inst.instanceId, 1, true, false, 8000);
+  streamer.applyFeedback(frameSerial);
+  assert.equal(getPoolEpoch(), 1, 'applyFeedback must advance NanitePagePool epoch');
+
+  await new Promise<void>((r) => setTimeout(r, 30));
+  streamer.drainPendingInstalls();
+  const detailPages = sh.getResidentDetailPages();
+  assert.equal(detailPages.length, 1);
+  const detailHandle = detailPages[0]!.handle;
+  assert.equal(detailHandle.pinCount, 1, 'Newly installed detail page starts with initial grace pin');
+
+  // Stationary camera: no further applyFeedback calls, only per-frame releaseExpiredInitialPins(serial).
+  // Grace window is 4 frames (initialPinUntilSerial = (20 + 1) + 4 = 25).
+  assert.equal(streamer.releaseExpiredInitialPins(24), 0);
+  assert.equal(detailHandle.pinCount, 1, 'Initial pin must stay held before grace window retires');
+  assert.equal(streamer.releaseExpiredInitialPins(25), 1, 'Initial pin must release once grace serial retires');
+  assert.equal(detailHandle.pinCount, 0, 'Detail page must enter LRU once grace window expires');
+
+  // Subsequent feedback epochs without touching page 1 age it into cold evictable LRU state.
+  for (let i = 0; i < 6; i++) {
+    frameSerial++;
+    streamer.applyFeedback(frameSerial);
+  }
+  assert.ok(getPoolEpoch() >= 7);
+  assert.ok(pool.coldEvictableChunkCount() > 0, 'Unreferenced detail page must become cold-evictable');
+
+  sh.unregister();
+  scene.removeInstance(inst);
+  scene.unregisterResource(res);
+  streamer.destroy();
+  scene.destroy();
+  pool.destroy();
+});
+
+test('P0-4 & P0-5: SelectionOutline mask decodes RAW_TRIS / 24 banks, mixed SVT formats downgrade safely, and pipeline Promises retry after failure', async (t) => {
+  // P0-4 shader RAW_TRIS decode branch & 24-bank ceiling verification (shared via naniteClusterDecode.wgsl).
+  const clusterDecodeSrc = fs.readFileSync(
+    path.resolve(
+      process.cwd(),
+      'src',
+      'render',
+      'features',
+      'virtualGeometry',
+      'unified',
+      'shaders',
+      'common',
+      'naniteClusterDecode.wgsl'
+    ),
+    'utf8'
+  );
+  assert.ok(
+    selectionOutlineNaniteMaskCode.includes('decodeClusterTriangle'),
+    'SelectionOutline Nanite mask shader must decode both RAW_TRIS and strip clusters via shared decodeClusterTriangle'
+  );
+  assert.ok(
+    clusterDecodeSrc.includes('((hdr0 >> 17u) & 4u) != 0u'),
+    'Shared naniteClusterDecode.wgsl must check NANITE_CLUSTER_FLAG_RAW_TRIS bit'
+  );
+  const outlinePassSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'render', 'features', 'postProcess', 'SelectionOutlinePass.ts'),
+    'utf8'
+  );
+  assert.ok(
+    outlinePassSrc.includes('naniteClusterDecode.wgsl'),
+    'SelectionOutlinePass must prepend shared naniteClusterDecode.wgsl'
+  );
+  assert.ok(
+    /MAX_NANITE_BANKS\s*=\s*24\b/.test(outlinePassSrc),
+    'SelectionOutlinePass must support all 24 Nanite PagePool banks'
+  );
+
+  // P0-5 mixed SVT poolFormat conflict downgrade + pipeline compilation Promise retry.
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 128 },
+    maxBufferSize: 64 * 1024 * 1024,
+  });
+  t.after(fixture.close);
+
+  const mockResources = {} as unknown as ResourceClient;
+  const texBackend = wrapTextureCapableBackend(fixture.backend, false);
+  const bank = await NaniteTextureBank.create(texBackend, mockResources);
+  const bcBackend = wrapTextureCapableBackend(fixture.backend, true);
+  const bcBank = await NaniteTextureBank.create(bcBackend, mockResources);
+  const pool = await NanitePagePool.create(texBackend, { maxBytes: 4 * 1024 * 1024, initialBanks: 1 });
+  const vis = await NaniteVisibilityPass.create(texBackend, pool, bank, { deferPbrPipelines: true });
+  try {
+    // Register first SVT material with bc7-bc5 (no tail URLs so initial tail completes cleanly without fetch).
+    const m1 = await bcBank.registerMaterial({
+      name: 'svt_bc7',
+      svtEnabled: true,
+      preferCompressed: true,
+      svtTileUrlTemplate: 'https://example.test/bc/{mip}_{x}_{y}.bin',
+    });
+    assert.equal(bcBank.svtBank?.poolFormat, 'bc7-bc5');
+    assert.equal(bcBank.hasSvtMaterials, true);
+
+    // Register second SVT material requesting rgba8 while bc7-bc5 SVT bank is active -> must downgrade cleanly!
+    const m2 = await bcBank.registerMaterial({
+      name: 'svt_rgba8_conflict',
+      svtEnabled: true,
+      preferCompressed: false,
+      svtImageTileUrlTemplate: 'https://example.test/img/{mip}_{x}_{y}.webp',
+    });
+    assert.equal(bcBank.svtBank?.poolFormat, 'bc7-bc5', 'Active SVT bank format must remain intact');
+    assert.equal(bcBank.hasStandardPbrMaterials, true, 'Conflicting SVT material must downgrade to Whole-Mip PBR');
+    bcBank.releaseMaterial(m2);
+    bcBank.releaseMaterial(m1);
+
+    // Verify NaniteVisibilityPass lazy pipeline Promises clear on transient failure and succeed on retry.
+    let failNextAcquireModule = true;
+    const flakyShaderCompiler = new Proxy(fixture.backend.shaderCompiler, {
+      get(target, prop) {
+        if (prop === 'acquireModule') {
+          return async (...args: Parameters<typeof target.acquireModule>) => {
+            if (failNextAcquireModule) {
+              failNextAcquireModule = false;
+              throw new Error('transient shader compile failure');
+            }
+            return target.acquireModule(...args);
+          };
+        }
+        const v = Reflect.get(target, prop, target);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+    const flakyBackend = new Proxy(texBackend, {
+      get(target, prop) {
+        if (prop === 'shaderCompiler') {
+          return flakyShaderCompiler;
+        }
+        const v = Reflect.get(target, prop, target);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    }) as unknown as typeof fixture.backend;
+    (vis as unknown as { _backend: typeof fixture.backend })._backend = flakyBackend;
+
+    await assert.rejects(() => vis.ensureNtcResolvePipelines(), /transient shader compile failure/);
+    await vis.ensureNtcResolvePipelines();
+    assert.equal(
+      (vis as unknown as { _visResolveNtcPipelines: unknown[] })._visResolveNtcPipelines.length,
+      3,
+      'ensureNtcResolvePipelines must recover after rejection'
+    );
+
+    failNextAcquireModule = true;
+    await assert.rejects(() => vis.ensureSvtResolvePipelines('rgba8', 256), /transient shader compile failure/);
+    await vis.ensureSvtResolvePipelines('rgba8', 256);
+    assert.equal(
+      (vis as unknown as { _visResolveSvtPipelines: unknown[] })._visResolveSvtPipelines.length,
+      3,
+      'ensureSvtResolvePipelines must recover after rejection'
+    );
+
+    failNextAcquireModule = true;
+    await assert.rejects(() => vis.ensureMaskedVisRasterPipelines(), /transient shader compile failure/);
+    await vis.ensureMaskedVisRasterPipelines();
+    assert.equal(
+      (vis as unknown as { _visRasterMaskedPipelines: unknown[] })._visRasterMaskedPipelines.length,
+      3,
+      'ensureMaskedVisRasterPipelines must recover after rejection'
+    );
+  } finally {
+    vis.destroy();
+    pool.destroy();
+    bcBank.destroy();
+    bank.destroy();
+  }
+});
+
+test('P1-1: MznPageStreamer.drainPendingInstalls enforces maxPages budget even when beforePublishPage is async', async (t) => {
+  const mznDir = path.resolve(process.cwd(), '.tmp', '.build', 'mzn', 'fort8k');
+  const fortManifestPath = path.join(mznDir, 'fort8k.mzn.json');
+  if (!fs.existsSync(fortManifestPath)) {
+    return;
+  }
+
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 128 },
+    maxBufferSize: 64 * 1024 * 1024,
+  });
+  t.after(fixture.close);
+
+  const pool = await NanitePagePool.create(fixture.backend, { maxBytes: 8 * 1024 * 1024, initialBanks: 1 });
+  const scene = NaniteSceneTable.create(fixture.backend, { maxBanks: pool.geometry.maxBanks });
+  const files = new Map<string, Buffer>();
+  for (const fname of fs.readdirSync(mznDir)) {
+    files.set(`https://example.test/mzn/fort8k/${fname}`, fs.readFileSync(path.join(mznDir, fname)));
+  }
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    const data = files.get(url);
+    if (data === undefined) {
+      return new Response('not found', { status: 404 });
+    }
+    const range = (init?.headers as Record<string, string> | undefined)?.Range;
+    if (range !== undefined) {
+      const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+      const start = Number(m[1]);
+      const end = Number(m[2]);
+      return new Response(new Uint8Array(data.subarray(start, end + 1)), {
+        status: 206,
+        headers: { 'content-range': `bytes ${start}-${end}/${data.byteLength}` },
+      });
+    }
+    return new Response(new Uint8Array(data), { status: 200 });
+  }) as typeof fetch;
+  t.after(() => {
+    globalThis.fetch = origFetch;
+  });
+
+  const store = new MznAssetStore();
+  t.after(() => store.clear());
+  const openRes = (await store.execute(
+    { action: 'openAsset', manifestUrl: 'https://example.test/mzn/fort8k/fort8k.mzn.json' },
+    undefined,
+    new AbortController().signal
+  )) as MznOpenAssetResult;
+  const parsedRoot = parseMznRootBin(openRes.rootBuffer, false);
+  const meshIdx = parsedRoot.meshes.findIndex((m) => m.localPageCount >= 5);
+  assert.ok(meshIdx >= 0);
+  const mesh = parsedRoot.meshes[meshIdx]!;
+  const dir = parsedRoot.directories[meshIdx]!;
+
+  // Fetch 4 detail pages beforehand, then enqueue them directly into pending installs to test frame cap.
+  const detailGids = [1, 2, 3, 4].map((lp) => parsedRoot.pageDirectory[mesh.globalPageStart + lp]!.globalPageId);
+  const fetched = (await store.execute(
+    {
+      action: 'fetchPages',
+      assetId: openRes.assetId,
+      globalPageIds: detailGids,
+      coalesceTargetBytes: 256 * 1024,
+    },
+    undefined,
+    new AbortController().signal
+  )) as MznFetchPagesResult;
+  assert.equal(fetched.pages.length, 4);
+
+  let gateInvocations = 0;
+  const pendingResolvers: ((ok: boolean) => void)[] = [];
+  const streamer = new MznPageStreamer({
+    resources: {} as unknown as ResourceClient,
+    pool,
+    scene,
+    isClosed: () => false,
+    nextSubmissionSerial: () => 5,
+    recordPickSlots: () => {},
+    clearPickSlots: () => {},
+    markReselectAndFeedback: () => {},
+  });
+  const rootPage = openRes.rootPages.find((p) => p.meshIndex === meshIdx)!;
+  const rootKey = streamer.allocatePageKey();
+  const rootHandle = pool.installPrepackedPage(streamer.pageOwner, rootKey, rootPage)!;
+  const res = scene.registerMznResource(dir);
+  scene.setPageResidency(res, 0, rootHandle.clusterSlots);
+  const inst = scene.addInstance(res, { modelMatrix: Matrix4.IDENTITY });
+
+  try {
+    const sh = streamer.registerMesh({
+      modelId: 101,
+      assetId: openRes.assetId,
+      instanceId: inst.instanceId,
+      meshIndex: meshIdx,
+      key: `mesh${meshIdx}`,
+      materialName: 'budget_test',
+      resource: res,
+      pages: parsedRoot.pageDirectory.slice(mesh.globalPageStart, mesh.globalPageStart + mesh.localPageCount),
+      rootPageKey: rootKey,
+      rootHandle,
+      cullMode: 0,
+      blend: false,
+      coalesceTargetBytes: 256 * 1024,
+      sourceTriangles: 5000,
+      rootTriangles: rootPage.totalTriangles,
+      levelCount: dir.levelCount,
+      needsBeforePublish: () => true,
+      beforePublishPage: () => {
+        gateInvocations++;
+        return new Promise<boolean>((resolve) => {
+          pendingResolvers.push(resolve);
+        });
+      },
+    });
+
+    const entry = Array.from((streamer as unknown as { _uniqueEntries: Set<unknown> })._uniqueEntries)[0]!;
+    const queue = (streamer as unknown as { _pendingInstalls: unknown[] })._pendingInstalls;
+    for (const page of fetched.pages) {
+      queue.push({ meshEntry: entry, page, elapsedMs: 1 });
+    }
+
+    // Budget cap = 2 pages: must process strictly 2 pages even though beforePublishPage hasn't resolved yet.
+    const processed1 = streamer.drainPendingInstalls(2, 64 * 1024 * 1024);
+    assert.equal(processed1, 2, 'drainPendingInstalls must enforce maxPages during async beforePublishPage');
+    assert.equal(gateInvocations, 2);
+    assert.equal(streamer.pendingInstallCount, 2, 'Remaining 2 pages must wait for the next frame budget');
+
+    const processed2 = streamer.drainPendingInstalls(2, 64 * 1024 * 1024);
+    assert.equal(processed2, 2);
+    assert.equal(gateInvocations, 4);
+    assert.equal(streamer.pendingInstallCount, 0);
+
+    for (const r of pendingResolvers) {
+      r(true);
+    }
+    await new Promise<void>((r) => setTimeout(r, 10));
+    assert.equal(sh.getResidentDetailPages().length, 4);
+    sh.unregister();
+  } finally {
+    scene.removeInstance(inst);
+    scene.unregisterResource(res);
+    streamer.destroy();
+    scene.destroy();
+    pool.destroy();
+  }
+});
+
+test('P1-2 & P1-3: MZRT SPATIAL_TEXEL_TABLE parses meshIndex, style controller preserves baseVisible=false, and NaniteSceneTable deduplicates transforms in O(1) without sparse holes', async (t) => {
+  // 1. P1-2a: Verify parseMznRootBin parses MZRT_TEXEL_FLAG_HAS_MESH_INDEX per-cell meshIndex.
+  const mznDir = path.resolve(process.cwd(), '.tmp', '.build', 'mzn', 'fort8k');
+  const fortRootPath = path.join(mznDir, 'fort8k.root.bin');
+  if (fs.existsSync(fortRootPath)) {
+    const raw = fs.readFileSync(fortRootPath);
+    const expanded = await expandMzrtRootBuffer(
+      raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength),
+      new AbortController().signal
+    );
+    const parsedLegacy = parseMznRootBin(expanded, false);
+    assert.ok(parsedLegacy.texelCells.length > 0);
+    // Append a trailing meshIndex array & set MZRT_TEXEL_FLAG_HAS_MESH_INDEX on a cloned buffer.
+    const hdr = new Uint32Array(expanded, 0, 16);
+    const texelOff = hdr[12]!;
+    const texelLen = hdr[13]!;
+    const cellCount = new DataView(expanded).getUint32(texelOff, true);
+    const extraBytes = Math.ceil((cellCount * 4) / 16) * 16;
+    const patched = new ArrayBuffer(expanded.byteLength + extraBytes);
+    new Uint8Array(patched).set(new Uint8Array(expanded));
+    const pDv = new DataView(patched);
+    pDv.setUint32(8, patched.byteLength, true); // totalBytes
+    pDv.setUint32(52, texelLen + extraBytes, true); // texelLen
+    pDv.setUint32(texelOff + 4, MZRT_TEXEL_FLAG_HAS_MESH_INDEX, true);
+    const idxBase = texelOff + 16 + cellCount * 32;
+    for (let i = 0; i < cellCount; i++) {
+      pDv.setUint32(idxBase + i * 4, i % 3, true);
+    }
+    const parsedWithMesh = parseMznRootBin(patched, false);
+    assert.equal(parsedWithMesh.texelCells.length, cellCount);
+    for (let i = 0; i < cellCount; i++) {
+      assert.equal(parsedWithMesh.texelCells[i]!.meshIndex, i % 3);
+    }
+  }
+
+  // 2. P1-2b & P1-3: baseVisible=false survives syncTileVisibility + O(1) transform hashing & dense release.
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 128 },
+    maxBufferSize: 64 * 1024 * 1024,
+  });
+  t.after(fixture.close);
+
+  const pool = await NanitePagePool.create(fixture.backend, { maxBytes: 4 * 1024 * 1024, initialBanks: 1 });
+  const scene = NaniteSceneTable.create(fixture.backend, { maxBanks: pool.geometry.maxBanks });
+  const stylePool = new NaniteFeatureStylePool(fixture.backend);
+  const styles = new NaniteStyleController(
+    stylePool,
+    pool,
+    scene,
+    {} as unknown as ResourceClient,
+    () => 1,
+    () => {}
+  );
+  try {
+    const built = clusterizeIndexedMeshToCompactNanite({
+      key: 'p1-unit',
+      positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+      normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+      indices: new Uint32Array([0, 1, 2]),
+      cullMode: 0,
+      blend: false,
+    });
+    const res = scene.registerMznResource(built.directory);
+
+    // P1-2b: Hidden instance (baseVisible: false) must remain hidden after model visibility toggle false -> true.
+    let tileVisible = true;
+    const visInst = scene.addInstance(res, { modelMatrix: Matrix4.IDENTITY, visible: true });
+    const hidInst = scene.addInstance(res, { modelMatrix: Matrix4.IDENTITY, visible: false });
+    styles.registerTile({
+      modelId: 500,
+      featureDescriptor: undefined,
+      components: [
+        {
+          component: 0,
+          geometry: 0,
+          modelMatrix: Matrix4.IDENTITY,
+          baseBlend: false,
+          baseAlpha: 1,
+          baseVisible: true,
+          getActiveInstance: () => visInst,
+        },
+        {
+          component: 1,
+          geometry: 0,
+          modelMatrix: Matrix4.IDENTITY,
+          baseBlend: false,
+          baseAlpha: 1,
+          baseVisible: false,
+          getActiveInstance: () => hidInst,
+        },
+      ],
+      isVisible: () => tileVisible,
+      getResidentPagesForGeometry: () => [],
+    });
+    assert.equal(scene.activeInstanceCount, 1);
+    tileVisible = false;
+    styles.syncTileVisibility(500);
+    assert.equal(scene.activeInstanceCount, 0);
+    tileVisible = true;
+    styles.syncTileVisibility(500);
+    assert.equal(
+      scene.activeInstanceCount,
+      1,
+      'syncTileVisibility must not unhide instances whose MZRT baseVisible is false'
+    );
+    styles.unregisterTile(500);
+    scene.removeInstance(visInst);
+    scene.removeInstance(hidInst);
+
+    // P1-3: 3,000 unique transforms + duplicates + release without sparse array holes.
+    const t0 = performance.now();
+    const handles = [];
+    for (let i = 0; i < 1500; i++) {
+      const ang = (i + 1) * 0.0017;
+      const c = Math.cos(ang);
+      const s = Math.sin(ang);
+      const m = Matrix4.fromRowMajorArray([c, -s, 0, i, s, c, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+      handles.push(scene.addInstance(res, { modelMatrix: m }));
+      // Duplicate linear basis with different translation -> must reuse transform slot via O(1) hash lookup.
+      const mDup = Matrix4.fromRowMajorArray([c, -s, 0, i + 10000, s, c, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+      handles.push(scene.addInstance(res, { modelMatrix: mDup }));
+    }
+    const elapsedMs = performance.now() - t0;
+    assert.equal(scene.diagnostics.transformCount, 1500, 'Duplicate linear bases must deduplicate cleanly');
+    assert.ok(elapsedMs < 1500, `Expected O(N) transform acquisition, took ${elapsedMs.toFixed(1)} ms`);
+
+    // Remove half of the transforms and verify NO sparse holes (every index stays an own property).
+    for (let i = 0; i < handles.length; i += 4) {
+      scene.removeInstance(handles[i]!);
+      scene.removeInstance(handles[i + 1]!);
+    }
+    const xforms = (scene as unknown as { _transforms: unknown[] })._transforms;
+    for (let s = 0; s < xforms.length; s++) {
+      assert.equal(Object.prototype.hasOwnProperty.call(xforms, s), true, `Transform slot ${s} must not be a sparse hole`);
+    }
+    for (let i = 0; i < handles.length; i++) {
+      if (i % 4 >= 2) {
+        scene.removeInstance(handles[i]!);
+      }
+    }
+    const buckets = (scene as unknown as { _transformBuckets: Map<string, number[]> })._transformBuckets;
+    assert.equal(buckets.size, 0, 'All transform hash buckets must clean up when references drop to zero');
+    scene.unregisterResource(res);
+  } finally {
+    stylePool.destroy();
+    scene.destroy();
+    pool.destroy();
+  }
+});
+
+test('P1-4: MznAssetStore retains busy cache writes on closeAsset and aborts queued openAsset without breaking predecessor lock', async (t) => {
+  const store = new MznAssetStore();
+  t.after(() => store.clear());
+
+  // 1. Busy cache writes on asset close stay queued and succeed once writer is no longer busy.
+  let isBusy = true;
+  const writtenBlocks: string[] = [];
+  const fakeBinding = {
+    storeCachedModelBlock(_model: unknown, blockId: string) {
+      if (isBusy) {
+        return 'busy' as const;
+      }
+      writtenBlocks.push(blockId);
+      return 'stored' as const;
+    },
+  };
+  (
+    store as unknown as {
+      _enqueueCacheWrite: (item: unknown) => void;
+      _flushCacheWritesForAsset: (assetId: string) => void;
+    }
+  )._enqueueCacheWrite({
+    assetId: 'asset_a',
+    binding: fakeBinding,
+    model: {},
+    blockId: 'p:42',
+    bytes: new Uint8Array(new ArrayBuffer(64)),
+    ticket: {},
+    ttlMs: 60_000,
+  });
+  (store as unknown as { _flushCacheWritesForAsset: (id: string) => void })._flushCacheWritesForAsset('asset_a');
+  const pendingAfterBusy = (store as unknown as { _pendingCacheWrites: unknown[] })._pendingCacheWrites.length;
+  assert.equal(pendingAfterBusy, 1, 'Busy cache write must NOT be silently dropped on asset close');
+
+  isBusy = false;
+  (store as unknown as { _flushCacheWritesForAsset: (id: string) => void })._flushCacheWritesForAsset('asset_a');
+  assert.equal((store as unknown as { _pendingCacheWrites: unknown[] })._pendingCacheWrites.length, 0);
+  assert.deepEqual(writtenBlocks, ['p:42']);
+
+  // 2. Queued openAsset aborts immediately on AbortSignal while keeping predecessor lock intact for later callers.
+  let releasePred!: () => void;
+  const predGate = new Promise<void>((r) => {
+    releasePred = r;
+  });
+  (store as unknown as { _openDecodeTail: Promise<void> })._openDecodeTail = predGate;
+
+  const mznDir = path.resolve(process.cwd(), '.tmp', '.build', 'mzn', 'fort8k');
+  const fortManifestPath = path.join(mznDir, 'fort8k.mzn.json');
+  if (fs.existsSync(fortManifestPath)) {
+    const files = new Map<string, Buffer>();
+    for (const fname of fs.readdirSync(mznDir)) {
+      files.set(`https://example.test/mzn/fort8k/${fname}`, fs.readFileSync(path.join(mznDir, fname)));
+    }
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const data = files.get(url);
+      return data === undefined ? new Response('not found', { status: 404 }) : new Response(new Uint8Array(data), { status: 200 });
+    }) as typeof fetch;
+    t.after(() => {
+      globalThis.fetch = origFetch;
+    });
+
+    const acB = new AbortController();
+    const openB = store.execute(
+      { action: 'openAsset', manifestUrl: 'https://example.test/mzn/fort8k/fort8k.mzn.json' },
+      undefined,
+      acB.signal
+    );
+    const acC = new AbortController();
+    let cCompleted = false;
+    const openC = store
+      .execute(
+        { action: 'openAsset', manifestUrl: 'https://example.test/mzn/fort8k/fort8k.mzn.json' },
+        undefined,
+        acC.signal
+      )
+      .then((res) => {
+        cCompleted = true;
+        return res;
+      });
+
+    // Give openB and openC a tick to complete fetch and queue onto _openDecodeTail behind predGate.
+    await new Promise<void>((r) => setTimeout(r, 15));
+    acB.abort(new DOMException('Cancelled B', 'AbortError'));
+    await assert.rejects(() => openB, /Cancelled B/);
+
+    // Crucial: C must NOT have run yet because predecessor lock is still held!
+    await new Promise<void>((r) => setTimeout(r, 15));
+    assert.equal(cCompleted, false, 'Aborting waiter B must NOT release predecessor lock early for waiter C');
+
+    releasePred();
+    const resC = (await openC) as MznOpenAssetResult;
+    assert.equal(cCompleted, true);
+    assert.equal(resC.action, 'openAsset');
+  }
+});
+
+test('SvtPoolBankBase unifies SvtTextureBank & NaniteSvtBank and fixes freshSlotFrames leak, lazy growth, and VRAM parity (P2-1)', async (t) => {
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 128 * 1024 * 1024, maximumBackings: 128 },
+    maxBufferSize: 128 * 1024 * 1024,
+  });
+  t.after(fixture.close);
+
+  const origQueue = fixture.backend.device.queue;
+  const wrappedDevice = new Proxy(fixture.backend.device, {
+    get(target, prop) {
+      if (prop === 'createTexture') {
+        return (desc: GPUTextureDescriptor) =>
+          ({
+            label: desc.label ?? '',
+            createView: () => ({}),
+            destroy: () => {},
+          }) as unknown as GPUTexture;
+      }
+      if (prop === 'createSampler') {
+        return () => ({}) as unknown as GPUSampler;
+      }
+      if (prop === 'createCommandEncoder') {
+        return () => ({
+          copyTextureToTexture: () => {},
+          copyBufferToBuffer: () => {},
+          clearBuffer: () => {},
+          finish: () => ({}),
+        });
+      }
+      if (prop === 'queue') {
+        return {
+          ...origQueue,
+          writeBuffer: origQueue.writeBuffer.bind(origQueue),
+          writeTexture: () => {},
+          submit: () => {},
+        };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  });
+  const backend = new Proxy(fixture.backend, {
+    get(target, prop) {
+      if (prop === 'device') {
+        return wrappedDevice;
+      }
+      if (prop === 'createTextureResource') {
+        return (desc: GPUTextureDescriptor) => wrappedDevice.createTexture(desc);
+      }
+      if (prop === 'releaseTextureResource') {
+        return (tex: GPUTexture) => tex.destroy();
+      }
+      if (prop === 'supportedTextureCompressions') {
+        return { bc: true, astc: false, etc2: false };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  }) as unknown as typeof fixture.backend;
+  const mockResources = {
+    fetch() {
+      return { id: 1, promise: Promise.resolve(new ArrayBuffer(0)), cancel() {}, setPriority() {} };
+    },
+  } as unknown as ResourceClient;
+
+  const gltfSvt = await SvtTextureBank.create(backend, mockResources, 'bc7-bc5', 256);
+  const naniteSvt = await NaniteSvtBank.create(backend, mockResources, 'bc7-bc5', undefined, 256);
+  try {
+    assert.ok(gltfSvt instanceof SvtPoolBankBase, 'SvtTextureBank must extend SvtPoolBankBase');
+    assert.ok(naniteSvt instanceof SvtPoolBankBase, 'NaniteSvtBank must extend SvtPoolBankBase');
+
+    // Register 2 materials on both banks -> identical gpuBytes including pageTable + feedback/readback + uniforms.
+    for (const slot of [0, 1]) {
+      gltfSvt.registerMaterial({
+        slot,
+        name: `m${slot}`,
+        tileCodec: 'dds-zstd',
+        virtualDimension: 4096,
+        baseColorFactor: [1, 1, 1, 1],
+        roughnessFactor: 0.8,
+        metallicFactor: 0,
+        doubleSided: false,
+        tileUrlTemplate: `https://example.test/m${slot}_{mip}_{x}_{y}.svt`,
+      });
+      naniteSvt.registerMaterial({
+        slot,
+        name: `m${slot}`,
+        sourceFormat: 'bc7-bc5',
+        virtualDimension: 4096,
+        baseColorFactor: [1, 1, 1, 1],
+        roughnessFactor: 0.8,
+        metallicFactor: 0,
+        doubleSided: false,
+        uvScaleOffset: [1, 1, 0, 0],
+        tileUrlTemplate: `https://example.test/m${slot}_{mip}_{x}_{y}.bin`,
+        cacheBinding: undefined,
+      });
+    }
+    assert.equal(
+      naniteSvt.gpuBytes,
+      gltfSvt.gpuBytes,
+      'P2-1 Drift #3: NaniteSvtBank and SvtTextureBank must report identical GPU VRAM accounting'
+    );
+    assert.ok(
+      naniteSvt.gpuBytes > 1_400_000,
+      'P2-1 Drift #3: NaniteSvtBank.gpuBytes must include feedback/readback/uniform GPU buffers'
+    );
+
+    const naniteInternals = naniteSvt as unknown as {
+      _lastWantedCount: number;
+      _freshSlotFrames: Map<number, unknown>;
+      _pendingUploads: {
+        kind: 'bc';
+        svtIdx: number;
+        mip: number;
+        tx: number;
+        ty: number;
+        key: number;
+        data: Uint8Array;
+      }[];
+    };
+
+    // P2-1 Drift #2: A stale high _lastWantedCount (200) must NOT over-grow a 0-slot pool to 16x16 (256)
+    // when only 1 tile is actually incoming (must grow lazily to Tier 1 = 8x8 = 64 slots).
+    naniteInternals._lastWantedCount = 200;
+    naniteInternals._pendingUploads.push({
+      kind: 'bc',
+      svtIdx: 0,
+      mip: 1,
+      tx: 0,
+      ty: 0,
+      key: packSvtTileKey(0, 1, 0, 0),
+      data: new Uint8Array(34 * 34 * 16 * 3),
+    });
+    naniteSvt.pumpPhysicalUploads(1000);
+    assert.equal(
+      naniteSvt.poolSlotsCapacity,
+      64,
+      'P2-1 Drift #2: _ensureCapacityForIncoming must grow lazily by hotCount + incomingCount, not _lastWantedCount'
+    );
+    assert.equal(naniteInternals._freshSlotFrames.size, 1);
+
+    // P2-1 Drift #1: Partial unregisterMaterial(0) while slot 1 stays active MUST clear _freshSlotFrames for freed slots.
+    naniteSvt.unregisterMaterial(0);
+    assert.equal(
+      naniteInternals._freshSlotFrames.size,
+      0,
+      'P2-1 Drift #1: unregisterMaterial must delete freed slot indices from _freshSlotFrames'
+    );
+  } finally {
+    gltfSvt.destroy();
+    naniteSvt.destroy();
+  }
+});
+
+test('NaniteTextureBank routes distinct-channel UV materials to Whole-Mip PBR and NanitePbrMeshBuilder packs multi-UV sets & SI MznMeshDirectoryView (P2-2 & P2-4)', async (t) => {
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 64 },
+    maxBufferSize: 64 * 1024 * 1024,
+  });
+  t.after(fixture.close);
+
+  const origQueue = fixture.backend.device.queue;
+  const wrappedDevice = new Proxy(fixture.backend.device, {
+    get(target, prop) {
+      if (prop === 'createTexture') {
+        return (desc: GPUTextureDescriptor) =>
+          ({
+            label: desc.label ?? '',
+            createView: () => ({}),
+            destroy: () => {},
+          }) as unknown as GPUTexture;
+      }
+      if (prop === 'createSampler') {
+        return () => ({}) as unknown as GPUSampler;
+      }
+      if (prop === 'createCommandEncoder') {
+        return () => ({
+          copyTextureToTexture: () => {},
+          copyBufferToBuffer: () => {},
+          clearBuffer: () => {},
+          finish: () => ({}),
+        });
+      }
+      if (prop === 'queue') {
+        return {
+          ...origQueue,
+          writeBuffer: origQueue.writeBuffer.bind(origQueue),
+          writeTexture: () => {},
+          submit: () => {},
+        };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  });
+  const backend = new Proxy(fixture.backend, {
+    get(target, prop) {
+      if (prop === 'device') {
+        return wrappedDevice;
+      }
+      if (prop === 'supportedTextureCompressions') {
+        return { bc: false, astc: false, etc2: false };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  }) as unknown as typeof fixture.backend;
+  const mockResources = {
+    fetch() {
+      return { id: 1, promise: Promise.resolve(new ArrayBuffer(0)), cancel() {}, setPriority() {} };
+    },
+  } as unknown as ResourceClient;
+
+  const bank = await NaniteTextureBank.create(backend, mockResources);
+  const scene = NaniteSceneTable.create(backend, { maxBanks: 1 });
+  try {
+    // 1. Distinct per-channel UVs (albedo=UV0, arm=UV1) must NOT route to SVT or NTC — stay on Whole-Mip PBR.
+    const distinctSvtHandle = await bank.registerMaterial({
+      name: 'distinct_uv_svt',
+      svtEnabled: true,
+      svtImageTileUrlTemplate: 'https://example.test/t_{mip}_{tx}_{ty}.bin',
+      albedoTexCoord: 0,
+      armTexCoord: 1,
+      normalTexCoord: 0,
+    });
+    assert.equal(bank.hasSvtMaterials, false, 'P2-2: Distinct albedo/arm UV sets must not route to SVT');
+    assert.equal(bank.hasStandardPbrMaterials, true, 'P2-2: Distinct albedo/arm UV sets must stay on Whole-Mip PBR');
+    assert.ok(distinctSvtHandle.slot >= 0);
+
+    const distinctNtcHandle = await bank.registerMaterial({
+      name: 'distinct_uv_ntc',
+      ntcUrl: 'https://example.test/mat.ntc',
+      albedoTexCoord: 0,
+      armTexCoord: 0,
+      normalTexCoord: 2,
+    });
+    assert.equal(bank.hasNtcSampleMaterials, false, 'P2-2: Distinct normal UV set must not route to NTC-sample');
+    assert.ok(distinctNtcHandle.slot >= 0);
+
+    // 2. Unified non-zero UV channel (all channels = UV1) IS allowed on SVT and encodes texCoord=1.
+    const unifiedUv1Handle = await bank.registerMaterial({
+      name: 'unified_uv1_svt',
+      svtEnabled: true,
+      svtImageTileUrlTemplate: 'https://example.test/u1_{mip}_{tx}_{ty}.bin',
+      albedoTexCoord: 1,
+      armTexCoord: 1,
+      normalTexCoord: 1,
+      preferCompressed: false,
+    });
+    assert.equal(bank.hasSvtMaterials, true);
+    assert.ok((bank.svtBank?.getSvtLayerIndex(unifiedUv1Handle.slot) ?? -1) >= 0);
+
+    // 3. Multi-UV packing round-trip through packCompactTexturedCluster & buildCompactNanitePbrModel (TEXCOORD_0 + TEXCOORD_1)
+    //    plus P2-4 SI-meter MznMeshDirectoryView direct registration.
+    const positions = new Float32Array([0, 0, 0, 2, 0, 0, 0, 3, 0]);
+    const normals = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]);
+    const uv0 = new Float32Array([0.1, 0.2, 0.8, 0.2, 0.1, 0.9]);
+    const uv1 = new Float32Array([0.25, 0.75, 0.5, 0.5, 0.75, 0.25]);
+    const indices = new Uint16Array([0, 1, 2]);
+    const packed = packCompactTexturedCluster({
+      positions,
+      normals,
+      uvSets: [uv0, uv1],
+      indices,
+    });
+    const hdr0 = packed.words[0]!;
+    const uvSetCount = (hdr0 >>> 25) & 7;
+    assert.equal(uvSetCount, 2, 'P2-2: hdr0 bits 25..27 must encode 2 UV sets');
+    const uvBase = unpackUvWordOffset(packed.words[5]!);
+    const floats = new Float32Array(packed.words.buffer, packed.words.byteOffset, packed.words.length);
+    const uvStride = 4 + packed.vertexCount;
+    const decodeUv = (setIdx: number, vertIdx: number): [number, number] => {
+      const b = uvBase + setIdx * uvStride;
+      const pk = packed.words[b + 4 + vertIdx]!;
+      return [
+        floats[b]! + (pk & 0xffff) * floats[b + 2]!,
+        floats[b + 1]! + ((pk >>> 16) & 0xffff) * floats[b + 3]!,
+      ];
+    };
+    const [u00, v00] = decodeUv(0, 0);
+    const [u10, v10] = decodeUv(1, 0);
+    const [u12, v12] = decodeUv(1, 2);
+    assert.ok(Math.abs(u00 - 0.1) < 1e-4 && Math.abs(v00 - 0.2) < 1e-4);
+    assert.ok(Math.abs(u10 - 0.25) < 1e-4 && Math.abs(v10 - 0.75) < 1e-4);
+    assert.ok(Math.abs(u12 - 0.75) < 1e-4 && Math.abs(v12 - 0.25) < 1e-4);
+
+    // Build synthetic glTF binary with TEXCOORD_0 + TEXCOORD_1 and distinct material texCoords.
+    const binBytes = new Uint8Array(
+      positions.byteLength + normals.byteLength + uv0.byteLength + uv1.byteLength + indices.byteLength
+    );
+    let off = 0;
+    const posOff = off;
+    binBytes.set(new Uint8Array(positions.buffer), off);
+    off += positions.byteLength;
+    const norOff = off;
+    binBytes.set(new Uint8Array(normals.buffer), off);
+    off += normals.byteLength;
+    const uv0Off = off;
+    binBytes.set(new Uint8Array(uv0.buffer), off);
+    off += uv0.byteLength;
+    const uv1Off = off;
+    binBytes.set(new Uint8Array(uv1.buffer), off);
+    off += uv1.byteLength;
+    const idxOff = off;
+    binBytes.set(new Uint8Array(indices.buffer), off);
+
+    const model = buildCompactNanitePbrModel(
+      {
+        buffers: [{ byteLength: binBytes.byteLength }],
+        bufferViews: [
+          { buffer: 0, byteOffset: posOff, byteLength: positions.byteLength },
+          { buffer: 0, byteOffset: norOff, byteLength: normals.byteLength },
+          { buffer: 0, byteOffset: uv0Off, byteLength: uv0.byteLength },
+          { buffer: 0, byteOffset: uv1Off, byteLength: uv1.byteLength },
+          { buffer: 0, byteOffset: idxOff, byteLength: indices.byteLength },
+        ],
+        accessors: [
+          { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3' },
+          { bufferView: 1, componentType: 5126, count: 3, type: 'VEC3' },
+          { bufferView: 2, componentType: 5126, count: 3, type: 'VEC2' },
+          { bufferView: 3, componentType: 5126, count: 3, type: 'VEC2' },
+          { bufferView: 4, componentType: 5123, count: 3, type: 'SCALAR' },
+        ],
+        materials: [
+          {
+            name: 'multi_uv_mat',
+            pbrMetallicRoughness: {
+              baseColorTexture: { index: 0, texCoord: 0 },
+              metallicRoughnessTexture: { index: 0, texCoord: 1 },
+            },
+            normalTexture: { index: 0, texCoord: 1 },
+          },
+        ],
+        meshes: [
+          {
+            primitives: [
+              {
+                attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2, TEXCOORD_1: 3 },
+                indices: 4,
+                material: 0,
+              },
+            ],
+          },
+        ],
+        nodes: [{ mesh: 0 }],
+        scenes: [{ nodes: [0] }],
+        scene: 0,
+      },
+      [binBytes]
+    );
+    assert.equal(model.primitives.length, 1);
+    const prim = model.primitives[0]!;
+    assert.equal(prim.material.albedoTexCoord, 0);
+    assert.equal(prim.material.armTexCoord, 1);
+    assert.equal(prim.material.normalTexCoord, 1);
+    assert.equal((prim.clusters[0]!.words[0]! >>> 25) & 7, 2);
+
+    // P2-4: directory is directly an SI-meter MznMeshDirectoryView with maxParentLodError=Infinity.
+    assert.equal(prim.directory.localPageCount, 1);
+    assert.equal(prim.directory.nodeFloats[11], Infinity);
+    // Box center X = (0 + 2)/2 = 1.0m, extent X = 1.0m (NOT 100cm!).
+    assert.ok(Math.abs(prim.directory.nodeFloats[4]! - 1.0) < 1e-5);
+    assert.ok(Math.abs(prim.directory.nodeFloats[8]! - 1.0) < 1e-5);
+    const res = scene.registerMznResource(prim.directory);
+    assert.equal(res.pageCount, 1);
+    scene.unregisterResource(res);
+
+    bank.releaseMaterial(distinctSvtHandle);
+    bank.releaseMaterial(distinctNtcHandle);
+    bank.releaseMaterial(unifiedUv1Handle);
+  } finally {
+    scene.destroy();
+    bank.destroy();
   }
 });

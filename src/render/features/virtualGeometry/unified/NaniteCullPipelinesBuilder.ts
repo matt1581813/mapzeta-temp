@@ -6,6 +6,7 @@ import { createShaderSource } from '../../../gpu/shaders/ShaderSource.js';
 import highLowCode from '../../../gpu/shaderLibrary/translateHighLowRelativeToEye.wgsl';
 import clusterAbiCode from './shaders/common/naniteClusterAbi.wgsl';
 import cullAbiCode from './shaders/common/naniteCullAbi.wgsl';
+import explodeBoundsCode from './shaders/common/naniteExplodeBounds.wgsl';
 import hzbSampleCode from './shaders/naniteHzbSample.wgsl';
 import dispatchCode from './shaders/naniteCullDispatch.wgsl';
 import instanceCullCode from './shaders/naniteInstanceCull.wgsl';
@@ -223,7 +224,6 @@ export async function buildNaniteCullPipelines(backend: WebGPUBackend): Promise<
     };
 
     const staticCullPrefix = 'const NANITE_CULL_DYNAMIC: bool = false;\n';
-    const staticHzbSampleCode = stripDynamicBlocks(hzbSampleCode);
     const [dispatchMod, instCullMod, nodeCullMod, clusterCullMod, hzbBinMod] = await (async () => {
       const settled = await Promise.allSettled([
         acquireMod(
@@ -234,17 +234,17 @@ export async function buildNaniteCullPipelines(backend: WebGPUBackend): Promise<
         acquireMod(
           'naniteUnified.instanceCull.static',
           ['cullInstancesMain', 'seedPostTraversal'],
-          `${staticCullPrefix}${highLowCode}\n${cullAbiCode}\n${staticHzbSampleCode}\n${stripDynamicBlocks(instanceCullCode)}`
+          `${staticCullPrefix}${highLowCode}\n${cullAbiCode}\n${hzbSampleCode}\n${stripDynamicBlocks(instanceCullCode)}`
         ),
         acquireMod(
           'naniteUnified.nodeCull.static',
           ['nodeCullMain', 'nodeCullPost'],
-          `${staticCullPrefix}${cullAbiCode}\n${staticHzbSampleCode}\n${stripDynamicBlocks(nodeCullCode)}`
+          `${staticCullPrefix}${cullAbiCode}\n${hzbSampleCode}\n${stripDynamicBlocks(nodeCullCode)}`
         ),
         acquireMod(
           'naniteUnified.clusterCull.static',
           ['cullClustersMain', 'cullPostAndGlass'],
-          `${staticCullPrefix}${clusterAbiCode}\n${cullAbiCode}\n${staticHzbSampleCode}\n${stripDynamicBlocks(clusterCullCode)}`
+          `${staticCullPrefix}${clusterAbiCode}\n${cullAbiCode}\n${hzbSampleCode}\n${stripDynamicBlocks(clusterCullCode)}`
         ),
         acquireMod(
           'naniteUnified.hzbBin',
@@ -435,17 +435,17 @@ export async function buildNaniteCullDynamicPipelines(
         acquireMod(
           'naniteUnified.instanceCull',
           ['cullInstancesMain', 'seedPostTraversal'],
-          `${dynPrefix}${highLowCode}\n${cullAbiCode}\n${hzbSampleCode}\n${instanceCullCode}`
+          `${dynPrefix}${highLowCode}\n${cullAbiCode}\n${hzbSampleCode}\n${explodeBoundsCode}\n${instanceCullCode}`
         ),
         acquireMod(
           'naniteUnified.nodeCull',
           ['nodeCullMain', 'nodeCullPost'],
-          `${dynPrefix}${cullAbiCode}\n${hzbSampleCode}\n${nodeCullCode}`
+          `${dynPrefix}${cullAbiCode}\n${hzbSampleCode}\n${explodeBoundsCode}\n${nodeCullCode}`
         ),
         acquireMod(
           'naniteUnified.clusterCull',
           ['cullClustersMain', 'cullPostAndGlass'],
-          `${dynPrefix}${clusterAbiCode}\n${cullAbiCode}\n${hzbSampleCode}\n${clusterCullCode}`
+          `${dynPrefix}${clusterAbiCode}\n${cullAbiCode}\n${hzbSampleCode}\n${explodeBoundsCode}\n${clusterCullCode}`
         ),
       ]),
       Promise.all([

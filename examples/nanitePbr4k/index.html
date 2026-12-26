@@ -223,6 +223,46 @@
         margin-bottom: 4px;
         color: #cbd5e1;
       }
+      .gd-mat-bar {
+        height: 4px;
+        border-radius: 2px;
+        background: rgba(30, 44, 64, 0.9);
+        overflow: hidden;
+      }
+      .gd-mat-bar-fill {
+        height: 100%;
+        background: linear-gradient(90deg, #22c55e, #38bdf8);
+      }
+      .gd-mat-bar-fill.glass {
+        background: linear-gradient(90deg, #38bdf8, #a855f7);
+      }
+      .mzn-group-box {
+        display: none;
+        margin: 4px 0 6px;
+        padding: 6px 8px;
+        border-radius: 7px;
+        background: rgba(20, 31, 46, 0.72);
+        border: 1px solid rgba(96, 165, 250, 0.22);
+      }
+      .mzn-group-box.visible {
+        display: block;
+      }
+      .mzn-sub-label {
+        font-size: 10.5px;
+        color: #93c5fd;
+        margin: 2px 0 4px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+      }
+      .sec-btn {
+        padding: 2px 6px;
+        font-size: 10.5px;
+        min-width: 30px;
+      }
+      .tex-only-hidden {
+        display: none !important;
+      }
       .gd-cells {
         display: flex;
         flex-wrap: wrap;
@@ -506,18 +546,22 @@
     <section id="hud">
       <h1 id="title">MapZeta Nanite PBR 8K 古堡 · 真实纹素流式</h1>
       <div class="row">
+        <span class="muted">实时帧率 / 加载耗时</span>
+        <span id="perfSummary" class="ok">—</span>
+      </div>
+      <div class="row tex-only-row">
         <span class="muted">纹理路径</span>
         <span id="texMode">—</span>
       </div>
-      <div class="row">
+      <div class="row tex-only-row">
         <span class="muted">GPU 纹理数组 / 显存</span>
         <span id="texMem">—</span>
       </div>
-      <div class="row">
+      <div class="row tex-only-row">
         <span class="muted">流式晋升 / 降级 / FPS</span>
         <span id="texPerf">—</span>
       </div>
-      <div class="row">
+      <div class="row tex-only-row">
         <span class="muted">流式传输 / 缓存命中</span>
         <span id="texNet">—</span>
       </div>
@@ -538,12 +582,46 @@
         <span id="geomStreamStats">—</span>
       </div>
 
-      <div class="section-label">模型资产（原地零刷页热切）</div>
+      <div class="section-label" style="display: flex; justify-content: space-between; align-items: center">
+        <span>模型组选择（原地零刷页热切）</span>
+        <button
+          id="multiGroupBtn"
+          style="padding: 1px 6px; font-size: 10px"
+          title="开启后可勾选多组模型同屏加载并排测试"
+        >
+          多组同屏:关
+        </button>
+      </div>
       <div class="btn-group" id="assetModes">
+        <button data-asset="chinazun_v6">9段中国尊 v6 (保面积)</button>
+        <button data-asset="chinazun_v5">9段中国尊 v5 (TriStrip)</button>
+        <button data-asset="chinazun_v3">9段中国尊 v3 (基线)</button>
         <button data-asset="fort8k" class="active">8K 石砌古堡</button>
         <button data-asset="fort8k_hi">8K 高面古堡 (247K)</button>
         <button data-asset="building">4K 砖石厂房</button>
         <button data-asset="camera">4K 徕卡相机</button>
+      </div>
+
+      <div id="mznGroupControls" class="mzn-group-box">
+        <div class="mzn-sub-label">
+          <span>9段中国尊分段选择（可多选组合）</span>
+          <span id="mznSelectedCount" class="cyan">9/9 段</span>
+        </div>
+        <div class="btn-group" id="mznSectionPresets" style="margin-bottom: 4px">
+          <button data-sec-preset="all" class="sec-btn active">全选9段</button>
+          <button data-sec-preset="lower3" class="sec-btn">仅底+01+02</button>
+          <button data-sec-preset="single01" class="sec-btn">仅单段(01)</button>
+        </div>
+        <div class="btn-group" id="mznSectionPills" style="margin-bottom: 5px"></div>
+        <div class="mzn-sub-label">
+          <span>多组并排实例（同屏压力测试）</span>
+          <span class="dim">间距 160m</span>
+        </div>
+        <div class="btn-group" id="mznCopyModes" style="margin-bottom: 0">
+          <button data-copies="1" class="sec-btn active">1 组 (9段)</button>
+          <button data-copies="2" class="sec-btn">2 组 (18段)</button>
+          <button data-copies="4" class="sec-btn">4 组 (36段)</button>
+        </div>
       </div>
 
       <div class="section-label">几何 LOD 流式（MZN v1 统一格式，与纹理正交）</div>
@@ -568,8 +646,15 @@
         <button id="geomWinBtn" class="active">几何监控窗:开</button>
       </div>
 
-      <div class="section-label" id="posesSectionLabel">测试机位（滚轮自由推拉可实时看 256 → 8K 局部块按需加载）</div>
+      <div class="section-label" id="posesSectionLabel">
+        测试机位（滚轮自由推拉可实时看 256 → 8K 局部块按需加载）
+      </div>
       <div class="btn-group" id="poses"></div>
+      <div class="btn-group" id="motionModes">
+        <button data-motion="still" class="active">静止</button>
+        <button data-motion="orbit">环绕 Orbit</button>
+        <button data-motion="zoom">推拉 Zoom</button>
+      </div>
 
       <div class="section-label">公网限速 & RTT 模拟（共享令牌桶，可随时切换）</div>
       <div class="btn-group" id="bwButtons">
@@ -585,27 +670,29 @@
         <button id="clearReplayBtn" class="danger">清缓存重播</button>
       </div>
 
-      <div class="section-label">流式调度模式（与底层纹理格式正交）</div>
-      <div class="btn-group" id="residencyModes">
+      <div class="section-label tex-only-block">流式调度模式（与底层纹理格式正交）</div>
+      <div class="btn-group tex-only-block" id="residencyModes">
         <button data-svt="0">整层 Mip 流式</button>
         <button data-svt="1">SVT 局部 Tile 虚拟纹理</button>
       </div>
 
-      <div class="section-label">底层纹理格式 / 编解码器</div>
-      <div class="btn-group" id="codecModes">
+      <div class="section-label tex-only-block">底层纹理格式 / 编解码器</div>
+      <div class="btn-group tex-only-block" id="codecModes">
         <button data-codec="bc7">BC7+BC5 硬压缩</button>
         <button data-codec="rgba8">JPG/WebP RGBA8</button>
         <button data-codec="ntc-decode">NV NTC 流式解码</button>
-        <button data-codec="ntc-sample" title="着色器直采 Latent 网格，不展开像素页池">NV NTC 实时神经</button>
+        <button data-codec="ntc-sample" title="着色器直采 Latent 网格，不展开像素页池">
+          NV NTC 实时神经
+        </button>
       </div>
 
-      <div class="btn-group" id="svtControls">
+      <div class="btn-group tex-only-block" id="svtControls">
         <button id="svtHeatmapBtn" class="active">热力框:开</button>
         <button id="svtPauseBtn">暂停下载:关</button>
         <button id="svtClearPoolBtn">清页池重测</button>
       </div>
 
-      <table>
+      <table class="tex-only-block" id="pbrMatTable">
         <thead>
           <tr>
             <th>建筑 PBR 材质</th>
@@ -631,7 +718,9 @@
           <div class="svt-mm-grid" id="svtMinimapGrid"></div>
           <div class="svt-legend">
             <span id="svtLegendTail"><i class="svt-dot" style="background: #262d3d"></i>256</span>
-            <span id="svtLegend256" style="display: none"><i class="svt-dot" style="background: #ec4899"></i>256</span>
+            <span id="svtLegend256" style="display: none"
+              ><i class="svt-dot" style="background: #ec4899"></i>256</span
+            >
             <span><i class="svt-dot" style="background: #06b6d4"></i>512</span>
             <span><i class="svt-dot" style="background: #3b82f6"></i>1K</span>
             <span><i class="svt-dot" style="background: #f59e0b"></i>2K</span>

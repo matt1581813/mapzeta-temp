@@ -20,7 +20,11 @@ import { NanitePagePool } from '../../../src/render/features/virtualGeometry/uni
 import { NaniteSceneTable } from '../../../src/render/features/virtualGeometry/unified/NaniteSceneTable.js';
 import { estimateManualTransformRadius } from '../../../src/render/features/virtualGeometry/unified/NaniteStyleController.js';
 import { SelectionOutlinePass } from '../../../src/render/features/postProcess/SelectionOutlinePass.js';
-import type { NativeLodDirectory } from '../../../src/shared/nanite/NativeLodDirectory.js';
+import {
+  MZDR_NODE_FLAG_INTERNAL,
+  MZDR_NODE_FLAG_LEAF,
+  type MznMeshDirectoryView,
+} from '../../../src/shared/nanite/MznFormat.js';
 import { readModelFeatureStyleEntries } from '../../../src/shared/protocol/ModelStyleProtocol.js';
 import { createNativeGeometryBackingFixture } from '../nativeGeometryBackingFixture.js';
 
@@ -745,67 +749,58 @@ test('NaniteFeatureTransformPass refits leaf & internal dynamic node bounds on t
   const pagePool = await NanitePagePool.create(fx.backend, { maxBytes: 1024 * 1024, initialBanks: 1 });
   const pass = await NaniteFeatureTransformPass.create(fx.backend);
 
-  // Build a 2-level hierarchy: node 0 child 0 -> internal node 1; node 1 child 0 & child 1 -> leaves.
-  const hierarchy = new Uint32Array(2 * 60);
-  const hf = new Float32Array(hierarchy.buffer);
-  hf[3] = 100;
-  hierarchy[16 + 3] = (0x3c00 << 16) | 0x3c00;
-  hierarchy[32 + 3] = 1; // internal child node 1
-  hierarchy[48] = 0xffffffff;
-  // Node 1 child 0 -> leaf on page 0
-  hf[60 + 3] = 40;
-  hierarchy[60 + 16 + 3] = (0x3c00 << 16) | 0x3c00;
-  hierarchy[60 + 48] = 1; // numClusters=1
-  // Node 1 child 1 -> leaf on page 0
-  hf[60 + 4 + 3] = 40;
-  hierarchy[60 + 16 + 4 + 3] = (0x3c00 << 16) | 0x3c00;
-  hierarchy[60 + 48 + 3] = 1; // numClusters=1
-
-  const clusterLod = new Uint32Array(2 * 5);
-  const clf = new Float32Array(clusterLod.buffer);
-  for (let c = 0; c < 2; c++) {
-    clf[c * 5 + 3] = 40;
-    clusterLod[c * 5 + 4] = 0x3c00;
+  // Build a 2-level MZN hierarchy: node 0 child 0 -> internal node 1; node 1 child 0 & child 1 -> leaves.
+  const nodeWords = new Uint32Array(2 * 4 * 16);
+  const nodeFloats = new Float32Array(nodeWords.buffer);
+  nodeFloats[3] = 1.0;
+  nodeFloats[7] = 0.01;
+  nodeFloats[11] = 0.01;
+  nodeWords[12] = MZDR_NODE_FLAG_INTERNAL;
+  nodeWords[13] = 1;
+  for (let ch = 0; ch < 2; ch++) {
+    const loc = (4 + ch) * 16;
+    nodeFloats[loc + 3] = 0.4;
+    nodeFloats[loc + 7] = 0.01;
+    nodeFloats[loc + 11] = 0.01;
+    nodeWords[loc + 12] = MZDR_NODE_FLAG_LEAF;
+    nodeWords[loc + 13] = ch;
   }
 
-  const dir: NativeLodDirectory = {
-    format: 'native-lod-directory-v2',
-    engineCommit: 'test',
-    resource: 'refit-test-mesh',
-    vertexCount: 0,
-    indexCount: 0,
-    hierarchy,
-    clusterLod,
-    roots: [0],
-    rootReferences: [],
-    pageRanges: [0, 1],
-    groups: [
-      {
-        pages: [0],
-        parts: [
-          { page: 0, firstCluster: 0, numClusters: 1, leafCounter: 0, locations: [4] },
-          { page: 0, firstCluster: 1, numClusters: 1, leafCounter: 0, locations: [5] },
-        ],
-        parents: [],
-      },
-    ],
-    pages: [
-      {
-        byteLength: 512,
-        dependencies: [],
-        vertexBase: 0,
-        indexBase: 0,
-        vertexCount: 64,
-        triangleCount: 32,
-        clusters: [
-          { vertices: 32, triangles: 16, flags: 2, vertexBase: 0, indexBase: 0 },
-          { vertices: 32, triangles: 16, flags: 2, vertexBase: 32, indexBase: 48 },
-        ],
-      },
-    ],
+  const clusterLodWords = new Uint32Array(2 * 6);
+  const clusterLodFloats = new Float32Array(clusterLodWords.buffer);
+  for (let c = 0; c < 2; c++) {
+    clusterLodFloats[c * 6 + 3] = 0.4;
+    clusterLodFloats[c * 6 + 4] = 0.01;
+  }
+
+  const dir: MznMeshDirectoryView = {
+    meshIndex: 0,
+    nodeCount: 2,
+    rootCount: 1,
+    clusterCount: 2,
+    localPageCount: 1,
+    groupCount: 1,
+    partCount: 2,
+    parentCount: 0,
+    groupPageLinkCount: 1,
+    locationCount: 2,
+    parentClusterCount: 0,
+    levelCount: 2,
+    nodeWords,
+    nodeFloats,
+    roots: Uint32Array.of(0),
+    clusterLodWords,
+    clusterLodFloats,
+    pageClusterOffsets: Uint32Array.of(0, 2),
+    groups: Uint32Array.of(0, 1, 0, 2, 0, 0),
+    groupPageList: Uint32Array.of(0),
+    parts: Uint32Array.of(0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 1),
+    partLocations: Uint32Array.of(4, 5),
+    parents: new Uint32Array(0),
+    parentClusters: new Uint32Array(0),
   };
 
-  const res = scene.registerResource(dir);
+  const res = scene.registerMznResource(dir);
   const dynSlotBase = scene.allocateResourceDynNodeBounds(res);
   scene.activateResourceDynNodeBounds(res);
 
@@ -871,7 +866,7 @@ test('NaniteFeatureTransformPass refits leaf & internal dynamic node bounds on t
     nodeBaseWord: scene.getResourceNodeBase(res),
     leafMetaWords: new Uint32Array([(0 | (2 << 24)) >>> 0, (2 | (1 << 24)) >>> 0]),
     firstEdge: 0,
-    directory: dir,
+    mznDirectory: dir,
   });
 
   // Rollback via settle(false) must keep needsRefit=true so next frame retries refit!

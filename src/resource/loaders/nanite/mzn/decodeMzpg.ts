@@ -10,12 +10,20 @@ import { MeshoptDecoder } from '../../../codecs/meshopt/meshopt_decoder.mjs';
 import { decodeBoundedZstd } from '../../../codecs/zstd/boundedZstd.js';
 import {
   crc32Ieee,
+  decodeStripTriangleCpu,
+  MZN_CLUSTER_FLAG_RAW_TRIS,
+  MZPG_FLAG_STRIP_TRIS,
   MZPG_FLAG_WIDE_POS_DELTA,
   MZPG_HEADER_BYTES,
   MZPG_MAGIC,
   MZPG_VERSION,
   MZN_MAX_GPU_CHUNKS_PER_PAGE,
   MZN_MAX_UV_SETS,
+  MZRT_FLAG_BODY_ZSTD,
+  MZRT_HEADER_BYTES,
+  MZRT_MAGIC,
+  MZRT_MAX_BYTES,
+  MZRT_VERSION,
   type MznPrepackedPage,
 } from '../../../../shared/nanite/MznFormat.js';
 
@@ -46,6 +54,7 @@ export interface DecodedMzpgRawPage {
 interface ParsedMzpgStreams {
   readonly uvSetCount: number;
   readonly widePosDelta: boolean;
+  readonly hasStripTris: boolean;
   readonly normBits: number;
   readonly clusterCount: number;
   readonly totalVertices: number;
@@ -65,7 +74,7 @@ interface ParsedMzpgStreams {
 async function decodeMzpgStreams(
   wireBytes: Uint8Array,
   signal?: AbortSignal,
-  verifyCrc = true
+  verifyCrc = false
 ): Promise<ParsedMzpgStreams> {
   signal?.throwIfAborted();
   if (wireBytes.byteLength < MZPG_HEADER_BYTES) {
@@ -90,6 +99,7 @@ async function decodeMzpgStreams(
     throw new RangeError(`Invalid MZPG uvSetCount ${uvSetCount}.`);
   }
   const widePosDelta = (flags & MZPG_FLAG_WIDE_POS_DELTA) !== 0;
+  const hasStripTris = (flags & MZPG_FLAG_STRIP_TRIS) !== 0;
   const normBits = Math.max(1, Math.min(16, (flags >>> 8) & 0xff));
   const clusterCount = hdrDv.getUint32(16, true);
   const totalVertices = hdrDv.getUint32(20, true);
@@ -192,7 +202,23 @@ async function decodeMzpgStreams(
     posU16 = new Uint16Array(decodeVerts(posSlice, totalVertices, 8));
   }
   const normU32 = new Uint32Array(decodeVerts(normSlice, totalVertices, 4));
-  const triU32 = new Uint32Array(decodeVerts(triSlice, totalTriangles, 4));
+  let triU32: Uint32Array;
+  if (hasStripTris) {
+    let totalTriWords = 0;
+    for (let c = 0; c < clusterCount; c++) {
+      totalTriWords += (bodyDv.getUint32(c * 24 + 20, true) >>> 16) & 0xffff;
+    }
+    if (triSlice.byteLength !== totalTriWords * 4) {
+      throw new RangeError(
+        `MZPG strip triangle stream size ${triSlice.byteLength} !== expected ${totalTriWords * 4}.`
+      );
+    }
+    const copied = new Uint8Array(new ArrayBuffer(triSlice.byteLength));
+    copied.set(triSlice);
+    triU32 = new Uint32Array(copied.buffer);
+  } else {
+    triU32 = new Uint32Array(decodeVerts(triSlice, totalTriangles, 4));
+  }
   const uvU32: Uint32Array[] = new Array(uvSetCount);
   for (let s = 0; s < uvSetCount; s++) {
     uvU32[s] = new Uint32Array(decodeVerts(uvSlices[s]!, totalVertices, 4));
@@ -201,6 +227,7 @@ async function decodeMzpgStreams(
   return {
     uvSetCount,
     widePosDelta,
+    hasStripTris,
     normBits,
     clusterCount,
     totalVertices,
@@ -229,15 +256,18 @@ export async function decodeAndPrepackMzpgPage(
     readonly meshIndex: number;
     readonly localPageIndex: number;
     readonly fromCache: boolean;
+    readonly verifyCrc?: boolean;
   },
   signal?: AbortSignal
 ): Promise<MznPrepackedPage> {
   const t0 = performance.now();
-  // Trusted OPFS/RAM cache entries were already CRC-32 verified upon first network ingestion.
-  const st = await decodeMzpgStreams(wireBytes, signal, !meta.fromCache);
+  // Runtime streaming relies on TCP/TLS, strict HTTP 206 byte-range verification, and Zstd/Meshopt
+  // framing checks; JS CRC-32 remains opt-in via `verifyCrc: true` for explicit integrity audits.
+  const st = await decodeMzpgStreams(wireBytes, signal, meta.verifyCrc === true);
   const {
     uvSetCount,
     widePosDelta,
+    hasStripTris,
     normBits,
     clusterCount,
     totalVertices,
@@ -270,6 +300,8 @@ export async function decodeAndPrepackMzpgPage(
   const ozArr = new Int32Array(clusterCount);
   const normalOffArr = new Uint16Array(clusterCount);
   const stripOffArr = new Uint16Array(clusterCount);
+  const triWordsArr = new Uint16Array(clusterCount);
+  const rawTrisArr = new Uint8Array(clusterCount);
   const uvOffArr = new Uint16Array(clusterCount);
 
   const chunkUsedList: number[] = [];
@@ -285,6 +317,12 @@ export async function decodeAndPrepackMzpgPage(
     const by = bodyDv.getUint8(base + 17);
     const bz = bodyDv.getUint8(base + 18);
     const lodLevel = bodyDv.getUint8(base + 19);
+    const clFlags = bodyDv.getUint32(base + 20, true);
+    const isRawTris = !hasStripTris || (clFlags & MZN_CLUSTER_FLAG_RAW_TRIS) !== 0;
+    const triWords = hasStripTris ? (clFlags >>> 16) & 0xffff : tc;
+    if (triWords < 1 || triWords > 256) {
+      throw new RangeError(`MZPG cluster ${c} invalid triangle word count ${triWords}.`);
+    }
 
     vcArr[c] = vc;
     tcArr[c] = tc;
@@ -295,15 +333,17 @@ export async function decodeAndPrepackMzpgPage(
     bxArr[c] = bx;
     byArr[c] = by;
     bzArr[c] = bz;
+    triWordsArr[c] = triWords;
+    rawTrisArr[c] = isRawTris ? 1 : 0;
 
     const sumPosBits = bx + by + bz;
     const posWords = Math.ceil((vc * sumPosBits) / 32);
     const normalWordOffset = CLUSTER_HEADER_WORDS + posWords;
     const normWords = Math.ceil((vc * normBits * 2) / 32);
     const stripWordOffset = normalWordOffset + normWords;
-    const uvWordOffset = uvSetCount > 0 ? stripWordOffset + tc : 0;
+    const uvWordOffset = uvSetCount > 0 ? stripWordOffset + triWords : 0;
     const uvWords = uvSetCount * (4 + vc);
-    const totalWords = stripWordOffset + tc + uvWords;
+    const totalWords = stripWordOffset + triWords + uvWords;
 
     if (totalWords > CHUNK_WORDS || uvWordOffset > 0x7ff) {
       throw new RangeError(
@@ -348,9 +388,9 @@ export async function decodeAndPrepackMzpgPage(
   }
 
   // Pass 2: Bit-pack every cluster directly into its pre-allocated 16 KiB chunk slot.
-  const clusterFlagsGpu = FLAG_RAW_TRIS | (uvSetCount > 0 ? FLAG_HAS_UV : 0);
+  const uvFlagBit = uvSetCount > 0 ? FLAG_HAS_UV : 0;
   let vCursor = 0;
-  let tCursor = 0;
+  let tWordCursor = 0;
 
   for (let c = 0; c < clusterCount; c++) {
     const vc = vcArr[c]!;
@@ -364,6 +404,8 @@ export async function decodeAndPrepackMzpgPage(
     const sumPosBits = bx + by + bz;
     const normalWordOffset = normalOffArr[c]!;
     const stripWordOffset = stripOffArr[c]!;
+    const triWords = triWordsArr[c]!;
+    const clusterFlagsGpu = (rawTrisArr[c] !== 0 ? FLAG_RAW_TRIS : 0) | uvFlagBit;
     const uvWordOffset = uvOffArr[c]!;
 
     const wBase = clChunkIdx[c]! * CHUNK_WORDS + clWordOff[c]!;
@@ -543,8 +585,8 @@ export async function decodeAndPrepackMzpgPage(
     boundsArr[bBase + 4] = (oy + maxDy) * posStepMeters;
     boundsArr[bBase + 5] = (oz + maxDz) * posStepMeters;
 
-    // Order-preserving raw triangle tuples (1 word / triangle, bulk copy).
-    chunkWords.set(triU32.subarray(tCursor, tCursor + tc), wBase + stripWordOffset);
+    // UE 5.9 native strip words or raw triangle tuples (bulk word copy).
+    chunkWords.set(triU32.subarray(tWordCursor, tWordCursor + triWords), wBase + stripWordOffset);
 
     // 0..4 Mesh-grid UV channels (bulk copy of packed u16x2 UV deltas!).
     if (uvSetCount > 0) {
@@ -565,7 +607,7 @@ export async function decodeAndPrepackMzpgPage(
     }
 
     vCursor += vc;
-    tCursor += tc;
+    tWordCursor += triWords;
   }
 
   return {
@@ -596,9 +638,10 @@ export async function decodeAndPrepackMzpgPage(
  */
 export async function decodeMzpgToRawClusters(
   wireBytes: Uint8Array,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  verifyCrc = false
 ): Promise<DecodedMzpgRawPage> {
-  const st = await decodeMzpgStreams(wireBytes, signal);
+  const st = await decodeMzpgStreams(wireBytes, signal, verifyCrc);
   const clusters: DecodedMzpgRawCluster[] = new Array(st.clusterCount);
   let vCursor = 0;
   let tCursor = 0;
@@ -625,11 +668,22 @@ export async function decodeMzpgToRawClusters(
     }
 
     const indices = new Uint32Array(new ArrayBuffer(tc * 3 * 4));
-    for (let t = 0; t < tc; t++) {
-      const packed = st.triU32[tCursor + t]!;
-      indices[t * 3] = packed & 0xff;
-      indices[t * 3 + 1] = (packed >>> 8) & 0xff;
-      indices[t * 3 + 2] = (packed >>> 16) & 0xff;
+    const isRawTris = !st.hasStripTris || (clFlags & MZN_CLUSTER_FLAG_RAW_TRIS) !== 0;
+    const triWords = st.hasStripTris ? (clFlags >>> 16) & 0xffff : tc;
+    if (isRawTris) {
+      for (let t = 0; t < tc; t++) {
+        const packed = st.triU32[tCursor + t]!;
+        indices[t * 3] = packed & 0xff;
+        indices[t * 3 + 1] = (packed >>> 8) & 0xff;
+        indices[t * 3 + 2] = (packed >>> 16) & 0xff;
+      }
+    } else {
+      for (let t = 0; t < tc; t++) {
+        const [i0, i1, i2] = decodeStripTriangleCpu(st.triU32, tCursor, tc, t);
+        indices[t * 3] = i0;
+        indices[t * 3 + 1] = i1;
+        indices[t * 3 + 2] = i2;
+      }
     }
 
     clusters[c] = {
@@ -641,7 +695,7 @@ export async function decodeMzpgToRawClusters(
       fullLeaf: (clFlags & 4) !== 0,
     };
     vCursor += vc;
-    tCursor += tc;
+    tCursor += triWords;
   }
 
   return {
@@ -651,4 +705,56 @@ export async function decodeMzpgToRawClusters(
     uvStep: st.uvStep,
     clusters,
   };
+}
+
+/** Expand a Zstd-framed `MZRT` root body (`MZRT_FLAG_BODY_ZSTD`) into its canonical uncompressed layout. */
+export async function expandMzrtRootBuffer(
+  wireBuffer: ArrayBuffer,
+  signal?: AbortSignal
+): Promise<ArrayBuffer> {
+  if (wireBuffer.byteLength < MZRT_HEADER_BYTES) {
+    throw new RangeError(`Invalid MZRT wire buffer size: ${wireBuffer.byteLength}.`);
+  }
+  const hdr = new Uint32Array(wireBuffer, 0, 16);
+  if (hdr[0] !== MZRT_MAGIC || hdr[1] !== MZRT_VERSION) {
+    throw new RangeError('Invalid MZRT header magic or version.');
+  }
+  const flags = hdr[3]!;
+  if ((flags & MZRT_FLAG_BODY_ZSTD) === 0) {
+    return wireBuffer;
+  }
+  const uncompressedTotal = hdr[2]!;
+  if (
+    uncompressedTotal < MZRT_HEADER_BYTES ||
+    uncompressedTotal > MZRT_MAX_BYTES ||
+    uncompressedTotal % 16 !== 0
+  ) {
+    throw new RangeError(`Invalid compressed MZRT uncompressed totalBytes: ${uncompressedTotal}.`);
+  }
+  if (wireBuffer.byteLength < MZRT_HEADER_BYTES + 4) {
+    throw new RangeError('Truncated compressed MZRT body length prefix.');
+  }
+  const compressedLen = new DataView(wireBuffer, MZRT_HEADER_BYTES, 4).getUint32(0, true);
+  if (MZRT_HEADER_BYTES + 4 + compressedLen > wireBuffer.byteLength) {
+    throw new RangeError(
+      `Compressed MZRT frame (${compressedLen} B) exceeds wire buffer (${wireBuffer.byteLength} B).`
+    );
+  }
+  const expectedBodyLen = uncompressedTotal - MZRT_HEADER_BYTES;
+  const zstdOptions =
+    signal !== undefined
+      ? { expectedByteLength: expectedBodyLen, maxByteLength: MZRT_MAX_BYTES, signal }
+      : { expectedByteLength: expectedBodyLen, maxByteLength: MZRT_MAX_BYTES };
+  const decompressedBody = await decodeBoundedZstd(
+    new Uint8Array(wireBuffer, MZRT_HEADER_BYTES + 4, compressedLen),
+    zstdOptions
+  );
+  signal?.throwIfAborted();
+  const out = new ArrayBuffer(uncompressedTotal);
+  const outBytes = new Uint8Array(out);
+  outBytes.set(new Uint8Array(wireBuffer, 0, MZRT_HEADER_BYTES), 0);
+  outBytes.set(decompressedBody, MZRT_HEADER_BYTES);
+  const outHdr = new Uint32Array(out, 0, 16);
+  outHdr[3] = (flags & ~MZRT_FLAG_BODY_ZSTD) >>> 0;
+  return out;
 }

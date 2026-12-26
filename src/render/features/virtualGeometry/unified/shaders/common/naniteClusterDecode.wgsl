@@ -148,3 +148,30 @@ fn readLocalNormal(clusterWord: u32, hdr0: u32, localVertex: u32) -> vec3f {
   let len = length(v);
   return select(vec3f(0.0, 0.0, 1.0), v / len, len > 1e-6);
 }
+
+fn readLocalUvSet(clusterWord: u32, hdr0: u32, localVertex: u32, uvSetIdx: u32) -> vec2f {
+  if (((hdr0 >> 17u) & 2u) == 0u) {
+    return vec2f(0.0);
+  }
+  let rawCount = (hdr0 >> 25u) & 7u;
+  let uvSetCount = select(rawCount, 1u, rawCount == 0u);
+  if (uvSetIdx >= uvSetCount) {
+    return vec2f(0.0);
+  }
+  let posBitsPacked = chunkBank[clusterWord + 5u];
+  let uvWordOffset = (posBitsPacked >> 21u) & 0x7ffu;
+  if (uvWordOffset == 0u) {
+    return vec2f(0.0);
+  }
+  let vertexCount = hdr0 & 0x1ffu;
+  let uvSetStride = 4u + vertexCount;
+  let uvBase = clusterWord + uvWordOffset + uvSetIdx * uvSetStride;
+  let minU = bitcast<f32>(chunkBank[uvBase]);
+  let minV = bitcast<f32>(chunkBank[uvBase + 1u]);
+  let scaleU = bitcast<f32>(chunkBank[uvBase + 2u]);
+  let scaleV = bitcast<f32>(chunkBank[uvBase + 3u]);
+  let packedUv = chunkBank[uvBase + 4u + localVertex];
+  let qu = f32(packedUv & 0xffffu);
+  let qv = f32(packedUv >> 16u);
+  return vec2f(minU + qu * scaleU, minV + qv * scaleV);
+}

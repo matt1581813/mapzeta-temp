@@ -1,9 +1,9 @@
 import { BoundingSphere, Cartesian3, Matrix4, Quaternion } from '@cesium/core';
 import {
-  nativeLodClusterStride,
-  type NativeLodDirectory,
-  type NativeLodGroup,
-} from '../../../../../shared/nanite/NativeLodDirectory.js';
+  MZDR_CLUSTER_META_FULL_LEAF,
+  MZDR_NODE_FLAG_LEAF,
+  type MznMeshDirectoryView,
+} from '../../../../../shared/nanite/MznFormat.js';
 import { packCompactTexturedCluster, type PackedCompactCluster } from '../NaniteLimits.js';
 import type { CompactClusterUpload } from '../NanitePagePool.js';
 
@@ -14,7 +14,13 @@ export interface ParsedPbrMaterialDef {
   readonly roughnessFactor: number;
   readonly metallicFactor: number;
   readonly doubleSided: boolean;
+  readonly alphaMask: boolean;
+  readonly alphaCutoff: number;
   readonly translucent: boolean;
+  readonly texCoord: number;
+  readonly albedoTexCoord: number;
+  readonly armTexCoord: number;
+  readonly normalTexCoord: number;
   readonly albedoUri: string | undefined;
   readonly armUri: string | undefined;
   readonly normalUri: string | undefined;
@@ -32,7 +38,7 @@ export interface BuiltNanitePbrPrimitive {
   readonly materialIndex: number;
   readonly material: ParsedPbrMaterialDef;
   readonly worldMatrix: Matrix4;
-  readonly directory: NativeLodDirectory<Uint32Array>;
+  readonly directory: MznMeshDirectoryView;
   readonly clusters: readonly CompactClusterUpload[];
   readonly localBounds: BoundingSphere;
   readonly spatialBounds: readonly CompactNaniteSpatialBound[];
@@ -76,14 +82,16 @@ interface GltfJson {
     readonly name?: string;
     readonly doubleSided?: boolean;
     readonly alphaMode?: string;
+    readonly alphaCutoff?: number;
     readonly pbrMetallicRoughness?: {
       readonly baseColorFactor?: readonly number[];
       readonly roughnessFactor?: number;
       readonly metallicFactor?: number;
-      readonly baseColorTexture?: { readonly index: number };
-      readonly metallicRoughnessTexture?: { readonly index: number };
+      readonly baseColorTexture?: { readonly index: number; readonly texCoord?: number };
+      readonly metallicRoughnessTexture?: { readonly index: number; readonly texCoord?: number };
     };
-    readonly normalTexture?: { readonly index: number };
+    readonly normalTexture?: { readonly index: number; readonly texCoord?: number };
+    readonly occlusionTexture?: { readonly index: number; readonly texCoord?: number };
     readonly extensions?: {
       readonly KHR_materials_transmission?: { readonly transmissionFactor?: number };
     };
@@ -255,19 +263,20 @@ function expandMorton10(v: number): number {
 }
 
 /**
- * Partition an indexed triangle mesh with positions, normals, and optional UV0 into spatially coherent
- * <=128-triangle, <=256-vertex compact Nanite clusters plus a valid v2 NativeLodDirectory for GPU culling.
+ * Partition an indexed triangle mesh with positions, normals, and optional UV0..3 into spatially coherent
+ * <=128-triangle, <=256-vertex compact Nanite clusters plus a SI-meter MZN v1 directory for GPU culling.
  */
 export function clusterizeIndexedMeshToCompactNanite(input: {
   readonly key: string;
   readonly positions: Float32Array;
   readonly normals: Float32Array;
   readonly uvs?: Float32Array | undefined;
+  readonly uvSets?: readonly Float32Array[] | undefined;
   readonly indices: Uint32Array;
   readonly cullMode: 0 | 1 | 2;
   readonly blend: boolean;
 }): {
-  readonly directory: NativeLodDirectory<Uint32Array>;
+  readonly directory: MznMeshDirectoryView;
   readonly clusters: readonly CompactClusterUpload[];
   readonly localBounds: BoundingSphere;
   readonly spatialBounds: readonly CompactNaniteSpatialBound[];
@@ -275,7 +284,24 @@ export function clusterizeIndexedMeshToCompactNanite(input: {
   readonly totalVertices: number;
   readonly totalTriangles: number;
 } {
-  const { positions, normals, uvs, indices, cullMode, blend, key } = input;
+  const { positions, normals, uvs, uvSets: rawUvSets, indices, cullMode, blend } = input;
+  const vertexCountTotal = Math.floor(positions.length / 3);
+  const resolvedUvSets: Float32Array[] = [];
+  if (rawUvSets !== undefined && rawUvSets.length > 0) {
+    const count = Math.min(4, rawUvSets.length);
+    for (let s = 0; s < count; s++) {
+      const uv = rawUvSets[s];
+      if (uv !== undefined && uv.length >= vertexCountTotal * 2) {
+        resolvedUvSets.push(uv);
+      } else {
+        resolvedUvSets.push(new Float32Array(vertexCountTotal * 2));
+      }
+    }
+  } else if (uvs !== undefined && uvs.length >= vertexCountTotal * 2) {
+    resolvedUvSets.push(uvs);
+  }
+  const primaryUvs = resolvedUvSets[0];
+  const hasUv = primaryUvs !== undefined;
   const triTotal = Math.floor(indices.length / 3);
   if (triTotal === 0) {
     throw new RangeError('Cannot clusterize an empty triangle mesh.');
@@ -332,7 +358,6 @@ export function clusterizeIndexedMeshToCompactNanite(input: {
   }
   order.sort((a, b) => mortonCodes[a]! - mortonCodes[b]!);
 
-  const hasUv = uvs !== undefined && uvs.length >= Math.floor(positions.length / 3) * 2;
   const packedClusters: PackedCompactCluster[] = [];
   const uploads: CompactClusterUpload[] = [];
   const clusterAreaWorld: number[] = [];
@@ -343,7 +368,7 @@ export function clusterizeIndexedMeshToCompactNanite(input: {
   const localVertRemap = new Map<number, number>();
   const localPos: number[] = [];
   const localNor: number[] = [];
-  const localUv: number[] = [];
+  const localUvs: number[][] = resolvedUvSets.map(() => []);
   const localTris: number[] = [];
   let curAreaWorld = 0;
   let curAreaUv = 0;
@@ -355,7 +380,7 @@ export function clusterizeIndexedMeshToCompactNanite(input: {
     const packed = packCompactTexturedCluster({
       positions: Float32Array.from(localPos),
       normals: Float32Array.from(localNor),
-      uvs: hasUv ? Float32Array.from(localUv) : undefined,
+      ...(hasUv ? { uvSets: localUvs.map((arr) => Float32Array.from(arr)) } : {}),
       indices: Uint16Array.from(localTris),
       normBits: 10,
     });
@@ -374,7 +399,9 @@ export function clusterizeIndexedMeshToCompactNanite(input: {
     localVertRemap.clear();
     localPos.length = 0;
     localNor.length = 0;
-    localUv.length = 0;
+    for (const arr of localUvs) {
+      arr.length = 0;
+    }
     localTris.length = 0;
     curAreaWorld = 0;
     curAreaUv = 0;
@@ -409,8 +436,9 @@ export function clusterizeIndexedMeshToCompactNanite(input: {
       localVertRemap.set(globalV, localV);
       localPos.push(positions[globalV * 3]!, positions[globalV * 3 + 1]!, positions[globalV * 3 + 2]!);
       localNor.push(normals[globalV * 3]!, normals[globalV * 3 + 1]!, normals[globalV * 3 + 2]!);
-      if (hasUv) {
-        localUv.push(uvs![globalV * 2]!, uvs![globalV * 2 + 1]!);
+      for (let s = 0; s < resolvedUvSets.length; s++) {
+        const uvArr = resolvedUvSets[s]!;
+        localUvs[s]!.push(uvArr[globalV * 2]!, uvArr[globalV * 2 + 1]!);
       }
       return localV;
     };
@@ -429,12 +457,12 @@ export function clusterizeIndexedMeshToCompactNanite(input: {
       const cpy = abz * acx - abx * acz;
       const cpz = abx * acy - aby * acx;
       const aw = 0.5 * Math.hypot(cpx, cpy, cpz);
-      const u0 = uvs![v0 * 2]!;
-      const v0Uv = uvs![v0 * 2 + 1]!;
-      const du1 = uvs![v1 * 2]! - u0;
-      const dv1 = uvs![v1 * 2 + 1]! - v0Uv;
-      const du2 = uvs![v2 * 2]! - u0;
-      const dv2 = uvs![v2 * 2 + 1]! - v0Uv;
+      const u0 = primaryUvs![v0 * 2]!;
+      const v0Uv = primaryUvs![v0 * 2 + 1]!;
+      const du1 = primaryUvs![v1 * 2]! - u0;
+      const dv1 = primaryUvs![v1 * 2 + 1]! - v0Uv;
+      const du2 = primaryUvs![v2 * 2]! - u0;
+      const dv2 = primaryUvs![v2 * 2 + 1]! - v0Uv;
       const au = 0.5 * Math.abs(du1 * dv2 - dv1 * du2);
       if (au > 1e-10 && aw > 1e-12) {
         curAreaWorld += aw;
@@ -447,34 +475,26 @@ export function clusterizeIndexedMeshToCompactNanite(input: {
   flushCluster();
 
   const clusterCount = packedClusters.length;
-  const pageRows = new Uint32Array(clusterCount * nativeLodClusterStride);
-  const clusterLod = new Uint32Array(clusterCount * 5);
-  const lodFloats = new Float32Array(clusterLod.buffer);
+  const clusterLodWords = new Uint32Array(clusterCount * 6);
+  const clusterLodFloats = new Float32Array(clusterLodWords.buffer);
 
   let totalVertices = 0;
   let totalTriangles = 0;
-  let totalSourceBytes = 0;
   for (let c = 0; c < clusterCount; c++) {
     const cl = packedClusters[c]!;
-    const dst = c * nativeLodClusterStride;
-    pageRows[dst] = cl.vertexCount;
-    pageRows[dst + 1] = cl.triangleCount;
-    pageRows[dst + 2] = 2; // renderable leaf bit
-    pageRows[dst + 3] = totalVertices;
-    pageRows[dst + 4] = totalTriangles * 3;
     totalVertices += cl.vertexCount;
     totalTriangles += cl.triangleCount;
-    totalSourceBytes += cl.words.byteLength;
 
     const cx = (cl.aabbMin[0] + cl.aabbMax[0]) * 0.5;
     const cy = (cl.aabbMin[1] + cl.aabbMax[1]) * 0.5;
     const cz = (cl.aabbMin[2] + cl.aabbMax[2]) * 0.5;
     const r = Math.hypot(cl.aabbMax[0] - cx, cl.aabbMax[1] - cy, cl.aabbMax[2] - cz);
-    lodFloats[c * 5] = cx * 100;
-    lodFloats[c * 5 + 1] = cy * 100;
-    lodFloats[c * 5 + 2] = cz * 100;
-    lodFloats[c * 5 + 3] = r * 100;
-    clusterLod[c * 5 + 4] = 0;
+    clusterLodFloats[c * 6] = cx;
+    clusterLodFloats[c * 6 + 1] = cy;
+    clusterLodFloats[c * 6 + 2] = cz;
+    clusterLodFloats[c * 6 + 3] = r;
+    clusterLodFloats[c * 6 + 4] = 0;
+    clusterLodWords[c * 6 + 5] = MZDR_CLUSTER_META_FULL_LEAF;
   }
 
   // Group leaf clusters into runs of <= 32 clusters per BVH child for tight GPU frustum/HZB culling.
@@ -494,10 +514,12 @@ export function clusterizeIndexedMeshToCompactNanite(input: {
     primAreaUv > 1e-8 ? Math.sqrt(primAreaWorld / primAreaUv) : Math.max(1e-4, localBounds.radius * 2);
 
   const nodeCount = Math.ceil(leafRuns.length / 4);
-  const hierarchy = new Uint32Array(nodeCount * 60);
-  const hierarchyFloats = new Float32Array(hierarchy.buffer);
-  const roots: number[] = [];
-  const parts: NativeLodGroup['parts'][number][] = [];
+  const partCount = leafRuns.length;
+  const nodeWords = new Uint32Array(nodeCount * 4 * 16);
+  const nodeFloats = new Float32Array(nodeWords.buffer);
+  const roots = new Uint32Array(nodeCount);
+  const parts = new Uint32Array(partCount * 6);
+  const partLocations = new Uint32Array(partCount);
   const spatialBounds: CompactNaniteSpatialBound[] = [];
 
   // Build tight <=4-cluster spatial AABBs for exact local-space frustum culling & surface-distance streaming demand.
@@ -551,8 +573,7 @@ export function clusterizeIndexedMeshToCompactNanite(input: {
   }
 
   for (let node = 0; node < nodeCount; node++) {
-    roots.push(node);
-    const nodeBase = node * 60;
+    roots[node] = node;
     for (let child = 0; child < 4; child++) {
       const partIdx = node * 4 + child;
       if (partIdx >= leafRuns.length) {
@@ -593,55 +614,60 @@ export function clusterizeIndexedMeshToCompactNanite(input: {
       const ey = maxY - cy;
       const ez = maxZ - cz;
       const r = Math.hypot(ex, ey, ez);
-      const sphereOut = nodeBase + child * 4;
-      const misc0Out = nodeBase + 16 + child * 4;
-      const misc1Out = nodeBase + 32 + child * 4;
-      hierarchyFloats[sphereOut] = cx * 100;
-      hierarchyFloats[sphereOut + 1] = cy * 100;
-      hierarchyFloats[sphereOut + 2] = cz * 100;
-      hierarchyFloats[sphereOut + 3] = r * 100;
-      hierarchyFloats[misc0Out] = cx * 100;
-      hierarchyFloats[misc0Out + 1] = cy * 100;
-      hierarchyFloats[misc0Out + 2] = cz * 100;
-      hierarchy[misc0Out + 3] = 0x00007c00;
-      hierarchyFloats[misc1Out] = ex * 100;
-      hierarchyFloats[misc1Out + 1] = ey * 100;
-      hierarchyFloats[misc1Out + 2] = ez * 100;
-      hierarchy[nodeBase + 48 + child * 3] = 0;
-      hierarchy[nodeBase + 48 + child * 3 + 1] = (run.numClusters & 511) << 16;
-      parts.push({
-        page: 0,
-        firstCluster: run.firstCluster,
-        numClusters: run.numClusters,
-        leafCounter: 0,
-        locations: [node * 4 + child],
-      });
+      const out = partIdx * 16;
+      nodeFloats[out] = cx;
+      nodeFloats[out + 1] = cy;
+      nodeFloats[out + 2] = cz;
+      nodeFloats[out + 3] = r;
+      nodeFloats[out + 4] = cx;
+      nodeFloats[out + 5] = cy;
+      nodeFloats[out + 6] = cz;
+      nodeFloats[out + 7] = 0;
+      nodeFloats[out + 8] = ex;
+      nodeFloats[out + 9] = ey;
+      nodeFloats[out + 10] = ez;
+      nodeFloats[out + 11] = Infinity;
+      nodeWords[out + 12] = MZDR_NODE_FLAG_LEAF;
+      nodeWords[out + 13] = partIdx;
+      nodeWords[out + 14] = 0;
+      nodeWords[out + 15] = 0;
+
+      const pBase = partIdx * 6;
+      parts[pBase] = 0;
+      parts[pBase + 1] = run.firstCluster;
+      parts[pBase + 2] = run.numClusters;
+      parts[pBase + 3] = 0;
+      parts[pBase + 4] = partIdx;
+      parts[pBase + 5] = 1;
+      partLocations[partIdx] = partIdx;
     }
   }
 
-  const directory: NativeLodDirectory<Uint32Array> = {
-    format: 'native-lod-directory-v2',
-    engineCommit: '',
-    resource: key,
-    hierarchy,
+  const directory: MznMeshDirectoryView = {
+    meshIndex: 0,
+    nodeCount,
+    rootCount: nodeCount,
+    clusterCount,
+    localPageCount: 1,
+    groupCount: 1,
+    partCount,
+    parentCount: 0,
+    groupPageLinkCount: 1,
+    locationCount: partCount,
+    parentClusterCount: 0,
+    levelCount: 1,
+    nodeWords,
+    nodeFloats,
     roots,
-    rootReferences: [],
-    pageRanges: [0, clusterCount],
-    groups: [{ pages: [0], parts, parents: [] }],
-    vertexCount: totalVertices,
-    indexCount: totalTriangles * 3,
-    clusterLod,
-    pages: [
-      {
-        byteLength: totalSourceBytes,
-        dependencies: [],
-        vertexBase: 0,
-        indexBase: 0,
-        vertexCount: totalVertices,
-        triangleCount: totalTriangles,
-        clusters: pageRows,
-      },
-    ],
+    clusterLodWords,
+    clusterLodFloats,
+    pageClusterOffsets: Uint32Array.of(0, clusterCount),
+    groups: Uint32Array.of(0, 1, 0, partCount, 0, 0),
+    groupPageList: Uint32Array.of(0),
+    parts,
+    partLocations,
+    parents: new Uint32Array(0),
+    parentClusters: new Uint32Array(0),
   };
 
   return {
@@ -698,6 +724,13 @@ export function buildCompactNanitePbrModel(
     const bcf = pbr?.baseColorFactor ?? [1, 1, 1, 1];
     const transmission = mat.extensions?.KHR_materials_transmission?.transmissionFactor ?? 0;
     const translucent = mat.alphaMode === 'BLEND' || transmission > 0.01;
+    const clampTc = (tc: number | undefined): number =>
+      Math.min(3, Math.max(0, Math.floor(tc ?? 0)));
+    const albedoTexCoord = clampTc(pbr?.baseColorTexture?.texCoord);
+    const armTexCoord = clampTc(
+      pbr?.metallicRoughnessTexture?.texCoord ?? mat.occlusionTexture?.texCoord ?? albedoTexCoord
+    );
+    const normalTexCoord = clampTc(mat.normalTexture?.texCoord ?? albedoTexCoord);
     return {
       index,
       name: mat.name ?? `material_${index}`,
@@ -710,7 +743,13 @@ export function buildCompactNanitePbrModel(
       roughnessFactor: pbr?.roughnessFactor ?? 1,
       metallicFactor: pbr?.metallicFactor ?? 1,
       doubleSided: mat.doubleSided === true,
+      alphaMask: mat.alphaMode === 'MASK',
+      alphaCutoff: Math.min(1, Math.max(0, mat.alphaCutoff ?? 0.5)),
       translucent,
+      texCoord: albedoTexCoord,
+      albedoTexCoord,
+      armTexCoord,
+      normalTexCoord,
       albedoUri: resolveImageUri(pbr?.baseColorTexture?.index),
       armUri: resolveImageUri(pbr?.metallicRoughnessTexture?.index),
       normalUri: resolveImageUri(mat.normalTexture?.index),
@@ -723,7 +762,13 @@ export function buildCompactNanitePbrModel(
     roughnessFactor: 1,
     metallicFactor: 0,
     doubleSided: false,
+    alphaMask: false,
+    alphaCutoff: 0.5,
     translucent: false,
+    texCoord: 0,
+    albedoTexCoord: 0,
+    armTexCoord: 0,
+    normalTexCoord: 0,
     albedoUri: undefined,
     armUri: undefined,
     normalUri: undefined,
@@ -759,10 +804,22 @@ export function buildCompactNanitePbrModel(
             prim.attributes.NORMAL !== undefined
               ? readAccessorFloat32(json, resolvedBuffers, prim.attributes.NORMAL, 3)
               : computeSmoothNormals(positions, indices);
-          const uvs =
-            prim.attributes.TEXCOORD_0 !== undefined
-              ? readAccessorFloat32(json, resolvedBuffers, prim.attributes.TEXCOORD_0, 2)
-              : undefined;
+          const uvSets: Float32Array[] = [];
+          let highestUvIdx = -1;
+          for (let s = 0; s < 4; s++) {
+            const acc = prim.attributes[`TEXCOORD_${s}`];
+            if (acc !== undefined) {
+              highestUvIdx = s;
+            }
+          }
+          for (let s = 0; s <= highestUvIdx; s++) {
+            const acc = prim.attributes[`TEXCOORD_${s}`];
+            uvSets.push(
+              acc !== undefined
+                ? readAccessorFloat32(json, resolvedBuffers, acc, 2)
+                : new Float32Array(vCount * 2)
+            );
+          }
 
           const material =
             prim.material !== undefined ? (materials[prim.material] ?? defaultMaterial) : defaultMaterial;
@@ -772,7 +829,7 @@ export function buildCompactNanitePbrModel(
             key,
             positions,
             normals,
-            uvs,
+            ...(uvSets.length > 0 ? { uvSets } : {}),
             indices,
             cullMode,
             blend: material.translucent,

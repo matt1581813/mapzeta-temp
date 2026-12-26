@@ -433,7 +433,7 @@ export class NativeGlassOit {
     if (screen.motionView !== motionView) {
       screen.motionView = motionView;
       screen.coveragePass = motionView && {
-        label: 'MZTT transparent color and temporal coverage',
+        label: 'Nanite transparent color and temporal coverage',
         colorAttachments: [screen.color, { view: motionView, loadOp: 'load', storeOp: 'store' }],
       };
     }
@@ -644,11 +644,11 @@ export class NativeGlassOit {
         coveragePass: undefined,
         motionView: undefined,
         pass: {
-          label: 'MZTT transparent clusters',
+          label: 'Nanite transparent clusters',
           colorAttachments: [color],
         },
         resolvePass: {
-          label: 'MZTT transparent resolve',
+          label: 'Nanite transparent resolve',
           colorAttachments: [color],
         },
       };

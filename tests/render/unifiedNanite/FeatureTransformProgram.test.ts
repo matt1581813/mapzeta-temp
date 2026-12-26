@@ -27,7 +27,11 @@ import { NaniteFeatureTransformPass } from '../../../src/render/features/virtual
 import { NanitePagePool } from '../../../src/render/features/virtualGeometry/unified/NanitePagePool.js';
 import { NaniteSceneTable } from '../../../src/render/features/virtualGeometry/unified/NaniteSceneTable.js';
 import { GltfFeatureTransformPass } from '../../../src/render/features/model/GltfFeatureTransformPass.js';
-import type { NativeLodDirectory } from '../../../src/shared/nanite/NativeLodDirectory.js';
+import {
+  MZDR_NODE_FLAG_INTERNAL,
+  MZDR_NODE_FLAG_LEAF,
+  type MznMeshDirectoryView,
+} from '../../../src/shared/nanite/MznFormat.js';
 import type { FrameView } from '../../../src/render/pipeline/contracts/FrameView.js';
 import { createNativeGeometryBackingFixture } from '../nativeGeometryBackingFixture.js';
 
@@ -203,55 +207,57 @@ test('NaniteFeatureTransformPass preserves previous custom program on compilatio
   const pagePool = await NanitePagePool.create(n.backend, { maxBytes: 1024 * 1024, initialBanks: 1 });
   const pass = await NaniteFeatureTransformPass.create(n.backend);
 
-  // Build 2-node hierarchy and verify trailing dynamic root slot allocation (nodeCount * 4 + 1 = 9 slots).
-  const hierarchy = new Uint32Array(2 * 60);
-  const hf = new Float32Array(hierarchy.buffer);
-  hf[3] = 100;
-  hierarchy[16 + 3] = (0x3c00 << 16) | 0x3c00;
-  hierarchy[32 + 3] = 1;
-  hierarchy[48] = 0xffffffff;
-  hf[60 + 3] = 40;
-  hierarchy[60 + 16 + 3] = (0x3c00 << 16) | 0x3c00;
-  hierarchy[60 + 48] = 1;
+  // Build 2-node MZN hierarchy and verify trailing dynamic root slot allocation (nodeCount * 4 + 1 = 9 slots).
+  const nodeWords = new Uint32Array(2 * 4 * 16);
+  const nodeFloats = new Float32Array(nodeWords.buffer);
+  // Node 0 child 0 -> internal node 1
+  nodeFloats[3] = 1.0;
+  nodeFloats[7] = 0.01;
+  nodeFloats[11] = 0.01;
+  nodeWords[12] = MZDR_NODE_FLAG_INTERNAL;
+  nodeWords[13] = 1;
+  // Node 1 child 0 (loc 4) -> leaf part 0
+  const loc4 = 4 * 16;
+  nodeFloats[loc4 + 3] = 0.4;
+  nodeFloats[loc4 + 7] = 0.01;
+  nodeFloats[loc4 + 11] = 0.01;
+  nodeWords[loc4 + 12] = MZDR_NODE_FLAG_LEAF;
+  nodeWords[loc4 + 13] = 0;
 
-  const clusterLod = new Uint32Array(5);
-  const clf = new Float32Array(clusterLod.buffer);
-  clf[3] = 40;
-  clusterLod[4] = 0x3c00;
+  const clusterLodWords = new Uint32Array(6);
+  const clusterLodFloats = new Float32Array(clusterLodWords.buffer);
+  clusterLodFloats[3] = 0.4;
+  clusterLodFloats[4] = 0.01;
 
-  const dir: NativeLodDirectory = {
-    format: 'native-lod-directory-v2',
-    engineCommit: 'test',
-    resource: 's2-root-refit',
-    vertexCount: 0,
-    indexCount: 0,
-    hierarchy,
-    clusterLod,
-    roots: [0],
-    rootReferences: [],
-    pageRanges: [0, 1],
-    groups: [
-      {
-        pages: [0],
-        parts: [{ page: 0, firstCluster: 0, numClusters: 1, leafCounter: 0, locations: [4] }],
-        parents: [],
-      },
-    ],
-    pages: [
-      {
-        byteLength: 256,
-        dependencies: [],
-        vertexBase: 0,
-        indexBase: 0,
-        vertexCount: 32,
-        triangleCount: 16,
-        clusters: [{ vertices: 32, triangles: 16, flags: 2, vertexBase: 0, indexBase: 0 }],
-      },
-    ],
+  const dir: MznMeshDirectoryView = {
+    meshIndex: 0,
+    nodeCount: 2,
+    rootCount: 1,
+    clusterCount: 1,
+    localPageCount: 1,
+    groupCount: 1,
+    partCount: 1,
+    parentCount: 0,
+    groupPageLinkCount: 1,
+    locationCount: 1,
+    parentClusterCount: 0,
+    levelCount: 2,
+    nodeWords,
+    nodeFloats,
+    roots: Uint32Array.of(0),
+    clusterLodWords,
+    clusterLodFloats,
+    pageClusterOffsets: Uint32Array.of(0, 1),
+    groups: Uint32Array.of(0, 1, 0, 1, 0, 0),
+    groupPageList: Uint32Array.of(0),
+    parts: Uint32Array.of(0, 0, 1, 0, 0, 1),
+    partLocations: Uint32Array.of(4),
+    parents: new Uint32Array(0),
+    parentClusters: new Uint32Array(0),
   };
 
-  const res1 = scene.registerResource(dir);
-  const res2 = scene.registerResource(dir);
+  const res1 = scene.registerMznResource(dir);
+  const res2 = scene.registerMznResource(dir);
   const slot1 = scene.allocateResourceDynNodeBounds(res1);
   const slot2 = scene.allocateResourceDynNodeBounds(res2);
   assert.equal(slot1, 0);
@@ -285,7 +291,7 @@ test('NaniteFeatureTransformPass preserves previous custom program on compilatio
     nodeBaseWord: scene.getResourceNodeBase(res1),
     leafMetaWords: new Uint32Array([(4 | (1 << 20)) >>> 0]),
     firstEdge: 0,
-    directory: dir,
+    mznDirectory: dir,
     rootsWordRel: rootsInfo.rootsWordRel,
     rootCount: rootsInfo.rootCount,
   });

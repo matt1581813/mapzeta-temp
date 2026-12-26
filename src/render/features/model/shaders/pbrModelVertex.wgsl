@@ -1,33 +1,5 @@
 // Ordinary textured PBR glTF vertex shader (High/Low double-precision relative-to-eye + Reverse-Z + Temporal velocity).
-// Prepended with gpu/shaderLibrary/translateHighLowRelativeToEye.wgsl.
-
-struct PbrModelDrawUniforms {
-  anchorHigh: vec4f,
-  anchorLow: vec4f,
-  mvp: mat4x4f,
-  prevAnchorHigh: vec4f,
-  prevAnchorLow: vec4f,
-  prevMvp: mat4x4f,
-  normalMat0: vec4f, // xyz: linearWorld col0, w: enuUp.x
-  normalMat1: vec4f, // xyz: linearWorld col1, w: enuUp.y
-  normalMat2: vec4f, // xyz: linearWorld col2, w: enuUp.z
-  baseColorFactor: vec4f,
-  pbrFactors: vec4f, // x: roughness, y: metallic, z: normalScale, w: hdrScale
-  materialMeta: vec4u, // x: flags, y: ntcSlot, z: jpegTexId, w: frameSerial
-}
-
-struct PbrModelViewUniforms {
-  relativeViewProjection: mat4x4f,
-  cameraHigh: vec4f,
-  cameraLow: vec4f,
-  prevRelativeViewProjection: mat4x4f,
-  prevCameraHigh: vec4f,
-  prevCameraLow: vec4f,
-  jitterParams: vec4f, // xy: currJitterUv, z: historyValid (0/1), w: stationary (0/1)
-}
-
-@group(0) @binding(0) var<uniform> drawU: PbrModelDrawUniforms;
-@group(1) @binding(0) var<uniform> viewU: PbrModelViewUniforms;
+// Prepended with gpu/shaderLibrary/translateHighLowRelativeToEye.wgsl and pbrModelCommon.wgsl.
 
 struct PbrVertexInput {
   @location(0) position: vec3f,

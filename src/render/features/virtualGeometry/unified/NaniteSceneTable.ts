@@ -1,7 +1,6 @@
 import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
 import type { GpuBufferManager, ManagedBufferBacking } from '../../../gpu/buffers/GpuBufferManager.js';
 import { encodePositionHighLow } from '../../../gpu/coordinates/encodePositionHighLow.js';
-import type { NativeLodDirectory } from '../../../../shared/nanite/NativeLodDirectory.js';
 import type { MznMeshDirectoryView } from '../../../../shared/nanite/MznFormat.js';
 import { writeModelProjection } from '../../model/writeModelProjection.js';
 import { FreeSpanAllocator, SlotFreelist } from './FreeSpanAllocator.js';
@@ -15,15 +14,12 @@ import {
 } from './NaniteLimits.js';
 import { GrowableWordBuffer, StaticSceneBuffer } from './NaniteSceneBuffers.js';
 import {
-  analyzeDirectoryForRegistration,
   analyzeMznDirectoryForRegistration,
   floatToHalfCeil,
   packMznResourceTables,
-  packResourceTables,
 } from './NaniteHierarchyPacker.js';
 
 export { floatToHalfCeil } from './NaniteHierarchyPacker.js';
-export { buildBootstrapRootDirectory, computeQuantizedClusterBoxes } from './NaniteBootstrapBuilder.js';
 
 const INITIAL_RESOURCE_SLOTS = 256;
 const INITIAL_HIERARCHY_WORDS = 65_536;
@@ -91,8 +87,7 @@ export interface NaniteSceneTableDiagnostics {
 }
 
 interface InternalResource extends NaniteResourceHandle {
-  readonly directory: NativeLodDirectory | undefined;
-  readonly mznDirectory: MznMeshDirectoryView | undefined;
+  readonly mznDirectory: MznMeshDirectoryView;
   readonly groupCount: number;
   readonly partCount: number;
   readonly levelCount: number;
@@ -129,6 +124,7 @@ interface InternalResource extends NaniteResourceHandle {
 
 interface TransformEntry {
   readonly slot: number;
+  readonly key: string;
   readonly linear: Float64Array;
   references: number;
 }
@@ -216,7 +212,8 @@ export class NaniteSceneTable {
   private readonly _resources: (InternalResource | undefined)[] = [];
   private readonly _instances: (InternalInstance | undefined)[] = [];
   private readonly _activeInstances: InternalInstance[] = [];
-  private readonly _transforms: TransformEntry[] = [];
+  private readonly _transforms: (TransformEntry | undefined)[] = [];
+  private readonly _transformBuckets = new Map<string, number[]>();
   private _transformStride = INITIAL_TRANSFORM_SLOTS;
   private _maxHierarchyDepth = 0;
   private _activeRootCount = 0;
@@ -520,112 +517,6 @@ export class NaniteSceneTable {
   }
 
   /**
-   * Register a validated v2 Nanite directory once in shared local-metre hierarchy space.
-   */
-  registerResource(directory: NativeLodDirectory): NaniteResourceHandle {
-    this._requireAlive();
-    const layout = analyzeDirectoryForRegistration(directory);
-
-    // Allocate slots & spans before mutating buffers.
-    let resourceSlot = this._resourceFreelist.allocateLowest();
-    if (resourceSlot === -1) {
-      const nextCap = this._resourceFreelist.capacity * 2;
-      this._resourceFreelist.grow(nextCap);
-      resourceSlot = this._resourceFreelist.allocateLowest();
-    }
-
-    let hierarchyOffset = this._hierarchyAlloc.allocate(layout.hierarchyWords);
-    while (hierarchyOffset === -1) {
-      this._hierarchyAlloc.grow(this._hierarchyAlloc.capacity * 2);
-      hierarchyOffset = this._hierarchyAlloc.allocate(layout.hierarchyWords);
-    }
-    this._staticBuf.ensureCapacity(
-      this._resourceFreelist.capacity * NANITE_RESOURCE_RECORD_WORDS,
-      this._hierarchyAlloc.highWater,
-      this._hierarchyAlloc.highWater
-    );
-
-    let residencyOffset = this._residencyAlloc.allocate(layout.residencyWords);
-    while (residencyOffset === -1) {
-      const liveExtent = this._residencyAlloc.highWater;
-      this._residencyAlloc.grow(this._residencyAlloc.capacity * 2);
-      this._residencyBuf.ensureWords(this._residencyAlloc.capacity, liveExtent);
-      residencyOffset = this._residencyAlloc.allocate(layout.residencyWords);
-    }
-    this._residencyBuf.ensureWords(this._residencyAlloc.highWater, this._residencyAlloc.highWater);
-
-    const { hasStopDescent } = packResourceTables(
-      directory,
-      layout,
-      resourceSlot,
-      hierarchyOffset,
-      residencyOffset,
-      this._staticBuf.hierarchy.words,
-      this._staticBuf.hierarchy.floats,
-      this._residencyBuf.words,
-      this._staticBuf.resources.words,
-      this._staticBuf.resources.floats
-    );
-
-    const rBase = resourceSlot * NANITE_RESOURCE_RECORD_WORDS;
-    this._staticBuf.markHierarchyDirty(hierarchyOffset, hierarchyOffset + layout.hierarchyWords);
-    this._residencyBuf.markDirty(residencyOffset, residencyOffset + layout.residencyWords);
-    this._staticBuf.markResourceDirty(rBase, rBase + NANITE_RESOURCE_RECORD_WORDS);
-
-    if (layout.levelCount > this._maxHierarchyDepth) {
-      this._maxHierarchyDepth = layout.levelCount;
-    }
-    if (hasStopDescent) {
-      this._stopDescentResourceCount++;
-    }
-
-    const record: InternalResource = {
-      resourceSlot,
-      pageCount: layout.pageCount,
-      nodeCount: layout.nodeCount,
-      clusterCount: layout.clusterCount,
-      directory,
-      mznDirectory: undefined,
-      groupCount: layout.groupCount,
-      partCount: layout.partCount,
-      levelCount: layout.levelCount,
-      rootCount: layout.rootsWords,
-      hasStopDescent,
-      hierarchyOffset,
-      hierarchyWords: layout.hierarchyWords,
-      nodeCentroidOffset: -1,
-      nodeCentroidWords: 0,
-      dynBoundsSlotOffset: -1,
-      dynBoundsSlotCount: 0,
-      residencyOffset,
-      residencyWords: layout.residencyWords,
-      pageReadyWordRel: 0,
-      pageReadyWords: layout.pageReadyWords,
-      groupReadyWordRel: layout.pageReadyWords,
-      groupReadyWords: layout.groupReadyWords,
-      partCounterRel: layout.pageReadyWords + layout.groupReadyWords,
-      streamingLeafWordRel: layout.pageReadyWords + layout.groupReadyWords + layout.partCountersWords,
-      streamingLeafWords: layout.streamingLeafWords,
-      clusterSlotRel:
-        layout.pageReadyWords + layout.groupReadyWords + layout.partCountersWords + layout.streamingLeafWords,
-      pageClusterBase: layout.pageClusterBase,
-      dependentGroups: layout.dependentGroups,
-      partBase: layout.partBase,
-      pageReady: new Uint8Array(layout.pageCount),
-      missingCounts: Uint16Array.from(directory.groups, (g) => g.pages.length),
-      groupsReady: new Uint8Array(layout.groupCount),
-      partCounters: layout.partCounters,
-      streamingLeaf: layout.streamingLeaf,
-      clusterSlots: new Uint32Array(layout.clusterCount).fill(0xffffffff),
-      instances: new Set(),
-      alive: true,
-    };
-    this._resources[resourceSlot] = record;
-    this.residencyRevision++;
-    return record;
-  }
-
-  /**
    * Pre-reserve scene table capacities before bulk-mounting a multi-mesh `MZN v1` model so
    * `StaticSceneBuffer` and `GrowableWordBuffer` grow at most once instead of doubling repeatedly.
    */
@@ -759,7 +650,6 @@ export class NaniteSceneTable {
       pageCount: layout.pageCount,
       nodeCount: layout.nodeCount,
       clusterCount: layout.clusterCount,
-      directory: undefined,
       mznDirectory: directory,
       groupCount: layout.groupCount,
       partCount: layout.partCount,
@@ -871,55 +761,31 @@ export class NaniteSceneTable {
       rw[gWord] = complete ? (rw[gWord]! | gBit) >>> 0 : (rw[gWord]! & ~gBit) >>> 0;
       this._residencyBuf.markDirty(gWord, gWord + 1);
 
-      if (res.mznDirectory !== undefined) {
-        const md = res.mznDirectory;
-        const parOff = md.groups[g * 6 + 4]!;
-        const parCnt = md.groups[g * 6 + 5]!;
-        for (let pi = 0; pi < parCnt; pi++) {
-          const pRow = (parOff + pi) * 4;
-          const parentGroup = md.parents[pRow]!;
-          const parentPart = md.parents[pRow + 1]!;
-          const cOff = md.parents[pRow + 2]!;
-          const cCnt = md.parents[pRow + 3]!;
-          const pIdx = res.partBase[parentGroup]! + parentPart;
-          const nextCounter = res.partCounters[pIdx]! + (complete ? -1 : 1);
-          res.partCounters[pIdx] = nextCounter;
-          rw[partBase + pIdx] = nextCounter >>> 0;
-          this._residencyBuf.markDirty(partBase + pIdx, partBase + pIdx + 1);
+      const md = res.mznDirectory;
+      const parOff = md.groups[g * 6 + 4]!;
+      const parCnt = md.groups[g * 6 + 5]!;
+      for (let pi = 0; pi < parCnt; pi++) {
+        const pRow = (parOff + pi) * 4;
+        const parentGroup = md.parents[pRow]!;
+        const parentPart = md.parents[pRow + 1]!;
+        const cOff = md.parents[pRow + 2]!;
+        const cCnt = md.parents[pRow + 3]!;
+        const pIdx = res.partBase[parentGroup]! + parentPart;
+        const nextCounter = res.partCounters[pIdx]! + (complete ? -1 : 1);
+        res.partCounters[pIdx] = nextCounter;
+        rw[partBase + pIdx] = nextCounter >>> 0;
+        this._residencyBuf.markDirty(partBase + pIdx, partBase + pIdx + 1);
 
-          const partPage = md.parts[pIdx * 6]!;
-          const parentPageClusterBase = res.pageClusterBase[partPage]!;
-          const leafVal = complete ? 0 : 1;
-          for (let ci = 0; ci < cCnt; ci++) {
-            const clusterIdx = parentPageClusterBase + md.parentClusters[cOff + ci]!;
-            res.streamingLeaf[clusterIdx] = leafVal;
-            const lw = leafBase + (clusterIdx >>> 5);
-            const lb = (1 << (clusterIdx & 31)) >>> 0;
-            rw[lw] = complete ? (rw[lw]! & ~lb) >>> 0 : (rw[lw]! | lb) >>> 0;
-            this._residencyBuf.markDirty(lw, lw + 1);
-          }
-        }
-      } else if (res.directory !== undefined) {
-        const dir = res.directory;
-        const group = dir.groups[g]!;
-        for (const parent of group.parents) {
-          const part = dir.groups[parent.group]!.parts[parent.part]!;
-          const pIdx = res.partBase[parent.group]! + parent.part;
-          const nextCounter = res.partCounters[pIdx]! + (complete ? -1 : 1);
-          res.partCounters[pIdx] = nextCounter;
-          rw[partBase + pIdx] = nextCounter >>> 0;
-          this._residencyBuf.markDirty(partBase + pIdx, partBase + pIdx + 1);
-
-          const parentPageClusterBase = res.pageClusterBase[part.page]!;
-          const leafVal = complete ? 0 : 1;
-          for (const c of parent.clusters) {
-            const clusterIdx = parentPageClusterBase + c;
-            res.streamingLeaf[clusterIdx] = leafVal;
-            const lw = leafBase + (clusterIdx >>> 5);
-            const lb = (1 << (clusterIdx & 31)) >>> 0;
-            rw[lw] = complete ? (rw[lw]! & ~lb) >>> 0 : (rw[lw]! | lb) >>> 0;
-            this._residencyBuf.markDirty(lw, lw + 1);
-          }
+        const partPage = md.parts[pIdx * 6]!;
+        const parentPageClusterBase = res.pageClusterBase[partPage]!;
+        const leafVal = complete ? 0 : 1;
+        for (let ci = 0; ci < cCnt; ci++) {
+          const clusterIdx = parentPageClusterBase + md.parentClusters[cOff + ci]!;
+          res.streamingLeaf[clusterIdx] = leafVal;
+          const lw = leafBase + (clusterIdx >>> 5);
+          const lb = (1 << (clusterIdx & 31)) >>> 0;
+          rw[lw] = complete ? (rw[lw]! & ~lb) >>> 0 : (rw[lw]! | lb) >>> 0;
+          this._residencyBuf.markDirty(lw, lw + 1);
         }
       }
     }
@@ -1692,6 +1558,7 @@ export class NaniteSceneTable {
     }
     this._inFlightWordBufReleases.clear();
     this._pendingStateClears.length = 0;
+    this._transformBuckets.clear();
   }
 
   private _requireAlive(): void {
@@ -1778,23 +1645,28 @@ export class NaniteSceneTable {
   }
 
   private _acquireTransform(linear: Float64Array): TransformEntry {
-    for (const existing of this._transforms) {
-      if (existing === undefined) {
-        continue;
-      }
-      if (
-        existing.linear[0] === linear[0] &&
-        existing.linear[1] === linear[1] &&
-        existing.linear[2] === linear[2] &&
-        existing.linear[4] === linear[4] &&
-        existing.linear[5] === linear[5] &&
-        existing.linear[6] === linear[6] &&
-        existing.linear[8] === linear[8] &&
-        existing.linear[9] === linear[9] &&
-        existing.linear[10] === linear[10]
-      ) {
-        existing.references++;
-        return existing;
+    const key = _linearTransformKey(linear);
+    const bucket = this._transformBuckets.get(key);
+    if (bucket !== undefined) {
+      for (let i = 0; i < bucket.length; i++) {
+        const existing = this._transforms[bucket[i]!];
+        if (existing === undefined) {
+          continue;
+        }
+        if (
+          existing.linear[0] === linear[0] &&
+          existing.linear[1] === linear[1] &&
+          existing.linear[2] === linear[2] &&
+          existing.linear[4] === linear[4] &&
+          existing.linear[5] === linear[5] &&
+          existing.linear[6] === linear[6] &&
+          existing.linear[8] === linear[8] &&
+          existing.linear[9] === linear[9] &&
+          existing.linear[10] === linear[10]
+        ) {
+          existing.references++;
+          return existing;
+        }
       }
     }
 
@@ -1818,8 +1690,16 @@ export class NaniteSceneTable {
       slot = this._transformFreelist.allocateLowest();
     }
 
-    const entry: TransformEntry = { slot, linear, references: 1 };
+    const entry: TransformEntry = { slot, key, linear, references: 1 };
+    while (this._transforms.length <= slot) {
+      this._transforms.push(undefined);
+    }
     this._transforms[slot] = entry;
+    if (bucket !== undefined) {
+      bucket.push(slot);
+    } else {
+      this._transformBuckets.set(key, [slot]);
+    }
     const f = this._transformsBuf.floats;
     if (this._lastCurrentView !== undefined) {
       writeModelProjection(this._lastCurrentView, entry.linear, this._tempProj);
@@ -1848,7 +1728,21 @@ export class NaniteSceneTable {
   private _releaseTransform(entry: TransformEntry): void {
     entry.references--;
     if (entry.references === 0) {
-      delete this._transforms[entry.slot];
+      this._transforms[entry.slot] = undefined;
+      const bucket = this._transformBuckets.get(entry.key);
+      if (bucket !== undefined) {
+        const idx = bucket.indexOf(entry.slot);
+        if (idx >= 0) {
+          const last = bucket.length - 1;
+          if (idx !== last) {
+            bucket[idx] = bucket[last]!;
+          }
+          bucket.pop();
+        }
+        if (bucket.length === 0) {
+          this._transformBuckets.delete(entry.key);
+        }
+      }
       this._transformFreelist.free(entry.slot);
     }
   }
@@ -1923,6 +1817,10 @@ export class NaniteSceneTable {
     }
     return res;
   }
+}
+
+function _linearTransformKey(linear: Float64Array): string {
+  return `${linear[0]}|${linear[1]}|${linear[2]}|${linear[4]}|${linear[5]}|${linear[6]}|${linear[8]}|${linear[9]}|${linear[10]}`;
 }
 
 function _equalMat16(a: Float64Array, b: ArrayLike<number>): boolean {

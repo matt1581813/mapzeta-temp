@@ -1,7 +1,7 @@
 import { captureResourceFields } from './ResourceRequest.js';
 import { expandMeshoptGpuMetadata } from './CompactMeshoptGpuMetadata.js';
-import { readNativeRootRequest } from '../nanite/NativeRoot.js';
-import type { NativeRootRequest } from '../nanite/NativeRoot.js';
+import { readResourceBlockRequest } from './ResourceBlock.js';
+import type { ResourceBlockRequest } from './ResourceBlock.js';
 
 /** Explicit new asset profile. Metadata records ordered chunk offsets and lengths.
  */
@@ -20,7 +20,7 @@ export interface MeshoptGpuEncoding {
   readonly chunks: readonly MeshoptGpuChunk[];
 }
 /** metadata is CPU parameter data (meshopt v1 or compact gzip); source is the exact integrity-identified encoded GPU body. */
-export interface MeshoptGpuRange extends NativeRootRequest {
+export interface MeshoptGpuRange extends ResourceBlockRequest {
   readonly storedByteOffset: number;
   readonly containerByteLength: number;
 }
@@ -52,7 +52,7 @@ export function readMeshoptGpuRequest(value: unknown): MeshoptGpuRequest {
 }
 function _range(value: unknown): MeshoptGpuRange {
   const raw = captureResourceFields(value, rangeFields, 'GPU meshopt range');
-  const block = readNativeRootRequest({
+  const block = readResourceBlockRequest({
     url: raw.url,
     byteLength: raw.byteLength,
     storedByteLength: raw.storedByteLength,
@@ -149,7 +149,7 @@ export interface MeshoptGpuMetadata {
 export function readMeshoptGpuMetadata(
   bytes: ArrayBuffer,
   sourceBytes: number,
-  original: NativeRootRequest
+  original: ResourceBlockRequest
 ): MeshoptGpuMetadata {
   if (bytes.byteLength < 128 || bytes.byteLength % 4 !== 0) {
     throw new TypeError('Invalid GPU meshopt metadata size.');

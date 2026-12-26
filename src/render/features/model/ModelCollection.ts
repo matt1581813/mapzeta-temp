@@ -149,9 +149,7 @@ export class ModelCollection implements SceneGeometryWork {
     backend: WebGPUBackend,
     resources: ResourceClient,
     notify: (snapshot: ModelSnapshot) => void,
-    cache?: SceneResourceCache,
-    _naniteInitialGeometryBytes?: number,
-    _naniteIndicesPerVertex?: 2 | 3
+    cache?: SceneResourceCache
   ) {
     this._backend = backend;
     this._resources = resources;

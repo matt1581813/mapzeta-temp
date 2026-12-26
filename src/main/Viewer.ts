@@ -2,11 +2,7 @@ import { SceneWorkerClient } from './bridge/SceneWorkerClient.js';
 import { parseViewerOptions, prepareViewerGlobe } from './parseViewerOptions.js';
 import type { PreparedViewport, ViewerOptions } from './parseViewerOptions.js';
 import { RESOURCE_PROTOCOL_VERSION } from '../shared/protocol/ResourceProtocol.js';
-import {
-  readNaniteInitialGeometryBytes,
-  readNaniteIndicesPerVertex,
-  readRenderLoopConfiguration,
-} from '../shared/protocol/SceneProtocol.js';
+import { readRenderLoopConfiguration } from '../shared/protocol/SceneProtocol.js';
 import type { RenderLoopConfiguration, SceneSnapshot } from '../shared/protocol/SceneProtocol.js';
 import { readWorkerTaskModules } from '../shared/protocol/FrameTaskProtocol.js';
 import { SceneHandle } from './SceneHandle.js';
@@ -130,11 +126,6 @@ export class Viewer extends EventTarget {
     }
     const targetFrameRate = options.rendering?.targetFrameRate;
     const loadTimeRatio = options.rendering?.loadTimeRatio;
-    const initialBytes = options.rendering?.naniteInitialGeometryBytes;
-    const ratio = options.rendering?.naniteIndicesPerVertex;
-    const naniteIndicesPerVertex = ratio === undefined ? undefined : readNaniteIndicesPerVertex(ratio);
-    const naniteInitialGeometryBytes =
-      initialBytes === undefined ? undefined : readNaniteInitialGeometryBytes(initialBytes);
     const renderLoop = readRenderLoopConfiguration({
       enabled: true,
       targetFrameRate: targetFrameRate === undefined ? 240 : targetFrameRate,
@@ -228,8 +219,6 @@ export class Viewer extends EventTarget {
           resourceEnvironment: { pageBaseUrl: document.baseURI },
           workerTaskModules,
           renderLoop,
-          ...(naniteInitialGeometryBytes === undefined ? {} : { naniteInitialGeometryBytes }),
-          ...(naniteIndicesPerVertex === undefined ? {} : { naniteIndicesPerVertex }),
           clock,
           camera,
           globe,

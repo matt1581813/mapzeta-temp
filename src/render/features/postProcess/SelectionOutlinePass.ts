@@ -9,6 +9,8 @@ import type { GltfOutlineDrawItem } from '../model/GltfStyleController.js';
 import { MAX_OUTLINE_GROUPS, type OutlineGroupRegistry } from '../model/OutlineGroupRegistry.js';
 import staticModelVertexCode from '../model/shaders/staticModelVertex.wgsl';
 import type { NaniteUnifiedRuntime } from '../virtualGeometry/unified/NaniteUnifiedRuntime.js';
+import clusterAbiCode from '../virtualGeometry/unified/shaders/common/naniteClusterAbi.wgsl';
+import clusterDecodeCode from '../virtualGeometry/unified/shaders/common/naniteClusterDecode.wgsl';
 import featureStyleCode from '../virtualGeometry/unified/shaders/naniteFeatureStyle.wgsl';
 import compositeCode from './shaders/selectionOutlineComposite.wgsl';
 import gltfMaskCode from './shaders/selectionOutlineGltfMask.wgsl';
@@ -17,7 +19,7 @@ import naniteMaskCode from './shaders/selectionOutlineNaniteMask.wgsl';
 const STAGE_VERTEX = 1;
 const STAGE_FRAGMENT = 2;
 const TEXTURE_USAGE_RENDER_AND_SAMPLED = 0x10 | 0x04;
-const MAX_NANITE_BANKS = 16;
+const MAX_NANITE_BANKS = 24;
 const MASK_PARAM_STRIDE = 256;
 const GROUP_STYLE_STRIDE_FLOATS = 12; // 48 bytes = 3 * vec4f
 const GROUP_STYLE_BUFFER_BYTES = (MAX_OUTLINE_GROUPS + 1) * GROUP_STYLE_STRIDE_FLOATS * 4;
@@ -164,17 +166,18 @@ export class SelectionOutlinePass {
       return mod;
     };
 
+    const assembledNaniteMaskCode = `${highLowCode}\n${clusterAbiCode}\n${clusterDecodeCode}\n${featureStyleCode}\n${naniteMaskCode}`;
     const naniteVert = await acquireMod(
       'selectionOutline.naniteMask.vertex',
       'vertex',
       ['drawOutlineNanite'],
-      highLowCode + featureStyleCode + naniteMaskCode
+      assembledNaniteMaskCode
     );
     const naniteFrag = await acquireMod(
       'selectionOutline.naniteMask.fragment',
       'fragment',
       ['writeOutlineMask'],
-      highLowCode + featureStyleCode + naniteMaskCode
+      assembledNaniteMaskCode
     );
     const compVert = await acquireMod(
       'selectionOutline.composite.vertex',

@@ -18,6 +18,7 @@ export interface StyleComponentBinding {
   readonly modelMatrix: Matrix4;
   readonly baseBlend: boolean;
   readonly baseAlpha: number;
+  readonly baseVisible?: boolean | undefined;
   getActiveInstance(): NaniteInstanceHandle | undefined;
   getLocalBoundRadius?(): number;
 }

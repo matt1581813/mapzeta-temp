@@ -1,11 +1,231 @@
 import { Cartesian3, Matrix4, Transforms, Viewer } from '/mapzeta.js';
 
+const CHINA_ZUN_SECTIONS = ['bottom', '01', '02', '03', '04', '05', '06', '07', 'top'];
+
+// Beijing CBD ENU anchor on WGS84 ellipsoid (+X East, +Y North, +Z Up).
+const origin = Cartesian3.fromDegrees(116.459, 39.912, 0);
+const enu = Transforms.eastNorthUpToFixedFrame(origin);
+
+function translatedEnu(dx, dy, dz = 0) {
+  if (dx === 0 && dy === 0 && dz === 0) return enu;
+  return Matrix4.multiplyByTranslation(enu, new Cartesian3(dx, dy, dz), new Matrix4());
+}
+
+function enuPose(eyeLocal, targetLocal) {
+  const destination = Matrix4.multiplyByPoint(
+    enu,
+    new Cartesian3(eyeLocal[0], eyeLocal[1], eyeLocal[2]),
+    new Cartesian3()
+  );
+  const target = Matrix4.multiplyByPoint(
+    enu,
+    new Cartesian3(targetLocal[0], targetLocal[1], targetLocal[2]),
+    new Cartesian3()
+  );
+  const up = Matrix4.multiplyByPointAsVector(enu, Cartesian3.UNIT_Z, new Cartesian3());
+  const direction = Cartesian3.normalize(
+    Cartesian3.subtract(target, destination, new Cartesian3()),
+    new Cartesian3()
+  );
+  return { destination, orientation: { direction, up } };
+}
+
+function chinaZunOrbitPose(distance, angle, lowerSide = false) {
+  const center = lowerSide ? [0, 0, 117] : [0, 0, 263.7249688720703];
+  const eye = [
+    center[0] + distance * Math.cos(angle),
+    center[1] + distance * Math.sin(angle),
+    center[2] + (lowerSide ? 8 : 0),
+  ];
+  return enuPose(eye, center);
+}
+
+const CHINA_ZUN_POSES = [
+  { id: 'hero', label: '全景 Hero (585m)', view: chinaZunOrbitPose(585.68, Math.PI / 4, false) },
+  { id: 'far', label: '远景粗模 (1200m)', view: chinaZunOrbitPose(1200, Math.PI / 4, false) },
+  { id: 'near', label: '立面近景 (169m)', view: chinaZunOrbitPose(169, (151 * Math.PI) / 180, true) },
+  {
+    id: 'crown',
+    label: '塔冠特写 (502m)',
+    view: enuPose([165 * Math.cos(Math.PI / 4), 165 * Math.sin(Math.PI / 4), 502], [0, 0, 502]),
+  },
+  {
+    id: 'lobby',
+    label: '底部裙房',
+    view: enuPose([140 * Math.cos(0.6), 140 * Math.sin(0.6), 44], [0, 0, 32]),
+  },
+];
+
+const FORT8K_POSES = [
+  { id: 'hero', label: '古堡全景', view: enuPose([48.0, 52.0, 26.0], [-4.0, -2.0, 5.2]) },
+  { id: 'far', label: '远景粗模', view: enuPose([140.0, 155.0, 78.0], [-4.0, -2.0, 5.2]) },
+  { id: 'gate', label: '拱门城楼中景', view: enuPose([3.5, 29.0, 6.2], [0.0, 16.5, 4.4]) },
+  { id: 'stone8k', label: '拱门石砌 8K 特写', view: enuPose([1.45, 19.35, 3.8], [0.85, 18.0, 3.8]) },
+  { id: 'plaster8k', label: '石膏拱廊 8K 特写', view: enuPose([1.0, 7.15, 3.0], [0.3, 5.5, 2.95]) },
+  { id: 'tower8k', label: '角楼望塔 8K 特写', view: enuPose([24.4, 24.4, 12.0], [22.1, 22.1, 11.7]) },
+];
+
+function makeChinaZunGroupConfig(id, title, dirName, policyId) {
+  return {
+    id,
+    kind: 'mznGroup',
+    title,
+    dirName,
+    sections: CHINA_ZUN_SECTIONS.map((sec) => ({
+      id: sec,
+      label: sec,
+      url: `/assets/mzn_bim/${dirName}/${sec}/china_zun_${sec}.mzn.json`,
+    })),
+    scale: 1,
+    maxDim: 0,
+    wholeBc7Mb: 0,
+    wholeRgba8Mb: 0,
+    policyId,
+    stripPrefix: '',
+    poses: CHINA_ZUN_POSES,
+    orbitDistance: 585.68,
+    orbitCenter: [0, 0, 263.7249688720703],
+    footprintMeters: 160,
+  };
+}
+
+const ASSET_CONFIGS = {
+  chinazun_v6: makeChinaZunGroupConfig(
+    'chinazun_v6',
+    'MapZeta Nanite MZN v1 · 9段中国尊 v6 (通用保面积 + TriStrip)',
+    'china_zun_zup_v6',
+    'china-zun-zup-v6-mzn-v1'
+  ),
+  chinazun_v5: makeChinaZunGroupConfig(
+    'chinazun_v5',
+    'MapZeta Nanite MZN v1 · 9段中国尊 v5 (TriStrip + 共享根块)',
+    'china_zun_zup_v5',
+    'china-zun-zup-v5-mzn-v1'
+  ),
+  chinazun_v3: makeChinaZunGroupConfig(
+    'chinazun_v3',
+    'MapZeta Nanite MZN v1 · 9段中国尊 v3 (旧基线对比)',
+    'china_zun_zup_v3',
+    'china-zun-zup-v3-mzn-v1'
+  ),
+  fort8k: {
+    id: 'fort8k',
+    kind: 'nanitePbr',
+    title: 'MapZeta Nanite PBR 8K 殖民古堡 · 几何×纹素联合流式',
+    gltfUrl: '/assets/fort8k/FortCastle_8k.gltf',
+    geometryStreamUrl: '/assets/mzn/fort8k/fort8k.mzn.json',
+    geometryStreamUrl128: '/assets/mzn/fort8k_128k_discrete/fort8k_128k.mzn.json',
+    manifestUrl: '/assets/fort8k/pbr_manifest.json',
+    scale: 1,
+    maxDim: 8192,
+    wholeBc7Mb: 768,
+    wholeRgba8Mb: 3072,
+    policyId: 'fort-castle-8k-mzn-v1',
+    stripPrefix: 'modular_fort_01_',
+    poses: FORT8K_POSES,
+    orbitDistance: 72,
+    orbitCenter: [-4.0, -2.0, 5.2],
+    footprintMeters: 75,
+  },
+  fort8k_hi: {
+    id: 'fort8k_hi',
+    kind: 'nanitePbr',
+    title: 'MapZeta Nanite PBR 8K 高面古堡 (247K) · 几何×纹素联合流式',
+    gltfUrl: '/assets/fort8k/FortCastle_8k.gltf',
+    geometryStreamUrl: '/assets/mzn/fort8k_hi/fort8k_hi.mzn.json',
+    manifestUrl: '/assets/fort8k/pbr_manifest.json',
+    scale: 1,
+    maxDim: 8192,
+    wholeBc7Mb: 768,
+    wholeRgba8Mb: 3072,
+    policyId: 'fort-castle-8k-hi-mzn-v1',
+    stripPrefix: 'modular_fort_01_',
+    poses: FORT8K_POSES,
+    orbitDistance: 72,
+    orbitCenter: [-4.0, -2.0, 5.2],
+    footprintMeters: 75,
+  },
+  building: {
+    id: 'building',
+    kind: 'nanitePbr',
+    title: 'MapZeta Nanite PBR 4K 建筑 · 几何×纹素联合流式',
+    gltfUrl: '/assets/factory/FactoryBuilding_4k.gltf',
+    geometryStreamUrl: '/assets/mzn/building/building.mzn.json',
+    manifestUrl: '/assets/factory/pbr_manifest.json',
+    scale: 1,
+    maxDim: 4096,
+    wholeBc7Mb: 320,
+    wholeRgba8Mb: 1280,
+    policyId: 'factory-building-4k-mzn-v1',
+    stripPrefix: 'modular_factory_facade_',
+    poses: [
+      { id: 'hero', label: '建筑全景', view: enuPose([23.5, 18.0, 12.2], [0.0, 0.0, 6.2]) },
+      { id: 'far', label: '远景粗模', view: enuPose([110.0, 88.0, 52.0], [0.0, 0.0, 6.2]) },
+      { id: 'mid', label: '立面中景', view: enuPose([16.5, 1.5, 5.8], [6.0, 1.5, 5.5]) },
+      { id: 'garage', label: '车库近景', view: enuPose([9.5, -1.5, 1.8], [6.0, -1.5, 1.4]) },
+      { id: 'macro', label: '车库微距 4K', view: enuPose([6.82, -1.5, 1.35], [6.0, -1.5, 1.35]) },
+      { id: 'windows', label: '钢窗特写 4K', view: enuPose([7.2, 1.5, 8.0], [6.0, 1.5, 8.2]) },
+      { id: 'cornice', label: '顶层檐口 4K', view: enuPose([8.2, 1.5, 12.4], [6.0, 1.5, 12.0]) },
+    ],
+    orbitDistance: 30,
+    orbitCenter: [0.0, 0.0, 6.2],
+    footprintMeters: 40,
+  },
+  camera: {
+    id: 'camera',
+    kind: 'nanitePbr',
+    title: 'MapZeta Nanite PBR 4K · Leica Camera_01',
+    gltfUrl: '/assets/camera01/Camera_01.gltf',
+    geometryStreamUrl: '/assets/mzn/camera01/camera01.mzn.json',
+    geometryStreamUrl128: '/assets/mzn/camera01_4uv/camera01_4uv.mzn.json',
+    manifestUrl: '/assets/camera01/pbr_manifest.json',
+    scale: 100,
+    maxDim: 4096,
+    wholeBc7Mb: 192,
+    wholeRgba8Mb: 768,
+    policyId: 'camera01-pbr-mzn-v1',
+    stripPrefix: 'Camera_01_',
+    poses: [
+      { id: 'hero', label: '全景 Hero', view: enuPose([34, 22, 16], [1.5, 0, 5.2]) },
+      { id: 'lens', label: '镜头刻度', view: enuPose([11.5, 2.6, 5.4], [4.0, 0.0, 4.6]) },
+      { id: 'body', label: '机身刻字', view: enuPose([8.8, 7.8, 11.4], [0.5, 2.2, 6.8]) },
+      { id: 'strap', label: '皮革法线', view: enuPose([11.2, -13.0, 5.8], [0.5, -8.0, 2.8]) },
+    ],
+    orbitDistance: 40,
+    orbitCenter: [1.5, 0, 5.2],
+    footprintMeters: 40,
+  },
+};
+
 const params = new URLSearchParams(location.search);
 const rawAsset = params.get('asset');
-let asset =
-  rawAsset === 'camera' || rawAsset === 'building' || rawAsset === 'fort8k' || rawAsset === 'fort8k_hi'
-    ? rawAsset
-    : 'fort8k';
+const initialAssetsList = (rawAsset ?? 'fort8k')
+  .split(',')
+  .map((s) => s.trim())
+  .filter((s) => Boolean(ASSET_CONFIGS[s]));
+if (initialAssetsList.length === 0) {
+  initialAssetsList.push('fort8k');
+}
+let selectedAssets = new Set(initialAssetsList);
+let asset = initialAssetsList[0];
+let multiGroupOverlay = params.get('multi') === '1' || selectedAssets.size > 1;
+
+const rawSections = params.get('sections');
+let selectedSections = new Set(
+  rawSections
+    ? rawSections
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => CHINA_ZUN_SECTIONS.includes(s))
+    : CHINA_ZUN_SECTIONS
+);
+if (selectedSections.size === 0) {
+  selectedSections = new Set(CHINA_ZUN_SECTIONS);
+}
+
+const rawCopies = Number(params.get('copies'));
+let groupCopies = rawCopies === 2 || rawCopies === 4 ? rawCopies : 1;
+
 const rawGeom = params.get('geom');
 const rawPageKb = params.get('pagekb');
 let geomMode =
@@ -23,14 +243,13 @@ const rawCodec = params.get('codec');
 const rawSvt = params.get('svt');
 
 // Orthogonal dimensions: Residency (Whole-Mip vs SVT Local-Tile) x Codec (bc7 / rgba8 / ntc-decode / ntc-sample).
-// Backward-compatible with legacy ?mode=svt|bc7|rgba8|ntc-decode|ntc-sample URLs.
 let codec =
   rawCodec === 'bc7' || rawCodec === 'rgba8' || rawCodec === 'ntc-decode' || rawCodec === 'ntc-sample'
     ? rawCodec
     : rawMode === 'rgba8' || rawMode === 'ntc-decode' || rawMode === 'ntc-sample'
       ? rawMode
       : 'bc7';
-let svtEnabled = rawSvt !== null ? rawSvt === '1' : rawMode !== null ? rawMode === 'svt' : asset === 'fort8k';
+let svtEnabled = rawSvt !== null ? rawSvt === '1' : rawMode !== null ? rawMode === 'svt' : true;
 let autoSwitchedNote = '';
 if (svtEnabled && codec === 'ntc-sample') {
   codec = 'ntc-decode';
@@ -46,6 +265,7 @@ const showGlobe = params.get('globe') !== '0';
 
 const titleEl = document.querySelector('#title');
 const statusEl = document.querySelector('#status');
+const perfSummaryEl = document.querySelector('#perfSummary');
 const texModeEl = document.querySelector('#texMode');
 const texMemEl = document.querySelector('#texMem');
 const texPerfEl = document.querySelector('#texPerf');
@@ -56,6 +276,11 @@ const matRowsEl = document.querySelector('#matRows');
 const posesEl = document.querySelector('#poses');
 const posesSectionLabelEl = document.querySelector('#posesSectionLabel');
 const clearReplayBtn = document.querySelector('#clearReplayBtn');
+const multiGroupBtn = document.querySelector('#multiGroupBtn');
+const assetModesEl = document.querySelector('#assetModes');
+const mznGroupControlsEl = document.querySelector('#mznGroupControls');
+const mznSelectedCountEl = document.querySelector('#mznSelectedCount');
+const mznSectionPillsEl = document.querySelector('#mznSectionPills');
 const svtPageTableBox = document.querySelector('#svtPageTableBox');
 const svtBoxToggleBtn = document.querySelector('#svtBoxToggleBtn');
 const svtPageTableTitleEl = document.querySelector('#svtPageTableTitle');
@@ -119,119 +344,89 @@ svtBoxToggleBtn.addEventListener('click', () => {
   svtBoxToggleBtn.textContent = collapsed ? '展开' : '收起';
 });
 
-// Beijing CBD ENU anchor on WGS84 ellipsoid (+X East, +Y North, +Z Up).
-const origin = Cartesian3.fromDegrees(116.459, 39.912, 0);
-const enu = Transforms.eastNorthUpToFixedFrame(origin);
-
-function enuPose(eyeLocal, targetLocal) {
-  const destination = Matrix4.multiplyByPoint(
-    enu,
-    new Cartesian3(eyeLocal[0], eyeLocal[1], eyeLocal[2]),
-    new Cartesian3()
-  );
-  const target = Matrix4.multiplyByPoint(
-    enu,
-    new Cartesian3(targetLocal[0], targetLocal[1], targetLocal[2]),
-    new Cartesian3()
-  );
-  const up = Matrix4.multiplyByPointAsVector(enu, Cartesian3.UNIT_Z, new Cartesian3());
-  const direction = Cartesian3.normalize(
-    Cartesian3.subtract(target, destination, new Cartesian3()),
-    new Cartesian3()
-  );
-  return { destination, orientation: { direction, up } };
-}
-
-const FORT8K_POSES = [
-  { id: 'hero', label: '古堡全景', view: enuPose([48.0, 52.0, 26.0], [-4.0, -2.0, 5.2]) },
-  { id: 'far', label: '远景粗模', view: enuPose([140.0, 155.0, 78.0], [-4.0, -2.0, 5.2]) },
-  { id: 'gate', label: '拱门城楼中景', view: enuPose([3.5, 29.0, 6.2], [0.0, 16.5, 4.4]) },
-  { id: 'stone8k', label: '拱门石砌 8K 特写', view: enuPose([1.45, 19.35, 3.8], [0.85, 18.0, 3.8]) },
-  { id: 'plaster8k', label: '石膏拱廊 8K 特写', view: enuPose([1.0, 7.15, 3.0], [0.3, 5.5, 2.95]) },
-  { id: 'tower8k', label: '角楼望塔 8K 特写', view: enuPose([24.4, 24.4, 12.0], [22.1, 22.1, 11.7]) },
-];
-
-const ASSET_CONFIGS = {
-  fort8k: {
-    title: 'MapZeta Nanite PBR 8K 殖民古堡 · 几何×纹素联合流式',
-    gltfUrl: '/assets/fort8k/FortCastle_8k.gltf',
-    geometryStreamUrl: '/assets/mzn/fort8k/fort8k.mzn.json',
-    geometryStreamUrl128: '/assets/mzn/fort8k_128k_discrete/fort8k_128k.mzn.json',
-    manifestUrl: '/assets/fort8k/pbr_manifest.json',
-    scale: 1,
-    maxDim: 8192,
-    wholeBc7Mb: 768,
-    wholeRgba8Mb: 3072,
-    policyId: 'fort-castle-8k-mzn-v1',
-    stripPrefix: 'modular_fort_01_',
-    poses: FORT8K_POSES,
-  },
-  fort8k_hi: {
-    title: 'MapZeta Nanite PBR 8K 高面古堡 (247K) · 几何×纹素联合流式',
-    gltfUrl: '/assets/fort8k/FortCastle_8k.gltf',
-    geometryStreamUrl: '/assets/mzn/fort8k_hi/fort8k_hi.mzn.json',
-    manifestUrl: '/assets/fort8k/pbr_manifest.json',
-    scale: 1,
-    maxDim: 8192,
-    wholeBc7Mb: 768,
-    wholeRgba8Mb: 3072,
-    policyId: 'fort-castle-8k-hi-mzn-v1',
-    stripPrefix: 'modular_fort_01_',
-    poses: FORT8K_POSES,
-  },
-  building: {
-    title: 'MapZeta Nanite PBR 4K 建筑 · 几何×纹素联合流式',
-    gltfUrl: '/assets/factory/FactoryBuilding_4k.gltf',
-    geometryStreamUrl: '/assets/mzn/building/building.mzn.json',
-    manifestUrl: '/assets/factory/pbr_manifest.json',
-    scale: 1,
-    maxDim: 4096,
-    wholeBc7Mb: 320,
-    wholeRgba8Mb: 1280,
-    policyId: 'factory-building-4k-mzn-v1',
-    stripPrefix: 'modular_factory_facade_',
-    poses: [
-      { id: 'hero', label: '建筑全景', view: enuPose([23.5, 18.0, 12.2], [0.0, 0.0, 6.2]) },
-      { id: 'far', label: '远景粗模', view: enuPose([110.0, 88.0, 52.0], [0.0, 0.0, 6.2]) },
-      { id: 'mid', label: '立面中景', view: enuPose([16.5, 1.5, 5.8], [6.0, 1.5, 5.5]) },
-      { id: 'garage', label: '车库近景', view: enuPose([9.5, -1.5, 1.8], [6.0, -1.5, 1.4]) },
-      { id: 'macro', label: '车库微距 4K', view: enuPose([6.82, -1.5, 1.35], [6.0, -1.5, 1.35]) },
-      { id: 'windows', label: '钢窗特写 4K', view: enuPose([7.2, 1.5, 8.0], [6.0, 1.5, 8.2]) },
-      { id: 'cornice', label: '顶层檐口 4K', view: enuPose([8.2, 1.5, 12.4], [6.0, 1.5, 12.0]) },
-    ],
-  },
-  camera: {
-    title: 'MapZeta Nanite PBR 4K · Leica Camera_01',
-    gltfUrl: '/assets/camera01/Camera_01.gltf',
-    geometryStreamUrl: '/assets/mzn/camera01/camera01.mzn.json',
-    geometryStreamUrl128: '/assets/mzn/camera01_4uv/camera01_4uv.mzn.json',
-    manifestUrl: '/assets/camera01/pbr_manifest.json',
-    scale: 100,
-    maxDim: 4096,
-    wholeBc7Mb: 192,
-    wholeRgba8Mb: 768,
-    policyId: 'camera01-pbr-mzn-v1',
-    stripPrefix: 'Camera_01_',
-    poses: [
-      { id: 'hero', label: '全景 Hero', view: enuPose([34, 22, 16], [1.5, 0, 5.2]) },
-      { id: 'lens', label: '镜头刻度', view: enuPose([11.5, 2.6, 5.4], [4.0, 0.0, 4.6]) },
-      { id: 'body', label: '机身刻字', view: enuPose([8.8, 7.8, 11.4], [0.5, 2.2, 6.8]) },
-      { id: 'strap', label: '皮革法线', view: enuPose([11.2, -13.0, 5.8], [0.5, -8.0, 2.8]) },
-    ],
-  },
-};
-
 let cfg = ASSET_CONFIGS[asset];
 let poseMap = new Map(cfg.poses.map((p) => [p.id, p.view]));
 
+function getActiveConfigs() {
+  const list = [];
+  for (const id of selectedAssets) {
+    if (ASSET_CONFIGS[id]) list.push(ASSET_CONFIGS[id]);
+  }
+  if (list.length === 0) list.push(ASSET_CONFIGS.fort8k);
+  return list;
+}
+
+function hasAnyPbrAsset() {
+  return getActiveConfigs().some((c) => c.kind === 'nanitePbr');
+}
+
+function hasAnyMznGroup() {
+  return getActiveConfigs().some((c) => c.kind === 'mznGroup');
+}
+
+function getPrimaryPbrConfig() {
+  return getActiveConfigs().find((c) => c.kind === 'nanitePbr') ?? ASSET_CONFIGS.fort8k;
+}
+
+function syncSectionPillsUi() {
+  mznSelectedCountEl.textContent = `${selectedSections.size}/${CHINA_ZUN_SECTIONS.length} 段 × ${groupCopies}组`;
+  for (const btn of mznSectionPillsEl.querySelectorAll('button')) {
+    btn.classList.toggle('active', selectedSections.has(btn.dataset.sec));
+  }
+  const allSelected = selectedSections.size === CHINA_ZUN_SECTIONS.length;
+  const lower3Selected =
+    selectedSections.size === 3 &&
+    selectedSections.has('bottom') &&
+    selectedSections.has('01') &&
+    selectedSections.has('02');
+  const single01Selected = selectedSections.size === 1 && selectedSections.has('01');
+  for (const btn of document.querySelectorAll('#mznSectionPresets button')) {
+    const p = btn.dataset.secPreset;
+    btn.classList.toggle(
+      'active',
+      (p === 'all' && allSelected) ||
+        (p === 'lower3' && lower3Selected) ||
+        (p === 'single01' && single01Selected)
+    );
+  }
+  for (const btn of document.querySelectorAll('#mznCopyModes button')) {
+    btn.classList.toggle('active', Number(btn.dataset.copies) === groupCopies);
+  }
+}
+
 function syncModeUi() {
-  const is8k = cfg.maxDim >= 8192;
-  titleEl.textContent = cfg.title;
-  posesSectionLabelEl.textContent = is8k
-    ? `测试机位（滚轮自由推拉可实时看 ${svtTailDim} → 8K 局部块按需加载）`
-    : `测试机位（滚轮自由推拉可实时看 ${svtTailDim} → 4K 升降与显存回收）`;
+  const activeList = getActiveConfigs();
+  const anyPbr = hasAnyPbrAsset();
+  const anyMznGroup = hasAnyMznGroup();
+  const pbrRef = getPrimaryPbrConfig();
+  const is8k = pbrRef.maxDim >= 8192;
+
+  titleEl.textContent =
+    activeList.length > 1
+      ? `MapZeta Nanite 多组同屏 (${activeList.map((c) => c.id).join(' + ')})`
+      : cfg.title;
+  posesSectionLabelEl.textContent =
+    anyMznGroup && !anyPbr
+      ? '测试机位（滚轮推拉可实时观察 9 段中国尊 13 级 LOD 分页按需流式）'
+      : is8k
+        ? `测试机位（滚轮自由推拉可实时看 ${svtTailDim} → 8K 局部块按需加载）`
+        : `测试机位（滚轮自由推拉可实时看 ${svtTailDim} → 4K 升降与显存回收）`;
+
+  // Toggle texture-only rows/blocks cleanly when running pure MZN BIM groups.
+  for (const el of document.querySelectorAll('.tex-only-row, .tex-only-block')) {
+    el.classList.toggle('tex-only-hidden', !anyPbr);
+  }
+  dlMonitorBox.style.display = anyPbr ? 'block' : 'none';
+
+  mznGroupControlsEl.classList.toggle('visible', anyMznGroup);
+  syncSectionPillsUi();
+
+  multiGroupBtn.classList.toggle('active', multiGroupOverlay);
+  multiGroupBtn.textContent = multiGroupOverlay ? '多组同屏:开' : '多组同屏:关';
+
   ntcMode = codec === 'ntc-sample' ? 'sample' : codec === 'ntc-decode' ? 'decode' : 'off';
-  svtPageTableBox.style.display = svtEnabled ? 'block' : 'none';
+  const showSvt = anyPbr && svtEnabled;
+  svtPageTableBox.style.display = showSvt ? 'block' : 'none';
   svtPageTableTitleEl.textContent = is8k
     ? 'UV 虚拟页表实时状态 (64×64 = 8K)'
     : 'UV 虚拟页表实时状态 (32×32 = 4K)';
@@ -243,15 +438,20 @@ function syncModeUi() {
     ? `已就绪局部块 (8K/4K/2K/1K${tailSuffix})`
     : `已就绪局部块 (4K/2K/1K${tailSuffix})`;
   dlKpiDownLabelEl.textContent = is8k ? '实时已下 / 全量 8K' : '实时已下 / 全量 4K';
-  svtControlsEl.style.display = svtEnabled ? 'flex' : 'none';
-  svtPoolRow.style.display = svtEnabled ? 'flex' : 'none';
-  svtTilesRow.style.display = svtEnabled ? 'flex' : 'none';
+  svtControlsEl.style.display = showSvt ? 'flex' : 'none';
+  svtPoolRow.style.display = showSvt ? 'flex' : 'none';
+  svtTilesRow.style.display = showSvt ? 'flex' : 'none';
   svtHeatmapBtn.classList.toggle('active', svtHeatmapOverlay);
   svtHeatmapBtn.textContent = svtHeatmapOverlay ? '热力框:开' : '热力框:关';
   svtPauseBtn.classList.toggle('active', svtPaused);
   svtPauseBtn.textContent = svtPaused ? '暂停下载:开' : '暂停下载:关';
-  for (const btn of document.querySelectorAll('#assetModes button')) {
-    btn.classList.toggle('active', btn.dataset.asset === asset);
+
+  for (const btn of assetModesEl.querySelectorAll('button')) {
+    btn.classList.toggle('active', selectedAssets.has(btn.dataset.asset));
+  }
+  const staticGeomBtn = document.querySelector('#geomModes button[data-geom="static"]');
+  if (staticGeomBtn) {
+    staticGeomBtn.style.display = anyPbr ? '' : 'none';
   }
   for (const btn of document.querySelectorAll('#geomModes button')) {
     btn.classList.toggle('active', btn.dataset.geom === geomMode);
@@ -273,15 +473,39 @@ function syncModeUi() {
   for (const btn of document.querySelectorAll('#codecModes button')) {
     btn.classList.toggle('active', btn.dataset.codec === codec);
   }
+
   const next = new URL(location.href);
   next.searchParams.delete('mode');
-  next.searchParams.set('asset', asset);
+  next.searchParams.set('asset', [...selectedAssets].join(','));
+  if (multiGroupOverlay) next.searchParams.set('multi', '1');
+  else next.searchParams.delete('multi');
+  if (anyMznGroup) {
+    if (selectedSections.size < CHINA_ZUN_SECTIONS.length) {
+      next.searchParams.set('sections', CHINA_ZUN_SECTIONS.filter((s) => selectedSections.has(s)).join(','));
+    } else {
+      next.searchParams.delete('sections');
+    }
+    if (groupCopies > 1) next.searchParams.set('copies', String(groupCopies));
+    else next.searchParams.delete('copies');
+  } else {
+    next.searchParams.delete('sections');
+    next.searchParams.delete('copies');
+  }
   next.searchParams.set('geom', geomMode);
   next.searchParams.set('gvis', geomVisMode);
   next.searchParams.set('wire', geomWireframe ? '1' : '0');
   next.searchParams.set('svt', svtEnabled ? '1' : '0');
   next.searchParams.set('codec', codec);
   history.replaceState(null, '', next.href);
+}
+
+// Build 9-section toggle pills once.
+for (const sec of CHINA_ZUN_SECTIONS) {
+  const b = document.createElement('button');
+  b.className = 'sec-btn';
+  b.dataset.sec = sec;
+  b.textContent = sec;
+  mznSectionPillsEl.append(b);
 }
 syncModeUi();
 
@@ -378,12 +602,54 @@ const initialCameraView = preservedReplay?.view ?? cfg.poses[0].view;
 const initialActivePoseId = preservedReplay ? preservedReplay.poseId : cfg.poses[0].id;
 
 async function main() {
+  // Dynamically discover any additional MZN BIM multi-section groups on disk (e.g. future v6).
+  try {
+    const grpRes = await fetch('/__mzn_groups', { cache: 'no-store' });
+    if (grpRes.ok) {
+      const { groups } = await grpRes.json();
+      const knownDirs = new Set(
+        Object.values(ASSET_CONFIGS)
+          .filter((c) => c.kind === 'mznGroup')
+          .map((c) => c.dirName)
+      );
+      for (const g of groups ?? []) {
+        if (knownDirs.has(g.id)) continue;
+        // Skip legacy y-up / unversioned folders unless needed; expose any newly added versioned group.
+        if (!/v\d+$/i.test(g.id)) continue;
+        const key = `mzn_${g.id}`;
+        ASSET_CONFIGS[key] = {
+          id: key,
+          kind: 'mznGroup',
+          title: `MapZeta Nanite MZN v1 · ${g.label}`,
+          dirName: g.id,
+          sections: g.sections,
+          scale: 1,
+          maxDim: 0,
+          wholeBc7Mb: 0,
+          wholeRgba8Mb: 0,
+          policyId: `${g.id}-mzn-v1`,
+          stripPrefix: '',
+          poses: CHINA_ZUN_POSES,
+          orbitDistance: 585.68,
+          orbitCenter: [0, 0, 263.7249688720703],
+          footprintMeters: 160,
+        };
+        const btn = document.createElement('button');
+        btn.dataset.asset = key;
+        btn.textContent = g.label;
+        assetModesEl.prepend(btn);
+      }
+    }
+  } catch {
+    // ignore optional discovery
+  }
+
   const viewer = await Viewer.create('stage', {
     width: innerWidth,
     height: innerHeight,
     pixelRatio: devicePixelRatio,
-    clearColor: [0.16, 0.24, 0.34, 1],
-    globe: showGlobe ? { show: true, baseColor: [0.14, 0.16, 0.19, 1] } : false,
+    clearColor: [0.11, 0.17, 0.27, 1],
+    globe: showGlobe ? { show: true, baseColor: [0.13, 0.16, 0.2, 1] } : false,
     camera: {
       view: initialCameraView,
       projection: { kind: 'perspective', fov: Math.PI / 3, near: 0.1, far: 5e8 },
@@ -392,7 +658,7 @@ async function main() {
       minimumZoomRate: 1,
       minimumZoomDistance: 0.25,
     },
-    rendering: { targetFrameRate: 240, naniteIndicesPerVertex: 2 },
+    rendering: { targetFrameRate: 240 },
     hdrConfiguration: {
       enabled: true,
       pipeline: 'unreal',
@@ -406,7 +672,7 @@ async function main() {
             partitionId: 'default',
             enabled: true,
             ttlMs: 86400000,
-            maxBytes: 1 << 30,
+            maxBytes: 2 * 1024 * 1024 * 1024,
             maxEntries: 65536,
             maxEntryBytes: 96 << 20,
           },
@@ -415,23 +681,31 @@ async function main() {
   });
 
   const policyCache = new Map();
-  async function getCachePolicyForCurrentAsset() {
-    if (!enableCache) return undefined;
-    let p = policyCache.get(cfg.policyId);
+  function getCachePolicyForConfig(targetCfg) {
+    if (!enableCache) return Promise.resolve(undefined);
+    let p = policyCache.get(targetCfg.policyId);
     if (!p) {
-      p = await viewer.scene.resourceCache.createCachePolicy({
-        id: cfg.policyId,
-        category: 'model',
-        authPartition: 'public',
-        contentRevision: 'v8',
-      });
-      policyCache.set(cfg.policyId, p);
+      p = viewer.scene.resourceCache
+        .createCachePolicy({
+          id: targetCfg.policyId,
+          category: 'model',
+          authPartition: 'public',
+          contentRevision: 'v9',
+        })
+        .catch((err) => {
+          policyCache.delete(targetCfg.policyId);
+          throw err;
+        });
+      policyCache.set(targetCfg.policyId, p);
     }
     return p;
   }
 
-  let currentModel = null;
+  let currentModels = [];
   let firstPaintMs = 0;
+  let streamWatchStartMs = 0;
+  let streamSettledMs = null;
+  let streamSawInFlight = false;
   let reloadSeq = 0;
   let prevFrame;
   let prevTime;
@@ -448,12 +722,68 @@ async function main() {
   let cacheBaselineMisses = 0;
   let cacheBaselineHits = 0;
 
+  let motionMode = 'still';
+  let motionRevision = 0;
+  let motionTimer = 0;
+
+  function stopMotion() {
+    motionRevision++;
+    clearTimeout(motionTimer);
+    motionMode = 'still';
+    for (const btn of document.querySelectorAll('#motionModes button')) {
+      btn.classList.toggle('active', btn.dataset.motion === 'still');
+    }
+  }
+
+  function startMotion(mode) {
+    stopMotion();
+    if (mode !== 'orbit' && mode !== 'zoom') return;
+    motionMode = mode;
+    for (const btn of document.querySelectorAll('#motionModes button')) {
+      btn.classList.toggle('active', btn.dataset.motion === mode);
+    }
+    const rev = motionRevision;
+    const dist = cfg.orbitDistance ?? 72;
+    const ctr = cfg.orbitCenter ?? [0, 0, 10];
+    const start = performance.now();
+    const tick = async () => {
+      if (rev !== motionRevision) return;
+      const elapsed = performance.now() - start;
+      const step = Math.round(elapsed / 50);
+      const wave = Math.sin((2 * Math.PI * step) / 120);
+      const r = mode === 'zoom' ? dist * (1 + 0.25 * wave) : dist;
+      const a = mode === 'orbit' ? Math.PI / 4 + 0.45 * wave : Math.PI / 4;
+      const eye = [
+        ctr[0] + r * Math.cos(a),
+        ctr[1] + r * Math.sin(a),
+        ctr[2] + (dist > 150 ? 0 : dist * 0.28),
+      ];
+      try {
+        await viewer.camera.setView({ ...enuPose(eye, ctr), interactive: true });
+      } catch {
+        return;
+      }
+      if (rev !== motionRevision) return;
+      const next = Math.max(step + 1, Math.ceil((performance.now() - start) / 50));
+      motionTimer = setTimeout(() => void tick(), Math.max(0, start + next * 50 - performance.now()));
+    };
+    void tick();
+  }
+
+  for (const btn of document.querySelectorAll('#motionModes button')) {
+    btn.addEventListener('click', () => startMotion(btn.dataset.motion));
+  }
+
   async function setPose(name) {
+    stopMotion();
     const view = poseMap.get(name);
     if (!view) return;
     for (const btn of document.querySelectorAll('#poses button')) {
       btn.classList.toggle('active', btn.dataset.pose === name);
     }
+    streamWatchStartMs = performance.now();
+    streamSettledMs = null;
+    streamSawInFlight = false;
     await viewer.camera.setView(view);
   }
 
@@ -486,16 +816,44 @@ async function main() {
     }
   }
 
+  let activeDestroyPromise = Promise.resolve();
+
+  async function destroyActiveModels() {
+    const prev = activeDestroyPromise;
+    const run = prev.then(async () => {
+      const oldList = currentModels;
+      currentModels = [];
+      if (oldList.length === 0) return;
+      await Promise.all(oldList.map((m) => m.destroy().catch(() => {})));
+    });
+    activeDestroyPromise = run;
+    await run;
+  }
+
+  function buildPlacementOffsets(count, spacing) {
+    if (count <= 1) return [[0, 0]];
+    if (count === 2)
+      return [
+        [-spacing * 0.5, 0],
+        [spacing * 0.5, 0],
+      ];
+    const cols = Math.ceil(Math.sqrt(count));
+    const rows = Math.ceil(count / cols);
+    const out = [];
+    for (let i = 0; i < count; i++) {
+      const c = i % cols;
+      const r = Math.floor(i / cols);
+      out.push([(c - (cols - 1) * 0.5) * spacing, (r - (rows - 1) * 0.5) * spacing]);
+    }
+    return out;
+  }
+
   async function reloadModel({ clearCache = false, clearMinimaps = false } = {}) {
     const seq = ++reloadSeq;
     syncModeUi();
     clearReplayBtn.disabled = true;
     try {
-      if (currentModel !== null) {
-        const old = currentModel;
-        currentModel = null;
-        await old.destroy();
-      }
+      await destroyActiveModels();
       if (seq !== reloadSeq) return;
 
       if (clearMinimaps) {
@@ -504,7 +862,7 @@ async function main() {
       }
 
       if (clearCache) {
-        statusEl.textContent = '清空纹理缓存并原地重播（零刷页 / 保持视角与 UI）...';
+        statusEl.textContent = '清空缓存并原地重播（零刷页 / 保持视角与 UI）...';
         await Promise.all([
           enableCache ? viewer.scene.resourceCache.clear().catch(() => {}) : Promise.resolve(),
           fetch('/__reset_stats', { cache: 'no-store' })
@@ -512,7 +870,13 @@ async function main() {
             .catch(() => {}),
         ]);
       } else {
-        statusEl.textContent = `原地切换加载 (${cfg.maxDim >= 8192 ? '8K' : '4K'} · ${svtEnabled ? 'SVT' : '整层Mip'} × ${codec.toUpperCase()})...`;
+        const activeList = getActiveConfigs();
+        statusEl.textContent =
+          activeList.length > 1
+            ? `原地加载多组模型 (${activeList.map((c) => c.id).join(' + ')})...`
+            : cfg.kind === 'mznGroup'
+              ? `原地加载 ${cfg.dirName} (${selectedSections.size} 段 × ${groupCopies} 组)...`
+              : `原地切换加载 (${cfg.maxDim >= 8192 ? '8K' : '4K'} · ${svtEnabled ? 'SVT' : '整层Mip'} × ${codec.toUpperCase()})...`;
       }
       if (seq !== reloadSeq) return;
 
@@ -520,6 +884,8 @@ async function main() {
       lastMatRowsHtml = '';
       lastInFlightHtml = '';
       lastRecentHtml = '';
+      lastGdPrimHtml = '';
+      lastGdRecentHtml = '';
       if (enableCache) {
         try {
           const cStats = await viewer.scene.resourceCache.getStats();
@@ -530,72 +896,134 @@ async function main() {
         }
       }
       resetSvtMinimapPixels();
-      const cachePolicy = await getCachePolicyForCurrentAsset();
-      if (seq !== reloadSeq) return;
-      const t0 = performance.now();
 
-      const geomStreamUrl =
-        geomMode === 'stream128'
-          ? (cfg.geometryStreamUrl128 ?? cfg.geometryStreamUrl)
-          : geomMode === 'stream'
-            ? cfg.geometryStreamUrl
-            : undefined;
+      const activeList = getActiveConfigs();
       const coalesceTargetBytes = geomMode === 'stream128' ? 128 * 1024 : 256 * 1024;
-      const nextModel = await viewer.scene.models.add({
-        type: 'nanitePbr',
-        url: cfg.gltfUrl,
-        modelMatrix: enu,
-        scale: cfg.scale,
-        ...(cachePolicy === undefined ? {} : { cache: cachePolicy }),
-        nanitePbr: {
-          textureManifestUrl: cfg.manifestUrl,
-          ...(geomStreamUrl ? { geometryStreamUrl: geomStreamUrl, coalesceTargetBytes } : {}),
-          preferCompressedTextures: codec === 'bc7',
-          ntcMode,
-          svtEnabled,
-          svtHeatmapOverlay,
-          svtTailDimension: svtTailDim,
-          streaming,
-          initialMaxDimension: 256,
-          targetMaxDimension: cfg.maxDim,
-          lodBias: 0,
-        },
-      });
-      if (seq !== reloadSeq) {
-        await nextModel.destroy();
-        return;
-      }
-      currentModel = nextModel;
+      const spacing = activeList.some((c) => c.kind === 'mznGroup') ? 160 : 70;
 
-      try {
-        await nextModel.readyPromise;
-      } catch (err) {
+      // Expand active model groups (and optional multi-copy grid for MZN groups) into concrete add specs.
+      const groupSlots = [];
+      for (const itemCfg of activeList) {
+        const copies = itemCfg.kind === 'mznGroup' ? groupCopies : 1;
+        for (let copyIdx = 0; copyIdx < copies; copyIdx++) {
+          groupSlots.push({ itemCfg, copyIdx });
+        }
+      }
+      const offsets = buildPlacementOffsets(groupSlots.length, spacing);
+
+      const t0 = performance.now();
+      streamWatchStartMs = t0;
+      streamSettledMs = null;
+      streamSawInFlight = false;
+
+      const modelTasks = [];
+      let completedSections = 0;
+      let totalSectionCount = 0;
+
+      for (let slotIdx = 0; slotIdx < groupSlots.length; slotIdx++) {
+        const { itemCfg } = groupSlots[slotIdx];
+        const [ox, oy] = offsets[slotIdx];
+        const slotMatrix = translatedEnu(ox, oy, 0);
+        const cachePolicy = await getCachePolicyForConfig(itemCfg);
         if (seq !== reloadSeq) return;
-        throw err;
+
+        if (itemCfg.kind === 'mznGroup') {
+          const activeSecs = itemCfg.sections.filter((s) => selectedSections.has(s.id));
+          totalSectionCount += activeSecs.length;
+          for (const sec of activeSecs) {
+            modelTasks.push(async () => {
+              const m = await viewer.scene.models.add({
+                type: 'mzn',
+                url: sec.url,
+                modelMatrix: slotMatrix,
+                scale: itemCfg.scale,
+                ...(cachePolicy === undefined ? {} : { cache: cachePolicy }),
+                mzn: { coalesceTargetBytes },
+                materialPhysics: { translucent: 'glass', opaque: 'reinforcedConcrete' },
+              });
+              if (seq !== reloadSeq) {
+                await m.destroy().catch(() => {});
+                return null;
+              }
+              currentModels.push(m);
+              await m.readyPromise;
+              completedSections++;
+              if (seq === reloadSeq && totalSectionCount > 1) {
+                statusEl.textContent = `加载进度 ${completedSections}/${totalSectionCount} 段 (${Math.round(performance.now() - t0)} ms)...`;
+              }
+              return m;
+            });
+          }
+        } else {
+          totalSectionCount += 1;
+          const geomStreamUrl =
+            geomMode === 'stream128'
+              ? (itemCfg.geometryStreamUrl128 ?? itemCfg.geometryStreamUrl)
+              : geomMode === 'stream'
+                ? itemCfg.geometryStreamUrl
+                : undefined;
+          modelTasks.push(async () => {
+            const m = await viewer.scene.models.add({
+              type: 'nanitePbr',
+              url: itemCfg.gltfUrl,
+              modelMatrix: slotMatrix,
+              scale: itemCfg.scale,
+              ...(cachePolicy === undefined ? {} : { cache: cachePolicy }),
+              nanitePbr: {
+                textureManifestUrl: itemCfg.manifestUrl,
+                ...(geomStreamUrl ? { geometryStreamUrl: geomStreamUrl, coalesceTargetBytes } : {}),
+                preferCompressedTextures: codec === 'bc7',
+                ntcMode,
+                svtEnabled,
+                svtHeatmapOverlay,
+                svtTailDimension: svtTailDim,
+                streaming,
+                initialMaxDimension: 256,
+                targetMaxDimension: itemCfg.maxDim,
+                lodBias: 0,
+              },
+            });
+            if (seq !== reloadSeq) {
+              await m.destroy().catch(() => {});
+              return null;
+            }
+            currentModels.push(m);
+            await m.readyPromise;
+            completedSections++;
+            return m;
+          });
+        }
       }
-      if (seq !== reloadSeq) {
-        return;
-      }
+
+      await Promise.all(modelTasks.map((fn) => fn()));
+      if (seq !== reloadSeq) return;
 
       firstPaintMs = Math.round(performance.now() - t0);
-      const resLabel = cfg.maxDim >= 8192 ? '8K' : '4K';
-      const codecNameCn =
-        codec === 'bc7'
-          ? 'BC7+BC5 硬压缩'
-          : codec === 'rgba8'
-            ? 'JPG/WebP RGBA8'
+      if (hasAnyMznGroup() && !hasAnyPbrAsset()) {
+        statusEl.textContent = `MZN v1 多段挂载完成 (${firstPaintMs} ms · ${totalSectionCount} 个模型 · ${coalesceTargetBytes / 1024}K Range 聚合) · 点击任意构件可拾取`;
+      } else if (activeList.length > 1) {
+        statusEl.textContent = `多组模型同屏就绪 (${firstPaintMs} ms · ${totalSectionCount} 个模型实例)`;
+      } else {
+        const resLabel = cfg.maxDim >= 8192 ? '8K' : '4K';
+        const codecNameCn =
+          codec === 'bc7'
+            ? 'BC7+BC5 硬压缩'
+            : codec === 'rgba8'
+              ? 'JPG/WebP RGBA8'
+              : codec === 'ntc-decode'
+                ? 'NV NTC 流式解码'
+                : 'NV NTC 实时神经';
+        statusEl.textContent = svtEnabled
+          ? `SVT ${resLabel} 虚拟纹理 × ${codecNameCn} 就绪 (${firstPaintMs} ms) · VisBuffer GPU 反馈按需更新 136px 物理页池${autoSwitchedNote}`
+          : codec === 'ntc-sample'
+            ? `整层 Latent × NV NTC 实时神经就绪 (${firstPaintMs} ms) · HTTP Range 按需流式直采 Latent 网格`
             : codec === 'ntc-decode'
-              ? 'NV NTC 流式解码'
-              : 'NV NTC 实时神经';
-      statusEl.textContent = svtEnabled
-        ? `SVT ${resLabel} 虚拟纹理 × ${codecNameCn} 就绪 (${firstPaintMs} ms) · VisBuffer GPU 反馈按需更新 136px 物理页池${autoSwitchedNote}`
-        : codec === 'ntc-sample'
-          ? `整层 Latent × NV NTC 实时神经就绪 (${firstPaintMs} ms) · HTTP Range 按需流式直采 Latent 网格`
-          : codec === 'ntc-decode'
-            ? `整层 Mip × NV NTC 流式解码就绪 (${firstPaintMs} ms) · 拉近按需解码 ${resLabel}`
-            : `整层 Mip × ${codecNameCn} 就绪 (${firstPaintMs} ms) · 按真实 TexelFactor 渐进升降 256↔${resLabel}`;
+              ? `整层 Mip × NV NTC 流式解码就绪 (${firstPaintMs} ms) · 拉近按需解码 ${resLabel}`
+              : `整层 Mip × ${codecNameCn} 就绪 (${firstPaintMs} ms) · 按真实 TexelFactor 渐进升降 256↔${resLabel}`;
+      }
       if (window.__nanitePbrDemo) {
-        window.__nanitePbrDemo.model = currentModel;
+        window.__nanitePbrDemo.model = currentModels[0] ?? null;
+        window.__nanitePbrDemo.models = currentModels;
         window.__nanitePbrDemo.firstPaintMs = firstPaintMs;
       }
       if (geomVisMode !== 'lit' || geomWireframe || geomStreamPaused) {
@@ -613,20 +1041,119 @@ async function main() {
     }
   }
 
-  async function switchAsset(nextAsset) {
-    if (!ASSET_CONFIGS[nextAsset] || nextAsset === asset) return;
+  async function switchAsset(nextAsset, { keepCamera = false } = {}) {
+    if (!ASSET_CONFIGS[nextAsset]) return;
+    stopMotion();
+    if (multiGroupOverlay) {
+      if (selectedAssets.has(nextAsset)) {
+        if (selectedAssets.size === 1) return;
+        selectedAssets.delete(nextAsset);
+        if (asset === nextAsset) {
+          asset = [...selectedAssets][0];
+        }
+      } else {
+        selectedAssets.add(nextAsset);
+        asset = nextAsset;
+      }
+      cfg = ASSET_CONFIGS[asset];
+      rebuildPoseButtons(cfg.poses[0].id);
+      if (!keepCamera) {
+        await viewer.camera.setView(cfg.poses[0].view);
+      }
+      await reloadModel({ clearCache: false, clearMinimaps: true });
+      return;
+    }
+
+    if (nextAsset === asset && selectedAssets.size === 1) return;
+    selectedAssets = new Set([nextAsset]);
     asset = nextAsset;
     cfg = ASSET_CONFIGS[asset];
+    if (cfg.kind === 'mznGroup' && geomMode === 'static') {
+      geomMode = 'stream';
+    }
     rebuildPoseButtons(cfg.poses[0].id);
-    await viewer.camera.setView(cfg.poses[0].view);
+    if (!keepCamera) {
+      await viewer.camera.setView(cfg.poses[0].view);
+    }
     await reloadModel({ clearCache: false, clearMinimaps: true });
   }
 
-  for (const btn of document.querySelectorAll('#assetModes button')) {
+  assetModesEl.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-asset]');
+    if (!btn) return;
+    void switchAsset(btn.dataset.asset);
+  });
+
+  multiGroupBtn.addEventListener('click', () => {
+    multiGroupOverlay = !multiGroupOverlay;
+    if (!multiGroupOverlay && selectedAssets.size > 1) {
+      selectedAssets = new Set([asset]);
+      void reloadModel({ clearCache: false, clearMinimaps: true });
+    } else {
+      syncModeUi();
+    }
+  });
+
+  mznSectionPillsEl.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-sec]');
+    if (!btn) return;
+    const sec = btn.dataset.sec;
+    if (selectedSections.has(sec)) {
+      if (selectedSections.size === 1) return;
+      selectedSections.delete(sec);
+    } else {
+      selectedSections.add(sec);
+    }
+    void reloadModel({ clearCache: false });
+  });
+
+  for (const btn of document.querySelectorAll('#mznSectionPresets button')) {
     btn.addEventListener('click', () => {
-      void switchAsset(btn.dataset.asset);
+      const p = btn.dataset.secPreset;
+      if (p === 'all') selectedSections = new Set(CHINA_ZUN_SECTIONS);
+      else if (p === 'lower3') selectedSections = new Set(['bottom', '01', '02']);
+      else if (p === 'single01') selectedSections = new Set(['01']);
+      void reloadModel({ clearCache: false });
     });
   }
+
+  for (const btn of document.querySelectorAll('#mznCopyModes button')) {
+    btn.addEventListener('click', () => {
+      const nextCopies = Number(btn.dataset.copies);
+      if (!nextCopies || nextCopies === groupCopies) return;
+      groupCopies = nextCopies;
+      void reloadModel({ clearCache: false });
+    });
+  }
+
+  // Click-to-pick on canvas (helpful for multi-section BIM inspection).
+  let pointerDown;
+  let pickSeq = 0;
+  viewer.canvas.addEventListener('pointerdown', (event) => {
+    pointerDown = { x: event.clientX, y: event.clientY };
+  });
+  viewer.canvas.addEventListener('click', async (event) => {
+    if (pointerDown && Math.hypot(event.clientX - pointerDown.x, event.clientY - pointerDown.y) > 5) {
+      return;
+    }
+    const seq = ++pickSeq;
+    const rect = viewer.canvas.getBoundingClientRect();
+    try {
+      const hit = await viewer.scene.pick({ x: event.clientX - rect.left, y: event.clientY - rect.top });
+      if (seq !== pickSeq || !hit) return;
+      const parts = [
+        `模型 ${hit.modelId}`,
+        hit.component === undefined ? undefined : `构件 ${hit.component}`,
+        hit.featureId === undefined ? undefined : `Feature ${hit.featureId}`,
+        hit.sourceMesh === undefined ? undefined : `Mesh ${hit.sourceMesh}`,
+      ].filter(Boolean);
+      if (parts.length > 0) {
+        statusEl.textContent = `拾取命中：${parts.join(' · ')}`;
+      }
+    } catch {
+      // ignore pick errors during reload
+    }
+  });
 
   async function setGeomMode(nextMode) {
     if (
@@ -649,6 +1176,11 @@ async function main() {
     if (opts.visMode !== undefined) geomVisMode = opts.visMode;
     if (opts.wireframe !== undefined) geomWireframe = opts.wireframe;
     if (opts.streamPaused !== undefined) geomStreamPaused = opts.streamPaused;
+    if (opts.evictDetailPages) {
+      streamWatchStartMs = performance.now();
+      streamSettledMs = null;
+      streamSawInFlight = false;
+    }
     syncModeUi();
     await viewer.configureNaniteGeometry({
       visMode: geomVisMode,
@@ -678,7 +1210,6 @@ async function main() {
     syncModeUi();
   });
 
-  // Bind all controls ONCE — zero page reloads on Clear+Replay, Asset, Residency, or Codec switch!
   clearReplayBtn.addEventListener('click', () => {
     void reloadModel({ clearCache: true });
   });
@@ -880,9 +1411,10 @@ async function main() {
   };
 
   function paintSvtMinimap(mat) {
+    const pbrRef = getPrimaryPbrConfig();
     const use64 = typeof mat.grid64 === 'string' && mat.grid64.length === 4096;
     const gridDim = use64 ? 64 : 32;
-    const canvasDim = gridDim * 2; // 128x128 for 8K (2x2px/tile), 64x64 for 4K
+    const canvasDim = gridDim * 2;
     let entry = svtCanvases.get(mat.name);
     if (!entry || entry.gridDim !== gridDim) {
       const card = document.createElement('div');
@@ -892,7 +1424,7 @@ async function main() {
       canvas.height = canvasDim;
       const lbl = document.createElement('div');
       lbl.className = 'svt-mm-lbl';
-      const shortName = mat.name.replace(cfg.stripPrefix, '');
+      const shortName = mat.name.replace(pbrRef.stripPrefix, '');
       lbl.textContent = SVT_LABEL_CN[shortName] ?? shortName;
       card.append(canvas, lbl);
       svtMinimapGrid.append(card);
@@ -909,7 +1441,6 @@ async function main() {
         const code = grid.charCodeAt(y * gridDim + x) - 48;
         const tier = code & 7;
         const vis = (code & 8) !== 0;
-        // Unified semantic palette: 0=tail(#222938), 1=256(#ec4899), 2=512(#06b6d4), 3=1K(#3b82f6), 4=2K(#f59e0b), 5=4K(#22c55e), 6=8K(#a855f7)
         let r = 34;
         let g = 41;
         let b = 56;
@@ -959,6 +1490,53 @@ async function main() {
     ctx.putImageData(img, 0, 0);
   }
 
+  function buildAggregatedGeometryPrimHtml(primitives, stripPrefix) {
+    // Group large multi-model BIM scenes (> 32 meshes) by material name so DOM stays tiny and live.
+    const byMat = new Map();
+    const activePrims = [];
+    for (const p of primitives) {
+      const matName = (p.materialName || '默认材质').replace(stripPrefix, '');
+      let rec = byMat.get(matName);
+      if (!rec) {
+        rec = { name: matName, meshes: 0, resDet: 0, totDet: 0, inFlight: 0, rootTris: 0, srcTris: 0 };
+        byMat.set(matName, rec);
+      }
+      rec.meshes++;
+      rec.resDet += Math.max(0, (p.residentCount ?? 1) - 1);
+      rec.totDet += Math.max(0, (p.pageCount ?? 1) - 1);
+      rec.rootTris += p.rootTriangles ?? 0;
+      rec.srcTris += p.sourceTriangles ?? 0;
+      let primInFlight = 0;
+      for (let i = 0; i < p.pageStates.length; i++) {
+        if (p.pageStates[i] === 1) primInFlight++;
+      }
+      rec.inFlight += primInFlight;
+      if (primInFlight > 0 && activePrims.length < 6) {
+        activePrims.push({ p, matName, primInFlight });
+      }
+    }
+    const rows = [...byMat.values()].sort(
+      (a, b) => b.resDet + b.inFlight - (a.resDet + a.inFlight) || b.totDet - a.totDet
+    );
+    let html = rows
+      .map((r) => {
+        const isGlass = r.name.includes('玻璃') || /glass/i.test(r.name);
+        const pct = r.totDet > 0 ? Math.min(100, (r.resDet / r.totDet) * 100) : 100;
+        const infPart = r.inFlight > 0 ? ` <span class="warn">· ${r.inFlight}⟳</span>` : '';
+        return `<div class="gd-prim-row"><div class="gd-prim-head"><span>${r.name} <span class="dim">(${r.meshes}网)</span></span><span class="${isGlass ? 'purple' : 'cyan'}">细节 ${r.resDet}/${r.totDet} 页${infPart}</span></div><div class="gd-mat-bar"><div class="gd-mat-bar-fill${isGlass ? ' glass' : ''}" style="width:${Math.max(r.resDet > 0 ? 3 : 0, pct).toFixed(1)}%"></div></div></div>`;
+      })
+      .join('');
+    if (activePrims.length > 0) {
+      html += activePrims
+        .map(
+          ({ p, matName, primInFlight }) =>
+            `<div class="dl-item inflight"><span class="dl-name"><span class="dl-tag run">拉页</span>${matName} (${p.key})</span><span class="dl-meta">${p.residentCount}/${p.pageCount} 页 · ${primInFlight}在途</span></div>`
+        )
+        .join('');
+    }
+    return html;
+  }
+
   async function refreshHud() {
     if (hudInFlight) return;
     hudInFlight = true;
@@ -981,8 +1559,28 @@ async function main() {
       prevFrame = snap.frameSerial;
       prevTime = snap.timestamp;
 
+      const gs = snap.gpu?.naniteGeometryStream;
+      if (gs) {
+        if (gs.inFlightPages > 0) {
+          streamSawInFlight = true;
+          streamSettledMs = null;
+        } else if (streamSawInFlight && streamSettledMs === null && streamWatchStartMs > 0) {
+          streamSettledMs = Math.round(performance.now() - streamWatchStartMs);
+        }
+      }
+
+      const settleStr =
+        gs && gs.inFlightPages > 0
+          ? `流式拉取中 (${gs.inFlightPages}页)`
+          : streamSettledMs !== null
+            ? `流式收敛 ${streamSettledMs} ms`
+            : '就绪';
+      perfSummaryEl.textContent = `${fpsStr} FPS · 挂载 ${firstPaintMs} ms · ${settleStr}`;
+      perfSummaryEl.className = gs && gs.inFlightPages > 0 ? 'warn' : 'ok';
+
       const td = snap.gpu?.naniteTextures;
-      if (td) {
+      const pbrRef = getPrimaryPbrConfig();
+      if (td && hasAnyPbrAsset()) {
         const svtSrcLabels = {
           'bc7-bc5': 'SVT 虚拟纹理 × BC7+BC5 硬压缩',
           rgba8: 'SVT 虚拟纹理 × JPG/WebP RGBA8',
@@ -1006,8 +1604,8 @@ async function main() {
               : 'warn';
         const vramMb = td.gpuTextureBytes / 1048576;
         const poolKind = td.svt?.poolFormat === 'bc7-bc5' ? 'BC' : 'RGBA8';
-        const refWholeMb = td.svt?.poolFormat === 'bc7-bc5' ? cfg.wholeBc7Mb : cfg.wholeRgba8Mb;
-        const svtSavePct = Math.max(0, Math.round((1 - vramMb / refWholeMb) * 100));
+        const refWholeMb = td.svt?.poolFormat === 'bc7-bc5' ? pbrRef.wholeBc7Mb : pbrRef.wholeRgba8Mb;
+        const svtSavePct = refWholeMb > 0 ? Math.max(0, Math.round((1 - vramMb / refWholeMb) * 100)) : 0;
         const svtAllocSlots = td.svt?.poolSlotsAllocated ?? td.arrayLayers;
         const svtAtlasDim = td.svt?.poolAtlasDim ?? td.arrayDimension;
         const svtTailLabel = td.svt?.tailDimension ?? svtTailDim;
@@ -1081,7 +1679,7 @@ async function main() {
             } else if (m.residentDimension >= 4096) {
               stateHtml = '<span class="ok">4K 就绪</span>';
             }
-            return `<tr><td>${m.name.replace(cfg.stripPrefix, '')}</td><td>${reqLabel}</td><td><span class="${resClass}">${
+            return `<tr><td>${m.name.replace(pbrRef.stripPrefix, '')}</td><td>${reqLabel}</td><td><span class="${resClass}">${
               m.residentDimension
             }px</span> → ${m.targetDimension}px</td><td>${stateHtml}</td></tr>`;
           })
@@ -1091,6 +1689,7 @@ async function main() {
           lastMatRowsHtml = nextRowsHtml;
         }
       }
+
       const GVIS_LABELS = {
         lit: '正常 PBR',
         clusters: 'Clusters 簇',
@@ -1110,15 +1709,14 @@ async function main() {
       if (d) {
         drawStatsEl.textContent = `不透明 ${fmt.format(d.opaqueDrawnClusters)}簇/${fmt.format(
           d.opaqueDrawnTriangles
-        )}面 · 玻璃 ${fmt.format(d.glassDrawnTriangles)}面`;
+        )}面 · 玻璃 ${fmt.format(d.glassDrawnClusters ?? 0)}簇/${fmt.format(d.glassDrawnTriangles)}面`;
       }
-      const gs = snap.gpu?.naniteGeometryStream;
       if (gs && gs.streamingPrimitives > 0) {
         const dlPart = formatBytesCompact(gs.downloadedGeometryBytes);
         const totalPart = formatBytesCompact(gs.totalPageBytes);
         const inflightPart = gs.inFlightPages > 0 ? ` · 流式拉取 ${gs.inFlightPages}⟳` : '';
         const pausedPart = gs.streamPaused ? ' · 已暂停' : '';
-        geomStreamStatsEl.textContent = `常驻 ${gs.residentPages}/${gs.totalPages} 页 (${gs.maxLevels}级LOD · 根${gs.rootPages}) · 已下 ${dlPart}/${totalPart} · +${gs.pageLoads}/-${gs.pageEvictions}${inflightPart}${pausedPart}`;
+        geomStreamStatsEl.textContent = `${gs.streamingModels ?? currentModels.length}模 · 常驻 ${gs.residentPages}/${gs.totalPages} 页 (${gs.maxLevels}级 · 根${gs.rootPages}) · 已下 ${dlPart}/${totalPart} · +${gs.pageLoads}/-${gs.pageEvictions}${inflightPart}${pausedPart}`;
         geomStreamStatsEl.className = gs.inFlightPages > 0 || gs.streamPaused ? 'warn' : 'cyan';
       } else {
         geomStreamStatsEl.textContent = '单页全量常驻 (静态 glTF 簇)';
@@ -1155,22 +1753,24 @@ async function main() {
 
         const primHtml =
           gs.primitives.length === 0
-            ? '<div class="dl-empty">当前为单页全量 glTF 簇模式（切换到“多级 DAG 分页流式”可查看实时页表）</div>'
-            : gs.primitives
-                .map((p) => {
-                  const shortMat = p.materialName.replace(cfg.stripPrefix, '');
-                  let cells = '';
-                  for (let i = 0; i < p.pageStates.length; i++) {
-                    const st = p.pageStates[i];
-                    const pm = p.pageMeta[i];
-                    const tip = pm
-                      ? `${shortMat} (${p.key}) · Page #${pm.pageIndex} · LOD ${pm.lodMin}..${pm.lodMax} · ${pm.clusterCount}簇/${fmt.format(pm.triangleCount)}面 · ${formatBytesCompact(pm.byteLength)} · ${PAGE_STATE_LABEL[st] ?? ''}`
-                      : `Page #${i}`;
-                    cells += `<span class="gd-cell s${st}" title="${tip}"></span>`;
-                  }
-                  return `<div class="gd-prim-row"><div class="gd-prim-head"><span>${shortMat} <span class="dim">(${p.levelCount}级)</span></span><span class="cyan">${p.residentCount}/${p.pageCount} 页 · 根${fmt.format(p.rootTriangles)}→${fmt.format(p.sourceTriangles)}面</span></div><div class="gd-cells">${cells}</div></div>`;
-                })
-                .join('');
+            ? '<div class="dl-empty">当前为单页全量 glTF 簇模式（切换到“MZN v1 流式”可查看实时页表）</div>'
+            : gs.primitives.length > 32
+              ? buildAggregatedGeometryPrimHtml(gs.primitives, cfg.stripPrefix)
+              : gs.primitives
+                  .map((p) => {
+                    const shortMat = p.materialName.replace(cfg.stripPrefix, '');
+                    let cells = '';
+                    for (let i = 0; i < p.pageStates.length; i++) {
+                      const st = p.pageStates[i];
+                      const pm = p.pageMeta[i];
+                      const tip = pm
+                        ? `${shortMat} (${p.key}) · Page #${pm.pageIndex} · LOD ${pm.lodMin}..${pm.lodMax} · ${pm.clusterCount}簇/${fmt.format(pm.triangleCount)}面 · ${formatBytesCompact(pm.byteLength)} · ${PAGE_STATE_LABEL[st] ?? ''}`
+                        : `Page #${i}`;
+                      cells += `<span class="gd-cell s${st}" title="${tip}"></span>`;
+                    }
+                    return `<div class="gd-prim-row"><div class="gd-prim-head"><span>${shortMat} <span class="dim">(${p.levelCount}级)</span></span><span class="cyan">${p.residentCount}/${p.pageCount} 页 · 根${fmt.format(p.rootTriangles)}→${fmt.format(p.sourceTriangles)}面</span></div><div class="gd-cells">${cells}</div></div>`;
+                  })
+                  .join('');
         if (primHtml !== lastGdPrimHtml) {
           gdPrimListEl.innerHTML = primHtml;
           lastGdPrimHtml = primHtml;
@@ -1205,19 +1805,41 @@ async function main() {
   window.addEventListener('resize', () => {
     void viewer.resize(innerWidth, innerHeight, devicePixelRatio);
   });
-  window.addEventListener('beforeunload', () => clearInterval(timer));
+  window.addEventListener('beforeunload', () => {
+    stopMotion();
+    clearInterval(timer);
+  });
 
   await reloadModel({ clearCache: false });
 
   window.__nanitePbrDemo = {
     viewer,
-    model: currentModel,
+    model: currentModels[0] ?? null,
+    models: currentModels,
     firstPaintMs,
     setPose,
     switchAsset,
     setGeomMode,
     configureGeometry: applyGeometryDebug,
     reloadModel,
+    setSections: async (list) => {
+      selectedSections = new Set(list.filter((s) => CHINA_ZUN_SECTIONS.includes(s)));
+      if (selectedSections.size === 0) selectedSections = new Set(CHINA_ZUN_SECTIONS);
+      await reloadModel({ clearCache: false });
+    },
+    setCopies: async (n) => {
+      groupCopies = n === 2 || n === 4 ? n : 1;
+      await reloadModel({ clearCache: false });
+    },
+    toggleMultiOverlay: async (enabled) => {
+      multiGroupOverlay = Boolean(enabled);
+      if (!multiGroupOverlay && selectedAssets.size > 1) {
+        selectedAssets = new Set([asset]);
+        await reloadModel({ clearCache: false, clearMinimaps: true });
+      } else {
+        syncModeUi();
+      }
+    },
     configureSvt: (opts) => viewer.configureNaniteSvt(opts),
     inspect: () => viewer.inspect({ naniteDraws: true, naniteTextures: true }),
     inspectCache: () => viewer.scene.resourceCache.getStats(),

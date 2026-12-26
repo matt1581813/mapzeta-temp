@@ -23,6 +23,79 @@ const NTC_TEX_L3_BIAS: i32 = 552;
 const NTC_TEX_L3_SCALE: i32 = 556;
 const NTC_TEX_L3_WEIGHT: i32 = 560;
 
+const NTC_FLAG_READY: u32 = 1u;
+const NTC_FLAG_ACTIVE: u32 = 2u;
+const NTC_FLAG_DOUBLE_SIDED: u32 = 16u;
+const NTC_FLAG_ALPHA_MASK: u32 = 16384u;
+
+// 256 bytes per NTC material (256 shared slots = 64 KiB uniform buffer; weightRow packed in ntcMeta.w >> 16).
+struct NtcMaterialRecord {
+  // rgb: linear baseColorFactor, a: opacity
+  baseColorFactor: vec4f,
+  // x: roughnessFactor, y: metallicFactor, z: widthPx, w: heightPx
+  pbrFactors: vec4f,
+  // xy: uv scale, zw: uv offset
+  uvScaleOffset: vec4f,
+  // x: latentBaseLayer, y: latentLayerCount, z: numColorMips | (minColorMip << 8) | (cutoff << 16), w: flags | (weightRow << 16)
+  ntcMeta: vec4u,
+  // Mips 0..11 packed as:
+  // x: neuralMip (u32), y: bitcast<u32>(positionLod), z: bitcast<u32>(positionScale), w: width | (height << 16)
+  colorMips: array<vec4u, 12>,
+}
+
+struct NtcMaterialTable {
+  materials: array<NtcMaterialRecord, 256>,
+}
+
+struct NtcAnisoFootprint {
+  majorAxis: f32,
+  anisoFootprint: f32,
+  continuousLod: f32,
+  xDominant: bool,
+}
+
+fn ntcPcgHash(v: vec3u) -> vec3u {
+  var h = v * 1664525u + vec3u(1013904223u);
+  h.x += h.y * h.z;
+  h.y += h.z * h.x;
+  h.z += h.x * h.y;
+  h = h ^ (h >> vec3u(16u));
+  h.x += h.y * h.z;
+  h.y += h.z * h.x;
+  h.z += h.x * h.y;
+  return h;
+}
+
+fn ntcStochasticRng(pixelCoord: vec2u, frameSerial: u32) -> vec4f {
+  // Low-discrepancy R2 temporal offset combined with screen-space interleaved hash for clean TAA convergence.
+  let h = ntcPcgHash(vec3u(pixelCoord.x, pixelCoord.y, frameSerial & 1023u));
+  let h2 = ntcPcgHash(vec3u(h.x, h.y ^ 0x9e3779b9u, frameSerial & 1023u));
+  let inv = 1.0 / 16777216.0;
+  return vec4f(
+    f32(h.x & 0xffffffu) * inv,
+    f32(h.y & 0xffffffu) * inv,
+    f32(h.z & 0xffffffu) * inv,
+    f32(h2.x & 0xffffffu) * inv
+  );
+}
+
+// Compute 8:1 capped anisotropic Jacobian ellipse footprint and continuous mip LOD for stochastic neural sampling.
+fn ntcComputeAnisoFootprint(dUvDx: vec2f, dUvDy: vec2f, texDim: vec2f) -> NtcAnisoFootprint {
+  let gX = dUvDx * texDim;
+  let gY = dUvDy * texDim;
+  let a = dot(gX, gX);
+  let c = dot(gY, gY);
+  let bJac = dot(gX, gY);
+  let diff = a - c;
+  let disc = sqrt(max(diff * diff + 4.0 * bJac * bJac, 0.0));
+  let majorAxis = sqrt(max(0.5 * (a + c + disc), 0.0));
+  let det = abs(gX.x * gY.y - gX.y * gY.x);
+  let minorAxis = select(majorAxis, det / majorAxis, majorAxis > 1e-5);
+  let anisoFootprint = max(minorAxis, majorAxis * 0.125);
+  let continuousLod = max(0.0, log2(max(anisoFootprint, 1.0)));
+  return NtcAnisoFootprint(majorAxis, anisoFootprint, continuousLod, a >= c);
+}
+
 fn ntcPackInt8x4(v: vec4i) -> u32 {
   return (bitcast<u32>(v.x) & 0xffu) |
     ((bitcast<u32>(v.y) & 0xffu) << 8u) |

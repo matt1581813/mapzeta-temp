@@ -753,8 +753,9 @@ function _reconcileDirtyComponents(
         if (state.lastHasOutline || state.lastHasOutlineXray) {
           outlineDirty = true;
         }
+        const baseVis = binding.baseVisible !== false;
         if (
-          !state.effectiveVisible ||
+          state.effectiveVisible !== baseVis ||
           state.lastBlend !== binding.baseBlend ||
           state.lastAlphaZero !== !(binding.baseAlpha > 0) ||
           state.lastMixed ||
@@ -769,7 +770,7 @@ function _reconcileDirtyComponents(
         tile.compGpu.delete(compIdx);
         const handle = binding.getActiveInstance();
         if (handle !== undefined) {
-          host.scene.setInstanceVisible(handle, tileVis);
+          host.scene.setInstanceVisible(handle, tileVis && baseVis);
           host.scene.setInstanceStyleState(handle, {
             blend: binding.baseBlend,
             alphaZero: !(binding.baseAlpha > 0),
@@ -796,7 +797,7 @@ function _reconcileDirtyComponents(
         ownHeaderWordOffset: 0,
         ownMapLocalCount: 0,
         ownStyleEntries: new Map(),
-        effectiveVisible: true,
+        effectiveVisible: binding.baseVisible !== false,
         needsGlass: false,
         usesOwnMap: false,
         lastBlend: binding.baseBlend,
@@ -968,7 +969,9 @@ function _reconcileDirtyComponents(
       }
     }
 
-    const effectiveVisible = !componentDestroyed && (instStyle.show !== false || anyFeatureVisible);
+    const defaultShow = binding.baseVisible !== false;
+    const instShown = instStyle.show === undefined ? defaultShow : instStyle.show !== false;
+    const effectiveVisible = !componentDestroyed && (instShown || anyFeatureVisible);
     const mixedTranslucent =
       hasFeatureOverride &&
       ((!instBlend && anyFeatureGlass) ||

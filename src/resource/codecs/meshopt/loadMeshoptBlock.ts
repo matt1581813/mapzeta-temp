@@ -1,8 +1,7 @@
 import { MeshoptDecoder } from './meshopt_decoder.mjs';
 import { decodeBoundedGzip } from './boundedGunzip.js';
 import { runWorkerCpu } from '../../scheduler/workerCpuBudget.js';
-import type { NativeRootRequest } from '../../../shared/nanite/NativeRoot.js';
-import type { NativeDetailRequest } from '../../../shared/nanite/NativeGeometry.js';
+import type { ResourceBlockRequest, ResourceByteRange } from '../../../shared/data/ResourceBlock.js';
 
 /** Bounded HTTP/Range,meshopt and integrity boundary shared by native pages and ordinary geometry.
  * Legacy native-root error wording is retained for existing consumers.
@@ -14,10 +13,10 @@ import type { NativeDetailRequest } from '../../../shared/nanite/NativeGeometry.
  * @throws Actual transport,codec,integrity or cancellation failure.
  */
 export async function loadMeshoptBlock(
-  request: NativeRootRequest,
+  request: ResourceBlockRequest,
   signal: AbortSignal,
   encoding: { readonly mode: 'vertex' | 'indexSequence'; readonly stride: 4 | 12 },
-  range?: NativeDetailRequest
+  range?: ResourceByteRange
 ): Promise<ArrayBuffer> {
   const encoded = await readNativeEncodedBytes(request, signal, range);
   return _decodeMeshopt(encoded, request, signal, encoding, range?.paddedByteLength ?? request.byteLength);
@@ -25,7 +24,7 @@ export async function loadMeshoptBlock(
 
 /** CPU-only metadata framing: existing meshopt blocks and compact-layout gzip blocks share the same Range/hash contract. */
 export async function loadMeshoptGpuMetadataBlock(
-  request: NativeRootRequest,
+  request: ResourceBlockRequest,
   signal: AbortSignal,
   range: ByteRange
 ): Promise<ArrayBuffer> {
@@ -36,7 +35,7 @@ export async function loadMeshoptGpuMetadataBlock(
 /** Decode and validate one admitted metadata range, whether it arrived alone or in a paired read. */
 export async function decodeMeshoptGpuMetadataBlock(
   encoded: Uint8Array<ArrayBuffer>,
-  request: NativeRootRequest,
+  request: ResourceBlockRequest,
   signal: AbortSignal
 ): Promise<ArrayBuffer> {
   if (encoded[0] !== 0x1f || encoded[1] !== 0x8b) {
@@ -98,7 +97,7 @@ export async function decodeMeshoptGpuMetadataBlock(
 /** @private Decode only a bounded admitted representation; metadata and geometry share the original integrity semantics. */
 async function _decodeMeshopt(
   encoded: Uint8Array<ArrayBuffer>,
-  request: NativeRootRequest,
+  request: ResourceBlockRequest,
   signal: AbortSignal,
   encoding: { readonly mode: 'vertex' | 'indexSequence'; readonly stride: 4 | 12 },
   paddedByteLength: number
@@ -121,11 +120,11 @@ async function _decodeMeshopt(
   return bytes.byteLength === decoded.byteLength ? decoded.buffer : bytes.slice().buffer;
 }
 
-type ByteRange = Pick<NativeDetailRequest, 'storedByteOffset' | 'storedByteLength' | 'containerByteLength'>;
+type ByteRange = Pick<ResourceByteRange, 'storedByteOffset' | 'storedByteLength' | 'containerByteLength'>;
 
 /** Fetch/hash the new profile's encoded GPU body in Resource; no meshopt decode occurs here. */
 export async function loadEncodedMeshoptBlock(
-  request: NativeRootRequest,
+  request: ResourceBlockRequest,
   signal: AbortSignal,
   range: ByteRange
 ): Promise<ArrayBuffer> {
@@ -135,7 +134,7 @@ export async function loadEncodedMeshoptBlock(
 
 /** Original bounded HTTP/Range body boundary, shared without changing its legacy error semantics. */
 export async function readNativeEncodedBytes(
-  request: Pick<NativeRootRequest, 'url' | 'storedByteLength'>,
+  request: Pick<ResourceBlockRequest, 'url' | 'storedByteLength'>,
   signal: AbortSignal,
   range?: ByteRange
 ): Promise<Uint8Array<ArrayBuffer>> {

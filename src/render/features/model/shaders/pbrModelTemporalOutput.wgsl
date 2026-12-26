@@ -1,15 +1,44 @@
-// Shared temporal motion & surface output for ordinary PBR glTF forward variants.
+// Shared fragment input, TBN normal helpers, and temporal motion/surface output for ordinary PBR glTF forward variants.
+// Prepended after pbrModelCommon.wgsl (which defines drawU, viewU, and PBR_FLAG_*).
 // Aligns with temporalSurfaceFragment.wgsl & temporalResolve.wgsl:
 //   - motion = clamp(previousUnjitteredUv - currentUnjitteredUv, -2, 2)
 //   - surface = vec2f(rawDepth, previousDepth) or vec2f(rawDepth, -1.0) when invalid/dirty.
 
-const PBR_FLAG_PREV_VALID: u32 = 64u;
-const PBR_FLAG_STATIONARY: u32 = 128u;
+struct PbrFragInput {
+  @builtin(position) clipPosition: vec4f,
+  @builtin(front_facing) frontFacing: bool,
+  @location(0) uv: vec2f,
+  @location(1) worldNormal: vec3f,
+  @location(2) worldTangent: vec4f,
+  @location(3) relEyePos: vec3f,
+  @location(4) currClip: vec4f,
+  @location(5) prevClip: vec4f,
+}
 
 struct PbrTemporalOutput {
   @location(0) color: vec4f,
   @location(1) motion: vec2f,
   @location(2) surface: vec2f,
+}
+
+fn pbrModelGeoNormal(input: PbrFragInput, doubleSided: bool) -> vec3f {
+  let nLen = length(input.worldNormal);
+  var geoN = select(vec3f(0.0, 0.0, 1.0), input.worldNormal / nLen, nLen > 1e-6);
+  if (doubleSided && !input.frontFacing) {
+    geoN = -geoN;
+  }
+  return geoN;
+}
+
+fn pbrModelApplyTangentNormal(geoN: vec3f, worldTangent: vec4f, tsN: vec3f) -> vec3f {
+  let rawT = worldTangent.xyz - geoN * dot(geoN, worldTangent.xyz);
+  let tLen = length(rawT);
+  if (tLen <= 1e-5) {
+    return geoN;
+  }
+  let tVec = rawT / tLen;
+  let bVec = cross(geoN, tVec) * worldTangent.w;
+  return normalize(tVec * tsN.x + bVec * tsN.y + geoN * tsN.z);
 }
 
 fn pbrModelBuildTemporalOutput(

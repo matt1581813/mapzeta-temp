@@ -1,34 +1,7 @@
 // Ordinary glTF PBR fragment shader backed by GPU On-Demand JPEG MCU Block-Cache (`jpeg_textures`).
-// Prepended with gpu/shaderLibrary/pbrLighting.wgsl + gpu/shaderLibrary/jpegBlockSample.wgsl.
+// Prepended with pbrModelCommon.wgsl, pbrModelTemporalOutput.wgsl, gpu/shaderLibrary/pbrLighting.wgsl,
+// and gpu/shaderLibrary/jpegBlockSample.wgsl.
 // Uses only 3 storage bindings in fragment stage (WebGPU 1.0 Core compliant).
-
-struct PbrModelDrawUniforms {
-  anchorHigh: vec4f,
-  anchorLow: vec4f,
-  mvp: mat4x4f,
-  prevAnchorHigh: vec4f,
-  prevAnchorLow: vec4f,
-  prevMvp: mat4x4f,
-  normalMat0: vec4f,
-  normalMat1: vec4f,
-  normalMat2: vec4f,
-  baseColorFactor: vec4f,
-  pbrFactors: vec4f,
-  materialMeta: vec4u, // x: flags, y: unused, z: jpegTexId, w: frameSerial
-}
-
-struct PbrModelViewUniforms {
-  relativeViewProjection: mat4x4f,
-  cameraHigh: vec4f,
-  cameraLow: vec4f,
-  prevRelativeViewProjection: mat4x4f,
-  prevCameraHigh: vec4f,
-  prevCameraLow: vec4f,
-  jitterParams: vec4f,
-}
-
-@group(0) @binding(0) var<uniform> drawU: PbrModelDrawUniforms;
-@group(1) @binding(0) var<uniform> viewU: PbrModelViewUniforms;
 
 @group(2) @binding(0) var<uniform> jpegCfg: JpegSampleAtlasParams;
 @group(2) @binding(1) var<storage, read> jpegSrcMeta: array<u32>;
@@ -36,19 +9,6 @@ struct PbrModelViewUniforms {
 @group(2) @binding(3) var<storage, read_write> jpegAtomics: array<atomic<u32>>;
 @group(2) @binding(4) var jpegAtlasTex: texture_2d_array<f32>;
 @group(2) @binding(5) var jpegAtlasSampler: sampler;
-
-const PBR_FLAG_DOUBLE_SIDED: u32 = 32u;
-
-struct PbrFragInput {
-  @builtin(position) clipPosition: vec4f,
-  @builtin(front_facing) frontFacing: bool,
-  @location(0) uv: vec2f,
-  @location(1) worldNormal: vec3f,
-  @location(2) worldTangent: vec4f,
-  @location(3) relEyePos: vec3f,
-  @location(4) currClip: vec4f,
-  @location(5) prevClip: vec4f,
-}
 
 fn sampleJpegTextureOnDemand(texId: u32, rawUv: vec2f, dUvDx: vec2f, dUvDy: vec2f) -> vec3f {
   if (texId >= jpegCfg.texCount) {
@@ -115,11 +75,7 @@ fn evalJpegBlockPbrColor(input: PbrFragInput) -> vec4f {
   let albedoTex = sampleJpegTextureOnDemand(drawU.materialMeta.z, input.uv, dUvDx, dUvDy);
   let albedo = drawU.baseColorFactor.rgb * albedoTex;
 
-  let nLen = length(input.worldNormal);
-  var geoN = select(vec3f(0.0, 0.0, 1.0), input.worldNormal / nLen, nLen > 1e-6);
-  if ((drawU.materialMeta.x & PBR_FLAG_DOUBLE_SIDED) != 0u && !input.frontFacing) {
-    geoN = -geoN;
-  }
+  let geoN = pbrModelGeoNormal(input, (drawU.materialMeta.x & PBR_FLAG_DOUBLE_SIDED) != 0u);
   let rough = nanitePbrSpecularAaRoughness(clamp(drawU.pbrFactors.x, 0.12, 1.0), dpdx(geoN), dpdy(geoN), 0.0, 0.0);
   let metal = clamp(drawU.pbrFactors.y, 0.0, 1.0);
   let viewLen = length(input.relEyePos);

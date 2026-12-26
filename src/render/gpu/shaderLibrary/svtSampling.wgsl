@@ -1,4 +1,4 @@
-// Shared Streaming Virtual Texture (SVT) WGSL math library (reused by both ordinary glTF & Nanite).
+// Shared Streaming Virtual Texture (SVT) WGSL ABI and math library (reused by both ordinary glTF & Nanite).
 // Supports unified 8K (64x64, ptMip 0) and 4K (32x32, ptMip 1) virtual page tables in one 64x64x6 mip pyramid
 // covering 8K / 4K / 2K / 1K / 512 / 256 with configurable resident tail (256px default, 128px for dense multi-texture scenes).
 // Implements UE 5.9 VirtualTextureCommon.ush MipLevelAniso2D, InterleavedGradientNoise stochastic mip
@@ -13,12 +13,36 @@ const SVT_LIB_FB_STRIDE: u32 = 5604u;
 const SVT_LIB_FB_VIS_OFF: u32 = 5460u;
 const SVT_LIB_FB_HIST_OFF: u32 = 5588u;
 
+struct SvtMaterialRecord {
+  baseColorFactor: vec4f,
+  pbrFactors: vec4f,
+  uvScaleOffset: vec4f,
+  // x: tailLayer, y: svtMatIndex, z: flags (bit0=ready, bit1=hasSvt, bit3=bc5, bit4=doubleSided, ...), w: virtualDim
+  svtMeta: vec4u,
+}
+
+struct SvtUniforms {
+  // x: heatmapOverlay (0/1) | (freshFlag << 1), y: frameSerial, z: activeMatCount, w: maxPtMip (4=512 w/ 256 tail, 5=256 w/ 128 tail)
+  debugFlags: vec4u,
+  // x: vtMipBias (UE GlobalVirtualTextureMipBias >=0.0), y: atlasDim (3264), z: virtualDim (8192), w: maxAnisoLog2 (2.0 = 4x)
+  vtParams: vec4f,
+  materials: array<SvtMaterialRecord, 256>,
+}
+
 struct SvtPhysCoords {
   physUv: vec2f,
   pDx: vec2f,
   pDy: vec2f,
   resPtMip: u32,
   borderDist: f32,
+}
+
+struct SvtFeedbackWritePlan {
+  visWordIdx: u32,
+  visMask: u32,
+  histWordIdx: u32,
+  tileWordIdx: u32,
+  hasTile: bool,
 }
 
 // UE 5.9 exact anisotropic mip selector with maxAnisoLog2 (2.0 = 4x, safe within 4px wrapped border).
@@ -58,6 +82,50 @@ fn svtLibFbBaseForPtMip(ptMip: u32) -> u32 {
     return 5440u;
   }
   return 5456u;
+}
+
+// Compute the 3 atomic write indices (64x64 visibility bit, texel-density histogram bin, and desired tile counter)
+// purely by value so callers with different @group/@binding layouts can execute the atomics on their own buffer.
+fn svtLibPlanFeedbackWrite(
+  svtIdx: u32,
+  uvWrap: vec2f,
+  computedLevel8k: f32,
+  vtMipBias: f32,
+  minPtMip: u32,
+  maxPtMip: u32
+) -> SvtFeedbackWritePlan {
+  let fbBase = svtIdx * SVT_LIB_FB_STRIDE;
+  let vx = min(u32(uvWrap.x * 64.0), 63u);
+  let vy = min(u32(uvWrap.y * 64.0), 63u);
+  let cellIdx = vy * 64u + vx;
+  let visWordIdx = fbBase + SVT_LIB_FB_VIS_OFF + (cellIdx >> 5u);
+  let visMask = 1u << (cellIdx & 31u);
+
+  let effRho = exp2(computedLevel8k);
+  let reqTexels = clamp(8192.0 / max(effRho, 1e-4), 64.0, 16384.0);
+  let histBin = u32(clamp(floor((log2(reqTexels) - 6.0) * 2.0), 0.0, 15.0));
+  let histWordIdx = fbBase + SVT_LIB_FB_HIST_OFF + histBin;
+
+  let baseLod8k = max(f32(minPtMip), computedLevel8k + vtMipBias);
+  let desiredPtMip = u32(clamp(floor(baseLod8k + 0.5), f32(minPtMip), 10.0));
+  let hasTile = desiredPtMip <= maxPtMip;
+  let safeMip = min(desiredPtMip, 5u);
+  let g = 64u >> safeMip;
+  let tx = min(u32(uvWrap.x * f32(g)), g - 1u);
+  let ty = min(u32(uvWrap.y * f32(g)), g - 1u);
+  let tileWordIdx = select(0u, fbBase + svtLibFbBaseForPtMip(safeMip) + ty * g + tx, hasTile);
+  return SvtFeedbackWritePlan(visWordIdx, visMask, histWordIdx, tileWordIdx, hasTile);
+}
+
+// Decode tangent-space normal from either BC5 (RG reconstructed Z) or RGBA8 normal texture sample.
+fn svtLibDecodeNormal(norS: vec4f, isBc5: bool, normalScale: f32) -> vec3f {
+  if (isBc5) {
+    let xy = (norS.rg * 2.0 - vec2f(1.0)) * normalScale;
+    let z = sqrt(max(1.0 - dot(xy, xy), 0.0));
+    return normalize(vec3f(xy, max(z, 1e-4)));
+  }
+  let rawN = norS.rgb * 2.0 - vec3f(1.0);
+  return normalize(vec3f(rawN.xy * normalScale, max(rawN.z, 1e-4)));
 }
 
 // Translate a resident 32-bit page table entry into clamped physical atlas UV & gradients inside the 4px border.

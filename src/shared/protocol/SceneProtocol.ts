@@ -9,7 +9,6 @@ import {
 } from './WeatherProtocol.js';
 import type { WeatherSnapshot } from '../weather/WeatherTypes.js';
 import { readAssetLoaderSlots, type AssetLoaderGroup } from '../assets/AssetLoaderOptions.js';
-import { NATIVE_STREAMING_GEOMETRY_MAX_BYTES } from '../nanite/NativeProfileLimits.js';
 import type {
   NaniteGeometryDebugOptions,
   NaniteGeometryStreamDiagnostics,
@@ -167,8 +166,6 @@ export type SceneOperation =
       readonly resourceEnvironment?: ResourceEnvironmentOptions;
       readonly workerTaskModules?: readonly WorkerTaskModuleRegistration[];
       readonly renderLoop?: RenderLoopConfiguration;
-      readonly naniteInitialGeometryBytes?: number;
-      readonly naniteIndicesPerVertex?: 2 | 3;
       readonly clock?: ClockConfiguration;
       readonly camera?: CameraConfiguration;
       readonly globe?: GlobeConfiguration | undefined;
@@ -479,12 +476,6 @@ export function readSceneMessage(value: unknown): SceneMessage {
       readSurfaceConfiguration(record.surface);
       if (record.workerTaskModules !== undefined) {
         readWorkerTaskModules(record.workerTaskModules);
-      }
-      if (record.naniteInitialGeometryBytes !== undefined) {
-        readNaniteInitialGeometryBytes(record.naniteInitialGeometryBytes);
-      }
-      if (record.naniteIndicesPerVertex !== undefined) {
-        readNaniteIndicesPerVertex(record.naniteIndicesPerVertex);
       }
       if (record.renderLoop !== undefined) {
         readRenderLoopConfiguration(record.renderLoop);
@@ -1220,19 +1211,4 @@ function _readPositiveInteger(value: unknown, name: string): number {
     throw new RangeError(`${name} must be a positive safe integer`);
   }
   return value;
-}
-
-export function readNaniteIndicesPerVertex(value: unknown): 2 | 3 {
-  if (value !== 2 && value !== 3) {
-    throw new RangeError('naniteIndicesPerVertex must be 2 or 3.');
-  }
-  return value;
-}
-
-export function readNaniteInitialGeometryBytes(value: unknown): number {
-  const bytes = _readPositiveInteger(value, 'naniteInitialGeometryBytes');
-  if (bytes > NATIVE_STREAMING_GEOMETRY_MAX_BYTES) {
-    throw new RangeError('Nanite initial capacity exceeds the geometry budget.');
-  }
-  return bytes;
 }

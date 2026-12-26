@@ -26,6 +26,11 @@ async function ensureZstdDecoder(): Promise<ZSTDDecoder> {
   return decoderInitPromise;
 }
 
+/** Pre-initialize the Zstd WASM decoder singleton without blocking callers. */
+export async function warmZstdDecoder(): Promise<void> {
+  await ensureZstdDecoder();
+}
+
 /**
  * Decode a Zstandard frame with strict memory bounds (supports both known-size and streaming frames).
  * Used uniformly by DDS Zstd supercompression (`.dds.zst`) and KTX2 Zstd supercompression.

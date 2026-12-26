@@ -458,6 +458,7 @@ export interface CompactTexturedClusterInput {
   readonly positions: Float32Array;
   readonly normals: Float32Array;
   readonly uvs?: Float32Array | undefined;
+  readonly uvSets?: readonly Float32Array[] | undefined;
   readonly indices: Uint16Array | Uint32Array;
   readonly normBits?: number;
 }
@@ -488,14 +489,30 @@ export function packCompactTexturedCluster(input: CompactTexturedClusterInput): 
   if (!Number.isInteger(normBits) || normBits < 0 || normBits > NANITE_MAX_NORMAL_BITS) {
     throw new RangeError(`Compact cluster normBits (${normBits}) must be in 0..${NANITE_MAX_NORMAL_BITS}.`);
   }
-  const hasUv = input.uvs !== undefined && input.uvs.length >= vertexCount * 2;
+  const resolvedUvSets: Float32Array[] = [];
+  if (input.uvSets !== undefined && input.uvSets.length > 0) {
+    const count = Math.min(NANITE_MAX_UV_SETS, input.uvSets.length);
+    for (let s = 0; s < count; s++) {
+      const uv = input.uvSets[s];
+      if (uv !== undefined && uv.length >= vertexCount * 2) {
+        resolvedUvSets.push(uv);
+      } else {
+        resolvedUvSets.push(new Float32Array(vertexCount * 2));
+      }
+    }
+  } else if (input.uvs !== undefined && input.uvs.length >= vertexCount * 2) {
+    resolvedUvSets.push(input.uvs);
+  }
+  const uvSetCount = resolvedUvSets.length;
+  const hasUv = uvSetCount > 0;
   const posWords = vertexCount * 3;
   const normalWordOffset = NANITE_CLUSTER_HEADER_WORDS + posWords;
   const normWords = Math.ceil((vertexCount * normBits * 2) / 32);
   const stripWordOffset = normalWordOffset + normWords;
   const triWords = triangleCount;
   const uvWordOffset = hasUv ? stripWordOffset + triWords : 0;
-  const uvWords = hasUv ? 4 + vertexCount : 0;
+  const uvSetStride = 4 + vertexCount;
+  const uvWords = hasUv ? uvSetCount * uvSetStride : 0;
   const totalWords = stripWordOffset + triWords + uvWords;
   if (totalWords > NANITE_CHUNK_WORDS) {
     throw new RangeError(`Compact cluster (${totalWords} words) exceeds 16 KiB chunk capacity.`);
@@ -510,7 +527,7 @@ export function packCompactTexturedCluster(input: CompactTexturedClusterInput): 
   const flags =
     NANITE_CLUSTER_FLAG_F32_POS | NANITE_CLUSTER_FLAG_RAW_TRIS | (hasUv ? NANITE_CLUSTER_FLAG_HAS_UV0 : 0);
 
-  words[0] = packClusterHeaderWord0(vertexCount, triangleCount, flags, normBits);
+  words[0] = packClusterHeaderWord0(vertexCount, triangleCount, flags, normBits, uvSetCount);
   words[1] = 0;
   words[2] = 0;
   words[3] = 0;
@@ -574,41 +591,44 @@ export function packCompactTexturedCluster(input: CompactTexturedClusterInput): 
   }
 
   if (hasUv) {
-    const uvs = input.uvs!;
-    let minU = Infinity;
-    let minV = Infinity;
-    let maxU = -Infinity;
-    let maxV = -Infinity;
-    for (let v = 0; v < vertexCount; v++) {
-      const u = uvs[v * 2]!;
-      const vv = uvs[v * 2 + 1]!;
-      if (u < minU) {
-        minU = u;
+    for (let s = 0; s < uvSetCount; s++) {
+      const uvs = resolvedUvSets[s]!;
+      const uvBase = uvWordOffset + s * uvSetStride;
+      let minU = Infinity;
+      let minV = Infinity;
+      let maxU = -Infinity;
+      let maxV = -Infinity;
+      for (let v = 0; v < vertexCount; v++) {
+        const u = uvs[v * 2]!;
+        const vv = uvs[v * 2 + 1]!;
+        if (u < minU) {
+          minU = u;
+        }
+        if (vv < minV) {
+          minV = vv;
+        }
+        if (u > maxU) {
+          maxU = u;
+        }
+        if (vv > maxV) {
+          maxV = vv;
+        }
       }
-      if (vv < minV) {
-        minV = vv;
+      const spanU = maxU - minU;
+      const spanV = maxV - minV;
+      const scaleU = spanU > 1e-9 ? spanU / 65535 : 0;
+      const scaleV = spanV > 1e-9 ? spanV / 65535 : 0;
+      const invSpanU = spanU > 1e-9 ? 65535 / spanU : 0;
+      const invSpanV = spanV > 1e-9 ? 65535 / spanV : 0;
+      floats[uvBase] = minU;
+      floats[uvBase + 1] = minV;
+      floats[uvBase + 2] = scaleU;
+      floats[uvBase + 3] = scaleV;
+      for (let v = 0; v < vertexCount; v++) {
+        const qu = Math.min(65535, Math.max(0, Math.round((uvs[v * 2]! - minU) * invSpanU)));
+        const qv = Math.min(65535, Math.max(0, Math.round((uvs[v * 2 + 1]! - minV) * invSpanV)));
+        words[uvBase + 4 + v] = (qu | (qv << 16)) >>> 0;
       }
-      if (u > maxU) {
-        maxU = u;
-      }
-      if (vv > maxV) {
-        maxV = vv;
-      }
-    }
-    const spanU = maxU - minU;
-    const spanV = maxV - minV;
-    const scaleU = spanU > 1e-9 ? spanU / 65535 : 0;
-    const scaleV = spanV > 1e-9 ? spanV / 65535 : 0;
-    const invSpanU = spanU > 1e-9 ? 65535 / spanU : 0;
-    const invSpanV = spanV > 1e-9 ? 65535 / spanV : 0;
-    floats[uvWordOffset] = minU;
-    floats[uvWordOffset + 1] = minV;
-    floats[uvWordOffset + 2] = scaleU;
-    floats[uvWordOffset + 3] = scaleV;
-    for (let v = 0; v < vertexCount; v++) {
-      const qu = Math.min(65535, Math.max(0, Math.round((uvs[v * 2]! - minU) * invSpanU)));
-      const qv = Math.min(65535, Math.max(0, Math.round((uvs[v * 2 + 1]! - minV) * invSpanV)));
-      words[uvWordOffset + 4 + v] = (qu | (qv << 16)) >>> 0;
     }
   }
 
@@ -719,116 +739,4 @@ export function unpackBitOctNormal(
   return decodeOctNormal(qx, qy, normBits);
 }
 
-function stripBitMask(value: number, index: number): number {
-  return -((value >>> (index & 31)) & 1);
-}
-
-function stripIndexBitsCpu(words: Uint32Array, indexBaseWord: number, offset: number): number {
-  const wordIdx = indexBaseWord + (offset >> 5);
-  const shift = offset & 31;
-  const lo = words[wordIdx]! >>> 0;
-  if (shift === 0) {
-    return lo;
-  }
-  const hi = words[wordIdx + 1]! >>> 0;
-  return ((lo >>> shift) | (hi << (32 - shift))) >>> 0;
-}
-
-/**
- * Decode one triangle from a UE5.9 native compressed triangle strip stored in `chunkBank`.
- * Ported from Epic Games UE5.9 NaniteTranscode.usf (commit 726c6b8ecaf688541ecab4dac2c4829a86afec84).
- * Copyright Epic Games, Inc. All Rights Reserved.
- */
-export function decodeStripTriangleCpu(
-  words: Uint32Array,
-  stripBaseWord: number,
-  triCount: number,
-  triangle: number
-): [number, number, number] {
-  const dwords = Math.ceil(triCount / 32);
-  const indexBaseWord = stripBaseWord + 2 + dwords * 3;
-  const refPrefixes = words[stripBaseWord]! >>> 0;
-  const newPrefixes = words[stripBaseWord + 1]! >>> 0;
-  const dword = triangle >>> 5;
-  const b = triangle & 31;
-  const maskBase = stripBaseWord + 2 + dword * 3;
-  const s = words[maskBase]! >>> 0;
-  const l = words[maskBase + 1]! >>> 0;
-  const w = words[maskBase + 2]! >>> 0;
-  const sl = (s & l) >>> 0;
-  const heads = ((sl | ~s) & w) >>> 0;
-  const before = b === 0 ? 0 : ((1 << b) - 1) >>> 0;
-  let refBefore = 0;
-  let newBefore = 0;
-  if (dword !== 0) {
-    refBefore = (refPrefixes >>> ((dword - 1) * 10)) & 1023;
-    newBefore = (newPrefixes >>> ((dword - 1) * 10)) & 1023;
-  }
-  const refs = refBefore + popcount32(sl & before) * 2 + popcount32(w & before);
-  const news = newBefore + popcount32(s & before) * 2 + b - (refs - refBefore);
-  const start = stripBitMask(s, b);
-  const left = stripBitMask(l, b);
-  const reference = stripBitMask(w, b);
-  const previous = (news - 1) >>> 0;
-  let data = stripIndexBitsCpu(words, indexBaseWord, (refs + ~start) * 5);
-  let rx = 0;
-  let ry = 0;
-  let rz = 0;
-
-  if (start !== 0) {
-    const minus = (left << 1) + reference;
-    let next = news;
-    if (minus <= -1) {
-      rx = (previous - (data & 31)) >>> 0;
-      data >>>= 5;
-    } else {
-      rx = next;
-      next = (next + 1) >>> 0;
-    }
-    if (minus <= -2) {
-      ry = (previous - (data & 31)) >>> 0;
-      data >>>= 5;
-    } else {
-      ry = next;
-      next = (next + 1) >>> 0;
-    }
-    if (minus <= -3) {
-      rz = (previous - (data & 31)) >>> 0;
-    } else {
-      rz = next;
-    }
-  } else {
-    const prev = b - 1;
-    const prevStart = stripBitMask(s, prev);
-    const prevHead = stripBitMask(heads, prev);
-    const prevNew = prevStart & (3 - ((((l >>> prev) & 1) * 2) | ((w >>> prev) & 1)));
-    ry = (previous + (prevHead & (prevNew - (data & 31)))) >>> 0;
-    rz = (news + (reference & (-1 - ((data >>> 5) & 31)))) >>> 0;
-    const search = (s | (l ^ (left >>> 0))) & before;
-    const found = 31 - Math.clz32(search >>> 0);
-    const foundStart = stripBitMask(s, found);
-    const foundBefore = found === 0 ? 0 : ((1 << found) - 1) >>> 0;
-    const foundRefs = refBefore + popcount32(sl & foundBefore) * 2 + popcount32(w & foundBefore);
-    const foundNews = newBefore + popcount32(s & foundBefore) * 2 + found - (foundRefs - refBefore);
-    const foundCount = ((l >>> found) & 1) * 2 + ((w >>> found) & 1);
-    const readOffset = foundStart !== 0 ? left : 1;
-    const foundIndex =
-      (foundNews - 1 - (stripIndexBitsCpu(words, indexBaseWord, (foundRefs - readOffset) * 5) & 31)) >>> 0;
-    const condition = foundStart !== 0 ? foundCount >= 1 - left : stripBitMask(heads, found - 1) !== 0;
-    const foundNew = foundNews + (foundStart !== 0 ? left & (foundCount === 0 ? 1 : 0) : -1);
-    rx = condition ? foundIndex : foundNew >>> 0;
-    if (left !== 0) {
-      const tmp = ry;
-      ry = rz;
-      rz = tmp;
-    }
-  }
-
-  if (ry < Math.min(rx, rz)) {
-    return [ry, rz, rx];
-  }
-  if (rz < Math.min(rx, ry)) {
-    return [rz, rx, ry];
-  }
-  return [rx, ry, rz];
-}
+export { decodeStripTriangleCpu } from '../../../../shared/nanite/MznFormat.js';
