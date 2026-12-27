@@ -17,7 +17,7 @@ import type { CloudFieldGenerationMeta } from './CloudFieldCache.js';
 
 export const CLOUD_UNIFORM_FLOATS = 112;
 export const CLOUD_UNIFORM_BYTES = CLOUD_UNIFORM_FLOATS * 4;
-export const CLOUD_SCENE_UNIFORM_FLOATS = 56;
+export const CLOUD_SCENE_UNIFORM_FLOATS = 60;
 export const CLOUD_SCENE_UNIFORM_BYTES = CLOUD_SCENE_UNIFORM_FLOATS * 4;
 const TELEPORT_CUT_METRES = 50_000;
 const SCENE_RADIANCE_DIVISOR = 65536.0;
@@ -252,9 +252,7 @@ export class CloudFrameCoordinates {
     const gz = posWC.z / (radZ * radZ);
     const gLen = Math.hypot(gx, gy, gz);
     const up: readonly [number, number, number] =
-      gLen > 0
-        ? [gx / gLen, gy / gLen, gz / gLen]
-        : (atmosphereView.up as readonly [number, number, number]);
+      gLen > 0 ? [gx / gLen, gy / gLen, gz / gLen] : (atmosphereView.up as readonly [number, number, number]);
     this._up[0] = up[0];
     this._up[1] = up[1];
     this._up[2] = up[2];
@@ -267,12 +265,32 @@ export class CloudFrameCoordinates {
     let anchorNorthM = this._committedAnchorNorthM;
     let dEastCamM = 0;
     let dNorthCamM = 0;
+    let jumpM = Infinity;
 
     if (this._hasCommitted) {
       const dx = posWC.x - this._committedPosWC[0]!;
       const dy = posWC.y - this._committedPosWC[1]!;
       const dz = posWC.z - this._committedPosWC[2]!;
-      const jumpM = Math.hypot(dx, dy, dz);
+      jumpM = Math.hypot(dx, dy, dz);
+      // Scripted flythroughs invoke `camera.setView` (`invalidate('camera-cut')`) on small continuous
+      // steps (`16 m / 0.35 deg`): preserve reprojected cloud history when displacement <= 450 m and
+      // angular step < ~14 deg (`fwdDot >= 0.970`), while still cutting cleanly on whip-snaps (`05`, `08`) and teleports.
+      if (cut && this._cutReason === 'camera-cut' && jumpM <= 450) {
+        const fwdDot =
+          this._curForward[0]! * this._committedForward[0]! +
+          this._curForward[1]! * this._committedForward[1]! +
+          this._curForward[2]! * this._committedForward[2]!;
+        const upDot =
+          this._curUp[0]! * this._committedUp[0]! +
+          this._curUp[1]! * this._committedUp[1]! +
+          this._curUp[2]! * this._committedUp[2]!;
+        const fovSame =
+          Math.abs(tanHalfFovX - this._committedRight[3]!) < 1e-4 &&
+          Math.abs(tanHalfFovY - this._committedUp[3]!) < 1e-4;
+        if (fwdDot >= 0.97 && upDot >= 0.97 && fovSame) {
+          cut = false;
+        }
+      }
       if (jumpM > TELEPORT_CUT_METRES) {
         cut = true;
         this._cutReason = 'teleport';
@@ -327,15 +345,12 @@ export class CloudFrameCoordinates {
     const sunY = sy / sLen;
     const sunZ = sz / sLen;
     const sunMu = sunX * up[0] + sunY * up[1] + sunZ * up[2];
-    const effectiveSunLux =
-      sunMu < -0.18 && light.moonIlluminanceLux > 0 ? 0 : light.illuminanceLux;
+    const effectiveSunLux = sunMu < -0.18 && light.moonIlluminanceLux > 0 ? 0 : light.illuminanceLux;
     const usingSun = effectiveSunLux > 0;
     const activeLux = usingSun ? effectiveSunLux : light.moonIlluminanceLux;
     // Scale daytime storage divisor smoothly down near/below horizon so twilight cloud bellies
     // (1..15 cd/m^2 at EV 8..11) never underflow into FP16 subnormals while preserving full headroom.
-    const sunElevScale = usingSun
-      ? Math.pow(Math.max(0.06, Math.min(1.0, (sunMu + 0.06) / 0.28)), 2.4)
-      : 1.0;
+    const sunElevScale = usingSun ? Math.pow(Math.max(0.06, Math.min(1.0, (sunMu + 0.06) / 0.28)), 2.4) : 1.0;
     const storageDivisor = useDynamicStorageScale
       ? Math.max(0.01, Math.min(SCENE_RADIANCE_DIVISOR, activeLux * 0.25 * sunElevScale))
       : SCENE_RADIANCE_DIVISOR;
@@ -359,7 +374,11 @@ export class CloudFrameCoordinates {
     const paramTransient = !cut && this._hasCommitted && (configChanged || lightDot < 0.9995);
     this._stagedStorageDivisor = storageDivisor;
     this._stagedUsingSun = usingSun;
-    this._stagedFieldBurst = cut || !this._hasCommitted || configChanged || lightDot < 0.9995;
+    const worldBurst =
+      !this._hasCommitted ||
+      jumpM > 4500 ||
+      (cut && this._cutReason !== 'camera-cut' && this._cutReason !== 'history-invalid');
+    this._stagedFieldBurst = worldBurst || configChanged || lightDot < 0.9995;
     const historyScale = cut ? 1.0 : this._committedStorageDivisor / storageDivisor;
 
     const tangent = Math.sqrt(altitudeM * (2 * rBotM + altitudeM));
@@ -509,6 +528,7 @@ export class CloudFrameCoordinates {
     // Default synchronous field snapshot bounds (overridden by packFieldSnapshot when managed cache is active).
     const defaultNearPitch = 13000 / 256;
     const defaultFarPitch = 84000 / 256;
+    const defaultSuperFarPitch = 260000 / 256;
     const worldE = this._stagedAnchorEastM + this._stagedWindEastM;
     const worldN = this._stagedAnchorNorthM + this._stagedWindNorthM;
     const fract = (v: number): number => v - Math.floor(v);
@@ -528,10 +548,19 @@ export class CloudFrameCoordinates {
     s[53] = 0;
     s[54] = 0;
     s[55] = configuration.lowLayerEnabled ? 1 : 0;
+    s[56] = 127.5 + fract(worldE / defaultSuperFarPitch + 0.5);
+    s[57] = 127.5 + fract(worldN / defaultSuperFarPitch + 0.5);
+    s[58] = 0;
+    s[59] = 0;
   }
 
   /** Pack active mid/high curved-shell altitude envelope for full-res silhouette occlusion. */
-  packHighShellBounds(minShellBotM: number, maxShellTopM: number, active: boolean, lowLayerEnabled: boolean): void {
+  packHighShellBounds(
+    minShellBotM: number,
+    maxShellTopM: number,
+    active: boolean,
+    lowLayerEnabled: boolean
+  ): void {
     const s = this.sceneUniforms;
     s[52] = active ? minShellBotM : 0;
     s[53] = active ? maxShellTopM : 0;
@@ -562,6 +591,8 @@ export class CloudFrameCoordinates {
     s[47] = meta.nearOriginY;
     s[48] = meta.farOriginX;
     s[49] = meta.farOriginY;
+    s[56] = meta.superFarOriginX;
+    s[57] = meta.superFarOriginY;
   }
 
   /** Settle frame transaction: advance committed predecessor ONLY on accepted native queue.submit. */

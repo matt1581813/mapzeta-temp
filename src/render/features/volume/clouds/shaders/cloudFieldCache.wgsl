@@ -64,25 +64,40 @@ fn lcConservativeBounds(base: vec3f, uv: vec2f, pitchRef: f32, centerGrowth: LcG
     }
   }
   let peakClimate = vec4f(peakR, peakG, peakB, peakA);
-  let halfSpan = 0.55 * pitchRef;
+  let isSuperFar = pitchRef > 600.0;
+  let halfSpan = select(0.55, 0.52, isSuperFar) * pitchRef;
   let g00 = lcGrowthAt(base + vec3f(-halfSpan, 0.0, -halfSpan), peakClimate, 0.0);
   let g10 = lcGrowthAt(base + vec3f(halfSpan, 0.0, -halfSpan), peakClimate, 0.0);
   let g01 = lcGrowthAt(base + vec3f(-halfSpan, 0.0, halfSpan), peakClimate, 0.0);
   let g11 = lcGrowthAt(base + vec3f(halfSpan, 0.0, halfSpan), peakClimate, 0.0);
 
-  let pad = select(0.040, 0.070, pitchRef > 120.0);
-  let pLift = min(vec4f(1.0), max(centerGrowth.lift, max(max(g00.lift, g10.lift), max(g01.lift, g11.lift))) + vec4f(pad));
-  let pCell = min(vec4f(1.0), max(centerGrowth.cell, max(max(g00.cell, g10.cell), max(g01.cell, g11.cell))) + vec4f(pad));
-  let pSyn = max(centerGrowth.synopticBias, max(max(g00.synopticBias, g10.synopticBias), max(g01.synopticBias, g11.synopticBias)))
-           + pad * 0.55 * lc.organization.x;
-  let minLocalTop = max(
-    0.20,
-    min(centerGrowth.localTop, min(min(g00.localTop, g10.localTop), min(g01.localTop, g11.localTop))) - pad * 0.6
-  );
+  let pad = select(select(0.040, 0.070, pitchRef > 120.0), 0.086, isSuperFar);
+  var maxLift = max(centerGrowth.lift, max(max(g00.lift, g10.lift), max(g01.lift, g11.lift)));
+  var maxCell = max(centerGrowth.cell, max(max(g00.cell, g10.cell), max(g01.cell, g11.cell)));
+  var maxSyn = max(centerGrowth.synopticBias, max(max(g00.synopticBias, g10.synopticBias), max(g01.synopticBias, g11.synopticBias)));
+  var minTopRaw = min(centerGrowth.localTop, min(min(g00.localTop, g10.localTop), min(g01.localTop, g11.localTop)));
+  if (isSuperFar) {
+    // 9-point 3x3 envelope for 1.35 km SuperFar cells keeps max distance to nearest sample <= 352 m (<= 0.06 growth period,
+    // true Lipschitz deviation <= 0.028 -> pad = 0.086 is >3x conservative while preserving clear gaps at coverage <= 0.65).
+    let gm0 = lcGrowthAt(base + vec3f(-halfSpan, 0.0, 0.0), peakClimate, 0.0);
+    let gm1 = lcGrowthAt(base + vec3f(halfSpan, 0.0, 0.0), peakClimate, 0.0);
+    let gm2 = lcGrowthAt(base + vec3f(0.0, 0.0, -halfSpan), peakClimate, 0.0);
+    let gm3 = lcGrowthAt(base + vec3f(0.0, 0.0, halfSpan), peakClimate, 0.0);
+    maxLift = max(maxLift, max(max(gm0.lift, gm1.lift), max(gm2.lift, gm3.lift)));
+    maxCell = max(maxCell, max(max(gm0.cell, gm1.cell), max(gm2.cell, gm3.cell)));
+    maxSyn = max(maxSyn, max(max(gm0.synopticBias, gm1.synopticBias), max(gm2.synopticBias, gm3.synopticBias)));
+    minTopRaw = min(minTopRaw, min(min(gm0.localTop, gm1.localTop), min(gm2.localTop, gm3.localTop)));
+  }
+  let pLift = min(vec4f(1.0), maxLift + vec4f(pad));
+  let pCell = min(vec4f(1.0), maxCell + vec4f(pad));
+  let synExtra = select(select(0.0, 0.025, lcTier > 0u), 0.034, isSuperFar);
+  let pSyn = maxSyn + pad * 0.55 * lc.organization.x + synExtra;
+  let minLocalTop = max(0.20, minTopRaw - pad * 0.6);
 
   let cloud = lc.cloudWeather.x;
   let deck = lc.organization.w;
   let overcastW = deck * deck;
+  let rainStormW = smoothstep(0.05, 0.45, lc.cloudWeather.y);
   let weather = peakR;
   let cloudType = peakG;
   let water = lcRainCell(peakA);
@@ -96,7 +111,8 @@ fn lcConservativeBounds(base: vec3f, uv: vec2f, pitchRef: f32, centerGrowth: LcG
   let minTop = mix(0.56, 0.28, deepLayerMask);
   let growthPow = select(towerMix, pow(max(1e-5, towerMix), 1.0 + 0.42 * deepLayerMask), deepLayerMask > 0.0);
   let tower = mix(minTop, 0.99, growthPow) + (lc.organization.z - 0.55) * (growthPow - 0.32) * 0.42;
-  let pLocalTop = min(roofH, mix(tower, 0.68 + 0.16 * growthPow, overcastW));
+  let maxClusterTopMul = select(1.0, 1.18, lcTier > 0u);
+  let pLocalTop = min(roofH, mix(tower * maxClusterTopMul, 0.68 + 0.16 * growthPow, overcastW));
 
   let floorH = lcFloorH(peakB) - 0.002;
   let ceilH = min(roofH, pLocalTop + 0.015) + 0.003;
@@ -104,9 +120,10 @@ fn lcConservativeBounds(base: vec3f, uv: vec2f, pitchRef: f32, centerGrowth: LcG
     return vec2f(1.0, 0.0);
   }
 
-  // Exact monotone upper-bound quantities across the cell (minCalmSheet uses upper cell/cloudType/convection).
-  let minCalmSheet = overcastW * smoothstep(0.22, 0.66,
+  // Exact monotone upper-bound quantities across the cell (matches lcLayerAt on every lcTier).
+  let minCalmSheetRaw = overcastW * smoothstep(0.22, 0.66,
     0.72 - (pCell.b - 0.5) * 0.90 - (cloudType - 0.45) * 0.60 - (pConv - 0.45) * 0.45);
+  let minCalmSheet = select(minCalmSheetRaw, minCalmSheetRaw * mix(0.42, 0.14, rainStormW), lcTier > 0u);
   let rising =
     (pLift.g - 0.5) * 0.74 +
     (weather - 0.5) * 0.78 +
@@ -142,22 +159,32 @@ fn lcConservativeBounds(base: vec3f, uv: vec2f, pitchRef: f32, centerGrowth: LcG
     let hHi = hLo + bandStep;
     let hcLo = clamp(hLo * invTopHi, 0.0, 1.0);
     let hcHi = clamp(hHi * invTopLo, 0.0, 1.0);
-    let humBandMax = smoothstep(0.04, 0.15, hcHi) * (1.0 - smoothstep(0.18, 0.36, hcLo));
+    let humBandMax = smoothstep(0.01, 0.10, hcHi) * (1.0 - smoothstep(0.30, 0.64, hcLo));
     var bandLive = humBandMax * humilisScale > 0.02;
     if (!bandLive) {
       let minTow = towA * hcLo * hcLo + towB * hcLo * hcLo * hcLo;
-      let minLclRoll = (1.0 - smoothstep(0.0, 0.14, hcHi)) * (0.14 - 0.06 * deck);
+      let minLclRoll = (1.0 - smoothstep(0.0, 0.14, hcHi)) * select(0.14 - 0.06 * deck, 0.042 - 0.02 * deck, lcTier > 0u);
+      let maxBaseSpread = select(
+        0.0,
+        (1.0 - smoothstep(0.06, 0.38, hcLo)) * 0.072 * smoothstep(0.22, 0.62, weather) * (1.0 - overcastW),
+        lcTier > 0u
+      );
       let capH = select(hcLo, hcHi, capCoeff >= 0.0);
       let capTerm = clamp(2.44 * capH - 0.51, 0.0, 1.0) * capCoeff;
       let massHi =
-        massConst - minTow + head * hcHi * 0.37 - minLclRoll + capTerm +
+        massConst - minTow + head * hcHi * 0.37 - minLclRoll + maxBaseSpread + capTerm +
         heroSeed * (0.045 + 0.125 * smoothstep(0.18, 0.72, hcHi));
       let minDist30 = select(0.0, min(abs(hcLo - 0.30), abs(hcHi - 0.30)), hcLo > 0.30 || hcHi < 0.30);
       let stratusHi = stratusConst - 0.46 * minDist30;
       let billowMax = (0.31 + 0.24 * hcHi) * (1.0 - 0.68 * minCalmSheet) + 0.065 * (1.0 - deck);
+      let stormWaveMax = select(
+        0.0,
+        max(overcastW * 0.62, rainStormW * 1.05) * (1.0 - smoothstep(0.16, 0.68, hcLo)) * 0.96,
+        lcTier > 0u && (overcastW > 0.15 || rainStormW > 0.02)
+      );
       let crownU0 = max(0.0, (hcLo - 0.54) * (1.0 / 0.46));
       let minCrown = max(0.0, crownU0 * (0.84 * crownU0 - 0.365));
-      let ub = max(massHi + billowMax, stratusHi + 0.10 - 0.305 * (1.0 - deck)) + 0.027 - cloudCut - minCrown;
+      let ub = max(massHi + billowMax, stratusHi + 0.10 - 0.305 * (1.0 - deck)) + 0.027 + stormWaveMax - cloudCut - minCrown;
       bandLive = ub > -0.18;
     }
     if (bandLive) {
@@ -187,16 +214,20 @@ fn lcSlice(c: LcProfileColumn, h: f32) -> f32 {
   let p = c.base + vec3f(0.0, h * lc.cloudGeom.y / lc.cloudGeom.z, 0.0);
   let m = lcLayerAt(p, h, c.foot, c.climate, c.growth);
   let rho = lcMacroDensity(m);
-  if (lcTier > 0u && rho <= 0.0 && m.valid && m.mass > -0.14) {
-    // Conservative occupancy floor wider than carved wisps and 3x3x3 dilated in lcScatterFinal.
+  if (lcTier > 0u && rho <= 0.0 && m.valid && m.mass > -0.18) {
+    // Conservative occupancy floor wider than carved wisps (-0.17) and 3x3x3 dilated in lcScatterFinal.
     return 0.00015;
   }
   return rho;
 }
 
 @compute @workgroup_size(8, 8)
-fn lcBuildColumns(@builtin(global_invocation_id) id: vec3u) {
-  let cell = vec2i(id.xy);
+fn lcBuildColumns(@builtin(global_invocation_id) rawId: vec3u) {
+  let yOffset = u32(max(0.0, lc.ozoneExtinction.w) + 0.5);
+  let cell = vec2i(i32(rawId.x), i32(rawId.y + yOffset));
+  if (cell.x >= i32(lcGridSize) || cell.y >= i32(lcGridSize)) {
+    return;
+  }
   let a = lcProfileColumn(cell, lcNearPitch());
   let b = lcProfileColumn(cell, lcFarPitch());
   let counts = vec2f(f32(lcNearCount), f32(lcFarCount));
@@ -218,6 +249,10 @@ fn lcBuildColumns(@builtin(global_invocation_id) id: vec3u) {
   let centre = moment / max(tau, vec2f(0.0001));
   textureStore(lcColumnOut, cell, 0, vec4f(tau.x, a.bounds, centre.x));
   textureStore(lcColumnOut, cell, 1, vec4f(tau.y, b.bounds, centre.y));
+  if (lcTier > 0u) {
+    let c = lcProfileColumn(cell, lcSuperFarPitch());
+    textureStore(lcColumnOut, cell, 2, vec4f(0.0, c.bounds, 0.5));
+  }
 }
 
 fn lcProfileDensity(en: vec2f, h: f32) -> f32 {
@@ -345,7 +380,12 @@ fn lcIncident(en: vec2f, h: f32) -> vec4f {
 
 // Each dispatch advances only the previous collision source. The accumulator
 // is never fed back into the transport, including for sky and ground.
-fn lcScatterCore(id: vec3u, writeOccupancy: bool) {
+fn lcScatterCore(rawId: vec3u, writeOccupancy: bool) {
+  let zOffset = u32(max(0.0, lc.ozoneExtinction.w) + 0.5);
+  let id = vec3u(rawId.xy, rawId.z + zOffset);
+  if (i32(id.z) >= lcNearCount + lcFarCount) {
+    return;
+  }
   let p = lcCellPosition(id);
   let centre = textureLoad(lcSource, vec3i(id), 0);
   let sums = textureLoad(lcOrders, vec3i(id), 0);
@@ -372,7 +412,8 @@ fn lcScatterCore(id: vec3u, writeOccupancy: bool) {
   }
   let next = incoming * (lcAlbedo() * 0.1);
   var outG = next.g;
-  if (writeOccupancy) {
+  // `gen.source.g` 3D occupancy is ONLY consumed by `lcEmptyRun3D` (`lcTier >= 2u`, near-cascade slices `id.z < lcNearCount`).
+  if (writeOccupancy && lcTier >= 2u && i32(id.z) < lcNearCount) {
     // Pack exact 3x3x3 conservative max-occupancy into final gen.source.g (unused by march)
     // via 8 trilinear taps at (±0.5, ±0.5, ±0.5), strictly clamped inside Near or Far Z band.
     let farGrid = i32(id.z) >= lcNearCount;

@@ -60,7 +60,7 @@ export interface TemporalLayerPrepareInputs {
 export interface PreparedTemporalLayer {
   readonly displayInput: TemporalLayerDisplayInput;
   /** Update display exposure multiplier without invalidating unexposed temporal history. */
-  setExposure(exposureMultiplier: number): void;
+  setExposure(exposureMultiplier: number, displayGain?: number): void;
   /** Current internal rendering extent owned by this layer (may be decoupled from display output). */
   readonly internalWidth?: number;
   readonly internalHeight?: number;
@@ -72,6 +72,8 @@ export interface PreparedTemporalLayer {
   readonly fieldEncodedThisFrame?: boolean;
   /** True when the layer staged an active mid/high curved-shell compute pass on the current frame. */
   readonly hasHighShellWork?: boolean;
+  /** True when the layer staged an actual CloudShadowMap compute dispatch on the current frame. */
+  readonly hasShadowWork?: boolean;
   /** Borrowed 512^2 CloudShadowMap view for VolumetricFroxelPass when cloud shadows are prepared. */
   readonly cloudShadowView?: GPUTextureView | undefined;
   /** Per-frame world-snapped CloudShadowMap bounds and status for VolumetricFroxelPass. */

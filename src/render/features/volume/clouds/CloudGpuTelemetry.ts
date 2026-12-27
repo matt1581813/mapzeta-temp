@@ -1,7 +1,7 @@
 /**
  * Asynchronous non-blocking WebGPU timestamp query recorder for Scene Worker HDR/cloud passes.
  *
- * Uses a fixed 4-slot MAP_READ ring buffer, encodes query resolution inside Scene Worker's sole
+ * Uses a fixed 16-slot MAP_READ ring buffer, encodes query resolution inside Scene Worker's sole
  * GPUCommandEncoder, and never waits for GPU-idle. Zero allocations in the per-frame hot path.
  */
 
@@ -11,8 +11,8 @@ import type { CloudGpuFrameTiming } from '../../../../shared/volume/CloudDiagnos
 const PAIR_COUNT = 13;
 const QUERY_COUNT = PAIR_COUNT * 2;
 const QUERY_BYTES = QUERY_COUNT * 8;
-const RING_SLOTS = 4;
-const HISTORY_LIMIT = 64;
+const RING_SLOTS = 16;
+const HISTORY_LIMIT = 160;
 
 const BIT_FIELD = 1 << 0;
 const BIT_MARCH = 1 << 1;

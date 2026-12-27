@@ -56,9 +56,13 @@ export class CloudTemporalHistory {
     this.outputWidth = profile.outputWidth;
     this.outputHeight = profile.outputHeight;
     try {
-      const march = this._allocSet('march', profile.quality !== 'reference', false);
-      const frame0 = this._allocSet('history0', false, true);
-      const frame1 = this._allocSet('history1', false, true);
+      const march = this._allocSet('march', profile.quality !== 'reference', undefined);
+      // Unified composed shell output (`shellWidth x shellHeight`, 2560x1440 on Ultra/High) is a same-frame
+      // scratch target written by CloudHighShellPass and consumed immediately by display/HDR composite
+      // (zero cross-frame history readers). Sharing one pair across frames[0/1] saves 42.19 MiB VRAM at 1440p.
+      const sharedComposed = this._allocSharedComposed();
+      const frame0 = this._allocSet('history0', false, sharedComposed);
+      const frame1 = this._allocSet('history1', false, sharedComposed);
       this.marchTargets = Object.freeze({
         colorView: march.colorView,
         distView: march.distView,
@@ -127,16 +131,56 @@ export class CloudTemporalHistory {
     this._textures.length = 0;
   }
 
+  private _allocSharedComposed(): {
+    readonly composedColorTexture: GPUTexture;
+    readonly composedColorView: GPUTextureView;
+    readonly composedCompleteTexture: GPUTexture;
+    readonly composedCompleteView: GPUTextureView;
+  } {
+    const b = this._backend;
+    const composedUsage =
+      GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
+    const composedColorTexture = b.createTextureResource({
+      label: 'MapZeta cloud shared composed color',
+      size: [this.shellWidth, this.shellHeight],
+      format: this.profile.colorFormat,
+      usage: composedUsage,
+    });
+    this._textures.push(composedColorTexture);
+    const composedColorView = b.createTextureView(composedColorTexture, { dimension: '2d' });
+    const composedCompleteTexture = b.createTextureResource({
+      label: 'MapZeta cloud shared composed complete',
+      size: [this.shellWidth, this.shellHeight],
+      format: this.profile.completeFormat,
+      usage: composedUsage,
+    });
+    this._textures.push(composedCompleteTexture);
+    const composedCompleteView = b.createTextureView(composedCompleteTexture, { dimension: '2d' });
+    return {
+      composedColorTexture,
+      composedColorView,
+      composedCompleteTexture,
+      composedCompleteView,
+    };
+  }
+
   private _allocSet(
     tag: string,
     storageCapable: boolean,
-    allocateComposed: boolean
+    sharedComposed:
+      | {
+          readonly composedColorTexture: GPUTexture;
+          readonly composedColorView: GPUTextureView;
+          readonly composedCompleteTexture: GPUTexture;
+          readonly composedCompleteView: GPUTextureView;
+        }
+      | undefined
   ): CloudTemporalHistoryFrame {
     const b = this._backend;
     const usage =
       GPUTextureUsage.RENDER_ATTACHMENT |
       GPUTextureUsage.TEXTURE_BINDING |
-      (allocateComposed ? GPUTextureUsage.COPY_SRC : 0) |
+      (sharedComposed !== undefined ? GPUTextureUsage.COPY_SRC : 0) |
       (storageCapable ? GPUTextureUsage.STORAGE_BINDING : 0);
     const colorTexture = b.createTextureResource({
       label: `MapZeta cloud ${tag} color`,
@@ -161,34 +205,10 @@ export class CloudTemporalHistory {
     });
     this._textures.push(completeTexture);
     const completeView = b.createTextureView(completeTexture, { dimension: '2d' });
-    let composedColorTexture = colorTexture;
-    let composedColorView = colorView;
-    let composedCompleteTexture = completeTexture;
-    let composedCompleteView = completeView;
-    if (allocateComposed) {
-      composedColorTexture = b.createTextureResource({
-        label: `MapZeta cloud ${tag} composed`,
-        size: [this.shellWidth, this.shellHeight],
-        format: this.profile.colorFormat,
-        usage:
-          GPUTextureUsage.STORAGE_BINDING |
-          GPUTextureUsage.TEXTURE_BINDING |
-          GPUTextureUsage.COPY_DST,
-      });
-      this._textures.push(composedColorTexture);
-      composedColorView = b.createTextureView(composedColorTexture, { dimension: '2d' });
-      composedCompleteTexture = b.createTextureResource({
-        label: `MapZeta cloud ${tag} composed complete`,
-        size: [this.shellWidth, this.shellHeight],
-        format: this.profile.completeFormat,
-        usage:
-          GPUTextureUsage.STORAGE_BINDING |
-          GPUTextureUsage.TEXTURE_BINDING |
-          GPUTextureUsage.COPY_DST,
-      });
-      this._textures.push(composedCompleteTexture);
-      composedCompleteView = b.createTextureView(composedCompleteTexture, { dimension: '2d' });
-    }
+    const composedColorTexture = sharedComposed?.composedColorTexture ?? colorTexture;
+    const composedColorView = sharedComposed?.composedColorView ?? colorView;
+    const composedCompleteTexture = sharedComposed?.composedCompleteTexture ?? completeTexture;
+    const composedCompleteView = sharedComposed?.composedCompleteView ?? completeView;
     return Object.freeze({
       colorTexture,
       colorView,

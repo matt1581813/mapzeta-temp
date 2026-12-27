@@ -24,8 +24,7 @@ const TELEPORT_CUT_METRES = 25000.0;
 
 /** 26 header vec4f + 8 * 3 local volume vec4f = 50 vec4f = 200 floats = 800 bytes. */
 export const VOLUMETRIC_FROXEL_HEADER_FLOATS = 104;
-export const VOLUMETRIC_FROXEL_UNIFORM_FLOATS =
-  VOLUMETRIC_FROXEL_HEADER_FLOATS + MAX_LOCAL_FOG_VOLUMES * 12;
+export const VOLUMETRIC_FROXEL_UNIFORM_FLOATS = VOLUMETRIC_FROXEL_HEADER_FLOATS + MAX_LOCAL_FOG_VOLUMES * 12;
 export const VOLUMETRIC_FROXEL_UNIFORM_BYTES = VOLUMETRIC_FROXEL_UNIFORM_FLOATS * 4;
 
 /** Shared 112-byte (7 vec4f) sample + surface cloud-shadow params read by AtmosphereComposite & CloudHighShellPass. */
@@ -127,8 +126,7 @@ export class VolumetricFroxelUniforms {
     const sunY = sy / sLen;
     const sunZ = sz / sLen;
     const sunMu = sunX * up0 + sunY * up1 + sunZ * up2;
-    const effectiveSunLux =
-      sunMu < -0.18 && light.moonIlluminanceLux > 0 ? 0 : light.illuminanceLux;
+    const effectiveSunLux = sunMu < -0.18 && light.moonIlluminanceLux > 0 ? 0 : light.illuminanceLux;
     const usingSun = effectiveSunLux > 0;
     const activeLux = usingSun ? effectiveSunLux : light.moonIlluminanceLux;
 
@@ -141,9 +139,7 @@ export class VolumetricFroxelUniforms {
     this._curLightDir[2] = usingSun ? sunZ : mz / mLen;
     this._curUsingSun = usingSun;
 
-    const sunElevScale = usingSun
-      ? Math.pow(Math.max(0.06, Math.min(1.0, (sunMu + 0.06) / 0.28)), 2.4)
-      : 1.0;
+    const sunElevScale = usingSun ? Math.pow(Math.max(0.06, Math.min(1.0, (sunMu + 0.06) / 0.28)), 2.4) : 1.0;
     const storageDivisor = Math.max(0.01, Math.min(SCENE_RADIANCE_DIVISOR, activeLux * 0.25 * sunElevScale));
     this._curStorageDivisor = storageDivisor;
 
@@ -156,12 +152,25 @@ export class VolumetricFroxelUniforms {
     let deltaY = 0;
     let deltaZ = 0;
     let moveM = 0;
+    let rotRad = 0;
     if (!cut && this._hasCommitted) {
       deltaX = this._curPos[0]! - this._committedPos[0]!;
       deltaY = this._curPos[1]! - this._committedPos[1]!;
       deltaZ = this._curPos[2]! - this._committedPos[2]!;
       moveM = Math.hypot(deltaX, deltaY, deltaZ);
-      if (moveM > TELEPORT_CUT_METRES) {
+      const fwdDot = Math.max(
+        -1,
+        Math.min(
+          1,
+          this._curForward[0]! * this._committedForward[0]! +
+            this._curForward[1]! * this._committedForward[1]! +
+            this._curForward[2]! * this._committedForward[2]!
+        )
+      );
+      rotRad = Math.acos(fwdDot);
+      // Hard cut on >800 m jump OR single-frame whip-snap (> ~14 deg) so extreme snaps never carry
+      // cross-ridge Froxel history ghosts onto newly uncovered sky/terrain while smooth 16m/step glides reproject cleanly.
+      if (moveM > 800.0 || rotRad > 0.24) {
         cut = true;
         deltaX = 0;
         deltaY = 0;
@@ -176,24 +185,19 @@ export class VolumetricFroxelUniforms {
         this._curLightDir[2]! * this._committedLightDir[2]!
       : 1.0;
 
-    // P1-2: Angular-velocity & translation-adaptive temporal blend prevents 200-300 ms smearing during pans.
+    // Angular-velocity & translation-adaptive temporal blend prevents smearing during fast pans
+    // while preserving rock-steady low temporal blend on stationary/slowly gliding cameras.
     let blendAlpha = profile.temporalBlend;
     if (cut) {
       blendAlpha = 1.0;
     } else {
-      const fwdDot = Math.max(
-        -1,
-        Math.min(
-          1,
-          this._curForward[0]! * this._committedForward[0]! +
-            this._curForward[1]! * this._committedForward[1]! +
-            this._curForward[2]! * this._committedForward[2]!
-        )
-      );
-      const rotRad = Math.acos(fwdDot);
-      const rotBoost = Math.min(0.32, Math.max(0, (rotRad - 0.0012) * 26.0));
+      const rotBoost = Math.min(0.72, Math.max(0, (rotRad - 0.0012) * 18.0));
       const moveBoost = Math.min(0.22, Math.max(0, (moveM - 2.0) * 0.006));
-      blendAlpha = Math.min(0.45, Math.max(profile.temporalBlend, profile.temporalBlend + rotBoost + moveBoost));
+      const maxBlend = rotRad > 0.025 ? 0.85 : 0.45;
+      blendAlpha = Math.min(
+        maxBlend,
+        Math.max(profile.temporalBlend, profile.temporalBlend + rotBoost + moveBoost)
+      );
       if (lightDot < 0.9995) {
         blendAlpha = Math.max(0.35, blendAlpha);
       }
@@ -209,8 +213,14 @@ export class VolumetricFroxelUniforms {
     const invLogRatio = 1.0 / logRatio;
 
     // Periodic world-locked ENU phase in metres (mod 4096 m) for rock-steady 3D fog turbulence.
-    const ecefE = this._curPos[0]! * this._east[0]! + this._curPos[1]! * this._east[1]! + this._curPos[2]! * this._east[2]!;
-    const ecefN = this._curPos[0]! * this._north[0]! + this._curPos[1]! * this._north[1]! + this._curPos[2]! * this._north[2]!;
+    const ecefE =
+      this._curPos[0]! * this._east[0]! +
+      this._curPos[1]! * this._east[1]! +
+      this._curPos[2]! * this._east[2]!;
+    const ecefN =
+      this._curPos[0]! * this._north[0]! +
+      this._curPos[1]! * this._north[1]! +
+      this._curPos[2]! * this._north[2]!;
     const wrap4096 = (v: number): number => ((v % 4096) + 4096) % 4096;
 
     const d = this.data;
@@ -312,10 +322,12 @@ export class VolumetricFroxelUniforms {
     const hasShadow = cloudShadow?.active ? 1.0 : 0.0;
     const c0E = cloudShadow?.nearCenterEastMetres ?? 0;
     const c0N = cloudShadow?.nearCenterNorthMetres ?? 0;
-    const c0Inv = cloudShadow !== undefined && cloudShadow.nearSpanMetres > 0 ? 1.0 / cloudShadow.nearSpanMetres : 0;
+    const c0Inv =
+      cloudShadow !== undefined && cloudShadow.nearSpanMetres > 0 ? 1.0 / cloudShadow.nearSpanMetres : 0;
     const c1E = cloudShadow?.farCenterEastMetres ?? 0;
     const c1N = cloudShadow?.farCenterNorthMetres ?? 0;
-    const c1Inv = cloudShadow !== undefined && cloudShadow.farSpanMetres > 0 ? 1.0 / cloudShadow.farSpanMetres : 0;
+    const c1Inv =
+      cloudShadow !== undefined && cloudShadow.farSpanMetres > 0 ? 1.0 / cloudShadow.farSpanMetres : 0;
     const cloudBaseM = cloudShadow?.cloudBaseAltitudeMetres ?? 950;
     const cloudTopM = cloudShadow?.cloudTopAltitudeMetres ?? 2200;
 

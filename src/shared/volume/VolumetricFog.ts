@@ -439,10 +439,10 @@ export function resolveVolumetricFroxelProfile(quality: VolumetricFogQuality): V
       depth: 64,
       nearMetres: 12,
       shadowMapSize: 512,
-      shadowSpanMetres: 24000,
-      farShadowSpanMetres: 76000,
+      shadowSpanMetres: 28000,
+      farShadowSpanMetres: 108000,
       temporalBlend: 0.08,
-      screenSpaceSteps: 6,
+      screenSpaceSteps: 8,
     });
   }
   if (quality === 'high') {
@@ -453,10 +453,10 @@ export function resolveVolumetricFroxelProfile(quality: VolumetricFogQuality): V
       depth: 64,
       nearMetres: 12,
       shadowMapSize: 384,
-      shadowSpanMetres: 20000,
-      farShadowSpanMetres: 68000,
+      shadowSpanMetres: 24000,
+      farShadowSpanMetres: 92000,
       temporalBlend: 0.09,
-      screenSpaceSteps: 5,
+      screenSpaceSteps: 6,
     });
   }
   if (quality === 'medium') {

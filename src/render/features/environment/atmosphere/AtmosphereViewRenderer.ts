@@ -705,7 +705,8 @@ export class AtmosphereViewRenderer {
         : kind === 'aerialPerspective'
           ? quality.aerialPerspective[3]
           : quality.horizonPerspective![3];
-    this._values.dispatch[3] = 0;
+    this._values.dispatch[3] =
+      kind === 'aerialPerspective' && this._plan !== undefined && !this._plan.lowerColumnChanged ? 1 : 0;
     this._writer!.write();
     kernel.write();
     return kernel;

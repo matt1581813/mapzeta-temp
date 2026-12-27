@@ -406,18 +406,88 @@ export class AtmosphereComposite {
           .replace(
             '/* ATM_VOLUMETRIC_SURFACE_SHADOW */',
             `  if (validSurface && vfSampleParams.shadowC0.w > 0.5) {
-    let pSurfW = (atmosphere.inverseViewRotation * vec4f(surfPosEC, 0.0)).xyz;
-    let surfCloudSh = mzSampleSurfaceCloudShadow(vfCloudShadowTex, vfLinearSampler, vfSampleParams, pSurfW);
+    surfCloudSh = mzSampleSurfaceCloudShadow(vfCloudShadowTex, vfLinearSampler, vfSampleParams, surfPosW);
     ground *= surfCloudSh;
   }`
           )
           .replace(
             '/* ATM_VOLUMETRIC_FROXEL_APPLY */',
             `  {
-    let vfDist = select(vfSampleParams.depthRange.y, surfDistM, validSurface);
-    let vf = mzSampleVolumetricFroxel(vfIntegratedTex, vfLinearSampler, vfSampleParams, uv, vfDist);
+    var vfDist = select(vfSampleParams.depthRange.y, surfDistM, validSurface);
+    if (!validSurface && uv.y > 0.42) {
+      if (!hasViewRay) {
+        viewRay = atm_pixelRay(uv);
+      }
+      let vfRay = viewRay;
+      if (dot(vfRay.origin, vfRay.direction) < 0.0) {
+        let vfSeg = atm_segment(vfRay);
+        if (vfSeg.ground) {
+          let ellipDistM = max(0.0, vfSeg.end * 1000.0);
+          vfDist = min(vfDist, ellipDistM);
+          if (vfSampleParams.shadowC0.w > 0.5) {
+            let pEllipW = vfRay.direction * ellipDistM;
+            let ellipSh = mzSampleSurfaceCloudShadow(vfCloudShadowTex, vfLinearSampler, vfSampleParams, pEllipW);
+            combined *= ellipSh;
+          }
+        }
+      }
+    }
+    if (validSurface && surfDistM > 60.0) {
+      let vfIgn = fract(52.9829189 * fract(dot(pixel.xy, vec2f(0.06711056, 0.00583715))));
+      let vfZScale = exp((vfIgn - 0.5) * (0.36 * vfSampleParams.depthRange.z * vfSampleParams.scaleCtrl.w));
+      vfDist = min(vfDist * vfZScale, vfSampleParams.depthRange.y);
+    }
+    var vf = mzSampleVolumetricFroxel(vfIntegratedTex, vfLinearSampler, vfSampleParams, uv, vfDist);
+    // Optical forward-scattering depth diffusion across submerged terrain-over-terrain valley ridges (01_ridge,
+    // 27_storm, 05/08, 06_moonlight): dissolves 1-px polygonal foothill depth cliffs inside dense valley fog
+    // while ignoring rd == 0 sky taps so outer mountain silhouettes stay 100% unblurred.
+    if (validSurface && surfDistM > 90.0 && surfDistM < 12000.0 && vf.a < 0.965) {
+      let dHiF = vec2i(textureDimensions(sceneDepth)) - vec2i(1);
+      let offsF = array<vec2i, 4>(vec2i(5, 2), vec2i(-5, -2), vec2i(-3, 7), vec2i(3, -7));
+      var distAcc = vfDist;
+      var distCnt = 1.0;
+      for (var ti = 0; ti < 4; ti++) {
+        let qF = clamp(xy + offsF[ti], vec2i(0), dHiF);
+        let rdF = textureLoad(sceneDepth, qF, 0);
+        if (rdF > 0.0) {
+          let recF = MZ_reconstructSceneDepth(pixel.xy + vec2f(offsF[ti]), rdF, atmosphere.viewport, atmosphere.inverseProjection, true);
+          if (recF.valid) {
+            let dNeighbor = clamp(length(recF.positionEC), surfDistM * 0.52, surfDistM * 1.72);
+            distAcc += dNeighbor;
+            distCnt += 1.0;
+          }
+        }
+      }
+      if (distCnt > 1.5) {
+        let fogDiffW = smoothstep(0.035, 0.26, 1.0 - vf.a) * (1.0 - smoothstep(4800.0, 11500.0, surfDistM));
+        let vfSmoothD = min(mix(vfDist, distAcc / distCnt, fogDiffW * 0.88), vfSampleParams.depthRange.y);
+        vf = mzSampleVolumetricFroxel(vfIntegratedTex, vfLinearSampler, vfSampleParams, uv, vfSmoothD);
+      }
+    }
     let vfExposed = vf.rgb * vfSampleParams.scaleCtrl.x * atmosphere.displayOptions.w;
     combined = max(combined * vf.a + vfExposed, vec3f(0.0));
+    // Grazing sea-horizon atmospheric lip blend for crepuscular Tyndall shafts (23a & Video Act 1):
+    // softens the 1-px geometric sea-horizon beam termination across ~8-12 px without painting bright vertical blocks across the ocean.
+    if (validSurface && atmosphere.displayOptions.y > 0.5) {
+      let surfScaledF = surfPosW * atmosphere.mapScale.xyz;
+      let surfAltF = atm_height(atmosphere.observer.xyz, atmosphere.observer.w, surfScaledF);
+      if (abs(surfAltF) < 0.010) {
+        let surfDirF = surfScaledF / max(length(surfScaledF), 1.0e-6);
+        let rObsF = atmosphere.radii.x + atmosphere.observer.w;
+        let horizF = -sqrt(max(0.0, atmosphere.observer.w * (2.0 * atmosphere.radii.x + atmosphere.observer.w))) / rObsF;
+        let depF = max(0.0, horizF - dot(surfDirF, atmosphere.localUp.xyz));
+        if (depF < 0.012) {
+          let reflUvYF = clamp(uv.y - depF * 1.05 - 0.0025, 0.002, 0.998);
+          let vfHoriz = 0.5 * (
+            mzSampleVolumetricFroxel(vfIntegratedTex, vfLinearSampler, vfSampleParams, vec2f(clamp(uv.x - 0.006, 0.002, 0.998), reflUvYF), vfSampleParams.depthRange.y) +
+            mzSampleVolumetricFroxel(vfIntegratedTex, vfLinearSampler, vfSampleParams, vec2f(clamp(uv.x + 0.006, 0.002, 0.998), reflUvYF), vfSampleParams.depthRange.y)
+          );
+          let vfHorizExp = max(vfHoriz.rgb * vfSampleParams.scaleCtrl.x * atmosphere.displayOptions.w, vec3f(0.0));
+          let seaShaftW = 0.055 * exp(-depF * 280.0) * (1.0 - smoothstep(0.007, 0.012, depF));
+          combined += max(vec3f(0.0), (vfHorizExp - vfExposed) * seaShaftW);
+        }
+      }
+    }
   }`
           )
       : expandedVariant;

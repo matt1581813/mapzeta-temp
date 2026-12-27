@@ -84,9 +84,8 @@ export class CloudHighShellPass {
   private _module: ShaderModuleHandle | undefined;
   private _pipeline: PipelineHandle<GPUComputePipeline> | undefined;
   private _materialGroup: BindGroupRecord | undefined;
-  private _atmoGroups: readonly [BindGroupRecord, BindGroupRecord] | undefined;
+  private _atmoGroups: readonly BindGroupRecord[] | undefined;
   private _ioGroups: readonly [BindGroupRecord, BindGroupRecord] | undefined;
-  private _aerialIdentities: readonly [GPUTexture, GPUTexture] | undefined;
 
   private _currentAtmoFrame: AtmosphereViewFrame | undefined;
   private _activeThisFrame = false;
@@ -118,7 +117,12 @@ export class CloudHighShellPass {
   }
 
   get hasActiveShellWork(): boolean {
-    return this._activeThisFrame || this._volumetricFroxel !== undefined;
+    return (
+      this._activeThisFrame ||
+      this._volumetricFroxel !== undefined ||
+      this._profile.shellWidth !== this._profile.internalWidth ||
+      this._profile.shellHeight !== this._profile.internalHeight
+    );
   }
 
   /** Borrow the packed 720-byte Float32 uniform array (read-only snapshot for CloudShadowMapPass). */
@@ -202,7 +206,10 @@ export class CloudHighShellPass {
       }
       return;
     }
-    const aerialIdx = atmoFrame.output.aerial.texture === this._aerialIdentities![0] ? 0 : 1;
+    const atmoGroup = this._atmoGroups?.[atmoFrame.output.index] ?? this._atmoGroups?.[0];
+    if (atmoGroup?.bindGroup === undefined) {
+      return;
+    }
     const pass = encoder.beginComputePass({
       label: this._activeThisFrame
         ? 'MapZeta cloud high shells + merge'
@@ -215,7 +222,7 @@ export class CloudHighShellPass {
       pass.setPipeline(this._pipeline.pipeline);
       pass.setBindGroup(0, this._scenePass.sharedGroup);
       pass.setBindGroup(1, this._materialGroup!.bindGroup!);
-      pass.setBindGroup(2, this._atmoGroups![aerialIdx]!.bindGroup!, [atmoFrame.uniform.offset]);
+      pass.setBindGroup(2, atmoGroup.bindGroup, [atmoFrame.uniform.offset]);
       pass.setBindGroup(3, this._ioGroups![writeIndex]!.bindGroup!);
       pass.dispatchWorkgroups(
         Math.ceil(this._profile.shellWidth / 8),
@@ -246,8 +253,11 @@ export class CloudHighShellPass {
       }
     };
     releaseGroup(this._materialGroup);
-    releaseGroup(this._atmoGroups?.[0]);
-    releaseGroup(this._atmoGroups?.[1]);
+    if (this._atmoGroups !== undefined) {
+      for (let i = 0; i < this._atmoGroups.length; i++) {
+        releaseGroup(this._atmoGroups[i]);
+      }
+    }
     releaseGroup(this._ioGroups?.[0]);
     releaseGroup(this._ioGroups?.[1]);
     this._materialGroup = undefined;
@@ -339,7 +349,11 @@ export class CloudHighShellPass {
     });
 
     const atmoEntries: GPUBindGroupLayoutEntry[] = [
-      { binding: 0, visibility: CS, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 512 } },
+      {
+        binding: 0,
+        visibility: CS,
+        buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 512 },
+      },
       { binding: 1, visibility: CS, texture: { sampleType: 'float', viewDimension: '3d' } },
       { binding: 2, visibility: CS, sampler: { type: 'filtering' } },
       { binding: 3, visibility: CS, texture: { sampleType: 'depth', viewDimension: '2d' } },
@@ -371,7 +385,11 @@ export class CloudHighShellPass {
     ];
     if (hasFroxel) {
       ioEntries.push(
-        { binding: 5, visibility: CS, buffer: { type: 'uniform', minBindingSize: VOLUMETRIC_FROXEL_SAMPLE_BYTES } },
+        {
+          binding: 5,
+          visibility: CS,
+          buffer: { type: 'uniform', minBindingSize: VOLUMETRIC_FROXEL_SAMPLE_BYTES },
+        },
         { binding: 6, visibility: CS, texture: { sampleType: 'float', viewDimension: '3d' } },
         { binding: 7, visibility: CS, sampler: { type: 'filtering' } }
       );
@@ -387,7 +405,11 @@ export class CloudHighShellPass {
           tex2d(0),
           tex2d(1),
           { binding: 2, visibility: CS, texture: { sampleType: 'float', viewDimension: '2d-array' } },
-          { binding: 3, visibility: CS, buffer: { type: 'uniform', minBindingSize: CLOUD_HIGH_SHELL_UNIFORM_BYTES } },
+          {
+            binding: 3,
+            visibility: CS,
+            buffer: { type: 'uniform', minBindingSize: CLOUD_HIGH_SHELL_UNIFORM_BYTES },
+          },
           { binding: 4, visibility: CS, texture: { sampleType: 'float', viewDimension: '3d' } },
           tex2d(5),
           tex2d(7),
@@ -420,12 +442,9 @@ export class CloudHighShellPass {
     signal.throwIfAborted();
 
     const outputs = this._atmosphereView.outputs;
-    const out0 = outputs[0]!;
-    const out1 = outputs.find((o) => o.aerial.texture !== out0.aerial.texture) ?? out0;
-    this._aerialIdentities = [out0.aerial.texture, out1.aerial.texture];
     const atmoSlot = this._atmosphereView.samplingUniformSlot;
 
-    const makeAtmoGroup = (output: typeof out0): Promise<BindGroupRecord> =>
+    const makeAtmoGroup = (output: (typeof outputs)[number]): Promise<BindGroupRecord> =>
       b.bindGroups.getOrCreate({
         layout: atmoLayout,
         bindings: [
@@ -456,7 +475,7 @@ export class CloudHighShellPass {
       return b.bindGroups.getOrCreate({ layout: ioLayout, bindings });
     };
 
-    const [matGroup, atmo0, atmo1, io0, io1] = await Promise.all([
+    const [matGroup, atmoGroups, io0, io1] = await Promise.all([
       b.bindGroups.getOrCreate({
         layout: materialLayout,
         bindings: [
@@ -469,14 +488,13 @@ export class CloudHighShellPass {
           { binding: 7, resource: b.resources.get(res.curlView) },
         ],
       }),
-      makeAtmoGroup(out0),
-      makeAtmoGroup(out1),
+      Promise.all(outputs.map((output) => makeAtmoGroup(output))),
       makeIoGroup(this._frameTargets[0]),
       makeIoGroup(this._frameTargets[1]),
     ]);
     signal.throwIfAborted();
     this._materialGroup = matGroup;
-    this._atmoGroups = [atmo0, atmo1];
+    this._atmoGroups = atmoGroups;
     this._ioGroups = [io0, io1];
   }
 }

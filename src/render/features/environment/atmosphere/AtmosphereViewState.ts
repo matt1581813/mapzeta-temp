@@ -14,14 +14,18 @@ export interface AtmosphereViewPlan {
   view: CapturedAtmosphereView;
   skyChanged: boolean;
   aerialChanged: boolean;
+  lowerColumnChanged: boolean;
 }
 interface Proof {
   skyView: CapturedAtmosphereView | undefined;
   aerialView: CapturedAtmosphereView | undefined;
+  lowerColumnView: CapturedAtmosphereView | undefined;
   skyGeneration: number;
   skyLightRevision: number;
   aerialGeneration: number;
   aerialLightRevision: number;
+  lowerColumnGeneration: number;
+  lowerColumnLightRevision: number;
   glow: AtmosphereSolarGlow | undefined;
 }
 
@@ -44,6 +48,7 @@ export class AtmosphereViewState {
     view: undefined as unknown as CapturedAtmosphereView,
     skyChanged: false,
     aerialChanged: false,
+    lowerColumnChanged: false,
   };
   /** Actual accepted combination, absent before a complete submitted view. */
   get front(): AtmosphereViewCombination | undefined {
@@ -99,6 +104,17 @@ export class AtmosphereViewState {
     frame.aerialChanged = aerial === undefined;
     sky ??= skyDestination;
     aerial ??= aerialDestination;
+    const aerialProof = this._proofs[aerial]!;
+    frame.lowerColumnChanged =
+      frame.aerialChanged &&
+      !view.orthographic &&
+      !(
+        aerialProof.lowerColumnGeneration === generation &&
+        aerialProof.lowerColumnLightRevision === lightRevision &&
+        aerialProof.lowerColumnView !== undefined &&
+        !aerialProof.lowerColumnView.orthographic &&
+        equalAtmosphereViews(aerialProof.lowerColumnView, view, true)
+      );
     frame.combination = this.combinations[sky * 2 + aerial]!;
     frame.view = view;
     this._generation = generation;
@@ -129,6 +145,11 @@ export class AtmosphereViewState {
     aerial.aerialView = frame.view;
     aerial.aerialGeneration = this._generation;
     aerial.aerialLightRevision = this._lightRevision;
+    if (!frame.view.orthographic) {
+      aerial.lowerColumnView = frame.view;
+      aerial.lowerColumnGeneration = this._generation;
+      aerial.lowerColumnLightRevision = this._lightRevision;
+    }
     this._front = frame.combination;
   }
 }
@@ -139,10 +160,13 @@ function _proof(): Proof {
   return {
     skyView: undefined,
     aerialView: undefined,
+    lowerColumnView: undefined,
     skyGeneration: 0,
     skyLightRevision: 0,
     aerialGeneration: 0,
     aerialLightRevision: 0,
+    lowerColumnGeneration: 0,
+    lowerColumnLightRevision: 0,
     glow: undefined,
   };
 }

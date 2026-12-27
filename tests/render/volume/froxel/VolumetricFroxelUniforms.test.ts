@@ -172,4 +172,31 @@ test('VolumetricFroxelUniforms packs Float64 camera deltas, local ENU fog volume
   assert.ok(Math.abs(uniforms.data[37]! - 12.5) < 1e-4);
   assert.ok(Math.abs(uniforms.data[38]! - -4.25) < 1e-4);
   assert.ok(uniforms.data[39]! > profile.temporalBlend && uniforms.data[39]! <= 0.45);
+  uniforms.settleFrame(true);
+
+  // Frame 3: single-frame 45-deg whip-snap rotation -> triggers hard cut (cutFlag = 1, blendAlpha = 1).
+  const snapView = makeView(p1);
+  const c45 = Math.SQRT1_2;
+  const s45 = Math.SQRT1_2;
+  const rotMat = new Matrix4(
+    c45, 0, s45, 0,
+    0, 1, 0, 0,
+    -s45, 0, c45, 0,
+    0, 0, 0, 1
+  );
+  (snapView as { inverseViewMatrix: Matrix4 }).inverseViewMatrix = rotMat;
+  uniforms.capture({
+    displayView: snapView,
+    atmosphereView: makeAtmo(p1, 0.35),
+    light: sampleLight,
+    resolved,
+    configuration: cfg,
+    profile,
+    historyValid: true,
+    simTimeSec: 0.048,
+    outputWidth: 2560,
+    outputHeight: 1440,
+  });
+  assert.equal(uniforms.data[35], 1.0); // hard cut triggered on whip-snap
+  assert.equal(uniforms.data[39], 1.0); // blendAlpha = 1.0 (zero history ghosting)
 });

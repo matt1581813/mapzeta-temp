@@ -856,28 +856,17 @@ export function resolveCloudQualityProfile(
     });
   }
   const maxW =
-    quality === 'ultra' ? 960 : quality === 'high' ? 768 : quality === 'medium' ? 640 : 512;
+    quality === 'ultra' ? 1056 : quality === 'high' ? 768 : quality === 'medium' ? 640 : 512;
   const maxH =
-    quality === 'ultra' ? 540 : quality === 'high' ? 432 : quality === 'medium' ? 360 : 288;
+    quality === 'ultra' ? 594 : quality === 'high' ? 432 : quality === 'medium' ? 360 : 288;
   const scale = Math.min(1, maxW / outW, maxH / outH);
   const internalWidth = scale >= 1 ? outW : Math.max(2, Math.round((outW * scale) / 2) * 2);
   const internalHeight = scale >= 1 ? outH : Math.max(2, Math.round((outH * scale) / 2) * 2);
-  // Stratified mid/high curved-shell clouds carry high-frequency cirrus filaments and gravity-wave
-  // ripples, so Ultra decouples the composed shell target to half-res 1440p (1280x720) and default High
-  // uses 1024x576 (1.78x sharper than 768x432 while staying firmly inside the <=2.3ms weather budget).
-  const maxShellW =
-    quality === 'ultra' ? 1280 : quality === 'high' ? 1024 : quality === 'medium' ? 896 : 768;
-  const maxShellH =
-    quality === 'ultra' ? 720 : quality === 'high' ? 576 : quality === 'medium' ? 504 : 432;
-  const shellScale = Math.min(1, maxShellW / outW, maxShellH / outH);
-  const shellWidth =
-    shellScale >= 1
-      ? outW
-      : Math.max(internalWidth, Math.round((outW * shellScale) / 2) * 2);
-  const shellHeight =
-    shellScale >= 1
-      ? outH
-      : Math.max(internalHeight, Math.round((outH * shellScale) / 2) * 2);
+  // Mid-altitude (CM) and high-altitude (CH) curved-shell clouds have lightweight analytical cost
+  // and fine cirrus/altocumulus filament structure, so evaluate the composed shell target at full
+  // native 1:1 output resolution (`outW x outH`) across all tiers without downscaling.
+  const shellWidth = outW;
+  const shellHeight = outH;
   const decoupledResolution = internalWidth < outW || internalHeight < outH;
   if (quality === 'ultra') {
     return Object.freeze({

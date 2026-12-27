@@ -102,7 +102,8 @@ export class AtmosphereCelestialTransmissionPass implements CelestialLayers {
     encoder: GPUCommandEncoder,
     frame: AtmosphereViewFrame,
     empty = false,
-    timestampWrites?: GPURenderPassTimestampWrites
+    timestampWrites?: GPURenderPassTimestampWrites,
+    scissorRect?: readonly [number, number, number, number]
   ): boolean {
     if (this._state !== 'ready') {
       throw new Error(
@@ -144,6 +145,9 @@ export class AtmosphereCelestialTransmissionPass implements CelestialLayers {
         passDesc.timestampWrites = undefined;
       }
       try {
+        if (scissorRect !== undefined && scissorRect[2] > 0 && scissorRect[3] > 0) {
+          pass.setScissorRect(scissorRect[0], scissorRect[1], scissorRect[2], scissorRect[3]);
+        }
         pass.setPipeline(this._pipeline!.pipeline!);
         pass.setBindGroup(0, this._empty!);
         pass.setBindGroup(1, this._slot!.bindGroup!, this._offsets);

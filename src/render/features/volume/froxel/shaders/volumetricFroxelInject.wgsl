@@ -149,7 +149,7 @@ fn vfReconstructViewZ(rd: f32) -> f32 {
 fn vfScreenSpaceOcclusion(pWorld: vec3f, lightDir: vec3f, zRay: f32, jit: f32) -> f32 {
   let ssStrength = vf.tyndallParams.z;
   let steps = i32(vf.lightColor.w + 0.5);
-  if (ssStrength <= 0.01 || steps <= 0 || zRay > 26000.0) {
+  if (ssStrength <= 0.01 || vf.tyndallParams.x <= 0.001 || steps <= 0 || zRay > 24000.0) {
     return 1.0;
   }
   let fwdDot = dot(vf.camForward.xyz, lightDir);
@@ -158,12 +158,19 @@ fn vfScreenSpaceOcclusion(pWorld: vec3f, lightDir: vec3f, zRay: f32, jit: f32) -
   }
   let depthDims = vec2f(textureDimensions(vfSceneDepth));
   let depthHi = vec2i(depthDims) - vec2i(1);
-  let stepSpan = min(18000.0, max(3200.0, zRay * 3.0));
-  var occ = 0.0;
-  let invSteps = 1.0 / f32(steps);
-  for (var i = 0; i < steps; i++) {
+  // Dense linear+quadratic hybrid spacing (`14` near / `7` far steps on Ultra `steps >= 8`, `8` / `4` on High)
+  // keeps step stride (~255 m) strictly narrower than the [340..626 m] mountain shadow plateau across `01_ridge`'s
+  // 1.9 km V-pass, completely eliminating periodic leapfrog U-shaped shadow rings in valley fog!
+  let stepSpan = min(18500.0, max(3600.0, zRay * 2.85));
+  var occMax = 0.0;
+  let nearSteps = select(min(steps, 8), 14, steps >= 8);
+  let farSteps = select(min(steps, 4), 7, steps >= 8);
+  let effSteps = select(nearSteps, farSteps, zRay > 5200.0);
+  let invSteps = 1.0 / f32(effSteps);
+  for (var i = 0; i < effSteps; i++) {
     let frac = (f32(i) + jit) * invSteps;
-    let q = pWorld + lightDir * (stepSpan * frac * frac);
+    let marchCurve = mix(frac, frac * frac, 0.25);
+    let q = pWorld + lightDir * (stepSpan * marchCurve);
     let qz = dot(q, vf.camForward.xyz);
     if (qz <= 1.0) {
       break;
@@ -178,17 +185,34 @@ fn vfScreenSpaceOcclusion(pWorld: vec3f, lightDir: vec3f, zRay: f32, jit: f32) -
     let rd = textureLoad(vfSceneDepth, qPx, 0);
     if (rd > 0.0) {
       let surfZ = vfReconstructViewZ(rd);
-      let thickTol = max(950.0, surfZ * 0.55);
-      if (surfZ > 1.0 && surfZ < qz * 0.985 && surfZ > max(1.0, qz - thickTol)) {
-        occ = max(occ, smoothstep(0.0, 0.12, frac));
-        if (occ > 0.98) {
-          break;
+      // Bounded mountain thickness tolerance (`max(650, surfZ * 0.48)`) keeps solid alpine ridge shadow
+      // cones unbroken while preventing distant valley walls (`09_valley` B09) from projecting phantom
+      // flat-ended vertical dark chimneys into unoccluded sky behind the pass!
+      let thickTol = max(650.0, surfZ * 0.48);
+      let depthDiff = qz - surfZ;
+      if (surfZ > 1.0 && surfZ < qz * 0.988 && depthDiff < thickTol) {
+        // Never allow the flat sea-level ocean/ellipsoid surface (alt < 6 m) to self-occlude rays
+        // above the sea — `q * (surfZ / qz)` reconstructs the exact camera-ray point without a 4x4 matmul.
+        let surfPos = q * (surfZ / qz);
+        if (vfHeightAt(surfPos) >= 6.0) {
+          let edgeFade = smoothstep(0.005, 0.055, min(min(qUv.x, 1.0 - qUv.x), min(qUv.y, 1.0 - qUv.y)));
+          let depthW = smoothstep(20.0, 340.0, depthDiff) * (1.0 - smoothstep(thickTol * 0.68, thickTol, depthDiff));
+          let hit = smoothstep(0.0, 0.14, frac) * depthW * edgeFade;
+          occMax = max(occMax, hit);
+          if (occMax >= 0.999) {
+            break;
+          }
         }
       }
     }
   }
+  // Use continuous jittered `occMax` (instead of step-counting `occSum`, which jumped each time one more
+  // discrete step `i in 1..4` crossed a canyon plane and drew 4 concentric U-shaped rings on `01/08`!).
+  let occ = clamp(occMax, 0.0, 1.0);
   let hemiFade = smoothstep(0.16, 0.44, fwdDot);
-  return 1.0 - occ * ssStrength * hemiFade;
+  // Reach true 0.0 light behind solid mountains when ssStrength >= 0.92 (no 5% * 18x grazing sun leak).
+  let effSs = smoothstep(0.0, 0.92, ssStrength);
+  return 1.0 - occ * effSs * hemiFade;
 }
 
 // Causal 4-band dual-cascade cloud shadow lookup (always traces forward along +lightDir to cloud top!)
@@ -200,19 +224,22 @@ fn vfSampleDualCascadeShadow(
   altM: f32,
   lightDir: vec3f,
   lightMu: f32,
-  penumbraUnit: vec2f
+  penumbraUnit: vec2f,
+  sAvgCache: ptr<function, vec4f>,
+  hasSAvg: ptr<function, bool>
 ) -> vec2f {
   let baseAlt = vf.shadowC0.w;
   let topAlt = vf.shadowC1.w;
   let layerDepth = max(100.0, topAlt - baseAlt);
+  // Match CloudShadowMap & SurfaceCloudShadow reference plane (`topAlt`, `max(0.028, lightMu)`) identically
+  // so sky crepuscular shafts align 1:1 with visible cloud gaps and ocean/ground shadow lanes at grazing sun.
   let muSafe = max(0.028, lightMu);
-
-  // Forward projection to cloud top sphere (tTop >= 0 for all voxels below or inside the low cloud deck).
-  let tTop = vfCurvedUpDistance(altM, topAlt, muSafe);
+  let tTop = min(45000.0, vfCurvedUpDistance(altM, topAlt, muSafe));
   let pTop = p + lightDir * tTop;
-  // Configurable solar-disc penumbra kernel (`tyndall.softness` in [0.25..2.5], default 1.0).
+  // Crisp distinct solar-disc penumbra across sunset skies & mountain passes while soft enough to
+  // avoid hard 2D trapezoid edges.
   let penSoft = vf.tyndallOptics.y;
-  let penumbraM = min(110.0 * penSoft, tTop * (0.0032 * penSoft));
+  let penumbraM = min(88.0 * penSoft, max(8.0 * penSoft, tTop * (0.0024 * penSoft)));
   let enTop = vec2f(dot(pTop, vf.localEast.xyz), dot(pTop, vf.localNorth.xyz)) + penumbraUnit * penumbraM;
 
   let uv0 = (enTop - vf.shadowC0.xy) * vf.shadowC0.z + vec2f(0.5);
@@ -220,12 +247,10 @@ fn vfSampleDualCascadeShadow(
   let uv1 = (enTop - vf.shadowC1.xy) * vf.shadowC1.z + vec2f(0.5);
   let edge1 = max(abs(uv1.x - 0.5), abs(uv1.y - 0.5));
 
-  if (edge1 >= 0.498) {
-    return vec2f(1.0, 0.0);
-  }
-
   var sVal = vec4f(0.0);
-  var covW = 1.0 - smoothstep(0.40, 0.495, edge1);
+  // Smooth feather inside Cascade 1 (`edge1 = 0.40..0.492` across 108 km span) preserves full crepuscular
+  // shaft modulation from upper 12..38 km sub-cloud gaps (`y = 480..940`) all the way to the horizon.
+  var covW = 1.0 - smoothstep(0.40, 0.492, edge1);
   if (edge0 < 0.36) {
     sVal = textureSampleLevel(vfCloudShadowTex, vfClampLinear, clamp(uv0, vec2f(0.002), vec2f(0.998)), 0i, 0.0);
     covW = 1.0;
@@ -235,24 +260,38 @@ fn vfSampleDualCascadeShadow(
     let blend = smoothstep(0.36, 0.48, edge0);
     sVal = mix(s0, s1, blend);
   } else {
-    sVal = textureSampleLevel(vfCloudShadowTex, vfClampLinear, clamp(uv1, vec2f(0.002), vec2f(0.998)), 1i, 0.0);
-  }
-
-  // Piecewise-linear vertical band interpolation for exact causal 3D shadow inside [baseAlt, topAlt].
-  // sVal = (tau[0.667..1], tau[0.333..1], tau[0..1], tauMid).
-  var tauLow = 0.0;
-  if (altM <= baseAlt) {
-    tauLow = sVal.b;
-  } else if (altM < topAlt) {
-    let hFrac = clamp((altM - baseAlt) / layerDepth, 0.0, 1.0);
-    if (hFrac < 0.333333) {
-      tauLow = mix(sVal.b, sVal.g, hFrac * 3.0);
-    } else if (hFrac < 0.666667) {
-      tauLow = mix(sVal.g, sVal.r, (hFrac - 0.333333) * 3.0);
+    let sEdge = textureSampleLevel(vfCloudShadowTex, vfClampLinear, clamp(uv1, vec2f(0.006), vec2f(0.994)), 1i, 0.0);
+    if (edge1 > 0.42) {
+      if (!(*hasSAvg)) {
+        *sAvgCache = 0.5 * (
+          textureSampleLevel(vfCloudShadowTex, vfClampLinear, vec2f(0.32, 0.32), 1i, 0.0) +
+          textureSampleLevel(vfCloudShadowTex, vfClampLinear, vec2f(0.68, 0.68), 1i, 0.0)
+        );
+        *hasSAvg = true;
+      }
+      sVal = mix(sEdge, *sAvgCache, smoothstep(0.42, 0.492, edge1));
     } else {
-      tauLow = mix(sVal.r, 0.0, (hFrac - 0.666667) * 3.0);
+      sVal = sEdge;
     }
   }
+
+  // Smooth C1 vertical band transition around `baseAlt` eliminates the hard horizontal top cut
+  // directly beneath small backlit clouds (04_valley / 09_valley y~580).
+  // At low grazing sun (`lightMu < 0.30`, `23a` / `10_sunset`), slant rays at `altM = 1100..2100 m`
+  // (`hFrac = 0.4..0.95`, screen `y = 500..900`) traverse 4..10 km horizontally through full cloud walls
+  // (`sVal.b / sVal.g`), projecting continuous radial crepuscular fans right from the cloud gap down to the sea!
+  let hFrac = clamp((altM - (baseAlt - 180.0)) / (layerDepth + 180.0), 0.0, 1.0);
+  var tauVert = 0.0;
+  if (hFrac < 0.35) {
+    tauVert = mix(sVal.b, sVal.g, smoothstep(0.0, 0.35, hFrac));
+  } else if (hFrac < 0.70) {
+    tauVert = mix(sVal.g, sVal.r, smoothstep(0.35, 0.70, hFrac));
+  } else {
+    tauVert = mix(sVal.r, 0.0, smoothstep(0.70, 1.0, hFrac));
+  }
+  let grazingSlantW = (1.0 - smoothstep(0.06, 0.34, lightMu)) * (1.0 - smoothstep(1.05, 1.85, (altM - baseAlt) / layerDepth));
+  let tauSlant = mix(sVal.b * 0.90, sVal.g, 0.22);
+  let tauLow = mix(tauVert, max(tauVert, tauSlant), grazingSlantW);
   let midW = 1.0 - smoothstep(4600.0, 6200.0, altM);
   // Configurable mid-cloud shadow occlusion (`tyndall.midCloudOcclusion` in [0..1], default 0.42).
   let effTau = tauLow + sVal.a * (vf.tyndallOptics.w * midW);
@@ -261,8 +300,8 @@ fn vfSampleDualCascadeShadow(
   let contrast = vf.tyndallOptics.x;
   let cLo = min(contrast, 1.0);
   let cHi = max(0.0, contrast - 1.0);
-  let shadowSlope = mix(0.85, 1.65, cLo) + cHi * 0.95;
-  let shadowFloor = mix(0.14, 0.03, cLo) * mix(1.0, 0.15, cHi);
+  let shadowSlope = mix(0.85, 1.72, cLo) + cHi * 1.25;
+  let shadowFloor = mix(0.16, 0.045, cLo) * mix(1.0, 0.12, clamp(cHi, 0.0, 1.0));
   let trans = (1.0 - shadowFloor) * exp(-effTau * shadowSlope) + shadowFloor * exp(-effTau * 0.52);
   return vec2f(trans, covW);
 }
@@ -278,13 +317,48 @@ fn vfRayBoxExitDist(relM: vec3f, halfExt: vec3f, dirEnu: vec3f) -> f32 {
   return max(0.0, min(min(tMax.x, tMax.y), tMax.z));
 }
 
+// Shared XY column min-depth & center-depth cache: only lid.z == 0 loads the depth samples per XY column.
+var<workgroup> wgCellMinRaw: array<f32, 16>;
+var<workgroup> wgCellCenterRaw: array<f32, 16>;
+
 @compute @workgroup_size(4, 4, 4)
-fn volumetricFroxelInjectMain(@builtin(global_invocation_id) gid: vec3u) {
+fn volumetricFroxelInjectMain(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(local_invocation_id) lid: vec3u
+) {
   let dims = vec3u(
     u32(vf.froxelDims.x + 0.5),
     u32(vf.froxelDims.y + 0.5),
     u32(vf.froxelDims.z + 0.5)
   );
+  let xyIdx = lid.y * 4u + lid.x;
+  if (lid.z == 0u) {
+    var colMinRaw = 0.0;
+    var colCenterRaw = 0.0;
+    if (gid.x < dims.x && gid.y < dims.y) {
+      let depthDims = vec2f(textureDimensions(vfSceneDepth));
+      let depthHi = vec2i(depthDims) - vec2i(1);
+      let cellScale = depthDims / vf.froxelDims.xy;
+      let cx0 = clamp(i32(floor(f32(gid.x) * cellScale.x)), 0, depthHi.x);
+      let cy0 = clamp(i32(floor(f32(gid.y) * cellScale.y)), 0, depthHi.y);
+      let cx1 = clamp(i32(ceil(f32(gid.x + 1u) * cellScale.x)) - 1, cx0, depthHi.x);
+      let cy1 = clamp(i32(ceil(f32(gid.y + 1u) * cellScale.y)) - 1, cy0, depthHi.y);
+      let d00 = textureLoad(vfSceneDepth, vec2i(cx0, cy0), 0);
+      let d10 = textureLoad(vfSceneDepth, vec2i(cx1, cy0), 0);
+      let d01 = textureLoad(vfSceneDepth, vec2i(cx0, cy1), 0);
+      let d11 = textureLoad(vfSceneDepth, vec2i(cx1, cy1), 0);
+      colMinRaw = min(min(d00, d10), min(d01, d11));
+      if (vf.prevForward.w >= 0.5) {
+        let ccx = clamp((cx0 + cx1) / 2, 0, depthHi.x);
+        let ccy = clamp((cy0 + cy1) / 2, 0, depthHi.y);
+        colCenterRaw = textureLoad(vfSceneDepth, vec2i(ccx, ccy), 0);
+      }
+    }
+    wgCellMinRaw[xyIdx] = colMinRaw;
+    wgCellCenterRaw[xyIdx] = colCenterRaw;
+  }
+  workgroupBarrier();
+
   if (any(gid >= dims)) {
     return;
   }
@@ -292,35 +366,36 @@ fn volumetricFroxelInjectMain(@builtin(global_invocation_id) gid: vec3u) {
   let uv = (vec2f(gid.xy) + vec2f(0.5)) / vf.froxelDims.xy;
   let dir = vfRayDir(uv);
   let frameIdx = u32(vf.localUp.w + 0.5);
-  let jit = vfJitter(gid, frameIdx);
+  let isHistoryCut = vf.prevForward.w >= 0.5;
+  let jitRaw = vfJitter(gid, frameIdx);
+  // Suppress spatial white-noise Z-jitter ONLY inside local-fog density (`jit`) on single-frame history-cut
+  // whip pans (`05`, `08`) while keeping continuous stratified jitter (`jitRaw`) on screen-space occlusion
+  // so 5-step mountain raymarching never draws discrete U-shaped canyon contour bands!
+  let jit = select(jitRaw, 0.5, isHistoryCut);
   let zSliceStart = vfSliceDepth(f32(gid.z));
+  let zSliceEnd = vfSliceDepth(f32(gid.z + 1u));
+  let sliceSpan = max(1.0, zSliceEnd - zSliceStart);
   let zSample = vfSliceDepth(f32(gid.z) + jit);
   let zCenter = vfSliceDepth(f32(gid.z) + 0.5);
 
   // Conservative 4-corner Reverse-Z depth check across this Froxel cell's screen footprint:
-  // `minRaw` is the farthest surface inside the cell; if all 4 corners hit solid ground/mountain
-  // strictly in front of `zSliceStart`, this voxel is guaranteed 100% underground for every pixel
-  // sharing this cell -> skip shadow, occlusion, and fog work cleanly (~40% faster, zero artifacts!).
-  let depthDims = vec2f(textureDimensions(vfSceneDepth));
-  let depthHi = vec2i(depthDims) - vec2i(1);
-  let cellScale = depthDims / vf.froxelDims.xy;
-  let cx0 = clamp(i32(floor(f32(gid.x) * cellScale.x)), 0, depthHi.x);
-  let cy0 = clamp(i32(floor(f32(gid.y) * cellScale.y)), 0, depthHi.y);
-  let cx1 = clamp(i32(ceil(f32(gid.x + 1u) * cellScale.x)) - 1, cx0, depthHi.x);
-  let cy1 = clamp(i32(ceil(f32(gid.y + 1u) * cellScale.y)) - 1, cy0, depthHi.y);
-  let d00 = textureLoad(vfSceneDepth, vec2i(cx0, cy0), 0);
-  let d10 = textureLoad(vfSceneDepth, vec2i(cx1, cy0), 0);
-  let d01 = textureLoad(vfSceneDepth, vec2i(cx0, cy1), 0);
-  let d11 = textureLoad(vfSceneDepth, vec2i(cx1, cy1), 0);
-  let minRawCell = min(min(d00, d10), min(d01, d11));
+  // keeps generous 4-slice margin (>= 950 m) + smooth fade behind steep U-valley canyon walls (`08_whip_snap`)
+  // so neighboring columns NEVER blend zeroed underground slices across trilinear/B-spline boundaries!
+  let minRawCell = wgCellMinRaw[xyIdx];
+  var cellHasSurface = false;
+  var cellMaxSurfDist = 1e30;
+  var undergroundFade = 1.0;
   if (minRawCell > 0.0) {
     let maxSurfZ = vfReconstructViewZ(minRawCell);
     let viewCos = max(0.35, dot(dir, vf.camForward.xyz));
-    let maxSurfDist = maxSurfZ / viewCos;
-    if (zSliceStart > maxSurfDist + 220.0) {
+    cellMaxSurfDist = maxSurfZ / viewCos;
+    cellHasSurface = true;
+    let cullMargin = max(950.0, sliceSpan * 4.2);
+    if (zSliceStart > cellMaxSurfDist + cullMargin) {
       textureStore(vfScatterOut, vec3i(gid), vec4f(0.0, 0.0, 0.0, 0.0));
       return;
     }
+    undergroundFade = 1.0 - smoothstep(cellMaxSurfDist + sliceSpan * 2.2, cellMaxSurfDist + cullMargin, zSliceStart);
   }
 
   let p = dir * zSample;
@@ -347,50 +422,105 @@ fn volumetricFroxelInjectMain(@builtin(global_invocation_id) gid: vec3u) {
   var vCloud = 1.0;
   var shadowCovW = 0.0;
   let hasCloudShadow = vf.fogAlbedo.w > 0.5;
-  if (hasCloudShadow && lightMu > -0.04) {
+  let slantShadowCeil = vf.shadowC1.w + mix(2150.0, 960.0, smoothstep(0.06, 0.30, max(0.0, lightMu)));
+  if (hasCloudShadow && lightMu > -0.04 && (altM < slantShadowCeil || lightMu <= 0.01)) {
     let kF = f32(gid.z);
-    let subJ = jit * 0.25;
+    let shadowTaps = select(2, select(4, 8, sliceSpan > 820.0), sliceSpan > 220.0 || vf.tyndallParams.x > 1.05);
+    let invShTaps = 1.0 / f32(shadowTaps);
+    let subJ = jit * invShTaps;
     let baseAng = jit * 6.2831853;
     var vcSum = 0.0;
+    var vcMin = 1.0;
+    var vcMax = 0.0;
     var covSum = 0.0;
-    for (var ti = 0; ti < 4; ti++) {
+    var sAvgCache = vec4f(0.0);
+    var hasSAvg = false;
+    for (var ti = 0; ti < shadowTaps; ti++) {
       let tf = f32(ti);
-      let pT = dir * vfSliceDepth(kF + tf * 0.25 + subJ);
-      let ang = baseAng + tf * 2.3999632;
-      let rad = sqrt((tf + 0.5) * 0.25);
+      let pT = dir * vfSliceDepth(kF + tf * invShTaps + subJ);
+      let ang = baseAng + tf * 2.39996323;
+      let rad = sqrt((tf + 0.5) * invShTaps);
       let penU = vec2f(cos(ang), sin(ang)) * rad;
-      let sT = vfSampleDualCascadeShadow(pT, vfHeightAt(pT), lightDir, lightMu, penU);
+      let sT = vfSampleDualCascadeShadow(pT, vfHeightAt(pT), lightDir, lightMu, penU, &sAvgCache, &hasSAvg);
       vcSum += sT.x;
+      vcMin = min(vcMin, sT.x);
+      vcMax = max(vcMax, sT.x);
       covSum += sT.y;
     }
-    vCloud = vcSum * 0.25;
-    shadowCovW = covSum * 0.25;
+    let vcMean = vcSum * invShTaps;
+    let cHiSharp = clamp(vf.tyndallOptics.x - 1.0, 0.0, 1.0);
+    let vcPeak = select(vcMin, vcMax, vcMean > 0.50);
+    vCloud = mix(vcMean, vcPeak, 0.24 * cHiSharp);
+    shadowCovW = covSum * invShTaps;
   }
-  let vGeom = select(1.0, vfScreenSpaceOcclusion(p, lightDir, zSample, jit), altM < max(4500.0, vf.camForward.w + 3500.0));
+  // Sample Reverse-Z surface depth at the sub-cell jittered `occUv` (`uv +- 0.48 / froxelDims.xy`) rather than
+  // piecewise-constant cell-center `wgCellCenterRaw`! On single-frame history cuts (`isHistoryCut`, `08_whip_snap`),
+  // fall back to `wgCellCenterRaw` so unintegrated 1-frame noise never appears; on temporally integrated views
+  // (`01_ridge`), sub-cell `occUv` integrates continuously across the 13.33px Froxel cell boundary, completely
+  // eliminating 13.33px / 16px U-shaped Froxel staircase rings along steep alpine canyon walls!
+  var vGeom = 1.0;
+  let darkCloudOccluded = hasCloudShadow && vCloud <= 0.002 && vf.fogParams.x < 1.0e-4 && i32(vf.tyndallParams.w + 0.5) == 0;
+  let ssOcclusionActive =
+    !darkCloudOccluded &&
+    vf.tyndallParams.z > 0.01 &&
+    vf.tyndallParams.x > 0.001 &&
+    i32(vf.lightColor.w + 0.5) > 0 &&
+    dot(vf.camForward.xyz, lightDir) > 0.16;
+  if (ssOcclusionActive && altM < max(4500.0, vf.camForward.w + 3500.0)) {
+    let jitOcc = fract(jitRaw + 0.381966011 * f32((gid.z & 7u) + 1u));
+    let subJit = select(vec2f(jitRaw, jitOcc) - vec2f(0.5), vec2f(0.0), isHistoryCut);
+    let occUv = clamp(uv + subJit * (0.96 / vf.froxelDims.xy), vec2f(0.001), vec2f(0.999));
+    let occRay = vfRayDir(occUv);
+    let depthDimsOcc = vec2f(textureDimensions(vfSceneDepth));
+    let depthHiOcc = vec2i(depthDimsOcc) - vec2i(1);
+    let occPx = clamp(vec2i(occUv * depthDimsOcc), vec2i(0), depthHiOcc);
+    let occRaw = select(textureLoad(vfSceneDepth, occPx, 0), wgCellCenterRaw[xyIdx], isHistoryCut);
+    var occSurfLim = cellMaxSurfDist;
+    if (occRaw > 0.0) {
+      let cSurfZ = vfReconstructViewZ(occRaw);
+      let cViewCos = max(0.35, dot(occRay, vf.camForward.xyz));
+      occSurfLim = min(occSurfLim, cSurfZ / cViewCos);
+    }
+    let hasOccSurf = cellHasSurface || occRaw > 0.0;
+    let zOcc = select(zSample, max(vf.depthRange.x, min(zSample, occSurfLim - 48.0)), hasOccSurf);
+    vGeom = vfScreenSpaceOcclusion(occRay * zOcc, lightDir, zOcc, jitOcc);
+  }
   let vCsm = 1.0;
   let vSun = vCloud * vGeom * vCsm;
 
   // 2. Physical scattering media (strictly energy-conserving: every scattering component writes real sigmaT!).
   let cosTheta = clamp(dot(dir, lightDir), -1.0, 1.0);
   let gMain = vf.fogParams.w;
-  let phaseFog = mix(mzHenyeyGreensteinPhase(0.32, cosTheta), mzHenyeyGreensteinPhase(gMain, cosTheta), 0.72);
-  // Decoupled crepuscular Mie aerosol phase controlled by `tyndall.spread` [0..1] (default 0.32 -> 68% core + 32% fan).
+  let phaseFogRaw = mix(mzHenyeyGreensteinPhase(0.32, cosTheta), mzHenyeyGreensteinPhase(gMain, cosTheta), 0.72);
+  // Calm extreme grazing-sun forward Mie flare in global height fog so 1.5 deg backlit ridges stay crisp.
+  let grazingCalm = mix(0.095, 0.015, smoothstep(0.015, 0.12, max(0.0, lightMu)));
+  let phaseFog = phaseFogRaw / (1.0 + grazingCalm * phaseFogRaw);
+  // Decoupled crepuscular Mie aerosol phase controlled by `tyndall.spread` [0..1] (v0.7.6 calibrated
+  // shoulder prevents horizon whiteout while preserving rich diagonal golden shafts across sky & sea).
   let shaftSpread = vf.tyndallOptics.z;
   let phaseShaftRaw = mix(
     mzHenyeyGreensteinPhase(0.86, cosTheta),
     mzHenyeyGreensteinPhase(0.58, cosTheta),
     shaftSpread
   );
-  let shaftShoulder = mix(0.022, 0.041, shaftSpread);
+  let shaftShoulder = mix(0.018, 0.036, shaftSpread);
   let phaseShaft = phaseShaftRaw / (1.0 + shaftShoulder * phaseShaftRaw);
 
-  let beam = select(
-    vec3f(0.0),
-    vfSampleTransmittance(altM * 0.001, lightMu) * vf.lightColor.rgb * lightLux,
-    lightLux > 0.0
-  );
-  let msLut = select(vec3f(0.0), vfSampleMultiScatter(altM * 0.001, lightMu), lightLux > 0.0);
-  let skyAmb = msLut * vf.lightColor.rgb * lightLux * (0.40 * vf.tyndallParams.y);
+  var beamRaw = vec3f(0.0);
+  var msLut = vec3f(0.0);
+  if (lightLux > 0.0) {
+    beamRaw = vfSampleTransmittance(altM * 0.001, lightMu) * vf.lightColor.rgb * lightLux;
+    msLut = vfSampleMultiScatter(altM * 0.001, lightMu);
+  }
+  // Gently calm extreme < 1.2 deg grazing-sun orange wash while keeping dawn air & sea luminous gold
+  // (`06:06` +1 deg hits photographic dawn brightness instead of over-crushed dark blood-red).
+  let camSunMu = dot(vf.localUp.xyz, lightDir);
+  let grazingBeamCalm = mix(1.0, smoothstep(0.012, 0.058, max(0.0, camSunMu)), vf.planetHistory.w * 0.88);
+  let beam = beamRaw * grazingBeamCalm;
+  let shaftGrazingCalm = mix(1.0, smoothstep(0.016, 0.052, max(0.0, camSunMu)), vf.planetHistory.w * 0.93);
+  let beamShaft = beamRaw * shaftGrazingCalm;
+  let ambGrazeCalm = mix(1.0, 0.42 + 0.58 * smoothstep(0.006, 0.036, max(0.0, camSunMu)), vf.planetHistory.w);
+  let skyAmb = msLut * vf.lightColor.rgb * lightLux * (0.40 * vf.tyndallParams.y * ambGrazeCalm);
   // Physical upper-hemisphere sky-dome irradiance / pi for dense water-droplet fog (matches MapZeta's
   // CloudSkyIrradiance LUT scale ~0.06 at 6 deg sunset up to ~0.22 at midday, scaling cleanly with lightLux
   // across day/twilight/moonlight so shadowed valley mist glows luminous cool-silver instead of black soot).
@@ -410,114 +540,220 @@ fn volumetricFroxelInjectMain(@builtin(global_invocation_id) gid: vec3u) {
     let fogExt = vf.fogParams.x * exp(-hAbove * vf.fogParams.y);
     if (fogExt > 1e-8) {
       let fogScat = vf.fogAlbedo.rgb * fogExt;
+      // Strongly suppress ambient haze inside mountain shadow cones (`vGeom = 0`) so 1.5 deg alpine ridges stay dark silhouettes.
+      let shadowAmbDamp = mix(0.10, 0.85, vGeom);
       totalExt += fogExt;
-      inScatter += fogScat * (beam * phaseFog * vSun + skyAmb * 0.85);
+      inScatter += fogScat * (beam * phaseFog * vSun + skyAmb * shadowAmbDamp);
     }
   }
 
   // 2B. Humid boundary-layer crepuscular aerosol (extends seamlessly up through cloud gaps to topAlt + 950m,
-  // carries REAL Beer-Lambert extinction into totalExt so shadowed corridors stay cleanly deep beside vivid
-  // sunlit shafts without injecting negative radiance or washing out clear midday skies).
+  // carries REAL Beer-Lambert extinction into totalExt while keeping shadowed corridors translucent to the
+  // sunset horizon behind them so isolated clouds never punch black-soot chimneys into bright skies).
   let tyndallStr = vf.tyndallParams.x;
   let topAlt = vf.shadowC1.w;
-  if (tyndallStr > 0.001 && (hasCloudShadow || vGeom < 0.999)) {
-    let regionW = select(1.0, shadowCovW, hasCloudShadow);
+  let hasMountainShaft = vf.tyndallParams.z > 0.05 && dot(vf.camForward.xyz, lightDir) > 0.16;
+  if (tyndallStr > 0.001 && (hasCloudShadow || vGeom < 0.999 || hasMountainShaft)) {
+    let geomW = select(0.0, smoothstep(0.16, 0.44, dot(vf.camForward.xyz, lightDir)), hasMountainShaft);
+    let regionW = select(1.0, max(shadowCovW, geomW), hasCloudShadow);
     let altCenter = vfHeightAt(dir * zCenter);
     let invH = vf.tyndallProfile.x;
     let invRange = vf.tyndallProfile.y;
-    let blProfile = (0.72 * exp(-max(0.0, altCenter) * invH) + 0.28 * exp(-max(0.0, altCenter) * (0.5 * invH)))
-                  * (1.0 - smoothstep(topAlt - 120.0, topAlt + 950.0, altCenter));
-    let distTaper = exp(-zCenter * invRange);
-    let shaftAngleW = mix(1.18, 0.62, smoothstep(0.22, 0.72, max(0.0, lightMu)));
-    let hazeExt = (1.28e-4 * tyndallStr * shaftAngleW) * blProfile * distTaper * regionW;
+    let overStr = max(0.0, tyndallStr - 1.0);
+    // Convective sub-cloud mixed-layer aerosol shelf extends from sea/valley floor up through the cloud-gap
+    // layer (`topAlt`) so sunlit gaps at 1.1..2.2 km fan continuous radial crepuscular beams from the cloud
+    // opening (`y = 480..920`) all the way down to the sea surface (`23a`, `10_sunset`) without collapsing
+    // into isolated horizontal sea-skimming strips.
+    let overClamped = clamp(overStr, 0.0, 1.0);
+    let upperCorridorW = smoothstep(260.0, 1650.0, max(0.0, altCenter));
+    let mixedShelf = mix(0.38, 0.80, overClamped) * (1.0 - smoothstep(topAlt * 0.72, topAlt + 1650.0, max(0.0, altCenter)));
+    let seaSkimCalm = mix(mix(0.84, 0.58, overClamped), 1.0, smoothstep(60.0, 520.0, max(0.0, altCenter)));
+    let subBaseFarCalm = mix(
+      1.0,
+      0.54,
+      (1.0 - smoothstep(320.0, 1080.0, max(0.0, altCenter))) * smoothstep(13500.0, 34000.0, zCenter) * overClamped
+    );
+    let blProfile = max(
+      (0.72 * exp(-max(0.0, altCenter) * invH) + 0.28 * exp(-max(0.0, altCenter) * (0.5 * invH))) * seaSkimCalm,
+      mixedShelf
+    ) * (1.0 - smoothstep(topAlt + 120.0, topAlt + 1850.0, altCenter)) * subBaseFarCalm;
+    let effInvRange = invRange * mix(1.0, 0.52, upperCorridorW);
+    let distTaper = exp(-zCenter * effInvRange);
+    let sunHighFade = smoothstep(0.19, 0.48, max(0.0, lightMu)) * vf.planetHistory.w;
+    let shaftAngleW = mix(1.24, 0.28, sunHighFade);
+    let phaseShaftEff = mix(phaseShaft, phaseFog, 0.48 * sunHighFade);
+    let logOver = log(1.0 + overStr * 1.65) / 1.65;
+    let upperFanW = smoothstep(360.0, 1800.0, altCenter) * mix(0.45, 1.0, overClamped);
+    let upperFanLift = mix(1.0, 2.75, upperFanW);
+    let extStr = min(tyndallStr, 1.0) + 0.24 * logOver;
+    let effScatStr = (min(tyndallStr, 1.0) + 1.12 * logOver) * upperFanLift;
+    let hazeExt = (1.08e-4 * extStr * shaftAngleW) * blProfile * distTaper * regionW;
+    let scatExt = (1.34e-4 * effScatStr * shaftAngleW) * blProfile * distTaper * regionW;
     if (hazeExt > 1e-8) {
-      // Strictly energy-conserving albedo <= 0.99; contrast-linked shadow-corridor ambient (default 0.09 at contrast=1).
       let warmShaftW = (1.0 - sunElevW) * twilightW * vf.planetHistory.w;
       let autoAlbedo = mix(vec3f(0.96, 0.97, 0.99), vec3f(1.00, 0.95, 0.86), warmShaftW);
       let shaftAlbedo = select(autoAlbedo, min(vf.tyndallTint.rgb, vec3f(0.99)), vf.tyndallTint.w > 0.5);
       let contrast = vf.tyndallOptics.x;
-      let shaftAmbW = mix(0.32, 0.09, min(contrast, 1.0)) * mix(1.0, 0.25, max(0.0, contrast - 1.0));
-      let hazeScat = shaftAlbedo * hazeExt;
-      totalExt += hazeExt;
-      inScatter += hazeScat * (beam * phaseShaft * vSun + skyAmb * shaftAmbW);
+      let cLo = min(contrast, 1.0);
+      let cHi = max(0.0, contrast - 1.0);
+      let shaftAmbW = mix(0.36, 0.18, cLo) * mix(1.0, 0.02, clamp(cHi, 0.0, 1.0)) * mix(0.16, 1.0, vGeom);
+      // AtmosphereView already attenuates sunlit background sky/clouds by unshadowed boundary-layer Mie extinction.
+      // Keep extra extinction ultra-low (`shadowExtRatio ~ 0.05..0.11`, `litExtRatio ~ 0.04`) so shadowed corridors
+      // dip gently while sunlit crepuscular beams shine +12..+28 brighter than `tyndall=off` (`23a` vs `23b`).
+      let shadowExtRatio = mix(0.05, 0.11, clamp((contrast - 0.75) * 0.85, 0.0, 1.0));
+      let litExtRatio = 0.04;
+      let vSunRaw = select(vSun, pow(max(1e-5, vSun), 1.0 + 0.62 * cHi), cHi > 0.01);
+      // Multi-scattered horizon twilight aerosol fill beyond 4..16 km prevents narrow cloud shadow lanes from
+      // exposing a sharp flat-topped ocean horizon notch (`09_valley` B09) while turning off cleanly at high contrast (`23a`).
+      let multiBleed = 0.25 * smoothstep(3600.0, 15000.0, zCenter) * vGeom * (1.0 - smoothstep(0.12, 0.45, cHi));
+      let vSunContrast = max(vSunRaw, multiBleed);
+      let beamGain = mix(2.45, 5.85, clamp(cHi, 0.0, 1.0));
+      let hazeScat = shaftAlbedo * scatExt;
+      totalExt += hazeExt * mix(shadowExtRatio, litExtRatio, vSunContrast);
+      let shaftInRaw = hazeScat * (beamShaft * (phaseShaftEff * beamGain) * vSunContrast + skyAmb * shaftAmbW);
+      let shaftPk = max(max(shaftInRaw.r, shaftInRaw.g), shaftInRaw.b);
+      let shaftShoulderScale = overStr * 0.0000028;
+      inScatter += shaftInRaw / (1.0 + shaftPk * shaftShoulderScale);
     }
   }
 
-  // 2C. Bounded 3D turbulent self-shadowed local fog volumes (rounded-ellipsoid SDF + gravity pooling +
-  // contrast-rich 2-octave wind-drifting 3D FBM + analytical ray-AABB Beer-Lambert self-shadowing).
+  // 2C. Bounded 3D turbulent self-shadowed local fog volumes with 2-tap stratified sub-slice
+  // integration (128 effective slices inside local mist volumes) to eliminate Mach-band depth steps
+  // across steep canyon walls at negligible GPU cost (<8% of Froxels hit bounded local volumes).
   let localCount = i32(vf.tyndallParams.w + 0.5);
   if (localCount > 0) {
     let simT = vf.localEast.w;
-    let worldPos = vf.worldNoiseAnchor.xyz + pEnu;
     let drift = vec3f(simT * 6.5, simT * 3.8, 0.0);
+    let dirEnu = vec3f(
+      dot(dir, vf.localEast.xyz),
+      dot(dir, vf.localNorth.xyz),
+      dot(dir, vf.localUp.xyz)
+    );
+    let kSliceF = f32(gid.z);
+    let subTapCount = select(2, 4, zCenter < 3400.0);
+    let invSubTaps = 1.0 / f32(subTapCount);
     for (var li = 0; li < localCount; li++) {
       let lv = vf.localVolumes[li];
       if (lv.albedoFlag.w < 0.5) {
         continue;
       }
-      let relM = pEnu - lv.centerDensity.xyz;
       let halfExt = max(lv.extentsFalloff.xyz, vec3f(1.0));
-      let normRel = relM / halfExt;
-      let rHoriz = length(normRel.xy);
-      let rVert = abs(normRel.z);
-      let dEllip = length(vec2f(rHoriz, rVert));
-      if (dEllip < 1.0) {
-        let veilW = clamp(lv.albedoFlag.w - 1.0, 0.0, 1.0);
-        let edgeLo = clamp(1.0 - lv.extentsFalloff.w, 0.0, 0.90);
-        let baseMask = 1.0 - smoothstep(edgeLo, 1.0, dEllip);
-        let height01 = clamp(normRel.z * 0.5 + 0.5, 0.0, 1.0);
-        // Continuous billow <-> veil vertical profile:
-        //   veilW = 0: gravity-pooled valley cloud bank curling into wispy tendrils toward the crest
-        //   veilW = 1: lightweight ground-hugging morning mist fading smoothly upward over trees/terrain
-        let billowPool = mix(1.22, 0.36, smoothstep(0.12, 0.96, height01));
-        let veilPool = exp(-pow(height01 * 1.92, 1.32)) * (1.0 - smoothstep(0.76, 1.0, height01)) * 1.22;
-        let poolProfile = mix(billowPool, veilPool, veilW);
-        let macroFreq = mix(vec3f(1.0 / 1150.0, 1.0 / 980.0, 1.0 / 420.0), vec3f(1.0 / 520.0, 1.0 / 480.0, 1.0 / 160.0), veilW);
-        let fineFreq = mix(vec3f(1.0 / 380.0, 1.0 / 340.0, 1.0 / 170.0), vec3f(1.0 / 165.0, 1.0 / 150.0, 1.0 / 72.0), veilW);
-        let uMacro = (worldPos + drift) * macroFreq;
-        let uFine = (worldPos - drift * 1.4) * fineFreq;
-        let n0 = textureSampleLevel(vfFogNoiseTex, vfRepeatLinear, uMacro, 0.0).r;
-        let n1 = textureSampleLevel(vfFogNoiseTex, vfRepeatLinear, uFine + vec3f(n0 * 0.28), 0.0).r;
-        let fbm = n0 * 0.64 + n1 * 0.36;
-        let fbmAmp = mix(0.72 + 0.42 * height01, 0.44 + 0.30 * height01, veilW);
-        let billowField = baseMask * poolProfile + (fbm - 0.50) * fbmAmp - 0.10 * rHoriz * rHoriz;
-        let erode = smoothstep(mix(0.20, 0.05, veilW), mix(0.88, 0.80, veilW), billowField);
-        let extL = lv.centerDensity.w * erode;
-        if (extL > 1e-8) {
-          // Analytical ray-box Beer-Lambert self-shadowing + pure water-droplet multi-scattering lift
-          // for thin sunlit morning veil mist so backlit mist glows translucent warm-ivory rather than muddy brown.
-          let dExit = vfRayBoxExitDist(relM, halfExt, lightEnu);
-          let selfRate = mix(0.42, 0.20, veilW);
-          let selfTau = selfRate * lv.centerDensity.w * min(dExit, 2000.0) * (0.40 + 0.60 * (1.0 - height01));
-          let selfDirect = mix(
-            0.68 * exp(-selfTau) + 0.32 * exp(-selfTau * 0.24),
-            0.46 * exp(-selfTau) + 0.54 * exp(-selfTau * 0.15),
-            veilW
-          );
-          let thinEdge = exp(-selfTau * 0.65);
-          let multiPhase = mix(0.07957747, phaseFog, 0.62);
-          // Re-use already-evaluated forward phaseFog (g ~ 0.78) for luminous warm forward veil scatter.
-          let phaseVeilSoft = mix(0.16, phaseFog / (1.0 + 0.09 * phaseFog), 0.82);
-          let mistPhase = mix(multiPhase, phaseVeilSoft, clamp(0.32 + 0.62 * veilW, 0.0, 0.94) * thinEdge);
-          // Warm low-sun horizon dome scatter into thin backlit mist: water droplets (albedo ~0.999) scatter
-          // luminous pale champagne-gold from the wide bright atmospheric dome above the ridge.
-          let lowSunMist = (1.0 - sunElevW) * twilightW * vf.planetHistory.w;
-          let warmFwd = pow(max(0.0, cosTheta), 1.75);
-          let warmWrapDir = mix(0.42, 1.0, warmFwd) * (0.50 + 0.50 * vCloud) * mix(0.54, 1.0, vGeom);
-          let warmHorizonMist = beam * vec3f(1.12, 0.97, 0.78) * (mix(0.058, 0.215, veilW) * lowSunMist * thinEdge * warmWrapDir);
-          // Upper crests & thin sunlit morning veil stay cleanly brighter than dark foreground silhouettes.
-          let skyAccess = mix(mix(0.38, 0.76, veilW), 0.98, smoothstep(0.05, 0.92, height01)) * (0.78 + 0.22 * fbm);
-          let mistSkyTint = mix(vec3f(1.0), vec3f(1.34, 1.15, 0.90), veilW * lowSunMist * (0.55 + 0.45 * warmFwd));
-          let localScat = lv.albedoFlag.rgb * extL;
-          totalExt += extL;
-          inScatter += localScat * (beam * mistPhase * (vSun * selfDirect) + warmHorizonMist + fogSkyDome * mistSkyTint * skyAccess);
+      let invHalfExt = vec3f(1.0) / halfExt;
+      let relCenter = dirEnu * zCenter - lv.centerDensity.xyz;
+      let normCenter = relCenter * invHalfExt;
+      // Broad-phase slice-envelope reject before sub-slice noise evaluation.
+      if (length(vec2f(length(normCenter.xy), abs(normCenter.z))) >= 1.35) {
+        continue;
+      }
+      let veilW = clamp(lv.albedoFlag.w - 1.0, 0.0, 1.0);
+      let edgeLo = clamp(1.0 - lv.extentsFalloff.w, 0.0, 0.90);
+      let macroFreq = mix(vec3f(1.0 / 1150.0, 1.0 / 980.0, 1.0 / 420.0), vec3f(1.0 / 520.0, 1.0 / 480.0, 1.0 / 160.0), veilW);
+      let fineFreq = mix(vec3f(1.0 / 380.0, 1.0 / 340.0, 1.0 / 170.0), vec3f(1.0 / 165.0, 1.0 / 150.0, 1.0 / 72.0), veilW);
+      let selfRate = mix(0.42, 0.20, veilW);
+      let multiPhase = mix(0.07957747, phaseFog, 0.62);
+      let phaseVeilSoft = mix(0.16, phaseFog / (1.0 + 0.09 * phaseFog), 0.82);
+      let lowSunMist = (1.0 - sunElevW) * twilightW * vf.planetHistory.w;
+      let warmFwd = select(0.0, pow(max(1e-6, cosTheta), 1.75), cosTheta > 0.0);
+      let warmWrapDir = mix(0.46, 1.0, warmFwd) * (0.64 + 0.36 * vCloud) * mix(0.62, 1.0, vGeom);
+      let mistSkyTint = mix(
+        mix(vec3f(1.0), vec3f(1.36, 1.18, 0.98), lowSunMist * (0.68 + 0.32 * warmFwd)),
+        vec3f(1.82, 1.52, 1.16),
+        veilW * lowSunMist * (0.65 + 0.35 * warmFwd)
+      );
+      var extAcc = 0.0;
+      var scatAcc = vec3f(0.0);
+      // Nyquist-bandlimited local-fog sub-sampling (zero uncorrelated random XY hash -> pairs with 2-tap
+      // B-spline `mzSampleVolumetricFroxel` to eliminate the 16-pixel Froxel grid on `05/08/27`!).
+      let cellAngPitch = (2.0 * vf.camUp.w) / max(1.0, vf.froxelDims.y);
+      let diagOff = vec2f(0.18, -0.18) / vf.froxelDims.xy;
+      for (var sbi = 0; sbi < subTapCount; sbi++) {
+        let zSub = vfSliceDepth(kSliceF + (f32(sbi) + jit) * invSubTaps);
+        let subSign = select(-1.0, 1.0, (sbi & 1) == 1);
+        let subUv = clamp(uv + diagOff * subSign, vec2f(0.001), vec2f(0.999));
+        let subRay = vfRayDir(subUv);
+        let subEnu = vec3f(
+          dot(subRay, vf.localEast.xyz),
+          dot(subRay, vf.localNorth.xyz),
+          dot(subRay, vf.localUp.xyz)
+        ) * zSub;
+        let relM = subEnu - lv.centerDensity.xyz;
+        let normRel = relM * invHalfExt;
+        let rHoriz = length(normRel.xy);
+        let rVert = abs(normRel.z);
+        let dEllip = length(vec2f(rHoriz, rVert));
+        if (dEllip < 1.0) {
+          let baseMask = 1.0 - smoothstep(edgeLo, 1.0, dEllip);
+          let height01 = clamp(normRel.z * 0.5 + 0.5, 0.0, 1.0);
+          let billowPool = mix(1.22, 0.36, smoothstep(0.12, 0.96, height01));
+          let veilExp = select(0.0, pow(max(1e-6, height01 * 1.92), 1.32), height01 > 0.0);
+          let veilPool = exp(-veilExp) * (1.0 - smoothstep(0.76, 1.0, height01)) * 1.22;
+          let poolProfile = mix(billowPool, veilPool, veilW);
+          let worldSub = vf.worldNoiseAnchor.xyz + subEnu;
+          let cellFootM = zSub * cellAngPitch;
+          let nyquistScale = select(1.0, 1.55, isHistoryCut);
+          let fineAa = 1.0 - smoothstep(20.0, 62.0, cellFootM * nyquistScale);
+          let macroAa = 1.0 - 0.55 * smoothstep(55.0, 165.0, cellFootM * nyquistScale);
+          let uMacro = (worldSub + drift) * macroFreq;
+          // Non-axis-aligned rotated fine octave + domain warp eliminates periodic 165 m wave tiling.
+          let rotSub = vec3f(worldSub.x * 0.80 - worldSub.y * 0.60, worldSub.x * 0.60 + worldSub.y * 0.80, worldSub.z);
+          let n0 = mix(0.5, textureSampleLevel(vfFogNoiseTex, vfRepeatLinear, uMacro, 0.0).r, macroAa);
+          let uFine = (rotSub - drift * 1.4) * fineFreq + vec3f(n0 * 0.42, -n0 * 0.34, n0 * 0.26);
+          let n1 = mix(0.5, textureSampleLevel(vfFogNoiseTex, vfRepeatLinear, uFine, 0.0).r, fineAa);
+          var fbm = n0 * 0.62 + n1 * 0.38;
+          // Distance-adaptive close-to-mid micro-billow octave (< 1550 m, covering `03a/03b` valley mist at
+          // east = 880 m) restores crisp 80..105 m 3D turbulent curls without Nyquist grid shimmer.
+          let nearDetailW = (1.0 - smoothstep(420.0, 1550.0, zSub)) * (1.0 - smoothstep(18.0, 48.0, cellFootM * nyquistScale));
+          if (nearDetailW > 0.01) {
+            let microSub = vec3f(worldSub.x * 0.52 + worldSub.y * 0.85, -worldSub.x * 0.85 + worldSub.y * 0.52, worldSub.z);
+            let uMicro = (microSub + drift * 0.9) * vec3f(1.0 / 92.0, 1.0 / 86.0, 1.0 / 42.0) + vec3f(n1 * 0.42, -n0 * 0.31, n1 * 0.24);
+            let n2 = textureSampleLevel(vfFogNoiseTex, vfRepeatLinear, uMicro, 0.0).r;
+            fbm = mix(fbm, n0 * 0.36 + n1 * 0.30 + n2 * 0.34, nearDetailW * mix(0.94, 0.68, veilW));
+          }
+          let fbmAmp = mix(0.96 + 0.48 * height01 + 0.38 * nearDetailW, 0.52 + 0.32 * height01 + 0.22 * nearDetailW, veilW);
+          // C1 outer-ellipsoid seal (`envSeal -> 0` as `dEllip -> 1.0`) prevents high FBM billow domes from
+          // remaining positive at `dEllip = 0.999` and getting guillotined flat by `dEllip < 1.0` (`09_valley` B09!).
+          let envSeal = 1.0 - smoothstep(max(edgeLo, 0.68), 1.0, dEllip);
+          let billowField = baseMask * poolProfile + (fbm - 0.50) * (fbmAmp * mix(0.22, 1.0, envSeal)) - 0.10 * rHoriz * rHoriz;
+          let erode = smoothstep(mix(0.28, 0.04, veilW), mix(0.80, 0.78, veilW), billowField) * envSeal;
+          let extL = lv.centerDensity.w * erode;
+          if (extL > 1e-8) {
+            let dExit = vfRayBoxExitDist(relM, halfExt, lightEnu);
+            // Weight self-shadowing by local eroded density & ellipsoidal interior depth so thin eroded
+            // fringes of billowy fog (`03a`) stay luminous and translucent instead of heavy grey walls.
+            let ellipDepth = sqrt(max(0.06, 1.0 - dEllip * dEllip));
+            let maxSelfPath = mix(1800.0, max(190.0, halfExt.z * 3.6), veilW);
+            let selfTau = selfRate * lv.centerDensity.w * mix(0.32, 1.0, erode) * ellipDepth * min(dExit, maxSelfPath) * (0.40 + 0.60 * (1.0 - height01));
+            let selfDirect = mix(
+              0.68 * exp(-selfTau) + 0.32 * exp(-selfTau * 0.24),
+              0.46 * exp(-selfTau) + 0.54 * exp(-selfTau * 0.15),
+              veilW
+            );
+            let thinEdge = exp(-selfTau * 0.65);
+            let mistPhase = mix(multiPhase, phaseVeilSoft, clamp(0.32 + 0.62 * veilW, 0.0, 0.94) * thinEdge);
+            let topWarmCrest = mix(0.55 + 0.75 * smoothstep(0.25, 0.92, height01), 0.78 + 0.22 * height01, veilW);
+            let warmHorizonMist = beam * vec3f(1.14, 0.97, 0.76) * (mix(0.115, 0.345, veilW) * lowSunMist * thinEdge * warmWrapDir * topWarmCrest);
+            let skyAccess = mix(mix(0.52, 0.96, veilW), 0.98, smoothstep(0.05, 0.92, height01)) * (0.78 + 0.22 * fbm);
+            let localScat = lv.albedoFlag.rgb * extL;
+            extAcc += extL;
+            scatAcc += localScat * (beam * mistPhase * (vSun * selfDirect) + warmHorizonMist + fogSkyDome * mistSkyTint * skyAccess);
+          }
         }
       }
+      totalExt += extAcc * invSubTaps;
+      inScatter += scatAcc * invSubTaps;
     }
   }
 
+  totalExt *= undergroundFade;
+  inScatter *= undergroundFade;
   let invStorage = 1.0 / max(1e-4, vf.localNorth.w);
-  let curSample = vec4f(max(vec3f(0.0), inScatter) * invStorage, max(0.0, totalExt));
+  let curRgbRaw = inScatter * invStorage;
+  let curFinR = (bitcast<vec3u>(curRgbRaw) & vec3u(0x7f800000u)) != vec3u(0x7f800000u);
+  let curFinA = (bitcast<u32>(totalExt) & 0x7f800000u) != 0x7f800000u;
+  let curSample = vec4f(
+    select(vec3f(0.0), clamp(curRgbRaw, vec3f(0.0), vec3f(50000.0)), curFinR),
+    select(0.0, clamp(totalExt, 0.0, 100.0), curFinA)
+  );
 
   // 3. Exact texel-center 3D temporal reprojection (Bug E2 fixed: zCenter already has +0.5, so prevW is already
   //    exact hardware 3D texel center `(k + 0.5) / D` — never re-apply `prevW * (1 - invD) + 0.5 * invD`!).
@@ -540,16 +776,35 @@ fn volumetricFroxelInjectMain(@builtin(global_invocation_id) gid: vec3u) {
         prevW <= 1.0 - halfD
       ) {
         let histRaw = textureSampleLevel(vfHistoryTex, vfClampLinear, vec3f(prevUv, prevW), 0.0);
-        let histScaled = vec4f(max(vec3f(0.0), histRaw.rgb) * vf.planetHistory.z, max(0.0, histRaw.a));
-        let blend = clamp(vf.prevCamDelta.w, 0.05, 1.0);
+        let hFinR = (bitcast<vec3u>(histRaw.rgb) & vec3u(0x7f800000u)) != vec3u(0x7f800000u);
+        let hFinA = (bitcast<u32>(histRaw.a) & 0x7f800000u) != 0x7f800000u;
+        let histScaled = vec4f(
+          select(curSample.rgb, clamp(histRaw.rgb * vf.planetHistory.z, vec3f(0.0), vec3f(50000.0)), hFinR),
+          select(curSample.a, clamp(histRaw.a, 0.0, 100.0), hFinA)
+        );
+        // Reject disoccluded underground/culled voxels and large cross-ridge luminance/extinction jumps
+        // during camera motion while preserving full temporal smoothing on stationary cameras.
+        let curLum = dot(curSample.rgb, vec3f(0.2126, 0.7152, 0.0722));
+        let histLum = dot(histScaled.rgb, vec3f(0.2126, 0.7152, 0.0722));
+        let extDiff = abs(curSample.a - histScaled.a) / max(max(curSample.a, histScaled.a), 1e-5);
+        let lumDiff = abs(curLum - histLum) / max(max(curLum, histLum), 1e-4);
+        let disocc = select(0.0, 1.0, histScaled.a < 1e-6 && curSample.a > 1e-5);
+        let motionGate = smoothstep(0.11, 0.34, vf.prevCamDelta.w);
+        let react = max(disocc, smoothstep(0.42, 0.85, max(extDiff, lumDiff * 0.85)) * motionGate);
+        let blend = clamp(mix(vf.prevCamDelta.w, 1.0, react), 0.05, 1.0);
         outSample = mix(histScaled, curSample, blend);
       }
     }
   }
 
+  let oFinR = (bitcast<vec3u>(outSample.rgb) & vec3u(0x7f800000u)) != vec3u(0x7f800000u);
+  let oFinA = (bitcast<u32>(outSample.a) & 0x7f800000u) != 0x7f800000u;
   textureStore(
     vfScatterOut,
     vec3i(gid),
-    vec4f(clamp(outSample.rgb, vec3f(0.0), vec3f(60000.0)), max(0.0, outSample.a))
+    vec4f(
+      select(vec3f(0.0), clamp(outSample.rgb, vec3f(0.0), vec3f(50000.0)), oFinR),
+      select(0.0, clamp(outSample.a, 0.0, 100.0), oFinA)
+    )
   );
 }

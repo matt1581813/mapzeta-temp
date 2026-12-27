@@ -115,9 +115,12 @@ export interface CloudFieldGenerationMeta {
   readonly nearOriginY: number;
   readonly farOriginX: number;
   readonly farOriginY: number;
+  readonly superFarOriginX: number;
+  readonly superFarOriginY: number;
   readonly gridSize: number;
   readonly nearPitch: number;
   readonly farPitch: number;
+  readonly superFarPitch: number;
   readonly generationSerial: number;
 }
 
@@ -169,6 +172,7 @@ function buildGenerationMeta(
 ): CloudFieldGenerationMeta {
   const nearPitch = 13000 / gridSize;
   const farPitch = 84000 / gridSize;
+  const superFarPitch = 260000 / gridSize;
   const half = 0.5 * (gridSize - 1);
   return {
     anchorWorldEastM,
@@ -177,9 +181,12 @@ function buildGenerationMeta(
     nearOriginY: half + wgslFract(anchorWorldNorthM / nearPitch + 0.5),
     farOriginX: half + wgslFract(anchorWorldEastM / farPitch + 0.5),
     farOriginY: half + wgslFract(anchorWorldNorthM / farPitch + 0.5),
+    superFarOriginX: half + wgslFract(anchorWorldEastM / superFarPitch + 0.5),
+    superFarOriginY: half + wgslFract(anchorWorldNorthM / superFarPitch + 0.5),
     gridSize,
     nearPitch,
     farPitch,
+    superFarPitch,
     generationSerial,
   };
 }
@@ -216,7 +223,7 @@ export async function createCloudFieldCache(
   const makeColumns = (label: string): GPUTextureView => {
     const texture = device.createTexture({
       label,
-      size: [LAB_GRID_SIZE, LAB_GRID_SIZE, 2],
+      size: [LAB_GRID_SIZE, LAB_GRID_SIZE, 3],
       dimension: '2d',
       format: 'rgba16float',
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
@@ -263,10 +270,16 @@ export async function createCloudFieldCache(
     );
     return { pipe, groups, slices };
   };
-  const first = step(build, [params, wrap], field, [
-    { binding: 0, resource: columns },
-    { binding: 1, resource: profile },
-  ], 1);
+  const first = step(
+    build,
+    [params, wrap],
+    field,
+    [
+      { binding: 0, resource: columns },
+      { binding: 1, resource: profile },
+    ],
+    1
+  );
   const oddOutputs = [
     { binding: 5, resource: seed },
     { binding: 6, resource: odd },
@@ -274,11 +287,7 @@ export async function createCloudFieldCache(
   const direct = step(
     light,
     [params, wrap, linear],
-    [
-      ...field,
-      { binding: 9, resource: columns },
-      { binding: 13, resource: profile },
-    ],
+    [...field, { binding: 9, resource: columns }, { binding: 13, resource: profile }],
     [{ binding: 2, resource: lighting }, ...oddOutputs],
     LAB_SLICES
   );
@@ -351,11 +360,19 @@ export async function createManagedCloudFieldCache(
   const nearSlices = profileConfig.fieldNearSlices;
   const farSlices = profileConfig.fieldFarSlices;
   const totalSlices = nearSlices + farSlices;
-  const lightingChunks = Math.max(1, profileConfig.fieldLightingChunks);
   const timeSliced = profileConfig.fieldTimeSliced;
   const tierIndex = resolveCloudShaderTier(profileConfig.quality);
+  const lightingChunks =
+    timeSliced && tierIndex === 1
+      ? Math.max(totalSlices, profileConfig.fieldLightingChunks)
+      : Math.max(1, profileConfig.fieldLightingChunks);
   const workgroupsXY = gridSize / 8;
+  const colChunks = timeSliced && tierIndex === 1 ? 16 : 1;
+  const colChunkWorkgroupsY = Math.ceil(workgroupsXY / colChunks);
+  const colChunkRows = colChunkWorkgroupsY * 8;
   const chunkSlices = Math.ceil(totalSlices / lightingChunks);
+  const scatterChunks = timeSliced && tierIndex === 1 ? 9 : 1;
+  const scatterChunkSlices = Math.ceil(totalSlices / scatterChunks);
 
   const textures: GPUTexture[] = [];
   const groups: BindGroupRecord[] = [];
@@ -405,7 +422,11 @@ export async function createManagedCloudFieldCache(
     const CS = GPUShaderStage.COMPUTE;
     const uboEntry: GPUBindGroupLayoutEntry = { binding: 0, visibility: CS, buffer: { type: 'uniform' } };
     const wrapEntry: GPUBindGroupLayoutEntry = { binding: 1, visibility: CS, sampler: { type: 'filtering' } };
-    const clampEntry: GPUBindGroupLayoutEntry = { binding: 2, visibility: CS, sampler: { type: 'filtering' } };
+    const clampEntry: GPUBindGroupLayoutEntry = {
+      binding: 2,
+      visibility: CS,
+      sampler: { type: 'filtering' },
+    };
     const tex3d = (binding: number): GPUBindGroupLayoutEntry => ({
       binding,
       visibility: CS,
@@ -484,16 +505,16 @@ export async function createManagedCloudFieldCache(
 
     const [buildPipe, lightPipe, scatterPipe, scatterFinalPipe] = await Promise.all([
       makePipe('lcBuildColumns', [buildG0, buildG1, buildG2], buildConstants),
-      makePipe('lcBuildLighting', [lightG0, lightG1, lightG2], gridConstants),
-      makePipe('lcScatter', [scatterG0, scatterG1, scatterG2], gridConstants),
-      makePipe('lcScatterFinal', [scatterG0, scatterG1, scatterG2], gridConstants),
+      makePipe('lcBuildLighting', [lightG0, lightG1, lightG2], buildConstants),
+      makePipe('lcScatter', [scatterG0, scatterG1, scatterG2], buildConstants),
+      makePipe('lcScatterFinal', [scatterG0, scatterG1, scatterG2], buildConstants),
     ]);
     signal?.throwIfAborted();
 
     const makeColumns = (label: string): GPUTextureView => {
       const texture = backend.createTextureResource({
         label,
-        size: [gridSize, gridSize, 2],
+        size: [gridSize, gridSize, 3],
         dimension: '2d',
         format: 'rgba16float',
         usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
@@ -627,7 +648,7 @@ export async function createManagedCloudFieldCache(
     const frozenCopy = new Float32Array(112);
     const frontUniformSnapshot = new Float32Array(112);
     const zOffsetWrite = new Float32Array(1);
-    const totalSliceSteps = 1 + lightingChunks + 3; // F0=columns, F1..Fk=lighting Z-chunks, Fk+1..Fk+3=scatter 1..3
+    const totalSliceSteps = colChunks + lightingChunks + 3 * scatterChunks;
 
     let frontIdx: 0 | 1 = 0;
     let frontValid = false;
@@ -640,6 +661,7 @@ export async function createManagedCloudFieldCache(
     let sliceStaged = false;
     let sliceTargetGen: 0 | 1 = 0;
     let sliceStepIndex = 0;
+    let gen1Prewarmed = !timeSliced;
 
     const dispatchStage = (
       pass: GPUComputePassEncoder,
@@ -647,13 +669,14 @@ export async function createManagedCloudFieldCache(
       g0: GPUBindGroup,
       g1: GPUBindGroup,
       g2: GPUBindGroup,
-      slices: number
+      slices: number,
+      wgY: number = workgroupsXY
     ): void => {
       pass.setPipeline(pipe);
       pass.setBindGroup(0, g0);
       pass.setBindGroup(1, g1);
       pass.setBindGroup(2, g2);
-      pass.dispatchWorkgroups(workgroupsXY, workgroupsXY, slices);
+      pass.dispatchWorkgroups(workgroupsXY, wgY, slices);
     };
 
     return {
@@ -738,9 +761,16 @@ export async function createManagedCloudFieldCache(
             gridSize,
             genSerial + 1
           );
-        } else if (stepCursor <= lightingChunks) {
-          const chunkIdx = stepCursor - 1;
+        } else if (stepCursor < colChunks) {
+          zOffsetWrite[0] = stepCursor * colChunkRows;
+          backend.device.queue.writeBuffer(cacheUniformBuf, 63 * 4, zOffsetWrite);
+        } else if (stepCursor < colChunks + lightingChunks) {
+          const chunkIdx = stepCursor - colChunks;
           zOffsetWrite[0] = chunkIdx * chunkSlices;
+          backend.device.queue.writeBuffer(cacheUniformBuf, 63 * 4, zOffsetWrite);
+        } else {
+          const scatterSub = (stepCursor - colChunks - lightingChunks) % scatterChunks;
+          zOffsetWrite[0] = scatterSub * scatterChunkSlices;
           backend.device.queue.writeBuffer(cacheUniformBuf, 63 * 4, zOffsetWrite);
         }
         sliceStaged = true;
@@ -748,6 +778,25 @@ export async function createManagedCloudFieldCache(
       encode(pass: GPUComputePassEncoder): void {
         const finalScatter = tierIndex > 0 ? scatterFinalPipe : scatterPipe;
         if (burstStaged) {
+          if (!gen1Prewarmed) {
+            gen1Prewarmed = true;
+            const backSet = genSets[frontIdx === 0 ? 1 : 0];
+            pass.setPipeline(buildPipe);
+            pass.setBindGroup(0, b0);
+            pass.setBindGroup(1, b1);
+            pass.setBindGroup(2, backSet.buildOut);
+            pass.dispatchWorkgroups(1, 1, 1);
+            pass.setPipeline(lightPipe);
+            pass.setBindGroup(0, l0);
+            pass.setBindGroup(1, backSet.lightIn);
+            pass.setBindGroup(2, backSet.lightOut);
+            pass.dispatchWorkgroups(1, 1, 1);
+            pass.setPipeline(scatterPipe);
+            pass.setBindGroup(0, s0);
+            pass.setBindGroup(1, sScratchIn);
+            pass.setBindGroup(2, backSet.scatterOut);
+            pass.dispatchWorkgroups(1, 1, 1);
+          }
           const set = genSets[frontIdx];
           dispatchStage(pass, buildPipe, b0, b1, set.buildOut, 1);
           dispatchStage(pass, lightPipe, l0, set.lightIn, set.lightOut, totalSlices);
@@ -760,23 +809,33 @@ export async function createManagedCloudFieldCache(
           return;
         }
         const set = genSets[sliceTargetGen];
-        if (sliceStepIndex === 0) {
-          dispatchStage(pass, buildPipe, b0, b1, set.buildOut, 1);
-        } else if (sliceStepIndex <= lightingChunks) {
-          const chunkIdx = sliceStepIndex - 1;
+        if (sliceStepIndex < colChunks) {
+          const yStartWg = sliceStepIndex * colChunkWorkgroupsY;
+          const wgY = Math.max(0, Math.min(colChunkWorkgroupsY, workgroupsXY - yStartWg));
+          if (wgY > 0) {
+            dispatchStage(pass, buildPipe, b0, b1, set.buildOut, 1, wgY);
+          }
+        } else if (sliceStepIndex < colChunks + lightingChunks) {
+          const chunkIdx = sliceStepIndex - colChunks;
           const zStart = chunkIdx * chunkSlices;
           const count = Math.max(0, Math.min(chunkSlices, totalSlices - zStart));
           if (count > 0) {
             dispatchStage(pass, lightPipe, l0, set.lightIn, set.lightOut, count);
           }
         } else {
-          const scatterIdx = sliceStepIndex - lightingChunks - 1; // 0, 1, 2
-          if (scatterIdx === 0) {
-            dispatchStage(pass, scatterPipe, s0, sScratchIn, set.scatterOut, totalSlices);
-          } else if (scatterIdx === 1) {
-            dispatchStage(pass, scatterPipe, s0, set.scatterBackIn, sScratchOut, totalSlices);
-          } else {
-            dispatchStage(pass, finalScatter, s0, sScratchIn, set.scatterOut, totalSlices);
+          const rel = sliceStepIndex - colChunks - lightingChunks;
+          const scatterIdx = Math.floor(rel / scatterChunks); // 0, 1, 2
+          const scatterSub = rel % scatterChunks;
+          const zStart = scatterSub * scatterChunkSlices;
+          const count = Math.max(0, Math.min(scatterChunkSlices, totalSlices - zStart));
+          if (count > 0) {
+            if (scatterIdx === 0) {
+              dispatchStage(pass, scatterPipe, s0, sScratchIn, set.scatterOut, count);
+            } else if (scatterIdx === 1) {
+              dispatchStage(pass, scatterPipe, s0, set.scatterBackIn, sScratchOut, count);
+            } else {
+              dispatchStage(pass, finalScatter, s0, sScratchIn, set.scatterOut, count);
+            }
           }
         }
       },

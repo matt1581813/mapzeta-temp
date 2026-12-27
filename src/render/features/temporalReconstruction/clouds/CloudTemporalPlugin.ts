@@ -11,6 +11,7 @@ import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
 import type { ResolvedAtmosphere } from '../../../../shared/environment/AtmosphereTypes.js';
 import {
   resolveCloudQualityProfile,
+  resolveCloudShaderTier,
   type CloudConfiguration,
   type CloudQuality,
 } from '../../../../shared/volume/Clouds.js';
@@ -21,10 +22,7 @@ import {
   type CloudHighShellFrameTargets,
 } from '../../volume/clouds/CloudHighShellPass.js';
 import { CloudScenePass } from '../../volume/clouds/CloudScenePass.js';
-import {
-  CloudShadowMapPass,
-  type CloudShadowSnapshot,
-} from '../../volume/clouds/CloudShadowMapPass.js';
+import { CloudShadowMapPass, type CloudShadowSnapshot } from '../../volume/clouds/CloudShadowMapPass.js';
 import type { VolumetricFroxelConsumerBindings } from '../../volume/froxel/VolumetricFroxelPass.js';
 import type { SceneDepthSnapshot } from '../../../pipeline/contracts/SceneDepth.js';
 import { PostProcessStageContract } from '../../postProcess/PostProcessStageContract.js';
@@ -57,8 +55,7 @@ export interface CloudTemporalPluginOptions {
   readonly getSimTimeSec: () => number;
   readonly quality?: CloudQuality | undefined;
   readonly cloudShadow?:
-    | { readonly size: number; readonly nearSpanMetres: number; readonly farSpanMetres: number }
-    | undefined;
+    { readonly size: number; readonly nearSpanMetres: number; readonly farSpanMetres: number } | undefined;
 }
 
 const SCENE_RADIANCE_DIVISOR = 65536.0;
@@ -77,8 +74,9 @@ class PreparedCloudTemporalLayer implements PreparedTemporalLayer {
   private readonly _history: CloudTemporalHistory;
   private readonly _getConfiguration: () => CloudConfiguration;
   private readonly _getSimTimeSec: () => number;
-  private readonly _composition = new Float64Array([1, 0, 0, 0]);
+  private readonly _composition = new Float64Array([1, 0, 0, 1]);
   private _exposureMultiplier = 1;
+  private _displayGain = 1;
   private readonly _vertModule: ShaderModuleHandle;
   private readonly _fragModule: ShaderModuleHandle;
   private readonly _resolvePipe: PipelineHandle<GPURenderPipeline>;
@@ -138,10 +136,12 @@ class PreparedCloudTemporalLayer implements PreparedTemporalLayer {
     this._composition[2] = params.history.profile.decoupledResolution ? 1 : 0;
   }
 
-  setExposure(exposureMultiplier: number): void {
+  setExposure(exposureMultiplier: number, displayGain = 1): void {
     this._exposureMultiplier = exposureMultiplier;
+    this._displayGain = displayGain;
     this._composition[0] =
       exposureMultiplier * (this._scenePass.coordinates.storageDivisor / SCENE_RADIANCE_DIVISOR);
+    this._composition[3] = displayGain;
   }
 
   get internalWidth(): number {
@@ -168,6 +168,10 @@ class PreparedCloudTemporalLayer implements PreparedTemporalLayer {
     return this._highShellPass?.hasActiveShellWork ?? false;
   }
 
+  get hasShadowWork(): boolean {
+    return this._shadowPass?.hasWork ?? false;
+  }
+
   get cloudShadowView(): GPUTextureView | undefined {
     return this._shadowPass?.view;
   }
@@ -180,10 +184,7 @@ class PreparedCloudTemporalLayer implements PreparedTemporalLayer {
     return this._highShellPass?.uniformsData;
   }
 
-  async attachVolumetricFroxel(
-    froxel: VolumetricFroxelConsumerBindings,
-    signal: AbortSignal
-  ): Promise<void> {
+  async attachVolumetricFroxel(froxel: VolumetricFroxelConsumerBindings, signal: AbortSignal): Promise<void> {
     if (this._destroyed) {
       return;
     }
@@ -272,6 +273,7 @@ class PreparedCloudTemporalLayer implements PreparedTemporalLayer {
       this._exposureMultiplier * (this._scenePass.coordinates.storageDivisor / SCENE_RADIANCE_DIVISOR);
     this._composition[1] = this._history.writeIndex;
     this._composition[2] = this._history.profile.decoupledResolution ? 1 : 0;
+    this._composition[3] = this._displayGain;
     this._frameCaptured = true;
   }
 
@@ -310,8 +312,13 @@ class PreparedCloudTemporalLayer implements PreparedTemporalLayer {
 
   invalidate(reason: string): void {
     this._scenePass.invalidate(reason);
-    this._shadowPass?.invalidate();
-    this._history.invalidate();
+    // Keep world-space `CloudShadowMapPass` and reprojectable `CloudTemporalHistory` intact across
+    // `'camera-cut'` (`camera.setView`); `CloudFrameCoordinates` and `CloudShadowMapPass` evaluate
+    // actual camera displacement / angular snap thresholds per frame.
+    if (reason !== 'camera-cut') {
+      this._shadowPass?.invalidate();
+      this._history.invalidate();
+    }
   }
 
   settleFrame(accepted: boolean): void {
@@ -319,6 +326,7 @@ class PreparedCloudTemporalLayer implements PreparedTemporalLayer {
     this._frameCaptured = false;
     this._frameEncoded = false;
     this._scenePass.settleFrame(committed);
+    this._shadowPass?.settleFrame(committed);
     this._highShellPass?.settleFrame();
     this._history.settleFrame(committed);
   }
@@ -405,14 +413,54 @@ export class CloudTemporalPlugin implements TemporalLayerPlugin {
         format,
       });
     const resourceList: PostProcessResource[] = [
-      { id: 'cloudCoverage', resourceType: 'texture', lifetime: 'imported', descriptor: outDesc(coverageFormat) },
-      { id: 'cloudDepth', resourceType: 'texture', lifetime: 'imported', descriptor: outDesc('depth32float') },
-      { id: 'cloudPreviousColor', resourceType: 'texture', lifetime: 'history', descriptor: internalDesc(profile.colorFormat) },
-      { id: 'cloudPreviousDist', resourceType: 'texture', lifetime: 'history', descriptor: internalDesc('r32float') },
-      { id: 'cloudPreviousComplete', resourceType: 'texture', lifetime: 'history', descriptor: internalDesc(profile.completeFormat) },
-      { id: 'cloudCurrentColor', resourceType: 'texture', lifetime: 'history', descriptor: internalDesc(profile.colorFormat) },
-      { id: 'cloudCurrentDist', resourceType: 'texture', lifetime: 'history', descriptor: internalDesc('r32float') },
-      { id: 'cloudCurrentComplete', resourceType: 'texture', lifetime: 'history', descriptor: internalDesc(profile.completeFormat) },
+      {
+        id: 'cloudCoverage',
+        resourceType: 'texture',
+        lifetime: 'imported',
+        descriptor: outDesc(coverageFormat),
+      },
+      {
+        id: 'cloudDepth',
+        resourceType: 'texture',
+        lifetime: 'imported',
+        descriptor: outDesc('depth32float'),
+      },
+      {
+        id: 'cloudPreviousColor',
+        resourceType: 'texture',
+        lifetime: 'history',
+        descriptor: internalDesc(profile.colorFormat),
+      },
+      {
+        id: 'cloudPreviousDist',
+        resourceType: 'texture',
+        lifetime: 'history',
+        descriptor: internalDesc('r32float'),
+      },
+      {
+        id: 'cloudPreviousComplete',
+        resourceType: 'texture',
+        lifetime: 'history',
+        descriptor: internalDesc(profile.completeFormat),
+      },
+      {
+        id: 'cloudCurrentColor',
+        resourceType: 'texture',
+        lifetime: 'history',
+        descriptor: internalDesc(profile.colorFormat),
+      },
+      {
+        id: 'cloudCurrentDist',
+        resourceType: 'texture',
+        lifetime: 'history',
+        descriptor: internalDesc('r32float'),
+      },
+      {
+        id: 'cloudCurrentComplete',
+        resourceType: 'texture',
+        lifetime: 'history',
+        descriptor: internalDesc(profile.completeFormat),
+      },
     ];
     const writes = ['cloudCurrentColor', 'cloudCurrentDist', 'cloudCurrentComplete'];
     const displayReads = ['cloudCurrentColor', 'cloudCurrentComplete'];
@@ -566,6 +614,7 @@ export class CloudTemporalPlugin implements TemporalLayerPlugin {
         fragment: {
           module: fragModule,
           entryPoint: 'lcResolveFragmentMain',
+          constants: { lcTier: resolveCloudShaderTier(profile.quality) },
           targets: [
             { format: profile.colorFormat },
             { format: 'r32float' },

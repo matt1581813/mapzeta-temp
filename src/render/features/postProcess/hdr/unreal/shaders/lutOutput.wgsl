@@ -9,8 +9,10 @@ struct UnrealDisplayParameters {exposure:vec4f};
 @vertex fn displayVertexMain(@builtin(vertex_index) index:u32)->@builtin(position) vec4f {let p=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));return vec4f(p[index],0,1);}
 fn ueLutLoad(p:vec3i)->vec3f {return textureLoad(colorLut,vec2i(p.x+p.z*32,p.y),0).rgb;}
 fn ueLookup(color:vec3f)->vec3f {
- let black=exp2((-444.0/1023.0)*14.0)*.18;
- let encoded=clamp(log2(color+black)/14.0-log2(.18)/14.0+444.0/1023.0,vec3f(0),vec3f(1));
+ const black:f32=0.00266941097;
+ const invRange:f32=1.0/14.0;
+ const bias:f32=0.610726966;
+ let encoded=clamp(log2(color+black)*invRange+bias,vec3f(0),vec3f(1));
  // Equivalent coordinates to UE's UVW=encoded*31/32+.5/32. Explicit loads
  // avoid slice bleeding and do not require a 3D render attachment or sampler.
  let position=encoded*31.0;let lo=vec3i(floor(position));let hi=min(lo+vec3i(1),vec3i(31));let t=fract(position);

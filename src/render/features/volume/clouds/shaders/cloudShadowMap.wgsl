@@ -19,7 +19,7 @@ struct CloudShadowUniforms {
   midMerc: vec4f,      // x = invPeriod, y = phaseX, z = phaseY, w = texSlot
   midOptics: vec4f,    // x = tauMax, y = layerGain, z = channelIdx, w = flags (bit2 = rot45)
   midBasis: vec4f,     // x = obsSecLat, y = cosYaw, z = sinYaw, w = macroInvPeriod
-  quadrantCtrl: vec4f, // x = ox (0/1), y = oy (0/1), z = stepPhase (0.125/0.375/0.625/0.875), w = stride (1 or 2)
+  quadrantCtrl: vec4f, // x = ox (0/1), y = oy (0/1), z = stepPhase (0.125/0.375/0.625/0.875), w = baseLayer (0 or 1)
 };
 
 @group(2) @binding(0) var<uniform> csm: CloudShadowUniforms;
@@ -51,10 +51,12 @@ fn csmPickChannel(tex: vec4f, chIdx: f32) -> f32 {
 @compute @workgroup_size(8, 8, 1)
 fn cloudShadowMapMain(@builtin(global_invocation_id) gid: vec3u) {
   let dim = u32(csm.gridCtrl.x + 0.5);
-  let stride = u32(max(1.0, csm.quadrantCtrl.w + 0.5));
+  let stride = 2u;
   let qOff = vec2u(u32(csm.quadrantCtrl.x + 0.5), u32(csm.quadrantCtrl.y + 0.5));
-  let px = gid.xy * stride + qOff;
-  let layer = i32(gid.z);
+  let ctrlW = u32(csm.quadrantCtrl.w + 0.5);
+  let yGidOff = ctrlW >> 1u;
+  let px = vec2u(gid.x, gid.y + yGidOff) * stride + qOff;
+  let layer = i32(gid.z) + i32(ctrlW & 1u);
   if (px.x >= dim || px.y >= dim || layer > 1) {
     return;
   }
@@ -89,18 +91,16 @@ fn cloudShadowMapMain(@builtin(global_invocation_id) gid: vec3u) {
     let muSafe = max(0.028, lightMu);
     let reach = csmTopToBaseDistance(topAlt, baseAlt, muSafe);
     let sigma = lcCloudExtinctionCoeff();
-    let texelFoot = max(16.0, (originSpan.z * csm.gridCtrl.y) * 0.55 / max(0.5, lc.cloudGeom.z));
+    let texelFoot = max(10.0, (originSpan.z * csm.gridCtrl.y) * 0.34 / max(0.5, lc.cloudGeom.z));
 
     // Conservative fast skip for clear high-sun columns using CloudFieldCache.
     var skipLow = false;
     if (lightMu > 0.42 && layer == 0) {
       let w0 = lcSampleFieldWeights(enTop);
-      if (w0.y >= 0.99) {
-        let col0 = lcSampleReadColumn(enTop, w0.x).x;
+      if (w0.y >= 0.99 && lcSampleReadColumn(enTop, w0.x).x <= 0.002) {
         let enEnd = lcHorizontal(pTop - lightDir * (reach * 0.65));
         let w1 = lcSampleFieldWeights(enEnd);
-        let col1 = select(1.0, lcSampleReadColumn(enEnd, w1.x).x, w1.y >= 0.99);
-        if (col0 <= 0.002 && col1 <= 0.002) {
+        if (w1.y >= 0.99 && lcSampleReadColumn(enEnd, w1.x).x <= 0.002) {
           skipLow = true;
         }
       }
@@ -111,15 +111,18 @@ fn cloudShadowMapMain(@builtin(global_invocation_id) gid: vec3u) {
       // marching (36 steps below 9 deg) + Nyquist step-matched LOD pre-filtering (`stepFoot`)
       // eliminates layered/comb shadow banding beneath thin low-sun cloud decks completely.
       let stepCount = select(
-        select(select(36, 24, lightMu >= 0.16), 16, lightMu >= 0.28),
-        10,
-        lightMu >= 0.50
+        select(select(16, 13, lightMu >= 0.16), 10, lightMu >= 0.30),
+        8,
+        lightMu >= 0.52
       );
       let stepPhase = csm.quadrantCtrl.z;
       let invSteps = 1.0 / f32(stepCount);
       let ds = reach * invSteps;
       let invHorizScale = 1.0 / max(0.5, lc.cloudGeom.z);
-      let stepFoot = max(texelFoot, ds * 0.62 * invHorizScale);
+      // L1/L2-cache-friendly Mip >= 2.8 footprint (`>= 76 m` on C0, `>= 155 m` on C1) keeps C0 quadrant
+      // updates at ~0.10 ms (eliminating 0.30 ms C0 moving spikes!) while retaining >8x Nyquist shaft sharpness.
+      let minCacheFoot = select(76.0, 155.0, layer == 1);
+      let stepFoot = max(minCacheFoot, max(texelFoot, ds * 0.34 * invHorizScale));
       for (var i = 0; i < stepCount; i++) {
         let sampT = (f32(i) + stepPhase) * ds;
         let pS = pTop - lightDir * sampT;

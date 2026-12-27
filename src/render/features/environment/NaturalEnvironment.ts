@@ -197,6 +197,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
   private readonly _display: AtmosphereDisplayInput;
   private readonly _acquire: () => boolean;
   private readonly _bloomRegion = new SolarBloomRegion();
+  private readonly _transScissor: [number, number, number, number] = [0, 0, 0, 0];
   private _nextRecord = 0;
   private _bloomRecord = -1;
   private _bloomView = -1;
@@ -939,13 +940,15 @@ export class NaturalEnvironment implements SceneFrameEffect {
     if (frame !== undefined) {
       const telemetry = frame.hdr?.telemetry;
       frame.bodies.encode(encoder, this._bodies);
+      const transScissor = this._computeSolarTransmissionScissor(frame, inputs.view);
       if (
         frame.transmission !== undefined &&
         frame.transmission.encode(
           encoder,
           frame.view!.currentFrame!,
           frame.bodies.frameEmpty,
-          telemetry?.peekAtmoTransWrites()
+          telemetry?.peekAtmoTransWrites(),
+          transScissor
         )
       ) {
         telemetry?.markAtmoTransEncoded();
@@ -1985,6 +1988,58 @@ export class NaturalEnvironment implements SceneFrameEffect {
     }
   }
   /**
+   * @private Conservative screen-space scissor rect when only the solar disk is active (99.9% fewer transmission fragments).
+   */
+  private _computeSolarTransmissionScissor(
+    frame: Record,
+    view: FrameView | undefined
+  ): readonly [number, number, number, number] | undefined {
+    if (
+      frame.bodies.frameEmpty ||
+      frame.bodies.frameSunEmpty ||
+      !frame.bodies.frameMoonEmpty ||
+      view === undefined ||
+      view.depthConvention !== 'reverse-z-infinite-perspective'
+    ) {
+      return undefined;
+    }
+    const solar = this._bodies.sunView;
+    if (solar === undefined || !(solar.angularRadius > 0) || solar.angularRadius >= 0.35) {
+      return undefined;
+    }
+    const dir = solar.values.directionCosRadius;
+    const v = view.viewMatrix;
+    const p = view.projection;
+    const x = v[0]! * dir[0]! + v[4]! * dir[1]! + v[8]! * dir[2]!;
+    const y = v[1]! * dir[0]! + v[5]! * dir[1]! + v[9]! * dir[2]!;
+    const z = v[2]! * dir[0]! + v[6]! * dir[1]! + v[10]! * dir[2]!;
+    if (z >= -0.15) {
+      return undefined;
+    }
+    const w = frame.source.width;
+    const h = frame.source.height;
+    const invNegZ = 1 / -z;
+    const cx = (((p[0]! * x * invNegZ - p[8]! + 1) * w) * 0.5);
+    const cy = (((1 - (p[5]! * y * invNegZ - p[9]!)) * h) * 0.5);
+    const offAxis = 1 + (x * x + y * y) * invNegZ * invNegZ;
+    const radPx =
+      Math.ceil(Math.tan(solar.angularRadius) * Math.max(Math.abs(p[0]!) * w, Math.abs(p[5]!) * h) * 0.5 * offAxis * 1.35) +
+      16;
+    const x0 = Math.max(0, Math.min(w, Math.floor(cx - radPx)));
+    const y0 = Math.max(0, Math.min(h, Math.floor(cy - radPx)));
+    const x1 = Math.max(0, Math.min(w, Math.ceil(cx + radPx)));
+    const y1 = Math.max(0, Math.min(h, Math.ceil(cy + radPx)));
+    if (x1 <= x0 || y1 <= y0) {
+      return undefined;
+    }
+    this._transScissor[0] = x0;
+    this._transScissor[1] = y0;
+    this._transScissor[2] = x1 - x0;
+    this._transScissor[3] = y1 - y0;
+    return this._transScissor;
+  }
+
+  /**
    * @private Actual disk visibility and original camera-plane/radius condition select prepared direct/Bloom bindings. Geometry caches only numeric ids/revisions, never a retired record.
    */
   private _encodeBloom(encoder: GPUCommandEncoder, frame: Record, view: FrameView): boolean {
@@ -1992,6 +2047,7 @@ export class NaturalEnvironment implements SceneFrameEffect {
     if (
       frame.bloom === undefined ||
       !this._configuration.bloomEnabled ||
+      frame.bodies.frameSunEmpty ||
       solar === undefined ||
       this._display.solarHaloIntensity === 0
     ) {

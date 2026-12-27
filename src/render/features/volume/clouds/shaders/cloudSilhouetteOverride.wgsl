@@ -33,6 +33,15 @@ fn lcSilhouetteOverrideFragmentMain(@builtin(position) pos: vec4f) -> @location(
 
   let dir = lcRasterRayDirUv(uv);
   let ray = lcViewRay(dir);
+  // Bare 0 m WGS84 ellipsoid ocean/planet surface (`ray.ground > 0` or horizon tangent `lc.rayInfo.y`) lies
+  // strictly below/behind all near-side cloud layers and is already analytically clipped by `lcViewRay`.
+  let isPlanetHorizon =
+    (ray.ground > 0.0 && surfaceDistM >= ray.ground * 0.97 - 160.0) ||
+    (lc.rayInfo.y > 15000.0 && surfaceDistM >= lc.rayInfo.y * 0.88);
+  if (isPlanetHorizon) {
+    discard;
+    return vec4f(0.0, 0.0, 0.0, -2.0);
+  }
   let lowActive = lcScene.highShellBounds.w > 0.5 && lc.cloudWeather.x > 0.005;
   let highActive = lcScene.highShellBounds.z > 0.5;
   let maxSkyM = select(0.0, max(ray.s0.y, ray.s1.y), lowActive);
@@ -40,6 +49,7 @@ fn lcSilhouetteOverrideFragmentMain(@builtin(position) pos: vec4f) -> @location(
 
   // Check whether opaque foreground geometry (terrain/buildings/mountains) sits strictly in front of
   // active mid/high shells even when the ray misses the low cloud layer (e.g. a 2.6 km ridge above low clouds).
+  // Gate roots by `ray.ground` so far-side shell intersections behind the solid Earth never trigger Blocked!
   var highMinEntryM = 1e30;
   var highMaxExitM = 0.0;
   if (highActive) {
@@ -49,16 +59,29 @@ fn lcSilhouetteOverrideFragmentMain(@builtin(position) pos: vec4f) -> @location(
     let rBot = lcSphereRoots(dir, hBot);
     let rTop = lcSphereRoots(dir, hTop);
     if (camH < hBot) {
-      if (rBot.y > 0.0 && rTop.y > rBot.y) {
+      if (rBot.y > 0.0 && rTop.y > rBot.y && !(ray.ground > 0.0 && ray.ground <= rBot.y)) {
         highMinEntryM = rBot.y;
-        highMaxExitM = rTop.y;
+        highMaxExitM = select(rTop.y, min(rTop.y, ray.ground), ray.ground > 0.0);
       }
     } else if (camH <= hTop) {
       highMinEntryM = 0.0;
-      highMaxExitM = max(rTop.y, rBot.y);
-    } else if (rTop.x > 0.0) {
+      if (rBot.x > 0.0) {
+        if (ray.ground > 0.0 && ray.ground <= rBot.y) {
+          highMaxExitM = min(rBot.x, ray.ground);
+        } else {
+          highMaxExitM = select(rTop.y, min(rTop.y, ray.ground), ray.ground > 0.0);
+        }
+      } else if (rTop.y > 0.0) {
+        highMaxExitM = select(rTop.y, min(rTop.y, ray.ground), ray.ground > 0.0);
+      }
+    } else if (rTop.x > 0.0 && !(ray.ground > 0.0 && ray.ground <= rTop.x)) {
       highMinEntryM = rTop.x;
-      highMaxExitM = max(rTop.y, rBot.y);
+      if (rBot.x > 0.0 && ray.ground > 0.0 && ray.ground <= rBot.y) {
+        highMaxExitM = min(rBot.x, ray.ground);
+      } else {
+        let rawExit = max(rTop.y, rBot.y);
+        highMaxExitM = select(rawExit, min(rawExit, ray.ground), ray.ground > 0.0);
+      }
     }
   }
 
@@ -95,16 +118,21 @@ fn lcSilhouetteOverrideFragmentMain(@builtin(position) pos: vec4f) -> @location(
   // no sky pixel, and no depth cliff across the 2x2 cells) whose quantized cut envelope spans
   // `surfaceDistM`. This prevents 8-bit rgba8unorm 5.02% LSB quantization from triggering full-res
   // raymarching across smooth mountain slopes at 1440p while keeping 1px ridges/cliffs razor sharp.
-  let pIn = uv * lc.viewport.xy - vec2f(0.5);
+  let completeDims = vec2f(textureDimensions(lcInternalCompleteTex));
+  let pIn = uv * completeDims - vec2f(0.5);
   let baseIpx = vec2i(floor(pIn));
-  let hiIpx = vec2i(lc.viewport.xy) - vec2i(1);
+  let hiIpx = vec2i(completeDims) - vec2i(1);
   var allClipped = true;
+  var allUnclippedEmpty = true;
   var minCutM = 1e30;
   var maxCutM = 0.0;
   for (var oy = 0; oy < 2; oy++) {
     for (var ox = 0; ox < 2; ox++) {
       let m = textureLoad(lcInternalCompleteTex, clamp(baseIpx + vec2i(ox, oy), vec2i(0), hiIpx), 0);
-      if (m.r >= 0.5 || m.g <= 0.0) {
+      if (m.r < 0.5 || m.b >= 0.5) {
+        allUnclippedEmpty = false;
+      }
+      if (m.r >= 0.5 || m.g <= 0.001) {
         allClipped = false;
       } else {
         let dCut = lcDecodeCutDist(m.g);
@@ -113,22 +141,30 @@ fn lcSilhouetteOverrideFragmentMain(@builtin(position) pos: vec4f) -> @location(
       }
     }
   }
-  let continuousSlope = maxCutM <= max(minCutM * 1.35 + 120.0, minCutM + 160.0);
+  // Exact zero-cloud early-out: if all 4 surrounding unclipped internal sky rays had 0 cloud out to infinity,
+  // a ray along the same direction clipped earlier at `surfaceDistM` also has 0 cloud.
+  if (allUnclippedEmpty) {
+    return vec4f(0.0, 0.0, 0.0, 0.0);
+  }
+  // Keep a 1-internal-texel (~2 px) exact 1440p trace guard band inside mountain crests (`21_b03`, `17_ridge`)
+  // so `Blocked / Exact 1440p` and `Clipped Slope (-3.0)` never meet right on a high-contrast ridge V-notch.
+  var innerSlopeSafe = allClipped;
+  if (innerSlopeSafe) {
+    let mL = textureLoad(lcInternalCompleteTex, clamp(baseIpx + vec2i(-1, 0), vec2i(0), hiIpx), 0);
+    let mR = textureLoad(lcInternalCompleteTex, clamp(baseIpx + vec2i(2, 0), vec2i(0), hiIpx), 0);
+    let mU = textureLoad(lcInternalCompleteTex, clamp(baseIpx + vec2i(0, -1), vec2i(0), hiIpx), 0);
+    let mD = textureLoad(lcInternalCompleteTex, clamp(baseIpx + vec2i(1, 2), vec2i(0), hiIpx), 0);
+    innerSlopeSafe = mL.r < 0.5 && mR.r < 0.5 && mU.r < 0.5 && mD.r < 0.5;
+  }
+  let aerialFarPeak = surfaceDistM > 6500.0 && lc.camForward.w > lc.cloudGeom.x + lc.cloudGeom.y + 400.0;
+  let continuousSlope = maxCutM <= max(minCutM * select(1.85, 1.55, aerialFarPeak) + select(220.0, 110.0, aerialFarPeak), minCutM + select(240.0, 150.0, aerialFarPeak));
   if (
-    allClipped &&
+    innerSlopeSafe &&
     continuousSlope &&
-    surfaceDistM >= minCutM * 0.86 - 35.0 &&
-    surfaceDistM <= maxCutM * 1.14 + 55.0
+    surfaceDistM >= minCutM * select(0.76, 0.65, aerialFarPeak) - select(55.0, 60.0, aerialFarPeak) &&
+    surfaceDistM <= maxCutM * select(1.30, 1.45, aerialFarPeak) + select(80.0, 90.0, aerialFarPeak)
   ) {
     return vec4f(lcEncodeCutDist(surfaceDistM), 0.0, 0.0, -3.0);
-  }
-  let ipx = clamp(vec2i(uv * lc.viewport.xy), vec2i(0), hiIpx);
-  let cellMeta = textureLoad(lcInternalCompleteTex, ipx, 0);
-  if (cellMeta.r < 0.5 && cellMeta.g > 0.0) {
-    let internalCutM = lcDecodeCutDist(cellMeta.g);
-    if (abs(surfaceDistM - internalCutM) < max(45.0, 0.08 * surfaceDistM)) {
-      return vec4f(lcEncodeCutDist(surfaceDistM), 0.0, 0.0, -3.0);
-    }
   }
 
   if (lc.cloudWeather.x <= 0.005) {
@@ -146,5 +182,11 @@ fn lcSilhouetteOverrideFragmentMain(@builtin(position) pos: vec4f) -> @location(
   if (!traced.hitCloud) {
     return vec4f(0.0, 0.0, 0.0, 0.0);
   }
-  return lcApplyOverrideFroxel(traced.color, traced.distM, uv);
+  let outCol = lcApplyOverrideFroxel(traced.color, traced.distM, uv);
+  let finR = (bitcast<vec3u>(outCol.rgb) & vec3u(0x7f800000u)) != vec3u(0x7f800000u);
+  let finA = (bitcast<u32>(outCol.a) & 0x7f800000u) != 0x7f800000u;
+  if (!all(finR) || !finA) {
+    return vec4f(0.0, 0.0, 0.0, 0.0);
+  }
+  return vec4f(clamp(outCol.rgb, vec3f(0.0), vec3f(50000.0)), clamp(outCol.a, 0.0, 1.0));
 }

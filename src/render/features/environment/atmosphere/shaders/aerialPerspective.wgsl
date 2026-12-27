@@ -235,11 +235,15 @@ fn atm_nearTerminator(prevH:f32,endH:f32,prevT:f32,endT:f32,ctx:AtmosphereRayCtx
   return false;
 }
 
-fn atm_integrateViewDistance(ray:AtmosphereRay, absoluteDistance:f32, steps:u32) -> vec4f {
-  let segment=atm_segment(ray);
+fn atm_integrateViewSegment(
+  ray:AtmosphereRay,
+  segment:AtmosphereSegment,
+  ctx:AtmosphereRayCtx,
+  absoluteDistance:f32,
+  steps:u32
+) -> vec4f {
   let distance=max(0.0,min(segment.end,absoluteDistance)-segment.entry);
   if (distance<=0.0) { return vec4f(0.0,0.0,0.0,1.0); }
-  let ctx=atm_buildRayCtx(ray);
   var T=vec3f(1.0); var L=vec3f(0.0);
   let maxCells=steps/ATM_VOLUME_STEPS;
   if (distance<=5.0) {
@@ -281,9 +285,17 @@ fn atm_integrateViewDistance(ray:AtmosphereRay, absoluteDistance:f32, steps:u32)
   }
   return vec4f(L/65536.0,(T.x+T.y+T.z)/3.0);
 }
+fn atm_integrateViewDistance(ray:AtmosphereRay, absoluteDistance:f32, steps:u32) -> vec4f {
+  let segment=atm_segment(ray);
+  let distance=max(0.0,min(segment.end,absoluteDistance)-segment.entry);
+  if (distance<=0.0) { return vec4f(0.0,0.0,0.0,1.0); }
+  return atm_integrateViewSegment(ray,segment,atm_buildRayCtx(ray),absoluteDistance,steps);
+}
 fn atm_integrateView(ray:AtmosphereRay, fraction:f32, steps:u32) -> vec4f {
   let segment=atm_segment(ray);
-  return atm_integrateViewDistance(ray,segment.entry+(segment.end-segment.entry)*fraction,steps);
+  let endDist=segment.entry+(segment.end-segment.entry)*fraction;
+  if (min(segment.end,endDist)<=segment.entry) { return vec4f(0.0,0.0,0.0,1.0); }
+  return atm_integrateViewSegment(ray,segment,atm_buildRayCtx(ray),endDist,steps);
 }
 
 /* ATM_HORIZON_INFO */
@@ -295,7 +307,7 @@ fn atmosphereComputeMain(@builtin(global_invocation_id) id:vec3u) {
   let packedSize=textureDimensions(physicalColumnOutput);
   let columnSize=vec2u(packedSize.x,packedSize.y/2u);
   let pixel=id.xy; if(any(pixel>=columnSize)) {return;}
-  if(atmosphere.displayOptions.z<.5 && atmosphere.observer.w>0.0){
+  if(atmosphere.dispatch.w<.5 && atmosphere.displayOptions.z<.5 && atmosphere.observer.w>0.0){
     let h=atmosphere.observer.w;let R=atmosphere.radii.x;
     let t=f32(pixel.y)/f32(columnSize.y-1u);let incidence=t*t;
     let phi=2.0*ATM_PI*f32(pixel.x)/f32(columnSize.x);
@@ -308,16 +320,19 @@ fn atmosphereComputeMain(@builtin(global_invocation_id) id:vec3u) {
   var uv=vec2f(pixel)/vec2f(columnSize-vec2u(1));
   if(atmosphere.aerialPerspective.y>.5) {uv.y=atm_horizonScreenY(uv.x,uv.y);}
   var ray=atm_pixelRay(uv);
-  textureStore(physicalColumnOutput,vec2i(pixel),atm_integrateView(ray,1.0,ATM_COLUMN_STEPS));
+  var segment=atm_segment(ray);
+  var ctx=atm_buildRayCtx(ray);
+  textureStore(physicalColumnOutput,vec2i(pixel),atm_integrateViewSegment(ray,segment,ctx,segment.end,ATM_COLUMN_STEPS));
   if(any(pixel>=size.xy)) {return;}
   if(any(columnSize!=size.xy)) {
     uv=vec2f(pixel)/vec2f(size.xy-vec2u(1));
     if(atmosphere.aerialPerspective.y>.5) {uv.y=atm_horizonScreenY(uv.x,uv.y);}
     ray=atm_pixelRay(uv);
+    segment=atm_segment(ray);
+    ctx=atm_buildRayCtx(ray);
   }
-  let segment=atm_segment(ray);var previous=segment.entry;
+  var previous=segment.entry;
   var T=vec3f(1.0);var L=vec3f(0.0);
-  let ctx=atm_buildRayCtx(ray);
   let plane=(atmosphere.inverseViewRotation*vec4f(0.0,0.0,-1.0,0.0)).xyz/atmosphere.mapScale.xyz;
   let rangeScale=atmosphere.aerialPerspective.x/max(dot(plane,ray.direction),1.0e-6);
   let invMaxZ=1.0/f32(size.z-1u);

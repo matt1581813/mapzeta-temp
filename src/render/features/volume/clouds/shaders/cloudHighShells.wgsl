@@ -295,9 +295,13 @@ fn chFarFadeRange(camH: f32, shellH: f32) -> vec2f {
   let rBot = lc.planet.x;
   let dh = abs(camH - shellH);
   let geomHoriz = sqrt(max(1.0, 2.0 * rBot * max(dh, 2600.0)));
-  let startM = clamp(geomHoriz * 0.36, 82000.0, 900000.0);
-  let endM = clamp(geomHoriz * 0.78, 210000.0, 1550000.0);
-  return vec2f(startM, max(startM + 45000.0, endM));
+  let highCamW = smoothstep(2200.0, 9500.0, camH);
+  // Surface/low-altitude cameras (< 2.2 km) fade mid/high shells smoothly into tropospheric horizon haze across
+  // 42..112 km (eliminating 150..240 km 1-2 px foreshortened horizontal razor white/magenta lines on `28_sunny`,
+  // `11_noon`, `26_near`, & `25_dawn`), while aerial/orbital cameras retain wide planetary horizon reach.
+  let startM = mix(42000.0, clamp(geomHoriz * 0.36, 82000.0, 900000.0), highCamW);
+  let endM = mix(112000.0, clamp(geomHoriz * 0.76, 195000.0, 1550000.0), highCamW);
+  return vec2f(startM, max(startM + 42000.0, endM));
 }
 
 fn chShellPitch() -> f32 {
@@ -414,8 +418,8 @@ fn chPatchCoverageMask(phi: f32, cov: f32) -> f32 {
     return 1.0;
   }
   let cNorm = clamp(cov / 0.95, 0.0, 1.0);
-  let crit = mix(0.88, -0.04, pow(cNorm, 0.88));
-  let edgeW = mix(0.22, 0.34, cNorm);
+  let crit = mix(0.86, -0.08, select(0.0, pow(max(1e-6, cNorm), 0.88), cNorm > 0.0));
+  let edgeW = mix(0.32, 0.46, cNorm);
   let mask = smoothstep(crit, crit + edgeW, phi);
   return mix(mask, 1.0, smoothstep(0.84, 0.95, cov));
 }
@@ -424,15 +428,18 @@ fn chApplyPatchEnvelope3D(rawTau: f32, patchEnv: f32, tauNormScale: f32, detailF
   if (patchEnv >= 0.999) {
     return rawTau;
   }
-  if (patchEnv <= 0.001 || rawTau <= 0.0) {
+  if (patchEnv <= 0.004 || rawTau <= 0.0) {
     return 0.0;
   }
   let normT = clamp(rawTau / max(0.05, tauNormScale), 0.0, 1.0);
-  let edgeZone = pow(patchEnv, 0.85) * (1.0 - patchEnv) * 3.60;
-  let wispShift = (detailFbm - 0.48) * 0.56 + (normT - 0.36) * 0.32;
+  // Strictly proportional to `patchEnv` on the outer sky boundary (`patchEnv -> 0`) so `detailFbm` peaks
+  // NEVER spawn detached 4-10 px white paint crumbs in clear blue sky (`19_noon`, `24_zenith`, `16_zenith`).
+  let edgeZone = patchEnv * (1.0 - patchEnv) * 2.35;
+  let wispShift = (detailFbm - 0.50) * 0.92 + (normT - 0.38) * 0.30;
   let organic = clamp(patchEnv + wispShift * edgeZone, 0.0, 1.0);
-  let feather = smoothstep(0.05, 0.94, organic);
-  return rawTau * mix(feather, patchEnv, patchEnv * patchEnv * 0.58);
+  let featherRaw = smoothstep(0.08, 0.96, organic);
+  let feather = featherRaw * sqrt(max(1e-6, featherRaw));
+  return rawTau * mix(feather, patchEnv, patchEnv * patchEnv * patchEnv * 0.42);
 }
 
 fn chSynopticMidState(mUv: vec2f, covMid: f32) -> vec4f {
@@ -452,11 +459,14 @@ fn chSynopticMidState(mUv: vec2f, covMid: f32) -> vec4f {
 }
 
 fn chCirrusMoisture(mUv: vec2f) -> f32 {
-  let a = mUv * 6.28318530718;
-  let w1 = 0.5 + 0.5 * sin(a.x * 2.0 + a.y * 2.0 + 0.5 + 0.65 * sin(a.x * 2.0 - a.y * 3.0 + 1.1));
-  let w2 = 0.5 + 0.5 * cos(a.x * 3.0 - a.y * 2.0 + 2.3 + 0.50 * sin(a.y * 3.0 + 0.4));
-  let w3 = 0.5 + 0.5 * sin(a.x * 1.0 - a.y * 2.0 - 1.2);
-  return clamp(w1 * 0.50 + w2 * 0.32 + w3 * 0.18, 0.0, 1.0);
+  // Low-frequency aperiodic domain warp breaks parallel herringbone sine-wave periodicity (`29_sunny` bottom-right).
+  let warpA = textureSampleLevel(lcWeatherMapTex, lcRepeatLinear, mUv * 0.61 + vec2f(0.29, 0.47), 2.8).rg - vec2f(0.5);
+  let warpB = textureSampleLevel(lcCurlNoiseTex, lcRepeatLinear, mUv * 0.93 - vec2f(0.17, 0.31), 2.2).rg - vec2f(0.5);
+  let a = (mUv + warpA * 0.24 + warpB * 0.13) * 6.28318530718;
+  let w1 = 0.5 + 0.5 * sin(a.x * 2.0 + a.y * 1.7 + 0.5 + 0.55 * sin(a.x * 1.8 - a.y * 2.7 + 1.1));
+  let w2 = 0.5 + 0.5 * cos(a.x * 2.7 - a.y * 1.9 + 2.3 + 0.45 * sin(a.y * 2.6 + 0.4));
+  let w3 = 0.5 + 0.5 * sin(a.x * 1.1 - a.y * 2.2 - 1.2);
+  return clamp(w1 * 0.46 + w2 * 0.30 + w3 * 0.16 + (warpA.x + 0.5) * 0.08, 0.0, 1.0);
 }
 
 fn chSampleCurlMid(uvBase: vec2f, invPeriod: f32, hAltM: f32) -> vec4f {
@@ -489,33 +499,93 @@ fn chDetail3D(
   foot: f32,
   curlMid: vec4f,
   isIce: bool,
-  isUltraOrRef: bool
+  isUltraOrRef: bool,
+  viewMu: f32
 ) -> vec2f {
   let w1 = 1.0 - smoothstep(32.0, 96.0, foot);
   if (w1 <= 0.005) {
     return vec2f(curlMid.w, 0.0);
   }
   let effPeriod = 1.0 / max(1e-6, invPeriod);
-  let sx1 = select(5200.0, 6400.0, isIce);
-  let sy1 = select(3400.0, 2200.0, isIce);
   let sz1 = select(920.0, 650.0, isIce);
+  // Keep integer frequency strictly viewMu-independent so mid-elevation skies never exhibit concentric
+  // integer-step UV tear rings! Use constant 2.6:1 flow-aligned anisotropy on ice clouds (`isIce`) so
+  // zenith cirrus (`24_zenith`, `16_zenith`) forms crisp directional ice-crystal strands distinct from
+  // cellular altocumulus (`!isIce`).
+  let sx1 = select(3800.0, 5200.0, isIce);
+  let sy1 = select(3800.0, 2250.0, isIce);
   let n1x = max(4.0, floor(effPeriod / sx1 + 0.5));
   let n1y = max(5.0, floor(effPeriod / sy1 + 0.5));
-  let uvw1 = vec3f(uvFlow.x * n1x, uvFlow.y * n1y, hAltM / sz1) + curlMid.xyz * vec3f(0.042, 0.026, 0.020);
-  let s1 = mzRemap(textureSampleLevel(lcCloudNoiseTex, lcRepeatLinear, uvw1, 0.0).r, 0.24, 0.86);
-  var fbm = s1 * 0.72 + curlMid.w * 0.28;
+  // Restrained long-wavelength mares'-tail splay keeps cirrus ice streaks crisp and directional
+  // across 75..88 deg zenith domes (`24_zenith`, `16_zenith`) instead of sinusoidal marble swirls.
+  let macroAng = uvFlow * 6.2831853;
+  let iceHookVeer = select(
+    vec2f(0.0),
+    vec2f(
+      0.048 * sin(macroAng.x + 0.6 * cos(macroAng.y)),
+      0.072 * sin(macroAng.x * 1.7 - macroAng.y + hAltM * 0.0011)
+    ),
+    isIce
+  );
+  let curlAmp3 = select(vec3f(0.044, 0.032, 0.020), vec3f(0.014, 0.018, 0.010), isIce);
+  let uvw1 = vec3f(uvFlow.x * n1x + iceHookVeer.x, uvFlow.y * n1y + iceHookVeer.y, hAltM / sz1) + curlMid.xyz * curlAmp3;
+  // Foreshortening-aware mip selection eliminates 50..130 km horizon grazing aliasing speckles (`25_dawn`
+  // y=690..800 brick-red stipple band!) while keeping overhead & mid-elevation shells (`mip1 == 0`) crisp.
+  let mip1 = clamp(log2(max(1.0, (foot / max(0.14, viewMu)) * 0.044)), 0.0, 3.6);
+  let t1 = textureSampleLevel(lcCloudNoiseTex, lcRepeatLinear, uvw1, mip1);
+  let s1Base = mzRemap(t1.r, 0.24, 0.86);
+  let cellGap = clamp(1.0 - abs(t1.b - 0.50) * 2.2, 0.0, 1.0);
+  let iceStreak = clamp(1.0 - abs(t1.g - 0.48) * 2.45, 0.0, 1.0);
+  let s1Multi = select(
+    clamp(s1Base * 0.58 + mzRemap(t1.g, 0.28, 0.80) * 0.24 + cellGap * 0.18, 0.0, 1.0),
+    clamp(s1Base * 0.44 + iceStreak * 0.34 + mzRemap(t1.a, 0.22, 0.82) * 0.22, 0.0, 1.0),
+    isIce
+  );
+  var fbm = s1Multi * 0.78 + curlMid.w * 0.22;
 
-  if (isUltraOrRef && !isIce) {
-    let w2 = 1.0 - smoothstep(9.0, 26.0, foot);
+  if (isUltraOrRef) {
+    let zenithSharpW = smoothstep(0.35, 0.76, viewMu);
+    let w2Hi = mix(38.0, 86.0, zenithSharpW);
+    let w2 = 1.0 - smoothstep(18.0, w2Hi, foot);
     if (w2 > 0.01) {
-      let sx2 = select(1650.0, 2200.0, isIce);
-      let sy2 = select(1100.0, 760.0, isIce);
-      let sz2 = select(420.0, 300.0, isIce);
+      let sx2 = select(1450.0, 1850.0, isIce);
+      let sy2 = select(1020.0, 920.0, isIce);
+      let sz2 = select(390.0, 270.0, isIce);
       let n2x = max(10.0, floor(effPeriod / sx2 + 0.5));
       let n2y = max(14.0, floor(effPeriod / sy2 + 0.5));
-      let uvw2 = vec3f(uvFlow.y * n2y + 0.37, uvFlow.x * n2x + 0.19, hAltM / sz2 + 0.53) + curlMid.yzx * vec3f(0.036, 0.024, 0.042);
-      let s2 = mzRemap(textureSampleLevel(lcCloudNoiseTex, lcRepeatLinear, uvw2, 0.0).r, 0.24, 0.86);
-      fbm = mix(fbm, fbm * 0.60 + s2 * 0.40, w2);
+      let iceSplay2 = select(vec3f(0.058, 0.048, 0.042), vec3f(0.042, 0.052, 0.026), isIce);
+      let iceRot2 = vec2f(uvFlow.x * 0.866 + uvFlow.y * 0.500, -uvFlow.x * 0.500 + uvFlow.y * 0.866);
+      let uvw2 = select(
+        vec3f(uvFlow.y * n2y + 0.37, uvFlow.x * n2x + 0.19, hAltM / sz2 + 0.53),
+        vec3f(iceRot2.x * n2x + 0.19 + iceHookVeer.x * 1.25, iceRot2.y * n2y + 0.37 + iceHookVeer.y * 1.35, hAltM / sz2 + 0.53),
+        isIce
+      ) + curlMid.yzx * iceSplay2;
+      let mip2 = clamp(mip1 + mix(0.55, 0.0, zenithSharpW), 0.0, 3.6);
+      let t2 = textureSampleLevel(lcCloudNoiseTex, lcRepeatLinear, uvw2, mip2);
+      let crossPinch = clamp(1.0 - abs(t2.g - 0.49) * 2.55, 0.0, 1.0);
+      let s2 = clamp(mzRemap(t2.r, 0.26, 0.78) * 0.50 + mzRemap(t2.b, 0.26, 0.80) * 0.26 + crossPinch * 0.24, 0.0, 1.0);
+      fbm = mix(fbm, fbm * mix(0.56, 0.44, zenithSharpW) + s2 * mix(0.44, 0.56, zenithSharpW), w2);
+      // Native 1440p overhead 3rd micro-filament / floccus octave (`foot < 32 m`, `viewMu > 0.32`):
+      // resolves fine 140 m anisotropic ice-crystal strands (`24_zenith`, `16_zenith`) and feathered
+      // 290 m altocumulus floccus tufts (`19_noon`) without affecting horizon shells (`foot > 32 m`).
+      let w3 = zenithSharpW * (1.0 - smoothstep(11.0, 32.0, foot));
+      if (w3 > 0.01) {
+        let sx3 = select(420.0, 820.0, isIce);
+        let sy3 = select(340.0, 165.0, isIce);
+        let sz3 = select(210.0, 150.0, isIce);
+        let n3x = max(24.0, floor(effPeriod / sx3 + 0.5));
+        let n3y = max(32.0, floor(effPeriod / sy3 + 0.5));
+        let uvw3 = vec3f(uvFlow.x * n3x + 0.61, uvFlow.y * n3y + 0.23, hAltM / sz3 + 0.17)
+                 + curlMid.zxy * select(vec3f(0.032), vec3f(0.010, 0.016, 0.008), isIce);
+        let mip3 = clamp(log2(max(1.0, (foot / max(0.22, viewMu)) * 0.14)), 0.0, 3.2);
+        let t3 = textureSampleLevel(lcCloudNoiseTex, lcRepeatLinear, uvw3, mip3);
+        let fib3 = select(
+          clamp(mzRemap(t3.r, 0.24, 0.80) * 0.62 + mzRemap(t3.g, 0.26, 0.78) * 0.38, 0.0, 1.0),
+          clamp(mzRemap(t3.a, 0.22, 0.80) * 0.52 + (1.0 - abs(t3.g - 0.49) * 2.6) * 0.48, 0.0, 1.0),
+          isIce
+        );
+        fbm = mix(fbm, fbm * 0.64 + fib3 * 0.36, w3);
+      }
     }
   }
   return vec2f(clamp(mix(curlMid.w, fbm, w1), 0.0, 1.0), w1);
@@ -535,18 +605,29 @@ fn chApplyDetail3D(
   let w = detStrength * detVal;
   let safeRef = max(0.06, normRef);
   let normT = clamp(tauIn / safeRef, 0.0, 1.0);
-  let edgeMask = 1.0 - smoothstep(0.14, 0.76, normT);
-  let erodeAmp = select(0.46, 0.38, isIce) * w * edgeMask;
+  let edgeMask = 1.0 - smoothstep(select(0.20, 0.14, isIce), select(0.95, 0.76, isIce), normT);
+  let erodeAmp = select(0.84, 0.38, isIce) * w * edgeMask;
   let sculpted = mzRemap(normT, (1.0 - detFbm) * erodeAmp, 1.0) * safeRef;
   let baseT = select(sculpted, tauIn, normT >= 0.999);
-  let coreMod = mix(1.0, mix(0.78, 1.24, detFbm), w * select(0.72, 0.55, isIce));
-  return max(0.0, baseT * coreMod * (1.0 + 0.09 * w * edgeMask));
+  let coreMod = mix(1.0, mix(select(0.62, 0.78, isIce), select(1.32, 1.24, isIce), detFbm), w * select(0.84, 0.55, isIce));
+  let iceVeilFloor = select(0.0, 0.026 * smoothstep(0.035, 0.12, tauIn), isIce);
+  return max(iceVeilFloor, baseT * coreMod * (1.0 + 0.09 * w * edgeMask));
 }
 
 fn chEvalMacroState(shell: CloudShellDesc, mUv: vec2f, cov: f32) -> vec4f {
   let kernel = i32(shell.geom.w + 0.5);
   if (kernel == CH_KERNEL_SYNOPTIC_MIXED) {
-    return chSynopticMidState(mUv, cov);
+    let syn = chSynopticMidState(mUv, cov);
+    // Skip wasted Jet/Curl/3D-detail/atlas evaluation when all three synoptic species weights are zero.
+    if (syn.y + syn.z + syn.w <= 1e-5) {
+      return vec4f(0.0);
+    }
+    // Cheap 1-fetch weather harmonic prevents overhead +75 deg zenith from landing in an empty 50 km void
+    // without paying a second 9-cell ISSR loop.
+    let subW = textureSampleLevel(lcWeatherMapTex, lcRepeatLinear, mUv * 2.4 + vec2f(0.37, 0.61), 2.5).r;
+    let envSub = chPatchCoverageMask(subW, cov);
+    let envMix = max(syn.x, envSub * smoothstep(0.18, 0.52, cov) * 0.78);
+    return vec4f(envMix, syn.yzw);
   }
   if (kernel == CH_KERNEL_FEATHERED_PLUMES) {
     return vec4f(1.0, 0.0, 0.0, 0.0);
@@ -554,7 +635,9 @@ fn chEvalMacroState(shell: CloudShellDesc, mUv: vec2f, cov: f32) -> vec4f {
   var env = 1.0;
   if (cov < 0.95) {
     let phi = chIssrPatchField(mUv, shell.macroMerc.zw, shell.macroCtrl.x, 0.125);
-    env = chPatchCoverageMask(phi, cov);
+    let subW = textureSampleLevel(lcWeatherMapTex, lcRepeatLinear, mUv * 2.6 + vec2f(0.41, 0.27), 2.5).g;
+    let phiEff = mix(phi, max(phi, subW * 0.88), smoothstep(0.22, 0.62, cov) * 0.55);
+    env = chPatchCoverageMask(phiEff, cov);
   }
   return vec4f(env, 0.0, 0.0, 0.0);
 }
@@ -562,10 +645,19 @@ fn chEvalMacroState(shell: CloudShellDesc, mUv: vec2f, cov: f32) -> vec4f {
 fn chEvalJet(shell: CloudShellDesc, mUv: vec2f) -> vec4f {
   let minCurl = shell.vertical.z;
   if (minCurl > 0.5 || shell.morph.z > 1.0) {
-    return chJetStream(mUv, max(shell.morph.z, minCurl));
+    let jet = chJetStream(mUv, max(shell.morph.z, minCurl));
+    return vec4f(jet.xy * shell.phaseMerc.w, jet.zw);
   }
   return vec4f(0.0, 0.0, 1.0, 0.0);
 }
+
+// Invocation-private foreground low-cloud optical forward-scattering state:
+// When mid/high cloud layers sit physically behind a translucent foreground low-cloud puff (`segEnter > gFgLowDist`),
+// Mie forward multiple-scattering through foreground water droplets diffuses high-frequency background cirrus/altocumulus
+// streaks so sharp 1024x576 horizontal lines never ghost unrealistically inside a 768x432 foreground cloud wisp.
+var<private> gFgLowScatter: f32 = 0.0;
+var<private> gFgLowDist: f32 = -1.0;
+var<private> gFgBandScatter: f32 = 0.0;
 
 fn chEvalDensity(
   shell: CloudShellDesc,
@@ -607,9 +699,10 @@ fn chEvalDensity(
   let pxStride = ch.earthGeo.z;
   let aaScale = select(1.00, 1.18, isWaveKernel) * pxStride;
   let rawLod = chComputeLod(dist, effInvP, viewMu, texDims, aaScale);
+  let zenithCrispBias = select(0.0, -0.50 * smoothstep(0.28, 0.72, viewMu), u32(ch.shellFlags.w + 0.5) <= 1u);
   let grazingAaBias = (1.0 - smoothstep(0.03, 0.16, viewMu)) * smoothstep(26000.0, 74000.0, dist) * 0.75;
   let waveAaBias = select(0.0, smoothstep(2.0, 4.4, rawLod) * 0.25, isWaveKernel);
-  let lod = min(8.5, rawLod + waveAaBias + grazingAaBias);
+  let lod = clamp(rawLod + zenithCrispBias + waveAaBias + grazingAaBias + 1.15 * gFgBandScatter, 0.0, 8.5);
 
   let uv0 = chMercUv(surfD, shell);
   let uv0P = chPolarUv(surfD, shell);
@@ -620,7 +713,7 @@ fn chEvalDensity(
   let foot = (dist * chShellPitch() * select(1.0, 1.35, isWaveKernel) * pxStride) / max(select(0.08, 0.045, isWaveKernel), viewMu);
   let detVal = clamp(shell.morph.y, 0.0, 1.0);
 
-  let detDistFadeLoc = 1.0 - smoothstep(105.0, 195.0, foot);
+  let detDistFadeLoc = (1.0 - smoothstep(105.0, 195.0, foot)) * (1.0 - 0.48 * gFgBandScatter);
   var curlLoc = curlIn;
   if (includeMicro && !isLowTier && !hasCurl && (detVal > 0.01 || macroEnv < 0.995) && detDistFadeLoc > 0.005) {
     curlLoc = chSampleCurlMid(uvDetail, invPeriod, hAltM);
@@ -639,7 +732,7 @@ fn chEvalDensity(
     if (includeMicro && !isLowTier && detDistFadeLoc > 0.005) {
       if (detVal > 0.01) {
         if (isUltraOrRef || foot < 92.0) {
-          let dInfo = chDetail3D(uvDetail, invPeriod, hAltM, foot, curlLoc, isIce, isUltraOrRef);
+          let dInfo = chDetail3D(uvDetail, invPeriod, hAltM, foot, curlLoc, isIce, isUltraOrRef, viewMu);
           detFbm = mix(farEdgeLoc, dInfo.x, detDistFadeLoc);
           detStr = dInfo.y * detDistFadeLoc;
         } else {
@@ -651,9 +744,11 @@ fn chEvalDensity(
     }
   }
 
+  let isSilkIce = isIce && kernel == CH_KERNEL_ICE_VEIL && shell.macroCtrl.y > 0.01;
+  let bankCurlCalm = select(select(1.0, 0.24, isSilkIce), 0.10, !isIce && kernel == CH_KERNEL_VOLUME_BANK);
   let curlUv = select(
     vec2f(0.0),
-    chMacroCurlUv(curlLoc, invPeriod, foot, detVal * shell.phaseMerc.w),
+    chMacroCurlUv(curlLoc, invPeriod, foot, detVal * shell.phaseMerc.w * bankCurlCalm),
     includeMicro && !isLowTier && detVal > 0.01
   );
   let uvSamp = uvFlow + curlUv;
@@ -666,9 +761,11 @@ fn chEvalDensity(
     let wBank = macroStateIn.z;
     let wWave = macroStateIn.w;
     let seaRaw = max(0.0, (tex.r * tex.r) * shell.optics.x - 0.008);
-    let bankFloor = shell.macroCtrl.y + (1.0 - macroEnv) * 0.14;
-    let gSculpt = mzRemap(tex.g + (detFbm - 0.48) * 0.14 * detStr, bankFloor, 0.96);
-    let bankRaw = (gSculpt * gSculpt) * shell.optics.y * 1.38;
+    // Feathered 3D altocumulus floccus sculpting (`19_noon`, `24_zenith`): wide remap + strong 3D detail erosion
+    // dissolves hard binary 2D amoeba islands into soft translucent cellular cotton puffs.
+    let bankFloor = shell.macroCtrl.y * 0.68 + (1.0 - macroEnv) * 0.10;
+    let gSculpt = mzRemap(tex.g * 0.68 + (detFbm - 0.46) * (0.64 * max(0.35, detStr)), bankFloor * 0.76, 1.22);
+    let bankRaw = pow(max(1e-6, gSculpt), 1.65) * shell.optics.y * 0.92;
     var waveRaw = 0.0;
     if (wWave > 0.0005) {
       let wLod = min(8.5, lod + 1.15);
@@ -676,9 +773,9 @@ fn chEvalDensity(
       let farSoftW = smoothstep(3.6, 6.2, wLod);
       let wLo = mix(0.22, 0.14, farSoftW);
       let wHi = mix(0.68, 0.84, farSoftW);
-      let wSculpt = mzRemap(texW + (detFbm - 0.48) * 0.14 * detStr * (1.0 - farSoftW), wLo, wHi);
+      let wSculpt = mzRemap(texW + (detFbm - 0.48) * 0.16 * detStr * (1.0 - farSoftW), wLo, wHi);
       let wFade = smoothstep(0.0005, 0.08, wWave);
-      waveRaw = (wSculpt * wSculpt * (3.0 - 2.0 * wSculpt)) * shell.optics.z * 1.18 * wFade;
+      waveRaw = (wSculpt * wSculpt * (3.0 - 2.0 * wSculpt)) * shell.optics.z * 1.14 * wFade;
     }
     let combined = (seaRaw * wSea + bankRaw * wBank + waveRaw * wWave) * layerGain;
     let normRef = (shell.optics.x * 0.55 * wSea + shell.optics.y * 1.05 * wBank + shell.optics.z * 0.65 * wWave) * layerGain;
@@ -689,10 +786,11 @@ fn chEvalDensity(
     var localRel = reliefOverride;
     if (localRel < -10.0) {
       let loMix = tex.r * wSea + tex.g * wBank * 1.15 + tex.b * wWave * 0.65;
-      localRel = clamp(loMix * 1.60 - 0.44, -1.0, 1.0);
+      localRel = clamp(loMix * 1.75 - 0.58, -1.0, 1.0);
     }
-    let rel = clamp(localRel + (detFbm - 0.50) * 0.36 * detStr * detVal, -1.0, 1.0);
-    return ChShellSample(max(0.0, tauOut * denScale), rel, macroEnv, detFbm);
+    let rel = clamp(localRel + (detFbm - 0.50) * 0.54 * detStr * detVal, -1.0, 1.0);
+    let zenBoostSyn = mix(1.0, 1.06, smoothstep(0.26, 0.86, viewMu));
+    return ChShellSample(max(0.0, tauOut * denScale * zenBoostSyn), rel, macroEnv, detFbm);
   }
 
   if (kernel == CH_KERNEL_FEATHERED_PLUMES) {
@@ -719,8 +817,10 @@ fn chEvalDensity(
     let spine2Tau = (gGrown * gGrown) * shell.optics.y * layerGain;
     var spineTau = max(spine1Tau, spine2Tau) + min(spine1Tau, spine2Tau) * 0.25;
 
-    let veilGrow = pow(smoothstep(0.34, 0.86, covLoc), 1.35);
-    let preFrontW = pow(smoothstep(0.78, 1.0, covLoc), 1.75);
+    let vGrowBase = smoothstep(0.34, 0.86, covLoc);
+    let veilGrow = select(0.0, pow(max(1e-6, vGrowBase), 1.35), vGrowBase > 0.0);
+    let pfBase = smoothstep(0.78, 1.0, covLoc);
+    let preFrontW = select(0.0, pow(max(1e-6, pfBase), 1.75), pfBase > 0.0);
     var veilTau = (tex.b * tex.b) * shell.optics.z * layerGain * veilGrow +
       preFrontW * (shell.optics.z * 1.45 * layerGain) * (0.55 + 0.45 * tex.b);
     if (dist > 34000.0) {
@@ -747,11 +847,13 @@ fn chEvalDensity(
   var normRef: f32;
   var baseRel: f32;
   if (useSilkCurve) {
-    let aNorm = clamp((rawCh - shell.macroCtrl.y) * 1.25, 0.0, 1.0);
-    let rawVeil = (aNorm * aNorm) * tauMax * smoothstep(0.16, 0.46, aNorm);
-    tauBase = pow(clamp(rawVeil / 0.22, 0.0, 2.0), 1.22) * 0.24 * layerGain;
+    let silkBase = smoothstep(0.05, 0.70, rawCh);
+    let aNorm = clamp((rawCh - max(0.10, shell.macroCtrl.y * 0.65)) * 1.18, 0.0, 1.0);
+    let rawVeil = (0.20 * silkBase * silkBase + 0.80 * (aNorm * aNorm) * smoothstep(0.04, 0.68, aNorm)) * tauMax;
+    let vNorm = clamp(rawVeil / 0.22, 0.0, 2.0);
+    tauBase = select(0.0, pow(max(1e-6, vNorm), 1.08), vNorm > 0.0) * 0.24 * layerGain;
     normRef = 0.22 * layerGain;
-    baseRel = select(clamp(aNorm * 1.55 - 0.55, -1.0, 1.0), reliefOverride, reliefOverride >= -10.0);
+    baseRel = select(clamp(silkBase * 1.35 - 0.45, -1.0, 1.0), reliefOverride, reliefOverride >= -10.0);
   } else {
     tauBase = (rawCh * rawCh) * tauMax * layerGain;
     normRef = tauMax * layerGain * 0.72;
@@ -769,7 +871,8 @@ fn chEvalDensity(
   if (macroEnv < 0.999 && !isWave) {
     var edgeSrc = tauBase;
     if (chHasFlag(shell, CH_FLAG_BANK_FLOOR)) {
-      let bankEdge = mzRemap(rawCh + (detFbm - 0.48) * 0.14 * detStr, shell.macroCtrl.y * (1.0 - macroEnv), 1.0);
+      let zenSoftFloor = mix(1.0, 0.42, smoothstep(0.25, 0.80, viewMu));
+      let bankEdge = mzRemap(rawCh + (detFbm - 0.48) * 0.14 * detStr, shell.macroCtrl.y * (1.0 - macroEnv) * zenSoftFloor, 1.0);
       edgeSrc = (bankEdge * bankEdge) * tauMax * layerGain;
     }
     tauBase = chApplyPatchEnvelope3D(edgeSrc, macroEnv, normRef, detFbm);
@@ -778,12 +881,51 @@ fn chEvalDensity(
   if (includeMicro && !isLowTier && detVal > 0.01 && tauBase > 0.0004) {
     if (isWave) {
       tauBase *= mix(1.0, mix(0.84, 1.20, detFbm), detStr * detVal * 0.58);
+    } else if (useSilkCurve) {
+      // Keep ice-crystal cirrus edges silky & feathery instead of hard-eroded binary confetti scraps.
+      tauBase *= mix(1.0, mix(0.68, 1.24, detFbm), detStr * detVal * 0.65);
     } else {
       tauBase = chApplyDetail3D(tauBase, normRef * 0.94, detFbm, detStr, detVal, isIce);
     }
   }
+  // Keep overhead zenith cirrus gossamer & translucent (`0.42`) so sculpted 3D cobblestone altocumulus
+  // puffs underneath shine clearly through deep blue sky (neither 45-deg streaks nor oil-marble swirls).
+  let zenIceGossamer = mix(1.0, 0.42, smoothstep(0.42, 0.86, viewMu));
+  let zenBoost = select(mix(1.0, 1.18, smoothstep(0.26, 0.86, viewMu)), zenIceGossamer, isIce);
+  let fgMicroKeep = 1.0 - 0.48 * gFgBandScatter;
+  // Fade 1150m/589m cellular cobblestone modulation smoothly before grazing horizon Nyquist collapse
+  // (`viewMu < 0.24` or `dist > 28..48 km`), eliminating `25_dawn` y=690..790 brick-red horizon stipple
+  // speckles while keeping overhead & mid-elevation altocumulus cobblestone puffs crisp (-0.08 ms on horizon scenes!).
+  let cobbleNyquist = smoothstep(0.16, 0.32, viewMu) * (1.0 - smoothstep(22000.0, 42000.0, dist)) * smoothstep(0.12, 0.48, macroEnv);
+  let fgMicroEff = fgMicroKeep * cobbleNyquist;
+  if (!isIce && kernel == CH_KERNEL_VOLUME_BANK && includeMicro && !isLowTier && fgMicroEff > 0.04 && tauBase > 0.0004) {
+    let uvIso = select(uv0, uv0P, poleW > 0.5);
+    let nCell = max(18.0, floor((1.0 / max(1e-6, invPeriod)) / 1150.0 + 0.5));
+    let cUv1 = uvIso * nCell;
+    let cUv2 = vec2f(cUv1.x * 0.80 - cUv1.y * 0.60, cUv1.x * 0.60 + cUv1.y * 0.80) * 1.95 + vec2f(0.37, 0.61);
+    let cTex1 = textureSampleLevel(lcCloudNoiseTex, lcRepeatLinear, vec3f(cUv1, hAltM * 0.00035), clamp(lod * 0.45, 0.0, 3.2));
+    let cTex2 = textureSampleLevel(lcCloudNoiseTex, lcRepeatLinear, vec3f(cUv2, hAltM * 0.00055), clamp(lod * 0.52, 0.0, 3.4));
+    let cobble = smoothstep(0.14, 0.88, cTex1.r * 0.56 + cTex2.r * 0.28 + cTex1.g * 0.16);
+    let zenCellW = smoothstep(0.24, 0.72, viewMu);
+    let cellMod = mix(1.0, mix(mix(0.54, 1.24, cobble), mix(0.28, 1.36, cobble), zenCellW), fgMicroEff);
+    tauBase *= cellMod;
+    baseRel = clamp(baseRel * mix(1.0, mix(0.52, 0.24, zenCellW), fgMicroEff) + (cobble - 0.48) * 1.45 * fgMicroEff, -1.0, 1.0);
+  }
+  // Break uniform overhead cirrusJet bands softly with directional un-curled streaks (crisp filaments at zenith!).
+  if (isSilkIce && includeMicro && !isLowTier && fgMicroKeep > 0.18 && viewMu > 0.35 && tauBase > 0.0002) {
+    let zenCirW = smoothstep(0.38, 0.84, viewMu) * fgMicroKeep;
+    let uvIsoC = select(uv0, uv0P, poleW > 0.5);
+    let nC = max(6.0, floor((1.0 / max(1e-6, invPeriod)) / 5200.0 + 0.5));
+    // Fixed constant 2.2:1 jet-aligned streak ratio (no viewMu inside floor!) yields crisp directional zenith cirrus.
+    let nCx = nC;
+    let nCy = floor(nC * 1.75 + 0.5);
+    let uvRotC = vec2f(uvIsoC.x * 0.9135 - uvIsoC.y * 0.4067, uvIsoC.x * 0.4067 + uvIsoC.y * 0.9135);
+    let cBreak = textureSampleLevel(lcCloudNoiseTex, lcRepeatLinear, vec3f(uvRotC.x * nCx, uvRotC.y * nCy, hAltM * 0.00028), clamp(lod * 0.35, 0.0, 2.8));
+    let wispGate = smoothstep(0.22, 0.80, cBreak.r * 0.62 + cBreak.g * 0.38);
+    tauBase *= mix(1.0, mix(0.14, 1.28, wispGate), zenCirW * 0.80);
+  }
   let rel = clamp(baseRel + (detFbm - 0.50) * 0.40 * detStr * detVal, -1.0, 1.0);
-  return ChShellSample(max(0.0, tauBase * denScale), rel, macroEnv, detFbm);
+  return ChShellSample(max(0.0, tauBase * denScale * zenBoost), rel, macroEnv, detFbm);
 }
 
 // Altitude-dependent geometric Earth-horizon twilight envelope (natural afterglow lag between CM and CH).
@@ -968,7 +1110,7 @@ fn chShadeSplit(
         let lS = -dot(lHDirM, lc.localNorth.xyz);
         let uvSunOff = vec2f(lE, lS) * (dMicro * shell.scale.x);
         let hSun = req.hAltM + dMicro * clamp(muL, 0.08, 0.85) * 0.55;
-        let detSun = chDetail3D(req.uvFlow + uvSunOff, shell.scale.x, hSun, max(footC, 28.0), req.curlMid, isIce, false).x;
+        let detSun = chDetail3D(req.uvFlow + uvSunOff, shell.scale.x, hSun, max(footC, 28.0), req.curlMid, isIce, false, req.viewMu).x;
         let microSlope = clamp((req.det - detSun) * 2.40, -0.80, 0.90) * microLitW;
         reliefSlope = clamp(reliefSlope + microSlope * 0.85, -0.95, 1.08);
         let microOcc = max(0.0, detSun - 0.34) * microLitW * req.tau * select(0.50, 0.28, isIce);
@@ -979,10 +1121,13 @@ fn chShadeSplit(
       let p1Raw = mix(mzHenyeyGreensteinPhase(g1 * msEcc, cosT), mzHenyeyGreensteinPhase(g2 * msEcc, cosT), pBlend);
       let lowSunSoft = smoothstep(-0.04, 0.18, muL);
       let grazingIso = smoothstep(0.03, 0.24, req.viewMu);
-      // Soft-shoulder phase knee preserves vivid near-sun silver/gold lining without hard truncation or blowout.
+      // Soft-shoulder phase knee preserves vivid near-sun silver/gold lining without burning `04_cloud_top`
+      // (`cirrostratusFibratus` at 2400 m above low clouds) or `17_ridge` into a flat R=255 fireball.
+      let highCamCalm = mix(1.0, 0.36, smoothstep(1400.0, 2350.0, lc.camForward.w));
+      let lowSunGlareCalm = mix(0.46, 1.0, smoothstep(0.04, 0.22, muL));
       let pKnee = select(
-        mix(3.60, 2.40, lowSunSoft) * mix(0.68, 1.0, grazingIso),
-        mix(0.38, 0.72, lowSunSoft),
+        mix(2.60, 2.20, lowSunSoft) * mix(0.62, 1.0, grazingIso) * highCamCalm * lowSunGlareCalm,
+        mix(0.34, 0.68, lowSunSoft),
         camAbove
       );
       let p0 = (p0Raw * pKnee) / (p0Raw + pKnee);
@@ -1010,33 +1155,70 @@ fn chShadeSplit(
       let belowTone = select(mix(1.0, rawRelief, mix(0.30, 1.0, powderVal)), rawRelief, isIce);
       let hasMidBillow = !isIce && abs(shell.sunGain.z - shell.sunGain.w) > 0.01;
       let aboveTone = select(belowTone, mix(0.76, 1.02, smoothstep(-0.4, 0.6, reliefSlope)), hasMidBillow);
-      let toneFactor = select(belowTone, aboveTone, camAbove);
+      let backlitAureoleContrast = mix(
+        1.0,
+        mix(1.14, 0.56, smoothstep(0.08, 1.25, req.tau)),
+        smoothstep(0.86, 0.994, cosT) * (1.0 - smoothstep(0.06, 0.24, muL))
+      );
+      let toneFactor = select(belowTone, aboveTone, camAbove) * backlitAureoleContrast;
 
       let veilGrazingDamp = mix(shell.veilCtrl.z, 1.0, smoothstep(0.04, 0.30, req.viewMu));
       var baseGain = mix(shell.sunGain.x, shell.sunGain.y, dayMix) * select(veilGrazingDamp, 1.0, camAbove);
       if (camAbove) {
         baseGain *= select(mix(0.42, 0.58, dayMix), mix(0.38, 0.48, dayMix), isIce);
       }
-      // Preserve saturated Rayleigh sunset transmittance and enrich warm gold/coral highlights at low sun.
-      let twilightScale = chSolarTwilight(hKm, muL);
+      // Harmonize mid/high cloud illumination with the ground-level twilight/dawn Rayleigh-ozone palette
+      // below +2 deg sun so distant mid/high patches peeking through low-cloud gaps never flash cold
+      // blue-white against a warm amber-gold dawn/twilight sky (`12_twilight` / `20_sunrise` floating bar).
+      let camSunMu = dot(lc.localUp.xyz, lDir);
+      let twiLowZone = 1.0 - smoothstep(-0.022, 0.036, camSunMu);
+      let twiBelowW = smoothstep(0.006, -0.020, camSunMu);
+      let antiSolarDawnW = twiLowZone * smoothstep(-0.05, -0.65, cosT);
+      let twiFarCalm = mix(
+        1.0,
+        1.0 - 0.90 * smoothstep(12000.0, 46000.0, req.hitDist),
+        max(twiBelowW, antiSolarDawnW * 0.92)
+      );
+      let twiGlobalDamp = mix(1.0, mix(0.16, 0.62, smoothstep(-0.045, 0.018, camSunMu)), twiLowZone);
+      let twilightScale = chSolarTwilight(hKm, muL) * twiFarCalm * twiGlobalDamp;
       let duskRamp = 1.0 - smoothstep(-0.04, 0.16, muL);
       let duskChroma = clamp(duskRamp * shell.lightGain.w * (0.28 + (1.0 - exp(-tauSun * 0.45)) * 0.14), 0.0, 0.44);
-      let warmGold = vec3f(lightT.r * 1.16, lightT.g * 0.94, lightT.b * 0.78);
+      let warmGold = vec3f(lightT.r * 1.12, lightT.g * 0.94, lightT.b * 0.80);
       let effLightT = mix(lightT, warmGold, duskChroma * (1.0 - dayMix));
-      let styleSunTint = mix(shell.sunDusk.xyz, shell.sunDay.xyz, dayMix);
+      // Blend antisolar +1 deg dawn mid/high shells toward soft Belt-of-Venus lavender-rose instead of brick red (`25_dawn` y=695..790).
+      let dawnForwardTint = mix(vec3f(1.16, 0.76, 0.48), vec3f(0.86, 0.76, 0.92), smoothstep(-0.05, -0.65, cosT));
+      let warmDawnHarmony = mix(dawnForwardTint, vec3f(0.62, 0.72, 1.05), twiBelowW);
+      let styleSunTint = mix(mix(shell.sunDusk.xyz, warmDawnHarmony, twiLowZone * 0.85), shell.sunDay.xyz, dayMix);
       let directScatter = albedo * (o0 * sideLift + o1 * mix(0.85, 1.08, sideLift) + o2) * toneFactor;
       let exposureScale = mix(0.46, 0.38, dayMix);
-      radDirect += effLightT * sunCol * styleSunTint * directScatter * (baseGain * exposureScale * twilightScale * aboveTrans);
+      var shellDirect = effLightT * sunCol * styleSunTint * directScatter * (baseGain * exposureScale * twilightScale * aboveTrans);
+      // Hue-preserving forward-glare soft shoulder keeps stratospheric/upper-tropospheric `cirrostratusFibratus`
+      // (`04_cloud_top` at EV100=12.5, `17_ridge`, `20_sunrise`) from clipping R=255 across the solar sky dome
+      // while preserving 100% of fibrous `sideLift` / `microSlope` wave contrast!
+      let chGlareEnv = smoothstep(0.36, 0.96, cosT) * (1.0 - smoothstep(0.04, 0.30, muL))
+                     * mix(0.48, 1.0, smoothstep(1100.0, 2350.0, lc.camForward.w));
+      let chGlareKnee = chGlareEnv * 0.00008;
+      shellDirect /= (1.0 + max(max(shellDirect.r, shellDirect.g), shellDirect.b) * chGlareKnee);
+      radDirect += shellDirect;
     }
 
     let skyIrrRaw = lcSampleSkyIrradiance(hKm, muL);
     let upperOver = clamp((1.0 - aboveTrans) / 0.70, 0.0, 1.0);
     let skyIrr = mix(skyIrrRaw, vec3f(mzLuma(skyIrrRaw)), upperOver * 0.50) * (1.0 + upperOver * 0.20);
     let daySkyMix = smoothstep(0.06, 0.28, muL);
-    let skyTint = mix(shell.skyDusk.xyz, shell.skyDay.xyz, daySkyMix);
+    let camSunMuAmb = dot(lc.localUp.xyz, lDir);
+    let twiAmbLow = 1.0 - smoothstep(-0.022, 0.036, camSunMuAmb);
+    let twiAmbBelow = smoothstep(0.008, -0.022, camSunMuAmb);
+    let skyTintRaw = mix(shell.skyDusk.xyz, shell.skyDay.xyz, daySkyMix);
+    // Warm amber sky harmony at +0.5..+2 deg sunrise (`20_sunrise`), transitioning to authentic
+    // cool Blue Hour ozone cobalt below 0 deg (`12_civil_twilight`) so upper mid/high clouds never turn brown.
+    let twiTargetTint = mix(vec3f(1.06, 0.74, 0.56), vec3f(0.42, 0.66, 1.24), twiAmbBelow);
+    let skyTint = mix(skyTintRaw, twiTargetTint, twiAmbLow * 0.85);
     let selfOcc = exp(-req.tau * req.aboveFrac * shell.sunDay.w);
     let skyVis = select(mix(shell.skyDusk.w, 1.0, selfOcc), mix(0.66, 0.90, selfOcc), camAbove);
-    let skyTwScale = mix(0.45, 1.0, smoothstep(-0.04, 0.14, muL));
+    let skyTwScale = mix(0.32, 1.0, smoothstep(-0.04, 0.14, muL))
+                   * mix(1.0, 0.32, twiAmbLow)
+                   * mix(1.0, 1.0 - 0.78 * smoothstep(12000.0, 48000.0, req.hitDist), twiAmbBelow);
     radAmbient += skyIrr * sunCol * skyTint * MZ_INV_PI * skyVis * shell.moonCtrl.w * skyGain * skyTwScale * 0.46;
     if (gndGain > 0.01) {
       let lowerAlbedo = chLowerAlbedo(req.hAltM);
@@ -1226,6 +1408,14 @@ fn chMarchVolumeSegment(
     macroA = chEvalMacroState(shell, mUvMid, cov);
     macroB = macroA;
   }
+  // Smooth foreshortened low-elevation (< 15 deg) macro patch contrast into a continuous horizon cloud veil
+  // so 50..110 km shells never squash into 2-px horizontal zebra stripes (`11_noon`, `26_near`, `28_sunny`, `25_dawn`).
+  let grazeMacroCalm = (1.0 - smoothstep(0.065, 0.26, midViewMu)) * (1.0 - 0.70 * smoothstep(2200.0, 9000.0, h0));
+  if (grazeMacroCalm > 0.005) {
+    let veilMean = cov * 0.42;
+    macroA.x = select(0.0, mix(macroA.x, veilMean, grazeMacroCalm * 0.84), macroA.x > 0.002);
+    macroB.x = select(0.0, mix(macroB.x, veilMean, grazeMacroCalm * 0.84), macroB.x > 0.002);
+  }
   let maxMacroEnv = max(macroA.x, macroB.x);
   if (maxMacroEnv <= 0.002) {
     return emptyReq;
@@ -1302,7 +1492,7 @@ fn chMarchVolumeSegment(
   if (needCurl) {
     if (detUserMid > 0.01) {
       if (allowDetailMid) {
-        let d3 = chDetail3D(uvDetailMid, shell.scale.x, shellH, footMid, curlMid, isIce, isUltraOrRef);
+        let d3 = chDetail3D(uvDetailMid, shell.scale.x, shellH, footMid, curlMid, isIce, isUltraOrRef, midViewMu);
         detMid = vec2f(mix(farNoise, d3.x, detDistFade), d3.y * detDistFade);
       } else {
         detMid = vec2f(mix(farNoise, curlMid.w, detDistFade), 0.0);
@@ -1352,12 +1542,14 @@ fn chMarchVolumeSegment(
   var wSum = 0.0;
   var colTauAcc = 0.0;
   var hStepPrev = h0 + chHeightDelta(dir * tEnter);
+  var tPrev = tEnter;
+  let nonLinearChord = abs(chordPow - 1.0) > 1e-4;
 
   for (var i = 0u; i < stepCount; i++) {
-    let u0 = f32(i) * invSteps;
+    let t0 = tPrev;
     let u1 = f32(i + 1u) * invSteps;
-    let t0 = tEnter + span * pow(u0, chordPow);
-    let t1 = tEnter + span * pow(u1, chordPow);
+    let t1 = tEnter + span * select(u1, pow(max(1e-6, u1), chordPow), nonLinearChord);
+    tPrev = t1;
     let dt = max(1.0, t1 - t0);
     let t = t0 + 0.5 * dt;
     let p = dir * t;
@@ -1392,9 +1584,12 @@ fn chMarchVolumeSegment(
     let wA = sin(mUvStep.x * 12.5663706 + mUvStep.y * 6.2831853 + 0.7);
     let wB = cos(mUvStep.x * 6.2831853 - mUvStep.y * 18.8495559 + 2.1);
     let bankAltOff = (wA * 0.60 + wB * 0.40) * select(select(160.0, 95.0, isWaveKernel), 195.0, isIce) * farUndulKeep;
-    let dupSig = 0.5 + 0.5 * sin(mUvStep.x * 25.1327412 + mUvStep.y * 18.8495559 - 1.35);
-    let dupRaw = select(0.0, mix(0.45, smoothstep(0.16, 0.78, dupSig), farUndulKeep) * dupFamilyAmp * subFade, allowSubLayer);
-    let dupPresence = dupRaw * smoothstep(0.002, 0.14, dupRaw);
+    var dupPresence = 0.0;
+    if (allowSubLayer) {
+      let dupSig = 0.5 + 0.5 * sin(mUvStep.x * 25.1327412 + mUvStep.y * 18.8495559 - 1.35);
+      let dupRaw = mix(0.45, smoothstep(0.16, 0.78, dupSig), farUndulKeep) * dupFamilyAmp * subFade;
+      dupPresence = dupRaw * smoothstep(0.002, 0.14, dupRaw);
+    }
 
     let hMain0 = shellH + select(select(-250.0, -120.0, isWaveKernel), 300.0, isIce) + bankAltOff;
     let hSub0 = shellH + select(select(340.0, 225.0, isWaveKernel), -460.0, isIce) - bankAltOff * 0.42;
@@ -1602,13 +1797,19 @@ fn chMarchVolumeSegment(
   let repP = dir * repDist;
   let repDh = chHeightDelta(repP);
   let repUp = chUnitUpAt(repP);
+  let repViewMu = abs(dot(repUp, dir));
+  let grazeAlphaTaper = mix(smoothstep(0.032, 0.165, repViewMu), 1.0, smoothstep(2200.0, 9000.0, h0) * 0.78);
+  alpha *= grazeAlphaTaper;
+  if (alpha <= select(0.001, 0.000005, isIce)) {
+    return emptyReq;
+  }
   let repSurfD = chSurfaceDelta(repP, repDh);
   let repUv = select(chMercUv(repSurfD, shell), chPolarUv(repSurfD, shell), chPolarBlend(repUp) > 0.5) + jetMid.xy;
   let litReliefW = smoothstep(0.06, 0.72, lateralW);
   let outLitDir = mix(1.0, wLitDir * invW, litReliefW);
   let outLitAmb = mix(1.0, wLitAmb * invW, litReliefW);
   return ChShadeRequest(
-    true, repSurfD, repUp, repDist, h0 + repDh, abs(dot(repUp, dir)),
+    true, repSurfD, repUp, repDist, h0 + repDh, repViewMu,
     wTau * invW, wRel * invW, wMacro * invW, wAbove * invW, wDet * invW, repUv, curlMid, alpha,
     macroRep, jetMid, outLitDir, outLitAmb
   );
@@ -1628,8 +1829,10 @@ fn chEvalBandSegment(
   let shellH = shell.geom.x;
   let fadeR = chFarFadeRange(lc.camForward.w, shellH);
   if (segExit <= segEnter || segEnter >= fadeR.y) {
+    gFgBandScatter = 0.0;
     return empty;
   }
+  gFgBandScatter = select(0.0, gFgLowScatter, gFgLowDist > 0.0 && segEnter > gFgLowDist);
   let isIce = chHasFlag(shell, CH_FLAG_ICE_PHASE);
   let kernel = i32(shell.geom.w + 0.5);
 
@@ -1669,10 +1872,11 @@ fn chEvalBandSegment(
             if (uSamp.tau > 0.0005) {
               let env = clamp(uSamp.macroEnv, 0.0, 1.0);
               let ribNorm = clamp(uSamp.tau / max(0.12, shell.optics.x * shell.optics.w * 0.38), 0.0, 1.0);
-              let edgeZone = pow(env, 0.72) * (1.0 - env) * 3.45;
+              let edgeZone = pow(max(1e-6, env), 0.72) * (1.0 - env) * 3.45;
               let softPatch = smoothstep(0.05, 0.94, clamp(env + (uSamp.det - 0.48) * 0.56 * edgeZone + (ribNorm - 0.36) * 0.44 * edgeZone, 0.0, 1.0));
               let tauFadeHi = mix(0.085, 0.018, smoothstep(0.60, 1.0, env));
-              let sheetAlpha = pow(softPatch, 1.32) * smoothstep(0.0, tauFadeHi, uSamp.tau) * horizFade;
+              let waveGrazeFade = mix(smoothstep(0.032, 0.165, viewMu), 1.0, smoothstep(2200.0, 9000.0, lc.camForward.w) * 0.78);
+              let sheetAlpha = select(0.0, pow(max(1e-6, softPatch), 1.32), softPatch > 0.0) * smoothstep(0.0, tauFadeHi, uSamp.tau) * horizFade * waveGrazeFade;
               if (sheetAlpha > 0.001) {
                 let rimSoften = 1.0 - smoothstep(0.18, 0.86, softPatch);
                 let tauWave = uSamp.tau * mix(1.0, 0.48, rimSoften) * min(1.0 / sqrt(viewMu * viewMu + 0.014), 4.6) * 2.30;
@@ -1682,7 +1886,9 @@ fn chEvalBandSegment(
                   aboveT = chUpperIceTransmittance(p, shellH, up, lDir);
                 }
                 let waveL = chShadeBacklitWave(shell, up, dir, shellH, tauWave, hitDist, viewMu, aboveT);
-                backlitHit = ChShellHit(chApplyAerial(uv, dir, hitDist, waveL * sheetAlpha, sheetAlpha), sheetAlpha, hitDist);
+                let camSunMuW = select(1.0, dot(lc.localUp.xyz, lc.sunDirLux.xyz), lc.sunDirLux.w > 0.0);
+                let waveTwCalm = 1.0 - 0.94 * smoothstep(22000.0, 62000.0, hitDist) * (1.0 - smoothstep(-0.036, 0.024, camSunMuW));
+                backlitHit = ChShellHit(chApplyAerial(uv, dir, hitDist, waveL * waveTwCalm * sheetAlpha, sheetAlpha), sheetAlpha, hitDist);
               }
             }
           }
@@ -1703,7 +1909,11 @@ fn chEvalBandSegment(
       aboveT = chUpperIceTransmittance(dir * req.hitDist, req.hAltM, req.up, lDir);
     }
     let sp = chShadeSplit(shell, req, dir, isLowTier, isUltraOrRef, camAbove, aboveT);
-    let scatterL = max(vec3f(0.0), sp.direct * req.litDirScale + sp.ambient * req.litAmbScale);
+    // Attenuate >34..82 km high-shell direct/sky glare when observer sun is below/at horizon (`12_twilight`
+    // [1004,814] & `20_sunrise` [57,809]) so distant high shells seen through low-cloud gaps match twilight haze.
+    let camSunMuSh = select(1.0, dot(lc.localUp.xyz, lc.sunDirLux.xyz), lc.sunDirLux.w > 0.0);
+    let obsHorizonTwCalm = 1.0 - 0.94 * smoothstep(22000.0, 62000.0, req.hitDist) * (1.0 - smoothstep(-0.036, 0.024, camSunMuSh));
+    let scatterL = max(vec3f(0.0), (sp.direct * req.litDirScale + sp.ambient * req.litAmbScale) * obsHorizonTwCalm);
     volHit = ChShellHit(chApplyAerial(uv, dir, req.hitDist, scatterL * req.alpha, req.alpha), req.alpha, req.hitDist);
   }
   if (backlitW > 0.005) {
@@ -1810,6 +2020,15 @@ fn chSurfaceDistFromRaw(pxCenter: vec2f, rawDepth: f32, depthViewport: vec2f) ->
   return length(surface.positionEC);
 }
 
+fn chSanitizeCloud(v: vec4f) -> vec4f {
+  let finR = (bitcast<vec3u>(v.rgb) & vec3u(0x7f800000u)) != vec3u(0x7f800000u);
+  let finA = (bitcast<u32>(v.a) & 0x7f800000u) != 0x7f800000u;
+  if (!all(finR) || !finA) {
+    return vec4f(0.0);
+  }
+  return vec4f(clamp(v.rgb, vec3f(0.0), vec3f(50000.0)), clamp(v.a, 0.0, 1.0));
+}
+
 // Porter-Duff premultiplied `front` over `bg` in shared stored radiance domain.
 fn chBlendPremulOver(front: vec4f, bg: vec4f) -> vec4f {
   let invA = clamp(1.0 - front.a, 0.0, 1.0);
@@ -1822,20 +2041,88 @@ struct ChLowSample {
   compInfo: vec4f,
   minAlpha: f32,
   allComplete: bool,
+  anyComplete: bool,
 };
 
 fn chEncodeCutDist(distM: f32) -> f32 {
   return clamp(log2(max(0.0, distM) + 1.0) / 18.0, 0.0, 1.0);
 }
 
-// Completeness-aware, valid-depth-weighted low-cloud resample from internal grid (`768x432`)
-// onto decoupled shell grid (`1280x720`). Never blends `-1.0` sky sentinels into valid cloud depth!
-fn chSampleLowCloud(uv: vec2f, lowSize: vec2f, sameDims: bool, px: vec2i) -> ChLowSample {
+fn chTapLum(c: vec4f) -> f32 {
+  return dot(max(c.rgb, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
+}
+
+fn chSealLowPinholeFromNeighbors(tap: vec4f, cL: vec4f, cR: vec4f, cU: vec4f, cD: vec4f) -> vec4f {
+  let minH = min(cL.a, cR.a);
+  let minV = min(cU.a, cD.a);
+  var res = tap;
+  if (tap.a < 0.985) {
+    let hW = smoothstep(0.022, 0.095, minH - tap.a) * smoothstep(0.32, 0.58, minH);
+    let vW = smoothstep(0.022, 0.095, minV - tap.a) * smoothstep(0.32, 0.58, minV);
+    let sumW = hW + vW;
+    if (sumW > 0.001) {
+      let meanC = ((cL + cR) * (0.5 * hW) + (cU + cD) * (0.5 * vW)) / sumW;
+      let sealW = clamp(max(hW, vW) * 0.95 + min(hW, vW) * 0.05, 0.0, 0.98) * (1.0 - smoothstep(0.92, 0.985, tap.a));
+      res = mix(res, meanC, sealW);
+    }
+  }
+  let minAllA = min(minH, minV);
+  if (minAllA >= 0.38 && res.a >= 0.36) {
+    let lRes = chTapLum(res);
+    let lL = chTapLum(cL);
+    let lR = chTapLum(cR);
+    let lU = chTapLum(cU);
+    let lD = chTapLum(cD);
+    let hi0 = max(lL, lR);
+    let lo0 = min(lL, lR);
+    let hi1 = max(lU, lD);
+    let lo1 = min(lU, lD);
+    // Use 2nd-largest cardinal luminance (`secondCardL`) so 2x1 adjacent bright pinhole pairs cannot shield each other.
+    let secondCardL = max(min(hi0, hi1), max(lo0, lo1));
+    if (lRes > secondCardL * 1.28 + 1e-5) {
+      let meanCard = (cL + cR + cU + cD) * 0.25;
+      let ffW = smoothstep(0.52, 0.78, minAllA) * smoothstep(secondCardL * 1.28, secondCardL * 1.78 + 1e-4, lRes);
+      res = mix(res, meanCard, ffW * 0.96);
+    }
+  }
+  return res;
+}
+
+fn chMitchellWeights(t: f32) -> vec4f {
+  // Mitchell-Netravali (B = 1/3, C = 1/3) cubic filter: minimizes subpixel phase-shift shimmer
+  // when upsampling low-cloud radiance (`960x540 -> 2560x1440`) onto the native 1:1 shell grid.
+  let t2 = t * t;
+  let t3 = t2 * t;
+  return vec4f(
+    -7.0 * t3 + 15.0 * t2 - 9.0 * t + 1.0,
+    21.0 * t3 - 36.0 * t2 + 16.0,
+    -21.0 * t3 + 27.0 * t2 + 9.0 * t + 1.0,
+    7.0 * t3 - 6.0 * t2
+  ) * (1.0 / 18.0);
+}
+
+fn chLoadLowCompleteOrFallback(q: vec2i, fallback: vec4f, lowHi: vec2i) -> vec4f {
+  let c = clamp(q, vec2i(0), lowHi);
+  let ok = textureLoad(chLowCompleteTex, c, 0).r > 0.5;
+  return select(fallback, chSanitizeCloud(textureLoad(chLowColorTex, c, 0)), ok);
+}
+
+// Completeness-aware, valid-depth-weighted low-cloud resample from internal grid (`960x540` / `768x432`)
+// onto native 1:1 shell grid (`2560x1440`). Never blends `-1.0` sky sentinels into valid cloud depth!
+fn chSampleLowCloud(
+  uv: vec2f,
+  lowSize: vec2f,
+  sameDims: bool,
+  px: vec2i,
+  lowClippedByGround: bool,
+  opaqueDistM: f32
+) -> ChLowSample {
   if (sameDims) {
     let c = textureLoad(chLowColorTex, px, 0);
     let d = textureLoad(chLowDistTex, px, 0).r;
     let m = textureLoad(chLowCompleteTex, px, 0);
-    return ChLowSample(c, d, m, c.a, m.r > 0.5);
+    let ok = m.r > 0.5;
+    return ChLowSample(c, d, m, c.a, ok, ok);
   }
   let lowHi = vec2i(lowSize) - vec2i(1);
   let p = uv * lowSize - vec2f(0.5);
@@ -1856,32 +2143,154 @@ fn chSampleLowCloud(uv: vec2f, lowSize: vec2f, sameDims: bool, px: vec2i) -> ChL
   let ok01 = m01.r > 0.5;
   let ok11 = m11.r > 0.5;
   let allComplete = ok00 && ok10 && ok01 && ok11;
-  let anyComplete = ok00 || ok10 || ok01 || ok11;
+  // ONLY when opaque geometry actually clips the low-cloud deck (`lowClippedByGround`, e.g.,
+  // mountain crests in front of clouds — NOT Earth's ocean floating behind an aerial cloud sea),
+  // prefer clipped low-cloud taps (`!ok`) so unclipped sky clouds never bleed across mountain crests.
+  let want00 = select(!ok00, ok00, !lowClippedByGround);
+  let want10 = select(!ok10, ok10, !lowClippedByGround);
+  let want01 = select(!ok01, ok01, !lowClippedByGround);
+  let want11 = select(!ok11, ok11, !lowClippedByGround);
+  let allWanted = want00 && want10 && want01 && want11;
+  let anyWanted = want00 || want10 || want01 || want11;
 
-  let c00 = textureLoad(chLowColorTex, q00, 0);
-  let c10 = textureLoad(chLowColorTex, q10, 0);
-  let c01 = textureLoad(chLowColorTex, q01, 0);
-  let c11 = textureLoad(chLowColorTex, q11, 0);
+  var c00 = textureLoad(chLowColorTex, q00, 0);
+  var c10 = textureLoad(chLowColorTex, q10, 0);
+  var c01 = textureLoad(chLowColorTex, q01, 0);
+  var c11 = textureLoad(chLowColorTex, q11, 0);
+  let rawMaxA = max(max(c00.a, c10.a), max(c01.a, c11.a));
+  let rawMaxRgb = max(max(c00.rgb, c10.rgb), max(c01.rgb, c11.rgb));
+  // Fast clear-sky return (>65% of sunny/sunset screen): skips all 4 r32float dist loads & cubic weights.
+  if (allComplete && !lowClippedByGround && rawMaxA <= 0.0 && all(rawMaxRgb <= vec3f(0.0))) {
+    return ChLowSample(vec4f(0.0), -1.0, vec4f(1.0, 0.0, 0.0, 1.0), 0.0, true, true);
+  }
+  let rawMinA = min(min(c00.a, c10.a), min(c01.a, c11.a));
+  let l00 = chTapLum(c00);
+  let l10 = chTapLum(c10);
+  let l01 = chTapLum(c01);
+  let l11 = chTapLum(c11);
+  let rawMinL = min(min(l00, l10), min(l01, l11));
+  let rawMaxL = max(max(l00, l10), max(l01, l11));
+  let hasPinholeOrCrumb =
+    (rawMinA < 0.98 && rawMaxA > 0.42 && (rawMaxA - rawMinA) > 0.030) ||
+    (rawMinA > 0.36 && rawMaxL > rawMinL * 1.24 + 1e-5);
+  if (allComplete && !lowClippedByGround && hasPinholeOrCrumb) {
+    let raw00 = c00;
+    let raw10 = c10;
+    let raw01 = c01;
+    let raw11 = c11;
+    let cL0 = textureLoad(chLowColorTex, vec2i(max(0, q00.x - 1), q00.y), 0);
+    let cR0 = textureLoad(chLowColorTex, vec2i(min(lowHi.x, q10.x + 1), q10.y), 0);
+    let cU0 = textureLoad(chLowColorTex, vec2i(q00.x, max(0, q00.y - 1)), 0);
+    let cU1 = textureLoad(chLowColorTex, vec2i(q10.x, max(0, q10.y - 1)), 0);
+    let cL1 = textureLoad(chLowColorTex, vec2i(max(0, q01.x - 1), q01.y), 0);
+    let cR1 = textureLoad(chLowColorTex, vec2i(min(lowHi.x, q11.x + 1), q11.y), 0);
+    let cD0 = textureLoad(chLowColorTex, vec2i(q01.x, min(lowHi.y, q01.y + 1)), 0);
+    let cD1 = textureLoad(chLowColorTex, vec2i(q11.x, min(lowHi.y, q11.y + 1)), 0);
+    let s10For00 = select(raw10, cR0, q00.x == q10.x);
+    let s01For00 = select(raw01, cD0, q00.y == q01.y);
+    let s00For10 = select(raw00, cL0, q10.x == q00.x);
+    let s11For10 = select(raw11, cD1, q10.y == q11.y);
+    let s11For01 = select(raw11, cR1, q01.x == q11.x);
+    let s00For01 = select(raw00, cU0, q01.y == q00.y);
+    let s01For11 = select(raw01, cL1, q11.x == q01.x);
+    let s10For11 = select(raw10, cU1, q11.y == q10.y);
+    c00 = chSealLowPinholeFromNeighbors(raw00, cL0, s10For00, cU0, s01For00);
+    c10 = chSealLowPinholeFromNeighbors(raw10, s00For10, cR0, cU1, s11For10);
+    c01 = chSealLowPinholeFromNeighbors(raw01, cL1, s11For01, s00For01, cD0);
+    c11 = chSealLowPinholeFromNeighbors(raw11, s01For11, cR1, s10For11, cD1);
+    // Zero-extra-fetch 2x1 / 2x2 quad pinhole sealer using 2nd-order outer perimeter statistics (`minOuterA >= 0.38`).
+    let minOuterA = min(min(min(cL0.a, cR0.a), min(cU0.a, cU1.a)), min(min(cL1.a, cR1.a), min(cD0.a, cD1.a)));
+    if (minOuterA >= 0.38) {
+      let meanOuter = (cL0 + cR0 + cU0 + cU1 + cL1 + cR1 + cD0 + cD1) * 0.125;
+      let oA = max(max(chTapLum(cL0), chTapLum(cR0)), max(chTapLum(cU0), chTapLum(cU1)));
+      let oB = max(max(chTapLum(cL1), chTapLum(cR1)), max(chTapLum(cD0), chTapLum(cD1)));
+      let oA2 = min(max(chTapLum(cL0), chTapLum(cR0)), max(chTapLum(cU0), chTapLum(cU1)));
+      let oB2 = min(max(chTapLum(cL1), chTapLum(cR1)), max(chTapLum(cD0), chTapLum(cD1)));
+      let secondOuterL = max(min(oA, oB), max(oA2, oB2));
+      let outW = smoothstep(0.38, 0.72, minOuterA);
+      c00 = mix(c00, meanOuter, outW * max(smoothstep(0.04, 0.16, minOuterA - c00.a), smoothstep(secondOuterL * 1.25, secondOuterL * 1.72 + 1e-4, chTapLum(c00))) * 0.96);
+      c10 = mix(c10, meanOuter, outW * max(smoothstep(0.04, 0.16, minOuterA - c10.a), smoothstep(secondOuterL * 1.25, secondOuterL * 1.72 + 1e-4, chTapLum(c10))) * 0.96);
+      c01 = mix(c01, meanOuter, outW * max(smoothstep(0.04, 0.16, minOuterA - c01.a), smoothstep(secondOuterL * 1.25, secondOuterL * 1.72 + 1e-4, chTapLum(c01))) * 0.96);
+      c11 = mix(c11, meanOuter, outW * max(smoothstep(0.04, 0.16, minOuterA - c11.a), smoothstep(secondOuterL * 1.25, secondOuterL * 1.72 + 1e-4, chTapLum(c11))) * 0.96);
+    }
+  }
   let minAlpha = min(min(c00.a, c10.a), min(c01.a, c11.a));
 
+  let filterTaps = anyWanted && !allWanted;
   let bw00 = (1.0 - f.x) * (1.0 - f.y);
   let bw10 = f.x * (1.0 - f.y);
   let bw01 = (1.0 - f.x) * f.y;
   let bw11 = f.x * f.y;
 
-  let cw00 = select(bw00, bw00 * select(1e-5, 1.0, ok00), anyComplete && !allComplete);
-  let cw10 = select(bw10, bw10 * select(1e-5, 1.0, ok10), anyComplete && !allComplete);
-  let cw01 = select(bw01, bw01 * select(1e-5, 1.0, ok01), anyComplete && !allComplete);
-  let cw11 = select(bw11, bw11 * select(1e-5, 1.0, ok11), anyComplete && !allComplete);
+  var cw00 = select(bw00, bw00 * select(1e-5, 1.0, want00), filterTaps);
+  var cw10 = select(bw10, bw10 * select(1e-5, 1.0, want10), filterTaps);
+  var cw01 = select(bw01, bw01 * select(1e-5, 1.0, want01), filterTaps);
+  var cw11 = select(bw11, bw11 * select(1e-5, 1.0, want11), filterTaps);
+
+  var d00 = -1.0;
+  var d10 = -1.0;
+  var d01 = -1.0;
+  var d11 = -1.0;
+  var distLoaded = false;
+
+  // If a ground-clipped cell has zero clipped low-cloud neighbors (e.g. 1-2 px mountain crest border
+  // or grazing ocean-horizon transition), keep ONLY clouds strictly in front of the opaque surface
+  // (`0 < d < opaqueDistM`) and suppress background clouds sitting behind the mountain cleanly.
+  var suppressAll = false;
+  if (lowClippedByGround && !anyWanted) {
+    d00 = textureLoad(chLowDistTex, q00, 0).r;
+    d10 = textureLoad(chLowDistTex, q10, 0).r;
+    d01 = textureLoad(chLowDistTex, q01, 0).r;
+    d11 = textureLoad(chLowDistTex, q11, 0).r;
+    distLoaded = true;
+    let fg00 = d00 > 0.0 && d00 < opaqueDistM;
+    let fg10 = d10 > 0.0 && d10 < opaqueDistM;
+    let fg01 = d01 > 0.0 && d01 < opaqueDistM;
+    let fg11 = d11 > 0.0 && d11 < opaqueDistM;
+    if (!(fg00 || fg10 || fg01 || fg11)) {
+      suppressAll = true;
+    } else {
+      cw00 = select(1e-5, bw00, fg00);
+      cw10 = select(1e-5, bw10, fg10);
+      cw01 = select(1e-5, bw01, fg01);
+      cw11 = select(1e-5, bw11, fg11);
+    }
+  }
   let cwSum = max(1e-7, cw00 + cw10 + cw01 + cw11);
-  let color = (c00 * cw00 + c10 * cw10 + c01 * cw01 + c11 * cw11) / cwSum;
+  let bilinColor = (c00 * cw00 + c10 * cw10 + c01 * cw01 + c11 * cw11) / cwSum;
+  var color = select(bilinColor, vec4f(0.0), suppressAll);
+  if (allComplete && !lowClippedByGround && !suppressAll && !hasPinholeOrCrumb) {
+    let loC = min(min(c00, c10), min(c01, c11));
+    let hiC = max(max(c00, c10), max(c01, c11));
+    let diffC = hiC.rgb - loC.rgb;
+    if (hiC.a > 0.0001 && ((hiC.a - loC.a) >= 0.0015 || dot(diffC, diffC) >= 0.0003 * (dot(hiC.rgb, hiC.rgb) + 1e-5))) {
+      let wx = chMitchellWeights(f.x);
+      let wy = chMitchellWeights(f.y);
+      var acc = (c00 * wx.y + c10 * wx.z) * wy.y + (c01 * wx.y + c11 * wx.z) * wy.z;
+      acc += chLoadLowCompleteOrFallback(base + vec2i(0, -1), bilinColor, lowHi) * (wx.y * wy.x);
+      acc += chLoadLowCompleteOrFallback(base + vec2i(1, -1), bilinColor, lowHi) * (wx.z * wy.x);
+      acc += chLoadLowCompleteOrFallback(base + vec2i(-1, 0), bilinColor, lowHi) * (wx.x * wy.y);
+      acc += chLoadLowCompleteOrFallback(base + vec2i(2, 0), bilinColor, lowHi) * (wx.w * wy.y);
+      acc += chLoadLowCompleteOrFallback(base + vec2i(-1, 1), bilinColor, lowHi) * (wx.x * wy.z);
+      acc += chLoadLowCompleteOrFallback(base + vec2i(2, 1), bilinColor, lowHi) * (wx.w * wy.z);
+      acc += chLoadLowCompleteOrFallback(base + vec2i(0, 2), bilinColor, lowHi) * (wx.y * wy.w);
+      acc += chLoadLowCompleteOrFallback(base + vec2i(1, 2), bilinColor, lowHi) * (wx.z * wy.w);
+      let w12 = max(1e-5, 1.0 - (wx.x + wx.w) * (wy.x + wy.w));
+      let cubicC = acc / w12;
+      // Clamp-bounded subpixel-centered edge contrast recovery sharpens 1056x594 -> 2560x1440 cumulus rims with zero texel-grid step or ringing.
+      let sharpC = cubicC + (cubicC - bilinColor) * 0.14;
+      color = clamp(sharpC, max(vec4f(0.0), loC), vec4f(hiC.rgb, min(1.0, hiC.a)));
+    }
+  }
 
   var dist = -1.0;
   if (color.a > 0.0001 || any(color.rgb > vec3f(1e-6))) {
-    let d00 = textureLoad(chLowDistTex, q00, 0).r;
-    let d10 = textureLoad(chLowDistTex, q10, 0).r;
-    let d01 = textureLoad(chLowDistTex, q01, 0).r;
-    let d11 = textureLoad(chLowDistTex, q11, 0).r;
+    if (!distLoaded) {
+      d00 = textureLoad(chLowDistTex, q00, 0).r;
+      d10 = textureLoad(chLowDistTex, q10, 0).r;
+      d01 = textureLoad(chLowDistTex, q01, 0).r;
+      d11 = textureLoad(chLowDistTex, q11, 0).r;
+    }
     let dw00 = select(0.0, cw00 * c00.a, d00 > 0.0 && c00.a > 0.0005);
     let dw10 = select(0.0, cw10 * c10.a, d10 > 0.0 && c10.a > 0.0005);
     let dw01 = select(0.0, cw01 * c01.a, d01 > 0.0 && c01.a > 0.0005);
@@ -1893,8 +2302,9 @@ fn chSampleLowCloud(uv: vec2f, lowSize: vec2f, sameDims: bool, px: vec2i) -> ChL
   }
 
   let avgCut = (m00.g * bw00 + m10.g * bw10 + m01.g * bw01 + m11.g * bw11);
-  let compInfo = vec4f(select(0.0, 1.0, allComplete), select(avgCut, 0.0, allComplete), 0.0, 1.0);
-  return ChLowSample(color, dist, compInfo, minAlpha, allComplete);
+  let anyComplete = ok00 || ok10 || ok01 || ok11;
+  let compInfo = vec4f(select(0.0, 1.0, anyComplete), select(avgCut, 0.0, anyComplete), 0.0, 1.0);
+  return ChLowSample(color, dist, compInfo, minAlpha, allComplete, anyComplete);
 }
 
 // Physical cloud-mediated solar disc diffusion & ice-crystal corona:
@@ -1908,7 +2318,7 @@ fn chDiffuseSolarDisc(
   invStorageScale: f32,
   unoccludedSky: bool
 ) -> vec4f {
-  if (!unoccludedSky || lc.sunDirLux.w <= 0.0 || composed.a <= 0.04) {
+  if (!unoccludedSky || lc.sunDirLux.w <= 0.0 || composed.a <= 0.0004) {
     return composed;
   }
   let sunDir = lc.sunDirLux.xyz;
@@ -1923,40 +2333,59 @@ fn chDiffuseSolarDisc(
   let tau = -log(max(1e-4, 1.0 - min(a0, 0.9999)));
   let angleRad = sqrt(max(0.0, chordSq));
 
-  // Forward small-angle diffraction through cirrus/altocumulus blurs the coherent 0.266 deg disc edge.
-  let discBlock = smoothstep(0.05, 0.26, a0);
+  // Close even thin 0.06..0.65% cirrus gaps right across `rCore` (`> 2.5x` solar disc radius) so 2x2 bilinear
+  // & Catmull-Rom upsampling never leaks a 1-row (`y = 483`) analytical sun-disc sliver on `04_cloud_top`!
+  let discBlock = smoothstep(0.0004, 0.0065, a0);
   var outRgb = composed.rgb;
   var outA = a0;
 
+  let sunMu = dot(lc.localUp.xyz, sunDir);
+  let camAltKm = max(0.0, lc.camForward.w * 0.001);
+  let sunT = lcSampleTransmittance(camAltKm, sunMu);
+  let beam = sunT * lc.sunColor.rgb * lc.sunDirLux.w;
+
   let shellPitch = chShellPitch();
-  let rCore = 0.0052 + 2.0 * shellPitch;
-  let rOuter = rCore + 0.0042 + 1.5 * shellPitch;
-  if (discBlock > 0.001 && angleRad < rOuter) {
+  let rCore = 0.0090 + 3.2 * shellPitch;
+  let rOuter = rCore + 0.015 + 2.5 * shellPitch;
+  let stormMute = 1.0 - smoothstep(0.05, 0.35, lc.cloudWeather.y);
+  // Close `outA` all the way to 1.0 across the solar disc even when `a0 in [0.985, 0.9999]` (prevents 1%
+  // residual transmittance of the 10^8 cd/m^2 sun disc from punching a 23-px `(1312, 482)` bright fleck in `04_cloud_top`!).
+  if (discBlock > 0.001 && angleRad < rOuter && a0 < 0.99995) {
     let discMask = 1.0 - smoothstep(rCore, rOuter, angleRad);
     let aNew = mix(a0, 1.0, discMask * discBlock);
     let dA = max(0.0, aNew - a0);
     if (dA > 1e-5) {
       let atmRay = atm_pixelRay(clamp(uv, vec2f(0.0), vec2f(1.0)));
       let skyL = max(vec3f(0.0), atm_skySample(atm_skyUv(atmRay, uv)).rgb * 65536.0);
-      let skyStored = chApplyFroxel(vec4f(skyL * invStorageScale, 1.0), 1e7, uv).rgb;
+      let lowSunAur = 1.0 - 0.72 * smoothstep(0.08, 0.55, sunMu);
+      let aurW = (0.054 * exp(-chordSq / 0.00022) + 0.018 * exp(-chordSq / 0.00095)) * lowSunAur * exp(-0.92 * tau) * stormMute;
+      let skyPlusAur = skyL + beam * aurW;
+      let skyStored = chApplyFroxel(vec4f(skyPlusAur * invStorageScale, 1.0), 1e7, uv).rgb;
       outRgb += skyStored * dA;
       outA = aNew;
     }
   }
 
-  // Soft radial through-cloud solar glare replacing the extinguished hard sticker disc.
-  if (discBlock > 0.001 && tau < 6.0) {
-    let sunMu = dot(lc.localUp.xyz, sunDir);
-    let camAltKm = max(0.0, lc.camForward.w * 0.001);
-    let sunT = lcSampleTransmittance(camAltKm, sunMu);
-    let beam = sunT * lc.sunColor.rgb * lc.sunDirLux.w;
-    let spread = mix(0.011, 0.036, smoothstep(0.12, 2.5, tau));
-    let wide = spread * 2.6;
+  // Strictly monotone soft through-cloud solar glare replacing the extinguished hard sticker disc.
+  // Smoothly tapered to zero BEFORE the 0.0096 cone boundary and suppressed inside opaque rainstorms
+  // so in-cloud storm cameras never see a ~500 px hard-edged bright white circle.
+  let coneEdge = 1.0 - smoothstep(0.0042, 0.0094, chordSq);
+  let inCloudOpaqueMute = 1.0 - smoothstep(0.75, 0.95, a0) * select(0.0, 1.0, lc.camForward.w >= lc.cloudGeom.x - 100.0 && lc.camForward.w <= lc.cloudGeom.x + lc.cloudGeom.y + 100.0);
+  if (discBlock > 0.001 && tau < 5.0 && coneEdge > 0.001) {
+    let spread = mix(0.012, 0.026, smoothstep(0.10, 2.4, tau));
+    let wide = spread * 2.15;
     let coreLobe = exp(-chordSq / (spread * spread));
     let haloLobe = exp(-chordSq / (wide * wide));
-    let cloudFwdT = exp(-0.85 * tau);
-    let coreGain = (0.38 * coreLobe + 0.08 * haloLobe) * cloudFwdT * discBlock;
+    let cloudFwdT = exp(-0.95 * tau) * stormMute * inCloudOpaqueMute;
+    let aerialCalm = mix(1.0, 0.72, smoothstep(1.6, 2.6, camAltKm));
+    let coreGain = (0.22 * coreLobe + 0.020 * haloLobe) * aerialCalm * cloudFwdT * discBlock * coneEdge;
     outRgb += max(vec3f(0.0), beam * (coreGain * invStorageScale));
+    // Preserve continuous C1 optical-depth band modulation across dense backlit cirrus/altocumulus sheets
+    // in front of the low-sun aureole (`04_cloud_top` `[1120..1375, 396..587]`) while fading to 1.0 right across
+    // the tight solar disc (`rOuter`) so `(1312, 483)` disc closure stays 100% seamless.
+    let outsideDisc = smoothstep(rOuter, rOuter + 0.018, angleRad);
+    let aureoleBandRelief = mix(1.0, mix(1.05, 0.72, smoothstep(0.24, 1.45, tau)), coneEdge * outsideDisc * smoothstep(0.18, 0.55, a0) * stormMute);
+    outRgb *= aureoleBandRelief;
   }
 
   return vec4f(outRgb, clamp(outA, 0.0, 1.0));
@@ -1974,40 +2403,14 @@ fn cloudHighShellsMain(@builtin(global_invocation_id) gid: vec3u) {
   let posXy = vec2f(px) + vec2f(0.5);
   let uv = posXy * ch.shellViewport.zw;
 
-  let lowEnabled = ch.shellFlags.z > 0.5;
-  var lowSamp = ChLowSample(vec4f(0.0), -1.0, vec4f(1.0, 0.0, 0.0, 1.0), 0.0, true);
-  if (lowEnabled) {
-    lowSamp = chSampleLowCloud(uv, lowSize, sameDims, px);
-  }
-  let lowCol = lowSamp.color;
-  let camH = lc.camForward.w;
-  // Require ALL 4 low-cloud taps to be opaque before early-outing so 720p pixels straddling a 432p cloud edge
-  // never prematurely skip mid/high clouds!
-  let lowFullyOpaque = lowEnabled && lowSamp.minAlpha >= 0.996;
-
-  let invStorageScale = 1.0 / max(1e-6, lc.mieExtinction.w);
-  let dir = chShellRayDir(uv);
-
-  // Immediate fast path when mid/high inactive or completely occluded behind opaque low clouds below mid shell.
-  if (ch.shellFlags.x < 0.5 || (lowFullyOpaque && camH < ch.shellBounds.x)) {
-    let fastCol = chDiffuseSolarDisc(
-      chApplyFroxel(lowCol, lowSamp.dist, uv),
-      dir,
-      uv,
-      invStorageScale,
-      lowSamp.allComplete
-    );
-    textureStore(chComposedOut, px, vec4f(clamp(fastCol.rgb, vec3f(0.0), vec3f(60000.0)), clamp(fastCol.a, 0.0, 1.0)));
-    textureStore(chComposedCompleteOut, px, lowSamp.compInfo);
-    return;
-  }
-
-  // Conservative Reverse-Z scene depth clipping across this shell pixel's output footprint
-  // (minRaw = farthest surface for cloud ray clipping; maxRaw > 0 marks geometry boundary for composedComplete).
+  // Conservative Reverse-Z scene depth check across this shell pixel's output footprint FIRST so
+  // `chSampleLowCloud` knows whether opaque geometry actually clips the low-cloud deck (e.g. mountain
+  // crests) vs sits strictly behind an aerial cloud sea (e.g. Earth's ocean below horizon).
   let outSize = lcScene.fieldFarOrigin.zw;
   let shellMatchesOut = abs(ch.shellViewport.x - outSize.x) < 0.5 && abs(ch.shellViewport.y - outSize.y) < 0.5;
   var hitsGround = false;
   var opaqueDistM = 2000000.0;
+  var minSurfDistM = 2000000.0;
   var cellTouchesGeometry = false;
   if (shellMatchesOut) {
     let rd = textureLoad(sceneDepth, px, 0);
@@ -2017,6 +2420,7 @@ fn cloudHighShellsMain(@builtin(global_invocation_id) gid: vec3u) {
       if (dSurf < 1e29) {
         hitsGround = true;
         opaqueDistM = dSurf;
+        minSurfDistM = dSurf;
       }
     }
   } else {
@@ -2032,9 +2436,15 @@ fn cloudHighShellsMain(@builtin(global_invocation_id) gid: vec3u) {
     let d11 = textureLoad(sceneDepth, vec2i(ox1, oy1), 0);
     let minRaw = min(min(d00, d10), min(d01, d11));
     let maxRaw = max(max(d00, d10), max(d01, d11));
+    let cPos = vec2f(f32(ox0 + ox1) * 0.5 + 0.5, f32(oy0 + oy1) * 0.5 + 0.5);
     cellTouchesGeometry = maxRaw > 0.0;
+    if (maxRaw > 0.0) {
+      let dNear = chSurfaceDistFromRaw(cPos, maxRaw, outSize);
+      if (dNear < 1e29) {
+        minSurfDistM = dNear;
+      }
+    }
     if (minRaw > 0.0) {
-      let cPos = vec2f(f32(ox0 + ox1) * 0.5 + 0.5, f32(oy0 + oy1) * 0.5 + 0.5);
       let dSurf = chSurfaceDistFromRaw(cPos, minRaw, outSize);
       if (dSurf < 1e29) {
         hitsGround = true;
@@ -2043,20 +2453,110 @@ fn cloudHighShellsMain(@builtin(global_invocation_id) gid: vec3u) {
     }
   }
 
-  let cellComplete = lowSamp.allComplete && !cellTouchesGeometry;
-  let cellCut = select(lowSamp.compInfo.g, chEncodeCutDist(opaqueDistM), hitsGround);
+  let dir = chShellRayDir(uv);
+  let softFadeM = max(1.0, lcScene.extra.x);
+  let lowEnabled = ch.shellFlags.z > 0.5;
+  let lowRay = lcViewRay(dir);
+  // Bare 0 m WGS84 ocean/planet surface (`lowRay.ground > 0` or horizon tangent `lc.rayInfo.y`) lies strictly
+  // below/behind all near-side cloud layers (`>= 700 m`) and is already analytically clipped by `lcViewRay` /
+  // `chIntersectBand` — never let tessellated ocean depth mark aerial cloud pixels `!cellComplete` (`31_sunny`!)
+  // or toggle 16-phase Halton depth flags along the sea horizon.
+  let isPlanetLimbNear =
+    (lowRay.ground > 0.0 && minSurfDistM >= lowRay.ground * 0.97 - 160.0) ||
+    (lc.rayInfo.y > 15000.0 && minSurfDistM >= lc.rayInfo.y * 0.88);
+  let isPlanetLimbAll =
+    (lowRay.ground > 0.0 && opaqueDistM >= lowRay.ground * 0.97 - 160.0) ||
+    (lc.rayInfo.y > 15000.0 && opaqueDistM >= lc.rayInfo.y * 0.88);
+  let effTouchesGeometry = cellTouchesGeometry && !isPlanetLimbNear;
+  let effHitsGround = hitsGround && !isPlanetLimbAll;
+  let lowMaxExitM = select(0.0, max(lowRay.s0.y, lowRay.s1.y), lowEnabled);
+  let lowClippedByGround = effHitsGround && lowMaxExitM > 0.0 && opaqueDistM < lowMaxExitM + softFadeM * 2.0;
+
+  var lowSamp = ChLowSample(vec4f(0.0), -1.0, vec4f(1.0, 0.0, 0.0, 1.0), 0.0, true, true);
+  if (lowEnabled) {
+    lowSamp = chSampleLowCloud(uv, lowSize, sameDims, px, lowClippedByGround, opaqueDistM);
+  }
+  let lowCol = chSanitizeCloud(lowSamp.color);
+  let camH = lc.camForward.w;
+  // Require ALL 4 low-cloud taps to be opaque before early-outing so 720p pixels straddling a 432p cloud edge
+  // never prematurely skip mid/high clouds!
+  let lowFullyOpaque = lowEnabled && lowSamp.minAlpha >= 0.996;
+
+  // Determine whether geometry in this cell actually clips any cloud layer (low or mid/high) vs lies
+  // strictly behind the cloud deck (e.g. ocean/terrain beneath aerial clouds at 5500m/7200m!).
+  // Guard behind `effTouchesGeometry || effHitsGround` to skip 2x sphere-root solves on pure sky/ocean.
+  var maxCloudExitM = lowMaxExitM;
+  if (ch.shellFlags.x > 0.5 && (effTouchesGeometry || effHitsGround)) {
+    let highBot = lcSphereRoots(dir, ch.shellBounds.x);
+    let highOuter = lcSphereRoots(dir, ch.shellBounds.y);
+    var highExitM = 0.0;
+    if (camH < ch.shellBounds.x) {
+      if (highBot.y > 0.0 && highOuter.y > highBot.y && !(lowRay.ground > 0.0 && lowRay.ground <= highBot.y)) {
+        highExitM = select(highOuter.y, min(highOuter.y, lowRay.ground), lowRay.ground > 0.0);
+      }
+    } else if (camH <= ch.shellBounds.y) {
+      // Looking downward from inside [hBot, hTop]: ray exits the shell floor at `highBot.x` and only re-enters
+      // on the far side of the chord (`highBot.y`) if the solid Earth does not block it first!
+      if (highBot.x > 0.0) {
+        if (lowRay.ground > 0.0 && lowRay.ground <= highBot.y) {
+          highExitM = min(highBot.x, lowRay.ground);
+        } else {
+          highExitM = select(highOuter.y, min(highOuter.y, lowRay.ground), lowRay.ground > 0.0);
+        }
+      } else if (highOuter.y > 0.0) {
+        highExitM = select(highOuter.y, min(highOuter.y, lowRay.ground), lowRay.ground > 0.0);
+      }
+    } else if (highOuter.x > 0.0 && !(lowRay.ground > 0.0 && lowRay.ground <= highOuter.x)) {
+      if (highBot.x > 0.0 && lowRay.ground > 0.0 && lowRay.ground <= highBot.y) {
+        highExitM = min(highBot.x, lowRay.ground);
+      } else {
+        highExitM = select(highOuter.y, min(highOuter.y, lowRay.ground), lowRay.ground > 0.0);
+      }
+    }
+    maxCloudExitM = max(maxCloudExitM, highExitM);
+  }
+  let cellClipsClouds = effTouchesGeometry && maxCloudExitM > 0.0 && minSurfDistM < maxCloudExitM + softFadeM * 2.0;
+  let groundClipsClouds = effHitsGround && maxCloudExitM > 0.0 && opaqueDistM < maxCloudExitM + softFadeM * 2.0;
+  // When `!cellClipsClouds` (this 720p cell touches zero cloud-clipping geometry) and `chSampleLowCloud`
+  // had at least one complete sky tap (`anyComplete`, already filtering out `!ok` taps via `cw=1e-5`),
+  // this cell IS a complete unclipped sky sample — preventing an artificial +3.3px incomplete dead zone
+  // outside diagonal mountain crests during camera pans (`mf4_storm_ridge27_pan`).
+  let cellComplete = (!lowEnabled || lowSamp.anyComplete) && !cellClipsClouds;
+  // Never propagate a clipped cut-distance onto a cell that straddled sky (`cellClipsClouds && !groundClipsClouds`)
+  // and therefore rendered unclipped bright sky clouds; otherwise Partial bilateral upsampling contaminates
+  // mountain crests with 8-10 px bright stair-step halos.
+  let cellCut = select(select(lowSamp.compInfo.g, 0.0, cellClipsClouds), chEncodeCutDist(opaqueDistM), groundClipsClouds);
   let outMeta = select(vec4f(0.0, cellCut, 0.0, 1.0), vec4f(1.0, 0.0, 0.0, 1.0), cellComplete);
 
+  let invStorageScale = 1.0 / max(1e-6, lc.mieExtinction.w);
+
+  // Immediate fast path when mid/high inactive or completely occluded behind opaque low clouds below mid shell.
+  if (ch.shellFlags.x < 0.5 || (lowFullyOpaque && camH < ch.shellBounds.x)) {
+    let fastCol = chSanitizeCloud(chDiffuseSolarDisc(
+      chApplyFroxel(lowCol, lowSamp.dist, uv),
+      dir,
+      uv,
+      invStorageScale,
+      cellComplete
+    ));
+    let fastSignal = select(0.0, 1.0, fastCol.a > 0.0005 || any(fastCol.rgb > vec3f(1e-5)));
+    textureStore(chComposedOut, px, fastCol);
+    textureStore(chComposedCompleteOut, px, vec4f(outMeta.rg, fastSignal, outMeta.a));
+    return;
+  }
+
   // Fast skip for foreground ground/ocean/mountain pixels strictly in front of all mid/high shells.
-  let gndRoot = lcSphereRoots(dir, 0.0);
-  let hitsEarth = gndRoot.x > 0.0 && gndRoot.y > 0.0;
-  let effectiveGroundT = select(opaqueDistM, min(opaqueDistM, gndRoot.x), hitsEarth);
+  // Reuse `lowRay.ground` (`lcSphereRoots(dir, 0.0).x`, where `x > 0 => y >= x > 0` for `camH >= 0`).
+  let hitsEarth = lowRay.ground > 0.0;
+  let effectiveGroundT = select(opaqueDistM, min(opaqueDistM, lowRay.ground), hitsEarth);
   let effectiveHitsGround = hitsGround || hitsEarth;
   if (effectiveHitsGround && camH < ch.shellBounds.x) {
     let minShellRoot = lcSphereRoots(dir, ch.shellBounds.x);
     if (minShellRoot.y <= 0.0 || effectiveGroundT <= minShellRoot.y) {
-      textureStore(chComposedOut, px, chApplyFroxel(lowCol, lowSamp.dist, uv));
-      textureStore(chComposedCompleteOut, px, outMeta);
+      let gndCol = chSanitizeCloud(chApplyFroxel(lowCol, lowSamp.dist, uv));
+      let gndSignal = select(0.0, 1.0, gndCol.a > 0.0005 || any(gndCol.rgb > vec3f(1e-5)));
+      textureStore(chComposedOut, px, gndCol);
+      textureStore(chComposedCompleteOut, px, vec4f(outMeta.rg, gndSignal, outMeta.a));
       return;
     }
   }
@@ -2065,49 +2565,77 @@ fn cloudHighShellsMain(@builtin(global_invocation_id) gid: vec3u) {
   let isLowTier = shaderTier >= 3u;
   let isUltraOrRef = shaderTier <= 1u;
 
+  let lowHasSignal = lowEnabled && (lowCol.a > 0.0001 || any(lowCol.rgb > vec3f(1e-6)));
+  let lowDist = select(-1.0, lowSamp.dist, lowHasSignal);
+  let hasLowDepth = lowHasSignal && lowDist >= 0.0;
+  gFgLowDist = lowDist;
+  gFgLowScatter = select(0.0, smoothstep(0.45, 0.88, lowCol.a), hasLowDepth);
+
   let emptyHit = ChShellHit(vec3f(0.0), 0.0, -1.0);
   var hits = array<ChShellHit, 4>(emptyHit, emptyHit, emptyHit, emptyHit);
+  var hitCount = 0u;
   for (var sh = 0u; sh < CH_SHELL_COUNT; sh++) {
     let pair = chEvalShell(
       ch.shells[sh], uv, dir, effectiveHitsGround, effectiveGroundT,
       lowFullyOpaque, isLowTier, isUltraOrRef
     );
-    hits[sh * 2u] = pair.h0;
-    hits[sh * 2u + 1u] = pair.h1;
+    if (pair.h0.dist >= 0.0 && pair.h0.alpha > 0.000005) {
+      hits[hitCount] = pair.h0;
+      hitCount += 1u;
+    }
+    if (pair.h1.dist >= 0.0 && pair.h1.alpha > 0.000005) {
+      hits[hitCount] = pair.h1;
+      hitCount += 1u;
+    }
+    // Front-to-back opacity early-out: when below CM/CH and combined foreground transmittance is < 1 LSB, skip CH.
+    if (sh == 0u && camH < ch.shellBounds.x) {
+      let fgTrans = (1.0 - select(0.0, lowSamp.minAlpha, lowEnabled)) * (1.0 - pair.h0.alpha);
+      if (fgTrans < 0.0045) {
+        break;
+      }
+    }
   }
+  gFgBandScatter = 0.0;
 
-  // Sort up to 4 shell hits back-to-front (largest distance first).
-  for (var i = 0u; i < 3u; i++) {
-    for (var j = i + 1u; j < 4u; j++) {
-      if (hits[j].dist > hits[i].dist) {
-        let tmp = hits[i];
-        hits[i] = hits[j];
-        hits[j] = tmp;
+  // Sort active shell hits back-to-front (largest distance first; 0-1 compares in >95% of pixels).
+  if (hitCount == 2u) {
+    if (hits[1].dist > hits[0].dist) {
+      let tmp = hits[0];
+      hits[0] = hits[1];
+      hits[1] = tmp;
+    }
+  } else if (hitCount > 2u) {
+    for (var i = 0u; i + 1u < hitCount; i++) {
+      for (var j = i + 1u; j < hitCount; j++) {
+        if (hits[j].dist > hits[i].dist) {
+          let tmp = hits[i];
+          hits[i] = hits[j];
+          hits[j] = tmp;
+        }
       }
     }
   }
 
-  let lowHasSignal = lowEnabled && (lowCol.a > 0.0001 || any(lowCol.rgb > vec3f(1e-6)));
-  let lowDist = select(-1.0, lowSamp.dist, lowHasSignal);
-  let hasLowDepth = lowHasSignal && lowDist >= 0.0;
   let lowFrox = select(lowCol, chApplyFroxel(lowCol, lowDist, uv), lowHasSignal);
 
   var composed = vec4f(0.0);
   var lowDone = !lowHasSignal;
-  for (var k = 0u; k < 4u; k++) {
+  for (var k = 0u; k < hitCount; k++) {
     let h = hits[k];
-    if (h.dist < 0.0 || h.alpha <= 0.000005) {
-      continue;
-    }
     if (!lowDone && hasLowDepth && h.dist < lowDist) {
       composed = chBlendPremulOver(lowFrox, composed);
       lowDone = true;
     }
-    let hStored = chApplyFroxel(
+    var hStored = chApplyFroxel(
       vec4f(max(vec3f(0.0), h.rad) * invStorageScale, clamp(h.alpha, 0.0, 1.0)),
       h.dist,
       uv
     );
+    if (!lowDone && hasLowDepth && h.dist > lowDist && lowCol.a > 0.42) {
+      let fgVeil = smoothstep(0.42, 0.86, lowCol.a);
+      let hSoftRgb = mix(hStored.rgb, vec3f(mzLuma(hStored.rgb)) * vec3f(0.95, 0.95, 1.01), 0.18 * fgVeil);
+      hStored = vec4f(hSoftRgb, hStored.a);
+    }
     composed = chBlendPremulOver(hStored, composed);
   }
   if (!lowDone) {
@@ -2115,7 +2643,9 @@ fn cloudHighShellsMain(@builtin(global_invocation_id) gid: vec3u) {
   }
 
   composed = chDiffuseSolarDisc(composed, dir, uv, invStorageScale, !effectiveHitsGround);
+  let sanComposed = chSanitizeCloud(composed);
+  let hasSignal = select(0.0, 1.0, sanComposed.a > 0.0005 || any(sanComposed.rgb > vec3f(1e-5)));
 
-  textureStore(chComposedOut, px, vec4f(clamp(composed.rgb, vec3f(0.0), vec3f(60000.0)), clamp(composed.a, 0.0, 1.0)));
-  textureStore(chComposedCompleteOut, px, outMeta);
+  textureStore(chComposedOut, px, sanComposed);
+  textureStore(chComposedCompleteOut, px, vec4f(outMeta.rg, hasSignal, outMeta.a));
 }

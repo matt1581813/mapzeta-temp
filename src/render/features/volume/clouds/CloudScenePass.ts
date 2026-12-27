@@ -55,6 +55,7 @@ import {
 } from './CloudFrameCoordinates.js';
 import cloudSceneCommonCode from './shaders/cloudSceneCommon.wgsl';
 import cloudFieldCoreCode from './shaders/cloudFieldCore.wgsl';
+import cloudRpnnInferenceCode from './shaders/cloudRpnnInference.wgsl';
 import cloudMarchCoreCode from './shaders/cloudMarchCore.wgsl';
 import cloudSceneMarchTemplate from './shaders/cloudSceneMarch.wgsl';
 import cloudTileClassifyTemplate from './shaders/cloudTileClassify.wgsl';
@@ -163,6 +164,7 @@ export class CloudScenePass {
   private readonly _marchCompleteView: GPUTextureView | undefined;
   private readonly _hasHorizon: boolean;
   private readonly _useComputeMarch: boolean;
+  private readonly _shaderTier: 0 | 1 | 2 | 3;
   private readonly _tilesX: number;
   private readonly _tilesY: number;
   private readonly _tileCount: number;
@@ -243,6 +245,7 @@ export class CloudScenePass {
     this._historyFrames = options.historyFrames;
     this._marchCompleteView = options.marchCompleteView ?? options.marchTargets?.completeView;
     this._hasHorizon = options.atmosphereView.outputs[0]?.horizon !== undefined;
+    this._shaderTier = resolveCloudShaderTier(options.profile.quality);
     this._useComputeMarch =
       options.profile.quality !== 'reference' &&
       options.marchTargets !== undefined &&
@@ -300,14 +303,15 @@ export class CloudScenePass {
     return this._fieldEncodedThisFrame;
   }
 
+  get fieldGenerationSerial(): number {
+    return this._fieldCache?.frontMeta.generationSerial ?? -1;
+  }
+
   /**
    * Attach prepared 3D Froxel LUT bindings to the full-res silhouette override pass (decoupled tiers only)
    * so terrain-clipped Partial cloud edges receive seamless front-of-cloud volumetric fog & shafts.
    */
-  async attachVolumetricFroxel(
-    froxel: VolumetricFroxelConsumerBindings,
-    signal: AbortSignal
-  ): Promise<void> {
+  async attachVolumetricFroxel(froxel: VolumetricFroxelConsumerBindings, signal: AbortSignal): Promise<void> {
     if (
       this._destroyed ||
       !this._profile.decoupledResolution ||
@@ -327,7 +331,11 @@ export class CloudScenePass {
       b.bindGroupLayouts.getOrCreate({
         entries: [
           { binding: 0, visibility: FS, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
-          { binding: 1, visibility: FS, buffer: { type: 'uniform', minBindingSize: VOLUMETRIC_FROXEL_SAMPLE_BYTES } },
+          {
+            binding: 1,
+            visibility: FS,
+            buffer: { type: 'uniform', minBindingSize: VOLUMETRIC_FROXEL_SAMPLE_BYTES },
+          },
           { binding: 2, visibility: FS, texture: { sampleType: 'float', viewDimension: '3d' } },
           { binding: 3, visibility: FS, sampler: { type: 'filtering' } },
         ],
@@ -474,6 +482,9 @@ export class CloudScenePass {
       hasHorizon: this._hasHorizon,
       jitterUv,
     });
+    if (this.coordinates.cloudUniforms[43]! > 0.5) {
+      this._tileStateClearPending = true;
+    }
     this._fieldCache!.captureFrame({
       cloudUniforms: this.coordinates.cloudUniforms,
       anchorWorldEastM: this.coordinates.worldAnchorEastMetres,
@@ -504,10 +515,7 @@ export class CloudScenePass {
   }
 
   /** Encode CloudFieldCache update pass once per frame (callable early before opaque passes for future cloud shadows). */
-  encodeFieldUpdate(
-    encoder: GPUCommandEncoder,
-    timestampWrites?: GPUComputePassTimestampWrites
-  ): void {
+  encodeFieldUpdate(encoder: GPUCommandEncoder, timestampWrites?: GPUComputePassTimestampWrites): void {
     if (this._destroyed || this._fieldEncodedThisFrame) {
       return;
     }
@@ -572,7 +580,9 @@ export class CloudScenePass {
       });
       try {
         // Stage 1: 16x16 Tile Classification + Queue 0/1 pre-initialization
-        marchPass.setPipeline(captureDiag ? this._diagClassifyPipe!.pipeline! : this._classifyPipe!.pipeline!);
+        marchPass.setPipeline(
+          captureDiag ? this._diagClassifyPipe!.pipeline! : this._classifyPipe!.pipeline!
+        );
         marchPass.setBindGroup(0, this._sharedGroup!.bindGroup!);
         marchPass.setBindGroup(1, this._classifyReadGroups![historyReadIndex]!.bindGroup!);
         marchPass.setBindGroup(2, this._classifyOutGroup!.bindGroup!);
@@ -582,16 +592,22 @@ export class CloudScenePass {
         );
         marchPass.dispatchWorkgroups(this._tilesX, this._tilesY, 1);
 
-        // Stage 2: Queue 1 (2x2 Bayer quarter-rate) DispatchIndirect
-        marchPass.setPipeline(captureDiag ? this._diagMarchQ1Pipe!.pipeline! : this._marchQ1Pipe!.pipeline!);
-        marchPass.setBindGroup(0, this._sharedGroup!.bindGroup!);
-        marchPass.setBindGroup(1, materialGroup.bindGroup!);
-        marchPass.setBindGroup(2, atmoGroup.bindGroup!, [atmoFrame.uniform.offset]);
-        marchPass.setBindGroup(
-          3,
-          captureDiag ? this._diagMarchQ1OutGroup!.bindGroup! : this._marchQ1OutGroup!.bindGroup!
-        );
-        marchPass.dispatchWorkgroupsIndirect(this._indirectBuf!, 0);
+        // Stage 2: Queue 1 (2x2 Bayer quarter-rate) DispatchIndirect (skipped on Ultra lcTier==1 where Q1 is always 0)
+        if (this._shaderTier !== 1) {
+          marchPass.setPipeline(captureDiag ? this._diagMarchQ1Pipe!.pipeline! : this._marchQ1Pipe!.pipeline!);
+          marchPass.setBindGroup(0, this._sharedGroup!.bindGroup!);
+          marchPass.setBindGroup(1, materialGroup.bindGroup!);
+          marchPass.setBindGroup(2, atmoGroup.bindGroup!, [atmoFrame.uniform.offset]);
+          marchPass.setBindGroup(
+            3,
+            captureDiag ? this._diagMarchQ1OutGroup!.bindGroup! : this._marchQ1OutGroup!.bindGroup!
+          );
+          marchPass.dispatchWorkgroupsIndirect(this._indirectBuf!, 0);
+        } else {
+          marchPass.setBindGroup(0, this._sharedGroup!.bindGroup!);
+          marchPass.setBindGroup(1, materialGroup.bindGroup!);
+          marchPass.setBindGroup(2, atmoGroup.bindGroup!, [atmoFrame.uniform.offset]);
+        }
 
         // Stage 3: Queue 2 (Full 1x1) DispatchIndirect
         marchPass.setPipeline(captureDiag ? this._diagMarchQ2Pipe!.pipeline! : this._marchQ2Pipe!.pipeline!);
@@ -616,9 +632,7 @@ export class CloudScenePass {
 
     // 2B. Reference 1x1 bit-exact fragment path (v0.7.0 ground truth)
     const captureDiag =
-      this._diagRecorder.shouldCapture &&
-      this._diagMarchPipe !== undefined &&
-      this._diagGroup !== undefined;
+      this._diagRecorder.shouldCapture && this._diagMarchPipe !== undefined && this._diagGroup !== undefined;
     if (captureDiag) {
       this._diagRecorder.encodeClear(encoder);
     }
@@ -694,9 +708,13 @@ export class CloudScenePass {
 
   invalidate(reason: string): void {
     this.coordinates.invalidate(reason);
-    this._tileStateClearPending = true;
-    if (reason !== 'history-invalid') {
-      this._fieldCache?.invalidate();
+    // World-space 3D `CloudFieldCache` is rotation-invariant and self-bursts when `driftM > 4500 m`;
+    // never wipe it on `'camera-cut'` (`camera.setView` rotations or smooth scripted glides).
+    if (reason !== 'camera-cut') {
+      this._tileStateClearPending = true;
+      if (reason !== 'history-invalid') {
+        this._fieldCache?.invalidate();
+      }
     }
   }
 
@@ -872,7 +890,11 @@ export class CloudScenePass {
     });
 
     const atmoEntries: GPUBindGroupLayoutEntry[] = [
-      { binding: 0, visibility: CF, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 512 } },
+      {
+        binding: 0,
+        visibility: CF,
+        buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 512 },
+      },
       { binding: 1, visibility: CF, texture: { sampleType: 'float', viewDimension: '3d' } },
       { binding: 2, visibility: CF, sampler: { type: 'filtering' } },
       { binding: 3, visibility: CF, texture: { sampleType: 'depth', viewDimension: '2d' } },
@@ -887,7 +909,11 @@ export class CloudScenePass {
           { binding: 0, visibility: CF, buffer: { type: 'uniform', minBindingSize: CLOUD_UNIFORM_BYTES } },
           { binding: 1, visibility: CF, sampler: { type: 'filtering' } },
           { binding: 2, visibility: CF, sampler: { type: 'filtering' } },
-          { binding: 3, visibility: CF, buffer: { type: 'uniform', minBindingSize: CLOUD_SCENE_UNIFORM_BYTES } },
+          {
+            binding: 3,
+            visibility: CF,
+            buffer: { type: 'uniform', minBindingSize: CLOUD_SCENE_UNIFORM_BYTES },
+          },
         ],
       }),
       b.bindGroupLayouts.getOrCreate({
@@ -944,7 +970,9 @@ export class CloudScenePass {
         : Promise.resolve(undefined),
     ]);
     [this._vertModule, this._overrideFragModule] = await Promise.all([
-      vertSource !== undefined ? b.shaderCompiler.acquireModule({ source: vertSource }) : Promise.resolve(undefined),
+      vertSource !== undefined
+        ? b.shaderCompiler.acquireModule({ source: vertSource })
+        : Promise.resolve(undefined),
       overrideSource !== undefined
         ? b.shaderCompiler.acquireModule({ source: overrideSource })
         : Promise.resolve(undefined),
@@ -1023,8 +1051,16 @@ export class CloudScenePass {
           b.bindGroupLayouts.getOrCreate({
             entries: [
               { binding: 0, visibility: CS, texture: { sampleType: 'depth', viewDimension: '2d' } },
-              { binding: 1, visibility: CS, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
-              { binding: 2, visibility: CS, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
+              {
+                binding: 1,
+                visibility: CS,
+                texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+              },
+              {
+                binding: 2,
+                visibility: CS,
+                texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+              },
             ],
           }),
           b.bindGroupLayouts.getOrCreate({
@@ -1051,7 +1087,12 @@ export class CloudScenePass {
       this._classifyOutLayout = classifyOutLayout;
 
       const [classifyPL, computeMarchPL] = await Promise.all([
-        b.pipelineLayouts.getOrCreate([sharedLayout, classifyReadLayout, classifyOutLayout, classifyQueueLayout]),
+        b.pipelineLayouts.getOrCreate([
+          sharedLayout,
+          classifyReadLayout,
+          classifyOutLayout,
+          classifyQueueLayout,
+        ]),
         b.pipelineLayouts.getOrCreate([sharedLayout, materialLayout, atmoSceneLayout, computeMarchOutLayout]),
       ]);
       const tierOnly = { lcTier: fieldConstants.lcTier! };
@@ -1062,11 +1103,19 @@ export class CloudScenePass {
         }),
         b.pipelineCompiler.acquireCompute({
           layout: computeMarchPL,
-          compute: { module: this._computeMarchModule, entryPoint: 'lcMarchQueue1Main', constants: fieldConstants },
+          compute: {
+            module: this._computeMarchModule,
+            entryPoint: 'lcMarchQueue1Main',
+            constants: fieldConstants,
+          },
         }),
         b.pipelineCompiler.acquireCompute({
           layout: computeMarchPL,
-          compute: { module: this._computeMarchModule, entryPoint: 'lcMarchQueue2Main', constants: fieldConstants },
+          compute: {
+            module: this._computeMarchModule,
+            entryPoint: 'lcMarchQueue2Main',
+            constants: fieldConstants,
+          },
         }),
       ]);
       signal.throwIfAborted();
@@ -1342,9 +1391,17 @@ fn lcDiagAdd64(loIdx: u32, hiIdx: u32, val: u32) {
         .replace(
           '/* CLOUD_DIAG_FLUSH */',
           `if (raw > 0.0001) { atomicAdd(&lcDiag.c[3], 1u); }
-  let diagTierExit = select(0.022, select(0.035, 0.048, lcTier == 3u), lcTier >= 2u);
-  let diagExit = select(0.0015, mix(diagTierExit, 0.0015, smoothstep(0.960, 0.992, mu)), lcTier > 0u);
-  if (trans <= diagExit) { atomicAdd(&lcDiag.c[4], 1u); }
+  let diagAboveTop = max(0.0, lc.camForward.w - (lc.cloudGeom.x + lc.cloudGeom.y));
+  let diagTopSkimW = select(0.0, smoothstep(10.0, 75.0, diagAboveTop) * (1.0 - smoothstep(800.0, 2200.0, diagAboveTop)), lcTier >= 2u);
+  let diagTierBase = mix(select(0.025, select(0.038, 0.042, lcTier == 3u), lcTier >= 2u), 0.084, diagTopSkimW);
+  let diagCamInCloud = ray.s0.x < 1.0 && lcTier >= 1u;
+  let diagInCloud = select(0.036, 0.052, lcTier >= 2u);
+  let diagClip = select(0.042, 0.080, lcTier >= 2u);
+  let diagTierExit = select(select(diagTierBase, diagClip, clippedByScene && lcTier >= 1u), diagInCloud, diagCamInCloud);
+  let diagSolar = !diagCamInCloud && lc.cloudWeather.y < 0.08;
+  let diagFastExit = select(diagTierExit, mix(diagTierExit, 0.006, smoothstep(0.9991, 0.99985, mu)), diagSolar);
+  let diagExit = select(0.0015, diagFastExit, lcTier > 0u);
+  if (trans <= diagExit + 1e-5) { atomicAdd(&lcDiag.c[4], 1u); }
   atomicMax(&lcDiag.c[6], diagSteps);
   atomicAdd(&lcDiag.c[7], u32(clamp(trans, 0.0, 1.0) * 1000.0 + 0.5));
   lcDiagAdd64(8u, 9u, diagSteps);
@@ -1362,6 +1419,8 @@ fn lcDiagAdd64(loIdx: u32, hiIdx: u32, val: u32) {
       cloudSceneCommonCode +
       '\n' +
       cloudFieldCoreCode +
+      '\n' +
+      cloudRpnnInferenceCode +
       '\n' +
       withAtmosphereViewGeometry(marchTemplate)
     );
@@ -1391,9 +1450,21 @@ fn lcDiagAdd64(loIdx: u32, hiIdx: u32, val: u32) {
           }),
           b.bindGroupLayouts.getOrCreate({
             entries: [
-              { binding: 0, visibility: CS, storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d' } },
-              { binding: 1, visibility: CS, storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' } },
-              { binding: 2, visibility: CS, storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d' } },
+              {
+                binding: 0,
+                visibility: CS,
+                storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d' },
+              },
+              {
+                binding: 1,
+                visibility: CS,
+                storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+              },
+              {
+                binding: 2,
+                visibility: CS,
+                storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d' },
+              },
               { binding: 3, visibility: CS, buffer: { type: 'read-only-storage' } },
               { binding: 4, visibility: CS, buffer: { type: 'storage' } },
             ],

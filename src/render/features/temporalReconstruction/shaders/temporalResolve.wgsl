@@ -19,9 +19,35 @@ struct TemporalOutput { @location(0) color:vec4f, @location(1) rawDepth:f32, };
 fn toYCoCg(c:vec3f)->vec3f { return vec3f(dot(c,vec3f(.25,.5,.25)),.5*(c.r-c.b),dot(c,vec3f(-.25,.5,-.25))); }
 fn fromYCoCg(c:vec3f)->vec3f { return vec3f(c.x+c.y-c.z,c.x+c.z,c.x-c.y-c.z); }
 fn loadCurrent(q:vec2i)->vec4f { return textureLoad(sceneColor,clamp(q,vec2i(0),vec2i(temporal.viewportWeight.xy)-1),0); }
+fn taaLuma(c:vec3f)->f32 { return dot(max(c,vec3f(0.0)),vec3f(0.2126,0.7152,0.0722)); }
+fn taaKarisFwd(c:vec4f,ks:f32)->vec4f { return vec4f(c.rgb/(1.0+taaLuma(c.rgb)*ks),c.a); }
+fn taaKarisInv(c:vec4f,ks:f32)->vec4f { return vec4f(c.rgb/max(1.0-taaLuma(c.rgb)*ks,1.0e-4),c.a); }
+// Reversible EV100-invariant Karis perceptual bilinear resample on high-contrast depth-silhouette borders (`01/03a/06/17`
+// dark mountain V-notches against 10:1..30:1 backlit fog/sky): exact at 0% and 100% coverage, geometric-mean midtone at 50%.
 fn currentBilinear(uv:vec2f)->vec4f {
   let p=uv*temporal.viewportWeight.xy-.5; let q=vec2i(floor(p)); let f=fract(p);
-  return mix(mix(loadCurrent(q),loadCurrent(q+vec2i(1,0)),f.x),mix(loadCurrent(q+vec2i(0,1)),loadCurrent(q+vec2i(1,1)),f.x),f.y);
+  let c00=loadCurrent(q); let c10=loadCurrent(q+vec2i(1,0));
+  let c01=loadCurrent(q+vec2i(0,1)); let c11=loadCurrent(q+vec2i(1,1));
+  let l00=taaLuma(c00.rgb); let l10=taaLuma(c10.rgb);
+  let l01=taaLuma(c01.rgb); let l11=taaLuma(c11.rgb);
+  let lMin=min(min(l00,l10),min(l01,l11));
+  let lMax=max(max(l00,l10),max(l01,l11));
+  if(lMax<=lMin*3.5+1e-5) {
+    return mix(mix(c00,c10,f.x),mix(c01,c11,f.x),f.y);
+  }
+  let hi=vec2i(temporal.viewportWeight.xy)-1;
+  let s00=textureLoad(surfaceData,clamp(q,vec2i(0),hi),0).y;
+  let s10=textureLoad(surfaceData,clamp(q+vec2i(1,0),vec2i(0),hi),0).y;
+  let s01=textureLoad(surfaceData,clamp(q+vec2i(0,1),vec2i(0),hi),0).y;
+  let s11=textureLoad(surfaceData,clamp(q+vec2i(1,1),vec2i(0),hi),0).y;
+  let hasBg=(s00==temporalBackground)||(s10==temporalBackground)||(s01==temporalBackground)||(s11==temporalBackground);
+  let hasFg=(s00!=temporalBackground)||(s10!=temporalBackground)||(s01!=temporalBackground)||(s11!=temporalBackground);
+  if(!(hasBg && hasFg)) {
+    return mix(mix(c00,c10,f.x),mix(c01,c11,f.x),f.y);
+  }
+  let ks=1.0/max(2.0*lMin+0.0035*lMax,1.0e-5);
+  let kMix=mix(mix(taaKarisFwd(c00,ks),taaKarisFwd(c10,ks),f.x),mix(taaKarisFwd(c01,ks),taaKarisFwd(c11,ks),f.x),f.y);
+  return taaKarisInv(kMix,ks);
 }
 // Depth remains on the raw raster grid. The sign/range also stores a tag
 // on the color-history grid, so both histories can keep their original targets.
@@ -443,7 +469,18 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
       // while 240Hz wheel zoom/inertia keeps ~1 full 8-phase Halton cycle (weight >= 0.14..0.24).
       let resampleBoost=(0.14+0.10*subpixel)*moveActivity;
       let weight=max(max(temporal.viewportWeight.z,max(glassResponse,staticResponse)),max(motionBoost,max(zoomBoost,resampleBoost)));
-      result=mix(vec4f(max(fromYCoCg(clipped.rgb),vec3f(0)),clipped.a),current,weight);
+      let histLinear=vec4f(max(fromYCoCg(clipped.rgb),vec3f(0)),clipped.a);
+      // Reversible EV100-invariant Karis temporal resolve across high-contrast foreground/sky depth silhouettes
+      // (`03a`, `01`, `06`, `17`) converges to true subpixel perceptual coverage instead of 1px highlight pinning.
+      let isHighContrastSilhouette=(stationaryEdge || stationarySubpixel || footprintBackground) && !footprintGlass;
+      let minY=max(0.0,minimum.x);
+      let maxY=max(0.0,maximum.x);
+      if(isHighContrastSilhouette && maxY>minY*3.2+1e-5) {
+        let ks=1.0/max(2.0*minY+0.0035*maxY,1.0e-5);
+        result=taaKarisInv(mix(taaKarisFwd(histLinear,ks),taaKarisFwd(current,ks),weight),ks);
+      } else {
+        result=mix(histLinear,current,weight);
+      }
       // Only carry glass history tag on pixels that are still covered by or adjacent to glass so
       // pure opaque neighbors never inherit a stale glass tag that later triggers glassRemovedLocally.
       accumulatedGlass=accumulatedGlass || (oldSample.hasGlass && weight<1.0 && (footprintGlass || nearGlass(q,hi)));
@@ -503,7 +540,11 @@ fn nearGlass(pixel:vec2i, hi:vec2i)->bool {
     }
   }
   var output:TemporalOutput;
-  output.color=vec4f(max(result.rgb,vec3f(0)),clamp(result.a,0.,1.));
+  let cFin=(bitcast<vec3u>(current.rgb)&vec3u(0x7f800000u))!=vec3u(0x7f800000u);
+  let safeCur=select(vec3f(0.0),max(current.rgb,vec3f(0.0)),cFin);
+  let resFin=(bitcast<vec3u>(result.rgb)&vec3u(0x7f800000u))!=vec3u(0x7f800000u);
+  let resAFin=(bitcast<u32>(result.a)&0x7f800000u)!=0x7f800000u;
+  output.color=vec4f(select(safeCur,max(result.rgb,vec3f(0.0)),resFin),select(clamp(current.a,0.,1.),clamp(result.a,0.,1.),resAFin));
   // This second target preserves the raw jittered raster grid, independently
   // of the unjittered color history grid used by the output above.
   var rasterSurface=textureLoad(surfaceData,vec2i(pixel.xy),0).xy;

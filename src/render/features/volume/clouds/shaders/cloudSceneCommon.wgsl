@@ -46,6 +46,7 @@ struct CloudSceneUniforms {
   fieldFarBounds: vec4f,   // xy = farFadeStart/End (m), zw = frontNearOrigin (grid texels)
   fieldFarOrigin: vec4f,   // xy = frontFarOrigin (grid texels), zw = outputW, outputH
   highShellBounds: vec4f,  // x = minActiveShellBotM, y = maxActiveShellTopM, z = highActiveFlag (1/0), w = lowLayerEnabled (1/0)
+  fieldSuperFarOrigin: vec4f, // xy = frontSuperFarOrigin (grid texels, +-130 km), zw = reserved
 };
 
 @group(0) @binding(0) var<uniform> lc: LocalCloudUniforms;
@@ -78,6 +79,7 @@ fn lcSampleBaseLobe(uv: vec2f, lod: f32) -> vec4f {
 fn lcActiveFieldShift() -> vec2f { return lcScene.fieldShift.xy; }
 fn lcActiveNearOrigin() -> vec2f { return lcScene.fieldFarBounds.zw; }
 fn lcActiveFarOrigin() -> vec2f { return lcScene.fieldFarOrigin.xy; }
+fn lcActiveSuperFarOrigin() -> vec2f { return lcScene.fieldSuperFarOrigin.xy; }
 fn lcActiveNearFade() -> vec2f { return lcScene.fieldShift.zw; }
 fn lcActiveFarFade() -> vec2f { return lcScene.fieldFarBounds.xy; }
 
@@ -131,7 +133,9 @@ fn lcViewRay(dir: vec3f) -> LcViewRay {
   let mu = dot(dir, lc.localUp.xyz);
   let halfWidth = 0.72 * lc.rayInfo.z * dot(dir, lc.camForward.xyz);
   ray.sky = smoothstep(-halfWidth, halfWidth, mu - lc.rayInfo.x);
-  ray.limit = mix(165000.0, 225000.0, smoothstep(3000.0, 16000.0, lc.camForward.w));
+  // Extend horizon reach cleanly past the curved-Earth tangent distance to the cloud base (~172 km at 300 m)
+  // so distant cloud decks meet the sea horizon without a 6 px bald sky slit while keeping step budget lean.
+  ray.limit = mix(188000.0, 238000.0, smoothstep(3000.0, 16000.0, lc.camForward.w));
   let outer = lcSphereRoots(dir, lc.cloudGeom.x + lc.cloudGeom.y);
   let start = max(outer.x, 0.0);
   let end = min(outer.y, select(ray.limit, min(ray.limit, ray.ground), ray.ground > 0.0));

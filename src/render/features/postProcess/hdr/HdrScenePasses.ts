@@ -104,6 +104,7 @@ export class HdrScenePasses {
   private _unrealDisplay: UnrealSdrDisplayConsumer | undefined;
   private _unreal: UnrealSdrSettingsSnapshot | undefined;
   private _storageCompensation = 1;
+  private _displayGain = 1;
   private _lastSourceExposure = 0;
   private _surfaceExposure: number | undefined;
   private _presentation: GPURenderPassColorAttachment['view'] | undefined;
@@ -161,13 +162,16 @@ export class HdrScenePasses {
     const followSceneExposure =
       this.options.physical === true && this.settings.unreal && !(this._unreal?.usesPhysicalCamera ?? true);
     const compensation = this.settings.unreal && !followSceneExposure ? 1 / (SCENE_COLOR_SCALE * source) : 1;
+    const displayGain =
+      this.settings.unreal && this._unreal !== undefined ? this._unreal.globalExposure * compensation : 1;
     this._unrealDisplay?.configure(this._unreal!, compensation);
     this._surfaceExposure = surface;
     this._storageCompensation = compensation;
+    this._displayGain = displayGain;
     this._lastSourceExposure = source;
     this._volumeExposure = source;
     this._layerExposure = source;
-    this._temporalLayer?.setExposure(source);
+    this._temporalLayer?.setExposure(source, displayGain);
     this._common?.setPreparedExposure(surface ?? source, sun, moon);
     this._bloomCommon?.setPreparedExposure(surface ?? source, sun, moon);
   }
@@ -187,7 +191,9 @@ export class HdrScenePasses {
    * @returns Whether this prepared Unreal record follows NaturalLighting.exposureEV100 rather than dividing out the common storage scale.
    */
   get unrealFollowsSceneExposure(): boolean {
-    return this.options.physical === true && this.settings.unreal && !(this._unreal?.usesPhysicalCamera ?? true);
+    return (
+      this.options.physical === true && this.settings.unreal && !(this._unreal?.usesPhysicalCamera ?? true)
+    );
   }
   /** Update an already matching published profile at an actual configuration boundary.
    * @param settings Admitted display controls for the same Cesium/UE mode as this record.
@@ -199,7 +205,8 @@ export class HdrScenePasses {
     this.settings = settings;
     this._unreal = unreal;
     if (this._unrealDisplay !== undefined && unreal !== undefined) {
-      const followSceneExposure = this.options.physical === true && settings.unreal && !unreal.usesPhysicalCamera;
+      const followSceneExposure =
+        this.options.physical === true && settings.unreal && !unreal.usesPhysicalCamera;
       const compensation =
         settings.unreal && !followSceneExposure && this._lastSourceExposure > 0
           ? 1 / (SCENE_COLOR_SCALE * this._lastSourceExposure)
@@ -225,7 +232,11 @@ export class HdrScenePasses {
   /** Invalidate any independent temporal layer and 3D Froxel history (e.g. camera cut, light or content edit). */
   invalidateTemporalLayer(reason: string): void {
     this._temporalLayer?.invalidate(reason);
-    this._froxel?.invalidate();
+    // For `'camera-cut'` (invoked on every `camera.setView`, including smooth scripted flythrough glides),
+    // let `VolumetricFroxelUniforms.capture` decide via actual displacement/rotation thresholds (`moveM` / `rotRad`).
+    if (reason !== 'camera-cut') {
+      this._froxel?.invalidate();
+    }
   }
   /** Invalidate 3D Froxel volumetric fog & Tyndall temporal history on live parameter edits. */
   invalidateVolumetricFog(): void {
@@ -248,7 +259,7 @@ export class HdrScenePasses {
       cloudsEnabled: layer !== undefined,
       aaMode: this.options.temporal !== undefined ? 'taa' : 'off',
       hdrPipeline: this.settings.unreal ? 'unreal' : 'cesium',
-      hasHorizon: layer?.hasHorizon ?? (this.options.view?.outputs[0]?.horizon !== undefined),
+      hasHorizon: layer?.hasHorizon ?? this.options.view?.outputs[0]?.horizon !== undefined,
       latest: this._telemetry?.latest,
       samples: this._telemetry?.getSamplesSnapshot() ?? [],
       counters: layer?.getDiagnosticCounters?.(),
@@ -427,9 +438,10 @@ export class HdrScenePasses {
     if (layer?.encodeShadowMap !== undefined) {
       const runField = (layer.hasFieldWork ?? false) && !(layer.fieldEncodedThisFrame ?? false);
       const fieldWrites = runField ? this._telemetry?.claimFieldWrites() : undefined;
-      const shadowWrites = layer.cloudShadowSnapshot?.active
-        ? this._telemetry?.claimCloudShadowWrites()
-        : undefined;
+      const shadowWrites =
+        (layer.hasShadowWork ?? layer.cloudShadowSnapshot?.active ?? false)
+          ? this._telemetry?.claimCloudShadowWrites()
+          : undefined;
       layer.encodeShadowMap(encoder, shadowWrites, fieldWrites);
     }
     this._froxel?.encode(encoder, this._telemetry?.claimFroxelWrites());
@@ -446,11 +458,7 @@ export class HdrScenePasses {
     const runField = (layer.hasFieldWork ?? true) && !(layer.fieldEncodedThisFrame ?? false);
     layer.encode(
       encoder,
-      this._telemetry?.claimLayerWrites(
-        hasOverride,
-        runField,
-        layer.hasHighShellWork ?? false
-      )
+      this._telemetry?.claimLayerWrites(hasOverride, runField, layer.hasHighShellWork ?? false)
     );
   };
   private readonly _settleTemporalLayer = (accepted: boolean): void => {
@@ -703,7 +711,7 @@ export class HdrScenePasses {
         signal: o.signal,
       });
       this._temporalLayer = preparedLayer;
-      this._temporalLayer?.setExposure(this._layerExposure);
+      this._temporalLayer?.setExposure(this._layerExposure, this._displayGain);
       this._froxel = await VolumetricFroxelPass.create({
         backend: o.backend,
         atmosphereView: o.view!,
@@ -728,7 +736,7 @@ export class HdrScenePasses {
         }),
       ]);
       this._temporalLayer = preparedLayer;
-      this._temporalLayer?.setExposure(this._layerExposure);
+      this._temporalLayer?.setExposure(this._layerExposure, this._displayGain);
     }
     if (hasVolumes) {
       this._volume = new HomogeneousVolumePass(
@@ -750,7 +758,8 @@ export class HdrScenePasses {
       );
       await this._layerComposite.prepare();
     }
-    const first = reconstruction?.outputs[0].color ?? this._layerTarget ?? this._volumeTarget ?? this._target!;
+    const first =
+      reconstruction?.outputs[0].color ?? this._layerTarget ?? this._volumeTarget ?? this._target!;
     const alternate = reconstruction?.outputs[1].color;
     // Codex,2026-11-09:fixed roles borrow original commonHDR/motion/history;only the final display creates a native pass.
     const roles = reconstruction?.bindColor(this._target!, this._temporalLayer?.displayInput);
