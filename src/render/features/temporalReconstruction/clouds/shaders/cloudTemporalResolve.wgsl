@@ -2,10 +2,11 @@
 // Runs over dynamic-scaled unexposed linear radiance so EV100 changes never invalidate history.
 // Handles all 4 internal march states encoded in `marchComplete.b`:
 //   - Unsampled (0.00): 3/4 pixels of Queue 1 (2x2 Bayer) tiles -> exact pixel-locked history on static
-//     views, motion-adaptive neighborhood-clamped reprojection on moving views, and bilinear 4-neighbor
+//     views, Tone-Compressed neighborhood-clamped reprojection on moving views, and bilinear 4-neighbor
 //     spatial fallback on disocclusion (zero black holes, zero checkerboard, zero ghosting).
 //   - SampledEmpty (0.33): confirmed clear sky or Queue 0 culled -> clean zero output.
-//   - SampledCloud (0.67): marched cloud pixel -> depth-gated history + stride-aware 3x3 variance clip.
+//   - SampledCloud (0.67): marched cloud pixel -> depth-gated history + Tone-Compressed 3x3 variance clip
+//     and alpha-invariant Karis blend weighting on moving views (unbiased linear MC EMA on static views).
 //   - SceneClipped (1.00): foreground geometry silhouette -> bypasses unjittered temporal blending.
 // Requires: scatteringUtils.wgsl + cloudSceneCommon.wgsl.
 
@@ -31,6 +32,58 @@ fn lcSanitizeCloud(v: vec4f) -> vec4f {
     return vec4f(0.0);
   }
   return vec4f(clamp(v.rgb, vec3f(0.0), vec3f(50000.0)), clamp(v.a, 0.0, 1.0));
+}
+
+// Chromaticity-preserving reversible peak tone compression into canonical `[0, 1)` per channel:
+// maps peak RGB `[0, inf)` strictly into `[0, 1)` while preserving exact RGB ratios and linear alpha.
+// Dynamic-scaled FP16 tiers already normalize cloud radiance to O(0.1..4.0) (`k = 0.75`);
+// fixed-divisor Reference (`lcTier == 0u`) scales `k` by `storageDivisor / (activeLux * 0.25)`.
+fn lcToneScale() -> f32 {
+  return select(
+    0.75,
+    0.75 * lc.mieExtinction.w / max(0.01, max(lc.sunDirLux.w, lc.moonDirLux.w) * 0.25),
+    lcTier == 0u
+  );
+}
+
+fn lcToneCompress(c: vec4f, k: f32) -> vec4f {
+  let s = c.rgb * k;
+  let pk = max(s.r, max(s.g, s.b));
+  return vec4f(s / (1.0 + pk), c.a);
+}
+
+fn lcToneDecompress(tc: vec4f, invK: f32) -> vec4f {
+  let pk = max(tc.r, max(tc.g, tc.b));
+  let denom = max(1e-5, 1.0 - min(pk, 0.99999));
+  return vec4f(tc.rgb * (invK / denom), tc.a);
+}
+
+// Unpremultiplied peak radiance so equal-radiance cloud silhouettes get identical Karis weights
+// across coverage alpha `[0..1]` (zero dark rim halo) while 1-frame bright fireflies are damped.
+fn lcPeakRadiance(c: vec4f) -> f32 {
+  return max(c.r, max(c.g, c.b)) / max(c.a, 0.05);
+}
+
+// Asymptote-safe upper padding in canonical `[0, 1)` tone space: guarantees `hiTcRgb + pad < 1.0`
+// for all HDR radiances up to 50000 so decompression can never amplify noise or blow up.
+fn lcBoundTonePad(hiTcRgb: vec3f, padRgb: vec3f) -> vec3f {
+  return min(padRgb, max(vec3f(0.0), vec3f(1.0) - hiTcRgb) * 0.25);
+}
+
+struct LcReproj {
+  valid: bool,
+  px: vec2f,
+};
+
+fn lcReprojectPrev(prevVec: vec3f) -> LcReproj {
+  let z = dot(prevVec, lc.prevForward.xyz);
+  if (z <= 0.0) {
+    return LcReproj(false, vec2f(0.0));
+  }
+  let ndc = vec2f(dot(prevVec, lc.prevRight.xyz), dot(prevVec, lc.prevUp.xyz))
+          / (z * vec2f(lc.prevRight.w, lc.prevUp.w));
+  let px = (vec2f(0.5) + vec2f(0.5, -0.5) * ndc) * lc.viewport.xy;
+  return LcReproj(true, px);
 }
 
 fn lcInArc(d: f32, seg: vec2f) -> bool {
@@ -177,7 +230,7 @@ fn lcTrySealStride2Pore(p: vec2i, size: vec2i, stride2: bool, hasCloud: bool, cu
 }
 
 // Karis tone-weighted 3x3 spatial disocclusion filter for viewport-border entry & sub-texel moving cloud gaps
-// (`13b` left border, Video Shot 3/4 `x < 100`, `gap33_mov`): eliminates single-frame 80..124 flashes & border clamp smear.
+// (`13b` left border, Video Shot 3/4 `x < 100`, `gap33_mov`): eliminates single-frame flashes & border clamp smear.
 fn lcFilterDisoccludedCloud(p: vec2i, size: vec2i, stride: i32, now: vec4f, d: f32, seg: vec2f) -> vec4f {
   let kScale = 1.6;
   let w0 = 2.4 / (1.0 + mzLuma(now.rgb) * kScale);
@@ -244,11 +297,13 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
   let paramSteady = trustCap > 0.95;
   let delta = lc.prevCloudMotion.xyz;
   let deltaLen = length(delta);
+  let tcK = lcToneScale();
+  let invTcK = 1.0 / max(tcK, 1e-5);
 
   // State 2: SampledEmpty (marched clear sky or Queue 0 culled tile).
   // Fast-path (>99.5% of sky pixels): if history had no cloud (`priorD <= 0.0`) or on cut, 1 r32float load -> zero!
   // On the <0.5% cloud-to-sky perimeter where prior history held a translucent wisp (`priorD > 0.0`), decay
-  // smoothly with wind/camera reprojection + 3x3 live-neighbor upper clamp so wisps never strobe 0 <-> live!
+  // smoothly with Tone-Compressed 3x3 live-neighbor upper clamp so wisps never strobe 0 <-> live!
   if (state > 0.15 && state <= 0.50) {
     // Queue 0 culled tiles (`queueVal < 0.25`) are macro-empty clear sky — bypass ray projection & loads!
     if (queueVal >= 0.25) {
@@ -267,19 +322,14 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
     var dirEmpty = vec3f(0.0);
     if (camRotStaticEmpty) {
       priorD = textureLoad(lcHistoryDistTex, p, 0).r;
-      if (priorD <= 0.0) {
+      if (priorD <= 0.0 || textureLoad(lcHistoryCompleteTex, p, 0).r < 0.5) {
         return clear;
       }
-      if (textureLoad(lcHistoryCompleteTex, p, 0).r < 0.5) {
-        return clear;
-      }
-      // Unbiased progressive Monte Carlo accumulation on truly stationary camera + zero wind:
-      // keeps hit/miss blue-noise jitter phases on thin twilight wisps (`25_dawn`, `12_twilight`, `02b`)
-      // on the exact same 0.94 EMA as State 3 instead of snapping/clamping to 0 <-> live stipple.
-      if (paramSteady && deltaLen < 0.05 && trustCap > 0.95) {
+      // Unbiased progressive Monte Carlo EMA on truly stationary camera + zero wind:
+      // matches State 3's 0.94 decay on thin twilight wisps (`25_dawn`, `12_twilight`, `02b`).
+      if (paramSteady && deltaLen < 0.05) {
         let selfHistE = lcSanitizeCloud(textureLoad(lcHistoryTex, p, 0));
-        let selfScaledE = vec4f(selfHistE.rgb * lc.rayInfo.w, selfHistE.a);
-        let outStaticE = lcSanitizeCloud(selfScaledE * 0.94);
+        let outStaticE = lcSanitizeCloud(vec4f(selfHistE.rgb * lc.rayInfo.w, selfHistE.a) * 0.94);
         if (outStaticE.a <= 0.0015) {
           return clear;
         }
@@ -288,17 +338,11 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
       dirEmpty = lcPixelDir(pos.xy);
     } else {
       dirEmpty = lcPixelDir(pos.xy);
-      let rzE = dot(dirEmpty, lc.prevForward.xyz);
-      if (rzE <= 0.0) {
+      let reprojDirE = lcReprojectPrev(dirEmpty);
+      if (!reprojDirE.valid || any(reprojDirE.px < vec2f(-1.5)) || any(reprojDirE.px > lc.viewport.xy + vec2f(1.5))) {
         return clear;
       }
-      let rndcE = vec2f(dot(dirEmpty, lc.prevRight.xyz), dot(dirEmpty, lc.prevUp.xyz))
-                / (rzE * vec2f(lc.prevRight.w, lc.prevUp.w));
-      let rpxE = (vec2f(0.5) + vec2f(0.5, -0.5) * rndcE) * lc.viewport.xy;
-      if (any(rpxE < vec2f(-1.5)) || any(rpxE > lc.viewport.xy + vec2f(1.5))) {
-        return clear;
-      }
-      let riE = clamp(vec2i(floor(rpxE)), vec2i(0), size - vec2i(1));
+      let riE = clamp(vec2i(floor(reprojDirE.px)), vec2i(0), size - vec2i(1));
       priorD = textureLoad(lcHistoryDistTex, riE, 0).r;
       if (priorD <= 0.0 || textureLoad(lcHistoryCompleteTex, riE, 0).r < 0.5) {
         return clear;
@@ -309,21 +353,14 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
       return clear;
     }
     let prevE = dirEmpty * priorD + delta;
-    let zE = dot(prevE, lc.prevForward.xyz);
-    if (zE <= 0.0) {
+    let reprojE = lcReprojectPrev(prevE);
+    if (!reprojE.valid || any(reprojE.px < vec2f(-1.5)) || any(reprojE.px > lc.viewport.xy + vec2f(1.5))) {
       return clear;
     }
-    let ndcE = vec2f(dot(prevE, lc.prevRight.xyz), dot(prevE, lc.prevUp.xyz))
-             / (zE * vec2f(lc.prevRight.w, lc.prevUp.w));
-    let pxRawE = (vec2f(0.5) + vec2f(0.5, -0.5) * ndcE) * lc.viewport.xy;
-    if (any(pxRawE < vec2f(-1.5)) || any(pxRawE > lc.viewport.xy + vec2f(1.5))) {
-      return clear;
-    }
+    let pxRawE = reprojE.px;
     let pxE = clamp(pxRawE, vec2f(0.5), lc.viewport.xy - vec2f(0.5));
     let motPxE = length(pxRawE - pos.xy);
     let staticWE = (1.0 - smoothstep(0.04, 0.45, motPxE + deltaLen * 0.04)) * select(0.0, 1.0, paramSteady);
-    // Keep SampledEmpty soft decay active through static + gentle wind + slow pans (<= 0.75 px/f, preserving
-    // <= 100 zero-flicker on 26_near_cloud 0.03 deg/f slow pans) while shutting off cleanly on fast pans (> 1.8 px/f).
     let rotMotionKillE = select(smoothstep(select(0.45, 0.75, lcTier >= 2u), select(1.25, 1.80, lcTier >= 2u), motPxE), 0.0, camRotStaticEmpty);
     let motE = max(max(smoothstep(select(0.45, 0.60, lcTier >= 2u), select(1.45, 2.20, lcTier >= 2u), motPxE), rotMotionKillE), smoothstep(2.0, 18.0, deltaLen));
     if (motE >= 1.0) {
@@ -359,10 +396,8 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
       return clear;
     }
     let pastScaledE = vec4f(pastE.rgb * lc.rayInfo.w, pastE.a) / totE;
-    // Only soft-decay translucent perimeter wisps (`pastScaledE.a < 0.72`) or pixels still touching a live
-    // active neighbor cloud (`hiE > 0`); opaque clouds moving rapidly off-pixel clamp cleanly to `hiE == 0`.
     let strideE = select(1, 2, isQ1);
-    var hiE = vec4f(0.0);
+    var hiTcE = vec4f(0.0);
     for (var yy = -1; yy <= 1; yy++) {
       for (var xx = -1; xx <= 1; xx++) {
         if (xx == 0 && yy == 0) {
@@ -374,16 +409,16 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
         }
         let nMeta = textureLoad(lcMarchCompleteTex, qN, 0);
         if (nMeta.r > 0.5 && nMeta.b > 0.50) {
-          hiE = max(hiE, lcSanitizeCloud(textureLoad(lcMarchColorTex, qN, 0)));
+          hiTcE = max(hiTcE, lcToneCompress(lcSanitizeCloud(textureLoad(lcMarchColorTex, qN, 0)), tcK));
         }
       }
     }
+    let pastTcE = lcToneCompress(pastScaledE, tcK);
     let wispRimE = 1.0 - smoothstep(0.35, 0.75, pastScaledE.a);
-    let edgePadE = pastScaledE * (0.85 * max(staticWE, 0.60 * wispRimE * (1.0 - smoothstep(0.8, 3.0, motPxE))));
-    let clampedE = clamp(pastScaledE, vec4f(0.0), hiE + edgePadE);
-    // Match State-3 stationary EMA decay (`0.94`) on steady static views (`staticWE -> 1`) so
-    // temporally rotated jitter phases that alternate hit/miss on thin twilight wisps (`25_dawn`,
-    // `12_twilight`, `02b`) integrate to an unbiased smooth alpha mean without 1-px stipple.
+    let padScaleE = 0.45 * max(staticWE, 0.60 * wispRimE * (1.0 - smoothstep(0.8, 3.0, motPxE)));
+    let padRgbE = lcBoundTonePad(hiTcE.rgb, pastTcE.rgb * padScaleE);
+    let clampedTcE = clamp(pastTcE, vec4f(0.0), vec4f(hiTcE.rgb + padRgbE, min(1.0, hiTcE.a + pastTcE.a * padScaleE)));
+    let clampedE = lcToneDecompress(clampedTcE, invTcK);
     let steadyDecay = mix(0.86, 0.94, staticWE);
     let decayW = min(trustCap, mix(0.72, steadyDecay, max(staticWE, 0.70 * wispRimE)) * (1.0 - motE) * smoothstep(0.12, 0.75, totE));
     let outE = lcSanitizeCloud(clampedE * decayW);
@@ -394,12 +429,28 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
     return LcResolveOut(outE, outDE, vec4f(1.0, 0.0, LC_STATE_SAMPLED_CLOUD, queueVal));
   }
 
-  let dir = lcPixelDir(pos.xy);
-  let ray = lcViewRay(dir);
-
   // State 1: Unsampled (3/4 pixels of a Queue 1 2x2 Bayer tile; dead-code-eliminated on Reference lcTier == 0u).
   if (lcTier >= 1u && state <= 0.15) {
-    // 1. Gather the 4 bracketing sampled Bayer neighbors (stride 2) for spatial bounds & disocclusion fallback.
+    let camRotStatic =
+      dot(lc.camForward.xyz, lc.prevForward.xyz) > 0.999999 &&
+      dot(lc.camRight.xyz, lc.prevRight.xyz) > 0.999999;
+    let selfPrevD = textureLoad(lcHistoryDistTex, p, 0).r;
+    // Fast-path for stationary camera + negligible wind: exact pixel-locked history in 3 loads,
+    // skipping all 12 stride-2 Bayer loads, view-ray math, and tone-compression work on 75% of Q1 pixels!
+    if (!isCut && camRotStatic && paramSteady && deltaLen < 0.01) {
+      if (textureLoad(lcHistoryCompleteTex, p, 0).r > 0.5) {
+        if (selfPrevD <= 0.0) {
+          return clear;
+        }
+        let selfPast0 = lcSanitizeCloud(textureLoad(lcHistoryTex, p, 0));
+        let scaled0 = lcSanitizeCloud(vec4f(selfPast0.rgb * lc.rayInfo.w, selfPast0.a));
+        return LcResolveOut(scaled0, selfPrevD, vec4f(1.0, 0.0, LC_STATE_SAMPLED_CLOUD, queueVal));
+      }
+    }
+
+    let dir = lcPixelDir(pos.xy);
+    let ray = lcViewRay(dir);
+    // 1. Gather the 4 bracketing sampled Bayer neighbors (stride 2) for Tone-Compressed bounds & disocclusion fallback.
     let bayer = vec2i(lcBayerOffset(u32(lc.localUp.w)));
     let cell = vec2i(floor(vec2f(p - bayer) * 0.5)) * 2 + bayer;
     let bf = clamp(vec2f(p - cell) * 0.5, vec2f(0.0), vec2f(1.0));
@@ -412,8 +463,8 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
     var spDistMax = 0.0;
     var bestDistW = -1.0;
     var bestDist = -1.0;
-    var lo = vec4f(1e9);
-    var hi = vec4f(-1e9);
+    var loTc = vec4f(1e9);
+    var hiTc = vec4f(-1e9);
     var validNeighbors = 0u;
 
     for (var i = 0; i < 4; i++) {
@@ -421,7 +472,7 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
       let q = clamp(cell + off, vec2i(0), size - vec2i(1));
       let qMeta = textureLoad(lcMarchCompleteTex, q, 0);
       // Include BOTH SampledCloud (>0.50) AND SampledEmpty (0.15..0.50, clear sky = 0) so cloud-to-sky
-      // edges and horizon gaps never exclude sky zeros from spatial interpolation or [lo, hi] bounds!
+      // edges and horizon gaps never exclude sky zeros from spatial interpolation or [loTc, hiTc] bounds.
       if (qMeta.r < 0.5 || qMeta.b <= 0.15) {
         continue;
       }
@@ -429,7 +480,6 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
       if (bw <= 0.01) {
         continue;
       }
-      let w = bw;
       var qD = -1.0;
       var qC = vec4f(0.0);
       if (qMeta.b > 0.50) {
@@ -438,18 +488,19 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
           qC = lcSanitizeCloud(textureLoad(lcMarchColorTex, q, 0));
         }
       }
-      spatialColor += qC * w;
-      spatialTotalW += w;
-      lo = min(lo, qC);
-      hi = max(hi, qC);
+      let qTc = lcToneCompress(qC, tcK);
+      spatialColor += qC * bw;
+      spatialTotalW += bw;
+      loTc = min(loTc, qTc);
+      hiTc = max(hiTc, qTc);
       validNeighbors += 1u;
       if (qD > 0.0) {
-        spatialDistNum += qD * w;
-        spatialCloudW += w;
+        spatialDistNum += qD * bw;
+        spatialCloudW += bw;
         spDistMin = min(spDistMin, qD);
         spDistMax = max(spDistMax, qD);
-        if (w > bestDistW) {
-          bestDistW = w;
+        if (bw > bestDistW) {
+          bestDistW = bw;
           bestDist = qD;
         }
       }
@@ -463,8 +514,6 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
     let fallbackState = select(LC_STATE_SAMPLED_EMPTY, LC_STATE_SAMPLED_CLOUD, spDist > 0.0 && spColor.a > 0.0001);
     let fallback = LcResolveOut(spColor, spDist, vec4f(1.0, 0.0, fallbackState, queueVal));
 
-    // View rays that analytically miss the entire cloud shell (`s0` & `s1` empty) have exact zero cloud
-    // on every frame — never leak neighbor `spColor` below the horizon cloud-shell tangent on Unsampled phases!
     if (ray.s0.y <= ray.s0.x && ray.s1.y <= ray.s1.x) {
       return clear;
     }
@@ -472,31 +521,18 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
       return fallback;
     }
 
-    // 2. Rotation-first self-depth lookup: reproject `dir` by pure camera rotation first to fetch this
-    //    exact viewing row's prior depth (avoiding 8-11% vertical depth error from stride-2 spDist on distant
-    //    horizon rows), while keeping spDist authoritative for fast near-field translating silhouettes.
-    let camRotStatic =
-      dot(lc.camForward.xyz, lc.prevForward.xyz) > 0.999999 &&
-      dot(lc.camRight.xyz, lc.prevRight.xyz) > 0.999999;
-    let selfPrevD = textureLoad(lcHistoryDistTex, p, 0).r;
+    // 2. Rotation-first self-depth lookup (avoids 8-11% vertical depth error from stride-2 spDist on distant rows).
     var rotPrevD = -1.0;
     if (camRotStatic) {
-      let selfMeta0 = textureLoad(lcHistoryCompleteTex, p, 0);
-      if (selfMeta0.r > 0.5) {
+      if (textureLoad(lcHistoryCompleteTex, p, 0).r > 0.5) {
         rotPrevD = selfPrevD;
       }
     } else {
-      let rz = dot(dir, lc.prevForward.xyz);
-      if (rz > 0.0) {
-        let rndc = vec2f(dot(dir, lc.prevRight.xyz), dot(dir, lc.prevUp.xyz))
-                 / (rz * vec2f(lc.prevRight.w, lc.prevUp.w));
-        let rpx = (vec2f(0.5) + vec2f(0.5, -0.5) * rndc) * lc.viewport.xy;
-        if (all(rpx >= vec2f(0.5)) && all(rpx <= lc.viewport.xy - vec2f(0.5))) {
-          let ri = clamp(vec2i(floor(rpx)), vec2i(0), size - vec2i(1));
-          let rMeta = textureLoad(lcHistoryCompleteTex, ri, 0);
-          if (rMeta.r > 0.5) {
-            rotPrevD = textureLoad(lcHistoryDistTex, ri, 0).r;
-          }
+      let reprojDir = lcReprojectPrev(dir);
+      if (reprojDir.valid && all(reprojDir.px >= vec2f(0.5)) && all(reprojDir.px <= lc.viewport.xy - vec2f(0.5))) {
+        let ri = clamp(vec2i(floor(reprojDir.px)), vec2i(0), size - vec2i(1));
+        if (textureLoad(lcHistoryCompleteTex, ri, 0).r > 0.5) {
+          rotPrevD = textureLoad(lcHistoryDistTex, ri, 0).r;
         }
       }
     }
@@ -512,11 +548,7 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
       (!camRotStatic || fgMotionPx > 0.12);
     let rotMatchesCliff = spDepthCliff && rotValid && rotPrevD >= spDistMin * 0.72 && rotPrevD <= spDistMax * 1.38;
     let useRotD = rotValid && !nearCloudCutIn && (camRotStatic || rotPrevD > 12000.0 || spDist <= 0.0 || deltaLen < 2.0 || rotMatchesCliff);
-    let estD = select(
-      select(rotPrevD, spDist, spDist > 0.0),
-      rotPrevD,
-      useRotD
-    );
+    let estD = select(select(rotPrevD, spDist, spDist > 0.0), rotPrevD, useRotD);
     if (estD <= 0.0) {
       return clear;
     }
@@ -527,27 +559,18 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
     }
 
     let prev = dir * estD + delta;
-    let z = dot(prev, lc.prevForward.xyz);
-    if (z <= 0.0) {
+    let reproj = lcReprojectPrev(prev);
+    if (!reproj.valid || any(reproj.px < vec2f(-1.5)) || any(reproj.px > lc.viewport.xy + vec2f(1.5))) {
       return fallback;
     }
-    let ndc = vec2f(dot(prev, lc.prevRight.xyz), dot(prev, lc.prevUp.xyz))
-            / (z * vec2f(lc.prevRight.w, lc.prevUp.w));
-    let pixelRaw = (vec2f(0.5) + vec2f(0.5, -0.5) * ndc) * lc.viewport.xy;
-    if (any(pixelRaw < vec2f(-1.5)) || any(pixelRaw > lc.viewport.xy + vec2f(1.5))) {
-      return fallback;
-    }
+    let pixelRaw = reproj.px;
     let pixel = clamp(pixelRaw, vec2f(0.5), lc.viewport.xy - vec2f(0.5));
-
     let motionPx = length(pixelRaw - pos.xy);
     let motion = max(smoothstep(0.5, 10.0, motionPx), smoothstep(2.0, 48.0, deltaLen));
 
-    // 3. Static / sub-pixel screen-motion exact pixel-locked fast path: `motionPx` already projects
-    //    `delta` (camera + wind) onto screen pixels, so distant clouds under wind (< 0.08 px/frame)
-    //    preserve exact full internal resolution without stride-2 Bayer clamping!
+    // 3. Sub-pixel screen-motion exact pixel-locked fast path (zero stride-2 Bayer softening).
     if (motionPx < 0.08 && paramSteady && !nearCloudCutIn) {
-      let selfMeta = textureLoad(lcHistoryCompleteTex, p, 0);
-      if (selfMeta.r > 0.5) {
+      if (textureLoad(lcHistoryCompleteTex, p, 0).r > 0.5) {
         if (selfPrevD <= 0.0) {
           return clear;
         }
@@ -557,8 +580,7 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
       }
     }
 
-    // 4. Moving camera / wind advection: sky-inclusive bilinear history fetch so moving cloud-to-sky
-    //    silhouettes and horizon gaps filter smoothly without binary 2x2 checkerboard staircases!
+    // 4. Moving camera / wind advection: sky-inclusive bilinear history fetch.
     let expected = length(prev);
     let corner = vec2i(floor(pixel - vec2f(0.5)));
     let f = fract(pixel - vec2f(0.5));
@@ -570,15 +592,13 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
     for (var i = 0; i < 4; i++) {
       let off = vec2i(i & 1, i >> 1);
       let q = clamp(corner + off, vec2i(0), size - vec2i(1));
-      let oldMeta = textureLoad(lcHistoryCompleteTex, q, 0);
-      if (oldMeta.r < 0.5) {
+      if (textureLoad(lcHistoryCompleteTex, q, 0).r < 0.5) {
         continue;
       }
       let bilinear = select(vec2f(1.0) - f, f, off == vec2i(1));
       let bw = bilinear.x * bilinear.y;
       let oldD = textureLoad(lcHistoryDistTex, q, 0).r;
       if (oldD <= 0.0) {
-        // Confirmed clear-sky history texel contributes exact zero radiance to smooth edge AA.
         total += bw;
         continue;
       }
@@ -602,40 +622,42 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
       return LcResolveOut(pastScaled, pastD, vec4f(1.0, 0.0, LC_STATE_SAMPLED_CLOUD, queueVal));
     }
 
-    // On collinear 2-neighbor sites (`bf.x == 0` or `bf.y == 0`) enforce strict clamping ONLY when
-    // sky-diluted bilinear history actually disagrees on alpha (`abs(pastScaled.a - spColor.a) > 0.08`)
-    // or under fast camera motion (`motionPx > 1.2`) — NEVER crush sharp interior opaque RGB crests
-    // (`lo.a == hi.a == 1.0`) into stride-2 4-frame pulsing during <= 0.5 px/frame slow pans (`26_near_cloud`).
+    // Tone-Compressed stride-2 neighborhood clamping: perceptually uniform across dark cloud bases
+    // and 15x backlit sunset rims without self-referential linear expansion (`abs(past) * 0.25`).
     let onAxis = bf.x < 0.01 || bf.y < 0.01;
-    let axisAlphaDiluted = abs(pastScaled.a - spColor.a) > 0.08 || motionPx > 1.2;
-    let axisConsistent = onAxis && validNeighbors >= 2u && (hi.a - lo.a) < 0.25 && axisAlphaDiluted;
-    // Gate horizon/rotation history protection on actual screen-space motion (`motionPx`, which includes
-    // camera yaw/pitch pans even when translation `deltaLen == 0`!) across high-contrast silhouettes so
-    // 3/4 Unsampled Bayer pixels never hold stale history behind a moving backlit cloud gap!
-    let silhouetteSpan = clamp((hi.a - lo.a - 0.18) * 2.2, 0.0, 1.0);
+    let axisConsistent =
+      onAxis && validNeighbors >= 2u && (hiTc.a - loTc.a) < 0.25 &&
+      (abs(pastScaled.a - spColor.a) > 0.08 || motionPx > 1.2);
+    let silhouetteSpan = clamp((hiTc.a - loTc.a - 0.18) * 2.2, 0.0, 1.0);
     let screenPanKill = 1.0 - silhouetteSpan * smoothstep(0.20, 0.80, motionPx);
-    let farProtectGate = select(0.0, screenPanKill, paramSteady && !nearCloudCutIn && !axisConsistent);
-    let baseHorizonProtect = farProtectGate * smoothstep(12000.0, 26000.0, estD) * smoothstep(0.40, 0.85, total);
-    let rotEdgeProtect = farProtectGate
-      * smoothstep(5000.0, 14000.0, estD)
-      * (1.0 - smoothstep(0.15, 0.55, max(fgMotionPx, motionPx * 0.65)))
-      * smoothstep(0.55, 0.90, total);
-    let farHorizonProtect = max(baseHorizonProtect, 0.88 * rotEdgeProtect);
-    let span = max(hi - lo, vec4f(0.002));
-    let basePad = span * mix(0.22, 0.03, smoothstep(0.3, 3.5, motionPx));
-    let pad = select(
-      mix(basePad, span * 0.45 + abs(pastScaled) * 0.25, farHorizonProtect),
-      span * 0.08,
+    let farDistW = max(
+      smoothstep(12000.0, 26000.0, estD) * smoothstep(0.40, 0.85, total),
+      0.88 * smoothstep(5000.0, 14000.0, estD) * (1.0 - smoothstep(0.15, 0.55, max(fgMotionPx, motionPx * 0.65))) * smoothstep(0.55, 0.90, total)
+    );
+    let farProtect = select(0.0, screenPanKill * farDistW, paramSteady && !nearCloudCutIn && !axisConsistent);
+
+    let pastTc = lcToneCompress(pastScaled, tcK);
+    let spanTc = max(hiTc - loTc, vec4f(0.002));
+    let padScale = select(
+      mix(mix(0.20, 0.03, smoothstep(0.3, 3.5, motionPx)), 0.38, farProtect),
+      0.08,
       axisConsistent
     );
-    let clampedPast = clamp(pastScaled, max(vec4f(0.0), lo - pad), hi + pad);
-    let baseClampMix = smoothstep(0.32, 1.35, motionPx + deltaLen * 0.04);
-    let clampMix = select(baseClampMix * (1.0 - 0.72 * farHorizonProtect), 1.0, axisConsistent);
+    let rawPadTc = spanTc * padScale;
+    let padTc = vec4f(lcBoundTonePad(hiTc.rgb, rawPadTc.rgb), rawPadTc.a);
+    let clampedPastTc = clamp(
+      pastTc,
+      max(vec4f(0.0), loTc - padTc),
+      vec4f(hiTc.rgb + padTc.rgb, min(1.0, hiTc.a + padTc.a))
+    );
+    let clampedPast = lcToneDecompress(clampedPastTc, invTcK);
+    let clampMix = select(
+      smoothstep(0.32, 1.35, motionPx + deltaLen * 0.04) * (1.0 - 0.72 * farProtect),
+      1.0,
+      axisConsistent
+    );
     let recon = mix(pastScaled, clampedPast, clampMix);
-    // Under zero/low parallax slow camera rotations (`deltaLen < 1.5 m`, `motionPx < 1.2 px`), a partial
-    // bilinear weight `total in [0.15, 0.72]` across a foreground/background depth cliff is NOT disocclusion:
-    // `pastScaled = past / total` is already exact depth-matched history, so keep trust high instead of
-    // blending depth-contaminated `spColor` across overlapping clouds (`26_near_cloud` slow pan).
+
     let slowRotNoParallax =
       select(0.0, 1.0, paramSteady && !nearCloudCutIn) *
       (1.0 - smoothstep(0.4, 2.0, deltaLen)) *
@@ -643,7 +665,7 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
     let totalHi = mix(0.72, 0.24, slowRotNoParallax);
     let baseTrust = (1.0 - 0.35 * motion) * smoothstep(0.08, totalHi, total);
     let cliffTrust = mix(baseTrust, max(baseTrust, 0.96 * smoothstep(0.08, 0.22, total)), slowRotNoParallax);
-    let historyTrust = min(trustCap, mix(cliffTrust, max(cliffTrust, 0.92), farHorizonProtect));
+    let historyTrust = min(trustCap, mix(cliffTrust, max(cliffTrust, 0.92), farProtect));
     let outColor = mix(spColor, recon, historyTrust);
     let outD = select(pastD, mix(spDist, pastD, historyTrust), spDist > 0.0 && pastD > 0.0);
     if (outColor.a <= 0.0001 || outD <= 0.0) {
@@ -667,17 +689,13 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
   if (isCut) {
     return live;
   }
-  // Exact stationary-ray progressive Monte Carlo EMA (`0.06 * cur + 0.94 * hist`):
-  // when camera & wind are stationary (`camRotStaticCloud && paramSteady && deltaLen < 0.05`), every
-  // golden-ratio jitter phase traces the exact same 3D ray, so accumulating without depth/alpha
-  // rejection or 3x3 clamping converges thin overlapping twilight edges (`25_dawn`, `12_twilight`,
-  // `02b`, `13b`, `31_sunny`) to the unbiased true integral with zero 1-px stipple crust.
+  // Exact stationary-ray unbiased progressive Monte Carlo EMA (`0.06 * cur + 0.94 * hist`):
+  // keeps static views 100% free of Jensen darkening bias while converging thin twilight edges cleanly.
   let camRotStaticCloud =
     dot(lc.camForward.xyz, lc.prevForward.xyz) > 0.99999995 &&
     dot(lc.camRight.xyz, lc.prevRight.xyz) > 0.99999995;
-  if (camRotStaticCloud && paramSteady && deltaLen < 0.05 && trustCap > 0.95) {
-    let selfMetaC = textureLoad(lcHistoryCompleteTex, p, 0);
-    if (selfMetaC.r > 0.5) {
+  if (camRotStaticCloud && paramSteady && deltaLen < 0.05) {
+    if (textureLoad(lcHistoryCompleteTex, p, 0).r > 0.5) {
       let selfOldDC = textureLoad(lcHistoryDistTex, p, 0).r;
       let selfHistC = select(
         vec4f(0.0),
@@ -694,6 +712,8 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
       );
     }
   }
+  let dir = lcPixelDir(pos.xy);
+  let ray = lcViewRay(dir);
   if (ray.s0.y <= ray.s0.x) {
     return clear;
   }
@@ -702,21 +722,15 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
     return clear;
   }
   let prev = dir * d + delta;
-  let z = dot(prev, lc.prevForward.xyz);
-  if (z <= 0.0) {
+  let reproj = lcReprojectPrev(prev);
+  if (!reproj.valid) {
     return live;
   }
-  let ndc = vec2f(dot(prev, lc.prevRight.xyz), dot(prev, lc.prevUp.xyz))
-          / (z * vec2f(lc.prevRight.w, lc.prevUp.w));
-  let pixelRaw = (vec2f(0.5) + vec2f(0.5, -0.5) * ndc) * lc.viewport.xy;
+  let pixelRaw = reproj.px;
   let pixelMotion = length(pixelRaw - pos.xy);
   let parallaxMotionPx = deltaLen / max(1.0, d * lc.rayInfo.z);
   let staticW = (1.0 - smoothstep(0.04, 0.45, pixelMotion + parallaxMotionPx * 0.6)) * select(0.0, 1.0, paramSteady);
   let stride = select(1, 2, isQ1);
-  // Gate history decay on depth-projected parallax pixels (`parallaxMotionPx`) rather than raw world metres
-  // (`deltaLen`) so distant 15..180 km horizon clouds preserve full variance-clamped temporal AA during flight & pans!
-  // Never clamp out-of-frustum `pixelRaw < 0.5` onto border texels (`13b` left smear & Shot 3/4 border flashes):
-  // fade history weight smoothly across the 3.5-texel viewport margin into `lcFilterDisoccludedCloud`.
   let borderMargin = min(
     min(pixelRaw.x - 0.5, pixelRaw.y - 0.5),
     min(lc.viewport.x - 0.5 - pixelRaw.x, lc.viewport.y - 0.5 - pixelRaw.y)
@@ -738,13 +752,10 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
   let skyEdgeAgree = 1.0 - smoothstep(0.38, 0.78, now.a);
 
   // Depth-gated and completeness-gated bilinear history fetch.
-  // Confirmed clear-sky history texels (`oldD <= 0.0`) contribute zero radiance on translucent rims
-  // (`skyEdgeAgree`), eliminating 1-frame `Empty -> Cloud` pop-in on wispy perimeters.
   for (var i = 0; i < 4; i++) {
     let off = vec2i(i & 1, i >> 1);
     let q = clamp(corner + off, vec2i(0), size - vec2i(1));
-    let oldComplete = textureLoad(lcHistoryCompleteTex, q, 0).r;
-    if (oldComplete < 0.5) {
+    if (textureLoad(lcHistoryCompleteTex, q, 0).r < 0.5) {
       continue;
     }
     let bilinear = select(vec2f(1.0) - f, f, off == vec2i(1));
@@ -774,18 +785,18 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
   }
   past = vec4f(past.rgb * lc.rayInfo.w, past.a) / total;
 
-  // Depth-gated and completeness-gated 3x3 neighborhood variance clip (1.25 sigma).
-  // Stride 2 on Queue 1 tiles so all 8 neighbors lie on the active 2x2 Bayer lattice!
-  // Include confirmed `SampledEmpty` clear-sky neighbors (`vec4f(0.0)`) on translucent rims (`skyEdgeAgree`)
-  // so windy/moving cloud perimeters (`mf2_sunny28`) form a true `[0, hi]` edge variance box with full `countGate`!
-  var lo = now;
-  var hi = now;
-  var nbLo = vec4f(1e9);
-  var nbHi = vec4f(-1e9);
-  var nbCount = 0u;
-  var sum = vec4f(0.0);
-  var square = vec4f(0.0);
+  // Tone-Compressed 3x3 neighborhood variance clip in canonical [0, 1) space:
+  // bright backlit rims cannot explode sigma across adjacent dark clouds, eliminating linear-HDR
+  // ghosting and per-scene staticPad hacks while keeping VGPR footprint minimal.
+  let nowTc = lcToneCompress(now, tcK);
+  let pastTc = lcToneCompress(past, tcK);
+  var loTc = vec4f(1e9);
+  var hiTc = vec4f(-1e9);
+  var agreeNb = 0u;
+  var sumTc = vec4f(0.0);
+  var squareTc = vec4f(0.0);
   var count = 1.0;
+
   for (var y = -1; y <= 1; y++) {
     for (var x = -1; x <= 1; x++) {
       let q = p + vec2i(x * stride, y * stride);
@@ -798,13 +809,12 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
       }
       if (qMeta.b <= 0.50) {
         if (skyEdgeAgree > 0.0) {
-          let changeSky = -now;
-          lo = min(lo, vec4f(0.0));
-          nbLo = min(nbLo, vec4f(0.0));
-          nbHi = max(nbHi, vec4f(0.0));
-          nbCount += 1u;
-          sum += changeSky * skyEdgeAgree;
-          square += changeSky * changeSky * skyEdgeAgree;
+          let changeSky = -nowTc;
+          loTc = min(loTc, vec4f(0.0));
+          hiTc = max(hiTc, vec4f(0.0));
+          agreeNb += 1u;
+          sumTc += changeSky * skyEdgeAgree;
+          squareTc += changeSky * changeSky * skyEdgeAgree;
           count += skyEdgeAgree;
         }
         continue;
@@ -813,60 +823,74 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
       if (!lcInArc(otherD, seg)) {
         continue;
       }
-      let c = lcSanitizeCloud(textureLoad(lcMarchColorTex, q, 0));
-      nbLo = min(nbLo, c);
-      nbHi = max(nbHi, c);
-      nbCount += 1u;
-      let weight = lcAgreement(otherD, d, c.a, now.a, deltaLen);
+      let cTc = lcToneCompress(lcSanitizeCloud(textureLoad(lcMarchColorTex, q, 0)), tcK);
+      let weight = lcAgreement(otherD, d, cTc.a, nowTc.a, deltaLen);
       if (weight > 0.0) {
-        let change = c - now;
-        lo = min(lo, c);
-        hi = max(hi, c);
-        sum += change * weight;
-        square += change * change * weight;
+        let change = cTc - nowTc;
+        loTc = min(loTc, cTc);
+        hiTc = max(hiTc, cTc);
+        agreeNb += 1u;
+        sumTc += change * weight;
+        squareTc += change * change * weight;
         count += weight;
       }
     }
   }
-  // Suppress isolated 1-px salt-and-pepper step-jitter spikes & holes (`25_dawn`, `12_twilight`, `02b`,
-  // `13b_dusk`, `gap33_mov`): only activates when `now` sits strictly outside ALL 8 3x3 neighbors on
-  // RGB or alpha (real >= 2-px cloud silhouettes always have >= 2 agreeing neighbors -> zero edge blur).
-  var curSmooth = now;
-  if (nbCount >= 5u && pixelMotion < 4.5) {
-    let lowRgb = max(vec3f(0.0), nbLo.rgb * 0.88 - vec3f(0.004));
-    let hiRgb = nbHi.rgb * 1.14 + vec3f(0.010);
-    let lowA = max(0.0, nbLo.a - 0.08);
-    let hiA = min(1.0, nbHi.a + 0.08);
-    curSmooth = vec4f(
-      clamp(now.rgb, lowRgb, hiRgb),
-      clamp(now.a, lowA, hiA)
-    );
-    lo = min(curSmooth, nbLo);
-    hi = max(curSmooth, nbHi);
+
+  // Zero-extra-VGPR 1-px outlier guard reusing `loTc`/`hiTc` from agreeing same-layer neighbors.
+  var curTc = nowTc;
+  var curLin = now;
+  if (agreeNb >= 4u && pixelMotion < 4.5) {
+    let spikeLo = max(vec4f(0.0), loTc - vec4f(0.024, 0.024, 0.024, 0.08));
+    let spikeHi = vec4f(hiTc.rgb + lcBoundTonePad(hiTc.rgb, vec3f(0.032)), min(1.0, hiTc.a + 0.08));
+    curTc = clamp(nowTc, spikeLo, spikeHi);
+    if (any(curTc != nowTc)) {
+      curLin = lcToneDecompress(curTc, invTcK);
+    }
   }
-  let mean = sum / count;
-  let sigma = sqrt(max(vec4f(0.0), square / count - mean * mean));
-  let edgeRimW = (1.0 - smoothstep(0.24, 0.72, min(curSmooth.a, past.a))) * (1.0 - smoothstep(1.2, 4.5, pixelMotion));
-  let smoothMoveKeep = 0.74 * (1.0 - smoothstep(1.2, 4.2, pixelMotion)) * (1.0 - smoothstep(0.35, 1.8, parallaxMotionPx));
-  let effStatic = max(staticW, max(0.80 * edgeRimW, smoothMoveKeep * 0.65));
-  let staticPad = (abs(curSmooth) * 0.28 + vec4f(0.012, 0.012, 0.012, 0.14)) * effStatic;
-  let lower = max(vec4f(0.0), max(lo, curSmooth + mean - 1.25 * sigma) - staticPad);
-  let upper = min(hi, curSmooth + mean + 1.25 * sigma) + staticPad;
-  let clipped = clamp(past, lower, upper);
-  let mismatchDenom = max(0.015, length(curSmooth.rgb) + length(past.rgb) * 0.5);
-  let mismatch = length(past.rgb - curSmooth.rgb) / mismatchDenom + 2.0 * abs(past.a - curSmooth.a);
-  let countGate = mix(smoothstep(1.0, 5.0, count), 1.0, max(effStatic, smoothMoveKeep));
-  let mismatchLo = mix(0.06, 0.28, effStatic);
-  let mismatchHi = mix(0.24, 0.85, effStatic);
-  let mismatchW = max(max(0.58 * effStatic, smoothMoveKeep), 1.0 - smoothstep(mismatchLo, mismatchHi, mismatch));
-  let maxHistory = mix(mix(0.82, 0.89, effStatic), 0.94, staticW);
+  loTc = min(loTc, curTc);
+  hiTc = max(hiTc, curTc);
+
+  let meanTc = sumTc / count;
+  let muTc = nowTc + meanTc;
+  let sigmaTc = sqrt(max(vec4f(0.0), squareTc / count - meanTc * meanTc));
+  let edgeRimW = (1.0 - smoothstep(0.24, 0.72, min(curTc.a, pastTc.a))) * (1.0 - smoothstep(1.2, 4.5, pixelMotion));
+  let calmW = max(staticW, 0.75 * edgeRimW);
+  let gamma = mix(1.25, 1.85, calmW);
+  let padRgb = lcBoundTonePad(hiTc.rgb, vec3f(0.008 * calmW));
+  let padTc = vec4f(padRgb, 0.08 * calmW);
+  let lowerTc = max(vec4f(0.0), max(loTc, muTc - gamma * sigmaTc) - padTc);
+  let upperTc = vec4f(
+    min(hiTc.rgb, muTc.rgb + gamma * sigmaTc.rgb) + padTc.rgb,
+    min(1.0, min(hiTc.a, muTc.a + gamma * sigmaTc.a) + padTc.a)
+  );
+  let clippedTc = clamp(pastTc, lowerTc, upperTc);
+  let clipped = lcToneDecompress(clippedTc, invTcK);
+
+  // Dimensionless perceptual mismatch in canonical [0, 1) tone space.
+  let mismatchTc = length(pastTc.rgb - curTc.rgb) + 1.5 * abs(pastTc.a - curTc.a);
+  let lowParallaxW = (1.0 - smoothstep(1.2, 3.8, pixelMotion)) * (1.0 - smoothstep(0.35, 1.5, parallaxMotionPx));
+  let countGate = mix(smoothstep(1.0, 4.5, count), 1.0, max(calmW, 0.75 * lowParallaxW));
+  let mismatchLo = mix(0.12, 0.34, calmW);
+  let mismatchHi = mix(0.42, 0.88, calmW);
+  let mismatchW = 1.0 - smoothstep(mismatchLo, mismatchHi, mismatchTc);
+  let maxHistory = mix(mix(0.84, 0.89, calmW), 0.94, staticW);
   let history = min(
     trustCap,
     maxHistory * (1.0 - motion) * borderFade * smoothstep(0.12, 0.92, total)
       * countGate * mismatchW
   );
-  let baseNow = select(curSmooth, mix(lcFilterDisoccludedCloud(p, size, stride, curSmooth, d, seg), curSmooth, borderFade), isMovingView && borderFade < 0.99);
-  let result = mix(baseNow, clipped, history);
+
+  let baseNow = select(
+    curLin,
+    mix(lcFilterDisoccludedCloud(p, size, stride, curLin, d, seg), curLin, borderFade),
+    isMovingView && borderFade < 0.99
+  );
+  // Alpha-invariant Karis blend on moving frames: suppresses 1-frame bright rim fireflies without rim darkening.
+  let wCurK = (1.0 - history) / (1.0 + tcK * lcPeakRadiance(baseNow));
+  let wHistK = history / (1.0 + tcK * lcPeakRadiance(clipped));
+  let blendH = select(history, wHistK / max(wCurK + wHistK, 1e-6), isMovingView);
+  let result = mix(baseNow, clipped, blendH);
   let alpha = mix(result.a, now.a, smoothstep(0.96, 0.995, now.a));
   return LcResolveOut(
     lcSanitizeCloud(vec4f(result.rgb * (alpha / max(result.a, 1e-6)), alpha)),
