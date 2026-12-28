@@ -871,11 +871,19 @@ fn chEvalDensity(
   if (macroEnv < 0.999 && !isWave) {
     var edgeSrc = tauBase;
     if (chHasFlag(shell, CH_FLAG_BANK_FLOOR)) {
-      let zenSoftFloor = mix(1.0, 0.42, smoothstep(0.25, 0.80, viewMu));
-      let bankEdge = mzRemap(rawCh + (detFbm - 0.48) * 0.14 * detStr, shell.macroCtrl.y * (1.0 - macroEnv) * zenSoftFloor, 1.0);
-      edgeSrc = (bankEdge * bankEdge) * tauMax * layerGain;
+      let rawSupport = smoothstep(0.05, 0.24, rawCh);
+      let bankEdge = mzRemap(rawCh + (detFbm - 0.48) * 0.12 * detStr * rawSupport, shell.macroCtrl.y * (1.0 - macroEnv), 1.0);
+      edgeSrc = (bankEdge * bankEdge) * smoothstep(0.02, 0.14, rawCh) * tauMax * layerGain;
     }
     tauBase = chApplyPatchEnvelope3D(edgeSrc, macroEnv, normRef, detFbm);
+  }
+  // Overhead zenith mip-coherence gate (`16_zenith`): dissolves isolated 4-22 px detached specks
+  // around `altocumulusFrontal` borders regardless of `macroEnv` while keeping coherent banks crisp.
+  if (!isIce && chHasFlag(shell, CH_FLAG_BANK_FLOOR) && viewMu > 0.35 && tauBase > 0.0004) {
+    let blurTex = chSampleTex(texSlot, chMaybeRot45(uvSamp, rot45), chMaybeRot45(uvSampP, rot45), poleW, min(8.5, lod + 3.6));
+    let blurCh = chPickChannel(blurTex, shell.vertical.w);
+    let cohW = smoothstep(0.28, 0.54, blurCh);
+    tauBase *= mix(1.0, cohW * cohW, smoothstep(0.35, 0.68, viewMu));
   }
 
   if (includeMicro && !isLowTier && detVal > 0.01 && tauBase > 0.0004) {
@@ -897,7 +905,7 @@ fn chEvalDensity(
   // (`viewMu < 0.24` or `dist > 28..48 km`), eliminating `25_dawn` y=690..790 brick-red horizon stipple
   // speckles while keeping overhead & mid-elevation altocumulus cobblestone puffs crisp (-0.08 ms on horizon scenes!).
   let cobbleNyquist = smoothstep(0.16, 0.32, viewMu) * (1.0 - smoothstep(22000.0, 42000.0, dist)) * smoothstep(0.12, 0.48, macroEnv);
-  let fgMicroEff = fgMicroKeep * cobbleNyquist;
+  let fgMicroEff = fgMicroKeep * cobbleNyquist * smoothstep(0.014, 0.085, tauBase);
   if (!isIce && kernel == CH_KERNEL_VOLUME_BANK && includeMicro && !isLowTier && fgMicroEff > 0.04 && tauBase > 0.0004) {
     let uvIso = select(uv0, uv0P, poleW > 0.5);
     let nCell = max(18.0, floor((1.0 / max(1e-6, invPeriod)) / 1150.0 + 0.5));
@@ -2318,7 +2326,7 @@ fn chDiffuseSolarDisc(
   invStorageScale: f32,
   unoccludedSky: bool
 ) -> vec4f {
-  if (!unoccludedSky || lc.sunDirLux.w <= 0.0 || composed.a <= 0.0004) {
+  if (!unoccludedSky || lc.sunDirLux.w <= 0.0 || composed.a <= 0.032) {
     return composed;
   }
   let sunDir = lc.sunDirLux.xyz;
@@ -2333,9 +2341,10 @@ fn chDiffuseSolarDisc(
   let tau = -log(max(1e-4, 1.0 - min(a0, 0.9999)));
   let angleRad = sqrt(max(0.0, chordSq));
 
-  // Close even thin 0.06..0.65% cirrus gaps right across `rCore` (`> 2.5x` solar disc radius) so 2x2 bilinear
-  // & Catmull-Rom upsampling never leaks a 1-row (`y = 483`) analytical sun-disc sliver on `04_cloud_top`!
-  let discBlock = smoothstep(0.0004, 0.0065, a0);
+  // Physical optical-depth disc closure: translucent thin mist/cirrus (`a0 < 0.22`, `tau < 0.25`) transmits
+  // the solar disc continuously via `1 - a0` (preventing horizontal flat-top guillotine cuts across the sun
+  // in `13_incloud`), while optically thicker clouds (`0.22..0.68`) smoothly diffuse the disc into corona glare.
+  let discBlock = smoothstep(0.22, 0.68, a0);
   var outRgb = composed.rgb;
   var outA = a0;
 
@@ -2620,8 +2629,18 @@ fn cloudHighShellsMain(@builtin(global_invocation_id) gid: vec3u) {
 
   var composed = vec4f(0.0);
   var lowDone = !lowHasSignal;
+  // Smoothly taper distant background shell hits across the 0.22-deg Earth-horizon tangent margin so
+  // `hitsEarth` flipping true at `y = 1017` inside translucent foreground clouds (`13b_dusk`) never draws a 1-px line!
+  let rObsLimb = lc.planet.x + max(0.0, camH);
+  let horizMuLimb = -sqrt(max(0.0, max(0.0, camH) * (2.0 * lc.planet.x + max(0.0, camH)))) / rObsLimb;
+  let earthLimbFade = select(1.0, smoothstep(-0.0004, 0.0038, dot(dir, lc.localUp.xyz) - horizMuLimb), camH < ch.shellBounds.x);
   for (var k = 0u; k < hitCount; k++) {
-    let h = hits[k];
+    var h = hits[k];
+    if (earthLimbFade < 1.0 && h.dist > 45000.0) {
+      let fLimb = mix(1.0, earthLimbFade, smoothstep(45000.0, 85000.0, h.dist));
+      h.rad *= fLimb;
+      h.alpha *= fLimb;
+    }
     if (!lowDone && hasLowDepth && h.dist < lowDist) {
       composed = chBlendPremulOver(lowFrox, composed);
       lowDone = true;

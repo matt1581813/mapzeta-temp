@@ -82,7 +82,7 @@ fn lcClassifyCloudEdgeMotion(px: vec2u, pPos: vec2f, dir: vec3f, sun: vec3f, inS
   var bits = 0u;
   let camNearDeck = lc.camForward.w >= lc.cloudGeom.x - 160.0 && lc.camForward.w <= lc.cloudGeom.x + lc.cloudGeom.y + 160.0;
   let nearSubBaseCam = lc.camForward.w >= lc.cloudGeom.x - 160.0 && lc.camForward.w <= lc.cloudGeom.x + 25.0;
-  let minEdgeDist = select(select(380.0, 500.0, lcTier >= 2u), 2400.0, camNearDeck);
+  let minEdgeDist = select(120.0, select(500.0, 2400.0, camNearDeck), lcTier >= 2u);
   if (prevD > minEdgeDist || rotPrevD > minEdgeDist) {
     bits |= 16u;
   }
@@ -208,14 +208,12 @@ fn lcClassifyTilesMain(
         if (lcTier == 1u && ray.sky > 0.0 && ray.sky < 1.0) {
           localFlags |= 2u;
         }
-        // Ultra (lcTier == 1u) unconditionally assigns all active tiles to Queue 2 (1x1), so Q1 edge-motion
-        // history reads are dead work on Ultra.
-        if (lcTier >= 2u && !isCut) {
+        if (lcTier >= 1u && !isCut) {
           let prevMeta = textureLoad(prevCompleteTex, vec2i(bPx), 0);
           if (prevMeta.r < 0.5 && prevMeta.g > 0.001) {
             localFlags |= 8u;
-          } else if (lcTier == 2u) {
-            localFlags |= lcClassifyCloudEdgeMotion(bPx, pPos, dir, sun, inSizeI, 1.6);
+          } else if (lcTier <= 2u) {
+            localFlags |= lcClassifyCloudEdgeMotion(bPx, pPos, dir, sun, inSizeI, select(0.06, 1.6, lcTier == 2u));
           }
         }
       }
@@ -243,7 +241,13 @@ fn lcClassifyTilesMain(
         for (var i = 0; i < 4; i++) {
           completeMeta[i] = vec2f(cf, cutEnc);
         }
-        if (cMaxSkyM > 0.0 && farSurfM <= 3500.0) {
+        // Any elevated terrain (>= 16 m above WGS84 ellipsoid) whose unclipped lcViewRay enters the cloud
+        // shell (`cMaxSkyM > 0`) MUST mark bit 2u so a mixed ridge-crest tile promotes to Queue 2
+        // (`checkSceneDepth = true`) instead of running Queue 1 (`checkSceneDepth = false`) and punching
+        // a 2x2 Bayer cloud lattice straight through the distant mountain (`30_sunny_alpine_valley`).
+        // Interior 100%-solid terrain tiles have `flags & 1u == 0u` and still cull cleanly to Queue 0!
+        let farHitAltM = select(0.0, lcHeightAt(lcPixelDir(cPosIn) * farSurfM), cMaxSkyM > 0.0);
+        if (cMaxSkyM > 0.0 && (farSurfM <= 3500.0 || farHitAltM >= 16.0)) {
           localFlags |= 2u;
         }
       }
@@ -261,7 +265,7 @@ fn lcClassifyTilesMain(
           let depthCenter = cPosIn * select(vec2f(1.0), depthScale, decoupled);
           let nearSolidM = lcClassifySurfaceDist(depthCenter, blockMaxRd, depthVp);
           let nearSolidAltM = lcHeightAt(lcPixelDir(cPosIn) * nearSolidM);
-          mixedSilhouetteNeedsQ2 = !(nearSolidAltM < lc.cloudGeom.x - 24.0 && nearSolidM > 12000.0);
+          mixedSilhouetteNeedsQ2 = !(abs(nearSolidAltM) < 16.0 && nearSolidM > 12000.0);
         }
       }
       for (var dy = 0u; dy < 2u; dy++) {
@@ -352,11 +356,11 @@ fn lcClassifyTilesMain(
 
           // Promote tiles containing real foreground/terrain silhouettes OR mixed sky+globe horizon edges
           // to 1x1 Queue 2 (preventing Queue 1 checkSceneDepth=false mismatch on curved horizon rows
-          // and elevated >12 km terrain piercing the cloud layer).
+          // and elevated >16 m mountains at any distance from punching 2x2 Bayer lattices through ridges).
           let hitAltM = select(0.0, lcHeightAt(dir * surfaceDistM), clippedByScene);
-          let belowCloudBase = hitAltM < lc.cloudGeom.x - 24.0;
+          let isSeaLevelEllipsoid = abs(hitAltM) < 16.0 && hitAltM < lc.cloudGeom.x - 24.0;
           let isEllipsoidHorizon =
-            belowCloudBase &&
+            isSeaLevelEllipsoid &&
             ((clippedByScene && surfaceDistM > 12000.0) || (occludedInFront && surfaceDistM > 4000.0));
           if (isEllipsoidHorizon && !occludedInFront) {
             // Distant ellipsoid ocean/ground lies strictly below the cloud layer (lcViewRay already clips
@@ -383,12 +387,12 @@ fn lcClassifyTilesMain(
               if (lcTier == 1u && ray.sky > 0.0 && ray.sky < 1.0 && lc.camForward.w < lc.cloudGeom.x + lc.cloudGeom.y) {
                 localFlags |= 2u;
               }
-              if (lcTier >= 2u && !isCut && dx == bayer.x && dy == bayer.y) {
+              if (lcTier >= 1u && !isCut && dx == bayer.x && dy == bayer.y) {
                 let prevMeta = textureLoad(prevCompleteTex, vec2i(px), 0);
                 if (!clippedByScene && prevMeta.r < 0.5 && prevMeta.g > 0.001) {
                   localFlags |= 8u;
-                } else if (lcTier == 2u) {
-                  localFlags |= lcClassifyCloudEdgeMotion(px, pPos, dir, sun, inSizeI, 1.6);
+                } else if (lcTier <= 2u) {
+                  localFlags |= lcClassifyCloudEdgeMotion(px, pPos, dir, sun, inSizeI, select(0.06, 1.6, lcTier == 2u));
                 }
               }
             }
@@ -415,13 +419,14 @@ fn lcClassifyTilesMain(
     let camDeepInsideDeckQ = lc.camForward.w >= lc.cloudGeom.x + 30.0 && lc.camForward.w <= lc.cloudGeom.x + lc.cloudGeom.y + 60.0;
     let hasCloudSkyEdge = (flags & (16u | 32u)) == (16u | 32u);
     let closeOpening = lcTier == 1u && !camDeepInsideDeckQ && ((flags & (512u | 32u)) == (512u | 32u));
-    let movingSilhouette = (lcTier == 1u || lcTier == 2u) && !camInsideDeckQ && ((flags & 64u) != 0u) && hasCloudSkyEdge;
+    let movingSilhouette = ((lcTier == 1u) || (lcTier == 2u && !camInsideDeckQ)) && ((flags & 64u) != 0u) && hasCloudSkyEdge;
     if ((flags & 1u) == 0u || lc.cloudWeather.x <= 0.005) {
       q = 0u;
       nextHyst = 0u;
-    } else if (lcTier == 1u || (flags & (2u | 4u | 8u)) != 0u || isCut || movingSilhouette || closeOpening) {
-      // Ultra (`lcTier == 1u`) marches every active cloud-shell tile at full 1x1 native internal resolution
-      // (`q = 2u`), completely eliminating 2x2 Bayer quarter-rate checkerboard aliasing on distant horizon clouds!
+    } else if ((flags & (2u | 4u | 8u)) != 0u || isCut || movingSilhouette || closeOpening) {
+      // Promote only active disocclusions, terrain/horizon silhouettes, solar disc cone, cuts, and moving
+      // cloud-sky edges (~8-12% of active tiles) to 1x1 Queue 2; steady & interior tiles run 2x2 Bayer Queue 1
+      // landed strictly on native 2560x1440 pixel centers!
       q = 2u;
       let keepHyst = !isCut && ((flags & 2u) != 0u);
       nextHyst = select(0u, 1u, keepHyst);

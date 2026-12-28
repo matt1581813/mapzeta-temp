@@ -250,19 +250,26 @@ fn lcTraceCloudRay(
     // 4. Zero close-range jitter (< 1600 m, matching reference) & zero horizon-strip jitter.
     let rimScale = lcBuildRayRimScale(dir, sun);
     let aboveTopM = max(0.0, lc.camForward.w - (lc.cloudGeom.x + lc.cloudGeom.y));
-    let aerialPush = smoothstep(400.0, 2000.0, aboveTopM) * smoothstep(0.08, 0.20, radial);
+    // Lower Ultra radial gate (`0.025..0.11`) so 30..60 km oblique aerial puffs (`31_sunny_highalt_5500m`,
+    // elevation -4..-8 deg, radial = 0.07..0.14) retain 17.5 m vertical slab refinement instead of
+    // dropping into 200+ m far-shell steps and striping horizontally.
+    let aerialPush = smoothstep(400.0, 2000.0, aboveTopM) * smoothstep(select(0.025, 0.08, lcTier >= 2u), select(0.11, 0.20, lcTier >= 2u), radial);
     // Keep Ultra (`lcTier == 1u`) 100% uncompromised across horizontal cloud-sea tops (`04_cloud_top` at 2400 m);
     // only High/Med/Low (`lcTier >= 2u`) apply mid/far top-skim relaxation.
     let topSeaSkimW = select(0.0, smoothstep(10.0, 75.0, aboveTopM) * (1.0 - smoothstep(800.0, 2200.0, aboveTopM)), lcTier >= 2u);
     // Pure compile-time rotation-invariant radial shells (shared by shellJoinCap and inFarShell):
-    //   Ultra (1): alpha=0.0038, invLogStep=263.657, capShell=52000m, dsCap=190m (100% jitter-free spherical shells!)
+    //   Ultra (1): alpha=0.0046, invLogStep=217.891, capShell=66600m, dsCap=306m (tighter far-shell wisps!)
     //   High  (2): alpha=0.0104, invLogStep=96.6530, capShell=57828.9m, dsCap=601.4m
     //   Med/Lo(3): alpha=0.0115, invLogStep=87.4555, capShell=57391m, dsCap=660m
-    let farAlpha = select(0.0058, select(0.0104, 0.0115, lcTier == 3u), lcTier >= 2u);
-    let farLogStep = select(0.00578325, select(0.01034629, 0.01143438, lcTier == 3u), lcTier >= 2u);
-    let farInvLog = select(172.9132, select(96.6530, 87.4555, lcTier == 3u), lcTier >= 2u);
-    let farDsCap = select(385.0, select(620.0, 660.0, lcTier == 3u), lcTier >= 2u);
+    let farAlpha = select(0.0046, select(0.0104, 0.0115, lcTier == 3u), lcTier >= 2u);
+    let farLogStep = select(0.00458945, select(0.01034629, 0.01143438, lcTier == 3u), lcTier >= 2u);
+    let farInvLog = select(217.8910, select(96.6530, 87.4555, lcTier == 3u), lcTier >= 2u);
+    let farDsCap = select(306.0, select(620.0, 660.0, lcTier == 3u), lcTier >= 2u);
     let farCapShell = select(66600.0, select(57828.9, 57391.0, lcTier == 3u), lcTier >= 2u);
+    let camRotLocked =
+      dot(lc.camForward.xyz, lc.prevForward.xyz) > 0.99999995 &&
+      dot(lc.camRight.xyz, lc.prevRight.xyz) > 0.99999995;
+    let camStaticSteady = camRotLocked && dot(lc.prevCloudMotion.xyz, lc.prevCloudMotion.xyz) < 0.0025;
     let clipRelax = select(1.0, select(1.65, 2.95, lcTier >= 2u), clippedByScene && lcTier >= 1u);
     let tierStepNear = select(1.36, select(1.60, 1.66, lcTier == 3u), lcTier >= 2u) * clipRelax;
     let farPxMult = select(2.96, select(3.12, 3.56, lcTier == 3u), lcTier >= 2u) * clipRelax;
@@ -288,8 +295,10 @@ fn lcTraceCloudRay(
     let ultraTransStretch = select(2.15, 2.45, camInCloud);
     let highTransStretch = select(2.55, 3.18, camInCloud);
     let transStretchMax = select(ultraTransStretch, select(highTransStretch, 3.35, lcTier == 3u), lcTier >= 2u);
-    let heightCapM = select(36.0, select(46.0, 52.0, lcTier == 3u), lcTier >= 2u);
-    let heightCapFrac = select(0.036, select(0.046, 0.052, lcTier == 3u), lcTier >= 2u);
+    let ultraHeightCapM = mix(36.0, 17.5, aerialPush);
+    let ultraHeightCapFrac = mix(0.036, 0.018, aerialPush);
+    let heightCapM = select(ultraHeightCapM, select(46.0, 52.0, lcTier == 3u), lcTier >= 2u);
+    let heightCapFrac = select(ultraHeightCapFrac, select(0.046, 0.052, lcTier == 3u), lcTier >= 2u);
     let rCam = lc.planet.x + lc.camForward.w;
     let rCamSq = rCam * rCam;
     let dirUp = dot(dir, lc.localUp.xyz);
@@ -324,16 +333,13 @@ fn lcTraceCloudRay(
             emptyUntil = seg.y;
           } else {
             let skip2d = lcEmptyRun(dir * t, dir, velocity, seg.y - t);
-            // Keep `skip3dMinT` and `skip3dPull` 100% warp-uniform so 8x8 empty-sky workgroups stay in
-            // lockstep, while deterministic `skip3dMinT = 95 m` + `basePull3d = 185 m` on `seg.x < 1.0`
-            // skips open in-cloud pockets (`incloud_1450m_moving`) with ZERO blue-noise stipple!
-            let skip3dMinT = select(950.0, 95.0, seg.x < 1.0);
-            let basePull3d = select(220.0, 185.0, seg.x < 1.0);
+            // Provably conservative 3-level 3D Max-Mass Pyramid DDA skipping (`Mip 3 -> Mip 2 -> Mip 1`,
+            // covering Near +-8.1 km @ 64 m and Mid +-17.7 km @ 160 m across ALL runtime tiers `lcTier >= 1u`)
+            // with deterministic warp-uniform pullback so cloud boundaries enter marching smoothly with fresh stagger.
+            let skip3dMinT = select(280.0, 135.0, seg.x < 1.0);
+            let basePull3d = select(295.0, 115.0, seg.x < 1.0);
             var rawSkip3d = 0.0;
-            // Ultra (`lcTier == 1u`) relies strictly on provably conservative interval-arithmetic 2D `lcEmptyRun`
-            // (`lcConservativeBounds`), never single-point `gen.source.g` `lcEmptyRun3D` (which culled grazing
-            // cloud-sea crowns in `04_cloud_top` and carved 3D voxel-step contours inside `13b_dusk_incloud`).
-            if (lcTier >= 2u && t >= skip3dMinT && horizDist < 6200.0 && seg.y - t > skip2d + basePull3d) {
+            if (lcTier >= 1u && t >= skip3dMinT && horizDist < 33200.0 && seg.y - t > skip2d + basePull3d) {
               rawSkip3d = lcEmptyRun3D(dir * t, dir, velocity, seg.y - t);
             }
             let skip3d = max(0.0, rawSkip3d - basePull3d);
@@ -346,9 +352,8 @@ fn lcTraceCloudRay(
               t = end;
               continue;
             }
-            // Match non-empty backoff to cascade cell pitch (105 m Near, 340 m Far, 1450 m SuperFar) so
-            // occupied cells never re-probe `lcEmptyRun` multiple times inside the same cell!
-            emptyUntil = t + select(105.0, select(340.0, 1450.0, horizDist > 41500.0), t > 6500.0);
+            // Match non-empty backoff to 3D Mip-1 / 2D cascade cell pitch so occupied cells never thrash.
+            emptyUntil = t + select(140.0, select(340.0, 1450.0, horizDist > 41500.0), t > 9800.0);
           }
         }
 
@@ -378,18 +383,28 @@ fn lcTraceCloudRay(
           ds = end - t;
           nominal = select(farDsCap, t * farAlpha, t < farCapShell);
           count = 1;
-          useTemporalRot = false;
-          // Static spatial Void-and-Cluster blue-noise phase offset breaks 15..48 km horizontal venetian-blind
-          // step bands (`23b`) and aerial oblique comb edges (`15_highalt`) with zero temporal rotation flicker,
-          // tapering smoothly to 0 beyond 48 km on Ultra so distant horizon slivers stay rotation-invariant.
+          // Temporally rotate blue-noise step phases on stationary Ultra views (`camStaticSteady`) so
+          // 15..58 km twilight/dawn cloud rims (`25_dawn`, `12_twilight`, `02b`) integrate to smooth
+          // stipple-free silhouettes over TSR instead of freezing 1-sample spatial blue noise forever,
+          // while keeping all moving/panning/windy views 100% deterministic (zero pan pulsing).
+          useTemporalRot = !clippedByScene && !isLimbRay && lcTier == 1u && camStaticSteady;
           if (lcTier >= 1u && !isLimbRay) {
-            let ultraShellJit = mix(0.42, 0.52, aerialPush) * (1.0 - smoothstep(34000.0, 58000.0, t));
+            let ultraShellJit = mix(0.36, 0.46, aerialPush) * (1.0 - smoothstep(34000.0, 58000.0, t));
             let highShellJit = mix(0.65, 0.22, aerialPush) * (1.0 - smoothstep(45000.0, 92000.0, t));
             jitterAmp = select(ultraShellJit, highShellJit, lcTier >= 2u);
           }
         } else {
           let shellJoinCap = min(farDsCap, farShellStart * farAlpha);
-          let pxM = t * pixelPitch;
+          // Decouple physical Z-axis raymarch step length (`stepPitch`) from native 1440p/4K XY detail
+          // filter resolution (`pixelPitch`): keeps Z step counts resolution-independent on native 1440p Ultra
+          // while `lcFootprint(s * pixelPitch, nominal)` resolves full native 2560x1440 lateral sharpness!
+          let ultraSkinPitch = mix(0.00172, 0.00110, smoothstep(0.35, 0.88, trans));
+          let stepPitch = select(
+            pixelPitch,
+            max(pixelPitch, ultraSkinPitch * max(0.25, dot(dir, lc.camForward.xyz))),
+            lcTier == 1u
+          );
+          let pxM = t * stepPitch;
           let inCloudCam = seg.x < 1.0 && lcTier >= 1u;
           // Separate true in-cloud interior (`seg.x < 1 m`) from near-base exterior views (`26_near_cloud`,
           // `seg.x ~ 20..560 m`): keep close in-cloud steps (`t < 420 m`) super-fine (`4.5..12.8 m` on Ultra)
@@ -433,15 +448,21 @@ fn lcTraceCloudRay(
           let rawFarStep = min(min((farPxMult * midSlopeScale) * pxM * horizonRelax, frequencyCap), shellJoinCap);
           let backlitLipStepCap = 16.0 + 0.85 * pxM;
           let farStep = mix(rawFarStep, min(rawFarStep, backlitLipStepCap), lowSunFringeGuard);
-          let baseNearLo = select(4.0, 5.2, lcTier >= 2u);
-          let baseNearHi = select(7.4, 9.2, lcTier >= 2u);
-          let nearBaseTargetLo = select(6.8, 9.4, lcTier >= 2u);
-          let nearBaseTargetHi = select(12.5, 16.8, lcTier >= 2u);
-          let inCloudTargetLo = select(7.4, 12.6, lcTier >= 2u);
-          let inCloudTargetHi = select(13.8, 22.5, lcTier >= 2u);
-          let nearLo = mix(mix(baseNearLo, nearBaseTargetLo, nearBaseW), mix(select(4.8, 5.6, lcTier >= 2u), inCloudTargetLo, inCloudFarW), inCloudW);
-          let nearHi = mix(mix(baseNearHi, nearBaseTargetHi, nearBaseW), mix(select(8.8, 10.2, lcTier >= 2u), inCloudTargetHi, inCloudFarW), inCloudW);
-          let nearStep = mix(nearLo, nearHi, smoothstep(120.0, 1400.0, t)) * quality;
+          let baseNearLo = select(3.6, 5.2, lcTier >= 2u);
+          let baseNearHi = select(7.2, 9.2, lcTier >= 2u);
+          let nearBaseTargetLo = select(6.2, 9.4, lcTier >= 2u);
+          let nearBaseTargetHi = select(12.2, 16.8, lcTier >= 2u);
+          // Logarithmic near-camera micro-stepping (`2.0 m -> 6.0 m -> 12.8 m`) inside cloud decks (`inCloudCam`)
+          // eliminates close-up Z-undersampling & curved slicing ribs (`19_noon`, Act 5 `f_0540`).
+          let logInCloudNear = mix(select(2.0, 4.8, lcTier >= 2u), select(6.0, 8.8, lcTier >= 2u), smoothstep(0.0, 185.0, t));
+          let inCloudTargetHi = select(12.8, 22.5, lcTier >= 2u);
+          let inCloudStep = mix(logInCloudNear, inCloudTargetHi, smoothstep(185.0, 1400.0, t));
+          let extNearStep = mix(
+            mix(baseNearLo, nearBaseTargetLo, nearBaseW),
+            mix(baseNearHi, nearBaseTargetHi, nearBaseW),
+            smoothstep(120.0, 1400.0, t)
+          );
+          let nearStep = mix(extNearStep, inCloudStep, inCloudW) * quality;
           let entrySpan = select(72.0, 68.0, lcTier >= 2u);
           // Smooth C1 ramp on `entryEmptyDamp` (replaces hard `t > 60.0` boolean that caused the horizontal
           // step at `y = 979` in `26_near_cloud` where `seg.x` crossed 60 m!).
@@ -457,18 +478,21 @@ fn lcTraceCloudRay(
           let joinBlend = smoothstep(farShellStart - 4500.0, farShellStart, t);
           nominal = mix(rawNominal, min(rawNominal, shellJoinCap), joinBlend);
 
-          let countCutM = select(13000.0, 18000.0, lcTier >= 2u);
-          let closeSkin2 = !inCloudCam && (t < 260.0 || (lowSunFringeGuard > 0.35 && trans > 0.45));
+          let countCutM = select(mix(13000.0, 32000.0, aerialPush), 18000.0, lcTier >= 2u);
+          let closeSkin2 = !inCloudCam && (t < 260.0 || (lcTier == 1u && trans > 0.52) || (lowSunFringeGuard > 0.35 && trans > 0.45));
           let baseGroupCount = select(4, 2, closeSkin2);
           count = select(baseGroupCount, 1, t >= countCutM);
-          // Restrict temporal raymarch phase rotation strictly to in-cloud interior cameras (`inCloudCam`,
-          // where ds ~ 10 m); exterior views stay temporally deterministic so camera pans across 8..180 km
-          // distant clouds never see 4-frame step-phase pulsing when motion reduces temporal history weight!
-          useTemporalRot = !clippedByScene && !isLimbRay && inCloudCam && t > 220.0;
+          // Enable temporal golden-ratio blue-noise phase rotation on in-cloud interior cameras (`inCloudCam`)
+          // and steady stationary Ultra views (`camStaticSteady`, covering 0..58 km twilight/dawn cloud edges
+          // in `25_dawn`, `12_twilight`, `02b`), while keeping rotating/panning/windy views deterministic.
+          useTemporalRot = !clippedByScene && !isLimbRay && (inCloudCam || (lcTier == 1u && camStaticSteady));
           if (staggerNext) {
             staggerNext = false;
-            if (count >= 4 && !isLimbRay) {
-              if (index == 0 && (t >= 1650.0 || seg.x >= 1650.0 || (inCloudCam && t > 220.0))) {
+            if (count >= 2 && !isLimbRay) {
+              // Enable Void-and-Cluster blue-noise group stagger right from `t >= 10 m` (removing the old
+              // `t >= 1650 || seg.x >= 1650` lockstep gate that created 15-20 concentric onion-skin step rings
+              // on `19_noon`, `29_sunny`, `30_sunny`, and Video Act 5 `f_0540`!).
+              if (index == 0 && (t >= 10.0 || seg.x >= 10.0 || inCloudCam)) {
                 let rot = select(0.0, tCycleRot, useTemporalRot);
                 let staggerFade = select(1.0 - smoothstep(36000.0, 58000.0, t), 1.0, lcTier >= 2u || inCloudCam);
                 let staggerRand = fract(bn.g * staggerFade + rot);
@@ -489,7 +513,7 @@ fn lcTraceCloudRay(
           ds = (end - t) / f32(count);
           let ultraFarJit = mix(
             1.0 - smoothstep(28000.0, 52000.0, t),
-            1.0 - smoothstep(36000.0, 64000.0, t),
+            1.0 - smoothstep(56000.0, 88000.0, t),
             aerialPush
           );
           let farJitterFade = select(
@@ -497,11 +521,11 @@ fn lcTraceCloudRay(
             mix(mix(0.58, 1.0, 1.0 - smoothstep(13000.0, 17000.0, t)), 1.0, aerialPush),
             lcTier >= 2u
           );
-          let jitStart = select(850.0, 2400.0, lcTier >= 2u);
-          let jitEnd = select(2600.0, 6000.0, lcTier >= 2u);
-          let fringeJitCalm = 1.0 - 0.16 * lowSunFringeGuard;
-          let extJitterRamp = select(0.42, 0.44, lcTier >= 2u) * smoothstep(jitStart, jitEnd, t) * fringeJitCalm;
-          let inCloudJit = mix(0.06, 0.13, smoothstep(240.0, 1350.0, t));
+          let jitStart = select(12.0, 2400.0, lcTier >= 2u);
+          let jitEnd = select(165.0, 6000.0, lcTier >= 2u);
+          let fringeJitCalm = 1.0 - 0.22 * lowSunFringeGuard;
+          let extJitterRamp = select(0.62, 0.44, lcTier >= 2u) * smoothstep(jitStart, jitEnd, t) * fringeJitCalm;
+          let inCloudJit = mix(0.68, 0.82, smoothstep(18.0, 360.0, t));
           jitterAmp = mix(extJitterRamp, inCloudJit, inCloudW) * farJitterFade;
           if (isLimbRay) {
             jitterAmp = 0.0;
@@ -510,27 +534,31 @@ fn lcTraceCloudRay(
 
         let firstIdx = index;
         index += count;
-        let phaseBase = fract(bn.r + select(0.0, tCycleRot, useTemporalRot));
-        let groupPhase = fract(phaseBase + 0.754877666 * f32(firstIdx / 4));
-        let groupShift = (groupPhase - 0.5) * jitterAmp;
+        let phaseBase2 = fract(bn.rb + vec2f(select(0.0, tCycleRot, useTemporalRot)));
+        let groupPhase2 = fract(phaseBase2 + vec2f(0.754877666, 0.569840291) * f32(firstIdx / 4));
+        let offsets2 = (groupPhase2 - vec2f(0.5)) * jitterAmp;
+        let groupShifts = vec4f(offsets2.x, -offsets2.x, offsets2.y, -offsets2.y);
 
-        // Zero-overshoot probe-and-rewind 2x empty-air cruise + pure 1x cloud integrator:
+        // Zero-overshoot probe-and-rewind 2x empty-air cruise (High/Med/Low only; Ultra uses exact 1x inside
+        // 3D-pyramid-occupied macro cells so thin 1-step outer wisps never drop out):
         var groupWeight = 0.0;
         var moment = 0.0;
         var meanRho = 0.0;
+        var meanHCol = 0.0;
         var anyNearSurface = false;
         let transEntry = trans;
         let strideLim = select(select(12.0, 24.0, lcTier >= 2u), select(9.0, 24.0, camInCloud), mu > 0.56);
         let highNoonDeck = dot(lc.localUp.xyz, sun) > 0.65 && lc.cloudWeather.x > 0.42;
         let allowMidStride2 = camInCloud || t < 1350.0 || (!highNoonDeck && lc.cloudWeather.x < 0.75);
-        let canStride2 = !inFarShell && !isLimbRay && allowMidStride2 && ds < strideLim;
+        let canStride2 = lcTier >= 2u && !inFarShell && !isLimbRay && allowMidStride2 && ds < strideLim;
         var j = 0;
 
         while (j < count) {
           let stepSamples = select(1, 2, emptyMode > 0u && canStride2 && (j + 1) < count);
           let jIdx = j + stepSamples - 1;
-          let sNear = t + ds * (f32(jIdx) + 0.5 + groupShift);
-          let sFar = clamp(end - 0.5 * nominal + groupShift * ds, t + 0.05 * ds, end - 0.05 * ds);
+          let stepShift = groupShifts[(firstIdx + jIdx) & 3];
+          let sNear = t + ds * (f32(jIdx) + 0.5 + stepShift);
+          let sFar = clamp(end - 0.5 * nominal + offsets2.x * ds, t + 0.05 * ds, end - 0.05 * ds);
           let s = select(sNear, sFar, inFarShell && lcTier == 1u);
           let rawFiltered = lcFootprint(s * pixelPitch, nominal);
           let filtered = max(rawFiltered, select(0.0, 0.55 * (1.0 - smoothstep(12.0, 55.0, s)), seg.x < 1.0 && s < 55.0));
@@ -542,12 +570,14 @@ fn lcTraceCloudRay(
             LC_REF_BASE + (altSample - lc.cloudGeom.x) * invScale,
             lc.cloudAnchor.y + s * velocity.y * invScale
           );
-          let m = lcEvalMacroFieldMarch(
+          let m = lcEvalMacroFieldFast(
+            dir * s,
             pRef,
             hSample,
             filtered,
             select(-0.17, -0.195, stepSamples > 1),
-            stepSamples == 1
+            stepSamples == 1,
+            stepSamples == 1 && trans > 0.14
           );
           /* CLOUD_DIAG_STEP */
           if (j == 0 && !inFarShell && emptyMode > 0u && t > 8000.0 && m.mass <= -0.99 && dirUp > 0.03) {
@@ -594,6 +624,7 @@ fn lcTraceCloudRay(
               groupWeight += w;
               moment += w * sEff;
               meanRho += w * rho;
+              meanHCol += w * m.hCol;
               trans = after;
               if (afterRaw <= transExit) {
                 break;
@@ -609,10 +640,11 @@ fn lcTraceCloudRay(
           emptyMode = 0u;
           let s = moment / groupWeight;
           let stepRho = meanRho / groupWeight;
+          let stepHCol = clamp(meanHCol / groupWeight, 0.0, 1.0);
           let sRad = clamp(s, max(seg.x, t), end);
           let filtered = lcFootprint(sRad * pixelPitch, nominal);
           let transMid = 0.5 * (transEntry + trans);
-          let light = lcRadianceFast(dir * sRad, stepRho, filtered, -dir, sun, phases, extinction, transMid, sRad, rimScale, litGroups);
+          let light = lcRadianceFast(dir * sRad, stepRho, stepHCol, filtered, -dir, sun, phases, extinction, transMid, sRad, rimScale, litGroups);
           // Only advance litGroups on substantial optical contribution (`>= 0.03`) so sub-1% wispy entries
           // never cause adjacent blue-noise pixels to cross hero-relief thresholds out of phase (`13_dusk_incloud`).
           if (groupWeight >= 0.03) {

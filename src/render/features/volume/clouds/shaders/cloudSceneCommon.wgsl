@@ -45,8 +45,9 @@ struct CloudSceneUniforms {
   fieldShift: vec4f,       // xy = (currentWorldAnchor - frontWorldAnchor) m, zw = nearFadeStart/End (m)
   fieldFarBounds: vec4f,   // xy = farFadeStart/End (m), zw = frontNearOrigin (grid texels)
   fieldFarOrigin: vec4f,   // xy = frontFarOrigin (grid texels), zw = outputW, outputH
-  highShellBounds: vec4f,  // x = minActiveShellBotM, y = maxActiveShellTopM, z = highActiveFlag (1/0), w = lowLayerEnabled (1/0)
-  fieldSuperFarOrigin: vec4f, // xy = frontSuperFarOrigin (grid texels, +-130 km), zw = reserved
+  highShellBounds: vec4f,     // x = minActiveShellBotM, y = maxActiveShellTopM, z = highActiveFlag (1/0), w = lowLayerEnabled (1/0)
+  fieldSuperFarOrigin: vec4f, // xy = frontSuperFarOrigin (grid texels, +-130 km), z = macroNearEnd (m), w = macroMidEnd (m)
+  fieldMacroOrigin: vec4f,    // xy = frontMacroNearOrigin (256 grid), zw = frontMacroMidOrigin (256 grid)
 };
 
 @group(0) @binding(0) var<uniform> lc: LocalCloudUniforms;
@@ -80,6 +81,9 @@ fn lcActiveFieldShift() -> vec2f { return lcScene.fieldShift.xy; }
 fn lcActiveNearOrigin() -> vec2f { return lcScene.fieldFarBounds.zw; }
 fn lcActiveFarOrigin() -> vec2f { return lcScene.fieldFarOrigin.xy; }
 fn lcActiveSuperFarOrigin() -> vec2f { return lcScene.fieldSuperFarOrigin.xy; }
+fn lcActiveMacroBounds() -> vec2f { return lcScene.fieldSuperFarOrigin.zw; }
+fn lcActiveMacroNearOrigin() -> vec2f { return lcScene.fieldMacroOrigin.xy; }
+fn lcActiveMacroMidOrigin() -> vec2f { return lcScene.fieldMacroOrigin.zw; }
 fn lcActiveNearFade() -> vec2f { return lcScene.fieldShift.zw; }
 fn lcActiveFarFade() -> vec2f { return lcScene.fieldFarBounds.xy; }
 

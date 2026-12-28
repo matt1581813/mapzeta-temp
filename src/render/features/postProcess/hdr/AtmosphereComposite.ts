@@ -414,6 +414,23 @@ export class AtmosphereComposite {
             '/* ATM_VOLUMETRIC_FROXEL_APPLY */',
             `  {
     var vfDist = select(vfSampleParams.depthRange.y, surfDistM, validSurface);
+    if (validSurface && surfDistM > 6500.0 && uv.y > 0.40) {
+      let surfScaledEllip = surfPosW * atmosphere.mapScale.xyz;
+      let surfAltEllip = atm_height(atmosphere.observer.xyz, atmosphere.observer.w, surfScaledEllip);
+      let ellipOceanW = 1.0 - smoothstep(0.0025, 0.010, abs(surfAltEllip));
+      if (ellipOceanW > 0.01) {
+        if (!hasViewRay) {
+          viewRay = atm_pixelRay(uv);
+          hasViewRay = true;
+        }
+        let vfSegO = atm_segment(viewRay);
+        let trueEllipM = select(vfSampleParams.depthRange.y, max(surfDistM, vfSegO.end * 1000.0), vfSegO.ground);
+        // Replace polygonized GlobeSurface triangle-chord surfDistM (~16 km near horizon) with exact curved
+        // WGS84 sphere ray distance (59.7 km -> depthRange.y at horizon tangent) so crepuscular Tyndall shafts
+        // (23a, Video Act 1) transition continuously across the geometric sea horizon (y ~ 1078) with zero cliff!
+        vfDist = min(mix(vfDist, trueEllipM, ellipOceanW * smoothstep(6500.0, 14000.0, surfDistM)), vfSampleParams.depthRange.y);
+      }
+    }
     if (!validSurface && uv.y > 0.42) {
       if (!hasViewRay) {
         viewRay = atm_pixelRay(uv);
@@ -466,24 +483,51 @@ export class AtmosphereComposite {
     }
     let vfExposed = vf.rgb * vfSampleParams.scaleCtrl.x * atmosphere.displayOptions.w;
     combined = max(combined * vf.a + vfExposed, vec3f(0.0));
-    // Grazing sea-horizon atmospheric lip blend for crepuscular Tyndall shafts (23a & Video Act 1):
-    // softens the 1-px geometric sea-horizon beam termination across ~8-12 px without painting bright vertical blocks across the ocean.
-    if (validSurface && atmosphere.displayOptions.y > 0.5) {
-      let surfScaledF = surfPosW * atmosphere.mapScale.xyz;
-      let surfAltF = atm_height(atmosphere.observer.xyz, atmosphere.observer.w, surfScaledF);
-      if (abs(surfAltF) < 0.010) {
-        let surfDirF = surfScaledF / max(length(surfScaledF), 1.0e-6);
+    // Grazing sea-horizon Fresnel reflection & atmospheric shaft continuity for crepuscular Tyndall rays
+    // (23a & Video Act 1): at grazing incidence (depF in [0..0.048], ~87.3..90 deg), water Schlick Fresnel
+    // reflects the modulated crepuscular sky shafts just above the horizon, eliminating the 4.74x horizontal
+    // cutoff across y = 1073 while remaining a strict no-op when tyndall=off (vfHorizExp ~= vfExposed).
+    if (atmosphere.displayOptions.y > 0.5 && uv.y > 0.42) {
+      var isOceanLip = false;
+      var lipDir = vec3f(0.0);
+      if (validSurface) {
+        let surfScaledF = surfPosW * atmosphere.mapScale.xyz;
+        let surfAltF = atm_height(atmosphere.observer.xyz, atmosphere.observer.w, surfScaledF);
+        if (abs(surfAltF) < 0.010) {
+          isOceanLip = true;
+          lipDir = surfScaledF / max(length(surfScaledF), 1.0e-6);
+        }
+      } else {
+        if (!hasViewRay) {
+          viewRay = atm_pixelRay(uv);
+          hasViewRay = true;
+        }
+        if (dot(viewRay.origin, viewRay.direction) < 0.0 && atm_segment(viewRay).ground) {
+          isOceanLip = true;
+          lipDir = viewRay.direction;
+        }
+      }
+      if (isOceanLip) {
         let rObsF = atmosphere.radii.x + atmosphere.observer.w;
         let horizF = -sqrt(max(0.0, atmosphere.observer.w * (2.0 * atmosphere.radii.x + atmosphere.observer.w))) / rObsF;
-        let depF = max(0.0, horizF - dot(surfDirF, atmosphere.localUp.xyz));
-        if (depF < 0.012) {
-          let reflUvYF = clamp(uv.y - depF * 1.05 - 0.0025, 0.002, 0.998);
-          let vfHoriz = 0.5 * (
-            mzSampleVolumetricFroxel(vfIntegratedTex, vfLinearSampler, vfSampleParams, vec2f(clamp(uv.x - 0.006, 0.002, 0.998), reflUvYF), vfSampleParams.depthRange.y) +
-            mzSampleVolumetricFroxel(vfIntegratedTex, vfLinearSampler, vfSampleParams, vec2f(clamp(uv.x + 0.006, 0.002, 0.998), reflUvYF), vfSampleParams.depthRange.y)
+        let depF = max(0.0, horizF - dot(lipDir, atmosphere.localUp.xyz));
+        if (depF < 0.105) {
+          // Physical water-plane mirror reflection of crepuscular sky shafts across the sea horizon:
+          // a grazing ray depressed by depF below the horizon reflects upward to +depF above the horizon
+          // at the same azimuth (uv.x), broadened horizontally by wind-ruffled wave roughness (blurX),
+          // with smooth exponential Fresnel attenuation (zero hard bottom edge!).
+          let tanHalfFovY = max(0.10, abs(atmosphere.inverseProjection[1][1]));
+          let horizDyUv = depF * (0.5 / tanHalfFovY);
+          let reflUvYF = clamp(uv.y - horizDyUv * 1.95 - 0.003, 0.002, 0.998);
+          let blurX = 0.006 + depF * 0.42;
+          let vfHoriz = 0.25 * (
+            mzSampleVolumetricFroxel(vfIntegratedTex, vfLinearSampler, vfSampleParams, vec2f(clamp(uv.x - blurX, 0.002, 0.998), reflUvYF), vfSampleParams.depthRange.y) +
+            mzSampleVolumetricFroxel(vfIntegratedTex, vfLinearSampler, vfSampleParams, vec2f(clamp(uv.x + blurX, 0.002, 0.998), reflUvYF), vfSampleParams.depthRange.y) +
+            mzSampleVolumetricFroxel(vfIntegratedTex, vfLinearSampler, vfSampleParams, vec2f(clamp(uv.x - blurX * 0.45, 0.002, 0.998), reflUvYF), vfSampleParams.depthRange.y) +
+            mzSampleVolumetricFroxel(vfIntegratedTex, vfLinearSampler, vfSampleParams, vec2f(clamp(uv.x + blurX * 0.45, 0.002, 0.998), reflUvYF), vfSampleParams.depthRange.y)
           );
           let vfHorizExp = max(vfHoriz.rgb * vfSampleParams.scaleCtrl.x * atmosphere.displayOptions.w, vec3f(0.0));
-          let seaShaftW = 0.055 * exp(-depF * 280.0) * (1.0 - smoothstep(0.007, 0.012, depF));
+          let seaShaftW = 0.22 * exp(-depF * 48.0) * (1.0 - smoothstep(0.075, 0.105, depF));
           combined += max(vec3f(0.0), (vfHorizExp - vfExposed) * seaShaftW);
         }
       }

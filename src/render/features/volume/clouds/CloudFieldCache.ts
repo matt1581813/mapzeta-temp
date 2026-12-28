@@ -11,6 +11,10 @@ const LAB_GRID_SIZE = 256;
 const LAB_NEAR_SLICES = 32;
 const LAB_FAR_SLICES = 24;
 const LAB_SLICES = LAB_NEAR_SLICES + LAB_FAR_SLICES;
+const MACRO_GRID_SIZE = 256;
+const MACRO_SLICES_PER_CASCADE = 32;
+const MACRO_TOTAL_SLICES = MACRO_SLICES_PER_CASCADE * 2;
+const MACRO_MIP_LEVELS = 4;
 const MAX_DRIFT_BEFORE_BURST_METRES = 4500;
 const FIELD_REFRESH_DRIFT_METRES = 250;
 const FIELD_REFRESH_WIND_METRES = 12;
@@ -117,10 +121,16 @@ export interface CloudFieldGenerationMeta {
   readonly farOriginY: number;
   readonly superFarOriginX: number;
   readonly superFarOriginY: number;
+  readonly macroNearOriginX: number;
+  readonly macroNearOriginY: number;
+  readonly macroMidOriginX: number;
+  readonly macroMidOriginY: number;
   readonly gridSize: number;
   readonly nearPitch: number;
   readonly farPitch: number;
   readonly superFarPitch: number;
+  readonly macroNearPitch: number;
+  readonly macroMidPitch: number;
   readonly generationSerial: number;
 }
 
@@ -138,6 +148,7 @@ export interface CloudFieldGenerationViews {
   readonly lighting: GPUTextureView;
   readonly source: GPUTextureView;
   readonly orders: GPUTextureView;
+  readonly macroField: GPUTextureView;
 }
 
 /**
@@ -153,10 +164,14 @@ export interface ManagedCloudFieldCache {
   readonly frontMeta: CloudFieldGenerationMeta;
   /** True when this frame actually staged a burst or time-sliced cache update pass. */
   readonly hasWork: boolean;
+  /** True when Mip 1..3 of `macroField` must be reduced in a separate compute pass after `encode()`. */
+  readonly hasPyramidWork: boolean;
   /** Prepare build slice or burst snapshot before encoding; never mutates committed front state. */
   captureFrame(input: CloudFieldFrameCapture): void;
   /** Encode either the current time-slice or a 1-frame burst rebuild into the active compute pass. */
   encode(pass: GPUComputePassEncoder): void;
+  /** Encode single-dispatch 3-level 3D Max-Mass Pyramid build in its own disjoint-subresource compute pass. */
+  encodePyramid(pass: GPUComputePassEncoder): void;
   /** Advance slice cursor or atomically publish completed back generation strictly on accepted submit. */
   settleFrame(accepted: boolean): void;
   /** Force next frame to run a full burst rebuild (e.g. teleport, content edit, solar/lunar handover). */
@@ -174,6 +189,9 @@ function buildGenerationMeta(
   const farPitch = 84000 / gridSize;
   const superFarPitch = 260000 / gridSize;
   const half = 0.5 * (gridSize - 1);
+  const macroNearPitch = 20480 / MACRO_GRID_SIZE;
+  const macroMidPitch = 73728 / MACRO_GRID_SIZE;
+  const macroHalf = 0.5 * (MACRO_GRID_SIZE - 1);
   return {
     anchorWorldEastM,
     anchorWorldNorthM,
@@ -183,10 +201,16 @@ function buildGenerationMeta(
     farOriginY: half + wgslFract(anchorWorldNorthM / farPitch + 0.5),
     superFarOriginX: half + wgslFract(anchorWorldEastM / superFarPitch + 0.5),
     superFarOriginY: half + wgslFract(anchorWorldNorthM / superFarPitch + 0.5),
+    macroNearOriginX: macroHalf + wgslFract(anchorWorldEastM / macroNearPitch + 0.5),
+    macroNearOriginY: macroHalf + wgslFract(anchorWorldNorthM / macroNearPitch + 0.5),
+    macroMidOriginX: macroHalf + wgslFract(anchorWorldEastM / macroMidPitch + 0.5),
+    macroMidOriginY: macroHalf + wgslFract(anchorWorldNorthM / macroMidPitch + 0.5),
     gridSize,
     nearPitch,
     farPitch,
     superFarPitch,
+    macroNearPitch,
+    macroMidPitch,
     generationSerial,
   };
 }
@@ -362,6 +386,7 @@ export async function createManagedCloudFieldCache(
   const totalSlices = nearSlices + farSlices;
   const timeSliced = profileConfig.fieldTimeSliced;
   const tierIndex = resolveCloudShaderTier(profileConfig.quality);
+  const useMacroCache = tierIndex > 0;
   const lightingChunks =
     timeSliced && tierIndex === 1
       ? Math.max(totalSlices, profileConfig.fieldLightingChunks)
@@ -370,6 +395,10 @@ export async function createManagedCloudFieldCache(
   const colChunks = timeSliced && tierIndex === 1 ? 16 : 1;
   const colChunkWorkgroupsY = Math.ceil(workgroupsXY / colChunks);
   const colChunkRows = colChunkWorkgroupsY * 8;
+  const macroWorkgroupsXY = MACRO_GRID_SIZE / 8;
+  const macroChunks = useMacroCache ? (timeSliced ? (tierIndex === 1 ? 16 : 8) : 1) : 0;
+  const macroChunkWorkgroupsY = macroChunks > 0 ? Math.ceil(macroWorkgroupsXY / macroChunks) : 0;
+  const macroChunkRows = macroChunkWorkgroupsY * 8;
   const chunkSlices = Math.ceil(totalSlices / lightingChunks);
   const scatterChunks = timeSliced && tierIndex === 1 ? 9 : 1;
   const scatterChunkSlices = Math.ceil(totalSlices / scatterChunks);
@@ -411,10 +440,17 @@ export async function createManagedCloudFieldCache(
   try {
     const code = prefix + '\n' + fieldCode;
     const source = await createShaderSource({
-      id: `mapzeta/clouds/fieldCache/g${gridSize}_n${nearSlices}_f${farSlices}_t${tierIndex}`,
+      id: `mapzeta/clouds/fieldCache/g${gridSize}_n${nearSlices}_f${farSlices}_t${tierIndex}_m2`,
       stage: 'compute',
       code,
-      entryPoints: ['lcBuildColumns', 'lcBuildLighting', 'lcScatter', 'lcScatterFinal'],
+      entryPoints: [
+        'lcBuildColumns',
+        'lcBuildLighting',
+        'lcScatter',
+        'lcScatterFinal',
+        'lcBuildMacroVolume',
+        'lcBuildMacroPyramid',
+      ],
     });
     module = await backend.shaderCompiler.acquireModule({ source });
     signal?.throwIfAborted();
@@ -458,6 +494,9 @@ export async function createManagedCloudFieldCache(
       buildG0,
       buildG1,
       buildG2,
+      macroG2,
+      pyramidG1,
+      pyramidG2,
       lightG0,
       lightG1,
       lightG2,
@@ -469,6 +508,9 @@ export async function createManagedCloudFieldCache(
       backend.bindGroupLayouts.getOrCreate({ entries: [uboEntry, wrapEntry] }),
       backend.bindGroupLayouts.getOrCreate({ entries: [tex3d(4), tex2d(5), tex3d(6), tex2dArray(11)] }),
       backend.bindGroupLayouts.getOrCreate({ entries: [stor2dArray(0), stor3d(1)] }),
+      backend.bindGroupLayouts.getOrCreate({ entries: [stor3d(3)] }),
+      backend.bindGroupLayouts.getOrCreate({ entries: [tex3d(12)] }),
+      backend.bindGroupLayouts.getOrCreate({ entries: [stor3d(7), stor3d(8), stor3d(9)] }),
       backend.bindGroupLayouts.getOrCreate({ entries: [uboEntry, wrapEntry, clampEntry] }),
       backend.bindGroupLayouts.getOrCreate({
         entries: [tex3d(4), tex2d(5), tex3d(6), tex2dArray(9), tex2dArray(11), tex3d(13)],
@@ -503,8 +545,10 @@ export async function createManagedCloudFieldCache(
       return handle.pipeline!;
     };
 
-    const [buildPipe, lightPipe, scatterPipe, scatterFinalPipe] = await Promise.all([
+    const [buildPipe, macroPipe, pyramidPipe, lightPipe, scatterPipe, scatterFinalPipe] = await Promise.all([
       makePipe('lcBuildColumns', [buildG0, buildG1, buildG2], buildConstants),
+      makePipe('lcBuildMacroVolume', [buildG0, buildG1, macroG2], buildConstants),
+      makePipe('lcBuildMacroPyramid', [emptyLayout, pyramidG1, pyramidG2], {}),
       makePipe('lcBuildLighting', [lightG0, lightG1, lightG2], buildConstants),
       makePipe('lcScatter', [scatterG0, scatterG1, scatterG2], buildConstants),
       makePipe('lcScatterFinal', [scatterG0, scatterG1, scatterG2], buildConstants),
@@ -539,16 +583,56 @@ export async function createManagedCloudFieldCache(
     const scratchSource = makeVol('MapZeta cloud field scratch source', totalSlices);
     const scratchOrders = makeVol('MapZeta cloud field scratch orders', totalSlices);
 
-    const allocGen = (tag: string): CloudFieldGenerationViews => ({
-      columns: makeColumns(`MapZeta cloud field ${tag} columns`),
-      lighting: makeVol(`MapZeta cloud field ${tag} lighting`, totalSlices),
-      source: makeVol(`MapZeta cloud field ${tag} source`, totalSlices),
-      orders: makeVol(`MapZeta cloud field ${tag} orders`, totalSlices),
-    });
+    interface InternalGenViews {
+      readonly publicViews: CloudFieldGenerationViews;
+      readonly macroMip0View: GPUTextureView;
+      readonly macroMip1View: GPUTextureView;
+      readonly macroMip2View: GPUTextureView;
+      readonly macroMip3View: GPUTextureView;
+    }
+
+    const allocGen = (tag: string): InternalGenViews => {
+      const macroTex = backend.createTextureResource({
+        label: `MapZeta cloud field ${tag} macro 3D pyramid`,
+        size: useMacroCache ? [MACRO_GRID_SIZE, MACRO_GRID_SIZE, MACRO_TOTAL_SLICES] : [4, 4, 4],
+        mipLevelCount: useMacroCache ? MACRO_MIP_LEVELS : 1,
+        dimension: '3d',
+        format: 'rgba16float',
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+      });
+      textures.push(macroTex);
+      const macroFullView = backend.createTextureView(macroTex, {
+        dimension: '3d',
+        baseMipLevel: 0,
+        mipLevelCount: useMacroCache ? MACRO_MIP_LEVELS : 1,
+      });
+      const mipView = (level: number): GPUTextureView =>
+        backend.createTextureView(macroTex, {
+          dimension: '3d',
+          baseMipLevel: useMacroCache ? level : 0,
+          mipLevelCount: 1,
+        });
+      return {
+        publicViews: {
+          columns: makeColumns(`MapZeta cloud field ${tag} columns`),
+          lighting: makeVol(`MapZeta cloud field ${tag} lighting`, totalSlices),
+          source: makeVol(`MapZeta cloud field ${tag} source`, totalSlices),
+          orders: makeVol(`MapZeta cloud field ${tag} orders`, totalSlices),
+          macroField: macroFullView,
+        },
+        macroMip0View: mipView(0),
+        macroMip1View: mipView(1),
+        macroMip2View: mipView(2),
+        macroMip3View: mipView(3),
+      };
+    };
 
     const gen0 = allocGen('gen0');
     const gen1 = timeSliced ? allocGen('gen1') : gen0;
-    const generations: readonly [CloudFieldGenerationViews, CloudFieldGenerationViews] = [gen0, gen1];
+    const generations: readonly [CloudFieldGenerationViews, CloudFieldGenerationViews] = [
+      gen0.publicViews,
+      gen1.publicViews,
+    ];
 
     // Time-sliced mode freezes F0 build uniforms in its own uniform buffer so live camera/wind edits never shear in-flight slices.
     if (timeSliced) {
@@ -574,44 +658,57 @@ export async function createManagedCloudFieldCache(
 
     interface GenBindSet {
       readonly buildOut: GPUBindGroup;
+      readonly macroOut: GPUBindGroup;
+      readonly pyramidIn: GPUBindGroup;
+      readonly pyramidOut: GPUBindGroup;
       readonly lightIn: GPUBindGroup;
       readonly lightOut: GPUBindGroup;
       readonly scatterOut: GPUBindGroup;
       readonly scatterBackIn: GPUBindGroup;
     }
 
-    const bindGen = async (g: CloudFieldGenerationViews): Promise<GenBindSet> => {
-      const [buildOut, lightIn, lightOut, scatterOut, scatterBackIn] = await Promise.all([
-        bind(buildG2, [
-          [0, g.columns],
-          [1, profileTex],
-        ]),
-        bind(lightG1, [
-          [4, noiseView],
-          [5, weatherView],
-          [6, detailView],
-          [9, g.columns],
-          [11, growthSlicesView],
-          [13, profileTex],
-        ]),
-        bind(lightG2, [
-          [2, g.lighting],
-          [5, scratchSource],
-          [6, scratchOrders],
-        ]),
-        bind(scatterG2, [
-          [5, g.source],
-          [6, g.orders],
-        ]),
-        bind(scatterG1, [
-          [14, g.source],
-          [15, g.orders],
-        ]),
-      ]);
-      return { buildOut, lightIn, lightOut, scatterOut, scatterBackIn };
+    const bindGen = async (ig: InternalGenViews): Promise<GenBindSet> => {
+      const g = ig.publicViews;
+      const [buildOut, macroOut, pyramidIn, pyramidOut, lightIn, lightOut, scatterOut, scatterBackIn] =
+        await Promise.all([
+          bind(buildG2, [
+            [0, g.columns],
+            [1, profileTex],
+          ]),
+          bind(macroG2, [[3, ig.macroMip0View]]),
+          bind(pyramidG1, [[12, ig.macroMip0View]]),
+          bind(pyramidG2, [
+            [7, ig.macroMip1View],
+            [8, ig.macroMip2View],
+            [9, ig.macroMip3View],
+          ]),
+          bind(lightG1, [
+            [4, noiseView],
+            [5, weatherView],
+            [6, detailView],
+            [9, g.columns],
+            [11, growthSlicesView],
+            [13, profileTex],
+          ]),
+          bind(lightG2, [
+            [2, g.lighting],
+            [5, scratchSource],
+            [6, scratchOrders],
+          ]),
+          bind(scatterG2, [
+            [5, g.source],
+            [6, g.orders],
+          ]),
+          bind(scatterG1, [
+            [14, g.source],
+            [15, g.orders],
+          ]),
+        ]);
+      return { buildOut, macroOut, pyramidIn, pyramidOut, lightIn, lightOut, scatterOut, scatterBackIn };
     };
 
-    const [b0, b1, l0, s0, sScratchIn, sScratchOut, set0] = await Promise.all([
+    const [emptyG, b0, b1, l0, s0, sScratchIn, sScratchOut, set0] = await Promise.all([
+      bind(emptyLayout, []),
       bind(buildG0, [
         [0, cacheUniformBuf],
         [1, repeat],
@@ -648,7 +745,7 @@ export async function createManagedCloudFieldCache(
     const frozenCopy = new Float32Array(112);
     const frontUniformSnapshot = new Float32Array(112);
     const zOffsetWrite = new Float32Array(1);
-    const totalSliceSteps = colChunks + lightingChunks + 3 * scatterChunks;
+    const totalSliceSteps = colChunks + macroChunks + lightingChunks + 3 * scatterChunks;
 
     let frontIdx: 0 | 1 = 0;
     let frontValid = false;
@@ -661,6 +758,8 @@ export async function createManagedCloudFieldCache(
     let sliceStaged = false;
     let sliceTargetGen: 0 | 1 = 0;
     let sliceStepIndex = 0;
+    let pyramidStaged = false;
+    let pyramidTargetGen: 0 | 1 = 0;
     let gen1Prewarmed = !timeSliced;
 
     const dispatchStage = (
@@ -693,6 +792,9 @@ export async function createManagedCloudFieldCache(
       get hasWork(): boolean {
         return burstStaged || sliceStaged;
       },
+      get hasPyramidWork(): boolean {
+        return pyramidStaged;
+      },
       invalidate(): void {
         frontValid = false;
         stepCursor = 0;
@@ -700,6 +802,7 @@ export async function createManagedCloudFieldCache(
       captureFrame(input: CloudFieldFrameCapture): void {
         burstStaged = false;
         sliceStaged = false;
+        pyramidStaged = false;
 
         if (!timeSliced) {
           // Reference synchronous mode: liveUniform already has ozoneExtinction.w = 0, rebuild gen0 every frame.
@@ -712,6 +815,8 @@ export async function createManagedCloudFieldCache(
           );
           burstStaged = true;
           burstMeta = frontMeta;
+          pyramidStaged = useMacroCache;
+          pyramidTargetGen = 0;
           return;
         }
 
@@ -735,6 +840,8 @@ export async function createManagedCloudFieldCache(
           );
           // Synchronous burst writes directly into frontIdx before march; frontMeta getter exposes burstMeta until settleFrame.
           burstStaged = true;
+          pyramidStaged = useMacroCache;
+          pyramidTargetGen = frontIdx;
           return;
         }
 
@@ -764,16 +871,24 @@ export async function createManagedCloudFieldCache(
         } else if (stepCursor < colChunks) {
           zOffsetWrite[0] = stepCursor * colChunkRows;
           backend.device.queue.writeBuffer(cacheUniformBuf, 63 * 4, zOffsetWrite);
-        } else if (stepCursor < colChunks + lightingChunks) {
-          const chunkIdx = stepCursor - colChunks;
+        } else if (stepCursor < colChunks + macroChunks) {
+          const macroIdx = stepCursor - colChunks;
+          zOffsetWrite[0] = macroIdx * macroChunkRows;
+          backend.device.queue.writeBuffer(cacheUniformBuf, 63 * 4, zOffsetWrite);
+        } else if (stepCursor < colChunks + macroChunks + lightingChunks) {
+          const chunkIdx = stepCursor - colChunks - macroChunks;
           zOffsetWrite[0] = chunkIdx * chunkSlices;
           backend.device.queue.writeBuffer(cacheUniformBuf, 63 * 4, zOffsetWrite);
         } else {
-          const scatterSub = (stepCursor - colChunks - lightingChunks) % scatterChunks;
+          const scatterSub = (stepCursor - colChunks - macroChunks - lightingChunks) % scatterChunks;
           zOffsetWrite[0] = scatterSub * scatterChunkSlices;
           backend.device.queue.writeBuffer(cacheUniformBuf, 63 * 4, zOffsetWrite);
         }
         sliceStaged = true;
+        if (useMacroCache && stepCursor + 1 >= totalSliceSteps) {
+          pyramidStaged = true;
+          pyramidTargetGen = backIdx;
+        }
       },
       encode(pass: GPUComputePassEncoder): void {
         const finalScatter = tierIndex > 0 ? scatterFinalPipe : scatterPipe;
@@ -786,6 +901,13 @@ export async function createManagedCloudFieldCache(
             pass.setBindGroup(1, b1);
             pass.setBindGroup(2, backSet.buildOut);
             pass.dispatchWorkgroups(1, 1, 1);
+            if (useMacroCache) {
+              pass.setPipeline(macroPipe);
+              pass.setBindGroup(0, b0);
+              pass.setBindGroup(1, b1);
+              pass.setBindGroup(2, backSet.macroOut);
+              pass.dispatchWorkgroups(1, 1, 1);
+            }
             pass.setPipeline(lightPipe);
             pass.setBindGroup(0, l0);
             pass.setBindGroup(1, backSet.lightIn);
@@ -799,6 +921,13 @@ export async function createManagedCloudFieldCache(
           }
           const set = genSets[frontIdx];
           dispatchStage(pass, buildPipe, b0, b1, set.buildOut, 1);
+          if (useMacroCache) {
+            pass.setPipeline(macroPipe);
+            pass.setBindGroup(0, b0);
+            pass.setBindGroup(1, b1);
+            pass.setBindGroup(2, set.macroOut);
+            pass.dispatchWorkgroups(macroWorkgroupsXY, macroWorkgroupsXY, 1);
+          }
           dispatchStage(pass, lightPipe, l0, set.lightIn, set.lightOut, totalSlices);
           dispatchStage(pass, scatterPipe, s0, sScratchIn, set.scatterOut, totalSlices);
           dispatchStage(pass, scatterPipe, s0, set.scatterBackIn, sScratchOut, totalSlices);
@@ -815,15 +944,26 @@ export async function createManagedCloudFieldCache(
           if (wgY > 0) {
             dispatchStage(pass, buildPipe, b0, b1, set.buildOut, 1, wgY);
           }
-        } else if (sliceStepIndex < colChunks + lightingChunks) {
-          const chunkIdx = sliceStepIndex - colChunks;
+        } else if (sliceStepIndex < colChunks + macroChunks) {
+          const macroIdx = sliceStepIndex - colChunks;
+          const yStartWg = macroIdx * macroChunkWorkgroupsY;
+          const wgY = Math.max(0, Math.min(macroChunkWorkgroupsY, macroWorkgroupsXY - yStartWg));
+          if (wgY > 0) {
+            pass.setPipeline(macroPipe);
+            pass.setBindGroup(0, b0);
+            pass.setBindGroup(1, b1);
+            pass.setBindGroup(2, set.macroOut);
+            pass.dispatchWorkgroups(macroWorkgroupsXY, wgY, 1);
+          }
+        } else if (sliceStepIndex < colChunks + macroChunks + lightingChunks) {
+          const chunkIdx = sliceStepIndex - colChunks - macroChunks;
           const zStart = chunkIdx * chunkSlices;
           const count = Math.max(0, Math.min(chunkSlices, totalSlices - zStart));
           if (count > 0) {
             dispatchStage(pass, lightPipe, l0, set.lightIn, set.lightOut, count);
           }
         } else {
-          const rel = sliceStepIndex - colChunks - lightingChunks;
+          const rel = sliceStepIndex - colChunks - macroChunks - lightingChunks;
           const scatterIdx = Math.floor(rel / scatterChunks); // 0, 1, 2
           const scatterSub = rel % scatterChunks;
           const zStart = scatterSub * scatterChunkSlices;
@@ -839,11 +979,23 @@ export async function createManagedCloudFieldCache(
           }
         }
       },
+      encodePyramid(pass: GPUComputePassEncoder): void {
+        if (!pyramidStaged || !useMacroCache) {
+          return;
+        }
+        const set = genSets[pyramidTargetGen];
+        pass.setPipeline(pyramidPipe);
+        pass.setBindGroup(0, emptyG);
+        pass.setBindGroup(1, set.pyramidIn);
+        pass.setBindGroup(2, set.pyramidOut);
+        pass.dispatchWorkgroups(MACRO_GRID_SIZE / 8, MACRO_GRID_SIZE / 8, MACRO_TOTAL_SLICES / 8);
+      },
       settleFrame(accepted: boolean): void {
         const wasBurst = burstStaged;
         const wasSlice = sliceStaged;
         burstStaged = false;
         sliceStaged = false;
+        pyramidStaged = false;
         if (!accepted) {
           return;
         }

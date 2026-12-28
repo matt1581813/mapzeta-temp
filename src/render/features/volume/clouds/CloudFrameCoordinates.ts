@@ -17,7 +17,7 @@ import type { CloudFieldGenerationMeta } from './CloudFieldCache.js';
 
 export const CLOUD_UNIFORM_FLOATS = 112;
 export const CLOUD_UNIFORM_BYTES = CLOUD_UNIFORM_FLOATS * 4;
-export const CLOUD_SCENE_UNIFORM_FLOATS = 60;
+export const CLOUD_SCENE_UNIFORM_FLOATS = 64;
 export const CLOUD_SCENE_UNIFORM_BYTES = CLOUD_SCENE_UNIFORM_FLOATS * 4;
 const TELEPORT_CUT_METRES = 50_000;
 const SCENE_RADIANCE_DIVISOR = 65536.0;
@@ -529,6 +529,8 @@ export class CloudFrameCoordinates {
     const defaultNearPitch = 13000 / 256;
     const defaultFarPitch = 84000 / 256;
     const defaultSuperFarPitch = 260000 / 256;
+    const defaultMacroNearPitch = 20480 / 256;
+    const defaultMacroMidPitch = 73728 / 256;
     const worldE = this._stagedAnchorEastM + this._stagedWindEastM;
     const worldN = this._stagedAnchorNorthM + this._stagedWindNorthM;
     const fract = (v: number): number => v - Math.floor(v);
@@ -550,8 +552,12 @@ export class CloudFrameCoordinates {
     s[55] = configuration.lowLayerEnabled ? 1 : 0;
     s[56] = 127.5 + fract(worldE / defaultSuperFarPitch + 0.5);
     s[57] = 127.5 + fract(worldN / defaultSuperFarPitch + 0.5);
-    s[58] = 0;
-    s[59] = 0;
+    s[58] = 10240 - defaultMacroNearPitch;
+    s[59] = 36864 - defaultMacroMidPitch;
+    s[60] = 127.5 + fract(worldE / defaultMacroNearPitch + 0.5);
+    s[61] = 127.5 + fract(worldN / defaultMacroNearPitch + 0.5);
+    s[62] = 127.5 + fract(worldE / defaultMacroMidPitch + 0.5);
+    s[63] = 127.5 + fract(worldN / defaultMacroMidPitch + 0.5);
   }
 
   /** Pack active mid/high curved-shell altitude envelope for full-res silhouette occlusion. */
@@ -581,6 +587,8 @@ export class CloudFrameCoordinates {
     const nearStart = Math.min(5000, Math.max(1000, nearEnd - 1400));
     const farEnd = Math.max(12000, 42000 - meta.farPitch - driftMax);
     const farStart = Math.min(39500, Math.max(6000, farEnd - 2400));
+    const macroNearEnd = Math.max(3200, 10240 - meta.macroNearPitch - driftMax);
+    const macroMidEnd = Math.max(14000, 36864 - meta.macroMidPitch - driftMax);
     s[40] = shiftE;
     s[41] = shiftN;
     s[42] = nearStart;
@@ -593,6 +601,12 @@ export class CloudFrameCoordinates {
     s[49] = meta.farOriginY;
     s[56] = meta.superFarOriginX;
     s[57] = meta.superFarOriginY;
+    s[58] = macroNearEnd;
+    s[59] = macroMidEnd;
+    s[60] = meta.macroNearOriginX;
+    s[61] = meta.macroNearOriginY;
+    s[62] = meta.macroMidOriginX;
+    s[63] = meta.macroMidOriginY;
   }
 
   /** Settle frame transaction: advance committed predecessor ONLY on accepted native queue.submit. */

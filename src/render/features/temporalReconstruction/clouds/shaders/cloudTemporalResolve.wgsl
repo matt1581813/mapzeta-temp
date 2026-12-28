@@ -223,7 +223,7 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
   let marchComplete = textureLoad(lcMarchCompleteTex, p, 0);
   let state = marchComplete.b;
   let queueVal = marchComplete.a;
-  let isQ1 = lcTier >= 2u && queueVal > 0.25 && queueVal < 0.75;
+  let isQ1 = lcTier >= 1u && queueVal > 0.25 && queueVal < 0.75;
   let clear = LcResolveOut(vec4f(0.0), -1.0, vec4f(marchComplete.rg, LC_STATE_SAMPLED_EMPTY, queueVal));
 
   // Queue 0 / Queue 1 ground-occluded pixels write complete.r = 0 with LC_STATE_SAMPLED_EMPTY
@@ -273,6 +273,18 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
       if (textureLoad(lcHistoryCompleteTex, p, 0).r < 0.5) {
         return clear;
       }
+      // Unbiased progressive Monte Carlo accumulation on truly stationary camera + zero wind:
+      // keeps hit/miss blue-noise jitter phases on thin twilight wisps (`25_dawn`, `12_twilight`, `02b`)
+      // on the exact same 0.94 EMA as State 3 instead of snapping/clamping to 0 <-> live stipple.
+      if (paramSteady && deltaLen < 0.05 && trustCap > 0.95) {
+        let selfHistE = lcSanitizeCloud(textureLoad(lcHistoryTex, p, 0));
+        let selfScaledE = vec4f(selfHistE.rgb * lc.rayInfo.w, selfHistE.a);
+        let outStaticE = lcSanitizeCloud(selfScaledE * 0.94);
+        if (outStaticE.a <= 0.0015) {
+          return clear;
+        }
+        return LcResolveOut(outStaticE, priorD, vec4f(1.0, 0.0, LC_STATE_SAMPLED_CLOUD, queueVal));
+      }
       dirEmpty = lcPixelDir(pos.xy);
     } else {
       dirEmpty = lcPixelDir(pos.xy);
@@ -312,8 +324,8 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
     let staticWE = (1.0 - smoothstep(0.04, 0.45, motPxE + deltaLen * 0.04)) * select(0.0, 1.0, paramSteady);
     // Keep SampledEmpty soft decay active through static + gentle wind + slow pans (<= 0.75 px/f, preserving
     // <= 100 zero-flicker on 26_near_cloud 0.03 deg/f slow pans) while shutting off cleanly on fast pans (> 1.8 px/f).
-    let rotMotionKillE = select(smoothstep(0.75, 1.80, motPxE), 0.0, camRotStaticEmpty);
-    let motE = max(max(smoothstep(0.60, 2.20, motPxE), rotMotionKillE), smoothstep(2.0, 18.0, deltaLen));
+    let rotMotionKillE = select(smoothstep(select(0.45, 0.75, lcTier >= 2u), select(1.25, 1.80, lcTier >= 2u), motPxE), 0.0, camRotStaticEmpty);
+    let motE = max(max(smoothstep(select(0.45, 0.60, lcTier >= 2u), select(1.45, 2.20, lcTier >= 2u), motPxE), rotMotionKillE), smoothstep(2.0, 18.0, deltaLen));
     if (motE >= 1.0) {
       return clear;
     }
@@ -369,7 +381,11 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
     let wispRimE = 1.0 - smoothstep(0.35, 0.75, pastScaledE.a);
     let edgePadE = pastScaledE * (0.85 * max(staticWE, 0.60 * wispRimE * (1.0 - smoothstep(0.8, 3.0, motPxE))));
     let clampedE = clamp(pastScaledE, vec4f(0.0), hiE + edgePadE);
-    let decayW = min(trustCap, mix(0.72, 0.86, max(staticWE, 0.70 * wispRimE)) * (1.0 - motE) * smoothstep(0.12, 0.75, totE));
+    // Match State-3 stationary EMA decay (`0.94`) on steady static views (`staticWE -> 1`) so
+    // temporally rotated jitter phases that alternate hit/miss on thin twilight wisps (`25_dawn`,
+    // `12_twilight`, `02b`) integrate to an unbiased smooth alpha mean without 1-px stipple.
+    let steadyDecay = mix(0.86, 0.94, staticWE);
+    let decayW = min(trustCap, mix(0.72, steadyDecay, max(staticWE, 0.70 * wispRimE)) * (1.0 - motE) * smoothstep(0.12, 0.75, totE));
     let outE = lcSanitizeCloud(clampedE * decayW);
     let outDE = distNumE / max(distWE, 1e-6);
     if (outE.a <= 0.0025 || outDE <= 0.0) {
@@ -381,8 +397,8 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
   let dir = lcPixelDir(pos.xy);
   let ray = lcViewRay(dir);
 
-  // State 1: Unsampled (3/4 pixels of a Queue 1 2x2 Bayer tile; dead-code-eliminated on Ultra/Reference lcTier <= 1u).
-  if (lcTier >= 2u && state <= 0.15) {
+  // State 1: Unsampled (3/4 pixels of a Queue 1 2x2 Bayer tile; dead-code-eliminated on Reference lcTier == 0u).
+  if (lcTier >= 1u && state <= 0.15) {
     // 1. Gather the 4 bracketing sampled Bayer neighbors (stride 2) for spatial bounds & disocclusion fallback.
     let bayer = vec2i(lcBayerOffset(u32(lc.localUp.w)));
     let cell = vec2i(floor(vec2f(p - bayer) * 0.5)) * 2 + bayer;
@@ -642,16 +658,41 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
     return clear;
   }
   var now = lcSanitizeCloud(textureLoad(lcMarchColorTex, p, 0));
-  if (!isQ1) {
-    let poreCloud = lcTrySealStride2Pore(p, size, false, true, now, d);
-    if (poreCloud.sealed) {
-      now = poreCloud.color;
-      d = poreCloud.dist;
-    }
+  let poreCloud = lcTrySealStride2Pore(p, size, isQ1, true, now, d);
+  if (poreCloud.sealed) {
+    now = poreCloud.color;
+    d = poreCloud.dist;
   }
   let live = LcResolveOut(now, d, vec4f(1.0, 0.0, LC_STATE_SAMPLED_CLOUD, queueVal));
   if (isCut) {
     return live;
+  }
+  // Exact stationary-ray progressive Monte Carlo EMA (`0.06 * cur + 0.94 * hist`):
+  // when camera & wind are stationary (`camRotStaticCloud && paramSteady && deltaLen < 0.05`), every
+  // golden-ratio jitter phase traces the exact same 3D ray, so accumulating without depth/alpha
+  // rejection or 3x3 clamping converges thin overlapping twilight edges (`25_dawn`, `12_twilight`,
+  // `02b`, `13b`, `31_sunny`) to the unbiased true integral with zero 1-px stipple crust.
+  let camRotStaticCloud =
+    dot(lc.camForward.xyz, lc.prevForward.xyz) > 0.99999995 &&
+    dot(lc.camRight.xyz, lc.prevRight.xyz) > 0.99999995;
+  if (camRotStaticCloud && paramSteady && deltaLen < 0.05 && trustCap > 0.95) {
+    let selfMetaC = textureLoad(lcHistoryCompleteTex, p, 0);
+    if (selfMetaC.r > 0.5) {
+      let selfOldDC = textureLoad(lcHistoryDistTex, p, 0).r;
+      let selfHistC = select(
+        vec4f(0.0),
+        lcSanitizeCloud(textureLoad(lcHistoryTex, p, 0)),
+        selfOldDC > 0.0
+      );
+      let selfScaledC = vec4f(selfHistC.rgb * lc.rayInfo.w, selfHistC.a);
+      let staticAcc = mix(now, selfScaledC, 0.94);
+      let outDC = select(d, mix(d, selfOldDC, 0.85), selfOldDC > 0.0);
+      return LcResolveOut(
+        lcSanitizeCloud(staticAcc),
+        outDC,
+        vec4f(1.0, 0.0, LC_STATE_SAMPLED_CLOUD, queueVal)
+      );
+    }
   }
   if (ray.s0.y <= ray.s0.x) {
     return clear;
@@ -787,11 +828,19 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
       }
     }
   }
-  // Suppress 1-frame sub-texel moving-gap pinhole spikes (`gap33_mov` [820,561], Shot 1 `f=9` [808,598])
-  // when `now` is an isolated bright outlier above all 8 surrounding 3x3 neighbors during smooth flight.
+  // Suppress isolated 1-px salt-and-pepper step-jitter spikes & holes (`25_dawn`, `12_twilight`, `02b`,
+  // `13b_dusk`, `gap33_mov`): only activates when `now` sits strictly outside ALL 8 3x3 neighbors on
+  // RGB or alpha (real >= 2-px cloud silhouettes always have >= 2 agreeing neighbors -> zero edge blur).
   var curSmooth = now;
-  if (isMovingView && nbCount >= 5u && pixelMotion < 4.5) {
-    curSmooth = clamp(now, min(now, nbLo), nbHi * 1.16 + vec4f(0.012, 0.012, 0.012, 0.12));
+  if (nbCount >= 5u && pixelMotion < 4.5) {
+    let lowRgb = max(vec3f(0.0), nbLo.rgb * 0.88 - vec3f(0.004));
+    let hiRgb = nbHi.rgb * 1.14 + vec3f(0.010);
+    let lowA = max(0.0, nbLo.a - 0.08);
+    let hiA = min(1.0, nbHi.a + 0.08);
+    curSmooth = vec4f(
+      clamp(now.rgb, lowRgb, hiRgb),
+      clamp(now.a, lowA, hiA)
+    );
     lo = min(curSmooth, nbLo);
     hi = max(curSmooth, nbHi);
   }
@@ -810,7 +859,7 @@ fn lcResolveFragmentMain(@builtin(position) pos: vec4f) -> LcResolveOut {
   let mismatchLo = mix(0.06, 0.28, effStatic);
   let mismatchHi = mix(0.24, 0.85, effStatic);
   let mismatchW = max(max(0.58 * effStatic, smoothMoveKeep), 1.0 - smoothstep(mismatchLo, mismatchHi, mismatch));
-  let maxHistory = mix(0.82, 0.89, effStatic);
+  let maxHistory = mix(mix(0.82, 0.89, effStatic), 0.94, staticW);
   let history = min(
     trustCap,
     maxHistory * (1.0 - motion) * borderFade * smoothstep(0.12, 0.92, total)

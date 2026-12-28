@@ -855,10 +855,13 @@ export function resolveCloudQualityProfile(
       fieldTimeSliced: false,
     });
   }
+  // Ultra (`quality === 'ultra'`) runs native 1:1 output-resolution Temporal Super-Resolution
+  // (`2x2` Bayer quarter-rate landed strictly on native pixel centers + `1x1` silhouette/disocclusion infill
+  // directly into full-resolution history), eliminating low-res upsampling blur while cutting total ray count.
   const maxW =
-    quality === 'ultra' ? 1056 : quality === 'high' ? 768 : quality === 'medium' ? 640 : 512;
+    quality === 'ultra' ? outW : quality === 'high' ? 768 : quality === 'medium' ? 640 : 512;
   const maxH =
-    quality === 'ultra' ? 594 : quality === 'high' ? 432 : quality === 'medium' ? 360 : 288;
+    quality === 'ultra' ? outH : quality === 'high' ? 432 : quality === 'medium' ? 360 : 288;
   const scale = Math.min(1, maxW / outW, maxH / outH);
   const internalWidth = scale >= 1 ? outW : Math.max(2, Math.round((outW * scale) / 2) * 2);
   const internalHeight = scale >= 1 ? outH : Math.max(2, Math.round((outH * scale) / 2) * 2);

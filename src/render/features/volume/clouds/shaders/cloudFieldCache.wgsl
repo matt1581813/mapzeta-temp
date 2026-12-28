@@ -1,11 +1,16 @@
 // RG stores the near slices, BA the far slices. Each pair is
 // density and zenith optical depth from the slice centre to the cloud top.
+@group(1) @binding(12) var lcMacroMip0In: texture_3d<f32>;
 @group(1) @binding(13) var lcProfile: texture_3d<f32>;
 @group(2) @binding(0) var lcColumnOut: texture_storage_2d_array<rgba16float, write>;
 @group(2) @binding(1) var lcProfileOut: texture_storage_3d<rgba16float, write>;
 @group(2) @binding(2) var lcLightOut: texture_storage_3d<rgba16float, write>;
+@group(2) @binding(3) var lcMacroOut: texture_storage_3d<rgba16float, write>;
 @group(2) @binding(5) var lcSourceOut: texture_storage_3d<rgba16float, write>;
 @group(2) @binding(6) var lcOrdersOut: texture_storage_3d<rgba16float, write>;
+@group(2) @binding(7) var lcMacroMip1Out: texture_storage_3d<rgba16float, write>;
+@group(2) @binding(8) var lcMacroMip2Out: texture_storage_3d<rgba16float, write>;
+@group(2) @binding(9) var lcMacroMip3Out: texture_storage_3d<rgba16float, write>;
 
 struct LcProfileColumn {
   base: vec3f,
@@ -108,10 +113,13 @@ fn lcConservativeBounds(base: vec3f, uv: vec2f, pitchRef: f32, centerGrowth: LcG
   let towerS = smoothstep(0.34, 0.82, pCell.r * 0.48 + pLift.g * 0.34 + cloudType * 0.18);
   let towerMix = max(towerP, towerS * 0.74);
   let deepLayerMask = smoothstep(1500.0, 2900.0, lc.cloudGeom.y);
-  let minTop = mix(0.56, 0.28, deepLayerMask);
-  let growthPow = select(towerMix, pow(max(1e-5, towerMix), 1.0 + 0.42 * deepLayerMask), deepLayerMask > 0.0);
+  let sparseClusterMask = (1.0 - smoothstep(0.48, 0.62, lc.cloudWeather.x)) * (1.0 - 0.65 * overcastW);
+  let fairMinTop = mix(mix(0.54, 0.28, deepLayerMask), mix(0.34, 0.24, deepLayerMask), sparseClusterMask);
+  let minTop = select(mix(0.56, 0.28, deepLayerMask), fairMinTop, lcTier > 0u);
+  let fairGrowthPow = mix(1.0 + 0.42 * deepLayerMask, 1.26 + 0.26 * deepLayerMask, sparseClusterMask);
+  let growthPow = select(towerMix, pow(max(1e-5, towerMix), select(1.0 + 0.42 * deepLayerMask, fairGrowthPow, lcTier > 0u)), lcTier > 0u || deepLayerMask > 0.0);
   let tower = mix(minTop, 0.99, growthPow) + (lc.organization.z - 0.55) * (growthPow - 0.32) * 0.42;
-  let maxClusterTopMul = select(1.0, 1.18, lcTier > 0u);
+  let maxClusterTopMul = select(1.0, mix(1.12, 1.20, sparseClusterMask), lcTier > 0u);
   let pLocalTop = min(roofH, mix(tower * maxClusterTopMul, 0.68 + 0.16 * growthPow, overcastW));
 
   let floorH = lcFloorH(peakB) - 0.002;
@@ -182,8 +190,13 @@ fn lcConservativeBounds(base: vec3f, uv: vec2f, pitchRef: f32, centerGrowth: LcG
         max(overcastW * 0.62, rainStormW * 1.05) * (1.0 - smoothstep(0.16, 0.68, hcLo)) * 0.96,
         lcTier > 0u && (overcastW > 0.15 || rainStormW > 0.02)
       );
-      let crownU0 = max(0.0, (hcLo - 0.54) * (1.0 / 0.46));
-      let minCrown = max(0.0, crownU0 * (0.84 * crownU0 - 0.365));
+      let crownStart0 = select(0.54, 0.55, lcTier > 0u);
+      let crownU0 = max(0.0, (hcLo - crownStart0) / max(0.01, 1.0 - crownStart0));
+      let minCrown = select(
+        max(0.0, crownU0 * (0.84 * crownU0 - 0.365)),
+        max(0.0, crownU0 * (0.92 * crownU0 - 0.54)),
+        lcTier > 0u
+      );
       let ub = max(massHi + billowMax, stratusHi + 0.10 - 0.305 * (1.0 - deck)) + 0.027 + stormWaveMax - cloudCut - minCrown;
       bandLive = ub > -0.18;
     }
@@ -447,4 +460,99 @@ fn lcScatter(@builtin(global_invocation_id) id: vec3u) {
 @compute @workgroup_size(8, 8)
 fn lcScatterFinal(@builtin(global_invocation_id) id: vec3u) {
   lcScatterCore(id, true);
+}
+
+// Column-coherent time-sliced 3D signed macro scalar field builder (256x256x64 Mip 0:
+// z = 0..31 Near +-8.192 km @ 64 m; z = 32..63 Mid +-20.48 km @ 160 m).
+// Evaluates 2D weather + convective column growth ONCE per (x, y) column instead of 32 times!
+fn lcBakeMacroColumn(cell: vec2i, pitch: f32, zBase: i32) {
+  let pitchRef = pitch / lc.cloudGeom.z;
+  let en = (vec2f(cell) + vec2f(0.5) - lcMacroGridOrigin(pitch)) * pitchRef;
+  let xz = lc.cloudAnchor.xy + en + lc.cloudFlow.xz + LC_FIELD_BIAS.xz;
+  let colBase = vec3f(xz.x, LC_REF_BASE + LC_FIELD_BIAS.y, xz.y);
+  let footRef = pitchRef * 0.42;
+  let log2Foot = log2(max(1.0, footRef));
+  let weatherLod = clamp(log2Foot - 6.678072, 0.0, 4.0);
+  let climate = textureSampleLevel(lcWeatherMapTex, lcRepeatLinear, lcWeatherUV(colBase), weatherLod);
+  let growth = lcGrowthAt(colBase, climate, footRef);
+  let invSlices = 1.0 / f32(LC_MACRO_SLICE_COUNT);
+  for (var k = 0; k < LC_MACRO_SLICE_COUNT; k++) {
+    let h = (f32(k) + 0.5) * invSlices;
+    let vox = lcEvalMacroVoxelBake(colBase, h, footRef, climate, growth);
+    textureStore(lcMacroOut, vec3i(cell, zBase + k), vox);
+  }
+}
+
+@compute @workgroup_size(8, 8)
+fn lcBuildMacroVolume(@builtin(global_invocation_id) rawId: vec3u) {
+  let yOffset = u32(max(0.0, lc.ozoneExtinction.w) + 0.5);
+  let cell = vec2i(i32(rawId.x), i32(rawId.y + yOffset));
+  if (cell.x >= i32(LC_MACRO_GRID_SIZE) || cell.y >= i32(LC_MACRO_GRID_SIZE)) {
+    return;
+  }
+  lcBakeMacroColumn(cell, lcMacroNearPitch(), 0);
+  lcBakeMacroColumn(cell, lcMacroMidPitch(), LC_MACRO_SLICE_COUNT);
+}
+
+var<workgroup> wgMacroMip1: array<vec2f, 64>;
+var<workgroup> wgMacroMip2: array<vec2f, 8>;
+
+// Single-dispatch 3-level hierarchical 3D Max-Mass Pyramid builder (Mip 1: 128x128x32,
+// Mip 2: 64x64x16, Mip 3: 32x32x8). Mip 1 bounds the exact 4x4x4 trilinear convex hull
+// `[2*gid - 1 .. 2*gid + 2]^3` clamped inside Near (z=0..31) or Mid (z=32..63) so 3D DDA
+// empty-space skipping is 100% conservative for trilinear Mip-0 lookups with zero cascade bleed!
+@compute @workgroup_size(4, 4, 4)
+fn lcBuildMacroPyramid(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(local_invocation_id) lid: vec3u,
+  @builtin(workgroup_id) wgId: vec3u
+) {
+  let midGrid = gid.z >= 16u;
+  let zMin = select(0, 32, midGrid);
+  let zMax = select(31, 63, midGrid);
+  let base0 = vec3i(gid) * 2;
+  var maxMass = -1.2;
+  var maxCond = 0.0;
+  for (var dz = -1; dz <= 2; dz++) {
+    let iz = clamp(base0.z + dz, zMin, zMax);
+    for (var dy = -1; dy <= 2; dy++) {
+      let iy = clamp(base0.y + dy, 0, 255);
+      for (var dx = -1; dx <= 2; dx++) {
+        let ix = clamp(base0.x + dx, 0, 255);
+        let s = textureLoad(lcMacroMip0In, vec3i(ix, iy, iz), 0).rg;
+        maxMass = max(maxMass, s.x);
+        maxCond = max(maxCond, s.y);
+      }
+    }
+  }
+  let v1 = vec2f(maxMass, maxCond);
+  textureStore(lcMacroMip1Out, vec3i(gid), vec4f(v1, 0.0, 0.0));
+  let flat1 = lid.x + lid.y * 4u + lid.z * 16u;
+  wgMacroMip1[flat1] = v1;
+  workgroupBarrier();
+
+  if (all(lid < vec3u(2u))) {
+    var m2 = vec2f(-1.2, 0.0);
+    for (var dz = 0u; dz < 2u; dz++) {
+      for (var dy = 0u; dy < 2u; dy++) {
+        for (var dx = 0u; dx < 2u; dx++) {
+          let idx1 = (lid.x * 2u + dx) + (lid.y * 2u + dy) * 4u + (lid.z * 2u + dz) * 16u;
+          m2 = max(m2, wgMacroMip1[idx1]);
+        }
+      }
+    }
+    let gid2 = wgId * 2u + lid;
+    textureStore(lcMacroMip2Out, vec3i(gid2), vec4f(m2, 0.0, 0.0));
+    let flat2 = lid.x + lid.y * 2u + lid.z * 4u;
+    wgMacroMip2[flat2] = m2;
+  }
+  workgroupBarrier();
+
+  if (flat1 == 0u) {
+    var m3 = vec2f(-1.2, 0.0);
+    for (var i = 0u; i < 8u; i++) {
+      m3 = max(m3, wgMacroMip2[i]);
+    }
+    textureStore(lcMacroMip3Out, vec3i(wgId), vec4f(m3, 0.0, 0.0));
+  }
 }

@@ -532,6 +532,16 @@ export class CloudScenePass {
     } finally {
       fieldPass.end();
     }
+    if (this._fieldCache!.hasPyramidWork) {
+      const pyramidPass = encoder.beginComputePass({
+        label: 'MapZeta cloud macro 3D pyramid',
+      });
+      try {
+        this._fieldCache!.encodePyramid(pyramidPass);
+      } finally {
+        pyramidPass.end();
+      }
+    }
   }
 
   /** Encode CloudFieldCache (if not already run this frame) + CloudSceneMarch into Scene Worker's sole GPUCommandEncoder. */
@@ -592,8 +602,8 @@ export class CloudScenePass {
         );
         marchPass.dispatchWorkgroups(this._tilesX, this._tilesY, 1);
 
-        // Stage 2: Queue 1 (2x2 Bayer quarter-rate) DispatchIndirect (skipped on Ultra lcTier==1 where Q1 is always 0)
-        if (this._shaderTier !== 1) {
+        // Stage 2: Queue 1 (2x2 Bayer quarter-rate) DispatchIndirect (active on Ultra/High/Medium/Low)
+        if (this._shaderTier !== 0) {
           marchPass.setPipeline(captureDiag ? this._diagMarchQ1Pipe!.pipeline! : this._marchQ1Pipe!.pipeline!);
           marchPass.setBindGroup(0, this._sharedGroup!.bindGroup!);
           marchPass.setBindGroup(1, materialGroup.bindGroup!);
@@ -928,6 +938,7 @@ export class CloudScenePass {
           tex2dArray(9),
           tex3d(10),
           tex2dArray(11),
+          tex3d(12),
           tex3d(14),
           tex3d(15),
         ],
@@ -1257,6 +1268,7 @@ export class CloudScenePass {
           { binding: 9, resource: b.resources.get(gen.columns) },
           { binding: 10, resource: b.resources.get(gen.lighting) },
           { binding: 11, resource: b.resources.get(res.growthSlicesView) },
+          { binding: 12, resource: b.resources.get(gen.macroField) },
           { binding: 14, resource: b.resources.get(gen.source) },
           { binding: 15, resource: b.resources.get(gen.orders) },
         ],

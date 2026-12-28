@@ -195,7 +195,7 @@ fn vfScreenSpaceOcclusion(pWorld: vec3f, lightDir: vec3f, zRay: f32, jit: f32) -
         // above the sea — `q * (surfZ / qz)` reconstructs the exact camera-ray point without a 4x4 matmul.
         let surfPos = q * (surfZ / qz);
         if (vfHeightAt(surfPos) >= 6.0) {
-          let edgeFade = smoothstep(0.005, 0.055, min(min(qUv.x, 1.0 - qUv.x), min(qUv.y, 1.0 - qUv.y)));
+          let edgeFade = smoothstep(0.0005, 0.009, min(min(qUv.x, 1.0 - qUv.x), min(qUv.y, 1.0 - qUv.y)));
           let depthW = smoothstep(20.0, 340.0, depthDiff) * (1.0 - smoothstep(thickTol * 0.68, thickTol, depthDiff));
           let hit = smoothstep(0.0, 0.14, frac) * depthW * edgeFade;
           occMax = max(occMax, hit);
@@ -552,14 +552,20 @@ fn volumetricFroxelInjectMain(
   // sunset horizon behind them so isolated clouds never punch black-soot chimneys into bright skies).
   let tyndallStr = vf.tyndallParams.x;
   let topAlt = vf.shadowC1.w;
+  // Attenuate unshadowed boundary-layer crepuscular spotlight smoothly when observer flies high above the cloud
+  // deck (`15_highalt` at 7200 m -> retains 0.24 soft wide-angle boundary-layer atmospheric mist without a 20x
+  // central white glare blowout; cameras at <= topAlt + 450 m keep full 1.0 shaft strength).
+  let camAboveBlFade = mix(1.0, 0.24, smoothstep(topAlt + 450.0, topAlt + 3200.0, vf.camForward.w));
+  let camAbovePhaseSoft = smoothstep(topAlt + 450.0, topAlt + 3200.0, vf.camForward.w);
   let hasMountainShaft = vf.tyndallParams.z > 0.05 && dot(vf.camForward.xyz, lightDir) > 0.16;
-  if (tyndallStr > 0.001 && (hasCloudShadow || vGeom < 0.999 || hasMountainShaft)) {
+  if (tyndallStr * camAboveBlFade > 0.001 && (hasCloudShadow || vGeom < 0.999 || hasMountainShaft)) {
+    let effTyndallStr = tyndallStr * camAboveBlFade;
     let geomW = select(0.0, smoothstep(0.16, 0.44, dot(vf.camForward.xyz, lightDir)), hasMountainShaft);
     let regionW = select(1.0, max(shadowCovW, geomW), hasCloudShadow);
     let altCenter = vfHeightAt(dir * zCenter);
     let invH = vf.tyndallProfile.x;
     let invRange = vf.tyndallProfile.y;
-    let overStr = max(0.0, tyndallStr - 1.0);
+    let overStr = max(0.0, effTyndallStr - 1.0);
     // Convective sub-cloud mixed-layer aerosol shelf extends from sea/valley floor up through the cloud-gap
     // layer (`topAlt`) so sunlit gaps at 1.1..2.2 km fan continuous radial crepuscular beams from the cloud
     // opening (`y = 480..920`) all the way down to the sea surface (`23a`, `10_sunset`) without collapsing
@@ -567,26 +573,28 @@ fn volumetricFroxelInjectMain(
     let overClamped = clamp(overStr, 0.0, 1.0);
     let upperCorridorW = smoothstep(260.0, 1650.0, max(0.0, altCenter));
     let mixedShelf = mix(0.38, 0.80, overClamped) * (1.0 - smoothstep(topAlt * 0.72, topAlt + 1650.0, max(0.0, altCenter)));
-    let seaSkimCalm = mix(mix(0.84, 0.58, overClamped), 1.0, smoothstep(60.0, 520.0, max(0.0, altCenter)));
+    let seaSkimCalm = mix(mix(0.86, 0.72, overClamped), 1.0, smoothstep(50.0, 420.0, max(0.0, altCenter)));
     let subBaseFarCalm = mix(
       1.0,
-      0.54,
+      0.70,
       (1.0 - smoothstep(320.0, 1080.0, max(0.0, altCenter))) * smoothstep(13500.0, 34000.0, zCenter) * overClamped
     );
     let blProfile = max(
       (0.72 * exp(-max(0.0, altCenter) * invH) + 0.28 * exp(-max(0.0, altCenter) * (0.5 * invH))) * seaSkimCalm,
       mixedShelf
     ) * (1.0 - smoothstep(topAlt + 120.0, topAlt + 1850.0, altCenter)) * subBaseFarCalm;
-    let effInvRange = invRange * mix(1.0, 0.52, upperCorridorW);
+    let effInvRange = invRange * mix(mix(1.0, 0.80, overClamped), 0.52, upperCorridorW);
     let distTaper = exp(-zCenter * effInvRange);
     let sunHighFade = smoothstep(0.19, 0.48, max(0.0, lightMu)) * vf.planetHistory.w;
     let shaftAngleW = mix(1.24, 0.28, sunHighFade);
-    let phaseShaftEff = mix(phaseShaft, phaseFog, 0.48 * sunHighFade);
+    let phaseShaftEff = mix(phaseShaft, phaseFog, max(0.48 * sunHighFade, 0.82 * camAbovePhaseSoft));
     let logOver = log(1.0 + overStr * 1.65) / 1.65;
-    let upperFanW = smoothstep(360.0, 1800.0, altCenter) * mix(0.45, 1.0, overClamped);
-    let upperFanLift = mix(1.0, 2.75, upperFanW);
-    let extStr = min(tyndallStr, 1.0) + 0.24 * logOver;
-    let effScatStr = (min(tyndallStr, 1.0) + 1.12 * logOver) * upperFanLift;
+    let upperFanW = smoothstep(300.0, 1780.0, max(0.0, altCenter)) * mix(0.45, 1.0, overClamped);
+    // Keep marine boundary-layer air (0..280 m above sea) smoothly coupled to the upper sub-cloud fan
+    // without over-amplifying low-altitude Froxel slices on extreme strength=2.1 (`23a`).
+    let upperFanLift = mix(mix(1.0, 1.32, overClamped), 2.75, upperFanW);
+    let extStr = min(effTyndallStr, 1.0) + 0.24 * logOver;
+    let effScatStr = (min(effTyndallStr, 1.0) + 1.12 * logOver) * upperFanLift;
     let hazeExt = (1.08e-4 * extStr * shaftAngleW) * blProfile * distTaper * regionW;
     let scatExt = (1.34e-4 * effScatStr * shaftAngleW) * blProfile * distTaper * regionW;
     if (hazeExt > 1e-8) {
@@ -758,7 +766,9 @@ fn volumetricFroxelInjectMain(
   // 3. Exact texel-center 3D temporal reprojection (Bug E2 fixed: zCenter already has +0.5, so prevW is already
   //    exact hardware 3D texel center `(k + 0.5) / D` — never re-apply `prevW * (1 - invD) + 0.5 * invD`!).
   var outSample = curSample;
-  if (vf.prevForward.w < 0.5) {
+  let camRotDot = dot(vf.camForward.xyz, vf.prevForward.xyz);
+  let camUpDot = dot(vf.camUp.xyz, vf.prevUp.xyz);
+  if (vf.prevForward.w < 0.5 && camRotDot > 0.92 && camUpDot > 0.92) {
     let pCenter = dir * zCenter;
     let pPrev = pCenter + vf.prevCamDelta.xyz;
     let prevZProj = dot(pPrev, vf.prevForward.xyz);
@@ -789,9 +799,11 @@ fn volumetricFroxelInjectMain(
         let extDiff = abs(curSample.a - histScaled.a) / max(max(curSample.a, histScaled.a), 1e-5);
         let lumDiff = abs(curLum - histLum) / max(max(curLum, histLum), 1e-4);
         let disocc = select(0.0, 1.0, histScaled.a < 1e-6 && curSample.a > 1e-5);
-        let motionGate = smoothstep(0.11, 0.34, vf.prevCamDelta.w);
-        let react = max(disocc, smoothstep(0.42, 0.85, max(extDiff, lumDiff * 0.85)) * motionGate);
-        let blend = clamp(mix(vf.prevCamDelta.w, 1.0, react), 0.05, 1.0);
+        let rotTurnGate = 1.0 - smoothstep(0.955, 0.9992, camRotDot);
+        let motionGate = max(smoothstep(0.11, 0.34, vf.prevCamDelta.w), rotTurnGate);
+        let react = max(disocc, smoothstep(0.36, 0.78, max(extDiff, lumDiff * 0.85)) * motionGate);
+        let baseBlend = max(vf.prevCamDelta.w, rotTurnGate * 0.45);
+        let blend = clamp(mix(baseBlend, 1.0, react), 0.05, 1.0);
         outSample = mix(histScaled, curSample, blend);
       }
     }

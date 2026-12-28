@@ -259,18 +259,167 @@ fn composeTemporalCloudRaw(resolved:vec4f,pixel:vec4f)->vec4f {
   let hi=vec2i(outSize)-1;
   var cloud=vec4f(0);var scene=vec4f(0);var blocked=vec4f(0);
   if(temporal.cloudComposition.z<.5){
-    // Exact 1:1 path (reference and non-decoupled resolutions).
-    let center=vec2i(pixel.xy);
-    let complete=temporalCloudComplete(center);
-    let stable=loadTemporalCloud(center);
+    // Exact 1:1 native-resolution path with TAA subpixel silhouette sky-fraction matching:
+    // eliminates negative jitter-covariance [0,0,0] outlines & 1px bright halos on mountain crests
+    // while skipping all 4 RGBA32F sceneColor loads on >99% interior sky & interior ground pixels.
+    let compExp1=temporal.cloudComposition.x;
+    let ctr1=clamp(vec2i(pixel.xy),vec2i(0),hi);
+    var allSky1=true;
+    var allFg1=true;
+    for(var y=0;y<2;y++){for(var x=0;x<2;x++){
+      let coordinate=clamp(base+vec2i(x,y),vec2i(0),hi);
+      let ok=temporalCloudComplete(coordinate);
+      allSky1=allSky1 && ok;
+      allFg1=allFg1 && !ok;
+    }}
+    if(allSky1){
+      let sc=loadTemporalCloud(ctr1);
+      let effA=closeOpaqueCloudAlpha(sc.a);
+      let c=vec4f(sc.rgb*compExp1,effA);
+      if(effA>0.015){
+        let oppX=clamp(ctr1.x+select(-1,1,base.x<ctr1.x),0,hi.x);
+        let oppY=clamp(ctr1.y+select(-1,1,base.y<ctr1.y),0,hi.y);
+        let n0=vec2i(oppX,ctr1.y);
+        let n1=vec2i(ctr1.x,oppY);
+        let n2=vec2i(oppX,oppY);
+        let fg0=!temporalCloudComplete(n0);
+        let fg1=!temporalCloudComplete(n1);
+        let fg2=!temporalCloudComplete(n2);
+        if(fg0 || fg1 || fg2){
+          let fgCoord=select(select(n2,n1,fg1),n0,fg0);
+          let fgC=loadTemporalCloud(fgCoord);
+          let fgEffA=closeOpaqueCloudAlpha(fgC.a);
+          if(effA>fgEffA+0.012){
+            let boxCol=textureLoad(sceneColor,fgCoord,0).rgb;
+            let skyCol=textureLoad(sceneColor,ctr1,0).rgb;
+            let fc=evalSubpixelSkyFraction(resolved.rgb,boxCol,skyCol);
+            let fallbackSky=select(0.82,0.35,fg0 && fg1);
+            let fSky=mix(fallbackSky,fc.x,fc.y);
+            if(fSky<0.985){
+              let fgRgb=fgC.rgb*compExp1;
+              let fgOut=fgRgb+(1.0-fgEffA)*boxCol;
+              let skyOut=c.rgb+(1.0-effA)*skyCol;
+              let mixRgb=mix(fgRgb,c.rgb,fSky);
+              let mixA=mix(fgEffA,effA,fSky);
+              let rawExact=resolved.rgb+mixRgb-mixA*((1.0-fSky)*boxCol+fSky*skyCol);
+              return vec4f(clamp(rawExact,min(fgOut,skyOut),max(fgOut,skyOut)),mixA+(1.0-mixA)*resolved.a);
+            }
+          }
+        }
+      }
+      return vec4f(c.rgb+(1.0-effA)*resolved.rgb,effA+(1.0-effA)*resolved.a);
+    }
+    if(allFg1){
+      let fgC=loadTemporalCloud(ctr1);
+      let effA=closeOpaqueCloudAlpha(fgC.a);
+      let cRgb=fgC.rgb*compExp1;
+      let fgBase=vec4f(cRgb+(1.0-effA)*resolved.rgb,effA+(1.0-effA)*resolved.a);
+      if(effA<0.92){
+        let boxColF=textureLoad(sceneColor,ctr1,0).rgb;
+        let boxLF=dot(boxColF,vec3f(0.2126,0.7152,0.0722));
+        let resLF=dot(resolved.rgb,vec3f(0.2126,0.7152,0.0722));
+        if(resLF>boxLF*1.08+0.0005){
+          let offs1=array<vec2i,16>(
+            vec2i(0,-1),vec2i(-1,0),vec2i(1,0),vec2i(0,1),
+            vec2i(-1,-1),vec2i(1,-1),vec2i(-1,1),vec2i(1,1),
+            vec2i(0,-2),vec2i(-2,0),vec2i(2,0),vec2i(0,2),
+            vec2i(-2,-2),vec2i(2,-2),vec2i(-2,2),vec2i(2,2)
+          );
+          var foundSky=false;
+          var skyCoord1=ctr1;
+          for(var si=0;si<16;si++){
+            let nq=clamp(ctr1+offs1[si],vec2i(0),hi);
+            if(temporalCloudComplete(nq)){
+              foundSky=true;
+              skyCoord1=nq;
+              break;
+            }
+          }
+          if(foundSky){
+            let fixedRgb=compensateSilhouetteSubpixelSky(
+              fgBase.rgb,resolved.rgb,cRgb,effA,0.0,ctr1,skyCoord1,pixel.xy/outSize,outSize,hi,compExp1
+            );
+            return vec4f(fixedRgb,fgBase.a);
+          }
+        }
+      }
+      return fgBase;
+    }
+    let displayUv1=pixel.xy/outSize;
+    var hasSkySample1=false;
+    var skySample1=vec4f(0);
+    var skyTapFound1=false;
+    var skyTapCoord1=vec2i(0);
+    var fgTapFound1=false;
+    var fgTapCoord1=vec2i(0);
+    var fgTapSample1=vec4f(0);
+    var onlyBlkAndSky1=true;
+    var skyWeight1=0.0;
+    var minTapOut1=vec3f(1e30);
+    var maxTapOut1=vec3f(-1e30);
     for(var y=0;y<2;y++){for(var x=0;x<2;x++){
       let weight=select(1.0-fraction.x,fraction.x,x==1)*select(1.0-fraction.y,fraction.y,y==1);
       let coordinate=clamp(base+vec2i(x,y),vec2i(0),hi);
-      var c=stable;
-      if(any(coordinate!=center) && !(complete && temporalCloudComplete(coordinate))){c=loadTemporalCloud(coordinate);}
+      let ok=temporalCloudComplete(coordinate);
+      var c=vec4f(0);
+      if(ok){
+        if(!hasSkySample1){
+          skySample1=sampleTemporalCloudSkyFast(displayUv1,outSize,hi);
+          hasSkySample1=true;
+        }
+        c=skySample1;
+        skyWeight1+=weight;
+        if(!skyTapFound1){skyTapFound1=true;skyTapCoord1=coordinate;}
+      }else{
+        c=loadTemporalCloud(coordinate);
+        if(!fgTapFound1){fgTapFound1=true;fgTapCoord1=coordinate;fgTapSample1=c;}
+      }
+      let tapEffA=closeOpaqueCloudAlpha(c.a);
+      onlyBlkAndSky1=onlyBlkAndSky1 && (ok || tapEffA<0.05);
       let s=textureLoad(sceneColor,coordinate,0);
-      cloud+=c*weight;scene+=s*weight;blocked+=s*(c.a*weight);
+      let tapOut=c.rgb*compExp1+(1.0-tapEffA)*s.rgb;
+      minTapOut1=min(minTapOut1,tapOut);
+      maxTapOut1=max(maxTapOut1,tapOut);
+      cloud+=vec4f(c.rgb,tapEffA)*weight;
+      scene+=s*weight;
+      blocked+=s*(tapEffA*weight);
     }}
+    if(onlyBlkAndSky1 && fgTapFound1 && skyTapFound1){
+      let boxCol=textureLoad(sceneColor,fgTapCoord1,0).rgb;
+      let skyCol=textureLoad(sceneColor,skyTapCoord1,0).rgb;
+      let fc=evalSubpixelSkyFraction(resolved.rgb,boxCol,skyCol);
+      if(fc.y>0.12){
+        let effSkyA=closeOpaqueCloudAlpha(skySample1.a);
+        let scRgb=skySample1.rgb*compExp1;
+        let skyOut=scRgb+(1.0-effSkyA)*skyCol;
+        let exactRgb=clamp(resolved.rgb+fc.x*(scRgb-effSkyA*skyCol),min(boxCol,skyOut),max(boxCol,skyOut));
+        if(fc.y>=0.98){
+          return vec4f(exactRgb,resolved.a);
+        }
+        let fbOut=clamp(cloud.rgb*compExp1+(1.0-cloud.a)*resolved.rgb+(scene.rgb*cloud.a-blocked.rgb),min(minTapOut1,boxCol),max(maxTapOut1,skyOut));
+        return vec4f(mix(fbOut,exactRgb,fc.y),resolved.a);
+      }
+    }
+    let directOut1=cloud.rgb*compExp1+(1.0-cloud.a)*resolved.rgb;
+    let safeRgb1=clamp(directOut1+(scene.rgb*cloud.a-blocked.rgb),min(minTapOut1,directOut1),max(maxTapOut1,directOut1));
+    let baseOut1=vec4f(safeRgb1,cloud.a+(1.0-cloud.a)*resolved.a);
+    if(fgTapFound1 && skyTapFound1 && cloud.a<0.94){
+      let fixedMix1=compensateSilhouetteSubpixelSky(
+        baseOut1.rgb,
+        resolved.rgb,
+        fgTapSample1.rgb*compExp1,
+        closeOpaqueCloudAlpha(fgTapSample1.a),
+        skyWeight1,
+        fgTapCoord1,
+        skyTapCoord1,
+        displayUv1,
+        outSize,
+        hi,
+        compExp1
+      );
+      return vec4f(fixedMix1,baseOut1.a);
+    }
+    return baseOut1;
   }else{
     // Decoupled resolution: 4-state full-res override (Partial / Blocked / Unclipped Sky / Clipped Slope).
     // Constant-state 2x2 regions satisfy scene*cloud.a - blocked == 0 identically, skipping all 4 RGBA32F
