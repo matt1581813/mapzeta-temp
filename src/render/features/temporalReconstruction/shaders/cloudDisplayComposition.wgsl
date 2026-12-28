@@ -52,9 +52,9 @@ fn sampleTemporalCloudSkyFast(uv:vec2f,inSize:vec2f,inHi:vec2i)->vec4f {
   if(bestW>1e-5){return bestAcc/bestW;}
   return loadTemporalCloud(ctr);
 }
-fn findAdjacentSkyCoord(ctr:vec2i,hi:vec2i)->vec3i {
+fn findAdjacentSkyCoord(ctr:vec2i,hi:vec2i,decoupled:bool)->vec3i {
   // Search 8 1-ring neighbors first, then 8 2-ring neighbors (covers 3.5px/frame panning TAA footprints)
-  // for an unclipped sky pixel (`ov.a in (-2.5, -1.5]`). Only invoked on <0.5% bright-edge silhouette pixels!
+  // for an unclipped sky pixel (`ov.a in (-2.5, -1.5]` when decoupled, `temporalCloudComplete` when 1:1).
   let offs=array<vec2i,16>(
     vec2i(0,-1),vec2i(-1,0),vec2i(1,0),vec2i(0,1),
     vec2i(-1,-1),vec2i(1,-1),vec2i(-1,1),vec2i(1,1),
@@ -63,8 +63,12 @@ fn findAdjacentSkyCoord(ctr:vec2i,hi:vec2i)->vec3i {
   );
   for(var i=0;i<16;i++){
     let nq=clamp(ctr+offs[i],vec2i(0),hi);
-    let ovN=textureLoad(cloudOverride,nq,0).a;
-    if(ovN<=-1.5 && ovN>-2.5){
+    if(decoupled){
+      let ovN=textureLoad(cloudOverride,nq,0).a;
+      if(ovN<=-1.5 && ovN>-2.5){
+        return vec3i(nq.x,nq.y,1);
+      }
+    }else if(temporalCloudComplete(nq)){
       return vec3i(nq.x,nq.y,1);
     }
   }
@@ -137,6 +141,94 @@ fn compensateSilhouetteSubpixelSky(
   let deltaA=effSkyA-fgCoverageA;
   let exactRgb=baseRgb+uncloudedGeomSky*(deltaRgb-deltaA*skyCol);
   return clamp(exactRgb,min(fgOut,skyOut),max(fgOut,skyOut));
+}
+// Shared opposite-jitter silhouette foreground blend used by both 1:1 and decoupled `allSky` fast paths.
+fn composeAllSkyOppositeJitter(
+  resolved:vec4f,
+  c:vec4f,
+  fgC:vec4f,
+  fgCoord:vec2i,
+  ctr:vec2i,
+  cornerCrag:bool,
+  compExp:f32
+)->vec4f {
+  let fgEffA=mzCloseOpaqueCloudAlpha(fgC.a);
+  if(c.a>fgEffA+0.012){
+    let boxCol=textureLoad(sceneColor,fgCoord,0).rgb;
+    let skyCol=textureLoad(sceneColor,ctr,0).rgb;
+    let fc=evalSubpixelSkyFraction(resolved.rgb,boxCol,skyCol);
+    let fallbackSky=select(0.82,0.35,cornerCrag);
+    let fSky=mix(fallbackSky,fc.x,fc.y);
+    if(fSky<0.985){
+      let fgRgb=fgC.rgb*compExp;
+      let fgOut=fgRgb+(1.0-fgEffA)*boxCol;
+      let skyOut=c.rgb+(1.0-c.a)*skyCol;
+      let mixRgb=mix(fgRgb,c.rgb,fSky);
+      let mixA=mix(fgEffA,c.a,fSky);
+      let rawExact=resolved.rgb+mixRgb-mixA*((1.0-fSky)*boxCol+fSky*skyCol);
+      return vec4f(clamp(rawExact,min(fgOut,skyOut),max(fgOut,skyOut)),mixA+(1.0-mixA)*resolved.a);
+    }
+  }
+  return vec4f(c.rgb+(1.0-c.a)*resolved.rgb,c.a+(1.0-c.a)*resolved.a);
+}
+// Shared subpixel-sky silhouette guard for pure foreground regions (`allFg`, `allSlope`, `allBlk`).
+fn compensateFgSilhouetteEdge(
+  baseOut:vec4f,
+  resolved:vec4f,
+  cRgb:vec3f,
+  effA:f32,
+  ctr:vec2i,
+  hi:vec2i,
+  displayUv:vec2f,
+  inSize:vec2f,
+  inHi:vec2i,
+  compExp:f32,
+  decoupled:bool
+)->vec4f {
+  let boxCol=textureLoad(sceneColor,ctr,0).rgb;
+  let boxL=dot(boxCol,vec3f(0.2126,0.7152,0.0722));
+  let resL=dot(resolved.rgb,vec3f(0.2126,0.7152,0.0722));
+  if(resL<=boxL*1.08+0.0005){
+    return baseOut;
+  }
+  let adj=findAdjacentSkyCoord(ctr,hi,decoupled);
+  if(adj.z==0){
+    return baseOut;
+  }
+  let fixedRgb=compensateSilhouetteSubpixelSky(
+    baseOut.rgb,resolved.rgb,cRgb,effA,0.0,ctr,adj.xy,displayUv,inSize,inHi,compExp
+  );
+  return vec4f(fixedRgb,baseOut.a);
+}
+// Shared exact subpixel-AA composition for clean Blocked-vs-Sky silhouette ridges (`onlyBlkAndSky`).
+// Returns vec4f(rgb, 1.0) when confidence gate passes, or vec4f(0.0, 0.0, 0.0, 0.0) to fall back.
+fn composeBlkAndSkyExact(
+  resolved:vec4f,
+  cloud:vec4f,
+  scene:vec4f,
+  blocked:vec4f,
+  skySample:vec4f,
+  fgTapCoord:vec2i,
+  skyTapCoord:vec2i,
+  minTapOut:vec3f,
+  maxTapOut:vec3f,
+  compExp:f32
+)->vec4f {
+  let boxCol=textureLoad(sceneColor,fgTapCoord,0).rgb;
+  let skyCol=textureLoad(sceneColor,skyTapCoord,0).rgb;
+  let fc=evalSubpixelSkyFraction(resolved.rgb,boxCol,skyCol);
+  if(fc.y<=0.12){
+    return vec4f(0.0);
+  }
+  let effSkyA=mzCloseOpaqueCloudAlpha(skySample.a);
+  let scRgb=skySample.rgb*compExp;
+  let skyOut=scRgb+(1.0-effSkyA)*skyCol;
+  let exactRgb=clamp(resolved.rgb+fc.x*(scRgb-effSkyA*skyCol),min(boxCol,skyOut),max(boxCol,skyOut));
+  if(fc.y>=0.98){
+    return vec4f(exactRgb,1.0);
+  }
+  let fbOut=clamp(cloud.rgb*compExp+(1.0-cloud.a)*resolved.rgb+(scene.rgb*cloud.a-blocked.rgb),min(minTapOut,boxCol),max(maxTapOut,skyOut));
+  return vec4f(mix(fbOut,exactRgb,fc.y),1.0);
 }
 // Single-call-site 12-tap cross Mitchell-Netravali cubic upsampler with low-contrast bilinear fast path
 // and single-accumulator VGPR layout (zero register spill inside TemporalDisplayResolve).
@@ -241,24 +333,7 @@ fn composeTemporalCloudRaw(resolved:vec4f,pixel:vec4f)->vec4f {
         let fg2=!temporalCloudComplete(n2);
         if(fg0 || fg1 || fg2){
           let fgCoord=select(select(n2,n1,fg1),n0,fg0);
-          let fgC=loadTemporalCloud(fgCoord);
-          let fgEffA=mzCloseOpaqueCloudAlpha(fgC.a);
-          if(effA>fgEffA+0.012){
-            let boxCol=textureLoad(sceneColor,fgCoord,0).rgb;
-            let skyCol=textureLoad(sceneColor,ctr1,0).rgb;
-            let fc=evalSubpixelSkyFraction(resolved.rgb,boxCol,skyCol);
-            let fallbackSky=select(0.82,0.35,fg0 && fg1);
-            let fSky=mix(fallbackSky,fc.x,fc.y);
-            if(fSky<0.985){
-              let fgRgb=fgC.rgb*compExp1;
-              let fgOut=fgRgb+(1.0-fgEffA)*boxCol;
-              let skyOut=c.rgb+(1.0-effA)*skyCol;
-              let mixRgb=mix(fgRgb,c.rgb,fSky);
-              let mixA=mix(fgEffA,effA,fSky);
-              let rawExact=resolved.rgb+mixRgb-mixA*((1.0-fSky)*boxCol+fSky*skyCol);
-              return vec4f(clamp(rawExact,min(fgOut,skyOut),max(fgOut,skyOut)),mixA+(1.0-mixA)*resolved.a);
-            }
-          }
+          return composeAllSkyOppositeJitter(resolved,c,loadTemporalCloud(fgCoord),fgCoord,ctr1,fg0 && fg1,compExp1);
         }
       }
       return vec4f(c.rgb+(1.0-effA)*resolved.rgb,effA+(1.0-effA)*resolved.a);
@@ -269,33 +344,7 @@ fn composeTemporalCloudRaw(resolved:vec4f,pixel:vec4f)->vec4f {
       let cRgb=fgC.rgb*compExp1;
       let fgBase=vec4f(cRgb+(1.0-effA)*resolved.rgb,effA+(1.0-effA)*resolved.a);
       if(effA<0.92){
-        let boxColF=textureLoad(sceneColor,ctr1,0).rgb;
-        let boxLF=dot(boxColF,vec3f(0.2126,0.7152,0.0722));
-        let resLF=dot(resolved.rgb,vec3f(0.2126,0.7152,0.0722));
-        if(resLF>boxLF*1.08+0.0005){
-          let offs1=array<vec2i,16>(
-            vec2i(0,-1),vec2i(-1,0),vec2i(1,0),vec2i(0,1),
-            vec2i(-1,-1),vec2i(1,-1),vec2i(-1,1),vec2i(1,1),
-            vec2i(0,-2),vec2i(-2,0),vec2i(2,0),vec2i(0,2),
-            vec2i(-2,-2),vec2i(2,-2),vec2i(-2,2),vec2i(2,2)
-          );
-          var foundSky=false;
-          var skyCoord1=ctr1;
-          for(var si=0;si<16;si++){
-            let nq=clamp(ctr1+offs1[si],vec2i(0),hi);
-            if(temporalCloudComplete(nq)){
-              foundSky=true;
-              skyCoord1=nq;
-              break;
-            }
-          }
-          if(foundSky){
-            let fixedRgb=compensateSilhouetteSubpixelSky(
-              fgBase.rgb,resolved.rgb,cRgb,effA,0.0,ctr1,skyCoord1,pixel.xy/outSize,outSize,hi,compExp1
-            );
-            return vec4f(fixedRgb,fgBase.a);
-          }
-        }
+        return compensateFgSilhouetteEdge(fgBase,resolved,cRgb,effA,ctr1,hi,pixel.xy/outSize,outSize,hi,compExp1,false);
       }
       return fgBase;
     }
@@ -339,19 +388,9 @@ fn composeTemporalCloudRaw(resolved:vec4f,pixel:vec4f)->vec4f {
       blocked+=s*(tapEffA*weight);
     }}
     if(onlyBlkAndSky1 && fgTapFound1 && skyTapFound1){
-      let boxCol=textureLoad(sceneColor,fgTapCoord1,0).rgb;
-      let skyCol=textureLoad(sceneColor,skyTapCoord1,0).rgb;
-      let fc=evalSubpixelSkyFraction(resolved.rgb,boxCol,skyCol);
-      if(fc.y>0.12){
-        let effSkyA=mzCloseOpaqueCloudAlpha(skySample1.a);
-        let scRgb=skySample1.rgb*compExp1;
-        let skyOut=scRgb+(1.0-effSkyA)*skyCol;
-        let exactRgb=clamp(resolved.rgb+fc.x*(scRgb-effSkyA*skyCol),min(boxCol,skyOut),max(boxCol,skyOut));
-        if(fc.y>=0.98){
-          return vec4f(exactRgb,resolved.a);
-        }
-        let fbOut=clamp(cloud.rgb*compExp1+(1.0-cloud.a)*resolved.rgb+(scene.rgb*cloud.a-blocked.rgb),min(minTapOut1,boxCol),max(maxTapOut1,skyOut));
-        return vec4f(mix(fbOut,exactRgb,fc.y),resolved.a);
+      let ex1=composeBlkAndSkyExact(resolved,cloud,scene,blocked,skySample1,fgTapCoord1,skyTapCoord1,minTapOut1,maxTapOut1,compExp1);
+      if(ex1.a>0.5){
+        return vec4f(ex1.rgb,resolved.a);
       }
     }
     let directOut1=cloud.rgb*compExp1+(1.0-cloud.a)*resolved.rgb;
@@ -435,24 +474,7 @@ fn composeTemporalCloudRaw(resolved:vec4f,pixel:vec4f)->vec4f {
           }else if(ovFg.a<=-2.5){
             fgC=sampleTemporalCloudPartial((vec2f(fgCoord)+.5)/outSize,ovFg.r,inSize,inHi);
           }
-          let fgEffA=mzCloseOpaqueCloudAlpha(fgC.a);
-          if(effA>fgEffA+0.012){
-            let boxCol=textureLoad(sceneColor,fgCoord,0).rgb;
-            let skyCol=textureLoad(sceneColor,ctr,0).rgb;
-            let fc=evalSubpixelSkyFraction(resolved.rgb,boxCol,skyCol);
-            let cornerCrag=fg0 && fg1;
-            let fallbackSky=select(0.82,0.35,cornerCrag);
-            let fSky=mix(fallbackSky,fc.x,fc.y);
-            if(fSky<0.985){
-              let fgRgb=fgC.rgb*temporal.cloudComposition.x;
-              let fgOut=fgRgb+(1.0-fgEffA)*boxCol;
-              let skyOut=c.rgb+(1.0-effA)*skyCol;
-              let mixRgb=mix(fgRgb,c.rgb,fSky);
-              let mixA=mix(fgEffA,effA,fSky);
-              let rawExact=resolved.rgb+mixRgb-mixA*((1.0-fSky)*boxCol+fSky*skyCol);
-              return vec4f(clamp(rawExact,min(fgOut,skyOut),max(fgOut,skyOut)),mixA+(1.0-mixA)*resolved.a);
-            }
-          }
+          return composeAllSkyOppositeJitter(resolved,c,fgC,fgCoord,ctr,fg0 && fg1,temporal.cloudComposition.x);
         }
       }
       return vec4f(c.rgb+(1.0-effA)*resolved.rgb,effA+(1.0-effA)*resolved.a);
@@ -463,40 +485,15 @@ fn composeTemporalCloudRaw(resolved:vec4f,pixel:vec4f)->vec4f {
       let compExpSlope=temporal.cloudComposition.x;
       let c=vec4f(pc.rgb*compExpSlope,effA);
       let slopeOut=vec4f(c.rgb+(1.0-effA)*resolved.rgb,effA+(1.0-effA)*resolved.a);
-      // If this clipped mountain pixel sits directly on a 1px sky silhouette (`27_storm_ridge` y=450..865),
-      // `resolved` holds subpixel unclouded sky from jittered/panning TAA that `pc` (clipped at 3.4 km) does not cover!
       if(effA<0.92){
         let ctr=clamp(vec2i(pixel.xy),vec2i(0),hi);
-        let boxColS=textureLoad(sceneColor,ctr,0).rgb;
-        let boxLS=dot(boxColS,vec3f(0.2126,0.7152,0.0722));
-        let resLS=dot(resolved.rgb,vec3f(0.2126,0.7152,0.0722));
-        if(resLS>boxLS*1.08+0.0005){
-          let adj=findAdjacentSkyCoord(ctr,hi);
-          if(adj.z>0){
-            let fixedRgb=compensateSilhouetteSubpixelSky(slopeOut.rgb,resolved.rgb,c.rgb,effA,0.0,ctr,adj.xy,displayUv,inSize,inHi,compExpSlope);
-            return vec4f(fixedRgb,slopeOut.a);
-          }
-        }
+        return compensateFgSilhouetteEdge(slopeOut,resolved,c.rgb,effA,ctr,hi,displayUv,inSize,inHi,compExpSlope,true);
       }
       return slopeOut;
     }
-    // Check if an opaque silhouette pixel whose current jittered 2x2 taps saw only opaque geometry
-    // still holds subpixel unclouded sky inside TAA `resolved` (due to Halton jitter alternating across
-    // the 1px geometry-vs-sky edge). Early-out on >99.5% of interior pixels via 1 `sceneColor` luminance test!
     if(allBlk){
       let ctr=clamp(vec2i(pixel.xy),vec2i(0),hi);
-      let boxColB=textureLoad(sceneColor,ctr,0).rgb;
-      let boxLB=dot(boxColB,vec3f(0.2126,0.7152,0.0722));
-      let resLB=dot(resolved.rgb,vec3f(0.2126,0.7152,0.0722));
-      if(resLB<=boxLB*1.08+0.0005){
-        return resolved;
-      }
-      let adj=findAdjacentSkyCoord(ctr,hi);
-      if(adj.z==0){
-        return resolved;
-      }
-      let fixedRgb=compensateSilhouetteSubpixelSky(resolved.rgb,resolved.rgb,vec3f(0.0),0.0,0.0,ctr,adj.xy,displayUv,inSize,inHi,temporal.cloudComposition.x);
-      return vec4f(fixedRgb,resolved.a);
+      return compensateFgSilhouetteEdge(resolved,resolved,vec3f(0.0),0.0,ctr,hi,displayUv,inSize,inHi,temporal.cloudComposition.x,true);
     }
     let compExp=temporal.cloudComposition.x;
     var hasSkySample=false;
@@ -548,34 +545,21 @@ fn composeTemporalCloudRaw(resolved:vec4f,pixel:vec4f)->vec4f {
     // jittered covariance (scene*cloud.a - blocked), mathematically eliminating 1-2px black outlines
     // and bright halos whenever fSky differs from the jittered 2x2 sky weight.
     if(onlyBlkAndSky && fgTapFound && skyTapFound){
-      let boxCol=textureLoad(sceneColor,fgTapCoord,0).rgb;
-      let skyCol=textureLoad(sceneColor,skyTapCoord,0).rgb;
-      let fc=evalSubpixelSkyFraction(resolved.rgb,boxCol,skyCol);
-      if(fc.y>0.12){
-        let effSkyA=mzCloseOpaqueCloudAlpha(skySample.a);
-        let scRgb=skySample.rgb*compExp;
-        let skyOut=scRgb+(1.0-effSkyA)*skyCol;
-        let exactRgb=clamp(resolved.rgb+fc.x*(scRgb-effSkyA*skyCol),min(boxCol,skyOut),max(boxCol,skyOut));
-        if(fc.y>=0.98){
-          return vec4f(exactRgb,resolved.a);
-        }
-        let fbOut=clamp(cloud.rgb*compExp+(1.0-cloud.a)*resolved.rgb+(scene.rgb*cloud.a-blocked.rgb),min(minTapOut,boxCol),max(maxTapOut,skyOut));
-        return vec4f(mix(fbOut,exactRgb,fc.y),resolved.a);
+      let ex=composeBlkAndSkyExact(resolved,cloud,scene,blocked,skySample,fgTapCoord,skyTapCoord,minTapOut,maxTapOut,compExp);
+      if(ex.a>0.5){
+        return vec4f(ex.rgb,resolved.a);
       }
     }
     let directOut=cloud.rgb*compExp+(1.0-cloud.a)*resolved.rgb;
     let rawCovRgb=directOut+(scene.rgb*cloud.a-blocked.rgb);
     let safeRgb=clamp(rawCovRgb,min(minTapOut,directOut),max(maxTapOut,directOut));
     let baseOut=vec4f(safeRgb,cloud.a+(1.0-cloud.a)*resolved.a);
-    // Compensate any unclouded TAA sky fraction left inside `resolved` on a 1px opaque-vs-sky
-    // silhouette edge when Frame N's single jitter/pan phase has lower sky coverage than 16-phase TAA
-    // (including `27_storm_ridge` where Partial mountain taps carry 15..45% foreground mist in front of 96% storm clouds).
     if(fgTapFound && cloud.a<0.94){
       var hasRefSky=skyTapFound;
       var refSkyCoord=skyTapCoord;
       if(!hasRefSky && cloud.a<0.88){
         let ctr=clamp(vec2i(pixel.xy),vec2i(0),hi);
-        let adj=findAdjacentSkyCoord(ctr,hi);
+        let adj=findAdjacentSkyCoord(ctr,hi,true);
         if(adj.z>0){
           hasRefSky=true;
           refSkyCoord=adj.xy;
@@ -600,10 +584,6 @@ fn composeTemporalCloudRaw(resolved:vec4f,pixel:vec4f)->vec4f {
     }
     return baseOut;
   }
-  let effA=mzCloseOpaqueCloudAlpha(cloud.a);
-  let linRgb=cloud.rgb*temporal.cloudComposition.x+(1.0-effA)*resolved.rgb;
-  // covariance(T,S) avoids multiplying a foreground tap by an unrelated background cloud alpha.
-  return vec4f(linRgb+scene.rgb*effA-blocked.rgb,effA+(1.0-effA)*resolved.a);
 }
 fn composeTemporalCloud(resolved:vec4f,pixel:vec4f)->vec4f {
   let rFin=(bitcast<vec3u>(resolved.rgb)&vec3u(0x7f800000u))!=vec3u(0x7f800000u);

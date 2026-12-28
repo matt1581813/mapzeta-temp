@@ -226,12 +226,7 @@ fn lcProfileColumn(cell: vec2i, pitch: f32) -> LcProfileColumn {
 fn lcSlice(c: LcProfileColumn, h: f32) -> f32 {
   let p = c.base + vec3f(0.0, h * lc.cloudGeom.y / lc.cloudGeom.z, 0.0);
   let m = lcLayerAt(p, h, c.foot, c.climate, c.growth);
-  let rho = lcMacroDensity(m);
-  if (lcTier > 0u && rho <= 0.0 && m.valid && m.mass > -0.18) {
-    // Conservative occupancy floor wider than carved wisps (-0.17) and 3x3x3 dilated in lcScatterFinal.
-    return 0.00015;
-  }
-  return rho;
+  return lcMacroDensity(m);
 }
 
 @compute @workgroup_size(8, 8)
@@ -360,22 +355,36 @@ fn lcBuildLighting(@builtin(global_invocation_id) rawId: vec3u) {
   let total = textureLoad(lcColumnsAtlas, cell.xy, select(0, 1, farGrid), 0).x;
   let vertical = vec2f(here.y, max(0.0, total - here.y));
   var open = exp(-vertical);
-  var tail = lcBoundaryTail(vertical, open);
-  for (var i = 1; i < 5; i++) {
-    let d = lcOrdinate(i);
-    let optical = vec2f(lcBoundaryTau(p, d, here.x, sigma), lcBoundaryTau(p, -d, here.x, sigma));
-    let directT = exp(-optical);
-    open += directT;
-    tail += lcBoundaryTail(optical, directT);
+  var tail = vec2f(0.0);
+  if (lcTier == 0u) {
+    tail = lcBoundaryTail(vertical, open);
+    for (var i = 1; i < 5; i++) {
+      let d = lcOrdinate(i);
+      let optical = vec2f(lcBoundaryTau(p, d, here.x, sigma), lcBoundaryTau(p, -d, here.x, sigma));
+      let directT = exp(-optical);
+      open += directT;
+      tail += lcBoundaryTail(optical, directT);
+    }
+  } else {
+    // Runtime tiers (RPNN v2) only consume upper-hemisphere openness `open.x` (`medium.z`);
+    // lower-hemisphere boundary optical depth and diffuse closure `tail` are never read.
+    for (var i = 1; i < 5; i++) {
+      let d = lcOrdinate(i);
+      open.x += exp(-lcBoundaryTau(p, d, here.x, sigma));
+    }
   }
   let value = vec4f(tau, here.y, open.x * 0.2, here.x);
   textureStore(lcLightOut, vec3i(id), value);
 
-  // Unit direct beam and two hemispheres of unit boundary radiance.
-  let ambient = 0.1 * open;
+  // Unit direct beam and (reference-only) two hemispheres of unit boundary radiance.
+  let ambient = select(vec2f(0.0), 0.1 * open, lcTier == 0u);
   textureStore(lcSourceOut, vec3i(id), vec4f(exp(-tau), ambient, here.x));
   // Seed only the sum. Feeding the closure into lcSource would scatter it three more times.
-  textureStore(lcOrdersOut, vec3i(id), vec4f(0.0, 0.0, ambient + 0.1 * tail));
+  textureStore(
+    lcOrdersOut,
+    vec3i(id),
+    vec4f(0.0, 0.0, select(vec2f(0.0), ambient + 0.1 * tail, lcTier == 0u))
+  );
 }
 
 fn lcIncident(en: vec2f, h: f32) -> vec4f {
@@ -393,7 +402,11 @@ fn lcIncident(en: vec2f, h: f32) -> vec4f {
 
 // Each dispatch advances only the previous collision source. The accumulator
 // is never fed back into the transport, including for sky and ground.
-fn lcScatterCore(rawId: vec3u, writeOccupancy: bool) {
+// On runtime tiers (`lcTier > 0u`), diffuse channels (`.gb`) are unused by RPNN v2 so we
+// accumulate scalar solar scattering only and pack `(O3, O2, O4, 0)` directly into `lcOrdersOut`
+// so `lcCachedIrradiance` retrieves exact `vec3f(O2, O3, O4)` from a single `lcOrders` fetch.
+@compute @workgroup_size(8, 8)
+fn lcScatter(@builtin(global_invocation_id) rawId: vec3u) {
   let zOffset = u32(max(0.0, lc.ozoneExtinction.w) + 0.5);
   let id = vec3u(rawId.xy, rawId.z + zOffset);
   if (i32(id.z) >= lcNearCount + lcFarCount) {
@@ -405,6 +418,30 @@ fn lcScatterCore(rawId: vec3u, writeOccupancy: bool) {
   let depth = lc.cloudGeom.y;
   let sigma = lcCloudExtinctionCoeff();
   let edges = vec3f(53.0, 176.0, 535.0);
+  if (lcTier > 0u) {
+    var incomingSolar = 0.0;
+    for (var i = 0; i < 10; i++) {
+      let d = lcOrdinate(i);
+      let reach = depth * (select(0.0, 1.0, d.z > 0.0) - p.z) / d.z;
+      var tr = 1.0;
+      var start = 0.0;
+      for (var j = 0; j < 3; j++) {
+        let end = min(reach, edges[j]);
+        let t = mix(start, end, select(0.5, 0.6666667, j == 0));
+        var v = lcIncident(p.xy + t * d.xy, p.z + t * d.z / depth);
+        if (j == 0) { v = mix(centre, v, 0.75); }
+        let after = tr * exp(-sigma * (end - start) * v.a);
+        incomingSolar += (tr - after) * v.r;
+        tr = after;
+        start = end;
+        if (end >= reach) { break; }
+      }
+    }
+    let nextSolar = incomingSolar * (lcAlbedo() * 0.1);
+    textureStore(lcSourceOut, vec3i(id), vec4f(nextSolar, 0.0, 0.0, centre.a));
+    textureStore(lcOrdersOut, vec3i(id), vec4f(centre.r, sums.r, nextSolar, 0.0));
+    return;
+  }
   var incoming = vec3f(0.0);
   for (var i = 0; i < 10; i++) {
     let d = lcOrdinate(i);
@@ -424,42 +461,9 @@ fn lcScatterCore(rawId: vec3u, writeOccupancy: bool) {
     }
   }
   let next = incoming * (lcAlbedo() * 0.1);
-  var outG = next.g;
-  // `gen.source.g` 3D occupancy is ONLY consumed by `lcEmptyRun3D` (`lcTier >= 2u`, near-cascade slices `id.z < lcNearCount`).
-  if (writeOccupancy && lcTier >= 2u && i32(id.z) < lcNearCount) {
-    // Pack exact 3x3x3 conservative max-occupancy into final gen.source.g (unused by march)
-    // via 8 trilinear taps at (±0.5, ±0.5, ±0.5), strictly clamped inside Near or Far Z band.
-    let farGrid = i32(id.z) >= lcNearCount;
-    let zMin = f32(select(0, lcNearCount, farGrid)) + 0.5;
-    let zMax = f32(select(lcNearCount, lcNearCount + lcFarCount, farGrid)) - 0.5;
-    let invDims = vec3f(1.0 / lcGridSize, 1.0 / lcGridSize, 1.0 / f32(lcNearCount + lcFarCount));
-    let c = vec3f(f32(id.x) + 0.5, f32(id.y) + 0.5, f32(id.z) + 0.5);
-    var occ = centre.a;
-    for (var dz = -1; dz <= 1; dz += 2) {
-      let zTap = clamp(c.z + 0.5 * f32(dz), zMin, zMax) * invDims.z;
-      for (var dy = -1; dy <= 1; dy += 2) {
-        let yTap = clamp(c.y + 0.5 * f32(dy), 0.5, lcGridSize - 0.5) * invDims.y;
-        for (var dx = -1; dx <= 1; dx += 2) {
-          let xTap = clamp(c.x + 0.5 * f32(dx), 0.5, lcGridSize - 0.5) * invDims.x;
-          occ = max(occ, textureSampleLevel(lcSource, lcClampLinear, vec3f(xTap, yTap, zTap), 0.0).a);
-        }
-      }
-    }
-    outG = occ;
-  }
-  textureStore(lcSourceOut, vec3i(id), vec4f(next.r, outG, next.b, centre.a));
+  textureStore(lcSourceOut, vec3i(id), vec4f(next.r, next.g, next.b, centre.a));
   // Dispatch three holds solar orders 3,2 and boundary orders 1..4 plus the tail.
   textureStore(lcOrdersOut, vec3i(id), vec4f(centre.r, sums.r, sums.ba + next.gb));
-}
-
-@compute @workgroup_size(8, 8)
-fn lcScatter(@builtin(global_invocation_id) id: vec3u) {
-  lcScatterCore(id, false);
-}
-
-@compute @workgroup_size(8, 8)
-fn lcScatterFinal(@builtin(global_invocation_id) id: vec3u) {
-  lcScatterCore(id, true);
 }
 
 // Column-coherent time-sliced 3D signed macro scalar field builder (256x256x64 Mip 0:

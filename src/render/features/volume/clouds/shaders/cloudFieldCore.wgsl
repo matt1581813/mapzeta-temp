@@ -33,10 +33,6 @@ fn lcDetailGrain4(uv: vec3f, lod: f32) -> vec4f {
   return textureSampleLevel(lcDetailNoiseTex, lcRepeatLinear, uv, lod);
 }
 
-fn lcCurlSample(uv: vec2f) -> vec4f {
-  return textureSampleLevel(lcCurlNoiseTex, lcRepeatLinear, uv, 0.0) * 2.0 - vec4f(1.0);
-}
-
 fn lcWeatherUV(pRef: vec3f) -> vec2f {
   return (pRef.xz + LC_WEATHER_SLOPE * pRef.y) / LC_CELL_PERIOD + LC_WEATHER_SHIFT;
 }
@@ -655,38 +651,50 @@ fn lcMacroDensityOnly(relPos: vec3f, h: f32, footRef: f32) -> f32 {
   return lcMacroDensity(lcEvalMacroField(lcToRefPos(relPos, h), h, footRef));
 }
 
-// The body is a filtered liquid-water fraction. Broaden the entrainment zone
-// of a sheet at its upper surface independently of the basal lifting profile.
-fn lcBody(m: LcMacroField, mass: f32, foot: f32) -> f32 {
-  let tower = smoothstep(select(0.13, 0.06, lcTier > 0u), select(0.58, 0.46, lcTier > 0u), m.hCol) * (1.0 - m.calmSheet);
+// Shared liquid-water transfer function used identically by `lcBody` (with close-range entrainment mist),
+// `lcSolarMacroDensity`, and `lcSolarMacroAt` (solar probes without near-camera mist).
+fn lcBodyTransfer(
+  mass: f32,
+  condensation: f32,
+  hCol: f32,
+  hardBase: f32,
+  calmSheet: f32,
+  foot: f32,
+  includeNearMist: bool
+) -> f32 {
+  let tower = smoothstep(select(0.13, 0.06, lcTier > 0u), select(0.58, 0.46, lcTier > 0u), hCol) * (1.0 - calmSheet);
   let rainSharp = select(0.0, smoothstep(0.05, 0.42, lc.cloudWeather.y), lcTier > 0u);
   let hard = max(
-    saturate(0.48 * m.convection + 0.24 * m.heroSeed + 0.16 * m.cloudType
-             + 0.42 * tower - 0.48 * m.calmSheet),
+    saturate(hardBase + 0.42 * tower - 0.48 * calmSheet),
     0.44 * rainSharp
   );
-  let deck = lc.organization.w * lc.organization.w * smoothstep(0.32, 0.61, m.hCol);
+  let deck = lc.organization.w * lc.organization.w * smoothstep(0.32, 0.61, hCol);
   let farAaSpread = select(0.0, 0.092 * smoothstep(26.0, 145.0, foot), lcTier > 0u);
-  let nearWispSpread = select(0.0, 0.042 * (1.0 - smoothstep(0.5, 4.2, foot)), lcTier > 0u);
-  let basalMistSpread = select(
-    0.0,
-    0.056 * (1.0 - smoothstep(0.12, 0.76, m.condensation)) * (1.0 - smoothstep(1.2, 6.8, foot)),
-    lcTier > 0u
-  );
-  let fairEdgeMist = select(
-    0.0,
-    0.009 * (1.0 - smoothstep(0.32, 0.58, lc.cloudWeather.x)) * (1.0 - smoothstep(-0.02, 0.06, mass)) * (1.0 - smoothstep(4.0, 22.0, foot)),
-    lcTier > 0u
-  );
+  var mistSpread = 0.0;
+  if (includeNearMist && lcTier > 0u) {
+    let nearWispSpread = 0.042 * (1.0 - smoothstep(0.5, 4.2, foot));
+    let basalMistSpread = 0.056 * (1.0 - smoothstep(0.12, 0.76, condensation)) * (1.0 - smoothstep(1.2, 6.8, foot));
+    let fairEdgeMist = 0.009 * (1.0 - smoothstep(0.32, 0.58, lc.cloudWeather.x))
+                     * (1.0 - smoothstep(-0.02, 0.06, mass))
+                     * (1.0 - smoothstep(4.0, 22.0, foot));
+    mistSpread = nearWispSpread + basalMistSpread + fairEdgeMist;
+  }
   let nearSpreadCoeff = select(0.052, mix(0.016, 0.044, smoothstep(14.0, 34.0, foot)), lcTier > 0u);
-  let spread = (0.062 * deck + nearWispSpread + basalMistSpread + fairEdgeMist + nearSpreadCoeff * smoothstep(3.0, 42.0, foot) + farAaSpread) * (1.0 - 0.44 * rainSharp);
+  let spread = (0.062 * deck + mistSpread + nearSpreadCoeff * smoothstep(3.0, 42.0, foot) + farAaSpread) * (1.0 - 0.44 * rainSharp);
   let nearFirm = select(0.0, smoothstep(1.4, 4.5, foot) * (1.0 - smoothstep(5.5, 17.0, foot)), lcTier > 0u);
   let hiLo = mix(0.225, 0.195, nearFirm);
   let hiHi = mix(0.103, 0.090, nearFirm);
   let body = smoothstep(mix(-0.046, -0.014, hard) - spread,
                         mix(hiLo, hiHi, hard) + spread, mass);
   let softOnset = select(1.0, smoothstep(0.0, 0.22, body), lcTier > 0u);
-  return body * softOnset * (1.0 - smoothstep(0.88 - 0.13 * deck, 1.0, m.hCol)) * m.condensation;
+  return body * softOnset * (1.0 - smoothstep(0.88 - 0.13 * deck, 1.0, hCol)) * condensation;
+}
+
+// The body is a filtered liquid-water fraction. Broaden the entrainment zone
+// of a sheet at its upper surface independently of the basal lifting profile.
+fn lcBody(m: LcMacroField, mass: f32, foot: f32) -> f32 {
+  let hardBase = 0.48 * m.convection + 0.24 * m.heroSeed + 0.16 * m.cloudType;
+  return lcBodyTransfer(mass, m.condensation, m.hCol, hardBase, m.calmSheet, foot, true);
 }
 
 // Smooth unclamped 4-channel signed macro field evaluator for the 256x256x64 3D field cache:
@@ -799,23 +807,6 @@ fn lcSolarMacroDensity(relPos: vec3f, h: f32, footRef: f32) -> f32 {
     return 0.0;
   }
 
-  let tower = smoothstep(select(0.13, 0.06, lcTier > 0u), select(0.58, 0.46, lcTier > 0u), hCol) * (1.0 - ev.calmSheet);
-  let rainSharp = select(0.0, smoothstep(0.05, 0.42, lc.cloudWeather.y), lcTier > 0u);
-  let hard = max(
-    saturate(0.48 * growth.convection + 0.24 * ev.heroSeed + 0.16 * climate.g
-             + 0.42 * tower - 0.48 * ev.calmSheet),
-    0.44 * rainSharp
-  );
-  let deckTop = overcastW * smoothstep(0.32, 0.61, hCol);
-  let foot = 10.7 * exp2(ev.billowLod);
-  let farAaSpread = select(0.0, 0.092 * smoothstep(26.0, 145.0, foot), lcTier > 0u);
-  let nearSpreadCoeff = select(0.052, mix(0.016, 0.044, smoothstep(14.0, 34.0, foot)), lcTier > 0u);
-  let spread = (0.062 * deckTop + nearSpreadCoeff * smoothstep(3.0, 42.0, foot) + farAaSpread) * (1.0 - 0.44 * rainSharp);
-  let nearFirm = select(0.0, smoothstep(1.4, 4.5, foot) * (1.0 - smoothstep(5.5, 17.0, foot)), lcTier > 0u);
-  let hiLo = mix(0.225, 0.195, nearFirm);
-  let hiHi = mix(0.103, 0.090, nearFirm);
-  let body = smoothstep(mix(-0.046, -0.014, hard) - spread,
-                        mix(hiLo, hiHi, hard) + spread, ev.mass);
-  let softOnset = select(1.0, smoothstep(0.0, 0.22, body), lcTier > 0u);
-  return body * softOnset * (1.0 - smoothstep(0.88 - 0.13 * deckTop, 1.0, hCol)) * condensation;
+  let hardBase = 0.48 * growth.convection + 0.24 * ev.heroSeed + 0.16 * climate.g;
+  return lcBodyTransfer(ev.mass, condensation, hCol, hardBase, ev.calmSheet, 10.7 * exp2(ev.billowLod), false);
 }

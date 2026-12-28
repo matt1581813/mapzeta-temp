@@ -1,103 +1,26 @@
-﻿// One low shell. The MRT stores premultiplied linear HDR / lutRadScale and metres.
-struct LcMarchOut {
-  @location(0) color: vec4f,
-  @location(1) distM: f32,
-};
+﻿// Runtime (lcTier >= 1u) volumetric cloud density, 3D macro pyramid DDA, RPNN v2 context,
+// and cached-base/local-delta radiance evaluators.
+// Requires: cloudFieldCore.wgsl + cloudRpnnInference.wgsl + cloudMarchCommon.wgsl.
 
 @group(1) @binding(12) var lcMacroFieldTex: texture_3d<f32>;
 
-// Lab pipeline specializations. Default frames attach no diagnostic buffers.
-override lcProbe: u32 = 0u;
-override lcSubsteps: u32 = 1u;
-override lcSkip: bool = true;
-override lcPattern: u32 = 0u;
-override lcFilterScale: f32 = 1.0;
-
-fn lcPathTransmittanceRgb(dir: vec3f, distM: f32) -> vec3f {
-  let dKm = distM * 0.001;
-  let h0 = max(0.0, lcHeightAt(dir * (distM * 0.211324865)) * 0.001);
-  let h1 = max(0.0, lcHeightAt(dir * (distM * 0.788675135)) * 0.001);
-  let avgExt = (lcAtmExtinction(lcAtmDensity(h0)) + lcAtmExtinction(lcAtmDensity(h1))) * 0.5;
-  return exp(-avgExt * dKm);
+// Runtime tiers pack `(O3, O2, O4, 0)` directly into `lcOrders` during `lcScatter`,
+// eliminating the `lcSource` 3D texture fetch and keeping fragment sampled textures <= 16.
+fn lcCachedIrradiance(en: vec2f, h: f32, farGrid: bool) -> LcIrradiance {
+  let uv = lcSampleAtlasUv(en, h, farGrid);
+  let sums = textureSampleLevel(lcOrders, lcClampLinear, uv, 0.0);
+  let nearW = select(1.0, 0.0, farGrid);
+  let medium = lcSampleReadLight(en, h, nearW);
+  let below = max(0.0, lcSampleReadColumn(en, nearW).x - medium.y);
+  return LcIrradiance(sums.grb, vec2f(0.0), medium, below);
 }
 
-// Bound the altitude over the portion of the ray inside this weather cell.
-// Uses the published front generation's frozen world anchor and grid origin so
-// time-sliced cache updates never mis-cull clouds across grid snap boundaries.
-// On lcTier > 0u, traverses up to 24 consecutive empty 2D cells across Near (+-6.5 km),
-// Far (+-42 km), and SuperFar (+-130 km) cascades in a tight internal DDA loop so clear-sky
-// rays neither thrash the outer march loop nor march 450 empty 3D steps beyond 43.5 km.
-fn lcEmptyCellStep(p: vec3f, dir: vec3f, velocity: vec2f, remLen: f32) -> f32 {
-  let en = lcHorizontal(p) + lcActiveFieldShift();
-  var pitch = lcNearPitch();
-  var grid = lcActiveNearOrigin() + en / pitch;
-  var layer = 0;
-  if (any(grid < vec2f(0.0)) || any(grid >= vec2f(lcGridSize))) {
-    pitch = lcFarPitch();
-    grid = lcActiveFarOrigin() + en / pitch;
-    layer = 1;
-    if (any(grid < vec2f(0.0)) || any(grid >= vec2f(lcGridSize))) {
-      if (lcTier == 0u || lc.cloudWeather.x >= 0.53) {
-        return 0.0;
-      }
-      pitch = lcSuperFarPitch();
-      grid = lcActiveSuperFarOrigin() + en / pitch;
-      layer = 2;
-      if (any(grid < vec2f(0.0)) || any(grid >= vec2f(lcGridSize))) {
-        return 0.0;
-      }
-    }
-  }
-  let bounds = textureLoad(lcColumnsAtlas, vec2i(grid), layer, 0).yz * lc.cloudGeom.y;
-  let h = lcHeightAt(p) - lc.cloudGeom.x;
-  if (h >= bounds.x && h <= bounds.y) {
-    return 0.0;
-  }
-  let rate = velocity / pitch;
-  let edge = select(fract(grid), vec2f(1.0) - fract(grid), rate > vec2f(0.0));
-  let exitM = edge / max(abs(rate), vec2f(1e-10));
-  let run = min(remLen, min(exitM.x, exitM.y));
-  if (bounds.x > bounds.y) {
-    return run;
-  }
-  let up = normalize(lc.localUp.xyz + p / (lc.planet.x + lc.camForward.w));
-  let slope = dot(up, dir);
-  if (h < bounds.x) {
-    return min(run, (bounds.x - h) / max(1e-7, slope + 0.5 * run / lc.planet.x));
-  }
-  return min(run, (h - bounds.y) / max(1e-7, -slope));
-}
-
-// Minimal-VGPR multi-cell 2D DDA empty-space skipper (only 2 loop scalars `curT, iter`, preserving full SM warp
-// occupancy across `lcTraceCloudRay` while collapsing up to 8 consecutive empty Near/Far/SuperFar cells per step).
-fn lcEmptyRun(pStart: vec3f, dir: vec3f, velocity: vec2f, lengthM: f32) -> f32 {
-  if (lcTier == 0u) {
-    return lcEmptyCellStep(pStart, dir, velocity, lengthM);
-  }
-  var curT = 0.0;
-  for (var iter = 0; iter < 8; iter++) {
-    let remLen = lengthM - curT;
-    if (remLen <= 0.0) {
-      break;
-    }
-    let run = lcEmptyCellStep(pStart + dir * curT, dir, velocity, remLen);
-    if (run <= 0.0) {
-      break;
-    }
-    if (run >= remLen) {
-      return lengthM;
-    }
-    curT = min(lengthM, curT + run + 0.25);
-  }
-  return select(0.0, max(0.0, curT - 0.25), curT > 0.0);
-}
-
-// Conservative 3-level hierarchical 3D Max-Mass Pyramid DDA empty-space skipper across Near (+-8.1 km @ 64 m)
-// and Mid (+-20.3 km @ 160 m) cascades (`Mip 3 -> Mip 2 -> Mip 1`).
+// Conservative 3-level hierarchical 3D Max-Mass Pyramid DDA empty-space skipper across Near (+-10.24 km @ 80 m)
+// and Mid (+-36.86 km @ 288 m) cascades (`Mip 3 -> Mip 2 -> Mip 1`).
 // Every Mip-1 cell bounds the exact 4x4x4 trilinear convex hull of Mip-0 signed `(macroMass, condensation)`,
 // with exact curved-Earth convex vertical exit distance so grazing cloud-sea crowns (`04_cloud_top`) never clip.
 fn lcEmptyRun3D(pStart: vec3f, dir: vec3f, velocity: vec2f, maxLenM: f32) -> f32 {
-  if (lcTier == 0u || maxLenM <= 8.0) {
+  if (maxLenM <= 8.0) {
     return 0.0;
   }
   let shift = lcActiveFieldShift();
@@ -215,9 +138,6 @@ fn lcEvalMacroFieldFast(
   needCondensation: bool,
   needBillow: bool
 ) -> LcMacroField {
-  if (lcTier == 0u) {
-    return lcEvalMacroFieldMarch(pRef, h, footRef, massCutoff, needCondensation);
-  }
   if (h <= 0.0 || h >= 1.0) {
     var outEmpty: LcMacroField;
     outEmpty.mass = select(-0.25, -1.0, h >= 1.0);
@@ -292,76 +212,6 @@ fn lcEvalMacroFieldFast(
     out.billow = vec4f(0.5);
   }
   return out;
-}
-
-fn lcJitterStatic(pixel: vec2u) -> vec2f {
-  let addr = pixel & vec2u(63u);
-  return textureLoad(lcBlueNoiseTex, vec2i(addr), 0).ra;
-}
-
-fn lcJitter(pixel: vec2u) -> vec2f {
-  // lcBlueNoiseTex is a 64x64 toroidal Void-and-Cluster texture; direct modulo preserves seamless
-  // blue-noise anti-correlation across 64px tile boundaries without block-edge vertical seams.
-  let blue = lcJitterStatic(pixel);
-  if (lcTier > 0u) {
-    // Pure spatial 64x64 Void-and-Cluster blue noise breaks near/mid/far raymarch step bands across every
-    // 2x2 Bayer block and upsample kernel while keeping deterministic rays 100% temporally rock-solid (zero
-    // 4-frame cycle phase jumps across carved wispy cloud perimeters).
-    return blue;
-  }
-  // Reference mode retains exact fixed sequence.
-  return fract(blue + vec2f(0.37, 0.61) * f32(lcPattern));
-}
-
-// X is extinction density. YZ are the lifting fraction and uncarved density
-// for the diagnostic quadrature. Footprints use reference metres.
-fn lcDensity(p: vec3f, foot: f32) -> vec3f {
-  let h = (lcHeightAt(p) - lc.cloudGeom.x) / lc.cloudGeom.y;
-  let m = lcEvalMacroField(lcToRefPos(p, h), h, foot);
-  if (!m.valid) {
-    return vec3f(0.0);
-  }
-  let tower = smoothstep(select(0.13, 0.06, lcTier > 0u), select(0.58, 0.46, lcTier > 0u), m.hCol) * (1.0 - m.calmSheet);
-  let edge = 1.0 - smoothstep(0.14, 0.46, min(m.mass, m.base));
-  let support = smoothstep(-0.17, -0.025, m.mass);
-  let amount = lc.cloudWeather.w * support * edge * (1.0 - 0.68 * m.calmSheet)
-             * (1.0 - smoothstep(10.0, 46.0, foot));
-  var mass = m.mass;
-  if (amount > 0.0) {
-    let flow = lc.cloudFlow.xyz;
-    let curlUv = (m.q.xz + flow.xz * 0.04) / 1590.0 + m.hCol * vec2f(0.12, -0.09);
-    let curl = textureSampleLevel(lcCurlNoiseTex, lcRepeatLinear, curlUv,
-                                  log2(max(1.0, foot * (128.0 / 1590.0)))) * 2.0 - vec4f(1.0);
-    let q = m.q + vec3f(curl.x, 0.32 * curl.z, curl.y) * mix(37.0, 19.0, tower)
-          + (m.billow.gar - vec3f(0.49)) * vec3f(54.0, -37.0, 48.0);
-    let mid = lcDetailGrain4((q.yzx + flow.yzx * 0.06) / 386.0 + vec3f(0.18, 0.27, 0.09),
-                             log2(max(1.0, foot * (78.0 / 386.0))));
-    // Rounded Worley maxima build lobes. Their saddles cut narrower seams.
-    let bud = mid.r - 0.48;
-    var carve = mix(0.16, 0.31, tower) * bud + 0.074 * (mid.g - 0.54)
-              + 0.065 * (mid.b - 0.48) - 0.032 * tower * (1.0 - smoothstep(0.20, 0.45, mid.r));
-    // Only the shoulders of coherent parent lobes carry subsidiary clefts.
-    let parent = smoothstep(0.35, 0.67, m.billow.r) * (1.0 - m.calmSheet);
-    let fold = parent * smoothstep(0.21, 0.55, m.hCol) * (1.0 - smoothstep(4.0, 17.0, foot));
-    carve += fold * (0.078 * bud - 0.058 * (1.0 - smoothstep(0.20, 0.50, mid.r)));
-    let fine = 1.0 - smoothstep(2.8, 11.5, foot);
-    if (fine > 0.0) {
-      let nested = q.zxy + (mid.gbr - vec3f(0.5)) * vec3f(23.0, -17.0, 28.0);
-      let small = lcDetailGrain4((nested + flow.zxy * 0.13) / 137.0 + vec3f(0.07, 0.53, 0.31),
-                                 log2(max(1.0, foot * (72.0 / 137.0))));
-      carve += fine * (0.072 + 0.050 * tower) * (small.r - 0.48);
-      let rim = (1.0 - smoothstep(0.02, 0.16, min(mass, m.base))) * (1.0 - smoothstep(1.1, 4.2, foot));
-      if (rim > 0.0) {
-        let wisp = lcDetailGrain4((q + flow * 0.16 + (small.rgb - vec3f(0.5)) * 9.0)
-                                  / vec3f(54.0, 46.0, 61.0), log2(max(1.0, foot * 1.30)));
-        carve += rim * (0.034 * (wisp.g - 0.54) + 0.019 * (wisp.b - 0.48));
-      }
-    }
-    mass += amount * carve * (0.69 + 0.61 * tower);
-  }
-  var body = 0.0;
-  if (lcProbe == 5u) { body = lcBody(m, m.mass, foot); }
-  return vec3f(lcBody(m, mass, foot), m.condensation, body);
 }
 
 // Tier-specialized procedural density evaluator taking an already-evaluated LcMacroField.
@@ -569,39 +419,8 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
   return lcBody(m, mass, foot);
 }
 
-fn lcDensityFast(p: vec3f, foot: f32, trans: f32) -> f32 {
-  let h = (lcHeightAt(p) - lc.cloudGeom.x) / lc.cloudGeom.y;
-  let m = lcEvalMacroField(lcToRefPos(p, h), h, foot);
-  return lcCarveDensityFast(m, foot, trans);
-}
-
-fn lcDualHg(mu: f32, scale: f32) -> f32 {
-  return mix(mzHenyeyGreensteinPhase(-0.29 * scale, mu),
-             mzHenyeyGreensteinPhase(0.79 * scale, mu), 0.76);
-}
-
-// Stable positive root from a point inside the outer sphere.
-fn lcRoofDistance(alt: f32, mu: f32) -> f32 {
-  let top = lc.cloudGeom.x + lc.cloudGeom.y;
-  let b = (lc.planet.x + alt) * mu;
-  let c = (top - alt) * (2.0 * lc.planet.x + top + alt);
-  let root = sqrt(b * b + c);
-  if (b > 0.0) {
-    return c / (root + b);
-  }
-  return root - b;
-}
-
-fn lcMacroAt(p: vec3f, foot: f32) -> f32 {
-  let h = (lcHeightAt(p) - lc.cloudGeom.x) / lc.cloudGeom.y;
-  return lcMacroDensityOnly(p, h, foot);
-}
-
 fn lcSolarMacroAt(p: vec3f, foot: f32) -> f32 {
   let h = (lcHeightAt(p) - lc.cloudGeom.x) / lc.cloudGeom.y;
-  if (lcTier == 0u) {
-    return lcSolarMacroDensity(p, h, foot);
-  }
   if (h <= 0.0 || h >= 1.0) {
     return 0.0;
   }
@@ -619,21 +438,9 @@ fn lcSolarMacroAt(p: vec3f, foot: f32) -> f32 {
     let cond = clamp(vox.g, 0.0, 1.0);
     let hCol = clamp(vox.b, 0.0, 1.0);
     let overcastW = lc.organization.w * lc.organization.w;
-    let rainSharp = smoothstep(0.05, 0.42, lc.cloudWeather.y);
     let calmSheet = clamp((0.28 - vox.a) * 1.15, 0.0, 1.0) * overcastW;
     let hardBase = clamp(vox.a + 0.60 * calmSheet, 0.0, 1.0);
-    let tower = smoothstep(0.06, 0.46, hCol) * (1.0 - calmSheet);
-    let hard = max(saturate(hardBase + 0.42 * tower - 0.48 * calmSheet), 0.44 * rainSharp);
-    let deckTop = overcastW * smoothstep(0.32, 0.61, hCol);
-    let farAaSpread = 0.092 * smoothstep(26.0, 145.0, foot);
-    let nearSpreadCoeff = mix(0.016, 0.044, smoothstep(14.0, 34.0, foot));
-    let spread = (0.062 * deckTop + nearSpreadCoeff * smoothstep(3.0, 42.0, foot) + farAaSpread) * (1.0 - 0.44 * rainSharp);
-    let nearFirm = smoothstep(1.4, 4.5, foot) * (1.0 - smoothstep(5.5, 17.0, foot));
-    let hiLo = mix(0.225, 0.195, nearFirm);
-    let hiHi = mix(0.103, 0.090, nearFirm);
-    let body = smoothstep(mix(-0.046, -0.014, hard) - spread, mix(hiLo, hiHi, hard) + spread, vox.r);
-    let softOnset = smoothstep(0.0, 0.22, body);
-    cachedRho = body * softOnset * (1.0 - smoothstep(0.88 - 0.13 * deckTop, 1.0, hCol)) * cond;
+    cachedRho = lcBodyTransfer(vox.r, cond, hCol, hardBase, calmSheet, foot, false);
   }
   if (outerW < 1.0) {
     return mix(lcSolarMacroDensity(p, h, foot), cachedRho, outerW);
@@ -641,93 +448,31 @@ fn lcSolarMacroAt(p: vec3f, foot: f32) -> f32 {
   return cachedRho;
 }
 
-// Trace the first optical interval with the moving detailed medium. Use the
-// cumulative cache only at the far endpoint, never again at the start.
-// X is the complete optical depth, Y the resolved first interval alone.
-fn lcSolarPath(p: vec3f, sun: vec3f, rho: f32, foot: f32, reach: f32, sigma: f32) -> vec2f {
-  let first = min(43.0, reach);
-  let r = lcDensity(p + sun * (first * 0.6666667), foot).x;
-  var mass = first * (0.25 * rho + 0.75 * r);
-  let firstTau = sigma * mass;
-  if (first >= reach) { return vec2f(firstTau); }
-  let end = min(reach, 146.0);
-  mass += (end - first) * lcMacroAt(p + sun * (0.5 * (first + end)), max(foot, 5.0));
-  if (end >= reach) { return vec2f(sigma * mass, firstTau); }
-  let q = p + sun * end;
-  let en = lcHorizontal(q);
-  let w = lcSampleFieldWeights(en);
-  var tail = 0.0;
-  if (w.y < 1.0) {
-    let edges = array<f32, 6>(353.0, 744.0, 1530.0, 3280.0, 7630.0, 18400.0);
-    var start = end;
-    for (var i = 0; i < 6; i++) {
-      let stop = min(reach, edges[i]);
-      let ds = stop - start;
-      let scale = max(foot, min(144.0, 0.34 * ds) / lc.cloudGeom.z);
-      tail += sigma * ds * lcMacroAt(p + sun * (0.5 * (start + stop)), scale);
-      start = stop;
-      if (stop >= reach) { break; }
-    }
-  }
-  if (w.y > 0.0) {
-    let h = (lcHeightAt(q) - lc.cloudGeom.x) / lc.cloudGeom.y;
-    if (h > 0.0 && h < 1.0) { tail = mix(tail, lcSampleReadLight(en, h, w.x).r, w.y); }
-  }
-  return vec2f(sigma * mass + tail, firstTau);
-}
-
-struct LcIrradiance {
-  // RGB are the incident coefficients for solar orders 2, 3 and 4.
-  solar: vec3f,
-  diffuse: vec2f,
-  medium: vec4f,
-  below: f32,
-};
-
-fn lcCachedIrradiance(en: vec2f, h: f32, farGrid: bool) -> LcIrradiance {
-  let uv = lcSampleAtlasUv(en, h, farGrid);
-  let current = textureSampleLevel(lcSource, lcClampLinear, uv, 0.0);
-  let sums = textureSampleLevel(lcOrders, lcClampLinear, uv, 0.0);
-  let nearW = select(1.0, 0.0, farGrid);
-  let medium = lcSampleReadLight(en, h, nearW);
-  let below = max(0.0, lcSampleReadColumn(en, nearW).x - medium.y);
-  return LcIrradiance(vec3f(sums.gr, current.r), sums.ba, medium, below);
-}
-
-fn lcBlendIrradiance(a: LcIrradiance, b: LcIrradiance, w: f32) -> LcIrradiance {
-  return LcIrradiance(mix(a.solar, b.solar, w), mix(a.diffuse, b.diffuse, w),
-                      mix(a.medium, b.medium, w), mix(a.below, b.below, w));
-}
-
-fn lcIrradiance(p: vec3f, h: f32, up: vec3f, rho: f32, tau: f32, sigma: f32) -> LcIrradiance {
-  let en = lcHorizontal(p);
-  let w = lcSampleFieldWeights(en);
-  var field: LcIrradiance;
-  if (w.y < 1.0) {
-    // Beyond 41.6 km close the angular mean locally with the two actual
-    // half-column optical depths. Every extra collision costs another capture.
-    let span = vec2f(1.0 - h, h) * lc.cloudGeom.y;
-    let foot = 0.44 * lcFarPitch() / lc.cloudGeom.z;
-    let r = vec2f(lcMacroAt(p + up * (0.5 * span.x), foot),
-                  lcMacroAt(p - up * (0.5 * span.y), foot));
-    let optical = sigma * span * (vec2f(0.25 * rho) + 0.75 * r);
-    let open = exp(-optical);
-    let capture = lcAlbedo() * (1.0 - 0.5 * (open.x + open.y));
-    let second = capture * exp(-tau);
-    let third = capture * second;
-    field.solar = vec3f(second, third, capture * third);
-    field.diffuse = 0.5 * (open * (1.0 + capture * (1.0 + capture * (1.0 + capture)))
-                         + lcBoundaryTail(optical, open));
-    field.medium = vec4f(tau, optical.x, open.x, rho);
-    field.below = optical.y;
-  }
-  if (w.y > 0.0 && w.x < 1.0) {
-    field = lcBlendIrradiance(field, lcCachedIrradiance(en, h, true), w.y);
-  }
-  if (w.x > 0.0) {
-    field = lcBlendIrradiance(field, lcCachedIrradiance(en, h, false), w.x);
-  }
-  return field;
+// Shared sheared 386 m detail-carve helper for hero solar (`rNear`) and orthogonal crevice (`rSide`) probes.
+fn lcHeroDetailCarve(
+  pProbe: vec3f,
+  rBase: f32,
+  weight: f32,
+  flow: vec3f,
+  shearDir: vec2f,
+  shearGate: f32,
+  detailLod: f32,
+  towerGain: f32,
+  gGain: f32,
+  bGain: f32,
+  scale: f32
+) -> f32 {
+  let hProbe = clamp((lcHeightAt(pProbe) - lc.cloudGeom.x) / lc.cloudGeom.y, 0.0, 1.0);
+  let stretch = mix(0.20, 0.10, smoothstep(0.14, 0.64, hProbe)) * shearGate;
+  let qProbe = lcToRefPos(pProbe, hProbe) + flow + LC_FIELD_BIAS;
+  let qXZ = qProbe.xz - shearDir * (dot(qProbe.xz, shearDir) * stretch) + shearDir * (hProbe * 32.0 * shearGate);
+  let qMid = vec3f(qXZ.x, qProbe.y, qXZ.y);
+  let mid = lcDetailGrain4((qMid.yzx + flow.yzx * 0.06) / 386.0 + vec3f(0.18, 0.27, 0.09), detailLod);
+  let crownHfCalm = 1.0 - 0.72 * smoothstep(0.46, 0.82, hProbe) * smoothstep(0.10, 0.35, rBase) * (1.0 - lc.cloudWeather.y);
+  let tower = smoothstep(0.06, 0.46, hProbe);
+  let carve = mix(0.24, towerGain, tower) * (mid.r - 0.48)
+            + (gGain * (mid.g - 0.52) + bGain * (mid.b - 0.49)) * crownHfCalm;
+  return clamp(rBase + weight * carve * scale, 0.0, 1.0);
 }
 
 // Single-source-of-truth 16-feature RPNN context shared verbatim by runtime `lcRadianceFast`
@@ -911,18 +656,10 @@ fn lcEvalRpnnContext(
         let midW = lc.cloudWeather.w * smoothstep(0.0005, 0.055, rNear)
                  * (1.0 - smoothstep(16.0, heroCut, foot)) * max(1.0 - smoothstep(0.68, 0.98, rNear), inDeckHeroW * 0.78);
         if (midW > 0.0) {
-          let pSun = p + sun * (d1 * 0.72);
-          let hSun = clamp((lcHeightAt(pSun) - lc.cloudGeom.x) / lc.cloudGeom.y, 0.0, 1.0);
-          let stretchSun = mix(0.20, 0.10, smoothstep(0.14, 0.64, hSun)) * shearGateSun;
-          let qSun = lcToRefPos(pSun, hSun) + flow + LC_FIELD_BIAS;
-          let qSunXZ = qSun.xz - shearDir * (dot(qSun.xz, shearDir) * stretchSun) + shearDir * (hSun * 32.0 * shearGateSun);
-          let qSunMid = vec3f(qSunXZ.x, qSun.y, qSunXZ.y);
-          let mid = lcDetailGrain4((qSunMid.yzx + flow.yzx * 0.06) / 386.0 + vec3f(0.18, 0.27, 0.09), detailLod);
-          let crownHfCalmSun = 1.0 - 0.72 * smoothstep(0.46, 0.82, hSun) * smoothstep(0.10, 0.35, rNear) * (1.0 - lc.cloudWeather.y);
-          let towerSun = smoothstep(0.06, 0.46, hSun);
-          let carve = mix(0.24, 0.38, towerSun) * (mid.r - 0.48)
-                    + (0.115 * (mid.g - 0.52) + 0.095 * (mid.b - 0.49)) * crownHfCalmSun;
-          rNear = clamp(rNear + midW * carve * 1.48, 0.0, 1.0);
+          rNear = lcHeroDetailCarve(
+            p + sun * (d1 * 0.72), rNear, midW, flow, shearDir, shearGateSun, detailLod,
+            0.38, 0.115, 0.095, 1.48
+          );
         }
       }
       r0 = rNear;
@@ -931,18 +668,10 @@ fn lcEvalRpnnContext(
         let sideW = lc.cloudWeather.w * smoothstep(0.0005, 0.055, rSide)
                   * (1.0 - smoothstep(sideDetailCut - 6.0, sideDetailCut, foot)) * max(1.0 - smoothstep(0.76, 0.99, rSide), inDeckHeroW * 0.78);
         if (sideW > 0.0) {
-          let pSide = p + sideDir * sideDist;
-          let hSide = clamp((lcHeightAt(pSide) - lc.cloudGeom.x) / lc.cloudGeom.y, 0.0, 1.0);
-          let stretchSide = mix(0.20, 0.10, smoothstep(0.14, 0.64, hSide)) * shearGateSun;
-          let qSide = lcToRefPos(pSide, hSide) + flow + LC_FIELD_BIAS;
-          let qSideXZ = qSide.xz - shearDir * (dot(qSide.xz, shearDir) * stretchSide) + shearDir * (hSide * 32.0 * shearGateSun);
-          let qSideMid = vec3f(qSideXZ.x, qSide.y, qSideXZ.y);
-          let midS = lcDetailGrain4((qSideMid.yzx + flow.yzx * 0.06) / 386.0 + vec3f(0.18, 0.27, 0.09), detailLod);
-          let crownHfCalmSide = 1.0 - 0.72 * smoothstep(0.46, 0.82, hSide) * smoothstep(0.10, 0.35, rSide) * (1.0 - lc.cloudWeather.y);
-          let towerSide = smoothstep(0.06, 0.46, hSide);
-          let carveS = mix(0.24, 0.36, towerSide) * (midS.r - 0.48)
-                     + (0.110 * (midS.g - 0.52) + 0.090 * (midS.b - 0.49)) * crownHfCalmSide;
-          rSide = clamp(rSide + sideW * carveS * 1.42, 0.0, 1.0);
+          rSide = lcHeroDetailCarve(
+            p + sideDir * sideDist, rSide, sideW, flow, shearDir, shearGateSun, detailLod,
+            0.36, 0.110, 0.090, 1.42
+          );
         }
       }
       let firstTau = sigma * d1 * (0.28 * rho + 0.72 * rNear);
@@ -1089,178 +818,6 @@ fn lcEvalRpnnContext(
   );
 }
 // LC_RPNN_CONTEXT_END
-
-// Unit-beam radiance. Split the residual between transmission through the
-// lobe and reflection from droplets behind the illuminated face.
-fn lcSolarTail(field: LcIrradiance, path: vec2f, beamT: f32, incidence: f32,
-               flank: vec2f, backing: f32, resolved: f32, baseMix: f32,
-               sunElev: f32) -> f32 {
-  let column = field.medium.y + field.below;
-  let weight = lcTailWeight(vec2f(beamT, exp(-min(2.0 * column, backing))));
-  let depth = mix(vec2f(path.x, field.medium.y), vec2f(field.medium.x, column), baseMix);
-  let through = vec2f(1.0) / (vec2f(1.0) + LC_DIFFUSION_K * depth);
-  // Under a deep column use diffuse escape for the two flanks. In finite 3D fair-weather cumulus clouds
-  // (`stormCanopyOcc -> 0`), two-stream Eddington flux `through` + 3D lateral escape illuminates the middle
-  // (`h = 0.20..0.65`) without multiplying by ballistic `shortOpen = 0.06` (which starved cloud middles to dark grey!).
-  let shortOpen = exp(-path.y) * flank.x * flank.y;
-  let stormCanopyOcc = clamp(max(lc.organization.w * lc.organization.w * 0.65, lc.cloudWeather.y * 1.5), 0.0, 1.0);
-  let finiteCumulusOpen = mix(max(0.72, 0.58 * (flank.x + flank.y)), through.y * through.y, stormCanopyOcc);
-  let flankOpen = select(
-    mix(shortOpen, through.y * through.y, baseMix),
-    mix(finiteCumulusOpen, max(through.y, 0.56 * finiteCumulusOpen), 0.45 * baseMix),
-    lcTier > 0u
-  );
-  let aperture = mix(flankOpen, 1.0, field.medium.z);
-  // At grazing sunset angles, preserve mid-depth Eddington multi-scattering (tau ~ 2..10) so backlit
-  // cumulus bodies display continuous warm ivory -> champagne -> warm taupe -> cool slate layers,
-  // while keeping deep storm bottoms (depth.x > 14) naturally cool and dark.
-  let lowSunBase = select(
-    smoothstep(0.05, 0.42, sunElev),
-    max(smoothstep(0.03, 0.36, sunElev), 0.64 * exp(-0.12 * depth.x) * smoothstep(-0.01, 0.06, sunElev)),
-    lcTier > 0u
-  );
-  let obliqueTransGate = mix(lowSunBase, 1.0, smoothstep(0.06, 0.40, beamT));
-  let transmitted = mix(through.x, through.y, 0.44) * aperture * obliqueTransGate;
-  // Cosine-weighted hemispheric mean path in the slab is twice its normal depth.
-  let returnDepth = 2.0 * field.below + backing;
-  let reflected = 1.0 - 1.0 / (1.0 + LC_DIFFUSION_K * returnDepth);
-  let skin = 1.85 * LC_DIFFUSION_K * depth.x;
-  let face = 1.0 / (1.0 + skin * skin);
-  let reflectBoost = mix(1.24, 1.05, smoothstep(0.18, 0.56, sunElev))
-                   + 0.26 * smoothstep(0.58, 0.86, sunElev);
-  let budget = vec2f(transmitted, reflected * reflectBoost) * (incidence * MZ_INV_PI);
-  let missing = weight * max(budget - vec2f(resolved), vec2f(0.0));
-  return mix(missing.x, missing.y, face);
-}
-
-fn lcRadiance(p: vec3f, rho: f32, foot: f32, view: vec3f, sun: vec3f,
-              phases: vec4f, sigma: f32) -> vec3f {
-  let alt = lcHeightAt(p);
-  let h = (alt - lc.cloudGeom.x) / lc.cloudGeom.y;
-  let up = normalize(lc.localUp.xyz + p / (lc.planet.x + lc.camForward.w));
-  let mu = dot(up, sun);
-  let path = lcSolarPath(p, sun, rho, foot, min(18400.0, lcRoofDistance(alt, mu)), sigma);
-  let tau = path.x;
-  let field = lcIrradiance(p, h, up, rho, tau, sigma);
-  // view points from parcel toward camera (-rayDir), so -dot(view, up) > 0 when looking
-  // upward at cloud bases (01/02/03/05) while keeping downward aerial views (08/09) crisp.
-  let overburden = min(tau, min(field.medium.x, field.medium.y));
-  let baseMix = 0.78 * smoothstep(-0.04, 0.22, -dot(view, lc.localUp.xyz))
-              * (1.0 - smoothstep(0.22, 0.48, h))
-              * smoothstep(1.8, 5.5, overburden);
-  let shortWeight = 1.0 - baseMix;
-  let flat = sun - up * mu;
-  let axis = select(mzBasisRight(up), flat / max(length(flat), 1e-5), length(flat) > 1e-5);
-  let side = cross(up, axis);
-
-  // Replace just the unresolved portion of the boundary path. The two probes
-  // follow low sky and the opposing, descending flank of the neighbouring lobe.
-  let low = axis * 0.99015 + up * 0.14;
-  let down = -0.72 * axis + 0.48 * side - 0.50 * up;
-  let lengthM = min(78.0, 1.42 / sigma);
-  let offset = 0.58 * lengthM;
-  let tapFoot = max(foot, 3.0);
-  let local = vec2f(lcMacroAt(p + low * offset, tapFoot), lcMacroAt(p + down * offset, tapFoot));
-  let unresolved = sigma * lengthM * (vec2f(0.32 * rho) + 0.68 * local - vec2f(field.medium.a));
-  let corrected = field.diffuse * exp(-shortWeight * clamp(unresolved, vec2f(-0.42), vec2f(0.95)));
-  let boundary = corrected / max(1.0, corrected.x + corrected.y);
-
-  // Use the optical openings for the angular distribution only. A cosine
-  // hemisphere and each HG phase integrate to unity. Order one stays HG.
-  let vertical = exp(-vec2f(field.medium.y, field.below));
-  let lateral = exp(-sigma * lengthM * (vec2f(0.32 * rho) + 0.68 * local));
-  let escape = up * (vertical.x - vertical.y) + axis * ((lateral.x - lateral.y) * shortWeight)
-             + sun * (exp(-tau) - exp(-field.medium.x)) * (0.55 * shortWeight);
-  let strength = length(escape);
-  let cosine = max(0.0, dot(view, escape)) / max(0.0001, strength);
-  let mixW = smoothstep(0.035, 0.48, strength) * vec3f(0.58, 0.79, 0.90);
-  let phase = mix(phases.yzw, vec3f(cosine * MZ_INV_PI), mixW);
-  let beamT = exp(-tau);
-  let fold = (1.0 - beamT) * exp(-0.55 * tau) * (1.0 - smoothstep(0.48, 0.95, dot(view, sun)));
-  let isDaySun = lc.sunDirLux.w > 0.0;
-  let flux = select(lc.moonColor.rgb * vec3f(0.88, 0.95, 1.12) * lc.moonDirLux.w, lc.sunColor.rgb * lc.sunDirLux.w, isDaySun);
-  let beam = lcSampleTransmittance(alt * 0.001, mu) * flux;
-  // A large footprint cannot resolve a narrow escape cone. Broaden only the
-  // angular distribution of orders 2..4, keeping its solid-angle integral.
-  let broad = smoothstep(18.0, 64.0, foot * lc.cloudGeom.z)
-            * smoothstep(0.5, 3.0, field.medium.y + field.below);
-  let isotropic = dot(field.solar, vec3f(MZ_INV_4PI));
-  let lowOrders = mix(dot(field.solar, phase), isotropic, 0.72 * broad);
-  let direct = phases.x * beamT * (1.0 - 0.12 * fold);
-  // Curved 3D cumulus turrets catch low sunset sun on their vertical flanks far more
-  // strongly than a flat horizontal slab (mu), preventing warm-sun starvation into grey mud.
-  let lowSun = 1.0 - smoothstep(0.10, 0.44, mu);
-  let flankIncidence = mix(0.24, 0.56, smoothstep(0.14, 0.72, h)) * lowSun * (1.0 - 0.72 * baseMix);
-  let tilt = (lateral.x - exp(-sigma * lengthM * rho)) * (1.0 - broad) * shortWeight;
-  let incidence = saturate(max(mu, flankIncidence) + (1.0 - mu * mu) * 1.15 * tilt);
-  // Keep the 400 m flank length while blending toward the column's mean extinction.
-  let backing = mix(2.0 * 400.0 * sigma * (0.5 * (rho + local.y)),
-                    (2.0 * 400.0 / lc.cloudGeom.y) * (field.medium.y + field.below), baseMix);
-  let tail = lcSolarTail(field, path, beamT, incidence, lateral, backing, direct + lowOrders, baseMix, mu);
-  // Parameterized backlit golden-lining rim: localNorth.w = strength [0..2], prevCloudMotion.w = width [0..2].
-  // view = -rayDir, so dot(-view, sun) > 0 when looking toward the low sun behind clouds.
-  // strength = 0 reduces strictly to pure physical scattering; (1, 1) is the stylized default.
-  let rimStrength = clamp(lc.localNorth.w, 0.0, 2.0);
-  let rimWidth = clamp(lc.prevCloudMotion.w, 0.0, 2.0);
-  var goldenRim = vec3f(0.0);
-  if (rimStrength > 0.0001) {
-    let cosBacklit = max(1e-6, dot(-view, sun));
-    let cosFront = max(1e-6, dot(view, sun) + 0.25);
-    let wLo = min(rimWidth, 1.0);
-    let wHi = max(0.0, rimWidth - 1.0);
-    let pWide = mix(8.5, 3.3, wLo) / mix(1.0, 1.50, wHi);
-    let pMid = mix(18.0, 8.5, wLo) / mix(1.0, 1.42, wHi);
-    let shoulderTau = mix(0.50, 0.24, wLo) * mix(1.0, 0.65, wHi);
-    let rimLobe = (0.54 * min(rimWidth, 1.35)) * pow(cosBacklit, pWide)
-                + 0.95 * pow(cosBacklit, pMid)
-                + 1.40 * pow(cosBacklit, 20.0)
-                + (0.14 * min(rimWidth, 1.35)) * pow(cosFront, 2.6);
-    let sharpEdge = exp(-0.48 * tau) * (1.0 - exp(-3.1 * tau));
-    let wideShoulder = exp(-shoulderTau * tau) * (1.0 - exp(-1.35 * tau));
-    let rimBand = mix(0.70, 0.95, wLo) * sharpEdge + (0.58 * rimWidth) * wideShoulder;
-    let goldenSun = (1.0 - smoothstep(0.12, 0.48, mu)) * smoothstep(0.01, 0.08, mu);
-    let rimDistFade = smoothstep(120.0, 520.0, length(p));
-    let goldenRimTint = vec3f(1.56, 0.76, 0.21);
-    goldenRim = beam * goldenRimTint * (goldenSun * rimDistFade * rimLobe * rimBand * (0.68 * rimStrength));
-  }
-  // Gently calm mid-low morning forward glare (~25掳-42掳) so morning sunlit flanks stay velvety.
-  let morningCalm = 1.0 - 0.14 * smoothstep(0.32, 0.56, mu) * (1.0 - smoothstep(0.66, 0.80, mu));
-  let single = beam * direct * morningCalm + goldenRim;
-  // At low sun, deep shadowed cloud valleys keep cool skylight dominance instead of
-  // muddy orange+blue cancellation from over-diffuse low-order solar spill.
-  let shadowClean = mix(smoothstep(0.04, 0.38, mu), 1.0, smoothstep(0.03, 0.35, beamT));
-  let multiple = beam * (lowOrders * mix(0.58, 1.0, shadowClean) + tail) * morningCalm;
-  // Preserve clean, airy cool sky ambient in shadows without overwhelming sunlit faces.
-  let rawSkyIrr = lcSampleSkyIrradiance(alt * 0.001, mu);
-  let skyScale = mix(0.86, 0.78, smoothstep(0.45, 0.85, mu)) * morningCalm;
-  let sky = rawSkyIrr * flux * (boundary.x * MZ_INV_PI * skyScale);
-
-  let ground = p - alt * up;
-  let z = lc.cloudGeom.x + 0.02 * lc.cloudGeom.y;
-  let b = lc.planet.x * max(mu, 0.0);
-  let c = z * (2.0 * lc.planet.x + z);
-  let toBase = c / (sqrt(b * b + c) + b);
-  let en = lcHorizontal(ground + sun * toBase);
-  let weights = lcSampleFieldWeights(en);
-  var shade = tau;
-  if (weights.y > 0.0) {
-    shade = mix(tau, lcSampleReadLight(en, 0.02, weights.x).x, weights.y);
-  }
-  // Diffuse irradiance returned by the ground never enters the direct glint path.
-  let groundT = exp(-shade);
-  let groundTail = lcBoundaryTail(vec2f(shade), vec2f(groundT)).x;
-  let groundE = lcSampleSkyIrradiance(0.0, mu)
-              + lcSampleTransmittance(0.0, mu) * (max(mu, 0.0) * (groundT + groundTail));
-  let air = exp(-lcAtmExtinction(lcAtmDensity(alt * 0.0005)) * (alt * 0.001));
-  let bounceNightScale = select(0.35, 1.0, isDaySun);
-  let bounce = lc.groundAlbedo.rgb * groundE * flux * air * (boundary.y * lc.moonColor.w * MZ_INV_PI * bounceNightScale);
-  var source = single + multiple + sky + bounce;
-  if (lcProbe == 1u) { source = single; }
-  if (lcProbe == 2u) { source = multiple; }
-  if (lcProbe == 3u) { source = sky; }
-  if (lcProbe == 4u) { source = bounce; }
-  return source * lcAlbedo();
-}
 
 // Single-scalar per-ray golden-rim lobe factor (1 float vs 4-float struct, freeing 3 loop-carried VGPRs).
 // Uniform-only width parameters (shoulderTau, rimSharpW, rimWideW) are derived inside the low-sun branch.
@@ -1457,51 +1014,10 @@ fn lcRadianceFast(
 }
 
 fn lcAerialBucket(bucket: vec4f, moment: f32, dir: vec3f, uv: vec2f) -> vec3f {
-  if (bucket.a <= 0.0) {
-    return vec3f(0.0);
-  }
-  let t = moment / bucket.a;
-  let air = lcSampleAerialPerspective(uv, dir, t);
-  var haze = lcDayAir(air.inScatter, dot(dir, lc.localUp.xyz));
-  if (lcTier > 0u && lc.cloudWeather.y > 0.01) {
-    let rainHazeW = clamp(lc.cloudWeather.y * 1.8, 0.0, 1.0);
-    haze = mix(haze, vec3f(mzLuma(haze)) * vec3f(0.96, 0.98, 1.01), 0.82 * rainHazeW);
-    // Heavy overcast storm canopies shadow the distant sub-cloud air column (12..180 km), preventing
-    // clear-sky aerial LUT in-scatter from turning the distant storm horizon into a glowing white strip.
-    let stormCanopy = smoothstep(0.06, 0.35, lc.cloudWeather.y) * smoothstep(0.60, 0.85, lc.cloudWeather.x);
-    haze *= mix(1.0, 0.40, stormCanopy * smoothstep(10000.0, 48000.0, t));
-  }
-  if (lcTier > 0u && lc.sunDirLux.w > 0.0) {
-    let sunMu = dot(lc.localUp.xyz, lc.sunDirLux.xyz);
-    if (sunMu < 0.014 && sunMu > -0.095) {
-      let twiHazeW = smoothstep(-0.090, -0.020, sunMu) * (1.0 - smoothstep(-0.004, 0.014, sunMu));
-      let hazeL = mzLuma(haze);
-      haze = mix(haze, vec3f(hazeL) * vec3f(0.76, 0.88, 1.18), twiHazeW * 0.72);
-      let distW = smoothstep(8000.0, 42000.0, t);
-      let cosS = max(0.0, dot(dir, lc.sunDirLux.xyz));
-      let rObs = lc.planet.x + max(0.0, lc.camForward.w);
-      let horizMu = -sqrt(max(0.0, max(0.0, lc.camForward.w) * (2.0 * lc.planet.x + max(0.0, lc.camForward.w)))) / rObs;
-      let aboveH = dot(dir, lc.localUp.xyz) - horizMu;
-      // Luminous warm golden-apricot twilight horizon airglow in front of distant twilight clouds so
-      // -1.8 deg civil twilight grades naturally from brightest warm horizon upward into deep indigo sky!
-      let horizBand = smoothstep(-0.003, 0.006, aboveH) * (1.0 - smoothstep(0.014, 0.088, aboveH));
-      let azGlow = pow(max(1e-5, cosS * 0.5 + 0.5), 2.6);
-      let twiHorizonWarm = vec3f(1.38, 0.84, 0.42) * (0.0088 * twiHazeW * distW * horizBand * azGlow);
-      let twiUpperIndigo = mix(vec3f(0.20, 0.46, 1.12), vec3f(0.38, 0.58, 1.06), smoothstep(0.35, 0.95, cosS)) * (0.0028 * twiHazeW * distW);
-      haze += lc.sunColor.rgb * lc.sunDirLux.w * (twiHorizonWarm + twiUpperIndigo);
-    }
-  }
-  let cloud = bucket.rgb * lcPathTransmittanceRgb(dir, t);
-  return select(cloud + haze * bucket.a, cloud, lcProbe >= 1u && lcProbe <= 4u);
+  return lcAerialBucketCore(bucket, moment, dir, uv, false);
 }
 
 fn lcFootprint(pixelM: f32, nominal: f32) -> f32 {
-  // Decouple step-size aliasing weight in the hero/mid zone (<14 km) where temporal AA resolves sub-step
-  // 3D cauliflower carving, while strengthening Nyquist spatial anti-aliasing beyond 14..55 km (`1.32 -> 1.76`)
-  // so distant horizon cumulus & sunset cloud decks never shimmer during camera pans.
-  let stepWeight = select(0.36, mix(0.04, 0.36, smoothstep(14.0, 38.0, pixelM)), lcTier > 0u);
-  let foot = sqrt(pixelM * pixelM + stepWeight * nominal * nominal) / lc.cloudGeom.z;
-  let farAa = select(1.32, mix(1.32, 1.76, smoothstep(18.0, 58.0, pixelM)), lcTier > 0u);
-  return foot * mix(1.0, farAa * lcFilterScale, smoothstep(2.4, 12.0, foot));
+  return lcFootprintCore(pixelM, nominal, 1.0);
 }
 

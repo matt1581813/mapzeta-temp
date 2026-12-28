@@ -447,7 +447,6 @@ export async function createManagedCloudFieldCache(
         'lcBuildColumns',
         'lcBuildLighting',
         'lcScatter',
-        'lcScatterFinal',
         'lcBuildMacroVolume',
         'lcBuildMacroPyramid',
       ],
@@ -545,13 +544,12 @@ export async function createManagedCloudFieldCache(
       return handle.pipeline!;
     };
 
-    const [buildPipe, macroPipe, pyramidPipe, lightPipe, scatterPipe, scatterFinalPipe] = await Promise.all([
+    const [buildPipe, macroPipe, pyramidPipe, lightPipe, scatterPipe] = await Promise.all([
       makePipe('lcBuildColumns', [buildG0, buildG1, buildG2], buildConstants),
       makePipe('lcBuildMacroVolume', [buildG0, buildG1, macroG2], buildConstants),
       makePipe('lcBuildMacroPyramid', [emptyLayout, pyramidG1, pyramidG2], {}),
       makePipe('lcBuildLighting', [lightG0, lightG1, lightG2], buildConstants),
       makePipe('lcScatter', [scatterG0, scatterG1, scatterG2], buildConstants),
-      makePipe('lcScatterFinal', [scatterG0, scatterG1, scatterG2], buildConstants),
     ]);
     signal?.throwIfAborted();
 
@@ -891,7 +889,6 @@ export async function createManagedCloudFieldCache(
         }
       },
       encode(pass: GPUComputePassEncoder): void {
-        const finalScatter = tierIndex > 0 ? scatterFinalPipe : scatterPipe;
         if (burstStaged) {
           if (!gen1Prewarmed) {
             gen1Prewarmed = true;
@@ -931,7 +928,7 @@ export async function createManagedCloudFieldCache(
           dispatchStage(pass, lightPipe, l0, set.lightIn, set.lightOut, totalSlices);
           dispatchStage(pass, scatterPipe, s0, sScratchIn, set.scatterOut, totalSlices);
           dispatchStage(pass, scatterPipe, s0, set.scatterBackIn, sScratchOut, totalSlices);
-          dispatchStage(pass, finalScatter, s0, sScratchIn, set.scatterOut, totalSlices);
+          dispatchStage(pass, scatterPipe, s0, sScratchIn, set.scatterOut, totalSlices);
           return;
         }
         if (!sliceStaged) {
@@ -974,7 +971,7 @@ export async function createManagedCloudFieldCache(
             } else if (scatterIdx === 1) {
               dispatchStage(pass, scatterPipe, s0, set.scatterBackIn, sScratchOut, count);
             } else {
-              dispatchStage(pass, finalScatter, s0, sScratchIn, set.scatterOut, count);
+              dispatchStage(pass, scatterPipe, s0, sScratchIn, set.scatterOut, count);
             }
           }
         }

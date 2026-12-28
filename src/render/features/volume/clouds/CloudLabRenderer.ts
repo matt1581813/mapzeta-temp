@@ -22,13 +22,14 @@ import noiseBakeCode from './shaders/cloudNoiseBake.wgsl';
 import labAtmoCommonCode from './shaders/cloudLabCommon.wgsl';
 import cloudFieldCoreCode from './shaders/cloudFieldCore.wgsl';
 import atmoViewCode from './shaders/cloudLabAtmoView.wgsl';
-import cloudMarchCoreCode from './shaders/cloudMarchCore.wgsl';
+import cloudMarchCommonCode from './shaders/cloudMarchCommon.wgsl';
+import cloudMarchReferenceCode from './shaders/cloudMarchReference.wgsl';
 import labMarchEntryCode from './shaders/cloudLabMarch.wgsl';
 import resolveCode from './shaders/cloudLabResolve.wgsl';
 import compositeCode from './shaders/cloudLabComposite.wgsl';
 
 const atmoCommonCode = labAtmoCommonCode + '\n' + cloudFieldCoreCode;
-const marchCode = cloudMarchCoreCode + '\n' + labMarchEntryCode;
+const marchCode = cloudMarchCommonCode + '\n' + cloudMarchReferenceCode + '\n' + labMarchEntryCode;
 import {
   CLOUD_BLUE_NOISE_SIZE as LOCAL_CLOUD_BLUE_NOISE_SIZE,
   CLOUD_CURL_SIZE as LOCAL_CLOUD_CURL_SIZE,

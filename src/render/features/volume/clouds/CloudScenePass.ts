@@ -56,8 +56,12 @@ import {
 import cloudSceneCommonCode from './shaders/cloudSceneCommon.wgsl';
 import cloudFieldCoreCode from './shaders/cloudFieldCore.wgsl';
 import cloudRpnnInferenceCode from './shaders/cloudRpnnInference.wgsl';
+import cloudMarchCommonCode from './shaders/cloudMarchCommon.wgsl';
 import cloudMarchCoreCode from './shaders/cloudMarchCore.wgsl';
+import cloudMarchReferenceCode from './shaders/cloudMarchReference.wgsl';
 import cloudSceneMarchTemplate from './shaders/cloudSceneMarch.wgsl';
+import cloudSceneMarchRuntimeCode from './shaders/cloudSceneMarchRuntime.wgsl';
+import cloudSceneMarchReferenceCode from './shaders/cloudSceneMarchReference.wgsl';
 import cloudTileClassifyTemplate from './shaders/cloudTileClassify.wgsl';
 import cloudSilhouetteOverrideTemplate from './shaders/cloudSilhouetteOverride.wgsl';
 
@@ -939,7 +943,7 @@ export class CloudScenePass {
           tex3d(10),
           tex2dArray(11),
           tex3d(12),
-          tex3d(14),
+          ...(this._shaderTier === 0 ? [tex3d(14)] : []),
           tex3d(15),
         ],
       }),
@@ -1269,7 +1273,7 @@ export class CloudScenePass {
           { binding: 10, resource: b.resources.get(gen.lighting) },
           { binding: 11, resource: b.resources.get(res.growthSlicesView) },
           { binding: 12, resource: b.resources.get(gen.macroField) },
-          { binding: 14, resource: b.resources.get(gen.source) },
+          ...(this._shaderTier === 0 ? [{ binding: 14, resource: b.resources.get(gen.source) }] : []),
           { binding: 15, resource: b.resources.get(gen.orders) },
         ],
       });
@@ -1362,6 +1366,10 @@ export class CloudScenePass {
   }
 
   private _buildMarchCode(mode: 'fragment' | 'compute' | 'override', diagnostic: boolean): string {
+    const isReference = this._shaderTier === 0;
+    const marchCoreSection =
+      cloudMarchCommonCode + '\n' + (isReference ? cloudMarchReferenceCode : cloudMarchCoreCode);
+    const traceRaySection = isReference ? cloudSceneMarchReferenceCode : cloudSceneMarchRuntimeCode;
     let marchTemplate = cloudSceneMarchTemplate
       .replace(
         '/* CLOUD_HORIZON_TEXTURE */',
@@ -1372,7 +1380,8 @@ export class CloudScenePass {
         '/* CLOUD_AERIAL_RESOLVE */',
         this._hasHorizon ? '/* ATM_AERIAL_RESOLVE_HORIZON */' : '/* ATM_AERIAL_RESOLVE */'
       )
-      .replace('/* CLOUD_MARCH_CORE */', cloudMarchCoreCode)
+      .replace('/* CLOUD_MARCH_CORE */', marchCoreSection)
+      .replace('/* CLOUD_TRACE_CLOUD_RAY */', traceRaySection)
       .replace('/* CLOUD_FRAGMENT_ENTRYPOINT */', mode === 'fragment' ? FRAGMENT_MARCH_ENTRYPOINT : '')
       .replace('/* CLOUD_COMPUTE_ENTRYPOINTS */', mode === 'compute' ? COMPUTE_MARCH_ENTRYPOINTS : '');
 
@@ -1405,14 +1414,12 @@ fn lcDiagAdd64(loIdx: u32, hiIdx: u32, val: u32) {
           `if (raw > 0.0001) { atomicAdd(&lcDiag.c[3], 1u); }
   let diagAboveTop = max(0.0, lc.camForward.w - (lc.cloudGeom.x + lc.cloudGeom.y));
   let diagTopSkimW = select(0.0, smoothstep(10.0, 75.0, diagAboveTop) * (1.0 - smoothstep(800.0, 2200.0, diagAboveTop)), lcTier >= 2u);
-  let diagTierBase = mix(select(0.025, select(0.038, 0.042, lcTier == 3u), lcTier >= 2u), 0.084, diagTopSkimW);
+  let diagTierBase = mix(select(0.029, select(0.038, 0.042, lcTier == 3u), lcTier >= 2u), 0.084, diagTopSkimW);
   let diagCamInCloud = ray.s0.x < 1.0 && lcTier >= 1u;
   let diagInCloud = select(0.036, 0.052, lcTier >= 2u);
   let diagClip = select(0.042, 0.080, lcTier >= 2u);
   let diagTierExit = select(select(diagTierBase, diagClip, clippedByScene && lcTier >= 1u), diagInCloud, diagCamInCloud);
-  let diagSolar = !diagCamInCloud && lc.cloudWeather.y < 0.08;
-  let diagFastExit = select(diagTierExit, mix(diagTierExit, 0.006, smoothstep(0.9991, 0.99985, mu)), diagSolar);
-  let diagExit = select(0.0015, diagFastExit, lcTier > 0u);
+  let diagExit = select(0.0015, diagTierExit, lcTier > 0u);
   if (trans <= diagExit + 1e-5) { atomicAdd(&lcDiag.c[4], 1u); }
   atomicMax(&lcDiag.c[6], diagSteps);
   atomicAdd(&lcDiag.c[7], u32(clamp(trans, 0.0, 1.0) * 1000.0 + 0.5));
@@ -1432,8 +1439,7 @@ fn lcDiagAdd64(loIdx: u32, hiIdx: u32, val: u32) {
       '\n' +
       cloudFieldCoreCode +
       '\n' +
-      cloudRpnnInferenceCode +
-      '\n' +
+      (isReference ? '' : cloudRpnnInferenceCode + '\n') +
       withAtmosphereViewGeometry(marchTemplate)
     );
   }

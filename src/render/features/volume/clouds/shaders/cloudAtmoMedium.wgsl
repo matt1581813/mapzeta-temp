@@ -62,6 +62,3 @@ fn cloudAirIntegrate(ray:AtmosphereRay,distance:f32,steps:u32,lightA:vec4f,color
 fn cloudAirToPointWithQuality(ray:AtmosphereRay,distanceKilometres:f32,shadowRangeKilometres:vec2f,adaptive:bool)->CloudAirTransfer {
  return cloudAirIntegrate(ray,distanceKilometres,select(64u,0u,adaptive),atmosphere.sunDirectionLux,atmosphere.sunColor,atmosphere.moonDirectionLux,atmosphere.moonColor,shadowRangeKilometres);
 }
-fn cloudAirToPoint(ray:AtmosphereRay,distanceKilometres:f32,shadowRangeKilometres:vec2f)->CloudAirTransfer {
- return cloudAirToPointWithQuality(ray,distanceKilometres,shadowRangeKilometres,false);
-}
