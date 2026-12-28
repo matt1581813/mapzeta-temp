@@ -41,6 +41,7 @@ import {
 import cloudSceneCommonCode from './shaders/cloudSceneCommon.wgsl';
 import cloudHighShellsDensityCode from './shaders/cloudHighShellsDensity.wgsl';
 import cloudHighShellsLightingCode from './shaders/cloudHighShellsLighting.wgsl';
+import cloudSolarDiscDiffusionCode from './shaders/cloudSolarDiscDiffusion.wgsl';
 import cloudHighShellsMergeCode from './shaders/cloudHighShells.wgsl';
 
 export interface CloudHighShellFrameTargets {
@@ -303,7 +304,13 @@ export class CloudHighShellPass {
   return c;
 }`;
     const combinedTemplate =
-      cloudHighShellsDensityCode + '\n' + cloudHighShellsLightingCode + '\n' + cloudHighShellsMergeCode;
+      cloudHighShellsDensityCode +
+      '\n' +
+      cloudHighShellsLightingCode +
+      '\n' +
+      cloudSolarDiscDiffusionCode +
+      '\n' +
+      cloudHighShellsMergeCode;
     const template = combinedTemplate
       .replace(
         '/* CLOUD_HORIZON_TEXTURE */',

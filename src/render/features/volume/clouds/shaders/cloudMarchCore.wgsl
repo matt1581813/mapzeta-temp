@@ -1383,20 +1383,11 @@ fn lcRadianceFast(
   let stormGlareCalm = 1.0 - 0.84 * rainW;
   let morningCalm = 1.0 - 0.03 * smoothstep(0.32, 0.56, mu) * (1.0 - smoothstep(0.66, 0.80, mu));
   let cosBack = max(0.0, dot(-view, sun));
-  let crownTopViewW = select(0.0, smoothstep(0.38, 0.82, h) * smoothstep(-0.08, 0.36, dot(view, up)), lcTier >= 1u);
-  let grazeSunOnly = 1.0 - smoothstep(0.06, 0.24, mu);
   let grazeSpotCalm = mix(1.0, select(0.86, 0.58, lcTier >= 2u), (1.0 - smoothstep(0.015, 0.11, mu)) * smoothstep(0.76, 0.995, cosBack) * twilightGate);
-  let singleRaw = (beam * direct * morningCalm * grazeSpotCalm + goldenRim * grazeSpotCalm) * stormGlareCalm;
-  let multipleRaw = beam * (rpnnMs.x * twiDirectKill * morningCalm * (1.0 - 0.64 * rainW));
-  // Preserve strictly linear physical single/multiple energy ratio across all daytime/aerial views (`mu >= 0.24`):
-  // apply a single shared grazing-sunrise highlight guard ONLY at low grazing sun (`mu < 0.24`, e.g. `04_cloud_top` & `20_sunrise`).
-  let sunriseLowSunW = (1.0 - smoothstep(0.01, 0.08, camSunMu)) * twilightGate;
-  let fwdPeakEnv = select(max(sunriseLowSunW * 0.65, crownTopViewW * 0.75 * grazeSunOnly), max(max(crownTopViewW * 1.1 * grazeSunOnly, smoothstep(1300.0, 2250.0, lc.camForward.w) * 0.95 * grazeSunOnly), sunriseLowSunW * 1.35), lcTier >= 2u);
-  let fwdPeakScale = fwdPeakEnv * grazeSunOnly * smoothstep(0.42, 0.94, cosBack) * 0.000185;
-  let solarRaw = singleRaw + multipleRaw;
-  let solarComp = 1.0 / (1.0 + max(max(solarRaw.r, solarRaw.g), solarRaw.b) * fwdPeakScale);
-  let single = singleRaw * solarComp;
-  let multiple = multipleRaw * solarComp;
+  // Keep volumetric scattering strictly linear through integration; warm/HDR highlight roll-off
+  // is owned solely by the single shared display exit shoulder (`mzApplyCloudHdrShoulder`) + final ToneMap.
+  let single = (beam * direct * morningCalm * grazeSpotCalm + goldenRim * grazeSpotCalm) * stormGlareCalm;
+  let multiple = beam * (rpnnMs.x * twiDirectKill * morningCalm * (1.0 - 0.64 * rainW));
 
   // Pure RPNN upper-hemisphere sky-dome ambient escape (`rpnnMs.y`):
   let rawZenithTint = mix(

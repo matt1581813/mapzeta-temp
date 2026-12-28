@@ -618,10 +618,9 @@ fn volumetricFroxelInjectMain(
       let beamGain = mix(2.45, 5.85, clamp(cHi, 0.0, 1.0));
       let hazeScat = shaftAlbedo * scatExt;
       totalExt += hazeExt * mix(shadowExtRatio, litExtRatio, vSunContrast);
-      let shaftInRaw = hazeScat * (beamShaft * (phaseShaftEff * beamGain) * vSunContrast + skyAmb * shaftAmbW);
-      let shaftPk = max(max(shaftInRaw.r, shaftInRaw.g), shaftInRaw.b);
-      let shaftShoulderScale = overStr * 0.0000028;
-      inScatter += shaftInRaw / (1.0 + shaftPk * shaftShoulderScale);
+      // Keep Froxel crepuscular in-scatter strictly linear; highlight compression is owned solely
+      // by the single shared display exit shoulder (`mzApplyCloudHdrShoulder`) + final ToneMap.
+      inScatter += hazeScat * (beamShaft * (phaseShaftEff * beamGain) * vSunContrast + skyAmb * shaftAmbW);
     }
   }
 

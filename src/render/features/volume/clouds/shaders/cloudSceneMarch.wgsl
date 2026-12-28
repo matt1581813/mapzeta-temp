@@ -286,12 +286,9 @@ fn lcTraceCloudRay(
     let inCloudExit = select(0.036, 0.052, lcTier >= 2u);
     let clipExit = select(0.042, 0.080, lcTier >= 2u);
     let tierTransExit = select(select(tierTransExitBase, clipExit, clippedByScene && lcTier >= 1u), inCloudExit, camInCloud);
-    // Only deepen transmittance right on the physical solar disc + tight inner aureole (mu > 0.9982)
-    // outside opaque rainstorms / in-cloud interiors — prevents any 500 px / 100 px circular bright disc
-    // inside `22_storm_incloud_1400m` or `a6_storm` while still keeping clear-edge solar discs opaque.
-    let useSolarDeepExit = !camInCloud && lc.cloudWeather.y < 0.08;
-    let deepSolarExit = mix(tierTransExit, 0.006, smoothstep(0.9991, 0.99985, mu));
-    let transExit = select(tierTransExit, deepSolarExit, useSolarDeepExit);
+    // Solar disc closure is owned solely by `cloudSolarDiscDiffusion.wgsl` after 3-layer cloud merge;
+    // keep the low-cloud raymarch early-exit strictly angle-invariant with zero solar-cone branch.
+    let transExit = tierTransExit;
     let ultraTransStretch = select(2.15, 2.45, camInCloud);
     let highTransStretch = select(2.55, 3.18, camInCloud);
     let transStretchMax = select(ultraTransStretch, select(highTransStretch, 3.35, lcTier == 3u), lcTier >= 2u);
@@ -690,18 +687,12 @@ fn lcTraceCloudRay(
     let inCloudCut = select(0.041, 0.057, lcTier >= 2u);
     let clipCut = select(0.047, 0.080, lcTier >= 2u);
     let tierCut = select(select(tierCutBase, clipCut, clippedByScene && lcTier >= 1u), inCloudCut, camInCloudClose);
-    let useSolarDeepClose = !camInCloudClose && lc.cloudWeather.y < 0.08;
-    let closeExit = select(tierCut, mix(tierCut, 0.006, smoothstep(0.9991, 0.99985, mu)), useSolarDeepClose);
-    let closeHi = 1.0 - closeExit;
-    let closeLo = max(0.84, 1.0 - 2.6 * closeExit);
+    let closeHi = 1.0 - tierCut;
+    let closeLo = max(0.84, 1.0 - 2.6 * tierCut);
     let uClose = clamp((raw - closeLo) / max(1e-4, closeHi - closeLo), 0.0, 1.0);
     let sClose = uClose * uClose * (3.0 - 2.0 * uClose);
     alpha = mix(alpha, 1.0, sClose);
   }
-  // Close opaque clouds over the physical solar disc to exact alpha = 1.0 (avoiding FP16 1-alpha
-  // residual letting the 10^7 cd/m^2 sun disc punch through thick dark clouds as a white dot).
-  let solarOpaque = smoothstep(0.9990, 0.9998, mu) * smoothstep(0.980, 0.993, raw);
-  alpha = mix(alpha, 1.0, solarOpaque);
   let layer = select(0, 1, arcs.y > arcs.x);
   let seg = select(ray.s0, ray.s1, layer == 1);
   let avgD = clamp(distances[layer] / max(arcs[layer], 1e-6), seg.x, seg.y);
