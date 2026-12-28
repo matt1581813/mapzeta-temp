@@ -45,6 +45,9 @@ export const VERTEX_STRIDE_BYTES = 32; // posLocal(12) + normLocal(12) + vertTag
 export const SIM_PARAMS_BYTES = 96; // 6 x vec4 (stepCfg, layoutInfo, frameInfo, sleepCfg, worldCfg, countsCfg)
 export const PIECE_INIT_BYTES = 96; // 6 x vec4 (centroidMass, extentsRad, upGround, materialCfg, aeroCfg, ownerInfo)
 export const PIECE_META_BYTES = 48; // info(vec4u) + exteriorColor(vec4f) + interiorColor(vec4f)
+export const PIECE_BOUNDS_SPAN_BYTES = 32; // minAndStart(vec4f) + maxAndCount(vec4f)
+export const CULL_UNIFORM_BYTES = 160; // 10 x vec4
+export const CULL_INDIRECT_ARGS_BYTES = 64; // 3 x 20B (Main, Post, Glass) padded to 64B
 export const GROUP_FRAME_BYTES = 96; // linearWorld(mat4x4f) + anchorHigh(vec4f) + anchorLow(vec4f)
 export const ENV_FIELDS_MAX = 16;
 export const ENV_FIELD_BYTES = 64; // 4 x vec4f
@@ -73,6 +76,7 @@ export const USAGE_VERTEX = 0x20;
 export const USAGE_INDEX = 0x10;
 export const USAGE_UNIFORM = 0x40;
 export const USAGE_STORAGE = 0x80;
+export const USAGE_INDIRECT = 0x100;
 export const USAGE_COPY_SRC = 0x04;
 export const USAGE_COPY_DST = 0x08;
 export const USAGE_MAP_READ = 0x01;
@@ -270,11 +274,21 @@ export interface FractureGpuState {
   readonly vertex: FractureBufferHandle;
   readonly opaqueIndex: FractureBufferHandle;
   readonly glassIndex: FractureBufferHandle;
+  readonly pieceBoundsSpan: FractureBufferHandle;
+  readonly compactedIndex: FractureBufferHandle;
+  readonly cullIndirectArgs: FractureBufferHandle;
+  readonly cullInitArgs: FractureBufferHandle;
+  readonly piecePhase: FractureBufferHandle;
+  readonly cullUniform: FractureBufferHandle;
   readonly readbackSlots: readonly ReadbackSlot[];
   readonly physicsPipeline: GPUComputePipeline;
   readonly physicsBindGroup: GPUBindGroup;
   readonly interpPipeline: GPUComputePipeline;
   readonly interpBindGroup: GPUBindGroup;
+  readonly cullLayout: GPUBindGroupLayout;
+  readonly cullPipeline: GPUComputePipeline;
+  readonly cullOpaqueBindGroups: Map<GPUTextureView, GPUBindGroup>;
+  readonly cullGlassBindGroups: Map<GPUTextureView, GPUBindGroup>;
   readonly surfaceBindGroupLayout: GPUBindGroupLayout;
   readonly surfaceBindGroup: GPUBindGroup;
   readonly emptyBindGroupLayout: GPUBindGroupLayout;
@@ -398,6 +412,12 @@ export interface FractureRuntimeState {
   readonly frameUniformBuf: ArrayBuffer;
   readonly frameUniformF32: Float32Array;
   readonly frameUniformU32: Uint32Array;
+  readonly cullUniformBuf: ArrayBuffer;
+  readonly cullUniformF32: Float32Array;
+  readonly cullUniformU32: Uint32Array;
+  frameOpaqueCulled: boolean;
+  frameOpaquePostPending: boolean;
+  frameGlassCulled: boolean;
   readonly tmpHigh: number[];
   readonly tmpLow: number[];
   frameSerial: number;
@@ -412,6 +432,7 @@ export function createFractureRuntimeState(
   const simParamsBuf = new ArrayBuffer(SIM_PARAMS_BYTES);
   const interpParamsBuf = new ArrayBuffer(32);
   const frameUniformBuf = new ArrayBuffer(224);
+  const cullUniformBuf = new ArrayBuffer(CULL_UNIFORM_BYTES);
   return {
     backend,
     rigidBody,
@@ -504,6 +525,12 @@ export function createFractureRuntimeState(
     frameUniformBuf,
     frameUniformF32: new Float32Array(frameUniformBuf),
     frameUniformU32: new Uint32Array(frameUniformBuf),
+    cullUniformBuf,
+    cullUniformF32: new Float32Array(cullUniformBuf),
+    cullUniformU32: new Uint32Array(cullUniformBuf),
+    frameOpaqueCulled: false,
+    frameOpaquePostPending: false,
+    frameGlassCulled: false,
     tmpHigh: [0, 0, 0, 0],
     tmpLow: [0, 0, 0, 0],
     frameSerial: 0,

@@ -35,8 +35,12 @@ import { GltfFeatureTransformPass } from './GltfFeatureTransformPass.js';
 import { GltfStyleController, type GltfOutlineDrawItem } from './GltfStyleController.js';
 import { OutlineGroupRegistry } from './OutlineGroupRegistry.js';
 import { SelectionOutlinePass } from '../postProcess/SelectionOutlinePass.js';
-import type { NaniteSurfacePhase, SceneGeometryWork } from '../../pipeline/contracts/SceneGeometryWork.js';
-import type { OcclusionPass } from '../occlusion/OcclusionPass.js';
+import type {
+  NaniteSurfacePhase,
+  SceneGeometryWork,
+  SharedHzbHistoryContext,
+} from '../../pipeline/contracts/SceneGeometryWork.js';
+import { DYNAMIC_PRIMITIVE_ROW_FLOATS, type OcclusionPass } from '../occlusion/OcclusionPass.js';
 import { NativeGlassOit } from '../virtualGeometry/NativeGlassOit.js';
 import { GpuShatterPass, MASS_DESTRUCTION_UNIFORM_BYTES } from '../fracture/GpuShatterPass.js';
 import type { SceneWindHub } from '../wind/SceneWindHub.js';
@@ -116,7 +120,20 @@ export class ModelCollection implements SceneGeometryWork {
     return (
       this._unifiedActive ||
       this._fractureRuntime.hasOpaquePieces ||
-      this._gltfPbrRuntime?.hasActiveDraws === true
+      this._gltfPbrRuntime?.hasOpaqueDraws === true
+    );
+  }
+  get hasForwardOpaqueMain(): boolean {
+    return this._fractureRuntime.hasOpaquePieces || this._gltfPbrRuntime?.hasOpaqueDraws === true;
+  }
+  get hasGlassDraws(): boolean {
+    return this._oitActive;
+  }
+  get hasStaticPrimitiveOcclusion(): boolean {
+    return (
+      this._primitiveFrame.length > 0 ||
+      this._gltfPbrRuntime?.hasOpaqueDraws === true ||
+      this._fractureRuntime.hasOpaquePieces
     );
   }
   private readonly _oitDraws: IndexedDraw[] = [];
@@ -135,6 +152,7 @@ export class ModelCollection implements SceneGeometryWork {
   private _viewPromise: Promise<ModelViewUniforms> | undefined;
   private _closed = false;
   private _drawsRevision = 0;
+  private _dynamicOpaqueRevision = 0;
   private _temporal: TemporalGeometry | undefined;
   private readonly _temporalOwners = new Set<TemporalGeometry>();
   private readonly _cache: SceneResourceCache | undefined;
@@ -296,6 +314,7 @@ export class ModelCollection implements SceneGeometryWork {
         this._prepareUnifiedGlassEarly = undefined;
       },
       ensureGlassOit: (withUnifiedGlass) => this._ensureGlassOit(withUnifiedGlass),
+      ensureGlassOitForPbr: (targetFormat) => this._ensureGlassOitForPbr(targetFormat),
       registerGeometryWork: () => {
         this._geometryWorkRegistered = true;
         this._backend.setGeometryWork(this);
@@ -638,14 +657,21 @@ export class ModelCollection implements SceneGeometryWork {
         continue;
       }
       const gltfTransformed = this._gltfTransformPass?.hasModel(entry.id) === true;
-      if (entry.primitiveBatch && !gltfTransformed) {
+      if (entry.primitiveBatch) {
         this._primitiveFrame.push(entry);
       }
       if (this._outlineGroups.hasActiveOutlines && entry.draws.length > 0) {
         this._gltfStyles.collectOutlineDraws(entry.draws, this._gltfOutlineDraws);
       }
       for (const draw of entry.draws) {
-        if (gltfTransformed) {
+        if (draw.styledSubDraws !== undefined) {
+          draw.command.primitiveOcclusion = undefined;
+          draw.command.indirect = undefined;
+        } else if (draw.primitiveOcclusion !== undefined) {
+          draw.command.primitiveOcclusion = draw.primitiveOcclusion;
+        }
+        if (draw.command.glassWinding !== undefined || draw.styleTranslucent) {
+          // C3 encodeGlassCull attaches indirect args when H2 Final HZB is ready; default to non-indirect fallback.
           draw.command.indirect = undefined;
         }
         if (draw.viewRevision !== this._viewUniforms!.revision) {
@@ -675,7 +701,7 @@ export class ModelCollection implements SceneGeometryWork {
         if (draw.styleTranslucent) {
           hasGltfOit = true;
         }
-        if (!gltfTransformed) {
+        if (!gltfTransformed && draw.command.glassWinding === undefined && !draw.styleTranslucent) {
           const sphere = draw.command.primitiveOcclusion!.sphere;
           const distanceSquared = Cartesian3.distanceSquared(sphere.center, view.positionWC);
           const coverage = (sphere.radius * sphere.radius) / Math.max(distanceSquared, 1e-20);
@@ -693,9 +719,13 @@ export class ModelCollection implements SceneGeometryWork {
     }
     if (this._gltfPbrRuntime?.hasActiveDraws) {
       this._gltfPbrRuntime.prepareFrame(view, this._colorScale, this._temporal, camera.frameView);
+      if (this._gltfPbrRuntime.hasTranslucentDraws && this._oitStage !== undefined) {
+        this._oitActive = true;
+      }
     }
     if (this._fractureRuntime.hasActiveFractures) {
       this._fractureRuntime.prepareFrame(view, this._colorScale, this._temporal);
+      void this._backend.prepareOcclusion();
       if (this._fractureRuntime.hasGlassPieces && this._oitStage !== undefined) {
         this._oitActive = true;
       }
@@ -707,6 +737,7 @@ export class ModelCollection implements SceneGeometryWork {
         this._explodeOriginEcef,
         this._unified?.getStatefulSimulationFrame()?.timeSeconds ?? 0
       );
+      void this._backend.ensureSharedHzbReady();
       if (this._oitStage !== undefined) {
         this._oitActive = true;
       }
@@ -812,27 +843,170 @@ export class ModelCollection implements SceneGeometryWork {
       this._gltfTransformMoved || this._gltfStyleMutated || this._gltfPbrRuntime?.hasDynamicMotion === true
     );
   }
+  get opaqueDepthRevision(): number {
+    return (
+      this._drawsRevision +
+      (this.clusterOcclusionRevision ?? 0) +
+      (this._gltfPbrRuntime?.opaqueRevision ?? 0) +
+      this._fractureRuntime.opaqueRevision +
+      this._dynamicOpaqueRevision
+    );
+  }
   get depthContentRevision(): number {
-    return this._drawsRevision + (this.clusterOcclusionRevision ?? 0);
+    return this.opaqueDepthRevision;
   }
   prepareClusterVisibility(
     encoder: GPUCommandEncoder,
     depth: SceneDepthSnapshot,
-    frameView: FrameView
+    frameView: FrameView,
+    sharedHzb: SharedHzbHistoryContext
   ): boolean {
-    return this._unified!.prepareClusterVisibility(encoder, depth, frameView);
+    return this._unified!.prepareClusterVisibility(encoder, depth, frameView, sharedHzb);
   }
-  buildClusterRecovery(encoder: GPUCommandEncoder, depth: SceneDepthSnapshot, frameView: FrameView): void {
-    this._unified!.buildClusterRecovery(encoder, depth, frameView);
+  buildClusterRecovery(
+    encoder: GPUCommandEncoder,
+    depth: SceneDepthSnapshot,
+    frameView: FrameView,
+    currentHzbView: GPUTextureView,
+    currentHzbMipCount: number
+  ): void {
+    this._unified!.buildClusterRecovery(encoder, depth, frameView, currentHzbView, currentHzbMipCount);
+  }
+  encodeGlassCull(
+    encoder: GPUCommandEncoder,
+    finalHzbView: GPUTextureView,
+    depth?: SceneDepthSnapshot,
+    frameView?: FrameView,
+    runNaniteGlass = true,
+    occlusion?: OcclusionPass
+  ): void {
+    if (runNaniteGlass && this._unifiedActive && this._unified !== undefined) {
+      this._unified.encodeGlassCull(encoder, finalHzbView);
+    }
+    if (depth === undefined || frameView === undefined) {
+      return;
+    }
+    // Phase C3: 262k GPU shatter glass shards cull on H2 Final HZB before Glass OIT.
+    if (this._gpuShatterPass !== undefined && this._gpuShatterPass.hasActiveSession) {
+      this._gpuShatterPass.encodeVisibilityCull(encoder, finalHzbView, depth.width, depth.height, true);
+    }
+    // Phase C3: FeatureFractureRuntime glass shard pieces cull & index compact on H2 Final HZB.
+    if (this._fractureRuntime.hasGlassPieces) {
+      this._fractureRuntime.encodeOcclusionGlass(encoder, frameView, depth, finalHzbView);
+    }
+    if (occlusion === undefined) {
+      return;
+    }
+    let glassPass: GPUComputePassEncoder | undefined;
+    // Phase C3: Translucent PBR (`BLEND` / `transmission`) cull on H2 Final HZB.
+    if (this._gltfPbrRuntime?.hasTranslucentDraws) {
+      glassPass ??= encoder.beginComputePass({ label: 'scene.occlusion.forwardGlass' });
+      this._gltfPbrRuntime.encodeOcclusionGlass(glassPass, occlusion, frameView, depth, finalHzbView);
+    }
+    if (this._oitDraws.length === 0) {
+      glassPass?.end();
+      return;
+    }
+    for (const entry of this._primitiveFrame) {
+      const batch = entry.primitiveBatch!;
+      const dynBounds = this._gltfTransformPass?.getModelDynamicBounds(entry.id);
+      if (dynBounds !== undefined) {
+        const rows = (batch.dynGlassRows ??= new Float32Array(
+          entry.draws.length * DYNAMIC_PRIMITIVE_ROW_FLOATS
+        ));
+        const words = new Uint32Array(rows.buffer);
+        let entryHasGlass = false;
+        for (let i = 0; i < entry.draws.length; i++) {
+          const draw = entry.draws[i]!;
+          const cmd = draw.command;
+          const occ = cmd.primitiveOcclusion;
+          const isGlassDraw =
+            draw.styledSubDraws === undefined &&
+            !(draw.userStyleHidden ?? draw.styleHidden) &&
+            (cmd.glassWinding !== undefined || draw.styleTranslucent === true);
+          if (!isGlassDraw || !occ) {
+            occlusion.packDynamicRow(
+              rows,
+              words,
+              i,
+              frameView.relativeViewProjection,
+              frameView.positionWC,
+              draw.world,
+              depth.width,
+              depth.height,
+              0,
+              0,
+              0,
+              0
+            );
+            continue;
+          }
+          entryHasGlass = true;
+          cmd.indirect = occ.indirect;
+          occlusion.packDynamicRow(
+            rows,
+            words,
+            i,
+            frameView.relativeViewProjection,
+            frameView.positionWC,
+            draw.world,
+            depth.width,
+            depth.height,
+            cmd.indexCount,
+            cmd.firstIndex ?? 0,
+            0,
+            i * 16 + dynBounds.currBank * 8
+          );
+        }
+        if (entryHasGlass) {
+          glassPass ??= encoder.beginComputePass({ label: 'scene.occlusion.forwardGlass' });
+          occlusion.maskDynamicPrimitivesGlass(glassPass, finalHzbView, batch, dynBounds.buffer, rows);
+        }
+        continue;
+      }
+
+      const rows = (batch.glassRows ??= new Float32Array(entry.draws.length * 8));
+      const words = new Uint32Array(rows.buffer);
+      let entryHasGlass = false;
+      for (let i = 0; i < entry.draws.length; i++) {
+        const draw = entry.draws[i]!;
+        const cmd = draw.command;
+        const occ = cmd.primitiveOcclusion;
+        const isGlassDraw =
+          draw.styledSubDraws === undefined &&
+          !(draw.userStyleHidden ?? draw.styleHidden) &&
+          (cmd.glassWinding !== undefined || draw.styleTranslucent === true);
+        const at = i * 8;
+        if (!isGlassDraw || !occ) {
+          words[at + 5] = 0;
+          continue;
+        }
+        entryHasGlass = true;
+        cmd.indirect = occ.indirect;
+        const p = occlusion.project(occ.sphere, frameView, depth.width, depth.height);
+        for (let j = 0; j < 5; j++) {
+          rows[at + j] = p[j]!;
+        }
+        words[at + 5] = cmd.indexCount;
+        words[at + 6] = 0;
+        words[at + 7] = (cmd.firstIndex ?? 0) >>> 0;
+      }
+      if (entryHasGlass) {
+        glassPass ??= encoder.beginComputePass({ label: 'scene.occlusion.forwardGlass' });
+        occlusion.maskPrimitivesGlass(glassPass, finalHzbView, batch, rows);
+      }
+    }
+    glassPass?.end();
   }
   encodeVisMain(
     encoder: GPUCommandEncoder,
     depth: SceneDepthSnapshot,
     frameView: FrameView,
     temporal: TemporalGeometry | undefined,
-    reusingVisibility: boolean
+    reusingVisibility: boolean,
+    preserveDepth = false
   ): void {
-    this._unified!.encodeVisMain(encoder, depth, frameView, temporal, reusingVisibility);
+    this._unified!.encodeVisMain(encoder, depth, frameView, temporal, reusingVisibility, preserveDepth);
   }
   encodeVisPost(encoder: GPUCommandEncoder, depth: SceneDepthSnapshot): void {
     this._unified!.encodeVisPost(encoder, depth);
@@ -840,33 +1014,218 @@ export class ModelCollection implements SceneGeometryWork {
   encodeVisClassify(encoder: GPUCommandEncoder, depth: SceneDepthSnapshot): void {
     this._unified!.encodeVisClassify(encoder, depth);
   }
-  captureClusterHistoryHzb(
-    encoder: GPUCommandEncoder,
-    depth: SceneDepthSnapshot,
-    frameView: FrameView,
-    force: boolean
-  ): void {
-    this._unified!.captureClusterHistoryHzb(encoder, depth, frameView, force);
-  }
 
-  encodePrimitiveOcclusion(pass: GPUComputePassEncoder, stage: OcclusionPass, view: FrameView): void {
+  encodePrimitiveOcclusionMain(
+    encoder: GPUCommandEncoder,
+    stage: OcclusionPass,
+    view: FrameView,
+    depth: SceneDepthSnapshot,
+    sharedHzb: SharedHzbHistoryContext
+  ): boolean {
+    let anyMasked = false;
+    const historyValid = sharedHzb.historyValid;
+    let primPass: GPUComputePassEncoder | undefined;
+
     for (const entry of this._primitiveFrame) {
       const batch = entry.primitiveBatch!;
-      let masked = false;
+      const dynBounds = this._gltfTransformPass?.getModelDynamicBounds(entry.id);
+      if (dynBounds !== undefined) {
+        const rows = (batch.dynMainRows ??= new Float32Array(
+          entry.draws.length * DYNAMIC_PRIMITIVE_ROW_FLOATS
+        ));
+        const words = new Uint32Array(rows.buffer);
+        const canUseHistory = historyValid && dynBounds.prevBank >= 0;
+        const bank = canUseHistory ? dynBounds.prevBank : dynBounds.currBank;
+        const projVp = canUseHistory ? sharedHzb.prevRelativeViewProjection : view.relativeViewProjection;
+        const projEye = canUseHistory ? sharedHzb.prevCameraWC : view.positionWC;
+        let entryHasMask = false;
+        for (let i = 0; i < entry.draws.length; i++) {
+          const draw = entry.draws[i]!;
+          const cmd = draw.command;
+          const occ = cmd.primitiveOcclusion;
+          if (!occ || !cmd.indirect || cmd.glassWinding !== undefined || draw.styleTranslucent) {
+            stage.packDynamicRow(rows, words, i, projVp, projEye, draw.world, depth.width, depth.height, 0, 0, 0, 0);
+            continue;
+          }
+          entryHasMask = true;
+          stage.packDynamicRow(
+            rows,
+            words,
+            i,
+            projVp,
+            projEye,
+            draw.world,
+            depth.width,
+            depth.height,
+            cmd.indexCount,
+            cmd.firstIndex ?? 0,
+            canUseHistory ? 1 : 2,
+            i * 16 + bank * 8
+          );
+        }
+        if (entryHasMask) {
+          primPass ??= encoder.beginComputePass({ label: 'scene.occlusion.forwardMain' });
+          stage.maskDynamicPrimitivesMain(primPass, sharedHzb.historyHzbView, batch, dynBounds.buffer, rows);
+          if (canUseHistory) {
+            anyMasked = true;
+          }
+        }
+        continue;
+      }
+
+      const words = new Uint32Array(batch.rows.buffer);
+      let entryHasMask = false;
       for (let i = 0; i < entry.draws.length; i++) {
-        if (!entry.draws[i]!.command.indirect) {
+        const draw = entry.draws[i]!;
+        const cmd = draw.command;
+        const occ = cmd.primitiveOcclusion;
+        const at = i * 8;
+        if (!occ || !cmd.indirect || cmd.glassWinding !== undefined || draw.styleTranslucent) {
+          words[at + 5] = 0;
           continue;
         }
-        masked = true;
-        const p = stage.project(entry.draws[i]!.command.primitiveOcclusion!.sphere, view);
-        const at = i * 8;
+        entryHasMask = true;
+        // Project against previous frame pose when History HZB is valid; otherwise current pose for frustum cull.
+        const p = historyValid
+          ? stage.project(
+              occ.sphere,
+              view,
+              depth.width,
+              depth.height,
+              sharedHzb.prevRelativeViewProjection,
+              sharedHzb.prevCameraWC
+            )
+          : stage.project(occ.sphere, view, depth.width, depth.height);
         for (let j = 0; j < 5; j++) {
           batch.rows[at + j] = p[j]!;
         }
+        const c = occ.sphere.center;
+        const e = view.positionWC;
+        const enclosing =
+          (c.x - e.x) ** 2 + (c.y - e.y) ** 2 + (c.z - e.z) ** 2 <= occ.sphere.radius ** 2;
+        words[at + 5] = cmd.indexCount;
+        words[at + 6] = (historyValid ? 1 : 0) | (enclosing ? 2 : 0);
+        words[at + 7] = (cmd.firstIndex ?? 0) >>> 0;
       }
-      if (masked) {
-        stage.maskPrimitives(pass, batch, batch.rows);
+      if (entryHasMask) {
+        primPass ??= encoder.beginComputePass({ label: 'scene.occlusion.forwardMain' });
+        stage.maskPrimitivesMain(primPass, sharedHzb.historyHzbView, batch, batch.rows);
+        if (historyValid) {
+          anyMasked = true;
+        }
       }
+    }
+
+    if (this._gltfPbrRuntime?.hasOpaqueDraws) {
+      primPass ??= encoder.beginComputePass({ label: 'scene.occlusion.forwardMain' });
+      if (this._gltfPbrRuntime.encodeOcclusionMain(primPass, stage, view, depth, sharedHzb)) {
+        anyMasked = true;
+      }
+    }
+    primPass?.end();
+
+    if (this._fractureRuntime.hasOpaquePieces) {
+      if (this._fractureRuntime.encodeOcclusionMain(encoder, view, depth, sharedHzb)) {
+        anyMasked = true;
+      }
+    }
+    return anyMasked;
+  }
+
+  encodePrimitiveOcclusionPost(
+    encoder: GPUCommandEncoder,
+    stage: OcclusionPass,
+    view: FrameView,
+    depth: SceneDepthSnapshot,
+    currentHzbView: GPUTextureView
+  ): void {
+    let primPass: GPUComputePassEncoder | undefined;
+    for (const entry of this._primitiveFrame) {
+      const batch = entry.primitiveBatch!;
+      const dynBounds = this._gltfTransformPass?.getModelDynamicBounds(entry.id);
+      if (dynBounds !== undefined) {
+        const rows = (batch.dynPostRows ??= new Float32Array(
+          entry.draws.length * DYNAMIC_PRIMITIVE_ROW_FLOATS
+        ));
+        const words = new Uint32Array(rows.buffer);
+        let entryHasMask = false;
+        for (let i = 0; i < entry.draws.length; i++) {
+          const draw = entry.draws[i]!;
+          const cmd = draw.command;
+          const occ = cmd.primitiveOcclusion;
+          if (!occ || !cmd.indirect || cmd.glassWinding !== undefined || draw.styleTranslucent) {
+            stage.packDynamicRow(
+              rows,
+              words,
+              i,
+              view.relativeViewProjection,
+              view.positionWC,
+              draw.world,
+              depth.width,
+              depth.height,
+              0,
+              0,
+              0,
+              0
+            );
+            continue;
+          }
+          entryHasMask = true;
+          stage.packDynamicRow(
+            rows,
+            words,
+            i,
+            view.relativeViewProjection,
+            view.positionWC,
+            draw.world,
+            depth.width,
+            depth.height,
+            cmd.indexCount,
+            cmd.firstIndex ?? 0,
+            0,
+            i * 16 + dynBounds.currBank * 8
+          );
+        }
+        if (entryHasMask) {
+          primPass ??= encoder.beginComputePass({ label: 'scene.occlusion.forwardPost' });
+          stage.maskDynamicPrimitivesPost(primPass, currentHzbView, batch, dynBounds.buffer, rows);
+        }
+        continue;
+      }
+
+      const postWords = new Uint32Array(batch.postRows.buffer);
+      let entryHasMask = false;
+      for (let i = 0; i < entry.draws.length; i++) {
+        const draw = entry.draws[i]!;
+        const cmd = draw.command;
+        const occ = cmd.primitiveOcclusion;
+        const at = i * 8;
+        if (!occ || !cmd.indirect || cmd.glassWinding !== undefined || draw.styleTranslucent) {
+          postWords[at + 5] = 0;
+          continue;
+        }
+        entryHasMask = true;
+        const p = stage.project(occ.sphere, view, depth.width, depth.height);
+        for (let j = 0; j < 5; j++) {
+          batch.postRows[at + j] = p[j]!;
+        }
+        postWords[at + 5] = cmd.indexCount;
+        postWords[at + 6] = 0;
+        postWords[at + 7] = (cmd.firstIndex ?? 0) >>> 0;
+      }
+      if (entryHasMask) {
+        primPass ??= encoder.beginComputePass({ label: 'scene.occlusion.forwardPost' });
+        stage.maskPrimitivesPost(primPass, currentHzbView, batch, batch.postRows);
+      }
+    }
+    if (this._gltfPbrRuntime?.hasOpaqueDraws) {
+      primPass ??= encoder.beginComputePass({ label: 'scene.occlusion.forwardPost' });
+      this._gltfPbrRuntime.encodeOcclusionPost(primPass, stage, view, depth, currentHzbView);
+    }
+    primPass?.end();
+
+    if (this._fractureRuntime.hasOpaquePieces) {
+      this._fractureRuntime.encodeOcclusionPost(encoder, view, depth, currentHzbView);
     }
   }
 
@@ -892,6 +1251,9 @@ export class ModelCollection implements SceneGeometryWork {
     }
     if (this._unifiedActive && this._oitStage?.collectBindGroup !== undefined) {
       this._unified!.encodeGlass(pass, format, this._oitStage.collectBindGroup, temporal);
+    }
+    if (this._gltfPbrRuntime?.hasTranslucentDraws && this._oitStage?.collectBindGroup !== undefined) {
+      this._gltfPbrRuntime.encodeGlass(pass, format, this._oitStage.collectBindGroup);
     }
     if (this._fractureRuntime.hasGlassPieces && this._oitStage?.collectBindGroup !== undefined) {
       this._fractureRuntime.encodeGlass(pass, format, this._oitStage.collectBindGroup);
@@ -937,6 +1299,7 @@ export class ModelCollection implements SceneGeometryWork {
     if (applied) {
       if (this._fractureRuntime.hasActiveFractures && this._destructionFrameView !== undefined) {
         this._fractureRuntime.prepareFrame(this._destructionFrameView, this._colorScale, this._temporal);
+        void this._backend.prepareOcclusion();
       }
 
       if (
@@ -948,6 +1311,10 @@ export class ModelCollection implements SceneGeometryWork {
       }
     }
 
+    // P1-6: Execute pending GPU shatter clear strictly BEFORE `_unified.encode()` emits same-frame spawn events.
+    if (this._gpuShatterPass !== undefined) {
+      this._gpuShatterPass.encodePendingReset(encoder);
+    }
     this._gltfTransformMoved = false;
     if (this._unifiedActive) {
       this._unified!.encode(encoder);
@@ -967,6 +1334,12 @@ export class ModelCollection implements SceneGeometryWork {
         this._explodeLayerScale,
         performance.now()
       );
+      if (this._gltfTransformMoved) {
+        this._dynamicOpaqueRevision++;
+      }
+    }
+    if (this._gltfStyleMutated) {
+      this._dynamicOpaqueRevision++;
     }
     if (this._fractureRuntime.hasActiveFractures) {
       this._fractureRuntime.encodePhysics(encoder, performance.now());
@@ -979,20 +1352,18 @@ export class ModelCollection implements SceneGeometryWork {
     temporal: TemporalGeometry | undefined,
     phase: NaniteSurfacePhase = 'all'
   ): void {
-    if (this._unifiedActive) {
+    if (this._unifiedActive && (phase === 'resolve' || phase === 'all' || phase === 'post' || !this._unified!.ownsClusterVisBuffer)) {
       this._unified!.encodeSurface(pass, colorFormat, temporal, phase);
     }
-    if (
-      this._gltfPbrRuntime?.hasActiveDraws &&
-      (phase === 'resolve' || phase === 'all' || phase === 'post')
-    ) {
-      this._gltfPbrRuntime.encodeSurface(pass, colorFormat, temporal);
-    }
-    if (
-      this._fractureRuntime.hasOpaquePieces &&
-      (phase === 'resolve' || phase === 'all' || phase === 'post')
-    ) {
-      this._fractureRuntime.encodeOpaque(pass, colorFormat, temporal);
+    // P0-B unified frame graph: PBR OPAQUE/MASK & opaque fracture run Two-Pass Main (R1) + Post (R4).
+    if (phase !== 'resolve') {
+      const forwardPhase = phase === 'post' ? 'post' : phase === 'main' ? 'main' : 'all';
+      if (this._gltfPbrRuntime?.hasOpaqueDraws) {
+        this._gltfPbrRuntime.encodeSurface(pass, colorFormat, temporal, forwardPhase);
+      }
+      if (this._fractureRuntime.hasOpaquePieces) {
+        this._fractureRuntime.encodeOpaque(pass, colorFormat, temporal, forwardPhase);
+      }
     }
   }
 
@@ -1660,6 +2031,35 @@ export class ModelCollection implements SceneGeometryWork {
     } else {
       await oitPromise;
     }
+  }
+
+  private async _ensureGlassOitForPbr(
+    targetFormat: GPUTextureFormat
+  ): Promise<import('../../gpu/shaders/BindGroupLayoutCache.js').BindGroupLayoutRecord | undefined> {
+    if (this._closed) {
+      return undefined;
+    }
+    if (this._oitStage === undefined) {
+      this._oitPreparing ??= NativeGlassOit.create(this._backend, {
+        compileIndexed: false,
+        targetFormat,
+      }).catch((error) => {
+        this._oitPreparing = undefined;
+        throw error;
+      });
+      const stage = await this._oitPreparing;
+      if (this._closed) {
+        if (this._oitStage !== stage) {
+          stage.destroy();
+        }
+        return undefined;
+      }
+      this._oitStage = stage;
+    }
+    if (!this._closed) {
+      await this._oitStage.ensureResolveFormat(targetFormat);
+    }
+    return this._closed ? undefined : this._oitStage.collectLayoutRecord;
   }
 
   private async _replayPendingStyleOps(entry: ModelInstance): Promise<void> {

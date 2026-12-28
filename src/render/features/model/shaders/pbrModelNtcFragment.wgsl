@@ -78,13 +78,21 @@ fn evalNtcSamplePbrColor(input: PbrFragInput) -> vec4f {
 
 @fragment
 fn fsPbrModelNtc(input: PbrFragInput) -> @location(0) vec4f {
-  return evalNtcSamplePbrColor(input);
+  let color = evalNtcSamplePbrColor(input);
+  if ((drawU.materialMeta.x & PBR_FLAG_ALPHA_MASK) != 0u && color.a < drawU.anchorHigh.w) {
+    discard;
+  }
+  return vec4f(color.rgb, 1.0);
 }
 
 @fragment
 fn fsPbrModelNtcTemporal(input: PbrFragInput) -> PbrTemporalOutput {
+  let color = evalNtcSamplePbrColor(input);
+  if ((drawU.materialMeta.x & PBR_FLAG_ALPHA_MASK) != 0u && color.a < drawU.anchorHigh.w) {
+    discard;
+  }
   return pbrModelBuildTemporalOutput(
-    evalNtcSamplePbrColor(input),
+    vec4f(color.rgb, 1.0),
     input.clipPosition.z,
     input.currClip,
     input.prevClip,

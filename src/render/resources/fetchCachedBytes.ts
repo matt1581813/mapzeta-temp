@@ -1,5 +1,12 @@
 import type { CacheBinding } from './CacheByteClient.js';
 import type { ResourceClient } from './ResourceClient.js';
+import {
+  DEFAULT_TRANSIENT_RETRY_ATTEMPTS,
+  DEFAULT_TRANSIENT_RETRY_POLICY,
+  isTransientRequestError,
+  sleepWithAbort,
+  transientRetryDelayMs,
+} from '../../shared/data/RequestRetryPolicy.js';
 
 const MAX_CACHE_KEY_LENGTH = 256;
 
@@ -105,8 +112,26 @@ export async function fetchCachedResourceHandle(options: FetchCachedOptions): Pr
       if (signal !== undefined) {
         req.signal = signal;
       }
-      const op = cacheBinding.requestOperation(req, priority, onProgress);
-      const blob = await op.promise;
+      let blob!: Blob;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const op = cacheBinding.requestOperation(req, priority, onProgress);
+          blob = await op.promise;
+          break;
+        } catch (error) {
+          if (
+            attempt >= DEFAULT_TRANSIENT_RETRY_ATTEMPTS ||
+            signal?.aborted ||
+            !isTransientRequestError(error)
+          ) {
+            throw error;
+          }
+          const okToRetry = await sleepWithAbort(transientRetryDelayMs(attempt), signal);
+          if (!okToRetry) {
+            throw error;
+          }
+        }
+      }
       const fromCache = cacheBinding.isCacheHit?.(blob) === true;
       let released = false;
       let accepted = false;
@@ -164,7 +189,14 @@ export async function fetchCachedResourceHandle(options: FetchCachedOptions): Pr
       responseType: 'arraybuffer' | 'blob';
       headers?: Readonly<Record<string, string>>;
       signal?: AbortSignal;
-    } = { url, responseType };
+      retryAttempts: number;
+      retryCallback: typeof DEFAULT_TRANSIENT_RETRY_POLICY.retryCallback;
+    } = {
+      url,
+      responseType,
+      retryAttempts: DEFAULT_TRANSIENT_RETRY_POLICY.retryAttempts,
+      retryCallback: DEFAULT_TRANSIENT_RETRY_POLICY.retryCallback,
+    };
     if (headers !== undefined) {
       fetchReq.headers = headers;
     }

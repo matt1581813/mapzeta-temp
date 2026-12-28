@@ -14,6 +14,13 @@ import type { SurfaceColorFormat } from '../../pipeline/contracts/SurfaceColor.j
 import type { TemporalGeometry, TemporalIndexedDraw } from '../temporalReconstruction/TemporalGeometry.js';
 import { rigidTemporalMaterialPolicy } from '../../../shared/materials/TemporalMaterialPolicy.js';
 import { readFetchOperation } from '../../../shared/data/ResourceRequest.js';
+import {
+  DEFAULT_TRANSIENT_RETRY_ATTEMPTS,
+  DEFAULT_TRANSIENT_RETRY_POLICY,
+  isTransientRequestError,
+  sleepWithAbort,
+  transientRetryDelayMs,
+} from '../../../shared/data/RequestRetryPolicy.js';
 import { NaniteUnifiedRuntime } from '../virtualGeometry/unified/NaniteUnifiedRuntime.js';
 import { GltfPbrModelRuntime } from './GltfPbrModelRuntime.js';
 import { parseGltfPbrAsset, unpackGltfPbrContainer } from '../../../shared/data/GltfPbrAsset.js';
@@ -78,6 +85,7 @@ export interface ModelLoaderHost {
   onUnifiedRasterReady(prepareGlass: (targetFormat?: GPUTextureFormat) => Promise<void>): void;
   clearUnifiedRasterReady(): void;
   ensureGlassOit(withUnifiedGlass: boolean): Promise<void>;
+  ensureGlassOitForPbr(targetFormat: GPUTextureFormat): Promise<import('../../gpu/shaders/BindGroupLayoutCache.js').BindGroupLayoutRecord | undefined>;
   registerGeometryWork(): void;
   bumpDrawsRevision(): void;
   markGltfStyleMutated(): void;
@@ -140,8 +148,25 @@ export class ModelLoaderCoordinator {
 
     const fetchBuffer = async (url: string): Promise<ArrayBuffer> => {
       if (cacheBinding !== undefined) {
-        const op = cacheBinding.requestOperation({ url, signal }, 5);
-        const blob = await op.promise;
+        let blob!: Blob;
+        for (let attempt = 0; ; attempt++) {
+          try {
+            const op = cacheBinding.requestOperation({ url, signal }, 5);
+            blob = await op.promise;
+            break;
+          } catch (error) {
+            if (
+              attempt >= DEFAULT_TRANSIENT_RETRY_ATTEMPTS ||
+              signal.aborted ||
+              !isTransientRequestError(error)
+            ) {
+              throw error;
+            }
+            if (!(await sleepWithAbort(transientRetryDelayMs(attempt), signal))) {
+              throw error;
+            }
+          }
+        }
         try {
           const buf = await blob.arrayBuffer();
           cacheBinding.accept(blob);
@@ -153,7 +178,16 @@ export class ModelLoaderCoordinator {
           cacheBinding.release(blob);
         }
       }
-      const op = host.resources.fetch({ url, responseType: 'arraybuffer', signal }, 5);
+      const op = host.resources.fetch(
+        {
+          url,
+          responseType: 'arraybuffer',
+          signal,
+          retryAttempts: DEFAULT_TRANSIENT_RETRY_POLICY.retryAttempts,
+          retryCallback: DEFAULT_TRANSIENT_RETRY_POLICY.retryCallback,
+        },
+        5
+      );
       const res = (await op.promise) as ArrayBuffer | Blob | { readonly blob: Blob };
       if (res instanceof ArrayBuffer) {
         return res;
@@ -470,7 +504,13 @@ export class ModelLoaderCoordinator {
       const wantTemporal = host.temporal !== undefined || host.temporalOwners.size > 0;
       const wantHdr = host.hdrRequested || host.colorFormat === 'hdr';
       const activeFormat: GPUTextureFormat = wantHdr ? 'rgba16float' : host.backend.format;
-      await runtime.prepareColorFormat(activeFormat, wantTemporal);
+      const hasTranslucentPbr = prepared.materials.some((m) => m.translucent);
+      const [oitCollectLayout] = await Promise.all([
+        hasTranslucentPbr ? host.ensureGlassOitForPbr(activeFormat) : Promise.resolve(undefined),
+        runtime.prepareColorFormat(activeFormat, wantTemporal),
+        host.backend.prepareOcclusion(),
+      ]);
+      signal.throwIfAborted();
 
       const mounted = await runtime.mountModel({
         modelId: entry.id,
@@ -483,6 +523,9 @@ export class ModelLoaderCoordinator {
         cacheBinding,
         signal,
       });
+      if (hasTranslucentPbr && oitCollectLayout !== undefined && !signal.aborted) {
+        await runtime.prepareGlass(activeFormat, oitCollectLayout);
+      }
       if (signal.aborted || host.instances.get(entry.id) !== entry) {
         mounted.destroy();
         return;
@@ -548,27 +591,40 @@ export class ModelLoaderCoordinator {
       const n = entry.draws.length;
       if (n > 0) {
         const rows = new Float32Array(n * 8);
+        const postRows = new Float32Array(n * 8);
         const words = new Uint32Array(rows.buffer);
+        const postWords = new Uint32Array(postRows.buffer);
         const bounds = host.backend.createBufferResource({
-          label: 'glTF primitive screen bounds',
+          label: 'glTF primitive main screen bounds',
           size: rows.byteLength,
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
         });
         entry.buffers.push(bounds);
+        const postBounds = host.backend.createBufferResource({
+          label: 'glTF primitive post screen bounds',
+          size: postRows.byteLength,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+        entry.buffers.push(postBounds);
         const args = host.backend.createBufferResource({
-          label: 'glTF primitive indirect',
-          size: n * 20,
+          label: 'glTF primitive two-pass indirect',
+          size: n * 40,
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC,
         });
         entry.buffers.push(args);
-        entry.primitiveBatch = { bounds, args, rows };
+        entry.primitiveBatch = { bounds, postBounds, args, rows, postRows };
         for (let i = 0; i < n; i++) {
-          const cmd = entry.draws[i]!.command;
-          cmd.primitiveOcclusion = {
+          const draw = entry.draws[i]!;
+          const cmd = draw.command;
+          const occ = {
             sphere: new BoundingSphere(),
             indirect: { buffer: args, offset: i * 20 },
+            postIndirect: { buffer: args, offset: (n + i) * 20 },
           };
+          draw.primitiveOcclusion = occ;
+          cmd.primitiveOcclusion = occ;
           words[i * 8 + 5] = cmd.indexCount;
+          postWords[i * 8 + 5] = cmd.indexCount;
         }
         host.registerGeometryWork();
       }
@@ -582,6 +638,7 @@ export class ModelLoaderCoordinator {
         return;
       }
       entry.current = undefined;
+      host.bumpDrawsRevision();
       entry.status = 'ready';
       host.refreshExplodeFrame();
       await host.replayPendingStyleOps(entry);
@@ -869,8 +926,9 @@ export class ModelLoaderCoordinator {
     for (let i = 0; i < entry.draws.length; i++) {
       const draw = entry.draws[i]!;
       const placement = placements[i]!;
-      if (draw.command.primitiveOcclusion) {
-        BoundingSphere.clone(placement.sphere, draw.command.primitiveOcclusion.sphere);
+      const occ = draw.primitiveOcclusion ?? draw.command.primitiveOcclusion;
+      if (occ) {
+        BoundingSphere.clone(placement.sphere, occ.sphere);
       }
       Matrix4.clone(placement.world, draw.world);
       Matrix4.setTranslation(placement.world, Cartesian3.ZERO, draw.linearWorld);
@@ -920,6 +978,12 @@ export class ModelLoaderCoordinator {
       draw.temporals.clear();
       draw.command.temporal = undefined;
       host.program!.bindings.release(draw.instanceBindings);
+    }
+    if (entry.primitiveBatch?.ownedBuffers !== undefined) {
+      for (const buf of entry.primitiveBatch.ownedBuffers) {
+        host.backend.releaseBufferResource(buf);
+      }
+      entry.primitiveBatch.ownedBuffers.length = 0;
     }
     delete entry.primitiveBatch;
     entry.draws.length = 0;

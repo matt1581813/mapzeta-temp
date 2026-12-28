@@ -1,3 +1,4 @@
+import type { Cartesian3, Matrix4 } from '@cesium/core';
 import type { OcclusionPass } from '../../features/occlusion/OcclusionPass.js';
 import type { FrameView } from './FrameView.js';
 import type { SceneDepthSnapshot } from './SceneDepth.js';
@@ -5,11 +6,19 @@ import type { TemporalGeometry } from '../../features/temporalReconstruction/Tem
 
 export type NaniteSurfacePhase = 'all' | 'main' | 'post' | 'resolve';
 
+/** Shared History HZB context supplied by WebGPUBackend to all C1 History-pass consumers. */
+export interface SharedHzbHistoryContext {
+  readonly historyHzbView: GPUTextureView;
+  readonly historyValid: boolean;
+  readonly prevRelativeViewProjection: Matrix4;
+  readonly prevCameraWC: Cartesian3;
+}
+
 /** Scene-local geometry producer; the existing Backend remains the sole encoder/submit owner. */
 export interface SceneGeometryWork {
   /** Record selection/compaction and optional bounded feedback copies before surface drawing. */
   encode(encoder: GPUCommandEncoder): void;
-  /** Draw opaque clusters into the actual scene surface attachments before the glass draws. */
+  /** Draw opaque geometry into the active scene surface pass (`main`, `post`, `resolve`, or `all`). */
   encodeSurface?(
     pass: GPURenderPassEncoder,
     colorFormat: GPUTextureFormat,
@@ -20,37 +29,67 @@ export interface SceneGeometryWork {
   readonly hasClusterOcclusion?: boolean;
   readonly ownsClusterHzb?: boolean;
   readonly ownsClusterVisBuffer?: boolean;
+  /** True when non-VisBuffer forward opaque draws (PBR OPAQUE/MASK, opaque fracture) must run in R1 Forward Main. */
+  readonly hasForwardOpaqueMain?: boolean;
+  /** True when at least one glass consumer (MZN/glTF/PBR/Fracture/GpuShatter) will run in C3 / OIT this frame. */
+  readonly hasGlassDraws?: boolean;
   /** Identifies the same static cluster occluders and cuts. Other producers opt out by omitting it. */
   readonly clusterOcclusionRevision?: number | undefined;
-  /** True on frames where per-feature GPU transforms or visibility/style mutations moved geometry while the camera stayed still. */
+  /** Scene-wide opaque depth content revision aggregating MZN, glTF, PBR opaque, and opaque fracture changes. */
+  readonly opaqueDepthRevision?: number | undefined;
+  /** True on frames where per-feature GPU transforms or visibility/style mutations moved opaque geometry while the camera stayed still. */
   readonly hasDynamicTransformMotion?: boolean;
   readonly interactiveClusterView?: boolean;
   prepareClusterVisibility?(
     encoder: GPUCommandEncoder,
     depth: SceneDepthSnapshot,
-    frameView: FrameView
+    frameView: FrameView,
+    sharedHzb: SharedHzbHistoryContext
   ): boolean;
-  buildClusterRecovery?(encoder: GPUCommandEncoder, depth: SceneDepthSnapshot, frameView: FrameView): void;
+  buildClusterRecovery?(
+    encoder: GPUCommandEncoder,
+    depth: SceneDepthSnapshot,
+    frameView: FrameView,
+    currentHzbView: GPUTextureView,
+    currentHzbMipCount: number
+  ): void;
+  encodeGlassCull?(
+    encoder: GPUCommandEncoder,
+    finalHzbView: GPUTextureView,
+    depth?: SceneDepthSnapshot,
+    frameView?: FrameView,
+    runNaniteGlass?: boolean,
+    occlusion?: OcclusionPass
+  ): void;
   encodeVisMain?(
     encoder: GPUCommandEncoder,
     depth: SceneDepthSnapshot,
     frameView: FrameView,
     temporal: TemporalGeometry | undefined,
-    reusingVisibility: boolean
+    reusingVisibility: boolean,
+    preserveDepth?: boolean
   ): void;
   encodeVisPost?(encoder: GPUCommandEncoder, depth: SceneDepthSnapshot): void;
   encodeVisClassify?(encoder: GPUCommandEncoder, depth: SceneDepthSnapshot): void;
-  captureClusterHistoryHzb?(
-    encoder: GPUCommandEncoder,
-    depth: SceneDepthSnapshot,
-    frameView: FrameView,
-    force: boolean
-  ): void;
   readonly hasNativeSurface?: boolean;
-  encodePrimitiveOcclusion?(pass: GPUComputePassEncoder, stage: OcclusionPass, rasterView: FrameView): void;
+  readonly hasStaticPrimitiveOcclusion?: boolean;
+  encodePrimitiveOcclusionMain?(
+    encoder: GPUCommandEncoder,
+    stage: OcclusionPass,
+    rasterView: FrameView,
+    depth: SceneDepthSnapshot,
+    sharedHzb: SharedHzbHistoryContext
+  ): boolean;
+  encodePrimitiveOcclusionPost?(
+    encoder: GPUCommandEncoder,
+    stage: OcclusionPass,
+    rasterView: FrameView,
+    depth: SceneDepthSnapshot,
+    currentHzbView: GPUTextureView
+  ): void;
   encodeDrawStatistics?(encoder: GPUCommandEncoder): void;
   readonly hasOcclusionCandidates?: boolean;
-  /** Scene-wide glass lists are collected after opaque depth and resolved before HDR/TAA. */
+  /** Scene-wide glass lists are collected after opaque depth + H2 Final HZB + C3 glass cull and resolved before HDR/TAA. */
   encodeGlass?(
     encoder: GPUCommandEncoder,
     view: GPURenderPassColorAttachment['view'],

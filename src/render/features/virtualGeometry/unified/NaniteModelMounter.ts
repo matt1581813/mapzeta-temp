@@ -14,6 +14,7 @@ import type {
   ParsedMznRoot,
 } from '../../../../shared/nanite/MznFormat.js';
 import type { NaniteFeatureTransformPass } from './NaniteFeatureTransformPass.js';
+import type { HlodCellRegistration, NaniteHlodController } from './NaniteHlodController.js';
 import type { NanitePagePool, ResidentPageHandle } from './NanitePagePool.js';
 import type {
   NaniteInstanceHandle,
@@ -106,6 +107,7 @@ export interface NaniteModelMountHost {
   readonly vis: NaniteVisibilityPass;
   readonly textureBank: NaniteTextureBank;
   readonly styles: NaniteStyleController;
+  readonly hlod: NaniteHlodController;
   readonly resources: ResourceClient;
   readonly mznStreamer: MznPageStreamer;
   readonly pbrModels: Set<InternalMountedPbrModel>;
@@ -278,53 +280,91 @@ export async function mountNanitePbrModel(
   let glassInstanceCount = 0;
 
   try {
-    // 1. Register all opaque PBR materials in parallel so resident tails download concurrently.
+    // 1. Register opaque PBR materials only when textured or backed by an explicit texture manifest.
+    // Untextured instanced GLB assets stay on the fast architectural VisBuffer path (0 texture VRAM,
+    // zero redundant per-instance textureBank.attachMaterialBounds overhead).
     const opaqueMaterialDefs = new Map<number, (typeof options.model.primitives)[number]['material']>();
     for (const prim of options.model.primitives) {
-      if (!prim.material.translucent && !opaqueMaterialDefs.has(prim.materialIndex)) {
-        opaqueMaterialDefs.set(prim.materialIndex, prim.material);
+      const m = prim.material;
+      const hasTextures =
+        options.manifest !== undefined ||
+        m.albedoUri !== undefined ||
+        m.armUri !== undefined ||
+        m.normalUri !== undefined;
+      if (!m.translucent && hasTextures && !opaqueMaterialDefs.has(prim.materialIndex)) {
+        opaqueMaterialDefs.set(prim.materialIndex, m);
       }
     }
-    const regSources: NormalizedMaterialRegSource[] = Array.from(
-      opaqueMaterialDefs.entries(),
-      ([matIndex, matDef]) => ({
-        matIndex,
-        name: matDef.name,
-        baseColorFactor: matDef.baseColorFactor,
-        roughnessFactor: matDef.roughnessFactor,
-        metallicFactor: matDef.metallicFactor,
-        doubleSided: matDef.doubleSided,
-        alphaMask: matDef.alphaMask,
-        alphaCutoff: matDef.alphaCutoff,
-        texCoord: matDef.texCoord,
-        albedoTexCoord: matDef.albedoTexCoord,
-        armTexCoord: matDef.armTexCoord,
-        normalTexCoord: matDef.normalTexCoord,
-        fallbackAlbedoUri: matDef.albedoUri,
-        fallbackArmUri: matDef.armUri,
-        fallbackNormalUri: matDef.normalUri,
-      })
-    );
-    await registerNaniteModelMaterials(
-      host,
-      regSources,
-      options.descriptor,
-      options.manifest,
-      options.cacheBinding,
-      matHandlesByIndex,
-      registeredMaterials,
-      'NaniteUnifiedRuntime destroyed while mounting PBR model.'
+    if (opaqueMaterialDefs.size > 0) {
+      const regSources: NormalizedMaterialRegSource[] = Array.from(
+        opaqueMaterialDefs.entries(),
+        ([matIndex, matDef]) => ({
+          matIndex,
+          name: matDef.name,
+          baseColorFactor: matDef.baseColorFactor,
+          roughnessFactor: matDef.roughnessFactor,
+          metallicFactor: matDef.metallicFactor,
+          doubleSided: matDef.doubleSided,
+          alphaMask: matDef.alphaMask,
+          alphaCutoff: matDef.alphaCutoff,
+          texCoord: matDef.texCoord,
+          albedoTexCoord: matDef.albedoTexCoord,
+          armTexCoord: matDef.armTexCoord,
+          normalTexCoord: matDef.normalTexCoord,
+          fallbackAlbedoUri: matDef.albedoUri,
+          fallbackArmUri: matDef.armUri,
+          fallbackNormalUri: matDef.normalUri,
+        })
+      );
+      await registerNaniteModelMaterials(
+        host,
+        regSources,
+        options.descriptor,
+        options.manifest,
+        options.cacheBinding,
+        matHandlesByIndex,
+        registeredMaterials,
+        'NaniteUnifiedRuntime destroyed while mounting PBR model.'
+      );
+    }
+
+    // 2. Pre-reserve SceneTable capacity once across all shared resources and instances.
+    let totalHierWords = 0;
+    let totalResidencyWords = 0;
+    let totalInstances = 0;
+    for (let i = 0; i < options.model.primitives.length; i++) {
+      const prim = options.model.primitives[i]!;
+      const d = prim.directory;
+      totalHierWords +=
+        d.nodeCount * 64 + d.clusterCount * 7 + d.rootCount + d.groupCount * 2 + d.groupPageLinkCount;
+      totalResidencyWords +=
+        Math.ceil(d.localPageCount / 32) +
+        Math.ceil(Math.max(1, d.groupCount) / 32) +
+        d.partCount +
+        Math.ceil(d.clusterCount / 32) +
+        d.clusterCount;
+      totalInstances += prim.instances !== undefined ? prim.instances.length : 1;
+    }
+    host.scene.reserveMznCapacity(
+      options.model.primitives.length,
+      totalHierWords,
+      totalResidencyWords,
+      totalInstances
     );
 
-    // 2. Install compact clusters into NanitePagePool + register in NaniteSceneTable.
+    // 3. Install each unique primitive once into NanitePagePool + NaniteSceneTable and mount N instances.
     const pageOwner = { onPageEvicted() {} };
     const worldSpheres: BoundingSphere[] = [];
     let clusterCount = 0;
     let triangleCount = 0;
+    let componentOrdinal = 0;
 
     for (let i = 0; i < options.model.primitives.length; i++) {
       const prim = options.model.primitives[i]!;
-      const page = host.pool.installCompactPage(pageOwner, options.modelId * 1024 + i, prim.clusters);
+      const pageKey = host.mznStreamer.allocatePageKey();
+      const page = host.pool.installCompactPage(pageOwner, pageKey, prim.clusters, {
+        sharePinnedChunk: true,
+      });
       if (page === undefined) {
         throw new Error('NanitePagePool lacks capacity to install compact PBR primitive.');
       }
@@ -334,60 +374,75 @@ export async function mountNanitePbrModel(
       host.scene.setPageResidency(res, 0, page.clusterSlots);
       host.recordPickSlots(0, page.clusterSlots);
 
-      const worldMatrix = Matrix4.multiply(options.baseMatrix, prim.worldMatrix, new Matrix4());
-      const worldSphere = BoundingSphere.transform(prim.localBounds, worldMatrix, new BoundingSphere());
-      worldSpheres.push(worldSphere);
-
       const matHandle = prim.material.translucent ? undefined : matHandlesByIndex.get(prim.materialIndex);
-      if (matHandle !== undefined) {
-        const sx = Math.hypot(worldMatrix[0]!, worldMatrix[1]!, worldMatrix[2]!);
-        const sy = Math.hypot(worldMatrix[4]!, worldMatrix[5]!, worldMatrix[6]!);
-        const sz = Math.hypot(worldMatrix[8]!, worldMatrix[9]!, worldMatrix[10]!);
-        const worldScale = Math.max(sx, sy, sz, 1e-6);
-        const invWorldMatrix = Matrix4.inverse(worldMatrix, new Matrix4());
-        if (prim.spatialBounds.length > 0) {
-          for (const sb of prim.spatialBounds) {
-            const subWorldSphere = BoundingSphere.transform(sb.sphere, worldMatrix, new BoundingSphere());
-            host.textureBank.attachMaterialBounds(matHandle, subWorldSphere, sb.texelFactor * worldScale, {
-              worldMatrix,
-              invWorldMatrix,
-              aabbMin: sb.aabbMin,
-              aabbMax: sb.aabbMax,
-              worldScale,
-            });
+      const placements = prim.instances ?? [{ worldMatrix: prim.worldMatrix }];
+      const MAX_FINE_SPATIAL_INSTANCES = 64;
+
+      for (let k = 0; k < placements.length; k++) {
+        const placement = placements[k]!;
+        const worldMatrix = Matrix4.multiply(options.baseMatrix, placement.worldMatrix, new Matrix4());
+        const worldSphere = BoundingSphere.transform(prim.localBounds, worldMatrix, new BoundingSphere());
+        worldSpheres.push(worldSphere);
+
+        if (matHandle !== undefined) {
+          const sx = Math.hypot(worldMatrix[0]!, worldMatrix[1]!, worldMatrix[2]!);
+          const sy = Math.hypot(worldMatrix[4]!, worldMatrix[5]!, worldMatrix[6]!);
+          const sz = Math.hypot(worldMatrix[8]!, worldMatrix[9]!, worldMatrix[10]!);
+          const worldScale = Math.max(sx, sy, sz, 1e-6);
+          if (prim.spatialBounds.length > 0 && placements.length <= MAX_FINE_SPATIAL_INSTANCES) {
+            const invWorldMatrix = Matrix4.inverse(worldMatrix, new Matrix4());
+            for (const sb of prim.spatialBounds) {
+              const subWorldSphere = BoundingSphere.transform(sb.sphere, worldMatrix, new BoundingSphere());
+              host.textureBank.attachMaterialBounds(matHandle, subWorldSphere, sb.texelFactor * worldScale, {
+                worldMatrix,
+                invWorldMatrix,
+                aabbMin: sb.aabbMin,
+                aabbMax: sb.aabbMax,
+                worldScale,
+              });
+            }
+          } else {
+            host.textureBank.attachMaterialBounds(matHandle, worldSphere, prim.texelFactor * worldScale);
           }
-        } else {
-          host.textureBank.attachMaterialBounds(matHandle, worldSphere, prim.texelFactor * worldScale);
         }
+
+        const inst = host.scene.addInstance(res, {
+          modelMatrix: worldMatrix,
+          color: prim.material.baseColorFactor,
+          cullMode: prim.material.doubleSided ? 2 : 0,
+          blend: prim.material.translucent,
+          visible: options.visible,
+          yUp: true,
+          ...(matHandle === undefined ? {} : { pbrMaterialSlot: matHandle.slot }),
+        });
+        instances.push(inst);
+        if (prim.material.translucent) {
+          glassInstanceCount++;
+        }
+        const compIdx = componentOrdinal++;
+        const instFeatureId = placement.featureId;
+        const instPropTable = placement.propertyTable;
+        const instPropRow = placement.propertyRow;
+        host.instanceMeta.set(inst.instanceId, {
+          component: compIdx,
+          resolve: ({ component, page: hitPage, cluster, triangle, vertex }) =>
+            Promise.resolve({
+              kind: 'mztt',
+              modelId: options.modelId,
+              component,
+              geometry: prim.materialIndex >= 0 ? prim.materialIndex : i,
+              page: hitPage,
+              cluster,
+              triangle,
+              clusterVertex: vertex,
+              ...(instFeatureId === undefined ? {} : { featureId: instFeatureId }),
+              ...(instPropTable !== undefined && instPropRow !== undefined
+                ? { metadata: { propertyTable: instPropTable, row: instPropRow } }
+                : {}),
+            }),
+        });
       }
 
-      const inst = host.scene.addInstance(res, {
-        modelMatrix: worldMatrix,
-        color: prim.material.baseColorFactor,
-        cullMode: prim.material.doubleSided ? 2 : 0,
-        blend: prim.material.translucent,
-        visible: options.visible,
-        yUp: true,
-        ...(matHandle === undefined ? {} : { pbrMaterialSlot: matHandle.slot }),
-      });
-      instances.push(inst);
-      if (prim.material.translucent) {
-        glassInstanceCount++;
-      }
-      host.instanceMeta.set(inst.instanceId, {
-        component: i,
-        resolve: ({ component, page: hitPage, cluster, triangle, vertex }) =>
-          Promise.resolve({
-            kind: 'mztt',
-            modelId: options.modelId,
-            component,
-            geometry: prim.materialIndex >= 0 ? prim.materialIndex : i,
-            page: hitPage,
-            cluster,
-            triangle,
-            clusterVertex: vertex,
-          }),
-      });
       clusterCount += prim.clusters.length;
       triangleCount += prim.triangleCount;
     }
@@ -693,6 +748,25 @@ export async function mountNaniteMznModel(
       readonly res: NaniteResourceHandle;
     }[] = [];
 
+    const hlodCells = mznManifest.hlodCells ?? [];
+    const instCount = parsedRoot.instances.length;
+    const hlodProxyMask = new Uint8Array(instCount);
+    const hlodFineMask = new Uint8Array(instCount);
+    if (hlodCells.length > 0) {
+      for (const cell of hlodCells) {
+        const pEnd = Math.min(instCount, cell.proxyInstanceStart + cell.proxyInstanceCount);
+        for (let i = cell.proxyInstanceStart; i < pEnd; i++) {
+          hlodProxyMask[i] = 1;
+        }
+        const fEnd = Math.min(instCount, cell.fineInstanceStart + cell.fineInstanceCount);
+        for (let i = cell.fineInstanceStart; i < fEnd; i++) {
+          hlodFineMask[i] = 1;
+        }
+      }
+    }
+    const instBaseVisible: boolean[] = new Array(instCount);
+    const instBaseBlend: boolean[] = new Array(instCount);
+
     for (let ii = 0; ii < parsedRoot.instances.length; ii++) {
       const instRec = parsedRoot.instances[ii]!;
       const mi = instRec.meshIndex;
@@ -802,17 +876,26 @@ export async function mountNaniteMznModel(
       }
 
       const baseVisible = (instRec.flags & 1) !== 0;
+      const isHlodProxy = hlodProxyMask[ii] === 1;
+      const isHlodFine = hlodFineMask[ii] === 1;
+      instBaseVisible[ii] = baseVisible;
+      instBaseBlend[ii] = blend;
+      const initialInstVisible = isHlodProxy
+        ? options.visible
+        : isHlodFine
+          ? false
+          : options.visible && baseVisible;
       const inst = host.scene.addInstance(res, {
         modelMatrix: worldMatrix,
         color: matDef.baseColorFactor,
         cullMode,
         blend,
-        visible: options.visible && baseVisible,
+        visible: initialInstVisible,
         yUp: mznManifest.coordinateSystem.upAxis === 'Y',
         ...(matHandle === undefined ? {} : { pbrMaterialSlot: matHandle.slot }),
       });
       instances.push(inst);
-      if (blend && baseVisible) {
+      if (blend && baseVisible && !isHlodProxy && !isHlodFine) {
         glassInstanceCount++;
       }
 
@@ -871,23 +954,25 @@ export async function mountNaniteMznModel(
       }
 
       const compIdx = ii;
-      tileComponents.push({
-        geometry: mi,
-        matrix: worldMatrix,
-        doubleSided: cullMode === 2,
-        blend,
-        color: matDef.baseColorFactor,
-      });
-      styleComponents.push({
-        component: compIdx,
-        geometry: mi,
-        modelMatrix: worldMatrix,
-        baseBlend: blend,
-        baseAlpha: matDef.baseColorFactor[3],
-        baseVisible,
-        handle: inst,
-        res,
-      });
+      if (!isHlodProxy) {
+        tileComponents.push({
+          geometry: mi,
+          matrix: worldMatrix,
+          doubleSided: cullMode === 2,
+          blend,
+          color: matDef.baseColorFactor,
+        });
+        styleComponents.push({
+          component: compIdx,
+          geometry: mi,
+          modelMatrix: worldMatrix,
+          baseBlend: blend,
+          baseAlpha: matDef.baseColorFactor[3],
+          baseVisible,
+          handle: inst,
+          res,
+        });
+      }
 
       host.instanceMeta.set(inst.instanceId, {
         component: compIdx,
@@ -900,7 +985,7 @@ export async function mountNaniteMznModel(
             triangle,
             ...(hitPage === 0xffffffff ? {} : { page: hitPage, cluster, clusterVertex: vertex }),
           };
-          if (featureDescriptor === undefined) {
+          if (featureDescriptor === undefined || isHlodProxy) {
             return baseHit;
           }
           const resPick = await host.resources.requestNativeStream({
@@ -1076,6 +1161,18 @@ export async function mountNaniteMznModel(
         getLocalBoundRadius: () => host.scene.getResourceLocalMaxRadius(c.res),
       })),
       isVisible: () => modelVisible,
+      ...(hlodCells.length > 0
+        ? {
+            isComponentHlodVisible: (comp: number) =>
+              host.hlod.isFineComponentVisible(options.modelId, comp),
+            onComponentStyleOverrideChanged: (comp: number, active: boolean) => {
+              host.hlod.setComponentForcedFine(options.modelId, comp, active);
+            },
+            onModelStyleOverrideChanged: (active: boolean) => {
+              host.hlod.setModelStyleForcedFine(options.modelId, active);
+            },
+          }
+        : {}),
       onPrecomputedBoundsReady: (bounds) => {
         if (!host.isClosed() && !mounted.destroyed) {
           applyMznPrecomputedBounds(bounds);
@@ -1125,6 +1222,41 @@ export async function mountNaniteMznModel(
       },
     });
 
+    if (hlodCells.length > 0) {
+      const cellRegs: HlodCellRegistration[] = hlodCells.map((cell) => {
+        const ccx = (cell.boundsMin[0] + cell.boundsMax[0]) * 0.5;
+        const ccy = (cell.boundsMin[1] + cell.boundsMax[1]) * 0.5;
+        const ccz = (cell.boundsMin[2] + cell.boundsMax[2]) * 0.5;
+        const cr = Math.max(
+          1e-3,
+          Math.hypot(cell.boundsMax[0] - ccx, cell.boundsMax[1] - ccy, cell.boundsMax[2] - ccz)
+        );
+        const worldSphere = BoundingSphere.transform(
+          new BoundingSphere(new Cartesian3(ccx, ccy, ccz), cr),
+          options.baseMatrix,
+          new BoundingSphere()
+        );
+        return {
+          cellId: cell.cellId,
+          worldSphere,
+          switchScreenPixels: cell.switchScreenPixels,
+          proxyInstanceStart: cell.proxyInstanceStart,
+          proxyInstanceCount: cell.proxyInstanceCount,
+          fineInstanceStart: cell.fineInstanceStart,
+          fineInstanceCount: cell.fineInstanceCount,
+        };
+      });
+      host.hlod.registerModel({
+        modelId: options.modelId,
+        cells: cellRegs,
+        instances,
+        baseVisible: instBaseVisible,
+        baseBlend: instBaseBlend,
+        initialVisible: options.visible,
+        isComponentStyleVisible: (comp) => host.styles.getComponentEffectiveVisible(options.modelId, comp),
+      });
+    }
+
     if (host.isExplodeOrCustomProgramActive()) {
       void host.styles.reconcileTileExplode(options.modelId).then((out) => {
         if (!host.isClosed() && !mounted.destroyed) {
@@ -1154,7 +1286,7 @@ export async function mountNaniteMznModel(
     const mounted: InternalMountedPbrModel = {
       modelId: options.modelId,
       bounds,
-      hasGlass: glassInstanceCount > 0,
+      hasGlass: glassInstanceCount > 0 || instBaseBlend.some(Boolean),
       primitiveCount: parsedRoot.meshes.length,
       clusterCount: mznManifest.summary.totalClusters,
       triangleCount: mznManifest.summary.sourceTriangles,
@@ -1172,6 +1304,7 @@ export async function mountNaniteMznModel(
         if (mounted.glassInstanceCount > 0) {
           host.adjustVisibleGlassCount(visible ? mounted.glassInstanceCount : -mounted.glassInstanceCount);
         }
+        host.hlod.setModelVisible(options.modelId, visible);
         host.styles.syncTileVisibility(options.modelId);
         host.markReselectAndFeedback();
       },
@@ -1182,6 +1315,7 @@ export async function mountNaniteMznModel(
         mounted.destroyed = true;
         host.pbrModels.delete(mounted);
         host.mznModels.delete(options.modelId);
+        host.hlod.unregisterModel(options.modelId);
         host.styles.unregisterTile(options.modelId);
         if (mounted.glassInstanceCount > 0 && modelVisible) {
           host.adjustVisibleGlassCount(-mounted.glassInstanceCount);
@@ -1217,6 +1351,7 @@ export async function mountNaniteMznModel(
     return mounted;
   } catch (error) {
     host.mznModels.delete(options.modelId);
+    host.hlod.unregisterModel(options.modelId);
     host.styles.unregisterTile(options.modelId);
     for (const sh of streamHandles) {
       sh.unregister();

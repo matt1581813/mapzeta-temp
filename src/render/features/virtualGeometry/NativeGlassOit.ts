@@ -85,6 +85,10 @@ export class NativeGlassOit {
     return this._collectLayout;
   }
 
+  get collectLayoutRecord(): BindGroupLayoutRecord {
+    return this._collectLayoutRecord;
+  }
+
   get collectBindGroup(): GPUBindGroup | undefined {
     return this._screen?.collect;
   }

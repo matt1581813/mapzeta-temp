@@ -467,6 +467,4 @@ fn stepShatterShards(@builtin(global_invocation_id) gid: vec3u) {
   if (state < 1.5) {
     atomicAdd(&poolHeader.airborneShards, 1u);
   }
-  let visSlot = atomicAdd(&indirectArgs[1u], 1u);
-  visibleIds[visSlot] = idx;
 }

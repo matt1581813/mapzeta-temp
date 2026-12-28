@@ -37,6 +37,10 @@ import { ResourceAdmissionError } from '../../shared/data/ResourceAdmissionError
 import { readModelPreparationRequest } from '../../shared/data/ModelPreparation.js';
 import type { ModelPreparationRequest, ModelPreparationResult } from '../../shared/data/ModelPreparation.js';
 import type { TerrainRgbPreparationRequest, TerrainRgbMesh } from '../../shared/terrain/TerrainRgb.js';
+import type {
+  QuantizedMeshPreparationRequest,
+  QuantizedMeshResult,
+} from '../../shared/terrain/QuantizedMesh.js';
 import { readEllipsoidTileRequest } from '../../shared/data/EllipsoidTile.js';
 import type { EllipsoidTileRequest, EllipsoidTileData } from '../../shared/data/EllipsoidTile.js';
 import { captureTerrainFillRequest } from '../../shared/data/TerrainFillRequest.js';
@@ -104,6 +108,7 @@ interface Pending {
     | 'ellipsoid'
     | 'terrainFill'
     | 'terrainRgb'
+    | 'quantizedMesh'
     | 'nativeStream'
     | 'meshoptGeometry'
     | 'meshoptGpuGeometry'
@@ -683,6 +688,23 @@ export class ResourceClient {
     ) as ResourceOperation<TerrainRgbMesh>;
   }
   /**
+   * @internal Decode one Quantized-Mesh 1.0 `.terrain` Blob in Resource Worker under existing publication credits.
+   */
+  requestQuantizedMesh(
+    options: QuantizedMeshPreparationRequest,
+    priority: number
+  ): ResourceOperation<QuantizedMeshResult> {
+    return this._enqueue(
+      'quantizedMesh',
+      options,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      priority
+    ) as ResourceOperation<QuantizedMeshResult>;
+  }
+  /**
    * @internal
    * @param input Changed, owner-admitted neighborhood; source arrays remain with the Scene.
    * @param priority Prepared spatial priority.
@@ -1132,6 +1154,7 @@ export class ResourceClient {
       kind === 'ellipsoid' ||
       kind === 'terrainFill' ||
       kind === 'terrainRgb' ||
+      kind === 'quantizedMesh' ||
       kind === 'nativeStream' ||
       kind === 'meshoptGeometry' ||
       kind === 'meshoptGpuGeometry' ||

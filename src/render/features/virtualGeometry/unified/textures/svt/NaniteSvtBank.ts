@@ -7,6 +7,7 @@ import highLowCode from '../../../../../gpu/shaderLibrary/translateHighLowRelati
 import type { CacheBinding } from '../../../../../resources/CacheByteClient.js';
 import { buildBoundedCacheKey, fetchCachedBytes } from '../../../../../resources/fetchCachedBytes.js';
 import type { ResourceClient } from '../../../../../resources/ResourceClient.js';
+import { isAbortError, isPermanentHttpFailure } from '../../../../../../shared/data/RequestRetryPolicy.js';
 import {
   NANITE_PBR_MAX_MATERIALS,
   type NaniteSvtDiagnostics,
@@ -58,6 +59,8 @@ const STAGE_FRAGMENT = 2;
 const STAGE_COMPUTE = 4;
 const SVT_MAX_FEEDBACK_BANKS = 24;
 const MAX_NTC_TILES_PER_FRAME = 12;
+const SVT_MAX_TILE_FAILURES = 3;
+const SVT_TILE_RETRY_BACKOFF_BASE_MS = 1500;
 
 export const NANITE_SVT_MAX_MATERIALS = SVT_MAX_MATERIALS;
 export const NANITE_SVT_UNIFORM_SLOTS = NANITE_PBR_MAX_MATERIALS;
@@ -151,6 +154,8 @@ export class NaniteSvtBank extends SvtPoolBankBase<NaniteSvtMaterialEntry, Nanit
   private readonly _pendingNtcKeys = new Set<number>();
   private readonly _stagedNtcDecodes: SvtStagedNtcDecode[] = [];
   private readonly _stagedNtcSlotIndices = new Set<number>();
+  private readonly _tileFailureCounts = new Map<number, number>();
+  private readonly _tileCooldownUntilMs = new Map<number, number>();
 
   private _feedbackPipeline: PipelineHandle<GPUComputePipeline> | undefined;
   private _feedbackModule: ShaderModuleHandle | undefined;
@@ -363,6 +368,8 @@ export class NaniteSvtBank extends SvtPoolBankBase<NaniteSvtMaterialEntry, Nanit
       this._pendingNtcKeys.clear();
       this._stagedNtcDecodes.length = 0;
       this._stagedNtcSlotIndices.clear();
+      this._tileFailureCounts.clear();
+      this._tileCooldownUntilMs.clear();
     });
   }
 
@@ -570,12 +577,17 @@ export class NaniteSvtBank extends SvtPoolBankBase<NaniteSvtMaterialEntry, Nanit
   }
 
   unregisterMaterial(slot: number): void {
-    this._unregisterMaterialBase(slot, true, () => {
+    const removed = this._unregisterMaterialBase(slot, true, () => {
       this._pendingFetchQueue.length = 0;
+      this._tileFailureCounts.clear();
+      this._tileCooldownUntilMs.clear();
       this._downloadedBytes = 0;
       this._cachedHits = 0;
       this._networkFetches = 0;
     });
+    if (removed !== undefined) {
+      this._clearTileFailureStateForSvtIdx(removed.svtIdx);
+    }
   }
 
   /** Upload paced physical tiles, grow/shrink the dynamic pool on demand, and update page tables before resolve. */
@@ -1002,6 +1014,8 @@ export class NaniteSvtBank extends SvtPoolBankBase<NaniteSvtMaterialEntry, Nanit
     this._pendingNtcKeys.clear();
     this._stagedNtcDecodes.length = 0;
     this._stagedNtcSlotIndices.clear();
+    this._tileFailureCounts.clear();
+    this._tileCooldownUntilMs.clear();
     if (this._feedbackPipeline !== undefined) {
       this._backend.pipelineCompiler.release(this._feedbackPipeline);
       this._feedbackPipeline = undefined;
@@ -1046,9 +1060,13 @@ export class NaniteSvtBank extends SvtPoolBankBase<NaniteSvtMaterialEntry, Nanit
   // --- Nanite-specific feedback routing, NTC / BC7 tile fetch, and bind group helpers ---
 
   private _processFeedbackCounts(counts: Uint32Array, activeMaterialLimit = NANITE_SVT_MAX_MATERIALS): void {
+    const nowMs = performance.now();
     const res = this._decodeFeedbackAndUpdateBias(counts, activeMaterialLimit, {
       isTilePendingOrQueued: (key) =>
-        this._inFlightKeys.has(key) || this._queuedUploadKeys.has(key) || this._pendingNtcKeys.has(key),
+        this._inFlightKeys.has(key) ||
+        this._queuedUploadKeys.has(key) ||
+        this._pendingNtcKeys.has(key) ||
+        this._isTileInCooldown(key, nowMs),
       flushBiasImmediately: false,
     });
     if (res === undefined) {
@@ -1119,6 +1137,7 @@ export class NaniteSvtBank extends SvtPoolBankBase<NaniteSvtMaterialEntry, Nanit
     if (this._destroyed || this._paused) {
       return;
     }
+    const nowMs = performance.now();
     while (this._activeFetches < SVT_MAX_CONCURRENT_TILE_FETCHES && this._pendingFetchQueue.length > 0) {
       const req = this._pendingFetchQueue.shift()!;
       const entry = this._materialsBySvtIdx[req.svtIdx];
@@ -1129,7 +1148,8 @@ export class NaniteSvtBank extends SvtPoolBankBase<NaniteSvtMaterialEntry, Nanit
         entry.residentTiles.has(req.key) ||
         this._inFlightKeys.has(req.key) ||
         this._queuedUploadKeys.has(req.key) ||
-        this._pendingNtcKeys.has(req.key)
+        this._pendingNtcKeys.has(req.key) ||
+        this._isTileInCooldown(req.key, nowMs)
       ) {
         continue;
       }
@@ -1212,9 +1232,10 @@ export class NaniteSvtBank extends SvtPoolBankBase<NaniteSvtMaterialEntry, Nanit
           return;
         }
         loadedBytes = buf.byteLength;
-        ok = true;
         if (entry.sourceFormat === 'ntc-decode') {
           const patch = parseNtcTilePatchPacket(buf);
+          ok = true;
+          this._clearTileFailure(key);
           this._downloadedBytes += buf.byteLength;
           if (!this._pendingNtcKeys.has(key)) {
             this._pendingNtcKeys.add(key);
@@ -1224,6 +1245,7 @@ export class NaniteSvtBank extends SvtPoolBankBase<NaniteSvtMaterialEntry, Nanit
         }
         if (entry.sourceFormat === 'rgba8') {
           if (buf.byteLength < 12) {
+            this._recordTileFailure(key, true);
             return;
           }
           const hdr = new DataView(buf, 0, 12);
@@ -1231,6 +1253,7 @@ export class NaniteSvtBank extends SvtPoolBankBase<NaniteSvtMaterialEntry, Nanit
           const aLen = hdr.getUint32(4, true);
           const nLen = hdr.getUint32(8, true);
           if (12 + dLen + aLen + nLen > buf.byteLength) {
+            this._recordTileFailure(key, true);
             return;
           }
           const dOff = 12;
@@ -1247,14 +1270,19 @@ export class NaniteSvtBank extends SvtPoolBankBase<NaniteSvtMaterialEntry, Nanit
             nor.close();
             return;
           }
+          ok = true;
+          this._clearTileFailure(key);
           this._downloadedBytes += buf.byteLength;
           this._queuedUploadKeys.add(key);
           this._pendingUploads.push({ kind: 'image', svtIdx, mip, tx, ty, key, diff, arm, nor });
           return;
         }
         if (buf.byteLength < SVT_TILE_BC_PACKET_BYTES) {
+          this._recordTileFailure(key, true);
           return;
         }
+        ok = true;
+        this._clearTileFailure(key);
         this._downloadedBytes += buf.byteLength;
         this._queuedUploadKeys.add(key);
         this._pendingUploads.push({
@@ -1266,8 +1294,12 @@ export class NaniteSvtBank extends SvtPoolBankBase<NaniteSvtMaterialEntry, Nanit
           key,
           data: new Uint8Array(buf, 0, SVT_TILE_BC_PACKET_BYTES),
         });
-      } catch {
-        // Transient abort / cancel; next feedback cycle will retry if still visible.
+      } catch (error) {
+        const isCancel =
+          this._destroyed || !entry.alive || entry.controller.signal.aborted || isAbortError(error);
+        if (!isCancel) {
+          this._recordTileFailure(key, isPermanentHttpFailure(error));
+        }
       } finally {
         if (dlId !== undefined) {
           this._downloadMonitor?.finish(dlId, loadedBytes, fromCache, ok);
@@ -1277,6 +1309,45 @@ export class NaniteSvtBank extends SvtPoolBankBase<NaniteSvtMaterialEntry, Nanit
         this._pumpFetchQueue();
       }
     })();
+  }
+
+  private _isTileInCooldown(key: number, nowMs: number): boolean {
+    const until = this._tileCooldownUntilMs.get(key);
+    return until !== undefined && nowMs < until;
+  }
+
+  private _clearTileFailure(key: number): void {
+    this._tileFailureCounts.delete(key);
+    this._tileCooldownUntilMs.delete(key);
+  }
+
+  private _recordTileFailure(key: number, permanent: boolean): void {
+    if (permanent) {
+      this._tileFailureCounts.delete(key);
+      this._tileCooldownUntilMs.set(key, Number.POSITIVE_INFINITY);
+      return;
+    }
+    const fails = (this._tileFailureCounts.get(key) ?? 0) + 1;
+    this._tileFailureCounts.set(key, fails);
+    if (fails >= SVT_MAX_TILE_FAILURES) {
+      this._tileCooldownUntilMs.set(key, Number.POSITIVE_INFINITY);
+    } else {
+      const backoffMs = SVT_TILE_RETRY_BACKOFF_BASE_MS * 2 ** (fails - 1);
+      this._tileCooldownUntilMs.set(key, performance.now() + backoffMs);
+    }
+  }
+
+  private _clearTileFailureStateForSvtIdx(svtIdx: number): void {
+    for (const key of this._tileFailureCounts.keys()) {
+      if (((key >>> 15) & 0xf) === svtIdx) {
+        this._tileFailureCounts.delete(key);
+      }
+    }
+    for (const key of this._tileCooldownUntilMs.keys()) {
+      if (((key >>> 15) & 0xf) === svtIdx) {
+        this._tileCooldownUntilMs.delete(key);
+      }
+    }
   }
 
   private _clearPendingUploads(): void {

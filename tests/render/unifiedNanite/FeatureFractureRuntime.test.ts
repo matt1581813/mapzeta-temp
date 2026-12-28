@@ -749,3 +749,90 @@ test('FeatureFractureRuntime GPU Compute v2 runs 240Hz real-time adaptive steps,
   runtime.destroy();
   assert.equal(mock.liveBackings.size, 0);
 });
+
+test('FeatureFractureRuntime GPU C1/C2/C3 occlusion cull compacts indices and routes opaque/glass to drawIndexedIndirect', () => {
+  const mock = createMockFractureBackend();
+  const runtime = new FeatureFractureRuntime(mock.backend);
+  const opaquePkg = makeCubePackage(false, 4, 33);
+  const glassPkg = makeCubePackage(true, 4, 44);
+
+  runtime.mountFracture({
+    modelId: 1,
+    hitKind: 'gltf',
+    translucent: false,
+    exteriorColor: [0.8, 0.8, 0.8, 1],
+    interiorColor: [0.5, 0.5, 0.5, 1],
+    worldMatrix: Matrix4.IDENTITY,
+    upLocal: [0, 0, 1],
+    groundLevelLocal: -5,
+    gravity: 9.81,
+    pkg: opaquePkg,
+  });
+  runtime.mountFracture({
+    modelId: 1,
+    hitKind: 'gltf',
+    translucent: true,
+    exteriorColor: [0.7, 0.85, 1.0, 0.4],
+    interiorColor: [0.9, 0.95, 1.0, 0.6],
+    worldMatrix: Matrix4.IDENTITY,
+    upLocal: [0, 0, 1],
+    groundLevelLocal: -5,
+    gravity: 9.81,
+    pkg: glassPkg,
+  });
+
+  const posHigh: [number, number, number] = [0, 0, 10];
+  const posLow: [number, number, number] = [0, 0, 0];
+  encodePositionHighLow(0, 0, 10, posHigh, posLow);
+  const frameView = {
+    relativeViewProjection: Matrix4.IDENTITY,
+    positionWC: new Cartesian3(0, 0, 10),
+    positionHigh: posHigh,
+    positionLow: posLow,
+  } as unknown as FrameView;
+  const depth = {
+    width: 1280,
+    height: 720,
+  } as unknown as import('../../../src/render/pipeline/contracts/SceneDepth.js').SceneDepthSnapshot;
+  const fakeHzbView = { label: 'sharedHzb' } as unknown as GPUTextureView;
+
+  runtime.prepareFrame(frameView, 1, undefined);
+  const dispatchesBefore = mock.computeDispatches;
+  const hasPost = runtime.encodeOcclusionMain(mock.encoder, frameView, depth, {
+    historyHzbView: fakeHzbView,
+    historyValid: true,
+    prevRelativeViewProjection: Matrix4.IDENTITY,
+    prevCameraWC: new Cartesian3(0, 0, 10),
+  });
+  assert.equal(hasPost, true, 'valid History HZB must request Post pass recovery');
+  runtime.encodeOcclusionPost(mock.encoder, frameView, depth, fakeHzbView);
+  runtime.encodeOcclusionGlass(mock.encoder, frameView, depth, fakeHzbView);
+  assert.equal(
+    mock.computeDispatches - dispatchesBefore,
+    3,
+    'C1 Main + C2 Post + C3 Glass must emit 3 cull dispatches'
+  );
+
+  const indirectOffsets: number[] = [];
+  const makeIndirectPass = () =>
+    ({
+      setPipeline() {},
+      setBindGroup() {},
+      setVertexBuffer() {},
+      setIndexBuffer() {},
+      drawIndexed() {
+        throw new Error('Expected drawIndexedIndirect after GPU cull');
+      },
+      drawIndexedIndirect(_buf: GPUBuffer, offset: number) {
+        indirectOffsets.push(offset);
+      },
+    }) as unknown as GPURenderPassEncoder;
+
+  runtime.encodeOpaque(makeIndirectPass(), 'bgra8unorm', undefined, 'main');
+  runtime.encodeOpaque(makeIndirectPass(), 'bgra8unorm', undefined, 'post');
+  runtime.encodeGlass(makeIndirectPass(), 'bgra8unorm', {} as GPUBindGroup);
+  assert.deepEqual(indirectOffsets, [0, 20, 40], 'Main/Post/Glass indirect draw offsets must be 0, 20, 40 bytes');
+
+  runtime.destroy();
+  assert.equal(mock.liveBackings.size, 0);
+});

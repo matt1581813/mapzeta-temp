@@ -85,7 +85,10 @@ export class ImageryCompositeTargets {
       size: { width: size, height: size },
       format,
       mipLevelCount: levels,
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+      usage:
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.RENDER_ATTACHMENT |
+        GPUTextureUsage.COPY_SRC,
     });
     let binding: BindGroupRecord | undefined;
     let mips: PreparedMipmaps | undefined;

@@ -6,6 +6,7 @@ import { GeographicTilingScheme } from '../tiling/GeographicTilingScheme.js';
 import type {
   TerrainFillInput,
   TerrainFillSource,
+  TerrainIndexArray,
   TerrainMeshData,
   TerrainMeshSource,
   TerrainMeshEdges,
@@ -265,7 +266,7 @@ function _meshSource(raw: Record<string, unknown>): TerrainMeshSource {
     !(vertices.buffer instanceof ArrayBuffer) ||
     vertices.length < 15 ||
     vertices.length % 5 !== 0 ||
-    vertices.length / 5 > 65535
+    vertices.length / 5 > 131072
   ) {
     throw new TypeError('Terrain vertices must be bounded XYZ/UV float32 storage.');
   }
@@ -325,16 +326,19 @@ function _meshSource(raw: Record<string, unknown>): TerrainMeshSource {
 /**
  * @private Only actual wire index buffers are scanned; stable render frames never revalidate them.
  */
-function _indices(value: unknown, count: number, label: string): Uint16Array<ArrayBuffer> {
-  if (!(value instanceof Uint16Array) || !(value.buffer instanceof ArrayBuffer)) {
-    throw new TypeError(`Terrain ${label} indices must be uint16.`);
+function _indices(value: unknown, count: number, label: string): TerrainIndexArray {
+  if (
+    (!(value instanceof Uint16Array) && !(value instanceof Uint32Array)) ||
+    !(value.buffer instanceof ArrayBuffer)
+  ) {
+    throw new TypeError(`Terrain ${label} indices must be uint16 or uint32.`);
   }
   for (const index of value) {
     if (index >= count) {
       throw new TypeError(`Terrain ${label} index is outside its vertices.`);
     }
   }
-  return value as Uint16Array<ArrayBuffer>;
+  return value as TerrainIndexArray;
 }
 /**
  * @private Rebuild ordered references to the already-admitted received sources, without cloning source objects again.

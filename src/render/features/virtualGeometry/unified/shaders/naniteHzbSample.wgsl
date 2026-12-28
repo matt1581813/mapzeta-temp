@@ -80,6 +80,57 @@ fn testBoxFrustumOnly(
   return outCodes == 0u;
 }
 
+// Combined 8-corner frustum + screen-space sub-pixel small-feature culling.
+// Never culls boxes crossing the near plane; culls distant micro-instances whose projected
+// bounding box spans fewer than minPx pixels on both screen axes.
+fn testBoxFrustumAndMinPixels(
+  lo: vec3f,
+  hi: vec3f,
+  origin: vec4f,
+  col0: vec4f,
+  col1: vec4f,
+  col2: vec4f,
+  minPx: f32,
+  vpSize: vec2f
+) -> bool {
+  if (lo.x > hi.x || lo.y > hi.y || lo.z > hi.z) {
+    return true;
+  }
+  var outCodes = 63u;
+  var crossesNear = false;
+  var ndcMin = vec2f(1e30);
+  var ndcMax = vec2f(-1e30);
+  for (var corner = 0u; corner < 8u; corner++) {
+    let p = select(lo, hi, (vec3u(corner) & vec3u(1u, 2u, 4u)) != vec3u(0u));
+    let clip = col0 * p.x + col1 * p.y + col2 * p.z + origin;
+    var code = 0u;
+    if (clip.x < -clip.w) { code |= 1u; }
+    if (clip.x > clip.w) { code |= 2u; }
+    if (clip.y < -clip.w) { code |= 4u; }
+    if (clip.y > clip.w) { code |= 8u; }
+    if (clip.z < 0.0) { code |= 16u; }
+    if (clip.z > clip.w) { code |= 32u; }
+    outCodes &= code;
+    if (clip.w <= 0.0 || clip.z >= clip.w) {
+      crossesNear = true;
+    } else {
+      let ndc = clip.xy / clip.w;
+      ndcMin = min(ndcMin, ndc);
+      ndcMax = max(ndcMax, ndc);
+    }
+  }
+  if (outCodes != 0u) {
+    return false;
+  }
+  if (minPx > 0.0 && !crossesNear) {
+    let spanPx = (ndcMax - ndcMin) * (0.5 * vpSize);
+    if (max(spanPx.x, spanPx.y) < minPx) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Returns vec2u(outsideViewportOrFrustum, occludedByHzb).
 fn testBoxClipAndHzb(
   lo: vec3f,

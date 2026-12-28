@@ -24,6 +24,7 @@ export class PickPass {
   private readonly modules = new Map<string, GPUShaderModule>();
   readonly rangeLayout: GPUBindGroupLayout;
   readonly tokenLayout: GPUBindGroupLayout;
+  readonly visPickDepthLayout: GPUBindGroupLayout;
   constructor(readonly device: GPUDevice) {
     this.rangeLayout = device.createBindGroupLayout({
       entries: [0, 1].map((binding) => ({
@@ -34,6 +35,12 @@ export class PickPass {
     });
     this.tokenLayout = device.createBindGroupLayout({
       entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } }],
+    });
+    this.visPickDepthLayout = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+      ],
     });
   }
   pipeline(kind: 'model' | 'range', mode: number, source: GPURenderPipeline): GPURenderPipeline {
@@ -75,7 +82,8 @@ export class PickPass {
     encoder: GPUCommandEncoder,
     depth: SceneDepthSnapshot,
     jobs: readonly PickRequest[],
-    paused: boolean
+    paused: boolean,
+    mznDepthView?: GPUTextureView
   ): (submitted: boolean) => Promise<void> {
     const size = { width: depth.width, height: depth.height };
     const pixels = jobs.map(({ u, v }) => ({
@@ -131,7 +139,15 @@ export class PickPass {
         depthStencilAttachment: { view: z.createView(), depthLoadOp: 'load', depthStoreOp: 'discard' },
       });
       pass.setScissorRect(left, top, Math.max(...xs) - left + 1, Math.max(...ys) - top + 1);
-      jobs[0]!.draw(new PickDraws(this, pass, paused, resolvers, transient));
+      const visPickDepthGroup = this.device.createBindGroup({
+        label: 'pick vis depth guard',
+        layout: this.visPickDepthLayout,
+        entries: [
+          { binding: 0, resource: mznDepthView ?? depth.view },
+          { binding: 1, resource: depth.view },
+        ],
+      });
+      jobs[0]!.draw(new PickDraws(this, pass, paused, resolvers, transient, visPickDepthGroup));
       pass.end();
       for (const [i, origin] of pixels.entries()) {
         encoder.copyTextureToBuffer({ texture: color, origin }, { buffer: out, offset: 16 * i }, [1, 1]);
@@ -178,7 +194,8 @@ export class PickDraws {
     readonly pass: GPURenderPassEncoder,
     readonly paused: boolean,
     private readonly resolvers: ResolvePick[],
-    private readonly transient: GPUBuffer[]
+    private readonly transient: GPUBuffer[],
+    readonly visPickDepthGroup: GPUBindGroup
   ) {}
   model(draw: IndexedDraw, mode: number, resolve: ResolvePick): void {
     const token = this.resolvers.push(resolve);

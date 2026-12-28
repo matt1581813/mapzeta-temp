@@ -34,10 +34,16 @@ export interface MznOpenAssetResult {
   readonly rootFromCache: boolean;
 }
 
+export interface MznFailedPage {
+  readonly globalPageId: number;
+  readonly permanent: boolean;
+}
+
 export interface MznFetchPagesResult {
   readonly action: 'fetchPages';
   readonly assetId: string;
   readonly pages: readonly MznPrepackedPage[];
+  readonly failedPages?: readonly MznFailedPage[] | undefined;
   readonly networkBytes: number;
   readonly cacheHitBytes: number;
   readonly httpRequests: number;

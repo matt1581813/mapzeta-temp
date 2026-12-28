@@ -1,4 +1,7 @@
 import { estimateTerrainRgbGeometricError } from '../../../shared/terrain/TerrainRgb.js';
+import { estimateQuantizedMeshGeometricError } from '../../../shared/terrain/QuantizedMesh.js';
+import type { TerrainSourceConfiguration } from '../../../shared/terrain/QuantizedMesh.js';
+import { computeTileInitialHeightBounds } from '../../../shared/terrain/ApproximateTerrainHeights.js';
 import { Cartesian3, Matrix4 } from '@cesium/core';
 import type { EllipsoidTileRequest } from '../../../shared/data/EllipsoidTile.js';
 import type { IndexedDraw } from '../../gpu/IndexedDraw.js';
@@ -35,6 +38,9 @@ export class EllipsoidSurfaceTile implements TerrainFillContent<EllipsoidSurface
   /** One resource-free conservative flag shared by the actual terrain and all ordered imagery batches. */
   readonly temporalState = new TemporalTileState();
   bounds: TileBoundingRegion;
+  rawMinimumHeight = 0;
+  rawMaximumHeight = 0;
+  rawSkirtHeight = 0;
   readonly request: EllipsoidTileRequest;
   readonly geometricError: number;
   horizonPoint: Cartesian3 | undefined;
@@ -43,6 +49,7 @@ export class EllipsoidSurfaceTile implements TerrainFillContent<EllipsoidSurface
   cancelled = false;
   queueFrame = -1;
   retryFrame = 0;
+  loadFailures = 0;
   operation: ResourceOperation<unknown> | undefined;
   sourceOperation: ResourceOperation<unknown> | undefined;
   publication: TileSurfacePublication | undefined;
@@ -66,27 +73,40 @@ export class EllipsoidSurfaceTile implements TerrainFillContent<EllipsoidSurface
     private readonly owner: GlobeSurface,
     readonly tile: QuadtreeTile<EllipsoidSurfaceTile>,
     radii: readonly [number, number, number],
-    source?: import('../../../shared/terrain/TerrainRgb.js').TerrainRgbConfiguration
+    source?: TerrainSourceConfiguration
   ) {
+    const initialBounds =
+      source === undefined
+        ? undefined
+        : computeTileInitialHeightBounds(
+            tile.level,
+            tile.x,
+            tile.y,
+            tile.rectangle,
+            tile.tilingScheme.ellipsoid,
+            source.kind === 'terrainRgb' ? source.bounds : [-180, -90, 180, 90],
+            source.heightRange
+          );
+    if (initialBounds !== undefined) {
+      this.rawMinimumHeight = initialBounds.minimumHeight;
+      this.rawMaximumHeight = initialBounds.maximumHeight;
+    }
     this.bounds = new TileBoundingRegion({
       rectangle: tile.rectangle,
       ellipsoid: tile.tilingScheme.ellipsoid,
-      ...(source === undefined
-        ? {}
-        : {
-            minimumHeight: Math.min(0, source.heightRange[0]) - 1000,
-            maximumHeight: Math.max(0, source.heightRange[1]),
-          }),
+      ...(initialBounds === undefined ? {} : initialBounds),
     });
     this.request = { x: tile.x, y: tile.y, level: tile.level, radii };
     this.geometricError =
       source === undefined
         ? (tile.tilingScheme.ellipsoid.maximumRadius * 2 * Math.PI * 0.25) / (64 * 2) / 2 ** tile.level
-        : estimateTerrainRgbGeometricError(
-            tile.tilingScheme.ellipsoid.maximumRadius,
-            source.gridSize,
-            tile.level
-          );
+        : source.kind === 'quantizedMesh'
+          ? estimateQuantizedMeshGeometricError(tile.tilingScheme.ellipsoid.maximumRadius, tile.level)
+          : estimateTerrainRgbGeometricError(
+              tile.tilingScheme.ellipsoid.maximumRadius,
+              source.gridSize,
+              tile.level
+            );
   }
   /** In-flight binding/native tails must retire before LRU reuses this data identity. */
   get eligibleForUnloading(): boolean {

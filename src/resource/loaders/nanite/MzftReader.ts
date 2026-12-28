@@ -448,6 +448,7 @@ export class MzftReader {
         });
       }
       const compBySet = new Map<number, number[]>();
+      const compLocalIdBySet = new Map<number, number[]>();
       for (let i = 0; i < tables[2]!.count; i++) {
         const at = tables[2]!.start + i * 12;
         const comp = word(at);
@@ -455,11 +456,15 @@ export class MzftReader {
         const localId = word(at + 8);
         if (localId !== none) {
           let list = compBySet.get(set);
-          if (list === undefined) {
+          let idList = compLocalIdBySet.get(set);
+          if (list === undefined || idList === undefined) {
             list = [];
+            idList = [];
             compBySet.set(set, list);
+            compLocalIdBySet.set(set, idList);
           }
           list.push(comp);
+          idList.push(localId);
         }
       }
       const geomBySet = new Map<number, number[]>();
@@ -500,6 +505,7 @@ export class MzftReader {
         localId: 0,
         localCount: s.count,
         constantComponents: s.kind === 1 ? (compBySet.get(s.set) ?? empty) : empty,
+        constantComponentLocalIds: s.kind === 1 ? (compLocalIdBySet.get(s.set) ?? empty) : empty,
         constantGeometries: s.kind === 0 ? (geomBySet.get(s.set) ?? empty) : empty,
         constantGeometryLocalIds: s.kind === 0 ? (geomLocalIdBySet.get(s.set) ?? empty) : empty,
         pagedGeometries: s.kind === 0 ? Object.freeze([...(pagedBySet.get(s.set) ?? [])]) : empty,
@@ -512,12 +518,17 @@ export class MzftReader {
         const matches: FeatureTargetMatch[] = index.sets.map((s) => {
           const prefix = `${s.set}:`;
           const constantComponents: number[] = [];
+          const constantComponentLocalIds: number[] = [];
           const constantGeometries: number[] = [];
           const constantGeometryLocalIds: number[] = [];
           if (s.kind === 1) {
             for (const [key, list] of index.instBindings) {
               if (key.startsWith(prefix)) {
-                for (const c of list) constantComponents.push(c);
+                const localId = Number(key.slice(prefix.length));
+                for (const c of list) {
+                  constantComponents.push(c);
+                  constantComponentLocalIds.push(localId);
+                }
               }
             }
           } else {
@@ -537,6 +548,7 @@ export class MzftReader {
             localId: 0,
             localCount: s.count,
             constantComponents,
+            constantComponentLocalIds,
             constantGeometries,
             constantGeometryLocalIds,
             pagedGeometries: s.kind === 0 ? (index.pagedGeometriesBySet.get(s.set) ?? empty) : empty,

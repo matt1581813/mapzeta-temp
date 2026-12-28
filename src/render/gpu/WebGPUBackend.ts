@@ -1,6 +1,8 @@
+import { Cartesian3, Matrix4 } from '@cesium/core';
 import { PickPass, type PickDraws, type PickRequest } from '../features/picking/PickPass.js';
 import type { ScenePickResult } from '../../shared/data/ScenePick.js';
 import { NaniteVisibilityState } from '../features/virtualGeometry/unified/NaniteVisibilityState.js';
+import { NaniteHzbPyramid } from '../features/virtualGeometry/unified/NaniteHzbPyramid.js';
 import { OcclusionPass } from '../features/occlusion/OcclusionPass.js';
 import type { SurfaceConfiguration } from '../../shared/protocol/SceneProtocol.js';
 import { UniformPageSet } from './UniformPageSet.js';
@@ -27,7 +29,10 @@ import type { FrameView, SceneFrameInputs } from '../pipeline/contracts/FrameVie
 import type { SceneDepthSnapshot } from '../pipeline/contracts/SceneDepth.js';
 import type { SceneFrameEffect, SceneFrameInspection } from '../pipeline/contracts/SceneFrameEffect.js';
 import type { TemporalGeometry } from '../features/temporalReconstruction/TemporalGeometry.js';
-import type { SceneGeometryWork } from '../pipeline/contracts/SceneGeometryWork.js';
+import type {
+  SceneGeometryWork,
+  SharedHzbHistoryContext,
+} from '../pipeline/contracts/SceneGeometryWork.js';
 import type { SceneDepthObserver } from '../scene/SceneDepthPicker.js';
 const noDraws: readonly IndexedDraw[] = [];
 /** Optional GPU block-compression families negotiated on the sole Scene Worker device. */
@@ -35,6 +40,33 @@ export interface SupportedTextureCompressions {
   readonly bc: boolean;
   readonly astc: boolean;
   readonly etc2: boolean;
+}
+
+/** Shared Reverse-Z HZB context supplied to Terrain Nanite Main Pass for Two-Pass GPU occlusion culling. */
+export interface TerrainHzbFrameContext {
+  readonly historyHzbView: GPUTextureView;
+  readonly historyValid: boolean;
+  readonly prevRelativeViewProjection: Matrix4;
+  readonly prevCameraHigh: readonly [number, number, number];
+  readonly prevCameraLow: readonly [number, number, number];
+}
+
+export type TerrainSurfacePassPhase = 'all' | 'main' | 'post';
+
+/** Independent GPU-driven terrain compute + indirect surface work borrowing the sole Scene frame encoder. */
+export interface TerrainSurfaceWork {
+  readonly active: boolean;
+  readonly wantsHzb?: boolean;
+  readonly wantsPostPass?: boolean;
+  encodeCompute(encoder: GPUCommandEncoder, hzb?: TerrainHzbFrameContext): void;
+  encodePostCompute?(encoder: GPUCommandEncoder, currentHzbView: GPUTextureView): void;
+  encodeSurface(
+    pass: GPURenderPassEncoder,
+    colorFormat: GPUTextureFormat,
+    temporal: TemporalGeometry | undefined,
+    phase?: TerrainSurfacePassPhase
+  ): void;
+  settle?(submitted: boolean): void;
 }
 
 /** One real unpublished surface/depth replacement. Dependent effects may prepare against its exact depth identity. */
@@ -61,9 +93,15 @@ export class WebGPUBackend implements UniformPageOwner {
     const encoder = this.device.createCommandEncoder({ label: 'paused scene pick' });
     this._encodePicks(encoder, true);
   }
-  private _encodePicks(encoder: GPUCommandEncoder, standalone = false): void {
+  private _encodePicks(
+    encoder: GPUCommandEncoder,
+    standalone = false,
+    mznDepthView?: GPUTextureView,
+    onRelease?: () => void
+  ): void {
     const jobs = this._pendingPicks.splice(0);
     if (!this._indexedDepthSnapshot) {
+      onRelease?.();
       for (const job of jobs) job.resolve(undefined);
       return;
     }
@@ -75,7 +113,8 @@ export class WebGPUBackend implements UniformPageOwner {
         encoder,
         this._indexedDepthSnapshot,
         jobs,
-        standalone
+        standalone,
+        mznDepthView
       );
       if (standalone) {
         let submitted = false;
@@ -83,20 +122,47 @@ export class WebGPUBackend implements UniformPageOwner {
           this.device.queue.submit([encoder.finish()]);
           submitted = true;
         } finally {
-          void collect(submitted).catch(reject);
+          void collect(submitted)
+            .catch(reject)
+            .finally(() => {
+              onRelease?.();
+            });
         }
         return;
       }
       const serial = this._frameSubmissionSerial;
       queueMicrotask(() => {
-        void collect(this._frameSubmissionSerial !== serial).catch(reject);
+        void collect(this._frameSubmissionSerial !== serial)
+          .catch(reject)
+          .finally(() => {
+            onRelease?.();
+          });
       });
     } catch (error) {
+      onRelease?.();
       reject(error);
     }
   }
   private _occlusion: OcclusionPass | undefined;
   private _preparingOcclusion: Promise<OcclusionPass> | undefined;
+  private _sharedHistoryHzb: NaniteHzbPyramid | undefined;
+  private _sharedCurrentHzb: NaniteHzbPyramid | undefined;
+  private _preparingSharedHzb: Promise<void> | undefined;
+  private _dummyHzbTexture: GPUTexture | undefined;
+  private _dummyHzbView: GPUTextureView | undefined;
+  private _sharedHzbHistoryValid = false;
+  private _sharedHzbHistoryDepth: SceneDepthSnapshot | undefined;
+  private _sharedHzbCapturePending = false;
+  private _frameH1Built = false;
+  private _framePostWroteDepth = false;
+  private _frameGltfPostPending = false;
+  private _frameSharedHzbCtx: SharedHzbHistoryContext | undefined;
+  private _framePickMznDepth: GPUTexture | undefined;
+  private readonly _sharedHzbPrevRelVP = Matrix4.clone(Matrix4.IDENTITY);
+  private readonly _sharedHzbPrevViewMatrix = Matrix4.clone(Matrix4.IDENTITY);
+  private readonly _sharedHzbPrevEye = new Cartesian3();
+  private readonly _sharedHzbPrevCamHigh: [number, number, number] = [0, 0, 0];
+  private readonly _sharedHzbPrevCamLow: [number, number, number] = [0, 0, 0];
   readonly device: GPUDevice;
   readonly format: GPUTextureFormat;
   readonly adapterInfo: GPUAdapterInfo;
@@ -113,6 +179,7 @@ export class WebGPUBackend implements UniformPageOwner {
   private readonly _context: GPUCanvasContext;
   private _presentationTexture: GPUTexture | undefined;
   private _geometryWork: SceneGeometryWork | undefined;
+  private _terrainWork: TerrainSurfaceWork | undefined;
   private readonly _naniteVisibility = new NaniteVisibilityState();
   private _unifiedHistoryValid = false;
   private readonly _getPresentationAttachment: (texture: GPUTexture) => GPURenderPassColorAttachment['view'];
@@ -132,7 +199,6 @@ export class WebGPUBackend implements UniformPageOwner {
     label: scenePassDefinitions.forwardOpaque.label,
     colorAttachments: [],
   };
-  private _firstMaskedPrimitive = -1;
   private readonly _commands: GPUCommandBuffer[] = [];
   private readonly _frameTransaction: FrameTransaction;
   private _commandEncoder: GPUCommandEncoder | undefined;
@@ -377,8 +443,12 @@ export class WebGPUBackend implements UniformPageOwner {
 
   /** Prepare the shared programs when the first occlusion consumer is installed. */
   prepareOcclusion(): Promise<OcclusionPass> {
-    return (this._preparingOcclusion ??= OcclusionPass.create(this)
-      .then((stage) => {
+    this._prepareSharedHzb();
+    return (this._preparingOcclusion ??= Promise.all([
+      OcclusionPass.create(this),
+      this.ensureSharedHzbReady(),
+    ])
+      .then(([stage]) => {
         this._occlusion = stage;
         return stage;
       })
@@ -386,6 +456,15 @@ export class WebGPUBackend implements UniformPageOwner {
         this._preparingOcclusion = undefined;
         throw error;
       }));
+  }
+
+  /** Ensure the Backend's dual shared Reverse-Z HZB pyramids (`History` + `Current`) are compiled and ready. */
+  ensureSharedHzbReady(): Promise<void> {
+    if (this._destroyed || this._sharedHistoryHzb !== undefined) {
+      return Promise.resolve();
+    }
+    this._prepareSharedHzb();
+    return this._preparingSharedHzb ?? Promise.resolve();
   }
 
   /** Cold collection publication; this work only borrows the original Scene encoder. */
@@ -405,6 +484,61 @@ export class WebGPUBackend implements UniformPageOwner {
       this._geometryWork = undefined;
       this._naniteVisibility.reset();
     }
+  }
+
+  /** Register a GPU-driven terrain surface producer (Terrain Nanite) borrowing the sole frame encoder. */
+  setTerrainWork(work: TerrainSurfaceWork | undefined): void {
+    this._terrainWork = work;
+    this._sharedHzbHistoryValid = false;
+  }
+
+  /** A retiring terrain producer cannot revoke a newer installation. */
+  clearTerrainWork(work: TerrainSurfaceWork): void {
+    if (this._terrainWork === work) {
+      this._terrainWork = undefined;
+      this._sharedHzbHistoryValid = false;
+    }
+  }
+
+  private _prepareSharedHzb(): void {
+    if (this._destroyed || this._sharedHistoryHzb !== undefined || this._preparingSharedHzb !== undefined) {
+      return;
+    }
+    this._preparingSharedHzb = Promise.all([
+      NaniteHzbPyramid.create(this),
+      NaniteHzbPyramid.create(this),
+    ])
+      .then(([history, current]) => {
+        if (this._destroyed) {
+          history.destroy();
+          current.destroy();
+          return;
+        }
+        const dummyTex = this.createTextureResource({
+          label: 'scene.sharedHzb.dummy',
+          size: [1, 1],
+          mipLevelCount: 1,
+          format: 'r32float',
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+        });
+        this.device.queue.writeTexture(
+          { texture: dummyTex },
+          new Float32Array([0]),
+          { bytesPerRow: 4 },
+          { width: 1, height: 1 }
+        );
+        this._dummyHzbTexture = dummyTex;
+        this._dummyHzbView = this.createTextureView(dummyTex);
+        this._sharedHistoryHzb = history;
+        this._sharedCurrentHzb = current;
+        this._sharedHzbHistoryValid = false;
+      })
+      .catch(() => {
+        /* Keep running without shared HZB if compute shader compilation fails. */
+      })
+      .finally(() => {
+        this._preparingSharedHzb = undefined;
+      });
   }
   /**
    * @internal
@@ -1043,7 +1177,12 @@ export class WebGPUBackend implements UniformPageOwner {
    * @returns Nothing; the caller advances its serial only after submit returns.
    * @throws A synchronous WebGPU error to the Worker error boundary.
    */
-  draw(draws: readonly IndexedDraw[] = noDraws, frameView?: FrameView, baseView = frameView): void {
+  draw(
+    draws: readonly IndexedDraw[] = noDraws,
+    frameView?: FrameView,
+    baseView = frameView,
+    opaqueTerrainRevision = 0
+  ): void {
     const encoder = this.beginFrame();
     this._frameInputsActive = true;
     this._frameInputs.draws = draws;
@@ -1053,23 +1192,89 @@ export class WebGPUBackend implements UniformPageOwner {
     const inspection = this._inspection;
     const temporal = this._temporalGeometry;
     const geometryWork = this._geometryWork;
+    const terrainWork = this._terrainWork;
     const serial = this._frameSubmissionSerial;
+    const sceneOpaqueDepthRevision = (geometryWork?.opaqueDepthRevision ?? 0) + opaqueTerrainRevision;
     this._unifiedHistoryValid = false;
+    this._frameH1Built = false;
+    this._framePostWroteDepth = false;
+    this._frameGltfPostPending = false;
+    this._frameSharedHzbCtx = undefined;
+    this._framePickMznDepth = undefined;
     try {
+      this._sharedHzbCapturePending = false;
       try {
         geometryWork?.encode(encoder);
+        const depth = this._indexedDepthSnapshot;
+        const wantsTerrainHzb = Boolean(terrainWork?.active && terrainWork.wantsHzb);
+        const wantsMznHzb = Boolean(geometryWork?.ownsClusterHzb && geometryWork.hasClusterOcclusion);
+        const wantsGltfHzb = Boolean(
+          this._occlusion !== undefined && geometryWork?.hasStaticPrimitiveOcclusion
+        );
+        const wantsAnyHzb = wantsTerrainHzb || wantsMznHzb || wantsGltfHzb || Boolean(geometryWork?.hasGlassDraws);
+
+        let sharedHzbReady = false;
+        let historyUsable = false;
+        if (depth !== undefined && wantsAnyHzb) {
+          if (this._sharedHistoryHzb === undefined) {
+            this._prepareSharedHzb();
+          } else {
+            const resizedHist = this._sharedHistoryHzb.ensureForDepth(depth);
+            this._sharedCurrentHzb!.ensureForDepth(depth);
+            if (resizedHist || this._sharedHzbHistoryDepth !== depth) {
+              this._sharedHzbHistoryValid = false;
+            }
+            sharedHzbReady =
+              this._sharedHistoryHzb.pyramidView !== undefined &&
+              this._sharedCurrentHzb?.pyramidView !== undefined;
+            if (sharedHzbReady && frameView !== undefined) {
+              historyUsable = this._isSharedHzbHistoryUsable(frameView, depth);
+            }
+          }
+        }
+
+        const sharedHzbCtx: SharedHzbHistoryContext | undefined =
+          sharedHzbReady && frameView !== undefined
+            ? {
+                historyHzbView: historyUsable
+                  ? this._sharedHistoryHzb!.pyramidView!
+                  : this._dummyHzbView!,
+                historyValid: historyUsable,
+                prevRelativeViewProjection: historyUsable
+                  ? this._sharedHzbPrevRelVP
+                  : frameView.relativeViewProjection,
+                prevCameraWC: historyUsable ? this._sharedHzbPrevEye : frameView.positionWC,
+              }
+            : undefined;
+        this._frameSharedHzbCtx = sharedHzbCtx;
+
+        // C1: Terrain History Cull (reads shared History HZB).
+        if (terrainWork?.active) {
+          const terrainHzb: TerrainHzbFrameContext | undefined =
+            wantsTerrainHzb && sharedHzbCtx !== undefined
+              ? {
+                  historyHzbView: sharedHzbCtx.historyHzbView,
+                  historyValid: sharedHzbCtx.historyValid,
+                  prevRelativeViewProjection: this._sharedHzbPrevRelVP,
+                  prevCameraHigh: this._sharedHzbPrevCamHigh,
+                  prevCameraLow: this._sharedHzbPrevCamLow,
+                }
+              : undefined;
+          terrainWork.encodeCompute(encoder, terrainHzb);
+        }
+
         this._naniteVisibility.beginFrame({
           revision: geometryWork?.clusterOcclusionRevision,
+          opaqueDepthRevision: sceneOpaqueDepthRevision,
+          dynamicOpaqueMotion: geometryWork?.hasDynamicTransformMotion,
           hasTemporal: temporal !== undefined,
           jitterIndex: temporal?.jitter.index,
-          depth: this._indexedDepthSnapshot,
+          depth,
           viewRevision: baseView?.viewRevision,
           projectionRevision: baseView?.projectionRevision,
         });
+
         const texture = this._context.getCurrentTexture();
-        // A different native identity confirms that the previous canvas lease expired.
-        // Retire its mailbox now instead of batching that native cleanup in CppGC;
-        // repeated draws in the same browser frame must keep the current identity alive.
         if (texture !== this._presentationTexture) {
           this._retirePresentationTexture();
           this._presentationTexture = texture;
@@ -1077,7 +1282,6 @@ export class WebGPUBackend implements UniformPageOwner {
         const view = this._getPresentationAttachment(texture);
         effect?.beginFrame(encoder, this._frameInputs);
         const target = effect?.surface;
-        // The surface lease changes across frames. Reuse the descriptor, not an expired surface view.
         if (this._attachment === undefined) {
           this._attachment = {
             view: target?.view ?? view,
@@ -1093,8 +1297,7 @@ export class WebGPUBackend implements UniformPageOwner {
             target === undefined ? this._clearValue : (effect?.surfaceClear ?? this._surfaceClear);
         }
         this._pass.colorAttachments = temporal?.attachments(this._attachment) ?? this._colorAttachments;
-        // A real depth borrower also needs an empty-scene clear; hidden geometry must not leave the previous frame's occluders.
-        if (this._indexedDepthSnapshot !== undefined) {
+        if (depth !== undefined) {
           this._pass.depthStencilAttachment = this._indexedDepthAttachment!;
         } else {
           delete this._pass.depthStencilAttachment;
@@ -1103,78 +1306,120 @@ export class WebGPUBackend implements UniformPageOwner {
         if (temporal !== undefined && geometryWork?.hasDynamicTransformMotion) {
           temporal.history.stationary = false;
         }
-        this._firstMaskedPrimitive = -1;
-        let drawIndex = 0;
+
+        // Attach Two-Pass Main indirect args to static glTF draws and write uniform updates once per binding set.
+        const useGltfTwoPass = Boolean(
+          wantsGltfHzb && sharedHzbCtx !== undefined && frameView !== undefined && depth !== undefined
+        );
         let previousBindings: IndexedDraw['bindings'] | undefined;
         for (const draw of draws) {
           const primitive = draw.primitiveOcclusion;
-          if (primitive && frameView && this._occlusion) {
-            if (this._firstMaskedPrimitive < 0) {
-              const c = primitive.sphere.center;
-              const p = frameView.positionWC;
-              // Keep the existing order. A leading camera-enclosing bound is useful early depth;
-              // without any earlier geometry the first primitive seeds the depth buffer itself.
-              if (
-                draw !== geometryWork?.primitiveOccluder &&
-                (drawIndex > 0 || geometryWork?.hasNativeSurface) &&
-                (c.x - p.x) ** 2 + (c.y - p.y) ** 2 + (c.z - p.z) ** 2 > primitive.sphere.radius ** 2
-              ) {
-                this._firstMaskedPrimitive = drawIndex;
-              }
-            }
-            draw.indirect = this._firstMaskedPrimitive >= 0 ? primitive.indirect : undefined;
+          if (primitive) {
+            draw.indirect = useGltfTwoPass ? primitive.indirect : undefined;
           }
-          drawIndex++;
-          // Adjacent ranges share one prepared numeric source and uniform transaction.
-          // Keep this local to the attempt so a failed submit never suppresses retry preparation.
           if (draw.bindings !== previousBindings) {
             draw.bindings.writeUniforms();
             previousBindings = draw.bindings;
           }
         }
+
+        // C1: Forward Opaque History Cull (Static/Transformed glTF + PBR + Opaque Fracture) before R1 Forward Main.
+        if (useGltfTwoPass && geometryWork?.encodePrimitiveOcclusionMain !== undefined) {
+          this._frameGltfPostPending = geometryWork.encodePrimitiveOcclusionMain(
+            encoder,
+            this._occlusion!,
+            frameView!,
+            depth!,
+            sharedHzbCtx!
+          );
+        }
+
         (temporal === undefined
           ? target === undefined
-            ? this._indexedDepthSnapshot === undefined
+            ? depth === undefined
               ? this._clearFrame
               : this._surfaceFrame
-            : this._indexedDepthSnapshot === undefined
+            : depth === undefined
               ? this._effectClearFrame
               : this._effectSurfaceFrame
           : target === undefined
             ? this._temporalSurfaceFrame!
             : this._temporalEffectSurfaceFrame!
         ).encode(encoder, this._frameInputs);
-        if (this._indexedDepthSnapshot !== undefined) {
-          if (geometryWork?.ownsClusterHzb && geometryWork.hasClusterOcclusion) {
-            if (this._naniteVisibility.captureReferenceDepth) {
-              geometryWork.captureClusterHistoryHzb!(encoder, this._indexedDepthSnapshot, frameView!, true);
-            } else if (!this._naniteVisibility.reuseVisibility) {
-              geometryWork.captureClusterHistoryHzb!(encoder, this._indexedDepthSnapshot, frameView!, false);
+
+        if (depth !== undefined) {
+          // H2: Unified Final HZB (O(1) pointer swap when H1 is complete & no Post wrote depth; else 1 build).
+          if (sharedHzbReady && frameView !== undefined) {
+            const reuse = this._naniteVisibility.reuseVisibility;
+            const needFinalHzb =
+              this._framePostWroteDepth ||
+              !reuse ||
+              this._naniteVisibility.captureReferenceDepth ||
+              !this._sharedHzbHistoryValid ||
+              wantsTerrainHzb ||
+              wantsGltfHzb ||
+              Boolean(geometryWork?.hasGlassDraws);
+            if (this._frameH1Built && !this._framePostWroteDepth) {
+              const tmp = this._sharedHistoryHzb!;
+              this._sharedHistoryHzb = this._sharedCurrentHzb!;
+              this._sharedCurrentHzb = tmp;
+              this._sharedHzbCapturePending = true;
+            } else if (needFinalHzb) {
+              const finalPass = encoder.beginComputePass({ label: 'scene.sharedHzb.final' });
+              this._sharedHistoryHzb!.encodeBuild(finalPass);
+              finalPass.end();
+              this._sharedHzbCapturePending = true;
             }
-          } else if (this._naniteVisibility.captureReferenceDepth && this._occlusion) {
-            this._occlusion.begin(encoder, this._indexedDepthSnapshot).end();
           }
+
+          // C3: All Glass Culling (reads H2 Final HZB in _sharedHistoryHzb AFTER all R4 Post opaque writes).
+          if (sharedHzbReady && geometryWork?.encodeGlassCull !== undefined) {
+            const runNaniteGlass = wantsMznHzb && !this._naniteVisibility.reuseVisibility;
+            if (runNaniteGlass || Boolean(geometryWork.hasGlassDraws)) {
+              geometryWork.encodeGlassCull(
+                encoder,
+                this._sharedHistoryHzb!.pyramidView!,
+                depth,
+                frameView,
+                runNaniteGlass,
+                this._occlusion
+              );
+            }
+          }
+
+          // Glass OIT Collect & Resolve (reads final opaque depth, never writes opaque depth or HZB).
           geometryWork?.encodeGlass?.(
             encoder,
             target?.view ?? view,
             target?.format ?? this.format,
-            this._indexedDepthSnapshot,
+            depth,
             temporal
           );
         }
-        if (this._pendingPicks.length) this._encodePicks(encoder);
+        if (this._pendingPicks.length) {
+          const mznCopy = this._consumePickMznDepth();
+          this._encodePicks(
+            encoder,
+            false,
+            mznCopy?.createView(),
+            mznCopy === undefined ? undefined : () => mznCopy.destroy()
+          );
+        } else {
+          this._consumePickMznDepth()?.destroy();
+        }
         geometryWork?.encodeDrawStatistics?.(encoder);
         effect?.encode(encoder, this._frameInputs, view);
-        if (this._indexedDepthSnapshot !== undefined) {
-          geometryWork?.encodeOverlay?.(encoder, view, this.format, this._indexedDepthSnapshot);
+        if (depth !== undefined) {
+          geometryWork?.encodeOverlay?.(encoder, view, this.format, depth);
           if (baseView !== undefined) {
-            this._depthObserver?.encode(encoder, this._indexedDepthSnapshot, baseView);
+            this._depthObserver?.encode(encoder, depth, baseView);
           }
         } else {
           this._depthObserver?.releaseGpu();
         }
         inspection?.encode(encoder, this._frameInputs, view);
       } catch (error) {
+        this._consumePickMznDepth()?.destroy();
         this.abortFrame();
         throw error;
       }
@@ -1194,12 +1439,18 @@ export class WebGPUBackend implements UniformPageOwner {
             this._frameInputs.view = undefined;
             this._frameInputs.depth = undefined;
             this._frameInputs.depthEncoded = false;
+            this._frameSharedHzbCtx = undefined;
             const submitted = this._frameSubmissionSerial !== serial;
+            const finalHzbCaptured =
+              submitted && (this._sharedHzbCapturePending || this._sharedHzbHistoryValid);
             this._naniteVisibility.settle(submitted, {
               hasClusterOcclusion: Boolean(geometryWork?.hasClusterOcclusion),
               historyValid: Boolean(geometryWork?.ownsClusterHzb && this._unifiedHistoryValid),
+              finalHzbCaptured,
               interactiveClusterView: Boolean(geometryWork?.interactiveClusterView),
               revision: geometryWork?.clusterOcclusionRevision,
+              opaqueDepthRevision: sceneOpaqueDepthRevision,
+              dynamicOpaqueMotion: geometryWork?.hasDynamicTransformMotion,
               hasTemporal: temporal !== undefined,
               depth: this._indexedDepthSnapshot,
               viewRevision: baseView?.viewRevision,
@@ -1208,10 +1459,85 @@ export class WebGPUBackend implements UniformPageOwner {
               hasOcclusionCandidates: Boolean(geometryWork?.hasOcclusionCandidates),
             });
             geometryWork?.settle(submitted);
+            terrainWork?.settle?.(submitted);
             this._depthObserver?.settle(submitted);
+            if (
+              submitted &&
+              this._sharedHzbCapturePending &&
+              frameView !== undefined &&
+              this._indexedDepthSnapshot !== undefined
+            ) {
+              this._sharedHzbHistoryValid = true;
+              this._sharedHzbHistoryDepth = this._indexedDepthSnapshot;
+              Matrix4.clone(frameView.relativeViewProjection, this._sharedHzbPrevRelVP);
+              Matrix4.clone(frameView.viewMatrix, this._sharedHzbPrevViewMatrix);
+              Cartesian3.clone(frameView.positionWC, this._sharedHzbPrevEye);
+              this._sharedHzbPrevCamHigh[0] = frameView.positionHigh[0]!;
+              this._sharedHzbPrevCamHigh[1] = frameView.positionHigh[1]!;
+              this._sharedHzbPrevCamHigh[2] = frameView.positionHigh[2]!;
+              this._sharedHzbPrevCamLow[0] = frameView.positionLow[0]!;
+              this._sharedHzbPrevCamLow[1] = frameView.positionLow[1]!;
+              this._sharedHzbPrevCamLow[2] = frameView.positionLow[2]!;
+            } else if (!submitted) {
+              this._sharedHzbHistoryValid = false;
+            }
+            this._sharedHzbCapturePending = false;
           }
         }
       }
+    }
+  }
+
+  private _consumePickMznDepth(): GPUTexture | undefined {
+    const tex = this._framePickMznDepth;
+    this._framePickMznDepth = undefined;
+    return tex;
+  }
+
+  /** GIS-scale adaptive History HZB validity check shared identically by MZN, Terrain, and static glTF. */
+  private _isSharedHzbHistoryUsable(frameView: FrameView, depth: SceneDepthSnapshot): boolean {
+    if (!this._sharedHzbHistoryValid || this._sharedHzbHistoryDepth !== depth) {
+      return false;
+    }
+    for (let axis = 0; axis < 3; axis++) {
+      const a = frameView.viewMatrix;
+      const b = this._sharedHzbPrevViewMatrix;
+      const dot = a[axis]! * b[axis]! + a[axis + 4]! * b[axis + 4]! + a[axis + 8]! * b[axis + 8]!;
+      if (dot < 0.25881904510252074) {
+        return false;
+      }
+    }
+    const eyeMag = Cartesian3.magnitude(frameView.positionWC);
+    const refAltitude = Math.max(50, eyeMag > 6_000_000 ? eyeMag - 6_371_000 : eyeMag);
+    const maxStep = Math.max(200, refAltitude * 2.0);
+    return Cartesian3.distanceSquared(frameView.positionWC, this._sharedHzbPrevEye) <= maxStep * maxStep;
+  }
+
+  private _encodeStaticGltfPostDraws(
+    pass: GPURenderPassEncoder,
+    draws: readonly IndexedDraw[],
+    temporal: boolean
+  ): void {
+    for (const draw of draws) {
+      const postIndirect = draw.primitiveOcclusion?.postIndirect;
+      if (postIndirect === undefined || draw.indirect === undefined) {
+        continue;
+      }
+      const pipeline = temporal
+        ? (draw.temporal?.pipeline ?? draw.temporalColorOnly ?? draw.pipeline)
+        : draw.pipeline;
+      const override = temporal ? draw.temporal?.binding.command : undefined;
+      pass.setPipeline(pipeline);
+      draw.bindings.setBindGroups(pass, override);
+      pass.setVertexBuffer(0, draw.positions);
+      if (draw.coordinates !== undefined) {
+        pass.setVertexBuffer(1, draw.coordinates);
+      }
+      if (draw.normals !== undefined) {
+        pass.setVertexBuffer(2, draw.normals);
+      }
+      pass.setIndexBuffer(draw.indices, draw.indexFormat);
+      pass.drawIndexedIndirect(postIndirect.buffer, postIndirect.offset);
     }
   }
 
@@ -1271,12 +1597,16 @@ export class WebGPUBackend implements UniformPageOwner {
    */
   private readonly _encodeSurfacePass = (encoder: GPUCommandEncoder, inputs: SceneFrameInputs): void => {
     const work = this._geometryWork;
-    const filter = Boolean(work?.ownsClusterHzb && work.hasClusterOcclusion && inputs.depth);
+    const sharedReady =
+      this._sharedHistoryHzb?.pyramidView !== undefined &&
+      this._sharedCurrentHzb?.pyramidView !== undefined;
+    const filter = Boolean(
+      work?.ownsClusterHzb && work.hasClusterOcclusion && inputs.depth && sharedReady && this._frameSharedHzbCtx
+    );
     const geometry = this._temporalGeometry;
     const temporal = geometry !== undefined;
     const colorFormat = this._effect?.surface?.format ?? this.format;
     const depthFormat = inputs.depth?.format;
-    // These actual prepared owners can change on HDR/TAA/resize adoption. Derive native attachment state only on that transition.
     if (
       this._bundleFormats[0] !== colorFormat ||
       this._bundleHasTemporal !== temporal ||
@@ -1293,47 +1623,34 @@ export class WebGPUBackend implements UniformPageOwner {
     }
     const useVisResolve = Boolean(filter && work!.ownsClusterVisBuffer);
     const reuse = this._naniteVisibility.reuseVisibility;
-    if (filter && !reuse) {
-      this._unifiedHistoryValid = work!.prepareClusterVisibility!(encoder, inputs.depth!, inputs.view!);
-    }
-    if (useVisResolve) {
-      work!.encodeVisMain!(encoder, inputs.depth!, inputs.view!, geometry, reuse);
-      if (!reuse) {
-        work!.buildClusterRecovery!(encoder, inputs.depth!, inputs.view!);
-        work!.encodeVisPost!(encoder, inputs.depth!);
-      }
-      work!.encodeVisClassify!(encoder, inputs.depth!);
-    }
-    let pass = encoder.beginRenderPass(
-      useVisResolve ? this._prepareVisResolvePass(inputs.depth!) : this._pass
+    const terrainActive = Boolean(this._terrainWork?.active);
+    const terrainPost = Boolean(
+      terrainActive &&
+        this._terrainWork!.wantsPostPass &&
+        inputs.depth !== undefined &&
+        this._sharedCurrentHzb?.pyramidView !== undefined
     );
-    this.renderBundles.beginPass(this._bundlePass);
-    try {
-      if (useVisResolve) {
-        work!.encodeSurface!(pass, colorFormat, geometry, 'resolve');
-      } else {
-        work?.encodeSurface?.(pass, colorFormat, geometry, filter ? 'main' : 'all');
-        if (filter) {
-          // At a fixed camera, subpixel TAA samples must not reclassify an unchanged cluster cut.
-          // Both accepted indirect lists still draw into this frame's fresh depth and color targets.
-          if (!reuse) {
-            pass.end();
-            work!.buildClusterRecovery!(encoder, inputs.depth!, inputs.view!);
-            pass = this._resumeSurface(encoder, inputs.depth!);
-          }
-          work!.encodeSurface!(pass, colorFormat, geometry, 'post');
-        }
-      }
+    const gltfPostPending = Boolean(
+      this._frameGltfPostPending &&
+        inputs.depth !== undefined &&
+        this._occlusion !== undefined &&
+        this._sharedCurrentHzb?.pyramidView !== undefined
+    );
+    const hasForwardOpaqueMain = Boolean(work?.hasForwardOpaqueMain);
+    const hasR1Draws = terrainActive || inputs.draws.length > 0 || hasForwardOpaqueMain;
+
+    // C1: MZN Main Cull (reads shared History HZB).
+    if (filter && !reuse) {
+      this._unifiedHistoryValid = work!.prepareClusterVisibility!(
+        encoder,
+        inputs.depth!,
+        inputs.view!,
+        this._frameSharedHzbCtx!
+      );
+    }
+
+    const recordForwardDraws = (pass: GPURenderPassEncoder): void => {
       for (let index = 0; index < inputs.draws.length; index++) {
-        if (index === this._firstMaskedPrimitive) {
-          this.renderBundles.flush(pass);
-          pass.end();
-          const stage = this._occlusion!;
-          const cull = stage.begin(encoder, inputs.depth!);
-          this._geometryWork!.encodePrimitiveOcclusion!(cull, stage, inputs.view!);
-          cull.end();
-          pass = this._resumeSurface(encoder, inputs.depth!);
-        }
         const draw = inputs.draws[index]!;
         const range = draw.bundleRange;
         if (range === undefined) {
@@ -1344,11 +1661,167 @@ export class WebGPUBackend implements UniformPageOwner {
         }
       }
       this.renderBundles.execute(pass);
-      pass.end();
-      this._frameInputs.depthEncoded = inputs.depth !== undefined;
+    };
+
+    if (useVisResolve) {
+      // R1 Forward Main: Terrain Main + Classic/Imagery Globe + Static glTF Main + PBR OPAQUE/MASK + Opaque Fracture.
+      // Draws BEFORE R2 MZN VisMain so MZN gets hardware Early-Z and H1 Current HZB sees all non-Nanite foreground occluders.
+      if (hasR1Draws) {
+        const r1Pass = encoder.beginRenderPass(this._pass);
+        this.renderBundles.beginPass(this._bundlePass);
+        try {
+          if (terrainActive) {
+            this._terrainWork!.encodeSurface(r1Pass, colorFormat, geometry, terrainPost ? 'main' : 'all');
+          }
+          if (hasForwardOpaqueMain) {
+            work!.encodeSurface!(r1Pass, colorFormat, geometry, 'main');
+          }
+          if (inputs.draws.length > 0) {
+            recordForwardDraws(r1Pass);
+          }
+          r1Pass.end();
+        } finally {
+          this.renderBundles.endPass();
+        }
+      }
+
+      // R2 MZN VisMain: clears VisID=0, loads depth from R1 (when hasR1Draws) or clears depth=0.
+      work!.encodeVisMain!(encoder, inputs.depth!, inputs.view!, geometry, reuse, hasR1Draws);
+
+      // H1 Shared Current HZB (built ONCE for ALL recovery consumers: MZN + Terrain + Static glTF).
+      const needH1 = !reuse || terrainPost || gltfPostPending;
+      if (needH1 && this._sharedCurrentHzb?.pyramidView !== undefined) {
+        const h1Pass = encoder.beginComputePass({ label: 'scene.sharedHzb.current' });
+        this._sharedCurrentHzb.encodeBuild(h1Pass);
+        h1Pass.end();
+        this._frameH1Built = true;
+      }
+
+      // C2 All Opaque Recovery Culls (all read H1 Current HZB).
+      if (!reuse && this._sharedCurrentHzb?.pyramidView !== undefined) {
+        work!.buildClusterRecovery!(
+          encoder,
+          inputs.depth!,
+          inputs.view!,
+          this._sharedCurrentHzb.pyramidView,
+          this._sharedCurrentHzb.plan?.mipLevelCount ?? 1
+        );
+      }
+      if (terrainPost) {
+        this._terrainWork!.encodePostCompute!(encoder, this._sharedCurrentHzb!.pyramidView!);
+      }
+      if (gltfPostPending) {
+        work!.encodePrimitiveOcclusionPost!(
+          encoder,
+          this._occlusion!,
+          inputs.view!,
+          inputs.depth!,
+          this._sharedCurrentHzb!.pyramidView!
+        );
+      }
+
+      // R3 MZN VisPost + VisClassify.
+      if (!reuse) {
+        work!.encodeVisPost!(encoder, inputs.depth!);
+      }
+      work!.encodeVisClassify!(encoder, inputs.depth!);
+
+      // P1-7 Click-only depth snapshot before R4 non-MZN Post draws so VisPick rejects overwritten MZN pixels.
+      if (this._pendingPicks.length > 0 && (terrainPost || gltfPostPending)) {
+        const mznCopy = this.device.createTexture({
+          label: 'pick mzn pre-post depth snapshot',
+          size: { width: inputs.depth!.width, height: inputs.depth!.height },
+          format: 'depth32float',
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+        });
+        encoder.copyTextureToTexture(
+          { texture: inputs.depth!.texture, aspect: 'depth-only' },
+          { texture: mznCopy, aspect: 'depth-only' },
+          { width: inputs.depth!.width, height: inputs.depth!.height }
+        );
+        this._framePickMznDepth = mznCopy;
+      }
+
+      // R4 Forward Post: MZN VisResolve (always, writes visId != 0) -> Terrain Post -> Static glTF Post.
+      const r4Pass = hasR1Draws
+        ? this._resumeSurface(encoder, inputs.depth!)
+        : encoder.beginRenderPass(this._prepareVisResolvePass(inputs.depth!));
+      work!.encodeSurface!(r4Pass, colorFormat, geometry, 'resolve');
+      if (terrainPost) {
+        this._terrainWork!.encodeSurface(r4Pass, colorFormat, geometry, 'post');
+      }
+      if (gltfPostPending) {
+        work!.encodeSurface!(r4Pass, colorFormat, geometry, 'post');
+        this._encodeStaticGltfPostDraws(r4Pass, inputs.draws, temporal);
+      }
+      r4Pass.end();
+      this._framePostWroteDepth = !reuse || terrainPost || gltfPostPending;
+      this._frameInputs.depthEncoded = true;
+      return;
+    }
+
+    // Non-VisResolve surface path (Terrain / Globe / glTF / PBR / Fracture / non-VisResolve MZN).
+    const r1Pass = encoder.beginRenderPass(this._pass);
+    this.renderBundles.beginPass(this._bundlePass);
+    try {
+      if (terrainActive) {
+        this._terrainWork!.encodeSurface(r1Pass, colorFormat, geometry, terrainPost ? 'main' : 'all');
+      }
+      work?.encodeSurface?.(r1Pass, colorFormat, geometry, filter ? 'main' : 'all');
+      if (inputs.draws.length > 0) {
+        recordForwardDraws(r1Pass);
+      }
+      r1Pass.end();
     } finally {
       this.renderBundles.endPass();
     }
+
+    const needNonVisPost = (filter && !reuse) || terrainPost || gltfPostPending;
+    if (needNonVisPost && inputs.depth !== undefined && this._sharedCurrentHzb?.pyramidView !== undefined) {
+      const h1Pass = encoder.beginComputePass({ label: 'scene.sharedHzb.current' });
+      this._sharedCurrentHzb.encodeBuild(h1Pass);
+      h1Pass.end();
+      this._frameH1Built = true;
+
+      if (filter && !reuse) {
+        work!.buildClusterRecovery!(
+          encoder,
+          inputs.depth,
+          inputs.view!,
+          this._sharedCurrentHzb.pyramidView,
+          this._sharedCurrentHzb.plan?.mipLevelCount ?? 1
+        );
+      }
+      if (terrainPost) {
+        this._terrainWork!.encodePostCompute!(encoder, this._sharedCurrentHzb.pyramidView);
+      }
+      if (gltfPostPending) {
+        work!.encodePrimitiveOcclusionPost!(
+          encoder,
+          this._occlusion!,
+          inputs.view!,
+          inputs.depth,
+          this._sharedCurrentHzb.pyramidView
+        );
+      }
+    }
+
+    if ((filter || terrainPost || gltfPostPending) && inputs.depth !== undefined) {
+      const r4Pass = this._resumeSurface(encoder, inputs.depth);
+      if (filter || gltfPostPending) {
+        work!.encodeSurface!(r4Pass, colorFormat, geometry, 'post');
+      }
+      if (terrainPost) {
+        this._terrainWork!.encodeSurface(r4Pass, colorFormat, geometry, 'post');
+      }
+      if (gltfPostPending) {
+        work!.encodeSurface!(r4Pass, colorFormat, geometry, 'post');
+        this._encodeStaticGltfPostDraws(r4Pass, inputs.draws, temporal);
+      }
+      r4Pass.end();
+      this._framePostWroteDepth = true;
+    }
+    this._frameInputs.depthEncoded = inputs.depth !== undefined;
   };
 
   private _prepareVisResolvePass(depth: SceneDepthSnapshot): GPURenderPassDescriptor {
@@ -1476,6 +1949,10 @@ export class WebGPUBackend implements UniformPageOwner {
       return;
     }
     this._occlusion?.releaseScreen();
+    this._sharedHistoryHzb?.releaseScreen();
+    this._sharedCurrentHzb?.releaseScreen();
+    this._sharedHzbHistoryValid = false;
+    this._sharedHzbHistoryDepth = undefined;
     this._depthObserver?.releaseGpu();
     this.releaseTextureResource(this._indexedDepth);
     this._indexedDepth = undefined;
@@ -1585,6 +2062,17 @@ export class WebGPUBackend implements UniformPageOwner {
     this._inspection = undefined;
     this._temporalGeometry = undefined;
     this._occlusion?.destroy();
+    this._sharedHistoryHzb?.destroy();
+    this._sharedHistoryHzb = undefined;
+    this._sharedCurrentHzb?.destroy();
+    this._sharedCurrentHzb = undefined;
+    if (this._dummyHzbTexture !== undefined) {
+      this.releaseTextureResource(this._dummyHzbTexture);
+      this._dummyHzbTexture = undefined;
+      this._dummyHzbView = undefined;
+    }
+    this._sharedHzbHistoryValid = false;
+    this._sharedHzbHistoryDepth = undefined;
     this.discardResize(this._preparedResize);
     this._textureCommands.length = 0;
     this.abortNativeFrame();

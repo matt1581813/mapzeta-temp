@@ -35,6 +35,11 @@ export const MZRT_FLAG_USES_MESHOPT = 1 << 1;
 export const MZRT_FLAG_USES_ZSTD = 1 << 2;
 export const MZRT_FLAG_HAS_FEATURES = 1 << 3;
 export const MZRT_FLAG_BODY_ZSTD = 1 << 4;
+export const MZRT_FLAG_COMPACT_INSTANCES = 1 << 5;
+export const MZRT_COMPACT_FLAG_F64_TRANSLATIONS = 1 << 0;
+export const MZRT_COMPACT_FLAG_MATERIAL_OVERRIDES = 1 << 1;
+export const MZRT_COMPACT_FLAG_COMPONENT_IDS = 1 << 2;
+export const MZRT_COMPACT_FLAG_U32_FLAGS = 1 << 3;
 export const MZRT_TEXEL_FLAG_HAS_MESH_INDEX = 1 << 0;
 
 export type MznCodecId = 0 | 1 | 2;
@@ -69,6 +74,17 @@ export interface MznFeatureSidecarManifest {
   readonly version: number;
 }
 
+export interface MznHlodCell {
+  readonly cellId: number;
+  readonly boundsMin: readonly [number, number, number];
+  readonly boundsMax: readonly [number, number, number];
+  readonly proxyInstanceStart: number;
+  readonly proxyInstanceCount: number;
+  readonly fineInstanceStart: number;
+  readonly fineInstanceCount: number;
+  readonly switchScreenPixels: number;
+}
+
 export interface MznManifest {
   readonly format: 'mzn-v1';
   readonly version: 1;
@@ -92,6 +108,7 @@ export interface MznManifest {
   readonly packs: readonly MznPackManifestEntry[];
   readonly materials: readonly MznMaterialManifestEntry[];
   readonly featureSidecar: MznFeatureSidecarManifest | undefined;
+  readonly hlodCells?: readonly MznHlodCell[] | undefined;
   readonly summary: {
     readonly meshCount: number;
     readonly instanceCount: number;
@@ -363,6 +380,53 @@ export function readMznManifest(raw: unknown): MznManifest {
     };
   }
 
+  let hlodCells: MznHlodCell[] | undefined;
+  if (obj.hlodCells !== null && obj.hlodCells !== undefined) {
+    if (!Array.isArray(obj.hlodCells)) {
+      throw new TypeError('Invalid MZN hlodCells array.');
+    }
+    hlodCells = obj.hlodCells.map((c, idx) => {
+      const co = _asObj(c, `hlodCells[${idx}]`);
+      const cellId = Math.floor(_asFiniteNum(co.cellId, `hlodCells[${idx}].cellId`));
+      const proxyInstanceStart = Math.floor(
+        _asFiniteNum(co.proxyInstanceStart, `hlodCells[${idx}].proxyInstanceStart`)
+      );
+      const proxyInstanceCount = Math.floor(
+        _asFiniteNum(co.proxyInstanceCount, `hlodCells[${idx}].proxyInstanceCount`)
+      );
+      const fineInstanceStart = Math.floor(
+        _asFiniteNum(co.fineInstanceStart, `hlodCells[${idx}].fineInstanceStart`)
+      );
+      const fineInstanceCount = Math.floor(
+        _asFiniteNum(co.fineInstanceCount, `hlodCells[${idx}].fineInstanceCount`)
+      );
+      const switchScreenPixels = _asFiniteNum(
+        co.switchScreenPixels,
+        `hlodCells[${idx}].switchScreenPixels`
+      );
+      if (
+        cellId < 0 ||
+        proxyInstanceStart < 0 ||
+        proxyInstanceCount < 0 ||
+        fineInstanceStart < 0 ||
+        fineInstanceCount < 0 ||
+        switchScreenPixels <= 0
+      ) {
+        throw new RangeError(`Invalid MZN hlodCells[${idx}] range or threshold.`);
+      }
+      return {
+        cellId,
+        boundsMin: _asVec3(co.boundsMin, `hlodCells[${idx}].boundsMin`),
+        boundsMax: _asVec3(co.boundsMax, `hlodCells[${idx}].boundsMax`),
+        proxyInstanceStart,
+        proxyInstanceCount,
+        fineInstanceStart,
+        fineInstanceCount,
+        switchScreenPixels,
+      };
+    });
+  }
+
   const sum = _asObj(obj.summary, 'summary');
   return {
     format: MZN_FORMAT,
@@ -387,6 +451,7 @@ export function readMznManifest(raw: unknown): MznManifest {
     packs,
     materials,
     featureSidecar,
+    ...(hlodCells !== undefined && hlodCells.length > 0 ? { hlodCells } : {}),
     summary: {
       meshCount: _asFiniteNum(sum.meshCount, 'summary.meshCount'),
       instanceCount: _asFiniteNum(sum.instanceCount, 'summary.instanceCount'),
@@ -546,8 +611,12 @@ export function parseMznRootBin(buffer: ArrayBuffer, verifyCrc = true): ParsedMz
   const dv = new DataView(buffer);
   const meshCount = dv.getUint32(sceneOff, true);
   const instanceCount = dv.getUint32(sceneOff + 4, true);
-  const expectedSceneBytes = 16 + meshCount * 96 + instanceCount * 80;
-  if (sceneLen < expectedSceneBytes) {
+  const isCompactInstances = (flags & MZRT_FLAG_COMPACT_INSTANCES) !== 0;
+  const minSceneHeaderAndMeshes = 16 + meshCount * 96;
+  if (sceneLen < minSceneHeaderAndMeshes) {
+    throw new RangeError('MZRT SCENE_TABLE truncated.');
+  }
+  if (!isCompactInstances && sceneLen < minSceneHeaderAndMeshes + instanceCount * 80) {
     throw new RangeError('MZRT SCENE_TABLE truncated.');
   }
 
@@ -598,29 +667,180 @@ export function parseMznRootBin(buffer: ArrayBuffer, verifyCrc = true): ParsedMz
   }
 
   const instances: MznInstanceRecord[] = new Array(instanceCount);
-  for (let i = 0; i < instanceCount; i++, cursor += 80) {
-    instances[i] = {
-      translation: [
-        dv.getFloat64(cursor, true),
-        dv.getFloat64(cursor + 8, true),
-        dv.getFloat64(cursor + 16, true),
-      ],
-      linearColMajor: [
-        dv.getFloat32(cursor + 24, true),
-        dv.getFloat32(cursor + 28, true),
-        dv.getFloat32(cursor + 32, true),
-        dv.getFloat32(cursor + 36, true),
-        dv.getFloat32(cursor + 40, true),
-        dv.getFloat32(cursor + 44, true),
-        dv.getFloat32(cursor + 48, true),
-        dv.getFloat32(cursor + 52, true),
-        dv.getFloat32(cursor + 56, true),
-      ],
-      meshIndex: dv.getUint32(cursor + 60, true),
-      materialOverride: dv.getUint32(cursor + 64, true),
-      componentId: dv.getUint32(cursor + 68, true),
-      flags: dv.getUint32(cursor + 72, true),
+  if (isCompactInstances) {
+    const sceneEnd = sceneOff + sceneLen;
+    const uniqueLinearCount = dv.getUint32(sceneOff + 8, true);
+    const compactFlags = dv.getUint32(sceneOff + 12, true);
+    if (uniqueLinearCount === 0 && instanceCount > 0) {
+      throw new RangeError('MZRT compact SCENE_TABLE uniqueLinearCount is zero.');
+    }
+    const needBounds = (bytes: number): void => {
+      if (cursor + bytes > sceneEnd) {
+        throw new RangeError('MZRT compact SCENE_TABLE truncated.');
+      }
     };
+    const alignCursor = (align: number): void => {
+      const rem = (cursor - sceneOff) % align;
+      if (rem !== 0) {
+        cursor += align - rem;
+      }
+    };
+
+    needBounds(32);
+    const originX = dv.getFloat64(cursor, true);
+    const originY = dv.getFloat64(cursor + 8, true);
+    const originZ = dv.getFloat64(cursor + 16, true);
+    cursor += 32;
+
+    const linearBytes = uniqueLinearCount * 9 * 4;
+    needBounds(linearBytes);
+    const uniqueLinears: (readonly [
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+    ])[] = new Array(uniqueLinearCount);
+    const linFloats = new Float32Array(buffer, cursor, uniqueLinearCount * 9);
+    for (let u = 0; u < uniqueLinearCount; u++) {
+      uniqueLinears[u] = [
+        linFloats[u]!,
+        linFloats[uniqueLinearCount + u]!,
+        linFloats[uniqueLinearCount * 2 + u]!,
+        linFloats[uniqueLinearCount * 3 + u]!,
+        linFloats[uniqueLinearCount * 4 + u]!,
+        linFloats[uniqueLinearCount * 5 + u]!,
+        linFloats[uniqueLinearCount * 6 + u]!,
+        linFloats[uniqueLinearCount * 7 + u]!,
+        linFloats[uniqueLinearCount * 8 + u]!,
+      ];
+    }
+    cursor += linearBytes;
+
+    const useF64T = (compactFlags & MZRT_COMPACT_FLAG_F64_TRANSLATIONS) !== 0;
+    let txArr64: Float64Array | undefined;
+    let tyArr64: Float64Array | undefined;
+    let tzArr64: Float64Array | undefined;
+    let txArr32: Float32Array | undefined;
+    let tyArr32: Float32Array | undefined;
+    let tzArr32: Float32Array | undefined;
+    if (useF64T) {
+      alignCursor(8);
+      needBounds(instanceCount * 3 * 8);
+      txArr64 = new Float64Array(buffer, cursor, instanceCount);
+      tyArr64 = new Float64Array(buffer, cursor + instanceCount * 8, instanceCount);
+      tzArr64 = new Float64Array(buffer, cursor + instanceCount * 16, instanceCount);
+      cursor += instanceCount * 3 * 8;
+    } else {
+      needBounds(instanceCount * 3 * 4);
+      txArr32 = new Float32Array(buffer, cursor, instanceCount);
+      tyArr32 = new Float32Array(buffer, cursor + instanceCount * 4, instanceCount);
+      tzArr32 = new Float32Array(buffer, cursor + instanceCount * 8, instanceCount);
+      cursor += instanceCount * 3 * 4;
+    }
+
+    const linearIdxU16 = uniqueLinearCount <= 65535;
+    let linearIdx16: Uint16Array | undefined;
+    let linearIdx32: Uint32Array | undefined;
+    if (linearIdxU16) {
+      needBounds(instanceCount * 2);
+      linearIdx16 = new Uint16Array(buffer, cursor, instanceCount);
+      cursor += instanceCount * 2;
+      alignCursor(4);
+    } else {
+      needBounds(instanceCount * 4);
+      linearIdx32 = new Uint32Array(buffer, cursor, instanceCount);
+      cursor += instanceCount * 4;
+    }
+
+    const meshIdxU16 = meshCount <= 65535;
+    let meshIdx16: Uint16Array | undefined;
+    let meshIdx32: Uint32Array | undefined;
+    if (meshIdxU16) {
+      needBounds(instanceCount * 2);
+      meshIdx16 = new Uint16Array(buffer, cursor, instanceCount);
+      cursor += instanceCount * 2;
+      alignCursor(4);
+    } else {
+      needBounds(instanceCount * 4);
+      meshIdx32 = new Uint32Array(buffer, cursor, instanceCount);
+      cursor += instanceCount * 4;
+    }
+
+    let matOverrides: Uint32Array | undefined;
+    if ((compactFlags & MZRT_COMPACT_FLAG_MATERIAL_OVERRIDES) !== 0) {
+      needBounds(instanceCount * 4);
+      matOverrides = new Uint32Array(buffer, cursor, instanceCount);
+      cursor += instanceCount * 4;
+    }
+    let compIds: Uint32Array | undefined;
+    if ((compactFlags & MZRT_COMPACT_FLAG_COMPONENT_IDS) !== 0) {
+      needBounds(instanceCount * 4);
+      compIds = new Uint32Array(buffer, cursor, instanceCount);
+      cursor += instanceCount * 4;
+    }
+    let flags32: Uint32Array | undefined;
+    let flags8: Uint8Array | undefined;
+    if ((compactFlags & MZRT_COMPACT_FLAG_U32_FLAGS) !== 0) {
+      needBounds(instanceCount * 4);
+      flags32 = new Uint32Array(buffer, cursor, instanceCount);
+      cursor += instanceCount * 4;
+    } else {
+      needBounds(instanceCount);
+      flags8 = new Uint8Array(buffer, cursor, instanceCount);
+      cursor += instanceCount;
+    }
+
+    for (let i = 0; i < instanceCount; i++) {
+      const linIdx = linearIdxU16 ? linearIdx16![i]! : linearIdx32![i]!;
+      const linearColMajor = uniqueLinears[linIdx];
+      if (linearColMajor === undefined) {
+        throw new RangeError(`MZRT compact instance ${i} linearIndex ${linIdx} out of bounds.`);
+      }
+      const meshIndex = meshIdxU16 ? meshIdx16![i]! : meshIdx32![i]!;
+      if (meshIndex >= meshCount) {
+        throw new RangeError(`MZRT compact instance ${i} meshIndex ${meshIndex} out of bounds.`);
+      }
+      instances[i] = {
+        translation: useF64T
+          ? [txArr64![i]!, tyArr64![i]!, tzArr64![i]!]
+          : [originX + txArr32![i]!, originY + tyArr32![i]!, originZ + tzArr32![i]!],
+        linearColMajor,
+        meshIndex,
+        materialOverride: matOverrides !== undefined ? matOverrides[i]! : 0xffffffff,
+        componentId: compIds !== undefined ? compIds[i]! : i,
+        flags: flags32 !== undefined ? flags32[i]! : flags8![i]!,
+      };
+    }
+  } else {
+    for (let i = 0; i < instanceCount; i++, cursor += 80) {
+      instances[i] = {
+        translation: [
+          dv.getFloat64(cursor, true),
+          dv.getFloat64(cursor + 8, true),
+          dv.getFloat64(cursor + 16, true),
+        ],
+        linearColMajor: [
+          dv.getFloat32(cursor + 24, true),
+          dv.getFloat32(cursor + 28, true),
+          dv.getFloat32(cursor + 32, true),
+          dv.getFloat32(cursor + 36, true),
+          dv.getFloat32(cursor + 40, true),
+          dv.getFloat32(cursor + 44, true),
+          dv.getFloat32(cursor + 48, true),
+          dv.getFloat32(cursor + 52, true),
+          dv.getFloat32(cursor + 56, true),
+        ],
+        meshIndex: dv.getUint32(cursor + 60, true),
+        materialOverride: dv.getUint32(cursor + 64, true),
+        componentId: dv.getUint32(cursor + 68, true),
+        flags: dv.getUint32(cursor + 72, true),
+      };
+    }
   }
 
   if (pageDirLen < totalGlobalPages * 32) {

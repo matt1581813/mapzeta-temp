@@ -163,6 +163,8 @@ interface TileGpuTransformState extends TileRefitHostState {
   refitRootJobCount: number;
   refitTopologyDirty: boolean;
   needsRefit: boolean;
+  refitCurrParity: 0 | 1;
+  refitHasCommitted: boolean;
   refitLeafBindGroup?: GPUBindGroup | undefined;
   cachedRefitLeafUniformBuf?: GPUBuffer | undefined;
   cachedRefitLeafStaticBuf?: GPUBuffer | undefined;
@@ -536,9 +538,10 @@ export class NaniteFeatureTransformPass {
     let compFramesBacking: ManagedBufferBacking;
     let manualBacking: ManagedBufferBacking;
     try {
+      // Double-capacity buffer: [0..localCount*8-1] = locked PivotBounds, [localCount*8..2*localCount*8-1] = unlocked CullBounds.
       boundsBacking = this._alloc(
         `nanite feature bounds m${tileKey}`,
-        localCount * BOUNDS_WORDS_PER_FEATURE * 4,
+        localCount * BOUNDS_WORDS_PER_FEATURE * 2 * 4,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
       );
       created.push(boundsBacking);
@@ -605,6 +608,8 @@ export class NaniteFeatureTransformPass {
       refitRootJobCount: 0,
       refitTopologyDirty: false,
       needsRefit: false,
+      refitCurrParity: 0,
+      refitHasCommitted: false,
     });
   }
 
@@ -723,12 +728,22 @@ export class NaniteFeatureTransformPass {
     } else {
       upload = boundsWords.subarray(0, targetWords);
     }
+    const boundsBuf = tile.boundsBacking.resource.resource!;
+    const halfBytes = targetWords * 4;
+    // Populate both PivotBounds (first half) and CullBounds (second half) from full-detail precomputed MZFB v1 AABBs.
     this._backend.device.queue.writeBuffer(
-      tile.boundsBacking.resource.resource!,
+      boundsBuf,
       0,
       upload.buffer,
       upload.byteOffset,
-      targetWords * 4
+      halfBytes
+    );
+    this._backend.device.queue.writeBuffer(
+      boundsBuf,
+      halfBytes,
+      upload.buffer,
+      upload.byteOffset,
+      halfBytes
     );
     tile.boundsInitialized = true;
     tile.boundsLockedPrecomputed = true;

@@ -43,6 +43,7 @@ export interface ModelDraw {
   readonly projectionRevision: { value: number };
   viewRevision: number;
   readonly command: IndexedDraw;
+  primitiveOcclusion?: IndexedDraw['primitiveOcclusion'] | undefined;
   readonly instanceBindings: PreparedDrawBindings;
   readonly uniformRevision: { value: number };
   readonly world: Matrix4;

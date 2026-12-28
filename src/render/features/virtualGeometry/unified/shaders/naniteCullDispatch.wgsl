@@ -76,6 +76,7 @@ fn prepareStageDispatches() {
 
   writeDispatchRecord(0u, computeLinearDispatch64(mainCandCount, maxWgDim));
   writeDispatchRecord(2u, computeLinearDispatch64(occInstCount + occNodeCount, maxWgDim));
-  writeDispatchRecord(3u, computeLinearDispatch64(postCandCount + glassCandCount, maxWgDim));
+  writeDispatchRecord(3u, computeLinearDispatch64(postCandCount, maxWgDim));
+  writeDispatchRecord(4u, computeLinearDispatch64(glassCandCount, maxWgDim));
   writeDispatchRecord(11u, computeLinearDispatch64(occNodeCount, maxWgDim));
 }

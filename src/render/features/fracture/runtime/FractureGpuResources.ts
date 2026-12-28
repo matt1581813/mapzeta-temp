@@ -11,7 +11,11 @@ import physicsCode from '../shaders/fracturePhysics.wgsl';
 import poseInterpCode from '../shaders/fracturePoseInterp.wgsl';
 import surfaceCode from '../shaders/fractureSurface.wgsl';
 import pickCode from '../shaders/fracturePick.wgsl';
+import fullyOccludedCode from '../../occlusion/shaders/fullyOccluded.wgsl';
+import cullCompactCode from '../shaders/fractureCullCompact.wgsl';
 import {
+  CULL_INDIRECT_ARGS_BYTES,
+  CULL_UNIFORM_BYTES,
   ENV_DATA_BYTES,
   GRID_BUF_BYTES,
   GROUP_FRAME_BYTES,
@@ -20,6 +24,7 @@ import {
   MAX_INDICES,
   MAX_PIECES,
   MAX_VERTICES,
+  PIECE_BOUNDS_SPAN_BYTES,
   PIECE_INIT_BYTES,
   PIECE_META_BYTES,
   POSE_ANCHOR_BYTES,
@@ -33,6 +38,7 @@ import {
   USAGE_COPY_DST,
   USAGE_COPY_SRC,
   USAGE_INDEX,
+  USAGE_INDIRECT,
   USAGE_MAP_READ,
   USAGE_STORAGE,
   USAGE_UNIFORM,
@@ -130,8 +136,47 @@ export function ensureFractureGpuState(s: FractureRuntimeState): FractureGpuStat
       MAX_VERTICES * VERTEX_STRIDE_BYTES,
       USAGE_VERTEX | USAGE_COPY_DST
     );
-    const opaqueIndex = track('fracture opaque index pool', MAX_INDICES * 4, USAGE_INDEX | USAGE_COPY_DST);
-    const glassIndex = track('fracture glass index pool', MAX_INDICES * 4, USAGE_INDEX | USAGE_COPY_DST);
+    const opaqueIndex = track(
+      'fracture opaque index pool',
+      MAX_INDICES * 4,
+      USAGE_INDEX | USAGE_STORAGE | USAGE_COPY_DST
+    );
+    const glassIndex = track(
+      'fracture glass index pool',
+      MAX_INDICES * 4,
+      USAGE_INDEX | USAGE_STORAGE | USAGE_COPY_DST
+    );
+    const pieceBoundsSpan = track(
+      'fracture piece bounds spans',
+      MAX_PIECES * PIECE_BOUNDS_SPAN_BYTES,
+      USAGE_STORAGE | USAGE_COPY_DST
+    );
+    const compactedIndex = track(
+      'fracture compacted index pool',
+      MAX_INDICES * 4,
+      USAGE_INDEX | USAGE_STORAGE | USAGE_COPY_DST
+    );
+    const cullIndirectArgs = track(
+      'fracture cull indirect args',
+      CULL_INDIRECT_ARGS_BYTES,
+      USAGE_STORAGE | USAGE_INDIRECT | USAGE_COPY_DST
+    );
+    const cullInitArgs = track(
+      'fracture cull init args',
+      20,
+      USAGE_COPY_SRC | USAGE_COPY_DST
+    );
+    device.queue.writeBuffer(cullInitArgs.buffer, 0, new Uint32Array([0, 1, 0, 0, 0]));
+    const piecePhase = track(
+      'fracture piece phase flags',
+      MAX_PIECES * 4,
+      USAGE_STORAGE | USAGE_COPY_DST
+    );
+    const cullUniform = track(
+      'fracture cull uniforms',
+      CULL_UNIFORM_BYTES,
+      USAGE_UNIFORM | USAGE_COPY_DST
+    );
     const readbackSlots: ReadbackSlot[] = Array.from({ length: READBACK_SLOTS }, (_, i) => ({
       handle: track(`fracture sleep readback ${i}`, STATE_HEADER_BYTES, USAGE_MAP_READ | USAGE_COPY_DST),
       inFlight: false,
@@ -248,6 +293,31 @@ export function ensureFractureGpuState(s: FractureRuntimeState): FractureGpuStat
       code: `${highLowCode}\n${archLightingCode}\n${surfaceCode}\n${pickCode}`,
     });
 
+    const cullLayout = device.createBindGroupLayout({
+      label: 'fracture cull compact layout',
+      entries: [
+        { binding: 0, visibility: STAGE_COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+        { binding: 1, visibility: STAGE_COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 2, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 4, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 5, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 6, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 7, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
+        { binding: 8, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
+        { binding: 9, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
+      ],
+    });
+    const cullModule = device.createShaderModule({
+      label: 'fracture cull compact shader',
+      code: `${highLowCode}\n${fullyOccludedCode}\n${cullCompactCode}`,
+    });
+    const cullPipeline = device.createComputePipeline({
+      label: 'fracture cull compact pipeline',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [cullLayout] }),
+      compute: { module: cullModule, entryPoint: 'cullAndCompactFracturePieces' },
+    });
+
     s.gpu = {
       device,
       simParams,
@@ -264,11 +334,21 @@ export function ensureFractureGpuState(s: FractureRuntimeState): FractureGpuStat
       vertex,
       opaqueIndex,
       glassIndex,
+      pieceBoundsSpan,
+      compactedIndex,
+      cullIndirectArgs,
+      cullInitArgs,
+      piecePhase,
+      cullUniform,
       readbackSlots,
       physicsPipeline,
       physicsBindGroup,
       interpPipeline,
       interpBindGroup,
+      cullLayout,
+      cullPipeline,
+      cullOpaqueBindGroups: new Map(),
+      cullGlassBindGroups: new Map(),
       surfaceBindGroupLayout,
       surfaceBindGroup,
       emptyBindGroupLayout,
@@ -312,6 +392,14 @@ export function releaseFractureGpuPool(s: FractureRuntimeState): void {
   freeFractureBuffer(s.backend, gpu.vertex);
   freeFractureBuffer(s.backend, gpu.opaqueIndex);
   freeFractureBuffer(s.backend, gpu.glassIndex);
+  freeFractureBuffer(s.backend, gpu.pieceBoundsSpan);
+  freeFractureBuffer(s.backend, gpu.compactedIndex);
+  freeFractureBuffer(s.backend, gpu.cullIndirectArgs);
+  freeFractureBuffer(s.backend, gpu.cullInitArgs);
+  freeFractureBuffer(s.backend, gpu.piecePhase);
+  freeFractureBuffer(s.backend, gpu.cullUniform);
+  gpu.cullOpaqueBindGroups.clear();
+  gpu.cullGlassBindGroups.clear();
   for (const slot of gpu.readbackSlots) {
     freeFractureBuffer(s.backend, slot.handle);
   }

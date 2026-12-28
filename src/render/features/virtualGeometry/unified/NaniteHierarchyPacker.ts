@@ -441,6 +441,21 @@ export function packMznResourceTables(
   }
 
   const clF = directory.clusterLodFloats;
+  // Map each local cluster to its owning leaf child slot (0..nodeCount*4-1) for O(1) dynamic bounds lookup in clusterCull.
+  const clusterLeafLoc = new Uint32Array(clusterCount).fill(0xffffffff);
+  for (let loc = 0; loc < locations; loc++) {
+    const flags = srcW[loc * 16 + 12]!;
+    if ((flags & MZDR_NODE_FLAG_LEAF) !== 0) {
+      const partIndex = locationPart[loc]!;
+      const partPage = pArr[partIndex * 6]!;
+      const firstCluster = pageClusterBase[partPage]! + pArr[partIndex * 6 + 1]!;
+      const numClusters = pArr[partIndex * 6 + 2]!;
+      const endCluster = Math.min(clusterCount, firstCluster + numClusters);
+      for (let c = firstCluster; c < endCluster; c++) {
+        clusterLeafLoc[c] = loc >>> 0;
+      }
+    }
+  }
   for (let c = 0; c < clusterCount; c++) {
     const src = c * 6;
     const out = clusterLodBase + c * NANITE_CLUSTER_LOD_WORDS;
@@ -451,6 +466,7 @@ export function packMznResourceTables(
     hf[out + 4] = clF[src + 4]!;
     hw[out + 5] = clusterPage[c]!;
     hw[out + 6] = clusterTriCount[c]!;
+    hw[out + 7] = clusterLeafLoc[c]!;
   }
 
   const gArr = directory.groups;

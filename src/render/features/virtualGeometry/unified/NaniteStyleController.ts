@@ -9,6 +9,10 @@ import type {
 import { NaniteDestructionMaskManager } from './NaniteDestructionMaskManager.js';
 import { NaniteFeatureStylePool } from './NaniteFeatureStylePool.js';
 import type { NaniteFeatureTransformPass } from './NaniteFeatureTransformPass.js';
+import type {
+  InstanceExplodeItemInput,
+  NaniteInstanceExplodePass,
+} from './NaniteInstanceExplodePass.js';
 import type { NanitePagePool, ResidentPageHandle } from './NanitePagePool.js';
 import type { NaniteInstanceHandle, NaniteSceneTable } from './NaniteSceneTable.js';
 import { NaniteStyleCatalogFetcher } from './NaniteStyleCatalogFetcher.js';
@@ -53,6 +57,7 @@ export class NaniteStyleController {
       }
     | undefined;
   private _transformPass: NaniteFeatureTransformPass | undefined;
+  private _instanceExplodePass: NaniteInstanceExplodePass | undefined;
 
   private readonly _catalogFetcher: NaniteStyleCatalogFetcher;
   private readonly _destructionMasks: NaniteDestructionMaskManager;
@@ -211,10 +216,93 @@ export class NaniteStyleController {
     return this._tilesByModel.has(modelId);
   }
 
+  /** Attach the GPU compute instance-explode pass (called lazily by NaniteDynamicControlCoordinator). */
+  setInstanceExplodePass(pass: NaniteInstanceExplodePass | undefined): void {
+    this._instanceExplodePass = pass;
+  }
+
+  /** Return true when any registered tile carries Instance-scope (`setKind === 1`) components for explode. */
+  hasInstanceExplodeTiles(options: NormalizedModelExplodeOptions | undefined): boolean {
+    if (options === undefined || !options.enabled || options.progress <= 0) {
+      return false;
+    }
+    for (const tile of this._tilesByModel.values()) {
+      if (
+        tile.alive &&
+        tile.instanceExplodeComponents !== undefined &&
+        tile.instanceExplodeComponents.length > 0 &&
+        this._doesExplodeCoverModel(tile.reg.modelId)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Synchronize `NaniteInstanceExplodePass` tile GPU buffers with current explode coverage. */
+  syncInstanceExplodePass(
+    pass: NaniteInstanceExplodePass,
+    options: NormalizedModelExplodeOptions | undefined
+  ): boolean {
+    this._instanceExplodePass = pass;
+    const active = options !== undefined && options.enabled && options.progress > 0;
+    if (!active) {
+      return pass.clearAll(this._scene);
+    }
+    let changed = false;
+    for (const tile of this._tilesByModel.values()) {
+      if (!tile.alive) {
+        continue;
+      }
+      const comps = tile.instanceExplodeComponents;
+      const localIds = tile.instanceExplodeLocalIds;
+      const wants =
+        comps !== undefined && comps.length > 0 && this._doesExplodeCoverModel(tile.reg.modelId);
+      if (!wants) {
+        if (pass.removeTile(tile.reg.modelId, this._scene)) {
+          changed = true;
+        }
+        continue;
+      }
+      if (!pass.hasTile(tile.reg.modelId)) {
+        const items: InstanceExplodeItemInput[] = [];
+        for (let i = 0; i < comps.length; i++) {
+          const compIdx = comps[i]!;
+          const comp = tile.compByIndex.get(compIdx);
+          const handle = comp?.getActiveInstance();
+          if (comp !== undefined && handle !== undefined) {
+            items.push({
+              handle,
+              modelMatrix: comp.modelMatrix,
+              featureLocalId: localIds !== undefined && i < localIds.length ? localIds[i]! : compIdx,
+            });
+          }
+        }
+        if (items.length > 0) {
+          pass.ensureTile(tile.reg.modelId, items, this._scene);
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
   /** Enable, update, or disable GPU explode effect across mounted Nanite tiles (O(1) fast path while animating). */
   async setExplodeEffect(options: NormalizedModelExplodeOptions | undefined): Promise<StyleMutationOutcome> {
     this._explode = options;
-    return this._reconcileGlobalTransformState();
+    const base = await this._reconcileGlobalTransformState();
+    if (this._instanceExplodePass !== undefined) {
+      const gpuChanged = this.syncInstanceExplodePass(this._instanceExplodePass, options);
+      if (!gpuChanged && this._instanceExplodePass.activeTileCount === 0) {
+        return base;
+      }
+      return {
+        occlusionDirty: true,
+        outlineDirty: base.outlineDirty,
+        styleDirty: true,
+      };
+    }
+    return base;
   }
 
   /** Enable, update, or clear a custom stateless FeatureTransformProgram across mounted Nanite tiles. */
@@ -238,7 +326,18 @@ export class NaniteStyleController {
       return EMPTY_STYLE_OUTCOME;
     }
     const allComps = new Set<number>(tile.compByIndex.keys());
-    return this._commitTileChanges(tile, allComps);
+    const base = await this._commitTileChanges(tile, allComps);
+    const instDirty =
+      this._instanceExplodePass !== undefined &&
+      this.syncInstanceExplodePass(this._instanceExplodePass, this._explode);
+    if (!instDirty) {
+      return base;
+    }
+    return {
+      occlusionDirty: true,
+      outlineDirty: base.outlineDirty,
+      styleDirty: true,
+    };
   }
 
   registerTile(reg: StyleTileRegistration): void {
@@ -271,6 +370,9 @@ export class NaniteStyleController {
       reducedPages: new Set(),
       inflightPages: new Map(),
       allCatalog: undefined,
+      instanceExplodeComponents: undefined,
+      instanceExplodeLocalIds: undefined,
+      instanceExplodeApplied: false,
       precomputedBounds: undefined,
       precomputedBoundsNotified: false,
       transformActive: false,
@@ -304,6 +406,7 @@ export class NaniteStyleController {
       this._activeTransformTileCount = Math.max(0, this._activeTransformTileCount - 1);
       this._transformPass?.removeTile(modelId);
     }
+    this._instanceExplodePass?.removeTile(modelId, this._scene);
     releaseExtraPlacementTransforms(this._pool, this._transformPass, tile);
     releaseVirtualPlacementTransforms(this._pool, tile);
     if (tile.transformTableWordOffset !== 0) {
@@ -412,6 +515,7 @@ export class NaniteStyleController {
       const { target, style } = entries[i]!;
       if (target.kind === 'model') {
         tile.modelPatch = applyPatchToLayer(tile.modelPatch, style);
+        tile.reg.onModelStyleOverrideChanged?.(tile.modelPatch !== undefined);
         touchAllComponents = true;
         continue;
       }
@@ -532,10 +636,25 @@ export class NaniteStyleController {
       return EMPTY_STYLE_OUTCOME;
     }
     tile.modelPatch = undefined;
+    tile.reg.onModelStyleOverrideChanged?.(false);
     tile.componentPatches.clear();
     tile.featurePatches.clear();
     const allComps = new Set<number>(tile.compByIndex.keys());
     return this._commitTileChanges(tile, allComps);
+  }
+
+  /** Return a component's current effective style visibility (excluding HLOD cell suppression). */
+  getComponentEffectiveVisible(modelId: number, component: number): boolean {
+    const tile = this._tilesByModel.get(modelId);
+    if (tile === undefined || !tile.alive) {
+      return true;
+    }
+    const state = tile.compGpu.get(component);
+    if (state !== undefined) {
+      return state.effectiveVisible;
+    }
+    const comp = tile.compByIndex.get(component);
+    return comp?.baseVisible !== false;
   }
 
   /** Sync component visibility and style state when a boot/fine instance swaps or tile show changes. */
@@ -544,11 +663,12 @@ export class NaniteStyleController {
     if (tile === undefined || !tile.alive) {
       return;
     }
+    const hlodVis = tile.reg.isComponentHlodVisible?.(component) ?? true;
     const state = tile.compGpu.get(component);
     if (state === undefined) {
       const comp = tile.compByIndex.get(component);
       const baseVis = comp?.baseVisible !== false;
-      this._scene.setInstanceVisible(handle, tile.reg.isVisible() && baseVis);
+      this._scene.setInstanceVisible(handle, tile.reg.isVisible() && baseVis && hlodVis);
       if (comp !== undefined) {
         this._scene.setInstanceStyleState(handle, {
           blend: comp.baseBlend,
@@ -566,7 +686,7 @@ export class NaniteStyleController {
       }
       return;
     }
-    this._scene.setInstanceVisible(handle, tile.reg.isVisible() && state.effectiveVisible);
+    this._scene.setInstanceVisible(handle, tile.reg.isVisible() && state.effectiveVisible && hlodVis);
     this._scene.setInstanceStyleState(handle, {
       blend: state.lastBlend,
       alphaZero: state.lastAlphaZero,
@@ -597,7 +717,8 @@ export class NaniteStyleController {
       }
       const state = tile.compGpu.get(c.component);
       const baseVis = c.baseVisible !== false;
-      const effectiveVis = tileVis && (state === undefined ? baseVis : state.effectiveVisible);
+      const hlodVis = tile.reg.isComponentHlodVisible?.(c.component) ?? true;
+      const effectiveVis = tileVis && hlodVis && (state === undefined ? baseVis : state.effectiveVisible);
       this._scene.setInstanceVisible(handle, effectiveVis);
       if (state !== undefined) {
         const nextNeedsGlass = effectiveVis && (state.lastBlend || state.lastMixed);

@@ -23,6 +23,7 @@ import type {
 } from '../../../../../shared/nanite/NanitePbrMaterial.js';
 import type { MznPageDirectoryEntry, MznPrepackedPage } from '../../../../../shared/nanite/MznFormat.js';
 import type { MznFetchPagesResult } from '../../../../../shared/nanite/MznProtocol.js';
+import { isAbortError, isPermanentHttpFailure } from '../../../../../shared/data/RequestRetryPolicy.js';
 import type { NanitePagePool, NanitePoolPageOwner, ResidentPageHandle } from '../NanitePagePool.js';
 import type { NaniteResourceHandle, NaniteSceneTable } from '../NaniteSceneTable.js';
 
@@ -36,6 +37,8 @@ const BURST_INSTALL_PAGES_PER_FRAME = 32;
 const BURST_INSTALL_GPU_BYTES_PER_FRAME = 6 * 1024 * 1024;
 const BURST_INSTALL_TIME_MS_PER_FRAME = 5.5;
 const EVICT_SUPPRESS_MS = 250;
+const MAX_PAGE_FAILURES = 3;
+const PAGE_RETRY_BACKOFF_BASE_MS = 1500;
 const INITIAL_PIN_GRACE_FRAMES = 4;
 const MAX_RECENT_TRANSFERS = 24;
 
@@ -130,6 +133,8 @@ interface StreamedMznMeshEntry {
   readonly pendingInstallLocalPages: Set<number>;
   readonly bindingLocalPages: Map<number, ResidentPageHandle>;
   readonly evictedUntilMs: Map<number, number>;
+  readonly pageFailureCounts: Map<number, number>;
+  readonly failedLocalPages: Set<number>;
   destroyed: boolean;
 }
 
@@ -234,6 +239,9 @@ export class MznPageStreamer {
     let evicted = 0;
     for (const entry of this._uniqueEntries) {
       entry.pendingInstallLocalPages.clear();
+    entry.evictedUntilMs.clear();
+    entry.pageFailureCounts.clear();
+    entry.failedLocalPages.clear();
       for (const [, handle] of entry.bindingLocalPages) {
         if (this._host.pool.isPageAlive(handle)) {
           this._host.pool.releasePage(handle, true);
@@ -246,6 +254,8 @@ export class MznPageStreamer {
         evicted++;
       }
       entry.evictedUntilMs.clear();
+      entry.pageFailureCounts.clear();
+      entry.failedLocalPages.clear();
     }
     if (evicted > 0) {
       this._host.markReselectAndFeedback();
@@ -284,6 +294,8 @@ export class MznPageStreamer {
       pendingInstallLocalPages: new Set(),
       bindingLocalPages: new Map(),
       evictedUntilMs: new Map(),
+      pageFailureCounts: new Map(),
+      failedLocalPages: new Set(),
       destroyed: false,
     };
 
@@ -606,7 +618,8 @@ export class MznPageStreamer {
           states[p] = '1';
         } else {
           const coolUntil = entry.evictedUntilMs.get(p);
-          states[p] = coolUntil !== undefined && nowMs < coolUntil ? '5' : '0';
+          states[p] =
+            entry.failedLocalPages.has(p) || (coolUntil !== undefined && nowMs < coolUntil) ? '5' : '0';
         }
       }
 
@@ -716,7 +729,8 @@ export class MznPageStreamer {
           entry.residentPages.has(p) ||
           entry.inflightLocalPages.has(p) ||
           entry.pendingInstallLocalPages.has(p) ||
-          entry.bindingLocalPages.has(p)
+          entry.bindingLocalPages.has(p) ||
+          entry.failedLocalPages.has(p)
         ) {
           continue;
         }
@@ -789,7 +803,8 @@ export class MznPageStreamer {
           it.entry.residentPages.has(it.localPage) ||
           it.entry.inflightLocalPages.has(it.localPage) ||
           it.entry.pendingInstallLocalPages.has(it.localPage) ||
-          it.entry.bindingLocalPages.has(it.localPage)
+          it.entry.bindingLocalPages.has(it.localPage) ||
+          it.entry.failedLocalPages.has(it.localPage)
         ) {
           return false;
         }
@@ -857,6 +872,8 @@ export class MznPageStreamer {
             if (match === undefined || match.entry.destroyed) {
               continue;
             }
+            match.entry.pageFailureCounts.delete(match.localPage);
+            match.entry.evictedUntilMs.delete(match.localPage);
             if (match.entry.residentPages.has(match.localPage)) {
               continue;
             }
@@ -867,12 +884,29 @@ export class MznPageStreamer {
               elapsedMs,
             });
           }
+          if (res.failedPages !== undefined && res.failedPages.length > 0) {
+            const nowMs = performance.now();
+            for (const failed of res.failedPages) {
+              const match = byGlobalId.get(failed.globalPageId);
+              if (match !== undefined && !match.entry.destroyed) {
+                this._recordPageFailure(match.entry, match.localPage, failed.permanent, elapsedMs, nowMs);
+              }
+            }
+          }
           // Immediately install up to 1 frame budget if pages arrived cleanly; remaining drain on next prepareFrame.
           this.drainPendingInstalls();
         },
-        () => {
+        (error) => {
+          const elapsedMs = performance.now() - batch.startedAt;
+          const isCancel =
+            this._destroyed || this._host.isClosed() || controller.signal.aborted || isAbortError(error);
+          const permanent = !isCancel && isPermanentHttpFailure(error);
+          const nowMs = performance.now();
           for (const it of items) {
             it.entry.inflightLocalPages.delete(it.localPage);
+            if (!isCancel && !it.entry.destroyed) {
+              this._recordPageFailure(it.entry, it.localPage, permanent, elapsedMs, nowMs);
+            }
           }
         }
       )
@@ -884,6 +918,45 @@ export class MznPageStreamer {
           this._dispatchFromQueue();
         }
       });
+  }
+
+  private _recordPageFailure(
+    entry: StreamedMznMeshEntry,
+    localPage: number,
+    permanent: boolean,
+    elapsedMs: number,
+    nowMs: number
+  ): void {
+    if (permanent) {
+      entry.failedLocalPages.add(localPage);
+      entry.pageFailureCounts.delete(localPage);
+      entry.evictedUntilMs.delete(localPage);
+    } else {
+      const fails = (entry.pageFailureCounts.get(localPage) ?? 0) + 1;
+      entry.pageFailureCounts.set(localPage, fails);
+      if (fails >= MAX_PAGE_FAILURES) {
+        entry.failedLocalPages.add(localPage);
+        entry.evictedUntilMs.delete(localPage);
+      } else {
+        const backoffMs = PAGE_RETRY_BACKOFF_BASE_MS * 2 ** (fails - 1);
+        entry.evictedUntilMs.set(localPage, nowMs + backoffMs);
+      }
+    }
+    const pMeta = entry.pages[localPage];
+    const lod = pMeta?.lodLevel ?? 0;
+    this._recentTransfers.unshift({
+      label: entry.materialName,
+      pageIndex: localPage,
+      lodMin: lod,
+      lodMax: lod,
+      bytes: 0,
+      durationMs: Math.max(1, Math.round(elapsedMs)),
+      fromCache: false,
+      ok: false,
+    });
+    if (this._recentTransfers.length > MAX_RECENT_TRANSFERS) {
+      this._recentTransfers.length = MAX_RECENT_TRANSFERS;
+    }
   }
 
   private _handlePoolPageEvicted(pageKey: number): void {
@@ -969,6 +1042,9 @@ export class MznPageStreamer {
       }
     }
     entry.pendingInstallLocalPages.clear();
+    entry.evictedUntilMs.clear();
+    entry.pageFailureCounts.clear();
+    entry.failedLocalPages.clear();
 
     // Release any handles currently awaiting async feature pre-binding.
     for (const [, handle] of entry.bindingLocalPages) {

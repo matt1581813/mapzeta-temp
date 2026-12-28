@@ -34,5 +34,5 @@ fn footprintOccluded(rect: vec4f, closest: f32, wide: bool) -> bool {
 }
 
 fn fullyOccluded(rect: vec4f, closest: f32) -> bool {
-  return footprintOccluded(rect, closest, false);
+  return footprintOccluded(rect, closest, true);
 }

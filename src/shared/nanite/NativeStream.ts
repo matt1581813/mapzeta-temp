@@ -40,6 +40,8 @@ export interface FeatureTargetMatch {
   readonly localId: number;
   readonly localCount: number;
   readonly constantComponents: readonly number[];
+  /** Parallel to constantComponents when query.kind === 'all': exact constant localId per component. */
+  readonly constantComponentLocalIds?: readonly number[] | undefined;
   readonly constantGeometries: readonly number[];
   /** Parallel to constantGeometries when query.kind === 'all': exact constant localId per geometry. */
   readonly constantGeometryLocalIds?: readonly number[] | undefined;

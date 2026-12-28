@@ -1,6 +1,8 @@
 import type { WebGPUBackend } from '../../gpu/WebGPUBackend.js';
 import { encodePositionHighLow } from '../../gpu/coordinates/encodePositionHighLow.js';
 import type { FrameView } from '../../pipeline/contracts/FrameView.js';
+import type { SceneDepthSnapshot } from '../../pipeline/contracts/SceneDepth.js';
+import type { SharedHzbHistoryContext } from '../../pipeline/contracts/SceneGeometryWork.js';
 import type { TemporalGeometry } from '../temporalReconstruction/TemporalGeometry.js';
 import type { PickDraws } from '../picking/PickPass.js';
 import type { NormalizedModelStyleTarget } from '../../../shared/protocol/ModelStyleProtocol.js';
@@ -28,6 +30,7 @@ import {
   GRID_COUNTS_BYTES,
   MAX_DELTA_SECONDS,
   MAX_GPU_IMPACTS,
+  MAX_INDICES,
   MAX_LAUNCH_PREDICT_SECONDS,
   MAX_PIECES,
   MAX_SUB_STEPS,
@@ -89,6 +92,7 @@ export type {
  */
 export class FeatureFractureRuntime {
   private readonly _s: FractureRuntimeState;
+  private _opaqueRevision = 0;
 
   constructor(
     backend: WebGPUBackend,
@@ -101,6 +105,10 @@ export class FeatureFractureRuntime {
   /** Active physics backend preference (`'gpu'` full GPU Compute or `'wasm-rapier'` Rapier3D WASM). */
   get physicsMode(): FracturePhysicsBackendMode {
     return this._s.physicsMode;
+  }
+
+  get opaqueRevision(): number {
+    return this._opaqueRevision;
   }
 
   /** Switch active fracture physics backend between full GPU Compute and Rapier3D WASM. */
@@ -436,6 +444,9 @@ export class FeatureFractureRuntime {
   /** Update shared view/projection + temporal history uniforms once per frame before draw encoding. */
   prepareFrame(view: FrameView, hdrScale: number, temporal: TemporalGeometry | undefined): void {
     const s = this._s;
+    s.frameOpaqueCulled = false;
+    s.frameOpaquePostPending = false;
+    s.frameGlassCulled = false;
     const gpu = s.gpu;
     if (gpu === undefined || !hasActiveFractures(s)) {
       return;
@@ -846,22 +857,208 @@ export class FeatureFractureRuntime {
     }
   }
 
-  /** Draw all opaque fractured shards in a single draw call inside the main surface RenderPass. */
+  /**
+   * Phase C1 (Opaque Fracture Main): piece-level frustum + History HZB culling with index compaction.
+   * Uses previous frame matrix slot (`s.matCurrSlot`) against History HZB so even flying shards cull accurately.
+   */
+  encodeOcclusionMain(
+    encoder: GPUCommandEncoder,
+    view: FrameView,
+    depth: SceneDepthSnapshot,
+    sharedHzb: SharedHzbHistoryContext
+  ): boolean {
+    const s = this._s;
+    const gpu = s.gpu;
+    if (gpu === undefined || !this.hasOpaquePieces || s.pieceHighWater === 0) {
+      return false;
+    }
+    const useHistory = sharedHzb.historyValid;
+    const currMatSlot = s.pendingCommit?.nextMatCurrSlot ?? s.matCurrSlot;
+    const matSlot = useHistory ? s.matCurrSlot : currMatSlot;
+    const relVp = useHistory ? sharedHzb.prevRelativeViewProjection : view.relativeViewProjection;
+    const eye = useHistory ? sharedHzb.prevCameraWC : view.positionWC;
+    this._encodeCullPass(
+      encoder,
+      gpu,
+      sharedHzb.historyHzbView,
+      relVp,
+      eye,
+      depth.width,
+      depth.height,
+      matSlot,
+      0,
+      useHistory,
+      0
+    );
+    s.frameOpaqueCulled = true;
+    s.frameOpaquePostPending = useHistory;
+    return useHistory;
+  }
+
+  /** Phase C2 (Opaque Fracture Post Recovery): re-test History-occluded pieces against Current HZB (H1). */
+  encodeOcclusionPost(
+    encoder: GPUCommandEncoder,
+    view: FrameView,
+    depth: SceneDepthSnapshot,
+    currentHzbView: GPUTextureView
+  ): void {
+    const s = this._s;
+    const gpu = s.gpu;
+    if (gpu === undefined || !s.frameOpaquePostPending || !this.hasOpaquePieces || s.pieceHighWater === 0) {
+      return;
+    }
+    const currMatSlot = s.pendingCommit?.nextMatCurrSlot ?? s.matCurrSlot;
+    this._encodeCullPass(
+      encoder,
+      gpu,
+      currentHzbView,
+      view.relativeViewProjection,
+      view.positionWC,
+      depth.width,
+      depth.height,
+      currMatSlot,
+      1,
+      true,
+      5
+    );
+  }
+
+  /** Phase C3 (Glass Fracture): piece-level frustum + Final HZB (H2) culling & index compaction before OIT. */
+  encodeOcclusionGlass(
+    encoder: GPUCommandEncoder,
+    view: FrameView,
+    depth: SceneDepthSnapshot,
+    finalHzbView: GPUTextureView
+  ): void {
+    const s = this._s;
+    const gpu = s.gpu;
+    if (gpu === undefined || !this.hasGlassPieces || s.pieceHighWater === 0) {
+      return;
+    }
+    const currMatSlot = s.pendingCommit?.nextMatCurrSlot ?? s.matCurrSlot;
+    this._encodeCullPass(
+      encoder,
+      gpu,
+      finalHzbView,
+      view.relativeViewProjection,
+      view.positionWC,
+      depth.width,
+      depth.height,
+      currMatSlot,
+      2,
+      true,
+      10
+    );
+    s.frameGlassCulled = true;
+  }
+
+  private _encodeCullPass(
+    encoder: GPUCommandEncoder,
+    gpu: FractureGpuState,
+    pyramidView: GPUTextureView,
+    relVp: { readonly [i: number]: number },
+    eye: { readonly x: number; readonly y: number; readonly z: number },
+    depthWidth: number,
+    depthHeight: number,
+    matSlot: number,
+    passKind: 0 | 1 | 2,
+    historyValid: boolean,
+    argWordOffset: 0 | 5 | 10
+  ): void {
+    const s = this._s;
+    const f = s.cullUniformF32;
+    const u = s.cullUniformU32;
+    for (let i = 0; i < 16; i++) {
+      f[i] = relVp[i]!;
+    }
+    encodePositionHighLow(eye.x, eye.y, eye.z, s.tmpHigh, s.tmpLow);
+    f[16] = s.tmpHigh[0]!;
+    f[17] = s.tmpHigh[1]!;
+    f[18] = s.tmpHigh[2]!;
+    f[19] = 0;
+    f[20] = s.tmpLow[0]!;
+    f[21] = s.tmpLow[1]!;
+    f[22] = s.tmpLow[2]!;
+    f[23] = 0;
+    f[24] = 1 / Math.max(1, depthWidth);
+    f[25] = 1 / Math.max(1, depthHeight);
+    f[26] = 0;
+    f[27] = 0;
+    u[28] = matSlot >>> 0;
+    u[29] = s.pieceHighWater >>> 0;
+    u[30] = MAX_PIECES >>> 0;
+    u[31] = MAX_INDICES >>> 0;
+    u[32] = passKind >>> 0;
+    u[33] = historyValid ? 1 : 0;
+    u[34] = argWordOffset >>> 0;
+    u[35] = 0;
+    gpu.device.queue.writeBuffer(gpu.cullUniform.buffer, 0, s.cullUniformBuf);
+
+    // Reset target 20B indirect record to [indexCount=0, instanceCount=1, firstIndex=0, baseVertex=0, firstInstance=0].
+    encoder.copyBufferToBuffer(gpu.cullInitArgs.buffer, 0, gpu.cullIndirectArgs.buffer, argWordOffset * 4, 20);
+
+    const cache = passKind === 2 ? gpu.cullGlassBindGroups : gpu.cullOpaqueBindGroups;
+    let bg = cache.get(pyramidView);
+    if (bg === undefined) {
+      if (cache.size >= 4) {
+        cache.clear();
+      }
+      bg = gpu.device.createBindGroup({
+        label: passKind === 2 ? 'fracture cull glass bg' : 'fracture cull opaque bg',
+        layout: gpu.cullLayout,
+        entries: [
+          { binding: 0, resource: pyramidView },
+          { binding: 1, resource: { buffer: gpu.cullUniform.buffer } },
+          { binding: 2, resource: { buffer: gpu.pieceMats.buffer } },
+          { binding: 3, resource: { buffer: gpu.pieceMeta.buffer } },
+          { binding: 4, resource: { buffer: gpu.groupFrames.buffer } },
+          { binding: 5, resource: { buffer: gpu.pieceBoundsSpan.buffer } },
+          { binding: 6, resource: { buffer: passKind === 2 ? gpu.glassIndex.buffer : gpu.opaqueIndex.buffer } },
+          { binding: 7, resource: { buffer: gpu.compactedIndex.buffer } },
+          { binding: 8, resource: { buffer: gpu.cullIndirectArgs.buffer } },
+          { binding: 9, resource: { buffer: gpu.piecePhase.buffer } },
+        ],
+      });
+      cache.set(pyramidView, bg);
+    }
+
+    const pass = encoder.beginComputePass({
+      label: passKind === 0 ? 'fracture.cullMain' : passKind === 1 ? 'fracture.cullPost' : 'fracture.cullGlass',
+    });
+    pass.setPipeline(gpu.cullPipeline);
+    pass.setBindGroup(0, bg);
+    pass.dispatchWorkgroups(s.pieceHighWater, 1, 1);
+    pass.end();
+  }
+
+  /** Draw all opaque fractured shards in a single draw call inside the main/post surface RenderPass. */
   encodeOpaque(
     pass: GPURenderPassEncoder,
     colorFormat: GPUTextureFormat,
-    temporal: TemporalGeometry | undefined
+    temporal: TemporalGeometry | undefined,
+    phase: 'all' | 'main' | 'post' = 'all'
   ): void {
     const s = this._s;
     const gpu = s.gpu;
     if (gpu === undefined || !this.hasOpaquePieces) {
       return;
     }
+    if (phase === 'post' && !s.frameOpaquePostPending) {
+      return;
+    }
+    if (phase !== 'post' && this.hasOpaquePieces && s.sleepState !== 'sleeping') {
+      this._opaqueRevision++;
+    }
     pass.setPipeline(getFractureOpaquePipeline(gpu, colorFormat, temporal !== undefined));
     pass.setBindGroup(0, gpu.surfaceBindGroup);
     pass.setVertexBuffer(0, gpu.vertex.buffer);
-    pass.setIndexBuffer(gpu.opaqueIndex.buffer, 'uint32');
-    pass.drawIndexed(s.opaqueIndexCursor);
+    if (s.frameOpaqueCulled) {
+      pass.setIndexBuffer(gpu.compactedIndex.buffer, 'uint32');
+      pass.drawIndexedIndirect(gpu.cullIndirectArgs.buffer, phase === 'post' ? 20 : 0);
+    } else {
+      pass.setIndexBuffer(gpu.opaqueIndex.buffer, 'uint32');
+      pass.drawIndexed(s.opaqueIndexCursor);
+    }
   }
 
   /** Draw all translucent glass shards into the active NativeGlassOit collect pass (1 draw call). */
@@ -877,8 +1074,13 @@ export class FeatureFractureRuntime {
     pass.setBindGroup(2, gpu.emptyBindGroup);
     pass.setBindGroup(3, oitBindGroup);
     pass.setVertexBuffer(0, gpu.vertex.buffer);
-    pass.setIndexBuffer(gpu.glassIndex.buffer, 'uint32');
-    pass.drawIndexed(s.glassIndexCursor);
+    if (s.frameGlassCulled) {
+      pass.setIndexBuffer(gpu.compactedIndex.buffer, 'uint32');
+      pass.drawIndexedIndirect(gpu.cullIndirectArgs.buffer, 40);
+    } else {
+      pass.setIndexBuffer(gpu.glassIndex.buffer, 'uint32');
+      pass.drawIndexed(s.glassIndexCursor);
+    }
   }
 
   /** Rasterize all live opaque and glass shards into PickPass for exact shard selection and secondary fracture. */

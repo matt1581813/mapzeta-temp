@@ -488,3 +488,38 @@ for (const scenario of oracle.scenarios) {
     }
   });
 }
+
+it('preserves already-rendered deep descendants across skipped unloaded ancestors when a new edge tile enters', () => {
+  const f = fixture(2, 128);
+  // Allow refining unloaded level-1 intermediate tiles (skipped DEM pyramid).
+  f.provider.canRefine = (tile) => tile.level < 2 && (tile.level === 0 ? tile.state === TileLoadState.DONE : true);
+  for (const root of f.tree.roots) {
+    ready(root);
+  }
+  const root = f.tree.roots[0]!;
+  // Hide root[1] so only root[0] is in view.
+  f.hidden.add(f.tree.roots[1]!);
+  // Leave level-1 children unloaded (skipped), make all level-2 descendants under southwestChild ready,
+  // and initially keep southeastChild hidden.
+  const sw = root.southwestChild;
+  const se = root.southeastChild;
+  f.hidden.add(root.northwestChild);
+  f.hidden.add(root.northeastChild);
+  f.hidden.add(se);
+  for (const leaf of sw.children) {
+    ready(leaf);
+  }
+  step(f);
+  for (const leaf of sw.children) {
+    assert.ok(f.tree.rendered.includes(leaf), 'Level-2 leaves must render when ready');
+  }
+  assert.ok(!f.tree.rendered.includes(root), 'Root must not render once level-2 leaves are active');
+
+  // Pan so one unready level-2 sibling enters under unloaded southeastChild.
+  f.hidden.delete(se);
+  step(f);
+  assert.ok(!f.tree.rendered.includes(root), 'New unready edge tile must not collapse rendered level-2 view back to level-0 root');
+  for (const leaf of sw.children) {
+    assert.ok(f.tree.rendered.includes(leaf), 'Existing rendered level-2 leaves must remain visible during pan');
+  }
+});

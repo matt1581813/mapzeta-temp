@@ -26,6 +26,9 @@ export interface GltfPbrMaterialSpec {
   readonly metallicFactor: number;
   readonly normalScale: number;
   readonly doubleSided: boolean;
+  readonly alphaMode: 'OPAQUE' | 'MASK' | 'BLEND';
+  readonly alphaCutoff: number;
+  readonly transmissionFactor: number;
   readonly translucent: boolean;
   readonly albedo: GltfPbrTextureRef | undefined;
   readonly arm: GltfPbrTextureRef | undefined;
@@ -97,6 +100,7 @@ interface RawMaterial {
   readonly name?: string;
   readonly doubleSided?: boolean;
   readonly alphaMode?: string;
+  readonly alphaCutoff?: number;
   readonly pbrMetallicRoughness?: {
     readonly baseColorFactor?: readonly number[];
     readonly roughnessFactor?: number;
@@ -624,9 +628,12 @@ export function parseGltfPbrAsset(
     const bcf = pbr.baseColorFactor;
     const baseColorFactor: readonly [number, number, number, number] =
       bcf !== undefined && bcf.length >= 4 ? [bcf[0]!, bcf[1]!, bcf[2]!, bcf[3]!] : [1, 1, 1, 1];
-    const translucent =
-      raw.alphaMode === 'BLEND' ||
-      (raw.extensions?.KHR_materials_transmission?.transmissionFactor ?? 0) > 0.05;
+    const alphaMode: 'OPAQUE' | 'MASK' | 'BLEND' =
+      raw.alphaMode === 'BLEND' ? 'BLEND' : raw.alphaMode === 'MASK' ? 'MASK' : 'OPAQUE';
+    const alphaCutoff = Number.isFinite(raw.alphaCutoff) ? raw.alphaCutoff! : 0.5;
+    const rawTrans = raw.extensions?.KHR_materials_transmission?.transmissionFactor ?? 0;
+    const transmissionFactor = Number.isFinite(rawTrans) ? Math.max(0, Math.min(1, rawTrans)) : 0;
+    const translucent = alphaMode === 'BLEND' || transmissionFactor > 0.05;
     const rawNtc = raw.extensions?.MZ_texture_ntc ?? raw.extras?.ntc;
     const ntc: GltfPbrNtcRef | undefined =
       rawNtc?.uri !== undefined
@@ -646,6 +653,9 @@ export function parseGltfPbrAsset(
       metallicFactor: pbr.metallicFactor ?? 1.0,
       normalScale: raw.normalTexture?.scale ?? 1.0,
       doubleSided: raw.doubleSided === true,
+      alphaMode,
+      alphaCutoff,
+      transmissionFactor,
       translucent,
       albedo: resolveTextureRef(pbr.baseColorTexture?.index, json, images),
       arm: resolveTextureRef(
@@ -668,6 +678,9 @@ export function parseGltfPbrAsset(
       metallicFactor: 0.0,
       normalScale: 1.0,
       doubleSided: false,
+      alphaMode: 'OPAQUE',
+      alphaCutoff: 0.5,
+      transmissionFactor: 0,
       translucent: false,
       albedo: undefined,
       arm: undefined,

@@ -87,13 +87,21 @@ fn evalJpegBlockPbrColor(input: PbrFragInput) -> vec4f {
 
 @fragment
 fn fsPbrModelJpeg(input: PbrFragInput) -> @location(0) vec4f {
-  return evalJpegBlockPbrColor(input);
+  let color = evalJpegBlockPbrColor(input);
+  if ((drawU.materialMeta.x & PBR_FLAG_ALPHA_MASK) != 0u && color.a < drawU.anchorHigh.w) {
+    discard;
+  }
+  return vec4f(color.rgb, 1.0);
 }
 
 @fragment
 fn fsPbrModelJpegTemporal(input: PbrFragInput) -> PbrTemporalOutput {
+  let color = evalJpegBlockPbrColor(input);
+  if ((drawU.materialMeta.x & PBR_FLAG_ALPHA_MASK) != 0u && color.a < drawU.anchorHigh.w) {
+    discard;
+  }
   return pbrModelBuildTemporalOutput(
-    evalJpegBlockPbrColor(input),
+    vec4f(color.rgb, 1.0),
     input.clipPosition.z,
     input.currClip,
     input.prevClip,

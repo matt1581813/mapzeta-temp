@@ -79,11 +79,17 @@ interface ModelGpuTransformState {
   readonly localCount: number;
   readonly draws: readonly DrawGpuBinding[];
   readonly boundsBuffer: GPUBuffer;
+  readonly drawBoundsBuffer: GPUBuffer;
   readonly compFramesBuffer: GPUBuffer;
   readonly transformTableBuffer: GPUBuffer;
   manualBuffer: GPUBuffer;
   hasManualOverrides: boolean;
   boundsReduced: boolean;
+  boundsHasWritten: boolean;
+  boundsCurrBank: 0 | 1;
+  boundsPrevBank: -1 | 0 | 1;
+  frameCurrBank: 0 | 1;
+  framePrevBank: -1 | 0 | 1;
   writeParity: 0 | 1;
   hasWrittenOnce: boolean;
   needsCompute: boolean;
@@ -126,6 +132,11 @@ interface PendingGltfTransformCommit {
     readonly state: ModelGpuTransformState;
     readonly nextWriteParity: 0 | 1;
   }[];
+  readonly boundsCommits: readonly {
+    readonly state: ModelGpuTransformState;
+    readonly nextCurrBank: 0 | 1;
+    readonly nextPrevBank: -1 | 0 | 1;
+  }[];
   readonly statelessDispatchDelta: number;
   readonly statefulModelCommits: readonly PendingGltfStatefulModelCommit[];
   readonly statefulProgramCommit?: PendingStatefulProgramCommit<GPUBuffer> | undefined;
@@ -148,6 +159,7 @@ export class GltfFeatureTransformPass {
   private _initBoundsPipeline!: PipelineHandle<GPUComputePipeline>;
   private _reduceBoundsPipeline!: PipelineHandle<GPUComputePipeline>;
   private _computeTransformsPipeline!: PipelineHandle<GPUComputePipeline>;
+  private _initDrawBoundsPipeline!: PipelineHandle<GPUComputePipeline>;
   private _transformVerticesPipeline!: PipelineHandle<GPUComputePipeline>;
   private readonly _custom: CustomTransformProgramController<GPUBuffer, ModelGpuTransformState>;
   private readonly _explodeTracker = new ExplodeSnapshotTracker();
@@ -219,6 +231,27 @@ export class GltfFeatureTransformPass {
 
   hasModel(modelId: number): boolean {
     return this._models.has(modelId);
+  }
+
+  /** Return GPU-reduced double-buffered per-draw local AABB banks for OcclusionPass. */
+  getModelDynamicBounds(modelId: number):
+    | {
+        readonly buffer: GPUBuffer;
+        readonly currBank: 0 | 1;
+        readonly prevBank: -1 | 0 | 1;
+        readonly ready: boolean;
+      }
+    | undefined {
+    const state = this._models.get(modelId);
+    if (state === undefined) {
+      return undefined;
+    }
+    return {
+      buffer: state.drawBoundsBuffer,
+      currBank: state.frameCurrBank,
+      prevBank: state.framePrevBank,
+      ready: state.boundsHasWritten || state.frameCurrBank === 0,
+    };
   }
 
   get hasActiveCustomProgram(): boolean {
@@ -312,6 +345,7 @@ export class GltfFeatureTransformPass {
       { binding: 2, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
       { binding: 3, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
       { binding: 4, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
+      { binding: 5, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
     ]);
 
     const reducePl = await b.pipelineLayouts.getOrCreate([this._reduceLayout, empty, empty, empty]);
@@ -342,8 +376,8 @@ export class GltfFeatureTransformPass {
       source: await createShaderSource({
         id: 'gltfFeatureTransform.vertex',
         stage: 'compute',
-        entryPoints: ['transformGltfVertices'],
-        code: vertexTransformCode,
+        entryPoints: ['initGltfDrawBounds', 'transformGltfVertices'],
+        code: `${featureTransformMathCode}\n${vertexTransformCode}`,
       }),
     });
     this._modules.push(vertexMod);
@@ -365,6 +399,12 @@ export class GltfFeatureTransformPass {
       compute: { module: computeMod, entryPoint: 'computeFeatureTransforms' },
     });
     this._pipelines.push(this._computeTransformsPipeline);
+
+    this._initDrawBoundsPipeline = await b.pipelineCompiler.acquireCompute({
+      layout: vertexPl,
+      compute: { module: vertexMod, entryPoint: 'initGltfDrawBounds' },
+    });
+    this._pipelines.push(this._initDrawBoundsPipeline);
 
     this._transformVerticesPipeline = await b.pipelineCompiler.acquireCompute({
       layout: vertexPl,
@@ -488,6 +528,11 @@ export class GltfFeatureTransformPass {
       size: localCount * BOUNDS_WORDS_PER_FEATURE * 4,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
+    const drawBoundsBuffer = this._backend.createBufferResource({
+      label: `gltf draw dynamic bounds m${modelId}`,
+      size: Math.max(1, draws.length) * 16 * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
     const compFramesBuffer = this._backend.createBufferResource({
       label: `gltf comp frames m${modelId}`,
       size: Math.max(1, draws.length) * COMP_FRAME_FLOATS * 4,
@@ -509,11 +554,17 @@ export class GltfFeatureTransformPass {
       localCount,
       draws: drawBindings,
       boundsBuffer,
+      drawBoundsBuffer,
       compFramesBuffer,
       transformTableBuffer,
       manualBuffer,
       hasManualOverrides: false,
       boundsReduced: false,
+      boundsHasWritten: false,
+      boundsCurrBank: 0,
+      boundsPrevBank: -1,
+      frameCurrBank: 0,
+      framePrevBank: -1,
       writeParity: 0,
       hasWrittenOnce: false,
       needsCompute: true,
@@ -542,8 +593,8 @@ export class GltfFeatureTransformPass {
     }
     for (const db of state.draws) {
       db.draw.command.positions = db.dstPositions;
-      db.draw.command.indirect = undefined;
       if (db.draw.styledSubDraws !== undefined) {
+        db.draw.command.indirect = undefined;
         for (const sub of db.draw.styledSubDraws) {
           sub.command.positions = db.dstPositions;
           sub.command.indirect = undefined;
@@ -628,6 +679,7 @@ export class GltfFeatureTransformPass {
       }
     }
     this._backend.releaseBufferResource(state.boundsBuffer);
+    this._backend.releaseBufferResource(state.drawBoundsBuffer);
     this._backend.releaseBufferResource(state.compFramesBuffer);
     this._backend.releaseBufferResource(state.transformTableBuffer);
     this._backend.releaseBufferResource(state.manualBuffer);
@@ -788,9 +840,21 @@ export class GltfFeatureTransformPass {
 
     const reduceCommits: ModelGpuTransformState[] = [];
     const computeCommits: { state: ModelGpuTransformState; nextWriteParity: 0 | 1 }[] = [];
+    const boundsCommits: {
+      state: ModelGpuTransformState;
+      nextCurrBank: 0 | 1;
+      nextPrevBank: -1 | 0 | 1;
+    }[] = [];
     const statefulModelCommits: PendingGltfStatefulModelCommit[] = [];
     let statefulProgramCommit: PendingStatefulProgramCommit<GPUBuffer> | undefined;
     let statelessDispatchDelta = 0;
+
+    // Default stationary bank alignment: if a model does not transform vertices this frame,
+    // its previous-frame HZB bank matches its current committed bank with 0 compute dispatches.
+    for (const state of this._models.values()) {
+      state.frameCurrBank = state.boundsCurrBank;
+      state.framePrevBank = state.boundsHasWritten ? state.boundsCurrBank : -1;
+    }
 
     // 1. One-time GPU per-feature bounds/centroid reduction per newly active glTF model (unbounded, transactional).
     if (toReduce.length > 0) {
@@ -888,6 +952,7 @@ export class GltfFeatureTransformPass {
           ? {
               reduceCommits,
               computeCommits,
+              boundsCommits,
               statelessDispatchDelta: 0,
               statefulModelCommits,
               statefulProgramCommit,
@@ -1275,35 +1340,55 @@ export class GltfFeatureTransformPass {
       };
     }
 
-    // 3. Transform glTF vertex positions on GPU only for models whose current matrix updated (skip pure 'repair').
+    // 3. Transform glTF vertex positions & reduce double-buffered per-draw local AABBs on GPU (skip pure 'repair').
     const drawJobs = this._scratchDrawJobs;
     drawJobs.length = 0;
-    for (let i = 0; i < toCompute.length; i++) {
-      const state = toCompute[i]!;
+    const initModels: { state: ModelGpuTransformState; writeBank: 0 | 1 }[] = [];
+    const registerUpdatedModel = (state: ModelGpuTransformState): void => {
+      const writeBank: 0 | 1 = state.boundsHasWritten ? ((state.boundsCurrBank ^ 1) as 0 | 1) : 0;
+      const prevBank: -1 | 0 | 1 = state.boundsHasWritten ? state.boundsCurrBank : -1;
+      state.frameCurrBank = writeBank;
+      state.framePrevBank = prevBank;
+      initModels.push({ state, writeBank });
+      boundsCommits.push({ state, nextCurrBank: writeBank, nextPrevBank: prevBank });
       for (let d = 0; d < state.draws.length; d++) {
         drawJobs.push({ state, db: state.draws[d]! });
       }
+    };
+    for (let i = 0; i < toCompute.length; i++) {
+      registerUpdatedModel(toCompute[i]!);
     }
     for (let j = 0; j < statefulJobs.length; j++) {
       const job = statefulJobs[j]!;
       if (job.op === 'init' || job.op === 'step') {
-        for (let d = 0; d < job.state.draws.length; d++) {
-          drawJobs.push({ state: job.state, db: job.state.draws[d]! });
-        }
+        registerUpdatedModel(job.state);
       }
     }
     if (drawJobs.length > 0) {
-      this._ensureVertexUniformCapacity(drawJobs.length);
+      const totalVtxSlices = initModels.length + drawJobs.length;
+      this._ensureVertexUniformCapacity(totalVtxSlices);
+      for (let m = 0; m < initModels.length; m++) {
+        const { state, writeBank } = initModels[m]!;
+        const w = m * strideWords;
+        this._vertexUniformWords[w] = state.draws.length >>> 0;
+        this._vertexUniformWords[w + 1] = state.localCount >>> 0;
+        this._vertexUniformWords[w + 2] = 0;
+        this._vertexUniformWords[w + 3] = 0;
+        this._vertexUniformWords[w + 4] = 0;
+        this._vertexUniformWords[w + 5] = 0;
+        this._vertexUniformWords[w + 6] = writeBank >>> 0;
+        this._vertexUniformWords[w + 7] = 0;
+      }
       for (let i = 0; i < drawJobs.length; i++) {
         const { state, db } = drawJobs[i]!;
-        const w = i * strideWords;
+        const w = (initModels.length + i) * strideWords;
         this._vertexUniformWords[w] = db.draw.geometry.vertexCount >>> 0;
         this._vertexUniformWords[w + 1] = state.localCount >>> 0;
         this._vertexUniformWords[w + 2] = db.drawIndex >>> 0;
         this._vertexUniformWords[w + 3] = db.hasVertexLocalIds ? 1 : 0;
         this._vertexUniformWords[w + 4] = db.constLocalId >>> 0;
         this._vertexUniformWords[w + 5] = 0; // matBase = 0 in transformTableBuffer
-        this._vertexUniformWords[w + 6] = 0;
+        this._vertexUniformWords[w + 6] = state.frameCurrBank >>> 0;
         this._vertexUniformWords[w + 7] = 0;
       }
       device.queue.writeBuffer(
@@ -1311,13 +1396,10 @@ export class GltfFeatureTransformPass {
         0,
         this._vertexUniformWords,
         0,
-        drawJobs.length * strideWords
+        totalVtxSlices * strideWords
       );
 
-      const vtxPass = encoder.beginComputePass({ label: 'gltf.featureVertexTransform' });
-      vtxPass.setPipeline(this._transformVerticesPipeline.pipeline!);
-      for (let i = 0; i < drawJobs.length; i++) {
-        const { state, db } = drawJobs[i]!;
+      const getDrawVertexBindGroup = (state: ModelGpuTransformState, db: DrawGpuBinding): GPUBindGroup => {
         if (db.vertexBindGroup === undefined || db.cachedVertexUniformBuffer !== this._vertexUniformBuffer) {
           db.vertexBindGroup = device.createBindGroup({
             layout: this._vertexLayout.layout,
@@ -1327,11 +1409,27 @@ export class GltfFeatureTransformPass {
               { binding: 2, resource: { buffer: db.vertexLocalIdsBuffer ?? this._dummyU32Buffer } },
               { binding: 3, resource: { buffer: state.transformTableBuffer } },
               { binding: 4, resource: { buffer: db.dstPositions } },
+              { binding: 5, resource: { buffer: state.drawBoundsBuffer } },
             ],
           });
           db.cachedVertexUniformBuffer = this._vertexUniformBuffer;
         }
-        vtxPass.setBindGroup(0, db.vertexBindGroup, [i * UNIFORM_STRIDE]);
+        return db.vertexBindGroup;
+      };
+
+      const vtxPass = encoder.beginComputePass({ label: 'gltf.featureVertexTransform' });
+      vtxPass.setPipeline(this._initDrawBoundsPipeline.pipeline!);
+      for (let m = 0; m < initModels.length; m++) {
+        const { state } = initModels[m]!;
+        if (state.draws.length > 0) {
+          vtxPass.setBindGroup(0, getDrawVertexBindGroup(state, state.draws[0]!), [m * UNIFORM_STRIDE]);
+          vtxPass.dispatchWorkgroups(Math.ceil(state.draws.length / 64), 1, 1);
+        }
+      }
+      vtxPass.setPipeline(this._transformVerticesPipeline.pipeline!);
+      for (let i = 0; i < drawJobs.length; i++) {
+        const { state, db } = drawJobs[i]!;
+        vtxPass.setBindGroup(0, getDrawVertexBindGroup(state, db), [(initModels.length + i) * UNIFORM_STRIDE]);
         const vc = db.draw.geometry.vertexCount;
         if (vc > 0) {
           vtxPass.dispatchWorkgroups(Math.ceil(vc / 64), 1, 1);
@@ -1344,6 +1442,7 @@ export class GltfFeatureTransformPass {
     this._pendingCommit = {
       reduceCommits,
       computeCommits,
+      boundsCommits,
       statelessDispatchDelta,
       statefulModelCommits,
       statefulProgramCommit,
@@ -1369,6 +1468,12 @@ export class GltfFeatureTransformPass {
         c.state.writeParity = c.nextWriteParity;
         c.state.hasWrittenOnce = true;
         c.state.needsCompute = false;
+      }
+      for (let i = 0; i < commit.boundsCommits.length; i++) {
+        const b = commit.boundsCommits[i]!;
+        b.state.boundsHasWritten = true;
+        b.state.boundsCurrBank = b.nextCurrBank;
+        b.state.boundsPrevBank = b.nextPrevBank;
       }
       for (let i = 0; i < commit.statefulModelCommits.length; i++) {
         const s = commit.statefulModelCommits[i]!;

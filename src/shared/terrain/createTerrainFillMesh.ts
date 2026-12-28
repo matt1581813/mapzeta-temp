@@ -13,6 +13,7 @@ import { createTerrainGridEdges } from './createTerrainGridEdges.js';
 import type {
   TerrainFillInput,
   TerrainFillSource,
+  TerrainIndexArray,
   TerrainMeshData,
   TerrainMeshSource,
   TerrainTileRegion,
@@ -144,7 +145,7 @@ function _missingCorner(
 /**
  * @private Select a native edge list explicitly; their order determines both interpolation and fan topology.
  */
-function _indices(mesh: TerrainMeshSource, edge: Edge): Uint16Array<ArrayBuffer> {
+function _indices(mesh: TerrainMeshSource, edge: Edge): TerrainIndexArray {
   switch (edge) {
     case 'west':
       return mesh.edges.west;

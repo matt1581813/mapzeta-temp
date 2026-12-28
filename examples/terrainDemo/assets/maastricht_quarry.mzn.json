@@ -1,0 +1,59 @@
+{
+  "format": "mzn-v1",
+  "version": 1,
+  "coordinateSystem": {
+    "upAxis": "Z",
+    "units": "meters",
+    "boundsMin": [
+      -192.29930114746094,
+      -299.5287780761719,
+      -32.042545318603516
+    ],
+    "boundsMax": [
+      194.82769775390625,
+      311.5722351074219,
+      50.7154541015625
+    ]
+  },
+  "streaming": {
+    "pageBudgetBytes": 107088,
+    "maxGpuChunksPerPage": 64,
+    "packMode": "discrete",
+    "codec": "raw"
+  },
+  "root": {
+    "uri": "maastricht_quarry.root.bin",
+    "byteLength": 116128,
+    "crc32": 1295670533
+  },
+  "packs": [],
+  "materials": [
+    {
+      "name": "maastricht_quarry_rock",
+      "baseColorFactor": [
+        0.62,
+        0.58,
+        0.48,
+        1
+      ],
+      "roughnessFactor": 0.88,
+      "metallicFactor": 0,
+      "alphaMode": "OPAQUE",
+      "alphaCutoff": 0.5,
+      "doubleSided": true,
+      "texCoord": 0,
+      "albedoTexCoord": 0,
+      "armTexCoord": 0,
+      "normalTexCoord": 0
+    }
+  ],
+  "summary": {
+    "meshCount": 1,
+    "instanceCount": 1,
+    "totalPages": 1,
+    "totalClusters": 63,
+    "sourceTriangles": 7968,
+    "rootTriangles": 7968,
+    "maxUvSets": 0
+  }
+}

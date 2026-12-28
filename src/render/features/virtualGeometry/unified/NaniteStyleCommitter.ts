@@ -202,9 +202,10 @@ function _reconcileTileTransformPass(
       }
     }
 
+    const catGeomSet = new Set<number>([...cat.constantGeometries, ...cat.pagedGeometries]);
     const neededExtraComps = new Set<number>();
-    for (const compIndices of tile.compsByGeom.values()) {
-      if (compIndices.length <= 1) {
+    for (const [geom, compIndices] of tile.compsByGeom) {
+      if (!catGeomSet.has(geom) || compIndices.length <= 1) {
         continue;
       }
       const repBinding = tile.compByIndex.get(compIndices[0]!);
@@ -287,12 +288,13 @@ function _reconcileTileTransformPass(
           });
         }
       }
+      const geomComponents = tile.reg.components.filter((c) => catGeomSet.has(c.geometry));
       transformPass.ensureTile({
         modelId: tile.reg.modelId,
         localCount: totalTransformSlots,
         headerWordOffset: headerWord,
         transformTableWordOffset: tableWord,
-        components: tile.reg.components.map((c) => ({
+        components: (geomComponents.length > 0 ? geomComponents : tile.reg.components).map((c) => ({
           component: c.component,
           modelMatrix: c.modelMatrix,
           materialClass: c.baseBlend ? FEATURE_MATERIAL_TRANSLUCENT : FEATURE_MATERIAL_OPAQUE,
@@ -672,12 +674,18 @@ function _reconcileDirtyComponents(
 
   const tileVis = tile.reg.isVisible();
   const hasTileTransform = tile.transformActive && tile.transformTableWordOffset !== 0;
+  const catGeomSet =
+    hasTileTransform && tile.allCatalog !== null && tile.allCatalog !== undefined
+      ? new Set<number>([...tile.allCatalog.constantGeometries, ...tile.allCatalog.pagedGeometries])
+      : undefined;
 
   for (const compIdx of effectiveDirty) {
     const binding = tile.compByIndex.get(compIdx);
     if (binding === undefined) {
       continue;
     }
+    const hasCompTransform =
+      hasTileTransform && (catGeomSet === undefined || catGeomSet.has(binding.geometry));
     const compPatch = tile.componentPatches.get(compIdx);
     const scopedMap = compScopedByComp.get(compIdx);
 
@@ -745,7 +753,8 @@ function _reconcileDirtyComponents(
     const hasFeatureOverride = effectiveFeatures.size > 0;
 
     let state = tile.compGpu.get(compIdx);
-    if (!hasInstOverride && !hasFeatureOverride && !hasTileTransform) {
+    if (!hasInstOverride && !hasFeatureOverride && !hasCompTransform) {
+      tile.reg.onComponentStyleOverrideChanged?.(compIdx, false);
       if (state !== undefined) {
         if (state.needsGlass) {
           host.adjustDynamicGlassCount(-1);
@@ -754,6 +763,7 @@ function _reconcileDirtyComponents(
           outlineDirty = true;
         }
         const baseVis = binding.baseVisible !== false;
+        const hlodVis = tile.reg.isComponentHlodVisible?.(compIdx) ?? true;
         if (
           state.effectiveVisible !== baseVis ||
           state.lastBlend !== binding.baseBlend ||
@@ -770,7 +780,7 @@ function _reconcileDirtyComponents(
         tile.compGpu.delete(compIdx);
         const handle = binding.getActiveInstance();
         if (handle !== undefined) {
-          host.scene.setInstanceVisible(handle, tileVis && baseVis);
+          host.scene.setInstanceVisible(handle, tileVis && baseVis && hlodVis);
           host.scene.setInstanceStyleState(handle, {
             blend: binding.baseBlend,
             alphaZero: !(binding.baseAlpha > 0),
@@ -788,6 +798,8 @@ function _reconcileDirtyComponents(
       }
       continue;
     }
+
+    tile.reg.onComponentStyleOverrideChanged?.(compIdx, true);
 
     if (state === undefined) {
       state = {
@@ -918,7 +930,7 @@ function _reconcileDirtyComponents(
     } else {
       releaseOwnFeatureMap(host.pool, state);
       state.usesOwnMap = false;
-      if (hasTileTransform) {
+      if (hasCompTransform) {
         if (virtualPlacement !== undefined) {
           host.pool.updateFeatureHeader(
             virtualPlacement.headerWordOffset,
@@ -982,9 +994,9 @@ function _reconcileDirtyComponents(
     const prevNeedsGlass = state.needsGlass;
     const nextNeedsGlass = tileVis && effectiveVisible && (instBlend || mixedTranslucent);
 
-    const hasTileExplode = hasTileTransform && liveWantsExplode;
+    const hasTileExplode = hasCompTransform && liveWantsExplode;
     const hasTileDynNodeBounds =
-      hasTileTransform && extraPlacement === undefined && tile.precomputedBounds?.hasNodeRefit === true;
+      hasCompTransform && extraPlacement === undefined && tile.precomputedBounds?.hasNodeRefit === true;
     const isPureGlassOnlyChange =
       binding.baseBlend &&
       instBlend &&
@@ -992,7 +1004,7 @@ function _reconcileDirtyComponents(
       !mixedTranslucent &&
       !state.lastMixed &&
       state.lastAlphaZero === instAlphaZero &&
-      !hasTileTransform &&
+      !hasCompTransform &&
       !state.lastHasFeatureTransform &&
       !hasTileExplode &&
       !state.lastHasExplodeTransform &&
@@ -1009,7 +1021,7 @@ function _reconcileDirtyComponents(
       state.lastMixed !== mixedTranslucent ||
       anyFeatureHiddenOrZero ||
       hasFeatureOverride !== state.lastHasFeatureStyle ||
-      hasTileTransform !== state.lastHasFeatureTransform ||
+      hasCompTransform !== state.lastHasFeatureTransform ||
       hasTileExplode !== state.lastHasExplodeTransform ||
       hasTileDynNodeBounds !== state.lastHasDynNodeBounds ||
       hasFeatureOverride
@@ -1027,7 +1039,7 @@ function _reconcileDirtyComponents(
     state.lastMixed = mixedTranslucent;
     state.lastHasInstStyle = hasInstOverride;
     state.lastHasFeatureStyle = hasFeatureOverride;
-    state.lastHasFeatureTransform = hasTileTransform;
+    state.lastHasFeatureTransform = hasCompTransform;
     state.lastHasExplodeTransform = hasTileExplode;
     state.lastHasDynNodeBounds = hasTileDynNodeBounds;
     state.lastMapWordOffset = headerWordOffset;
@@ -1041,7 +1053,8 @@ function _reconcileDirtyComponents(
 
     const handle = binding.getActiveInstance();
     if (handle !== undefined) {
-      host.scene.setInstanceVisible(handle, tileVis && effectiveVisible);
+      const hlodVis = tile.reg.isComponentHlodVisible?.(compIdx) ?? true;
+      host.scene.setInstanceVisible(handle, tileVis && effectiveVisible && hlodVis);
       host.scene.setInstanceStyleState(handle, {
         blend: instBlend,
         alphaZero: instAlphaZero,
@@ -1049,7 +1062,7 @@ function _reconcileDirtyComponents(
         hasInstanceStyle: hasInstOverride,
         instStyleWordOffset: state.instStyleWordOffset,
         hasFeatureStyle: hasFeatureOverride,
-        hasFeatureTransform: hasTileTransform,
+        hasFeatureTransform: hasCompTransform,
         hasExplodeTransform: hasTileExplode,
         hasDynNodeBounds: hasTileDynNodeBounds,
         featureMapWordOffset: headerWordOffset,

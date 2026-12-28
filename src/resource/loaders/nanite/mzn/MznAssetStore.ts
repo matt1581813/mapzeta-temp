@@ -16,6 +16,15 @@
 import type { BlobCacheBinding } from '../../../cache/ResourceBlobCache.js';
 import type { ModelCacheIdentity } from '../../../cache/IndexedBlobStore.js';
 import type { BlobCacheTicket } from '../../../../shared/data/CacheData.js';
+import { ResourceRequestError } from '../../../../shared/data/ResourceRequest.js';
+import {
+  DEFAULT_TRANSIENT_RETRY_ATTEMPTS,
+  isAbortError,
+  isPermanentHttpFailure,
+  isTransientHttpStatus,
+  sleepWithAbort,
+  transientRetryDelayMs,
+} from '../../../../shared/data/RequestRetryPolicy.js';
 import {
   MZN_PACK_INLINE_ROOT,
   MZDR_CLUSTER_META_FULL_LEAF,
@@ -28,6 +37,7 @@ import {
 } from '../../../../shared/nanite/MznFormat.js';
 import type {
   MznCloseAssetResult,
+  MznFailedPage,
   MznFetchPagesResult,
   MznOpenAssetResult,
   MznStreamRequest,
@@ -324,6 +334,43 @@ export class MznAssetStore {
     return bytes;
   }
 
+  private async _fetchWithTransientRetry(
+    url: string,
+    init: RequestInit,
+    signal: AbortSignal
+  ): Promise<Response> {
+    for (let attempt = 0; ; attempt++) {
+      signal.throwIfAborted();
+      try {
+        const resp = await fetch(url, { ...init, signal });
+        if (resp.ok) {
+          return resp;
+        }
+        if (
+          attempt >= DEFAULT_TRANSIENT_RETRY_ATTEMPTS ||
+          signal.aborted ||
+          !isTransientHttpStatus(resp.status)
+        ) {
+          await resp.body?.cancel().catch(() => undefined);
+          throw new ResourceRequestError(resp.status);
+        }
+        await resp.body?.cancel().catch(() => undefined);
+      } catch (error) {
+        if (
+          error instanceof ResourceRequestError ||
+          attempt >= DEFAULT_TRANSIENT_RETRY_ATTEMPTS ||
+          signal.aborted ||
+          isAbortError(error)
+        ) {
+          throw error;
+        }
+      }
+      if (!(await sleepWithAbort(transientRetryDelayMs(attempt), signal))) {
+        signal.throwIfAborted();
+      }
+    }
+  }
+
   private async _fetchSpanBytes(
     url: string,
     packLen: number,
@@ -334,10 +381,7 @@ export class MznAssetStore {
   ): Promise<Uint8Array<ArrayBuffer>> {
     const expectedSpanBytes = endByte - startByte + 1;
     if (isWholeFile) {
-      const resp = await fetch(url, { signal });
-      if (!resp.ok) {
-        throw new Error(`MZN discrete pack fetch failed (${resp.status}): ${url}`);
-      }
+      const resp = await this._fetchWithTransientRetry(url, {}, signal);
       const ab = await resp.arrayBuffer();
       if (ab.byteLength !== expectedSpanBytes) {
         throw new RangeError(
@@ -347,7 +391,7 @@ export class MznAssetStore {
       return new Uint8Array(ab);
     }
     const rangeHeader = `bytes=${startByte}-${endByte}`;
-    const resp = await fetch(url, { headers: { Range: rangeHeader }, signal });
+    const resp = await this._fetchWithTransientRetry(url, { headers: { Range: rangeHeader } }, signal);
     if (resp.status === 206) {
       const cr = resp.headers.get('content-range');
       if (cr !== null) {
@@ -376,7 +420,7 @@ export class MznAssetStore {
       }
       return new Uint8Array(ab.slice(startByte, endByte + 1));
     }
-    throw new Error(`MZN Range fetch failed (${resp.status}): ${url}`);
+    throw new ResourceRequestError(resp.status);
   }
 
   async execute(
@@ -568,10 +612,7 @@ export class MznAssetStore {
     signal: AbortSignal
   ): Promise<MznOpenAssetResult> {
     signal.throwIfAborted();
-    const manifestResp = await fetch(request.manifestUrl, { signal });
-    if (!manifestResp.ok) {
-      throw new Error(`Failed to fetch MZN manifest (${manifestResp.status}): ${request.manifestUrl}`);
-    }
+    const manifestResp = await this._fetchWithTransientRetry(request.manifestUrl, {}, signal);
     const manifestText = await manifestResp.text();
     signal.throwIfAborted();
     const manifest = readMznManifest(JSON.parse(manifestText));
@@ -611,10 +652,7 @@ export class MznAssetStore {
 
     let deferredRootWrite: Omit<DeferredCacheWrite, 'assetId'> | undefined;
     if (rootBuffer === undefined) {
-      const rootResp = await fetch(rootUrl, { signal });
-      if (!rootResp.ok) {
-        throw new Error(`Failed to fetch MZN root.bin (${rootResp.status}): ${rootUrl}`);
-      }
+      const rootResp = await this._fetchWithTransientRetry(rootUrl, {}, signal);
       rootBuffer = await rootResp.arrayBuffer();
       signal.throwIfAborted();
       if (
@@ -870,6 +908,10 @@ export class MznAssetStore {
         decodeGroupPromises.push(this._decodePool.decodeBatch(cacheHitInputs, signal));
       }
 
+      const failedPages: MznFailedPage[] = [];
+      let firstSpanError: unknown;
+      let hasSpanError = false;
+
       // 2. Coalesce ONLY cache misses within the same pack (gap <= 16 KiB, span <= coalesceTarget).
       if (misses.length > 0) {
         misses.sort((a, b) =>
@@ -912,8 +954,9 @@ export class MznAssetStore {
         }
 
         // 3. Execute HTTP fetches (strict 206 guard) and pipeline each arriving span straight into the decode pool.
-        await Promise.all(
-          spans.map(async (span) => {
+        // Isolate per-span errors so one missing/404 pack never discards sibling healthy pages in the same batch.
+        const spanResults = await Promise.allSettled(
+          spans.map(async (span): Promise<MznPrepackedPage[]> => {
             signal.throwIfAborted();
             const url = asset.packUrls[span.packIndex]!;
             const packLen = asset.packByteLengths[span.packIndex] ?? 0;
@@ -990,9 +1033,29 @@ export class MznAssetStore {
                 verifyCrc: false,
               };
             }
-            decodeGroupPromises.push(this._decodePool.decodeBatch(spanDecodeInputs, signal));
+            return this._decodePool.decodeBatch(spanDecodeInputs, signal);
           })
         );
+        signal.throwIfAborted();
+
+        for (let i = 0; i < spanResults.length; i++) {
+          const outcome = spanResults[i]!;
+          if (outcome.status === 'fulfilled') {
+            decodeGroupPromises.push(Promise.resolve(outcome.value));
+          } else {
+            if (isAbortError(outcome.reason)) {
+              throw outcome.reason;
+            }
+            if (!hasSpanError) {
+              hasSpanError = true;
+              firstSpanError = outcome.reason;
+            }
+            const permanent = isPermanentHttpFailure(outcome.reason);
+            for (const item of spans[i]!.items) {
+              failedPages.push({ globalPageId: item.entry.globalPageId, permanent });
+            }
+          }
+        }
       }
 
       const decodedGroups = await Promise.all(decodeGroupPromises);
@@ -1002,10 +1065,14 @@ export class MznAssetStore {
           pages.push(grp[i]!);
         }
       }
+      if (pages.length === 0 && hasSpanError) {
+        throw firstSpanError;
+      }
       return {
         action: 'fetchPages',
         assetId: asset.assetId,
         pages,
+        ...(failedPages.length > 0 ? { failedPages } : {}),
         networkBytes,
         cacheHitBytes,
         httpRequests,

@@ -20,6 +20,8 @@ import gpuShatterCommonCode from './shaders/gpuShatterCommon.wgsl';
 import computeCode from './shaders/gpuShatterCompute.wgsl';
 import renderCode from './shaders/gpuShatterRender.wgsl';
 import streamlineCode from './shaders/gpuVortexStreamlines.wgsl';
+import fullyOccludedCode from '../occlusion/shaders/fullyOccluded.wgsl';
+import visibilityCode from './shaders/gpuShatterVisibility.wgsl';
 
 const STAGE_VERTEX = 1;
 const STAGE_FRAGMENT = 2;
@@ -39,6 +41,7 @@ const INDIRECT_ARGS_BYTES = 32;
 const TEMPLATE_VERT_FLOATS = 8;
 const STEP_PARAMS_BYTES = 32;
 const RENDER_FRAME_BYTES = 176;
+const VIS_FRAME_BYTES = 512;
 const READBACK_INTERVAL_FRAMES = 10;
 
 export interface GpuShatterStats {
@@ -94,6 +97,7 @@ const SHATTER_WIND_CONSUMER_ID = 'GpuShatterPass';
 interface GpuShatterResources {
   readonly device: GPUDevice;
   readonly computeLayout: GPUBindGroupLayout;
+  readonly visibilityLayout: GPUBindGroupLayout;
   readonly renderLayout: GPUBindGroupLayout;
   readonly streamlineLayout: GPUBindGroupLayout;
   readonly emptyLayout: GPUBindGroupLayout;
@@ -101,6 +105,7 @@ interface GpuShatterResources {
   readonly emptyBindGroup: GPUBindGroup;
   readonly spawnPipeline: GPUComputePipeline;
   readonly stepPipeline: GPUComputePipeline;
+  readonly visibilityPipeline: GPUComputePipeline;
   windStepPipeline: GPUComputePipeline | undefined;
   windStepLayout: GPUBindGroupLayout | undefined;
   readonly renderVertModule: GPUShaderModule;
@@ -116,8 +121,10 @@ interface GpuShatterResources {
   readonly templateVerts: ManagedBufferBacking;
   readonly stepParams: ManagedBufferBacking;
   readonly renderFrame: ManagedBufferBacking;
+  readonly visFrame: ManagedBufferBacking;
   readonly materialTable: ManagedBufferBacking;
   readonly renderBindGroup: GPUBindGroup;
+  readonly visBindGroups: Map<GPUTextureView, GPUBindGroup>;
   readonly readbacks: [GpuShatterReadbackSlot, GpuShatterReadbackSlot];
   computeBindGroup: GPUBindGroup | undefined;
   streamlineBindGroup: GPUBindGroup | undefined;
@@ -293,6 +300,9 @@ export class GpuShatterPass {
   private _destroyed = false;
   private _hasSession = false;
   private _needsClear = false;
+  private _clearEncodedThisFrame = false;
+  private _hasSteppedOnce = false;
+  private _hadSpawnThisFrame = false;
   private _generation = 1;
   private _frameSerial = 1;
   private _framesSinceReadback = 0;
@@ -307,6 +317,8 @@ export class GpuShatterPass {
   private readonly _stepParamsF32 = new Float32Array(STEP_PARAMS_BYTES / 4);
   private readonly _stepParamsU32 = new Uint32Array(this._stepParamsF32.buffer);
   private readonly _renderFrameF32 = new Float32Array(RENDER_FRAME_BYTES / 4);
+  private readonly _visFrameF32 = new Float32Array(VIS_FRAME_BYTES / 4);
+  private readonly _visFrameU32 = new Uint32Array(this._visFrameF32.buffer);
   private readonly _tmpHigh: [number, number, number] = [0, 0, 0];
   private readonly _tmpLow: [number, number, number] = [0, 0, 0];
   private readonly _tmpAnchorHigh: [number, number, number] = [0, 0, 0];
@@ -400,13 +412,33 @@ export class GpuShatterPass {
     this._fallbackAccumulator = 0;
     this._framesSinceReadback = 0;
     this._hasSession = false;
+    this._hasSteppedOnce = false;
+    this._hadSpawnThisFrame = false;
     if (this._gpu !== undefined) {
       this._gpu.computeBindGroup = undefined;
       this._gpu.streamlineBindGroup = undefined;
       this._gpu.cachedUniformBuffer = undefined;
       this._gpu.cachedUniformSize = 0;
       this._needsClear = true;
+      this._clearEncodedThisFrame = false;
     }
+  }
+
+  /**
+   * P1-6: Execute pending clear strictly BEFORE `NaniteFeatureTransformPass` emits same-frame spawn events
+   * so resetting a shatter session never wipes newly written spawnQueue entries.
+   */
+  encodePendingReset(encoder: GPUCommandEncoder): void {
+    const gpu = this._gpu;
+    if (gpu === undefined || this._destroyed || !this._needsClear || this._clearEncodedThisFrame) {
+      return;
+    }
+    this._clearEncodedThisFrame = true;
+    encoder.clearBuffer(gpu.spawnQueue.resource.resource!, 0, 4);
+    encoder.clearBuffer(gpu.poolHeader.resource.resource!, 0, POOL_HEADER_BYTES);
+    encoder.clearBuffer(gpu.indirectArgs.resource.resource!, 4, 4);
+    encoder.clearBuffer(gpu.indirectArgs.resource.resource!, 20, 4);
+    encoder.clearBuffer(gpu.shards.resource.resource!);
   }
 
   /** Upload camera High/Low matrices and Float64 ENU anchor frame for the upcoming OIT glass & streamline render pass. */
@@ -493,27 +525,22 @@ export class GpuShatterPass {
 
   /**
    * Consume newly emitted shatter events from `NaniteFeatureTransformPass` and advance all active shards
-   * in the same GPU command encoder (zero CPU round-trip).
+   * in the same GPU command encoder (zero CPU round-trip). Skips compute passes when idle/settled.
    */
   encodeCompute(encoder: GPUCommandEncoder, simFrame: GpuShatterSimFrame | undefined): void {
     const gpu = this._gpu;
     if (gpu === undefined || this._destroyed) {
       return;
     }
-    if (this._needsClear) {
-      this._needsClear = false;
-      encoder.clearBuffer(gpu.spawnQueue.resource.resource!, 0, 4);
-      encoder.clearBuffer(gpu.poolHeader.resource.resource!, 0, POOL_HEADER_BYTES);
-      encoder.clearBuffer(gpu.indirectArgs.resource.resource!, 4, 4);
-      encoder.clearBuffer(gpu.indirectArgs.resource.resource!, 20, 4);
-      encoder.clearBuffer(gpu.shards.resource.resource!);
-      if (!this._hasSession) {
-        return;
-      }
+    this._hadSpawnThisFrame = false;
+    if (this._needsClear && !this._clearEncodedThisFrame) {
+      this.encodePendingReset(encoder);
+    }
+    if (!this._hasSession) {
+      return;
     }
 
     if (
-      !this._hasSession ||
       simFrame === undefined ||
       simFrame.uniformByteLength < MASS_DESTRUCTION_UNIFORM_BYTES
     ) {
@@ -610,9 +637,24 @@ export class GpuShatterPass {
     this._stepParamsU32[7] = 0; // normal mode
     gpu.device.queue.writeBuffer(gpu.stepParams.resource.resource!, 0, this._stepParamsF32);
 
-    // Zero per-frame active/airborne counters and indirect instanceCount strictly on the command timeline.
+    const needSpawn = simFrame.didStepThisFrame;
+    this._hadSpawnThisFrame = needSpawn;
+    const needStep =
+      needSpawn ||
+      subSteps > 0 ||
+      this._airborneShards > 0 ||
+      this._graceFramesAfterSpawn > 0 ||
+      !this._hasSteppedOnce ||
+      (!simFrame.paused && !simFrame.sleeping);
+    if (!needStep) {
+      // Zero-dispatch idle/sleeping fast path: settled shards keep their GPU state untouched;
+      // Phase C3 visibility cull still culls settled shards against Final HZB (H2) every frame.
+      return;
+    }
+    this._hasSteppedOnce = true;
+
+    // Zero per-frame active/airborne counters strictly on the command timeline (indirectArgs[1] is owned by C3 visibility).
     encoder.clearBuffer(gpu.poolHeader.resource.resource!, 8, 8);
-    encoder.clearBuffer(gpu.indirectArgs.resource.resource!, 4, 4);
 
     const windHub = this._windHub;
     const useSceneWind = windHub !== undefined && !windHub.destroyed && windHub.configuration.enabled;
@@ -676,6 +718,84 @@ export class GpuShatterPass {
     }
   }
 
+  /**
+   * Phase C3: Frustum + Final HZB (H2) visibility cull & workgroup compaction into `visibleIds` + `indirectArgs[1]`.
+   * Executes strictly AFTER R4 Post opaque depth settles and BEFORE Glass OIT Collect (3 storage buffers <= 8).
+   */
+  encodeVisibilityCull(
+    encoder: GPUCommandEncoder,
+    finalHzbView: GPUTextureView,
+    depthWidth: number,
+    depthHeight: number,
+    hzbEnabled = true
+  ): void {
+    const gpu = this._gpu;
+    if (gpu === undefined || !this._hasSession || this._destroyed) {
+      return;
+    }
+    // Always reset shard instanceCount (leaving vertexCount=60 and streamline args +16..+31 intact).
+    encoder.clearBuffer(gpu.indirectArgs.resource.resource!, 4, 4);
+
+    // Skip 4096-workgroup visibility sweep when zero shards have been spawned yet.
+    if (
+      this._activeShards === 0 &&
+      this._spawnedPanels === 0 &&
+      this._graceFramesAfterSpawn === 0 &&
+      !this._hadSpawnThisFrame
+    ) {
+      return;
+    }
+
+    const rf = this._renderFrameF32;
+    const vf = this._visFrameF32;
+    const vu = this._visFrameU32;
+    for (let i = 0; i < 32; i++) {
+      vf[i] = rf[i]!;
+    }
+    vf[32] = rf[32]!;
+    vf[33] = rf[33]!;
+    vf[34] = rf[34]!;
+    vf[35] = 1 / Math.max(1, depthWidth);
+    vf[36] = rf[36]!;
+    vf[37] = rf[37]!;
+    vf[38] = rf[38]!;
+    vf[39] = 1 / Math.max(1, depthHeight);
+    vf[40] = rf[40]!;
+    vf[41] = rf[41]!;
+    vf[42] = rf[42]!;
+    vf[43] = 0;
+    vu[44] = GPU_SHATTER_MAX_SHARDS >>> 0;
+    vu[45] = hzbEnabled ? 1 : 0;
+    vu[46] = 0;
+    vu[47] = 0;
+    gpu.device.queue.writeBuffer(gpu.visFrame.resource.resource!, 0, vf);
+
+    let bg = gpu.visBindGroups.get(finalHzbView);
+    if (bg === undefined) {
+      if (gpu.visBindGroups.size >= 4) {
+        gpu.visBindGroups.clear();
+      }
+      bg = gpu.device.createBindGroup({
+        label: 'gpuShatter.visBindGroup',
+        layout: gpu.visibilityLayout,
+        entries: [
+          { binding: 0, resource: finalHzbView },
+          { binding: 1, resource: { buffer: gpu.visFrame.resource.resource! } },
+          { binding: 2, resource: { buffer: gpu.shards.resource.resource! } },
+          { binding: 3, resource: { buffer: gpu.visibleIds.resource.resource! } },
+          { binding: 4, resource: { buffer: gpu.indirectArgs.resource.resource! } },
+        ],
+      });
+      gpu.visBindGroups.set(finalHzbView, bg);
+    }
+
+    const pass = encoder.beginComputePass({ label: 'gpuShatter.visibilityCull' });
+    pass.setPipeline(gpu.visibilityPipeline);
+    pass.setBindGroup(0, bg);
+    pass.dispatchWorkgroups(GPU_SHATTER_MAX_SHARDS / 64, 1, 1);
+    pass.end();
+  }
+
   /** Render all active GPU sharp glass shards and 3D vortex streamlines into NativeGlassOit via drawIndirect. */
   encodeGlass(pass: GPURenderPassEncoder, colorFormat: GPUTextureFormat, oitBindGroup: GPUBindGroup): void {
     const gpu = this._gpu;
@@ -701,6 +821,10 @@ export class GpuShatterPass {
 
   /** Trigger non-blocking telemetry readback after submission and release retired buffers. */
   settle(submitted: boolean): void {
+    if (submitted && this._clearEncodedThisFrame) {
+      this._needsClear = false;
+    }
+    this._clearEncodedThisFrame = false;
     const gpu = this._gpu;
     if (gpu !== undefined) {
       for (let i = 0; i < gpu.readbacks.length; i++) {
@@ -743,6 +867,7 @@ export class GpuShatterPass {
         gpu.templateVerts,
         gpu.stepParams,
         gpu.renderFrame,
+        gpu.visFrame,
         gpu.materialTable
       );
       for (let i = 0; i < gpu.readbacks.length; i++) {
@@ -816,6 +941,16 @@ export class GpuShatterPass {
         { binding: 7, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
       ],
     });
+    const visibilityLayout = device.createBindGroupLayout({
+      label: 'gpuShatter.visibilityLayout',
+      entries: [
+        { binding: 0, visibility: STAGE_COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+        { binding: 1, visibility: STAGE_COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 2, visibility: STAGE_COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
+        { binding: 4, visibility: STAGE_COMPUTE, buffer: { type: 'storage' } },
+      ],
+    });
     const renderLayout = device.createBindGroupLayout({
       label: 'gpuShatter.renderLayout',
       entries: [
@@ -861,6 +996,19 @@ export class GpuShatterPass {
       label: 'gpuShatter.stepPipeline',
       layout: computePipelineLayout,
       compute: { module: computeModule, entryPoint: 'stepShatterShards' },
+    });
+    const visibilityPipelineLayout = device.createPipelineLayout({
+      label: 'gpuShatter.visibilityPipelineLayout',
+      bindGroupLayouts: [visibilityLayout],
+    });
+    const visibilityModule = device.createShaderModule({
+      label: 'gpuShatter.visibility',
+      code: `${highLowCode}\n${quaternionCode}\n${gpuShatterCommonCode}\n${fullyOccludedCode}\n${visibilityCode}`,
+    });
+    const visibilityPipeline = device.createComputePipeline({
+      label: 'gpuShatter.visibilityPipeline',
+      layout: visibilityPipelineLayout,
+      compute: { module: visibilityModule, entryPoint: 'cullShatterShards' },
     });
     const renderVertModule = device.createShaderModule({
       label: 'gpuShatter.renderVert',
@@ -938,6 +1086,44 @@ export class GpuShatterPass {
       RENDER_FRAME_BYTES,
       GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     );
+    const visFrame = alloc(
+      'gpuShatter.visFrame',
+      VIS_FRAME_BYTES,
+      GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    );
+    // Precompute exact per-template local AABB bounds from SHARD_POLYGONS (includes Y > 0.50 up to 0.56 and Z in [-0.5, 0.5]).
+    for (let t = 0; t < TEMPLATE_COUNT; t++) {
+      const poly = SHARD_POLYGONS[t]!;
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (let i = 0; i < poly.length; i++) {
+        const pt = poly[i]!;
+        if (pt[0] < minX) {
+          minX = pt[0];
+        }
+        if (pt[0] > maxX) {
+          maxX = pt[0];
+        }
+        if (pt[1] < minY) {
+          minY = pt[1];
+        }
+        if (pt[1] > maxY) {
+          maxY = pt[1];
+        }
+      }
+      const minOff = 48 + t * 4;
+      const maxOff = 48 + 40 + t * 4;
+      this._visFrameF32[minOff] = minX;
+      this._visFrameF32[minOff + 1] = minY;
+      this._visFrameF32[minOff + 2] = -0.5;
+      this._visFrameF32[minOff + 3] = 0;
+      this._visFrameF32[maxOff] = maxX;
+      this._visFrameF32[maxOff + 1] = maxY;
+      this._visFrameF32[maxOff + 2] = 0.5;
+      this._visFrameF32[maxOff + 3] = 0;
+    }
     const materialTable = alloc(
       'gpuShatter.materialTable',
       GPU_DESTRUCTION_MATERIAL_TABLE_BYTES,
@@ -977,6 +1163,7 @@ export class GpuShatterPass {
     return {
       device,
       computeLayout,
+      visibilityLayout,
       renderLayout,
       streamlineLayout,
       emptyLayout,
@@ -984,6 +1171,7 @@ export class GpuShatterPass {
       emptyBindGroup,
       spawnPipeline,
       stepPipeline,
+      visibilityPipeline,
       windStepPipeline: undefined,
       windStepLayout: undefined,
       renderVertModule,
@@ -999,8 +1187,10 @@ export class GpuShatterPass {
       templateVerts,
       stepParams,
       renderFrame,
+      visFrame,
       materialTable,
       renderBindGroup,
+      visBindGroups: new Map(),
       readbacks: [
         { backing: rb0, state: 'idle', generation: 0, deferredRelease: false },
         { backing: rb1, state: 'idle', generation: 0, deferredRelease: false },

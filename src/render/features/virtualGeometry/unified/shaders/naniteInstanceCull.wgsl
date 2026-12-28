@@ -31,6 +31,36 @@ fn sFloat(wordIdx: u32) -> f32 {
   return bitcast<f32>(staticScene[wordIdx]);
 }
 
+// @DYN_START
+// Load double-buffered resource root AABB (bank 0 or 1 via per-resource header at dynBaseSlot * 12).
+fn loadDynRootBox(
+  rBase: u32,
+  usePrev: bool,
+  outLo: ptr<function, vec3f>,
+  outHi: ptr<function, vec3f>
+) -> bool {
+  let r15Tag = staticScene[rBase + 15u];
+  if ((r15Tag & 0x80000000u) == 0u) {
+    return false;
+  }
+  let dynBaseSlot = r15Tag & 0x7fffffffu;
+  let parity = bitcast<u32>(dynNodeBounds[dynBaseSlot * 12u + select(0u, 1u, usePrev)]);
+  if (parity > 1u) {
+    return false;
+  }
+  let rootDynSlot = dynBaseSlot + 1u + staticScene[rBase] * 4u;
+  let dBase = rootDynSlot * 12u + parity * 6u;
+  let dl = vec3f(dynNodeBounds[dBase], dynNodeBounds[dBase + 1u], dynNodeBounds[dBase + 2u]);
+  let dh = vec3f(dynNodeBounds[dBase + 3u], dynNodeBounds[dBase + 4u], dynNodeBounds[dBase + 5u]);
+  if (dl.x <= dh.x && dl.y <= dh.y && dl.z <= dh.z) {
+    *outLo = dl;
+    *outHi = dh;
+    return true;
+  }
+  return false;
+}
+// @DYN_END
+
 // ballotPrefix64 is prepended from common/naniteCullAbi.wgsl.
 
 fn hasMaskBit(mask0: u32, mask1: u32, lane: u32) -> bool {
@@ -193,18 +223,25 @@ fn cullInstancesMain(
       var bMin = vec3f(sFloat(rBase + 16u), sFloat(rBase + 17u), sFloat(rBase + 18u));
       var bMax = vec3f(sFloat(rBase + 19u), sFloat(rBase + 20u), sFloat(rBase + 21u));
       var hasDynRootBox = false;
+      var hasPrevDynRootBox = false;
+      var prevDynLo = bMin;
+      var prevDynHi = bMax;
       // @DYN_START
       let allowDynRoot = hasFeatureTransform && (flags & 512u) != 0u;
-      let r15Tag = staticScene[rBase + 15u];
-      if (allowDynRoot && (r15Tag & 0x80000000u) != 0u) {
-        let rootDynSlot = (r15Tag & 0x7fffffffu) + staticScene[rBase] * 4u;
-        let dBase = rootDynSlot * 6u;
-        let dl = vec3f(dynNodeBounds[dBase], dynNodeBounds[dBase + 1u], dynNodeBounds[dBase + 2u]);
-        let dh = vec3f(dynNodeBounds[dBase + 3u], dynNodeBounds[dBase + 4u], dynNodeBounds[dBase + 5u]);
-        if (dl.x <= dh.x && dl.y <= dh.y && dl.z <= dh.z) {
+      if (allowDynRoot) {
+        var dl = vec3f(0.0);
+        var dh = vec3f(0.0);
+        if (loadDynRootBox(rBase, false, &dl, &dh)) {
           bMin = dl;
           bMax = dh;
           hasDynRootBox = true;
+        }
+        var pl = vec3f(0.0);
+        var ph = vec3f(0.0);
+        if (loadDynRootBox(rBase, true, &pl, &ph)) {
+          prevDynLo = pl;
+          prevDynHi = ph;
+          hasPrevDynRootBox = true;
         }
       }
       // @DYN_END
@@ -280,7 +317,18 @@ fn cullInstancesMain(
           fHi = bMax;
         }
       }
-      let frustumVisible = !runFrustum || testBoxFrustumOnly(fLo, fHi, fOrigin, fCol0, fCol1, fCol2);
+      let isOrtho = (cf.sceneBases.w & 1u) != 0u;
+      let minInstPx = bitcast<f32>(cf.outlineInfo.w);
+      let vpDim = vec2f(f32(cf.hzbDims[0].x), f32(cf.hzbDims[0].y));
+      let useSmallCull =
+        minInstPx > 0.0 && !hasOutline && !hasFeatureTransform && !isOrtho && vpDim.x > 16.0 && vpDim.y > 16.0;
+      let frustumVisible =
+        !runFrustum ||
+        select(
+          testBoxFrustumOnly(fLo, fHi, fOrigin, fCol0, fCol1, fCol2),
+          testBoxFrustumAndMinPixels(fLo, fHi, fOrigin, fCol0, fCol1, fCol2, minInstPx, vpDim),
+          useSmallCull
+        );
       if (frustumVisible) {
         let historyValid = (cf.sceneBases.w & 2u) != 0u;
         var occluded = false;
@@ -292,7 +340,7 @@ fn cullInstancesMain(
           var hCol0 = vec4f(0.0);
           var hCol1 = vec4f(0.0);
           var hCol2 = vec4f(0.0);
-          if (!hasFeatureTransform || (hasDynRootBox && dynBoundsPrevSame)) {
+          if (!hasFeatureTransform || hasPrevDynRootBox) {
             hzbOrigin = cf.hzbRelativeVP * vec4f(
               translateHighLowRelativeToEye(anchorHigh, anchorLow, cf.hzbCamHigh.xyz, cf.hzbCamLow.xyz),
               1.0
@@ -300,12 +348,14 @@ fn cullInstancesMain(
             hzbMat = transforms[cf.sceneBases.z + tSlot];
             hzbComputed = true;
             runHzb = true;
+            hLo = select(bMin, prevDynLo, hasPrevDynRootBox);
+            hHi = select(bMax, prevDynHi, hasPrevDynRootBox);
             hOrigin = hzbOrigin;
             hCol0 = hzbMat[0];
             hCol1 = hzbMat[1];
             hCol2 = hzbMat[2];
           // @DYN_START
-          } else if (!hasDynRootBox && explodeOn && explodedWb.valid) {
+          } else if (!hasDynRootBox && explodeOn && explodedWb.valid && dynBoundsPrevSame) {
             let hzbShift = translateHighLowRelativeToEye(
               cf.baseCamHighNear.xyz,
               cf.baseCamLowScale.xyz,
@@ -462,13 +512,10 @@ fn seedPostTraversal(
     let pAllowDynRoot = NANITE_CULL_DYNAMIC && pHasTransform && (pFlags & 512u) != 0u;
     var pHasDynRootBox = false;
     // @DYN_START
-    let pR15Tag = staticScene[rBase + 15u];
-    if (pAllowDynRoot && (pR15Tag & 0x80000000u) != 0u) {
-      let rootDynSlotP = (pR15Tag & 0x7fffffffu) + staticScene[rBase] * 4u;
-      let dBaseP = rootDynSlotP * 6u;
-      let dlP = vec3f(dynNodeBounds[dBaseP], dynNodeBounds[dBaseP + 1u], dynNodeBounds[dBaseP + 2u]);
-      let dhP = vec3f(dynNodeBounds[dBaseP + 3u], dynNodeBounds[dBaseP + 4u], dynNodeBounds[dBaseP + 5u]);
-      if (dlP.x <= dhP.x && dlP.y <= dhP.y && dlP.z <= dhP.z) {
+    if (pAllowDynRoot) {
+      var dlP = vec3f(0.0);
+      var dhP = vec3f(0.0);
+      if (loadDynRootBox(rBase, false, &dlP, &dhP)) {
         bMin = dlP;
         bMax = dhP;
         pHasDynRootBox = true;

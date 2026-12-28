@@ -14,6 +14,9 @@ import { createTerrainMeshNormals } from './loaders/terrain/createTerrainMeshNor
 import { TerrainRgbMeshLoader } from './loaders/terrain/TerrainRgbMeshLoader.js';
 import { readTerrainRgbPreparation } from '../shared/terrain/TerrainRgb.js';
 import type { TerrainRgbPreparationRequest } from '../shared/terrain/TerrainRgb.js';
+import { decodeQuantizedMesh } from './loaders/terrain/decodeQuantizedMesh.js';
+import { readQuantizedMeshPreparation } from '../shared/terrain/QuantizedMesh.js';
+import type { QuantizedMeshPreparationRequest, QuantizedMeshResult } from '../shared/terrain/QuantizedMesh.js';
 import {
   readResourceCommand,
   readResourceInitialize,
@@ -132,6 +135,12 @@ interface TerrainRgbJob {
   readonly options: TerrainRgbPreparationRequest;
   readonly controller: AbortController;
 }
+interface QuantizedMeshJob {
+  readonly id: number;
+  readonly operation: 'quantizedMesh';
+  readonly options: QuantizedMeshPreparationRequest;
+  readonly controller: AbortController;
+}
 interface NativeStreamJob {
   readonly id: number;
   readonly operation: 'nativeStream';
@@ -194,7 +203,8 @@ type Job =
   | ModelJob
   | EllipsoidJob
   | TerrainFillJob
-  | TerrainRgbJob;
+  | TerrainRgbJob
+  | QuantizedMeshJob;
 const imageFields = new Set(['request', 'bitmap']);
 
 /** Resource Worker's bounded HTTP/image/cache/model execution endpoint, with one direct Scene-owned port. */
@@ -398,6 +408,13 @@ export class ResourceWorkerRuntime {
             options: readTerrainRgbPreparation(command.options),
             controller,
           };
+        } else if (command.operation === 'quantizedMesh') {
+          job = {
+            id: command.id,
+            operation: 'quantizedMesh',
+            options: readQuantizedMeshPreparation(command.options),
+            controller,
+          };
         } else if (command.operation === 'terrainFill') {
           job = {
             id: command.id,
@@ -508,6 +525,8 @@ export class ResourceWorkerRuntime {
         value = await this._nativePages.execute(job.options, job.controller.signal);
       } else if (job.operation === 'terrainRgb') {
         value = await this._terrainRgb.prepare(job.options, job.controller.signal);
+      } else if (job.operation === 'quantizedMesh') {
+        value = await decodeQuantizedMesh(job.options, job.controller.signal);
       } else if (job.operation === 'model') {
         value = await this._prepareModel(job);
       } else if (job.operation === 'ellipsoid') {
@@ -685,6 +704,8 @@ export class ResourceWorkerRuntime {
                                   ? _ellipsoidTransfers(value as EllipsoidTileData)
                                   : job.operation === 'terrainFill' || job.operation === 'terrainRgb'
                                     ? _fillTransfers(value as TerrainMeshData)
+                                    : job.operation === 'quantizedMesh'
+                                      ? _quantizedMeshTransfers(value as QuantizedMeshResult)
                                     : job.operation === 'weatherExchange'
                                       ? collectWeatherExchangeTransferables(value as WeatherExchangeEndpoint)
                                       : job.operation === 'cloudAssets'
@@ -895,6 +916,16 @@ function _fillTransfers(mesh: TerrainMeshData): ArrayBuffer[] {
   }
   if (mesh.normals !== undefined) {
     buffers.push(mesh.normals.buffer);
+  }
+  if (mesh.heightGrid !== undefined) {
+    buffers.push(mesh.heightGrid.relativeHeights.buffer);
+  }
+  return buffers;
+}
+function _quantizedMeshTransfers(mesh: QuantizedMeshResult): ArrayBuffer[] {
+  const buffers = _fillTransfers(mesh);
+  if (mesh.waterMask !== undefined) {
+    buffers.push(mesh.waterMask.buffer);
   }
   return buffers;
 }

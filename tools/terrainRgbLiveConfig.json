@@ -38,10 +38,12 @@
       "tests/render/globe/ImagerySurfaceDraw.test.ts",
       "tests/render/temporalReconstruction/TemporalSurfaceState.test.ts",
       "tests/main/ImageryLayerCollectionHandle.test.ts",
+      "tests/shared/terrain/TerrainHeightEncoding.test.ts",
       "tests/resource/loaders/TerrainRgb.test.ts",
       "tests/shared/terrain/reconcileTerrainNormalEdges.test.ts",
       "tests/render/globe/TerrainNormalSeams.test.ts",
       "tests/render/resources/TerrainRgbSourceLoader.test.ts",
+      "tests/render/terrain/BareTerrainHeightfield.test.ts",
       "tests/render/gpu/WebGPUBackend.test.ts",
       "tests/render/gpu/WebGPUBackendPresentation.test.ts"
     ],

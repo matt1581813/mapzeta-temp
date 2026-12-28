@@ -2,7 +2,6 @@ import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
 import type { GpuBufferManager, ManagedBufferBacking } from '../../../gpu/buffers/GpuBufferManager.js';
 import { encodePositionHighLow } from '../../../gpu/coordinates/encodePositionHighLow.js';
 import type { ModelViewUniforms } from '../../model/ModelViewUniforms.js';
-import type { NaniteHzbPyramid } from './NaniteHzbPyramid.js';
 import type { NanitePagePool } from './NanitePagePool.js';
 import type { NaniteRasterSceneBindings } from './NaniteRasterPass.js';
 import type { NaniteSceneTable } from './NaniteSceneTable.js';
@@ -58,6 +57,8 @@ export interface NaniteCullViewInput {
   readonly commitHistory?: boolean;
   readonly currentRelativeViewProjection?: ArrayLike<number>;
   readonly currentCameraWC?: { readonly x: number; readonly y: number; readonly z: number };
+  /** Screen-space minimum instance bounding-box span in pixels for sub-pixel micro-instance culling (0 disables). */
+  readonly minInstancePixels?: number;
 }
 
 export interface NaniteCullPipelineOptions {
@@ -203,8 +204,16 @@ export class NaniteCullPipeline {
   private _cachedCapRev = -1;
   private _dynamicCompiled: NaniteCullDynamicPipelines | undefined;
   private _dynamicPreparing: Promise<NaniteCullDynamicPipelines> | undefined;
-  private _cachedPyramidView: GPUTextureView | undefined;
-  private _cachedStyleArena: GPUBuffer | undefined;
+  private readonly _pyramidGroupCache = new Map<
+    GPUTextureView,
+    {
+      readonly instCullGroup: GPUBindGroup;
+      readonly nodeCullABGroup: GPUBindGroup;
+      readonly nodeCullBAGroup: GPUBindGroup;
+      clusterCullGroup: GPUBindGroup | undefined;
+      styleArena: GPUBuffer | undefined;
+    }
+  >();
 
   private _resetMainGroup: GPUBindGroup | undefined;
   private _resetBothQueuesGroup: GPUBindGroup;
@@ -663,32 +672,8 @@ export class NaniteCullPipeline {
             const mainTrunc = mainOut >= slot.encodedMainSteps;
             const postTrunc = postOut >= slot.encodedPostSteps;
             if (mainTrunc || postTrunc) {
-              if (mainTrunc) {
-                this._mainStepBudget = slot.maxMainSteps;
-              }
-              if (postTrunc) {
-                this._postStepBudget = slot.maxPostSteps;
-              }
               this._traversalRetryNeeded = true;
               this._traversalTruncationCount++;
-              this._mainWindowMax = 0;
-              this._postWindowMax = 0;
-              this._depthWindowFrames = 0;
-              this._shrinkThreshold = DEPTH_SHRINK_STEADY_FRAMES;
-              return;
-            }
-            if (slot.dynamicTraversal) {
-              return;
-            }
-            this._mainWindowMax = Math.max(this._mainWindowMax, mainOut + 1);
-            this._postWindowMax = Math.max(this._postWindowMax, postOut + 1);
-            this._depthWindowFrames++;
-            if (this._depthWindowFrames >= this._shrinkThreshold) {
-              this._mainStepBudget = Math.min(slot.maxMainSteps, Math.max(1, this._mainWindowMax));
-              this._postStepBudget = Math.min(slot.maxPostSteps, Math.max(1, this._postWindowMax));
-              this._mainWindowMax = 0;
-              this._postWindowMax = 0;
-              this._depthWindowFrames = 0;
             }
           } finally {
             if (!this._destroyed) {
@@ -961,10 +946,9 @@ export class NaniteCullPipeline {
     this._lastSpatialTransformRev = spatialTransformRevision;
     const dynamicTraversal = cameraChanged || topologyChanged || spatialChanged;
 
-    const mainSteps =
-      hzbParams.historyValid && !dynamicTraversal
-        ? Math.min(maxMainSteps, this._mainStepBudget)
-        : maxMainSteps;
+    // P0-9: Always encode full hierarchy step count (empty indirect levels cost ~0 on GPU)
+    // so removing an external occluder (glTF/terrain/PBR) never suffers a 1-frame traversal truncation pop.
+    const mainSteps = maxMainSteps;
     this._pendingMainSteps = mainSteps;
     this._pendingMaxMainSteps = maxMainSteps;
     this._pendingRawDepth = rawDepth;
@@ -1017,17 +1001,18 @@ export class NaniteCullPipeline {
   }
 
   /**
-   * Build current-frame HZB pyramid from main depth, then recover occluded instances/nodes/clusters & glass.
+   * Phase C2: Recover occluded opaque instances/nodes/clusters against the shared Current HZB (H1).
+   * Glass culling is deferred to Phase C3 (`encodeGlassCull`) after R4 Post opaque finishes & H2 Final HZB is built.
    */
-  encodePostCullAndGlass(
+  encodePostCull(
     encoder: GPUCommandEncoder,
     pool: NanitePagePool,
     scene: NaniteSceneTable,
-    hzb: NaniteHzbPyramid,
+    currentHzbView: GPUTextureView,
+    currentHzbMipCount: number,
     view: NaniteCullViewInput,
     hzbParams: NaniteHzbViewParams,
     hasGlass: boolean,
-    clearGlassArgs: boolean,
     commitHistory = true,
     featureBoundExpandMeters = 0,
     featureStyleArena?: GPUBuffer,
@@ -1038,16 +1023,12 @@ export class NaniteCullPipeline {
     if (totalBins === 0) {
       return;
     }
-    const pyramidView = hzb.pyramidView;
-    if (pyramidView === undefined) {
-      throw new Error('NaniteHzbPyramid must be initialized for depth before encoding HZB post pass.');
-    }
 
     this._validateCullView(view);
     this._refreshBindGroups(
       pool,
       scene,
-      pyramidView,
+      currentHzbView,
       featureStyleArena ?? this._dummyStyleArenaBacking.resource.resource!
     );
     const queue = this.backend.device.queue;
@@ -1062,32 +1043,21 @@ export class NaniteCullPipeline {
       hasGlass,
       commitHistory,
       queue,
-      hzb,
+      currentHzbMipCount,
       false,
       featureBoundExpandMeters,
       explodeCull
     );
-    this._writeHzbBinUniformSlice(HZB_BIN_UNIFORM_STRIDE, 1, totalBins, queue, hzb, hasGlass);
-    if (!hasGlass && clearGlassArgs) {
-      encoder.clearBuffer(
-        this.indirectArgsBuffer,
-        totalBins * 2 * NANITE_INDIRECT_RECORD_BYTES,
-        totalBins * NANITE_INDIRECT_RECORD_BYTES
-      );
-    }
+    this._writeHzbBinUniformSlice(HZB_BIN_UNIFORM_STRIDE, 1, totalBins, queue, hasGlass);
 
     const dispatchBase = this.maxBins * NANITE_PHASE_COUNT * NANITE_INDIRECT_RECORD_BYTES;
     const binWg = Math.ceil(totalBins / 64);
     const rawDepth = Math.max(1, scene.maxHierarchyDepth);
     const maxPostSteps = Math.max(1, Math.min(NANITE_MAX_TRAVERSAL_DISPATCHES, rawDepth));
-    const postSteps =
-      this._pendingHistoryValid && !this._pendingDynamicTraversal
-        ? Math.min(maxPostSteps, this._postStepBudget)
-        : maxPostSteps;
+    const postSteps = maxPostSteps;
 
     const activeCull = this._dynamicCompiled ?? this._compiled;
-    const pass = encoder.beginComputePass({ label: 'nanite.postCullAndGlass' });
-    hzb.encodeBuild(pass);
+    const pass = encoder.beginComputePass({ label: 'nanite.postCullOpaque' });
 
     pass.setPipeline(this._compiled.resetPostAndPreparePipeline.pipeline!);
     pass.setBindGroup(0, this._prepDispatchMainGroup!, [CULL_UNIFORM_STRIDE]);
@@ -1114,16 +1084,16 @@ export class NaniteCullPipeline {
     pass.setBindGroup(0, this._prepDispatchMainGroup!, [CULL_UNIFORM_STRIDE]);
     pass.dispatchWorkgroups(1);
 
-    pass.setPipeline(activeCull.postAndGlassCullPipeline.pipeline!);
+    pass.setPipeline(activeCull.postCullPipeline.pipeline!);
     pass.setBindGroup(0, this._clusterCullGroup!, [CULL_UNIFORM_STRIDE]);
     pass.dispatchWorkgroupsIndirect(this.indirectArgsBuffer, dispatchBase + 3 * NANITE_INDIRECT_RECORD_BYTES);
 
-    pass.setPipeline(this._compiled.allocPostAndGlassPipeline.pipeline!);
+    pass.setPipeline(this._compiled.allocPhasePipeline.pipeline!);
     pass.setBindGroup(0, this._hzbBinGroup!, [HZB_BIN_UNIFORM_STRIDE]);
     pass.setBindGroup(1, this._allocIndirectBindGroup);
     pass.dispatchWorkgroups(binWg);
 
-    pass.setPipeline(this._compiled.scatterPostAndGlassPipeline.pipeline!);
+    pass.setPipeline(this._compiled.scatterPhasePipeline.pipeline!);
     pass.setBindGroup(0, this._hzbBinGroup!, [HZB_BIN_UNIFORM_STRIDE]);
     pass.dispatchWorkgroupsIndirect(this.indirectArgsBuffer, dispatchBase + 5 * NANITE_INDIRECT_RECORD_BYTES);
     pass.end();
@@ -1153,6 +1123,63 @@ export class NaniteCullPipeline {
       }
       this._pendingMainSteps = 0;
     }
+  }
+
+  /**
+   * Phase C3: Cull and bin glass clusters against the Final HZB (H2) AFTER all R4 Post opaque writes settle.
+   */
+  encodeGlassCull(
+    encoder: GPUCommandEncoder,
+    pool: NanitePagePool,
+    scene: NaniteSceneTable,
+    finalHzbView: GPUTextureView,
+    hasGlass: boolean,
+    clearGlassArgs: boolean,
+    featureStyleArena?: GPUBuffer
+  ): void {
+    this._requireAlive();
+    const totalBins = Math.min(this.maxBins, pool.banks.length * NANITE_BINS_PER_BANK);
+    if (totalBins === 0) {
+      return;
+    }
+    if (!hasGlass) {
+      if (clearGlassArgs) {
+        encoder.clearBuffer(
+          this.indirectArgsBuffer,
+          totalBins * 2 * NANITE_INDIRECT_RECORD_BYTES,
+          totalBins * NANITE_INDIRECT_RECORD_BYTES
+        );
+      }
+      return;
+    }
+
+    this._refreshBindGroups(
+      pool,
+      scene,
+      finalHzbView,
+      featureStyleArena ?? this._dummyStyleArenaBacking.resource.resource!
+    );
+    const queue = this.backend.device.queue;
+    this._writeHzbBinUniformSlice(HZB_BIN_UNIFORM_STRIDE * 2, 2, totalBins, queue, true);
+
+    const dispatchBase = this.maxBins * NANITE_PHASE_COUNT * NANITE_INDIRECT_RECORD_BYTES;
+    const binWg = Math.ceil(totalBins / 64);
+    const activeCull = this._dynamicCompiled ?? this._compiled;
+
+    const pass = encoder.beginComputePass({ label: 'nanite.cullGlass' });
+    pass.setPipeline(activeCull.glassCullPipeline.pipeline!);
+    pass.setBindGroup(0, this._clusterCullGroup!, [CULL_UNIFORM_STRIDE]);
+    pass.dispatchWorkgroupsIndirect(this.indirectArgsBuffer, dispatchBase + 4 * NANITE_INDIRECT_RECORD_BYTES);
+
+    pass.setPipeline(this._compiled.allocPhasePipeline.pipeline!);
+    pass.setBindGroup(0, this._hzbBinGroup!, [HZB_BIN_UNIFORM_STRIDE * 2]);
+    pass.setBindGroup(1, this._allocIndirectBindGroup);
+    pass.dispatchWorkgroups(binWg);
+
+    pass.setPipeline(this._compiled.scatterPhasePipeline.pipeline!);
+    pass.setBindGroup(0, this._hzbBinGroup!, [HZB_BIN_UNIFORM_STRIDE * 2]);
+    pass.dispatchWorkgroupsIndirect(this.indirectArgsBuffer, dispatchBase + 10 * NANITE_INDIRECT_RECORD_BYTES);
+    pass.end();
   }
 
   /** Build scene bindings directly consumable by NaniteRasterPass.bindScene. */
@@ -1257,8 +1284,7 @@ export class NaniteCullPipeline {
     this._nodeCullBAGroup = undefined;
     this._clusterCullGroup = undefined;
     this._hzbBinGroup = undefined;
-    this._cachedPyramidView = undefined;
-    this._cachedStyleArena = undefined;
+    this._pyramidGroupCache.clear();
   }
 
   private _validateCullView(view: NaniteCullViewInput): void {
@@ -1291,7 +1317,7 @@ export class NaniteCullPipeline {
     hasGlass: boolean,
     commitHistory: boolean,
     queue: GPUQueue,
-    hzb?: NaniteHzbPyramid,
+    hzbMipCount = 0,
     hasOutlines = false,
     featureBoundExpandMeters = 0,
     explodeCull?: NaniteExplodeCullParams
@@ -1395,17 +1421,16 @@ export class NaniteCullPipeline {
     cw[104] = this._acceptedWord;
     cw[105] = this._glassCandWord;
     cw[106] = this._visInstCapacity;
-    cw[107] = hzb?.plan ? hzb.plan.mipLevelCount - 1 : 0;
+    cw[107] = hzbMipCount > 0 ? hzbMipCount - 1 : 0;
 
-    if (hzb !== undefined) {
-      hzb.writeDispatchDims(cw, 108);
-    } else {
-      cw.fill(0, 108, 124);
-    }
+    cw.fill(0, 108, 124);
+    cw[108] = Math.max(0, Math.round(hzbParams.depthWidth)) >>> 0;
+    cw[109] = Math.max(0, Math.round(hzbParams.depthHeight)) >>> 0;
     cw[124] = this._outlineRefsWord;
     cw[125] = NANITE_MAX_OUTLINE_CLUSTERS;
     cf[126] = featureBoundExpandMeters > 0 ? featureBoundExpandMeters : 0;
-    cw[127] = 0;
+    cf[127] =
+      view.minInstancePixels !== undefined && view.minInstancePixels > 0 ? view.minInstancePixels : 0;
 
     const dynPrevSameBit = explodeCull?.dynNodeBoundsPrevSame ? 2 : 0;
     const customFallbackBit = explodeCull?.customUnboundedFallback ? 4 : 0;
@@ -1443,7 +1468,6 @@ export class NaniteCullPipeline {
     phase: number,
     totalBins: number,
     queue: GPUQueue,
-    hzb?: NaniteHzbPyramid,
     hasGlass = false
   ): void {
     const w = this._binWordsArr;
@@ -1455,11 +1479,7 @@ export class NaniteCullPipeline {
     w[5] = this.backend.device.limits.maxComputeWorkgroupsPerDimension;
     w[6] = this._glassAcceptedWord;
     w[7] = hasGlass ? 1 : 0;
-    if (hzb !== undefined) {
-      hzb.writeDispatchDims(w, 8);
-    } else {
-      w.fill(0, 8, 24);
-    }
+    w.fill(0, 8, 24);
     queue.writeBuffer(this._hzbBinUniformBacking.resource.resource!, bufferOffset, this._binBytes);
   }
 
@@ -1511,8 +1531,7 @@ export class NaniteCullPipeline {
       this._nodeCullABGroup = undefined;
       this._nodeCullBAGroup = undefined;
       this._clusterCullGroup = undefined;
-      this._cachedPyramidView = undefined;
-      this._cachedStyleArena = undefined;
+      this._pyramidGroupCache.clear();
       this._cachedPool = pool;
       this._cachedScene = scene;
       this._cachedPoolRev = pool.directoryBackingRevision;
@@ -1520,12 +1539,11 @@ export class NaniteCullPipeline {
       this._cachedCapRev = this._capacityRevision;
     }
 
-    if (
-      this._cachedPyramidView !== pyramidView ||
-      this._instCullGroup === undefined ||
-      this._nodeCullABGroup === undefined ||
-      this._nodeCullBAGroup === undefined
-    ) {
+    let entry = this._pyramidGroupCache.get(pyramidView);
+    if (entry === undefined) {
+      if (this._pyramidGroupCache.size >= 4) {
+        this._pyramidGroupCache.clear();
+      }
       const pyrGroups = createNaniteCullPyramidBindGroups(
         device,
         this._compiled,
@@ -1542,15 +1560,17 @@ export class NaniteCullPipeline {
         this.workArenaBuffer,
         pyramidView
       );
-      this._instCullGroup = pyrGroups.instCullGroup;
-      this._nodeCullABGroup = pyrGroups.nodeCullABGroup;
-      this._nodeCullBAGroup = pyrGroups.nodeCullBAGroup;
-      this._clusterCullGroup = undefined;
-      this._cachedPyramidView = pyramidView;
+      entry = {
+        instCullGroup: pyrGroups.instCullGroup,
+        nodeCullABGroup: pyrGroups.nodeCullABGroup,
+        nodeCullBAGroup: pyrGroups.nodeCullBAGroup,
+        clusterCullGroup: undefined,
+        styleArena: undefined,
+      };
+      this._pyramidGroupCache.set(pyramidView, entry);
     }
-
-    if (this._clusterCullGroup === undefined || this._cachedStyleArena !== styleArena) {
-      this._clusterCullGroup = createNaniteClusterCullBindGroup(
+    if (entry.clusterCullGroup === undefined || entry.styleArena !== scene.dynNodeBoundsBuffer) {
+      entry.clusterCullGroup = createNaniteClusterCullBindGroup(
         device,
         this._compiled,
         cullUniformEntry,
@@ -1562,10 +1582,14 @@ export class NaniteCullPipeline {
         this.hzbStateBuffer,
         scene.selectionStateBuffer,
         pyramidView,
-        styleArena
+        scene.dynNodeBoundsBuffer
       );
-      this._cachedStyleArena = styleArena;
+      entry.styleArena = scene.dynNodeBoundsBuffer;
     }
+    this._instCullGroup = entry.instCullGroup;
+    this._nodeCullABGroup = entry.nodeCullABGroup;
+    this._nodeCullBAGroup = entry.nodeCullBAGroup;
+    this._clusterCullGroup = entry.clusterCullGroup;
   }
 }
 

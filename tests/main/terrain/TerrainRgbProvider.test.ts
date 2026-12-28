@@ -110,3 +110,32 @@ it('rejects provider option getters without invoking them', () => {
   assert.throws(() => new TerrainRgbProvider(input), TypeError);
   assert.equal(calls, 0);
 });
+
+/** Persistent ResourceCache policy derivation supports default auto-binding, custom policy overrides, and explicit opt-out. */
+it('resolves deterministic terrain cache policy definitions and supports cache:false opt-out', async () => {
+  const { resolveTerrainCachePolicyDefinition } = await import('../../../src/shared/terrain/TerrainRgb.js');
+  const defaultProvider = new TerrainRgbProvider(options);
+  const def = resolveTerrainCachePolicyDefinition(defaultProvider.configuration)!;
+  assert.equal(def.category, 'terrain');
+  assert.equal(def.authPartition, 'public');
+  assert.equal(def.contentRevision, '1');
+  assert.ok(def.id.startsWith('terrain:'));
+
+  const customProvider = new TerrainRgbProvider({
+    ...options,
+    cache: { id: 'alps-dem', authPartition: 'tenant-a', contentRevision: 'v2', ttlMs: 60_000 },
+  });
+  const customDef = resolveTerrainCachePolicyDefinition(customProvider.configuration)!;
+  assert.equal(customDef.id, 'alps-dem');
+  assert.equal(customDef.category, 'terrain');
+  assert.equal(customDef.authPartition, 'tenant-a');
+  assert.equal(customDef.contentRevision, 'v2');
+  assert.equal(customDef.ttlMs, 60_000);
+  assert.deepEqual(
+    readGlobeConfiguration(structuredClone(prepareViewerGlobe({ terrain: customProvider })!)),
+    prepareViewerGlobe({ terrain: customProvider })!
+  );
+
+  const disabledProvider = new TerrainRgbProvider({ ...options, cache: false });
+  assert.equal(resolveTerrainCachePolicyDefinition(disabledProvider.configuration), undefined);
+});

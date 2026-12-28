@@ -26,6 +26,7 @@ interface Details {
   allRenderable: boolean;
   allDrawable: boolean;
   anyPrevious: boolean;
+  hasSkippedPrevious: boolean;
   waiting: number;
 }
 const childOrders: readonly (readonly number[])[] = [
@@ -56,9 +57,9 @@ export class QuadtreeSelector<T extends TileContent> {
   private readonly _replacementReady: (tile: QuadtreeTile<T>) => boolean;
   private readonly _coarseningReady: (tile: QuadtreeTile<T>) => boolean;
   private _maximumScreenSpaceError: number;
-  private readonly _loadingDescendantLimit: number;
-  private readonly _preloadAncestors: boolean;
-  private readonly _preloadSiblings: boolean;
+  private _loadingDescendantLimit: number;
+  private _preloadAncestors: boolean;
+  private _preloadSiblings: boolean;
   private _lastFrame = -1;
   private _frame!: SelectionFrame;
   private readonly _center = new Cartographic();
@@ -145,6 +146,24 @@ export class QuadtreeSelector<T extends TileContent> {
   setMaximumScreenSpaceError(value: number): void {
     this._maximumScreenSpaceError = value;
   }
+  /**
+   * @internal Update Cesium-aligned low-priority ancestor preloading without recreating the quadtree.
+   */
+  setPreloadAncestors(value: boolean): void {
+    this._preloadAncestors = value;
+  }
+  /**
+   * @internal Update Cesium-aligned low-priority sibling preloading without recreating the quadtree.
+   */
+  setPreloadSiblings(value: boolean): void {
+    this._preloadSiblings = value;
+  }
+  /**
+   * @internal Update Cesium-aligned loading descendant ceiling without recreating the quadtree.
+   */
+  setLoadingDescendantLimit(value: number): void {
+    this._loadingDescendantLimit = value;
+  }
 
   /**
    * @private Root order uses the original geodetic center distance, with one reusable center scratch.
@@ -190,6 +209,7 @@ export class QuadtreeSelector<T extends TileContent> {
     result.allRenderable = tile.renderable;
     result.allDrawable = this._drawable(tile) && this._replacementReady(tile);
     result.anyPrevious = previous === TileSelection.RENDERED;
+    result.hasSkippedPrevious = false;
     result.waiting = tile.renderable ? 0 : 1;
   }
   /**
@@ -222,6 +242,7 @@ export class QuadtreeSelector<T extends TileContent> {
     result.allRenderable = true;
     result.allDrawable = true;
     result.anyPrevious = false;
+    result.hasSkippedPrevious = false;
     result.waiting = 0;
     const p = this._frame.cameraPositionCartographic;
     const origin = this._frame.cameraReferenceOriginCartographic;
@@ -308,7 +329,9 @@ export class QuadtreeSelector<T extends TileContent> {
       return;
     }
     let queued = false;
-    if ((!result.allRenderable && !result.anyPrevious) || !result.allDrawable) {
+    const ancestorDrawable = this._provider.hasDrawableContent(tile) && this._replacementReady(tile);
+    const canFallbackToAncestor = !result.anyPrevious || (ancestorDrawable && !result.hasSkippedPrevious);
+    if ((!result.allRenderable && !result.anyPrevious) || (!result.allDrawable && canFallbackToAncestor)) {
       // Published siblings cannot cover a missing new fill. Remove the entire descendant selection before adding one ancestor.
       for (let i = first; i < this.rendered.length; i++) {
         let descendant: QuadtreeTile<T> | undefined = this.rendered[i]!;
@@ -336,9 +359,16 @@ export class QuadtreeSelector<T extends TileContent> {
       result.allRenderable = tile.renderable;
       result.allDrawable = this._drawable(tile) && this._replacementReady(tile);
       result.anyPrevious = wasRendered;
+      result.hasSkippedPrevious = false;
       if (!wasRendered) {
         this.heightRequired.push(tile);
       }
+    } else if (!result.allDrawable) {
+      // Preserve already-rendered high-res descendants when intermediate ancestors were skipped (unloaded),
+      // so a newly entering edge tile cannot cascade rollback all the way back to Level 0.
+      result.allRenderable = true;
+      result.allDrawable = true;
+      result.hasSkippedPrevious = true;
     }
     if (this._preloadAncestors && !queued) {
       this._queue(this.low, tile);
@@ -394,11 +424,21 @@ export class QuadtreeSelector<T extends TileContent> {
     result.allRenderable = true;
     result.allDrawable = true;
     result.anyPrevious = false;
+    result.hasSkippedPrevious = false;
     result.waiting = 0;
-    for (const child of summaries) {
+    for (let index = 0; index < summaries.length; index++) {
+      const child = summaries[index]!;
       result.allRenderable &&= child.allRenderable;
       result.allDrawable &&= child.allDrawable;
       result.anyPrevious ||= child.anyPrevious;
+      if (
+        child.hasSkippedPrevious ||
+        (child.anyPrevious &&
+          children[index]!.lastSelection === TileSelection.REFINED &&
+          !this._provider.hasDrawableContent(children[index]!))
+      ) {
+        result.hasSkippedPrevious = true;
+      }
       result.waiting += child.waiting;
     }
   }
@@ -407,7 +447,13 @@ export class QuadtreeSelector<T extends TileContent> {
  * @private Allocate traversal storage only when a real root/depth first appears, never on unchanged frames.
  */
 function _details(): Details {
-  return { allRenderable: true, allDrawable: true, anyPrevious: false, waiting: 0 };
+  return {
+    allRenderable: true,
+    allDrawable: true,
+    anyPrevious: false,
+    hasSkippedPrevious: false,
+    waiting: 0,
+  };
 }
 /**
  * @private Geometry-only providers have no second composed-content publication boundary.

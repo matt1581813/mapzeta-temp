@@ -33,11 +33,19 @@ export interface CompactNaniteSpatialBound {
   readonly texelFactor: number;
 }
 
+export interface BuiltNanitePbrInstance {
+  readonly worldMatrix: Matrix4;
+  readonly featureId?: number | undefined;
+  readonly propertyTable?: number | undefined;
+  readonly propertyRow?: number | undefined;
+}
+
 export interface BuiltNanitePbrPrimitive {
   readonly key: string;
   readonly materialIndex: number;
   readonly material: ParsedPbrMaterialDef;
   readonly worldMatrix: Matrix4;
+  readonly instances?: readonly BuiltNanitePbrInstance[] | undefined;
   readonly directory: MznMeshDirectoryView;
   readonly clusters: readonly CompactClusterUpload[];
   readonly localBounds: BoundingSphere;
@@ -112,9 +120,43 @@ interface GltfJson {
     readonly translation?: readonly number[];
     readonly rotation?: readonly number[];
     readonly scale?: readonly number[];
+    readonly extensions?: {
+      readonly EXT_mesh_gpu_instancing?: {
+        readonly attributes?: Readonly<Record<string, number>>;
+      };
+      readonly EXT_instance_features?: {
+        readonly featureIds?: readonly {
+          readonly attribute?: number;
+          readonly featureCount?: number;
+          readonly label?: string;
+          readonly propertyTable?: number;
+        }[];
+      };
+    };
   }[];
   readonly scenes?: readonly { readonly nodes?: readonly number[] }[];
   readonly scene?: number;
+  readonly extensions?: {
+    readonly EXT_structural_metadata?: {
+      readonly schema?: {
+        readonly classes?: Readonly<
+          Record<
+            string,
+            {
+              readonly properties?: Readonly<
+                Record<string, { readonly type?: string; readonly componentType?: string }>
+              >;
+            }
+          >
+        >;
+      };
+      readonly propertyTables?: readonly {
+        readonly class?: string;
+        readonly count?: number;
+        readonly properties?: Readonly<Record<string, { readonly values?: number }>>;
+      }[];
+    };
+  };
 }
 
 const GLB_MAGIC = 0x46546c67;
@@ -211,6 +253,116 @@ function readAccessorIndices(
     throw new TypeError(`Unsupported glTF index componentType ${acc.componentType}`);
   }
   return out;
+}
+
+function readAccessorScalarUint(
+  json: GltfJson,
+  buffers: readonly Uint8Array[],
+  accessorIndex: number
+): Uint32Array<ArrayBuffer> {
+  const acc = json.accessors![accessorIndex]!;
+  const bv = json.bufferViews![acc.bufferView]!;
+  const src = buffers[bv.buffer]!;
+  const base = (bv.byteOffset ?? 0) + (acc.byteOffset ?? 0);
+  const view = new DataView(src.buffer, src.byteOffset, src.byteLength);
+  const out = new Uint32Array(acc.count);
+  const stride =
+    bv.byteStride ??
+    (acc.componentType === 5121 || acc.componentType === 5120
+      ? 1
+      : acc.componentType === 5123 || acc.componentType === 5122
+        ? 2
+        : 4);
+  if (acc.componentType === 5121) {
+    for (let i = 0; i < acc.count; i++) {
+      out[i] = view.getUint8(base + i * stride);
+    }
+  } else if (acc.componentType === 5123) {
+    for (let i = 0; i < acc.count; i++) {
+      out[i] = view.getUint16(base + i * stride, true);
+    }
+  } else if (acc.componentType === 5125) {
+    for (let i = 0; i < acc.count; i++) {
+      out[i] = view.getUint32(base + i * stride, true);
+    }
+  } else if (acc.componentType === 5126) {
+    for (let i = 0; i < acc.count; i++) {
+      out[i] = Math.round(view.getFloat32(base + i * stride, true)) >>> 0;
+    }
+  } else {
+    throw new TypeError(`Unsupported glTF scalar integer componentType ${acc.componentType}`);
+  }
+  return out;
+}
+
+function parseStructuralMetadataIds(
+  json: GltfJson,
+  buffers: readonly Uint8Array[]
+): readonly (Uint32Array | undefined)[] {
+  const sm = json.extensions?.EXT_structural_metadata;
+  const tables = sm?.propertyTables;
+  if (tables === undefined || tables.length === 0) {
+    return [];
+  }
+  const classes = sm?.schema?.classes;
+  return tables.map((table) => {
+    const count = table.count ?? 0;
+    const props = table.properties;
+    if (count <= 0 || props === undefined) {
+      return undefined;
+    }
+    const clsProps = table.class !== undefined ? classes?.[table.class]?.properties : undefined;
+    let chosenName: string | undefined;
+    for (const preferred of ['primitiveId', 'featureId', 'id']) {
+      if (props[preferred]?.values !== undefined) {
+        chosenName = preferred;
+        break;
+      }
+    }
+    if (chosenName === undefined) {
+      for (const k of Object.keys(props)) {
+        if (props[k]?.values !== undefined) {
+          chosenName = k;
+          break;
+        }
+      }
+    }
+    if (chosenName === undefined) {
+      return undefined;
+    }
+    const bvIdx = props[chosenName]?.values;
+    if (bvIdx === undefined) {
+      return undefined;
+    }
+    const bv = json.bufferViews?.[bvIdx];
+    if (bv === undefined) {
+      return undefined;
+    }
+    const src = buffers[bv.buffer];
+    if (src === undefined) {
+      return undefined;
+    }
+    const base = bv.byteOffset ?? 0;
+    const dv = new DataView(src.buffer, src.byteOffset + base, bv.byteLength);
+    const compType = clsProps?.[chosenName]?.componentType ?? 'UINT32';
+    const out = new Uint32Array(count);
+    if (compType === 'UINT8' || compType === 'INT8') {
+      if (dv.byteLength < count) return undefined;
+      for (let i = 0; i < count; i++) out[i] = dv.getUint8(i);
+    } else if (compType === 'UINT16' || compType === 'INT16') {
+      if (dv.byteLength < count * 2) return undefined;
+      for (let i = 0; i < count; i++) out[i] = dv.getUint16(i * 2, true);
+    } else if (compType === 'UINT32' || compType === 'INT32') {
+      if (dv.byteLength < count * 4) return undefined;
+      for (let i = 0; i < count; i++) out[i] = dv.getUint32(i * 4, true);
+    } else if (compType === 'UINT64' || compType === 'INT64') {
+      if (dv.byteLength < count * 8) return undefined;
+      for (let i = 0; i < count; i++) out[i] = Number(dv.getBigUint64(i * 8, true)) >>> 0;
+    } else {
+      return undefined;
+    }
+    return out;
+  });
 }
 
 function computeSmoothNormals(positions: Float32Array, indices: Uint32Array): Float32Array<ArrayBuffer> {
@@ -719,11 +871,18 @@ export function buildCompactNanitePbrModel(
     return baseUrl !== undefined ? new URL(img.uri, baseUrl).href : img.uri;
   };
 
+  const discardedMaterialIndices = new Set<number>();
   const materials: ParsedPbrMaterialDef[] = (json.materials ?? []).map((mat, index) => {
     const pbr = mat.pbrMetallicRoughness;
     const bcf = pbr?.baseColorFactor ?? [1, 1, 1, 1];
     const transmission = mat.extensions?.KHR_materials_transmission?.transmissionFactor ?? 0;
     const translucent = mat.alphaMode === 'BLEND' || transmission > 0.01;
+    const alphaCutoff = Math.min(1, Math.max(0, mat.alphaCutoff ?? 0.5));
+    const hasAlbedoTex = pbr?.baseColorTexture !== undefined;
+    const alphaMask = mat.alphaMode === 'MASK';
+    if (alphaMask && !hasAlbedoTex && (bcf[3] ?? 1) < alphaCutoff) {
+      discardedMaterialIndices.add(index);
+    }
     const clampTc = (tc: number | undefined): number =>
       Math.min(3, Math.max(0, Math.floor(tc ?? 0)));
     const albedoTexCoord = clampTc(pbr?.baseColorTexture?.texCoord);
@@ -731,20 +890,22 @@ export function buildCompactNanitePbrModel(
       pbr?.metallicRoughnessTexture?.texCoord ?? mat.occlusionTexture?.texCoord ?? albedoTexCoord
     );
     const normalTexCoord = clampTc(mat.normalTexture?.texCoord ?? albedoTexCoord);
+    const rawAlpha = bcf[3] ?? 1;
+    const resolvedAlpha =
+      mat.alphaMode === 'BLEND'
+        ? rawAlpha
+        : translucent
+          ? Math.min(rawAlpha, 0.35)
+          : rawAlpha;
     return {
       index,
       name: mat.name ?? `material_${index}`,
-      baseColorFactor: [
-        bcf[0] ?? 1,
-        bcf[1] ?? 1,
-        bcf[2] ?? 1,
-        translucent ? Math.min(bcf[3] ?? 1, 0.35) : (bcf[3] ?? 1),
-      ],
+      baseColorFactor: [bcf[0] ?? 1, bcf[1] ?? 1, bcf[2] ?? 1, resolvedAlpha],
       roughnessFactor: pbr?.roughnessFactor ?? 1,
       metallicFactor: pbr?.metallicFactor ?? 1,
       doubleSided: mat.doubleSided === true,
-      alphaMask: mat.alphaMode === 'MASK',
-      alphaCutoff: Math.min(1, Math.max(0, mat.alphaCutoff ?? 0.5)),
+      alphaMask,
+      alphaCutoff,
       translucent,
       texCoord: albedoTexCoord,
       albedoTexCoord,
@@ -774,10 +935,31 @@ export function buildCompactNanitePbrModel(
     normalUri: undefined,
   };
 
-  const primitives: BuiltNanitePbrPrimitive[] = [];
+  const propTables = parseStructuralMetadataIds(json, resolvedBuffers);
   const sceneIdx = json.scene ?? 0;
   const rootNodes = json.scenes?.[sceneIdx]?.nodes ?? (json.nodes ? json.nodes.map((_, i) => i) : []);
   const nodes = json.nodes ?? [];
+
+  // 1. Traverse hierarchy once, composing parent * node * EXT_mesh_gpu_instancing TRS and grouping
+  //    instances by shared glTF mesh index so each (mesh, prim) is clusterized exactly ONCE.
+  const placementsByMesh = new Map<number, BuiltNanitePbrInstance[]>();
+  const meshOrder: number[] = [];
+  const meshLabel = new Map<number, string>();
+  const scratchTrs = new Matrix4();
+  const scratchT = new Cartesian3();
+  const scratchQ = new Quaternion();
+  const scratchS = new Cartesian3();
+
+  const pushPlacement = (meshIdx: number, label: string, inst: BuiltNanitePbrInstance) => {
+    let list = placementsByMesh.get(meshIdx);
+    if (list === undefined) {
+      list = [];
+      placementsByMesh.set(meshIdx, list);
+      meshOrder.push(meshIdx);
+      meshLabel.set(meshIdx, label);
+    }
+    list.push(inst);
+  };
 
   const visit = (nodeIdx: number, parentMat: Matrix4) => {
     const node = nodes[nodeIdx];
@@ -785,69 +967,73 @@ export function buildCompactNanitePbrModel(
       return;
     }
     const world = Matrix4.multiply(parentMat, nodeLocalMatrix(node), new Matrix4());
-    if (node.mesh !== undefined) {
-      const mesh = json.meshes?.[node.mesh];
-      if (mesh !== undefined) {
-        for (let pIdx = 0; pIdx < mesh.primitives.length; pIdx++) {
-          const prim = mesh.primitives[pIdx]!;
-          const posAcc = prim.attributes.POSITION;
-          if (posAcc === undefined) {
-            continue;
-          }
-          const positions = readAccessorFloat32(json, resolvedBuffers, posAcc, 3);
-          const vCount = Math.floor(positions.length / 3);
-          const indices =
-            prim.indices !== undefined
-              ? readAccessorIndices(json, resolvedBuffers, prim.indices)
-              : Uint32Array.from({ length: vCount }, (_, i) => i);
-          const normals =
-            prim.attributes.NORMAL !== undefined
-              ? readAccessorFloat32(json, resolvedBuffers, prim.attributes.NORMAL, 3)
-              : computeSmoothNormals(positions, indices);
-          const uvSets: Float32Array[] = [];
-          let highestUvIdx = -1;
-          for (let s = 0; s < 4; s++) {
-            const acc = prim.attributes[`TEXCOORD_${s}`];
-            if (acc !== undefined) {
-              highestUvIdx = s;
-            }
-          }
-          for (let s = 0; s <= highestUvIdx; s++) {
-            const acc = prim.attributes[`TEXCOORD_${s}`];
-            uvSets.push(
-              acc !== undefined
-                ? readAccessorFloat32(json, resolvedBuffers, acc, 2)
-                : new Float32Array(vCount * 2)
-            );
-          }
+    if (node.mesh !== undefined && json.meshes?.[node.mesh] !== undefined) {
+      const label = node.name ?? String(nodeIdx);
+      const gpuInstAttrs = node.extensions?.EXT_mesh_gpu_instancing?.attributes;
+      if (gpuInstAttrs !== undefined) {
+        const tAcc = gpuInstAttrs.TRANSLATION;
+        const rAcc = gpuInstAttrs.ROTATION;
+        const sAcc = gpuInstAttrs.SCALE;
+        const tArr = tAcc !== undefined ? readAccessorFloat32(json, resolvedBuffers, tAcc, 3) : undefined;
+        const rArr = rAcc !== undefined ? readAccessorFloat32(json, resolvedBuffers, rAcc, 4) : undefined;
+        const sArr = sAcc !== undefined ? readAccessorFloat32(json, resolvedBuffers, sAcc, 3) : undefined;
+        const instCount =
+          tArr !== undefined
+            ? Math.floor(tArr.length / 3)
+            : rArr !== undefined
+              ? Math.floor(rArr.length / 4)
+              : sArr !== undefined
+                ? Math.floor(sArr.length / 3)
+                : 0;
 
-          const material =
-            prim.material !== undefined ? (materials[prim.material] ?? defaultMaterial) : defaultMaterial;
-          const cullMode: 0 | 1 | 2 = material.doubleSided ? 2 : 0;
-          const key = `nanitePbr:${node.name ?? nodeIdx}:m${node.mesh}:p${pIdx}:${material.name}`;
-          const built = clusterizeIndexedMeshToCompactNanite({
-            key,
-            positions,
-            normals,
-            ...(uvSets.length > 0 ? { uvSets } : {}),
-            indices,
-            cullMode,
-            blend: material.translucent,
-          });
-          primitives.push({
-            key,
-            materialIndex: material.index,
-            material,
-            worldMatrix: Matrix4.clone(world),
-            directory: built.directory,
-            clusters: built.clusters,
-            localBounds: built.localBounds,
-            spatialBounds: built.spatialBounds,
-            texelFactor: built.texelFactor,
-            vertexCount: built.totalVertices,
-            triangleCount: built.totalTriangles,
+        const featDef = node.extensions?.EXT_instance_features?.featureIds?.[0];
+        const featAttrIdx = featDef?.attribute ?? 0;
+        const propTable = featDef?.propertyTable;
+        const fidAcc = gpuInstAttrs[`_FEATURE_ID_${featAttrIdx}`];
+        const fidArr = fidAcc !== undefined ? readAccessorScalarUint(json, resolvedBuffers, fidAcc) : undefined;
+        const propIds = propTable !== undefined ? propTables[propTable] : undefined;
+
+        for (let k = 0; k < instCount; k++) {
+          scratchT.x = tArr !== undefined ? tArr[k * 3]! : 0;
+          scratchT.y = tArr !== undefined ? tArr[k * 3 + 1]! : 0;
+          scratchT.z = tArr !== undefined ? tArr[k * 3 + 2]! : 0;
+          let qx = rArr !== undefined ? rArr[k * 4]! : 0;
+          let qy = rArr !== undefined ? rArr[k * 4 + 1]! : 0;
+          let qz = rArr !== undefined ? rArr[k * 4 + 2]! : 0;
+          let qw = rArr !== undefined ? rArr[k * 4 + 3]! : 1;
+          const qLen = Math.hypot(qx, qy, qz, qw);
+          if (qLen > 1e-8) {
+            qx /= qLen;
+            qy /= qLen;
+            qz /= qLen;
+            qw /= qLen;
+          } else {
+            qx = 0;
+            qy = 0;
+            qz = 0;
+            qw = 1;
+          }
+          scratchQ.x = qx;
+          scratchQ.y = qy;
+          scratchQ.z = qz;
+          scratchQ.w = qw;
+          scratchS.x = sArr !== undefined ? sArr[k * 3]! : 1;
+          scratchS.y = sArr !== undefined ? sArr[k * 3 + 1]! : 1;
+          scratchS.z = sArr !== undefined ? sArr[k * 3 + 2]! : 1;
+          Matrix4.fromTranslationQuaternionRotationScale(scratchT, scratchQ, scratchS, scratchTrs);
+          const instWorld = Matrix4.multiply(world, scratchTrs, new Matrix4());
+          const row = fidArr !== undefined ? fidArr[k]! : undefined;
+          const featureId =
+            row !== undefined ? (propIds !== undefined ? propIds[row] : row) : undefined;
+          pushPlacement(node.mesh, label, {
+            worldMatrix: instWorld,
+            ...(featureId === undefined ? {} : { featureId }),
+            ...(propTable === undefined ? {} : { propertyTable: propTable }),
+            ...(row === undefined ? {} : { propertyRow: row }),
           });
         }
+      } else {
+        pushPlacement(node.mesh, label, { worldMatrix: Matrix4.clone(world) });
       }
     }
     for (const child of node.children ?? []) {
@@ -859,11 +1045,94 @@ export function buildCompactNanitePbrModel(
     visit(r, Matrix4.IDENTITY);
   }
 
+  // 2. Clusterize each referenced (mesh, primitive) once and attach all its placements.
+  const primitives: BuiltNanitePbrPrimitive[] = [];
+  const transformedSpheres: BoundingSphere[] = [];
+
+  for (let mi = 0; mi < meshOrder.length; mi++) {
+    const meshIdx = meshOrder[mi]!;
+    const mesh = json.meshes?.[meshIdx];
+    const placements = placementsByMesh.get(meshIdx);
+    if (mesh === undefined || placements === undefined || placements.length === 0) {
+      continue;
+    }
+    const label = meshLabel.get(meshIdx) ?? String(meshIdx);
+    for (let pIdx = 0; pIdx < mesh.primitives.length; pIdx++) {
+      const prim = mesh.primitives[pIdx]!;
+      if (prim.material !== undefined && discardedMaterialIndices.has(prim.material)) {
+        continue;
+      }
+      const posAcc = prim.attributes.POSITION;
+      if (posAcc === undefined) {
+        continue;
+      }
+      const positions = readAccessorFloat32(json, resolvedBuffers, posAcc, 3);
+      const vCount = Math.floor(positions.length / 3);
+      const indices =
+        prim.indices !== undefined
+          ? readAccessorIndices(json, resolvedBuffers, prim.indices)
+          : Uint32Array.from({ length: vCount }, (_, i) => i);
+      if (indices.length < 3) {
+        continue;
+      }
+      const normals =
+        prim.attributes.NORMAL !== undefined
+          ? readAccessorFloat32(json, resolvedBuffers, prim.attributes.NORMAL, 3)
+          : computeSmoothNormals(positions, indices);
+      const uvSets: Float32Array[] = [];
+      let highestUvIdx = -1;
+      for (let s = 0; s < 4; s++) {
+        const acc = prim.attributes[`TEXCOORD_${s}`];
+        if (acc !== undefined) {
+          highestUvIdx = s;
+        }
+      }
+      for (let s = 0; s <= highestUvIdx; s++) {
+        const acc = prim.attributes[`TEXCOORD_${s}`];
+        uvSets.push(
+          acc !== undefined
+            ? readAccessorFloat32(json, resolvedBuffers, acc, 2)
+            : new Float32Array(vCount * 2)
+        );
+      }
+
+      const material =
+        prim.material !== undefined ? (materials[prim.material] ?? defaultMaterial) : defaultMaterial;
+      const cullMode: 0 | 1 | 2 = material.doubleSided ? 2 : 0;
+      const key = `nanitePbr:${label}:m${meshIdx}:p${pIdx}:${material.name}`;
+      const built = clusterizeIndexedMeshToCompactNanite({
+        key,
+        positions,
+        normals,
+        ...(uvSets.length > 0 ? { uvSets } : {}),
+        indices,
+        cullMode,
+        blend: material.translucent,
+      });
+      primitives.push({
+        key,
+        materialIndex: material.index,
+        material,
+        worldMatrix: placements[0]!.worldMatrix,
+        instances: placements,
+        directory: built.directory,
+        clusters: built.clusters,
+        localBounds: built.localBounds,
+        spatialBounds: built.spatialBounds,
+        texelFactor: built.texelFactor,
+        vertexCount: built.totalVertices,
+        triangleCount: built.totalTriangles,
+      });
+      for (let k = 0; k < placements.length; k++) {
+        transformedSpheres.push(
+          BoundingSphere.transform(built.localBounds, placements[k]!.worldMatrix, new BoundingSphere())
+        );
+      }
+    }
+  }
+
   let localBounds = new BoundingSphere(Cartesian3.ZERO, 1);
-  if (primitives.length > 0) {
-    const transformedSpheres = primitives.map((p) =>
-      BoundingSphere.transform(p.localBounds, p.worldMatrix, new BoundingSphere())
-    );
+  if (transformedSpheres.length > 0) {
     localBounds = BoundingSphere.fromBoundingSpheres(transformedSpheres);
   }
 

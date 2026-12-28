@@ -119,7 +119,7 @@ test('NaniteSceneTable manages resources, DAG residency, instances, transforms, 
   t.after(n.close);
 
   const scene = NaniteSceneTable.create(n.backend, { maxBanks: 2 });
-  assert.equal(n.stats().backingCount, 7);
+  assert.equal(n.stats().backingCount, 8);
   assert.ok(scene.requestBaseWord < scene.historyBank0BaseWord);
   assert.ok(scene.historyBank0BaseWord < scene.historyBank1BaseWord);
 
@@ -201,10 +201,16 @@ test('NaniteSceneTable manages resources, DAG residency, instances, transforms, 
 
   assert.throws(() => scene.unregisterResource(res), Error);
 
-  // Trigger selectionState growth beyond initial 4096 request words and test settle(false) rollback + settle(true).
+  // 4,200 instances sharing ONE resource reuse the same per-resource requestSpan (O(resources), not O(instances)),
+  // while history slots remain per-instance and grow selectionState cleanly across settle(false) / settle(true).
   const hugeInstances = [];
   for (let i = 0; i < 4200; i++) {
     hugeInstances.push(scene.addInstance(res, { modelMatrix: identity }));
+  }
+  assert.equal(scene.requestHighWaterWords, 1, 'Shared resource requestSpan must stay O(resources)');
+  const extraResources = [];
+  for (let i = 0; i < 4100; i++) {
+    extraResources.push(scene.registerMznResource(dir));
   }
   const revBeforeGrowth = scene.bindingRevision;
   assert.ok(revBeforeGrowth > 0);
@@ -240,6 +246,9 @@ test('NaniteSceneTable manages resources, DAG residency, instances, transforms, 
   scene.removeInstance(instB);
   assert.equal(scene.instanceCount, 0);
   assert.equal(scene.diagnostics.transformCount, 0);
+  for (const r of extraResources) {
+    scene.unregisterResource(r);
+  }
   scene.unregisterResource(res);
   assert.equal(scene.resourceCount, 0);
 
@@ -742,16 +751,18 @@ test('NaniteCullPipeline adaptive step watermark shrinks cleanly and restores on
 
   for (let frame = 0; frame < 8; frame++) {
     cull.encodeMainCullAndBin(enc, pool, scene, dummyPyramidView, cullInput, hzbParams, false, true);
-    cull.encodePostCullAndGlass(enc, pool, scene, dummyHzb, cullInput, hzbParams, false, false, true);
+    cull.encodePostCull(enc, pool, scene, dummyPyramidView, 4, cullInput, hzbParams, false, true);
+    cull.encodeGlassCull(enc, pool, scene, dummyPyramidView, false, true);
     cull.settleDepthReadback(true);
     await Promise.resolve();
   }
-  assert.equal(cull.mainStepBudget, 2);
-  assert.equal(cull.postStepBudget, 1);
+  // P0-9: Full hierarchy depth is preserved (minDepth0=3 -> maxMainSteps=4, maxPostSteps=6; never shrinks to 2/1).
+  assert.equal(cull.mainStepBudget, 4);
+  assert.equal(cull.postStepBudget, 6);
   assert.equal(cull.traversalTruncationCount, 0);
   assert.equal(cull.consumeTraversalRetryNeeded(), false);
 
-  // Moving the camera bypasses shrunk static budgets so zoom/pan never truncates.
+  // Moving the camera runs full depth cleanly without truncation.
   nextMainOut = 2;
   nextPostOut = 2;
   const movedInput = {
@@ -759,17 +770,19 @@ test('NaniteCullPipeline adaptive step watermark shrinks cleanly and restores on
     currentCameraWC: { x: 0, y: 0, z: 90 },
   };
   cull.encodeMainCullAndBin(enc, pool, scene, dummyPyramidView, movedInput, hzbParams, false, true);
-  cull.encodePostCullAndGlass(enc, pool, scene, dummyHzb, movedInput, hzbParams, false, false, true);
+  cull.encodePostCull(enc, pool, scene, dummyPyramidView, 4, movedInput, hzbParams, false, true);
+  cull.encodeGlassCull(enc, pool, scene, dummyPyramidView, false, true);
   cull.settleDepthReadback(true);
   await Promise.resolve();
   assert.equal(cull.traversalTruncationCount, 0);
   assert.equal(cull.consumeTraversalRetryNeeded(), false);
 
-  // Trigger truncation on stationary post pass (encodedPostSteps=1, postOut=1).
+  // Trigger truncation when postOut hits encodedPostSteps (6).
   nextMainOut = 1;
-  nextPostOut = 1;
+  nextPostOut = 6;
   cull.encodeMainCullAndBin(enc, pool, scene, dummyPyramidView, cullInput, hzbParams, false, true);
-  cull.encodePostCullAndGlass(enc, pool, scene, dummyHzb, cullInput, hzbParams, false, false, true);
+  cull.encodePostCull(enc, pool, scene, dummyPyramidView, 4, cullInput, hzbParams, false, true);
+  cull.encodeGlassCull(enc, pool, scene, dummyPyramidView, false, true);
   cull.settleDepthReadback(true);
   await Promise.resolve();
   assert.equal(cull.postStepBudget, 6);
@@ -788,9 +801,9 @@ test('NaniteCullPipeline adaptive step watermark shrinks cleanly and restores on
   nextMainOut = 1;
   nextPostOut = 0;
   cull.encodeMainCullAndBin(enc, pool, scene, dummyPyramidView, cullInput, hzbParams, false, true);
-  cull.encodePostCullAndGlass(enc, pool, scene, dummyHzb, cullInput, hzbParams, false, false, true);
+  cull.encodePostCull(enc, pool, scene, dummyPyramidView, 4, cullInput, hzbParams, false, true);
   cull.encodeMainCullAndBin(enc, pool, scene, dummyPyramidView, cullInput, hzbParams, false, true);
-  cull.encodePostCullAndGlass(enc, pool, scene, dummyHzb, cullInput, hzbParams, false, false, true);
+  cull.encodePostCull(enc, pool, scene, dummyPyramidView, 4, cullInput, hzbParams, false, true);
   cull.settleDepthReadback(true);
   await Promise.resolve();
   assert.equal(cull.candidateCapacity, prevCandCap * 2);
@@ -811,7 +824,7 @@ test('NaniteCullPipeline adaptive step watermark shrinks cleanly and restores on
   nextOccInstOverflow = 2048;
   nextVisInstOverflow = 512;
   cull.encodeMainCullAndBin(enc, pool, scene, dummyPyramidView, cullInput, hzbParams, false, true);
-  cull.encodePostCullAndGlass(enc, pool, scene, dummyHzb, cullInput, hzbParams, false, false, true);
+  cull.encodePostCull(enc, pool, scene, dummyPyramidView, 4, cullInput, hzbParams, false, true);
   cull.settleDepthReadback(true);
   await Promise.resolve();
   assert.equal(cull.occludedInstanceCapacity, prevOccInstCap * 2);

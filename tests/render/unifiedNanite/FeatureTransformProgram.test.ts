@@ -263,8 +263,8 @@ test('NaniteFeatureTransformPass preserves previous custom program on compilatio
   assert.equal(slot1, 0);
   assert.equal(
     slot2,
-    res1.nodeCount * 4 + 1,
-    'trailing root slot must be reserved after nodeCount * 4 child slots'
+    res1.nodeCount * 4 + 2,
+    'header + nodeCount * 4 child slots + trailing root slot must be reserved'
   );
   scene.activateResourceDynNodeBounds(res1);
 

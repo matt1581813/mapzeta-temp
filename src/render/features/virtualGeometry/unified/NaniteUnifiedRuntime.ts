@@ -33,7 +33,7 @@ import { NaniteDynamicControlCoordinator } from './NaniteDynamicControlCoordinat
 import { NaniteFeatureStylePool } from './NaniteFeatureStylePool.js';
 import type { NaniteFeatureTransformPass } from './NaniteFeatureTransformPass.js';
 import { NaniteFeedback, type NaniteFeedbackCallbacks } from './NaniteFeedback.js';
-import { NaniteHzbPyramid } from './NaniteHzbPyramid.js';
+import { NaniteHlodController } from './NaniteHlodController.js';
 import {
   NANITE_BINS_PER_BANK,
   NANITE_DEFAULT_MAX_BYTES,
@@ -88,6 +88,7 @@ export class NaniteUnifiedRuntime {
   private readonly _mznModels = new Map<number, MountedMznModelContext>();
   private readonly _pickAndStats: NanitePickAndStatsTracker;
   private readonly _styles: NaniteStyleController;
+  private readonly _hlod: NaniteHlodController;
   private readonly _dynamicControl: NaniteDynamicControlCoordinator;
   private readonly _mznStreamer: MznPageStreamer;
   private readonly _mountHost: NaniteModelMountHost;
@@ -121,6 +122,7 @@ export class NaniteUnifiedRuntime {
     orthographic: boolean;
     includeResidentDemand: boolean;
     commitHistory: boolean;
+    minInstancePixels: number;
     currentRelativeViewProjection?: Matrix4;
     currentCameraWC?: Cartesian3;
   } = {
@@ -135,6 +137,7 @@ export class NaniteUnifiedRuntime {
     orthographic: false,
     includeResidentDemand: true,
     commitHistory: true,
+    minInstancePixels: 1.25,
   };
   private _lastFineSelectionSpatialRev = -1;
 
@@ -160,13 +163,8 @@ export class NaniteUnifiedRuntime {
   private _cullOrtho = false;
 
   private _hasHzbHistory = false;
-  private _hzbBuiltThisFrame = false;
-  private readonly _hzbViewProjection = new Matrix4();
-  private readonly _hzbViewMatrix = new Matrix4();
-  private readonly _hzbEye = new Cartesian3();
+  private _hzbCommittedThisFrame = false;
   private readonly _pendingHzbViewProjection = new Matrix4();
-  private readonly _pendingHzbViewMatrix = new Matrix4();
-  private readonly _pendingHzbEye = new Cartesian3();
   private _hzbTransformRevision = -1;
   private _hzbResidencyRevision = -1;
   private _hzbActiveInstanceRevision = -1;
@@ -201,11 +199,11 @@ export class NaniteUnifiedRuntime {
     private readonly _raster: NaniteRasterPass,
     private readonly _vis: NaniteVisibilityPass,
     private readonly _textureBank: NaniteTextureBank,
-    private readonly _hzb: NaniteHzbPyramid,
     private readonly _feedback: NaniteFeedback,
     private readonly _viewUniforms: ModelViewUniforms
   ) {
     this._pickAndStats = new NanitePickAndStatsTracker(_backend);
+    this._hlod = new NaniteHlodController(_scene);
     this._styles = new NaniteStyleController(
       _stylePool,
       _pool,
@@ -237,6 +235,15 @@ export class NaniteUnifiedRuntime {
       onReselectOnly: () => {
         this._forceReselect = true;
       },
+      onGlobalTransformActiveChanged: (active, modelIds) => {
+        if (this._hlod.setExplodeForcedFine(active, modelIds)) {
+          this._hasHzbHistory = false;
+          this._cull.invalidateCommittedHistory();
+          this._forceReselect = true;
+          this.clusterOcclusionRevision++;
+          this._feedback.markDirty();
+        }
+      },
     });
     const markReselectAndFeedback = () => {
       this._forceReselect = true;
@@ -258,6 +265,7 @@ export class NaniteUnifiedRuntime {
       vis: _vis,
       textureBank: _textureBank,
       styles: this._styles,
+      hlod: this._hlod,
       resources: _resources,
       mznStreamer: this._mznStreamer,
       pbrModels: this._pbrModels,
@@ -298,7 +306,6 @@ export class NaniteUnifiedRuntime {
     let raster: NaniteRasterPass | undefined;
     let textureBank: NaniteTextureBank | undefined;
     let vis: NaniteVisibilityPass | undefined;
-    let hzb: NaniteHzbPyramid | undefined;
     let feedback: NaniteFeedback | undefined;
     let viewUniforms: ModelViewUniforms | undefined;
     try {
@@ -306,6 +313,7 @@ export class NaniteUnifiedRuntime {
       stylePool = new NaniteFeatureStylePool(backend, outlines);
       feedback = NaniteFeedback.create(backend);
       const initSettled = await Promise.allSettled([
+        scene.initGpuTransformUpdater(),
         NaniteCullPipeline.create(backend, { maxBanks: pool.geometry.maxBanks }).then((v) => {
           cull = v;
         }),
@@ -322,9 +330,7 @@ export class NaniteUnifiedRuntime {
               : { initialResolveVariant: options.initialResolveVariant }),
           });
         }),
-        NaniteHzbPyramid.create(backend, { halfResolution: true }).then((v) => {
-          hzb = v;
-        }),
+        backend.ensureSharedHzbReady(),
         ModelViewUniforms.create(backend).then((v) => {
           viewUniforms = v;
         }),
@@ -343,7 +349,6 @@ export class NaniteUnifiedRuntime {
         raster!,
         vis!,
         textureBank!,
-        hzb!,
         feedback,
         viewUniforms!
       );
@@ -352,7 +357,6 @@ export class NaniteUnifiedRuntime {
     } catch (error) {
       viewUniforms?.destroy();
       feedback?.destroy();
-      hzb?.destroy();
       vis?.destroy();
       textureBank?.destroy();
       raster?.destroy();
@@ -452,7 +456,7 @@ export class NaniteUnifiedRuntime {
   }
 
   get hasGlass(): boolean {
-    return this._visibleGlassCount > 0 || this._styles.dynamicGlassCount > 0;
+    return this._visibleGlassCount > 0 || this._hlod.visibleGlassCount > 0 || this._styles.dynamicGlassCount > 0;
   }
 
   get hasActiveOutlines(): boolean {
@@ -651,6 +655,7 @@ export class NaniteUnifiedRuntime {
     return {
       pool: this._pool.diagnostics,
       scene: this._scene.diagnostics,
+      hlod: this._hlod.inspectStats(),
       visibleCapacity: this._cull.maxVisibleClusters,
       feedbackSnapshots: this._feedback.snapshots,
       fineResources: 0,
@@ -708,6 +713,16 @@ export class NaniteUnifiedRuntime {
       this._lastFineSelectionSpatialRev = spatialRev;
     }
 
+    if (this._hlod.hasModels && (baseViewChanged || this._hlod.dirty)) {
+      if (this._hlod.update(this._camPos, this._cullProjY, Math.max(1, height), this._cullOrtho)) {
+        this._hasHzbHistory = false;
+        this._cull.invalidateCommittedHistory();
+        this._forceReselect = true;
+        this.clusterOcclusionRevision++;
+        this._feedback.markDirty();
+      }
+    }
+
     const now = performance.now();
     this._pool.reclaimIdleTailBanks(now);
     if (this._textureBank.hasMaterials) {
@@ -725,9 +740,13 @@ export class NaniteUnifiedRuntime {
     const base = this._baseView;
     const height = this._backend.height;
     this._scene.updateCurrentViewTransform(this._rasterView.relativeViewProjection);
-    this._flushTx = this._scene.flush(encoder);
+    let instExplodeMoved = false;
+    this._flushTx = this._scene.flush(encoder, (enc) => {
+      instExplodeMoved = this._dynamicControl.encodeInstanceExplodePass(enc);
+      return instExplodeMoved;
+    });
     this._stylePool.flush(encoder);
-    if (this._dynamicControl.encodeTransformPass(encoder, performance.now())) {
+    if (this._dynamicControl.encodeTransformPass(encoder, performance.now()) || instExplodeMoved) {
       this._forceReselect = true;
     }
 
@@ -803,30 +822,28 @@ export class NaniteUnifiedRuntime {
   prepareClusterVisibility(
     encoder: GPUCommandEncoder,
     depth: SceneDepthSnapshot,
-    frameView: FrameView
-  ): boolean {
-    if (this._hzb.ensureForDepth(depth)) {
-      this._hasHzbHistory = false;
-      this._cull.invalidateCommittedHistory();
+    frameView: FrameView,
+    sharedHzb: {
+      readonly historyHzbView: GPUTextureView;
+      readonly historyValid: boolean;
+      readonly prevRelativeViewProjection: Matrix4;
+      readonly prevCameraWC: Cartesian3;
     }
+  ): boolean {
     this._vis.ensureForDepth(depth);
     const cullInput = this._latestCullInput;
-    const pyramidView = this._hzb.pyramidView;
-    if (cullInput === undefined || pyramidView === undefined) {
+    if (cullInput === undefined) {
       return false;
     }
-    let historyValid =
-      this._hasHzbHistory && Cartesian3.distanceSquared(frameView.positionWC, this._hzbEye) <= 100 * 100;
-    for (let axis = 0; historyValid && axis < 3; axis++) {
-      const a = frameView.viewMatrix;
-      const b = this._hzbViewMatrix;
-      const dot = a[axis]! * b[axis]! + a[axis + 4]! * b[axis + 4]! + a[axis + 8]! * b[axis + 8]!;
-      historyValid = dot >= 0.25881904510252074;
+    const historyValid = sharedHzb.historyValid;
+    if (!historyValid) {
+      this._hasHzbHistory = false;
+      this._cull.invalidateCommittedHistory();
     }
     this._frameCommitHistory = true;
     this._pendingHistoryCommit = false;
     const explodeCull = this._dynamicControl.getExplodeCullParams(
-      this._hasHzbHistory,
+      historyValid && this._hasHzbHistory,
       this._hzbTransformRevision,
       this._hzbResidencyRevision,
       this._hzbActiveInstanceRevision
@@ -837,11 +854,11 @@ export class NaniteUnifiedRuntime {
       encoder,
       this._pool,
       this._scene,
-      pyramidView,
+      sharedHzb.historyHzbView,
       this._cullInputScratch,
       {
-        relativeViewProjection: historyValid ? this._hzbViewProjection : frameView.relativeViewProjection,
-        cameraWC: historyValid ? this._hzbEye : frameView.positionWC,
+        relativeViewProjection: historyValid ? sharedHzb.prevRelativeViewProjection : frameView.relativeViewProjection,
+        cameraWC: historyValid ? sharedHzb.prevCameraWC : frameView.positionWC,
         depthWidth: depth.width,
         depthHeight: depth.height,
         historyValid,
@@ -857,8 +874,13 @@ export class NaniteUnifiedRuntime {
     return historyValid;
   }
 
-  buildClusterRecovery(encoder: GPUCommandEncoder, depth: SceneDepthSnapshot, frameView: FrameView): void {
-    this._hzb.ensureForDepth(depth);
+  buildClusterRecovery(
+    encoder: GPUCommandEncoder,
+    depth: SceneDepthSnapshot,
+    frameView: FrameView,
+    currentHzbView: GPUTextureView,
+    currentHzbMipCount: number
+  ): void {
     this._vis.ensureForDepth(depth);
     const cullInput = this._latestCullInput;
     if (cullInput === undefined) {
@@ -872,11 +894,12 @@ export class NaniteUnifiedRuntime {
     );
     this._cullInputScratch.currentRelativeViewProjection = frameView.relativeViewProjection;
     this._cullInputScratch.currentCameraWC = frameView.positionWC;
-    this._cull.encodePostCullAndGlass(
+    this._cull.encodePostCull(
       encoder,
       this._pool,
       this._scene,
-      this._hzb,
+      currentHzbView,
+      currentHzbMipCount,
       this._cullInputScratch,
       {
         relativeViewProjection: frameView.relativeViewProjection,
@@ -886,20 +909,29 @@ export class NaniteUnifiedRuntime {
         historyValid: true,
       },
       this.hasGlass,
-      this._hadGlassLastClassify,
       this._frameCommitHistory,
       this._styles.maxFeatureBoundExpandMeters,
       this._stylePool.buffer,
       explodeCull
     );
-    this._hadGlassLastClassify = this.hasGlass;
-    this._hzbBuiltThisFrame = true;
+    this._hzbCommittedThisFrame = true;
     Matrix4.clone(frameView.relativeViewProjection, this._pendingHzbViewProjection);
-    Matrix4.clone(frameView.viewMatrix, this._pendingHzbViewMatrix);
-    Cartesian3.clone(frameView.positionWC, this._pendingHzbEye);
     if (this._hasHzbHistory || this._hadSubmittedFrame) {
       this._feedback.encodeCopy(encoder, this._scene, performance.now());
     }
+  }
+
+  encodeGlassCull(encoder: GPUCommandEncoder, finalHzbView: GPUTextureView): void {
+    this._cull.encodeGlassCull(
+      encoder,
+      this._pool,
+      this._scene,
+      finalHzbView,
+      this.hasGlass,
+      this._hadGlassLastClassify,
+      this._stylePool.buffer
+    );
+    this._hadGlassLastClassify = this.hasGlass;
   }
 
   encodeVisMain(
@@ -907,9 +939,14 @@ export class NaniteUnifiedRuntime {
     depth: SceneDepthSnapshot,
     frameView: FrameView,
     temporal: TemporalGeometry | undefined,
-    reusingVisibility: boolean
+    reusingVisibility: boolean,
+    preserveDepth = false
   ): void {
     const rasterView = this._rasterView ?? frameView;
+    const prevView = temporal?.history.valid
+      ? temporal.history.previousRelativeViewProjection
+      : rasterView.relativeViewProjection;
+    this._scene.encodePreviousViewTransform(encoder, prevView);
     this._vis.encodeVisMain(
       encoder,
       depth,
@@ -923,7 +960,8 @@ export class NaniteUnifiedRuntime {
       this._colorScale,
       this._cutRebuiltThisFrame,
       this._hadSubmittedFrame,
-      this._backend.frameSubmissionSerial + 1
+      this._backend.frameSubmissionSerial + 1,
+      preserveDepth
     );
   }
 
@@ -933,33 +971,6 @@ export class NaniteUnifiedRuntime {
 
   encodeVisClassify(encoder: GPUCommandEncoder, depth: SceneDepthSnapshot): void {
     this._vis.encodeVisClassify(encoder, depth);
-  }
-
-  captureClusterHistoryHzb(
-    encoder: GPUCommandEncoder,
-    depth: SceneDepthSnapshot,
-    frameView: FrameView,
-    force: boolean
-  ): void {
-    const resized = this._hzb.ensureForDepth(depth);
-    if (resized && !force) {
-      return;
-    }
-    const pass = encoder.beginComputePass({ label: 'nanite.hzbHistory' });
-    if (force) {
-      this._hzb.encodeBuild(pass);
-    } else {
-      this._hzb.encodeBuildIndirect(
-        pass,
-        this._cull.indirectArgsBuffer,
-        this._cull.hzbRefreshDispatchOffsetBytes
-      );
-    }
-    pass.end();
-    this._hzbBuiltThisFrame = true;
-    Matrix4.clone(frameView.relativeViewProjection, this._pendingHzbViewProjection);
-    Matrix4.clone(frameView.viewMatrix, this._pendingHzbViewMatrix);
-    Cartesian3.clone(frameView.positionWC, this._pendingHzbEye);
   }
 
   encodeSurface(
@@ -1023,15 +1034,12 @@ export class NaniteUnifiedRuntime {
 
     if (submitted) {
       this._hadSubmittedFrame = true;
-      if (this._hzbBuiltThisFrame) {
-        Matrix4.clone(this._pendingHzbViewProjection, this._hzbViewProjection);
-        Matrix4.clone(this._pendingHzbViewMatrix, this._hzbViewMatrix);
-        Cartesian3.clone(this._pendingHzbEye, this._hzbEye);
+      if (this._hzbCommittedThisFrame) {
         this._hasHzbHistory = true;
         this._hzbTransformRevision = this._dynamicControl.spatialTransformRevision;
         this._hzbResidencyRevision = this._scene.residencyRevision;
         this._hzbActiveInstanceRevision = this._scene.activeInstanceRevision;
-        this._scene.commitHzbView(this._hzbViewProjection);
+        this._scene.commitHzbView(this._pendingHzbViewProjection);
       }
       this._feedback.onSubmitted(
         this._scene,
@@ -1050,7 +1058,7 @@ export class NaniteUnifiedRuntime {
       this._backend.frameSubmissionSerial,
       () => this._closed
     );
-    this._hzbBuiltThisFrame = false;
+    this._hzbCommittedThisFrame = false;
   }
 
   async destroy(): Promise<void> {
@@ -1061,6 +1069,7 @@ export class NaniteUnifiedRuntime {
     for (const pbrModel of Array.from(this._pbrModels)) {
       pbrModel.destroy();
     }
+    this._hlod.clear();
     this._mznStreamer.destroy();
     await this._feedback.whenIdle();
     await this._pickAndStats.destroy();
@@ -1069,7 +1078,6 @@ export class NaniteUnifiedRuntime {
     this._textureBank.destroy();
     this._raster.destroy();
     this._cull.destroy();
-    this._hzb.destroy();
     this._feedback.destroy();
     this._stylePool.destroy();
     this._scene.destroy();

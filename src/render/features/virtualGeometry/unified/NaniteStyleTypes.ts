@@ -39,6 +39,9 @@ export interface StyleTileRegistration {
   getResidentPagesForGeometry(geometry: number): readonly StyleResidentPageInfo[];
   onPrecomputedBoundsReady?(bounds: DecodedFeatureBounds): void;
   onTransformActivationChanged?(active: boolean, bounds: DecodedFeatureBounds | undefined): void;
+  isComponentHlodVisible?(component: number): boolean;
+  onComponentStyleOverrideChanged?(component: number, active: boolean): void;
+  onModelStyleOverrideChanged?(active: boolean): void;
 }
 
 export interface StoredStyleLayer {
@@ -179,6 +182,9 @@ export interface TileStyleRecord {
   readonly reducedPages: Set<string>;
   readonly inflightPages: Map<string, InflightFeaturePage>;
   allCatalog: TileAllFeatureCatalog | null | undefined;
+  instanceExplodeComponents: readonly number[] | undefined;
+  instanceExplodeLocalIds: readonly number[] | undefined;
+  instanceExplodeApplied: boolean;
   precomputedBounds: DecodedFeatureBounds | null | undefined;
   precomputedBoundsNotified: boolean;
   transformActive: boolean;

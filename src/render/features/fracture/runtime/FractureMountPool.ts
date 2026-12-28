@@ -13,6 +13,7 @@ import {
   MAX_INDICES,
   MAX_PIECES,
   MAX_VERTICES,
+  PIECE_BOUNDS_SPAN_BYTES,
   PIECE_INIT_BYTES,
   PIECE_META_BYTES,
   POSE_ANCHOR_BYTES,
@@ -322,6 +323,7 @@ export function retirePieceInternal(
   writeMountBuffer(s, gpu.pieceMeta.buffer, slot * PIECE_META_BYTES + 4, zeroAlive);
   writeMountBuffer(s, gpu.pieceInit.buffer, slot * PIECE_INIT_BYTES + 60, zeroAlive);
   writeMountBuffer(s, gpu.poseAnchors.buffer, slot * POSE_ANCHOR_BYTES + 76, zeroAlive);
+  writeMountBuffer(s, gpu.pieceBoundsSpan.buffer, slot * PIECE_BOUNDS_SPAN_BYTES + 28, zeroAlive);
   if (s.cpuPoseAnchorsU32 !== undefined) {
     s.cpuPoseAnchorsU32[slot * POSE_ANCHOR_FLOATS + 19] = 0;
   }
@@ -540,6 +542,10 @@ export function mountFractureInternal(
   const metaF32 = new Float32Array(metaBuf);
   const metaU32 = new Uint32Array(metaBuf);
 
+  const boundsSpanBuf = new ArrayBuffer(PIECE_BOUNDS_SPAN_BYTES);
+  const boundsSpanF32 = new Float32Array(boundsSpanBuf);
+  const boundsSpanU32 = new Uint32Array(boundsSpanBuf);
+
   const stateBuf = new Float32Array(16); // 4 x vec4f
   const matBuf = new Float32Array(12); // 3 x vec4f
 
@@ -746,22 +752,69 @@ export function mountFractureInternal(
       localIdx[k] = remapped;
     }
     const localPos = new Float32Array(new ArrayBuffer(touchedSrcVerts.length * 3 * 4));
+    let bMinX = Infinity;
+    let bMinY = Infinity;
+    let bMinZ = Infinity;
+    let bMaxX = -Infinity;
+    let bMaxY = -Infinity;
+    let bMaxZ = -Infinity;
     for (let k = 0; k < touchedSrcVerts.length; k++) {
       const srcV = touchedSrcVerts[k]!;
       const px = pkg.positions[srcV * 3]!;
       const py = pkg.positions[srcV * 3 + 1]!;
       const pz = pkg.positions[srcV * 3 + 2]!;
+      let vx: number;
+      let vy: number;
+      let vz: number;
       if (transformVertsToEnu) {
-        localPos[k * 3] = xfM0 * px + xfM4 * py + xfM8 * pz;
-        localPos[k * 3 + 1] = xfM1 * px + xfM5 * py + xfM9 * pz;
-        localPos[k * 3 + 2] = xfM2 * px + xfM6 * py + xfM10 * pz;
+        vx = xfM0 * px + xfM4 * py + xfM8 * pz;
+        vy = xfM1 * px + xfM5 * py + xfM9 * pz;
+        vz = xfM2 * px + xfM6 * py + xfM10 * pz;
       } else {
-        localPos[k * 3] = px;
-        localPos[k * 3 + 1] = py;
-        localPos[k * 3 + 2] = pz;
+        vx = px;
+        vy = py;
+        vz = pz;
+      }
+      localPos[k * 3] = vx;
+      localPos[k * 3 + 1] = vy;
+      localPos[k * 3 + 2] = vz;
+      if (vx < bMinX) {
+        bMinX = vx;
+      }
+      if (vy < bMinY) {
+        bMinY = vy;
+      }
+      if (vz < bMinZ) {
+        bMinZ = vz;
+      }
+      if (vx > bMaxX) {
+        bMaxX = vx;
+      }
+      if (vy > bMaxY) {
+        bMaxY = vy;
+      }
+      if (vz > bMaxZ) {
+        bMaxZ = vz;
       }
       localVertRemap[srcV] = -1;
     }
+    if (!Number.isFinite(bMinX)) {
+      bMinX = -hxExt;
+      bMinY = -hyExt;
+      bMinZ = -hzExt;
+      bMaxX = hxExt;
+      bMaxY = hyExt;
+      bMaxZ = hzExt;
+    }
+    boundsSpanF32[0] = bMinX;
+    boundsSpanF32[1] = bMinY;
+    boundsSpanF32[2] = bMinZ;
+    boundsSpanU32[3] = (baseIndexCursor + spanOffset) >>> 0;
+    boundsSpanF32[4] = bMaxX;
+    boundsSpanF32[5] = bMaxY;
+    boundsSpanF32[6] = bMaxZ;
+    boundsSpanU32[7] = ((spanCount & 0x7fffffff) | (desc.translucent ? 0x80000000 : 0)) >>> 0;
+    writeMountBuffer(s, gpu.pieceBoundsSpan.buffer, slot * PIECE_BOUNDS_SPAN_BYTES, boundsSpanBuf);
 
     // Mark arrivalSec = -1 so the very first render encode anchors launch time cleanly to the
     // live monotonic clock instead of inheriting a stale timestamp from an earlier idle period.

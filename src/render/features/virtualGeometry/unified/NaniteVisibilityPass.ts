@@ -274,7 +274,8 @@ export class NaniteVisibilityPass {
     colorScale: number,
     cutRebuilt: boolean,
     historyValid: boolean,
-    frameSerial = 0
+    frameSerial = 0,
+    preserveDepth = false
   ): void {
     this._requireAlive();
     this._bindings.ensureForDepth(depth);
@@ -340,7 +341,7 @@ export class NaniteVisibilityPass {
       depthStencilAttachment: {
         view: depth.view,
         depthClearValue: 0,
-        depthLoadOp: 'clear',
+        depthLoadOp: preserveDepth ? 'load' : 'clear',
         depthStoreOp: 'store',
       },
     });
@@ -704,7 +705,7 @@ export class NaniteVisibilityPass {
       this._pickGpuPipeline = createNaniteVisPickPipeline(this._backend.device, {
         visPickDataLayout: this.visPickDataLayout,
         resolveBankLayout: this.resolveBankLayout,
-        emptyLayout: this.emptyLayout,
+        visPickDepthLayout: pick.owner.visPickDepthLayout,
         tokenLayout: pick.owner.tokenLayout,
       });
     }
@@ -714,7 +715,7 @@ export class NaniteVisibilityPass {
     const resolveBankGroups = this._bindings.resolveBankGroups;
     pass.setPipeline(this._pickGpuPipeline);
     pass.setBindGroup(0, this._bindings.visPickGroup);
-    pass.setBindGroup(2, this._emptyGroup);
+    pass.setBindGroup(2, pick.visPickDepthGroup);
     for (let bg = 0; bg < activeBatchCount; bg++) {
       pass.setBindGroup(1, resolveBankGroups[bg]!);
       pass.draw(3, 1, 0, bg);

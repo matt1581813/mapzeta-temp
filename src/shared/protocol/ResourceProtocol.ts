@@ -7,6 +7,7 @@ import type { RigidBodyCommand, RigidBodyEvent } from './RigidBodyProtocol.js';
 import { readModelPreparationResult } from '../data/ModelPreparation.js';
 import { readEllipsoidTileData } from '../data/EllipsoidTile.js';
 import { readTerrainRgbMesh } from '../terrain/TerrainRgb.js';
+import { readQuantizedMeshResult } from '../terrain/QuantizedMesh.js';
 import { readTerrainFillResult } from '../data/TerrainFillRequest.js';
 import { readMeshoptGeometryResult } from '../data/MeshoptGeometry.js';
 import { readMeshoptGpuGeometryData } from '../data/MeshoptGpuGeometry.js';
@@ -87,6 +88,7 @@ export type ResourceOperationKind =
   | 'ellipsoid'
   | 'terrainFill'
   | 'terrainRgb'
+  | 'quantizedMesh'
   | 'nativeStream'
   | 'meshoptGeometry'
   | 'meshoptGpuGeometry'
@@ -221,6 +223,7 @@ export function readResourceCommand(value: unknown): ResourceCommand {
     raw.operation !== 'ellipsoid' &&
     raw.operation !== 'terrainFill' &&
     raw.operation !== 'terrainRgb' &&
+    raw.operation !== 'quantizedMesh' &&
     raw.operation !== 'nativeStream' &&
     raw.operation !== 'meshoptGeometry' &&
     raw.operation !== 'meshoptGpuGeometry' &&
@@ -297,6 +300,7 @@ export function readResourceReply(value: unknown): ResourceReply {
       raw.operation !== 'ellipsoid' &&
       raw.operation !== 'terrainFill' &&
       raw.operation !== 'terrainRgb' &&
+      raw.operation !== 'quantizedMesh' &&
       raw.operation !== 'nativeStream' &&
       raw.operation !== 'meshoptGeometry' &&
       raw.operation !== 'meshoptGpuGeometry' &&
@@ -337,6 +341,8 @@ export function readResourceReply(value: unknown): ResourceReply {
             ? readNativeStreamResult(raw.result)
             : raw.operation === 'terrainRgb'
                   ? readTerrainRgbMesh(raw.result)
+                  : raw.operation === 'quantizedMesh'
+                    ? readQuantizedMeshResult(raw.result)
                   : raw.operation === 'model'
                     ? readModelPreparationResult(raw.result)
                     : raw.operation === 'ellipsoid'

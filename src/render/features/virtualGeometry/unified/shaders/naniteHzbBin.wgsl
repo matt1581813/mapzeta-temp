@@ -118,10 +118,6 @@ fn allocatePhaseBins(
       let glassCount = min(atomicLoad(&phaseHzbState[2u]), maxVisible);
       writeDispatchSlot(4u, computeLinearDispatch64(glassCount, maxWgDim));
       writeDispatchSlot(5u, computeLinearDispatch64(postCount, maxWgDim));
-      for (var d = 0u; d < 4u; d++) {
-        let dims = select(vec4u(0u, 0u, 1u, 0u), hzbParams.hzbDims[d], postCount > 0u);
-        writeDispatchSlot(6u + d, dims);
-      }
     } else {
       let glassAccepted = min(atomicLoad(&phaseHzbState[4u]), maxVisible);
       atomicStore(&phaseHzbState[4u], glassAccepted);
@@ -149,7 +145,8 @@ fn scatterPhaseBins(
   if (idx >= count) {
     return;
   }
-  scatterItem(phase, hzbParams.info1.x + idx * 2u);
+  let baseWord = select(hzbParams.info1.x, hzbParams.info1.z, phase == 2u);
+  scatterItem(phase, baseWord + idx * 2u);
 }
 
 @compute @workgroup_size(64)

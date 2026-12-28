@@ -54,6 +54,29 @@ fn shadeNaniteArchitectural(
   return vec4f(litBase.rgb * diffuseLight + additive, litBase.a);
 }
 
+// Recover exact world-space normal via cofactor of the instance's 3x3 linear basis (handling
+// arbitrary instance rotations and non-uniform scales accurately) and express it in local ENU.
+fn localNormalToArchEnu(localN: vec3f, currMat: mat4x4f) -> vec3f {
+  let col0 = (vf.invCurrRelativeVP * currMat[0]).xyz;
+  let col1 = (vf.invCurrRelativeVP * currMat[1]).xyz;
+  let col2 = (vf.invCurrRelativeVP * currMat[2]).xyz;
+  let cof0 = cross(col1, col2);
+  let cof1 = cross(col2, col0);
+  let cof2 = cross(col0, col1);
+  let worldN = cof0 * localN.x + cof1 * localN.y + cof2 * localN.z;
+  let lenSq = dot(worldN, worldN);
+  if (lenSq <= 1e-12) {
+    return vec3f(0.0, 0.0, 1.0);
+  }
+  let wn = worldN * inverseSqrt(lenSq);
+  let up = mzSafeNormal(vf.enuUp.xyz);
+  let eastRaw = cross(vec3f(0.0, 0.0, 1.0), up);
+  let eastLenSq = dot(eastRaw, eastRaw);
+  let east = select(vec3f(1.0, 0.0, 0.0), eastRaw * inverseSqrt(eastLenSq), eastLenSq > 1e-8);
+  let north = cross(up, east);
+  return vec3f(dot(wn, east), dot(wn, north), dot(wn, up));
+}
+
 @vertex
 fn drawVisTile(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4f {
   let tileOffset = vid / 6u;
@@ -123,9 +146,10 @@ fn resolveVisColor(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     baseColor = evaluateNaniteStyleColor(inst.color, styleOff, vf.options.z);
   }
   let isYUp = (inst.info.z & NANITE_INST_FLAG_Y_UP) != 0u;
+  let enuNorm = localNormalToArchEnu(surfNorm, transforms[inst.info.x]);
   var outColor = shadeNaniteArchitectural(
     baseColor,
-    mzArchToZUp(surfNorm, isYUp),
+    enuNorm,
     mzArchToZUp(localCenter, isYUp),
     vf.options.z
   );
@@ -161,9 +185,10 @@ fn resolveVisTemporal(@builtin(position) pos: vec4f) -> ResolveTemporalOutput {
     interpNorm = -interpNorm;
   }
   let isYUp = (geo.inst.info.z & NANITE_INST_FLAG_Y_UP) != 0u;
+  let enuNorm = localNormalToArchEnu(interpNorm, geo.currMat);
   var outColor = shadeNaniteArchitectural(
     geo.styleTint,
-    mzArchToZUp(interpNorm, isYUp),
+    enuNorm,
     mzArchToZUp(geo.localHitPos, isYUp),
     vf.options.z
   );

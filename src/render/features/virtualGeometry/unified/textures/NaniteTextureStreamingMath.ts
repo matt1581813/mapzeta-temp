@@ -21,6 +21,8 @@ export const HIDDEN_PRIMITIVE_SCALE = 0.5;
 export const MAX_CONCURRENT_PROMOTIONS_SMALL = 2;
 export const MAX_CONCURRENT_PROMOTIONS_LARGE = 1;
 export const SHRINK_CAMERA_IDLE_MS = 450;
+export const MAX_PROMOTION_FAILURES = 3;
+export const PROMOTION_RETRY_BACKOFF_BASE_MS = 1500;
 
 export interface FrustumPlane {
   readonly x: number;
@@ -90,6 +92,9 @@ export interface NanitePbrMaterialEntry {
   maxTexelFactor: number;
   visible: boolean;
   belowDesiredSinceMs: number | undefined;
+  promotionFailureCount: number;
+  promotionCooldownUntilMs: number;
+  failedPromotionMinDim: number;
   loading: boolean;
   controller: AbortController;
   alive: boolean;

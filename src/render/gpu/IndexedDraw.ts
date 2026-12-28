@@ -17,11 +17,14 @@ export interface IndexedDraw {
   readonly firstIndex?: number;
   /** GPU-written indexed arguments. The feature retains this registered INDIRECT buffer for the draw lifetime. */
   indirect?: { readonly buffer: GPUBuffer; readonly offset: number } | undefined;
-  /** Only regular opaque glTF draws can switch between a direct occluder and a culled indexed draw. */
-  primitiveOcclusion?: {
-    readonly sphere: BoundingSphere;
-    readonly indirect: { readonly buffer: GPUBuffer; readonly offset: number };
-  };
+  /** Only regular opaque glTF draws can switch between a direct occluder and a Two-Pass HZB culled draw. */
+  primitiveOcclusion?:
+    | {
+        readonly sphere: BoundingSphere;
+        readonly indirect: { readonly buffer: GPUBuffer; readonly offset: number };
+        readonly postIndirect?: { readonly buffer: GPUBuffer; readonly offset: number } | undefined;
+      }
+    | undefined;
   /** Prepared UV/Mercator-T stream for imagery; geometry remains shared with the actual surface publication. */
   readonly coordinates?: GPUBuffer;
   /** Optional ECEF normal stream at vertex slot 2, owned by the geometry publication. */

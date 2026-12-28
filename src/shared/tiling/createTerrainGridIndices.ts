@@ -1,14 +1,25 @@
+import type { TerrainIndexArray } from '../terrain/TerrainMeshData.js';
+
+export type TerrainGridSize = 9 | 16 | 17 | 33 | 65 | 129 | 257;
+
 /**
  * Build the original regular terrain surface and four ordered skirt strips.
  * Adapted from Cesium TerrainProvider.addRegularGridIndices/addSkirtIndices (Apache-2.0).
  * Modification information: Codex, 2026-10-28; admit the original 9×9 curvature fill alongside the unchanged default 16×16.
- * @param size Vertices per edge: original16 ellipsoid/9 fill, or17/33/65/129 regular DEM; all admitted layouts fit uint16.
- * @returns Owned surface/skirt uint16 triangles. A Globe shares the immutable regular topology; arbitrary fill fans retain their own indices.
+ * Modification information: 2026-12-26; admit 257×257 high-density regular DEM using uint32 indices (>65,535 vertices).
+ * @param size Vertices per edge: original 16 ellipsoid/9 fill, or 17/33/65/129/257 regular DEM.
+ * @returns Owned surface/skirt uint16 (size <= 129) or uint32 (size = 257) triangles.
  */
-export function createTerrainGridIndices(size: 9 | 16 | 17 | 33 | 65 | 129 = 16): Uint16Array<ArrayBuffer> {
+export function createTerrainGridIndices(size?: 9 | 16 | 17 | 33 | 65 | 129): Uint16Array<ArrayBuffer>;
+export function createTerrainGridIndices(size: 257): Uint32Array<ArrayBuffer>;
+export function createTerrainGridIndices(size: TerrainGridSize): TerrainIndexArray;
+export function createTerrainGridIndices(size: TerrainGridSize = 16): TerrainIndexArray {
   const last = size - 1;
   const gridCount = size * size;
-  const indices = new Uint16Array(last * last * 6 + last * 24);
+  const totalVertices = gridCount + 4 * size;
+  const length = last * last * 6 + last * 24;
+  const indices: TerrainIndexArray =
+    totalVertices > 65535 ? new Uint32Array(length) : new Uint16Array(length);
   let offset = 0;
   for (let row = 0; row < last; row++) {
     for (let col = 0; col < last; col++) {

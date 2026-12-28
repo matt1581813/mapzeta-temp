@@ -13,6 +13,7 @@ import {
   NANITE_STATE_HEADER_WORDS,
 } from './NaniteLimits.js';
 import { GrowableWordBuffer, StaticSceneBuffer } from './NaniteSceneBuffers.js';
+import { NaniteTransformUpdater } from './NaniteTransformUpdater.js';
 import {
   analyzeMznDirectoryForRegistration,
   floatToHalfCeil,
@@ -118,6 +119,8 @@ interface InternalResource extends NaniteResourceHandle {
   readonly partCounters: Int32Array;
   readonly streamingLeaf: Uint8Array;
   readonly clusterSlots: Uint32Array;
+  readonly requestRelWord: number;
+  readonly requestSpanWords: number;
   readonly instances: Set<InternalInstance>;
   alive: boolean;
 }
@@ -134,9 +137,9 @@ interface InternalInstance extends NaniteInstanceHandle {
   readonly anchorHigh: [number, number, number, number];
   readonly anchorLow: [number, number, number, number];
   readonly rotCols: [number, number, number, number, number, number, number, number, number];
-  readonly minScale: number;
-  readonly maxScale: number;
-  readonly transform: TransformEntry;
+  minScale: number;
+  maxScale: number;
+  transform: TransformEntry;
   readonly historyRelWord: number;
   readonly historySpanWords: number;
   readonly requestSpanWords: number;
@@ -192,6 +195,8 @@ export class NaniteSceneTable {
   private readonly _instanceCullsBuf: GrowableWordBuffer;
   private readonly _instancesBuf: GrowableWordBuffer;
   private readonly _transformsBuf: GrowableWordBuffer;
+  private readonly _linearTransformsBuf: GrowableWordBuffer;
+  private _gpuTransformUpdater: NaniteTransformUpdater | undefined;
   private _selectionStateBacking: ManagedBufferBacking;
   private _selectionStateBuffer: GPUBuffer;
   private _dynNodeBoundsBacking: ManagedBufferBacking;
@@ -215,6 +220,9 @@ export class NaniteSceneTable {
   private readonly _transforms: (TransformEntry | undefined)[] = [];
   private readonly _transformBuckets = new Map<string, number[]>();
   private _transformStride = INITIAL_TRANSFORM_SLOTS;
+  private _gpuExplodeTransformBase = 0;
+  private _gpuExplodeTransformCount = 0;
+  private _instanceDataWriteSerial = 0;
   private _maxHierarchyDepth = 0;
   private _activeRootCount = 0;
   private _stopDescentResourceCount = 0;
@@ -227,6 +235,9 @@ export class NaniteSceneTable {
   private _hzbViewDirty = false;
 
   private _pendingMigration: StateMigration | undefined;
+  private _pendingDynBoundsCopy:
+    | { readonly oldBacking: ManagedBufferBacking; readonly bytes: number }
+    | undefined;
   private _pendingStaticRelease: ManagedBufferBacking | undefined;
   private readonly _pendingWordBufReleases: ManagedBufferBacking[] = [];
   private readonly _inFlightWordBufReleases = new Set<ManagedBufferBacking>();
@@ -252,6 +263,7 @@ export class NaniteSceneTable {
     let instanceCullsBuf: GrowableWordBuffer | undefined;
     let instancesBuf: GrowableWordBuffer | undefined;
     let transformsBuf: GrowableWordBuffer | undefined;
+    let linearTransformsBuf: GrowableWordBuffer | undefined;
     const limits = backend.device.limits;
     const maxStaticBindingBytes = Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize);
     try {
@@ -291,6 +303,13 @@ export class NaniteSceneTable {
         storageCopyDst,
         bump
       );
+      linearTransformsBuf = new GrowableWordBuffer(
+        _manager,
+        'nanite scene linear transforms',
+        INITIAL_TRANSFORM_SLOTS * 12,
+        storageCopyDst,
+        bump
+      );
       this._selectionStateBacking = this._createSelectionStateBacking(
         this.historyBank1BaseWord + this._historyAlloc.capacity
       );
@@ -302,7 +321,9 @@ export class NaniteSceneTable {
       this._instanceCullsBuf = instanceCullsBuf;
       this._instancesBuf = instancesBuf;
       this._transformsBuf = transformsBuf;
+      this._linearTransformsBuf = linearTransformsBuf;
     } catch (error) {
+      linearTransformsBuf?.destroy();
       transformsBuf?.destroy();
       instancesBuf?.destroy();
       instanceCullsBuf?.destroy();
@@ -321,6 +342,26 @@ export class NaniteSceneTable {
       throw new RangeError('NaniteSceneTable maxBanks must be an integer in 1..255.');
     }
     return new NaniteSceneTable(backend, manager, options.maxBanks);
+  }
+
+  /**
+   * Enable GPU Compute 3-slice (`curr`/`prev`/`hzb`) transform updates so camera motion requires
+   * zero CPU matrix loops and zero transform-table PCIe uploads on 10k–100k+ instance scenes.
+   */
+  async initGpuTransformUpdater(): Promise<void> {
+    this._requireAlive();
+    if (this._gpuTransformUpdater !== undefined) {
+      return;
+    }
+    const updater = await NaniteTransformUpdater.create(this.backend);
+    if (this._destroyed) {
+      updater.destroy();
+      return;
+    }
+    this._gpuTransformUpdater = updater;
+    this._currentViewDirty = true;
+    this._prevViewDirty = true;
+    this._hzbViewDirty = true;
   }
 
   get activeInstanceCount(): number {
@@ -406,6 +447,84 @@ export class NaniteSceneTable {
     return this._transformsBuf.buffer;
   }
 
+  get linearTransformsBuffer(): GPUBuffer {
+    return this._linearTransformsBuf.buffer;
+  }
+
+  get gpuExplodeTransformBase(): number {
+    return this._gpuExplodeTransformBase;
+  }
+
+  get instanceDataWriteSerial(): number {
+    return this._instanceDataWriteSerial;
+  }
+
+  /** Return tight local-space AABB center of a registered resource (`[0,0,0]` if degenerate). */
+  getResourceLocalCenter(handle: NaniteResourceHandle): readonly [number, number, number] {
+    const res = this._resources[handle.resourceSlot];
+    if (res === undefined || !res.alive) {
+      return [0, 0, 0];
+    }
+    const rBase = res.resourceSlot * NANITE_RESOURCE_RECORD_WORDS;
+    const rf = this._staticBuf.resources.floats;
+    const minX = rf[rBase + 16]!;
+    const minY = rf[rBase + 17]!;
+    const minZ = rf[rBase + 18]!;
+    const maxX = rf[rBase + 19]!;
+    const maxY = rf[rBase + 20]!;
+    const maxZ = rf[rBase + 21]!;
+    if (!(minX <= maxX && minY <= maxY && minZ <= maxZ)) {
+      return [0, 0, 0];
+    }
+    return [(minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5];
+  }
+
+  /** Return live active cull index for an instance (`-1` when currently hidden or stale). */
+  getInstanceActiveIndex(handle: NaniteInstanceHandle): number {
+    const inst = this._instances[handle.instanceId];
+    if (inst === undefined || inst !== handle || !inst.alive) {
+      return -1;
+    }
+    return inst.activeIndex;
+  }
+
+  /** Reserve or release the contiguous GPU-only transform tail span used by `NaniteInstanceExplodePass`. */
+  setGpuExplodeTransformCount(count: number): void {
+    this._requireAlive();
+    const safeCount = Math.max(0, Math.floor(count));
+    this._gpuExplodeTransformCount = safeCount;
+    if (safeCount === 0) {
+      this._gpuExplodeTransformBase = 0;
+      this._currentViewDirty = true;
+      this._prevViewDirty = true;
+      this._hzbViewDirty = true;
+      return;
+    }
+    if (this._gpuExplodeTransformBase < this._transforms.length) {
+      this._gpuExplodeTransformBase = Math.ceil(this._transforms.length / 256) * 256 + 256;
+    }
+    this._ensureTransformStride(this._gpuExplodeTransformBase + safeCount);
+    this._currentViewDirty = true;
+    this._prevViewDirty = true;
+    this._hzbViewDirty = true;
+  }
+
+  /** Re-upload pristine CPU static `instances` and `instanceCulls` tables after GPU explode disables. */
+  restoreStaticInstanceBuffers(): void {
+    this._requireAlive();
+    const instWords = this._instanceFreelist.capacity * NANITE_INSTANCE_RECORD_WORDS;
+    if (instWords > 0) {
+      this._instancesBuf.markDirty(0, instWords);
+    }
+    const cullWords = this._activeInstances.length * NANITE_INSTANCE_CULL_WORDS;
+    if (cullWords > 0) {
+      this._instanceCullsBuf.markDirty(0, cullWords);
+    }
+    this._currentViewDirty = true;
+    this._prevViewDirty = true;
+    this._hzbViewDirty = true;
+  }
+
   get selectionStateBuffer(): GPUBuffer {
     return this._selectionStateBuffer;
   }
@@ -435,12 +554,15 @@ export class NaniteSceneTable {
   }
 
   /**
-   * Allocate (or reuse) a GPU dynamic node-bounds span (6 f32 per child slot + 1 trailing root slot)
-   * for a resource. Slot `dynSlotBase + nodeCount * 4` stores the resource's refitted dynamic root AABB.
+   * Allocate (or reuse) a double-buffered GPU dynamic node-bounds span (12 f32 = 48 B per slot):
+   * - `dynSlotBase + 0`: per-resource header (`[currParity, prevParity, nodeCount, ...]`)
+   * - `dynSlotBase + 1 .. + nodeCount * 4`: double-buffered child node AABBs (`bank 0` & `bank 1`)
+   * - `dynSlotBase + 1 + nodeCount * 4`: double-buffered resource root AABB (`bank 0` & `bank 1`)
+   * Buffer growth performs a lossless GPU copy inside `flush(encoder)` so existing curr/prev banks stay intact.
    */
   allocateResourceDynNodeBounds(resource: NaniteResourceHandle): number {
     const res = this._requireLiveResource(resource);
-    const neededSlots = res.nodeCount * 4 + 1;
+    const neededSlots = res.nodeCount * 4 + 2;
     if (res.dynBoundsSlotOffset >= 0 && res.dynBoundsSlotCount === neededSlots) {
       return res.dynBoundsSlotOffset;
     }
@@ -454,18 +576,30 @@ export class NaniteSceneTable {
     }
     const requiredCap = Math.max(this._dynNodeBoundsAlloc.highWater, slotOffset + neededSlots);
     if (requiredCap > this._dynNodeBoundsCapacitySlots) {
-      let nextCap = Math.max(64, this._dynNodeBoundsCapacitySlots);
+      const oldCap = this._dynNodeBoundsCapacitySlots;
+      const oldBacking = this._dynNodeBoundsBacking;
+      let nextCap = Math.max(64, oldCap);
       while (nextCap < requiredCap) {
         nextCap *= 2;
       }
       const nextBacking = this._createDynNodeBoundsBacking(nextCap);
-      this._pendingDynBoundsRelease.push(this._dynNodeBoundsBacking);
+      if (this._pendingDynBoundsCopy === undefined) {
+        this._pendingDynBoundsCopy = { oldBacking, bytes: oldCap * 12 * 4 };
+      } else {
+        this._pendingDynBoundsRelease.push(oldBacking);
+      }
       this._dynNodeBoundsBacking = nextBacking;
       this._dynNodeBoundsBuffer = nextBacking.resource.resource!;
       this._dynNodeBoundsCapacitySlots = nextCap;
       this.dynNodeBoundsRevision++;
       this.bindingRevision++;
     }
+    // Initialize header slot: currParity = 0, prevParity = INVALID (0xffffffff), nodeCount.
+    const initHdr = new Uint32Array(12);
+    initHdr[0] = 0;
+    initHdr[1] = 0xffffffff;
+    initHdr[2] = res.nodeCount >>> 0;
+    this.backend.device.queue.writeBuffer(this._dynNodeBoundsBuffer, slotOffset * 48, initHdr);
     res.dynBoundsSlotOffset = slotOffset;
     res.dynBoundsSlotCount = neededSlots;
     return slotOffset;
@@ -645,6 +779,10 @@ export class NaniteSceneTable {
       missingCounts[g] = gArr[g * 6 + 1]!;
     }
 
+    const requestSpanWords = Math.ceil((layout.pageCount * 2) / 32);
+    const requestRelWord = this._allocateStateSpan('request', requestSpanWords);
+    this._pendingStateClears.push({ section: 'request', relWord: requestRelWord, length: requestSpanWords });
+
     const record: InternalResource = {
       resourceSlot,
       pageCount: layout.pageCount,
@@ -682,6 +820,8 @@ export class NaniteSceneTable {
       partCounters: layout.partCounters,
       streamingLeaf: layout.streamingLeaf,
       clusterSlots: new Uint32Array(layout.clusterCount).fill(0xffffffff),
+      requestRelWord,
+      requestSpanWords,
       instances: new Set(),
       alive: true,
     };
@@ -821,6 +961,7 @@ export class NaniteSceneTable {
       res.dynBoundsSlotCount = 0;
     }
     this._residencyAlloc.free(res.residencyOffset, res.residencyWords);
+    this._requestAlloc.free(res.requestRelWord, res.requestSpanWords);
     this._resourceFreelist.free(res.resourceSlot);
     if (res.hasStopDescent) {
       this._stopDescentResourceCount--;
@@ -964,12 +1105,13 @@ export class NaniteSceneTable {
       instanceId = this._instanceFreelist.allocateLowest();
     }
 
-    const requestSpanWords = Math.ceil((res.pageCount * 2) / 32);
+    // Share the resource-level request bitspan across all instances of the same shared mesh
+    // (GPU shaders use atomicOr; cuts request state memory & feedback scan by ~N_inst/N_mesh).
+    const requestSpanWords = res.requestSpanWords;
+    const requestRelWord = res.requestRelWord;
     const historySpanWords = Math.ceil(res.clusterCount / 32);
-    const requestRelWord = this._allocateStateSpan('request', requestSpanWords);
     const historyRelWord = this._allocateStateSpan('history', historySpanWords);
 
-    this._pendingStateClears.push({ section: 'request', relWord: requestRelWord, length: requestSpanWords });
     this._pendingStateClears.push({ section: 'history', relWord: historyRelWord, length: historySpanWords });
 
     const linear = new Float64Array([
@@ -1221,6 +1363,110 @@ export class NaniteSceneTable {
     }
   }
 
+  /**
+   * Update an existing instance's world affine matrix in place (used for instance-scope explode,
+   * dynamic placement, or manual transform overrides on shared instanced meshes).
+   */
+  setInstanceTransform(instance: NaniteInstanceHandle, modelMatrix: ArrayLike<number>): void {
+    const inst = this._requireLiveInstance(instance);
+    if (modelMatrix.length < 16) {
+      throw new RangeError('Instance modelMatrix must have 16 elements.');
+    }
+    for (let i = 0; i < 16; i++) {
+      if (!Number.isFinite(modelMatrix[i])) {
+        throw new RangeError('Instance modelMatrix contains non-finite value.');
+      }
+    }
+    const sx = Math.hypot(modelMatrix[0]!, modelMatrix[1]!, modelMatrix[2]!);
+    const sy = Math.hypot(modelMatrix[4]!, modelMatrix[5]!, modelMatrix[6]!);
+    const sz = Math.hypot(modelMatrix[8]!, modelMatrix[9]!, modelMatrix[10]!);
+    const minScale = Math.min(sx, sy, sz);
+    const maxScale = Math.max(sx, sy, sz);
+    if (!(minScale > 0) || !Number.isFinite(maxScale)) {
+      throw new RangeError('Native instance requires nondegenerate finite model scale.');
+    }
+    encodePositionHighLow(
+      modelMatrix[12]!,
+      modelMatrix[13]!,
+      modelMatrix[14]!,
+      inst.anchorHigh,
+      inst.anchorLow
+    );
+    const sameLinear =
+      inst.rotCols[0] === modelMatrix[0]! &&
+      inst.rotCols[1] === modelMatrix[1]! &&
+      inst.rotCols[2] === modelMatrix[2]! &&
+      inst.rotCols[3] === modelMatrix[4]! &&
+      inst.rotCols[4] === modelMatrix[5]! &&
+      inst.rotCols[5] === modelMatrix[6]! &&
+      inst.rotCols[6] === modelMatrix[8]! &&
+      inst.rotCols[7] === modelMatrix[9]! &&
+      inst.rotCols[8] === modelMatrix[10]!;
+
+    const base = inst.instanceId * NANITE_INSTANCE_RECORD_WORDS;
+    const f = this._instancesBuf.floats;
+    const w = this._instancesBuf.words;
+    f[base + 4] = inst.anchorHigh[0];
+    f[base + 5] = inst.anchorHigh[1];
+    f[base + 6] = inst.anchorHigh[2];
+    f[base + 7] = inst.anchorHigh[3];
+    f[base + 8] = inst.anchorLow[0];
+    f[base + 9] = inst.anchorLow[1];
+    f[base + 10] = inst.anchorLow[2];
+    f[base + 11] = inst.anchorLow[3];
+
+    if (!sameLinear) {
+      inst.rotCols[0] = modelMatrix[0]!;
+      inst.rotCols[1] = modelMatrix[1]!;
+      inst.rotCols[2] = modelMatrix[2]!;
+      inst.rotCols[3] = modelMatrix[4]!;
+      inst.rotCols[4] = modelMatrix[5]!;
+      inst.rotCols[5] = modelMatrix[6]!;
+      inst.rotCols[6] = modelMatrix[8]!;
+      inst.rotCols[7] = modelMatrix[9]!;
+      inst.rotCols[8] = modelMatrix[10]!;
+      inst.minScale = minScale;
+      inst.maxScale = maxScale;
+
+      const linear = new Float64Array([
+        modelMatrix[0]!,
+        modelMatrix[1]!,
+        modelMatrix[2]!,
+        0,
+        modelMatrix[4]!,
+        modelMatrix[5]!,
+        modelMatrix[6]!,
+        0,
+        modelMatrix[8]!,
+        modelMatrix[9]!,
+        modelMatrix[10]!,
+        0,
+        0,
+        0,
+        0,
+        1,
+      ]);
+      const oldTransform = inst.transform;
+      const nextTransform = this._acquireTransform(linear);
+      inst.transform = nextTransform;
+      this._releaseTransform(oldTransform);
+      w[base + 12] = nextTransform.slot;
+      this._instancesBuf.markDirty(base + 4, base + 13);
+    } else {
+      this._instancesBuf.markDirty(base + 4, base + 12);
+    }
+
+    if (inst.activeIndex !== -1) {
+      this._writeInstanceCullAt(inst.activeIndex, inst);
+      this._pendingStateClears.push({
+        section: 'history',
+        relWord: inst.historyRelWord,
+        length: inst.historySpanWords,
+      });
+      this.activeInstanceRevision++;
+    }
+  }
+
   removeInstance(instance: NaniteInstanceHandle): void {
     const inst = this._requireLiveInstance(instance);
     inst.alive = false;
@@ -1230,7 +1476,6 @@ export class NaniteSceneTable {
     }
     inst.owner.instances.delete(inst);
     this._releaseTransform(inst.transform);
-    this._requestAlloc.free(inst.requestRelWord, inst.requestSpanWords);
     this._historyAlloc.free(inst.historyRelWord, inst.historySpanWords);
     this._instances[inst.instanceId] = undefined;
     this._instanceFreelist.free(inst.instanceId);
@@ -1255,6 +1500,10 @@ export class NaniteSceneTable {
     }
     for (let i = 0; i < 16; i++) {
       this._lastPrevView[i] = prevSrc[i]!;
+    }
+    if (this._gpuTransformUpdater !== undefined) {
+      this._prevViewDirty = true;
+      return;
     }
     const stride = this._transformStride;
     this._transformsBuf.ensureWords(stride * 48, stride * 48);
@@ -1287,6 +1536,10 @@ export class NaniteSceneTable {
     for (let i = 0; i < 16; i++) {
       this._lastCurrentView[i] = currentRelativeViewProjection[i]!;
     }
+    if (this._gpuTransformUpdater !== undefined) {
+      this._currentViewDirty = true;
+      return;
+    }
     const stride = this._transformStride;
     this._transformsBuf.ensureWords(stride * 48, stride * 48);
     const f = this._transformsBuf.floats;
@@ -1301,6 +1554,56 @@ export class NaniteSceneTable {
       this._transformsBuf.markDirty(0, stride * 16);
     }
     this._currentViewDirty = false;
+  }
+
+  /**
+   * Compute slice 1 (previous frame jittered view for TAA motion) directly on GPU when the
+   * compute updater is active, using dynamic uniform slice 1 so it never races with flush().
+   */
+  encodePreviousViewTransform(
+    encoder: GPUCommandEncoder,
+    previousRelativeViewProjection: ArrayLike<number>
+  ): void {
+    this._requireAlive();
+    const samePrev =
+      this._lastPrevView !== undefined && _equalMat16(this._lastPrevView, previousRelativeViewProjection);
+    if (samePrev && !this._prevViewDirty) {
+      return;
+    }
+    if (this._lastPrevView === undefined) {
+      this._lastPrevView = new Float64Array(16);
+    }
+    for (let i = 0; i < 16; i++) {
+      this._lastPrevView[i] = previousRelativeViewProjection[i]!;
+    }
+    if (this._gpuTransformUpdater !== undefined) {
+      const stride = this._transformStride;
+      this._transformsBuf.ensureWords(stride * 48, 0);
+      this._linearTransformsBuf.flush(this.backend.device.queue);
+      const linOld = this._linearTransformsBuf.takePendingRelease();
+      if (linOld !== undefined) {
+        this._pendingWordBufReleases.push(linOld);
+      }
+      const totalSlots = this._activeTransformSlotCount();
+      if (totalSlots > 0) {
+        this._gpuTransformUpdater.encode(
+          encoder,
+          this._linearTransformsBuf.buffer,
+          this._transformsBuf.buffer,
+          stride,
+          totalSlots,
+          2,
+          undefined,
+          this._lastPrevView,
+          undefined,
+          1
+        );
+      }
+      this._prevViewDirty = false;
+      return;
+    }
+    this._prevViewDirty = true;
+    this.updatePreviousViewTransformAndUpload(previousRelativeViewProjection);
   }
 
   /**
@@ -1351,20 +1654,86 @@ export class NaniteSceneTable {
     this._hzbViewDirty = true;
   }
 
-  /** Zero-allocation visitor used by NaniteFeedback when decoding page demand bits. */
+  /** Zero-allocation per-resource visitor used by NaniteFeedback when decoding page demand bits. */
   forEachLiveInstanceRequest(
     visitor: (handle: NaniteInstanceHandle, requestRelWord: number, pageCount: number) => void
   ): void {
-    for (let i = 0; i < this._activeInstances.length; i++) {
-      const inst = this._activeInstances[i]!;
-      visitor(inst, inst.requestRelWord, inst.pageCount);
+    for (let r = 0; r < this._resources.length; r++) {
+      const res = this._resources[r];
+      if (res === undefined || !res.alive || res.instances.size === 0) {
+        continue;
+      }
+      for (const inst of res.instances) {
+        if (inst.activeIndex !== -1) {
+          visitor(inst, res.requestRelWord, res.pageCount);
+          break;
+        }
+      }
     }
   }
 
-  /** Flush dirty CPU tables via queue.writeBuffer and encode state migrations/clears on encoder. */
-  flush(encoder: GPUCommandEncoder): NaniteSceneFlushTransaction {
+  /** Flush dirty CPU tables via queue.writeBuffer and encode GPU transform updates + state migrations/clears. */
+  flush(
+    encoder: GPUCommandEncoder,
+    beforeTransformUpdate?: (encoder: GPUCommandEncoder) => boolean
+  ): NaniteSceneFlushTransaction {
     this._requireAlive();
-    if (this._hzbViewDirty && this._lastHzbView !== undefined) {
+    const queue = this.backend.device.queue;
+    const staticOld = this._staticBuf.flush(queue);
+    if (staticOld !== undefined) {
+      if (this._pendingStaticRelease !== undefined) {
+        this._manager.releaseBacking(staticOld);
+      } else {
+        this._pendingStaticRelease = staticOld;
+      }
+    }
+    this._residencyBuf.flush(queue);
+    const cullWritten = this._instanceCullsBuf.flush(queue);
+    const instWritten = this._instancesBuf.flush(queue);
+    if (cullWritten || instWritten) {
+      this._instanceDataWriteSerial++;
+    }
+    this._linearTransformsBuf.flush(queue);
+
+    if (this._gpuTransformUpdater !== undefined) {
+      const stride = this._transformStride;
+      this._transformsBuf.ensureWords(stride * 48, 0);
+      const instExplodeUpdated =
+        beforeTransformUpdate !== undefined ? beforeTransformUpdate(encoder) : false;
+      if (instExplodeUpdated) {
+        this._currentViewDirty = true;
+        this._prevViewDirty = true;
+        this._hzbViewDirty = true;
+      }
+      let dirtyMask = 0;
+      if (this._currentViewDirty && this._lastCurrentView !== undefined) {
+        dirtyMask |= 1;
+        this._currentViewDirty = false;
+      }
+      if (this._prevViewDirty && this._lastPrevView !== undefined) {
+        dirtyMask |= 2;
+        this._prevViewDirty = false;
+      }
+      if (this._hzbViewDirty && this._lastHzbView !== undefined) {
+        dirtyMask |= 4;
+        this._hzbViewDirty = false;
+      }
+      const totalSlots = this._activeTransformSlotCount();
+      if (dirtyMask !== 0 && totalSlots > 0) {
+        this._gpuTransformUpdater.encode(
+          encoder,
+          this._linearTransformsBuf.buffer,
+          this._transformsBuf.buffer,
+          stride,
+          totalSlots,
+          dirtyMask,
+          this._lastCurrentView,
+          this._lastPrevView,
+          this._lastHzbView,
+          0
+        );
+      }
+    } else if (this._hzbViewDirty && this._lastHzbView !== undefined) {
       const stride = this._transformStride;
       this._transformsBuf.ensureWords(stride * 48, stride * 48);
       const f = this._transformsBuf.floats;
@@ -1380,18 +1749,6 @@ export class NaniteSceneTable {
       }
       this._hzbViewDirty = false;
     }
-    const queue = this.backend.device.queue;
-    const staticOld = this._staticBuf.flush(queue);
-    if (staticOld !== undefined) {
-      if (this._pendingStaticRelease !== undefined) {
-        this._manager.releaseBacking(staticOld);
-      } else {
-        this._pendingStaticRelease = staticOld;
-      }
-    }
-    this._residencyBuf.flush(queue);
-    this._instanceCullsBuf.flush(queue);
-    this._instancesBuf.flush(queue);
     this._transformsBuf.flush(queue);
     const wordReleases = this._pendingWordBufReleases.splice(0);
     const resOld = this._residencyBuf.takePendingRelease();
@@ -1410,8 +1767,22 @@ export class NaniteSceneTable {
     if (xformOld !== undefined) {
       wordReleases.push(xformOld);
     }
+    const linOld = this._linearTransformsBuf.takePendingRelease();
+    if (linOld !== undefined) {
+      wordReleases.push(linOld);
+    }
     for (const b of wordReleases) {
       this._inFlightWordBufReleases.add(b);
+    }
+
+    const dynCopy = this._pendingDynBoundsCopy;
+    this._pendingDynBoundsCopy = undefined;
+    if (dynCopy !== undefined) {
+      const oldDynBuf = dynCopy.oldBacking.resource.resource;
+      if (oldDynBuf !== undefined && dynCopy.bytes > 0) {
+        encoder.copyBufferToBuffer(oldDynBuf, 0, this._dynNodeBoundsBuffer, 0, dynCopy.bytes);
+      }
+      this._pendingDynBoundsRelease.push(dynCopy.oldBacking);
     }
 
     const migration = this._pendingMigration;
@@ -1535,6 +1906,9 @@ export class NaniteSceneTable {
     this._instanceCullsBuf.destroy();
     this._instancesBuf.destroy();
     this._transformsBuf.destroy();
+    this._linearTransformsBuf.destroy();
+    this._gpuTransformUpdater?.destroy();
+    this._gpuTransformUpdater = undefined;
     this._manager.releaseBacking(this._selectionStateBacking);
     this._manager.releaseBacking(this._dynNodeBoundsBacking);
     for (const b of this._pendingDynBoundsRelease) {
@@ -1672,22 +2046,12 @@ export class NaniteSceneTable {
 
     let slot = this._transformFreelist.allocateLowest();
     if (slot === -1) {
-      const oldStride = this._transformStride;
-      const newStride = oldStride * 2;
-      this._transformFreelist.grow(newStride);
-      this._transformStride = newStride;
-      this._transformsBuf.ensureWords(newStride * 48, oldStride * 48);
-      // Repack high slice to low slice so non-empty regions never overlap.
-      if (this._transforms.length > 0) {
-        const f = this._transformsBuf.floats;
-        f.copyWithin(newStride * 32, oldStride * 32, oldStride * 48);
-        f.copyWithin(newStride * 16, oldStride * 16, oldStride * 32);
-        this._transformsBuf.markDirty(0, newStride * 48);
-      }
-      this._currentViewDirty = true;
-      this._prevViewDirty = true;
-      this._hzbViewDirty = true;
+      this._ensureTransformStride(this._transformStride * 2);
       slot = this._transformFreelist.allocateLowest();
+    }
+    if (this._gpuExplodeTransformCount > 0 && slot >= this._gpuExplodeTransformBase) {
+      this._gpuExplodeTransformBase = Math.ceil((slot + 1) / 256) * 256 + 256;
+      this._ensureTransformStride(this._gpuExplodeTransformBase + this._gpuExplodeTransformCount);
     }
 
     const entry: TransformEntry = { slot, key, linear, references: 1 };
@@ -1700,6 +2064,29 @@ export class NaniteSceneTable {
     } else {
       this._transformBuckets.set(key, [slot]);
     }
+    const lf = this._linearTransformsBuf.floats;
+    const lb = slot * 12;
+    lf[lb] = linear[0]!;
+    lf[lb + 1] = linear[1]!;
+    lf[lb + 2] = linear[2]!;
+    lf[lb + 3] = 0;
+    lf[lb + 4] = linear[4]!;
+    lf[lb + 5] = linear[5]!;
+    lf[lb + 6] = linear[6]!;
+    lf[lb + 7] = 0;
+    lf[lb + 8] = linear[8]!;
+    lf[lb + 9] = linear[9]!;
+    lf[lb + 10] = linear[10]!;
+    lf[lb + 11] = 0;
+    this._linearTransformsBuf.markDirty(lb, lb + 12);
+
+    if (this._gpuTransformUpdater !== undefined) {
+      this._currentViewDirty = true;
+      this._prevViewDirty = true;
+      this._hzbViewDirty = true;
+      return entry;
+    }
+
     const f = this._transformsBuf.floats;
     if (this._lastCurrentView !== undefined) {
       writeModelProjection(this._lastCurrentView, entry.linear, this._tempProj);
@@ -1723,6 +2110,42 @@ export class NaniteSceneTable {
       );
     }
     return entry;
+  }
+
+  private _activeTransformSlotCount(): number {
+    const explodeEnd =
+      this._gpuExplodeTransformCount > 0
+        ? this._gpuExplodeTransformBase + this._gpuExplodeTransformCount
+        : 0;
+    return Math.max(this._transforms.length, explodeEnd);
+  }
+
+  private _ensureTransformStride(neededSlots: number): void {
+    if (neededSlots <= this._transformStride) {
+      return;
+    }
+    const oldStride = this._transformStride;
+    let newStride = oldStride;
+    while (newStride < neededSlots) {
+      newStride *= 2;
+    }
+    this._transformFreelist.grow(newStride);
+    this._transformStride = newStride;
+    this._linearTransformsBuf.ensureWords(newStride * 12, oldStride * 12);
+    if (this._gpuTransformUpdater !== undefined) {
+      this._transformsBuf.ensureWords(newStride * 48, 0);
+    } else {
+      this._transformsBuf.ensureWords(newStride * 48, oldStride * 48);
+      if (this._transforms.length > 0) {
+        const f = this._transformsBuf.floats;
+        f.copyWithin(newStride * 32, oldStride * 32, oldStride * 48);
+        f.copyWithin(newStride * 16, oldStride * 16, oldStride * 32);
+        this._transformsBuf.markDirty(0, newStride * 48);
+      }
+    }
+    this._currentViewDirty = true;
+    this._prevViewDirty = true;
+    this._hzbViewDirty = true;
   }
 
   private _releaseTransform(entry: TransformEntry): void {
@@ -1806,11 +2229,11 @@ export class NaniteSceneTable {
   }
 
   private _createDynNodeBoundsBacking(slotCapacity: number): ManagedBufferBacking {
-    const bytes = Math.max(64, slotCapacity * 6 * 4);
+    const bytes = Math.max(64, slotCapacity * 12 * 4);
     const res = this._manager.tryCreateBacking({
-      label: 'nanite scene dyn node bounds',
+      label: 'nanite scene dyn node bounds (double-buffered)',
       size: bytes,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
     });
     if ('reason' in res) {
       throw new RangeError(`NaniteSceneTable dynNodeBounds rejected: ${res.reason}`, { cause: res });

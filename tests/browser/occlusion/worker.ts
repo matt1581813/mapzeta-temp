@@ -1,5 +1,6 @@
 import { WebGPUBackend } from '../../../src/render/gpu/WebGPUBackend.js';
-import { OcclusionPass } from '../../../src/render/features/occlusion/OcclusionPass.js';
+import { OcclusionPass, type OcclusionBatch } from '../../../src/render/features/occlusion/OcclusionPass.js';
+import { NaniteHzbPyramid } from '../../../src/render/features/virtualGeometry/unified/NaniteHzbPyramid.js';
 import type { SceneDepthSnapshot } from '../../../src/render/pipeline/contracts/SceneDepth.js';
 
 import depthTest from '../../../src/render/features/occlusion/shaders/fullyOccluded.wgsl';
@@ -16,6 +17,7 @@ async function verify() {
   );
   try {
     const stage = await OcclusionPass.create(backend);
+    const hzb = await NaniteHzbPyramid.create(backend);
     try {
       const d = backend.device;
       const depth = backend.createTextureResource({
@@ -33,6 +35,7 @@ async function verify() {
         attachmentGeneration: 1,
         deviceGeneration: 1,
       };
+      hzb.ensureForDepth(input);
       const module = d.createShaderModule({
         code: `@vertex fn v(@builtin(vertex_index)i:u32)->@builtin(position)vec4f{
         return vec4f(array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3))[i],0.,1.);
@@ -43,35 +46,36 @@ async function verify() {
         vertex: { module, entryPoint: 'v' },
         depthStencil: { format: 'depth32float', depthCompare: 'always', depthWriteEnabled: true },
       });
-      const args = backend.createBufferResource({
-        size: 16,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      const batchBounds = backend.createBufferResource({
+        size: 32,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       });
-      d.queue.writeBuffer(args, 0, new Uint32Array([36, 7, 512, 0]));
-      const batch = {
-        args: backend.createBufferResource({
-          size: 16,
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC,
-        }),
-        bounds: backend.createBufferResource({
-          size: 32,
-          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-        }),
-      };
-      const indexed = {
+      const rows = new Float32Array(16);
+      const packed = new Uint32Array(rows.buffer);
+      packed[5] = 36;
+      packed[6] = 1; // historyValid=1
+      packed[7] = 12; // firstIndex preserved
+      rows.set([0, 0, 1, 1, 0.875], 8);
+      packed[13] = 6;
+      packed[14] = 1;
+      packed[15] = 48;
+      const postRows = new Float32Array(rows);
+      const indexed: OcclusionBatch = {
         bounds: backend.createBufferResource({
           size: 64,
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
         }),
+        postBounds: backend.createBufferResource({
+          size: 64,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        }),
         args: backend.createBufferResource({
-          size: 40,
+          size: 80, // 2 draws * 20B Main + 2 draws * 20B Post
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC,
         }),
+        rows,
+        postRows,
       };
-      const rows = new Float32Array([0, 0, 1, 1, 0.5, 0, 0, 0, 0, 0, 1, 1, 0.875, 0, 0, 0]);
-      const packed = new Uint32Array(rows.buffer);
-      packed[5] = 36;
-      packed[13] = 6;
       const probe = await d.createComputePipelineAsync({
         layout: 'auto',
         compute: {
@@ -91,24 +95,24 @@ async function verify() {
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
       });
       const read = backend.createBufferResource({
-        size: 60,
+        size: 84,
         usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
       });
       const observed: Record<string, number> = {};
-      for (const [name, z, hole, expected, rect] of [
+      for (const [name, z, hole, expectedVisible, rect] of [
         ['fully covered', 0.5, null, 0],
-        ['equal depth', 0.75, null, 7],
-        ['nearer candidate', 0.875, null, 7],
-        ['near plane overlap', 1, null, 7],
-        ['interior hole', 0.5, [31, 17], 7],
-        ['last pixel hole', 0.5, [64, 36], 7],
+        ['equal depth', 0.75, null, 1],
+        ['nearer candidate', 0.875, null, 1],
+        ['near plane overlap', 1, null, 1],
+        ['interior hole', 0.5, [31, 17], 1],
+        ['last pixel hole', 0.5, [64, 36], 1],
         ['covered partial rectangle', 0.5, null, 0, [0.29, 0.28, 0.7, 0.74]],
-        ['cross-texel interior hole', 0.5, [32, 18], 7, [0.29, 0.28, 0.7, 0.74]],
-        ['wide footprint interior hole', 0.5, [24, 12], 7, [0.21, 0.17, 0.68, 0.82]],
-        ['odd edge partial hole', 0.5, [64, 36], 7, [0.94, 0.89, 1, 1]],
-        ['subpixel hole', 0.5, [17, 9], 7, [17.1 / 65, 9.1 / 37, 17.9 / 65, 9.9 / 37]],
+        ['cross-texel interior hole', 0.5, [32, 18], 1, [0.29, 0.28, 0.7, 0.74]],
+        ['wide footprint interior hole', 0.5, [24, 12], 1, [0.21, 0.17, 0.68, 0.82]],
+        ['odd edge partial hole', 0.5, [64, 36], 1, [0.94, 0.89, 1, 1]],
+        ['subpixel hole', 0.5, [17, 9], 1, [17.1 / 65, 9.1 / 37, 17.9 / 65, 9.9 / 37]],
         ['occluder returns', 0.5, null, 0],
-        ['empty next frame', 0.5, null, 7],
+        ['empty next frame', 0.5, null, 1],
       ] as const) {
         const enc = d.createCommandEncoder();
         const wall = enc.beginRenderPass({
@@ -126,13 +130,24 @@ async function verify() {
           wall.draw(3);
         }
         wall.end();
-        const pass = stage.begin(enc, input);
+        const hzbPass = enc.beginComputePass();
+        hzb.encodeBuild(hzbPass);
+        hzbPass.end();
+
         const projected = rect ?? [0, 0, 1, 1];
-        stage.mask(pass, args, batch, new Float32Array([...projected, z, 0, 0, 0]));
-        rows.set(projected);
+        d.queue.writeBuffer(batchBounds, 0, new Float32Array([...projected, z, 0, 0, 0]));
+        rows.set(projected, 0);
         rows[4] = z;
-        stage.maskPrimitives(pass, indexed, rows);
-        pass.end();
+        postRows.set(projected, 0);
+        postRows[4] = z;
+
+        const mainPass = enc.beginComputePass();
+        stage.maskPrimitivesMain(mainPass, hzb.pyramidView!, indexed, rows);
+        mainPass.end();
+        const postPass = enc.beginComputePass();
+        stage.maskPrimitivesPost(postPass, hzb.pyramidView!, indexed, postRows);
+        postPass.end();
+
         const wide = enc.beginComputePass();
         wide.setPipeline(probe);
         wide.setBindGroup(
@@ -140,35 +155,39 @@ async function verify() {
           d.createBindGroup({
             layout: probe.getBindGroupLayout(0),
             entries: [
-              { binding: 0, resource: stage.pyramidView },
-              { binding: 1, resource: { buffer: batch.bounds } },
+              { binding: 0, resource: hzb.pyramidView! },
+              { binding: 1, resource: { buffer: batchBounds } },
               { binding: 2, resource: { buffer: probeResult } },
             ],
           })
         );
         wide.dispatchWorkgroups(1);
         wide.end();
-        enc.copyBufferToBuffer(probeResult, 0, read, 56, 4);
-        enc.copyBufferToBuffer(indexed.args, 0, read, 16, 40);
-        enc.copyBufferToBuffer(batch.args, 0, read, 0, 16);
+        enc.copyBufferToBuffer(indexed.args, 0, read, 0, 80);
+        enc.copyBufferToBuffer(probeResult, 0, read, 80, 4);
         d.queue.submit([enc.finish()]);
         await read.mapAsync(GPUMapMode.READ);
         const result = new Uint32Array(read.getMappedRange()).slice();
         read.unmap();
-        if (result[14] !== Number(expected === 0)) {
+        if (result[20] !== Number(expectedVisible === 0)) {
           throw Error(name + ' incorrect 4x4 visibility');
         }
-        if (result[0] !== 36 || result[1] !== expected || result[2] !== 512 || result[3] !== 0) {
-          throw new Error(name + ' got indirect ' + result);
+        // Main args: draw0 [36, expectedVisible, 12, 0, 0], draw1 [6, 1, 48, 0, 0]
+        // Post args: draw0 [36, 0, 12, 0, 0] (since same HZB: either already visible in Main or still occluded in Post), draw1 [6, 0, 48, 0, 0]
+        const expectedMain = [36, expectedVisible, 12, 0, 0, 6, 1, 48, 0, 0];
+        if (!expectedMain.every((value, i) => result[i] === value)) {
+          throw Error(name + ' indexed Main args: ' + result.slice(0, 10));
         }
-        const expectedArgs = [36, Number(expected !== 0), 0, 0, 0, 6, 1, 0, 0, 0];
-        if (!expectedArgs.every((value, i) => result[4 + i] === value)) {
-          throw Error(name + ' indexed primitive args: ' + result.slice(4));
+        const expectedPost = [36, 0, 12, 0, 0, 6, 0, 48, 0, 0];
+        if (!expectedPost.every((value, i) => result[10 + i] === value)) {
+          throw Error(name + ' indexed Post args: ' + result.slice(10, 20));
         }
         observed[name] = result[1]!;
       }
+      stage.releaseBatch(indexed);
       return observed;
     } finally {
+      hzb.destroy();
       stage.destroy();
     }
   } finally {

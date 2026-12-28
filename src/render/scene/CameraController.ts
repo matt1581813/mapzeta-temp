@@ -709,13 +709,18 @@ export class CameraController {
     const point = positionChanged
       ? this._ellipsoid.cartesianToCartographic(this.camera.positionWC, this._cartographic)!
       : Cartographic.clone(this._ground.cartographic!, this._cartographic);
-    if (point.height >= configuration.minimumCollisionTerrainHeight) {
+    const minimum = height + configuration.minimumZoomDistance;
+    // Dynamically raise the collision check ceiling for vertically exaggerated peaks (>15 km).
+    const collisionCeiling = Math.max(configuration.minimumCollisionTerrainHeight, minimum + 100);
+    if (point.height >= collisionCeiling) {
       return;
     }
-    const minimum = height + configuration.minimumZoomDistance;
     const difference = height - this._lastGlobeHeight;
     const percent = difference / this._lastGlobeHeight;
-    if (point.height < minimum && (cameraChanged || Math.abs(percent) <= 0.1)) {
+    // Prevent catapulting a camera that is already roaming underground (e.g. entered through a clip cutout)
+    // back to the surface when translating laterally under unclipped terrain.
+    const roamingDeepUnderground = this._cameraUnderground && point.height < height - Math.max(50, configuration.minimumZoomDistance * 2);
+    if (!roamingDeepUnderground && point.height < minimum && (cameraChanged || Math.abs(percent) <= 0.1)) {
       // Original terrain correction writes position only. Recomputing orthographic width here would turn a stationary terrain update into an unintended zoom.
       point.height = minimum;
       this._ellipsoid.cartographicToCartesian(point, this._position);

@@ -14,6 +14,8 @@ struct PickClusterRecord {
 @group(0) @binding(0) var visBuffer: texture_2d<u32>;
 @group(0) @binding(1) var<storage, read> binnedRefs: array<vec2u>;
 @group(0) @binding(2) var<storage, read> clusterDirectory: array<PickClusterRecord>;
+@group(2) @binding(0) var mznDepthTex: texture_depth_2d;
+@group(2) @binding(1) var finalDepthTex: texture_depth_2d;
 @group(3) @binding(0) var<uniform> pickToken: u32;
 
 struct PickVisVertex {
@@ -34,9 +36,16 @@ fn pickVisVertex(
 
 @fragment
 fn pickVisFragment(input: PickVisVertex) -> @location(0) vec4u {
-  let visId = textureLoad(visBuffer, vec2i(input.position.xy), 0).x;
+  let px = vec2i(input.position.xy);
+  let visId = textureLoad(visBuffer, px, 0).x;
   let bg = input.batchGroup;
   if (visId == 0u || ((visId >> 28u) & 7u) != bg) {
+    discard;
+  }
+  // P1-7: Reject stale VisBuffer IDs overwritten by closer Forward Post depth (Terrain/glTF/PBR/Fracture).
+  let mznDepth = textureLoad(mznDepthTex, px, 0);
+  let finalDepth = textureLoad(finalDepthTex, px, 0);
+  if (finalDepth > mznDepth + 1e-6) {
     discard;
   }
   let triIdx = visId & 0x7fu;

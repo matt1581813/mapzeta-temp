@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import zlib from 'node:zlib';
 import { BoundingSphere, Cartesian3, Matrix4 } from '@cesium/core';
 import {
   NANITE_CLUSTER_FLAG_F32_POS,
@@ -15,6 +16,8 @@ import {
 } from '../../../src/render/features/virtualGeometry/unified/NaniteLimits.js';
 import { NanitePagePool } from '../../../src/render/features/virtualGeometry/unified/NanitePagePool.js';
 import { NaniteSceneTable } from '../../../src/render/features/virtualGeometry/unified/NaniteSceneTable.js';
+import { NaniteHlodController } from '../../../src/render/features/virtualGeometry/unified/NaniteHlodController.js';
+import { NaniteInstanceExplodePass } from '../../../src/render/features/virtualGeometry/unified/NaniteInstanceExplodePass.js';
 import { NaniteVisibilityPass } from '../../../src/render/features/virtualGeometry/unified/NaniteVisibilityPass.js';
 import { parseBcDds } from '../../../src/shared/textures/ddsReader.js';
 import { NaniteDownloadMonitor } from '../../../src/render/features/virtualGeometry/unified/textures/NaniteDownloadMonitor.js';
@@ -34,12 +37,22 @@ import {
 import {
   MZN_MAX_GPU_CHUNKS_PER_PAGE,
   MZN_PACK_INLINE_ROOT,
+  MZRT_COMPACT_FLAG_COMPONENT_IDS,
+  MZRT_COMPACT_FLAG_F64_TRANSLATIONS,
+  MZRT_COMPACT_FLAG_MATERIAL_OVERRIDES,
+  MZRT_COMPACT_FLAG_U32_FLAGS,
   MZRT_FLAG_BODY_ZSTD,
+  MZRT_FLAG_COMPACT_INSTANCES,
+  MZRT_HEADER_BYTES,
+  MZRT_MAGIC,
   MZRT_TEXEL_FLAG_HAS_MESH_INDEX,
+  MZRT_VERSION,
   crc32Ieee,
   parseMznRootBin,
   readMznManifest,
 } from '../../../src/shared/nanite/MznFormat.js';
+import { MzftReader } from '../../../src/resource/loaders/nanite/MzftReader.js';
+import { compileEngineeringTinToMzn } from '../../../src/shared/terrain/buildEngineeringTinMzn.js';
 import { NaniteFeatureStylePool } from '../../../src/render/features/virtualGeometry/unified/NaniteFeatureStylePool.js';
 import { NaniteStyleController } from '../../../src/render/features/virtualGeometry/unified/NaniteStyleController.js';
 import {
@@ -3785,33 +3798,91 @@ test('MZN v1 BIM: ModelProtocol type:mzn, MznPageStreamer pre-publish gate & sha
 });
 
 test('MZN v1 expands Zstd-compressed MZRT root body and preserves NANITE_INST_FLAG_Y_UP across style updates', async (t) => {
-  // 1. Verify Zstd-compressed MZRT_FLAG_BODY_ZSTD expansion on real Rust-packed root.bin
-  const zstdRootPath =
-    'C:\\gitcode\\rustcode\\组件\\模型\\model-lod\\.tmp\\.build\\test_mzn_root_zstd\\bim0.root.bin';
-  if (fs.existsSync(zstdRootPath)) {
-    const raw = fs.readFileSync(zstdRootPath);
-    const wireBuf = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
-    const wireFlags = new Uint32Array(wireBuf, 0, 16)[3]!;
-    assert.notEqual(wireFlags & MZRT_FLAG_BODY_ZSTD, 0, 'Rust root.bin must carry MZRT_FLAG_BODY_ZSTD');
-    const expanded = await expandMzrtRootBuffer(wireBuf, new AbortController().signal);
-    assert.ok(expanded.byteLength > wireBuf.byteLength, 'Expanded MZRT must be larger than wire Zstd frame');
-    assert.equal(
-      new Uint32Array(expanded, 0, 16)[3]! & MZRT_FLAG_BODY_ZSTD,
-      0,
-      'Expanded buffer clears Zstd bit'
-    );
-    const parsed = parseMznRootBin(expanded, true);
-    assert.equal(parsed.meshes.length, 1);
-    assert.equal(parsed.texelCells.length, 0, '0-UV BIM root must omit SPATIAL_TEXEL_TABLE');
-    // Uncompressed pass-through must return the same ArrayBuffer reference unchanged.
-    const passthrough = await expandMzrtRootBuffer(expanded, new AbortController().signal);
-    assert.equal(passthrough, expanded);
-    // Truncated compressed buffer must reject loudly.
-    await assert.rejects(
-      () => expandMzrtRootBuffer(wireBuf.slice(0, 70), new AbortController().signal),
-      RangeError
-    );
+  // 1. Build a self-contained canonical 0-UV MZRT root buffer and wrap its body with real Zstd framing
+  //    (MZRT_FLAG_BODY_ZSTD) so the test runs deterministically without external machine-local artifacts.
+  const gridN = 16;
+  const positions = new Float32Array(gridN * gridN * 3);
+  for (let y = 0; y < gridN; y++) {
+    for (let x = 0; x < gridN; x++) {
+      const o = (y * gridN + x) * 3;
+      positions[o] = x * 2;
+      positions[o + 1] = y * 2;
+      positions[o + 2] = Math.sin(x * 0.4) * Math.cos(y * 0.4) * 3;
+    }
   }
+  const indices = new Uint32Array((gridN - 1) * (gridN - 1) * 6);
+  let idxOut = 0;
+  for (let y = 0; y < gridN - 1; y++) {
+    for (let x = 0; x < gridN - 1; x++) {
+      const v0 = y * gridN + x;
+      indices[idxOut++] = v0;
+      indices[idxOut++] = v0 + 1;
+      indices[idxOut++] = v0 + gridN + 1;
+      indices[idxOut++] = v0;
+      indices[idxOut++] = v0 + gridN + 1;
+      indices[idxOut++] = v0 + gridN;
+    }
+  }
+  const compiled = compileEngineeringTinToMzn({ name: 'zstd_root_fixture', positions, indices });
+  const canonicalBuf = compiled.rootBin.buffer.slice(
+    compiled.rootBin.byteOffset,
+    compiled.rootBin.byteOffset + compiled.rootBin.byteLength
+  );
+  const bodySlice = new Uint8Array(canonicalBuf, MZRT_HEADER_BYTES);
+  const zstdBody = zlib.zstdCompressSync(bodySlice);
+  const wireBuf = new ArrayBuffer(MZRT_HEADER_BYTES + 4 + zstdBody.byteLength);
+  const wireBytes = new Uint8Array(wireBuf);
+  wireBytes.set(new Uint8Array(canonicalBuf, 0, MZRT_HEADER_BYTES), 0);
+  const wireHdr = new Uint32Array(wireBuf, 0, 16);
+  wireHdr[3] = (wireHdr[3]! | MZRT_FLAG_BODY_ZSTD) >>> 0;
+  new DataView(wireBuf, MZRT_HEADER_BYTES, 4).setUint32(0, zstdBody.byteLength, true);
+  wireBytes.set(zstdBody, MZRT_HEADER_BYTES + 4);
+
+  assert.notEqual(wireHdr[3]! & MZRT_FLAG_BODY_ZSTD, 0, 'Wire root.bin must carry MZRT_FLAG_BODY_ZSTD');
+  const expanded = await expandMzrtRootBuffer(wireBuf, new AbortController().signal);
+  assert.ok(expanded.byteLength > wireBuf.byteLength, 'Expanded MZRT must be larger than wire Zstd frame');
+  assert.equal(
+    new Uint32Array(expanded, 0, 16)[3]! & MZRT_FLAG_BODY_ZSTD,
+    0,
+    'Expanded buffer clears Zstd bit'
+  );
+  assert.deepEqual(
+    new Uint8Array(expanded),
+    new Uint8Array(canonicalBuf),
+    'Expanded MZRT must match canonical uncompressed bytes identically'
+  );
+  const parsed = parseMznRootBin(expanded, true);
+  assert.equal(parsed.meshes.length, 1);
+  assert.equal(parsed.texelCells.length, 0, '0-UV root must omit SPATIAL_TEXEL_TABLE');
+  const p0Entry = parsed.pageDirectory[0]!;
+  assert.equal(p0Entry.packIndex, MZN_PACK_INLINE_ROOT);
+  assert.notEqual(p0Entry.codecId, 2, 'Inline Page 0 under MZRT_FLAG_BODY_ZSTD must not require inner Zstd');
+  const p0Slice = new Uint8Array(
+    expanded,
+    parsed.rootPagesOffset + p0Entry.byteOffset,
+    p0Entry.compressedBytes
+  );
+  const prepackedP0 = await decodeAndPrepackMzpgPage(
+    p0Slice,
+    {
+      globalPageId: p0Entry.globalPageId,
+      meshIndex: p0Entry.meshIndex,
+      localPageIndex: 0,
+      fromCache: false,
+      verifyCrc: true,
+    },
+    new AbortController().signal
+  );
+  assert.equal(prepackedP0.clusterCount, p0Entry.clusterCount);
+  assert.ok(prepackedP0.totalTriangles > 0);
+  // Uncompressed pass-through must return the same ArrayBuffer reference unchanged.
+  const passthrough = await expandMzrtRootBuffer(expanded, new AbortController().signal);
+  assert.equal(passthrough, expanded);
+  // Truncated compressed buffer must reject loudly.
+  await assert.rejects(
+    () => expandMzrtRootBuffer(wireBuf.slice(0, 70), new AbortController().signal),
+    RangeError
+  );
 
   // 2. Verify NaniteSceneTable sets and preserves NANITE_INST_FLAG_Y_UP (bit 256) on instance creation & style edits.
   const fixture = await createNativeGeometryBackingFixture({
@@ -3821,40 +3892,31 @@ test('MZN v1 expands Zstd-compressed MZRT root body and preserves NANITE_INST_FL
   t.after(fixture.close);
   const scene = NaniteSceneTable.create(fixture.backend, { maxBanks: 4 });
   try {
-    const zstdRootExists = fs.existsSync(zstdRootPath);
-    if (zstdRootExists) {
-      const raw = fs.readFileSync(zstdRootPath);
-      const expanded = await expandMzrtRootBuffer(
-        raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength),
-        new AbortController().signal
-      );
-      const parsed = parseMznRootBin(expanded, false);
-      const res = scene.registerMznResource(parsed.directories[0]!);
-      const instY = scene.addInstance(res, {
-        modelMatrix: Matrix4.IDENTITY,
-        yUp: true,
-        visible: true,
-      });
-      const instZ = scene.addInstance(res, {
-        modelMatrix: Matrix4.IDENTITY,
-        yUp: false,
-        visible: true,
-      });
-      const instWords = (scene as unknown as { _instancesBuf: { words: Uint32Array } })._instancesBuf.words;
-      assert.notEqual(instWords[instY.instanceId * 16 + 14]! & 256, 0, 'yUp instance must set bit 256');
-      assert.equal(instWords[instZ.instanceId * 16 + 14]! & 256, 0, 'zUp instance must keep bit 256 clear');
-      scene.setInstanceStyleState(instY, { hasInstanceStyle: true, instStyleWordOffset: 4 });
-      scene.setInstanceStyleState(instZ, { hasInstanceStyle: true, instStyleWordOffset: 8 });
-      assert.notEqual(
-        instWords[instY.instanceId * 16 + 14]! & 256,
-        0,
-        'setInstanceStyleState must preserve yUp bit 256'
-      );
-      assert.equal(instWords[instZ.instanceId * 16 + 14]! & 256, 0);
-      scene.removeInstance(instY);
-      scene.removeInstance(instZ);
-      scene.unregisterResource(res);
-    }
+    const res = scene.registerMznResource(parsed.directories[0]!);
+    const instY = scene.addInstance(res, {
+      modelMatrix: Matrix4.IDENTITY,
+      yUp: true,
+      visible: true,
+    });
+    const instZ = scene.addInstance(res, {
+      modelMatrix: Matrix4.IDENTITY,
+      yUp: false,
+      visible: true,
+    });
+    const instWords = (scene as unknown as { _instancesBuf: { words: Uint32Array } })._instancesBuf.words;
+    assert.notEqual(instWords[instY.instanceId * 16 + 14]! & 256, 0, 'yUp instance must set bit 256');
+    assert.equal(instWords[instZ.instanceId * 16 + 14]! & 256, 0, 'zUp instance must keep bit 256 clear');
+    scene.setInstanceStyleState(instY, { hasInstanceStyle: true, instStyleWordOffset: 4 });
+    scene.setInstanceStyleState(instZ, { hasInstanceStyle: true, instStyleWordOffset: 8 });
+    assert.notEqual(
+      instWords[instY.instanceId * 16 + 14]! & 256,
+      0,
+      'setInstanceStyleState must preserve yUp bit 256'
+    );
+    assert.equal(instWords[instZ.instanceId * 16 + 14]! & 256, 0);
+    scene.removeInstance(instY);
+    scene.removeInstance(instZ);
+    scene.unregisterResource(res);
   } finally {
     scene.destroy();
   }
@@ -5078,5 +5140,729 @@ test('NaniteTextureBank routes distinct-channel UV materials to Whole-Mip PBR an
   } finally {
     scene.destroy();
     bank.destroy();
+  }
+});
+
+test('GPU Instancing: MZRT_FLAG_COMPACT_INSTANCES (f32 + f64 + Rust artifact), EXT_mesh_gpu_instancing, shared requestSpan, setInstanceTransform, and shared pinned chunks', async (t) => {
+  // 1. Synthetic MZRT_FLAG_COMPACT_INSTANCES parser tests (both f32 relative and f64 ECEF span modes).
+  const buildSyntheticCompactMzrt = (useF64: boolean): ArrayBuffer => {
+    const instCount = 2;
+    const linearCount = 1;
+    const sceneOrigin: [number, number, number] = [100.0, 200.0, 300.0];
+    const translations: [number, number, number][] = useF64
+      ? [
+          [-2177800.125, 4388500.25, 4070200.5],
+          [-2152800.0, 4370500.75, 4079701.25],
+        ]
+      : [
+          [1.5, -2.25, 3.75],
+          [-4.0, 5.5, 6.25],
+        ];
+    const compactFlags =
+      (useF64 ? MZRT_COMPACT_FLAG_F64_TRANSLATIONS : 0) |
+      MZRT_COMPACT_FLAG_MATERIAL_OVERRIDES |
+      MZRT_COMPACT_FLAG_COMPONENT_IDS |
+      MZRT_COMPACT_FLAG_U32_FLAGS;
+
+    // Build minimal valid 1-mesh MZDR (1 node, 1 root, 1 cluster, 1 page, 1 group, 1 part, 0 parents).
+    const mzdrWords = 12 + 64 + 1 + 6 + 2 + 6 + 1 + 6 + 1; // 99 words = 396 B -> align to 16 B = 400 B
+    const mzdrBytes = Math.ceil((mzdrWords * 4) / 16) * 16;
+    const mzdrBuf = new Uint32Array(mzdrBytes / 4);
+    mzdrBuf[0] = 0x52445a4d; // MZDR_MAGIC
+    mzdrBuf[1] = 1; // MZDR_VERSION
+    mzdrBuf[2] = 1; // nodeCount
+    mzdrBuf[3] = 1; // rootCount
+    mzdrBuf[4] = 1; // clusterCount
+    mzdrBuf[5] = 1; // groupCount
+    mzdrBuf[6] = 1; // partCount
+    mzdrBuf[7] = 0; // parentCount
+    mzdrBuf[8] = 1; // groupPageLinkCount
+    mzdrBuf[9] = 1; // locationCount
+    mzdrBuf[10] = 0; // parentClusterCount
+    mzdrBuf[11] = 1; // levelCount
+    // pageClusterOffsets at 12 + 64 + 1 + 6 = 83: [0, 1]
+    mzdrBuf[83] = 0;
+    mzdrBuf[84] = 1;
+
+    // Build SCENE_TABLE (16 B header + 96 B mesh0 + 32 B origin + compact SoA columns).
+    const sceneTmp = new ArrayBuffer(1024);
+    const sdv = new DataView(sceneTmp);
+    let p = 0;
+    sdv.setUint32(p, 1, true); // meshCount
+    sdv.setUint32(p + 4, instCount, true); // instanceCount
+    sdv.setUint32(p + 8, linearCount, true); // uniqueLinearCount
+    sdv.setUint32(p + 12, compactFlags, true); // compactFlags
+    p += 16;
+    // Mesh 0 record (96 B): localPageCount=1 at +68, mzdrRelOff=0 at +88, mzdrRelLen=mzdrBytes at +92
+    sdv.setUint32(p + 68, 1, true);
+    sdv.setUint32(p + 88, 0, true);
+    sdv.setUint32(p + 92, mzdrBytes, true);
+    p += 96;
+    // sceneOrigin (24 B) + 8 B reserved
+    sdv.setFloat64(p, sceneOrigin[0], true);
+    sdv.setFloat64(p + 8, sceneOrigin[1], true);
+    sdv.setFloat64(p + 16, sceneOrigin[2], true);
+    p += 32;
+    // Linear SoA (9 * linearCount * f32)
+    const linVals = [2, 0, 0, 0, 3, 0, 0, 0, 4];
+    for (let k = 0; k < 9; k++) {
+      sdv.setFloat32(p, linVals[k]!, true);
+      p += 4;
+    }
+    // Translations SoA (align 8 if f64)
+    if (useF64 && p % 8 !== 0) {
+      p += 8 - (p % 8);
+    }
+    for (let axis = 0; axis < 3; axis++) {
+      for (let i = 0; i < instCount; i++) {
+        if (useF64) {
+          sdv.setFloat64(p, translations[i]![axis]!, true);
+          p += 8;
+        } else {
+          sdv.setFloat32(p, translations[i]![axis]!, true);
+          p += 4;
+        }
+      }
+    }
+    // linearIndices (u16, align 4)
+    sdv.setUint16(p, 0, true);
+    sdv.setUint16(p + 2, 0, true);
+    p += 4;
+    // meshIndices (u16, align 4)
+    sdv.setUint16(p, 0, true);
+    sdv.setUint16(p + 2, 0, true);
+    p += 4;
+    // optional materialOverrides (u32)
+    sdv.setUint32(p, 0xffffffff, true);
+    sdv.setUint32(p + 4, 7, true);
+    p += 8;
+    // optional componentIds (u32)
+    sdv.setUint32(p, 10, true);
+    sdv.setUint32(p + 4, 20, true);
+    p += 8;
+    // optional flags (u32)
+    sdv.setUint32(p, 1, true);
+    sdv.setUint32(p + 4, 3, true);
+    p += 8;
+    const sceneLen = Math.ceil(p / 16) * 16;
+
+    const sceneOff = MZRT_HEADER_BYTES;
+    const mzdrOff = sceneOff + sceneLen;
+    const total = mzdrOff + mzdrBytes;
+    const out = new ArrayBuffer(total);
+    const outU8 = new Uint8Array(out);
+    outU8.set(new Uint8Array(sceneTmp, 0, p), sceneOff);
+    outU8.set(new Uint8Array(mzdrBuf.buffer), mzdrOff);
+
+    const hdr = new Uint32Array(out, 0, 16);
+    hdr[0] = MZRT_MAGIC;
+    hdr[1] = MZRT_VERSION;
+    hdr[2] = total;
+    hdr[3] = MZRT_FLAG_COMPACT_INSTANCES;
+    hdr[4] = sceneOff;
+    hdr[5] = sceneLen;
+    hdr[6] = mzdrOff;
+    hdr[7] = mzdrBytes;
+    hdr[8] = total;
+    hdr[9] = 0;
+    hdr[10] = total;
+    hdr[11] = 0;
+    hdr[12] = total;
+    hdr[13] = 0;
+    hdr[14] = 0;
+    hdr[15] = crc32Ieee(new Uint8Array(out, MZRT_HEADER_BYTES));
+    return out;
+  };
+
+  for (const useF64 of [false, true]) {
+    const raw = buildSyntheticCompactMzrt(useF64);
+    const parsed = parseMznRootBin(raw, true);
+    assert.equal(parsed.instances.length, 2);
+    const i0 = parsed.instances[0]!;
+    const i1 = parsed.instances[1]!;
+    assert.equal(i0.meshIndex, 0);
+    assert.equal(i0.materialOverride, 0xffffffff);
+    assert.equal(i1.materialOverride, 7);
+    assert.equal(i0.componentId, 10);
+    assert.equal(i1.componentId, 20);
+    assert.equal(i0.flags, 1);
+    assert.equal(i1.flags, 3);
+    assert.equal(i0.linearColMajor[0], 2);
+    assert.equal(i0.linearColMajor[4], 3);
+    assert.equal(i0.linearColMajor[8], 4);
+    if (useF64) {
+      assert.ok(Math.abs(i1.translation[0] - -2152800.0) < 1e-6);
+      assert.ok(Math.abs(i1.translation[1] - 4370500.75) < 1e-6);
+      assert.ok(Math.abs(i1.translation[2] - 4079701.25) < 1e-6);
+    } else {
+      assert.ok(Math.abs(i0.translation[0] - 101.5) < 1e-5);
+      assert.ok(Math.abs(i0.translation[1] - 197.75) < 1e-5);
+      assert.ok(Math.abs(i0.translation[2] - 303.75) < 1e-5);
+    }
+  }
+
+  // 2. Real Rust model-nanite cross-stack round-trip on top_instanced.{root.bin,mzft} if present.
+  const rustOutDir = path.resolve('.tmp/.build/instanced_mzn_test');
+  const rustRootPath = path.join(rustOutDir, 'top_instanced.root.bin');
+  const rustMzftPath = path.join(rustOutDir, 'top_instanced.mzft');
+  if (fs.existsSync(rustRootPath) && fs.existsSync(rustMzftPath)) {
+    const rawFile = fs.readFileSync(rustRootPath);
+    const rawBuf = rawFile.buffer.slice(rawFile.byteOffset, rawFile.byteOffset + rawFile.byteLength);
+    const expanded = await expandMzrtRootBuffer(rawBuf, new AbortController().signal);
+    const parsed = parseMznRootBin(expanded, true);
+    assert.equal(parsed.meshes.length, 1026);
+    assert.equal(parsed.instances.length, 14748);
+    assert.ok((parsed.flags & MZRT_FLAG_COMPACT_INSTANCES) !== 0);
+    // Inline Page 0 must be single-pass unwrapped (codecId = 1, zero nested Zstd).
+    let inlineChecked = 0;
+    for (let pi = 0; pi < parsed.pageDirectory.length && inlineChecked < 16; pi++) {
+      const entry = parsed.pageDirectory[pi]!;
+      if (entry.packIndex === MZN_PACK_INLINE_ROOT) {
+        assert.equal(entry.codecId, 1, 'Inline Page 0 inside body-Zstd root.bin must use unwrapped codecId=1');
+        const slice = new Uint8Array(
+          parsed.buffer,
+          parsed.rootPagesOffset + entry.byteOffset,
+          entry.compressedBytes
+        );
+        const decoded = await decodeAndPrepackMzpgPage(
+          slice,
+          {
+            globalPageId: entry.globalPageId,
+            meshIndex: entry.meshIndex,
+            localPageIndex: entry.localPageIndex,
+            fromCache: false,
+            verifyCrc: true,
+          },
+          new AbortController().signal
+        );
+        assert.ok(decoded.clusterCount > 0);
+        inlineChecked++;
+      }
+    }
+    assert.ok(inlineChecked > 0);
+
+    // Real MZFT v3 dual-scope check (Geometry Bucket A + Instance Bucket B/C/D + multi-material resolveTargets).
+    const mzftBytes = new Uint8Array(fs.readFileSync(rustMzftPath));
+    const mzftDv = new DataView(mzftBytes.buffer, mzftBytes.byteOffset, mzftBytes.byteLength);
+    const dirBytes = mzftDv.getUint32(12, true);
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      const hdr = (init?.headers as Record<string, string> | undefined)?.Range ?? '';
+      const m = /^bytes=(\d+)-(\d+)$/.exec(hdr);
+      const start = m ? Number(m[1]) : 0;
+      const end = m ? Number(m[2]) + 1 : mzftBytes.byteLength;
+      return new Response(mzftBytes.slice(start, end), {
+        status: 206,
+        headers: { 'Content-Range': `bytes ${start}-${end - 1}/${mzftBytes.byteLength}` },
+      });
+    }) as typeof fetch;
+    try {
+      const reader = new MzftReader();
+      const desc = {
+        token: 'top-instanced-test',
+        url: 'https://local.test/top_instanced.mzft',
+        total: mzftBytes.byteLength,
+        length: dirBytes,
+      };
+      // Check an instanced component (componentId = 7 is first Bucket B/C/D instance)
+      const instHit = await reader.read(
+        { ...desc, component: 7, geometry: parsed.instances[7]!.meshIndex, page: 0, cluster: 0, triangle: 0, vertex: 0 },
+        new AbortController().signal
+      );
+      assert.ok(instHit.featureId !== undefined, 'Instanced component must resolve featureId from MZFT v3 table 2');
+      const resolved = await reader.resolveTargets(
+        {
+          ...desc,
+          queries: [
+            { kind: 'feature', featureId: instHit.featureId },
+            { kind: 'all' },
+          ],
+        },
+        new AbortController().signal
+      );
+      assert.equal(resolved.length, 2);
+      const singleMatches = resolved[0]!.matches;
+      assert.ok(singleMatches.length >= 1);
+      assert.equal(singleMatches[0]!.setKind, 1);
+      assert.ok(singleMatches[0]!.constantComponents.includes(7));
+      const allInstMatch = resolved[1]!.matches.find((m) => m.setKind === 1);
+      assert.ok(allInstMatch !== undefined, 'all query must return Instance-scope components for explode');
+      assert.ok(allInstMatch.constantComponents.length > 14000);
+      assert.equal(
+        allInstMatch.constantComponentLocalIds?.length,
+        allInstMatch.constantComponents.length,
+        'all query must include parallel constantComponentLocalIds for multi-material rigid grouping'
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  }
+
+  // 3. Direct GLB EXT_mesh_gpu_instancing + EXT_instance_features + EXT_structural_metadata + BLEND alpha preservation.
+  const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  const nor = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]);
+  const idx = new Uint16Array([0, 1, 2]);
+  const instT = new Float32Array([10, 0, 0, 20, 5, 0, 30, 10, 2, 40, 15, 4]);
+  const instS = new Float32Array([1, 1, 1, 2, 1, 0.5, 1, 3, 1, 0.5, 2, 4]);
+  const instFids = new Uint16Array([0, 1, 2, 3]);
+  const propPrimIds = new Uint32Array([9001, 9002, 9003, 9004]);
+  const totalBytes =
+    pos.byteLength +
+    nor.byteLength +
+    idx.byteLength +
+    2 + // pad u16 idx to 4B
+    instT.byteLength +
+    instS.byteLength +
+    instFids.byteLength +
+    propPrimIds.byteLength;
+  const glbBuf = new Uint8Array(totalBytes);
+  let bo = 0;
+  const oPos = bo;
+  glbBuf.set(new Uint8Array(pos.buffer), bo);
+  bo += pos.byteLength;
+  const oNor = bo;
+  glbBuf.set(new Uint8Array(nor.buffer), bo);
+  bo += nor.byteLength;
+  const oIdx = bo;
+  glbBuf.set(new Uint8Array(idx.buffer), bo);
+  bo += idx.byteLength + 2;
+  const oT = bo;
+  glbBuf.set(new Uint8Array(instT.buffer), bo);
+  bo += instT.byteLength;
+  const oS = bo;
+  glbBuf.set(new Uint8Array(instS.buffer), bo);
+  bo += instS.byteLength;
+  const oFid = bo;
+  glbBuf.set(new Uint8Array(instFids.buffer), bo);
+  bo += instFids.byteLength;
+  const oProp = bo;
+  glbBuf.set(new Uint8Array(propPrimIds.buffer), bo);
+
+  const builtInst = buildCompactNanitePbrModel(
+    {
+      buffers: [{ byteLength: glbBuf.byteLength }],
+      bufferViews: [
+        { buffer: 0, byteOffset: oPos, byteLength: pos.byteLength },
+        { buffer: 0, byteOffset: oNor, byteLength: nor.byteLength },
+        { buffer: 0, byteOffset: oIdx, byteLength: idx.byteLength },
+        { buffer: 0, byteOffset: oT, byteLength: instT.byteLength },
+        { buffer: 0, byteOffset: oS, byteLength: instS.byteLength },
+        { buffer: 0, byteOffset: oFid, byteLength: instFids.byteLength },
+        { buffer: 0, byteOffset: oProp, byteLength: propPrimIds.byteLength },
+      ],
+      accessors: [
+        { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3' },
+        { bufferView: 1, componentType: 5126, count: 3, type: 'VEC3' },
+        { bufferView: 2, componentType: 5123, count: 3, type: 'SCALAR' },
+        { bufferView: 3, componentType: 5126, count: 4, type: 'VEC3' },
+        { bufferView: 4, componentType: 5126, count: 4, type: 'VEC3' },
+        { bufferView: 5, componentType: 5123, count: 4, type: 'SCALAR' },
+      ],
+      extensions: {
+        EXT_structural_metadata: {
+          schema: {
+            classes: {
+              inst: { properties: { primitiveId: { type: 'SCALAR', componentType: 'UINT32' } } },
+            },
+          },
+          propertyTables: [{ class: 'inst', count: 4, properties: { primitiveId: { values: 6 } } }],
+        },
+      },
+      materials: [
+        { name: 'glass', alphaMode: 'BLEND', pbrMetallicRoughness: { baseColorFactor: [0.6, 0.8, 0.9, 0.851] } },
+        { name: 'cutout_zero', alphaMode: 'MASK', alphaCutoff: 0.5, pbrMetallicRoughness: { baseColorFactor: [1, 1, 1, 0.1] } },
+      ],
+      meshes: [
+        {
+          primitives: [
+            { attributes: { POSITION: 0, NORMAL: 1 }, indices: 2, material: 0 },
+            { attributes: { POSITION: 0, NORMAL: 1 }, indices: 2, material: 1 },
+          ],
+        },
+      ],
+      nodes: [
+        {
+          translation: [0, 0, 100],
+          children: [1],
+        },
+        {
+          mesh: 0,
+          extensions: {
+            EXT_mesh_gpu_instancing: {
+              attributes: { TRANSLATION: 3, SCALE: 4, _FEATURE_ID_0: 5 },
+            },
+            EXT_instance_features: {
+              featureIds: [{ featureCount: 4, attribute: 0, propertyTable: 0 }],
+            },
+          },
+        },
+      ],
+      scenes: [{ nodes: [0] }],
+      scene: 0,
+    },
+    [glbBuf]
+  );
+
+  // Textureless cutout material (alpha=0.1 < cutoff=0.5) must be discarded; glass primitive deduplicated with 4 instances.
+  assert.equal(builtInst.primitives.length, 1);
+  const gPrim = builtInst.primitives[0]!;
+  assert.equal(gPrim.material.translucent, true);
+  assert.ok(Math.abs(gPrim.material.baseColorFactor[3] - 0.851) < 1e-6, 'Real BLEND alpha must be preserved');
+  assert.equal(gPrim.instances?.length, 4);
+  assert.equal(gPrim.instances![1]!.featureId, 9002);
+  assert.equal(gPrim.instances![1]!.worldMatrix[0], 2);
+  assert.equal(gPrim.instances![1]!.worldMatrix[10], 0.5);
+  assert.equal(gPrim.instances![1]!.worldMatrix[12], 20);
+  assert.equal(gPrim.instances![1]!.worldMatrix[14], 100);
+
+  // 4. NaniteSceneTable per-resource request dedup, setInstanceTransform fast/general paths, and shared pinned chunks.
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 128 },
+    maxBufferSize: 64 * 1024 * 1024,
+  });
+  t.after(fixture.close);
+  const pool = await NanitePagePool.create(fixture.backend, { maxBytes: 8 * 1024 * 1024, initialBanks: 1 });
+  const scene = NaniteSceneTable.create(fixture.backend, { maxBanks: 1 });
+  try {
+    // 20 tiny single-cluster pages installed with sharePinnedChunk pack into a small shared chunk count.
+    const pinnedPages = [];
+    const owner = { onPageEvicted() {} };
+    for (let i = 0; i < 20; i++) {
+      const p = pool.installCompactPage(owner, 9000 + i, gPrim.clusters, { sharePinnedChunk: true });
+      assert.ok(p !== undefined);
+      pinnedPages.push(p);
+    }
+    assert.ok(pool.diagnostics.usedChunks <= 4, `Expected <= 4 shared chunks for 20 tiny pages, got ${pool.diagnostics.usedChunks}`);
+    for (const p of pinnedPages) {
+      pool.releasePage(p, true);
+    }
+    assert.equal(pool.diagnostics.usedChunks, 0);
+
+    // 50 instances sharing 1 resource yield exactly 1 representative in forEachLiveInstanceRequest.
+    const res = scene.registerMznResource(gPrim.directory);
+    const handles = [];
+    for (let i = 0; i < 50; i++) {
+      handles.push(scene.addInstance(res, { modelMatrix: Matrix4.fromTranslation(new Cartesian3(i * 10, 0, 0)) }));
+    }
+    let reqCalls = 0;
+    scene.forEachLiveInstanceRequest(() => {
+      reqCalls++;
+    });
+    assert.equal(reqCalls, 1, 'forEachLiveInstanceRequest must deduplicate to 1 rep per live resource');
+    // Hiding first rep still yields a visible rep; hiding all yields 0.
+    scene.setInstanceVisible(handles[0]!, false);
+    reqCalls = 0;
+    scene.forEachLiveInstanceRequest(() => {
+      reqCalls++;
+    });
+    assert.equal(reqCalls, 1);
+
+    // Translation-only setInstanceTransform keeps transformCount === 1; rotation/scale updates transform slot cleanly.
+    assert.equal(scene.diagnostics.transformCount, 1);
+    const moved = Matrix4.fromTranslation(new Cartesian3(1234.5, -567.25, 89.125));
+    scene.setInstanceTransform(handles[1]!, moved);
+    assert.equal(scene.diagnostics.transformCount, 1, 'Translation-only update must keep transform slot unchanged');
+    const scaled = Matrix4.fromScale(new Cartesian3(2, 3, 4));
+    scene.setInstanceTransform(handles[1]!, scaled);
+    assert.equal(scene.diagnostics.transformCount, 2, 'Linear change must allocate new transform slot');
+    scene.setInstanceTransform(handles[1]!, moved);
+    assert.equal(scene.diagnostics.transformCount, 1, 'Restoring identity linear must release previous transform slot');
+
+    for (const h of handles) {
+      scene.removeInstance(h);
+    }
+    scene.unregisterResource(res);
+  } finally {
+    scene.destroy();
+    pool.destroy();
+  }
+});
+
+test('Phase 1 (3B): NaniteInstanceExplodePass groups multi-material centroids, skips steady-state dispatches, syncs hidden instances, and restores cleanly with zero leaks', async (t) => {
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 128 },
+    maxBufferSize: 64 * 1024 * 1024,
+  });
+  t.after(fixture.close);
+
+  const built = clusterizeIndexedMeshToCompactNanite({
+    key: 'inst-explode-unit',
+    positions: new Float32Array([10, 0, 0, 12, 0, 0, 10, 2, 0]),
+    normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+    indices: new Uint32Array([0, 1, 2]),
+    cullMode: 0,
+    blend: false,
+  });
+
+  const scene = NaniteSceneTable.create(fixture.backend, { maxBanks: 1 });
+  const pass = await NaniteInstanceExplodePass.create(fixture.backend);
+  try {
+    const res = scene.registerMznResource(built.directory);
+    // Resource local AABB center must reflect [10..12, 0..2, 0] -> [11, 1, 0].
+    const lc = scene.getResourceLocalCenter(res);
+    assert.ok(Math.abs(lc[0] - 11) < 1e-4 && Math.abs(lc[1] - 1) < 1e-4);
+
+    const m0 = Matrix4.fromTranslation(new Cartesian3(100, 200, 300));
+    const m1 = Matrix4.fromTranslation(new Cartesian3(120, 200, 300));
+    const h0 = scene.addInstance(res, { modelMatrix: m0 });
+    const h1 = scene.addInstance(res, { modelMatrix: m1 });
+
+    // Both primitives share featureLocalId = 42 -> rigid multi-material grouping.
+    pass.ensureTile(
+      7,
+      [
+        { handle: h0, modelMatrix: m0, featureLocalId: 42 },
+        { handle: h1, modelMatrix: m1, featureLocalId: 42 },
+      ],
+      scene
+    );
+    assert.equal(pass.activeTileCount, 1);
+    assert.equal(pass.totalExplodingInstances, 2);
+    assert.ok(scene.gpuExplodeTransformBase >= 1);
+
+    const explodeOpts = {
+      enabled: true,
+      progress: 0.5,
+      radius: 30,
+      mode: 'radial' as const,
+      spin: 2.0,
+      scale: 0.9,
+    };
+    const enc1 = fixture.backend.device.createCommandEncoder();
+    const first = pass.encode(enc1, scene, explodeOpts, [100, 200, 300], [0, 0, 1], 50);
+    assert.equal(first, true, 'First encode must dispatch GPU compute');
+
+    // Identical parameters and untouched scene -> steady-state 0-dispatch skip!
+    const enc2 = fixture.backend.device.createCommandEncoder();
+    const steady = pass.encode(enc2, scene, explodeOpts, [100, 200, 300], [0, 0, 1], 50);
+    assert.equal(steady, false, 'Unchanged explode params must skip redundant GPU dispatch');
+
+    // Hiding one instance bumps activeInstanceRevision -> must refresh activeIndices and re-dispatch.
+    scene.setInstanceVisible(h0, false);
+    assert.equal(scene.getInstanceActiveIndex(h0), -1);
+    const enc3 = fixture.backend.device.createCommandEncoder();
+    const afterHide = pass.encode(enc3, scene, explodeOpts, [100, 200, 300], [0, 0, 1], 50);
+    assert.equal(afterHide, true, 'Visibility change must refresh activeIndices and re-dispatch');
+
+    // Clearing releases all GPU backings and resets explode transform span to 0.
+    assert.equal(pass.clearAll(scene), true);
+    assert.equal(pass.activeTileCount, 0);
+    assert.equal(scene.gpuExplodeTransformBase, 0);
+
+    scene.removeInstance(h0);
+    scene.removeInstance(h1);
+    scene.unregisterResource(res);
+  } finally {
+    pass.destroy();
+    scene.destroy();
+  }
+  assert.equal(fixture.stats().backingCount, 0, 'Zero GPU buffer backings may leak after destroy');
+});
+
+test('Phase 2 (1-L2): MznManifest hlodCells parsing and NaniteHlodController hysteresis, forced-fine style/explode overrides, and glass accounting', async (t) => {
+  const baseManifest = {
+    format: 'mzn-v1',
+    version: 1,
+    coordinateSystem: { upAxis: 'Y', units: 'meters', boundsMin: [-20, 0, -20], boundsMax: [20, 40, 20] },
+    streaming: { pageBudgetBytes: 262144, maxGpuChunksPerPage: 16, packMode: 'range', codec: 'meshopt-zstd' },
+    root: { uri: 'a.root.bin', byteLength: 1024, crc32: 0 },
+    packs: [],
+    materials: [],
+    summary: {
+      meshCount: 2,
+      instanceCount: 6,
+      totalPages: 2,
+      totalClusters: 2,
+      sourceTriangles: 100,
+      rootTriangles: 20,
+      maxUvSets: 0,
+    },
+  };
+
+  // 1. Omitted hlodCells remains undefined (backward compatible); valid hlodCells parses cleanly.
+  const withoutHlod = readMznManifest(baseManifest);
+  assert.equal(withoutHlod.hlodCells, undefined);
+
+  const withHlod = readMznManifest({
+    ...baseManifest,
+    hlodCells: [
+      {
+        cellId: 0,
+        boundsMin: [-20, 0, -20],
+        boundsMax: [0, 40, 20],
+        proxyInstanceStart: 4,
+        proxyInstanceCount: 1,
+        fineInstanceStart: 0,
+        fineInstanceCount: 2,
+        switchScreenPixels: 240,
+      },
+    ],
+  });
+  assert.equal(withHlod.hlodCells?.length, 1);
+  assert.equal(withHlod.hlodCells![0]!.switchScreenPixels, 240);
+  assert.throws(
+    () =>
+      readMznManifest({
+        ...baseManifest,
+        hlodCells: [
+          {
+            cellId: 0,
+            boundsMin: [0, 0, 0],
+            boundsMax: [1, 1, 1],
+            proxyInstanceStart: 0,
+            proxyInstanceCount: 1,
+            fineInstanceStart: 0,
+            fineInstanceCount: 1,
+            switchScreenPixels: 0,
+          },
+        ],
+      }),
+    RangeError
+  );
+
+  // 2. NaniteHlodController hysteresis, forced-fine overrides, visibility toggle, and glass accounting.
+  const fixture = await createNativeGeometryBackingFixture({
+    managerOptions: { budgetBytes: 64 * 1024 * 1024, maximumBackings: 128 },
+    maxBufferSize: 64 * 1024 * 1024,
+  });
+  t.after(fixture.close);
+
+  const built = clusterizeIndexedMeshToCompactNanite({
+    key: 'hlod-unit',
+    positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+    normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+    indices: new Uint32Array([0, 1, 2]),
+    cullMode: 0,
+    blend: false,
+  });
+
+  const scene = NaniteSceneTable.create(fixture.backend, { maxBanks: 1 });
+  const hlod = new NaniteHlodController(scene);
+  try {
+    const res = scene.registerMznResource(built.directory);
+    // Instances 0..2: fine (0=opaque, 1=glass, 2=glass but style-hidden); Instance 3: proxy glass; 4: proxy opaque.
+    const handles = [
+      scene.addInstance(res, { modelMatrix: Matrix4.IDENTITY, blend: false, visible: false }),
+      scene.addInstance(res, { modelMatrix: Matrix4.IDENTITY, blend: true, visible: false }),
+      scene.addInstance(res, { modelMatrix: Matrix4.IDENTITY, blend: true, visible: false }),
+      scene.addInstance(res, { modelMatrix: Matrix4.IDENTITY, blend: true, visible: true }),
+      scene.addInstance(res, { modelMatrix: Matrix4.IDENTITY, blend: false, visible: true }),
+    ];
+    let comp2StyleVisible = false;
+    hlod.registerModel({
+      modelId: 11,
+      cells: [
+        {
+          cellId: 0,
+          worldSphere: new BoundingSphere(new Cartesian3(0, 0, 0), 20),
+          switchScreenPixels: 200,
+          proxyInstanceStart: 3,
+          proxyInstanceCount: 2,
+          fineInstanceStart: 0,
+          fineInstanceCount: 3,
+        },
+      ],
+      instances: handles,
+      baseVisible: [true, true, true, false, false],
+      baseBlend: [false, true, true, true, false],
+      initialVisible: true,
+      isComponentStyleVisible: (comp) => (comp === 2 ? comp2StyleVisible : true),
+    });
+
+    // Starts in proxy mode: proxy instances visible (1 proxy glass), fine hidden.
+    assert.equal(hlod.isFineComponentVisible(11, 0), false);
+    assert.equal(hlod.visibleGlassCount, 1);
+    assert.equal(scene.activeInstanceCount, 2);
+
+    // Far view (dist = 500, projY = 1.732, H = 720 -> diameterPx = 20 * 1.732 * 720 / 500 = 49.9 px < 200): stays proxy.
+    assert.equal(hlod.update({ x: 0, y: 0, z: 500 }, 1.732, 720, false), false);
+    assert.equal(hlod.inspectStats().proxyCells, 1);
+
+    // Near view (dist = 100 -> diameterPx = 249.4 px >= 200): promotes to fine (comp 0 & 1 visible, comp 2 style-hidden).
+    assert.equal(hlod.update({ x: 0, y: 0, z: 100 }, 1.732, 720, false), true);
+    assert.equal(hlod.isFineComponentVisible(11, 0), true);
+    assert.equal(hlod.inspectStats().fineCells, 1);
+    assert.equal(hlod.visibleGlassCount, 1);
+    assert.equal(scene.activeInstanceCount, 2);
+
+    // Hysteresis band (dist = 140 -> diameterPx = 178.1 px, between exit=156 and enter=200): holds fine!
+    assert.equal(hlod.update({ x: 0, y: 0, z: 140 }, 1.732, 720, false), false);
+    assert.equal(hlod.inspectStats().fineCells, 1);
+
+    // Retreat below exit threshold (dist = 200 -> diameterPx = 124.7 px <= 156): returns to proxy.
+    assert.equal(hlod.update({ x: 0, y: 0, z: 200 }, 1.732, 720, false), true);
+    assert.equal(hlod.inspectStats().proxyCells, 1);
+    assert.equal(hlod.visibleGlassCount, 1);
+
+    // Styling a fine component at far distance forces fine immediately; clearing lets update return to proxy.
+    comp2StyleVisible = true;
+    assert.equal(hlod.setComponentForcedFine(11, 1, true), true);
+    assert.equal(hlod.inspectStats().fineCells, 1);
+    assert.equal(hlod.visibleGlassCount, 2);
+    assert.equal(scene.activeInstanceCount, 3);
+    assert.equal(hlod.update({ x: 0, y: 0, z: 500 }, 1.732, 720, false), false);
+    hlod.setComponentForcedFine(11, 1, false);
+    assert.equal(hlod.update({ x: 0, y: 0, z: 500 }, 1.732, 720, false), true);
+    assert.equal(hlod.inspectStats().proxyCells, 1);
+
+    // Global explode forces fine immediately even at 500 m; disabling allows return to proxy.
+    assert.equal(hlod.setExplodeForcedFine(true, [11]), true);
+    assert.equal(hlod.inspectStats().fineCells, 1);
+    hlod.setExplodeForcedFine(false);
+    assert.equal(hlod.update({ x: 0, y: 0, z: 500 }, 1.732, 720, false), true);
+    assert.equal(hlod.inspectStats().proxyCells, 1);
+
+    // Model hide zeroes active instances and glass count; restore brings proxy back cleanly.
+    hlod.setModelVisible(11, false);
+    assert.equal(hlod.visibleGlassCount, 0);
+    assert.equal(scene.activeInstanceCount, 0);
+    hlod.setModelVisible(11, true);
+    assert.equal(hlod.visibleGlassCount, 1);
+    assert.equal(scene.activeInstanceCount, 2);
+
+    hlod.unregisterModel(11);
+    assert.equal(hlod.visibleGlassCount, 0);
+    for (const h of handles) {
+      scene.removeInstance(h);
+    }
+    scene.unregisterResource(res);
+  } finally {
+    hlod.clear();
+    scene.destroy();
+  }
+  assert.equal(fixture.stats().backingCount, 0, 'Zero GPU buffer backings may leak after destroy');
+
+  // 3. If real top_instanced_hlod bundle is present in .tmp/.build, verify manifest + root.bin HLOD contract.
+  const hlodManifestPath = path.resolve('.tmp/.build/instanced_mzn_hlod/top_instanced_hlod.mzn.json');
+  if (fs.existsSync(hlodManifestPath)) {
+    const manifest = readMznManifest(JSON.parse(fs.readFileSync(hlodManifestPath, 'utf8')));
+    assert.ok(manifest.hlodCells !== undefined && manifest.hlodCells.length > 0);
+    const rootRaw = fs.readFileSync(path.resolve('.tmp/.build/instanced_mzn_hlod/top_instanced_hlod.root.bin'));
+    const hdr = new Uint32Array(rootRaw.buffer, rootRaw.byteOffset, 16);
+    assert.notEqual(hdr[3]! & MZRT_FLAG_BODY_ZSTD, 0);
+    const compLen = new DataView(rootRaw.buffer, rootRaw.byteOffset + 64, 4).getUint32(0, true);
+    const body = zlib.zstdDecompressSync(
+      new Uint8Array(rootRaw.buffer, rootRaw.byteOffset + 68, compLen)
+    );
+    const canonical = new Uint8Array(hdr[2]!);
+    canonical.set(rootRaw.subarray(0, 64), 0);
+    canonical.set(body, 64);
+    new DataView(canonical.buffer).setUint32(12, hdr[3]! & ~MZRT_FLAG_BODY_ZSTD, true);
+    const parsed = parseMznRootBin(canonical.buffer, true);
+    let totalFine = 0;
+    let totalProxy = 0;
+    for (const cell of manifest.hlodCells!) {
+      assert.ok(cell.proxyInstanceCount > 0 && cell.fineInstanceCount > 0);
+      totalProxy += cell.proxyInstanceCount;
+      totalFine += cell.fineInstanceCount;
+      for (let i = cell.proxyInstanceStart; i < cell.proxyInstanceStart + cell.proxyInstanceCount; i++) {
+        assert.equal(parsed.instances[i]!.flags & 1, 0, 'Proxy instance must have flags bit0=0 for legacy compat');
+      }
+      for (let i = cell.fineInstanceStart; i < cell.fineInstanceStart + cell.fineInstanceCount; i++) {
+        assert.equal(parsed.instances[i]!.flags & 1, 1, 'Fine instance must have flags bit0=1');
+      }
+    }
+    assert.ok(totalFine > 10_000, `Expected >10k fine instances covered by HLOD cells, got ${totalFine}`);
+    assert.ok(totalProxy < 200, `Expected compact proxy instance count, got ${totalProxy}`);
   }
 });

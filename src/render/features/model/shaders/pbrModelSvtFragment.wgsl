@@ -34,6 +34,7 @@ fn evalSvtPbrColor(input: PbrFragInput) -> SvtPbrEval {
   let dGeoNdy = dpdy(geoN);
 
   var albedo = drawU.baseColorFactor.rgb * mat.baseColorFactor.rgb;
+  var alpha = drawU.baseColorFactor.a * mat.baseColorFactor.a;
   var ao = 1.0;
   var rough = clamp(drawU.pbrFactors.x, 0.08, 1.0);
   var metal = clamp(drawU.pbrFactors.y, 0.0, 1.0);
@@ -109,6 +110,7 @@ fn evalSvtPbrColor(input: PbrFragInput) -> SvtPbrEval {
     }
 
     albedo *= albS.rgb;
+    alpha *= albS.a;
     ao = clamp(armS.r, 0.05, 1.0);
     rough = clamp(armS.g * drawU.pbrFactors.x, 0.08, 1.0);
     metal = clamp(armS.b * drawU.pbrFactors.y, 0.0, 1.0);
@@ -126,19 +128,26 @@ fn evalSvtPbrColor(input: PbrFragInput) -> SvtPbrEval {
   if ((svtUniforms.debugFlags.x & 1u) != 0u) {
     lit = svtLibApplyHeatmapOverlay(lit, activePtMip, maxPtMip, borderDist, drawU.pbrFactors.w);
   }
-  return SvtPbrEval(vec4f(lit, drawU.baseColorFactor.a * mat.baseColorFactor.a), tileFresh);
+  return SvtPbrEval(vec4f(lit, alpha), tileFresh);
 }
 
 @fragment
 fn fsPbrModelSvt(input: PbrFragInput) -> @location(0) vec4f {
-  return evalSvtPbrColor(input).color;
+  let color = evalSvtPbrColor(input).color;
+  if ((drawU.materialMeta.x & PBR_FLAG_ALPHA_MASK) != 0u && color.a < drawU.anchorHigh.w) {
+    discard;
+  }
+  return vec4f(color.rgb, 1.0);
 }
 
 @fragment
 fn fsPbrModelSvtTemporal(input: PbrFragInput) -> PbrTemporalOutput {
   let ev = evalSvtPbrColor(input);
+  if ((drawU.materialMeta.x & PBR_FLAG_ALPHA_MASK) != 0u && ev.color.a < drawU.anchorHigh.w) {
+    discard;
+  }
   return pbrModelBuildTemporalOutput(
-    ev.color,
+    vec4f(ev.color.rgb, 1.0),
     input.clipPosition.z,
     input.currClip,
     input.prevClip,

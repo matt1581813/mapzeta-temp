@@ -1,30 +1,61 @@
 import { prepareTerrainNormalVertex } from '../../gpu/shaderLibrary/prepareTerrainNormalVertex.js';
+import { resolveTerrainCachePolicyDefinition } from '../../../shared/terrain/TerrainRgb.js';
 import type { TerrainRgbMesh } from '../../../shared/terrain/TerrainRgb.js';
+import { resolveQuantizedMeshCachePolicyDefinition } from '../../../shared/terrain/QuantizedMesh.js';
+import type { QuantizedMeshResult } from '../../../shared/terrain/QuantizedMesh.js';
+import { createUpsampledTerrainMesh } from '../../../shared/terrain/createUpsampledTerrainMesh.js';
 import { TerrainNormalSeams } from './TerrainNormalSeams.js';
 import { TerrainRgbSourceLoader } from '../../resources/TerrainRgbSourceLoader.js';
-import { BoundingSphere, Cartesian3, Ellipsoid, IntersectionTests, Matrix4, Ray } from '@cesium/core';
+import { QuantizedMeshSourceLoader } from '../../resources/QuantizedMeshSourceLoader.js';
+import type { CachePolicyConsumer, SceneResourceCache } from '../../resources/SceneResourceCache.js';
+import { BoundingSphere, Cartesian3, Cartographic, Ellipsoid, IntersectionTests, Matrix4, Ray } from '@cesium/core';
 import type {
   GlobeConfiguration,
   GlobePatch,
   GlobeSnapshot,
 } from '../../../shared/protocol/GlobeProtocol.js';
 import { ResourceAdmissionError } from '../../../shared/data/ResourceAdmissionError.js';
+import { ResourceRequestError } from '../../../shared/data/ResourceRequest.js';
 import { GeographicTilingScheme } from '../../../shared/tiling/GeographicTilingScheme.js';
 import { createTerrainGridIndices } from '../../../shared/tiling/createTerrainGridIndices.js';
+import { createTerrainWireframeIndices } from '../../../shared/tiling/createTerrainWireframeIndices.js';
 import { createTerrainGridEdges } from '../../../shared/terrain/createTerrainGridEdges.js';
 import { intersectTerrainMesh } from '../../../shared/terrain/intersectTerrainMesh.js';
 import type {
+  TerrainIndexArray,
   TerrainMeshData,
   TerrainMeshEdges,
   TerrainMeshSource,
 } from '../../../shared/terrain/TerrainMeshData.js';
+import { BareTerrainHeightfield } from '../terrain/BareTerrainHeightfield.js';
+import { TerrainHeightfieldPool } from '../terrain/TerrainHeightfieldPool.js';
+import { TerrainImageryAtlas } from '../terrain/TerrainImageryAtlas.js';
+import { TerrainModificationMap } from '../terrain/TerrainModificationMap.js';
+import { TerrainNanitePipeline } from '../terrain/TerrainNanitePipeline.js';
+import { TerrainTinClusterPool } from '../terrain/TerrainTinClusterPool.js';
+import { TerrainTinNanitePipeline } from '../terrain/TerrainTinNanitePipeline.js';
+import {
+  DEFAULT_TERRAIN_NANITE_CONFIGURATION,
+  readTerrainNaniteOptions,
+} from '../../../shared/terrain/TerrainNaniteContract.js';
+import {
+  DEFAULT_TERRAIN_MODIFICATIONS_CONFIGURATION,
+  DEFAULT_TERRAIN_UNDERWATER_CONFIGURATION,
+  applyVerticalExaggeration,
+  computeEffectiveTileHeightBounds,
+  prepareTerrainSurfaceModifiers,
+  readTerrainModificationsOptions,
+  readTerrainUnderwaterOptions,
+  rectangleIntersectsAnyModification,
+  rectangleIntersectsHeightModification,
+  type PreparedTerrainSurfaceModifiers,
+} from '../../../shared/terrain/TerrainSurfaceModifiers.js';
 import { TerrainFill } from './TerrainFill.js';
 import type { TerrainFillNeighbor, TerrainFillPreparer } from './TerrainFill.js';
 import { TerrainFillPropagation } from './TerrainFillPropagation.js';
 import { TerrainHeightQuery } from './TerrainHeightQuery.js';
-import type { Cartographic } from '@cesium/core';
 import { TileSurfacePublication } from './TileSurfacePublication.js';
-import type { WebGPUBackend } from '../../gpu/WebGPUBackend.js';
+import type { WebGPUBackend, TerrainSurfaceWork } from '../../gpu/WebGPUBackend.js';
 import type { IndexedDraw } from '../../gpu/IndexedDraw.js';
 import type { UniformPageSet } from '../../gpu/UniformPageSet.js';
 import type { ResourceClient } from '../../resources/ResourceClient.js';
@@ -42,7 +73,7 @@ import { TemporalSurfacePipeline } from '../temporalReconstruction/TemporalSurfa
 import type { BindGroupLayoutRecord } from '../../gpu/shaders/BindGroupLayoutCache.js';
 import { DrawBindingCompiler } from '../../gpu/shaders/DrawBindingCompiler.js';
 import { UniformPacker } from '../../gpu/uniforms/UniformPacker.js';
-import { QuadtreeTile, TileLoadState } from './QuadtreeTile.js';
+import { QuadtreeTile, TileLoadState, TileSelection } from './QuadtreeTile.js';
 import { QuadtreeSelector } from './QuadtreeSelector.js';
 import type { SelectionProvider } from './QuadtreeSelector.js';
 import { TileLoadDemand } from './TileLoadDemand.js';
@@ -56,6 +87,9 @@ import fragmentCode from './shaders/ellipsoidSurfaceFragment.wgsl';
 import unrealFragmentCode from './shaders/ellipsoidSurfaceUnrealFragment.wgsl';
 import physicalVertexCode from './shaders/ellipsoidSurfacePhysicalVertex.wgsl';
 import physicalFragmentCode from './shaders/ellipsoidSurfacePhysicalFragment.wgsl';
+import wireframeVertexCode from './shaders/ellipsoidWireframeVertex.wgsl';
+import wireframeFragmentCode from './shaders/ellipsoidWireframeFragment.wgsl';
+import wireframePhysicalFragmentCode from './shaders/ellipsoidWireframePhysicalFragment.wgsl';
 import type { GlobeLightingUniforms } from '../environment/lighting/GlobeLightingUniforms.js';
 import { SurfacePassBindings } from '../../pipeline/SurfacePassBindings.js';
 import type { ImageryLayerCollection } from '../imagery/ImageryLayerCollection.js';
@@ -73,11 +107,17 @@ export class GlobeSurface
   private readonly _physicalVertexCode: string;
   private readonly _physicalBuffers: readonly (GPUVertexBufferLayout | null)[];
   private readonly _maximumTerrainLoads: number;
-  private readonly _maximumTerrainLevel: number;
+  private _maximumTerrainLevel: number;
   private readonly _rgbSource: TerrainRgbSourceLoader | undefined;
-  /** True only for a real DEM source; physical pipelines then consume prepared ECEF normals. */
+  private readonly _quantizedSource: QuantizedMeshSourceLoader | undefined;
+  private readonly _resourceCache: SceneResourceCache | undefined;
+  private _terrainCachePolicyId: string | undefined;
+  private get _hasDemSource(): boolean {
+    return this._rgbSource !== undefined || this._quantizedSource !== undefined;
+  }
+  /** True when a real DEM source is configured with vertex normals enabled (`normalMode !== 'none'`). */
   get usesTerrainNormals(): boolean {
-    return this._rgbSource !== undefined;
+    return this._hasDemSource && this._configuration.terrain?.normalMode !== 'none';
   }
   private readonly _backend: WebGPUBackend;
   private readonly _resources: ResourceClient;
@@ -97,30 +137,62 @@ export class GlobeSurface
   private _pages: UniformPageSet | undefined;
   private _indices: GPUBuffer | undefined;
   private _indexCount = 0;
-  private _terrainIndices: Uint16Array<ArrayBuffer> | undefined;
+  private _indexFormat: GPUIndexFormat = 'uint16';
+  private _terrainIndices: TerrainIndexArray | undefined;
   private _terrainEdges: TerrainMeshEdges | undefined;
+  private _wireframeIndices: GPUBuffer | undefined;
+  private _wireframeIndexCount = 0;
+  private _wireframeVertexModule: ShaderModuleHandle | undefined;
+  private _wireframeFragmentModule: ShaderModuleHandle | undefined;
+  private readonly _wireframePhysicalModules = new Map<string, ShaderModuleHandle>();
+  private readonly _wireframePipelines = new Map<string, PipelineHandle<GPURenderPipeline>>();
+  private readonly _wireframePreparing = new Map<string, Promise<void>>();
+  private readonly _wireframeTemporalPrograms = new Map<string, TemporalSurfacePipeline>();
+  private readonly _wireframeTemporalPreparing = new Map<string, Promise<TemporalSurfacePipeline>>();
+  private _bareHeightfield: BareTerrainHeightfield | undefined;
+  private _terrainModMap: TerrainModificationMap | undefined;
+  private _preparedModifiers: PreparedTerrainSurfaceModifiers;
+  private _terrainTinImageryAtlas: TerrainImageryAtlas | undefined;
+  private _terrainHeightImageryAtlas: TerrainImageryAtlas | undefined;
+  private _terrainNanitePool: TerrainHeightfieldPool | undefined;
+  private _terrainNanitePipeline: TerrainNanitePipeline | undefined;
+  private _terrainTinPool: TerrainTinClusterPool | undefined;
+  private _terrainTinPipeline: TerrainTinNanitePipeline | undefined;
+  private _terrainNanitePreparing: Promise<void> | undefined;
+  private readonly _terrainNaniteSeedSlots: number[] = [];
+  private readonly _terrainTinCandidateClusters: number[] = [];
+  private readonly _terrainSurfaceWork: TerrainSurfaceWork;
   private _retainedTerrainBytes = 0;
   private _retainedFillBytes = 0;
   private readonly _contents = new Set<EllipsoidSurfaceTile>();
   private readonly _commands: IndexedDraw[] = [];
   private readonly _pickCandidates: EllipsoidSurfaceTile[] = [];
   private readonly _pickOrigin = new Cartesian3();
+  private readonly _pickPointScratch = new Cartesian3();
+  private readonly _pickCartoScratch = new Cartographic();
+  private readonly _camCartoScratch = new Cartographic();
   private readonly _pickInterval = { start: 0, stop: 0 };
   private readonly _selector: QuadtreeSelector<EllipsoidSurfaceTile>;
   private readonly _demand: TileLoadDemand<EllipsoidSurfaceTile>;
   private readonly _heightQuery: TerrainHeightQuery<EllipsoidSurfaceTile>;
   private _heightRevision = 0;
   private readonly _fillPropagation: TerrainFillPropagation<EllipsoidSurfaceTile>;
+  private readonly _fillCoverageScratch: Tile[] = [];
   private readonly _fills = new Set<EllipsoidSurfaceTile>();
   private _fillCoverageRevision = -1;
   private _fillGraphDirty = true;
   private _fillTraversalActive = false;
   private _fillAdvanceNeeded = false;
+  private _deferredFillRetirements = false;
   private _residentFills = 0;
   private _activeFills = 0;
   private _renderedFills = 0;
   private _imagery: ImageryLayerCollection | undefined;
   private _renderedSurfaceTiles = 0;
+  private _opaqueDepthRevision = 0;
+  private _lastSubmittedTileSigA = 0;
+  private _lastSubmittedTileSigB = 0;
+  private _lastSubmittedTileCount = -1;
   private readonly _replacement = new TileReplacementQueue<EllipsoidSurfaceTile>();
   private readonly _view: GlobeView;
   private readonly _queues: readonly Tile[][];
@@ -155,43 +227,126 @@ export class GlobeSurface
     backend: WebGPUBackend,
     resources: ResourceClient,
     configuration: GlobeConfiguration,
-    pixelRatio: number
+    pixelRatio: number,
+    resourceCache?: SceneResourceCache
   ) {
     this._backend = backend;
     this._resources = resources;
     this._configuration = configuration;
     this._pixelRatio = pixelRatio;
+    this._resourceCache = resourceCache;
     this._selectionReady = !configuration.show;
+    this.tilingScheme = new GeographicTilingScheme({ ellipsoid: new Ellipsoid(...configuration.radii) });
+    this._preparedModifiers = prepareTerrainSurfaceModifiers({
+      ellipsoid: this.tilingScheme.ellipsoid,
+      verticalExaggeration: configuration.verticalExaggeration,
+      verticalExaggerationRelativeHeight: configuration.verticalExaggerationRelativeHeight,
+      modifications: configuration.modifications,
+      underwater: configuration.underwater,
+    });
     this._rgbSource =
-      configuration.terrain === undefined
-        ? undefined
-        : new TerrainRgbSourceLoader(resources, configuration.terrain);
+      configuration.terrain?.kind === 'terrainRgb'
+        ? new TerrainRgbSourceLoader(resources, configuration.terrain)
+        : undefined;
+    this._quantizedSource =
+      configuration.terrain?.kind === 'quantizedMesh'
+        ? new QuantizedMeshSourceLoader(resources, configuration.terrain, this.tilingScheme)
+        : undefined;
     this._maximumTerrainLevel =
-      configuration.terrain === undefined ? 30 : Math.min(30, configuration.terrain.maximumLevel + 2);
-    this._normalSeams = this._rgbSource === undefined ? undefined : new TerrainNormalSeams(backend);
+      configuration.terrain === undefined
+        ? 30
+        : configuration.terrain.kind === 'terrainRgb'
+          ? Math.min(30, configuration.terrain.maximumLevel + 2)
+          : Math.min(28, configuration.terrain.maximumLevel ?? 20);
+    this._normalSeams = this.usesTerrainNormals ? new TerrainNormalSeams(backend) : undefined;
     this._maximumTerrainLoads = Math.min(
       resources.maximumNativeRequests,
-      this._rgbSource === undefined ? Infinity : 4
+      this._hasDemSource ? 12 : Infinity
     );
-    this._physicalVertexCode =
-      this._rgbSource === undefined ? physicalVertexCode : prepareTerrainNormalVertex(physicalVertexCode);
-    this._physicalBuffers =
-      this._rgbSource === undefined
-        ? [{ arrayStride: 20, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }]
-        : [
-            { arrayStride: 20, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] },
-            null,
-            { arrayStride: 12, attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x3' }] },
-          ];
-    this.tilingScheme = new GeographicTilingScheme({ ellipsoid: new Ellipsoid(...configuration.radii) });
+    this._physicalVertexCode = this.usesTerrainNormals
+      ? prepareTerrainNormalVertex(physicalVertexCode)
+      : physicalVertexCode;
+    this._physicalBuffers = this.usesTerrainNormals
+      ? [
+          { arrayStride: 20, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] },
+          null,
+          { arrayStride: 12, attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x3' }] },
+        ]
+      : [{ arrayStride: 20, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }];
     this._view = new GlobeView(this.tilingScheme.ellipsoid);
     this._selector = new QuadtreeSelector(this, {
       maximumScreenSpaceError: configuration.maximumScreenSpaceError,
+      loadingDescendantLimit: configuration.loadingDescendantLimit,
+      preloadAncestors: configuration.preloadAncestors,
+      preloadSiblings: configuration.preloadSiblings,
     });
     this._demand = new TileLoadDemand(this._selector, this._cancelTile);
+    this._demand.preserveCulledLow = configuration.preloadSiblings;
     this._heightQuery = new TerrainHeightQuery(this._selector.roots, this.tilingScheme.ellipsoid);
     this._fillPropagation = new TerrainFillPropagation(this._selector.roots, this);
     this._queues = [this._selector.high, this._selector.medium, this._selector.low];
+    this._terrainSurfaceWork = {
+      get active(): boolean {
+        return false;
+      },
+      get wantsHzb(): boolean {
+        return false;
+      },
+      get wantsPostPass(): boolean {
+        return false;
+      },
+      encodeCompute: (encoder, hzb) => {
+        this._terrainModMap?.encodeUpdates(encoder);
+        this._terrainTinImageryAtlas?.encodeUpdates(encoder);
+        this._terrainHeightImageryAtlas?.encodeUpdates(encoder);
+        if (this._terrainNanitePipeline?.active) {
+          this._terrainNanitePipeline.encodeCompute(encoder, hzb);
+        }
+        if (this._terrainTinPipeline?.active) {
+          this._terrainTinPipeline.encodeCompute(encoder, hzb);
+        }
+      },
+      encodePostCompute: (encoder, currentHzbView) => {
+        if (this._terrainNanitePipeline?.active && this._terrainNanitePipeline.wantsPostPass) {
+          this._terrainNanitePipeline.encodePostCompute(encoder, currentHzbView);
+        }
+        if (this._terrainTinPipeline?.active && this._terrainTinPipeline.wantsPostPass) {
+          this._terrainTinPipeline.encodePostCompute(encoder, currentHzbView);
+        }
+      },
+      encodeSurface: (pass, colorFormat, temporal, phase) => {
+        if (this._terrainNanitePipeline?.active) {
+          this._terrainNanitePipeline.encodeSurface(pass, colorFormat, temporal, phase);
+        }
+        if (this._terrainTinPipeline?.active) {
+          this._terrainTinPipeline.encodeSurface(pass, colorFormat, temporal, phase);
+        }
+      },
+      settle: (submitted) => {
+        this._terrainModMap?.settle(submitted);
+        this._terrainTinImageryAtlas?.settle(submitted);
+        this._terrainHeightImageryAtlas?.settle(submitted);
+        this._terrainNanitePipeline?.settle(submitted);
+        this._terrainTinPipeline?.settle(submitted);
+      },
+    };
+    Object.defineProperty(this._terrainSurfaceWork, 'active', {
+      get: () =>
+        this.naniteEnabled &&
+        (Boolean(this._terrainNanitePipeline?.active) || Boolean(this._terrainTinPipeline?.active)),
+    });
+    Object.defineProperty(this._terrainSurfaceWork, 'wantsHzb', {
+      get: () =>
+        this.naniteEnabled &&
+        Boolean(this._configuration.nanite?.enableHzbOcclusion) &&
+        (Boolean(this._terrainNanitePipeline?.active) || Boolean(this._terrainTinPipeline?.active)),
+    });
+    Object.defineProperty(this._terrainSurfaceWork, 'wantsPostPass', {
+      get: () =>
+        this.naniteEnabled &&
+        (Boolean(this._terrainNanitePipeline?.active && this._terrainNanitePipeline.wantsPostPass) ||
+          Boolean(this._terrainTinPipeline?.active && this._terrainTinPipeline.wantsPostPass)),
+    });
   }
   /**
    * @param backend Sole Scene device.
@@ -205,9 +360,10 @@ export class GlobeSurface
     backend: WebGPUBackend,
     resources: ResourceClient,
     configuration: GlobeConfiguration,
-    pixelRatio = 1
+    pixelRatio = 1,
+    resourceCache?: SceneResourceCache
   ): Promise<GlobeSurface> {
-    const surface = new GlobeSurface(backend, resources, configuration, pixelRatio);
+    const surface = new GlobeSurface(backend, resources, configuration, pixelRatio, resourceCache);
     try {
       await surface._initializeProgram();
       return surface;
@@ -229,6 +385,9 @@ export class GlobeSurface
     if (temporalOnly) {
       this._temporalLayout ??= await TemporalDrawUniforms.getLayout(this._backend);
       await this._prepareTemporalProgram(format, lighting);
+      if (this._configuration.wireframe) {
+        await this.prepareWireframe(format, lighting);
+      }
       return;
     }
     if (format === 'physical') {
@@ -248,6 +407,25 @@ export class GlobeSurface
     }
     if (this._temporalOwners.size !== 0) {
       await this._prepareTemporalProgram(format, lighting);
+    }
+    if (this._configuration.wireframe) {
+      await this.prepareWireframe(format, lighting);
+    }
+    if (this._terrainNanitePipeline !== undefined) {
+      await this._terrainNanitePipeline.prepareVariant(
+        format,
+        lighting,
+        this._configuration.wireframe,
+        this._temporalOwners.size !== 0
+      );
+    }
+    if (this._terrainTinPipeline !== undefined) {
+      await this._terrainTinPipeline.prepareVariant(
+        format,
+        lighting,
+        this._configuration.wireframe,
+        this._temporalOwners.size !== 0
+      );
     }
   }
   /**
@@ -292,6 +470,28 @@ export class GlobeSurface
         target ? target.lighting : this._lighting
       );
       this._temporalPipeline = this._temporalPrograms.get(_temporalKey(this._colorFormat, this._lighting));
+      if (this._configuration.wireframe) {
+        await this.prepareWireframe(
+          target?.format ?? this._colorFormat,
+          target ? target.lighting : this._lighting
+        );
+      }
+      if (this._terrainNanitePipeline !== undefined) {
+        await this._terrainNanitePipeline.prepareVariant(
+          target?.format ?? this._colorFormat,
+          target ? target.lighting : this._lighting,
+          this._configuration.wireframe,
+          true
+        );
+      }
+      if (this._terrainTinPipeline !== undefined) {
+        await this._terrainTinPipeline.prepareVariant(
+          target?.format ?? this._colorFormat,
+          target ? target.lighting : this._lighting,
+          this._configuration.wireframe,
+          true
+        );
+      }
       let revision: number;
       do {
         revision = this._heightRevision;
@@ -344,6 +544,192 @@ export class GlobeSurface
   get enableLighting(): boolean {
     return this._configuration.enableLighting;
   }
+  /** True when GPU-driven Terrain Nanite (Route B Native TIN or Route C Heightfield) is enabled. */
+  get naniteEnabled(): boolean {
+    return this._configuration.nanite?.enabled === true;
+  }
+  private _wantsNativeTinNanite(): boolean {
+    const cfg = this._configuration.nanite;
+    return (
+      cfg !== undefined &&
+      cfg.enabled &&
+      this._quantizedSource !== undefined &&
+      (cfg.tinMode === 'auto' || cfg.tinMode === 'nativeTin')
+    );
+  }
+  private _wantsHeightfieldNanite(): boolean {
+    const cfg = this._configuration.nanite;
+    if (cfg === undefined || !cfg.enabled) {
+      return false;
+    }
+    if (this._quantizedSource !== undefined) {
+      // Hybrid auto-routing: Quantized-Mesh tiles intersecting height edits use Route C GPU subdivision.
+      return cfg.tinMode === 'heightfield' || (cfg.tinMode === 'auto' && this._preparedModifiers.hasAnyHeightModification);
+    }
+    return this._rgbSource !== undefined;
+  }
+  /**
+   * Lazily allocate the active Terrain Nanite GPU pool & pipeline (Route B Native Irregular TIN for Quantized-Mesh
+   * or Route C Heightfield Subdivision for Terrain-RGB / explicit heightfield mode), backfilling resident tiles
+   * from retained CPU geometry with zero HTTP re-downloads.
+   */
+  async prepareNanite(): Promise<void> {
+    if (this._destroyed) {
+      return;
+    }
+    const cfg = this._configuration.nanite;
+    if (cfg === undefined || !cfg.enabled) {
+      this._backend.clearTerrainWork(this._terrainSurfaceWork);
+      return;
+    }
+    if (this._terrainNanitePreparing !== undefined) {
+      await this._terrainNanitePreparing;
+      if (this._destroyed || !this.naniteEnabled) {
+        return;
+      }
+    }
+    const work = this._prepareNaniteInternal(cfg.patchGridSize);
+    this._terrainNanitePreparing = work;
+    try {
+      await work;
+    } finally {
+      if (this._terrainNanitePreparing === work) {
+        this._terrainNanitePreparing = undefined;
+      }
+    }
+  }
+  private async _prepareNaniteInternal(patchGridSize: 9 | 17): Promise<void> {
+    const wantTin = this._wantsNativeTinNanite();
+    const wantHeight = this._wantsHeightfieldNanite();
+    if ((wantTin || wantHeight) && this._terrainModMap === undefined) {
+      const modMap = await TerrainModificationMap.create(this._backend, this.ellipsoid);
+      if (this._destroyed) {
+        modMap.destroy();
+        throw new Error('Globe was destroyed during TerrainModificationMap preparation.');
+      }
+      modMap.applyModifiers(this._preparedModifiers, this._preparedModifiers.pages.length > 0, 0);
+      this._terrainModMap = modMap;
+    }
+
+    if (wantTin) {
+      if (this._terrainTinImageryAtlas === undefined) {
+        const atlas = await TerrainImageryAtlas.create(this._backend, 512);
+        if (this._destroyed) {
+          atlas.destroy();
+          throw new Error('Globe was destroyed during Route B TerrainImageryAtlas preparation.');
+        }
+        this._terrainTinImageryAtlas = atlas;
+      }
+      if (this._terrainTinPool === undefined) {
+        const pool = new TerrainTinClusterPool(this._backend, this.ellipsoid);
+        this._terrainTinPool = pool;
+        for (const data of this._contents) {
+          const src = data.terrainSource?.mesh;
+          if (src !== undefined && 'indices' in src && 'surfaceVertexCount' in src) {
+            const tile = data.tile;
+            pool.ingestTile(
+              `${tile.level}/${tile.x}/${tile.y}`,
+              tile.level,
+              src as TerrainMeshData,
+              tile.rectangle,
+              data.rawSkirtHeight
+            );
+          }
+        }
+      }
+      if (this._terrainTinPipeline === undefined) {
+        const pipeline = await TerrainTinNanitePipeline.create(
+          this._backend,
+          this._terrainTinPool,
+          this.ellipsoid,
+          this._colorFormat,
+          this._lighting,
+          this._configuration.wireframe,
+          this._temporal !== undefined,
+          this._terrainTinImageryAtlas,
+          this._terrainModMap
+        );
+        if (this._destroyed) {
+          pipeline.destroy();
+          throw new Error('Globe was destroyed during Route B TIN Nanite preparation.');
+        }
+        this._terrainTinPipeline = pipeline;
+      } else {
+        await this._terrainTinPipeline.prepareVariant(
+          this._colorFormat,
+          this._lighting,
+          this._configuration.wireframe,
+          this._temporal !== undefined
+        );
+      }
+    }
+
+    if (wantHeight) {
+      if (this._terrainHeightImageryAtlas === undefined) {
+        const atlas = await TerrainImageryAtlas.create(this._backend, 512);
+        if (this._destroyed) {
+          atlas.destroy();
+          throw new Error('Globe was destroyed during Route C TerrainImageryAtlas preparation.');
+        }
+        this._terrainHeightImageryAtlas = atlas;
+      }
+      if (this._terrainNanitePool === undefined) {
+        const pool = new TerrainHeightfieldPool(this._backend, this.ellipsoid);
+        this._terrainNanitePool = pool;
+        for (const data of this._contents) {
+          const grid = data.terrainSource?.mesh.heightGrid;
+          if (grid !== undefined) {
+            const tile = data.tile;
+            pool.ingestTile(
+              `${tile.level}/${tile.x}/${tile.y}`,
+              tile.level,
+              tile.rectangle,
+              data.geometricError,
+              grid
+            );
+          }
+        }
+      }
+      if (
+        this._terrainNanitePipeline !== undefined &&
+        this._terrainNanitePipeline.patchGridSize !== patchGridSize
+      ) {
+        const previous = this._terrainNanitePipeline;
+        this._terrainNanitePipeline = undefined;
+        previous.destroy();
+      }
+      if (this._terrainNanitePipeline === undefined) {
+        const pipeline = await TerrainNanitePipeline.create(
+          this._backend,
+          this._terrainNanitePool,
+          this.ellipsoid,
+          patchGridSize,
+          this._colorFormat,
+          this._lighting,
+          this._configuration.wireframe,
+          this._temporal !== undefined,
+          this._terrainHeightImageryAtlas,
+          this._terrainModMap
+        );
+        if (this._destroyed) {
+          pipeline.destroy();
+          throw new Error('Globe was destroyed during Route C Heightfield Nanite preparation.');
+        }
+        this._terrainNanitePipeline = pipeline;
+      } else {
+        await this._terrainNanitePipeline.prepareVariant(
+          this._colorFormat,
+          this._lighting,
+          this._configuration.wireframe,
+          this._temporal !== undefined
+        );
+      }
+    }
+
+    if (!this._destroyed && this.naniteEnabled && (wantTin || wantHeight)) {
+      this._backend.setTerrainWork(this._terrainSurfaceWork);
+    }
+  }
   /**
    * @param patch Admitted visibility/color/LOD/cache changes.
    * @returns No value; stable numeric draw containers and prepared SSE are updated only here. Modification: Codex, 2026-10-30; preserve the private color vector captured by each prepared uniform writer.
@@ -351,7 +737,8 @@ export class GlobeSurface
   configure(patch: GlobePatch): void {
     if (
       patch.baseColor !== undefined ||
-      (patch.show !== undefined && patch.show !== this._configuration.show)
+      (patch.show !== undefined && patch.show !== this._configuration.show) ||
+      (patch.wireframe !== undefined && patch.wireframe !== this._configuration.wireframe)
     ) {
       this._baseMaterial = {};
     }
@@ -361,7 +748,70 @@ export class GlobeSurface
     if (patch.show === true && !this._configuration.show) {
       this._selectionReady = false;
     }
-    this._configuration = { ...this._configuration, ...patch };
+    const {
+      nanite: nanitePatch,
+      modifications: modsPatch,
+      underwater: underwaterPatch,
+      ...restPatch
+    } = patch;
+    const mergedNanite =
+      nanitePatch === undefined
+        ? this._configuration.nanite
+        : readTerrainNaniteOptions(
+            nanitePatch,
+            this._configuration.nanite ?? DEFAULT_TERRAIN_NANITE_CONFIGURATION
+          );
+    const mergedMods =
+      modsPatch === undefined
+        ? this._configuration.modifications
+        : readTerrainModificationsOptions(
+            modsPatch,
+            this._configuration.modifications ?? DEFAULT_TERRAIN_MODIFICATIONS_CONFIGURATION
+          );
+    const mergedUnderwater =
+      underwaterPatch === undefined
+        ? this._configuration.underwater
+        : readTerrainUnderwaterOptions(
+            underwaterPatch,
+            this._configuration.underwater ?? DEFAULT_TERRAIN_UNDERWATER_CONFIGURATION
+          );
+    const modifiersChanged =
+      patch.verticalExaggeration !== undefined ||
+      patch.verticalExaggerationRelativeHeight !== undefined ||
+      modsPatch !== undefined ||
+      underwaterPatch !== undefined;
+    const editsChanged = modsPatch !== undefined;
+    this._configuration = {
+      ...this._configuration,
+      ...restPatch,
+      ...(mergedNanite === undefined ? {} : { nanite: mergedNanite }),
+      ...(mergedMods === undefined ? {} : { modifications: mergedMods }),
+      ...(mergedUnderwater === undefined ? {} : { underwater: mergedUnderwater }),
+    };
+    if (modifiersChanged) {
+      this._preparedModifiers = prepareTerrainSurfaceModifiers({
+        ellipsoid: this.ellipsoid,
+        verticalExaggeration: this._configuration.verticalExaggeration,
+        verticalExaggerationRelativeHeight: this._configuration.verticalExaggerationRelativeHeight,
+        modifications: this._configuration.modifications,
+        underwater: this._configuration.underwater,
+      });
+      this._terrainModMap?.applyModifiers(this._preparedModifiers, editsChanged);
+      if (editsChanged) {
+        this._bareHeightfield?.invalidateForModificationChange();
+      }
+      for (const data of this._contents) {
+        this._refreshTileBounds(data);
+      }
+      this._baseMaterial = {};
+      this._opaqueDepthRevision++;
+      this._heightRevision++;
+    }
+    if (patch.nanite !== undefined && mergedNanite !== undefined && !mergedNanite.enabled) {
+      this._terrainNaniteSeedSlots.length = 0;
+      this._terrainTinCandidateClusters.length = 0;
+      this._backend.clearTerrainWork(this._terrainSurfaceWork);
+    }
     if (patch.imageryTransmittanceCutoff !== undefined) {
       this._imagery?.setTransmittanceCutoff(patch.imageryTransmittanceCutoff);
     }
@@ -376,6 +826,16 @@ export class GlobeSurface
     }
     if (patch.maximumScreenSpaceError !== undefined) {
       this._selector.setMaximumScreenSpaceError(patch.maximumScreenSpaceError);
+    }
+    if (patch.preloadAncestors !== undefined) {
+      this._selector.setPreloadAncestors(patch.preloadAncestors);
+    }
+    if (patch.preloadSiblings !== undefined) {
+      this._selector.setPreloadSiblings(patch.preloadSiblings);
+      this._demand.preserveCulledLow = patch.preloadSiblings;
+    }
+    if (patch.loadingDescendantLimit !== undefined) {
+      this._selector.setLoadingDescendantLimit(patch.loadingDescendantLimit);
     }
     if (patch.show === false) {
       this._clearSelection();
@@ -429,6 +889,11 @@ export class GlobeSurface
   get heightRevision(): number {
     return this._heightRevision;
   }
+
+  /** Monotonic revision tracking changes to the actual submitted terrain/fill tile set for scene HZB invalidation. */
+  get opaqueDepthRevision(): number {
+    return this._opaqueDepthRevision;
+  }
   /** Surface visibility is consumed separately from cached-height availability, preserving the original Globe contract. */
   get show(): boolean {
     return this._configuration.show;
@@ -437,35 +902,52 @@ export class GlobeSurface
   get ellipsoid(): Ellipsoid {
     return this.tilingScheme.ellipsoid;
   }
+  /** Layer A real-time bare-terrain GPU heightfield (global fixed lon/lat base map + resident grids); active for DEM sources. */
+  get bareTerrainHeightfield(): BareTerrainHeightfield | undefined {
+    return this._bareHeightfield;
+  }
+  /** Shared multi-scale ROI bidirectional terrain modification map (operator/control/bounds GPU pyramid). */
+  get terrainModificationMap(): TerrainModificationMap | undefined {
+    return this._terrainModMap;
+  }
   /**
    * @internal
    * @param position Prepared geographic point.
-   * @returns Original existing-tree height, including valid cached culled meshes; missing geometry remains undefined.
+   * @returns Effective height (modified + exaggerated) from the deepest cached mesh, or undefined on miss/cutout.
    */
   getHeight(position: Readonly<Cartographic>): number | undefined {
-    return this._heightQuery.getHeight(position);
+    return this._heightQuery.getHeight(position, this._preparedModifiers);
   }
   /**
    * @internal
    * @param position Geodetic position of the camera.
-   * @returns Zero on an ellipsoid, or the available terrain mesh height in metres, including negative elevations.
+   * @returns Effective terrain collision height in metres (including negative bathymetry), or undefined inside a clip cutout.
    */
   getCameraCollisionHeight(position: Readonly<Cartographic>): number | undefined {
-    // Low-LOD ellipsoid triangles are chords. Their sag must not let navigation pass below the ellipsoid.
-    return this._rgbSource === undefined ? 0 : this.getHeight(position);
+    if (!this._hasDemSource) {
+      if (this._preparedModifiers.hasAnyClip) {
+        const res = this._heightQuery.getHeight(position, this._preparedModifiers);
+        return res;
+      }
+      return 0;
+    }
+    return this.getHeight(position);
   }
   /**
    * Query actual currently drawn CPU geometry, preserving native sphere ordering and backface semantics.
+   * Under active vertical exaggeration or terrain modifications/clipping, marches along candidate tile
+   * intervals using the CPU-isomorphic height field so oblique rays pass through clip cutouts cleanly.
    * @internal
-   * @param ray Already prepared world-space ray.
-   * @param result Optional reusable point; unchanged on miss.
-   * @param cullBackFaces Ignore back-facing triangles by default.
-   * @returns Hit on the first native-ordered rendered tile, or undefined; never substitutes an ellipsoid for missing terrain.
    */
   pick(ray: Ray, result?: Cartesian3, cullBackFaces = true): Cartesian3 | undefined {
     if (this._destroyed || !this._configuration.show) {
       return undefined;
     }
+    const mods = this._preparedModifiers;
+    const useModifiedPick =
+      Math.abs(mods.verticalExaggeration - 1) > 1e-5 ||
+      mods.hasAnyHeightModification ||
+      mods.hasAnyClip;
     const candidates = this._pickCandidates;
     Cartesian3.clone(ray.origin, this._pickOrigin);
     for (const tile of this._selector.rendered) {
@@ -479,19 +961,89 @@ export class GlobeSurface
     }
     candidates.sort(this._comparePickTiles);
     let distance: number | undefined;
-    for (const data of candidates) {
-      distance = intersectTerrainMesh(ray, data.renderedMesh!, cullBackFaces);
-      if (distance !== undefined) {
-        break;
+    if (!useModifiedPick) {
+      for (const data of candidates) {
+        distance = intersectTerrainMesh(ray, data.renderedMesh!, cullBackFaces);
+        if (distance !== undefined) {
+          break;
+        }
+      }
+    } else {
+      for (const data of candidates) {
+        const hit = IntersectionTests.raySphere(ray, data.bounds.boundingSphere, this._pickInterval);
+        if (hit === undefined) {
+          continue;
+        }
+        const tStart = Math.max(0, hit.start);
+        const tStop = hit.stop;
+        if (tStop <= tStart) {
+          continue;
+        }
+        const hitDist = this._pickModifiedInterval(ray, tStart, tStop);
+        if (hitDist !== undefined) {
+          distance = hitDist;
+          break;
+        }
       }
     }
     candidates.length = 0;
     return distance === undefined ? undefined : Ray.getPoint(ray, distance, result);
   }
-  /**
-   * @returns Detached low-rate counters from actual selection, native jobs and published content; no per-frame diagnostic snapshot is built.
-   */
   snapshot(): GlobeSnapshot {
+    const enabled = this.naniteEnabled;
+    const useTin = this._wantsNativeTinNanite();
+    const useHeight = this._wantsHeightfieldNanite();
+    const tinStats = useTin && this._terrainTinPipeline !== undefined ? this._terrainTinPipeline.getStatistics(enabled) : undefined;
+    const heightStats =
+      useHeight && this._terrainNanitePipeline !== undefined ? this._terrainNanitePipeline.getStatistics(enabled) : undefined;
+    const naniteStats =
+      tinStats !== undefined && heightStats !== undefined && heightStats.activeSeedTiles > 0
+        ? {
+            enabled,
+            mode: 'hybrid' as const,
+            residentAtlasTiles: heightStats.residentAtlasTiles + tinStats.residentAtlasTiles,
+            atlasCapacity: heightStats.atlasCapacity + tinStats.atlasCapacity,
+            atlasTextureSize: heightStats.atlasTextureSize,
+            atlasGpuBytes: heightStats.atlasGpuBytes,
+            tinClusterCount: tinStats.tinClusterCount,
+            tinBankGpuBytes: tinStats.tinBankGpuBytes,
+            activeSeedTiles: tinStats.activeSeedTiles + heightStats.activeSeedTiles,
+            visibleClusters: tinStats.visibleClusters + heightStats.visibleClusters,
+            culledFrustumClusters: tinStats.culledFrustumClusters + heightStats.culledFrustumClusters,
+            culledHorizonClusters: tinStats.culledHorizonClusters + heightStats.culledHorizonClusters,
+            culledBackfaceClusters: tinStats.culledBackfaceClusters + heightStats.culledBackfaceClusters,
+            culledOcclusionClusters: tinStats.culledOcclusionClusters + heightStats.culledOcclusionClusters,
+            recoveredOcclusionClusters:
+              tinStats.recoveredOcclusionClusters + heightStats.recoveredOcclusionClusters,
+            renderedTriangles: tinStats.renderedTriangles + heightStats.renderedTriangles,
+            maxDepthUsed: Math.max(tinStats.maxDepthUsed, heightStats.maxDepthUsed),
+          }
+        : tinStats !== undefined
+          ? tinStats
+          : heightStats !== undefined
+            ? heightStats
+            : this._configuration.nanite !== undefined
+              ? {
+                  enabled,
+                  mode: 'off' as const,
+                  residentAtlasTiles:
+                    this._terrainNanitePool?.residentCount ?? this._terrainTinPool?.residentTileCount ?? 0,
+                  atlasCapacity: this._terrainNanitePool?.maxSlots ?? this._terrainTinPool?.maxTiles ?? 256,
+                  atlasTextureSize: this._terrainNanitePool?.atlasTextureSize ?? 0,
+                  atlasGpuBytes: this._terrainNanitePool?.gpuBytes ?? 0,
+                  tinClusterCount: this._terrainTinPool?.residentClusterCount ?? 0,
+                  tinBankGpuBytes: this._terrainTinPool?.gpuBytes ?? 0,
+                  activeSeedTiles: 0,
+                  visibleClusters: 0,
+                  culledFrustumClusters: 0,
+                  culledHorizonClusters: 0,
+                  culledBackfaceClusters: 0,
+                  culledOcclusionClusters: 0,
+                  recoveredOcclusionClusters: 0,
+                  renderedTriangles: 0,
+                  maxDepthUsed: 0,
+                }
+              : undefined;
     return {
       ...this._configuration,
       activeLighting: this._lighting !== undefined,
@@ -503,6 +1055,7 @@ export class GlobeSurface
       tilesLoaded: this._selectionReady && this._queuedTiles === 0 && this._activeLoads === 0,
       cancelledLoads: this._cancelledLoads,
       releasedTiles: this._releasedTiles,
+      ...(naniteStats === undefined ? {} : { naniteStats }),
     };
   }
 
@@ -528,6 +1081,42 @@ export class GlobeSurface
     this._renderedSurfaceTiles = 0;
     if (!this._configuration.show) {
       this._imagery?.clearSelection();
+      this._terrainNaniteSeedSlots.length = 0;
+      this._terrainTinCandidateClusters.length = 0;
+      if (this._configuration.nanite !== undefined) {
+        this._terrainNanitePipeline?.updateFrame({
+          view,
+          camera,
+          cullingVolume: this._view.cullingVolume,
+          pixelRatio: this._pixelRatio,
+          seedSlots: this._terrainNaniteSeedSlots,
+          configuration: this._configuration.nanite,
+          baseColor: this._configuration.baseColor,
+          wireframe: this._configuration.wireframe,
+          colorFormat: this._colorFormat,
+          lighting: this._lighting,
+          temporal: this._temporal,
+        });
+        this._terrainTinPipeline?.updateFrame({
+          view,
+          camera,
+          cullingVolume: this._view.cullingVolume,
+          candidateClusters: this._terrainTinCandidateClusters,
+          activeTileCount: 0,
+          configuration: this._configuration.nanite,
+          baseColor: this._configuration.baseColor,
+          wireframe: this._configuration.wireframe,
+          colorFormat: this._colorFormat,
+          lighting: this._lighting,
+          temporal: this._temporal,
+        });
+      }
+      if (this._lastSubmittedTileCount !== 0) {
+        this._lastSubmittedTileCount = 0;
+        this._lastSubmittedTileSigA = 0;
+        this._lastSubmittedTileSigB = 0;
+        this._opaqueDepthRevision++;
+      }
       return this._commands;
     }
     this._view.prepare(camera, this._backend.width, this._backend.height, this._pixelRatio);
@@ -541,10 +1130,120 @@ export class GlobeSurface
       this._baseMaterial = {};
     }
     this._imagery?.beginSelection(budget);
+    const wireframeActive = this._configuration.wireframe && this._wireframeIndices !== undefined;
+    const wireframeKey = wireframeActive ? _wireframeKey(this._colorFormat, this._lighting) : undefined;
+    const wireframePipeline =
+      wireframeKey === undefined ? undefined : this._wireframePipelines.get(wireframeKey)?.pipeline;
+    const wireframeTemporalPipeline =
+      wireframeKey === undefined || this._temporal === undefined
+        ? undefined
+        : this._wireframeTemporalPrograms.get(wireframeKey)?.pipeline;
+    const naniteConfig = this._configuration.nanite;
+    const heightPool = this._terrainNanitePool;
+    const heightPipeline = this._terrainNanitePipeline;
+    const heightActive =
+      this._wantsHeightfieldNanite() &&
+      heightPool !== undefined &&
+      heightPipeline !== undefined &&
+      naniteConfig !== undefined;
+    const heightVariantReady =
+      heightActive &&
+      heightPipeline.isVariantReady(this._colorFormat, this._lighting, this._temporal !== undefined);
+
+    const tinPool = this._terrainTinPool;
+    const tinPipeline = this._terrainTinPipeline;
+    const tinActive =
+      this._wantsNativeTinNanite() &&
+      tinPool !== undefined &&
+      tinPipeline !== undefined &&
+      naniteConfig !== undefined;
+    const tinVariantReady =
+      tinActive &&
+      tinPipeline.isVariantReady(this._colorFormat, this._lighting, this._temporal !== undefined);
+
+    this._terrainNaniteSeedSlots.length = 0;
+    this._terrainTinCandidateClusters.length = 0;
+    let tinActiveTiles = 0;
+    let tileSigA = (tinVariantReady ? 1 : 0) | (heightVariantReady ? 2 : 0);
+    let tileSigB = 2166136261 >>> 0;
+    const tinAtlas = this._terrainTinImageryAtlas;
+    const heightAtlas = this._terrainHeightImageryAtlas;
+    if (tinAtlas !== undefined && tinVariantReady) {
+      tinAtlas.beginFrame();
+    }
+    if (heightAtlas !== undefined && heightVariantReady) {
+      heightAtlas.beginFrame();
+    }
+    const camCarto = this.ellipsoid.cartesianToCartographic(camera.positionWC, this._camCartoScratch);
+    const camAlt = camCarto !== undefined ? camCarto.height : 0;
+    this._terrainModMap?.updateCameraAltitude(camAlt);
+    if (heightActive) {
+      heightPool.beginFrame();
+    }
+    if (tinActive) {
+      tinPool.beginFrame();
+    }
     for (const tile of this._selector.rendered) {
       const draw = tile.data?.draw;
       if (draw === undefined) {
         continue;
+      }
+      const imageryCommands =
+        this._imagery !== undefined ? this._imagery.prepareTile(tile.data!) : undefined;
+      const hasImagery = imageryCommands !== undefined && imageryCommands.length > 0;
+      const hasAnyAtlas = tinAtlas !== undefined || heightAtlas !== undefined;
+      const imageryComposite =
+        hasImagery && hasAnyAtlas
+          ? this._imagery!.getTileComposite(tile.data!)
+          : undefined;
+      const canNaniteHandleImagery = !hasImagery || imageryComposite !== undefined;
+      const pubKind = tile.data!.publication?.kind === 'terrain' ? 1 : 2;
+      const tileKey = `${tile.level}/${tile.x}/${tile.y}`;
+      const tileHash =
+        (((tile.level + 1) * 73856093) ^
+          ((tile.x + 1) * 19349663) ^
+          ((tile.y + 1) * 83492791) ^
+          (pubKind * 2654435761) ^
+          (hasImagery ? 0x5a5a5a5a : 0)) >>>
+        0;
+      tileSigA = (tileSigA + tileHash) >>> 0;
+      tileSigB = Math.imul(tileSigB ^ tileHash, 16777619) >>> 0;
+      if (canNaniteHandleImagery && tile.data!.publication?.kind === 'terrain') {
+        // Hybrid routing: Quantized-Mesh tiles intersecting height-modifying ROI pages divert to Route C
+        // GPU subdivision so sparse flat TIN triangles refine crisply along foundation pit walls & slopes.
+        const preferHeightForEdit =
+          heightVariantReady &&
+          tinVariantReady &&
+          rectangleIntersectsHeightModification(tile.rectangle, this._preparedModifiers);
+        if (tinVariantReady && !preferHeightForEdit) {
+          const entry = tinPool.getTile(tileKey);
+          if (
+            entry !== undefined &&
+            this._terrainTinCandidateClusters.length + entry.clusterCount <=
+              tinPipeline.maxCandidateClusters &&
+            (!hasImagery || (tinAtlas !== undefined && tinAtlas.bindTileSlot(entry.tileSlot, tileKey, imageryComposite!)))
+          ) {
+            for (let ci = 0; ci < entry.clusterCount; ci++) {
+              this._terrainTinCandidateClusters.push(entry.clusterOffset + ci);
+            }
+            tinActiveTiles++;
+            this._renderedSurfaceTiles++;
+            this._maximumRenderedLevel = Math.max(this._maximumRenderedLevel, tile.level);
+            continue;
+          }
+        }
+        if (heightVariantReady) {
+          const slot = heightPool.getSlot(tileKey);
+          if (
+            slot >= 0 &&
+            (!hasImagery || (heightAtlas !== undefined && heightAtlas.bindTileSlot(slot, tileKey, imageryComposite!)))
+          ) {
+            this._terrainNaniteSeedSlots.push(slot);
+            this._renderedSurfaceTiles++;
+            this._maximumRenderedLevel = Math.max(this._maximumRenderedLevel, tile.level);
+            continue;
+          }
+        }
       }
       if (
         draw.projectionSource !== view.projection ||
@@ -566,9 +1265,21 @@ export class GlobeSurface
       this._commands.push(draw.command);
       this._renderedSurfaceTiles++;
       this._maximumRenderedLevel = Math.max(this._maximumRenderedLevel, tile.level);
-      if (this._imagery !== undefined) {
-        for (const command of this._imagery.prepareTile(tile.data!)) {
+      if (imageryCommands !== undefined) {
+        for (const command of imageryCommands) {
           this._commands.push(command);
+        }
+      }
+      if (wireframePipeline !== undefined && (this._temporal === undefined || wireframeTemporalPipeline !== undefined)) {
+        const wireframeDraw = tile.data!.publication!.getWireframeCommand(
+          wireframePipeline,
+          this._wireframeIndices!,
+          this._wireframeIndexCount,
+          this._indexFormat,
+          wireframeTemporalPipeline
+        );
+        if (wireframeDraw !== undefined) {
+          this._commands.push(wireframeDraw);
         }
       }
       if (this._temporal !== undefined) {
@@ -579,6 +1290,61 @@ export class GlobeSurface
       if (tile.data!.publication!.kind === 'fill') {
         this._renderedFills++;
       }
+    }
+    if (
+      this._renderedSurfaceTiles !== this._lastSubmittedTileCount ||
+      tileSigA !== this._lastSubmittedTileSigA ||
+      tileSigB !== this._lastSubmittedTileSigB
+    ) {
+      this._lastSubmittedTileCount = this._renderedSurfaceTiles;
+      this._lastSubmittedTileSigA = tileSigA;
+      this._lastSubmittedTileSigB = tileSigB;
+      this._opaqueDepthRevision++;
+    }
+    if (tinAtlas !== undefined && tinVariantReady) {
+      tinAtlas.endFramePreparation();
+    }
+    if (heightAtlas !== undefined && heightVariantReady) {
+      heightAtlas.endFramePreparation();
+    }
+    const tinHasImagery = tinAtlas?.hasActiveImagery === true;
+    const heightHasImagery = heightAtlas?.hasActiveImagery === true;
+    const { shrinkMeters, disableHorizon } = this._computeHorizonPolicy(camAlt);
+    if (heightPipeline !== undefined && naniteConfig !== undefined) {
+      heightPipeline.updateFrame({
+        view,
+        camera,
+        cullingVolume: this._view.cullingVolume,
+        pixelRatio: this._pixelRatio,
+        seedSlots: heightActive ? this._terrainNaniteSeedSlots : [],
+        configuration: naniteConfig,
+        baseColor: this._configuration.baseColor,
+        wireframe: this._configuration.wireframe,
+        colorFormat: this._colorFormat,
+        lighting: this._lighting,
+        temporal: this._temporal,
+        hasImagery: heightHasImagery,
+        horizonShrinkMeters: shrinkMeters,
+        disableHorizonCulling: disableHorizon,
+      });
+    }
+    if (tinPipeline !== undefined && naniteConfig !== undefined) {
+      tinPipeline.updateFrame({
+        view,
+        camera,
+        cullingVolume: this._view.cullingVolume,
+        candidateClusters: tinActive ? this._terrainTinCandidateClusters : [],
+        activeTileCount: tinActive ? tinActiveTiles : 0,
+        configuration: naniteConfig,
+        baseColor: this._configuration.baseColor,
+        wireframe: this._configuration.wireframe,
+        colorFormat: this._colorFormat,
+        lighting: this._lighting,
+        temporal: this._temporal,
+        hasImagery: tinHasImagery,
+        horizonShrinkMeters: shrinkMeters,
+        disableHorizonCulling: disableHorizon,
+      });
     }
     // Keep the coherent intended child cover loading/preparing behind the actual ancestor draw list.
     if (this._imagery !== undefined) {
@@ -595,8 +1361,11 @@ export class GlobeSurface
     this._queuedTiles = 0;
     this._queueIndex = 0;
     this._tileIndex = 0;
-    for (const queue of this._queues) {
-      queue.sort(_compareLoadPriority);
+    for (let q = 0; q < this._queues.length; q++) {
+      const queue = this._queues[q]!;
+      // High/medium queues prioritize closest target tiles; low queue (ancestor/sibling preloads)
+      // prioritizes finest nearby ancestors/siblings first so pan margins warm up immediately.
+      queue.sort(q === 2 ? _compareLowPriority : _compareLoadPriority);
       for (const tile of queue) {
         const data = this._content(tile);
         if (data.queueFrame === this._view.frameNumber) {
@@ -622,6 +1391,7 @@ export class GlobeSurface
     this._dispatchLoads();
     this._updateFills();
     this._imagery?.dispatch();
+    this._bareHeightfield?.flushPendingUpdates();
     return this._commands;
   }
 
@@ -633,10 +1403,18 @@ export class GlobeSurface
   computeVisibility(tile: Tile): boolean {
     const data = this._content(tile);
     tile.distance = this._view.distance(data.bounds);
-    return (
-      this._view.cullingVolume.computeVisibility(data.bounds.boundingVolume) !== -1 &&
-      this._view.horizonVisible(data.horizonPoint)
-    );
+    if (this._view.cullingVolume.computeVisibility(data.bounds.boundingVolume) === -1) {
+      return false;
+    }
+    const mods = this._preparedModifiers;
+    // Bypass static h=0/E=1 horizon culling when bathymetry/negative heights, exaggeration, or modifications are active.
+    const bypassHorizon =
+      mods.underwater.enabled ||
+      mods.hasAnyClip ||
+      Math.abs(mods.verticalExaggeration - 1) > 1e-5 ||
+      data.rawMinimumHeight < 0 ||
+      rectangleIntersectsAnyModification(tile.rectangle, mods);
+    return bypassHorizon || this._view.horizonVisible(data.horizonPoint);
   }
   /**
    * @internal
@@ -653,7 +1431,45 @@ export class GlobeSurface
    * @returns Whether the completed native tile can produce the next address level. A ready fill does not complete still-loading native terrain.
    */
   canRefine(tile: Tile): boolean {
-    return tile.state === TileLoadState.DONE && tile.level < this._maximumTerrainLevel;
+    if (this._quantizedSource !== undefined) {
+      return this._quantizedSource.canRefineTile({
+        level: tile.level,
+        x: tile.x,
+        y: tile.y,
+        isDone: tile.state === TileLoadState.DONE,
+        isFailed: tile.state === TileLoadState.FAILED,
+        upsampledFromParent: tile.upsampledFromParent,
+      });
+    }
+    if (tile.level >= this._maximumTerrainLevel) {
+      return false;
+    }
+    if (this._rgbSource === undefined) {
+      return tile.state === TileLoadState.DONE;
+    }
+    if (tile.state === TileLoadState.DONE) {
+      return true;
+    }
+    // Keep level-0 roots as guaranteed fallback coverage, and never refine past FAILED tiles.
+    // For deterministic DEM pyramids (Terrain-RGB), allow refining through unloaded START and
+    // coarsening LOADING tiles inside source bounds so camera jumps target the view SSE level
+    // directly and zoom-out coarsening keeps rendered high-res descendants visible until ready.
+    if (tile.level === 0 || tile.state === TileLoadState.FAILED) {
+      return false;
+    }
+    const terrain = this._configuration.terrain;
+    const bounds = terrain !== undefined && 'bounds' in terrain ? terrain.bounds : undefined;
+    if (bounds === undefined) {
+      return true;
+    }
+    const degToRad = Math.PI / 180;
+    const rect = tile.rectangle;
+    return (
+      rect.east >= bounds[0] * degToRad &&
+      rect.west <= bounds[2] * degToRad &&
+      rect.north >= bounds[1] * degToRad &&
+      rect.south <= bounds[3] * degToRad
+    );
   }
   /**
    * @internal
@@ -742,6 +1558,10 @@ export class GlobeSurface
    * @returns No value; cancel pending work and retire its CPU source and actual binding/slot/buffer once.
    */
   retireTile(data: EllipsoidSurfaceTile): void {
+    const key = `${data.tile.level}/${data.tile.x}/${data.tile.y}`;
+    this._bareHeightfield?.retireTile(key);
+    this._terrainNanitePool?.retireTile(key);
+    this._terrainTinPool?.retireTile(key);
     this._imagery?.retireTile(data);
     this._cancelTile(data.tile);
     this._retireGpu(data);
@@ -755,7 +1575,37 @@ export class GlobeSurface
       return;
     }
     this._destroyed = true;
+    const cacheConsumer: CachePolicyConsumer | undefined = this._rgbSource ?? this._quantizedSource;
+    if (this._terrainCachePolicyId !== undefined && cacheConsumer !== undefined) {
+      this._resourceCache?.detach(this._terrainCachePolicyId, cacheConsumer);
+      this._terrainCachePolicyId = undefined;
+    }
+    this._bareHeightfield?.destroy();
+    this._bareHeightfield = undefined;
+    this._backend.clearTerrainWork(this._terrainSurfaceWork);
+    if (this._terrainNanitePipeline !== undefined) {
+      this._terrainNanitePipeline.destroy();
+      this._terrainNanitePipeline = undefined;
+    }
+    this._terrainNanitePool?.destroy();
+    this._terrainNanitePool = undefined;
+    if (this._terrainTinPipeline !== undefined) {
+      this._terrainTinPipeline.destroy();
+      this._terrainTinPipeline = undefined;
+    }
+    this._terrainTinPool?.destroy();
+    this._terrainTinPool = undefined;
+    this._terrainTinImageryAtlas?.destroy();
+    this._terrainTinImageryAtlas = undefined;
+    this._terrainHeightImageryAtlas?.destroy();
+    this._terrainHeightImageryAtlas = undefined;
+    this._terrainModMap?.destroy();
+    this._terrainModMap = undefined;
+    this._terrainNanitePreparing = undefined;
+    this._terrainNaniteSeedSlots.length = 0;
+    this._terrainTinCandidateClusters.length = 0;
     this._rgbSource?.destroy();
+    this._quantizedSource?.destroy();
     this._normalSeams?.destroy();
     this._fillPropagation.reset();
     this._demand.destroy();
@@ -782,6 +1632,32 @@ export class GlobeSurface
     if (this._indices !== undefined) {
       this._backend.releaseBufferResource(this._indices);
     }
+    if (this._wireframeIndices !== undefined) {
+      this._backend.releaseBufferResource(this._wireframeIndices);
+      this._wireframeIndices = undefined;
+    }
+    for (const pipeline of this._wireframePipelines.values()) {
+      this._backend.pipelineCompiler.release(pipeline);
+    }
+    this._wireframePipelines.clear();
+    this._wireframePreparing.clear();
+    for (const program of this._wireframeTemporalPrograms.values()) {
+      program.destroy();
+    }
+    this._wireframeTemporalPrograms.clear();
+    this._wireframeTemporalPreparing.clear();
+    if (this._wireframeVertexModule !== undefined) {
+      this._backend.shaderCompiler.release(this._wireframeVertexModule);
+      this._wireframeVertexModule = undefined;
+    }
+    if (this._wireframeFragmentModule !== undefined) {
+      this._backend.shaderCompiler.release(this._wireframeFragmentModule);
+      this._wireframeFragmentModule = undefined;
+    }
+    for (const module of this._wireframePhysicalModules.values()) {
+      this._backend.shaderCompiler.release(module);
+    }
+    this._wireframePhysicalModules.clear();
     this._terrainIndices = undefined;
     this._terrainEdges = undefined;
     if (this._presentationPipeline !== undefined) {
@@ -806,6 +1682,29 @@ export class GlobeSurface
   }
 
   /**
+   * @private On explicit `ResourceCache.invalidate()`, reset cached terrain publications so fresh bytes reload cleanly.
+   */
+  private _onTerrainCacheInvalidated(): void {
+    if (this._destroyed) {
+      return;
+    }
+    this._terrainNanitePool?.clear();
+    this._terrainTinPool?.clear();
+    this._terrainTinImageryAtlas?.clear();
+    this._terrainHeightImageryAtlas?.clear();
+    for (const data of this._contents) {
+      this._retireGpu(data);
+      data.loadFailures = 0;
+      data.retryFrame = 0;
+      data.tile.upsampledFromParent = false;
+      data.tile.state = TileLoadState.START;
+    }
+    this._fillCoverageRevision = -1;
+    this._fillGraphDirty = true;
+    this._fillAdvanceNeeded = true;
+    this._deferredFillRetirements = false;
+  }
+  /**
    * @private Create metadata once when a tile becomes relevant. Bounds existence is distinct from terrainReady and drawable publication.
    */
   private _content(tile: Tile): EllipsoidSurfaceTile {
@@ -815,7 +1714,132 @@ export class GlobeSurface
     const data = new EllipsoidSurfaceTile(this, tile, this._configuration.radii, this._configuration.terrain);
     tile.data = data;
     this._contents.add(data);
+    if (this._hasDemSource) {
+      let inheritedBounds = false;
+      let ancestor = tile.parent;
+      while (ancestor !== undefined) {
+        const ancData = ancestor.data;
+        if (ancData !== undefined && ancData.terrainReady) {
+          if (ancData.rawMinimumHeight < data.rawMinimumHeight) {
+            data.rawMinimumHeight = ancData.rawMinimumHeight - 200;
+            inheritedBounds = true;
+          }
+          if (ancData.rawMaximumHeight > data.rawMaximumHeight) {
+            data.rawMaximumHeight = ancData.rawMaximumHeight + 200;
+            inheritedBounds = true;
+          }
+          break;
+        }
+        ancestor = ancestor.parent;
+      }
+      if (
+        inheritedBounds ||
+        this._preparedModifiers.underwater.enabled ||
+        Math.abs(this._preparedModifiers.verticalExaggeration - 1) > 1e-5 ||
+        this._preparedModifiers.hasAnyHeightModification
+      ) {
+        this._refreshTileBounds(data);
+      }
+    }
     return data;
+  }
+
+  private _refreshTileBounds(data: EllipsoidSurfaceTile): void {
+    if (!this._hasDemSource) {
+      return;
+    }
+    let rawMin = data.rawMinimumHeight;
+    if (!data.terrainReady && this._preparedModifiers.underwater.enabled) {
+      const terrain = this._configuration.terrain;
+      const srcMin = terrain !== undefined && 'heightRange' in terrain ? terrain.heightRange[0] : -11500;
+      rawMin = Math.min(rawMin, Math.max(srcMin, -11500));
+    }
+    const [effMin, effMax] = computeEffectiveTileHeightBounds(
+      data.tile.rectangle,
+      rawMin,
+      data.rawMaximumHeight,
+      this._preparedModifiers
+    );
+    const skirtScaled = data.rawSkirtHeight * Math.max(1, this._preparedModifiers.verticalExaggeration);
+    data.bounds = new TileBoundingRegion({
+      rectangle: data.tile.rectangle,
+      ellipsoid: this.ellipsoid,
+      minimumHeight: effMin - skirtScaled,
+      maximumHeight: effMax,
+    });
+  }
+
+  private _computeHorizonPolicy(camAlt: number): {
+    readonly shrinkMeters: number;
+    readonly disableHorizon: boolean;
+  } {
+    const mods = this._preparedModifiers;
+    const seaEff = applyVerticalExaggeration(
+      mods.underwater.seaLevel,
+      mods.verticalExaggeration,
+      mods.verticalExaggerationRelativeHeight
+    );
+    const deepestRaw = Math.min(
+      -11500,
+      Number.isFinite(mods.globalMinTargetHeight) ? mods.globalMinTargetHeight : 0
+    ) - mods.globalMaxDownwardDelta;
+    const deepestEff = applyVerticalExaggeration(
+      deepestRaw,
+      mods.verticalExaggeration,
+      mods.verticalExaggerationRelativeHeight
+    );
+    // Shrink spherical horizon occluder to lowest effective bathymetry/excavation elevation (P0-6).
+    const maxSafeShrink = this.ellipsoid.minimumRadius * 0.25;
+    const shrinkMeters =
+      mods.underwater.enabled || this._hasDemSource
+        ? Math.min(maxSafeShrink, Math.max(0, -deepestEff))
+        : 0;
+    const disableHorizon =
+      mods.hasAnyClip || (mods.underwater.enabled && camAlt < seaEff);
+    return { shrinkMeters, disableHorizon };
+  }
+
+  private _pickModifiedInterval(ray: Ray, tStart: number, tStop: number): number | undefined {
+    const steps = 48;
+    const dt = (tStop - tStart) / steps;
+    let prevT = tStart;
+    let prevAbove: boolean | undefined;
+    for (let i = 0; i <= steps; i++) {
+      const t = i === steps ? tStop : tStart + i * dt;
+      Ray.getPoint(ray, t, this._pickPointScratch);
+      const carto = this.ellipsoid.cartesianToCartographic(this._pickPointScratch, this._pickCartoScratch);
+      if (carto === undefined) {
+        prevAbove = undefined;
+        continue;
+      }
+      const surfH = this.getHeight(carto);
+      if (surfH === undefined) {
+        // Inside a clip cutout or unpopulated area: ray passes cleanly through to subterranean targets.
+        prevAbove = undefined;
+        prevT = t;
+        continue;
+      }
+      const above = carto.height > surfH;
+      if (prevAbove === true && !above) {
+        let lo = prevT;
+        let hi = t;
+        for (let iter = 0; iter < 12; iter++) {
+          const mid = 0.5 * (lo + hi);
+          Ray.getPoint(ray, mid, this._pickPointScratch);
+          const midCarto = this.ellipsoid.cartesianToCartographic(this._pickPointScratch, this._pickCartoScratch);
+          const midSurfH = midCarto === undefined ? undefined : this.getHeight(midCarto);
+          if (midCarto === undefined || midSurfH === undefined || midCarto.height > midSurfH) {
+            lo = mid;
+          } else {
+            hi = mid;
+          }
+        }
+        return 0.5 * (lo + hi);
+      }
+      prevAbove = above;
+      prevT = t;
+    }
+    return undefined;
   }
   /**
    * @private Native globe pick ordering, using one retained comparator instead of a new closure on every pointer query.
@@ -845,6 +1869,7 @@ export class GlobeSurface
     this._fillCoverageRevision = -1;
     this._fillGraphDirty = true;
     this._fillTraversalActive = false;
+    this._deferredFillRetirements = false;
     this._demand.update();
     for (const data of this._fills) {
       this._retireFill(data, true);
@@ -942,38 +1967,81 @@ export class GlobeSurface
     this._activeLoads++;
     let staged: TileSurfacePublication | undefined;
     try {
-      const request =
-        this._rgbSource === undefined
-          ? this._resources.requestEllipsoidTile(data.request, tile.loadPriority)
-          : this._rgbSource.load(data.request, tile.loadPriority);
-      data.operation = request;
-      data.sourceOperation = this._rgbSource === undefined ? undefined : request;
-      const payload = await request.promise;
-      data.sourceOperation = undefined;
-      const mesh =
-        this._rgbSource === undefined
-          ? {
-              ...payload,
-              indices: this._terrainIndices!,
-              edges: this._terrainEdges!,
-              surfaceVertexCount: 256,
-              minimumHeight: 0,
-              maximumHeight: 0,
-              normals: undefined,
-            }
-          : (payload as TerrainRgbMesh);
+      const isQuantized = this._quantizedSource !== undefined;
+      let mesh:
+        | TerrainRgbMesh
+        | QuantizedMeshResult
+        | (TerrainMeshData & {
+            readonly skirtHeight?: number;
+            readonly horizonPoint?: readonly [number, number, number] | undefined;
+          });
+      let upsampled = false;
+      if (isQuantized) {
+        if (!this._quantizedSource!.isReady) {
+          await this._quantizedSource!.initialize();
+          if (!this._current(data, generation)) {
+            return;
+          }
+          this._maximumTerrainLevel = this._quantizedSource!.maximumLevel;
+        }
+        if (!this._quantizedSource!.isTileAvailable(tile.level, tile.x, tile.y)) {
+          upsampled = true;
+          const ancestorHeightGrid = this._findNearestAncestorHeightGrid(tile);
+          mesh = createUpsampledTerrainMesh({
+            rectangle: tile.rectangle,
+            level: tile.level,
+            ellipsoid: this.ellipsoid,
+            generateNormals: this.usesTerrainNormals,
+            ...(ancestorHeightGrid === undefined ? {} : { ancestorHeightGrid }),
+          });
+        } else {
+          const request = this._quantizedSource!.load(data.request, tile.loadPriority);
+          data.operation = request;
+          data.sourceOperation = request;
+          mesh = await request.promise;
+          data.sourceOperation = undefined;
+        }
+      } else if (this._rgbSource !== undefined) {
+        const request = this._rgbSource.load(data.request, tile.loadPriority);
+        data.operation = request;
+        data.sourceOperation = request;
+        mesh = await request.promise;
+        data.sourceOperation = undefined;
+      } else {
+        const request = this._resources.requestEllipsoidTile(data.request, tile.loadPriority);
+        data.operation = request;
+        data.sourceOperation = undefined;
+        const payload = await request.promise;
+        mesh = {
+          ...payload,
+          indices: this._terrainIndices!,
+          edges: this._terrainEdges!,
+          surfaceVertexCount: 256,
+          minimumHeight: 0,
+          maximumHeight: 0,
+        };
+      }
       if (!this._current(data, generation)) {
         return;
       }
+      tile.upsampledFromParent = upsampled;
       data.terrainReady = true;
       this._cancelFillPreparation(data);
       staged = data.terrainPreparation = this._newPublication('terrain');
       let previous: TileSurfacePublication | undefined;
+      const customIndices = isQuantized ? mesh.indices : undefined;
+      const customSurfaceIndexCount = isQuantized ? _countSurfaceIndices(mesh) : undefined;
       const upload = this._resources.schedulePreparation({
         execute: () => {
           if (this._current(data, generation)) {
             previous = data.publication;
-            staged!.createGeometry(mesh.vertices, undefined, previous, mesh.normals);
+            staged!.createGeometry(
+              mesh.vertices,
+              customIndices,
+              previous,
+              mesh.normals,
+              customSurfaceIndexCount
+            );
           }
         },
       });
@@ -995,6 +2063,18 @@ export class GlobeSurface
           return;
         }
       }
+      const bindingCheck = await staged.ensureValidBindings(data.publication, this._configuration.baseColor);
+      if (!bindingCheck.valid || !this._current(data, generation)) {
+        return;
+      }
+      if (bindingCheck.rebound) {
+        for (const owner of this._temporalOwners) {
+          await this._preparePublicationTemporal(data, staged, owner);
+          if (!this._current(data, generation)) {
+            return;
+          }
+        }
+      }
       this._retireFill(data, false);
       this._publishGpu(data, staged, mesh.center);
       staged = undefined;
@@ -1007,24 +2087,55 @@ export class GlobeSurface
           vertices: mesh.vertices,
           heights: mesh.heights,
           webMercatorT: mesh.webMercatorT,
-          indices: this._terrainIndices!,
-          edges: this._terrainEdges!,
+          indices: isQuantized ? mesh.indices : this._terrainIndices!,
+          edges: isQuantized ? mesh.edges : this._terrainEdges!,
           surfaceVertexCount: mesh.surfaceVertexCount,
           minimumHeight: mesh.minimumHeight,
           maximumHeight: mesh.maximumHeight,
           ...(mesh.normals === undefined ? {} : { normals: mesh.normals }),
+          ...('referenceHeight' in mesh && mesh.referenceHeight !== undefined
+            ? { referenceHeight: mesh.referenceHeight }
+            : {}),
+          ...('heightGrid' in mesh && mesh.heightGrid !== undefined ? { heightGrid: mesh.heightGrid } : {}),
         },
       });
+      const tileKey = `${tile.level}/${tile.x}/${tile.y}`;
+      if (
+        this._bareHeightfield !== undefined &&
+        !upsampled &&
+        'heightGrid' in mesh &&
+        mesh.heightGrid !== undefined
+      ) {
+        this._bareHeightfield.ingestTile(tileKey, tile.level, mesh.heightGrid);
+      }
+      if (this._terrainNanitePool !== undefined && 'heightGrid' in mesh && mesh.heightGrid !== undefined) {
+        this._terrainNanitePool.ingestTile(
+          tileKey,
+          tile.level,
+          tile.rectangle,
+          data.geometricError,
+          mesh.heightGrid
+        );
+      }
+      const skirtH = 'skirtHeight' in mesh && mesh.skirtHeight !== undefined ? mesh.skirtHeight : 0;
+      data.rawMinimumHeight = mesh.minimumHeight;
+      data.rawMaximumHeight = mesh.maximumHeight;
+      data.rawSkirtHeight = skirtH;
+      if (this._terrainTinPool !== undefined && isQuantized) {
+        this._terrainTinPool.ingestTile(
+          tileKey,
+          tile.level,
+          data.terrainSource!.mesh as TerrainMeshData,
+          tile.rectangle,
+          skirtH
+        );
+      }
       // Culling metadata adopts with this exact drawable; CPU readiness alone must not change visibility of an older fill.
       data.horizonPoint = mesh.horizonPoint === undefined ? undefined : new Cartesian3(...mesh.horizonPoint);
-      if (this._rgbSource !== undefined) {
-        data.bounds = new TileBoundingRegion({
-          rectangle: tile.rectangle,
-          ellipsoid: this.ellipsoid,
-          minimumHeight: mesh.minimumHeight - mesh.skirtHeight,
-          maximumHeight: mesh.maximumHeight,
-        });
+      if (this._hasDemSource) {
+        this._refreshTileBounds(data);
       }
+      data.loadFailures = 0;
       tile.state = TileLoadState.DONE;
     } catch (error) {
       if (!this._current(data, generation)) {
@@ -1036,6 +2147,17 @@ export class GlobeSurface
       ) {
         tile.state = TileLoadState.START;
         data.retryFrame = this._view.frameNumber + 1;
+      } else if (this._hasDemSource && !data.terrainReady) {
+        // Isolate remote terrain URL / network / decode failures to this tile so the Scene render loop
+        // and all other tiles continue running smoothly (ancestor or stitched TerrainFill covers this tile).
+        if (_isTransientTerrainRequestError(error) && data.loadFailures < 3) {
+          data.loadFailures++;
+          tile.state = TileLoadState.START;
+          data.retryFrame = this._view.frameNumber + 60 * 2 ** (data.loadFailures - 1);
+        } else {
+          tile.state = TileLoadState.FAILED;
+          this._fillGraphDirty = true;
+        }
       } else {
         tile.state = TileLoadState.FAILED;
         throw error;
@@ -1087,12 +2209,63 @@ export class GlobeSurface
     }
     this._fillGraphDirty = true;
   }
+  private _hasNearbyRealAncestor(tile: Tile): boolean {
+    let ancestor = tile.parent;
+    let steps = 1;
+    while (ancestor !== undefined && steps <= 2) {
+      if (ancestor.level >= 1 && ancestor.data?.publication?.kind === 'terrain') {
+        return true;
+      }
+      ancestor = ancestor.parent;
+      steps++;
+    }
+    return false;
+  }
+  private _findNearestAncestorHeightGrid(
+    tile: Tile
+  ): import('../../../shared/heightfield/HeightfieldContract.js').TerrainHeightGridData | undefined {
+    let parent = tile.parent;
+    while (parent !== undefined) {
+      const grid = parent.data?.terrainSource?.mesh.heightGrid;
+      if (grid !== undefined) {
+        return grid;
+      }
+      parent = parent.parent;
+    }
+    return undefined;
+  }
+  private _needsTerrainFill(tile: Tile, data: EllipsoidSurfaceTile): boolean {
+    if (data.terrainReady) {
+      return false;
+    }
+    if (!this._hasDemSource) {
+      return true;
+    }
+    if (
+      tile.state === TileLoadState.FAILED ||
+      (tile.lastSelectionFrame === this._view.frameNumber && tile.lastSelection === TileSelection.RENDERED)
+    ) {
+      return true;
+    }
+    // Keep nearby loaded real DEM ancestors (L-1 / L-2) rendered instead of replacing them with
+    // sparse starburst TerrainFill placeholders while children download over HTTP.
+    return !this._hasNearbyRealAncestor(tile);
+  }
   /**
    * @private Keep propagation tied to coherent intended coverage while ordinary selection continues drawing ready ancestors.
    */
   private _updateFills(): void {
     const selector = this._selector;
     const coverage = selector.preparationCoverage;
+    if (!this._fillGraphDirty && this._hasDemSource) {
+      for (const tile of selector.rendered) {
+        const data = tile.data;
+        if (data !== undefined && !data.terrainReady && data.publication === undefined && !data.fillLoading) {
+          this._fillGraphDirty = true;
+          break;
+        }
+      }
+    }
     if (this._fillCoverageRevision !== selector.preparationRevision || this._fillGraphDirty) {
       this._fillCoverageRevision = selector.preparationRevision;
       this._fillGraphDirty = false;
@@ -1105,21 +2278,57 @@ export class GlobeSurface
         data.fillDemandRevision = this._fillCoverageRevision;
         if (data.terrainSource !== undefined) {
           source = true;
-        } else if (!data.terrainReady) {
+        } else if (this._needsTerrainFill(tile, data)) {
           missing = true;
         }
       }
+      this._deferredFillRetirements = false;
       for (const data of this._fills) {
         if (data.fillDemandRevision !== this._fillCoverageRevision) {
-          this._retireFill(data, true);
+          const renderedThisFrame =
+            data.tile.lastSelectionFrame === this._view.frameNumber &&
+            data.tile.lastSelection === TileSelection.RENDERED;
+          if (renderedThisFrame) {
+            // Keep actively drawn fill publication live for the current frame's already-collected commands.
+            this._cancelFillPreparation(data);
+            this._deferredFillRetirements = true;
+          } else {
+            this._retireFill(data, true);
+          }
         }
       }
       // Let real native terrain seed a new cover first; fully unprepared children must not compete with their initial terrain requests.
       if (source && missing) {
-        this._fillPropagation.beginCoverage(coverage);
+        if (!this._hasDemSource) {
+          this._fillPropagation.beginCoverage(coverage);
+        } else {
+          this._fillCoverageScratch.length = 0;
+          for (const tile of coverage) {
+            const data = tile.data!;
+            if (data.terrainSource !== undefined || this._needsTerrainFill(tile, data)) {
+              this._fillCoverageScratch.push(tile);
+            }
+          }
+          this._fillPropagation.beginCoverage(this._fillCoverageScratch);
+        }
         this._fillTraversalActive = true;
         this._fillAdvanceNeeded = true;
       }
+    } else if (this._deferredFillRetirements) {
+      let stillDeferred = false;
+      for (const data of this._fills) {
+        if (data.fillDemandRevision !== this._fillCoverageRevision) {
+          const renderedThisFrame =
+            data.tile.lastSelectionFrame === this._view.frameNumber &&
+            data.tile.lastSelection === TileSelection.RENDERED;
+          if (renderedThisFrame) {
+            stillDeferred = true;
+          } else {
+            this._retireFill(data, true);
+          }
+        }
+      }
+      this._deferredFillRetirements = stillDeferred;
     }
     if (!this._fillAdvanceNeeded || !this._fillTraversalActive) {
       return;
@@ -1132,7 +2341,7 @@ export class GlobeSurface
     // Only after all propagated edges are known may terminal or disconnected leaves prepare their original middle-height fill.
     for (const tile of coverage) {
       const data = tile.data!;
-      if (data.terrainReady) {
+      if (!this._needsTerrainFill(tile, data)) {
         continue;
       }
       const fill = (data.fill ??= this.createFill(tile));
@@ -1155,7 +2364,8 @@ export class GlobeSurface
       this._pipeline!.pipeline!,
       this._indices!,
       this._indexCount,
-      kind
+      kind,
+      this._indexFormat
     );
   }
   /**
@@ -1198,6 +2408,7 @@ export class GlobeSurface
     if (publication === undefined) {
       return;
     }
+    this._imagery?.retireTile(data);
     data.publication = undefined;
     publication.destroy();
     this._residentTiles--;
@@ -1302,6 +2513,18 @@ export class GlobeSurface
         await this._preparePublicationTemporal(data, staged, owner);
         if (!this._currentFill(data, fill, generation, revision)) {
           return;
+        }
+      }
+      const bindingCheck = await staged.ensureValidBindings(data.publication, this._configuration.baseColor);
+      if (!bindingCheck.valid || !this._currentFill(data, fill, generation, revision)) {
+        return;
+      }
+      if (bindingCheck.rebound) {
+        for (const owner of this._temporalOwners) {
+          await this._preparePublicationTemporal(data, staged, owner);
+          if (!this._currentFill(data, fill, generation, revision)) {
+            return;
+          }
         }
       }
       if (fill.source !== undefined) {
@@ -1456,20 +2679,77 @@ export class GlobeSurface
         { layout: empty, bindings: [] },
       ],
     });
-    const gridSize = this._configuration.terrain?.gridSize ?? 16;
+    const gridSize =
+      this._configuration.terrain?.kind === 'terrainRgb' ? this._configuration.terrain.gridSize : 16;
     const indexData = (this._terrainIndices = createTerrainGridIndices(gridSize));
+    this._indexFormat = indexData instanceof Uint32Array ? 'uint32' : 'uint16';
     this._terrainEdges = createTerrainGridEdges(gridSize);
     this._indexCount = indexData.length;
+    if (this._hasDemSource) {
+      const modMap = await TerrainModificationMap.create(backend, this.ellipsoid);
+      if (this._destroyed) {
+        modMap.destroy();
+        throw new Error('Globe was destroyed during TerrainModificationMap preparation.');
+      }
+      modMap.applyModifiers(this._preparedModifiers, this._preparedModifiers.pages.length > 0, 0);
+      this._terrainModMap = modMap;
+
+      const bareHeightfield = await BareTerrainHeightfield.create(backend, { modificationMap: modMap });
+      if (this._destroyed) {
+        bareHeightfield.destroy();
+        throw new Error('Globe was destroyed during bare terrain heightfield preparation.');
+      }
+      this._bareHeightfield = bareHeightfield;
+      const terrainConfig = this._configuration.terrain;
+      if (this._resourceCache !== undefined && terrainConfig !== undefined) {
+        const policy =
+          terrainConfig.kind === 'quantizedMesh'
+            ? resolveQuantizedMeshCachePolicyDefinition(terrainConfig)
+            : resolveTerrainCachePolicyDefinition(terrainConfig);
+        const consumer = this._rgbSource ?? this._quantizedSource;
+        if (policy !== undefined && consumer !== undefined) {
+          await this._resourceCache.ensurePolicy(policy);
+          if (this._destroyed) {
+            throw new Error('Globe was destroyed during terrain cache registration.');
+          }
+          const binding = this._resourceCache.attach(policy.id, consumer);
+          this._terrainCachePolicyId = policy.id;
+          if (this._rgbSource !== undefined) {
+            this._rgbSource.bindPersistentCache(binding, () => this._onTerrainCacheInvalidated());
+          } else if (this._quantizedSource !== undefined) {
+            this._quantizedSource.bindPersistentCache(binding, () => this._onTerrainCacheInvalidated());
+          }
+        }
+      }
+      if (this._quantizedSource !== undefined) {
+        // Kick off async layer.json loading without blocking Viewer.create().
+        void this._quantizedSource.initialize().then(
+          () => {
+            if (!this._destroyed && this._quantizedSource !== undefined) {
+              this._maximumTerrainLevel = this._quantizedSource.maximumLevel;
+            }
+          },
+          () => {
+            /* Error is surfaced on root tile load if layer.json remains unreachable. */
+          }
+        );
+      }
+    }
     // At most32KiB per page;retain tile addresses while coalescing sparse visible slots into one native upload.
     await this._resources.schedulePreparation({
       execute: () => {
         const indices = backend.createBufferResource({
-          size: indexData.byteLength,
+          label: 'globeSurface.sharedIndices',
+          size: Math.ceil(indexData.byteLength / 4) * 4,
           usage: GPUBufferUsage.INDEX,
           mappedAtCreation: true,
         });
         this._indices = indices;
-        new Uint16Array(indices.getMappedRange()).set(indexData);
+        if (indexData instanceof Uint32Array) {
+          new Uint32Array(indices.getMappedRange()).set(indexData);
+        } else {
+          new Uint16Array(indices.getMappedRange()).set(indexData);
+        }
         indices.unmap();
         this._pages = backend.createUniformPageSet({
           blockSize: 144,
@@ -1480,6 +2760,199 @@ export class GlobeSurface
         backend.prepareIndexedDepth(this);
       },
     }).promise;
+    if (this._configuration.wireframe) {
+      await this.prepareWireframe();
+    }
+    if (this.naniteEnabled) {
+      await this.prepareNanite();
+    }
+  }
+  /**
+   * Lazily allocate the shared deduplicated line-list index buffer and compile the wireframe overlay
+   * pipeline for the specified color/lighting format (plus colorOnly TAA variant when temporal is active).
+   */
+  async prepareWireframe(
+    format: SurfaceColorFormat = this._colorFormat,
+    lighting: GlobeLightingUniforms | undefined = this._lighting
+  ): Promise<void> {
+    if (this._destroyed || this._terrainIndices === undefined) {
+      return;
+    }
+    if (this._wireframeIndices === undefined) {
+      const gridSize =
+        this._configuration.terrain?.kind === 'terrainRgb' ? this._configuration.terrain.gridSize : 16;
+      const surfaceTriIndices = (gridSize - 1) * (gridSize - 1) * 6;
+      const edgeData = createTerrainWireframeIndices(this._terrainIndices, surfaceTriIndices);
+      const buffer = this._backend.createBufferResource({
+        label: 'globeSurface.sharedWireframeIndices',
+        size: Math.max(4, Math.ceil(edgeData.byteLength / 4) * 4),
+        usage: GPUBufferUsage.INDEX,
+        mappedAtCreation: true,
+      });
+      if (edgeData instanceof Uint32Array) {
+        new Uint32Array(buffer.getMappedRange()).set(edgeData);
+      } else {
+        new Uint16Array(buffer.getMappedRange()).set(edgeData);
+      }
+      buffer.unmap();
+      this._wireframeIndices = buffer;
+      this._wireframeIndexCount = edgeData.length;
+    }
+    const key = _wireframeKey(format, lighting);
+    let work = this._wireframePreparing.get(key);
+    if (work === undefined) {
+      work = this._prepareWireframePipeline(key, format, lighting);
+      this._wireframePreparing.set(key, work);
+    }
+    await work;
+    if (format !== 'presentation' && !this._destroyed && !this._wireframePreparing.has('presentation')) {
+      const fallback = this._prepareWireframePipeline('presentation', 'presentation', undefined);
+      this._wireframePreparing.set('presentation', fallback);
+      await fallback;
+    }
+    if (this._temporalOwners.size !== 0 && !this._destroyed) {
+      let tWork = this._wireframeTemporalPreparing.get(key);
+      if (tWork === undefined) {
+        tWork = this._createWireframeTemporalProgram(key, format, lighting);
+        this._wireframeTemporalPreparing.set(key, tWork);
+      }
+      await tWork;
+    }
+    if (this._terrainNanitePipeline !== undefined && !this._destroyed) {
+      await this._terrainNanitePipeline.prepareVariant(
+        format,
+        lighting,
+        true,
+        this._temporalOwners.size !== 0
+      );
+    }
+    if (this._terrainTinPipeline !== undefined && !this._destroyed) {
+      await this._terrainTinPipeline.prepareVariant(
+        format,
+        lighting,
+        true,
+        this._temporalOwners.size !== 0
+      );
+    }
+  }
+  /**
+   * @private Compile one line-list wireframe overlay pipeline sharing the tile's surface/lighting bind groups.
+   */
+  private async _prepareWireframePipeline(
+    key: string,
+    format: SurfaceColorFormat,
+    lighting: GlobeLightingUniforms | undefined
+  ): Promise<void> {
+    if (this._wireframeVertexModule === undefined) {
+      const vertex = await this._backend.shaderCompiler.acquireModule({
+        source: await createShaderSource({
+          id: 'ellipsoidSurface.wireframe.vertex',
+          stage: 'vertex',
+          entryPoints: ['main'],
+          code: highLowCode + wireframeVertexCode,
+        }),
+      });
+      if (this._destroyed) {
+        this._backend.shaderCompiler.release(vertex);
+        throw new Error('Globe was destroyed during wireframe shader preparation.');
+      }
+      this._wireframeVertexModule = vertex;
+    }
+    let fragment: ShaderModuleHandle;
+    let layout = this._pipelineLayout!;
+    if (format === 'physical') {
+      const light = lighting!;
+      let mod = this._wireframePhysicalModules.get(light.variantKey);
+      if (mod === undefined) {
+        mod = await this._backend.shaderCompiler.acquireModule({
+          source: await createShaderSource({
+            id: 'ellipsoidSurface.wireframe.physical.fragment.' + light.variantKey,
+            stage: 'fragment',
+            entryPoints: ['main'],
+            code: light.shaderCode + wireframePhysicalFragmentCode,
+          }),
+        });
+        if (this._destroyed) {
+          this._backend.shaderCompiler.release(mod);
+          throw new Error('Globe was destroyed during physical wireframe shader preparation.');
+        }
+        this._wireframePhysicalModules.set(light.variantKey, mod);
+      }
+      fragment = mod;
+      const groups = this._compiler!.layouts;
+      layout = await this._backend.pipelineLayouts.getOrCreate([
+        groups[0]!,
+        light.layout,
+        groups[2]!,
+        groups[3]!,
+      ]);
+    } else {
+      if (this._wireframeFragmentModule === undefined) {
+        const mod = await this._backend.shaderCompiler.acquireModule({
+          source: await createShaderSource({
+            id: 'ellipsoidSurface.wireframe.fragment',
+            stage: 'fragment',
+            entryPoints: ['main'],
+            code: wireframeFragmentCode,
+          }),
+        });
+        if (this._destroyed) {
+          this._backend.shaderCompiler.release(mod);
+          throw new Error('Globe was destroyed during wireframe fragment preparation.');
+        }
+        this._wireframeFragmentModule = mod;
+      }
+      fragment = this._wireframeFragmentModule;
+    }
+    const targetFormat: GPUTextureFormat =
+      format === 'presentation' ? this._backend.format : 'rgba16float';
+    const pipeline = await this._backend.pipelineCompiler.acquireRender({
+      layout,
+      vertex: {
+        module: this._wireframeVertexModule,
+        entryPoint: 'main',
+        buffers: [{ arrayStride: 20, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }],
+      },
+      fragment: { module: fragment, entryPoint: 'main', targets: [{ format: targetFormat }] },
+      primitive: { topology: 'line-list', cullMode: 'none' },
+      depthStencil: { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'greater-equal' },
+    });
+    if (this._destroyed) {
+      this._backend.pipelineCompiler.release(pipeline);
+      throw new Error('Globe was destroyed during wireframe pipeline preparation.');
+    }
+    this._wireframePipelines.set(key, pipeline);
+  }
+  /**
+   * @private Compile color-only temporal wireframe variant preserving underlying solid motion and depth.
+   */
+  private async _createWireframeTemporalProgram(
+    key: string,
+    format: SurfaceColorFormat,
+    lighting: GlobeLightingUniforms | undefined
+  ): Promise<TemporalSurfacePipeline> {
+    const physical = format === 'physical';
+    const groups = this._compiler!.layouts;
+    const pipeline = await TemporalSurfacePipeline.create(this._backend, {
+      id: 'ellipsoidSurface.wireframe.' + key,
+      vertexCode: highLowCode + wireframeVertexCode,
+      fragmentCode: physical ? lighting!.shaderCode + wireframePhysicalFragmentCode : wireframeFragmentCode,
+      output: 'output',
+      position: 'relativePosition',
+      groups: [groups[0]!, physical ? lighting!.layout : groups[1]!, groups[2]!, groups[3]!],
+      drawLayout: this._temporalLayout!,
+      buffers: [{ arrayStride: 20, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }],
+      color: { format: format === 'presentation' ? this._backend.format : 'rgba16float' },
+      primitive: { topology: 'line-list', cullMode: 'none' },
+      depth: { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'greater-equal' },
+      colorOnly: true,
+    });
+    if (this._destroyed) {
+      pipeline.destroy();
+      throw new Error('Globe retired during temporal wireframe preparation.');
+    }
+    this._wireframeTemporalPrograms.set(key, pipeline);
+    return pipeline;
   }
   /**
    * @private Prepare one fixed floating variant; real teardown while native compilation waits must revoke its eventual lease.
@@ -1586,10 +3059,16 @@ export class GlobeSurface
   }
 }
 /**
- * @private Original numeric load ordering, reused by the three stable selection queues.
+ * @private Original numeric load ordering, reused by high/medium selection queues.
  */
 function _compareLoadPriority(a: Tile, b: Tile): number {
   return a.loadPriority - b.loadPriority;
+}
+/**
+ * @private Low-priority preload ordering: prefer finest nearby ancestors/siblings first so panning hits real terrain immediately.
+ */
+function _compareLowPriority(a: Tile, b: Tile): number {
+  return b.level !== a.level ? b.level - a.level : a.loadPriority - b.loadPriority;
 }
 /**
  * @private Known finite color/lighting families;used only when preparing/adopting native variants.
@@ -1598,14 +3077,39 @@ function _temporalKey(format: SurfaceColorFormat, lighting: GlobeLightingUniform
   return format === 'physical' ? 'physical.' + lighting!.variantKey : format;
 }
 /**
+ * @private Wireframe pipeline cache key: presentation SDR, floating HDR/UE, or physical lighting variant.
+ */
+function _wireframeKey(format: SurfaceColorFormat, lighting: GlobeLightingUniforms | undefined): string {
+  return format === 'physical'
+    ? 'physical.' + lighting!.variantKey
+    : format === 'presentation'
+      ? 'presentation'
+      : 'rgba16float';
+}
+/**
+ * @private Transient network/rate-limit/5xx terrain fetch failures are eligible for bounded frame-backoff retry.
+ */
+function _isTransientTerrainRequestError(error: unknown): boolean {
+  if (error instanceof ResourceRequestError) {
+    return (
+      error.statusCode === undefined ||
+      error.statusCode === 408 ||
+      error.statusCode === 429 ||
+      error.statusCode >= 500
+    );
+  }
+  return error instanceof Error && error.name === 'ResourceRequestError';
+}
+/**
  * @private Count actual per-tile numeric allocations; source edge/index storage belongs to the shared surface owner.
  */
-function _terrainArrayBytes(mesh: TerrainMeshSource): number {
+function _terrainArrayBytes(mesh: TerrainMeshSource & { readonly heightGrid?: { readonly relativeHeights: Float32Array } }): number {
   return (
     mesh.vertices.byteLength +
     mesh.heights.byteLength +
     (mesh.webMercatorT?.byteLength ?? 0) +
-    (mesh.normals?.byteLength ?? 0)
+    (mesh.normals?.byteLength ?? 0) +
+    (mesh.heightGrid?.relativeHeights.byteLength ?? 0)
   );
 }
 /**
@@ -1624,4 +3128,16 @@ function _fillArrayBytes(mesh: TerrainMeshData): number {
     edges.east.buffer.byteLength +
     edges.north.buffer.byteLength
   );
+}
+/**
+ * @private Exclude trailing skirt triangles when extracting TIN wireframe overlay edges.
+ */
+function _countSurfaceIndices(mesh: TerrainMeshData): number {
+  let skirtTriangles = 0;
+  for (const edge of [mesh.edges.west, mesh.edges.south, mesh.edges.east, mesh.edges.north]) {
+    if (edge.length >= 2) {
+      skirtTriangles += (edge.length - 1) * 2;
+    }
+  }
+  return Math.max(0, mesh.indices.length - skirtTriangles * 3);
 }

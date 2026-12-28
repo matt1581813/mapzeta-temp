@@ -1,8 +1,13 @@
 import type { NtcGpuDecoder } from '../../../../gpu/codecs/ntc/NtcGpuDecoder.js';
+import { isAbortError, isPermanentHttpFailure } from '../../../../../shared/data/RequestRetryPolicy.js';
 import type { NanitePbrTextureMipEntry } from '../../../../../shared/nanite/NanitePbrMaterial.js';
 import { parseBcDds } from '../../../../../shared/textures/ddsReader.js';
 import { unpackNtcLatentRange } from '../../../../../shared/textures/ntcReader.js';
-import type { NanitePbrMaterialEntry } from './NaniteTextureStreamingMath.js';
+import {
+  MAX_PROMOTION_FAILURES,
+  PROMOTION_RETRY_BACKOFF_BASE_MS,
+  type NanitePbrMaterialEntry,
+} from './NaniteTextureStreamingMath.js';
 import { loadRgba8Tier, type NaniteTextureLoadContext } from './NaniteTextureTailLoader.js';
 import type { PendingChannelSlice, PendingPromotionUpload } from './NaniteWholeMipArray.js';
 
@@ -56,6 +61,8 @@ async function promoteNtcSample(
   }
   entry.residentDimension = header.width;
   entry.displayDimLog2 = Math.log2(Math.max(4, header.width));
+  entry.promotionFailureCount = 0;
+  entry.promotionCooldownUntilMs = 0;
   entry.loading = false;
   ctx.onPromotionCompleted();
   ctx.writeAndFlushUniform(entry);
@@ -230,10 +237,34 @@ async function promoteBcSlices(
       : Math.log2(Math.max(4, entry.residentDimension || nextDim));
   entry.residentDimension = nextDim;
   entry.displayDimLog2 = Math.min(prevLog2, Math.log2(Math.max(4, nextDim)));
+  entry.promotionFailureCount = 0;
+  entry.promotionCooldownUntilMs = 0;
   entry.loading = false;
   ctx.onPromotionCompleted();
   ctx.writeAndFlushUniform(entry);
   return false;
+}
+
+function recordPromotionFailure(
+  entry: NanitePbrMaterialEntry,
+  failedDim: number,
+  error: unknown,
+  nowMs: number
+): void {
+  if (isPermanentHttpFailure(error)) {
+    entry.failedPromotionMinDim = Math.min(entry.failedPromotionMinDim, failedDim);
+    entry.promotionFailureCount = 0;
+    entry.promotionCooldownUntilMs = 0;
+    return;
+  }
+  entry.promotionFailureCount++;
+  if (entry.promotionFailureCount >= MAX_PROMOTION_FAILURES) {
+    entry.failedPromotionMinDim = Math.min(entry.failedPromotionMinDim, failedDim);
+    entry.promotionCooldownUntilMs = 0;
+  } else {
+    const backoffMs = PROMOTION_RETRY_BACKOFF_BASE_MS * 2 ** (entry.promotionFailureCount - 1);
+    entry.promotionCooldownUntilMs = nowMs + backoffMs;
+  }
 }
 
 /**
@@ -242,9 +273,17 @@ async function promoteBcSlices(
 export async function promoteMaterial(
   ctx: NaniteTexturePromoteContext,
   entry: NanitePbrMaterialEntry,
-  nextDim: number
+  nextDim: number,
+  nowMs?: number
 ): Promise<void> {
-  if (ctx.isDestroyed() || !entry.alive || entry.loading) {
+  const currentNowMs = nowMs ?? performance.now();
+  if (
+    ctx.isDestroyed() ||
+    !entry.alive ||
+    entry.loading ||
+    nextDim >= entry.failedPromotionMinDim ||
+    currentNowMs < entry.promotionCooldownUntilMs
+  ) {
     return;
   }
   entry.loading = true;
@@ -269,11 +308,16 @@ export async function promoteMaterial(
 
     await loadRgba8Tier(ctx, entry, nextDim, signal);
     if (!ctx.isDestroyed() && entry.alive && !signal.aborted) {
+      entry.promotionFailureCount = 0;
+      entry.promotionCooldownUntilMs = 0;
       ctx.onPromotionCompleted();
     }
-  } catch {
+  } catch (error) {
     if (entry.alive) {
       entry.loading = false;
+      if (!ctx.isDestroyed() && !signal.aborted && !isAbortError(error)) {
+        recordPromotionFailure(entry, nextDim, error, nowMs ?? performance.now());
+      }
     }
   } finally {
     if (!handedOffToQueue) {
@@ -295,7 +339,9 @@ export async function upgradeSvtNtcHighResLatents(
     entry.ntcGpu === undefined ||
     entry.ntcHeader === undefined ||
     entry.ntcHeader.highResRange === undefined ||
-    entry.ntcUrl === undefined
+    entry.ntcUrl === undefined ||
+    entry.failedPromotionMinDim <= entry.targetMaxDimension ||
+    performance.now() < entry.promotionCooldownUntilMs
   ) {
     return;
   }
@@ -328,7 +374,11 @@ export async function upgradeSvtNtcHighResLatents(
       header.coarseStartLatentMip - 1
     );
     ctx.getNtcDecoder()?.upgradeMaterialGpuHighRes(entry.ntcGpu, highResMips);
-  } catch {
-    // Transient abort; ignored during teardown.
+    entry.promotionFailureCount = 0;
+    entry.promotionCooldownUntilMs = 0;
+  } catch (error) {
+    if (!ctx.isDestroyed() && entry.alive && !signal.aborted && !isAbortError(error)) {
+      recordPromotionFailure(entry, entry.targetMaxDimension, error, performance.now());
+    }
   }
 }

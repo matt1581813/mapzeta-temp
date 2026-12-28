@@ -5,11 +5,20 @@ import { readFileSync } from 'node:fs';
 import { deflateSync } from 'node:zlib';
 import { decodeTerrainRgbPng } from '../../../src/resource/loaders/terrain/decodeTerrainRgbPng.js';
 import { createTerrainRgbMesh } from '../../../src/resource/loaders/terrain/createTerrainRgbMesh.js';
+import { TerrainRgbMeshLoader } from '../../../src/resource/loaders/terrain/TerrainRgbMeshLoader.js';
 import {
   readTerrainRgbConfiguration,
+  readTerrainRgbMesh,
   planTerrainRgbTile,
   estimateTerrainRgbGeometricError,
 } from '../../../src/shared/terrain/TerrainRgb.js';
+import {
+  TERRARIUM_TERRAIN_RGB_ENCODING,
+  MILLIMETER_TERRAIN_RGB_ENCODING,
+  encodeRgb24Height,
+  encodeRgba32Height,
+  readTerrainHeightEncoding,
+} from '../../../src/shared/terrain/TerrainHeightEncoding.js';
 import { Cartesian3, Ellipsoid } from '@cesium/core';
 
 /** Build an actual lossless PNG fixture; the production parser receives encoded bytes, not a mocked decoder. */
@@ -282,4 +291,194 @@ it('adapts height bounds once to float32 storage without accepting a whole extra
       assert.throws(() => createTerrainRgbMesh({ ...tile, radii, source, plan }, rasters), /declared/);
     }
   }
+});
+
+/** Build a custom-encoded 8-bit RGBA PNG fixture from explicit [r, g, b, a] bytes. */
+function _customPng(size: number, rgba: readonly [number, number, number, number]): Blob {
+  const chunks: Buffer[] = [];
+  const chunk = (name: string, data: Buffer): void => {
+    const type = Buffer.from(name);
+    const body = Buffer.concat([type, data]);
+    let crc = 0xffffffff;
+    for (const b of body) {
+      crc ^= b;
+      for (let i = 0; i < 8; i++) {
+        crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+      }
+    }
+    const head = Buffer.alloc(4);
+    const tail = Buffer.alloc(4);
+    head.writeUInt32BE(data.length);
+    tail.writeUInt32BE((crc ^ 0xffffffff) >>> 0);
+    chunks.push(head, body, tail);
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(size, 0);
+  header.writeUInt32BE(size, 4);
+  header[8] = 8;
+  header[9] = 6;
+  chunk('IHDR', header);
+  const raw = Buffer.alloc(size * (size * 4 + 1));
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const o = y * (size * 4 + 1) + 1 + x * 4;
+      raw[o] = rgba[0];
+      raw[o + 1] = rgba[1];
+      raw[o + 2] = rgba[2];
+      raw[o + 3] = rgba[3];
+    }
+  }
+  chunk('IDAT', deflateSync(raw));
+  chunk('IEND', Buffer.alloc(0));
+  return new Blob([Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), ...chunks])]);
+}
+
+it('decodes 1 mm RGB24, AWS Terrarium 3.9 mm and RGBA32 encodings with sub-millimetre fidelity at 8848.862 m', async () => {
+  const everest = 8848.862;
+  const [mr, mg, mb] = encodeRgb24Height(everest, MILLIMETER_TERRAIN_RGB_ENCODING);
+  const mmRaster = await decodeTerrainRgbPng(
+    _customPng(8, [mr, mg, mb, 255]),
+    8,
+    MILLIMETER_TERRAIN_RGB_ENCODING
+  );
+  const mmReconstructed = mmRaster.referenceHeight + mmRaster.relativeHeights[0]!;
+  assert.ok(Math.abs(mmReconstructed - everest) < 0.001);
+
+  const source = readTerrainRgbConfiguration({
+    kind: 'terrainRgb',
+    url: '/{z}/{x}/{y}.png',
+    maximumLevel: 4,
+    tileSize: 8,
+    gridSize: 17,
+    heightReference: 'ellipsoid',
+    encoding: MILLIMETER_TERRAIN_RGB_ENCODING,
+  });
+  const tile = { x: 16, y: 7, level: 4 };
+  const plan = planTerrainRgbTile(tile, source);
+  const mesh = createTerrainRgbMesh(
+    { ...tile, radii: [6378137, 6378137, 6356752.3142451793], source, plan },
+    plan.tiles.map((address) => ({ ...address, ...mmRaster }))
+  );
+  assert.ok(mesh.heightGrid !== undefined);
+  assert.ok(mesh.referenceHeight !== undefined);
+  const gridSample = mesh.heightGrid.referenceHeight + mesh.heightGrid.relativeHeights[19 + 1]!;
+  assert.ok(Math.abs(gridSample - everest) < 0.001);
+  assert.equal(readTerrainRgbMesh(mesh).referenceHeight, mesh.referenceHeight);
+
+  // AWS Terrarium 3.9 mm precision check.
+  const [tr, tg, tb] = encodeRgb24Height(3776.25, TERRARIUM_TERRAIN_RGB_ENCODING);
+  const terrariumRaster = await decodeTerrainRgbPng(
+    _customPng(8, [tr, tg, tb, 255]),
+    8,
+    TERRARIUM_TERRAIN_RGB_ENCODING
+  );
+  assert.ok(Math.abs(terrariumRaster.referenceHeight + terrariumRaster.relativeHeights[0]! - 3776.25) < 0.004);
+
+  // RGBA32 encoding with noDataCode = 0.
+  const rgba32 = readTerrainHeightEncoding({ kind: 'rgba32', base: -1000, interval: 0.0005, noDataCode: 0 });
+  assert.equal(rgba32.kind, 'rgba32');
+  const encodedValid = encodeRgba32Height(everest, rgba32);
+  const validRgbaRaster = await decodeTerrainRgbPng(_customPng(8, encodedValid), 8, rgba32);
+  assert.ok(Math.abs(validRgbaRaster.referenceHeight + validRgbaRaster.relativeHeights[0]! - everest) < 0.0005);
+  const noDataRgbaRaster = await decodeTerrainRgbPng(_customPng(8, [0, 0, 0, 0]), 8, rgba32);
+  assert.ok(Number.isNaN(noDataRgbaRaster.heights[0]!));
+  assert.ok(Number.isNaN(noDataRgbaRaster.relativeHeights[0]!));
+});
+
+it('builds gridSize=257 Uint32 meshes, edges and halo height grids cleanly without uint16 overflow', async () => {
+  const source = readTerrainRgbConfiguration({
+    kind: 'terrainRgb',
+    url: '/{z}/{x}/{y}.png',
+    maximumLevel: 12,
+    tileSize: 512,
+    gridSize: 257,
+    heightReference: 'source',
+  });
+  const level = 14;
+  const x = Math.floor(((11.3818359375 + 180) / 360) * 2 ** (level + 1));
+  const y = Math.floor(((90 - 47.249406957888446) / 180) * 2 ** level);
+  const plan = planTerrainRgbTile({ x, y, level }, source);
+  const raster = await decodeTerrainRgbPng(
+    new Blob([readFileSync('tests/fixtures/terrainRgb/maplibreAlps12.png')]),
+    512
+  );
+  const mesh = createTerrainRgbMesh(
+    { x, y, level, radii: [6378137, 6378137, 6356752.3142451793], source, plan },
+    [{ ...plan.tiles[0]!, ...raster }]
+  );
+  assert.equal(mesh.surfaceVertexCount, 257 * 257);
+  assert.equal(mesh.heights.length, 257 * 257 + 4 * 257);
+  assert.ok(mesh.indices instanceof Uint32Array);
+  assert.equal(mesh.indices.length, 256 * 256 * 6 + 256 * 24);
+  assert.ok(mesh.edges.west instanceof Uint32Array);
+  assert.equal(mesh.edges.west.length, 257);
+  assert.equal(mesh.edges.south[0], 257 * 257 - 1);
+  assert.ok(mesh.heightGrid !== undefined);
+  assert.equal(mesh.heightGrid.width, 257);
+  assert.equal(mesh.heightGrid.height, 257);
+  assert.equal(mesh.heightGrid.halo, 1);
+  assert.equal(mesh.heightGrid.relativeHeights.length, 259 * 259);
+  assert.equal(readTerrainRgbMesh(mesh).indices, mesh.indices);
+});
+
+it('isolates decoded raster caches across distinct height encodings in TerrainRgbMeshLoader', async () => {
+  const loader = new TerrainRgbMeshLoader();
+  const tile = { x: 16, y: 7, level: 4, radii: [6378137, 6378137, 6356752.3142451793] as const };
+  const blob = _customPng(8, [128, 10, 0, 255]);
+  const mapboxSource = readTerrainRgbConfiguration({
+    kind: 'terrainRgb',
+    url: '/{z}/{x}/{y}.png',
+    maximumLevel: 4,
+    tileSize: 8,
+    gridSize: 17,
+    heightReference: 'ellipsoid',
+  });
+  const terrariumSource = readTerrainRgbConfiguration({
+    kind: 'terrainRgb',
+    url: '/{z}/{x}/{y}.png',
+    maximumLevel: 4,
+    tileSize: 8,
+    gridSize: 17,
+    heightReference: 'ellipsoid',
+    encoding: TERRARIUM_TERRAIN_RGB_ENCODING,
+  });
+  const plan = planTerrainRgbTile(tile, mapboxSource);
+  const controller = new AbortController();
+  const mapboxMesh = await loader.prepare(
+    { ...tile, source: mapboxSource, plan, tiles: plan.tiles.map((a) => ({ ...a, key: `k:${a.x}:${a.y}`, blob })) },
+    controller.signal
+  );
+  const terrariumMesh = await loader.prepare(
+    { ...tile, source: terrariumSource, plan, tiles: plan.tiles.map((a) => ({ ...a, key: `k:${a.x}:${a.y}`, blob })) },
+    controller.signal
+  );
+  // [128, 10, 0] is -10000 + (128*65536 + 10*256)*0.1 = 829116.8 m in Mapbox vs 10.0 m in Terrarium.
+  assert.ok(Math.abs(mapboxMesh.minimumHeight - 829116.8) < 1);
+  assert.ok(Math.abs(terrariumMesh.minimumHeight - 10) < 0.01);
+  loader.destroy();
+});
+
+it('omits terrain vertex normals cleanly when normalMode="none" while preserving geometry and heightGrid', async () => {
+  const loader = new TerrainRgbMeshLoader();
+  const tile = { x: 16, y: 7, level: 4, radii: [6378137, 6378137, 6356752.3142451793] as const };
+  const blob = _customPng(8, [128, 10, 0, 255]);
+  const source = readTerrainRgbConfiguration({
+    kind: 'terrainRgb',
+    url: '/{z}/{x}/{y}.png',
+    maximumLevel: 4,
+    tileSize: 8,
+    gridSize: 17,
+    heightReference: 'ellipsoid',
+    encoding: TERRARIUM_TERRAIN_RGB_ENCODING,
+    normalMode: 'none',
+  });
+  const plan = planTerrainRgbTile(tile, source);
+  const mesh = await loader.prepare(
+    { ...tile, source, plan, tiles: plan.tiles.map((a) => ({ ...a, key: `n:${a.x}:${a.y}`, blob })) },
+    new AbortController().signal
+  );
+  assert.equal(mesh.normals, undefined);
+  assert.ok(Math.abs(mesh.minimumHeight - 10) < 0.01);
+  assert.ok(mesh.heightGrid !== undefined);
+  loader.destroy();
 });

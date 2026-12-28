@@ -563,13 +563,13 @@ export async function compileNaniteVisMaterialResolvePipelines(
   }
 }
 
-/** Create the 1-pixel r32uint VisBuffer GPU pick pipeline. */
+/** Create the 1-pixel r32uint VisBuffer GPU pick pipeline with P1-7 post-depth guard. */
 export function createNaniteVisPickPipeline(
   device: GPUDevice,
   layouts: {
     readonly visPickDataLayout: BindGroupLayoutRecord;
     readonly resolveBankLayout: BindGroupLayoutRecord;
-    readonly emptyLayout: BindGroupLayoutRecord;
+    readonly visPickDepthLayout: GPUBindGroupLayout;
     readonly tokenLayout: GPUBindGroupLayout;
   }
 ): GPURenderPipeline {
@@ -577,7 +577,7 @@ export function createNaniteVisPickPipeline(
     bindGroupLayouts: [
       layouts.visPickDataLayout.layout,
       layouts.resolveBankLayout.layout,
-      layouts.emptyLayout.layout,
+      layouts.visPickDepthLayout,
       layouts.tokenLayout,
     ],
   });

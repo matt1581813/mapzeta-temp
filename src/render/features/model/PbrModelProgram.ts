@@ -5,12 +5,14 @@ import type { PipelineLayoutRecord } from '../../gpu/shaders/PipelineLayoutCache
 import type { ShaderModuleHandle } from '../../gpu/shaders/ShaderModuleHandle.js';
 import { createShaderSource } from '../../gpu/shaders/ShaderSource.js';
 import highLowCode from '../../gpu/shaderLibrary/translateHighLowRelativeToEye.wgsl';
+import nativeGlassOitInsertCode from '../../gpu/shaderLibrary/nativeGlassOitInsert.wgsl';
 import pbrLightingCode from '../../gpu/shaderLibrary/pbrLighting.wgsl';
 import ntcInferenceCode from '../../gpu/shaderLibrary/ntcInference.wgsl';
 import svtSamplingCode from '../../gpu/shaderLibrary/svtSampling.wgsl';
 import commonCode from './shaders/pbrModelCommon.wgsl';
 import vertexCode from './shaders/pbrModelVertex.wgsl';
 import temporalOutputCode from './shaders/pbrModelTemporalOutput.wgsl';
+import oitCollectCode from './shaders/pbrModelOitCollect.wgsl';
 import fragmentStandardCode from './shaders/pbrModelFragment.wgsl';
 import fragmentNtcCode from './shaders/pbrModelNtcFragment.wgsl';
 import fragmentSvtCode from './shaders/pbrModelSvtFragment.wgsl';
@@ -26,6 +28,8 @@ export const PBR_MODEL_FLAG_ARM_BC4 = 16;
 export const PBR_MODEL_FLAG_DOUBLE_SIDED = 32;
 export const PBR_MODEL_FLAG_PREV_VALID = 64;
 export const PBR_MODEL_FLAG_STATIONARY = 128;
+export const PBR_MODEL_FLAG_ALPHA_MASK = 256;
+export const PBR_MODEL_FLAG_TRANSMISSION = 512;
 
 const STAGE_VERTEX = 1;
 const STAGE_FRAGMENT = 2;
@@ -52,10 +56,29 @@ const VERTEX_BUFFERS: readonly GPUVertexBufferLayout[] = [
 ];
 
 interface VariantResources {
+  readonly shaderId: string;
+  readonly fragmentCode: string;
+  readonly group2Layout: BindGroupLayoutRecord;
   readonly fragmentModule: ShaderModuleHandle;
   readonly pipelineLayout: PipelineLayoutRecord;
   readonly entryNormal: string;
   readonly entryTemporal: string;
+  oitFragmentModule?: ShaderModuleHandle | undefined;
+  oitPipelineLayout?: PipelineLayoutRecord | undefined;
+  oitPreparing?: Promise<void> | undefined;
+}
+
+function oitEvalExprForVariant(variant: PbrModelShaderVariant): string {
+  switch (variant) {
+    case 'standard':
+      return 'evalStandardPbrColor(input)';
+    case 'ntcSample':
+      return 'evalNtcSamplePbrColor(input)';
+    case 'jpegBlock':
+      return 'evalJpegBlockPbrColor(input)';
+    case 'svt':
+      return 'evalSvtPbrColor(input).color';
+  }
 }
 
 /**
@@ -197,6 +220,9 @@ export class PbrModelProgram {
       this.emptyLayout,
     ]);
     this._variants.set(variant, {
+      shaderId,
+      fragmentCode,
+      group2Layout,
       fragmentModule,
       pipelineLayout,
       entryNormal,
@@ -288,6 +314,105 @@ export class PbrModelProgram {
   ): GPURenderPipeline | undefined {
     const modeId = doubleSided ? 'ds' : mirrored ? 'cw' : 'ccw';
     const key = `${variant}:${colorFormat}:${temporal ? 1 : 0}:${modeId}`;
+    return this._pipelines.get(key)?.pipeline;
+  }
+
+  /** Lazily compile group-3 OIT collect pipelines for translucent (`BLEND`/`transmission`) PBR materials. */
+  async ensureOitPipelinesForFormat(
+    variant: PbrModelShaderVariant,
+    colorFormat: GPUTextureFormat,
+    oitCollectLayout: BindGroupLayoutRecord
+  ): Promise<void> {
+    const v = this._variants.get(variant);
+    if (v === undefined) {
+      throw new Error(`PbrModelProgram variant "${variant}" is not registered.`);
+    }
+    if (v.oitFragmentModule === undefined || v.oitPipelineLayout === undefined) {
+      v.oitPreparing ??= (async () => {
+        const evalExpr = oitEvalExprForVariant(variant);
+        const oitEntry = `\n@fragment\nfn fsPbrModelOit(input: PbrFragInput) -> @location(0) vec4f {\n  return pbrModelCollectOitFragment(input.clipPosition, ${evalExpr});\n}\n`;
+        const [mod, layout] = await Promise.all([
+          this._backend.shaderCompiler.acquireModule({
+            source: await createShaderSource({
+              id: `${v.shaderId}.oit`,
+              stage: 'fragment',
+              entryPoints: ['fsPbrModelOit'],
+              code: `${commonCode}\n${temporalOutputCode}\n${nativeGlassOitInsertCode}\n${oitCollectCode}\n${v.fragmentCode}${oitEntry}`,
+            }),
+          }),
+          this._backend.pipelineLayouts.getOrCreate([
+            this.drawLayout,
+            this.viewLayout,
+            v.group2Layout,
+            oitCollectLayout,
+          ]),
+        ]);
+        if (this._destroyed) {
+          this._backend.shaderCompiler.release(mod);
+          return;
+        }
+        this._ownedModules.push(mod);
+        v.oitFragmentModule = mod;
+        v.oitPipelineLayout = layout;
+      })().catch((err) => {
+        v.oitPreparing = undefined;
+        throw err;
+      });
+      await v.oitPreparing;
+    }
+    if (this._destroyed || v.oitFragmentModule === undefined || v.oitPipelineLayout === undefined) {
+      return;
+    }
+    const modes: readonly {
+      readonly id: string;
+      readonly frontFace: GPUFrontFace;
+      readonly cullMode: GPUCullMode;
+    }[] = [
+      { id: 'ccw', frontFace: 'ccw', cullMode: 'back' },
+      { id: 'cw', frontFace: 'cw', cullMode: 'back' },
+      { id: 'ds', frontFace: 'ccw', cullMode: 'none' },
+    ];
+    await Promise.all(
+      modes.map(async (mode) => {
+        const key = `${variant}:oit:${colorFormat}:${mode.id}`;
+        if (this._pipelines.has(key)) {
+          return;
+        }
+        const handle = await this._backend.pipelineCompiler.acquireRender({
+          layout: v.oitPipelineLayout!,
+          vertex: {
+            module: this._vertexModule,
+            entryPoint: 'vsPbrModel',
+            buffers: VERTEX_BUFFERS,
+          },
+          primitive: {
+            topology: 'triangle-list',
+            frontFace: mode.frontFace,
+            cullMode: mode.cullMode,
+          },
+          fragment: {
+            module: v.oitFragmentModule!,
+            entryPoint: 'fsPbrModelOit',
+            targets: [{ format: colorFormat, writeMask: 0 }],
+          },
+        });
+        if (this._destroyed) {
+          this._backend.pipelineCompiler.release(handle);
+          return;
+        }
+        this._pipelines.set(key, handle);
+      })
+    );
+  }
+
+  getOitPipeline(
+    variant: PbrModelShaderVariant,
+    colorFormat: GPUTextureFormat,
+    doubleSided: boolean,
+    mirrored: boolean
+  ): GPURenderPipeline | undefined {
+    const modeId = doubleSided ? 'ds' : mirrored ? 'cw' : 'ccw';
+    const key = `${variant}:oit:${colorFormat}:${modeId}`;
     return this._pipelines.get(key)?.pipeline;
   }
 

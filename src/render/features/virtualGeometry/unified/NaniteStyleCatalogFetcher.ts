@@ -376,6 +376,22 @@ export class NaniteStyleCatalogFetcher {
           throw new Error('Unexpected native stream reply for resolveFeatureTargets(all).');
         }
         const matches = catReply.results[0]?.matches ?? [];
+        const instComps: number[] = [];
+        const instLocalIds: number[] = [];
+        for (let mi = 0; mi < matches.length; mi++) {
+          const m = matches[mi]!;
+          if (m.setKind === 1 && m.constantComponents.length > 0) {
+            const ids = m.constantComponentLocalIds;
+            const hasIds = ids !== undefined && ids.length === m.constantComponents.length;
+            for (let ci = 0; ci < m.constantComponents.length; ci++) {
+              const comp = m.constantComponents[ci]!;
+              instComps.push(comp);
+              instLocalIds.push(hasIds ? ids[ci]! : comp);
+            }
+          }
+        }
+        tile.instanceExplodeComponents = instComps;
+        tile.instanceExplodeLocalIds = instLocalIds;
         const primary = matches.find((m) => m.setKind === 0 && m.localCount > 0);
         if (primary === undefined) {
           tile.allCatalog = null;

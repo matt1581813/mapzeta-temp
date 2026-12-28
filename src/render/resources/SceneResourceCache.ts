@@ -91,6 +91,16 @@ export class SceneResourceCache {
     return { id, category, persisted: true };
   }
   /**
+   * Ensure an internal resource policy (such as automatic `'terrain'` caching) is registered once without throwing on re-attach.
+   */
+  async ensurePolicy(definition: CachePolicyDefinition): Promise<CachePolicyRecord> {
+    const existing = this._policies.get(definition.id);
+    if (existing !== undefined) {
+      return { id: definition.id, category: existing.category, persisted: true };
+    }
+    return this.createPolicy(definition);
+  }
+  /**
    * @param id Policy id received from main.
    * @returns Its byte binding for one-off loads such as models.
    * @throws Unknown policy id.

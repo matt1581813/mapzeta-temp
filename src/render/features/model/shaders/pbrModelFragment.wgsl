@@ -63,13 +63,21 @@ fn evalStandardPbrColor(input: PbrFragInput) -> vec4f {
 
 @fragment
 fn fsPbrModel(input: PbrFragInput) -> @location(0) vec4f {
-  return evalStandardPbrColor(input);
+  let color = evalStandardPbrColor(input);
+  if ((drawU.materialMeta.x & PBR_FLAG_ALPHA_MASK) != 0u && color.a < drawU.anchorHigh.w) {
+    discard;
+  }
+  return vec4f(color.rgb, 1.0);
 }
 
 @fragment
 fn fsPbrModelTemporal(input: PbrFragInput) -> PbrTemporalOutput {
+  let color = evalStandardPbrColor(input);
+  if ((drawU.materialMeta.x & PBR_FLAG_ALPHA_MASK) != 0u && color.a < drawU.anchorHigh.w) {
+    discard;
+  }
   return pbrModelBuildTemporalOutput(
-    evalStandardPbrColor(input),
+    vec4f(color.rgb, 1.0),
     input.clipPosition.z,
     input.currClip,
     input.prevClip,

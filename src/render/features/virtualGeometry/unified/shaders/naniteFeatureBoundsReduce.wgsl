@@ -11,27 +11,48 @@ struct ReduceParams {
 @group(0) @binding(3) var<storage, read> featureStyleArena: array<u32>;
 // Each entry: x = clusterSlot, y = representative component index, z = reserved, w = reserved
 @group(0) @binding(4) var<storage, read> clusterList: array<vec4u>;
-// Per-feature 8 words: [minX, minY, minZ, maxX, maxY, maxZ (ordered u32), repCompIndex, validFlag]
+// Buffer layout (2 * localCount * 8 u32 words):
+// - [0 .. localCount*8 - 1]: PivotBounds (locked at validFlag == 2 so explode centroids never drift)
+// - [localCount*8 .. 2*localCount*8 - 1]: CullBounds (never locked; expands monotonically as fine pages stream in)
 @group(0) @binding(5) var<storage, read_write> featureBounds: array<atomic<u32>>;
 
 // mzFloatToOrderedU32, decodeStripTriangle, and readLocalPosition are prepended from shared shader libraries.
 
 fn expandFeatureBounds(localId: u32, pMin: vec3f, pMax: vec3f, compIndex: u32) {
-  if (localId >= rp.info.y) {
+  let localCount = rp.info.y;
+  if (localId >= localCount) {
     return;
   }
+  let oxMin = mzFloatToOrderedU32(pMin.x);
+  let oyMin = mzFloatToOrderedU32(pMin.y);
+  let ozMin = mzFloatToOrderedU32(pMin.z);
+  let oxMax = mzFloatToOrderedU32(pMax.x);
+  let oyMax = mzFloatToOrderedU32(pMax.y);
+  let ozMax = mzFloatToOrderedU32(pMax.z);
+
+  // P0-8: Always expand unlocked CullBounds so finer detail pages never get clipped by initial PivotBounds.
+  let cullBase = (localCount + localId) * 8u;
+  atomicMin(&featureBounds[cullBase], oxMin);
+  atomicMin(&featureBounds[cullBase + 1u], oyMin);
+  atomicMin(&featureBounds[cullBase + 2u], ozMin);
+  atomicMax(&featureBounds[cullBase + 3u], oxMax);
+  atomicMax(&featureBounds[cullBase + 4u], oyMax);
+  atomicMax(&featureBounds[cullBase + 5u], ozMax);
+  atomicMin(&featureBounds[cullBase + 6u], compIndex);
+  atomicStore(&featureBounds[cullBase + 7u], 1u);
+
   let base = localId * 8u;
-  // Once a feature's initial bounds are locked (flag == 2), streaming finer detail pages must not
+  // Once a feature's initial PivotBounds are locked (flag == 2), streaming finer detail pages must not
   // drift its centroid or jitter its exploded position.
   if (atomicLoad(&featureBounds[base + 7u]) == 2u) {
     return;
   }
-  atomicMin(&featureBounds[base], mzFloatToOrderedU32(pMin.x));
-  atomicMin(&featureBounds[base + 1u], mzFloatToOrderedU32(pMin.y));
-  atomicMin(&featureBounds[base + 2u], mzFloatToOrderedU32(pMin.z));
-  atomicMax(&featureBounds[base + 3u], mzFloatToOrderedU32(pMax.x));
-  atomicMax(&featureBounds[base + 4u], mzFloatToOrderedU32(pMax.y));
-  atomicMax(&featureBounds[base + 5u], mzFloatToOrderedU32(pMax.z));
+  atomicMin(&featureBounds[base], oxMin);
+  atomicMin(&featureBounds[base + 1u], oyMin);
+  atomicMin(&featureBounds[base + 2u], ozMin);
+  atomicMax(&featureBounds[base + 3u], oxMax);
+  atomicMax(&featureBounds[base + 4u], oyMax);
+  atomicMax(&featureBounds[base + 5u], ozMax);
   atomicMin(&featureBounds[base + 6u], compIndex);
   atomicStore(&featureBounds[base + 7u], 1u);
 }
@@ -39,7 +60,8 @@ fn expandFeatureBounds(localId: u32, pMin: vec3f, pMax: vec3f, compIndex: u32) {
 @compute @workgroup_size(64)
 fn initFeatureBounds(@builtin(global_invocation_id) gid: vec3u) {
   let localId = gid.x;
-  if (localId >= rp.info.y) {
+  let localCount = rp.info.y;
+  if (localId >= localCount) {
     return;
   }
   let base = localId * 8u;
@@ -51,6 +73,16 @@ fn initFeatureBounds(@builtin(global_invocation_id) gid: vec3u) {
   atomicStore(&featureBounds[base + 5u], 0u);
   atomicStore(&featureBounds[base + 6u], 0xffffffffu);
   atomicStore(&featureBounds[base + 7u], 0u);
+
+  let cullBase = (localCount + localId) * 8u;
+  atomicStore(&featureBounds[cullBase], 0xffffffffu);
+  atomicStore(&featureBounds[cullBase + 1u], 0xffffffffu);
+  atomicStore(&featureBounds[cullBase + 2u], 0xffffffffu);
+  atomicStore(&featureBounds[cullBase + 3u], 0u);
+  atomicStore(&featureBounds[cullBase + 4u], 0u);
+  atomicStore(&featureBounds[cullBase + 5u], 0u);
+  atomicStore(&featureBounds[cullBase + 6u], 0xffffffffu);
+  atomicStore(&featureBounds[cullBase + 7u], 0u);
 }
 
 @compute @workgroup_size(64)

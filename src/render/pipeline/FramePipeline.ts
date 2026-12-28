@@ -12,7 +12,12 @@ export interface FrameRenderBackend {
   /** Borrow private raster matrices when temporal reconstruction is active;Camera/culling retain the unchanged base view. */
   prepareFrameView?(view: FrameView, timestamp: number): FrameView;
   /** Encode and submit the current scene; return only after queue.submit accepts the command. */
-  draw(draws?: readonly IndexedDraw[], view?: FrameView, baseView?: FrameView): void;
+  draw(
+    draws?: readonly IndexedDraw[],
+    view?: FrameView,
+    baseView?: FrameView,
+    opaqueTerrainRevision?: number
+  ): void;
 }
 /** Actual resource/publication owner, notified only around real Scene work and its completion. */
 export interface FramePublicationOwner {
@@ -33,7 +38,10 @@ export class FramePipeline {
   private readonly _models:
     { prepareFrame(camera: Camera, view?: FrameView): readonly IndexedDraw[] } | undefined;
   private _globe:
-    | { prepareFrame(camera: Camera, view?: FrameView, budget?: FrameLoadBudget): readonly IndexedDraw[] }
+    | {
+        readonly opaqueDepthRevision?: number;
+        prepareFrame(camera: Camera, view?: FrameView, budget?: FrameLoadBudget): readonly IndexedDraw[];
+      }
     | undefined;
   private readonly _surfaceCommands: IndexedDraw[] = [];
 
@@ -50,6 +58,7 @@ export class FramePipeline {
     publications: FramePublicationOwner,
     models?: { prepareFrame(camera: Camera, view?: FrameView): readonly IndexedDraw[] },
     globe?: {
+      readonly opaqueDepthRevision?: number;
       prepareFrame(camera: Camera, view?: FrameView, budget?: FrameLoadBudget): readonly IndexedDraw[];
     }
   ) {
@@ -67,7 +76,10 @@ export class FramePipeline {
    */
   setGlobe(
     globe:
-      | { prepareFrame(camera: Camera, view?: FrameView, budget?: FrameLoadBudget): readonly IndexedDraw[] }
+      | {
+          readonly opaqueDepthRevision?: number;
+          prepareFrame(camera: Camera, view?: FrameView, budget?: FrameLoadBudget): readonly IndexedDraw[];
+        }
       | undefined
   ): void {
     this._globe = globe;
@@ -146,7 +158,12 @@ export class FramePipeline {
           this._surfaceCommands.push(draw);
         }
       }
-      this._backend.draw(this._surfaceCommands, view, base);
+      this._backend.draw(
+        this._surfaceCommands,
+        view,
+        base,
+        this._globe?.opaqueDepthRevision ?? 0
+      );
       this._scene.frameNumber++;
       this._tasks.afterFrame(timestamp);
       completed = true;

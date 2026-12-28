@@ -14,6 +14,7 @@ import type { NaniteCullPipeline, NaniteExplodeCullParams } from './NaniteCullPi
 import { createExplodeCullScratch, populateExplodeCullParams } from './NaniteExplodeBounds.js';
 import type { NaniteFeatureStylePool } from './NaniteFeatureStylePool.js';
 import { NaniteFeatureTransformPass } from './NaniteFeatureTransformPass.js';
+import { NaniteInstanceExplodePass } from './NaniteInstanceExplodePass.js';
 import type { NanitePagePool } from './NanitePagePool.js';
 import type { NaniteSceneTable } from './NaniteSceneTable.js';
 import type {
@@ -33,6 +34,7 @@ export interface NaniteDynamicControlHost {
   readonly onOcclusionDirty: () => void;
   readonly onOutlineDirty: () => void;
   readonly onReselectOnly: () => void;
+  readonly onGlobalTransformActiveChanged?: (active: boolean, modelIds?: readonly number[]) => void;
 }
 
 /**
@@ -42,6 +44,8 @@ export interface NaniteDynamicControlHost {
 export class NaniteDynamicControlCoordinator {
   private _transformPass: NaniteFeatureTransformPass | undefined;
   private _transformPassPromise: Promise<NaniteFeatureTransformPass> | undefined;
+  private _instanceExplodePass: NaniteInstanceExplodePass | undefined;
+  private _instanceExplodePassPromise: Promise<NaniteInstanceExplodePass> | undefined;
   private _shatterSpawnBuffer: GPUBuffer | undefined;
   private _explodeOptions: NormalizedModelExplodeOptions | undefined;
   private _explodeOriginEcef: readonly [number, number, number] = [0, 0, 0];
@@ -188,8 +192,79 @@ export class NaniteDynamicControlCoordinator {
     this._explodeUpEcef = upEcef;
     this._explodeLayerScale = Math.max(0.5, layerScale);
     this._spatialTransformRevision++;
-    const outcome = await this._host.styles.setExplodeEffect(options);
+    const explodeActive = options?.enabled === true && options.progress > 0;
+    if (explodeActive) {
+      this._host.onGlobalTransformActiveChanged?.(true, options?.modelIds);
+    }
+    let outcome = await this._host.styles.setExplodeEffect(options);
+    if (this._host.isClosed()) {
+      return;
+    }
+    if (this._host.styles.hasInstanceExplodeTiles(options)) {
+      const instPass = await this.ensureInstanceExplodePass();
+      if (this._host.isClosed()) {
+        return;
+      }
+      if (this._host.styles.syncInstanceExplodePass(instPass, options) || instPass.activeTileCount > 0) {
+        outcome = {
+          occlusionDirty: true,
+          outlineDirty: outcome.outlineDirty,
+          styleDirty: true,
+        };
+      }
+    } else if (this._instanceExplodePass !== undefined) {
+      if (this._host.styles.syncInstanceExplodePass(this._instanceExplodePass, options)) {
+        outcome = {
+          occlusionDirty: true,
+          outlineDirty: outcome.outlineDirty,
+          styleDirty: true,
+        };
+      }
+    }
+    if (!explodeActive) {
+      this._host.onGlobalTransformActiveChanged?.(
+        this._customProgramActive,
+        this._customProgramActive ? this._customProgramModelIds : undefined
+      );
+    }
     this.applyStyleMutationOutcome(outcome);
+  }
+
+  async ensureInstanceExplodePass(): Promise<NaniteInstanceExplodePass> {
+    if (this._instanceExplodePass !== undefined) {
+      return this._instanceExplodePass;
+    }
+    this._instanceExplodePassPromise ??= NaniteInstanceExplodePass.create(this._host.backend).then(
+      (pass) => {
+        if (this._host.isClosed()) {
+          pass.destroy();
+          throw new Error('NaniteUnifiedRuntime is closed.');
+        }
+        this._instanceExplodePass = pass;
+        this._host.styles.setInstanceExplodePass(pass);
+        return pass;
+      }
+    );
+    return this._instanceExplodePassPromise;
+  }
+
+  encodeInstanceExplodePass(encoder: GPUCommandEncoder): boolean {
+    if (this._instanceExplodePass === undefined || this._instanceExplodePass.activeTileCount === 0) {
+      return false;
+    }
+    const dispatched = this._instanceExplodePass.encode(
+      encoder,
+      this._host.scene,
+      this._explodeOptions,
+      this._explodeOriginEcef,
+      this._explodeUpEcef,
+      this._explodeLayerScale
+    );
+    if (dispatched) {
+      this._pendingDynamicMutation = true;
+      this._spatialTransformRevision++;
+    }
+    return dispatched;
   }
 
   async setFeatureTransformProgram(
@@ -214,6 +289,11 @@ export class NaniteDynamicControlCoordinator {
     this._explodeLayerScale = Math.max(0.5, layerScale);
     this._spatialTransformRevision++;
     this._pendingDynamicMutation = true;
+    const explodeActive = this._explodeOptions?.enabled === true && this._explodeOptions.progress > 0;
+    this._host.onGlobalTransformActiveChanged?.(
+      options.enabled || explodeActive,
+      options.enabled ? options.modelIds : explodeActive ? this._explodeOptions?.modelIds : undefined
+    );
     this._host.onReselectOnly();
     const outcome = await this._host.styles.setCustomProgramState({
       enabled: options.enabled,
@@ -243,6 +323,15 @@ export class NaniteDynamicControlCoordinator {
     this._pendingDynamicMutation = true;
     this._host.onReselectOnly();
     if (prevActive !== this._customProgramActive || prevPolicy !== this._customProgramPolicy) {
+      const explodeActive = this._explodeOptions?.enabled === true && this._explodeOptions.progress > 0;
+      this._host.onGlobalTransformActiveChanged?.(
+        this._customProgramActive || explodeActive,
+        this._customProgramActive
+          ? this._customProgramModelIds
+          : explodeActive
+            ? this._explodeOptions?.modelIds
+            : undefined
+      );
       const outcome = await this._host.styles.setCustomProgramState(
         this._customProgramPolicy === undefined
           ? undefined
@@ -270,6 +359,11 @@ export class NaniteDynamicControlCoordinator {
     }
     this._spatialTransformRevision++;
     this._pendingDynamicMutation = true;
+    const explodeActive = this._explodeOptions?.enabled === true && this._explodeOptions.progress > 0;
+    this._host.onGlobalTransformActiveChanged?.(
+      explodeActive,
+      explodeActive ? this._explodeOptions?.modelIds : undefined
+    );
     this._host.onReselectOnly();
     const outcome = await this._host.styles.setCustomProgramState(undefined);
     this.applyStyleMutationOutcome(outcome);
@@ -397,6 +491,12 @@ export class NaniteDynamicControlCoordinator {
     if (this._transformPassPromise !== undefined) {
       await this._transformPassPromise.catch(() => undefined);
     }
+    if (this._instanceExplodePassPromise !== undefined) {
+      await this._instanceExplodePassPromise.catch(() => undefined);
+    }
+    this._host.styles.setInstanceExplodePass(undefined);
+    this._instanceExplodePass?.destroy();
+    this._instanceExplodePass = undefined;
     this._transformPass?.destroy();
     this._transformPass = undefined;
   }

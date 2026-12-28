@@ -1,6 +1,8 @@
 import { decodeTerrainRgbPng } from './decodeTerrainRgbPng.js';
 import type { TerrainRgbPng } from './decodeTerrainRgbPng.js';
 import { createTerrainRgbMesh } from './createTerrainRgbMesh.js';
+import { getTerrainHeightEncodingKey } from '../../../shared/terrain/TerrainHeightEncoding.js';
+import type { TerrainHeightEncoding } from '../../../shared/terrain/TerrainHeightEncoding.js';
 import type {
   TerrainRgbPreparationRequest,
   TerrainRgbRaster,
@@ -16,22 +18,25 @@ export class TerrainRgbMeshLoader {
   /** Prepare a geographic tile using shared immutable decoded rasters.
    * @param request Admitted mesh work with private per-source cache keys and bounded Blob dependencies.
    * @param signal Actual job cancellation, checked after each asynchronous decode.
-   * @returns Real relief geometry and globally evaluated ECEF normals.
+   * @returns Real relief geometry, globally evaluated ECEF normals and optional bare-terrain height grid.
    * @throws PNG/data errors or the original cancellation reason.
    */
   async prepare(request: TerrainRgbPreparationRequest, signal: AbortSignal): Promise<TerrainRgbMesh> {
+    const encoding = request.source.encoding;
+    const encodingKey = getTerrainHeightEncodingKey(encoding);
     const rasters: TerrainRgbRaster[] = [];
     for (const tile of request.tiles) {
       signal.throwIfAborted();
-      let raster = this._ready.get(tile.key);
+      const cacheKey = `${tile.key}|${encodingKey}`;
+      let raster = this._ready.get(cacheKey);
       if (raster !== undefined) {
-        this._ready.delete(tile.key);
-        this._ready.set(tile.key, raster);
+        this._ready.delete(cacheKey);
+        this._ready.set(cacheKey, raster);
       } else {
-        let pending = this._pending.get(tile.key);
+        let pending = this._pending.get(cacheKey);
         if (pending === undefined) {
-          pending = this._decode(tile.key, tile.blob, request.source.tileSize);
-          this._pending.set(tile.key, pending);
+          pending = this._decode(cacheKey, tile.blob, request.source.tileSize, encoding);
+          this._pending.set(cacheKey, pending);
         }
         raster = await pending;
         signal.throwIfAborted();
@@ -53,17 +58,24 @@ export class TerrainRgbMeshLoader {
   /**
    * @private A native decode may finish after channel teardown; it must not restore retired cache ownership.
    */
-  private async _decode(key: string, blob: Blob, size: number): Promise<TerrainRgbPng> {
+  private async _decode(
+    key: string,
+    blob: Blob,
+    size: number,
+    encoding: TerrainHeightEncoding
+  ): Promise<TerrainRgbPng> {
     try {
-      const raster = await decodeTerrainRgbPng(blob, size);
+      const raster = await decodeTerrainRgbPng(blob, size, encoding);
       if (!this._closed) {
-        while (this._bytes + raster.heights.byteLength > 64 * 1024 * 1024) {
+        const entryBytes = raster.heights.byteLength + raster.relativeHeights.byteLength;
+        while (this._bytes + entryBytes > 64 * 1024 * 1024 && this._ready.size > 0) {
           const oldest = this._ready.keys().next().value!;
-          this._bytes -= this._ready.get(oldest)!.heights.byteLength;
+          const evicted = this._ready.get(oldest)!;
+          this._bytes -= evicted.heights.byteLength + evicted.relativeHeights.byteLength;
           this._ready.delete(oldest);
         }
         this._ready.set(key, raster);
-        this._bytes += raster.heights.byteLength;
+        this._bytes += entryBytes;
       }
       return raster;
     } finally {

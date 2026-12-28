@@ -66,9 +66,11 @@ test('NaniteVisibilityState handles provisional -> referenceDepth -> settled TAA
   const state = new NaniteVisibilityState();
   const depth = { width: 2561, height: 1440 } as unknown as SceneDepthSnapshot;
 
-  // Frame 0: unstable prior -> provisional, settles to provisional with revision=1.
+  // Frame 0: unstable prior -> provisional, settles to provisional with pendingRecull=true so fresh Final HZB
+  // triggers one full recull on Frame 1 before entering TAA reuse (anti-freeze P0-1/P0-2 fix).
   state.beginFrame({
     revision: 1,
+    opaqueDepthRevision: 100,
     hasTemporal: true,
     jitterIndex: 0,
     depth,
@@ -82,8 +84,10 @@ test('NaniteVisibilityState handles provisional -> referenceDepth -> settled TAA
   state.settle(true, {
     hasClusterOcclusion: true,
     historyValid: true,
+    finalHzbCaptured: true,
     interactiveClusterView: false,
     revision: 1,
+    opaqueDepthRevision: 100,
     hasTemporal: true,
     depth,
     viewRevision: 10,
@@ -92,10 +96,41 @@ test('NaniteVisibilityState handles provisional -> referenceDepth -> settled TAA
     hasOcclusionCandidates: true,
   });
   assert.equal(state.sample, 'provisional');
+  assert.equal(state.pendingRecull, true);
 
-  // Jitter index 0 matching revision/view -> captureReferenceDepth + reuseVisibility.
+  // Frame 1 (stationary recull): consumes pendingRecull so newly occluded clusters drop out without camera move.
   state.beginFrame({
     revision: 1,
+    opaqueDepthRevision: 100,
+    hasTemporal: true,
+    jitterIndex: 0,
+    depth,
+    viewRevision: 10,
+    projectionRevision: 20,
+  });
+  assert.equal(state.reuseVisibility, false);
+  assert.equal(state.captureReferenceDepth, false);
+  state.settle(true, {
+    hasClusterOcclusion: true,
+    historyValid: true,
+    finalHzbCaptured: true,
+    interactiveClusterView: false,
+    revision: 1,
+    opaqueDepthRevision: 100,
+    hasTemporal: true,
+    depth,
+    viewRevision: 10,
+    projectionRevision: 20,
+    drawsLength: 0,
+    hasOcclusionCandidates: true,
+  });
+  assert.equal(state.pendingRecull, false);
+  assert.equal(state.sample, 'provisional');
+
+  // Frame 2: Jitter index 0 matching revision/view -> captureReferenceDepth + reuseVisibility.
+  state.beginFrame({
+    revision: 1,
+    opaqueDepthRevision: 100,
     hasTemporal: true,
     jitterIndex: 0,
     depth,
@@ -111,8 +146,10 @@ test('NaniteVisibilityState handles provisional -> referenceDepth -> settled TAA
   state.settle(false, {
     hasClusterOcclusion: true,
     historyValid: true,
+    finalHzbCaptured: true,
     interactiveClusterView: false,
     revision: 1,
+    opaqueDepthRevision: 100,
     hasTemporal: true,
     depth,
     viewRevision: 10,
@@ -125,8 +162,10 @@ test('NaniteVisibilityState handles provisional -> referenceDepth -> settled TAA
   state.settle(true, {
     hasClusterOcclusion: true,
     historyValid: true,
+    finalHzbCaptured: true,
     interactiveClusterView: false,
     revision: 1,
+    opaqueDepthRevision: 100,
     hasTemporal: true,
     depth,
     viewRevision: 10,
@@ -139,6 +178,7 @@ test('NaniteVisibilityState handles provisional -> referenceDepth -> settled TAA
   // Jitter index 1 -> resolveReferenceDepth (reuseVisibility false so new HZB is resolved).
   state.beginFrame({
     revision: 1,
+    opaqueDepthRevision: 100,
     hasTemporal: true,
     jitterIndex: 1,
     depth,
@@ -152,8 +192,10 @@ test('NaniteVisibilityState handles provisional -> referenceDepth -> settled TAA
   state.settle(true, {
     hasClusterOcclusion: true,
     historyValid: true,
+    finalHzbCaptured: true,
     interactiveClusterView: false,
     revision: 1,
+    opaqueDepthRevision: 100,
     hasTemporal: true,
     depth,
     viewRevision: 10,
@@ -166,6 +208,7 @@ test('NaniteVisibilityState handles provisional -> referenceDepth -> settled TAA
   // Jitter 2..7 -> settled steady reuse (no captureReferenceDepth).
   state.beginFrame({
     revision: 1,
+    opaqueDepthRevision: 100,
     hasTemporal: true,
     jitterIndex: 2,
     depth,
@@ -177,9 +220,38 @@ test('NaniteVisibilityState handles provisional -> referenceDepth -> settled TAA
   assert.equal(state.reuseVisibility, true);
   assert.equal(state.shouldSkipGlassOcclusion(0), false);
 
+  // External occluder change (opaqueDepthRevision bump) or dynamic motion breaks reuse immediately under stationary camera.
+  state.beginFrame({
+    revision: 1,
+    opaqueDepthRevision: 101,
+    hasTemporal: true,
+    jitterIndex: 3,
+    depth,
+    viewRevision: 10,
+    projectionRevision: 20,
+  });
+  assert.equal(state.reuseVisibility, false);
+  state.settle(true, {
+    hasClusterOcclusion: true,
+    historyValid: true,
+    finalHzbCaptured: true,
+    interactiveClusterView: false,
+    revision: 1,
+    opaqueDepthRevision: 101,
+    hasTemporal: true,
+    depth,
+    viewRevision: 10,
+    projectionRevision: 20,
+    drawsLength: 0,
+    hasOcclusionCandidates: false,
+  });
+  assert.equal(state.pendingRecull, true);
+  assert.equal(state.sample, 'provisional');
+
   // Camera view changes -> drops back to provisional on settle.
   state.beginFrame({
     revision: 1,
+    opaqueDepthRevision: 101,
     hasTemporal: true,
     jitterIndex: 0,
     depth,
@@ -190,8 +262,10 @@ test('NaniteVisibilityState handles provisional -> referenceDepth -> settled TAA
   state.settle(true, {
     hasClusterOcclusion: true,
     historyValid: false,
+    finalHzbCaptured: false,
     interactiveClusterView: true,
     revision: 1,
+    opaqueDepthRevision: 101,
     hasTemporal: true,
     depth,
     viewRevision: 11,

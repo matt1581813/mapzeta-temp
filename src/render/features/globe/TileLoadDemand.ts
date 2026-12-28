@@ -19,6 +19,8 @@ let nextEpoch = 0;
 export class TileLoadDemand<T extends TileContent> {
   readonly members = new Set<QuadtreeTile<T>>();
   suspended = false;
+  /** Retain culled low-priority preloads (used when `preloadSiblings` is enabled). */
+  preserveCulledLow = false;
   departedTiles = 0;
   private readonly _lists: LoadDemandLists<T>;
   private readonly _cancel: (tile: QuadtreeTile<T>, reason: TileDiscardReason) => void;
@@ -64,7 +66,7 @@ export class TileLoadDemand<T extends TileContent> {
     this._mark(lists.rendered, epoch, false);
     this._mark(lists.high, epoch, false);
     this._mark(lists.medium, epoch, false);
-    this._mark(lists.low, epoch, true);
+    this._mark(lists.low, epoch, !this.preserveCulledLow);
     this._mark(lists.heightRequired, epoch, false);
     // A culled preload may still be required as another member's ancestor. Prune only after all five sources are marked.
     let kept = 0;

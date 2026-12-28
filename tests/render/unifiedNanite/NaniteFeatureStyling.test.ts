@@ -1040,15 +1040,15 @@ test('GltfFeatureTransformPass supports transactional settle(false) rollback, >6
 
   const explode1 = { enabled: true, mode: 'radial' as const, progress: 0.5, radius: 50, spin: 0, scale: 1 };
 
-  // Frame 1 encodes reduce (70 init + 280 draws = 350), compute (70 models), vertex (280 draws), then rolls back.
+  // Frame 1 encodes reduce (70 init + 280 draws = 350), compute (70 models), vertex (70 initBounds + 280 draws = 350), then rolls back.
   const changed1 = pass.encode(makeTrackedEncoder(), explode1, [0, 0, 0], [0, 0, 1], 180);
   assert.equal(changed1, true);
   assert.equal(passCounts.get('gltf.featureBoundsReduce'), modelCount * (1 + drawsPerModel));
   assert.equal(passCounts.get('gltf.featureTransformCompute'), modelCount);
-  assert.equal(passCounts.get('gltf.featureVertexTransform'), modelCount * drawsPerModel);
+  assert.equal(passCounts.get('gltf.featureVertexTransform'), modelCount * (1 + drawsPerModel));
   pass.settle(false);
 
-  // Frame 2 after rollback MUST re-run bounds reduction, matrix compute, and vertex transform for all models/draws.
+  // Frame 2 after rollback MUST re-run bounds reduction, matrix compute, and vertex transform + inline draw AABB reduction for all models/draws.
   const changed2 = pass.encode(makeTrackedEncoder(), explode1, [0, 0, 0], [0, 0, 1], 180);
   assert.equal(changed2, true);
   assert.equal(
@@ -1057,8 +1057,12 @@ test('GltfFeatureTransformPass supports transactional settle(false) rollback, >6
     'settle(false) rollback must preserve boundsReduced=false for retry'
   );
   assert.equal(passCounts.get('gltf.featureTransformCompute'), modelCount);
-  assert.equal(passCounts.get('gltf.featureVertexTransform'), modelCount * drawsPerModel);
+  assert.equal(passCounts.get('gltf.featureVertexTransform'), modelCount * (1 + drawsPerModel));
   pass.settle(true);
+  const dynBoundsAfterCommit = pass.getModelDynamicBounds(1);
+  assert.ok(dynBoundsAfterCommit !== undefined, 'committed transformed model must expose dynamic draw bounds');
+  assert.equal(dynBoundsAfterCommit.ready, true);
+  assert.equal(dynBoundsAfterCommit.currBank, 0);
 
   // Frame 3 stationary after commit must do zero work.
   const changed3 = pass.encode(makeTrackedEncoder(), explode1, [0, 0, 0], [0, 0, 1], 180);
@@ -1079,7 +1083,7 @@ test('GltfFeatureTransformPass supports transactional settle(false) rollback, >6
   assert.equal(changed4, true);
   assert.equal(passCounts.get('gltf.featureBoundsReduce'), undefined);
   assert.equal(passCounts.get('gltf.featureTransformCompute'), modelCount);
-  assert.equal(passCounts.get('gltf.featureVertexTransform'), modelCount * drawsPerModel);
+  assert.equal(passCounts.get('gltf.featureVertexTransform'), modelCount * (1 + drawsPerModel));
   assert.equal(bindGroupCreates, 0, 'steady glTF explode animation must reuse cached bind groups');
   pass.settle(true);
 

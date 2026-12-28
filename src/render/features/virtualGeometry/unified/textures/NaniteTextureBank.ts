@@ -596,16 +596,18 @@ export class NaniteTextureBank {
           (!entry.visible || entry.requiredTexels < entry.residentDimension * DEMOTE_HYSTERESIS_FACTOR);
         if (shouldPromote) {
           entry.belowDesiredSinceMs = undefined;
-          const nextDim =
-            entry.ntcMode === 'sample'
-              ? entry.targetMaxDimension
-              : pickNextUpgradeDimension(
-                  entry.residentDimension,
-                  entry.desiredDimension,
-                  entry.targetMaxDimension
-                );
-          if (nextDim > entry.residentDimension) {
-            candidates.push({ entry, priority: entry.requiredTexels, nextDim });
+          if (nowMs >= entry.promotionCooldownUntilMs) {
+            const nextDim =
+              entry.ntcMode === 'sample'
+                ? entry.targetMaxDimension
+                : pickNextUpgradeDimension(
+                    entry.residentDimension,
+                    entry.desiredDimension,
+                    entry.targetMaxDimension
+                  );
+            if (nextDim > entry.residentDimension && nextDim < entry.failedPromotionMinDim) {
+              candidates.push({ entry, priority: entry.requiredTexels, nextDim });
+            }
           }
         } else if (shouldDemote) {
           if (entry.belowDesiredSinceMs === undefined) {
@@ -680,7 +682,7 @@ export class NaniteTextureBank {
       if (isLarge && this._largePromotionsInFlight >= MAX_CONCURRENT_PROMOTIONS_LARGE) {
         continue;
       }
-      void promoteMaterial(this._promoteContext, c.entry, c.nextDim);
+      void promoteMaterial(this._promoteContext, c.entry, c.nextDim, nowMs);
     }
   }
 
@@ -920,6 +922,8 @@ export class NaniteTextureBank {
       entry.hasNormal = true;
       entry.residentDimension = job.nextDim;
       entry.displayDimLog2 = Math.min(prevLog2, Math.log2(Math.max(4, job.nextDim)));
+      entry.promotionFailureCount = 0;
+      entry.promotionCooldownUntilMs = 0;
       entry.loading = false;
       this._promotionCount++;
       this._writeMaterialUniform(entry);
@@ -944,6 +948,8 @@ export class NaniteTextureBank {
           : Math.log2(Math.max(4, entry.residentDimension || job.nextDim));
       entry.residentDimension = job.nextDim;
       entry.displayDimLog2 = Math.min(prevLog2, Math.log2(Math.max(4, job.nextDim)));
+      entry.promotionFailureCount = 0;
+      entry.promotionCooldownUntilMs = 0;
       entry.loading = false;
       this._promotionCount++;
       this._writeMaterialUniform(entry);

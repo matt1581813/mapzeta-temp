@@ -8,6 +8,9 @@ import { encodePositionHighLow } from '../../gpu/coordinates/encodePositionHighL
 import type { TemporalGeometry, TemporalIndexedDraw } from '../temporalReconstruction/TemporalGeometry.js';
 import type { TemporalTileState } from '../temporalReconstruction/TemporalSurfaceState.js';
 import { staticTemporalMaterialPolicy } from '../../../shared/materials/TemporalMaterialPolicy.js';
+import type { TerrainIndexArray } from '../../../shared/terrain/TerrainMeshData.js';
+import { createTerrainWireframeIndices } from '../../../shared/tiling/createTerrainWireframeIndices.js';
+import type { IndexedDraw } from '../../gpu/IndexedDraw.js';
 
 const translationScratch = new Cartesian3();
 export type TileSurfaceKind = 'terrain' | 'fill';
@@ -27,12 +30,24 @@ export class TileSurfacePublication {
   normalWork: Float32Array<ArrayBuffer> | undefined;
   positions: GPUBuffer | undefined;
   private _indices: GPUBuffer | undefined;
+  private _sourceIndices: TerrainIndexArray | undefined;
+  private _sourceSurfaceIndexCount: number | undefined;
+  private _wireframeIndices: GPUBuffer | undefined;
+  private _wireframeIndexCount = 0;
+  private _wireframeCommand: IndexedDraw | undefined;
   private _slot: UniformPageSlot | undefined;
   private _bindings: PreparedDrawBindings | undefined;
+  private _borrowedFrom: TileSurfacePublication | undefined;
   private _ownsUniforms = true;
   private _destroyed = false;
   private _indexCount = 0;
+  private _indexFormat: GPUIndexFormat = 'uint16';
   draw: EllipsoidSurfaceDraw | undefined;
+
+  /** True once `destroy()` has retired this publication's owned GPU resources and bindings. */
+  get isDestroyed(): boolean {
+    return this._destroyed;
+  }
   /**
    * @param owner Actual pending/current extent owner.
    * @param pipeline Prepared matching current surface variant.
@@ -108,7 +123,8 @@ export class TileSurfacePublication {
     private readonly pipeline: GPURenderPipeline,
     private readonly sharedIndices: GPUBuffer,
     private readonly sharedIndexCount: number,
-    readonly kind: TileSurfaceKind
+    readonly kind: TileSurfaceKind,
+    private readonly sharedIndexFormat: GPUIndexFormat = 'uint16'
   ) {}
 
   /**
@@ -121,11 +137,13 @@ export class TileSurfacePublication {
    */
   createGeometry(
     vertices: Float32Array<ArrayBuffer>,
-    indices: Uint16Array<ArrayBuffer> | undefined,
+    indices: TerrainIndexArray | undefined,
     previous: TileSurfacePublication | undefined,
-    normals?: Float32Array<ArrayBuffer>
+    normals?: Float32Array<ArrayBuffer>,
+    surfaceIndexCount?: number
   ): void {
     const positions = (this.positions = this.backend.createBufferResource({
+      label: 'tileSurface.positions',
       size: vertices.byteLength,
       usage: GPUBufferUsage.VERTEX,
       mappedAtCreation: true,
@@ -136,6 +154,7 @@ export class TileSurfacePublication {
       this.normalValues = normals.slice();
       this.normalWork = normals.slice();
       const buffer = (this.normals = this.backend.createBufferResource({
+        label: 'tileSurface.normals',
         size: normals.byteLength,
         usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
         mappedAtCreation: true,
@@ -144,18 +163,30 @@ export class TileSurfacePublication {
       buffer.unmap();
     }
     if (indices !== undefined) {
+      this._sourceIndices = indices;
+      this._sourceSurfaceIndexCount = surfaceIndexCount;
       const buffer = (this._indices = this.backend.createBufferResource({
+        label: 'tileSurface.indices',
         size: Math.ceil(indices.byteLength / 4) * 4,
         usage: GPUBufferUsage.INDEX,
         mappedAtCreation: true,
       }));
-      new Uint16Array(buffer.getMappedRange()).set(indices);
+      if (indices instanceof Uint32Array) {
+        new Uint32Array(buffer.getMappedRange()).set(indices);
+        this._indexFormat = 'uint32';
+      } else {
+        new Uint16Array(buffer.getMappedRange()).set(indices);
+        this._indexFormat = 'uint16';
+      }
       buffer.unmap();
       this._indexCount = indices.length;
     } else {
+      this._sourceIndices = undefined;
+      this._sourceSurfaceIndexCount = undefined;
+      this._indexFormat = this.sharedIndexFormat;
       this._indexCount = this.sharedIndexCount;
     }
-    if (previous === undefined) {
+    if (previous === undefined || previous._destroyed || previous.draw === undefined) {
       this._slot = this.pages.allocate();
     }
   }
@@ -173,10 +204,12 @@ export class TileSurfacePublication {
     let world: Matrix4;
     let mvp: Matrix4;
     let values: EllipsoidSurfaceDraw['values'];
-    if (previous !== undefined) {
+    const canBorrow = previous !== undefined && !previous._destroyed && previous.draw !== undefined;
+    if (canBorrow) {
       this._slot = previous._slot;
       this._bindings = previous._bindings;
       this._ownsUniforms = false;
+      this._borrowedFrom = previous;
       const draw = previous.draw!;
       world = draw.world;
       mvp = draw.mvp;
@@ -184,6 +217,9 @@ export class TileSurfacePublication {
     } else {
       // Prepared writers capture vector identities once. Retain private mutable
       // color storage across config edits and native/fill replacement.
+      this._borrowedFrom = undefined;
+      this._ownsUniforms = true;
+      this._slot ??= this.pages.allocate();
       world = new Matrix4();
       mvp = new Matrix4();
       values = {
@@ -207,8 +243,9 @@ export class TileSurfacePublication {
     }
     // Replacement borrows the complete prepared wrapper as well as its numeric
     // groups. The owner changes its pass profile only at the actual commit.
-    const bindings =
-      previous === undefined ? new SurfacePassBindings(this._bindings!) : previous.draw!.command.bindings;
+    const bindings = canBorrow
+      ? previous.draw!.command.bindings
+      : new SurfacePassBindings(this._bindings!);
     this.draw = {
       world,
       mvp,
@@ -221,11 +258,40 @@ export class TileSurfacePublication {
         positions: this.positions!,
         ...(this.normals === undefined ? {} : { normals: this.normals }),
         indices: this._indices ?? this.sharedIndices,
-        indexFormat: 'uint16',
+        indexFormat: this._indexFormat,
         indexCount: this._indexCount,
       },
     };
     return true;
+  }
+  /**
+   * Ensure borrowed uniform bindings are still live right before atomic commit.
+   * If the replaced publication retired during async preparation, re-prepare fresh owned bindings cleanly.
+   */
+  async ensureValidBindings(
+    current: TileSurfacePublication | undefined,
+    color: readonly number[]
+  ): Promise<{ readonly valid: boolean; readonly rebound: boolean }> {
+    if (this._destroyed) {
+      return { valid: false, rebound: false };
+    }
+    if (this._ownsUniforms) {
+      return { valid: this.draw !== undefined, rebound: false };
+    }
+    if (this._borrowedFrom !== undefined && this._borrowedFrom === current && !current._destroyed) {
+      return { valid: true, rebound: false };
+    }
+    for (const owner of this._temporals.keys()) {
+      this.releaseTemporal(owner);
+    }
+    this._borrowedFrom = undefined;
+    this._bindings = undefined;
+    this._slot = undefined;
+    this.draw = undefined;
+    this._wireframeCommand = undefined;
+    const liveCurrent = current !== undefined && !current._destroyed ? current : undefined;
+    const ok = await this.prepareDraw(liveCurrent, color);
+    return { valid: ok && !this._destroyed, rebound: true };
   }
   /**
    * @param previous Replaced publication.
@@ -239,8 +305,12 @@ export class TileSurfacePublication {
     color: readonly number[]
   ): void {
     if (!this._ownsUniforms) {
-      previous!._ownsUniforms = false;
+      if (previous === undefined || previous !== this._borrowedFrom || previous._destroyed) {
+        throw new Error('Staged tile publication borrowed from a retired publication.');
+      }
+      previous._ownsUniforms = false;
       this._ownsUniforms = true;
+      this._borrowedFrom = undefined;
     }
     const draw = this.draw!;
     translationScratch.x = center[0];
@@ -256,6 +326,67 @@ export class TileSurfacePublication {
     encodePositionHighLow(center[0], center[1], center[2], draw.values.anchorHigh, draw.values.anchorLow);
     draw.viewRevision = -1;
     draw.projectionRevision = -1;
+  }
+  /**
+   * Lazily prepare and return a retained line-list wireframe overlay command sharing this publication's
+   * vertex positions and surface uniforms. Regular tiles reuse the shared globe wireframe index buffer.
+   */
+  getWireframeCommand(
+    pipeline: GPURenderPipeline,
+    sharedWireframeIndices: GPUBuffer,
+    sharedWireframeIndexCount: number,
+    sharedIndexFormat: GPUIndexFormat,
+    temporalColorOnly?: GPURenderPipeline
+  ): IndexedDraw | undefined {
+    const base = this.draw?.command;
+    if (base === undefined || this.positions === undefined) {
+      return undefined;
+    }
+    let indices = sharedWireframeIndices;
+    let indexCount = sharedWireframeIndexCount;
+    let indexFormat = sharedIndexFormat;
+    if (this._sourceIndices !== undefined) {
+      if (this._wireframeIndices === undefined) {
+        const edgeData = createTerrainWireframeIndices(
+          this._sourceIndices,
+          this._sourceSurfaceIndexCount
+        );
+        const buffer = (this._wireframeIndices = this.backend.createBufferResource({
+          label: 'tileSurface.wireframeIndices',
+          size: Math.max(4, Math.ceil(edgeData.byteLength / 4) * 4),
+          usage: GPUBufferUsage.INDEX,
+          mappedAtCreation: true,
+        }));
+        if (edgeData instanceof Uint32Array) {
+          new Uint32Array(buffer.getMappedRange()).set(edgeData);
+        } else {
+          new Uint16Array(buffer.getMappedRange()).set(edgeData);
+        }
+        buffer.unmap();
+        this._wireframeIndexCount = edgeData.length;
+      }
+      indices = this._wireframeIndices;
+      indexCount = this._wireframeIndexCount;
+      indexFormat = this._indexFormat;
+    }
+    if (indexCount === 0) {
+      return undefined;
+    }
+    if (this._wireframeCommand === undefined) {
+      this._wireframeCommand = {
+        pipeline,
+        bindings: base.bindings,
+        positions: this.positions,
+        indices,
+        indexFormat,
+        indexCount,
+        temporalColorOnly,
+      };
+    } else {
+      this._wireframeCommand.pipeline = pipeline;
+      this._wireframeCommand.temporalColorOnly = temporalColorOnly;
+    }
+    return this._wireframeCommand;
   }
   /** Retire owned staged/committed resources once, including cancellation before an async binding returns.
    * @returns No value; borrowed uniforms remain with the current publication.
@@ -277,8 +408,15 @@ export class TileSurfacePublication {
       }
     }
     this._bindings = undefined;
+    this._borrowedFrom = undefined;
     this._slot = undefined;
     this.draw = undefined;
+    this._wireframeCommand = undefined;
+    this._sourceIndices = undefined;
+    if (this._wireframeIndices !== undefined) {
+      this.backend.releaseBufferResource(this._wireframeIndices);
+      this._wireframeIndices = undefined;
+    }
     if (this.positions !== undefined) {
       this.backend.releaseBufferResource(this.positions);
       this.positions = undefined;

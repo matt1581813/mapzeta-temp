@@ -6,6 +6,7 @@ import type { CameraConfiguration } from '../shared/protocol/CameraProtocol.js';
 import { readGlobeOptions } from '../shared/protocol/GlobeProtocol.js';
 import type { GlobeOptions, GlobeConfiguration } from '../shared/protocol/GlobeProtocol.js';
 import { TerrainRgbProvider } from './terrain/TerrainRgbProvider.js';
+import { QuantizedMeshProvider } from './terrain/QuantizedMeshProvider.js';
 import type { CameraControllerPatch } from '../shared/protocol/CameraInputProtocol.js';
 import type { ResourceCacheConfiguration } from '../shared/protocol/SceneCacheProtocol.js';
 import type { EnvironmentOptions } from '../shared/environment/EnvironmentConfiguration.js';
@@ -45,7 +46,7 @@ export interface ViewerOptions {
   /** Default ellipsoid globe with 3D quadtree LOD; false disables it. Viewer readiness does not wait for terrain convergence. */
   readonly globe?: GlobeOptions | false;
   /** Independently created terrain provider loaded at Viewer creation. Omitted retains the ellipsoid; incompatible with globe:false. */
-  readonly terrain?: TerrainRgbProvider;
+  readonly terrain?: TerrainRgbProvider | QuantizedMeshProvider;
   /** Optional persistent encoded-byte partition; omitted means no native cache is opened. Source identities are declared by each cached imagery descriptor. */
   readonly resourceCache?: ResourceCacheConfiguration;
   /** Optional opt-in atmosphere/sky and physical light configuration, owned by the Scene Worker. */
@@ -73,8 +74,12 @@ export function prepareViewerGlobe(
   options: Pick<ViewerOptions, 'globe' | 'terrain'>
 ): GlobeConfiguration | undefined {
   const terrain = options.terrain;
-  if (terrain !== undefined && !(terrain instanceof TerrainRgbProvider)) {
-    throw new TypeError('Viewer terrain must be a TerrainRgbProvider instance.');
+  if (
+    terrain !== undefined &&
+    !(terrain instanceof TerrainRgbProvider) &&
+    !(terrain instanceof QuantizedMeshProvider)
+  ) {
+    throw new TypeError('Viewer terrain must be a TerrainRgbProvider or QuantizedMeshProvider instance.');
   }
   if (options.globe === false) {
     if (terrain !== undefined) {

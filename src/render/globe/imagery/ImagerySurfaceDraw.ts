@@ -50,9 +50,18 @@ import { ImageryMaterialSlots, type ImageryMaterialSlot } from './ImageryMateria
 import { staticTemporalMaterialPolicy } from '../../../shared/materials/TemporalMaterialPolicy.js';
 import {
   ImageryCompositeTargets,
+  type ImageryCompositeFormat,
   type ImageryCompositeTarget,
   type ImageryCompositeTargetStatistics,
 } from './ImageryCompositeTargets.js';
+
+/** Read-only handle to one tile's already-submitted GPU precomposite texture for Terrain Nanite sampling. */
+export interface ReadyTileImageryComposite {
+  readonly texture: GPUTexture;
+  readonly size: number;
+  readonly format: ImageryCompositeFormat;
+  readonly version: number;
+}
 
 const capacity = 256;
 /** Composite key shared by the raw presentation and raw-FP16 contracts;gamma and linear colors key by their own token. */
@@ -228,6 +237,7 @@ interface Composite {
   error: unknown;
   requestedAt: number;
   queuedAt: number;
+  version: number;
   closed: boolean;
 }
 /** Lazily prepared composite raster/display programs, shared by all tiles and retired with the owner. */
@@ -318,6 +328,7 @@ export class ImagerySurfaceDraw {
   private _compositeProgram: CompositeProgram | undefined;
   private _compositeQueue: Composite[] = [];
   private _compositeFlush: Promise<void> | undefined;
+  private _compositeRevision = 0;
   /** Cold diagnostics of tile precomposition (count,VRAM,submissions,fallbacks,latency). */
   readonly compositeStatistics: ImageryCompositeStatistics = {
     tiles: 0,
@@ -722,6 +733,7 @@ export class ImagerySurfaceDraw {
           coordinates[vertex * 3 + 2] = t === undefined ? vertices[vertex * 5 + 4]! : t[vertex]!;
         }
         state.coordinates = this._backend.createBufferResource({
+          label: 'imagerySurface.coordinates',
           size: coordinates.byteLength,
           usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
         });
@@ -836,6 +848,31 @@ export class ImagerySurfaceDraw {
         this._recomposite(composite);
       }
     }
+  }
+  /**
+   * @param prepared Actual published tile receipt.
+   * @returns Read-only handle to the tile's active precomposited texture when submitted and ready, or undefined.
+   */
+  getTileComposite(prepared: PreparedImagerySurface): ReadyTileImageryComposite | undefined {
+    const state = this._states.get(prepared);
+    if (state === undefined || state.closed || !state.published) {
+      return undefined;
+    }
+    const composite = state.composites.get(_compositeKey(this._color));
+    if (
+      composite === undefined ||
+      composite.closed ||
+      composite.command === undefined ||
+      composite.version === 0
+    ) {
+      return undefined;
+    }
+    return {
+      texture: composite.target.texture,
+      size: composite.target.size,
+      format: composite.target.format,
+      version: composite.version,
+    };
   }
   /**
    * @param prepared Actual owned stage result.
@@ -1983,6 +2020,7 @@ export class ImagerySurfaceDraw {
         error: undefined,
         requestedAt,
         queuedAt: requestedAt,
+        version: 0,
         closed: false,
       };
       state.composites.set(key, composite);
@@ -2187,6 +2225,7 @@ export class ImagerySurfaceDraw {
     }
     pass.end();
     this._mipmaps.encode(target.mips, encoder);
+    composite.version = ++this._compositeRevision;
   }
   /**
    * @private Retire one family's composite;pending work observes closed. The original batches stay owned by their variant.
@@ -2209,7 +2248,10 @@ export class ImagerySurfaceDraw {
    * @private Retire every family's composite of this tile,including preparations still in flight.
    */
   private _releaseComposites(state: State): void {
-    for (const key of state.compositing.keys()) {
+    for (const key of Array.from(state.compositing.keys())) {
+      this._releaseComposite(state, key);
+    }
+    for (const key of Array.from(state.composites.keys())) {
       this._releaseComposite(state, key);
     }
   }

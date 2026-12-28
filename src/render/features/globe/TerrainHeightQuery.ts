@@ -2,6 +2,10 @@
 import { Cartesian3, Cartographic, Ellipsoid, Math as CesiumMath, Ray, Rectangle } from '@cesium/core';
 import { intersectTerrainMesh } from '../../../shared/terrain/intersectTerrainMesh.js';
 import type { TerrainMeshData } from '../../../shared/terrain/TerrainMeshData.js';
+import {
+  evaluateTerrainModifiersCpu,
+  type PreparedTerrainSurfaceModifiers,
+} from '../../../shared/terrain/TerrainSurfaceModifiers.js';
 import type { QuadtreeTile, TileContent } from './QuadtreeTile.js';
 
 /** A published mesh can remain queryable in the tile cache after leaving the current draw set. */
@@ -30,9 +34,15 @@ export class TerrainHeightQuery<T extends TerrainHeightContent> {
   /**
    * @internal
    * @param position Admitted geographic point; its input height is ignored, as in Globe.getHeight.
-   * @returns Real triangle height from the deepest existing published mesh, or undefined for missing terrain/a miss.
+   * @param modifiers Optional active exaggeration/modification stack; clipped cutouts return `undefined`.
+   * @param physicalOnly When `true`, returns modified unexaggerated physical height `h_mod` (for fluid/physics).
+   * @returns Real triangle height from the deepest existing published mesh, or undefined for missing terrain/a miss/cutout.
    */
-  getHeight(position: Readonly<Cartographic>): number | undefined {
+  getHeight(
+    position: Readonly<Cartographic>,
+    modifiers?: PreparedTerrainSurfaceModifiers,
+    physicalOnly = false
+  ): number | undefined {
     let tile: QuadtreeTile<T> | undefined;
     for (const root of this.roots) {
       if (Rectangle.contains(root.rectangle, position)) {
@@ -64,10 +74,11 @@ export class TerrainHeightQuery<T extends TerrainHeightContent> {
       this._surface
     );
     ellipsoid.geodeticSurfaceNormal(surface, ray.direction);
+    // Start strictly below deepest bathymetric/excavated mesh elevations so deep trenches never miss.
+    const requiredDepth = Math.abs(Math.min(mesh.minimumHeight, -12000)) + 500;
     if (this._rotational) {
-      if (ellipsoid.getSurfaceNormalIntersectionWithZAxis(surface, 11500, ray.origin) === undefined) {
-        const depth = Math.abs(Math.min(mesh.minimumHeight, -11500)) + 1;
-        Cartesian3.multiplyByScalar(ray.direction, depth, this._intersection);
+      if (ellipsoid.getSurfaceNormalIntersectionWithZAxis(surface, requiredDepth, ray.origin) === undefined) {
+        Cartesian3.multiplyByScalar(ray.direction, requiredDepth, this._intersection);
         Cartesian3.subtract(surface, this._intersection, ray.origin);
       }
     } else {
@@ -85,6 +96,14 @@ export class TerrainHeightQuery<T extends TerrainHeightContent> {
       return undefined;
     }
     Ray.getPoint(ray, distance, this._intersection);
-    return ellipsoid.cartesianToCartographic(this._intersection, this._cartographic)!.height;
+    const rawHeight = ellipsoid.cartesianToCartographic(this._intersection, this._cartographic)!.height;
+    if (modifiers === undefined) {
+      return rawHeight;
+    }
+    const evalRes = evaluateTerrainModifiersCpu(position.longitude, position.latitude, rawHeight, modifiers);
+    if (evalRes.clipped) {
+      return undefined;
+    }
+    return physicalOnly ? evalRes.modifiedHeight : evalRes.effectiveHeight;
   }
 }

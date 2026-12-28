@@ -1,6 +1,91 @@
-export type { TerrainRgbOptions, TerrainRgbConfiguration } from './shared/terrain/TerrainRgb.js';
+export type {
+  TerrainRgbOptions,
+  TerrainRgbConfiguration,
+  TerrainCacheOptions,
+  TerrainCacheConfiguration,
+} from './shared/terrain/TerrainRgb.js';
+export {
+  MAPBOX_TERRAIN_RGB_ENCODING,
+  TERRARIUM_TERRAIN_RGB_ENCODING,
+  MILLIMETER_TERRAIN_RGB_ENCODING,
+} from './shared/terrain/TerrainHeightEncoding.js';
+export type {
+  TerrainHeightEncodingKind,
+  TerrainRgb24EncodingOptions,
+  TerrainRgba32EncodingOptions,
+  TerrainFloat32EncodingOptions,
+  TerrainHeightEncodingOptions,
+  TerrainHeightEncoding,
+} from './shared/terrain/TerrainHeightEncoding.js';
+export type {
+  GlobalHeightfieldDescriptor,
+  TerrainHeightGridData,
+  BareTerrainHeightfieldStatistics,
+} from './shared/heightfield/HeightfieldContract.js';
 export { TerrainRgbProvider } from './main/terrain/TerrainRgbProvider.js';
 export type { TerrainRgbProviderOptions } from './main/terrain/TerrainRgbProvider.js';
+export { QuantizedMeshProvider } from './main/terrain/QuantizedMeshProvider.js';
+export type {
+  QuantizedMeshProviderOptions,
+  CesiumIonTerrainOptions,
+  CesiumIonAttribution,
+} from './main/terrain/QuantizedMeshProvider.js';
+export {
+  EngineeringTerrainPatch,
+  addEngineeringTerrainPatch,
+  computeEngineeringTerrainMatrix,
+} from './main/terrain/EngineeringTerrainPatch.js';
+export type {
+  EngineeringTerrainOrigin,
+  EngineeringTerrainPatchOptions,
+} from './main/terrain/EngineeringTerrainPatch.js';
+export {
+  compileEngineeringTinToMzn,
+  parseObjToEngineeringTin,
+  parseLandXmlToEngineeringTin,
+} from './shared/terrain/buildEngineeringTinMzn.js';
+export type {
+  EngineeringTinInput,
+  CompiledEngineeringTinMzn,
+  ParsedLandXmlTin,
+} from './shared/terrain/buildEngineeringTinMzn.js';
+export type {
+  QuantizedMeshOptions,
+  QuantizedMeshConfiguration,
+  QuantizedMeshLayerMetadata,
+  QuantizedMeshTileMetadata,
+  TerrainSourceConfiguration,
+} from './shared/terrain/QuantizedMesh.js';
+export type { TerrainNormalMode } from './shared/terrain/TerrainMeshData.js';
+export type {
+  TerrainNaniteOptions,
+  TerrainNaniteConfiguration,
+  TerrainNaniteDebugMode,
+  TerrainNaniteTinMode,
+  TerrainNaniteActiveMode,
+  TerrainNaniteStatistics,
+} from './shared/terrain/TerrainNaniteContract.js';
+export {
+  DEFAULT_VERTICAL_EXAGGERATION,
+  DEFAULT_VERTICAL_EXAGGERATION_RELATIVE_HEIGHT,
+  DEFAULT_TERRAIN_MODIFICATIONS_CONFIGURATION,
+  DEFAULT_TERRAIN_UNDERWATER_CONFIGURATION,
+  applyVerticalExaggeration,
+  exaggerateHeightRange,
+} from './shared/terrain/TerrainSurfaceModifiers.js';
+export type {
+  TerrainModificationKind,
+  TerrainExcavateMode,
+  TerrainHeightStampMode,
+  TerrainModificationRegion,
+  TerrainHeightStamp,
+  TerrainModificationsOptions,
+  TerrainModificationsConfiguration,
+  TerrainUnderwaterOptions,
+  TerrainUnderwaterConfiguration,
+} from './shared/terrain/TerrainSurfaceModifiers.js';
+export { TileAvailability } from './shared/terrain/TileAvailability.js';
+export type { TileAvailabilityRange } from './shared/terrain/TileAvailability.js';
 export { GeographicTilingScheme } from './shared/tiling/GeographicTilingScheme.js';
 export { WebMercatorTilingScheme } from './shared/tiling/WebMercatorTilingScheme.js';
 export type { TilingScheme } from './shared/tiling/TilingScheme.js';

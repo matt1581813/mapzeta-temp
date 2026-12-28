@@ -20,6 +20,7 @@ import type {
   ImagerySurfaceImage,
   PreparedImagerySurface,
   PreparedImageryColor,
+  ReadyTileImageryComposite,
 } from '../../globe/imagery/ImagerySurfaceDraw.js';
 import type { SurfaceColorFormat } from '../../pipeline/contracts/SurfaceColor.js';
 import type { GlobeLightingUniforms } from '../environment/lighting/GlobeLightingUniforms.js';
@@ -94,6 +95,7 @@ class TileSelection implements ImageryImageObserver {
   occludedPrefix = 0;
   publication: TileSurfacePublication | undefined;
   current: PreparedImagerySurface | undefined;
+  staging: PreparedImagerySurface | undefined;
   currentImages: ImageryTextureLease[] = [];
   currentCoverage = false;
   currentFinal = false;
@@ -257,6 +259,21 @@ export class ImageryLayerCollection {
   temporalComposition(data: EllipsoidSurfaceTile): object | undefined {
     const current = this._tiles.get(data)?.current;
     return current === undefined ? undefined : this._program!.temporalIdentity(current);
+  }
+  /** Whether any ready imagery layer is currently visible in the active selection epoch. */
+  get hasVisibleLayers(): boolean {
+    return this._visible.length > 0;
+  }
+  /**
+   * @param data Actual rendered tile.
+   * @returns Ready precomposited tile imagery handle for GPU Terrain Nanite sampling, or undefined.
+   */
+  getTileComposite(data: EllipsoidSurfaceTile): ReadyTileImageryComposite | undefined {
+    if (this._visible.length === 0 || this._program === undefined) {
+      return undefined;
+    }
+    const current = this._tiles.get(data)?.current;
+    return current === undefined ? undefined : this._program.getTileComposite(current);
   }
   /**
    * @param id Main-owned identity.
@@ -504,6 +521,7 @@ export class ImageryLayerCollection {
       state.coverageDirty = true;
     }
     if (state.publication !== data.publication) {
+      this._releaseStaging(state);
       this._releaseCurrent(state);
       state.publication = data.publication;
       state.operation?.cancel();
@@ -567,6 +585,7 @@ export class ImageryLayerCollection {
     state.work.mappings = undefined;
     state.work.phase = undefined;
     state.operation?.cancel();
+    this._releaseStaging(state);
     this._releaseCurrent(state);
     this._releaseAssociations(state);
     this._tiles.delete(data);
@@ -1283,6 +1302,7 @@ export class ImageryLayerCollection {
                   geometryToken: publication.identity,
                 },
               });
+              state.staging = prepared;
             },
           });
           state.operation = operation;
@@ -1293,6 +1313,9 @@ export class ImageryLayerCollection {
           break;
         } catch (error) {
           if (prepared !== undefined) {
+            if (state.staging === prepared) {
+              state.staging = undefined;
+            }
             this._program!.release(prepared);
             prepared = undefined;
           }
@@ -1307,6 +1330,9 @@ export class ImageryLayerCollection {
       }
       for (const layer of this._visible) {
         this._program!.setAlpha(prepared!, layer.id, layer.configuration.alpha);
+      }
+      if (state.staging === prepared) {
+        state.staging = undefined;
       }
       this._releaseCurrent(state);
       state.current = prepared;
@@ -1329,6 +1355,9 @@ export class ImageryLayerCollection {
     } finally {
       if (!committed) {
         if (prepared !== undefined) {
+          if (state.staging === prepared) {
+            state.staging = undefined;
+          }
           this._program!.release(prepared);
         }
         for (const lease of leases) {
@@ -1386,6 +1415,13 @@ export class ImageryLayerCollection {
         association.lease = undefined;
         state.dirty = true;
       }
+    }
+  }
+  private _releaseStaging(state: TileSelection): void {
+    if (state.staging !== undefined) {
+      const staged = state.staging;
+      state.staging = undefined;
+      this._program!.release(staged);
     }
   }
   /**

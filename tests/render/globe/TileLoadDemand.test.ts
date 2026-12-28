@@ -95,6 +95,19 @@ it('preserves all five original demand sources and prunes only optional culled p
   assert.deepEqual(f.lists.low, [neededParent, f.otherRoot]);
   f.demand.destroy();
 });
+it('retains culled low-priority sibling preloads when preserveCulledLow is enabled', () => {
+  const f = fixture();
+  f.demand.preserveCulledLow = true;
+  const rendered = f.root.northwestChild;
+  const sibling = f.root.northeastChild;
+  sibling.lastSelection = TileSelection.CULLED;
+  f.lists.rendered.push(rendered);
+  f.lists.low.push(sibling);
+  f.demand.update();
+  assert.equal(f.demand.discardReason(sibling), undefined);
+  assert.deepEqual(f.lists.low, [sibling]);
+  f.demand.destroy();
+});
 it('publishes every departure before any cancellation callback can consult demand', () => {
   const f = fixture();
   const west = f.root.northwestChild;

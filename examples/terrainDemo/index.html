@@ -1,0 +1,2304 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MapZeta 地形系统测试台（Terrain Nanite · Quantized-Mesh 1.0 · Terrain-RGB）</title>
+  <link rel="icon" href="data:," />
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #080d17;
+      color: #e6edf7;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+      font-size: 13px;
+    }
+    #stage {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+    }
+    #panel {
+      position: fixed;
+      top: 12px;
+      left: 12px;
+      width: 320px;
+      max-height: calc(100vh - 24px);
+      overflow-y: auto;
+      background: rgba(10, 15, 26, 0.88);
+      border: 1px solid rgba(110, 160, 220, 0.28);
+      border-radius: 8px;
+      padding: 12px 14px;
+      backdrop-filter: blur(8px);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+      z-index: 10;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+    }
+    .header h1 {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+      color: #7ee8c9;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: rgba(41, 234, 188, 0.14);
+      color: #7ee8c9;
+      border: 1px solid rgba(41, 234, 188, 0.35);
+    }
+    .section {
+      margin-bottom: 10px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .section:last-child {
+      margin-bottom: 0;
+      padding-bottom: 0;
+      border-bottom: none;
+    }
+    .section-title {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: #8fa6c2;
+      margin-bottom: 6px;
+      font-weight: 600;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .row:last-child { margin-bottom: 0; }
+    label {
+      color: #cfe0f5;
+      white-space: nowrap;
+    }
+    select, input[type="range"] {
+      flex: 1;
+      min-width: 0;
+    }
+    select {
+      background: #111b2e;
+      color: #e6edf7;
+      border: 1px solid rgba(110, 160, 220, 0.35);
+      border-radius: 4px;
+      padding: 4px 6px;
+      font-size: 12px;
+    }
+    input[type="checkbox"] {
+      width: 15px;
+      height: 15px;
+      accent-color: #29eabc;
+      cursor: pointer;
+    }
+    .check-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 3px 0;
+      cursor: pointer;
+    }
+    .preset-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+    }
+    button {
+      background: #152238;
+      color: #dce9f9;
+      border: 1px solid rgba(110, 160, 220, 0.35);
+      border-radius: 5px;
+      padding: 5px 8px;
+      font-size: 12px;
+      cursor: pointer;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    button:hover {
+      background: #1d3152;
+      border-color: #29eabc;
+    }
+    button.active {
+      background: rgba(41, 234, 188, 0.18);
+      border-color: #29eabc;
+      color: #9bf5dc;
+    }
+    .mono {
+      font-family: "Cascadia Mono", Consolas, monospace;
+      font-size: 11.5px;
+      color: #b7d0ea;
+    }
+    .stats-grid {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 3px 10px;
+      font-size: 11.5px;
+    }
+    .stats-grid .k { color: #8fa6c2; }
+    .stats-grid .v {
+      font-family: "Cascadia Mono", Consolas, monospace;
+      color: #eaf3ff;
+      text-align: right;
+    }
+    #statusBar {
+      margin-top: 6px;
+      padding: 5px 8px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.05);
+      font-size: 11.5px;
+      color: #9fc2e6;
+      word-break: break-word;
+    }
+    #statusBar.err {
+      background: rgba(235, 77, 75, 0.2);
+      color: #ffb8b8;
+      border: 1px solid rgba(235, 77, 75, 0.5);
+    }
+    .val-tag {
+      min-width: 38px;
+      text-align: right;
+      font-family: "Cascadia Mono", Consolas, monospace;
+      color: #7ee8c9;
+      font-size: 12px;
+    }
+    .hint {
+      margin-top: 6px;
+      font-size: 11px;
+      color: #7d96b3;
+      line-height: 1.45;
+    }
+    #occMonitor {
+      position: fixed;
+      top: 12px;
+      right: 12px;
+      width: 326px;
+      max-height: calc(100vh - 24px);
+      overflow-y: auto;
+      background: rgba(10, 15, 26, 0.90);
+      border: 1px solid rgba(110, 160, 220, 0.32);
+      border-radius: 8px;
+      padding: 12px 14px;
+      backdrop-filter: blur(8px);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
+      z-index: 11;
+    }
+    #occMonitor.collapsed .occ-body {
+      display: none;
+    }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+    .kpi-card {
+      background: rgba(255, 255, 255, 0.045);
+      border: 1px solid rgba(110, 160, 220, 0.18);
+      border-radius: 6px;
+      padding: 6px 8px;
+    }
+    .kpi-label {
+      font-size: 10.5px;
+      color: #8fa6c2;
+      margin-bottom: 2px;
+    }
+    .kpi-val {
+      font-family: "Cascadia Mono", Consolas, monospace;
+      font-size: 16px;
+      font-weight: 600;
+      color: #7ee8c9;
+    }
+    .kpi-delta {
+      font-family: "Cascadia Mono", Consolas, monospace;
+      font-size: 10.5px;
+      color: #9fc2e6;
+      margin-top: 1px;
+    }
+    .kpi-delta.good { color: #54f0b5; }
+    .kpi-delta.warn { color: #ffbe76; }
+    .occ-bar-wrap {
+      height: 7px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+      margin: 4px 0 8px 0;
+    }
+    .occ-bar-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #29eabc, #38bdf8);
+      transition: width 0.15s ease-out;
+    }
+    .btn-row {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+      margin-top: 6px;
+    }
+    .val-tag-wide {
+      min-width: 54px;
+      text-align: right;
+      font-family: "Cascadia Mono", Consolas, monospace;
+      color: #7ee8c9;
+      font-size: 11.5px;
+    }
+  </style>
+</head>
+<body>
+  <div id="stage"></div>
+
+  <div id="panel">
+    <div class="header">
+      <h1>MapZeta 地形测试台</h1>
+      <span class="badge" id="fpsBadge">-- FPS</span>
+    </div>
+
+    <div class="section">
+      <div class="section-title">数据源与网格分辨率（切换后重建）</div>
+      <div class="row">
+        <label for="sourceSelect">地形源</label>
+        <select id="sourceSelect">
+          <option value="cesiumIon">Cesium World Terrain（Cesium ion · 真不规则 TIN）</option>
+          <option value="cesiumIonBathymetry">Cesium World Bathymetry（Cesium ion · 全球海底 TIN · 2426648）</option>
+          <option value="reearth" selected>Re:Earth 全球（Quantized-Mesh 1.0 · L14 免 Token）</option>
+          <option value="swisstopo">Swisstopo 3D 瑞士（Quantized-Mesh 1.0 · L18）</option>
+          <option value="pdok">荷兰 PDOK AHN4（0.5m 激光雷达规则格网 TIN · L15）</option>
+          <option value="corsica">Corsica 5m 科西嘉（Quantized-Mesh 1.0 · 静态可用树）</option>
+          <option value="customQm">自定义 Quantized-Mesh URL（火星科技/自建）</option>
+          <option value="aws">AWS 全球 Terrarium（3.9 mm）</option>
+          <option value="maplibre">MapLibre 阿尔卑斯（0.1 m）</option>
+          <option value="ellipsoid">纯椭球体（无 DEM）</option>
+        </select>
+      </div>
+      <div class="row" id="cesiumIonRow" style="display:none;">
+        <input
+          type="password"
+          id="cesiumIonToken"
+          placeholder="输入 Cesium ion Access Token（自动保存在本地浏览器）"
+          style="flex:1;background:#111b2e;color:#e6edf7;border:1px solid rgba(110,160,220,0.35);border-radius:4px;padding:4px 6px;font-size:11.5px;"
+        />
+        <button id="applyIonTokenBtn" style="padding:4px 8px;">连接</button>
+      </div>
+      <div class="row" id="customQmRow" style="display:none;">
+        <input
+          type="text"
+          id="customQmUrl"
+          placeholder="输入带 layer.json 的目录 URL（可带 ?key=...）"
+          style="flex:1;background:#111b2e;color:#e6edf7;border:1px solid rgba(110,160,220,0.35);border-radius:4px;padding:4px 6px;font-size:11.5px;"
+        />
+        <button id="applyCustomQmBtn" style="padding:4px 8px;">加载</button>
+      </div>
+      <div class="row">
+        <label for="gridSelect">网格密度</label>
+        <select id="gridSelect">
+          <option value="17">17×17（uint16 · 512 三角）</option>
+          <option value="33">33×33（uint16 · 2,048 三角）</option>
+          <option value="65" selected>65×65（uint16 · 8,192 三角）</option>
+          <option value="129">129×129（uint16 · 32,768 三角）</option>
+          <option value="257">257×257（uint32 · 131,072 三角）</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="normalModeSelect">法线模式</label>
+        <select id="normalModeSelect">
+          <option value="auto" selected>自动（优先内置 oct 法线）</option>
+          <option value="computed">强制重算（几何平滑 / 差分法线）</option>
+          <option value="none">不生成法线（省显存与 CPU）</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-title">Terrain Nanite（路线 B 原生 TIN · 路线 C 高度场）</div>
+      <label class="check-row">
+        <span>启用 Terrain Nanite（GPU Indirect）</span>
+        <input type="checkbox" id="naniteCheck" checked />
+      </label>
+      <label class="check-row">
+        <span>HZB 遮挡剔除（Two-Pass 零闪烁）</span>
+        <input type="checkbox" id="naniteHzbCheck" checked />
+      </label>
+      <div class="row" style="margin-top:4px;">
+        <label for="naniteTinModeSelect">TIN 模式</label>
+        <select id="naniteTinModeSelect">
+          <option value="auto" selected>自动（QM 走路线B原生TIN / RGB 走高度场）</option>
+          <option value="nativeTin">路线B：原生不规则 TIN 分簇（零光栅化）</option>
+          <option value="heightfield">路线C：高度图集 GPU 连续细分</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="naniteDebugSelect">调试视图</label>
+        <select id="naniteDebugSelect">
+          <option value="shaded" selected>物理着色（逐像素高度图法线）</option>
+          <option value="clusters">簇着色（Nanite Clusters）</option>
+          <option value="lod">细分深度热力图（LOD 0..5）</option>
+          <option value="triangles">微三角形着色（Triangles）</option>
+          <option value="normals">世界法线（Normals）</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="nanitePatchSelect">簇网格</label>
+        <select id="nanitePatchSelect">
+          <option value="9" selected>9×9（128 表面三角/簇 · UE5 默认）</option>
+          <option value="17">17×17（512 表面三角/簇）</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="naniteEdgeRange">目标边长</label>
+        <input type="range" id="naniteEdgeRange" min="1" max="12" step="0.5" value="4" />
+        <span class="val-tag" id="naniteEdgeVal">4.0 px</span>
+      </div>
+      <div class="row">
+        <label for="naniteDepthRange">细分深度</label>
+        <input type="range" id="naniteDepthRange" min="0" max="5" step="1" value="4" />
+        <span class="val-tag" id="naniteDepthVal">4</span>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-title">实时渲染与三角网调试（热切换）</div>
+      <label class="check-row">
+        <span>绘制三角网（Wireframe）</span>
+        <input type="checkbox" id="wireframeCheck" />
+      </label>
+      <label class="check-row">
+        <span>物理光照（太阳斜射）</span>
+        <input type="checkbox" id="lightingCheck" checked />
+      </label>
+      <label class="check-row">
+        <span>TAA 抗锯齿</span>
+        <input type="checkbox" id="taaCheck" />
+      </label>
+      <label class="check-row">
+        <span>叠加在线卫星影像（Esri）</span>
+        <input type="checkbox" id="imageryCheck" />
+      </label>
+      <label class="check-row">
+        <span>叠加路线 A 工程拱坝 TIN（MZN Nanite）</span>
+        <input type="checkbox" id="engineeringTinCheck" />
+      </label>
+      <div class="row" style="margin-top:2px;">
+        <button id="flyArchDamBtn" style="flex:1;">一键切至叠加工程拱坝（自动加载并聚焦）</button>
+      </div>
+      <label class="check-row">
+        <span>预加载父级（preloadAncestors）</span>
+        <input type="checkbox" id="preloadAncestorsCheck" checked />
+      </label>
+      <label class="check-row">
+        <span>预加载邻边（preloadSiblings）</span>
+        <input type="checkbox" id="preloadSiblingsCheck" />
+      </label>
+      <div class="row" style="margin-top:6px;">
+        <label for="sseRange">SSE 阈值</label>
+        <input type="range" id="sseRange" min="1" max="16" step="0.5" value="4" />
+        <span class="val-tag" id="sseVal">4.0</span>
+      </div>
+      <div class="row">
+        <label for="descLimitRange">子级上限</label>
+        <input type="range" id="descLimitRange" min="8" max="256" step="4" value="128" />
+        <span class="val-tag" id="descLimitVal">128</span>
+      </div>
+      <div class="row">
+        <label for="sunAzRange">太阳方位</label>
+        <input type="range" id="sunAzRange" min="0" max="360" step="5" value="215" />
+        <span class="val-tag" id="sunAzVal">215°</span>
+      </div>
+      <div class="row">
+        <label for="sunElRange">太阳高度</label>
+        <input type="range" id="sunElRange" min="5" max="80" step="2" value="34" />
+        <span class="val-tag" id="sunElVal">34°</span>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-title">地形夸张 · 动态裁剪/挖洞/压平 · 水下地形</div>
+      <div class="row">
+        <label for="exagRange">垂直夸张</label>
+        <input type="range" id="exagRange" min="0.2" max="10" step="0.1" value="1" />
+        <span class="val-tag" id="exagVal">1.0×</span>
+      </div>
+      <div class="row">
+        <label for="exagRelRange">夸张基准</label>
+        <input type="range" id="exagRelRange" min="-4000" max="4000" step="100" value="0" />
+        <span class="val-tag" id="exagRelVal">0 m</span>
+      </div>
+      <div class="row">
+        <label for="modDemoSelect">动态修改</label>
+        <select id="modDemoSelect">
+          <option value="none" selected>无（原始地形）</option>
+          <option value="clip">多边形穿地挖洞（Clip）</option>
+          <option value="inverseClip">反向孤岛裁剪（Inverse Clip）</option>
+          <option value="flatten">场地压平 + 边坡（Flatten）</option>
+          <option value="excavate">基坑开挖 + 岩壁染色（Excavate）</option>
+          <option value="multiLod">跨 LOD 复合（走廊压平+基坑+挖洞+栅格贴片）</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="modBlendRange">放坡宽度</label>
+        <input type="range" id="modBlendRange" min="0" max="600" step="20" value="160" />
+        <span class="val-tag" id="modBlendVal">160 m</span>
+      </div>
+      <label class="check-row" style="margin-top:4px;">
+        <span>水下海底地形着色（纯海底版）</span>
+        <input type="checkbox" id="underwaterCheck" />
+      </label>
+      <label class="check-row">
+        <span>海洋测深分级色谱（Bathymetric Ramp）</span>
+        <input type="checkbox" id="bathymetricRampCheck" />
+      </label>
+      <div class="row">
+        <label for="seaLevelRange">参考水位</label>
+        <input type="range" id="seaLevelRange" min="-4000" max="2000" step="50" value="0" />
+        <span class="val-tag" id="seaLevelVal">0 m</span>
+      </div>
+      <div class="row">
+        <label for="contourRange">等深线距</label>
+        <input type="range" id="contourRange" min="0" max="1000" step="10" value="0" />
+        <span class="val-tag" id="contourVal">关</span>
+      </div>
+      <div class="row" style="margin-top:2px;">
+        <button id="diveUnderwaterBtn" style="flex:1;">下潜至水下视角（测试水下雾与海底可见）</button>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-title">快捷地形视角</div>
+      <div class="preset-grid">
+        <button data-preset="everest" class="active">珠穆朗玛峰（全球）</button>
+        <button data-preset="fuji">日本富士山（全球）</button>
+        <button data-preset="grandCanyon">美国大峡谷（全球）</button>
+        <button data-preset="grandCanyonClose">大峡谷近景（真不规则 TIN）</button>
+        <button data-preset="marianaTrench">马里亚纳海沟（-10.9km · L9）</button>
+        <button data-preset="hawaiiSeamount">夏威夷海底火山（多波束 · L14）</button>
+        <button data-preset="greatBarrierReef">澳洲大堡礁（30m 多波束 · L13）</button>
+        <button data-preset="montereyCanyon">蒙特雷海底峡谷（陆海一体 · L11）</button>
+        <button data-preset="oahuCoast">夏威夷恐龙湾（陆海一体 · L16）</button>
+        <button data-preset="goldenGate">旧金山金门海峡（陆海一体 · L16）</button>
+        <button data-preset="alps">阿尔卑斯 · 因斯布鲁克</button>
+        <button data-preset="matterhorn">马特洪峰（瑞士 L18）</button>
+        <button data-preset="jungfrau">瑞士少女峰（瑞士 L18）</button>
+        <button data-preset="corsica">科西嘉山脉（5m）</button>
+        <button data-preset="pdokQuarry">荷兰 ENCI 矿坑（AHN4 0.5m TIN）</button>
+        <button data-preset="landxmlQuarry" style="grid-column: span 2;">LandXML 1.2 矿坑 TIN → 路线 A MZN（实测数据）</button>
+        <button data-preset="archDam" style="grid-column: span 2;">工程拱坝悬挑 TIN · 马特洪峰（路线 A + B 同屏）</button>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-title">实时状态监控</div>
+      <div class="stats-grid">
+        <span class="k">编码精度</span><span class="v" id="stEncoding">-</span>
+        <span class="k">网格 / 索引</span><span class="v" id="stTopology">-</span>
+        <span class="k">渲染 / 缓存瓦片</span><span class="v" id="stTiles">-</span>
+        <span class="k">最高渲染级 / 加载中</span><span class="v" id="stLevel">-</span>
+        <span class="k">相机经纬高</span><span class="v" id="stCam">-</span>
+        <span class="k">GPU 缓冲 / 纹理</span><span class="v" id="stGpu">-</span>
+        <span class="k">Nanite 簇（可见/剔除）</span><span class="v" id="stNaniteClusters">-</span>
+        <span class="k">Nanite 三角 / 深度 / 图集</span><span class="v" id="stNaniteDetail">-</span>
+        <span class="k">持久化缓存</span><span class="v" id="stCache">-</span>
+      </div>
+      <div class="row" style="margin-top:6px;">
+        <button id="clearCacheBtn" style="flex:1;">清空磁盘缓存（ResourceCache）</button>
+      </div>
+      <div id="statusBar">初始化中...</div>
+      <div class="hint">
+        操作：左键拖拽平移 · 右键/滚轮缩放 · 中键或 Ctrl+左键旋转俯仰
+      </div>
+    </div>
+  </div>
+
+  <div id="occMonitor">
+    <div class="header" style="margin-bottom:8px;">
+      <h1>遮挡剔除实时监控</h1>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <span class="badge" id="occHzbBadge">HZB 开</span>
+        <button id="occCollapseBtn" style="padding:2px 6px;font-size:11px;">收起</button>
+      </div>
+    </div>
+    <div class="occ-body">
+      <div class="section">
+        <div class="section-title">地形 GPU 渲染与剔除（实时）</div>
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">当前渲染簇（可见）</div>
+            <div class="kpi-val" id="occVisClusters">-</div>
+            <div class="kpi-delta" id="occVisSub">-</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">当前渲染三角形</div>
+            <div class="kpi-val" id="occVisTris">-</div>
+            <div class="kpi-delta" id="occTriSub">-</div>
+          </div>
+        </div>
+        <div class="row" style="margin-bottom:2px;font-size:11.5px;">
+          <span style="color:#8fa6c2;">HZB 遮挡剔除率（视锥内）</span>
+          <span class="mono" id="occRateText" style="color:#54f0b5;font-weight:600;">0.0%</span>
+        </div>
+        <div class="occ-bar-wrap"><div class="occ-bar-fill" id="occRateBar"></div></div>
+        <div class="stats-grid">
+          <span class="k">执行管线模式</span><span class="v" id="occModeText">-</span>
+          <span class="k">HZB 遮挡剔除簇</span><span class="v" id="occCulledOcc" style="color:#54f0b5;">0</span>
+          <span class="k">Post Pass 补画簇</span><span class="v" id="occRecovered">0</span>
+          <span class="k">视锥剔除簇</span><span class="v" id="occCulledFrustum">0</span>
+          <span class="k">背面锥剔除簇</span><span class="v" id="occCulledBackface">0</span>
+          <span class="k">地平线剔除簇</span><span class="v" id="occCulledHorizon">0</span>
+          <span class="k">总评估簇 / 活跃瓦片</span><span class="v" id="occTotalCand">-</span>
+        </div>
+        <div class="row" style="margin-top:6px;">
+          <button id="occQuickHzbBtn" style="flex:1;">切换 HZB 遮挡剔除对比（当前：开）</button>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-title">动态遮挡测试模型（交互移动）</div>
+        <div class="row">
+          <label for="occModelType">测试模型</label>
+          <select id="occModelType">
+            <option value="none" selected>无（仅测地形自遮挡）</option>
+            <option value="gltf">普通 glTF 实体墙（Box.glb）</option>
+            <option value="nanite">Nanite MZN 拱坝（双向 HZB）</option>
+          </select>
+        </div>
+        <label class="check-row">
+          <span>半透明玻璃模式（alpha=0.35 · 不遮挡）</span>
+          <input type="checkbox" id="occModelGlass" />
+        </label>
+        <div class="stats-grid" id="occModelStatsBox" style="margin:6px 0;padding:5px 7px;border-radius:5px;background:rgba(255,255,255,0.035);">
+          <span class="k">Nanite 不透明绘制</span><span class="v" id="occModelOpaque">-</span>
+          <span class="k">Nanite 玻璃绘制</span><span class="v" id="occModelGlassStat">-</span>
+          <span class="k">测试模型状态</span><span class="v" id="occModelStatus">未加载</span>
+        </div>
+        <div class="row">
+          <label for="occMoveX">左右横移</label>
+          <input type="range" id="occMoveX" min="-2000" max="2000" step="20" value="0" />
+          <span class="val-tag-wide" id="occMoveXVal">0 m</span>
+        </div>
+        <div class="row">
+          <label for="occMoveY">前后进深</label>
+          <input type="range" id="occMoveY" min="250" max="6000" step="25" value="850" />
+          <span class="val-tag-wide" id="occMoveYVal">850 m</span>
+        </div>
+        <div class="row">
+          <label for="occMoveZ">上下升降</label>
+          <input type="range" id="occMoveZ" min="-1500" max="1500" step="20" value="0" />
+          <span class="val-tag-wide" id="occMoveZVal">0 m</span>
+        </div>
+        <div class="row">
+          <label for="occScale">尺寸缩放</label>
+          <input type="range" id="occScale" min="0.2" max="3.0" step="0.05" value="1.0" />
+          <span class="val-tag-wide" id="occScaleVal">1.00×</span>
+        </div>
+        <label class="check-row" style="margin-top:2px;">
+          <span>自动左右横扫（观察动态剔除变化）</span>
+          <input type="checkbox" id="occAutoSweep" />
+        </label>
+        <div class="btn-row">
+          <button id="occAnchorFrontBtn">置于当前镜头前</button>
+          <button id="occPushBehindBtn">推入山后测剔除</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module">
+    import * as mapzeta from '/dist/mapzeta.js';
+
+    const PRESETS = {
+      alps: {
+        name: '阿尔卑斯 · 因斯布鲁克',
+        lon: 11.39085, lat: 47.27574, targetAlt: 1500,
+        east: 8000, north: -12000, up: 9500,
+        globalOnly: false,
+      },
+      alpsClose: {
+        name: '阿尔卑斯近景细节',
+        lon: 11.39085, lat: 47.27574, targetAlt: 1600,
+        east: 2800, north: -4200, up: 3200,
+        globalOnly: false,
+      },
+      matterhorn: {
+        name: '马特洪峰 · 采尔马特（Quantized-Mesh）',
+        lon: 7.6586, lat: 45.9766, targetAlt: 3600,
+        east: 4500, north: 5200, up: 2800,
+        preferredSource: 'swisstopo',
+      },
+      archDam: {
+        name: '工程拱坝悬挑 TIN（马特洪峰 · 路线 A + B 同屏）',
+        lon: 7.6586, lat: 45.9766, targetAlt: 4250,
+        damBaseAlt: 3800,
+        east: 2400, north: 3000, up: 1350,
+        preferredSource: 'swisstopo',
+        enableEngineeringTin: true,
+      },
+      jungfrau: {
+        name: '瑞士少女峰 · 劳特布龙嫩（Quantized-Mesh）',
+        lon: 7.9625, lat: 46.5369, targetAlt: 3400,
+        east: -5000, north: 6500, up: 3200,
+        preferredSource: 'swisstopo',
+      },
+      corsica: {
+        name: '科西嘉岛 · 钦托山（Quantized-Mesh 5m）',
+        lon: 8.9447, lat: 42.3806, targetAlt: 2200,
+        east: 5500, north: -7500, up: 3800,
+        preferredSource: 'corsica',
+      },
+      pdokQuarry: {
+        name: '荷兰马斯特里赫特 ENCI 露天矿坑（PDOK AHN4 0.5m LiDAR TIN）',
+        lon: 5.682678, lat: 50.820007, targetAlt: 95,
+        east: 460, north: -540, up: 280,
+        preferredSource: 'pdok',
+      },
+      landxmlQuarry: {
+        name: 'LandXML 1.2 实测矿坑 TIN → MZN v1（路线 A）',
+        lon: 5.682678, lat: 50.820007, targetAlt: 110,
+        damBaseAlt: 103.96,
+        east: 380, north: -460, up: 260,
+        preferredSource: 'ellipsoid',
+        enableEngineeringTin: true,
+        engineeringUrl: '/examples/terrainDemo/assets/maastricht_quarry.mzn.json',
+        engineeringScale: 1,
+        engineeringLabel: 'LandXML 1.2 实测矿坑 TIN（7,968 三角 · 63 簇 MZN v1）',
+      },
+      everest: {
+        name: '珠穆朗玛峰',
+        lon: 86.9250, lat: 27.9881, targetAlt: 6500,
+        east: 11000, north: -15000, up: 8000,
+        globalOnly: true,
+      },
+      fuji: {
+        name: '日本富士山',
+        lon: 138.7274, lat: 35.3606, targetAlt: 2200,
+        east: 9000, north: -13000, up: 7000,
+        globalOnly: true,
+      },
+      grandCanyon: {
+        name: '美国大峡谷',
+        lon: -112.1129, lat: 36.1069, targetAlt: 1500,
+        east: 7500, north: -11000, up: 6500,
+        globalOnly: true,
+      },
+      grandCanyonClose: {
+        name: '美国大峡谷近景（真不规则 Delaunay TIN）',
+        lon: -112.1129, lat: 36.1069, targetAlt: 1100,
+        east: 1500, north: -2200, up: 1350,
+        globalOnly: true,
+      },
+      marianaTrench: {
+        name: '马里亚纳海沟 · 挑战者深渊（GEBCO 全球深海 · L9）',
+        lon: 142.20, lat: 11.37, targetAlt: -8500,
+        east: 38000, north: -52000, up: 36000,
+        preferredSource: 'aws',
+        enableUnderwater: true,
+        bathymetricRamp: true,
+        contourInterval: 500,
+        maxDepth: 10500,
+        exaggeration: 4.0,
+      },
+      hawaiiSeamount: {
+        name: '夏威夷大岛 · 海底火山坡与海岸带（多波束 · L14）',
+        lon: -155.35, lat: 18.85, targetAlt: -2600,
+        east: 42000, north: -58000, up: 32000,
+        preferredSource: 'aws',
+        enableUnderwater: true,
+        bathymetricRamp: true,
+        contourInterval: 250,
+        maxDepth: 5000,
+        exaggeration: 3.0,
+      },
+      greatBarrierReef: {
+        name: '澳洲大堡礁大陆架陡坡（30m 多波束实测 · L13）',
+        lon: 145.68, lat: -15.45, targetAlt: -500,
+        east: 18000, north: -12000, up: 10000,
+        preferredSource: 'cesiumIonBathymetry',
+        enableUnderwater: true,
+        bathymetricRamp: true,
+        contourInterval: 100,
+        maxDepth: 2500,
+        exaggeration: 3.0,
+      },
+      montereyCanyon: {
+        name: '加州蒙特雷海底峡谷（海岸陆地+深水峡谷一体 · L11）',
+        lon: -121.92, lat: 36.79, targetAlt: -400,
+        east: -14000, north: -16000, up: 10000,
+        preferredSource: 'cesiumIonBathymetry',
+        enableUnderwater: true,
+        bathymetricRamp: true,
+        contourInterval: 100,
+        maxDepth: 2500,
+        exaggeration: 3.0,
+      },
+      oahuCoast: {
+        name: '夏威夷瓦胡岛 · 恐龙湾火山口与珊瑚礁（陆海一体 · L16）',
+        lon: -157.694, lat: 21.269, targetAlt: -10,
+        east: 2400, north: -2800, up: 1500,
+        preferredSource: 'cesiumIonBathymetry',
+        enableUnderwater: true,
+        bathymetricRamp: true,
+        contourInterval: 20,
+        maxDepth: 300,
+        exaggeration: 2.0,
+      },
+      goldenGate: {
+        name: '旧金山金门海峡 · 山地与海峡深槽（陆海一体 · L16）',
+        lon: -122.478, lat: 37.819, targetAlt: -15,
+        east: -3500, north: -2800, up: 1800,
+        preferredSource: 'cesiumIonBathymetry',
+        enableUnderwater: true,
+        bathymetricRamp: true,
+        contourInterval: 10,
+        maxDepth: 150,
+        exaggeration: 2.0,
+      },
+      beijing: {
+        name: '北京 · 国贸',
+        lon: 116.4606, lat: 39.9125, targetAlt: 100,
+        east: 8000, north: -12000, up: 7500,
+        globalOnly: true,
+      },
+    };
+
+    const $ = (id) => document.getElementById(id);
+    const sourceSelect = $('sourceSelect');
+    const cesiumIonRow = $('cesiumIonRow');
+    const cesiumIonToken = $('cesiumIonToken');
+    const applyIonTokenBtn = $('applyIonTokenBtn');
+    const customQmRow = $('customQmRow');
+    const customQmUrl = $('customQmUrl');
+    const applyCustomQmBtn = $('applyCustomQmBtn');
+    const ION_TOKEN_STORAGE_KEY = 'mapzeta.terrainDemo.cesiumIonToken';
+    const gridSelect = $('gridSelect');
+    const normalModeSelect = $('normalModeSelect');
+    const naniteCheck = $('naniteCheck');
+    const naniteHzbCheck = $('naniteHzbCheck');
+    const naniteTinModeSelect = $('naniteTinModeSelect');
+    const naniteDebugSelect = $('naniteDebugSelect');
+    const nanitePatchSelect = $('nanitePatchSelect');
+    const naniteEdgeRange = $('naniteEdgeRange');
+    const naniteEdgeVal = $('naniteEdgeVal');
+    const naniteDepthRange = $('naniteDepthRange');
+    const naniteDepthVal = $('naniteDepthVal');
+    const wireframeCheck = $('wireframeCheck');
+    const lightingCheck = $('lightingCheck');
+    const taaCheck = $('taaCheck');
+    const imageryCheck = $('imageryCheck');
+    const engineeringTinCheck = $('engineeringTinCheck');
+    const flyArchDamBtn = $('flyArchDamBtn');
+    const preloadAncestorsCheck = $('preloadAncestorsCheck');
+    const preloadSiblingsCheck = $('preloadSiblingsCheck');
+    const sseRange = $('sseRange');
+    const sseVal = $('sseVal');
+    const descLimitRange = $('descLimitRange');
+    const descLimitVal = $('descLimitVal');
+    const clearCacheBtn = $('clearCacheBtn');
+    const sunAzRange = $('sunAzRange');
+    const sunAzVal = $('sunAzVal');
+    const sunElRange = $('sunElRange');
+    const sunElVal = $('sunElVal');
+    const exagRange = $('exagRange');
+    const exagVal = $('exagVal');
+    const exagRelRange = $('exagRelRange');
+    const exagRelVal = $('exagRelVal');
+    const modDemoSelect = $('modDemoSelect');
+    const modBlendRange = $('modBlendRange');
+    const modBlendVal = $('modBlendVal');
+    const underwaterCheck = $('underwaterCheck');
+    const bathymetricRampCheck = $('bathymetricRampCheck');
+    const seaLevelRange = $('seaLevelRange');
+    const seaLevelVal = $('seaLevelVal');
+    const contourRange = $('contourRange');
+    const contourVal = $('contourVal');
+    const diveUnderwaterBtn = $('diveUnderwaterBtn');
+    const statusBar = $('statusBar');
+    const fpsBadge = $('fpsBadge');
+
+    let viewer = null;
+    let imageryLayer = null;
+    let imageryCachePolicy = null;
+    let engineeringPatch = null;
+    let currentPresetKey = 'everest';
+    let lastFrameSerial = 0;
+    let lastInspectTime = performance.now();
+    let lastCacheStatsTime = 0;
+    let rebuilding = false;
+    let pendingRebuild = false;
+    window.__terrainDemoErrors = [];
+
+    function setStatus(msg, isError = false) {
+      statusBar.textContent = msg;
+      statusBar.className = isError ? 'err' : '';
+    }
+
+    function buildPose(preset) {
+      const origin = mapzeta.Cartesian3.fromDegrees(preset.lon, preset.lat, preset.targetAlt);
+      const frame = mapzeta.Transforms.eastNorthUpToFixedFrame(origin);
+      const destination = mapzeta.Matrix4.multiplyByPoint(
+        frame,
+        new mapzeta.Cartesian3(preset.east, preset.north, preset.up),
+        new mapzeta.Cartesian3()
+      );
+      const direction = mapzeta.Cartesian3.normalize(
+        mapzeta.Cartesian3.subtract(origin, destination, new mapzeta.Cartesian3()),
+        new mapzeta.Cartesian3()
+      );
+      const up = mapzeta.Matrix4.multiplyByPointAsVector(
+        frame,
+        new mapzeta.Cartesian3(0, 0, 1),
+        new mapzeta.Cartesian3()
+      );
+      return { destination, orientation: { direction, up } };
+    }
+
+    function computeSunDirection(lon, lat) {
+      const az = (Number(sunAzRange.value) * Math.PI) / 180;
+      const el = (Number(sunElRange.value) * Math.PI) / 180;
+      // MapZeta directional light uses emission direction (FROM sun TOWARD terrain surface).
+      const cosEl = Math.cos(el);
+      const local = new mapzeta.Cartesian3(
+        -Math.sin(az) * cosEl,
+        -Math.cos(az) * cosEl,
+        -Math.sin(el)
+      );
+      const enu = mapzeta.Transforms.eastNorthUpToFixedFrame(mapzeta.Cartesian3.fromDegrees(lon, lat));
+      const world = mapzeta.Matrix4.multiplyByPointAsVector(enu, local, new mapzeta.Cartesian3());
+      mapzeta.Cartesian3.normalize(world, world);
+      return [world.x, world.y, world.z];
+    }
+
+    const isCesiumIonSource = (key) => key === 'cesiumIon' || key === 'cesiumIonBathymetry';
+
+    async function buildTerrainProvider(sourceKey, gridSize, normalMode) {
+      if (sourceKey === 'ellipsoid') {
+        return undefined;
+      }
+      if (isCesiumIonSource(sourceKey)) {
+        const token = cesiumIonToken.value.trim();
+        if (!token) {
+          throw new Error('请先输入 Cesium ion Access Token 后点击「连接」');
+        }
+        try {
+          localStorage.setItem(ION_TOKEN_STORAGE_KEY, token);
+        } catch {
+          // Ignore storage quota / private mode failures
+        }
+        if (sourceKey === 'cesiumIonBathymetry') {
+          setStatus('正在向 Cesium ion 解析 World Bathymetry (assetId=2426648) 端点...');
+          try {
+            return await mapzeta.QuantizedMeshProvider.createWorldBathymetryAsync({
+              accessToken: token,
+              normalMode,
+              requestMetadata: true,
+              heightRange: [-11500, 9500],
+              heightGridSize: 65,
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (msg.includes('HTTP 404')) {
+              throw new Error(
+                'Cesium World Bathymetry (2426648) 返回 HTTP 404：请先在 Cesium ion 控制台 Asset Depot 中将 "Cesium World Bathymetry" 添加到 My Assets，并确认当前 Token 有权访问该资产。'
+              );
+            }
+            throw err;
+          }
+        }
+        setStatus('正在向 Cesium ion 解析 World Terrain (assetId=1) 端点...');
+        return await mapzeta.QuantizedMeshProvider.createWorldTerrainAsync({
+          accessToken: token,
+          normalMode,
+          requestWaterMask: true,
+          requestMetadata: true,
+          heightRange: [-11000, 9500],
+          heightGridSize: 65,
+        });
+      }
+      if (sourceKey === 'reearth') {
+        return new mapzeta.QuantizedMeshProvider({
+          url: 'https://terrain.reearth.land/cesium-mesh/ellipsoid',
+          normalMode,
+          requestWaterMask: true,
+          requestMetadata: false,
+          heightRange: [-11000, 9500],
+          heightGridSize: 65,
+        });
+      }
+      if (sourceKey === 'swisstopo') {
+        return new mapzeta.QuantizedMeshProvider({
+          url: 'https://3d.geo.admin.ch/ch.swisstopo.terrain.3d/v1/',
+          normalMode,
+          requestMetadata: true,
+          heightRange: [-200, 5000],
+          heightGridSize: 65,
+        });
+      }
+      if (sourceKey === 'pdok') {
+        return new mapzeta.QuantizedMeshProvider({
+          url: 'https://api.pdok.nl/kadaster/3d-basisvoorziening/ogc/v1_0/collections/digitaalterreinmodel/quantized-mesh/',
+          normalMode,
+          requestMetadata: false,
+          heightRange: [-50, 400],
+          heightGridSize: 65,
+        });
+      }
+      if (sourceKey === 'corsica') {
+        return new mapzeta.QuantizedMeshProvider({
+          url: 'https://storage.googleapis.com/ahp-research/maquette/corsica_5m/tiles2/',
+          normalMode,
+          requestMetadata: false,
+          heightRange: [-100, 3000],
+          heightGridSize: 65,
+        });
+      }
+      if (sourceKey === 'customQm') {
+        const raw = customQmUrl.value.trim();
+        if (!raw) {
+          throw new Error('请先输入 Quantized-Mesh 服务 URL（如火星科技带 key 地址或自建地形目录）');
+        }
+        return new mapzeta.QuantizedMeshProvider({
+          url: raw,
+          normalMode,
+          requestMetadata: true,
+          heightRange: [-11000, 9500],
+          heightGridSize: 65,
+        });
+      }
+      if (sourceKey === 'aws') {
+        return new mapzeta.TerrainRgbProvider({
+          url: 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png',
+          encoding: mapzeta.TERRARIUM_TERRAIN_RGB_ENCODING,
+          maximumLevel: 12,
+          tileSize: 256,
+          gridSize,
+          normalMode,
+          heightReference: 'source',
+          heightRange: [-11000, 9500],
+        });
+      }
+      return new mapzeta.TerrainRgbProvider({
+        url: 'https://demotiles.maplibre.org/terrain-tiles/{z}/{x}/{y}.png',
+        bounds: [11, 47, 12, 48],
+        maximumLevel: 12,
+        tileSize: 512,
+        gridSize,
+        normalMode,
+        heightReference: 'source',
+        heightRange: [-10000, 9000],
+      });
+    }
+
+    async function applyImagery(enabled) {
+      if (!viewer) return;
+      if (enabled && !imageryLayer) {
+        setStatus('正在加载 Esri 在线卫星影像层...');
+        if (!imageryCachePolicy) {
+          imageryCachePolicy = await viewer.scene.resourceCache.createCachePolicy({
+            id: 'esri-world-imagery',
+            category: 'imagery',
+            authPartition: 'public',
+            contentRevision: '1',
+          });
+        }
+        imageryLayer = await viewer.scene.imageryLayers.add({
+          source: {
+            type: 'url-template',
+            url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+            tilingScheme: new mapzeta.WebMercatorTilingScheme(),
+            maximumLevel: 17,
+            hasAlphaChannel: false,
+            cache: imageryCachePolicy,
+          },
+        });
+        await imageryLayer.readyPromise;
+        setStatus('卫星影像层已叠加');
+      } else if (!enabled && imageryLayer) {
+        await imageryLayer.destroy();
+        imageryLayer = null;
+        setStatus('已移除卫星影像层');
+      }
+    }
+
+    async function applyEngineeringTin(enabled) {
+      if (!viewer) return;
+      if (enabled && !engineeringPatch) {
+        const preset = PRESETS[currentPresetKey];
+        const baseAlt = preset.damBaseAlt ?? preset.targetAlt + 200;
+        const url = preset.engineeringUrl ?? '/examples/terrainDemo/assets/arch_dam_overhang.mzn.json';
+        const scale = preset.engineeringScale ?? 6;
+        const label = preset.engineeringLabel ?? '路线 A 工程拱坝 TIN（MZN 模型 Nanite）';
+        setStatus(`正在加载 ${label}...`);
+        engineeringPatch = await mapzeta.addEngineeringTerrainPatch(viewer.scene, {
+          url,
+          origin: {
+            longitudeDegrees: preset.lon,
+            latitudeDegrees: preset.lat,
+            heightMeters: baseAlt,
+          },
+          scale,
+        });
+        await engineeringPatch.model.readyPromise;
+        setStatus(`已叠加 ${label}`);
+      } else if (!enabled && engineeringPatch) {
+        await engineeringPatch.destroy();
+        engineeringPatch = null;
+        setStatus('已移除路线 A 工程 TIN');
+      }
+    }
+
+    async function flyToEngineeringDam() {
+      if (!viewer || rebuilding) return;
+      if (!engineeringTinCheck.checked) {
+        engineeringTinCheck.checked = true;
+      }
+      if (!engineeringPatch) {
+        await applyEngineeringTin(true);
+      }
+      if (!engineeringPatch) return;
+      const o = engineeringPatch.origin;
+      const damPose = buildPose({
+        lon: o.longitudeDegrees,
+        lat: o.latitudeDegrees,
+        targetAlt: (o.heightMeters ?? 0) + 480,
+        east: 2400,
+        north: 3000,
+        up: 1350,
+      });
+      await viewer.camera.setView(damPose);
+      if (lightingCheck.checked) {
+        await viewer.scene.configureEnvironment({
+          light: {
+            kind: 'directional',
+            direction: computeSunDirection(o.longitudeDegrees, o.latitudeDegrees),
+            illuminanceLux: 100000,
+          },
+          naturalLighting: { moonIlluminanceLux: 0, exposureEV100: 15 },
+        });
+      }
+      setStatus(`已聚焦至路线 A 工程拱坝（${o.longitudeDegrees.toFixed(3)}°, ${o.latitudeDegrees.toFixed(3)}°, ${(o.heightMeters ?? 0).toFixed(0)} m）`);
+    }
+
+    async function applyLightingAndSun() {
+      if (!viewer) return;
+      const preset = PRESETS[currentPresetKey];
+      const enabled = lightingCheck.checked;
+      await viewer.scene.globe.configure({ enableLighting: enabled });
+      if (enabled) {
+        await viewer.scene.configureEnvironment({
+          light: {
+            kind: 'directional',
+            direction: computeSunDirection(preset.lon, preset.lat),
+            illuminanceLux: 100000,
+          },
+          naturalLighting: { moonIlluminanceLux: 0, exposureEV100: 15 },
+        });
+        await viewer.scene.updateHdrConfiguration({
+          enabled: true,
+          pipeline: 'cesium',
+          cesium: { tonemapper: 'REINHARD', exposure: 1, gamma: 2.2 },
+        });
+      } else {
+        await viewer.scene.updateHdrConfiguration({ enabled: false });
+        await viewer.scene.configureEnvironment({});
+      }
+    }
+
+    async function recreateViewer() {
+      if (rebuilding) {
+        pendingRebuild = true;
+        return;
+      }
+      rebuilding = true;
+      try {
+        const sourceKey = sourceSelect.value;
+        const gridSize = Number(gridSelect.value);
+        const normalMode = normalModeSelect.value;
+        const preset = PRESETS[currentPresetKey];
+        setStatus(`正在创建 Viewer（${sourceKey} / gridSize=${gridSize} / normals=${normalMode}）...`);
+        if (viewer) {
+          imageryLayer = null;
+          imageryCachePolicy = null;
+          engineeringPatch = null;
+          occTestModel = null;
+          occAnchor = null;
+          occAutoSweep.checked = false;
+          if (occSweepTimer !== null) {
+            clearInterval(occSweepTimer);
+            occSweepTimer = null;
+          }
+          occModelType.value = 'none';
+          $('occModelStatus').textContent = '未加载';
+          await viewer.destroy();
+          viewer = null;
+        }
+        const terrain = await buildTerrainProvider(sourceKey, gridSize, normalMode);
+        const lighting = lightingCheck.checked;
+        viewer = await mapzeta.Viewer.create('stage', {
+          width: window.innerWidth,
+          height: window.innerHeight,
+          pixelRatio: Math.min(window.devicePixelRatio || 1, 2),
+          rendering: { targetFrameRate: 240 },
+          resourceCache: {
+            applicationId: 'mapzeta-terrain-demo',
+            partitionId: 'v1',
+            enabled: true,
+            ttlMs: 7 * 86_400_000,
+            maxBytes: 512 * 1024 * 1024,
+            maxEntries: 16384,
+            categories: {
+              terrain: { maxBytes: 256 * 1024 * 1024 },
+              imagery: { maxBytes: 256 * 1024 * 1024 },
+            },
+          },
+          terrain,
+          globe: {
+            baseColor: [0.38, 0.43, 0.36, 1],
+            enableLighting: lighting,
+            wireframe: wireframeCheck.checked,
+            nanite: {
+              enabled: naniteCheck.checked,
+              enableHzbOcclusion: naniteHzbCheck.checked,
+              tinMode: naniteTinModeSelect.value,
+              debugMode: naniteDebugSelect.value,
+              targetPixelsPerEdge: Number(naniteEdgeRange.value),
+              maxSubdivisionDepth: Number(naniteDepthRange.value),
+              patchGridSize: Number(nanitePatchSelect.value),
+            },
+            maximumScreenSpaceError: Number(sseRange.value),
+            verticalExaggeration: Number(exagRange.value),
+            verticalExaggerationRelativeHeight: Number(exagRelRange.value),
+            modifications: buildDemoModifications(preset),
+            underwater: buildUnderwaterConfig(),
+            tileCacheSize: 256,
+            preloadAncestors: preloadAncestorsCheck.checked,
+            preloadSiblings: preloadSiblingsCheck.checked,
+            loadingDescendantLimit: Number(descLimitRange.value),
+          },
+          camera: {
+            view: buildPose(preset),
+            projection: { kind: 'perspective', fov: Math.PI / 3, near: 1, far: 1e9 },
+          },
+          ...(lighting
+            ? {
+                environment: {
+                  light: {
+                    kind: 'directional',
+                    direction: computeSunDirection(preset.lon, preset.lat),
+                    illuminanceLux: 100000,
+                  },
+                  naturalLighting: { moonIlluminanceLux: 0, exposureEV100: 15 },
+                },
+                hdrConfiguration: {
+                  enabled: true,
+                  pipeline: 'cesium',
+                  cesium: { tonemapper: 'REINHARD', exposure: 1, gamma: 2.2 },
+                },
+              }
+            : {}),
+          ...(taaCheck.checked ? { antiAliasingConfiguration: { mode: 'taa' } } : {}),
+        });
+        window.__viewer = viewer;
+        for (const evt of ['error', 'environmenterror', 'hdrerror']) {
+          viewer.addEventListener(evt, (e) => {
+            window.__terrainDemoErrors.push(e.message);
+            setStatus(`错误: ${e.message}`, true);
+          });
+        }
+        lastFrameSerial = 0;
+        lastInspectTime = performance.now();
+        if (imageryCheck.checked) {
+          await applyImagery(true);
+        }
+        if (engineeringTinCheck.checked) {
+          await applyEngineeringTin(true);
+        }
+        setStatus(`已就绪 · ${preset.name}（拖拽交互浏览）`);
+      } catch (err) {
+        window.__terrainDemoErrors.push(String(err));
+        setStatus(`初始化失败: ${err instanceof Error ? err.message : String(err)}`, true);
+      } finally {
+        rebuilding = false;
+        if (pendingRebuild) {
+          pendingRebuild = false;
+          void recreateViewer();
+        }
+      }
+    }
+
+    async function flyToPreset(key) {
+      const preset = PRESETS[key];
+      currentPresetKey = key;
+      document.querySelectorAll('button[data-preset]').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.preset === key);
+      });
+      if (preset.enableUnderwater) {
+        underwaterCheck.checked = true;
+        bathymetricRampCheck.checked = Boolean(preset.bathymetricRamp);
+        seaLevelRange.value = '0';
+        seaLevelVal.textContent = '0 m';
+        contourRange.value = String(preset.contourInterval ?? 500);
+        contourVal.textContent = contourRange.value === '0' ? '关' : `${contourRange.value} m`;
+        if (preset.exaggeration !== undefined) {
+          exagRange.value = String(preset.exaggeration);
+          exagVal.textContent = `${preset.exaggeration.toFixed(1)}×`;
+        }
+      }
+      if (preset.enableEngineeringTin) {
+        engineeringTinCheck.checked = true;
+      } else if (engineeringTinCheck.checked) {
+        engineeringTinCheck.checked = false;
+        if (engineeringPatch) {
+          await engineeringPatch.destroy();
+          engineeringPatch = null;
+        }
+      }
+      // 自动切换匹配的在线地形源（若已在全局 Cesium ion 上，区域山峰或海底视角保留对应 Cesium ion 源便于直接对比）
+      const resolvedPreferred =
+        preset.preferredSource === 'cesiumIonBathymetry' && cesiumIonToken.value.trim().length === 0
+          ? 'aws'
+          : preset.preferredSource;
+      const keepCesiumIon =
+        (sourceSelect.value === 'cesiumIon' &&
+          (resolvedPreferred === 'swisstopo' || !resolvedPreferred) &&
+          !preset.enableEngineeringTin) ||
+        (sourceSelect.value === 'cesiumIonBathymetry' && preset.enableUnderwater);
+      if (!keepCesiumIon && resolvedPreferred && sourceSelect.value !== resolvedPreferred) {
+        sourceSelect.value = resolvedPreferred;
+        cesiumIonRow.style.display = isCesiumIonSource(sourceSelect.value) ? 'flex' : 'none';
+        customQmRow.style.display = sourceSelect.value === 'customQm' ? 'flex' : 'none';
+        await recreateViewer();
+        return;
+      }
+      const isRegional =
+        sourceSelect.value === 'maplibre' ||
+        sourceSelect.value === 'corsica' ||
+        sourceSelect.value === 'swisstopo' ||
+        sourceSelect.value === 'pdok' ||
+        sourceSelect.value === 'ellipsoid';
+      if (preset.globalOnly && isRegional) {
+        sourceSelect.value = cesiumIonToken.value.trim() ? 'cesiumIon' : 'reearth';
+        cesiumIonRow.style.display = isCesiumIonSource(sourceSelect.value) ? 'flex' : 'none';
+        await recreateViewer();
+        return;
+      }
+      if (
+        !preset.preferredSource &&
+        !preset.globalOnly &&
+        (sourceSelect.value === 'corsica' ||
+          sourceSelect.value === 'swisstopo' ||
+          sourceSelect.value === 'pdok' ||
+          sourceSelect.value === 'ellipsoid')
+      ) {
+        sourceSelect.value = cesiumIonToken.value.trim() ? 'cesiumIon' : 'reearth';
+        cesiumIonRow.style.display = isCesiumIonSource(sourceSelect.value) ? 'flex' : 'none';
+        await recreateViewer();
+        return;
+      }
+      if (!viewer || rebuilding) {
+        if (rebuilding) {
+          pendingRebuild = true;
+        } else {
+          await recreateViewer();
+        }
+        return;
+      }
+      await viewer.camera.setView(buildPose(preset));
+      if (preset.enableEngineeringTin) {
+        if (engineeringPatch) {
+          await engineeringPatch.destroy();
+          engineeringPatch = null;
+        }
+        await applyEngineeringTin(true);
+      }
+      if (lightingCheck.checked) {
+        await viewer.scene.configureEnvironment({
+          light: {
+            kind: 'directional',
+            direction: computeSunDirection(preset.lon, preset.lat),
+            illuminanceLux: 100000,
+          },
+          naturalLighting: { moonIlluminanceLux: 0, exposureEV100: 15 },
+        });
+      }
+      await syncTerrainModifiers();
+      setStatus(`已切换至 ${preset.name}`);
+    }
+
+    function rectPolyDeg(lon, lat, halfEastM, halfNorthM) {
+      const cosLat = Math.max(0.1, Math.cos((lat * Math.PI) / 180));
+      const dLon = halfEastM / (111320 * cosLat);
+      const dLat = halfNorthM / 110540;
+      return [
+        [lon - dLon, lat - dLat],
+        [lon + dLon, lat - dLat],
+        [lon + dLon, lat + dLat],
+        [lon - dLon, lat + dLat],
+      ];
+    }
+
+    function buildDemoModifications(preset) {
+      const mode = modDemoSelect.value;
+      const blend = Number(modBlendRange.value);
+      const lon = preset.lon;
+      const lat = preset.lat;
+      const baseH = preset.targetAlt ?? 1100;
+      if (mode === 'none') {
+        return { enabled: true, inverseClip: false, regions: [], heightStamps: [] };
+      }
+      if (mode === 'clip') {
+        return {
+          enabled: true,
+          inverseClip: false,
+          regions: [
+            {
+              id: 'demo-clip-hole',
+              kind: 'clip',
+              positionsDegrees: rectPolyDeg(lon, lat, 320, 260),
+            },
+          ],
+          heightStamps: [],
+        };
+      }
+      if (mode === 'inverseClip') {
+        return {
+          enabled: true,
+          inverseClip: true,
+          regions: [
+            {
+              id: 'demo-island-clip',
+              kind: 'clip',
+              positionsDegrees: rectPolyDeg(lon, lat, 750, 620),
+            },
+          ],
+          heightStamps: [],
+        };
+      }
+      if (mode === 'flatten') {
+        return {
+          enabled: true,
+          inverseClip: false,
+          regions: [
+            {
+              id: 'demo-flatten-pad',
+              kind: 'flatten',
+              positionsDegrees: rectPolyDeg(lon, lat, 380, 300),
+              targetHeight: baseH + 140,
+              blendDistance: blend,
+              fillColor: [0.46, 0.48, 0.44, 0.25],
+            },
+          ],
+          heightStamps: [],
+        };
+      }
+      if (mode === 'excavate') {
+        return {
+          enabled: true,
+          inverseClip: false,
+          regions: [
+            {
+              id: 'demo-excavate-pit',
+              kind: 'excavate',
+              mode: 'relative',
+              depth: 260,
+              positionsDegrees: rectPolyDeg(lon, lat, 300, 240),
+              blendDistance: Math.max(40, blend * 0.5),
+              fillColor: [0.52, 0.34, 0.22, 0.55],
+            },
+          ],
+          heightStamps: [],
+        };
+      }
+      const cosLat = Math.max(0.1, Math.cos((lat * Math.PI) / 180));
+      const stampSpanLon = 220 / (111320 * cosLat);
+      const stampSpanLat = 220 / 110540;
+      const stampCenterLon = lon + 420 / (111320 * cosLat);
+      const sw = 16;
+      const sh = 16;
+      const sVals = new Float32Array(sw * sh);
+      const sWts = new Float32Array(sw * sh);
+      for (let y = 0; y < sh; y++) {
+        for (let x = 0; x < sw; x++) {
+          const nx = (x / (sw - 1)) * 2 - 1;
+          const ny = (y / (sh - 1)) * 2 - 1;
+          const r2 = nx * nx + ny * ny;
+          const bell = Math.max(0, 1 - r2);
+          sVals[y * sw + x] = bell * bell * 220;
+          sWts[y * sw + x] = bell > 0 ? 1 : 0;
+        }
+      }
+      return {
+        enabled: true,
+        inverseClip: false,
+        regions: [
+          {
+            id: 'corridor-coarse-flatten',
+            kind: 'flatten',
+            order: 1,
+            positionsDegrees: rectPolyDeg(lon, lat, 1200, 520),
+            targetHeight: baseH + 80,
+            blendDistance: Math.max(120, blend),
+            fillColor: [0.42, 0.45, 0.41, 0.18],
+          },
+          {
+            id: 'pit-fine-excavate',
+            kind: 'excavate',
+            mode: 'relative',
+            order: 2,
+            depth: 220,
+            positionsDegrees: rectPolyDeg(lon - 180 / (111320 * cosLat), lat, 220, 180),
+            blendDistance: 60,
+            fillColor: [0.55, 0.36, 0.24, 0.5],
+          },
+          {
+            id: 'shaft-fine-clip',
+            kind: 'clip',
+            order: 3,
+            positionsDegrees: rectPolyDeg(lon + 160 / (111320 * cosLat), lat - 40 / 110540, 120, 100),
+          },
+        ],
+        heightStamps: [
+          {
+            id: 'stamp-mound',
+            order: 4,
+            editLevel: 14,
+            mode: 'add',
+            rectangleDegrees: [
+              stampCenterLon - stampSpanLon,
+              lat - stampSpanLat,
+              stampCenterLon + stampSpanLon,
+              lat + stampSpanLat,
+            ],
+            width: sw,
+            height: sh,
+            values: sVals,
+            weights: sWts,
+          },
+        ],
+      };
+    }
+
+    function buildUnderwaterConfig() {
+      const interval = Number(contourRange.value);
+      const preset = PRESETS[currentPresetKey];
+      const maxDepth = preset?.maxDepth ?? (currentPresetKey === 'marianaTrench' ? 10500 : 4000);
+      return {
+        enabled: underwaterCheck.checked,
+        seaLevel: Number(seaLevelRange.value),
+        maxDepth,
+        bathymetricRamp: bathymetricRampCheck.checked,
+        contourInterval: interval,
+        fogEnabled: true,
+        fogDensity: maxDepth >= 8000 ? 0.000018 : maxDepth >= 2000 ? 0.00005 : 0.00035,
+      };
+    }
+
+    let modSyncInFlight = null;
+    let modSyncDirty = false;
+    async function syncTerrainModifiers() {
+      if (!viewer) return;
+      modSyncDirty = true;
+      if (modSyncInFlight) {
+        await modSyncInFlight;
+        return;
+      }
+      modSyncInFlight = (async () => {
+        try {
+          while (modSyncDirty && viewer) {
+            modSyncDirty = false;
+            const preset = PRESETS[currentPresetKey];
+            await viewer.scene.globe.configure({
+              verticalExaggeration: Number(exagRange.value),
+              verticalExaggerationRelativeHeight: Number(exagRelRange.value),
+              modifications: buildDemoModifications(preset),
+              underwater: buildUnderwaterConfig(),
+            });
+          }
+        } finally {
+          modSyncInFlight = null;
+        }
+      })();
+      await modSyncInFlight;
+    }
+
+    // Bind UI events
+    const syncSourceInputs = () => {
+      cesiumIonRow.style.display = isCesiumIonSource(sourceSelect.value) ? 'flex' : 'none';
+      customQmRow.style.display = sourceSelect.value === 'customQm' ? 'flex' : 'none';
+    };
+    sourceSelect.addEventListener('change', () => {
+      syncSourceInputs();
+      if (sourceSelect.value === 'customQm' && customQmUrl.value.trim().length === 0) {
+        setStatus('请输入自定义 Quantized-Mesh URL 后点击「加载」');
+        return;
+      }
+      if (isCesiumIonSource(sourceSelect.value) && cesiumIonToken.value.trim().length === 0) {
+        setStatus('请输入 Cesium ion Access Token 后点击「连接」');
+        return;
+      }
+      if (sourceSelect.value === 'cesiumIonBathymetry') {
+        underwaterCheck.checked = true;
+        bathymetricRampCheck.checked = true;
+        if (!PRESETS[currentPresetKey]?.enableUnderwater) {
+          void flyToPreset('marianaTrench');
+          return;
+        }
+      }
+      void recreateViewer();
+    });
+    applyIonTokenBtn.addEventListener('click', () => void recreateViewer());
+    applyCustomQmBtn.addEventListener('click', () => void recreateViewer());
+    gridSelect.addEventListener('change', () => void recreateViewer());
+    normalModeSelect.addEventListener('change', () => void recreateViewer());
+
+    wireframeCheck.addEventListener('change', async () => {
+      if (!viewer) return;
+      await viewer.scene.globe.configure({ wireframe: wireframeCheck.checked });
+      setStatus(wireframeCheck.checked ? '已开启三角网绘制（Wireframe）' : '已关闭三角网绘制');
+    });
+
+    const syncNanite = async (label) => {
+      if (!viewer) return;
+      await viewer.scene.globe.configure({
+        nanite: {
+          enabled: naniteCheck.checked,
+          enableHzbOcclusion: naniteHzbCheck.checked,
+          tinMode: naniteTinModeSelect.value,
+          debugMode: naniteDebugSelect.value,
+          targetPixelsPerEdge: Number(naniteEdgeRange.value),
+          maxSubdivisionDepth: Number(naniteDepthRange.value),
+          patchGridSize: Number(nanitePatchSelect.value),
+        },
+      });
+      if (label) setStatus(label);
+    };
+    naniteCheck.addEventListener('change', () =>
+      void syncNanite(naniteCheck.checked ? '已热切换至 Terrain Nanite（GPU 驱动）' : '已热切回经典静态网格渲染')
+    );
+    naniteHzbCheck.addEventListener('change', () =>
+      void syncNanite(naniteHzbCheck.checked ? '已开启两阶段 HZB 遮挡剔除' : '已关闭 HZB 遮挡剔除（对照模式）')
+    );
+    naniteTinModeSelect.addEventListener('change', () =>
+      void syncNanite(`Terrain Nanite 模式: ${naniteTinModeSelect.value}`)
+    );
+    naniteDebugSelect.addEventListener('change', () =>
+      void syncNanite(`Terrain Nanite 调试视图: ${naniteDebugSelect.value}`)
+    );
+    nanitePatchSelect.addEventListener('change', () =>
+      void syncNanite(`Terrain Nanite 簇网格: ${nanitePatchSelect.value}×${nanitePatchSelect.value}`)
+    );
+    naniteEdgeRange.addEventListener('input', () => {
+      naniteEdgeVal.textContent = `${Number(naniteEdgeRange.value).toFixed(1)} px`;
+    });
+    naniteEdgeRange.addEventListener('change', () => void syncNanite());
+    naniteDepthRange.addEventListener('input', () => {
+      naniteDepthVal.textContent = naniteDepthRange.value;
+    });
+    naniteDepthRange.addEventListener('change', () => void syncNanite());
+
+    lightingCheck.addEventListener('change', () => void applyLightingAndSun());
+
+    taaCheck.addEventListener('change', async () => {
+      if (!viewer) return;
+      await viewer.scene.updateAntiAliasingConfiguration({ mode: taaCheck.checked ? 'taa' : 'off' });
+      setStatus(taaCheck.checked ? '已开启 TAA 抗锯齿' : '已关闭 TAA 抗锯齿');
+    });
+
+    imageryCheck.addEventListener('change', () => void applyImagery(imageryCheck.checked));
+    engineeringTinCheck.addEventListener('change', () => void applyEngineeringTin(engineeringTinCheck.checked));
+    flyArchDamBtn.addEventListener('click', () => void flyToEngineeringDam());
+
+    preloadAncestorsCheck.addEventListener('change', async () => {
+      if (!viewer) return;
+      await viewer.scene.globe.configure({ preloadAncestors: preloadAncestorsCheck.checked });
+      setStatus(preloadAncestorsCheck.checked ? '已开启父级预加载（preloadAncestors）' : '已关闭父级预加载');
+    });
+
+    preloadSiblingsCheck.addEventListener('change', async () => {
+      if (!viewer) return;
+      await viewer.scene.globe.configure({ preloadSiblings: preloadSiblingsCheck.checked });
+      setStatus(preloadSiblingsCheck.checked ? '已开启邻边预加载（preloadSiblings）' : '已关闭邻边预加载');
+    });
+
+    sseRange.addEventListener('input', () => {
+      sseVal.textContent = Number(sseRange.value).toFixed(1);
+    });
+    sseRange.addEventListener('change', async () => {
+      if (!viewer) return;
+      await viewer.scene.globe.configure({ maximumScreenSpaceError: Number(sseRange.value) });
+    });
+
+    descLimitRange.addEventListener('input', () => {
+      descLimitVal.textContent = descLimitRange.value;
+    });
+    descLimitRange.addEventListener('change', async () => {
+      if (!viewer) return;
+      await viewer.scene.globe.configure({ loadingDescendantLimit: Number(descLimitRange.value) });
+    });
+
+    clearCacheBtn.addEventListener('click', async () => {
+      if (!viewer) return;
+      const res = await viewer.scene.resourceCache.clear();
+      setStatus(`已清空持久化缓存（删除 ${res.deleted} 条记录）`);
+    });
+
+    const onSunSlider = async () => {
+      sunAzVal.textContent = `${sunAzRange.value}°`;
+      sunElVal.textContent = `${sunElRange.value}°`;
+      if (!viewer || !lightingCheck.checked) return;
+      const preset = PRESETS[currentPresetKey];
+      await viewer.scene.configureEnvironment({
+        light: {
+          kind: 'directional',
+          direction: computeSunDirection(preset.lon, preset.lat),
+          illuminanceLux: 100000,
+        },
+        naturalLighting: { moonIlluminanceLux: 0, exposureEV100: 15 },
+      });
+    };
+    sunAzRange.addEventListener('input', () => void onSunSlider());
+    sunElRange.addEventListener('input', () => void onSunSlider());
+
+    exagRange.addEventListener('input', () => {
+      exagVal.textContent = `${Number(exagRange.value).toFixed(1)}×`;
+      void syncTerrainModifiers();
+    });
+    exagRelRange.addEventListener('input', () => {
+      exagRelVal.textContent = `${exagRelRange.value} m`;
+      void syncTerrainModifiers();
+    });
+    modDemoSelect.addEventListener('change', () => {
+      void syncTerrainModifiers().then(() => setStatus(`地形修改模式: ${modDemoSelect.options[modDemoSelect.selectedIndex].text}`));
+    });
+    modBlendRange.addEventListener('input', () => {
+      modBlendVal.textContent = `${modBlendRange.value} m`;
+    });
+    modBlendRange.addEventListener('change', () => void syncTerrainModifiers());
+    underwaterCheck.addEventListener('change', () => void syncTerrainModifiers());
+    bathymetricRampCheck.addEventListener('change', () => void syncTerrainModifiers());
+    seaLevelRange.addEventListener('input', () => {
+      seaLevelVal.textContent = `${seaLevelRange.value} m`;
+      void syncTerrainModifiers();
+    });
+    contourRange.addEventListener('input', () => {
+      contourVal.textContent = contourRange.value === '0' ? '关' : `${contourRange.value} m`;
+      void syncTerrainModifiers();
+    });
+    diveUnderwaterBtn.addEventListener('click', async () => {
+      if (!viewer) return;
+      underwaterCheck.checked = true;
+      const preset = PRESETS[currentPresetKey];
+      const seaLevel = Number(seaLevelRange.value);
+      const exag = Number(exagRange.value);
+      const relH = Number(exagRelRange.value);
+      const seaEff = relH + (seaLevel - relH) * exag;
+      const targetEff = relH + ((preset.targetAlt ?? -2000) - relH) * exag;
+      const isDeepTrench = currentPresetKey === 'marianaTrench' || targetEff < -10000;
+      const diveAlt = seaEff - (isDeepTrench ? 2500 : 450);
+      const lookUp = Math.max(2500, diveAlt - targetEff);
+      await syncTerrainModifiers();
+      await viewer.camera.setView(
+        buildPose({
+          lon: preset.lon,
+          lat: preset.lat,
+          targetAlt: targetEff,
+          east: isDeepTrench ? 26000 : 8500,
+          north: isDeepTrench ? -36000 : -12000,
+          up: lookUp,
+        })
+      );
+      setStatus(`已下潜至水下视角（有效海拔约 ${Math.round(diveAlt)} m < 水位 ${Math.round(seaEff)} m）`);
+    });
+
+    document.querySelectorAll('button[data-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => void flyToPreset(btn.dataset.preset));
+    });
+
+    window.addEventListener('resize', () => {
+      if (viewer) {
+        void viewer.resize(window.innerWidth, window.innerHeight, Math.min(window.devicePixelRatio || 1, 2));
+      }
+    });
+
+    // =========================================================================
+    // Floating Occlusion Culling Monitor & Interactive Dynamic Test Model Mover
+    // =========================================================================
+    const occMonitor = $('occMonitor');
+    const occCollapseBtn = $('occCollapseBtn');
+    const occHzbBadge = $('occHzbBadge');
+    const occQuickHzbBtn = $('occQuickHzbBtn');
+    const occModelType = $('occModelType');
+    const occModelGlass = $('occModelGlass');
+    const occMoveX = $('occMoveX');
+    const occMoveY = $('occMoveY');
+    const occMoveZ = $('occMoveZ');
+    const occScale = $('occScale');
+    const occAutoSweep = $('occAutoSweep');
+    const occAnchorFrontBtn = $('occAnchorFrontBtn');
+    const occPushBehindBtn = $('occPushBehindBtn');
+
+    let occTestModel = null;
+    let occTestModelKind = 'none';
+    let occModelGen = 0;
+    let occAnchor = null; // { origin, right, dir, up, baseDepth, frameMatrix }
+    let occApplyInFlight = false;
+    let occApplyDirty = false;
+    let occSweepTimer = null;
+    let occSweepPhase = 0;
+
+    occCollapseBtn.addEventListener('click', () => {
+      const collapsed = occMonitor.classList.toggle('collapsed');
+      occCollapseBtn.textContent = collapsed ? '展开' : '收起';
+    });
+
+    function syncOccHzbUi() {
+      const on = naniteHzbCheck.checked;
+      occHzbBadge.textContent = on ? 'HZB 开' : 'HZB 关';
+      occHzbBadge.style.color = on ? '#7ee8c9' : '#ffb8b8';
+      occQuickHzbBtn.textContent = `切换 HZB 遮挡剔除对比（当前：${on ? '开' : '关'}）`;
+    }
+
+    occQuickHzbBtn.addEventListener('click', () => {
+      naniteHzbCheck.checked = !naniteHzbCheck.checked;
+      syncOccHzbUi();
+      naniteHzbCheck.dispatchEvent(new Event('change'));
+    });
+    naniteHzbCheck.addEventListener('change', syncOccHzbUi);
+    syncOccHzbUi();
+
+    function syncOccSliderLabels() {
+      $('occMoveXVal').textContent = `${Number(occMoveX.value).toFixed(0)} m`;
+      $('occMoveYVal').textContent = `${Number(occMoveY.value).toFixed(0)} m`;
+      $('occMoveZVal').textContent = `${Number(occMoveZ.value).toFixed(0)} m`;
+      $('occScaleVal').textContent = `${Number(occScale.value).toFixed(2)}×`;
+    }
+    syncOccSliderLabels();
+
+    function buildRightHandedCameraFrame(posArr, rightArr, dirArr, upArr) {
+      // Orthonormal right-handed frame: +X=right, +Y=forward(dir), +Z=up (det = +1).
+      const m = new mapzeta.Matrix4();
+      m[0] = rightArr[0]; m[1] = rightArr[1]; m[2] = rightArr[2]; m[3] = 0;
+      m[4] = dirArr[0];   m[5] = dirArr[1];   m[6] = dirArr[2];   m[7] = 0;
+      m[8] = upArr[0];    m[9] = upArr[1];    m[10] = upArr[2];   m[11] = 0;
+      m[12] = posArr[0];  m[13] = posArr[1];  m[14] = posArr[2];  m[15] = 1;
+      return m;
+    }
+
+    async function captureCameraAnchor() {
+      if (!viewer) return null;
+      const snap = await viewer.inspect();
+      const cam = snap.camera;
+      if (!cam?.position || !cam?.direction || !cam?.right || !cam?.up) return null;
+      const baseDepth = Number(occMoveY.value);
+      const anchorPos = [
+        cam.position[0] + cam.direction[0] * baseDepth,
+        cam.position[1] + cam.direction[1] * baseDepth,
+        cam.position[2] + cam.direction[2] * baseDepth,
+      ];
+      return {
+        camPos: [...cam.position],
+        right: [...cam.right],
+        dir: [...cam.direction],
+        up: [...cam.up],
+        baseDepth,
+        frameMatrix: buildRightHandedCameraFrame(anchorPos, cam.right, cam.direction, cam.up),
+      };
+    }
+
+    function computeGltfModelMatrix(anchor, tx, depth, tz, scaleFactor) {
+      const p = [
+        anchor.camPos[0] + anchor.right[0] * tx + anchor.dir[0] * depth + anchor.up[0] * tz,
+        anchor.camPos[1] + anchor.right[1] * tx + anchor.dir[1] * depth + anchor.up[1] * tz,
+        anchor.camPos[2] + anchor.right[2] * tx + anchor.dir[2] * depth + anchor.up[2] * tz,
+      ];
+      const base = buildRightHandedCameraFrame(p, anchor.right, anchor.dir, anchor.up);
+      // Scale unit Box.glb into a large 480m x 120m x 360m movable occlusion wall!
+      const sx = 480 * scaleFactor;
+      const sy = 140 * scaleFactor;
+      const sz = 360 * scaleFactor;
+      const s = mapzeta.Matrix4.fromScale(new mapzeta.Cartesian3(sx, sy, sz), new mapzeta.Matrix4());
+      return mapzeta.Matrix4.multiply(base, s, new mapzeta.Matrix4());
+    }
+
+    function computeNaniteModelMatrix(anchor, tx, depth, tz, scaleFactor) {
+      const s = 1.6 * scaleFactor;
+      const p = [
+        anchor.camPos[0] + anchor.right[0] * tx + anchor.dir[0] * depth + anchor.up[0] * (tz - 90 * s),
+        anchor.camPos[1] + anchor.right[1] * tx + anchor.dir[1] * depth + anchor.up[1] * (tz - 90 * s),
+        anchor.camPos[2] + anchor.right[2] * tx + anchor.dir[2] * depth + anchor.up[2] * (tz - 90 * s),
+      ];
+      const base = buildRightHandedCameraFrame(p, anchor.right, anchor.dir, anchor.up);
+      return mapzeta.Matrix4.multiplyByUniformScale(base, s, new mapzeta.Matrix4());
+    }
+
+    async function applyOccTestModelTransform() {
+      if (!viewer || !occTestModel || !occAnchor) return;
+      if (occApplyInFlight) {
+        occApplyDirty = true;
+        return;
+      }
+      occApplyInFlight = true;
+      try {
+        do {
+          occApplyDirty = false;
+          if (!occTestModel || !occAnchor || !viewer) break;
+          const tx = Number(occMoveX.value);
+          const depth = Number(occMoveY.value);
+          const tz = Number(occMoveZ.value);
+          const sf = Number(occScale.value);
+          const isGlass = occModelGlass.checked;
+
+          if (occTestModelKind === 'gltf') {
+            const mat = computeGltfModelMatrix(occAnchor, tx, depth, tz, sf);
+            await occTestModel.configure({ modelMatrix: mat });
+            if (isGlass) {
+              await occTestModel.setFeatureStyles([
+                { target: { kind: 'model' }, style: { color: [0.22, 0.76, 1.0], alpha: 0.35 } },
+              ]);
+            } else {
+              await occTestModel.clearFeatureStyles();
+            }
+          } else if (occTestModelKind === 'nanite') {
+            // Double-buffered atomic swap: mount new pose before retiring previous MZN instance (zero flicker, full BVH/HZB).
+            const gen = occModelGen;
+            const mat = computeNaniteModelMatrix(occAnchor, tx, depth, tz, sf);
+            const nextModel = await viewer.scene.models.add({
+              type: 'mzn',
+              url: '/examples/terrainDemo/assets/arch_dam_overhang.mzn.json',
+              modelMatrix: mat,
+            });
+            await nextModel.readyPromise;
+            if (isGlass) {
+              await nextModel.setFeatureStyles([
+                { target: { kind: 'model' }, style: { color: [0.22, 0.76, 1.0], alpha: 0.35 } },
+              ]);
+            }
+            const prevModel = occTestModel;
+            if (gen !== occModelGen || occTestModelKind !== 'nanite' || !viewer) {
+              await nextModel.destroy();
+              break;
+            }
+            occTestModel = nextModel;
+            if (prevModel && prevModel !== nextModel) {
+              try {
+                await prevModel.destroy();
+              } catch {
+                // Ignore teardown race
+              }
+            }
+          }
+        } while (occApplyDirty && occTestModel);
+      } catch (err) {
+        setStatus(`移动测试模型失败: ${err instanceof Error ? err.message : String(err)}`, true);
+      } finally {
+        occApplyInFlight = false;
+      }
+    }
+
+    async function spawnOccTestModel(kind, reanchor = true) {
+      if (!viewer || rebuilding) return;
+      const gen = ++occModelGen;
+      if (occTestModel) {
+        try {
+          await occTestModel.destroy();
+        } catch {
+          // Ignore teardown race
+        }
+        occTestModel = null;
+      }
+      occTestModelKind = kind;
+      if (kind === 'none') {
+        occAnchor = null;
+        occAutoSweep.checked = false;
+        if (occSweepTimer !== null) {
+          clearInterval(occSweepTimer);
+          occSweepTimer = null;
+        }
+        $('occModelStatus').textContent = '未加载';
+        setStatus('已移除遮挡测试模型');
+        return;
+      }
+
+      if (reanchor || !occAnchor) {
+        occAnchor = await captureCameraAnchor();
+      }
+      if (!occAnchor) return;
+
+      $('occModelStatus').textContent = '加载中...';
+      try {
+        if (kind === 'gltf') {
+          const mat = computeGltfModelMatrix(
+            occAnchor,
+            Number(occMoveX.value),
+            Number(occMoveY.value),
+            Number(occMoveZ.value),
+            Number(occScale.value)
+          );
+          const addedGltf = await viewer.scene.models.add({
+            url: '/tests/browser/modelSource/fixtures/Box.glb',
+            modelMatrix: mat,
+          });
+          await addedGltf.readyPromise;
+          if (gen !== occModelGen || !viewer) {
+            await addedGltf.destroy();
+            return;
+          }
+          occTestModel = addedGltf;
+          if (occModelGlass.checked) {
+            await occTestModel.setFeatureStyles([
+              { target: { kind: 'model' }, style: { color: [0.22, 0.76, 1.0], alpha: 0.35 } },
+            ]);
+          }
+          $('occModelStatus').textContent = occModelGlass.checked ? 'glTF 玻璃就绪' : 'glTF 实体墙就绪';
+          setStatus('已放置可移动普通 glTF 遮挡墙（拖动右侧滑块或勾选自动横扫观察动态剔除）');
+        } else if (kind === 'nanite') {
+          const mat = computeNaniteModelMatrix(
+            occAnchor,
+            Number(occMoveX.value),
+            Number(occMoveY.value),
+            Number(occMoveZ.value),
+            Number(occScale.value)
+          );
+          const addedNanite = await viewer.scene.models.add({
+            type: 'mzn',
+            url: '/examples/terrainDemo/assets/arch_dam_overhang.mzn.json',
+            modelMatrix: mat,
+          });
+          await addedNanite.readyPromise;
+          if (gen !== occModelGen || !viewer) {
+            await addedNanite.destroy();
+            return;
+          }
+          occTestModel = addedNanite;
+          if (occModelGlass.checked) {
+            await occTestModel.setFeatureStyles([
+              { target: { kind: 'model' }, style: { color: [0.22, 0.76, 1.0], alpha: 0.35 } },
+            ]);
+          }
+          $('occModelStatus').textContent = occModelGlass.checked ? 'Nanite 玻璃就绪' : 'Nanite 拱坝就绪';
+          setStatus('已放置可移动 Nanite MZN 拱坝（支持双向 HZB 遮挡与半透明实时切换）');
+        }
+      } catch (err) {
+        occTestModel = null;
+        occTestModelKind = 'none';
+        occModelType.value = 'none';
+        $('occModelStatus').textContent = '加载失败';
+        setStatus(`加载测试模型失败: ${err instanceof Error ? err.message : String(err)}`, true);
+      }
+    }
+
+    occModelType.addEventListener('change', () => {
+      occMoveX.value = '0';
+      occMoveY.value = '850';
+      occMoveZ.value = '0';
+      occScale.value = '1.0';
+      syncOccSliderLabels();
+      void spawnOccTestModel(occModelType.value, true);
+    });
+
+    occModelGlass.addEventListener('change', () => {
+      if (occTestModel) {
+        $('occModelStatus').textContent =
+          occTestModelKind === 'gltf'
+            ? occModelGlass.checked
+              ? 'glTF 玻璃就绪'
+              : 'glTF 实体墙就绪'
+            : occModelGlass.checked
+              ? 'Nanite 玻璃就绪'
+              : 'Nanite 拱坝就绪';
+        void applyOccTestModelTransform();
+      }
+    });
+
+    for (const slider of [occMoveX, occMoveY, occMoveZ, occScale]) {
+      slider.addEventListener('input', () => {
+        syncOccSliderLabels();
+        void applyOccTestModelTransform();
+      });
+    }
+
+    occAnchorFrontBtn.addEventListener('click', async () => {
+      if (occModelType.value === 'none') {
+        occModelType.value = 'gltf';
+      }
+      occMoveX.value = '0';
+      occMoveY.value = '850';
+      occMoveZ.value = '0';
+      syncOccSliderLabels();
+      await spawnOccTestModel(occModelType.value, true);
+    });
+
+    occPushBehindBtn.addEventListener('click', async () => {
+      if (occModelType.value === 'none') {
+        occModelType.value = 'nanite';
+        occMoveX.value = '0';
+        occMoveY.value = '3800';
+        occMoveZ.value = '-900';
+        occScale.value = '0.6';
+        syncOccSliderLabels();
+        await spawnOccTestModel('nanite', true);
+        return;
+      }
+      occMoveX.value = '0';
+      occMoveY.value = '3800';
+      occMoveZ.value = '-900';
+      occScale.value = '0.6';
+      syncOccSliderLabels();
+      await applyOccTestModelTransform();
+    });
+
+    occAutoSweep.addEventListener('change', () => {
+      if (occSweepTimer !== null) {
+        clearInterval(occSweepTimer);
+        occSweepTimer = null;
+      }
+      if (occAutoSweep.checked) {
+        if (occModelType.value === 'none') {
+          occModelType.value = 'gltf';
+          void spawnOccTestModel('gltf', true);
+        }
+        occSweepPhase = 0;
+        occSweepTimer = setInterval(() => {
+          if (!occTestModel || !occAnchor) return;
+          occSweepPhase += 0.08;
+          const x = Math.round(Math.sin(occSweepPhase) * 1400);
+          occMoveX.value = String(x);
+          syncOccSliderLabels();
+          void applyOccTestModelTransform();
+        }, 50);
+      }
+    });
+
+    // Low-rate HUD polling (4 Hz)
+    setInterval(async () => {
+      if (!viewer || rebuilding) return;
+      try {
+        const wantsNaniteDraws = occTestModelKind === 'nanite' || engineeringPatch !== null;
+        const snap = await viewer.inspect(wantsNaniteDraws ? { naniteDraws: true } : undefined);
+        const now = performance.now();
+        const dt = (now - lastInspectTime) / 1000;
+        if (lastFrameSerial > 0 && dt > 0.1) {
+          const fps = (snap.frameSerial - lastFrameSerial) / dt;
+          fpsBadge.textContent = `${fps.toFixed(0)} FPS`;
+        }
+        lastFrameSerial = snap.frameSerial;
+        lastInspectTime = now;
+
+        const g = snap.globe;
+        if (g) {
+          const terrainCfg = g.terrain;
+          if (!terrainCfg) {
+            $('stEncoding').textContent = '纯椭球体';
+            $('stTopology').textContent = `16×16 / uint16${g.wireframe ? ' + WF' : ''}`;
+          } else if (terrainCfg.kind === 'quantizedMesh') {
+            $('stEncoding').textContent = `QM 1.0 · 法线:${terrainCfg.normalMode}`;
+            $('stTopology').textContent = `自适应 TIN${g.wireframe ? ' + WF' : ''}`;
+          } else {
+            const enc = terrainCfg.encoding;
+            $('stEncoding').textContent =
+              enc.kind === 'rgb24'
+                ? `rgb24 ${(enc.interval * 1000).toFixed(1)}mm · ${terrainCfg.normalMode}`
+                : `${enc.kind} · ${terrainCfg.normalMode}`;
+            const gs = terrainCfg.gridSize ?? 16;
+            $('stTopology').textContent = `${gs}×${gs} / ${gs > 129 ? 'uint32' : 'uint16'}${g.wireframe ? ' + WF' : ''}`;
+          }
+          $('stTiles').textContent = `${g.renderedTiles} / ${g.tiles}`;
+          $('stLevel').textContent = `L${g.maximumRenderedLevel} / ${g.loadingTiles + g.queuedTiles}`;
+          const ns = g.naniteStats;
+          occHzbBadge.textContent = naniteHzbCheck.checked ? 'HZB 开' : 'HZB 关';
+          occHzbBadge.style.color = naniteHzbCheck.checked ? '#7ee8c9' : '#ffb8b8';
+          occQuickHzbBtn.textContent = `切换 HZB 遮挡剔除对比（当前：${naniteHzbCheck.checked ? '开' : '关'}）`;
+          if (ns && ns.enabled) {
+            const occ = ns.culledOcclusionClusters || 0;
+            const rec = ns.recoveredOcclusionClusters || 0;
+            const culled =
+              ns.culledFrustumClusters + ns.culledHorizonClusters + (ns.culledBackfaceClusters || 0) + occ;
+            const occTag = occ > 0 ? ` 遮挡${occ}${rec > 0 ? `/补${rec}` : ''}` : '';
+            const bfTag = ns.culledBackfaceClusters > 0 ? ` 背${ns.culledBackfaceClusters}` : '';
+            const modeTag =
+              ns.mode === 'hybrid'
+                ? 'B+C·混合'
+                : ns.mode === 'nativeTin'
+                  ? 'B·原生TIN'
+                  : 'C·高度场';
+            $('stNaniteClusters').textContent = `[${modeTag}] ${ns.visibleClusters} 可见 / ${culled} 剔除${occTag}${bfTag}`;
+            const trisK =
+              ns.renderedTriangles >= 1000
+                ? `${(ns.renderedTriangles / 1000).toFixed(1)}k`
+                : `${ns.renderedTriangles}`;
+            if (ns.mode === 'nativeTin') {
+              const bankMb = (ns.tinBankGpuBytes / (1024 * 1024)).toFixed(1);
+              $('stNaniteDetail').textContent = `${trisK} Δ · L${ns.maxDepthUsed} · ${ns.tinClusterCount}簇 (${bankMb}MB)`;
+            } else {
+              const atlasMb = (ns.atlasGpuBytes / (1024 * 1024)).toFixed(1);
+              $('stNaniteDetail').textContent = `${trisK} Δ · D${ns.maxDepthUsed} · ${ns.residentAtlasTiles}/${ns.atlasCapacity} (${atlasMb}MB)`;
+            }
+
+            // Update dedicated right-side Occlusion Monitor panel
+            const inFrustumTotal = ns.visibleClusters + occ;
+            const occPct = inFrustumTotal > 0 ? (occ / inFrustumTotal) * 100 : 0;
+            $('occVisClusters').textContent = ns.visibleClusters.toLocaleString();
+            $('occVisTris').textContent = trisK;
+            $('occVisSub').textContent = occ > 0 ? `HZB 已剔除 ${occ.toLocaleString()} 簇` : `视锥内共 ${inFrustumTotal.toLocaleString()} 簇`;
+            $('occVisSub').className = `kpi-delta ${occ > 0 ? 'good' : ''}`;
+            $('occTriSub').textContent = `${ns.renderedTriangles.toLocaleString()} 三角`;
+            $('occTriSub').className = 'kpi-delta';
+            $('occRateText').textContent = `${occPct.toFixed(1)}% (${occ}/${inFrustumTotal})`;
+            $('occRateBar').style.width = `${Math.min(100, occPct).toFixed(1)}%`;
+            $('occModeText').textContent =
+              ns.mode === 'hybrid'
+                ? '路线 B+C · 混合（编辑区细分）'
+                : ns.mode === 'nativeTin'
+                  ? '路线 B · 原生不规则 TIN'
+                  : '路线 C · 高度图集细分';
+            $('occCulledOcc').textContent = occ.toLocaleString();
+            $('occRecovered').textContent = rec.toLocaleString();
+            $('occCulledFrustum').textContent = ns.culledFrustumClusters.toLocaleString();
+            $('occCulledBackface').textContent = (ns.culledBackfaceClusters || 0).toLocaleString();
+            $('occCulledHorizon').textContent = ns.culledHorizonClusters.toLocaleString();
+            $('occTotalCand').textContent = `${(ns.visibleClusters + culled).toLocaleString()} / ${ns.activeSeedTiles}`;
+          } else {
+            $('stNaniteClusters').textContent = '关闭（经典静态网格）';
+            $('stNaniteDetail').textContent = '-';
+            $('occVisClusters').textContent = '-';
+            $('occVisTris').textContent = '-';
+            $('occVisSub').textContent = '-';
+            $('occTriSub').textContent = '-';
+            $('occRateText').textContent = '0.0%';
+            $('occRateBar').style.width = '0%';
+            $('occModeText').textContent = 'Terrain Nanite 已关闭';
+          }
+        }
+        const nd = snap.gpu?.naniteDraws;
+        if (nd && wantsNaniteDraws) {
+          $('occModelOpaque').textContent = `${nd.opaqueDrawnClusters} / ${nd.opaqueCandidateClusters} 簇 (${nd.opaqueDrawnTriangles.toLocaleString()} Δ)`;
+          $('occModelGlassStat').textContent = `${nd.glassDrawnClusters} / ${nd.glassCandidateClusters} 簇 (${nd.glassDrawnTriangles.toLocaleString()} Δ)`;
+        } else {
+          $('occModelOpaque').textContent = occTestModelKind === 'gltf' ? 'glTF 走 OcclusionPass' : '-';
+          $('occModelGlassStat').textContent = occTestModelKind === 'gltf' && occModelGlass.checked ? 'glTF OIT 半透明' : '-';
+        }
+        if (snap.camera?.position) {
+          const c = mapzeta.Cartographic.fromCartesian(
+            new mapzeta.Cartesian3(snap.camera.position[0], snap.camera.position[1], snap.camera.position[2])
+          );
+          if (c) {
+            const lon = ((c.longitude * 180) / Math.PI).toFixed(3);
+            const lat = ((c.latitude * 180) / Math.PI).toFixed(3);
+            const alt = c.height >= 1000 ? `${(c.height / 1000).toFixed(2)} km` : `${c.height.toFixed(0)} m`;
+            $('stCam').textContent = `${lon}°, ${lat}°, ${alt}`;
+          }
+        }
+        if (snap.gpu) {
+          $('stGpu').textContent = `${snap.gpu.buffers} buf / ${snap.gpu.textures} tex`;
+        }
+        if (now - lastCacheStatsTime >= 1000) {
+          lastCacheStatsTime = now;
+          const cs = await viewer.scene.resourceCache.getStats();
+          const mb = (cs.bytes / (1024 * 1024)).toFixed(1);
+          $('stCache').textContent = `命中 ${cs.hits} / 回源 ${cs.misses} · ${cs.entries}条 (${mb}MB)`;
+        }
+      } catch {
+        // Ignore transient inspect during viewer rebuild
+      }
+    }, 250);
+
+    // Hydrate saved Cesium ion token & optional URL parameters (?ionToken=...&source=...&preset=...&wireframe=1)
+    try {
+      const savedToken = localStorage.getItem(ION_TOKEN_STORAGE_KEY);
+      if (savedToken) {
+        cesiumIonToken.value = savedToken;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    const urlParams = new URLSearchParams(window.location.search);
+    const paramToken = urlParams.get('ionToken');
+    if (paramToken && paramToken.trim().length > 0) {
+      cesiumIonToken.value = paramToken.trim();
+      try {
+        localStorage.setItem(ION_TOKEN_STORAGE_KEY, paramToken.trim());
+      } catch {
+        // Ignore storage errors
+      }
+      sourceSelect.value = 'cesiumIon';
+      urlParams.delete('ionToken');
+      const cleaned = urlParams.toString();
+      history.replaceState(null, '', `${window.location.pathname}${cleaned ? `?${cleaned}` : ''}`);
+    }
+    const paramSource = urlParams.get('source');
+    if (paramSource && [...sourceSelect.options].some((o) => o.value === paramSource)) {
+      sourceSelect.value = paramSource;
+    } else if (cesiumIonToken.value.trim().length > 0 && !paramSource) {
+      sourceSelect.value = 'cesiumIon';
+    }
+    const paramPreset = urlParams.get('preset');
+    if (paramPreset && PRESETS[paramPreset]) {
+      currentPresetKey = paramPreset;
+      document.querySelectorAll('button[data-preset]').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.preset === paramPreset);
+      });
+      const p = PRESETS[paramPreset];
+      if (!paramSource && p.preferredSource) {
+        sourceSelect.value = p.preferredSource;
+      }
+      if (p.enableUnderwater) {
+        underwaterCheck.checked = true;
+        bathymetricRampCheck.checked = Boolean(p.bathymetricRamp);
+        contourRange.value = String(p.contourInterval ?? 500);
+        contourVal.textContent = contourRange.value === '0' ? '关' : `${contourRange.value} m`;
+        if (p.exaggeration !== undefined) {
+          exagRange.value = String(p.exaggeration);
+          exagVal.textContent = `${p.exaggeration.toFixed(1)}×`;
+        }
+      }
+    }
+    const paramExag = urlParams.get('exag');
+    if (paramExag !== null && Number.isFinite(Number(paramExag))) {
+      exagRange.value = paramExag;
+      exagVal.textContent = `${Number(paramExag).toFixed(1)}×`;
+    }
+    const paramMod = urlParams.get('mod');
+    if (paramMod && [...modDemoSelect.options].some((o) => o.value === paramMod)) {
+      modDemoSelect.value = paramMod;
+    }
+    if (urlParams.get('underwater') === '1') {
+      underwaterCheck.checked = true;
+    }
+    if (urlParams.get('ramp') === '1') {
+      bathymetricRampCheck.checked = true;
+    }
+    const paramContour = urlParams.get('contour');
+    if (paramContour !== null && Number.isFinite(Number(paramContour))) {
+      contourRange.value = paramContour;
+      contourVal.textContent = paramContour === '0' ? '关' : `${paramContour} m`;
+    }
+    const paramSea = urlParams.get('seaLevel');
+    if (paramSea !== null && Number.isFinite(Number(paramSea))) {
+      seaLevelRange.value = paramSea;
+      seaLevelVal.textContent = `${paramSea} m`;
+    }
+    if (urlParams.get('wireframe') === '1') {
+      wireframeCheck.checked = true;
+    }
+    const paramDebug = urlParams.get('debug');
+    if (paramDebug && [...naniteDebugSelect.options].some((o) => o.value === paramDebug)) {
+      naniteDebugSelect.value = paramDebug;
+    }
+    syncSourceInputs();
+
+    await recreateViewer();
+  </script>
+</body>
+</html>

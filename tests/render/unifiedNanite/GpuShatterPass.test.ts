@@ -241,3 +241,66 @@ test('GpuShatterPass allocates 8KB MaterialTable at binding 7, advances airborne
   pass.destroy();
   assert.equal(mock.liveBackings.size, 0);
 });
+
+test('GpuShatterPass enforces P1-6 clear-before-spawn, 0-dispatch idle fast path, and C3 Final HZB visibility cull', () => {
+  const mock = createMockShatterBackend();
+  const pass = new GpuShatterPass(mock.backend);
+  pass.ensureReady();
+
+  const fakeUniformBuffer = {} as GPUBuffer;
+  const fakeHzbView = { label: 'finalHzb' } as unknown as GPUTextureView;
+  const activeFrame: GpuShatterSimFrame = {
+    programLabel: 'mass-destruction:blast:feature:2',
+    uniformBuffer: fakeUniformBuffer,
+    uniformByteLength: MASS_DESTRUCTION_UNIFORM_BYTES,
+    timeSeconds: 0.1,
+    fixedStepSeconds: 1 / 60,
+    lastSubSteps: 1,
+    didStepThisFrame: true,
+    originEcef: [0, 0, 0],
+    paused: false,
+    sleeping: false,
+  };
+
+  // P1-6: clear() followed by encodePendingReset() BEFORE same-frame spawn must NOT clear again during encodeCompute.
+  pass.clear();
+  pass.ensureReady();
+  mock.clears.length = 0;
+  mock.dispatches.length = 0;
+  pass.encodePendingReset(mock.makeEncoder());
+  assert.equal(
+    mock.clears.some((c) => c.label === 'gpuShatter.spawnQueue' && c.offset === 0 && c.size === 4),
+    true,
+    'encodePendingReset must clear spawnQueue before NaniteFeatureTransformPass emits same-frame spawns'
+  );
+  mock.clears.length = 0;
+  pass.encodeCompute(mock.makeEncoder(), activeFrame);
+  assert.equal(
+    mock.clears.some((c) => c.label === 'gpuShatter.spawnQueue'),
+    false,
+    'encodeCompute must NOT re-clear spawnQueue after encodePendingReset ran in the same frame'
+  );
+  // C3 visibility cull must dispatch gpuShatter.visibilityPipeline on Final HZB after spawn.
+  pass.encodeVisibilityCull(mock.makeEncoder(), fakeHzbView, 1280, 720, true);
+  assert.equal(
+    mock.dispatches.some((d) => d.pipeline === 'gpuShatter.visibilityPipeline'),
+    true,
+    'C3 visibility cull must dispatch gpuShatter.visibilityPipeline when shards spawned'
+  );
+  pass.settle(true);
+
+  // Idle/sleeping frame after grace window expires must skip spawn/step dispatches cleanly (0 compute dispatches).
+  (pass as unknown as { _graceFramesAfterSpawn: number; _airborneShards: number })._graceFramesAfterSpawn = 0;
+  (pass as unknown as { _graceFramesAfterSpawn: number; _airborneShards: number })._airborneShards = 0;
+  mock.dispatches.length = 0;
+  pass.encodeCompute(mock.makeEncoder(), {
+    ...activeFrame,
+    didStepThisFrame: false,
+    lastSubSteps: 0,
+    sleeping: true,
+  });
+  assert.equal(mock.dispatches.length, 0, 'idle settled shatter pool must execute 0 compute dispatches');
+
+  pass.destroy();
+  assert.equal(mock.liveBackings.size, 0);
+});

@@ -1,0 +1,59 @@
+{
+  "format": "mzn-v1",
+  "version": 1,
+  "coordinateSystem": {
+    "upAxis": "Z",
+    "units": "meters",
+    "boundsMin": [
+      -221.6864471435547,
+      -150.600341796875,
+      0
+    ],
+    "boundsMax": [
+      221.6864471435547,
+      70,
+      180
+    ]
+  },
+  "streaming": {
+    "pageBudgetBytes": 65536,
+    "maxGpuChunksPerPage": 64,
+    "packMode": "discrete",
+    "codec": "raw"
+  },
+  "root": {
+    "uri": "arch_dam_overhang.root.bin",
+    "byteLength": 51632,
+    "crc32": 3177144326
+  },
+  "packs": [],
+  "materials": [
+    {
+      "name": "arch_dam_overhang_rock",
+      "baseColorFactor": [
+        0.76,
+        0.72,
+        0.64,
+        1
+      ],
+      "roughnessFactor": 0.82,
+      "metallicFactor": 0,
+      "alphaMode": "OPAQUE",
+      "alphaCutoff": 0.5,
+      "doubleSided": true,
+      "texCoord": 0,
+      "albedoTexCoord": 0,
+      "armTexCoord": 0,
+      "normalTexCoord": 0
+    }
+  ],
+  "summary": {
+    "meshCount": 1,
+    "instanceCount": 1,
+    "totalPages": 1,
+    "totalClusters": 28,
+    "sourceTriangles": 3528,
+    "rootTriangles": 3528,
+    "maxUvSets": 0
+  }
+}

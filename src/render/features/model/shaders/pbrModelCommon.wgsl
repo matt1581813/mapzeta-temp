@@ -1,8 +1,8 @@
 // Shared stage-neutral ABI structs, @group(0)/@group(1) uniform bindings, and material flags
 // for ordinary textured PBR glTF vertex and fragment shaders.
 struct PbrModelDrawUniforms {
-  anchorHigh: vec4f,
-  anchorLow: vec4f,
+  anchorHigh: vec4f, // xyz: anchorHigh, w: alphaCutoff (MASK)
+  anchorLow: vec4f,  // xyz: anchorLow, w: transmissionFactor (KHR_materials_transmission)
   mvp: mat4x4f,
   prevAnchorHigh: vec4f,
   prevAnchorLow: vec4f,
@@ -36,3 +36,5 @@ const PBR_FLAG_ARM_BC4: u32 = 16u;
 const PBR_FLAG_DOUBLE_SIDED: u32 = 32u;
 const PBR_FLAG_PREV_VALID: u32 = 64u;
 const PBR_FLAG_STATIONARY: u32 = 128u;
+const PBR_FLAG_ALPHA_MASK: u32 = 256u;
+const PBR_FLAG_TRANSMISSION: u32 = 512u;

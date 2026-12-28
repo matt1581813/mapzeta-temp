@@ -1,4 +1,4 @@
-import type { TerrainMeshData } from './TerrainMeshData.js';
+import type { TerrainIndexArray, TerrainMeshData } from './TerrainMeshData.js';
 
 /** One drawn tile's immutable source normals and retained mutable preparation workspace. */
 export interface TerrainNormalPatch {
@@ -148,7 +148,7 @@ function _compare(a: TerrainNormalPatch, b: TerrainNormalPatch): number {
  */
 function _interpolate(
   source: TerrainNormalPatch,
-  edge: Uint16Array<ArrayBuffer>,
+  edge: TerrainIndexArray,
   u: number,
   v: number,
   output: Float32Array<ArrayBuffer>,

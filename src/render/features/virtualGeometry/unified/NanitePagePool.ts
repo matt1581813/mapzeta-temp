@@ -226,7 +226,8 @@ export class NanitePagePool {
   installCompactPage(
     owner: NanitePoolPageOwner,
     pageKey: number,
-    clusters: readonly CompactClusterUpload[]
+    clusters: readonly CompactClusterUpload[],
+    options?: { readonly sharePinnedChunk?: boolean }
   ): ResidentPageHandle | undefined {
     if (this._destroyed) {
       throw new Error('NanitePagePool is destroyed.');
@@ -257,19 +258,71 @@ export class NanitePagePool {
       chunkPacks.push(currentPack);
     }
 
+    const useSharedChunk =
+      options?.sharePinnedChunk === true &&
+      chunkPacks.length === 1 &&
+      currentWords > 0 &&
+      currentWords < NANITE_CHUNK_WORDS;
+    let sharedSlot: { readonly chunkId: number; usedWords: number } | undefined;
+    let sharedBaseWord = 0;
+    let sharedAllocatedNew = false;
+
     const allocatedChunkIds: number[] = [];
     const rollbackChunks = () => {
+      if (sharedSlot !== undefined) {
+        sharedSlot.usedWords = sharedBaseWord;
+        const prevRef = this._sharedChunkRefCount.get(sharedSlot.chunkId) ?? 0;
+        if (sharedAllocatedNew || prevRef <= 1) {
+          this._sharedChunkRefCount.delete(sharedSlot.chunkId);
+          const idx = this._openSharedChunks.indexOf(sharedSlot);
+          if (idx !== -1) {
+            this._openSharedChunks.splice(idx, 1);
+          }
+          this._freeChunkId(sharedSlot.chunkId);
+        } else {
+          this._sharedChunkRefCount.set(sharedSlot.chunkId, prevRef - 1);
+        }
+        return;
+      }
       for (const chunkId of allocatedChunkIds) {
         this._freeChunkId(chunkId);
       }
     };
-    for (let i = 0; i < chunkPacks.length; i++) {
-      const chunkId = this._allocateChunkLowestFirst();
-      if (chunkId === -1) {
-        rollbackChunks();
-        return undefined;
+
+    if (useSharedChunk) {
+      for (let i = 0; i < this._openSharedChunks.length; i++) {
+        const candidate = this._openSharedChunks[i]!;
+        if (candidate.usedWords + currentWords <= NANITE_CHUNK_WORDS) {
+          sharedSlot = candidate;
+          sharedBaseWord = candidate.usedWords;
+          break;
+        }
       }
-      allocatedChunkIds.push(chunkId);
+      if (sharedSlot === undefined) {
+        const cid = this._allocateChunkLowestFirst();
+        if (cid === -1) {
+          return undefined;
+        }
+        sharedSlot = { chunkId: cid, usedWords: 0 };
+        sharedBaseWord = 0;
+        sharedAllocatedNew = true;
+        this._openSharedChunks.push(sharedSlot);
+      }
+      sharedSlot.usedWords = sharedBaseWord + currentWords;
+      this._sharedChunkRefCount.set(
+        sharedSlot.chunkId,
+        (this._sharedChunkRefCount.get(sharedSlot.chunkId) ?? 0) + 1
+      );
+      allocatedChunkIds.push(sharedSlot.chunkId);
+    } else {
+      for (let i = 0; i < chunkPacks.length; i++) {
+        const chunkId = this._allocateChunkLowestFirst();
+        if (chunkId === -1) {
+          rollbackChunks();
+          return undefined;
+        }
+        allocatedChunkIds.push(chunkId);
+      }
     }
 
     try {
@@ -331,7 +384,7 @@ export class NanitePagePool {
       const chunkId = allocatedChunkIds[chunkIdx]!;
       const bank = Math.floor(chunkId / this.geometry.chunksPerBank);
       const localChunk = chunkId % this.geometry.chunksPerBank;
-      const chunkBaseWord = localChunk * NANITE_CHUNK_WORDS;
+      const chunkBaseWord = localChunk * NANITE_CHUNK_WORDS + (sharedSlot !== undefined ? sharedBaseWord : 0);
       const bankBuf = this._banks[bank]!.buffer;
       let usedChunkWords = 0;
       for (const item of pack) {
@@ -391,6 +444,12 @@ export class NanitePagePool {
         );
       }
       queue.writeBuffer(bankBuf, chunkBaseWord * 4, chunkScratch.subarray(0, usedChunkWords));
+      if (sharedSlot !== undefined && sharedSlot.usedWords >= NANITE_CHUNK_WORDS - 64) {
+        const idx = this._openSharedChunks.indexOf(sharedSlot);
+        if (idx !== -1) {
+          this._openSharedChunks.splice(idx, 1);
+        }
+      }
     }
 
     const handle: ResidentPageHandle = {
@@ -400,7 +459,7 @@ export class NanitePagePool {
       chunkIds: Uint32Array.from(allocatedChunkIds),
       clusterSlots,
       clusters: placements,
-      byteLength: chunkPacks.length * NANITE_CHUNK_BYTES,
+      byteLength: sharedSlot !== undefined ? currentWords * 4 : chunkPacks.length * NANITE_CHUNK_BYTES,
       forceF32: true,
       pinCount: 1,
     };

@@ -165,7 +165,8 @@ export class SceneWorkerRuntime {
             backend,
             this._resources,
             command.globe,
-            command.surface.pixelRatio ?? 1
+            command.surface.pixelRatio ?? 1,
+            this._resourceCache
           );
           scene.setSurface(this._globe);
         }
@@ -440,6 +441,15 @@ export class SceneWorkerRuntime {
             (this._globe.enableLighting || this._environment !== undefined)
           ) {
             this._environmentOwner().setGlobe(this._globe);
+          }
+          if (command.patch.wireframe === true) {
+            await this._globe.prepareWireframe();
+          }
+          if (
+            command.patch.nanite !== undefined ||
+            (command.patch.modifications !== undefined && this._globe.naniteEnabled)
+          ) {
+            await this._globe.prepareNanite();
           }
         }
         if (command.type === 'createImageryLayer') {

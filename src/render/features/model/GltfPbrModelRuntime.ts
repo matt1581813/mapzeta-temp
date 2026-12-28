@@ -31,13 +31,18 @@ import { SvtTextureBank } from '../../gpu/textures/svt/SvtTextureBank.js';
 import { TextureMipmapGenerator } from '../../gpu/textures/TextureMipmapGenerator.js';
 import { uploadDecodedTexture2D, uploadImageBitmap2D } from '../../gpu/textures/TextureUploader.js';
 import type { FrameView } from '../../pipeline/contracts/FrameView.js';
+import type { SceneDepthSnapshot } from '../../pipeline/contracts/SceneDepth.js';
+import type { SharedHzbHistoryContext } from '../../pipeline/contracts/SceneGeometryWork.js';
+import type { OcclusionBatch, OcclusionPass } from '../occlusion/OcclusionPass.js';
 import type { CacheBinding } from '../../resources/CacheByteClient.js';
 import { fetchCachedBytes } from '../../resources/fetchCachedBytes.js';
 import type { ResourceClient } from '../../resources/ResourceClient.js';
 import type { TemporalGeometry } from '../temporalReconstruction/TemporalGeometry.js';
 import { GLTF_TO_LOCAL } from './ModelCollectionTypes.js';
+import type { BindGroupLayoutRecord } from '../../gpu/shaders/BindGroupLayoutCache.js';
 import {
   PBR_MODEL_DRAW_UNIFORM_BYTES,
+  PBR_MODEL_FLAG_ALPHA_MASK,
   PBR_MODEL_FLAG_ARM_BC4,
   PBR_MODEL_FLAG_DOUBLE_SIDED,
   PBR_MODEL_FLAG_HAS_ALBEDO,
@@ -46,10 +51,22 @@ import {
   PBR_MODEL_FLAG_NORMAL_BC5,
   PBR_MODEL_FLAG_PREV_VALID,
   PBR_MODEL_FLAG_STATIONARY,
+  PBR_MODEL_FLAG_TRANSMISSION,
   PBR_MODEL_VIEW_UNIFORM_BYTES,
   PbrModelProgram,
   type PbrModelShaderVariant,
 } from './PbrModelProgram.js';
+
+function pbrAlphaFlags(mat: GltfPbrMaterialSpec): number {
+  let flags = 0;
+  if (mat.alphaMode === 'MASK') {
+    flags |= PBR_MODEL_FLAG_ALPHA_MASK;
+  }
+  if (mat.transmissionFactor > 0.05) {
+    flags |= PBR_MODEL_FLAG_TRANSMISSION;
+  }
+  return flags;
+}
 
 const DRAW_UNIFORM_STRIDE = 512; // >= 288 B, aligned to 256 B WebGPU minUniformBufferOffsetAlignment
 const INITIAL_DRAW_CAPACITY = 64;
@@ -115,6 +132,8 @@ interface GpuGeometryBuffers {
   readonly indices: GPUBuffer;
   readonly indexFormat: GPUIndexFormat;
   readonly indexCount: number;
+  readonly localMin: readonly [number, number, number];
+  readonly localMax: readonly [number, number, number];
 }
 
 interface GpuMaterialResource {
@@ -123,6 +142,9 @@ interface GpuMaterialResource {
   readonly bindGroup: GPUBindGroup;
   readonly ownedTextures: GPUTexture[];
   readonly flags: number;
+  readonly translucent: boolean;
+  readonly alphaCutoff: number;
+  readonly transmissionFactor: number;
   readonly baseColorFactor: readonly [number, number, number, number];
   readonly roughnessFactor: number;
   readonly metallicFactor: number;
@@ -164,6 +186,7 @@ interface MountedDrawItem {
   readonly doubleSided: boolean;
   readonly jpegRef: MutableJpegBlockDrawRef | undefined;
   worldMatrix: Matrix4;
+  prevWorldMatrix: Matrix4;
   linearWorld: Matrix4;
   prevLinearWorld: Matrix4;
   mirrored: boolean;
@@ -178,6 +201,7 @@ interface MountedDrawItem {
   movedSinceCommit: boolean;
   prevMvpValid: boolean;
   dynamicOffset: number;
+  frameSlot: number;
 }
 
 export interface MountedGltfPbrModel {
@@ -318,6 +342,8 @@ export class GltfPbrModelRuntime {
   private readonly _svtSlotRefCounts = new Int32Array(256);
   private readonly _svtKeyToSlot = new Map<string, number>();
   private readonly _preparedTargets = new Set<string>();
+  private readonly _preparedOitFormats = new Set<GPUTextureFormat>();
+  private _oitCollectLayout: BindGroupLayoutRecord | undefined;
   private readonly _jpegProgressiveTasks = new Map<string, JpegProgressiveTask>();
   private _jpegProgressiveInFlight = 0;
   private _ntcDecoder: NtcGpuDecoder | undefined;
@@ -344,9 +370,15 @@ export class GltfPbrModelRuntime {
   private readonly _viewStaging = new ArrayBuffer(PBR_MODEL_VIEW_UNIFORM_BYTES);
   private readonly _viewFloats = new Float32Array(this._viewStaging);
   private _frameSerial = 0;
+  private _opaqueRevision = 0;
   private _hasDynamicMotion = false;
   private readonly _preparedFrameDraws: MountedDrawItem[] = [];
   private _frameJpegDraws: MountedJpegBlockDrawRef[] = [];
+  private _occlusionBatch: OcclusionBatch | undefined;
+  private _occlusionCapacity = 0;
+  private _frameOcclusionActive = false;
+  private _framePostPending = false;
+  private _frameGlassOcclusionActive = false;
   private _destroyed = false;
 
   private constructor(
@@ -485,8 +517,38 @@ export class GltfPbrModelRuntime {
     return false;
   }
 
+  get hasOpaqueDraws(): boolean {
+    for (const m of this._models.values()) {
+      if (m.visible && !m.destroyed) {
+        for (const d of m.draws) {
+          if (!d.material.translucent) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  get hasTranslucentDraws(): boolean {
+    for (const m of this._models.values()) {
+      if (m.visible && !m.destroyed) {
+        for (const d of m.draws) {
+          if (d.material.translucent) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
   get hasDynamicMotion(): boolean {
     return this._hasDynamicMotion;
+  }
+
+  get opaqueRevision(): number {
+    return this._opaqueRevision;
   }
 
   async prepareColorFormat(colorFormat: GPUTextureFormat, temporal: boolean): Promise<void> {
@@ -504,7 +566,40 @@ export class GltfPbrModelRuntime {
     if (this.program.hasVariant('svt')) {
       variants.push('svt');
     }
-    await Promise.all(variants.map((v) => this.program.ensurePipelinesForFormat(v, colorFormat, temporal)));
+    const jobs: Promise<void>[] = variants.map((v) =>
+      this.program.ensurePipelinesForFormat(v, colorFormat, temporal)
+    );
+    if (this._oitCollectLayout !== undefined && this.hasTranslucentDraws) {
+      this._preparedOitFormats.add(colorFormat);
+      for (const v of variants) {
+        jobs.push(this.program.ensureOitPipelinesForFormat(v, colorFormat, this._oitCollectLayout));
+      }
+    }
+    await Promise.all(jobs);
+  }
+
+  async prepareGlass(
+    colorFormat: GPUTextureFormat,
+    oitCollectLayout: BindGroupLayoutRecord
+  ): Promise<void> {
+    if (this._destroyed) {
+      return;
+    }
+    this._oitCollectLayout = oitCollectLayout;
+    this._preparedOitFormats.add(colorFormat);
+    const variants: PbrModelShaderVariant[] = ['standard'];
+    if (this.program.hasVariant('ntcSample')) {
+      variants.push('ntcSample');
+    }
+    if (this.program.hasVariant('jpegBlock')) {
+      variants.push('jpegBlock');
+    }
+    if (this.program.hasVariant('svt')) {
+      variants.push('svt');
+    }
+    await Promise.all(
+      variants.map((v) => this.program.ensureOitPipelinesForFormat(v, colorFormat, oitCollectLayout))
+    );
   }
 
   configureSvt(options: SvtControlOptions): void {
@@ -587,6 +682,8 @@ export class GltfPbrModelRuntime {
           ),
           indexFormat: g.indices instanceof Uint32Array ? 'uint32' : 'uint16',
           indexCount: g.indexCount,
+          localMin: g.minimum,
+          localMax: g.maximum,
         });
       }
 
@@ -823,7 +920,10 @@ export class GltfPbrModelRuntime {
                   variant: 'svt',
                   bindGroup: svtBank.forwardBindGroup,
                   ownedTextures: [],
-                  flags: mat.doubleSided ? PBR_MODEL_FLAG_DOUBLE_SIDED : 0,
+                  flags: (mat.doubleSided ? PBR_MODEL_FLAG_DOUBLE_SIDED : 0) | pbrAlphaFlags(mat),
+                  translucent: mat.translucent,
+                  alphaCutoff: mat.alphaCutoff,
+                  transmissionFactor: mat.transmissionFactor,
                   baseColorFactor: mat.baseColorFactor,
                   roughnessFactor: mat.roughnessFactor,
                   metallicFactor: mat.metallicFactor,
@@ -922,13 +1022,19 @@ export class GltfPbrModelRuntime {
               for (let k = 0; k < matKeys.length; k++) {
                 const { idx, mat, cacheKey } = matKeys[k]!;
                 const handle = handles[k]!;
-                const flags = PBR_MODEL_FLAG_HAS_ALBEDO | (mat.doubleSided ? PBR_MODEL_FLAG_DOUBLE_SIDED : 0);
+                const flags =
+                  PBR_MODEL_FLAG_HAS_ALBEDO |
+                  (mat.doubleSided ? PBR_MODEL_FLAG_DOUBLE_SIDED : 0) |
+                  pbrAlphaFlags(mat);
                 const matRes: GpuMaterialResource = {
                   name: mat.name,
                   variant: 'jpegBlock',
                   bindGroup: handle.bindGroup,
                   ownedTextures: [],
                   flags,
+                  translucent: mat.translucent,
+                  alphaCutoff: mat.alphaCutoff,
+                  transmissionFactor: mat.transmissionFactor,
                   baseColorFactor: mat.baseColorFactor,
                   roughnessFactor: mat.roughnessFactor,
                   metallicFactor: mat.metallicFactor,
@@ -1048,6 +1154,7 @@ export class GltfPbrModelRuntime {
                 }
               : undefined,
           worldMatrix: Matrix4.clone(localMatrix),
+          prevWorldMatrix: Matrix4.clone(localMatrix),
           linearWorld: Matrix4.clone(Matrix4.IDENTITY),
           prevLinearWorld: Matrix4.clone(Matrix4.IDENTITY),
           mirrored: false,
@@ -1062,6 +1169,7 @@ export class GltfPbrModelRuntime {
           movedSinceCommit: true,
           prevMvpValid: false,
           dynamicOffset: 0,
+          frameSlot: 0,
         };
       });
 
@@ -1084,6 +1192,9 @@ export class GltfPbrModelRuntime {
       this._models.set(modelId, record);
 
       const bounds = this._applyPlacement(record, params.modelMatrix, params.scale);
+      if (record.visible && record.draws.some((d) => !d.material.translucent)) {
+        this._opaqueRevision++;
+      }
       const diagnostics = materials.map((m) => m.diagnostic);
 
       return {
@@ -1094,6 +1205,9 @@ export class GltfPbrModelRuntime {
         setVisible: (v: boolean) => {
           if (record.visible !== v) {
             record.visible = v;
+            if (record.draws.some((d) => !d.material.translucent)) {
+              this._opaqueRevision++;
+            }
             if (!v) {
               for (const draw of record.draws) {
                 draw.hasPrev = false;
@@ -1188,13 +1302,19 @@ export class GltfPbrModelRuntime {
         fetchBytes,
         signal,
       });
-      const flags = PBR_MODEL_FLAG_HAS_ALBEDO | (mat.doubleSided ? PBR_MODEL_FLAG_DOUBLE_SIDED : 0);
+      const flags =
+        PBR_MODEL_FLAG_HAS_ALBEDO |
+        (mat.doubleSided ? PBR_MODEL_FLAG_DOUBLE_SIDED : 0) |
+        pbrAlphaFlags(mat);
       return {
         name: mat.name,
         variant: 'jpegBlock',
         bindGroup: handle.bindGroup,
         ownedTextures: [],
         flags,
+        translucent: mat.translucent,
+        alphaCutoff: mat.alphaCutoff,
+        transmissionFactor: mat.transmissionFactor,
         baseColorFactor: mat.baseColorFactor,
         roughnessFactor: mat.roughnessFactor,
         metallicFactor: mat.metallicFactor,
@@ -1234,7 +1354,7 @@ export class GltfPbrModelRuntime {
       });
       this._ntcBank.uploadParsedMaterial(slot, parsed);
       this._ntcBank.flushUniforms();
-      const flags = mat.doubleSided ? PBR_MODEL_FLAG_DOUBLE_SIDED : 0;
+      const flags = (mat.doubleSided ? PBR_MODEL_FLAG_DOUBLE_SIDED : 0) | pbrAlphaFlags(mat);
       const matNtcBytes =
         parsed.latentMips.reduce(
           (sum, lm) => sum + lm.layersRgba8.reduce((ls, layer) => ls + layer.byteLength, 0),
@@ -1246,6 +1366,9 @@ export class GltfPbrModelRuntime {
         bindGroup: this._ntcBank.bindGroup,
         ownedTextures: [],
         flags,
+        translucent: mat.translucent,
+        alphaCutoff: mat.alphaCutoff,
+        transmissionFactor: mat.transmissionFactor,
         baseColorFactor: mat.baseColorFactor,
         roughnessFactor: mat.roughnessFactor,
         metallicFactor: mat.metallicFactor,
@@ -1355,7 +1478,8 @@ export class GltfPbrModelRuntime {
           PBR_MODEL_FLAG_HAS_ARM |
           PBR_MODEL_FLAG_HAS_NORMAL |
           PBR_MODEL_FLAG_NORMAL_BC5 |
-          (mat.doubleSided ? PBR_MODEL_FLAG_DOUBLE_SIDED : 0);
+          (mat.doubleSided ? PBR_MODEL_FLAG_DOUBLE_SIDED : 0) |
+          pbrAlphaFlags(mat);
 
         return {
           name: mat.name,
@@ -1363,6 +1487,9 @@ export class GltfPbrModelRuntime {
           bindGroup,
           ownedTextures,
           flags,
+          translucent: mat.translucent,
+          alphaCutoff: mat.alphaCutoff,
+          transmissionFactor: mat.transmissionFactor,
           baseColorFactor: mat.baseColorFactor,
           roughnessFactor: mat.roughnessFactor,
           metallicFactor: mat.metallicFactor,
@@ -1496,7 +1623,7 @@ export class GltfPbrModelRuntime {
         loadChannel('normal', mat.normal, ov?.normalUrl),
       ]);
 
-      let flags = mat.doubleSided ? PBR_MODEL_FLAG_DOUBLE_SIDED : 0;
+      let flags = (mat.doubleSided ? PBR_MODEL_FLAG_DOUBLE_SIDED : 0) | pbrAlphaFlags(mat);
       if (albedoRes !== undefined) {
         flags |= PBR_MODEL_FLAG_HAS_ALBEDO;
       }
@@ -1530,6 +1657,9 @@ export class GltfPbrModelRuntime {
         bindGroup,
         ownedTextures,
         flags,
+        translucent: mat.translucent,
+        alphaCutoff: mat.alphaCutoff,
+        transmissionFactor: mat.transmissionFactor,
         baseColorFactor: mat.baseColorFactor,
         roughnessFactor: mat.roughnessFactor,
         metallicFactor: mat.metallicFactor,
@@ -1627,10 +1757,14 @@ export class GltfPbrModelRuntime {
         draw.prevAnchorLow[0] = draw.anchorLow[0];
         draw.prevAnchorLow[1] = draw.anchorLow[1];
         draw.prevAnchorLow[2] = draw.anchorLow[2];
+        Matrix4.clone(draw.worldMatrix, draw.prevWorldMatrix);
         Matrix4.clone(draw.linearWorld, draw.prevLinearWorld);
       }
     }
 
+    if (record.visible && record.draws.some((d) => !d.material.translucent)) {
+      this._opaqueRevision++;
+    }
     return BoundingSphere.transform(record.localBounds, rootWorld, new BoundingSphere());
   }
 
@@ -1642,6 +1776,9 @@ export class GltfPbrModelRuntime {
   ): void {
     this._preparedFrameDraws.length = 0;
     this._hasDynamicMotion = false;
+    this._frameOcclusionActive = false;
+    this._framePostPending = false;
+    this._frameGlassOcclusionActive = false;
     if (this._destroyed || !this.hasActiveDraws) {
       return;
     }
@@ -1745,15 +1882,15 @@ export class GltfPbrModelRuntime {
           draw.prevMvpValid = true;
         }
 
-        // anchorHigh (0..3), anchorLow (4..7), mvp (8..23)
+        // anchorHigh (0..3, w = alphaCutoff), anchorLow (4..7, w = transmissionFactor), mvp (8..23)
         f32[base + 0] = draw.anchorHigh[0];
         f32[base + 1] = draw.anchorHigh[1];
         f32[base + 2] = draw.anchorHigh[2];
-        f32[base + 3] = 0;
+        f32[base + 3] = draw.material.alphaCutoff;
         f32[base + 4] = draw.anchorLow[0];
         f32[base + 5] = draw.anchorLow[1];
         f32[base + 6] = draw.anchorLow[2];
-        f32[base + 7] = 0;
+        f32[base + 7] = draw.material.transmissionFactor;
         f32.set(draw.mvp, base + 8);
 
         // prevAnchorHigh (24..27), prevAnchorLow (28..31), prevMvp (32..47)
@@ -1805,6 +1942,7 @@ export class GltfPbrModelRuntime {
         u32[base + 69] = mat.variant === 'svt' ? mat.svtSlot : mat.ntcSlot;
         u32[base + 70] = mat.jpegHandle?.textureId ?? 0;
         u32[base + 71] = this._frameSerial >>> 0;
+        draw.frameSlot = cursor;
         this._preparedFrameDraws.push(draw);
 
         if (draw.jpegRef !== undefined) {
@@ -1844,14 +1982,185 @@ export class GltfPbrModelRuntime {
     }
   }
 
+  /** Phase C1 (Opaque/MASK PBR Main): project exact per-primitive AABBs against History HZB into Main/Post indirect args. */
+  encodeOcclusionMain(
+    pass: GPUComputePassEncoder,
+    stage: OcclusionPass,
+    view: FrameView,
+    depth: SceneDepthSnapshot,
+    sharedHzb: SharedHzbHistoryContext
+  ): boolean {
+    if (this._destroyed || this._preparedFrameDraws.length === 0) {
+      return false;
+    }
+    let anyOpaque = false;
+    for (let i = 0; i < this._preparedFrameDraws.length; i++) {
+      if (!this._preparedFrameDraws[i]!.material.translucent) {
+        anyOpaque = true;
+        break;
+      }
+    }
+    if (!anyOpaque) {
+      return false;
+    }
+    const batch = this._ensureOcclusionBatch(this._preparedFrameDraws.length);
+    const words = new Uint32Array(batch.rows.buffer);
+    const historyValid = sharedHzb.historyValid;
+    for (let i = 0; i < this._occlusionCapacity; i++) {
+      const at = i * 8;
+      if (i >= this._preparedFrameDraws.length) {
+        words[at + 5] = 0;
+        continue;
+      }
+      const draw = this._preparedFrameDraws[i]!;
+      if (draw.material.translucent) {
+        words[at + 5] = 0;
+        continue;
+      }
+      const canUseHistory = historyValid && draw.hasPrev;
+      const p = canUseHistory
+        ? stage.projectAabb(
+            draw.geometry.localMin,
+            draw.geometry.localMax,
+            draw.prevWorldMatrix,
+            view,
+            depth.width,
+            depth.height,
+            sharedHzb.prevRelativeViewProjection,
+            sharedHzb.prevCameraWC
+          )
+        : stage.projectAabb(
+            draw.geometry.localMin,
+            draw.geometry.localMax,
+            draw.worldMatrix,
+            view,
+            depth.width,
+            depth.height
+          );
+      for (let j = 0; j < 5; j++) {
+        batch.rows[at + j] = p[j]!;
+      }
+      words[at + 5] = draw.geometry.indexCount >>> 0;
+      words[at + 6] = canUseHistory ? 1 : 2;
+      words[at + 7] = 0;
+    }
+    stage.maskPrimitivesMain(pass, sharedHzb.historyHzbView, batch, batch.rows);
+    this._frameOcclusionActive = true;
+    this._framePostPending = historyValid;
+    return historyValid;
+  }
+
+  /** Phase C2 (Opaque/MASK PBR Post Recovery): re-test History-occluded primitives against Current HZB (H1). */
+  encodeOcclusionPost(
+    pass: GPUComputePassEncoder,
+    stage: OcclusionPass,
+    view: FrameView,
+    depth: SceneDepthSnapshot,
+    currentHzbView: GPUTextureView
+  ): void {
+    if (this._destroyed || !this._framePostPending || this._occlusionBatch === undefined) {
+      return;
+    }
+    const batch = this._occlusionBatch;
+    const words = new Uint32Array(batch.postRows.buffer);
+    for (let i = 0; i < this._occlusionCapacity; i++) {
+      const at = i * 8;
+      if (i >= this._preparedFrameDraws.length) {
+        words[at + 5] = 0;
+        continue;
+      }
+      const draw = this._preparedFrameDraws[i]!;
+      if (draw.material.translucent) {
+        words[at + 5] = 0;
+        continue;
+      }
+      const p = stage.projectAabb(
+        draw.geometry.localMin,
+        draw.geometry.localMax,
+        draw.worldMatrix,
+        view,
+        depth.width,
+        depth.height
+      );
+      for (let j = 0; j < 5; j++) {
+        batch.postRows[at + j] = p[j]!;
+      }
+      words[at + 5] = draw.geometry.indexCount >>> 0;
+      words[at + 6] = 0;
+      words[at + 7] = 0;
+    }
+    stage.maskPrimitivesPost(pass, currentHzbView, batch, batch.postRows);
+  }
+
+  /** Phase C3 (Translucent PBR Glass): cull `BLEND` / `transmission` draws against Final HZB (H2). */
+  encodeOcclusionGlass(
+    pass: GPUComputePassEncoder,
+    stage: OcclusionPass,
+    view: FrameView,
+    depth: SceneDepthSnapshot,
+    finalHzbView: GPUTextureView
+  ): void {
+    if (this._destroyed || this._preparedFrameDraws.length === 0) {
+      return;
+    }
+    let anyGlass = false;
+    for (let i = 0; i < this._preparedFrameDraws.length; i++) {
+      if (this._preparedFrameDraws[i]!.material.translucent) {
+        anyGlass = true;
+        break;
+      }
+    }
+    if (!anyGlass) {
+      return;
+    }
+    const batch = this._ensureOcclusionBatch(this._preparedFrameDraws.length);
+    const rows = (batch.glassRows ??= new Float32Array(this._occlusionCapacity * 8));
+    const words = new Uint32Array(rows.buffer);
+    for (let i = 0; i < this._occlusionCapacity; i++) {
+      const at = i * 8;
+      if (i >= this._preparedFrameDraws.length) {
+        words[at + 5] = 0;
+        continue;
+      }
+      const draw = this._preparedFrameDraws[i]!;
+      if (!draw.material.translucent) {
+        words[at + 5] = 0;
+        continue;
+      }
+      const p = stage.projectAabb(
+        draw.geometry.localMin,
+        draw.geometry.localMax,
+        draw.worldMatrix,
+        view,
+        depth.width,
+        depth.height
+      );
+      for (let j = 0; j < 5; j++) {
+        rows[at + j] = p[j]!;
+      }
+      words[at + 5] = draw.geometry.indexCount >>> 0;
+      words[at + 6] = 0;
+      words[at + 7] = 0;
+    }
+    stage.maskPrimitivesGlass(pass, finalHzbView, batch, rows);
+    this._frameGlassOcclusionActive = true;
+  }
+
   encodeSurface(
     pass: GPURenderPassEncoder,
     colorFormat: GPUTextureFormat,
-    temporal: TemporalGeometry | undefined
+    temporal: TemporalGeometry | undefined,
+    phase: 'all' | 'main' | 'post' = 'all'
   ): void {
-    if (this._destroyed || !this.hasActiveDraws) {
+    if (this._destroyed || !this.hasOpaqueDraws) {
       return;
     }
+    if (phase === 'post' && !this._framePostPending) {
+      return;
+    }
+    const useIndirect = this._frameOcclusionActive && this._occlusionBatch !== undefined;
+    const argsBuf = this._occlusionBatch?.args;
+    const slotBase = phase === 'post' ? this._occlusionCapacity : 0;
     const isTemporal = temporal !== undefined;
     pass.setBindGroup(1, this._viewUniformBindGroup);
     pass.setBindGroup(3, this.program.emptyBindGroup);
@@ -1859,47 +2168,118 @@ export class GltfPbrModelRuntime {
     let lastPipeline: GPURenderPipeline | undefined;
     let lastGroup2: GPUBindGroup | undefined;
 
-    for (const model of this._models.values()) {
-      if (!model.visible || model.destroyed) {
+    for (let i = 0; i < this._preparedFrameDraws.length; i++) {
+      const draw = this._preparedFrameDraws[i]!;
+      if (draw.material.translucent) {
         continue;
       }
-      for (const draw of model.draws) {
-        const pipeline = this.program.getPipeline(
-          draw.material.variant,
-          colorFormat,
-          isTemporal,
-          draw.doubleSided,
-          draw.mirrored
-        );
-        if (pipeline === undefined) {
-          const healKey = `${colorFormat}|${isTemporal ? 1 : 0}`;
-          if (!this._preparedTargets.has(healKey)) {
-            this._preparedTargets.add(healKey);
-            void this.program.ensurePipelinesForFormat(draw.material.variant, colorFormat, isTemporal);
-          }
-          continue;
+      const pipeline = this.program.getPipeline(
+        draw.material.variant,
+        colorFormat,
+        isTemporal,
+        draw.doubleSided,
+        draw.mirrored
+      );
+      if (pipeline === undefined) {
+        const healKey = `${colorFormat}|${isTemporal ? 1 : 0}`;
+        if (!this._preparedTargets.has(healKey)) {
+          this._preparedTargets.add(healKey);
+          void this.program.ensurePipelinesForFormat(draw.material.variant, colorFormat, isTemporal);
         }
-        if (pipeline !== lastPipeline) {
-          pass.setPipeline(pipeline);
-          lastPipeline = pipeline;
+        continue;
+      }
+      if (pipeline !== lastPipeline) {
+        pass.setPipeline(pipeline);
+        lastPipeline = pipeline;
+      }
+      const g2 =
+        draw.material.variant === 'ntcSample'
+          ? this._ntcBank.bindGroup
+          : draw.material.variant === 'svt' && this._svtBank !== undefined
+            ? this._svtBank.forwardBindGroup
+            : draw.material.variant === 'jpegBlock' && this._jpegProvider instanceof JpegBlockCache
+              ? this._jpegProvider.sampleBindGroup
+              : draw.material.bindGroup;
+      if (g2 !== lastGroup2) {
+        pass.setBindGroup(2, g2);
+        lastGroup2 = g2;
+      }
+      pass.setBindGroup(0, this._drawUniformBindGroup, [draw.dynamicOffset]);
+      pass.setVertexBuffer(0, draw.geometry.positions);
+      pass.setVertexBuffer(1, draw.geometry.uvs);
+      pass.setVertexBuffer(2, draw.geometry.normalsAndTangents);
+      pass.setIndexBuffer(draw.geometry.indices, draw.geometry.indexFormat);
+      if (useIndirect && argsBuf !== undefined) {
+        pass.drawIndexedIndirect(argsBuf, (slotBase + draw.frameSlot) * 20);
+      } else {
+        pass.drawIndexed(draw.geometry.indexCount);
+      }
+    }
+  }
+
+  /** Encode translucent (`BLEND` / `KHR_materials_transmission`) PBR draws into NativeGlassOit without writing opaque depth. */
+  encodeGlass(
+    pass: GPURenderPassEncoder,
+    colorFormat: GPUTextureFormat,
+    oitCollectBindGroup: GPUBindGroup
+  ): void {
+    if (this._destroyed || !this.hasTranslucentDraws) {
+      return;
+    }
+    const useIndirect = this._frameGlassOcclusionActive && this._occlusionBatch !== undefined;
+    const argsBuf = this._occlusionBatch?.args;
+    pass.setBindGroup(1, this._viewUniformBindGroup);
+    pass.setBindGroup(3, oitCollectBindGroup);
+
+    let lastPipeline: GPURenderPipeline | undefined;
+    let lastGroup2: GPUBindGroup | undefined;
+
+    for (let i = 0; i < this._preparedFrameDraws.length; i++) {
+      const draw = this._preparedFrameDraws[i]!;
+      if (!draw.material.translucent) {
+        continue;
+      }
+      const pipeline = this.program.getOitPipeline(
+        draw.material.variant,
+        colorFormat,
+        draw.doubleSided,
+        draw.mirrored
+      );
+      if (pipeline === undefined) {
+        if (this._oitCollectLayout !== undefined && !this._preparedOitFormats.has(colorFormat)) {
+          this._preparedOitFormats.add(colorFormat);
+          void this.program.ensureOitPipelinesForFormat(
+            draw.material.variant,
+            colorFormat,
+            this._oitCollectLayout
+          );
         }
-        const g2 =
-          draw.material.variant === 'ntcSample'
-            ? this._ntcBank.bindGroup
-            : draw.material.variant === 'svt' && this._svtBank !== undefined
-              ? this._svtBank.forwardBindGroup
-              : draw.material.variant === 'jpegBlock' && this._jpegProvider instanceof JpegBlockCache
-                ? this._jpegProvider.sampleBindGroup
-                : draw.material.bindGroup;
-        if (g2 !== lastGroup2) {
-          pass.setBindGroup(2, g2);
-          lastGroup2 = g2;
-        }
-        pass.setBindGroup(0, this._drawUniformBindGroup, [draw.dynamicOffset]);
-        pass.setVertexBuffer(0, draw.geometry.positions);
-        pass.setVertexBuffer(1, draw.geometry.uvs);
-        pass.setVertexBuffer(2, draw.geometry.normalsAndTangents);
-        pass.setIndexBuffer(draw.geometry.indices, draw.geometry.indexFormat);
+        continue;
+      }
+      if (pipeline !== lastPipeline) {
+        pass.setPipeline(pipeline);
+        lastPipeline = pipeline;
+      }
+      const g2 =
+        draw.material.variant === 'ntcSample'
+          ? this._ntcBank.bindGroup
+          : draw.material.variant === 'svt' && this._svtBank !== undefined
+            ? this._svtBank.forwardBindGroup
+            : draw.material.variant === 'jpegBlock' && this._jpegProvider instanceof JpegBlockCache
+              ? this._jpegProvider.sampleBindGroup
+              : draw.material.bindGroup;
+      if (g2 !== lastGroup2) {
+        pass.setBindGroup(2, g2);
+        lastGroup2 = g2;
+      }
+      pass.setBindGroup(0, this._drawUniformBindGroup, [draw.dynamicOffset]);
+      pass.setVertexBuffer(0, draw.geometry.positions);
+      pass.setVertexBuffer(1, draw.geometry.uvs);
+      pass.setVertexBuffer(2, draw.geometry.normalsAndTangents);
+      pass.setIndexBuffer(draw.geometry.indices, draw.geometry.indexFormat);
+      if (useIndirect && argsBuf !== undefined) {
+        pass.drawIndexedIndirect(argsBuf, draw.frameSlot * 20);
+      } else {
         pass.drawIndexed(draw.geometry.indexCount);
       }
     }
@@ -1914,6 +2294,7 @@ export class GltfPbrModelRuntime {
         draw.prevAnchorLow[0] = draw.anchorLow[0];
         draw.prevAnchorLow[1] = draw.anchorLow[1];
         draw.prevAnchorLow[2] = draw.anchorLow[2];
+        Matrix4.clone(draw.worldMatrix, draw.prevWorldMatrix);
         Matrix4.clone(draw.linearWorld, draw.prevLinearWorld);
         if (draw.movedSinceCommit || !draw.hasPrev) {
           draw.prevMvpValid = false;
@@ -1973,6 +2354,55 @@ export class GltfPbrModelRuntime {
       materials,
       ...(svtDiag === undefined ? {} : { svt: svtDiag }),
     };
+  }
+
+  private _ensureOcclusionBatch(required: number): OcclusionBatch {
+    if (this._occlusionBatch !== undefined && required <= this._occlusionCapacity) {
+      return this._occlusionBatch;
+    }
+    this._releaseOcclusionBatch();
+    let cap = Math.max(INITIAL_DRAW_CAPACITY, this._occlusionCapacity * 2);
+    while (cap < required) {
+      cap *= 2;
+    }
+    const rows = new Float32Array(cap * 8);
+    const postRows = new Float32Array(cap * 8);
+    const bounds = this._backend.createBufferResource({
+      label: `gltfPbr occlusion main bounds (${cap})`,
+      size: rows.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    const postBounds = this._backend.createBufferResource({
+      label: `gltfPbr occlusion post bounds (${cap})`,
+      size: postRows.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    const args = this._backend.createBufferResource({
+      label: `gltfPbr occlusion two-pass indirect (${cap})`,
+      size: cap * 40,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC,
+    });
+    this._occlusionCapacity = cap;
+    this._occlusionBatch = { bounds, postBounds, args, rows, postRows };
+    return this._occlusionBatch;
+  }
+
+  private _releaseOcclusionBatch(): void {
+    const batch = this._occlusionBatch;
+    this._occlusionBatch = undefined;
+    this._occlusionCapacity = 0;
+    if (batch === undefined) {
+      return;
+    }
+    this._backend.releaseBufferResource(batch.bounds);
+    this._backend.releaseBufferResource(batch.postBounds);
+    this._backend.releaseBufferResource(batch.args);
+    if (batch.ownedBuffers !== undefined) {
+      for (const b of batch.ownedBuffers) {
+        this._backend.releaseBufferResource(b);
+      }
+      batch.ownedBuffers.length = 0;
+    }
   }
 
   private _growDrawUniformBuffer(nextCapacity: number): void {
@@ -2187,6 +2617,9 @@ export class GltfPbrModelRuntime {
     if (record.destroyed) {
       return;
     }
+    if (record.visible && record.draws.some((d) => !d.material.translucent)) {
+      this._opaqueRevision++;
+    }
     record.destroyed = true;
     this._models.delete(record.modelId);
     for (const g of record.geometries) {
@@ -2225,5 +2658,6 @@ export class GltfPbrModelRuntime {
     this._fallbackNormal.destroy();
     this._viewUniformBuffer.destroy();
     this._drawUniformBuffer.destroy();
+    this._releaseOcclusionBatch();
   }
 }

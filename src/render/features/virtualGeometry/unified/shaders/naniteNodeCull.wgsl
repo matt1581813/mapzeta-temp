@@ -32,6 +32,34 @@ fn sFloat(wordIdx: u32) -> f32 {
   return bitcast<f32>(staticScene[wordIdx]);
 }
 
+// @DYN_START
+fn loadDynNodeBox(
+  r15Tag: u32,
+  childLoc: u32,
+  usePrev: bool,
+  outLo: ptr<function, vec3f>,
+  outHi: ptr<function, vec3f>
+) -> bool {
+  if ((r15Tag & 0x80000000u) == 0u) {
+    return false;
+  }
+  let dynBaseSlot = r15Tag & 0x7fffffffu;
+  let parity = bitcast<u32>(dynNodeBounds[dynBaseSlot * 12u + select(0u, 1u, usePrev)]);
+  if (parity > 1u) {
+    return false;
+  }
+  let dBase = (dynBaseSlot + 1u + childLoc) * 12u + parity * 6u;
+  let dl = vec3f(dynNodeBounds[dBase], dynNodeBounds[dBase + 1u], dynNodeBounds[dBase + 2u]);
+  let dh = vec3f(dynNodeBounds[dBase + 3u], dynNodeBounds[dBase + 4u], dynNodeBounds[dBase + 5u]);
+  if (dl.x <= dh.x && dl.y <= dh.y && dl.z <= dh.z) {
+    *outLo = dl;
+    *outHi = dh;
+    return true;
+  }
+  return false;
+}
+// @DYN_END
+
 fn vVec4(base: u32) -> vec4f {
   return vec4f(
     bitcast<f32>(visibleInstances.data[base]),
@@ -205,17 +233,16 @@ fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
       let instHi = vec3f(sFloat(rBase + 19u), sFloat(rBase + 20u), sFloat(rBase + 21u));
       let instBoundsValid = all(instLo <= instHi);
       let r15Tag = staticScene[rBase + 15u];
+      let childLoc = parentRef * 4u + childIndex;
       var dynLo = vec3f(1.0);
       var dynHi = vec3f(-1.0);
-      if (allowDynNodeBox && (r15Tag & 0x80000000u) != 0u) {
-        let dynSlot = (r15Tag & 0x7fffffffu) + parentRef * 4u + childIndex;
-        let dBase = dynSlot * 6u;
-        let dl = vec3f(dynNodeBounds[dBase], dynNodeBounds[dBase + 1u], dynNodeBounds[dBase + 2u]);
-        let dh = vec3f(dynNodeBounds[dBase + 3u], dynNodeBounds[dBase + 4u], dynNodeBounds[dBase + 5u]);
-        if (dl.x <= dh.x && dl.y <= dh.y && dl.z <= dh.z) {
-          dynLo = dl;
-          dynHi = dh;
-          hasDynNodeBox = true;
+      var hasPrevDynNodeBox = false;
+      var prevDynLo = vec3f(1.0);
+      var prevDynHi = vec3f(-1.0);
+      if (allowDynNodeBox) {
+        hasDynNodeBox = loadDynNodeBox(r15Tag, childLoc, false, &dynLo, &dynHi);
+        if (!isPostPass) {
+          hasPrevDynNodeBox = loadDynNodeBox(r15Tag, childLoc, true, &prevDynLo, &prevDynHi);
         }
       }
       let geomHalfInfo = select(
@@ -452,10 +479,10 @@ fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
             fHi = dynHi;
             if (!skipNodeHzb) {
               if (!isPostPass) {
-                if ((cf.sceneBases.w & 2u) != 0u && dynBoundsPrevSame) {
+                if ((cf.sceneBases.w & 2u) != 0u && hasPrevDynNodeBox) {
                   runHzb = true;
-                  hLo = dynLo;
-                  hHi = dynHi;
+                  hLo = prevDynLo;
+                  hHi = prevDynHi;
                   hOrigin = vVec4(instBase + 16u);
                   hCol0 = vVec4(instBase + 20u);
                   hCol1 = vVec4(instBase + 24u);
@@ -514,7 +541,7 @@ fn runNodeCull(isPostPass: bool, wid: vec3u, numGroups: vec3u, lane: u32) {
               fCol2 = cf.currRelativeVP[2];
               if (!skipNodeHzb) {
                 if (!isPostPass) {
-                  if ((cf.sceneBases.w & 2u) != 0u) {
+                  if ((cf.sceneBases.w & 2u) != 0u && dynBoundsPrevSame) {
                     runHzb = true;
                     let hzbShift =
                       (cf.baseCamHighNear.xyz - cf.hzbCamHigh.xyz) + (cf.baseCamLowScale.xyz - cf.hzbCamLow.xyz);
