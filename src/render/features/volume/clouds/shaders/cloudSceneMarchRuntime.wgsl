@@ -57,14 +57,14 @@ fn lcTraceCloudRay(
   // only High/Med/Low (`lcTier >= 2u`) apply mid/far top-skim relaxation.
   let topSeaSkimW = select(0.0, smoothstep(10.0, 75.0, aboveTopM) * (1.0 - smoothstep(800.0, 2200.0, aboveTopM)), lcTier >= 2u);
   // Pure compile-time rotation-invariant radial shells (shared by shellJoinCap and inFarShell):
-  //   Ultra (1): alpha=0.0046, invLogStep=217.891, capShell=66600m, dsCap=306m (tighter far-shell wisps!)
+  //   Ultra (1): alpha=0.0068, invLogStep=147.5581, capShell=82000m, dsCap=558m (C0 continuous at 82km)
   //   High  (2): alpha=0.0104, invLogStep=96.6530, capShell=57828.9m, dsCap=601.4m
   //   Med/Lo(3): alpha=0.0115, invLogStep=87.4555, capShell=57391m, dsCap=660m
-  let farAlpha = select(0.0046, select(0.0104, 0.0115, lcTier == 3u), lcTier >= 2u);
-  let farLogStep = select(0.00458945, select(0.01034629, 0.01143438, lcTier == 3u), lcTier >= 2u);
-  let farInvLog = select(217.8910, select(96.6530, 87.4555, lcTier == 3u), lcTier >= 2u);
-  let farDsCap = select(306.0, select(620.0, 660.0, lcTier == 3u), lcTier >= 2u);
-  let farCapShell = select(66600.0, select(57828.9, 57391.0, lcTier == 3u), lcTier >= 2u);
+  let farAlpha = select(0.0068, select(0.0104, 0.0115, lcTier == 3u), lcTier >= 2u);
+  let farLogStep = select(0.00677699, select(0.01034629, 0.01143438, lcTier == 3u), lcTier >= 2u);
+  let farInvLog = select(147.5581, select(96.6530, 87.4555, lcTier == 3u), lcTier >= 2u);
+  let farDsCap = select(558.0, select(620.0, 660.0, lcTier == 3u), lcTier >= 2u);
+  let farCapShell = select(82000.0, select(57828.9, 57391.0, lcTier == 3u), lcTier >= 2u);
   let camRotLocked =
     dot(lc.camForward.xyz, lc.prevForward.xyz) > 0.99999995 &&
     dot(lc.camRight.xyz, lc.prevRight.xyz) > 0.99999995;
@@ -88,7 +88,7 @@ fn lcTraceCloudRay(
   // Solar disc closure is owned solely by `cloudSolarDiscDiffusion.wgsl` after 3-layer cloud merge;
   // keep the low-cloud raymarch early-exit strictly angle-invariant with zero solar-cone branch.
   let transExit = tierTransExit;
-  let ultraTransStretch = select(2.15, 2.45, camInCloud);
+  let ultraTransStretch = select(2.55, 2.45, camInCloud);
   let highTransStretch = select(2.55, 3.18, camInCloud);
   let transStretchMax = select(ultraTransStretch, select(highTransStretch, 3.35, lcTier == 3u), lcTier >= 2u);
   let ultraHeightCapM = mix(36.0, 17.5, aerialPush);
@@ -124,22 +124,28 @@ fn lcTraceCloudRay(
     while (t < seg.y && trans > transExit) {
       if (emptyMode > 0u && emptyUntil <= t) {
         let horizDist = max(abs(velocity.x), abs(velocity.y)) * t;
-        let maxEmptyHoriz = select(128500.0, 43500.0, lc.cloudWeather.x >= 0.53);
+        let maxEmptyHoriz = select(128500.0, 43500.0, lc.cloudWeather.x >= 0.78);
         if (horizDist >= maxEmptyHoriz) {
           emptyUntil = seg.y;
         } else {
-          let skip2d = lcEmptyRun(dir * t, dir, velocity, seg.y - t);
           // Provably conservative 3-level 3D Max-Mass Pyramid DDA skipping (`Mip 3 -> Mip 2 -> Mip 1`,
-          // covering Near +-10.24 km @ 80 m and Mid +-36.86 km @ 288 m across ALL runtime tiers `lcTier >= 1u`)
-          // with deterministic warp-uniform pullback so cloud boundaries enter marching smoothly with fresh stagger.
-          let skip3dMinT = select(280.0, 135.0, seg.x < 1.0);
-          let basePull3d = select(295.0, 115.0, seg.x < 1.0);
-          var rawSkip3d = 0.0;
-          if (t >= skip3dMinT && horizDist < 33200.0 && seg.y - t > skip2d + basePull3d) {
-            rawSkip3d = lcEmptyRun3D(dir * t, dir, velocity, seg.y - t);
+          // covering Near +-10.24 km @ 80 m and Mid +-36.86 km @ 288 m). Inside the 3D pyramid, run 3D
+          // DDA first so we skip the redundant 2D column DDA whenever 3D already finds an empty leap;
+          // pull back by a distance-matched stagger buffer (48..140 m) instead of a flat 295 m.
+          let skip3dMinT = select(120.0, 135.0, seg.x < 1.0);
+          let basePull3d = select(
+            mix(64.0, 140.0, smoothstep(8000.0, 22000.0, horizDist)),
+            115.0,
+            seg.x < 1.0
+          );
+          var skipM = 0.0;
+          if (t >= skip3dMinT && horizDist < 33200.0 && seg.y - t > basePull3d) {
+            let rawSkip3d = lcEmptyRun3D(dir * t, dir, velocity, seg.y - t);
+            skipM = max(0.0, rawSkip3d - basePull3d);
           }
-          let skip3d = max(0.0, rawSkip3d - basePull3d);
-          let skipM = max(skip2d, skip3d);
+          if (skipM <= 0.0) {
+            skipM = lcEmptyRun(dir * t, dir, velocity, seg.y - t);
+          }
           if (skipM > 0.0) {
             let end = min(seg.y, t + skipM + 0.25);
             emptyUntil = end;
@@ -206,19 +212,22 @@ fn lcTraceCloudRay(
         // `seg.x ~ 20..560 m`): keep close in-cloud steps (`t < 420 m`) super-fine (`4.5..12.8 m` on Ultra)
         // while avoiding 0.75 m oversampling across 400 m of empty sub-base air!
         let inCloudW = select(0.0, 1.0, inCloudCam);
-        // Keep mid-field (5.5..14.8 km) outer & translucent fair/twilight cloud wisps (`trans > 0.48`)
-        // tightly sampled on BOTH Ultra (`lcTier == 1u`) and High (`lcTier == 2u`)!
+        // Gate wisp/fringe guards on actual cloud contact (`inCloudContact`, smoothly 0 in empty air `trans == 1.0`)
+        // so empty-air marching never takes 16 m micro-steps before hitting a cloud, while real sunset backlit lips
+        // (`sunElev < 14 deg`, `dot(up, sun) < 0.24`) and mid-field wisps retain full refinement on entry.
+        let inCloudContact = smoothstep(0.004, 0.045, 1.0 - trans);
         let nonStormW = (1.0 - inCloudW)
                       * (1.0 - smoothstep(0.04, 0.16, lc.cloudWeather.y))
                       * (1.0 - smoothstep(0.62, 0.80, lc.organization.w));
         let midWispZone = smoothstep(4200.0, 6600.0, t) * (1.0 - smoothstep(11500.0, 15200.0, t));
-        let midWispGuard = select(0.0, nonStormW * smoothstep(0.46, 0.82, trans) * midWispZone, lcTier <= 2u);
+        let midWispGuard = select(0.0, nonStormW * inCloudContact * smoothstep(0.46, 0.82, trans) * midWispZone, lcTier <= 2u);
         let lowSunFringeGuard = select(
           0.0,
           (1.0 - inCloudW)
             * (1.0 - topSeaSkimW)
+            * inCloudContact
             * (1.0 - smoothstep(0.06, 0.20, lc.cloudWeather.y))
-            * (1.0 - smoothstep(0.24, 0.42, dot(lc.localUp.xyz, sun)))
+            * (1.0 - smoothstep(0.12, 0.24, dot(lc.localUp.xyz, sun)))
             * smoothstep(0.84, 0.94, mu)
             * smoothstep(0.28, 0.65, trans)
             * (1.0 - smoothstep(8500.0, 12500.0, t)),
@@ -232,7 +241,9 @@ fn lcTraceCloudRay(
         let nearBaseW = (1.0 - smoothstep(15.0, 560.0, seg.x)) * (1.0 - inCloudW);
         let nearBaseFarW = nearBaseW * smoothstep(320.0, 960.0, t);
         let closeEntryW = max(inCloudFarW, 0.58 * nearBaseW);
-        let nearStretchCap = mix(select(1.20, select(1.24, 1.55, lcTier == 3u), lcTier >= 2u), select(1.55, 1.85, lcTier >= 2u), max(inCloudFarW, 0.72 * nearBaseFarW));
+        let ultraNearCapLo = select(1.55, 1.20, inCloudCam);
+        let ultraNearCapHi = select(1.75, 1.55, inCloudCam);
+        let nearStretchCap = mix(select(ultraNearCapLo, select(1.42, 1.65, lcTier == 3u), lcTier >= 2u), select(ultraNearCapHi, 1.95, lcTier >= 2u), max(inCloudFarW, 0.72 * nearBaseFarW));
         let nearStretch = mix(1.0, nearStretchCap, smoothstep(mix(0.68, 0.42, closeEntryW), mix(0.95, 0.88, closeEntryW), 1.0 - trans));
         let baseStretchLo = select(0.78, 0.76, lcTier >= 2u);
         let baseStretchHi = select(0.96, 0.95, lcTier >= 2u);
@@ -274,8 +285,12 @@ fn lcTraceCloudRay(
         let joinBlend = smoothstep(farShellStart - 4500.0, farShellStart, t);
         nominal = mix(rawNominal, min(rawNominal, shellJoinCap), joinBlend);
 
-        let countCutM = select(mix(13000.0, 32000.0, aerialPush), 18000.0, lcTier >= 2u);
-        let closeSkin2 = !inCloudCam && (t < 260.0 || (lcTier == 1u && trans > 0.52) || (lowSunFringeGuard > 0.35 && trans > 0.45));
+        let countCutM = select(mix(18000.0, 32000.0, aerialPush), 18000.0, lcTier >= 2u);
+        let closeSkin2 = !inCloudCam && (
+          t < 260.0 ||
+          (lcTier == 1u && litGroups == 0u && trans > 0.75 && t < 3500.0) ||
+          (lowSunFringeGuard > 0.50 && litGroups < 2u && trans > 0.55)
+        );
         let baseGroupCount = select(4, 2, closeSkin2);
         count = select(baseGroupCount, 1, t >= countCutM);
         // Enable temporal golden-ratio blue-noise phase rotation on in-cloud interior cameras (`inCloudCam`)
@@ -332,18 +347,18 @@ fn lcTraceCloudRay(
       let offsets2 = (groupPhase2 - vec2f(0.5)) * jitterAmp;
       let groupShifts = vec4f(offsets2.x, -offsets2.x, offsets2.y, -offsets2.y);
 
-      // Zero-overshoot probe-and-rewind 2x empty-air cruise (High/Med/Low only; Ultra uses exact 1x inside
-      // 3D-pyramid-occupied macro cells so thin 1-step outer wisps never drop out):
+      // Zero-overshoot probe-and-rewind 2x empty-air cruise across all runtime tiers:
+      // probes 2 steps ahead against conservative `-0.195` macro mass envelope (strictly outside `-0.17`
+      // carved wisps) and rewinds cleanly to exact 1x before touching any cloud surface.
       var groupWeight = 0.0;
       var moment = 0.0;
       var meanRho = 0.0;
       var meanHCol = 0.0;
       var anyNearSurface = false;
       let transEntry = trans;
-      let strideLim = select(select(12.0, 24.0, lcTier >= 2u), select(9.0, 24.0, camInCloud), mu > 0.56);
-      let highNoonDeck = dot(lc.localUp.xyz, sun) > 0.65 && lc.cloudWeather.x > 0.42;
-      let allowMidStride2 = camInCloud || t < 1350.0 || (!highNoonDeck && lc.cloudWeather.x < 0.75);
-      let canStride2 = lcTier >= 2u && !inFarShell && !isLimbRay && allowMidStride2 && ds < strideLim;
+      let strideLim = select(select(28.0, 28.0, lcTier >= 2u), select(22.0, 26.0, camInCloud || lcTier >= 2u), mu > 0.56);
+      let allowMidStride2 = (camInCloud && lcTier >= 2u) || (!camInCloud && (t < 8000.0 || lc.cloudWeather.x < 0.80));
+      let canStride2 = !inFarShell && !isLimbRay && allowMidStride2 && ds < strideLim;
       var j = 0;
 
       while (j < count) {

@@ -22,7 +22,7 @@ fn lcEmptyCellStep(p: vec3f, dir: vec3f, velocity: vec2f, remLen: f32) -> f32 {
     grid = lcActiveFarOrigin() + en / pitch;
     layer = 1;
     if (any(grid < vec2f(0.0)) || any(grid >= vec2f(lcGridSize))) {
-      if (lcTier == 0u || lc.cloudWeather.x >= 0.53) {
+      if (lcTier == 0u || lc.cloudWeather.x >= 0.78) {
         return 0.0;
       }
       pitch = lcSuperFarPitch();
