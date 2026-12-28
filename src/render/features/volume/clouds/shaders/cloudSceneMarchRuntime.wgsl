@@ -197,10 +197,13 @@ fn lcTraceCloudRay(
         }
       } else {
         let shellJoinCap = min(farDsCap, farShellStart * farAlpha);
+        // Gate step-pitch tightening and wisp/fringe guards on actual cloud contact (`inCloudContact`, smoothly 0
+        // in empty air `trans == 1.0`) so empty-air marching never takes 6..16 m micro-steps before hitting a cloud.
+        let inCloudContact = smoothstep(0.004, 0.045, 1.0 - trans);
         // Decouple physical Z-axis raymarch step length (`stepPitch`) from native 1440p/4K XY detail
         // filter resolution (`pixelPitch`): keeps Z step counts resolution-independent on native 1440p Ultra
         // while `lcFootprint(s * pixelPitch, nominal)` resolves full native 2560x1440 lateral sharpness!
-        let ultraSkinPitch = mix(0.00172, 0.00110, smoothstep(0.35, 0.88, trans));
+        let ultraSkinPitch = mix(0.00182, 0.00124, inCloudContact * smoothstep(0.35, 0.88, trans));
         let stepPitch = select(
           pixelPitch,
           max(pixelPitch, ultraSkinPitch * max(0.25, dot(dir, lc.camForward.xyz))),
@@ -209,13 +212,9 @@ fn lcTraceCloudRay(
         let pxM = t * stepPitch;
         let inCloudCam = seg.x < 1.0;
         // Separate true in-cloud interior (`seg.x < 1 m`) from near-base exterior views (`26_near_cloud`,
-        // `seg.x ~ 20..560 m`): keep close in-cloud steps (`t < 420 m`) super-fine (`4.5..12.8 m` on Ultra)
-        // while avoiding 0.75 m oversampling across 400 m of empty sub-base air!
+        // `seg.x ~ 20..560 m`): keep close in-cloud steps (`t < 420 m`) super-fine (`2.0..12.8 m` on Ultra)
+        // while near-base exterior views use `7.0..13.8 m` + 2x empty cruise.
         let inCloudW = select(0.0, 1.0, inCloudCam);
-        // Gate wisp/fringe guards on actual cloud contact (`inCloudContact`, smoothly 0 in empty air `trans == 1.0`)
-        // so empty-air marching never takes 16 m micro-steps before hitting a cloud, while real sunset backlit lips
-        // (`sunElev < 14 deg`, `dot(up, sun) < 0.24`) and mid-field wisps retain full refinement on entry.
-        let inCloudContact = smoothstep(0.004, 0.045, 1.0 - trans);
         let nonStormW = (1.0 - inCloudW)
                       * (1.0 - smoothstep(0.04, 0.16, lc.cloudWeather.y))
                       * (1.0 - smoothstep(0.62, 0.80, lc.organization.w));
@@ -257,8 +256,8 @@ fn lcTraceCloudRay(
         let farStep = mix(rawFarStep, min(rawFarStep, backlitLipStepCap), lowSunFringeGuard);
         let baseNearLo = select(3.6, 5.2, lcTier >= 2u);
         let baseNearHi = select(7.2, 9.2, lcTier >= 2u);
-        let nearBaseTargetLo = select(6.2, 9.4, lcTier >= 2u);
-        let nearBaseTargetHi = select(12.2, 16.8, lcTier >= 2u);
+        let nearBaseTargetLo = select(7.0, 9.4, lcTier >= 2u);
+        let nearBaseTargetHi = select(13.8, 16.8, lcTier >= 2u);
         // Logarithmic near-camera micro-stepping (`2.0 m -> 6.0 m -> 12.8 m`) inside cloud decks (`inCloudCam`)
         // eliminates close-up Z-undersampling & curved slicing ribs (`19_noon`, Act 5 `f_0540`).
         let logInCloudNear = mix(select(2.0, 4.8, lcTier >= 2u), select(6.0, 8.8, lcTier >= 2u), smoothstep(0.0, 185.0, t));
@@ -292,7 +291,7 @@ fn lcTraceCloudRay(
           (lowSunFringeGuard > 0.50 && litGroups < 2u && trans > 0.55)
         );
         let baseGroupCount = select(4, 2, closeSkin2);
-        count = select(baseGroupCount, 1, t >= countCutM);
+        count = select(baseGroupCount, select(1, 2, lcTier == 1u && !inCloudCam), t >= countCutM);
         // Enable temporal golden-ratio blue-noise phase rotation on in-cloud interior cameras (`inCloudCam`)
         // and steady stationary Ultra views (`camStaticSteady`, covering 0..58 km twilight/dawn cloud edges
         // in `25_dawn`, `12_twilight`, `02b`), while keeping rotating/panning/windy views deterministic.
@@ -356,7 +355,7 @@ fn lcTraceCloudRay(
       var meanHCol = 0.0;
       var anyNearSurface = false;
       let transEntry = trans;
-      let strideLim = select(select(28.0, 28.0, lcTier >= 2u), select(22.0, 26.0, camInCloud || lcTier >= 2u), mu > 0.56);
+      let strideLim = select(select(36.0, 28.0, lcTier >= 2u), select(28.0, 26.0, camInCloud || lcTier >= 2u), mu > 0.56);
       let allowMidStride2 = (camInCloud && lcTier >= 2u) || (!camInCloud && (t < 8000.0 || lc.cloudWeather.x < 0.80));
       let canStride2 = !inFarShell && !isLimbRay && allowMidStride2 && ds < strideLim;
       var j = 0;
@@ -452,7 +451,7 @@ fn lcTraceCloudRay(
         let sRad = clamp(s, max(seg.x, t), end);
         let filtered = lcFootprint(sRad * pixelPitch, nominal);
         let transMid = 0.5 * (transEntry + trans);
-        let light = lcRadianceFast(dir * sRad, stepRho, stepHCol, filtered, -dir, sun, phases, extinction, transMid, sRad, rimScale, litGroups);
+        let light = lcRadianceFast(dir * sRad, stepRho, stepHCol, filtered, -dir, sun, phases, extinction, transMid, sRad, rimScale, groupWeight);
         // Only advance litGroups on substantial optical contribution (`>= 0.03`) so sub-1% wispy entries
         // never cause adjacent blue-noise pixels to cross hero-relief thresholds out of phase (`13_dusk_incloud`).
         if (groupWeight >= 0.03) {

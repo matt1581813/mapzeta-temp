@@ -171,13 +171,14 @@ fn lcEvalMacroFieldFast(
   }
   var cond = clamp(vox.g, 0.0, 1.0);
   let advected = pRef + lc.cloudFlow.xyz + LC_FIELD_BIAS;
-  // Continuous 3D world-space 238 m basal scud refinement at close range (`footRef < 8.8`, e.g. `26_near`),
-  // gated on `needBillow` (`trans > 0.14`) for exterior views while preserving full in-cloud storm transitions.
+  // Continuous 3D world-space 238 m basal scud refinement at close range (`footRef < 2.85` exterior ~9 km at 1440p,
+  // `footRef < 8.8` in-cloud), gated on `needBillow` (`trans > 0.14`) so distant Mip-blurred bands skip the 3D fetch.
   let camInsideDeckMacro = lc.camForward.w > lc.cloudGeom.x + 25.0 && lc.camForward.w < lc.cloudGeom.x + lc.cloudGeom.y - 25.0;
-  if (lcTier == 1u && (needBillow || camInsideDeckMacro) && footRef < 8.8 && cond > 0.002 && cond < 0.94 && lc.cloudWeather.w > 0.001) {
+  let budFootHi = select(2.85, 8.8, camInsideDeckMacro);
+  if (lcTier == 1u && (needBillow || camInsideDeckMacro) && footRef < budFootHi && cond > 0.002 && cond < 0.94 && lc.cloudWeather.w > 0.001) {
     // Gate smoothly at BOTH ends of `cond` (`smoothstep(0.002, 0.20, cond)`) so the `vox.g <= 0.0002`
     // early-out never creates a discontinuous `0 -> 0.19` cutout contour on overhead cloud skirts (`16_zenith`).
-    let budW = (1.0 - smoothstep(5.0, 8.8, footRef))
+    let budW = (1.0 - smoothstep(select(1.35, 5.0, camInsideDeckMacro), budFootHi, footRef))
              * smoothstep(0.002, 0.20, cond)
              * (1.0 - smoothstep(0.55, 0.94, cond));
     let bud = lcDetailGrain4(advected.zxy / 238.0, log2(max(1.0, footRef * (64.0 / 238.0))));
@@ -316,12 +317,12 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
     let veilCoherence = max(mix(smoothstep(-0.005, 0.088, min(baseMass, m.base)), 1.0, rainScudW), closeNyquistW * 0.88);
     let bottomWisp = (1.0 - smoothstep(0.10, 0.44, m.hCol)) * (1.0 - 0.55 * m.calmSheet);
     var q = m.q + (m.billow.gar - vec3f(0.49)) * vec3f(54.0, -37.0, 48.0);
-    let curlFootMax = select(18.0, 9.5, lcTier == 2u);
+    let curlFootMax = select(select(9.0, 18.0, camInsideDeck), 9.5, lcTier == 2u);
     if (lcTier < 3u && foot < curlFootMax && (lcTier == 1u || trans > 0.30)) {
       let curlUv = (m.q.xz + flow.xz * 0.04) / 1590.0 + m.hCol * vec2f(0.12, -0.09);
       let curl = textureSampleLevel(lcCurlNoiseTex, lcRepeatLinear, curlUv,
                                     log2(max(1.0, foot * (128.0 / 1590.0)))) * 2.0 - vec4f(1.0);
-      let curlFade = select(1.0 - smoothstep(12.5, 18.0, foot), (1.0 - smoothstep(6.2, 9.5, foot)) * smoothstep(0.30, 0.48, trans), lcTier == 2u);
+      let curlFade = select(1.0 - smoothstep(select(5.5, 12.5, camInsideDeck), curlFootMax, foot), (1.0 - smoothstep(6.2, 9.5, foot)) * smoothstep(0.30, 0.48, trans), lcTier == 2u);
       // Keep macro swirl gentle like Reference and gate fine curl (`curl.zw`) by `veilCoherence` (no impasto smear or confetti).
       q += vec3f(curl.x, 0.28 * curl.z, curl.y) * (mix(30.0, 17.0, tower) * curlFade)
          + vec3f(curl.z, 0.16 * curl.w, curl.w) * (mix(4.5, 8.5, wispEdge) * veilCoherence * curlFade);
@@ -373,10 +374,10 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
     let fold = parent * smoothstep(0.16, 0.48, m.hCol) * (1.0 - smoothstep(4.5, foldCut, foot));
     carve += fold * (0.095 * bud + 0.032 * tuft - 0.038 * rimCleftGuard * cleftAniso * (1.0 - smoothstep(0.20, 0.50, mid.r)));
     if (lcTier <= 2u) {
-      let ultraFineCut = select(select(12.0, 15.5, camInsideDeck), 10.5, rainScudW > 0.25);
+      let ultraFineCut = select(select(5.2, 15.5, camInsideDeck), 10.5, rainScudW > 0.25);
       let fineCut = select(ultraFineCut, select(5.8, 9.5, rainScudW > 0.15), lcTier == 2u);
       let fineTransMin = select(select(0.28, 0.24, camInsideDeck || rainScudW > 0.25), 0.28, lcTier == 2u);
-      let fine = (1.0 - smoothstep(select(3.6, 2.0, lcTier == 2u), fineCut, foot)) * veilCoherence
+      let fine = (1.0 - smoothstep(select(select(2.0, 3.6, camInsideDeck || rainScudW > 0.25), 2.0, lcTier == 2u), fineCut, foot)) * veilCoherence
                * smoothstep(fineTransMin, fineTransMin + 0.16, trans);
       if (fine > 0.0) {
         let nested = qMid.zxy + (mid.gbr - vec3f(0.5)) * vec3f(23.0, -17.0, 28.0);
@@ -392,16 +393,14 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
                        - 0.022 * rimSolidW * (1.0 - m.calmSheet) * (1.0 - smoothstep(0.22, 0.50, small.r))
                        + 0.018 * wispEdge * rimSolidW * min(0.0, small.a - 0.52) * nearSoft
                        + (smallHfGain * smallHfFade + 1.15 * rainScudW) * (0.054 * (small.g - 0.52) + 0.040 * (small.b - 0.49)));
-        // Reference-grade 54x46x61 m fibrous micro-wisp octave strictly within its resolved Nyquist band
-        // (`foot < 6.8 m` exterior, `foot < 10.2 m` in-cloud) so close cloud bases & in-cloud cavities stay crisp.
-        let wispFootMax = select(6.8, 10.2, camInsideDeck);
-        let wispFootLo = select(2.6, 3.2, camInsideDeck);
+        // Reference-grade 54x46x61 m fibrous micro-wisp octave strictly within its resolved 1440p Nyquist band
+        // (`foot < 1.85` exterior ~5.9 km, `foot < 10.2` in-cloud).
+        let wispFootMax = select(1.85, 10.2, camInsideDeck);
         let wispTransMin = select(0.28, 0.20, camInsideDeck || rainScudW > 0.25);
-        let wispTransHi = select(0.44, 0.38, camInsideDeck || rainScudW > 0.25);
         if (lcTier == 1u && foot < wispFootMax && (camInsideDeck || trans > wispTransMin)) {
           let rimWisp = max(1.0 - smoothstep(0.02, 0.24, min(mass, m.base)), camInDeckW * 0.85)
-                      * (1.0 - smoothstep(wispFootLo, wispFootMax, foot))
-                      * smoothstep(wispTransMin, wispTransHi, trans);
+                      * (1.0 - smoothstep(select(0.75, 3.2, camInsideDeck), wispFootMax, foot))
+                      * smoothstep(wispTransMin, select(0.44, 0.38, camInsideDeck || rainScudW > 0.25), trans);
           if (rimWisp > 0.005) {
             let wisp = lcDetailGrain4(
               (qMid + flow * 0.16 + (small.rgb - vec3f(0.5)) * 9.0) / vec3f(54.0, 46.0, 61.0),
@@ -555,14 +554,18 @@ fn lcEvalRpnnContext(
   let cacheBlendW = smoothstep(0.02, 0.98, w.y);
   let first = min(43.0, reach);
   let camAboveHeroW = smoothstep(450.0, 1800.0, lc.camForward.w - (lc.cloudGeom.x + lc.cloudGeom.y));
-  let ultraHeroCut = select(mix(28.0, 48.0, camAboveHeroW), 20.0, camInsideDeckHero);
+  // Bound exterior 3-tap Hero relief to the resolved 1440p self-shadow range (`foot < 6.5..13.5` ~20..43 km)
+  // and visible outer skin (`trans > 0.44`), handing off C1-smoothly (`heroW -> 0`) into cached `field.medium.x`
+  // instead of burning 3x solar + 2x 386 m Worley fetches on 25..60 km sub-pixel clouds and deep interiors.
+  let ultraHeroCut = select(mix(6.5, 13.5, camAboveHeroW), 20.0, camInsideDeckHero);
   let heroCut = select(ultraHeroCut, 22.5, lcTier == 2u);
   let closeHeroBlend = select(0.0, 1.0 - smoothstep(320.0, 780.0, distM), lcTier >= 2u);
-  let ultraHeroTrans = 0.28;
+  let ultraHeroTrans = select(0.44, 0.28, camInsideDeckHero);
   let heroTransMin = select(ultraHeroTrans, mix(0.32, 0.44, closeHeroBlend), lcTier >= 2u);
   let doHeroRelief = inCache && (lcTier == 1u || lcTier == 2u) && foot < heroCut && trans > heroTransMin;
-  let heroW = select(0.0, (1.0 - smoothstep(heroCut * 0.55, heroCut, foot)) * smoothstep(heroTransMin, min(0.96, heroTransMin + 0.30), trans), doHeroRelief);
-  let doNearSolar = inCache && (lcTier == 1u || lcTier == 3u) && !doHeroRelief && foot < solarDetailCut && trans > solarTransMin;
+  let heroW = select(0.0, (1.0 - smoothstep(heroCut * 0.55, heroCut, foot)) * smoothstep(heroTransMin, min(0.96, heroTransMin + 0.28), trans), doHeroRelief);
+  let allowExteriorNearSolar = camInsideDeckHero || foot >= heroCut;
+  let doNearSolar = inCache && (lcTier == 3u || (lcTier == 1u && allowExteriorNearSolar)) && !doHeroRelief && foot < solarDetailCut && trans > solarTransMin;
   let invScale = 1.0 / max(0.5, lc.cloudGeom.z);
   let kScale = clamp(foot * lc.cloudGeom.z * (1.0 / 28.0), 1.0, 2.6);
   let dScale = min(kScale, 1.85);
@@ -658,10 +661,12 @@ fn lcEvalRpnnContext(
       let shearGateSun = smoothstep(4.5, 16.0, foot);
       var rNear = r0;
       let inDeckHeroW = select(0.0, 1.0 - smoothstep(1.0, 4.5, foot), camInsideDeckHero && lc.cloudWeather.y < 0.20);
-      let rNearTransGate = select(smoothstep(0.30, 0.44, trans), 1.0, camInsideDeckHero);
-      if (rNear > 0.0005 && (camInsideDeckHero || trans > 0.30) && lc.cloudWeather.w > 0.001) {
+      let rNearCut = select(min(heroCut, mix(4.2, 8.5, camAboveHeroW)), heroCut, camInsideDeckHero);
+      if (rNear > 0.0005 && foot < rNearCut && (camInsideDeckHero || trans > 0.48) && lc.cloudWeather.w > 0.001) {
+        let rNearLo = select(rNearCut * 0.45, min(16.0, rNearCut * 0.80), camInsideDeckHero);
+        let rNearTransGate = select(smoothstep(0.48, 0.66, trans), 1.0, camInsideDeckHero);
         let midW = lc.cloudWeather.w * smoothstep(0.0005, 0.055, rNear) * rNearTransGate
-                 * (1.0 - smoothstep(16.0, heroCut, foot)) * max(1.0 - smoothstep(0.68, 0.98, rNear), inDeckHeroW * 0.78);
+                 * (1.0 - smoothstep(rNearLo, rNearCut, foot)) * max(1.0 - smoothstep(0.68, 0.98, rNear), inDeckHeroW * 0.78);
         if (midW > 0.0) {
           rNear = lcHeroDetailCarve(
             p + sun * (d1 * 0.72), rNear, midW, flow, shearDir, shearGateSun, detailLod,
@@ -670,11 +675,12 @@ fn lcEvalRpnnContext(
         }
       }
       r0 = rNear;
-      let sideDetailCut = select(select(mix(14.0, 22.0, camAboveHeroW), 18.0, camInsideDeckHero), 16.0, lcTier == 2u);
-      let rSideTransGate = select(smoothstep(0.38, 0.52, trans), 1.0, camInsideDeckHero);
-      if (rSide > 0.0005 && foot < sideDetailCut && (camInsideDeckHero || trans > 0.38) && lc.cloudWeather.w > 0.001) {
+      let sideDetailCut = select(select(mix(2.8, 5.8, camAboveHeroW), 18.0, camInsideDeckHero), 16.0, lcTier == 2u);
+      if (rSide > 0.0005 && foot < sideDetailCut && (camInsideDeckHero || trans > 0.56) && lc.cloudWeather.w > 0.001) {
+        let sideDetailLo = sideDetailCut * select(select(0.45, 0.66, camInsideDeckHero), 0.68, lcTier == 2u);
+        let rSideTransGate = select(smoothstep(0.56, 0.74, trans), 1.0, camInsideDeckHero);
         let sideW = lc.cloudWeather.w * smoothstep(0.0005, 0.055, rSide) * rSideTransGate
-                  * (1.0 - smoothstep(sideDetailCut - select(5.0, 6.0, camInsideDeckHero), sideDetailCut, foot)) * max(1.0 - smoothstep(0.76, 0.99, rSide), inDeckHeroW * 0.78);
+                  * (1.0 - smoothstep(sideDetailLo, sideDetailCut, foot)) * max(1.0 - smoothstep(0.76, 0.99, rSide), inDeckHeroW * 0.78);
         if (sideW > 0.0) {
           rSide = lcHeroDetailCarve(
             p + sideDir * sideDist, rSide, sideW, flow, shearDir, shearGateSun, detailLod,
@@ -865,9 +871,16 @@ fn lcRadianceFast(
   trans: f32,
   distM: f32,
   rimScale: f32,
-  litGroups: u32
+  groupWeight: f32
 ) -> vec3f {
-  let ctx = lcEvalRpnnContext(p, rho, hCol, foot, view, sun, sigma, trans, distM);
+  // Smoothly attenuate Hero 3-tap + Worley relief on whisper-thin exterior grazing groups (`groupWeight < 0.044`),
+  // skipping 6 extra 3D fetches on <1.4%-contribution wisps while keeping exact cached irradiance + 128-bounce RPNN.
+  let ctx = lcEvalRpnnContext(
+    p, rho, hCol, foot, view, sun, sigma,
+    select(trans * smoothstep(0.012, 0.044, groupWeight), trans,
+           lc.camForward.w > lc.cloudGeom.x + 25.0 && lc.camForward.w < lc.cloudGeom.x + lc.cloudGeom.y - 25.0),
+    distM
+  );
   let alt = ctx.alt;
   let h = ctx.h;
   let up = ctx.up;
