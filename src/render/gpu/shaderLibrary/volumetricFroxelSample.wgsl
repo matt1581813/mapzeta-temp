@@ -70,7 +70,10 @@ fn mzSampleSurfaceCloudShadow(
   if (params.scaleCtrl.z < 0.5 || params.shadowC0.w < 0.5) {
     return 1.0;
   }
-  let surfDistFade = 1.0 - smoothstep(11000.0, 25000.0, length(pWorld));
+  // Extend ocean/surface cloud-shadow lanes out to 26..56 km (still feathering cleanly inside
+  // Cascade 1's `edge1 in [0.36, 0.495]` span) so sunset diagonal crepuscular beams anchor onto
+  // matching sunlit vs cloud-shadowed ocean corridors all the way to the sea horizon (`23a`, Act 1).
+  let surfDistFade = 1.0 - smoothstep(26000.0, 56000.0, length(pWorld));
   if (surfDistFade <= 0.0) {
     return 1.0;
   }

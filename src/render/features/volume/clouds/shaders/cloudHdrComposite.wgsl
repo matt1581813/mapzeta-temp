@@ -13,20 +13,13 @@ struct LayerCompositeUniforms {
 @group(2) @binding(4) var layerComplete1: texture_2d<f32>;
 @group(2) @binding(5) var layerOverride: texture_2d<f32>;
 
-fn sanitizeLayerColor(v: vec4f) -> vec4f {
-  let finR = (bitcast<vec3u>(v.rgb) & vec3u(0x7f800000u)) != vec3u(0x7f800000u);
-  let finA = (bitcast<u32>(v.a) & 0x7f800000u) != 0x7f800000u;
-  if (!all(finR) || !finA) {
-    return vec4f(0.0);
-  }
-  return vec4f(clamp(v.rgb, vec3f(0.0), vec3f(50000.0)), clamp(v.a, 0.0, 1.0));
-}
-
+// Shared pure helpers (`mzCloseOpaqueCloudAlpha`, `mzSanitizeCloudTap`, `mzCloudCatmullWeights`,
+// `mzApplyCloudHdrShoulder`) are appended from `shaderLibrary/cloudCompositeShared.wgsl`.
 fn loadLayerColor(coord: vec2i) -> vec4f {
   if (layerComp.composition.y < 0.5) {
-    return sanitizeLayerColor(textureLoad(layerColor0, coord, 0));
+    return mzSanitizeCloudTap(textureLoad(layerColor0, coord, 0));
   }
-  return sanitizeLayerColor(textureLoad(layerColor1, coord, 0));
+  return mzSanitizeCloudTap(textureLoad(layerColor1, coord, 0));
 }
 
 fn loadLayerMeta(coord: vec2i) -> vec4f {
@@ -34,18 +27,6 @@ fn loadLayerMeta(coord: vec2i) -> vec4f {
     return textureLoad(layerComplete0, coord, 0);
   }
   return textureLoad(layerComplete1, coord, 0);
-}
-
-// True Catmull-Rom (B=0, C=0.5) cubic kernel paired with 2x2 [lo, hi] neighborhood clamp.
-fn lcHdrCatmullWeights(t: f32) -> vec4f {
-  let t2 = t * t;
-  let t3 = t2 * t;
-  return vec4f(
-    -t3 + 2.0 * t2 - t,
-    3.0 * t3 - 5.0 * t2 + 2.0,
-    -3.0 * t3 + 4.0 * t2 + t,
-    t3 - t2
-  ) * 0.5;
 }
 
 fn loadCompleteLayerOrFallback(q: vec2i, fallback: vec4f, inHi: vec2i) -> vec4f {
@@ -81,8 +62,8 @@ fn sampleLayerBilateral(uv: vec2f, wantComplete: bool, refCut: f32, inSize: vec2
       if (lowContrast) {
         return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
       }
-      let wx = lcHdrCatmullWeights(f.x);
-      let wy = lcHdrCatmullWeights(f.y);
+      let wx = mzCloudCatmullWeights(f.x);
+      let wy = mzCloudCatmullWeights(f.y);
       let r0 = loadCompleteLayerOrFallback(base + vec2i(0, -1), c00, inHi) * wx.y
              + loadCompleteLayerOrFallback(base + vec2i(1, -1), c10, inHi) * wx.z;
       let r1 = loadCompleteLayerOrFallback(base + vec2i(-1, 0), c00, inHi) * wx.x
@@ -125,32 +106,6 @@ fn sampleLayerBilateral(uv: vec2f, wantComplete: bool, refCut: f32, inSize: vec2
   return vec4f(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
 }
 
-fn applyLayerHdrShoulder(raw: vec3f, displayGain: f32) -> vec3f {
-  let g = select(1.0, displayGain, displayGain > 1e-6);
-  let c = raw * g;
-  let pk = max(c.r, max(c.g, c.b));
-  if (pk <= 0.48) {
-    return raw;
-  }
-  let mn = min(c.r, min(c.g, c.b));
-  let chromaRatio = (pk - mn) / max(pk, 1e-4);
-  let redDom = clamp((c.r - c.g) / max(pk, 1e-4), 0.0, 1.0);
-  let warmW = smoothstep(0.18, 0.44, chromaRatio);
-  let warmRedW = warmW * smoothstep(0.08, 0.28, redDom);
-  let knee = mix(mix(3.20, 1.65, warmW), 0.60, warmRedW);
-  if (pk <= knee) {
-    return raw;
-  }
-  let slope = mix(mix(1.10, 1.40, warmW), 1.92, warmRedW);
-  let targetPk = knee + log(1.0 + (pk - knee) * slope) / slope;
-  var outRgb = c * (targetPk / pk);
-  let redExcess = max(0.0, outRgb.r - outRgb.g) * warmRedW * smoothstep(0.56, 1.65, pk);
-  outRgb.r -= redExcess * 0.36;
-  outRgb.g += redExcess * 0.12;
-  outRgb.b += redExcess * 0.038;
-  return outRgb / g;
-}
-
 @fragment fn displayFragmentMain(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
   let coord = vec2i(pixel.xy);
   let bg = textureLoad(sceneHdr, coord, 0);
@@ -187,13 +142,13 @@ fn applyLayerHdrShoulder(raw: vec3f, displayGain: f32) -> vec3f {
   }
   let cRgb = layer.rgb * layerComp.composition.x;
   let rawAlpha = clamp(layer.a, 0.0, 1.0);
-  let alpha = mix(rawAlpha, 1.0, smoothstep(0.985, 0.995, rawAlpha));
+  let alpha = mzCloseOpaqueCloudAlpha(rawAlpha);
   let bgFin = (bitcast<vec3u>(bg.rgb) & vec3u(0x7f800000u)) != vec3u(0x7f800000u);
   let safeBg = select(vec3f(0.0), clamp(bg.rgb, vec3f(0.0), vec3f(1.0e12)), bgFin);
   let rawRgb = cRgb + (1.0 - alpha) * safeBg;
   let rFin = (bitcast<vec3u>(rawRgb) & vec3u(0x7f800000u)) != vec3u(0x7f800000u);
   let linSafe = select(safeBg, clamp(rawRgb, vec3f(0.0), vec3f(1.0e12)), rFin);
-  let rgb = applyLayerHdrShoulder(linSafe, layerComp.composition.w);
+  let rgb = mzApplyCloudHdrShoulder(linSafe, layerComp.composition.w);
   let outA = clamp(alpha + (1.0 - alpha) * clamp(bg.a, 0.0, 1.0), 0.0, 1.0);
   return vec4f(rgb, select(1.0, outA, (bitcast<u32>(outA) & 0x7f800000u) != 0x7f800000u));
 }

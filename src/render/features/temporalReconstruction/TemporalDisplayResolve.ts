@@ -9,6 +9,7 @@ import type { TemporalReconstructionStrategy } from './TemporalReconstructionStr
 import type { TemporalSceneSignal } from './TemporalSignal.js';
 import type { TemporalLayerDisplayInput } from './TemporalLayerPlugin.js';
 import temporalCode from './shaders/temporalResolve.wgsl';
+import cloudCompositeSharedCode from '../../gpu/shaderLibrary/cloudCompositeShared.wgsl';
 import cloudComposition from './shaders/cloudDisplayComposition.wgsl';
 import { temporalSurfaceEncodingShader } from './shaders/temporalSurfaceEncoding.js';
 
@@ -206,7 +207,7 @@ function _compose(
     '\n' +
     textures +
     cloudTextures +
-    (cloud ? cloudComposition : '') +
+    (cloud ? cloudCompositeSharedCode + '\n' + cloudComposition : '') +
     helpers +
     `
 struct TemporalDisplayOutput {

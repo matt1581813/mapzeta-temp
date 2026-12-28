@@ -1,16 +1,9 @@
 // Preserve the scene TAA result/history; correlate each cloud tap with its own opaque ray.
-fn closeOpaqueCloudAlpha(a:f32)->f32 {
-  return mix(a,1.0,smoothstep(0.985,0.995,a));
-}
-fn sanitizeCloudTap(v:vec4f)->vec4f {
-  let finR=(bitcast<vec3u>(v.rgb)&vec3u(0x7f800000u))!=vec3u(0x7f800000u);
-  let finA=(bitcast<u32>(v.a)&0x7f800000u)!=0x7f800000u;
-  if(!all(finR) || !finA){return vec4f(0.0);}
-  return vec4f(clamp(v.rgb,vec3f(0.0),vec3f(50000.0)),clamp(v.a,0.0,1.0));
-}
+// Shared pure helpers (`mzCloseOpaqueCloudAlpha`, `mzSanitizeCloudTap`, `mzCloudCatmullWeights`,
+// `mzApplyCloudHdrShoulder`) are prepended from `shaderLibrary/cloudCompositeShared.wgsl`.
 fn loadTemporalCloud(pixel:vec2i)->vec4f {
-  if(temporal.cloudComposition.y<.5){return sanitizeCloudTap(textureLoad(cloudColor0,pixel,0));}
-  return sanitizeCloudTap(textureLoad(cloudColor1,pixel,0));
+  if(temporal.cloudComposition.y<.5){return mzSanitizeCloudTap(textureLoad(cloudColor0,pixel,0));}
+  return mzSanitizeCloudTap(textureLoad(cloudColor1,pixel,0));
 }
 fn loadTemporalCloudMeta(pixel:vec2i)->vec4f {
   if(temporal.cloudComposition.y<.5){return textureLoad(cloudComplete0,pixel,0);}
@@ -18,17 +11,6 @@ fn loadTemporalCloudMeta(pixel:vec2i)->vec4f {
 }
 fn temporalCloudComplete(pixel:vec2i)->bool {
   return loadTemporalCloudMeta(pixel).r>.5;
-}
-// True Catmull-Rom (B=0, C=0.5) cubic kernel paired with 2x2 [lo, hi] neighborhood clamp:
-// preserves crisp single-pixel cirrus filaments without ringing or Mitchell softening.
-fn lcCloudCatmullWeights(t:f32)->vec4f {
-  let t2=t*t; let t3=t2*t;
-  return vec4f(
-    -t3+2.0*t2-t,
-    3.0*t3-5.0*t2+2.0,
-    -3.0*t3+4.0*t2+t,
-    t3-t2
-  )*0.5;
 }
 fn loadCompleteOrFallback(q:vec2i,fallback:vec4f,inHi:vec2i)->vec4f {
   let c=clamp(q,vec2i(0),inHi);
@@ -142,7 +124,7 @@ fn compensateSilhouetteSubpixelSky(
     return baseRgb;
   }
   let sc=sampleTemporalCloudSkyFast(displayUv,inSize,inHi);
-  let effSkyA=closeOpaqueCloudAlpha(sc.a);
+  let effSkyA=mzCloseOpaqueCloudAlpha(sc.a);
   if(effSkyA<=fgCoverageA+0.012){
     return baseRgb;
   }
@@ -183,8 +165,8 @@ fn sampleTemporalCloudSky(uv:vec2f,inSize:vec2f,inHi:vec2i)->vec4f {
     if((hi.a-lo.a)<0.0015 && dot(diffRgb,diffRgb)<0.00032*(dot(hi.rgb,hi.rgb)+1e-5)){
       return bilin;
     }
-    let wx=lcCloudCatmullWeights(f.x);
-    let wy=lcCloudCatmullWeights(f.y);
+    let wx=mzCloudCatmullWeights(f.x);
+    let wy=mzCloudCatmullWeights(f.y);
     var acc=(c00*wx.y+c10*wx.z)*wy.y+(c01*wx.y+c11*wx.z)*wy.z;
     acc+=loadCompleteOrFallback(base+vec2i(0,-1),bilin,inHi)*(wx.y*wy.x);
     acc+=loadCompleteOrFallback(base+vec2i(1,-1),bilin,inHi)*(wx.z*wy.x);
@@ -223,34 +205,6 @@ fn sampleTemporalCloudPartial(uv:vec2f,refCut:f32,inSize:vec2f,inHi:vec2i)->vec4
   if(wSum<0.02){return sampleTemporalCloudSkyFast(uv,inSize,inHi);}
   return accum/max(wSum,1e-7);
 }
-// Chromatic-aware monotonic concave HDR highlight shoulder applied ONCE to the final linear composite output:
-// - Every subpixel silhouette path (`allSky`, `allSlope`, `allBlk`, `onlyBlkAndSky`,
-//   `compensateSilhouetteSubpixelSky`) shares this exact exit mapping -> 0.0 single-pixel ridge halo (`01, 07, 17, 27`).
-// - Neutral white midday cumulus tops (`C31`, `28..31`, `chromaRatio < 0.16`) bypass double-compression
-//   so Unreal ACES preserves full 3D sunlit cauliflower relief (`Y_std >= 7`), while intense warm red/golden
-//   sunrise & cloud-top glare (`A20`, `A04`, `chromaRatio > 0.25`) rolls off smoothly with AgX-style warm
-//   red->amber gamut cross-talk (`A20 R==255 < 10%`).
-fn applyCloudHdrShoulder(raw:vec3f,displayGain:f32)->vec3f {
-  let g=select(1.0,displayGain,displayGain>1e-6);
-  let c=raw*g;
-  let pk=max(c.r,max(c.g,c.b));
-  if(pk<=0.48){return raw;}
-  let mn=min(c.r,min(c.g,c.b));
-  let chromaRatio=(pk-mn)/max(pk,1e-4);
-  let redDom=clamp((c.r-c.g)/max(pk,1e-4),0.0,1.0);
-  let warmW=smoothstep(0.18,0.44,chromaRatio);
-  let warmRedW=warmW*smoothstep(0.08,0.28,redDom);
-  let knee=mix(mix(3.20,1.65,warmW),0.60,warmRedW);
-  if(pk<=knee){return raw;}
-  let slope=mix(mix(1.10,1.40,warmW),1.92,warmRedW);
-  let targetPk=knee+log(1.0+(pk-knee)*slope)/slope;
-  var outRgb=c*(targetPk/pk);
-  let redExcess=max(0.0,outRgb.r-outRgb.g)*warmRedW*smoothstep(0.56,1.65,pk);
-  outRgb.r-=redExcess*0.36;
-  outRgb.g+=redExcess*0.12;
-  outRgb.b+=redExcess*0.038;
-  return outRgb/g;
-}
 // Kept separate so native controls can retain the pre-range residual instead of hiding it behind clamp.
 fn composeTemporalCloudRaw(resolved:vec4f,pixel:vec4f)->vec4f {
   let outSize=temporal.viewportWeight.xy;
@@ -274,7 +228,7 @@ fn composeTemporalCloudRaw(resolved:vec4f,pixel:vec4f)->vec4f {
     }}
     if(allSky1){
       let sc=loadTemporalCloud(ctr1);
-      let effA=closeOpaqueCloudAlpha(sc.a);
+      let effA=mzCloseOpaqueCloudAlpha(sc.a);
       let c=vec4f(sc.rgb*compExp1,effA);
       if(effA>0.015){
         let oppX=clamp(ctr1.x+select(-1,1,base.x<ctr1.x),0,hi.x);
@@ -288,7 +242,7 @@ fn composeTemporalCloudRaw(resolved:vec4f,pixel:vec4f)->vec4f {
         if(fg0 || fg1 || fg2){
           let fgCoord=select(select(n2,n1,fg1),n0,fg0);
           let fgC=loadTemporalCloud(fgCoord);
-          let fgEffA=closeOpaqueCloudAlpha(fgC.a);
+          let fgEffA=mzCloseOpaqueCloudAlpha(fgC.a);
           if(effA>fgEffA+0.012){
             let boxCol=textureLoad(sceneColor,fgCoord,0).rgb;
             let skyCol=textureLoad(sceneColor,ctr1,0).rgb;
@@ -311,7 +265,7 @@ fn composeTemporalCloudRaw(resolved:vec4f,pixel:vec4f)->vec4f {
     }
     if(allFg1){
       let fgC=loadTemporalCloud(ctr1);
-      let effA=closeOpaqueCloudAlpha(fgC.a);
+      let effA=mzCloseOpaqueCloudAlpha(fgC.a);
       let cRgb=fgC.rgb*compExp1;
       let fgBase=vec4f(cRgb+(1.0-effA)*resolved.rgb,effA+(1.0-effA)*resolved.a);
       if(effA<0.92){
@@ -374,7 +328,7 @@ fn composeTemporalCloudRaw(resolved:vec4f,pixel:vec4f)->vec4f {
         c=loadTemporalCloud(coordinate);
         if(!fgTapFound1){fgTapFound1=true;fgTapCoord1=coordinate;fgTapSample1=c;}
       }
-      let tapEffA=closeOpaqueCloudAlpha(c.a);
+      let tapEffA=mzCloseOpaqueCloudAlpha(c.a);
       onlyBlkAndSky1=onlyBlkAndSky1 && (ok || tapEffA<0.05);
       let s=textureLoad(sceneColor,coordinate,0);
       let tapOut=c.rgb*compExp1+(1.0-tapEffA)*s.rgb;
@@ -389,7 +343,7 @@ fn composeTemporalCloudRaw(resolved:vec4f,pixel:vec4f)->vec4f {
       let skyCol=textureLoad(sceneColor,skyTapCoord1,0).rgb;
       let fc=evalSubpixelSkyFraction(resolved.rgb,boxCol,skyCol);
       if(fc.y>0.12){
-        let effSkyA=closeOpaqueCloudAlpha(skySample1.a);
+        let effSkyA=mzCloseOpaqueCloudAlpha(skySample1.a);
         let scRgb=skySample1.rgb*compExp1;
         let skyOut=scRgb+(1.0-effSkyA)*skyCol;
         let exactRgb=clamp(resolved.rgb+fc.x*(scRgb-effSkyA*skyCol),min(boxCol,skyOut),max(boxCol,skyOut));
@@ -408,7 +362,7 @@ fn composeTemporalCloudRaw(resolved:vec4f,pixel:vec4f)->vec4f {
         baseOut1.rgb,
         resolved.rgb,
         fgTapSample1.rgb*compExp1,
-        closeOpaqueCloudAlpha(fgTapSample1.a),
+        mzCloseOpaqueCloudAlpha(fgTapSample1.a),
         skyWeight1,
         fgTapCoord1,
         skyTapCoord1,
@@ -453,7 +407,7 @@ fn composeTemporalCloudRaw(resolved:vec4f,pixel:vec4f)->vec4f {
       }else{
         sc=sampleTemporalCloudSky(displayUv,inSize,inHi);
       }
-      let effA=closeOpaqueCloudAlpha(sc.a);
+      let effA=mzCloseOpaqueCloudAlpha(sc.a);
       let c=vec4f(sc.rgb*temporal.cloudComposition.x,effA);
       // On 1px mountain/building silhouettes, Halton jitter shifts `base` toward sky on half of the 16 TAA
       // phases (`allSky == true`), while unjittered `resolved` still holds ~50% dark foreground! Check the 3
@@ -481,7 +435,7 @@ fn composeTemporalCloudRaw(resolved:vec4f,pixel:vec4f)->vec4f {
           }else if(ovFg.a<=-2.5){
             fgC=sampleTemporalCloudPartial((vec2f(fgCoord)+.5)/outSize,ovFg.r,inSize,inHi);
           }
-          let fgEffA=closeOpaqueCloudAlpha(fgC.a);
+          let fgEffA=mzCloseOpaqueCloudAlpha(fgC.a);
           if(effA>fgEffA+0.012){
             let boxCol=textureLoad(sceneColor,fgCoord,0).rgb;
             let skyCol=textureLoad(sceneColor,ctr,0).rgb;
@@ -505,7 +459,7 @@ fn composeTemporalCloudRaw(resolved:vec4f,pixel:vec4f)->vec4f {
     }
     if(allSlope){
       let pc=sampleTemporalCloudPartial(displayUv,refCutSum,inSize,inHi);
-      let effA=closeOpaqueCloudAlpha(pc.a);
+      let effA=mzCloseOpaqueCloudAlpha(pc.a);
       let compExpSlope=temporal.cloudComposition.x;
       let c=vec4f(pc.rgb*compExpSlope,effA);
       let slopeOut=vec4f(c.rgb+(1.0-effA)*resolved.rgb,effA+(1.0-effA)*resolved.a);
@@ -598,7 +552,7 @@ fn composeTemporalCloudRaw(resolved:vec4f,pixel:vec4f)->vec4f {
       let skyCol=textureLoad(sceneColor,skyTapCoord,0).rgb;
       let fc=evalSubpixelSkyFraction(resolved.rgb,boxCol,skyCol);
       if(fc.y>0.12){
-        let effSkyA=closeOpaqueCloudAlpha(skySample.a);
+        let effSkyA=mzCloseOpaqueCloudAlpha(skySample.a);
         let scRgb=skySample.rgb*compExp;
         let skyOut=scRgb+(1.0-effSkyA)*skyCol;
         let exactRgb=clamp(resolved.rgb+fc.x*(scRgb-effSkyA*skyCol),min(boxCol,skyOut),max(boxCol,skyOut));
@@ -632,7 +586,7 @@ fn composeTemporalCloudRaw(resolved:vec4f,pixel:vec4f)->vec4f {
           baseOut.rgb,
           resolved.rgb,
           fgTapSample.rgb*compExp,
-          closeOpaqueCloudAlpha(fgTapSample.a),
+          mzCloseOpaqueCloudAlpha(fgTapSample.a),
           skyWeight,
           fgTapCoord,
           refSkyCoord,
@@ -646,7 +600,7 @@ fn composeTemporalCloudRaw(resolved:vec4f,pixel:vec4f)->vec4f {
     }
     return baseOut;
   }
-  let effA=closeOpaqueCloudAlpha(cloud.a);
+  let effA=mzCloseOpaqueCloudAlpha(cloud.a);
   let linRgb=cloud.rgb*temporal.cloudComposition.x+(1.0-effA)*resolved.rgb;
   // covariance(T,S) avoids multiplying a foreground tap by an unrelated background cloud alpha.
   return vec4f(linRgb+scene.rgb*effA-blocked.rgb,effA+(1.0-effA)*resolved.a);
@@ -660,7 +614,7 @@ fn composeTemporalCloud(resolved:vec4f,pixel:vec4f)->vec4f {
   let cFin=(bitcast<vec3u>(color.rgb)&vec3u(0x7f800000u))!=vec3u(0x7f800000u);
   let caFin=(bitcast<u32>(color.a)&0x7f800000u)!=0x7f800000u;
   let linSafe=select(safeResolved.rgb,clamp(color.rgb,vec3f(0.0),vec3f(1.0e12)),cFin);
-  let rgb=applyCloudHdrShoulder(linSafe,temporal.cloudComposition.w);
+  let rgb=mzApplyCloudHdrShoulder(linSafe,temporal.cloudComposition.w);
   let a=select(safeResolved.a,clamp(color.a,0.0,1.0),caFin);
   return vec4f(rgb,a);
 }

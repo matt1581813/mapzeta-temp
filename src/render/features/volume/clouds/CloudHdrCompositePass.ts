@@ -6,6 +6,7 @@
 import type { WebGPUBackend } from '../../../gpu/WebGPUBackend.js';
 import { PostProcessColorPass } from '../../postProcess/PostProcessColorPass.js';
 import type { TemporalLayerDisplayInput } from '../../temporalReconstruction/TemporalLayerPlugin.js';
+import cloudCompositeSharedCode from '../../../gpu/shaderLibrary/cloudCompositeShared.wgsl';
 import code from './shaders/cloudHdrComposite.wgsl';
 
 export class CloudHdrCompositePass extends PostProcessColorPass {
@@ -18,7 +19,7 @@ export class CloudHdrCompositePass extends PostProcessColorPass {
     super(backend, {
       shaderId: 'mapzeta/clouds/hdrComposite',
       label: 'Temporal layer linear HDR composite',
-      code,
+      code: code + '\n' + cloudCompositeSharedCode,
       colorFormat: 'rgba32float',
       uniforms: { members: [{ name: 'composition', type: 'vec4<f32>' }] },
       values: { composition: layer.composition },

@@ -2,7 +2,7 @@
  * Double-precision Mercator / polar-cap coordinate mapper and zero-allocation uniform packer
  * for MapZeta stratified mid-altitude (CM) and high-altitude (CH) curved-shell clouds.
  *
- * Matches `struct CloudHighShellUniforms` in `shaders/cloudHighShells.wgsl` 1:1.
+ * Matches `struct CloudHighShellUniforms` in `shaders/cloudHighShellsDensity.wgsl` 1:1.
  */
 
 import type { FrameView } from '../../../pipeline/contracts/FrameView.js';

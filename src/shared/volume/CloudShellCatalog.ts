@@ -17,7 +17,7 @@ export type CloudShellKernel =
   | 'iceVeil'
   | 'featheredPlumes';
 
-/** Numeric kernel ABI matching `CH_KERNEL_*` constants in `cloudHighShells.wgsl`. */
+/** Numeric kernel ABI matching `CH_KERNEL_*` constants in `cloudHighShellsDensity.wgsl`. */
 export const CLOUD_SHELL_KERNEL_ID: Readonly<Record<CloudShellKernel, number>> = Object.freeze({
   none: 0,
   synopticMixed: 1,

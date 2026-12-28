@@ -345,6 +345,225 @@ fn lcLayerAt(advected: vec3f, h: f32, footRef: f32, climate: vec4f, growth: LcGr
   return lcLayerAtEx(advected, h, footRef, climate, growth, -0.18, true);
 }
 
+// Single-source-of-truth macro cloud mass & crown evaluator shared verbatim by
+// `lcLayerAtEx` (raymarch / columns), `lcEvalMacroVoxelBake` (3D macro cache),
+// and `lcSolarMacroDensity` (far solar shadow fallback).
+// rollMode: 0u = none (solar), 1u = tier-specialized (lcLayerAtEx), 2u = 24 m bake roll.
+struct LcMacroMassEval {
+  passedUb: bool,
+  mass: f32,
+  heroSeed: f32,
+  calmSheet: f32,
+  billow: vec4f,
+  billowLod: f32,
+  q: vec3f,
+};
+
+fn lcColumnThermoState(climate: vec4f, growth: LcGrowth) -> vec4f {
+  let deck = lc.organization.w;
+  let overcastW = deck * deck;
+  let rainStormW = smoothstep(0.05, 0.45, lc.cloudWeather.y);
+  let calmSheetRaw = overcastW * smoothstep(0.22, 0.66,
+    0.72 - (growth.cell.b - 0.5) * 0.90 - (climate.g - 0.45) * 0.60 - (growth.convection - 0.45) * 0.45);
+  let calmSheet = select(calmSheetRaw, calmSheetRaw * mix(0.42, 0.14, rainStormW), lcTier > 0u);
+  let rising =
+    (growth.lift.g - 0.5) * 0.74 +
+    (climate.r - 0.5) * 0.78 +
+    0.14 * (growth.lift.r - 0.46) +
+    0.32 * (growth.cell.g - 0.493) +
+    0.12 * (growth.cell.r - 0.473) +
+    0.15 * (growth.cell.b - 0.49) +
+    0.10 * (climate.g - 0.5) +
+    growth.synopticBias;
+  let heroSeed = smoothstep(
+    0.40,
+    0.84,
+    climate.r * 0.34 + growth.cell.b * 0.34 + climate.g * 0.18 + growth.lift.b * 0.14 + growth.synopticBias * 0.35
+  );
+  let hardBase = clamp(0.48 * growth.convection + 0.24 * heroSeed + 0.16 * climate.g, 0.0, 1.0);
+  let thermoProfile = hardBase - 0.60 * calmSheet;
+  return vec4f(calmSheet, rising, heroSeed, thermoProfile);
+}
+
+fn lcEvalMacroMassCore(
+  advected: vec3f,
+  hc: f32,
+  footRef: f32,
+  climate: vec4f,
+  growth: LcGrowth,
+  thermo: vec4f,
+  massCutoff: f32,
+  rollMode: u32,
+  includeStormInUb: bool
+) -> LcMacroMassEval {
+  var res: LcMacroMassEval;
+  let lift = growth.lift;
+  let cell = growth.cell;
+  let convection = growth.convection;
+  let synopticBias = growth.synopticBias;
+  let cloud = lc.cloudWeather.x;
+  let snowfall = lc.cloudWeather.z;
+  let deck = lc.organization.w;
+  let overcastW = deck * deck;
+  let rainStormW = smoothstep(0.05, 0.45, lc.cloudWeather.y);
+  let weather = climate.r;
+  let water = lcRainCell(climate.a);
+  let deepLayerMask = smoothstep(1500.0, 2900.0, lc.cloudGeom.y);
+
+  let calmSheet = thermo.x;
+  let rising = thermo.y;
+  let heroSeed = thermo.z;
+  res.calmSheet = calmSheet;
+  res.heroSeed = heroSeed;
+
+  let heat = 1.0 - 0.55 * snowfall;
+  let head = heat * (0.156 + 1.424 * max(0.0, rising) + 0.16 * convection + 0.34 * heroSeed);
+  let towering =
+    (0.29 - 0.094 * heat - 0.185 * convection) * hc * hc +
+    (0.34 - 0.125 * convection - 0.06 * heroSeed) * hc * hc * hc;
+  let lclRoll = (1.0 - smoothstep(0.0, 0.14, hc)) * select(0.14 - 0.06 * deck, 0.042 - 0.02 * deck, lcTier > 0u);
+  let cumulusBaseSpread = select(
+    0.0,
+    (1.0 - smoothstep(0.06, 0.38, hc)) * 0.072 * smoothstep(0.22, 0.62, weather) * (1.0 - overcastW),
+    lcTier > 0u
+  );
+  let headCapScale = select(0.37, mix(0.37, 0.27, smoothstep(0.22, 0.65, hc)), lcTier > 0u);
+  let shoulder = smoothstep(0.03, 0.24, hc) * (1.0 - smoothstep(0.25, 0.60, hc));
+  let cap = clamp(2.44 * hc - 0.51, 0.0, 1.0);
+  let calm = 1.0 - smoothstep(0.318, 0.587, cloud);
+  let cloudCut = 0.98 * (1.0 - smoothstep(0.0, 0.31, cloud));
+
+  // Bit-exact conservative pre-reject before 3D roll/billow texture fetches.
+  let massBase =
+    rising - 0.168 - towering + head * hc * headCapScale - lclRoll + cumulusBaseSpread +
+    0.433 * (cloud - 0.32) + (0.022 + 0.071 * deck) * (water - 0.5) +
+    cap * (0.178 * (convection - 0.46) + 0.107 * (lift.g - 0.41)) * (1.0 - 0.55 * calmSheet) +
+    heroSeed * (0.045 + 0.125 * smoothstep(0.18, 0.72, hc)) -
+    (1.0 - heroSeed) * (1.0 - deck) * (0.048 + 0.048 * deepLayerMask) -
+    calm * 0.068;
+  let stratusBase =
+    0.115 - 0.46 * abs(hc - 0.30) +
+    0.34 * (weather - 0.5) +
+    0.28 * (lift.b - 0.5) +
+    synopticBias * 0.55 +
+    deck * (water - 0.5) * 0.136;
+  let humilisBand = smoothstep(0.01, 0.10, hc) * (1.0 - smoothstep(0.30, 0.64, hc));
+  if (humilisBand <= 0.0 || weather <= 0.24 || cloud <= 0.20) {
+    let crownStart0 = select(0.54, 0.55, lcTier > 0u);
+    let crownU0 = max(0.0, (hc - crownStart0) / max(0.01, 1.0 - crownStart0));
+    let billowMax = (0.31 + 0.24 * hc) * (1.0 - 0.68 * calmSheet) + 0.065 * (1.0 - deck);
+    let minCrown = select(
+      max(0.0, crownU0 * (0.84 * crownU0 - 0.365)),
+      max(0.0, crownU0 * (0.92 * crownU0 - 0.54)),
+      lcTier > 0u
+    );
+    let stormWaveMax = select(
+      0.0,
+      max(overcastW * 0.62, rainStormW * 1.05) * (1.0 - smoothstep(0.16, 0.68, hc)) * 0.96,
+      includeStormInUb && (overcastW > 0.15 || rainStormW > 0.02)
+    );
+    let upperBound = max(massBase + billowMax, stratusBase + 0.10 - 0.305 * (1.0 - deck)) + 0.027 + stormWaveMax - cloudCut - minCrown;
+    if (upperBound <= massCutoff) {
+      res.mass = upperBound;
+      return res;
+    }
+  }
+
+  let clusterShear = vec3f(
+    -130.0 + 95.0 * (cell.b - 0.5),
+    12.0 + 18.0 * (heroSeed - 0.3),
+    65.0 + 90.0 * (lift.b - 0.5)
+  );
+  let liftHeight = hc * hc * (0.58 + 0.76 * convection) * select(1.0, 0.48, lcTier > 0u);
+  var q = advected + clusterShear * liftHeight;
+  q += 91.0 * vec3f(lift.g - 0.45, 0.38 * (lift.r - 0.53), 0.52 - lift.g);
+  q += vec3f(growth.shift.x, 32.0 * (cell.g - 0.48), growth.shift.y);
+
+  let lodBillow = clamp(log2(max(1.0, footRef)) - 3.420066, 0.0, 5.0);
+  if (rollMode == 1u) {
+    if (lcTier == 0u) {
+      let roll = lcCloudGrain4(lcBillowUv(q.zxy * 0.71) + vec3f(0.22, 0.61, 0.37), lodBillow);
+      q += (roll.gar - vec3f(0.49)) * vec3f(64.0, 41.0, -58.0);
+    } else {
+      let rollCut = select(24.0, select(20.0, 12.0, lcTier == 3u), lcTier >= 2u);
+      if (footRef < rollCut) {
+        let rollW = 1.0 - smoothstep(rollCut * 0.62, rollCut, footRef);
+        let roll = lcCloudGrain4(lcBillowUv(q.zxy * 0.71) + vec3f(0.22, 0.61, 0.37), lodBillow);
+        q += (roll.gar - vec3f(0.49)) * (vec3f(64.0, 41.0, -58.0) * rollW);
+      }
+    }
+  } else if (rollMode == 2u && footRef < 24.0) {
+    let rollW = 1.0 - smoothstep(24.0 * 0.62, 24.0, footRef);
+    let roll = lcCloudGrain4(lcBillowUv(q.zxy * 0.71) + vec3f(0.22, 0.61, 0.37), lodBillow);
+    q += (roll.gar - vec3f(0.49)) * (vec3f(64.0, 41.0, -58.0) * rollW);
+  }
+  let billow = lcCloudGrain4(lcBillowUv(q), lodBillow);
+
+  var mass =
+    massBase +
+    (billow.r - 0.46) * ((0.255 + 0.44 * hc) * (1.0 - 0.72 * calmSheet)) +
+    0.185 * (billow.g - 0.5) * (1.0 - 0.74 * calmSheet) +
+    0.060 * (billow.a - 0.49) * (1.0 - 0.60 * calmSheet) +
+    shoulder * (0.026 + 0.075 * (billow.r - 0.49)) * (1.0 - deck) +
+    cap * (0.088 * (billow.b - 0.5)) * (1.0 - 0.55 * calmSheet);
+
+  let stratus = stratusBase + (0.18 - 0.14 * calmSheet) * (billow.r - 0.465);
+  mass = lcSmax(mass, stratus - 0.305 * (1.0 - deck), 0.105) - cloudCut;
+
+  if (lcTier > 0u && (overcastW > 0.15 || rainStormW > 0.02)) {
+    let baseStormZone = 1.0 - smoothstep(0.16, 0.68, hc);
+    let stormWaveW = max(overcastW * 0.62, rainStormW * 1.05) * baseStormZone;
+    let mammatusPocket = smoothstep(0.52, 0.90, billow.b) * 0.18;
+    let scudMod = (billow.r - 0.45) * 0.72 + (billow.g - 0.49) * 0.48 + (billow.a - 0.49) * 0.30 + (water - 0.46) * 0.26 - mammatusPocket;
+    mass += stormWaveW * scudMod;
+    let stormDeckSeal = rainStormW * smoothstep(0.64, 0.86, cloud)
+                      * smoothstep(0.08, 0.30, hc) * (1.0 - smoothstep(0.72, 0.96, hc));
+    if (stormDeckSeal > 0.01) {
+      let sealFloor = mix(-0.04, 0.06 + 0.14 * billow.r, stormDeckSeal);
+      mass = lcSmax(mass, sealFloor, 0.08);
+    }
+  }
+
+  if (humilisBand > 0.0) {
+    let humilisBase = select(0.01, 0.008 + 0.095 * cell.r + 0.060 * lift.b, lcTier > 0u);
+    let turretTop = max(humilisBase + 0.16, 0.22 + 0.28 * billow.r + 0.18 * billow.g + 0.12 * cell.b);
+    let turretVert = smoothstep(humilisBase, humilisBase + 0.09, hc) * (1.0 - smoothstep(turretTop * 0.52, turretTop, hc));
+    let anisoRidge = (billow.g - billow.a) * (0.24 * (cell.g - 0.50) + 0.16 * hc);
+    let lobeCluster = billow.r * 0.38 + billow.g * 0.34 + billow.a * 0.28 + anisoRidge - 0.22 * abs(billow.b - 0.51);
+    let humilisSupport = select(1.0, smoothstep(-0.34, -0.14, rising + 0.433 * (cloud - 0.32)), lcTier > 0u);
+    let humilisCell = smoothstep(0.57, 0.85, lobeCluster) * smoothstep(0.24, 0.66, weather) * humilisSupport;
+    let humilisW = turretVert * humilisCell * (1.0 - deck * 0.78) * smoothstep(0.20, 0.44, cloud);
+    if (humilisW > 0.02) {
+      let flankScallop = 0.068 * (billow.g - 0.48) + 0.050 * (billow.a - 0.49) - 0.036 * abs(billow.b - 0.50);
+      let hwClamped = clamp(humilisW, 0.0, 1.0);
+      let coreGrad = hwClamped * (0.78 + 0.22 * hwClamped);
+      mass = lcSmax(mass, mix(-0.18, 0.125, coreGrad) + flankScallop * turretVert, 0.034);
+    }
+  }
+
+  let crownStart = select(0.54, mix(0.42, 0.54, heroSeed * 0.55 + cell.b * 0.45), lcTier > 0u);
+  let crownU = clamp((hc - crownStart) / max(0.01, 1.0 - crownStart), 0.0, 1.0);
+  if (crownU > 0.0) {
+    let crownRelief = min(
+      0.34,
+      0.30 * (billow.r - 0.46) + 0.24 * (billow.a - 0.49) + 0.16 * (convection - 0.50)
+    );
+    let crownCurv = select(
+      mix(1.28, 0.84, heroSeed * 0.60 + convection * 0.40),
+      mix(1.48, 0.94, heroSeed * 0.60 + convection * 0.40),
+      lcTier > 0u
+    );
+    mass -= max(0.0, crownU * crownU * crownCurv - crownU * crownRelief);
+  }
+
+  res.passedUb = true;
+  res.mass = mass;
+  res.billow = billow;
+  res.billowLod = lodBillow;
+  res.q = q;
+  return res;
+}
+
 fn lcLayerAtEx(
   advected: vec3f,
   h: f32,
@@ -362,199 +581,36 @@ fn lcLayerAtEx(
     return out;
   }
   let hCol = h / localTop;
-  let lift = growth.lift;
-  let cell = growth.cell;
-  let convection = growth.convection;
-  let synopticBias = growth.synopticBias;
-  let cloud = lc.cloudWeather.x;
-  let snowfall = lc.cloudWeather.z;
-  let deck = lc.organization.w;
-  let overcastW = deck * deck;
-  let weather = climate.r;
-  let cloudType = climate.g;
-  let water = lcRainCell(climate.a);
-  let deepLayerMask = smoothstep(1500.0, 2900.0, lc.cloudGeom.y);
-  let calmSheetRaw = overcastW * smoothstep(0.22, 0.66,
-    0.72 - (cell.b - 0.5) * 0.90 - (cloudType - 0.45) * 0.60 - (convection - 0.45) * 0.45);
-  // Preserve dramatic 3D mammatus/undulatus/scud relief inside heavy overcast & rainstorm ceilings.
-  let rainStormW = smoothstep(0.05, 0.45, lc.cloudWeather.y);
-  let calmSheet = select(calmSheetRaw, calmSheetRaw * mix(0.42, 0.14, rainStormW), lcTier > 0u);
-
-  let rising =
-    (lift.g - 0.5) * 0.74 +
-    (weather - 0.5) * 0.78 +
-    0.14 * (lift.r - 0.46) +
-    0.32 * (cell.g - 0.493) +
-    0.12 * (cell.r - 0.473) +
-    0.15 * (cell.b - 0.49) +
-    0.10 * (cloudType - 0.5) +
-    synopticBias;
-  let heat = 1.0 - 0.55 * snowfall;
-  let heroSeed = smoothstep(0.40, 0.84, weather * 0.34 + cell.b * 0.34 + cloudType * 0.18 + lift.b * 0.14 + synopticBias * 0.35);
-  let head = heat * (0.156 + 1.424 * max(0.0, rising) + 0.16 * convection + 0.34 * heroSeed);
-
-  let towering =
-    (0.29 - 0.094 * heat - 0.185 * convection) * hCol * hCol +
-    (0.34 - 0.125 * convection - 0.06 * heroSeed) * hCol * hCol * hCol;
-  // On High/Ultra, avoid pinching the cloud base narrower than the upper cap ("mushroom stem" silhouette
-  // visible in 26_near_cloud): keep a broad, grounded cumulus condensation base tapering upward into domes.
-  let lclRoll = (1.0 - smoothstep(0.0, 0.14, hCol)) * select(0.14 - 0.06 * deck, 0.042 - 0.02 * deck, lcTier > 0u);
-  let cumulusBaseSpread = select(
-    0.0,
-    (1.0 - smoothstep(0.06, 0.38, hCol)) * 0.072 * smoothstep(0.22, 0.62, weather) * (1.0 - overcastW),
-    lcTier > 0u
-  );
-  let headCapScale = select(0.37, mix(0.37, 0.27, smoothstep(0.22, 0.65, hCol)), lcTier > 0u);
-  let shoulder = smoothstep(0.03, 0.24, hCol) * (1.0 - smoothstep(0.25, 0.60, hCol));
-  let cap = clamp(2.44 * hCol - 0.51, 0.0, 1.0);
-  let calm = 1.0 - smoothstep(0.318, 0.587, cloud);
-  let cloudCut = 0.98 * (1.0 - smoothstep(0.0, 0.31, cloud));
-
-  // Bit-exact conservative pre-reject before 3D roll/billow texture fetches:
-  // billow in [0,1]^4 contributes strictly <= 0.62 to mass and <= 0.11 to stratus.
-  let massBase =
-    rising - 0.168 - towering + head * hCol * headCapScale - lclRoll + cumulusBaseSpread +
-    0.433 * (cloud - 0.32) + (0.022 + 0.071 * deck) * (water - 0.5) +
-    cap * (0.178 * (convection - 0.46) + 0.107 * (lift.g - 0.41)) * (1.0 - 0.55 * calmSheet) +
-    heroSeed * (0.045 + 0.125 * smoothstep(0.18, 0.72, hCol)) -
-    (1.0 - heroSeed) * (1.0 - deck) * (0.048 + 0.048 * deepLayerMask) -
-    calm * 0.068;
-  let stratusBase =
-    0.115 - 0.46 * abs(hCol - 0.30) +
-    0.34 * (weather - 0.5) +
-    0.28 * (lift.b - 0.5) +
-    synopticBias * 0.55 +
-    deck * (water - 0.5) * 0.136;
-  let humilisBand = smoothstep(0.01, 0.10, hCol) * (1.0 - smoothstep(0.30, 0.64, hCol));
-  if (humilisBand <= 0.0 || weather <= 0.24 || cloud <= 0.20) {
-    let crownStart0 = select(0.54, 0.55, lcTier > 0u);
-    let crownU0 = max(0.0, (hCol - crownStart0) / max(0.01, 1.0 - crownStart0));
-    let billowMax = (0.31 + 0.24 * hCol) * (1.0 - 0.68 * calmSheet) + 0.065 * (1.0 - deck);
-    let minCrown = select(
-      max(0.0, crownU0 * (0.84 * crownU0 - 0.365)),
-      max(0.0, crownU0 * (0.92 * crownU0 - 0.54)),
-      lcTier > 0u
-    );
-    let upperBound = max(massBase + billowMax, stratusBase + 0.10 - 0.305 * (1.0 - deck)) + 0.027 - cloudCut - minCrown;
-    if (upperBound <= massCutoff) {
-      out.mass = upperBound;
-      return out;
-    }
-  }
-
-  let clusterShear = vec3f(
-    -130.0 + 95.0 * (cell.b - 0.5),
-    12.0 + 18.0 * (heroSeed - 0.3),
-    65.0 + 90.0 * (lift.b - 0.5)
-  );
-  let liftHeight = hCol * hCol * (0.58 + 0.76 * convection) * select(1.0, 0.48, lcTier > 0u);
-  var q = advected + clusterShear * liftHeight;
-  q += 91.0 * vec3f(lift.g - 0.45, 0.38 * (lift.r - 0.53), 0.52 - lift.g);
-  q += vec3f(growth.shift.x, 32.0 * (cell.g - 0.48), growth.shift.y);
-
-  let lodBillow = clamp(log2(max(1.0, footRef)) - 3.420066, 0.0, 5.0);
-  if (lcTier == 0u) {
-    let roll = lcCloudGrain4(lcBillowUv(q.zxy * 0.71) + vec3f(0.22, 0.61, 0.37), lodBillow);
-    q += (roll.gar - vec3f(0.49)) * vec3f(64.0, 41.0, -58.0);
-  } else {
-    let rollCut = select(24.0, select(20.0, 12.0, lcTier == 3u), lcTier >= 2u);
-    if (footRef < rollCut) {
-      let rollW = 1.0 - smoothstep(rollCut * 0.62, rollCut, footRef);
-      let roll = lcCloudGrain4(lcBillowUv(q.zxy * 0.71) + vec3f(0.22, 0.61, 0.37), lodBillow);
-      q += (roll.gar - vec3f(0.49)) * (vec3f(64.0, 41.0, -58.0) * rollW);
-    }
-  }
-  let billow = lcCloudGrain4(lcBillowUv(q), lodBillow);
-
-  var mass =
-    massBase +
-    (billow.r - 0.46) * ((0.255 + 0.44 * hCol) * (1.0 - 0.72 * calmSheet)) +
-    0.185 * (billow.g - 0.5) * (1.0 - 0.74 * calmSheet) +
-    0.060 * (billow.a - 0.49) * (1.0 - 0.60 * calmSheet) +
-    shoulder * (0.026 + 0.075 * (billow.r - 0.49)) * (1.0 - deck) +
-    cap * (0.088 * (billow.b - 0.5)) * (1.0 - 0.55 * calmSheet);
-
-  let stratus = stratusBase + (0.18 - 0.14 * calmSheet) * (billow.r - 0.465);
-  mass = lcSmax(mass, stratus - 0.305 * (1.0 - deck), 0.105) - cloudCut;
-
-  // Heavy overcast & rainstorm ceiling undulatus/mammatus/scud waves break uniform flat storm bottoms
-  // into rolling dark storm swells & lighter translucent cloud-shelf pockets without punching clear holes.
-  if (lcTier > 0u && (overcastW > 0.15 || rainStormW > 0.02)) {
-    let baseStormZone = 1.0 - smoothstep(0.16, 0.68, hCol);
-    let stormWaveW = max(overcastW * 0.62, rainStormW * 1.05) * baseStormZone;
-    let mammatusPocket = smoothstep(0.52, 0.90, billow.b) * 0.18;
-    let scudMod = (billow.r - 0.45) * 0.72 + (billow.g - 0.49) * 0.48 + (billow.a - 0.49) * 0.30 + (water - 0.46) * 0.26 - mammatusPocket;
-    mass += stormWaveW * scudMod;
-    let stormDeckSeal = rainStormW * smoothstep(0.64, 0.86, cloud)
-                      * smoothstep(0.08, 0.30, hCol) * (1.0 - smoothstep(0.72, 0.96, hCol));
-    if (stormDeckSeal > 0.01) {
-      let sealFloor = mix(-0.04, 0.06 + 0.14 * billow.r, stormDeckSeal);
-      mass = lcSmax(mass, sealFloor, 0.08);
-    }
-  }
-
-  if (humilisBand > 0.0) {
-    // Multi-turret fair-weather cumulus puff profile with wind-sheared asymmetry & per-cell horizontal
-    // elongation (`28..31` sunny puffs vary in aspect ratio, stepped secondary shoulders, and core gradient).
-    let humilisBase = select(0.01, 0.008 + 0.095 * cell.r + 0.060 * lift.b, lcTier > 0u);
-    let turretTop = max(humilisBase + 0.16, 0.22 + 0.28 * billow.r + 0.18 * billow.g + 0.12 * cell.b);
-    let turretVert = smoothstep(humilisBase, humilisBase + 0.09, hCol) * (1.0 - smoothstep(turretTop * 0.52, turretTop, hCol));
-    let anisoRidge = (billow.g - billow.a) * (0.24 * (cell.g - 0.50) + 0.16 * hCol);
-    let lobeCluster = billow.r * 0.38 + billow.g * 0.34 + billow.a * 0.28 + anisoRidge - 0.22 * abs(billow.b - 0.51);
-    let humilisSupport = select(1.0, smoothstep(-0.34, -0.14, rising + 0.433 * (cloud - 0.32)), lcTier > 0u);
-    let humilisCell = smoothstep(0.57, 0.85, lobeCluster) * smoothstep(0.24, 0.66, weather) * humilisSupport;
-    let humilisW = turretVert * humilisCell * (1.0 - deck * 0.78) * smoothstep(0.20, 0.44, cloud);
-    if (humilisW > 0.02) {
-      let flankScallop = 0.068 * (billow.g - 0.48) + 0.050 * (billow.a - 0.49) - 0.036 * abs(billow.b - 0.50);
-      let hwClamped = clamp(humilisW, 0.0, 1.0);
-      let coreGrad = hwClamped * (0.78 + 0.22 * hwClamped);
-      mass = lcSmax(mass, mix(-0.18, 0.125, coreGrad) + flankScallop * turretVert, 0.034);
-    }
-  }
-
-  // Varied asymmetric upper-crown taper (breaks uniform flat-bottomed rounded cushions while guaranteeing
-  // smooth dome closure before `hCol = 1.0` without tabletop clipping on tall cloud-bank crests).
-  let crownStart = select(0.54, mix(0.42, 0.54, heroSeed * 0.55 + cell.b * 0.45), lcTier > 0u);
-  let crownU = clamp((hCol - crownStart) / max(0.01, 1.0 - crownStart), 0.0, 1.0);
-  if (crownU > 0.0) {
-    let crownRelief = min(
-      0.34,
-      0.30 * (billow.r - 0.46) + 0.24 * (billow.a - 0.49) + 0.16 * (convection - 0.50)
-    );
-    let crownCurv = select(
-      mix(1.28, 0.84, heroSeed * 0.60 + convection * 0.40),
-      mix(1.48, 0.94, heroSeed * 0.60 + convection * 0.40),
-      lcTier > 0u
-    );
-    let crownDrop = crownU * crownU * crownCurv - crownU * crownRelief;
-    mass -= max(0.0, crownDrop);
-  }
-
-  if (mass <= massCutoff) {
-    out.mass = mass;
+  let thermo = lcColumnThermoState(climate, growth);
+  let ev = lcEvalMacroMassCore(advected, hCol, footRef, climate, growth, thermo, massCutoff, 1u, false);
+  if (!ev.passedUb || ev.mass <= massCutoff) {
+    out.mass = ev.mass;
     return out;
   }
   if (!needCondensation) {
     out.valid = true;
-    out.mass = mass;
+    out.mass = ev.mass;
     return out;
   }
 
-  // One lifting surface per advected column — evaluated ONLY for valid cloud-support samples (mass > -0.18)!
+  let deck = lc.organization.w;
+  let overcastW = deck * deck;
+  let rainStormW = smoothstep(0.05, 0.45, lc.cloudWeather.y);
+  let weather = climate.r;
   let depth = lc.cloudGeom.y;
   let baseParams = lcBaseCondensationParams(depth, overcastW, rainStormW);
   let widthM = baseParams.x;
   let amplitudeM = baseParams.y;
   var aboveM = (h - floorH) * depth;
   if (aboveM < widthM + amplitudeM) {
-    let xz = advected.xz + growth.shift + (lift.rg - vec2f(0.5)) * 115.0;
+    let xz = advected.xz + growth.shift + (growth.lift.rg - vec2f(0.5)) * 115.0;
     let sheet = vec3f(xz.x, LC_REF_BASE + LC_FIELD_BIAS.y, xz.y);
     let lobeUv = lcBillowUv(sheet);
     var lobe: vec4f;
     if (lcTier == 0u) {
-      lobe = lcCloudGrain4(lobeUv, lodBillow);
+      lobe = lcCloudGrain4(lobeUv, ev.billowLod);
     } else {
-      lobe = lcSampleBaseLobe(lobeUv.xz, lodBillow);
+      lobe = lcSampleBaseLobe(lobeUv.xz, ev.billowLod);
     }
     var budTerm = 0.0;
     if (lcTier == 0u) {
@@ -566,13 +622,9 @@ fn lcLayerAtEx(
         let budW = 1.0 - smoothstep(5.0, 8.8, footRef);
         let curl = sheet.zxy + (lobe.gar - vec3f(0.5)) * 48.0;
         let bud = lcDetailGrain4(curl / 238.0, log2(max(1.0, footRef * (64.0 / 238.0))));
-        // Forbid upward LCL pinhole spikes (`<= 0.005`) while keeping gentle close basal scud (`>= -0.12`).
         budTerm = clamp(lc.cloudWeather.w * budW * (0.46 * (0.48 - bud.r) + 0.15 * (0.50 - bud.b)), -0.12, 0.005);
       }
     } else if (lcTier == 2u) {
-      // Zero-extra-fetch High-tier 2D-only condensation-edge sculpting from already-sampled `lobe.gba`:
-      // strictly height-independent (`d(aboveM)/dh = depth > 0`) so oblique upward rays never slice
-      // the cloud base into non-monotonic horizontal zebra stripes or detached floating gap dots!
       let baseW = 1.0 - smoothstep(14.0, 48.0, footRef);
       let baseAct = max(lc.cloudWeather.w * (1.0 - 0.32 * overcastW), rainStormW * 0.92);
       let ridgePocket = abs(lobe.a - 0.50) * 0.24;
@@ -584,20 +636,18 @@ fn lcLayerAtEx(
     aboveM -= amplitudeM * saturate(liftDeficit);
   }
   out.condensation = smoothstep(0.0, widthM, aboveM);
-  let base = 0.60 * out.condensation - 0.06;
-
   out.valid = true;
-  out.mass = mass;
-  out.base = base;
+  out.mass = ev.mass;
+  out.base = 0.60 * out.condensation - 0.06;
   out.hCol = hCol;
   out.localTop = localTop;
-  out.convection = convection;
-  out.heroSeed = heroSeed;
-  out.calmSheet = calmSheet;
-  out.cloudType = cloudType;
-  out.billow = billow;
-  out.billowLod = lodBillow;
-  out.q = q;
+  out.convection = growth.convection;
+  out.heroSeed = ev.heroSeed;
+  out.calmSheet = ev.calmSheet;
+  out.cloudType = climate.g;
+  out.billow = ev.billow;
+  out.billowLod = ev.billowLod;
+  out.q = ev.q;
   return out;
 }
 
@@ -616,20 +666,13 @@ fn lcBody(m: LcMacroField, mass: f32, foot: f32) -> f32 {
     0.44 * rainSharp
   );
   let deck = lc.organization.w * lc.organization.w * smoothstep(0.32, 0.61, m.hCol);
-  // Foreshortened horizon vertical footprint anti-aliasing (`foot > 26 m` -> 22..140 km): prevents <100 m
-  // thin horizontal cloud shelves from popping across 110..220 m single-pixel vertical rows during pitch/yaw pans.
   let farAaSpread = select(0.0, 0.092 * smoothstep(26.0, 145.0, foot), lcTier > 0u);
-  // Soft close-range (< 900 m, `foot < 4.2 m`) entrainment zone prevents close in-cloud walls (`13b`, Act 5)
-  // and sub-base overhangs (`26_near`, Act 2) from hardening into opaque 2-px plaster silhouettes while
-  // preserving full `nearFirm = 1.0` cauliflower crispness on 1.2..6 km cumulus towers (`28..31_sunny`).
   let nearWispSpread = select(0.0, 0.042 * (1.0 - smoothstep(0.5, 4.2, foot)), lcTier > 0u);
   let basalMistSpread = select(
     0.0,
     0.056 * (1.0 - smoothstep(0.12, 0.76, m.condensation)) * (1.0 - smoothstep(1.2, 6.8, foot)),
     lcTier > 0u
   );
-  // Gentle translucent vapor fringe on fair-weather cumulus outer perimeters (`28_sunny`, `31_sunny`)
-  // prevents isolated detached white cutout crumbs while keeping dense cauliflower domes crisp.
   let fairEdgeMist = select(
     0.0,
     0.009 * (1.0 - smoothstep(0.32, 0.58, lc.cloudWeather.x)) * (1.0 - smoothstep(-0.02, 0.06, mass)) * (1.0 - smoothstep(4.0, 22.0, foot)),
@@ -662,24 +705,8 @@ fn lcEvalMacroVoxelBake(
   let roofH = lcRoofH(climate.g);
   let localTop = max(0.08, min(roofH, growth.localTop));
   let hCol = clamp(h / localTop, 0.0, 1.6);
-  let deck = lc.organization.w;
-  let overcastW = deck * deck;
-  let rainStormW = smoothstep(0.05, 0.45, lc.cloudWeather.y);
-  let calmSheetRaw = overcastW * smoothstep(0.22, 0.66,
-    0.72 - (growth.cell.b - 0.5) * 0.90 - (climate.g - 0.45) * 0.60 - (growth.convection - 0.45) * 0.45);
-  let calmSheet = calmSheetRaw * mix(0.42, 0.14, rainStormW);
-  let rising =
-    (growth.lift.g - 0.5) * 0.74 +
-    (climate.r - 0.5) * 0.78 +
-    0.14 * (growth.lift.r - 0.46) +
-    0.32 * (growth.cell.g - 0.493) +
-    0.12 * (growth.cell.r - 0.473) +
-    0.15 * (growth.cell.b - 0.49) +
-    0.10 * (climate.g - 0.5) +
-    growth.synopticBias;
-  let heroSeed = smoothstep(0.40, 0.84, climate.r * 0.34 + growth.cell.b * 0.34 + climate.g * 0.18 + growth.lift.b * 0.14 + growth.synopticBias * 0.35);
-  let hardBase = clamp(0.48 * growth.convection + 0.24 * heroSeed + 0.16 * climate.g, 0.0, 1.0);
-  let thermoProfile = hardBase - 0.60 * calmSheet;
+  let thermo = lcColumnThermoState(climate, growth);
+  let thermoProfile = thermo.w;
 
   if (h <= floorH - 0.045 || h >= localTop + 0.065) {
     let outDist = max(floorH - h, h - localTop);
@@ -687,125 +714,13 @@ fn lcEvalMacroVoxelBake(
   }
 
   let hc = min(hCol, 1.0);
-  let lift = growth.lift;
-  let cell = growth.cell;
-  let convection = growth.convection;
-  let synopticBias = growth.synopticBias;
-  let cloud = lc.cloudWeather.x;
-  let snowfall = lc.cloudWeather.z;
-  let weather = climate.r;
-  let cloudType = climate.g;
-  let water = lcRainCell(climate.a);
-  let deepLayerMask = smoothstep(1500.0, 2900.0, lc.cloudGeom.y);
-  let heat = 1.0 - 0.55 * snowfall;
-  let head = heat * (0.156 + 1.424 * max(0.0, rising) + 0.16 * convection + 0.34 * heroSeed);
-  let towering =
-    (0.29 - 0.094 * heat - 0.185 * convection) * hc * hc +
-    (0.34 - 0.125 * convection - 0.06 * heroSeed) * hc * hc * hc;
-  let lclRoll = (1.0 - smoothstep(0.0, 0.14, hc)) * (0.042 - 0.02 * deck);
-  let cumulusBaseSpread = (1.0 - smoothstep(0.06, 0.38, hc)) * 0.072 * smoothstep(0.22, 0.62, weather) * (1.0 - overcastW);
-  let headCapScale = mix(0.37, 0.27, smoothstep(0.22, 0.65, hc));
-  let shoulder = smoothstep(0.03, 0.24, hc) * (1.0 - smoothstep(0.25, 0.60, hc));
-  let cap = clamp(2.44 * hc - 0.51, 0.0, 1.0);
-  let calm = 1.0 - smoothstep(0.318, 0.587, cloud);
-  let cloudCut = 0.98 * (1.0 - smoothstep(0.0, 0.31, cloud));
-
-  let massBase =
-    rising - 0.168 - towering + head * hc * headCapScale - lclRoll + cumulusBaseSpread +
-    0.433 * (cloud - 0.32) + (0.022 + 0.071 * deck) * (water - 0.5) +
-    cap * (0.178 * (convection - 0.46) + 0.107 * (lift.g - 0.41)) * (1.0 - 0.55 * calmSheet) +
-    heroSeed * (0.045 + 0.125 * smoothstep(0.18, 0.72, hc)) -
-    (1.0 - heroSeed) * (1.0 - deck) * (0.048 + 0.048 * deepLayerMask) -
-    calm * 0.068;
-  let stratusBase =
-    0.115 - 0.46 * abs(hc - 0.30) +
-    0.34 * (weather - 0.5) +
-    0.28 * (lift.b - 0.5) +
-    synopticBias * 0.55 +
-    deck * (water - 0.5) * 0.136;
-  let humilisBand = smoothstep(0.01, 0.10, hc) * (1.0 - smoothstep(0.30, 0.64, hc));
-  if (humilisBand <= 0.0 || weather <= 0.24 || cloud <= 0.20) {
-    let crownU0 = max(0.0, (hc - 0.55) * (1.0 / 0.45));
-    let billowMax = (0.31 + 0.24 * hc) * (1.0 - 0.68 * calmSheet) + 0.065 * (1.0 - deck);
-    let minCrown = max(0.0, crownU0 * (0.92 * crownU0 - 0.54));
-    let stormWaveMax = select(0.0, max(overcastW * 0.62, rainStormW * 1.05) * (1.0 - smoothstep(0.16, 0.68, hc)) * 0.96, overcastW > 0.15 || rainStormW > 0.02);
-    let upperBound = max(massBase + billowMax, stratusBase + 0.10 - 0.305 * (1.0 - deck)) + 0.027 + stormWaveMax - cloudCut - minCrown;
-    if (upperBound <= -0.24) {
-      return vec4f(clamp(upperBound, -1.2, -0.24), 0.0, hCol, thermoProfile);
-    }
-  }
-
   let advected = vec3f(colBase.x, LC_REF_BASE + LC_FIELD_BIAS.y + h * lc.cloudGeom.y / lc.cloudGeom.z, colBase.z);
-  let clusterShear = vec3f(
-    -130.0 + 95.0 * (cell.b - 0.5),
-    12.0 + 18.0 * (heroSeed - 0.3),
-    65.0 + 90.0 * (lift.b - 0.5)
-  );
-  let liftHeight = hc * hc * (0.58 + 0.76 * convection) * 0.48;
-  var q = advected + clusterShear * liftHeight;
-  q += 91.0 * vec3f(lift.g - 0.45, 0.38 * (lift.r - 0.53), 0.52 - lift.g);
-  q += vec3f(growth.shift.x, 32.0 * (cell.g - 0.48), growth.shift.y);
-
-  let lodBillow = clamp(log2(max(1.0, footRef)) - 3.420066, 0.0, 5.0);
-  if (footRef < 24.0) {
-    let rollW = 1.0 - smoothstep(24.0 * 0.62, 24.0, footRef);
-    let roll = lcCloudGrain4(lcBillowUv(q.zxy * 0.71) + vec3f(0.22, 0.61, 0.37), lodBillow);
-    q += (roll.gar - vec3f(0.49)) * (vec3f(64.0, 41.0, -58.0) * rollW);
-  }
-  let billow = lcCloudGrain4(lcBillowUv(q), lodBillow);
-
-  var mass =
-    massBase +
-    (billow.r - 0.46) * ((0.255 + 0.44 * hc) * (1.0 - 0.72 * calmSheet)) +
-    0.185 * (billow.g - 0.5) * (1.0 - 0.74 * calmSheet) +
-    0.060 * (billow.a - 0.49) * (1.0 - 0.60 * calmSheet) +
-    shoulder * (0.026 + 0.075 * (billow.r - 0.49)) * (1.0 - deck) +
-    cap * (0.088 * (billow.b - 0.5)) * (1.0 - 0.55 * calmSheet);
-  let stratus = stratusBase + (0.18 - 0.14 * calmSheet) * (billow.r - 0.465);
-  mass = lcSmax(mass, stratus - 0.305 * (1.0 - deck), 0.105) - cloudCut;
-
-  if (overcastW > 0.15 || rainStormW > 0.02) {
-    let baseStormZone = 1.0 - smoothstep(0.16, 0.68, hc);
-    let stormWaveW = max(overcastW * 0.62, rainStormW * 1.05) * baseStormZone;
-    let mammatusPocket = smoothstep(0.52, 0.90, billow.b) * 0.18;
-    let scudMod = (billow.r - 0.45) * 0.72 + (billow.g - 0.49) * 0.48 + (billow.a - 0.49) * 0.30 + (water - 0.46) * 0.26 - mammatusPocket;
-    mass += stormWaveW * scudMod;
-    let stormDeckSeal = rainStormW * smoothstep(0.64, 0.86, cloud)
-                      * smoothstep(0.08, 0.30, hc) * (1.0 - smoothstep(0.72, 0.96, hc));
-    if (stormDeckSeal > 0.01) {
-      let sealFloor = mix(-0.04, 0.06 + 0.14 * billow.r, stormDeckSeal);
-      mass = lcSmax(mass, sealFloor, 0.08);
-    }
+  let ev = lcEvalMacroMassCore(advected, hc, footRef, climate, growth, thermo, -0.24, 2u, true);
+  if (!ev.passedUb) {
+    return vec4f(clamp(ev.mass, -1.2, -0.24), 0.0, hCol, thermoProfile);
   }
 
-  if (humilisBand > 0.0) {
-    let humilisBase = 0.008 + 0.095 * cell.r + 0.060 * lift.b;
-    let turretTop = max(humilisBase + 0.16, 0.22 + 0.28 * billow.r + 0.18 * billow.g + 0.12 * cell.b);
-    let turretVert = smoothstep(humilisBase, humilisBase + 0.09, hc) * (1.0 - smoothstep(turretTop * 0.52, turretTop, hc));
-    let anisoRidge = (billow.g - billow.a) * (0.24 * (cell.g - 0.50) + 0.16 * hc);
-    let lobeCluster = billow.r * 0.38 + billow.g * 0.34 + billow.a * 0.28 + anisoRidge - 0.22 * abs(billow.b - 0.51);
-    let humilisSupport = smoothstep(-0.34, -0.14, rising + 0.433 * (cloud - 0.32));
-    let humilisCell = smoothstep(0.57, 0.85, lobeCluster) * smoothstep(0.24, 0.66, weather) * humilisSupport;
-    let humilisW = turretVert * humilisCell * (1.0 - deck * 0.78) * smoothstep(0.20, 0.44, cloud);
-    if (humilisW > 0.02) {
-      let flankScallop = 0.068 * (billow.g - 0.48) + 0.050 * (billow.a - 0.49) - 0.036 * abs(billow.b - 0.50);
-      let hwClamped = clamp(humilisW, 0.0, 1.0);
-      let coreGrad = hwClamped * (0.78 + 0.22 * hwClamped);
-      mass = lcSmax(mass, mix(-0.18, 0.125, coreGrad) + flankScallop * turretVert, 0.034);
-    }
-  }
-
-  let crownStart = mix(0.42, 0.54, heroSeed * 0.55 + cell.b * 0.45);
-  let crownU = clamp((hc - crownStart) / max(0.01, 1.0 - crownStart), 0.0, 1.0);
-  if (crownU > 0.0) {
-    let crownRelief = min(
-      0.34,
-      0.30 * (billow.r - 0.46) + 0.24 * (billow.a - 0.49) + 0.16 * (convection - 0.50)
-    );
-    let crownCurv = mix(1.48, 0.94, heroSeed * 0.60 + convection * 0.40);
-    mass -= max(0.0, crownU * crownU * crownCurv - crownU * crownRelief);
-  }
-  // Continuous C1 negative falloff above localTop and below floorH prevents step cliffs under trilinear interpolation.
+  var mass = ev.mass;
   if (hCol > 1.0) {
     mass -= (hCol - 1.0) * 1.45;
   }
@@ -813,20 +728,22 @@ fn lcEvalMacroVoxelBake(
     mass -= (floorH - h) * 1.65;
   }
 
+  let deck = lc.organization.w;
+  let overcastW = deck * deck;
+  let rainStormW = smoothstep(0.05, 0.45, lc.cloudWeather.y);
   let depth = lc.cloudGeom.y;
   let baseParams = lcBaseCondensationParams(depth, overcastW, rainStormW);
   let widthM = baseParams.x;
   let amplitudeM = baseParams.y;
   var aboveM = (h - floorH) * depth;
   if (aboveM < widthM + amplitudeM) {
-    let xz = advected.xz + growth.shift + (lift.rg - vec2f(0.5)) * 115.0;
+    let xz = advected.xz + growth.shift + (growth.lift.rg - vec2f(0.5)) * 115.0;
     let sheet = vec3f(xz.x, LC_REF_BASE + LC_FIELD_BIAS.y, xz.y);
-    let lobe = lcSampleBaseLobe(lcBillowUv(sheet).xz, lodBillow);
-    let liftDeficit = 0.42 + 0.72 * (0.5 - climate.b) + 0.38 * (0.48 - weather)
+    let lobe = lcSampleBaseLobe(lcBillowUv(sheet).xz, ev.billowLod);
+    let liftDeficit = 0.42 + 0.72 * (0.5 - climate.b) + 0.38 * (0.48 - climate.r)
                     + 0.80 * (0.47 - lobe.r) + 0.42 * (0.49 - lobe.a);
     aboveM -= amplitudeM * saturate(liftDeficit);
   }
-  // Allow slight conservative upward margin (+0.08 * widthM) for close-range 238 m basal scud refinement.
   let condensation = smoothstep(-0.08 * widthM, widthM, aboveM);
   return vec4f(clamp(mass, -1.2, 1.2), condensation, hCol, thermoProfile);
 }
@@ -839,7 +756,7 @@ fn lcMacroDensity(m: LcMacroField) -> f32 {
 }
 
 // Lean scalar macro density for solar shadow probes in lcRadianceFast (lcTier > 0u).
-// Avoids constructing the 17-float LcMacroField struct and skips roll warp + baseLobe/bud fetches.
+// Reuses `lcEvalMacroMassCore` with `rollMode = 0u` while skipping baseLobe/bud fetches.
 fn lcSolarMacroDensity(relPos: vec3f, h: f32, footRef: f32) -> f32 {
   let advected = lcToRefPos(relPos, h) + lc.cloudFlow.xyz + LC_FIELD_BIAS;
   let colBase = vec3f(advected.x, LC_REF_BASE + LC_FIELD_BIAS.y, advected.z);
@@ -853,19 +770,17 @@ fn lcSolarMacroDensity(relPos: vec3f, h: f32, footRef: f32) -> f32 {
   let deck = lc.organization.w;
   let overcastW = deck * deck;
   let rainStormW = smoothstep(0.05, 0.45, lc.cloudWeather.y);
-  let weather = climate.r;
   let depth = lc.cloudGeom.y;
   let baseParams = lcBaseCondensationParams(depth, overcastW, rainStormW);
   let widthM = baseParams.x;
   let amplitudeM = baseParams.y;
   let aboveBaseM = (h - floorH) * depth;
-  let baseLiftDeficit = 0.42 + 0.72 * (0.5 - climate.b) + 0.38 * (0.48 - weather);
-  // Exact height-monotonic basal condensation hoisted BEFORE `lcGrowthAt` & 3D billow fetches!
   if (aboveBaseM <= 0.0) {
     return 0.0;
   }
   var aboveM = aboveBaseM;
   if (aboveM < widthM + amplitudeM) {
+    let baseLiftDeficit = 0.42 + 0.72 * (0.5 - climate.b) + 0.38 * (0.48 - climate.r);
     aboveM -= amplitudeM * saturate(baseLiftDeficit);
   }
   let condensation = smoothstep(0.0, widthM, aboveM);
@@ -878,160 +793,21 @@ fn lcSolarMacroDensity(relPos: vec3f, h: f32, footRef: f32) -> f32 {
     return 0.0;
   }
   let hCol = h / localTop;
-  let lift = growth.lift;
-  let cell = growth.cell;
-  let convection = growth.convection;
-  let synopticBias = growth.synopticBias;
-  let cloud = lc.cloudWeather.x;
-  let cloudType = climate.g;
-  let water = lcRainCell(climate.a);
-  let deepLayerMask = smoothstep(1500.0, 2900.0, lc.cloudGeom.y);
-  let calmSheetRaw = overcastW * smoothstep(0.22, 0.66,
-    0.72 - (cell.b - 0.5) * 0.90 - (cloudType - 0.45) * 0.60 - (convection - 0.45) * 0.45);
-  // Preserve dramatic 3D mammatus/undulatus/scud relief inside heavy overcast & rainstorm ceilings.
-  let calmSheet = select(calmSheetRaw, calmSheetRaw * mix(0.42, 0.14, rainStormW), lcTier > 0u);
-
-  let rising =
-    (lift.g - 0.5) * 0.74 +
-    (weather - 0.5) * 0.78 +
-    0.14 * (lift.r - 0.46) +
-    0.32 * (cell.g - 0.493) +
-    0.12 * (cell.r - 0.473) +
-    0.15 * (cell.b - 0.49) +
-    0.10 * (cloudType - 0.5) +
-    synopticBias;
-  let heat = 1.0 - 0.55 * lc.cloudWeather.z;
-  let heroSeed = smoothstep(0.40, 0.84, weather * 0.34 + cell.b * 0.34 + cloudType * 0.18 + lift.b * 0.14 + synopticBias * 0.35);
-  let head = heat * (0.156 + 1.424 * max(0.0, rising) + 0.16 * convection + 0.34 * heroSeed);
-  let towering =
-    (0.29 - 0.094 * heat - 0.185 * convection) * hCol * hCol +
-    (0.34 - 0.125 * convection - 0.06 * heroSeed) * hCol * hCol * hCol;
-  let lclRoll = (1.0 - smoothstep(0.0, 0.14, hCol)) * select(0.14 - 0.06 * deck, 0.042 - 0.02 * deck, lcTier > 0u);
-  let cumulusBaseSpread = select(
-    0.0,
-    (1.0 - smoothstep(0.06, 0.38, hCol)) * 0.072 * smoothstep(0.22, 0.62, weather) * (1.0 - overcastW),
-    lcTier > 0u
-  );
-  let headCapScale = select(0.37, mix(0.37, 0.27, smoothstep(0.22, 0.65, hCol)), lcTier > 0u);
-  let shoulder = smoothstep(0.03, 0.24, hCol) * (1.0 - smoothstep(0.25, 0.60, hCol));
-  let cap = clamp(2.44 * hCol - 0.51, 0.0, 1.0);
-  let calm = 1.0 - smoothstep(0.318, 0.587, cloud);
-  let cloudCut = 0.98 * (1.0 - smoothstep(0.0, 0.31, cloud));
-
-  let massBase =
-    rising - 0.168 - towering + head * hCol * headCapScale - lclRoll + cumulusBaseSpread +
-    0.433 * (cloud - 0.32) + (0.022 + 0.071 * deck) * (water - 0.5) +
-    cap * (0.178 * (convection - 0.46) + 0.107 * (lift.g - 0.41)) * (1.0 - 0.55 * calmSheet) +
-    heroSeed * (0.045 + 0.125 * smoothstep(0.18, 0.72, hCol)) -
-    (1.0 - heroSeed) * (1.0 - deck) * (0.048 + 0.048 * deepLayerMask) -
-    calm * 0.068;
-  let stratusBase =
-    0.115 - 0.46 * abs(hCol - 0.30) +
-    0.34 * (weather - 0.5) +
-    0.28 * (lift.b - 0.5) +
-    synopticBias * 0.55 +
-    deck * (water - 0.5) * 0.136;
-  let humilisBand = smoothstep(0.01, 0.10, hCol) * (1.0 - smoothstep(0.30, 0.64, hCol));
-  if (humilisBand <= 0.0 || weather <= 0.24 || cloud <= 0.20) {
-    let crownStart0 = select(0.54, 0.55, lcTier > 0u);
-    let crownU0 = max(0.0, (hCol - crownStart0) / max(0.01, 1.0 - crownStart0));
-    let billowMax = (0.31 + 0.24 * hCol) * (1.0 - 0.68 * calmSheet) + 0.065 * (1.0 - deck);
-    let minCrown = select(
-      max(0.0, crownU0 * (0.84 * crownU0 - 0.365)),
-      max(0.0, crownU0 * (0.92 * crownU0 - 0.54)),
-      lcTier > 0u
-    );
-    if (max(massBase + billowMax, stratusBase + 0.10 - 0.305 * (1.0 - deck)) + 0.027 - cloudCut - minCrown <= -0.18) {
-      return 0.0;
-    }
-  }
-
-  let clusterShear = vec3f(
-    -130.0 + 95.0 * (cell.b - 0.5),
-    12.0 + 18.0 * (heroSeed - 0.3),
-    65.0 + 90.0 * (lift.b - 0.5)
-  );
-  let liftHeight = hCol * hCol * (0.58 + 0.76 * convection) * select(1.0, 0.48, lcTier > 0u);
-  var q = advected + clusterShear * liftHeight;
-  q += 91.0 * vec3f(lift.g - 0.45, 0.38 * (lift.r - 0.53), 0.52 - lift.g);
-  q += vec3f(growth.shift.x, 32.0 * (cell.g - 0.48), growth.shift.y);
-
-  let lodBillow = clamp(log2Foot - 3.420066, 0.0, 5.0);
-  let billow = lcCloudGrain4(lcBillowUv(q), lodBillow);
-
-  var mass =
-    massBase +
-    (billow.r - 0.46) * ((0.255 + 0.44 * hCol) * (1.0 - 0.72 * calmSheet)) +
-    0.185 * (billow.g - 0.5) * (1.0 - 0.74 * calmSheet) +
-    0.060 * (billow.a - 0.49) * (1.0 - 0.60 * calmSheet) +
-    shoulder * (0.026 + 0.075 * (billow.r - 0.49)) * (1.0 - deck) +
-    cap * (0.088 * (billow.b - 0.5)) * (1.0 - 0.55 * calmSheet);
-
-  let stratus = stratusBase + (0.18 - 0.14 * calmSheet) * (billow.r - 0.465);
-  mass = lcSmax(mass, stratus - 0.305 * (1.0 - deck), 0.105) - cloudCut;
-
-  // Heavy overcast & rainstorm ceiling undulatus/mammatus/scud waves break uniform flat storm bottoms
-  // into rolling dark storm swells & lighter translucent cloud-shelf pockets without punching clear holes.
-  if (lcTier > 0u && (overcastW > 0.15 || rainStormW > 0.02)) {
-    let baseStormZone = 1.0 - smoothstep(0.16, 0.68, hCol);
-    let stormWaveW = max(overcastW * 0.62, rainStormW * 1.05) * baseStormZone;
-    let mammatusPocket = smoothstep(0.52, 0.90, billow.b) * 0.18;
-    let scudMod = (billow.r - 0.45) * 0.72 + (billow.g - 0.49) * 0.48 + (billow.a - 0.49) * 0.30 + (water - 0.46) * 0.26 - mammatusPocket;
-    mass += stormWaveW * scudMod;
-    let stormDeckSeal = rainStormW * smoothstep(0.64, 0.86, cloud)
-                      * smoothstep(0.08, 0.30, hCol) * (1.0 - smoothstep(0.72, 0.96, hCol));
-    if (stormDeckSeal > 0.01) {
-      let sealFloor = mix(-0.04, 0.06 + 0.14 * billow.r, stormDeckSeal);
-      mass = lcSmax(mass, sealFloor, 0.08);
-    }
-  }
-
-  if (humilisBand > 0.0) {
-    // Multi-turret fair-weather cumulus puff profile with wind-sheared asymmetry & per-cell horizontal
-    // elongation (`28..31` sunny puffs vary in aspect ratio, stepped secondary shoulders, and core gradient).
-    let humilisBase = select(0.01, 0.008 + 0.095 * cell.r + 0.060 * lift.b, lcTier > 0u);
-    let turretTop = max(humilisBase + 0.16, 0.22 + 0.28 * billow.r + 0.18 * billow.g + 0.12 * cell.b);
-    let turretVert = smoothstep(humilisBase, humilisBase + 0.09, hCol) * (1.0 - smoothstep(turretTop * 0.52, turretTop, hCol));
-    let anisoRidge = (billow.g - billow.a) * (0.24 * (cell.g - 0.50) + 0.16 * hCol);
-    let lobeCluster = billow.r * 0.38 + billow.g * 0.34 + billow.a * 0.28 + anisoRidge - 0.22 * abs(billow.b - 0.51);
-    let humilisSupport = select(1.0, smoothstep(-0.34, -0.14, rising + 0.433 * (cloud - 0.32)), lcTier > 0u);
-    let humilisCell = smoothstep(0.57, 0.85, lobeCluster) * smoothstep(0.24, 0.66, weather) * humilisSupport;
-    let humilisW = turretVert * humilisCell * (1.0 - deck * 0.78) * smoothstep(0.20, 0.44, cloud);
-    if (humilisW > 0.02) {
-      let flankScallop = 0.068 * (billow.g - 0.48) + 0.050 * (billow.a - 0.49) - 0.036 * abs(billow.b - 0.50);
-      let hwClamped = clamp(humilisW, 0.0, 1.0);
-      let coreGrad = hwClamped * (0.78 + 0.22 * hwClamped);
-      mass = lcSmax(mass, mix(-0.18, 0.125, coreGrad) + flankScallop * turretVert, 0.034);
-    }
-  }
-
-  let crownStart = select(0.54, mix(0.42, 0.54, heroSeed * 0.55 + cell.b * 0.45), lcTier > 0u);
-  let crownU = clamp((hCol - crownStart) / max(0.01, 1.0 - crownStart), 0.0, 1.0);
-  if (crownU > 0.0) {
-    let crownRelief = min(
-      0.34,
-      0.30 * (billow.r - 0.46) + 0.24 * (billow.a - 0.49) + 0.16 * (convection - 0.50)
-    );
-    let crownCurv = select(
-      mix(1.28, 0.84, heroSeed * 0.60 + convection * 0.40),
-      mix(1.48, 0.94, heroSeed * 0.60 + convection * 0.40),
-      lcTier > 0u
-    );
-    mass -= max(0.0, crownU * crownU * crownCurv - crownU * crownRelief);
-  }
-  if (mass <= -0.18) {
+  let thermo = lcColumnThermoState(climate, growth);
+  let ev = lcEvalMacroMassCore(advected, hCol, footRef, climate, growth, thermo, -0.18, 0u, false);
+  if (!ev.passedUb || ev.mass <= -0.18) {
     return 0.0;
   }
 
-  let tower = smoothstep(select(0.13, 0.06, lcTier > 0u), select(0.58, 0.46, lcTier > 0u), hCol) * (1.0 - calmSheet);
+  let tower = smoothstep(select(0.13, 0.06, lcTier > 0u), select(0.58, 0.46, lcTier > 0u), hCol) * (1.0 - ev.calmSheet);
   let rainSharp = select(0.0, smoothstep(0.05, 0.42, lc.cloudWeather.y), lcTier > 0u);
   let hard = max(
-    saturate(0.48 * convection + 0.24 * heroSeed + 0.16 * cloudType
-             + 0.42 * tower - 0.48 * calmSheet),
+    saturate(0.48 * growth.convection + 0.24 * ev.heroSeed + 0.16 * climate.g
+             + 0.42 * tower - 0.48 * ev.calmSheet),
     0.44 * rainSharp
   );
   let deckTop = overcastW * smoothstep(0.32, 0.61, hCol);
-  let foot = 10.7 * exp2(lodBillow);
+  let foot = 10.7 * exp2(ev.billowLod);
   let farAaSpread = select(0.0, 0.092 * smoothstep(26.0, 145.0, foot), lcTier > 0u);
   let nearSpreadCoeff = select(0.052, mix(0.016, 0.044, smoothstep(14.0, 34.0, foot)), lcTier > 0u);
   let spread = (0.062 * deckTop + nearSpreadCoeff * smoothstep(3.0, 42.0, foot) + farAaSpread) * (1.0 - 0.44 * rainSharp);
@@ -1039,7 +815,7 @@ fn lcSolarMacroDensity(relPos: vec3f, h: f32, footRef: f32) -> f32 {
   let hiLo = mix(0.225, 0.195, nearFirm);
   let hiHi = mix(0.103, 0.090, nearFirm);
   let body = smoothstep(mix(-0.046, -0.014, hard) - spread,
-                        mix(hiLo, hiHi, hard) + spread, mass);
+                        mix(hiLo, hiHi, hard) + spread, ev.mass);
   let softOnset = select(1.0, smoothstep(0.0, 0.22, body), lcTier > 0u);
   return body * softOnset * (1.0 - smoothstep(0.88 - 0.13 * deckTop, 1.0, hCol)) * condensation;
 }

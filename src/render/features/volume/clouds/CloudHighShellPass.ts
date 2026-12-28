@@ -39,7 +39,9 @@ import {
   type CloudHighShellPackSummary,
 } from './CloudShellUniforms.js';
 import cloudSceneCommonCode from './shaders/cloudSceneCommon.wgsl';
-import cloudHighShellsTemplate from './shaders/cloudHighShells.wgsl';
+import cloudHighShellsDensityCode from './shaders/cloudHighShellsDensity.wgsl';
+import cloudHighShellsLightingCode from './shaders/cloudHighShellsLighting.wgsl';
+import cloudHighShellsMergeCode from './shaders/cloudHighShells.wgsl';
 
 export interface CloudHighShellFrameTargets {
   readonly lowColorTexture: GPUTexture;
@@ -300,7 +302,9 @@ export class CloudHighShellPass {
       : `fn chApplyFroxel(c: vec4f, distM: f32, uv: vec2f) -> vec4f {
   return c;
 }`;
-    const template = cloudHighShellsTemplate
+    const combinedTemplate =
+      cloudHighShellsDensityCode + '\n' + cloudHighShellsLightingCode + '\n' + cloudHighShellsMergeCode;
+    const template = combinedTemplate
       .replace(
         '/* CLOUD_HORIZON_TEXTURE */',
         this._hasHorizon ? '@group(2) @binding(4) var horizonTexture: texture_3d<f32>;' : ''
