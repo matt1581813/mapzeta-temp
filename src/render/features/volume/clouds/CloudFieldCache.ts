@@ -5,7 +5,15 @@ import type { PipelineHandle } from '../../../gpu/shaders/PipelineHandle.js';
 import type { BindGroupLayoutRecord } from '../../../gpu/shaders/BindGroupLayoutCache.js';
 import type { BindGroupRecord } from '../../../gpu/shaders/BindGroupCache.js';
 import { resolveCloudShaderTier, type CloudQualityProfile } from '../../../../shared/volume/Clouds.js';
-import fieldCode from './shaders/cloudFieldCache.wgsl';
+import runtimeFieldCode from './shaders/cloudFieldCache.wgsl';
+
+// The m2 module used the same reduction tail in both entry points.
+const mipTail = '  if (all(lid < vec3u(2u))) {';
+const legacyTail = runtimeFieldCode.slice(
+  runtimeFieldCode.indexOf(mipTail),
+  runtimeFieldCode.indexOf('// Runtime-tier (Ultra/High/Med/Low)')
+);
+const fieldCode = runtimeFieldCode.slice(0, runtimeFieldCode.lastIndexOf(mipTail)) + legacyTail.trimEnd() + '\n';
 
 const LAB_GRID_SIZE = 256;
 const LAB_NEAR_SLICES = 32;
@@ -438,10 +446,10 @@ export async function createManagedCloudFieldCache(
   };
 
   try {
-    const code = prefix + '\n' + fieldCode;
+    const code = prefix + '\n' + (useMacroCache ? runtimeFieldCode : fieldCode);
     const pyramidEntry = tierIndex === 0 ? 'lcBuildMacroPyramid' : 'lcBuildMacroPyramidRuntime';
     const source = await createShaderSource({
-      id: `mapzeta/clouds/fieldCache/g${gridSize}_n${nearSlices}_f${farSlices}_t${tierIndex}_${tierIndex === 0 ? 'm2' : 'm3'}`,
+      id: `mapzeta/clouds/fieldCache/g${gridSize}_n${nearSlices}_f${farSlices}_t${tierIndex}_${tierIndex === 0 ? 'm2' : 'm4'}`,
       stage: 'compute',
       code,
       entryPoints: [

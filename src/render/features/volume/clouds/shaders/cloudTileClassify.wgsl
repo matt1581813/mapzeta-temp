@@ -45,11 +45,15 @@ override lcTier: u32 = 1u;
 override lcHalfTilesY: u32 = 1u;
 override lcHalfTileCap: u32 = 1u;
 override lcSplitNearQ1: u32 = 0u;
+override lcRequireShortNear: u32 = 0u;
 
 var<workgroup> wgFlags: atomic<u32>;
 var<workgroup> wgQueue: u32;
 
 fn lcRayPureNear(dir: vec3f, ray: LcViewRay) -> bool {
+  if (lcRequireShortNear == 1u && (ray.s1.y > ray.s1.x || ray.s0.y >= 14000.0)) {
+    return false;
+  }
   let limitR = lcActiveMacroBounds().x - 1864.0;
   let shift = lcActiveFieldShift();
   let vel = vec2f(dot(dir, lc.localEast.xyz), dot(dir, lc.localNorth.xyz));
@@ -286,6 +290,15 @@ fn lcClassifyTilesMain(
         let farHitAltM = select(0.0, lcHeightAt(lcPixelDir(cPosIn) * farSurfM), cMaxSkyM > 0.0);
         if (cMaxSkyM > 0.0) {
           localFlags |= 1024u;
+        } else if (lcRequireShortNear == 1u) {
+          // A neighbouring block may put this entire tile in Q1 even if its centre misses.
+          let bPx = basePx + bayer;
+          if (all(bPx < inSizeU)) {
+            let bDir = lcPixelDir(vec2f(bPx) + vec2f(0.5));
+            if (!lcRayPureNear(bDir, lcViewRay(bDir))) {
+              localFlags |= 1024u;
+            }
+          }
         }
         if (cMaxSkyM > 0.0 && (farSurfM <= 3500.0 || farHitAltM >= 16.0)) {
           localFlags |= 2u;

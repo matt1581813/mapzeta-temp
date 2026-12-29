@@ -6,6 +6,7 @@
 @group(1) @binding(12) var lcMacroFieldTex: texture_3d<f32>;
 
 override lcNearOnly: u32 = 0u;
+override lcShortNear: u32 = 0u;
 
 // Runtime tiers pack `(O3, O2, O4, 0)` directly into `lcOrders` during `lcScatter`,
 // eliminating the `lcSource` 3D texture fetch and keeping fragment sampled textures <= 16.
@@ -18,10 +19,14 @@ fn lcCachedIrradiance(en: vec2f, h: f32, farGrid: bool) -> LcIrradiance {
   return LcIrradiance(sums.grb, vec2f(0.0), medium, below);
 }
 
-// Conservative 3-level hierarchical 3D Max-Mass Pyramid DDA empty-space skipper across Near (+-10.24 km @ 80 m)
-// and Mid (+-36.86 km @ 288 m) cascades. Queries L1/L2-resident Mip 3 (64 KiB) -> Mip 2 (512 KiB) -> Mip 1 (4 MiB)
-// hierarchically (avoiding 4 MiB Mip-1 cache thrashing in open sky) with exact conservative `<= -0.172 || <= 0.0002`
-// checks, dual-cascade Near/Mid blend verification, and exact curved-Earth convex vertical exit distance.
+// Bit order matches the runtime pyramid's x-fastest child reduction.
+fn lcDdaChildEmpty(mask: f32, cell: vec3i) -> bool {
+  let bits = vec3u(cell) & vec3u(1u);
+  let bitIndex = bits.x + 2u * bits.y + 4u * bits.z;
+  return (u32(mask) & (1u << bitIndex)) != 0u;
+}
+
+// Mip 3/2 carry direct child emptiness in B. Blends still require both Mip 1 RG pairs.
 fn lcEmptyRun3D(pStart: vec3f, dir: vec3f, velocity: vec2f, maxLenM: f32) -> f32 {
   if (maxLenM <= 8.0) {
     return 0.0;
@@ -63,18 +68,17 @@ fn lcEmptyRun3D(pStart: vec3f, dir: vec3f, velocity: vec2f, maxLenM: f32) -> f32
 
     var cellScale = 0.0;
     let c3 = vec3i(floor(vec3f(grid0, zf0) * 0.125));
-    let v3 = textureLoad(lcMacroFieldTex, vec3i(c3.xy, c3.z + (zBase1 >> 2)), 3).rg;
+    let v3 = textureLoad(lcMacroFieldTex, vec3i(c3.xy, c3.z + (zBase1 >> 2u)), 3);
     if (v3.x <= -0.172 || v3.y <= 0.0002) {
       cellScale = 8.0;
     } else {
       let c2 = vec3i(floor(vec3f(grid0, zf0) * 0.25));
-      let v2 = textureLoad(lcMacroFieldTex, vec3i(c2.xy, c2.z + (zBase1 >> 1)), 2).rg;
-      if (v2.x <= -0.172 || v2.y <= 0.0002) {
+      if (lcDdaChildEmpty(v3.b, c2)) {
         cellScale = 4.0;
       } else {
+        let v2 = textureLoad(lcMacroFieldTex, vec3i(c2.xy, c2.z + (zBase1 >> 1u)), 2);
         let c1 = vec3i(floor(vec3f(grid0, zf0) * 0.5));
-        let v1 = textureLoad(lcMacroFieldTex, vec3i(c1.xy, c1.z + zBase1), 1).rg;
-        if (v1.x <= -0.172 || v1.y <= 0.0002) {
+        if (lcDdaChildEmpty(v2.b, c1)) {
           cellScale = 2.0;
         }
       }
@@ -240,19 +244,27 @@ fn lcSampleMacroVoxel3D(enShifted: vec2f, h: f32, nearW: f32) -> vec4f {
   return vox;
 }
 
-// Fast 3D-cached signed macro field lookup (`lcTier > 0u`) with C1 cascade & outer-boundary transitions.
-// Replaces 6 texture fetches + 110 ALU ops per raymarch step with 1 hardware trilinear 3D fetch on empty/probe
-// steps and reconstructs full `LcMacroField` + analytic close-range 238 m basal scud ONLY on live cloud steps!
+fn lcMarchRefPoint(s: f32, altSample: f32, velocity: vec2f, invScale: f32) -> vec3f {
+  return vec3f(
+    lc.cloudAnchor.x + s * velocity.x * invScale,
+    LC_REF_BASE + (altSample - lc.cloudGeom.x) * invScale,
+    lc.cloudAnchor.y + s * velocity.y * invScale
+  );
+}
+
+// Near rejects only need the original world-space ray and height.
 fn lcEvalMacroFieldFast(
   relPos: vec3f,
-  pRef: vec3f,
+  s: f32,
+  altSample: f32,
   h: f32,
   footRef: f32,
   massCutoff: f32,
   needCondensation: bool,
   needBillow: bool,
   hoistBud: bool,
-  deltaMidS: f32,
+  t: f32,
+  end: f32,
   velocity: vec2f,
   dirUp: f32,
   invScale: f32,
@@ -264,12 +276,14 @@ fn lcEvalMacroFieldFast(
     return outEmpty;
   }
   let en = lcHorizontal(relPos) + lcActiveFieldShift();
+  var pRef: vec3f;
   var vox: vec4f;
   if (lcNearOnly == 1u) {
     let uvNear = (lcActiveMacroNearOrigin() + en / lcMacroNearPitch()) * (1.0 / 256.0);
     let zLocal = clamp(h * 32.0, 0.5, 31.5);
     vox = textureSampleLevel(lcMacroFieldTex, lcClampLinear, vec3f(uvNear, zLocal * (1.0 / 64.0)), 0.0);
   } else {
+    pRef = lcMarchRefPoint(s, altSample, velocity, invScale);
     let r = max(abs(en.x), abs(en.y));
     let mb = lcActiveMacroBounds();
     let outerW = 1.0 - smoothstep(mb.y - 3400.0, mb.y, r);
@@ -332,6 +346,9 @@ fn lcEvalMacroFieldFast(
       return out;
     }
   }
+  if (lcNearOnly == 1u) {
+    pRef = lcMarchRefPoint(s, altSample, velocity, invScale);
+  }
   let advected = pRef + lc.cloudFlow.xyz + LC_FIELD_BIAS;
   // Continuous 3D world-space 238 m (~583 m world) basal scud refinement at close range (`footRef < 2.85`
   // exterior, `footRef < 8.8` in-cloud). Hoists `bud.rb` lazily once per compact multi-step group (`groupCache.w`)
@@ -344,6 +361,7 @@ fn lcEvalMacroFieldFast(
     var budRb: vec2f;
     if (hoistBud) {
       if (((*groupCache).x & 4u) == 0u) {
+        let deltaMidS = 0.5 * (t + end) - s;
         let qBudMid = advected + vec3f(velocity.x, dirUp, velocity.y) * (deltaMidS * invScale);
         let bud = lcDetailGrain4(qBudMid.zxy / 238.0, log2(max(1.0, footRef * (64.0 / 238.0))));
         budRb = vec2f(bud.r, bud.b);

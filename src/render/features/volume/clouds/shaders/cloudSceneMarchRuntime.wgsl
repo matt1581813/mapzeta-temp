@@ -148,11 +148,13 @@ fn lcTraceCloudDensity(
   let isLimbRay = ray.sky > 0.0 && ray.sky < 1.0;
   var litGroups = 0u;
 
-  for (var arc = 0; arc < 2; arc++) {
-    if (arc > 0 && curW > 0.0) {
+  let arcCount = select(2, 1, lcShortNear == 1u);
+  for (var arc = 0; arc < arcCount; arc++) {
+    let secondArc = lcShortNear == 0u && arc == 1;
+    if (secondArc && curW > 0.0) {
       hadGap = true;
     }
-    let seg = select(ray.s0, ray.s1, arc == 1);
+    let seg = select(ray.s0, ray.s1, secondArc);
     let coverage = select(1.0, ray.sky * smoothstep(0.5, 0.93, ray.sky), seg.x > lc.rayInfo.y);
     var t = seg.x;
     var emptyUntil = t;
@@ -207,7 +209,7 @@ fn lcTraceCloudDensity(
         }
       }
 
-      let inFarShell = t >= farShellStart;
+      let inFarShell = lcShortNear == 0u && t >= farShellStart;
       var nominal: f32;
       var count: i32;
       var end: f32;
@@ -339,7 +341,10 @@ fn lcTraceCloudDensity(
           (lowSunFringeGuard > 0.50 && litGroups < 2u && trans > 0.55)
         );
         let baseGroupCount = select(4, 2, closeSkin2);
-        count = select(baseGroupCount, select(1, 2, lcTier == 1u && !inCloudCam), t >= countCutM);
+        count = baseGroupCount;
+        if (lcShortNear == 0u && t >= countCutM) {
+          count = select(1, 2, lcTier == 1u && !inCloudCam);
+        }
         // Enable temporal golden-ratio blue-noise phase rotation on in-cloud interior cameras (`inCloudCam`)
         // and steady stationary Ultra views (`camStaticSteady`, covering 0..58 km twilight/dawn cloud edges
         // in `25_dawn`, `12_twilight`, `02b`), while keeping rotating/panning/windy views deterministic.
@@ -347,21 +352,23 @@ fn lcTraceCloudDensity(
         if (staggerNext) {
           staggerNext = false;
           if (count >= 2 && !isLimbRay) {
+            var staggerFade = 1.0;
+            if (lcShortNear == 0u && lcTier < 2u && !inCloudCam) {
+              staggerFade = 1.0 - smoothstep(36000.0, 58000.0, t);
+            }
             if (index == 0 && (t >= 10.0 || seg.x >= 10.0 || inCloudCam)) {
               let rot = select(0.0, tCycleRot, useTemporalRot);
-              let staggerFade = select(1.0 - smoothstep(36000.0, 58000.0, t), 1.0, lcTier >= 2u || inCloudCam);
               let staggerRand = fract(bn.g * staggerFade + rot);
               count = 1 + min(count - 1, i32(floor(staggerRand * f32(count))));
             } else {
               let gSpan = max(1.0, f32(count) * nominal);
-              let staggerFade = select(1.0 - smoothstep(36000.0, 58000.0, t), 1.0, lcTier >= 2u || inCloudCam);
               let latticeFrac = 1.0 - fract(t / gSpan + bn.g * 0.85 * staggerFade);
               count = clamp(i32(ceil(latticeFrac * f32(count))), 1, count);
             }
           }
         }
         end = min(seg.y, t + f32(count) * nominal);
-        if (end > farShellStart) {
+        if (lcShortNear == 0u && end > farShellStart) {
           end = farShellStart;
           count = max(1, min(count, i32(ceil((end - t) / max(nominal, 1.0)))));
         }
@@ -437,22 +444,18 @@ fn lcTraceCloudDensity(
         let yH = s * (s + twoRCamDirUp);
         let altSample = lc.camForward.w + yH / (sqrt(max(0.0, rCamSq + yH)) + rCam);
         let hSample = (altSample - lc.cloudGeom.x) * invLayerDepth;
-        let pRef = vec3f(
-          lc.cloudAnchor.x + s * velocity.x * invScale,
-          LC_REF_BASE + (altSample - lc.cloudGeom.x) * invScale,
-          lc.cloudAnchor.y + s * velocity.y * invScale
-        );
-        let deltaMidS = 0.5 * (t + end) - s;
         let m = lcEvalMacroFieldFast(
           dir * s,
-          pRef,
+          s,
+          altSample,
           hSample,
           filtered,
           select(-0.17, -0.195, stepSamples > 1),
           stepSamples == 1,
           stepSamples == 1 && trans > 0.14,
           hoistBud,
-          deltaMidS,
+          t,
+          end,
           velocity,
           dirUp,
           invScale,
@@ -475,6 +478,7 @@ fn lcTraceCloudDensity(
         }
         if (m.valid && m.mass > -0.17) {
           anyNearSurface = true;
+          let deltaMidS = 0.5 * (t + end) - s;
           let rho = lcCarveDensityFast(m, filtered, trans, hoistLowFreq, deltaMidS, velocity, dirUp, invScale, &groupCache);
           if (rho > 0.0) {
             /* CLOUD_DIAG_NONZERO */
@@ -482,7 +486,7 @@ fn lcTraceCloudDensity(
             if (seg.x < 1.0 && s < 52.0) {
               fade *= smoothstep(4.5, 52.0, s);
             }
-            if (s > 46000.0) {
+            if (lcShortNear == 0u && s > 46000.0) {
               let grazeSunFade = 1.0 - smoothstep(0.004, 0.038, abs(dot(lc.localUp.xyz, sun)));
               fade *= 1.0 - 0.88 * grazeSunFade * smoothstep(46000.0, 96000.0, s);
             }
@@ -537,7 +541,7 @@ fn lcTraceCloudDensity(
           let gapDist = sRad - curLastS;
           let isGap = hadGap || (t > curEndT + 1.0) || (gapDist > max(45.0, 2.2 * (end - t)));
           let splitSpan = curW >= 0.035 && (sRad - curStartS) > max(260.0, 0.18 * curStartS);
-          let splitAerial = curW >= 0.015 && curStartS < 14000.0 && sRad >= 18000.0;
+          let splitAerial = lcShortNear == 0u && curW >= 0.015 && curStartS < 14000.0 && sRad >= 18000.0;
           if (isGap) {
             let flushMinW = select(0.010, 0.038, nPlaces >= maxPlaces - 2u);
             if (nPlaces < maxPlaces - 1u && curW >= flushMinW) {
@@ -660,7 +664,7 @@ fn lcTraceCloudDensity(
   let sClose = uClose * uClose * (3.0 - 2.0 * uClose);
   alpha = mix(alpha, 1.0, sClose);
 
-  let layer = select(0, 1, arcs.y > arcs.x);
+  let layer = select(0, 1, lcShortNear == 0u && arcs.y > arcs.x);
   let seg = select(ray.s0, ray.s1, layer == 1);
   let avgD = clamp(distances[layer] / max(arcs[layer], 1e-6), seg.x, seg.y);
   // Anchor depth to the foreground bucket (<18 km) whenever significant near-cloud mass exists,

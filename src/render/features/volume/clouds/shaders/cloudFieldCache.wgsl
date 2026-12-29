@@ -605,27 +605,38 @@ fn lcBuildMacroPyramidRuntime(
   workgroupBarrier();
 
   if (all(lid < vec3u(2u))) {
+    var childBits = 0u;
     var m2 = vec2f(-1.2, 0.0);
     for (var dz = 0u; dz < 2u; dz++) {
       for (var dy = 0u; dy < 2u; dy++) {
         for (var dx = 0u; dx < 2u; dx++) {
           let idx1 = (lid.x * 2u + dx) + (lid.y * 2u + dy) * 4u + (lid.z * 2u + dz) * 16u;
-          m2 = max(m2, wgMacroMip1[idx1]);
+          let child = wgMacroMip1[idx1];
+          m2 = max(m2, child);
+          let bitIndex = dx + 2u * dy + 4u * dz;
+          if (child.x <= -0.172 || child.y <= 0.0002) {
+            childBits |= 1u << bitIndex;
+          }
         }
       }
     }
     let gid2 = wgId * 2u + lid;
-    textureStore(lcMacroMip2Out, vec3i(gid2), vec4f(m2, 0.0, 0.0));
+    textureStore(lcMacroMip2Out, vec3i(gid2), vec4f(m2, f32(childBits), 0.0));
     let flat2 = lid.x + lid.y * 2u + lid.z * 4u;
     wgMacroMip2[flat2] = m2;
   }
   workgroupBarrier();
 
   if (flat1 == 0u) {
+    var childBits = 0u;
     var m3 = vec2f(-1.2, 0.0);
     for (var i = 0u; i < 8u; i++) {
-      m3 = max(m3, wgMacroMip2[i]);
+      let child = wgMacroMip2[i];
+      m3 = max(m3, child);
+      if (child.x <= -0.172 || child.y <= 0.0002) {
+        childBits |= 1u << i;
+      }
     }
-    textureStore(lcMacroMip3Out, vec3i(wgId), vec4f(m3, 0.0, 0.0));
+    textureStore(lcMacroMip3Out, vec3i(wgId), vec4f(m3, f32(childBits), 0.0));
   }
 }

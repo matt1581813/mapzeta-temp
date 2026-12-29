@@ -1394,7 +1394,9 @@ export class CloudScenePass {
           ? b.pipelineLayouts.getOrCreate([sharedLayout, materialLayout, atmoSceneLayout, lightQ1OutLayout])
           : Promise.resolve(undefined),
       ]);
+      const shortNear = this._shaderTier === 1 ? 1 : 0;
       const classifyConsts = {
+        lcRequireShortNear: shortNear,
         lcTier: fieldConstants.lcTier!,
         lcHalfTilesY: this._halfTilesY,
         lcHalfTileCap: this._halfTileCap,
@@ -1413,12 +1415,14 @@ export class CloudScenePass {
         lcNearOnly: 0,
       };
       const densityConstsANear = {
+        lcShortNear: shortNear,
         lcGridSize: fieldConstants.lcGridSize!,
         lcTier: fieldConstants.lcTier!,
         lcTileOffset: this._halfTileCap * 2,
         lcNearOnly: 1,
       };
       const densityConstsBNear = {
+        lcShortNear: shortNear,
         lcGridSize: fieldConstants.lcGridSize!,
         lcTier: fieldConstants.lcTier!,
         lcTileOffset: this._halfTileCap * 3,
