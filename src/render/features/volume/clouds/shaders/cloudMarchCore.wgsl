@@ -7,6 +7,7 @@
 
 override lcNearOnly: u32 = 0u;
 override lcShortNear: u32 = 0u;
+override lcPhaseBQ1: u32 = 0u;
 
 // Runtime tiers pack `(O3, O2, O4, 0)` directly into `lcOrders` during `lcScatter`,
 // eliminating the `lcSource` 3D texture fetch and keeping fragment sampled textures <= 16.

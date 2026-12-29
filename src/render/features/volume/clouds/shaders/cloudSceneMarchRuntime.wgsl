@@ -367,7 +367,29 @@ fn lcTraceCloudDensity(
             }
           }
         }
-        end = min(seg.y, t + f32(count) * nominal);
+        // Decouple integration advance from nominal so lcFootprint preserves original detail scale.
+        var advance = nominal;
+        if (lcPhaseBQ1 == 1u) {
+          let rangeRoom = min((t - 185.0) / 235.0, (8000.0 - t) / 2400.0);
+          let entryRoom = (t - seg.x - 72.0) / 108.0;
+          let viewRoom = min((0.98 - mu) / 0.07, (0.96 - dirUp) / 0.12);
+          let rayRoom = min(min(rangeRoom, entryRoom), viewRoom);
+
+          // Intersect cache headroom for every group size, including staggered triples.
+          let pitchRef = nominal * invScale;
+          let invPitch = 1.0 / pitchRef;
+          let bud2 = max(27.9 * invPitch - 2.0, pitchRef - 14.05);
+          let bud3 = max(18.6 * invPitch - 2.0, pitchRef - 9.37);
+          let bud4 = max(13.95 * invPitch - 2.0, pitchRef - 7.025);
+          let lowRoom = 36.95 * invPitch - 2.0;
+          let cacheRoom = min(min(bud2, bud3), min(bud4, lowRoom));
+          let strideRoom = 2.0 - nominal * (2.0 / 25.9);
+          let room = smoothstep(0.0, 1.0, min(rayRoom, min(cacheRoom, strideRoom)));
+          let gain = 0.32 * smoothstep(0.004, 0.075, 1.0 - trans);
+          let weight = room * (1.0 - wispGuard) * smoothstep(0.10, 0.30, trans);
+          advance += min(max(0.0, heightCap - nominal), nominal * gain * weight);
+        }
+        end = min(seg.y, t + f32(count) * advance);
         if (lcShortNear == 0u && end > farShellStart) {
           end = farShellStart;
           count = max(1, min(count, i32(ceil((end - t) / max(nominal, 1.0)))));

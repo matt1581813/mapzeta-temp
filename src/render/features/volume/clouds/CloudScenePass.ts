@@ -1403,18 +1403,21 @@ export class CloudScenePass {
         lcSplitNearQ1: this._shaderTier !== 0 ? 1 : 0,
       };
       const densityConstsA = {
+        lcPhaseBQ1: this._shaderTier === 1 ? 1 : 0,
         lcGridSize: fieldConstants.lcGridSize!,
         lcTier: fieldConstants.lcTier!,
         lcTileOffset: 0,
         lcNearOnly: 0,
       };
       const densityConstsB = {
+        lcPhaseBQ1: this._shaderTier === 1 ? 1 : 0,
         lcGridSize: fieldConstants.lcGridSize!,
         lcTier: fieldConstants.lcTier!,
         lcTileOffset: this._halfTileCap,
         lcNearOnly: 0,
       };
       const densityConstsANear = {
+        lcPhaseBQ1: this._shaderTier === 1 ? 1 : 0,
         lcShortNear: shortNear,
         lcGridSize: fieldConstants.lcGridSize!,
         lcTier: fieldConstants.lcTier!,
@@ -1422,6 +1425,7 @@ export class CloudScenePass {
         lcNearOnly: 1,
       };
       const densityConstsBNear = {
+        lcPhaseBQ1: this._shaderTier === 1 ? 1 : 0,
         lcShortNear: shortNear,
         lcGridSize: fieldConstants.lcGridSize!,
         lcTier: fieldConstants.lcTier!,
