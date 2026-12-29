@@ -1,65 +1,25 @@
-// Offline 128-bounce Unbiased Ratio-Tracking Adjoint Monte Carlo RPNN v2
-// for MapZeta volumetric clouds (16 -> 16 -> 16 -> 3, INT8 WebGPU Core dot4I8Packed).
-// Fully unrolled immediate operands: zero local stack arrays, zero texture fetches, 140 dot4 ops,
-// and energy-conserving structured sky+ground escape head (0 <= E_ms_sky + E_ms_gnd <= 1.0).
+// Route B: Compact 12 -> 8 -> 8 -> 3 FP32 mat4x4f + H-GELU RPNN (203 params, 10 mat4 + 2 mat4x3).
+// Trained on 249,175 unbiased 128-bounce ratio-tracking MC samples (same dataset & loss as RPNN v2).
+// Inputs: f0=(log_tau_sun, log_tau_up, log_tau_down, sqrt_rho),
+//         f1=(log_cached_solar, mu_sun_norm, cos_theta, view_up),
+//         f2=(local_sun_delta, open_subvoxel, albedo_norm, hCol_norm).
 
 const LC_RPNN_EPS_SUN: f32 = 4.00000000e-04;
 const LC_RPNN_LOG_MIN_SUN: f32 = -7.82404601;
 const LC_RPNN_LOG_MAX_SUN: f32 = 0.00039992;
 
-fn lcRpnnPackI8x4(v: vec4f) -> u32 {
-  let q = clamp(vec4i(round(v * 127.0)), vec4i(-127), vec4i(127));
-  return (bitcast<u32>(q.x) & 0xffu) |
-         ((bitcast<u32>(q.y) & 0xffu) << 8u) |
-         ((bitcast<u32>(q.z) & 0xffu) << 16u) |
-         ((bitcast<u32>(q.w) & 0xffu) << 24u);
+fn lcRpnnHgelu4(z: vec4f) -> vec4f {
+  return min(z, vec4f(3.0)) * clamp(z * 0.33333334 + vec4f(0.5), vec4f(0.0), vec4f(1.0));
 }
 
-fn lcRpnnActQuant(z: vec4f) -> u32 {
-  let y = min(z, vec4f(3.0)) * clamp(z * 0.33333334 + vec4f(0.5), vec4f(0.0), vec4f(1.0));
-  let q = clamp(vec4i(round(y * 80.0 - vec4f(113.0))), vec4i(-128), vec4i(127));
-  return (bitcast<u32>(q.x) & 0xffu) |
-         ((bitcast<u32>(q.y) & 0xffu) << 8u) |
-         ((bitcast<u32>(q.z) & 0xffu) << 16u) |
-         ((bitcast<u32>(q.w) & 0xffu) << 24u);
-}
-
-// Evaluates 128-bounce MC multiple-scattering transport (T_ms_sun [sr^-1], E_ms_sky, E_ms_gnd).
-fn lcEvalCloudRpnn(
-  f0: vec4f,
-  f1: vec4f,
-  f2: vec4f,
-  f3: vec4f
-) -> vec3f {
-  let x0 = lcRpnnPackI8x4(f0);
-  let x1 = lcRpnnPackI8x4(f1);
-  let x2 = lcRpnnPackI8x4(f2);
-  let x3 = lcRpnnPackI8x4(f3);
-
-  let a0_0 = vec4i(-163, 4746, 7410, -7160) + vec4i(dot4I8Packed(x0, 0x22fbc51du), dot4I8Packed(x0, 0x0d00107fu), dot4I8Packed(x0, 0x12161dfau), dot4I8Packed(x0, 0x050032c9u)) + vec4i(dot4I8Packed(x1, 0x090581f1u), dot4I8Packed(x1, 0x00090be0u), dot4I8Packed(x1, 0xfcedea1fu), dot4I8Packed(x1, 0xf77fe7feu)) + vec4i(dot4I8Packed(x2, 0xb51d0cf8u), dot4I8Packed(x2, 0xf903ed68u), dot4I8Packed(x2, 0xd5fc3681u), dot4I8Packed(x2, 0x040ffd13u)) + vec4i(dot4I8Packed(x3, 0xd8f8dadfu), dot4I8Packed(x3, 0xf61c0d06u), dot4I8Packed(x3, 0x10afecfau), dot4I8Packed(x3, 0xfdfcf203u));
-  let h0_0 = lcRpnnActQuant(vec4f(a0_0) * vec4f(7.29592866e-05, 1.15387826e-04, 1.06566375e-04, 7.67145830e-05));
-  let a0_1 = vec4i(4967, 11561, -3340, 7661) + vec4i(dot4I8Packed(x0, 0xf0bbee7fu), dot4I8Packed(x0, 0xfe7fb72au), dot4I8Packed(x0, 0xe7b005d8u), dot4I8Packed(x0, 0x0dc57f02u)) + vec4i(dot4I8Packed(x1, 0xf8fc19c5u), dot4I8Packed(x1, 0xf8f611ceu), dot4I8Packed(x1, 0xfb0e18f5u), dot4I8Packed(x1, 0xf6fe08f9u)) + vec4i(dot4I8Packed(x2, 0xb2af2cd6u), dot4I8Packed(x2, 0xc1cd17d5u), dot4I8Packed(x2, 0xe80e0081u), dot4I8Packed(x2, 0x9be4111du)) + vec4i(dot4I8Packed(x3, 0xf91c67d4u), dot4I8Packed(x3, 0x23d72c23u), dot4I8Packed(x3, 0x1a1dcefeu), dot4I8Packed(x3, 0xf61a32e3u));
-  let h0_1 = lcRpnnActQuant(vec4f(a0_1) * vec4f(5.65093469e-05, 5.89328374e-05, 8.66042974e-05, 6.71596063e-05));
-  let a0_2 = vec4i(3813, -6841, 7537, -4261) + vec4i(dot4I8Packed(x0, 0xed228115u), dot4I8Packed(x0, 0xfce8e42au), dot4I8Packed(x0, 0x05382081u), dot4I8Packed(x0, 0x05d10b0eu)) + vec4i(dot4I8Packed(x1, 0xee00f101u), dot4I8Packed(x1, 0x027f1304u), dot4I8Packed(x1, 0xf6112807u), dot4I8Packed(x1, 0x01fefbfdu)) + vec4i(dot4I8Packed(x2, 0xbe06eee9u), dot4I8Packed(x2, 0xf900f10fu), dot4I8Packed(x2, 0x52cff859u), dot4I8Packed(x2, 0x7f1000efu)) + vec4i(dot4I8Packed(x3, 0x0604ef29u), dot4I8Packed(x3, 0x0308fdfau), dot4I8Packed(x3, 0xf8093817u), dot4I8Packed(x3, 0x0504ea0eu));
-  let h0_2 = lcRpnnActQuant(vec4f(a0_2) * vec4f(9.29288726e-05, 8.48384225e-05, 6.76780764e-05, 9.55855430e-05));
-  let a0_3 = vec4i(-2382, -7581, 12896, 3603) + vec4i(dot4I8Packed(x0, 0xee81f9f3u), dot4I8Packed(x0, 0xfeedf10bu), dot4I8Packed(x0, 0xfa317f34u), dot4I8Packed(x0, 0x020aa018u)) + vec4i(dot4I8Packed(x1, 0x7003fffbu), dot4I8Packed(x1, 0xfcfe81fbu), dot4I8Packed(x1, 0xfe0119eau), dot4I8Packed(x1, 0x7f0508f0u)) + vec4i(dot4I8Packed(x2, 0xd5fa04edu), dot4I8Packed(x2, 0xd8eb05f6u), dot4I8Packed(x2, 0xed0e03a4u), dot4I8Packed(x2, 0xf0f5f2e5u)) + vec4i(dot4I8Packed(x3, 0x0808facau), dot4I8Packed(x3, 0x00ff0d02u), dot4I8Packed(x3, 0x25caa9ebu), dot4I8Packed(x3, 0x070ef912u));
-  let h0_3 = lcRpnnActQuant(vec4f(a0_3) * vec4f(7.69312901e-05, 1.73600347e-04, 7.73814681e-05, 1.12438400e-04));
-
-  let a1_0 = vec4i(23139, 26016, 5070, 49986) + vec4i(dot4I8Packed(h0_0, 0x372681d3u), dot4I8Packed(h0_0, 0xf5812538u), dot4I8Packed(h0_0, 0xf916f23au), dot4I8Packed(h0_0, 0xfa197f59u)) + vec4i(dot4I8Packed(h0_1, 0x12de2bfdu), dot4I8Packed(h0_1, 0x3cf15708u), dot4I8Packed(h0_1, 0xb2e90f23u), dot4I8Packed(h0_1, 0xff182f1du)) + vec4i(dot4I8Packed(h0_2, 0x282d34c9u), dot4I8Packed(h0_2, 0x30b20bc7u), dot4I8Packed(h0_2, 0x7f340514u), dot4I8Packed(h0_2, 0xa354eb29u)) + vec4i(dot4I8Packed(h0_3, 0x237c17ffu), dot4I8Packed(h0_3, 0x0c375840u), dot4I8Packed(h0_3, 0x04e5e1d4u), dot4I8Packed(h0_3, 0x1224fddeu));
-  let h1_0 = lcRpnnActQuant(vec4f(a1_0) * vec4f(1.36692222e-04, 8.57847044e-05, 1.19674856e-04, 7.47393497e-05));
-  let a1_1 = vec4i(-15557, 12897, -18744, 27491) + vec4i(dot4I8Packed(h0_0, 0xfcf701ccu), dot4I8Packed(h0_0, 0x11fbe30bu), dot4I8Packed(h0_0, 0xb4c1e61fu), dot4I8Packed(h0_0, 0x0ae5ee1du)) + vec4i(dot4I8Packed(h0_1, 0xc1d4f339u), dot4I8Packed(h0_1, 0x283ad2e6u), dot4I8Packed(h0_1, 0x1faa4327u), dot4I8Packed(h0_1, 0x9e367f12u)) + vec4i(dot4I8Packed(h0_2, 0x59130bf1u), dot4I8Packed(h0_2, 0x2307ed53u), dot4I8Packed(h0_2, 0xe2c825fau), dot4I8Packed(h0_2, 0x2625037au)) + vec4i(dot4I8Packed(h0_3, 0xfb0a8107u), dot4I8Packed(h0_3, 0xc7057fbdu), dot4I8Packed(h0_3, 0xfe3781dbu), dot4I8Packed(h0_3, 0x8cda3a0fu));
-  let h1_1 = lcRpnnActQuant(vec4f(a1_1) * vec4f(2.45691685e-04, 1.79568451e-04, 1.08281660e-04, 8.71102820e-05));
-  let a1_2 = vec4i(27921, 61054, 30285, -36284) + vec4i(dot4I8Packed(h0_0, 0xfb1d31f3u), dot4I8Packed(h0_0, 0xf8050a01u), dot4I8Packed(h0_0, 0xe62912f8u), dot4I8Packed(h0_0, 0x439a2f97u)) + vec4i(dot4I8Packed(h0_1, 0x0231d3d4u), dot4I8Packed(h0_1, 0x1d4e1b3fu), dot4I8Packed(h0_1, 0x7fc4d6d6u), dot4I8Packed(h0_1, 0x9b3255e8u)) + vec4i(dot4I8Packed(h0_2, 0x7f30de53u), dot4I8Packed(h0_2, 0x56361b2eu), dot4I8Packed(h0_2, 0x0c2aeff4u), dot4I8Packed(h0_2, 0x57cfe210u)) + vec4i(dot4I8Packed(h0_3, 0x43d6e801u), dot4I8Packed(h0_3, 0xa605227fu), dot4I8Packed(h0_3, 0x4534074bu), dot4I8Packed(h0_3, 0xff81aeeau));
-  let h1_2 = lcRpnnActQuant(vec4f(a1_2) * vec4f(7.26215294e-05, 6.42797750e-05, 1.07290616e-04, 1.25379971e-04));
-  let a1_3 = vec4i(39300, 4511, 19967, 19308) + vec4i(dot4I8Packed(h0_0, 0xc138ea42u), dot4I8Packed(h0_0, 0x73eea3e3u), dot4I8Packed(h0_0, 0xf7e82f21u), dot4I8Packed(h0_0, 0xf403f62du)) + vec4i(dot4I8Packed(h0_1, 0x3bc53eceu), dot4I8Packed(h0_1, 0xdcee2201u), dot4I8Packed(h0_1, 0x103117c8u), dot4I8Packed(h0_1, 0x581814c1u)) + vec4i(dot4I8Packed(h0_2, 0xc73f2c2du), dot4I8Packed(h0_2, 0x14e07f12u), dot4I8Packed(h0_2, 0x130cecf6u), dot4I8Packed(h0_2, 0xecf809f6u)) + vec4i(dot4I8Packed(h0_3, 0x26447ff1u), dot4I8Packed(h0_3, 0xfcd81504u), dot4I8Packed(h0_3, 0xeedf7f17u), dot4I8Packed(h0_3, 0x02f37f01u));
-  let h1_3 = lcRpnnActQuant(vec4f(a1_3) * vec4f(8.76806225e-05, 1.43597747e-04, 1.61865610e-04, 2.75590544e-04));
-
-  let outAcc = vec3i(-41153, 32682, 8898) + vec3i(dot4I8Packed(h1_0, 0x12fae20au), dot4I8Packed(h1_0, 0xbb7f1ef9u), dot4I8Packed(h1_0, 0x02d600feu)) + vec3i(dot4I8Packed(h1_1, 0x05d0ed12u), dot4I8Packed(h1_1, 0x27f81415u), dot4I8Packed(h1_1, 0x50fbff22u)) + vec3i(dot4I8Packed(h1_2, 0xd6f1f605u), dot4I8Packed(h1_2, 0x110e243fu), dot4I8Packed(h1_2, 0xe7aead4cu)) + vec3i(dot4I8Packed(h1_3, 0x81d024fau), dot4I8Packed(h1_3, 0x18fe01e1u), dot4I8Packed(h1_3, 0xef0c017fu));
-  let zOut = vec3f(outAcc) * vec3f(3.48695437e-04, 1.59935356e-04, 1.36590883e-04);
+fn lcEvalCloudRpnn(f0: vec4f, f1: vec4f, f2: vec4f) -> vec3f {
+  let h0_0 = lcRpnnHgelu4(vec4f(0.7238227, 0.5807505, -0.4259895, 0.2053262) + mat4x4f(-0.9002565, 1.664679, -0.3371188, 0.04872969, -0.0324789, 0.2021023, 0.394362, -0.6576207, 0.8681035, -0.1997308, -0.7500009, 0.3574901, 0.4566011, 0.3375026, -0.3325772, -0.3034778) * f0 + mat4x4f(0.3313257, 0.06374636, -0.4135228, -0.1178547, -0.2555627, -0.6601837, 0.2685599, 0.1484446, -0.03046435, -0.0001435394, 0.005370467, 0.01016012, 0.1280629, -0.06516876, 0.3889097, -0.738119) * f1 + mat4x4f(0.3333111, 0.6653777, -0.6908713, -0.5659651, -0.1939305, -0.03054284, -0.001417457, 0.05565411, 0.5773059, -0.06046328, 0.3315465, 0.2521822, 0.6108989, -0.1332974, -0.3436156, 0.1237783) * f2);
+  let h0_1 = lcRpnnHgelu4(vec4f(-0.9848401, 2.048355, 0.03967375, 1.225534) + mat4x4f(0.1714889, 0.3922228, -0.3458225, 1.786073, -0.2416346, -0.05803254, -0.5229378, 0.1948226, -0.05795986, 0.4311075, -0.000115289, 0.2088432, -0.0310194, 0.1543373, 0.1599395, 0.0919148) * f0 + mat4x4f(0.02570776, -0.2272329, 0.3993379, -0.1895477, -0.05549345, -0.2534642, -0.4079845, -0.03603743, 1.791708, -0.01880367, -7.533466e-06, 0.01947521, -0.01633709, 0.1179706, 0.05488741, -0.202382) * f1 + mat4x4f(0.05168189, 0.2405092, 0.3504613, 0.2017178, 0.03353873, -0.01848305, -0.02328998, 0.2129415, 0.1472295, -1.886008, 1.206992, -0.8609502, -0.01296094, 0.03382722, 0.5772143, -0.4979129) * f2);
+  let h1_0 = lcRpnnHgelu4(vec4f(-0.8886081, -0.9017578, 0.1402236, -0.6111398) + mat4x4f(0.4293514, -0.4528191, -0.5760391, -0.2854911, 0.1437658, 0.7640669, -0.6140547, -0.04696424, -0.3050061, 0.5771788, 1.129318, 0.1775559, 0.5871181, 0.6001505, -1.524776, -0.07160813) * h0_0 + mat4x4f(0.07920308, -0.06253274, -0.02884838, 1.526213, 1.029319, 0.5509874, 0.2805145, 0.4533058, -0.1492918, 0.7185769, 0.8193819, 0.2750572, -0.194738, -0.4862096, 0.7639129, -1.349763) * h0_1);
+  let h1_1 = lcRpnnHgelu4(vec4f(0.1482103, 0.3693591, 0.3938937, 0.916314) + mat4x4f(0.3287431, -0.3053269, 0.3014241, -1.090558, 1.538042, -0.5220426, 0.2190907, -0.2990206, 0.4154605, -0.1772204, 0.06191422, -0.2910163, 0.1899386, -0.6597955, 0.3297437, 0.1033816) * h0_0 + mat4x4f(-0.05425381, -0.121236, -0.02069777, 0.05388921, -2.065427, 0.5635405, -0.8342428, 0.8131712, -0.04031987, -0.3056847, -0.01752619, -0.01799103, -1.457108, 0.7388999, -0.6654859, -0.4481029) * h0_1);
+  let zOut = vec3f(-3.481033, 0.1578449, -0.1490979) + mat4x3f(0.1650794, -0.3384662, 1.801972, -3.044412, 2.469991, 0.9036973, -0.4210995, 0.9250492, -0.8943292, 1.356497, 0.1729589, 0.04321412) * h1_0 + mat4x3f(0.2690568, 1.830547, -0.7487534, -1.506146, -1.531243, -1.415547, 0.6008757, 1.353694, 1.348518, 0.5539122, 0.6468496, -0.2402842) * h1_1;
   let tSun = max(0.0, exp(clamp(zOut.x, LC_RPNN_LOG_MIN_SUN, LC_RPNN_LOG_MAX_SUN)) - LC_RPNN_EPS_SUN);
   let escape = 1.0 / (1.0 + exp(-clamp(zOut.y, -12.0, 12.0)));
   let skyShare = 1.0 / (1.0 + exp(-clamp(zOut.z, -12.0, 12.0)));
-  let eSky = escape * skyShare;
-  let eGnd = escape * (1.0 - skyShare);
-  return vec3f(tSun, eSky, eGnd);
+  return vec3f(tSun, escape * skyShare, escape * (1.0 - skyShare));
 }

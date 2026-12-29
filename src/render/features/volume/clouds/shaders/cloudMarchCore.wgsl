@@ -2,6 +2,7 @@
 // and cached-base/local-delta radiance evaluators.
 // Requires: cloudFieldCore.wgsl + cloudRpnnInference.wgsl + cloudMarchCommon.wgsl.
 
+@group(0) @binding(4) var<uniform> lcDeckAtmo: LcDeckAtmoLut;
 @group(1) @binding(12) var lcMacroFieldTex: texture_3d<f32>;
 
 // Runtime tiers pack `(O3, O2, O4, 0)` directly into `lcOrders` during `lcScatter`,
@@ -487,7 +488,6 @@ struct LcRpnnContext {
   f0: vec4f,
   f1: vec4f,
   f2: vec4f,
-  f3: vec4f,
   tau: f32,
   firstTau: f32,
   field: LcIrradiance,
@@ -517,10 +517,6 @@ fn lcEvalRpnnContext(
   let up = normalize(lc.localUp.xyz + p / (lc.planet.x + lc.camForward.w));
   let mu = dot(up, sun);
   let reach = min(18400.0, lcRoofDistance(alt, mu));
-  let flat = sun - up * mu;
-  let axis = select(mzBasisRight(up), flat / max(length(flat), 1e-5), length(flat) > 1e-5);
-  let crossAxis = cross(up, axis);
-  let lengthM = min(78.0, 1.42 / sigma);
 
   let en = lcHorizontal(p);
   let w = lcSampleFieldWeights(en);
@@ -571,25 +567,16 @@ fn lcEvalRpnnContext(
   let dScale = min(kScale, 1.85);
   let d1 = min(reach, clamp(0.65 / sigma, 26.0, 50.0) * dScale);
   let d2 = min(reach, clamp(1.55 / sigma, 72.0, 132.0) * dScale);
-  // Strictly non-degenerate orthogonal lateral + upper-back sky-crevice probe:
-  // `crossAxis = cross(up, axis)` lies strictly perpendicular to the `(up, sun)` plane, keeping
-  // `|dot(sideDir, sun)| <= 0.58` (>= 55 deg separation, 104.4 deg at 24 deg sun!) at ALL solar elevations.
-  var sideDir = axis;
-  var sideDist = 0.0;
-  if (doHeroRelief) {
-    sideDir = normalize(crossAxis * 0.62 + up * 0.58 - axis * 0.53);
-    sideDist = clamp(0.78 * lengthM * clamp(kScale * 1.05, 1.0, 2.3), 46.0, 175.0);
-  }
   let t0 = min(reach, 320.0);
   let t1 = min(reach, 2200.0);
+  // Route B 12-feature RPNN drops unused lateral rSide probe while keeping exact 2-tap direct solar tau (d1, d2).
   let tapCount = select(
     select(1, 2, t0 < reach),
-    select(select(0, 1, doNearSolar), 3, doHeroRelief),
+    select(select(0, 1, doNearSolar), 2, doHeroRelief),
     inCache
   );
   var r0 = 0.0;
   var r1 = 0.0;
-  var rSide = 0.0;
   var farTau = 0.0;
 
   for (var si = 0; si < tapCount; si++) {
@@ -603,12 +590,9 @@ fn lcEvalRpnnContext(
       if (si == 0) {
         probeVec = sun * (d1 * 0.72);
         sFoot = max(foot, 3.5);
-      } else if (si == 1) {
+      } else {
         probeVec = sun * (0.5 * (d1 + d2));
         sFoot = max(foot, 7.5);
-      } else {
-        probeVec = sideDir * sideDist;
-        sFoot = max(foot, 4.0);
       }
     } else {
       probeVec = sun * (first * 0.6666667);
@@ -620,7 +604,7 @@ fn lcEvalRpnnContext(
       if (!inCache) {
         farTau = sigma * t0 * (0.25 * rho + 0.75 * rTap);
       }
-    } else if (si == 1) {
+    } else {
       if (inCache) {
         r1 = rTap;
       } else {
@@ -632,8 +616,6 @@ fn lcEvalRpnnContext(
           farTau += sigma * min(reach - t1, 9000.0) * (0.44 * max(ensembleRho, farFloor));
         }
       }
-    } else {
-      rSide = rTap;
     }
   }
   var outerFarTau = farTau;
@@ -675,19 +657,6 @@ fn lcEvalRpnnContext(
         }
       }
       r0 = rNear;
-      let sideDetailCut = select(select(mix(2.8, 5.8, camAboveHeroW), 18.0, camInsideDeckHero), 16.0, lcTier == 2u);
-      if (rSide > 0.0005 && foot < sideDetailCut && (camInsideDeckHero || trans > 0.56) && lc.cloudWeather.w > 0.001) {
-        let sideDetailLo = sideDetailCut * select(select(0.45, 0.66, camInsideDeckHero), 0.68, lcTier == 2u);
-        let rSideTransGate = select(smoothstep(0.56, 0.74, trans), 1.0, camInsideDeckHero);
-        let sideW = lc.cloudWeather.w * smoothstep(0.0005, 0.055, rSide) * rSideTransGate
-                  * (1.0 - smoothstep(sideDetailLo, sideDetailCut, foot)) * max(1.0 - smoothstep(0.76, 0.99, rSide), inDeckHeroW * 0.78);
-        if (sideW > 0.0) {
-          rSide = lcHeroDetailCarve(
-            p + sideDir * sideDist, rSide, sideW, flow, shearDir, shearGateSun, detailLod,
-            0.36, 0.110, 0.090, 1.42
-          );
-        }
-      }
       let firstTau = sigma * d1 * (0.28 * rho + 0.72 * rNear);
       let seg2Tau = sigma * max(0.0, d2 - d1) * (0.35 * rNear + 0.65 * r1);
       var tail = 0.0;
@@ -798,9 +767,6 @@ fn lcEvalRpnnContext(
 
   let cachedSolarSum = max(0.0, field.solar.x + field.solar.y + field.solar.z);
   let localSunDelta = sigma * (d1 * (r0 - rho) + 0.38 * max(0.0, d2 - d1) * (r1 - rho)) * heroW;
-  let localSideDelta = sigma * sideDist * (rSide - rho) * heroW;
-  let solarGradDelta = sigma * max(0.0, d2 - d1) * (r1 - r0) * heroW;
-  let footOptical = max(0.0, foot * lc.cloudGeom.z * sigma * 4.0);
 
   let rpnnF0 = vec4f(
     clamp(log2(1.0 + max(0.0, tau)) * (2.0 / 7.0) - 1.0, -1.0, 1.0),
@@ -816,18 +782,12 @@ fn lcEvalRpnnContext(
   );
   let rpnnF2 = vec4f(
     clamp(localSunDelta * 0.45, -1.0, 1.0),
-    clamp(localSideDelta * 0.85, -1.0, 1.0),
     clamp((field.medium.z + 0.65 * subVoxelRho) * 2.0 - 1.0, -1.0, 1.0),
-    clamp((albMs - 0.58) * (2.0 / (0.995 - 0.58)) - 1.0, -1.0, 1.0)
-  );
-  let rpnnF3 = vec4f(
-    clamp(hCol * 2.0 - 1.0, -1.0, 1.0),
-    clamp((rho - field.medium.a) * 1.4, -1.0, 1.0),
-    clamp(solarGradDelta * 1.25, -1.0, 1.0),
-    clamp(log2(1.0 + footOptical) * 0.5 - 1.0, -1.0, 1.0)
+    clamp((albMs - 0.58) * (2.0 / (0.995 - 0.58)) - 1.0, -1.0, 1.0),
+    clamp(hCol * 2.0 - 1.0, -1.0, 1.0)
   );
   return LcRpnnContext(
-    rpnnF0, rpnnF1, rpnnF2, rpnnF3,
+    rpnnF0, rpnnF1, rpnnF2,
     tau, path.y, field, w, alt, h, up, mu, rainW, sunnyBrightW
   );
 }
@@ -894,23 +854,34 @@ fn lcRadianceFast(
 
   let fold = (1.0 - beamT) * exp(-0.55 * tau) * (1.0 - smoothstep(0.48, 0.95, dot(view, sun)));
 
-  // Exact altitude- and curvature-dependent transmittance & sky irradiance LUTs (tiny 2D LUTs in L1 cache).
+  // Pre-sampled per-frame deck atmosphere biquadratic LUT (0 arrays / 0 dynamic indexing / 0 sqrt / 0 exp / 0 tex).
   let isDaySun = lc.sunDirLux.w > 0.0;
-  let flux = select(lc.moonColor.rgb * vec3f(0.88, 0.95, 1.12) * lc.moonDirLux.w, lc.sunColor.rgb * lc.sunDirLux.w, isDaySun);
-  let camSunMu = dot(lc.localUp.xyz, sun);
+  let camSunMu = lcDeckAtmo.beamMid0.w;
   let fwdSunAlign = max(0.0, dot(-view, sun));
   let horizonTwiPathCalm = select(
     1.0,
     1.0 - smoothstep(28000.0, 64000.0, distM) * (1.0 - smoothstep(-0.025, 0.032, camSunMu)) * mix(0.94, 0.72, smoothstep(0.45, 0.90, fwdSunAlign)),
     isDaySun
   );
-  let beam = lcSampleTransmittance(alt * 0.001, mu) * flux * horizonTwiPathCalm;
-  let skyFlux = lcSampleSkyIrradiance(alt * 0.001, mu) * flux;
+  let wBot = (1.0 - h) * (1.0 - 2.0 * h);
+  let wMid = 4.0 * h * (1.0 - h);
+  let wTop = h * (2.0 * h - 1.0);
+  let parcelHoriz = lcDeckAtmo.beamBot0.w * wBot + lcDeckAtmo.beamBot1.w * wMid + lcDeckAtmo.beamBot2.w * wTop;
+  let limbVis = smoothstep(parcelHoriz - 0.0038, parcelHoriz + 0.0055, mu);
+  let dmBot = clamp(mu - lcDeckAtmo.beamMid1.w, -0.036, 0.036);
+  let dmMid = clamp(mu - lcDeckAtmo.beamMid2.w, -0.036, 0.036);
+  let dmTop = clamp(mu - lcDeckAtmo.beamTop0.w, -0.036, 0.036);
+  let dmSky = clamp(mu - lcDeckAtmo.beamTop1.w, -0.036, 0.036);
+  let bBot = max(vec3f(0.0), lcDeckAtmo.beamBot0.rgb + dmBot * (lcDeckAtmo.beamBot1.rgb + dmBot * lcDeckAtmo.beamBot2.rgb));
+  let bMid = max(vec3f(0.0), lcDeckAtmo.beamMid0.rgb + dmMid * (lcDeckAtmo.beamMid1.rgb + dmMid * lcDeckAtmo.beamMid2.rgb));
+  let bTop = max(vec3f(0.0), lcDeckAtmo.beamTop0.rgb + dmTop * (lcDeckAtmo.beamTop1.rgb + dmTop * lcDeckAtmo.beamTop2.rgb));
+  let beam = max(vec3f(0.0), bBot * wBot + bMid * wMid + bTop * wTop) * (limbVis * horizonTwiPathCalm);
+  let skyFlux = max(
+    vec3f(0.0),
+    mix(lcDeckAtmo.skyBot0.rgb, lcDeckAtmo.skyTop0.rgb, h) + dmSky * mix(lcDeckAtmo.skyBot1.rgb, lcDeckAtmo.skyTop1.rgb, h)
+  );
 
   // Curved-Earth per-parcel geometric horizon shadow & grazing twilight guard.
-  let rBotKm = lc.planet.x * 0.001;
-  let altKm = max(0.0, alt * 0.001);
-  let parcelHoriz = -sqrt(max(0.0, altKm * (2.0 * rBotKm + altKm))) / (rBotKm + altKm);
   let parcelSunVis = smoothstep(parcelHoriz + 0.004, parcelHoriz + 0.036, mu);
   let twilightGate = smoothstep(-0.016, 0.018, camSunMu);
   let fwdSunKeep = 1.0 - smoothstep(0.35, 0.82, fwdSunAlign);
@@ -932,9 +903,8 @@ fn lcRadianceFast(
   let direct = effPhaseX * directBeamT * (1.0 - 0.12 * fold) * twiDirectKill;
   let lowSun = 1.0 - smoothstep(0.10, 0.44, mu);
 
-  // 4. Pure 128-Bounce Unbiased Ratio-Tracking INT8 RPNN v2 (`16 -> 16 -> 16 -> 3`, WebGPU Core `dot4I8Packed`,
-  //    shared single-source features + energy-conserving structured sky+ground escape head `0 <= eSky + eGnd <= 1`):
-  let rpnnMs = lcEvalCloudRpnn(ctx.f0, ctx.f1, ctx.f2, ctx.f3);
+  // 4. Route B: Compact 12 -> 8 -> 8 -> 3 FP32 mat4x4f + H-GELU 128-bounce MC RPNN:
+  let rpnnMs = lcEvalCloudRpnn(ctx.f0, ctx.f1, ctx.f2);
 
   // Restrict stylized backlit golden-lining rim strictly to genuine low/golden-hour sun (`mu < 0.34`,
   // < 20 deg sun elevation) so daytime / 24-deg aerial cloud tops (`15_highalt`, `28_sunny`) never
@@ -985,7 +955,8 @@ fn lcRadianceFast(
     sky = mix(sky, vec3f(skyL) * harmCol, twiDomeW * 0.82);
     let twiTint = mix(vec3f(0.22, 0.44, 0.96), vec3f(0.90, 0.60, 0.38), lowBellyWarm * 0.75);
     let twiHeight = 0.50 + 0.50 * smoothstep(0.10, 0.78, h);
-    sky += flux * twiTint * (0.0036 * twiDomeW * twiHeight * (0.38 + 0.62 * rpnnMs.y));
+    let twiFlux = lc.sunColor.rgb * lc.sunDirLux.w;
+    sky += twiFlux * twiTint * (0.0036 * twiDomeW * twiHeight * (0.38 + 0.62 * rpnnMs.y));
   }
 
   // Pure RPNN lower-hemisphere ground/ocean diffuse bounce escape (`rpnnMs.z`):
@@ -995,7 +966,7 @@ fn lcRadianceFast(
   let groundT = exp(-shade);
   let groundTail = lcBoundaryTail(vec2f(shade), vec2f(groundT)).x;
   let bounceNightScale = select(0.35, 1.0, isDaySun);
-  let groundAir = exp(-lcAtmExtinction(lcAtmDensity(alt * 0.0005)) * (alt * 0.001));
+  let groundAir = mix(lcDeckAtmo.groundAirBot.rgb, lcDeckAtmo.groundAirTop.rgb, h);
   let groundFlux = (skyFlux * 0.92 + beam * (max(mu, 0.0) * (groundT + groundTail) * 0.90)) * mix(vec3f(1.0), groundAir, 0.65);
   let effGroundAlbedo = max(lc.groundAlbedo.rgb, vec3f(0.115, 0.140, 0.172) * sunnyBrightW);
   let bounce = effGroundAlbedo * groundFlux * (rpnnMs.z * lc.moonColor.w * MZ_INV_PI * bounceNightScale * (1.0 - 0.42 * rainW));

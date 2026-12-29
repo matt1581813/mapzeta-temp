@@ -64,6 +64,7 @@ import cloudSceneMarchRuntimeCode from './shaders/cloudSceneMarchRuntime.wgsl';
 import cloudSceneMarchReferenceCode from './shaders/cloudSceneMarchReference.wgsl';
 import cloudTileClassifyTemplate from './shaders/cloudTileClassify.wgsl';
 import cloudSilhouetteOverrideTemplate from './shaders/cloudSilhouetteOverride.wgsl';
+import cloudDeckAtmoPrepassCode from './shaders/cloudDeckAtmoPrepass.wgsl';
 
 export interface CloudMarchTargets {
   readonly colorView: GPUTextureView;
@@ -91,6 +92,7 @@ export interface CloudScenePassOptions {
 }
 
 const INDIRECT_ARGS_BYTES = 24;
+const DECK_ATMO_LUT_BYTES = 15 * 16;
 const INDIRECT_RESET_DATA = new Uint32Array([0, 1, 1, 0, 1, 1]);
 
 const FRAGMENT_MARCH_ENTRYPOINT = `
@@ -175,6 +177,12 @@ export class CloudScenePass {
 
   private _cloudUniformBuf: GPUBuffer | undefined;
   private _sceneUniformBuf: GPUBuffer | undefined;
+  private _deckAtmoBuf: GPUBuffer | undefined;
+  private _deckAtmoModule: ShaderModuleHandle | undefined;
+  private _deckAtmoPipe: PipelineHandle<GPUComputePipeline> | undefined;
+  private _deckAtmoUniformGroup: BindGroupRecord | undefined;
+  private _deckAtmoTexGroup: BindGroupRecord | undefined;
+  private _deckAtmoOutGroup: BindGroupRecord | undefined;
   private _fieldCache: ManagedCloudFieldCache | undefined;
 
   private _sharedLayout: BindGroupLayoutRecord | undefined;
@@ -562,6 +570,26 @@ export class CloudScenePass {
     // 1. Two-cascade volumetric cloud field & multiple-scattering cache (±6.5 km & ±42 km)
     this.encodeFieldUpdate(encoder, timestamps?.field);
 
+    // 1b. Per-frame 1-thread deck atmosphere biquadratic LUT prepass (runtime tiers only; <0.002 ms)
+    if (
+      this._shaderTier !== 0 &&
+      this._deckAtmoPipe !== undefined &&
+      this._deckAtmoUniformGroup !== undefined &&
+      this._deckAtmoTexGroup !== undefined &&
+      this._deckAtmoOutGroup !== undefined
+    ) {
+      const atmoPrePass = encoder.beginComputePass({ label: 'MapZeta cloud deck atmo LUT' });
+      try {
+        atmoPrePass.setPipeline(this._deckAtmoPipe.pipeline!);
+        atmoPrePass.setBindGroup(0, this._deckAtmoUniformGroup.bindGroup!);
+        atmoPrePass.setBindGroup(1, this._deckAtmoTexGroup.bindGroup!);
+        atmoPrePass.setBindGroup(2, this._deckAtmoOutGroup.bindGroup!);
+        atmoPrePass.dispatchWorkgroups(1, 1, 1);
+      } finally {
+        atmoPrePass.end();
+      }
+    }
+
     const aerialIdx = atmoFrame.output.aerial.texture === this._aerialIdentities![0] ? 0 : 1;
     const atmoGroup = this._atmoSceneGroups![aerialIdx]!;
     const materialGroup = this._materialGroups![this._fieldCache!.activeFrontIndex]!;
@@ -755,6 +783,9 @@ export class CloudScenePass {
       }
     };
     releaseGroup(this._sharedGroup);
+    releaseGroup(this._deckAtmoUniformGroup);
+    releaseGroup(this._deckAtmoTexGroup);
+    releaseGroup(this._deckAtmoOutGroup);
     if (this._materialGroups !== undefined) {
       releaseGroup(this._materialGroups[0]);
       if (this._materialGroups[1] !== this._materialGroups[0]) {
@@ -775,6 +806,9 @@ export class CloudScenePass {
     releaseGroup(this._diagMarchQ1OutGroup);
     releaseGroup(this._diagMarchQ2OutGroup);
     this._sharedGroup = undefined;
+    this._deckAtmoUniformGroup = undefined;
+    this._deckAtmoTexGroup = undefined;
+    this._deckAtmoOutGroup = undefined;
     this._materialGroups = undefined;
     this._atmoSceneGroups = undefined;
     this._classifyReadGroups = undefined;
@@ -805,6 +839,8 @@ export class CloudScenePass {
 
     this._overridePipe = releasePipe(this._overridePipe);
     this._overrideFragModule = releaseMod(this._overrideFragModule);
+    this._deckAtmoPipe = releasePipe(this._deckAtmoPipe);
+    this._deckAtmoModule = releaseMod(this._deckAtmoModule);
     this._diagMarchPipe = releasePipe(this._diagMarchPipe);
     this._diagFragModule = releaseMod(this._diagFragModule);
     this._diagClassifyPipe = releasePipe(this._diagClassifyPipe);
@@ -829,6 +865,7 @@ export class CloudScenePass {
       for (const buf of [
         this._cloudUniformBuf,
         this._sceneUniformBuf,
+        this._deckAtmoBuf,
         this._indirectInitBuf,
         this._indirectBuf,
         this._queue1TilesBuf,
@@ -842,6 +879,7 @@ export class CloudScenePass {
     }
     this._cloudUniformBuf = undefined;
     this._sceneUniformBuf = undefined;
+    this._deckAtmoBuf = undefined;
     this._indirectInitBuf = undefined;
     this._indirectBuf = undefined;
     this._queue1TilesBuf = undefined;
@@ -863,6 +901,11 @@ export class CloudScenePass {
       label: 'MapZeta cloud scene depth uniforms',
       size: CLOUD_SCENE_UNIFORM_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this._deckAtmoBuf = b.createBufferResource({
+      label: 'MapZeta cloud deck atmosphere LUT',
+      size: DECK_ATMO_LUT_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.STORAGE,
     });
 
     const fieldPrefix = scatteringUtilsCode + '\n' + cloudSceneCommonCode + '\n' + cloudFieldCoreCode;
@@ -927,6 +970,11 @@ export class CloudScenePass {
             binding: 3,
             visibility: CF,
             buffer: { type: 'uniform', minBindingSize: CLOUD_SCENE_UNIFORM_BYTES },
+          },
+          {
+            binding: 4,
+            visibility: CF,
+            buffer: { type: 'uniform', minBindingSize: DECK_ATMO_LUT_BYTES },
           },
         ],
       }),
@@ -1287,6 +1335,7 @@ export class CloudScenePass {
           { binding: 1, resource: b.resources.get(res.repeatSampler) },
           { binding: 2, resource: b.resources.get(res.clampSampler) },
           { binding: 3, resource: b.resources.get(this._sceneUniformBuf) },
+          { binding: 4, resource: b.resources.get(this._deckAtmoBuf) },
         ],
       }),
       makeMaterialGroup(gen0),
@@ -1304,6 +1353,64 @@ export class CloudScenePass {
     this._materialGroups = [mat0, mat1 ?? mat0];
     this._atmoSceneGroups = [atmoGroup0, atmoGroup1];
     this._overrideGroup = overrideGroup;
+
+    if (this._shaderTier !== 0) {
+      const [daU0Layout, daTexLayout, daOutLayout, daSrc] = await Promise.all([
+        b.bindGroupLayouts.getOrCreate({
+          entries: [
+            { binding: 0, visibility: CS, buffer: { type: 'uniform', minBindingSize: CLOUD_UNIFORM_BYTES } },
+            { binding: 2, visibility: CS, sampler: { type: 'filtering' } },
+          ],
+        }),
+        b.bindGroupLayouts.getOrCreate({
+          entries: [
+            { binding: 0, visibility: CS, texture: { sampleType: 'float', viewDimension: '2d' } },
+            { binding: 1, visibility: CS, texture: { sampleType: 'float', viewDimension: '2d' } },
+          ],
+        }),
+        b.bindGroupLayouts.getOrCreate({
+          entries: [{ binding: 0, visibility: CS, buffer: { type: 'storage', minBindingSize: DECK_ATMO_LUT_BYTES } }],
+        }),
+        createShaderSource({
+          id: 'mapzeta/clouds/deckAtmoPrepass',
+          stage: 'compute',
+          code: scatteringUtilsCode + '\n' + cloudSceneCommonCode + '\n' + cloudDeckAtmoPrepassCode,
+          entryPoints: ['lcBuildDeckAtmoLutMain'],
+        }),
+      ]);
+      const daMod = await b.shaderCompiler.acquireModule({ source: daSrc });
+      this._deckAtmoModule = daMod;
+      signal.throwIfAborted();
+      const daPL = await b.pipelineLayouts.getOrCreate([daU0Layout, daTexLayout, daOutLayout, emptyLayout]);
+      const [daPipe, daU0, daTex, daOut] = await Promise.all([
+        b.pipelineCompiler.acquireCompute({
+          layout: daPL,
+          compute: { module: daMod, entryPoint: 'lcBuildDeckAtmoLutMain' },
+        }),
+        b.bindGroups.getOrCreate({
+          layout: daU0Layout,
+          bindings: [
+            { binding: 0, resource: b.resources.get(this._cloudUniformBuf) },
+            { binding: 2, resource: b.resources.get(res.clampSampler) },
+          ],
+        }),
+        b.bindGroups.getOrCreate({
+          layout: daTexLayout,
+          bindings: [
+            { binding: 0, resource: b.resources.get(this._generation.transmittanceView) },
+            { binding: 1, resource: b.resources.get(this._generation.skyIrradianceView) },
+          ],
+        }),
+        b.bindGroups.getOrCreate({
+          layout: daOutLayout,
+          bindings: [{ binding: 0, resource: b.resources.get(this._deckAtmoBuf) }],
+        }),
+      ]);
+      this._deckAtmoPipe = daPipe;
+      this._deckAtmoUniformGroup = daU0;
+      this._deckAtmoTexGroup = daTex;
+      this._deckAtmoOutGroup = daOut;
+    }
   }
 
   private _fieldConstants(): Record<string, number> {

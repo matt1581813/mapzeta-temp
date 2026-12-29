@@ -50,6 +50,25 @@ struct CloudSceneUniforms {
   fieldMacroOrigin: vec4f,    // xy = frontMacroNearOrigin (256 grid), zw = frontMacroMidOrigin (256 grid)
 };
 
+// Per-frame pre-sampled deck atmosphere biquadratic LUT (0 arrays / 0 dynamic indexing -> pure constant broadcast).
+struct LcDeckAtmoLut {
+  beamBot0: vec4f,     // rgb = beam(h=0, muCBot),       w = horizBot
+  beamBot1: vec4f,     // rgb = dBeam/dMu(h=0),          w = horizMid
+  beamBot2: vec4f,     // rgb = 0.5*d2Beam/dMu2(h=0),    w = horizTop
+  beamMid0: vec4f,     // rgb = beam(h=0.5, muCMid),     w = camSunMu
+  beamMid1: vec4f,     // rgb = dBeam/dMu(h=0.5),        w = muCBot
+  beamMid2: vec4f,     // rgb = 0.5*d2Beam/dMu2(h=0.5),  w = muCMid
+  beamTop0: vec4f,     // rgb = beam(h=1, muCTop),       w = muCTop
+  beamTop1: vec4f,     // rgb = dBeam/dMu(h=1),          w = muCSky
+  beamTop2: vec4f,     // rgb = 0.5*d2Beam/dMu2(h=1),    w = 0
+  skyBot0: vec4f,      // rgb = skyFlux(h=0, muCSky)
+  skyBot1: vec4f,      // rgb = dSkyFlux/dMu(h=0)
+  skyTop0: vec4f,      // rgb = skyFlux(h=1, muCSky)
+  skyTop1: vec4f,      // rgb = dSkyFlux/dMu(h=1)
+  groundAirBot: vec4f, // rgb = groundAir(h=0)
+  groundAirTop: vec4f, // rgb = groundAir(h=1)
+};
+
 @group(0) @binding(0) var<uniform> lc: LocalCloudUniforms;
 @group(0) @binding(1) var lcRepeatLinear: sampler;
 @group(0) @binding(2) var lcClampLinear: sampler;
