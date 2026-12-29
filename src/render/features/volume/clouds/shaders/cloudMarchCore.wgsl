@@ -5,6 +5,8 @@
 @group(0) @binding(4) var<uniform> lcDeckAtmo: LcDeckAtmoLut;
 @group(1) @binding(12) var lcMacroFieldTex: texture_3d<f32>;
 
+override lcNearOnly: u32 = 0u;
+
 // Runtime tiers pack `(O3, O2, O4, 0)` directly into `lcOrders` during `lcScatter`,
 // eliminating the `lcSource` 3D texture fetch and keeping fragment sampled textures <= 16.
 fn lcCachedIrradiance(en: vec2f, h: f32, farGrid: bool) -> LcIrradiance {
@@ -17,9 +19,9 @@ fn lcCachedIrradiance(en: vec2f, h: f32, farGrid: bool) -> LcIrradiance {
 }
 
 // Conservative 3-level hierarchical 3D Max-Mass Pyramid DDA empty-space skipper across Near (+-10.24 km @ 80 m)
-// and Mid (+-36.86 km @ 288 m) cascades (`Mip 3 -> Mip 2 -> Mip 1`).
-// Every Mip-1 cell bounds the exact 4x4x4 trilinear convex hull of Mip-0 signed `(macroMass, condensation)`,
-// with exact curved-Earth convex vertical exit distance so grazing cloud-sea crowns (`04_cloud_top`) never clip.
+// and Mid (+-36.86 km @ 288 m) cascades. Queries L1/L2-resident Mip 3 (64 KiB) -> Mip 2 (512 KiB) -> Mip 1 (4 MiB)
+// hierarchically (avoiding 4 MiB Mip-1 cache thrashing in open sky) with exact conservative `<= -0.172 || <= 0.0002`
+// checks, dual-cascade Near/Mid blend verification, and exact curved-Earth convex vertical exit distance.
 fn lcEmptyRun3D(pStart: vec3f, dir: vec3f, velocity: vec2f, maxLenM: f32) -> f32 {
   if (maxLenM <= 8.0) {
     return 0.0;
@@ -30,6 +32,7 @@ fn lcEmptyRun3D(pStart: vec3f, dir: vec3f, velocity: vec2f, maxLenM: f32) -> f32
   let macroBounds = lcActiveMacroBounds();
   let nearPitch = lcMacroNearPitch();
   let midPitch = lcMacroMidPitch();
+  let maxNearPureR = macroBounds.x - 1800.0;
   let maxPyramidR = macroBounds.y - 3400.0;
   let rCam = lc.planet.x + lc.camForward.w;
   let invDepth = 1.0 / lc.cloudGeom.y;
@@ -44,10 +47,11 @@ fn lcEmptyRun3D(pStart: vec3f, dir: vec3f, velocity: vec2f, maxLenM: f32) -> f32
     }
     let en = lcHorizontal(p) + shift;
     let r = max(abs(en.x), abs(en.y));
-    if (r >= maxPyramidR) {
+    if (lcNearOnly == 0u && r >= maxPyramidR) {
       break;
     }
-    let useMid = r >= macroBounds.x;
+    let useMid = lcNearOnly == 0u && r >= macroBounds.x;
+    let inBlend = lcNearOnly == 0u && !useMid && r >= maxNearPureR;
     let pitch = select(nearPitch, midPitch, useMid);
     let origin = select(nearOrigin, midOrigin, useMid);
     let grid0 = origin + en / pitch;
@@ -60,23 +64,38 @@ fn lcEmptyRun3D(pStart: vec3f, dir: vec3f, velocity: vec2f, maxLenM: f32) -> f32
     var cellScale = 0.0;
     let c3 = vec3i(floor(vec3f(grid0, zf0) * 0.125));
     let v3 = textureLoad(lcMacroFieldTex, vec3i(c3.xy, c3.z + (zBase1 >> 2)), 3).rg;
-    if (v3.x <= -0.172 || v3.y <= 0.0005) {
+    if (v3.x <= -0.172 || v3.y <= 0.0002) {
       cellScale = 8.0;
     } else {
       let c2 = vec3i(floor(vec3f(grid0, zf0) * 0.25));
       let v2 = textureLoad(lcMacroFieldTex, vec3i(c2.xy, c2.z + (zBase1 >> 1)), 2).rg;
-      if (v2.x <= -0.172 || v2.y <= 0.0005) {
+      if (v2.x <= -0.172 || v2.y <= 0.0002) {
         cellScale = 4.0;
       } else {
         let c1 = vec3i(floor(vec3f(grid0, zf0) * 0.5));
         let v1 = textureLoad(lcMacroFieldTex, vec3i(c1.xy, c1.z + zBase1), 1).rg;
-        if (v1.x <= -0.172 || v1.y <= 0.0005) {
+        if (v1.x <= -0.172 || v1.y <= 0.0002) {
           cellScale = 2.0;
         }
       }
     }
     if (cellScale <= 0.0) {
       break;
+    }
+    if (lcNearOnly == 0u && inBlend) {
+      let midGrid0 = midOrigin + en / midPitch;
+      if (any(midGrid0 < vec2f(2.0)) || any(midGrid0 >= vec2f(254.0))) {
+        break;
+      }
+      let c1Near = vec3i(floor(vec3f(grid0, zf0) * 0.5));
+      let v1Near = textureLoad(lcMacroFieldTex, vec3i(c1Near.xy, c1Near.z), 1).rg;
+      let c1Mid = vec3i(floor(vec3f(midGrid0, zf0) * 0.5));
+      let v1Mid = textureLoad(lcMacroFieldTex, vec3i(c1Mid.xy, c1Mid.z + 16), 1).rg;
+      let blendEmpty = (v1Near.r <= -0.172 && v1Mid.r <= -0.172) || (v1Near.g <= 0.0002 && v1Mid.g <= 0.0002);
+      if (!blendEmpty) {
+        break;
+      }
+      cellScale = min(cellScale, 2.0);
     }
 
     let invScale = 1.0 / cellScale;
@@ -86,7 +105,18 @@ fn lcEmptyRun3D(pStart: vec3f, dir: vec3f, velocity: vec2f, maxLenM: f32) -> f32
     let rateXY = velocity / cellPitchXY;
     let edgeXY = select(fract(gScaled), vec2f(1.0) - fract(gScaled), rateXY > vec2f(0.0));
     let exitXYVec = edgeXY / max(abs(rateXY), vec2f(1e-7));
-    let exitXY = min(maxLenM - run, min(exitXYVec.x, exitXYVec.y));
+    var exitXY = min(maxLenM - run, min(exitXYVec.x, exitXYVec.y));
+    if (lcNearOnly == 0u) {
+      if (!useMid && !inBlend) {
+        let bx = select(1e9, (select(-maxNearPureR, maxNearPureR, velocity.x > 0.0) - en.x) / velocity.x, abs(velocity.x) > 1e-7);
+        let by = select(1e9, (select(-maxNearPureR, maxNearPureR, velocity.y > 0.0) - en.y) / velocity.y, abs(velocity.y) > 1e-7);
+        exitXY = min(exitXY, max(0.0, min(bx, by)));
+      } else if (useMid) {
+        let bx = select(1e9, (select(-maxPyramidR, maxPyramidR, velocity.x > 0.0) - en.x) / velocity.x, abs(velocity.x) > 1e-7);
+        let by = select(1e9, (select(-maxPyramidR, maxPyramidR, velocity.y > 0.0) - en.y) / velocity.y, abs(velocity.y) > 1e-7);
+        exitXY = min(exitXY, max(0.0, min(bx, by)));
+      }
+    }
 
     let slope = dot(lc.localUp.xyz, dir) + dot(p, dir) / rCam;
     let zScaled = zf0 * invScale;
@@ -110,6 +140,89 @@ fn lcEmptyRun3D(pStart: vec3f, dir: vec3f, velocity: vec2f, maxLenM: f32) -> f32
     }
   }
   return run;
+}
+
+fn lcMaskCellEmpty(p: vec3i, kLo: vec3i, kHi: vec3i, zBase1: i32) -> bool {
+  let base = p << vec3u(1u);
+  let sMin = kLo - base;
+  let sMax = kHi - base;
+  let cx = select(select(0x55u, 0xAAu, sMin.x == 1), 0xFFu, sMin.x != sMax.x);
+  let cy = select(select(0x33u, 0xCCu, sMin.y == 1), 0xFFu, sMin.y != sMax.y);
+  let cz = select(select(0x0Fu, 0xF0u, sMin.z == 1), 0xFFu, sMin.z != sMax.z);
+  let covered = cx & cy & cz;
+  let bits = u32(textureLoad(lcMacroFieldTex, vec3i(p.xy, p.z + zBase1), 1).a + 0.5);
+  return (bits & covered) == covered;
+}
+
+// Mathematically conservative whole-group empty-air proof over `[t0, t1]` using Mip-1 `.a` 8-bit
+// trilinear cell masks (1-cell or 1-axis 2-cell straddle, zero thin-cloud leakage, safe for in-cloud `<180 m`).
+fn lcGroupEmptyProven3D(
+  t0: f32,
+  t1: f32,
+  dirUp: f32,
+  velocity: vec2f,
+  rCam: f32,
+  rCamSq: f32,
+  twoRCamDirUp: f32,
+  invLayerDepth: f32
+) -> bool {
+  let y0 = t0 * (t0 + twoRCamDirUp);
+  let y1 = t1 * (t1 + twoRCamDirUp);
+  let sStar = clamp(-rCam * dirUp, t0, t1);
+  let yMin = sStar * (sStar + twoRCamDirUp);
+  let yMax = max(y0, y1);
+  let altMin = lc.camForward.w + yMin / (sqrt(max(0.0, rCamSq + yMin)) + rCam);
+  let altMax = lc.camForward.w + yMax / (sqrt(max(0.0, rCamSq + yMax)) + rCam);
+  let hMin = (altMin - lc.cloudGeom.x) * invLayerDepth;
+  let hMax = (altMax - lc.cloudGeom.x) * invLayerDepth;
+  if (hMax <= 0.0 || hMin >= 1.0) {
+    return true;
+  }
+
+  let shift = lcActiveFieldShift();
+  let en0 = shift + velocity * t0;
+  let en1 = shift + velocity * t1;
+  let enMin = min(en0, en1);
+  let enMax = max(en0, en1);
+  var pureMid = false;
+  if (lcNearOnly == 0u) {
+    let rMax = max(max(abs(enMin.x), abs(enMax.x)), max(abs(enMin.y), abs(enMax.y)));
+    let mb = lcActiveMacroBounds();
+    let pureNear = rMax < mb.x - 1800.0;
+    pureMid = !pureNear && rMax < mb.y - 3400.0
+      && (enMin.x >= mb.x || enMax.x <= -mb.x || enMin.y >= mb.x || enMax.y <= -mb.x);
+    if (!pureNear && !pureMid) {
+      return false;
+    }
+  }
+
+  let pitch = select(lcMacroNearPitch(), lcMacroMidPitch(), pureMid);
+  let origin = select(lcActiveMacroNearOrigin(), lcActiveMacroMidOrigin(), pureMid);
+  let gMin = origin + enMin / pitch;
+  let gMax = origin + enMax / pitch;
+  if (any(gMin < vec2f(1.0)) || any(gMax >= vec2f(255.0))) {
+    return false;
+  }
+  let zMin = clamp(hMin * 32.0, 0.5, 31.5);
+  let zMax = clamp(hMax * 32.0, 0.5, 31.5);
+  let kMin = vec3i(floor(vec3f(gMin, zMin) - vec3f(0.5)));
+  let kMax = vec3i(floor(vec3f(gMax, zMax) - vec3f(0.5)));
+  let pMin = kMin >> vec3u(1u);
+  let pMax = kMax >> vec3u(1u);
+  let zBase1 = select(0, 16, pureMid);
+  let diff = (pMax.x - pMin.x) + (pMax.y - pMin.y) + (pMax.z - pMin.z);
+  if (diff == 0) {
+    return lcMaskCellEmpty(pMin, kMin, kMax, zBase1);
+  }
+  if (diff == 1) {
+    let hi0 = min(kMax, (pMin << vec3u(1u)) + vec3i(1));
+    if (!lcMaskCellEmpty(pMin, kMin, hi0, zBase1)) {
+      return false;
+    }
+    let lo1 = max(kMin, pMax << vec3u(1u));
+    return lcMaskCellEmpty(pMax, lo1, kMax, zBase1);
+  }
+  return false;
 }
 
 fn lcSampleMacroVoxel3D(enShifted: vec2f, h: f32, nearW: f32) -> vec4f {
@@ -151,20 +264,27 @@ fn lcEvalMacroFieldFast(
     return outEmpty;
   }
   let en = lcHorizontal(relPos) + lcActiveFieldShift();
-  let r = max(abs(en.x), abs(en.y));
-  let mb = lcActiveMacroBounds();
-  let outerW = 1.0 - smoothstep(mb.y - 3400.0, mb.y, r);
-  if (outerW <= 0.0) {
-    return lcEvalMacroFieldMarch(pRef, h, footRef, massCutoff, needCondensation);
-  }
-  let nearW = 1.0 - smoothstep(mb.x - 1800.0, mb.x, r);
-  var vox = lcSampleMacroVoxel3D(en, h, nearW);
-  if (outerW < 1.0) {
-    let proc = lcEvalMacroFieldMarch(pRef, h, footRef, massCutoff, true);
-    let procHCol = select(h, proc.hCol, proc.valid);
-    let procHard = clamp(0.48 * proc.convection + 0.24 * proc.heroSeed + 0.16 * proc.cloudType, 0.0, 1.0) - 0.60 * proc.calmSheet;
-    let procVox = vec4f(proc.mass, select(0.0, proc.condensation, proc.valid), procHCol, procHard);
-    vox = mix(procVox, vox, outerW);
+  var vox: vec4f;
+  if (lcNearOnly == 1u) {
+    let uvNear = (lcActiveMacroNearOrigin() + en / lcMacroNearPitch()) * (1.0 / 256.0);
+    let zLocal = clamp(h * 32.0, 0.5, 31.5);
+    vox = textureSampleLevel(lcMacroFieldTex, lcClampLinear, vec3f(uvNear, zLocal * (1.0 / 64.0)), 0.0);
+  } else {
+    let r = max(abs(en.x), abs(en.y));
+    let mb = lcActiveMacroBounds();
+    let outerW = 1.0 - smoothstep(mb.y - 3400.0, mb.y, r);
+    if (outerW <= 0.0) {
+      return lcEvalMacroFieldMarch(pRef, h, footRef, massCutoff, needCondensation);
+    }
+    let nearW = 1.0 - smoothstep(mb.x - 1800.0, mb.x, r);
+    vox = lcSampleMacroVoxel3D(en, h, nearW);
+    if (outerW < 1.0) {
+      let proc = lcEvalMacroFieldMarch(pRef, h, footRef, massCutoff, true);
+      let procHCol = select(h, proc.hCol, proc.valid);
+      let procHard = clamp(0.48 * proc.convection + 0.24 * proc.heroSeed + 0.16 * proc.cloudType, 0.0, 1.0) - 0.60 * proc.calmSheet;
+      let procVox = vec4f(proc.mass, select(0.0, proc.condensation, proc.valid), procHCol, procHard);
+      vox = mix(procVox, vox, outerW);
+    }
   }
   var out: LcMacroField;
   if (vox.r <= massCutoff || vox.g <= 0.0002) {
@@ -176,12 +296,46 @@ fn lcEvalMacroFieldFast(
   if (!needCondensation) {
     return out;
   }
+  if (vox.b >= 1.0) {
+    out.valid = false;
+    return out;
+  }
   var cond = clamp(vox.g, 0.0, 1.0);
+  let overcastW = lc.organization.w * lc.organization.w;
+  let thermo = vox.a;
+  let calmSheet = clamp((0.28 - thermo) * 1.15, 0.0, 1.0) * overcastW;
+  let hardBase = clamp(thermo + 0.60 * calmSheet, 0.0, 1.0);
+  let hCol = clamp(vox.b, 0.0, 1.0);
+  let camInsideDeckMacro = lc.camForward.w > lc.cloudGeom.x + 25.0 && lc.camForward.w < lc.cloudGeom.x + lc.cloudGeom.y - 25.0;
+  // Zero-loss outer-halo early-out BEFORE `bud238`, full `LcMacroField` assembly, and `lcCarveDensityFast`:
+  // when `rain == 0`, `vox.r <= -0.008`, and neither `farSculptW` nor `puffCore` can lift `baseMass`,
+  // all mid/fold/small carve terms are strictly `<= 0` (only close 54 m wisp can add `<= 0.015`).
+  // Using `condMin = max(0.0, cond - 0.023)` (conservative lower bound over `bud238`) proves `rho == 0`
+  // while preserving `out.mass = vox.r >= -0.195` so `lcTraceCloudDensity` keeps `anyNearSurface = true`.
+  let haloBaseSafe = (footRef <= 14.0 && (vox.r <= -0.03 || hCol <= 0.18 || hCol >= 0.94 || cond <= 0.085))
+                  || (footRef <= 26.0 && vox.r <= -0.075);
+  if (lc.cloudWeather.y <= 0.05 && vox.r <= -0.008 && haloBaseSafe) {
+    let tower0 = smoothstep(0.06, 0.46, hCol) * (1.0 - calmSheet);
+    let hard0 = saturate(hardBase + 0.42 * tower0 - 0.48 * calmSheet);
+    let deck0 = overcastW * smoothstep(0.32, 0.61, hCol);
+    let condMin = max(0.0, cond - 0.023);
+    let spreadMax0 =
+      0.062 * deck0 +
+      0.042 * (1.0 - smoothstep(0.5, 4.2, footRef)) +
+      0.056 * (1.0 - smoothstep(0.12, 0.76, condMin)) * (1.0 - smoothstep(1.2, 6.8, footRef)) +
+      mix(0.016, 0.044, smoothstep(14.0, 34.0, footRef)) * smoothstep(3.0, 42.0, footRef) +
+      0.009 * (1.0 - smoothstep(0.32, 0.58, lc.cloudWeather.x)) * (1.0 - smoothstep(4.0, 22.0, footRef));
+    let bodyLoMin0 = mix(-0.046, -0.014, hard0) - spreadMax0;
+    let wispPos0 = select(0.0, 0.015, lcTier == 1u && footRef < select(1.85, 10.2, camInsideDeckMacro));
+    if (vox.r + wispPos0 <= bodyLoMin0) {
+      out.valid = false;
+      return out;
+    }
+  }
   let advected = pRef + lc.cloudFlow.xyz + LC_FIELD_BIAS;
   // Continuous 3D world-space 238 m (~583 m world) basal scud refinement at close range (`footRef < 2.85`
   // exterior, `footRef < 8.8` in-cloud). Hoists `bud.rb` lazily once per compact multi-step group (`groupCache.w`)
   // while keeping exact per-step `budW` fades across `cond` and `footRef`.
-  let camInsideDeckMacro = lc.camForward.w > lc.cloudGeom.x + 25.0 && lc.camForward.w < lc.cloudGeom.x + lc.cloudGeom.y - 25.0;
   let budFootHi = select(2.85, 8.8, camInsideDeckMacro);
   if (lcTier == 1u && (needBillow || camInsideDeckMacro) && footRef < budFootHi && (camInsideDeckMacro || vox.r > -0.155) && cond > 0.002 && cond < 0.94 && lc.cloudWeather.w > 0.001) {
     let budW = (1.0 - smoothstep(select(1.35, 5.0, camInsideDeckMacro), budFootHi, footRef))
@@ -210,11 +364,6 @@ fn lcEvalMacroFieldFast(
     out.mass = -0.20;
     return out;
   }
-  let overcastW = lc.organization.w * lc.organization.w;
-  let thermo = vox.a;
-  let calmSheet = clamp((0.28 - thermo) * 1.15, 0.0, 1.0) * overcastW;
-  let hardBase = clamp(thermo + 0.60 * calmSheet, 0.0, 1.0);
-  let hCol = clamp(vox.b, 0.0, 1.0);
   let lodBillow = clamp(log2(max(1.0, footRef)) - 3.420066, 0.0, 5.0);
 
   out.condensation = cond;
@@ -363,9 +512,7 @@ fn lcCarveDensityFast(
   let bodyLoMin = loBase - spreadMax;
   let bodyHiMax = hiBase + spreadMax;
   let wispFootMax = select(1.85, 10.2, camInsideDeck);
-  // Exact zero-loss outer-halo early-out: when `rain == 0` and `baseMass <= -0.008`, all mid/fold/small
-  // carve terms are strictly `<= 0` (only close 54 m wisp can add `<= 0.015`); if `baseMass` is already
-  // below `bodyLoMin`, `lcBody` is guaranteed `0.0`, skipping billow/curl/mid/small/wisp completely!
+  // Exact zero-loss outer-halo early-out (covers distant `foot > 14 m` where `farSculptW` ran):
   if (lc.cloudWeather.y <= 0.05 && baseMass <= -0.008) {
     let wispPosMargin = select(0.0, 0.015, lcTier == 1u && foot < wispFootMax);
     if (baseMass + wispPosMargin <= bodyLoMin) {

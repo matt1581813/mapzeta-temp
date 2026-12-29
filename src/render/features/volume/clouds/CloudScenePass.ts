@@ -93,10 +93,10 @@ export interface CloudScenePassOptions {
   readonly signal: AbortSignal;
 }
 
-const INDIRECT_ARGS_BYTES = 36;
+const INDIRECT_ARGS_BYTES = 60;
 const LIGHT_CTRL_BYTES = 24;
 const DECK_ATMO_LUT_BYTES = 15 * 16;
-const INDIRECT_RESET_DATA = new Uint32Array([0, 1, 1, 0, 1, 1, 0, 1, 1]);
+const INDIRECT_RESET_DATA = new Uint32Array([0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1]);
 
 const LIGHT_CTRL_DISPATCH_CODE = `
 struct LcLightCtrl {
@@ -249,6 +249,8 @@ export class CloudScenePass {
   private _marchQ1Pipe: PipelineHandle<GPUComputePipeline> | undefined;
   private _densityQ1APipe: PipelineHandle<GPUComputePipeline> | undefined;
   private _densityQ1BPipe: PipelineHandle<GPUComputePipeline> | undefined;
+  private _densityQ1ANearPipe: PipelineHandle<GPUComputePipeline> | undefined;
+  private _densityQ1BNearPipe: PipelineHandle<GPUComputePipeline> | undefined;
   private _lightResetPipe: PipelineHandle<GPUComputePipeline> | undefined;
   private _lightFinalizePipe: PipelineHandle<GPUComputePipeline> | undefined;
   private _lightQ1Pipe: PipelineHandle<GPUComputePipeline> | undefined;
@@ -701,6 +703,10 @@ export class CloudScenePass {
           marchPass.setBindGroup(2, atmoGroup.bindGroup!, [atmoFrame.uniform.offset]);
           marchPass.setBindGroup(3, this._densityQ1OutGroup!.bindGroup!);
           marchPass.dispatchWorkgroupsIndirect(this._indirectBuf!, 0);
+          if (this._densityQ1ANearPipe !== undefined) {
+            marchPass.setPipeline(this._densityQ1ANearPipe.pipeline!);
+            marchPass.dispatchWorkgroupsIndirect(this._indirectBuf!, 36);
+          }
 
           marchPass.setPipeline(this._lightFinalizePipe!.pipeline!);
           marchPass.setBindGroup(0, this._lightCtrlGroup!.bindGroup!);
@@ -724,6 +730,10 @@ export class CloudScenePass {
           marchPass.setBindGroup(2, atmoGroup.bindGroup!, [atmoFrame.uniform.offset]);
           marchPass.setBindGroup(3, this._densityQ1OutGroup!.bindGroup!);
           marchPass.dispatchWorkgroupsIndirect(this._indirectBuf!, 12);
+          if (this._densityQ1BNearPipe !== undefined) {
+            marchPass.setPipeline(this._densityQ1BNearPipe.pipeline!);
+            marchPass.dispatchWorkgroupsIndirect(this._indirectBuf!, 48);
+          }
 
           marchPass.setPipeline(this._lightFinalizePipe!.pipeline!);
           marchPass.setBindGroup(0, this._lightCtrlGroup!.bindGroup!);
@@ -960,6 +970,8 @@ export class CloudScenePass {
     this._marchQ1Pipe = releasePipe(this._marchQ1Pipe);
     this._densityQ1APipe = releasePipe(this._densityQ1APipe);
     this._densityQ1BPipe = releasePipe(this._densityQ1BPipe);
+    this._densityQ1ANearPipe = releasePipe(this._densityQ1ANearPipe);
+    this._densityQ1BNearPipe = releasePipe(this._densityQ1BNearPipe);
     this._lightResetPipe = releasePipe(this._lightResetPipe);
     this._lightFinalizePipe = releasePipe(this._lightFinalizePipe);
     this._lightQ1Pipe = releasePipe(this._lightQ1Pipe);
@@ -1167,7 +1179,7 @@ export class CloudScenePass {
 
     if (this._useComputeMarch) {
       const tileListBytes = Math.max(4, this._tileCount * 4);
-      const q1TileListBytes = Math.max(4, this._halfTileCap * 2 * 4);
+      const q1TileListBytes = Math.max(4, this._halfTileCap * 4 * 4);
       const maxHalfRays = Math.max(1, this._halfTileCap * 64);
       this._indirectInitBuf = b.createBufferResource({
         label: 'MapZeta cloud VRR indirect init',
@@ -1386,22 +1398,39 @@ export class CloudScenePass {
         lcTier: fieldConstants.lcTier!,
         lcHalfTilesY: this._halfTilesY,
         lcHalfTileCap: this._halfTileCap,
+        lcSplitNearQ1: this._shaderTier !== 0 ? 1 : 0,
       };
       const densityConstsA = {
         lcGridSize: fieldConstants.lcGridSize!,
         lcTier: fieldConstants.lcTier!,
         lcTileOffset: 0,
+        lcNearOnly: 0,
       };
       const densityConstsB = {
         lcGridSize: fieldConstants.lcGridSize!,
         lcTier: fieldConstants.lcTier!,
         lcTileOffset: this._halfTileCap,
+        lcNearOnly: 0,
+      };
+      const densityConstsANear = {
+        lcGridSize: fieldConstants.lcGridSize!,
+        lcTier: fieldConstants.lcTier!,
+        lcTileOffset: this._halfTileCap * 2,
+        lcNearOnly: 1,
+      };
+      const densityConstsBNear = {
+        lcGridSize: fieldConstants.lcGridSize!,
+        lcTier: fieldConstants.lcTier!,
+        lcTileOffset: this._halfTileCap * 3,
+        lcNearOnly: 1,
       };
       [
         this._classifyPipe,
         this._marchQ2Pipe,
         this._densityQ1APipe,
         this._densityQ1BPipe,
+        this._densityQ1ANearPipe,
+        this._densityQ1BNearPipe,
         this._lightResetPipe,
         this._lightFinalizePipe,
         this._lightQ1Pipe,
@@ -1435,6 +1464,26 @@ export class CloudScenePass {
                 module: this._densityQ1Module,
                 entryPoint: 'lcDensityQueue1Main',
                 constants: densityConstsB,
+              },
+            })
+          : Promise.resolve(undefined),
+        densityQ1PL !== undefined && this._densityQ1Module !== undefined
+          ? b.pipelineCompiler.acquireCompute({
+              layout: densityQ1PL,
+              compute: {
+                module: this._densityQ1Module,
+                entryPoint: 'lcDensityQueue1Main',
+                constants: densityConstsANear,
+              },
+            })
+          : Promise.resolve(undefined),
+        densityQ1PL !== undefined && this._densityQ1Module !== undefined
+          ? b.pipelineCompiler.acquireCompute({
+              layout: densityQ1PL,
+              compute: {
+                module: this._densityQ1Module,
+                entryPoint: 'lcDensityQueue1Main',
+                constants: densityConstsBNear,
               },
             })
           : Promise.resolve(undefined),

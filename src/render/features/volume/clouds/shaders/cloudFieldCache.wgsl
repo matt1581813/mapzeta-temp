@@ -560,3 +560,72 @@ fn lcBuildMacroPyramid(
     textureStore(lcMacroMip3Out, vec3i(wgId), vec4f(m3, 0.0, 0.0));
   }
 }
+
+// Runtime-tier (Ultra/High/Med/Low) single-dispatch 3-level Macro Pyramid builder.
+// Packs zero-VRAM empty-cell proof metadata into Mip 1's unused `.a` channel (`rgba16float`):
+//   - `.rg`: exact 4x4x4 trilinear convex-hull `(maxMass, maxCond)` (identical to `lcBuildMacroPyramid`)
+//   - `.a`:  exact 8-bit (`0..255`, exact in fp16) local trilinear empty-cell proof mask where bit
+//            `cx + 2*cy + 4*cz` is 1 iff all 8 Mip-0 corners of trilinear cell `base0 + (cx, cy, cz)`
+//            satisfy `mass < -0.196` (enabling zero-loss whole-group empty-air skipping).
+@compute @workgroup_size(4, 4, 4)
+fn lcBuildMacroPyramidRuntime(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(local_invocation_id) lid: vec3u,
+  @builtin(workgroup_id) wgId: vec3u
+) {
+  let midGrid = gid.z >= 16u;
+  let zMin = select(0, 32, midGrid);
+  let zMax = select(31, 63, midGrid);
+  let base0 = vec3i(gid) * 2;
+  var maxMass = -1.2;
+  var maxCond = 0.0;
+  var emptyMask = 255u;
+  for (var dz = -1; dz <= 2; dz++) {
+    let iz = clamp(base0.z + dz, zMin, zMax);
+    let bz = select(select(0x0Fu, 0xFFu, dz == 1), 0xF0u, dz == 2);
+    for (var dy = -1; dy <= 2; dy++) {
+      let iy = clamp(base0.y + dy, 0, 255);
+      let by = select(select(0x33u, 0xFFu, dy == 1), 0xCCu, dy == 2);
+      for (var dx = -1; dx <= 2; dx++) {
+        let ix = clamp(base0.x + dx, 0, 255);
+        let s = textureLoad(lcMacroMip0In, vec3i(ix, iy, iz), 0).rg;
+        maxMass = max(maxMass, s.x);
+        maxCond = max(maxCond, s.y);
+        if (dx >= 0 && dy >= 0 && dz >= 0 && s.x >= -0.196) {
+          let bx = select(select(0x55u, 0xFFu, dx == 1), 0xAAu, dx == 2);
+          emptyMask &= ~(bx & by & bz);
+        }
+      }
+    }
+  }
+  let v1 = vec2f(maxMass, maxCond);
+  textureStore(lcMacroMip1Out, vec3i(gid), vec4f(v1, 0.0, f32(emptyMask)));
+  let flat1 = lid.x + lid.y * 4u + lid.z * 16u;
+  wgMacroMip1[flat1] = v1;
+  workgroupBarrier();
+
+  if (all(lid < vec3u(2u))) {
+    var m2 = vec2f(-1.2, 0.0);
+    for (var dz = 0u; dz < 2u; dz++) {
+      for (var dy = 0u; dy < 2u; dy++) {
+        for (var dx = 0u; dx < 2u; dx++) {
+          let idx1 = (lid.x * 2u + dx) + (lid.y * 2u + dy) * 4u + (lid.z * 2u + dz) * 16u;
+          m2 = max(m2, wgMacroMip1[idx1]);
+        }
+      }
+    }
+    let gid2 = wgId * 2u + lid;
+    textureStore(lcMacroMip2Out, vec3i(gid2), vec4f(m2, 0.0, 0.0));
+    let flat2 = lid.x + lid.y * 2u + lid.z * 4u;
+    wgMacroMip2[flat2] = m2;
+  }
+  workgroupBarrier();
+
+  if (flat1 == 0u) {
+    var m3 = vec2f(-1.2, 0.0);
+    for (var i = 0u; i < 8u; i++) {
+      m3 = max(m3, wgMacroMip2[i]);
+    }
+    textureStore(lcMacroMip3Out, vec3i(wgId), vec4f(m3, 0.0, 0.0));
+  }
+}

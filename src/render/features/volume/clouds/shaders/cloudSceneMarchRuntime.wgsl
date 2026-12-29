@@ -389,6 +389,17 @@ fn lcTraceCloudDensity(
 
       let firstIdx = index;
       index += count;
+      // Exact zero-loss whole-group empty-air proof via Mip-1 `.a` 8-bit trilinear cell masks:
+      // gated strictly to `emptyMode > 0u` so occupied cloud interiors never touch 4 MiB Mip 1,
+      // while certifying empty groups (including `<180 m` in-cloud) skip cleanly with zero leakage.
+      let allowGroupMaskSkip = emptyMode > 0u && !inFarShell && !(t > 8000.0 && dirUp > 0.03);
+      if (allowGroupMaskSkip && lcGroupEmptyProven3D(t, end, dirUp, velocity, rCam, rCamSq, twoRCamDirUp, invLayerDepth)) {
+        if (curW > 0.0) {
+          hadGap = true;
+        }
+        t = end;
+        continue;
+      }
       let phaseBase2 = fract(bn.rb + vec2f(select(0.0, tCycleRot, useTemporalRot)));
       let groupPhase2 = fract(phaseBase2 + vec2f(0.754877666, 0.569840291) * f32(firstIdx / 4));
       let offsets2 = (groupPhase2 - vec2f(0.5)) * jitterAmp;

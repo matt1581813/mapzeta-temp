@@ -27,6 +27,12 @@ struct LcIndirectArgs {
   q2X: atomic<u32>,
   q2Y: u32,
   q2Z: u32,
+  q1aNearX: atomic<u32>,
+  q1aNearY: u32,
+  q1aNearZ: u32,
+  q1bNearX: atomic<u32>,
+  q1bNearY: u32,
+  q1bNearZ: u32,
 };
 
 @group(3) @binding(0) var<storage, read_write> lcIndirect: LcIndirectArgs;
@@ -38,9 +44,31 @@ struct LcIndirectArgs {
 override lcTier: u32 = 1u;
 override lcHalfTilesY: u32 = 1u;
 override lcHalfTileCap: u32 = 1u;
+override lcSplitNearQ1: u32 = 0u;
 
 var<workgroup> wgFlags: atomic<u32>;
 var<workgroup> wgQueue: u32;
+
+fn lcRayPureNear(dir: vec3f, ray: LcViewRay) -> bool {
+  let limitR = lcActiveMacroBounds().x - 1864.0;
+  let shift = lcActiveFieldShift();
+  let vel = vec2f(dot(dir, lc.localEast.xyz), dot(dir, lc.localNorth.xyz));
+  if (ray.s0.y > ray.s0.x) {
+    let a0 = abs(shift + vel * ray.s0.x);
+    let b0 = abs(shift + vel * ray.s0.y);
+    if (max(max(a0.x, a0.y), max(b0.x, b0.y)) >= limitR) {
+      return false;
+    }
+  }
+  if (ray.s1.y > ray.s1.x) {
+    let a1 = abs(shift + vel * ray.s1.x);
+    let b1 = abs(shift + vel * ray.s1.y);
+    if (max(max(a1.x, a1.y), max(b1.x, b1.y)) >= limitR) {
+      return false;
+    }
+  }
+  return true;
+}
 
 fn lcClassifySurfaceDist(pxCenter: vec2f, rawDepth: f32, depthViewport: vec2f) -> f32 {
   let covered = rawDepth > 0.0;
@@ -197,7 +225,8 @@ fn lcClassifyTilesMain(
       let pPos = vec2f(bPx) + vec2f(0.5);
       let dir = lcPixelDir(pPos);
       let ray = lcViewRay(dir);
-      var hitsShell = ray.s0.y > ray.s0.x || ray.s1.y > ray.s1.x;
+      let bayerHitsShell = ray.s0.y > ray.s0.x || ray.s1.y > ray.s1.x;
+      var hitsShell = bayerHitsShell;
       if (!hitsShell) {
         let oppPx = basePx + (vec2u(1u) - bayer);
         if (oppPx.x < inSizeU.x && oppPx.y < inSizeU.y) {
@@ -207,6 +236,9 @@ fn lcClassifyTilesMain(
       }
       if (hitsShell) {
         localFlags |= 1u;
+        if (bayerHitsShell && !lcRayPureNear(dir, ray)) {
+          localFlags |= 1024u;
+        }
         if (dot(dir, sun) > select(0.9995, 0.99985, lcTier >= 2u)) {
           localFlags |= 4u;
         }
@@ -252,6 +284,9 @@ fn lcClassifyTilesMain(
         // a 2x2 Bayer cloud lattice straight through the distant mountain (`30_sunny_alpine_valley`).
         // Interior 100%-solid terrain tiles have `flags & 1u == 0u` and still cull cleanly to Queue 0!
         let farHitAltM = select(0.0, lcHeightAt(lcPixelDir(cPosIn) * farSurfM), cMaxSkyM > 0.0);
+        if (cMaxSkyM > 0.0) {
+          localFlags |= 1024u;
+        }
         if (cMaxSkyM > 0.0 && (farSurfM <= 3500.0 || farHitAltM >= 16.0)) {
           localFlags |= 2u;
         }
@@ -377,6 +412,12 @@ fn lcClassifyTilesMain(
             localFlags |= 2u;
           }
 
+          if (dx == bayer.x && dy == bayer.y && (skyRay.s0.y > skyRay.s0.x || skyRay.s1.y > skyRay.s1.x)) {
+            if (!lcRayPureNear(skyDir, skyRay)) {
+              localFlags |= 1024u;
+            }
+          }
+
           if (!occludedInFront) {
             var ray = skyRay;
             if (clippedByScene) {
@@ -446,12 +487,23 @@ fn lcClassifyTilesMain(
     wgQueue = q;
     let packedTile = (wgId.x & 0xFFFFu) | (wgId.y << 16u);
     if (q == 1u) {
+      let isPureNear = lcSplitNearQ1 != 0u && lcTier != 0u && ((flags & 1024u) == 0u);
       if (wgId.y < lcHalfTilesY) {
-        let slot = atomicAdd(&lcIndirect.q1aX, 1u);
-        lcQueue1Tiles[slot] = packedTile;
+        if (isPureNear) {
+          let slot = atomicAdd(&lcIndirect.q1aNearX, 1u);
+          lcQueue1Tiles[lcHalfTileCap * 2u + slot] = packedTile;
+        } else {
+          let slot = atomicAdd(&lcIndirect.q1aX, 1u);
+          lcQueue1Tiles[slot] = packedTile;
+        }
       } else {
-        let slot = atomicAdd(&lcIndirect.q1bX, 1u);
-        lcQueue1Tiles[lcHalfTileCap + slot] = packedTile;
+        if (isPureNear) {
+          let slot = atomicAdd(&lcIndirect.q1bNearX, 1u);
+          lcQueue1Tiles[lcHalfTileCap * 3u + slot] = packedTile;
+        } else {
+          let slot = atomicAdd(&lcIndirect.q1bX, 1u);
+          lcQueue1Tiles[lcHalfTileCap + slot] = packedTile;
+        }
       }
     } else if (q == 2u) {
       let slot = atomicAdd(&lcIndirect.q2X, 4u);

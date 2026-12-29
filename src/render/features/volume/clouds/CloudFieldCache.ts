@@ -439,8 +439,9 @@ export async function createManagedCloudFieldCache(
 
   try {
     const code = prefix + '\n' + fieldCode;
+    const pyramidEntry = tierIndex === 0 ? 'lcBuildMacroPyramid' : 'lcBuildMacroPyramidRuntime';
     const source = await createShaderSource({
-      id: `mapzeta/clouds/fieldCache/g${gridSize}_n${nearSlices}_f${farSlices}_t${tierIndex}_m2`,
+      id: `mapzeta/clouds/fieldCache/g${gridSize}_n${nearSlices}_f${farSlices}_t${tierIndex}_${tierIndex === 0 ? 'm2' : 'm3'}`,
       stage: 'compute',
       code,
       entryPoints: [
@@ -448,7 +449,7 @@ export async function createManagedCloudFieldCache(
         'lcBuildLighting',
         'lcScatter',
         'lcBuildMacroVolume',
-        'lcBuildMacroPyramid',
+        pyramidEntry,
       ],
     });
     module = await backend.shaderCompiler.acquireModule({ source });
@@ -547,7 +548,7 @@ export async function createManagedCloudFieldCache(
     const [buildPipe, macroPipe, pyramidPipe, lightPipe, scatterPipe] = await Promise.all([
       makePipe('lcBuildColumns', [buildG0, buildG1, buildG2], buildConstants),
       makePipe('lcBuildMacroVolume', [buildG0, buildG1, macroG2], buildConstants),
-      makePipe('lcBuildMacroPyramid', [emptyLayout, pyramidG1, pyramidG2], {}),
+      makePipe(pyramidEntry, [emptyLayout, pyramidG1, pyramidG2], {}),
       makePipe('lcBuildLighting', [lightG0, lightG1, lightG2], buildConstants),
       makePipe('lcScatter', [scatterG0, scatterG1, scatterG2], buildConstants),
     ]);
