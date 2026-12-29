@@ -62,6 +62,8 @@ import cloudMarchReferenceCode from './shaders/cloudMarchReference.wgsl';
 import cloudSceneMarchTemplate from './shaders/cloudSceneMarch.wgsl';
 import cloudSceneMarchRuntimeCode from './shaders/cloudSceneMarchRuntime.wgsl';
 import cloudSceneMarchReferenceCode from './shaders/cloudSceneMarchReference.wgsl';
+import cloudSceneMarchDensityPassCode from './shaders/cloudSceneMarchDensityPass.wgsl';
+import cloudSceneMarchLightPassCode from './shaders/cloudSceneMarchLightPass.wgsl';
 import cloudTileClassifyTemplate from './shaders/cloudTileClassify.wgsl';
 import cloudSilhouetteOverrideTemplate from './shaders/cloudSilhouetteOverride.wgsl';
 import cloudDeckAtmoPrepassCode from './shaders/cloudDeckAtmoPrepass.wgsl';
@@ -91,9 +93,39 @@ export interface CloudScenePassOptions {
   readonly signal: AbortSignal;
 }
 
-const INDIRECT_ARGS_BYTES = 24;
+const INDIRECT_ARGS_BYTES = 36;
+const LIGHT_CTRL_BYTES = 24;
 const DECK_ATMO_LUT_BYTES = 15 * 16;
-const INDIRECT_RESET_DATA = new Uint32Array([0, 1, 1, 0, 1, 1]);
+const INDIRECT_RESET_DATA = new Uint32Array([0, 1, 1, 0, 1, 1, 0, 1, 1]);
+
+const LIGHT_CTRL_DISPATCH_CODE = `
+struct LcLightCtrl {
+  wgX: u32,
+  wgY: u32,
+  wgZ: u32,
+  rayCount: atomic<u32>,
+  slotCount: atomic<u32>,
+  pad: u32,
+};
+@group(0) @binding(0) var<storage, read_write> lcLightCtrlMut: LcLightCtrl;
+
+@compute @workgroup_size(1)
+fn lcResetLightCtrlMain() {
+  lcLightCtrlMut.wgX = 0u;
+  lcLightCtrlMut.wgY = 1u;
+  lcLightCtrlMut.wgZ = 1u;
+  atomicStore(&lcLightCtrlMut.rayCount, 0u);
+  atomicStore(&lcLightCtrlMut.slotCount, 0u);
+}
+
+@compute @workgroup_size(1)
+fn lcFinalizeLightDispatchMain() {
+  let n = atomicLoad(&lcLightCtrlMut.rayCount);
+  lcLightCtrlMut.wgX = (n + 63u) >> 6u;
+  lcLightCtrlMut.wgY = 1u;
+  lcLightCtrlMut.wgZ = 1u;
+}
+`;
 
 const FRAGMENT_MARCH_ENTRYPOINT = `
 struct LcSceneMarchOut {
@@ -114,13 +146,14 @@ const COMPUTE_MARCH_ENTRYPOINTS = `
 @group(3) @binding(1) var lcDistOut: texture_storage_2d<r32float, write>;
 @group(3) @binding(2) var lcCompleteOut: texture_storage_2d<rgba8unorm, write>;
 @group(3) @binding(3) var<storage, read> lcTileList: array<u32>;
+override lcTileOffset: u32 = 0u;
 
 @compute @workgroup_size(8, 8)
 fn lcMarchQueue1Main(
   @builtin(workgroup_id) wgId: vec3u,
   @builtin(local_invocation_id) lid: vec3u
 ) {
-  let packed = lcTileList[wgId.x];
+  let packed = lcTileList[lcTileOffset + wgId.x];
   let tileOrigin = vec2u(packed & 0xFFFFu, packed >> 16u) * 16u;
   let bayer = lcBayerOffset(u32(lc.localUp.w));
   let px = tileOrigin + lid.xy * 2u + bayer;
@@ -173,6 +206,8 @@ export class CloudScenePass {
   private readonly _shaderTier: 0 | 1 | 2 | 3;
   private readonly _tilesX: number;
   private readonly _tilesY: number;
+  private readonly _halfTilesY: number;
+  private readonly _halfTileCap: number;
   private readonly _tileCount: number;
 
   private _cloudUniformBuf: GPUBuffer | undefined;
@@ -202,10 +237,21 @@ export class CloudScenePass {
   private _queue1TilesBuf: GPUBuffer | undefined;
   private _queue2TilesBuf: GPUBuffer | undefined;
   private _tileStateBuf: GPUBuffer | undefined;
+  private _lightCtrlBuf: GPUBuffer | undefined;
+  private _hitRaysBuf: GPUBuffer | undefined;
+  private _lightSlotsBuf: GPUBuffer | undefined;
   private _classifyModule: ShaderModuleHandle | undefined;
   private _classifyPipe: PipelineHandle<GPUComputePipeline> | undefined;
   private _computeMarchModule: ShaderModuleHandle | undefined;
+  private _densityQ1Module: ShaderModuleHandle | undefined;
+  private _lightQ1Module: ShaderModuleHandle | undefined;
+  private _lightCtrlModule: ShaderModuleHandle | undefined;
   private _marchQ1Pipe: PipelineHandle<GPUComputePipeline> | undefined;
+  private _densityQ1APipe: PipelineHandle<GPUComputePipeline> | undefined;
+  private _densityQ1BPipe: PipelineHandle<GPUComputePipeline> | undefined;
+  private _lightResetPipe: PipelineHandle<GPUComputePipeline> | undefined;
+  private _lightFinalizePipe: PipelineHandle<GPUComputePipeline> | undefined;
+  private _lightQ1Pipe: PipelineHandle<GPUComputePipeline> | undefined;
   private _marchQ2Pipe: PipelineHandle<GPUComputePipeline> | undefined;
   private _classifyReadLayout: BindGroupLayoutRecord | undefined;
   private _classifyOutLayout: BindGroupLayoutRecord | undefined;
@@ -213,6 +259,9 @@ export class CloudScenePass {
   private _classifyOutGroup: BindGroupRecord | undefined;
   private _classifyQueueGroup: BindGroupRecord | undefined;
   private _marchQ1OutGroup: BindGroupRecord | undefined;
+  private _densityQ1OutGroup: BindGroupRecord | undefined;
+  private _lightCtrlGroup: BindGroupRecord | undefined;
+  private _lightQ1OutGroup: BindGroupRecord | undefined;
   private _marchQ2OutGroup: BindGroupRecord | undefined;
   private _tileStateClearPending = true;
 
@@ -232,6 +281,7 @@ export class CloudScenePass {
   private _diagClassifyPipe: PipelineHandle<GPUComputePipeline> | undefined;
   private _diagComputeMarchModule: ShaderModuleHandle | undefined;
   private _diagMarchQ1Pipe: PipelineHandle<GPUComputePipeline> | undefined;
+  private _diagMarchQ1BPipe: PipelineHandle<GPUComputePipeline> | undefined;
   private _diagMarchQ2Pipe: PipelineHandle<GPUComputePipeline> | undefined;
   private _diagClassifyQueueGroup: BindGroupRecord | undefined;
   private _diagMarchQ1OutGroup: BindGroupRecord | undefined;
@@ -264,6 +314,8 @@ export class CloudScenePass {
       options.historyFrames !== undefined;
     this._tilesX = Math.max(1, Math.ceil(options.profile.internalWidth / 16));
     this._tilesY = Math.max(1, Math.ceil(options.profile.internalHeight / 16));
+    this._halfTilesY = Math.max(1, Math.ceil(this._tilesY / 2));
+    this._halfTileCap = this._tilesX * this._halfTilesY;
     this._tileCount = this._tilesX * this._tilesY;
     this._diagRecorder = new CloudDiagnosticCounterRecorder(options.backend);
   }
@@ -600,6 +652,7 @@ export class CloudScenePass {
         this._diagRecorder.shouldCapture &&
         this._diagClassifyPipe !== undefined &&
         this._diagMarchQ1Pipe !== undefined &&
+        this._diagMarchQ1BPipe !== undefined &&
         this._diagMarchQ2Pipe !== undefined &&
         this._diagClassifyQueueGroup !== undefined &&
         this._diagMarchQ1OutGroup !== undefined &&
@@ -634,17 +687,64 @@ export class CloudScenePass {
         );
         marchPass.dispatchWorkgroups(this._tilesX, this._tilesY, 1);
 
-        // Stage 2: Queue 1 (2x2 Bayer quarter-rate) DispatchIndirect (active on Ultra/High/Medium/Low)
-        if (this._shaderTier !== 0) {
-          marchPass.setPipeline(captureDiag ? this._diagMarchQ1Pipe!.pipeline! : this._marchQ1Pipe!.pipeline!);
+        // Stage 2: Queue 1 (2x2 Bayer quarter-rate) Two-Pass Decoupled Density -> Compacted Lighting
+        // Splits top/bottom screen halves (`q1a` / `q1b`) to reuse a fixed bounded slot buffer with zero overflow.
+        if (this._shaderTier !== 0 && !captureDiag && this._densityQ1APipe !== undefined) {
+          // Half A (top half)
+          marchPass.setPipeline(this._lightResetPipe!.pipeline!);
+          marchPass.setBindGroup(0, this._lightCtrlGroup!.bindGroup!);
+          marchPass.dispatchWorkgroups(1, 1, 1);
+
+          marchPass.setPipeline(this._densityQ1APipe.pipeline!);
           marchPass.setBindGroup(0, this._sharedGroup!.bindGroup!);
           marchPass.setBindGroup(1, materialGroup.bindGroup!);
           marchPass.setBindGroup(2, atmoGroup.bindGroup!, [atmoFrame.uniform.offset]);
-          marchPass.setBindGroup(
-            3,
-            captureDiag ? this._diagMarchQ1OutGroup!.bindGroup! : this._marchQ1OutGroup!.bindGroup!
-          );
+          marchPass.setBindGroup(3, this._densityQ1OutGroup!.bindGroup!);
           marchPass.dispatchWorkgroupsIndirect(this._indirectBuf!, 0);
+
+          marchPass.setPipeline(this._lightFinalizePipe!.pipeline!);
+          marchPass.setBindGroup(0, this._lightCtrlGroup!.bindGroup!);
+          marchPass.dispatchWorkgroups(1, 1, 1);
+
+          marchPass.setPipeline(this._lightQ1Pipe!.pipeline!);
+          marchPass.setBindGroup(0, this._sharedGroup!.bindGroup!);
+          marchPass.setBindGroup(1, materialGroup.bindGroup!);
+          marchPass.setBindGroup(2, atmoGroup.bindGroup!, [atmoFrame.uniform.offset]);
+          marchPass.setBindGroup(3, this._lightQ1OutGroup!.bindGroup!);
+          marchPass.dispatchWorkgroupsIndirect(this._lightCtrlBuf!, 0);
+
+          // Half B (bottom half)
+          marchPass.setPipeline(this._lightResetPipe!.pipeline!);
+          marchPass.setBindGroup(0, this._lightCtrlGroup!.bindGroup!);
+          marchPass.dispatchWorkgroups(1, 1, 1);
+
+          marchPass.setPipeline(this._densityQ1BPipe!.pipeline!);
+          marchPass.setBindGroup(0, this._sharedGroup!.bindGroup!);
+          marchPass.setBindGroup(1, materialGroup.bindGroup!);
+          marchPass.setBindGroup(2, atmoGroup.bindGroup!, [atmoFrame.uniform.offset]);
+          marchPass.setBindGroup(3, this._densityQ1OutGroup!.bindGroup!);
+          marchPass.dispatchWorkgroupsIndirect(this._indirectBuf!, 12);
+
+          marchPass.setPipeline(this._lightFinalizePipe!.pipeline!);
+          marchPass.setBindGroup(0, this._lightCtrlGroup!.bindGroup!);
+          marchPass.dispatchWorkgroups(1, 1, 1);
+
+          marchPass.setPipeline(this._lightQ1Pipe!.pipeline!);
+          marchPass.setBindGroup(0, this._sharedGroup!.bindGroup!);
+          marchPass.setBindGroup(1, materialGroup.bindGroup!);
+          marchPass.setBindGroup(2, atmoGroup.bindGroup!, [atmoFrame.uniform.offset]);
+          marchPass.setBindGroup(3, this._lightQ1OutGroup!.bindGroup!);
+          marchPass.dispatchWorkgroupsIndirect(this._lightCtrlBuf!, 0);
+        } else if (this._shaderTier !== 0) {
+          // Diagnostic single-pass Q1A + Q1B
+          marchPass.setPipeline(this._diagMarchQ1Pipe!.pipeline!);
+          marchPass.setBindGroup(0, this._sharedGroup!.bindGroup!);
+          marchPass.setBindGroup(1, materialGroup.bindGroup!);
+          marchPass.setBindGroup(2, atmoGroup.bindGroup!, [atmoFrame.uniform.offset]);
+          marchPass.setBindGroup(3, this._diagMarchQ1OutGroup!.bindGroup!);
+          marchPass.dispatchWorkgroupsIndirect(this._indirectBuf!, 0);
+          marchPass.setPipeline(this._diagMarchQ1BPipe!.pipeline!);
+          marchPass.dispatchWorkgroupsIndirect(this._indirectBuf!, 12);
         } else {
           marchPass.setBindGroup(0, this._sharedGroup!.bindGroup!);
           marchPass.setBindGroup(1, materialGroup.bindGroup!);
@@ -657,7 +757,7 @@ export class CloudScenePass {
           3,
           captureDiag ? this._diagMarchQ2OutGroup!.bindGroup! : this._marchQ2OutGroup!.bindGroup!
         );
-        marchPass.dispatchWorkgroupsIndirect(this._indirectBuf!, 12);
+        marchPass.dispatchWorkgroupsIndirect(this._indirectBuf!, 24);
       } finally {
         marchPass.end();
       }
@@ -799,6 +899,9 @@ export class CloudScenePass {
     releaseGroup(this._classifyOutGroup);
     releaseGroup(this._classifyQueueGroup);
     releaseGroup(this._marchQ1OutGroup);
+    releaseGroup(this._densityQ1OutGroup);
+    releaseGroup(this._lightCtrlGroup);
+    releaseGroup(this._lightQ1OutGroup);
     releaseGroup(this._marchQ2OutGroup);
     releaseGroup(this._overrideGroup);
     releaseGroup(this._diagGroup);
@@ -815,6 +918,9 @@ export class CloudScenePass {
     this._classifyOutGroup = undefined;
     this._classifyQueueGroup = undefined;
     this._marchQ1OutGroup = undefined;
+    this._densityQ1OutGroup = undefined;
+    this._lightCtrlGroup = undefined;
+    this._lightQ1OutGroup = undefined;
     this._marchQ2OutGroup = undefined;
     this._overrideGroup = undefined;
     this._diagGroup = undefined;
@@ -846,13 +952,22 @@ export class CloudScenePass {
     this._diagClassifyPipe = releasePipe(this._diagClassifyPipe);
     this._diagClassifyModule = releaseMod(this._diagClassifyModule);
     this._diagMarchQ1Pipe = releasePipe(this._diagMarchQ1Pipe);
+    this._diagMarchQ1BPipe = releasePipe(this._diagMarchQ1BPipe);
     this._diagMarchQ2Pipe = releasePipe(this._diagMarchQ2Pipe);
     this._diagComputeMarchModule = releaseMod(this._diagComputeMarchModule);
     this._classifyPipe = releasePipe(this._classifyPipe);
     this._classifyModule = releaseMod(this._classifyModule);
     this._marchQ1Pipe = releasePipe(this._marchQ1Pipe);
+    this._densityQ1APipe = releasePipe(this._densityQ1APipe);
+    this._densityQ1BPipe = releasePipe(this._densityQ1BPipe);
+    this._lightResetPipe = releasePipe(this._lightResetPipe);
+    this._lightFinalizePipe = releasePipe(this._lightFinalizePipe);
+    this._lightQ1Pipe = releasePipe(this._lightQ1Pipe);
     this._marchQ2Pipe = releasePipe(this._marchQ2Pipe);
     this._computeMarchModule = releaseMod(this._computeMarchModule);
+    this._densityQ1Module = releaseMod(this._densityQ1Module);
+    this._lightQ1Module = releaseMod(this._lightQ1Module);
+    this._lightCtrlModule = releaseMod(this._lightCtrlModule);
     this._marchPipe = releasePipe(this._marchPipe);
     this._vertModule = releaseMod(this._vertModule);
     this._fragModule = releaseMod(this._fragModule);
@@ -871,6 +986,9 @@ export class CloudScenePass {
         this._queue1TilesBuf,
         this._queue2TilesBuf,
         this._tileStateBuf,
+        this._lightCtrlBuf,
+        this._hitRaysBuf,
+        this._lightSlotsBuf,
       ]) {
         if (buf !== undefined) {
           b.releaseBufferResource(buf);
@@ -885,6 +1003,9 @@ export class CloudScenePass {
     this._queue1TilesBuf = undefined;
     this._queue2TilesBuf = undefined;
     this._tileStateBuf = undefined;
+    this._lightCtrlBuf = undefined;
+    this._hitRaysBuf = undefined;
+    this._lightSlotsBuf = undefined;
   }
 
   private async _prepare(signal: AbortSignal): Promise<void> {
@@ -1046,6 +1167,8 @@ export class CloudScenePass {
 
     if (this._useComputeMarch) {
       const tileListBytes = Math.max(4, this._tileCount * 4);
+      const q1TileListBytes = Math.max(4, this._halfTileCap * 2 * 4);
+      const maxHalfRays = Math.max(1, this._halfTileCap * 64);
       this._indirectInitBuf = b.createBufferResource({
         label: 'MapZeta cloud VRR indirect init',
         size: INDIRECT_ARGS_BYTES,
@@ -1059,7 +1182,7 @@ export class CloudScenePass {
       });
       this._queue1TilesBuf = b.createBufferResource({
         label: 'MapZeta cloud VRR queue1 tiles',
-        size: tileListBytes,
+        size: q1TileListBytes,
         usage: GPUBufferUsage.STORAGE,
       });
       this._queue2TilesBuf = b.createBufferResource({
@@ -1072,24 +1195,81 @@ export class CloudScenePass {
         size: tileListBytes,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
+      if (this._shaderTier !== 0) {
+        this._lightCtrlBuf = b.createBufferResource({
+          label: 'MapZeta cloud Q1 light dispatch ctrl',
+          size: LIGHT_CTRL_BYTES,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
+        });
+        this._hitRaysBuf = b.createBufferResource({
+          label: 'MapZeta cloud Q1 compacted hit rays',
+          size: maxHalfRays * 16,
+          usage: GPUBufferUsage.STORAGE,
+        });
+        this._lightSlotsBuf = b.createBufferResource({
+          label: 'MapZeta cloud Q1 compacted light slots',
+          size: maxHalfRays * 6 * 16,
+          usage: GPUBufferUsage.STORAGE,
+        });
+      }
 
-      const [classifySource, computeMarchSource] = await Promise.all([
-        createShaderSource({
-          id: 'mapzeta/clouds/tileClassify',
-          stage: 'compute',
-          code: this._buildClassifyCode(false),
-          entryPoints: ['lcClassifyTilesMain'],
-        }),
-        createShaderSource({
-          id: `mapzeta/clouds/sceneMarchCompute/${this._hasHorizon ? 'horizon' : 'standard'}`,
-          stage: 'compute',
-          code: this._buildMarchCode('compute', false),
-          entryPoints: ['lcMarchQueue1Main', 'lcMarchQueue2Main'],
-        }),
-      ]);
-      [this._classifyModule, this._computeMarchModule] = await Promise.all([
+      const [classifySource, computeMarchSource, densityQ1Source, lightQ1Source, lightCtrlSource] =
+        await Promise.all([
+          createShaderSource({
+            id: 'mapzeta/clouds/tileClassify',
+            stage: 'compute',
+            code: this._buildClassifyCode(false),
+            entryPoints: ['lcClassifyTilesMain'],
+          }),
+          createShaderSource({
+            id: `mapzeta/clouds/sceneMarchCompute/${this._hasHorizon ? 'horizon' : 'standard'}`,
+            stage: 'compute',
+            code: this._buildMarchCode('compute', false),
+            entryPoints: ['lcMarchQueue1Main', 'lcMarchQueue2Main'],
+          }),
+          this._shaderTier !== 0
+            ? createShaderSource({
+                id: `mapzeta/clouds/sceneMarchDensityQ1/${this._hasHorizon ? 'horizon' : 'standard'}`,
+                stage: 'compute',
+                code: this._buildMarchCode('densityQ1', false),
+                entryPoints: ['lcDensityQueue1Main'],
+              })
+            : Promise.resolve(undefined),
+          this._shaderTier !== 0
+            ? createShaderSource({
+                id: `mapzeta/clouds/sceneMarchLightQ1/${this._hasHorizon ? 'horizon' : 'standard'}`,
+                stage: 'compute',
+                code: this._buildMarchCode('lightQ1', false),
+                entryPoints: ['lcLightCompactedMain'],
+              })
+            : Promise.resolve(undefined),
+          this._shaderTier !== 0
+            ? createShaderSource({
+                id: 'mapzeta/clouds/lightCtrlDispatch',
+                stage: 'compute',
+                code: LIGHT_CTRL_DISPATCH_CODE,
+                entryPoints: ['lcResetLightCtrlMain', 'lcFinalizeLightDispatchMain'],
+              })
+            : Promise.resolve(undefined),
+        ]);
+      [
+        this._classifyModule,
+        this._computeMarchModule,
+        this._densityQ1Module,
+        this._lightQ1Module,
+        this._lightCtrlModule,
+      ] = await Promise.all([
         b.shaderCompiler.acquireModule({ source: classifySource }),
         b.shaderCompiler.acquireModule({ source: computeMarchSource }),
+        densityQ1Source !== undefined
+          ? b.shaderCompiler.acquireModule({ source: densityQ1Source })
+          : Promise.resolve(undefined),
+        lightQ1Source !== undefined
+          ? b.shaderCompiler.acquireModule({ source: lightQ1Source })
+          : Promise.resolve(undefined),
+        lightCtrlSource !== undefined
+          ? b.shaderCompiler.acquireModule({ source: lightCtrlSource })
+          : Promise.resolve(undefined),
       ]);
       signal.throwIfAborted();
 
@@ -1109,47 +1289,82 @@ export class CloudScenePass {
         storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d' },
       });
 
-      const [classifyReadLayout, classifyOutLayout, classifyQueueLayout, computeMarchOutLayout] =
-        await Promise.all([
-          b.bindGroupLayouts.getOrCreate({
-            entries: [
-              { binding: 0, visibility: CS, texture: { sampleType: 'depth', viewDimension: '2d' } },
-              {
-                binding: 1,
-                visibility: CS,
-                texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-              },
-              {
-                binding: 2,
-                visibility: CS,
-                texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
-              },
-            ],
-          }),
-          b.bindGroupLayouts.getOrCreate({
-            entries: [storageColorEntry(0), storageDistEntry(1), storageCompleteEntry(2)],
-          }),
-          b.bindGroupLayouts.getOrCreate({
-            entries: [
-              { binding: 0, visibility: CS, buffer: { type: 'storage' } },
-              { binding: 1, visibility: CS, buffer: { type: 'storage' } },
-              { binding: 2, visibility: CS, buffer: { type: 'storage' } },
-              { binding: 3, visibility: CS, buffer: { type: 'storage' } },
-            ],
-          }),
-          b.bindGroupLayouts.getOrCreate({
-            entries: [
-              storageColorEntry(0),
-              storageDistEntry(1),
-              storageCompleteEntry(2),
-              { binding: 3, visibility: CS, buffer: { type: 'read-only-storage' } },
-            ],
-          }),
-        ]);
+      const [
+        classifyReadLayout,
+        classifyOutLayout,
+        classifyQueueLayout,
+        computeMarchOutLayout,
+        densityQ1OutLayout,
+        lightCtrlMutLayout,
+        lightQ1OutLayout,
+      ] = await Promise.all([
+        b.bindGroupLayouts.getOrCreate({
+          entries: [
+            { binding: 0, visibility: CS, texture: { sampleType: 'depth', viewDimension: '2d' } },
+            {
+              binding: 1,
+              visibility: CS,
+              texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+            },
+            {
+              binding: 2,
+              visibility: CS,
+              texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+            },
+          ],
+        }),
+        b.bindGroupLayouts.getOrCreate({
+          entries: [storageColorEntry(0), storageDistEntry(1), storageCompleteEntry(2)],
+        }),
+        b.bindGroupLayouts.getOrCreate({
+          entries: [
+            { binding: 0, visibility: CS, buffer: { type: 'storage' } },
+            { binding: 1, visibility: CS, buffer: { type: 'storage' } },
+            { binding: 2, visibility: CS, buffer: { type: 'storage' } },
+            { binding: 3, visibility: CS, buffer: { type: 'storage' } },
+          ],
+        }),
+        b.bindGroupLayouts.getOrCreate({
+          entries: [
+            storageColorEntry(0),
+            storageDistEntry(1),
+            storageCompleteEntry(2),
+            { binding: 3, visibility: CS, buffer: { type: 'read-only-storage' } },
+          ],
+        }),
+        this._shaderTier !== 0
+          ? b.bindGroupLayouts.getOrCreate({
+              entries: [
+                storageColorEntry(0),
+                storageDistEntry(1),
+                storageCompleteEntry(2),
+                { binding: 3, visibility: CS, buffer: { type: 'read-only-storage' } },
+                { binding: 4, visibility: CS, buffer: { type: 'storage' } },
+                { binding: 5, visibility: CS, buffer: { type: 'storage' } },
+                { binding: 6, visibility: CS, buffer: { type: 'storage' } },
+              ],
+            })
+          : Promise.resolve(undefined),
+        this._shaderTier !== 0
+          ? b.bindGroupLayouts.getOrCreate({
+              entries: [{ binding: 0, visibility: CS, buffer: { type: 'storage' } }],
+            })
+          : Promise.resolve(undefined),
+        this._shaderTier !== 0
+          ? b.bindGroupLayouts.getOrCreate({
+              entries: [
+                storageColorEntry(0),
+                { binding: 1, visibility: CS, buffer: { type: 'read-only-storage' } },
+                { binding: 2, visibility: CS, buffer: { type: 'read-only-storage' } },
+                { binding: 3, visibility: CS, buffer: { type: 'read-only-storage' } },
+              ],
+            })
+          : Promise.resolve(undefined),
+      ]);
       this._classifyReadLayout = classifyReadLayout;
       this._classifyOutLayout = classifyOutLayout;
 
-      const [classifyPL, computeMarchPL] = await Promise.all([
+      const [classifyPL, computeMarchPL, densityQ1PL, lightCtrlPL, lightQ1PL] = await Promise.all([
         b.pipelineLayouts.getOrCreate([
           sharedLayout,
           classifyReadLayout,
@@ -1157,20 +1372,43 @@ export class CloudScenePass {
           classifyQueueLayout,
         ]),
         b.pipelineLayouts.getOrCreate([sharedLayout, materialLayout, atmoSceneLayout, computeMarchOutLayout]),
+        densityQ1OutLayout !== undefined
+          ? b.pipelineLayouts.getOrCreate([sharedLayout, materialLayout, atmoSceneLayout, densityQ1OutLayout])
+          : Promise.resolve(undefined),
+        lightCtrlMutLayout !== undefined
+          ? b.pipelineLayouts.getOrCreate([lightCtrlMutLayout, emptyLayout, emptyLayout, emptyLayout])
+          : Promise.resolve(undefined),
+        lightQ1OutLayout !== undefined
+          ? b.pipelineLayouts.getOrCreate([sharedLayout, materialLayout, atmoSceneLayout, lightQ1OutLayout])
+          : Promise.resolve(undefined),
       ]);
-      const tierOnly = { lcTier: fieldConstants.lcTier! };
-      [this._classifyPipe, this._marchQ1Pipe, this._marchQ2Pipe] = await Promise.all([
+      const classifyConsts = {
+        lcTier: fieldConstants.lcTier!,
+        lcHalfTilesY: this._halfTilesY,
+        lcHalfTileCap: this._halfTileCap,
+      };
+      const densityConstsA = {
+        lcGridSize: fieldConstants.lcGridSize!,
+        lcTier: fieldConstants.lcTier!,
+        lcTileOffset: 0,
+      };
+      const densityConstsB = {
+        lcGridSize: fieldConstants.lcGridSize!,
+        lcTier: fieldConstants.lcTier!,
+        lcTileOffset: this._halfTileCap,
+      };
+      [
+        this._classifyPipe,
+        this._marchQ2Pipe,
+        this._densityQ1APipe,
+        this._densityQ1BPipe,
+        this._lightResetPipe,
+        this._lightFinalizePipe,
+        this._lightQ1Pipe,
+      ] = await Promise.all([
         b.pipelineCompiler.acquireCompute({
           layout: classifyPL,
-          compute: { module: this._classifyModule, entryPoint: 'lcClassifyTilesMain', constants: tierOnly },
-        }),
-        b.pipelineCompiler.acquireCompute({
-          layout: computeMarchPL,
-          compute: {
-            module: this._computeMarchModule,
-            entryPoint: 'lcMarchQueue1Main',
-            constants: fieldConstants,
-          },
+          compute: { module: this._classifyModule, entryPoint: 'lcClassifyTilesMain', constants: classifyConsts },
         }),
         b.pipelineCompiler.acquireCompute({
           layout: computeMarchPL,
@@ -1180,6 +1418,48 @@ export class CloudScenePass {
             constants: fieldConstants,
           },
         }),
+        densityQ1PL !== undefined && this._densityQ1Module !== undefined
+          ? b.pipelineCompiler.acquireCompute({
+              layout: densityQ1PL,
+              compute: {
+                module: this._densityQ1Module,
+                entryPoint: 'lcDensityQueue1Main',
+                constants: densityConstsA,
+              },
+            })
+          : Promise.resolve(undefined),
+        densityQ1PL !== undefined && this._densityQ1Module !== undefined
+          ? b.pipelineCompiler.acquireCompute({
+              layout: densityQ1PL,
+              compute: {
+                module: this._densityQ1Module,
+                entryPoint: 'lcDensityQueue1Main',
+                constants: densityConstsB,
+              },
+            })
+          : Promise.resolve(undefined),
+        lightCtrlPL !== undefined && this._lightCtrlModule !== undefined
+          ? b.pipelineCompiler.acquireCompute({
+              layout: lightCtrlPL,
+              compute: { module: this._lightCtrlModule, entryPoint: 'lcResetLightCtrlMain' },
+            })
+          : Promise.resolve(undefined),
+        lightCtrlPL !== undefined && this._lightCtrlModule !== undefined
+          ? b.pipelineCompiler.acquireCompute({
+              layout: lightCtrlPL,
+              compute: { module: this._lightCtrlModule, entryPoint: 'lcFinalizeLightDispatchMain' },
+            })
+          : Promise.resolve(undefined),
+        lightQ1PL !== undefined && this._lightQ1Module !== undefined
+          ? b.pipelineCompiler.acquireCompute({
+              layout: lightQ1PL,
+              compute: {
+                module: this._lightQ1Module,
+                entryPoint: 'lcLightCompactedMain',
+                constants: fieldConstants,
+              },
+            })
+          : Promise.resolve(undefined),
       ]);
       signal.throwIfAborted();
 
@@ -1205,7 +1485,7 @@ export class CloudScenePass {
           ],
         });
 
-      const [cr0, cr1, cOut, cQueue, q1Out, q2Out] = await Promise.all([
+      const [cr0, cr1, cOut, cQueue, q2Out, dQ1Out, lCtrlG, lQ1Out] = await Promise.all([
         makeClassifyRead(hist[0]),
         makeClassifyRead(hist[1]),
         b.bindGroups.getOrCreate({
@@ -1225,14 +1505,46 @@ export class CloudScenePass {
             { binding: 3, resource: b.resources.get(this._tileStateBuf) },
           ],
         }),
-        makeMarchOut(this._queue1TilesBuf),
         makeMarchOut(this._queue2TilesBuf),
+        densityQ1OutLayout !== undefined
+          ? b.bindGroups.getOrCreate({
+              layout: densityQ1OutLayout,
+              bindings: [
+                { binding: 0, resource: b.resources.get(targets.colorView) },
+                { binding: 1, resource: b.resources.get(targets.distView) },
+                { binding: 2, resource: b.resources.get(targets.completeView) },
+                { binding: 3, resource: b.resources.get(this._queue1TilesBuf) },
+                { binding: 4, resource: b.resources.get(this._lightCtrlBuf!) },
+                { binding: 5, resource: b.resources.get(this._hitRaysBuf!) },
+                { binding: 6, resource: b.resources.get(this._lightSlotsBuf!) },
+              ],
+            })
+          : Promise.resolve(undefined),
+        lightCtrlMutLayout !== undefined
+          ? b.bindGroups.getOrCreate({
+              layout: lightCtrlMutLayout,
+              bindings: [{ binding: 0, resource: b.resources.get(this._lightCtrlBuf!) }],
+            })
+          : Promise.resolve(undefined),
+        lightQ1OutLayout !== undefined
+          ? b.bindGroups.getOrCreate({
+              layout: lightQ1OutLayout,
+              bindings: [
+                { binding: 0, resource: b.resources.get(targets.colorView) },
+                { binding: 1, resource: b.resources.get(this._lightCtrlBuf!) },
+                { binding: 2, resource: b.resources.get(this._hitRaysBuf!) },
+                { binding: 3, resource: b.resources.get(this._lightSlotsBuf!) },
+              ],
+            })
+          : Promise.resolve(undefined),
       ]);
       this._classifyReadGroups = [cr0, cr1];
       this._classifyOutGroup = cOut;
       this._classifyQueueGroup = cQueue;
-      this._marchQ1OutGroup = q1Out;
       this._marchQ2OutGroup = q2Out;
+      this._densityQ1OutGroup = dQ1Out;
+      this._lightCtrlGroup = lCtrlG;
+      this._lightQ1OutGroup = lQ1Out;
     } else {
       const fragSource = await createShaderSource({
         id: `mapzeta/clouds/sceneMarch/${this._hasHorizon ? 'horizon' : 'standard'}`,
@@ -1472,11 +1784,22 @@ export class CloudScenePass {
     return depthCode + '\n' + scatteringUtilsCode + '\n' + cloudSceneCommonCode + '\n' + tpl;
   }
 
-  private _buildMarchCode(mode: 'fragment' | 'compute' | 'override', diagnostic: boolean): string {
+  private _buildMarchCode(
+    mode: 'fragment' | 'compute' | 'override' | 'densityQ1' | 'lightQ1',
+    diagnostic: boolean
+  ): string {
     const isReference = this._shaderTier === 0;
     const marchCoreSection =
       cloudMarchCommonCode + '\n' + (isReference ? cloudMarchReferenceCode : cloudMarchCoreCode);
     const traceRaySection = isReference ? cloudSceneMarchReferenceCode : cloudSceneMarchRuntimeCode;
+    const computeSection =
+      mode === 'compute'
+        ? COMPUTE_MARCH_ENTRYPOINTS
+        : mode === 'densityQ1'
+          ? cloudSceneMarchDensityPassCode
+          : mode === 'lightQ1'
+            ? cloudSceneMarchLightPassCode
+            : '';
     let marchTemplate = cloudSceneMarchTemplate
       .replace(
         '/* CLOUD_HORIZON_TEXTURE */',
@@ -1490,7 +1813,7 @@ export class CloudScenePass {
       .replace('/* CLOUD_MARCH_CORE */', marchCoreSection)
       .replace('/* CLOUD_TRACE_CLOUD_RAY */', traceRaySection)
       .replace('/* CLOUD_FRAGMENT_ENTRYPOINT */', mode === 'fragment' ? FRAGMENT_MARCH_ENTRYPOINT : '')
-      .replace('/* CLOUD_COMPUTE_ENTRYPOINTS */', mode === 'compute' ? COMPUTE_MARCH_ENTRYPOINTS : '');
+      .replace('/* CLOUD_COMPUTE_ENTRYPOINTS */', computeSection);
 
     if (diagnostic) {
       const diagBindingIdx = mode === 'compute' ? 4 : 0;
@@ -1499,6 +1822,10 @@ export class CloudScenePass {
           '/* CLOUD_DIAG_BINDING */',
           `struct LcDiagCounters { c: array<atomic<u32>, 20> };
 @group(3) @binding(${diagBindingIdx}) var<storage, read_write> lcDiag: LcDiagCounters;
+var<private> diagSteps: u32 = 0u;
+var<private> diagRad: u32 = 0u;
+var<private> diagNonZero: u32 = 0u;
+var<private> diagSkipM: f32 = 0.0;
 fn lcDiagAdd64(loIdx: u32, hiIdx: u32, val: u32) {
   if (val == 0u) { return; }
   let prev = atomicAdd(&lcDiag.c[loIdx], val);
@@ -1508,7 +1835,7 @@ fn lcDiagAdd64(loIdx: u32, hiIdx: u32, val: u32) {
         .replaceAll('/* CLOUD_DIAG_INIT */', 'atomicAdd(&lcDiag.c[0], 1u);')
         .replace(
           '/* CLOUD_DIAG_TRACE_INIT */',
-          'var diagSteps = 0u; var diagRad = 0u; var diagNonZero = 0u; var diagSkipM = 0.0;'
+          'diagSteps = 0u; diagRad = 0u; diagNonZero = 0u; diagSkipM = 0.0;'
         )
         .replace('/* CLOUD_DIAG_CLIP */', 'if (clippedByScene) { atomicAdd(&lcDiag.c[2], 1u); }')
         .replaceAll('/* CLOUD_DIAG_SHELL_HIT */', 'atomicAdd(&lcDiag.c[1], 1u);')
@@ -1516,7 +1843,7 @@ fn lcDiagAdd64(loIdx: u32, hiIdx: u32, val: u32) {
         .replaceAll('/* CLOUD_DIAG_STEP */', 'diagSteps += 1u;')
         .replaceAll('/* CLOUD_DIAG_NONZERO */', 'diagNonZero += 1u;')
         .replaceAll('/* CLOUD_DIAG_RADIANCE */', 'diagRad += 1u;')
-        .replace(
+        .replaceAll(
           '/* CLOUD_DIAG_FLUSH */',
           `if (raw > 0.0001) { atomicAdd(&lcDiag.c[3], 1u); }
   let diagAboveTop = max(0.0, lc.camForward.w - (lc.cloudGeom.x + lc.cloudGeom.y));
@@ -1630,14 +1957,31 @@ fn lcDiagAdd64(loIdx: u32, hiIdx: u32, val: u32) {
             diagMarchOutLayout,
           ]),
         ]);
-        const [classifyPipe, q1Pipe, q2Pipe] = await Promise.all([
+        const diagClassifyConsts = {
+          lcTier: fieldConstants.lcTier!,
+          lcHalfTilesY: this._halfTilesY,
+          lcHalfTileCap: this._halfTileCap,
+        };
+        const [classifyPipe, q1Pipe, q1BPipe, q2Pipe] = await Promise.all([
           b.pipelineCompiler.acquireCompute({
             layout: classifyPL,
-            compute: { module: classifyMod, entryPoint: 'lcClassifyTilesMain', constants: tierOnly },
+            compute: { module: classifyMod, entryPoint: 'lcClassifyTilesMain', constants: diagClassifyConsts },
           }),
           b.pipelineCompiler.acquireCompute({
             layout: marchPL,
-            compute: { module: marchMod, entryPoint: 'lcMarchQueue1Main', constants: fieldConstants },
+            compute: {
+              module: marchMod,
+              entryPoint: 'lcMarchQueue1Main',
+              constants: { ...fieldConstants, lcTileOffset: 0 },
+            },
+          }),
+          b.pipelineCompiler.acquireCompute({
+            layout: marchPL,
+            compute: {
+              module: marchMod,
+              entryPoint: 'lcMarchQueue1Main',
+              constants: { ...fieldConstants, lcTileOffset: this._halfTileCap },
+            },
           }),
           b.pipelineCompiler.acquireCompute({
             layout: marchPL,
@@ -1647,6 +1991,7 @@ fn lcDiagAdd64(loIdx: u32, hiIdx: u32, val: u32) {
         if (this._destroyed) {
           b.pipelineCompiler.release(classifyPipe);
           b.pipelineCompiler.release(q1Pipe);
+          b.pipelineCompiler.release(q1BPipe);
           b.pipelineCompiler.release(q2Pipe);
           b.shaderCompiler.release(classifyMod);
           b.shaderCompiler.release(marchMod);
@@ -1694,6 +2039,7 @@ fn lcDiagAdd64(loIdx: u32, hiIdx: u32, val: u32) {
           }
           b.pipelineCompiler.release(classifyPipe);
           b.pipelineCompiler.release(q1Pipe);
+          b.pipelineCompiler.release(q1BPipe);
           b.pipelineCompiler.release(q2Pipe);
           b.shaderCompiler.release(classifyMod);
           b.shaderCompiler.release(marchMod);
@@ -1703,6 +2049,7 @@ fn lcDiagAdd64(loIdx: u32, hiIdx: u32, val: u32) {
         this._diagComputeMarchModule = marchMod;
         this._diagClassifyPipe = classifyPipe;
         this._diagMarchQ1Pipe = q1Pipe;
+        this._diagMarchQ1BPipe = q1BPipe;
         this._diagMarchQ2Pipe = q2Pipe;
         this._diagClassifyQueueGroup = cQueueGroup;
         this._diagMarchQ1OutGroup = q1Group;

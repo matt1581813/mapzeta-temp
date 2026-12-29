@@ -18,9 +18,12 @@
 @group(2) @binding(2) var lcCompleteOut: texture_storage_2d<rgba8unorm, write>;
 
 struct LcIndirectArgs {
-  q1X: atomic<u32>,
-  q1Y: u32,
-  q1Z: u32,
+  q1aX: atomic<u32>,
+  q1aY: u32,
+  q1aZ: u32,
+  q1bX: atomic<u32>,
+  q1bY: u32,
+  q1bZ: u32,
   q2X: atomic<u32>,
   q2Y: u32,
   q2Z: u32,
@@ -33,6 +36,8 @@ struct LcIndirectArgs {
 /* CLOUD_CLASSIFY_DIAG_BINDING */
 
 override lcTier: u32 = 1u;
+override lcHalfTilesY: u32 = 1u;
+override lcHalfTileCap: u32 = 1u;
 
 var<workgroup> wgFlags: atomic<u32>;
 var<workgroup> wgQueue: u32;
@@ -441,8 +446,13 @@ fn lcClassifyTilesMain(
     wgQueue = q;
     let packedTile = (wgId.x & 0xFFFFu) | (wgId.y << 16u);
     if (q == 1u) {
-      let slot = atomicAdd(&lcIndirect.q1X, 1u);
-      lcQueue1Tiles[slot] = packedTile;
+      if (wgId.y < lcHalfTilesY) {
+        let slot = atomicAdd(&lcIndirect.q1aX, 1u);
+        lcQueue1Tiles[slot] = packedTile;
+      } else {
+        let slot = atomicAdd(&lcIndirect.q1bX, 1u);
+        lcQueue1Tiles[lcHalfTileCap + slot] = packedTile;
+      }
     } else if (q == 2u) {
       let slot = atomicAdd(&lcIndirect.q2X, 4u);
       lcQueue2Tiles[slot >> 2u] = packedTile;

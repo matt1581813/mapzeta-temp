@@ -137,7 +137,13 @@ fn lcEvalMacroFieldFast(
   footRef: f32,
   massCutoff: f32,
   needCondensation: bool,
-  needBillow: bool
+  needBillow: bool,
+  hoistBud: bool,
+  deltaMidS: f32,
+  velocity: vec2f,
+  dirUp: f32,
+  invScale: f32,
+  groupCache: ptr<function, vec4u>
 ) -> LcMacroField {
   if (h <= 0.0 || h >= 1.0) {
     var outEmpty: LcMacroField;
@@ -172,18 +178,31 @@ fn lcEvalMacroFieldFast(
   }
   var cond = clamp(vox.g, 0.0, 1.0);
   let advected = pRef + lc.cloudFlow.xyz + LC_FIELD_BIAS;
-  // Continuous 3D world-space 238 m basal scud refinement at close range (`footRef < 2.85` exterior ~9 km at 1440p,
-  // `footRef < 8.8` in-cloud), gated on `needBillow` (`trans > 0.14`) so distant Mip-blurred bands skip the 3D fetch.
+  // Continuous 3D world-space 238 m (~583 m world) basal scud refinement at close range (`footRef < 2.85`
+  // exterior, `footRef < 8.8` in-cloud). Hoists `bud.rb` lazily once per compact multi-step group (`groupCache.w`)
+  // while keeping exact per-step `budW` fades across `cond` and `footRef`.
   let camInsideDeckMacro = lc.camForward.w > lc.cloudGeom.x + 25.0 && lc.camForward.w < lc.cloudGeom.x + lc.cloudGeom.y - 25.0;
   let budFootHi = select(2.85, 8.8, camInsideDeckMacro);
-  if (lcTier == 1u && (needBillow || camInsideDeckMacro) && footRef < budFootHi && cond > 0.002 && cond < 0.94 && lc.cloudWeather.w > 0.001) {
-    // Gate smoothly at BOTH ends of `cond` (`smoothstep(0.002, 0.20, cond)`) so the `vox.g <= 0.0002`
-    // early-out never creates a discontinuous `0 -> 0.19` cutout contour on overhead cloud skirts (`16_zenith`).
+  if (lcTier == 1u && (needBillow || camInsideDeckMacro) && footRef < budFootHi && (camInsideDeckMacro || vox.r > -0.155) && cond > 0.002 && cond < 0.94 && lc.cloudWeather.w > 0.001) {
     let budW = (1.0 - smoothstep(select(1.35, 5.0, camInsideDeckMacro), budFootHi, footRef))
              * smoothstep(0.002, 0.20, cond)
              * (1.0 - smoothstep(0.55, 0.94, cond));
-    let bud = lcDetailGrain4(advected.zxy / 238.0, log2(max(1.0, footRef * (64.0 / 238.0))));
-    let budDelta = clamp(lc.cloudWeather.w * budW * (0.46 * (0.48 - bud.r) + 0.15 * (0.50 - bud.b)), -0.10, 0.02);
+    var budRb: vec2f;
+    if (hoistBud) {
+      if (((*groupCache).x & 4u) == 0u) {
+        let qBudMid = advected + vec3f(velocity.x, dirUp, velocity.y) * (deltaMidS * invScale);
+        let bud = lcDetailGrain4(qBudMid.zxy / 238.0, log2(max(1.0, footRef * (64.0 / 238.0))));
+        budRb = vec2f(bud.r, bud.b);
+        (*groupCache).w = pack2x16float(budRb);
+        (*groupCache).x |= 4u;
+      } else {
+        budRb = unpack2x16float((*groupCache).w);
+      }
+    } else {
+      let bud = lcDetailGrain4(advected.zxy / 238.0, log2(max(1.0, footRef * (64.0 / 238.0))));
+      budRb = vec2f(bud.r, bud.b);
+    }
+    let budDelta = clamp(lc.cloudWeather.w * budW * (0.46 * (0.48 - budRb.x) + 0.15 * (0.50 - budRb.y)), -0.10, 0.02);
     cond = clamp(cond - budDelta * 1.15, 0.0, 1.0);
   }
   if (cond <= 0.0) {
@@ -209,30 +228,47 @@ fn lcEvalMacroFieldFast(
   out.cloudType = hardBase * 1.75;
   out.billowLod = lodBillow;
   out.q = advected;
-  if (needBillow && footRef < 58.0) {
-    out.billow = lcCloudGrain4(lcBillowUv(advected), lodBillow);
-  } else {
-    out.billow = vec4f(0.5);
-  }
+  // Defer the 8 MB 128^3 `lcCloudGrain4(lcBillowUv)` fetch lazily to `lcCarveDensityFast`:
+  // `-1.0` sentinel means "fetch lazily only if farSculpt / raggedShell / carve actually needs billow",
+  // while `0.5` keeps distant/opaque (`!needBillow || footRef >= 58.0`) paths identical with zero fetch.
+  out.billow = select(vec4f(0.5), vec4f(-1.0), needBillow && footRef < 58.0);
   return out;
 }
 
 // Tier-specialized procedural density evaluator taking an already-evaluated LcMacroField.
 // Preserves lush procedural cauliflower billows across High, Medium, and Low without bald domes.
-fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
+fn lcCarveDensityFast(
+  m: LcMacroField,
+  foot: f32,
+  trans: f32,
+  hoistLowFreq: bool,
+  deltaMidS: f32,
+  velocity: vec2f,
+  dirUp: f32,
+  invScale: f32,
+  groupCache: ptr<function, vec4u>
+) -> f32 {
   if (!m.valid || m.mass <= -0.17 || m.condensation <= 0.0) {
     return 0.0;
   }
+  var billowVal = m.billow;
+  var hasBillow = m.billow.x >= 0.0;
   // Zero-extra-fetch mid-to-far (`foot` up to 74 m -> 10..42 km) cauliflower & base-lobe sculpting from
-  // already-evaluated `m.billow.gba` (128^3 4-channel macro grain): breaks smooth rubbery distant pillows
-  // (`28_sunny`, `15_highalt`, `31_highalt`) while keeping 64^3 `lcDetailGrain4` bounded to <= 30..42 m (-0.20 ms)!
+  // `128^3` 4-channel macro grain: fetched lazily ONLY when `farEdge * farSupport > 0`, breaking smooth
+  // rubbery distant pillows (`28_sunny`, `15_highalt`, `31_highalt`) without touching dead halos or cores.
   var baseMass = m.mass;
   let farSculptW = smoothstep(14.0, 24.0, foot) * (1.0 - smoothstep(38.0, 62.0, foot)) * (1.0 - 0.60 * m.calmSheet);
   if (farSculptW > 0.005) {
     let farEdge = 1.0 - smoothstep(0.08, 0.38, min(m.mass, m.base));
     let farSupport = smoothstep(-0.075, 0.02, m.mass);
-    let billowRidge = (m.billow.g - 0.49) * 0.145 + (m.billow.a - 0.49) * 0.105 - abs(m.billow.b - 0.50) * 0.095;
-    baseMass += farSculptW * farEdge * farSupport * billowRidge;
+    if (farEdge > 0.0 && farSupport > 0.0) {
+      if (!hasBillow) {
+        billowVal = lcCloudGrain4(lcBillowUv(m.q), m.billowLod);
+        hasBillow = true;
+      }
+      let billowRidge = (billowVal.g - 0.49) * 0.145 + (billowVal.a - 0.49) * 0.105 - abs(billowVal.b - 0.50) * 0.095;
+      baseMass += farSculptW * farEdge * farSupport * billowRidge;
+    }
     // Sparse C1-smooth surface-shell-only 386 m Worley `bud` sculpt out to `foot < 52 m` with true
     // Nyquist mip clamping (`surfLod`, replacing hardcoded `1.75` that shimmered at 15..35 km during pans!).
     let surfLo = select(26.0, 24.0, lcTier == 2u);
@@ -254,9 +290,6 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
   // from hollow donut-hole center perforation across all footprints.
   let puffCore = smoothstep(0.06, 0.22, m.base) * smoothstep(0.18, 0.52, m.hCol) * (1.0 - smoothstep(0.70, 0.94, m.hCol));
   baseMass = max(baseMass, mix(-1.0, 0.026, puffCore * smoothstep(-0.03, 0.06, m.mass)));
-  // Subtractive outer-shell raggedness (coprime macro-grain Voronoi/billow perimeter erosion, strictly <= 0
-  // so `lcConservativeBounds` empty-space skipping stays 100% invariant): breaks uniform rounded popcorn puffs
-  // (`28_sunny`, `31_sunny`) into irregular cottony cumulus silhouettes with zero extra 3D texture fetches.
   // Subtractive outer-shell raggedness strictly on sparse fair-weather cumulus (`cov < 0.48`, `28..31_sunny`),
   // gated off on denser sunset cloud banks (`cov >= 0.48`, `23a/32/33`) so backlit decks never punch swiss-cheese pinholes.
   let sparseFairW = 1.0 - smoothstep(0.36, 0.48, lc.cloudWeather.x);
@@ -267,7 +300,11 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
                    * (1.0 - smoothstep(26.0, 58.0, foot))
                    * (1.0 - 0.78 * m.calmSheet);
   if (raggedShellW > 0.002) {
-    let coprimeErode = 0.046 * (1.0 - m.billow.g) + 0.032 * abs(m.billow.b - 0.48) * 2.0;
+    if (!hasBillow) {
+      billowVal = lcCloudGrain4(lcBillowUv(m.q), m.billowLod);
+      hasBillow = true;
+    }
+    let coprimeErode = 0.046 * (1.0 - billowVal.g) + 0.032 * abs(billowVal.b - 0.48) * 2.0;
     baseMass -= raggedShellW * coprimeErode;
   }
   let aerialDetailPush = smoothstep(2600.0, 5600.0, lc.camForward.w);
@@ -278,7 +315,7 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
   if (foot >= midFootMax || trans <= midTransMin || lc.cloudWeather.w <= 0.001) {
     return lcBody(m, baseMass, foot);
   }
-  let tower = smoothstep(select(0.13, 0.06, lcTier > 0u), select(0.58, 0.46, lcTier > 0u), m.hCol) * (1.0 - m.calmSheet);
+  let tower = smoothstep(0.06, 0.46, m.hCol) * (1.0 - m.calmSheet);
   let rainScudW = smoothstep(0.05, 0.40, lc.cloudWeather.y) * (1.0 - smoothstep(0.08, 0.42, m.hCol));
   let stormCarveW = max(lc.organization.w * lc.organization.w * 0.75, smoothstep(0.05, 0.40, lc.cloudWeather.y));
   // Preserve real 3D mid-frequency carving across wide flat midday bellies (`11_noon`) AND churning storm
@@ -305,6 +342,55 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
   if (amount <= 0.004) {
     return lcBody(m, baseMass, foot);
   }
+  // Single-source-of-truth `lcBodyTransfer` parameters computed ONCE and shared between exact early-outs
+  // and final liquid-water evaluation (zero duplicated `smoothstep` ALU).
+  let hardBase = 0.48 * m.convection + 0.24 * m.heroSeed + 0.16 * m.cloudType;
+  let rainSharp = smoothstep(0.05, 0.42, lc.cloudWeather.y);
+  let hard = max(saturate(hardBase + 0.42 * tower - 0.48 * m.calmSheet), 0.44 * rainSharp);
+  let deck = lc.organization.w * lc.organization.w * smoothstep(0.32, 0.61, m.hCol);
+  let spreadFixed =
+    0.062 * deck +
+    0.042 * (1.0 - smoothstep(0.5, 4.2, foot)) +
+    0.056 * (1.0 - smoothstep(0.12, 0.76, m.condensation)) * (1.0 - smoothstep(1.2, 6.8, foot)) +
+    mix(0.016, 0.044, smoothstep(14.0, 34.0, foot)) * smoothstep(3.0, 42.0, foot) +
+    0.092 * smoothstep(26.0, 145.0, foot);
+  let fairEdgeMistCoeff = 0.009 * (1.0 - smoothstep(0.32, 0.58, lc.cloudWeather.x)) * (1.0 - smoothstep(4.0, 22.0, foot));
+  let rainScale = 1.0 - 0.44 * rainSharp;
+  let spreadMax = (spreadFixed + fairEdgeMistCoeff) * rainScale;
+  let nearFirm = smoothstep(1.4, 4.5, foot) * (1.0 - smoothstep(5.5, 17.0, foot));
+  let loBase = mix(-0.046, -0.014, hard);
+  let hiBase = mix(mix(0.225, 0.195, nearFirm), mix(0.103, 0.090, nearFirm), hard);
+  let bodyLoMin = loBase - spreadMax;
+  let bodyHiMax = hiBase + spreadMax;
+  let wispFootMax = select(1.85, 10.2, camInsideDeck);
+  // Exact zero-loss outer-halo early-out: when `rain == 0` and `baseMass <= -0.008`, all mid/fold/small
+  // carve terms are strictly `<= 0` (only close 54 m wisp can add `<= 0.015`); if `baseMass` is already
+  // below `bodyLoMin`, `lcBody` is guaranteed `0.0`, skipping billow/curl/mid/small/wisp completely!
+  if (lc.cloudWeather.y <= 0.05 && baseMass <= -0.008) {
+    let wispPosMargin = select(0.0, 0.015, lcTier == 1u && foot < wispFootMax);
+    if (baseMass + wispPosMargin <= bodyLoMin) {
+      return 0.0;
+    }
+  }
+  // Inner-group low-frequency cache (`1460 m` billow & `1590 m` curl): scoped strictly inside
+  // `while (j < count)` (0 VGPRs across `lcEmptyRun3D`!), gated to `foot < 14.0` so distant
+  // `farSculptW` / `raggedShellW` stay 100% per-step exact.
+  let useGroupCacheLow = hoistLowFreq && foot < 14.0;
+  if (!hasBillow) {
+    if (useGroupCacheLow) {
+      if (((*groupCache).x & 1u) == 0u) {
+        let qLowMid = m.q + vec3f(velocity.x, dirUp, velocity.y) * (deltaMidS * invScale);
+        billowVal = lcCloudGrain4(lcBillowUv(qLowMid), m.billowLod);
+        (*groupCache).y = pack4x8unorm(billowVal);
+        (*groupCache).x |= 1u;
+      } else {
+        billowVal = unpack4x8unorm((*groupCache).y);
+      }
+    } else {
+      billowVal = lcCloudGrain4(lcBillowUv(m.q), m.billowLod);
+    }
+    hasBillow = true;
+  }
   var mass = baseMass;
   if (amount > 0.0) {
     let flow = lc.cloudFlow.xyz;
@@ -317,12 +403,26 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
     let closeNyquistW = 1.0 - smoothstep(3.2, 8.2, foot);
     let veilCoherence = max(mix(smoothstep(-0.005, 0.088, min(baseMass, m.base)), 1.0, rainScudW), closeNyquistW * 0.88);
     let bottomWisp = (1.0 - smoothstep(0.10, 0.44, m.hCol)) * (1.0 - 0.55 * m.calmSheet);
-    var q = m.q + (m.billow.gar - vec3f(0.49)) * vec3f(54.0, -37.0, 48.0);
+    var q = m.q + (billowVal.gar - vec3f(0.49)) * vec3f(54.0, -37.0, 48.0);
     let curlFootMax = select(select(9.0, 18.0, camInsideDeck), 9.5, lcTier == 2u);
     if (lcTier < 3u && foot < curlFootMax && (lcTier == 1u || trans > 0.30)) {
-      let curlUv = (m.q.xz + flow.xz * 0.04) / 1590.0 + m.hCol * vec2f(0.12, -0.09);
-      let curl = textureSampleLevel(lcCurlNoiseTex, lcRepeatLinear, curlUv,
+      var curl: vec4f;
+      if (useGroupCacheLow) {
+        if (((*groupCache).x & 2u) == 0u) {
+          let qCurlMid = m.q + vec3f(velocity.x, dirUp, velocity.y) * (deltaMidS * invScale);
+          let curlUvMid = (qCurlMid.xz + flow.xz * 0.04) / 1590.0 + m.hCol * vec2f(0.12, -0.09);
+          curl = textureSampleLevel(lcCurlNoiseTex, lcRepeatLinear, curlUvMid,
                                     log2(max(1.0, foot * (128.0 / 1590.0)))) * 2.0 - vec4f(1.0);
+          (*groupCache).z = pack4x8snorm(curl);
+          (*groupCache).x |= 2u;
+        } else {
+          curl = unpack4x8snorm((*groupCache).z);
+        }
+      } else {
+        let curlUv = (m.q.xz + flow.xz * 0.04) / 1590.0 + m.hCol * vec2f(0.12, -0.09);
+        curl = textureSampleLevel(lcCurlNoiseTex, lcRepeatLinear, curlUv,
+                                  log2(max(1.0, foot * (128.0 / 1590.0)))) * 2.0 - vec4f(1.0);
+      }
       let curlFade = select(1.0 - smoothstep(select(5.5, 12.5, camInsideDeck), curlFootMax, foot), (1.0 - smoothstep(6.2, 9.5, foot)) * smoothstep(0.30, 0.48, trans), lcTier == 2u);
       // Keep macro swirl gentle like Reference and gate fine curl (`curl.zw`) by `veilCoherence` (no impasto smear or confetti).
       q += vec3f(curl.x, 0.28 * curl.z, curl.y) * (mix(30.0, 17.0, tower) * curlFade)
@@ -370,10 +470,17 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
     // Break smooth undulating rainstorm undersides into crisp turbulent 386 m vapor scud.
     carve += rainScudW * (0.24 * bud + 0.22 * shred + 0.18 * tuft + 0.15 * (mid.a - 0.50));
     carve += wispEdge * hiFreqFade * (0.028 * (mid.a - 0.53) - (0.016 + 0.016 * bottomWisp) * rimCleftGuard * (1.0 - smoothstep(0.18, 0.56, mid.g)));
-    let parent = smoothstep(0.35, 0.67, m.billow.r) * (1.0 - m.calmSheet);
+    let parent = smoothstep(0.35, 0.67, billowVal.r) * (1.0 - m.calmSheet);
     let foldCut = select(22.5, 19.5, lcTier >= 2u);
     let fold = parent * smoothstep(0.16, 0.48, m.hCol) * (1.0 - smoothstep(4.5, foldCut, foot));
     carve += fold * (0.095 * bud + 0.032 * tuft - 0.038 * rimCleftGuard * cleftAniso * (1.0 - smoothstep(0.20, 0.50, mid.r)));
+    // Tight asymmetric positive/negative bounds for `small` + `wisp`: skips saturated eroded troughs
+    // and saturated solid interiors with 100% mathematically zero visual error.
+    let inCloudEddy = camInDeckW * (1.0 - smoothstep(0.14, 0.64, mid.r * 0.60 + mid.g * 0.40)) * 0.34;
+    let stormUpperSeal = smoothstep(0.05, 0.40, lc.cloudWeather.y) * smoothstep(0.38, 0.68, m.hCol);
+    let interiorProtect = max(smoothstep(0.055, 0.24, min(baseMass, m.base)) * (1.0 - 0.84 * rainScudW), stormUpperSeal * 0.85) * (1.0 - 0.90 * camInDeckW);
+    let carveGain = amount * (0.72 + 0.60 * tower);
+    let midMass = mass + carveGain * carve - inCloudEddy;
     if (lcTier <= 2u) {
       let ultraFineCut = select(select(5.2, 15.5, camInsideDeck), 10.5, rainScudW > 0.25);
       let fineCut = select(ultraFineCut, select(5.8, 9.5, rainScudW > 0.15), lcTier == 2u);
@@ -381,6 +488,26 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
       let fine = (1.0 - smoothstep(select(select(2.0, 3.6, camInsideDeck || rainScudW > 0.25), 2.0, lcTier == 2u), fineCut, foot)) * veilCoherence
                * smoothstep(fineTransMin, fineTransMin + 0.16, trans);
       if (fine > 0.0) {
+        let wispTransMin = select(0.28, 0.20, camInsideDeck || rainScudW > 0.25);
+        let canWisp = lcTier == 1u && foot < wispFootMax && (camInsideDeck || trans > wispTransMin);
+        let rimWisp = select(
+          0.0,
+          max(1.0 - smoothstep(0.02, 0.24, min(mass, m.base)), camInDeckW * 0.85)
+            * (1.0 - smoothstep(select(0.75, 3.2, camInsideDeck), wispFootMax, foot))
+            * smoothstep(wispTransMin, select(0.44, 0.38, camInsideDeck || rainScudW > 0.25), trans),
+          canWisp
+        );
+        let wispActive = rimWisp > 0.005;
+        let wispPos = select(0.0, rimWisp * (0.030 * rimSolidW + 0.032 * rimCleftGuard), wispActive);
+        let wispNeg = select(0.0, rimWisp * (0.028 + 0.034 * rimCleftGuard), wispActive);
+        let smallPos = fine * (rimSolidW * (0.092 + 0.023 * crownPlumpCalm) + 0.056 * rainScudW);
+        let smallNeg = fine * (0.092 + (0.056 + 0.023 * crownPlumpCalm) * rimSolidW + 0.058 * rainScudW);
+        if (interiorProtect <= 0.0 && (midMass + carveGain * (smallPos + wispPos)) <= bodyLoMin) {
+          return 0.0;
+        }
+        if ((midMass - carveGain * (smallNeg + wispNeg)) >= bodyHiMax) {
+          return (1.0 - smoothstep(0.88 - 0.13 * deck, 1.0, m.hCol)) * m.condensation;
+        }
         let nested = qMid.zxy + (mid.gbr - vec3f(0.5)) * vec3f(23.0, -17.0, 28.0);
         let small = lcDetailGrain4((nested + flow.zxy * 0.13) / 137.0 + vec3f(0.07, 0.53, 0.31),
                                    log2(max(1.0, foot * (76.0 / 137.0))));
@@ -396,13 +523,11 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
                        + (smallHfGain * smallHfFade + 1.15 * rainScudW) * (0.054 * (small.g - 0.52) + 0.040 * (small.b - 0.49)));
         // Reference-grade 54x46x61 m fibrous micro-wisp octave strictly within its resolved 1440p Nyquist band
         // (`foot < 1.85` exterior ~5.9 km, `foot < 10.2` in-cloud).
-        let wispFootMax = select(1.85, 10.2, camInsideDeck);
-        let wispTransMin = select(0.28, 0.20, camInsideDeck || rainScudW > 0.25);
-        if (lcTier == 1u && foot < wispFootMax && (camInsideDeck || trans > wispTransMin)) {
-          let rimWisp = max(1.0 - smoothstep(0.02, 0.24, min(mass, m.base)), camInDeckW * 0.85)
-                      * (1.0 - smoothstep(select(0.75, 3.2, camInsideDeck), wispFootMax, foot))
-                      * smoothstep(wispTransMin, select(0.44, 0.38, camInsideDeck || rainScudW > 0.25), trans);
-          if (rimWisp > 0.005) {
+        if (wispActive) {
+          let smallMass = mass + carveGain * carve - inCloudEddy;
+          let skipWisp = (interiorProtect <= 0.0 && (smallMass + carveGain * wispPos) <= bodyLoMin)
+                      || ((smallMass - carveGain * wispNeg) >= bodyHiMax);
+          if (!skipWisp) {
             let wisp = lcDetailGrain4(
               (qMid + flow * 0.16 + (small.rgb - vec3f(0.5)) * 9.0) / vec3f(54.0, 46.0, 61.0),
               log2(max(1.0, foot * 1.15))
@@ -413,16 +538,13 @@ fn lcCarveDensityFast(m: LcMacroField, foot: f32, trans: f32) -> f32 {
         }
       }
     }
-    // Protect interior cloud shoulders & cores (`min(mass, base) > 0.055`) and upper storm canopies from
-    // punching isolated swiss-cheese sky pinholes (`23a`, `32`, `33_sunset`, `01_ridge`) while keeping outer edges wispy,
-    // and carve swirling translucent 3D vapor corridors right around fair/dusk in-cloud flythrough cameras (`camInDeckW`).
-    let inCloudEddy = camInDeckW * (1.0 - smoothstep(0.14, 0.64, mid.r * 0.60 + mid.g * 0.40)) * 0.34;
-    let stormUpperSeal = smoothstep(0.05, 0.40, lc.cloudWeather.y) * smoothstep(0.38, 0.68, m.hCol);
-    let interiorProtect = max(smoothstep(0.055, 0.24, min(baseMass, m.base)) * (1.0 - 0.84 * rainScudW), stormUpperSeal * 0.85) * (1.0 - 0.90 * camInDeckW);
-    let carvedMass = mass + amount * carve * (0.72 + 0.60 * tower) - inCloudEddy;
+    let carvedMass = mass + carveGain * carve - inCloudEddy;
     mass = mix(carvedMass, max(carvedMass, 0.016), interiorProtect);
   }
-  return lcBody(m, mass, foot);
+  let spread = (spreadFixed + fairEdgeMistCoeff * (1.0 - smoothstep(-0.02, 0.06, mass))) * rainScale;
+  let body = smoothstep(loBase - spread, hiBase + spread, mass);
+  let softOnset = smoothstep(0.0, 0.22, body);
+  return body * softOnset * (1.0 - smoothstep(0.88 - 0.13 * deck, 1.0, m.hCol)) * m.condensation;
 }
 
 fn lcSolarMacroAt(p: vec3f, foot: f32) -> f32 {

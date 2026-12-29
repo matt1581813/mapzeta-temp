@@ -27,6 +27,16 @@ struct LcLightSlot {
   transFoot: u32,
 };
 
+struct LcDensitySummary {
+  nPlaces: u32,
+  raw: f32,
+  trans: f32,
+  alpha: f32,
+  distM: f32,
+  rgbScale: f32,
+  hitCloud: bool,
+};
+
 fn lcPackLightSlot(w: f32, moment: f32, rhoW: f32, hColW: f32, transW: f32, footW: f32) -> LcLightSlot {
   let invW = 1.0 / max(w, 1e-7);
   return LcLightSlot(
@@ -37,16 +47,18 @@ fn lcPackLightSlot(w: f32, moment: f32, rhoW: f32, hColW: f32, transW: f32, foot
   );
 }
 
-// Shared runtime ray integrator used by both CloudSceneMarch and CloudSilhouetteOverride.
-fn lcTraceCloudRay(
+// Single-source-of-truth volumetric density march collecting up to 6 gap-safe, skin-first
+// opacity-weighted representative lighting slots. Shared by two-pass Queue 1 density dispatch
+// (zero lighting VGPRs) and inline Queue 2 / SilhouetteOverride / Diagnostic evaluation.
+fn lcTraceCloudDensity(
   dir: vec3f,
   ray: LcViewRay,
   clippedByScene: bool,
   surfaceDistM: f32,
   softFadeM: f32,
-  uv: vec2f,
-  pixelPos: vec2f
-) -> LcRayTraceResult {
+  pixelPos: vec2f,
+  outPlaces: ptr<function, array<LcLightSlot, 6>>
+) -> LcDensitySummary {
   /* CLOUD_DIAG_TRACE_INIT */
   let sun = normalize(select(lc.moonDirLux.xyz, lc.sunDirLux.xyz, lc.sunDirLux.w > 0.0));
   let mu = clamp(dot(dir, sun), -1.0, 1.0);
@@ -62,8 +74,7 @@ fn lcTraceCloudRay(
 
   // Decoupled representative-point lighting queue (Overclock.js-inspired): collects up to 6 compact
   // 16-byte opacity-weighted centroids during density march (never interpolating across empty-air gaps),
-  // then runs `lcRadianceFast` in lockstep post-march.
-  var places: array<LcLightSlot, 6>;
+  // then runs `lcRadianceFast` in lockstep post-march (either in Pass B or inline for Q2/Override).
   var nPlaces = 0u;
   var curW = 0.0;
   var curMoment = 0.0;
@@ -393,8 +404,14 @@ fn lcTraceCloudRay(
       var anyNearSurface = false;
       let transEntry = trans;
       let strideLim = select(select(36.0, 28.0, lcTier >= 2u), select(28.0, 26.0, camInCloud || lcTier >= 2u), mu > 0.56);
-      let allowMidStride2 = (camInCloud && lcTier >= 2u) || (!camInCloud && (t < 8000.0 || lc.cloudWeather.x < 0.80));
+      let allowMidStride2 = (camInCloud && (lcTier >= 2u || t > 180.0)) || (!camInCloud && (t < 8000.0 || lc.cloudWeather.x < 0.80));
       let canStride2 = !inFarShell && !isLimbRay && allowMidStride2 && ds < strideLim;
+      // Scoped strictly inside `while (j < count)` (0 live VGPRs across `lcEmptyRun3D` / outer loop!):
+      // caches low-frequency `billow`/`curl`/`bud` once per multi-step group (`x=flags, y=billow, z=curl, w=bud`).
+      let spanRef = (end - t) * invScale;
+      let hoistLowFreq = count > 1 && spanRef < 74.0;
+      let hoistBud = count > 1 && spanRef < 28.0;
+      var groupCache = vec4u(0u);
       var j = 0;
 
       while (j < count) {
@@ -414,6 +431,7 @@ fn lcTraceCloudRay(
           LC_REF_BASE + (altSample - lc.cloudGeom.x) * invScale,
           lc.cloudAnchor.y + s * velocity.y * invScale
         );
+        let deltaMidS = 0.5 * (t + end) - s;
         let m = lcEvalMacroFieldFast(
           dir * s,
           pRef,
@@ -421,7 +439,13 @@ fn lcTraceCloudRay(
           filtered,
           select(-0.17, -0.195, stepSamples > 1),
           stepSamples == 1,
-          stepSamples == 1 && trans > 0.14
+          stepSamples == 1 && trans > 0.14,
+          hoistBud,
+          deltaMidS,
+          velocity,
+          dirUp,
+          invScale,
+          &groupCache
         );
         /* CLOUD_DIAG_STEP */
         if (j == 0 && !inFarShell && emptyMode > 0u && t > 8000.0 && m.mass <= -0.99 && dirUp > 0.03) {
@@ -440,7 +464,7 @@ fn lcTraceCloudRay(
         }
         if (m.valid && m.mass > -0.17) {
           anyNearSurface = true;
-          let rho = lcCarveDensityFast(m, filtered, trans);
+          let rho = lcCarveDensityFast(m, filtered, trans, hoistLowFreq, deltaMidS, velocity, dirUp, invScale, &groupCache);
           if (rho > 0.0) {
             /* CLOUD_DIAG_NONZERO */
             var fade = 1.0 - smoothstep(0.76 * ray.limit, ray.limit, s);
@@ -506,7 +530,7 @@ fn lcTraceCloudRay(
           if (isGap) {
             let flushMinW = select(0.010, 0.038, nPlaces >= maxPlaces - 2u);
             if (nPlaces < maxPlaces - 1u && curW >= flushMinW) {
-              places[nPlaces] = lcPackLightSlot(curW, curMoment, curRhoW, curHColW, curTransW, curFootW);
+              (*outPlaces)[nPlaces] = lcPackLightSlot(curW, curMoment, curRhoW, curHColW, curTransW, curFootW);
               nPlaces += 1u;
               curW = 0.0;
               curMoment = 0.0;
@@ -541,7 +565,7 @@ fn lcTraceCloudRay(
               mergedIntoTail = true;
             }
           } else if (nPlaces < maxPlaces - 1u && (splitSpan || splitAerial)) {
-            places[nPlaces] = lcPackLightSlot(curW, curMoment, curRhoW, curHColW, curTransW, curFootW);
+            (*outPlaces)[nPlaces] = lcPackLightSlot(curW, curMoment, curRhoW, curHColW, curTransW, curFootW);
             nPlaces += 1u;
             curW = 0.0;
             curMoment = 0.0;
@@ -568,7 +592,7 @@ fn lcTraceCloudRay(
 
         let dueThresh = mix(dueLo, dueHi, 1.0 - trans);
         if (nPlaces < maxPlaces - 1u && curW >= dueThresh) {
-          places[nPlaces] = lcPackLightSlot(curW, curMoment, curRhoW, curHColW, curTransW, curFootW);
+          (*outPlaces)[nPlaces] = lcPackLightSlot(curW, curMoment, curRhoW, curHColW, curTransW, curFootW);
           nPlaces += 1u;
           curW = 0.0;
           curMoment = 0.0;
@@ -590,38 +614,26 @@ fn lcTraceCloudRay(
   }
 
   if (curW > 0.0) {
-    places[nPlaces] = lcPackLightSlot(curW, curMoment, curRhoW, curHColW, curTransW, curFootW);
+    (*outPlaces)[nPlaces] = lcPackLightSlot(curW, curMoment, curRhoW, curHColW, curTransW, curFootW);
     nPlaces += 1u;
   }
 
-  var front = vec4f(0.0);
-  var back = vec4f(0.0);
-  var moments = vec2f(0.0);
-  if (nPlaces > 0u) {
-    let phases = vec4f(lcDualHg(mu, 1.0), lcDualHg(mu, 0.51), lcDualHg(mu, 0.26), lcDualHg(mu, 0.13));
-    let rimScale = lcBuildRayRimScale(dir, sun);
-    for (var k = 0u; k < nPlaces; k++) {
-      let at = places[k];
-      let rh = unpack2x16float(at.rhoHCol);
-      let tf = unpack2x16float(at.transFoot);
-      let light = lcRadianceFast(
-        dir * at.s, rh.x, rh.y, tf.y, -dir, sun, phases, extinction, tf.x, at.s, rimScale, at.w
-      );
-      /* CLOUD_DIAG_RADIANCE */
-      let split = smoothstep(14000.0, 22000.0, at.s);
-      let value = vec4f(light, 1.0) * at.w;
-      front += value * (1.0 - split);
-      back += value * split;
-      moments += vec2f(1.0 - split, split) * (at.s * at.w);
-    }
+  var frontA = 0.0;
+  var backA = 0.0;
+  var frontMomentX = 0.0;
+  for (var k = 0u; k < nPlaces; k++) {
+    let at = (*outPlaces)[k];
+    let split = smoothstep(14000.0, 22000.0, at.s);
+    let wFront = at.w * (1.0 - split);
+    frontA += wFront;
+    backA += at.w * split;
+    frontMomentX += wFront * at.s;
+  }
+  let raw = frontA + backA;
+  if (raw <= 0.0001 || nPlaces == 0u) {
+    return LcDensitySummary(0u, raw, trans, 0.0, -1.0, 0.0, false);
   }
 
-  let raw = front.a + back.a;
-  /* CLOUD_DIAG_FLUSH */
-  if (raw <= 0.0001) {
-    return LcRayTraceResult(vec4f(0.0), -1.0, false);
-  }
-  let rgb = lcAerialBucket(front, moments.x, dir, uv) + lcAerialBucket(back, moments.y, dir, uv);
   var alpha = min(1.0, raw);
   // C1 strictly-monotone opacity closure mapping the early-exit cutoff (`1 - transExit`) smoothly
   // to exact `alpha = 1.0`. Guarantees `tierCut >= tierTransExit + 0.005` so early-exited opaque
@@ -642,19 +654,71 @@ fn lcTraceCloudRay(
   let avgD = clamp(distances[layer] / max(arcs[layer], 1e-6), seg.x, seg.y);
   // Anchor depth to the foreground bucket (<18 km) whenever significant near-cloud mass exists,
   // preventing far clouds from dragging lowDist behind a dark foreground cloud belly.
-  let nearD = moments.x / max(front.a, 1e-5);
-  let nearBlend = smoothstep(0.012, 0.075, front.a);
+  let nearD = frontMomentX / max(frontA, 1e-5);
+  let nearBlend = smoothstep(0.012, 0.075, frontA);
   let d = mix(avgD, clamp(nearD, seg.x, seg.y), nearBlend);
-  let outRgbRaw = rgb * (alpha / max(raw * lc.mieExtinction.w, 1e-12));
-  let finR = (bitcast<vec3u>(outRgbRaw) & vec3u(0x7f800000u)) != vec3u(0x7f800000u);
+  let rgbScale = alpha / max(raw * lc.mieExtinction.w, 1e-12);
   let finA = (bitcast<u32>(alpha) & 0x7f800000u) != 0x7f800000u;
   let finD = (bitcast<u32>(d) & 0x7f800000u) != 0x7f800000u;
-  if (!all(finR) || !finA || !finD) {
+  if (!finA || !finD) {
+    return LcDensitySummary(0u, raw, trans, 0.0, -1.0, 0.0, false);
+  }
+  return LcDensitySummary(nPlaces, raw, trans, clamp(alpha, 0.0, 1.0), max(0.0, d), rgbScale, true);
+}
+
+// Inline single-pass ray integrator used by Queue 2, CloudSilhouetteOverride, and Diagnostic counters.
+fn lcTraceCloudRay(
+  dir: vec3f,
+  ray: LcViewRay,
+  clippedByScene: bool,
+  surfaceDistM: f32,
+  softFadeM: f32,
+  uv: vec2f,
+  pixelPos: vec2f
+) -> LcRayTraceResult {
+  var places: array<LcLightSlot, 6>;
+  let dens = lcTraceCloudDensity(dir, ray, clippedByScene, surfaceDistM, softFadeM, pixelPos, &places);
+  let raw = dens.raw;
+  let trans = dens.trans;
+  if (!dens.hitCloud) {
+    /* CLOUD_DIAG_FLUSH */
+    return LcRayTraceResult(vec4f(0.0), -1.0, false);
+  }
+
+  let sun = normalize(select(lc.moonDirLux.xyz, lc.sunDirLux.xyz, lc.sunDirLux.w > 0.0));
+  let mu = clamp(dot(dir, sun), -1.0, 1.0);
+  let phases = vec4f(lcDualHg(mu, 1.0), lcDualHg(mu, 0.51), lcDualHg(mu, 0.26), lcDualHg(mu, 0.13));
+  let extinction = lcCloudExtinctionCoeff();
+  let rimScale = lcBuildRayRimScale(dir, sun);
+
+  var front = vec4f(0.0);
+  var back = vec4f(0.0);
+  var moments = vec2f(0.0);
+  for (var k = 0u; k < dens.nPlaces; k++) {
+    let at = places[k];
+    let rh = unpack2x16float(at.rhoHCol);
+    let tf = unpack2x16float(at.transFoot);
+    let light = lcRadianceFast(
+      dir * at.s, rh.x, rh.y, tf.y, -dir, sun, phases, extinction, tf.x, at.s, rimScale, at.w
+    );
+    /* CLOUD_DIAG_RADIANCE */
+    let split = smoothstep(14000.0, 22000.0, at.s);
+    let value = vec4f(light, 1.0) * at.w;
+    front += value * (1.0 - split);
+    back += value * split;
+    moments += vec2f(1.0 - split, split) * (at.s * at.w);
+  }
+
+  /* CLOUD_DIAG_FLUSH */
+  let rgb = lcAerialBucket(front, moments.x, dir, uv) + lcAerialBucket(back, moments.y, dir, uv);
+  let outRgbRaw = rgb * dens.rgbScale;
+  let finR = (bitcast<vec3u>(outRgbRaw) & vec3u(0x7f800000u)) != vec3u(0x7f800000u);
+  if (!all(finR)) {
     return LcRayTraceResult(vec4f(0.0), -1.0, false);
   }
   return LcRayTraceResult(
-    vec4f(clamp(outRgbRaw, vec3f(0.0), vec3f(50000.0)), clamp(alpha, 0.0, 1.0)),
-    max(0.0, d),
+    vec4f(clamp(outRgbRaw, vec3f(0.0), vec3f(50000.0)), dens.alpha),
+    dens.distM,
     true
   );
 }
